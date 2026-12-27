@@ -29,6 +29,8 @@ pub const MIN: f32 = 160.0;
 
 #[derive(Default)]
 pub struct Mgmt {
+    /// Desktop disclosure for the full fab reference table, scoped to one project.
+    pub fab_limits_project: Option<String>,
     // The screenshot driver reads the state of the panel Review actually rendered,
     // including filtered lists. A subsequent render of the dock has its own state.
     pub review_snapshot: Option<(&'static str, String)>,
