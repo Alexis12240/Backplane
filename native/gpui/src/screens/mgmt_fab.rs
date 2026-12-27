@@ -24,6 +24,56 @@ pub fn suggestion_line(x: &Value) -> String {
     tf("gpui.mgmt.fab.suggestion", &[("what", s(x, "label").to_string().into()), ("project", n("project").into()), ("fab", n("fab").into())])
 }
 
+fn review_line(d: &Value) -> String {
+    let rv = &d["review"];
+    let running = rv["running"] == true;
+    if running { trs("Reviewing the design…") } else if rv["at"].is_null() { trs("No design review yet") } else {
+        tf("gpui.mgmt.fab.review", &[("must", rv["counts"]["error"].as_u64().unwrap_or(0).into()), ("should", rv["counts"]["warning"].as_u64().unwrap_or(0).into()), ("notes", rv["counts"]["info"].as_u64().unwrap_or(0).into()), ("scope", s(rv, "scope").to_string().into())])
+    }
+}
+
+fn expanded(project: &str, selected: Option<&str>) -> bool {
+    !project.is_empty() && Some(project) == selected
+}
+
+fn toggle_limits(app: &mut Backplane, cx: &mut Context<Backplane>) {
+    let m = &mut app.screens.mgmt;
+    m.fab_limits_project = if expanded(&m.project, m.fab_limits_project.as_deref()) {
+        None
+    } else {
+        Some(m.project.clone())
+    };
+    app.ui_epoch += 1;
+    cx.notify();
+}
+
+// Only copy visible engineering data. Never include the agent request or launch a turn.
+fn fab_summary(d: &Value) -> Option<String> {
+    if !d.is_object() || !s(d, "error").is_empty() { return None }
+    let mut lines = vec![
+        format!("{} · {} · {}", s(d, "board"), trs(tier_words(s(d, "tier"))), s(d, "updated")),
+        review_line(d),
+        trs(drc_words(s(&d["drc"], "state")).0),
+    ];
+    for conflict in d["conflicts"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        lines.push(format!("- {conflict}"));
+    }
+    for x in d["suggestions"].as_array().into_iter().flatten() {
+        lines.push(format!("- {}", suggestion_line(x)));
+    }
+    if let Some(changes) = d["changed"].as_array().filter(|v| !v.is_empty()) {
+        lines.push(trs("Changed since you last looked"));
+        lines.extend(changes.iter().filter_map(Value::as_str).map(|x| format!("- {x}")));
+    }
+    Some(lines.join("\n"))
+}
+
+fn copy_summary(app: &mut Backplane, cx: &mut Context<Backplane>) {
+    if let Some(text) = fab_summary(&app.screens.mgmt.data("fab")) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+}
+
 /// One of the panel's buttons: `fab.profile {pro, action, key?}`; the hub publishes the panel again after it.
 pub fn press(app: &mut Backplane, action: &str, key: &str, cx: &mut Context<Backplane>) {
     let pro = app.screens.mgmt.project.clone(); if pro.is_empty() { return }
@@ -52,17 +102,22 @@ pub fn press_stackup(app: &mut Backplane, id: &str, cx: &mut Context<Backplane>)
 pub fn controls(m: &super::mgmt::Mgmt) -> Vec<(String, String, String)> {
     if m.peek()["open"] != "fab" { return vec![] }
     let d = m.data("fab"); let mut v: Vec<(String, String, String)> = vec![];
+    if !d.is_object() || !s(&d, "error").is_empty() { return v }
+    v.push(("mgmt:fab:copy".into(), "Copy".into(), "fab:copy".into())); // i18n-ok: ctl ids
+    if d["limits"].as_array().is_some_and(|v| !v.is_empty()) {
+        v.push(("mgmt:fab:limits".into(), "Limit".into(), "fab:limits".into())); // i18n-ok: ctl ids
+    }
     if drc_words(s(&d["drc"], "state")).1.is_some() { v.push(("mgmt:fab:drc".into(), "DRC".into(), "fab:drc".into())) } // i18n-ok: English the draw passes through trs
     for x in d["suggestions"].as_array().into_iter().flatten() { v.push((format!("mgmt:fab:apply:{}", s(x, "key")), s(x, "key").into(), format!("fab:apply:{}", s(x, "key")))) }
     if d["changed"].as_array().map_or(false, |a| !a.is_empty()) { v.push(("mgmt:fab:seen".into(), "Seen".into(), "fab:seen".into())) } // i18n-ok: ctl ids
     v.push(("mgmt:fab:refresh".into(), "Refresh".into(), "fab:refresh".into())); // i18n-ok: ctl ids
     if d["review"]["running"] != true { v.push(("mgmt:fab:review".into(), "Review".into(), "fab:review".into())) } // i18n-ok: ctl ids
     if !d["review"]["at"].is_null() { v.push(("mgmt:fab:checks".into(), "Findings".into(), "fab:checks".into())) } // i18n-ok: ctl ids
-    if !d["review"]["judge"].is_null() { v.push(("mgmt:fab:judge".into(), "Datasheets".into(), "fab:judge".into())) } // i18n-ok: ctl ids
+    if !s(&d["review"], "judge").is_empty() { v.push(("mgmt:fab:judge".into(), "Datasheets".into(), "fab:judge".into())) } // i18n-ok: ctl ids
     v
 }
 pub fn act(app: &mut Backplane, a: &str, cx: &mut Context<Backplane>) {
-    match a { "drc" | "seen" | "refresh" | "review" => press(app, a, "", cx), "checks" => crate::screens::mgmt::toggle(app, "checks", cx), "judge" => judge(app, cx), _ => if let Some(k) = a.strip_prefix("apply:") { press(app, "apply", k, cx) } }
+    match a { "copy" => copy_summary(app, cx), "limits" => toggle_limits(app, cx), "drc" | "seen" | "refresh" | "review" => press(app, a, "", cx), "checks" => crate::screens::mgmt::toggle(app, "checks", cx), "judge" => judge(app, cx), _ => if let Some(k) = a.strip_prefix("apply:") { press(app, "apply", k, cx) } }
 }
 
 fn btn(cx: &mut Context<Backplane>, light: bool, id: String, label: &str, on: impl Fn(&mut Backplane, &mut Context<Backplane>) + 'static) -> AnyElement {
@@ -90,7 +145,7 @@ fn drc_rows(words: &str, button: Option<AnyElement>, light: bool) -> Vec<Div> {
     }
 }
 
-pub fn body(_app: &mut Backplane, d: &Value, light: bool, cx: &mut Context<Backplane>) -> AnyElement {
+pub fn body(app: &mut Backplane, d: &Value, light: bool, cx: &mut Context<Backplane>) -> AnyElement {
     let c = |n: &str| theme::color(light, n);
     if d.is_null() { return div().p_3().text_size(crate::scale::tpx(12.)).text_color(c("faint")).child(trs("Reading the fab's profile…")).into_any_element() }
     if !s(d, "error").is_empty() { return div().p_3().text_size(crate::scale::tpx(12.)).text_color(c("warn")).child(s(d, "error").to_string()).into_any_element() }
@@ -100,21 +155,24 @@ pub fn body(_app: &mut Backplane, d: &Value, light: bool, cx: &mut Context<Backp
         .child(div().flex_shrink_0().text_color(c("text")).child(trs("The fab")))
         .child(div().flex_shrink_0().text_color(c("dim")).child(read))
         .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(c("faint")).child(format!("{} · {}", s(d, "board"), trs(tier_words(s(d, "tier"))))))
+        .child(btn(cx, light, "mgmt:fab:copy".into(), "Copy", copy_summary)) // i18n-ok: translated by btn
         .child(btn(cx, light, "mgmt:fab:refresh".into(), "Refresh", |a, cx| press(a, "refresh", "", cx))); // i18n-ok: English the draw passes through trs
     let mut list = div().id("fab-rows").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().text_size(crate::scale::tpx(12.));
     // the design review: its last run's verdict and counts; its findings are in the Checks list
     let rv = &d["review"];
     let running = rv["running"] == true;
-    let line = if running { trs("Reviewing the design…") } else if rv["at"].is_null() { trs("No design review yet") } else {
-        tf("gpui.mgmt.fab.review", &[("must", rv["counts"]["error"].as_u64().unwrap_or(0).into()), ("should", rv["counts"]["warning"].as_u64().unwrap_or(0).into()), ("notes", rv["counts"]["info"].as_u64().unwrap_or(0).into()), ("scope", s(rv, "scope").to_string().into())])
-    };
+    let line = review_line(d);
     let bad = rv["counts"]["error"].as_u64().unwrap_or(0) > 0;
-    let mut row = div().flex_shrink_0().flex().items_center().gap_2().px_2().h(crate::scale::tpx(28.)).border_b_1().border_color(c("line"))
-        .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(c(if bad { "bad" } else { "dim" })).child(line));
+    list = list.child(div().flex_shrink_0().px_2().py_1()
+        .text_color(c(if bad { "bad" } else { "dim" })).child(line));
+    let mut row = div().flex_shrink_0().flex().flex_wrap().items_center().gap_2().px_2().py_1()
+        .border_b_1().border_color(c("line"));
     if !rv["at"].is_null() { row = row.child(btn(cx, light, "mgmt:fab:checks".into(), "Findings", |a, cx| crate::screens::mgmt::toggle(a, "checks", cx))) } // i18n-ok: English the draw passes through trs
     if !running { row = row.child(btn(cx, light, "mgmt:fab:review".into(), "Review", |a, cx| press(a, "review", "", cx))) } // i18n-ok: English the draw passes through trs
     if !s(rv, "judge").is_empty() { row = row.child(btn(cx, light, "mgmt:fab:judge".into(), "Datasheets", |a, cx| judge(a, cx))) } // i18n-ok: English the draw passes through trs
-    list = list.child(row);
+    if !running || !rv["at"].is_null() || !s(rv, "judge").is_empty() {
+        list = list.child(row);
+    }
     // the BOM lines the parts service left open: under the verdict and never cut short, and no colour of a fault
     if !running { list = list.children(parts_row(s(rv, "parts_line"), light, "mgmt:fab:parts")) }
     // the DRC rules
@@ -145,6 +203,17 @@ pub fn body(_app: &mut Backplane, d: &Value, light: bool, cx: &mut Context<Backp
             .child(div().flex().items_center().gap_2().child(div().flex_1().text_color(c("warn")).child(trs("Changed since you last looked"))).child(btn(cx, light, "mgmt:fab:seen".into(), "Seen", |a, cx| press(a, "seen", "", cx)))); // i18n-ok: English the draw passes through trs
         for l in changed.iter().take(12) { box_ = box_.child(div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(l.as_str().unwrap_or("").to_string())) }
         list = list.child(box_);
+    }
+    let count = d["limits"].as_array().map_or(0, Vec::len);
+    let m = &app.screens.mgmt;
+    let open = expanded(&m.project, m.fab_limits_project.as_deref());
+    if count > 0 {
+        let arrow = if open { "▾" } else { "▸" };
+        list = list.child(div().flex_shrink_0().flex().items_center().gap_2().px_2().py_1()
+            .child(btn(cx, light, "mgmt:fab:limits".into(), &format!("{arrow} {} ({count})", trs("Limit")), toggle_limits)));
+    }
+    if !open || count == 0 {
+        return div().size_full().flex().flex_col().child(top).child(list).into_any_element()
     }
     // the limits: what it is, free, for more, the day read (opens the source)
     let w = |i: usize| -> Div { let d = div().flex_shrink_0().overflow_hidden().whitespace_nowrap().text_ellipsis(); match i { 0 => d.flex_1().min_w_0(), 1 | 2 => d.w(px(72.)), _ => d.w(px(74.)) } };
@@ -223,5 +292,35 @@ mod tests {
             }
             cx.spawn(async move |cx| cx.update(|cx| cx.quit())).detach();
         });
+    }
+}
+
+#[cfg(test)]
+mod guided_fab_tests {
+    use super::*;
+
+    #[test]
+    fn limits_start_closed_and_do_not_follow_a_project_switch() {
+        assert!(!expanded("a", None));
+        assert!(expanded("a", Some("a")));
+        assert!(!expanded("b", Some("a")));
+        assert!(!expanded("", Some("")));
+    }
+
+    #[test]
+    fn copy_ignores_pending_or_failed_reads() {
+        assert!(fab_summary(&Value::Null).is_none());
+        assert!(fab_summary(&json!({"error":"offline"})).is_none());
+    }
+
+    #[test]
+    fn copy_preserves_conflicts_and_changes_but_never_agent_instructions() {
+        let data = json!({"board":"Board A","review":{"judge":"hidden-request"},
+            "conflicts":["trace-1","trace-2"],"changed":["via-3"]});
+        let summary = fab_summary(&data).unwrap();
+        assert!(summary.starts_with("Board A"));
+        assert!(summary.contains("- trace-1\n- trace-2"));
+        assert!(summary.ends_with("- via-3"));
+        assert!(!summary.contains("hidden-request"));
     }
 }
