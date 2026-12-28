@@ -28,9 +28,12 @@ The hub keeps the last question of each net for the Power panel (`docs/MANAGEMEN
 - **Pad**: one point, also where it feeds a plane: all of its copper is at one voltage. A track counts to its end inside the pad, which overstates a little. A pin drawn as several pads is one point when it is the source or a load.
 - **Joints**: copper that touches is joined, also a track that reaches a pad, via or other track only by its width.
 - **Plane**: the zone fills as they are saved, with their holes and thermal spokes (below).
-- **Current limit**: for a 10 °C rise, from the table the `pdn` rule uses (`formal/power.rs`) at the width 1 oz
-  copper of the same cross-section would have; half on inner layers. It is a guide, not a temperature. It covers tracks
-  and vias; a narrow neck in a plane is in the drop and the loss, but no limit is checked there.
+- **Current limit**: for a 10 °C rise. On an outer layer the lower of IPC-2221's formula, `0.048 dT^0.44 A^0.725` (A in square mils), and
+  the fit of IPC-2152's data by Brooks and Adam, `dT = 215.3 I^2 W^-1.15 Th^-1` (mils), which KiCad's track calculator uses too: the first is the
+  lower under 0.4 mm of 1 oz copper, the second above it. On an inner layer half of IPC-2221's. A via counts as an outer 1 oz track of the same
+  cross-section. It is a guide, not a temperature: tracks close together heat each other, and a board of 0.8 mm or less runs hotter. It covers
+  tracks and vias; a narrow neck in a plane is in the drop and the loss, but no limit is checked there. The table of the `pdn` rule
+  (`formal/power.rs`) is not used: it allows up to 9 % more than IPC-2221 and, at 10 mm, 77 % more than IPC-2152.
 
 Without planes the network is solved by elimination, fewest neighbours first. Every answer is checked: the currents at
 each node must add up to zero within a millionth of the total, or it is an error.

@@ -8,14 +8,13 @@ use super::copper_plane::{self as plane, Contact, Sheet, Whole};
 use super::formal::extract::{self, PadRef, Pcb};
 use super::formal::geom::Pt;
 use super::formal::polygon::{boundary, inside_eo};
-use super::formal::power::AMP_TABLE;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Annealed copper at 20 °C, ohm metres, and its temperature coefficient per kelvin.
 const RHO_20: f64 = 1.724e-8;
 const ALPHA_20: f64 = 0.00393;
-/// The copper `AMP_TABLE` is for (1 oz), nm; also what a layer without a thickness in the file is taken to be.
+/// 1 oz copper, nm: what a layer without a thickness in the file is taken to be, and a via's barrel is compared with.
 const OZ_NM: f64 = 35_000.0;
 /// Two points this near on a track are one point, nm.
 const EPS: f64 = 1_000.0;
@@ -56,13 +55,15 @@ fn rho(c: f64) -> f64 { RHO_20 * (1.0 + ALPHA_20 * (c - 20.0)) }
 fn ohms(len: f64, area: f64, c: f64) -> f64 { rho(c) * len * 1e9 / area }
 /// The cross-section of a barrel: the plating on the wall of a finished hole.
 fn barrel(drill: f64, plating: f64) -> f64 { std::f64::consts::PI * (drill + plating) * plating }
-/// Amps for a 10 °C rise: `AMP_TABLE` at the width that 1 oz copper of the same cross-section would have (under its first row, in
-/// proportion), halved on an inner layer as IPC-2221 does.
-fn limit(area: f64, inner: bool) -> f64 {
-    let w = area / OZ_NM;
-    let (w0, a0) = AMP_TABLE[0];
-    let ma = if w < w0 as f64 { a0 as f64 * w / w0 as f64 } else { AMP_TABLE.iter().filter(|r| r.0 as f64 <= w + 0.5).map(|r| r.1).max().unwrap_or(a0) as f64 };
-    ma / 1000.0 * if inner { 0.5 } else { 1.0 }
+/// Amps for a 10 °C rise in a track `w` by `t` nm (docs/kicad-copper.md, "Current limit"): the lower of IPC-2221's formula and, on an outer
+/// layer, Brooks and Adam's fit of IPC-2152's data, which allows less in wide tracks. An inner layer has half of IPC-2221's, as that standard
+/// does; IPC-2152 allows more there. Not `formal::power`'s table: that one is over both in wide tracks.
+fn limit(w: f64, t: f64, inner: bool) -> f64 {
+    const MIL: f64 = 25_400.0;
+    const RISE: f64 = 10.0;
+    let (w, t) = (w / MIL, t / MIL);
+    let i2221 = 0.048 * RISE.powf(0.44) * (w * t).powf(0.725);
+    if inner { i2221 / 2.0 } else { i2221.min((RISE * w.powf(1.15) * t / 215.3).sqrt()) }
 }
 
 // ---- plane geometry
@@ -178,7 +179,7 @@ fn build(b: &Pcb, net: usize, ask: &Ask, meshed: &BTreeSet<usize>, warnings: &mu
         if b.drills[i] <= 0 { return Err(format!("{} has no drill in the file", b.what[&(1, v.id)])) }
         let nodes: Vec<usize> = (v.l0..=v.l1).map(|_| n.sets.node()).collect();
         let area = barrel(b.drills[i] as f64, plating);
-        for (k, w) in nodes.windows(2).enumerate() { n.res.push(Res { a: w[0], b: w[1], r: ohms(gaps[v.l0 + k], area, ask.copper_c), limit: limit(area, false), item: (1, v.id) }) }
+        for (k, w) in nodes.windows(2).enumerate() { n.res.push(Res { a: w[0], b: w[1], r: ohms(gaps[v.l0 + k], area, ask.copper_c), limit: limit(area / OZ_NM, OZ_NM, false), item: (1, v.id) }) }
         vias.push((v, nodes));
     }
     let tracks: Vec<_> = b.raw_tracks.iter().filter(|t| t.net == net).collect();
@@ -245,7 +246,7 @@ fn build(b: &Pcb, net: usize, ask: &Ask, meshed: &BTreeSet<usize>, warnings: &mu
         let piece = |n: &mut Net, (p, i): (f64, usize), (q, j): (f64, usize)| {
             let l = (q - p) * len;
             if l < 1.0 { n.sets.join(i, j); return }
-            n.res.push(Res { a: i, b: j, r: ohms(l, area, ask.copper_c), limit: limit(area, t.layer != 0 && t.layer != last), item: (0, t.id) });
+            n.res.push(Res { a: i, b: j, r: ohms(l, area, ask.copper_c), limit: limit(t.w as f64, thick[t.layer], t.layer != 0 && t.layer != last), item: (0, t.id) });
         };
         let pour = poured.get(&t.layer).filter(|p| p.near(a, z, half) || p.has(a));
         let span = dist(a, z);
@@ -498,7 +499,7 @@ pub fn ask(a: &Value) -> Result<Ask, String> {
 }
 pub fn answer(ask: &Ask, r: &Answer) -> Value {
     let mut v = json!({"net": ask.net, "source": ask.source, "warnings": r.warnings,
-        "assumed": {"copper_c": ask.copper_c, "plating_um": ask.plating_um, "copper_um": r.copper.iter().map(|(l, t)| (l.clone(), json!(sig(*t)))).collect::<serde_json::Map<_, _>>(), "limit": "10 °C rise, IPC-2221 (inner layers half)"}});
+        "assumed": {"copper_c": ask.copper_c, "plating_um": ask.plating_um, "copper_um": r.copper.iter().map(|(l, t)| (l.clone(), json!(sig(*t)))).collect::<serde_json::Map<_, _>>(), "limit": "10 °C rise: the lower of IPC-2221 and IPC-2152 (inner layers: half of IPC-2221)"}});
     let s = match &r.outcome {
         Outcome::NotComputed(why) => { v["status"] = json!("not_computed"); v["reason"] = json!(why); return v }
         Outcome::Solved(s) => s,
