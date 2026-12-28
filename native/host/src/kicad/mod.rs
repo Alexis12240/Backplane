@@ -8,6 +8,8 @@ pub use bp_kicad_core::{
 pub mod ae_theme;
 pub mod gerber;
 pub mod ksim;
+pub mod heat;
+pub mod powerpanel;
 pub mod progress;
 pub mod render;
 pub mod solid;
@@ -113,6 +115,7 @@ pub fn start(hub: &Arc<Hub>) {
     bompanel::start(hub);
     parts::start(hub);
     lifepanel::start(hub);
+    powerpanel::start(hub);
 }
 
 fn is_win_path(p: &str) -> bool {
@@ -210,6 +213,7 @@ const ASKS: &[&str] = &[
     "kicad.names", "kicad.open", "kicad.optimize", "kicad.redline", "kicad.blood.scene", "kicad.blood.edit", "kicad.blood.takeover", "kicad.blood.review_focus",
     "kicad.checks.watch", "kicad.checks.run", "kicad.checks.list", "kicad.checks.focus", "kicad.checks.fix", "kicad.checks.set",
     "mgmt.watch", "mgmt.panel", "mgmt.refresh", "mgmt.bom.edit", "mgmt.bom.alts", "mgmt.bom.search", "mgmt.bom.recheck",
+    "mgmt.power.show", "mgmt.power.forget",
 ];
 /// Those that look for the files as well but come while a person works in the pane (its place on the screen, a button held down) or leaves it: no check is
 /// started for them, they only go no further while one is waited for.

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { buildBomUndoParams, filterBomLines, findingRefs, isBomWriteCurrent, isChecksFixCurrent } from "../src/mgmt-model";
+import { buildBomUndoParams, filterBomLines, findingRefs, heatEstimate, inUnit, isBomWriteCurrent, isChecksFixCurrent, loadPercent, mgmtPanelsOf, powerNumbers } from "../src/mgmt-model";
 
 describe("Management strip pure model", () => {
 
@@ -11,6 +11,22 @@ describe("Management strip pure model", () => {
     expect(filterBomLines(lines, "0603 10k").map((l) => l.id)).toEqual(["R1"]);
     expect(filterBomLines(lines, "dnp").map((l) => l.id)).toEqual(["C1"]);
     expect(findingRefs("GND · SW3.1 · R4 · SW3.2")).toEqual(["SW3", "R4"]);
+  });
+
+  test("Power: a tab of its own, numbers in units of their size, none for a net not worked out", () => {
+    expect(mgmtPanelsOf({ panels: [{ id: "power", label: "Power" }, { id: "later", label: "Later" }] } as never).map((p) => p.id)).toEqual(["power"]);
+    expect([0, 0.0123456, 0.00004, 1, 12.34, 250].map((v) => inUnit(v, "V"))).toEqual(["0 V", "12.3 mV", "0.04 mV", "1 V", "12.3 V", "250 V"]);
+    expect([0, 0.004, 0.42, 1.5].map(loadPercent)).toEqual(["0%", "<1%", "42%", "150%"]);
+    const r = { net: "P", status: "computed", drop_mv: 12.5, loss_w: 0.25, load: 0.5 } as const;
+    expect(powerNumbers(r)).toEqual(["12.5 mV", "250 mW", "50%"]);
+    expect(powerNumbers({ ...r, status: "not_computed" })).toBeNull();
+    expect(powerNumbers({ net: "P", status: "error" })).toBeNull();
+  });
+
+  test("Heat: whole degrees marked as an estimate, none while a number is missing", () => {
+    expect(heatEstimate({ ref: "U1", status: "estimated", junction_c: 36.75 })).toBe("≈ 37 °C");
+    expect(heatEstimate({ ref: "U1", status: "missing_data", missing: ["power"] })).toBeNull();
+    expect(heatEstimate({ ref: "U1", status: "error", reason: "no part U1 on the board" })).toBeNull();
   });
 
   test("delayed BOM edit is discarded after switching project or editor part, and Undo sends original project/refs", () => {

@@ -359,7 +359,83 @@ export interface FabInfo {
   limits?: FabLimit[];
 }
 
-const KNOWN_PANELS = new Set(["bom", "checks", "life", "plan", "fab"]);
+export interface PowerRow {
+  net: string;
+  source?: string;
+  amps?: number;
+  status?: "computed" | "not_computed" | "error";
+  tone?: "" | "warn" | "bad" | "faint";
+  reason?: string;
+  drop_mv?: number;
+  loss_w?: number;
+  load?: number;
+  loads?: Array<{ pad: string; amps: number; drop_mv: number }>;
+  more_loads?: number;
+  most_loaded?: { what: string; amps: number; limit_amps: number } | null;
+  over?: number;
+  warnings?: string[];
+  copper_c?: number;
+  plating_um?: number;
+}
+
+export interface PowerInfo {
+  badge?: { n?: number; tone?: string };
+  board?: string;
+  ask?: string;
+  more?: number;
+  rows?: PowerRow[];
+  heat?: { ask?: string; more?: number; rows?: HeatRow[] };
+}
+
+/** What a part's estimate needs, by the ids the hub names a gap with. */
+export type HeatNeed = "ambient" | "power" | "resistance";
+
+/** A part's temperature, estimated by the hub (kicad/heat.rs). */
+export interface HeatRow {
+  ref: string;
+  status?: "estimated" | "missing_data" | "error";
+  tone?: "" | "warn" | "bad" | "faint";
+  reason?: string;
+  ambient_c?: number;
+  watts?: number;
+  watts_from?: string;
+  rth_k_w?: number;
+  rth_range?: [number, number];
+  rth_from?: string;
+  limit_c?: number;
+  junction_c?: number;
+  junction_range_c?: [number, number];
+  over_limit?: "no" | "maybe" | "yes" | "unknown";
+  missing?: HeatNeed[];
+  ask?: string;
+}
+
+/** Three significant digits, without an exponent or trailing zeros. */
+export function threeDigits(v: number): string {
+  if (!Number.isFinite(v) || v === 0) return "0";
+  const places = Math.min(9, Math.max(0, 2 - Math.floor(Math.log10(Math.abs(v)))));
+  const s = v.toFixed(places);
+  return s.includes(".") ? s.replace(/0+$/, "").replace(/\.$/, "") : s;
+}
+/** "1.2 V", or in thousandths under one: "35 mV". */
+export function inUnit(v: number, unit: string): string {
+  return v !== 0 && Math.abs(v) < 1 ? `${threeDigits(v * 1000)} m${unit}` : `${threeDigits(v)} ${unit}`;
+}
+export function loadPercent(load: number): string {
+  return load > 0 && load < 0.01 ? "<1%" : `${Math.round(load * 100)}%`;
+}
+/** A row's volts lost, watts and share of the limit; null when the hub has no numbers for it. */
+export function powerNumbers(r: PowerRow): [string, string, string] | null {
+  if (r.status !== "computed" || typeof r.drop_mv !== "number" || typeof r.loss_w !== "number" || typeof r.load !== "number") return null;
+  return [inUnit(r.drop_mv / 1000, "V"), inUnit(r.loss_w, "W"), loadPercent(r.load)];
+}
+
+/** A part's estimate as shown, whole degrees; null when the hub has none for it. */
+export function heatEstimate(r: HeatRow): string | null {
+  return r.status === "estimated" && typeof r.junction_c === "number" ? `≈ ${Math.round(r.junction_c)} °C` : null;
+}
+
+const KNOWN_PANELS = new Set(["bom", "checks", "power", "life", "plan", "fab"]);
 
 export function mgmtPanelsOf(state: MgmtStateInfo | null | undefined): MgmtPanelTab[] {
   if (!state || !Array.isArray(state.panels)) return [];

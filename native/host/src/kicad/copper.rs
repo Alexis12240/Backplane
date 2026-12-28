@@ -482,7 +482,8 @@ pub fn def() -> Value {
             "source": {"type": "string", "description": "The pad the current comes from, REF.PIN (\"J1.1\")."},
             "loads": {"type": "array", "items": {"type": "object", "properties": {"pad": {"type": "string"}, "amps": {"type": "number"}}, "required": ["pad", "amps"]}, "description": "The pads that draw current: [{pad: \"U1.3\", amps: 0.5}]."},
             "copper_c": {"type": "number", "description": "The copper's temperature in °C (default 20; resistance rises 0.39 % per °C)."},
-            "plating_um": {"type": "number", "description": "Copper on the via walls in um (default 20)."}},
+            "plating_um": {"type": "number", "description": "Copper on the via walls in um (default 20)."},
+            "keep": {"type": "boolean", "description": "Default true: the Power panel beside the design keeps this question as the net's row and answers it again after each save. false for a what-if."}},
             "required": ["path", "net", "source", "loads"]}})
 }
 /// Six significant digits.

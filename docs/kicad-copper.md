@@ -2,8 +2,11 @@
 
 `kicad_copper {path, net, source, loads: [{pad, amps}], copper_c?, plating_um?}` answers how many millivolts a net's
 copper loses between one source pad and the pads that draw current, how many watts, and which track or via is most
-loaded. It reads the saved `.kicad_pcb`; KiCad need not run and nothing is written. The code is
+loaded. It reads the saved `.kicad_pcb`; KiCad need not run and the board is not written. The code is
 `native/host/src/kicad/copper.rs` (the net) and `copper_plane.rs` (the planes), the tests `copper_tests.rs`.
+
+The hub keeps the last question of each net for the Power panel (`docs/MANAGEMENT.md`, Power) and answers it again after each save;
+`keep: false` asks without that.
 
 ## Answers
 
