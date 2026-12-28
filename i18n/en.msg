@@ -5639,6 +5639,24 @@ gpui.mgmt.power.over = {n, plural, one {# track or via over its limit} other {# 
 gpui.mgmt.power.assumed = Assumes copper at {c} °C and {um} µm on via walls. One way only: the return is a net of its own.
 gpui.mgmt.power.notcomputed = Not worked out
 gpui.mgmt.power.failed = Error
+gpui.mgmt.heat.parts = Estimated temperature: {n, plural, one {# part} other {# parts}}
+gpui.mgmt.heat.none = No part estimated yet. Ask the agent, or ask it about one part.
+gpui.mgmt.heat.part = Part
+gpui.mgmt.heat.watts = Power
+gpui.mgmt.heat.junction = Estimate
+gpui.mgmt.heat.junction.tip = Junction temperature once it has settled: an estimate, not a measurement
+gpui.mgmt.heat.need.ambient = air temperature
+gpui.mgmt.heat.need.power = power
+gpui.mgmt.heat.need.resistance = thermal resistance
+gpui.mgmt.heat.lacks = Missing: {what}
+gpui.mgmt.heat.gap = missing
+gpui.mgmt.heat.nofrom = source not given
+gpui.mgmt.heat.range = Between {lo} and {hi} °C, for {rlo} to {rhi} K/W
+gpui.mgmt.heat.limit.no = {margin} °C under its limit of {limit} °C
+gpui.mgmt.heat.limit.maybe = Over its limit of {limit} °C at the hot end of the range
+gpui.mgmt.heat.limit.yes = Over its limit of {limit} °C
+gpui.mgmt.heat.limit.unknown = No limit given, so it is not judged
+gpui.mgmt.heat.assumed = Estimate, not a measurement: the inside of the part once its temperature has settled. Heat from the parts nearby is not counted.
 gpui.keys.mgmt.power = Power panel beside the design: open or close
 
 # streamer mode (native/gpui/src/streamer.rs)

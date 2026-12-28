@@ -3,7 +3,8 @@
 //   BP_TMP=… bun web/test/power-panel-e2e.mjs <hub test executable> <screenshot dir>
 // The browser is served the freshly built web/dist. The panel's questions are seeded in the hub's home, as `kicad_copper` keeps them.
 // Covers: a row a net with its numbers, one through the ground plane with none; a press lights the net's copper on the board and shows its
-// loads; a save of the board changes the number; Remove drops the row; "Ask the agent" sends the hub's request.
+// loads; a save of the board changes the number; Remove drops the row; under the nets, the parts' estimated temperatures: a press lights the
+// part, one with a number missing says which and sends the request for it; "Ask the agent" sends the hub's request.
 import assert from 'node:assert/strict';
 import { withBrowser, withTestTls } from '../../test/web/rig.mjs';
 import { spawn } from 'node:child_process';
@@ -40,6 +41,9 @@ await fs.writeFile(seed, [
 const HOT = 'Net-(P4-PM)', FINE = 'Net-(P2-P1)', PLANE = 'GND';
 const ask = (net, source, loads) => ({ net, source, loads: loads.map(([pad, amps]) => ({ pad, amps })), copper_c: 20, plating_um: 20 });
 const asks = [ask(HOT, 'P4.2', [['U1.4', 5], ['U1.5', 5]]), ask(FINE, 'P2.1', [['R3.1', 0.05]]), ask(PLANE, 'P1.1', [['P3.2', 0.3]])];
+// ---- the parts: the valve inside its limit, the connector over it, a resistor with a number missing (made-up numbers)
+const heat = [{ ref: 'U1', ambient_c: 30, watts: 0.8, watts_from: 'example figure', rth_k_w: 45, rth_range: [35, 55], rth_from: 'example figure', limit_c: 125 },
+  { ref: 'P4', ambient_c: 45, watts: 1.2, rth_k_w: 55, limit_c: 105 }, { ref: 'R1', ambient_c: 30, watts: 0.15, watts_from: 'example figure' }];
 
 const probe = createServer(); probe.listen(0, '127.0.0.1'); await once(probe, 'listening');
 const nativePort = probe.address().port; await new Promise(r => probe.close(r));
@@ -75,7 +79,7 @@ try {
       const { digest } = await rpc('mgmt.watch', { project: pro });
       const kept = path.join(home, 'mgmt', 'power', digest + '.json');
       await fs.mkdir(path.dirname(kept), { recursive: true });
-      await fs.writeFile(kept, JSON.stringify({ project: pro, asks }));
+      await fs.writeFile(kept, JSON.stringify({ project: pro, asks, heat }));
       const rowsNow = async () => { const v = (await rpc('mgmt.watch', { project: pro })).data?.power; return v?.rows ?? []; };
       const until = async (what, ok) => { for (let i = 0; i < 100; i++) { const r = await rowsNow(); if (ok(r)) return r; await Bun.sleep(150); } assert.fail(what + ': ' + JSON.stringify(await rowsNow())); };
       const rows = await until('three rows', r => r.length === 3);
@@ -123,6 +127,25 @@ try {
           assert.equal(await page.locator('.bp-power-detail .bp-mgmt-row-line').count(), 2, 'its two loads');
           await shot('2-net-lit');
           step('a press lit the net');
+
+          const parts = (await rpc('mgmt.watch', { project: pro })).data.power.heat.rows;
+          assert.deepEqual(parts.map(r => [r.ref, r.status, r.junction_c, r.over_limit]), [['P4', 'estimated', 111, 'yes'], ['U1', 'estimated', 66, 'no'], ['R1', 'missing_data', undefined, undefined]]);
+          const part = ref => tid('mgmt-heat-row-' + ref).locator('.bp-mgmt-row-line').first();
+          assert.match(await part('U1').textContent(), /≈ 66 °C/);
+          await part('U1').click();
+          await page.locator('.bp-v-info-title').filter({ hasText: 'footprint U1' }).waitFor();
+          await Bun.sleep(400);
+          assert.ok(!dark.equals(await board.screenshot()), 'the board is drawn with the part lit');
+          await shot('4-part-estimated');
+          await part('R1').click(); await Bun.sleep(400);
+          assert.equal(await page.locator('.bp-power-detail .bp-tone-warn').count(), 1, 'the one number missing');
+          await shot('5-part-missing-a-number');
+          await tid('mgmt-heat-find').click();
+          await tid('timeline').getByText("R1's temperature is not estimated yet").first().waitFor();
+          await tid('mgmt-heat-forget').click();
+          await tid('mgmt-heat-row-R1').waitFor({ state: 'detached' });
+          await tid('mgmt-power-row-' + HOT).locator('.bp-mgmt-row-line').first().click(); await Bun.sleep(400);
+          step('the parts have their estimates, and a missing number is asked for');
 
           // the heater's tracks made half as wide and saved: about twice the volts
           const was = of(HOT).drop_mv, text = await fs.readFile(pcb, 'utf8');

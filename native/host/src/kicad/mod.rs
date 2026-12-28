@@ -8,6 +8,7 @@ pub use bp_kicad_core::{
 pub mod ae_theme;
 pub mod gerber;
 pub mod ksim;
+pub mod heat;
 pub mod powerpanel;
 pub mod progress;
 pub mod render;

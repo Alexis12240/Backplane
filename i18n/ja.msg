@@ -5662,6 +5662,24 @@ gpui.mgmt.power.over = {n, plural, other {上限を超える配線・ビア: #}}
 gpui.mgmt.power.assumed = 銅箔{c} °C、ビア壁{um} µmと仮定。片道のみ: 戻りは別のネットです。
 gpui.mgmt.power.notcomputed = 未計算
 gpui.mgmt.power.failed = エラー
+gpui.mgmt.heat.parts = 推定温度: {n, plural, other {# 部品}}
+gpui.mgmt.heat.none = まだ推定した部品はありません。エージェントに依頼するか、部品を指定して質問してください。
+gpui.mgmt.heat.part = 部品
+gpui.mgmt.heat.watts = 電力
+gpui.mgmt.heat.junction = 推定
+gpui.mgmt.heat.junction.tip = 安定後のジャンクション温度: 推定値であり、測定値ではありません
+gpui.mgmt.heat.need.ambient = 周囲温度
+gpui.mgmt.heat.need.power = 電力
+gpui.mgmt.heat.need.resistance = 熱抵抗
+gpui.mgmt.heat.lacks = 不足: {what}
+gpui.mgmt.heat.gap = 不足
+gpui.mgmt.heat.nofrom = 出典の記載なし
+gpui.mgmt.heat.range = {lo}～{hi} °C（{rlo}～{rhi} K/W の場合）
+gpui.mgmt.heat.limit.no = 上限 {limit} °C まで {margin} °C の余裕
+gpui.mgmt.heat.limit.maybe = 範囲の高温側で上限 {limit} °C を超過
+gpui.mgmt.heat.limit.yes = 上限 {limit} °C を超過
+gpui.mgmt.heat.limit.unknown = 上限の指定がないため判定していません
+gpui.mgmt.heat.assumed = 推定値であり、測定値ではありません: 温度が安定した後の部品内部の値です。近くの部品の熱は含みません。
 gpui.keys.mgmt.power = 設計横の電源パネル: 開くまたは閉じる
 
 # streamer mode (native/gpui/src/streamer.rs)

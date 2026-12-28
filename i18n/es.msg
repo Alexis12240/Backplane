@@ -5641,6 +5641,24 @@ gpui.mgmt.power.over = {n, plural, one {# pista o vía supera su límite} other 
 gpui.mgmt.power.assumed = Supone cobre a {c} °C y {um} µm en las paredes de las vías. Solo la ida: el retorno es otra red.
 gpui.mgmt.power.notcomputed = Sin calcular
 gpui.mgmt.power.failed = Error
+gpui.mgmt.heat.parts = Temperatura estimada: {n, plural, one {# pieza} other {# piezas}}
+gpui.mgmt.heat.none = Todavía no hay ninguna pieza estimada. Pídeselo al agente, o pregúntale por una pieza.
+gpui.mgmt.heat.part = Pieza
+gpui.mgmt.heat.watts = Potencia
+gpui.mgmt.heat.junction = Estimada
+gpui.mgmt.heat.junction.tip = Temperatura de la unión ya estabilizada: es una estimación, no una medida
+gpui.mgmt.heat.need.ambient = temperatura del aire
+gpui.mgmt.heat.need.power = potencia
+gpui.mgmt.heat.need.resistance = resistencia térmica
+gpui.mgmt.heat.lacks = Falta: {what}
+gpui.mgmt.heat.gap = falta
+gpui.mgmt.heat.nofrom = sin fuente indicada
+gpui.mgmt.heat.range = Entre {lo} y {hi} °C, para {rlo} a {rhi} K/W
+gpui.mgmt.heat.limit.no = {margin} °C por debajo de su límite de {limit} °C
+gpui.mgmt.heat.limit.maybe = Supera su límite de {limit} °C en el extremo caliente del rango
+gpui.mgmt.heat.limit.yes = Supera su límite de {limit} °C
+gpui.mgmt.heat.limit.unknown = Sin límite indicado, así que no se juzga
+gpui.mgmt.heat.assumed = Estimación, no medida: el interior de la pieza ya estabilizado. No cuenta el calor de las piezas vecinas.
 gpui.keys.mgmt.power = Panel de potencia junto al diseño: abrir o cerrar
 
 # streamer mode (native/gpui/src/streamer.rs)

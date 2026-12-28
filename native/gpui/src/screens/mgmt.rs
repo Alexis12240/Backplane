@@ -48,8 +48,8 @@ pub struct Mgmt {
     pub checks: super::mgmt_checks::State,
     pub bom: super::mgmt_bom::Ui,
     pub life: super::mgmt_life::Ui,
-    /// the net pressed in the Power panel
-    pub power_sel: Option<String>,
+    /// the row pressed in the Power panel: "net" or "ref", and its name
+    pub power_sel: Option<(&'static str, String)>,
     /// a plan review link pressed (screens/linkroute.rs `Route::Plan`): its board (from the project folder), when, and whether that board was picked
     pub plan_next: Option<(String, Instant, bool)>,
     pub plan_sel: Option<String>,

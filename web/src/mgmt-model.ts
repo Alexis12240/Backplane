@@ -384,6 +384,30 @@ export interface PowerInfo {
   ask?: string;
   more?: number;
   rows?: PowerRow[];
+  heat?: { ask?: string; more?: number; rows?: HeatRow[] };
+}
+
+/** What a part's estimate needs, by the ids the hub names a gap with. */
+export type HeatNeed = "ambient" | "power" | "resistance";
+
+/** A part's temperature, estimated by the hub (kicad/heat.rs). */
+export interface HeatRow {
+  ref: string;
+  status?: "estimated" | "missing_data" | "error";
+  tone?: "" | "warn" | "bad" | "faint";
+  reason?: string;
+  ambient_c?: number;
+  watts?: number;
+  watts_from?: string;
+  rth_k_w?: number;
+  rth_range?: [number, number];
+  rth_from?: string;
+  limit_c?: number;
+  junction_c?: number;
+  junction_range_c?: [number, number];
+  over_limit?: "no" | "maybe" | "yes" | "unknown";
+  missing?: HeatNeed[];
+  ask?: string;
 }
 
 /** Three significant digits, without an exponent or trailing zeros. */
@@ -404,6 +428,11 @@ export function loadPercent(load: number): string {
 export function powerNumbers(r: PowerRow): [string, string, string] | null {
   if (r.status !== "computed" || typeof r.drop_mv !== "number" || typeof r.loss_w !== "number" || typeof r.load !== "number") return null;
   return [inUnit(r.drop_mv / 1000, "V"), inUnit(r.loss_w, "W"), loadPercent(r.load)];
+}
+
+/** A part's estimate as shown, whole degrees; null when the hub has none for it. */
+export function heatEstimate(r: HeatRow): string | null {
+  return r.status === "estimated" && typeof r.junction_c === "number" ? `≈ ${Math.round(r.junction_c)} °C` : null;
 }
 
 const KNOWN_PANELS = new Set(["bom", "checks", "power", "life", "plan", "fab"]);

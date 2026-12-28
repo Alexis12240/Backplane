@@ -5512,6 +5512,24 @@ gpui.mgmt.power.over	{n, plural, one {# track or via over its limit} other {# tr
 gpui.mgmt.power.assumed	Assumes copper at {c} °C and {um} µm on via walls. One way only: the return is a net of its own.	銅箔{c} °C、ビア壁{um} µmと仮定。片道のみ: 戻りは別のネットです。	Supone cobre a {c} °C y {um} µm en las paredes de las vías. Solo la ida: el retorno es otra red.
 gpui.mgmt.power.notcomputed	Not worked out	未計算	Sin calcular
 gpui.mgmt.power.failed	Error	エラー	Error
+gpui.mgmt.heat.parts	Estimated temperature: {n, plural, one {# part} other {# parts}}	推定温度: {n, plural, other {# 部品}}	Temperatura estimada: {n, plural, one {# pieza} other {# piezas}}
+gpui.mgmt.heat.none	No part estimated yet. Ask the agent, or ask it about one part.	まだ推定した部品はありません。エージェントに依頼するか、部品を指定して質問してください。	Todavía no hay ninguna pieza estimada. Pídeselo al agente, o pregúntale por una pieza.
+gpui.mgmt.heat.part	Part	部品	Pieza
+gpui.mgmt.heat.watts	Power	電力	Potencia
+gpui.mgmt.heat.junction	Estimate	推定	Estimada
+gpui.mgmt.heat.junction.tip	Junction temperature once it has settled: an estimate, not a measurement	安定後のジャンクション温度: 推定値であり、測定値ではありません	Temperatura de la unión ya estabilizada: es una estimación, no una medida
+gpui.mgmt.heat.need.ambient	air temperature	周囲温度	temperatura del aire
+gpui.mgmt.heat.need.power	power	電力	potencia
+gpui.mgmt.heat.need.resistance	thermal resistance	熱抵抗	resistencia térmica
+gpui.mgmt.heat.lacks	Missing: {what}	不足: {what}	Falta: {what}
+gpui.mgmt.heat.gap	missing	不足	falta
+gpui.mgmt.heat.nofrom	source not given	出典の記載なし	sin fuente indicada
+gpui.mgmt.heat.range	Between {lo} and {hi} °C, for {rlo} to {rhi} K/W	{lo}～{hi} °C（{rlo}～{rhi} K/W の場合）	Entre {lo} y {hi} °C, para {rlo} a {rhi} K/W
+gpui.mgmt.heat.limit.no	{margin} °C under its limit of {limit} °C	上限 {limit} °C まで {margin} °C の余裕	{margin} °C por debajo de su límite de {limit} °C
+gpui.mgmt.heat.limit.maybe	Over its limit of {limit} °C at the hot end of the range	範囲の高温側で上限 {limit} °C を超過	Supera su límite de {limit} °C en el extremo caliente del rango
+gpui.mgmt.heat.limit.yes	Over its limit of {limit} °C	上限 {limit} °C を超過	Supera su límite de {limit} °C
+gpui.mgmt.heat.limit.unknown	No limit given, so it is not judged	上限の指定がないため判定していません	Sin límite indicado, así que no se juzga
+gpui.mgmt.heat.assumed	Estimate, not a measurement: the inside of the part once its temperature has settled. Heat from the parts nearby is not counted.	推定値であり、測定値ではありません: 温度が安定した後の部品内部の値です。近くの部品の熱は含みません。	Estimación, no medida: el interior de la pieza ya estabilizado. No cuenta el calor de las piezas vecinas.
 gpui.keys.mgmt.power	Power panel beside the design: open or close	設計横の電源パネル: 開くまたは閉じる	Panel de potencia junto al diseño: abrir o cerrar
 gpui.streamer.account	account {n}	アカウント {n}	cuenta {n}
 gpui.streamer.project	Project {n}	プロジェクト {n}	Proyecto {n}
@@ -10781,6 +10799,24 @@ export10.why.runtime	KiCad 10 export needs a healthy Backplane KiCad runtime wit
 
     /// gpui.mgmt.power.assumed = Assumes copper at {c} °C and {um} µm on via walls. One way only: the return is a net of its own.
     static func gpui_mgmt_power_assumed(c: String, um: String) -> String { f("gpui.mgmt.power.assumed", ["c": c, "um": um]) }
+
+    /// gpui.mgmt.heat.parts = Estimated temperature: {n, plural, one {# part} other {# parts}}
+    static func gpui_mgmt_heat_parts(n: Int) -> String { f("gpui.mgmt.heat.parts", ["n": String(n)]) }
+
+    /// gpui.mgmt.heat.lacks = Missing: {what}
+    static func gpui_mgmt_heat_lacks(what: String) -> String { f("gpui.mgmt.heat.lacks", ["what": what]) }
+
+    /// gpui.mgmt.heat.range = Between {lo} and {hi} °C, for {rlo} to {rhi} K/W
+    static func gpui_mgmt_heat_range(lo: String, hi: String, rlo: String, rhi: String) -> String { f("gpui.mgmt.heat.range", ["lo": lo, "hi": hi, "rlo": rlo, "rhi": rhi]) }
+
+    /// gpui.mgmt.heat.limit.no = {margin} °C under its limit of {limit} °C
+    static func gpui_mgmt_heat_limit_no(margin: String, limit: String) -> String { f("gpui.mgmt.heat.limit.no", ["margin": margin, "limit": limit]) }
+
+    /// gpui.mgmt.heat.limit.maybe = Over its limit of {limit} °C at the hot end of the range
+    static func gpui_mgmt_heat_limit_maybe(limit: String) -> String { f("gpui.mgmt.heat.limit.maybe", ["limit": limit]) }
+
+    /// gpui.mgmt.heat.limit.yes = Over its limit of {limit} °C
+    static func gpui_mgmt_heat_limit_yes(limit: String) -> String { f("gpui.mgmt.heat.limit.yes", ["limit": limit]) }
 
     /// gpui.streamer.account = account {n}
     static func gpui_streamer_account(n: String) -> String { f("gpui.streamer.account", ["n": n]) }

@@ -19,6 +19,7 @@ import {
   formatBomAltInfo,
   formatBomComponentInfo,
   formatUtcDay,
+  heatEstimate,
   inUnit,
   isBomWriteCurrent,
   isChecksFixCurrent,
@@ -54,6 +55,8 @@ import {
   type ChecksFixSnapshot,
   type ChecksInfo,
   type FabInfo,
+  type HeatNeed,
+  type HeatRow,
   type PowerInfo,
   type PowerRow,
   type LifeInfo,
@@ -149,6 +152,7 @@ export class MgmtStrip {
   private fabStatus = "";
 
   private powerNet = "";
+  private heatPart = "";
   private powerStatus = "";
 
   constructor(panelSlot: HTMLElement, stripSlot: HTMLElement, cb: MgmtCallbacks) {
@@ -282,6 +286,7 @@ export class MgmtStrip {
       this.planCommitFields = null;
       this.fabStatus = "";
       this.powerNet = "";
+      this.heatPart = "";
       this.powerStatus = "";
       this.lifeSelectedKey = "";
       this.lifePartSamples = null;
@@ -2609,10 +2614,10 @@ export class MgmtStrip {
       el.textContent = text;
       return el;
     };
-    const send = (method: Family<"mgmt.power">, net: string): void => {
+    const send = (method: Family<"mgmt.power">, of: { net: string } | { ref: string }): void => {
       const gen = this.watchGen;
       this.powerStatus = "";
-      void this.cb.hub.rpc<{ probe?: string }>(method, { project: this.project, net }).then((r) => {
+      void this.cb.hub.rpc<{ probe?: string }>(method, { project: this.project, ...of }).then((r) => {
         if (gen === this.watchGen && r.probe) this.cb.onProbe?.(r.probe);
       }).catch((e) => {
         if (gen !== this.watchGen) return;
@@ -2674,17 +2679,123 @@ export class MgmtStrip {
       if (n) line.append(span("bp-power-num", n[0]), span("bp-power-num", n[1]), span(`bp-power-load${tone}`, n[2]));
       else line.appendChild(span(tone.trim(), r.status === "error" ? t("gpui.mgmt.power.failed", "Error") : t("gpui.mgmt.power.notcomputed", "Not worked out")));
       row.appendChild(line);
-      if (active) row.appendChild(this.powerDetail(r, span, () => send("mgmt.power.forget", r.net)));
+      if (active) row.appendChild(this.powerDetail(r, span, () => send("mgmt.power.forget", { net: r.net })));
       line.addEventListener("click", () => {
         this.powerNet = active ? "" : r.net;
+        this.heatPart = "";
         // the net is selected in KiCad and lit in the viewers
-        if (!active) send("mgmt.power.show", r.net);
+        if (!active) send("mgmt.power.show", { net: r.net });
         this.render();
       });
       listEl.appendChild(row);
     }
+    if (d.heat) this.renderHeat(listEl, d.heat, span, send);
     wrap.appendChild(listEl);
     return wrap;
+  }
+
+  /** The parts' estimated temperatures, under the nets. */
+  private renderHeat(
+    listEl: HTMLElement,
+    heat: NonNullable<PowerInfo["heat"]>,
+    span: (cls: string, text: string) => HTMLElement,
+    send: (method: Family<"mgmt.power">, of: { ref: string }) => void,
+  ): void {
+    const rows = heat.rows ?? [];
+    const button = (id: string, label: string, press: () => void): HTMLElement => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "bp-mgmt-btn";
+      btn.setAttribute("data-testid", id);
+      btn.textContent = label;
+      btn.addEventListener("click", press);
+      return btn;
+    };
+    const head = document.createElement("div");
+    head.className = "bp-mgmt-head";
+    head.appendChild(span("bp-dim bp-mgmt-flex1", t("gpui.mgmt.heat.parts", "Estimated temperature: {n} parts", { n: rows.length + (heat.more ?? 0) })));
+    const ask = heat.ask;
+    if (ask) head.appendChild(button("mgmt-heat-ask", t("gpui.mgmt.power.ask", "Ask the agent"), () => this.cb.onSendText(ask)));
+    listEl.appendChild(head);
+    if (rows.length === 0) {
+      listEl.appendChild(this.makeEmpty(t("gpui.mgmt.heat.none", "No part estimated yet. Ask the agent, or ask it about one part.")));
+      return;
+    }
+    const names = document.createElement("div");
+    names.className = "bp-mgmt-row-line bp-power-head bp-dim";
+    const est = span("bp-power-num", t("gpui.mgmt.heat.junction", "Estimate"));
+    est.title = t("gpui.mgmt.heat.junction.tip", "Junction temperature once it has settled: an estimate, not a measurement");
+    names.append(span("bp-mgmt-flex1", t("gpui.mgmt.heat.part", "Part")), span("bp-power-num", t("gpui.mgmt.heat.watts", "Power")), est);
+    listEl.appendChild(names);
+    const need: Record<HeatNeed, string> = {
+      ambient: t("gpui.mgmt.heat.need.ambient", "air temperature"),
+      power: t("gpui.mgmt.heat.need.power", "power"),
+      resistance: t("gpui.mgmt.heat.need.resistance", "thermal resistance"),
+    };
+    for (const r of rows) {
+      const active = this.heatPart === r.ref;
+      const tone = r.tone ? ` bp-tone-${r.tone}` : "";
+      const row = document.createElement("div");
+      row.className = "bp-mgmt-row" + (active ? " active" : "");
+      row.setAttribute("data-testid", `mgmt-heat-row-${r.ref}`);
+      const line = document.createElement("div");
+      line.className = "bp-mgmt-row-line";
+      const shown = heatEstimate(r);
+      if (shown) line.append(span("bp-mgmt-flex1", r.ref), span("bp-power-num", inUnit(r.watts ?? 0, "W")), span(`bp-power-num${tone}`, shown));
+      else {
+        const lacks = (r.missing ?? []).map((m) => need[m]).join(", ");
+        line.append(span("bp-heat-ref", r.ref), span(`bp-mgmt-flex1 bp-heat-lacks${tone}`, r.status === "error" ? t("gpui.mgmt.power.failed", "Error") : t("gpui.mgmt.heat.lacks", "Missing: {what}", { what: lacks })));
+      }
+      row.appendChild(line);
+      if (active) {
+        const box = this.heatDetail(r, need, span);
+        const acts = document.createElement("div");
+        acts.className = "bp-heat-acts";
+        const find = r.ask;
+        if (find) acts.appendChild(button("mgmt-heat-find", t("gpui.mgmt.power.ask", "Ask the agent"), () => this.cb.onSendText(find)));
+        acts.appendChild(button("mgmt-heat-forget", t("common.remove", "Remove"), () => send("mgmt.power.forget", { ref: r.ref })));
+        box.appendChild(acts);
+        row.appendChild(box);
+      }
+      line.addEventListener("click", () => {
+        this.heatPart = active ? "" : r.ref;
+        this.powerNet = "";
+        // the part is selected in KiCad and lit in the viewers
+        if (!active) send("mgmt.power.show", { ref: r.ref });
+        this.render();
+      });
+      listEl.appendChild(row);
+    }
+  }
+
+  /** A pressed part's three numbers with their sources (or that one is missing), its range, its limit, and what the estimate leaves out. */
+  private heatDetail(r: HeatRow, need: Record<HeatNeed, string>, span: (cls: string, text: string) => HTMLElement): HTMLElement {
+    const box = document.createElement("div");
+    box.className = "bp-power-detail bp-dim";
+    const say = (text: string, cls = ""): void => { box.appendChild(span(cls, text)); };
+    if (r.reason) { say(r.reason, "bp-tone-bad"); return box; }
+    const given: Array<[HeatNeed, string | null, string | null]> = [
+      ["ambient", r.ambient_c == null ? null : `${threeDigits(r.ambient_c)} °C`, null],
+      ["power", r.watts == null ? null : inUnit(r.watts, "W"), r.watts_from ?? ""],
+      ["resistance", r.rth_k_w == null ? null : `${threeDigits(r.rth_k_w)} K/W`, r.rth_from ?? ""],
+    ];
+    for (const [id, value, from] of given) {
+      const el = document.createElement("div");
+      el.className = "bp-mgmt-row-line";
+      el.append(span("bp-mgmt-flex1", need[id]), value ? span("", value) : span("bp-tone-warn", t("gpui.mgmt.heat.gap", "missing")));
+      box.appendChild(el);
+      if (value && from !== null) say(from || t("gpui.mgmt.heat.nofrom", "source not given"), "bp-mgmt-faint");
+    }
+    if (r.status !== "estimated") return box;
+    const [span2, rth] = [r.junction_range_c, r.rth_range];
+    if (span2 && rth) say(t("gpui.mgmt.heat.range", "Between {lo} and {hi} °C, for {rlo} to {rhi} K/W", { lo: Math.round(span2[0]), hi: Math.round(span2[1]), rlo: threeDigits(rth[0]), rhi: threeDigits(rth[1]) }));
+    const limit = threeDigits(r.limit_c ?? 0);
+    if (r.over_limit === "yes") say(t("gpui.mgmt.heat.limit.yes", "Over its limit of {limit} °C", { limit }), "bp-tone-warn");
+    else if (r.over_limit === "maybe") say(t("gpui.mgmt.heat.limit.maybe", "Over its limit of {limit} °C at the hot end of the range", { limit }), "bp-tone-warn");
+    else if (r.over_limit === "no") say(t("gpui.mgmt.heat.limit.no", "{margin} °C under its limit of {limit} °C", { margin: threeDigits((r.limit_c ?? 0) - (r.junction_c ?? 0)), limit }));
+    else say(t("gpui.mgmt.heat.limit.unknown", "No limit given, so it is not judged"));
+    say(t("gpui.mgmt.heat.assumed", "Estimate, not a measurement: the inside of the part once its temperature has settled. Heat from the parts nearby is not counted."), "bp-mgmt-faint");
+    return box;
   }
 
   /** A pressed net's loads, its most loaded piece, why it has no number, and what was assumed. */

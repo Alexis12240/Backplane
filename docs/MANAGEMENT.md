@@ -118,7 +118,7 @@ the rest). A row: `{id, source, severity, rule, title, names, doc}`.
 Volts and watts lost in the board's copper, a row a net (`kicad/powerpanel.rs`; the sums are `kicad_copper`'s, `docs/kicad-copper.md`).
 
 `{badge, board, ask, more, rows: [{net, source, amps, status, tone, reason, drop_mv, worst, loads: [{pad, amps, drop_mv}], more_loads,
-loss_w, most_loaded: {what, amps, limit_amps, loss_w}, load, over, warnings, copper_c, plating_um}]}`
+loss_w, most_loaded: {what, amps, limit_amps, loss_w}, load, over, warnings, copper_c, plating_um}], heat}`
 
 - A row is the last question an agent asked `kicad_copper` about that net on the project's board (`keep: false` asks without a row). The hub
   keeps the question, never the answer (`<home>/mgmt/power/<digest>.json`, at most 40 nets, the oldest dropped), and works every row out
@@ -126,9 +126,14 @@ loss_w, most_loaded: {what, amps, limit_amps, loss_w}, load, over, warnings, cop
 - `status`: `computed`; `not_computed` (a plane or a drawn shape carries part of the current: `reason`, and no number); `error` (the pads are
   no longer joined, or are gone: `reason`). `drop_mv` is the worst load's (`worst`), `load` the most loaded track's or via's current over its
   limit, `over` how many are over theirs.
-- Order: errors, then the most loaded net first, what was not worked out last. The badge counts errors (`bad`) and nets over a limit (`warn`).
-- `mgmt.power.show {project, net}` selects the net in the open KiCad and lights it in the viewers (`editor.kicad.select`'s answer);
-  `mgmt.power.forget {project, net}` drops the row. `ask` is what "Ask the agent" sends as the person's message.
+- Order: errors, then the most loaded net first, what was not worked out last. The badge counts errors (`bad`) and nets and parts over a limit (`warn`).
+- `heat`: the parts' estimated temperatures, `{ask, more, rows: [{ref, status, tone, reason, watts, watts_from, ambient_c, rth_k_w, rth_range,
+  rth_from, limit_c, junction_c, junction_range_c, over_limit, missing, ask}]}`. A row is the last question asked with `kicad_heat`
+  (`docs/kicad-heat.md`) about that part, kept like a net's. `status`: `estimated`; `missing_data` (`missing` names what was not given, of
+  `ambient`, `power`, `resistance`; no temperature; `ask` is the request to find it); `error` (the part is gone from the board). Order: errors,
+  parts over their limit, the hottest first, what lacks a number last. A client always shows the temperature as an estimate.
+- `mgmt.power.show {project, net | ref}` selects the net or part in the open KiCad and lights it in the viewers (`editor.kicad.select`'s answer);
+  `mgmt.power.forget {project, net | ref}` drops the row. `ask` is what "Ask the agent" sends as the person's message.
 - Drawn by the desktop and the web client. The phone apps have the data and the calls and no view of it yet.
 
 ## Adding a panel
@@ -159,5 +164,5 @@ While KiCad has the keyboard, its keys are KiCad's.
 
 ## Tests
 
-`kicad::{mgmt, bompanel, bomedit, parts, parthist, lifepanel, powerpanel}`, `mcpx::health` (hub); `screens::{mgmt, mgmt_bom, mgmt_life, mgmt_power}` (client);
+`kicad::{mgmt, bompanel, bomedit, parts, parthist, lifepanel, powerpanel, heat}`, `mcpx::health` (hub); `screens::{mgmt, mgmt_bom, mgmt_life, mgmt_power}` (client);
 `test/kicad_embed/embed_mgmt_e2e.sh` (stand-in parts server: `test/kicad_embed/lib/pcbparts_stub.py`).

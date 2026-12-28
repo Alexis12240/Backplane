@@ -2030,7 +2030,7 @@ impl PolicyState {
             }
 
             // Hardware / KiCad / Altium / SolidCraft / Plan
-            "viewer_show" | "viewer_render" | "kicad_ipc_status" | "kicad_copper" | "altium_status"
+            "viewer_show" | "viewer_render" | "kicad_ipc_status" | "kicad_copper" | "kicad_heat" | "altium_status"
             | "review_comments" | "plan_get" | "fab_profile" | "gerber_verify" => {
                 self.check_capability(Capability::BoardsRead)
             }

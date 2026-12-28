@@ -1,11 +1,11 @@
 use super::*;
 use crate::{hub::Cfg, presenter::Canned};
 
-/// Pads A.1 and B.1 on net P, 100 mm apart on 1 oz copper, joined by a track `w` mm wide (none at 0).
+/// Pads A.1 and B.1 on net P, 100 mm apart on 1 oz copper, joined by a track `w` mm wide (none at 0), and a part U1 off to the side.
 fn pcb(w: f64) -> String {
     let pad = |r: &str, x: f64| format!("(footprint \"x\" (layer \"F.Cu\") (at {x} 0) (property \"Reference\" \"{r}\") (pad \"1\" smd rect (at 0 0) (size 0.2 0.2) (layers \"F.Cu\") (net \"P\")))");
     let track = if w > 0.0 { format!("(segment (start 0 0) (end 100 0) (width {w}) (layer \"F.Cu\") (net \"P\"))") } else { String::new() };
-    format!("(kicad_pcb (general (thickness 1.6)) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal)) (setup (stackup (layer \"F.Cu\" (type \"copper\") (thickness 0.035)) (layer \"dielectric 1\" (type \"core\") (thickness 1.51)) (layer \"B.Cu\" (type \"copper\") (thickness 0.035)))) {} {} {track})", pad("A", 0.0), pad("B", 100.0))
+    format!("(kicad_pcb (general (thickness 1.6)) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal)) (setup (stackup (layer \"F.Cu\" (type \"copper\") (thickness 0.035)) (layer \"dielectric 1\" (type \"core\") (thickness 1.51)) (layer \"B.Cu\" (type \"copper\") (thickness 0.035)))) {} {} {track} (footprint \"x\" (layer \"F.Cu\") (at 50 50) (property \"Reference\" \"U1\")))", pad("A", 0.0), pad("B", 100.0))
 }
 fn q(net: &str) -> Value { json!({"net": net, "source": "A.1", "loads": [{"pad": "B.1", "amps": 1.0}], "copper_c": 20.0, "plating_um": 20.0}) }
 fn solved(load: f64) -> Value {
@@ -14,11 +14,11 @@ fn solved(load: f64) -> Value {
 }
 
 #[test] fn power_keeps_the_last_question_of_each_net() {
-    let mut a = keep(vec![], &q("P")); a = keep(a, &q("GND"));
+    let mut a = keep(Of::Nets, vec![], &q("P")); a = keep(Of::Nets, a, &q("GND"));
     let mut again = q("P"); again["source"] = json!("J1.1");
-    a = keep(a, &again);
+    a = keep(Of::Nets, a, &again);
     assert_eq!(a, [q("GND"), again]);
-    for i in 0..MAX_NETS { a = keep(a, &q(&format!("N{i}"))) }
+    for i in 0..MAX_NETS { a = keep(Of::Nets, a, &q(&format!("N{i}"))) }
     assert_eq!((a.len(), a[0]["net"].as_str()), (MAX_NETS, Some("N0")), "the oldest go");
     // a kept question is one the tool takes again
     let k = copper::ask(&q("P")).unwrap(); assert_eq!(kept(&k), q("P"));
@@ -33,22 +33,44 @@ fn solved(load: f64) -> Value {
 }
 #[test] fn power_what_needs_the_person_is_first_and_counted() {
     let rows = vec![row(&q("plane"), &Ok(json!({"status": "not_computed", "reason": "", "warnings": []}))), row(&q("fine"), &Ok(solved(0.2))), row(&q("hot"), &Ok(solved(2.0))), row(&q("cut"), &Err("cut".into()))];
-    let d = data("/b.kicad_pcb", rows.clone());
+    let d = data("/b.kicad_pcb", rows.clone(), vec![]);
     assert_eq!(d["rows"].as_array().unwrap().iter().map(|r| r["net"].as_str().unwrap()).collect::<Vec<_>>(), ["cut", "hot", "fine", "plane"]);
     assert_eq!(d["badge"], json!({"n": 2, "tone": "bad"}));
-    assert_eq!(data("", rows[..2].to_vec())["badge"], json!({"n": 0, "tone": ""}));
+    assert_eq!(data("", rows[..2].to_vec(), vec![])["badge"], json!({"n": 0, "tone": ""}));
 }
 #[test] fn power_the_published_value_is_bounded() {
     let mut big = solved(0.5);
     big["warnings"] = json!(vec!["w".repeat(400); 9]);
     big["loads"] = json!((0..30).map(|i| json!({"pad": format!("U{i}.{}", "9".repeat(100)), "amps": 1.0, "drop_mv": i})).collect::<Vec<_>>());
     let rows: Vec<Value> = (0..MAX_NETS).map(|i| row(&q(&format!("{i}{}", "n".repeat(190))), &Ok(big.clone()))).collect();
-    let d = data("/b.kicad_pcb", rows.clone());
+    let d = data("/b.kicad_pcb", rows.clone(), vec![]);
     assert!(d.to_string().len() <= MAX_BYTES); assert_eq!(d["more"], 0, "the rows are kept, their lists shortened");
     assert_eq!((d["rows"][0]["loads"].as_array().unwrap().len(), d["rows"][0]["more_loads"].as_u64()), (1, Some(29)));
     let huge: Vec<Value> = rows.into_iter().map(|mut r| { r["reason"] = json!("x".repeat(4000)); r }).collect();
-    let d = data("", huge); let left = d["rows"].as_array().unwrap().len();
+    let d = data("", huge, vec![]); let left = d["rows"].as_array().unwrap().len();
     assert!(d.to_string().len() <= MAX_BYTES && left > 0); assert_eq!(d["more"], MAX_NETS - left);
+}
+fn hot(part: &str, tj: f64, over: &str) -> Value { heat_row(&json!({"ref": part}), &Ok(json!({"status": "estimated", "junction_c": tj, "over_limit": over}))) }
+#[test] fn power_a_part_without_a_number_says_which_and_asks_for_it() {
+    let q = json!({"ref": "U1", "watts": 0.8});
+    let b = extract::pcb(pcb(1.0).as_bytes()).unwrap();
+    let r = heat_row(&q, &heat::ask(&q).and_then(|k| heat::answer(&b, &k)));
+    assert_eq!((&r["status"], &r["tone"], &r["missing"], &r["watts"]), (&json!("missing_data"), &json!("faint"), &json!(["ambient", "resistance"]), &json!(0.8)));
+    assert!(r["junction_c"].is_null(), "no number");
+    let ask = r["ask"].as_str().unwrap(); assert!(ask.contains("ambient_c") && ask.contains("rth_k_w") && !ask.contains("(watts)"), "{ask}");
+    let gone = json!({"ref": "U9"}); assert_eq!(heat_row(&gone, &heat::ask(&gone).and_then(|k| heat::answer(&b, &k)))["tone"], "bad");
+    assert!(hot("U1", 60.0, "no")["ask"].is_null());
+}
+#[test] fn power_parts_over_their_limit_are_first_and_counted() {
+    let missing = heat_row(&json!({"ref": "U5"}), &Ok(json!({"status": "missing_data", "missing": [{"id": "power"}]})));
+    let parts = vec![missing, hot("U1", 60.0, "no"), hot("U2", 90.0, "unknown"), hot("U3", 80.0, "maybe"), hot("U4", 140.0, "yes")];
+    let d = data("/b.kicad_pcb", vec![row(&q("over"), &Ok(solved(2.0)))], parts.clone());
+    assert_eq!(d["heat"]["rows"].as_array().unwrap().iter().map(|r| r["ref"].as_str().unwrap()).collect::<Vec<_>>(), ["U4", "U3", "U2", "U1", "U5"]);
+    assert_eq!(d["badge"], json!({"n": 3, "tone": "warn"}), "one net and two parts");
+    let long: Vec<Value> = (0..MAX_NETS).map(|i| { let mut r = hot(&format!("U{i}"), 60.0, "no"); r["watts_from"] = json!("\u{1}".repeat(160)); r["rth_from"] = r["watts_from"].clone(); r }).collect();
+    let nets = (0..MAX_NETS).map(|i| { let mut r = row(&q(&format!("N{i}")), &Ok(solved(0.5))); r["reason"] = json!("x".repeat(4000)); r }).collect();
+    let d = data("", nets, long); let left = d["heat"]["rows"].as_array().unwrap().len();
+    assert!(d.to_string().len() <= MAX_BYTES && left > 0 && !d["rows"].as_array().unwrap().is_empty()); assert_eq!(d["heat"]["more"], MAX_NETS - left);
 }
 #[test] fn power_a_save_is_read_once_it_has_rested() {
     let mut s = Shown { at: 0, seen: "1".into(), done: "1|[]".into() };
@@ -80,11 +102,23 @@ async fn panel(hub: &Arc<Hub>, pro: &str, ok: impl Fn(&Value) -> bool) -> Value 
 
     let mut a = q("P"); a["path"] = json!(file("b.kicad_pcb"));
     let mut what_if = a.clone(); what_if["keep"] = json!(false);
-    let (ok, v) = tool(&hub, &what_if).await; assert!(ok && v["panel"].is_null(), "{v}"); assert!(load(&home, &pro).is_empty());
-    let mut wrong = a.clone(); wrong["net"] = json!("NO"); assert!(!tool(&hub, &wrong).await.0); assert!(load(&home, &pro).is_empty(), "an error is not kept");
+    let (ok, v) = tool(&hub, &what_if).await; assert!(ok && v["panel"].is_null(), "{v}"); assert!(load(&home, &pro, Of::Nets).is_empty());
+    let mut wrong = a.clone(); wrong["net"] = json!("NO"); assert!(!tool(&hub, &wrong).await.0); assert!(load(&home, &pro, Of::Nets).is_empty(), "an error is not kept");
     let (ok, v) = tool(&hub, &a).await; assert!(ok, "{v}"); assert!(v["panel"].is_string());
     let first = panel(&hub, &pro, |v| v["rows"][0]["net"] == "P").await;
     assert_eq!(first["rows"][0]["drop_mv"], v["loads"][0]["drop_mv"], "the tool's own number");
+
+    // a part asked about is a row beside the net's, also with a number missing, and goes on its own
+    let heat = json!({"path": file("b.kicad_pcb"), "ref": "U1", "watts": 0.8, "ambient_c": 30});
+    let (ok, v) = heat_tool(&hub, &heat).await; assert!(ok && v["panel"].is_string(), "{v}");
+    let two = panel(&hub, &pro, |v| v["heat"]["rows"][0]["status"] == "missing_data").await; assert_eq!(two["rows"], first["rows"], "the nets are kept");
+    let mut all = heat.clone(); all["rth_k_w"] = json!(45); assert!(heat_tool(&hub, &all).await.0);
+    let done = panel(&hub, &pro, |v| v["heat"]["rows"][0]["status"] == "estimated").await["heat"]["rows"].clone();
+    assert_eq!((done.as_array().unwrap().len(), done[0]["junction_c"].as_f64()), (1, Some(66.0)));
+    let one = |m: &'static str| { let (hub, pro) = (hub.clone(), pro.clone()); async move { PowerRpc.call(&hub, &Caller { gen: "g".into(), client: 1 }, &json!(1), m, &json!({"project": pro, "ref": "U1"})).await.remove(0) } };
+    let lit = one("mgmt.power.show").await; assert!(lit["result"]["probe"].as_str().is_some_and(|p| p.contains("ref=U1")), "{lit}");
+    assert_eq!(one("mgmt.power.forget").await["ok"], true);
+    let first = panel(&hub, &pro, |v| v["heat"]["rows"] == json!([])).await; assert_eq!(first["rows"].as_array().unwrap().len(), 1);
 
     // a half-written board changes nothing; the track half as wide loses twice the volts; cut, the row says so
     let drop = first["rows"][0]["drop_mv"].as_f64().unwrap();
