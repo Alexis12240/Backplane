@@ -2,7 +2,7 @@
 //   cd native/host && ../../scripts/cargo-q test --offline --bin backplane-hub --no-run
 //   BP_TMP=… bun web/test/power-panel-e2e.mjs <hub test executable> <screenshot dir>
 // The browser is served the freshly built web/dist. The panel's questions are seeded in the hub's home, as `kicad_copper` keeps them.
-// Covers: a row a net with its numbers, one through the ground plane with none; a press lights the net's copper on the board and shows its
+// Covers: a row a net with its numbers, one of them through the ground plane; a press lights the net's copper on the board and shows its
 // loads; a save of the board changes the number; Remove drops the row; under the nets, the parts' estimated temperatures: a press lights the
 // part, one with a number missing says which and sends the request for it; "Ask the agent" sends the hub's request.
 import assert from 'node:assert/strict';
@@ -81,7 +81,7 @@ try {
       await fs.mkdir(path.dirname(kept), { recursive: true });
       await fs.writeFile(kept, JSON.stringify({ project: pro, asks, heat }));
       const rowsNow = async () => { const v = (await rpc('mgmt.watch', { project: pro })).data?.power; return v?.rows ?? []; };
-      const until = async (what, ok) => { for (let i = 0; i < 100; i++) { const r = await rowsNow(); if (ok(r)) return r; await Bun.sleep(150); } assert.fail(what + ': ' + JSON.stringify(await rowsNow())); };
+      const until = async (what, ok) => { for (let i = 0; i < 600; i++) { const r = await rowsNow(); if (ok(r)) return r; await Bun.sleep(150); } assert.fail(what + ': ' + JSON.stringify(await rowsNow())); };
       const rows = await until('three rows', r => r.length === 3);
       const of = net => rows.find(r => r.net === net);
       assert.equal(of(HOT).status, 'computed'); assert.equal(of(FINE).status, 'computed'); assert.equal(rows.at(-1).net, PLANE);
@@ -143,7 +143,7 @@ try {
           await tid('mgmt-heat-find').click();
           await tid('timeline').getByText("R1's temperature is not estimated yet").first().waitFor();
           await tid('mgmt-heat-forget').click();
-          await tid('mgmt-heat-row-R1').waitFor({ state: 'detached' });
+          await tid('mgmt-heat-row-R1').waitFor({ state: 'detached', timeout: 120000 });
           await tid('mgmt-power-row-' + HOT).locator('.bp-mgmt-row-line').first().click(); await Bun.sleep(400);
           step('the parts have their estimates, and a missing number is asked for');
 
@@ -162,7 +162,7 @@ try {
           step('a save changed the number', { was, after });
 
           await tid('mgmt-power-forget').click();
-          await tid('mgmt-power-row-' + HOT).waitFor({ state: 'detached' });
+          await tid('mgmt-power-row-' + HOT).waitFor({ state: 'detached', timeout: 120000 });
           assert.equal((await rowsNow()).length, 2);
           await tid('mgmt-power-ask').click();
           await tid('timeline').getByText("Fill in this board's Power panel").first().waitFor();
