@@ -17,6 +17,7 @@ pub mod cef;
 pub mod cef_page;
 pub mod demo;
 pub mod downloads;
+pub mod heatfilm;
 pub mod layers;
 pub mod native_child;
 pub mod studio;

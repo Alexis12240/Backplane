@@ -2319,8 +2319,8 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     showHeatFilm(next: HeatFilm | null) {
       film = next;
       if (!film || (solid3d && (page === "3d" || page === "split"))) { drawFilm(); return; }
-      page = "3d";
-      void startWatch(false, true);
+      // the 3D page shows another renderer, or has not drawn yet: it starts again on the one that can show the film
+      if (page === "3d" || page === "split") void startWatch(false, true);
     },
     close() {
       watchGen++;

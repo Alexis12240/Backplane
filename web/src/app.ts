@@ -1504,7 +1504,10 @@ function mountApp(): void {
       viewerController?.showNetMap?.(map);
       secondaryViewerController?.showNetMap?.(map);
     },
-    onHeatFilm: (film) => { viewerController?.showHeatFilm?.(film); },
+    onHeatFilm: (film) => {
+      if (film && activeRailKind !== "3d" && activeRailKind !== "split") openViewer("3d");
+      viewerController?.showHeatFilm?.(film);
+    },
     onInsertDraft: (text) => {
       const body = text.trim();
       if (!body) return;
@@ -4300,7 +4303,10 @@ function mountPopoutApp(spec: PopoutSpec): void {
       onInsertDraft: papi.insertDraft,
       onProbe: (probe) => ctl.showProbe(probe),
       onNetMap: (map) => ctl.showNetMap(map),
-      onHeatFilm: (film) => ctl.showHeatFilm(film),
+      onHeatFilm: (film) => {
+        if (film && curKind !== "3d" && curKind !== "split") openPage("3d");
+        ctl.showHeatFilm(film);
+      },
       onOpenChange: (open) => mainRow.classList.toggle("bp-has-mgmt", open),
     });
     const watchStrip = async (): Promise<void> => {

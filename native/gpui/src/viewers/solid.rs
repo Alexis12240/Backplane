@@ -7,7 +7,7 @@
 //! the panel in device pixels (a draft while it moves). Nothing repaints while idle.
 use gpui::{prelude::*, *};
 use crate::i18n::{t, tf, trs};
-use super::raster;
+use super::{heatfilm::{self, Film, Heat}, raster};
 #[cfg(test)] use super::raster::render;
 #[path = "../../../host/crates/bp-kicad-core/src/unfold.rs"] #[allow(dead_code)] mod unfold;
 use std::sync::{atomic::{AtomicU64, Ordering}, Arc, Condvar, Mutex};
@@ -222,6 +222,11 @@ pub fn decode_part_faces(n: usize, bytes: &[u8], at: &[u8], runs: &[u8]) -> Resu
     Ok(Mesh { tris, normals, colors, center, radius: radius.max(1e-3), groups: Vec::new(), refs: Vec::new(), without: LeftOut::Nothing })
 }
 
+impl Mesh {
+    /// Which of a part frame's instances a triangle is of; None for a mesh that names none.
+    pub fn part_of(&self, tri: usize) -> Option<usize> { let per = self.tris.len().checked_div(self.refs.len())?; tri.checked_div(per).filter(|k| *k < self.refs.len()) }
+}
+
 /// The board and the parts that have come, as one model: the board's triangles (group 0) then each part frame's (group 1, 2...). Its
 /// centre and size are the board's, so arriving parts never move the camera.
 /// One layer's triangles onto a combined mesh, as fade group `g` (what `combine` does a layer).
@@ -237,12 +242,20 @@ pub fn combine(board: Option<&Mesh>, parts: &[Arc<Mesh>]) -> Option<Mesh> {
 /// The model on show in layers: the board (fade group 0) and each part frame come so far (group k + 1), each its own allocation, so a
 /// part that arrives adds itself and moves nothing already made (the GPU keeps a buffer a layer; `combine` makes one mesh of them only for
 /// the CPU's drawing). Its centre and size are the board's (else the first part's), so arriving parts never move the camera.
-pub struct Layers { pub board: Option<Arc<Mesh>>, pub parts: Vec<Arc<Mesh>>, pub center: [f32; 3], pub radius: f32 }
+pub struct Layers { pub board: Option<Arc<Mesh>>, pub parts: Vec<Arc<Mesh>>, pub center: [f32; 3], pub radius: f32, /** how warm it is drawn, or none */ pub heat: Option<Arc<Heat>> }
 impl Layers {
     pub fn of(board: Option<Arc<Mesh>>, parts: Vec<Arc<Mesh>>) -> Option<Layers> {
         let first = board.as_ref().or(parts.first())?;
         let (center, radius) = if board.is_some() { (first.center, first.radius) } else { bound(&parts) };
-        Some(Layers { board, parts, center, radius })
+        Some(Layers { board, parts, center, radius, heat: None })
+    }
+    /// Each fade group's instances' rises (the board's group has none).
+    pub fn rises(&self, h: &Heat) -> Vec<Vec<f32>> { std::iter::once(vec![]).chain(self.parts.iter().map(|p| p.refs.iter().map(|r| h.part(r)).collect())).collect() }
+    /// Each triangle's rise in `combined`: NaN for the board, whose heat is by the place.
+    fn tri_rises(&self, h: &Heat) -> Vec<f32> {
+        let mut v = vec![f32::NAN; self.board.as_ref().map_or(0, |b| b.tris.len())];
+        for p in &self.parts { v.extend((0..p.tris.len()).map(|i| p.part_of(i).map_or(f32::NAN, |k| h.part(&p.refs[k])))) }
+        v
     }
     pub fn tris(&self) -> usize { self.board.as_ref().map_or(0, |b| b.tris.len()) + self.parts.iter().map(|p| p.tris.len()).sum::<usize>() }
     /// Each layer with its fade group.
@@ -620,7 +633,7 @@ pub fn lit_layers(model: &Layers, probe: &str) -> Option<Layers> {
         }
         Arc::new(m)
     }).collect();
-    Some(Layers { board: model.board.clone(), parts, center: model.center, radius: model.radius })
+    Some(Layers { board: model.board.clone(), parts, center: model.center, radius: model.radius, heat: model.heat.clone() })
 }
 
 
@@ -706,6 +719,7 @@ impl Drawer {
         let _ = mode;
         #[cfg(any(target_os = "linux", target_os = "windows"))] {
             let mut mux = super::solid_gpu::mux().lock().unwrap_or_else(|e| e.into_inner());
+            mux.heat = model.heat.as_ref().map(|h| h.pack(&model.rises(h)));
             if mode == RendererMode::Cpu {
                 mux.forget();
             } else if let Some(res) = mux.render_layers(mode, model.tris(), &model.list(), fades, cam, w, h, back) {
@@ -713,7 +727,9 @@ impl Drawer {
             }
         }
         let mesh = self.cpu_mesh(model)?;
-        raster::render_faded(&mesh, fades, cam, w, h, ss, back, alive).map(|px| (px, "cpu"))
+        let rises = model.heat.as_ref().map(|h| model.tri_rises(h));
+        let heat = model.heat.as_deref().zip(rises.as_deref());
+        raster::render_heated(&mesh, fades, heat, cam, w, h, ss, back, alive).map(|px| (px, "cpu"))
     }
     /// The layers as one mesh for the CPU's drawing: the one made last when they are its layers, that one with the new layers appended when
     /// they are its layers and more (parts arriving: not every layer copied again a part), else made again.
@@ -805,8 +821,11 @@ pub fn stage_line(text: &str, secs: u64, about_ms: u64) -> String {
 /// What the page asks of the window: the model of this source made again (its Retry, after the hub could not make it).
 /// `Refine`: the person zoomed in on a STEP: its solids near `at` (the model's millimetres) within `r`, meshed finer (kicad.refine).
 /// `LoadBig`: the person asked for a model the hub refused for its size, read past the limit (kicad.big).
-pub enum SolidEvent { Retry, Refine(String, [f32; 3], f32), LoadBig(String), /** a click on a board's model: the reference of the part under it, "" the board or nothing */ Pick(String) }
+pub enum SolidEvent { Retry, Refine(String, [f32; 3], f32), LoadBig(String), /** a click on a board's model: the reference of the part under it, "" the board or nothing */ Pick(String), /** the film of how the board warms was put away */ FilmClosed }
 impl EventEmitter<SolidEvent> for SolidPage {}
+/// A drag along the film's bar; it draws no ghost.
+struct FilmDrag;
+impl Render for FilmDrag { fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement { div() } }
 /// Whether a source's model can be refined: a STEP's (the Mech tab's parts; a board's model is made at its finest already).
 pub fn refinable(key: &str) -> bool {
     let path = key.splitn(3, '|').nth(2).unwrap_or("").to_ascii_lowercase();
@@ -854,6 +873,8 @@ struct SolidCore {
     fit_aspect: f32,
     fitted: ([f32; 3], f32),
     refined: Vec<([f32; 3], f32)>,
+    /// the film of how the board warms, and where on its bar it is (0 to 1)
+    film: Option<(Arc<Film>, f32)>,
     view_rev: u64,
     image: Option<Arc<RenderImage>>,
     image_key: String,
@@ -877,7 +898,7 @@ impl SolidCore {
     fn new() -> Self {
         SolidCore {
             probe: String::new(), lit: None, mesh: None, key: String::new(), cam: None, touched: false, fit_aspect: 0.0,
-            fitted: ([0.0; 3], 0.0), refined: Vec::new(), view_rev: 0, image: None, image_key: String::new(),
+            fitted: ([0.0; 3], 0.0), refined: Vec::new(), film: None, view_rev: 0, image: None, image_key: String::new(),
             image_size: (0, 0), image_view_rev: 0, image_gen: 0, retired: Vec::new(), frames: 0, born: Vec::new(),
             parts: (0, 0), prev: None, restored: None, back: raster::Backdrop::DARK, renderer: RendererMode::current(), asked: (0, 0), latest: 0, on_screen: 0, floor: 0,
         }
@@ -1054,6 +1075,10 @@ impl SolidCore {
         let (mesh, cam) = (self.drawn()?, self.cam?);
         let (w, h) = target_px(panel_wh_sf.0, panel_wh_sf.1, panel_wh_sf.2, draft, draft_scale)?;
         self.asked = (w, h);
+        let mesh = match &self.film {
+            Some((f, way)) => Arc::new(Layers { board: mesh.board.clone(), parts: mesh.parts.clone(), center: mesh.center, radius: mesh.radius, heat: Some(Arc::new(f.heat(f.seconds(*way), mesh.center[2]))) }),
+            None => mesh,
+        };
         Some((self.key.clone(), mesh, cam, self.view_rev, w, h))
     }
 }
@@ -1067,6 +1092,7 @@ pub struct SolidPage {
     /** the page names the probed part beside its tools (a Split names it in its own bar: off there) */ pub names_probe: bool,
     core: SolidCore,
     drag: Option<(Drag, Point<Pixels>)>,
+    /** the film's player: which play this is (a newer one ends the last's timer), whether it runs, its place in SPEEDS, and its bar's left and width */ film_run: (u64, bool, usize), film_box: Arc<Mutex<(f32, f32)>>,
     /** whether the last picture asked for was mid-fade */
     fading: bool,
     /** the page's keys (0.14's: f/Home fit, 0-6 views, arrows turn, shift+arrows move, +/- zoom), taken when the model is pressed; the wheel's burst, to settle after it */ focus: FocusHandle, wheel: u64,
@@ -1085,7 +1111,7 @@ impl SolidPage {
                 if weak.update(cx, |this, cx| this.apply(msg, cx)).is_err() { break }
             }
         }).detach();
-        SolidPage { source_rev: 0, seen_source: None, source_subscription: None, press_btn: None, press: None, names_probe: true, core: SolidCore::new(), drag: None, fading: false, focus: cx.focus_handle(), wheel: 0, stage: None, ticking: false, draft_scale: 1.0, failed: false, retryable: None, big: false, last_retry: None, note: "No 3D model yet".into(), /* i18n-ok: the note is drawn through note_words */ inline_controls: true, worker: Worker::spawn(tx),
+        SolidPage { source_rev: 0, seen_source: None, source_subscription: None, press_btn: None, press: None, names_probe: true, core: SolidCore::new(), drag: None, film_run: (0, false, 1), film_box: Default::default(), fading: false, focus: cx.focus_handle(), wheel: 0, stage: None, ticking: false, draft_scale: 1.0, failed: false, retryable: None, big: false, last_retry: None, note: "No 3D model yet".into(), /* i18n-ok: the note is drawn through note_words */ inline_controls: true, worker: Worker::spawn(tx),
             size: Arc::new(Mutex::new([0.0, 0.0, 1.0, 0.0, 0.0])), painted: Arc::new(AtomicU64::new(0)), painted_gen: Arc::new(AtomicU64::new(0)), stats: Stats::default() }
     }
     /// The background to draw on (the setting resolved by the window): a change draws the picture again at once, the camera untouched.
@@ -1118,6 +1144,92 @@ impl SolidPage {
     pub fn set_renderer(&mut self, mode: RendererMode) { if self.core.renderer != mode { self.core.renderer = mode; self.core.bump_view(); self.ask_render(false); } }
     /// The part the hub's probe names ("" none): drawn lit on a board's model, the picture made again when it changes.
     pub fn set_probe(&mut self, r: &str) { if self.core.probe != r { self.core.probe = r.to_string(); self.core.bump_view(); self.ask_render(false); } }
+    /// The film of how the board warms, played from its start, or none for the board as it is.
+    pub fn set_film(&mut self, film: Option<&Arc<Film>>, cx: &mut Context<Self>) {
+        if self.core.film.as_ref().map(|f| Arc::as_ptr(&f.0)) == film.map(Arc::as_ptr) { return }
+        self.core.film = film.map(|f| (f.clone(), 0.0));
+        self.film_run.1 = false;
+        self.core.bump_view();
+        if film.is_some() { self.film_play(cx) } else { self.ask_render(false) }
+        cx.notify();
+    }
+    fn film_to(&mut self, way: f32, draft: bool) {
+        let Some(f) = &mut self.core.film else { return };
+        f.1 = way.clamp(0.0, 1.0);
+        self.core.bump_view();
+        self.ask_render(draft);
+    }
+    /// Plays on, from the start when it is at the end: a step whenever the last picture is in, so it goes as smoothly as this machine draws.
+    fn film_play(&mut self, cx: &mut Context<Self>) {
+        if self.core.film.as_ref().is_some_and(|f| f.1 >= 1.0) { self.film_to(0.0, true) }
+        self.film_run.0 += 1; self.film_run.1 = true;
+        let run = self.film_run.0;
+        cx.spawn(async move |weak, cx| {
+            let mut last = std::time::Instant::now();
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
+                let on = weak.update(cx, |this, cx| {
+                    let Some(way) = this.core.film.as_ref().map(|f| f.1).filter(|_| this.film_run.0 == run && this.film_run.1) else { return false };
+                    if this.core.mesh.is_none() { last = std::time::Instant::now(); return true } // it starts when there is a model to play it on
+                    if this.core.on_screen < this.core.latest && last.elapsed().as_secs_f32() < 1.0 { return true }
+                    let way = way + last.elapsed().as_secs_f32().min(0.2) / heatfilm::PLAYS * heatfilm::SPEEDS[this.film_run.2];
+                    last = std::time::Instant::now();
+                    this.film_run.1 = way < 1.0;
+                    this.film_to(way, way < 1.0);
+                    cx.notify();
+                    way < 1.0
+                });
+                if !on.unwrap_or(false) { return }
+            }
+        }).detach();
+    }
+    fn film_pause(&mut self) { if std::mem::take(&mut self.film_run.1) { self.ask_render(false) } }
+    fn film_drag(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let (left, w) = *self.film_box.lock().unwrap_or_else(|e| e.into_inner());
+        self.film_run.1 = false;
+        if w > 0.0 { self.film_to((f32::from(x) - left) / w, true); self.wheel += 1; let n = self.wheel;
+            cx.spawn(async move |weak, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
+                let _ = weak.update(cx, |this, _| if this.wheel == n { this.ask_render(false) });
+            }).detach(); }
+        cx.notify();
+    }
+    /// The film's bar, over the foot of the page: play, its speed, the time, what has happened by then in words, the hottest point and the scale.
+    fn film_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (film, way) = self.core.film.as_ref()?;
+        let s = film.seconds(*way);
+        let (text, dim, line) = (rgb(0xe6e9ef), rgb(0x9aa3b2), rgb(0x3a4456));
+        let btn = |id: &'static str, label: String| crate::ui::with_rect(div().id(id), move || id.to_string()).flex_shrink_0().px_2().h(crate::scale::tpx(TOOL_H)).flex().items_center().border_1().border_color(line).cursor_pointer()
+            .hover(|d| d.bg(rgba(0x2a3548ee))).child(label);
+        let at = self.film_box.clone();
+        let track = crate::ui::with_rect(div().id("film:time"), || "film:time".to_string()).relative().flex_1().min_w(px(80.)).h(px(20.)).cursor_pointer()
+            .child(canvas(move |b, _, _| *at.lock().unwrap_or_else(|e| e.into_inner()) = (f32::from(b.left()), f32::from(b.size.width)), |_, _, _, _| {}).absolute().size_full())
+            .child(div().absolute().left_0().right_0().top(px(8.)).h(px(4.)).bg(line).child(div().h_full().w(relative(*way)).bg(text)))
+            .child(div().absolute().top(px(3.)).left(relative(*way)).ml(px(-4.)).w(px(8.)).h(px(14.)).bg(text))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, _, cx| { cx.stop_propagation(); this.film_drag(e.position.x, cx) }))
+            .on_drag(FilmDrag, |_, _, _, cx| cx.new(|_| FilmDrag))
+            .on_drag_move(cx.listener(|this, e: &DragMoveEvent<FilmDrag>, _, cx| this.film_drag(e.event.position.x, cx)));
+        let n = film.colors.len();
+        let tick = |c: &f64| div().absolute().top(px(11.)).left(relative(((c - film.ambient) / (film.high - film.ambient)) as f32)).ml(px(-8.)).text_size(crate::scale::tpx(10.)).text_color(dim).child(format!("{c:.0}°")); // i18n-ok: a value with its unit
+        let scale = div().relative().flex_shrink_0().w(px(260.)).h(px(26.)).mx_2()
+            .child(div().absolute().top_0().left_0().right_0().h(px(9.)).flex().children((0..n).map(|i| div().flex_1().h_full().bg(heatfilm::shade(film.colors[i])))))
+            .children(film.ticks.iter().map(tick));
+        let mut note = tf("gpui.mgmt.thermal.film.note", &[]);
+        if !film.no_mass.is_empty() { note = format!("{note} {}", tf("gpui.mgmt.thermal.film.nomass", &[("what", film.no_mass.join(", ").into())])) } // i18n-ok: two sentences of the catalog
+        Some(div().id("film").absolute().left_2().right_2().bottom_2().p_2().flex().flex_col().gap_1().bg(rgba(0x161c26ee)).border_1().border_color(line).text_size(crate::scale::tpx(12.)).text_color(text).occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(div().flex().items_center().gap_2()
+                .child(btn("film:play", tf(if self.film_run.1 { "gpui.mgmt.thermal.film.pause" } else { "gpui.mgmt.thermal.film.play" }, &[])).on_click(cx.listener(|this, _, _, cx| { if this.film_run.1 { this.film_pause() } else { this.film_play(cx) } cx.notify() })))
+                .child(btn("film:speed", format!("{}×", heatfilm::SPEEDS[self.film_run.2])).tooltip(crate::keys::tip(&tf("gpui.mgmt.thermal.film.speed", &[]), "", false)).on_click(cx.listener(|this, _, _, cx| { this.film_run.2 = (this.film_run.2 + 1) % heatfilm::SPEEDS.len(); cx.notify() })))
+                .child(track)
+                .child(btn("film:close", trs("Close")).on_click(cx.listener(|_, _, _, cx| cx.emit(SolidEvent::FilmClosed)))))
+            .child(div().flex().flex_wrap().items_center().gap_x_3().gap_y_1()
+                .child(div().flex_shrink_0().w(crate::scale::tpx(110.)).text_size(crate::scale::tpx(16.)).child(heatfilm::clock(s)))
+                .child(div().flex_shrink_0().child(tf("gpui.mgmt.thermal.film.hottest", &[("c", format!("{:.0}", film.hottest_at(s)).into())])))
+                .child(div().flex_1().min_w(px(120.)).font_weight(FontWeight::BOLD).child(film.saying(s)))
+                .child(scale))
+            .child(div().text_size(crate::scale::tpx(11.)).text_color(dim).child(note)).into_any_element())
+    }
     /// A click on a board's model (a press let go where it went down): the part under it is lit and told to the window (`SolidEvent::Pick`), which
     /// makes it the board's probe; the board itself or the background clears it. A model that names no parts (a STEP, a GLB) is not picked on.
     /// A button went down: the table says what its drag does and whether its click selects.
@@ -1486,7 +1598,7 @@ impl Render for SolidPage {
         let tools = (self.inline_controls && self.core.mesh.is_some() && !making_other).then(|| {
             self.view_controls(cx).absolute().top(px(TOOL_TOP)).left_2().right_2()
         });
-        div().id("solid-page").size_full().overflow_hidden().relative().track_focus(&self.focus).key_context("Viewer").child(body).child(probe).children(tools)
+        div().id("solid-page").size_full().overflow_hidden().relative().track_focus(&self.focus).key_context("Viewer").child(body).child(probe).children(tools).children(self.core.film.is_some().then(|| self.film_bar(cx)).flatten())
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| if this.on_key(e, cx) { cx.stop_propagation() }))
             .when(self.core.image.is_some() && !making_other && !self.note.is_empty(), |d| d.child(div().absolute().bottom_2().left_2().px_2().flex().items_center().gap_2().text_size(crate::scale::tpx(12.)).text_color(rgb(0x8a93a3)).child(note_words(&self.note))
                 .children(self.failed_action(self.retryable.unwrap_or_else(|| crate::screens::panestate::is_retryable_none(&self.note)), cx))))
@@ -1827,13 +1939,31 @@ mod tests {
         let Some(mut g) = super::super::solid_gpu::Gpu::for_device(0, true) else { eprintln!("no GPU here: skipped"); return };
         let m = std::sync::Arc::new(mesh()); let (w, h) = (96, 64); let c = Camera::fitted(&m);
         let (a, b) = (g.render(&m, &c, w, h).expect("a picture"), render(&m, &c, w, h, 3, ALIVE).unwrap());
+        let worst = agree(&a, &b, w, h);
+        assert!(worst <= 4, "worst difference {worst}");
+        // and with a board's heat over it: the same cube as the board, and again as a part of a known temperature
+        let film = super::Film::read(&super::heatfilm::sample()).unwrap();
+        for part in [false, true] {
+            let named = std::sync::Arc::new(Mesh { refs: vec!["U1".into()], ..mesh() });
+            let mut l = if part { Layers::of(None, vec![named]) } else { Layers::of(Some(m.clone()), vec![]) }.unwrap();
+            l.heat = Some(std::sync::Arc::new(film.heat(100.0, 5.0)));
+            let heat = l.heat.clone().unwrap();
+            g.heat = Some(heat.pack(&l.rises(&heat)));
+            let hot = g.render_layers(&l.list(), &[1.0, 1.0], &c, w, h, &super::raster::Backdrop::DARK).unwrap();
+            let cpu = super::raster::render_heated(&l.combined().unwrap(), &[1.0, 1.0], Some((&heat, &l.tri_rises(&heat))), &c, w, h, 3, &super::raster::Backdrop::DARK, ALIVE).unwrap();
+            let worst = agree(&hot, &cpu, w, h);
+            assert!(worst <= 6 && hot != a, "part {part}: worst difference {worst}");
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "windows"))] fn agree(a: &[u8], b: &[u8], w: usize, h: usize) -> i32 {
         // inside the model, away from edges where the two anti-alias differently: within a couple of levels of each other in every channel
         let mut worst = 0; let mut seen = 0;
         for y in 1..h - 1 { for x in 1..w - 1 { let i = (y * w + x) * 4;
             let flat = |p: &[u8]| [-(w as isize) * 4, -4, 4, w as isize * 4].iter().all(|d| (0..3).all(|k| (p[(i as isize + d) as usize + k] as i32 - p[i + k] as i32).abs() < 3));
-            if !flat(&b) { continue } seen += 1;
+            if !flat(b) { continue } seen += 1;
             for k in 0..3 { worst = worst.max((a[i + k] as i32 - b[i + k] as i32).abs()); }
         } }
-        assert!(seen > 1000 && worst <= 4, "{seen} flat pixels, worst difference {worst}");
+        assert!(seen > 1000, "{seen} flat pixels");
+        worst
     }
 }

@@ -52,6 +52,8 @@ pub struct Mgmt {
     pub power_sel: Option<(&'static str, String)>,
     /// its map over the board (screens/netmap.rs)
     pub power_map: super::netmap::State,
+    /// the film of how its board warms (viewers/heatfilm.rs): the temperature it is of, the project, and the film once it is here
+    pub power_film: Option<(Value, String, Option<std::sync::Arc<crate::viewers::heatfilm::Film>>)>,
     /// a plan review link pressed (screens/linkroute.rs `Route::Plan`): its board (from the project folder), when, and whether that board was picked
     pub plan_next: Option<(String, Instant, bool)>,
     pub plan_sel: Option<String>,

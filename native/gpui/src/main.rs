@@ -345,6 +345,7 @@ impl Backplane {
             Event::Data(tag,v) if tag=="names" => { screens::xprobe::got_names(self,&v); cx.notify(); }
             Event::Data(tag,v) if tag=="xsel" => { screens::xprobe::got_select(self,&v); cx.notify(); }
             Event::Data(tag,v) if tag=="power-map" => { screens::netmap::got(self,&v); self.ui_epoch+=1; cx.notify(); }
+            Event::Data(tag,v) if tag=="power-film" => { screens::mgmt_power::got_film(self,&v,cx); self.ui_epoch+=1; cx.notify(); }
             Event::Data(tag,v) if tag=="xsel-tap" => { eprintln!("GPUI_LOG {}",serde_json::json!({"event":"xprobe_tap","ok":v["ok"],"kicad":v["kicad"],"found":v["found"],"error":v["error"]})); }
             #[cfg(feature = "dev-profile")] Event::Data("dev-profile", v) => devprof::hub_report(v),
             Event::Data("composer-launch", v) => {

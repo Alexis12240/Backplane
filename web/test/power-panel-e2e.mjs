@@ -179,9 +179,10 @@ try {
           step('the maps draw, and leave the camera where it was');
 
           // how the board warms, played on the 3D view: the picture changes with the time, and closing it leaves the board as it is
-          await tid('mgmt-power-film').click(); await tid('viewer-heat-film').waitFor({ timeout: 60000 });
+          await tid('mgmt-power-film').click(); await tid('viewer-heat-film').waitFor({ timeout: 300000 }); // (a test build of the hub is slow at it)
           await tid('heat-film-play').click(); await Bun.sleep(4000);
-          const solid = tid('viewer-pane').locator('canvas').first();
+          const stage = await tid('viewer-pane').locator('canvas').first().boundingBox();
+          const solid = { screenshot: () => page.screenshot({ clip: { ...stage, height: stage.height * 0.7 } }) }; // (above the film's bar)
           const at = async way => { await tid('heat-film-time').evaluate((e, w) => { e.value = String(w); e.dispatchEvent(new Event('input')); }, way); await Bun.sleep(400); return solid.screenshot(); };
           const cold = await at(0); assert.equal(await tid('heat-film-clock').textContent(), '0 s');
           const soon = await at(250); await shot('9-warming'); const end = await at(1000); await shot('10-warm');

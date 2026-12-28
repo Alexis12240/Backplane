@@ -1347,11 +1347,12 @@ impl Backplane {
         for page in self.screens.retired_solids.drain(..) { page.update(cx, |p, _| p.release(window)); }
         let back = self.local.viewer_backdrop(self.light()); back.make_current();
         let renderer = self.local.renderer_mode(); renderer.make_current();
-        if let Some(s) = self.screens.active_solid().cloned() { let (part, split) = (crate::screens::plotview::probed_part(self), self.data["thread"]["viewer"]["open"] == "split"); s.update(cx, |p, _| { p.set_backdrop(back); p.set_renderer(renderer); p.set_probe(&part); p.names_probe = !split; }); }
+        if let Some(s) = self.screens.active_solid().cloned() { let (part, split) = (crate::screens::plotview::probed_part(self), self.data["thread"]["viewer"]["open"] == "split"); let film = self.screens.mgmt.film(); s.update(cx, |p, cx| { p.set_backdrop(back); p.set_renderer(renderer); p.set_probe(&part); p.set_film(film.as_ref(), cx); p.names_probe = !split; }); }
         if crate::screens::viewer::is_tiled(&self.data["thread"]["viewer"]) {
             let part = crate::screens::plotview::probed_part(self);
+            let film = self.screens.mgmt.film();
             for page in self.screens.tile_solids() {
-                page.update(cx, |p, _| { p.set_backdrop(back); p.set_renderer(renderer); p.set_probe(&part); p.collect(window); });
+                page.update(cx, |p, cx| { p.set_backdrop(back); p.set_renderer(renderer); p.set_probe(&part); p.set_film(film.as_ref(), cx); p.collect(window); });
             }
         }
         for (slot, page) in &self.screens.solids {

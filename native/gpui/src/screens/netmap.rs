@@ -3,7 +3,7 @@
 //! source, the loads and the peak marked, and a legend. Paint only: the camera and what is lit stay as they are. The web draws the same (net-map.ts).
 use super::{mgmt_power::{three, unit}, plot::View, plotview::{outline, TessKey}};
 use crate::{hub::Command, i18n::tf, screens::settings::Secret, viewers::layers::{plan, Masks}, Backplane};
-use gpui::{prelude::*, *};
+use gpui::*;
 use serde_json::{json, Value};
 use std::{rc::Rc, time::{Duration, Instant}};
 
@@ -24,7 +24,7 @@ pub enum What { Source(String), Load(String, f64, f64), Peak(f64), Part(String, 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind { Voltage, Current, /** of the whole board: its net is empty */ Temperature }
 pub struct Mark { pub at: (f32, f32), pub what: What }
-pub struct Map { pub net: String, pub kind: Kind, /** how solid the paint is: less than 1 for a map that covers the board */ pub opacity: f32, pub air: f64, pub steps: Vec<f64>, /** the legend's numbers and their places on it */ pub ticks: Vec<(f64, f32)>, pub peak: f64, dark: Vec<u32>, light: Vec<u32>, /** back to front */ pub layers: Vec<Layer>, pub marks: Vec<Mark> }
+pub struct Map { pub net: String, pub kind: Kind, /** how solid the paint is: less than 1 for a map that covers the board */ pub opacity: f32, pub air: f64, pub steps: Vec<f64>, /** the legend's numbers and their places on it */ pub ticks: Vec<(f64, f32)>, dark: Vec<u32>, light: Vec<u32>, /** back to front */ pub layers: Vec<Layer>, pub marks: Vec<Mark> }
 
 impl Map {
     pub fn read(v: &Value) -> Option<Map> {
@@ -39,7 +39,7 @@ impl Map {
             Some(Mark { at: (m["at"][0].as_f64()? as f32, m["at"][1].as_f64()? as f32), what })
         }).collect();
         let kind = match v["kind"].as_str()? { "voltage" => Kind::Voltage, "current" => Kind::Current, "temperature" => Kind::Temperature, _ => return None };
-        let m = Map { net: v["net"].as_str()?.into(), kind, opacity, air: v["ambient_c"].as_f64().unwrap_or(0.0), steps: v["steps"].as_array()?.iter().filter_map(Value::as_f64).collect(), ticks: v["ticks"].as_array().into_iter().flatten().filter_map(|t| Some((t[0].as_f64()?, t[1].as_f64()? as f32))).collect(), peak: v["peak"].as_f64()?, dark: colours("dark"), light: colours("light"), layers, marks };
+        let m = Map { net: v["net"].as_str()?.into(), kind, opacity, air: v["ambient_c"].as_f64().unwrap_or(0.0), steps: v["steps"].as_array()?.iter().filter_map(Value::as_f64).collect(), ticks: v["ticks"].as_array().into_iter().flatten().filter_map(|t| Some((t[0].as_f64()?, t[1].as_f64()? as f32))).collect(), dark: colours("dark"), light: colours("light"), layers, marks };
         (!m.steps.is_empty() && m.dark.len() == m.steps.len() && m.light.len() == m.steps.len()).then_some(m)
     }
     fn colours(&self, light: bool) -> &[u32] { if light { &self.light } else { &self.dark } }
@@ -50,7 +50,7 @@ impl Map {
             What::Load(pad, volts, amps) => format!("{pad} {}", if self.kind == Kind::Voltage { unit(*volts, "V") } else { unit(*amps, "A") }), // i18n-ok: a pad and a value with its unit
             What::Peak(p) if self.kind == Kind::Temperature => format!("≈ {p:.0} °C"),
             What::Peak(p) => self.value(*p),
-            What::Part(name, c) => format!("{name} ≈ {c:.0} °C"),
+            What::Part(name, c) => format!("{name} ≈ {c:.0} °C"), // i18n-ok: a part and a value with its unit
         }
     }
     /// What stands beside the legend's ramp, and where (0 its foot, 1 its top): the foot of one that does not begin at zero holds all that is less, too.

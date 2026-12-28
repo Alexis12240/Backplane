@@ -64,5 +64,5 @@ the watts given, not measured.
 - `events`, in order: the part that `warms` first, and each that passes its `limit` (the `limit_c` of its `kicad_heat`).
 - `colors`, `ticks` and `high` are the scale, the same for the whole film.
 
-The web draws it on the 3D board, with a bar to play it, move through it and set its speed. A part is painted with the temperature under its
-pads; inside, it is hotter. The desktop has the map and not the film yet.
+The web and the desktop draw it on the 3D board, with a bar to play it, move through it and set its speed. A part is painted with the
+temperature under its pads; inside, it is hotter. The phone apps have the call and no view of it yet.

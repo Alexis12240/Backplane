@@ -2882,20 +2882,23 @@ export class MgmtStrip {
 
   /** The film of how the board warms: worked out by the hub when it is asked for, and played on the 3D board. */
   private filmAsked = false;
-  private filmOf: PowerInfo | null | undefined = null;
+  private filmOf = "";
+  /** The temperature a film is of, by what it says: the panel's data comes again for other reasons, too. */
+  private warmth(): string { return JSON.stringify(this.getPanelData<PowerInfo>("power")?.thermal ?? null); }
   private askFilm(): void {
     this.filmAsked = true;
     this.powerStatus = "";
-    const of = this.getPanelData<PowerInfo>("power");
-    void this.cb.hub.rpc<HeatFilm>("mgmt.power.film", { project: this.project }).then((film) => {
-      if (this.getPanelData<PowerInfo>("power") === of) { this.filmOf = of; this.cb.onHeatFilm?.(film); }
+    this.render();
+    const of = this.warmth();
+    void this.cb.hub.rpc<HeatFilm>("mgmt.power.film", { project: this.project }, 300_000).then((film) => {
+      if (this.warmth() === of) { this.filmOf = of; this.cb.onHeatFilm?.(film); }
     }).catch((e) => { this.powerStatus = e instanceof Error ? e.message : String(e); }).finally(() => { this.filmAsked = false; this.render(); });
   }
 
   /** The map follows the panel: gone with it, and asked for again when the hub worked the nets out anew. */
   private keepPowerMap(): void {
     // a film of what the board no longer is goes
-    if (this.filmOf && this.getPanelData<PowerInfo>("power") !== this.filmOf) { this.filmOf = null; this.cb.onHeatFilm?.(null); }
+    if (this.filmOf && this.warmth() !== this.filmOf) { this.filmOf = ""; this.cb.onHeatFilm?.(null); }
     const on = this.powerMap;
     if (!on) return;
     const d = this.getPanelData<PowerInfo>("power");

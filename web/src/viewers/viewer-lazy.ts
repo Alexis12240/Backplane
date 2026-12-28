@@ -4,6 +4,7 @@
 import type { RailHas, ViewerHostApi, ViewerMountFn } from "../app";
 import { t } from "../i18n";
 import type { NetMap } from "./net-map";
+import type { HeatFilm } from "./heat-film";
 
 type Mount = (container: HTMLElement, api: ViewerHostApi) => Required<ReturnType<ViewerMountFn>>;
 type Load = (attempt: number) => Promise<{ mountViewerPane: Mount }>;
@@ -26,6 +27,7 @@ function loadPane(load: Load): Promise<Mount> {
 export function mountViewerPane(container: HTMLElement, api: ViewerHostApi, ready?: () => void, load: Load = fetchChunk): ReturnType<Mount> {
   let pane: ReturnType<Mount> | null = null;
   let netMap: NetMap | null = null;
+  let film: HeatFilm | null = null;
   let waiting: Parameters<ReturnType<Mount>["open"]> | null = null;
   let has: RailHas | null = null;
   let state: "" | "loading" | "failed" = "";
@@ -76,6 +78,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi, read
       state = "";
       pane = mount(container, api);
       if (netMap) pane.showNetMap(netMap);
+      if (film) pane.showHeatFilm(film);
       ready?.();
       if (!waiting) return; // closed meanwhile
       pane.open(...waiting);
@@ -111,6 +114,6 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi, read
     refreshHeader() { pane?.refreshHeader(); },
     showProbe(probe) { pane?.showProbe(probe); },
     showNetMap(map) { netMap = map; pane?.showNetMap(map); },
-    showHeatFilm(film) { pane?.showHeatFilm(film); },
+    showHeatFilm(next) { film = next; pane?.showHeatFilm(next); },
   };
 }

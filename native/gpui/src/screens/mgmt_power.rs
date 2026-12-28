@@ -67,7 +67,7 @@ pub fn controls(m: &super::mgmt::Mgmt) -> Vec<(String, String, String)> {
         v.push((format!("mgmt:power:forget:{n}"), "Remove".into(), format!("power:forget:{n}"))); // i18n-ok: ctl ids
     }
     let heat = &m.data("power")["heat"];
-    if m.data("power")["thermal"]["status"] == "estimated" { v.push(("mgmt:power:map:temperature".into(), tf("gpui.mgmt.power.map.temperature", &[]), "power:map:temperature:".into())) }
+    if m.data("power")["thermal"]["status"] == "estimated" { v.push(("mgmt:power:map:temperature".into(), tf("gpui.mgmt.power.map.temperature", &[]), "power:map:temperature:".into())); v.push(("mgmt:power:film".into(), tf("gpui.mgmt.thermal.film", &[]), "power:film".into())) }
     if heat.is_object() { v.push(("mgmt:heat:ask".into(), "Ask".into(), "power:heatask".into())) } // i18n-ok: ctl ids
     for r in heat["rows"].as_array().into_iter().flatten() {
         let n = s(r, "ref");
@@ -87,7 +87,27 @@ pub fn act(app: &mut Backplane, a: &str, cx: &mut Context<Backplane>) {
     else if let Some(n) = a.strip_prefix("part:") { select(app, "ref", n, cx) }
     else if let Some(n) = a.strip_prefix("forget:") { call(app, "mgmt.power.forget", "net", n); cx.notify() }
     else if let Some(n) = a.strip_prefix("forgetpart:") { call(app, "mgmt.power.forget", "ref", n); cx.notify() }
+    else if a == "film" { film(app); app.ui_epoch += 1; cx.notify() }
     else if let Some((kind, n)) = a.strip_prefix("map:").and_then(|x| x.split_once(':')) { super::netmap::toggle(app, n, kind); app.ui_epoch += 1; cx.notify() }
+}
+/// How the board warms, asked of the hub; it is played on the 3D page when it comes.
+fn film(app: &mut Backplane) {
+    let project = app.screens.mgmt.project.clone();
+    app.screens.mgmt.power_film = Some((app.screens.mgmt.data("power")["thermal"].clone(), project.clone(), None));
+    let _ = app.tx.try_send(Command::Rpc("mgmt.power.film".into(), Secret(json!({"project": project})), "power-film"));
+}
+pub fn got_film(app: &mut Backplane, v: &Value, cx: &mut Context<Backplane>) {
+    let film = if v["ok"] == true { crate::viewers::heatfilm::Film::read(&v["result"]).map(std::sync::Arc::new) } else { None };
+    eprintln!("GPUI_LOG {}", json!({"event": "power_film", "ok": v["ok"], "read": film.is_some(), "error": v["error"]}));
+    let Some(want) = &mut app.screens.mgmt.power_film else { return };
+    if film.is_none() { app.screens.mgmt.power_film = None; app.screens.mgmt.error = crate::hub::rpc_error(v); return }
+    if want.1 != app.screens.mgmt.project { app.screens.mgmt.power_film = None; return }
+    want.2 = film;
+    if !matches!(app.data["thread"]["viewer"]["open"].as_str(), Some("3d" | "split")) { app.rail_press("view-kind", "3d", cx) }
+}
+impl super::mgmt::Mgmt {
+    /// The film to play on the 3D page: of the board the panels are of.
+    pub fn film(&self) -> Option<std::sync::Arc<crate::viewers::heatfilm::Film>> { self.power_film.as_ref().filter(|f| f.1 == self.project)?.2.clone() }
 }
 
 /// The maps a net has: what the hub calls each, and its word.
@@ -164,7 +184,7 @@ fn heat_detail(r: &Value, light: bool, cx: &mut Context<Backplane>) -> Div {
     d.child(acts.child(btn(cx, light, format!("mgmt:heat:forget:{part}"), trs("Remove"), false, format!("forgetpart:{part}"))))
 }
 /// The whole board's estimated temperature, with its map: what it was worked out from, or what is missing.
-fn thermal(list: Stateful<Div>, b: &Value, on: bool, kicad: bool, light: bool, cx: &mut Context<Backplane>) -> Stateful<Div> {
+fn thermal(list: Stateful<Div>, b: &Value, on: bool, asked: bool, kicad: bool, light: bool, cx: &mut Context<Backplane>) -> Stateful<Div> {
     let c = |n: &str| theme::color(light, n);
     let num = |v: &Value| v.as_f64().unwrap_or(0.0);
     let mut top = div().flex_shrink_0().min_h(crate::scale::tpx(super::head::ROW_H)).flex().items_center().gap_2().px_2().border_b_1().border_color(c("rule")).text_size(crate::scale::tpx(11.)).text_color(c("dim"))
@@ -172,6 +192,7 @@ fn thermal(list: Stateful<Div>, b: &Value, on: bool, kicad: bool, light: bool, c
     let mut d = div().flex_shrink_0().flex().flex_col().gap(px(2.)).px_2().py_1().border_b_1().border_color(c("line")).text_size(crate::scale::tpx(11.)).text_color(c("dim"));
     match s(b, "status") {
         "estimated" => {
+            top = top.child(btn(cx, light, "mgmt:power:film".into(), tf(if asked { "gpui.mgmt.thermal.film.working" } else { "gpui.mgmt.thermal.film" }, &[]), false, if asked { String::new() } else { "film".into() }));
             top = top.child(btn(cx, light, "mgmt:power:map:temperature".into(), tf("gpui.mgmt.power.map", &[]), on, "map:temperature:".into()));
             d = d.child(div().flex().items_center().gap_2().text_size(crate::scale::tpx(12.)).text_color(c("text")).child(div().flex_1().min_w_0().child(tf("gpui.mgmt.thermal.hottest", &[]))).child(format!("≈ {:.0} °C", num(&b["hottest_c"]))));
             if on && kicad { d = d.child(div().text_color(c("faint")).child(tf("gpui.mgmt.power.map.kicad", &[]))) }
@@ -236,6 +257,9 @@ pub fn body(app: &mut Backplane, d: &Value, light: bool, cx: &mut Context<Backpl
     let mut list = div().id("power-rows").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().text_size(crate::scale::tpx(12.));
     let sel = app.screens.mgmt.power_sel.clone();
     super::netmap::follow(app, d);
+    // a film of what the board no longer is goes
+    if app.screens.mgmt.power_film.as_ref().is_some_and(|f| f.0 != d["thermal"]) { app.screens.mgmt.power_film = None }
+    let asked = app.screens.mgmt.power_film.as_ref().is_some_and(|f| f.2.is_none());
     let map = app.screens.mgmt.power_map.want.as_ref().map(|w| w.1.clone());
     let picked = |of: &str| sel.as_ref().filter(|x| x.0 == of).map(|x| x.1.as_str());
     if rows.is_empty() { list = list.child(div().px_2().py_2().text_color(c("faint")).child(tf("gpui.mgmt.power.none", &[]))) }
@@ -256,7 +280,7 @@ pub fn body(app: &mut Backplane, d: &Value, light: bool, cx: &mut Context<Backpl
         list = list.child(row.on_click(cx.listener(move |this, _, _, cx| select(this, "net", &net, cx))));
         if on { list = list.child(detail(r, map.as_deref(), app.screens.kicad.is_some(), light, cx)) }
     }
-    if d["thermal"].is_object() { list = thermal(list, &d["thermal"], map_on(app, "temperature"), app.screens.kicad.is_some(), light, cx) }
+    if d["thermal"].is_object() { list = thermal(list, &d["thermal"], map_on(app, "temperature"), asked, app.screens.kicad.is_some(), light, cx) }
     if d["heat"].is_object() { list = heat(list, &d["heat"], picked("ref"), light, cx) }
     div().size_full().flex().flex_col().child(top).child(list).into_any_element()
 }
