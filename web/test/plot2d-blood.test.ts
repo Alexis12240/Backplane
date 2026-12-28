@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import {
   applyLayerPreset,
+  cameraOn,
   layerHidden,
   LAYER_PRESETS,
+  litBox,
   sanitizeGlyphText,
   snapToGridMm,
 } from "../src/viewers/plot2d";
@@ -11,6 +13,30 @@ import {
   decodeBloodFfiSceneFrame,
   decodeBloodSceneFrame,
 } from "../src/viewers/cbor";
+
+describe("a net pressed in a panel", () => {
+  const piece = (info: number, x0: number, y0: number, x1: number, y1: number) => ({ info, x0, y0, x1, y1 });
+  const chunks = [{ pieces: [piece(1, 0, 0, 10, 10), piece(2, 5, 5, 6, 6)] }, { pieces: [piece(1, 40, 2, 50, 30)] }];
+
+  test("the box is round what is lit, chunk by chunk", () => {
+    expect(litBox(chunks, new Set(["0:1", "1:1"]))).toEqual([0, 0, 50, 30]);
+    expect(litBox(chunks, new Set(["1:2"]))).toBeNull();
+  });
+
+  test("the camera moves only when some of it is out of view, and never further out than the board", () => {
+    const whole: [number, number, number, number] = [0, 0, 100_000, 50_000];
+    const fitted = { cx: 50_000, cy: 25_000, scale: 0.0092 };
+    const net: [number, number, number, number] = [80_000, 10_000, 90_000, 12_000];
+    expect(cameraOn(net, whole, fitted, 1000, 500)).toBeNull();
+    const near = { cx: 20_000, cy: 25_000, scale: 0.05 };
+    const to = cameraOn(net, whole, near, 1000, 500);
+    expect(to).toMatchObject({ cx: 85_000, cy: 11_000 });
+    expect((to as typeof near).scale).toBeGreaterThan(fitted.scale);
+    expect(cameraOn(net, whole, to as typeof near, 1000, 500)).toBeNull(); // pressed again: it stays
+    expect(cameraOn([10_400, 20_000, 15_000, 21_000], whole, near, 1000, 500)).not.toBeNull(); // 20 px from the edge, under the tools
+    expect(cameraOn([1000, 1000, 99_000, 49_000], whole, near, 1000, 500)).toBe("fit");
+  });
+});
 
 describe("plot2d KiCad Blood extensions", () => {
   test("applyLayerPreset computes front, back, copper, silk, and all masks", () => {
