@@ -90,11 +90,11 @@ fn row(q: &Value, r: &Result<Value, String>) -> Value {
     o
 }
 /// A part's row from `kicad_heat`'s answer to its question, or the error it gave. `tone`: `bad` when the part is gone from the board, `warn` when
-/// the estimate (or the hot end of its range) is over the limit, `faint` when a number is missing: `ask` then is the request to find it.
+/// the estimate (or the hot end of its range, or without one half as much resistance again) is over the limit, `faint` when a number is missing: `ask` then is the request to find it.
 fn heat_row(q: &Value, r: &Result<Value, String>) -> Value {
     let mut o = q.clone();
     let v = match r { Ok(v) => v, Err(e) => { o["status"] = json!("error"); o["reason"] = json!(e); o["tone"] = json!("bad"); return o } };
-    for k in ["status", "junction_c", "junction_range_c", "over_limit"] { if !v[k].is_null() { o[k] = v[k].clone() } }
+    for k in ["status", "junction_c", "junction_range_c", "over_limit", "no_range"] { if !v[k].is_null() { o[k] = v[k].clone() } }
     let gone: Vec<&Value> = v["missing"].as_array().into_iter().flatten().collect();
     if !gone.is_empty() {
         let part = q["ref"].as_str().unwrap_or("");
@@ -102,7 +102,7 @@ fn heat_row(q: &Value, r: &Result<Value, String>) -> Value {
         o["missing"] = gone.iter().map(|m| m["id"].clone()).collect();
         o["ask"] = json!(format!("{part}'s temperature is not estimated yet in the Power panel. Missing: {}. Find it, or ask me instead of guessing, then ask kicad_heat about {part} again with every number: {q}.", find.join("; ")));
     }
-    o["tone"] = json!(match (v["status"].as_str(), v["over_limit"].as_str()) { (Some("missing_data"), _) => "faint", (_, Some("yes" | "maybe")) => "warn", _ => "" });
+    o["tone"] = json!(match (v["status"].as_str(), v["over_limit"].as_str()) { (Some("missing_data"), _) => "faint", (_, Some("yes" | "maybe")) => "warn", _ if v["no_range"]["over_limit"] == true => "warn", _ => "" });
     o
 }
 /// The parts' value: those gone from the board, then those over their limit, the hottest first, what lacks a number last. It takes at most half

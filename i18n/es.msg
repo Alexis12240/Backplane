@@ -5654,6 +5654,7 @@ gpui.mgmt.heat.lacks = Falta: {what}
 gpui.mgmt.heat.gap = falta
 gpui.mgmt.heat.nofrom = sin fuente indicada
 gpui.mgmt.heat.range = Entre {lo} y {hi} °C, para {rlo} a {rhi} K/W
+gpui.mgmt.heat.norange = Sin rango: con {rth} K/W, un 50 % más, estaría a {c} °C
 gpui.mgmt.heat.limit.no = {margin} °C por debajo de su límite de {limit} °C
 gpui.mgmt.heat.limit.maybe = Supera su límite de {limit} °C en el extremo caliente del rango
 gpui.mgmt.heat.limit.yes = Supera su límite de {limit} °C

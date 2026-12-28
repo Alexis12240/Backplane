@@ -2789,6 +2789,8 @@ export class MgmtStrip {
     if (r.status !== "estimated") return box;
     const [span2, rth] = [r.junction_range_c, r.rth_range];
     if (span2 && rth) say(t("gpui.mgmt.heat.range", "Between {lo} and {hi} °C, for {rlo} to {rhi} K/W", { lo: Math.round(span2[0]), hi: Math.round(span2[1]), rlo: threeDigits(rth[0]), rhi: threeDigits(rth[1]) }));
+    const alone = r.no_range;
+    if (alone) say(t("gpui.mgmt.heat.norange", "No range given: with {rth} K/W, 50 % more, it would be {c} °C", { rth: threeDigits(alone.rth_k_w), c: Math.round(alone.junction_c) }), alone.over_limit ? "bp-tone-warn" : "");
     const limit = threeDigits(r.limit_c ?? 0);
     if (r.over_limit === "yes") say(t("gpui.mgmt.heat.limit.yes", "Over its limit of {limit} °C", { limit }), "bp-tone-warn");
     else if (r.over_limit === "maybe") say(t("gpui.mgmt.heat.limit.maybe", "Over its limit of {limit} °C at the hot end of the range", { limit }), "bp-tone-warn");

@@ -5675,6 +5675,7 @@ gpui.mgmt.heat.lacks = 不足: {what}
 gpui.mgmt.heat.gap = 不足
 gpui.mgmt.heat.nofrom = 出典の記載なし
 gpui.mgmt.heat.range = {lo}～{hi} °C（{rlo}～{rhi} K/W の場合）
+gpui.mgmt.heat.norange = 範囲の指定なし: 50 % 高い {rth} K/W なら {c} °C
 gpui.mgmt.heat.limit.no = 上限 {limit} °C まで {margin} °C の余裕
 gpui.mgmt.heat.limit.maybe = 範囲の高温側で上限 {limit} °C を超過
 gpui.mgmt.heat.limit.yes = 上限 {limit} °C を超過

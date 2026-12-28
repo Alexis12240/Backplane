@@ -406,6 +406,8 @@ export interface HeatRow {
   junction_c?: number;
   junction_range_c?: [number, number];
   over_limit?: "no" | "maybe" | "yes" | "unknown";
+  /** without a range: the junction with half as much resistance again */
+  no_range?: { rth_k_w: number; junction_c: number; over_limit: boolean };
   missing?: HeatNeed[];
   ask?: string;
 }
