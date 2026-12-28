@@ -352,7 +352,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     const v = solid3d;
     v?.setHeat(film);
     if (!film || !v) { filmSlot.replaceChildren(); return; }
-    const bar = filmBar(film, (s) => v.setHeatTime(s), () => { film = null; drawFilm(); });
+    const bar = filmBar(film, (s) => v.setHeatTime(s), () => { film = null; drawFilm(); }, (by) => v.sway(by));
     filmStop = bar.stop;
     filmSlot.replaceChildren(bar.el);
   }

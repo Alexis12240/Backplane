@@ -5544,7 +5544,7 @@ gpui.mgmt.thermal.range	Between {lo} and {hi} °C, by how well still air cools i
 gpui.mgmt.thermal.air	Air at {c} °C	空気 {c} °C	Aire a {c} °C
 gpui.mgmt.thermal.heat	Heat in: {parts} from parts, {copper} from copper. Out by both faces: {out}	入る熱: 部品から {parts}、銅箔から {copper}。両面から出る熱: {out}	Calor que entra: {parts} de las piezas, {copper} del cobre. Sale por las dos caras: {out}
 gpui.mgmt.thermal.left	Not counted, no power known: {what}	電力が不明のため含まず: {what}	Sin contar, potencia desconocida: {what}
-gpui.mgmt.thermal.assumed	Estimate, not a measurement: a part's heat all enters by its pads, both faces are in still air, and there is no heatsink, fan or enclosure.	推定値であり、測定値ではありません: 部品の熱はすべてパッドから入り、両面は静止空気中で、ヒートシンク、ファン、筐体はないものとします。	Estimación, no medida: todo el calor de una pieza entra por sus pads, las dos caras están en aire quieto y no hay disipador, ventilador ni gabinete.
+gpui.mgmt.thermal.assumed	Estimate, not a measurement: still air, and no heatsink, fan or enclosure. Each kind of part has typical materials.	推定値であり、測定値ではありません: 静止空気中で、ヒートシンク、ファン、筐体はないものとします。部品の材料は種類ごとの代表値です。	Estimación, no medida: aire quieto, sin disipador, ventilador ni gabinete. Cada tipo de pieza lleva materiales típicos.
 gpui.mgmt.thermal.film	Watch it warm up	温まる様子を見る	Ver cómo se calienta
 gpui.mgmt.thermal.film.working	Working it out…	計算中…	Calculando…
 gpui.mgmt.thermal.film.play	Play	再生	Reproducir
@@ -5553,9 +5553,20 @@ gpui.mgmt.thermal.film.pause	Pause	一時停止	Pausa
 gpui.mgmt.thermal.film.time	Simulated time	シミュレーション時間	Tiempo simulado
 gpui.mgmt.thermal.film.hottest	Hottest point {c} °C	最も熱い点 {c} °C	Punto más caliente: {c} °C
 gpui.mgmt.thermal.film.warms	{ref} warms first	{ref} が最初に温まります	{ref} es la primera en calentarse
-gpui.mgmt.thermal.film.limit	{ref} is over its limit, {c} °C	{ref} が上限 {c} °C を超えました	{ref} pasó de su límite, {c} °C
-gpui.mgmt.thermal.film.note	Estimate, not a measurement. Each part has the board's temperature under its pads; inside it is hotter.	推定値であり、測定値ではありません。各部品はパッド下の基板の温度で示し、内部はさらに高温です。	Estimación, no medida. Cada pieza tiene la temperatura de la tarjeta bajo sus pads; por dentro está más caliente.
-gpui.mgmt.thermal.film.nomass	Size not known, so shown warming too soon: {what}	大きさが不明なため、実際より早く温まるように表示: {what}	Tamaño desconocido; se muestran calentándose antes de tiempo: {what}
+gpui.mgmt.thermal.film.limit	{ref} is over its limit, {c} °C.	{ref} が上限 {c} °C を超えました。	{ref} pasó de su límite, {c} °C.
+gpui.mgmt.thermal.film.note	Estimate, not a measurement. Limits are typical of each kind of part: check the datasheet.	推定値であり、測定値ではありません。上限は部品の種類ごとの代表値です。データシートを確認してください。	Estimación, no medida. Los límites son los típicos de cada tipo de pieza: revisa la hoja de datos.
+gpui.mgmt.thermal.film.nomass	No 3D model, so their size is a guess: {what}	3Dモデルがないため大きさは概算: {what}	Sin modelo 3D, su tamaño es aproximado: {what}
+gpui.mgmt.thermal.film.typical	{ref} is over what its kind usually stands, {c} °C.	{ref} が同種の部品の一般的な上限 {c} °C を超えました。	{ref} pasó de lo que suele aguantar su tipo, {c} °C.
+gpui.mgmt.thermal.part	Hottest part: {ref}, ≈ {c} °C	最も熱い部品: {ref}、約 {c} °C	Pieza más caliente: {ref}, ≈ {c} °C
+gpui.mgmt.thermal.over	{ref} ≈ {t} °C: over its limit of {c} °C.	{ref} 約 {t} °C: 上限 {c} °C を超えています。	{ref} ≈ {t} °C: pasa de su límite de {c} °C.
+gpui.mgmt.thermal.over.typical	{ref} ≈ {t} °C: over the {c} °C its kind usually stands.	{ref} 約 {t} °C: 同種の部品の一般的な上限 {c} °C を超えています。	{ref} ≈ {t} °C: pasa de los {c} °C que suele aguantar su tipo.
+gpui.mgmt.thermal.check	Check its datasheet.	データシートを確認してください。	Revisa su hoja de datos.
+gpui.mgmt.thermal.risk.electrolytic	It may dry out, lose capacitance or vent.	乾燥、容量低下、または圧力弁の作動のおそれがあります。	Puede secarse, perder capacidad o ventear.
+gpui.mgmt.thermal.risk.tantalum	It no longer stands its full voltage and may short.	定格電圧に耐えられなくなり、短絡するおそれがあります。	Ya no aguanta todo su voltaje y puede quedar en corto.
+gpui.mgmt.thermal.risk.ceramic	It may lose capacitance, or crack and short.	容量低下、または亀裂による短絡のおそれがあります。	Puede perder capacidad, o agrietarse y quedar en corto.
+gpui.mgmt.thermal.risk.resistor	Its value may drift, or it may burn open.	抵抗値の変化、または焼損による断線のおそれがあります。	Su valor puede cambiar, o puede quemarse y quedar abierta.
+gpui.mgmt.thermal.risk.plastic	The plastic may soften and the contacts loosen.	樹脂が軟化し、接点が緩むおそれがあります。	El plástico puede ablandarse y los contactos aflojarse.
+gpui.mgmt.thermal.risk.chip	It may shut down, misbehave or fail for good.	停止、誤動作、または故障のおそれがあります。	Puede apagarse, fallar a ratos o dañarse del todo.
 gpui.keys.mgmt.power	Power panel beside the design: open or close	設計横の電源パネル: 開くまたは閉じる	Panel de potencia junto al diseño: abrir o cerrar
 gpui.streamer.account	account {n}	アカウント {n}	cuenta {n}
 gpui.streamer.project	Project {n}	プロジェクト {n}	Proyecto {n}
@@ -10862,11 +10873,23 @@ export10.why.runtime	KiCad 10 export needs a healthy Backplane KiCad runtime wit
     /// gpui.mgmt.thermal.film.warms = {ref} warms first
     static func gpui_mgmt_thermal_film_warms(ref: String) -> String { f("gpui.mgmt.thermal.film.warms", ["ref": ref]) }
 
-    /// gpui.mgmt.thermal.film.limit = {ref} is over its limit, {c} °C
+    /// gpui.mgmt.thermal.film.limit = {ref} is over its limit, {c} °C.
     static func gpui_mgmt_thermal_film_limit(ref: String, c: String) -> String { f("gpui.mgmt.thermal.film.limit", ["ref": ref, "c": c]) }
 
-    /// gpui.mgmt.thermal.film.nomass = Size not known, so shown warming too soon: {what}
+    /// gpui.mgmt.thermal.film.nomass = No 3D model, so their size is a guess: {what}
     static func gpui_mgmt_thermal_film_nomass(what: String) -> String { f("gpui.mgmt.thermal.film.nomass", ["what": what]) }
+
+    /// gpui.mgmt.thermal.film.typical = {ref} is over what its kind usually stands, {c} °C.
+    static func gpui_mgmt_thermal_film_typical(ref: String, c: String) -> String { f("gpui.mgmt.thermal.film.typical", ["ref": ref, "c": c]) }
+
+    /// gpui.mgmt.thermal.part = Hottest part: {ref}, ≈ {c} °C
+    static func gpui_mgmt_thermal_part(ref: String, c: String) -> String { f("gpui.mgmt.thermal.part", ["ref": ref, "c": c]) }
+
+    /// gpui.mgmt.thermal.over = {ref} ≈ {t} °C: over its limit of {c} °C.
+    static func gpui_mgmt_thermal_over(ref: String, t: String, c: String) -> String { f("gpui.mgmt.thermal.over", ["ref": ref, "t": t, "c": c]) }
+
+    /// gpui.mgmt.thermal.over.typical = {ref} ≈ {t} °C: over the {c} °C its kind usually stands.
+    static func gpui_mgmt_thermal_over_typical(ref: String, t: String, c: String) -> String { f("gpui.mgmt.thermal.over.typical", ["ref": ref, "t": t, "c": c]) }
 
     /// gpui.streamer.account = account {n}
     static func gpui_streamer_account(n: String) -> String { f("gpui.streamer.account", ["n": n]) }

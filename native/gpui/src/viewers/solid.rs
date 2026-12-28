@@ -7,7 +7,7 @@
 //! the panel in device pixels (a draft while it moves). Nothing repaints while idle.
 use gpui::{prelude::*, *};
 use crate::i18n::{t, tf, trs};
-use super::{heatfilm::{self, Film, Heat}, raster};
+use super::{heatfilm::{self, Film, Heat, Row}, raster, relief};
 #[cfg(test)] use super::raster::render;
 #[path = "../../../host/crates/bp-kicad-core/src/unfold.rs"] #[allow(dead_code)] mod unfold;
 use std::sync::{atomic::{AtomicU64, Ordering}, Arc, Condvar, Mutex};
@@ -249,13 +249,14 @@ impl Layers {
         let (center, radius) = if board.is_some() { (first.center, first.radius) } else { bound(&parts) };
         Some(Layers { board, parts, center, radius, heat: None })
     }
-    /// Each fade group's instances' rises (the board's group has none).
-    pub fn rises(&self, h: &Heat) -> Vec<Vec<f32>> { std::iter::once(vec![]).chain(self.parts.iter().map(|p| p.refs.iter().map(|r| h.part(r)).collect())).collect() }
-    /// Each triangle's rise in `combined`: NaN for the board, whose heat is by the place.
-    fn tri_rises(&self, h: &Heat) -> Vec<f32> {
-        let mut v = vec![f32::NAN; self.board.as_ref().map_or(0, |b| b.tris.len())];
-        for p in &self.parts { v.extend((0..p.tris.len()).map(|i| p.part_of(i).map_or(f32::NAN, |k| h.part(&p.refs[k])))) }
-        v
+    /// Each fade group's instances (the board's group has none).
+    pub fn rows(&self, h: &Heat) -> Vec<Vec<Row>> { std::iter::once(vec![]).chain(self.parts.iter().map(|p| p.refs.iter().map(|r| h.part(r)).collect())).collect() }
+    /// The heat over `combined`: the parts, and which of them each triangle is of.
+    fn warm<'a>(&self, heat: &'a Heat) -> raster::Warm<'a> {
+        let mut tris = vec![raster::BOARD; self.board.as_ref().map_or(0, |b| b.tris.len())];
+        let mut before = 0;
+        for p in &self.parts { tris.extend((0..p.tris.len()).map(|i| p.part_of(i).map_or(raster::BOARD, |k| before + k as u32))); before += p.refs.len() as u32; }
+        raster::Warm { heat, rows: self.rows(heat).concat(), tris }
     }
     pub fn tris(&self) -> usize { self.board.as_ref().map_or(0, |b| b.tris.len()) + self.parts.iter().map(|p| p.tris.len()).sum::<usize>() }
     /// Each layer with its fade group.
@@ -533,6 +534,8 @@ impl Camera {
         for v in [&mut self.right, &mut self.fwd, &mut self.up] { *v = rotate(*v, axis, -l * k); }
         self.reortho(); self.place();
     }
+    /// Round the model's upright, radians.
+    pub fn turn(&mut self, by: f32) { for v in [&mut self.right, &mut self.fwd, &mut self.up] { *v = rotate(*v, [0.0, 0.0, 1.0], by); } self.reortho(); self.place(); }
     /// alt drag: roll about the view axis; a drag to the right turns the model clockwise on screen (the web's `Orbit.roll`).
     pub fn roll(&mut self, dx: f32) { if !dx.is_finite() { return } let (f, a) = (self.fwd, -dx * 0.008); self.right = rotate(self.right, f, a); self.up = rotate(self.up, f, a); self.reortho(); self.place(); }
     /// World units a pixel at the pivot's depth, in a panel `h` pixels high.
@@ -717,9 +720,11 @@ impl Drawer {
     fn draw_with_mode(&mut self, mode: RendererMode, model: &Layers, fades: &[f32], cam: &Camera, w: usize, h: usize, ss: usize, back: &raster::Backdrop, alive: &(dyn Fn() -> bool + Sync)) -> Option<(Vec<u8>, &'static str)> {
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let _ = mode;
+        let shadows = relief::of(model.board.as_ref(), &model.parts);
         #[cfg(any(target_os = "linux", target_os = "windows"))] {
             let mut mux = super::solid_gpu::mux().lock().unwrap_or_else(|e| e.into_inner());
-            mux.heat = model.heat.as_ref().map(|h| h.pack(&model.rises(h)));
+            mux.heat = model.heat.as_ref().map(|h| h.pack(&model.rows(h)));
+            mux.relief.clone_from(&shadows);
             if mode == RendererMode::Cpu {
                 mux.forget();
             } else if let Some(res) = mux.render_layers(mode, model.tris(), &model.list(), fades, cam, w, h, back) {
@@ -727,9 +732,8 @@ impl Drawer {
             }
         }
         let mesh = self.cpu_mesh(model)?;
-        let rises = model.heat.as_ref().map(|h| model.tri_rises(h));
-        let heat = model.heat.as_deref().zip(rises.as_deref());
-        raster::render_heated(&mesh, fades, heat, cam, w, h, ss, back, alive).map(|px| (px, "cpu"))
+        let over = raster::Over { relief: shadows.as_deref(), warm: model.heat.as_deref().map(|h| model.warm(h)) };
+        raster::render_over(&mesh, fades, &over, cam, w, h, ss, back, alive).map(|px| (px, "cpu"))
     }
     /// The layers as one mesh for the CPU's drawing: the one made last when they are its layers, that one with the new layers appended when
     /// they are its layers and more (parts arriving: not every layer copied again a part), else made again.
@@ -1076,7 +1080,7 @@ impl SolidCore {
         let (w, h) = target_px(panel_wh_sf.0, panel_wh_sf.1, panel_wh_sf.2, draft, draft_scale)?;
         self.asked = (w, h);
         let mesh = match &self.film {
-            Some((f, way)) => Arc::new(Layers { board: mesh.board.clone(), parts: mesh.parts.clone(), center: mesh.center, radius: mesh.radius, heat: Some(Arc::new(f.heat(f.seconds(*way), mesh.center[2]))) }),
+            Some((f, way)) => Arc::new(Layers { board: mesh.board.clone(), parts: mesh.parts.clone(), center: mesh.center, radius: mesh.radius, heat: Some(Arc::new(f.heat(f.seconds(*way), mesh.center[2], relief::of(mesh.board.as_ref(), &mesh.parts).map_or(0.0, |r| r.half)))) }),
             None => mesh,
         };
         Some((self.key.clone(), mesh, cam, self.view_rev, w, h))
@@ -1174,6 +1178,9 @@ impl SolidPage {
                     if this.core.on_screen < this.core.latest && last.elapsed().as_secs_f32() < 1.0 { return true }
                     let way = way + last.elapsed().as_secs_f32().min(0.2) / heatfilm::PLAYS * heatfilm::SPEEDS[this.film_run.2];
                     last = std::time::Instant::now();
+                    // the board turns a little to each side and back, enough to see that it is solid; a hand on it has its way
+                    let was = this.core.film.as_ref().map_or(way, |f| f.1);
+                    if this.press_btn.is_none() { if let Some(c) = &mut this.core.cam { c.turn(heatfilm::turned(way.min(1.0)) - heatfilm::turned(was)) } }
                     this.film_run.1 = way < 1.0;
                     this.film_to(way, way < 1.0);
                     cx.notify();
@@ -1946,14 +1953,26 @@ mod tests {
         for part in [false, true] {
             let named = std::sync::Arc::new(Mesh { refs: vec!["U1".into()], ..mesh() });
             let mut l = if part { Layers::of(None, vec![named]) } else { Layers::of(Some(m.clone()), vec![]) }.unwrap();
-            l.heat = Some(std::sync::Arc::new(film.heat(100.0, 5.0)));
+            l.heat = Some(std::sync::Arc::new(film.heat(100.0, 5.0, 0.0)));
             let heat = l.heat.clone().unwrap();
-            g.heat = Some(heat.pack(&l.rises(&heat)));
+            g.heat = Some(heat.pack(&l.rows(&heat)));
             let hot = g.render_layers(&l.list(), &[1.0, 1.0], &c, w, h, &super::raster::Backdrop::DARK).unwrap();
-            let cpu = super::raster::render_heated(&l.combined().unwrap(), &[1.0, 1.0], Some((&heat, &l.tri_rises(&heat))), &c, w, h, 3, &super::raster::Backdrop::DARK, ALIVE).unwrap();
+            let cpu = super::raster::render_over(&l.combined().unwrap(), &[1.0, 1.0], &super::raster::Over { relief: None, warm: Some(l.warm(&heat)) }, &c, w, h, 3, &super::raster::Backdrop::DARK, ALIVE).unwrap();
             let worst = agree(&hot, &cpu, w, h);
             assert!(worst <= 6 && hot != a, "part {part}: worst difference {worst}");
         }
+        // and with a part's shadow on it: a taller one stands on the board
+        g.heat = None;
+        let mut high = mesh();
+        for t in &mut high.tris { for p in t.chunks_exact_mut(3) { let far = [p[0] - m.center[0], p[1] - m.center[1]]; (p[0], p[1]) = (m.center[0] + far[0] * 0.4, m.center[1] + far[1] * 0.4); p[2] += m.radius; } }
+        let l = Layers::of(Some(m.clone()), vec![std::sync::Arc::new(high)]).unwrap();
+        g.relief = super::relief::of(l.board.as_ref(), &l.parts);
+        assert!(g.relief.is_some());
+        let over = super::raster::Over { relief: g.relief.as_deref(), warm: None };
+        let (gpu, flat) = (g.render_layers(&l.list(), &[1.0, 1.0], &c, w, h, &super::raster::Backdrop::DARK).unwrap(), l.combined().unwrap());
+        let (cpu, bare) = [over, Default::default()].map(|o| super::raster::render_over(&flat, &[1.0, 1.0], &o, &c, w, h, 3, &super::raster::Backdrop::DARK, ALIVE).unwrap()).into();
+        let worst = agree(&gpu, &cpu, w, h);
+        assert!(worst <= 6 && cpu != bare, "shadows: worst difference {worst}");
     }
     #[cfg(any(target_os = "linux", target_os = "windows"))] fn agree(a: &[u8], b: &[u8], w: usize, h: usize) -> i32 {
         // inside the model, away from edges where the two anti-alias differently: within a couple of levels of each other in every channel

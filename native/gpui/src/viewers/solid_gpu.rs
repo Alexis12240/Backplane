@@ -1,7 +1,7 @@
 //! The 3D page on the GPU. The model goes into one device buffer when it arrives and stays there; a picture is then one small uniform block, three draws and a read back, on the
 //! worker thread, with a context of its own (gpui lends out neither its device nor a way to draw into its frame on Linux, so the picture reaches it as an image). None from `new`
 //! when the machine has no usable device, or only a software one, which draws slower than raster.rs: the page then uses that. BACKPLANE_SOLID_RENDERER=cpu or gpu forces the choice.
-use super::raster::Backdrop;
+use super::{raster::Backdrop, relief::Relief};
 use super::solid::{Camera, Mesh, RendererMode, FOV};
 use blade_graphics as gpu;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -16,7 +16,7 @@ const WAIT_MS: u32 = 2000;
 struct Params { eye: [f32; 4], right: [f32; 4], up: [f32; 4], fwd: [f32; 4], proj: [f32; 4], bg: [f32; 4], bg2: [f32; 4] }
 #[repr(C)] #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Vert { p: [f32; 3], nxy: u32, nz: u32, color: u32, group: u32 }
-#[derive(blade_macros::ShaderData)] struct ModelData { params: Params, verts: gpu::BufferPiece, fades: gpu::BufferPiece, heat: gpu::BufferPiece }
+#[derive(blade_macros::ShaderData)] struct ModelData { params: Params, verts: gpu::BufferPiece, fades: gpu::BufferPiece, heat: gpu::BufferPiece, relief: gpu::BufferPiece }
 #[derive(blade_macros::ShaderData)] struct BgData { params: Params }
 
 fn snorm(v: f32) -> u32 { ((v.clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16) as u32 }
@@ -106,7 +106,7 @@ const MAX_VRAM_CACHE_ENTRIES: usize = 64;
 struct Pipelines { bg: gpu::RenderPipeline, opaque: gpu::RenderPipeline, depth: gpu::RenderPipeline, blend: gpu::RenderPipeline, fade: gpu::RenderPipeline }
 /// `fades`: each group's fade (Mesh::groups), host memory rewritten for each picture, `cap` floats long.
 /// `cache`: bounded LRU of parked VRAM vertex buffers (still backed by live `Arc<Mesh>` via `Weak`) so A→B→A switches avoid re-upload.
-pub struct Gpu { ctx: std::mem::ManuallyDrop<gpu::Context>, encoder: gpu::CommandEncoder, pipes: Pipelines, targets: Vec<Target>, models: Vec<Model>, cache: Vec<Model>, cache_bytes: usize, fades: Option<(gpu::Buffer, usize)>, /** what `heat` was packed to, for the next picture (none: the board as it is) */ pub heat: Option<Vec<f32>>, heat_buf: Option<(gpu::Buffer, usize)>, last: Option<gpu::SyncPoint>, pub device: String }
+pub struct Gpu { ctx: std::mem::ManuallyDrop<gpu::Context>, encoder: gpu::CommandEncoder, pipes: Pipelines, targets: Vec<Target>, models: Vec<Model>, cache: Vec<Model>, cache_bytes: usize, fades: Option<(gpu::Buffer, usize)>, /** what `heat` was packed to, for the next picture (none: the board as it is) */ pub heat: Option<Vec<f32>>, heat_buf: Option<(gpu::Buffer, usize)>, /** the parts' shadows in the next pictures */ pub relief: Option<Arc<Relief>>, relief_buf: Option<(gpu::Buffer, usize, Option<Arc<Relief>>)>, last: Option<gpu::SyncPoint>, pub device: String }
 
 /// Copies `n` bytes out of the read buffer. It is host memory the CPU does not cache (blade offers none that is: `Upload` is write-combined system memory, and
 /// `Shared` can be the card's own memory across the bus, 75 to 150 ms for one 1600 x 1000 picture on an RTX 5080), where ordinary loads crawl and streaming
@@ -319,7 +319,7 @@ enum Slot { Ready(Gpu), Failed }
 /// Lazily initialized GPU multiplexer: keeps one context per active adapter for the process lifetime (never torn down on exit) and releases
 /// uploaded vertex buffers when switching adapters or dropping to CPU.
 #[derive(Default)]
-pub struct Mux { /** the heat of the next pictures (Heat::pack), or none */ pub heat: Option<Vec<f32>>, slots: Vec<(u32, Slot)>, active: Option<usize> }
+pub struct Mux { /** the heat of the next pictures (Heat::pack), or none */ pub heat: Option<Vec<f32>>, /** the parts' shadows in them */ pub relief: Option<Arc<Relief>>, slots: Vec<(u32, Slot)>, active: Option<usize> }
 impl Mux {
     fn slot_index(&mut self, device_id: u32, tag: &str, allow_software: bool) -> usize {
         if let Some(i) = self.slots.iter().position(|(id, _)| *id == device_id) { return i }
@@ -353,7 +353,7 @@ impl Mux {
             let idx = self.slot_index(id, tag, force_gpu);
             if matches!(self.slots[idx].1, Slot::Failed) { continue }
             if let Some(prev) = self.active { if prev != idx { if let Some((_, Slot::Ready(g))) = self.slots.get_mut(prev) { g.clear_all(); } } }
-            let rendered = if let Slot::Ready(g) = &mut self.slots[idx].1 { g.heat.clone_from(&self.heat); g.render_layers(layers, fades, cam, w, h, back) } else { None };
+            let rendered = if let Slot::Ready(g) = &mut self.slots[idx].1 { g.heat.clone_from(&self.heat); g.relief.clone_from(&self.relief); g.render_layers(layers, fades, cam, w, h, back) } else { None };
             if let Some(px) = rendered {
                 self.active = Some(idx);
                 return Some((px, tag));
@@ -400,7 +400,7 @@ impl Gpu {
         if ctx.capabilities().sample_count_mask & SAMPLES == 0 || (info.is_software_emulated && !allow_software) { return None }
         let encoder = ctx.create_command_encoder(gpu::CommandEncoderDesc { name: "", buffer_count: 2 });
         let pipes = pipelines(&ctx);
-        Some(Gpu { ctx: std::mem::ManuallyDrop::new(ctx), encoder, pipes, targets: Vec::new(), models: Vec::new(), cache: Vec::new(), cache_bytes: 0, fades: None, heat: None, heat_buf: None, last: None, device: info.device_name })
+        Some(Gpu { ctx: std::mem::ManuallyDrop::new(ctx), encoder, pipes, targets: Vec::new(), models: Vec::new(), cache: Vec::new(), cache_bytes: 0, fades: None, heat: None, heat_buf: None, relief: None, relief_buf: None, last: None, device: info.device_name })
     }
     fn wait(&mut self) -> bool { match self.last.take() { Some(s) => self.ctx.wait_for(&s, WAIT_MS), None => true } }
     fn same_model(m: &Model, l: &(&Arc<Mesh>, Option<u32>)) -> bool {
@@ -543,6 +543,24 @@ impl Gpu {
         self.ctx.sync_buffer(buf);
         any
     }
+    /// The parts' shadows into their buffer, once for each relief; its first number is 0 when there is none.
+    fn put_relief(&mut self) -> gpu::Buffer {
+        if let Some((buf, _, of)) = &self.relief_buf { if of.as_ref().map(Arc::as_ptr) == self.relief.as_ref().map(Arc::as_ptr) { return *buf } }
+        let cells = self.relief.as_ref().map_or_else(|| vec![0.0], |r| r.pack());
+        let had = self.relief_buf.take();
+        let (buf, cap) = match had {
+            Some((buf, cap, _)) if cap >= cells.len() => (buf, cap),
+            old => {
+                if let Some((old, ..)) = old { self.ctx.destroy_buffer(old); }
+                let cap = cells.len().next_power_of_two().max(64);
+                (self.ctx.create_buffer(gpu::BufferDesc { name: "", size: cap as u64 * 4, memory: gpu::Memory::Upload }), cap)
+            }
+        };
+        unsafe { std::ptr::copy_nonoverlapping(cells.as_ptr(), buf.data() as *mut f32, cells.len()); }
+        self.ctx.sync_buffer(buf);
+        self.relief_buf = Some((buf, cap, self.relief.clone()));
+        buf
+    }
     /// The heat into its buffer; its first number is 0 when there is none.
     fn put_heat(&mut self) -> gpu::Buffer {
         let heat = self.heat.as_deref().unwrap_or(&[0.0]);
@@ -572,6 +590,7 @@ impl Gpu {
         let fading = self.put_fades(fades);
         let fbuf = self.fades?.0;
         let hbuf = self.put_heat();
+        let rbuf = self.put_relief();
         let draws: Vec<(gpu::Buffer, u32, u32)> = self.models.iter().map(|m| (m.verts, m.opaque, m.total)).collect();
         let f = 1.0 / (FOV / 2.0).tan(); let v = |a: [f32; 3]| [a[0], a[1], a[2], 0.0]; let e = cam.eye();
         let params = Params { eye: v(e), right: v(cam.right), up: v(cam.up), fwd: v(cam.fwd), proj: [f * h as f32 / w as f32, f, (cam.dist * 0.02).max(1e-3), 0.0 /* the pass: 0 at rest, 1 fading parts only */],
@@ -592,7 +611,7 @@ impl Gpu {
                 depth_stencil: Some(gpu::RenderTarget { view: depth, init_op: gpu::InitOp::Clear(gpu::TextureColor::TransparentBlack), finish_op: gpu::FinishOp::Discard }) });
             { let mut p = pass.with(&self.pipes.bg); p.bind(0, &BgData { params }); p.draw(0, 3, 0, 1); }
             // every layer's opaque triangles, then the translucent ones' depth, then their colour, then the parts fading in, over all of it
-            let data = |verts: gpu::Buffer, params: Params| ModelData { params, verts: verts.into(), fades: fbuf.into(), heat: hbuf.into() };
+            let data = |verts: gpu::Buffer, params: Params| ModelData { params, verts: verts.into(), fades: fbuf.into(), heat: hbuf.into(), relief: rbuf.into() };
             { let mut p = pass.with(&self.pipes.opaque); for &(v, opaque, _) in &draws { if opaque > 0 { p.bind(0, &data(v, params)); p.draw(0, opaque, 0, 1); } } }
             if draws.iter().any(|d| d.2 > d.1) {
                 { let mut p = pass.with(&self.pipes.depth); for &(v, opaque, total) in &draws { if total > opaque { p.bind(0, &data(v, params)); p.draw(opaque, total - opaque, 0, 1); } } }
@@ -636,7 +655,7 @@ impl Drop for Gpu {
         for m in std::mem::take(&mut self.models) { self.ctx.destroy_buffer(m.verts); }
         for m in std::mem::take(&mut self.cache) { self.ctx.destroy_buffer(m.verts); }
         self.cache_bytes = 0;
-        for (b, _) in self.fades.take().into_iter().chain(self.heat_buf.take()) { self.ctx.destroy_buffer(b); }
+        for (b, _) in self.fades.take().into_iter().chain(self.heat_buf.take()).chain(self.relief_buf.take().map(|r| (r.0, r.1))) { self.ctx.destroy_buffer(b); }
         for p in [&mut self.pipes.bg, &mut self.pipes.opaque, &mut self.pipes.depth, &mut self.pipes.blend, &mut self.pipes.fade] { self.ctx.destroy_render_pipeline(p); }
         self.ctx.destroy_command_encoder(&mut self.encoder);
         // Serialize vkDestroyDevice/vkDestroyInstance against concurrent vkCreateInstance/vkEnumeratePhysicalDevices.

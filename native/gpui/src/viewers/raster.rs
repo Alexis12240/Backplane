@@ -5,7 +5,7 @@
 //!   * watertight edges: vertices are snapped to 1/16 pixel and tested with exact integer edge functions and the top-left rule, so no pixel is
 //!     lost or drawn twice along a shared edge (no pinholes, no cracks), and supersampling (`ss` x `ss` samples a pixel) smooths the outlines.
 //! A colour is 0xTTRRGGBB in linear light (TT transparency): the wire's meaning, what the phones light too. sRGB is applied once, on the way out (`to_srgb`).
-use super::{heatfilm::Heat, solid::{Camera, Mesh, FOV}};
+use super::{heatfilm::{self, Heat, Row}, relief::Relief, solid::{Camera, Mesh, FOV}};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -161,7 +161,11 @@ pub fn smooth_normals_in(tris: &[[f32; 9]], keys: &[[i32; 3]], faces: Option<&[u
 /// A screen triangle: vertices in 1/16 pixel, wound so every edge function is positive inside; 1/z at the vertices; camera-space unit normals
 /// (i16 fixed point); its colour; the pixel box it can touch.
 #[derive(Clone, Copy)]
-struct Setup { v: [[i32; 2]; 3], iz: [f32; 3], n: [[i16; 3]; 3], color: u32, fade: f32, rise: f32, bx0: i32, by0: i32, bx1: i32, by1: i32 }
+struct Setup { v: [[i32; 2]; 3], iz: [f32; 3], n: [[i16; 3]; 3], color: u32, fade: f32, /** the part (Warm::rows), or BOARD */ part: u32, bx0: i32, by0: i32, bx1: i32, by1: i32 }
+/// What lies over the model's own colours: the parts' shadows, and the board's heat with each part's and which of them each triangle is of (BOARD: none).
+#[derive(Default)] pub struct Over<'a> { pub relief: Option<&'a Relief>, pub warm: Option<Warm<'a>> }
+pub struct Warm<'a> { pub heat: &'a Heat, pub rows: Vec<Row>, pub tris: Vec<u32> }
+pub const BOARD: u32 = u32::MAX;
 struct Geo { eye: V3, right: V3, up: V3, fwd: V3, near: f32, cx: f32, cy: f32, scale: f32, w: i32, h: i32 }
 const SUB: f32 = 16.0;
 fn floor_div(a: i64, b: i64) -> i64 { a.div_euclid(b) }
@@ -169,7 +173,7 @@ fn ceil_div(a: i64, b: i64) -> i64 { -((-a).div_euclid(b)) }
 
 fn quant(n: V3) -> [i16; 3] { let n = norm(n); [(n[0] * 32767.0).round() as i16, (n[1] * 32767.0).round() as i16, (n[2] * 32767.0).round() as i16] }
 
-fn emit(g: &Geo, p: [(V3, V3); 3], color: u32, (fade, rise): (f32, f32), out: &mut Vec<Setup>) {
+fn emit(g: &Geo, p: [(V3, V3); 3], color: u32, (fade, part): (f32, u32), out: &mut Vec<Setup>) {
     let mut s = [[0f32; 2]; 3]; let mut iz = [0f32; 3];
     for k in 0..3 { let z = p[k].0[2]; iz[k] = 1.0 / z; s[k] = [g.cx + p[k].0[0] * iz[k] * g.scale, g.cy - p[k].0[1] * iz[k] * g.scale]; }
     let (minx, maxx) = (s[0][0].min(s[1][0]).min(s[2][0]), s[0][0].max(s[1][0]).max(s[2][0]));
@@ -189,7 +193,7 @@ fn emit(g: &Geo, p: [(V3, V3); 3], color: u32, (fade, rise): (f32, f32), out: &m
     let (bx0, bx1) = (ceil_div(mnx - 8, 16).max(0), floor_div(mxx - 8, 16).min(g.w as i64 - 1));
     let (by0, by1) = (ceil_div(mny - 8, 16).max(0), floor_div(mxy - 8, 16).min(g.h as i64 - 1));
     if bx0 > bx1 || by0 > by1 { return }
-    out.push(Setup { v, iz: [iz[0], z1, z2], n: [n0, n1, n2], color, fade, rise, bx0: bx0 as i32, by0: by0 as i32, bx1: bx1 as i32, by1: by1 as i32 });
+    out.push(Setup { v, iz: [iz[0], z1, z2], n: [n0, n1, n2], color, fade, part, bx0: bx0 as i32, by0: by0 as i32, bx1: bx1 as i32, by1: by1 as i32 });
 }
 
 /// A triangle's fade (0..1): its group's in `fades`, 1 for the board (group 0) and for a mesh without groups.
@@ -199,12 +203,12 @@ pub fn fade_of(mesh: &Mesh, fades: &[f32], i: usize) -> f32 {
         _ => 1.0,
     }
 }
-fn project(mesh: &Mesh, fades: &[f32], rises: &[f32], lo: usize, hi: usize, g: &Geo, out: &mut Vec<Setup>) {
+fn project(mesh: &Mesh, fades: &[f32], parts: &[u32], lo: usize, hi: usize, g: &Geo, out: &mut Vec<Setup>) {
     for i in lo..hi {
         let (t, nm, color) = (&mesh.tris[i], &mesh.normals[i], mesh.colors[i]);
         let fade = fade_of(mesh, fades, i);
         if fade <= 0.0 { continue } // a part that has only just arrived: not there yet
-        let own = (fade, rises.get(i).copied().unwrap_or(f32::NAN));
+        let own = (fade, parts.get(i).copied().unwrap_or(BOARD));
         let mut pv = [([0f32; 3], [0f32; 3]); 3];
         for k in 0..3 {
             let d = sub([t[3 * k], t[3 * k + 1], t[3 * k + 2]], g.eye);
@@ -307,7 +311,7 @@ fn light(l: &Light, n: V3, ray: V3, c: u32) -> [f32; 3] {
 }
 
 // ---- tiles ------------------------------------------------------------------------------------------------------------------
-fn draw_tile(tx: i32, ty: i32, ids: &[u32], set: &[Setup], g: &Geo, ss: i32, l: &Light, heat: Option<&Heat>) -> Vec<u8> {
+fn draw_tile(tx: i32, ty: i32, ids: &[u32], set: &[Setup], g: &Geo, ss: i32, l: &Light, over: &Over) -> Vec<u8> {
     let (x0t, y0t) = (tx * TILE, ty * TILE);
     let (tw, th) = (TILE.min(g.w - x0t), TILE.min(g.h - y0t));
     let (ow, oh) = ((tw / ss) as usize, (th / ss) as usize);
@@ -394,12 +398,15 @@ fn draw_tile(tx: i32, ty: i32, ids: &[u32], set: &[Setup], g: &Geo, ss: i32, l: 
             let ray = norm([(sxp - g.cx) / g.scale, -(syp - g.cy) / g.scale, 1.0]);
             let n = norm(n);
             let c = light(l, n, ray, s.color);
-            let Some(heat) = heat else { return c };
-            let rise = if s.rise.is_nan() { // the board: where on it this is, from how far it is (1/z is `sum` over the area)
-                let z = area / sum; let (x, y) = ((sxp - g.cx) / g.scale * z, -(syp - g.cy) / g.scale * z);
-                heat.board(std::array::from_fn(|a| g.eye[a] + g.right[a] * x + g.up[a] * y + g.fwd[a] * z))
-            } else { s.rise };
-            heat.over(c, rise, lamps(l, n, ray))
+            if over.relief.is_none() && over.warm.is_none() { return c }
+            // where this is, from how far it is (1/z is `sum` over the area)
+            let z = area / sum; let (x, y) = ((sxp - g.cx) / g.scale * z, -(syp - g.cy) / g.scale * z);
+            let at: V3 = std::array::from_fn(|a| g.eye[a] + g.right[a] * x + g.up[a] * y + g.fwd[a] * z);
+            let lit = over.relief.map_or(1.0, |r| { let f = if dot(n, ray) > 0.0 { -1.0 } else { 1.0 }; r.standing(at, std::array::from_fn(|a| f * (g.right[a] * n[0] + g.up[a] * n[1] + g.fwd[a] * n[2]))) });
+            let c = c.map(|v| v * lit);
+            let Some(warm) = &over.warm else { return c };
+            let rise = warm.rows.get(s.part as usize).map_or_else(|| warm.heat.board(at), |r| heatfilm::layered(r, at[2]));
+            warm.heat.over(c, rise, lamps(l, n, ray) * lit)
         };
         let mut c = if idb[i] == u32::MAX { row_bg } else { surface(idb[i]) };
         if has_overlay {
@@ -457,9 +464,9 @@ fn draw_tile(tx: i32, ty: i32, ids: &[u32], set: &[Setup], g: &Geo, ss: i32, l: 
 pub fn render(mesh: &Mesh, cam: &Camera, w: usize, h: usize, ss: usize, alive: &(dyn Fn() -> bool + Sync)) -> Option<Vec<u8>> { render_faded(mesh, &[], cam, w, h, ss, &Backdrop::DARK, alive) }
 /// `render` with each group of triangles (`Mesh::groups`) at its fade in `fades` (0 not drawn, under 1 drawn see-through over the rest, 1 as the board).
 #[cfg(test)]
-pub fn render_faded(mesh: &Mesh, fades: &[f32], cam: &Camera, w: usize, h: usize, ss: usize, back: &Backdrop, alive: &(dyn Fn() -> bool + Sync)) -> Option<Vec<u8>> { render_heated(mesh, fades, None, cam, w, h, ss, back, alive) }
-/// `render_faded` with the board's heat over it, and each triangle's rise (Layers::tri_rises).
-pub fn render_heated(mesh: &Mesh, fades: &[f32], heat: Option<(&Heat, &[f32])>, cam: &Camera, w: usize, h: usize, ss: usize, back: &Backdrop, alive: &(dyn Fn() -> bool + Sync)) -> Option<Vec<u8>> {
+pub fn render_faded(mesh: &Mesh, fades: &[f32], cam: &Camera, w: usize, h: usize, ss: usize, back: &Backdrop, alive: &(dyn Fn() -> bool + Sync)) -> Option<Vec<u8>> { render_over(mesh, fades, &Over::default(), cam, w, h, ss, back, alive) }
+/// `render_faded` with the parts' shadows and the board's heat over it.
+pub fn render_over(mesh: &Mesh, fades: &[f32], over: &Over, cam: &Camera, w: usize, h: usize, ss: usize, back: &Backdrop, alive: &(dyn Fn() -> bool + Sync)) -> Option<Vec<u8>> {
     if w == 0 || h == 0 { return None }
     let ss = ss.clamp(1, 3) as i32;
     let iw = i32::try_from(w.checked_mul(ss as usize)?).ok()?;
@@ -479,7 +486,7 @@ pub fn render_heated(mesh: &Mesh, fades: &[f32], heat: Option<(&Heat, &[f32])>, 
         std::thread::scope(|sc| { for _ in 0..threads.min(nchunks) { sc.spawn(|| { loop {
             let c = next.fetch_add(1, Ordering::Relaxed); if c >= nchunks || !alive() { return }
             let mut out = Vec::with_capacity(CHUNK / 2);
-            project(mesh, fades, heat.map_or(&[], |h| h.1), c * CHUNK, ((c + 1) * CHUNK).min(ntris), &g, &mut out);
+            project(mesh, fades, over.warm.as_ref().map_or(&[], |w| &w.tris), c * CHUNK, ((c + 1) * CHUNK).min(ntris), &g, &mut out);
             done.lock().unwrap_or_else(|e| e.into_inner()).push((c, out));
         } }); } });
     }
@@ -502,7 +509,7 @@ pub fn render_heated(mesh: &Mesh, fades: &[f32], heat: Option<(&Heat, &[f32])>, 
     let next = AtomicUsize::new(0); let tiles: Mutex<Vec<(usize, Vec<u8>)>> = Mutex::new(Vec::new());
     std::thread::scope(|sc| { for _ in 0..threads { sc.spawn(|| { loop {
         let t = next.fetch_add(1, Ordering::Relaxed); if t >= bins.len() || !alive() { return }
-        let px = draw_tile(t as i32 % tcols, t as i32 / tcols, &bins[t], &set, &g, ss, &l, heat.map(|h| h.0));
+        let px = draw_tile(t as i32 % tcols, t as i32 / tcols, &bins[t], &set, &g, ss, &l, over);
         tiles.lock().unwrap_or_else(|e| e.into_inner()).push((t, px));
     } }); } });
     if !alive() { return None }

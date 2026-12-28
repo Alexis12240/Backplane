@@ -2,7 +2,7 @@
 //!
 //! Rings are `Vec<[f64; 2]>` in board coordinates. `norm` turns a ring to the orientation the overlay library wants for a filled outer
 //! contour (found once at run time, so a library change cannot flip us); a set of such rings unions with the non-zero rule.
-use super::{Drill, P2, Shape};
+use super::{Drill, Footprint, P2, Shape};
 use i_triangle::i_overlay::core::fill_rule::FillRule;
 use i_triangle::i_overlay::core::overlay_rule::OverlayRule;
 use i_triangle::i_overlay::float::overlay::FloatOverlay;
@@ -376,4 +376,36 @@ mod join_tests {
         assert_eq!(open.len(), 1);
     }
 
+}
+
+fn extent(shapes: &[Shape]) -> Option<(P2, P2)> {
+    let mut lo = P2::new(f64::MAX, f64::MAX); let mut hi = P2::new(f64::MIN, f64::MIN);
+    let mut put = |p: P2, r: f64| { lo.x = lo.x.min(p.x - r); lo.y = lo.y.min(p.y - r); hi.x = hi.x.max(p.x + r); hi.y = hi.y.max(p.y + r); };
+    for s in shapes { match s {
+        Shape::Seg { a, b, .. } => { put(*a, 0.0); put(*b, 0.0) }
+        Shape::Arc { a, m, b, .. } => { put(*a, 0.0); put(*m, 0.0); put(*b, 0.0) }
+        Shape::Circle { c, r, .. } => put(*c, *r),
+        Shape::Poly { pts, .. } => for p in pts { put(*p, 0.0) },
+        Shape::Rect { c, w, h, rot, .. } => { let (s, k) = rot.to_radians().sin_cos(); let (hw, hh) = (w / 2.0, h / 2.0); for (x, y) in [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)] { put(P2::new(c.x + x * k + y * s, c.y + y * k - x * s), 0.0) } }
+    } }
+    (hi.x > lo.x && hi.y > lo.y).then_some((lo, hi))
+}
+/// The outline of a footprint's body on the board: left, top, right, bottom, mm.
+/// Prefers `fp.fab` (actual physical body outline) over `fp.courtyard` (keepout margin) so fallback packages sit cleanly on their pads,
+/// while clamping against `fp.courtyard` so stray/oversized fab strokes can never produce a giant block.
+pub fn outline(fp: &Footprint) -> Option<[f64; 4]> {
+    let fab = extent(&fp.fab);
+    let crt = extent(&fp.courtyard);
+    let (lo, hi) = match (fab, crt) {
+        (Some((fl, fh)), Some((cl, ch))) => {
+            let (fw, fhh) = (fh.x - fl.x, fh.y - fl.y);
+            let (cw, chh) = (ch.x - cl.x, ch.y - cl.y);
+            // Physical body outline must not significantly exceed the footprint courtyard.
+            if fw > cw * 1.15 || fhh > chh * 1.15 { (cl, ch) } else { (fl, fh) }
+        }
+        (Some(f), None) => f,
+        (None, Some(c)) => c,
+        (None, None) => return None,
+    };
+    Some([lo.x, lo.y, hi.x, hi.y])
 }

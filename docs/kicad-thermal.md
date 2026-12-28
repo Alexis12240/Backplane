@@ -21,7 +21,8 @@ of those parts. The code is `native/host/src/kicad/thermal.rs`, its tests `therm
   drawn four times finer, so a gap between two planes is a gap.
 - **Between layers**: the laminate (0.3 W/mK) and the barrels of the vias, 20 um of plating.
 - **Out**: both faces to the air, 10 W/m²K each, convection and radiation together, as for still air. `range_c` is for 15 and 7 W/m²K.
-- **In**: a part's watts through its pads on the two faces, by their area; a net's loss where its copper loses it.
+- **In**: a part's watts inside its own body ("The parts"), or through its pads by their area when it has no outline; a net's loss where its
+  copper loses it.
 - The equations are solved as those of the planes are (`copper_plane.rs`, conjugate gradients with a multigrid).
 
 Every answer is checked: what leaves by the faces must be within 1 % of what was put in, or it is an error. It is also worked out with cells
@@ -33,10 +34,10 @@ Bessel function K0), the step over a gap in the copper; and the heat balance of 
 ## What it assumes
 
 - **An estimate, not a measurement.** Every client shows it as one, until it has been measured on a real board.
-- All of a part's heat goes into the board. A heatsink, or a body that gives off heat itself, makes the board cooler than this.
+- No heatsink: with one, the board is cooler than this.
 - Still air on both faces, nothing in the way: no fan, no enclosure, no other board beside it. The edge gives off nothing.
 - Steady state. The copper's loss is that of the temperature its net was asked with (`copper_c`), not of the one found here.
-- Left out: copper drawn as graphics, plated holes of pads as a way between the layers, holes in the board, solder and the parts' own bodies.
+- Left out: copper drawn as graphics, plated holes of pads as a way between the layers, holes in the board.
 
 ## The map
 
@@ -47,22 +48,75 @@ Bessel function K0), the step over a gap in the copper; and the heat balance of 
   `steps` are empty. The temperature goes evenly from cell to cell and the board's edge cuts it, so no step shows. It is painted with `opacity`,
   so the board shows through, and of the topmost face alone.
 - `ticks` are round numbers between the coolest point of the faces and the hottest, not from zero. The colours are the magma palette.
-- `marks` are the parts, `{at, pad: "U1", celsius}`, by the mean under their pads, and the hottest point, `{at, peak, layer}`.
+- `marks` are the parts, `{at, pad: "U1", celsius}`, by the hottest of their own body, and the hottest point, `{at, peak, layer}`.
 
 ## How it warms (`mgmt.power.film`)
 
 `mgmt.power.film {project}` answers with the same board from cold, instant by instant, until it changes no more. The time is simulated from
 the watts given, not measured.
 
-- The steady equations gain what each cell takes to warm: copper 3.45 J/cm³K, laminate 1.85 J/cm³K, and a part's own body at its pads, by the
-  volume of its 3D model and 2 J/cm³K. A part without a model is named in `no_mass`: it is shown warming too soon.
+- The steady equations gain what each cell takes to warm: copper 3.45 J/cm³K, laminate 1.7 J/cm³K, and each part's own layers by what its kind is
+  made of. A part whose size is a guess, for want of a 3D model, is named in `no_mass`.
 - Each step is taken once whole and once in two halves, and the two together cancel most of the error of a step (`march`). At every instant what
   went in must be what is held and what has left, within 1 %, or it is an error.
 - `at` are the instants, s, closer together at first. `faces` are the two faces at each, `nx` by `ny` cells of `pitch` from `x0`, `y0`, mm, as
   little-endian 16-bit numbers in base64: `scale` °C each, above `ambient_c`. A client goes evenly between two instants.
-- `parts` are the °C under each part's pads at each instant, and `hottest` the hottest point's.
-- `events`, in order: the part that `warms` first, and each that passes its `limit` (the `limit_c` of its `kicad_heat`).
+- `parts` are the °C of each part's hottest layer at each instant, and `hottest` the hottest point's, the parts included. `bodies` are all six
+  layers of each, `{back, high, t}`: from the board up, `high` mm in all.
+- `events`, in order: the part that `warms` first, and each that passes its `limit`: the `limit_c` of its
+  `kicad_heat`, or, marked `typical`, what its kind (`of`) usually stands.
 - `colors`, `ticks` and `high` are the scale, the same for the whole film.
 
-The web and the desktop draw it on the 3D board, with a bar to play it, move through it and set its speed. A part is painted with the
-temperature under its pads; inside, it is hotter. The phone apps have the call and no view of it yet.
+The web and the desktop draw it on the 3D board, with a bar to play it, move through it and set its speed. A part is painted by its layers, so
+one that is hotter at its foot shows it. The phone apps have the call and no view of it yet.
+
+## The parts
+
+Each part with pads and an outline is a body of its own (`thermal_parts.rs`): six layers from the board up, with the size of its 3D model, or a
+guess from its outline (`guessed`). Its kind is read from the footprint's name, else from its reference. The kind says what it is made of, so
+metal warms through at once and plastic slowly, and which way its heat goes: by its leads and pads, by the air under it, and by its own sides and
+top to the air. It is a cell method (finite volumes), not a finite element mesh of the part's true shape.
+
+`hottest_part` is the hottest one with watts. `risks` are the parts past their limit, `{ref, of, limit_c, typical, celsius}`. The limit is the
+one asked with, or else the kind's typical one. It is a warning to look at the datasheet, and says nothing of when or whether the part fails.
+
+| Kind | Along its height, W/mK | Holds, J/cm³K | Typical limit, °C | What may happen past it |
+|---|---|---|---|---|
+| electrolytic | 100 [1] | 2.6 (assumed) | 85 [2] | dries out: less capacitance, more ESR; vents [2] |
+| tantalum | 3 (assumed) | 2.7 (assumed) | 85 [3] | stands less than its rated voltage [3]; its commonest failure is a short [4] |
+| ceramic | 2.9 [5] | 2.6 [5] | 125 (X7R, C0G; 85 for X5R) [6] | loses capacitance; a crack may short [6] |
+| film | 0.3 (assumed) | 1.7 (assumed) | none given | |
+| resistor | 25 [7] | 3.1 [7] | 155 [8] | drifts; burns open (assumed) |
+| magnetic | 4 [9] | 4.2 [9], with its copper | none given | |
+| plastic (connectors, relays) | 0.3 (assumed) | 2.0 (assumed) | 105 (nylon 66, long term) [10] | softens (assumed) |
+| crystal | 15 (assumed) | 2.6 (assumed) | none given | |
+| power (TO-220 and the like) | 150 (assumed) | 2.9 (assumed) | 125 inside [11] | shuts down or is damaged |
+| chip | 0.9 [12] | 1.8 [13], with its frame | 125 inside [11] | shuts down or is damaged |
+| tube | 1 (assumed) | 0.6 (assumed) | none given | |
+
+The leads' shape and alloy, the solder (40 000 W/m²K) and the air gap under a body (120 W/m²K) are assumed. The gap between a chip's frame and
+its leads is set by TI's LM358 in SOIC-8: 67.9 K/W from its inside to the board. The test then finds its 124.7 K/W to still air on a JEDEC
+board with two planes [14] to within 15 %.
+
+## Sources
+
+The method: the balance of heat over each cell (Incropera and DeWitt, *Fundamentals of Heat and Mass Transfer*, finite differences), the same
+network that TI uses for boards in SNVA419. The board: still air 10 W/m²K, "a widely published figure"
+([TI SNVA419](https://ti.com/lit/snva419)), with 7 and 15 as the ends since the same note works out 7.5 by convection alone and 14.4 with
+radiation; FR-4 0.81 W/mK along and 0.29 through ([Azar and Graebner 1996, in Wikipedia](https://en.wikipedia.org/wiki/FR-4)), 0.94 J/gK
+([Isola 370HR, table 6](https://pmc.ncbi.nlm.nih.gov/articles/PMC7340094/table/T6)) at 1.8 g/cm³; copper 391 W/mK and 0.385 J/gK (same table).
+
+1. Cornell Dubilier, [wound capacitors in COMSOL](https://ws-bos.comsol.com/story/download/447221/CornellDubilier_CN2017.pdf): 100 W/mK along the winding, 1 across it.
+2. [Aluminium electrolytic technical note](https://www.mouser.com/pdfDocs/al-technical-note_en.pdf): rated 85, 105 or 125 °C; life halves every 10 °C. The lowest is used.
+3. [Vishay 40246](https://www.vishay.com/docs/40246/tantcapsvoltderautoindapp.pdf): the voltage falls to two thirds from 85 to 125 °C.
+4. [NAVSEA capacitor failures](https://www.navsea.navy.mil/Portals/103/Documents/NSWC_Crane/SD-18/PDFs/Products/Capacitors/CapacitorsFailureRevA.pdf).
+5. [Murata FAQ 0011](https://www.murata.com/en-us/support/faqs/capacitor/ceramiccapacitor/conf/0011): barium titanate, 0.45 J/gK.
+6. [KEMET ceramic guide](https://www.kemet.com/content/dam/kemet/lightning/documents/ec-content/KEMET-Ceramics-FAQ-and-Application-Guide.pdf).
+7. [CoorsTek alumina](https://www.coorstek.com/media/8908/semiconductor-oxides-material-properties-chart-02084.pdf), 92 %.
+8. [Vishay CRCW](https://www.farnell.com/datasheets/1610595.pdf): the film's highest temperature.
+9. [Fair-Rite](https://fair-rite.com/tables/): 3.5 to 4.3 W/mK, 0.25 cal/g°C.
+10. [WAGO materials](https://wago.com/global/material-specifications): PBT 120.
+11. [TI UA78](https://www.ti.com/document-viewer/UA78/datasheet/specifications): 125 °C the most advised, 150 the absolute maximum. Many chips are rated for less.
+12. [TI SPRA953](https://ti.com/lit/SPRA953).
+13. [OSTI 1328167](https://www.osti.gov/servlets/purl/1328167): moulding compound, 0.90 J/gK at 1.835 g/cm³.
+14. [TI LM358, thermal information](https://ti.com/document-viewer/LM358/datasheet/GUID-6D406977-775A-4C11-AB6B-61A1BCD385E8).

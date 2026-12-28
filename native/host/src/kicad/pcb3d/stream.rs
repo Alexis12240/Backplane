@@ -5,6 +5,7 @@
 //! (mm, x right, y UP, z up): T(x, -y, seat) Rz(angle) [Ry(pi) Rz(pi) on the back] T(offset) Rz(-rz) Ry(-ry) Rx(-rx) S(scale). The wire is
 //! 10 um integers in board axes (y down): W = diag(100, -100, 100) from that space, so a model's mesh goes out as W v and its instance as
 //! W M W^-1, which takes the mesh's integers to the board model's.
+use super::super::thermal::bodies::Size;
 use super::{mesh, parse, Board, Footprint, Shape, Side, P2};
 use super::super::{glb::Tri3, plot::Plot, solid};
 use std::path::{Path, PathBuf};
@@ -240,35 +241,10 @@ pub struct Plan { pub uses: Vec<Use>, pub boxes: Vec<(String, [f32; 12])>, pub o
 
 /// The box a part with no model is drawn as: its physical fab outline's (else courtyard's) extent on the board, this tall.
 pub const BOX_HIGH: f64 = 1.0;
-fn extent(shapes: &[Shape]) -> Option<(P2, P2)> {
-    let mut lo = P2::new(f64::MAX, f64::MAX); let mut hi = P2::new(f64::MIN, f64::MIN);
-    let mut put = |p: P2, r: f64| { lo.x = lo.x.min(p.x - r); lo.y = lo.y.min(p.y - r); hi.x = hi.x.max(p.x + r); hi.y = hi.y.max(p.y + r); };
-    for s in shapes { match s {
-        Shape::Seg { a, b, .. } => { put(*a, 0.0); put(*b, 0.0) }
-        Shape::Arc { a, m, b, .. } => { put(*a, 0.0); put(*m, 0.0); put(*b, 0.0) }
-        Shape::Circle { c, r, .. } => put(*c, *r),
-        Shape::Poly { pts, .. } => for p in pts { put(*p, 0.0) },
-        Shape::Rect { c, w, h, rot, .. } => { let (s, k) = rot.to_radians().sin_cos(); let (hw, hh) = (w / 2.0, h / 2.0); for (x, y) in [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)] { put(P2::new(c.x + x * k + y * s, c.y + y * k - x * s), 0.0) } }
-    } }
-    (hi.x > lo.x && hi.y > lo.y).then_some((lo, hi))
-}
 /// The unit box's instance for a footprint: the box model is the cube of 0..1000 integers, so its instance scales it to the extent.
-/// Prefers `fp.fab` (actual physical body outline) over `fp.courtyard` (keepout margin) so fallback packages sit cleanly on their pads,
-/// while clamping against `fp.courtyard` so stray/oversized fab strokes can never produce a giant block.
 fn box_at(fp: &Footprint, seat: (f64, f64)) -> Option<[f32; 12]> {
-    let fab = extent(&fp.fab);
-    let crt = extent(&fp.courtyard);
-    let (lo, hi) = match (fab, crt) {
-        (Some((fl, fh)), Some((cl, ch))) => {
-            let (fw, fhh) = (fh.x - fl.x, fh.y - fl.y);
-            let (cw, chh) = (ch.x - cl.x, ch.y - cl.y);
-            // Physical body outline must not significantly exceed the footprint courtyard.
-            if fw > cw * 1.15 || fhh > chh * 1.15 { (cl, ch) } else { (fl, fh) }
-        }
-        (Some(f), None) => f,
-        (None, Some(c)) => c,
-        (None, None) => return None,
-    };
+    let [x0, y0, x1, y1] = super::geom::outline(fp)?;
+    let (lo, hi) = (P2::new(x0, y0), P2::new(x1, y1));
     let h = BOX_HIGH.min((hi.x - lo.x).min(hi.y - lo.y).max(0.3));
     let (z0, dz) = if fp.side == Side::Bottom { (seat.1 - h, h) } else { (seat.0, h) };
     // integers 0..1000 to 10 um wire units: x' = lo.x*100 + x (hi-lo)*100/1000; the wire's y is the board's y
@@ -370,23 +346,43 @@ fn volume(ts: &[Tri3]) -> f64 {
     }
     if ts.is_empty() { 0.0 } else { sum.abs().min((0..3).map(|k| hi[k] - lo[k]).product()) }
 }
-/// mm³ of each part whose 3D models are converted already (the 3D view converts them), by reference. A part with a model still to come has none.
-pub fn volumes(bytes: &[u8], path: &str, kicad_cli: &str, cache: &super::models::Cache) -> Result<std::collections::HashMap<String, f64>, String> {
+/// The size of each part whose 3D models are converted already (the 3D view converts them), by reference: as it stands on the board, without
+/// what goes through it. A part with a model still to come has none.
+pub fn sizes(bytes: &[u8], path: &str, kicad_cli: &str, cache: &super::models::Cache) -> Result<std::collections::HashMap<String, Size>, String> {
     let b = read_board_footprints(bytes, &cache.embedded_dir())?;
     let env = super::models::Env::system((!kicad_cli.is_empty()).then(|| Path::new(kicad_cli)));
     let (dir, emb) = (board_dir(path), super::models::embedded(bytes, &cache.embedded_dir()));
-    let mut memo: std::collections::HashMap<&str, Option<f64>> = Default::default();
-    let mut of = |raw| -> Option<f64> {
-        *memo.entry(raw).or_insert_with(|| {
-            let key = super::models::key(&super::models::resolve_in(raw, &dir, &env, &emb)?).ok()?;
-            super::super::glb::tris(&std::fs::read(cache.lookup(&key)?.ok()?).ok()?).ok().map(|t| volume(&t)).filter(|v| *v > 0.0)
+    let mut memo: std::collections::HashMap<String, Option<Size>> = Default::default();
+    let mut of = |m: &super::ModelRef| -> Option<Size> {
+        *memo.entry(format!("{} {:?} {:?} {:?}", m.path, m.offset, m.rotate, m.scale)).or_insert_with(|| {
+            let key = super::models::key(&super::models::resolve_in(&m.path, &dir, &env, &emb)?).ok()?;
+            let file = cache.lookup(&key)?.ok()?;
+            size(&super::super::glb::tris(&std::fs::read(file).ok()?).ok()?, &model_matrix(m)).filter(|s| s.volume > 0.0)
         })
     };
     Ok(b.footprints.iter().filter_map(|f| {
-        let mut shown = f.models.iter().filter(|m| !m.hide && !m.path.trim().is_empty()).peekable();
-        shown.peek()?;
-        Some((f.reference.clone(), shown.map(|m| Some(of(&m.path)? * m.scale.iter().product::<f64>().abs())).sum::<Option<f64>>()?))
+        let all = f.models.iter().filter(|m| !m.hide && !m.path.trim().is_empty()).map(&mut of).collect::<Option<Vec<_>>>()?;
+        // a part of more than one model is as large as the largest, and holds them all
+        let big = all.iter().copied().max_by(|a, b| a.volume.total_cmp(&b.volume))?;
+        Some((f.reference.clone(), Size { volume: all.iter().map(|s| s.volume).sum(), ..big }))
     }).collect())
+}
+/// How many of the board's models are found and not converted yet: the 3D view does that by and by.
+pub fn waiting(bytes: &[u8], path: &str, kicad_cli: &str, cache: &super::models::Cache) -> Result<usize, String> {
+    let b = read_board_footprints(bytes, &cache.embedded_dir())?;
+    let env = super::models::Env::system((!kicad_cli.is_empty()).then(|| Path::new(kicad_cli)));
+    let (dir, emb) = (board_dir(path), super::models::embedded(bytes, &cache.embedded_dir()));
+    let paths: std::collections::HashSet<&str> = b.footprints.iter().flat_map(|f| &f.models).filter(|m| !m.hide && !m.path.trim().is_empty()).map(|m| m.path.as_str()).collect();
+    Ok(paths.into_iter().filter(|p| super::models::resolve_in(p, &dir, &env, &emb).and_then(|f| super::models::key(&f).ok()).is_some_and(|k| cache.lookup(&k).is_none())).count())
+}
+/// A model's size once placed by `m`, which turns, moves and scales it over its footprint.
+fn size(ts: &[Tri3], m: &M) -> Option<Size> {
+    let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+    for t in ts {
+        for p in [t.a, t.b, t.c] { for k in 0..3 { let v = (0..3).map(|c| m[k][c] * p[c] as f64).sum::<f64>() + m[k][3]; lo[k] = lo[k].min(v); hi[k] = hi[k].max(v) } }
+    }
+    let grown = (m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])).abs();
+    (hi[2] > 0.0).then(|| Size { sides: (hi[0] - lo[0], hi[1] - lo[1]), high: hi[2], volume: volume(ts) * grown })
 }
 
 /// A part model's id on the wire: 16 hex digits of its cache key (or of its path, when it has none).
