@@ -11,7 +11,7 @@ actions!(keys, [NewProject, NewThread, NewChat, OpenDiff, OpenFiles, StopTurn, M
     PickUp, PickDown, PickLeft, PickRight, PickTab, PickBackTab, PickEnter, MenuUp, MenuDown, MenuHome, MenuEnd, MenuEnter,
     Project1, Project2, Project3, Project4, Project5, Project6, Project7, Project8, Project9,
     Thread1, Thread2, Thread3, Thread4, Thread5, Thread6, Thread7, Thread8, Thread9,
-    StudioOpen, StudioPng, RailBoard, RailSchematic, Rail3d, RailGerbers, RailSimulation, RailSplit, RailMech, RailFiles, RailDiff, RailReview, RailBrowser, ToggleTerminal, DismissTerminal, ShowKeys, RenameThread, TextBigger, TextSmaller, TextReset, FoldProject, UnfoldProject, MgmtBom, MgmtChecks, MgmtLife, MgmtFab, MgmtPlan, TogglePlanMode, CommentKicad, Quit, CloseWindow, HideApp, HideOthers, ShowAll, ToggleViewerWindow, TimelinePageUp, TimelinePageDown, TimelineHome, TimelineEnd]);
+    StudioOpen, StudioPng, RailBoard, RailSchematic, Rail3d, RailGerbers, RailSimulation, RailSplit, RailMech, RailFiles, RailDiff, RailReview, RailBrowser, ToggleTerminal, DismissTerminal, ShowKeys, RenameThread, TextBigger, TextSmaller, TextReset, FoldProject, UnfoldProject, MgmtBom, MgmtChecks, MgmtLife, MgmtFab, MgmtPlan, MgmtPower, TogglePlanMode, CommentKicad, Quit, CloseWindow, HideApp, HideOthers, ShowAll, ToggleViewerWindow, TimelinePageUp, TimelinePageDown, TimelineHome, TimelineEnd]);
 
 // Shared exclusions keep the rail, timeline and viewer shortcuts in sync when a field is added.
 macro_rules! outside_fields {
@@ -223,7 +223,7 @@ pub fn bindings(l: &Local) -> Vec<KeyBinding> {
     v.extend([KeyBinding::new("b", RailBoard, Some(RAIL)), KeyBinding::new("s", RailSchematic, Some(RAIL)), KeyBinding::new("3", Rail3d, Some(RAIL)), KeyBinding::new("v", RailSplit, Some(RAIL)),
         KeyBinding::new("m", RailMech, Some(RAIL)), KeyBinding::new("f", RailFiles, Some(RAIL)), KeyBinding::new("d", RailDiff, Some(RAIL)), KeyBinding::new("r", RailReview, Some(RAIL)),
         KeyBinding::new("g", RailGerbers, Some(RAIL)), KeyBinding::new("i", RailSimulation, Some(RAIL)), KeyBinding::new("w", RailBrowser, Some(RAIL))]);
-    v.extend([KeyBinding::new(&k("mgmt-bom"), MgmtBom, alt), KeyBinding::new(&k("mgmt-checks"), MgmtChecks, alt), KeyBinding::new(&k("mgmt-life"), MgmtLife, alt), KeyBinding::new(&k("mgmt-fab"), MgmtFab, alt), KeyBinding::new(&k("mgmt-plan"), MgmtPlan, alt),
+    v.extend([KeyBinding::new(&k("mgmt-bom"), MgmtBom, alt), KeyBinding::new(&k("mgmt-checks"), MgmtChecks, alt), KeyBinding::new(&k("mgmt-life"), MgmtLife, alt), KeyBinding::new(&k("mgmt-fab"), MgmtFab, alt), KeyBinding::new(&k("mgmt-plan"), MgmtPlan, alt), KeyBinding::new(&k("mgmt-power"), MgmtPower, alt),
         KeyBinding::new(&k("plan-mode"), TogglePlanMode, Some("Composer"))]);
     /* i18n-ok: key contexts */ const TIMELINE_PAGE: &str = outside_fields!("!AccountMenu && !Picker && !CtxMenu && !Terminal && !BrowserBar && !BrowserView && !CefBar && !CefPage && !FilesPage");
     v.extend([KeyBinding::new("pageup", TimelinePageUp, Some(TIMELINE_PAGE)), KeyBinding::new("pagedown", TimelinePageDown, Some(TIMELINE_PAGE)),
@@ -663,6 +663,7 @@ pub fn attach(el: Div, picker: bool, menu: bool, cx: &mut Context<Backplane>) ->
     let el = on!(el, MgmtChecks, |this: &mut Backplane, _, cx: &mut Context<Backplane>| crate::screens::mgmt::toggle(this, "checks", cx));
     let el = on!(el, MgmtLife, |this: &mut Backplane, _, cx: &mut Context<Backplane>| crate::screens::mgmt::toggle(this, "life", cx));
     let el = on!(el, MgmtFab, |this: &mut Backplane, _, cx: &mut Context<Backplane>| crate::screens::mgmt::toggle(this, "fab", cx));
+    let el = on!(el, MgmtPower, |this: &mut Backplane, _, cx: &mut Context<Backplane>| crate::screens::mgmt::toggle(this, "power", cx));
     let el = on!(el, MgmtPlan, |this: &mut Backplane, _, cx: &mut Context<Backplane>| crate::screens::mgmt::toggle(this, "plan", cx));
     let el = on!(el, TogglePlanMode, |this: &mut Backplane, _, cx: &mut Context<Backplane>| crate::screens::planmode::cycle(this, cx));
     macro_rules! rail { ($el:expr, $($a:ty => ($k:literal, $v:literal)),*) => {{ let mut e = $el; $( e = on!(e, $a, |this: &mut Backplane, _, cx: &mut Context<Backplane>| this.key_rail($k, $v, cx)); )* e }} }
@@ -743,6 +744,7 @@ mod tests {
         assert_eq!(d("shift-tab", &["Composer"]), "keys::TogglePlanMode");
         assert_eq!(d("shift-tab", &["Picker", "Composer"]), "keys::PickBackTab");
         assert_eq!(d("alt-shift-p", &[]), "keys::MgmtPlan");
+        assert_eq!(d("alt-shift-w", &[]), "keys::MgmtPower");
     }
     #[test] fn file_editor_keeps_typing_and_document_commands() {
         assert_eq!(d("w", &[]), "keys::RailBrowser");

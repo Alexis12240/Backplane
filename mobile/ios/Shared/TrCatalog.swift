@@ -5494,6 +5494,25 @@ gpui.mgmt.bom.stock.low	low {n}	少 {n}	bajo {n}
 gpui.gerbers.boardonly	board only	基板だけ	solo placa
 gpui.gerbers.gerbersonly	Gerbers only	ガーバーだけ	solo Gerbers
 gpui.mgmt.life.price.since	since {day}	{day}から	desde {day}
+gpui.mgmt.power.tab	Power	電源	Potencia
+gpui.mgmt.power.reading	Reading the board's copper…	基板の銅箔を読み込み中…	Leyendo el cobre de la placa…
+gpui.mgmt.power.noboard	This project has no board.	このプロジェクトには基板がありません。	Este proyecto no tiene placa.
+gpui.mgmt.power.none	No net worked out yet. Ask the agent, or ask it about one net and its currents.	計算済みのネットはまだありません。エージェントに依頼するか、ネットと電流を指定して質問してください。	Todavía no hay ninguna red calculada. Pídeselo al agente, o pregúntale por una red y sus corrientes.
+gpui.mgmt.power.ask	Ask the agent	エージェントに依頼	Pedir al agente
+gpui.mgmt.power.nets	{n, plural, one {# net} other {# nets}}	{n, plural, other {#ネット}}	{n, plural, one {# red} other {# redes}}
+gpui.mgmt.power.net	Net	ネット	Red
+gpui.mgmt.power.drop	Drop	電圧降下	Caída
+gpui.mgmt.power.loss	Loss	損失	Pérdida
+gpui.mgmt.power.load	Load	負荷率	Carga
+gpui.mgmt.power.load.tip	Current in the most loaded track or via, against its limit for a 10 °C rise	最も負荷の高い配線またはビアの電流（10 °C上昇時の上限に対する割合）	Corriente en la pista o vía más cargada, respecto a su límite para 10 °C de aumento
+gpui.mgmt.power.from	From {source}, {amps} in all	{source}から、合計{amps}	Desde {source}, {amps} en total
+gpui.mgmt.power.moreloads	{n, plural, one {# more load} other {# more loads}}	{n, plural, other {ほか#件の負荷}}	{n, plural, one {# consumo más} other {# consumos más}}
+gpui.mgmt.power.most	Most loaded: {what}, {amps} of {limit}	最大負荷: {what}、{limit}中{amps}	Más cargado: {what}, {amps} de {limit}
+gpui.mgmt.power.over	{n, plural, one {# track or via over its limit} other {# tracks and vias over their limit}}	{n, plural, other {上限を超える配線・ビア: #}}	{n, plural, one {# pista o vía supera su límite} other {# pistas y vías superan su límite}}
+gpui.mgmt.power.assumed	Assumes copper at {c} °C and {um} µm on via walls. One way only: the return is a net of its own.	銅箔{c} °C、ビア壁{um} µmと仮定。片道のみ: 戻りは別のネットです。	Supone cobre a {c} °C y {um} µm en las paredes de las vías. Solo la ida: el retorno es otra red.
+gpui.mgmt.power.notcomputed	Not worked out	未計算	Sin calcular
+gpui.mgmt.power.failed	Error	エラー	Error
+gpui.keys.mgmt.power	Power panel beside the design: open or close	設計横の電源パネル: 開くまたは閉じる	Panel de potencia junto al diseño: abrir o cerrar
 gpui.streamer.account	account {n}	アカウント {n}	cuenta {n}
 gpui.streamer.project	Project {n}	プロジェクト {n}	Proyecto {n}
 gpui.streamer.group	Group {n}	グループ {n}	Grupo {n}
@@ -10744,6 +10763,24 @@ export10.why.runtime	KiCad 10 export needs a healthy Backplane KiCad runtime wit
 
     /// gpui.mgmt.life.price.since = since {day}
     static func gpui_mgmt_life_price_since(day: String) -> String { f("gpui.mgmt.life.price.since", ["day": day]) }
+
+    /// gpui.mgmt.power.nets = {n, plural, one {# net} other {# nets}}
+    static func gpui_mgmt_power_nets(n: Int) -> String { f("gpui.mgmt.power.nets", ["n": String(n)]) }
+
+    /// gpui.mgmt.power.from = From {source}, {amps} in all
+    static func gpui_mgmt_power_from(source: String, amps: String) -> String { f("gpui.mgmt.power.from", ["source": source, "amps": amps]) }
+
+    /// gpui.mgmt.power.moreloads = {n, plural, one {# more load} other {# more loads}}
+    static func gpui_mgmt_power_moreloads(n: Int) -> String { f("gpui.mgmt.power.moreloads", ["n": String(n)]) }
+
+    /// gpui.mgmt.power.most = Most loaded: {what}, {amps} of {limit}
+    static func gpui_mgmt_power_most(what: String, amps: String, limit: String) -> String { f("gpui.mgmt.power.most", ["what": what, "amps": amps, "limit": limit]) }
+
+    /// gpui.mgmt.power.over = {n, plural, one {# track or via over its limit} other {# tracks and vias over their limit}}
+    static func gpui_mgmt_power_over(n: Int) -> String { f("gpui.mgmt.power.over", ["n": String(n)]) }
+
+    /// gpui.mgmt.power.assumed = Assumes copper at {c} °C and {um} µm on via walls. One way only: the return is a net of its own.
+    static func gpui_mgmt_power_assumed(c: String, um: String) -> String { f("gpui.mgmt.power.assumed", ["c": c, "um": um]) }
 
     /// gpui.streamer.account = account {n}
     static func gpui_streamer_account(n: String) -> String { f("gpui.streamer.account", ["n": n]) }

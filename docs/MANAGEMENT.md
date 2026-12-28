@@ -113,6 +113,24 @@ the rest). A row: `{id, source, severity, rule, title, names, doc}`.
   changes after the set, like DRC; set it again to refresh. `summary.sources.<source>` = `{label, state, counts, at, rev, meta, judged}`;
   the panel filters by source and severity and searches words over all of them.
 
+## Power (`mgmt.power.<digest>`)
+
+Volts and watts lost in the board's copper, a row a net (`kicad/powerpanel.rs`; the sums are `kicad_copper`'s, `docs/kicad-copper.md`).
+
+`{badge, board, ask, more, rows: [{net, source, amps, status, tone, reason, drop_mv, worst, loads: [{pad, amps, drop_mv}], more_loads,
+loss_w, most_loaded: {what, amps, limit_amps, loss_w}, load, over, warnings, copper_c, plating_um}]}`
+
+- A row is the last question an agent asked `kicad_copper` about that net on the project's board (`keep: false` asks without a row). The hub
+  keeps the question, never the answer (`<home>/mgmt/power/<digest>.json`, at most 40 nets, the oldest dropped), and works every row out
+  again within a few seconds of a save, while a client has shown the project in the last half hour. A file still being written changes nothing.
+- `status`: `computed`; `not_computed` (a plane or a drawn shape carries part of the current: `reason`, and no number); `error` (the pads are
+  no longer joined, or are gone: `reason`). `drop_mv` is the worst load's (`worst`), `load` the most loaded track's or via's current over its
+  limit, `over` how many are over theirs.
+- Order: errors, then the most loaded net first, what was not worked out last. The badge counts errors (`bad`) and nets over a limit (`warn`).
+- `mgmt.power.show {project, net}` selects the net in the open KiCad and lights it in the viewers (`editor.kicad.select`'s answer);
+  `mgmt.power.forget {project, net}` drops the row. `ask` is what "Ask the agent" sends as the person's message.
+- Drawn by the desktop and the web client. The phone apps have the data and the calls and no view of it yet.
+
 ## Adding a panel
 
 Hub side (`native/host/src/kicad/<yours>.rs`): implement `mgmt::Panel` and call `mgmt::register(Arc::new(YourPanel))` from your `start`:
@@ -136,10 +154,10 @@ draws the panel from the hub's value (`Value::Null` until it comes), and one lin
 
 ## Keys
 
-Alt+Shift+B (BOM), Alt+Shift+C (Checks), Alt+Shift+L (Lifecycle) open or shut a panel; they are in the key sheet and can be rebound.
+Alt+Shift+B (BOM), Alt+Shift+C (Checks), Alt+Shift+L (Lifecycle), Alt+Shift+W (Power) open or shut a panel; they are in the key sheet and can be rebound.
 While KiCad has the keyboard, its keys are KiCad's.
 
 ## Tests
 
-`kicad::{mgmt, bompanel, bomedit, parts, parthist, lifepanel}`, `mcpx::health` (hub); `screens::{mgmt, mgmt_bom, mgmt_life}` (client);
+`kicad::{mgmt, bompanel, bomedit, parts, parthist, lifepanel, powerpanel}`, `mcpx::health` (hub); `screens::{mgmt, mgmt_bom, mgmt_life, mgmt_power}` (client);
 `test/kicad_embed/embed_mgmt_e2e.sh` (stand-in parts server: `test/kicad_embed/lib/pcbparts_stub.py`).

@@ -787,7 +787,7 @@ impl Mcp {
                 }
             }
             "kicad_ipc_status" => match crate::files::kicad::ipc::kicad_ipc_status_in(&ag.hub, Some(thread), &crate::files::kicad::canonical::route(sv(&a, "path"))).await { Ok(v) => (true, v), Err(e) => fail(&e) },
-            "kicad_copper" => crate::files::kicad::copper::tool(&a).await,
+            "kicad_copper" => crate::files::kicad::powerpanel::tool(&ag.hub, &a).await,
             "kicad_export10" => crate::files::export10::mcp(&ag.hub, thread, &crate::files::kicad::canonical::route(sv(&a, "path")), a.get("force").and_then(Value::as_bool).unwrap_or(false)).await,
             "settings_inspect" => crate::settings::proposal::tool_inspect(&ag.hub, &ag.host.models).await,
             "settings_propose" => { let now = now_s(); let id = hub_id("settings", now, ag.seq_n()); crate::settings::proposal::tool_propose(ag, thread, &ag.host.models, &a, now, &id).await }

@@ -127,6 +127,7 @@ pub mod diffview;
 pub mod kcomment;
 pub mod mgmt_checks;
 pub mod mgmt_life;
+pub mod mgmt_power;
 pub mod planmode;
 pub mod proposal_card;
 mod glue;

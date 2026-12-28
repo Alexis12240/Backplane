@@ -5623,6 +5623,25 @@ gpui.mgmt.bom.stock.low = bajo {n}
 gpui.gerbers.boardonly = solo placa
 gpui.gerbers.gerbersonly = solo Gerbers
 gpui.mgmt.life.price.since = desde {day}
+gpui.mgmt.power.tab = Potencia
+gpui.mgmt.power.reading = Leyendo el cobre de la placa…
+gpui.mgmt.power.noboard = Este proyecto no tiene placa.
+gpui.mgmt.power.none = Todavía no hay ninguna red calculada. Pídeselo al agente, o pregúntale por una red y sus corrientes.
+gpui.mgmt.power.ask = Pedir al agente
+gpui.mgmt.power.nets = {n, plural, one {# red} other {# redes}}
+gpui.mgmt.power.net = Red
+gpui.mgmt.power.drop = Caída
+gpui.mgmt.power.loss = Pérdida
+gpui.mgmt.power.load = Carga
+gpui.mgmt.power.load.tip = Corriente en la pista o vía más cargada, respecto a su límite para 10 °C de aumento
+gpui.mgmt.power.from = Desde {source}, {amps} en total
+gpui.mgmt.power.moreloads = {n, plural, one {# consumo más} other {# consumos más}}
+gpui.mgmt.power.most = Más cargado: {what}, {amps} de {limit}
+gpui.mgmt.power.over = {n, plural, one {# pista o vía supera su límite} other {# pistas y vías superan su límite}}
+gpui.mgmt.power.assumed = Supone cobre a {c} °C y {um} µm en las paredes de las vías. Solo la ida: el retorno es otra red.
+gpui.mgmt.power.notcomputed = Sin calcular
+gpui.mgmt.power.failed = Error
+gpui.keys.mgmt.power = Panel de potencia junto al diseño: abrir o cerrar
 
 # streamer mode (native/gpui/src/streamer.rs)
 gpui.streamer.account = cuenta {n}

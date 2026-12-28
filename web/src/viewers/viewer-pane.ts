@@ -235,6 +235,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
   close: () => void;
   reconcileHas: (has: RailHas) => void;
   refreshHeader: () => void;
+  showProbe: (probe: string) => void;
 } {
   const header = document.createElement("div");
   header.className = "bp-vh";
@@ -1402,7 +1403,11 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     } catch {}
   }
 
+  /** What is lit, by name: a new frame numbers its items again, so the matches are asked for again (`relight`). */
+  let litBy: Array<[string, string]> = [];
+
   function clearProbe(): void {
+    litBy = [];
     infoEl.hidden = true;
     infoEl.replaceChildren();
     plot2d?.setHighlights([]);
@@ -1520,13 +1525,50 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
           for (const m of probe.matches) allMatches.push(m);
         }
       }
+      litBy = queries;
       plot2d?.setHighlights(allMatches);
     } catch {
       clearProbe();
     }
   }
 
+  /** The board was saved: light the same net or part on the new frame. The old frame's indices would light other copper. */
+  async function relight(): Promise<void> {
+    const by = litBy;
+    const key = Array.from(activeKeys)[0] || "";
+    if (!by.length || !key) return;
+    const target = plot2d;
+    target?.setHighlights([]);
+    const matches: [number, number][] = [];
+    try {
+      for (const [name, value] of by) {
+        const probe = await api.hub.rpc<{ matches?: [number, number][] }>("viewer.probe", { key, name, value });
+        matches.push(...(probe.matches ?? []));
+      }
+    } catch { return; }
+    if (by === litBy && target === plot2d) target?.setHighlights(matches);
+  }
+
+  /** A net the hub lit (a press in a panel): its card, and its copper here. The schematic finds it through the board's drawing (`g`). */
+  async function showProbe(info: string): Promise<void> {
+    const key = Array.from(activeKeys)[0] || "";
+    const field = (k: string): string => info.split(";").find((f) => f.startsWith(k + "="))?.slice(k.length + 1) ?? "";
+    const net = field("net");
+    if (!key || !net) return;
+    const board = field("g");
+    const value = key.startsWith("0|") || !board ? net : board + net;
+    const gen = watchGen;
+    try {
+      const probe = await api.hub.rpc<{ matches?: [number, number][] }>("viewer.probe", { key, name: "net", value });
+      if (gen !== watchGen) return;
+      renderProbeCard(info);
+      litBy = [["net", value]];
+      plot2d?.setHighlights(probe.matches ?? []);
+    } catch { /* the panel's own answer said it */ }
+  }
+
   function clearStage(): void {
+    litBy = [];
     activePane?.destroy();
     activePane = null;
     activeTerm?.destroy();
@@ -2109,6 +2151,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
       }
       liveFrame = null;
       plot2d.setFrame(frame);
+      void relight();
       const present = plot2d.presentMask();
       if (present !== layerPresent && isLayerPage(page)) {
         layerPresent = present;
@@ -2203,6 +2246,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     refreshHeader() {
       if (page) renderHeader();
     },
+    showProbe(probe: string) { void showProbe(probe); },
     close() {
       watchGen++;
       watchPending = false;

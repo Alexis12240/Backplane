@@ -19,6 +19,7 @@ import {
   formatBomAltInfo,
   formatBomComponentInfo,
   formatUtcDay,
+  inUnit,
   isBomWriteCurrent,
   isChecksFixCurrent,
   isPlanHydrationCurrent,
@@ -38,9 +39,11 @@ import {
   planStatePill,
   planStatusBadge,
   planStepperStates,
+  powerNumbers,
   refsFit,
   resolvePlanGuide,
   stockSummary,
+  threeDigits,
   tierWords,
   unwrapPlanGetPanel,
   type BomAlternative,
@@ -51,6 +54,8 @@ import {
   type ChecksFixSnapshot,
   type ChecksInfo,
   type FabInfo,
+  type PowerInfo,
+  type PowerRow,
   type LifeInfo,
   type MgmtStateInfo,
   type PlanBand,
@@ -71,6 +76,8 @@ export interface MgmtCallbacks {
   onSendText: (text: string) => void;
   onInsertDraft?: (text: string) => void;
   onOpenChange?: (open: boolean) => void;
+  /** The hub lit these names: the viewer beside the panel lights them too. */
+  onProbe?: (probe: string) => void;
 }
 
 export class MgmtStrip {
@@ -140,6 +147,9 @@ export class MgmtStrip {
   private planDeleteItem: ((id: string) => void) | null = null;
 
   private fabStatus = "";
+
+  private powerNet = "";
+  private powerStatus = "";
 
   constructor(panelSlot: HTMLElement, stripSlot: HTMLElement, cb: MgmtCallbacks) {
     this.cb = cb;
@@ -219,6 +229,7 @@ export class MgmtStrip {
     this.planCanvas = null;
     this.planCommitFields = null;
     this.fabStatus = "";
+    this.powerStatus = "";
     this.render();
   }
 
@@ -270,6 +281,8 @@ export class MgmtStrip {
       this.planCanvas = null;
       this.planCommitFields = null;
       this.fabStatus = "";
+      this.powerNet = "";
+      this.powerStatus = "";
       this.lifeSelectedKey = "";
       this.lifePartSamples = null;
       this.render();
@@ -480,6 +493,9 @@ export class MgmtStrip {
         break;
       case "fab":
         body.appendChild(this.renderFab());
+        break;
+      case "power":
+        body.appendChild(this.renderPower());
         break;
     }
     this.panelEl.replaceChildren(body);
@@ -2572,6 +2588,137 @@ export class MgmtStrip {
     }
 
     return wrap;
+  }
+
+  // ---- Power panel ----
+  private renderPower(): HTMLElement {
+    const wrap = document.createElement("div");
+    wrap.className = "bp-mgmt-body";
+    const d = this.getPanelData<PowerInfo>("power");
+    if (!d) {
+      wrap.appendChild(this.makeEmpty(t("gpui.mgmt.power.reading", "Reading the board's copper…")));
+      return wrap;
+    }
+    if (!d.board) {
+      wrap.appendChild(this.makeEmpty(t("gpui.mgmt.power.noboard", "This project has no board.")));
+      return wrap;
+    }
+    const span = (cls: string, text: string): HTMLElement => {
+      const el = document.createElement("span");
+      el.className = cls;
+      el.textContent = text;
+      return el;
+    };
+    const send = (method: Family<"mgmt.power">, net: string): void => {
+      const gen = this.watchGen;
+      this.powerStatus = "";
+      void this.cb.hub.rpc<{ probe?: string }>(method, { project: this.project, net }).then((r) => {
+        if (gen === this.watchGen && r.probe) this.cb.onProbe?.(r.probe);
+      }).catch((e) => {
+        if (gen !== this.watchGen) return;
+        this.powerStatus = e instanceof Error ? e.message : String(e);
+        this.render();
+      });
+    };
+    const rows = d.rows ?? [];
+
+    const head = document.createElement("div");
+    head.className = "bp-mgmt-head";
+    head.appendChild(span("bp-dim bp-mgmt-flex1", t("gpui.mgmt.power.nets", "{n} nets", { n: rows.length + (d.more ?? 0) })));
+    const ask = d.ask;
+    if (ask) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "bp-mgmt-btn";
+      btn.setAttribute("data-testid", "mgmt-power-ask");
+      btn.textContent = t("gpui.mgmt.power.ask", "Ask the agent");
+      btn.addEventListener("click", () => this.cb.onSendText(ask));
+      head.appendChild(btn);
+    }
+    wrap.appendChild(head);
+    if (this.powerStatus) {
+      const err = document.createElement("div");
+      err.className = "bp-mgmt-note bp-tone-bad";
+      err.textContent = this.powerStatus;
+      wrap.appendChild(err);
+    }
+
+    const listEl = document.createElement("div");
+    listEl.className = "bp-mgmt-rows";
+    listEl.setAttribute("data-testid", "mgmt-power-rows");
+    if (rows.length === 0) {
+      listEl.appendChild(this.makeEmpty(t("gpui.mgmt.power.none", "No net worked out yet. Ask the agent, or ask it about one net and its currents.")));
+    } else {
+      const names = document.createElement("div");
+      names.className = "bp-mgmt-row-line bp-power-head bp-dim";
+      const load = span("bp-power-load", t("gpui.mgmt.power.load", "Load"));
+      load.title = t("gpui.mgmt.power.load.tip", "Current in the most loaded track or via, against its limit for a 10 °C rise");
+      names.append(
+        span("bp-mgmt-flex1", t("gpui.mgmt.power.net", "Net")),
+        span("bp-power-num", t("gpui.mgmt.power.drop", "Drop")),
+        span("bp-power-num", t("gpui.mgmt.power.loss", "Loss")),
+        load,
+      );
+      listEl.appendChild(names);
+    }
+    for (const r of rows) {
+      const active = this.powerNet === r.net;
+      const tone = r.tone ? ` bp-tone-${r.tone}` : "";
+      const row = document.createElement("div");
+      row.className = "bp-mgmt-row" + (active ? " active" : "");
+      row.setAttribute("data-testid", `mgmt-power-row-${r.net}`);
+      const line = document.createElement("div");
+      line.className = "bp-mgmt-row-line";
+      line.appendChild(span("bp-mgmt-flex1", r.net));
+      const n = powerNumbers(r);
+      if (n) line.append(span("bp-power-num", n[0]), span("bp-power-num", n[1]), span(`bp-power-load${tone}`, n[2]));
+      else line.appendChild(span(tone.trim(), r.status === "error" ? t("gpui.mgmt.power.failed", "Error") : t("gpui.mgmt.power.notcomputed", "Not worked out")));
+      row.appendChild(line);
+      if (active) row.appendChild(this.powerDetail(r, span, () => send("mgmt.power.forget", r.net)));
+      line.addEventListener("click", () => {
+        this.powerNet = active ? "" : r.net;
+        // the net is selected in KiCad and lit in the viewers
+        if (!active) send("mgmt.power.show", r.net);
+        this.render();
+      });
+      listEl.appendChild(row);
+    }
+    wrap.appendChild(listEl);
+    return wrap;
+  }
+
+  /** A pressed net's loads, its most loaded piece, why it has no number, and what was assumed. */
+  private powerDetail(r: PowerRow, span: (cls: string, text: string) => HTMLElement, forget: () => void): HTMLElement {
+    const box = document.createElement("div");
+    box.className = "bp-power-detail bp-dim";
+    const say = (text: string, cls = ""): void => {
+      const el = document.createElement("div");
+      el.className = cls;
+      el.textContent = text;
+      box.appendChild(el);
+    };
+    say(t("gpui.mgmt.power.from", "From {source}, {amps} in all", { source: r.source ?? "", amps: inUnit(r.amps ?? 0, "A") }));
+    if (r.reason) say(r.reason, r.status === "error" ? "bp-tone-bad" : "");
+    for (const l of r.loads ?? []) {
+      const el = document.createElement("div");
+      el.className = "bp-mgmt-row-line";
+      el.append(span("bp-mgmt-flex1", l.pad), span("", inUnit(l.amps, "A")), span("bp-power-num", inUnit(l.drop_mv / 1000, "V")));
+      box.appendChild(el);
+    }
+    if (r.more_loads) say(t("gpui.mgmt.power.moreloads", "{n} more loads", { n: r.more_loads }));
+    const m = r.most_loaded;
+    if (m) say(t("gpui.mgmt.power.most", "Most loaded: {what}, {amps} of {limit}", { what: m.what, amps: inUnit(m.amps, "A"), limit: inUnit(m.limit_amps, "A") }));
+    if (r.over) say(t("gpui.mgmt.power.over", "{n} over their limit", { n: r.over }), "bp-tone-warn");
+    for (const w of r.warnings ?? []) say(w, "bp-tone-warn");
+    say(t("gpui.mgmt.power.assumed", "Assumes copper at {c} °C and {um} µm on via walls.", { c: threeDigits(r.copper_c ?? 20), um: threeDigits(r.plating_um ?? 20) }), "bp-mgmt-faint");
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "bp-mgmt-btn";
+    btn.setAttribute("data-testid", "mgmt-power-forget");
+    btn.textContent = t("common.remove", "Remove");
+    btn.addEventListener("click", forget);
+    box.appendChild(btn);
+    return box;
   }
 
   // ---- Fab panel ----

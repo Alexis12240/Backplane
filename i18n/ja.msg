@@ -5644,6 +5644,25 @@ gpui.mgmt.bom.stock.low = 少 {n}
 gpui.gerbers.boardonly = 基板だけ
 gpui.gerbers.gerbersonly = ガーバーだけ
 gpui.mgmt.life.price.since = {day}から
+gpui.mgmt.power.tab = 電源
+gpui.mgmt.power.reading = 基板の銅箔を読み込み中…
+gpui.mgmt.power.noboard = このプロジェクトには基板がありません。
+gpui.mgmt.power.none = 計算済みのネットはまだありません。エージェントに依頼するか、ネットと電流を指定して質問してください。
+gpui.mgmt.power.ask = エージェントに依頼
+gpui.mgmt.power.nets = {n, plural, other {#ネット}}
+gpui.mgmt.power.net = ネット
+gpui.mgmt.power.drop = 電圧降下
+gpui.mgmt.power.loss = 損失
+gpui.mgmt.power.load = 負荷率
+gpui.mgmt.power.load.tip = 最も負荷の高い配線またはビアの電流（10 °C上昇時の上限に対する割合）
+gpui.mgmt.power.from = {source}から、合計{amps}
+gpui.mgmt.power.moreloads = {n, plural, other {ほか#件の負荷}}
+gpui.mgmt.power.most = 最大負荷: {what}、{limit}中{amps}
+gpui.mgmt.power.over = {n, plural, other {上限を超える配線・ビア: #}}
+gpui.mgmt.power.assumed = 銅箔{c} °C、ビア壁{um} µmと仮定。片道のみ: 戻りは別のネットです。
+gpui.mgmt.power.notcomputed = 未計算
+gpui.mgmt.power.failed = エラー
+gpui.keys.mgmt.power = 設計横の電源パネル: 開くまたは閉じる
 
 # streamer mode (native/gpui/src/streamer.rs)
 gpui.streamer.account = アカウント {n}

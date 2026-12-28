@@ -5621,6 +5621,25 @@ gpui.mgmt.bom.stock.low = low {n}
 gpui.gerbers.boardonly = board only
 gpui.gerbers.gerbersonly = Gerbers only
 gpui.mgmt.life.price.since = since {day}
+gpui.mgmt.power.tab = Power
+gpui.mgmt.power.reading = Reading the board's copper…
+gpui.mgmt.power.noboard = This project has no board.
+gpui.mgmt.power.none = No net worked out yet. Ask the agent, or ask it about one net and its currents.
+gpui.mgmt.power.ask = Ask the agent
+gpui.mgmt.power.nets = {n, plural, one {# net} other {# nets}}
+gpui.mgmt.power.net = Net
+gpui.mgmt.power.drop = Drop
+gpui.mgmt.power.loss = Loss
+gpui.mgmt.power.load = Load
+gpui.mgmt.power.load.tip = Current in the most loaded track or via, against its limit for a 10 °C rise
+gpui.mgmt.power.from = From {source}, {amps} in all
+gpui.mgmt.power.moreloads = {n, plural, one {# more load} other {# more loads}}
+gpui.mgmt.power.most = Most loaded: {what}, {amps} of {limit}
+gpui.mgmt.power.over = {n, plural, one {# track or via over its limit} other {# tracks and vias over their limit}}
+gpui.mgmt.power.assumed = Assumes copper at {c} °C and {um} µm on via walls. One way only: the return is a net of its own.
+gpui.mgmt.power.notcomputed = Not worked out
+gpui.mgmt.power.failed = Error
+gpui.keys.mgmt.power = Power panel beside the design: open or close
 
 # streamer mode (native/gpui/src/streamer.rs)
 gpui.streamer.account = account {n}

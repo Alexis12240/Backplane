@@ -140,6 +140,8 @@ export type ViewerMountFn = (el: HTMLElement, api: ViewerHostApi) => {
   close: () => void;
   reconcileHas?: (has: RailHas) => void;
   refreshHeader?: () => void;
+  /** Lights the hub's board probe (kicad/xprobe.rs `probe_text`: "net GND;net=GND;g=<board>\u0001") on the drawing shown. */
+  showProbe?: (probe: string) => void;
 };
 
 type SubId = number | string;
@@ -1486,6 +1488,10 @@ function mountApp(): void {
     getThreadId: () => selectedThreadId,
     getThreadGen: () => threadGen,
     onSendText: (text) => { void sendMessage(text); },
+    onProbe: (probe) => {
+      viewerController?.showProbe?.(probe);
+      secondaryViewerController?.showProbe?.(probe);
+    },
     onInsertDraft: (text) => {
       const body = text.trim();
       if (!body) return;
@@ -4277,6 +4283,7 @@ function mountPopoutApp(spec: PopoutSpec): void {
       getThreadGen: () => threadGen,
       onSendText: papi.sendText,
       onInsertDraft: papi.insertDraft,
+      onProbe: (probe) => ctl.showProbe(probe),
       onOpenChange: (open) => mainRow.classList.toggle("bp-has-mgmt", open),
     });
     const watchStrip = async (): Promise<void> => {

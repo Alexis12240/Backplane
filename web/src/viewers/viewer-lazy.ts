@@ -106,5 +106,6 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi, read
       if (pane) pane.reconcileHas(h); else has = h;
     },
     refreshHeader() { pane?.refreshHeader(); },
+    showProbe(probe) { pane?.showProbe(probe); },
   };
 }
