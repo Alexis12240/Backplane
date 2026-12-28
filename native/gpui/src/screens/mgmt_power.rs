@@ -97,7 +97,7 @@ fn btn(cx: &mut Context<Backplane>, light: bool, id: String, label: String, on: 
     let c = |n: &str| theme::color(light, n);
     let rect = id.clone();
     crate::ui::with_rect(div().id(SharedString::from(id)), move || rect).flex_shrink_0().h(crate::scale::tpx(22.)).px_2().flex().items_center().text_size(crate::scale::tpx(11.)).cursor_pointer()
-        .bg(c("raise")).hover(|s| s.bg(c("line"))).when(on, |s| s.bg(c("accent")).text_color(c("on-accent")).hover(|s| s.bg(c("accent")))).child(label).on_click(cx.listener(move |this, _, _, cx| { cx.stop_propagation(); act(this, &action, cx) })).into_any_element()
+        .map(|d| if on { d.bg(c("accent")).text_color(c("on-accent")) } else { d.bg(c("raise")).hover(|s| s.bg(c("line"))) }).child(label).on_click(cx.listener(move |this, _, _, cx| { cx.stop_propagation(); act(this, &action, cx) })).into_any_element()
 }
 /// The numbers' columns, right-aligned: volts, watts, share of the limit.
 fn column(i: usize) -> Div { div().w(crate::scale::tpx([66., 66., 44.][i])).flex_shrink_0().flex().justify_end().whitespace_nowrap() }
