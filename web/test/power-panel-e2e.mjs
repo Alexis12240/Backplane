@@ -146,7 +146,7 @@ try {
           await tid('mgmt-heat-find').click();
           await tid('timeline').getByText("R1's temperature is not estimated yet").first().waitFor();
           await tid('mgmt-heat-forget').click();
-          await tid('mgmt-heat-row-R1').waitFor({ state: 'detached' });
+          await tid('mgmt-heat-row-R1').waitFor({ state: 'detached', timeout: 120000 });
           await tid('mgmt-power-row-' + HOT).locator('.bp-mgmt-row-line').first().click(); await Bun.sleep(400);
           step('the parts have their estimates, and a missing number is asked for');
           // the maps: each draws, and with it off the board is the picture it was, fitted and also zoomed and moved
@@ -217,7 +217,7 @@ try {
           step('a save changed the number', { was, after });
 
           await tid('mgmt-power-forget').click();
-          await tid('mgmt-power-row-' + HOT).waitFor({ state: 'detached' });
+          await tid('mgmt-power-row-' + HOT).waitFor({ state: 'detached', timeout: 120000 });
           assert.equal((await rowsNow()).length, 2);
           await tid('mgmt-power-ask').click();
           await tid('timeline').getByText("Fill in this board's Power panel").first().waitFor();

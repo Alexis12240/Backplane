@@ -37,9 +37,16 @@ const CASES: [(f64, f64, f64, f64, f64); 12] = [
 #[test] fn an_overloaded_track_is_named() {
     let (b, a) = (board(50.0, OZ, &track(0.0, 0.0, 50.0, 0.0, 0.5, "F.Cu")), q(&[("B.1", 5.0)]));
     let v = answer(&a, &drop(&b, &a).unwrap());
-    assert_eq!((v["status"].as_str(), v["over_limit"].as_i64(), v["most_loaded"]["limit_amps"].as_f64()), (Some("computed"), Some(1), Some(1.25)), "{v}");
+    assert_eq!((v["status"].as_str(), v["over_limit"].as_i64(), v["most_loaded"]["limit_amps"].as_f64()), (Some("computed"), Some(1), Some(1.40354)), "{v}");
     assert!(v["most_loaded"]["what"].as_str().unwrap().contains("track [P] on F.Cu"), "{v}");
     let a = q(&[("B.1", 1.0)]); assert_eq!(answer(&a, &drop(&b, &a).unwrap())["over_limit"], 0);
+}
+/// Amps for 10 °C in 1 oz copper, mm wide, worked out apart from this code: outer (IPC-2221 for the first two, IPC-2152 after), inner.
+#[test] fn a_limit_is_never_over_ipc_2221_or_ipc_2152() {
+    for (w, outer, inner) in [(0.1, 0.450, 0.225), (0.254, 0.885, 0.443), (0.8, 1.839, 1.017), (2.54, 3.574, 2.350), (10.16, 7.930, 6.422)] {
+        let near = |a: f64, b: f64| assert!((a - b).abs() < 0.002, "{w} mm: {a} is not {b}");
+        near(limit(w * 1e6, OZ_NM, false), outer); near(limit(w * 1e6, OZ_NM, true), inner);
+    }
 }
 #[test] fn parallel_ways_share_the_current_by_their_resistance() {
     // 10 mm straight, and 20 mm round it at the same width
@@ -81,9 +88,27 @@ const CASES: [(f64, f64, f64, f64, f64); 12] = [
     assert!(a.warnings[0].contains("F.Cu, B.Cu: 35 um"), "{:?}", a.warnings);
     close(solved(&b, &q(&[("B.1", 1.0)])).drops[0], r(50.0, 1.0));
 }
+#[test] fn inner_copper_that_carries_current_may_be_thinner() {
+    let four = |extra: &str| {
+        let t = format!("(kicad_pcb (general (thickness 1.6)) (layers (0 \"F.Cu\" signal) (4 \"In1.Cu\" signal) (6 \"In2.Cu\" signal) (2 \"B.Cu\" signal)) (setup (stackup (layer \"F.Cu\" (type \"copper\") {OZ}) (layer \"In1.Cu\" (type \"copper\") {OZ}) (layer \"In2.Cu\" (type \"copper\") {OZ}) (layer \"B.Cu\" (type \"copper\") {OZ}))) {} {} {extra})", pad("A", 0.0, 0.0, 0.2, 0.2), pad("B", 10.0, 0.0, 0.2, 0.2));
+        drop(&extract::pcb(t.as_bytes()).unwrap(), &q(&[("B.1", 1.0)])).unwrap().warnings
+    };
+    let ends = |mid: &str| [track(0.0, 0.0, 2.0, 0.0, 0.5, "F.Cu"), via(2.0, 0.0), mid.to_string(), via(8.0, 0.0), track(8.0, 0.0, 10.0, 0.0, 0.5, "F.Cu")].concat();
+    for mid in [track(2.0, 0.0, 8.0, 0.0, 0.5, "In1.Cu"), plate("In1.Cu", 1.0, -2.0, 9.0, 2.0)] {
+        let w = four(&ends(&mid)); assert!(w.len() == 1 && w[0].contains("In1.Cu") && w[0].contains("24.9 um") && w[0].contains("41 %"), "{w:?}");
+    }
+    assert!(four(&track(0.0, 0.0, 10.0, 0.0, 0.5, "F.Cu")).is_empty());
+    assert!(four(&ends(&track(2.0, 0.0, 8.0, 0.0, 0.5, "B.Cu"))).is_empty());
+}
 #[test] fn hot_copper_loses_more() {
     let b = board(50.0, OZ, &track(0.0, 0.0, 50.0, 0.0, 1.0, "F.Cu"));
     close(solved(&b, &Ask { copper_c: 70.0, ..q(&[("B.1", 1.0)]) }).drops[0], r(50.0, 1.0) * (1.0 + 0.00393 * 50.0));
+}
+#[test] fn an_answer_for_cool_copper_also_has_the_drop_when_it_is_hot() {
+    let b = board(50.0, OZ, &track(0.0, 0.0, 50.0, 0.0, 1.0, "F.Cu"));
+    let at = |c: f64| { let a = Ask { copper_c: c, ..q(&[("B.1", 1.0)]) }; answer(&a, &drop(&b, &a).unwrap()) };
+    let (cool, hot) = (at(20.0), at(60.0));
+    assert_eq!((&cool["hot"]["drop_mv"], &cool["hot"]["loss_w"]), (&hot["loads"][0]["drop_mv"], &hot["loss_w"])); assert!(hot["hot"].is_null());
 }
 #[test] fn an_arc_is_as_long_as_it_is_drawn() {
     let s = std::f64::consts::FRAC_1_SQRT_2 * 5.0;

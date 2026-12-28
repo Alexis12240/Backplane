@@ -135,6 +135,8 @@ fn detail(r: &Value, map: Option<&str>, kicad: bool, light: bool, cx: &mut Conte
     }
     let more = r["more_loads"].as_u64().unwrap_or(0);
     if more > 0 { d = d.child(div().child(tf("gpui.mgmt.power.moreloads", &[("n", more.into())]))) }
+    let hot = &r["hot"];
+    if hot.is_object() { d = d.child(div().child(tf("gpui.mgmt.power.hot", &[("c", three(num(&hot["copper_c"])).into()), ("drop", unit(num(&hot["drop_mv"]) / 1000.0, "V").into()), ("loss", unit(num(&hot["loss_w"]), "W").into())]))) }
     let m = &r["most_loaded"];
     if m.is_object() { d = d.child(div().child(tf("gpui.mgmt.power.most", &[("what", s(m, "what").to_string().into()), ("amps", unit(num(&m["amps"]), "A").into()), ("limit", unit(num(&m["limit_amps"]), "A").into())]))) }
     let over = r["over"].as_u64().unwrap_or(0);
@@ -171,6 +173,8 @@ fn heat_detail(r: &Value, light: bool, cx: &mut Context<Backplane>) -> Div {
     if r["status"] == "estimated" {
         let (t, k) = (&r["junction_range_c"], &r["rth_range"]);
         if t.is_array() { d = d.child(div().child(tf("gpui.mgmt.heat.range", &[("lo", format!("{:.0}", num(&t[0])).into()), ("hi", format!("{:.0}", num(&t[1])).into()), ("rlo", three(num(&k[0])).into()), ("rhi", three(num(&k[1])).into())]))) }
+        let alone = &r["no_range"];
+        if alone.is_object() { d = d.child(div().when(alone["over_limit"] == true, |d| d.text_color(c("warn"))).child(tf("gpui.mgmt.heat.norange", &[("rth", three(num(&alone["rth_k_w"])).into()), ("c", format!("{:.0}", num(&alone["junction_c"])).into())]))) }
         let limit = three(num(&r["limit_c"]));
         d = d.child(match s(r, "over_limit") {
             "yes" => div().text_color(c("warn")).child(tf("gpui.mgmt.heat.limit.yes", &[("limit", limit.into())])),

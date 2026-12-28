@@ -5510,6 +5510,7 @@ gpui.mgmt.power.moreloads	{n, plural, one {# more load} other {# more loads}}	{n
 gpui.mgmt.power.most	Most loaded: {what}, {amps} of {limit}	最大負荷: {what}、{limit}中{amps}	Más cargado: {what}, {amps} de {limit}
 gpui.mgmt.power.over	{n, plural, one {# track or via over its limit} other {# tracks and vias over their limit}}	{n, plural, other {上限を超える配線・ビア: #}}	{n, plural, one {# pista o vía supera su límite} other {# pistas y vías superan su límite}}
 gpui.mgmt.power.assumed	Assumes copper at {c} °C and {um} µm on via walls. One way only: the return is a net of its own.	銅箔{c} °C、ビア壁{um} µmと仮定。片道のみ: 戻りは別のネットです。	Supone cobre a {c} °C y {um} µm en las paredes de las vías. Solo la ida: el retorno es otra red.
+gpui.mgmt.power.hot	With the copper at {c} °C: {drop}, {loss}	銅箔が {c} °C の場合: {drop}、{loss}	Con el cobre a {c} °C: {drop}, {loss}
 gpui.mgmt.power.notcomputed	Not worked out	未計算	Sin calcular
 gpui.mgmt.power.failed	Error	エラー	Error
 gpui.mgmt.heat.parts	Estimated temperature: {n, plural, one {# part} other {# parts}}	推定温度: {n, plural, other {# 部品}}	Temperatura estimada: {n, plural, one {# pieza} other {# piezas}}
@@ -5525,6 +5526,7 @@ gpui.mgmt.heat.lacks	Missing: {what}	不足: {what}	Falta: {what}
 gpui.mgmt.heat.gap	missing	不足	falta
 gpui.mgmt.heat.nofrom	source not given	出典の記載なし	sin fuente indicada
 gpui.mgmt.heat.range	Between {lo} and {hi} °C, for {rlo} to {rhi} K/W	{lo}～{hi} °C（{rlo}～{rhi} K/W の場合）	Entre {lo} y {hi} °C, para {rlo} a {rhi} K/W
+gpui.mgmt.heat.norange	No range given: with {rth} K/W, 50 % more, it would be {c} °C	範囲の指定なし: 50 % 高い {rth} K/W なら {c} °C	Sin rango: con {rth} K/W, un 50 % más, estaría a {c} °C
 gpui.mgmt.heat.limit.no	{margin} °C under its limit of {limit} °C	上限 {limit} °C まで {margin} °C の余裕	{margin} °C por debajo de su límite de {limit} °C
 gpui.mgmt.heat.limit.maybe	Over its limit of {limit} °C at the hot end of the range	範囲の高温側で上限 {limit} °C を超過	Supera su límite de {limit} °C en el extremo caliente del rango
 gpui.mgmt.heat.limit.yes	Over its limit of {limit} °C	上限 {limit} °C を超過	Supera su límite de {limit} °C
@@ -10826,6 +10828,9 @@ export10.why.runtime	KiCad 10 export needs a healthy Backplane KiCad runtime wit
     /// gpui.mgmt.power.assumed = Assumes copper at {c} °C and {um} µm on via walls. One way only: the return is a net of its own.
     static func gpui_mgmt_power_assumed(c: String, um: String) -> String { f("gpui.mgmt.power.assumed", ["c": c, "um": um]) }
 
+    /// gpui.mgmt.power.hot = With the copper at {c} °C: {drop}, {loss}
+    static func gpui_mgmt_power_hot(c: String, drop: String, loss: String) -> String { f("gpui.mgmt.power.hot", ["c": c, "drop": drop, "loss": loss]) }
+
     /// gpui.mgmt.heat.parts = Estimated temperature: {n, plural, one {# part} other {# parts}}
     static func gpui_mgmt_heat_parts(n: Int) -> String { f("gpui.mgmt.heat.parts", ["n": String(n)]) }
 
@@ -10834,6 +10839,9 @@ export10.why.runtime	KiCad 10 export needs a healthy Backplane KiCad runtime wit
 
     /// gpui.mgmt.heat.range = Between {lo} and {hi} °C, for {rlo} to {rhi} K/W
     static func gpui_mgmt_heat_range(lo: String, hi: String, rlo: String, rhi: String) -> String { f("gpui.mgmt.heat.range", ["lo": lo, "hi": hi, "rlo": rlo, "rhi": rhi]) }
+
+    /// gpui.mgmt.heat.norange = No range given: with {rth} K/W, 50 % more, it would be {c} °C
+    static func gpui_mgmt_heat_norange(rth: String, c: String) -> String { f("gpui.mgmt.heat.norange", ["rth": rth, "c": c]) }
 
     /// gpui.mgmt.heat.limit.no = {margin} °C under its limit of {limit} °C
     static func gpui_mgmt_heat_limit_no(margin: String, limit: String) -> String { f("gpui.mgmt.heat.limit.no", ["margin": margin, "limit": limit]) }

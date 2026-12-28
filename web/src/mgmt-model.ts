@@ -371,6 +371,8 @@ export interface PowerRow {
   reason?: string;
   drop_mv?: number;
   loss_w?: number;
+  /** the worst drop and the loss with the copper hot */
+  hot?: { copper_c: number; drop_mv: number; loss_w: number };
   load?: number;
   loads?: Array<{ pad: string; amps: number; drop_mv: number }>;
   more_loads?: number;
@@ -427,6 +429,8 @@ export interface HeatRow {
   junction_c?: number;
   junction_range_c?: [number, number];
   over_limit?: "no" | "maybe" | "yes" | "unknown";
+  /** without a range: the junction with half as much resistance again */
+  no_range?: { rth_k_w: number; junction_c: number; over_limit: boolean };
   missing?: HeatNeed[];
   ask?: string;
 }
