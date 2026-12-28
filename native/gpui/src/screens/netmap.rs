@@ -29,7 +29,7 @@ impl Map {
         (!m.steps.is_empty() && m.dark.len() == m.steps.len() && m.light.len() == m.steps.len()).then_some(m)
     }
     fn colours(&self, light: bool) -> &[u32] { if light { &self.light } else { &self.dark } }
-    pub fn value(&self, v: f64) -> String { if self.voltage { unit(v, "V") } else { format!("{} A/mm²", three(v)) } }
+    pub fn value(&self, v: f64) -> String { if self.voltage { unit(v, "V") } else { format!("{} A/mm²", three(v)) } } // i18n-ok: a value with its unit
     pub fn mark(&self, m: &Mark) -> String {
         match &m.what {
             What::Source(pad) => pad.clone(),
