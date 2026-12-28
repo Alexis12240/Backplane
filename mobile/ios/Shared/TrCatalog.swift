@@ -5510,6 +5510,7 @@ gpui.mgmt.power.moreloads	{n, plural, one {# more load} other {# more loads}}	{n
 gpui.mgmt.power.most	Most loaded: {what}, {amps} of {limit}	最大負荷: {what}、{limit}中{amps}	Más cargado: {what}, {amps} de {limit}
 gpui.mgmt.power.over	{n, plural, one {# track or via over its limit} other {# tracks and vias over their limit}}	{n, plural, other {上限を超える配線・ビア: #}}	{n, plural, one {# pista o vía supera su límite} other {# pistas y vías superan su límite}}
 gpui.mgmt.power.assumed	Assumes copper at {c} °C and {um} µm on via walls. One way only: the return is a net of its own.	銅箔{c} °C、ビア壁{um} µmと仮定。片道のみ: 戻りは別のネットです。	Supone cobre a {c} °C y {um} µm en las paredes de las vías. Solo la ida: el retorno es otra red.
+gpui.mgmt.power.hot	With the copper at {c} °C: {drop}, {loss}	銅箔が {c} °C の場合: {drop}、{loss}	Con el cobre a {c} °C: {drop}, {loss}
 gpui.mgmt.power.notcomputed	Not worked out	未計算	Sin calcular
 gpui.mgmt.power.failed	Error	エラー	Error
 gpui.mgmt.power.compare	Compare	比較	Comparar
@@ -10792,6 +10793,9 @@ export10.why.runtime	KiCad 10 export needs a healthy Backplane KiCad runtime wit
 
     /// gpui.mgmt.power.assumed = Assumes copper at {c} °C and {um} µm on via walls. One way only: the return is a net of its own.
     static func gpui_mgmt_power_assumed(c: String, um: String) -> String { f("gpui.mgmt.power.assumed", ["c": c, "um": um]) }
+
+    /// gpui.mgmt.power.hot = With the copper at {c} °C: {drop}, {loss}
+    static func gpui_mgmt_power_hot(c: String, drop: String, loss: String) -> String { f("gpui.mgmt.power.hot", ["c": c, "drop": drop, "loss": loss]) }
 
     /// gpui.mgmt.power.compare.with = Against “{label}” ({day}), with the same loads
     static func gpui_mgmt_power_compare_with(label: String, day: String) -> String { f("gpui.mgmt.power.compare.with", ["label": label, "day": day]) }
