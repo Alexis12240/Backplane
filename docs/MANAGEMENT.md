@@ -118,7 +118,8 @@ the rest). A row: `{id, source, severity, rule, title, names, doc}`.
 Volts and watts lost in the board's copper, a row a net (`kicad/powerpanel.rs`; the sums are `kicad_copper`'s, `docs/kicad-copper.md`).
 
 `{badge, board, ask, more, rows: [{net, source, amps, status, tone, reason, drop_mv, worst, loads: [{pad, amps, drop_mv}], more_loads,
-loss_w, most_loaded: {what, amps, limit_amps, loss_w}, load, over, warnings, copper_c, plating_um}]}`
+loss_w, most_loaded: {what, amps, limit_amps, loss_w}, load, over, warnings, copper_c, plating_um, was?, change?}], versions: [{rev, label, at}],
+against}`
 
 - A row is the last question an agent asked `kicad_copper` about that net on the project's board (`keep: false` asks without a row). The hub
   keeps the question, never the answer (`<home>/mgmt/power/<digest>.json`, at most 40 nets, the oldest dropped), and works every row out
@@ -127,6 +128,14 @@ loss_w, most_loaded: {what, amps, limit_amps, loss_w}, load, over, warnings, cop
   no longer joined, or are gone: `reason`). `drop_mv` is the worst load's (`worst`), `load` the most loaded track's or via's current over its
   limit, `over` how many are over theirs.
 - Order: errors, then the most loaded net first, what was not worked out last. The badge counts errors (`bad`) and nets over a limit (`warn`).
+- **Against another version.** `versions` are the last 30 commits that changed the board file (its history before a rename is not followed).
+  `mgmt.power.compare {project, rev}` takes one of them (`""` stops) and the hub keeps the choice: every kept question, with its source,
+  loads and assumptions as they are, is then also asked of the board as that commit has it. `against` is `{rev, label, at, worse, better,
+  error?}` (`error`: that board could not be read), null when nothing is compared. A row gains `was` (that version's `status`, `reason`,
+  `drop_mv`, `loss_w`, `load`, `over`), each load `was_mv`, and, when both sides are `computed`, `change` (the saved board less that version:
+  `drop_mv`, `loss_w`, `load`, and `tone`: `warn` when something rose and nothing fell, `ok` the other way round, else `""`). Under 0.05 %
+  is no change. A pad or net that version lacks makes `was.status` `error`: there is no difference to show, never one against zero.
+  The saved board is always one side; the badge counts it alone. Outside git there are no versions.
 - `mgmt.power.show {project, net}` selects the net in the open KiCad and lights it in the viewers (`editor.kicad.select`'s answer);
   `mgmt.power.forget {project, net}` drops the row. `ask` is what "Ask the agent" sends as the person's message.
 - Drawn by the desktop and the web client. The phone apps have the data and the calls and no view of it yet.

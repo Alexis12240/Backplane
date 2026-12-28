@@ -369,13 +369,23 @@ export interface PowerRow {
   drop_mv?: number;
   loss_w?: number;
   load?: number;
-  loads?: Array<{ pad: string; amps: number; drop_mv: number }>;
+  loads?: Array<{ pad: string; amps: number; drop_mv: number; was_mv?: number | null }>;
   more_loads?: number;
   most_loaded?: { what: string; amps: number; limit_amps: number } | null;
   over?: number;
   warnings?: string[];
   copper_c?: number;
   plating_um?: number;
+  /** The same question's answer on the version compared with, and this one less that. */
+  was?: Pick<PowerRow, "status" | "reason" | "drop_mv" | "loss_w" | "load">;
+  change?: { drop_mv: number; loss_w: number; load: number; tone: "" | "warn" | "ok" };
+}
+
+export interface PowerVersion {
+  rev: string;
+  label: string;
+  /** Unix seconds. */
+  at: number;
 }
 
 export interface PowerInfo {
@@ -384,6 +394,8 @@ export interface PowerInfo {
   ask?: string;
   more?: number;
   rows?: PowerRow[];
+  versions?: PowerVersion[];
+  against?: (PowerVersion & { worse?: number; better?: number; error?: string }) | null;
 }
 
 /** Three significant digits, without an exponent or trailing zeros. */
@@ -401,9 +413,21 @@ export function loadPercent(load: number): string {
   return load > 0 && load < 0.01 ? "<1%" : `${Math.round(load * 100)}%`;
 }
 /** A row's volts lost, watts and share of the limit; null when the hub has no numbers for it. */
-export function powerNumbers(r: PowerRow): [string, string, string] | null {
+export function powerNumbers(r: Pick<PowerRow, "status" | "drop_mv" | "loss_w" | "load">): [string, string, string] | null {
   if (r.status !== "computed" || typeof r.drop_mv !== "number" || typeof r.loss_w !== "number" || typeof r.load !== "number") return null;
   return [inUnit(r.drop_mv / 1000, "V"), inUnit(r.loss_w, "W"), loadPercent(r.load)];
+}
+
+/** A difference with its sign, "=" for none: "+12 mV", "−3 mW". */
+export function signed(v: number, words: (size: number) => string): string {
+  return v === 0 ? "=" : (v > 0 ? "+" : "−") + words(Math.abs(v));
+}
+/** What changed in a row's volts, watts and share of the limit (in points); "same" when nothing did, null when there is nothing to compare. */
+export function powerChange(r: PowerRow): [string, string, string] | "same" | null {
+  const c = r.change;
+  if (!c) return null;
+  if (!c.drop_mv && !c.loss_w && !c.load) return "same";
+  return [signed(c.drop_mv / 1000, (v) => inUnit(v, "V")), signed(c.loss_w, (v) => inUnit(v, "W")), signed(c.load, (v) => `${threeDigits(v * 100)}pp`)];
 }
 
 const KNOWN_PANELS = new Set(["bom", "checks", "power", "life", "plan", "fab"]);

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { buildBomUndoParams, filterBomLines, findingRefs, inUnit, isBomWriteCurrent, isChecksFixCurrent, loadPercent, mgmtPanelsOf, powerNumbers } from "../src/mgmt-model";
+import { buildBomUndoParams, filterBomLines, findingRefs, inUnit, isBomWriteCurrent, isChecksFixCurrent, loadPercent, mgmtPanelsOf, powerChange, powerNumbers } from "../src/mgmt-model";
 
 describe("Management strip pure model", () => {
 
@@ -21,6 +21,14 @@ describe("Management strip pure model", () => {
     expect(powerNumbers(r)).toEqual(["12.5 mV", "250 mW", "50%"]);
     expect(powerNumbers({ ...r, status: "not_computed" })).toBeNull();
     expect(powerNumbers({ net: "P", status: "error" })).toBeNull();
+  });
+
+  test("Power: what changed against another version, with its sign", () => {
+    const r = (drop_mv: number, loss_w: number, load: number) => ({ net: "P", change: { drop_mv, loss_w, load, tone: "" as const } });
+    expect(powerChange(r(12, -0.003, 0.5))).toEqual(["+12 mV", "−3 mW", "+50pp"]);
+    expect(powerChange(r(1200, 0, -0.004))).toEqual(["+1.2 V", "=", "−0.4pp"]);
+    expect(powerChange(r(0, 0, 0))).toBe("same");
+    expect(powerChange({ net: "P" })).toBeNull();
   });
 
   test("delayed BOM edit is discarded after switching project or editor part, and Undo sends original project/refs", () => {

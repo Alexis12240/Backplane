@@ -2527,7 +2527,7 @@ impl PolicyState {
             // Hardware: parts, boards, orders
             "kicad.blood.review_focus" if params["clear"] == true => self.check_capability(Capability::BoardsWrite),
             "mgmt.power.show" => self.check_capability(Capability::BoardsRead),
-            "mgmt.power.forget" => self.check_capability(Capability::BoardsWrite),
+            "mgmt.power.forget" | "mgmt.power.compare" => self.check_capability(Capability::BoardsWrite),
             "mgmt.bom.alts" | "mgmt.life.part" => self.check_capability(Capability::PartsRead),
             "mgmt.bom.edit" => self.check_capability(Capability::PartsWrite),
             "review.release" => self.check_capability(Capability::PartsRelease),

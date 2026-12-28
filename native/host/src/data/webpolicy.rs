@@ -36,6 +36,7 @@ fn classify(method: &str, params: &Value) -> Option<Policy> {
         | "message.send"
         | "mgmt.bom.edit"
         | "mgmt.panel"
+        | "mgmt.power.compare"
         | "mgmt.power.forget"
         | "mgmt.power.show"
         | "keybinds.set"

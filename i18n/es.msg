@@ -5641,6 +5641,17 @@ gpui.mgmt.power.over = {n, plural, one {# pista o vía supera su límite} other 
 gpui.mgmt.power.assumed = Supone cobre a {c} °C y {um} µm en las paredes de las vías. Solo la ida: el retorno es otra red.
 gpui.mgmt.power.notcomputed = Sin calcular
 gpui.mgmt.power.failed = Error
+gpui.mgmt.power.compare = Comparar
+gpui.mgmt.power.compare.tip = Los mismos consumos en una versión anterior de la placa
+gpui.mgmt.power.compare.none = git no tiene ninguna versión anterior de esta placa.
+gpui.mgmt.power.compare.with = Frente a «{label}» ({day}), con los mismos consumos
+gpui.mgmt.power.compare.tally = {worse, plural, one {# peor} other {# peores}}, {better, plural, one {# mejor} other {# mejores}}
+gpui.mgmt.power.compare.stop = Dejar de comparar
+gpui.mgmt.power.compare.unread = No se pudo leer la placa en esa versión.
+gpui.mgmt.power.compare.same = Sin cambio
+gpui.mgmt.power.compare.not = Sin comparar
+gpui.mgmt.power.compare.before = Antes: {drop}, {loss}, carga {load}
+gpui.mgmt.power.compare.reason = En esa versión: {reason}
 gpui.keys.mgmt.power = Panel de potencia junto al diseño: abrir o cerrar
 
 # streamer mode (native/gpui/src/streamer.rs)

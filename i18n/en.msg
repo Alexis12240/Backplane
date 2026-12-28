@@ -5639,6 +5639,17 @@ gpui.mgmt.power.over = {n, plural, one {# track or via over its limit} other {# 
 gpui.mgmt.power.assumed = Assumes copper at {c} °C and {um} µm on via walls. One way only: the return is a net of its own.
 gpui.mgmt.power.notcomputed = Not worked out
 gpui.mgmt.power.failed = Error
+gpui.mgmt.power.compare = Compare
+gpui.mgmt.power.compare.tip = The same loads on an earlier version of the board
+gpui.mgmt.power.compare.none = git has no earlier version of this board.
+gpui.mgmt.power.compare.with = Against “{label}” ({day}), with the same loads
+gpui.mgmt.power.compare.tally = {worse} worse, {better} better
+gpui.mgmt.power.compare.stop = Stop comparing
+gpui.mgmt.power.compare.unread = The board could not be read in that version.
+gpui.mgmt.power.compare.same = No change
+gpui.mgmt.power.compare.not = Not compared
+gpui.mgmt.power.compare.before = Before: {drop}, {loss}, load {load}
+gpui.mgmt.power.compare.reason = In that version: {reason}
 gpui.keys.mgmt.power = Power panel beside the design: open or close
 
 # streamer mode (native/gpui/src/streamer.rs)

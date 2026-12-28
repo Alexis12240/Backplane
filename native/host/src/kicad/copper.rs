@@ -339,7 +339,7 @@ pub fn def() -> Value {
             "required": ["path", "net", "source", "loads"]}})
 }
 /// Six significant digits.
-fn sig(v: f64) -> f64 { if v == 0.0 { 0.0 } else { format!("{v:.5e}").parse().unwrap_or(v) } }
+pub fn sig(v: f64) -> f64 { if v == 0.0 { 0.0 } else { format!("{v:.5e}").parse().unwrap_or(v) } }
 
 pub fn ask(a: &Value) -> Result<Ask, String> {
     let text = |k: &str| a[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).ok_or(format!("{k} is missing"));

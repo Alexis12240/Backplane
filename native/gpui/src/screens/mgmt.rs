@@ -50,6 +50,8 @@ pub struct Mgmt {
     pub life: super::mgmt_life::Ui,
     /// the net pressed in the Power panel
     pub power_sel: Option<String>,
+    /// the Power panel lists the versions to compare with
+    pub power_pick: bool,
     /// a plan review link pressed (screens/linkroute.rs `Route::Plan`): its board (from the project folder), when, and whether that board was picked
     pub plan_next: Option<(String, Instant, bool)>,
     pub plan_sel: Option<String>,
@@ -143,7 +145,7 @@ fn want(app: &mut Backplane, project: &str) {
     let tag = next_watch_tag();
     app.screens.mgmt.asked = project.to_string();
     app.screens.mgmt.watch_tag = tag;
-    if app.screens.mgmt.project != project { app.screens.mgmt.digest.clear(); app.screens.mgmt.bom = Default::default(); app.screens.mgmt.checks.reset(); app.screens.mgmt.error.clear(); app.screens.mgmt.power_sel = None; app.screens.mgmt.plan_sel = None; app.screens.mgmt.plan_stackup_open = false; app.screens.mgmt.plan_ui.reset(); }
+    if app.screens.mgmt.project != project { app.screens.mgmt.digest.clear(); app.screens.mgmt.bom = Default::default(); app.screens.mgmt.checks.reset(); app.screens.mgmt.error.clear(); app.screens.mgmt.power_sel = None; app.screens.mgmt.power_pick = false; app.screens.mgmt.plan_sel = None; app.screens.mgmt.plan_stackup_open = false; app.screens.mgmt.plan_ui.reset(); }
     let _ = app.tx.try_send(Command::Ask("mgmt.watch".into(), json!({"project": project}), tag));
 }
 /// `mgmt.watch`'s answer: the project's digest (what its info keys end in).

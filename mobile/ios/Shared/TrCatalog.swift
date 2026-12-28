@@ -5512,6 +5512,17 @@ gpui.mgmt.power.over	{n, plural, one {# track or via over its limit} other {# tr
 gpui.mgmt.power.assumed	Assumes copper at {c} °C and {um} µm on via walls. One way only: the return is a net of its own.	銅箔{c} °C、ビア壁{um} µmと仮定。片道のみ: 戻りは別のネットです。	Supone cobre a {c} °C y {um} µm en las paredes de las vías. Solo la ida: el retorno es otra red.
 gpui.mgmt.power.notcomputed	Not worked out	未計算	Sin calcular
 gpui.mgmt.power.failed	Error	エラー	Error
+gpui.mgmt.power.compare	Compare	比較	Comparar
+gpui.mgmt.power.compare.tip	The same loads on an earlier version of the board	同じ負荷を基板の以前のバージョンで計算	Los mismos consumos en una versión anterior de la placa
+gpui.mgmt.power.compare.none	git has no earlier version of this board.	この基板の以前のバージョンはgitにありません。	git no tiene ninguna versión anterior de esta placa.
+gpui.mgmt.power.compare.with	Against “{label}” ({day}), with the same loads	「{label}」（{day}）と同じ負荷で比較	Frente a «{label}» ({day}), con los mismos consumos
+gpui.mgmt.power.compare.tally	{worse} worse, {better} better	悪化{worse}、改善{better}	{worse, plural, one {# peor} other {# peores}}, {better, plural, one {# mejor} other {# mejores}}
+gpui.mgmt.power.compare.stop	Stop comparing	比較を終了	Dejar de comparar
+gpui.mgmt.power.compare.unread	The board could not be read in that version.	そのバージョンの基板を読み込めませんでした。	No se pudo leer la placa en esa versión.
+gpui.mgmt.power.compare.same	No change	変化なし	Sin cambio
+gpui.mgmt.power.compare.not	Not compared	比較なし	Sin comparar
+gpui.mgmt.power.compare.before	Before: {drop}, {loss}, load {load}	以前: {drop}、{loss}、負荷率{load}	Antes: {drop}, {loss}, carga {load}
+gpui.mgmt.power.compare.reason	In that version: {reason}	そのバージョン: {reason}	En esa versión: {reason}
 gpui.keys.mgmt.power	Power panel beside the design: open or close	設計横の電源パネル: 開くまたは閉じる	Panel de potencia junto al diseño: abrir o cerrar
 gpui.streamer.account	account {n}	アカウント {n}	cuenta {n}
 gpui.streamer.project	Project {n}	プロジェクト {n}	Proyecto {n}
@@ -10781,6 +10792,18 @@ export10.why.runtime	KiCad 10 export needs a healthy Backplane KiCad runtime wit
 
     /// gpui.mgmt.power.assumed = Assumes copper at {c} °C and {um} µm on via walls. One way only: the return is a net of its own.
     static func gpui_mgmt_power_assumed(c: String, um: String) -> String { f("gpui.mgmt.power.assumed", ["c": c, "um": um]) }
+
+    /// gpui.mgmt.power.compare.with = Against “{label}” ({day}), with the same loads
+    static func gpui_mgmt_power_compare_with(label: String, day: String) -> String { f("gpui.mgmt.power.compare.with", ["label": label, "day": day]) }
+
+    /// gpui.mgmt.power.compare.tally = {worse} worse, {better} better
+    static func gpui_mgmt_power_compare_tally(worse: Int, better: Int) -> String { f("gpui.mgmt.power.compare.tally", ["worse": String(worse), "better": String(better)]) }
+
+    /// gpui.mgmt.power.compare.before = Before: {drop}, {loss}, load {load}
+    static func gpui_mgmt_power_compare_before(drop: String, loss: String, load: String) -> String { f("gpui.mgmt.power.compare.before", ["drop": drop, "loss": loss, "load": load]) }
+
+    /// gpui.mgmt.power.compare.reason = In that version: {reason}
+    static func gpui_mgmt_power_compare_reason(reason: String) -> String { f("gpui.mgmt.power.compare.reason", ["reason": reason]) }
 
     /// gpui.streamer.account = account {n}
     static func gpui_streamer_account(n: String) -> String { f("gpui.streamer.account", ["n": n]) }

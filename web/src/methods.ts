@@ -84,6 +84,7 @@ export type Plain =
   | "mgmt.bom.edit"
   | "mgmt.life.part"
   | "mgmt.panel"
+  | "mgmt.power.compare"
   | "mgmt.power.forget"
   | "mgmt.power.show"
   | "mgmt.watch"

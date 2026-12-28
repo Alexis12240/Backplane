@@ -5662,6 +5662,17 @@ gpui.mgmt.power.over = {n, plural, other {上限を超える配線・ビア: #}}
 gpui.mgmt.power.assumed = 銅箔{c} °C、ビア壁{um} µmと仮定。片道のみ: 戻りは別のネットです。
 gpui.mgmt.power.notcomputed = 未計算
 gpui.mgmt.power.failed = エラー
+gpui.mgmt.power.compare = 比較
+gpui.mgmt.power.compare.tip = 同じ負荷を基板の以前のバージョンで計算
+gpui.mgmt.power.compare.none = この基板の以前のバージョンはgitにありません。
+gpui.mgmt.power.compare.with = 「{label}」（{day}）と同じ負荷で比較
+gpui.mgmt.power.compare.tally = 悪化{worse}、改善{better}
+gpui.mgmt.power.compare.stop = 比較を終了
+gpui.mgmt.power.compare.unread = そのバージョンの基板を読み込めませんでした。
+gpui.mgmt.power.compare.same = 変化なし
+gpui.mgmt.power.compare.not = 比較なし
+gpui.mgmt.power.compare.before = 以前: {drop}、{loss}、負荷率{load}
+gpui.mgmt.power.compare.reason = そのバージョン: {reason}
 gpui.keys.mgmt.power = 設計横の電源パネル: 開くまたは閉じる
 
 # streamer mode (native/gpui/src/streamer.rs)
