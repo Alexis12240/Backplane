@@ -2763,6 +2763,7 @@ export class MgmtStrip {
       el.append(span("bp-mgmt-flex1", l.pad), span("", inUnit(l.amps, "A")), span("bp-power-num", inUnit(l.drop_mv / 1000, "V")));
       box.appendChild(el);
     }
+    if (r.hot) say(t("gpui.mgmt.power.hot", "With the copper at {c} °C: {drop}, {loss}", { c: threeDigits(r.hot.copper_c), drop: inUnit(r.hot.drop_mv / 1000, "V"), loss: inUnit(r.hot.loss_w, "W") }));
     if (r.more_loads) say(t("gpui.mgmt.power.moreloads", "{n} more loads", { n: r.more_loads }));
     const m = r.most_loaded;
     if (m) say(t("gpui.mgmt.power.most", "Most loaded: {what}, {amps} of {limit}", { what: m.what, amps: inUnit(m.amps, "A"), limit: inUnit(m.limit_amps, "A") }));

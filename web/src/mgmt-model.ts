@@ -371,6 +371,8 @@ export interface PowerRow {
   reason?: string;
   drop_mv?: number;
   loss_w?: number;
+  /** the worst drop and the loss with the copper hot */
+  hot?: { copper_c: number; drop_mv: number; loss_w: number };
   load?: number;
   loads?: Array<{ pad: string; amps: number; drop_mv: number }>;
   more_loads?: number;

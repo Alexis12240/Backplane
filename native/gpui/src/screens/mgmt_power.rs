@@ -93,6 +93,8 @@ fn detail(r: &Value, map: Option<&str>, kicad: bool, light: bool, cx: &mut Conte
     }
     let more = r["more_loads"].as_u64().unwrap_or(0);
     if more > 0 { d = d.child(div().child(tf("gpui.mgmt.power.moreloads", &[("n", more.into())]))) }
+    let hot = &r["hot"];
+    if hot.is_object() { d = d.child(div().child(tf("gpui.mgmt.power.hot", &[("c", three(num(&hot["copper_c"])).into()), ("drop", unit(num(&hot["drop_mv"]) / 1000.0, "V").into()), ("loss", unit(num(&hot["loss_w"]), "W").into())]))) }
     let m = &r["most_loaded"];
     if m.is_object() { d = d.child(div().child(tf("gpui.mgmt.power.most", &[("what", s(m, "what").to_string().into()), ("amps", unit(num(&m["amps"]), "A").into()), ("limit", unit(num(&m["limit_amps"]), "A").into())]))) }
     let over = r["over"].as_u64().unwrap_or(0);

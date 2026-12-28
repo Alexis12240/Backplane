@@ -12,7 +12,7 @@ The hub keeps the last question of each net for the Power panel (`docs/MANAGEMEN
 
 | `status` | When | What it holds |
 |---|---|---|
-| `computed` | The way is modelled | `loads` (`drop_mv` each), `loss_w`, `most_loaded`, `over_limit` and the first ten of them; with planes also `planes` (`loss_w` per layer) and `mesh_change_pct` |
+| `computed` | The way is modelled | `loads` (`drop_mv` each), `loss_w`, `most_loaded`, `over_limit` and the first ten of them; under 60 °C `hot`, the worst drop and the loss with the copper at 60 °C (16 % more than at 20); with planes also `planes` (`loss_w` per layer) and `mesh_change_pct` |
 | `not_computed` | A graphic copper shape is on the net, or the planes' mesh does not settle within 2 % | `reason`; no number at all |
 | an error | The pads are not joined by copper, or the question is wrong | what is wrong |
 

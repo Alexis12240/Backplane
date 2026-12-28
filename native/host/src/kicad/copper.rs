@@ -16,6 +16,8 @@ const RHO_20: f64 = 1.724e-8;
 const ALPHA_20: f64 = 0.00393;
 /// 1 oz copper, nm: what a layer without a thickness in the file is taken to be, and a via's barrel is compared with.
 const OZ_NM: f64 = 35_000.0;
+/// Below this the answer also has the worst drop and the loss with the copper this hot, °C: a warm board, chosen to show how much they move.
+const HOT_C: f64 = 60.0;
 /// Two points this near on a track are one point, nm.
 const EPS: f64 = 1_000.0;
 
@@ -523,7 +525,7 @@ pub fn def() -> Value {
             "net": {"type": "string", "description": "The net's name as on the board (\"+5V\", \"/power/VBUS\")."},
             "source": {"type": "string", "description": "The pad the current comes from, REF.PIN (\"J1.1\")."},
             "loads": {"type": "array", "items": {"type": "object", "properties": {"pad": {"type": "string"}, "amps": {"type": "number"}}, "required": ["pad", "amps"]}, "description": "The pads that draw current: [{pad: \"U1.3\", amps: 0.5}]."},
-            "copper_c": {"type": "number", "description": "The copper's temperature in °C (default 20; resistance rises 0.39 % per °C)."},
+            "copper_c": {"type": "number", "description": "The copper's temperature in °C (default 20; resistance rises 0.39 % per °C). Below 60 the answer also has `hot`: the worst drop and the loss at 60 °C."},
             "plating_um": {"type": "number", "description": "Copper on the via walls in um (default 20)."},
             "keep": {"type": "boolean", "description": "Default true: the Power panel beside the design keeps this question as the net's row and answers it again after each save. false for a what-if."}},
             "required": ["path", "net", "source", "loads"]}})
@@ -552,6 +554,11 @@ pub fn answer(ask: &Ask, r: &Answer) -> Value {
     v["loss_w"] = json!(sig(s.watts));
     v["most_loaded"] = s.items.first().map_or(Value::Null, item);
     v["over_limit"] = json!(over.len());
+    // all of the copper is at one temperature, so every drop and the loss grow alike
+    if ask.copper_c < HOT_C {
+        let k = rho(HOT_C) / rho(ask.copper_c);
+        v["hot"] = json!({"copper_c": HOT_C, "drop_mv": sig(s.drops.iter().fold(0.0, |m: f64, d| m.max(*d)) * k * 1000.0), "loss_w": sig(s.watts * k)});
+    }
     if let Some(m) = s.moved {
         v["planes"] = s.planes.iter().map(|(what, w)| json!({"what": what, "loss_w": sig(*w)})).collect();
         v["mesh_change_pct"] = json!(sig(m * 100.0));

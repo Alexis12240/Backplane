@@ -5639,6 +5639,7 @@ gpui.mgmt.power.moreloads = {n, plural, one {# consumo más} other {# consumos m
 gpui.mgmt.power.most = Más cargado: {what}, {amps} de {limit}
 gpui.mgmt.power.over = {n, plural, one {# pista o vía supera su límite} other {# pistas y vías superan su límite}}
 gpui.mgmt.power.assumed = Supone cobre a {c} °C y {um} µm en las paredes de las vías. Solo la ida: el retorno es otra red.
+gpui.mgmt.power.hot = Con el cobre a {c} °C: {drop}, {loss}
 gpui.mgmt.power.notcomputed = Sin calcular
 gpui.mgmt.power.failed = Error
 gpui.mgmt.power.map = Mapa

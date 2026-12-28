@@ -5660,6 +5660,7 @@ gpui.mgmt.power.moreloads = {n, plural, other {ほか#件の負荷}}
 gpui.mgmt.power.most = 最大負荷: {what}、{limit}中{amps}
 gpui.mgmt.power.over = {n, plural, other {上限を超える配線・ビア: #}}
 gpui.mgmt.power.assumed = 銅箔{c} °C、ビア壁{um} µmと仮定。片道のみ: 戻りは別のネットです。
+gpui.mgmt.power.hot = 銅箔が {c} °C の場合: {drop}、{loss}
 gpui.mgmt.power.notcomputed = 未計算
 gpui.mgmt.power.failed = エラー
 gpui.mgmt.power.map = マップ
