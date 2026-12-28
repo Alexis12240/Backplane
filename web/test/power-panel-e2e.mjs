@@ -175,6 +175,14 @@ try {
           await page.mouse.move(box.x + box.width * 0.4, box.y + box.height * 0.5); await page.mouse.wheel(0, -500); await Bun.sleep(300); await page.mouse.wheel(0, -300);
           await page.mouse.move(5, 5); await Bun.sleep(800);
           await mapped('current', '7-ground-current-near');
+          // near, a net out of the picture is brought into it; pressed again when it is in view, the camera stays, and so with its maps
+          const lit = async net => { await press(net); await page.mouse.move(5, 5); await Bun.sleep(900); return board.screenshot(); };
+          await lit(HOT); await shot('8-net-brought-into-view'); await mapped('voltage');
+          const there = await lit(FINE); await shot('9-another-net');
+          await press(FINE); assert.ok(there.equals(await lit(FINE)), 'in view already: the camera stays');
+          await tid('viewer-pane').getByRole('button', { name: 'Fit', exact: true }).first().click();
+          const whole = await lit(HOT); await lit(FINE); assert.ok(whole.equals(await lit(HOT)), 'the whole board in view: no press moves it');
+          await lit(FINE); // (the row pressed next opens)
           await tid('viewer-pane').getByRole('button', { name: 'Fit', exact: true }).first().click();
           await press(HOT); await Bun.sleep(800);
           step('the maps draw, and leave the camera where it was');
@@ -200,7 +208,7 @@ try {
           const thin = text.replace(/\(segment[\s\S]*?\n\t\)/g, s => s.includes(`(net ${id})`) ? s.replace(/\(width ([\d.]+)\)/, (_, w) => `(width ${w / 2})`) : s);
           assert.ok(thin !== text, 'narrower tracks'); await fs.writeFile(pcb, thin);
           const after = (await until('the save', r => r.find(x => x.net === HOT)?.drop_mv > was * 1.3)).find(x => x.net === HOT).drop_mv;
-          await Bun.sleep(1500); await shot('8-after-a-save');
+          await Bun.sleep(1500); await shot('10-after-a-save');
           // the same net stays lit on the new frame: a fresh press draws the same picture
           const kept = await board.screenshot();
           const line = tid('mgmt-power-row-' + HOT).locator('.bp-mgmt-row-line').first();
