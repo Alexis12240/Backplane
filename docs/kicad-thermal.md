@@ -43,6 +43,26 @@ Bessel function K0), the step over a gap in the copper; and the heat balance of 
 `mgmt.power.map {project, kind: "temperature"}` answers in the shape of a net's map (`docs/kicad-copper.md`, "The map"), with these differences:
 
 - `steps` are °C, and `net` is empty. `ambient_c` is the air.
-- `layers` are the two faces. A step's shapes are only its own band, not everything above it, so a client can paint them with `opacity` and
-  let the board show through. It paints the topmost face alone.
+- `layers` are the two faces, each a picture in place of shapes: `png` (base64) and its `box`, `[left, top, right, bottom]` in micrometres; its
+  `steps` are empty. The temperature goes evenly from cell to cell and the board's edge cuts it, so no step shows. It is painted with `opacity`,
+  so the board shows through, and of the topmost face alone.
+- `ticks` are round numbers between the coolest point of the faces and the hottest, not from zero. The colours are the magma palette.
 - `marks` are the parts, `{at, pad: "U1", celsius}`, by the mean under their pads, and the hottest point, `{at, peak, layer}`.
+
+## How it warms (`mgmt.power.film`)
+
+`mgmt.power.film {project}` answers with the same board from cold, instant by instant, until it changes no more. The time is simulated from
+the watts given, not measured.
+
+- The steady equations gain what each cell takes to warm: copper 3.45 J/cm³K, laminate 1.85 J/cm³K, and a part's own body at its pads, by the
+  volume of its 3D model and 2 J/cm³K. A part without a model is named in `no_mass`: it is shown warming too soon.
+- Each step is taken once whole and once in two halves, and the two together cancel most of the error of a step (`march`). At every instant what
+  went in must be what is held and what has left, within 1 %, or it is an error.
+- `at` are the instants, s, closer together at first. `faces` are the two faces at each, `nx` by `ny` cells of `pitch` from `x0`, `y0`, mm, as
+  little-endian 16-bit numbers in base64: `scale` °C each, above `ambient_c`. A client goes evenly between two instants.
+- `parts` are the °C under each part's pads at each instant, and `hottest` the hottest point's.
+- `events`, in order: the part that `warms` first, and each that passes its `limit` (the `limit_c` of its `kicad_heat`).
+- `colors`, `ticks` and `high` are the scale, the same for the whole film.
+
+The web draws it on the 3D board, with a bar to play it, move through it and set its speed. A part is painted with the temperature under its
+pads; inside, it is hotter. The desktop has the map and not the film yet.

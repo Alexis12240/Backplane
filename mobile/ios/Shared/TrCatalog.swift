@@ -5547,6 +5547,7 @@ gpui.mgmt.thermal.assumed	Estimate, not a measurement: a part's heat all enters 
 gpui.mgmt.thermal.film	Watch it warm up	温まる様子を見る	Ver cómo se calienta
 gpui.mgmt.thermal.film.working	Working it out…	計算中…	Calculando…
 gpui.mgmt.thermal.film.play	Play	再生	Reproducir
+gpui.mgmt.thermal.film.speed	Speed	速度	Velocidad
 gpui.mgmt.thermal.film.pause	Pause	一時停止	Pausa
 gpui.mgmt.thermal.film.time	Simulated time	シミュレーション時間	Tiempo simulado
 gpui.mgmt.thermal.film.hottest	Hottest point {c} °C	最も熱い点 {c} °C	Punto más caliente: {c} °C

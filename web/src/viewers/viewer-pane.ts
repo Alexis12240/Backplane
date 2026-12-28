@@ -10,7 +10,7 @@ import { decodeCbor, decodePlot2DFrame, isPlotFrame, type BloodFfiScenePayload, 
 import { mountBrowserPane } from "./browser";
 import { mountDiffPane, mountFilesPane, mountReviewPane, type PaneHandle } from "./panes";
 import { Plot2DViewer, type LayerMasks } from "./plot2d";
-import { mapValue, type NetMap } from "./net-map";
+import { mapTicks, type NetMap } from "./net-map";
 import { filmBar, type HeatFilm } from "./heat-film";
 import { threeDigits } from "../units";
 import { kicadDocumentPath } from "./kicad-path";
@@ -233,7 +233,7 @@ function isNonPlotPane(p: string): boolean {
   return p === "files" || p === "diff" || p === "review" || p === "browser" || p === "terminal";
 }
 
-/** The legend: what the colours are of, and where each begins, the highest first. */
+/** The legend: what the colours are of, and the ramp of them with its numbers, the highest at the top. */
 function netMapLegend(map: NetMap, light: boolean): HTMLElement {
   const box = document.createElement("div");
   box.className = "bp-v-netmap";
@@ -247,16 +247,20 @@ function netMapLegend(map: NetMap, light: boolean): HTMLElement {
   line("bp-v-netmap-title", map.kind === "temperature" ? t("gpui.mgmt.power.map.temperature", "Estimated temperature") : map.kind === "voltage" ? t("gpui.mgmt.power.map.lost", "Volts lost") : t("gpui.mgmt.power.map.density", "Current density"));
   line("bp-v-netmap-net", map.kind === "temperature" ? t("gpui.mgmt.thermal.air", "Air at {c} °C", { c: threeDigits(map.ambient_c ?? 0) }) : map.net);
   const colors = light ? map.colors.light : map.colors.dark;
-  const solid = map.opacity ?? 1;
-  for (let i = map.steps.length - 1; i >= 0; i--) {
-    const row = document.createElement("div");
-    row.className = "bp-v-netmap-step";
-    const swatch = document.createElement("span");
-    swatch.style.background = colors[i];
-    if (solid < 1) swatch.style.opacity = String(solid);
-    row.append(swatch, i === 0 ? (map.steps.length > 1 ? `< ${mapValue(map, map.steps[1])}` : mapValue(map, map.peak)) : `≥ ${mapValue(map, map.steps[i])}`);
-    box.appendChild(row);
+  const scale = document.createElement("div"), ramp = document.createElement("div");
+  scale.className = "bp-v-netmap-scale";
+  ramp.className = "bp-v-netmap-ramp";
+  ramp.style.background = colors.length > 1 ? `linear-gradient(to top, ${colors.join(",")})` : colors[0];
+  if (map.opacity !== undefined) ramp.style.opacity = String(map.opacity);
+  scale.append(ramp);
+  for (const k of mapTicks(map)) {
+    const tick = document.createElement("div");
+    tick.className = "bp-v-netmap-tick";
+    tick.style.bottom = `${k.at * 100}%`;
+    tick.textContent = k.text;
+    scale.append(tick);
   }
+  box.append(scale);
   return box;
 }
 

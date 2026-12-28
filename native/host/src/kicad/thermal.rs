@@ -2,8 +2,8 @@
 //! own loss spreads through the layers and leaves by both faces to the air. The board is cut into square cells, one node per copper layer
 //! in each; the copper inside a cell is drawn four times finer, so a gap between two planes is a gap. Every answer is checked: what leaves
 //! by the faces must be what was put in, within `LEAK`. Nothing here is measured, so every answer says what it assumes.
-use super::copper::{self, barrel, map::{above, round_number}, pad_ring};
-use super::copper_plane::{conjugate, oval, thin};
+use super::copper::{self, barrel, map::{magma, round_number}, pad_ring};
+use super::copper_plane::{conjugate, oval};
 use super::formal::extract::Pcb;
 use super::pcb3d::{geom::{self, Pt, Ring}, mesh, parse};
 use serde_json::{json, Value};
@@ -48,6 +48,16 @@ impl Field {
         top
     }
     pub fn centre(&self, i: usize) -> Pt { [self.x0 + ((i % self.nx) as f64 + 0.5) * self.pitch, self.y0 + ((i / self.nx) as f64 + 0.5) * self.pitch] }
+    /// A layer's cells, each off the board as its neighbours are (0 when it has none), so that the edge is not blended with nothing.
+    fn filled(&self, l: usize) -> Vec<f64> {
+        let r = &self.rise[l];
+        (0..r.len()).map(|i| {
+            if r[i].is_finite() { return r[i] }
+            let (x, y) = ((i % self.nx) as i64, (i / self.nx) as i64);
+            let v = mean((-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (x + dx, y + dy))).filter(|c| (0..self.nx as i64).contains(&c.0) && (0..self.ny as i64).contains(&c.1)).map(|c| r[c.1 as usize * self.nx + c.0 as usize]));
+            if v.is_finite() { v } else { 0.0 }
+        }).collect()
+    }
     /// The cell a point is in, if the board is there.
     pub fn cell(&self, p: Pt) -> Option<usize> {
         let (x, y) = (((p[0] - self.x0) / self.pitch).floor(), ((p[1] - self.y0) / self.pitch).floor());
@@ -249,13 +259,14 @@ pub fn march(b: &Body, spots: &[Spot], parts: &[Spot], h: f64, pitch: f64, at: &
 
 /// What `mgmt.power.map` calls this map.
 pub const KIND: &str = "temperature";
-/// Low to high, on the dark ground and on the light one, and how much of the board shows through.
-const COLOURS: [[u32; 9]; 2] = [[0x420a68, 0x6a176e, 0x932667, 0xbc3754, 0xdd513a, 0xf37819, 0xfca50a, 0xf6d746, 0xfcffa4], [0xffffcc, 0xffeda0, 0xfed976, 0xfeb24c, 0xfd8d3c, 0xfc4e2a, 0xe31a1c, 0xbd0026, 0x800026]];
+/// How much of the board shows through the map, and where on the magma scale it starts: light enough to tell a shape on.
 const OPACITY: f64 = 0.72;
-/// The most steps of colour, the names an answer lists, and the numbers a map may have before its outlines are drawn coarser.
-const STEPS: f64 = 9.0;
+const DARKEST: f64 = 0.16;
+/// The colours of the scale, the numbers beside it, the names an answer lists, and the longer side of the map's picture, in pixels.
+const SHADES: usize = 65;
+const TICKS: f64 = 6.0;
 const LISTED: usize = 12;
-const MOST: usize = 60_000;
+const PIXELS: f64 = 900.0;
 /// How much halving the cells may move the hottest point's rise before the answer warns.
 const ROUGH: f64 = 0.05;
 
@@ -283,16 +294,6 @@ const FILM_CELLS: f64 = 16_000.0;
 const FILM_FINEST: f64 = 0.5;
 /// How much over the air a part is when the film first says that it warms, K.
 const WARMS: f64 = 10.0;
-
-/// The film's colours, low to high: matplotlib's magma from where it is light enough to tell the board's shape, as a polynomial.
-fn magma(t: f64) -> u32 {
-    const C: [[f64; 3]; 7] = [[-0.002136485, -0.000749655, -0.005386128], [0.2516605, 0.677523244, 2.494026599], [8.353717279, -3.577719514, 0.314467903], [-27.66873308, 14.26473078, -13.64921319],
-        [52.17613981, -27.94360607, 12.94416944], [-50.76852536, 29.04658282, 4.23415299], [18.65570506, -11.48977351, -5.601961508]];
-    let t = 0.16 + 0.84 * t.clamp(0.0, 1.0);
-    (0..3).fold(0, |all, k| all << 8 | (C.iter().rev().fold(0.0, |v, c| v * t + c[k]).clamp(0.0, 1.0) * 255.0).round() as u32)
-}
-/// How many colours the film's scale is given in; the clients blend between them.
-const SHADES: usize = 33;
 
 /// How the board warms from the air's temperature to its steady state, for the 3D view: the two faces and every part at the same instants.
 /// `volumes`: mm³ of each part's 3D model, for what the part itself takes to warm; the parts with watts that have none are named, for they
@@ -326,22 +327,14 @@ pub fn film(file: &[u8], b: &Pcb, ask: &Ask, volumes: &HashMap<String, f64>) -> 
     let top = frames.iter().map(|f| f.hottest().0).fold(0.0, f64::max);
     let (scale, last) = (top.max(1e-6) / 65_535.0, b.layers.len() - 1);
     let mut faces: Vec<u8> = vec![];
-    for f in &frames { for l in [0, last] { for i in 0..f.nx * f.ny {
-        // a cell off the board is as its neighbours are, so that the edge is not blended with nothing
-        let (x, y, r) = ((i % f.nx) as i64, (i / f.nx) as i64, &f.rise[l]);
-        let v = if r[i].is_finite() { r[i] } else {
-            let v = mean((-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (x + dx, y + dy))).filter(|c| (0..f.nx as i64).contains(&c.0) && (0..f.ny as i64).contains(&c.1)).map(|c| r[c.1 as usize * f.nx + c.0 as usize]));
-            if v.is_finite() { v } else { 0.0 }
-        };
-        faces.extend(((v / scale).round() as u16).to_le_bytes());
-    } } }
+    for f in &frames { for l in [0, last] { for v in f.filled(l) { faces.extend(((v / scale).round() as u16).to_le_bytes()) } } }
     let f = &frames[0];
     let by = round_number(top.max(1.0) / 5.0, true);
     let high = ((air + top.max(1.0)) / by).ceil() * by;
     let ticks: Vec<f64> = std::iter::once(air).chain((1..=8).map(|i| ((air / by).floor() + i as f64) * by).filter(|t| t - air > by * 0.4 && *t <= high)).map(tenth).collect();
     let no_mass: Vec<&String> = ask.parts.iter().map(|p| &p.0).filter(|n| !volumes.contains_key(*n) && pads.iter().any(|p| p.0 == *n)).take(LISTED).collect();
     Ok(json!({"status": "estimated", "ambient_c": air, "at": at.iter().map(|t| tenth(*t)).collect::<Vec<_>>(), "x0": f.x0, "y0": f.y0, "pitch": f.pitch, "nx": f.nx, "ny": f.ny, "scale": scale,
-        "high": high, "ticks": ticks, "colors": (0..SHADES).map(|i| format!("#{:06x}", magma(i as f64 / (SHADES - 1) as f64))).collect::<Vec<_>>(),
+        "high": high, "ticks": ticks, "colors": magma(SHADES, DARKEST, 1.0),
         "faces": base64::engine::general_purpose::STANDARD.encode(&faces), "hottest": frames.iter().map(|f| tenth(air + f.hottest().0)).collect::<Vec<_>>(),
         "parts": warm.iter().map(|(n, t)| (n.to_string(), json!(t.iter().map(|t| tenth(*t)).collect::<Vec<_>>()))).collect::<serde_json::Map<_, _>>(),
         "events": events.into_iter().map(|(t, mut e)| { e["at"] = json!(tenth(t)); e }).collect::<Vec<_>>(), "no_mass": no_mass}))
@@ -389,56 +382,69 @@ fn work(file: &[u8], b: &Pcb, ask: &Ask, air: f64) -> Result<(Value, Value), Str
         let mean = |of: &dyn Fn(&Spot) -> f64| if w > 0.0 { s.iter().map(|s| of(s) * s.watts).sum::<f64>() / w } else { s.iter().map(of).sum::<f64>() / s.len() as f64 };
         (*name, [mean(&|s| s.at[0]), mean(&|s| s.at[1])], air + mean(&|s| f.cell(s.at).map_or(rise, |c| f.rise[s.layer][c])))
     }).collect();
-    Ok((v, draw(&f, &body.edge, &b.layers, air, &warm)))
+    let m = draw(&f, &body.edge, &b.layers, air, &warm)?;
+    Ok((v, m))
 }
 
-/// The temperature of the two faces as the clients take a map (kicad/copper_map.rs): bands of colour, each only its own part of the board, so that
-/// they can be painted thin enough to see the board through (`opacity`); the marks are the parts, by the mean under their pads, and the hottest point.
-fn draw(f: &Field, edge: &[Ring], names: &[String], air: f64, parts: &[(&String, Pt, f64)]) -> Value {
+/// The temperature of the two faces as the clients take a map (kicad/copper_map.rs), but each face a picture in place of outlines: a layer's `png`
+/// (base64) and the `box` it fills, µm. It is painted over the whole board, so thin enough to see it through (`opacity`); the marks are the parts, by
+/// the mean under their pads, and the hottest point.
+fn draw(f: &Field, edge: &[Ring], names: &[String], air: f64, parts: &[(&String, Pt, f64)]) -> Result<Value, String> {
+    use base64::Engine;
     let (top, layer, at) = f.hottest();
     let faces: Vec<usize> = if names.len() > 1 { vec![0, names.len() - 1] } else { vec![0] };
-    let low = air + faces.iter().flat_map(|l| &f.rise[*l]).copied().filter(|v| v.is_finite()).fold(f64::MAX, f64::min);
     let high = air + top;
-    let by = round_number((high - low).max(0.1) / (STEPS - 1.0), true);
-    let first = (low / by).floor();
-    let at_c: Vec<f64> = (0..=STEPS as usize).map(|i| ((first + i as f64) * by * 1e6).round() / 1e6).take_while(|t| *t < high).collect();
+    let low = (air + faces.iter().flat_map(|l| &f.rise[*l]).copied().filter(|v| v.is_finite()).fold(f64::MAX, f64::min)).min(high - 0.1);
+    let by = round_number((high - low) / TICKS, true);
+    let ticks: Vec<(f64, f64)> = (0..=TICKS as i64 + 1).map(|i| ((low / by).ceil() + i as f64) * by).filter(|t| *t <= high).map(|t| (milli(t), milli((t - low) / (high - low)))).collect();
+    let colors = magma(SHADES, DARKEST, 1.0);
     let um = |v: f64| (v * 1000.0).round() as i64;
-    // the corners of the cells, one row of cells further than the board so that its own edge is what cuts the bands
-    let (w, h) = (f.nx + 3, f.ny + 3);
-    let pts: Vec<Pt> = (0..w * h).map(|i| [f.x0 + ((i % w) as f64 - 1.0) * f.pitch, f.y0 + ((i / w) as f64 - 1.0) * f.pitch]).collect();
     let mut layers = vec![];
     for l in faces {
-        let mut v: Vec<f64> = (0..w * h).map(|i| {
-            let (x, y) = (i % w, i / w);
-            let near = [(x.wrapping_sub(2), y.wrapping_sub(2)), (x.wrapping_sub(1), y.wrapping_sub(2)), (x.wrapping_sub(2), y.wrapping_sub(1)), (x.wrapping_sub(1), y.wrapping_sub(1))];
-            mean(near.into_iter().filter(|c| c.0 < f.nx && c.1 < f.ny).map(|c| air + f.rise[l][c.1 * f.nx + c.0]))
-        }).collect();
-        let bare = v.clone();
-        for (i, v) in v.iter_mut().enumerate().filter(|v| !v.1.is_finite()) {
-            let (x, y) = ((i % w) as i64, (i / w) as i64);
-            *v = mean((-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (x + dx, y + dy))).filter(|c| (0..w as i64).contains(&c.0) && (0..h as i64).contains(&c.1)).map(|c| bare[c.1 as usize * w + c.0 as usize]));
-        }
-        let tris: Vec<[u32; 3]> = (0..(w - 1) * (h - 1)).flat_map(|c| { let i = (c / (w - 1) * w + c % (w - 1)) as u32; let w = w as u32; [[i, i + 1, i + w + 1], [i, i + w + 1, i + w]] }).filter(|t| t.iter().all(|i| v[*i as usize].is_finite())).collect();
-        let on = vec![true; tris.len()];
-        let mut slack = f.pitch / 8.0;
-        let steps = loop {
-            let over: Vec<Vec<Ring>> = at_c.iter().enumerate().map(|(k, t)| above(&pts, &tris, &v, &on, if k == 0 { f64::NEG_INFINITY } else { *t }).iter().map(|r| thin(r, slack)).filter(|r| r.len() > 2).collect()).collect();
-            let bands: Vec<Vec<Ring>> = (0..over.len()).map(|k| {
-                let mut band = over[k].clone();
-                // the next step's outlines turned the other way cut it out
-                if let Some(next) = over.get(k + 1) { band.extend(next.iter().map(|r| r.iter().rev().copied().collect())) }
-                geom::flat(&geom::intersect(&band, edge))
-            }).collect();
-            if bands.iter().flatten().map(|r| r.len() * 2).sum::<usize>() <= MOST || slack > 1.0 { break bands }
-            slack *= 2.0;
-        };
-        layers.push(json!({"layer": bp_kicad_core::board::layer_id(&names[l]), "name": names[l],
-            "steps": steps.iter().enumerate().filter(|s| !s.1.is_empty()).map(|(k, rs)| json!([k, rs.iter().map(|r| r.iter().flat_map(|p| [um(p[0]), um(p[1])]).collect::<Vec<_>>()).collect::<Vec<_>>()])).collect::<Vec<_>>()}));
+        let (png, b) = picture(f, l, edge, |rise| (air + rise - low) / (high - low), &colors)?;
+        layers.push(json!({"layer": bp_kicad_core::board::layer_id(&names[l]), "name": names[l], "steps": [], "png": base64::engine::general_purpose::STANDARD.encode(png), "box": b.map(um)}));
     }
     let mut marks: Vec<Value> = parts.iter().map(|(name, p, c)| json!({"at": p.map(um), "pad": name, "celsius": tenth(*c)})).collect();
     marks.push(json!({"at": at.map(um), "peak": tenth(high), "layer": bp_kicad_core::board::layer_id(&names[layer])}));
-    let pick = |c: [u32; 9]| -> Vec<String> { (0..at_c.len()).map(|i| format!("#{:06x}", c[if at_c.len() < 2 { 4 } else { (i * 8 + (at_c.len() - 1) / 2) / (at_c.len() - 1) }])).collect() };
-    json!({"kind": KIND, "steps": at_c, "colors": {"dark": pick(COLOURS[0]), "light": pick(COLOURS[1])}, "opacity": OPACITY, "ambient_c": air, "peak": tenth(high), "layers": layers, "marks": marks})
+    let steps: Vec<f64> = (0..SHADES).map(|i| milli(low + (high - low) * i as f64 / SHADES as f64)).collect();
+    Ok(json!({"kind": KIND, "steps": steps, "ticks": ticks, "colors": {"dark": colors, "light": colors}, "opacity": OPACITY, "ambient_c": air, "peak": tenth(high), "layers": layers, "marks": marks}))
+}
+/// A face as a PNG and the box it fills, mm. Between the middles of the cells the temperature goes evenly, so no cell shows; the board's own edge
+/// cuts it, softened. `way`: a rise's place on the scale, 0 to 1.
+fn picture(f: &Field, l: usize, edge: &[Ring], way: impl Fn(f64) -> f64, colors: &[String]) -> Result<(Vec<u8>, [f64; 4]), String> {
+    let (x0, y0, x1, y1) = geom::bounds(edge).ok_or("the board has no edge")?;
+    let d = (x1 - x0).max(y1 - y0) / PIXELS;
+    let (w, h) = ((((x1 - x0) / d).ceil() as usize).max(1), (((y1 - y0) / d).ceil() as usize).max(1));
+    let shades: Vec<[f64; 3]> = colors.iter().map(|c| { let v = u32::from_str_radix(&c[1..], 16).unwrap_or(0); [16, 8, 0].map(|s| (v >> s & 255) as f64) }).collect();
+    let cells = f.filled(l);
+    const ROWS: usize = 4;
+    let mut px = vec![0u8; w * h * 4];
+    for y in 0..h {
+        // how much of each pixel is board: along four lines of it, by the length inside
+        let mut on = vec![0.0; w];
+        for r in 0..ROWS { for (a, b) in spans(edge, y0 + (y as f64 + (r as f64 + 0.5) / ROWS as f64) * d) {
+            let (a, b) = (((a - x0) / d).max(0.0), ((b - x0) / d).min(w as f64));
+            for x in a as usize..(b.ceil() as usize).min(w) { on[x] += ((x as f64 + 1.0).min(b) - (x as f64).max(a)).max(0.0) / ROWS as f64 }
+        } }
+        let v = ((y0 + (y as f64 + 0.5) * d - f.y0) / f.pitch - 0.5).clamp(0.0, (f.ny - 1) as f64);
+        for x in (0..w).filter(|x| on[*x] > 0.0) {
+            let u = ((x0 + (x as f64 + 0.5) * d - f.x0) / f.pitch - 0.5).clamp(0.0, (f.nx - 1) as f64);
+            let (i, j) = (u as usize, v as usize);
+            let (i1, j1, s, t) = ((i + 1).min(f.nx - 1), (j + 1).min(f.ny - 1), u - i as f64, v - j as f64);
+            let c = |i: usize, j: usize| cells[j * f.nx + i];
+            let rise = (c(i, j) * (1.0 - s) + c(i1, j) * s) * (1.0 - t) + (c(i, j1) * (1.0 - s) + c(i1, j1) * s) * t;
+            let q = way(rise).clamp(0.0, 1.0) * (shades.len() - 1) as f64;
+            let (k, q) = ((q as usize).min(shades.len() - 2), q);
+            let p = &mut px[(y * w + x) * 4..][..4];
+            for n in 0..3 { p[n] = (shades[k][n] + (shades[k + 1][n] - shades[k][n]) * (q - k as f64)).round() as u8 }
+            p[3] = (on[x].min(1.0) * 255.0).round() as u8;
+        }
+    }
+    let mut out = vec![];
+    let mut e = png::Encoder::new(&mut out, w as u32, h as u32);
+    e.set_color(png::ColorType::Rgba); e.set_depth(png::BitDepth::Eight);
+    e.write_header().and_then(|mut e| e.write_image_data(&px)).map_err(|e| e.to_string())?;
+    Ok((out, [x0, y0, x0 + w as f64 * d, y0 + h as f64 * d]))
 }
 /// The mean of those that are numbers; NaN when none is.
 fn mean(v: impl Iterator<Item = f64>) -> f64 { let (s, n) = v.filter(|v| v.is_finite()).fold((0.0, 0.0), |a, v| (a.0 + v, a.1 + 1.0)); s / n }

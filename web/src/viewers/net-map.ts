@@ -20,15 +20,18 @@ export interface NetMap {
   /** Empty for the temperature, which is the whole board's. */
   net: string;
   kind: "voltage" | "current" | "temperature";
-  /** Where each colour begins: volts, A/mm² or °C. */
+  /** Where each colour begins: volts, A/mm² or °C. So many that they read as one ramp. */
   steps: number[];
+  /** The legend's numbers, each with its place on the ramp: 0 at its foot, 1 at its top. */
+  ticks: Array<[number, number]>;
   colors: { dark: string[]; light: string[] };
   peak: number;
   /** How solid the paint is; less than 1 for a map that covers the board. */
   opacity?: number;
   ambient_c?: number;
-  /** Front to back; a layer's steps are painted in their order, each `[step, outlines as x y x y...]`. */
-  layers: Array<{ layer: number; name: string; steps: Array<[number, number[][]]> }>;
+  /** Front to back; a layer's steps are painted in their order, each `[step, outlines as x y x y...]`. The temperature is a picture of the board
+   * instead: a PNG in base64, and its left, top, right and bottom in micrometres. */
+  layers: Array<{ layer: number; name: string; steps: Array<[number, number[][]]>; png?: string; box?: [number, number, number, number]; pic?: HTMLImageElement }>;
   marks: NetMapMark[];
 }
 
@@ -45,9 +48,24 @@ export function mapLayers(map: NetMap, hidden: (layer: number) => boolean, lift:
   return (map.opacity ?? 1) < 1 ? order.slice(-1) : order;
 }
 
+/** The map with its pictures read, ready to paint. */
+export async function readPictures(map: NetMap): Promise<NetMap> {
+  await Promise.all(map.layers.filter((l) => l.png).map(async (l) => {
+    l.pic = new Image();
+    l.pic.src = "data:image/png;base64," + l.png;
+    await l.pic.decode();
+  }));
+  return map;
+}
+
 export function mapValue(map: NetMap, v: number): string {
   if (map.kind === "temperature") return `${threeDigits(v)} °C`;
   return map.kind === "voltage" ? inUnit(v, "V") : `${threeDigits(v)} A/mm²`;
+}
+
+/** What stands beside the legend's ramp: the foot of one that does not begin at zero holds all that is less, too. */
+export function mapTicks(map: NetMap): Array<{ at: number; text: string }> {
+  return map.ticks.map(([v, at]) => ({ at, text: (at === 0 && v > 0 && map.kind !== "temperature" ? "≤ " : "") + mapValue(map, v) }));
 }
 
 /** What a mark says: the pad, and at a load the volts lost on the way to it or the amps it draws; a part, and how hot the board is under it. */
@@ -82,6 +100,10 @@ export function paintNetMap(ctx: CanvasRenderingContext2D, map: NetMap, layers: 
   ctx.setTransform(k, 0, 0, k, (halfW - cx * scale) * dpr, (halfH - cy * scale) * dpr);
   for (const l of layers) {
     ctx.globalAlpha = alpha(l.layer) * (map.opacity ?? 1);
+    if (l.pic && l.box) {
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(l.pic, l.box[0], l.box[1], l.box[2] - l.box[0], l.box[3] - l.box[1]);
+    }
     for (const step of l.steps) {
       ctx.fillStyle = colors[step[0]] ?? colors[colors.length - 1];
       ctx.fill(pathOf(step), "nonzero");

@@ -5674,6 +5674,7 @@ gpui.mgmt.thermal.assumed = Estimate, not a measurement: a part's heat all enter
 gpui.mgmt.thermal.film = Watch it warm up
 gpui.mgmt.thermal.film.working = Working it out…
 gpui.mgmt.thermal.film.play = Play
+gpui.mgmt.thermal.film.speed = Speed
 gpui.mgmt.thermal.film.pause = Pause
 gpui.mgmt.thermal.film.time = Simulated time
 gpui.mgmt.thermal.film.hottest = Hottest point {c} °C

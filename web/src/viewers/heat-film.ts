@@ -34,8 +34,9 @@ export function saying(film: HeatFilm, s: number): string {
   return e.kind === "limit" ? t("gpui.mgmt.thermal.film.limit", "{ref} is over its limit, {c} °C", { ref: e.ref, c: e.limit_c ?? 0 }) : t("gpui.mgmt.thermal.film.warms", "{ref} warms first", { ref: e.ref });
 }
 
-/** How long the whole film plays, s. */
+/** How long the whole film plays, s, and how many times faster it can go. */
 const PLAYS = 14;
+const SPEEDS = [0.5, 1, 2, 4];
 
 /** The bar under the 3D board. `show` draws an instant; `close` puts the board back as it was. */
 export function filmBar(film: HeatFilm, show: (s: number) => void, close: () => void): { el: HTMLElement; stop: () => void } {
@@ -49,6 +50,16 @@ export function filmBar(film: HeatFilm, show: (s: number) => void, close: () => 
   const play = make("button", "bp-v-btn is-primary", "heat-film-play"), shut = make("button", "bp-v-btn", "heat-film-close");
   play.type = shut.type = "button";
   shut.textContent = t("common.close", "Close");
+  const pace = make("button", "bp-v-btn bp-v-film-pace", "heat-film-speed");
+  pace.type = "button";
+  let speed = 1;
+  const paced = (): void => {
+    pace.textContent = `${speed}×`;
+    pace.title = t("gpui.mgmt.thermal.film.speed", "Speed");
+    pace.setAttribute("aria-label", `${pace.title} ${speed}×`);
+  };
+  paced();
+  pace.addEventListener("click", () => { speed = SPEEDS[(SPEEDS.indexOf(speed) + 1) % SPEEDS.length]; paced(); });
   const way = make("input", "bp-v-film-way", "heat-film-time");
   way.type = "range"; way.min = "0"; way.max = "1000";
   way.setAttribute("aria-label", t("gpui.mgmt.thermal.film.time", "Simulated time"));
@@ -64,7 +75,7 @@ export function filmBar(film: HeatFilm, show: (s: number) => void, close: () => 
     scale.append(n);
   }
   const top = make("div", "bp-v-film-row"), under = make("div", "bp-v-film-row"), notes = make("div", "bp-v-film-note");
-  top.append(play, way, shut);
+  top.append(play, pace, way, shut);
   under.append(when, hot, said, scale);
   notes.textContent = t("gpui.mgmt.thermal.film.note", "Estimate, not a measurement. Each part has the board's temperature under its pads; inside it is hotter.")
     + (film.no_mass.length ? " " + t("gpui.mgmt.thermal.film.nomass", "Size not known, so shown warming too soon: {what}", { what: film.no_mass.join(", ") }) : "");
@@ -83,7 +94,7 @@ export function filmBar(film: HeatFilm, show: (s: number) => void, close: () => 
   const label = (): void => { play.textContent = frame ? t("gpui.mgmt.thermal.film.pause", "Pause") : t("gpui.mgmt.thermal.film.play", "Play"); };
   const stop = (): void => { cancelAnimationFrame(frame); frame = 0; label(); };
   const tick = (now: number): void => {
-    set(at + Math.min(0.1, (now - last) / 1000) / PLAYS);
+    set(at + Math.min(0.1, (now - last) / 1000) / PLAYS * speed);
     last = now;
     if (at < 1) frame = requestAnimationFrame(tick); else stop();
   };

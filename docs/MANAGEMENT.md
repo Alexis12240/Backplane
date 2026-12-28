@@ -140,6 +140,7 @@ loss_w, most_loaded: {what, amps, limit_amps, loss_w}, load, over, warnings, cop
   Current on an open row lays it over the board and pressing again takes it off; the camera stays. It goes with its row, the panel and the project, and is
   asked for again when the rows change. KiCad's own window does not show it, and the panel says so.
   `mgmt.power.map {project, kind: "temperature"}`, without a net, is the board's temperature in the same shape (`docs/kicad-thermal.md`, "The map").
+  `mgmt.power.film {project}` is how the board warms over simulated time, drawn by the web on the 3D board (same file, "How it warms").
 - Drawn by the desktop and the web client. The phone apps have the data and the calls and no view of it yet.
 
 ## Adding a panel

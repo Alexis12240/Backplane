@@ -1,5 +1,5 @@
 //! A net's map over the board: its copper coloured by the volts lost in it or by its current density (the hub's kicad/copper_map.rs), or the whole
-//! board by its estimated temperature (kicad/thermal.rs), asked for with `mgmt.power.map` from the Power panel. The hub decides the steps, the colours and the shapes; here they are painted over the dimmed plot, with the
+//! board by its estimated temperature (kicad/thermal.rs), asked for with `mgmt.power.map` from the Power panel. The hub decides the steps, the colours and the shapes (of a temperature, the picture); here they are painted over the dimmed plot, with the
 //! source, the loads and the peak marked, and a legend. Paint only: the camera and what is lit stay as they are. The web draws the same (net-map.ts).
 use super::{mgmt_power::{three, unit}, plot::View, plotview::{outline, TessKey}};
 use crate::{hub::Command, i18n::tf, screens::settings::Secret, viewers::layers::{plan, Masks}, Backplane};
@@ -7,28 +7,39 @@ use gpui::{prelude::*, *};
 use serde_json::{json, Value};
 use std::{rc::Rc, time::{Duration, Instant}};
 
-pub struct Layer { pub layer: u32, pub steps: Vec<(usize, Vec<Vec<f32>>)> }
+/// A layer's copper by step; the temperature is a picture of the board instead, with its left, top, right and bottom in micrometres.
+pub struct Layer { pub layer: u32, pub steps: Vec<(usize, Vec<Vec<f32>>)>, pub picture: Option<(std::sync::Arc<RenderImage>, [f32; 4])> }
+/// A layer's PNG, as solid as the map is painted.
+fn picture(l: &Value, opacity: f32) -> Option<(std::sync::Arc<RenderImage>, [f32; 4])> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(l["png"].as_str()?).ok()?;
+    let mut px = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).ok()?.to_rgba8();
+    for p in px.pixels_mut() { p.0.swap(0, 2); p.0[3] = (p.0[3] as f32 * opacity).round() as u8; } // gpui's image container holds BGRA
+    let at: Vec<f32> = l["box"].as_array()?.iter().filter_map(|n| n.as_f64().map(|n| n as f32)).collect();
+    Some((std::sync::Arc::new(RenderImage::new(vec![image::Frame::new(px)])), at.try_into().ok()?))
+}
 /// What a mark is: the net's source, a load with its volts lost and amps, the densest current or the hottest point, or a part and the °C under it.
 #[derive(Debug, PartialEq)]
 pub enum What { Source(String), Load(String, f64, f64), Peak(f64), Part(String, f64) }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind { Voltage, Current, /** of the whole board: its net is empty */ Temperature }
 pub struct Mark { pub at: (f32, f32), pub what: What }
-pub struct Map { pub net: String, pub kind: Kind, /** how solid the paint is: less than 1 for a map that covers the board */ pub opacity: f32, pub air: f64, pub steps: Vec<f64>, pub peak: f64, dark: Vec<u32>, light: Vec<u32>, /** back to front */ pub layers: Vec<Layer>, pub marks: Vec<Mark> }
+pub struct Map { pub net: String, pub kind: Kind, /** how solid the paint is: less than 1 for a map that covers the board */ pub opacity: f32, pub air: f64, pub steps: Vec<f64>, /** the legend's numbers and their places on it */ pub ticks: Vec<(f64, f32)>, pub peak: f64, dark: Vec<u32>, light: Vec<u32>, /** back to front */ pub layers: Vec<Layer>, pub marks: Vec<Mark> }
 
 impl Map {
     pub fn read(v: &Value) -> Option<Map> {
         let colours = |k: &str| -> Vec<u32> { v["colors"][k].as_array().into_iter().flatten().filter_map(|c| u32::from_str_radix(c.as_str()?.trim_start_matches('#'), 16).ok()).collect() };
         let nums = |r: &Value| -> Vec<f32> { r.as_array().into_iter().flatten().filter_map(|n| n.as_f64().map(|n| n as f32)).collect() };
+        let opacity = v["opacity"].as_f64().unwrap_or(1.0) as f32;
         let layers = v["layers"].as_array()?.iter().rev().map(|l| Some(Layer { layer: l["layer"].as_u64()? as u32,
-            steps: l["steps"].as_array()?.iter().map(|s| Some((s[0].as_u64()? as usize, s[1].as_array()?.iter().map(nums).collect()))).collect::<Option<_>>()? })).collect::<Option<_>>()?;
+            steps: l["steps"].as_array()?.iter().map(|s| Some((s[0].as_u64()? as usize, s[1].as_array()?.iter().map(nums).collect()))).collect::<Option<_>>()?, picture: picture(l, opacity) })).collect::<Option<_>>()?;
         let marks = v["marks"].as_array().into_iter().flatten().filter_map(|m| {
             let pad = || m["pad"].as_str().unwrap_or("").to_string();
             let what = if let Some(p) = m["peak"].as_f64() { What::Peak(p) } else if let Some(c) = m["celsius"].as_f64() { What::Part(pad(), c) } else if m["source"] == true { What::Source(pad()) } else { What::Load(pad(), m["volts"].as_f64()?, m["amps"].as_f64()?) };
             Some(Mark { at: (m["at"][0].as_f64()? as f32, m["at"][1].as_f64()? as f32), what })
         }).collect();
         let kind = match v["kind"].as_str()? { "voltage" => Kind::Voltage, "current" => Kind::Current, "temperature" => Kind::Temperature, _ => return None };
-        let m = Map { net: v["net"].as_str()?.into(), kind, opacity: v["opacity"].as_f64().unwrap_or(1.0) as f32, air: v["ambient_c"].as_f64().unwrap_or(0.0), steps: v["steps"].as_array()?.iter().filter_map(Value::as_f64).collect(), peak: v["peak"].as_f64()?, dark: colours("dark"), light: colours("light"), layers, marks };
+        let m = Map { net: v["net"].as_str()?.into(), kind, opacity, air: v["ambient_c"].as_f64().unwrap_or(0.0), steps: v["steps"].as_array()?.iter().filter_map(Value::as_f64).collect(), ticks: v["ticks"].as_array().into_iter().flatten().filter_map(|t| Some((t[0].as_f64()?, t[1].as_f64()? as f32))).collect(), peak: v["peak"].as_f64()?, dark: colours("dark"), light: colours("light"), layers, marks };
         (!m.steps.is_empty() && m.dark.len() == m.steps.len() && m.light.len() == m.steps.len()).then_some(m)
     }
     fn colours(&self, light: bool) -> &[u32] { if light { &self.light } else { &self.dark } }
@@ -42,9 +53,9 @@ impl Map {
             What::Part(name, c) => format!("{name} ≈ {c:.0} °C"),
         }
     }
-    /// The legend's lines, the highest step first: its colour and what it begins at.
-    pub fn legend(&self, light: bool) -> Vec<(u32, String)> {
-        self.steps.iter().enumerate().rev().map(|(i, s)| (self.colours(light)[i], match (i, self.steps.get(1)) { (0, Some(next)) => format!("< {}", self.value(*next)), (0, None) => self.value(self.peak), _ => format!("≥ {}", self.value(*s)) })).collect()
+    /// What stands beside the legend's ramp, and where (0 its foot, 1 its top): the foot of one that does not begin at zero holds all that is less, too.
+    pub fn legend(&self) -> Vec<(f32, String)> {
+        self.ticks.iter().map(|(v, at)| (*at, if *at == 0.0 && *v > 0.0 && self.kind != Kind::Temperature { format!("≤ {}", self.value(*v)) } else { self.value(*v) })).collect()
     }
 }
 
@@ -130,6 +141,10 @@ pub fn paint(window: &mut Window, cx: &mut App, map: &Rc<Map>, kept: Option<Tess
     // a map that lets the board through is painted of the topmost layer alone, or two would mix into a colour of neither
     let from = if map.opacity < 1.0 { order.len().saturating_sub(1) } else { 0 };
     for (i, fade) in order.into_iter().skip(from) {
+        if let Some((data, [x0, y0, x1, y1])) = &map.layers[i].picture {
+            let at = |x, y| { let p = v.to_px(x, y, w, h); point(b.origin.x + px(p.0), b.origin.y + px(p.1)) };
+            let _ = window.paint_image(Bounds::from_corners(at(*x0, *y0), at(*x1, *y1)), Corners::default(), data.clone(), 0, false);
+        }
         for (step, path) in &tess.layers[i] { let mut c = rgb(map.colours(light)[(*step).min(map.steps.len() - 1)]); c.a = fade * map.opacity; window.paint_path_at(path, moved, c); }
     }
     marks(window, cx, map, v, b, light);
@@ -172,24 +187,32 @@ fn say(window: &mut Window, cx: &mut App, text: String, bold: bool, ink: Hsla, a
     if let Some(at) = at { let _ = line.paint(at, th, window, cx); }
     f32::from(line.width)
 }
-/// The legend at the board's corner: what the colours are of, the net, and where each begins. `up`: above another legend already there.
+/// The legend at the board's corner: what the colours are of, the net, and the ramp of colours with its numbers. `up`: above another legend already there.
 fn legend(window: &mut Window, cx: &mut App, map: &Map, b: Bounds<Pixels>, light: bool, up: bool) {
     let c = |n: &str| -> Hsla { crate::theme::color(light, n).into() };
-    let (row, pad) = (crate::scale::tpx(15.), px(8.));
-    let mut lines: Vec<(Option<u32>, String, Hsla)> = vec![(None, tf(match map.kind { Kind::Voltage => "gpui.mgmt.power.map.lost", Kind::Current => "gpui.mgmt.power.map.density", Kind::Temperature => "gpui.mgmt.power.map.temperature" }, &[]), c("text")),
-        (None, if map.kind == Kind::Temperature { tf("gpui.mgmt.thermal.air", &[("c", three(map.air).into())]) } else { map.net.clone() }, c("dim"))];
-    lines.extend(map.legend(light).into_iter().map(|(col, text)| (Some(col), text, c("text"))));
-    let wide = lines.iter().enumerate().map(|(i, (col, t, ink))| say(window, cx, t.clone(), i == 0, *ink, None, row) + if col.is_some() { 22. } else { 0. }).fold(0., f32::max);
-    let (w, h) = (px(wide) + pad * 2., row * lines.len() as f32 + px(4.) + pad);
+    let (row, pad, tall) = (crate::scale::tpx(15.), px(8.), crate::scale::tpx(136.));
+    let head = [(tf(match map.kind { Kind::Voltage => "gpui.mgmt.power.map.lost", Kind::Current => "gpui.mgmt.power.map.density", Kind::Temperature => "gpui.mgmt.power.map.temperature" }, &[]), c("text")),
+        (if map.kind == Kind::Temperature { tf("gpui.mgmt.thermal.air", &[("c", three(map.air).into())]) } else { map.net.clone() }, c("dim"))];
+    let ticks = map.legend();
+    let mut wide = 0f32;
+    for (i, (t, ink)) in head.iter().enumerate() { wide = wide.max(say(window, cx, t.clone(), i == 0, *ink, None, row)) }
+    for (_, t) in &ticks { wide = wide.max(say(window, cx, t.clone(), false, c("text"), None, row) + 23.) }
+    let (w, h) = (px(wide) + pad * 2., row * 3. + tall + pad * 1.5);
     let o = point(b.right() - px(8.) - w, b.bottom() - px(if up { 56. } else { 8. }) - h);
     window.paint_quad(quad(Bounds { origin: o, size: gpui::size(w, h) }, px(0.), c("panel"), px(1.), c("rule"), BorderStyle::Solid));
-    let mut y = o.y + pad / 2.;
-    for (i, (col, text, ink)) in lines.into_iter().enumerate() {
-        if i == 2 { y += px(4.) }
-        let mut x = o.x + pad;
-        if let Some(col) = col { window.paint_quad(fill(Bounds { origin: point(x, y), size: gpui::size(px(14.), row) }, { let mut c = rgb(col); c.a = map.opacity; c })); x += px(22.); }
-        say(window, cx, text, i == 0, ink, Some(point(x, y)), row);
-        y += row;
+    let (x, mut y) = (o.x + pad, o.y + pad / 2.);
+    for (i, (t, ink)) in head.into_iter().enumerate() { say(window, cx, t, i == 0, ink, Some(point(x, y)), row); y += row; }
+    // the ramp, foot down: each colour's band runs on under the one above it, so no line shows between two
+    let foot = y + row / 2. + px(2.) + tall;
+    let colours = map.colours(light);
+    for (i, col) in colours.iter().enumerate() {
+        let up = tall * (i as f32 / colours.len() as f32);
+        window.paint_quad(fill(Bounds { origin: point(x, foot - tall), size: gpui::size(px(14.), tall - up) }, rgb(*col)));
+    }
+    for (at, t) in ticks {
+        let y = foot - tall * at;
+        window.paint_quad(fill(Bounds { origin: point(x + px(14.), y), size: gpui::size(px(5.), px(1.)) }, c("dim")));
+        say(window, cx, t, false, c("text"), Some(point(x + px(23.), y - row / 2.)), row);
     }
 }
 
@@ -198,7 +221,7 @@ mod tests {
     use super::*;
     use core::prelude::v1::test;
     fn answer(kind: &str) -> Value {
-        json!({"net": "P", "kind": kind, "steps": [0.0, 0.01, 0.02], "colors": {"dark": ["#000001", "#000002", "#000003"], "light": ["#000004", "#000005", "#000006"]}, "peak": 0.025,
+        json!({"net": "P", "kind": kind, "steps": [0.0, 0.01, 0.02], "ticks": [[if kind == "voltage" { 0.0 } else { 0.01 }, 0.0], [0.02, 0.8]], "colors": {"dark": ["#000001", "#000002", "#000003"], "light": ["#000004", "#000005", "#000006"]}, "peak": 0.025,
             "layers": [{"layer": 12, "name": "F.Cu", "steps": [[0, [[0, 0, 1000, 0, 1000, 1000]]], [2, [[0, 0, 500, 0, 500, 500]]]]}, {"layer": 5, "name": "B.Cu", "steps": []}],
             "marks": [{"at": [0, 0], "pad": "J1.1", "source": true, "amps": null, "volts": 0.0}, {"at": [1000, 0], "pad": "U1.4", "source": false, "amps": 0.25, "volts": 0.025}]})
     }
@@ -207,19 +230,23 @@ mod tests {
         assert_eq!(m.layers.iter().map(|l| l.layer).collect::<Vec<_>>(), [5, 12]);
         assert_eq!(m.layers[1].steps[1], (2, vec![vec![0., 0., 500., 0., 500., 500.]]));
         assert_eq!(m.marks.iter().map(|k| m.mark(k)).collect::<Vec<_>>(), ["J1.1", "U1.4 25 mV"]);
-        assert_eq!(m.legend(false), [(3, "≥ 20 mV".to_string()), (2, "≥ 10 mV".into()), (1, "< 10 mV".into())]);
+        assert_eq!(m.legend(), [(0.0, "0 V".to_string()), (0.8, "20 mV".into())]);
         let c = Map::read(&answer("current")).unwrap();
-        assert_eq!((c.mark(&c.marks[1]), c.legend(true)[0].clone()), ("U1.4 250 mA".into(), (6, "≥ 0.02 A/mm²".into())));
+        assert_eq!((c.mark(&c.marks[1]), c.legend()[0].clone()), ("U1.4 250 mA".into(), (0.0, "≤ 0.01 A/mm²".into())));
         let mut short = answer("voltage"); short["colors"]["dark"] = json!(["#000001"]); assert!(Map::read(&short).is_none(), "a colour for each step");
     }
     #[test] fn netmap_of_the_temperature_names_the_parts_and_lets_the_board_through() {
         let mut v = answer("temperature");
         for (k, x) in [("net", json!("")), ("steps", json!([40.0, 45.0, 50.0])), ("opacity", json!(0.72)), ("ambient_c", json!(30.0)), ("peak", json!(53.4)),
             ("marks", json!([{"at": [0, 0], "pad": "U1", "celsius": 51.6}, {"at": [9, 9], "peak": 53.4, "layer": 12}]))] { v[k] = x }
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="; // one pixel, red
+        v["layers"] = json!([{"layer": 12, "name": "F.Cu", "steps": [], "png": png, "box": [0, 0, 1000, 2000]}]);
         let m = Map::read(&v).unwrap();
+        let (data, at) = m.layers[0].picture.as_ref().unwrap();
+        assert_eq!((data.as_bytes(0).unwrap(), *at), (&[0, 0, 255, 184][..], [0., 0., 1000., 2000.]));
+        assert_eq!(m.legend()[0].1, "0.01 °C");
         assert_eq!((m.kind, m.opacity, m.air), (Kind::Temperature, 0.72, 30.0));
         assert_eq!(m.marks.iter().map(|k| m.mark(k)).collect::<Vec<_>>(), ["U1 ≈ 52 °C", "≈ 53 °C"]);
-        assert_eq!(m.legend(false)[0].1, "≥ 50 °C");
         assert!(Map::read(&answer("weather")).is_none(), "a kind of map this client does not know");
     }
     #[test] fn netmap_is_of_the_live_board_alone() {

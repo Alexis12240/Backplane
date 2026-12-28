@@ -105,11 +105,24 @@ fn said(a: &Ask) -> (Value, Option<Value>) { answer(ECC83, &super::super::formal
     let m = map.unwrap();
     assert_eq!((m["steps"].as_array().unwrap().len(), m["layers"].as_array().unwrap().len()), (m["colors"]["dark"].as_array().unwrap().len(), 2));
     assert_eq!(m["marks"].as_array().unwrap().iter().filter_map(|k| k["pad"].as_str()).collect::<Vec<_>>(), ["U1", "R4"]);
-    // the bands of a face together are the board, each point of it once
+    let ticks = m["ticks"].as_array().unwrap();
+    assert!((3..=8).contains(&ticks.len()) && ticks.windows(2).all(|t| t[0][0].as_f64() < t[1][0].as_f64() && t[0][1].as_f64() < t[1][1].as_f64()) && ticks.iter().all(|t| (0.0..=1.0).contains(&t[1].as_f64().unwrap())), "{ticks:?}");
+    // each face is a picture as large as the board, solid where the board is, and lightest at the hottest point
     let edge = geom::area(&mesh::outline(&parse::board(ECC83).unwrap()).0);
     for l in m["layers"].as_array().unwrap() {
-        let all: f64 = l["steps"].as_array().unwrap().iter().flat_map(|s| s[1].as_array().unwrap()).map(|r| { let n: Vec<f64> = r.as_array().unwrap().iter().map(|x| x.as_f64().unwrap() / 1e3).collect(); geom::area2(&n.chunks(2).map(|p| [p[0], p[1]]).collect::<Ring>()) / 2.0 }).sum();
-        near(all.abs(), edge, 0.005, "the bands' area");
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(l["png"].as_str().unwrap()).unwrap();
+        let mut r = png::Decoder::new(&bytes[..]).read_info().unwrap();
+        let mut px = vec![0; r.output_buffer_size()];
+        r.next_frame(&mut px).unwrap();
+        let (w, b) = (r.info().width as usize, l["box"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap() / 1e3).collect::<Vec<_>>());
+        let mm = (b[2] - b[0]) / w as f64;
+        near(px.chunks(4).map(|p| p[3] as f64 / 255.0).sum::<f64>() * mm * mm, edge, 0.002, "the picture's area");
+        if l["name"] == v["layer"] {
+            let at = [v["at"][0].as_f64().unwrap() - b[0], v["at"][1].as_f64().unwrap() - b[1]].map(|v| (v / mm) as usize);
+            let light = |p: &[u8]| p[0] as u32 * 2 + p[1] as u32 * 7 + p[2] as u32;
+            assert!(light(&px[(at[1] * w + at[0]) * 4..][..4]) * 100 > px.chunks(4).map(light).max().unwrap() * 85, "the hottest point is among the lightest");
+        }
     }
 }
 #[test] fn thermal_nothing_is_filled_in() {

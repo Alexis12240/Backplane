@@ -72,7 +72,7 @@ import {
 } from "./mgmt-model";
 import { PlanFloorplannerCanvas, type PlanDrawTool, type PlanGridMode, type PlanViewMode } from "./plan-canvas";
 import type { HubClient } from "./ws";
-import type { NetMap } from "./viewers/net-map";
+import { readPictures, type NetMap } from "./viewers/net-map";
 import type { HeatFilm } from "./viewers/heat-film";
 
 export interface MgmtCallbacks {
@@ -2870,7 +2870,7 @@ export class MgmtStrip {
     const asked = { ...want, of: this.getPanelData<PowerInfo>("power") };
     this.powerMap = asked;
     this.powerStatus = "";
-    void this.cb.hub.rpc<NetMap>("mgmt.power.map", { project: this.project, ...want }).then((map) => {
+    void this.cb.hub.rpc<NetMap>("mgmt.power.map", { project: this.project, ...want }).then(readPictures).then((map) => {
       if (this.powerMap === asked) this.cb.onNetMap?.(map);
     }).catch((e) => {
       if (this.powerMap !== asked) return;

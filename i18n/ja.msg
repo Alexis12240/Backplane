@@ -5697,6 +5697,7 @@ gpui.mgmt.thermal.assumed = 推定値であり、測定値ではありません:
 gpui.mgmt.thermal.film = 温まる様子を見る
 gpui.mgmt.thermal.film.working = 計算中…
 gpui.mgmt.thermal.film.play = 再生
+gpui.mgmt.thermal.film.speed = 速度
 gpui.mgmt.thermal.film.pause = 一時停止
 gpui.mgmt.thermal.film.time = シミュレーション時間
 gpui.mgmt.thermal.film.hottest = 最も熱い点 {c} °C

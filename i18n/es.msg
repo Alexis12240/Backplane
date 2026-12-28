@@ -5676,6 +5676,7 @@ gpui.mgmt.thermal.assumed = Estimación, no medida: todo el calor de una pieza e
 gpui.mgmt.thermal.film = Ver cómo se calienta
 gpui.mgmt.thermal.film.working = Calculando…
 gpui.mgmt.thermal.film.play = Reproducir
+gpui.mgmt.thermal.film.speed = Velocidad
 gpui.mgmt.thermal.film.pause = Pausa
 gpui.mgmt.thermal.film.time = Tiempo simulado
 gpui.mgmt.thermal.film.hottest = Punto más caliente: {c} °C

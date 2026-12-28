@@ -20,24 +20,36 @@ fn painted(m: &Value, l: usize, k: usize) -> f64 {
         .map(|r| { let n: Vec<f64> = r.as_array().unwrap().iter().map(|v| v.as_f64().unwrap() / 1000.0).collect(); area2(&n.chunks_exact(2).map(|p| [p[0], p[1]]).collect::<Vec<Pt>>()) / 2.0 }).sum()
 }
 
-#[test] fn map_steps_are_round_numbers() {
-    assert_eq!(steps(Kind::Voltage, 0.123), [0.0, 0.02, 0.04, 0.06, 0.08, 0.1, 0.12]);
-    assert_eq!(steps(Kind::Voltage, 8.0), [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
-    assert_eq!(steps(Kind::Current, 57.0), [0.0, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0]);
-    for k in Kind::ALL { assert_eq!(steps(k, 0.0), [0.0]) }
-    assert_eq!([0.0, 0.019, 0.02, 9.0].map(|v| step_of(&steps(Kind::Voltage, 0.123), v)), [0, 0, 1, 6]);
+#[test] fn map_the_legend_has_round_numbers_and_the_peak() {
+    let ticks = |k, peak| scale(k, peak).1.into_iter().map(|t| t.0).collect::<Vec<_>>();
+    assert_eq!(ticks(Kind::Voltage, 0.13), [0.0, 0.02, 0.04, 0.06, 0.08, 0.1, 0.12]);
+    assert_eq!(ticks(Kind::Voltage, 0.115), [0.0, 0.02, 0.04, 0.06, 0.08, 0.1, 0.115]);
+    assert_eq!(ticks(Kind::Voltage, 8.0), [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+    assert_eq!(ticks(Kind::Current, 51.0), [1.0, 2.0, 5.0, 10.0, 20.0, 50.0]);
+    assert_eq!(ticks(Kind::Current, 99.0), [1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 99.0]);
+    for k in Kind::ALL {
+        assert_eq!(scale(k, 0.0), (vec![0.0], vec![]));
+        let (at, ticks) = scale(k, 57.0);
+        assert!(at.len() == FINE && at[0] == 0.0 && at.windows(2).all(|w| w[0] < w[1]) && at[FINE - 1] < 57.0);
+        // a number stands beside the colour its value has
+        for (v, p) in ticks { assert!((step_of(&at, v) as f64 - p * FINE as f64).abs() <= 1.0, "{v} at {p}") }
+    }
+}
+#[test] fn map_magma_goes_from_dark_to_pale() {
+    assert_eq!(magma(3, 0.0, 1.0), ["#000004", "#b63679", "#fcfdbf"]);
+    let light = |c: &String| { let n = u32::from_str_radix(&c[1..], 16).unwrap(); 0.2126 * (n >> 16) as f64 + 0.7152 * (n >> 8 & 255) as f64 + 0.0722 * (n & 255) as f64 };
+    for t in ["dark", "light"] { let c: Vec<String> = serde_json::from_value(colours(FINE)[t].clone()).unwrap(); assert!(c.len() == FINE && c.windows(2).all(|w| light(&w[0]) < light(&w[1])), "{t}") }
 }
 #[test] fn map_a_track_is_cut_where_its_volts_pass_a_step() {
     let (drops, f) = field(&board(50.0, &track(0.0, 0.0, 50.0, 0.0, 0.5)), 1.0);
     let m = draw(&f, Kind::Voltage);
-    // 49.26 mV in steps of 10: four steps of 10.15 mm, each run on by a tenth of the width, and the rest
-    assert_eq!(m["steps"], json!([0.0, 0.01, 0.02, 0.03, 0.04]));
+    // even steps along it, each run on by a tenth of the width under the next
     assert!((m["peak"].as_f64().unwrap() - drops[0]).abs() < 1e-6);
-    let one = 50.0 * 0.01 / drops[0];
-    for k in 1..4 { let a = painted(&m, 0, k); assert!((a - (one + 0.05) * 0.5).abs() < 0.002, "step {k}: {a}") }
+    let one = 50.0 / FINE as f64;
+    for k in [1, 20, FINE - 2] { let a = painted(&m, 0, k); assert!((a - (one + 0.05) * 0.5).abs() < 0.002, "step {k}: {a}") }
     let (src, load) = (&m["marks"][0], &m["marks"][1]);
     assert_eq!((src["pad"].as_str(), src["source"].as_bool(), load["pad"].as_str(), load["at"].clone()), (Some("A.1"), Some(true), Some("B.1"), json!([50000, 0])));
-    for t in ["dark", "light"] { assert_eq!(m["colors"][t].as_array().unwrap().len(), 5) }
+    for t in ["dark", "light"] { assert_eq!(m["colors"][t].as_array().unwrap().len(), FINE) }
 }
 #[test] fn map_current_is_amps_over_the_coppers_section() {
     // 1 A in 0.5 mm, then in 0.25 mm of 35 um
@@ -45,8 +57,9 @@ fn painted(m: &Value, l: usize, k: usize) -> f64 {
     let m = draw(&f, Kind::Current);
     let want = 1.0 / (0.25 * 0.035);
     assert!((m["peak"].as_f64().unwrap() / want - 1.0).abs() < 1e-4, "{}", m["peak"]);
-    assert_eq!(m["steps"].as_array().unwrap().last().unwrap(), 100.0);
-    assert_eq!(m["layers"][0]["steps"].as_array().unwrap().iter().map(|s| s[0].as_u64().unwrap()).collect::<Vec<_>>(), [5, 6], "57 and 114 A/mm²");
+    assert_eq!(m["ticks"].as_array().unwrap().last().unwrap()[0], 100.0);
+    let at = scale(Kind::Current, want).0;
+    assert_eq!(m["layers"][0]["steps"].as_array().unwrap().iter().map(|s| s[0].as_u64().unwrap()).collect::<Vec<_>>(), [step_of(&at, want / 2.0) as u64, FINE as u64 - 1], "57 and 114 A/mm²");
     assert_eq!(m["marks"][2], json!({"at": [15000, 0], "peak": m["peak"], "layer": 12}));
 }
 #[test] fn map_a_plane_is_painted_whole_and_each_step_over_the_one_below() {
@@ -61,14 +74,14 @@ fn painted(m: &Value, l: usize, k: usize) -> f64 {
     let steps = v["steps"].as_array().unwrap().len();
     let areas: Vec<f64> = (0..steps).map(|k| painted(&v, 0, k)).collect();
     assert!(areas[0] > 78.0 - holed && areas[0] < 84.0 - holed, "{areas:?}");
-    assert!(areas.windows(2).all(|w| w[1] < w[0]), "each step is within the one below: {areas:?}");
+    assert!(areas[..FINE - 1].windows(2).all(|w| w[1] < w[0]), "each step is within the one below (the last is also the feed's own copper): {areas:?}");
     // the current: 2 A over 4 mm of 35 um away from the hole and the ends, more than twice that beside the hole
     let (p, far) = (&f.sheets[0], 2.0 / (4.0 * 0.035));
     let most = |x0: f64, x1: f64| p.sheet.tris.iter().zip(densities(p)).filter(|(t, _)| t.iter().all(|i| { let x = p.sheet.pts[*i as usize][0]; x0 < x && x < x1 })).map(|(_, d)| d.1).fold(0.0, f64::max);
     assert!((most(3.5, 6.0) / far - 1.0).abs() < 0.15, "{} against {far}", most(3.5, 6.0));
     assert!(most(9.0, 11.0) > 2.0 * far && most(9.0, 11.0) < 5.0 * far, "{} against {far}", most(9.0, 11.0));
     let c = draw(&f, Kind::Current);
-    let first = painted(&c, 0, c["steps"].as_array().unwrap().iter().position(|s| s.as_f64() == Some(20.0)).unwrap());
+    let first = painted(&c, 0, c["steps"].as_array().unwrap().iter().position(|s| s.as_f64() >= Some(20.0)).unwrap());
     assert!(first > 1.0 && first < 40.0, "a part of it is over 20 A/mm²: {first}");
     assert!(drops[0] > 2.0 * ohms(20e6, 4e6 * 35e3, 20.0));
 }
@@ -81,5 +94,5 @@ fn painted(m: &Value, l: usize, k: usize) -> f64 {
     let b = extract::pcb(&std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../test/files/fixtures/plot/ecc83-pp.kicad_pcb")).unwrap()).unwrap();
     let q = Ask { net: "GND".into(), source: "P1.1".into(), loads: vec![("P3.2".into(), 0.3)], copper_c: 20.0, plating_um: 20.0 };
     let f = mapped(&b, &q).unwrap().1.unwrap();
-    for k in Kind::ALL { let m = draw(&f, k); let n = m.to_string().len(); assert!(n > 2_000 && n < 1_000_000, "{n}"); assert!(m["layers"].as_array().unwrap().iter().all(|l| (5..=12).contains(&l["layer"].as_u64().unwrap()))) }
+    for k in Kind::ALL { let m = draw(&f, k); let n = m.to_string().len(); assert!(n > 2_000 && n < 1_500_000, "{n}"); assert!(m["layers"].as_array().unwrap().iter().all(|l| (5..=12).contains(&l["layer"].as_u64().unwrap()))) }
 }
