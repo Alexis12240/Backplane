@@ -60,6 +60,8 @@ pub struct PlotView {
     /// moved to where the camera is now, instead of walking the chunks once more.
     pub flat: Option<(Vec<(usize, u32)>, std::rc::Rc<Vec<(std::sync::Arc<Vec<Path<Pixels>>>, Hsla)>>)>,
     /// What the probe lights, tessellated for that exact camera and those lit pieces (a hash of `lit`), and the chunk membership of the order it was lit under.
+    /// the net map's paths over this plot (screens/netmap.rs)
+    pub map_tess: Option<super::netmap::Tess>,
     pub lit_tess: Option<(TessKey, u64, u64, std::rc::Rc<Vec<(Path<Pixels>, Hsla)>>)>,
     /// The search field while the Mech part picker is open.
     pub part_search: Option<Entity<super::composer::Composer>>,
@@ -90,6 +92,8 @@ pub struct PlotView {
 #[derive(Clone, PartialEq, Debug)]
 pub struct TessKey { chunks: Vec<usize>, scale: u32, size: [u32; 2], at: [f32; 4], pad: f32 }
 impl TessKey {
+    /// The paths made for this key are of the whole plot, nothing culled: they serve wherever the camera goes.
+    pub fn whole(&mut self) { self.pad = f32::INFINITY; }
     pub fn of(chunks: &[std::sync::Arc<Chunk>], v: &View, b: Bounds<Pixels>, pad: f32) -> TessKey {
         TessKey { chunks: chunks.iter().map(|c| std::sync::Arc::as_ptr(c) as usize).collect(), scale: v.scale.to_bits(),
             size: [f32::from(b.size.width).to_bits(), f32::from(b.size.height).to_bits()], at: [v.cx, v.cy, f32::from(b.origin.x), f32::from(b.origin.y)], pad }
@@ -1273,6 +1277,7 @@ pub fn canvas_el(cx: &mut Context<Backplane>, slot: usize, focus: Option<FocusHa
         let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
         this.update(cx, |app, _| { app.screens.pv(slot).bounds = Some(b); });
         let Some(v) = view else { return };
+        let map = this.update(cx, |app, _| { let m = super::netmap::shown(&app.screens.mgmt, &fkey); if m.is_none() { app.screens.pv(slot).map_tess = None; } m });
         let measure = this.update(cx, |app, _| { let pv = app.screens.pv(slot); if crate::art::rects_on() { pv.presented += 1; } pv.measure });
         let t0 = measure.then(std::time::Instant::now); let mut sp = [0f32; 3];
         let (lit, probe) = this.update(cx, |app, _| { let pv = app.screens.pv(slot); if pv.markup.open {(None,vec![])}else{(pv.picked.clone(), pv.lit.clone())} });
@@ -1315,7 +1320,12 @@ pub fn canvas_el(cx: &mut Context<Backplane>, slot: usize, focus: Option<FocusHa
             let t2 = measure.then(std::time::Instant::now);
             for (paths, color) in flat.iter() { for path in paths.iter() { window.paint_path_at(path, moved, *color); } }
             if let Some(t2) = t2 { sp[2] += t2.elapsed().as_secs_f32() * 1000.0; }
-            if !probe.is_empty() {
+            // a net's map takes the place of the probe's light: the same net, with its numbers as colours
+            if let Some(m) = &map {
+                let kept = this.update(cx, |app, _| app.screens.pv(slot).map_tess.take());
+                let t = super::netmap::paint(window, cx, m, kept, &masks, &v, b, dim, light, net_color);
+                this.update(cx, |app, _| app.screens.pv(slot).map_tess = Some(t));
+            } else if !probe.is_empty() {
                 // the probed net or part itself, over the rest dimmed (tessellated once a camera, as the plot is)
                 let stamp = { use std::hash::{Hash, Hasher}; let mut hs = std::collections::hash_map::DefaultHasher::new(); probe.hash(&mut hs); hs.finish() };
                 // (the lit pieces are of the chunks the order shows: a layer hidden since they were made lights them no more)

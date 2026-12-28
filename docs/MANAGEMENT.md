@@ -118,12 +118,12 @@ the rest). A row: `{id, source, severity, rule, title, names, doc}`.
 Volts and watts lost in the board's copper, a row a net (`kicad/powerpanel.rs`; the sums are `kicad_copper`'s, `docs/kicad-copper.md`).
 
 `{badge, board, ask, more, rows: [{net, source, amps, status, tone, reason, drop_mv, worst, loads: [{pad, amps, drop_mv}], more_loads,
-loss_w, most_loaded: {what, amps, limit_amps, loss_w}, load, over, warnings, copper_c, plating_um}], heat}`
+loss_w, most_loaded: {what, amps, limit_amps, loss_w}, load, over, warnings, copper_c, plating_um}], heat, thermal}`
 
 - A row is the last question an agent asked `kicad_copper` about that net on the project's board (`keep: false` asks without a row). The hub
   keeps the question, never the answer (`<home>/mgmt/power/<digest>.json`, at most 40 nets, the oldest dropped), and works every row out
   again within a few seconds of a save, while a client has shown the project in the last half hour. A file still being written changes nothing.
-- `status`: `computed`; `not_computed` (a plane or a drawn shape carries part of the current: `reason`, and no number); `error` (the pads are
+- `status`: `computed`; `not_computed` (a drawn shape is on the net, or a plane's mesh did not settle: `reason`, and no number); `error` (the pads are
   no longer joined, or are gone: `reason`). `drop_mv` is the worst load's (`worst`), `load` the most loaded track's or via's current over its
   limit, `over` how many are over theirs.
 - Order: errors, then the most loaded net first, what was not worked out last. The badge counts errors (`bad`) and nets and parts over a limit (`warn`).
@@ -132,8 +132,14 @@ loss_w, most_loaded: {what, amps, limit_amps, loss_w}, load, over, warnings, cop
   (`docs/kicad-heat.md`) about that part, kept like a net's. `status`: `estimated`; `missing_data` (`missing` names what was not given, of
   `ambient`, `power`, `resistance`; no temperature; `ask` is the request to find it); `error` (the part is gone from the board). Order: errors,
   parts over their limit, the hottest first, what lacks a number last. A client always shows the temperature as an estimate.
+- `thermal`: the whole board's estimated temperature (`docs/kicad-thermal.md`), worked out from the watts of the parts in `heat` and the loss of the
+  nets in `rows`; null while neither was asked about. A client always shows it as an estimate, with its range.
 - `mgmt.power.show {project, net | ref}` selects the net or part in the open KiCad and lights it in the viewers (`editor.kicad.select`'s answer);
   `mgmt.power.forget {project, net | ref}` drops the row. `ask` is what "Ask the agent" sends as the person's message.
+- `mgmt.power.map {project, net, kind}` (`voltage` or `current`) is the net's copper coloured, `docs/kicad-copper.md` "The map". Pressing Voltage or
+  Current on an open row lays it over the board and pressing again takes it off; the camera stays. It goes with its row, the panel and the project, and is
+  asked for again when the rows change. KiCad's own window does not show it, and the panel says so.
+  `mgmt.power.map {project, kind: "temperature"}`, without a net, is the board's temperature in the same shape (`docs/kicad-thermal.md`, "The map").
 - Drawn by the desktop and the web client. The phone apps have the data and the calls and no view of it yet.
 
 ## Adding a panel

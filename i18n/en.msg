@@ -5657,6 +5657,20 @@ gpui.mgmt.heat.limit.maybe = Over its limit of {limit} °C at the hot end of the
 gpui.mgmt.heat.limit.yes = Over its limit of {limit} °C
 gpui.mgmt.heat.limit.unknown = No limit given, so it is not judged
 gpui.mgmt.heat.assumed = Estimate, not a measurement: the inside of the part once its temperature has settled. Heat from the parts nearby is not counted.
+gpui.mgmt.power.map = Map
+gpui.mgmt.power.map.voltage = Voltage
+gpui.mgmt.power.map.current = Current
+gpui.mgmt.power.map.lost = Volts lost
+gpui.mgmt.power.map.density = Current density
+gpui.mgmt.power.map.kicad = The map is on Backplane's own board view: KiCad's window does not show it.
+gpui.mgmt.power.map.temperature = Estimated temperature
+gpui.mgmt.thermal.title = Estimated temperature of the board
+gpui.mgmt.thermal.hottest = Hottest point
+gpui.mgmt.thermal.range = Between {lo} and {hi} °C, by how well still air cools it
+gpui.mgmt.thermal.air = Air at {c} °C
+gpui.mgmt.thermal.heat = Heat in: {parts} from parts, {copper} from copper. Out by both faces: {out}
+gpui.mgmt.thermal.left = Not counted, no power known: {what}
+gpui.mgmt.thermal.assumed = Estimate, not a measurement: a part's heat all enters by its pads, both faces are in still air, and there is no heatsink, fan or enclosure.
 gpui.keys.mgmt.power = Power panel beside the design: open or close
 
 # streamer mode (native/gpui/src/streamer.rs)

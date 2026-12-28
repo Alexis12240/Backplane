@@ -5530,6 +5530,20 @@ gpui.mgmt.heat.limit.maybe	Over its limit of {limit} °C at the hot end of the r
 gpui.mgmt.heat.limit.yes	Over its limit of {limit} °C	上限 {limit} °C を超過	Supera su límite de {limit} °C
 gpui.mgmt.heat.limit.unknown	No limit given, so it is not judged	上限の指定がないため判定していません	Sin límite indicado, así que no se juzga
 gpui.mgmt.heat.assumed	Estimate, not a measurement: the inside of the part once its temperature has settled. Heat from the parts nearby is not counted.	推定値であり、測定値ではありません: 温度が安定した後の部品内部の値です。近くの部品の熱は含みません。	Estimación, no medida: el interior de la pieza ya estabilizado. No cuenta el calor de las piezas vecinas.
+gpui.mgmt.power.map	Map	マップ	Mapa
+gpui.mgmt.power.map.voltage	Voltage	電圧	Voltaje
+gpui.mgmt.power.map.current	Current	電流	Corriente
+gpui.mgmt.power.map.lost	Volts lost	失われた電圧	Voltaje perdido
+gpui.mgmt.power.map.density	Current density	電流密度	Densidad de corriente
+gpui.mgmt.power.map.kicad	The map is on Backplane's own board view: KiCad's window does not show it.	マップは Backplane 自身の基板ビューに表示されます。KiCad のウィンドウには出ません。	El mapa se ve en la placa de Backplane: la ventana de KiCad no lo muestra.
+gpui.mgmt.power.map.temperature	Estimated temperature	推定温度	Temperatura estimada
+gpui.mgmt.thermal.title	Estimated temperature of the board	基板の推定温度	Temperatura estimada de la tarjeta
+gpui.mgmt.thermal.hottest	Hottest point	最も熱い点	Punto más caliente
+gpui.mgmt.thermal.range	Between {lo} and {hi} °C, by how well still air cools it	{lo}～{hi} °C（静止空気の冷え方による）	Entre {lo} y {hi} °C, según cuánto enfríe el aire quieto
+gpui.mgmt.thermal.air	Air at {c} °C	空気 {c} °C	Aire a {c} °C
+gpui.mgmt.thermal.heat	Heat in: {parts} from parts, {copper} from copper. Out by both faces: {out}	入る熱: 部品から {parts}、銅箔から {copper}。両面から出る熱: {out}	Calor que entra: {parts} de las piezas, {copper} del cobre. Sale por las dos caras: {out}
+gpui.mgmt.thermal.left	Not counted, no power known: {what}	電力が不明のため含まず: {what}	Sin contar, potencia desconocida: {what}
+gpui.mgmt.thermal.assumed	Estimate, not a measurement: a part's heat all enters by its pads, both faces are in still air, and there is no heatsink, fan or enclosure.	推定値であり、測定値ではありません: 部品の熱はすべてパッドから入り、両面は静止空気中で、ヒートシンク、ファン、筐体はないものとします。	Estimación, no medida: todo el calor de una pieza entra por sus pads, las dos caras están en aire quieto y no hay disipador, ventilador ni gabinete.
 gpui.keys.mgmt.power	Power panel beside the design: open or close	設計横の電源パネル: 開くまたは閉じる	Panel de potencia junto al diseño: abrir o cerrar
 gpui.streamer.account	account {n}	アカウント {n}	cuenta {n}
 gpui.streamer.project	Project {n}	プロジェクト {n}	Proyecto {n}
@@ -10817,6 +10831,18 @@ export10.why.runtime	KiCad 10 export needs a healthy Backplane KiCad runtime wit
 
     /// gpui.mgmt.heat.limit.yes = Over its limit of {limit} °C
     static func gpui_mgmt_heat_limit_yes(limit: String) -> String { f("gpui.mgmt.heat.limit.yes", ["limit": limit]) }
+
+    /// gpui.mgmt.thermal.range = Between {lo} and {hi} °C, by how well still air cools it
+    static func gpui_mgmt_thermal_range(lo: String, hi: String) -> String { f("gpui.mgmt.thermal.range", ["lo": lo, "hi": hi]) }
+
+    /// gpui.mgmt.thermal.air = Air at {c} °C
+    static func gpui_mgmt_thermal_air(c: String) -> String { f("gpui.mgmt.thermal.air", ["c": c]) }
+
+    /// gpui.mgmt.thermal.heat = Heat in: {parts} from parts, {copper} from copper. Out by both faces: {out}
+    static func gpui_mgmt_thermal_heat(parts: String, copper: String, out: String) -> String { f("gpui.mgmt.thermal.heat", ["parts": parts, "copper": copper, "out": out]) }
+
+    /// gpui.mgmt.thermal.left = Not counted, no power known: {what}
+    static func gpui_mgmt_thermal_left(what: String) -> String { f("gpui.mgmt.thermal.left", ["what": what]) }
 
     /// gpui.streamer.account = account {n}
     static func gpui_streamer_account(n: String) -> String { f("gpui.streamer.account", ["n": n]) }

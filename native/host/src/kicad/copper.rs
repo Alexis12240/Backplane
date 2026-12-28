@@ -9,6 +9,7 @@ use super::formal::extract::{self, PadRef, Pcb};
 use super::formal::geom::Pt;
 use super::formal::polygon::{boundary, inside_eo};
 use super::formal::power::AMP_TABLE;
+use super::thermal::Spot;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -48,6 +49,35 @@ pub enum Outcome { Solved(Solved), NotComputed(String) }
 
 #[derive(Clone, Debug)]
 pub struct Answer { pub outcome: Outcome, pub warnings: Vec<String>, pub copper: Vec<(String, f64)> }
+
+/// A net's copper as it was solved, for `copper_map`: millimetres, volts below the source, amps per square millimetre.
+#[derive(Default)]
+pub struct Field { pieces: Vec<Piece>, sheets: Vec<Pour>, flats: Vec<Flat>, pads: Vec<PadAt>, /** each via of the board: its middle and diameter */ vias: Vec<([f64; 2], f64)>, layers: Vec<String> }
+struct Piece { at: Where, volts: (f64, f64), density: f64, watts: f64 }
+/// A layer's planes: the mesh with the volts at its corners, and which of its contacts the source reaches.
+struct Pour { sheet: Sheet, volts: Vec<f64>, live: Vec<bool>, thick: f64 }
+struct Flat { id: usize, layer: usize, ring: Vec<[f64; 2]>, volts: f64 }
+impl Field {
+    /// Where the net's loss heats the copper, for `thermal`: its watts at points about `step` mm apart, by layer.
+    pub fn spots(&self, step: f64) -> Vec<Spot> {
+        let mut sum: BTreeMap<(usize, i64, i64), [f64; 3]> = BTreeMap::new(); // watts, and watts by x and y
+        let mut put = |layer: usize, p: [f64; 2], w: f64| { let e = sum.entry((layer, (p[0] / step).floor() as i64, (p[1] / step).floor() as i64)).or_default(); e[0] += w; e[1] += w * p[0]; e[2] += w * p[1] };
+        for p in &self.pieces { match p.at {
+            Where::Track { layer, a, b, .. } => {
+                let (a, b) = (mm(a), mm(b));
+                let n = ((a[0] - b[0]).hypot(a[1] - b[1]) / step).ceil().max(1.0);
+                for i in 0..n as usize { let s = (i as f64 + 0.5) / n; put(layer, [a[0] + s * (b[0] - a[0]), a[1] + s * (b[1] - a[1])], p.watts / n) }
+            }
+            Where::Barrel { via, upper } => for l in [upper, upper + 1] { put(l, self.vias[via].0, p.watts / 2.0) },
+        } }
+        for p in &self.sheets { for (t, w) in p.sheet.tris.iter().zip(p.sheet.losses(&p.volts)) {
+            let q = t.map(|i| p.sheet.pts[i as usize]);
+            put(p.sheet.layer, [(q[0][0] + q[1][0] + q[2][0]) / 3.0, (q[0][1] + q[1][1] + q[2][1]) / 3.0], w);
+        } }
+        sum.into_iter().filter(|e| e.1[0] > 0.0).map(|((layer, ..), [w, x, y])| Spot { layer, at: [x / w, y / w], watts: w }).collect()
+    }
+}
+struct PadAt { name: String, centre: [f64; 2], layers: (usize, usize), ring: Vec<[f64; 2]>, volts: f64, source: bool, amps: Option<f64> }
 
 // ---- resistances and limits
 
@@ -108,7 +138,11 @@ impl Sets {
 // ---- the net's copper as resistors
 
 /// A piece of copper between two nodes; `item` is the (kind, id) of `Pcb.what`.
-struct Res { a: usize, b: usize, r: f64, limit: f64, item: (usize, usize) }
+struct Res { a: usize, b: usize, r: f64, limit: f64, item: (usize, usize), area: f64, at: Where }
+/// Where a piece of copper lies: a stretch of track from `a` to `b` and half its width, or the barrel of a via (its place in `Board.vias`)
+/// from copper layer `upper` to the next.
+#[derive(Clone, Copy)]
+enum Where { Track { layer: usize, a: P, b: P, half: f64 }, Barrel { via: usize, upper: usize } }
 struct Net { sets: Sets, res: Vec<Res>, pads: Vec<(usize, usize)>, fills: Vec<(usize, Vec<usize>)>, contacts: Vec<Contact> }
 
 /// The fills of one layer that are meshed: their outlines, and those outlines' sides without the seams to their holes.
@@ -178,7 +212,7 @@ fn build(b: &Pcb, net: usize, ask: &Ask, meshed: &BTreeSet<usize>, warnings: &mu
         if b.drills[i] <= 0 { return Err(format!("{} has no drill in the file", b.what[&(1, v.id)])) }
         let nodes: Vec<usize> = (v.l0..=v.l1).map(|_| n.sets.node()).collect();
         let area = barrel(b.drills[i] as f64, plating);
-        for (k, w) in nodes.windows(2).enumerate() { n.res.push(Res { a: w[0], b: w[1], r: ohms(gaps[v.l0 + k], area, ask.copper_c), limit: limit(area, false), item: (1, v.id) }) }
+        for (k, w) in nodes.windows(2).enumerate() { n.res.push(Res { a: w[0], b: w[1], r: ohms(gaps[v.l0 + k], area, ask.copper_c), limit: limit(area, false), item: (1, v.id), area, at: Where::Barrel { via: i, upper: v.l0 + k } }) }
         vias.push((v, nodes));
     }
     let tracks: Vec<_> = b.raw_tracks.iter().filter(|t| t.net == net).collect();
@@ -216,10 +250,10 @@ fn build(b: &Pcb, net: usize, ask: &Ask, meshed: &BTreeSet<usize>, warnings: &mu
     }
     // what feeds a plane: a pad's copper; a via's barrel, or its ring where the plane does not reach the barrel; and below, tracks
     for (&l, area) in &poured {
-        for (pn, pad) in &pads { if on(pad, l) { n.contacts.push(Contact { layer: l, node: *pn, ring: pad_ring(pad) }) } }
+        for (pn, pad) in &pads { if on(pad, l) { n.contacts.push(Contact { layer: l, node: *pn, ring: pad_ring(pad), pad: true }) } }
         for (i, (v, vn)) in bd.vias.iter().enumerate().filter(|v| v.1.net == net).map(|v| v.0).zip(&vias) { if v.l0 <= l && l <= v.l1 {
             let d = if area.has(fp(v.c)) { b.drills[i] as f64 + 2.0 * plating } else { v.dia as f64 } / 1e6;
-            n.contacts.push(Contact { layer: l, node: vn[l - v.l0], ring: plane::oval(mm(fp(v.c)), d, d, 0.0) })
+            n.contacts.push(Contact { layer: l, node: vn[l - v.l0], ring: plane::oval(mm(fp(v.c)), d, d, 0.0), pad: false })
         } }
     }
     let mut under: Vec<(usize, Contact)> = vec![]; // joints of a track inside a plane, needed only where nothing else ties them to it
@@ -242,10 +276,11 @@ fn build(b: &Pcb, net: usize, ask: &Ask, meshed: &BTreeSet<usize>, warnings: &mu
         cuts.sort_by(|p, q| p.0.total_cmp(&q.0));
         let len = b.arc_len.get(&t.id).copied().unwrap_or(dist(a, z));
         let area = t.w as f64 * thick[t.layer];
+        let point = |at: f64| (a.0 + at * (z.0 - a.0), a.1 + at * (z.1 - a.1));
         let piece = |n: &mut Net, (p, i): (f64, usize), (q, j): (f64, usize)| {
             let l = (q - p) * len;
             if l < 1.0 { n.sets.join(i, j); return }
-            n.res.push(Res { a: i, b: j, r: ohms(l, area, ask.copper_c), limit: limit(area, t.layer != 0 && t.layer != last), item: (0, t.id) });
+            n.res.push(Res { a: i, b: j, r: ohms(l, area, ask.copper_c), limit: limit(area, t.layer != 0 && t.layer != last), item: (0, t.id), area, at: Where::Track { layer: t.layer, a: point(p), b: point(q), half } });
         };
         let pour = poured.get(&t.layer).filter(|p| p.near(a, z, half) || p.has(a));
         let span = dist(a, z);
@@ -254,15 +289,14 @@ fn build(b: &Pcb, net: usize, ask: &Ask, meshed: &BTreeSet<usize>, warnings: &mu
             along.push(cuts.into_iter().map(|c| c.1).collect());
             continue
         };
-        let point = |at: f64| (a.0 + at * (z.0 - a.0), a.1 + at * (z.1 - a.1));
-        let disc = |at: f64, node: usize| Contact { layer: t.layer, node, ring: plane::oval(mm(point(at)), half / 5e5, half / 5e5, 0.0) };
+        let disc = |at: f64, node: usize| Contact { layer: t.layer, node, ring: plane::oval(mm(point(at)), half / 5e5, half / 5e5, 0.0), pad: false };
         // where the track leaves the plane: its copper from there on (a width at most), and a little of what is inside
         let leave = |n: &mut Net, at: f64, to: f64| {
             let node = n.sets.node();
             let (dir, (ux, uy)) = ((to - at).signum(), ((z.0 - a.0) / span, (z.1 - a.1) / span));
             let (p, q) = (point(at - dir * half / 5.0 / span), point(at + dir * (to - at).abs().min(2.0 * half / span)));
             let side = |p: P, s: f64| mm((p.0 - uy * half * s, p.1 + ux * half * s));
-            n.contacts.push(Contact { layer: t.layer, node, ring: vec![side(p, 1.0), side(q, 1.0), side(q, -1.0), side(p, -1.0)] });
+            n.contacts.push(Contact { layer: t.layer, node, ring: vec![side(p, 1.0), side(q, 1.0), side(q, -1.0), side(p, -1.0)], pad: false });
             node
         };
         let cover = pour.cover(a, z);
@@ -355,7 +389,11 @@ fn solve(n: usize, res: &[(usize, usize, f64)], src: usize, draw: &HashMap<usize
     v
 }
 
-pub fn drop(b: &Pcb, ask: &Ask) -> Result<Answer, String> {
+pub fn drop(b: &Pcb, ask: &Ask) -> Result<Answer, String> { work(b, ask, false).map(|r| r.0) }
+/// The same answer, and the copper it was found in for `copper_map` to draw (none when there is no number).
+pub fn mapped(b: &Pcb, ask: &Ask) -> Result<(Answer, Option<Field>), String> { work(b, ask, true) }
+
+fn work(b: &Pcb, ask: &Ask, draw_it: bool) -> Result<(Answer, Option<Field>), String> {
     if !(-60.0..=200.0).contains(&ask.copper_c) { return Err(format!("copper_c is the copper's temperature, -60 to 200 °C, not {}", ask.copper_c)) }
     if !(5.0..=100.0).contains(&ask.plating_um) { return Err(format!("plating_um is the copper on a via's wall, 5 to 100 um, not {}", ask.plating_um)) }
     if ask.loads.is_empty() { return Err("no loads: give at least one pad and its amps".into()) }
@@ -376,10 +414,10 @@ pub fn drop(b: &Pcb, ask: &Ask) -> Result<Answer, String> {
     let ends = |n: &mut Net| -> Result<(usize, Vec<usize>), String> { Ok((pin(n, &ask.source)?, ask.loads.iter().map(|l| pin(n, &l.0)).collect::<Result<_, _>>()?)) };
     let (src, loads) = ends(&mut n)?;
     if let Some(i) = ask.loads.iter().position(|l| l.0 == ask.source) { return Err(format!("{} is both the source and a load", ask.loads[i].0)) }
-    let done = |outcome, warnings| Ok(Answer { outcome, warnings, copper });
+    let done = |outcome, warnings, field| Ok((Answer { outcome, warnings, copper }, field));
     for p in b.pads.iter().filter(|p| p.shape == "custom" && b.model.board.pads[p.pad].net == net) { warnings.push(format!("pad {} has a custom shape: only its anchor is read", p.name)) }
     for (_, ls) in b.unfilled.iter().filter(|u| u.0 == net) { warnings.push(format!("a zone of {} on {ls} has no fill in the file: fill zones and save, or it is left out", ask.net)) }
-    if let Some((_, kind)) = b.shapes.iter().find(|s| s.0 == net) { return done(Outcome::NotComputed(format!("{} has copper drawn as a graphic shape ({kind}), which is not modelled", ask.net)), warnings) }
+    if let Some((_, kind)) = b.shapes.iter().find(|s| s.0 == net) { return done(Outcome::NotComputed(format!("{} has copper drawn as a graphic shape ({kind}), which is not modelled", ask.net)), warnings, None) }
 
     // what tracks and vias alone join to the source, and what the fills could join besides
     let count = n.sets.0.len();
@@ -421,6 +459,7 @@ pub fn drop(b: &Pcb, ask: &Ask) -> Result<Answer, String> {
         by_plane = span.values().any(|(lo, hi)| hi - lo > most * 1e-9);
     }
     let mut src = src;
+    let mut field = Field::default();
     if by_plane {
         // the same net again, with every plane that the source's copper reaches as a mesh
         let fed: BTreeSet<usize> = taps.iter().map(|(k, _)| plane.root(count + k)).collect();
@@ -437,18 +476,30 @@ pub fn drop(b: &Pcb, ask: &Ask) -> Result<Answer, String> {
         for r in &n.res { whole.join(at[r.a], at[r.b]) }
         for s in &sheets { for part in s.parts() { for w in part.windows(2) { whole.join(at[w[0]], at[w[1]]) } } }
         let home = whole.root(at[src]);
-        if let Some(i) = loads.iter().position(|l| whole.root(at[*l]) != home) { return done(Outcome::NotComputed(format!("the plane does not reach {} in the mesh: its joint is too fine to model", ask.loads[i].0)), warnings) }
+        if let Some(i) = loads.iter().position(|l| whole.root(at[*l]) != home) { return done(Outcome::NotComputed(format!("the plane does not reach {} in the mesh: its joint is too fine to model", ask.loads[i].0)), warnings, None) }
         n.res.retain(|r| whole.root(at[r.a]) == home);
         let res: Vec<_> = n.res.iter().filter(|r| at[r.a] != at[r.b]).map(|r| (at[r.a], at[r.b], 1.0 / r.r)).collect();
         let to: Vec<usize> = loads.iter().map(|l| at[*l]).collect();
-        let found = match (Whole { n: at.len(), at: &at, res: &res, src: at[src], draw: &draw }).settle(&mut sheets, &to) { Ok(f) => f, Err(why) => return done(Outcome::NotComputed(why), warnings) };
+        let found = match (Whole { n: at.len(), at: &at, res: &res, src: at[src], draw: &draw }).settle(&mut sheets, &to) { Ok(f) => f, Err(why) => return done(Outcome::NotComputed(why), warnings, None) };
         out.watts = found.loss.iter().sum();
         out.planes = sheets.iter().zip(&found.loss).map(|(s, w)| (format!("zone fill [{}] on {}", ask.net, b.layers[s.layer]), *w)).filter(|p| p.1 > out.watts * 1e-9).collect();
         out.moved = Some(found.moved);
         out.drops = to.iter().map(|l| found.v[*l]).collect();
         poured = found.all[res.len()..].to_vec();
+        if draw_it {
+            field.sheets = sheets.into_iter().zip(found.vs).map(|(s, v)| {
+                let live: Vec<bool> = s.contacts.iter().map(|c| whole.root(at[c.0]) == home).collect();
+                Pour { thick: thick[s.layer] / 1e6, live, sheet: s, volts: v }
+            }).collect();
+        }
         v = found.v;
-    } else { out.drops = loads.iter().map(|l| v[at[*l]]).collect() }
+    } else {
+        out.drops = loads.iter().map(|l| v[at[*l]]).collect();
+        // a fill that the source's copper touches at one voltage is all at it
+        if draw_it { for (k, t) in &taps { if let Some(f) = b.model.board.fills.iter().find(|f| f.id == n.fills[*k].0) {
+            if !field.flats.iter().any(|g| g.id == f.id) { field.flats.push(Flat { id: f.id, layer: f.layer, ring: f.poly.iter().map(|p| mm(fp(*p))).collect(), volts: v[at[*t]] }) }
+        } } }
+    }
     let mut net_in: BTreeMap<usize, f64> = draw.iter().map(|(k, a)| (*k, -a)).collect();
     let total: f64 = ask.loads.iter().map(|l| l.1).sum();
     *net_in.entry(at[src]).or_default() += total;
@@ -460,12 +511,23 @@ pub fn drop(b: &Pcb, ask: &Ask) -> Result<Answer, String> {
         out.watts += i * i * r.r;
         let e = items.entry(r.item).or_insert_with(|| Item { what: b.what[&r.item].clone(), amps: 0.0, limit: r.limit, watts: 0.0 });
         e.amps = e.amps.max(i.abs()); e.watts += i * i * r.r;
+        if draw_it { field.pieces.push(Piece { at: r.at, volts: (v[at[r.a]], v[at[r.b]]), density: i.abs() / (r.area / 1e12), watts: i * i * r.r }) }
     }
     out.imbalance = net_in.values().fold(0.0, |m, x| m.max(x.abs()));
     if !(out.imbalance <= total * 1e-6) { return Err(format!("the solution does not balance ({:.3e} A at a node): please report this board", out.imbalance)) }
     out.items = items.into_values().filter(|i| i.amps > total * 1e-9).collect();
     out.items.sort_by(|a, b| b.ratio().total_cmp(&a.ratio()));
-    done(Outcome::Solved(out), warnings)
+    if draw_it {
+        let reached: BTreeSet<usize> = n.res.iter().filter(|r| by_plane || island.root(r.a) == home).flat_map(|r| [at[r.a], at[r.b]]).chain(field.sheets.iter().flat_map(|s| s.sheet.contacts.iter().zip(&s.live).filter(|c| *c.1).map(|c| at[c.0.0]))).chain([at[src]]).collect();
+        for (pn, p) in n.pads.iter().filter(|p| reached.contains(&at[p.0])) {
+            let (pad, l) = (&b.pads[*p], &b.model.board.pads[b.pads[*p].pad]);
+            let load = ask.loads.iter().position(|l| l.0 == pad.name);
+            field.pads.push(PadAt { name: pad.name.clone(), centre: mm(fp(pad.centre)), layers: (l.l0, l.l1), ring: pad_ring(pad), volts: v[at[*pn]], source: pad.name == ask.source, amps: load.map(|_| ask.loads.iter().filter(|l| l.0 == pad.name).map(|l| l.1).sum()) });
+        }
+        field.vias = b.model.board.vias.iter().map(|v| (mm(fp(v.c)), v.dia as f64 / 1e6)).collect();
+        field.layers = b.layers.clone();
+    }
+    done(Outcome::Solved(out), warnings, draw_it.then_some(field))
 }
 
 // ---- the tool
@@ -530,6 +592,9 @@ pub async fn tool(a: &Value) -> (bool, Value) {
     }).await.unwrap_or_else(|_| Err("the board could not be read".into()));
     match r { Ok(v) => (true, v), Err(e) => (false, json!({"error": e})) }
 }
+
+#[path = "copper_map.rs"]
+pub mod map;
 
 #[cfg(test)]
 #[path = "copper_tests.rs"]

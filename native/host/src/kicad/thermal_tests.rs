@@ -62,3 +62,39 @@ fn both(f: &Field, p: Pt) -> f64 { let c = f.cell(p).unwrap(); (f.rise[0][c] + f
     near(f.out, 0.5, 1e-5, "what leaves");
     assert!(solve(&b, &[], 10.0, 0.5).unwrap().hottest().0 == 0.0, "no heat, no rise");
 }
+
+const ECC83: &[u8] = include_bytes!("../../../../test/files/fixtures/plot/ecc83-pp.kicad_pcb");
+fn ask(ambient_c: Option<f64>, parts: &[(&str, f64)], copper: Vec<Spot>) -> Ask { Ask { ambient_c, parts: parts.iter().map(|p| (p.0.into(), p.1)).collect(), copper, left_out: vec!["R1".into()] } }
+fn said(a: &Ask) -> (Value, Option<Value>) { answer(ECC83, &super::super::formal::extract::pcb(ECC83).unwrap(), a) }
+
+#[test] fn thermal_a_real_board_gives_off_the_heat_it_is_given() {
+    let b = super::super::formal::extract::pcb(ECC83).unwrap();
+    let q = json!({"net": "GND", "source": "C1.2", "loads": [{"pad": "P3.2", "amps": 5.0}]});
+    let (r, field) = copper::mapped(&b, &copper::ask(&q).unwrap()).unwrap();
+    let copper::Outcome::Solved(net) = r.outcome else { panic!("not computed") };
+    let spots = field.unwrap().spots(FINEST);
+    near(spots.iter().map(|s| s.watts).sum(), net.watts, 1e-9, "the copper's loss, point by point");
+    let (v, map) = said(&ask(Some(30.0), &[("U1", 1.5), ("R4", 0.25), ("X9", 1.0)], spots));
+    assert_eq!(v["status"], "estimated", "{v}");
+    assert!(v["balance_pct"].as_f64().unwrap() < LEAK * 100.0, "{v}");
+    near(v["in_w"].as_f64().unwrap(), 1.75 + net.watts, 1e-3, "every watt is counted once");
+    assert_eq!(v["left_out"], json!(["R1", "X9"]), "a part without watts, and one that is not on the board");
+    let (lo, hot, hi) = (v["range_c"][0].as_f64().unwrap(), v["hottest_c"].as_f64().unwrap(), v["range_c"][1].as_f64().unwrap());
+    assert!(30.0 < lo && lo < hot && hot < hi, "{v}");
+    let m = map.unwrap();
+    assert_eq!((m["steps"].as_array().unwrap().len(), m["layers"].as_array().unwrap().len()), (m["colors"]["dark"].as_array().unwrap().len(), 2));
+    assert_eq!(m["marks"].as_array().unwrap().iter().filter_map(|k| k["pad"].as_str()).collect::<Vec<_>>(), ["U1", "R4"]);
+    // the bands of a face together are the board, each point of it once
+    let edge = geom::area(&mesh::outline(&parse::board(ECC83).unwrap()).0);
+    for l in m["layers"].as_array().unwrap() {
+        let all: f64 = l["steps"].as_array().unwrap().iter().flat_map(|s| s[1].as_array().unwrap()).map(|r| { let n: Vec<f64> = r.as_array().unwrap().iter().map(|x| x.as_f64().unwrap() / 1e3).collect(); geom::area2(&n.chunks(2).map(|p| [p[0], p[1]]).collect::<Ring>()) / 2.0 }).sum();
+        near(all.abs(), edge, 0.005, "the bands' area");
+    }
+}
+#[test] fn thermal_nothing_is_filled_in() {
+    for (a, missing) in [(ask(None, &[("U1", 1.0)], vec![]), json!(["ambient"])), (ask(Some(25.0), &[], vec![]), json!(["power"])), (ask(None, &[], vec![]), json!(["ambient", "power"]))] {
+        let (v, m) = said(&a);
+        assert_eq!(v, json!({"status": "missing_data", "missing": missing})); assert!(m.is_none());
+    }
+    assert_eq!(said(&ask(Some(25.0), &[("X9", 1.0)], vec![])).0["status"], "error", "no such part");
+}

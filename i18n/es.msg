@@ -5659,6 +5659,20 @@ gpui.mgmt.heat.limit.maybe = Supera su límite de {limit} °C en el extremo cali
 gpui.mgmt.heat.limit.yes = Supera su límite de {limit} °C
 gpui.mgmt.heat.limit.unknown = Sin límite indicado, así que no se juzga
 gpui.mgmt.heat.assumed = Estimación, no medida: el interior de la pieza ya estabilizado. No cuenta el calor de las piezas vecinas.
+gpui.mgmt.power.map = Mapa
+gpui.mgmt.power.map.voltage = Voltaje
+gpui.mgmt.power.map.current = Corriente
+gpui.mgmt.power.map.lost = Voltaje perdido
+gpui.mgmt.power.map.density = Densidad de corriente
+gpui.mgmt.power.map.kicad = El mapa se ve en la placa de Backplane: la ventana de KiCad no lo muestra.
+gpui.mgmt.power.map.temperature = Temperatura estimada
+gpui.mgmt.thermal.title = Temperatura estimada de la tarjeta
+gpui.mgmt.thermal.hottest = Punto más caliente
+gpui.mgmt.thermal.range = Entre {lo} y {hi} °C, según cuánto enfríe el aire quieto
+gpui.mgmt.thermal.air = Aire a {c} °C
+gpui.mgmt.thermal.heat = Calor que entra: {parts} de las piezas, {copper} del cobre. Sale por las dos caras: {out}
+gpui.mgmt.thermal.left = Sin contar, potencia desconocida: {what}
+gpui.mgmt.thermal.assumed = Estimación, no medida: todo el calor de una pieza entra por sus pads, las dos caras están en aire quieto y no hay disipador, ventilador ni gabinete.
 gpui.keys.mgmt.power = Panel de potencia junto al diseño: abrir o cerrar
 
 # streamer mode (native/gpui/src/streamer.rs)

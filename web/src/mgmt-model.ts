@@ -3,6 +3,9 @@
 // All tab order, badges, counts, and rows come from the hub's `mgmt.*` and `kicad.checks.*`
 // info frames; this module only formats and filters what the hub sends.
 
+import { inUnit } from "./units";
+export { inUnit, threeDigits } from "./units";
+
 export interface MgmtPanelTab {
   id: string;
   label: string;
@@ -385,6 +388,24 @@ export interface PowerInfo {
   more?: number;
   rows?: PowerRow[];
   heat?: { ask?: string; more?: number; rows?: HeatRow[] };
+  /** Null while nothing that gives off heat was asked about. */
+  thermal?: BoardHeat | null;
+}
+/** The whole board's estimated temperature (native/host/src/kicad/thermal.rs). */
+export interface BoardHeat {
+  status?: "estimated" | "missing_data" | "error";
+  reason?: string;
+  missing?: HeatNeed[];
+  ambient_c?: number;
+  hottest_c?: number;
+  range_c?: [number, number];
+  parts_w?: number;
+  copper_w?: number;
+  out_w?: number;
+  /** The parts and nets that have no watts to count. */
+  left_out?: string[];
+  left_out_more?: number;
+  warnings?: string[];
 }
 
 /** What a part's estimate needs, by the ids the hub names a gap with. */
@@ -410,17 +431,6 @@ export interface HeatRow {
   ask?: string;
 }
 
-/** Three significant digits, without an exponent or trailing zeros. */
-export function threeDigits(v: number): string {
-  if (!Number.isFinite(v) || v === 0) return "0";
-  const places = Math.min(9, Math.max(0, 2 - Math.floor(Math.log10(Math.abs(v)))));
-  const s = v.toFixed(places);
-  return s.includes(".") ? s.replace(/0+$/, "").replace(/\.$/, "") : s;
-}
-/** "1.2 V", or in thousandths under one: "35 mV". */
-export function inUnit(v: number, unit: string): string {
-  return v !== 0 && Math.abs(v) < 1 ? `${threeDigits(v * 1000)} m${unit}` : `${threeDigits(v)} ${unit}`;
-}
 export function loadPercent(load: number): string {
   return load > 0 && load < 0.01 ? "<1%" : `${Math.round(load * 100)}%`;
 }

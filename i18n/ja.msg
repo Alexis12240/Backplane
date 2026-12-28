@@ -5680,6 +5680,20 @@ gpui.mgmt.heat.limit.maybe = 範囲の高温側で上限 {limit} °C を超過
 gpui.mgmt.heat.limit.yes = 上限 {limit} °C を超過
 gpui.mgmt.heat.limit.unknown = 上限の指定がないため判定していません
 gpui.mgmt.heat.assumed = 推定値であり、測定値ではありません: 温度が安定した後の部品内部の値です。近くの部品の熱は含みません。
+gpui.mgmt.power.map = マップ
+gpui.mgmt.power.map.voltage = 電圧
+gpui.mgmt.power.map.current = 電流
+gpui.mgmt.power.map.lost = 失われた電圧
+gpui.mgmt.power.map.density = 電流密度
+gpui.mgmt.power.map.kicad = マップは Backplane 自身の基板ビューに表示されます。KiCad のウィンドウには出ません。
+gpui.mgmt.power.map.temperature = 推定温度
+gpui.mgmt.thermal.title = 基板の推定温度
+gpui.mgmt.thermal.hottest = 最も熱い点
+gpui.mgmt.thermal.range = {lo}～{hi} °C（静止空気の冷え方による）
+gpui.mgmt.thermal.air = 空気 {c} °C
+gpui.mgmt.thermal.heat = 入る熱: 部品から {parts}、銅箔から {copper}。両面から出る熱: {out}
+gpui.mgmt.thermal.left = 電力が不明のため含まず: {what}
+gpui.mgmt.thermal.assumed = 推定値であり、測定値ではありません: 部品の熱はすべてパッドから入り、両面は静止空気中で、ヒートシンク、ファン、筐体はないものとします。
 gpui.keys.mgmt.power = 設計横の電源パネル: 開くまたは閉じる
 
 # streamer mode (native/gpui/src/streamer.rs)

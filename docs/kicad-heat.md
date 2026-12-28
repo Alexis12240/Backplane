@@ -26,4 +26,4 @@ Nothing is filled in: not a usual 25 °C for the air, nor a typical resistance f
   it a great deal: give `rth_range` when it is not known well, and the answer has a range too.
 - **Steady state**: no warming up, no short pulses.
 - **One part alone**: the heat of the parts nearby is not counted, nor that of the copper (`kicad_copper` gives its watts).
-- **The junction only**: not the case's temperature nor the board's.
+- **The junction only**: not the case's temperature nor the board's. The board's own temperature, from the same watts, is `docs/kicad-thermal.md`.

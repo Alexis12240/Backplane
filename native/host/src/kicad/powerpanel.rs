@@ -1,10 +1,12 @@
 //! The Power management panel (docs/MANAGEMENT.md, "Power"): for each net asked about with `kicad_copper` (kicad/copper.rs), the volts lost
 //! in its copper, the watts, and its most loaded track or via. The hub keeps the last question of each net, per project
 //! (`<home>/mgmt/power/<digest>.json`: the source pad and the loads, never an answer), and works them all out again when the board is saved.
-//! Published as info `mgmt.power.<digest>`: {badge, board, ask, more, rows, heat}. `heat` is the parts asked about with `kicad_heat`
+//! Published as info `mgmt.power.<digest>`: {badge, board, ask, more, rows, heat, thermal}. `thermal` is the whole board's
+//! estimated temperature (kicad/thermal.rs). `heat` is the parts asked about with `kicad_heat`
 //! (kicad/heat.rs), kept and worked out the same way: {ask, more, rows}. RPCs: `mgmt.power.show {project, net | ref}` selects the net or part in
-//! the open KiCad and lights it in the viewers; `mgmt.power.forget {project, net | ref}` drops a row. Pure rules first (`keep`, `row`, `data`), tested.
-use super::{copper, embed, heat, formal::extract, kserve as ks, mgmt, xprobe};
+//! the open KiCad and lights it in the viewers; `mgmt.power.map {project, net, kind}` is the net's copper coloured by volts or current (kicad/copper_map.rs),
+//! or without a net the board's temperature, drawn over the board; `mgmt.power.forget {project, net | ref}` drops a row. Pure rules first (`keep`, `row`, `data`), tested.
+use super::{copper::{self, map::{self, Kind}}, embed, heat, thermal, formal::extract, kserve as ks, mgmt, xprobe};
 use crate::{api::{Caller, Fut, RpcHandler}, files::reach, hub::Hub};
 use serde_json::{json, Value};
 use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock}, time::Duration};
@@ -136,11 +138,47 @@ fn data(board: &str, mut rows: Vec<Value>, parts: Vec<Value>) -> Value {
     }
     v
 }
-/// Every question answered on one reading of the board. None: the file is not a finished board (it is being saved).
-fn answers(pcb: &str, asks: &[Value], parts: &[Value]) -> Option<(Vec<Value>, Vec<Value>)> {
-    let b = extract::pcb(&std::fs::read(pcb).ok()?)?;
-    Some((asks.iter().map(|q| row(q, &copper::ask(q).and_then(|k| copper::drop(&b, &k).map(|r| copper::answer(&k, &r))))).collect(),
-        parts.iter().map(|q| heat_row(q, &heat::ask(q).and_then(|k| heat::answer(&b, &k)))).collect()))
+/// A question worked out: its row, and the net's maps as JSON text in the order of `Kind::ALL` (none when it has no number).
+#[derive(Clone)]
+struct Answered { net: String, row: Value, maps: Option<Arc<[String; 2]>>, /** where its loss heats the board */ spots: Arc<Vec<thermal::Spot>> }
+/// The questions worked out, by their own text.
+type Made = HashMap<String, Answered>;
+/// Every question answered on one reading of the board, but those `had` already of this same board: a net through a plane takes seconds, and
+/// one question added or dropped is not a reason to work out the others. None: the file is not a finished board (it is being saved).
+fn answers(pcb: &str, asks: &[Value], had: &Made) -> Option<Made> {
+    let mut made = Made::new();
+    let mut b = None;
+    for q in asks {
+        let key = q.to_string();
+        if let Some(a) = had.get(&key) { made.insert(key, a.clone()); continue }
+        if b.is_none() { b = Some(extract::pcb(&std::fs::read(pcb).ok()?)?) }
+        let (b, mut maps, mut spots) = (b.as_ref()?, None, Arc::default());
+        let row = row(q, &copper::ask(q).and_then(|k| copper::mapped(b, &k).map(|(r, field)| {
+            maps = field.map(|f| { spots = Arc::new(f.spots(thermal::FINEST)); Arc::new(Kind::ALL.map(|kind| map::draw(&f, kind).to_string())) });
+            copper::answer(&k, &r)
+        })));
+        made.insert(key, Answered { net: q["net"].as_str().unwrap_or("").into(), row, maps, spots });
+    }
+    Some(made)
+}
+/// The parts' rows, and the whole board's temperature from the watts of the parts and of the nets (kicad/thermal.rs), which is not worked out
+/// again when nothing it rests on changed. None: the file is not a finished board.
+fn temperatures(pcb: &str, parts: &[Value], nets: &Made, had: Warm) -> Option<(Vec<Value>, Warm)> {
+    let bytes = std::fs::read(pcb).ok()?;
+    let b = extract::pcb(&bytes)?;
+    let rows = parts.iter().map(|q| heat_row(q, &heat::ask(q).and_then(|k| heat::answer(&b, &k)))).collect();
+    let mut keys: Vec<&String> = nets.keys().collect();
+    keys.sort();
+    let of = json!([parts.iter().map(|q| json!([q["ref"], q["watts"], q["ambient_c"]])).collect::<Vec<_>>(), keys]).to_string();
+    if had.of == of { return Some((rows, had)) }
+    let mut ask = thermal::Ask { ambient_c: parts.iter().filter_map(|q| q["ambient_c"].as_f64()).reduce(f64::max), ..Default::default() };
+    for q in parts {
+        let name = q["ref"].as_str().unwrap_or("").to_string();
+        match q["watts"].as_f64() { Some(w) => ask.parts.push((name, w)), None => ask.left_out.push(name) }
+    }
+    for k in keys { let a = &nets[k]; if a.maps.is_some() { ask.copper.extend(a.spots.iter().copied()) } else { ask.left_out.push(a.net.clone()) } }
+    let (row, map) = thermal::answer(&bytes, &b, &ask);
+    Some((rows, Warm { of, row, map: map.map(|m| Arc::new(m.to_string())) }))
 }
 
 // ---- publishing
@@ -150,6 +188,13 @@ struct Shown { at: u64, seen: String, done: String }
 /// The projects a client shows: when, the board's stamp at the last look, and the stamp and questions last published.
 static SHOWN: OnceLock<Mutex<HashMap<String, Shown>>> = OnceLock::new();
 fn shown() -> &'static Mutex<HashMap<String, Shown>> { SHOWN.get_or_init(Default::default) }
+/// Each project's questions as last worked out, and the stamp of the board they are of: the maps are made with the rows, so a press draws one at once.
+#[derive(Clone, Default)]
+struct Worked { stamp: String, made: Made, warm: Warm }
+/// The board's temperature as last worked out: what it was worked out from, what the panel says of it, and its map as JSON text.
+#[derive(Clone, Default)]
+struct Warm { of: String, row: Value, map: Option<Arc<String>> }
+fn worked() -> &'static Mutex<HashMap<String, Worked>> { static MADE: OnceLock<Mutex<HashMap<String, Worked>>> = OnceLock::new(); MADE.get_or_init(Default::default) }
 fn show(pro: &str) { shown().lock().unwrap().entry(pro.to_string()).or_insert(Shown { at: 0, seen: String::new(), done: String::new() }).at = crate::hub::now_ms() }
 
 /// The board of a project, and its stamp ("" when it has none).
@@ -171,8 +216,13 @@ async fn publish(hub: &Arc<Hub>, pro: &str) {
             let (pcb, stamp) = board(&p);
             let now = format!("{stamp}|{}", json!([asks, parts]));
             if now == was { return None }
-            let (rows, hot) = if (asks.is_empty() && parts.is_empty()) || pcb.is_empty() { Default::default() } else { answers(&pcb, &asks, &parts)? };
-            Some((now, data(&pcb, rows, hot)))
+            let had = worked().lock().unwrap().get(&p).filter(|w| w.stamp == stamp).cloned().unwrap_or_default();
+            let made = if asks.is_empty() || pcb.is_empty() { Made::new() } else { answers(&pcb, &asks, &had.made)? };
+            let (hot, warm) = if (asks.is_empty() && parts.is_empty()) || pcb.is_empty() { Default::default() } else { temperatures(&pcb, &parts, &made, had.warm)? };
+            let mut v = data(&pcb, made.values().map(|a| a.row.clone()).collect(), hot);
+            v["thermal"] = warm.row.clone();
+            worked().lock().unwrap().insert(p, Worked { stamp, made, warm });
+            Some((now, v))
         }).await.ok().flatten()
     }).await;
     let Ok(Some((now, v))) = made else { return };
@@ -205,7 +255,7 @@ pub fn start(hub: &Arc<Hub>) {
             tokio::time::sleep(LOOK).await;
             let Some(hub) = hub.upgrade() else { return };
             let now = crate::hub::now_ms();
-            let pros: Vec<String> = { let mut m = shown().lock().unwrap(); m.retain(|_, s| now.saturating_sub(s.at) < WATCH_MS); m.keys().cloned().collect() };
+            let pros: Vec<String> = { let mut m = shown().lock().unwrap(); m.retain(|_, s| now.saturating_sub(s.at) < WATCH_MS); worked().lock().unwrap().retain(|p, _| m.contains_key(p)); m.keys().cloned().collect() };
             for pro in pros {
                 let p = pro.clone();
                 let Ok(Ok((_, stamp))) = reach::apart(super::canonical::folder_of(&pro), move || async move { tokio::task::spawn_blocking(move || board(&p)).await }).await else { continue };
@@ -255,6 +305,22 @@ async fn request(hub: &Arc<Hub>, method: &str, p: &Value) -> Result<Value, Strin
     let dir = Path::new(&pro).parent().and_then(|p| p.to_str()).unwrap_or("").to_string();
     if !super::known_root(hub, &dir, "").await { return Err("not in a project this hub knows".into()) }
     let named = |of: Of| p[of.name()].as_str().filter(|n| !n.is_empty()).map(|n| (of, n.to_string()));
+    if method == "mgmt.power.map" {
+        // `net` is left out for the temperature, which is the whole board's
+        let (net, kind) = (p["net"].as_str().unwrap_or(""), p["kind"].as_str().unwrap_or(""));
+        show(&pro); publish(hub, &pro).await; // nothing to do when the board and the questions are those published
+        let text = {
+            let all = worked().lock().unwrap();
+            let w = all.get(&pro);
+            if kind == thermal::KIND { w.and_then(|w| w.warm.map.as_ref()).map(|m| m.to_string()).ok_or("the board's temperature is not worked out")? } else {
+                let kind = Kind::of(kind).ok_or("kind is voltage, current or temperature")?;
+                w.and_then(|w| w.made.values().find(|a| a.net == net)).and_then(|a| a.maps.as_ref()).map(|m| m[kind as usize].clone()).ok_or_else(|| format!("{net} has no map: its copper is not worked out"))?
+            }
+        };
+        let mut v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        v["project"] = p["project"].clone(); v["net"] = json!(net);
+        return Ok(v)
+    }
     let (of, name) = named(Of::Nets).or_else(|| named(Of::Parts)).ok_or("net or ref is missing")?;
     if crate::copy::on() { return Err("a hub on a copied log (BACKPLANE_COPY=1) does not control GUI KiCad or change the panel".into()) }
     if method == "mgmt.power.show" {
@@ -268,7 +334,7 @@ async fn request(hub: &Arc<Hub>, method: &str, p: &Value) -> Result<Value, Strin
 }
 pub struct PowerRpc;
 impl RpcHandler for PowerRpc {
-    fn methods(&self) -> &'static [&'static str] { &["mgmt.power.show", "mgmt.power.forget"] }
+    fn methods(&self) -> &'static [&'static str] { &["mgmt.power.show", "mgmt.power.map", "mgmt.power.forget"] }
     fn call<'a>(&'a self, hub: &'a Arc<Hub>, _who: &'a Caller, id: &'a Value, method: &'a str, p: &'a Value) -> Fut<'a, Vec<Value>> {
         Box::pin(async move {
             vec![match request(hub, method, p).await {

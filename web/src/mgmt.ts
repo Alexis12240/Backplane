@@ -20,6 +20,7 @@ import {
   formatBomComponentInfo,
   formatUtcDay,
   heatEstimate,
+  type BoardHeat,
   inUnit,
   isBomWriteCurrent,
   isChecksFixCurrent,
@@ -71,6 +72,7 @@ import {
 } from "./mgmt-model";
 import { PlanFloorplannerCanvas, type PlanDrawTool, type PlanGridMode, type PlanViewMode } from "./plan-canvas";
 import type { HubClient } from "./ws";
+import type { NetMap } from "./viewers/net-map";
 
 export interface MgmtCallbacks {
   hub: HubClient;
@@ -81,6 +83,17 @@ export interface MgmtCallbacks {
   onOpenChange?: (open: boolean) => void;
   /** The hub lit these names: the viewer beside the panel lights them too. */
   onProbe?: (probe: string) => void;
+  /** The net's map to paint over the board, or none. */
+  onNetMap?: (map: NetMap | null) => void;
+}
+
+/** The words for what an estimate needs. */
+function heatNeeds(): Record<HeatNeed, string> {
+  return {
+    ambient: t("gpui.mgmt.heat.need.ambient", "air temperature"),
+    power: t("gpui.mgmt.heat.need.power", "power"),
+    resistance: t("gpui.mgmt.heat.need.resistance", "thermal resistance"),
+  };
 }
 
 export class MgmtStrip {
@@ -154,6 +167,8 @@ export class MgmtStrip {
   private powerNet = "";
   private heatPart = "";
   private powerStatus = "";
+  /** The map asked for (one at a time), and the panel data it was asked with: other data is another board or other currents. */
+  private powerMap: { net: string; kind: NetMap["kind"]; of: unknown } | null = null;
 
   constructor(panelSlot: HTMLElement, stripSlot: HTMLElement, cb: MgmtCallbacks) {
     this.cb = cb;
@@ -234,6 +249,7 @@ export class MgmtStrip {
     this.planCommitFields = null;
     this.fabStatus = "";
     this.powerStatus = "";
+    this.setPowerMap(null);
     this.render();
   }
 
@@ -288,6 +304,7 @@ export class MgmtStrip {
       this.powerNet = "";
       this.heatPart = "";
       this.powerStatus = "";
+      this.setPowerMap(null);
       this.lifeSelectedKey = "";
       this.lifePartSamples = null;
       this.render();
@@ -346,6 +363,7 @@ export class MgmtStrip {
       }
     }
     if (changed) this.render();
+    this.keepPowerMap();
   }
 
   private getStateInfo(): MgmtStateInfo | null {
@@ -373,6 +391,7 @@ export class MgmtStrip {
   }
 
   public render(): void {
+    if (this.openPanel !== "power") this.setPowerMap(null);
     if (this.openPanel === "plan" && this.planCanvas?.isDragging()) {
       this.planRenderDeferred = true;
       return;
@@ -2683,15 +2702,53 @@ export class MgmtStrip {
       line.addEventListener("click", () => {
         this.powerNet = active ? "" : r.net;
         this.heatPart = "";
+        this.setPowerMap(null);
         // the net is selected in KiCad and lit in the viewers
         if (!active) send("mgmt.power.show", { net: r.net });
         this.render();
       });
       listEl.appendChild(row);
     }
+    if (d.thermal) this.renderThermal(listEl, d.thermal, span);
     if (d.heat) this.renderHeat(listEl, d.heat, span, send);
     wrap.appendChild(listEl);
     return wrap;
+  }
+
+  /** The whole board's estimated temperature, with its map. */
+  private renderThermal(listEl: HTMLElement, b: BoardHeat, span: (cls: string, text: string) => HTMLElement): void {
+    const head = document.createElement("div");
+    head.className = "bp-mgmt-head";
+    head.appendChild(span("bp-dim bp-mgmt-flex1", t("gpui.mgmt.thermal.title", "Estimated temperature of the board")));
+    const box = document.createElement("div");
+    box.className = "bp-thermal bp-dim";
+    box.setAttribute("data-testid", "mgmt-thermal");
+    const say = (text: string, cls = ""): void => { box.appendChild(span(cls, text)); };
+    if (b.status === "estimated") {
+      const on = this.powerMap?.kind === "temperature";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "bp-mgmt-btn" + (on ? " active" : "");
+      btn.setAttribute("aria-pressed", String(on));
+      btn.setAttribute("data-testid", "mgmt-power-map-temperature");
+      btn.textContent = t("gpui.mgmt.power.map", "Map");
+      btn.addEventListener("click", () => { this.setPowerMap(on ? null : { net: "", kind: "temperature" }); this.render(); });
+      head.appendChild(btn);
+      const line = document.createElement("div");
+      line.className = "bp-mgmt-row-line bp-thermal-hottest";
+      line.append(span("bp-mgmt-flex1", t("gpui.mgmt.thermal.hottest", "Hottest point")), span("bp-power-num", `≈ ${Math.round(b.hottest_c ?? 0)} °C`));
+      box.appendChild(line);
+      const [lo, hi] = b.range_c ?? [0, 0];
+      say(t("gpui.mgmt.thermal.range", "Between {lo} and {hi} °C, by how well still air cools it", { lo: Math.round(lo), hi: Math.round(hi) }));
+      say(t("gpui.mgmt.thermal.air", "Air at {c} °C", { c: threeDigits(b.ambient_c ?? 0) }));
+      say(t("gpui.mgmt.thermal.heat", "Heat in: {parts} from parts, {copper} from copper. Out by both faces: {out}", { parts: inUnit(b.parts_w ?? 0, "W"), copper: inUnit(b.copper_w ?? 0, "W"), out: inUnit(b.out_w ?? 0, "W") }));
+      const left = [...(b.left_out ?? []), ...(b.left_out_more ? [`+${b.left_out_more}`] : [])];
+      if (left.length) say(t("gpui.mgmt.thermal.left", "Not counted, no power known: {what}", { what: left.join(", ") }), "bp-tone-warn");
+      for (const w of b.warnings ?? []) say(w, "bp-tone-warn");
+      say(t("gpui.mgmt.thermal.assumed", "Estimate, not a measurement: a part's heat all enters by its pads, both faces are in still air, and there is no heatsink, fan or enclosure."), "bp-mgmt-faint");
+    } else if (b.status === "error") say(b.reason ?? "", "bp-tone-bad");
+    else { const need = heatNeeds(); say(t("gpui.mgmt.heat.lacks", "Missing: {what}", { what: (b.missing ?? []).map((m) => need[m]).join(", ") }), "bp-mgmt-faint"); }
+    listEl.append(head, box);
   }
 
   /** The parts' estimated temperatures, under the nets. */
@@ -2727,11 +2784,7 @@ export class MgmtStrip {
     est.title = t("gpui.mgmt.heat.junction.tip", "Junction temperature once it has settled: an estimate, not a measurement");
     names.append(span("bp-mgmt-flex1", t("gpui.mgmt.heat.part", "Part")), span("bp-power-num", t("gpui.mgmt.heat.watts", "Power")), est);
     listEl.appendChild(names);
-    const need: Record<HeatNeed, string> = {
-      ambient: t("gpui.mgmt.heat.need.ambient", "air temperature"),
-      power: t("gpui.mgmt.heat.need.power", "power"),
-      resistance: t("gpui.mgmt.heat.need.resistance", "thermal resistance"),
-    };
+    const need = heatNeeds();
     for (const r of rows) {
       const active = this.heatPart === r.ref;
       const tone = r.tone ? ` bp-tone-${r.tone}` : "";
@@ -2798,6 +2851,38 @@ export class MgmtStrip {
     return box;
   }
 
+  /** Asks the hub for a net's map and hands it to the board views, or takes it away. */
+  private setPowerMap(want: { net: string; kind: NetMap["kind"] } | null): void {
+    if (!want) {
+      if (this.powerMap) this.cb.onNetMap?.(null);
+      this.powerMap = null;
+      return;
+    }
+    const asked = { ...want, of: this.getPanelData<PowerInfo>("power") };
+    this.powerMap = asked;
+    this.powerStatus = "";
+    void this.cb.hub.rpc<NetMap>("mgmt.power.map", { project: this.project, ...want }).then((map) => {
+      if (this.powerMap === asked) this.cb.onNetMap?.(map);
+    }).catch((e) => {
+      if (this.powerMap !== asked) return;
+      this.setPowerMap(null);
+      this.powerStatus = e instanceof Error ? e.message : String(e);
+      this.render();
+    });
+  }
+
+  /** The map follows the panel: gone with it, and asked for again when the hub worked the nets out anew. */
+  private keepPowerMap(): void {
+    const on = this.powerMap;
+    if (!on) return;
+    const d = this.getPanelData<PowerInfo>("power");
+    const has = on.kind === "temperature" ? d?.thermal?.status === "estimated" : d?.rows?.find((r) => r.net === on.net)?.status === "computed";
+    if (!has) this.setPowerMap(null);
+    else if (d !== on.of) this.setPowerMap({ net: on.net, kind: on.kind });
+    else return;
+    this.render();
+  }
+
   /** A pressed net's loads, its most loaded piece, why it has no number, and what was assumed. */
   private powerDetail(r: PowerRow, span: (cls: string, text: string) => HTMLElement, forget: () => void): HTMLElement {
     const box = document.createElement("div");
@@ -2809,6 +2894,23 @@ export class MgmtStrip {
       box.appendChild(el);
     };
     say(t("gpui.mgmt.power.from", "From {source}, {amps} in all", { source: r.source ?? "", amps: inUnit(r.amps ?? 0, "A") }));
+    if (r.status === "computed") {
+      const bar = document.createElement("div");
+      bar.className = "bp-power-map";
+      bar.append(span("", t("gpui.mgmt.power.map", "Map")));
+      for (const [kind, label] of [["voltage", t("gpui.mgmt.power.map.voltage", "Voltage")], ["current", t("gpui.mgmt.power.map.current", "Current")]] as const) {
+        const on = this.powerMap?.net === r.net && this.powerMap.kind === kind;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "bp-mgmt-btn" + (on ? " active" : "");
+        btn.setAttribute("aria-pressed", String(on));
+        btn.setAttribute("data-testid", `mgmt-power-map-${kind}`);
+        btn.textContent = label;
+        btn.addEventListener("click", () => { this.setPowerMap(on ? null : { net: r.net, kind }); this.render(); });
+        bar.append(btn);
+      }
+      box.appendChild(bar);
+    }
     if (r.reason) say(r.reason, r.status === "error" ? "bp-tone-bad" : "");
     for (const l of r.loads ?? []) {
       const el = document.createElement("div");

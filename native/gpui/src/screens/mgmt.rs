@@ -50,6 +50,8 @@ pub struct Mgmt {
     pub life: super::mgmt_life::Ui,
     /// the row pressed in the Power panel: "net" or "ref", and its name
     pub power_sel: Option<(&'static str, String)>,
+    /// its map over the board (screens/netmap.rs)
+    pub power_map: super::netmap::State,
     /// a plan review link pressed (screens/linkroute.rs `Route::Plan`): its board (from the project folder), when, and whether that board was picked
     pub plan_next: Option<(String, Instant, bool)>,
     pub plan_sel: Option<String>,
@@ -143,7 +145,7 @@ fn want(app: &mut Backplane, project: &str) {
     let tag = next_watch_tag();
     app.screens.mgmt.asked = project.to_string();
     app.screens.mgmt.watch_tag = tag;
-    if app.screens.mgmt.project != project { app.screens.mgmt.digest.clear(); app.screens.mgmt.bom = Default::default(); app.screens.mgmt.checks.reset(); app.screens.mgmt.error.clear(); app.screens.mgmt.power_sel = None; app.screens.mgmt.plan_sel = None; app.screens.mgmt.plan_stackup_open = false; app.screens.mgmt.plan_ui.reset(); }
+    if app.screens.mgmt.project != project { app.screens.mgmt.digest.clear(); app.screens.mgmt.bom = Default::default(); app.screens.mgmt.checks.reset(); app.screens.mgmt.error.clear(); app.screens.mgmt.power_sel = None; app.screens.mgmt.power_map = Default::default(); app.screens.mgmt.plan_sel = None; app.screens.mgmt.plan_stackup_open = false; app.screens.mgmt.plan_ui.reset(); }
     let _ = app.tx.try_send(Command::Ask("mgmt.watch".into(), json!({"project": project}), tag));
 }
 /// `mgmt.watch`'s answer: the project's digest (what its info keys end in).
@@ -162,6 +164,7 @@ pub fn answered(app: &mut Backplane, id: u64, reply: &Value, cx: &mut Context<Ba
 pub fn set(app: &mut Backplane, want: Value, patch: Value, cx: &mut Context<Backplane>) {
     let m = &mut app.screens.mgmt;
     if m.project.is_empty() { return }
+    if want["open"] != "power" { m.power_map = Default::default() }
     m.pending = Some((want, Instant::now()));
     let mut p = patch; p["project"] = json!(m.project.clone());
     let _ = app.tx.try_send(Command::Rpc("mgmt.panel".into(), Secret(p), "mgmt"));
