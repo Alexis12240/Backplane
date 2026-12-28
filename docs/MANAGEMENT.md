@@ -113,6 +113,36 @@ the rest). A row: `{id, source, severity, rule, title, names, doc}`.
   changes after the set, like DRC; set it again to refresh. `summary.sources.<source>` = `{label, state, counts, at, rev, meta, judged}`;
   the panel filters by source and severity and searches words over all of them.
 
+## Power (`mgmt.power.<digest>`)
+
+Volts and watts lost in the board's copper, a row a net (`kicad/powerpanel.rs`; the sums are `kicad_copper`'s, `docs/kicad-copper.md`).
+
+`{badge, board, ask, more, rows: [{net, source, amps, status, tone, reason, drop_mv, worst, loads: [{pad, amps, drop_mv}], more_loads,
+loss_w, most_loaded: {what, amps, limit_amps, loss_w}, load, over, warnings, copper_c, plating_um}], heat, thermal}`
+
+- A row is the last question an agent asked `kicad_copper` about that net on the project's board (`keep: false` asks without a row). The hub
+  keeps the question, never the answer (`<home>/mgmt/power/<digest>.json`, at most 40 nets, the oldest dropped), and works every row out
+  again within a few seconds of a save, while a client has shown the project in the last half hour. A file still being written changes nothing.
+- `status`: `computed`; `not_computed` (a drawn shape is on the net, or a plane's mesh did not settle: `reason`, and no number); `error` (the pads are
+  no longer joined, or are gone: `reason`). `drop_mv` is the worst load's (`worst`), `load` the most loaded track's or via's current over its
+  limit, `over` how many are over theirs.
+- Order: errors, then the most loaded net first, what was not worked out last. The badge counts errors (`bad`) and nets and parts over a limit (`warn`).
+- `heat`: the parts' estimated temperatures, `{ask, more, rows: [{ref, status, tone, reason, watts, watts_from, ambient_c, rth_k_w, rth_range,
+  rth_from, limit_c, junction_c, junction_range_c, over_limit, missing, ask}]}`. A row is the last question asked with `kicad_heat`
+  (`docs/kicad-heat.md`) about that part, kept like a net's. `status`: `estimated`; `missing_data` (`missing` names what was not given, of
+  `ambient`, `power`, `resistance`; no temperature; `ask` is the request to find it); `error` (the part is gone from the board). Order: errors,
+  parts over their limit, the hottest first, what lacks a number last. A client always shows the temperature as an estimate.
+- `thermal`: the whole board's estimated temperature (`docs/kicad-thermal.md`), worked out from the watts of the parts in `heat` and the loss of the
+  nets in `rows`; null while neither was asked about. A client always shows it as an estimate, with its range.
+- `mgmt.power.show {project, net | ref}` selects the net or part in the open KiCad and lights it in the viewers (`editor.kicad.select`'s answer);
+  `mgmt.power.forget {project, net | ref}` drops the row. `ask` is what "Ask the agent" sends as the person's message.
+- `mgmt.power.map {project, net, kind}` (`voltage` or `current`) is the net's copper coloured, `docs/kicad-copper.md` "The map". Pressing Voltage or
+  Current on an open row lays it over the board and pressing again takes it off; the camera stays. It goes with its row, the panel and the project, and is
+  asked for again when the rows change. KiCad's own window does not show it, and the panel says so.
+  `mgmt.power.map {project, kind: "temperature"}`, without a net, is the board's temperature in the same shape (`docs/kicad-thermal.md`, "The map").
+  `mgmt.power.film {project}` is how the board warms over simulated time, drawn on the 3D board (same file, "How it warms").
+- Drawn by the desktop and the web client. The phone apps have the data and the calls and no view of it yet.
+
 ## Adding a panel
 
 Hub side (`native/host/src/kicad/<yours>.rs`): implement `mgmt::Panel` and call `mgmt::register(Arc::new(YourPanel))` from your `start`:
@@ -136,10 +166,10 @@ draws the panel from the hub's value (`Value::Null` until it comes), and one lin
 
 ## Keys
 
-Alt+Shift+B (BOM), Alt+Shift+C (Checks), Alt+Shift+L (Lifecycle) open or shut a panel; they are in the key sheet and can be rebound.
+Alt+Shift+B (BOM), Alt+Shift+C (Checks), Alt+Shift+L (Lifecycle), Alt+Shift+W (Power) open or shut a panel; they are in the key sheet and can be rebound.
 While KiCad has the keyboard, its keys are KiCad's.
 
 ## Tests
 
-`kicad::{mgmt, bompanel, bomedit, parts, parthist, lifepanel}`, `mcpx::health` (hub); `screens::{mgmt, mgmt_bom, mgmt_life}` (client);
+`kicad::{mgmt, bompanel, bomedit, parts, parthist, lifepanel, powerpanel, heat}`, `mcpx::health` (hub); `screens::{mgmt, mgmt_bom, mgmt_life, mgmt_power}` (client);
 `test/kicad_embed/embed_mgmt_e2e.sh` (stand-in parts server: `test/kicad_embed/lib/pcbparts_stub.py`).

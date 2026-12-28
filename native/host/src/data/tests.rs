@@ -2244,6 +2244,7 @@ async fn rpc_reply_matches_on_immediate_and_deferred_paths() {
     // projects.list ignores thread, but a far id routes the request through late_tx.
     let params = json!({"thread":"peer~t"});
     assert!(waits_far(&json!({"m":"projects.list","p":params})));
+    assert!(waits_far(&json!({"m":"mgmt.power.film","p":{"project":"/p/b.kicad_pro"}})), "a film worked out for seconds holds up nothing else");
     let mut ws = open(port, "&enc=json").await;
     assert_eq!(next(&mut ws).await["t"], "hello");
     let mut expected = ask(&mut ws, 1, "projects.list", json!({})).await;

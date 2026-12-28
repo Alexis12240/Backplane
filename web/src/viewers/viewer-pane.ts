@@ -10,6 +10,9 @@ import { decodeCbor, decodePlot2DFrame, isPlotFrame, type BloodFfiScenePayload, 
 import { mountBrowserPane } from "./browser";
 import { mountDiffPane, mountFilesPane, mountReviewPane, type PaneHandle } from "./panes";
 import { Plot2DViewer, type LayerMasks } from "./plot2d";
+import { mapTicks, type NetMap } from "./net-map";
+import { filmBar, type HeatFilm } from "./heat-film";
+import { threeDigits } from "../units";
 import { kicadDocumentPath } from "./kicad-path";
 import { kicadLabel } from "./kicad-icons";
 import type { KicadWebEditor } from "./kicad-editor";
@@ -230,11 +233,45 @@ function isNonPlotPane(p: string): boolean {
   return p === "files" || p === "diff" || p === "review" || p === "browser" || p === "terminal";
 }
 
+/** The legend: what the colours are of, and the ramp of them with its numbers, the highest at the top. */
+function netMapLegend(map: NetMap, light: boolean): HTMLElement {
+  const box = document.createElement("div");
+  box.className = "bp-v-netmap";
+  box.setAttribute("data-testid", "viewer-net-map");
+  const line = (cls: string, text: string): void => {
+    const el = document.createElement("div");
+    el.className = cls;
+    el.textContent = text;
+    box.appendChild(el);
+  };
+  line("bp-v-netmap-title", map.kind === "temperature" ? t("gpui.mgmt.power.map.temperature", "Estimated temperature") : map.kind === "voltage" ? t("gpui.mgmt.power.map.lost", "Volts lost") : t("gpui.mgmt.power.map.density", "Current density"));
+  line("bp-v-netmap-net", map.kind === "temperature" ? t("gpui.mgmt.thermal.air", "Air at {c} °C", { c: threeDigits(map.ambient_c ?? 0) }) : map.net);
+  const colors = light ? map.colors.light : map.colors.dark;
+  const scale = document.createElement("div"), ramp = document.createElement("div");
+  scale.className = "bp-v-netmap-scale";
+  ramp.className = "bp-v-netmap-ramp";
+  ramp.style.background = colors.length > 1 ? `linear-gradient(to top, ${colors.join(",")})` : colors[0];
+  if (map.opacity !== undefined) ramp.style.opacity = String(map.opacity);
+  scale.append(ramp);
+  for (const k of mapTicks(map)) {
+    const tick = document.createElement("div");
+    tick.className = "bp-v-netmap-tick";
+    tick.style.bottom = `${k.at * 100}%`;
+    tick.textContent = k.text;
+    scale.append(tick);
+  }
+  box.append(scale);
+  return box;
+}
+
 export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
   open: (kind: string, threadId: string, target?: { path?: string; line?: number }) => void;
   close: () => void;
   reconcileHas: (has: RailHas) => void;
   refreshHeader: () => void;
+  showProbe: (probe: string) => void;
+  showNetMap: (map: NetMap | null) => void;
+  showHeatFilm: (film: HeatFilm | null) => void;
 } {
   const header = document.createElement("div");
   header.className = "bp-vh";
@@ -302,7 +339,30 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
   infoEl.className = "bp-v-info";
   infoEl.hidden = true;
 
-  stageWrap.append(stage, overlayEl, layersPop, infoEl);
+  /** The net's map asked for in the Power panel: every board drawn here shows it, with its legend. */
+  let netMap: NetMap | null = null;
+  const legendSlot = document.createElement("div");
+  /** How the board warms, asked for in the Power panel: played on the 3D board. */
+  let film: HeatFilm | null = null;
+  let filmStop: (() => void) | null = null;
+  const filmSlot = document.createElement("div");
+  function drawFilm(): void {
+    filmStop?.();
+    filmStop = null;
+    const v = solid3d;
+    v?.setHeat(film);
+    if (!film || !v) { filmSlot.replaceChildren(); return; }
+    const bar = filmBar(film, (s) => v.setHeatTime(s), () => { film = null; drawFilm(); });
+    filmStop = bar.stop;
+    filmSlot.replaceChildren(bar.el);
+  }
+  function drawNetMap(): void {
+    const on = !!netMap && !!plot2d && (page === "board" || page === "split");
+    plot2d?.setNetMap(on ? netMap : null);
+    legendSlot.replaceChildren(...(on && netMap ? [netMapLegend(netMap, isLight())] : []));
+  }
+
+  stageWrap.append(stage, overlayEl, layersPop, infoEl, legendSlot, filmSlot);
 
   const historyBarEl = document.createElement("div");
   historyBarEl.className = "bp-history-bar";
@@ -876,6 +936,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
   const themeObs = new MutationObserver(() => {
     const light = isLight();
     plot2d?.setTheme(light);
+    drawNetMap();
     solid3d?.setTheme(light);
     scWebEmbed?.setTheme(light);
     activeTerm?.setTheme(light);
@@ -1402,7 +1463,11 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     } catch {}
   }
 
+  /** What is lit, by name: a new frame numbers its items again, so the matches are asked for again (`relight`). */
+  let litBy: Array<[string, string]> = [];
+
   function clearProbe(): void {
+    litBy = [];
     infoEl.hidden = true;
     infoEl.replaceChildren();
     plot2d?.setHighlights([]);
@@ -1520,13 +1585,51 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
           for (const m of probe.matches) allMatches.push(m);
         }
       }
+      litBy = queries;
       plot2d?.setHighlights(allMatches);
     } catch {
       clearProbe();
     }
   }
 
+  /** The board was saved: light the same net or part on the new frame. The old frame's indices would light other copper. */
+  async function relight(): Promise<void> {
+    const by = litBy;
+    const key = Array.from(activeKeys)[0] || "";
+    if (!by.length || !key) return;
+    const target = plot2d;
+    target?.setHighlights([]);
+    const matches: [number, number][] = [];
+    try {
+      for (const [name, value] of by) {
+        const probe = await api.hub.rpc<{ matches?: [number, number][] }>("viewer.probe", { key, name, value });
+        matches.push(...(probe.matches ?? []));
+      }
+    } catch { return; }
+    if (by === litBy && target === plot2d) target?.setHighlights(matches);
+  }
+
+  /** A net or part the hub lit (a press in a panel): its card, and its copper or the part here. The schematic finds it through the board's drawing (`g`). */
+  async function showProbe(info: string): Promise<void> {
+    const key = Array.from(activeKeys)[0] || "";
+    const field = (k: string): string => info.split(";").find((f) => f.startsWith(k + "="))?.slice(k.length + 1) ?? "";
+    const net = field("net"), ref = field("ref");
+    if (!key || !(net || ref)) return;
+    const board = field("g");
+    const name = ref ? "ref" : "net";
+    const value = ref || (key.startsWith("0|") || !board ? net : board + net);
+    const gen = watchGen;
+    try {
+      const probe = await api.hub.rpc<{ matches?: [number, number][] }>("viewer.probe", { key, name, value });
+      if (gen !== watchGen) return;
+      renderProbeCard(info);
+      litBy = [[name, value]];
+      plot2d?.setHighlights(probe.matches ?? []);
+    } catch { /* the panel's own answer said it */ }
+  }
+
   function clearStage(): void {
+    litBy = [];
     activePane?.destroy();
     activePane = null;
     activeTerm?.destroy();
@@ -1538,6 +1641,10 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     clearTimeout(sceneReload);
     plot2d?.destroy();
     plot2d = null;
+    legendSlot.replaceChildren();
+    filmStop?.();
+    filmStop = null;
+    filmSlot.replaceChildren();
     capture?.destroy();
     capture = null;
     solid3d?.destroy();
@@ -1896,11 +2003,12 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
         stage.append(pair);
         plot2d = new Plot2DViewer(board, { onPick: hit => void onPick2D(hit) });
         plot2d.setTheme(light);
+        drawNetMap();
       }
       const pcb = studioBoard(selectedPath, filesInfo.pcb);
       // SexyRendr first. Published packages do not carry it, so a hub without it
       // comes back here with `legacy` and gets the plain 3D board.
-      if (!legacy && filesInfo.sexcrandr && pcb) {
+      if (!legacy && !film && filesInfo.sexcrandr && pcb) {
         const mod = await loadKicadEditorMod().catch(e => {
           if (gen === watchGen) setOverlay("error", String(e), true);
           return null;
@@ -1920,6 +2028,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
         if (!SolidCtor || gen !== watchGen) return;
         solid3d = createSolidViewer(SolidCtor, model);
         renderSolidBar();
+        drawFilm();
       }
     } else if (page === "board" || page === "schematic" || page === "gerbers") {
       plot2d = new Plot2DViewer(stage, {
@@ -1941,6 +2050,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
         },
       });
       plot2d.setTheme(light);
+      drawNetMap();
       if (page === "board" || page === "schematic") {
         mountKicadEditorIfNeeded();
       }
@@ -2109,6 +2219,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
       }
       liveFrame = null;
       plot2d.setFrame(frame);
+      void relight();
       const present = plot2d.presentMask();
       if (present !== layerPresent && isLayerPage(page)) {
         layerPresent = present;
@@ -2202,6 +2313,14 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     },
     refreshHeader() {
       if (page) renderHeader();
+    },
+    showProbe(probe: string) { void showProbe(probe); },
+    showNetMap(map: NetMap | null) { netMap = map; drawNetMap(); },
+    showHeatFilm(next: HeatFilm | null) {
+      film = next;
+      if (!film || (solid3d && (page === "3d" || page === "split"))) { drawFilm(); return; }
+      // the 3D page shows another renderer, or has not drawn yet: it starts again on the one that can show the film
+      if (page === "3d" || page === "split") void startWatch(false, true);
     },
     close() {
       watchGen++;

@@ -2016,6 +2016,18 @@ body.bp-resizing iframe {
 .bp-mgmt-read-link { color: var(--faint); text-decoration: none; }
 .bp-mgmt-read-link:hover { color: var(--text); text-decoration: underline; }
 .bp-mgmt-faint { color: var(--faint); font-size: 11px; }
+.bp-power-head { padding: 4px 8px; font-size: 11px; border-bottom: 1px solid var(--line); }
+.bp-power-num, .bp-power-load { flex: none; width: 66px; text-align: right; white-space: nowrap; }
+.bp-power-load { width: 44px; }
+.bp-power-detail { display: flex; flex-direction: column; gap: 2px; padding-top: 4px; font-size: 11px; }
+.bp-power-detail > button { align-self: flex-end; }
+.bp-thermal { display: flex; flex-direction: column; gap: 2px; padding: 4px 8px 6px; border-bottom: 1px solid var(--line); font-size: 11px; }
+.bp-thermal-hottest { color: var(--text); font-size: 12px; }
+.bp-heat-ref { flex: none; }
+.bp-heat-lacks { text-align: right; }
+.bp-heat-acts { display: flex; justify-content: flex-end; gap: 8px; }
+.bp-power-map { display: flex; align-items: center; gap: 6px; padding: 4px 0; }
+.bp-power-map > span { margin-right: 4px; }
 .bp-mgmt-note { padding: 8px 10px; border-bottom: 1px solid var(--line); font-size: 11px; }
 .bp-mgmt-pill { font-size: 10px; padding: 1px 5px; border: 1px solid var(--line); color: var(--dim); }
 .bp-mgmt-pill.accent { border-color: var(--accent); color: var(--accent); }

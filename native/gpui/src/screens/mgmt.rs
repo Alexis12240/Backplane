@@ -11,7 +11,7 @@ use std::{collections::HashMap, time::{Duration, Instant}};
 
 /// A panel's client side: drawn from the hub's `mgmt.<id>.<digest>` value (`data`; Null until it arrives).
 pub struct View { pub id: &'static str, pub body: fn(&mut Backplane, &Value, bool, &mut Context<Backplane>) -> AnyElement }
-pub const VIEWS: &[View] = &[View { id: "bom", body: super::mgmt_bom::body }, View { id: "fab", body: super::mgmt_fab::body }, View { id: "checks", body: super::mgmt_checks::body }, View { id: "life", body: super::mgmt_life::body }, View { id: "plan", body: super::mgmt_plan::body }];
+pub const VIEWS: &[View] = &[View { id: "bom", body: super::mgmt_bom::body }, View { id: "fab", body: super::mgmt_fab::body }, View { id: "checks", body: super::mgmt_checks::body }, View { id: "power", body: super::mgmt_power::body }, View { id: "life", body: super::mgmt_life::body }, View { id: "plan", body: super::mgmt_plan::body }];
 
 /// The `mgmt.watch` answer's tag range (Command::Ask): a fresh tag per request rejects stale answers after rapid board switches.
 pub const WATCH_TAG_BASE: u64 = 0x6d67_0000;
@@ -48,6 +48,12 @@ pub struct Mgmt {
     pub checks: super::mgmt_checks::State,
     pub bom: super::mgmt_bom::Ui,
     pub life: super::mgmt_life::Ui,
+    /// the row pressed in the Power panel: "net" or "ref", and its name
+    pub power_sel: Option<(&'static str, String)>,
+    /// its map over the board (screens/netmap.rs)
+    pub power_map: super::netmap::State,
+    /// the film of how its board warms (viewers/heatfilm.rs): the temperature it is of, the project, and the film once it is here
+    pub power_film: Option<(Value, String, Option<std::sync::Arc<crate::viewers::heatfilm::Film>>)>,
     /// a plan review link pressed (screens/linkroute.rs `Route::Plan`): its board (from the project folder), when, and whether that board was picked
     pub plan_next: Option<(String, Instant, bool)>,
     pub plan_sel: Option<String>,
@@ -141,7 +147,7 @@ fn want(app: &mut Backplane, project: &str) {
     let tag = next_watch_tag();
     app.screens.mgmt.asked = project.to_string();
     app.screens.mgmt.watch_tag = tag;
-    if app.screens.mgmt.project != project { app.screens.mgmt.digest.clear(); app.screens.mgmt.bom = Default::default(); app.screens.mgmt.checks.reset(); app.screens.mgmt.error.clear(); app.screens.mgmt.plan_sel = None; app.screens.mgmt.plan_stackup_open = false; app.screens.mgmt.plan_ui.reset(); }
+    if app.screens.mgmt.project != project { app.screens.mgmt.digest.clear(); app.screens.mgmt.bom = Default::default(); app.screens.mgmt.checks.reset(); app.screens.mgmt.error.clear(); app.screens.mgmt.power_sel = None; app.screens.mgmt.power_map = Default::default(); app.screens.mgmt.plan_sel = None; app.screens.mgmt.plan_stackup_open = false; app.screens.mgmt.plan_ui.reset(); }
     let _ = app.tx.try_send(Command::Ask("mgmt.watch".into(), json!({"project": project}), tag));
 }
 /// `mgmt.watch`'s answer: the project's digest (what its info keys end in).
@@ -160,6 +166,7 @@ pub fn answered(app: &mut Backplane, id: u64, reply: &Value, cx: &mut Context<Ba
 pub fn set(app: &mut Backplane, want: Value, patch: Value, cx: &mut Context<Backplane>) {
     let m = &mut app.screens.mgmt;
     if m.project.is_empty() { return }
+    if want["open"] != "power" { m.power_map = Default::default() }
     m.pending = Some((want, Instant::now()));
     let mut p = patch; p["project"] = json!(m.project.clone());
     let _ = app.tx.try_send(Command::Rpc("mgmt.panel".into(), Secret(p), "mgmt"));
@@ -201,6 +208,7 @@ pub fn controls(thread: &Value, m: &Mgmt) -> Vec<(String, String, String)> {
     v.extend(super::mgmt_bom::controls(m));
     v.extend(super::mgmt_life::controls(m));
     v.extend(super::mgmt_fab::controls(m));
+    v.extend(super::mgmt_power::controls(m));
     v.extend(super::mgmt_plan::controls(m));
     v.extend(super::mgmt_checks::controls(m));
     v
@@ -211,6 +219,7 @@ pub fn act(app: &mut Backplane, a: &str, cx: &mut Context<Backplane>) {
     else if let Some(s) = a.strip_prefix("dock:") { dock(app, s, cx) }
     else if let Some(b) = a.strip_prefix("bom:") { super::mgmt_bom::act(app, b, cx) }
     else if let Some(b) = a.strip_prefix("fab:") { super::mgmt_fab::act(app, b, cx) }
+    else if let Some(b) = a.strip_prefix("power:") { super::mgmt_power::act(app, b, cx) }
     else if let Some(b) = a.strip_prefix("plan:") { super::mgmt_plan::act(app, b, cx) }
     else if let Some(b) = a.strip_prefix("checks:") { super::mgmt_checks::act(app, b, cx) }
     else if let Some(b) = a.strip_prefix("life:") { super::mgmt_life::act(app, b, cx) }

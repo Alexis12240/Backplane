@@ -719,6 +719,7 @@ fn catalog(overrides: &Map) -> Vec<Value> {
                 "Review parts and stock beside the design",
             ),
             "mgmt-checks" => ("Design checks", "Inspect electrical and layout violations"),
+            "mgmt-power" => ("Power", "See voltage drop and loss in each net's copper"),
             "mgmt-life" => ("Lifecycle", "Review availability and replacement parts"),
             "mgmt-fab" => ("Fabrication", "Inspect manufacturing options and outputs"),
             "mgmt-plan" => ("Plan", "Review the project plan beside the design"),

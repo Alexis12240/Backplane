@@ -3,6 +3,8 @@
 // `mountViewerPane` answers at once; what is asked of the pane before its code is here is kept and done when it is.
 import type { RailHas, ViewerHostApi, ViewerMountFn } from "../app";
 import { t } from "../i18n";
+import type { NetMap } from "./net-map";
+import type { HeatFilm } from "./heat-film";
 
 type Mount = (container: HTMLElement, api: ViewerHostApi) => Required<ReturnType<ViewerMountFn>>;
 type Load = (attempt: number) => Promise<{ mountViewerPane: Mount }>;
@@ -24,6 +26,8 @@ function loadPane(load: Load): Promise<Mount> {
 /** `ready` runs once the pane's own elements are in `container`. `load` is the tests'. */
 export function mountViewerPane(container: HTMLElement, api: ViewerHostApi, ready?: () => void, load: Load = fetchChunk): ReturnType<Mount> {
   let pane: ReturnType<Mount> | null = null;
+  let netMap: NetMap | null = null;
+  let film: HeatFilm | null = null;
   let waiting: Parameters<ReturnType<Mount>["open"]> | null = null;
   let has: RailHas | null = null;
   let state: "" | "loading" | "failed" = "";
@@ -73,6 +77,8 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi, read
     loadPane(load).then((mount) => {
       state = "";
       pane = mount(container, api);
+      if (netMap) pane.showNetMap(netMap);
+      if (film) pane.showHeatFilm(film);
       ready?.();
       if (!waiting) return; // closed meanwhile
       pane.open(...waiting);
@@ -106,5 +112,8 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi, read
       if (pane) pane.reconcileHas(h); else has = h;
     },
     refreshHeader() { pane?.refreshHeader(); },
+    showProbe(probe) { pane?.showProbe(probe); },
+    showNetMap(map) { netMap = map; pane?.showNetMap(map); },
+    showHeatFilm(next) { film = next; pane?.showHeatFilm(next); },
   };
 }

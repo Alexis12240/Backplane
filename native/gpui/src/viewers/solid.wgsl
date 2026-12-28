@@ -3,10 +3,14 @@
 // from the colour. raster.rs is the same model in Rust; the test `gpu_and_cpu_agree` holds them together.
 struct Params { eye: vec4<f32>, right: vec4<f32>, up: vec4<f32>, fwd: vec4<f32>, proj: vec4<f32>, bg: vec4<f32>, bg2: vec4<f32> }
 var<uniform> params: Params;
+// group: the fade group, and over it, in the high half, the part's place in its frame from 1 (0: none)
 struct Vert { px: f32, py: f32, pz: f32, nxy: u32, nz: u32, color: u32, group: u32 }
 var<storage, read> verts: array<Vert>;
 // each group's fade (a part model arriving fades in, 0 to 1); group 0 is the board, always 1
 var<storage, read> fades: array<f32>;
+// the board's heat (heatfilm.rs `pack`): columns (0: none), rows, left, top (mm, y down), a cell's size, the height between the faces, the scale's
+// length (K), how many shades; the shades (sRGB); the front's rises and the back's; where each group's parts begin; the parts' rises
+var<storage, read> heat: array<f32>;
 
 struct Out {
   @invariant @builtin(position) clip: vec4<f32>,
@@ -14,6 +18,8 @@ struct Out {
   @location(1) n: vec3<f32>,
   @location(2) @interpolate(flat) color: u32,
   @location(3) @interpolate(flat) fade: f32,
+  @location(4) @interpolate(flat) rise: f32, // a part's, K; under 0: the board, or a part whose rise is not known
+  @location(5) @interpolate(flat) part: u32,
 }
 
 @vertex fn vs_model(@builtin(vertex_index) i: u32) -> Out {
@@ -27,7 +33,13 @@ struct Out {
   o.p = p;
   o.n = vec3<f32>(unpack2x16snorm(v.nxy), unpack2x16snorm(v.nz).x);
   o.color = v.color;
-  o.fade = fades[v.group];
+  o.fade = fades[v.group & 0xffffu];
+  o.part = v.group >> 16u;
+  o.rise = -1.0;
+  if (heat[0] > 0.0 && o.part > 0u) {
+    let groups = 8u + u32(heat[7]) * 3u + u32(heat[0]) * u32(heat[1]) * 2u;
+    o.rise = heat[u32(heat[groups + (v.group & 0xffffu)]) + o.part - 1u];
+  }
   return o;
 }
 
@@ -78,6 +90,26 @@ fn studio(R: vec3<f32>, rough: f32, metal: f32) -> vec3<f32> {
   return vec3<f32>(baffle * mix(0.22, 1.0, metal)) + vec3<f32>(1.75, 1.68, 1.56) * key + vec3<f32>(0.72, 0.82, 0.96) * fill + vec3<f32>(0.55, 0.58, 0.62) * lower + vec3<f32>(0.86, 0.83, 0.78) * face * mix(0.16, 1.0, metal);
 }
 
+fn face(i: u32, j: u32, at: u32) -> f32 { return heat[at + j * u32(heat[0]) + i]; }
+fn board_rise(p: vec3<f32>) -> f32 {
+  let last = vec2<f32>(heat[0] - 1.0, heat[1] - 1.0);
+  let q = clamp(vec2<f32>(p.x - heat[2], -p.y - heat[3]) / heat[4] - 0.5, vec2<f32>(0.0), last);
+  let a = vec2<u32>(q); let b = min(a + 1u, vec2<u32>(last)); let f = q - vec2<f32>(a);
+  var at = 8u + u32(heat[7]) * 3u;
+  if (p.z <= heat[5]) { at += u32(heat[0]) * u32(heat[1]); }
+  return mix(mix(face(a.x, a.y, at), face(b.x, a.y, at), f.x), mix(face(a.x, b.y, at), face(b.x, b.y, at), f.x), f.y);
+}
+fn as_srgb(c: vec3<f32>) -> vec3<f32> { return select(1.055 * pow(max(c, vec3<f32>(1e-6)), vec3<f32>(1.0 / 2.4)) - 0.055, 12.92 * c, c <= vec3<f32>(0.0031308)); }
+fn as_linear(c: vec3<f32>) -> vec3<f32> { return select(pow((max(c, vec3<f32>(0.0)) + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045)); }
+fn shade(k: u32) -> vec3<f32> { return vec3<f32>(heat[8u + k * 3u], heat[9u + k * 3u], heat[10u + k * 3u]); }
+// heatfilm.rs `over`: what is hot shines, and what has not warmed looks as it is
+fn heated(rgb: vec3<f32>, rise: f32, light: f32) -> vec3<f32> {
+  let way = clamp(rise / heat[6], 0.0, 1.0);
+  let q = way * (heat[7] - 1.0); let k = min(u32(q), u32(heat[7]) - 2u);
+  let hot = mix(shade(k), shade(k + 1u), q - f32(k)) * mix(0.35 + 0.72 * light, 1.05, smoothstep(0.45, 1.0, way));
+  return as_linear(clamp(mix(as_srgb(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0))), hot, smoothstep(0.6, 9.0, rise) * 0.93), vec3<f32>(0.0), vec3<f32>(1.0)));
+}
+
 @fragment fn fs_model(i: Out) -> @location(0) vec4<f32> {
   // params.proj.w is the pass: 0 the model at rest (a fading part is not in it), 1 the fading parts only (over all the rest)
   if ((params.proj.w > 0.5) != (i.fade < 1.0) || i.fade <= 0.0) { discard; }
@@ -103,5 +135,10 @@ fn studio(R: vec3<f32>, rough: f32, metal: f32) -> vec3<f32> {
   rgb += studio(R, rough, metal) * fresnel(f0, nv) * (1.0 - rough * 0.35);
   rgb += studio(R, 0.12, 0.0) * fresnel(vec3<f32>(0.048), nv) * coat * 0.95;
   rgb = rgb / (vec3<f32>(1.0) + max(rgb - vec3<f32>(0.8), vec3<f32>(0.0)) * 0.28); // a soft shoulder for highlights
+  if (heat[0] > 0.0) {
+    var rise = i.rise;
+    if (i.part == 0u) { rise = board_rise(i.p); }
+    rgb = heated(rgb, rise, 0.42 + 0.45 * max(dot(N, key), 0.0) + 0.18 * max(dot(N, fill), 0.0));
+  }
   return vec4<f32>(rgb, (1.0 - f32(clear) / 255.0) * i.fade);
 }

@@ -230,6 +230,8 @@ pub fn compact_tools_for_frontier(
             "kicad_bring_back",
             "kicad_export10",
             "kicad_sim",
+            "kicad_copper",
+            "kicad_heat",
             "plan_get",
             "plan_propose",
             "plan_update",

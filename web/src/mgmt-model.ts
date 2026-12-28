@@ -3,6 +3,9 @@
 // All tab order, badges, counts, and rows come from the hub's `mgmt.*` and `kicad.checks.*`
 // info frames; this module only formats and filters what the hub sends.
 
+import { inUnit } from "./units";
+export { inUnit, threeDigits } from "./units";
+
 export interface MgmtPanelTab {
   id: string;
   label: string;
@@ -359,7 +362,90 @@ export interface FabInfo {
   limits?: FabLimit[];
 }
 
-const KNOWN_PANELS = new Set(["bom", "checks", "life", "plan", "fab"]);
+export interface PowerRow {
+  net: string;
+  source?: string;
+  amps?: number;
+  status?: "computed" | "not_computed" | "error";
+  tone?: "" | "warn" | "bad" | "faint";
+  reason?: string;
+  drop_mv?: number;
+  loss_w?: number;
+  load?: number;
+  loads?: Array<{ pad: string; amps: number; drop_mv: number }>;
+  more_loads?: number;
+  most_loaded?: { what: string; amps: number; limit_amps: number } | null;
+  over?: number;
+  warnings?: string[];
+  copper_c?: number;
+  plating_um?: number;
+}
+
+export interface PowerInfo {
+  badge?: { n?: number; tone?: string };
+  board?: string;
+  ask?: string;
+  more?: number;
+  rows?: PowerRow[];
+  heat?: { ask?: string; more?: number; rows?: HeatRow[] };
+  /** Null while nothing that gives off heat was asked about. */
+  thermal?: BoardHeat | null;
+}
+/** The whole board's estimated temperature (native/host/src/kicad/thermal.rs). */
+export interface BoardHeat {
+  status?: "estimated" | "missing_data" | "error";
+  reason?: string;
+  missing?: HeatNeed[];
+  ambient_c?: number;
+  hottest_c?: number;
+  range_c?: [number, number];
+  parts_w?: number;
+  copper_w?: number;
+  out_w?: number;
+  /** The parts and nets that have no watts to count. */
+  left_out?: string[];
+  left_out_more?: number;
+  warnings?: string[];
+}
+
+/** What a part's estimate needs, by the ids the hub names a gap with. */
+export type HeatNeed = "ambient" | "power" | "resistance";
+
+/** A part's temperature, estimated by the hub (kicad/heat.rs). */
+export interface HeatRow {
+  ref: string;
+  status?: "estimated" | "missing_data" | "error";
+  tone?: "" | "warn" | "bad" | "faint";
+  reason?: string;
+  ambient_c?: number;
+  watts?: number;
+  watts_from?: string;
+  rth_k_w?: number;
+  rth_range?: [number, number];
+  rth_from?: string;
+  limit_c?: number;
+  junction_c?: number;
+  junction_range_c?: [number, number];
+  over_limit?: "no" | "maybe" | "yes" | "unknown";
+  missing?: HeatNeed[];
+  ask?: string;
+}
+
+export function loadPercent(load: number): string {
+  return load > 0 && load < 0.01 ? "<1%" : `${Math.round(load * 100)}%`;
+}
+/** A row's volts lost, watts and share of the limit; null when the hub has no numbers for it. */
+export function powerNumbers(r: PowerRow): [string, string, string] | null {
+  if (r.status !== "computed" || typeof r.drop_mv !== "number" || typeof r.loss_w !== "number" || typeof r.load !== "number") return null;
+  return [inUnit(r.drop_mv / 1000, "V"), inUnit(r.loss_w, "W"), loadPercent(r.load)];
+}
+
+/** A part's estimate as shown, whole degrees; null when the hub has none for it. */
+export function heatEstimate(r: HeatRow): string | null {
+  return r.status === "estimated" && typeof r.junction_c === "number" ? `≈ ${Math.round(r.junction_c)} °C` : null;
+}
+
+const KNOWN_PANELS = new Set(["bom", "checks", "power", "life", "plan", "fab"]);
 
 export function mgmtPanelsOf(state: MgmtStateInfo | null | undefined): MgmtPanelTab[] {
   if (!state || !Array.isArray(state.panels)) return [];

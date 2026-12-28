@@ -2030,7 +2030,7 @@ impl PolicyState {
             }
 
             // Hardware / KiCad / Altium / SolidCraft / Plan
-            "viewer_show" | "viewer_render" | "kicad_ipc_status" | "altium_status"
+            "viewer_show" | "viewer_render" | "kicad_ipc_status" | "kicad_copper" | "kicad_heat" | "altium_status"
             | "review_comments" | "plan_get" | "fab_profile" | "gerber_verify" => {
                 self.check_capability(Capability::BoardsRead)
             }
@@ -2526,6 +2526,8 @@ impl PolicyState {
 
             // Hardware: parts, boards, orders
             "kicad.blood.review_focus" if params["clear"] == true => self.check_capability(Capability::BoardsWrite),
+            "mgmt.power.show" | "mgmt.power.map" | "mgmt.power.film" => self.check_capability(Capability::BoardsRead),
+            "mgmt.power.forget" => self.check_capability(Capability::BoardsWrite),
             "mgmt.bom.alts" | "mgmt.life.part" => self.check_capability(Capability::PartsRead),
             "mgmt.bom.edit" => self.check_capability(Capability::PartsWrite),
             "review.release" => self.check_capability(Capability::PartsRelease),

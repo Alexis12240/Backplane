@@ -577,7 +577,9 @@ impl Mcp {
         if has_design || greenfield || hw_intent { always_load(&mut tools, "kicad_edit"); always_load(&mut tools, "viewer_render"); }
         if has_design {
             // and `kicad_sim` (kicad/ksim.rs) where the KiCad runtime simulates
-            if crate::files::kicad::ksim_tool::available(ag).await { tools.push(crate::files::kicad::ksim_tool::def()) } }
+            if crate::files::kicad::ksim_tool::available(ag).await { tools.push(crate::files::kicad::ksim_tool::def()) }
+            // and `kicad_copper` (kicad/copper.rs) and `kicad_heat` (kicad/heat.rs), which need only the saved board
+            tools.extend([crate::files::kicad::copper::def(), crate::files::kicad::heat::def()]) }
         // SolidCraft's tools (agents/solidcad.rs): all of them where the project has something mechanical (or nothing yet), else the two entry tools
         if let Some(cad) = super::solidcad::get() { cad.filter(thread, &mut tools, most).await }
         tools.extend(super::blender::tools());
@@ -785,6 +787,8 @@ impl Mcp {
                 }
             }
             "kicad_ipc_status" => match crate::files::kicad::ipc::kicad_ipc_status_in(&ag.hub, Some(thread), &crate::files::kicad::canonical::route(sv(&a, "path"))).await { Ok(v) => (true, v), Err(e) => fail(&e) },
+            "kicad_copper" => crate::files::kicad::powerpanel::tool(&ag.hub, &a).await,
+            "kicad_heat" => crate::files::kicad::powerpanel::heat_tool(&ag.hub, &a).await,
             "kicad_export10" => crate::files::export10::mcp(&ag.hub, thread, &crate::files::kicad::canonical::route(sv(&a, "path")), a.get("force").and_then(Value::as_bool).unwrap_or(false)).await,
             "settings_inspect" => crate::settings::proposal::tool_inspect(&ag.hub, &ag.host.models).await,
             "settings_propose" => { let now = now_s(); let id = hub_id("settings", now, ag.seq_n()); crate::settings::proposal::tool_propose(ag, thread, &ag.host.models, &a, now, &id).await }

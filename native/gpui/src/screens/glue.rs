@@ -892,6 +892,7 @@ impl Backplane {
             crate::viewers::solid::SolidEvent::Refine(key, at, r) => { let _ = this.tx.try_send(Command::Rpc("kicad.refine".into(), super::settings::Secret(serde_json::json!({"key": key, "at": at, "r": r})), "refine")); }
             // a part clicked on the board's model: the board's probe, lit on the schematic and the board as a tap there is
             crate::viewers::solid::SolidEvent::Pick(r) => super::plotview::probe_part(this, r),
+            crate::viewers::solid::SolidEvent::FilmClosed => { this.screens.mgmt.power_film = Default::default(); this.ui_epoch += 1; cx.notify(); }
         }).detach();
     }
 

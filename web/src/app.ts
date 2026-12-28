@@ -97,6 +97,8 @@ import { ViewerPopoutHost, canPopOut, runPopoutWindow } from "./viewer-popout";
 import { overflowEdges } from "./overflow-edges";
 import { parsePopoutHash, popoutTabs, type PopoutSpec } from "./viewer-popout-model";
 import { mountViewerPane } from "./viewers/viewer-lazy";
+import type { NetMap } from "./viewers/net-map";
+import type { HeatFilm } from "./viewers/heat-film";
 
 // What the viewer pane's chunk takes from this one instead of a second copy (build.ts VIEWER_SHARED)
 export { folderSilent, onLocaleChange, t, trs } from "./i18n";
@@ -140,6 +142,11 @@ export type ViewerMountFn = (el: HTMLElement, api: ViewerHostApi) => {
   close: () => void;
   reconcileHas?: (has: RailHas) => void;
   refreshHeader?: () => void;
+  /** Lights the hub's board probe (kicad/xprobe.rs `probe_text`: "net GND;net=GND;g=<board>\u0001") on the drawing shown. */
+  showProbe?: (probe: string) => void;
+  /** Paints a net's map (kicad/copper_map.rs) over the board, or takes it away. */
+  showNetMap?: (map: NetMap | null) => void;
+  showHeatFilm?: (film: HeatFilm | null) => void;
 };
 
 type SubId = number | string;
@@ -547,6 +554,8 @@ function mountApp(): void {
   let viewerWidthPx: number | null = null;
   let viewerController: ReturnType<ViewerMountFn> | null = null;
   let secondaryViewerController: ReturnType<ViewerMountFn> | null = null;
+  /** The net's map on show: a viewer opened later shows it too. */
+  let netMap: NetMap | null = null;
   // a viewer popped out into a window of its own (viewer-popout.ts): one at a time, kept in step with this window
   const popout = new ViewerPopoutHost({
     onChange: (st) => {
@@ -1486,6 +1495,19 @@ function mountApp(): void {
     getThreadId: () => selectedThreadId,
     getThreadGen: () => threadGen,
     onSendText: (text) => { void sendMessage(text); },
+    onProbe: (probe) => {
+      viewerController?.showProbe?.(probe);
+      secondaryViewerController?.showProbe?.(probe);
+    },
+    onNetMap: (map) => {
+      netMap = map;
+      viewerController?.showNetMap?.(map);
+      secondaryViewerController?.showNetMap?.(map);
+    },
+    onHeatFilm: (film) => {
+      if (film && activeRailKind !== "3d" && activeRailKind !== "split") openViewer("3d");
+      viewerController?.showHeatFilm?.(film);
+    },
     onInsertDraft: (text) => {
       const body = text.trim();
       if (!body) return;
@@ -2488,6 +2510,7 @@ function mountApp(): void {
       });
     }
     // PR #1367 rule (3): direct destination open replaces active watch without a separate stop first.
+    viewerController.showNetMap?.(netMap);
     viewerController.open(kind, targetThread, target);
     viewerController.refreshHeader?.();
     scheduleRailRefresh();
@@ -2518,6 +2541,7 @@ function mountApp(): void {
         ...(popout.supported ? { popOut: (k: string, tg?: { path?: string }) => popOutViewer(k, tg, true) } : {}),
       });
     }
+    secondaryViewerController.showNetMap?.(netMap);
     secondaryViewerController.open(kind, targetThread);
     secondaryViewerController.refreshHeader?.();
   }
@@ -4277,6 +4301,12 @@ function mountPopoutApp(spec: PopoutSpec): void {
       getThreadGen: () => threadGen,
       onSendText: papi.sendText,
       onInsertDraft: papi.insertDraft,
+      onProbe: (probe) => ctl.showProbe(probe),
+      onNetMap: (map) => ctl.showNetMap(map),
+      onHeatFilm: (film) => {
+        if (film && curKind !== "3d" && curKind !== "split") openPage("3d");
+        ctl.showHeatFilm(film);
+      },
       onOpenChange: (open) => mainRow.classList.toggle("bp-has-mgmt", open),
     });
     const watchStrip = async (): Promise<void> => {
