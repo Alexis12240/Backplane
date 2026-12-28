@@ -115,10 +115,10 @@ async fn panel(hub: &Arc<Hub>, pro: &str, ok: impl Fn(&Value) -> bool) -> Value 
     let mut all = heat.clone(); all["rth_k_w"] = json!(45); assert!(heat_tool(&hub, &all).await.0);
     let done = panel(&hub, &pro, |v| v["heat"]["rows"][0]["status"] == "estimated").await["heat"]["rows"].clone();
     assert_eq!((done.as_array().unwrap().len(), done[0]["junction_c"].as_f64()), (1, Some(66.0)));
-    // the part's watts and the net's loss warm the whole board, whose map needs no net
+    // the net's loss warms the whole board, whose map needs no net; U1 has no pad on this board, so its watts are named as left out
     let warm = panel(&hub, &pro, |v| v["thermal"]["status"] == "estimated").await["thermal"].clone();
     let lost = first["rows"][0]["loss_w"].as_f64().unwrap();
-    assert!((warm["in_w"].as_f64().unwrap() - 0.8 - lost).abs() < 2e-3 && warm["balance_pct"].as_f64().unwrap() < 1.0, "{warm}");
+    assert!((warm["in_w"].as_f64().unwrap() - lost).abs() < 2e-3 && warm["left_out"] == json!(["U1"]) && warm["balance_pct"].as_f64().unwrap() < 1.0, "{warm}");
     let m = PowerRpc.call(&hub, &Caller { gen: "g".into(), client: 1 }, &json!(1), "mgmt.power.map", &json!({"project": pro, "kind": "temperature"})).await.remove(0)["result"].clone();
     assert_eq!((m["net"].as_str(), m["kind"].as_str(), &m["peak"]), (Some(""), Some("temperature"), &warm["hottest_c"]), "{m}");
     let one = |m: &'static str| { let (hub, pro) = (hub.clone(), pro.clone()); async move { PowerRpc.call(&hub, &Caller { gen: "g".into(), client: 1 }, &json!(1), m, &json!({"project": pro, "ref": "U1"})).await.remove(0) } };

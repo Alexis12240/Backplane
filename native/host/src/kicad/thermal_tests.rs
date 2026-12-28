@@ -54,6 +54,27 @@ fn both(f: &Field, p: Pt) -> f64 { let c = f.cell(p).unwrap(); (f.rise[0][c] + f
     let (bare, sewn) = (far(0), far(9));
     assert!(sewn.0 < bare.0 && sewn.1 > bare.1, "{bare:?} {sewn:?}");
 }
+/// Even heat warms the board as one lump: ΔT(1 - e^(-t/τ)), τ what it holds over what its faces give.
+#[test] fn thermal_a_board_warms_with_its_own_time() {
+    let b = solid(20.0, 20.0);
+    let spots: Vec<Spot> = (0..400).map(|i| Spot { layer: i % 2, at: [(i % 20) as f64 + 0.5, (i / 20) as f64 + 0.5], watts: 0.4 / 400.0 }).collect();
+    let (rise, tau) = (0.4 / (2.0 * 10.0 * 4e-4), (C_LAMINATE * 1.5e-3 + C_CU * 70e-6) / 20.0);
+    let at: Vec<f64> = (0..48).map(|i| 0.5 * 1.2f64.powi(i)).collect();
+    let film = march(&b, &spots, &[], 10.0, 1.0, &at).unwrap();
+    for (f, t) in film.iter().zip(&at) { near(both(f, [10.0, 10.0]), rise * (1.0 - (-t / tau).exp()), 0.01, &format!("at {t} s")) }
+    near(film.last().unwrap().hottest().0, solve(&b, &spots, 10.0, 1.0).unwrap().hottest().0, 0.005, "and ends where the steady state is");
+    // parts that take as much as the board does make it twice as slow
+    let heavy: Vec<Spot> = spots.iter().map(|s| Spot { watts: s.watts / 0.4 * tau * 20.0 * 4e-4, ..*s }).collect();
+    near(both(&march(&b, &spots, &heavy, 10.0, 1.0, &at).unwrap()[30], [10.0, 10.0]), rise * (1.0 - (-at[30] / tau / 2.0).exp()), 0.01, "with parts on it");
+}
+/// The place that is heated warms first; a far one later, and never more.
+#[test] fn thermal_the_heat_takes_its_time_to_arrive() {
+    let b = solid(60.0, 10.0);
+    let film = march(&b, &[Spot { layer: 0, at: [2.0, 5.0], watts: 1.0 }], &[], 10.0, 1.0, &[0.0, 1.0, 10.0, 100.0, 1000.0]).unwrap();
+    let (here, there) = (film.iter().map(|f| both(f, [2.0, 5.0])).collect::<Vec<_>>(), film.iter().map(|f| both(f, [55.0, 5.0])).collect::<Vec<_>>());
+    assert!(here[0] == 0.0 && here.windows(2).all(|w| w[0] < w[1]) && here.iter().zip(&there).skip(1).all(|(a, b)| a > b), "{here:?} {there:?}");
+    assert!(there[1] / there[4] < 0.01 && here[1] / here[4] > 0.1, "{here:?} {there:?}");
+}
 #[test] fn thermal_there_is_no_temperature_off_the_board_and_no_heat_is_lost_there() {
     let mut b = solid(20.0, 20.0);
     b.edge.push(rect(5.0, 5.0, 15.0, 15.0));
