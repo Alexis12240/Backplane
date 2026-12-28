@@ -37,9 +37,16 @@ const CASES: [(f64, f64, f64, f64, f64); 12] = [
 #[test] fn an_overloaded_track_is_named() {
     let (b, a) = (board(50.0, OZ, &track(0.0, 0.0, 50.0, 0.0, 0.5, "F.Cu")), q(&[("B.1", 5.0)]));
     let v = answer(&a, &drop(&b, &a).unwrap());
-    assert_eq!((v["status"].as_str(), v["over_limit"].as_i64(), v["most_loaded"]["limit_amps"].as_f64()), (Some("computed"), Some(1), Some(1.25)), "{v}");
+    assert_eq!((v["status"].as_str(), v["over_limit"].as_i64(), v["most_loaded"]["limit_amps"].as_f64()), (Some("computed"), Some(1), Some(1.40354)), "{v}");
     assert!(v["most_loaded"]["what"].as_str().unwrap().contains("track [P] on F.Cu"), "{v}");
     let a = q(&[("B.1", 1.0)]); assert_eq!(answer(&a, &drop(&b, &a).unwrap())["over_limit"], 0);
+}
+/// Amps for 10 °C in 1 oz copper, mm wide, worked out apart from this code: outer (IPC-2221 for the first two, IPC-2152 after), inner.
+#[test] fn a_limit_is_never_over_ipc_2221_or_ipc_2152() {
+    for (w, outer, inner) in [(0.1, 0.450, 0.225), (0.254, 0.885, 0.443), (0.8, 1.839, 1.017), (2.54, 3.574, 2.350), (10.16, 7.930, 6.422)] {
+        let near = |a: f64, b: f64| assert!((a - b).abs() < 0.002, "{w} mm: {a} is not {b}");
+        near(limit(w * 1e6, OZ_NM, false), outer); near(limit(w * 1e6, OZ_NM, true), inner);
+    }
 }
 #[test] fn parallel_ways_share_the_current_by_their_resistance() {
     // 10 mm straight, and 20 mm round it at the same width
