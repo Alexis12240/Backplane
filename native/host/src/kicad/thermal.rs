@@ -182,6 +182,12 @@ impl Cut {
         }
         Ok(heat)
     }
+    /// The board's own time, s: what it and the parts take to warm over what its faces give.
+    fn time(&self, parts: &[Spot]) -> Result<f64, String> {
+        let holds: f64 = self.holds.iter().sum::<f64>() + parts.iter().map(|s| s.watts).sum::<f64>();
+        let gives: f64 = self.g.iter().filter(|e| e.1 == self.air).map(|e| e.2).sum();
+        if gives > 0.0 { Ok(holds / gives) } else { Err("the board has no face to cool it".into()) }
+    }
     /// The watts that leave by the faces with the nodes `t` over the air.
     fn leaves(&self, t: &[f64]) -> f64 { self.g.iter().filter(|e| e.1 == self.air).map(|e| e.2 * t[e.0]).sum() }
     fn field(&self, t: &[f64], into: f64) -> Field {
@@ -255,7 +261,7 @@ const ROUGH: f64 = 0.05;
 
 /// The heat: each part's watts, the copper's own loss, and what has no watts to count (parts and nets, by name).
 #[derive(Default)]
-pub struct Ask { pub ambient_c: Option<f64>, pub parts: Vec<(String, f64)>, pub copper: Vec<Spot>, pub left_out: Vec<String> }
+pub struct Ask { pub ambient_c: Option<f64>, pub parts: Vec<(String, f64)>, pub copper: Vec<Spot>, pub left_out: Vec<String>, /** each part's highest temperature, °C, where it was given */ pub limits: Vec<(String, f64)> }
 
 /// A part's watts, spread over the copper of its pads on the board's two faces.
 pub fn part_spots(b: &Pcb, name: &str, watts: f64) -> Option<Vec<Spot>> {
@@ -268,6 +274,77 @@ pub fn part_spots(b: &Pcb, name: &str, watts: f64) -> Option<Vec<Spot>> {
     }
     let all: f64 = at.iter().map(|a| a.2).sum();
     (all > 0.0).then(|| at.into_iter().map(|(layer, at, a)| Spot { layer, at, watts: watts * a / all }).collect())
+}
+/// What a part takes to warm for each mm³ of its 3D model, J/K: between epoxy's 1.7 and steel's or copper's 3.5, most of a package being the first.
+const HOLDS_MM3: f64 = 2e-3;
+/// The film's instants, the most cells it has on a face, and the finest.
+const FRAMES: usize = 30;
+const FILM_CELLS: f64 = 16_000.0;
+const FILM_FINEST: f64 = 0.5;
+/// How much over the air a part is when the film first says that it warms, K.
+const WARMS: f64 = 10.0;
+
+/// The film's colours, low to high: matplotlib's magma from where it is light enough to tell the board's shape, as a polynomial.
+fn magma(t: f64) -> u32 {
+    const C: [[f64; 3]; 7] = [[-0.002136485, -0.000749655, -0.005386128], [0.2516605, 0.677523244, 2.494026599], [8.353717279, -3.577719514, 0.314467903], [-27.66873308, 14.26473078, -13.64921319],
+        [52.17613981, -27.94360607, 12.94416944], [-50.76852536, 29.04658282, 4.23415299], [18.65570506, -11.48977351, -5.601961508]];
+    let t = 0.16 + 0.84 * t.clamp(0.0, 1.0);
+    (0..3).fold(0, |all, k| all << 8 | (C.iter().rev().fold(0.0, |v, c| v * t + c[k]).clamp(0.0, 1.0) * 255.0).round() as u32)
+}
+/// How many colours the film's scale is given in; the clients blend between them.
+const SHADES: usize = 33;
+
+/// How the board warms from the air's temperature to its steady state, for the 3D view: the two faces and every part at the same instants.
+/// `volumes`: mm³ of each part's 3D model, for what the part itself takes to warm; the parts with watts that have none are named, for they
+/// are shown warming sooner than they would. `faces` is base64 of little-endian u16, instant by instant, the front's cells and then the
+/// back's, row by row; a cell is `scale` K over the air for each unit. `colors` go evenly from the air's temperature to `high`, and `ticks` are
+/// the numbers on the scale. `events` is what happens, in order.
+pub fn film(file: &[u8], b: &Pcb, ask: &Ask, volumes: &HashMap<String, f64>) -> Result<Value, String> {
+    use base64::Engine;
+    let air = ask.ambient_c.ok_or("the air's temperature is missing")?;
+    let edge = geom::flat(&mesh::outline(&parse::board(file)?).0);
+    let body = body(b, edge, &mut vec![]);
+    let mut spots = ask.copper.clone();
+    for (name, w) in &ask.parts { spots.extend(part_spots(b, name, *w).unwrap_or_default()) }
+    if spots.iter().map(|s| s.watts).sum::<f64>() <= 0.0 { return Err("none of the parts with watts has a pad on the board".into()) }
+    let mut names: Vec<&str> = b.pads.iter().filter_map(|p| p.name.rsplit_once('.')).map(|n| n.0).collect();
+    names.sort(); names.dedup();
+    let pads: Vec<(&str, Vec<Spot>)> = names.into_iter().filter_map(|n| part_spots(b, n, 1.0).map(|s| (n, s))).collect();
+    let parts: Vec<Spot> = pads.iter().filter_map(|(n, s)| volumes.get(*n).map(|v| s.iter().map(move |s| Spot { watts: s.watts * v * HOLDS_MM3, ..*s }))).flatten().collect();
+    let pitch = (geom::area(&geom::even_odd(&body.edge)) / FILM_CELLS).sqrt().clamp(FILM_FINEST, 4.0);
+    // the board as one lump is close to steady after six of its own time; each step is longer than the last, for it slows as it goes
+    let end = 6.0 * cut(&body, STILL, pitch)?.time(&parts)?;
+    let mut at: Vec<f64> = (0..FRAMES).map(|i| end * (1.25f64.powi(i as i32) - 1.0) / (1.25f64.powi(FRAMES as i32 - 1) - 1.0)).collect();
+    at[FRAMES - 1] = end;
+    let frames = march(&body, &spots, &parts, STILL, pitch, &at)?;
+    let of = |s: &[Spot]| -> Vec<f64> { frames.iter().map(|f| air + s.iter().map(|s| s.watts * f.cell(s.at).map_or(0.0, |c| f.rise[s.layer][c])).sum::<f64>()).collect() };
+    let warm: Vec<(&str, Vec<f64>)> = pads.iter().map(|(n, s)| (*n, of(s))).collect();
+    let when = |t: &[f64], c: f64| (1..t.len()).find(|i| t[*i] >= c).map(|i| if t[i - 1] >= c { at[i - 1] } else { at[i - 1] + (at[i] - at[i - 1]) * (c - t[i - 1]) / (t[i] - t[i - 1]) });
+    let mut events: Vec<(f64, Value)> = warm.iter().filter_map(|(n, t)| when(t, air + WARMS).map(|s| (s, json!({"kind": "warms", "ref": n})))).min_by(|a, b| a.0.total_cmp(&b.0)).into_iter().collect();
+    for (n, limit) in &ask.limits { if let Some(s) = warm.iter().find(|w| w.0 == n).and_then(|w| when(&w.1, *limit)) { events.push((s, json!({"kind": "limit", "ref": n, "limit_c": limit}))) } }
+    events.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let top = frames.iter().map(|f| f.hottest().0).fold(0.0, f64::max);
+    let (scale, last) = (top.max(1e-6) / 65_535.0, b.layers.len() - 1);
+    let mut faces: Vec<u8> = vec![];
+    for f in &frames { for l in [0, last] { for i in 0..f.nx * f.ny {
+        // a cell off the board is as its neighbours are, so that the edge is not blended with nothing
+        let (x, y, r) = ((i % f.nx) as i64, (i / f.nx) as i64, &f.rise[l]);
+        let v = if r[i].is_finite() { r[i] } else {
+            let v = mean((-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (x + dx, y + dy))).filter(|c| (0..f.nx as i64).contains(&c.0) && (0..f.ny as i64).contains(&c.1)).map(|c| r[c.1 as usize * f.nx + c.0 as usize]));
+            if v.is_finite() { v } else { 0.0 }
+        };
+        faces.extend(((v / scale).round() as u16).to_le_bytes());
+    } } }
+    let f = &frames[0];
+    let by = round_number(top.max(1.0) / 5.0, true);
+    let high = ((air + top.max(1.0)) / by).ceil() * by;
+    let ticks: Vec<f64> = std::iter::once(air).chain((1..=8).map(|i| ((air / by).floor() + i as f64) * by).filter(|t| t - air > by * 0.4 && *t <= high)).map(tenth).collect();
+    let no_mass: Vec<&String> = ask.parts.iter().map(|p| &p.0).filter(|n| !volumes.contains_key(*n) && pads.iter().any(|p| p.0 == *n)).take(LISTED).collect();
+    Ok(json!({"status": "estimated", "ambient_c": air, "at": at.iter().map(|t| tenth(*t)).collect::<Vec<_>>(), "x0": f.x0, "y0": f.y0, "pitch": f.pitch, "nx": f.nx, "ny": f.ny, "scale": scale,
+        "high": high, "ticks": ticks, "colors": (0..SHADES).map(|i| format!("#{:06x}", magma(i as f64 / (SHADES - 1) as f64))).collect::<Vec<_>>(),
+        "faces": base64::engine::general_purpose::STANDARD.encode(&faces), "hottest": frames.iter().map(|f| tenth(air + f.hottest().0)).collect::<Vec<_>>(),
+        "parts": warm.iter().map(|(n, t)| (n.to_string(), json!(t.iter().map(|t| tenth(*t)).collect::<Vec<_>>()))).collect::<serde_json::Map<_, _>>(),
+        "events": events.into_iter().map(|(t, mut e)| { e["at"] = json!(tenth(t)); e }).collect::<Vec<_>>(), "no_mass": no_mass}))
 }
 fn tenth(v: f64) -> f64 { (v * 10.0).round() / 10.0 }
 fn milli(v: f64) -> f64 { (v * 1e3).round() / 1e3 + 0.0 }

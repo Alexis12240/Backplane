@@ -86,6 +86,7 @@ export type Plain =
   | "mgmt.panel"
   | "mgmt.power.forget"
   | "mgmt.power.map"
+  | "mgmt.power.film"
   | "mgmt.power.show"
   | "mgmt.watch"
   | "models.favorite"

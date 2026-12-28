@@ -5694,6 +5694,16 @@ gpui.mgmt.thermal.air = 空気 {c} °C
 gpui.mgmt.thermal.heat = 入る熱: 部品から {parts}、銅箔から {copper}。両面から出る熱: {out}
 gpui.mgmt.thermal.left = 電力が不明のため含まず: {what}
 gpui.mgmt.thermal.assumed = 推定値であり、測定値ではありません: 部品の熱はすべてパッドから入り、両面は静止空気中で、ヒートシンク、ファン、筐体はないものとします。
+gpui.mgmt.thermal.film = 温まる様子を見る
+gpui.mgmt.thermal.film.working = 計算中…
+gpui.mgmt.thermal.film.play = 再生
+gpui.mgmt.thermal.film.pause = 一時停止
+gpui.mgmt.thermal.film.time = シミュレーション時間
+gpui.mgmt.thermal.film.hottest = 最も熱い点 {c} °C
+gpui.mgmt.thermal.film.warms = {ref} が最初に温まります
+gpui.mgmt.thermal.film.limit = {ref} が上限 {c} °C を超えました
+gpui.mgmt.thermal.film.note = 推定値であり、測定値ではありません。各部品はパッド下の基板の温度で示し、内部はさらに高温です。
+gpui.mgmt.thermal.film.nomass = 大きさが不明なため、実際より早く温まるように表示: {what}
 gpui.keys.mgmt.power = 設計横の電源パネル: 開くまたは閉じる
 
 # streamer mode (native/gpui/src/streamer.rs)

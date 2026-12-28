@@ -5671,6 +5671,16 @@ gpui.mgmt.thermal.air = Air at {c} °C
 gpui.mgmt.thermal.heat = Heat in: {parts} from parts, {copper} from copper. Out by both faces: {out}
 gpui.mgmt.thermal.left = Not counted, no power known: {what}
 gpui.mgmt.thermal.assumed = Estimate, not a measurement: a part's heat all enters by its pads, both faces are in still air, and there is no heatsink, fan or enclosure.
+gpui.mgmt.thermal.film = Watch it warm up
+gpui.mgmt.thermal.film.working = Working it out…
+gpui.mgmt.thermal.film.play = Play
+gpui.mgmt.thermal.film.pause = Pause
+gpui.mgmt.thermal.film.time = Simulated time
+gpui.mgmt.thermal.film.hottest = Hottest point {c} °C
+gpui.mgmt.thermal.film.warms = {ref} warms first
+gpui.mgmt.thermal.film.limit = {ref} is over its limit, {c} °C
+gpui.mgmt.thermal.film.note = Estimate, not a measurement. Each part has the board's temperature under its pads; inside it is hotter.
+gpui.mgmt.thermal.film.nomass = Size not known, so shown warming too soon: {what}
 gpui.keys.mgmt.power = Power panel beside the design: open or close
 
 # streamer mode (native/gpui/src/streamer.rs)

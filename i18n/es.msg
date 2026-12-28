@@ -5673,6 +5673,16 @@ gpui.mgmt.thermal.air = Aire a {c} °C
 gpui.mgmt.thermal.heat = Calor que entra: {parts} de las piezas, {copper} del cobre. Sale por las dos caras: {out}
 gpui.mgmt.thermal.left = Sin contar, potencia desconocida: {what}
 gpui.mgmt.thermal.assumed = Estimación, no medida: todo el calor de una pieza entra por sus pads, las dos caras están en aire quieto y no hay disipador, ventilador ni gabinete.
+gpui.mgmt.thermal.film = Ver cómo se calienta
+gpui.mgmt.thermal.film.working = Calculando…
+gpui.mgmt.thermal.film.play = Reproducir
+gpui.mgmt.thermal.film.pause = Pausa
+gpui.mgmt.thermal.film.time = Tiempo simulado
+gpui.mgmt.thermal.film.hottest = Punto más caliente: {c} °C
+gpui.mgmt.thermal.film.warms = {ref} es la primera en calentarse
+gpui.mgmt.thermal.film.limit = {ref} pasó de su límite, {c} °C
+gpui.mgmt.thermal.film.note = Estimación, no medida. Cada pieza tiene la temperatura de la tarjeta bajo sus pads; por dentro está más caliente.
+gpui.mgmt.thermal.film.nomass = Tamaño desconocido; se muestran calentándose antes de tiempo: {what}
 gpui.keys.mgmt.power = Panel de potencia junto al diseño: abrir o cerrar
 
 # streamer mode (native/gpui/src/streamer.rs)

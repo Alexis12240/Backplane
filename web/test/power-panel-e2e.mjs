@@ -4,6 +4,7 @@
 // The browser is served the freshly built web/dist. The panel's questions are seeded in the hub's home, as `kicad_copper` keeps them.
 // Covers: a row a net with its numbers, one of them through the ground plane; the map of volts and of current over the board, with the camera left
 // where it was; a press lights the net's copper on the board and shows its loads; a save of the board changes the number; Remove drops the row;
+// the film of how the board warms, on the 3D view;
 // under the nets, the parts' estimated temperatures: a press lights the part, one with a number missing says which and sends the request for it;
 // "Ask the agent" sends the hub's request.
 import assert from 'node:assert/strict';
@@ -54,7 +55,8 @@ try {
   await withTestTls(path.join(home, 'browser.sock'), async tls => {
     const env = { PATH: process.env.PATH, HOME: temp, TMPDIR: temp, BP_TMP: temp, XDG_RUNTIME_DIR: temp, BACKPLANE_VAULT_KEYRING: 'file', BP_WEB_MASK_FIXTURE: 'power-panel-e2e',
       BP_WEB_STANDIN: new URL('../../test/tools/claude_standin.ts', import.meta.url).pathname, BP_WEB_FIXTURE: temp, BACKPLANE_AGENTS: agents, BP_WEB_SEED_EVENTS: seed,
-      BP_WEB_NATIVE_PORT: String(nativePort), BP_WEB_TLS_PORT: String(tls.port), BACKPLANE_NO_UPDATE: '1', BACKPLANE_ORDER_SERVER: 'http://127.0.0.1:9' };
+      BP_WEB_NATIVE_PORT: String(nativePort), BP_WEB_TLS_PORT: String(tls.port), BACKPLANE_NO_UPDATE: '1', BACKPLANE_ORDER_SERVER: 'http://127.0.0.1:9',
+      ...(process.env.KICAD6_3DMODEL_DIR ? { KICAD6_3DMODEL_DIR: process.env.KICAD6_3DMODEL_DIR } : {}) }; // (KiCad's own models, for the pictures; boxes without)
     const child = spawn(binary, ['--ignored', '--nocapture', '--exact', 'net::listener::webingress::isolated_browser_hub'], { env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
     const logs = []; child.stdout.on('data', c => logs.push(c)); child.stderr.on('data', c => logs.push(c));
     const exited = once(child, 'exit');
@@ -89,7 +91,7 @@ try {
       step('the hub worked the rows out', { rows: rows.map(r => ({ net: r.net, status: r.status, drop_mv: r.drop_mv, loss_w: r.loss_w, load: r.load, reason: r.reason })) });
 
       await withBrowser(tls, async (context, origin) => {
-        for (const [file, type] of [['app.js', 'application/javascript'], ['viewer-pane.js', 'application/javascript'], ['style.css', 'text/css']]) {
+        for (const [file, type] of [['app.js', 'application/javascript'], ['viewer-pane.js', 'application/javascript'], ['solid3d.js', 'application/javascript'], ['style.css', 'text/css']]) {
           const body = await fs.readFile(new URL('assets/' + file, DIST));
           await context.route(u => new URL(u).pathname === '/assets/' + file, r => r.fulfill({ status: 200, contentType: type, body }));
         }
@@ -175,6 +177,20 @@ try {
           await tid('viewer-pane').getByRole('button', { name: 'Fit', exact: true }).first().click();
           await press(HOT); await Bun.sleep(800);
           step('the maps draw, and leave the camera where it was');
+
+          // how the board warms, played on the 3D view: the picture changes with the time, and closing it leaves the board as it is
+          await tid('mgmt-power-film').click(); await tid('viewer-heat-film').waitFor({ timeout: 60000 });
+          await tid('heat-film-play').click(); await Bun.sleep(4000);
+          const solid = tid('viewer-pane').locator('canvas').first();
+          const at = async way => { await tid('heat-film-time').evaluate((e, w) => { e.value = String(w); e.dispatchEvent(new Event('input')); }, way); await Bun.sleep(400); return solid.screenshot(); };
+          const cold = await at(0); assert.equal(await tid('heat-film-clock').textContent(), '0 s');
+          const soon = await at(250); await shot('9-warming'); const end = await at(1000); await shot('10-warm');
+          assert.ok(!cold.equals(soon) && !soon.equals(end), 'the 3D board warms'); assert.match(await tid('heat-film-said').textContent(), /./);
+          await tid('heat-film-close').click(); await tid('viewer-heat-film').waitFor({ state: 'detached' }); await Bun.sleep(400);
+          assert.ok(cold.equals(await solid.screenshot()), 'closed: the board as it is');
+          await tid('rail-board').click(); await tid('ke-tab-layers').waitFor(); await Bun.sleep(2500);
+          await press(HOT); await Bun.sleep(300); await press(HOT);
+          step('the film plays on the 3D board');
 
           // the heater's tracks made half as wide and saved: about twice the volts
           const was = of(HOT).drop_mv, text = await fs.readFile(pcb, 'utf8');

@@ -111,5 +111,6 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi, read
     refreshHeader() { pane?.refreshHeader(); },
     showProbe(probe) { pane?.showProbe(probe); },
     showNetMap(map) { netMap = map; pane?.showNetMap(map); },
+    showHeatFilm(film) { pane?.showHeatFilm(film); },
   };
 }

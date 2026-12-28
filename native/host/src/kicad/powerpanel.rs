@@ -5,8 +5,9 @@
 //! estimated temperature (kicad/thermal.rs). `heat` is the parts asked about with `kicad_heat`
 //! (kicad/heat.rs), kept and worked out the same way: {ask, more, rows}. RPCs: `mgmt.power.show {project, net | ref}` selects the net or part in
 //! the open KiCad and lights it in the viewers; `mgmt.power.map {project, net, kind}` is the net's copper coloured by volts or current (kicad/copper_map.rs),
-//! or without a net the board's temperature, drawn over the board; `mgmt.power.forget {project, net | ref}` drops a row. Pure rules first (`keep`, `row`, `data`), tested.
-use super::{copper::{self, map::{self, Kind}}, embed, heat, thermal, formal::extract, kserve as ks, mgmt, xprobe};
+//! or without a net the board's temperature, drawn over the board; `mgmt.power.film {project}` is how it gets there over
+//! time, for the 3D view; `mgmt.power.forget {project, net | ref}` drops a row. Pure rules first (`keep`, `row`, `data`), tested.
+use super::{copper::{self, map::{self, Kind}}, embed, heat, thermal, formal::extract, kserve as ks, mgmt, pcb3d, xprobe};
 use crate::{api::{Caller, Fut, RpcHandler}, files::reach, hub::Hub};
 use serde_json::{json, Value};
 use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock}, time::Duration};
@@ -169,16 +170,38 @@ fn temperatures(pcb: &str, parts: &[Value], nets: &Made, had: Warm) -> Option<(V
     let rows = parts.iter().map(|q| heat_row(q, &heat::ask(q).and_then(|k| heat::answer(&b, &k)))).collect();
     let mut keys: Vec<&String> = nets.keys().collect();
     keys.sort();
-    let of = json!([parts.iter().map(|q| json!([q["ref"], q["watts"], q["ambient_c"]])).collect::<Vec<_>>(), keys]).to_string();
+    let of = json!([parts.iter().map(|q| json!([q["ref"], q["watts"], q["ambient_c"], q["limit_c"]])).collect::<Vec<_>>(), keys]).to_string();
     if had.of == of { return Some((rows, had)) }
     let mut ask = thermal::Ask { ambient_c: parts.iter().filter_map(|q| q["ambient_c"].as_f64()).reduce(f64::max), ..Default::default() };
     for q in parts {
         let name = q["ref"].as_str().unwrap_or("").to_string();
+        if let Some(l) = q["limit_c"].as_f64() { ask.limits.push((name.clone(), l)) }
         match q["watts"].as_f64() { Some(w) => ask.parts.push((name, w)), None => ask.left_out.push(name) }
     }
     for k in keys { let a = &nets[k]; if a.maps.is_some() { ask.copper.extend(a.spots.iter().copied()) } else { ask.left_out.push(a.net.clone()) } }
     let (row, map) = thermal::answer(&bytes, &b, &ask);
-    Some((rows, Warm { of, row, map: map.map(|m| Arc::new(m.to_string())) }))
+    Some((rows, Warm { of, row, map: map.map(|m| Arc::new(m.to_string())), ask: Arc::new(ask), film: None }))
+}
+
+/// How the board of the last temperature warms (thermal::film), as JSON text. Kept when no part's size was missing: the 3D view may still be
+/// converting the models that say them.
+fn film(pro: &str, cli: &str) -> Result<Arc<String>, String> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let none = "the board's temperature is not worked out";
+    let w = worked().lock().unwrap().get(pro).cloned().ok_or(none)?;
+    if let Some(f) = w.warm.film { return Ok(f) }
+    if w.warm.map.is_none() { return Err(none.into()) }
+    let (pcb, stamp) = board(pro);
+    let bytes = std::fs::read(&pcb).map_err(|e| e.to_string())?;
+    let b = extract::pcb(&bytes).ok_or("the board is being saved")?;
+    let sizes = pcb3d::stream::volumes(&bytes, &pcb, cli, &pcb3d::models::Cache::standard()).unwrap_or_default();
+    let v = thermal::film(&bytes, &b, &w.warm.ask, &sizes)?;
+    let text = Arc::new(v.to_string());
+    if v["no_mass"].as_array().is_some_and(|a| a.is_empty()) && stamp == w.stamp {
+        if let Some(now) = worked().lock().unwrap().get_mut(pro).filter(|n| n.stamp == w.stamp && n.warm.of == w.warm.of) { now.warm.film = Some(text.clone()) }
+    }
+    Ok(text)
 }
 
 // ---- publishing
@@ -193,7 +216,7 @@ fn shown() -> &'static Mutex<HashMap<String, Shown>> { SHOWN.get_or_init(Default
 struct Worked { stamp: String, made: Made, warm: Warm }
 /// The board's temperature as last worked out: what it was worked out from, what the panel says of it, and its map as JSON text.
 #[derive(Clone, Default)]
-struct Warm { of: String, row: Value, map: Option<Arc<String>> }
+struct Warm { of: String, row: Value, map: Option<Arc<String>>, ask: Arc<thermal::Ask>, /** how it warms, once asked for and every part's size was known */ film: Option<Arc<String>> }
 fn worked() -> &'static Mutex<HashMap<String, Worked>> { static MADE: OnceLock<Mutex<HashMap<String, Worked>>> = OnceLock::new(); MADE.get_or_init(Default::default) }
 fn show(pro: &str) { shown().lock().unwrap().entry(pro.to_string()).or_insert(Shown { at: 0, seen: String::new(), done: String::new() }).at = crate::hub::now_ms() }
 
@@ -321,6 +344,15 @@ async fn request(hub: &Arc<Hub>, method: &str, p: &Value) -> Result<Value, Strin
         v["project"] = p["project"].clone(); v["net"] = json!(net);
         return Ok(v)
     }
+    if method == "mgmt.power.film" {
+        show(&pro); publish(hub, &pro).await;
+        let cli = super::ipc::runtime(hub).await.cli;
+        let q = pro.clone();
+        let text = reach::apart(super::canonical::folder_of(&pro), move || async move { tokio::task::spawn_blocking(move || film(&q, &cli)).await.map_err(|e| e.to_string())? }).await.map_err(|_| "the board's folder does not answer")??;
+        let mut v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        v["project"] = p["project"].clone();
+        return Ok(v)
+    }
     let (of, name) = named(Of::Nets).or_else(|| named(Of::Parts)).ok_or("net or ref is missing")?;
     if crate::copy::on() { return Err("a hub on a copied log (BACKPLANE_COPY=1) does not control GUI KiCad or change the panel".into()) }
     if method == "mgmt.power.show" {
@@ -334,7 +366,7 @@ async fn request(hub: &Arc<Hub>, method: &str, p: &Value) -> Result<Value, Strin
 }
 pub struct PowerRpc;
 impl RpcHandler for PowerRpc {
-    fn methods(&self) -> &'static [&'static str] { &["mgmt.power.show", "mgmt.power.map", "mgmt.power.forget"] }
+    fn methods(&self) -> &'static [&'static str] { &["mgmt.power.show", "mgmt.power.map", "mgmt.power.film", "mgmt.power.forget"] }
     fn call<'a>(&'a self, hub: &'a Arc<Hub>, _who: &'a Caller, id: &'a Value, method: &'a str, p: &'a Value) -> Fut<'a, Vec<Value>> {
         Box::pin(async move {
             vec![match request(hub, method, p).await {

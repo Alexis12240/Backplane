@@ -9,6 +9,8 @@
 import { fnv1a64Hex, type CborValue } from "./cbor";
 import { solidViewAngles, type SolidViewName } from "./viewer-tools";
 
+import { between, cells, valueAt, type HeatFilm } from "./heat-film";
+
 export type SolidWireMode = "off" | "overlay" | "only";
 export type SolidShadeMode = "studio" | "clay" | "normals";
 
@@ -29,6 +31,7 @@ interface GpuBatch {
   opaque: GpuSubBatch | null;
   translucent: GpuSubBatch | null;
   fadeStartMs: number; // 0 = board (always 1.0), >0 = streaming part fading in over 300ms
+  refs?: string[]; // a part's instances, one after the other in the buffers
 }
 
 const BG_VERT_SRC = `#version 300 es
@@ -68,13 +71,17 @@ layout(location = 1) in vec3 aNrm;
 layout(location = 2) in vec4 aCol;
 
 uniform mat4 uMvp;
+uniform sampler2D uPartHeat; // each instance's rise over the air, K; under 0 when it is not known
+uniform ivec2 uPart; // the batch's first instance there, and the vertices of one (0: the board)
 
+flat out float vRise;
 out vec3 vPos;
 out vec3 vNrm;
 out vec4 vCol;
 out vec3 vBary;
 
 void main() {
+  vRise = uPart.y > 0 ? texelFetch(uPartHeat, ivec2(uPart.x + gl_VertexID / uPart.y, 0), 0).r : -1.0;
   vPos = aPos;
   vNrm = aNrm;
   vCol = aCol;
@@ -98,6 +105,13 @@ uniform vec3 uFwd;
 uniform float uFade;
 uniform int uWireMode;
 uniform int uShadeMode;
+flat in float vRise;
+uniform bool uHeatOn;
+uniform bool uIsPart;
+uniform sampler2D uHeat; // the front's and the back's rise at two instants, K
+uniform sampler2D uShades;
+uniform vec4 uHeatAt; // the board's corner and size, mm
+uniform vec3 uHeatMix; // from the first instant to the second, the scale's length in K, the height between the faces
 
 out vec4 outColor;
 
@@ -215,7 +229,23 @@ void main() {
       rgb = mix(rgb, wireCol, edge * 0.72);
     }
   }
-  outColor = vec4(linearToSrgb(clamp(rgb, 0.0, 1.0)), outAlpha);
+  vec3 shown = linearToSrgb(clamp(rgb, 0.0, 1.0));
+  if (uHeatOn) {
+    float rise = vRise;
+    if (!uIsPart) {
+      vec4 h = texture(uHeat, vec2(vPos.x - uHeatAt.x, -vPos.y - uHeatAt.y) / uHeatAt.zw);
+      vec2 faces = mix(h.xy, h.zw, uHeatMix.x);
+      rise = vPos.z > uHeatMix.z ? faces.x : faces.y;
+    }
+    float way = clamp(rise / uHeatMix.y, 0.0, 1.0);
+    float n = float(textureSize(uShades, 0).x);
+    vec3 hot = texture(uShades, vec2((way * (n - 1.0) + 0.5) / n, 0.5)).rgb;
+    float light = 0.42 + 0.45 * max(dot(N, keyDir), 0.0) + 0.18 * max(dot(N, fillDir), 0.0);
+    // what is hot shines, and what has not warmed looks as it is
+    hot *= mix(0.35 + 0.72 * light, 1.05, smoothstep(0.45, 1.0, way));
+    shown = mix(shown, hot, smoothstep(0.6, 9.0, rise) * 0.93);
+  }
+  outColor = vec4(shown, outAlpha);
 }
 `;
 
@@ -338,6 +368,8 @@ export class Solid3DViewer {
   private uWireMode: WebGLUniformLocation | null = null;
   private uShadeMode: WebGLUniformLocation | null = null;
   private worker: Worker | null = null;
+  private film: { of: HeatFilm; cells: Uint16Array; at: number; instant: number } | null = null;
+  private heatTex: { faces: WebGLTexture; shades: WebGLTexture; parts: WebGLTexture } | null = null;
 
   private boardBatch: GpuBatch | null = null;
   private partBatches: GpuBatch[] = [];
@@ -420,6 +452,55 @@ export class Solid3DViewer {
     this.canvas.addEventListener("dblclick", this.onDblClick);
     this.canvas.addEventListener("contextmenu", this.onContextMenu);
   }
+
+  /** The board coloured by how it warms (heat-film.ts), or null for the board as it is. */
+  setHeat(film: HeatFilm | null): void {
+    const gl = this.gl;
+    if (!gl) return;
+    if (!film) { this.film = null; this.scheduleDraw(); return; }
+    const tex = (unit: number, filter: number): WebGLTexture => {
+      const t = gl.createTexture()!;
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      gl.bindTexture(gl.TEXTURE_2D, t);
+      for (const k of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, k, filter);
+      for (const k of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, k, gl.CLAMP_TO_EDGE);
+      return t;
+    };
+    this.heatTex ??= { faces: tex(0, gl.LINEAR), shades: tex(1, gl.LINEAR), parts: tex(2, gl.NEAREST) };
+    const rgba = new Uint8Array(film.colors.flatMap((c) => [1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16)).concat(255)));
+    gl.activeTexture(gl.TEXTURE1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, film.colors.length, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+    this.film = { of: film, cells: cells(film.faces), at: 0, instant: -1 };
+    this.scheduleDraw();
+  }
+  /** The instant of the film shown, s. */
+  setHeatTime(at: number): void {
+    if (this.film) { this.film.at = at; this.scheduleDraw(); }
+  }
+  /** The film's textures and uniforms for this draw. The faces are sent when the two instants change; between them the shader blends. */
+  private putHeat(gl: WebGL2RenderingContext, prog: WebGLProgram): void {
+    const u = (n: string) => gl.getUniformLocation(prog, n);
+    const f = this.film, tex = this.heatTex;
+    gl.uniform1i(u("uHeatOn"), f && tex ? 1 : 0);
+    gl.uniform1i(u("uHeat"), 0); gl.uniform1i(u("uShades"), 1); gl.uniform1i(u("uPartHeat"), 2);
+    this.uPart = u("uPart"); this.uIsPart = u("uIsPart");
+    if (!f || !tex) return;
+    const { nx, ny, pitch, x0, y0, scale, at } = f.of, [i, j, way] = between(at, f.at), n = nx * ny;
+    if (f.instant !== i) {
+      f.instant = i;
+      const d = new Float32Array(n * 4);
+      for (let c = 0; c < n; c++) [i * 2, i * 2 + 1, j * 2, j * 2 + 1].forEach((face, k) => { d[c * 4 + k] = f.cells[face * n + c] * scale; });
+      gl.activeTexture(gl.TEXTURE0);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, nx, ny, 0, gl.RGBA, gl.FLOAT, d);
+    }
+    const rise = this.partBatches.flatMap((b) => (b.refs ?? []).map((r) => f.of.parts[r] ? valueAt(at, f.of.parts[r], f.at) - f.of.ambient_c : -1));
+    gl.activeTexture(gl.TEXTURE2);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, Math.max(1, rise.length), 1, 0, gl.RED, gl.FLOAT, new Float32Array(rise.length ? rise : [-1]));
+    gl.uniform4f(u("uHeatAt"), x0, y0, nx * pitch, ny * pitch);
+    gl.uniform3f(u("uHeatMix"), way, f.of.high - f.of.ambient_c, this.center[2]);
+  }
+  private uPart: WebGLUniformLocation | null = null;
+  private uIsPart: WebGLUniformLocation | null = null;
 
   /** Cached mesh key+id for `viewer.watch {kept}` to skip re-sending unchanged boards. */
   keptToken(): string {
@@ -584,7 +665,7 @@ export class Solid3DViewer {
       this.scheduleDraw();
     } else if (msg.kind === "part") {
       const batch = this.uploadBatch(msg.positions, msg.normals, msg.colors, performance.now());
-      if (batch) this.partBatches.push(batch);
+      if (batch) this.partBatches.push({ ...batch, refs: msg.refs });
       this.partsDone = msg.done || this.partsDone + 1;
       if (this.partsTotal > 0 && this.partsDone < this.partsTotal) {
         this.cbs.onStatus?.(`Loading parts ${this.partsDone}/${this.partsTotal}…`, true);
@@ -776,6 +857,13 @@ export class Solid3DViewer {
 
   private drawSubBatch(sb: GpuSubBatch | null): void {
     if (!sb || !this.gl) return;
+    if (this.film) {
+      let first = 0;
+      const part = this.partBatches.find((b) => b.opaque === sb || b.translucent === sb || (first += b.refs?.length ?? 0, false));
+      const many = part?.refs?.length ?? 0;
+      this.gl.uniform2i(this.uPart, first, many ? sb.vertCount / many : 0);
+      this.gl.uniform1i(this.uIsPart, many ? 1 : 0);
+    }
     this.gl.bindVertexArray(sb.vao);
     this.gl.drawArrays(this.gl.TRIANGLES, 0, sb.vertCount);
   }
@@ -857,6 +945,8 @@ export class Solid3DViewer {
     gl.uniform3f(this.uFwd, fwd[0], fwd[1], fwd[2]);
     gl.uniform1i(this.uWireMode, this.wireMode === "only" ? 2 : this.wireMode === "overlay" ? 1 : 0);
     gl.uniform1i(this.uShadeMode, this.shadeMode === "normals" ? 2 : this.shadeMode === "clay" ? 1 : 0);
+
+    this.putHeat(gl, this.prog);
 
     let stillFading = false;
     const settledParts: GpuBatch[] = [];

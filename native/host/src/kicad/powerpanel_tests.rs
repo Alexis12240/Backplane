@@ -121,6 +121,8 @@ async fn panel(hub: &Arc<Hub>, pro: &str, ok: impl Fn(&Value) -> bool) -> Value 
     assert!((warm["in_w"].as_f64().unwrap() - lost).abs() < 2e-3 && warm["left_out"] == json!(["U1"]) && warm["balance_pct"].as_f64().unwrap() < 1.0, "{warm}");
     let m = PowerRpc.call(&hub, &Caller { gen: "g".into(), client: 1 }, &json!(1), "mgmt.power.map", &json!({"project": pro, "kind": "temperature"})).await.remove(0)["result"].clone();
     assert_eq!((m["net"].as_str(), m["kind"].as_str(), &m["peak"]), (Some(""), Some("temperature"), &warm["hottest_c"]), "{m}");
+    let film = PowerRpc.call(&hub, &Caller { gen: "g".into(), client: 1 }, &json!(1), "mgmt.power.film", &json!({"project": pro})).await.remove(0)["result"].clone();
+    assert_eq!((film["status"].as_str(), film["at"][0].as_f64(), film["hottest"][0].as_f64()), (Some("estimated"), Some(0.0), Some(30.0)), "{film}");
     let one = |m: &'static str| { let (hub, pro) = (hub.clone(), pro.clone()); async move { PowerRpc.call(&hub, &Caller { gen: "g".into(), client: 1 }, &json!(1), m, &json!({"project": pro, "ref": "U1"})).await.remove(0) } };
     let lit = one("mgmt.power.show").await; assert!(lit["result"]["probe"].as_str().is_some_and(|p| p.contains("ref=U1")), "{lit}");
     assert_eq!(one("mgmt.power.forget").await["ok"], true);

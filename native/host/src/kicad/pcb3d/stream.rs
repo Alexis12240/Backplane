@@ -359,6 +359,36 @@ pub fn prewarm(bytes: &[u8], path: &str, kicad_cli: &str, tools: &[super::super:
     Ok((n, fresh, t.elapsed().as_secs_f64() * 1000.0))
 }
 
+/// How much of a part its closed faces hold, mm³: their signed volumes add up to it. Never more than the box around it, for a model left open.
+fn volume(ts: &[Tri3]) -> f64 {
+    let v = |p: [f32; 3]| p.map(|x| x as f64);
+    let (mut sum, mut lo, mut hi) = (0.0, [f64::MAX; 3], [f64::MIN; 3]);
+    for t in ts {
+        let (a, b, c) = (v(t.a), v(t.b), v(t.c));
+        for p in [a, b, c] { for k in 0..3 { lo[k] = lo[k].min(p[k]); hi[k] = hi[k].max(p[k]) } }
+        sum += (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6.0;
+    }
+    if ts.is_empty() { 0.0 } else { sum.abs().min((0..3).map(|k| hi[k] - lo[k]).product()) }
+}
+/// mm³ of each part whose 3D models are converted already (the 3D view converts them), by reference. A part with a model still to come has none.
+pub fn volumes(bytes: &[u8], path: &str, kicad_cli: &str, cache: &super::models::Cache) -> Result<std::collections::HashMap<String, f64>, String> {
+    let b = read_board_footprints(bytes, &cache.embedded_dir())?;
+    let env = super::models::Env::system((!kicad_cli.is_empty()).then(|| Path::new(kicad_cli)));
+    let (dir, emb) = (board_dir(path), super::models::embedded(bytes, &cache.embedded_dir()));
+    let mut memo: std::collections::HashMap<&str, Option<f64>> = Default::default();
+    let mut of = |raw| -> Option<f64> {
+        *memo.entry(raw).or_insert_with(|| {
+            let key = super::models::key(&super::models::resolve_in(raw, &dir, &env, &emb)?).ok()?;
+            super::super::glb::tris(&std::fs::read(cache.lookup(&key)?.ok()?).ok()?).ok().map(|t| volume(&t)).filter(|v| *v > 0.0)
+        })
+    };
+    Ok(b.footprints.iter().filter_map(|f| {
+        let mut shown = f.models.iter().filter(|m| !m.hide && !m.path.trim().is_empty()).peekable();
+        shown.peek()?;
+        Some((f.reference.clone(), shown.map(|m| Some(of(&m.path)? * m.scale.iter().product::<f64>().abs())).sum::<Option<f64>>()?))
+    }).collect())
+}
+
 /// A part model's id on the wire: 16 hex digits of its cache key (or of its path, when it has none).
 pub fn part_id(key: &str) -> String { let h = super::super::plot::mesh_id(key.as_bytes()); format!("{h:016x}") }
 

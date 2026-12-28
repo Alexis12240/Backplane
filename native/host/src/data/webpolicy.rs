@@ -170,6 +170,7 @@ fn classify(method: &str, params: &Value) -> Option<Policy> {
         | "mgmt.bom.recheck"
         | "mgmt.life.part"
         | "mgmt.power.map"
+        | "mgmt.power.film"
         | "mgmt.watch"
         | "models.list"
         | "plan.get"

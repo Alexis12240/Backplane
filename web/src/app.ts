@@ -98,6 +98,7 @@ import { overflowEdges } from "./overflow-edges";
 import { parsePopoutHash, popoutTabs, type PopoutSpec } from "./viewer-popout-model";
 import { mountViewerPane } from "./viewers/viewer-lazy";
 import type { NetMap } from "./viewers/net-map";
+import type { HeatFilm } from "./viewers/heat-film";
 
 // What the viewer pane's chunk takes from this one instead of a second copy (build.ts VIEWER_SHARED)
 export { folderSilent, onLocaleChange, t, trs } from "./i18n";
@@ -145,6 +146,7 @@ export type ViewerMountFn = (el: HTMLElement, api: ViewerHostApi) => {
   showProbe?: (probe: string) => void;
   /** Paints a net's map (kicad/copper_map.rs) over the board, or takes it away. */
   showNetMap?: (map: NetMap | null) => void;
+  showHeatFilm?: (film: HeatFilm | null) => void;
 };
 
 type SubId = number | string;
@@ -1502,6 +1504,7 @@ function mountApp(): void {
       viewerController?.showNetMap?.(map);
       secondaryViewerController?.showNetMap?.(map);
     },
+    onHeatFilm: (film) => { viewerController?.showHeatFilm?.(film); },
     onInsertDraft: (text) => {
       const body = text.trim();
       if (!body) return;
@@ -4297,6 +4300,7 @@ function mountPopoutApp(spec: PopoutSpec): void {
       onInsertDraft: papi.insertDraft,
       onProbe: (probe) => ctl.showProbe(probe),
       onNetMap: (map) => ctl.showNetMap(map),
+      onHeatFilm: (film) => ctl.showHeatFilm(film),
       onOpenChange: (open) => mainRow.classList.toggle("bp-has-mgmt", open),
     });
     const watchStrip = async (): Promise<void> => {

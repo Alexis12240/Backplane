@@ -85,7 +85,7 @@ fn both(f: &Field, p: Pt) -> f64 { let c = f.cell(p).unwrap(); (f.rise[0][c] + f
 }
 
 const ECC83: &[u8] = include_bytes!("../../../../test/files/fixtures/plot/ecc83-pp.kicad_pcb");
-fn ask(ambient_c: Option<f64>, parts: &[(&str, f64)], copper: Vec<Spot>) -> Ask { Ask { ambient_c, parts: parts.iter().map(|p| (p.0.into(), p.1)).collect(), copper, left_out: vec!["R1".into()] } }
+fn ask(ambient_c: Option<f64>, parts: &[(&str, f64)], copper: Vec<Spot>) -> Ask { Ask { ambient_c, parts: parts.iter().map(|p| (p.0.into(), p.1)).collect(), copper, left_out: vec!["R1".into()], limits: vec![("U1".into(), 60.0), ("R4".into(), 500.0)] } }
 fn said(a: &Ask) -> (Value, Option<Value>) { answer(ECC83, &super::super::formal::extract::pcb(ECC83).unwrap(), a) }
 
 #[test] fn thermal_a_real_board_gives_off_the_heat_it_is_given() {
@@ -118,4 +118,30 @@ fn said(a: &Ask) -> (Value, Option<Value>) { answer(ECC83, &super::super::formal
         assert_eq!(v, json!({"status": "missing_data", "missing": missing})); assert!(m.is_none());
     }
     assert_eq!(said(&ask(Some(25.0), &[("X9", 1.0)], vec![])).0["status"], "error", "no such part");
+}
+
+#[test] fn thermal_the_film_starts_at_the_air_and_ends_where_the_map_is() {
+    use base64::Engine;
+    let (a, b) = (ask(Some(25.0), &[("U1", 0.8), ("R4", 0.05)], vec![]), super::super::formal::extract::pcb(ECC83).unwrap());
+    let v = film(ECC83, &b, &a, &HashMap::from([("U1".to_string(), 1000.0)])).unwrap();
+    let n = |v: &Value| v.as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect::<Vec<_>>();
+    let (at, hot, u1) = (n(&v["at"]), n(&v["hottest"]), n(&v["parts"]["U1"]));
+    assert!(at.windows(2).all(|w| w[0] < w[1]) && hot.windows(2).all(|w| w[0] <= w[1]) && (at[0], hot[0], u1[0]) == (0.0, 25.0, 25.0), "{at:?} {hot:?} {u1:?}");
+    let map = answer(ECC83, &b, &a).0["hottest_c"].as_f64().unwrap();
+    near(hot[FRAMES - 1] - 25.0, map - 25.0, 0.1, "the film's cells are coarser than the map's");
+    let faces = base64::engine::general_purpose::STANDARD.decode(v["faces"].as_str().unwrap()).unwrap();
+    assert_eq!(faces.len(), FRAMES * 2 * 2 * (v["nx"].as_u64().unwrap() * v["ny"].as_u64().unwrap()) as usize);
+    let most = faces.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).max().unwrap() as f64 * v["scale"].as_f64().unwrap();
+    near(most, hot[FRAMES - 1] - 25.0, 0.01, "the faces and the numbers are the same film");
+    let (ticks, colors) = (n(&v["ticks"]), v["colors"].as_array().unwrap());
+    assert!(ticks[0] == 25.0 && ticks.windows(2).all(|w| w[0] < w[1]) && v["high"].as_f64().unwrap() >= hot[FRAMES - 1] && (4..=9).contains(&ticks.len()), "{ticks:?}");
+    let light = |i: usize| { let c = u32::from_str_radix(&colors[i].as_str().unwrap()[1..], 16).unwrap(); (c >> 16) * 2 + (c >> 8 & 255) * 7 + (c & 255) };
+    assert!((1..colors.len()).all(|i| light(i) > light(i - 1)), "the hotter the lighter: {colors:?}");
+    // the part with the watts warms first, its limit is passed while the other's is not, and the one whose size is not known is named
+    let e = v["events"].as_array().unwrap();
+    assert_eq!(e.iter().map(|e| (e["kind"].as_str().unwrap(), e["ref"].as_str().unwrap())).collect::<Vec<_>>(), [("warms", "U1"), ("limit", "U1")], "{e:?}");
+    assert_eq!(v["no_mass"], json!(["R4"]));
+    // with nothing known of its size it warms sooner
+    let bare = film(ECC83, &b, &a, &HashMap::new()).unwrap();
+    assert!(bare["events"][0]["at"].as_f64().unwrap() < e[0]["at"].as_f64().unwrap());
 }

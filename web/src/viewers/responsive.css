@@ -268,6 +268,29 @@ html.light .bp-v-overlay {
   pointer-events: none;
 }
 
+.bp-v-film {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 36px;
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  font-size: 12px;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--rule);
+  z-index: 6;
+}
+.bp-v-film-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.bp-v-film-way { flex: 1 1 160px; min-width: 0; accent-color: var(--accent); }
+.bp-v-film-when { font: 700 16px var(--mono); min-width: 7em; }
+.bp-v-film-said { flex: 1 1 auto; font-weight: 700; }
+.bp-v-film-scale { position: relative; flex: 0 1 300px; min-width: 200px; height: 26px; margin: 0 14px; font-family: var(--mono); font-size: 11px; }
+.bp-v-film-ramp { height: 10px; }
+.bp-v-film-scale span { position: absolute; top: 12px; transform: translateX(-50%); }
+.bp-v-film-note { color: var(--dim); font-size: 11px; }
+
 .bp-v-netmap-title { font-weight: 700; }
 .bp-v-netmap-net { margin-bottom: 4px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bp-v-netmap-step { display: flex; align-items: center; gap: 6px; line-height: 15px; white-space: nowrap; }

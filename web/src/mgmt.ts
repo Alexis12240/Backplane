@@ -73,6 +73,7 @@ import {
 import { PlanFloorplannerCanvas, type PlanDrawTool, type PlanGridMode, type PlanViewMode } from "./plan-canvas";
 import type { HubClient } from "./ws";
 import type { NetMap } from "./viewers/net-map";
+import type { HeatFilm } from "./viewers/heat-film";
 
 export interface MgmtCallbacks {
   hub: HubClient;
@@ -85,6 +86,7 @@ export interface MgmtCallbacks {
   onProbe?: (probe: string) => void;
   /** The net's map to paint over the board, or none. */
   onNetMap?: (map: NetMap | null) => void;
+  onHeatFilm?: (film: HeatFilm | null) => void;
 }
 
 /** The words for what an estimate needs. */
@@ -2733,7 +2735,14 @@ export class MgmtStrip {
       btn.setAttribute("data-testid", "mgmt-power-map-temperature");
       btn.textContent = t("gpui.mgmt.power.map", "Map");
       btn.addEventListener("click", () => { this.setPowerMap(on ? null : { net: "", kind: "temperature" }); this.render(); });
-      head.appendChild(btn);
+      const film = document.createElement("button");
+      film.type = "button";
+      film.className = "bp-mgmt-btn";
+      film.setAttribute("data-testid", "mgmt-power-film");
+      film.textContent = this.filmAsked ? t("gpui.mgmt.thermal.film.working", "Working it out…") : t("gpui.mgmt.thermal.film", "Watch it warm up");
+      film.disabled = this.filmAsked;
+      film.addEventListener("click", () => this.askFilm());
+      head.append(film, btn);
       const line = document.createElement("div");
       line.className = "bp-mgmt-row-line bp-thermal-hottest";
       line.append(span("bp-mgmt-flex1", t("gpui.mgmt.thermal.hottest", "Hottest point")), span("bp-power-num", `≈ ${Math.round(b.hottest_c ?? 0)} °C`));
@@ -2871,8 +2880,22 @@ export class MgmtStrip {
     });
   }
 
+  /** The film of how the board warms: worked out by the hub when it is asked for, and played on the 3D board. */
+  private filmAsked = false;
+  private filmOf: PowerInfo | null | undefined = null;
+  private askFilm(): void {
+    this.filmAsked = true;
+    this.powerStatus = "";
+    const of = this.getPanelData<PowerInfo>("power");
+    void this.cb.hub.rpc<HeatFilm>("mgmt.power.film", { project: this.project }).then((film) => {
+      if (this.getPanelData<PowerInfo>("power") === of) { this.filmOf = of; this.cb.onHeatFilm?.(film); }
+    }).catch((e) => { this.powerStatus = e instanceof Error ? e.message : String(e); }).finally(() => { this.filmAsked = false; this.render(); });
+  }
+
   /** The map follows the panel: gone with it, and asked for again when the hub worked the nets out anew. */
   private keepPowerMap(): void {
+    // a film of what the board no longer is goes
+    if (this.filmOf && this.getPanelData<PowerInfo>("power") !== this.filmOf) { this.filmOf = null; this.cb.onHeatFilm?.(null); }
     const on = this.powerMap;
     if (!on) return;
     const d = this.getPanelData<PowerInfo>("power");

@@ -5544,6 +5544,16 @@ gpui.mgmt.thermal.air	Air at {c} °C	空気 {c} °C	Aire a {c} °C
 gpui.mgmt.thermal.heat	Heat in: {parts} from parts, {copper} from copper. Out by both faces: {out}	入る熱: 部品から {parts}、銅箔から {copper}。両面から出る熱: {out}	Calor que entra: {parts} de las piezas, {copper} del cobre. Sale por las dos caras: {out}
 gpui.mgmt.thermal.left	Not counted, no power known: {what}	電力が不明のため含まず: {what}	Sin contar, potencia desconocida: {what}
 gpui.mgmt.thermal.assumed	Estimate, not a measurement: a part's heat all enters by its pads, both faces are in still air, and there is no heatsink, fan or enclosure.	推定値であり、測定値ではありません: 部品の熱はすべてパッドから入り、両面は静止空気中で、ヒートシンク、ファン、筐体はないものとします。	Estimación, no medida: todo el calor de una pieza entra por sus pads, las dos caras están en aire quieto y no hay disipador, ventilador ni gabinete.
+gpui.mgmt.thermal.film	Watch it warm up	温まる様子を見る	Ver cómo se calienta
+gpui.mgmt.thermal.film.working	Working it out…	計算中…	Calculando…
+gpui.mgmt.thermal.film.play	Play	再生	Reproducir
+gpui.mgmt.thermal.film.pause	Pause	一時停止	Pausa
+gpui.mgmt.thermal.film.time	Simulated time	シミュレーション時間	Tiempo simulado
+gpui.mgmt.thermal.film.hottest	Hottest point {c} °C	最も熱い点 {c} °C	Punto más caliente: {c} °C
+gpui.mgmt.thermal.film.warms	{ref} warms first	{ref} が最初に温まります	{ref} es la primera en calentarse
+gpui.mgmt.thermal.film.limit	{ref} is over its limit, {c} °C	{ref} が上限 {c} °C を超えました	{ref} pasó de su límite, {c} °C
+gpui.mgmt.thermal.film.note	Estimate, not a measurement. Each part has the board's temperature under its pads; inside it is hotter.	推定値であり、測定値ではありません。各部品はパッド下の基板の温度で示し、内部はさらに高温です。	Estimación, no medida. Cada pieza tiene la temperatura de la tarjeta bajo sus pads; por dentro está más caliente.
+gpui.mgmt.thermal.film.nomass	Size not known, so shown warming too soon: {what}	大きさが不明なため、実際より早く温まるように表示: {what}	Tamaño desconocido; se muestran calentándose antes de tiempo: {what}
 gpui.keys.mgmt.power	Power panel beside the design: open or close	設計横の電源パネル: 開くまたは閉じる	Panel de potencia junto al diseño: abrir o cerrar
 gpui.streamer.account	account {n}	アカウント {n}	cuenta {n}
 gpui.streamer.project	Project {n}	プロジェクト {n}	Proyecto {n}
@@ -10843,6 +10853,18 @@ export10.why.runtime	KiCad 10 export needs a healthy Backplane KiCad runtime wit
 
     /// gpui.mgmt.thermal.left = Not counted, no power known: {what}
     static func gpui_mgmt_thermal_left(what: String) -> String { f("gpui.mgmt.thermal.left", ["what": what]) }
+
+    /// gpui.mgmt.thermal.film.hottest = Hottest point {c} °C
+    static func gpui_mgmt_thermal_film_hottest(c: String) -> String { f("gpui.mgmt.thermal.film.hottest", ["c": c]) }
+
+    /// gpui.mgmt.thermal.film.warms = {ref} warms first
+    static func gpui_mgmt_thermal_film_warms(ref: String) -> String { f("gpui.mgmt.thermal.film.warms", ["ref": ref]) }
+
+    /// gpui.mgmt.thermal.film.limit = {ref} is over its limit, {c} °C
+    static func gpui_mgmt_thermal_film_limit(ref: String, c: String) -> String { f("gpui.mgmt.thermal.film.limit", ["ref": ref, "c": c]) }
+
+    /// gpui.mgmt.thermal.film.nomass = Size not known, so shown warming too soon: {what}
+    static func gpui_mgmt_thermal_film_nomass(what: String) -> String { f("gpui.mgmt.thermal.film.nomass", ["what": what]) }
 
     /// gpui.streamer.account = account {n}
     static func gpui_streamer_account(n: String) -> String { f("gpui.streamer.account", ["n": n]) }

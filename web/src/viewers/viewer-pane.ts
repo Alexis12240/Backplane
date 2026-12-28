@@ -11,6 +11,7 @@ import { mountBrowserPane } from "./browser";
 import { mountDiffPane, mountFilesPane, mountReviewPane, type PaneHandle } from "./panes";
 import { Plot2DViewer, type LayerMasks } from "./plot2d";
 import { mapValue, type NetMap } from "./net-map";
+import { filmBar, type HeatFilm } from "./heat-film";
 import { threeDigits } from "../units";
 import { kicadDocumentPath } from "./kicad-path";
 import { kicadLabel } from "./kicad-icons";
@@ -266,6 +267,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
   refreshHeader: () => void;
   showProbe: (probe: string) => void;
   showNetMap: (map: NetMap | null) => void;
+  showHeatFilm: (film: HeatFilm | null) => void;
 } {
   const header = document.createElement("div");
   header.className = "bp-vh";
@@ -336,13 +338,27 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
   /** The net's map asked for in the Power panel: every board drawn here shows it, with its legend. */
   let netMap: NetMap | null = null;
   const legendSlot = document.createElement("div");
+  /** How the board warms, asked for in the Power panel: played on the 3D board. */
+  let film: HeatFilm | null = null;
+  let filmStop: (() => void) | null = null;
+  const filmSlot = document.createElement("div");
+  function drawFilm(): void {
+    filmStop?.();
+    filmStop = null;
+    const v = solid3d;
+    v?.setHeat(film);
+    if (!film || !v) { filmSlot.replaceChildren(); return; }
+    const bar = filmBar(film, (s) => v.setHeatTime(s), () => { film = null; drawFilm(); });
+    filmStop = bar.stop;
+    filmSlot.replaceChildren(bar.el);
+  }
   function drawNetMap(): void {
     const on = !!netMap && !!plot2d && (page === "board" || page === "split");
     plot2d?.setNetMap(on ? netMap : null);
     legendSlot.replaceChildren(...(on && netMap ? [netMapLegend(netMap, isLight())] : []));
   }
 
-  stageWrap.append(stage, overlayEl, layersPop, infoEl, legendSlot);
+  stageWrap.append(stage, overlayEl, layersPop, infoEl, legendSlot, filmSlot);
 
   const historyBarEl = document.createElement("div");
   historyBarEl.className = "bp-history-bar";
@@ -1622,6 +1638,9 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     plot2d?.destroy();
     plot2d = null;
     legendSlot.replaceChildren();
+    filmStop?.();
+    filmStop = null;
+    filmSlot.replaceChildren();
     capture?.destroy();
     capture = null;
     solid3d?.destroy();
@@ -1985,7 +2004,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
       const pcb = studioBoard(selectedPath, filesInfo.pcb);
       // SexyRendr first. Published packages do not carry it, so a hub without it
       // comes back here with `legacy` and gets the plain 3D board.
-      if (!legacy && filesInfo.sexcrandr && pcb) {
+      if (!legacy && !film && filesInfo.sexcrandr && pcb) {
         const mod = await loadKicadEditorMod().catch(e => {
           if (gen === watchGen) setOverlay("error", String(e), true);
           return null;
@@ -2005,6 +2024,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
         if (!SolidCtor || gen !== watchGen) return;
         solid3d = createSolidViewer(SolidCtor, model);
         renderSolidBar();
+        drawFilm();
       }
     } else if (page === "board" || page === "schematic" || page === "gerbers") {
       plot2d = new Plot2DViewer(stage, {
@@ -2292,6 +2312,12 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     },
     showProbe(probe: string) { void showProbe(probe); },
     showNetMap(map: NetMap | null) { netMap = map; drawNetMap(); },
+    showHeatFilm(next: HeatFilm | null) {
+      film = next;
+      if (!film || (solid3d && (page === "3d" || page === "split"))) { drawFilm(); return; }
+      page = "3d";
+      void startWatch(false, true);
+    },
     close() {
       watchGen++;
       watchPending = false;
