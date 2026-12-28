@@ -1606,6 +1606,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
       renderProbeCard(info);
       litBy = [["net", value]];
       plot2d?.setHighlights(probe.matches ?? []);
+      plot2d?.showLit();
     } catch { /* the panel's own answer said it */ }
   }
 

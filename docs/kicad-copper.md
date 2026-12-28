@@ -66,6 +66,7 @@ ground, the legend's numbers with their places on it (`ticks`), and the marks: t
 
 The clients only paint it, over the dimmed board: `web/src/viewers/net-map.ts`, `native/gpui/src/screens/netmap.rs`. The camera and the layers
 shown stay as they are, when it comes on, when it goes and when a save draws it again.
+A press on a net in the panel does move the camera: the desktop frames the net, the web does when some of it is out of view.
 
 ## What it leaves out
 

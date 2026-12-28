@@ -331,6 +331,36 @@ function rgbCss(color: number, alpha: number): string {
   return alpha >= 0.999 ? `rgb(${r},${g},${b})` : `rgba(${r},${g},${b},${alpha.toFixed(3)})`;
 }
 
+type Box = [number, number, number, number];
+type Camera = { cx: number; cy: number; scale: number };
+
+/** The box (plot micrometres) round the pieces lit (`chunk:item`), or null with none. */
+export function litBox(chunks: Array<{ pieces: Array<{ info: number; x0: number; y0: number; x1: number; y1: number }> }>, lit: Set<string>): Box | null {
+  const b: Box = [Infinity, Infinity, -Infinity, -Infinity];
+  chunks.forEach((ch, at) => {
+    for (const p of ch.pieces) {
+      if (!lit.has(`${at}:${p.info}`)) continue;
+      b[0] = Math.min(b[0], p.x0); b[1] = Math.min(b[1], p.y0);
+      b[2] = Math.max(b[2], p.x1); b[3] = Math.max(b[3], p.y1);
+    }
+  });
+  return b[0] > b[2] ? null : b;
+}
+
+/** The camera that shows all of `b`: null when `now` does already, "fit" when only the whole drawing does. As the desktop's `frame_view`, with the
+ * piece's surroundings round it (`lit_box`). */
+export function cameraOn(b: Box, whole: Box, now: Camera, w: number, h: number): Camera | "fit" | null {
+  const scaleOf = (bw: number, bh: number) => Math.min(w / Math.max(bw, 1000), h / Math.max(bh, 1000)) * 0.92;
+  const all = scaleOf(whole[2] - whole[0], whole[3] - whole[1]);
+  // (nearer than the whole drawing, what is at the very edge is under the tools there: 40 px)
+  const edge = now.scale > all * 1.01 ? 40 : 0;
+  const halfW = (w / 2 - edge) / now.scale, halfH = (h / 2 - edge) / now.scale;
+  if (b[0] >= now.cx - halfW && b[2] <= now.cx + halfW && b[1] >= now.cy - halfH && b[3] <= now.cy + halfH) return null;
+  const pad = 2 * (Math.max(b[2] - b[0], b[3] - b[1]) * 0.6 + 3000);
+  const scale = scaleOf(b[2] - b[0] + pad, b[3] - b[1] + pad);
+  return scale <= all ? "fit" : { cx: (b[0] + b[2]) / 2, cy: (b[1] + b[3]) / 2, scale: Math.min(scale, all * 40) };
+}
+
 export class Plot2DViewer {
   private markup?:Redline;
   dockMarkup(toolbar?: HTMLElement) { this.markup?.dock(toolbar); }
@@ -441,6 +471,20 @@ export class Plot2DViewer {
     this.highlights.clear();
     for (const [at, idx] of matches) this.highlights.add(`${at}:${idx}`);
     this.scheduleDraw();
+  }
+
+  /** What is lit, brought into view when some of it is outside: a net pressed in a panel. In view already, the camera stays. */
+  showLit(): void {
+    const { width, height } = this.canvas.getBoundingClientRect();
+    if (!this.frame || width < 10 || height < 10) return;
+    const b = litBox(this.frame.chunks, this.highlights);
+    const to = b && cameraOn(b, this.frame.box, { cx: this.cx, cy: this.cy, scale: this.scale }, width, height);
+    if (to === "fit") this.fit();
+    else if (to) {
+      Object.assign(this, to);
+      this.userMoved = true;
+      this.scheduleDraw();
+    }
   }
 
   /** A net's map over the board, or none. It is paint only: the camera and what is lit stay as they are. */
