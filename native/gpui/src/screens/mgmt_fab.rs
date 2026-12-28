@@ -56,7 +56,7 @@ fn fab_summary(d: &Value) -> Option<String> {
         trs(drc_words(s(&d["drc"], "state")).0),
     ];
     for conflict in d["conflicts"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-        lines.push(format!("- {conflict}"));
+        lines.push(format!("- {conflict}")); // i18n-ok: the hub's own words behind a dash
     }
     for x in d["suggestions"].as_array().into_iter().flatten() {
         lines.push(format!("- {}", suggestion_line(x)));
@@ -210,7 +210,7 @@ pub fn body(app: &mut Backplane, d: &Value, light: bool, cx: &mut Context<Backpl
     if count > 0 {
         let arrow = if open { "▾" } else { "▸" };
         list = list.child(div().flex_shrink_0().flex().items_center().gap_2().px_2().py_1()
-            .child(btn(cx, light, "mgmt:fab:limits".into(), &format!("{arrow} {} ({count})", trs("Limit")), toggle_limits)));
+            .child(btn(cx, light, "mgmt:fab:limits".into(), &format!("{arrow} {} ({count})", trs("Limit")), toggle_limits))); // i18n-ok: an arrow, a translated word and a count
     }
     if !open || count == 0 {
         return div().size_full().flex().flex_col().child(top).child(list).into_any_element()
@@ -298,6 +298,7 @@ mod tests {
 #[cfg(test)]
 mod guided_fab_tests {
     use super::*;
+    use core::prelude::v1::test;
 
     #[test]
     fn limits_start_closed_and_do_not_follow_a_project_switch() {
