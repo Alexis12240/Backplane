@@ -70,6 +70,7 @@ pub mod edchecks;
 pub mod geomguard;
 pub mod formal;
 pub mod copper;
+mod copper_plane;
 pub mod coedit;
 pub mod follow;
 pub mod histsteps;

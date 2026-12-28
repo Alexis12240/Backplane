@@ -113,22 +113,114 @@ const CASES: [(f64, f64, f64, f64, f64); 12] = [
     // what lies in the two pads (0.1 mm each way) is theirs
     close(solved(&board(10.0, OZ, &s), &q(&[("B.1", 1.0)])).drops[0], r(9.8, 1.0));
 }
-#[test] fn current_through_a_plane_is_not_computed() {
+/// Ohms from side to side of a square of 1 oz copper.
+const SQUARE: f64 = 1.724e-8 / 35e-6;
+fn about(a: f64, b: f64, share: f64) { assert!((a - b).abs() <= b.abs() * share, "{a} is not {b} within {share}") }
+/// A pad of any size on net P.
+fn pad(name: &str, x: f64, y: f64, w: f64, h: f64) -> String { format!("(footprint \"x\" (layer \"F.Cu\") (at {x} {y}) (property \"Reference\" \"{name}\") (pad \"1\" smd rect (at 0 0) (size {w} {h}) (layers \"F.Cu\") (net \"P\")))") }
+fn from(source: &str, loads: &[(&str, f64)]) -> Ask { Ask { source: source.into(), ..q(loads) } }
+fn plate(layer: &str, x0: f64, y0: f64, x1: f64, y1: f64) -> String { fill(layer, "", &[(x0, y0), (x1, y0), (x1, y1), (x0, y1)]) }
+/// Solved with a mesh, which moved the answer by less than the 2 % allowed when it was halved.
+fn meshed(b: &Pcb, a: &Ask) -> Solved { let s = solved(b, a); assert!(s.moved.is_some_and(|m| m <= plane::LIMIT), "{:?}", s.moved); s }
+
+#[test] fn a_plane_between_two_bars_is_its_length_over_its_width() {
+    // 20 mm between the bars, 5 mm wide: four squares
+    let b = board(50.0, OZ, &[pad("C", 20.0, 20.0, 1.0, 5.0), pad("D", 41.0, 20.0, 1.0, 5.0), plate("F.Cu", 19.5, 17.5, 41.5, 22.5)].concat());
+    let s = meshed(&b, &from("C.1", &[("D.1", 2.0)]));
+    about(s.drops[0], 2.0 * 4.0 * SQUARE, 1e-6);
+    about(s.watts, 4.0 * 4.0 * SQUARE, 1e-6);
+    assert!(s.items.is_empty() && s.planes.len() == 1 && s.planes[0].0 == "zone fill [P] on F.Cu", "{:?}", s.planes);
+    // hot, and twice as thick
+    about(meshed(&b, &Ask { copper_c: 70.0, ..from("C.1", &[("D.1", 2.0)]) }).drops[0], 8.0 * SQUARE * (1.0 + 0.00393 * 50.0), 1e-6);
+}
+#[test] fn a_corner_counts_for_0_559_squares() {
+    // an L of 4 mm copper: two arms of 10 mm, and the square where they meet
+    let l = fill("F.Cu", "", &[(20.0, 20.0), (35.0, 20.0), (35.0, 24.0), (24.0, 24.0), (24.0, 35.0), (20.0, 35.0)]);
+    let b = board(50.0, OZ, &[pad("C", 34.5, 22.0, 1.0, 4.0), pad("D", 22.0, 34.5, 4.0, 1.0), l].concat());
+    about(meshed(&b, &from("C.1", &[("D.1", 1.0)])).drops[0], (20.0 / 4.0 + 0.5589) * SQUARE, 0.01);
+}
+#[test] fn two_vias_in_a_wide_plane_follow_the_logarithm() {
+    // barrels of 0.17 mm radius, 6 mm apart, in a plane that is wide beside that
+    let b = board(6.0, OZ, &[via(0.0, 0.0), via(6.0, 0.0), plate("B.Cu", -37.0, -40.0, 43.0, 40.0)].concat());
+    let barrel = 1.724e-8 * 1.545e-3 / (std::f64::consts::PI * 0.32e-3 * 0.02e-3);
+    let s = meshed(&b, &q(&[("B.1", 1.0)]));
+    let sheet = SQUARE / std::f64::consts::PI * (3.0f64 / 0.17).acosh();
+    about(s.drops[0], sheet + 2.0 * barrel, 0.01);
+    about(s.planes[0].1, sheet, 0.015);
+    about(s.items[0].amps, 1.0, 1e-6);
+}
+#[test] fn halving_the_mesh_moves_the_answer_less_than_two_percent() {
+    // a pad on thermal spokes, a neck between two halves, a via down to a second plane and back up: checked against a mesh of its own
+    let gap = |x: f64, y: f64| [(x - 0.8, y - 0.8), (x + 0.8, y + 0.8)];
+    let [(gx, gy), (hx, hy)] = gap(4.0, 0.0);
+    // the gap round C.1 is cut in from the left on a seam; a spoke 0.3 wide comes in from the right
+    let top = fill("F.Cu", "", &[(-3.0, -5.0), (9.0, -5.0), (9.0, 5.0), (-3.0, 5.0), (-3.0, 0.0), (gx, 0.0), (gx, hy), (hx, hy), (hx, 0.15), (4.2, 0.15), (4.2, -0.15), (hx, -0.15), (hx, gy), (gx, gy), (gx, 0.0), (-3.0, 0.0)]);
+    let b = board(20.0, OZ, &[pad("C", 4.0, 0.0, 1.0, 1.0), top, via(8.0, 3.0), via(8.0, -3.0), plate("B.Cu", 6.0, -5.0, 16.0, 5.0), via(15.0, 0.0), track(15.0, 0.0, 20.0, 0.0, 0.5, "F.Cu")].concat());
+    let a = from("C.1", &[("B.1", 1.0), ("A.1", 0.5)]);
+    let s = meshed(&b, &a);
+    assert!(s.imbalance < 1e-7, "{}", s.imbalance);
+    about(s.watts, s.drops[0] + 0.5 * s.drops[1], 1e-6);
+    assert_eq!(s.planes.len(), 2);
+}
+#[test] fn a_track_in_a_plane_is_the_planes_copper() {
+    // a plate 10 mm wide between two bars; a track of the same net along it, and one that hangs in it, change nothing
+    let bare = [pad("C", 20.0, 20.0, 1.0, 10.0), pad("D", 41.0, 20.0, 1.0, 10.0), plate("F.Cu", 19.5, 15.0, 41.5, 25.0)].concat();
+    let a = from("C.1", &[("D.1", 1.0)]);
+    let with = bare.clone() + &track(20.0, 20.0, 41.0, 20.0, 2.0, "F.Cu") + &track(30.0, 17.0, 33.0, 23.0, 0.5, "F.Cu");
+    about(meshed(&board(50.0, OZ, &with), &a).drops[0], 2.0 * SQUARE, 1e-6);
+    // the seam of a hole is no cut: a hole as wide as nothing
+    let seam = [pad("C", 20.0, 20.0, 1.0, 10.0), pad("D", 41.0, 20.0, 1.0, 10.0), fill("F.Cu", "", &[(19.5, 15.0), (30.0, 15.0), (30.0, 24.0), (30.0, 15.0), (41.5, 15.0), (41.5, 25.0), (19.5, 25.0)])].concat();
+    about(meshed(&board(50.0, OZ, &seam), &a).drops[0], 2.0 * SQUARE, 1e-6);
+}
+#[test] fn a_track_into_a_plane_counts_to_its_edge() {
     let a = q(&[("B.1", 1.0)]);
-    // the only way is the plane
     let ends = [track(0.0, 0.0, 3.0, 0.0, 0.5, "F.Cu"), track(7.0, 0.0, 10.0, 0.0, 0.5, "F.Cu")].concat();
-    let pour = fill("F.Cu", "", &[(2.0, -2.0), (8.0, -2.0), (8.0, 2.0), (2.0, 2.0)]);
-    let why = skipped(&board(10.0, OZ, &[ends.clone(), pour.clone()].concat()), &a);
-    assert!(why.contains("the way from A.1 to B.1 goes through a plane (zone fill [P] on F.Cu)"), "{why}");
-    // a plane beside a track that goes all the way
-    let b = board(10.0, OZ, &[track(0.0, 0.0, 10.0, 0.0, 0.5, "F.Cu"), pour].concat());
-    assert!(skipped(&b, &a).contains("part of the current goes through a plane"));
+    let pour = plate("F.Cu", 2.0, -2.0, 8.0, 2.0);
+    let s = meshed(&board(10.0, OZ, &[ends, pour.clone()].concat()), &a);
+    // two tracks of 2 mm; a sheet of 6 x 4 fed over 0.5 mm of its ends, worked out by the series for a strip
+    let (w, half): (f64, f64) = (4.0, 0.25);
+    let pi = std::f64::consts::PI;
+    let spread: f64 = (1..2000).map(|k| { let n = k as f64 * 2.0 * pi / w; let f = (n * half).sin() / (n * half); f * f / n * 2.0 }).sum::<f64>() / w;
+    let plain = 2.0 * r(2.0, 0.5) + SQUARE * 6.0 / 4.0;
+    assert!(s.drops[0] > plain && s.drops[0] < plain + 2.0 * SQUARE * spread * 1.05, "{} {} {}", s.drops[0], plain, plain + 2.0 * SQUARE * spread);
+    // beside a track that goes all the way, all of its copper in the middle is the plane's
+    let through = meshed(&board(10.0, OZ, &[track(0.0, 0.0, 10.0, 0.0, 0.5, "F.Cu"), pour].concat()), &a);
+    about(through.drops[0], s.drops[0], 1e-3);
+}
+#[test] fn planes_on_two_layers_share_the_current() {
+    // two plates, one over the other, sewn at both ends by a row of vias: the front one alone, or half of it and a little more
+    let row = |x: f64| (0..9).map(|i| via(x, 16.0 + i as f64)).collect::<String>();
+    let one = [pad("C", 20.0, 20.0, 1.0, 10.0), pad("D", 81.0, 20.0, 1.0, 10.0), plate("F.Cu", 19.5, 15.0, 81.5, 25.0)].concat();
+    let a = from("C.1", &[("D.1", 1.0)]);
+    let alone = meshed(&board(90.0, OZ, &one), &a).drops[0];
+    let both = meshed(&board(90.0, OZ, &[one, row(21.5), row(79.5), plate("B.Cu", 19.5, 15.0, 81.5, 25.0)].concat()), &a);
+    assert!(both.drops[0] > alone / 2.0 && both.drops[0] < alone * 0.6, "{} of {alone}", both.drops[0]);
+    assert!(both.planes.len() == 2 && both.items.len() == 18, "{:?}", both.planes);
+    about(both.watts, both.drops[0], 1e-6);
+}
+#[test] fn zones_that_meet_are_one_plane() {
+    let bars = [pad("C", 20.0, 20.0, 1.0, 5.0), pad("D", 41.0, 20.0, 1.0, 5.0)].concat();
+    let a = from("C.1", &[("D.1", 1.0)]);
+    // side by side with a corner of one on a side of the other, and over each other
+    let abut = [plate("F.Cu", 19.5, 17.5, 30.0, 22.5), fill("F.Cu", "", &[(30.0, 17.5), (41.5, 17.5), (41.5, 22.5), (30.0, 22.5), (30.0, 20.0)])].concat();
+    let over = [plate("F.Cu", 19.5, 17.5, 32.0, 22.5), plate("F.Cu", 28.0, 17.5, 41.5, 22.5)].concat();
+    for zones in [abut, over] { about(meshed(&board(50.0, OZ, &(bars.clone() + &zones)), &a).drops[0], 4.0 * SQUARE, 1e-6) }
+    // but not with a gap between them
+    let apart = [plate("F.Cu", 19.5, 17.5, 30.0, 22.5), plate("F.Cu", 30.2, 17.5, 41.5, 22.5)].concat();
+    assert!(drop(&board(50.0, OZ, &(bars + &apart)), &a).unwrap_err().contains("not joined by copper"));
+}
+#[test] fn a_plane_that_only_the_side_of_a_track_reaches_carries_its_share() {
+    // the plane's edge is 0.2 mm off the centre line of a track 0.5 mm wide: they lie on each other over 6 mm
+    let line = track(0.0, 0.0, 10.0, 0.0, 0.5, "F.Cu");
+    let s = meshed(&board(10.0, OZ, &(line + &plate("F.Cu", 2.0, 0.2, 8.0, 6.0))), &q(&[("B.1", 1.0)])).drops[0];
+    assert!(s < r(10.0, 0.5) * 0.65 && s > r(4.0, 0.5), "{s} of {}", r(10.0, 0.5));
+}
+#[test] fn the_answer_tells_the_planes_apart() {
+    let b = board(50.0, OZ, &[pad("C", 20.0, 20.0, 1.0, 5.0), pad("D", 41.0, 20.0, 1.0, 5.0), plate("F.Cu", 19.5, 17.5, 41.5, 22.5)].concat());
+    let a = from("C.1", &[("D.1", 1.0)]);
     let v = answer(&a, &drop(&b, &a).unwrap());
-    assert!(v["status"] == "not_computed" && v["loads"].is_null() && v["loss_w"].is_null(), "{v}");
-    // two planes on another layer, joined to the track by vias and to each other by a track there
-    let far = [track(0.0, 0.0, 10.0, 0.0, 0.5, "F.Cu"), via(2.0, 0.0), via(8.0, 0.0), fill("B.Cu", "", &[(1.0, 1.0), (1.0, -1.0), (3.0, -1.0), (3.0, 1.0)]), fill("B.Cu", "", &[(7.0, 1.0), (7.0, -1.0), (9.0, -1.0), (9.0, 1.0)])].concat();
-    assert!(drop(&board(10.0, OZ, &far), &a).is_ok_and(|r| matches!(r.outcome, Outcome::Solved(_))), "planes apart carry nothing");
-    assert!(skipped(&board(10.0, OZ, &[far, track(2.9, 0.5, 7.1, 0.5, 0.2, "B.Cu")].concat()), &a).contains("part of the current"));
+    assert_eq!((v["status"].as_str(), v["planes"][0]["what"].as_str(), v["most_loaded"].is_null()), (Some("computed"), Some("zone fill [P] on F.Cu"), true), "{v}");
+    assert!(v["mesh_change_pct"].as_f64().is_some_and(|m| m < 2.0), "{v}");
 }
 #[test] fn copper_that_carries_nothing_does_not_stop_the_answer() {
     let line = track(0.0, 0.0, 10.0, 0.0, 0.5, "F.Cu");
@@ -182,16 +274,24 @@ const CASES: [(f64, f64, f64, f64, f64); 12] = [
         for k in 1..n { assert!((v[k] - m[k - 1][n - 1] / m[k - 1][k - 1]).abs() < 1e-9, "{n} nodes, node {k}") }
     }
 }
-/// A real board: every net's tracks, from its first pad to each other one. A number, a plane or a cut, and each number balances.
+/// A real board: every net's tracks, from its first pad to each other one, and its one plane. Every way is a number or a cut, and each balances.
 #[test] fn a_real_board_balances_on_every_net() {
     let b = extract::pcb(&std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/files/fixtures/plot/ecc83-pp.kicad_pcb")).unwrap()).unwrap();
     let mut numbers = 0;
-    for net in 1..b.nets.len() {
+    let way = |net: usize, from: &str, to: &str| {
+        let a = Ask { net: b.nets[net].clone(), source: from.into(), loads: vec![(to.to_string(), 0.5)], copper_c: 20.0, plating_um: 20.0 };
+        let s = solved(&b, &a);
+        assert!(s.drops[0] > 0.0 && s.imbalance < 1e-7);
+        about(s.watts, 0.5 * s.drops[0], 1e-5);
+        s
+    };
+    for net in (1..b.nets.len()).filter(|n| b.nets[*n] != "GND") {
         let names: Vec<&str> = b.pads.iter().filter(|p| b.model.board.pads[p.pad].net == net && !p.name.ends_with('.')).map(|p| p.name.as_str()).collect();
-        for to in names.iter().skip(1).filter(|n| **n != names[0]) {
-            let a = Ask { net: b.nets[net].clone(), source: names[0].into(), loads: vec![(to.to_string(), 0.5)], copper_c: 20.0, plating_um: 20.0 };
-            if let Outcome::Solved(s) = drop(&b, &a).unwrap_or_else(|e| panic!("{}: {e}", b.nets[net])).outcome { numbers += 1; assert!(s.drops[0] > 0.0 && s.imbalance < 1e-7); close(s.watts, 0.5 * s.drops[0]) }
-        }
+        for to in names.iter().skip(1).filter(|n| **n != names[0]) { way(net, names[0], to); numbers += 1 }
     }
     assert!(numbers > 10, "{numbers} ways computed");
+    // the ground plane with its thermal spokes: 2.84 mV an amp, and 2.87 by a square grid of 0.025 mm worked out apart from this code
+    let s = way(b.net("GND").unwrap(), "C1.2", "P3.2");
+    assert!(s.moved.is_some_and(|m| m < plane::LIMIT), "{:?}", s.moved);
+    about(s.drops[0], 0.5 * 2.84e-3, 0.01);
 }
