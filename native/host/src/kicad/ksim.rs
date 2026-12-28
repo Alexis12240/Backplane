@@ -911,6 +911,18 @@ mod tests {
         assert!(go_in(&fake(), &d, json!([{"model": "U1", "lib": "sim/models/lm358.lib", "name": "TL072"}])).0.unwrap_err().contains("has no model `TL072`; it has LM358, LM358_5"));
         assert!(go_in(&fake(), &d, json!([{"model": "U1", "lib": "nope.lib"}])).0.unwrap_err().contains("cannot read the model file"));
     }
+    /// The kicad-sim skill's fault recipes (references/faults.md): each is a call this tool takes, and none of them changes the design.
+    #[test] fn the_skills_fault_recipes_are_calls_that_write_nothing() {
+        let text = bp_bundled::BUNDLED_FILES.iter().find(|f| f.0 == "skills/kicad-sim/references/faults.md").expect("bundled with the skill").1;
+        let mut names = vec![];
+        for block in text.split("```json recipe=").skip(1) {
+            let (name, rest) = block.split_once('\n').unwrap(); let ops: Value = serde_json::from_str(rest.split("```").next().unwrap()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(ops.as_array().is_some_and(|o| !o.is_empty()) && !writes(&ops), "{name}");
+            for op in ops.as_array().unwrap() { assert!(!verb(op).is_empty(), "{name}: {op}"); parse_measures(&op["measures"]).unwrap_or_else(|e| panic!("{name}: {e}")); if let Some(c) = op["run"].as_str() { command_of(c).unwrap_or_else(|e| panic!("{name}: {e}")); } }
+            names.push(name.trim());
+        }
+        for want in ["models", "healthy", "short", "overload", "reverse"] { assert!(names.contains(&want), "{want}: {names:?}") }
+    }
     #[test] fn a_run_answers_numbers_not_vectors() {
         let f = fake(); let (r, log) = go_in(&f, Path::new("/x"), json!([{"run": ".ac dec 20 1 10meg", "signals": ["V(out)"], "measures": {"fc": "corner V(out)", "dc": {"dc_gain": "V(out)/V(in)"}, "g10k": "gain_at V(out) x=10k"}}]));
         let out = r.unwrap(); let run = &out["results"][0]["run"];

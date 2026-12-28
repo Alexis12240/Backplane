@@ -206,6 +206,14 @@ from the fork's `problems`, else from ngspice's console, else the status in word
 
 ngspice's console is in the answer only with `log: true`.
 
+## Fault recipes
+
+What a short, an overload or a reversed supply does is asked with the ops above: the fault is a run's `directives` (a
+resistor, a switch or a current source on a net) or a `set` value, so the schematic never holds it. The recipes are in the
+`kicad-sim` skill, `deploy/skills/kicad-sim/references/faults.md`, with what to check first (models, the supply's
+resistance, breakdown voltages) and how to report. A part without a model makes a recipe's run fail with the line that
+names it, never a number.
+
 ## Models
 
 Where a model for a part without one is looked for, in order (`models` answers what it found as `found`, with where
@@ -261,6 +269,9 @@ against a stand-in KiCad that solves an RC and a divider in closed form. Against
 bun test/kipc_bench/hub.mjs <backplane-hub> <runtime with sim-run> <port> WORK &
 python3 test/kipc_bench/sim_e2e.py run WORK      # then: touch WORK/stop
 ```
+
+The tasks `fault` and `faultu` run the fault recipes as the skill has them, on the circuit they are written for: the first
+against the circuit solved in the test, the second with a regulator that has no model.
 
 The crowd tasks (below) are run by name, `sim_e2e.py run WORK crowd`: they pass only with the pool fix of #1182.
 
