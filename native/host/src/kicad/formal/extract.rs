@@ -15,7 +15,7 @@ use super::creepage::{Creep3Spec, CreepSpec};
 use super::engineering::{DividerSpec, StackSpec, ThermalSpec};
 use super::Z;
 use super::super::sexpr::{self, Sx};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Exact decimal millimetres to nanometres ("12.5" → 12_500_000). More than six decimals are cut (KiCad writes at most six).
 pub fn nm(s: &str) -> Option<Z> {
@@ -33,9 +33,10 @@ fn xy(x: &Sx) -> Pt { pt(nmf(x, 0), nmf(x, 1)) }
 /// Millimetres as text, for messages.
 pub fn mm(v: Z) -> String { let s = if v < 0 { "-" } else { "" }; let a = v.abs(); format!("{}{}.{:03}", s, a / 1_000_000, a % 1_000_000 / 1000) }
 
-/// A footprint pad as the rules name it ("U3.4"), with its index in `Board.pads`.
+/// A footprint pad as the rules name it ("U3.4"), with its index in `Board.pads`; its size, angle (degrees) and shape as drawn, which
+/// the IR's box is only a bound of.
 #[derive(Clone, Debug)]
-pub struct PadRef { pub name: String, pub pad: usize, pub centre: Pt }
+pub struct PadRef { pub name: String, pub pad: usize, pub centre: Pt, pub size: (Z, Z), pub deg: f64, pub shape: String }
 
 /// A board read from a .kicad_pcb.
 #[derive(Clone, Debug, Default)]
@@ -57,6 +58,14 @@ pub struct Pcb {
     pub thickness: Z,
     /// what a track, via, pad or fill id points at, for messages: (kind, text)
     pub what: HashMap<(usize, usize), String>,
+    /// what the IR does not carry, read for `kicad::copper` only: the stackup's layers as written, top to bottom, with their
+    /// thickness (0 when the file gives none); the true length (nm) of a track that is half of an arc; the fills that are teardrops;
+    /// zones without a fill as (net, layers); graphic shapes drawn on copper with a net, as (net, kind)
+    pub stack: Vec<(String, Z)>,
+    pub arc_len: HashMap<usize, f64>,
+    pub teardrops: HashSet<usize>,
+    pub unfilled: Vec<(usize, String)>,
+    pub shapes: Vec<(usize, String)>,
 }
 
 impl Pcb {
@@ -112,6 +121,15 @@ pub fn split(t: &Track) -> Vec<Track> {
 }
 fn gcd(a: Z, b: Z) -> Z { if b == 0 { a } else { gcd(b, a % b) } }
 
+/// The length of the circle's arc from `a` to `m`, for the arc through `a`, `m`, `e` whose middle is `m` (KiCad's `mid`). `None` when the three are in line.
+fn half_arc(a: Pt, m: Pt, e: Pt) -> Option<f64> {
+    let d = |p: Pt, q: Pt| ((p.x - q.x) as f64).hypot((p.y - q.y) as f64);
+    let area2 = super::geom::cross(a, m, e).abs() as f64;
+    if area2 == 0.0 { return None }
+    let r = d(a, m) * d(m, e) * d(a, e) / (2.0 * area2);
+    Some(2.0 * r * (d(a, m) / (2.0 * r)).min(1.0).asin())
+}
+
 /// Read a .kicad_pcb. `None` when the file is not a finished board.
 pub fn pcb(bytes: &[u8]) -> Option<Pcb> {
     let forms = sexpr::forms(bytes)?;
@@ -140,6 +158,7 @@ pub fn pcb(bytes: &[u8]) -> Option<Pcb> {
                 let w = nmf(x.get("width"), 0);
                 // an arc track is read as its two chords (start-mid, mid-end)
                 let ps: Vec<Pt> = if x.name() == "arc" { vec![xy(x.get("start")), xy(x.get("mid")), xy(x.get("end"))] } else { vec![xy(x.get("start")), xy(x.get("end"))] };
+                if ps.len() == 3 { for (i, l) in [half_arc(ps[0], ps[1], ps[2]), half_arc(ps[2], ps[1], ps[0])].into_iter().enumerate() { if let Some(l) = l { b.arc_len.insert(tid + i, l); } } }
                 for s in ps.windows(2) {
                     let t = Track { id: tid, net, layer, a: s[0], b: s[1], w };
                     b.what.insert((0, tid), format!("track [{}] on {} from ({}, {}) to ({}, {})", b.nets[net], b.layers[layer], mm(t.a.x), mm(t.a.y), mm(t.b.x), mm(t.b.y)));
@@ -160,13 +179,24 @@ pub fn pcb(bytes: &[u8]) -> Option<Pcb> {
             }
             "zone" => {
                 let net = b.net_id(&net_name(&x, &table));
+                let teardrop = !x.get("attr").get("teardrop").name().is_empty();
+                if net != 0 && !teardrop && x.all("filled_polygon").next().is_none() {
+                    let ls: Vec<&str> = [x.get("layer"), x.get("layers")].into_iter().flat_map(|l| l.args()).map(|l| l.text()).collect();
+                    b.unfilled.push((net, ls.join(", ")));
+                }
                 for fp in x.all("filled_polygon") {
                     let Some(layer) = b.layer(fp.attr("layer")) else { continue };
                     let poly: Vec<Pt> = fp.get("pts").all("xy").map(xy).collect();
                     b.what.insert((3, fid), format!("zone fill [{}] on {}", b.nets[net], b.layers[layer]));
+                    if teardrop { b.teardrops.insert(fid); }
                     b.model.board.fills.push(Fill { id: fid, net, layer, poly });
                     fid += 1;
                 }
+            }
+            "setup" => b.stack = x.get("stackup").all("layer").map(|l| (l.arg(0).to_string(), l.all("thickness").map(|t| nmf(t, 0)).sum())).collect(),
+            "gr_line" | "gr_arc" | "gr_rect" | "gr_circle" | "gr_poly" | "gr_curve" if x.attr("layer").ends_with(".Cu") => {
+                let name = net_name(&x, &table);
+                if !name.is_empty() { let net = b.net_id(&name); b.shapes.push((net, x.name().to_string())) }
             }
             "footprint" => footprint(&mut b, &x, &table),
             "gr_rect" if x.attr("layer") == "Edge.Cuts" => { let (s, e) = (xy(x.get("start")), xy(x.get("end"))); b.edge_rects.push(Rect::new(s.x.min(e.x), s.y.min(e.y), s.x.max(e.x), s.y.max(e.y))) }
@@ -222,7 +252,7 @@ fn footprint(b: &mut Pcb, x: &Sx, table: &HashMap<String, String>) {
         let name = format!("{}.{}", refd, p.arg(0));
         b.what.insert((2, id), format!("pad {} [{}]", name, b.nets[net]));
         b.model.board.pads.push(Pad { id, net, l0, l1, r: Rect::new(c.x - hx, c.y - hy, c.x + hx, c.y + hy) });
-        b.pads.push(PadRef { name, pad: id, centre: c });
+        b.pads.push(PadRef { name, pad: id, centre: c, size: (w, h), deg: pd, shape: p.arg(2).to_string() });
     }
     // the courtyard's bounding box, as a component envelope of the default height (a rule `height REF MM` sets it)
     let side = if back { "B.CrtYd" } else { "F.CrtYd" };
