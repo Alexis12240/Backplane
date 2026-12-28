@@ -1604,6 +1604,16 @@ mod dock_probe_tests {
         assert!(super::probing(""));
     }
     #[test]
+    fn a_net_is_framed_by_its_own_name_and_never_further_out_than_the_board() {
+        let card = crate::screens::plot::card("net GND;net=GND;g=0|b.kicad_pcb\u{1}").unwrap();
+        assert_eq!(super::net_value("0|b.kicad_pcb", &card).as_deref(), Some("GND"));
+        assert_eq!(super::net_value("1|b.kicad_sch", &card).as_deref(), Some("0|b.kicad_pcb\u{1}GND"));
+        let whole = [0., 0., 1000., 500.];
+        assert_eq!(super::frame_view([-400., -400., 1400., 900.], whole, 200., 100.), super::View::fit(whole, 200., 100.));
+        let near = super::frame_view([100., 100., 300., 200.], whole, 200., 100.);
+        assert!((near.cx, near.cy) == (200., 150.) && near.scale > super::View::fit(whole, 200., 100.).scale);
+    }
+    #[test]
     fn a_saved_board_is_lit_again() {
         let chunk = || std::sync::Arc::new(crate::screens::plot::Chunk::default());
         let (kept, was, now) = (chunk(), chunk(), chunk());
@@ -1657,10 +1667,8 @@ pub fn dock_probe_reply(app: &mut Backplane, reply: &serde_json::Value, cx: &mut
 pub fn probe_one(app: &mut Backplane, slot: usize, key: &str, card: &super::plot::Card) {
     if key.is_empty() { return }
     let get = |k: &str| card.rows.iter().find(|r| r.0 == k).map(|r| r.1.clone()).filter(|v| !v.is_empty());
-
-    let board = |k: &str| k.starts_with("0|") || k.starts_with("5|");
     // (a schematic pin names its part as `symbol`: the part is probed)
-    let net = get("net").and_then(|n| if board(key) { Some(n) } else if board(&card.src) { Some(format!("{}\u{1}{n}", card.src)) } else { None });
+    let net = net_value(key, card);
     // (a pin or a symbol is its part; a wire, label or junction is its connection)
     let group = (!card.g.is_empty() && !card.src.is_empty() && !card.title.starts_with("pin") && !card.title.starts_with("symbol")).then(|| format!("{}\u{1}{}", card.src, card.g));
     // (a difference of Gerbers vs board is lit by its place: kicad/gerber/compare.rs)
@@ -1670,6 +1678,12 @@ pub fn probe_one(app: &mut Backplane, slot: usize, key: &str, card: &super::plot
         if slot >= 3 { dock_request(app, slot, "light", params); }
         else { let _ = app.tx.try_send(Command::Rpc("kicad.probe".into(), crate::screens::settings::Secret(params), ["probe0","probe1","probe2"][slot])); }
     }
+}
+/// What `kicad.probe` is asked for a card's net on the source `key`: a schematic's nets are the board's, named with the board they are of.
+fn net_value(key: &str, card: &super::plot::Card) -> Option<String> {
+    let board = |k: &str| k.starts_with("0|") || k.starts_with("5|");
+    let n = card.rows.iter().find(|r| r.0 == "net").map(|r| &r.1).filter(|v| !v.is_empty())?;
+    if board(key) { Some(n.clone()) } else if board(&card.src) { Some(format!("{}\u{1}{n}", card.src)) } else { None }
 }
 /// A tapped piece's net and part, lit on every plot the page shows (the web's cross-probe), and kept by the hub.
 pub fn cross_probe(app: &mut Backplane, slot: usize, card: &super::plot::Card) {
@@ -1741,8 +1755,9 @@ pub fn lit_box(chunks: &[std::sync::Arc<super::plot::Chunk>], lit: &[(usize, usi
 pub fn bring_into_view(app: &mut Backplane, slot: usize) {
     let key = slot_key(app, slot).unwrap_or_default();
     let card = app.screens.pv(slot).card.clone().or_else(|| app.data["thread"]["viewer"]["probe"].as_str().and_then(super::plot::card));
-    // a part by its reference; a place (Gerbers vs board's difference) by its `at`: asked again, framed when the answer comes
-    let r = card.and_then(|c| c.rows.iter().find(|x| x.0 == "ref" || x.0 == "symbol").map(|x| ("ref", x.1.clone())).or_else(|| c.rows.iter().find(|x| x.0 == "at").map(|x| ("at", x.1.clone())))).filter(|r| !r.1.is_empty());
+    // a part by its reference; a place (Gerbers vs board's difference) by its `at`; a net by its name: asked again, framed when the answer comes (what is lit
+    // now is still the last net's when another has just been pressed)
+    let r = card.and_then(|c| c.rows.iter().find(|x| x.0 == "ref" || x.0 == "symbol").map(|x| ("ref", x.1.clone())).or_else(|| c.rows.iter().find(|x| x.0 == "at").map(|x| ("at", x.1.clone()))).or_else(|| net_value(&key, &c).map(|n| ("net", n)))).filter(|r| !r.1.is_empty());
     if let (Some((name, r)), false) = (r, key.is_empty()) {
         let params = serde_json::json!({"key":key,"name":name,"value":r});
         if slot >= 3 { dock_request(app, slot, "frame", params); }
@@ -1752,17 +1767,21 @@ pub fn bring_into_view(app: &mut Backplane, slot: usize) {
     let lit = app.screens.pv(slot).lit.clone();
     frame_on(app, slot, &lit);
 }
-/// The camera of canvas `slot` on these pieces, no closer than 12 times the whole drawing's fit.
+/// The camera on the box `b` of a drawing `whole`: never further out than the whole drawing fits, which is what a net all over the board gets.
+fn frame_view(b: [f32; 4], whole: [f32; 4], w: f32, h: f32) -> View {
+    let (mut v, all) = (View::fit(b, w, h), View::fit(whole, w, h));
+    if v.scale <= all.scale { return all }
+    v.scale = v.scale.min(all.scale * 40.); v
+}
+/// The camera of canvas `slot` on these pieces, no closer than 40 times the whole drawing's fit.
 pub fn frame_on(app: &mut Backplane, slot: usize, pieces: &[(usize, usize)]) {
     let key = slot_key(app, slot).unwrap_or_default();
     let Some(f) = app.screens.plot.frame_for(&key) else { return };
-    let chunks = f.chunks.clone();
+    let (chunks, whole) = (f.chunks.clone(), f.bbox);
     let pv = app.screens.pv(slot);
     let (Some(b), Some(bounds)) = (lit_box(&chunks, pieces), pv.bounds) else { return };
     let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-    let mut v = View::fit(b, w.max(10.), h.max(10.));
-    if pv.fitted > 0. { v.scale = v.scale.min(pv.fitted * 40.); }
-    pv.view = Some(v); pv.touched = true;
+    pv.view = Some(frame_view(b, whole, w.max(10.), h.max(10.))); pv.touched = true;
 }
 /// What the viewer shows now, for the hub's `viewer.state` (an agent's viewer_show answers with it): the page, its source, the part (Mech), the sheet (schematic), the active layer and the tapped piece. Sent only on change.
 /// Pure viewer state snapshot reported to the hub for `viewer_show` read-back (includes `gerbers` and any `empty` reason).
