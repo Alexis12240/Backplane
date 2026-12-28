@@ -151,12 +151,14 @@ pub fn body(app: &mut Backplane, d: &Value, light: bool, cx: &mut Context<Backpl
     if !s(d, "error").is_empty() { return div().p_3().text_size(crate::scale::tpx(12.)).text_color(c("warn")).child(s(d, "error").to_string()).into_any_element() }
     // the top row: the fab, its revision and day, the board it is for, the tier, Refresh
     let read = tf("gpui.mgmt.fab.read", &[("rev", d["rev"].as_u64().unwrap_or(0).into()), ("day", s(d, "updated").to_string().into())]);
-    let top = div().flex_shrink_0().min_h(crate::scale::tpx(super::head::ROW_H)).flex().items_center().gap_2().px_2().border_b_1().border_color(c("rule")).text_size(crate::scale::tpx(11.))
+    let top = div().flex_shrink_0().min_h(crate::scale::tpx(super::head::ROW_H)).flex().flex_wrap().items_center().gap_x_2().gap_y_1().px_2().py_1().border_b_1().border_color(c("rule")).text_size(crate::scale::tpx(11.))
         .child(div().flex_shrink_0().text_color(c("text")).child(trs("The fab")))
         .child(div().flex_shrink_0().text_color(c("dim")).child(read))
         .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(c("faint")).child(format!("{} · {}", s(d, "board"), trs(tier_words(s(d, "tier"))))))
-        .child(btn(cx, light, "mgmt:fab:copy".into(), "Copy", copy_summary)) // i18n-ok: translated by btn
-        .child(btn(cx, light, "mgmt:fab:refresh".into(), "Refresh", |a, cx| press(a, "refresh", "", cx))); // i18n-ok: English the draw passes through trs
+        // together, on a line of their own when the panel is too narrow for them beside the title
+        .child(div().flex_shrink_0().ml_auto().flex().items_center().gap_2()
+            .child(btn(cx, light, "mgmt:fab:copy".into(), "Copy", copy_summary)) // i18n-ok: translated by btn
+            .child(btn(cx, light, "mgmt:fab:refresh".into(), "Refresh", |a, cx| press(a, "refresh", "", cx)))); // i18n-ok: English the draw passes through trs
     let mut list = div().id("fab-rows").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().text_size(crate::scale::tpx(12.));
     // the design review: its last run's verdict and counts; its findings are in the Checks list
     let rv = &d["review"];
