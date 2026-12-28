@@ -78,6 +78,8 @@ pub struct PlotView {
     pub boards: crate::viewers::boards::BoardsUi,
     /// The hub's probe this canvas last lit, with the source it was lit on ("<key>\u{1}<info>"): another source or another probe lights it again.
     pub probe_at: String,
+    /// The chunks it was lit on: a saved board is a new plot of the same source, whose pieces are numbered again.
+    pub probe_on: Vec<std::sync::Arc<Chunk>>,
     /// Follow agent: how many times a person's hand moved this canvas (screens::follow), and the focus the camera takes once its plot is drawn.
     pub hands: u32, pub follow_to: Option<([f32; 4], serde_json::Value)>,
     /// Per-window loading elapsed-time clock (scoped to this Backplane entity, never thread-local).
@@ -1595,6 +1597,23 @@ fn probe_target_matches(reply: &serde_json::Value, owner: &str, slot: usize, key
 #[cfg(test)]
 mod dock_probe_tests {
     #[test]
+    fn a_net_the_hub_lit_is_a_probe_and_a_cleared_one_is_not() {
+        assert!(super::probing("0|b.kicad_pcb\u{1}net VBUS;net=VBUS;g=0|b.kicad_pcb\u{1}"));
+        assert!(super::probing("0|b.kicad_pcb\u{1}footprint U1;ref=U1"));
+        assert!(!super::probing("0|b.kicad_pcb\u{1}"));
+        assert!(super::probing(""));
+    }
+    #[test]
+    fn a_saved_board_is_lit_again() {
+        let chunk = || std::sync::Arc::new(crate::screens::plot::Chunk::default());
+        let (kept, was, now) = (chunk(), chunk(), chunk());
+        let on = [kept.clone(), was];
+        assert!(super::lit_still("k\u{1}p", &on, "k\u{1}p", &on.clone()));
+        assert!(!super::lit_still("k\u{1}p", &on, "k\u{1}p", &[kept.clone(), now]), "one chunk plotted again");
+        assert!(!super::lit_still("k\u{1}p", &on, "k\u{1}p", &[kept]), "a chunk gone");
+        assert!(!super::lit_still("k\u{1}p", &on, "k\u{1}q", &on.clone()), "another probe");
+    }
+    #[test]
     fn replies_follow_the_exact_mount_and_source() {
         let reply = serde_json::json!({"thread":"thread","slot":7,"key":"board"});
         let matches = |owner, slot, key| super::probe_target_matches(&reply, owner, slot, Some(key));
@@ -1673,20 +1692,29 @@ pub fn cross_probe(app: &mut Backplane, slot: usize, card: &super::plot::Card) {
     keep_probe(app, Some(card));
     super::xprobe::tapped(app, card);
 }
-/// The hub's probe on a canvas showing source `key`: lit again (and its card set) when the source or the probe changed since it was last lit; cleared when the
-/// hub has none. Called while the page is drawn; the requests go out right after.
-pub fn probe_sync(cx: &mut Context<Backplane>, slot: usize, pv: &mut PlotView, key: &str, probe: &str) {
+/// Whether a canvas's `probe_at` ("<source key>\u{1}<probe>") names a probe, or none was made yet. A net's probe can itself end in `\u{1}`
+/// (`g=<board key>\u{1}`, with no group), so only an empty probe is a cleared one.
+pub fn probing(probe_at: &str) -> bool { probe_at.split_once('\u{1}').map_or(true, |(_, probe)| !probe.is_empty()) }
+/// Whether a canvas lit for `probe_at` on the chunks `on` still is, for `tag` on `chunks`: the pieces lit are numbers in those very chunks.
+pub fn lit_still(probe_at: &str, on: &[std::sync::Arc<Chunk>], tag: &str, chunks: &[std::sync::Arc<Chunk>]) -> bool {
+    probe_at == tag && on.len() == chunks.len() && on.iter().zip(chunks).all(|(a, b)| std::sync::Arc::ptr_eq(a, b))
+}
+/// The hub's probe on a canvas showing source `key`: lit again (and its card set) when the source, its plot (a save) or the probe changed since it was last
+/// lit; cleared when the hub has none. Called while the page is drawn; the requests go out right after.
+pub fn probe_sync(cx: &mut Context<Backplane>, slot: usize, pv: &mut PlotView, key: &str, chunks: &[std::sync::Arc<Chunk>], probe: &str) {
     let tag = format!("{key}\u{1}{probe}");
-    if pv.probe_at == tag || key.is_empty() { return }
+    if key.is_empty() || lit_still(&pv.probe_at, &pv.probe_on, &tag, chunks) { return }
     // a tap (or a clear) on its way to the hub: what this canvas shows is already that; the hub's older copy waits
     if let Some((sent, at)) = PROBE_SENT.lock().unwrap().clone() {
         if at.elapsed() < std::time::Duration::from_secs(3) {
             if sent != probe { return }
-            if pv.probe_at.ends_with(&format!("\u{1}{sent}")) && pv.probe_at.starts_with(&format!("{key}\u{1}")) { pv.probe_at = tag; return }
+            if pv.probe_at != tag && pv.probe_at.ends_with(&format!("\u{1}{sent}")) && pv.probe_at.starts_with(&format!("{key}\u{1}")) { pv.probe_at = tag; return }
         }
     }
     let first = pv.probe_at.is_empty();
-    pv.probe_at = tag;
+    // (the piece tapped on the plot before is a number of that plot too: the probe it made lights it on this one)
+    if pv.probe_at == tag && !probe.is_empty() { pv.picked = None; }
+    pv.probe_at = tag; pv.probe_on = chunks.to_vec();
     if probe.is_empty() { if !first { pv.card = None; pv.picked = None; pv.lit.clear(); } return }
     let Some(card) = super::plot::card(probe) else { return };
     eprintln!("GPUI_LOG {}", serde_json::json!({"event": "probe_sync", "slot": slot, "key": key, "probe": probe}));
