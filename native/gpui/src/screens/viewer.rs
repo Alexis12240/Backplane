@@ -1147,7 +1147,7 @@ pub(super) fn plot_pane_inner(cx: &mut Context<Backplane>, light: bool, slot: us
     let (w, h) = pv.bounds.map_or((480., 600.), |b| (f32::from(b.size.width), f32::from(b.size.height)));
     let view = super::plotview::ensure_view(pv, frame, w, h);
     // the probe the hub keeps for this board, lit on this source too (after a page switch, a reopening, a new frame)
-    if !pv.markup.open {super::plotview::probe_sync(cx, slot, pv, &frame.key, viewer["probe"].as_str().unwrap_or(""));}
+    if !pv.markup.open {super::plotview::probe_sync(cx, slot, pv, &frame.key, &frame.chunks, viewer["probe"].as_str().unwrap_or(""));}
     let mut col = div().size_full().flex().flex_col();
     // the page's bar first (Boards, Layers, Fit, a schematic's Sheets, then the pane's controls at its end), what the page notes under it
     // (the design history bar is under the canvas, screens::histbar)
