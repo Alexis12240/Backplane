@@ -5657,6 +5657,7 @@ gpui.mgmt.heat.limit.maybe = Over its limit of {limit} °C at the hot end of the
 gpui.mgmt.heat.limit.yes = Over its limit of {limit} °C
 gpui.mgmt.heat.limit.unknown = No limit given, so it is not judged
 gpui.mgmt.heat.assumed = Estimate, not a measurement: the inside of the part once its temperature has settled. Heat from the parts nearby is not counted.
+gpui.mgmt.heat.alone = Each part as if it were alone on the board: heat from the parts nearby and from the copper is not counted. Where the map shows more, go by the map.
 gpui.mgmt.power.map = Map
 gpui.mgmt.power.map.voltage = Voltage
 gpui.mgmt.power.map.current = Current

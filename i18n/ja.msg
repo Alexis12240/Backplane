@@ -5680,6 +5680,7 @@ gpui.mgmt.heat.limit.maybe = 範囲の高温側で上限 {limit} °C を超過
 gpui.mgmt.heat.limit.yes = 上限 {limit} °C を超過
 gpui.mgmt.heat.limit.unknown = 上限の指定がないため判定していません
 gpui.mgmt.heat.assumed = 推定値であり、測定値ではありません: 温度が安定した後の部品内部の値です。近くの部品の熱は含みません。
+gpui.mgmt.heat.alone = 各部品が基板に単独である場合の値です。近くの部品や銅箔からの熱は含みません。マップの方が高い場合は、マップを目安にしてください。
 gpui.mgmt.power.map = マップ
 gpui.mgmt.power.map.voltage = 電圧
 gpui.mgmt.power.map.current = 電流

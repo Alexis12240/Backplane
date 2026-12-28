@@ -5659,6 +5659,7 @@ gpui.mgmt.heat.limit.maybe = Supera su límite de {limit} °C en el extremo cali
 gpui.mgmt.heat.limit.yes = Supera su límite de {limit} °C
 gpui.mgmt.heat.limit.unknown = Sin límite indicado, así que no se juzga
 gpui.mgmt.heat.assumed = Estimación, no medida: el interior de la pieza ya estabilizado. No cuenta el calor de las piezas vecinas.
+gpui.mgmt.heat.alone = Cada pieza como si estuviera sola en la tarjeta: no cuenta el calor de las piezas vecinas ni del cobre. Si el mapa marca más, guíate por el mapa.
 gpui.mgmt.power.map = Mapa
 gpui.mgmt.power.map.voltage = Voltaje
 gpui.mgmt.power.map.current = Corriente

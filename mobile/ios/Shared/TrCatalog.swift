@@ -5530,6 +5530,7 @@ gpui.mgmt.heat.limit.maybe	Over its limit of {limit} °C at the hot end of the r
 gpui.mgmt.heat.limit.yes	Over its limit of {limit} °C	上限 {limit} °C を超過	Supera su límite de {limit} °C
 gpui.mgmt.heat.limit.unknown	No limit given, so it is not judged	上限の指定がないため判定していません	Sin límite indicado, así que no se juzga
 gpui.mgmt.heat.assumed	Estimate, not a measurement: the inside of the part once its temperature has settled. Heat from the parts nearby is not counted.	推定値であり、測定値ではありません: 温度が安定した後の部品内部の値です。近くの部品の熱は含みません。	Estimación, no medida: el interior de la pieza ya estabilizado. No cuenta el calor de las piezas vecinas.
+gpui.mgmt.heat.alone	Each part as if it were alone on the board: heat from the parts nearby and from the copper is not counted. Where the map shows more, go by the map.	各部品が基板に単独である場合の値です。近くの部品や銅箔からの熱は含みません。マップの方が高い場合は、マップを目安にしてください。	Cada pieza como si estuviera sola en la tarjeta: no cuenta el calor de las piezas vecinas ni del cobre. Si el mapa marca más, guíate por el mapa.
 gpui.mgmt.power.map	Map	マップ	Mapa
 gpui.mgmt.power.map.voltage	Voltage	電圧	Voltaje
 gpui.mgmt.power.map.current	Current	電流	Corriente

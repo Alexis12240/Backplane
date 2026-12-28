@@ -167,6 +167,7 @@ try {
           const hot = (await rpc('mgmt.watch', { project: pro })).data.power.thermal;
           assert.equal(hot.status, 'estimated'); assert.ok(hot.balance_pct < 1 && hot.range_c[0] < hot.hottest_c && hot.hottest_c < hot.range_c[1], JSON.stringify(hot));
           assert.match(await tid('mgmt-thermal').textContent(), new RegExp('≈ ' + Math.round(hot.hottest_c) + ' °C'));
+          assert.match(await tid('mgmt-heat-alone').textContent(), /go by the map/, 'why a part can read cooler than the map');
           await tid('mgmt-thermal').scrollIntoViewIfNeeded();
           await mapped('temperature', '8-board-temperature');
           step('the board has its temperature', hot);

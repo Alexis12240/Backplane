@@ -213,8 +213,8 @@ fn thermal(list: Stateful<Div>, b: &Value, on: bool, asked: bool, kicad: bool, l
     }
     list.child(top).child(d)
 }
-/// The parts' estimated temperatures, under the nets in the same list.
-fn heat(mut list: Stateful<Div>, d: &Value, sel: Option<&str>, light: bool, cx: &mut Context<Backplane>) -> Stateful<Div> {
+/// The parts' estimated temperatures, under the nets in the same list. `beside`: the board's own estimate is above them.
+fn heat(mut list: Stateful<Div>, d: &Value, beside: bool, sel: Option<&str>, light: bool, cx: &mut Context<Backplane>) -> Stateful<Div> {
     let c = |n: &str| theme::color(light, n);
     let rows: Vec<Value> = d["rows"].as_array().cloned().unwrap_or_default();
     let mut top = div().flex_shrink_0().min_h(crate::scale::tpx(super::head::ROW_H)).flex().items_center().gap_2().px_2().border_b_1().border_color(c("rule")).text_size(crate::scale::tpx(11.)).text_color(c("dim"))
@@ -242,6 +242,10 @@ fn heat(mut list: Stateful<Div>, d: &Value, sel: Option<&str>, light: bool, cx: 
         };
         list = list.child(row.on_click(cx.listener(move |this, _, _, cx| select(this, "ref", &part, cx))));
         if on { list = list.child(heat_detail(r, light, cx)) }
+    }
+    // beside the board's own figure, a part's can read cooler than the map
+    if beside && rows.iter().any(|r| r["status"] == "estimated") {
+        list = list.child(div().flex_shrink_0().px_2().py_1().border_b_1().border_color(c("line")).text_size(crate::scale::tpx(11.)).text_color(c("faint")).child(tf("gpui.mgmt.heat.alone", &[])));
     }
     list
 }
@@ -281,7 +285,7 @@ pub fn body(app: &mut Backplane, d: &Value, light: bool, cx: &mut Context<Backpl
         if on { list = list.child(detail(r, map.as_deref(), app.screens.kicad.is_some(), light, cx)) }
     }
     if d["thermal"].is_object() { list = thermal(list, &d["thermal"], map_on(app, "temperature"), asked, app.screens.kicad.is_some(), light, cx) }
-    if d["heat"].is_object() { list = heat(list, &d["heat"], picked("ref"), light, cx) }
+    if d["heat"].is_object() { list = heat(list, &d["heat"], d["thermal"]["status"] == "estimated", picked("ref"), light, cx) }
     div().size_full().flex().flex_col().child(top).child(list).into_any_element()
 }
 

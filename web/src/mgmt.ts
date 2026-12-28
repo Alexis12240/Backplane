@@ -2712,7 +2712,7 @@ export class MgmtStrip {
       listEl.appendChild(row);
     }
     if (d.thermal) this.renderThermal(listEl, d.thermal, span);
-    if (d.heat) this.renderHeat(listEl, d.heat, span, send);
+    if (d.heat) this.renderHeat(listEl, d.heat, span, send, d.thermal?.status === "estimated");
     wrap.appendChild(listEl);
     return wrap;
   }
@@ -2760,12 +2760,13 @@ export class MgmtStrip {
     listEl.append(head, box);
   }
 
-  /** The parts' estimated temperatures, under the nets. */
+  /** The parts' estimated temperatures, under the nets. `beside`: the board's own estimate is above them. */
   private renderHeat(
     listEl: HTMLElement,
     heat: NonNullable<PowerInfo["heat"]>,
     span: (cls: string, text: string) => HTMLElement,
     send: (method: Family<"mgmt.power">, of: { ref: string }) => void,
+    beside: boolean,
   ): void {
     const rows = heat.rows ?? [];
     const button = (id: string, label: string, press: () => void): HTMLElement => {
@@ -2827,6 +2828,14 @@ export class MgmtStrip {
         this.render();
       });
       listEl.appendChild(row);
+    }
+    // beside the board's own figure, a part's can read cooler than the map
+    if (beside && rows.some((r) => r.status === "estimated")) {
+      const note = document.createElement("div");
+      note.className = "bp-thermal bp-dim";
+      note.setAttribute("data-testid", "mgmt-heat-alone");
+      note.appendChild(span("bp-mgmt-faint", t("gpui.mgmt.heat.alone", "Each part as if it were alone on the board: heat from the parts nearby and from the copper is not counted. Where the map shows more, go by the map.")));
+      listEl.appendChild(note);
     }
   }
 
