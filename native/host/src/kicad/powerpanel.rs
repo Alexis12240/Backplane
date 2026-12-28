@@ -81,6 +81,7 @@ fn row(q: &Value, r: &Result<Value, String>) -> Value {
     o["more_loads"] = json!(loads.len().saturating_sub(MAX_LOADS));
     loads.truncate(MAX_LOADS); o["loads"] = json!(loads);
     o["loss_w"] = v["loss_w"].clone();
+    if !v["hot"].is_null() { o["hot"] = v["hot"].clone() }
     o["most_loaded"] = v["most_loaded"].clone();
     let m = &v["most_loaded"];
     let load = match (m["amps"].as_f64(), m["limit_amps"].as_f64()) { (Some(a), Some(l)) if l > 0.0 => a / l, _ => 0.0 };

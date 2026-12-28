@@ -5637,6 +5637,7 @@ gpui.mgmt.power.moreloads = {n, plural, one {# more load} other {# more loads}}
 gpui.mgmt.power.most = Most loaded: {what}, {amps} of {limit}
 gpui.mgmt.power.over = {n, plural, one {# track or via over its limit} other {# tracks and vias over their limit}}
 gpui.mgmt.power.assumed = Assumes copper at {c} °C and {um} µm on via walls. One way only: the return is a net of its own.
+gpui.mgmt.power.hot = With the copper at {c} °C: {drop}, {loss}
 gpui.mgmt.power.notcomputed = Not worked out
 gpui.mgmt.power.failed = Error
 gpui.mgmt.heat.parts = Estimated temperature: {n, plural, one {# part} other {# parts}}
