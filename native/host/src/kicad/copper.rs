@@ -16,6 +16,8 @@ const ALPHA_20: f64 = 0.00393;
 const OZ_NM: f64 = 35_000.0;
 /// Below this the answer also has the worst drop and the loss with the copper this hot, °C: a warm board, chosen to show how much they move.
 const HOT_C: f64 = 60.0;
+/// The foil an inner layer starts from and the least that may be left of it, um: IPC-A-600J class 2, as Eurocircuits prints it.
+const INNER_LEAST: [(f64, f64); 5] = [(12.0, 9.3), (18.0, 11.4), (35.0, 24.9), (70.0, 55.7), (105.0, 86.6)];
 /// Two points this near on a track are one point, nm.
 const EPS: f64 = 1_000.0;
 
@@ -315,6 +317,14 @@ pub fn drop(b: &Pcb, ask: &Ask) -> Result<Answer, String> {
         out.watts += i * i * r.r;
         let e = items.entry(r.item).or_insert_with(|| Item { what: b.what[&r.item].clone(), amps: 0.0, limit: r.limit, watts: 0.0 });
         e.amps = e.amps.max(i.abs()); e.watts += i * i * r.r;
+    }
+    // an inner layer's copper may end thinner than its name
+    let last = b.layers.len() - 1;
+    let inner: BTreeSet<usize> = n.res.iter().filter(|r| r.item.0 == 0 && items.get(&r.item).is_some_and(|i| i.amps > total * 1e-9)).filter_map(|r| b.raw_tracks.iter().find(|t| t.id == r.item.1).map(|t| t.layer)).collect();
+    for l in inner.into_iter().filter(|l| *l != 0 && *l != last) {
+        if let Some(&(foil, least)) = INNER_LEAST.iter().find(|f| (thick[l] / 1000.0 - f.0).abs() <= f.0 * 0.05) {
+            warnings.push(format!("{} is taken as {} um: etched inner copper of {foil} um may be as thin as {least} um (IPC-A-600 class 2), and its share of the drop up to {:.0} % more", b.layers[l], thick[l] / 1000.0, (thick[l] / 1000.0 / least - 1.0) * 100.0))
+        }
     }
     out.imbalance = net_in.values().fold(0.0, |m, x| m.max(x.abs()));
     if !(out.imbalance <= total * 1e-6) { return Err(format!("the solution does not balance ({:.3e} A at a node): please report this board", out.imbalance)) }

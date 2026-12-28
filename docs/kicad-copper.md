@@ -23,6 +23,7 @@ The hub keeps the last question of each net for the Power panel (`docs/MANAGEMEN
 - **Copper**: 1.724e-8 ohm metres at 20 °C, 0.393 % more per °C. The copper's temperature is given (`copper_c`), not worked out.
 - **Track**: length over width times the layer's thickness, from the board's stackup. A layer without one is taken as
   35 um, with a warning. An arc has its true length.
+  An inner layer that carries current is named in a warning when its foil may end thinner than its name (IPC-A-600 class 2: 24.9 um for 35).
 - **Via**: the barrel between two copper layers, `pi (drill + plating) plating`, 20 um of plating unless told; the
   length comes from the stackup, or the board's thickness shared evenly. The drill is the finished hole.
 - **Pad**: one point. A track counts to its end inside the pad, which overstates a little. A pin drawn as several pads is one point when it is the source or a load.

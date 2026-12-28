@@ -9,6 +9,7 @@ fn board(len: f64, cu_mm: &str, extra: &str) -> Pcb {
 }
 const OZ: &str = "(thickness 0.035)";
 fn track(x0: f64, y0: f64, x1: f64, y1: f64, w: f64, layer: &str) -> String { format!("(segment (start {x0} {y0}) (end {x1} {y1}) (width {w}) (layer \"{layer}\") (net \"P\"))") }
+fn pad(name: &str, x: f64, y: f64, w: f64, h: f64) -> String { format!("(footprint \"x\" (layer \"F.Cu\") (at {x} {y}) (property \"Reference\" \"{name}\") (pad \"1\" smd rect (at 0 0) (size {w} {h}) (layers \"F.Cu\") (net \"P\")))") }
 fn via(x: f64, y: f64) -> String { format!("(via (at {x} {y}) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net \"P\"))") }
 fn fill(layer: &str, extra: &str, pts: &[(f64, f64)]) -> String {
     format!("(zone (net \"P\") (layer \"{layer}\") {extra} (filled_polygon (layer \"{layer}\") (pts {})))", pts.iter().map(|(x, y)| format!("(xy {x} {y})")).collect::<String>())
@@ -87,6 +88,16 @@ const CASES: [(f64, f64, f64, f64, f64); 12] = [
     let a = drop(&b, &q(&[("B.1", 1.0)])).unwrap();
     assert!(a.warnings[0].contains("F.Cu, B.Cu: 35 um"), "{:?}", a.warnings);
     close(solved(&b, &q(&[("B.1", 1.0)])).drops[0], r(50.0, 1.0));
+}
+#[test] fn inner_copper_that_carries_current_may_be_thinner() {
+    let four = |extra: &str| {
+        let t = format!("(kicad_pcb (general (thickness 1.6)) (layers (0 \"F.Cu\" signal) (4 \"In1.Cu\" signal) (6 \"In2.Cu\" signal) (2 \"B.Cu\" signal)) (setup (stackup (layer \"F.Cu\" (type \"copper\") {OZ}) (layer \"In1.Cu\" (type \"copper\") {OZ}) (layer \"In2.Cu\" (type \"copper\") {OZ}) (layer \"B.Cu\" (type \"copper\") {OZ}))) {} {} {extra})", pad("A", 0.0, 0.0, 0.2, 0.2), pad("B", 10.0, 0.0, 0.2, 0.2));
+        drop(&extract::pcb(t.as_bytes()).unwrap(), &q(&[("B.1", 1.0)])).unwrap().warnings
+    };
+    let ends = |mid: &str| [track(0.0, 0.0, 2.0, 0.0, 0.5, "F.Cu"), via(2.0, 0.0), mid.to_string(), via(8.0, 0.0), track(8.0, 0.0, 10.0, 0.0, 0.5, "F.Cu")].concat();
+    let w = four(&ends(&track(2.0, 0.0, 8.0, 0.0, 0.5, "In1.Cu"))); assert!(w.len() == 1 && w[0].contains("In1.Cu") && w[0].contains("24.9 um") && w[0].contains("41 %"), "{w:?}");
+    assert!(four(&track(0.0, 0.0, 10.0, 0.0, 0.5, "F.Cu")).is_empty());
+    assert!(four(&ends(&track(2.0, 0.0, 8.0, 0.0, 0.5, "B.Cu"))).is_empty());
 }
 #[test] fn hot_copper_loses_more() {
     let b = board(50.0, OZ, &track(0.0, 0.0, 50.0, 0.0, 1.0, "F.Cu"));
