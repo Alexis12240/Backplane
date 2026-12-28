@@ -18,6 +18,8 @@ const ALPHA_20: f64 = 0.00393;
 const OZ_NM: f64 = 35_000.0;
 /// Below this the answer also has the worst drop and the loss with the copper this hot, °C: a warm board, chosen to show how much they move.
 const HOT_C: f64 = 60.0;
+/// The foil an inner layer starts from and the least that may be left of it, um: IPC-A-600J class 2, as Eurocircuits prints it.
+const INNER_LEAST: [(f64, f64); 5] = [(12.0, 9.3), (18.0, 11.4), (35.0, 24.9), (70.0, 55.7), (105.0, 86.6)];
 /// Two points this near on a track are one point, nm.
 const EPS: f64 = 1_000.0;
 
@@ -76,6 +78,8 @@ fn limit(w: f64, t: f64, inner: bool) -> f64 {
     let i2221 = 0.048 * RISE.powf(0.44) * (w * t).powf(0.725);
     if inner { i2221 / 2.0 } else { i2221.min((RISE * w.powf(1.15) * t / 215.3).sqrt()) }
 }
+
+fn plane_name(net: &str, layer: &str) -> String { format!("zone fill [{net}] on {layer}") }
 
 // ---- plane geometry
 
@@ -464,7 +468,7 @@ fn work(b: &Pcb, ask: &Ask, draw_it: bool) -> Result<(Answer, Option<Field>), St
         let to: Vec<usize> = loads.iter().map(|l| at[*l]).collect();
         let found = match (Whole { n: at.len(), at: &at, res: &res, src: at[src], draw: &draw }).settle(&mut sheets, &to) { Ok(f) => f, Err(why) => return done(Outcome::NotComputed(why), warnings, None) };
         out.watts = found.loss.iter().sum();
-        out.planes = sheets.iter().zip(&found.loss).map(|(s, w)| (format!("zone fill [{}] on {}", ask.net, b.layers[s.layer]), *w)).filter(|p| p.1 > out.watts * 1e-9).collect();
+        out.planes = sheets.iter().zip(&found.loss).map(|(s, w)| (plane_name(&ask.net, &b.layers[s.layer]), *w)).filter(|p| p.1 > out.watts * 1e-9).collect();
         out.moved = Some(found.moved);
         out.drops = to.iter().map(|l| found.v[*l]).collect();
         poured = found.all[res.len()..].to_vec();
@@ -494,6 +498,15 @@ fn work(b: &Pcb, ask: &Ask, draw_it: bool) -> Result<(Answer, Option<Field>), St
         let e = items.entry(r.item).or_insert_with(|| Item { what: b.what[&r.item].clone(), amps: 0.0, limit: r.limit, watts: 0.0 });
         e.amps = e.amps.max(i.abs()); e.watts += i * i * r.r;
         if draw_it { field.pieces.push(Piece { at: r.at, volts: (v[at[r.a]], v[at[r.b]]), density: i.abs() / (r.area / 1e12) }) }
+    }
+    // an inner layer's copper may end thinner than its name
+    let last = b.layers.len() - 1;
+    let mut inner: BTreeSet<usize> = n.res.iter().filter(|r| r.item.0 == 0 && items.get(&r.item).is_some_and(|i| i.amps > total * 1e-9)).filter_map(|r| b.raw_tracks.iter().find(|t| t.id == r.item.1).map(|t| t.layer)).collect();
+    inner.extend((0..=last).filter(|l| out.planes.iter().any(|p| p.0 == plane_name(&ask.net, &b.layers[*l]))));
+    for l in inner.into_iter().filter(|l| *l != 0 && *l != last) {
+        if let Some(&(foil, least)) = INNER_LEAST.iter().find(|f| (thick[l] / 1000.0 - f.0).abs() <= f.0 * 0.05) {
+            warnings.push(format!("{} is taken as {} um: etched inner copper of {foil} um may be as thin as {least} um (IPC-A-600 class 2), and its share of the drop up to {:.0} % more", b.layers[l], thick[l] / 1000.0, (thick[l] / 1000.0 / least - 1.0) * 100.0))
+        }
     }
     out.imbalance = net_in.values().fold(0.0, |m, x| m.max(x.abs()));
     if !(out.imbalance <= total * 1e-6) { return Err(format!("the solution does not balance ({:.3e} A at a node): please report this board", out.imbalance)) }
