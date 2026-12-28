@@ -123,12 +123,15 @@ loss_w, most_loaded: {what, amps, limit_amps, loss_w}, load, over, warnings, cop
 - A row is the last question an agent asked `kicad_copper` about that net on the project's board (`keep: false` asks without a row). The hub
   keeps the question, never the answer (`<home>/mgmt/power/<digest>.json`, at most 40 nets, the oldest dropped), and works every row out
   again within a few seconds of a save, while a client has shown the project in the last half hour. A file still being written changes nothing.
-- `status`: `computed`; `not_computed` (a plane or a drawn shape carries part of the current: `reason`, and no number); `error` (the pads are
+- `status`: `computed`; `not_computed` (a drawn shape is on the net, or a plane's mesh did not settle: `reason`, and no number); `error` (the pads are
   no longer joined, or are gone: `reason`). `drop_mv` is the worst load's (`worst`), `load` the most loaded track's or via's current over its
   limit, `over` how many are over theirs.
 - Order: errors, then the most loaded net first, what was not worked out last. The badge counts errors (`bad`) and nets over a limit (`warn`).
 - `mgmt.power.show {project, net}` selects the net in the open KiCad and lights it in the viewers (`editor.kicad.select`'s answer);
   `mgmt.power.forget {project, net}` drops the row. `ask` is what "Ask the agent" sends as the person's message.
+- `mgmt.power.map {project, net, kind}` (`voltage` or `current`) is the net's copper coloured, `docs/kicad-copper.md` "The map". Pressing Voltage or
+  Current on an open row lays it over the board and pressing again takes it off; the camera stays. It goes with its row, the panel and the project, and is
+  asked for again when the rows change. KiCad's own window does not show it, and the panel says so.
 - Drawn by the desktop and the web client. The phone apps have the data and the calls and no view of it yet.
 
 ## Adding a panel

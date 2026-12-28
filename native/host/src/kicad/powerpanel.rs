@@ -2,8 +2,9 @@
 //! in its copper, the watts, and its most loaded track or via. The hub keeps the last question of each net, per project
 //! (`<home>/mgmt/power/<digest>.json`: the source pad and the loads, never an answer), and works them all out again when the board is saved.
 //! Published as info `mgmt.power.<digest>`: {badge, board, ask, more, rows}. RPCs: `mgmt.power.show {project, net}` selects the net in the
-//! open KiCad and lights it in the viewers; `mgmt.power.forget {project, net}` drops a row. Pure rules first (`keep`, `row`, `data`), tested.
-use super::{copper, embed, formal::extract, kserve as ks, mgmt, xprobe};
+//! open KiCad and lights it in the viewers; `mgmt.power.map {project, net, kind}` is the net's copper coloured by volts or current, drawn over
+//! the board (kicad/copper_map.rs); `mgmt.power.forget {project, net}` drops a row. Pure rules first (`keep`, `row`, `data`), tested.
+use super::{copper::{self, map::{self, Kind}}, embed, formal::extract, kserve as ks, mgmt, xprobe};
 use crate::{api::{Caller, Fut, RpcHandler}, files::reach, hub::Hub};
 use serde_json::{json, Value};
 use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock}, time::Duration};
@@ -95,10 +96,28 @@ fn data(board: &str, mut rows: Vec<Value>) -> Value {
     }
     v
 }
-/// Every question answered on one reading of the board. None: the file is not a finished board (it is being saved).
-fn answers(pcb: &str, asks: &[Value]) -> Option<Vec<Value>> {
-    let b = extract::pcb(&std::fs::read(pcb).ok()?)?;
-    Some(asks.iter().map(|q| row(q, &copper::ask(q).and_then(|k| copper::drop(&b, &k).map(|r| copper::answer(&k, &r))))).collect())
+/// A question worked out: its row, and the net's maps as JSON text in the order of `Kind::ALL` (none when it has no number).
+#[derive(Clone)]
+struct Answered { net: String, row: Value, maps: Option<Arc<[String; 2]>> }
+/// The questions worked out, by their own text.
+type Made = HashMap<String, Answered>;
+/// Every question answered on one reading of the board, but those `had` already of this same board: a net through a plane takes seconds, and
+/// one question added or dropped is not a reason to work out the others. None: the file is not a finished board (it is being saved).
+fn answers(pcb: &str, asks: &[Value], had: &Made) -> Option<Made> {
+    let mut made = Made::new();
+    let mut b = None;
+    for q in asks {
+        let key = q.to_string();
+        if let Some(a) = had.get(&key) { made.insert(key, a.clone()); continue }
+        if b.is_none() { b = Some(extract::pcb(&std::fs::read(pcb).ok()?)?) }
+        let (b, mut maps) = (b.as_ref()?, None);
+        let row = row(q, &copper::ask(q).and_then(|k| copper::mapped(b, &k).map(|(r, field)| {
+            maps = field.map(|f| Arc::new(Kind::ALL.map(|kind| map::draw(&f, kind).to_string())));
+            copper::answer(&k, &r)
+        })));
+        made.insert(key, Answered { net: q["net"].as_str().unwrap_or("").into(), row, maps });
+    }
+    Some(made)
 }
 
 // ---- publishing
@@ -108,6 +127,8 @@ struct Shown { at: u64, seen: String, done: String }
 /// The projects a client shows: when, the board's stamp at the last look, and the stamp and questions last published.
 static SHOWN: OnceLock<Mutex<HashMap<String, Shown>>> = OnceLock::new();
 fn shown() -> &'static Mutex<HashMap<String, Shown>> { SHOWN.get_or_init(Default::default) }
+/// Each project's questions as last worked out, and the stamp of the board they are of: the maps are made with the rows, so a press draws one at once.
+fn worked() -> &'static Mutex<HashMap<String, (String, Made)>> { static MADE: OnceLock<Mutex<HashMap<String, (String, Made)>>> = OnceLock::new(); MADE.get_or_init(Default::default) }
 fn show(pro: &str) { shown().lock().unwrap().entry(pro.to_string()).or_insert(Shown { at: 0, seen: String::new(), done: String::new() }).at = crate::hub::now_ms() }
 
 /// The board of a project, and its stamp ("" when it has none).
@@ -129,8 +150,11 @@ async fn publish(hub: &Arc<Hub>, pro: &str) {
             let (pcb, stamp) = board(&p);
             let now = format!("{stamp}|{}", json!(asks));
             if now == was { return None }
-            let rows = if asks.is_empty() || pcb.is_empty() { vec![] } else { answers(&pcb, &asks)? };
-            Some((now, data(&pcb, rows)))
+            let had = worked().lock().unwrap().get(&p).filter(|w| w.0 == stamp).map(|w| w.1.clone()).unwrap_or_default();
+            let made = if asks.is_empty() || pcb.is_empty() { Made::new() } else { answers(&pcb, &asks, &had)? };
+            let v = data(&pcb, made.values().map(|a| a.row.clone()).collect());
+            worked().lock().unwrap().insert(p, (stamp, made));
+            Some((now, v))
         }).await.ok().flatten()
     }).await;
     let Ok(Some((now, v))) = made else { return };
@@ -163,7 +187,7 @@ pub fn start(hub: &Arc<Hub>) {
             tokio::time::sleep(LOOK).await;
             let Some(hub) = hub.upgrade() else { return };
             let now = crate::hub::now_ms();
-            let pros: Vec<String> = { let mut m = shown().lock().unwrap(); m.retain(|_, s| now.saturating_sub(s.at) < WATCH_MS); m.keys().cloned().collect() };
+            let pros: Vec<String> = { let mut m = shown().lock().unwrap(); m.retain(|_, s| now.saturating_sub(s.at) < WATCH_MS); worked().lock().unwrap().retain(|p, _| m.contains_key(p)); m.keys().cloned().collect() };
             for pro in pros {
                 let p = pro.clone();
                 let Ok(Ok((_, stamp))) = reach::apart(super::canonical::folder_of(&pro), move || async move { tokio::task::spawn_blocking(move || board(&p)).await }).await else { continue };
@@ -202,6 +226,14 @@ async fn request(hub: &Arc<Hub>, method: &str, p: &Value) -> Result<Value, Strin
     let dir = Path::new(&pro).parent().and_then(|p| p.to_str()).unwrap_or("").to_string();
     if !super::known_root(hub, &dir, "").await { return Err("not in a project this hub knows".into()) }
     let net = p["net"].as_str().filter(|n| !n.is_empty()).ok_or("net is missing")?.to_string();
+    if method == "mgmt.power.map" {
+        let kind = p["kind"].as_str().and_then(Kind::of).ok_or("kind is voltage or current")?;
+        show(&pro); publish(hub, &pro).await; // nothing to do when the board and the questions are those published
+        let text = worked().lock().unwrap().get(&pro).and_then(|w| w.1.values().find(|a| a.net == net)).and_then(|a| a.maps.as_ref()).map(|m| m[kind as usize].clone()).ok_or_else(|| format!("{net} has no map: its copper is not worked out"))?;
+        let mut v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        v["project"] = p["project"].clone(); v["net"] = json!(net);
+        return Ok(v)
+    }
     if crate::copy::on() { return Err("a hub on a copied log (BACKPLANE_COPY=1) does not control GUI KiCad or change the panel".into()) }
     if method == "mgmt.power.show" { return xprobe::select(hub, &json!({"project": pro, "nets": [net], "zoom": true, "quick": true})).await }
     let (home, q) = (hub.cfg.home.clone(), pro.clone());
@@ -211,7 +243,7 @@ async fn request(hub: &Arc<Hub>, method: &str, p: &Value) -> Result<Value, Strin
 }
 pub struct PowerRpc;
 impl RpcHandler for PowerRpc {
-    fn methods(&self) -> &'static [&'static str] { &["mgmt.power.show", "mgmt.power.forget"] }
+    fn methods(&self) -> &'static [&'static str] { &["mgmt.power.show", "mgmt.power.map", "mgmt.power.forget"] }
     fn call<'a>(&'a self, hub: &'a Arc<Hub>, _who: &'a Caller, id: &'a Value, method: &'a str, p: &'a Value) -> Fut<'a, Vec<Value>> {
         Box::pin(async move {
             vec![match request(hub, method, p).await {

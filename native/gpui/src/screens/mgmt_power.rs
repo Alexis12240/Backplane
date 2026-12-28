@@ -33,8 +33,9 @@ fn call(app: &mut Backplane, method: &str, net: &str) {
 /// A row pressed: its net selected in KiCad and lit in the viewers (zoomed on there, with no editor in the pane), its loads shown; pressed
 /// again, they fold away.
 pub fn select(app: &mut Backplane, net: &str, cx: &mut Context<Backplane>) {
-    if app.screens.mgmt.power_sel.as_deref() == Some(net) { app.screens.mgmt.power_sel = None; app.ui_epoch += 1; cx.notify(); return }
+    if app.screens.mgmt.power_sel.as_deref() == Some(net) { app.screens.mgmt.power_sel = None; app.screens.mgmt.power_map = Default::default(); app.ui_epoch += 1; cx.notify(); return }
     app.screens.mgmt.power_sel = Some(net.to_string());
+    app.screens.mgmt.power_map = Default::default();
     call(app, "mgmt.power.show", net);
     if app.screens.kicad.is_none() { app.screens.xprobe.zoom = Some((String::new(), std::time::Instant::now())); }
     app.ui_epoch += 1; cx.notify();
@@ -55,6 +56,7 @@ pub fn controls(m: &super::mgmt::Mgmt) -> Vec<(String, String, String)> {
     for r in m.data("power")["rows"].as_array().into_iter().flatten() {
         let n = s(r, "net");
         v.push((format!("mgmt:power:row:{n}"), n.to_string(), format!("power:row:{n}")));
+        if m.power_sel.as_deref() == Some(n) && r["status"] == "computed" { for (kind, label) in MAPS { v.push((format!("mgmt:power:map:{kind}"), tf(label, &[]), format!("power:map:{kind}:{n}"))) } }
         if m.power_sel.as_deref() == Some(n) { v.push((format!("mgmt:power:forget:{n}"), "Remove".into(), format!("power:forget:{n}"))) } // i18n-ok: ctl ids
     }
     v
@@ -62,20 +64,24 @@ pub fn controls(m: &super::mgmt::Mgmt) -> Vec<(String, String, String)> {
 pub fn act(app: &mut Backplane, a: &str, cx: &mut Context<Backplane>) {
     if a == "ask" { ask(app, cx) }
     else if let Some(n) = a.strip_prefix("row:") { select(app, n, cx) }
+    else if let Some((kind, n)) = a.strip_prefix("map:").and_then(|x| x.split_once(':')) { super::netmap::toggle(app, n, kind); app.ui_epoch += 1; cx.notify() }
     else if let Some(n) = a.strip_prefix("forget:") { call(app, "mgmt.power.forget", n); cx.notify() }
 }
 
-fn btn(cx: &mut Context<Backplane>, light: bool, id: String, label: String, action: String) -> AnyElement {
+/// The maps a net has: what the hub calls each, and its word.
+const MAPS: [(&str, &str); 2] = [("voltage", "gpui.mgmt.power.map.voltage"), ("current", "gpui.mgmt.power.map.current")];
+
+fn btn(cx: &mut Context<Backplane>, light: bool, id: String, label: String, on: bool, action: String) -> AnyElement {
     let c = |n: &str| theme::color(light, n);
     let rect = id.clone();
     crate::ui::with_rect(div().id(SharedString::from(id)), move || rect).flex_shrink_0().h(crate::scale::tpx(22.)).px_2().flex().items_center().text_size(crate::scale::tpx(11.)).cursor_pointer()
-        .bg(c("raise")).hover(|s| s.bg(c("line"))).child(label).on_click(cx.listener(move |this, _, _, cx| { cx.stop_propagation(); act(this, &action, cx) })).into_any_element()
+        .bg(c("raise")).hover(|s| s.bg(c("line"))).when(on, |s| s.bg(c("accent")).text_color(c("on-accent")).hover(|s| s.bg(c("accent")))).child(label).on_click(cx.listener(move |this, _, _, cx| { cx.stop_propagation(); act(this, &action, cx) })).into_any_element()
 }
 /// The numbers' columns, right-aligned: volts, watts, share of the limit.
 fn column(i: usize) -> Div { div().w(crate::scale::tpx([66., 66., 44.][i])).flex_shrink_0().flex().justify_end().whitespace_nowrap() }
 
 /// What a pressed row says under itself: its loads, the most loaded piece, what is over, why there is no number, what was assumed.
-fn detail(r: &Value, light: bool, cx: &mut Context<Backplane>) -> Div {
+fn detail(r: &Value, map: Option<&str>, kicad: bool, light: bool, cx: &mut Context<Backplane>) -> Div {
     let c = |n: &str| theme::color(light, n);
     let num = |v: &Value| v.as_f64().unwrap_or(0.0);
     let mut d = div().flex_shrink_0().flex().flex_col().gap(px(2.)).pl(px(14.)).pr_2().py_1().bg(c("panel")).border_b_1().border_color(c("line")).text_size(crate::scale::tpx(11.)).text_color(c("dim"))
@@ -93,8 +99,13 @@ fn detail(r: &Value, light: bool, cx: &mut Context<Backplane>) -> Div {
     if over > 0 { d = d.child(div().text_color(c("warn")).child(tf("gpui.mgmt.power.over", &[("n", over.into())]))) }
     for w in r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) { d = d.child(div().text_color(c("warn")).child(w.to_string())) }
     let net = s(r, "net");
+    if r["status"] == "computed" {
+        d = d.child(div().flex().items_center().gap_1().child(div().flex_1().child(tf("gpui.mgmt.power.map", &[])))
+            .children(MAPS.map(|(kind, label)| btn(cx, light, format!("mgmt:power:map:{kind}"), tf(label, &[]), map == Some(kind), format!("map:{kind}:{net}")))));
+        if kicad && map.is_some() { d = d.child(div().text_color(c("faint")).child(tf("gpui.mgmt.power.map.kicad", &[]))) }
+    }
     d.child(div().text_color(c("faint")).child(tf("gpui.mgmt.power.assumed", &[("c", three(num(&r["copper_c"])).into()), ("um", three(num(&r["plating_um"])).into())])))
-        .child(div().flex().justify_end().child(btn(cx, light, format!("mgmt:power:forget:{net}"), trs("Remove"), format!("forget:{net}"))))
+        .child(div().flex().justify_end().child(btn(cx, light, format!("mgmt:power:forget:{net}"), trs("Remove"), false, format!("forget:{net}"))))
 }
 
 pub fn body(app: &mut Backplane, d: &Value, light: bool, cx: &mut Context<Backplane>) -> AnyElement {
@@ -104,7 +115,7 @@ pub fn body(app: &mut Backplane, d: &Value, light: bool, cx: &mut Context<Backpl
     let rows: Vec<Value> = d["rows"].as_array().cloned().unwrap_or_default();
     let mut top = div().flex_shrink_0().min_h(crate::scale::tpx(super::head::ROW_H)).flex().items_center().gap_2().px_2().border_b_1().border_color(c("rule")).text_size(crate::scale::tpx(11.)).text_color(c("dim"))
         .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(tf("gpui.mgmt.power.nets", &[("n", (rows.len() as u64 + d["more"].as_u64().unwrap_or(0)).into())])));
-    if !s(d, "ask").is_empty() { top = top.child(btn(cx, light, "mgmt:power:ask".into(), tf("gpui.mgmt.power.ask", &[]), "ask".into())) }
+    if !s(d, "ask").is_empty() { top = top.child(btn(cx, light, "mgmt:power:ask".into(), tf("gpui.mgmt.power.ask", &[]), false, "ask".into())) }
     let mut list = div().id("power-rows").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().text_size(crate::scale::tpx(12.));
     if rows.is_empty() {
         list = list.child(div().px_2().py_2().text_color(c("faint")).child(tf("gpui.mgmt.power.none", &[])));
@@ -114,6 +125,8 @@ pub fn body(app: &mut Backplane, d: &Value, light: bool, cx: &mut Context<Backpl
         .child(div().flex_1().min_w_0().child(tf("gpui.mgmt.power.net", &[]))).child(column(0).child(tf("gpui.mgmt.power.drop", &[]))).child(column(1).child(tf("gpui.mgmt.power.loss", &[])))
         .child(column(2).id("power-load").tooltip(crate::keys::tip(&tf("gpui.mgmt.power.load.tip", &[]), "", light)).child(tf("gpui.mgmt.power.load", &[]))));
     let sel = app.screens.mgmt.power_sel.clone();
+    super::netmap::follow(app, d);
+    let map = app.screens.mgmt.power_map.want.as_ref().map(|w| w.1.clone());
     for r in &rows {
         let net = s(r, "net").to_string(); let on = sel.as_deref() == Some(net.as_str());
         let tone = match s(r, "tone") { "" => "text", t => t }.to_string();
@@ -126,7 +139,7 @@ pub fn body(app: &mut Backplane, d: &Value, light: bool, cx: &mut Context<Backpl
             None => row.child(div().flex_shrink_0().text_color(c(&tone)).child(tf(if r["status"] == "error" { "gpui.mgmt.power.failed" } else { "gpui.mgmt.power.notcomputed" }, &[]))),
         };
         list = list.child(row.on_click(cx.listener(move |this, _, _, cx| select(this, &net, cx))));
-        if on { list = list.child(detail(r, light, cx)) }
+        if on { list = list.child(detail(r, map.as_deref(), app.screens.kicad.is_some(), light, cx)) }
     }
     div().size_full().flex().flex_col().child(top).child(list).into_any_element()
 }

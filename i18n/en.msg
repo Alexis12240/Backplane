@@ -5639,6 +5639,12 @@ gpui.mgmt.power.over = {n, plural, one {# track or via over its limit} other {# 
 gpui.mgmt.power.assumed = Assumes copper at {c} °C and {um} µm on via walls. One way only: the return is a net of its own.
 gpui.mgmt.power.notcomputed = Not worked out
 gpui.mgmt.power.failed = Error
+gpui.mgmt.power.map = Map
+gpui.mgmt.power.map.voltage = Voltage
+gpui.mgmt.power.map.current = Current
+gpui.mgmt.power.map.lost = Volts lost
+gpui.mgmt.power.map.density = Current density
+gpui.mgmt.power.map.kicad = The map is on Backplane's own board view: KiCad's window does not show it.
 gpui.keys.mgmt.power = Power panel beside the design: open or close
 
 # streamer mode (native/gpui/src/streamer.rs)

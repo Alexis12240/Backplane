@@ -5662,6 +5662,12 @@ gpui.mgmt.power.over = {n, plural, other {上限を超える配線・ビア: #}}
 gpui.mgmt.power.assumed = 銅箔{c} °C、ビア壁{um} µmと仮定。片道のみ: 戻りは別のネットです。
 gpui.mgmt.power.notcomputed = 未計算
 gpui.mgmt.power.failed = エラー
+gpui.mgmt.power.map = マップ
+gpui.mgmt.power.map.voltage = 電圧
+gpui.mgmt.power.map.current = 電流
+gpui.mgmt.power.map.lost = 失われた電圧
+gpui.mgmt.power.map.density = 電流密度
+gpui.mgmt.power.map.kicad = マップは Backplane 自身の基板ビューに表示されます。KiCad のウィンドウには出ません。
 gpui.keys.mgmt.power = 設計横の電源パネル: 開くまたは閉じる
 
 # streamer mode (native/gpui/src/streamer.rs)

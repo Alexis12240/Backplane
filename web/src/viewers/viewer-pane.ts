@@ -10,6 +10,7 @@ import { decodeCbor, decodePlot2DFrame, isPlotFrame, type BloodFfiScenePayload, 
 import { mountBrowserPane } from "./browser";
 import { mountDiffPane, mountFilesPane, mountReviewPane, type PaneHandle } from "./panes";
 import { Plot2DViewer, type LayerMasks } from "./plot2d";
+import { mapValue, type NetMap } from "./net-map";
 import { kicadDocumentPath } from "./kicad-path";
 import { kicadLabel } from "./kicad-icons";
 import type { KicadWebEditor } from "./kicad-editor";
@@ -230,12 +231,38 @@ function isNonPlotPane(p: string): boolean {
   return p === "files" || p === "diff" || p === "review" || p === "browser" || p === "terminal";
 }
 
+/** The legend: what the colours are of, and where each begins, the highest first. */
+function netMapLegend(map: NetMap, light: boolean): HTMLElement {
+  const box = document.createElement("div");
+  box.className = "bp-v-netmap";
+  box.setAttribute("data-testid", "viewer-net-map");
+  const line = (cls: string, text: string): void => {
+    const el = document.createElement("div");
+    el.className = cls;
+    el.textContent = text;
+    box.appendChild(el);
+  };
+  line("bp-v-netmap-title", map.kind === "voltage" ? t("gpui.mgmt.power.map.lost", "Volts lost") : t("gpui.mgmt.power.map.density", "Current density"));
+  line("bp-v-netmap-net", map.net);
+  const colors = light ? map.colors.light : map.colors.dark;
+  for (let i = map.steps.length - 1; i >= 0; i--) {
+    const row = document.createElement("div");
+    row.className = "bp-v-netmap-step";
+    const swatch = document.createElement("span");
+    swatch.style.background = colors[i];
+    row.append(swatch, i === 0 ? (map.steps.length > 1 ? `< ${mapValue(map, map.steps[1])}` : mapValue(map, map.peak)) : `≥ ${mapValue(map, map.steps[i])}`);
+    box.appendChild(row);
+  }
+  return box;
+}
+
 export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
   open: (kind: string, threadId: string, target?: { path?: string; line?: number }) => void;
   close: () => void;
   reconcileHas: (has: RailHas) => void;
   refreshHeader: () => void;
   showProbe: (probe: string) => void;
+  showNetMap: (map: NetMap | null) => void;
 } {
   const header = document.createElement("div");
   header.className = "bp-vh";
@@ -303,7 +330,16 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
   infoEl.className = "bp-v-info";
   infoEl.hidden = true;
 
-  stageWrap.append(stage, overlayEl, layersPop, infoEl);
+  /** The net's map asked for in the Power panel: every board drawn here shows it, with its legend. */
+  let netMap: NetMap | null = null;
+  const legendSlot = document.createElement("div");
+  function drawNetMap(): void {
+    const on = !!netMap && !!plot2d && (page === "board" || page === "split");
+    plot2d?.setNetMap(on ? netMap : null);
+    legendSlot.replaceChildren(...(on && netMap ? [netMapLegend(netMap, isLight())] : []));
+  }
+
+  stageWrap.append(stage, overlayEl, layersPop, infoEl, legendSlot);
 
   const historyBarEl = document.createElement("div");
   historyBarEl.className = "bp-history-bar";
@@ -877,6 +913,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
   const themeObs = new MutationObserver(() => {
     const light = isLight();
     plot2d?.setTheme(light);
+    drawNetMap();
     solid3d?.setTheme(light);
     scWebEmbed?.setTheme(light);
     activeTerm?.setTheme(light);
@@ -1580,6 +1617,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     clearTimeout(sceneReload);
     plot2d?.destroy();
     plot2d = null;
+    legendSlot.replaceChildren();
     capture?.destroy();
     capture = null;
     solid3d?.destroy();
@@ -1938,6 +1976,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
         stage.append(pair);
         plot2d = new Plot2DViewer(board, { onPick: hit => void onPick2D(hit) });
         plot2d.setTheme(light);
+        drawNetMap();
       }
       const pcb = studioBoard(selectedPath, filesInfo.pcb);
       // SexyRendr first. Published packages do not carry it, so a hub without it
@@ -1983,6 +2022,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
         },
       });
       plot2d.setTheme(light);
+      drawNetMap();
       if (page === "board" || page === "schematic") {
         mountKicadEditorIfNeeded();
       }
@@ -2247,6 +2287,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
       if (page) renderHeader();
     },
     showProbe(probe: string) { void showProbe(probe); },
+    showNetMap(map: NetMap | null) { netMap = map; drawNetMap(); },
     close() {
       watchGen++;
       watchPending = false;

@@ -85,6 +85,7 @@ export type Plain =
   | "mgmt.life.part"
   | "mgmt.panel"
   | "mgmt.power.forget"
+  | "mgmt.power.map"
   | "mgmt.power.show"
   | "mgmt.watch"
   | "models.favorite"

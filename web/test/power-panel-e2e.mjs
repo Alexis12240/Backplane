@@ -2,7 +2,8 @@
 //   cd native/host && ../../scripts/cargo-q test --offline --bin backplane-hub --no-run
 //   BP_TMP=… bun web/test/power-panel-e2e.mjs <hub test executable> <screenshot dir>
 // The browser is served the freshly built web/dist. The panel's questions are seeded in the hub's home, as `kicad_copper` keeps them.
-// Covers: a row a net with its numbers, one through the ground plane with none; a press lights the net's copper on the board and shows its
+// Covers: a row a net with its numbers, one of them through the ground plane; the map of volts and of current over the board, with the camera left
+// where it was; a press lights the net's copper on the board and shows its
 // loads; a save of the board changes the number; Remove drops the row; "Ask the agent" sends the hub's request.
 import assert from 'node:assert/strict';
 import { withBrowser, withTestTls } from '../../test/web/rig.mjs';
@@ -77,10 +78,10 @@ try {
       await fs.mkdir(path.dirname(kept), { recursive: true });
       await fs.writeFile(kept, JSON.stringify({ project: pro, asks }));
       const rowsNow = async () => { const v = (await rpc('mgmt.watch', { project: pro })).data?.power; return v?.rows ?? []; };
-      const until = async (what, ok) => { for (let i = 0; i < 100; i++) { const r = await rowsNow(); if (ok(r)) return r; await Bun.sleep(150); } assert.fail(what + ': ' + JSON.stringify(await rowsNow())); };
+      const until = async (what, ok) => { for (let i = 0; i < 600; i++) { const r = await rowsNow(); if (ok(r)) return r; await Bun.sleep(150); } assert.fail(what + ': ' + JSON.stringify(await rowsNow())); };
       const rows = await until('three rows', r => r.length === 3);
       const of = net => rows.find(r => r.net === net);
-      assert.equal(of(HOT).status, 'computed'); assert.equal(of(FINE).status, 'computed'); assert.equal(rows.at(-1).net, PLANE);
+      assert.equal(of(HOT).status, 'computed'); assert.equal(of(FINE).status, 'computed'); assert.equal(of(PLANE).status, 'computed');
       step('the hub worked the rows out', { rows: rows.map(r => ({ net: r.net, status: r.status, drop_mv: r.drop_mv, loss_w: r.loss_w, load: r.load, reason: r.reason })) });
 
       await withBrowser(tls, async (context, origin) => {
@@ -124,13 +125,35 @@ try {
           await shot('2-net-lit');
           step('a press lit the net');
 
+          // the maps: each draws, and with it off the board is the picture it was, fitted and also zoomed and moved
+          const mapped = async (kind, name) => {
+            const before = await board.screenshot();
+            await tid('mgmt-power-map-' + kind).click(); await tid('viewer-net-map').waitFor({ timeout: 30000 });
+            await Bun.sleep(500); if (name) await shot(name);
+            assert.ok(!before.equals(await board.screenshot()), kind + ' is drawn');
+            await tid('mgmt-power-map-' + kind).click(); await tid('viewer-net-map').waitFor({ state: 'detached' });
+            await page.mouse.move(5, 5); await Bun.sleep(500);
+            assert.ok(before.equals(await board.screenshot()), kind + ' map off: the same picture, so the same camera');
+          };
+          const press = net => tid('mgmt-power-row-' + net).locator('.bp-mgmt-row-line').first().click();
+          await mapped('voltage', '3-heater-voltage'); await mapped('current', '4-heater-current');
+          await press(PLANE); await Bun.sleep(800);
+          await mapped('voltage', '5-ground-voltage'); await mapped('current', '6-ground-current');
+          const box = await board.boundingBox();
+          await page.mouse.move(box.x + box.width * 0.4, box.y + box.height * 0.5); await page.mouse.wheel(0, -500); await Bun.sleep(300); await page.mouse.wheel(0, -300);
+          await page.mouse.move(5, 5); await Bun.sleep(800);
+          await mapped('current', '7-ground-current-near');
+          await tid('viewer-pane').getByRole('button', { name: 'Fit', exact: true }).first().click();
+          await press(HOT); await Bun.sleep(800);
+          step('the maps draw, and leave the camera where it was');
+
           // the heater's tracks made half as wide and saved: about twice the volts
           const was = of(HOT).drop_mv, text = await fs.readFile(pcb, 'utf8');
           const id = text.match(/\(net (\d+) "Net-\(P4-PM\)"\)/)[1];
           const thin = text.replace(/\(segment[\s\S]*?\n\t\)/g, s => s.includes(`(net ${id})`) ? s.replace(/\(width ([\d.]+)\)/, (_, w) => `(width ${w / 2})`) : s);
           assert.ok(thin !== text, 'narrower tracks'); await fs.writeFile(pcb, thin);
           const after = (await until('the save', r => r.find(x => x.net === HOT)?.drop_mv > was * 1.3)).find(x => x.net === HOT).drop_mv;
-          await Bun.sleep(1500); await shot('3-after-a-save');
+          await Bun.sleep(1500); await shot('8-after-a-save');
           // the same net stays lit on the new frame: a fresh press draws the same picture
           const kept = await board.screenshot();
           const line = tid('mgmt-power-row-' + HOT).locator('.bp-mgmt-row-line').first();

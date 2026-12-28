@@ -91,13 +91,21 @@ async fn panel(hub: &Arc<Hub>, pro: &str, ok: impl Fn(&Value) -> bool) -> Value 
     std::fs::write(file("b.kicad_pcb"), &pcb(0.5)[..200]).unwrap(); tokio::time::sleep(LOOK * 3).await;
     assert_eq!(panel(&hub, &pro, |_| true).await, first);
     std::fs::write(file("b.kicad_pcb"), pcb(0.5)).unwrap();
+    let call = |m: &'static str, p: Value| { let hub = hub.clone(); async move { PowerRpc.call(&hub, &Caller { gen: "g".into(), client: 1 }, &json!(1), m, &p).await.remove(0) } };
     let thin = panel(&hub, &pro, |v| v["rows"][0]["drop_mv"].as_f64().is_some_and(|x| x > drop * 1.5)).await;
     assert!((thin["rows"][0]["drop_mv"].as_f64().unwrap() / drop - 2.0).abs() < 1e-4, "{thin}");
+    // its maps are of the board as saved, and come with the numbers
+    for (kind, peak) in [("voltage", thin["rows"][0]["drop_mv"].as_f64().unwrap() / 1000.0), ("current", 1.0 / (0.5 * 0.035))] {
+        let m = call("mgmt.power.map", json!({"project": pro, "net": "P", "kind": kind})).await["result"].clone();
+        assert!((m["peak"].as_f64().unwrap() / peak - 1.0).abs() < 1e-3, "{m}"); assert_eq!((m["net"].as_str(), m["kind"].as_str(), m["layers"][0]["name"].as_str()), (Some("P"), Some(kind), Some("F.Cu")));
+    }
+    assert_eq!(call("mgmt.power.map", json!({"project": pro, "net": "P", "kind": "heat"})).await["ok"], false);
     std::fs::write(file("b.kicad_pcb"), pcb(0.0)).unwrap();
     assert_eq!(panel(&hub, &pro, |v| v["rows"][0]["status"] == "error").await["badge"]["tone"], "bad");
 
+    assert_eq!(call("mgmt.power.map", json!({"project": pro, "net": "P", "kind": "voltage"})).await["ok"], false, "a cut net has none");
+
     // a press lights the net in the viewers: the board probe names it
-    let call = |m: &'static str, p: Value| { let hub = hub.clone(); async move { PowerRpc.call(&hub, &Caller { gen: "g".into(), client: 1 }, &json!(1), m, &p).await.remove(0) } };
     let lit = call("mgmt.power.show", json!({"project": pro, "net": "P"})).await;
     assert_eq!(lit["ok"], true, "{lit}");
     let probe = lit["result"]["probe"].as_str().unwrap().to_string(); assert!(probe.contains("net=P"), "{probe}");
@@ -105,4 +113,14 @@ async fn panel(hub: &Arc<Hub>, pro: &str, ok: impl Fn(&Value) -> bool) -> Value 
     assert_eq!(call("mgmt.power.show", json!({"project": "/nowhere/x.kicad_pro", "net": "P"})).await["ok"], false);
     assert_eq!(call("mgmt.power.forget", json!({"project": pro, "net": "P"})).await["ok"], true);
     assert_eq!(panel(&hub, &pro, |v| v["rows"] == json!([])).await["badge"]["n"], 0);
+}
+
+#[test] fn power_a_question_worked_out_on_this_board_is_not_asked_again() {
+    let q = json!({"net": "P", "source": "J1.1", "loads": [{"pad": "U1.4", "amps": 1.0}], "copper_c": 20.0, "plating_um": 20.0});
+    let had: Made = [(q.to_string(), Answered { net: "P".into(), row: json!({"net": "P"}), maps: None })].into();
+    let again = answers("/no/board", &[q.clone()], &had).expect("the board is not read for it");
+    assert_eq!(again[&q.to_string()].row, json!({"net": "P"}));
+    assert!(answers("/no/board", &[], &had).unwrap().is_empty(), "a question dropped is let go");
+    let mut other = q; other["loads"][0]["amps"] = json!(2.0);
+    assert!(answers("/no/board", &[other], &had).is_none(), "other amps are another question");
 }

@@ -4,6 +4,7 @@ import {Redline, type PostMarkup} from "./redline";
 // this renderer is a pure camera + hit-tester with zero idle repaint loops.
 
 import type { Plot2DFrame, PlotChunk } from "./cbor";
+import { mapFits, mapLayers, paintNetMap, type NetMap } from "./net-map";
 import { aeCanvasBgCss, aeChunkColor, aeProbeDimCss } from "./ae-theme";
 
 export interface LayerMasks {
@@ -340,6 +341,7 @@ export class Plot2DViewer {
   private frame: Plot2DFrame | null = null;
   private masks: LayerMasks = { off: 0, dim: 0, lift: NO_LIFT };
   private highlights = new Set<string>();
+  private netMap: NetMap | null = null;
   private lightTheme = false;
 
   // Interactive EDA overlays & tool state (all pure data; redraws only on change, zero idle loops)
@@ -438,6 +440,13 @@ export class Plot2DViewer {
   setHighlights(matches: [number, number][]): void {
     this.highlights.clear();
     for (const [at, idx] of matches) this.highlights.add(`${at}:${idx}`);
+    this.scheduleDraw();
+  }
+
+  /** A net's map over the board, or none. It is paint only: the camera and what is lit stay as they are. */
+  setNetMap(map: NetMap | null): void {
+    if (this.netMap === map) return;
+    this.netMap = map;
     this.scheduleDraw();
   }
 
@@ -799,7 +808,14 @@ export class Plot2DViewer {
 
     // Cross-probe highlight pass (matches GPUI plotview.rs PROBE_DIM + lit_paths):
     // dim the rest of the plot towards the canvas ground, then redraw lit pieces at full strength + edge outline.
-    if (this.highlights.size > 0) {
+    const netMap = this.netMap && mapFits(frame.key) ? this.netMap : null;
+    if (netMap) {
+      ctx.fillStyle = aeProbeDimCss(this.lightTheme, frame.key);
+      ctx.fillRect(0, 0, w, h);
+      const layers = mapLayers(netMap, (l) => layerHidden(this.masks, l), lift);
+      const alpha = (l: number): number => (opacities && l in opacities ? Math.max(0, Math.min(1, opacities[l])) : 1) * (l < 32 && ((dim >>> l) & 1) === 1 ? LAYER_DIM : 1);
+      paintNetMap(ctx, netMap, layers, alpha, { cx, cy, scale, halfW, halfH, dpr }, this.lightTheme);
+    } else if (this.highlights.size > 0) {
       ctx.fillStyle = aeProbeDimCss(this.lightTheme, frame.key);
       ctx.fillRect(0, 0, w, h);
       const edgeColor = this.lightTheme ? "rgba(27,29,33,0.77)" : "rgba(217,221,228,0.77)";

@@ -53,6 +53,20 @@ Checked in the tests against what is known by hand: a strip (length over width),
 wide plane (the logarithm of their distance), and the ground plane of `ecc83-pp`. A big board's ground net takes from
 seconds to half a minute.
 
+## The map
+
+`mgmt.power.map {project, net, kind}` draws a net of the Power panel over the board (`copper_map.rs`), from the same solution as its numbers:
+
+- `voltage`: the volts lost on the way from the source to each place. Up to eight even steps.
+- `current`: amps per mm² of the copper's cross-section. Steps of 1, 2 and 5 a decade, the top one at the densest place's.
+
+A place is a track, a via, a pad or a triangle of a plane's mesh. The answer holds filled outlines in the plot's micrometres, by layer and step:
+a step's shape is all the copper at or above its threshold and is painted over the step below it. With them go the colours for a dark and a light
+ground, and the marks: the source, each load with its volts and amps, and the densest place. A peak at a point contact depends on the mesh there and is a guide.
+
+The clients only paint it, over the dimmed board: `web/src/viewers/net-map.ts`, `native/gpui/src/screens/netmap.rs`. The camera and the layers
+shown stay as they are, when it comes on, when it goes and when a save draws it again.
+
 ## What it leaves out
 
 - Teardrops (they only widen a joint), the part of a custom pad beyond its anchor (with a warning), copper graphics

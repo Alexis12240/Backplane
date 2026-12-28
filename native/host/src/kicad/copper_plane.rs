@@ -20,10 +20,10 @@ const FINE: f64 = 1e-4;
 const SLACK: f64 = 0.003;
 /// How well the currents balance while the mesh is still changing, as a share of the total.
 const ROUGH: f64 = 1e-6;
-const FREE: u32 = u32::MAX;
+pub const FREE: u32 = u32::MAX;
 
 /// Copper of layer `layer` at the voltage of `node`, a convex ring in mm.
-pub struct Contact { pub layer: usize, pub node: usize, pub ring: Ring }
+pub struct Contact { pub layer: usize, pub node: usize, pub ring: Ring, /** a pad's copper, not a via's or a track's */ pub pad: bool }
 
 /// A circle, an oval or a round-cornered bar as 16 corners, with the area of the true ends (geom's own circles change with its detail).
 pub fn oval(c: Pt, w: f64, h: f64, deg: f64) -> Ring {
@@ -46,8 +46,8 @@ fn seg_gap(p: Pt, a: Pt, b: Pt) -> f64 {
     (p[0] - a[0] - t * dx).hypot(p[1] - a[1] - t * dy)
 }
 fn on_ring(p: Pt, r: &Ring, by: f64) -> bool { (0..r.len()).any(|i| seg_gap(p, r[i], r[(i + 1) % r.len()]) <= by) }
-/// A ring without the corners it can do without: none of them is further than `SLACK` from what is left (Douglas and Peucker).
-fn thin(r: &Ring) -> Ring {
+/// A ring without the corners it can do without: none of them is further than `slack` from what is left (Douglas and Peucker).
+pub fn thin(r: &Ring, slack: f64) -> Ring {
     let n = r.len();
     // from the first corner to the one farthest from it and back
     let far = (0..n).max_by(|a, b| (r[*a][0] - r[0][0]).hypot(r[*a][1] - r[0][1]).total_cmp(&(r[*b][0] - r[0][0]).hypot(r[*b][1] - r[0][1]))).unwrap_or(0);
@@ -57,7 +57,7 @@ fn thin(r: &Ring) -> Ring {
         if a == b { continue }
         keep[a] = true;
         let gap = |i: &usize| seg_gap(r[*i], r[a], r[b % n]);
-        if let Some(m) = (a + 1..b).max_by(|i, j| gap(i).total_cmp(&gap(j))).filter(|m| gap(m) > SLACK) { todo.extend([(a, m), (m, b)]) }
+        if let Some(m) = (a + 1..b).max_by(|i, j| gap(i).total_cmp(&gap(j))).filter(|m| gap(m) > slack) { todo.extend([(a, m), (m, b)]) }
     }
     r.iter().zip(keep).filter(|p| p.1).map(|p| *p.0).collect()
 }
@@ -83,13 +83,13 @@ pub fn touching(cs: &[Contact]) -> Vec<(usize, usize)> {
 }
 
 /// One layer's planes as a mesh. `tie` is the contact a corner lies on, by its place in `contacts`.
-pub struct Sheet { pub layer: usize, siemens: f64, pts: Vec<Pt>, tris: Vec<[u32; 3]>, tie: Vec<u32>, contacts: Vec<(usize, Ring)> }
+pub struct Sheet { pub layer: usize, pub siemens: f64, pub pts: Vec<Pt>, pub tris: Vec<[u32; 3]>, pub tie: Vec<u32>, /** the node, the ring, and whether it is a pad */ pub contacts: Vec<(usize, Ring, bool)> }
 
 fn root(up: &mut [u32], mut i: u32) -> u32 { while up[i as usize] != i { up[i as usize] = up[up[i as usize] as usize]; i = up[i as usize] } i }
 /// A side of the mesh, and the triangles on it (the second is `FREE` on the sheet's edge).
-struct Side { a: u32, b: u32, t: [u32; 2] }
+pub struct Side { a: u32, b: u32, pub t: [u32; 2] }
 /// The sides, and for each triangle the side across from each of its corners.
-fn sides(tris: &[[u32; 3]]) -> (Vec<Side>, Vec<[u32; 3]>) {
+pub fn sides(tris: &[[u32; 3]]) -> (Vec<Side>, Vec<[u32; 3]>) {
     let mut all: Vec<(u32, u32, u32)> = tris.iter().enumerate().flat_map(|(t, v)| (0..3).map(move |k| { let (a, b) = (v[(k + 1) % 3], v[(k + 2) % 3]); (a.min(b), a.max(b), (t * 3 + k) as u32) })).collect();
     all.sort_unstable();
     let (mut out, mut of): (Vec<Side>, _) = (Vec::with_capacity(all.len() / 2), vec![[0u32; 3]; tris.len()]);
@@ -104,9 +104,9 @@ impl Sheet {
     /// `fills` as KiCad writes them (holes on seams), `siemens` from side to side of a square of the layer's copper.
     pub fn new(layer: usize, siemens: f64, fills: &[Ring], contacts: &[Contact]) -> Sheet {
         let whole: Vec<Ring> = fills.iter().flat_map(|f| geom::flat(&geom::even_odd(std::slice::from_ref(f)))).collect();
-        let contacts: Vec<(usize, Ring)> = contacts.iter().filter(|c| c.layer == layer).map(|c| (c.node, c.ring.clone())).collect();
+        let contacts: Vec<(usize, Ring, bool)> = contacts.iter().filter(|c| c.layer == layer).map(|c| (c.node, c.ring.clone(), c.pad)).collect();
         let cut: Vec<Ring> = contacts.iter().map(|c| geom::norm(c.1.clone())).collect();
-        let whole: Vec<Ring> = geom::flat(&geom::union(&whole)).iter().map(thin).filter(|r| r.len() > 2).collect();
+        let whole: Vec<Ring> = geom::flat(&geom::union(&whole)).iter().map(|r| thin(r, SLACK)).filter(|r| r.len() > 2).collect();
         let open = geom::difference(&whole, &cut);
         let t = open.triangulate().into_delaunay().to_triangulation::<u32>();
         let area2 = |v: &[u32]| { let (a, b, c) = (t.points[v[0] as usize], t.points[v[1] as usize], t.points[v[2] as usize]); (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]) };
@@ -255,7 +255,7 @@ impl Sheet {
 /// The net with its planes: `res` are conductances between nodes below `n`, `at` a node's place among them.
 pub struct Whole<'a> { pub n: usize, pub at: &'a [usize], pub res: &'a [(usize, usize, f64)], pub src: usize, pub draw: &'a HashMap<usize, f64> }
 /// The volts below the source at each node, every conductance they were found with, each sheet's loss, and how much halving the mesh moved a load.
-pub struct Found { pub v: Vec<f64>, pub all: Vec<(usize, usize, f64)>, pub loss: Vec<f64>, pub moved: f64 }
+pub struct Found { pub v: Vec<f64>, pub all: Vec<(usize, usize, f64)>, pub loss: Vec<f64>, pub moved: f64, /** the volts at each sheet's corners */ pub vs: Vec<Vec<f64>> }
 
 impl Whole<'_> {
     /// Solve with the sheets as they are, from `vs` on; `vs` becomes each sheet's corners' volts.
@@ -304,7 +304,7 @@ impl Whole<'_> {
             let was = net.clone();
             let (all, loss) = self.pass(sheets, 1e-8, &mut net, &mut vs)?;
             let moved = moved(&was, &net);
-            if moved <= AIM || moved <= LIMIT && size(sheets) >= MOST / 2 { return Ok(Found { v: net, all, loss, moved }) }
+            if moved <= AIM || moved <= LIMIT && size(sheets) >= MOST / 2 { return Ok(Found { v: net, all, loss, moved, vs }) }
             if size(sheets) >= MOST / 2 { return Err(format!("the answer still moves {:.1} % when the mesh is halved", moved * 100.0)) }
         }
     }

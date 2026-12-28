@@ -68,6 +68,7 @@ import {
 } from "./mgmt-model";
 import { PlanFloorplannerCanvas, type PlanDrawTool, type PlanGridMode, type PlanViewMode } from "./plan-canvas";
 import type { HubClient } from "./ws";
+import type { NetMap } from "./viewers/net-map";
 
 export interface MgmtCallbacks {
   hub: HubClient;
@@ -78,6 +79,8 @@ export interface MgmtCallbacks {
   onOpenChange?: (open: boolean) => void;
   /** The hub lit these names: the viewer beside the panel lights them too. */
   onProbe?: (probe: string) => void;
+  /** The net's map to paint over the board, or none. */
+  onNetMap?: (map: NetMap | null) => void;
 }
 
 export class MgmtStrip {
@@ -150,6 +153,8 @@ export class MgmtStrip {
 
   private powerNet = "";
   private powerStatus = "";
+  /** The map asked for (one at a time), and the panel data it was asked with: other data is another board or other currents. */
+  private powerMap: { net: string; kind: NetMap["kind"]; of: unknown } | null = null;
 
   constructor(panelSlot: HTMLElement, stripSlot: HTMLElement, cb: MgmtCallbacks) {
     this.cb = cb;
@@ -230,6 +235,7 @@ export class MgmtStrip {
     this.planCommitFields = null;
     this.fabStatus = "";
     this.powerStatus = "";
+    this.setPowerMap(null);
     this.render();
   }
 
@@ -283,6 +289,7 @@ export class MgmtStrip {
       this.fabStatus = "";
       this.powerNet = "";
       this.powerStatus = "";
+      this.setPowerMap(null);
       this.lifeSelectedKey = "";
       this.lifePartSamples = null;
       this.render();
@@ -341,6 +348,7 @@ export class MgmtStrip {
       }
     }
     if (changed) this.render();
+    this.keepPowerMap();
   }
 
   private getStateInfo(): MgmtStateInfo | null {
@@ -368,6 +376,7 @@ export class MgmtStrip {
   }
 
   public render(): void {
+    if (this.openPanel !== "power") this.setPowerMap(null);
     if (this.openPanel === "plan" && this.planCanvas?.isDragging()) {
       this.planRenderDeferred = true;
       return;
@@ -2677,6 +2686,7 @@ export class MgmtStrip {
       if (active) row.appendChild(this.powerDetail(r, span, () => send("mgmt.power.forget", r.net)));
       line.addEventListener("click", () => {
         this.powerNet = active ? "" : r.net;
+        this.setPowerMap(null);
         // the net is selected in KiCad and lit in the viewers
         if (!active) send("mgmt.power.show", r.net);
         this.render();
@@ -2685,6 +2695,37 @@ export class MgmtStrip {
     }
     wrap.appendChild(listEl);
     return wrap;
+  }
+
+  /** Asks the hub for a net's map and hands it to the board views, or takes it away. */
+  private setPowerMap(want: { net: string; kind: NetMap["kind"] } | null): void {
+    if (!want) {
+      if (this.powerMap) this.cb.onNetMap?.(null);
+      this.powerMap = null;
+      return;
+    }
+    const asked = { ...want, of: this.getPanelData<PowerInfo>("power") };
+    this.powerMap = asked;
+    this.powerStatus = "";
+    void this.cb.hub.rpc<NetMap>("mgmt.power.map", { project: this.project, ...want }).then((map) => {
+      if (this.powerMap === asked) this.cb.onNetMap?.(map);
+    }).catch((e) => {
+      if (this.powerMap !== asked) return;
+      this.setPowerMap(null);
+      this.powerStatus = e instanceof Error ? e.message : String(e);
+      this.render();
+    });
+  }
+
+  /** The map follows the panel: gone with it, and asked for again when the hub worked the nets out anew. */
+  private keepPowerMap(): void {
+    const on = this.powerMap;
+    if (!on) return;
+    const d = this.getPanelData<PowerInfo>("power");
+    if (d?.rows?.find((r) => r.net === on.net)?.status !== "computed") this.setPowerMap(null);
+    else if (d !== on.of) this.setPowerMap({ net: on.net, kind: on.kind });
+    else return;
+    this.render();
   }
 
   /** A pressed net's loads, its most loaded piece, why it has no number, and what was assumed. */
@@ -2698,6 +2739,23 @@ export class MgmtStrip {
       box.appendChild(el);
     };
     say(t("gpui.mgmt.power.from", "From {source}, {amps} in all", { source: r.source ?? "", amps: inUnit(r.amps ?? 0, "A") }));
+    if (r.status === "computed") {
+      const bar = document.createElement("div");
+      bar.className = "bp-power-map";
+      bar.append(span("", t("gpui.mgmt.power.map", "Map")));
+      for (const [kind, label] of [["voltage", t("gpui.mgmt.power.map.voltage", "Voltage")], ["current", t("gpui.mgmt.power.map.current", "Current")]] as const) {
+        const on = this.powerMap?.net === r.net && this.powerMap.kind === kind;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "bp-mgmt-btn" + (on ? " active" : "");
+        btn.setAttribute("aria-pressed", String(on));
+        btn.setAttribute("data-testid", `mgmt-power-map-${kind}`);
+        btn.textContent = label;
+        btn.addEventListener("click", () => { this.setPowerMap(on ? null : { net: r.net, kind }); this.render(); });
+        bar.append(btn);
+      }
+      box.appendChild(bar);
+    }
     if (r.reason) say(r.reason, r.status === "error" ? "bp-tone-bad" : "");
     for (const l of r.loads ?? []) {
       const el = document.createElement("div");

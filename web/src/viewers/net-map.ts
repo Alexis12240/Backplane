@@ -1,0 +1,110 @@
+// The map of a net the hub solved (native/host/src/kicad/copper_map.rs), painted over the board: filled outlines by layer and colour step. The hub
+// decides the steps, the colours and the shapes; here is only the paint, and what the marks say.
+import { inUnit, threeDigits } from "../units";
+
+export interface NetMapMark {
+  /** Micrometres, as the plot. */
+  at: [number, number];
+  pad?: string;
+  source?: boolean;
+  amps?: number | null;
+  volts?: number;
+  /** The densest current, A/mm². */
+  peak?: number;
+  layer?: number;
+}
+
+export interface NetMap {
+  net: string;
+  kind: "voltage" | "current";
+  /** Where each colour begins: volts, or A/mm². */
+  steps: number[];
+  colors: { dark: string[]; light: string[] };
+  peak: number;
+  /** Front to back; a layer's steps are painted in their order, each `[step, outlines as x y x y...]`. */
+  layers: Array<{ layer: number; name: string; steps: Array<[number, number[][]]> }>;
+  marks: NetMapMark[];
+}
+
+/** Whether a plot is the live board, which a map is of: not a schematic, Gerbers or a comparison. */
+export function mapFits(key: string): boolean {
+  return /^[05]\|/.test(key) ? !key.includes("|diff\n") : key.startsWith("blood:") && key.endsWith(".kicad_pcb");
+}
+
+/** The map's layers in the order to paint them: the back first, the lifted one last, hidden ones not at all. */
+export function mapLayers(map: NetMap, hidden: (layer: number) => boolean, lift: number): NetMap["layers"] {
+  const seen = map.layers.filter((l) => !hidden(l.layer)).reverse();
+  return [...seen.filter((l) => l.layer !== lift), ...seen.filter((l) => l.layer === lift)];
+}
+
+export function mapValue(map: NetMap, v: number): string {
+  return map.kind === "voltage" ? inUnit(v, "V") : `${threeDigits(v)} A/mm²`;
+}
+
+/** What a mark says: the pad, and at a load the volts lost on the way to it or the amps it draws. */
+export function markText(map: NetMap, m: NetMapMark): string {
+  if (typeof m.peak === "number") return mapValue(map, m.peak);
+  if (m.source) return m.pad ?? "";
+  return `${m.pad ?? ""} ${map.kind === "voltage" ? inUnit(m.volts ?? 0, "V") : inUnit(m.amps ?? 0, "A")}`;
+}
+
+const paths = new WeakMap<object, Path2D>();
+function pathOf(step: [number, number[][]]): Path2D {
+  let p = paths.get(step);
+  if (p) return p;
+  p = new Path2D();
+  for (const r of step[1]) {
+    p.moveTo(r[0], r[1]);
+    for (let i = 2; i + 1 < r.length; i += 2) p.lineTo(r[i], r[i + 1]);
+    p.closePath();
+  }
+  paths.set(step, p);
+  return p;
+}
+
+export interface MapCamera { cx: number; cy: number; scale: number; halfW: number; halfH: number; dpr: number }
+
+export function paintNetMap(ctx: CanvasRenderingContext2D, map: NetMap, layers: NetMap["layers"], alpha: (layer: number) => number, cam: MapCamera, light: boolean): void {
+  const { cx, cy, scale, halfW, halfH, dpr } = cam;
+  const colors = light ? map.colors.light : map.colors.dark;
+  const k = scale * dpr;
+  ctx.save();
+  ctx.setTransform(k, 0, 0, k, (halfW - cx * scale) * dpr, (halfH - cy * scale) * dpr);
+  for (const l of layers) {
+    ctx.globalAlpha = alpha(l.layer);
+    for (const step of l.steps) {
+      ctx.fillStyle = colors[step[0]] ?? colors[colors.length - 1];
+      ctx.fill(pathOf(step), "nonzero");
+    }
+  }
+  ctx.restore();
+
+  // the source, the loads and the peak: a ring each, its name beside it, moved down past the names already there
+  ctx.save();
+  const ink = light ? "#1b1d21" : "#eef1f5", plate = light ? "rgba(255,255,255,0.88)" : "rgba(12,14,18,0.86)";
+  ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+  ctx.textBaseline = "middle";
+  const taken: Array<[number, number, number, number]> = [];
+  for (const m of map.marks) {
+    const x = (m.at[0] - cx) * scale + halfW, y = (m.at[1] - cy) * scale + halfH;
+    if (x < -20 || y < -20 || x > halfW * 2 + 20 || y > halfH * 2 + 20) continue;
+    ctx.beginPath();
+    ctx.arc(x, y, 5, 0, Math.PI * 2);
+    ctx.fillStyle = m.source ? ink : plate;
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = ink;
+    ctx.stroke();
+    const text = markText(map, m);
+    const w = ctx.measureText(text).width + 8;
+    const left = x + 10 + w > halfW * 2 ? x - 10 - w : x + 10;
+    let top = y - 8;
+    for (const b of taken) if (left < b[2] && left + w > b[0] && top < b[3] && top + 16 > b[1]) top = b[3] + 2;
+    taken.push([left, top, left + w, top + 16]);
+    ctx.fillStyle = plate;
+    ctx.fillRect(left, top, w, 16);
+    ctx.fillStyle = ink;
+    ctx.fillText(text, left + 4, top + 8.5);
+  }
+  ctx.restore();
+}

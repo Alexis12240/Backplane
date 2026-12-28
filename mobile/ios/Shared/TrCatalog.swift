@@ -5512,6 +5512,12 @@ gpui.mgmt.power.over	{n, plural, one {# track or via over its limit} other {# tr
 gpui.mgmt.power.assumed	Assumes copper at {c} °C and {um} µm on via walls. One way only: the return is a net of its own.	銅箔{c} °C、ビア壁{um} µmと仮定。片道のみ: 戻りは別のネットです。	Supone cobre a {c} °C y {um} µm en las paredes de las vías. Solo la ida: el retorno es otra red.
 gpui.mgmt.power.notcomputed	Not worked out	未計算	Sin calcular
 gpui.mgmt.power.failed	Error	エラー	Error
+gpui.mgmt.power.map	Map	マップ	Mapa
+gpui.mgmt.power.map.voltage	Voltage	電圧	Voltaje
+gpui.mgmt.power.map.current	Current	電流	Corriente
+gpui.mgmt.power.map.lost	Volts lost	失われた電圧	Voltaje perdido
+gpui.mgmt.power.map.density	Current density	電流密度	Densidad de corriente
+gpui.mgmt.power.map.kicad	The map is on Backplane's own board view: KiCad's window does not show it.	マップは Backplane 自身の基板ビューに表示されます。KiCad のウィンドウには出ません。	El mapa se ve en la placa de Backplane: la ventana de KiCad no lo muestra.
 gpui.keys.mgmt.power	Power panel beside the design: open or close	設計横の電源パネル: 開くまたは閉じる	Panel de potencia junto al diseño: abrir o cerrar
 gpui.streamer.account	account {n}	アカウント {n}	cuenta {n}
 gpui.streamer.project	Project {n}	プロジェクト {n}	Proyecto {n}

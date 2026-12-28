@@ -5641,6 +5641,12 @@ gpui.mgmt.power.over = {n, plural, one {# pista o vía supera su límite} other 
 gpui.mgmt.power.assumed = Supone cobre a {c} °C y {um} µm en las paredes de las vías. Solo la ida: el retorno es otra red.
 gpui.mgmt.power.notcomputed = Sin calcular
 gpui.mgmt.power.failed = Error
+gpui.mgmt.power.map = Mapa
+gpui.mgmt.power.map.voltage = Voltaje
+gpui.mgmt.power.map.current = Corriente
+gpui.mgmt.power.map.lost = Voltaje perdido
+gpui.mgmt.power.map.density = Densidad de corriente
+gpui.mgmt.power.map.kicad = El mapa se ve en la placa de Backplane: la ventana de KiCad no lo muestra.
 gpui.keys.mgmt.power = Panel de potencia junto al diseño: abrir o cerrar
 
 # streamer mode (native/gpui/src/streamer.rs)
