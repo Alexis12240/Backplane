@@ -55,7 +55,7 @@ fn rho(c: f64) -> f64 { RHO_20 * (1.0 + ALPHA_20 * (c - 20.0)) }
 /// Ohms of `len` nm of copper of cross-section `area` nm².
 fn ohms(len: f64, area: f64, c: f64) -> f64 { rho(c) * len * 1e9 / area }
 /// The cross-section of a barrel: the plating on the wall of a finished hole.
-fn barrel(drill: f64, plating: f64) -> f64 { std::f64::consts::PI * (drill + plating) * plating }
+pub(super) fn barrel(drill: f64, plating: f64) -> f64 { std::f64::consts::PI * (drill + plating) * plating }
 /// Amps for a 10 °C rise: `AMP_TABLE` at the width that 1 oz copper of the same cross-section would have (under its first row, in
 /// proportion), halved on an inner layer as IPC-2221 does.
 fn limit(area: f64, inner: bool) -> f64 {
@@ -137,13 +137,13 @@ impl Poured<'_> {
 }
 fn mm(p: P) -> [f64; 2] { [p.0 / 1e6, p.1 / 1e6] }
 /// A pad's copper as `pad_gap` takes it.
-fn pad_ring(p: &PadRef) -> Vec<[f64; 2]> {
+pub(super) fn pad_ring(p: &PadRef) -> Vec<[f64; 2]> {
     let (c, w, h) = (mm(fp(p.centre)), p.size.0 as f64 / 1e6, p.size.1 as f64 / 1e6);
     match p.shape.as_str() { "circle" => plane::oval(c, w, w, p.deg), "oval" => plane::oval(c, w, h, p.deg), _ => super::pcb3d::geom::rect(c, w, h, p.deg, 0.0, 0.0, 0) }
 }
 
 /// Each copper layer's thickness (nm), and the way from the middle of each layer to the middle of the next.
-fn layers(b: &Pcb, warnings: &mut Vec<String>) -> (Vec<f64>, Vec<f64>) {
+pub(super) fn layers(b: &Pcb, warnings: &mut Vec<String>) -> (Vec<f64>, Vec<f64>) {
     let at = |name: &str| b.stack.iter().position(|l| l.0 == name);
     let mut unknown = vec![];
     let t: Vec<f64> = b.layers.iter().map(|n| match at(n).map(|i| b.stack[i].1).filter(|t| *t > 0) { Some(t) => t as f64, None => { unknown.push(n.as_str()); OZ_NM } }).collect();

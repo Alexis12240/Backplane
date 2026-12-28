@@ -386,7 +386,7 @@ fn guess(ls: &[Level], r: &[f64]) -> Vec<f64> {
 
 /// Volts below `src`, in `x` (where the search starts too), with `draw` amps taken out: conjugate gradients, steered by ever smaller networks.
 /// Stops when no node is out of balance by more than `done` of the current.
-fn conjugate(n: usize, g: &[(usize, usize, f64)], src: usize, draw: &HashMap<usize, f64>, done: f64, x: &mut [f64]) -> Result<(), String> {
+pub(super) fn conjugate(n: usize, g: &[(usize, usize, f64)], src: usize, draw: &HashMap<usize, f64>, done: f64, x: &mut [f64]) -> Result<(), String> {
     x[src] = 0.0;
     let (mut ground, mut all) = (vec![0.0; n], Vec::with_capacity(g.len()));
     for &(a, b, s) in g { if a == src { ground[b] += s } else if b == src { ground[a] += s } else { all.push((a.min(b) as u32, a.max(b) as u32, s)) } }
