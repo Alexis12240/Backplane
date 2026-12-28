@@ -1,9 +1,9 @@
-//! The map of a solved net (docs/kicad-copper.md, "The map"): its copper as filled shapes in a few steps of colour, by the volts lost on the
+//! The map of a solved net (docs/kicad-copper.md, "The map"): its copper as filled shapes in steps of colour too fine to tell apart, by the volts lost on the
 //! way from the source or by how dense the current is. The clients only paint what is here, layer by layer and step by step.
 //!
 //! In a plane each step is everything at least that high, painted over the step below, so no seam shows between two. A stretch of track is cut
 //! where its volts pass from one step to the next.
-use super::super::copper_plane::{oval, sides, thin, FREE};
+use super::super::copper_plane::{oval, sides, thin, Side, FREE};
 use super::super::pcb3d::geom::{area2, Pt, Ring};
 use super::{sig, Field, Pour, Where, P};
 use serde_json::{json, Value};
@@ -15,21 +15,29 @@ impl Kind {
     pub const ALL: [Kind; 2] = [Kind::Voltage, Kind::Current];
     pub fn name(self) -> &'static str { match self { Kind::Voltage => "voltage", Kind::Current => "current" } }
     pub fn of(s: &str) -> Option<Kind> { Self::ALL.into_iter().find(|k| k.name() == s) }
-    /// One hue each, low to high: towards white on the dark ground, towards black on the light one.
-    fn colours(self) -> [[u32; 9]; 2] {
-        match self {
-            Kind::Voltage => [[0x014b96, 0x015db4, 0x0870d0, 0x2584e6, 0x3a99fb, 0x65affe, 0x8dc3ff, 0xb2d7ff, 0xd7eafe], [0x8bc2ff, 0x67affe, 0x3d9bfe, 0x2988ea, 0x1275d6, 0x0164be, 0x0153a3, 0x004388, 0x01336d]],
-            Kind::Current => [[0x7e3302, 0x964303, 0xae5401, 0xc66604, 0xdd7906, 0xf58d08, 0xfea950, 0xffc78d, 0xfee3c5], [0xfea84d, 0xf68e0a, 0xe07b03, 0xca6a04, 0xb45904, 0x9e4903, 0x883a01, 0x722c02, 0x5d1f01]],
-        }
-    }
 }
 
-/// The most steps of volts, and the steps of current: what a legend can hold and an eye tell apart.
-const STEPS: f64 = 8.0;
-const DENSITIES: usize = 7;
+/// The magma colours, low to high, evenly spaced: dark purple, red, pale yellow. Lightness rises all the way, so more reads as more without the hue.
+const MAGMA: [[u8; 3]; 9] = [[0x00, 0x00, 0x04], [0x1d, 0x11, 0x47], [0x51, 0x12, 0x7c], [0x82, 0x26, 0x81], [0xb6, 0x36, 0x79], [0xe6, 0x51, 0x64], [0xfb, 0x88, 0x61], [0xfe, 0xc2, 0x87], [0xfc, 0xfd, 0xbf]];
+/// `n` colours of it, evenly between two of its places (0 to 1).
+pub fn magma(n: usize, from: f64, to: f64) -> Vec<String> {
+    (0..n).map(|i| {
+        let x = (from + (to - from) * if n < 2 { 1.0 } else { i as f64 / (n - 1) as f64 }) * 8.0;
+        let k = (x as usize).min(7);
+        let [r, g, b] = [0, 1, 2].map(|c| (MAGMA[k][c] as f64 + (x - k as f64) * (MAGMA[k + 1][c] as f64 - MAGMA[k][c] as f64)).round() as u8);
+        format!("#{r:02x}{g:02x}{b:02x}")
+    }).collect()
+}
+/// A map's colours, one a step: what is darkest is left out on the dark ground, what is palest on the light one.
+pub fn colours(n: usize) -> Value { json!({"dark": magma(n, 0.25, 1.0), "light": magma(n, 0.08, 0.86)}) }
+
+/// The steps of colour, more than an eye tells apart; the most numbers a legend holds for volts, and for current.
+const FINE: usize = 64;
+const TICKS: f64 = 8.0;
+const DENSITIES: usize = 6;
 /// How far an outline may stray from the mesh's, mm, and the most numbers a map may have before that is doubled.
 const SLACK: f64 = 0.01;
-const MOST: usize = 60_000;
+const MOST: usize = 150_000;
 /// The share of a plane's copper that may be denser than the peak the map names: at the corner of a contact the density has no end, and a finer mesh only
 /// finds more of it.
 const CORNERS: f64 = 0.001;
@@ -41,17 +49,23 @@ fn round_number(v: f64, up: bool) -> f64 {
     let r = if up { near.into_iter().find(|n| *n >= v * (1.0 - 1e-9)) } else { near.into_iter().rev().find(|n| *n <= v * (1.0 + 1e-9)) };
     sig(r.unwrap_or(v))
 }
-/// Where each step of colour begins, from 0: volts in even steps, densities in steps of 1, 2, 5 below the peak (they span decades).
-fn steps(kind: Kind, peak: f64) -> Vec<f64> {
-    if !(peak > 0.0 && peak.is_finite()) { return vec![0.0] }
+/// Where each step of colour begins, from 0, and the numbers of the legend with their places on it (0 to 1, the peak at 1). Volts go evenly; densities
+/// span decades and go by their logarithm, all that is under the first number in the first colour.
+fn scale(kind: Kind, peak: f64) -> (Vec<f64>, Vec<(f64, f64)>) {
+    if !(peak > 0.0 && peak.is_finite()) { return (vec![0.0], vec![]) }
+    let part = |i: usize| i as f64 / FINE as f64;
     if kind == Kind::Voltage {
-        let by = round_number(peak / STEPS, true);
-        return (0..STEPS as usize).map(|i| sig(i as f64 * by)).take_while(|t| *t < peak).collect()
+        let by = round_number(peak / TICKS, true);
+        return ((0..FINE).map(|i| peak * part(i)).collect(), topped((0..=TICKS as usize).map(|i| sig(i as f64 * by)).take_while(|t| *t <= peak).map(|t| (t, t / peak)).collect(), peak))
     }
-    let mut out = vec![round_number(peak, false)];
-    while out.len() < DENSITIES - 1 { out.push(round_number(out[out.len() - 1] * 0.999, false)) }
-    out.push(0.0); out.reverse(); out
+    let mut at = vec![round_number(peak, false)];
+    while at.len() < DENSITIES { at.push(round_number(at[at.len() - 1] * 0.999, false)) }
+    at.reverse();
+    let (low, span) = (at[0], (peak / at[0]).ln());
+    ((0..FINE).map(|i| if i == 0 { 0.0 } else { low * (span * part(i)).exp() }).collect(), topped(at.into_iter().map(|t| (t, (t / low).ln() / span)).collect(), peak))
 }
+/// The peak itself at the top of a legend, unless a number is too near to write both.
+fn topped(mut ticks: Vec<(f64, f64)>, peak: f64) -> Vec<(f64, f64)> { if ticks.last().is_none_or(|t| t.1 < 0.9) { ticks.push((peak, 1.0)) } ticks }
 fn step_of(at: &[f64], v: f64) -> usize { at.iter().rposition(|t| v >= *t).unwrap_or(0) }
 
 /// The shapes of a map: by layer, by step, outlines that turn one way (and holes the other).
@@ -75,9 +89,8 @@ fn bar(a: Pt, b: Pt, half: f64, round: [bool; 2]) -> Ring {
 
 /// The outlines of the part of a mesh where `v` is at least `least`, holes turning the other way: each triangle's part, without the sides it
 /// shares with its neighbours. `on` leaves triangles out.
-fn above(p: &Pour, v: &[f64], on: &[bool], least: f64) -> Vec<Ring> {
+fn above(p: &Pour, (all, of): &(Vec<Side>, Vec<[u32; 3]>), v: &[f64], on: &[bool], least: f64) -> Vec<Ring> {
     type Id = (u32, u32); // a corner twice, or the two ends of the side that is cut
-    let (all, of) = sides(&p.sheet.tris);
     let mut next: HashMap<Id, Vec<Id>> = HashMap::new();
     let mut at: HashMap<Id, Pt> = HashMap::new();
     for (t, c) in p.sheet.tris.iter().enumerate().filter(|t| on[t.0]) {
@@ -138,18 +151,23 @@ fn densities(p: &Pour) -> Vec<(f64, f64)> {
         (d.abs() / 2.0, p.sheet.siemens / p.thick * ((s * by - r * ay) / d).hypot((r * ax - s * bx) / d))
     }).collect()
 }
-/// What the triangles have, at their corners: each corner the mean of those round it, by area.
+/// What the triangles have, at their corners: each corner the mean of those round it, by area, and then twice of those means, or the triangles show.
 fn at_corners(p: &Pour, of: &[(f64, f64)]) -> Vec<f64> {
-    let mut sum = vec![(0.0, 0.0); p.sheet.pts.len()];
-    for (t, (a, j)) in p.sheet.tris.iter().zip(of) { for i in t { let s = &mut sum[*i as usize]; s.0 += a; s.1 += a * j } }
-    sum.into_iter().map(|(a, j)| if a > 0.0 { j / a } else { 0.0 }).collect()
+    let round = |of: &dyn Fn(usize) -> f64, areas: &[(f64, f64)]| -> Vec<f64> {
+        let mut sum = vec![(0.0, 0.0); p.sheet.pts.len()];
+        for (k, (t, (a, _))) in p.sheet.tris.iter().zip(areas).enumerate() { let j = of(k); for i in t { let s = &mut sum[*i as usize]; s.0 += a; s.1 += a * j } }
+        sum.into_iter().map(|(a, j)| if a > 0.0 { j / a } else { 0.0 }).collect()
+    };
+    let mut v = round(&|k| of[k].1, of);
+    for _ in 0..2 { v = round(&|k| p.sheet.tris[k].iter().map(|i| v[*i as usize]).sum::<f64>() / 3.0, of) }
+    v
 }
 
 fn to_mm(p: P) -> Pt { [p.0 / 1e6, p.1 / 1e6] }
 
 /// The map as the clients take it, its lengths in whole micrometres as the board's plot has them:
-/// `{kind, steps, colors: {dark, light}, peak, layers: [{layer, name, steps: [[step, [ring]]]}], marks}`. `steps` are where each colour begins (V or
-/// A/mm²); a layer's rings are `[x, y, x, y...]`, painted in order with the non-zero rule; `layer` is the plot's own number of it.
+/// `{kind, steps, ticks: [[value, place]], colors: {dark, light}, peak, layers: [{layer, name, steps: [[step, [ring]]]}], marks}`. `steps` are where each colour begins (V or
+/// A/mm²) and `ticks` the legend's numbers, 0 at its foot and 1 at its top; a layer's rings are `[x, y, x, y...]`, painted in order with the non-zero rule; `layer` is the plot's own number of it.
 pub fn draw(f: &Field, kind: Kind) -> Value {
     let live: Vec<Vec<bool>> = f.sheets.iter().map(reached).collect();
     // the highest value, and where it is
@@ -184,9 +202,10 @@ pub fn draw(f: &Field, kind: Kind) -> Value {
         }
     }
     let (peak, place) = top;
-    let at = steps(kind, peak);
+    let (at, ticks) = scale(kind, peak);
+    let edges: Vec<_> = f.sheets.iter().map(|p| sides(&p.sheet.tris)).collect();
     let mut slack = SLACK;
-    let shapes = loop { let s = shapes(f, kind, &at, &live, &values, slack); if s.numbers() <= MOST || slack > 1.0 { break s } slack *= 2.0 };
+    let shapes = loop { let s = shapes(f, kind, &at, &live, &values, &edges, slack); if s.numbers() <= MOST || slack > 1.0 { break s } slack *= 2.0 };
 
     let um = |v: f64| (v * 1000.0).round() as i64;
     let layers: Vec<Value> = shapes.0.iter().rev().map(|(l, by)| json!({"layer": bp_kicad_core::board::layer_id(&f.layers[*l]), "name": f.layers[*l],
@@ -198,16 +217,14 @@ pub fn draw(f: &Field, kind: Kind) -> Value {
         marks.push(json!({"at": [um(p.centre[0]), um(p.centre[1])], "pad": p.name, "source": p.source, "amps": p.amps.map(sig), "volts": sig(p.volts)}));
     }
     if let (Kind::Current, Some((p, l))) = (kind, place) { marks.push(json!({"at": [um(p[0]), um(p[1])], "peak": sig(peak), "layer": bp_kicad_core::board::layer_id(&f.layers[l])})) }
-    let pick = |c: [u32; 9]| -> Vec<String> { (0..at.len()).map(|i| format!("#{:06x}", c[if at.len() < 2 { 4 } else { (i * 8 + (at.len() - 1) / 2) / (at.len() - 1) }])).collect() };
-    let [dark, light] = kind.colours();
-    json!({"kind": kind.name(), "steps": at, "colors": {"dark": pick(dark), "light": pick(light)}, "peak": sig(peak), "layers": layers, "marks": marks})
+    json!({"kind": kind.name(), "steps": at.iter().map(|v| sig(*v)).collect::<Vec<_>>(), "ticks": ticks.iter().map(|(v, p)| json!([sig(*v), sig(*p)])).collect::<Vec<_>>(), "colors": colours(at.len()), "peak": sig(peak), "layers": layers, "marks": marks})
 }
 
-fn shapes(f: &Field, kind: Kind, at: &[f64], live: &[Vec<bool>], values: &[Vec<f64>], slack: f64) -> Shapes {
+fn shapes(f: &Field, kind: Kind, at: &[f64], live: &[Vec<bool>], values: &[Vec<f64>], edges: &[(Vec<Side>, Vec<[u32; 3]>)], slack: f64) -> Shapes {
     let mut out = Shapes::default();
-    for ((p, on), v) in f.sheets.iter().zip(live).zip(values) {
+    for (((p, on), v), edges) in f.sheets.iter().zip(live).zip(values).zip(edges) {
         let l = p.sheet.layer;
-        for (k, t) in at.iter().enumerate() { for r in above(p, v, on, if k == 0 { f64::NEG_INFINITY } else { *t }) { out.add(l, k, thin(&r, slack)) } }
+        for (k, t) in at.iter().enumerate() { for r in above(p, edges, v, on, if k == 0 { f64::NEG_INFINITY } else { *t }) { out.add(l, k, thin(&r, slack)) } }
         // the copper that was cut out of the sheet where something feeds it; a pad's own current is not known
         let mut seen = vec![(0.0, 0); p.sheet.contacts.len()];
         for (t, v) in p.sheet.tie.iter().zip(v) { if *t != FREE { let s = &mut seen[*t as usize]; s.0 += v; s.1 += 1 } }

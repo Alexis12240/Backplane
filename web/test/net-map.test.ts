@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { mapFits, mapLayers, mapValue, markText, type NetMap } from "../src/viewers/net-map";
+import { mapFits, mapLayers, mapTicks, mapValue, markText, type NetMap } from "../src/viewers/net-map";
 
 const map: NetMap = {
-  net: "P", kind: "voltage", steps: [0, 0.01], colors: { dark: ["#000001", "#000002"], light: ["#000003", "#000004"] }, peak: 0.012,
+  net: "P", kind: "voltage", steps: [0, 0.01], ticks: [[0, 0], [0.01, 0.8]], colors: { dark: ["#000001", "#000002"], light: ["#000003", "#000004"] }, peak: 0.012,
   layers: [12, 11, 5].map((layer) => ({ layer, name: `L${layer}`, steps: [] })), marks: [],
 };
 
@@ -15,6 +15,10 @@ describe("a net's map over the board", () => {
     expect(mapLayers(map, () => false, 255).map((l) => l.layer)).toEqual([5, 11, 12]);
     expect(mapLayers(map, () => false, 5).map((l) => l.layer)).toEqual([11, 12, 5]);
     expect(mapLayers(map, (l) => l === 12, 255).map((l) => l.layer)).toEqual([5, 11]);
+  });
+  test("the legend's ramp begins at zero, or at all that is less", () => {
+    expect(mapTicks(map)).toEqual([{ at: 0, text: "0 V" }, { at: 0.8, text: "10 mV" }]);
+    expect(mapTicks({ ...map, kind: "current", ticks: [[0.05, 0], [4.04, 1]] }).map((k) => k.text)).toEqual(["≤ 0.05 A/mm²", "4.04 A/mm²"]);
   });
   test("a mark says what the map is of", () => {
     const load = { at: [0, 0] as [number, number], pad: "U1.4", source: false, amps: 0.25, volts: 0.012 };

@@ -12,7 +12,7 @@ pub struct Layer { pub layer: u32, pub steps: Vec<(usize, Vec<Vec<f32>>)> }
 #[derive(Debug, PartialEq)]
 pub enum What { Source(String), Load(String, f64, f64), Peak(f64) }
 pub struct Mark { pub at: (f32, f32), pub what: What }
-pub struct Map { pub net: String, pub voltage: bool, pub steps: Vec<f64>, pub peak: f64, dark: Vec<u32>, light: Vec<u32>, /** back to front */ pub layers: Vec<Layer>, pub marks: Vec<Mark> }
+pub struct Map { pub net: String, pub voltage: bool, pub steps: Vec<f64>, /** the legend's numbers and their places on it */ pub ticks: Vec<(f64, f32)>, pub peak: f64, dark: Vec<u32>, light: Vec<u32>, /** back to front */ pub layers: Vec<Layer>, pub marks: Vec<Mark> }
 
 impl Map {
     pub fn read(v: &Value) -> Option<Map> {
@@ -25,7 +25,7 @@ impl Map {
             let what = if let Some(p) = m["peak"].as_f64() { What::Peak(p) } else if m["source"] == true { What::Source(pad()) } else { What::Load(pad(), m["volts"].as_f64()?, m["amps"].as_f64()?) };
             Some(Mark { at: (m["at"][0].as_f64()? as f32, m["at"][1].as_f64()? as f32), what })
         }).collect();
-        let m = Map { net: v["net"].as_str()?.into(), voltage: v["kind"] == "voltage", steps: v["steps"].as_array()?.iter().filter_map(Value::as_f64).collect(), peak: v["peak"].as_f64()?, dark: colours("dark"), light: colours("light"), layers, marks };
+        let m = Map { net: v["net"].as_str()?.into(), voltage: v["kind"] == "voltage", steps: v["steps"].as_array()?.iter().filter_map(Value::as_f64).collect(), ticks: v["ticks"].as_array().into_iter().flatten().filter_map(|t| Some((t[0].as_f64()?, t[1].as_f64()? as f32))).collect(), peak: v["peak"].as_f64()?, dark: colours("dark"), light: colours("light"), layers, marks };
         (!m.steps.is_empty() && m.dark.len() == m.steps.len() && m.light.len() == m.steps.len()).then_some(m)
     }
     fn colours(&self, light: bool) -> &[u32] { if light { &self.light } else { &self.dark } }
@@ -37,9 +37,9 @@ impl Map {
             What::Peak(p) => self.value(*p),
         }
     }
-    /// The legend's lines, the highest step first: its colour and what it begins at.
-    pub fn legend(&self, light: bool) -> Vec<(u32, String)> {
-        self.steps.iter().enumerate().rev().map(|(i, s)| (self.colours(light)[i], match (i, self.steps.get(1)) { (0, Some(next)) => format!("< {}", self.value(*next)), (0, None) => self.value(self.peak), _ => format!("≥ {}", self.value(*s)) })).collect()
+    /// What stands beside the legend's ramp, and where (0 its foot, 1 its top): the foot of one that does not begin at zero holds all that is less, too.
+    pub fn legend(&self) -> Vec<(f32, String)> {
+        self.ticks.iter().map(|(v, at)| (*at, if *at == 0.0 && *v > 0.0 { format!("≤ {}", self.value(*v)) } else { self.value(*v) })).collect()
     }
 }
 
@@ -163,23 +163,31 @@ fn say(window: &mut Window, cx: &mut App, text: String, bold: bool, ink: Hsla, a
     if let Some(at) = at { let _ = line.paint(at, th, window, cx); }
     f32::from(line.width)
 }
-/// The legend at the board's corner: what the colours are of, the net, and where each begins. `up`: above another legend already there.
+/// The legend at the board's corner: what the colours are of, the net, and the ramp of colours with its numbers. `up`: above another legend already there.
 fn legend(window: &mut Window, cx: &mut App, map: &Map, b: Bounds<Pixels>, light: bool, up: bool) {
     let c = |n: &str| -> Hsla { crate::theme::color(light, n).into() };
-    let (row, pad) = (crate::scale::tpx(15.), px(8.));
-    let mut lines: Vec<(Option<u32>, String, Hsla)> = vec![(None, tf(if map.voltage { "gpui.mgmt.power.map.lost" } else { "gpui.mgmt.power.map.density" }, &[]), c("text")), (None, map.net.clone(), c("dim"))];
-    lines.extend(map.legend(light).into_iter().map(|(col, text)| (Some(col), text, c("text"))));
-    let wide = lines.iter().enumerate().map(|(i, (col, t, ink))| say(window, cx, t.clone(), i == 0, *ink, None, row) + if col.is_some() { 22. } else { 0. }).fold(0., f32::max);
-    let (w, h) = (px(wide) + pad * 2., row * lines.len() as f32 + px(4.) + pad);
+    let (row, pad, tall) = (crate::scale::tpx(15.), px(8.), crate::scale::tpx(136.));
+    let head = [(tf(if map.voltage { "gpui.mgmt.power.map.lost" } else { "gpui.mgmt.power.map.density" }, &[]), c("text")), (map.net.clone(), c("dim"))];
+    let ticks = map.legend();
+    let mut wide = 0f32;
+    for (i, (t, ink)) in head.iter().enumerate() { wide = wide.max(say(window, cx, t.clone(), i == 0, *ink, None, row)) }
+    for (_, t) in &ticks { wide = wide.max(say(window, cx, t.clone(), false, c("text"), None, row) + 23.) }
+    let (w, h) = (px(wide) + pad * 2., row * 3. + tall + pad * 1.5);
     let o = point(b.right() - px(8.) - w, b.bottom() - px(if up { 56. } else { 8. }) - h);
     window.paint_quad(quad(Bounds { origin: o, size: gpui::size(w, h) }, px(0.), c("panel"), px(1.), c("rule"), BorderStyle::Solid));
-    let mut y = o.y + pad / 2.;
-    for (i, (col, text, ink)) in lines.into_iter().enumerate() {
-        if i == 2 { y += px(4.) }
-        let mut x = o.x + pad;
-        if let Some(col) = col { window.paint_quad(fill(Bounds { origin: point(x, y), size: gpui::size(px(14.), row) }, rgb(col))); x += px(22.); }
-        say(window, cx, text, i == 0, ink, Some(point(x, y)), row);
-        y += row;
+    let (x, mut y) = (o.x + pad, o.y + pad / 2.);
+    for (i, (t, ink)) in head.into_iter().enumerate() { say(window, cx, t, i == 0, ink, Some(point(x, y)), row); y += row; }
+    // the ramp, foot down: each colour's band runs on under the one above it, so no line shows between two
+    let foot = y + row / 2. + px(2.) + tall;
+    let colours = map.colours(light);
+    for (i, col) in colours.iter().enumerate() {
+        let up = tall * (i as f32 / colours.len() as f32);
+        window.paint_quad(fill(Bounds { origin: point(x, foot - tall), size: gpui::size(px(14.), tall - up) }, rgb(*col)));
+    }
+    for (at, t) in ticks {
+        let y = foot - tall * at;
+        window.paint_quad(fill(Bounds { origin: point(x + px(14.), y), size: gpui::size(px(5.), px(1.)) }, c("dim")));
+        say(window, cx, t, false, c("text"), Some(point(x + px(23.), y - row / 2.)), row);
     }
 }
 
@@ -188,7 +196,7 @@ mod tests {
     use super::*;
     use core::prelude::v1::test;
     fn answer(kind: &str) -> Value {
-        json!({"net": "P", "kind": kind, "steps": [0.0, 0.01, 0.02], "colors": {"dark": ["#000001", "#000002", "#000003"], "light": ["#000004", "#000005", "#000006"]}, "peak": 0.025,
+        json!({"net": "P", "kind": kind, "steps": [0.0, 0.01, 0.02], "ticks": [[if kind == "voltage" { 0.0 } else { 0.01 }, 0.0], [0.02, 0.8]], "colors": {"dark": ["#000001", "#000002", "#000003"], "light": ["#000004", "#000005", "#000006"]}, "peak": 0.025,
             "layers": [{"layer": 12, "name": "F.Cu", "steps": [[0, [[0, 0, 1000, 0, 1000, 1000]]], [2, [[0, 0, 500, 0, 500, 500]]]]}, {"layer": 5, "name": "B.Cu", "steps": []}],
             "marks": [{"at": [0, 0], "pad": "J1.1", "source": true, "amps": null, "volts": 0.0}, {"at": [1000, 0], "pad": "U1.4", "source": false, "amps": 0.25, "volts": 0.025}]})
     }
@@ -197,9 +205,9 @@ mod tests {
         assert_eq!(m.layers.iter().map(|l| l.layer).collect::<Vec<_>>(), [5, 12]);
         assert_eq!(m.layers[1].steps[1], (2, vec![vec![0., 0., 500., 0., 500., 500.]]));
         assert_eq!(m.marks.iter().map(|k| m.mark(k)).collect::<Vec<_>>(), ["J1.1", "U1.4 25 mV"]);
-        assert_eq!(m.legend(false), [(3, "≥ 20 mV".to_string()), (2, "≥ 10 mV".into()), (1, "< 10 mV".into())]);
+        assert_eq!(m.legend(), [(0.0, "0 V".to_string()), (0.8, "20 mV".into())]);
         let c = Map::read(&answer("current")).unwrap();
-        assert_eq!((c.mark(&c.marks[1]), c.legend(true)[0].clone()), ("U1.4 250 mA".into(), (6, "≥ 0.02 A/mm²".into())));
+        assert_eq!((c.mark(&c.marks[1]), c.legend()[0].clone()), ("U1.4 250 mA".into(), (0.0, "≤ 0.01 A/mm²".into())));
         let mut short = answer("voltage"); short["colors"]["dark"] = json!(["#000001"]); assert!(Map::read(&short).is_none(), "a colour for each step");
     }
     #[test] fn netmap_is_of_the_live_board_alone() {

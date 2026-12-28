@@ -17,8 +17,10 @@ export interface NetMapMark {
 export interface NetMap {
   net: string;
   kind: "voltage" | "current";
-  /** Where each colour begins: volts, or A/mm². */
+  /** Where each colour begins: volts, or A/mm². So many that they read as one ramp. */
   steps: number[];
+  /** The legend's numbers, each with its place on the ramp: 0 at its foot, 1 at its top. */
+  ticks: Array<[number, number]>;
   colors: { dark: string[]; light: string[] };
   peak: number;
   /** Front to back; a layer's steps are painted in their order, each `[step, outlines as x y x y...]`. */
@@ -39,6 +41,11 @@ export function mapLayers(map: NetMap, hidden: (layer: number) => boolean, lift:
 
 export function mapValue(map: NetMap, v: number): string {
   return map.kind === "voltage" ? inUnit(v, "V") : `${threeDigits(v)} A/mm²`;
+}
+
+/** What stands beside the legend's ramp: the foot of one that does not begin at zero holds all that is less, too. */
+export function mapTicks(map: NetMap): Array<{ at: number; text: string }> {
+  return map.ticks.map(([v, at]) => ({ at, text: (at === 0 && v > 0 ? "≤ " : "") + mapValue(map, v) }));
 }
 
 /** What a mark says: the pad, and at a load the volts lost on the way to it or the amps it draws. */

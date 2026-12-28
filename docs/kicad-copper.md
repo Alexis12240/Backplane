@@ -57,12 +57,12 @@ seconds to half a minute.
 
 `mgmt.power.map {project, net, kind}` draws a net of the Power panel over the board (`copper_map.rs`), from the same solution as its numbers:
 
-- `voltage`: the volts lost on the way from the source to each place. Up to eight even steps.
-- `current`: amps per mm² of the copper's cross-section. Steps of 1, 2 and 5 a decade, the top one at the densest place's.
+- `voltage`: the volts lost on the way from the source to each place. The colours go evenly from 0 to the most lost.
+- `current`: amps per mm² of the copper's cross-section. The colours go by its logarithm, over about two decades below the densest place.
 
 A place is a track, a via, a pad or a triangle of a plane's mesh. The answer holds filled outlines in the plot's micrometres, by layer and step:
-a step's shape is all the copper at or above its threshold and is painted over the step below it. With them go the colours for a dark and a light
-ground, and the marks: the source, each load with its volts and amps, and the densest place. A peak at a point contact depends on the mesh there and is a guide.
+a step's shape is all the copper at or above its threshold and is painted over the step below it. There are 64 steps in the magma colours, too fine to tell apart. With them go the colours for a dark and a light
+ground, the legend's numbers with their places on it (`ticks`), and the marks: the source, each load with its volts and amps, and the densest place. A peak at a point contact depends on the mesh there and is a guide.
 
 The clients only paint it, over the dimmed board: `web/src/viewers/net-map.ts`, `native/gpui/src/screens/netmap.rs`. The camera and the layers
 shown stay as they are, when it comes on, when it goes and when a save draws it again.
