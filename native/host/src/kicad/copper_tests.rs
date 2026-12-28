@@ -92,6 +92,12 @@ const CASES: [(f64, f64, f64, f64, f64); 12] = [
     let b = board(50.0, OZ, &track(0.0, 0.0, 50.0, 0.0, 1.0, "F.Cu"));
     close(solved(&b, &Ask { copper_c: 70.0, ..q(&[("B.1", 1.0)]) }).drops[0], r(50.0, 1.0) * (1.0 + 0.00393 * 50.0));
 }
+#[test] fn an_answer_for_cool_copper_also_has_the_drop_when_it_is_hot() {
+    let b = board(50.0, OZ, &track(0.0, 0.0, 50.0, 0.0, 1.0, "F.Cu"));
+    let at = |c: f64| { let a = Ask { copper_c: c, ..q(&[("B.1", 1.0)]) }; answer(&a, &drop(&b, &a).unwrap()) };
+    let (cool, hot) = (at(20.0), at(60.0));
+    assert_eq!((&cool["hot"]["drop_mv"], &cool["hot"]["loss_w"]), (&hot["loads"][0]["drop_mv"], &hot["loss_w"])); assert!(hot["hot"].is_null());
+}
 #[test] fn an_arc_is_as_long_as_it_is_drawn() {
     let s = std::f64::consts::FRAC_1_SQRT_2 * 5.0;
     let b = board(10.0, OZ, "(arc (start 0 0) (mid 5 5) (end 10 0) (width 0.5) (layer \"F.Cu\") (net \"P\"))");

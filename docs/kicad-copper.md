@@ -12,7 +12,7 @@ The hub keeps the last question of each net for the Power panel (`docs/MANAGEMEN
 
 | `status` | When | What it holds |
 |---|---|---|
-| `computed` | Tracks and vias carry all the current | `loads` (`drop_mv` each), `loss_w`, `most_loaded`, `over_limit` and the first ten of them |
+| `computed` | Tracks and vias carry all the current | `loads` (`drop_mv` each), `loss_w`, `most_loaded`, `over_limit` and the first ten of them; under 60 °C `hot`, the worst drop and the loss with the copper at 60 °C (16 % more than at 20) |
 | `not_computed` | A zone fill (plane) or a graphic copper shape would carry some of it | `reason`; no number at all |
 | an error | The pads are not joined by copper, or the question is wrong | what is wrong |
 
