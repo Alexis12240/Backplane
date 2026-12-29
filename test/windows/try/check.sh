@@ -17,6 +17,7 @@ port=$(awk '{print $2; exit}' datos/hub.lock); [ -n "$port" ] || fail "no hub"
 curl -fsS "http://127.0.0.1:$port/hello" | head -c 300 || fail "the hub does not answer"; echo
 sleep 15; shot 0-abre
 cp "$here/walk.json" walk.json; mkdir -p cfg/backplane-gpui; echo '{"lang":"es"}' > cfg/local.json
+BACKPLANE_GPUI_LOCAL=$(cygpath -w "$PWD/cfg/local.json") XDG_CONFIG_HOME=$(cygpath -w "$PWD/cfg") BACKPLANE_GPUI_SIZE=1600x950 app/sexcrandr-venv/Scripts/python.exe -I "$(cygpath -w "$here/first.py")" "$port" || tail -20 first.log
 BACKPLANE_GPUI_LOCAL=$(cygpath -w "$PWD/cfg/local.json") XDG_CONFIG_HOME=$(cygpath -w "$PWD/cfg") BACKPLANE_GPUI_SIZE=1600x950 \
   app/backplane-gpui.exe --url "ws://127.0.0.1:$port" --token-file "$(cygpath -w datos/token)" --theme dark --script walk.json --exit-after 1500 > client.log 2>&1 & c=$!
 for m in $(grep -oE '"mark": *"[^"]+"' walk.json | cut -d'"' -f4); do
@@ -39,7 +40,8 @@ one() { # NAME SCENE SAMPLES
 }
 one quieta-1 "$scene" 1; one quieta-32 "$scene" 32
 root=$(cd "$here/../../.." && pwd)
-SEXCRANDR=$(cygpath -w "$PWD/app") BP_E2E_KICAD=$(cygpath -w "$(dirname "$(dirname "$kc")")") timeout 900 app/sexcrandr-venv/Scripts/python.exe "$(cygpath -w "$root/test/sexcrandr/camera_test.py")" 2>&1 | tail -25
+mkdir -p cam; CAMERA_OUT=$(cygpath -w "$PWD/cam") SEXCRANDR=$(cygpath -w "$PWD/app") BP_E2E_KICAD=$(cygpath -w "$(dirname "$(dirname "$kc")")") timeout 900 app/sexcrandr-venv/Scripts/python.exe "$(cygpath -w "$root/test/sexcrandr/camera_test.py")" 2>&1 | tail -25
+cp cam/* "$shots/" 2>/dev/null
 df -h /c /d; ls -la "$TMP" "$TEMP" | head -40
 # the same board where no model is found: every part drawn by the renderer itself
 mkdir -p sin; cp -r placa-de-ejemplo/* sin/; sed -i 's#3DMODEL_DIR}/#3DMODEL_DIR}/no-hay/#' sin/pic_programmer.kicad_pcb
