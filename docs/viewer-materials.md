@@ -44,7 +44,7 @@ a GPU that takes over 90 ms a picture four times in a row (first the corners and
 which draws with `raster.rs`. A part that fades in, and a drag, are never traced.
 
 It is a picture, not a calculation: nothing reads it. **SexyRendr** (`native/sexcrandr_wgpu`) is the main renderer of a board on the desktop: where it is
-installed it draws the 3D page, the heat film included, and what this page describes is what is seen in the browser and where SexyRendr is not
+installed it draws the 3D page, the heat film and its smoke included, and what this page describes is what is seen in the browser and where SexyRendr is not
 installed or cannot run (it needs KiCad and a graphics card, and is not in the published packages). The older page renderer of `viewer-pathtrace.md` went with the JavaScript client.
 
 ### Smoke in the heat film

@@ -25,6 +25,7 @@ struct HeatFilm {
     static HeatFilm read(const std::filesystem::path& path);
     // `way` runs evenly along the film (0..1). Most of the warming is early, so time is its square.
     double seconds(float way) const { return double(way) * way * at.back(); }
+    float played(double seconds) const;
 
     float ambient = 25.0f, high = 100.0f;
     float x0 = 0.0f, y0 = 0.0f, pitch = 1.0f, scale = 1.0f;
@@ -36,7 +37,8 @@ struct HeatFilm {
     std::vector<Limit> limits;    // the parts that pass their limit, in order
 };
 
-// Draws the film's colours over the finished picture. Nothing here changes how the
+// Draws the film's colours over the finished picture, and smoke over a part past its
+// limit. The smoke is an illustration, not a prediction. Nothing here changes how the
 // scene is lit: without a film, no pass runs and no pixel differs.
 class HeatLayer {
   public:
@@ -51,6 +53,7 @@ class HeatLayer {
     void show(HeatFilm film) { mFilm = std::move(film); mOn = true; mStale = true; mWay = 1.0f; }
     void hide() { mOn = false; mFilm = {}; }
     void setWay(float way) { mWay = std::min(1.0f, std::max(0.0f, way)); }
+    void setSmoke(bool on) { mSmoke = on; }
     void sceneChanged() { mStale = true; }
 
     // Add one sample to the running mean.
@@ -67,12 +70,12 @@ class HeatLayer {
     void placeParts(const WgpuContext& ctx, const sexcrandr::SceneManifest& scene);
 
     HeatFilm mFilm;
-    bool mOn = false, mStale = true;
+    bool mOn = false, mStale = true, mSmoke = true;
     float mWay = 1.0f;
     uint32_t mWidth = 0, mHeight = 0;
     std::vector<const HeatFilm::Part*> mRows;
     uint32_t mGridW = 1, mGridH = 1;
-    GpuTexture mMean[3]; // heat; what glows by itself; how light the surface itself is
+    GpuTexture mMean[3]; // heat; smoke with what already glows; how light the surface itself is
     WGPUBuffer mUbo = nullptr, mData = nullptr, mGrid = nullptr;
     size_t mDataBytes = 0;
     WGPUBindGroupLayout mSampleBGL = nullptr, mOverBGL = nullptr;

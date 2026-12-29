@@ -8,8 +8,10 @@
 namespace sexcrandr::wgpu_app {
 namespace {
 
+constexpr float kPlays = 14.0f;    // seconds the film lasts at its normal speed: the smoke's own clock
 constexpr float kGridMm = 0.25f;
 constexpr float kReachMm = 3.0f;   // a body may stand out this far from its footprint's box
+constexpr size_t kPlumes = 6;
 
 struct alignas(16) HeatUbo {
     float viewProj[16];
@@ -18,6 +20,8 @@ struct alignas(16) HeatUbo {
     float field[4];  // left and top of the cells, mm; their pitch, mm; the scale's length, K
     float board[4];  // bottom and top faces, mm; the board's diagonal, mm; how many shades
     uint32_t size[4]; // cells across and down; the part grid across and down
+    float smoke[kPlumes][4];  // where a plume begins, mm in the world, and how wide it is there
+    float burned[kPlumes][4]; // seconds it has burned, the film's clock
 };
 
 std::vector<uint8_t> base64(const std::string& text) {
@@ -86,6 +90,10 @@ HeatFilm HeatFilm::read(const std::filesystem::path& path) {
     for (const auto& e : doc.at("events"))
         if (e.value("kind", "") == "limit") f.limits.push_back({e.at("at"), e.at("ref")});
     return f;
+}
+
+float HeatFilm::played(double s) const {
+    return kPlays * float(std::sqrt(std::max(0.0, s) / std::max(1e-6, at.back())));
 }
 
 void HeatLayer::createPipelines(const WgpuContext& ctx, const std::filesystem::path& shaders) {
@@ -244,6 +252,34 @@ void HeatLayer::sample(const WgpuContext& ctx, WGPUCommandEncoder enc, const sex
     u.board[0] = scene.boardYBot_mm; u.board[1] = scene.boardYTop_mm;
     u.board[2] = frame.diagM * 1000.0f; u.board[3] = float(mFilm.shades.size() / 3);
     u.size[0] = mFilm.nx; u.size[1] = mFilm.ny; u.size[2] = mGridW; u.size[3] = mGridH;
+    if (mSmoke) {
+        const float clock = mFilm.played(now);
+        size_t n = 0;
+        std::vector<std::string> seen;
+        for (const auto& limit : mFilm.limits) {
+            if (n == kPlumes || limit.at > now) break;
+            const auto part = mFilm.parts.find(limit.ref);
+            const auto where = std::find_if(scene.components.begin(), scene.components.end(),
+                                            [&](const auto& c) { return c.ref == limit.ref; });
+            if (part == mFilm.parts.end() || where == scene.components.end() ||
+                std::find(seen.begin(), seen.end(), limit.ref) != seen.end()) continue;
+            seen.push_back(limit.ref);
+            const auto& box = where->bounds;
+            const float y = part->second.back ? scene.boardYBot_mm - part->second.high
+                                              : scene.boardYTop_mm + part->second.high;
+            const Vec3 from = frame.assembly.transformPoint(
+                {(box[0] + box[2]) * 0.0005f, y * 0.001f, (box[1] + box[3]) * 0.0005f});
+            const Vec3 up = frame.assembly.transformDir({0.0f, part->second.back ? -1.0f : 1.0f, 0.0f});
+            const float burned = clock - mFilm.played(limit.at);
+            // Only on the side that faces up: smoke does not go through a board.
+            if (up.y <= 0.0f || burned <= 0.0f) continue;
+            const float width = std::min(box[2] - box[0], box[3] - box[1]) * 0.4f;
+            u.smoke[n][0] = from.x * 1000.0f; u.smoke[n][1] = from.y * 1000.0f; u.smoke[n][2] = from.z * 1000.0f;
+            u.smoke[n][3] = std::clamp(width, 0.5f, 5.0f);
+            u.burned[n][0] = burned; u.burned[n][1] = clock;
+            ++n;
+        }
+    }
     wgpuQueueWriteBuffer(ctx.queue, mUbo, 0, &u, sizeof(u));
 
     WGPUBindGroupEntry e[6]{};
