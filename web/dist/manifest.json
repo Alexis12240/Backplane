@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "totalAssetGzipBytes": 985407,
+  "totalAssetGzipBytes": 985899,
   "styleTokensSha256": "298560e2f18ea0144fb2db50a7856924a4b3b6b25854ca5ae7240228c1c85836",
   "i18nKeys": [
     "action.reason.cancelled.by.system",
@@ -1019,10 +1019,27 @@
     "sexcrandr.failed",
     "sexcrandr.geometry",
     "sexcrandr.launch",
+    "sexcrandr.make.board",
+    "sexcrandr.make.light",
+    "sexcrandr.make.parts",
+    "sexcrandr.make.solder",
+    "sexcrandr.make.surfaces",
+    "sexcrandr.making",
     "sexcrandr.maps",
     "sexcrandr.mat",
+    "sexcrandr.menu.ask",
+    "sexcrandr.menu.back.auto",
+    "sexcrandr.menu.back.dark",
+    "sexcrandr.menu.back.light",
+    "sexcrandr.menu.board",
+    "sexcrandr.menu.closer",
+    "sexcrandr.menu.copy",
+    "sexcrandr.menu.schematic",
     "sexcrandr.open",
     "sexcrandr.opened",
+    "sexcrandr.part.footprint",
+    "sexcrandr.part.model",
+    "sexcrandr.part.simple",
     "sexcrandr.parts",
     "sexcrandr.phone.back",
     "sexcrandr.phone.bottom",
@@ -1311,12 +1328,12 @@
     "web.voice.limit",
     "web.voice.tail"
   ],
-  "i18nSubsetSha256": "35645b72d93484a07b1abb987d254623b2e40c5f56d05e4c7a7e582a5a57fb40",
+  "i18nSubsetSha256": "514b91674c6cd39e7e5a181f3ed5daaa81f6ff554e66a8286f9a7a941e61106c",
   "inputs": {
     "web/src/accounts-model.ts": "90e0cef39ec4d41aac6948623a1ebca0970348d1529e62d54fb10e9320d442b9",
     "web/src/accounts.ts": "921e3ecc58d94d53737736bf5ed99b7a4de6cc8d8c292675d0e055b3395cd83c",
     "web/src/addproject.ts": "13c2f405c6c3a2bc5e24bfde57f4b1e0c7b4f4d8510ad9adbd615d7c23d6ed35",
-    "web/src/app.ts": "34b1e2a91e973a2d22ec018ac5fb8d44f1398c482e6db48af3d6835ace43bae5",
+    "web/src/app.ts": "35efd925e17c64a4f000d395c173a4b0b89621494b10400a0e78af447cbe7a4d",
     "web/src/approval-cards.ts": "eff47091db61f49a5643d3a52e06dcd9c9e7748db20eba5553712bbd7dac1dff",
     "web/src/bot-tasks.css": "be928c64a8b63cb4950e8010bec86d2fd0e1c9d04e6bc4d5b48e4dc9e10e084f",
     "web/src/bot-tasks.ts": "ece713fd5f4cc0f0ccbe4c26c90565f9786dca2e62720ffc88ab078883d5dd16",
@@ -1502,9 +1519,9 @@
   },
   "outputs": {
     "assets/app.js": {
-      "bytes": 982653,
-      "gzipBytes": 293135,
-      "sha256": "f396ddaa98ab13f2c9aa8a84669280e536b0142f4a9c4240da614207c5deec69"
+      "bytes": 984244,
+      "gzipBytes": 293627,
+      "sha256": "3635dbcfeb5192d8597478a611bbe052164b63521d3013a4b70dd86fca205b11"
     },
     "assets/bp-wasm-core.wasm": {
       "bytes": 1389872,

@@ -89,9 +89,12 @@ fn matches_row(row: &Value, scope: &str, modified: bool, q: &str) -> bool {
     }
     let key = string(row, "key");
     let words = format!(
-        "{} {} {} {} {} {} {} {}",
+        "{} {} {} {} {} {} {} {} {} {}",
         string(row, "title"),
         string(row, "detail"),
+        // as the row is drawn: a person searches for the words on show
+        trs(&string(row, "title")),
+        trs(&string(row, "detail")),
         string(row, "keywords"),
         string(row, "id"),
         string(row, "category"),
@@ -847,4 +850,17 @@ fn reset_view(ui: &mut SettingsUi) {
     ui.binds.owner.clear();
     ui.binds.selected = None;
     to_top(ui);
+}
+
+#[cfg(test)]
+mod tests {
+    use core::prelude::v1::test;
+    #[test]
+    fn a_shortcut_is_found_by_the_words_on_show_and_by_the_english_ones() {
+        let row = serde_json::json!({"id":"settings","title":"Open Settings","detail":"","keywords":"preferences","key":"secondary-,","scope":"Global"});
+        crate::i18n::with_lang("es", || for q in ["ajustes", "Abrir", "settings", "preferences", "ctrl+,"] {
+            assert!(super::matches_row(&row, "", false, q), "{q}");
+        });
+        assert!(!super::matches_row(&row, "", false, "terminal"));
+    }
 }

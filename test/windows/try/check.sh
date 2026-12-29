@@ -26,6 +26,7 @@ for m in $(grep -oE '"mark": *"[^"]+"' walk.json | cut -d'"' -f4); do
   shot "$m"; case $m in 5*) echo "$m: $(tasklist //FI 'IMAGENAME eq backplane-sexcrandr.exe' //NH | grep -c sexcrandr) renderer running";; esac
   case $m in 5-3d) hand="1410 470";; 5a-clic) hand="1200 780 160 0";; *) hand=;; esac   # a part clicked, then the view turned from beside the board
   [ -z "$hand" ] || powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$here/mouse.ps1")" $hand
+  [ "$m" != 5d-otra-vez ] || powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$here/keys.ps1")" 188   # Ctrl and the comma, over the 3D
   case $m in 5a-arrastre) turn="15 in";; 5b-cerca) turn="25 out";; *) turn=;; esac   # the lamps, close and then far
   [ -z "$turn" ] || powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$here/wheel.ps1")" 1348 512 $turn
 done

@@ -127,6 +127,18 @@
 "wait": 15000
 },
 {
+"mark": "5d-ctrl-coma"
+},
+{
+"wait": 5000
+},
+{
+"click": "ui:Settings"
+},
+{
+"wait": 2000
+},
+{
 "open_settings": true
 },
 {
