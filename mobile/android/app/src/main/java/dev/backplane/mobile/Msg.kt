@@ -5632,7 +5632,7 @@ gpui.mgmt.models.busy	KiCad is changing the board…	KiCadが基板を変更中�
 gpui.mgmt.models.done	{n, plural, one {# part changed, board saved} other {# parts changed, board saved}}	{n, plural, other {#個の部品を変更し、基板を保存しました}}	{n, plural, one {# pieza cambiada, placa guardada} other {# piezas cambiadas, placa guardada}}
 gpui.mgmt.models.unsaved	Changed in KiCad, not saved yet: save the board there.	KiCadで変更しましたが、まだ保存されていません。KiCadで基板を保存してください。	Cambiado en KiCad, aún sin guardar: guarda la placa ahí.
 gpui.mgmt.models.sending	Sending {file}…	{file}を送信中…	Enviando {file}…
-gpui.mgmt.models.none	No 3D model: drawn as a box	3Dモデルなし: 箱として表示	Sin modelo 3D: se dibuja una caja
+gpui.mgmt.models.none	No 3D model	3Dモデルなし	Sin modelo 3D
 gpui.mgmt.models.missing	3D model not found: drawn as a box	3Dモデルが見つかりません: 箱として表示	No se encuentra su modelo: se dibuja una caja
 gpui.mgmt.models.simple	Too simple to look like the part	部品らしく見えない簡単すぎるモデル	Demasiado simple para parecerse a la pieza
 gpui.mgmt.models.generic	KiCad's model of the package	KiCadのパッケージ用モデル	Modelo de KiCad del encapsulado

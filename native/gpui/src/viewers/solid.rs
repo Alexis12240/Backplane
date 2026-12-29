@@ -1397,6 +1397,19 @@ impl SolidPage {
         self.core.bump_view();
         self.ask_render(false);
     }
+    /// The camera close to a part (mm, y up; `half` its reach), from the way it looks now, or from the part's side of the board when that hides it.
+    pub fn look_at(&mut self, at: [f32; 2], half: f32, back: bool) {
+        let Some(m) = self.core.mesh.clone() else { return };
+        let mut c = self.core.cam.unwrap_or_else(|| Camera::fit_to(m.center, m.radius, self.core.fit_aspect.max(0.05)));
+        if if back { c.fwd[2] < 0.25 } else { c.fwd[2] > -0.25 } {
+            c = Camera::fit_to(m.center, m.radius, self.core.fit_aspect.max(0.05));
+            if back { c = c.named("bottom") }
+        }
+        c.pivot = [at[0], at[1], m.center[2]]; c.shift = [0.0, 0.0]; c.dist = (half.max(1.0) * 9.0).min(m.radius * 4.0); c.place();
+        self.core.cam = Some(c); self.core.touched = true;
+        self.core.bump_view();
+        self.ask_render(false);
+    }
     /// A move of the camera by a key or the wheel: a draft now, the full picture once nothing has moved it for 150 ms.
     fn moved(&mut self, cx: &mut Context<Self>) {
         self.core.touched = true; self.core.bump_view(); self.ask_render(true); self.wheel += 1; let n = self.wheel;

@@ -382,6 +382,8 @@ export interface PowerRow {
 }
 
 /** How well a part's 3D model shows it (native/host/src/kicad/partmodels.rs), worst first. */
+/** Where a part is on the 3D board: its middle and half its reach, mm, y up. */
+export interface PartPlace { at: [number, number]; half: number; back: boolean }
 export type ModelGrade = "none" | "missing" | "simple" | "generic" | "own";
 /** The parts of one footprint and part number that have the same 3D model. */
 export interface ModelRow {

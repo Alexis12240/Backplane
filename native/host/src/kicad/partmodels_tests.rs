@@ -87,6 +87,10 @@ fn step(faces: usize) -> String { format!("ISO-10303-21;\nHEADER;\n{}END-ISO-103
         }
     }
 }
+#[test] fn a_part_is_found_on_the_board() {
+    let (at, half) = place(&footprint(0.0, "F", ""), &[]);
+    assert!((at[0] - 51.0).abs() < 0.1 && (at[1] + 42.0).abs() < 0.1 && (half - 5.4).abs() < 0.1, "{at:?} {half}");
+}
 #[test] fn another_package_is_said_and_pins_stay_through_the_board() {
     let spot = target(&footprint(0.0, "F", ""), &[]).unwrap();
     assert!(!fit(&block([0.0; 3], 6.0, 16.0, 2.0), "x", spot, false).unwrap().1.ok);

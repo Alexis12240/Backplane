@@ -74,6 +74,7 @@ import {
   type PlanRegion,
   modelFile,
   modelSearchUrl,
+  type PartPlace,
 } from "./mgmt-model";
 import { PlanFloorplannerCanvas, type PlanDrawTool, type PlanGridMode, type PlanViewMode } from "./plan-canvas";
 import type { HubClient } from "./ws";
@@ -92,6 +93,8 @@ export interface MgmtCallbacks {
   /** The net's map to paint over the board, or none. */
   onNetMap?: (map: NetMap | null) => void;
   onHeatFilm?: (film: HeatFilm | null) => void;
+  /** The 3D view goes to a part. */
+  onLook?: (at: PartPlace) => void;
   /** Sends a file of the person's to the hub's machine; its path there. */
   uploadFile?: (file: File) => Promise<string>;
 }
@@ -176,6 +179,8 @@ export class MgmtStrip {
   private powerNet = "";
   private heatPart = "";
   private modelRow = "";
+  /** A changed part goes down the list, out of the poor ones: the list goes with it once. */
+  private modelFollow = false;
   /** What the models panel is doing or says of its last change, and in what tone. */
   private modelNote: { text: string; tone: string; busy?: boolean } | null = null;
   private powerStatus = "";
@@ -2663,6 +2668,8 @@ export class MgmtStrip {
         if (gen !== this.watchGen) return;
         say(r.saved ? { text: t("gpui.mgmt.models.done", "{n} parts changed, board saved", { n: r.changed ?? 0 }), tone: "dim" }
           : { text: t("gpui.mgmt.models.unsaved", "Changed in KiCad, not saved yet: save the board there."), tone: "warn" });
+        this.modelFollow = true;
+        this.render();
       }).catch((e) => {
         if (gen === this.watchGen) say({ text: e instanceof Error ? e.message : String(e), tone: "bad" });
       });
@@ -2686,7 +2693,7 @@ export class MgmtStrip {
     listEl.className = "bp-mgmt-rows";
     listEl.setAttribute("data-testid", "mgmt-models-rows");
     const words: Record<ModelGrade, string> = {
-      none: t("gpui.mgmt.models.none", "No 3D model: drawn as a box"),
+      none: t("gpui.mgmt.models.none", "No 3D model"),
       missing: t("gpui.mgmt.models.missing", "3D model not found: drawn as a box"),
       simple: t("gpui.mgmt.models.simple", "Too simple to look like the part"),
       generic: t("gpui.mgmt.models.generic", "KiCad's model of the package"),
@@ -2716,8 +2723,10 @@ export class MgmtStrip {
         if (!busy) this.modelNote = null;
         if (!active) {
           const gen = this.watchGen;
-          void this.cb.hub.rpc<{ probe?: string }>("mgmt.models.show", { project: this.project, refs: r.refs }).then((x) => {
-            if (gen === this.watchGen && x.probe) this.cb.onProbe?.(x.probe);
+          void this.cb.hub.rpc<{ probe?: string; look?: PartPlace }>("mgmt.models.show", { project: this.project, refs: r.refs }).then((x) => {
+            if (gen !== this.watchGen) return;
+            if (x.probe) this.cb.onProbe?.(x.probe);
+            if (x.look) this.cb.onLook?.(x.look);
           }).catch(() => { /* lighting them is a help, not the point */ });
         }
         this.render();
@@ -2725,6 +2734,15 @@ export class MgmtStrip {
       if (active) row.appendChild(this.modelDetail(r, d.folder ?? "", span, button, change, say));
       listEl.appendChild(row);
     }
+    // the panel is built anew each time: the list stays where it was scrolled to, or goes with a changed part
+    const was = this.panelEl.querySelector("[data-testid=mgmt-models-rows]")?.scrollTop ?? 0;
+    const open = listEl.querySelector(".bp-mgmt-row.active");
+    const follow = this.modelFollow && !!open;
+    if (follow) this.modelFollow = false;
+    queueMicrotask(() => {
+      listEl.scrollTop = was;
+      if (follow) open?.scrollIntoView({ block: "nearest" });
+    });
     if (d.more) listEl.appendChild(this.makeEmpty(t("gpui.mgmt.models.more", "{n} more kinds of part", { n: d.more })));
     wrap.appendChild(listEl);
     return wrap;

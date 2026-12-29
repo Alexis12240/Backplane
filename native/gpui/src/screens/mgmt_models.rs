@@ -34,6 +34,12 @@ fn change(app: &mut Backplane, method: &str, mut p: Value, cx: &mut Context<Back
     if app.screens.mgmt.models.busy { app.screens.mgmt.models.note = Some((tf("gpui.mgmt.models.busy", &[]), "dim")) }
     app.ui_epoch += 1; cx.notify();
 }
+/// The 3D views go to the pressed row's first part.
+pub fn look(app: &mut Backplane, at: &Value, cx: &mut Context<Backplane>) {
+    let (Some(x), Some(y)) = (at["at"][0].as_f64(), at["at"][1].as_f64()) else { return };
+    let (half, back) = (at["half"].as_f64().unwrap_or(1.0) as f32, at["back"] == true);
+    for p in app.screens.solids.values() { p.update(cx, |p, cx| { p.look_at([x as f32, y as f32], half, back); cx.notify(); }) }
+}
 /// The hub's answer to a change.
 pub fn got(app: &mut Backplane, v: &Value) {
     let ui = &mut app.screens.mgmt.models;
@@ -100,7 +106,7 @@ pub fn act(app: &mut Backplane, a: &str, cx: &mut Context<Backplane>) {
         "back" => change(app, "mgmt.models.back", json!({"refs": refs}), cx),
         "file" => choose(id.into(), cx),
         "ask" => super::mgmt_power::ask(app, s(&row, "ask").to_string(), cx),
-        "search" => if let Some(u) = super::mgmt_bom::web_search_url(&format!("{} {} STEP 3D model", s(&row, "mfr"), s(&row, "mpn")), "") { cx.open_url(&u) },
+        "search" => /* i18n-ok: a web search, model names are English everywhere */ if let Some(u) = super::mgmt_bom::web_search_url(&format!("{} {} STEP 3D model", s(&row, "mfr"), s(&row, "mpn")), "") { cx.open_url(&u) },
         _ => {}
     }
 }

@@ -152,7 +152,8 @@ are in `docs/kicad-models.md`).
 model, offer: {path, from, faces, seated}, back, fit: {model, part, ok}, ask}]}`
 
 - A row is the parts of one footprint, part number and model; the worst grade first. The badge counts the parts graded `none`, `missing` or `simple`.
-- `mgmt.models.show {project, refs}` selects the parts in the open KiCad and lights them in the viewers.
+- `mgmt.models.show {project, refs}` selects the parts in the open KiCad and lights them in the viewers; its `look: {at, half, back}` is the first part's
+  place on the 3D board (mm, y up), which the 3D view then goes to.
 - `mgmt.models.set {project, refs, path, thread?}` puts a model on them; `mgmt.models.fill {project, thread?}` puts KiCad's own on the `fills` parts
   whose place for it is known; `mgmt.models.turn {project, refs, thread?}` turns theirs a quarter; `mgmt.models.back {project, refs, thread?}` puts the earlier ones
   back. Each is one commit of the thread's, written by KiCad, and answers `{changed, saved, fit}`. Without `thread` it is the one open.

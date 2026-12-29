@@ -3,7 +3,8 @@
 //! Published as info `mgmt.models.<digest>`: {badge, board, folder, counts: {none, missing, simple, generic, own}, fills, more, rows: [{id, refs, footprint,
 //! values, mpn, mfr, grade, faces, model, offer?: {path, from, faces}, back, fit?, ask}]}. A row is the parts of one footprint and part number
 //! that have the same model, the worst grade first.
-//! RPCs, `refs` naming a row's parts: `mgmt.models.show {project, refs}` lights them; `mgmt.models.set {project, refs, path?, thread?}` puts a
+//! RPCs, `refs` naming a row's parts: `mgmt.models.show {project, refs}` lights them, and says where the first is
+//! (`look: {at: [x, y], half, back}`, mm, y up) for the 3D view's camera; `mgmt.models.set {project, refs, path?, thread?}` puts a
 //! model on them (the row's offer without `path`, else a STEP or VRML file on this machine, copied into the project's `3dmodels` folder);
 //! `mgmt.models.fill {project}` puts KiCad's own on every part whose footprint or missing file has its name, as one change;
 //! `mgmt.models.turn` turns it a quarter; `mgmt.models.back` puts back what they had. The board is written by KiCad (`kicad_edit`), as the
@@ -302,6 +303,7 @@ async fn change(hub: &Arc<Hub>, client: u64, pro: &str, how: &'static str, p: &V
         Ok::<_, String>((s.pcb, want, fit, was))
     }).await.map_err(|e| e.to_string())??;
     let ag = bomedit::agents().ok_or("the hub's agents are not running")?;
+    let held = ag.has_doc(&thread, &pcb).await;
     let (ok, got) = ag.tool_kicad_ipc(&thread, &json!({"path": pcb, "type": "GetItems", "message": {"header": {"document": "$doc"}, "types": ["KOT_PCB_FOOTPRINT"]}})).await;
     if !ok { return Err(got["error"].as_str().unwrap_or("KiCad did not give the board's parts").into()) }
     let items = changed(got["message"]["items"].as_array().map(Vec::as_slice).unwrap_or_default(), &want)?;
@@ -310,6 +312,7 @@ async fn change(hub: &Arc<Hub>, client: u64, pro: &str, how: &'static str, p: &V
     let message = format!("{message} {}", refs.iter().take(12).cloned().collect::<Vec<_>>().join(", "));
     let op = json!({"ipc": {"type": "UpdateItems", "message": {"header": {"document": "$doc"}, "items": items}}});
     let (ok, r) = ag.tool_kicad_edit(&thread, &json!({"path": pcb, "ops": [op], "message": message, "show": false, "person_seen": true, "check": false})).await;
+    if !held { ag.free_doc(&thread, &pcb).await }
     if !ok { return Err(r["error"].as_str().unwrap_or("KiCad did not take the model").into()) }
     let saved = r["saved"].as_str().is_some();
     if saved {
@@ -341,7 +344,18 @@ async fn request(hub: &Arc<Hub>, who: &Caller, method: &str, p: &Value) -> Resul
     let dir = Path::new(&pro).parent().and_then(|p| p.to_str()).unwrap_or("").to_string();
     if !super::known_root(hub, &dir, "").await { return Err("not in a project this hub knows".into()) }
     let how = match method {
-        "mgmt.models.show" => return xprobe::select(hub, &json!({"project": pro, "references": refs_of(p)?, "zoom": true, "quick": true})).await,
+        "mgmt.models.show" => {
+            let refs = refs_of(p)?;
+            let (q, r) = (pro.clone(), refs[0].clone());
+            let look = tokio::task::spawn_blocking(move || {
+                let s = read(&q, "").ok()?;
+                let (at, half) = pm::place(s.part(&r)?, pm::pads(&s.board).0.get(&r).map_or(&[], Vec::as_slice));
+                Some(json!({"at": at, "half": half, "back": s.part(&r)?.side == pcb3d::Side::Bottom}))
+            }).await.ok().flatten();
+            let mut v = xprobe::select(hub, &json!({"project": pro, "references": refs, "zoom": true, "quick": true})).await?;
+            v["look"] = json!(look);
+            return Ok(v)
+        }
         "mgmt.models.set" => "set", "mgmt.models.fill" => "fill", "mgmt.models.turn" => "turn", _ => "back",
     };
     // a task of its own: a page that goes away does not leave KiCad half told, and the caller's stack is deep enough already

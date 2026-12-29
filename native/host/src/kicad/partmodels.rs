@@ -193,6 +193,15 @@ pub fn target(fp: &Footprint, pads: &[Ring]) -> Option<([f64; 4], [f64; 4])> {
     let all = span(pads).map_or(body, |p| [body[0].min(p[0]), body[1].min(p[1]), body[2].max(p[2]), body[3].max(p[3])]);
     Some((body, all))
 }
+/// Where a part is on the 3D board, for a camera: its middle (mm, y up) and half its reach.
+pub fn place(fp: &Footprint, pads: &[Ring]) -> ([f64; 2], f64) {
+    let mut rings: Vec<Ring> = pads.to_vec();
+    for s in if fp.fab.is_empty() { &fp.courtyard } else { &fp.fab } { geom::shape_rings(s, 0.0, &mut rings) }
+    let mut o = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+    for p in rings.iter().flatten() { o = [o[0].min(p[0]), o[1].min(p[1]), o[2].max(p[0]), o[3].max(p[1])]; }
+    if o[2] < o[0] { return ([fp.at.x, -fp.at.y], 1.0) }
+    ([(o[0] + o[2]) / 2.0, -(o[1] + o[3]) / 2.0], ((o[2] - o[0]).hypot(o[3] - o[1]) / 2.0).max(0.5))
+}
 /// The size of `ts` placed by `m`: its least and greatest corner.
 fn bounds(ts: &[Tri3], m: &ModelRef) -> ([f64; 3], [f64; 3]) {
     let at = stream::model_place(m);
