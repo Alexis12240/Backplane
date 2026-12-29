@@ -39,12 +39,15 @@ class Camera(unittest.TestCase):
         cls.tmp.cleanup()
 
     def setUp(self):
-        self.live = subprocess.Popen(
-            [Path(BUNDLE) / "backplane-sexcrandr", "--serve", "--scene", self.scene, "--width", "480", "--height", "320"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            env={**os.environ, "SEXCRANDR_SOFTWARE": "1"})
+        self.begin("--scene", self.scene)
         self.say("1", "set dof 0")
         self.start = self.rest()
+
+    def begin(self, *how):
+        self.live = subprocess.Popen(
+            [Path(BUNDLE) / "backplane-sexcrandr", "--serve", *how, "--width", "480", "--height", "320"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env={**os.environ, "SEXCRANDR_SOFTWARE": "1"})
 
     def tearDown(self):
         self.live.stdin.close()
@@ -92,6 +95,19 @@ class Camera(unittest.TestCase):
         self.say("zoom 2 0 0")
         self.assertLess(np.abs(self.rest() - nearest).mean(), 2)
         self.assertGreater(near.std(), 1)
+
+    def test_one_that_waited_for_its_scene_shows_the_same(self):
+        self.tearDown()
+        self.begin("--wait")
+        while (line := self.live.stdout.readline().strip()) != b"waiting":
+            self.assertTrue(line, "the renderer stopped")
+        self.say("1", "set dof 0", f"load {self.scene}")
+        self.assertLess(np.abs(self.rest() - self.start).mean(), 2)
+        # A save of the same board keeps the view it is seen from.
+        self.say("zoom 1.3 0 0")
+        near = self.rest()
+        self.say(f"load {self.scene}")
+        self.assertLess(np.abs(self.rest() - near).mean(), 2)
 
 
 if __name__ == "__main__":

@@ -172,7 +172,9 @@ bool WgpuContext::init(SDL_Window* window, int width, int height, bool headless)
     WGPUAdapterInfo info{};
     if (wgpuAdapterGetInfo(adapter, &info) == WGPUStatus_Success) {
         if (info.device.data) adapterName.assign(info.device.data, info.device.length);
-        std::cout << "[sexcrandr_wgpu] Adapter: " << adapterName << "\n";
+        std::cout << "[sexcrandr_wgpu] Adapter: " << adapterName
+                  << (info.backendType == WGPUBackendType_D3D12 ? " (Direct3D 12)"
+                      : info.backendType == WGPUBackendType_Vulkan ? " (Vulkan)" : "") << std::endl;
         wgpuAdapterInfoFreeMembers(info);
     }
 

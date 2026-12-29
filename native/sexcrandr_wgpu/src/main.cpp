@@ -72,6 +72,20 @@ bool readControls(bool& visible, std::string& line, Dispatch dispatch) {
     }
 }
 
+// A renderer started with --wait has its shaders ready before there is a scene: the
+// first `load` names it. What was said around it is kept for the session.
+std::optional<std::string> waitScene(bool& visible, std::string& control, std::vector<std::string>& early) {
+    std::optional<std::string> scene;
+    while (readControls(visible, control, [&](const std::string& line) {
+        if (!scene && line.rfind("load ", 0) == 0) scene = line.substr(5);
+        else early.push_back(line);
+    })) {
+        if (scene) return scene;
+        SDL_Delay(4);
+    }
+    return scene;
+}
+
 std::vector<uint8_t> readBytes(const std::filesystem::path& p) {
     std::ifstream f(p, std::ios::binary | std::ios::ate);
     if (!f) return {};
@@ -297,7 +311,8 @@ void writeFrame(std::vector<uint8_t> rgba, uint32_t w, uint32_t h, uint32_t samp
 }
 
 int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, const Json& schema, Json s,
-          const std::filesystem::path& assetsDir, const CliOptions& cli, bool raw) {
+          const std::filesystem::path& assetsDir, const CliOptions& cli, bool raw, bool visible,
+          std::string control, const std::vector<std::string>& early) {
 #ifdef _WIN32
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
@@ -312,7 +327,7 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
     applyShotPreset(cam, s, schema, cli.shot, manifest, aspect());
     renderer.resize(ctx, w, h);
 
-    bool visible = true, moved = true, rested = false, tracing = false, done = false;
+    bool moved = true, rested = false, tracing = false, done = false;
     uint32_t moving = 1; // samples a frame of a view in motion
     auto lastInput = Clock::now();
     std::string lastOp;
@@ -364,7 +379,13 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
         } else if (op == "load") {
             auto next = loadManifest(line.substr(5));
             if (!renderer.loadScene(ctx, next, assetsDir)) throw std::runtime_error("Invalid replacement scene");
+            // The camera is kept for a save of the same board, and starts again on another.
+            const bool reload = !next.boardFile.empty() && next.boardFile == manifest.boardFile;
             manifest = std::move(next);
+            if (!reload) {
+                cam.rollDeg = 0;
+                applyShotPreset(cam, s, schema, "hero", manifest, aspect());
+            }
             std::cout << "loaded" << std::endl;
         } else if (op == "png") {
             // Full quality still from the live camera.
@@ -383,7 +404,7 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
         lastInput = Clock::now();
     };
 
-    std::string control;
+    for (const auto& line : early) act(line);
     while (readControls(visible, control, act)) {
         cam.focalLengthMm = s.value("focal", 85.0f);
         cam.fstop = s.value("aperture", 18.0f);
@@ -440,7 +461,7 @@ int main(int argc, char** argv) {
         bool flagPathtrace = false;
         bool flagRtIndirect = false;
         bool flagOidn = false;
-        bool flagServe = false, flagRaw = false;
+        bool flagServe = false, flagRaw = false, flagWait = false;
         std::string heatFile, heatWay = "1";
         bool heatSmoke = true;
         std::string customAssetsDir;
@@ -454,6 +475,7 @@ int main(int argc, char** argv) {
             if (a == "--oidn") { flagOidn = true; continue; }
             if (a == "--serve") { flagServe = true; continue; }
             if (a == "--raw") { flagRaw = true; continue; }
+            if (a == "--wait") { flagWait = true; continue; }
             if (a == "--heat" && i + 1 < argc) { heatFile = argv[++i]; continue; }
             if (a == "--heat-way" && i + 1 < argc) { heatWay = argv[++i]; continue; }
             if (a == "--no-smoke") { heatSmoke = false; continue; }
@@ -463,10 +485,10 @@ int main(int argc, char** argv) {
         }
 
         CliOptions cli = parseCli(static_cast<int>(filteredArgv.size()), filteredArgv.data());
-        if (cli.sceneJsonPath.empty()) {
+        if (cli.sceneJsonPath.empty() && !flagWait) {
             std::cerr << "Usage: sexcrandr_wgpu --scene <scene.json> [--headless --out out.png] "
                          "[--shot hero|closeup|macro|top|bottom|...] [--width W] [--height H] "
-                         "[--samples N] [--pathtrace] [--rt] [--oidn] [--serve [--raw]] "
+                         "[--samples N] [--pathtrace] [--rt] [--oidn] [--serve [--raw]] [--wait] "
                          "[--heat film.json [--heat-way 0..1] [--no-smoke]]\n";
             return 1;
         }
@@ -491,7 +513,11 @@ int main(int argc, char** argv) {
                    ? (assetsDir / "shaders")
                    : std::filesystem::path(SEXCRANDR_SHADERS_DIR));
 
-        SceneManifest manifest = loadManifest(cli.sceneJsonPath);
+        SceneManifest manifest;
+        if (!flagWait) manifest = loadManifest(cli.sceneJsonPath);
+        bool shownEarly = flagServe;
+        std::string control;
+        std::vector<std::string> early;
         Json schema = readJson(assetsDir / "ui_schema.json");
         Json s = schema["defaults"];
         if (cli.studio == "light") s["bg"] = 1;
@@ -534,26 +560,45 @@ int main(int argc, char** argv) {
         // =================== HEADLESS MODE ===================
         if (cli.headless || flagServe) {
             auto t0 = std::chrono::steady_clock::now();
+            auto phase = [&](const char* name) {
+                if (flagServe && std::getenv("BACKPLANE_STUDIO_TIMING"))
+                    std::cout << "startup " << name << " " <<
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()
+                        << " ms" << std::endl;
+            };
             WgpuContext ctx;
+            DeferredRenderer renderer;
+            if (!flagWait) renderer.prefetchScene(manifest);
             if (!ctx.init(nullptr, cli.width, cli.height, true)) {
                 std::cerr << "[sexcrandr_wgpu] Failed to initialize headless WebGPU device\n";
                 return 2;
             }
-            DeferredRenderer renderer;
+            phase("device");
             if (!renderer.init(ctx, assetsDir, shadersDir, WGPUTextureFormat_RGBA8Unorm)) {
                 std::cerr << "[sexcrandr_wgpu] Failed to initialize deferred pipelines\n";
                 return 3;
             }
+            phase("raster");
+            if (flagWait) {
+                renderer.prefetchTrace(ctx);
+                std::cout << "waiting" << std::endl;
+                const auto scene = waitScene(shownEarly, control, early);
+                if (!scene) return 0;
+                manifest = loadManifest(*scene);
+            }
             if (!renderer.loadScene(ctx, manifest, assetsDir)) {
                 return 4;
             }
+            phase("scene");
+            if (flagWait) std::cout << "loaded" << std::endl;
 
             if (!heatFile.empty()) {
                 renderer.heat().show(HeatFilm::read(heatFile));
                 heatCommand(renderer, "way " + heatWay);
                 renderer.heat().setSmoke(heatSmoke);
             }
-            if (flagServe) return serve(ctx, renderer, std::move(manifest), schema, std::move(s), assetsDir, cli, flagRaw);
+            if (flagServe) return serve(ctx, renderer, std::move(manifest), schema, std::move(s), assetsDir, cli, flagRaw,
+                                        shownEarly, std::move(control), early);
 
             std::vector<std::string> shots = cli.shots;
             if (shots.empty()) shots.push_back(cli.shot);
@@ -638,7 +683,7 @@ int main(int argc, char** argv) {
 
         WgpuContext ctx;
         DeferredRenderer renderer;
-        renderer.prefetchScene(manifest);
+        if (!flagWait) renderer.prefetchScene(manifest);
         if (!ctx.init(window, fbW, fbH, false)) {
             std::cerr << "[sexcrandr_wgpu] WebGPU init failed\n";
             SDL_DestroyWindow(window);
@@ -648,6 +693,16 @@ int main(int argc, char** argv) {
         phase("device");
         const bool initialized = renderer.init(ctx, assetsDir, shadersDir, ctx.surfaceFormat);
         phase("raster");
+        if (initialized && flagWait) {
+            renderer.prefetchTrace(ctx);
+            std::cout << "waiting" << std::endl;
+            const auto scene = waitScene(shownEarly, control, early);
+            if (!scene) return 0;
+            cli.sceneJsonPath = *scene;
+            manifest = loadManifest(*scene);
+            SDL_GetWindowSizeInPixels(window, &fbW, &fbH);
+            ctx.resizeSurface(fbW, fbH);
+        }
         if (!initialized || !renderer.loadScene(ctx, manifest, assetsDir)) {
             SDL_DestroyWindow(window);
             SDL_Quit();
@@ -800,6 +855,7 @@ int main(int argc, char** argv) {
                 cli.sceneJsonPath = path;
                 firstFrame = true;
                 tracing = false;
+                if (embedded) std::cout << "loaded" << std::endl;
                 // loadScene resets GPU accumulation. Keep the live camera,
                 // projection, focus and inspector edits for a save of this PCB.
                 if (reload) return;
@@ -904,7 +960,7 @@ int main(int argc, char** argv) {
             }
         };
 
-        std::string control, lastState, lastStatus;
+        std::string lastState, lastStatus;
         bool visible = !embedded;
         bool converged = false, resting = false;
         const bool timing = std::getenv("BACKPLANE_STUDIO_TIMING") != nullptr;
@@ -912,6 +968,8 @@ int main(int argc, char** argv) {
         // Menus, tooltips and queued clicks take the panel a few frames after an input.
         constexpr auto kSettle = std::chrono::milliseconds(300);
         std::chrono::steady_clock::time_point awake{};
+        for (const auto& line : early) handleAction(line);
+        if (embedded && flagWait) std::cout << "loaded" << std::endl;
         while (running) {
             // Detached windows keep their own event loop and survive hub EOF.
             if (!embedded) {
