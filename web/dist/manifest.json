@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "totalAssetGzipBytes": 985653,
+  "totalAssetGzipBytes": 985899,
   "styleTokensSha256": "298560e2f18ea0144fb2db50a7856924a4b3b6b25854ca5ae7240228c1c85836",
   "i18nKeys": [
     "action.reason.cancelled.by.system",
@@ -1027,6 +1027,14 @@
     "sexcrandr.making",
     "sexcrandr.maps",
     "sexcrandr.mat",
+    "sexcrandr.menu.ask",
+    "sexcrandr.menu.back.auto",
+    "sexcrandr.menu.back.dark",
+    "sexcrandr.menu.back.light",
+    "sexcrandr.menu.board",
+    "sexcrandr.menu.closer",
+    "sexcrandr.menu.copy",
+    "sexcrandr.menu.schematic",
     "sexcrandr.open",
     "sexcrandr.opened",
     "sexcrandr.part.footprint",
@@ -1320,7 +1328,7 @@
     "web.voice.limit",
     "web.voice.tail"
   ],
-  "i18nSubsetSha256": "6edaeb78f73cbb41469b00854aeefef472c7a126f84fdd7ea1a3effe36a1a39a",
+  "i18nSubsetSha256": "514b91674c6cd39e7e5a181f3ed5daaa81f6ff554e66a8286f9a7a941e61106c",
   "inputs": {
     "web/src/accounts-model.ts": "90e0cef39ec4d41aac6948623a1ebca0970348d1529e62d54fb10e9320d442b9",
     "web/src/accounts.ts": "921e3ecc58d94d53737736bf5ed99b7a4de6cc8d8c292675d0e055b3395cd83c",
@@ -1511,9 +1519,9 @@
   },
   "outputs": {
     "assets/app.js": {
-      "bytes": 983429,
-      "gzipBytes": 293381,
-      "sha256": "e58d7d9fdb67321221f187c5a1bf6380a8e9e6cdee198ea8edfbce8e597a3aac"
+      "bytes": 984244,
+      "gzipBytes": 293627,
+      "sha256": "3635dbcfeb5192d8597478a611bbe052164b63521d3013a4b70dd86fca205b11"
     },
     "assets/bp-wasm-core.wasm": {
       "bytes": 1389872,
