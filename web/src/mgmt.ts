@@ -2992,7 +2992,7 @@ export class MgmtStrip {
     const ask = d.ask;
     if (ask) head.appendChild(button("mgmt-case-ask", t("gpui.mgmt.power.ask", "Ask the agent"), () => this.cb.onSendText(ask)));
     listEl.appendChild(head);
-    if (!d.rows?.length) listEl.appendChild(this.makeEmpty(t("gpui.mgmt.cases.none", "No case yet: how the circuit works, and what each fault does to it.")));
+    if (!d.rows?.length) listEl.appendChild(this.makeEmpty(d.working ? t("gpui.mgmt.thermal.film.working", "Working it out…") : t("gpui.mgmt.cases.none", "No case yet: how the circuit works, and what each fault does to it.")));
     for (const r of d.rows ?? []) {
       const active = this.powerCase === r.case;
       const row = document.createElement("div");
@@ -3627,3 +3627,6 @@ export class MgmtStrip {
     return el;
   }
 }
+
+/** The chunk's way in (mgmt-lazy.ts). */
+export const makeStrip = (panelSlot: HTMLElement, stripSlot: HTMLElement, cb: MgmtCallbacks): MgmtStrip => new MgmtStrip(panelSlot, stripSlot, cb);

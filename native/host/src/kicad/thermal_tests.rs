@@ -187,7 +187,9 @@ fn with(parts: Vec<Part>) -> Body { Body { parts, ..solid(20.0, 20.0) } }
 #[test] fn thermal_a_part_is_known_by_its_footprint_and_else_by_its_letters() {
     for (n, r, k) in [("Capacitor_THT:CP_Radial_D10.0mm_P5.00mm", "C1", Kind::Electrolytic), ("Capacitor_Tantalum_SMD:CP_EIA-3216-18_Kemet-A", "C2", Kind::Tantalum), ("Capacitor_SMD:C_0603_1608Metric", "C3", Kind::Ceramic),
         ("Capacitor_THT:C_Rect_L7.0mm_W2.5mm_P5.00mm", "C4", Kind::Film), ("Resistor_SMD:R_0402_1005Metric", "R1", Kind::Resistor), ("Inductor_SMD:L_1210_3225Metric", "L1", Kind::Magnetic), ("Connector_USB:USB_C", "J1", Kind::Plastic),
-        ("Package_TO_SOT_THT:TO-220-3_Vertical", "U1", Kind::Power), ("Package_SO:SOIC-8_3.9x4.9mm_P1.27mm", "U2", Kind::Chip), ("Crystal:Crystal_HC49-U_Vertical", "Y1", Kind::Crystal), ("mine:thing", "R12", Kind::Resistor), ("mine:thing", "Q3", Kind::Chip)] {
+        ("Package_TO_SOT_THT:TO-220-3_Vertical", "U1", Kind::Power), ("Package_SO:SOIC-8_3.9x4.9mm_P1.27mm", "U2", Kind::Chip), ("Crystal:Crystal_HC49-U_Vertical", "Y1", Kind::Crystal), ("mine:thing", "R12", Kind::Resistor), ("mine:thing", "Q3", Kind::Chip),
+        // (a TO-39 is a small can, and "shielded" has no LED in it)
+        ("Package_TO_SOT_THT:TO-3", "Q1", Kind::Power), ("Package_TO_SOT_THT:TO-3P-3_Vertical", "Q2", Kind::Power), ("Package_TO_SOT_THT:TO-39-3", "Q4", Kind::Chip), ("mine:USB_A_Shielded", "J2", Kind::Plastic), ("LED_THT:LED_D5.0mm", "D4", Kind::Chip)] {
         assert_eq!(Kind::of(n, r), k, "{n} {r}");
     }
 }

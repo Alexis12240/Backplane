@@ -442,7 +442,7 @@ export interface PowerInfo {
   more?: number;
   rows?: PowerRow[];
   heat?: { ask?: string; more?: number; rows?: HeatRow[] };
-  cases?: { ask?: string; more?: number; rows?: CaseRow[] };
+  cases?: { ask?: string; more?: number; /** so many are being worked out */ working?: number; rows?: CaseRow[] };
   /** Null while nothing that gives off heat was asked about. */
   thermal?: BoardHeat | null;
   versions?: PowerVersion[];

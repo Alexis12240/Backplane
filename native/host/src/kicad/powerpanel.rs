@@ -207,20 +207,33 @@ type Made = HashMap<String, Answered>;
 /// Every question answered on one reading of the board, but those `had` already of this same board: a net through a plane takes seconds, and
 /// one question added or dropped is not a reason to work out the others. None: the file is not a finished board (it is being saved).
 fn answers(pcb: &str, asks: &[Value], had: &Made) -> Option<Made> {
-    let mut made = Made::new();
-    let mut b = None;
-    for q in asks {
-        let key = q.to_string();
-        if let Some(a) = had.get(&key) { made.insert(key, a.clone()); continue }
-        if b.is_none() { b = Some(extract::pcb(&std::fs::read(pcb).ok()?)?) }
-        let (b, mut maps, mut spots) = (b.as_ref()?, None, Arc::default());
-        let row = row(q, &copper::ask(q).and_then(|k| copper::mapped(b, &k).map(|(r, field)| {
+    let mut made: Made = asks.iter().filter_map(|q| { let k = q.to_string(); had.get(&k).map(|a| (k, a.clone())) }).collect();
+    let new: Vec<&Value> = asks.iter().filter(|q| !made.contains_key(&q.to_string())).collect();
+    if new.is_empty() { return Some(made) }
+    let b = extract::pcb(&std::fs::read(pcb).ok()?)?;
+    made.extend(side_by_side(&new, |q| {
+        let (mut maps, mut spots) = (None, Arc::default());
+        let row = row(q, &copper::ask(q).and_then(|k| copper::mapped(&b, &k).map(|(r, field)| {
             maps = field.map(|f| { spots = Arc::new(f.spots(thermal::FINEST)); Arc::new(Kind::ALL.map(|kind| map::draw(&f, kind).to_string())) });
             copper::answer(&k, &r)
         })));
-        made.insert(key, Answered { net: q["net"].as_str().unwrap_or("").into(), row, maps, spots });
-    }
+        (q.to_string(), Answered { net: q["net"].as_str().unwrap_or("").into(), row, maps, spots })
+    }));
     Some(made)
+}
+/// `f` of each, a few at a time: a plane's mesh takes a core and some hundred megabytes.
+const AT_ONCE: usize = 3;
+fn side_by_side<T: Sync, R: Send>(of: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut out: Vec<(usize, R)> = std::thread::scope(|s| {
+        let on: Vec<_> = (0..AT_ONCE.min(of.len())).map(|_| s.spawn(|| {
+            let mut mine = vec![];
+            loop { let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed); let Some(x) = of.get(i) else { return mine }; mine.push((i, f(x))) }
+        })).collect();
+        on.into_iter().flat_map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+    });
+    out.sort_by_key(|r| r.0);
+    out.into_iter().map(|r| r.1).collect()
 }
 /// The parts' rows, and the whole board's temperature from the watts of the parts and of the nets (kicad/thermal.rs), which is not worked out
 /// again when nothing it rests on changed. `sizes`: the parts', by their 3D models. None: the file is not a finished board.
@@ -247,7 +260,6 @@ fn temperatures(pcb: &str, parts: &[Value], nets: &Made, sizes: HashMap<String, 
 
 /// The cases worked out on a board, by what they rest on; those `had` of the same board are not worked out again.
 type Cases = HashMap<String, Arc<cases::Solved>>;
-const CASES_AT_ONCE: usize = 3;
 fn case_key(c: &Value) -> String { json!([c["nets"], c["pads"]]).to_string() }
 /// The rows of the cases, each against the first one without a fault. `sch`: the schematics as they are now. None: the file is not a finished board.
 fn case_rows(pcb: &str, kept: &[Value], sch: &str, had: &Cases) -> Option<(Vec<Value>, Cases)> {
@@ -255,15 +267,9 @@ fn case_rows(pcb: &str, kept: &[Value], sch: &str, had: &Cases) -> Option<(Vec<V
     let mut new: Vec<(String, &Value)> = kept.iter().map(|c| (case_key(c), c)).filter(|c| !made.contains_key(&c.0)).collect();
     new.sort_by(|a, b| a.0.cmp(&b.0)); new.dedup_by(|a, b| a.0 == b.0);
     if !new.is_empty() {
-        // side by side, a few at a time: each meshes the ground plane anew
+        // each meshes the ground plane anew
         let b = extract::pcb(&std::fs::read(pcb).ok()?)?;
-        for some in new.chunks(CASES_AT_ONCE) {
-            let solved: Vec<cases::Solved> = std::thread::scope(|s| {
-                let on: Vec<_> = some.iter().map(|c| s.spawn(|| cases::solve(&b, c.1))).collect();
-                on.into_iter().map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
-            });
-            made.extend(some.iter().map(|c| c.0.clone()).zip(solved.into_iter().map(Arc::new)));
-        }
+        made.extend(side_by_side(&new, |c| (c.0.clone(), Arc::new(cases::solve(&b, c.1)))));
     }
     let base = kept.iter().find(|c| c["fault"].as_array().is_none_or(|f| f.is_empty()));
     Some((kept.iter().map(|c| cases::row(c, &made[&case_key(c)], base, c["sch"] != sch)).collect(), made))
@@ -329,7 +335,7 @@ fn then(had: Then, rev: &str, bytes: Option<Vec<u8>>, asks: &[Value]) -> Option<
     let new: Vec<&Value> = asks.iter().filter(|q| !rows.contains_key(&q.to_string())).collect();
     if !new.is_empty() || had.rev != rev {
         let b = extract::pcb(&bytes?)?;
-        for q in new { rows.insert(q.to_string(), row(q, &copper::ask(q).and_then(|k| copper::drop(&b, &k).map(|r| copper::answer(&k, &r))))); }
+        rows.extend(side_by_side(&new, |q| (q.to_string(), row(q, &copper::ask(q).and_then(|k| copper::drop(&b, &k).map(|r| copper::answer(&k, &r)))))));
     }
     let now: Vec<String> = asks.iter().map(Value::to_string).collect();
     rows.retain(|k, _| now.contains(k));
@@ -345,7 +351,7 @@ static SHOWN: OnceLock<Mutex<HashMap<String, Shown>>> = OnceLock::new();
 fn shown() -> &'static Mutex<HashMap<String, Shown>> { SHOWN.get_or_init(Default::default) }
 /// Each project's questions as last worked out, and the stamp of the board they are of: the maps are made with the rows, so a press draws one at once.
 #[derive(Clone, Default)]
-struct Worked { stamp: String, made: Made, warm: Warm, kept: Vec<Value>, cases: Cases, then: Then }
+struct Worked { stamp: String, made: Made, warm: Warm, kept: Vec<Value>, cases: Cases, then: Then, /** the nets have been published */ begun: bool }
 /// The board's temperature as last worked out: what it was worked out from, what the panel says of it, and its map as JSON text.
 #[derive(Clone, Default)]
 struct Warm { of: String, row: Value, map: Option<Arc<String>>, ask: Arc<thermal::Ask>, /** how it warms, once asked for */ film: Option<Arc<String>> }
@@ -394,11 +400,17 @@ async fn publish(hub: &Arc<Hub>, pro: &str) {
     let was = shown().lock().unwrap().get(pro).map(|s| s.done.clone()).unwrap_or_default();
     let (home, p) = (hub.cfg.home.clone(), pro.to_string());
     let cli = super::ipc::runtime(hub).await.cli;
-    let made = reach::apart(super::canonical::folder_of(pro), move || work(home, p, cli, was)).await;
-    let Ok(Some((now, v))) = made else { return };
-    if mgmt::publish(hub, "power", pro, v).await { if let Some(s) = shown().lock().unwrap().get_mut(pro) { s.done = now } }
+    loop {
+        let (home, p, cli, was) = (home.clone(), p.clone(), cli.clone(), was.clone());
+        let made = reach::apart(super::canonical::folder_of(pro), move || work(home, p, cli, was)).await;
+        let Ok(Some((now, v))) = made else { return };
+        let whole = v["cases"]["working"].is_null();
+        if mgmt::publish(hub, "power", pro, v).await && whole { if let Some(s) = shown().lock().unwrap().get_mut(pro) { s.done = now } }
+        if whole { return }
+    }
 }
-/// What `publish` publishes and what it is of; None when that is out already (`was`) or the board is being saved.
+/// What `publish` publishes and what it is of; None when that is out already (`was`) or the board is being saved. The first time, the nets and
+/// the parts come before the cases, which take far longer: `cases.working` says how many are to come, and the next call works them out.
 async fn work(home: PathBuf, pro: String, cli: String, was: String) -> Option<(String, Value)> {
     let (h, p) = (home.clone(), pro.clone());
     let (all, (pcb, stamp, stamps)) = reach::blocking(move || (all_kept(&h, &p), stamps(&p))).await;
@@ -415,16 +427,18 @@ async fn work(home: PathBuf, pro: String, cli: String, was: String) -> Option<(S
     let lacks = had.then.rev != rev || asks.iter().any(|q| !had.then.rows.contains_key(&q.to_string()));
     let before = if rev.is_empty() || pcb.is_empty() || !lacks { None } else { board_at(&pcb, &rev).await };
     reach::blocking(move || {
-        let (old, had) = (had.then.clone(), if had.stamp == stamp { had } else { Worked::default() });
+        let (old, had) = (had.then.clone(), if had.stamp == stamp { had } else { Worked { begun: had.begun, ..Default::default() } });
         let made = if asks.is_empty() || pcb.is_empty() { Made::new() } else { answers(&pcb, &asks, &had.made)? };
         let (hot, warm) = if (asks.is_empty() && parts.is_empty()) || pcb.is_empty() { Default::default() } else { temperatures(&pcb, &parts, &made, sizes, had.warm)? };
-        let (sims, cases) = if kept.is_empty() || pcb.is_empty() { Default::default() } else { case_rows(&pcb, &kept, &schematics(&p, true), &had.cases)? };
+        let later = !kept.is_empty() && !pcb.is_empty() && !had.begun && !asks.is_empty();
+        let (sims, cases) = if kept.is_empty() || pcb.is_empty() || later { Default::default() } else { case_rows(&pcb, &kept, &schematics(&p, true), &had.cases)? };
         let old = if rev.is_empty() || pcb.is_empty() { None } else { then(old, &rev, before, &asks) };
         let rows: Vec<Value> = made.iter().map(|(k, a)| match old.as_ref().and_then(|o| o.rows.get(k)) { Some(o) => beside(a.row.clone(), o), None => a.row.clone() }).collect();
         let against = if pcb.is_empty() { Value::Null } else { against(&version, &rows, old.is_some()) };
         let mut v = data(&pcb, rows, hot, sims, &past, &against);
         v["thermal"] = warm.row.clone();
-        worked().lock().unwrap().insert(p, Worked { stamp, made, warm, kept, cases, then: old.unwrap_or_default() });
+        if later { v["cases"]["working"] = json!(kept.len()) }
+        worked().lock().unwrap().insert(p, Worked { stamp, made, warm, kept: if later { vec![] } else { kept }, cases, then: old.unwrap_or_default(), begun: true });
         Some((now, v))
     }).await
 }

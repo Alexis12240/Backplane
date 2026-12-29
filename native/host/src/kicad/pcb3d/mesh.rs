@@ -189,6 +189,9 @@ pub const MOST_TRIS: usize = 600_000;
 /// The details a board is meshed at, finest first (chord error mm, fewest segments a circle): the first that fits MOST_TRIS is kept.
 const DETAILS: [(f64, usize); 4] = [(geom::TOL, 8), (0.015, 6), (0.04, 6), (0.1, 4)];
 
+/// The details tried again for the tracks' raised edges when the finest has no room for them (`raise`).
+const RAISED: [(f64, usize); 2] = [(0.008, 8), (0.015, 6)];
+
 /// How solder mask relief is meshed: degraded inside `layers_within` before coarsening arcs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MaskRelief { Full, Tint, Flat }
@@ -204,10 +207,9 @@ static DETAIL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// (a lock): the detail is the process's while one board is meshed.
 #[cfg(test)]
 pub fn layers(b: &Board) -> Vec<Layer> { layers_within(b, MOST_TRIS) }
-/// A board with many parts leaves them more room: its own model as fine as fits this many triangles (`stream::board_budget`).
+/// The least a board of its own may be held to, however many parts it has, and the most once it has some dozens (`stream::board_budget`).
 pub const MOST_TRIS_WITH_PARTS: usize = 380_000;
-/// The same for a board with some dozens of parts: a demo board of 120 parts and 590,000 triangles left them too little, and two came rough.
-pub const MOST_TRIS_WITH_SOME: usize = 480_000;
+pub const MOST_TRIS_WITH_SOME: usize = 540_000;
 /// `layers`, as fine as fits `most` triangles: degrades solder mask relief (full relief -> copper tint without walls -> flat mask)
 /// before coarsening arcs so small boards keep full PBR relief and dense boards stay within budget for their 3D parts.
 /// Within `unless`: nothing, once it is stopped.
@@ -217,7 +219,25 @@ pub fn layers_within(b: &Board, most: usize) -> Vec<Layer> {
     impl Drop for ResetDetail { fn drop(&mut self) { geom::set_detail(geom::TOL, 8); } }
     let _reset = ResetDetail;
     static KNOWN: std::sync::Mutex<Known> = std::sync::Mutex::new(Known::new());
-    ladder(b, most, &mut KNOWN.lock().unwrap_or_else(|e| e.into_inner())).0
+    let ls = ladder(b, most, &mut KNOWN.lock().unwrap_or_else(|e| e.into_inner())).0;
+    if ls.is_empty() || raised(&ls) != Some(false) { return ls }
+    raise(b, most, ls.iter().any(|l| l.name.starts_with("mask_cu"))).unwrap_or(ls)
+}
+/// Whether the mask over the copper stands above the mask beside it; None for a board with no mask over copper.
+fn raised(ls: &[Layer]) -> Option<bool> {
+    if !ls.iter().any(|l| l.name.starts_with("copper") && !l.idx.is_empty()) { return None }
+    Some(ls.iter().filter(|l| l.name.starts_with("mask_cu")).any(|l| l.pos.iter().any(|p| p[2] != l.pos[0][2])))
+}
+/// The board with its tracks raised under the mask, its curves a little coarser than the finest, when that fits `most`: a track with no
+/// edges is missed long before a via's three more corners are. `tinted`: the finest detail fits without the edges, so only a detail
+/// close to it is worth the change.
+fn raise(b: &Board, most: usize, tinted: bool) -> Option<Vec<Layer>> {
+    let halt = STOP.with(|s| s.borrow().clone());
+    RAISED[..if tinted { 1 } else { 2 }].iter().find_map(|&(tol, min)| {
+        if stopped(&halt) { return None }
+        geom::set_detail(tol, min);
+        layers_at(b, most, 0, true, &mut Known::new(), &mut 0).filter(|ls| raised(ls) == Some(true) && ls.iter().map(Layer::tris).sum::<usize>() <= most)
+    })
 }
 
 thread_local! { static STOP: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> = const { std::cell::RefCell::new(None) }; }
@@ -434,7 +454,7 @@ fn layers_at(b: &Board, most: usize, step: usize, stop: bool, known: &mut Known,
         }
         K::Outer(side) => {
             let top = side == Side::Top;
-            let cu_all = geom::flat(&geom::difference(rings, &drill_rings));
+            let cu_all = geom::flat(&geom::spare(geom::difference(rings, &drill_rings)));
             if sure.over() { return None }
             // Shallow conformal solder mask relief (~20-30 um step over copper) so clearance gaps never read as harsh dark trenches
             let mask_base = (cu - WIRE).max(WIRE);
@@ -448,14 +468,14 @@ fn layers_at(b: &Board, most: usize, step: usize, stop: bool, known: &mut Known,
                 let cu_rigid = geom::intersect(&cu_all, rigid_r);
                 let cu_fl = geom::intersect(&cu_all, flex_r);
                 let cu_rigid_rings = geom::flat(&cu_rigid);
-                let ms = mask_shapes(b, side, rigid_r.as_slice());
+                let ms = geom::spare(mask_shapes(b, side, rigid_r.as_slice()));
                 let fz = if top { (fz1, fz1 + cu, fz1 + cu + WIRE) } else { (fz0, fz0 - cu, fz0 - cu - WIRE) };
                 (cu_rigid, Some(cu_fl), cu_rigid_rings, ms, Some(fz))
             } else {
                 // clipped to the board, as KiCad's 3D view and kicad-cli are: a pad off the board's edge is not drawn
                 let cu_s = geom::intersect(&cu_all, &board_rings);
                 let cu_rings = geom::flat(&cu_s);
-                let ms = mask_shapes(b, side, &board_rings);
+                let ms = geom::spare(mask_shapes(b, side, &board_rings));
                 (cu_s, None, cu_rings, ms, None)
             };
             if sure.over() { return None }
@@ -531,14 +551,14 @@ fn layers_at(b: &Board, most: usize, step: usize, stop: bool, known: &mut Known,
             let z = if top { t + cu + 3.0 * WIRE } else { -cu - 3.0 * WIRE };
             let mut m = M::default();
             if let Some((_, ref rigid_r, _, ref flex_r, fz0, fz1)) = flex_ctx {
-                let sr = geom::intersect(rings, rigid_r);
-                let sf = geom::intersect(rings, flex_r);
+                let sr = geom::spare(geom::intersect(rings, rigid_r));
+                let sf = geom::spare(geom::intersect(rings, flex_r));
                 let fz = if top { fz1 + cu + 2.0 * WIRE } else { fz0 - cu - 2.0 * WIRE };
                 m.face(&sr, z, top);
                 m.face(&sf, fz, top);
             } else {
                 // the board's shape, not the mask's openings: kicad-cli draws silk over a pad as the file has it (it has no option to subtract the mask)
-                let s = geom::intersect(rings, &board_rings);
+                let s = geom::spare(geom::intersect(rings, &board_rings));
                 m.face(&s, z, top);
             }
             sure.add(m.idx.len() / 3);
@@ -757,6 +777,20 @@ mod tests {
         }
         let kept = c.iter().position(|&n| n <= most).unwrap();
         assert!(kept >= 2 && meshed <= saves * (6 + kept) + 5 * kept, "{meshed} pieces in {saves} saves, detail {kept} kept");
+    }
+
+    /// A board whose edges do not fit at the finest detail keeps them at one a little coarser, and within the limit; with no room for them
+    /// at all it is as it was.
+    #[test]
+    fn the_tracks_keep_their_raised_edges_when_a_little_coarser_makes_room() {
+        let b = busy_board(24);
+        let count = |ls: &[Layer]| ls.iter().map(Layer::tris).sum::<usize>();
+        let whole = layers(&b); assert_eq!(raised(&whole), Some(true));
+        let near = layers_within(&b, count(&whole) - 1);
+        assert_eq!(raised(&near), Some(true)); assert!(count(&near) < count(&whole));
+        let least = layers_within(&b, count(&whole) / 4);
+        assert_eq!(raised(&least), Some(false)); assert!(!least.is_empty());
+        assert_eq!(raised(&layers(&board(10.0, 10.0))), None);
     }
 
     /// A board made ahead is dropped when it is told to stop: nothing of it comes out, whenever that is, and what was counted meanwhile changes no later model.

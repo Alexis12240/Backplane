@@ -38,7 +38,7 @@ import { SubViewPane } from "./sub-view";
 import { draftWithEdit, parseQueue, queueActParams, queueEditText, QueueStrip } from "./queue-strip";
 import { signOut } from "./logout";
 import { RUN_IN_TERMINAL_EVENT, parseShareRoute } from "./md";
-import { MgmtStrip } from "./mgmt";
+import { MgmtStrip } from "./mgmt-lazy";
 import { NotifySoundPlayer } from "./notify-sound";
 import { WebNotifier, type WebNotifyTarget } from "./web-notify";
 import { OnboardOverlay, renderOnboardTour } from "./onboard";
@@ -108,7 +108,7 @@ export { editorButton, openEditor } from "./editor";
 export { mediaCopyButton } from "./media-copy";
 export { GLYPH_PATHS } from "./sidebar";
 export { mountMediaPlayer } from "./viewers/media-player";
-export { kicadLabel } from "./viewers/kicad-icons";
+export { kicadIcon, kicadLabel } from "./viewers/kicad-icons";
 export { canPopOut } from "./viewer-popout-model";
 
 export interface RailHas {

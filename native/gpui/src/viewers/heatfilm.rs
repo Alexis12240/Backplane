@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::{collections::HashMap, sync::Arc};
 
 pub struct Film {
+    /** the hub's own answer, for SexyRendr to read (studio.rs) */ pub raw: Arc<str>,
     pub ambient: f64, pub high: f64, pub ticks: Vec<f64>, /** sRGB, 0 to 1 */ pub colors: Arc<Vec<[f32; 3]>>, pub at: Vec<f64>, pub hottest: Vec<f64>, /** what the hub does not know the size of */ pub no_mass: Vec<String>,
     corner: [f32; 2], pitch: f32, size: (usize, usize), scale: f32, cells: Vec<u16>, parts: HashMap<String, Vec<f64>>, /** each part's layers from the board up at each instant, °C, and how high it stands (under 0: on the back) */ bodies: HashMap<String, (f32, Vec<[f64; 6]>)>, events: Vec<Event>,
 }
@@ -69,7 +70,7 @@ impl Film {
         }).collect();
         let text = |v: &Value| v.as_str().unwrap_or("").to_string();
         let events = v["events"].as_array().into_iter().flatten().filter_map(|e| Some(Event { at: e["at"].as_f64()?, kind: text(&e["kind"]), part: text(&e["ref"]), limit: e["limit_c"].as_f64().unwrap_or(0.0), of: text(&e["of"]), typical: e["typical"] == true })).collect();
-        Some(Film { ambient: v["ambient_c"].as_f64()?, high: v["high"].as_f64()?, ticks: nums(&v["ticks"]), colors: Arc::new(colors), at, hottest, no_mass: v["no_mass"].as_array().into_iter().flatten().map(text).collect(),
+        Some(Film { raw: v.to_string().into(), ambient: v["ambient_c"].as_f64()?, high: v["high"].as_f64()?, ticks: nums(&v["ticks"]), colors: Arc::new(colors), at, hottest, no_mass: v["no_mass"].as_array().into_iter().flatten().map(text).collect(),
             corner: [num("x0")?, num("y0")?], pitch: num("pitch")?, size, scale: num("scale")?, cells, parts, bodies, events })
     }
     /// Most happens at first, so the bar's way (0 to 1) is the root of the time.
@@ -201,6 +202,7 @@ mod tests {
     }
     #[test] fn heatfilm_says_what_happened_last_and_reads_only_a_whole_film() {
         let f = Film::read(&sample()).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&f.raw).unwrap(), sample(), "what SexyRendr is given");
         assert!(f.saying(5.0).is_empty() && f.saying(20.0).contains("U1") && f.saying(60.0).contains("45"));
         assert_eq!((clock(12.4), clock(59.7), clock(182.0)), ("12 s".into(), "1 min 00 s".into(), "3 min 02 s".to_string()));
         for (k, bad) in [("faces", json!("AAAA")), ("colors", json!([])), ("hottest", json!([1.0]))] { let mut v = sample(); v[k] = bad; assert!(Film::read(&v).is_none(), "{k}"); }

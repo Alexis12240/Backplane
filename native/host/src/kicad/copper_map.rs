@@ -1,11 +1,13 @@
 //! The map of a solved net (docs/kicad-copper.md, "The map"): its copper as filled shapes in steps of colour too fine to tell apart, by the volts lost on the
 //! way from the source or by how dense the current is. The clients only paint what is here, layer by layer and step by step.
 //!
-//! In a plane each step is everything at least that high, painted over the step below, so no seam shows between two. A stretch of track is cut
+//! In a plane each step runs on under the next few, which are painted over it, so no seam shows between two; the first is all of the copper. (Were each
+//! all that is higher, a large board's outlines would be in the map sixty times, and be thinned until they strayed a millimetre.) A stretch of track is cut
 //! where its volts pass from one step to the next.
 use super::super::copper_plane::{oval, sides, thin, Side, FREE};
 use super::super::pcb3d::geom::{area2, Pt, Ring};
 use super::{sig, Field, Pour, Where, P};
+use rayon::prelude::*;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 
@@ -33,11 +35,13 @@ pub fn colours(n: usize) -> Value { json!({"dark": magma(n, 0.25, 1.0), "light":
 
 /// The steps of colour, more than an eye tells apart; the most numbers a legend holds for volts, and for current.
 const FINE: usize = 64;
+/// How many steps a step of a plane takes in, itself and those over it.
+const UNDER: usize = 4;
 const TICKS: f64 = 8.0;
 const DENSITIES: usize = 6;
-/// How far an outline may stray from the mesh's, mm, and the most numbers a map may have before that is doubled.
+/// How far an outline may stray from the mesh's, mm, and the most numbers a map may have before it may stray half as much again.
 const SLACK: f64 = 0.01;
-const MOST: usize = 150_000;
+const MOST: usize = 250_000;
 /// The share of a plane's copper that may be denser than the peak the map names: at the corner of a contact the density has no end, and a finer mesh only
 /// finds more of it.
 const CORNERS: f64 = 0.001;
@@ -87,37 +91,51 @@ pub fn bar(a: Pt, b: Pt, half: f64, round: [bool; 2]) -> Ring {
     end(b, turn - quarter, round[1]).chain(end(a, turn + quarter, round[0])).collect()
 }
 
-/// The outlines of the part of a mesh where `v` is at least `least`, holes turning the other way: each triangle's part, without the sides it
-/// shares with its neighbours. `on` leaves triangles out.
-fn above(p: &Pour, (all, of): &(Vec<Side>, Vec<[u32; 3]>), v: &[f64], on: &[bool], least: f64) -> Vec<Ring> {
-    type Id = (u32, u32); // a corner twice, or the two ends of the side that is cut
+/// From where to where a plane's step goes: the first is all of the copper.
+fn band(at: &[f64], k: usize) -> (f64, f64) { if k == 0 { (f64::NEG_INFINITY, f64::INFINITY) } else { (at[k], at.get(k + UNDER).copied().unwrap_or(f64::INFINITY)) } }
+/// The triangles that each step's outlines go by, of those `on`: those that an end of the step cuts, and those at the sheet's edge that have some of it. The
+/// rest of a step lies inside, where every side is shared.
+fn crossed(p: &Pour, (all, of): &(Vec<Side>, Vec<[u32; 3]>), v: &[f64], on: &[bool], at: &[f64]) -> Vec<Vec<u32>> {
+    let mut out = vec![vec![]; at.len()];
+    for (t, c) in p.sheet.tris.iter().enumerate().filter(|t| on[t.0]) {
+        let (lo, hi) = c.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), i| (l.min(v[*i as usize]), h.max(v[*i as usize])));
+        let edge = of[t].iter().any(|s| all[*s as usize].t[1] == FREE);
+        for (k, out) in out.iter_mut().enumerate() {
+            let (from, to) = band(at, k);
+            if hi >= from && lo < to && (edge || lo < from || hi >= to) { out.push(t as u32) }
+        }
+    }
+    out
+}
+/// The outlines of the part of a mesh where `v` is at least `from` and under `to`, holes turning the other way: each triangle's part, without the sides
+/// it shares with its neighbours. `on`: the triangles to look at (`crossed`).
+fn between(p: &Pour, (all, of): &(Vec<Side>, Vec<[u32; 3]>), v: &[f64], on: &[u32], (from, to): (f64, f64)) -> Vec<Ring> {
+    type Id = (u32, u32, bool); // a corner twice, or the two ends of the side that is cut, and whether at `to`
     let mut next: HashMap<Id, Vec<Id>> = HashMap::new();
     let mut at: HashMap<Id, Pt> = HashMap::new();
-    for (t, c) in p.sheet.tris.iter().enumerate().filter(|t| on[t.0]) {
+    for t in on.iter().map(|t| *t as usize) {
+        let c = &p.sheet.tris[t];
         let q = c.map(|i| p.sheet.pts[i as usize]);
         let order = if area2(&q) >= 0.0 { [0, 1, 2] } else { [0, 2, 1] };
-        let inside = |k: usize| v[c[k] as usize] >= least;
-        if !order.iter().any(|k| inside(*k)) { continue }
-        let mut mark = |i: usize, j: usize| -> Id { // where the step lies on the side from corner i to corner j
-            let id = (c[i].min(c[j]), c[i].max(c[j]));
+        let place = c.map(|i| { let v = v[i as usize]; if v < from { 0 } else if v < to { 1 } else { 2 } });
+        let mut mark = |i: usize, j: usize, end: bool| -> Id { // where an end of the step lies on the side from corner i to corner j
+            let id = (c[i].min(c[j]), c[i].max(c[j]), end);
             let (a, b) = (id.0 as usize, id.1 as usize);
-            let s = ((least - v[a]) / (v[b] - v[a])).clamp(0.0, 1.0);
+            let s = ((if end { to } else { from } - v[a]) / (v[b] - v[a])).clamp(0.0, 1.0);
             let (a, b) = (p.sheet.pts[a], p.sheet.pts[b]);
             at.insert(id, [a[0] + s * (b[0] - a[0]), a[1] + s * (b[1] - a[1])]); id
         };
-        let (mut enters, mut leaves) = (None, None);
+        // what each side has of the step, in turn; from where one leaves it to where the next comes in goes a cut
+        let mut parts: Vec<(Id, Id)> = Vec::with_capacity(3);
         for k in 0..3 {
             let (i, j) = (order[k], order[(k + 1) % 3]);
-            let edge = all[of[t][3 - i - j] as usize].t[1] == FREE;
-            let (a, b) = match (inside(i), inside(j)) {
-                (true, true) => ((c[i], c[i]), (c[j], c[j])),
-                (true, false) => { let m = mark(i, j); leaves = Some(m); ((c[i], c[i]), m) }
-                (false, true) => { let m = mark(i, j); enters = Some(m); (m, (c[j], c[j])) }
-                _ => continue,
-            };
-            if edge && a != b { next.entry(a).or_default().push(b) }
+            if place[i] == place[j] && place[i] != 1 { continue }
+            let a = if place[i] == 1 { (c[i], c[i], false) } else { mark(i, j, place[i] == 2) };
+            let b = if place[j] == 1 { (c[j], c[j], false) } else { mark(i, j, place[j] == 2) };
+            if all[of[t][3 - i - j] as usize].t[1] == FREE { next.entry(a).or_default().push(b) }
+            parts.push((a, b));
         }
-        if let (Some(a), Some(b)) = (leaves, enters) { next.entry(a).or_default().push(b) }
+        for (k, part) in parts.iter().enumerate() { let (a, b) = (part.1, parts[(k + 1) % parts.len()].0); if a != b { next.entry(a).or_default().push(b) } }
     }
     let place = |id: Id| if id.0 == id.1 { p.sheet.pts[id.0 as usize] } else { at[&id] };
     let mut starts: Vec<Id> = next.keys().copied().collect();
@@ -245,13 +263,18 @@ fn see(f: &Field, kind: Kind) -> (Seen, Top) {
     (Seen { live, values }, top)
 }
 fn paint(of: &[(&Field, Seen)], kind: Kind, (peak, place): Top, at: Vec<f64>, ticks: Vec<(f64, f64)>) -> Value {
-    let edges: Vec<Vec<_>> = of.iter().map(|(f, _)| f.sheets.iter().map(|p| sides(&p.sheet.tris)).collect()).collect();
+    // each sheet's outlines, a step at a time, the sheets on cores of their own: they are only thinned below
+    let outlines: Vec<Vec<Vec<Vec<Ring>>>> = of.iter().map(|(f, seen)| (0..f.sheets.len()).into_par_iter().map(|i| {
+        let (p, v) = (&f.sheets[i], &seen.values[i]);
+        let edges = sides(&p.sheet.tris);
+        crossed(p, &edges, v, &seen.live[i], &at).into_par_iter().enumerate().map(|(k, on)| between(p, &edges, v, &on, band(&at, k))).collect()
+    }).collect()).collect();
     let mut slack = SLACK;
     let shapes = loop {
         let mut s = Shapes::default();
-        for ((f, seen), edges) in of.iter().zip(&edges) { shapes(&mut s, f, kind, &at, &seen.live, &seen.values, edges, slack) }
+        for ((f, seen), rings) in of.iter().zip(&outlines) { shapes(&mut s, f, kind, &at, &seen.values, rings, slack) }
         if s.numbers() <= MOST * of.len().max(1) || slack > 1.0 { break s }
-        slack *= 2.0
+        slack *= 1.5
     };
     let names = of.first().map(|o| o.0.layers.as_slice()).unwrap_or_default();
 
@@ -268,11 +291,10 @@ fn paint(of: &[(&Field, Seen)], kind: Kind, (peak, place): Top, at: Vec<f64>, ti
     json!({"kind": kind.name(), "steps": at.iter().map(|v| sig(*v)).collect::<Vec<_>>(), "ticks": ticks.iter().map(|(v, p)| json!([sig(*v), sig(*p)])).collect::<Vec<_>>(), "colors": colours(at.len()), "peak": sig(peak), "layers": layers, "marks": marks})
 }
 
-#[allow(clippy::too_many_arguments)]
-fn shapes(out: &mut Shapes, f: &Field, kind: Kind, at: &[f64], live: &[Vec<bool>], values: &[Vec<f64>], edges: &[(Vec<Side>, Vec<[u32; 3]>)], slack: f64) {
-    for (((p, on), v), edges) in f.sheets.iter().zip(live).zip(values).zip(edges) {
+fn shapes(out: &mut Shapes, f: &Field, kind: Kind, at: &[f64], values: &[Vec<f64>], outlines: &[Vec<Vec<Ring>>], slack: f64) {
+    for ((p, v), rings) in f.sheets.iter().zip(values).zip(outlines) {
         let l = p.sheet.layer;
-        for (k, t) in at.iter().enumerate() { for r in above(p, edges, v, on, if k == 0 { f64::NEG_INFINITY } else { *t }) { out.add(l, k, thin(&r, slack)) } }
+        for (k, rs) in rings.iter().enumerate() { for r in rs { out.add(l, k, thin(r, slack)) } }
         // the copper that was cut out of the sheet where something feeds it; a pad's own current is not known
         let mut seen = vec![(0.0, 0); p.sheet.contacts.len()];
         for (t, v) in p.sheet.tie.iter().zip(v) { if *t != FREE { let s = &mut seen[*t as usize]; s.0 += v; s.1 += 1 } }

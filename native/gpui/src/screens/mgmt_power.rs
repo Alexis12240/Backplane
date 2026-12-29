@@ -352,7 +352,7 @@ fn cases(mut list: Stateful<Div>, d: &Value, sel: Option<&str>, map: Option<&str
     if !s(d, "ask").is_empty() { top = top.child(btn(cx, light, "mgmt:case:ask".into(), tf("gpui.mgmt.power.ask", &[]), false, "caseask".into())) }
     list = list.child(top);
     let rows: Vec<Value> = d["rows"].as_array().cloned().unwrap_or_default();
-    if rows.is_empty() { return list.child(div().px_2().py_2().text_color(c("faint")).child(tf("gpui.mgmt.cases.none", &[]))) }
+    if rows.is_empty() { return list.child(div().px_2().py_2().text_color(c("faint")).child(tf(if d["working"].is_null() { "gpui.mgmt.cases.none" } else { "gpui.mgmt.thermal.film.working" }, &[]))) }
     for r in &rows {
         let name = s(r, "case").to_string(); let on = sel == Some(name.as_str());
         let past = r["past"].as_u64().unwrap_or(0);

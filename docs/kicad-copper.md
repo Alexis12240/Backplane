@@ -65,7 +65,7 @@ seconds to half a minute.
 - `current`: amps per mm² of the copper's cross-section. The colours go by its logarithm, over about two decades below the densest place.
 
 A place is a track, a via, a pad or a triangle of a plane's mesh. The answer holds filled outlines in the plot's micrometres, by layer and step:
-a step's shape is all the copper at or above its threshold and is painted over the step below it. There are 64 steps in the magma colours, too fine to tell apart. With them go the colours for a dark and a light
+a plane's first step is all of its copper, and each later one runs on under the next three, which are painted over it, so that no seam shows. There are 64 steps in the magma colours, too fine to tell apart. With them go the colours for a dark and a light
 ground, the legend's numbers with their places on it (`ticks`), and the marks: the source, each load with its volts and amps, and the densest place. A peak at a point contact depends on the mesh there and is a guide.
 
 A simulated case (`kicad-sim.md`, "Cases on the board") is drawn the same way with all its nets at once: `voltage` is then the net's own volts, from the lowest

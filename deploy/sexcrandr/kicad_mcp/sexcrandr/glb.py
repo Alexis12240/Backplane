@@ -1068,15 +1068,16 @@ def upgrade_components_glb(
                 role=roles[i] if roles is not None else "",
             )
             key = finishes.resolve(inferred, source, ref, fp, material_overrides or {})
-            resolved_info.append((mat, pbr, alpha, base_map, uv_set, source, inferred, key))
+            resolved_info.append((mat, pbr, rgb, alpha, base_map, uv_set, source, inferred, key))
 
-        parts = _resolve_coplanar_zfighting(parts, [info[7] for info in resolved_info])
+        parts = _resolve_coplanar_zfighting(parts, [info[-1] for info in resolved_info])
         plain = {}
 
         for i, (prim, p, idx, local) in enumerate(parts):
             attrs = prim["attributes"]
             n = normals[i]
-            mat, pbr, alpha, base_map, uv_set, source, inferred, key = resolved_info[i]
+            # Its own colour: a tinted finish must not take the last primitive's.
+            mat, pbr, rgb, alpha, base_map, uv_set, source, inferred, key = resolved_info[i]
             if marking:
                 if procedural and source == "laser":
                     has_pin = True

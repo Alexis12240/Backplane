@@ -1,6 +1,10 @@
 //! PCB studio for the 3D and Split pages. The interactive process belongs to
 //! this window, never the hub. A remote connection only asks for a capture.
-use super::{kicad_pane, native_child as nc};
+use super::{
+    heatfilm::Film,
+    kicad_pane, native_child as nc,
+    solid::{FilmBar, FilmOn, SolidPage},
+};
 use crate::{
     Backplane,
     hub::Command,
@@ -145,14 +149,16 @@ impl ClipboardDir {
 }
 impl Drop for ClipboardDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(self.0.join("copy.png"));
-        let _ = std::fs::remove_dir(&self.0);
+        let _ = std::fs::remove_dir_all(&self.0); // this window's own, made above
     }
 }
 
 struct ChildPane {
     #[cfg(any(windows, target_os = "macos"))]
     stream: stream::Stream,
+    /// The heat film it shows, how many it was given, and the private folder they are written to.
+    film: (Option<Arc<Film>>, u32),
+    private: Option<PathBuf>,
     notice: Option<(Instant, String)>,
     status: String,
     bindings: String,
@@ -244,6 +250,7 @@ impl ChildPane {
             }
         }
         let clipboard = ClipboardDir::create();
+        let private = clipboard.as_ref().map(|d| d.0.clone());
         if let Some(dir) = &clipboard {
             cmd.env("BACKPLANE_STUDIO_COPY", dir.0.join("copy.png")); // i18n-ok: child environment
         } else {
@@ -466,6 +473,8 @@ impl ChildPane {
         Some(Self {
             #[cfg(any(windows, target_os = "macos"))]
             stream,
+            film: (None, 0),
+            private,
             notice: None,
             status: String::new(),
             bindings: String::new(),
@@ -573,6 +582,29 @@ impl ChildPane {
         self.placed = at;
     }
 
+    /// Gives the renderer the film of how the board warms, or takes it away. True when it has just been given one.
+    fn show_film(&mut self, film: Option<&Arc<Film>>) -> bool {
+        if self.film.0.as_ref().map(Arc::as_ptr) == film.map(Arc::as_ptr) {
+            return false;
+        }
+        self.film.0 = film.cloned();
+        // a name of its own each time: the renderer may still be reading the one before
+        self.film.1 += 1;
+        let file = film.zip(self.private.as_ref()).and_then(|(film, dir)| {
+            let path = dir.join(format!("film-{}.json", self.film.1));
+            std::fs::write(&path, film.raw.as_bytes()).ok()?;
+            path.to_str()
+                .filter(|p| !p.contains(['\n', '\r']))
+                .map(String::from)
+        });
+        let given = file.is_some();
+        let _ = self.commands.send(match file {
+            Some(path) => format!("heat {path}\n"), // i18n-ok: renderer protocol
+            None => "heat\n".into(),                // i18n-ok: renderer protocol
+        });
+        given
+    }
+
     fn tick(&mut self) -> bool {
         if !matches!(self.child.try_wait(), Ok(None)) {
             return false;
@@ -620,6 +652,7 @@ pub struct Studio {
     parked: Option<Instant>,
     width: f32,
     more: bool,
+    film_bar: Option<Entity<FilmBar>>,
 }
 
 fn standins(r: &Value) -> String {
@@ -1149,6 +1182,10 @@ impl Backplane {
             && executable().is_some();
         let light = self.light();
         let c = |n: &str| theme::color(light, n);
+        let film = self.screens.mgmt.film();
+        let page: Option<Entity<SolidPage>> = tile
+            .map_or_else(|| self.screens.active_solid(), |id| self.screens.tile_solid(id))
+            .cloned();
         let st = &mut self.screens.studio;
         if st.parked.is_some() || st.key != key || st.thread != thread || st.local != local {
             let png = st.thread.is_empty() && st.high;
@@ -1217,6 +1254,12 @@ impl Backplane {
             .text_color(c("dim"));
         if st.fallback {
             return None;
+        }
+        if film.is_some() && (st.still || !st.local) {
+            return None; // a still picture cannot play it: the 3D page does
+        }
+        if let Some(page) = &page {
+            page.update(cx, |s, _| s.film_on(FilmOn::Coming, false));
         }
         if let Some(p) = st.child.as_mut() {
             #[cfg(not(any(windows, target_os = "macos")))]
@@ -1447,8 +1490,23 @@ impl Backplane {
                             })),
                     );
                 }
+                let anew = p.show_film(film.as_ref());
+                if let Some(page) = &page {
+                    let tell = FilmOn::There(p.commands.clone());
+                    page.update(cx, |s, _| s.film_on(tell, anew));
+                    if !st.film_bar.as_ref().is_some_and(|b| b.read(cx).is_of(page)) {
+                        st.film_bar = Some(cx.new(|cx| FilmBar::new(page, cx)));
+                    }
+                }
+                let film_bar = st.film_bar.clone().filter(|_| film.is_some() && page.is_some());
                 self.studio_tick(cx);
-                return Some(panel.child(row).child(viewport).into_any_element());
+                return Some(
+                    panel
+                        .child(row)
+                        .child(viewport)
+                        .children(film_bar)
+                        .into_any_element(),
+                );
             }
         }
         if st.still || !st.local {

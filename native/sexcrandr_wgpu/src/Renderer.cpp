@@ -563,6 +563,7 @@ bool DeferredRenderer::loadScene(const WgpuContext& ctx, const sexcrandr::SceneM
     back.get();
 
     mScene = mGeometry.get();
+    mHeat.sceneChanged();
     if (mScene.vertices.empty() || mScene.indices.empty()) {
         std::cerr << "[sexcrandr_wgpu] Empty geometry for scene: " << manifest.boardName << "\n";
         return false;
@@ -1286,6 +1287,8 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
         runAccumPass(mAovAlbedoAccum[writeAccum].view, mAovAlbedoAccumBG[writeAccum]);
         runAccumPass(mAovNormalAccum[writeAccum].view, mAovNormalAccumBG[writeAccum]);
     }
+    mHeat.sample(ctx, enc, mManifest, mShaderDir, {vp, invVp, model, boardDiag, sampleIdx},
+                 {mGBufRT[0].view, mGBufRT[3].view, mGBufDepth.view, nullptr}, mWidth, mHeight);
 
     // --- Pass 5: Optical Bloom + Blender 5 AgX Tonemap ---
     if (runTonemap && targetView) {
@@ -1303,6 +1306,8 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
         wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
         wgpuRenderPassEncoderEnd(pass);
         wgpuRenderPassEncoderRelease(pass);
+        mHeat.over(ctx, enc, targetView, isHeadless ? WGPUTextureFormat_RGBA8Unorm : mDisplayFormat,
+                   mAccum[writeAccum].view);
     }
 
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
@@ -1330,6 +1335,7 @@ void DeferredRenderer::presentAccumulated(const WgpuContext& ctx, WGPUTextureVie
     wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
     wgpuRenderPassEncoderEnd(pass);
     wgpuRenderPassEncoderRelease(pass);
+    mHeat.over(ctx, enc, targetView, mDisplayFormat, mAccum[lastAccum].view);
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
     wgpuQueueSubmit(ctx.queue, 1, &cb);
     wgpuCommandBufferRelease(cb);
@@ -1440,6 +1446,7 @@ bool DeferredRenderer::renderStillToPng(const WgpuContext& ctx, const CameraStat
         wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
         wgpuRenderPassEncoderEnd(pass);
         wgpuRenderPassEncoderRelease(pass);
+        mHeat.over(ctx, enc, mHeadlessOut.view, WGPUTextureFormat_RGBA8Unorm, mAccum[lastAccum].view);
         WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
         wgpuQueueSubmit(ctx.queue, 1, &cb);
         wgpuCommandBufferRelease(cb);
@@ -1506,6 +1513,7 @@ void DeferredRenderer::shutdown() {
     mAovAlbedoAccum[0].release(); mAovAlbedoAccum[1].release();
     mAovNormalAccum[0].release(); mAovNormalAccum[1].release();
     mHeadlessOut.release();
+    mHeat.release();
 
     auto relBuf = [](WGPUBuffer& b) { if (b) { wgpuBufferRelease(b); b = nullptr; } };
     relBuf(mVertexBuf); relBuf(mIndexBuf); relBuf(mSlateVertexBuf); relBuf(mSlateIndexBuf);

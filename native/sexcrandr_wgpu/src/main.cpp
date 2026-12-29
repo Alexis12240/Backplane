@@ -202,6 +202,30 @@ void panCamera(CameraState& camera, float aspect, float dx, float dy) {
     camera.targetOffset += (camUp * dy - camRight * dx) * worldPerHeight;
 }
 
+// The heat film (Heat.h): `heat FILE` shows one, `heat` takes it away, `way 0..1` is where along it
+// the picture stands, `smoke 0|1` is the illustration over a part past its limit.
+bool heatCommand(DeferredRenderer& renderer, const std::string& line) {
+    std::istringstream in(line);
+    std::string op;
+    in >> op;
+    float x = 0.0f;
+    if (op == "heat") {
+        if (line.size() <= 5) renderer.heat().hide();
+        else {
+            try {
+                renderer.heat().show(HeatFilm::read(line.substr(5)));
+            } catch (const std::exception& e) {
+                std::cerr << "[sexcrandr_wgpu] " << e.what() << "\n";
+                renderer.heat().hide();
+            }
+        }
+    } else if (op == "way" && in >> x && std::isfinite(x)) renderer.heat().setWay(x);
+    else if (op == "smoke" && in >> x) renderer.heat().setSmoke(x != 0.0f);
+    else return false;
+    renderer.resetAccumulation();
+    return true;
+}
+
 // ---- Streamed session (--serve) ----
 // Text commands on stdin, one per line. On stdout a `frame` header line is
 // followed by that many bytes of JPEG. The hub relays both to a browser.
@@ -256,7 +280,8 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
         std::string op;
         in >> op;
         float x = 0, y = 0, z = 0;
-        if (op == "orbit" && in >> x >> y) {
+        if (heatCommand(renderer, line)) {
+        } else if (op == "orbit" && in >> x >> y) {
             cam.yawDeg = std::remainder(cam.yawDeg - x * 0.35f, 360.0f);
             cam.pitchDeg = std::clamp(cam.pitchDeg + y * 0.30f, -89.5f, 89.5f);
             s["shot"] = "custom";
@@ -366,6 +391,8 @@ int main(int argc, char** argv) {
         bool flagRtIndirect = false;
         bool flagOidn = false;
         bool flagServe = false, flagRaw = false;
+        std::string heatFile, heatWay = "1";
+        bool heatSmoke = true;
         std::string customAssetsDir;
         std::string customShadersDir;
         std::vector<char*> filteredArgv;
@@ -377,6 +404,9 @@ int main(int argc, char** argv) {
             if (a == "--oidn") { flagOidn = true; continue; }
             if (a == "--serve") { flagServe = true; continue; }
             if (a == "--raw") { flagRaw = true; continue; }
+            if (a == "--heat" && i + 1 < argc) { heatFile = argv[++i]; continue; }
+            if (a == "--heat-way" && i + 1 < argc) { heatWay = argv[++i]; continue; }
+            if (a == "--no-smoke") { heatSmoke = false; continue; }
             if (a == "--assets" && i + 1 < argc) { customAssetsDir = argv[++i]; continue; }
             if (a == "--shaders" && i + 1 < argc) { customShadersDir = argv[++i]; continue; }
             filteredArgv.push_back(argv[i]);
@@ -386,7 +416,8 @@ int main(int argc, char** argv) {
         if (cli.sceneJsonPath.empty()) {
             std::cerr << "Usage: sexcrandr_wgpu --scene <scene.json> [--headless --out out.png] "
                          "[--shot hero|closeup|macro|top|bottom|...] [--width W] [--height H] "
-                         "[--samples N] [--pathtrace] [--rt] [--oidn] [--serve [--raw]]\n";
+                         "[--samples N] [--pathtrace] [--rt] [--oidn] [--serve [--raw]] "
+                         "[--heat film.json [--heat-way 0..1] [--no-smoke]]\n";
             return 1;
         }
 
@@ -467,6 +498,11 @@ int main(int argc, char** argv) {
                 return 4;
             }
 
+            if (!heatFile.empty()) {
+                renderer.heat().show(HeatFilm::read(heatFile));
+                heatCommand(renderer, "way " + heatWay);
+                renderer.heat().setSmoke(heatSmoke);
+            }
             if (flagServe) return serve(ctx, renderer, std::move(manifest), schema, std::move(s), assetsDir, cli, flagRaw);
 
             std::vector<std::string> shots = cli.shots;
@@ -662,11 +698,16 @@ int main(int argc, char** argv) {
         };
         bool live = !embedded && std::getenv("BACKPLANE_STUDIO_LIVE") != nullptr;
         bool firstFrame = true, tracing = false;
+        std::chrono::steady_clock::time_point moving{}; // the heat film's last step
         auto handleAction = [&](const std::string& act) {
             edited = true;
             const float curAspect = static_cast<float>(fbW) / static_cast<float>(std::max(1, fbH));
             std::string k = act;
             if (k.rfind("shot:", 0) == 0) k = k.substr(5);
+            if (heatCommand(renderer, k)) {
+                moving = std::chrono::steady_clock::now();
+                return;
+            }
 
             if (embedded && k.rfind("bindings ", 0) == 0) {
                 auto cfg = Json::parse(k.substr(9), nullptr, false);
@@ -993,7 +1034,8 @@ int main(int argc, char** argv) {
                 prevRtMode = rtMode;
             }
             const uint32_t targetSamples = static_cast<uint32_t>(std::clamp(s.value("samples", 32), 1, 256));
-            const bool activeMove = drag != "none" || s.value("turntable", false);
+            const bool activeMove = drag != "none" || s.value("turntable", false) ||
+                std::chrono::steady_clock::now() - moving < std::chrono::milliseconds(250);
 
             // Center the interactive preview in the uncovered area. Exports
             // keep the original camera and never include the drawer offset.
