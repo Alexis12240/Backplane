@@ -3,8 +3,9 @@
 //!
 //! Where a part stands is KiCad's own arithmetic (3d-viewer: BOARD_ADAPTER::GetFootprintMatrix, CalcModelMatrix), in its 3D space
 //! (mm, x right, y UP, z up): T(x, -y, seat) Rz(angle) [Ry(pi) Rz(pi) on the back] T(offset) Rz(-rz) Ry(-ry) Rx(-rx) S(scale). The wire is
-//! 10 um integers in board axes (y down): W = diag(100, -100, 100) from that space, so a model's mesh goes out as W v and its instance as
-//! W M W^-1, which takes the mesh's integers to the board model's.
+//! 10 um integers in board axes (y down): W = diag(100, -100, 100) from that space. A model's own mesh is `FINE` times finer (0.1 um), as
+//! F v with F = FINE W, and its instance is W M F^-1, which takes the mesh's integers to the board model's: at 10 um the fillets of a 0402
+//! or an oscillator fell onto one another, and their triangles collapsed or turned over (thin lines all over the part).
 use super::{mesh, parse, Board, Footprint, Shape, Side, P2};
 use super::super::{glb::Tri3, plot::Plot, solid};
 use std::path::{Path, PathBuf};
@@ -35,9 +36,19 @@ fn lighter(b: &Board) -> (Board, Without) {
     o.lettering.clear();
     (o, Without::Lettering)
 }
+/// The triangles that still have a face on the wire's grid: one whose corners fell in a line there is nothing to see, and a GPU that
+/// paints a pixel of it has its depth from a division by nothing, so the pixel shows over the silkscreen and the mask.
+fn drawn(mut ts: Vec<Tri3>) -> Vec<Tri3> {
+    let mut flat = solid::ints(&ts).map(|(t, _)| {
+        let d = |k: usize, a: usize| (t[3 * k + a] - t[a]) as i64;
+        d(1, 1) * d(2, 2) == d(1, 2) * d(2, 1) && d(1, 2) * d(2, 0) == d(1, 0) * d(2, 2) && d(1, 0) * d(2, 1) == d(1, 1) * d(2, 0)
+    }).collect::<Vec<bool>>().into_iter();
+    ts.retain(|_| !flat.next().unwrap_or(false));
+    ts
+}
 /// What the apps draw of a board meshed as `layers`: all of it, or, when that is over `most`, the board made lighter.
 fn plot_for(b: &Board, layers: &[super::Layer], budget: usize, most: usize) -> (Plot, Without) {
-    let plot = |ls: &[super::Layer]| solid::plot(solid::of(&super::glbw::tris(ls)));
+    let plot = |ls: &[super::Layer]| solid::plot(solid::of(&drawn(super::glbw::tris(ls))));
     let whole = plot(layers);
     if b.silk.is_empty() || whole.solid.as_ref().is_none_or(|s| s.n as usize <= most) { return (whole, Without::Nothing) }
     let (light, without) = lighter(b);
@@ -100,11 +111,12 @@ pub fn board_model_with_meta_in(bytes: &[u8], meta: Option<&[u8]>, models: &Path
     Ok(Made { plot, board, seat, #[cfg(test)] layers, ms: (parse_ms, mesh_ms), without })
 }
 
-/// The most triangles the board's own model may take: all a board needs, unless it has so many parts with models that they need the room
+/// The most triangles the board's own model may take: all a board needs, unless it has so many parts with models that they need the room (`EACH`)
 /// (a board's part models are drawn in the same budget, MOST_TRIS, and what does not fit is boxes).
 pub fn board_budget(b: &Board) -> usize {
     let parts = b.footprints.iter().filter(|f| f.models.iter().any(|m| !m.hide && !m.path.trim().is_empty())).count();
-    if parts > 150 { mesh::MOST_TRIS_WITH_PARTS } else { mesh::MOST_TRIS }
+    if parts <= 40 { return mesh::MOST_TRIS }
+    (MOST_TRIS as usize).saturating_sub(EACH as usize * parts).clamp(mesh::MOST_TRIS_WITH_PARTS, mesh::MOST_TRIS_WITH_SOME)
 }
 /// `board_model` for a board's file, with its companion `<board>.kicad_pcb.backplane.json` rigid-flex regions, kept by content across restarts,
 /// worktrees and saved versions: the solid and the seat are read back (Thunderscope: 1.7 s to mesh, a few ms to read 6 MB), and only the
@@ -120,11 +132,11 @@ pub fn content_key(bytes: &[u8], meta: Option<&[u8]>) -> String {
         Some(m) if !m.is_empty() => format!("-m{:016x}-{}", super::super::plot::mesh_id(m), m.len()),
         _ => String::new(),
     };
-    format!("{reader}{}-{}-{:016x}-{}{meta_tag}", mesh::MOST_TRIS, mesh::MOST_TRIS_WITH_PARTS, super::super::plot::mesh_id(bytes), bytes.len())
+    format!("{reader}{}-{}-{}-{:016x}-{}{meta_tag}", mesh::MOST_TRIS, mesh::MOST_TRIS_WITH_SOME, mesh::MOST_TRIS_WITH_PARTS, super::super::plot::mesh_id(bytes), bytes.len())
 }
 /// `board_model_saved`, kept in `dir`, a board's own models written into `models`.
 fn board_model_saved_in(bytes: &[u8], meta: Option<&[u8]>, dir: &Path, models: &Path) -> Result<Made, String> {
-    let file = dir.join(format!("board-solid-v6-{}.bin", content_key(bytes, meta)));
+    let file = dir.join(format!("board-solid-v7-{}.bin", content_key(bytes, meta)));
     if let Some((so, seat, without)) = std::fs::read(&file).ok().and_then(|b| read_kept(&b)) {
         let t = Instant::now();
         let mut board = read_board_footprints(bytes, models)?;
@@ -201,18 +213,20 @@ fn model_matrix(m: &super::ModelRef) -> M {
     let [ox, oy, oz] = m.offset; let [rx, ry, rz] = m.rotate; let [sx, sy, sz] = m.scale;
     mul(&mul(&mul(&mul(&tr(ox, oy, oz), &rot(2, -rz)), &rot(1, -ry)), &rot(0, -rx)), &sc(sx, sy, sz))
 }
-/// W M W^-1 as the wire's 12 floats: W = diag(100, -100, 100), so rows and columns 1 change sign and the translation is in 10 um
+/// How many of a model's own units make one of the board's (10 um).
+pub const FINE: f64 = 100.0;
+/// W M F^-1 as the wire's 12 floats: W = diag(100, -100, 100), so rows and columns 1 change sign and the translation is in 10 um
 fn wire(m: &M) -> [f32; 12] {
     let s = [1.0, -1.0, 1.0];
     let mut o = [0f32; 12];
-    for r in 0..3 { for c in 0..3 { o[4 * r + c] = (s[r] * s[c] * m[r][c]) as f32; } o[4 * r + 3] = (s[r] * 100.0 * m[r][3]) as f32; }
+    for r in 0..3 { for c in 0..3 { o[4 * r + c] = (s[r] * s[c] * m[r][c] / FINE) as f32; } o[4 * r + 3] = (s[r] * 100.0 * m[r][3]) as f32; }
     o
 }
-/// A model's place on the board, as the wire's affine from the model's integers (W v) to the board model's.
+/// A model's place on the board, as the wire's affine from the model's integers (F v) to the board model's.
 pub fn instance(fp: &Footprint, m: &super::ModelRef, seat: (f64, f64)) -> [f32; 12] { wire(&mul(&footprint_matrix(fp, seat), &model_matrix(m))) }
-/// A model's triangles (mm, its own frame: KiCad's 3D space) as the wire's integers W v: (n, bytes).
+/// A model's triangles (mm, its own frame: KiCad's 3D space) as the wire's integers F v: (n, bytes).
 pub fn encode_model(ts: &[Tri3]) -> (u32, Vec<u8>) {
-    let q = |v: f32| (v as f64 * 100.0).round() as i32;
+    let q = |v: f32| (v as f64 * 100.0 * FINE).round() as i32;
     encode(ts.iter().map(|t| ([q(t.a[0]), -q(t.a[1]), q(t.a[2]), q(t.b[0]), -q(t.b[1]), q(t.b[2]), q(t.c[0]), -q(t.c[1]), q(t.c[2])], t.color)))
 }
 fn zig(d: u32) -> u32 { (d << 1) ^ 0u32.wrapping_sub(d >> 31) }
@@ -406,8 +420,30 @@ pub fn note(b: &Board, p: &Plan) -> String {
 /// The most triangles a model's parts may add (the phones refuse a model of over (64 << 20) / 84 triangles, board and parts together):
 /// past it a part is drawn as its box.
 pub const MOST_TRIS: u64 = APPS_TRIS as u64 - 40_000;
-/// A part model this big is thinned (solid::thin) before it goes out.
-const THIN_OVER: usize = 8000;
+/// A model's copies when it does not fit as it was meshed: a grid of this many cells along it, coarser each time (`coarser`).
+const COARSER: [f32; 5] = [1000.0, 400.0, 120.0, 40.0, 15.0];
+/// What a part still to come is reckoned to need, triangles: KiCad's own models are 150 to 5,500, most of a board's parts under 1,000.
+const EACH: u64 = 1500;
+/// Whether a model of `cost` triangles goes in the room left (`room`), with `after` parts still to come: it takes a third of the room, or
+/// more when the others have theirs all the same. (A third alone made the last part of a full board a rough copy with the room still there.)
+fn fits(cost: u64, room: u64, after: u64) -> bool { cost <= room && (cost.saturating_mul(3) <= room || cost + EACH * after <= room) }
+/// A model with fewer triangles: the corners in one cell of a grid become one of them, the farthest out, wherever they are used, so what
+/// was closed stays closed. (solid::thin_by keeps each corner's own y, right for a board's thin layers; on a part it left slits along
+/// every rounded edge, seen as lines all over an oscillator and a DIP switch.)
+fn coarser(ts: &[Tri3], cells: f32) -> Vec<Tri3> {
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for v in ts.iter().flat_map(|t| [t.a, t.b, t.c]) { for k in 0..3 { lo[k] = lo[k].min(v[k]); hi[k] = hi[k].max(v[k]); } }
+    let size = (0..3).map(|k| (hi[k] - lo[k]).powi(2)).sum::<f32>().sqrt() / cells;
+    if !(size > 0.0 && size.is_finite()) { return ts.to_vec() }
+    let cell = |v: [f32; 3]| -> [i32; 3] { std::array::from_fn(|k| ((v[k] - lo[k]) / size) as i32) };
+    let out = |v: [f32; 3]| (0..3).map(|k| (v[k] - (lo[k] + hi[k]) / 2.0).powi(2)).sum::<f32>();
+    let mut of: std::collections::HashMap<[i32; 3], [f32; 3]> = Default::default();
+    for v in ts.iter().flat_map(|t| [t.a, t.b, t.c]) { let e = of.entry(cell(v)).or_insert(v); if (out(v), v[0], v[1], v[2]) > (out(*e), e[0], e[1], e[2]) { *e = v } }
+    ts.iter().filter_map(|t| {
+        let c = [cell(t.a), cell(t.b), cell(t.c)];
+        (c[0] != c[1] && c[1] != c[2] && c[0] != c[2]).then(|| Tri3 { a: of[&c[0]], b: of[&c[1]], c: of[&c[2]], color: t.color })
+    }).collect()
+}
 
 /// How long the parts took, from the stream's start (ms), and what came. `most`: when nine parts in ten were placed.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -462,26 +498,28 @@ pub fn parts(key: &str, rev: &str, plan: &Plan, board_tris: u64, cache: &super::
         impl Drop for Tell<'_> { fn drop(&mut self) { (self.0)(self.1) } }
         let _tell = Tell(&tell, made); // after this model's frames, whichever way out
         let Some(ix) = by_key.get(k) else { return };
-        let tris = r.ok().and_then(|p| std::fs::read(p).ok()).and_then(|b| super::super::glb::tris(&b).ok()).filter(|t| !t.is_empty());
-        let Some(mut ts) = tris else { failed.fetch_add(1, Relaxed); for &i in ix { fall_back(&plan.uses[i]) } return };
-        if ts.len() > THIN_OVER { ts = solid::thin(ts) }
+        let tris = r.ok().and_then(|p| std::fs::read(p).ok()).and_then(|b| super::super::glb::tris_faces(&b).ok()).filter(|t| !t.0.is_empty());
+        let Some((ts, faces)) = tris else { failed.fetch_add(1, Relaxed); for &i in ix { fall_back(&plan.uses[i]) } return };
+        // each B-rep face is shaded by itself, so a flat lid stays flat beside its fillet
+        let faces = solid::face_runs(&faces, ts.len());
         let (n, mesh) = encode_model(&ts);
         let id = part_id(k);
         for &i in ix {
             let u = &plan.uses[i];
             let k = u.at.len() as u64;
-            // as fine as fits: a part never takes more than a third of what is left, coarser copies before boxes (too many triangles for a phone)
+            // as fine as `fits`: coarser copies before boxes (too many triangles for a phone)
+            let after = (plan.of as u64).saturating_sub(done.load(Relaxed) as u64 + k);
             let mut pick = None;
-            for (lod, cells) in [(0u32, 0.0f32), (1, 120.0), (2, 40.0), (3, 15.0)] {
-                let (n, mesh) = if lod == 0 { (n, mesh.clone()) } else { encode_model(&solid::thin_by(ts.clone(), cells)) };
+            for (lod, cells) in std::iter::once(0.0).chain(COARSER).enumerate() {
+                let (n, mesh) = if lod == 0 { (n, mesh.clone()) } else { encode_model(&coarser(&ts, cells)) };
                 let cost = n as u64 * k;
-                let fits = budget.try_update(Relaxed, Relaxed, |b| (cost <= b && (lod == 3 || cost * 3 <= b)).then(|| b - cost)).is_ok();
-                if fits && n > 0 { pick = Some((lod, n, mesh)); break }
+                let took = budget.try_update(Relaxed, Relaxed, |b| (fits(cost, b, after) || (lod == COARSER.len() && cost <= b)).then(|| b - cost)).is_ok();
+                if took && n > 0 { pick = Some((lod, n, mesh)); break }
             }
             let Some((lod, n, mesh)) = pick else { fall_back(u); continue };
             let id = if lod == 0 { id.clone() } else { format!("{id}~{lod}") };
             let d = done.fetch_add(u.at.len() as u32, Relaxed) + u.at.len() as u32;
-            emit(super::super::plot::part_frame(key, &id, n, &mesh, &u.at, &u.refs, d));
+            emit(super::super::plot::part_frame_faces(key, &id, n, &mesh, &u.at, &u.refs, d, if lod == 0 { &faces } else { &[] }));
             models.fetch_add(1, Relaxed);
             placed(d);
         }
@@ -500,7 +538,7 @@ mod tests {
     fn mr(path: &str) -> ModelRef { ModelRef { path: path.into(), offset: [0.0; 3], scale: [1.0; 3], rotate: [0.0; 3], hide: false, opacity: 1.0 } }
     /// a model point (mm, KiCad 3D space) through an instance to the board model's integers
     fn place(a: &[f32; 12], v: [f64; 3]) -> [f64; 3] {
-        let w = [v[0] * 100.0, -v[1] * 100.0, v[2] * 100.0];
+        let w = [v[0] * 100.0 * FINE, -v[1] * 100.0 * FINE, v[2] * 100.0 * FINE];
         std::array::from_fn(|r| a[4 * r] as f64 * w[0] + a[4 * r + 1] as f64 * w[1] + a[4 * r + 2] as f64 * w[2] + a[4 * r + 3] as f64)
     }
     fn near(a: [f64; 3], b: [f64; 3]) -> bool { (0..3).all(|k| (a[k] - b[k]).abs() < 0.01) }
@@ -521,6 +559,40 @@ mod tests {
         // Ry(pi) Rz(pi) = diag(1, -1, -1): x stays, the model's y flips
         assert!(near(place(&a, [1.0, 0.0, 0.0]), [1100.0, 2000.0, -3.5]));
         assert!(near(place(&a, [0.0, 1.0, 0.0]), [1000.0, 2100.0, -3.5]));
+    }
+    /// A 5 um fillet's strip on a lid, as an 0402's: on the board's 10 um grid it fell flat or turned over.
+    #[test] fn a_small_parts_fine_triangles_keep_their_shape() {
+        let t = |a, b, c| Tri3 { a, b, c, color: 0x808080 };
+        let ts = [t([0.0, 0.0, 0.35], [0.5, 0.004, 0.35], [0.5, 0.0, 0.35]), t([0.5, 0.0, 0.35], [0.5, 0.004, 0.35], [0.503, 0.004, 0.347])];
+        let (n, d) = encode_model(&ts); assert_eq!(n, 2);
+        let (mut at, mut p, mut got) = (0, [0i32; 3], vec![]);
+        let mut num = || { let (mut v, mut s) = (0u32, 0); loop { let b = d[at]; at += 1; v |= ((b & 127) as u32) << s; s += 7; if b < 128 { return v } } };
+        let place = instance(&fp(10.0, 20.0, 0.0, Side::Top), &mr("m"), (1.6, 0.0));
+        for _ in 0..2 { num(); for _ in 0..3 { for a in &mut p { let z = num(); *a = a.wrapping_add((z >> 1) as i32 ^ -((z & 1) as i32)); }
+            got.push(std::array::from_fn::<f64, 3, _>(|r| (0..3).map(|c| place[4 * r + c] as f64 * p[c] as f64).sum::<f64>() + place[4 * r + 3] as f64)); } }
+        for (g, v) in got.iter().zip(ts.iter().flat_map(|t| [t.a, t.b, t.c])) {
+            let want = [1000.0 + v[0] as f64 * 100.0, 2000.0 - v[1] as f64 * 100.0, 160.0 + v[2] as f64 * 100.0];
+            assert!((0..3).all(|k| (g[k] - want[k]).abs() < 0.011), "{g:?} {want:?}"); // within 0.1 um
+        }
+    }
+    /// A closed body made coarser stays closed: every edge is still shared by two triangles.
+    #[test] fn a_coarser_part_has_no_slits() {
+        // a ball of 48 x 24, its corners' heights all different
+        let p = |i: usize, j: usize| { let (a, b) = ((i % 48) as f64 / 48.0 * std::f64::consts::TAU, j as f64 / 24.0 * std::f64::consts::PI);
+            if j == 0 || j == 24 { [0.0, 0.0, b.cos() as f32] } else { [(b.sin() * a.cos()) as f32, (b.sin() * a.sin()) as f32, b.cos() as f32] } };
+        let mut ts = vec![];
+        for j in 0..24 { for i in 0..48 { let q = [p(i, j), p(i, j + 1), p(i + 1, j + 1), p(i + 1, j)];
+            if j < 23 { ts.push(Tri3 { a: q[0], b: q[1], c: q[2], color: 0 }) } if j > 0 { ts.push(Tri3 { a: q[0], b: q[2], c: q[3], color: 0 }) } } }
+        let open = |ts: &[Tri3]| { let mut e: std::collections::HashMap<_, i32> = Default::default(); let k = |v: [f32; 3]| v.map(f32::to_bits);
+            for t in ts { for (u, v) in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] { let (u, v) = (k(u), k(v)); *e.entry(if u < v { (u, v) } else { (v, u) }).or_default() += if u < v { 1 } else { -1 } } }
+            e.values().filter(|n| **n != 0).count() };
+        assert_eq!(open(&ts), 0);
+        for cells in [60.0, 25.0, 12.0] { let c = coarser(&ts, cells); assert!(c.len() < ts.len() && c.len() > 20, "{cells}: {}", c.len()); assert_eq!(open(&c), 0, "{cells}"); }
+        assert!(open(&solid::thin_by(ts, 25.0)) > 0, "the grid that keeps y tears it");
+    }
+    #[test] fn a_part_takes_what_the_others_can_spare() {
+        assert!(fits(17_664, 20_000, 0), "the last part of a full board has all the room left");
+        assert!(!fits(17_664, 20_000, 40)); assert!(fits(6_000, 20_000, 40), "a third at any rate"); assert!(!fits(10, 9, 0));
     }
     #[test] fn a_models_offset_rotation_and_scale_come_before_the_footprints() {
         let mut m = mr("m"); m.offset = [1.0, 0.0, 0.5]; m.rotate = [0.0, 0.0, 90.0]; m.scale = [2.0, 2.0, 2.0];
@@ -589,12 +661,12 @@ mod tests {
         assert!(light.silk.iter().all(|(_, s)| matches!(s, super::super::Shape::Seg { w, .. } if *w == 0.12)), "{:?}", light.silk);
         let (none, w) = lighter(&Board { lettering: vec![], ..b.clone() }); assert_eq!((none.silk.len(), w), (0, Without::Silkscreen));
         let layers = mesh::layers_within(&b, mesh::MOST_TRIS); let bytes = |p: &Plot| { let s = p.solid.as_ref().unwrap(); (s.n, s.d.clone()) };
-        let whole = solid::plot(solid::of(&super::super::glbw::tris(&layers))); let n = bytes(&whole).0 as usize;
+        let whole = solid::plot(solid::of(&drawn(super::super::glbw::tris(&layers)))); let n = bytes(&whole).0 as usize;
         let (same, w) = plot_for(&b, &layers, mesh::MOST_TRIS, n); assert_eq!((bytes(&same), w), (bytes(&whole), Without::Nothing));
         let (less, w) = plot_for(&b, &layers, mesh::MOST_TRIS, n - 1); assert_eq!(w, Without::Lettering); assert!(bytes(&less).0 < bytes(&whole).0);
         // the apps are told on the model itself, also when it is read back; a board drawn whole says nothing
         let told = |p: &Plot| p.solid.as_ref().unwrap().without; assert_eq!((told(&whole), told(&less)), ("", "lettering"));
-        assert_eq!(bytes(&less), bytes(&solid::plot(solid::of(&super::super::glbw::tris(&mesh::layers(&light))))));
+        assert_eq!(bytes(&less), bytes(&solid::plot(solid::of(&drawn(super::super::glbw::tris(&mesh::layers(&light)))))));
         for w in [Without::Nothing, Without::Lettering, Without::Silkscreen] { assert_eq!(read_kept(&write_kept(less.solid.as_ref().unwrap(), (1.0, 2.0), w)).unwrap().2, w); }
         assert_eq!(read_kept(&write_kept(less.solid.as_ref().unwrap(), (1.0, 2.0), Without::Silkscreen)).unwrap().0.without, "silkscreen");
         let mut big = less.solid.clone().unwrap(); big.n = APPS_TRIS as u32 + 1;
@@ -619,7 +691,10 @@ mod tests {
             let plan = plan(&made.board, made.seat, &|raw: &str| super::super::models::resolve_in(raw, &dir, &env, &emb));
             let td = crate::plat::tmp::dir("pcb3d-dump");
             let tools = super::super::super::stepglb::machine(&td);
-            parts("2|/r|", "", &plan, 0, &cache, &tools, &std::sync::atomic::AtomicBool::new(false), &|_f: Vec<u8>| {}, &|_| {}); // the cache warm, every model converted
+            let rough = std::sync::Mutex::new(0);
+            let board_tris = made.plot.solid.as_ref().unwrap().n as u64;
+            let times = parts("2|/r|", "", &plan, board_tris, &cache, &tools, &std::sync::atomic::AtomicBool::new(false), &|f: Vec<u8>| { if f[..f.len().min(160)].windows(3).any(|w| w[0].is_ascii_hexdigit() && w[1] == b'~' && (b'1'..=b'5').contains(&w[2])) { *rough.lock().unwrap() += 1 } }, &|_| {}); // the cache warm, every model converted
+            eprintln!("{stem}: meshed in {:.0} ms, {board_tris} triangles, {} models a coarser copy, {} boxes", made.ms.1, rough.lock().unwrap(), times.boxes);
             let side: std::collections::HashMap<&str, &str> = made.board.footprints.iter().map(|f| (f.reference.as_str(), if f.side == Side::Bottom { "B" } else { "F" })).collect();
             let ext = |ts: &[[i32; 9]], a: &[f32; 12]| {
                 let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
@@ -632,7 +707,7 @@ mod tests {
                 let Ok(k) = super::super::models::key(&u.path) else { continue };
                 let Some(Ok(g)) = cache.lookup(&k) else { continue };
                 let ts = super::super::super::glb::tris(&std::fs::read(g).unwrap()).unwrap();
-                let q = |v: f32| (v as f64 * 100.0).round() as i32;
+                let q = |v: f32| (v as f64 * 100.0 * FINE).round() as i32;
                 let ints: Vec<[i32; 9]> = ts.iter().map(|t| [q(t.a[0]), -q(t.a[1]), q(t.a[2]), q(t.b[0]), -q(t.b[1]), q(t.b[2]), q(t.c[0]), -q(t.c[1]), q(t.c[2])]).collect();
                 for (r, a) in u.refs.iter().zip(&u.at) { rows.push(serde_json::json!({"ref": r, "side": side.get(r.as_str()).copied().unwrap_or("?"), "box": ext(&ints, a), "model": u.path.to_string_lossy()})); }
             }
@@ -688,7 +763,7 @@ mod tests {
         // nothing but the kept model is written for a board: no file beside it that nobody reads
         let kept: Vec<String> = std::fs::read_dir(&td).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n != "b.kicad_pcb").collect();
         assert_eq!(kept, ["boards"]);
-        assert!(std::fs::read_dir(td.join("boards")).unwrap().flatten().all(|e| e.file_name().to_string_lossy().starts_with("board-solid-v6-")));
+        assert!(std::fs::read_dir(td.join("boards")).unwrap().flatten().all(|e| e.file_name().to_string_lossy().starts_with("board-solid-v7-")));
         std::fs::remove_dir_all(td.join("boards")).unwrap(); assert_eq!(save(&text, None).0, 1, "its kept solid is gone");
     }
 }

@@ -244,12 +244,44 @@ pub fn area(s: &Shapes) -> f64 {
     s.iter().map(|sh| sh.iter().enumerate().map(|(i, r)| { let a = area2(r).abs() / 2.0; if i == 0 { a } else { -a } }).sum::<f64>()).sum()
 }
 
+/// How far a ring may move when its spare points go, mm: under a third of the wire's unit (mesh::WIRE), so nothing of it is seen.
+const SPARE: f64 = 0.003;
+/// The shapes without the points their rings do not need: a union leaves one wherever two strokes cross, a third of a silkscreen's. What
+/// shares an edge with a shape is made from it afterwards, never thinned beside it.
+pub fn spare(s: Shapes) -> Shapes {
+    s.into_par_iter().map(|sh| sh.into_iter().map(|r| spare_ring(r, SPARE)).collect()).collect()
+}
+/// Douglas and Peucker's thinning of a closed ring, from its first point and the one farthest from it.
+fn spare_ring(r: Ring, tol: f64) -> Ring {
+    let n = r.len();
+    if n < 5 { return r }
+    let d2 = |a: Pt, b: Pt| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2);
+    let far = (1..n).max_by(|&i, &j| d2(r[i], r[0]).total_cmp(&d2(r[j], r[0]))).unwrap_or(1);
+    let mut keep = vec![false; n + 1];
+    keep[0] = true; keep[far] = true; keep[n] = true;
+    let mut todo = vec![(0, far), (far, n)];
+    while let Some((i, j)) = todo.pop() {
+        if j - i < 2 { continue }
+        let (a, b) = (r[i], r[j % n]);
+        let l2 = d2(a, b);
+        let off = |p: Pt| { // from the stretch a to b, its ends counted
+            let t = if l2 > 0.0 { (((p[0] - a[0]) * (b[0] - a[0]) + (p[1] - a[1]) * (b[1] - a[1])) / l2).clamp(0.0, 1.0) } else { 0.0 };
+            d2(p, [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])])
+        };
+        let (k, d) = (i + 1..j).map(|k| (k, off(r[k]))).max_by(|x, y| x.1.total_cmp(&y.1)).unwrap();
+        if d > tol * tol { keep[k] = true; todo.push((i, k)); todo.push((k, j)); }
+    }
+    if keep[..n].iter().filter(|k| **k).count() < 3 { return r }
+    r.into_iter().zip(keep).filter_map(|(p, k)| k.then_some(p)).collect()
+}
+
 /// Triangles of a shape set: points and u32 indices, every triangle counter-clockwise (+z normal). Big sets are cut into chunks that
 /// triangulate on their own cores.
 pub fn triangulate(s: &Shapes) -> (Vec<Pt>, Vec<u32>) {
     const CHUNK: usize = 400;
     let parts: Vec<(Vec<Pt>, Vec<u32>)> = s.par_chunks(CHUNK).map(|ch| {
-        let t = ch.triangulate().to_triangulation::<u32>();
+        // Delaunay: as few needles as there can be. One 70 mm long and a hair wide is painted by some GPUs over what covers it
+        let t = ch.triangulate().into_delaunay().to_triangulation::<u32>();
         (t.points, t.indices)
     }).collect();
     let (mut pts, mut idx) = (Vec::with_capacity(parts.iter().map(|p| p.0.len()).sum()), Vec::with_capacity(parts.iter().map(|p| p.1.len()).sum()));
