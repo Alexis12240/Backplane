@@ -16,13 +16,13 @@ pub(super) struct Stream {
     pub image: Option<Arc<RenderImage>>,
     pub(super) bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     pub(super) drag: Option<(Action, Point<Pixels>)>,
-    /// Where the button that selects went down, until it moves away from there: let go before that, it is a click.
-    pub(super) press: Option<Point<Pixels>>,
+    /// Where the button that selects, or the one that asks for a menu (true), went down, until it moves away from there: let go before
+    /// that, it is a click.
+    pub(super) press: Option<(Point<Pixels>, bool)>,
     pub png: Option<PathBuf>,
     pub export: Arc<std::sync::atomic::AtomicU8>,
     pub dof: bool,
     pub mat: bool,
-    pub light: bool,
     pub realtime: bool,
     pub exposure: i32,
     pub aperture: i32,
@@ -56,10 +56,6 @@ impl ChildPane {
             "inspector" => {
                 self.inspector = !self.inspector;
                 return;
-            }
-            "light" | "dark" => {
-                self.stream.light = action == "light";
-                format!("background {}", u8::from(self.stream.light)) // i18n-ok: renderer protocol
             }
             "realtime" | "trace" => {
                 self.stream.realtime = action == "realtime";
@@ -107,11 +103,21 @@ impl ChildPane {
         let _ = self.commands.send(cmd);
     }
 
-    /// Asks for the part under a point of the picture: the answer is `picked REF`.
-    fn pick(&self, at: Point<Pixels>) {
+    /// The renderer's command to come closer to what is at a point of the picture.
+    pub(super) fn closer(&self, at: Point<Pixels>) -> Option<String> {
+        let b = (*self.stream.bounds.lock().unwrap())?;
+        let h = f32::from(b.size.height).max(1.);
+        let x = (f32::from(at.x - b.origin.x) - f32::from(b.size.width) * 0.5) / h;
+        let y = f32::from(at.y - b.origin.y) / h - 0.5;
+        Some(format!("zoom 2.5 {x} {y}")) // i18n-ok: renderer protocol
+    }
+
+    /// Asks for the part under a point of the picture: the answer is `picked REF`. With `menu`, one opens there with it.
+    fn pick(&mut self, at: Point<Pixels>, menu: bool) {
         let Some(b) = *self.stream.bounds.lock().unwrap() else {
             return;
         };
+        self.asked.push_back(menu.then_some(at));
         let h = f32::from(b.size.height).max(1.);
         let x = (f32::from(at.x - b.origin.x) - f32::from(b.size.width) * 0.5) / h;
         let y = f32::from(at.y - b.origin.y) / h - 0.5;
@@ -146,6 +152,7 @@ impl ChildPane {
     }
 
     pub(super) fn surface(&self, cx: &mut Context<Backplane>) -> Div {
+        self.shown.draw();
         let mut pane = div()
             .relative()
             .w_full()
@@ -169,7 +176,7 @@ impl ChildPane {
                 let Some(p) = app.screens.studio.child.as_mut() else {
                     return;
                 };
-                if let Some(at) = p.stream.press {
+                if let Some((at, _)) = p.stream.press {
                     let (dx, dy) = (f32::from(e.position.x - at.x), f32::from(e.position.y - at.y));
                     if dx.hypot(dy) <= CLICK {
                         return;
@@ -223,8 +230,8 @@ impl ChildPane {
                        _: &mut Context<Backplane>| {
                 if let Some(p) = app.screens.studio.child.as_mut() {
                     p.stream.drag = None;
-                    if let Some(at) = p.stream.press.take() {
-                        p.pick(at);
+                    if let Some((at, menu)) = p.stream.press.take() {
+                        p.pick(at, menu);
                     }
                 }
             };
@@ -236,10 +243,11 @@ impl ChildPane {
                             && let Some(b) = mousecfg::button(e.button)
                         {
                             let (scheme, mods) = (mousecfg::solid(), mousecfg::mods(&e.modifiers));
-                            p.stream.press = scheme.selects(b, mods).then_some(e.position);
+                            let menu = e.button == MouseButton::Right && !e.modifiers.modified();
+                            p.stream.press = (menu || scheme.selects(b, mods)).then_some((e.position, menu));
                             p.stream.drag = Some((scheme.drag(b, mods), e.position));
                             // a double click fits, as on the light page
-                            if e.click_count >= 2 && p.stream.press.take().is_some() {
+                            if !menu && e.click_count >= 2 && p.stream.press.take().is_some() {
                                 p.stream.drag = None;
                                 let _ = p.commands.send("fit\n".into()); // i18n-ok: renderer protocol
                             }

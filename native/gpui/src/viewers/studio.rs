@@ -8,8 +8,8 @@ use super::{
 use crate::{
     Backplane,
     hub::Command,
-    i18n::{t, trs},
-    screens::{attach, images, media_copy},
+    i18n::{t, tf, trs},
+    screens::{attach, ctxmenu, images, media_copy},
     theme,
 };
 use gpui::{prelude::*, *};
@@ -93,6 +93,35 @@ fn times(what: &str) {
     let (s, ms) = (now.as_secs() % 86400, now.subsec_millis());
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(file, "{:02}:{:02}:{:02}.{ms:03} {what}", s / 3600, s / 60 % 60, s % 60); // i18n-ok: log
+    }
+}
+
+/// The pictures of a view in motion as the window took them, and as it drew them.
+#[cfg(any(windows, target_os = "macos"))]
+#[derive(Default)]
+struct Shown {
+    taken: u32,
+    drawn: std::cell::Cell<u32>,
+    fresh: std::cell::Cell<bool>,
+    last: Option<Instant>,
+    gap: Duration,
+}
+#[cfg(any(windows, target_os = "macos"))]
+impl Shown {
+    fn add(&mut self, now: Instant) {
+        self.gap = self.last.replace(now).map_or(self.gap, |last| self.gap.max(now - last));
+        self.taken += 1;
+        self.fresh.set(true);
+    }
+    fn draw(&self) {
+        self.drawn.set(self.drawn.get() + u32::from(self.fresh.replace(false)));
+    }
+}
+#[cfg(any(windows, target_os = "macos"))]
+impl std::fmt::Display for Shown {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        // the wait for the picture at rest, some 200 ms after the last move, is one of them
+        write!(f, "the window took {} and drew {}, longest wait {} ms", self.taken, self.drawn.get(), self.gap.as_millis()) // i18n-ok: log
     }
 }
 
@@ -204,10 +233,18 @@ struct ChildPane {
     /// Whether a quick and a finished picture of this scene have come.
     #[cfg(any(windows, target_os = "macos"))]
     pictured: [bool; 2],
+    #[cfg(any(windows, target_os = "macos"))]
+    shown: Shown,
     top: u64,
     container: u64,
     frame: Option<u64>,
     marker: Arc<Mutex<Option<HitboxId>>>,
+    /// Where its own window lies.
+    place: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    /// For each part asked for and not answered yet, where a menu is to open with it.
+    asked: std::collections::VecDeque<Option<Point<Pixels>>>,
+    /// The background it was told last.
+    back: String,
     placed: Option<(nc::R, Vec<nc::R>)>,
     root: (i32, i32),
     /// The part it was last told to light.
@@ -382,7 +419,23 @@ impl ChildPane {
         cx.spawn(async move |weak, cx| {
             #[cfg(any(windows, target_os = "macos"))]
             let mut last_frame = None;
-            while let Ok((event, bytes)) = events.recv().await {
+            #[cfg(any(windows, target_os = "macos"))]
+            let mut held = None;
+            loop {
+                #[cfg(any(windows, target_os = "macos"))]
+                let said = held.take();
+                #[cfg(not(any(windows, target_os = "macos")))]
+                let said = None;
+                let said = match said {
+                    Some(said) => said,
+                    None => match events.recv().await {
+                        Ok(said) => said,
+                        Err(_) => break,
+                    },
+                };
+                #[cfg(any(windows, target_os = "macos"))]
+                let said = picture::newest(said, || events.try_recv().ok(), &mut held);
+                let (event, bytes) = said;
                 #[cfg(any(windows, target_os = "macos"))]
                 let (event, bytes, picture) = if picture::header(&event) {
                     let Some(bytes) = bytes else { continue };
@@ -430,6 +483,9 @@ impl ChildPane {
                                     p.ortho = *ortho == "1";
                                     p.view = view.to_string();
                                     let traced = usize::from(*samples != "0");
+                                    if traced == 0 {
+                                        p.shown.add(Instant::now());
+                                    }
                                     if !std::mem::replace(&mut p.pictured[traced], true) {
                                         times(["first picture", "first finished picture"][traced]); // i18n-ok: log
                                     }
@@ -446,12 +502,41 @@ impl ChildPane {
                                 return true;
                             }
                         }
-                        if super::gpuuse::studio_says(&event) {
+                        if event.starts_with("pace ") {
+                            #[cfg(any(windows, target_os = "macos"))]
+                            let event = format!("{event}; {}", std::mem::take(&mut p.shown)); // i18n-ok: log
                             times(&event);
                             return true;
                         }
+                        if super::gpuuse::studio_says(&event) {
+                            times(&event);
+                            let _ = super::gpuuse::cards(); // looked for from here, away from this thread
+                            cx.background_executor()
+                                .spawn(async {
+                                    Timer::after(Duration::from_secs(5)).await;
+                                    times(&super::gpuuse::cards());
+                                })
+                                .detach();
+                            return true;
+                        }
+                        // the pane's own window: its next answer is what was right-clicked there
+                        if let Some(at) = event.strip_prefix("menu ") {
+                            let mut at = at.split(' ').filter_map(|v| v.parse::<f32>().ok());
+                            if let (Some(x), Some(y), Some(b)) = (at.next(), at.next(), *p.place.lock().unwrap()) {
+                                let at = point(b.origin.x + b.size.width * x, b.origin.y + b.size.height * y);
+                                p.asked.push_back(Some(at));
+                            }
+                            return true;
+                        }
                         if let Some(part) = event.strip_prefix("picked") {
-                            crate::screens::plotview::probe_part(app, part.trim());
+                            let menu = p.asked.pop_front().flatten();
+                            // the board under the pointer says nothing about the part that was chosen
+                            if menu.is_none() || !part.trim().is_empty() {
+                                crate::screens::plotview::probe_part(app, part.trim());
+                            }
+                            if let Some(at) = menu {
+                                app.studio_menu(at, part.trim(), cx);
+                            }
                             cx.notify();
                             return true;
                         }
@@ -557,6 +642,8 @@ impl ChildPane {
             given: started,
             #[cfg(any(windows, target_os = "macos"))]
             pictured: [false; 2],
+            #[cfg(any(windows, target_os = "macos"))]
+            shown: Shown::default(),
             ortho: false,
             inspector: false,
             view: String::new(),
@@ -571,6 +658,9 @@ impl ChildPane {
             container: 0,
             frame: None,
             marker: Default::default(),
+            place: Default::default(),
+            asked: Default::default(),
+            back: "0".into(),
             placed: None,
             root: (i32::MIN, 0),
             lit: String::new(),
@@ -807,6 +897,53 @@ pub struct Studio {
     width: f32,
     more: bool,
     film_bar: Option<Entity<FilmBar>>,
+}
+
+/// How the renderer is told of the background the 3D pages have (`Backdrop::resolve`): its dark studio, its light one, or that in a colour.
+fn studio_back(mode: &str, rgb: u32, light_theme: bool) -> String {
+    match mode {
+        "custom" => format!("{rgb:06x}"),
+        "light" => "1".into(),
+        "dark" => "0".into(),
+        _ => u8::from(light_theme).to_string(),
+    }
+}
+
+/// The menu of a right click: on a part, what can be done with it; anywhere, the background and the picture. `views`: the pages there are.
+fn menu_items(name: &str, part: Option<&Part>, pcb: &str, views: &[&str], back: &str, closer: Option<&str>) -> Vec<ctxmenu::Item> {
+    let does = |label: String, action: &str| ctxmenu::item(&label, ctxmenu::LOCAL_STUDIO, action, false);
+    let mut items = Vec::new();
+    if !name.is_empty() {
+        let of = |key: &str| tf(key, &[("part", name.into())]);
+        let mut about = vec![format!("- Selected ref: {name}")]; // i18n-ok: structured agent prompt context
+        if let Some(p) = part {
+            for (what, value) in [("Value", &p.value), ("Footprint", &p.footprint), ("3D model", &p.model)] { // i18n-ok: structured agent prompt context
+                if !value.is_empty() {
+                    about.push(format!("- {what}: {value}")); // i18n-ok: joins translated words
+                }
+            }
+        }
+        if !pcb.is_empty() {
+            about.push(format!("- Board: {pcb}")); // i18n-ok: structured agent prompt context
+        }
+        let about = about.join("\n");
+        for (kind, key) in [("board", "sexcrandr.menu.board"), ("schematic", "sexcrandr.menu.schematic")] {
+            if views.contains(&kind) {
+                items.push(does(of(key), &format!("view:{kind}")));
+            }
+        }
+        if let Some(closer) = closer {
+            items.push(does(of("sexcrandr.menu.closer"), closer));
+        }
+        items.push(ctxmenu::item(&of("sexcrandr.menu.ask"), ctxmenu::LOCAL_ASK_AI, &about, false));
+        items.push(ctxmenu::item(&of("sexcrandr.menu.copy"), ctxmenu::LOCAL_COPY, &about, false));
+    }
+    items.push(does(t("viewer.fit"), "fit"));
+    for (mode, key) in [("light", "sexcrandr.menu.back.light"), ("dark", "sexcrandr.menu.back.dark"), ("auto", "sexcrandr.menu.back.auto")] {
+        let tick = if back == mode { "✓ " } else { "" };
+        items.push(does(format!("{tick}{}", t(key)), mode));
+    }
+    items
 }
 
 /// What a click on a part shows of it.
@@ -1115,11 +1252,26 @@ impl Backplane {
     }
 
     pub(crate) fn studio_action(&mut self, action: &str, cx: &mut Context<Self>) {
+        // the background is one setting for every 3D page, and it is remembered
+        if matches!(action, "dark" | "light" | "auto") {
+            self.local_press("viewer-bg", action, cx);
+            return;
+        }
+        if let Some(kind) = action.strip_prefix("view:") {
+            self.rail_press("view-kind", kind, cx);
+            return;
+        }
+        if action.starts_with("zoom ") {
+            if let Some(p) = &self.screens.studio.child {
+                let _ = p.commands.send(format!("{action}\n"));
+            }
+            return;
+        }
         let st = &mut self.screens.studio;
         #[cfg(any(windows, target_os = "macos"))]
         if matches!(
             action,
-            "dof" | "mat" | "light" | "dark" | "realtime" | "trace" | "ev-" | "ev+" | "f-" | "f+"
+            "dof" | "mat" | "realtime" | "trace" | "ev-" | "ev+" | "f-" | "f+"
         ) && let Some(p) = &mut st.child
         {
             p.stream_action(action);
@@ -1187,6 +1339,18 @@ impl Backplane {
             self.viewer_show_window(cx);
         }
         cx.notify();
+    }
+
+    fn studio_menu(&mut self, at: Point<Pixels>, name: &str, cx: &mut Context<Self>) {
+        let viewer = &self.data["thread"]["viewer"];
+        let views: Vec<&str> = ["board", "schematic"].into_iter().filter(|k| crate::ui::rail_enabled(viewer, k)).collect();
+        let st = &self.screens.studio;
+        #[cfg(any(windows, target_os = "macos"))]
+        let closer = st.child.as_ref().and_then(|p| p.closer(at));
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let closer: Option<String> = None;
+        let items = menu_items(name, st.parts.get(name), &st.pcb, &views, &self.local.viewer_bg, closer.as_deref());
+        self.ctx_open(at, items, cx);
     }
 
     pub(crate) fn studio_answer(&mut self, id: u64, reply: &Value, cx: &mut Context<Self>) -> bool {
@@ -1533,6 +1697,7 @@ impl Backplane {
         let light = self.light();
         let c = |n: &str| theme::color(light, n);
         let film = self.screens.mgmt.film();
+        let back = studio_back(&self.local.viewer_bg, self.local.viewer_bg_rgb, light);
         let probed = crate::screens::plotview::probed_part(self);
         let page: Option<Entity<SolidPage>> = tile
             .map_or_else(|| self.screens.active_solid(), |id| self.screens.tile_solid(id))
@@ -1658,10 +1823,14 @@ impl Backplane {
             if p.frame.is_none() {
                 p.tick();
             }
+            if p.back != back {
+                let _ = p.commands.send(format!("background {back}\n")); // i18n-ok: renderer protocol
+                p.back = back.clone();
+            }
             p.aim(look);
             if !st.missing && p.ready() && (p.generation != 0 || st.request == 0) {
                 #[cfg(not(any(windows, target_os = "macos")))]
-                let marker = p.marker.clone();
+                let (marker, place) = (p.marker.clone(), p.place.clone());
                 #[cfg(not(any(windows, target_os = "macos")))]
                 {
                     p.aiming = false; // its window is up
@@ -1766,6 +1935,7 @@ impl Backplane {
                     .child(
                         canvas(
                             move |b, w, _| {
+                                *place.lock().unwrap() = Some(b);
                                 *marker.lock().unwrap() =
                                     Some(w.insert_hitbox(b, HitboxBehavior::Normal).id);
                             },
@@ -1794,8 +1964,8 @@ impl Backplane {
                             ("trace", "sexcrandr.trace", !p.stream.realtime),
                         ],
                         [
-                            ("dark", "settings.theme.dark", !p.stream.light),
-                            ("light", "settings.theme.light", p.stream.light),
+                            ("dark", "settings.theme.dark", back == "0"),
+                            ("light", "settings.theme.light", back == "1"),
                         ],
                         [
                             ("mat", "sexcrandr.mat", p.stream.mat),
@@ -2260,6 +2430,29 @@ mod tests {
         assert_eq!(board_key(&v), None);
         assert!(board_key(&json!({"open":"mech","key":"2|root|"})).is_none());
         assert!(board_key(&json!({"open":"3d","key":"2|root|"})).is_some());
+    }
+
+    #[test]
+    fn the_background_setting_is_the_renderers_too() {
+        for (mode, light, says) in [("auto", true, "1"), ("auto", false, "0"), ("light", false, "1"), ("dark", true, "0"), ("custom", false, "00a9c7")] {
+            assert_eq!(super::studio_back(mode, 0xa9c7, light), says);
+        }
+    }
+
+    #[test]
+    fn a_right_click_offers_what_can_be_done_there() {
+        let does = |name, part, views: &[&str]| -> Vec<String> {
+            super::menu_items(name, part, "a.kicad_pcb", views, "light", Some("zoom 2.5 0 0")).into_iter().map(|i| i.value).collect()
+        };
+        let part = super::Part { value: "74HC14".into(), ..Default::default() };
+        let on = does("U1", Some(&part), &["board", "schematic"]);
+        assert_eq!(on[..3], ["view:board", "view:schematic", "zoom 2.5 0 0"]);
+        assert!(on[3].contains("U1") && on[3].contains("74HC14") && on[3].contains("a.kicad_pcb"));
+        assert_eq!(on[5..], ["fit", "light", "dark", "auto"]);
+        assert!(!does("U1", None, &["board"]).contains(&"view:schematic".to_string()));
+        assert_eq!(does("", None, &["board", "schematic"]), ["fit", "light", "dark", "auto"]);
+        let ticked: Vec<_> = super::menu_items("", None, "", &[], "light", None).into_iter().filter(|i| i.label.starts_with('✓')).map(|i| i.value).collect();
+        assert_eq!(ticked, ["light"]);
     }
 
     #[test]
