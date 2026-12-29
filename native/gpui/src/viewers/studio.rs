@@ -78,6 +78,17 @@ fn executable() -> Option<PathBuf> {
     (bin.is_absolute() && bin.is_file()).then_some(bin)
 }
 
+/// What the way to the first picture took, a line a step with the time of day in UTC, in the file `BACKPLANE_STUDIO_TIMES` names
+/// (a window started from Windows' desktop has no other place to say it).
+fn times(what: &str) {
+    let Some(path) = std::env::var_os("BACKPLANE_STUDIO_TIMES") else { return }; // i18n-ok: process environment
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let (s, ms) = (now.as_secs() % 86400, now.subsec_millis());
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{:02}:{:02}:{:02}.{ms:03} {what}", s / 3600, s / 60 % 60, s % 60); // i18n-ok: log
+    }
+}
+
 type FileStamp = (PathBuf, bp_plat::plat::FileStamp);
 
 fn unchanged(files: &[FileStamp]) -> bool {
@@ -183,6 +194,9 @@ struct ChildPane {
     started: Instant,
     /// When it was last given something to show.
     given: Instant,
+    /// Whether a quick and a finished picture of this scene have come.
+    #[cfg(any(windows, target_os = "macos"))]
+    pictured: [bool; 2],
     top: u64,
     container: u64,
     frame: Option<u64>,
@@ -390,6 +404,10 @@ impl ChildPane {
                                 if let [_, _, _, _, samples, ortho, view] = fields.as_slice() {
                                     p.ortho = *ortho == "1";
                                     p.view = view.to_string();
+                                    let traced = usize::from(*samples != "0");
+                                    if !std::mem::replace(&mut p.pictured[traced], true) {
+                                        times(["first picture", "first finished picture"][traced]); // i18n-ok: log
+                                    }
                                     p.status = if *samples == "0" {
                                         t("sexcrandr.realtime")
                                     } else {
@@ -404,6 +422,7 @@ impl ChildPane {
                             }
                         }
                         if super::gpuuse::studio_says(&event) {
+                            times(&event);
                             return true;
                         }
                         if event == "refresh" {
@@ -493,6 +512,7 @@ impl ChildPane {
             }
         })
         .detach();
+        times(if scene.is_some() { "renderer started with a scene" } else { "renderer started, waiting for a scene" }); // i18n-ok: log
         Some(Self {
             #[cfg(any(windows, target_os = "macos"))]
             stream,
@@ -505,6 +525,8 @@ impl ChildPane {
             commands,
             started,
             given: started,
+            #[cfg(any(windows, target_os = "macos"))]
+            pictured: [false; 2],
             ortho: false,
             inspector: false,
             view: String::new(),
@@ -635,6 +657,10 @@ impl ChildPane {
                 self.stream.image = None;
             }
             self.loaded = false;
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                self.pictured = [false; 2];
+            }
             self.given = Instant::now();
         }
         self.waiting = false;
@@ -816,6 +842,7 @@ impl Studio {
             self.starts.insert(tag, self.thread.clone());
         }
         if action == "scene" {
+            times("3D asks for the scene"); // i18n-ok: log
             self.force = false;
         }
         self.request = tag;
@@ -1070,6 +1097,7 @@ impl Backplane {
         }
         match phase {
             "scene" if st.local && !st.still => {
+                times("the scene is here"); // i18n-ok: log
                 if st.pcb.is_empty()
                     && let Some(pcb) = r["pcb"].as_str()
                 {
@@ -1284,6 +1312,7 @@ impl Backplane {
                     st.ahead = None; // left, or 3D is on show and asks for itself
                     return;
                 }
+                times("a scene is asked for ahead of 3D"); // i18n-ok: log
                 // Its answer is for nobody: the hub keeps the scene, and 3D asks for it again.
                 let tag = NEXT.fetch_add(1, Ordering::Relaxed);
                 let ask = json!({"action":"scene","thread":board.0,"pcb":board.1,"force":false});

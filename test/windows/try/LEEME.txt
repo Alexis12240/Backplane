@@ -7,3 +7,5 @@ SEXYBOARD: BACKPLANE DE PRUEBA PARA WINDOWS, CON SEXYRENDR
 
 Para el 3D realista (SexyRendr) hace falta KiCad 10 o 9 instalado. Los agentes y Git se usan los que ya tengas en Windows.
 Todo se guarda en la carpeta "datos". Tu Backplane instalado, si lo tienes, no cambia. Para borrar la prueba, cierra Backplane y borra la carpeta.
+
+Si el 3D tarda, manda datos\hub.log y datos\3d.log: dicen cuánto tomó cada paso y qué tarjeta gráfica dibuja.

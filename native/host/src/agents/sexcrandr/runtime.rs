@@ -371,9 +371,11 @@ async fn prepare_once(
 
     let mut stderr_lines = BufReader::new(stderr_pipe).lines();
     let mut stderr_all = String::new();
+    let (begun, mut steps) = (std::time::Instant::now(), String::new());
     let status = timeout(Duration::from_secs(300), async {
         while let Ok(Some(line)) = stderr_lines.next_line().await {
             if let Some((step, total, msg)) = parse_stage_line(&line) {
+                steps.push_str(&format!(", step {step} at {:.1} s", begun.elapsed().as_secs_f32()));
                 on_stage(step, total, msg);
             } else {
                 if !stderr_all.is_empty() {
@@ -394,6 +396,8 @@ async fn prepare_once(
         status,
         stderr_all.trim()
     );
+    let name = pcb.file_name().unwrap_or_default().to_string_lossy();
+    eprintln!("SexyRendr: {name} prepared in {:.1} s{steps}, with {kicad_cli}", begun.elapsed().as_secs_f32());
     let line = stdout
         .lines()
         .rev()

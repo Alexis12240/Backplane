@@ -14,7 +14,7 @@ for name in ("first time", "opened again"):
     with log.open("wb") as out:
         t = time.monotonic()
         p = subprocess.Popen(["app/backplane-gpui.exe", "--url", f"ws://127.0.0.1:{sys.argv[1]}", "--token-file", "datos/token", "--theme", "dark",
-                              "--script", "first.json", "--exit-after", "200"], stdout=out, stderr=out, env={**os.environ, "BACKPLANE_STUDIO_TIMING": "1"})
+                              "--script", "first.json", "--exit-after", "200"], stdout=out, stderr=out, env={**os.environ, "BACKPLANE_STUDIO_TIMING": "1", "BACKPLANE_STUDIO_TIMES": "3d.log"})
         go = done = ahead = None
         while p.poll() is None and time.monotonic() - t < 180 and not done:
             said, now = log.read_bytes(), time.monotonic()
@@ -27,4 +27,6 @@ for name in ("first time", "opened again"):
         p.kill()
         p.wait()
     print(f"3D, {name}: " + (f"SexyRendr's first picture {done - go:.1f} s after the press" if done else "no picture") + (" (it had drawn before)" if ahead else ""), flush=True)
+    print(Path("3d.log").read_text() if Path("3d.log").exists() else "no 3d.log", flush=True)
+    Path("3d.log").unlink(missing_ok=True)
     time.sleep(8)
