@@ -299,6 +299,7 @@ where
         let before = scene_revision(home, pcb)?;
         match prepare_once(home, prep_cli, pcb, kicad_cli, &models, force, &mut on_stage).await {
             Ok(summary) => {
+                say_standins(kicad_cli, &summary);
                 let mut meta = key.remember(summary);
                 // Older helpers lack a model list. Also retain the pre-export
                 // revision if a save raced dependency validation.
@@ -317,6 +318,15 @@ where
         }
     }
     unreachable!()
+}
+
+/// The log's line for a scene with parts drawn as simple shapes: the KiCad that drew the rest, and where its models were looked for.
+fn say_standins(kicad_cli: &str, summary: &Value) {
+    let n = summary["standins"].as_array().map_or(0, Vec::len);
+    if n > 0 {
+        let (l, of) = (&summary["library"], if kicad_cli.is_empty() { "the KiCad found" } else { kicad_cli });
+        eprintln!("SexyRendr: {n} parts have no 3D model, with {of}; library models not found: {}; looked in {}", l["missing"], l["looked"]);
+    }
 }
 
 async fn prepare_once(

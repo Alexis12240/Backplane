@@ -665,7 +665,8 @@ fn standins(r: &Value) -> String {
     let refs: Vec<&str> = r["refs"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let more = if n > refs.len() as u64 { "…" } else { "" };
     let parts = format!("{}{more}", refs.join(", "));
-    crate::i18n::tf("sexcrandr.standins", &[("n", n.into()), ("parts", parts.as_str().into())])
+    let key = if r["library"] == true { "sexcrandr.standins.library" } else { "sexcrandr.standins" };
+    crate::i18n::tf(key, &[("n", n.into()), ("parts", parts.as_str().into())])
 }
 
 /// The corner's line: the renderer's status, which stays once a picture is done, and the parts drawn without a model.
@@ -1683,6 +1684,7 @@ mod tests {
         let note = "No 3D model, drawn as simple shapes (1): C4";
         assert_eq!(super::badge("32 spp · OIDN", note), format!("32 spp · OIDN · {note}"));
         assert_eq!((super::badge("", note), super::badge("32 spp · OIDN", "")), (note.into(), "32 spp · OIDN".into()));
+        assert_eq!(super::standins(&json!({"count":1,"refs":["C4"],"library":true})), "KiCad's 3D model library was not found, drawn as simple shapes (1): C4");
         assert!(super::standins(&json!({"count":14,"refs":["C4"]})).ends_with("(14): C4…"));
     }
     #[test]

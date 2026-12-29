@@ -31,7 +31,9 @@ internal fun renderFraction(step: Int, total: Int): Float? =
 
 internal fun renderStandinsText(
     standins: JSONObject?,
-    format: (Int, String) -> String = { n, parts -> Msg.sexcrandr_standins(n, parts) }
+    format: (Int, String) -> String = { n, parts ->
+        if (standins?.optBoolean("library") == true) Msg.sexcrandr_standins_library(n, parts) else Msg.sexcrandr_standins(n, parts)
+    }
 ): String? {
     if (standins == null) return null
     val count = standins.optInt("count", 0)

@@ -15,11 +15,12 @@ interface Reply {
 }
 
 /** Parts the scene draws as simple shapes, having no 3D model of them. */
-export interface Standins { count: number; refs: string[] }
+export interface Standins { count: number; refs: string[]; library?: boolean }
 
 export function standinsText(s?: Standins | null): string {
   if (!s?.count) return "";
   const parts = s.refs.join(", ") + (s.count > s.refs.length ? "…" : "");
+  if (s.library) return t("sexcrandr.standins.library", "KiCad's 3D model library was not found, drawn as simple shapes ({n}): {parts}", { n: s.count, parts });
   return t("sexcrandr.standins", "No 3D model, drawn as simple shapes ({n}): {parts}", { n: s.count, parts });
 }
 

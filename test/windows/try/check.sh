@@ -6,6 +6,8 @@ work=$(cygpath -u "$RUNNER_TEMP")/prueba; cp -r "$src" "$work"; cd "$work" || ex
 powershell -NoProfile -Command "Set-DisplayResolution -Width 1920 -Height 1080 -Force" > /dev/null 2>&1 || true
 shot() { powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$here/../rig/shot.ps1")" -Out "$(cygpath -w "$shots/$1.png")"; }
 fail() { echo "::error::$*"; shot fallo; cp datos/hub.log "$shots/" 2>/dev/null; tail -40 launcher.log datos/hub.log client.log 2>/dev/null; exit 1; }
+# a computer with old model variables that lead nowhere, as an earlier KiCad leaves them
+mkdir -p viejo; for n in 6 7 8 9 10; do export KICAD${n}_3DMODEL_DIR="$(cygpath -m "$PWD/viejo")"; done
 powershell -NoProfile -Command "& '.\\Probar Backplane.cmd'; exit \$LASTEXITCODE" > launcher.log 2>&1 < /dev/null || fail "the launcher answered $?"
 for i in $(seq 120); do [ -s datos/token ] && [ -s datos/hub.lock ] && break; sleep 1; done
 echo "hub.lock: $(cat datos/hub.lock)"
