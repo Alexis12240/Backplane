@@ -28,7 +28,7 @@ jobs:
         env: { BEFORE: "${{ github.event.before }}" }
         run: |
           git cat-file -e "$BEFORE^{commit}" 2>/dev/null || BEFORE=$(git rev-parse HEAD^)
-          f=$(git diff --name-only "$BEFORE" HEAD); all=; [ "$f" = .github/workflows/platforms.yml ] && ios=1 || ios=
+          f=$(git diff --name-only "$BEFORE" HEAD); all=; echo "$f" | grep -q '^.github/workflows/platforms.yml' && ios=1 || ios=
           has() { [ -n "$all" ] || echo "$f" | grep -qE "$1"; }
           has '^native/gpui/' && echo desktop=1 >> "$GITHUB_OUTPUT"
           { [ -n "$ios" ] || has '^(mobile/ios|i18n)/'; } && echo ios=1 >> "$GITHUB_OUTPUT"
@@ -83,8 +83,8 @@ jobs:
   ios:
     needs: changes
     if: needs.changes.outputs.ios
-    # both images: whichever GitHub has a machine for (macos-latest was not given one in four tries on Dec 29)
-    strategy: { fail-fast: false, matrix: { os: [macos-15, macos-26] } }
+    # both images: whichever GitHub has a machine for (none came in six tries on Dec 29)
+    strategy: { fail-fast: false, matrix: { os: [macos-latest, macos-15] } }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
