@@ -877,6 +877,18 @@ pub fn stage_line(text: &str, secs: u64, about_ms: u64) -> String {
 /// `LoadBig`: the person asked for a model the hub refused for its size, read past the limit (kicad.big).
 pub enum SolidEvent { Retry, Refine(String, [f32; 3], f32), LoadBig(String), /** a click on a board's model: the reference of the part under it, "" the board or nothing */ Pick(String), /** the film of how the board warms was put away */ FilmClosed }
 impl EventEmitter<SolidEvent> for SolidPage {}
+/// Who draws the film: this page, or SexyRendr in its place (studio.rs), which is told where the film stands, once it is up.
+#[derive(Default)]
+pub enum FilmOn { #[default] Here, Coming, There(std::sync::mpsc::Sender<String>) }
+/// The film's bar under SexyRendr's picture: its window covers what is drawn over it, so the bar has a row of its own.
+pub struct FilmBar { page: Entity<SolidPage>, _seen: Subscription }
+impl FilmBar {
+    pub fn new(page: &Entity<SolidPage>, cx: &mut Context<Self>) -> Self { FilmBar { page: page.clone(), _seen: cx.observe(page, |_, _, cx| cx.notify()) } }
+    pub fn is_of(&self, page: &Entity<SolidPage>) -> bool { self.page == *page }
+}
+impl Render for FilmBar {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement { div().w_full().flex_none().children(self.page.update(cx, |p, cx| p.film_bar(cx))) }
+}
 /// A drag along the film's bar; it draws no ghost.
 struct FilmDrag;
 impl Render for FilmDrag { fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement { div() } }
@@ -1162,7 +1174,7 @@ pub struct SolidPage {
     /** the page names the probed part beside its tools (a Split names it in its own bar: off there) */ pub names_probe: bool,
     core: SolidCore,
     drag: Option<(Drag, Point<Pixels>)>,
-    /** the film's player: which play this is (a newer one ends the last's timer), whether it runs, its place in SPEEDS, and its bar's left and width */ film_run: (u64, bool, usize), film_box: Arc<Mutex<(f32, f32)>>,
+    /** the film's player: which play this is (a newer one ends the last's timer), whether it runs, its place in SPEEDS, and its bar's left and width */ film_run: (u64, bool, usize), film_box: Arc<Mutex<(f32, f32)>>, film_on: FilmOn,
     /** whether the last picture asked for was mid-fade */
     fading: bool,
     /** the page's keys (0.14's: f/Home fit, 0-6 views, arrows turn, shift+arrows move, +/- zoom), taken when the model is pressed; the wheel's burst, to settle after it */ focus: FocusHandle, wheel: u64,
@@ -1181,7 +1193,7 @@ impl SolidPage {
                 if weak.update(cx, |this, cx| this.apply(msg, cx)).is_err() { break }
             }
         }).detach();
-        SolidPage { source_rev: 0, seen_source: None, source_subscription: None, press_btn: None, press: None, names_probe: true, core: SolidCore::new(), drag: None, film_run: (0, false, 1), film_box: Default::default(), fading: false, focus: cx.focus_handle(), wheel: 0, stage: None, ticking: false, draft_scale: 1.0, failed: false, retryable: None, big: false, last_retry: None, note: "No 3D model yet".into(), /* i18n-ok: the note is drawn through note_words */ inline_controls: true, worker: Worker::spawn(tx),
+        SolidPage { source_rev: 0, seen_source: None, source_subscription: None, press_btn: None, press: None, names_probe: true, core: SolidCore::new(), drag: None, film_run: (0, false, 1), film_box: Default::default(), film_on: FilmOn::Here, fading: false, focus: cx.focus_handle(), wheel: 0, stage: None, ticking: false, draft_scale: 1.0, failed: false, retryable: None, big: false, last_retry: None, note: "No 3D model yet".into(), /* i18n-ok: the note is drawn through note_words */ inline_controls: true, worker: Worker::spawn(tx),
             size: Arc::new(Mutex::new([0.0, 0.0, 1.0, 0.0, 0.0])), painted: Arc::new(AtomicU64::new(0)), painted_gen: Arc::new(AtomicU64::new(0)), stats: Stats::default() }
     }
     /// The background to draw on (the setting resolved by the window): a change draws the picture again at once, the camera untouched.
@@ -1223,9 +1235,19 @@ impl SolidPage {
         if film.is_some() { self.film_play(cx) } else { self.ask_render(false) }
         cx.notify();
     }
+    /// Said once a frame by the window: who draws the film. `anew`: SexyRendr has just been given it and has to hear all of it.
+    pub fn film_on(&mut self, on: FilmOn, anew: bool) {
+        let back = matches!(on, FilmOn::Here) && !matches!(self.film_on, FilmOn::Here);
+        self.film_on = on;
+        if anew && let (FilmOn::There(tell), Some((_, way))) = (&self.film_on, &self.core.film) {
+            let _ = tell.send(format!("way {way}\nsmoke {}\n", self.core.smokes as u8)); // i18n-ok: renderer protocol
+        }
+        if back { self.ask_render(false) }
+    }
     fn film_to(&mut self, way: f32, draft: bool) {
         let Some(f) = &mut self.core.film else { return };
         f.1 = way.clamp(0.0, 1.0);
+        if let FilmOn::There(tell) = &self.film_on { let _ = tell.send(format!("way {}\n", f.1)); } // i18n-ok: renderer protocol
         self.core.bump_view();
         self.ask_render(draft);
     }
@@ -1240,13 +1262,14 @@ impl SolidPage {
                 cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
                 let on = weak.update(cx, |this, cx| {
                     let Some(way) = this.core.film.as_ref().map(|f| f.1).filter(|_| this.film_run.0 == run && this.film_run.1) else { return false };
-                    if this.core.mesh.is_none() { last = std::time::Instant::now(); return true } // it starts when there is a model to play it on
-                    if this.core.on_screen < this.core.latest && last.elapsed().as_secs_f32() < 1.0 { return true }
+                    let there = matches!(this.film_on, FilmOn::There(_));
+                    if matches!(this.film_on, FilmOn::Coming) || !there && this.core.mesh.is_none() { last = std::time::Instant::now(); return true } // it starts when there is a model to play it on
+                    if !there && this.core.on_screen < this.core.latest && last.elapsed().as_secs_f32() < 1.0 { return true }
                     let way = way + last.elapsed().as_secs_f32().min(0.2) / heatfilm::PLAYS * heatfilm::SPEEDS[this.film_run.2];
                     last = std::time::Instant::now();
                     // the board turns a little to each side and back, enough to see that it is solid; a hand on it has its way
                     let was = this.core.film.as_ref().map_or(way, |f| f.1);
-                    if this.press_btn.is_none() { if let Some(c) = &mut this.core.cam { c.turn(heatfilm::turned(way.min(1.0)) - heatfilm::turned(was)) } }
+                    if !there && this.press_btn.is_none() { if let Some(c) = &mut this.core.cam { c.turn(heatfilm::turned(way.min(1.0)) - heatfilm::turned(was)) } }
                     this.film_run.1 = way < 1.0;
                     this.film_to(way, way < 1.0);
                     cx.notify();
@@ -1290,22 +1313,25 @@ impl SolidPage {
         let mut note = tf("gpui.mgmt.thermal.film.note", &[]);
         if !film.no_mass.is_empty() { note = format!("{note} {}", tf("gpui.mgmt.thermal.film.nomass", &[("what", film.no_mass.join(", ").into())])) } // i18n-ok: two sentences of the catalog
         // smoke is the studio's: a machine that draws plainly has none to offer
-        let smoky = film.over() && rays().1;
+        let there = matches!(self.film_on, FilmOn::There(_));
+        let smoky = film.over() && !there && rays().1;
         if smoky && self.core.smokes { note = format!("{note} {}", tf("gpui.mgmt.thermal.film.smoke.note", &[])) } // i18n-ok: two sentences of the catalog
-        Some(div().id("film").absolute().left_2().right_2().bottom_2().p_2().flex().flex_col().gap_1().bg(rgba(0x161c26ee)).border_1().border_color(line).text_size(crate::scale::tpx(12.)).text_color(text).occlude()
+        Some(div().id("film").map(|d| if there { d.w_full() } else { d.absolute().left_2().right_2().bottom_2() }).p_2().flex().flex_col().gap_1().bg(rgba(0x161c26ee)).border_1().border_color(line).text_size(crate::scale::tpx(12.)).text_color(text).occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(div().flex().items_center().gap_2()
                 .child(btn("film:play", tf(if self.film_run.1 { "gpui.mgmt.thermal.film.pause" } else { "gpui.mgmt.thermal.film.play" }, &[])).on_click(cx.listener(|this, _, _, cx| { if this.film_run.1 { this.film_pause() } else { this.film_play(cx) } cx.notify() })))
                 .child(btn("film:speed", format!("{}×", heatfilm::SPEEDS[self.film_run.2])).tooltip(crate::keys::tip(&tf("gpui.mgmt.thermal.film.speed", &[]), "", false)).on_click(cx.listener(|this, _, _, cx| { this.film_run.2 = (this.film_run.2 + 1) % heatfilm::SPEEDS.len(); cx.notify() })))
                 .child(track)
                 .children(smoky.then(|| btn("film:smoke", tf("gpui.mgmt.thermal.film.smoke", &[])).when(self.core.smokes, |d| d.border_color(rgb(0xffe066)))
-                    .on_click(cx.listener(|this, _, _, cx| { this.core.smokes = !this.core.smokes; this.core.bump_view(); this.ask_render(false); cx.notify() }))))
+                    .on_click(cx.listener(|this, _, _, cx| { this.core.smokes = !this.core.smokes; if let FilmOn::There(tell) = &this.film_on { let _ = tell.send(format!("smoke {}\n", this.core.smokes as u8)); } /* i18n-ok: renderer protocol */ this.core.bump_view(); this.ask_render(false); cx.notify() }))))
                 .child(btn("film:close", trs("Close")).on_click(cx.listener(|_, _, _, cx| cx.emit(SolidEvent::FilmClosed)))))
             .child(div().flex().flex_wrap().items_center().gap_x_3().gap_y_1()
                 .child(div().flex_shrink_0().w(crate::scale::tpx(110.)).text_size(crate::scale::tpx(16.)).child(heatfilm::clock(s)))
                 .child(div().flex_shrink_0().child(tf("gpui.mgmt.thermal.film.hottest", &[("c", format!("{:.0}", film.hottest_at(s)).into())])))
-                .child(div().flex_1().min_w(px(120.)).font_weight(FontWeight::BOLD).child(film.saying(s)))
+                .children((!there).then(|| div().flex_1().min_w(px(120.)).font_weight(FontWeight::BOLD).child(film.saying(s))))
                 .child(scale))
+            // a row of one height: SexyRendr's window above it must not change its size as the words do
+            .children(there.then(|| div().w_full().h(crate::scale::tpx(36.)).overflow_hidden().line_height(crate::scale::tpx(18.)).font_weight(FontWeight::BOLD).child(film.saying(s))))
             .child(div().text_size(crate::scale::tpx(11.)).text_color(dim).child(note)).into_any_element())
     }
     /// A click on a board's model (a press let go where it went down): the part under it is lit and told to the window (`SolidEvent::Pick`), which

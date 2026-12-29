@@ -176,6 +176,11 @@ pub(crate) fn page(app: &mut Backplane, window:&mut Window, cx: &mut Context<Bac
         .filter(|(id,row)|row["kind"]=="3d" && v["layout"]["maximized"].as_str().is_none_or(|m| m==id.as_str()))
         .max_by_key(|(id,_)|v["layout"]["focus"]==id.as_str()).map(|(id,_)|id.clone())
         .and_then(|id|app.studio_view(Some(&id),window,cx).map(|el|(id,el)));
+    for (id, row) in app.data["thread"]["viewer"]["tiles"].as_object().into_iter().flatten() {
+        if row["kind"] == "3d" && studio.as_ref().is_none_or(|(tile, _)| tile != id) && let Some(page) = app.screens.tile_solid(id).cloned() {
+            page.update(cx, |p, _| p.film_on(crate::viewers::solid::FilmOn::Here, false));
+        }
+    }
     let thread = &app.data["thread"];
     let viewer = &thread["viewer"];
     let layout = &viewer["layout"];

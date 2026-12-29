@@ -1406,8 +1406,8 @@ impl Backplane {
             let thread = &self.data["thread"];
             let solidcraft = self.solidcraft_for(thread, cx);
             let solid = self.screens.active_solid().cloned();
-            if studio.is_some() && let Some(page) = &solid {
-                page.update(cx, |page, _| page.put_away());
+            if let Some(page) = &solid {
+                page.update(cx, |page, _| if studio.is_some() { page.put_away() } else { page.film_on(crate::viewers::solid::FilmOn::Here, false) });
             }
             let (pv, split) = self.screens.plots.views();
             crate::screens::viewer::page(cx, &reg, &mut self.screens.parsed, light, &self.screens.files, &self.screens.media_copy, &self.screens.images, self.screens.attacher.target.as_ref(), thread, &self.screens.plot, pv, split, studio, fallback, solid.as_ref(), self.screens.browser.as_ref().map(|(_, b)| b), editor.as_ref(), solidcraft.as_ref(), update, review_panel, &self.screens.mgmt.checks, &self.screens.tile_menu)
