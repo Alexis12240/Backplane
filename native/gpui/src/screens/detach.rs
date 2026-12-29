@@ -312,7 +312,8 @@ impl Backplane {
         let lit = if pane_up { crate::ui::rail_lit_id(thread, can_embed, pane_frame.as_deref(), self.screens.rail_pending.as_deref()) } else { None };
         let sim = crate::viewers::kicad_pane::rail_simulation(&thread["viewer"], can_embed).is_some();
         let has_thread = thread.is_object();
-        let tabs = if has_thread { tabs(&thread["viewer"], sim, lit.as_deref()) } else { vec![] };
+        let mut tabs = if has_thread { tabs(&thread["viewer"], sim, lit.as_deref()) } else { vec![] };
+        if let Some(t) = tabs.iter_mut().find(|t| t.0 == "simulate") { t.4 = pane_up && super::mgmt::simulating(thread, &self.screens.mgmt) }
         let tab_row = div().id("viewer-window-tabs").flex_1().min_w_0().flex().items_center().gap(px(2.)).overflow_x_scroll()
             .children(tabs.into_iter().map(|(id, label, icon, key, on, enabled)| {
                 let col = if on { c("accent") } else if enabled { c("text") } else { c("faint") };
@@ -324,7 +325,7 @@ impl Backplane {
                     .when(enabled && !on, |d| d.cursor_pointer().hover(|s| s.bg(c("raise"))))
                     .when(!key.is_empty(), |d| d.tooltip(crate::keys::tip_raw(&trs(&label), &key.to_uppercase(), light)))
                     .child(crate::art::icon(icon, 14., col)).child(trs(&label))
-                    .when(enabled, |d| d.on_click(cx.listener(move |this, _, _, cx| if id == "diff" { this.rail_press("diff", "", cx) } else if id == "simulation" { this.open_simulation(cx) } else { this.rail_press("view-kind", &id, cx) })))
+                    .when(enabled, |d| d.on_click(cx.listener(move |this, _, _, cx| if id == "diff" { this.rail_press("diff", "", cx) } else if id == "simulation" { this.open_simulation(cx) } else if id == "simulate" { super::mgmt::simulate(this, cx) } else { this.rail_press("view-kind", &id, cx) })))
             }));
         let key = crate::keys::hint(&self.local, "viewer-window");
         let place_label = where_for(&self.data);

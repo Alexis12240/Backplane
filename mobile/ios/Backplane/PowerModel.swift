@@ -87,6 +87,29 @@ enum Power {
         if w.kind == "temperature" { return str(obj(d, "thermal"), "status") == "estimated" }
         return objs(d, "rows").contains { str($0, "net") == w.net && str($0, "status") == "computed" }
     }
+    /// What an entry of `starts` shows.
+    static func wantOf(_ s: JObject) -> Want { Want(net: str(s, "net"), cas: str(s, "case"), kind: str(s, "kind")) }
+    /// The hub's request an entry with nothing to show yet sends the agent.
+    static func startAsk(_ d: JObject, _ s: JObject) -> String {
+        switch str(s, "ask") { case "cases": str(obj(d, "cases"), "ask"); case "heat": str(obj(d, "heat"), "ask"); default: str(d, "ask") }
+    }
+    /// An entry's title, and what it says of itself.
+    static func startWords(_ s: JObject) -> (title: String, under: String) {
+        let title = switch str(s, "id") {
+        case "fault": Tr.k("gpui.mgmt.start.fault")
+        case "voltage": Tr.k("gpui.mgmt.start.voltage")
+        case "current": Tr.k("gpui.mgmt.start.current")
+        case "heat": Tr.k("gpui.mgmt.start.heat")
+        default: Tr.k("gpui.mgmt.thermal.film")
+        }
+        let past = int(s, "past"), state = str(s, "state")
+        if state == "working" { return (title, Tr.k("gpui.mgmt.thermal.film.working")) }
+        if state != "ready" { return (title, Tr.k("gpui.mgmt.start.ask")) }
+        if past > 0 { return (title, "\(str(s, "case")): \(Tr.gpui_mgmt_cases_past(n: past))") }
+        if let p = obj(s, "part") { return (title, Tr.gpui_mgmt_thermal_part(ref: str(p, "ref"), c: whole(num(p, "celsius")))) }
+        if let c = some(s, "c") { return (title, "≈ \(whole(c)) °C") }
+        return (title, str(s, "case") + str(s, "net"))
+    }
 }
 
 enum Models {

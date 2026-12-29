@@ -1893,10 +1893,11 @@ impl Render for Backplane {
             let disabled = row.state == "disabled";
             let active = !disabled && match id {
                 "terminal" => self.screens.term.open,
+                "simulate" => !page_foreign && crate::screens::mgmt::simulating(thread, &self.screens.mgmt),
                 _ => lit_under.contains(&id) || viewer_row_on(&row, kicad_on, self.screens.rail_pending.as_deref(), &active_kind),
             };
             if !is_tool {
-                if active { selected_row = Some((row.id, page_top)); }
+                if active && id != "simulate" { selected_row = Some((row.id, page_top)); } // (it stands beside the page on show)
                 page_top += crate::scale::tpx(48.);
             }
             if emit_rail {
@@ -1946,7 +1947,7 @@ impl Render for Backplane {
                     });
                 }
                 let layout = &thread["viewer"]["layout"];
-                let add_beside = !is_tool && !page_foreign && id != "split" && layout["focus"].is_string()
+                let add_beside = !is_tool && !page_foreign && !matches!(id, "split" | "simulate") && layout["focus"].is_string()
                     && !dock_editor_active;
                 let mut tooltip = crate::keys::tip_text(&trs(row.label), &hint);
                 for line in rail_tip_lines(id, row.badge) { tooltip.push('\n'); tooltip.push_str(&line); }
@@ -1977,12 +1978,13 @@ impl Render for Backplane {
                     button = button.group(group).when(art::rects_on(), |b| b.child(div().absolute().top(crate::scale::tpx(4.)).left(crate::scale::tpx(4.)).size(crate::scale::tpx(16.)).child(art::probe_rect(format!("rail-add:{id}"))))).child(plus);
                 }
                 let action = match id {
-                    "terminal" => Ctl::ToggleTerminal, "commands" => Ctl::OpenPalette, "simulation" => Ctl::KicadAct("simulation".into()),
+                    "terminal" => Ctl::ToggleTerminal, "commands" => Ctl::OpenPalette, "simulation" => Ctl::KicadAct("simulation".into()), "simulate" => Ctl::Mgmt("simulate".into()),
                     "diff" => Ctl::Node("diff".into(), "".into()), _ => Ctl::Rail(id.into()),
                 };
                 ctl.push(CtlEntry { id: format!("rail:{}", row.label), label: row.label.into(), ctl: action });
                 let id = id.to_owned();
                 button = button.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| match id.as_str() {
+                    "simulate" => crate::screens::mgmt::simulate(this, cx),
                     kind if this.page_press(kind, add_beside && event.modifiers().shift, cx) => {}
                     kind if add_beside && event.modifiers().shift => crate::screens::tile_menu::rail_add(this, kind, cx),
                     "terminal" => this.term_toggle(window, cx), "commands" => this.palette_open(cx),

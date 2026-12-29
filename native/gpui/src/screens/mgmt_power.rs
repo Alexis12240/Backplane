@@ -69,6 +69,78 @@ fn select_case(app: &mut Backplane, name: &str, cx: &mut Context<Backplane>) {
     }
     app.ui_epoch += 1; cx.notify();
 }
+/// What the panel offers first (the hub's `starts`), pressed: what it shows is shown, on a page that can draw it, or the agent is asked for it.
+/// Pressed again, a map goes.
+fn start(app: &mut Backplane, id: &str, cx: &mut Context<Backplane>) {
+    let d = app.screens.mgmt.data("power");
+    let Some(st) = d["starts"].as_array().into_iter().flatten().find(|x| x["id"] == id).cloned() else { return };
+    match s(&st, "state") { "ready" => {} "ask" => return ask(app, s(match s(&st, "ask") { "cases" => &d["cases"], "heat" => &d["heat"], _ => &d }, "ask").to_string(), cx), _ => return }
+    let (case, net, kind) = (s(&st, "case"), s(&st, "net"), s(&st, "kind"));
+    if kind == "film" {
+        // it plays on the 3D page, where a flat map would only be a light left on in this list
+        let playing = film_on(app) && shows(&app.data["thread"]["viewer"], &["3d", "split"]);
+        app.screens.mgmt.power_sel = None; app.screens.mgmt.power_map = Default::default();
+        if playing { app.screens.mgmt.power_film = None } else { film(app) }
+    } else if start_on(&st, app.screens.mgmt.power_map.want.as_ref()) { app.screens.mgmt.power_sel = None; app.screens.mgmt.power_map = Default::default() }
+    else {
+        // KiCad's own window draws no map: Backplane's view takes its place, as for the 3D page
+        app.studio_leave_editor(cx);
+        if !draws(&app.data["thread"]["viewer"], !case.is_empty()) { app.rail_press("view-kind", "board", cx) }
+        let of = if !case.is_empty() { Some(("case", case)) } else if !net.is_empty() { Some(("net", net)) } else { None };
+        app.screens.mgmt.power_sel = of.map(|(k, n)| (k, n.to_string()));
+        if app.screens.mgmt.power_map.want.as_ref().is_none_or(|w| w.case != case || w.net != net || w.kind != kind) { super::netmap::toggle(app, net, case, kind) }
+        if let Some((k, n)) = of { call(app, "mgmt.power.show", k, n) }
+    }
+    app.ui_epoch += 1; cx.notify();
+}
+/// Whether the map on is the one this entry shows.
+fn start_on(st: &Value, on: Option<&super::netmap::Want>) -> bool { on.is_some_and(|w| w.case == s(st, "case") && w.net == s(st, "net") && w.kind == s(st, "kind")) }
+/// Whether a page on show draws a map: the board, and for a whole circuit (`case`) the schematic too.
+fn draws(viewer: &Value, case: bool) -> bool {
+    shows(viewer, if case { &["board", "split", "schematic"] } else { &["board", "split"] })
+}
+/// Whether the film is what this list has on: a map asked for since takes the light.
+fn film_on(app: &Backplane) -> bool { app.screens.mgmt.film().is_some() && app.screens.mgmt.power_map.want.is_none() }
+/// Whether one of these pages is on show.
+fn shows(viewer: &Value, kinds: &[&str]) -> bool {
+    let kind = |k: &str| kinds.contains(&k);
+    if crate::screens::viewer::is_tiled(viewer) { viewer["tiles"].as_object().is_some_and(|t| t.values().any(|r| kind(s(r, "kind")))) } else { kind(s(viewer, "open")) }
+}
+/// An entry's icon, its words, and what it says of itself.
+fn start_words(st: &Value, busy: bool) -> (&'static str, String, String) {
+    let (icon, title) = match s(st, "id") { "fault" => ("circle-alert", "gpui.mgmt.start.fault"), "voltage" => ("zap", "gpui.mgmt.start.voltage"), "current" => ("gauge", "gpui.mgmt.start.current"), "heat" => ("sun", "gpui.mgmt.start.heat"), _ => ("play", "gpui.mgmt.thermal.film") };
+    let past = st["past"].as_u64().unwrap_or(0);
+    let under = if busy || s(st, "state") == "working" { tf("gpui.mgmt.thermal.film.working", &[]) }
+        else if s(st, "state") != "ready" { tf("gpui.mgmt.start.ask", &[]) }
+        else if past > 0 { format!("{}: {}", s(st, "case"), tf("gpui.mgmt.cases.past", &[("n", past.into())])) } // i18n-ok: a case's name and the catalog's words
+        else if s(st, "kind") == "film" { tf("gpui.mgmt.start.film.how", &[]) }
+        else if s(st, "kind") == "temperature" {
+            let p = &st["part"];
+            if p.is_object() { tf("gpui.mgmt.thermal.part", &[("ref", s(p, "ref").to_string().into()), ("c", format!("{:.0}", p["celsius"].as_f64().unwrap_or(0.0)).into())]) } else { format!("≈ {:.0} °C", st["c"].as_f64().unwrap_or(0.0)) }
+        } else { format!("{}{}", s(st, "case"), s(st, "net")) };
+    (icon, tf(title, &[]), under)
+}
+/// What there is to see, at the head of the panel.
+fn starts(mut list: Stateful<Div>, d: &Value, on: Option<&super::netmap::Want>, film: bool, asked: bool, light: bool, cx: &mut Context<Backplane>) -> Stateful<Div> {
+    let c = |n: &str| theme::color(light, n);
+    let rows: Vec<Value> = d["starts"].as_array().cloned().unwrap_or_default();
+    if rows.is_empty() { return list }
+    list = list.child(div().flex_shrink_0().px_2().pt_2().pb_1().text_color(c("text")).child(tf("gpui.mgmt.start.title", &[])));
+    let mut col = div().flex_shrink_0().flex().flex_col().gap_1().px_2().pb_2().border_b_1().border_color(c("rule"));
+    for st in &rows {
+        let id = s(st, "id").to_string();
+        let (lit, ready) = (start_on(st, on) || film && id == "film", s(st, "state") == "ready");
+        let (icon, title, under) = start_words(st, asked && id == "film");
+        let tone = if !ready { "faint" } else { match s(st, "tone") { "bad" => "bad", "warn" => "warn", _ => "dim" } };
+        col = col.child(crate::ui::with_rect(div().id(SharedString::from(format!("power-start-{id}"))), { let id = id.clone(); move || format!("mgmt:start:{id}") })
+            .flex_shrink_0().flex().items_center().gap_2().px_2().min_h(crate::scale::tpx(38.)).border_1().border_color(c(if lit { "accent" } else { "line" })).bg(c(if lit { "raise" } else { "panel" })).cursor_pointer().hover(|x| x.bg(c("raise")))
+            .child(crate::art::icon(icon, 16., c(if lit { "accent" } else if ready { "text" } else { "faint" })))
+            .child(div().flex_1().min_w_0().flex().flex_col().child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(c("text")).child(title))
+                .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(crate::scale::tpx(11.)).text_color(c(tone)).child(under)))
+            .on_click(cx.listener(move |this, _, _, cx| start(this, &id, cx))));
+    }
+    list.child(col)
+}
 /// One of the hub's requests (to fill the panel in, or to find a part's missing number), sent as the person's message in the pane's thread.
 pub(super) fn ask(app: &mut Backplane, text: String, cx: &mut Context<Backplane>) {
     let tid = crate::screens::attach::raw_id(app.data["thread"]["id"].as_str().unwrap_or("")).to_string();
@@ -82,6 +154,7 @@ pub fn controls(m: &super::mgmt::Mgmt) -> Vec<(String, String, String)> {
     if m.peek()["open"] != "power" { return vec![] }
     let mut v: Vec<(String, String, String)> = vec![("mgmt:power:ask".into(), "Ask".into(), "power:ask".into()), ("mgmt:power:compare".into(), "Compare".into(), "power:compare".into())]; // i18n-ok: ctl ids
     if m.power_pick { for (i, x) in m.data("power")["versions"].as_array().into_iter().flatten().enumerate() { v.push((format!("mgmt:power:version:{i}"), s(x, "label").to_string(), format!("power:against:{}", s(x, "rev")))) } } // i18n-ok: ctl ids
+    for r in m.data("power")["starts"].as_array().into_iter().flatten() { let id = s(r, "id"); v.push((format!("mgmt:start:{id}"), start_words(r, false).1, format!("power:start:{id}"))) }
     for r in m.data("power")["rows"].as_array().into_iter().flatten() {
         let n = s(r, "net");
         v.push((format!("mgmt:power:row:{n}"), n.to_string(), format!("power:row:{n}")));
@@ -113,6 +186,7 @@ pub fn controls(m: &super::mgmt::Mgmt) -> Vec<(String, String, String)> {
 pub fn act(app: &mut Backplane, a: &str, cx: &mut Context<Backplane>) {
     let d = app.screens.mgmt.data("power");
     if a == "ask" { ask(app, s(&d, "ask").to_string(), cx) }
+    else if let Some(id) = a.strip_prefix("start:") { start(app, id, cx) }
     else if a == "heatask" { ask(app, s(&d["heat"], "ask").to_string(), cx) }
     else if let Some(n) = a.strip_prefix("find:") { let text = d["heat"]["rows"].as_array().into_iter().flatten().find(|r| s(r, "ref") == n).map(|r| s(r, "ask").to_string()); ask(app, text.unwrap_or_default(), cx) }
     else if let Some(n) = a.strip_prefix("row:") { select(app, "net", n, cx) }
@@ -424,6 +498,7 @@ pub fn body(app: &mut Backplane, d: &Value, light: bool, cx: &mut Context<Backpl
     let picked = |of: &str| sel.as_ref().filter(|x| x.0 == of).map(|x| x.1.as_str());
     // what a fault does stands over the nets once there is a case; until then it is an offer at the foot
     let (faults, kicad) = (d["cases"]["rows"].as_array().is_some_and(|r| !r.is_empty()), app.screens.kicad.is_some());
+    list = starts(list, d, app.screens.mgmt.power_map.want.as_ref(), film_on(app), asked, light, cx);
     if faults { list = cases(list, &d["cases"], picked("case"), map.as_deref(), kicad, light, cx) }
     if rows.is_empty() { list = list.child(div().px_2().py_2().text_color(c("faint")).child(tf("gpui.mgmt.power.none", &[]))) }
     else { list = list.child(div().flex_shrink_0().flex().items_center().gap_2().px_2().h(crate::scale::tpx(22.)).border_b_1().border_color(c("line")).text_size(crate::scale::tpx(11.)).text_color(c("dim"))
@@ -465,6 +540,19 @@ mod tests {
     #[test] fn power_numbers_read_in_units_of_their_size() {
         for (v, t) in [(0.0, "0 V"), (0.0123456, "12.3 mV"), (0.00004, "0.04 mV"), (0.9996, "1000 mV"), (1.0, "1 V"), (12.34, "12.3 V"), (250.0, "250 V")] { assert_eq!(unit(v, "V"), t) }
         assert_eq!([0.0, 0.004, 0.42, 1.5].map(percent), ["0%", "<1%", "42%", "150%"]);
+    }
+    #[test] fn power_a_map_asked_for_goes_to_a_page_that_draws_it() {
+        let v = |open: &str| json!({"open": open});
+        assert_eq!(["board", "split", "schematic", "3d", "files"].map(|o| (draws(&v(o), false), draws(&v(o), true))), [(true, true), (true, true), (false, true), (false, false), (false, false)]);
+    }
+    #[test] fn power_an_entry_says_what_a_press_shows() {
+        crate::i18n::with_lang("en", || {
+            let say = |v: Value| start_words(&v, false).2;
+            assert_eq!(say(json!({"id": "fault", "state": "ready", "case": "Short", "kind": "voltage", "past": 3})), "Short: 3 past their limits");
+            assert_eq!(say(json!({"id": "voltage", "state": "ready", "net": "VCC", "kind": "voltage"})), "VCC");
+            assert_eq!(say(json!({"id": "heat", "state": "ready", "kind": "temperature", "c": 157.2, "part": {"ref": "U3", "celsius": 159.4}})), "Hottest part: U3, ≈ 159 °C");
+            assert_eq!(say(json!({"id": "heat", "state": "ask", "ask": "heat"})), "Not simulated yet. Press to ask the agent.");
+        });
     }
     #[test] fn heat_an_estimate_is_whole_degrees_and_marked() {
         assert_eq!(estimate(&json!({"status": "estimated", "junction_c": 36.75})), Some("≈ 37 °C".into()));

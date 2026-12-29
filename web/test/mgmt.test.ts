@@ -1,7 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { buildBomUndoParams, filterBomLines, findingRefs, heatEstimate, inUnit, isBomWriteCurrent, isChecksFixCurrent, loadPercent, mgmtPanelsOf, modelFile, modelSearchUrl, powerChange, powerNumbers } from "../src/mgmt-model";
+import { buildBomUndoParams, filterBomLines, findingRefs, heatEstimate, inUnit, isBomWriteCurrent, isChecksFixCurrent, loadPercent, mgmtPanelsOf, modelFile, modelSearchUrl, powerChange, powerNumbers, startAsk, startOn } from "../src/mgmt-model";
 
 describe("Management strip pure model", () => {
+  test("what the Power panel offers first: lit by its own map, and asking whose request it names", () => {
+    const fault = { id: "fault", state: "ready", case: "Short", kind: "voltage" } as const;
+    expect([startOn(fault, { net: "", case: "Short", kind: "voltage" }), startOn(fault, { net: "", case: "Fine", kind: "voltage" }), startOn(fault, null)]).toEqual([true, false, false]);
+    expect(startOn({ id: "heat", state: "ready", kind: "temperature" }, { net: "", kind: "temperature" })).toBe(true);
+    const d = { ask: "nets", cases: { ask: "cases" }, heat: { ask: "heat" } };
+    expect((["cases", "heat", "nets"] as const).map((ask) => startAsk(d, { id: "fault", state: "ask", ask }))).toEqual(["cases", "heat", "nets"]);
+  });
+
 
   test("filterBomLines and findingRefs", () => {
     const lines = [

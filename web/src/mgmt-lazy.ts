@@ -16,6 +16,8 @@ export class MgmtStrip {
   private strip: Strip | null = null;
   /** What the strip is to watch once it is here. */
   private want = "";
+  /** The panel asked for before the strip was here. */
+  private opening = "";
   private places: [Comment, Comment];
 
   constructor(private panelSlot: HTMLElement, private stripSlot: HTMLElement, private cb: MgmtCallbacks, private load: Load = fetchChunk) {
@@ -40,12 +42,16 @@ export class MgmtStrip {
       // each at the place it was given when the page was laid out
       for (const [i, slot] of [this.panelSlot, this.stripSlot].entries()) if (slot.lastElementChild) this.places[i].replaceWith(slot.lastElementChild);
     }
+    if (this.opening) { this.strip.showPanel(this.opening); this.opening = ""; }
     // (another thread was picked meanwhile, or none)
     if (this.want === path) await this.strip.watchProject(path);
   }
-  clear(): void { this.want = ""; this.strip?.clear(); }
+  clear(): void { this.want = ""; this.opening = ""; this.strip?.clear(); }
   handleInfo(info: Record<string, unknown>): void { this.strip?.handleInfo(info); }
   openTab(id: string): void { this.strip?.openTab(id); }
+  /** Opens a panel now, or as soon as it is here. */
+  showPanel(id: string): void { if (this.strip) this.strip.showPanel(id); else this.opening = id; }
+  openId(): string { return this.strip?.openId() ?? ""; }
   getTabs(): Array<{ id: string; label: string }> { return this.strip?.getTabs() ?? []; }
   isOpen(): boolean { return this.strip?.isOpen() ?? false; }
   closePanel(): void { this.strip?.closePanel(); }

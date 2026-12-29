@@ -378,6 +378,7 @@ impl Backplane {
             Do::Rail(id, _) => match id.as_str() {
                 "terminal" => cx.defer(|cx| cx.dispatch_action(&crate::keys::ToggleTerminal)),
                 "simulation" => self.open_simulation(cx),
+                "simulate" => super::mgmt::simulate(self, cx),
                 "diff" => self.rail_press("diff", "", cx),
                 kind => self.rail_press("view-kind", kind, cx),
             },

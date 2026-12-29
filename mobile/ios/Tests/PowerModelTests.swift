@@ -20,6 +20,12 @@ let panel = o(#"{"rows":[{"net":"VCC","status":"computed"},{"net":"A","status":"
 let wants = [Power.Want(net: "VCC", kind: "voltage"), Power.Want(net: "A", kind: "voltage"), Power.Want(cas: "short", kind: "current"), Power.Want(cas: "open", kind: "current"), Power.Want(kind: "temperature")]
 precondition(wants.map { Power.has(panel, $0) } == [true, false, true, false, false])
 
+// what there is to see says what a press does
+let offers = o(#"{"ask":"nets","cases":{"ask":"cases"},"heat":{"ask":"heat"}}"#)
+precondition(["cases", "heat", "nets"].allSatisfy { Power.startAsk(offers, o(#"{"state":"ask","ask":"\#($0)"}"#)) == $0 })
+precondition(Power.wantOf(o(#"{"id":"fault","case":"Short","kind":"voltage"}"#)) == Power.Want(cas: "Short", kind: "voltage"))
+precondition(Power.startWords(o(#"{"id":"voltage","state":"ready","net":"VCC","kind":"voltage"}"#)).under == "VCC")
+
 // a map is read back to front, and painted on its own plot only
 let text = ##"{"net":"","case":"short","kind":"voltage","opacity":1,"steps":[0,5],"ticks":[[0,0],[5,1]],"colors":{"dark":["#000004","#fcfdbf"],"light":["#010203","#040506"]},"layers":[{"layer":0,"name":"F.Cu","steps":[[0,[[0,0,10,0,10,10]]],[1,[[0,0,20,0,20,5,0,5]]]]},{"layer":31,"name":"B.Cu","steps":[]}],"marks":[{"at":[1,2],"pad":"J1.1","source":true},{"at":[3,4],"pad":"U3.1","volts":0.5},{"at":[5,6],"pad":"C1","fault":true},{"at":[7,8],"pad":"U3","over":2,"limit":1,"unit":"A"}],"sheets":[{"sheet":"pic.kicad_sch","main":true,"net":"","kind":"voltage","steps":[1],"colors":{"dark":["#000000"],"light":["#ffffff"]},"layers":[],"marks":[]},{"sheet":"sub/a.kicad_sch","net":"","kind":"voltage","steps":[1],"colors":{"dark":["#000000"],"light":["#ffffff"]},"layers":[],"marks":[]}]}"##
 let map = NetMap(o(text))!

@@ -38,6 +38,17 @@ fn solved(load: f64) -> Value {
     assert_eq!(d["badge"], json!({"n": 2, "tone": "bad"}));
     assert_eq!(data("", rows[..2].to_vec(), vec![], vec![], &[], &Value::Null)["badge"], json!({"n": 0, "tone": ""}));
 }
+#[test] fn power_the_panel_offers_what_there_is_to_see_and_asks_for_the_rest() {
+    let pick = |v: &Value| starts(v).as_array().unwrap().iter().map(|s| format!("{} {} {}", s["id"].as_str().unwrap(), s["state"].as_str().unwrap(), s["case"].as_str().or(s["net"].as_str()).or(s["ask"].as_str()).unwrap_or("-"))).collect::<Vec<_>>();
+    assert_eq!(pick(&json!({"rows": [], "cases": {"rows": []}, "thermal": null})), ["fault ask cases", "voltage ask nets", "current ask nets", "heat ask heat", "film ask heat"]);
+    // the nets come before the cases: a net stands in, and the fault says it is on its way
+    let mut v = json!({"rows": [{"net": "A", "status": "error"}, {"net": "VCC", "status": "computed"}], "cases": {"rows": [], "working": 2}, "thermal": {"status": "missing_data"}});
+    assert_eq!(pick(&v), ["fault working -", "voltage ready VCC", "current ready VCC", "heat ask heat", "film ask heat"]);
+    v["cases"] = json!({"rows": [{"case": "Fine", "base": true}, {"case": "Open", "past": 0}, {"case": "Short", "past": 3}, {"case": "Reversed", "past": 3}]});
+    v["thermal"] = json!({"status": "estimated", "hottest_c": 157.2, "risks": [{"ref": "U3"}]});
+    assert_eq!(pick(&v), ["fault ready Short", "voltage ready Fine", "current ready Fine", "heat ready -", "film ready -"]);
+    assert_eq!((&starts(&v)[3]["c"], &starts(&v)[3]["tone"]), (&json!(157.2), &json!("warn")));
+}
 #[test] fn power_the_published_value_is_bounded() {
     let mut big = solved(0.5);
     big["warnings"] = json!(vec!["w".repeat(400); 9]);

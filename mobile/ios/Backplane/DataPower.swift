@@ -219,6 +219,7 @@ struct DataPowerPanel: View {
         let rows = Power.objs(d, "rows"), cases = Power.obj(d, "cases"), faults = !Power.objs(cases, "rows").isEmpty, against = Power.obj(d, "against")
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
+                starts(d)
                 Head(title: Tr.gpui_mgmt_power_nets(n: rows.count + Power.int(d, "more"))) {
                     Button(Tr.k("gpui.mgmt.power.compare")) {
                         picking.toggle()
@@ -243,6 +244,29 @@ struct DataPowerPanel: View {
         .onDisappear { st.stop() }
         .onChange(of: client.mgmtRaw("power")) { _, _ in if let d = client.mgmtObject("power") { st.follow(d, client) } }
         .onChange(of: client.mgmtDigest) { _, _ in picking = false }
+    }
+    /// What there is to see, at the head of the panel: a press shows it, or asks the agent for it.
+    @ViewBuilder private func starts(_ d: JObject) -> some View {
+        let all = items(Power.objs(d, "starts"), "id")
+        if !all.isEmpty { Head(title: Tr.k("gpui.mgmt.start.title")) { EmptyView() } }
+        ForEach(all) { s in
+            let words = Power.startWords(s.o), film = Power.str(s.o, "kind") == "film", ready = Power.str(s.o, "state") == "ready"
+            Press(on: film ? st.film != nil : st.want == Power.wantOf(s.o) && st.film == nil, id: "mgmt.start.\(s.id)", act: { start(d, s.o) }) {
+                Text(words.title).dui(14).foregroundStyle(BackplaneDesign.text).lineLimit(1)
+                Text(streamed(film && st.filming ? Tr.k("gpui.mgmt.thermal.film.working") : words.under)).dui(12).multilineTextAlignment(.leading).lineLimit(2)
+                    .foregroundStyle(ready ? ink(Power.str(s.o, "tone"), BackplaneDesign.dim) : BackplaneDesign.faint)
+            }
+        }
+    }
+    private func start(_ d: JObject, _ s: JObject) {
+        let w = Power.wantOf(s), state = Power.str(s, "state")
+        if state == "ask" { ask(Power.startAsk(d, s)); return }
+        if state != "ready" { return }
+        if w.kind == "film" { st.toggleFilm(client); return }
+        let off = st.want == w && st.film == nil
+        st.sel = off ? nil : !w.cas.isEmpty ? .fault(w.cas) : !w.net.isEmpty ? .net(w.net) : nil
+        st.toggle(w, client)
+        if st.sel != nil { call("show", w.cas.isEmpty ? "net" : "case", w.cas + w.net) }
     }
     @ViewBuilder private func asks(_ d: JObject, _ id: String) -> some View {
         let text = Power.str(d, "ask")

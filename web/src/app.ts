@@ -1443,6 +1443,7 @@ function mountApp(): void {
     const viewerOpen = activeRailKind !== "";
     const splitOpen = viewerOpen && secondaryRailKind !== "";
     const panelOpen = mgmt.isOpen();
+    rail.setSimulating(viewerOpen && mgmt.openId() === "power");
     if (!viewerOpen || activeRailKind !== "mech") {
       viewerFullscreen = false;
     }
@@ -1515,6 +1516,10 @@ function mountApp(): void {
       if (film && activeRailKind !== "3d" && activeRailKind !== "split") openViewer("3d");
       viewerController?.showHeatFilm?.(film);
     },
+    onNeedBoard: (sheet) => {
+      const draws = (kind: string): boolean => kind === "board" || kind === "split" || (sheet && kind === "schematic");
+      if (!draws(activeRailKind) && !draws(secondaryRailKind)) openViewer("board");
+    },
     onInsertDraft: (text) => {
       const body = text.trim();
       if (!body) return;
@@ -1553,7 +1558,8 @@ function mountApp(): void {
         break;
       case "rail":
         if (!selectedThreadId && act.id !== "terminal") break;
-        if (activeRailKind === act.id) closeViewer();
+        if (act.id === "simulate") simulate();
+        else if (activeRailKind === act.id) closeViewer();
         else openViewer(act.id);
         break;
       case "thread-act":
@@ -1676,7 +1682,22 @@ function mountApp(): void {
     },
   });
 
+  const onDesignPage = (): boolean => ["board", "schematic", "3d", "split"].includes(activeRailKind);
+  /** The rail's Simulate: the Power panel beside the design on show, the board first when none is; pressed again, the panel shuts. */
+  function simulate(): void {
+    if (onDesignPage() && mgmt.openId() === "power") return mgmt.closePanel();
+    if (!onDesignPage()) openViewer("board", homeProjectId ? projectHostThread.get(homeProjectId) || `project-home-${homeProjectId}` : selectedThreadId);
+    // (a project's page watches no thread's panels: they are its own folder's)
+    const root = homeProjectId ? projects.find((p) => p.id === homeProjectId)?.root : "";
+    if (root) void mgmt.watchProject(root);
+    mgmt.showPanel("power");
+  }
+
   async function openRailAction(id: string, asSplit: boolean): Promise<void> {
+    if (id === "simulate") {
+      if (homeProjectId || selectedThreadId) simulate();
+      return;
+    }
     if (id === "commands") {
       palette.open();
       return;
@@ -4315,6 +4336,7 @@ function mountPopoutApp(spec: PopoutSpec): void {
         if (film && curKind !== "3d" && curKind !== "split") openPage("3d");
         ctl.showHeatFilm(film);
       },
+      onNeedBoard: (sheet) => { if (curKind !== "board" && curKind !== "split" && !(sheet && curKind === "schematic")) openPage("board"); },
       onOpenChange: (open) => mainRow.classList.toggle("bp-has-mgmt", open),
     });
     const watchStrip = async (): Promise<void> => {

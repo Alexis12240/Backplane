@@ -66,6 +66,8 @@ pub struct Mgmt {
     /// a plan review link pressed (screens/linkroute.rs `Route::Plan`): its board (from the project folder), when, and whether that board was picked
     pub plan_next: Option<(String, Instant, bool)>,
     pub plan_sel: Option<String>,
+    /// Simulate pressed where no design was on show: when, until the board's panels are here and Power opens
+    sim_next: Option<Instant>,
     pub plan_stackup_open: bool,
     pub plan_ui: super::mgmt_plan_canvas::State,
 }
@@ -197,6 +199,18 @@ pub fn toggle(app: &mut Backplane, id: &str, cx: &mut Context<Backplane>) {
     if !known { return }
     set(app, toggled(&st, id), json!({"toggle": id}), cx);
 }
+/// Whether the rail's Simulate is lit: the Power panel is open beside a design view.
+pub fn simulating(thread: &Value, m: &Mgmt) -> bool { project_for(thread).is_some() && m.peek()["open"] == "power" }
+/// The rail's Simulate pressed: the Power panel beside the design on show, the board first when none is; pressed again, the panel shuts.
+pub fn simulate(app: &mut Backplane, cx: &mut Context<Backplane>) {
+    let away = super::projects::page_foreign(&app.data, app.project_page.as_deref(), &app.selected);
+    let here = !away && project_for(&app.data["thread"]).is_some();
+    let known = app.screens.mgmt.state()["panels"].as_array().is_some_and(|p| p.iter().any(|x| x["id"] == "power"));
+    if here && known { return toggle(app, "power", cx) }
+    app.screens.mgmt.sim_next = Some(Instant::now());
+    if !here { app.rail_press("view-kind", "board", cx) }
+    app.ui_epoch += 1; cx.notify();
+}
 /// Open the BOM panel filtered to stock / part-number issues (used by the Order card's Review BOM button).
 pub fn open_bom_issues(app: &mut Backplane, cx: &mut Context<Backplane>) {
     app.screens.mgmt.bom.stock_filter = super::mgmt_bom::StockFilter::Issues;
@@ -225,7 +239,8 @@ pub fn controls(thread: &Value, m: &Mgmt) -> Vec<(String, String, String)> {
 }
 /// A press of one of `controls` (or a key): `toggle:<id>`, `dock:<side>`, or a panel's own (`bom:...`).
 pub fn act(app: &mut Backplane, a: &str, cx: &mut Context<Backplane>) {
-    if let Some(id) = a.strip_prefix("toggle:") { toggle(app, id, cx) }
+    if a == "simulate" { simulate(app, cx) }
+    else if let Some(id) = a.strip_prefix("toggle:") { toggle(app, id, cx) }
     else if let Some(s) = a.strip_prefix("dock:") { dock(app, s, cx) }
     else if let Some(b) = a.strip_prefix("bom:") { super::mgmt_bom::act(app, b, cx) }
     else if let Some(b) = a.strip_prefix("fab:") { super::mgmt_fab::act(app, b, cx) }
@@ -334,6 +349,13 @@ pub fn host(app: &mut Backplane, page: AnyElement, window: &mut Window, cx: &mut
             // looked at again in a second (the board's page or list may come with no other change to draw); a few seconds at most
             PlanStep::Wait => { cx.spawn(async move |this, cx| { cx.background_executor().timer(Duration::from_secs(1)).await; prof_cause!("mgmt.plan_wait"); let _ = this.update(cx, |_, cx| cx.notify()); }).detach(); }
         }
+    }
+    if let Some(at) = app.screens.mgmt.sim_next {
+        let st = app.screens.mgmt.state();
+        if st["panels"].as_array().is_some_and(|p| p.iter().any(|x| x["id"] == "power")) {
+            app.screens.mgmt.sim_next = None;
+            if st["open"] != "power" { set(app, toggled(&st, "power"), json!({"open": "power"}), cx) }
+        } else if at.elapsed() > Duration::from_secs(20) { app.screens.mgmt.sim_next = None }
     }
     let st = app.screens.mgmt.state();
     let panels: Vec<(String, String)> = st["panels"].as_array().into_iter().flatten().map(|p| (p["id"].as_str().unwrap_or("").to_string(), p["label"].as_str().unwrap_or("").to_string())).collect();

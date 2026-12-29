@@ -71,6 +71,13 @@ class PowerModelTest {
         assertEquals(147f, NetMap.placeName(200f, 50f, 40f, 16f, 200f, 13f, mutableListOf()).first, 0f) // near the edge: to the left
         assertEquals(30f to 28f, NetMap.placeOver(50f, 50f, 40f, 16f, 200f, 12f, mutableListOf()))
     }
+    @Test fun whatThereIsToSeeSaysWhatAPressDoes() {
+        val d = o("""{"ask":"nets","cases":{"ask":"cases"},"heat":{"ask":"heat"}}""")
+        assertEquals(listOf("cases", "heat", "nets"), listOf("cases", "heat", "nets").map { Power.startAsk(d, o("""{"state":"ask","ask":"$it"}""")) })
+        assertEquals(Power.Want("", "Short", "voltage"), Power.wantOf(o("""{"id":"fault","case":"Short","kind":"voltage"}""")))
+        assertEquals("VCC", Power.startWords(o("""{"id":"voltage","state":"ready","net":"VCC","kind":"voltage"}""")).second)
+        assertEquals(true, Power.startWords(o("""{"id":"fault","state":"ready","case":"Short","kind":"voltage","past":3}""")).second.startsWith("Short: 3"))
+    }
     @Test fun theNetsComeBeforeTheCases() {
         assertEquals(listOf(true, false, false), listOf("""{"cases":{"rows":[],"working":2}}""", """{"cases":{"rows":[]}}""", "{}").map { Power.working(o(it)) })
     }

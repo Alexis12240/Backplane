@@ -74,6 +74,23 @@ object Power {
         w.kind == "temperature" -> str(d.optJSONObject("thermal"), "status") == "estimated"
         else -> Mgmt.objs(d.optJSONArray("rows")).any { str(it, "net") == w.net && str(it, "status") == "computed" }
     }
+    /** What an entry of `starts` shows. */
+    fun wantOf(s: JSONObject): Want = Want(str(s, "net"), str(s, "case"), str(s, "kind"))
+    /** The hub's request an entry with nothing to show yet sends the agent. */
+    fun startAsk(d: JSONObject, s: JSONObject): String = when (str(s, "ask")) { "cases" -> str(d.optJSONObject("cases"), "ask"); "heat" -> str(d.optJSONObject("heat"), "ask"); else -> str(d, "ask") }
+    /** An entry's title, and what it says of itself. */
+    fun startWords(s: JSONObject): Pair<String, String> {
+        val title = when (str(s, "id")) { "fault" -> Msg.gpui_mgmt_start_fault; "voltage" -> Msg.gpui_mgmt_start_voltage; "current" -> Msg.gpui_mgmt_start_current; "heat" -> Msg.gpui_mgmt_start_heat; else -> Msg.gpui_mgmt_thermal_film }
+        val past = s.optInt("past"); val part = s.optJSONObject("part")
+        return title to when {
+            str(s, "state") == "working" -> Msg.gpui_mgmt_thermal_film_working
+            str(s, "state") != "ready" -> Msg.gpui_mgmt_start_ask
+            past > 0 -> "${str(s, "case")}: ${Msg.gpui_mgmt_cases_past(past)}"
+            part != null -> Msg.gpui_mgmt_thermal_part(str(part, "ref"), whole(num(part, "celsius")))
+            some(s, "c") != null -> "≈ ${whole(num(s, "c"))} °C"
+            else -> str(s, "case") + str(s, "net")
+        }
+    }
 }
 
 object Models {

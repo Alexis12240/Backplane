@@ -2021,6 +2021,17 @@ body.bp-resizing iframe {
 .bp-power-load { width: 44px; }
 .bp-case-num { width: 84px; }
 .bp-power-was { width: 80px; color: var(--faint); }
+.bp-power-starts { flex: none; display: flex; flex-direction: column; gap: 4px; padding: 8px; border-bottom: 1px solid var(--line); }
+.bp-power-start { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 4px 10px; text-align: left; background: var(--panel); border: 1px solid var(--line); color: var(--text); }
+.bp-power-start:hover:not(:disabled) { background: var(--raise); }
+.bp-power-start.active { background: var(--raise); border-color: var(--accent); }
+.bp-power-start > svg { flex: none; }
+.bp-power-start.active > svg { color: var(--accent); }
+.bp-power-start.faint > svg { color: var(--faint); }
+.bp-power-start-words { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.bp-power-start-words > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bp-power-start-under { font-size: 11px; }
+.bp-power-start-under:not([class*="bp-tone-"]) { color: var(--dim); }
 .bp-power-against { display: flex; gap: 8px; align-items: baseline; }
 .bp-power-against > .bp-mgmt-flex1 { white-space: normal; }
 .bp-power-versions { flex: none; max-height: 40%; overflow-y: auto; border-bottom: 1px solid var(--line); background: var(--panel); }

@@ -1,7 +1,8 @@
 //! The Power management panel (docs/MANAGEMENT.md, "Power"): for each net asked about with `kicad_copper` (kicad/copper.rs), the volts lost
 //! in its copper, the watts, and its most loaded track or via. The hub keeps the last question of each net, per project
 //! (`<home>/mgmt/power/<digest>.json`: the source pad and the loads, never an answer), and works them all out again when the board is saved.
-//! Published as info `mgmt.power.<digest>`: {badge, board, ask, more, rows, heat, cases, thermal, versions, against}. `thermal` is the whole board's
+//! Published as info `mgmt.power.<digest>`: {badge, board, starts, ask, more, rows, heat, cases, thermal, versions, against}. `starts` is what the
+//! panel offers first, in plain words: each simulation there is to look at, and what a press on it shows or asks for. `thermal` is the whole board's
 //! estimated temperature (kicad/thermal.rs). `heat` is the parts asked about with `kicad_heat`
 //! (kicad/heat.rs), kept and worked out the same way: {ask, more, rows}. RPCs: `mgmt.power.show {project, net | ref}` selects the net or part in
 //! the open KiCad and lights it in the viewers; `mgmt.power.map {project, net, kind}` is the net's copper coloured by volts or current (kicad/copper_map.rs),
@@ -198,6 +199,34 @@ fn data(board: &str, mut rows: Vec<Value>, parts: Vec<Value>, cases: Vec<Value>,
         while v.to_string().len() > MAX_BYTES && rows.pop().is_some() { v = make(&rows); }
     }
     v
+}
+/// What the panel offers first: a fault, the volts, the amps, the heat, and the board warming up. `state` `ready`: a press shows `case` or `net`
+/// (neither: the whole board) by `kind`, and the rest is what it says of itself. `ask`: nothing to show yet, and a press sends the agent the
+/// request `ask` names (`cases`, `heat`, or `nets`: the panel's own). `working`: it is being worked out.
+fn starts(v: &Value) -> Value {
+    let cases = || v["cases"]["rows"].as_array().into_iter().flatten();
+    let working = !v["cases"]["working"].is_null();
+    // the fault that takes the most past its limit; the first of equals
+    let fault = cases().filter(|c| c["base"] != true).fold(None, |best: Option<&Value>, c| match best { Some(b) if b["past"].as_u64() >= c["past"].as_u64() => best, _ => Some(c) });
+    let fault = match fault {
+        Some(c) => json!({"id": "fault", "state": "ready", "case": c["case"], "kind": "voltage", "past": c["past"], "tone": c["tone"]}),
+        None if working => json!({"id": "fault", "state": "working"}),
+        None => json!({"id": "fault", "state": "ask", "ask": "cases"}),
+    };
+    // the circuit as it should be, else the most loaded net
+    let (base, net) = (cases().find(|c| c["base"] == true), v["rows"].as_array().into_iter().flatten().find(|r| r["status"] == "computed"));
+    let map = |kind: &str| match (base, net) {
+        (Some(c), _) => json!({"id": kind, "state": "ready", "case": c["case"], "kind": kind}),
+        (_, Some(r)) => json!({"id": kind, "state": "ready", "net": r["net"], "kind": kind}),
+        _ if working => json!({"id": kind, "state": "working"}),
+        _ => json!({"id": kind, "state": "ask", "ask": "nets"}),
+    };
+    let t = &v["thermal"];
+    let hot = |id: &str, kind: &str| if t["status"] == "estimated" {
+        let over = t["risks"].as_array().is_some_and(|r| !r.is_empty());
+        json!({"id": id, "state": "ready", "kind": kind, "c": t["hottest_c"], "part": t["hottest_part"], "tone": if over { "warn" } else { "" }})
+    } else { json!({"id": id, "state": "ask", "ask": "heat"}) };
+    json!([fault, map("voltage"), map("current"), hot("heat", "temperature"), hot("film", "film")])
 }
 /// A question worked out: its row, and the net's maps as JSON text in the order of `Kind::ALL` (none when it has no number).
 #[derive(Clone)]
@@ -438,6 +467,7 @@ async fn work(home: PathBuf, pro: String, cli: String, was: String) -> Option<(S
         let mut v = data(&pcb, rows, hot, sims, &past, &against);
         v["thermal"] = warm.row.clone();
         if later { v["cases"]["working"] = json!(kept.len()) }
+        if !pcb.is_empty() { v["starts"] = starts(&v) }
         worked().lock().unwrap().insert(p, Worked { stamp, made, warm, kept: if later { vec![] } else { kept }, cases, then: old.unwrap_or_default(), begun: true });
         Some((now, v))
     }).await

@@ -170,7 +170,25 @@ internal fun PowerPanel() {
     val sel = PowerState.sel; val want = PowerState.want
     val rows = Mgmt.objs(d.optJSONArray("rows")); val against = d.optJSONObject("against")
     val cases = d.optJSONObject("cases"); val faults = (cases?.optJSONArray("rows")?.length() ?: 0) > 0
+    val start = { st: JSONObject -> val w = Power.wantOf(st)
+        when {
+            Power.str(st, "state") == "ask" -> ask(Power.startAsk(d, st))
+            Power.str(st, "state") != "ready" -> {}
+            w.kind == "film" -> run { PowerState.film(d, still) }
+            else -> { PowerState.sel = if (want == w && PowerState.film == null) null else if (w.case.isNotEmpty()) "case" to w.case else if (w.net.isNotEmpty()) "net" to w.net else null
+                map(w); if (PowerState.sel != null) run { DataClient.powerCall("show", if (w.case.isNotEmpty()) "case" else "net", w.case + w.net) } }
+        } }
     LazyColumn(Modifier.fillMaxSize().testTag("mgmt.power.rows")) {
+        val starts = Mgmt.objs(d.optJSONArray("starts"))
+        if (starts.isNotEmpty()) item(key = "starts") {
+            Head(Msg.gpui_mgmt_start_title)
+            starts.forEach { st -> val (title, under) = Power.startWords(st); val film = Power.str(st, "kind") == "film"
+                Press(if (film) PowerState.film != null else want == Power.wantOf(st) && PowerState.film == null, "mgmt.start.${Power.str(st, "id")}", { start(st) }) {
+                    DText(title, dcs.onSurface, 14, lines = 1)
+                    DText(if (film && PowerState.filming) Msg.gpui_mgmt_thermal_film_working else under, if (Power.str(st, "state") == "ready") ink(Power.str(st, "tone"), dcs.onSurfaceVariant) else dfaint, 12, lines = 2)
+                }
+            }
+        }
         item(key = "top") {
             Head(Msg.gpui_mgmt_power_nets(rows.size + d.optInt("more"))) {
                 DBtn(Msg.gpui_mgmt_power_compare, picking || against != null, modifier = Modifier.testTag("mgmt.power.compare"), small = true) {

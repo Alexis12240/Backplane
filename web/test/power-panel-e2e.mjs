@@ -115,9 +115,9 @@ try {
           await tid('sidebar-list').waitFor();
           await tid('thread-row-t1').click();
           await tid('timeline').waitFor();
-          await tid('rail-board').click();
+          // Simulate, with nothing open: the board, and the panel beside it
+          await tid('rail-simulate').click();
           await tid('viewer-pane').waitFor();
-          await tid('mgmt-tab-power').click();
           await tid('mgmt-power-rows').waitFor();
           await tid('ke-tab-layers').click(); // the editor's side panel closed: the whole board shows
           await tid('viewer-pane').getByRole('button', { name: 'Fit', exact: true }).first().click();
@@ -125,6 +125,18 @@ try {
           await shot('1-panel');
           const board = tid('viewer-pane').locator('canvas').first();
           const dark = await board.screenshot();
+          // what there is to see: a press shows it over the board and lights its entry, another takes it off; what was never simulated is offered
+          const lights = () => page.locator('[data-testid^="mgmt-start-"][aria-pressed="true"]').evaluateAll(e => e.map(x => x.dataset.testid));
+          assert.equal(await tid('mgmt-power-starts').locator('button').count(), 5); assert.match(await tid('mgmt-start-fault').textContent(), /Not simulated yet/);
+          assert.ok((await tid('rail-simulate').getAttribute('class')).includes('active'));
+          for (const id of ['mgmt-start-voltage', 'mgmt-start-heat']) {
+            await tid(id).click(); for (let i = 0; dark.equals(await board.screenshot()); i++) { assert.ok(i < 100, id + ' draws its map'); await Bun.sleep(300); }
+            assert.deepEqual(await lights(), [id]); await Bun.sleep(500); await shot('1-' + id);
+          }
+          await tid('mgmt-start-heat').click(); await Bun.sleep(500); assert.deepEqual(await lights(), []);
+          await tid('rail-simulate').click(); await tid('mgmt-power-starts').waitFor({ state: 'detached' }); assert.ok(!(await tid('rail-simulate').getAttribute('class')).includes('active'));
+          await tid('rail-simulate').click(); await tid('mgmt-power-starts').waitFor(); await Bun.sleep(1500);
+          step('Simulate opens what there is to see, and shuts it');
 
           await tid('mgmt-power-row-' + HOT).locator('.bp-mgmt-row-line').first().click();
           await page.locator('.bp-v-info-title').filter({ hasText: 'net ' + HOT }).waitFor();
@@ -191,7 +203,7 @@ try {
           step('the maps draw, and leave the camera where it was');
 
           // how the board warms, played on the 3D view: the picture changes with the time, and closing it leaves the board as it is
-          await tid('mgmt-power-film').click(); await tid('viewer-heat-film').waitFor({ timeout: 300000 }); // (a test build of the hub is slow at it)
+          await tid('mgmt-start-film').click(); await tid('viewer-heat-film').waitFor({ timeout: 300000 }); // (a test build of the hub is slow at it)
           await tid('heat-film-play').click(); await Bun.sleep(4000);
           if (await tid('solid-rays').evaluate(e => e.classList.contains('is-active'))) await tid('solid-rays').click(); // (the traced picture keeps changing while it settles)
           const stage = await tid('viewer-pane').locator('canvas').first().boundingBox();

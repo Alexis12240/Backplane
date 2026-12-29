@@ -5557,6 +5557,14 @@ gpui.gerbers.boardonly	board only	基板だけ	solo placa
 gpui.gerbers.gerbersonly	Gerbers only	ガーバーだけ	solo Gerbers
 gpui.mgmt.life.price.since	since {day}	{day}から	desde {day}
 gpui.mgmt.power.tab	Power	電源	Potencia
+gpui.simulate	Simulate	シミュレート	Simular
+gpui.mgmt.start.title	What do you want to see?	何を見ますか？	¿Qué quieres ver?
+gpui.mgmt.start.fault	What happens if something fails	故障するとどうなるか	Qué pasa si algo falla
+gpui.mgmt.start.voltage	Voltage on the board	基板の電圧	Voltaje en la placa
+gpui.mgmt.start.current	Current on the board	基板の電流	Corriente en la placa
+gpui.mgmt.start.heat	How hot it gets	どこまで熱くなるか	Cuánto se calienta
+gpui.mgmt.start.film.how	In 3D, minute by minute	3D で時間を追って表示	En 3D, minuto a minuto
+gpui.mgmt.start.ask	Not simulated yet. Press to ask the agent.	まだ計算していません。押すとエージェントに依頼します。	Aún sin simular. Pulsa para pedírselo al agente.
 gpui.mgmt.power.reading	Reading the board's copper…	基板の銅箔を読み込み中…	Leyendo el cobre de la placa…
 gpui.mgmt.power.noboard	This project has no board.	このプロジェクトには基板がありません。	Este proyecto no tiene placa.
 gpui.mgmt.power.none	No net worked out yet. Ask the agent, or ask it about one net and its currents.	計算済みのネットはまだありません。エージェントに依頼するか、ネットと電流を指定して質問してください。	Todavía no hay ninguna red calculada. Pídeselo al agente, o pregúntale por una red y sus corrientes.

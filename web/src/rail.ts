@@ -158,6 +158,11 @@ const ICON_PATHS: Record<string, string[]> = {
   "circuit-board": ["M3 3h18v18H3z", "M9 3v6h6", "M9 21v-6", "M15 9a2 2 0 1 0 0-4 2 2 0 0 0 0 4z", "M9 15a2 2 0 1 0 0-4 2 2 0 0 0 0 4z"],
   cpu: ["M6 6h12v12H6z", "M9 2v4", "M15 2v4", "M9 18v4", "M15 18v4", "M2 9h4", "M2 15h4", "M18 9h4", "M18 15h4"],
   box: ["M21 16V8l-9-5-9 5v8l9 5 9-5z", "M3.3 7L12 12l8.7-5", "M12 22V12"],
+  "flask-conical": ["M10 2v7.5L4.5 20.5h15L14 9.5V2", "M8.5 2h7", "M7 16h10"],
+  zap: ["M13 2L4 14h7l-1 8 9-12h-7l1-8z"],
+  sun: ["M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8z", "M12 2v2", "M12 20v2", "M4.9 4.9l1.4 1.4", "M17.7 17.7l1.4 1.4", "M2 12h2", "M20 12h2", "M4.9 19.1l1.4-1.4", "M17.7 6.3l1.4-1.4"],
+  play: ["M6 4l14 8-14 8z"],
+  "circle-alert": ["M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z", "M12 8v5", "M12 16v.5"],
   gauge: ["M12 14l4-4", "M3.3 19a10 10 0 1 1 17.4 0"],
   "file-stack": ["M16 2H6v12h10V2z", "M20 6v12H10", "M4 18h10v4H4z"],
   "layout-panel-left": ["M3 3h18v18H3z", "M10 3v18"],
@@ -169,7 +174,7 @@ const ICON_PATHS: Record<string, string[]> = {
   globe: ["M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z", "M2 12h20", "M12 2a15 15 0 0 1 0 20 15 15 0 0 1 0-20z"],
 };
 
-function makeIcon(name: string): SVGSVGElement {
+export function makeIcon(name: string): SVGSVGElement {
   const svg = document.createElementNS(SVG_NS, "svg");
   svg.setAttribute("viewBox", "0 0 24 24");
   svg.setAttribute("width", "18");
@@ -196,6 +201,7 @@ export class RailView {
   private activeId = "";
   private secondaryActiveId = "";
   private poppedId = "";
+  private simulating = false;
   private onPress: (id: string) => void;
   private onSplit?: (id: string) => void;
   private pagesRo: ResizeObserver | null = null;
@@ -232,12 +238,19 @@ export class RailView {
     this.render();
   }
 
+  /** Whether the Power panel is open: Simulate is lit beside the page on show, being no page itself. */
+  public setSimulating(on: boolean): void {
+    if (on === this.simulating) return;
+    this.simulating = on;
+    this.render();
+  }
+
   private renderButton(item: RailEntry): HTMLButtonElement {
     const isDisabled = item.state === "disabled";
     const isOn =
       !isDisabled &&
-      this.activeId !== "" &&
-      (item.id === this.activeId || railOwnerActive(this.rawItems, item.id, this.activeId));
+      (item.id === "simulate" ? this.simulating : this.activeId !== "") &&
+      (item.id === "simulate" || item.id === this.activeId || railOwnerActive(this.rawItems, item.id, this.activeId));
     const isSecondary =
       !isDisabled &&
       !isOn &&
@@ -307,7 +320,7 @@ export class RailView {
     lbl.textContent = label;
     btn.appendChild(lbl);
 
-    if (!isDisabled && this.onSplit && !isOn) {
+    if (!isDisabled && this.onSplit && !isOn && item.id !== "simulate") {
       const plus = document.createElement("span");
       plus.className = "bp-rail-split-plus";
       plus.setAttribute("role", "button");

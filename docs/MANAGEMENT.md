@@ -117,10 +117,17 @@ the rest). A row: `{id, source, severity, rule, title, names, doc}`.
 
 Volts and watts lost in the board's copper, a row a net (`kicad/powerpanel.rs`; the sums are `kicad_copper`'s, `docs/kicad-copper.md`).
 
-`{badge, board, ask, more, rows: [{net, source, amps, status, tone, reason, drop_mv, worst, loads: [{pad, amps, drop_mv}], more_loads,
+`{badge, board, starts, ask, more, rows: [{net, source, amps, status, tone, reason, drop_mv, worst, loads: [{pad, amps, drop_mv}], more_loads,
 loss_w, most_loaded: {what, amps, limit_amps, loss_w}, load, over, warnings, copper_c, plating_um, was?, change?}], heat, cases, thermal,
 versions: [{rev, label, at}], against}`
 
+- `starts` is the head of the panel, "What do you want to see?": the simulations in plain words, always the same five, `[{id: fault | voltage |
+  current | heat | film, state, case?, net?, kind?, ask?, past?, c?, part?, tone?}]`. `ready`: a press shows `case`, `net` or (neither) the whole board
+  by `kind`: the fault past the most limits, the healthy circuit (else the most loaded net), the board's temperature, the film. `ask`: nothing
+  was simulated yet, and a press sends the agent the request it names (`cases`, `heat`, or `nets`, the panel's own `ask`). `working`: wait. Absent without a board.
+- The rail's **Simulate** (`simulate`, after 3D, key `p`; `present/rail.rs`) opens this panel beside the design on show, the board when none is, and
+  is lit while it is open. It is no page: pressed again it shuts the panel. KiCad's own simulator is another entry, `simulation`. The phones have no
+  rail entry for it: the list is at the head of their Power panel.
 - A row is the last question an agent asked `kicad_copper` about that net on the project's board (`keep: false` asks without a row). The hub
   keeps the question, never the answer (`<home>/mgmt/power/<digest>.json`, at most 40 nets, the oldest dropped), and works every row out
   again within a few seconds of a save, while a client has shown the project in the last half hour. A file still being written changes nothing.

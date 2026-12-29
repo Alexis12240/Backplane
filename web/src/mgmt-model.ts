@@ -437,6 +437,8 @@ export function modelSearchUrl(r: Pick<ModelRow, "mpn" | "mfr">): string | null 
 
 export interface PowerInfo {
   badge?: { n?: number; tone?: string };
+  /** What the panel offers first: each simulation there is to see. */
+  starts?: PowerStart[];
   board?: string;
   ask?: string;
   more?: number;
@@ -448,6 +450,30 @@ export interface PowerInfo {
   versions?: PowerVersion[];
   against?: (PowerVersion & { worse?: number; better?: number; error?: string }) | null;
 }
+/** A simulation to look at, or to ask the agent for (native/host/src/kicad/powerpanel.rs, `starts`). */
+export interface PowerStart {
+  id: "fault" | "voltage" | "current" | "heat" | "film";
+  state: "ready" | "ask" | "working";
+  /** `ready`: the case or the net shown (neither: the whole board), and by what. */
+  case?: string;
+  net?: string;
+  kind?: "voltage" | "current" | "temperature" | "film";
+  /** `ask`: whose request to the agent it sends. */
+  ask?: "cases" | "heat" | "nets";
+  past?: number;
+  c?: number;
+  part?: { ref: string; celsius: number } | null;
+  tone?: string;
+}
+/** Whether the map on is the one this entry shows. */
+export function startOn(s: PowerStart, on: { net: string; case?: string; kind: string } | null): boolean {
+  return on !== null && s.kind === on.kind && (s.case ?? "") === (on.case ?? "") && (s.net ?? "") === on.net;
+}
+/** The request an entry with nothing to show yet sends the agent. */
+export function startAsk(d: PowerInfo, s: PowerStart): string {
+  return (s.ask === "cases" ? d.cases?.ask : s.ask === "heat" ? d.heat?.ask : d.ask) ?? "";
+}
+
 /** The whole board's estimated temperature (native/host/src/kicad/thermal.rs). */
 export interface BoardHeat {
   /** Another when anything in it is. */

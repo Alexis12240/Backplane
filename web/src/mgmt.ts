@@ -3,6 +3,7 @@
 // All tab order, badges, counts, and rows come from the hub's `mgmt.*` and `kicad.checks.*`
 // info frames; clicking a tab calls `mgmt.panel { project, toggle }` and opens the panel.
 import type { Family } from "./methods";
+import { makeIcon } from "./rail";
 import { t, trs } from "./i18n";
 import { kicadIcon, kicadLabel, type KicadIconName } from "./viewers/kicad-icons";
 import {
@@ -65,6 +66,9 @@ import {
   type ModelsInfo,
   type PowerInfo,
   type PowerRow,
+  type PowerStart,
+  startAsk,
+  startOn,
   type LifeInfo,
   type MgmtStateInfo,
   type PlanBand,
@@ -95,6 +99,8 @@ export interface MgmtCallbacks {
   /** The net's map to paint over the board, or none. */
   onNetMap?: (map: NetMap | null) => void;
   onHeatFilm?: (film: HeatFilm | null) => void;
+  /** A map was asked for: a page that draws one is to be on show (`sheet`: the schematic draws it too). */
+  onNeedBoard?: (sheet: boolean) => void;
   /** The 3D view goes to a part. */
   onLook?: (at: PartPlace) => void;
   /** Sends a file of the person's to the hub's machine; its path there. */
@@ -212,6 +218,16 @@ export class MgmtStrip {
     const state = this.getStateInfo();
     if (!mgmtPanelsOf(state).some((p) => p.id === id)) return;
     if (this.openPanel !== id) this.togglePanel(id);
+  }
+
+  /** Opens a panel now, or as soon as its project's panels are known. */
+  private wanted: { id: string; at: number } | null = null;
+  public showPanel(id: string): void {
+    this.wanted = { id, at: Date.now() };
+    this.render();
+  }
+  public openId(): string {
+    return this.openPanel;
   }
 
   public getTabs(): Array<{ id: string; label: string }> {
@@ -423,6 +439,11 @@ export class MgmtStrip {
     this.planRenderDeferred = false;
     const state = this.getStateInfo();
     const tabs = mgmtPanelsOf(state);
+    const want = this.wanted;
+    if (want && (Date.now() - want.at > 20_000 || tabs.some((p) => p.id === want.id))) {
+      this.wanted = null;
+      if (Date.now() - want.at <= 20_000 && this.openPanel !== want.id) return this.togglePanel(want.id);
+    }
     if (!this.digest || tabs.length === 0) {
       this.planCanvas?.destroy();
       this.planCanvas = null;
@@ -2966,8 +2987,71 @@ export class MgmtStrip {
     if (d.thermal) this.renderThermal(listEl, d.thermal, span);
     if (d.heat) this.renderHeat(listEl, d.heat, span, send, d.thermal?.status === "estimated");
     if (cases && !cases.rows?.length) this.renderCases(listEl, cases, span, send);
+    if (d.starts?.length) listEl.prepend(this.renderStarts(d, d.starts, span, send));
     wrap.appendChild(listEl);
     return wrap;
+  }
+
+  /** What there is to see, at the head of the panel: a press shows it, or asks the agent for it. */
+  private renderStarts(
+    d: PowerInfo,
+    starts: PowerStart[],
+    span: (cls: string, text: string) => HTMLElement,
+    send: (method: Family<"mgmt.power">, of: { net: string } | { case: string }) => void,
+  ): HTMLElement {
+    const box = document.createElement("div");
+    box.className = "bp-power-starts";
+    box.setAttribute("data-testid", "mgmt-power-starts");
+    box.appendChild(span("", t("gpui.mgmt.start.title", "What do you want to see?")));
+    for (const s of starts) {
+      const busy = s.state === "working" || (s.id === "film" && this.filmAsked);
+      const on = startOn(s, this.powerMap);
+      const [icon, title] = {
+        fault: ["circle-alert", t("gpui.mgmt.start.fault", "What happens if something fails")],
+        voltage: ["zap", t("gpui.mgmt.start.voltage", "Voltage on the board")],
+        current: ["gauge", t("gpui.mgmt.start.current", "Current on the board")],
+        heat: ["sun", t("gpui.mgmt.start.heat", "How hot it gets")],
+        film: ["play", t("gpui.mgmt.thermal.film", "Watch it warm up")],
+      }[s.id];
+      const under = busy ? t("gpui.mgmt.thermal.film.working", "Working it out…")
+        : s.state !== "ready" ? t("gpui.mgmt.start.ask", "Not simulated yet. Press to ask the agent.")
+        : s.past ? `${s.case}: ${t("gpui.mgmt.cases.past", "{n} past their limits", { n: s.past })}`
+        : s.kind === "film" ? t("gpui.mgmt.start.film.how", "In 3D, minute by minute")
+        : s.kind === "temperature" ? (s.part ? t("gpui.mgmt.thermal.part", "Hottest part: {ref}, ≈ {c} °C", { ref: s.part.ref, c: Math.round(s.part.celsius) }) : `≈ ${Math.round(s.c ?? 0)} °C`)
+        : s.case ?? s.net ?? "";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "bp-power-start" + (on ? " active" : "") + (s.state === "ready" ? "" : " faint");
+      btn.setAttribute("data-testid", `mgmt-start-${s.id}`);
+      btn.setAttribute("aria-pressed", String(on));
+      btn.disabled = busy;
+      const words = document.createElement("span");
+      words.className = "bp-power-start-words";
+      words.append(span("", title), span(`bp-power-start-under${s.state === "ready" && s.tone ? ` bp-tone-${s.tone}` : ""}`, under));
+      btn.append(makeIcon(icon), words);
+      btn.addEventListener("click", () => {
+        if (s.state === "ask") { const text = startAsk(d, s); if (text) this.cb.onSendText(text); return; }
+        if (!s.kind) return;
+        if (s.kind === "film") {
+          // it plays on the 3D page, where a flat map would only be a light left on in this list
+          this.powerCase = this.powerNet = "";
+          this.setPowerMap(null);
+          return this.askFilm();
+        }
+        this.powerCase = on ? "" : s.case ?? "";
+        this.powerNet = on ? "" : s.net ?? "";
+        this.heatPart = "";
+        this.setPowerMap(on ? null : { net: s.net ?? "", ...(s.case ? { case: s.case } : {}), kind: s.kind });
+        if (!on) {
+          this.cb.onNeedBoard?.(Boolean(s.case));
+          if (s.case) send("mgmt.power.show", { case: s.case });
+          else if (s.net) send("mgmt.power.show", { net: s.net });
+        }
+        this.render();
+      });
+      box.appendChild(btn);
+    }
+    return box;
   }
 
   /** The simulated cases: the circuit as it should be, and with each fault. A press paints the case over the board. */
