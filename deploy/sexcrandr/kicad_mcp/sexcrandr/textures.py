@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import math
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -139,12 +140,10 @@ def _gaussian_blur_1d(arr: np.ndarray, sigma: float, axis: int) -> np.ndarray:
     pad[axis] = (radius, radius)
     padded = np.pad(arr, pad, mode="edge")
     out = np.zeros_like(arr, dtype=np.float32)
-    if axis == 0:
-        for i, w in enumerate(kernel):
-            out += w * padded[i : i + arr.shape[0], :]
-    else:
-        for i, w in enumerate(kernel):
-            out += w * padded[:, i : i + arr.shape[1]]
+    part = np.empty_like(out)
+    for i, w in enumerate(kernel):
+        shifted = padded[i : i + arr.shape[0], :] if axis == 0 else padded[:, i : i + arr.shape[1]]
+        out += np.multiply(shifted, w, out=part)
     return out
 
 
@@ -494,7 +493,11 @@ def synthesize_board_textures(
     # footprint, derivatives and AA kernel in the overlap between strips.
     overlap = math.ceil(3 * sigma_cu) + 4
     strip_rows = _strip_rows(px_w, overlap)
-    for side, prefix in (("top", "F"), ("bot", "B")):
+    for side in ("top", "bot"):
+        for name in ("basecolor", "surface", "normal", "layers"):
+            files[f"{side}_{name}"] = f"{side}_{name}.png"
+
+    def face(side, prefix, pool):
         top = side == "top"
         coverage = (
             contact_coverage(components, bbox_mm, board_y_mm[int(top)], top, (px_w, px_h))
@@ -612,15 +615,15 @@ def synthesize_board_textures(
             name, pixels = item
             Image.fromarray(pixels).save(out_dir / files[f"{side}_{name}"], compress_level=1)
 
-        for name in maps:
-            files[f"{side}_{name}"] = f"{side}_{name}.png"
-
         # NumPy releases the GIL for these kernels. Each strip reads a halo
         # from the immutable raster and writes disjoint output rows.
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            list(pool.map(strip, range(0, px_h, strip_rows)))
-            list(pool.map(save, maps.items()))
+        list(pool.map(strip, range(0, px_h, strip_rows)))
+        list(pool.map(save, maps.items()))
 
+    # Both faces at once: contact shade is one thread's work, and each picture is another's.
+    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool, ThreadPoolExecutor(2) as faces:
+        for done in [faces.submit(face, *names, pool) for names in (("top", "F"), ("bot", "B"))]:
+            done.result()
 
     return {
         "width_px": px_w,
