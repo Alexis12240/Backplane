@@ -46,6 +46,11 @@ mkdir -p sin; cp -r placa-de-ejemplo/* sin/; sed -i 's#3DMODEL_DIR}/#3DMODEL_DIR
 app/sexcrandr-venv/Scripts/python.exe -I app/sexcrandr-py/cli.py prepare --pcb "$(cygpath -w "$PWD/sin/pic_programmer.kicad_pcb")" --kicad-cli "$(cygpath -w "$kc")" > sin.json 2> sin.txt; echo "prepare without models: $?"; tail -60 sin.txt
 sin=$(app/sexcrandr-venv/Scripts/python.exe -I -c "import json; d=json.loads([x for x in open('sin.json',encoding='utf-8') if x.startswith('{')][-1]); print(d['scene_json'])")
 one 10-sin-modelos "$sin" 32
+# the board's export arrived cut short here now and then: as it is, and as it was with both exports in one folder
+cp -r app/sexcrandr-py vieja; sed -i 's/^        parts_dir = tmp_dir .*/        parts_dir = tmp_dir/; /^        parts_dir.mkdir()/d; s/^        shutil.rmtree(parts_dir.*/        raw_comp_glb.unlink(missing_ok=True)/' vieja/kicad_mcp/sexcrandr/prepare.py
+for py in app/sexcrandr-py vieja; do bad=0; for i in 1 2 3 4 5 6; do
+  app/sexcrandr-venv/Scripts/python.exe -I $py/cli.py prepare --force --pcb "$(cygpath -w "$PWD/sin/pic_programmer.kicad_pcb")" --kicad-cli "$(cygpath -w "$kc")" > /dev/null 2> e.txt || { bad=$((bad+1)); tail -1 e.txt; }
+done; echo "$py: $bad of 6 could not be prepared"; done
 cp client.log datos/hub.log "$shots/"; echo '--- hub'; tail -60 datos/hub.log | cut -c1-300; echo '--- window'; grep -E 'SexyRendr|"event":"(first_frame|usable|gpu)"' client.log | cut -c1-300
 grep -q '"event":"usable"' client.log || fail "never usable"
 grep -E '"found":false' client.log | cut -c1-200 && echo "::warning::a control of the walk was not there"
