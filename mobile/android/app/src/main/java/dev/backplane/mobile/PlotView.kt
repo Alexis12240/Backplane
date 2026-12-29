@@ -1546,6 +1546,8 @@ class PlotSurface(context: Context) : GLSurfaceView(context) {
     var onPick: (Pair<Int, Int>?) -> Unit = {}
     /** Notified on 3D camera draw (update triad state without recomposing parent). */
     var onOrbitBasisChanged: (Orbit) -> Unit = {}
+    /** where the flat drawing stands, at each change: a map drawn over it (DataPower.kt) moves with it */
+    var onCam: (PlotCam) -> Unit = {}
     /** Notified only when active preset changes (avoids per-frame Compose recomposition). */
     var onPresetChanged: (ViewPreset?) -> Unit = {}
     var onError: ((String) -> Unit)? = null
@@ -1639,7 +1641,7 @@ class PlotSurface(context: Context) : GLSurfaceView(context) {
         shown = null; shownMesh = null; chunks = emptyList(); lit = emptyList(); picked = ""; lastDrawnFam = null
         restore.clear()
         onPick = {}
-        onOrbitBasisChanged = {}; onPresetChanged = {}; onError = null; onDrawn = null
+        onOrbitBasisChanged = {}; onCam = {}; onPresetChanged = {}; onError = null; onDrawn = null
         renderer.onFade = null; renderer.onCreated = {}; renderer.onFrameDrawn = null
         releaseGlObjects()
         if (!pausedForSurface) {
@@ -1715,7 +1717,7 @@ class PlotSurface(context: Context) : GLSurfaceView(context) {
 
     override fun requestRender() {
         super.requestRender()
-        if (three) onOrbitBasisChanged(renderer.orbit)
+        if (three) onOrbitBasisChanged(renderer.orbit) else onCam(PlotCam(renderer.scale, renderer.offX, renderer.offY))
     }
 
     /** Compute the fitted home ISO Orbit for either a PCB 3D board or a standalone SolidCraft/Mech mesh. */
@@ -1995,6 +1997,13 @@ class PlotSurface(context: Context) : GLSurfaceView(context) {
     }
     // the pixels at the view's foot a panel covers (the BOM over the drawing's lower part): the parts are centred in the rest
     private var covered = 0
+    private var mapped: Any? = null
+    /** A map over the plot (`of`: what it is of): the whole drawing is brought into the part no panel covers. */
+    fun fitMap(of: Any?) {
+        if (of == mapped || box.size < 4 || width <= 0) return
+        mapped = of
+        if (of != null && !three) { focusBox = box; centreFocus() }
+    }
     fun cover(px: Int) { if (px == covered) return; covered = px; centreFocus() }
     private fun centreFocus() {
         val b = focusBox ?: return
@@ -2002,7 +2011,8 @@ class PlotSurface(context: Context) : GLSurfaceView(context) {
         val h = (height - covered).coerceAtLeast(height / 4)
         val f = fit
         // the parts take about a quarter of the room in view, never less zoomed than the whole board nor past the closest zoom
-        val s = min(max(0.25f * min(width / max(b[2] - b[0], 1f), h / max(b[3] - b[1], 1f)), f), max(zmax, f))
+        val room = min(width / max(b[2] - b[0], 1f), h / max(b[3] - b[1], 1f))
+        val s = if (b === box) margin * room else min(max(0.25f * room, f), max(zmax, f))
         renderer.scale = s
         renderer.offX = width / 2f - (b[0] + b[2]) / 2 * s
         renderer.offY = h / 2f - (b[1] + b[3]) / 2 * s

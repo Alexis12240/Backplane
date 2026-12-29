@@ -426,7 +426,7 @@ fun ViewerScreen(thread: DThread, file: String = "", line: Int = 0, back: () -> 
                             Box(Modifier.weight(1f)) {
                                 // what an open panel covers of the drawing's lower part: a BOM row's parts are centred in the rest
                                 PlotTab(thread, "board", target?.path?.takeIf { target?.tab == "Board" } ?: board?.pcb.orEmpty(), files == null || files?.pcb.orEmpty().isNotEmpty() || board != null || target != null, Msg.android_viewer_noboard,
-                                    cover = if (hasPanels && mgmtOpen.isNotEmpty() && mgmtOpen != "plan") (mgmtH - gap).coerceAtLeast(0) else 0)
+                                    cover = if (hasPanels && mgmtOpen.isNotEmpty() && mgmtOpen != "plan") (mgmtH - gap).coerceAtLeast(0) else 0, power = mgmtOpen == "power")
                             }
                             if (hasPanels && mgmtOpen != "plan") Spacer(Modifier.height(44.dp))
                         }
@@ -447,14 +447,17 @@ fun ViewerScreen(thread: DThread, file: String = "", line: Int = 0, back: () -> 
                     }
                     var hasPanels by remember(root) { mutableStateOf(false) }
                     var mgmtOpen by remember(root) { mutableStateOf("") }
+                    var mgmtH by remember { mutableIntStateOf(0) }
+                    val gap = with(androidx.compose.ui.platform.LocalDensity.current) { 44.dp.roundToPx() }
                     Box(Modifier.weight(1f).fillMaxWidth()) {
                         Column(Modifier.fillMaxSize()) {
                             Box(Modifier.weight(1f)) {
-                                PlotTab(thread, "schematic", schPath, files == null || files?.sch.orEmpty().isNotEmpty() || board != null || target != null, Msg.android_viewer_nosch, tree = board?.sch.orEmpty())
+                                PlotTab(thread, "schematic", schPath, files == null || files?.sch.orEmpty().isNotEmpty() || board != null || target != null, Msg.android_viewer_nosch, tree = board?.sch.orEmpty(),
+                                    cover = if (hasPanels && mgmtOpen.isNotEmpty() && mgmtOpen != "plan") (mgmtH - gap).coerceAtLeast(0) else 0, power = mgmtOpen == "power")
                             }
                             if (hasPanels && mgmtOpen != "plan") Spacer(Modifier.height(44.dp))
                         }
-                        MgmtHost(panelsOf, root, Modifier.align(Alignment.BottomCenter)) { has, op ->
+                        MgmtHost(panelsOf, root, Modifier.align(Alignment.BottomCenter).onSizeChanged { mgmtH = it.height }) { has, op ->
                             hasPanels = has
                             mgmtOpen = op
                         }
@@ -641,7 +644,7 @@ private fun PickerRow(name: String, sub: String, on: Boolean, depth: Int, tag: S
 
 // ---- Board, Schematic and 3D: the hub's plot, drawn by the GPU view
 @Composable
-private fun PlotTab(thread: DThread, kind: String, path: String, has: Boolean, none: String, tree: String = "", cover: Int = 0) {
+private fun PlotTab(thread: DThread, kind: String, path: String, has: Boolean, none: String, tree: String = "", cover: Int = 0, power: Boolean = false) {
     val scope = rememberCoroutineScope()
     val three = kind == "3d"
     val head = if (three) "2|" else if (kind == "schematic") "1|" else "0|"
@@ -676,14 +679,15 @@ private fun PlotTab(thread: DThread, kind: String, path: String, has: Boolean, n
     }; Unit }
     LaunchedEffect(kind, path, bits) { if (!three && bits != 0 && DataClient.has("layers")) act("", "") }
     // a management row (a BOM line, a finding) lights its parts here, through the hub's probe of the plot on show
-    val asked = DataClient.lightRefs
+    val asked = DataClient.lightRefs; val nets = DataClient.lightNets
     var goTo by remember { mutableStateOf(DataClient.goToRefs to emptyList<String>()) }   // a BOM row's tap (its count) and its parts: the view centres on them
-    LaunchedEffect(asked, frame?.key, DataClient.goToRefs) {
+    LaunchedEffect(asked, nets, frame?.key, DataClient.goToRefs) {
         val k = frame?.key ?: return@LaunchedEffect
         if (three) return@LaunchedEffect
-        lit = asked.flatMap { r -> runCatching { DataClient.probe(k, "ref", r) }.getOrDefault(emptyList()) }.distinct()
+        lit = asked.flatMap { r -> runCatching { DataClient.probe(k, "ref", r) }.getOrDefault(emptyList()) }.distinct() +
+            (if (k.startsWith("0|")) nets.flatMap { n -> runCatching { DataClient.probe(k, "net", n) }.getOrDefault(emptyList()) }.distinct() else emptyList())
         if (DataClient.goToRefs != goTo.first) goTo = DataClient.goToRefs to lit
-        if (BuildConfig.DEBUG) android.util.Log.i("bpview", "$kind: lit ${asked.joinToString(",")} -> ${lit.size}")
+        if (BuildConfig.DEBUG) android.util.Log.i("bpview", "$kind: lit ${(asked + nets).joinToString(",")} -> ${lit.size}")
     }
     val off = layers?.off ?: 0; val dim = layers?.dim ?: 0; val lift = layers?.lift ?: 255
     // debug builds: what is on show, by the hub's keys, to logcat (tag bpview; the switch test reads it: an interop view's semantics do not reach uiautomator)
@@ -691,6 +695,9 @@ private fun PlotTab(thread: DThread, kind: String, path: String, has: Boolean, n
     if (BuildConfig.DEBUG) LaunchedEffect(onShow) { android.util.Log.i("bpview", "$kind: $onShow") }
     val vbg = viewerBackdrop()   // the 3D background: the setting, or the theme's (redraws when either changes)
     val aeLight = !appDark()
+    // the Power panel's map over this plot, while that panel is open beside it; what is lit waits under it
+    val netMap = if (power && !three && comparing.isEmpty()) frame?.key?.let { PowerState.map?.on(it) } else null
+    var cam by remember(thread.id, kind, path) { mutableStateOf(PlotCam(0f, 0f, 0f)) }
     var surfaceRef by remember(thread.id, kind, path) { mutableStateOf<PlotSurface?>(null) }
     val orbitHolder = remember(thread.id, kind, path) { mutableStateOf(Orbit().preset(ViewPreset.ISO)) }
     var activePreset by remember(thread.id, kind, path) { mutableStateOf<ViewPreset?>(ViewPreset.ISO) }
@@ -709,6 +716,7 @@ private fun PlotTab(thread: DThread, kind: String, path: String, has: Boolean, n
             s.backdrop(vbg)
             s.onOrbitBasisChanged = { o -> orbitHolder.value = o }
             s.onPresetChanged = { p -> activePreset = p }
+            s.onCam = { c -> cam = c }
             s.onError = { msg -> error = msg }
             if (three) {
                 s.setOrthographic(orthographic)
@@ -726,12 +734,14 @@ private fun PlotTab(thread: DThread, kind: String, path: String, has: Boolean, n
             }
             if (frame != null && frame.none.isEmpty()) s.show(frame, AeTheme.background(aeLight, frame.key), 0x1f6f43, AeTheme.look(aeLight, frame.key))
             s.mark(picked) // closing the card deselects
-            s.markAll(lit)
+            s.markAll(if (netMap != null) emptyList() else lit)
             s.cover(cover)
             s.goTo(goTo.first, goTo.second)
+            s.fitMap(netMap?.let { PowerState.want })
             if (three) { s.mesh(mesh); s.parts(parts) }
             if (s.renderer.off != off || s.renderer.dim != dim || s.renderer.lift != lift) { s.renderer.off = off; s.renderer.dim = dim; s.renderer.lift = lift; s.requestRender() }
         })
+        if (netMap != null) { NetMapPaint(netMap, { cam }, off, dim, lift, aeLight); NetMapLegend(netMap, aeLight, Modifier.align(Alignment.TopEnd).padding(8.dp)) }
         val waitingDraw = waitingForFirstDraw(three, frame, drawnFam)
         if ((!three && (frame == null || waitingDraw)) || (three && mesh?.mesh == null && frame == null)) {
             Box(Modifier.fillMaxSize().background(dcs.background))

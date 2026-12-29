@@ -27,7 +27,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 // The management panels beside the phone's viewers (the desktop's strip under the pane; docs/MANAGEMENT.md): a row of tabs under the board or
-// schematic (BOM, Checks, Plan, with the hub's badges; Lifecycle and Fab stay on the desktop and the web, as on iOS) opens a panel over the lower part of the screen, the drawing still in view above
+// schematic (BOM, Power, 3D models, Checks, Plan, with the hub's badges; Lifecycle and Fab stay on the desktop and the web, as on iOS) opens a panel over the lower part of the screen, the drawing still in view above
 // it. Everything comes from the hub's `mgmt.*` and `kicad.checks.*` info (DataClient.mgmt); the rules are the hub's, the app only lays rows out.
 
 /** The theme's tones (DataViews' dok/dwarn/dfaint, from assets/web/style.css); bad is the scheme's error. */
@@ -90,9 +90,10 @@ internal fun MgmtHost(
     val d = DataClient.mgmtDigest
     val state = if (d.isEmpty()) null else DataClient.mgmt["mgmt.state.$d"]
     // the panels this app draws (a panel the hub has that the phone has no view for stays on the desktop)
-    val panels = Mgmt.objs(state?.optJSONArray("panels")).filter { it.optString("id") in setOf("bom", "checks", "plan") }
+    val panels = Mgmt.objs(state?.optJSONArray("panels")).filter { it.optString("id") in setOf("bom", "power", "models", "checks", "plan") }
     // (kept above the return: while another board's panels come there are none for a moment, and the open one must not be forgotten)
     var open by rememberSaveable(home) { mutableStateOf("") }
+    LaunchedEffect(d) { if (d.isNotEmpty() && d != PowerState.board) { PowerState.clear(); PowerState.board = d } }   // another board: the last one's map goes
     LaunchedEffect(panels.isNotEmpty(), open) { onStateChanged(panels.isNotEmpty(), open) }
     if (panels.isEmpty()) return
     Column(if (open == "plan") modifier.fillMaxSize() else modifier.fillMaxWidth()) {
@@ -100,7 +101,7 @@ internal fun MgmtHost(
             val panelMod = if (open == "plan") Modifier.fillMaxWidth().weight(1f) else Modifier.fillMaxWidth().fillMaxHeight(.55f)
             Column(panelMod.background(dcs.background).testTag("mgmt.panel.$open")) {
                 DLine()
-                when (open) { "bom" -> BomPanel(); "checks" -> ChecksPanel(); "plan" -> key(project) { PlanFloorplannerPanel(project) }; else -> {} }
+                when (open) { "bom" -> BomPanel(); "power" -> PowerPanel(); "models" -> ModelsPanel(); "checks" -> ChecksPanel(); "plan" -> key(project) { PlanFloorplannerPanel(project) }; else -> {} }
             }
         }
         DLine()
@@ -111,7 +112,7 @@ internal fun MgmtHost(
             panels.forEach { p ->
                 val id = p.optString("id"); val on = id == open
                 val badge = DataClient.mgmtData(id)?.optJSONObject("badge"); val n = badge?.optInt("n") ?: 0
-                Row(Modifier.clickable { open = if (on) "" else id; if (open.isEmpty()) DataClient.lightRefs = emptyList() }.background(if (on) dcs.background else dcs.surfaceVariant)
+                Row(Modifier.clickable { open = if (on) "" else id; if (id == "power" || on) DataClient.lightRefs = emptyList(); DataClient.lightNets = emptyList() }.background(if (on) dcs.background else dcs.surfaceVariant)
                     .padding(horizontal = 14.dp, vertical = 12.dp).testTag("mgmt.tab.$id"), verticalAlignment = Alignment.CenterVertically) {
                     DMono(Tr.t(p.optString("label")), if (on) dcs.onSurface else dcs.onSurfaceVariant, 12, bold = on)
                     if (n > 0) { Spacer(Modifier.width(6.dp)); val t = tone(if (badge?.optString("tone") == "bad") "bad" else "warn")
@@ -119,7 +120,7 @@ internal fun MgmtHost(
                 }
             }
             Spacer(Modifier.weight(1f))
-            if (open.isNotEmpty()) Box(Modifier.size(44.dp).clickable { open = ""; DataClient.lightRefs = emptyList() }.testTag("mgmt.close"), contentAlignment = Alignment.Center) {
+            if (open.isNotEmpty()) Box(Modifier.size(44.dp).clickable { open = ""; DataClient.lightRefs = emptyList(); DataClient.lightNets = emptyList() }.testTag("mgmt.close"), contentAlignment = Alignment.Center) {
                 Icon(Icons.Default.Close, Msg.common_close, tint = dcs.onSurfaceVariant, modifier = Modifier.size(18.dp)) }
         }
         // drawn over the strip's ends, no pointer input of their own: a touch goes through to the tool under them
