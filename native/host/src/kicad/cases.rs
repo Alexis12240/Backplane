@@ -14,6 +14,13 @@ const LOST: f64 = 0.01;
 const LOST_A: f64 = 1e-4;
 /// Under this a net carries nothing: its copper is drawn at its volts alone.
 const NONE_A: f64 = 1e-9;
+/// The planes' mesh is made finer until halving it moves no pad's volts by more than 1 % of this share of the farthest pad's: a return path that
+/// meets on a plane has pads whose volts all but cancel, which no board is read to.
+const NEAR: f64 = 0.05;
+/// (copper that carries nothing is all at one voltage, whatever its mesh)
+const STILL: f64 = 1e9;
+/// Under this a voltage is the simulator's rounding.
+const NONE_V: f64 = 1e-6;
 const TEXT_MAX: usize = 400;
 
 fn s<'a>(v: &'a Value, k: &str) -> &'a str { v[k].as_str().unwrap_or("") }
@@ -64,13 +71,17 @@ pub fn balanced(pads: &[(String, String, f64)]) -> Result<(), String> {
     let off: Vec<String> = nets.iter().filter(|(_, (sum, all))| sum.abs() > LOST_A.max(all / 2.0 * LOST)).map(|(n, (sum, _))| format!("{n} ({} A)", sig(sum.abs()))).collect();
     if off.is_empty() { Ok(()) } else { Err(format!("the currents at the pads do not add up on {}: a device of the directives touches the board there. Say where with `at`: {{device: [pad, pad]}}", off.join(", "))) }
 }
+/// The nets at a voltage that no current holds there, but for those a device of the directives is on (`held`): what the models leak decides them.
+pub fn floating(nets: &BTreeMap<String, f64>, pads: &[(String, String, f64)], held: &BTreeSet<String>) -> Vec<String> {
+    nets.iter().filter(|(n, v)| v.abs() > 0.1 && !held.contains(*n) && pads.iter().filter(|p| p.1 == **n).all(|p| p.2.abs() < NONE_A)).map(|(n, v)| format!("{n} ({} V)", sig(*v))).collect()
+}
 pub fn kept(op: &Value, limits: Vec<Value>, nets: &BTreeMap<String, f64>, pads: &[(String, String, f64)]) -> Value {
     let words = |k: &str| match &op[k] { Value::String(t) => vec![t.clone()], v => v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect() };
     let short = |t: &str| t.trim().chars().take(TEXT_MAX).collect::<String>();
     json!({"case": short(s(op, "case")), "fault": words("fault"), "note": short(s(op, "note")), "limits": limits,
         "how": {"set": op["set"], "directives": op["directives"]},
-        "nets": nets.iter().map(|(n, v)| (n.clone(), json!(sig(*v)))).collect::<serde_json::Map<_, _>>(),
-        "pads": pads.iter().map(|(p, n, a)| json!([p, n, a])).collect::<Vec<_>>()})
+        "nets": nets.iter().map(|(n, v)| (n.clone(), json!(if v.abs() < NONE_V { 0.0 } else { sig(*v) }))).collect::<serde_json::Map<_, _>>(),
+        "pads": pads.iter().map(|(p, n, a)| json!([p, n, if a.abs() < NONE_A { 0.0 } else { *a }])).collect::<Vec<_>>()})
 }
 
 // ---- on the copper
@@ -95,7 +106,7 @@ pub fn solve(b: &Pcb, case: &Value) -> Solved {
         let still = pads[0].1.abs() < NONE_A;
         let loads = pads[1..].iter().map(|p| (p.0.to_string(), if still { 1e-12 } else { p.1 })).collect();
         let ask = copper::Ask { net: net.into(), source: pads[0].0.into(), loads, copper_c: 20.0, plating_um: 20.0 };
-        nets.push((net.to_string(), copper::mapped_signed(b, &ask).map(|(a, f)| (a, f.map(|f| f.lift(volts))))));
+        nets.push((net.to_string(), copper::mapped_signed(b, &ask, if still { STILL } else { NEAR }).map(|(a, f)| (a, f.map(|f| f.lift(volts))))));
     }
     let mut at: BTreeMap<String, (f64, f64, f64)> = BTreeMap::new();
     for p in &b.pads { let e = at.entry(part(&p.name).into()).or_default(); e.0 += p.centre.x as f64; e.1 += p.centre.y as f64; e.2 += 1.0 }

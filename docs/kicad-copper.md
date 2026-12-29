@@ -68,6 +68,9 @@ A place is a track, a via, a pad or a triangle of a plane's mesh. The answer hol
 a step's shape is all the copper at or above its threshold and is painted over the step below it. There are 64 steps in the magma colours, too fine to tell apart. With them go the colours for a dark and a light
 ground, the legend's numbers with their places on it (`ticks`), and the marks: the source, each load with its volts and amps, and the densest place. A peak at a point contact depends on the mesh there and is a guide.
 
+A simulated case (`kicad-sim.md`, "Cases on the board") is drawn the same way with all its nets at once: `voltage` is then the net's own volts, from the lowest
+to the highest of all the project's cases, and `current` shares its scale between them too, so that two cases can be compared by eye.
+
 The clients only paint it, over the dimmed board: `web/src/viewers/net-map.ts`, `native/gpui/src/screens/netmap.rs`. The camera and the layers
 shown stay as they are, when it comes on, when it goes and when a save draws it again.
 A press on a net in the panel does move the camera: the desktop frames the net, the web does when some of it is out of view.

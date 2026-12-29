@@ -1,5 +1,8 @@
-import { describe, expect, test } from "bun:test";
-import { mapFits, mapLayers, mapTicks, mapValue, markText, type NetMap } from "../src/viewers/net-map";
+import { describe, expect, mock, test } from "bun:test";
+import type { NetMap } from "../src/viewers/net-map";
+
+mock.module("virtual:i18n", () => ({ CATALOGS: {} }));
+const { mapFits, mapLayers, mapTicks, mapValue, markText, placeName } = await import("../src/viewers/net-map");
 
 const map: NetMap = {
   net: "P", kind: "voltage", steps: [0, 0.01], ticks: [[0, 0], [0.01, 0.8]], colors: { dark: ["#000001", "#000002"], light: ["#000003", "#000004"] }, peak: 0.012,
@@ -21,6 +24,13 @@ describe("a net's map over the board", () => {
   test("the legend's ramp begins at zero, or at all that is less", () => {
     expect(mapTicks(map)).toEqual([{ at: 0, text: "0 V" }, { at: 0.8, text: "10 mV" }]);
     expect(mapTicks({ ...map, kind: "current", ticks: [[0.05, 0], [4.04, 1]] }).map((k) => k.text)).toEqual(["≤ 0.05 A/mm²", "4.04 A/mm²"]);
+  });
+  test("names do not cover each other or the rings", () => {
+    const taken: Array<[number, number, number, number]> = [];
+    expect(placeName(100, 100, 50, 16, 400, taken)).toEqual([113, 92]);
+    expect(placeName(380, 50, 50, 16, 400, taken)).toEqual([317, 42]);
+    for (let i = 0; i < 12; i++) placeName(100 + i, 100 + i * 5 % 7, 120, 16, 400, taken);
+    taken.forEach((a, i) => taken.slice(i + 1).forEach(b => expect(a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1]).toBe(true)));
   });
   test("a mark says what the map is of", () => {
     const load = { at: [0, 0] as [number, number], pad: "U1.4", source: false, amps: 0.25, volts: 0.012 };

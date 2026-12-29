@@ -158,6 +158,14 @@ fn meshed(b: &Pcb, a: &Ask) -> Solved { let s = solved(b, a); assert!(s.moved.is
     // hot, and twice as thick
     about(meshed(&b, &Ask { copper_c: 70.0, ..from("C.1", &[("D.1", 2.0)]) }).drops[0], 8.0 * SQUARE * (1.0 + 0.00393 * 50.0), 1e-6);
 }
+#[test] fn a_plane_carries_what_the_loads_give_back() {
+    // the same plate with the current the other way: the loads' sum is below zero, and the volts turn over with it
+    let b = board(50.0, OZ, &[pad("C", 20.0, 20.0, 1.0, 5.0), pad("D", 41.0, 20.0, 1.0, 5.0), plate("F.Cu", 19.5, 17.5, 41.5, 22.5)].concat());
+    let (a, field) = mapped_signed(&b, &from("C.1", &[("D.1", -2.0)]), 0.05).unwrap();
+    let Outcome::Solved(s) = a.outcome else { panic!("not solved") };
+    about(s.drops[0], -2.0 * 4.0 * SQUARE, 1e-6);
+    assert!(field.is_some());
+}
 #[test] fn a_corner_counts_for_0_559_squares() {
     // an L of 4 mm copper: two arms of 10 mm, and the square where they meet
     let l = fill("F.Cu", "", &[(20.0, 20.0), (35.0, 20.0), (35.0, 24.0), (24.0, 24.0), (24.0, 35.0), (20.0, 35.0)]);

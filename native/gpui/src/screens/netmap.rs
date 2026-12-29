@@ -155,33 +155,50 @@ pub fn paint(window: &mut Window, cx: &mut App, map: &Rc<Map>, kept: Option<Tess
     legend(window, cx, map, b, light, net_color);
     tess
 }
-/// Where a name goes beside its ring: to the right, or the left near the edge, moved down past the names already there.
+/// Where a name goes beside its ring: to the right, or the left near the edge, else the nearest free height up or down on either side.
+/// `taken`: the rings and the names already there.
 pub fn place(at: (f32, f32), size: (f32, f32), w: f32, taken: &mut Vec<[f32; 4]>) -> (f32, f32) {
-    let x = if at.0 + 10. + size.0 > w { at.0 - 10. - size.0 } else { at.0 + 10. };
-    let mut y = at.1 - size.1 / 2.;
-    for t in taken.iter() { if x < t[2] && x + size.0 > t[0] && y < t[3] && y + size.1 > t[1] { y = t[3] + 2. } }
+    let (right, left) = (at.0 + 13., at.0 - 13. - size.0);
+    let sides = if right + size.0 > w { [left, right] } else { [right, left] };
+    let spot = |k: usize, x: f32| (x, at.1 - size.1 / 2. + (size.1 + 2.) / 2. * (k.div_ceil(2) as f32) * if k % 2 == 1 { -1. } else { 1. });
+    let free = |(x, y): (f32, f32)| x >= 0. && x + size.0 <= w && !taken.iter().any(|t| x < t[2] && x + size.0 > t[0] && y < t[3] && y + size.1 > t[1]);
+    let (x, y) = (0..60).flat_map(|k| sides.map(|x| spot(k, x))).find(|p| free(*p)).unwrap_or((sides[0], at.1 - size.1 / 2.));
     taken.push([x, y, x + size.0, y + size.1]);
     (x, y)
 }
 fn marks(window: &mut Window, cx: &mut App, map: &Map, v: &View, b: Bounds<Pixels>, light: bool) {
     let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
     let (plain, plate): (Hsla, Hsla) = if light { (rgb(0x1b1d21).into(), rgba(0xffffffe0).into()) } else { (rgb(0xeef1f5).into(), rgba(0x0c0e12dc).into()) };
-    let mut taken = vec![];
-    for m in &map.marks {
-        let c = v.to_px(m.at.0, m.at.1, w, h);
-        if c.0 < -20. || c.1 < -20. || c.0 > w + 20. || c.1 > h + 20. { continue }
-        let fault = matches!(m.what, What::Fault(_));
-        let ink = if fault || matches!(m.what, What::Over(..)) { crate::theme::color(light, "bad").into() } else { plain };
-        let disc = |r: f32| Bounds { origin: point(b.origin.x + px(c.0 - r), b.origin.y + px(c.1 - r)), size: gpui::size(px(2. * r), px(2. * r)) };
+    let on: Vec<(&Mark, (f32, f32))> = map.marks.iter().map(|m| (m, v.to_px(m.at.0, m.at.1, w, h))).filter(|(_, c)| c.0 >= -20. && c.1 >= -20. && c.0 <= w + 20. && c.1 <= h + 20.).collect();
+    let mut taken: Vec<[f32; 4]> = on.iter().map(|(m, c)| { let r = if matches!(m.what, What::Fault(_)) { 11. } else { 6. }; [c.0 - r, c.1 - r, c.0 + r, c.1 + r] }).collect();
+    let ink = |m: &Mark| if matches!(m.what, What::Fault(_) | What::Over(..)) { crate::theme::color(light, "bad").into() } else { plain };
+    let to = |p: (f32, f32)| point(b.origin.x + px(p.0), b.origin.y + px(p.1));
+    let th = crate::scale::tpx(16.); let hi = f32::from(th);
+    let names: Vec<(String, f32, (f32, f32))> = on.iter().map(|(m, c)| {
+        let text = map.mark(m);
+        let tw = say(window, cx, text.clone(), false, plain, None, th) + 8.;
+        let at = place(*c, (tw, hi), w, &mut taken);
+        (text, tw, at)
+    }).collect();
+    // a name that had to move away is tied to its ring; the ties lie under the rings, the rings under the names
+    for ((m, c), (_, tw, at)) in on.iter().zip(&names) {
+        let mid = at.1 + hi / 2.;
+        if (mid - c.1).abs() <= 1. { continue }
+        let mut line = PathBuilder::stroke(px(1.));
+        line.move_to(to(*c)); line.line_to(to((if at.0 > c.0 { at.0 } else { at.0 + tw }, mid)));
+        if let Ok(p) = line.build() { window.paint_path(p, ink(m)) }
+    }
+    for (m, c) in &on {
+        let (ink, fault): (Hsla, bool) = (ink(m), matches!(m.what, What::Fault(_)));
+        let disc = |r: f32| Bounds { origin: to((c.0 - r, c.1 - r)), size: gpui::size(px(2. * r), px(2. * r)) };
         // (a ring that shows the part at fault inside it)
         if fault { window.paint_quad(quad(disc(10.), px(10.), transparent_black(), px(2.5), ink, BorderStyle::Solid)); } else { window.paint_quad(fill(disc(6.), ink).corner_radii(px(6.))); }
         if !fault && !matches!(m.what, What::Source(_)) { window.paint_quad(fill(disc(4.), plate.alpha(1.0)).corner_radii(px(4.))); }
-        let (text, th) = (map.mark(m), crate::scale::tpx(16.));
-        let tw = say(window, cx, text.clone(), false, ink, None, th) + 8.;
-        let at = place(c, (tw, f32::from(th)), w, &mut taken);
-        let o = point(b.origin.x + px(at.0), b.origin.y + px(at.1));
+    }
+    for ((m, _), (text, tw, at)) in on.iter().zip(names) {
+        let o = to(at);
         window.paint_quad(fill(Bounds { origin: o, size: gpui::size(px(tw), th) }, plate));
-        say(window, cx, text, false, ink, Some(point(o.x + px(4.), o.y)), th);
+        say(window, cx, text, false, ink(m), Some(point(o.x + px(4.), o.y)), th);
     }
 }
 
@@ -269,8 +286,9 @@ mod tests {
     }
     #[test] fn netmap_names_do_not_cover_each_other() {
         let mut taken = vec![];
-        assert_eq!(place((100., 100.), (50., 16.), 400., &mut taken), (110., 92.));
-        assert_eq!(place((105., 102.), (50., 16.), 400., &mut taken), (115., 110.));
-        assert_eq!(place((380., 50.), (50., 16.), 400., &mut taken), (320., 42.), "to the left at the edge");
+        assert_eq!(place((100., 100.), (50., 16.), 400., &mut taken), (113., 92.));
+        assert_eq!(place((380., 50.), (50., 16.), 400., &mut taken), (317., 42.), "to the left at the edge");
+        for i in 0..12 { place((100. + i as f32, 100. + (i * 5 % 7) as f32), (120., 16.), 400., &mut taken); }
+        for (i, a) in taken.iter().enumerate() { for b in &taken[i + 1..] { assert!(a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1], "{a:?} covers {b:?}") } }
     }
 }

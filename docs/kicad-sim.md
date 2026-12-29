@@ -92,6 +92,7 @@ name (`onoise_spectrum`); a root sheet's net works with or without its `/`. `V(a
 | `{loopgain: "U1.2", run?, set?, directives?, waves?}` | A feedback loop's gain, cut at a pin in the netlist only (below). |
 | `{sweep: "R1" \| "V1.dc" \| {param}, values \| from, to, steps?, log? \| series, run, measures, set?}` | One run per value; the measures as one table `{columns, rows}`. |
 | `{tune: "R1", measure, target, from, to, series?, tol?, max_runs?, run, set?, write?}` | The value that brings a measure to its target. |
+| `{case: name, directives?, set?, at?, fault?, limits?, note?}` | An operating point on the board: every modelled pin's current and each net's volts, kept for the Power panel (below). |
 | `{stats: true \| {thread}}` | The log's totals (below). |
 
 `set: {R1: "2k", "V1.dc": 3.3}` gives values for a run only (the fork's `overrides`): a part's value, or a parameter
@@ -213,6 +214,21 @@ resistor, a switch or a current source on a net) or a `set` value, so the schema
 `kicad-sim` skill, `deploy/skills/kicad-sim/references/faults.md`, with what to check first (models, the supply's
 resistance, breakdown voltages) and how to report. A part without a model makes a recipe's run fail with the line that
 names it, never a number.
+
+### Cases on the board
+
+`case` (`Sim::case`, `cases.rs`) puts a 0 V source in every pin that has a model and a pad on the board, runs `.op`, and reads each net's volts and
+each pin's amps. A device of the `directives` says with `at: {device: [pad, pad]}` where it touches the board. The currents must add up to zero on
+every net (within 1 % of what flows): otherwise something is connected that the board was not told of, and the case is refused with the net's name.
+A net at a voltage that no current holds there is named in `warnings`: behind a part that blocks, only leakage decides its volts.
+
+Only these numbers are kept (`cases` in `<home>/mgmt/power/<digest>.json`, at most 12, the same name replaced). The copper of each net is solved with
+them whenever the board changes (`kicad-copper.md`), currents that go back to the supply below zero. Each net is lifted to the volts the simulation
+gave its pads. The copper's own resistance is not in the simulation: in a short of a few milliohms it lowers the real current.
+
+The first case without a `fault` is the healthy circuit. `limits` need a `source` and a part that has a model; what is past one is marked on the board
+and in the panel (`MANAGEMENT.md`, "Power"). A case made before the schematic was last changed is shown as old. It is a steady state: no melting
+fuse, no part failing open, no heat acting back on the circuit, unless a model has it.
 
 ## Models
 

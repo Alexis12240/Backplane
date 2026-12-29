@@ -23,6 +23,8 @@ const HOT_C: f64 = 60.0;
 const INNER_LEAST: [(f64, f64); 5] = [(12.0, 9.3), (18.0, 11.4), (35.0, 24.9), (70.0, 55.7), (105.0, 86.6)];
 /// Two points this near on a track are one point, nm.
 const EPS: f64 = 1_000.0;
+/// A load's volts are held to a share of themselves, or of this much of the farthest load's (`plane::Whole::floor`).
+const FLOOR: f64 = 1e-3;
 
 /// The question: volts lost from `source` to each of `loads` (pad, amps) on `net`.
 #[derive(Clone, Debug)]
@@ -409,13 +411,13 @@ fn solve(n: usize, res: &[(usize, usize, f64)], src: usize, draw: &HashMap<usize
 }
 
 fn positive(ask: &Ask) -> Result<(), String> { match ask.loads.iter().find(|l| !(l.1.is_finite() && l.1 > 0.0)) { Some((p, a)) => Err(format!("load {p}: {a} A is not a current above zero")), None => Ok(()) } }
-pub fn drop(b: &Pcb, ask: &Ask) -> Result<Answer, String> { positive(ask)?; work(b, ask, false).map(|r| r.0) }
+pub fn drop(b: &Pcb, ask: &Ask) -> Result<Answer, String> { positive(ask)?; work(b, ask, false, FLOOR).map(|r| r.0) }
 /// The same answer, and the copper it was found in for `copper_map` to draw (none when there is no number).
-pub fn mapped(b: &Pcb, ask: &Ask) -> Result<(Answer, Option<Field>), String> { positive(ask)?; work(b, ask, true) }
+pub fn mapped(b: &Pcb, ask: &Ask) -> Result<(Answer, Option<Field>), String> { positive(ask)?; work(b, ask, true, FLOOR) }
 /// The same with what a simulation found at the pads (kicad/cases.rs): a load below zero gives current to the net, one of zero is only a place.
-pub fn mapped_signed(b: &Pcb, ask: &Ask) -> Result<(Answer, Option<Field>), String> { work(b, ask, true) }
+pub fn mapped_signed(b: &Pcb, ask: &Ask, floor: f64) -> Result<(Answer, Option<Field>), String> { work(b, ask, true, floor) }
 
-fn work(b: &Pcb, ask: &Ask, draw_it: bool) -> Result<(Answer, Option<Field>), String> {
+fn work(b: &Pcb, ask: &Ask, draw_it: bool, floor: f64) -> Result<(Answer, Option<Field>), String> {
     if !(-60.0..=200.0).contains(&ask.copper_c) { return Err(format!("copper_c is the copper's temperature, -60 to 200 °C, not {}", ask.copper_c)) }
     if !(5.0..=100.0).contains(&ask.plating_um) { return Err(format!("plating_um is the copper on a via's wall, 5 to 100 um, not {}", ask.plating_um)) }
     if ask.loads.is_empty() { return Err("no loads: give at least one pad and its amps".into()) }
@@ -502,7 +504,7 @@ fn work(b: &Pcb, ask: &Ask, draw_it: bool) -> Result<(Answer, Option<Field>), St
         n.res.retain(|r| whole.root(at[r.a]) == home);
         let res: Vec<_> = n.res.iter().filter(|r| at[r.a] != at[r.b]).map(|r| (at[r.a], at[r.b], 1.0 / r.r)).collect();
         let to: Vec<usize> = loads.iter().map(|l| at[*l]).collect();
-        let found = match (Whole { n: at.len(), at: &at, res: &res, src: at[src], draw: &draw }).settle(&mut sheets, &to) { Ok(f) => f, Err(why) => return done(Outcome::NotComputed(why), warnings, None) };
+        let found = match (Whole { n: at.len(), at: &at, res: &res, src: at[src], draw: &draw, floor }).settle(&mut sheets, &to) { Ok(f) => f, Err(why) => return done(Outcome::NotComputed(why), warnings, None) };
         out.watts = found.loss.iter().sum();
         out.planes = sheets.iter().zip(&found.loss).map(|(s, w)| (plane_name(&ask.net, &b.layers[s.layer]), *w)).filter(|p| p.1 > out.watts * 1e-9).collect();
         out.moved = Some(found.moved);

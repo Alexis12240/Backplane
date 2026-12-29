@@ -54,6 +54,17 @@ fn case(name: &str, amps: f64, fault: &[&str]) -> Value {
     assert_eq!((&f["past"], &f["tone"], &f["copper_over"], &f["left_out"]), (&json!(1), &json!("bad"), &json!(0), &json!([])));
     assert_eq!(f["copper"]["amps"], 1.0);
 }
+#[test] fn cases_the_simulators_rounding_is_nothing() {
+    let k = kept(&json!({"case": "x"}), vec![], &BTreeMap::from([("OUT".to_string(), 7.6e-22)]), &[("D1.1".into(), "OUT".into(), -3.3e-24)]);
+    assert_eq!((&k["nets"]["OUT"], &k["pads"][0][2]), (&json!(0.0), &json!(0.0)));
+}
+#[test] fn cases_a_net_that_floats_behind_a_blocking_part_is_told() {
+    let nets = BTreeMap::from([("A".to_string(), -12.0), ("K".to_string(), -12.0), ("VCC".to_string(), 0.0)]);
+    let pads = |i: f64| [("D1.2".to_string(), "A".to_string(), -i), ("D1.1".into(), "K".into(), i), ("C2.1".into(), "K".into(), -i), ("U3.3".into(), "VCC".into(), 0.0)];
+    let held = BTreeSet::from(["A".to_string()]);
+    assert_eq!(floating(&nets, &pads(3e-24), &held), ["K (-12 V)"]);
+    assert!(floating(&nets, &pads(1e-6), &held).is_empty());
+}
 #[test] fn cases_reversed_volts_go_past_the_least() {
     let mut c = case("Reversed", 0.0, &["J1"]);
     c["nets"]["OUT"] = json!(-12.0);

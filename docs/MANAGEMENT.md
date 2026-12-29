@@ -134,6 +134,11 @@ loss_w, most_loaded: {what, amps, limit_amps, loss_w}, load, over, warnings, cop
   parts over their limit, the hottest first, what lacks a number last. A client always shows the temperature as an estimate.
 - `thermal`: the whole board's estimated temperature (`docs/kicad-thermal.md`), worked out from the watts of the parts in `heat` and the loss of the
   nets in `rows`; null while neither was asked about. A client always shows it as an estimate, with its range.
+- `cases`: circuits simulated on this board, healthy and with a fault (`kicad_sim`'s `case`, `docs/kicad-sim.md` "Cases on the board"): `{ask, rows: [{case,
+  fault, base, note, tone, stale, past, nets: [{net, volts, was}], parts: [{ref, amps, watts, was_amps, was_watts}], more, limits: [{what, unit, value,
+  least, most, source, over}], copper, copper_over, left_out: [{net, why}]}]}`. `was*` is the healthy circuit's; `watts` is what the part's pins take in,
+  below zero for a supply. `show`, `forget` and `map` take `case` in place of `net`; its map is every net at once, on colours all the project's cases
+  share, with marks for the fault and what is past a limit.
 - `mgmt.power.show {project, net | ref}` selects the net or part in the open KiCad and lights it in the viewers (`editor.kicad.select`'s answer);
   `mgmt.power.forget {project, net | ref}` drops the row. `ask` is what "Ask the agent" sends as the person's message.
 - `mgmt.power.map {project, net, kind}` (`voltage` or `current`) is the net's copper coloured, `docs/kicad-copper.md` "The map". Pressing Voltage or

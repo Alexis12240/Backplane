@@ -17,7 +17,9 @@ Every recipe is written for one example circuit. Put your own nets, references a
    If `parts` is not empty, stop and settle each one as the kicad-sim skill says. Connectors, test points and mounting holes can be excluded (`{"exclude": "no_model"}`). Never exclude an IC, a protection part or anything on the faulted net to get a run through: the fault would be judged without the part that decides it. If a model cannot be had, name the part and say that this fault was **not** simulated.
 2. **What the models leave out.** Read `{"models": "all"}` for the parts in the fault's path. A diode or a transistor on KiCad's default parameters has no breakdown (`bv`), so it survives any reverse voltage; a regulator's model may have no current limit or thermal shutdown. Say which protection the model does not have.
 3. **The supply.** An ideal source gives any current. Without its real resistance or current limit in the circuit (`R1` here), a short's current means nothing.
-4. **Node names.** `directives` are raw netlist lines, so they need the netlist's names: a root sheet's label is `/VBUS`, a power symbol is `+5V`, ground is `0`. The healthy run answers them in `values`. Name every line you add with `flt`, so it cannot meet a part of the design.
+4. **Ground inside a subcircuit.** ngspice takes a node called `GND` for the circuit's ground even inside a `.subckt`. In a model you write from a datasheet name that pin `COM`, or its current goes round the part's own pin.
+5. **Nets that float.** Behind a diode or a switch that blocks, an ideal capacitor and an IC model that draws nothing leave the net to the diode's leakage, and it drifts to the full reversed voltage: a fault the real circuit does not have. Give each electrolytic there its datasheet's leakage as a resistor (0.01 CV microamperes at rated voltage is 1/(0.01 C) megohms, C in microfarads). `case` warns of such a net.
+6. **Node names.** `directives` are raw netlist lines, so they need the netlist's names: a root sheet's label is `/VBUS`, a power symbol is `+5V`, ground is `0`. The healthy run answers them in `values`. Name every line you add with `flt`, so it cannot meet a part of the design.
 
 ## Healthy run
 
@@ -52,7 +54,7 @@ More and more current drawn from a net, to find where it leaves its limit (11 V 
 [{"run": ".dc Iflt 0 5 0.01", "directives": ["Iflt /VBUS 0 0"], "measures": {"limit_a": {"cross": "V(VBUS)", "level": 11, "n": 1}, "v_at_2a": "at V(VBUS) x=2", "supply_at_2a": "at I(R1) x=2"}}]
 ```
 
-`limit_a` is the current on top of the load already there. End the sweep where the net is still above 0 V: a current source goes on pulling below it, which no load does. A failed `limit_a` means the net held its limit over the whole range: say up to which current.
+`limit_a` is the current on top of the load already there. End the sweep where the net is still above 0 V: a current source goes on pulling below it, which no load does; into a regulator that limits its current that ends in volts that mean nothing, so there use a resistor. A failed `limit_a` means the net held its limit over the whole range: say up to which current.
 
 A load step, for the dip and the recovery of a regulator:
 
@@ -75,6 +77,18 @@ The same with the protection shorted, to show what it is there for:
 ```json recipe=reverse-unprotected
 [{"run": ".op", "set": {"V1.dc": -12}, "directives": ["Rflt /A /VBUS 1m"], "signals": ["V(VBUS)", "I(R1)"]}]
 ```
+
+## On the person's board
+
+When the project has a board, show the fault there. `case` runs the operating point with an ammeter in every pin that has a model and keeps it in the Power panel: the person opens it and sees the voltages and the currents in the copper, where the fault is, and what is past its limit, beside the healthy circuit.
+
+    [{"case": "Healthy", "at": {"v1": ["J1.1", "J1.2"]}, "limits": [...]},
+     {"case": "C1 shorted", "fault": ["C1"], "directives": ["Vflt /VBUS flt_n 0", "Rflt flt_n 0 10m"], "at": {"v1": ["J1.1", "J1.2"], "vflt": ["C1.1", "C1.2"]}, "limits": [...], "note": "..."}]
+
+- The case without a `fault` is what the others stand beside. Give every case the same `limits`.
+- `at` says where a source or a fault that is not a part of the board touches it: the pad its first node is on, then the second's. A net whose currents do not add up is refused, with the net named.
+- A limit is `{"part": "D1", "amps" or "watts": most, "source"}` or `{"pad": "C2.1", "to": "C2.2", "volts": [least, most], "source"}`. `source` is the datasheet and the line you read it in; a limit without one is refused. Never fill it from memory: without a source leave the limit out and say so.
+- `note` is shown with the case: which models are the maker's, which you wrote from a datasheet, what is assumed, and which parts are not counted.
 
 ## Reporting
 

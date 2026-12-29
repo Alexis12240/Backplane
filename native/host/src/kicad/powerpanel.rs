@@ -204,17 +204,23 @@ fn temperatures(pcb: &str, parts: &[Value], nets: &Made, had: Warm) -> Option<(V
 
 /// The cases worked out on a board, by what they rest on; those `had` of the same board are not worked out again.
 type Cases = HashMap<String, Arc<cases::Solved>>;
+const CASES_AT_ONCE: usize = 3;
 fn case_key(c: &Value) -> String { json!([c["nets"], c["pads"]]).to_string() }
 /// The rows of the cases, each against the first one without a fault. `sch`: the schematics as they are now. None: the file is not a finished board.
 fn case_rows(pcb: &str, kept: &[Value], sch: &str, had: &Cases) -> Option<(Vec<Value>, Cases)> {
-    let mut b = None;
-    let mut made = Cases::new();
-    for c in kept {
-        let key = case_key(c);
-        if made.contains_key(&key) { continue }
-        if let Some(s) = had.get(&key) { made.insert(key, s.clone()); continue }
-        if b.is_none() { b = Some(extract::pcb(&std::fs::read(pcb).ok()?)?) }
-        made.insert(key, Arc::new(cases::solve(b.as_ref()?, c)));
+    let mut made: Cases = kept.iter().filter_map(|c| { let k = case_key(c); had.get(&k).map(|s| (k, s.clone())) }).collect();
+    let mut new: Vec<(String, &Value)> = kept.iter().map(|c| (case_key(c), c)).filter(|c| !made.contains_key(&c.0)).collect();
+    new.sort_by(|a, b| a.0.cmp(&b.0)); new.dedup_by(|a, b| a.0 == b.0);
+    if !new.is_empty() {
+        // side by side, a few at a time: each meshes the ground plane anew
+        let b = extract::pcb(&std::fs::read(pcb).ok()?)?;
+        for some in new.chunks(CASES_AT_ONCE) {
+            let solved: Vec<cases::Solved> = std::thread::scope(|s| {
+                let on: Vec<_> = some.iter().map(|c| s.spawn(|| cases::solve(&b, c.1))).collect();
+                on.into_iter().map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+            });
+            made.extend(some.iter().map(|c| c.0.clone()).zip(solved.into_iter().map(Arc::new)));
+        }
     }
     let base = kept.iter().find(|c| c["fault"].as_array().is_none_or(|f| f.is_empty()));
     Some((kept.iter().map(|c| cases::row(c, &made[&case_key(c)], base, c["sch"] != sch)).collect(), made))

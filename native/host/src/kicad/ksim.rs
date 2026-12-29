@@ -510,6 +510,7 @@ impl Sim<'_> {
         let through = |device: &str| read(&format!("I({device})")).or_else(|| read(&format!("{}#branch", device.to_ascii_lowercase())));
         let mut nets = std::collections::BTreeMap::new();
         for (net, node) in &nodes { nets.insert(net.clone(), if node == "0" || node.eq_ignore_ascii_case("gnd") { 0.0 } else { read(node).ok_or(format!("the run has no volts of {net}: {}", names_of(&r)))? }); }
+        let held: std::collections::BTreeSet<String> = placed.iter().flat_map(|p| p.1.iter().map(|x| x.1.clone())).collect();
         let mut at: Vec<(String, String, f64)> = vec![];
         for (pad, net, meter) in meters { let i = through(&meter).ok_or(format!("the run has no current into {pad}"))?; at.push((pad, net, i)) }
         for (device, [a, z]) in placed {
@@ -520,9 +521,12 @@ impl Sim<'_> {
             }
         }
         cases::balanced(&at)?;
+        let floats = cases::floating(&nets, &at, &held);
         let case = cases::kept(op, limits, &nets, &at);
         cases::readable(&case)?;
-        Ok(json!({"case": case}))
+        let mut out = json!({"case": case});
+        if !floats.is_empty() { out["warnings"] = json!([format!("nothing draws current on {}: those volts are the models' leakage and not the circuit's. Behind a part that blocks, the net floats to whatever leaks most; give the parts on it the leakage of their datasheets (a capacitor's as a resistor) and run the case again before you report it", floats.join(", "))]) }
+        Ok(out)
     }
     /// A failed run in one line.
     fn failed(resp: &Value) -> String { format!("{}: {}", kp::status_words(s(resp, "status")), failure_lines(resp).join("; ")) }

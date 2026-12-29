@@ -86,6 +86,20 @@ export function markText(map: NetMap, m: NetMapMark): string {
   return `${m.pad ?? ""} ${map.kind === "voltage" ? inUnit(m.volts ?? 0, "V") : inUnit(m.amps ?? 0, "A")}`;
 }
 
+type Box = [number, number, number, number];
+/** Where a name goes beside its ring: to the right, or the left near the edge, else the nearest free height up or down on either side.
+ * `taken`: the rings and the names already there; the name joins them. */
+export function placeName(x: number, y: number, w: number, h: number, width: number, taken: Box[]): [number, number] {
+  const right = x + 13, left = x - 13 - w, sides = right + w > width ? [left, right] : [right, left];
+  const free = (a: number, b: number) => a >= 0 && a + w <= width && !taken.some(t => a < t[2] && a + w > t[0] && b < t[3] && b + h > t[1]);
+  let at: [number, number] = [sides[0]!, y - h / 2];
+  search: for (let k = 0; k < 60; k++) for (const side of sides) {
+    const top = y - h / 2 + (h + 2) / 2 * Math.ceil(k / 2) * (k % 2 ? -1 : 1);
+    if (free(side, top)) { at = [side, top]; break search; }
+  }
+  taken.push([at[0], at[1], at[0] + w, at[1] + h]);
+  return at;
+}
 const paths = new WeakMap<object, Path2D>();
 function pathOf(step: [number, number[][]]): Path2D {
   let p = paths.get(step);
@@ -121,33 +135,41 @@ export function paintNetMap(ctx: CanvasRenderingContext2D, map: NetMap, layers: 
   }
   ctx.restore();
 
-  // the source, the loads and the peak: a ring each, its name beside it, moved down past the names already there
+  // the source, the loads and the peak: a ring each, its name beside it
   ctx.save();
   const plain = light ? "#1b1d21" : "#eef1f5", bad = light ? "#c93434" : "#f06a6a", plate = light ? "rgba(255,255,255,0.88)" : "rgba(12,14,18,0.86)";
   ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
   ctx.textBaseline = "middle";
-  const taken: Array<[number, number, number, number]> = [];
-  for (const m of map.marks) {
-    const x = (m.at[0] - cx) * scale + halfW, y = (m.at[1] - cy) * scale + halfH;
-    if (x < -20 || y < -20 || x > halfW * 2 + 20 || y > halfH * 2 + 20) continue;
-    const ink = m.fault || typeof m.over === "number" ? bad : plain;
+  const on = map.marks.map(m => ({ m, x: (m.at[0] - cx) * scale + halfW, y: (m.at[1] - cy) * scale + halfH, ink: m.fault || typeof m.over === "number" ? bad : plain }))
+    .filter(p => p.x >= -20 && p.y >= -20 && p.x <= halfW * 2 + 20 && p.y <= halfH * 2 + 20);
+  const taken: Box[] = on.map(({ m, x, y }) => { const r = m.fault ? 11 : 6; return [x - r, y - r, x + r, y + r]; });
+  const names = on.map(({ m, x, y }) => {
+    const text = markText(map, m), w = ctx.measureText(text).width + 8;
+    return { text, w, at: placeName(x, y, w, 16, halfW * 2, taken) };
+  });
+  // a name that had to move away is tied to its ring; the ties lie under the rings, the rings under the names
+  ctx.lineWidth = 1;
+  on.forEach(({ x, y, ink }, i) => {
+    const { w, at } = names[i]!, mid = at[1] + 8;
+    if (Math.abs(mid - y) <= 1) return;
+    ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(at[0] > x ? at[0] : at[0] + w, mid);
+    ctx.strokeStyle = ink; ctx.stroke();
+  });
+  ctx.lineWidth = 2;
+  for (const { m, x, y, ink } of on) {
     ctx.beginPath();
     ctx.arc(x, y, m.fault ? 9 : 5, 0, Math.PI * 2);
     ctx.fillStyle = m.source ? ink : plate;
     if (!m.fault) ctx.fill();
-    ctx.lineWidth = 2;
     ctx.strokeStyle = ink;
     ctx.stroke();
-    const text = markText(map, m);
-    const w = ctx.measureText(text).width + 8;
-    const left = x + 10 + w > halfW * 2 ? x - 10 - w : x + 10;
-    let top = y - 8;
-    for (const b of taken) if (left < b[2] && left + w > b[0] && top < b[3] && top + 16 > b[1]) top = b[3] + 2;
-    taken.push([left, top, left + w, top + 16]);
-    ctx.fillStyle = plate;
-    ctx.fillRect(left, top, w, 16);
-    ctx.fillStyle = ink;
-    ctx.fillText(text, left + 4, top + 8.5);
   }
+  on.forEach(({ ink }, i) => {
+    const { text, w, at } = names[i]!;
+    ctx.fillStyle = plate;
+    ctx.fillRect(at[0], at[1], w, 16);
+    ctx.fillStyle = ink;
+    ctx.fillText(text, at[0] + 4, at[1] + 8.5);
+  });
   ctx.restore();
 }
