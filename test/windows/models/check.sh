@@ -1,0 +1,18 @@
+#!/bin/bash
+# check.sh DIR: DIR holds bp17.3 and bp18.1 (Backplane's own KiCad, unpacked) and kc (KiCad's demos). For each KiCad's command line: the parts of
+# pic_programmer that SexyRendr's scene has no 3D model for.
+set -u
+cd "$1" || exit 1
+export PYTHONDONTWRITEBYTECODE=1
+one() { # NAME CLI [VAR=VALUE...]
+  local name=$1 cli=$2; shift 2
+  rm -rf board; cp -r kc/demos/pic_programmer board
+  echo "--- $name: $cli"
+  env "$@" python -I "$(cygpath -w "$GITHUB_WORKSPACE/deploy/sexcrandr/cli.py")" prepare --force --pcb "$(cygpath -w "$PWD/board/pic_programmer.kicad_pcb")" --kicad-cli "$(cygpath -w "$cli")" > out.json 2> err.txt; echo "exit $?"
+  grep -v STAGE err.txt | tail -5
+  python -c "import json; d=json.loads([l for l in open('out.json',encoding='utf-8') if l.startswith('{')][-1]); s=d.get('standins',[]); print('no model:',len(s),s[:12])"
+}
+stock=$(ls -d "/c/Program Files/KiCad"/*/bin/kicad-cli.exe | tail -1)
+for d in bp17.3 bp18.1; do echo "== $d"; find $d -maxdepth 5 \( -name '*kicad-cli*' -o -name 3dmodels \) ; for m in $(find $d -maxdepth 5 -name 3dmodels -type d); do echo "$m: $(ls $m | wc -l) folders, $(find $m -iname '*.step' | wc -l) step"; done; done
+one stock "$stock"
+for c in $(find bp17.3 bp18.1 -name '*kicad-cli.exe'); do one "$c" "$c"; one "$c with the variable" "$c" "KICAD10_3DMODEL_DIR=$(cygpath -m "$(dirname "$stock")/../share/kicad/3dmodels")"; done
