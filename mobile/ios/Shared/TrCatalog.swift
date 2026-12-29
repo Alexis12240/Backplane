@@ -5411,7 +5411,7 @@ gpui.mgmt.fab.board	{kind} · {layers} layers · {oz} oz · {mm} mm · {finish}	
 gpui.mgmt.fab.showlimits	See the fab's {n} limits	製造元の限界値{n}件を見る	Ver los {n} límites del fabricante
 gpui.mgmt.fab.hidelimits	Hide the limits	限界値を隠す	Ocultar los límites
 gpui.mgmt.fab.what.most.copper.layers	most copper layers	銅層の最大数	máximo de capas de cobre
-gpui.mgmt.fab.what.layer.counts	layer counts	層数	números de capas
+gpui.mgmt.fab.what.layer.counts	layer counts	層数	cantidades de capas
 gpui.mgmt.fab.what.track.width	track width	配線幅	ancho de pista
 gpui.mgmt.fab.what.copper.to.copper.spacing	copper to copper spacing	銅箔間隔	separación entre cobres
 gpui.mgmt.fab.what.smallest.drilled.hole	smallest drilled hole	最小ドリル穴	taladro más pequeño
@@ -5593,8 +5593,8 @@ gpui.mgmt.heat.limit.no	{margin} °C under its limit of {limit} °C	上限 {limi
 gpui.mgmt.heat.limit.maybe	Over its limit of {limit} °C at the hot end of the range	範囲の高温側で上限 {limit} °C を超過	Supera su límite de {limit} °C en el extremo caliente del rango
 gpui.mgmt.heat.limit.yes	Over its limit of {limit} °C	上限 {limit} °C を超過	Supera su límite de {limit} °C
 gpui.mgmt.heat.limit.unknown	No limit given, so it is not judged	上限の指定がないため判定していません	Sin límite indicado, así que no se juzga
-gpui.mgmt.heat.assumed	Estimate, not a measurement: the inside of the part once its temperature has settled. Heat from the parts nearby is not counted.	推定値であり、測定値ではありません: 温度が安定した後の部品内部の値です。近くの部品の熱は含みません。	Estimación, no medida: el interior de la pieza ya estabilizado. No cuenta el calor de las piezas vecinas.
-gpui.mgmt.heat.alone	Each part as if it were alone on the board: heat from the parts nearby and from the copper is not counted. Where the map shows more, go by the map.	各部品が基板に単独である場合の値です。近くの部品や銅箔からの熱は含みません。マップの方が高い場合は、マップを目安にしてください。	Cada pieza como si estuviera sola en la tarjeta: no cuenta el calor de las piezas vecinas ni del cobre. Si el mapa marca más, guíate por el mapa.
+gpui.mgmt.heat.assumed	Estimate, not a measurement: the inside of the part once its temperature has settled. Heat from the parts nearby is not counted.	推定値であり、測定値ではありません: 温度が安定した後の部品内部の値です。近くの部品の熱は含みません。	Estimación, no medición: el interior de la pieza ya estabilizado. No cuenta el calor de las piezas vecinas.
+gpui.mgmt.heat.alone	Each part as if it were alone on the board: heat from the parts nearby and from the copper is not counted. Where the map shows more, go by the map.	各部品が基板に単独である場合の値です。近くの部品や銅箔からの熱は含みません。マップの方が高い場合は、マップを目安にしてください。	Cada pieza como si estuviera sola en la placa: no cuenta el calor de las piezas vecinas ni del cobre. Si el mapa marca más, guíate por el mapa.
 gpui.mgmt.power.map	Map	マップ	Mapa
 gpui.mgmt.power.map.voltage	Voltage	電圧	Voltaje
 gpui.mgmt.power.map.current	Current	電流	Corriente
@@ -5616,17 +5616,17 @@ gpui.mgmt.cases.limit.most	{what}: {value}, at most {limit}	{what}: {value}、�
 gpui.mgmt.cases.limit.least	{what}: {value}, at least {limit}	{what}: {value}、下限 {limit}	{what}: {value}, mínimo {limit}
 gpui.mgmt.cases.left	{net} is not drawn: {why}	{net} は描画されません: {why}	{net} no se dibuja: {why}
 gpui.mgmt.cases.stale	The schematic changed after this was simulated. Ask the agent to simulate it again.	この後に回路図が変更されました。エージェントに再シミュレーションを依頼してください。	El esquemático cambió después de esta simulación. Pide al agente que la repita.
-gpui.mgmt.cases.assumed	Simulated, not measured: steady state, with the parts that have a model. A part past its limit is shown as if it still worked.	実測ではなくシミュレーションです: モデルのある部品のみの定常状態。上限を超えた部品も動作し続けるものとして表示します。	Simulado, no medido: estado estable, solo con las piezas que tienen modelo. Una pieza fuera de su límite se muestra como si siguiera funcionando.
+gpui.mgmt.cases.assumed	Simulated, not measured: steady state, with the parts that have a model. A part past its limit is shown as if it still worked.	実測ではなくシミュレーションです: モデルのある部品のみの定常状態。上限を超えた部品も動作し続けるものとして表示します。	Simulación, no medición: estado estable, solo con las piezas que tienen modelo. Una pieza fuera de su límite se muestra como si siguiera funcionando.
 gpui.mgmt.cases.at	Volts at each point	各点の電圧	Voltaje en cada punto
 gpui.mgmt.cases.wires	Current in each wire	各配線の電流	Corriente en cada cable
 gpui.mgmt.cases.fault	Fault: {what}	故障: {what}	Fallo: {what}
-gpui.mgmt.thermal.title	Estimated temperature of the board	基板の推定温度	Temperatura estimada de la tarjeta
+gpui.mgmt.thermal.title	Estimated temperature of the board	基板の推定温度	Temperatura estimada de la placa
 gpui.mgmt.thermal.hottest	Hottest point	最も熱い点	Punto más caliente
 gpui.mgmt.thermal.range	Between {lo} and {hi} °C, by how well still air cools it	{lo}～{hi} °C（静止空気の冷え方による）	Entre {lo} y {hi} °C, según cuánto enfríe el aire quieto
 gpui.mgmt.thermal.air	Air at {c} °C	空気 {c} °C	Aire a {c} °C
 gpui.mgmt.thermal.heat	Heat in: {parts} from parts, {copper} from copper. Out by both faces: {out}	入る熱: 部品から {parts}、銅箔から {copper}。両面から出る熱: {out}	Calor que entra: {parts} de las piezas, {copper} del cobre. Sale por las dos caras: {out}
 gpui.mgmt.thermal.left	Not counted, no power known: {what}	電力が不明のため含まず: {what}	Sin contar, potencia desconocida: {what}
-gpui.mgmt.thermal.assumed	Estimate, not a measurement: still air, and no heatsink, fan or enclosure. Each kind of part has typical materials.	推定値であり、測定値ではありません: 静止空気中で、ヒートシンク、ファン、筐体はないものとします。部品の材料は種類ごとの代表値です。	Estimación, no medida: aire quieto, sin disipador, ventilador ni gabinete. Cada tipo de pieza lleva materiales típicos.
+gpui.mgmt.thermal.assumed	Estimate, not a measurement: still air, and no heatsink, fan or enclosure. Each kind of part has typical materials.	推定値であり、測定値ではありません: 静止空気中で、ヒートシンク、ファン、筐体はないものとします。部品の材料は種類ごとの代表値です。	Estimación, no medición: aire quieto, sin disipador, ventilador ni gabinete. Cada tipo de pieza lleva materiales típicos.
 gpui.mgmt.thermal.film	Watch it warm up	温まる様子を見る	Ver cómo se calienta
 gpui.mgmt.thermal.film.working	Working it out…	計算中…	Calculando…
 gpui.mgmt.thermal.film.play	Play	再生	Reproducir
@@ -5638,7 +5638,7 @@ gpui.mgmt.thermal.film.time	Simulated time	シミュレーション時間	Tiempo
 gpui.mgmt.thermal.film.hottest	Hottest point {c} °C	最も熱い点 {c} °C	Punto más caliente: {c} °C
 gpui.mgmt.thermal.film.warms	{ref} warms first	{ref} が最初に温まります	{ref} es la primera en calentarse
 gpui.mgmt.thermal.film.limit	{ref} is over its limit, {c} °C.	{ref} が上限 {c} °C を超えました。	{ref} pasó de su límite, {c} °C.
-gpui.mgmt.thermal.film.note	Estimate, not a measurement. Limits are typical of each kind of part: check the datasheet.	推定値であり、測定値ではありません。上限は部品の種類ごとの代表値です。データシートを確認してください。	Estimación, no medida. Los límites son los típicos de cada tipo de pieza: revisa la hoja de datos.
+gpui.mgmt.thermal.film.note	Estimate, not a measurement. Limits are typical of each kind of part: check the datasheet.	推定値であり、測定値ではありません。上限は部品の種類ごとの代表値です。データシートを確認してください。	Estimación, no medición. Los límites son los típicos de cada tipo de pieza: revisa la hoja de datos.
 gpui.mgmt.thermal.film.nomass	No 3D model, so their size is a guess: {what}	3Dモデルがないため大きさは概算: {what}	Sin modelo 3D, su tamaño es aproximado: {what}
 gpui.mgmt.thermal.film.typical	{ref} is over what its kind usually stands, {c} °C.	{ref} が同種の部品の一般的な上限 {c} °C を超えました。	{ref} pasó de lo que suele aguantar su tipo, {c} °C.
 gpui.mgmt.thermal.part	Hottest part: {ref}, ≈ {c} °C	最も熱い部品: {ref}、約 {c} °C	Pieza más caliente: {ref}, ≈ {c} °C
@@ -7384,6 +7384,27 @@ export10.why.nowhere	The export did not say where it wrote the copy.	エクス�
 export10.why.runtime	KiCad 10 export needs a healthy Backplane KiCad runtime with export-v10 capability.	KiCad 10へのエクスポートには、export-v10に対応した正常なBackplane用KiCadが必要です。	La exportación para KiCad 10 necesita un KiCad de Backplane en buen estado y compatible con export-v10.
 viewer.rays	Ray traced	レイトレーシング	Trazado de rayos
 viewer.rays.tip	When the view is left still, follow its light ray by ray	表示を止めると、光を一本ずつ追って描画します	Al dejar la vista quieta, seguir su luz rayo por rayo
+kicad.said.track	track [{net}] on {layer} from ({x}, {y}) to ({u}, {v})	{layer} の配線 [{net}] ({x}, {y}) から ({u}, {v})	pista [{net}] en {layer} de ({x}, {y}) a ({u}, {v})
+kicad.said.via	via [{net}] at ({x}, {y})	ビア [{net}] ({x}, {y})	vía [{net}] en ({x}, {y})
+kicad.said.fill	zone fill [{net}] on {layer}	{layer} のゾーン塗りつぶし [{net}]	relleno de zona [{net}] en {layer}
+kicad.said.unjoined	{a} and {b} are not joined by copper on {net}	{net} で {a} と {b} は銅箔でつながっていません	{a} y {b} no están unidos por cobre en {net}
+kicad.said.unjoined.unfilled	{a} and {b} are not joined by copper on {net} (the net has a zone with no fill: fill zones and save)	{net} で {a} と {b} は銅箔でつながっていません (塗りつぶされていないゾーンがあります。ゾーンを塗りつぶして保存してください)	{a} y {b} no están unidos por cobre en {net} (la red tiene una zona sin rellenar: rellena las zonas y guarda)
+kicad.said.nonet	no net {net} on the board	基板にネット {net} がありません	la placa no tiene la red {net}
+kicad.said.nopart	no part {ref} on the board	基板に部品 {ref} がありません	la placa no tiene la pieza {ref}
+kicad.said.both	{pad} is both the source and a load	{pad} が電源と負荷の両方になっています	{pad} es a la vez la fuente y un consumo
+kicad.said.graphic	{net} has copper drawn as a graphic shape ({kind}), which is not modelled	{net} に図形として描かれた銅箔 ({kind}) があり、計算できません	{net} tiene cobre dibujado como gráfico ({kind}), que no se puede calcular
+kicad.said.fine	the plane does not reach {pad} in the mesh: its joint is too fine to model	メッシュ上でプレーンが {pad} に届きません。接続部が細かすぎて計算できません	el plano no llega a {pad} en la malla: su unión es demasiado fina para calcularla
+kicad.said.detailed	the planes are too detailed to mesh as finely as the answer needs	プレーンが細かすぎて、必要な精度で計算できません	los planos tienen demasiado detalle para calcularlos con la precisión necesaria
+kicad.said.detailed.count	the planes are too detailed to mesh ({n} triangles)	プレーンが細かすぎて計算できません (三角形 {n} 個)	los planos tienen demasiado detalle para calcularlos ({n} triángulos)
+kicad.said.thickness	the board gives no copper thickness for {layers}: 35 um (1 oz) is assumed	基板に {layers} の銅箔厚がありません。35 µm (1 oz) と仮定します	la placa no indica el grosor del cobre de {layers}: se suponen 35 µm (1 oz)
+kicad.said.inner	{layer} is taken as {um} um: etched inner copper of {foil} um may be as thin as {least} um (IPC-A-600 class 2), and its share of the drop up to {more} % more	{layer} は {um} µm として計算しています。{foil} µm の内層銅箔はエッチング後 {least} µm まで薄くなることがあり (IPC-A-600 クラス2)、その分の電圧降下は最大 {more} % 増えます	{layer} se toma como {um} µm: el cobre interno de {foil} µm, una vez grabado, puede quedar en {least} µm (IPC-A-600 clase 2), y su parte de la caída subir hasta un {more} %
+kicad.said.custom	pad {pad} has a custom shape: only its anchor is read	パッド {pad} はカスタム形状です。アンカーだけを読み取ります	el pad {pad} tiene una forma personalizada: solo se lee su ancla
+kicad.said.unfilled	a zone of {net} on {layer} has no fill in the file: fill zones and save, or it is left out	{layer} の {net} のゾーンはファイル内で塗りつぶされていません。塗りつぶして保存しないと計算に入りません	una zona de {net} en {layer} no está rellena en el archivo: rellena las zonas y guarda, o no se cuenta
+kicad.said.rough	the hottest point moves {n} % when the cells are halved: its temperature is rough	セルを半分にすると最高温点が {n} % 変わります。この温度はおおよその値です	el punto más caliente cambia un {n} % con una malla el doble de fina: su temperatura es aproximada
+kicad.said.nowatts	none of the parts with watts has a pad on the board	電力のある部品のうち、基板にパッドを持つものがありません	ninguna de las piezas con potencia tiene un pad en la placa
+kicad.said.noedge	the board has no edge	基板に外形線がありません	la placa no tiene contorno
+kicad.said.big	the board is too big to work out its temperature	基板が大きすぎて温度を計算できません	la placa es demasiado grande para calcular su temperatura
+kicad.said.unread	the board could not be read	基板を読み取れませんでした	no se pudo leer la placa
 """#
 
     /// thread.count = {n, plural, one {# thread} other {# threads}}
@@ -11717,4 +11738,52 @@ viewer.rays.tip	When the view is left still, follow its light ray by ray	表示�
 
     /// export10.hatched.sheet = Hatched polygons and ellipses on the sheet: The fill stays in the copy, but KiCad 10 doesn't draw the hatching. ({n})
     static func export10_hatched_sheet(n: String) -> String { f("export10.hatched.sheet", ["n": n]) }
+
+    /// kicad.said.track = track [{net}] on {layer} from ({x}, {y}) to ({u}, {v})
+    static func kicad_said_track(net: String, layer: String, x: String, y: String, u: String, v: String) -> String { f("kicad.said.track", ["net": net, "layer": layer, "x": x, "y": y, "u": u, "v": v]) }
+
+    /// kicad.said.via = via [{net}] at ({x}, {y})
+    static func kicad_said_via(net: String, x: String, y: String) -> String { f("kicad.said.via", ["net": net, "x": x, "y": y]) }
+
+    /// kicad.said.fill = zone fill [{net}] on {layer}
+    static func kicad_said_fill(net: String, layer: String) -> String { f("kicad.said.fill", ["net": net, "layer": layer]) }
+
+    /// kicad.said.unjoined = {a} and {b} are not joined by copper on {net}
+    static func kicad_said_unjoined(a: String, b: String, net: String) -> String { f("kicad.said.unjoined", ["a": a, "b": b, "net": net]) }
+
+    /// kicad.said.unjoined.unfilled = {a} and {b} are not joined by copper on {net} (the net has a zone with no fill: fill zones and save)
+    static func kicad_said_unjoined_unfilled(a: String, b: String, net: String) -> String { f("kicad.said.unjoined.unfilled", ["a": a, "b": b, "net": net]) }
+
+    /// kicad.said.nonet = no net {net} on the board
+    static func kicad_said_nonet(net: String) -> String { f("kicad.said.nonet", ["net": net]) }
+
+    /// kicad.said.nopart = no part {ref} on the board
+    static func kicad_said_nopart(ref: String) -> String { f("kicad.said.nopart", ["ref": ref]) }
+
+    /// kicad.said.both = {pad} is both the source and a load
+    static func kicad_said_both(pad: String) -> String { f("kicad.said.both", ["pad": pad]) }
+
+    /// kicad.said.graphic = {net} has copper drawn as a graphic shape ({kind}), which is not modelled
+    static func kicad_said_graphic(net: String, kind: String) -> String { f("kicad.said.graphic", ["net": net, "kind": kind]) }
+
+    /// kicad.said.fine = the plane does not reach {pad} in the mesh: its joint is too fine to model
+    static func kicad_said_fine(pad: String) -> String { f("kicad.said.fine", ["pad": pad]) }
+
+    /// kicad.said.detailed.count = the planes are too detailed to mesh ({n} triangles)
+    static func kicad_said_detailed_count(n: String) -> String { f("kicad.said.detailed.count", ["n": n]) }
+
+    /// kicad.said.thickness = the board gives no copper thickness for {layers}: 35 um (1 oz) is assumed
+    static func kicad_said_thickness(layers: String) -> String { f("kicad.said.thickness", ["layers": layers]) }
+
+    /// kicad.said.inner = {layer} is taken as {um} um: etched inner copper of {foil} um may be as thin as {least} um (IPC-A-600 class 2), and its share of the drop up to {more} % more
+    static func kicad_said_inner(layer: String, um: String, foil: String, least: String, more: String) -> String { f("kicad.said.inner", ["layer": layer, "um": um, "foil": foil, "least": least, "more": more]) }
+
+    /// kicad.said.custom = pad {pad} has a custom shape: only its anchor is read
+    static func kicad_said_custom(pad: String) -> String { f("kicad.said.custom", ["pad": pad]) }
+
+    /// kicad.said.unfilled = a zone of {net} on {layer} has no fill in the file: fill zones and save, or it is left out
+    static func kicad_said_unfilled(net: String, layer: String) -> String { f("kicad.said.unfilled", ["net": net, "layer": layer]) }
+
+    /// kicad.said.rough = the hottest point moves {n} % when the cells are halved: its temperature is rough
+    static func kicad_said_rough(n: String) -> String { f("kicad.said.rough", ["n": n]) }
 }

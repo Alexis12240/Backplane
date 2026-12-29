@@ -174,7 +174,7 @@ fn detail(r: &Value, map: Option<&str>, kicad: bool, light: bool, cx: &mut Conte
     let num = |v: &Value| v.as_f64().unwrap_or(0.0);
     let mut d = div().flex_shrink_0().flex().flex_col().gap(px(2.)).pl(px(14.)).pr_2().py_1().bg(c("panel")).border_b_1().border_color(c("line")).text_size(crate::scale::tpx(11.)).text_color(c("dim"))
         .child(div().child(tf("gpui.mgmt.power.from", &[("source", s(r, "source").to_string().into()), ("amps", unit(num(&r["amps"]), "A").into())])));
-    if !s(r, "reason").is_empty() { d = d.child(div().text_color(c(if r["status"] == "error" { "bad" } else { "text" })).child(s(r, "reason").to_string())) }
+    if !s(r, "reason").is_empty() { d = d.child(div().text_color(c(if r["status"] == "error" { "bad" } else { "text" })).child(trs(s(r, "reason")))) }
     for l in r["loads"].as_array().into_iter().flatten() {
         d = d.child(div().flex().items_center().gap_2().child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(c("text")).child(s(l, "pad").to_string()))
             .child(div().flex_shrink_0().child(unit(num(&l["amps"]), "A"))).children(l["was_mv"].as_f64().map(|v| div().flex_shrink_0().text_color(c("faint")).child(format!("{} →", unit(v / 1000.0, "V"))))) // i18n-ok: a number and its unit
@@ -185,12 +185,12 @@ fn detail(r: &Value, map: Option<&str>, kicad: bool, light: bool, cx: &mut Conte
     let hot = &r["hot"];
     if hot.is_object() { d = d.child(div().child(tf("gpui.mgmt.power.hot", &[("c", three(num(&hot["copper_c"])).into()), ("drop", unit(num(&hot["drop_mv"]) / 1000.0, "V").into()), ("loss", unit(num(&hot["loss_w"]), "W").into())]))) }
     let m = &r["most_loaded"];
-    if m.is_object() { d = d.child(div().child(tf("gpui.mgmt.power.most", &[("what", s(m, "what").to_string().into()), ("amps", unit(num(&m["amps"]), "A").into()), ("limit", unit(num(&m["limit_amps"]), "A").into())]))) }
+    if m.is_object() { d = d.child(div().child(tf("gpui.mgmt.power.most", &[("what", trs(s(m, "what")).into()), ("amps", unit(num(&m["amps"]), "A").into()), ("limit", unit(num(&m["limit_amps"]), "A").into())]))) }
     if let Some([drop, loss, load]) = numbers(&r["was"]) { d = d.child(div().child(tf("gpui.mgmt.power.compare.before", &[("drop", drop.into()), ("loss", loss.into()), ("load", load.into())]))) }
-    else if !s(&r["was"], "reason").is_empty() { d = d.child(div().child(tf("gpui.mgmt.power.compare.reason", &[("reason", s(&r["was"], "reason").to_string().into())]))) }
+    else if !s(&r["was"], "reason").is_empty() { d = d.child(div().child(tf("gpui.mgmt.power.compare.reason", &[("reason", trs(s(&r["was"], "reason")).into())]))) }
     let over = r["over"].as_u64().unwrap_or(0);
     if over > 0 { d = d.child(div().text_color(c("warn")).child(tf("gpui.mgmt.power.over", &[("n", over.into())]))) }
-    for w in r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) { d = d.child(div().text_color(c("warn")).child(w.to_string())) }
+    for w in r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) { d = d.child(div().text_color(c("warn")).child(trs(w))) }
     let net = s(r, "net");
     if r["status"] == "computed" {
         d = d.child(div().flex().items_center().gap_1().child(div().flex_1().child(tf("gpui.mgmt.power.map", &[])))
@@ -240,7 +240,7 @@ fn heat_detail(r: &Value, light: bool, cx: &mut Context<Backplane>) -> Div {
     let num = |v: &Value| v.as_f64().unwrap_or(0.0);
     let part = s(r, "ref");
     let mut d = div().flex_shrink_0().flex().flex_col().gap(px(2.)).pl(px(14.)).pr_2().py_1().bg(c("panel")).border_b_1().border_color(c("line")).text_size(crate::scale::tpx(11.)).text_color(c("dim"));
-    if !s(r, "reason").is_empty() { d = d.child(div().text_color(c("bad")).child(s(r, "reason").to_string())) } else {
+    if !s(r, "reason").is_empty() { d = d.child(div().text_color(c("bad")).child(trs(s(r, "reason")))) } else {
         let given = [("ambient", r["ambient_c"].as_f64().map(|v| format!("{} °C", three(v))), None), ("power", r["watts"].as_f64().map(|v| unit(v, "W")), Some(s(r, "watts_from"))), ("resistance", r["rth_k_w"].as_f64().map(|v| format!("{} K/W", three(v))), Some(s(r, "rth_from")))];
         for (id, value, from) in given {
             let has = value.is_some();
@@ -296,10 +296,10 @@ fn thermal(list: Stateful<Div>, b: &Value, on: bool, asked: bool, kicad: bool, l
             if !left.is_empty() { d = d.child(div().text_color(c("warn")).child(tf("gpui.mgmt.thermal.left", &[("what", left.join(", ").into())]))) }
             let guess: Vec<&str> = b["guessed"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             if !guess.is_empty() { d = d.child(div().text_color(c("faint")).child(tf("gpui.mgmt.thermal.film.nomass", &[("what", guess.join(", ").into())]))) }
-            for w in b["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) { d = d.child(div().text_color(c("warn")).child(w.to_string())) }
+            for w in b["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) { d = d.child(div().text_color(c("warn")).child(trs(w))) }
             d = d.child(div().text_color(c("faint")).child(tf("gpui.mgmt.thermal.assumed", &[])));
         }
-        "error" => d = d.child(div().text_color(c("bad")).child(s(b, "reason").to_string())),
+        "error" => d = d.child(div().text_color(c("bad")).child(trs(s(b, "reason")))),
         _ => {
             let what: Vec<String> = b["missing"].as_array().into_iter().flatten().filter_map(Value::as_str).map(need).collect();
             d = d.child(div().text_color(c("faint")).child(tf("gpui.mgmt.heat.lacks", &[("what", what.join(", ").into())])));
@@ -394,10 +394,10 @@ fn case_detail(r: &Value, map: Option<&str>, kicad: bool, light: bool, cx: &mut 
         }
     }
     let m = &r["copper"];
-    if m.is_object() { d = d.child(div().child(tf("gpui.mgmt.power.most", &[("what", s(m, "what").to_string().into()), ("amps", unit(num(&m["amps"]), "A").into()), ("limit", unit(num(&m["limit_amps"]), "A").into())]))) }
+    if m.is_object() { d = d.child(div().child(tf("gpui.mgmt.power.most", &[("what", trs(s(m, "what")).into()), ("amps", unit(num(&m["amps"]), "A").into()), ("limit", unit(num(&m["limit_amps"]), "A").into())]))) }
     let over = r["copper_over"].as_u64().unwrap_or(0);
     if over > 0 { d = d.child(div().text_color(c("warn")).child(tf("gpui.mgmt.power.over", &[("n", over.into())]))) }
-    for l in list("left_out") { d = d.child(div().text_color(c("warn")).child(tf("gpui.mgmt.cases.left", &[("net", s(&l, "net").to_string().into()), ("why", s(&l, "why").to_string().into())]))) }
+    for l in list("left_out") { d = d.child(div().text_color(c("warn")).child(tf("gpui.mgmt.cases.left", &[("net", s(&l, "net").to_string().into()), ("why", trs(s(&l, "why")).into())]))) }
     if !s(r, "note").is_empty() { d = d.child(s(r, "note").to_string()) }
     d.child(div().text_color(c("faint")).child(tf("gpui.mgmt.cases.assumed", &[])))
         .child(div().flex().justify_end().child(btn(cx, light, format!("mgmt:case:forget:{name}"), trs("Remove"), false, format!("forgetcase:{name}"))))

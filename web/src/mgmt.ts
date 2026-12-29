@@ -3044,9 +3044,9 @@ export class MgmtStrip {
         for (const p of r.parts ?? []) cells("", p.ref, [...(beside ? [p.was_amps == null ? "" : inUnit(p.was_amps, "A")] : []), inUnit(p.amps, "A")]);
         cells(" bp-power-head", t("gpui.mgmt.cases.watts", "Power"), beside ? both : [""]);
         for (const p of (r.parts ?? []).filter((x) => x.watts > 0 || (x.was_watts ?? 0) > 0)) cells("", p.ref, [...(beside ? [p.was_watts == null ? "" : inUnit(p.was_watts, "W")] : []), inUnit(p.watts, "W")]);
-        if (r.copper) say(t("gpui.mgmt.power.most", "Most loaded: {what}, {amps} of {limit}", { what: r.copper.what, amps: inUnit(r.copper.amps, "A"), limit: inUnit(r.copper.limit_amps, "A") }));
+        if (r.copper) say(t("gpui.mgmt.power.most", "Most loaded: {what}, {amps} of {limit}", { what: trs(r.copper.what), amps: inUnit(r.copper.amps, "A"), limit: inUnit(r.copper.limit_amps, "A") }));
         if (r.copper_over) say(t("gpui.mgmt.power.over", "{n} over their limit", { n: r.copper_over }), "bp-tone-warn");
-        for (const l of r.left_out ?? []) say(t("gpui.mgmt.cases.left", "{net} is not drawn: {why}", { net: l.net, why: l.why }), "bp-tone-warn");
+        for (const l of r.left_out ?? []) say(t("gpui.mgmt.cases.left", "{net} is not drawn: {why}", { net: l.net, why: trs(l.why) }), "bp-tone-warn");
         if (r.note) say(r.note);
         say(t("gpui.mgmt.cases.assumed", "Simulated, not measured: steady state, with the parts that have a model. A part past its limit is shown as if it still worked."), "bp-mgmt-faint");
         box.appendChild(button("mgmt-case-forget", t("common.remove", "Remove"), () => send("mgmt.power.forget", { case: r.case })));
@@ -3100,9 +3100,9 @@ export class MgmtStrip {
       const left = [...(b.left_out ?? []), ...(b.left_out_more ? [`+${b.left_out_more}`] : [])];
       if (left.length) say(t("gpui.mgmt.thermal.left", "Not counted, no power known: {what}", { what: left.join(", ") }), "bp-tone-warn");
       if (b.guessed?.length) say(t("gpui.mgmt.thermal.film.nomass", "No 3D model, so their size is a guess: {what}", { what: b.guessed.join(", ") }), "bp-mgmt-faint");
-      for (const w of b.warnings ?? []) say(w, "bp-tone-warn");
+      for (const w of b.warnings ?? []) say(trs(w), "bp-tone-warn");
       say(t("gpui.mgmt.thermal.assumed", "Estimate, not a measurement: still air, and no heatsink, fan or enclosure. Each kind of part has typical materials."), "bp-mgmt-faint");
-    } else if (b.status === "error") say(b.reason ?? "", "bp-tone-bad");
+    } else if (b.status === "error") say(trs(b.reason ?? ""), "bp-tone-bad");
     else { const need = heatNeeds(); say(t("gpui.mgmt.heat.lacks", "Missing: {what}", { what: (b.missing ?? []).map((m) => need[m]).join(", ") }), "bp-mgmt-faint"); }
     listEl.append(head, box);
   }
@@ -3193,7 +3193,7 @@ export class MgmtStrip {
     const box = document.createElement("div");
     box.className = "bp-power-detail bp-dim";
     const say = (text: string, cls = ""): void => { box.appendChild(span(cls, text)); };
-    if (r.reason) { say(r.reason, "bp-tone-bad"); return box; }
+    if (r.reason) { say(trs(r.reason), "bp-tone-bad"); return box; }
     const given: Array<[HeatNeed, string | null, string | null]> = [
       ["ambient", r.ambient_c == null ? null : `${threeDigits(r.ambient_c)} °C`, null],
       ["power", r.watts == null ? null : inUnit(r.watts, "W"), r.watts_from ?? ""],
@@ -3327,7 +3327,7 @@ export class MgmtStrip {
       }
       box.appendChild(bar);
     }
-    if (r.reason) say(r.reason, r.status === "error" ? "bp-tone-bad" : "");
+    if (r.reason) say(trs(r.reason), r.status === "error" ? "bp-tone-bad" : "");
     for (const l of r.loads ?? []) {
       const el = document.createElement("div");
       el.className = "bp-mgmt-row-line";
@@ -3337,12 +3337,12 @@ export class MgmtStrip {
     if (r.hot) say(t("gpui.mgmt.power.hot", "With the copper at {c} °C: {drop}, {loss}", { c: threeDigits(r.hot.copper_c), drop: inUnit(r.hot.drop_mv / 1000, "V"), loss: inUnit(r.hot.loss_w, "W") }));
     if (r.more_loads) say(t("gpui.mgmt.power.moreloads", "{n} more loads", { n: r.more_loads }));
     const m = r.most_loaded;
-    if (m) say(t("gpui.mgmt.power.most", "Most loaded: {what}, {amps} of {limit}", { what: m.what, amps: inUnit(m.amps, "A"), limit: inUnit(m.limit_amps, "A") }));
+    if (m) say(t("gpui.mgmt.power.most", "Most loaded: {what}, {amps} of {limit}", { what: trs(m.what), amps: inUnit(m.amps, "A"), limit: inUnit(m.limit_amps, "A") }));
     const then = r.was ? powerNumbers(r.was) : null;
     if (then) say(t("gpui.mgmt.power.compare.before", "Before: {drop}, {loss}, load {load}", { drop: then[0], loss: then[1], load: then[2] }));
-    else if (r.was?.reason) say(t("gpui.mgmt.power.compare.reason", "In that version: {reason}", { reason: r.was.reason }));
+    else if (r.was?.reason) say(t("gpui.mgmt.power.compare.reason", "In that version: {reason}", { reason: trs(r.was.reason) }));
     if (r.over) say(t("gpui.mgmt.power.over", "{n} over their limit", { n: r.over }), "bp-tone-warn");
-    for (const w of r.warnings ?? []) say(w, "bp-tone-warn");
+    for (const w of r.warnings ?? []) say(trs(w), "bp-tone-warn");
     say(t("gpui.mgmt.power.assumed", "Assumes copper at {c} °C and {um} µm on via walls.", { c: threeDigits(r.copper_c ?? 20), um: threeDigits(r.plating_um ?? 20) }), "bp-mgmt-faint");
     const btn = document.createElement("button");
     btn.type = "button";

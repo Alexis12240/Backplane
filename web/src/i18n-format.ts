@@ -55,3 +55,18 @@ export function interpolate(template: string, vars?: Record<string, string | num
 export function silentFolder(english: string): string | null {
   return /^This project's folder does not answer: (.+)\. Is its drive connected\?$/s.exec(english)?.[1] ?? null;
 }
+
+/** What a text says by one of `templates` (key and English, `{name}` for a part that varies): its key and those parts, null when it is none of them. */
+export function read(text: string, templates: readonly (readonly [string, string])[]): { key: string; vars: Record<string, string> } | null {
+  for (const [key, english] of templates) {
+    const m = pattern(english).exec(text);
+    if (m) return { key, vars: { ...m.groups } };
+  }
+  return null;
+}
+const patterns = new Map<string, RegExp>();
+function pattern(english: string): RegExp {
+  let re = patterns.get(english);
+  if (!re) patterns.set(english, re = new RegExp(`^${english.split(/(\{\w+\})/).map((s, i) => i % 2 ? `(?<${s.slice(1, -1)}>.+?)` : s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("")}$`, "s"));
+  return re;
+}
