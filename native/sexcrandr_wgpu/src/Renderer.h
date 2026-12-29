@@ -86,6 +86,9 @@ class DeferredRenderer {
     bool init(const WgpuContext& ctx, const std::filesystem::path& assetsDir,
               const std::filesystem::path& shadersDir, WGPUTextureFormat displayFormat);
     void prefetchTrace(const WgpuContext& ctx);
+    // A small made-up board with one of every kind of surface, for a picture nobody sees: graphics
+    // drivers finish their shaders at the first draw, which takes seconds.
+    bool loadSample(const WgpuContext& ctx, const sexcrandr::SceneManifest& manifest);
     void prefetchScene(const sexcrandr::SceneManifest& manifest);
     bool loadScene(const WgpuContext& ctx, const sexcrandr::SceneManifest& manifest,
                    const std::filesystem::path& assetsDir);

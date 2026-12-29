@@ -307,6 +307,32 @@ bool heatCommand(DeferredRenderer& renderer, const std::string& line) {
     return true;
 }
 
+// While there is no board to show, a small picture of a made-up one is drawn twice and thrown away:
+// with its shaders finished by then, the first of the real one comes seconds sooner.
+void warmUp(const WgpuContext& ctx, DeferredRenderer& renderer, const Json& schema, Json s,
+            const std::filesystem::path& assetsDir) {
+    constexpr uint32_t kW = 192, kH = 128;
+    const auto began = std::chrono::steady_clock::now();
+    SceneManifest manifest;
+    if (!renderer.loadSample(ctx, manifest)) return;
+    renderer.resize(ctx, kW, kH);
+    CameraState cam;
+    applyShotPreset(cam, s, schema, "hero", manifest, float(kW) / float(kH));
+    cam.focalLengthMm = s.value("focal", 85.0f);
+    cam.fstop = s.value("aperture", 18.0f);
+    cam.dofEnabled = s.value("dof", true);
+    RenderSettings rs = settingsFromJson(s, schema, manifest, assetsDir, ctx, renderer);
+    rs.realtime = true;
+    renderer.light("A");
+    renderer.resetAccumulation();
+    for (int i = 0; i < 2; ++i) renderer.renderSample(ctx, cam, rs, renderer.offscreenView(), i == 1);
+    renderer.readOffscreen(ctx);
+    renderer.light("");
+    if (std::getenv("BACKPLANE_STUDIO_TIMING"))
+        std::cout << "startup warm " << std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - began).count() << " ms" << std::endl;
+}
+
 // ---- Streamed session (--serve) ----
 // Text commands on stdin, one per line. On stdout a `frame` header line is
 // followed by that many bytes of JPEG. The hub relays both to a browser.
@@ -639,6 +665,7 @@ int main(int argc, char** argv) {
             if (flagWait) {
                 renderer.prefetchTrace(ctx);
                 std::cout << "waiting" << std::endl;
+                warmUp(ctx, renderer, schema, s, assetsDir);
                 const auto scene = waitScene(shownEarly, control, early);
                 if (!scene) return 0;
                 manifest = loadManifest(*scene);
@@ -753,6 +780,7 @@ int main(int argc, char** argv) {
         if (initialized && flagWait) {
             renderer.prefetchTrace(ctx);
             std::cout << "waiting" << std::endl;
+            warmUp(ctx, renderer, schema, s, assetsDir);
             const auto scene = waitScene(shownEarly, control, early);
             if (!scene) return 0;
             cli.sceneJsonPath = *scene;

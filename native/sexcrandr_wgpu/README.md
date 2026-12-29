@@ -112,6 +112,8 @@ The desktop's "See how it warms" plays on this renderer. It is told on stdin, in
 
 `look YAW PITCH ROLL DISTANCE X Y Z` (degrees, metres, the board's middle at zero) puts the camera where the desktop's light 3D page had it, so the board stays where it is when this renderer takes over.
 
+A renderer started with `--wait` draws a small made-up board once and throws the picture away. Graphics drivers finish their shaders at the first draw, and that way it is over before the real board comes.
+
 ## Controls
 
 | Input | Action |

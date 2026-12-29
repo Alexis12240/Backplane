@@ -539,6 +539,69 @@ void DeferredRenderer::prefetchScene(const SceneManifest& manifest) {
     }
 }
 
+bool DeferredRenderer::loadSample(const WgpuContext& ctx, const SceneManifest& manifest) {
+    // Sizes that are no power of two and have mips, as a board's own.
+    constexpr int kW = 48, kH = 36;
+    for (auto& image : mImages) {
+        std::promise<BoardImage> made;
+        BoardImage flat{kW, kH, std::shared_ptr<unsigned char>(
+            static_cast<unsigned char*>(std::malloc(kW * kH * 4)), std::free)};
+        std::fill_n(flat.data.get(), kW * kH * 4, static_cast<unsigned char>(160));
+        made.set_value(std::move(flat));
+        image = made.get_future();
+    }
+    LoadedScene scene;
+    scene.images.push_back({kW, kH, true, std::vector<uint8_t>(kW * kH * 4, 200)});
+    scene.images.push_back({kW, kH, false, std::vector<uint8_t>(kW * kH * 4, 128)});
+    scene.parts = {"A"};
+    const float x = manifest.boardSizeX_mm * 0.0005f, z = manifest.boardSizeZ_mm * 0.0005f;
+    const float bottom = manifest.boardYBot_mm * 0.001f, top = manifest.boardYTop_mm * 0.001f;
+    auto quad = [&](MeshRole role, float y, float x0, float x1, bool up, float medium, bool transparent) {
+        LoadedMaterial mat;
+        mat.role = role;
+        mat.medium = medium;
+        mat.transparent = transparent;
+        mat.metallic = role == MeshRole::Solder ? 1.0f : 0.0f;
+        mat.clearcoat = 0.3f;
+        if (role == MeshRole::Component && !transparent) {
+            mat.baseColorTex = 0;
+            mat.mrTex = mat.normalTex = 1;
+        }
+        LoadedSubmesh mesh;
+        mesh.role = role;
+        mesh.firstVertex = static_cast<uint32_t>(scene.vertices.size());
+        mesh.firstIndex = static_cast<uint32_t>(scene.indices.size());
+        mesh.vertexCount = 4;
+        mesh.indexCount = 6;
+        mesh.materialIndex = static_cast<int>(scene.materials.size());
+        mesh.boundsMin = {x0, y, -z};
+        mesh.boundsMax = {x1, y, z};
+        for (int i = 0; i < 4; ++i) {
+            const float u = static_cast<float>(i & 1), v = static_cast<float>(i >> 1);
+            scene.vertices.push_back({{x0 + (x1 - x0) * u, y, -z + 2.0f * z * v},
+                                      {0, up ? 1.0f : -1.0f, 0}, {1, 0, 0, 1}, {u, v}});
+        }
+        const uint32_t order[2][6] = {{0, 1, 2, 1, 3, 2}, {0, 2, 1, 1, 2, 3}};
+        for (uint32_t i : order[up ? 1 : 0]) scene.indices.push_back(mesh.firstVertex + i);
+        if (role == MeshRole::Component) scene.runs.push_back({0, mesh.firstIndex, 6});
+        scene.assemblyMin = {-x, bottom, -z};
+        scene.assemblyMax = {x, top + 0.004f, z};
+        scene.materials.push_back(std::move(mat));
+        scene.submeshes.push_back(std::move(mesh));
+    };
+    quad(MeshRole::BoardTop, top, -x, x, true, 0, false);
+    quad(MeshRole::BoardBot, bottom, -x, x, false, 0, false);
+    quad(MeshRole::BoardEdge, bottom, -x, x, true, 0, false);
+    quad(MeshRole::Component, top + 0.004f, -x, -0.4f * x, true, 0, false);
+    quad(MeshRole::Component, top + 0.004f, -0.3f * x, 0.1f * x, true, 1.4f, false);
+    quad(MeshRole::Component, top + 0.004f, 0.2f * x, 0.5f * x, true, 2.4f, true);
+    quad(MeshRole::Solder, top + 0.001f, 0.6f * x, 0.9f * x, true, 0, false);
+    std::promise<LoadedScene> made;
+    made.set_value(std::move(scene));
+    mGeometry = made.get_future();
+    return loadScene(ctx, manifest, {});
+}
+
 bool DeferredRenderer::loadScene(const WgpuContext& ctx, const sexcrandr::SceneManifest& manifest,
                                  const std::filesystem::path& assetsDir) {
     (void)assetsDir;
