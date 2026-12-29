@@ -42,8 +42,10 @@ impl Kind {
         if starts(&["l_"]) || has(&["inductor", "transformer", "ferrite", "choke"]) { return Kind::Magnetic }
         if has(&["crystal", "oscillator"]) { return Kind::Crystal }
         if has(&["valve", "tube"]) { return Kind::Tube }
-        if has(&["to-220", "to-247", "to-3", "to-252", "to-263", "to-218", "to-264", "sot-223", "dpak", "ddpak"]) { return Kind::Power }
-        if has(&["package_", "diode", "led", "sot-", "soic", "qfn", "qfp", "dip-", "to-92"]) { return Kind::Chip }
+        // (a TO-3 has a tab's mass of metal; a TO-39 is a small can)
+        let to3 = own.split_once("to-3").is_some_and(|x| !x.1.starts_with(|c: char| c.is_ascii_digit()));
+        if to3 || has(&["to-220", "to-247", "to-252", "to-263", "to-218", "to-264", "sot-223", "dpak", "ddpak"]) { return Kind::Power }
+        if own.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w.starts_with("led")) || has(&["package_", "diode", "led_smd:", "led_tht:", "sot-", "soic", "qfn", "qfp", "dip-", "to-92"]) { return Kind::Chip }
         match reference.trim_end_matches(|c: char| !c.is_ascii_alphabetic()).to_ascii_uppercase().as_str() {
             "C" => Kind::Ceramic, "R" | "RN" => Kind::Resistor, "L" | "T" | "FB" => Kind::Magnetic, "J" | "P" | "K" | "SW" | "CN" => Kind::Plastic, "Y" | "X" => Kind::Crystal, _ => Kind::Chip,
         }
