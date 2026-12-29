@@ -107,6 +107,7 @@ jobs:
         run: |
           d=Backplane-prueba/app
           scripts/stage-assets.sh assets $d; scripts/build-kistack.sh $d/kistack; scripts/windows-redist.sh $d
+          cp -r deploy/sexcrandr/. $d/sexcrandr-py/   # as it is now, when the parts are an earlier run's
           cp $d/msvcp140.dll $d/sexcrandr-venv/Scripts/
           # helpers this branch does not change, from upstream's newest release
           mkdir rel

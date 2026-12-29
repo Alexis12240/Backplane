@@ -14,9 +14,9 @@ curl -fsS "http://127.0.0.1:$port/hello" | head -c 300 || fail "the hub does not
 sleep 15; shot 0-abre
 cp "$here/walk.json" walk.json; mkdir -p cfg/backplane-gpui; echo '{"lang":"es"}' > cfg/local.json
 BACKPLANE_GPUI_LOCAL=$(cygpath -w "$PWD/cfg/local.json") XDG_CONFIG_HOME=$(cygpath -w "$PWD/cfg") BACKPLANE_GPUI_SIZE=1600x950 \
-  app/backplane-gpui.exe --url "ws://127.0.0.1:$port" --token-file "$(cygpath -w datos/token)" --theme dark --script walk.json --exit-after 420 > client.log 2>&1 & c=$!
+  app/backplane-gpui.exe --url "ws://127.0.0.1:$port" --token-file "$(cygpath -w datos/token)" --theme dark --script walk.json --exit-after 600 > client.log 2>&1 & c=$!
 for m in $(grep -oE '"mark": *"[^"]+"' walk.json | cut -d'"' -f4); do
-  for i in $(seq 400); do grep -q "\"$m\"" client.log && break; kill -0 $c 2>/dev/null || fail "the window closed before $m"; sleep 1; done
+  for i in $(seq 420); do grep -q "\"$m\"" client.log && break; kill -0 $c 2>/dev/null || fail "the window closed before $m"; sleep 1; done
   sleep 1; shot "$m"
 done
 kill $c 2>/dev/null

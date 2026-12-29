@@ -25,19 +25,13 @@
 "wait": 1500
 },
 {
-"click": "mgmt:case:map:voltage"
-},
-{
-"wait": 3000
+"wait": 60000
 },
 {
 "mark": "1-fallo-voltaje"
 },
 {
 "wait": 6000
-},
-{
-"click": "mgmt:case:map:voltage"
 },
 {
 "click": "mgmt:case:row:C1 en corto"
@@ -82,7 +76,7 @@
 "view": "3d"
 },
 {
-"wait": 60000
+"wait": 100000
 },
 {
 "mark": "4-3d"

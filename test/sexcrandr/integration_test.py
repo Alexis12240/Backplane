@@ -54,6 +54,17 @@ class FindKicadCliTest(unittest.TestCase):
                 with self.assertRaises(FileNotFoundError):
                     integration.find_kicad_cli()
 
+    def test_takes_the_newest_installed_kicad_on_windows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for version in ("9.0", "10.0"):
+                cli = Path(tmp, "KiCad", version, "bin", "kicad-cli.exe")
+                cli.parent.mkdir(parents=True)
+                cli.touch()
+            with mock.patch.dict(os.environ, {"ProgramFiles": tmp}, clear=True):
+                self.assertEqual(integration.cli_tools.windows_kicad_cli(), str(Path(tmp, "KiCad/10.0/bin/kicad-cli.exe")))
+            with mock.patch.dict(os.environ, {}, clear=True):
+                self.assertIsNone(integration.cli_tools.windows_kicad_cli())
+
 
 if __name__ == "__main__":
     unittest.main()
