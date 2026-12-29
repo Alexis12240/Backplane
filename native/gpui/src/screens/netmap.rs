@@ -20,11 +20,11 @@ fn picture(l: &Value, opacity: f32) -> Option<(std::sync::Arc<RenderImage>, [f32
 }
 /// What a mark is: the net's source, a load with its volts lost and amps, the densest current or the hottest point, or a part and the °C under it.
 #[derive(Debug, PartialEq)]
-pub enum What { Source(String), Load(String, f64, f64), Peak(f64), Part(String, f64) }
+pub enum What { Source(String), Load(String, f64, f64), Peak(f64), Part(String, f64), /** of a simulated case: the part at fault */ Fault(String), /** and one past its limit: the value, the limit, their unit */ Over(String, f64, f64, String) }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind { Voltage, Current, /** of the whole board: its net is empty */ Temperature }
 pub struct Mark { pub at: (f32, f32), pub what: What }
-pub struct Map { pub net: String, pub kind: Kind, /** how solid the paint is: less than 1 for a map that covers the board */ pub opacity: f32, pub air: f64, pub steps: Vec<f64>, /** the legend's numbers and their places on it */ pub ticks: Vec<(f64, f32)>, dark: Vec<u32>, light: Vec<u32>, /** back to front */ pub layers: Vec<Layer>, pub marks: Vec<Mark> }
+pub struct Map { pub net: String, /** the simulated case it is of, a whole circuit: its volts are those each point is at */ pub case: String, pub kind: Kind, /** how solid the paint is: less than 1 for a map that covers the board */ pub opacity: f32, pub air: f64, pub steps: Vec<f64>, /** the legend's numbers and their places on it */ pub ticks: Vec<(f64, f32)>, dark: Vec<u32>, light: Vec<u32>, /** back to front */ pub layers: Vec<Layer>, pub marks: Vec<Mark> }
 
 impl Map {
     pub fn read(v: &Value) -> Option<Map> {
@@ -35,11 +35,11 @@ impl Map {
             steps: l["steps"].as_array()?.iter().map(|s| Some((s[0].as_u64()? as usize, s[1].as_array()?.iter().map(nums).collect()))).collect::<Option<_>>()?, picture: picture(l, opacity) })).collect::<Option<_>>()?;
         let marks = v["marks"].as_array().into_iter().flatten().filter_map(|m| {
             let pad = || m["pad"].as_str().unwrap_or("").to_string();
-            let what = if let Some(p) = m["peak"].as_f64() { What::Peak(p) } else if let Some(c) = m["celsius"].as_f64() { What::Part(pad(), c) } else if m["source"] == true { What::Source(pad()) } else { What::Load(pad(), m["volts"].as_f64()?, m["amps"].as_f64()?) };
+            let what = if m["fault"] == true { What::Fault(pad()) } else if let Some(o) = m["over"].as_f64() { What::Over(pad(), o, m["limit"].as_f64()?, m["unit"].as_str()?.into()) } else if let Some(p) = m["peak"].as_f64() { What::Peak(p) } else if let Some(c) = m["celsius"].as_f64() { What::Part(pad(), c) } else if m["source"] == true { What::Source(pad()) } else { What::Load(pad(), m["volts"].as_f64()?, m["amps"].as_f64()?) };
             Some(Mark { at: (m["at"][0].as_f64()? as f32, m["at"][1].as_f64()? as f32), what })
         }).collect();
         let kind = match v["kind"].as_str()? { "voltage" => Kind::Voltage, "current" => Kind::Current, "temperature" => Kind::Temperature, _ => return None };
-        let m = Map { net: v["net"].as_str()?.into(), kind, opacity, air: v["ambient_c"].as_f64().unwrap_or(0.0), steps: v["steps"].as_array()?.iter().filter_map(Value::as_f64).collect(), ticks: v["ticks"].as_array().into_iter().flatten().filter_map(|t| Some((t[0].as_f64()?, t[1].as_f64()? as f32))).collect(), dark: colours("dark"), light: colours("light"), layers, marks };
+        let m = Map { net: v["net"].as_str()?.into(), case: v["case"].as_str().unwrap_or("").into(), kind, opacity, air: v["ambient_c"].as_f64().unwrap_or(0.0), steps: v["steps"].as_array()?.iter().filter_map(Value::as_f64).collect(), ticks: v["ticks"].as_array().into_iter().flatten().filter_map(|t| Some((t[0].as_f64()?, t[1].as_f64()? as f32))).collect(), dark: colours("dark"), light: colours("light"), layers, marks };
         (!m.steps.is_empty() && m.dark.len() == m.steps.len() && m.light.len() == m.steps.len()).then_some(m)
     }
     fn colours(&self, light: bool) -> &[u32] { if light { &self.light } else { &self.dark } }
@@ -50,6 +50,8 @@ impl Map {
             What::Load(pad, volts, amps) => format!("{pad} {}", if self.kind == Kind::Voltage { unit(*volts, "V") } else { unit(*amps, "A") }), // i18n-ok: a pad and a value with its unit
             What::Peak(p) if self.kind == Kind::Temperature => format!("≈ {p:.0} °C"),
             What::Peak(p) => self.value(*p),
+            What::Fault(name) => tf("gpui.mgmt.cases.fault", &[("what", name.clone().into())]),
+            What::Over(name, v, l, u) => format!("{name} {} {} {}", unit(*v, u), if v < l { "<" } else { ">" }, unit(*l, u)), // i18n-ok: a part, its value and its limit
             What::Part(name, c) => format!("{name} ≈ {c:.0} °C"), // i18n-ok: a part and a value with its unit
         }
     }
@@ -61,8 +63,10 @@ impl Map {
 
 /// The map asked for in the Power panel, and what the hub answered. `of`: the panel's data it was asked with (other data is another board or other
 /// currents, and the map is asked for again; the one on show stays until then).
+#[derive(Clone, Default, PartialEq)]
+pub struct Want { /** empty for a case and for the temperature */ pub net: String, pub case: String, pub kind: String }
 #[derive(Default)]
-pub struct State { pub want: Option<(String, String)>, of: Value, asked: Option<Instant>, map: Option<Rc<Map>> }
+pub struct State { pub want: Option<Want>, of: Value, asked: Option<Instant>, map: Option<Rc<Map>> }
 
 /// Whether a plot is the live board, which a map is of: not a schematic, Gerbers or a comparison.
 pub fn fits(key: &str) -> bool { (key.starts_with("0|") || key.starts_with("5|")) && !key.contains("|diff\n") }
@@ -70,13 +74,13 @@ fn send(app: &mut Backplane) {
     let of = app.screens.mgmt.data("power");
     let project = app.screens.mgmt.project.clone();
     let st = &mut app.screens.mgmt.power_map;
-    let Some((net, kind)) = st.want.clone() else { return };
+    let Some(want) = st.want.clone() else { return };
     st.of = of; st.asked = Some(Instant::now());
-    let _ = app.tx.try_send(Command::Rpc("mgmt.power.map".into(), Secret(json!({"project": project, "net": net, "kind": kind})), "power-map"));
+    let _ = app.tx.try_send(Command::Rpc("mgmt.power.map".into(), Secret(json!({"project": project, "net": want.net, "case": want.case, "kind": want.kind})), "power-map"));
 }
 /// A press on Voltage or Current: that map, or none when it is the one on.
-pub fn toggle(app: &mut Backplane, net: &str, kind: &str) {
-    let want = Some((net.to_string(), kind.to_string()));
+pub fn toggle(app: &mut Backplane, net: &str, case: &str, kind: &str) {
+    let want = Some(Want { net: net.into(), case: case.into(), kind: kind.into() });
     if app.screens.mgmt.power_map.want == want { app.screens.mgmt.power_map = State::default(); return }
     app.screens.mgmt.power_map.want = want;
     send(app);
@@ -84,20 +88,20 @@ pub fn toggle(app: &mut Backplane, net: &str, kind: &str) {
 /// While the panel is drawn: the map asked for again when the hub worked the nets out anew, gone when its net has no numbers any more.
 pub fn follow(app: &mut Backplane, d: &Value) {
     let st = &app.screens.mgmt.power_map;
-    let Some((net, kind)) = &st.want else { return };
+    let Some(Want { net, case, kind }) = &st.want else { return };
     if st.of == *d { return }
-    let has = if kind == "temperature" { d["thermal"]["status"] == "estimated" } else { d["rows"].as_array().into_iter().flatten().any(|r| r["net"] == net.as_str() && r["status"] == "computed") };
+    let has = if !case.is_empty() { d["cases"]["rows"].as_array().into_iter().flatten().any(|r| r["case"] == case.as_str()) } else if kind == "temperature" { d["thermal"]["status"] == "estimated" } else { d["rows"].as_array().into_iter().flatten().any(|r| r["net"] == net.as_str() && r["status"] == "computed") };
     if has { send(app) } else { app.screens.mgmt.power_map = State::default() }
 }
 /// The hub's answer: for what is asked for now, else let go.
 pub fn got(app: &mut Backplane, v: &Value) {
     let took = app.screens.mgmt.power_map.asked.map_or(Duration::ZERO, |t| t.elapsed()).as_millis() as u64;
     let (r, project) = (&v["result"], app.screens.mgmt.project.clone());
-    eprintln!("GPUI_LOG {}", json!({"event": "power_map", "ok": v["ok"], "net": r["net"], "kind": r["kind"], "ms": took, "error": v["error"]}));
+    eprintln!("GPUI_LOG {}", json!({"event": "power_map", "ok": v["ok"], "net": r["net"], "case": r["case"], "kind": r["kind"], "ms": took, "error": v["error"]}));
     let st = &mut app.screens.mgmt.power_map;
-    let Some((net, kind)) = &st.want else { return };
+    let Some(Want { net, case, kind }) = &st.want else { return };
     if v["ok"] == true {
-        if r["net"] == net.as_str() && r["kind"] == kind.as_str() && r["project"] == project.as_str() { st.map = Map::read(r).map(Rc::new); }
+        if r["net"] == net.as_str() && r["case"].as_str().unwrap_or("") == case && r["kind"] == kind.as_str() && r["project"] == project.as_str() { st.map = Map::read(r).map(Rc::new); }
         return
     }
     *st = State::default();
@@ -161,14 +165,17 @@ pub fn place(at: (f32, f32), size: (f32, f32), w: f32, taken: &mut Vec<[f32; 4]>
 }
 fn marks(window: &mut Window, cx: &mut App, map: &Map, v: &View, b: Bounds<Pixels>, light: bool) {
     let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
-    let (ink, plate): (Hsla, Hsla) = if light { (rgb(0x1b1d21).into(), rgba(0xffffffe0).into()) } else { (rgb(0xeef1f5).into(), rgba(0x0c0e12dc).into()) };
+    let (plain, plate): (Hsla, Hsla) = if light { (rgb(0x1b1d21).into(), rgba(0xffffffe0).into()) } else { (rgb(0xeef1f5).into(), rgba(0x0c0e12dc).into()) };
     let mut taken = vec![];
     for m in &map.marks {
         let c = v.to_px(m.at.0, m.at.1, w, h);
         if c.0 < -20. || c.1 < -20. || c.0 > w + 20. || c.1 > h + 20. { continue }
+        let fault = matches!(m.what, What::Fault(_));
+        let ink = if fault || matches!(m.what, What::Over(..)) { crate::theme::color(light, "bad").into() } else { plain };
         let disc = |r: f32| Bounds { origin: point(b.origin.x + px(c.0 - r), b.origin.y + px(c.1 - r)), size: gpui::size(px(2. * r), px(2. * r)) };
-        window.paint_quad(fill(disc(6.), ink).corner_radii(px(6.)));
-        if !matches!(m.what, What::Source(_)) { window.paint_quad(fill(disc(4.), plate.alpha(1.0)).corner_radii(px(4.))); }
+        // (a ring that shows the part at fault inside it)
+        if fault { window.paint_quad(quad(disc(10.), px(10.), transparent_black(), px(2.5), ink, BorderStyle::Solid)); } else { window.paint_quad(fill(disc(6.), ink).corner_radii(px(6.))); }
+        if !fault && !matches!(m.what, What::Source(_)) { window.paint_quad(fill(disc(4.), plate.alpha(1.0)).corner_radii(px(4.))); }
         let (text, th) = (map.mark(m), crate::scale::tpx(16.));
         let tw = say(window, cx, text.clone(), false, ink, None, th) + 8.;
         let at = place(c, (tw, f32::from(th)), w, &mut taken);
@@ -191,8 +198,8 @@ fn say(window: &mut Window, cx: &mut App, text: String, bold: bool, ink: Hsla, a
 fn legend(window: &mut Window, cx: &mut App, map: &Map, b: Bounds<Pixels>, light: bool, up: bool) {
     let c = |n: &str| -> Hsla { crate::theme::color(light, n).into() };
     let (row, pad, tall) = (crate::scale::tpx(15.), px(8.), crate::scale::tpx(136.));
-    let head = [(tf(match map.kind { Kind::Voltage => "gpui.mgmt.power.map.lost", Kind::Current => "gpui.mgmt.power.map.density", Kind::Temperature => "gpui.mgmt.power.map.temperature" }, &[]), c("text")),
-        (if map.kind == Kind::Temperature { tf("gpui.mgmt.thermal.air", &[("c", three(map.air).into())]) } else { map.net.clone() }, c("dim"))];
+    let head = [(tf(match map.kind { Kind::Voltage if !map.case.is_empty() => "gpui.mgmt.cases.at", Kind::Voltage => "gpui.mgmt.power.map.lost", Kind::Current => "gpui.mgmt.power.map.density", Kind::Temperature => "gpui.mgmt.power.map.temperature" }, &[]), c("text")),
+        (if map.kind == Kind::Temperature { tf("gpui.mgmt.thermal.air", &[("c", three(map.air).into())]) } else if !map.case.is_empty() { map.case.clone() } else { map.net.clone() }, c("dim"))];
     let ticks = map.legend();
     let mut wide = 0f32;
     for (i, (t, ink)) in head.iter().enumerate() { wide = wide.max(say(window, cx, t.clone(), i == 0, *ink, None, row)) }
@@ -248,6 +255,14 @@ mod tests {
         assert_eq!((m.kind, m.opacity, m.air), (Kind::Temperature, 0.72, 30.0));
         assert_eq!(m.marks.iter().map(|k| m.mark(k)).collect::<Vec<_>>(), ["U1 ≈ 52 °C", "≈ 53 °C"]);
         assert!(Map::read(&answer("weather")).is_none(), "a kind of map this client does not know");
+    }
+    #[test] fn netmap_of_a_case_names_the_fault_and_what_is_past_its_limit() {
+        let mut v = answer("voltage");
+        v["net"] = json!(""); v["case"] = json!("C1 shorted");
+        v["marks"] = json!([{"at": [0, 0], "pad": "C1", "fault": true}, {"at": [0, 0], "pad": "U3", "over": 8.4, "limit": 2.0, "unit": "W"}, {"at": [0, 0], "pad": "C2", "over": -12.0, "limit": -1.0, "unit": "V"}, {"at": [0, 0], "pad": "VCC", "volts": 0.5, "amps": 0.75}]);
+        let m = Map::read(&v).unwrap();
+        assert_eq!((m.case.as_str(), &m.marks[0].what), ("C1 shorted", &What::Fault("C1".into())));
+        assert_eq!(m.marks[1..].iter().map(|k| m.mark(k)).collect::<Vec<_>>(), ["U3 8.4 W > 2 W", "C2 -12 V < -1 V", "VCC 500 mV"]);
     }
     #[test] fn netmap_is_of_the_live_board_alone() {
         for (k, on) in [("0|/p/b.kicad_pcb", true), ("5|/p/b.kicad_pcb", true), ("1|/p/b.kicad_sch", false), ("0|/p/b.kicad_pcb|diff\nHEAD", false), ("", false)] { assert_eq!(fits(k), on, "{k}") }

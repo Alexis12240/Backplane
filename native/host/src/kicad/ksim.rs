@@ -34,13 +34,15 @@ pub const OPS: &[(&str, bool, &str, &str)] = &[
     ("run", false, "{run: \".tran 1u 10m\" | true, set?: {R1: \"2k\", \"V1.dc\": 3.3}, signals?, measures?, waves?, directives?, options?, tstart?, max_points?, max_run_points?, retry?, netlist?, log?, timeout?, show?}",
         "run an analysis (true: the saved one) and answer operating-point values, measures and a line per signal; `set` values are for this run only; `waves: true` (or a point count) adds each signal as a few points; `directives` are netlist lines for this run (.options, .ic, .include, .model), `options` KiCad's netlist options ({save_all_currents: false}); a transient that does not converge is tried again with gear, looser tolerances, then a smaller step (`needed` says which; `retry: false` leaves it); a long transient: `tstart: \"8m\"` keeps only the data from then on (measure the end of a run this way), `timeout` is its limit in seconds (120; the run is stopped there and the answer says how far it was), 200000 points of each signal are read (`thinned` says so; `max_points` for more)"),
     ("loopgain", false, "{loopgain: \"U1.2\", run?: \".ac dec 50 1 100meg\", set?, directives?, waves?}", "a feedback loop's gain, broken at a pin (reference.pin number) in the netlist only: crossover frequency, phase margin, gain margin and DC loop gain (Tian's method: voltage and current injection combined, the operating point kept); `waves` adds the curve"),
+    ("case", false, "{case: name, directives?, set?, at?: {device: [pad, pad]}, fault?: refs, limits?: [{part, amps | watts, source} | {pad, to?, volts: [least, most], source}], note?}",
+        "put the circuit's operating point on the board: an .op with the current into every pin that has a model, kept in the Power panel beside the design, which paints each net's volts and the current's way over the copper and names what is past its limit. First the circuit as it should be (no `fault`), then one case a fault, the fault in `directives` or `set` as for a run and the faulted parts in `fault`. `at` says which pads each device of the directives touches, its first node first (a supply V: [the pad at +, the pad at -]). A limit needs the `source` it was read in (datasheet, revision, line); `note` says where the models come from and what is assumed. The schematic and its board must have the same nets"),
     ("sweep", false, "{sweep: \"R1\" | \"V1.dc\" | {param: name}, values | from, to, steps?, log? | series, run, measures, set?}", "one run per value, the measures as a table; nothing is written"),
     ("tune", false, "{tune: \"R1\", measure, target, from, to, series?, tol?, max_runs?, run, set?, write?}", "the value that brings a measure to its target (a search over runs), from an E series when named; `write: true` puts it on the schematic"),
     ("stats", false, "{stats: true | {thread?}}", "the simulation log's totals: actions, runs, ngspice time, failures, answer sizes and token cost per turn"),
 ];
-const OP_NAMES: &str = "models, model, exclude, include, import, source, probe, analysis, run, loopgain, sweep, tune, stats";
+const OP_NAMES: &str = "models, model, exclude, include, import, source, probe, analysis, run, loopgain, case, sweep, tune, stats";
 /// The op's name: the key that says what it is. A tune and a sweep carry a `run` of their own, so they are looked for first.
-pub fn verb(op: &Value) -> &'static str { let Some(o) = op.as_object() else { return "" }; ["tune", "sweep", "loopgain"].into_iter().find(|v| o.contains_key(*v)).or_else(|| OPS.iter().find(|v| o.contains_key(v.0)).map(|v| v.0)).unwrap_or("") }
+pub fn verb(op: &Value) -> &'static str { let Some(o) = op.as_object() else { return "" }; ["tune", "sweep", "loopgain", "case"].into_iter().find(|v| o.contains_key(*v)).or_else(|| OPS.iter().find(|v| o.contains_key(v.0)).map(|v| v.0)).unwrap_or("") }
 /// Whether the ops change the design (its schematic, its saved analysis, its model files): what takes the document's lock and waits for the person.
 pub fn writes(ops: &Value) -> bool {
     ops.as_array().into_iter().flatten().any(|o| match verb(o) { "tune" => o["write"] == true, "import" => !o["to"].is_null(), "analysis" => o["analysis"] != true, "probe" | "model" | "exclude" | "include" | "source" => true, _ => false })
@@ -52,6 +54,8 @@ pub fn measure_names() -> String { kw::MEASURES.iter().map(|m| m.0).collect::<Ve
 /// models (each with what the lookup calls it), the time, and the simulation log to read for `stats`.
 #[derive(Clone, Debug, Default)]
 pub struct Ctx { pub project_dir: PathBuf, pub libs: Vec<(PathBuf, &'static str)>, pub now: u64, pub log: Option<PathBuf>,
+    /// The schematic's board, for the op `case`.
+    pub board: PathBuf,
     /// The person's KiCad has the project: a `run` is shown in its Simulator unless the op says `show: false` (a sweep's and a tune's runs never are).
     pub gui: bool,
     /// Stops a run this call started and can no longer wait for (the turn was interrupted and the call dropped): StopSimulation's message.
@@ -136,6 +140,8 @@ fn names_of(resp: &Value) -> String {
     let mut n: Vec<&str> = resp["vectors"].as_array().into_iter().flatten().chain(resp["values"].as_array().into_iter().flatten()).map(|v| if s(v, "signal").is_empty() { s(v, "name") } else { s(v, "signal") }).filter(|x| !x.is_empty()).collect();
     n.dedup(); let more = n.len().saturating_sub(16); format!("{}{}", n.iter().take(16).copied().collect::<Vec<_>>().join(", "), if more > 0 { format!(" and {more} more") } else { String::new() })
 }
+/// A single value of a run. KiCad's JSON leaves a zero out (proto3), and writes what is no number as text ("NaN").
+fn single(v: &Value) -> f64 { if v["value"].is_null() { 0.0 } else { v["value"].as_f64().unwrap_or(f64::NAN) } }
 /// One signal of a run over its axis: a vector, a single value (an operating point) as one point, or `A/B`, `A-B` of two.
 pub fn sig_of(resp: &Value, expr: &str) -> Result<Sig, String> {
     if let Some((l, op, r)) = split_expr(expr) {
@@ -152,7 +158,7 @@ pub fn sig_of(resp: &Value, expr: &str) -> Result<Sig, String> {
         let im = (v["complex"] == true || v["imag"].as_array().is_some_and(|i| !i.is_empty())).then(|| { let mut i = floats(&v["imag"]); i.resize(y.len(), 0.0); i });
         return Ok(Sig { x, y, im, log: s(ax, "kind") == "VK_FREQUENCY" })
     }
-    if let Some(v) = resp["values"].as_array().into_iter().flatten().find(|v| same_signal(expr, v)) { return Ok(Sig::real(vec![0.0], vec![v["value"].as_f64().unwrap_or(f64::NAN)])) }
+    if let Some(v) = resp["values"].as_array().into_iter().flatten().find(|v| same_signal(expr, v)) { return Ok(Sig::real(vec![0.0], vec![single(v)])) }
     Err(format!("no `{expr}` in this run; it has {}", names_of(resp)))
 }
 
@@ -467,6 +473,57 @@ impl Sim<'_> {
         let raw = meas.iter().filter_map(|(_, m)| match m { Meas::Raw(t) => Some(t.clone()), _ => None }).collect();
         Ok((command, overrides_of(&op["set"])?, meas, signals, raw))
     }
+    /// The op `case` (kicad/cases.rs): the operating point with an ammeter in every modelled pin that is on the board.
+    async fn case(&mut self, op: &Value) -> Result<Value, String> {
+        use super::{cases, formal::extract};
+        if s(op, "case").trim().is_empty() { return Err("case is its name, as the person reads it in the Power panel: {case: \"C1 shorted\", ...}".into()) }
+        let limits = cases::limits(op)?;
+        let file = self.ctx.board.clone();
+        if !file.is_file() { return Err("this schematic has no board beside it to show a case on".into()) }
+        let b = tokio::task::spawn_blocking(move || std::fs::read(&file).ok().and_then(|t| extract::pcb(&t))).await.ok().flatten().ok_or("the board is not a finished .kicad_pcb")?;
+        let placed = cases::placed(op, &b)?;
+        let all = self.models(&[], false).await?;
+        let refs = all["models"].as_array().into_iter().flatten().filter(|m| !has_error(m) && m["exclude_from_sim"] != true && m["dnp"] != true).map(|m| s(m, "reference").to_string()).collect();
+        let pads = cases::pads_of(&b, &refs);
+        if pads.is_empty() { return Err("no part with a model has a pad on the board".into()) }
+        let breaks: Vec<Value> = pads.iter().filter_map(|(p, _)| p.rsplit_once('.')).map(|(r, pin)| json!({"reference": r, "pin": pin, "insert": "Vcase_{name} {net} {pin} dc 0"})).collect();
+        let fixed = overrides_of(&op["set"])?;
+        let nl = self.call("GetSimulationNetlist", json!({"document": self.doc, "command": ".op", "overrides": fixed, "directives": op["directives"].as_array().cloned().unwrap_or_default(), "breaks": breaks})).await?;
+        let broken: Vec<&Value> = nl["broken"].as_array().into_iter().flatten().collect();
+        // each pin's ammeter, and the node its net is
+        let (mut meters, mut nodes) = (vec![], std::collections::BTreeMap::<String, String>::new());
+        for (pad, net) in &pads {
+            let (r, pin) = pad.rsplit_once('.').unwrap_or((pad, ""));
+            let Some(k) = broken.iter().find(|k| s(k, "reference") == r && s(k, "pin") == pin && !s(k, "pin_node").is_empty()) else {
+                let why: Vec<String> = nl["problems"].as_array().into_iter().flatten().map(kp::problem_line).collect();
+                return Err(format!("{pad} is on the board and not in the simulated schematic{}", if why.is_empty() { String::new() } else { format!(": {}", why.join("; ")) }))
+            };
+            let node = s(k, "net_node").to_string();
+            if nodes.get(net).is_some_and(|n| *n != node) { return Err(format!("{net} on the board is more than one net of the schematic: update the board from it first")) }
+            nodes.insert(net.clone(), node);
+            meters.push((pad.clone(), net.clone(), s(k, "insert").split_whitespace().next().unwrap_or("").to_string()));
+        }
+        self.breaks = breaks;
+        let r = self.exec(".op", &op["directives"], fixed, &[], &[], op).await; self.breaks.clear(); let r = r?;
+        if s(&r, "status") != "SIM_OK" { return Err(Self::failed(&r)) }
+        let read = |name: &str| sig_of(&r, name).ok().and_then(|g| g.y.first().copied()).filter(|v| v.is_finite());
+        let through = |device: &str| read(&format!("I({device})")).or_else(|| read(&format!("{}#branch", device.to_ascii_lowercase())));
+        let mut nets = std::collections::BTreeMap::new();
+        for (net, node) in &nodes { nets.insert(net.clone(), if node == "0" || node.eq_ignore_ascii_case("gnd") { 0.0 } else { read(node).ok_or(format!("the run has no volts of {net}: {}", names_of(&r)))? }); }
+        let mut at: Vec<(String, String, f64)> = vec![];
+        for (pad, net, meter) in meters { let i = through(&meter).ok_or(format!("the run has no current into {pad}"))?; at.push((pad, net, i)) }
+        for (device, [a, z]) in placed {
+            let i = through(&device).ok_or(format!("the run has no current through {device}: at names the directives' devices"))?;
+            for ((pad, net), i) in [(a, i), (z, -i)] {
+                if !nets.contains_key(&net) { return Err(format!("{pad} is on {net}, where no part has a model: its volts are not known")) }
+                at.push((pad, net, i));
+            }
+        }
+        cases::balanced(&at)?;
+        let case = cases::kept(op, limits, &nets, &at);
+        cases::readable(&case)?;
+        Ok(json!({"case": case}))
+    }
     /// A failed run in one line.
     fn failed(resp: &Value) -> String { format!("{}: {}", kp::status_words(s(resp, "status")), failure_lines(resp).join("; ")) }
 
@@ -590,7 +647,7 @@ impl Sim<'_> {
                     out["points"] = r["points"].clone();
                     // single numbers (an operating point, .tf): the asked ones, else all (forty at most)
                     let vals: Vec<&Value> = r["values"].as_array().into_iter().flatten().filter(|v| asked.is_empty() || asked.iter().any(|a| same_signal(a, v))).collect();
-                    if !vals.is_empty() { out["values"] = Value::Object(vals.iter().take(40).map(|v| ((if s(v, "signal").is_empty() { s(v, "name") } else { s(v, "signal") }).to_string(), r6(v["value"].as_f64().unwrap_or(f64::NAN)))).collect());
+                    if !vals.is_empty() { out["values"] = Value::Object(vals.iter().take(40).map(|v| ((if s(v, "signal").is_empty() { s(v, "name") } else { s(v, "signal") }).to_string(), r6(single(v)))).collect());
                         if vals.len() > 40 { out["more_values"] = json!(vals.len() - 40) } }
                     let (mut lines, mut waves) = (Map::new(), Map::new()); let n = match &op["waves"] { Value::Number(n) => n.as_u64().unwrap_or(40).clamp(4, 400) as usize, Value::Bool(true) => 40, _ => 0 };
                     for a in &asked { match sig_of(&r, a) { Ok(sig) if sig.len() > 1 => { lines.insert(a.clone(), kw::summary(&sig, 4)); if n > 0 { waves.insert(a.clone(), kw::compact(&sig, n, 4)); } }
@@ -611,6 +668,7 @@ impl Sim<'_> {
                 if op["netlist"] == true || (s(&r, "status") == "SIM_NETLIST_ERROR" && op["netlist"] != false && s(&r, "netlist").len() < 4000) { out["netlist"] = r["netlist"].clone() }
                 if op["log"] == true { out["log"] = r["log"].clone() }
                 Ok(json!({"run": out})) }
+            "case" => self.case(op).await,
             "loopgain" => { let at = op["loopgain"].as_str().or(op["loopgain"]["at"].as_str()).ok_or("loopgain names the pin where the loop is cut: \"U1.2\" (reference.pin number)")?;
                 let (reference, pin) = at.rsplit_once('.').ok_or(format!("`{at}`: the loop is cut at a pin, reference.pin number, e.g. \"U1.2\" (an op-amp's inverting input, a regulator's FB pin)"))?;
                 let command = match &op["run"] { Value::String(t) => command_of(t)?, _ => ".ac dec 50 1 100meg".to_string() };
@@ -886,7 +944,7 @@ mod tests {
         fn div(self, o: Cx) -> Cx { let d = o.0 * o.0 + o.1 * o.1; Cx((self.0 * o.0 + self.1 * o.1) / d, (self.1 * o.0 - self.0 * o.1) / d) } }
     fn tmp(tag: &str) -> crate::plat::tmp::TempDir { crate::plat::tmp::dir(&format!("ksim-{tag}")) }
     fn go_in(f: &Fake, dir: &Path, ops: Value) -> (Result<Value, String>, Vec<Value>) {
-        let ctx = Ctx { project_dir: dir.to_path_buf(), libs: vec![], now: 1_800_000_000, log: None, gui: false, stop: None };
+        let ctx = Ctx { project_dir: dir.to_path_buf(), libs: vec![], board: PathBuf::new(), now: 1_800_000_000, log: None, gui: false, stop: None };
         tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(run(f, "/p/t.kicad_sch", &json!({"ops": ops}), &ctx))
     }
     fn go(f: &Fake, ops: Value) -> Value { go_in(f, Path::new("/nonexistent-ksim"), ops).0.unwrap_or_else(|e| panic!("{e}")) }
@@ -972,7 +1030,7 @@ mod tests {
         assert_eq!((got["failed"].as_str(), got["problems"].as_array().unwrap().last().unwrap().as_str()), (Some("the run did not finish in its time"), Some("stopped after 300 s at 42% of the run: give it longer (timeout, in seconds, up to 3600), or make it shorter: start its data later (tstart), a longer maximum step")));
         assert_eq!((sent(&f, "RunSimulation").len(), sent(&f, "RunSimulation")[0]["timeout_ms"].as_u64()), (1, Some(300_000)));
         let mut f = fake(); f.mode = "forever"; let stopped = std::sync::Arc::new(Mutex::new(vec![])); let st = stopped.clone();
-        let ctx = Ctx { project_dir: PathBuf::from("/x"), libs: vec![], now: 0, log: None, gui: false, stop: Some(Stop(std::sync::Arc::new(move |m| st.lock().unwrap().push(m)))) };
+        let ctx = Ctx { project_dir: PathBuf::from("/x"), libs: vec![], board: PathBuf::new(), now: 0, log: None, gui: false, stop: Some(Stop(std::sync::Arc::new(move |m| st.lock().unwrap().push(m)))) };
         let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         let a = json!({"ops": [{"run": ".tran 1u 1m"}]});
         // Drop the call while it is polling, regardless of timer coalescing or host load.
@@ -991,7 +1049,7 @@ mod tests {
         assert_eq!((told.len(), told[0]["run_id"].clone(), sent(&f, "GetSimulationResult").len() > 3), (1, json!("7"), true));
         // a run that ended leaves nothing to stop
         let f = fake(); let stopped = std::sync::Arc::new(Mutex::new(vec![])); let st = stopped.clone();
-        let ctx = Ctx { project_dir: PathBuf::from("/x"), libs: vec![], now: 0, log: None, gui: false, stop: Some(Stop(std::sync::Arc::new(move |m: Value| st.lock().unwrap().push(m)))) };
+        let ctx = Ctx { project_dir: PathBuf::from("/x"), libs: vec![], board: PathBuf::new(), now: 0, log: None, gui: false, stop: Some(Stop(std::sync::Arc::new(move |m: Value| st.lock().unwrap().push(m)))) };
         rt.block_on(run(&f, "/p/t.kicad_sch", &json!({"ops": [{"run": ".op"}]}), &ctx)).0.unwrap(); assert!(stopped.lock().unwrap().is_empty());
     }
 }

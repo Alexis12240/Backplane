@@ -1,13 +1,13 @@
 //! The Power management panel (docs/MANAGEMENT.md, "Power"): for each net asked about with `kicad_copper` (kicad/copper.rs), the volts lost
 //! in its copper, the watts, and its most loaded track or via. The hub keeps the last question of each net, per project
 //! (`<home>/mgmt/power/<digest>.json`: the source pad and the loads, never an answer), and works them all out again when the board is saved.
-//! Published as info `mgmt.power.<digest>`: {badge, board, ask, more, rows, heat, thermal}. `thermal` is the whole board's
+//! Published as info `mgmt.power.<digest>`: {badge, board, ask, more, rows, heat, cases, thermal}. `thermal` is the whole board's
 //! estimated temperature (kicad/thermal.rs). `heat` is the parts asked about with `kicad_heat`
 //! (kicad/heat.rs), kept and worked out the same way: {ask, more, rows}. RPCs: `mgmt.power.show {project, net | ref}` selects the net or part in
 //! the open KiCad and lights it in the viewers; `mgmt.power.map {project, net, kind}` is the net's copper coloured by volts or current (kicad/copper_map.rs),
-//! or without a net the board's temperature, drawn over the board; `mgmt.power.film {project}` is how it gets there over
+//! or without a net the board's temperature, drawn over the board, and with `case` a simulated case (kicad/cases.rs); `mgmt.power.film {project}` is how it gets there over
 //! time, for the 3D view; `mgmt.power.forget {project, net | ref}` drops a row. Pure rules first (`keep`, `row`, `data`), tested.
-use super::{copper::{self, map::{self, Kind}}, embed, heat, thermal, formal::extract, kserve as ks, mgmt, pcb3d, xprobe};
+use super::{cases, copper::{self, map::{self, Kind}}, embed, heat, thermal, formal::extract, kserve as ks, mgmt, pcb3d, xprobe};
 use crate::{api::{Caller, Fut, RpcHandler}, files::reach, hub::Hub};
 use serde_json::{json, Value};
 use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock}, time::Duration};
@@ -15,6 +15,7 @@ use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLo
 /// The nets (and the parts) a project keeps, the loads and warnings a row lists (it counts the other loads), and the published size (the info's own bound is 64 KiB).
 const MAX_NETS: usize = 40;
 const MAX_LOADS: usize = 8;
+const MAX_CASES: usize = 12;
 const MAX_WARNINGS: usize = 4;
 const MAX_BYTES: usize = 60 * 1024;
 /// How long after a client last showed a project its board is still looked at, and how often.
@@ -29,18 +30,24 @@ const ASK_HEAT: &str = "Estimate the temperature of this board's parts in the Po
 
 // ---- the questions kept
 
-/// Which questions: the nets' (`kicad_copper`), or the parts' (`kicad_heat`). In the kept file each kind has its own list, and a question its name.
+/// What the button sends for the faults.
+const ASK_CASES: &str = "Show on this board what happens when something fails: with kicad_sim (its skill, references/faults.md), put the circuit as it should be on the board with the op case, then a case for each fault worth looking at (a shorted capacitor, an overload, the supply reversed). Use the makers' models or their datasheets' numbers, say in each note which parts are assumed, and give every limit with the datasheet it was read in. Ask me about any number you cannot find instead of guessing.";
+
+/// Which questions: the nets' (`kicad_copper`), the parts' (`kicad_heat`), or the simulated cases (`kicad_sim`'s op `case`, kicad/cases.rs). In the kept file each kind has its own list, and a question its name.
 #[derive(Clone, Copy, PartialEq)]
-enum Of { Nets, Parts }
+enum Of { Nets, Parts, Cases }
 impl Of {
-    fn list(self) -> &'static str { match self { Of::Nets => "asks", Of::Parts => "heat" } }
-    fn name(self) -> &'static str { match self { Of::Nets => "net", Of::Parts => "ref" } }
+    fn list(self) -> &'static str { match self { Of::Nets => "asks", Of::Parts => "heat", Of::Cases => "cases" } }
+    fn name(self) -> &'static str {
+        match self { Of::Nets => "net", Of::Parts => "ref", Of::Cases => "case" }
+    }
+    fn most(self) -> usize { if self == Of::Cases { MAX_CASES } else { MAX_NETS }  }
 }
 /// `asks` with this question in place of the last one about the same net or part, newest last, the oldest dropped past MAX_NETS.
 fn keep(of: Of, mut asks: Vec<Value>, q: &Value) -> Vec<Value> {
     asks.retain(|a| a[of.name()] != q[of.name()]);
     asks.push(q.clone());
-    let over = asks.len().saturating_sub(MAX_NETS);
+    let over = asks.len().saturating_sub(of.most());
     asks.drain(..over); asks
 }
 /// A question as it is kept: `kicad_copper`'s own arguments without the path.
@@ -57,7 +64,7 @@ fn change(home: &Path, pro: &str, of: Of, f: impl FnOnce(Vec<Value>) -> Vec<Valu
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let (path, e) = (file(home, pro), |e: std::io::Error| format!("the Power panel's rows could not be kept: {e}"));
     let mut all = json!({"project": pro});
-    for o in [Of::Nets, Of::Parts] { all[o.list()] = json!(load(home, pro, o)) }
+    for o in [Of::Nets, Of::Parts, Of::Cases] { all[o.list()] = json!(load(home, pro, o)) }
     all[of.list()] = json!(f(load(home, pro, of)));
     let text = all.to_string();
     if let Some(d) = path.parent() { std::fs::create_dir_all(d).map_err(e)?; }
@@ -120,15 +127,26 @@ fn heat_data(mut rows: Vec<Value>) -> Value {
         if v.to_string().len() <= MAX_BYTES / 2 || rows.pop().is_none() { return v }
     }
 }
+/// The cases' value: the circuit as it should be first, the faults in the order they were asked. At most a third of what the panel may publish.
+fn case_data(mut rows: Vec<Value>) -> Value {
+    rows.sort_by_key(|r| r["base"] != true);
+    let all = rows.len();
+    loop {
+        let v = json!({"ask": ASK_CASES, "more": all - rows.len(), "rows": rows});
+        if v.to_string().len() <= MAX_BYTES / 3 || rows.pop().is_none() { return v }
+    }
+}
 /// The panel's value: what needs the person first (errors, then the most loaded nets), what was not worked out last. Past MAX_BYTES the
 /// rows lose their warnings and all but the worst load, then the last rows go (`more` counts them).
-fn data(board: &str, mut rows: Vec<Value>, parts: Vec<Value>) -> Value {
+fn data(board: &str, mut rows: Vec<Value>, parts: Vec<Value>, cases: Vec<Value>) -> Value {
     let rank = |r: &Value| match r["status"].as_str() { Some("error") => 0, Some("computed") => 1, _ => 2 };
     rows.sort_by(|a, b| rank(a).cmp(&rank(b)).then(b["load"].as_f64().unwrap_or(0.0).total_cmp(&a["load"].as_f64().unwrap_or(0.0))).then_with(|| a["net"].as_str().cmp(&b["net"].as_str())));
     let bad = rows.iter().chain(&parts).any(|r| r["tone"] == "bad");
     let n = rows.iter().chain(&parts).filter(|r| r["tone"] == "bad" || r["tone"] == "warn").count();
-    let (all, heat) = (rows.len(), heat_data(parts));
-    let make = |rows: &[Value]| json!({"heat": heat, "badge": {"n": n, "tone": if bad { "bad" } else if n > 0 { "warn" } else { "" }}, "board": board, "ask": ASK, "more": all - rows.len(), "rows": rows});
+    // a fault that takes parts past their limits is what a fault does; the circuit as it should be is not to
+    let n = n + cases.iter().filter(|c| c["base"] == true && c["tone"] == "bad").count();
+    let (all, heat, cases) = (rows.len(), heat_data(parts), case_data(cases));
+    let make = |rows: &[Value]| json!({"heat": heat, "cases": cases, "badge": {"n": n, "tone": if bad { "bad" } else if n > 0 { "warn" } else { "" }}, "board": board, "ask": ASK, "more": all - rows.len(), "rows": rows});
     let mut v = make(&rows);
     if v.to_string().len() > MAX_BYTES {
         for r in &mut rows {
@@ -184,6 +202,24 @@ fn temperatures(pcb: &str, parts: &[Value], nets: &Made, had: Warm) -> Option<(V
     Some((rows, Warm { of, row, map: map.map(|m| Arc::new(m.to_string())), ask: Arc::new(ask), film: None }))
 }
 
+/// The cases worked out on a board, by what they rest on; those `had` of the same board are not worked out again.
+type Cases = HashMap<String, Arc<cases::Solved>>;
+fn case_key(c: &Value) -> String { json!([c["nets"], c["pads"]]).to_string() }
+/// The rows of the cases, each against the first one without a fault. `sch`: the schematics as they are now. None: the file is not a finished board.
+fn case_rows(pcb: &str, kept: &[Value], sch: &str, had: &Cases) -> Option<(Vec<Value>, Cases)> {
+    let mut b = None;
+    let mut made = Cases::new();
+    for c in kept {
+        let key = case_key(c);
+        if made.contains_key(&key) { continue }
+        if let Some(s) = had.get(&key) { made.insert(key, s.clone()); continue }
+        if b.is_none() { b = Some(extract::pcb(&std::fs::read(pcb).ok()?)?) }
+        made.insert(key, Arc::new(cases::solve(b.as_ref()?, c)));
+    }
+    let base = kept.iter().find(|c| c["fault"].as_array().is_none_or(|f| f.is_empty()));
+    Some((kept.iter().map(|c| cases::row(c, &made[&case_key(c)], base, c["sch"] != sch)).collect(), made))
+}
+
 /// How the board of the last temperature warms (thermal::film), as JSON text. Kept when no part's size was missing: the 3D view may still be
 /// converting the models that say them.
 fn film(pro: &str, cli: &str) -> Result<Arc<String>, String> {
@@ -214,7 +250,7 @@ static SHOWN: OnceLock<Mutex<HashMap<String, Shown>>> = OnceLock::new();
 fn shown() -> &'static Mutex<HashMap<String, Shown>> { SHOWN.get_or_init(Default::default) }
 /// Each project's questions as last worked out, and the stamp of the board they are of: the maps are made with the rows, so a press draws one at once.
 #[derive(Clone, Default)]
-struct Worked { stamp: String, made: Made, warm: Warm }
+struct Worked { stamp: String, made: Made, warm: Warm, kept: Vec<Value>, cases: Cases }
 /// The board's temperature as last worked out: what it was worked out from, what the panel says of it, and its map as JSON text.
 #[derive(Clone, Default)]
 struct Warm { of: String, row: Value, map: Option<Arc<String>>, ask: Arc<thermal::Ask>, /** how it warms, once asked for and every part's size was known */ film: Option<Arc<String>> }
@@ -227,6 +263,19 @@ fn board(pro: &str) -> (String, String) {
     let stamp = std::fs::metadata(&pcb).map(|m| format!("{}:{:?}", m.len(), m.modified().ok())).unwrap_or_default();
     if stamp.is_empty() { (String::new(), stamp) } else { (pcb, stamp) }
 }
+/// The schematics beside a project: their size and time, or (`read`) a digest of what they say.
+fn schematics(pro: &str, read: bool) -> String {
+    let mut all: Vec<PathBuf> = Path::new(pro).parent().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "kicad_sch")).collect();
+    all.sort();
+    if read { return ks::digest(&all.iter().filter_map(|p| std::fs::read(p).ok()).map(|t| String::from_utf8_lossy(&t).into_owned()).collect::<String>()) }
+    all.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| format!("{}:{:?},", m.len(), m.modified().ok())).collect()
+}
+/// The board's stamp, and the schematics' after it; "" without a board.
+fn stamps(pro: &str) -> (String, String, String) {
+    let (pcb, stamp) = board(pro);
+    let all = if stamp.is_empty() { String::new() } else { format!("{stamp}/{}", schematics(pro, false)) };
+    (pcb, stamp, all)
+}
 /// Works the panel out and publishes it, unless what is published already is of this board and these questions. One at a time: a board is
 /// read whole, and a second look then finds the first one's answer.
 async fn publish(hub: &Arc<Hub>, pro: &str) {
@@ -237,15 +286,17 @@ async fn publish(hub: &Arc<Hub>, pro: &str) {
     let made = reach::apart(super::canonical::folder_of(pro), move || async move {
         tokio::task::spawn_blocking(move || {
             let (asks, parts) = (load(&home, &p, Of::Nets), load(&home, &p, Of::Parts));
-            let (pcb, stamp) = board(&p);
-            let now = format!("{stamp}|{}", json!([asks, parts]));
+            let kept = load(&home, &p, Of::Cases);
+            let (pcb, stamp, all) = stamps(&p);
+            let now = format!("{all}|{}", json!([asks, parts, kept]));
             if now == was { return None }
             let had = worked().lock().unwrap().get(&p).filter(|w| w.stamp == stamp).cloned().unwrap_or_default();
             let made = if asks.is_empty() || pcb.is_empty() { Made::new() } else { answers(&pcb, &asks, &had.made)? };
             let (hot, warm) = if (asks.is_empty() && parts.is_empty()) || pcb.is_empty() { Default::default() } else { temperatures(&pcb, &parts, &made, had.warm)? };
-            let mut v = data(&pcb, made.values().map(|a| a.row.clone()).collect(), hot);
+            let (rows, cases) = if kept.is_empty() || pcb.is_empty() { Default::default() } else { case_rows(&pcb, &kept, &schematics(&p, true), &had.cases)? };
+            let mut v = data(&pcb, made.values().map(|a| a.row.clone()).collect(), hot, rows);
             v["thermal"] = warm.row.clone();
-            worked().lock().unwrap().insert(p, Worked { stamp, made, warm });
+            worked().lock().unwrap().insert(p, Worked { stamp, made, warm, kept, cases });
             Some((now, v))
         }).await.ok().flatten()
     }).await;
@@ -282,7 +333,7 @@ pub fn start(hub: &Arc<Hub>) {
             let pros: Vec<String> = { let mut m = shown().lock().unwrap(); m.retain(|_, s| now.saturating_sub(s.at) < WATCH_MS); worked().lock().unwrap().retain(|p, _| m.contains_key(p)); m.keys().cloned().collect() };
             for pro in pros {
                 let p = pro.clone();
-                let Ok(Ok((_, stamp))) = reach::apart(super::canonical::folder_of(&pro), move || async move { tokio::task::spawn_blocking(move || board(&p)).await }).await else { continue };
+                let Ok(Ok((.., stamp))) = reach::apart(super::canonical::folder_of(&pro), move || async move { tokio::task::spawn_blocking(move || stamps(&p)).await }).await else { continue };
                 if shown().lock().unwrap().get_mut(&pro).is_some_and(|s| due(s, &stamp)) { publish(&hub, &pro).await }
             }
         }
@@ -323,6 +374,29 @@ pub async fn heat_tool(hub: &Arc<Hub>, a: &Value) -> (bool, Value) {
     if let Ok(q) = heat::ask(a) { remember(hub, a["path"].as_str().unwrap_or(""), Of::Parts, heat::kept(&q), &mut v).await }
     (ok, v)
 }
+/// Keeps the cases a `kicad_sim` call worked out, `pro` its project; the answer says of each what the simulation found, and the panel has the rest.
+pub async fn remember_cases(hub: &Arc<Hub>, pro: &str, v: &mut Value) {
+    let Some(done) = v["results"].as_array_mut() else { return };
+    let mut new = vec![];
+    for r in done.iter_mut().filter(|r| r["case"].is_object()) {
+        let c = r["case"].take();
+        let mut row = cases::row(&c, &Default::default(), None, false);
+        for k in ["base", "copper", "copper_over", "left_out", "past", "stale", "tone", "more", "note"] { if let Some(o) = row.as_object_mut() { o.remove(k); } }
+        r["case"] = row;
+        new.push(c);
+    }
+    if new.is_empty() || crate::copy::on() { return }
+    let dir = Path::new(pro).parent().and_then(|p| p.to_str()).unwrap_or("").to_string();
+    if !super::known_root(hub, &dir, "").await { return }
+    let (home, p) = (hub.cfg.home.clone(), pro.to_string());
+    let said = match tokio::task::spawn_blocking(move || {
+        let sch = schematics(&p, true);
+        change(&home, &p, Of::Cases, |mut all| { for mut c in new { c["sch"] = json!(sch); all = keep(Of::Cases, all, &c) } all })
+    }).await { Ok(Ok(())) => json!("the cases are on the board, in the Power panel"), Ok(Err(e)) => json!(e), Err(_) => return };
+    v["panel"] = said;
+    let (h, p) = (hub.clone(), pro.to_string());
+    tokio::spawn(async move { publish(&h, &p).await });
+}
 
 async fn request(hub: &Arc<Hub>, method: &str, p: &Value) -> Result<Value, String> {
     let pro = embed::resolve_pro_apart(p["project"].as_str().unwrap_or("")).await?;
@@ -332,7 +406,20 @@ async fn request(hub: &Arc<Hub>, method: &str, p: &Value) -> Result<Value, Strin
     if method == "mgmt.power.map" {
         // `net` is left out for the temperature, which is the whole board's
         let (net, kind) = (p["net"].as_str().unwrap_or(""), p["kind"].as_str().unwrap_or(""));
-        show(&pro); publish(hub, &pro).await; // nothing to do when the board and the questions are those published
+        show(&pro); publish(hub, &pro).await;
+        if let Some(name) = p["case"].as_str().filter(|n| !n.is_empty()) {
+            let kind = Kind::of(kind).ok_or("a case's map is of voltage or current")?;
+            let (kept, made) = worked().lock().unwrap().get(&pro).map(|w| (w.kept.clone(), w.cases.clone())).unwrap_or_default();
+            let n = name.to_string();
+            let v = tokio::task::spawn_blocking(move || {
+                let all: Vec<_> = kept.iter().filter_map(|c| Some((c, made.get(&case_key(c))?.clone()))).collect();
+                cases::draw(&all, &n, kind)
+            }).await.map_err(|e| e.to_string())?;
+            let mut v = v.ok_or_else(|| format!("{name} has no map: its copper is not worked out"))?;
+            v["project"] = p["project"].clone();
+            return Ok(v)
+        }
+        // nothing to do when the board and the questions are those published
         let text = {
             let all = worked().lock().unwrap();
             let w = all.get(&pro);
@@ -354,11 +441,18 @@ async fn request(hub: &Arc<Hub>, method: &str, p: &Value) -> Result<Value, Strin
         v["project"] = p["project"].clone();
         return Ok(v)
     }
-    let (of, name) = named(Of::Nets).or_else(|| named(Of::Parts)).ok_or("net or ref is missing")?;
+    let (of, name) = named(Of::Nets).or_else(|| named(Of::Parts)).or_else(|| named(Of::Cases)).ok_or("net, ref or case is missing")?;
     if crate::copy::on() { return Err("a hub on a copied log (BACKPLANE_COPY=1) does not control GUI KiCad or change the panel".into()) }
     if method == "mgmt.power.show" {
-        let names = match of { Of::Nets => "nets", Of::Parts => "references" };
-        return xprobe::select(hub, &json!({"project": pro, names: [name], "zoom": true, "quick": true})).await
+        let names = if of == Of::Nets { "nets" } else { "references" };
+        let mut what = json!([name]);
+        if of == Of::Cases { // the parts at fault
+            let (home, q) = (hub.cfg.home.clone(), pro.clone());
+            let all = tokio::task::spawn_blocking(move || load(&home, &q, of)).await.map_err(|e| e.to_string())?;
+            what = all.into_iter().find(|c| c["case"] == name.as_str()).map(|c| c["fault"].clone()).unwrap_or_default();
+            if what.as_array().is_none_or(|w| w.is_empty()) { return Ok(json!({})) }
+        }
+        return xprobe::select(hub, &json!({"project": pro, names: what, "zoom": of != Of::Cases, "quick": true})).await
     }
     let (home, q) = (hub.cfg.home.clone(), pro.clone());
     tokio::task::spawn_blocking(move || change(&home, &q, of, |mut asks| { asks.retain(|a| a[of.name()] != name.as_str()); asks })).await.map_err(|e| e.to_string())??;

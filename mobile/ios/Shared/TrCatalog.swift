@@ -5540,6 +5540,23 @@ gpui.mgmt.power.map.lost	Volts lost	失われた電圧	Voltaje perdido
 gpui.mgmt.power.map.density	Current density	電流密度	Densidad de corriente
 gpui.mgmt.power.map.kicad	The map is on Backplane's own board view: KiCad's window does not show it.	マップは Backplane 自身の基板ビューに表示されます。KiCad のウィンドウには出ません。	El mapa se ve en la placa de Backplane: la ventana de KiCad no lo muestra.
 gpui.mgmt.power.map.temperature	Estimated temperature	推定温度	Temperatura estimada
+gpui.mgmt.cases.title	Simulated cases	シミュレーションした状態	Casos simulados
+gpui.mgmt.cases.none	No case yet: how the circuit works, and what each fault does to it.	まだありません: 回路の正常な動作と、各故障の影響を表示します。	Aún no hay casos: cómo funciona el circuito y qué le hace cada fallo.
+gpui.mgmt.cases.fine	Within limits	上限内	Dentro de los límites
+gpui.mgmt.cases.past	{n, plural, one {# past its limit} other {# past their limits}}	{n, plural, other {上限超過: #}}	{n, plural, one {# fuera de su límite} other {# fuera de su límite}}
+gpui.mgmt.cases.was	Without fault	故障なし	Sin fallo
+gpui.mgmt.cases.now	With fault	故障時	Con fallo
+gpui.mgmt.cases.volts	Voltage	電圧	Voltaje
+gpui.mgmt.cases.part	Part	部品	Pieza
+gpui.mgmt.cases.amps	Current	電流	Corriente
+gpui.mgmt.cases.watts	Power	電力	Potencia
+gpui.mgmt.cases.limit.most	{what}: {value}, at most {limit}	{what}: {value}、上限 {limit}	{what}: {value}, máximo {limit}
+gpui.mgmt.cases.limit.least	{what}: {value}, at least {limit}	{what}: {value}、下限 {limit}	{what}: {value}, mínimo {limit}
+gpui.mgmt.cases.left	{net} is not drawn: {why}	{net} は描画されません: {why}	{net} no se dibuja: {why}
+gpui.mgmt.cases.stale	The schematic changed after this was simulated. Ask the agent to simulate it again.	この後に回路図が変更されました。エージェントに再シミュレーションを依頼してください。	El esquemático cambió después de esta simulación. Pide al agente que la repita.
+gpui.mgmt.cases.assumed	Simulated, not measured: steady state, with the parts that have a model. A part past its limit is shown as if it still worked.	実測ではなくシミュレーションです: モデルのある部品のみの定常状態。上限を超えた部品も動作し続けるものとして表示します。	Simulado, no medido: estado estable, solo con las piezas que tienen modelo. Una pieza fuera de su límite se muestra como si siguiera funcionando.
+gpui.mgmt.cases.at	Volts at each point	各点の電圧	Voltaje en cada punto
+gpui.mgmt.cases.fault	Fault: {what}	故障: {what}	Fallo: {what}
 gpui.mgmt.thermal.title	Estimated temperature of the board	基板の推定温度	Temperatura estimada de la tarjeta
 gpui.mgmt.thermal.hottest	Hottest point	最も熱い点	Punto más caliente
 gpui.mgmt.thermal.range	Between {lo} and {hi} °C, by how well still air cools it	{lo}～{hi} °C（静止空気の冷え方による）	Entre {lo} y {hi} °C, según cuánto enfríe el aire quieto
@@ -10851,6 +10868,21 @@ export10.why.runtime	KiCad 10 export needs a healthy Backplane KiCad runtime wit
 
     /// gpui.mgmt.heat.limit.yes = Over its limit of {limit} °C
     static func gpui_mgmt_heat_limit_yes(limit: String) -> String { f("gpui.mgmt.heat.limit.yes", ["limit": limit]) }
+
+    /// gpui.mgmt.cases.past = {n, plural, one {# past its limit} other {# past their limits}}
+    static func gpui_mgmt_cases_past(n: Int) -> String { f("gpui.mgmt.cases.past", ["n": String(n)]) }
+
+    /// gpui.mgmt.cases.limit.most = {what}: {value}, at most {limit}
+    static func gpui_mgmt_cases_limit_most(what: String, value: String, limit: String) -> String { f("gpui.mgmt.cases.limit.most", ["what": what, "value": value, "limit": limit]) }
+
+    /// gpui.mgmt.cases.limit.least = {what}: {value}, at least {limit}
+    static func gpui_mgmt_cases_limit_least(what: String, value: String, limit: String) -> String { f("gpui.mgmt.cases.limit.least", ["what": what, "value": value, "limit": limit]) }
+
+    /// gpui.mgmt.cases.left = {net} is not drawn: {why}
+    static func gpui_mgmt_cases_left(net: String, why: String) -> String { f("gpui.mgmt.cases.left", ["net": net, "why": why]) }
+
+    /// gpui.mgmt.cases.fault = Fault: {what}
+    static func gpui_mgmt_cases_fault(what: String) -> String { f("gpui.mgmt.cases.fault", ["what": what]) }
 
     /// gpui.mgmt.thermal.range = Between {lo} and {hi} °C, by how well still air cools it
     static func gpui_mgmt_thermal_range(lo: String, hi: String) -> String { f("gpui.mgmt.thermal.range", ["lo": lo, "hi": hi]) }

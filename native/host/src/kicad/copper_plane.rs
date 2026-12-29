@@ -286,7 +286,8 @@ impl Whole<'_> {
         if size(sheets) > MOST { return Err(format!("the planes are too detailed to mesh ({} triangles)", size(sheets))) }
         let (mut net, mut vs) = (vec![], sheets.iter().map(|s| vec![0.0; s.pts.len()]).collect::<Vec<_>>());
         self.pass(sheets, ROUGH, &mut net, &mut vs)?;
-        let moved = |a: &[f64], b: &[f64]| loads.iter().map(|l| ((b[*l] - a[*l]) / b[*l]).abs()).fold(0.0, f64::max);
+        // (a load that is all but at the source's volts, among others that are not, is held to a thousandth of the farthest one's)
+        let moved = |a: &[f64], b: &[f64]| { let far = loads.iter().map(|l| b[*l].abs()).fold(0.0, f64::max) / 1e3; loads.iter().map(|l| (b[*l] - a[*l]).abs() / b[*l].abs().max(far)).fold(0.0, f64::max) };
         loop {
             // finer where the most is wrong: the worst triangles that make up four fifths of it, until a round changes little
             let mut calm = false;

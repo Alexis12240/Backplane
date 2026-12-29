@@ -390,6 +390,7 @@ export interface PowerInfo {
   more?: number;
   rows?: PowerRow[];
   heat?: { ask?: string; more?: number; rows?: HeatRow[] };
+  cases?: { ask?: string; more?: number; rows?: CaseRow[] };
   /** Null while nothing that gives off heat was asked about. */
   thermal?: BoardHeat | null;
 }
@@ -408,6 +409,28 @@ export interface BoardHeat {
   left_out?: string[];
   left_out_more?: number;
   warnings?: string[];
+}
+
+/** A simulated case on the board (native/host/src/kicad/cases.rs): the circuit as it should be (`base`), or with a fault. */
+export interface CaseRow {
+  case: string;
+  base?: boolean;
+  fault?: string[];
+  note?: string;
+  tone?: "" | "bad" | "faint";
+  stale?: boolean;
+  /** How many of its limits it is past, the copper's as one. */
+  past?: number;
+  nets?: Array<{ net: string; volts: number; was?: number }>;
+  parts?: Array<{ ref: string; amps: number; watts: number; was_amps?: number; was_watts?: number }>;
+  limits?: Array<{ what: string; unit: string; value: number; least?: number | null; most?: number | null; source: string; over: boolean }>;
+  copper?: { what: string; net: string; amps: number; limit_amps: number } | null;
+  copper_over?: number;
+  left_out?: Array<{ net: string; why: string }>;
+}
+/** The end of a limit that a value is held to: the least it may be when it is under that, else the most. */
+export function limitEnd(l: { value: number; least?: number | null; most?: number | null }): { least: boolean; limit: number } {
+  return typeof l.least === "number" && (l.value < l.least || typeof l.most !== "number") ? { least: true, limit: l.least } : { least: false, limit: l.most ?? 0 };
 }
 
 /** What a part's estimate needs, by the ids the hub names a gap with. */

@@ -1,5 +1,6 @@
 // The map of a net the hub solved (native/host/src/kicad/copper_map.rs), or of the board's temperature (thermal.rs), painted over the board: filled outlines by layer and colour step. The hub
 // decides the steps, the colours and the shapes; here is only the paint, and what the marks say.
+import { t } from "../i18n";
 import { inUnit, threeDigits } from "../units";
 
 export interface NetMapMark {
@@ -14,11 +15,18 @@ export interface NetMapMark {
   /** The densest current, A/mm², or the hottest point, °C. */
   peak?: number;
   layer?: number;
+  /** Of a simulated case: the part at fault; or one past its limit, with the value (`over`), the limit and their unit. */
+  fault?: boolean;
+  over?: number;
+  limit?: number;
+  unit?: string;
 }
 
 export interface NetMap {
   /** Empty for the temperature, which is the whole board's. */
   net: string;
+  /** The simulated case it is of, a whole circuit: its volts are those each point is at. */
+  case?: string;
   kind: "voltage" | "current" | "temperature";
   /** Where each colour begins: volts, A/mm² or °C. So many that they read as one ramp. */
   steps: number[];
@@ -70,6 +78,8 @@ export function mapTicks(map: NetMap): Array<{ at: number; text: string }> {
 
 /** What a mark says: the pad, and at a load the volts lost on the way to it or the amps it draws; a part, and how hot the board is under it. */
 export function markText(map: NetMap, m: NetMapMark): string {
+  if (m.fault) return t("gpui.mgmt.cases.fault", "Fault: {what}", { what: m.pad ?? "" });
+  if (typeof m.over === "number") return `${m.pad ?? ""} ${inUnit(m.over, m.unit ?? "")} ${m.over < (m.limit ?? 0) ? "<" : ">"} ${inUnit(m.limit ?? 0, m.unit ?? "")}`;
   if (map.kind === "temperature") return `${m.pad ?? ""} ≈ ${Math.round(m.celsius ?? m.peak ?? 0)} °C`.trim();
   if (typeof m.peak === "number") return mapValue(map, m.peak);
   if (m.source) return m.pad ?? "";
@@ -113,17 +123,18 @@ export function paintNetMap(ctx: CanvasRenderingContext2D, map: NetMap, layers: 
 
   // the source, the loads and the peak: a ring each, its name beside it, moved down past the names already there
   ctx.save();
-  const ink = light ? "#1b1d21" : "#eef1f5", plate = light ? "rgba(255,255,255,0.88)" : "rgba(12,14,18,0.86)";
+  const plain = light ? "#1b1d21" : "#eef1f5", bad = light ? "#c93434" : "#f06a6a", plate = light ? "rgba(255,255,255,0.88)" : "rgba(12,14,18,0.86)";
   ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
   ctx.textBaseline = "middle";
   const taken: Array<[number, number, number, number]> = [];
   for (const m of map.marks) {
     const x = (m.at[0] - cx) * scale + halfW, y = (m.at[1] - cy) * scale + halfH;
     if (x < -20 || y < -20 || x > halfW * 2 + 20 || y > halfH * 2 + 20) continue;
+    const ink = m.fault || typeof m.over === "number" ? bad : plain;
     ctx.beginPath();
-    ctx.arc(x, y, 5, 0, Math.PI * 2);
+    ctx.arc(x, y, m.fault ? 9 : 5, 0, Math.PI * 2);
     ctx.fillStyle = m.source ? ink : plate;
-    ctx.fill();
+    if (!m.fault) ctx.fill();
     ctx.lineWidth = 2;
     ctx.strokeStyle = ink;
     ctx.stroke();

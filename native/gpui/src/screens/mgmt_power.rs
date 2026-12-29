@@ -34,17 +34,30 @@ fn call(app: &mut Backplane, method: &str, of: &str, name: &str) {
     let show = method == "mgmt.power.show";
     let _ = app.tx.try_send(Command::Rpc(method.into(), Secret(p), if show { "xsel" } else { "mgmt" }));
 }
-fn map_on(app: &Backplane, kind: &str) -> bool { app.screens.mgmt.power_map.want.as_ref().is_some_and(|w| w.1 == kind) }
+fn map_on(app: &Backplane, kind: &str) -> bool { app.screens.mgmt.power_map.want.as_ref().is_some_and(|w| w.kind == kind) }
 /// A row pressed: its net or part selected in KiCad and lit in the viewers (zoomed on there, with no editor in the pane), what it holds shown;
 /// pressed again, it folds away.
 pub fn select(app: &mut Backplane, of: &'static str, name: &str, cx: &mut Context<Backplane>) {
     let sel = Some((of, name.to_string()));
     if app.screens.mgmt.power_sel == sel { app.screens.mgmt.power_sel = None; app.screens.mgmt.power_map = Default::default(); app.ui_epoch += 1; cx.notify(); return }
     app.screens.mgmt.power_sel = sel;
+    if app.screens.mgmt.power_map.want.as_ref().is_some_and(|w| !w.case.is_empty()) { app.screens.mgmt.power_map = Default::default(); }
     // the board's temperature stays while its parts are looked at
     if of == "net" || !map_on(app, "temperature") { app.screens.mgmt.power_map = Default::default(); }
     call(app, "mgmt.power.show", of, name);
     if app.screens.kicad.is_none() { app.screens.xprobe.zoom = Some((String::new(), std::time::Instant::now())); }
+    app.ui_epoch += 1; cx.notify();
+}
+/// A case pressed: it is painted over the board, by the same map as the case before it; pressed again, it goes.
+fn select_case(app: &mut Backplane, name: &str, cx: &mut Context<Backplane>) {
+    let sel = Some(("case", name.to_string()));
+    let kind = app.screens.mgmt.power_map.want.as_ref().filter(|w| !w.case.is_empty()).map_or("voltage".to_string(), |w| w.kind.clone());
+    if app.screens.mgmt.power_sel == sel { app.screens.mgmt.power_sel = None; app.screens.mgmt.power_map = Default::default(); }
+    else {
+        app.screens.mgmt.power_sel = sel;
+        if app.screens.mgmt.power_map.want.as_ref().is_none_or(|w| w.case != name) { super::netmap::toggle(app, "", name, &kind) }
+        call(app, "mgmt.power.show", "case", name);
+    }
     app.ui_epoch += 1; cx.notify();
 }
 /// One of the hub's requests (to fill the panel in, or to find a part's missing number), sent as the person's message in the pane's thread.
@@ -65,6 +78,15 @@ pub fn controls(m: &super::mgmt::Mgmt) -> Vec<(String, String, String)> {
         if !m.power_sel.as_ref().is_some_and(|x| x.0 == "net" && x.1 == n) { continue }
         if r["status"] == "computed" { for (kind, label) in MAPS { v.push((format!("mgmt:power:map:{kind}"), tf(label, &[]), format!("power:map:{kind}:{n}"))) } }
         v.push((format!("mgmt:power:forget:{n}"), "Remove".into(), format!("power:forget:{n}"))); // i18n-ok: ctl ids
+    }
+    let cases = &m.data("power")["cases"];
+    if cases.is_object() { v.push(("mgmt:case:ask".into(), "Ask".into(), "power:caseask".into())) } // i18n-ok: ctl ids
+    for r in cases["rows"].as_array().into_iter().flatten() {
+        let n = s(r, "case");
+        v.push((format!("mgmt:case:row:{n}"), n.to_string(), format!("power:case:{n}")));
+        if !m.power_sel.as_ref().is_some_and(|x| x.0 == "case" && x.1 == n) { continue }
+        for (kind, label) in MAPS { v.push((format!("mgmt:case:map:{kind}"), tf(label, &[]), format!("power:casemap:{kind}:{n}"))) }
+        v.push((format!("mgmt:case:forget:{n}"), "Remove".into(), format!("power:forgetcase:{n}"))); // i18n-ok: ctl ids
     }
     let heat = &m.data("power")["heat"];
     if m.data("power")["thermal"]["status"] == "estimated" { v.push(("mgmt:power:map:temperature".into(), tf("gpui.mgmt.power.map.temperature", &[]), "power:map:temperature:".into())); v.push(("mgmt:power:film".into(), tf("gpui.mgmt.thermal.film", &[]), "power:film".into())) }
@@ -87,8 +109,12 @@ pub fn act(app: &mut Backplane, a: &str, cx: &mut Context<Backplane>) {
     else if let Some(n) = a.strip_prefix("part:") { select(app, "ref", n, cx) }
     else if let Some(n) = a.strip_prefix("forget:") { call(app, "mgmt.power.forget", "net", n); cx.notify() }
     else if let Some(n) = a.strip_prefix("forgetpart:") { call(app, "mgmt.power.forget", "ref", n); cx.notify() }
+    else if a == "caseask" { ask(app, s(&d["cases"], "ask").to_string(), cx) }
+    else if let Some(n) = a.strip_prefix("case:") { select_case(app, n, cx) }
+    else if let Some(n) = a.strip_prefix("forgetcase:") { call(app, "mgmt.power.forget", "case", n); cx.notify() }
+    else if let Some((kind, n)) = a.strip_prefix("casemap:").and_then(|x| x.split_once(':')) { super::netmap::toggle(app, "", n, kind); app.ui_epoch += 1; cx.notify() }
     else if a == "film" { film(app); app.ui_epoch += 1; cx.notify() }
-    else if let Some((kind, n)) = a.strip_prefix("map:").and_then(|x| x.split_once(':')) { super::netmap::toggle(app, n, kind); app.ui_epoch += 1; cx.notify() }
+    else if let Some((kind, n)) = a.strip_prefix("map:").and_then(|x| x.split_once(':')) { super::netmap::toggle(app, n, "", kind); app.ui_epoch += 1; cx.notify() }
 }
 /// How the board warms, asked of the hub; it is played on the 3D page when it comes.
 fn film(app: &mut Backplane) {
@@ -254,6 +280,65 @@ fn heat(mut list: Stateful<Div>, d: &Value, beside: bool, sel: Option<&str>, lig
     list
 }
 
+/// The simulated cases (the hub's kicad/cases.rs): the circuit as it should be, and with each fault. What a pressed one says is the hub's.
+fn cases(mut list: Stateful<Div>, d: &Value, sel: Option<&str>, map: Option<&str>, kicad: bool, light: bool, cx: &mut Context<Backplane>) -> Stateful<Div> {
+    let c = |n: &str| theme::color(light, n);
+    let mut top = div().flex_shrink_0().min_h(crate::scale::tpx(super::head::ROW_H)).flex().items_center().gap_2().px_2().border_b_1().border_color(c("rule")).text_size(crate::scale::tpx(11.)).text_color(c("dim"))
+        .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(tf("gpui.mgmt.cases.title", &[])));
+    if !s(d, "ask").is_empty() { top = top.child(btn(cx, light, "mgmt:case:ask".into(), tf("gpui.mgmt.power.ask", &[]), false, "caseask".into())) }
+    list = list.child(top);
+    let rows: Vec<Value> = d["rows"].as_array().cloned().unwrap_or_default();
+    if rows.is_empty() { return list.child(div().px_2().py_2().text_color(c("faint")).child(tf("gpui.mgmt.cases.none", &[]))) }
+    for r in &rows {
+        let name = s(r, "case").to_string(); let on = sel == Some(name.as_str());
+        let past = r["past"].as_u64().unwrap_or(0);
+        let say = if past > 0 { tf("gpui.mgmt.cases.past", &[("n", past.into())]) } else if r["limits"].as_array().is_some_and(|l| !l.is_empty()) { tf("gpui.mgmt.cases.fine", &[]) } else { String::new() };
+        let tone = match s(r, "tone") { "" => "dim", t => t }.to_string();
+        let row = crate::ui::with_rect(div().id(SharedString::from(format!("case-{name}"))), { let n = name.clone(); move || format!("mgmt:case:row:{n}") })
+            .flex_shrink_0().flex().items_center().gap_2().px_2().h(crate::scale::tpx(24.)).border_b_1().border_color(c("line")).cursor_pointer().relative()
+            .when(on, |x| x.bg(c("raise")).child(div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(c("accent")))).hover(|x| x.bg(c("panel")))
+            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(name.clone())).child(div().flex_shrink_0().text_color(c(&tone)).child(say));
+        list = list.child(row.on_click(cx.listener(move |this, _, _, cx| select_case(this, &name, cx))));
+        if on { list = list.child(case_detail(r, map, kicad, light, cx)) }
+    }
+    list
+}
+fn case_detail(r: &Value, map: Option<&str>, kicad: bool, light: bool, cx: &mut Context<Backplane>) -> Div {
+    let c = |n: &str| theme::color(light, n);
+    let num = |v: &Value| v.as_f64().unwrap_or(0.0);
+    let list = |k: &str| r[k].as_array().cloned().unwrap_or_default();
+    let name = s(r, "case");
+    let mut d = div().flex_shrink_0().flex().flex_col().gap(px(2.)).pl(px(14.)).pr_2().py_1().bg(c("panel")).border_b_1().border_color(c("line")).text_size(crate::scale::tpx(11.)).text_color(c("dim"));
+    if r["stale"] == true { d = d.child(div().text_color(c("warn")).child(tf("gpui.mgmt.cases.stale", &[]))) }
+    d = d.child(div().flex().items_center().gap_1().child(div().flex_1().child(tf("gpui.mgmt.power.map", &[])))
+        .children(MAPS.map(|(kind, label)| btn(cx, light, format!("mgmt:case:map:{kind}"), tf(label, &[]), map == Some(kind), format!("casemap:{kind}:{name}")))));
+    if kicad && map.is_some() { d = d.child(div().text_color(c("faint")).child(tf("gpui.mgmt.power.map.kicad", &[]))) }
+    for l in list("limits") {
+        let (v, u) = (num(&l["value"]), s(&l, "unit"));
+        let least = l["least"].as_f64().filter(|m| v < *m || l["most"].is_null());
+        d = d.child(div().when(l["over"] == true, |x| x.text_color(c("bad"))).child(tf(if least.is_some() { "gpui.mgmt.cases.limit.least" } else { "gpui.mgmt.cases.limit.most" }, &[("what", s(&l, "what").to_string().into()), ("value", unit(v, u).into()), ("limit", unit(least.unwrap_or(num(&l["most"])), u).into())])))
+            .child(div().text_color(c("faint")).child(s(&l, "source").to_string()));
+    }
+    let beside = list("nets").iter().any(|n| n["was"].is_number());
+    let cell = |t: String| div().w(crate::scale::tpx(84.)).flex_shrink_0().flex().justify_end().whitespace_nowrap().child(t);
+    let line = |first: String, was: String, now: String, head: bool| div().flex().items_center().gap_2().when(head, |x| x.mt_1().border_b_1().border_color(c("line"))).when(!head, |x| x.text_color(c("text")))
+        .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(first)).when(beside, |x| x.child(cell(was))).child(cell(now));
+    for (title, rows, id, key, before, u) in [("gpui.mgmt.cases.volts", "nets", "net", "volts", "was", "V"), ("gpui.mgmt.cases.amps", "parts", "ref", "amps", "was_amps", "A"), ("gpui.mgmt.cases.watts", "parts", "ref", "watts", "was_watts", "W")] {
+        d = d.child(line(tf(title, &[]), tf("gpui.mgmt.cases.was", &[]), if beside { tf("gpui.mgmt.cases.now", &[]) } else { String::new() }, true));
+        for p in list(rows).iter().filter(|p| u != "W" || num(&p[key]) > 0.0 || num(&p[before]) > 0.0) {
+            d = d.child(line(s(p, id).to_string(), p[before].as_f64().map(|v| unit(v, u)).unwrap_or_default(), unit(num(&p[key]), u), false));
+        }
+    }
+    let m = &r["copper"];
+    if m.is_object() { d = d.child(div().child(tf("gpui.mgmt.power.most", &[("what", s(m, "what").to_string().into()), ("amps", unit(num(&m["amps"]), "A").into()), ("limit", unit(num(&m["limit_amps"]), "A").into())]))) }
+    let over = r["copper_over"].as_u64().unwrap_or(0);
+    if over > 0 { d = d.child(div().text_color(c("warn")).child(tf("gpui.mgmt.power.over", &[("n", over.into())]))) }
+    for l in list("left_out") { d = d.child(div().text_color(c("warn")).child(tf("gpui.mgmt.cases.left", &[("net", s(&l, "net").to_string().into()), ("why", s(&l, "why").to_string().into())]))) }
+    if !s(r, "note").is_empty() { d = d.child(s(r, "note").to_string()) }
+    d.child(div().text_color(c("faint")).child(tf("gpui.mgmt.cases.assumed", &[])))
+        .child(div().flex().justify_end().child(btn(cx, light, format!("mgmt:case:forget:{name}"), trs("Remove"), false, format!("forgetcase:{name}"))))
+}
+
 pub fn body(app: &mut Backplane, d: &Value, light: bool, cx: &mut Context<Backplane>) -> AnyElement {
     let c = |n: &str| theme::color(light, n);
     if d.is_null() { return super::mgmt::panel_state(app, "power", light, tf("gpui.mgmt.power.reading", &[]), true) }
@@ -268,8 +353,11 @@ pub fn body(app: &mut Backplane, d: &Value, light: bool, cx: &mut Context<Backpl
     // a film of what the board no longer is goes
     if app.screens.mgmt.power_film.as_ref().is_some_and(|f| f.0 != d["thermal"]) { app.screens.mgmt.power_film = None }
     let asked = app.screens.mgmt.power_film.as_ref().is_some_and(|f| f.2.is_none());
-    let map = app.screens.mgmt.power_map.want.as_ref().map(|w| w.1.clone());
+    let map = app.screens.mgmt.power_map.want.as_ref().map(|w| w.kind.clone());
     let picked = |of: &str| sel.as_ref().filter(|x| x.0 == of).map(|x| x.1.as_str());
+    // what a fault does stands over the nets once there is a case; until then it is an offer at the foot
+    let (faults, kicad) = (d["cases"]["rows"].as_array().is_some_and(|r| !r.is_empty()), app.screens.kicad.is_some());
+    if faults { list = cases(list, &d["cases"], picked("case"), map.as_deref(), kicad, light, cx) }
     if rows.is_empty() { list = list.child(div().px_2().py_2().text_color(c("faint")).child(tf("gpui.mgmt.power.none", &[]))) }
     else { list = list.child(div().flex_shrink_0().flex().items_center().gap_2().px_2().h(crate::scale::tpx(22.)).border_b_1().border_color(c("line")).text_size(crate::scale::tpx(11.)).text_color(c("dim"))
         .child(div().flex_1().min_w_0().child(tf("gpui.mgmt.power.net", &[]))).child(column(0).child(tf("gpui.mgmt.power.drop", &[]))).child(column(1).child(tf("gpui.mgmt.power.loss", &[])))
@@ -290,6 +378,7 @@ pub fn body(app: &mut Backplane, d: &Value, light: bool, cx: &mut Context<Backpl
     }
     if d["thermal"].is_object() { list = thermal(list, &d["thermal"], map_on(app, "temperature"), asked, app.screens.kicad.is_some(), light, cx) }
     if d["heat"].is_object() { list = heat(list, &d["heat"], d["thermal"]["status"] == "estimated", picked("ref"), light, cx) }
+    if !faults && d["cases"].is_object() { list = cases(list, &d["cases"], None, None, kicad, light, cx) }
     div().size_full().flex().flex_col().child(top).child(list).into_any_element()
 }
 

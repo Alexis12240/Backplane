@@ -55,12 +55,24 @@ pub struct Answer { pub outcome: Outcome, pub warnings: Vec<String>, pub copper:
 
 /// A net's copper as it was solved, for `copper_map`: millimetres, volts below the source, amps per square millimetre.
 #[derive(Default)]
-pub struct Field { pieces: Vec<Piece>, sheets: Vec<Pour>, flats: Vec<Flat>, pads: Vec<PadAt>, /** each via of the board: its middle and diameter */ vias: Vec<([f64; 2], f64)>, layers: Vec<String> }
+pub struct Field { pieces: Vec<Piece>, sheets: Vec<Pour>, flats: Vec<Flat>, pads: Vec<PadAt>, /** each via of the board: its middle and diameter */ vias: Vec<([f64; 2], f64)>, layers: Vec<String>, /** the densest current, A/mm², once lifted */ dense: f64 }
 struct Piece { at: Where, volts: (f64, f64), density: f64, watts: f64 }
 /// A layer's planes: the mesh with the volts at its corners, and which of its contacts the source reaches.
 struct Pour { sheet: Sheet, volts: Vec<f64>, live: Vec<bool>, thick: f64 }
 struct Flat { id: usize, layer: usize, ring: Vec<[f64; 2]>, volts: f64 }
 impl Field {
+    /// Where a pad is, mm.
+    pub fn pad(&self, name: &str) -> Option<[f64; 2]> { self.pads.iter().find(|p| p.name == name).map(|p| p.centre) }
+    /// The same copper by the volts it is at, its source being at `volts`, in place of the volts lost on the way.
+    pub fn lift(mut self, volts: f64) -> Field {
+        self.dense = map::densest(&self);
+        let up = |v: &mut f64| *v = volts - *v;
+        for p in &mut self.pieces { up(&mut p.volts.0); up(&mut p.volts.1) }
+        for s in &mut self.sheets { s.volts.iter_mut().for_each(up) }
+        for f in &mut self.flats { up(&mut f.volts) }
+        for p in &mut self.pads { up(&mut p.volts) }
+        self
+    }
     /// Where the net's loss heats the copper, for `thermal`: its watts at points about `step` mm apart, by layer.
     pub fn spots(&self, step: f64) -> Vec<Spot> {
         let mut sum: BTreeMap<(usize, i64, i64), [f64; 3]> = BTreeMap::new(); // watts, and watts by x and y
@@ -396,15 +408,18 @@ fn solve(n: usize, res: &[(usize, usize, f64)], src: usize, draw: &HashMap<usize
     v
 }
 
-pub fn drop(b: &Pcb, ask: &Ask) -> Result<Answer, String> { work(b, ask, false).map(|r| r.0) }
+fn positive(ask: &Ask) -> Result<(), String> { match ask.loads.iter().find(|l| !(l.1.is_finite() && l.1 > 0.0)) { Some((p, a)) => Err(format!("load {p}: {a} A is not a current above zero")), None => Ok(()) } }
+pub fn drop(b: &Pcb, ask: &Ask) -> Result<Answer, String> { positive(ask)?; work(b, ask, false).map(|r| r.0) }
 /// The same answer, and the copper it was found in for `copper_map` to draw (none when there is no number).
-pub fn mapped(b: &Pcb, ask: &Ask) -> Result<(Answer, Option<Field>), String> { work(b, ask, true) }
+pub fn mapped(b: &Pcb, ask: &Ask) -> Result<(Answer, Option<Field>), String> { positive(ask)?; work(b, ask, true) }
+/// The same with what a simulation found at the pads (kicad/cases.rs): a load below zero gives current to the net, one of zero is only a place.
+pub fn mapped_signed(b: &Pcb, ask: &Ask) -> Result<(Answer, Option<Field>), String> { work(b, ask, true) }
 
 fn work(b: &Pcb, ask: &Ask, draw_it: bool) -> Result<(Answer, Option<Field>), String> {
     if !(-60.0..=200.0).contains(&ask.copper_c) { return Err(format!("copper_c is the copper's temperature, -60 to 200 °C, not {}", ask.copper_c)) }
     if !(5.0..=100.0).contains(&ask.plating_um) { return Err(format!("plating_um is the copper on a via's wall, 5 to 100 um, not {}", ask.plating_um)) }
     if ask.loads.is_empty() { return Err("no loads: give at least one pad and its amps".into()) }
-    if let Some((p, a)) = ask.loads.iter().find(|l| !(l.1.is_finite() && l.1 > 0.0)) { return Err(format!("load {p}: {a} A is not a current above zero")) }
+    if let Some((p, a)) = ask.loads.iter().find(|l| !l.1.is_finite()) { return Err(format!("load {p}: {a} A is not a current")) }
     let net = b.net(&ask.net).filter(|n| *n != 0).ok_or_else(|| format!("no net {} on the board", ask.net))?;
     let mut warnings = vec![];
     let (mut n, thick) = build(b, net, ask, &BTreeSet::new(), &mut warnings)?;
@@ -459,7 +474,7 @@ fn work(b: &Pcb, ask: &Ask, draw_it: bool) -> Result<(Answer, Option<Field>), St
     if !by_plane {
         let res: Vec<_> = n.res.iter().filter(|r| at[r.a] != at[r.b] && island.root(r.a) == home).map(|r| (at[r.a], at[r.b], r.r)).collect();
         v = solve(count, &res, at[src], &draw);
-        let most = loads.iter().map(|l| v[at[*l]]).fold(0.0, f64::max);
+        let most = loads.iter().map(|l| v[at[*l]].abs()).fold(0.0, f64::max);
         // a fill between two points at different volts carries current: the tracks alone are then not the answer
         let mut span: BTreeMap<usize, (f64, f64)> = BTreeMap::new();
         for (k, t) in &taps { let e = span.entry(plane.root(count + k)).or_insert((f64::MAX, f64::MIN)); *e = (e.0.min(v[at[*t]]), e.1.max(v[at[*t]])) }
@@ -508,8 +523,8 @@ fn work(b: &Pcb, ask: &Ask, draw_it: bool) -> Result<(Answer, Option<Field>), St
         } } }
     }
     let mut net_in: BTreeMap<usize, f64> = draw.iter().map(|(k, a)| (*k, -a)).collect();
-    let total: f64 = ask.loads.iter().map(|l| l.1).sum();
-    *net_in.entry(at[src]).or_default() += total;
+    *net_in.entry(at[src]).or_default() += ask.loads.iter().map(|l| l.1).sum::<f64>();
+    let total: f64 = ask.loads.iter().map(|l| l.1.abs()).sum();
     let mut items: BTreeMap<(usize, usize), Item> = BTreeMap::new();
     for &(a, b, g) in &poured { let i = (v[b] - v[a]) * g; *net_in.entry(a).or_default() -= i; *net_in.entry(b).or_default() += i }
     for r in n.res.iter().filter(|r| at[r.a] != at[r.b] && (by_plane || island.root(r.a) == home)) {

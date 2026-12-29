@@ -33,21 +33,21 @@ fn solved(load: f64) -> Value {
 }
 #[test] fn power_what_needs_the_person_is_first_and_counted() {
     let rows = vec![row(&q("plane"), &Ok(json!({"status": "not_computed", "reason": "", "warnings": []}))), row(&q("fine"), &Ok(solved(0.2))), row(&q("hot"), &Ok(solved(2.0))), row(&q("cut"), &Err("cut".into()))];
-    let d = data("/b.kicad_pcb", rows.clone(), vec![]);
+    let d = data("/b.kicad_pcb", rows.clone(), vec![], vec![]);
     assert_eq!(d["rows"].as_array().unwrap().iter().map(|r| r["net"].as_str().unwrap()).collect::<Vec<_>>(), ["cut", "hot", "fine", "plane"]);
     assert_eq!(d["badge"], json!({"n": 2, "tone": "bad"}));
-    assert_eq!(data("", rows[..2].to_vec(), vec![])["badge"], json!({"n": 0, "tone": ""}));
+    assert_eq!(data("", rows[..2].to_vec(), vec![], vec![])["badge"], json!({"n": 0, "tone": ""}));
 }
 #[test] fn power_the_published_value_is_bounded() {
     let mut big = solved(0.5);
     big["warnings"] = json!(vec!["w".repeat(400); 9]);
     big["loads"] = json!((0..30).map(|i| json!({"pad": format!("U{i}.{}", "9".repeat(100)), "amps": 1.0, "drop_mv": i})).collect::<Vec<_>>());
     let rows: Vec<Value> = (0..MAX_NETS).map(|i| row(&q(&format!("{i}{}", "n".repeat(190))), &Ok(big.clone()))).collect();
-    let d = data("/b.kicad_pcb", rows.clone(), vec![]);
+    let d = data("/b.kicad_pcb", rows.clone(), vec![], vec![]);
     assert!(d.to_string().len() <= MAX_BYTES); assert_eq!(d["more"], 0, "the rows are kept, their lists shortened");
     assert_eq!((d["rows"][0]["loads"].as_array().unwrap().len(), d["rows"][0]["more_loads"].as_u64()), (1, Some(29)));
     let huge: Vec<Value> = rows.into_iter().map(|mut r| { r["reason"] = json!("x".repeat(4000)); r }).collect();
-    let d = data("", huge, vec![]); let left = d["rows"].as_array().unwrap().len();
+    let d = data("", huge, vec![], vec![]); let left = d["rows"].as_array().unwrap().len();
     assert!(d.to_string().len() <= MAX_BYTES && left > 0); assert_eq!(d["more"], MAX_NETS - left);
 }
 fn hot(part: &str, tj: f64, over: &str) -> Value { heat_row(&json!({"ref": part}), &Ok(json!({"status": "estimated", "junction_c": tj, "over_limit": over}))) }
@@ -64,12 +64,12 @@ fn hot(part: &str, tj: f64, over: &str) -> Value { heat_row(&json!({"ref": part}
 #[test] fn power_parts_over_their_limit_are_first_and_counted() {
     let missing = heat_row(&json!({"ref": "U5"}), &Ok(json!({"status": "missing_data", "missing": [{"id": "power"}]})));
     let parts = vec![missing, hot("U1", 60.0, "no"), hot("U2", 90.0, "unknown"), hot("U3", 80.0, "maybe"), hot("U4", 140.0, "yes")];
-    let d = data("/b.kicad_pcb", vec![row(&q("over"), &Ok(solved(2.0)))], parts.clone());
+    let d = data("/b.kicad_pcb", vec![row(&q("over"), &Ok(solved(2.0)))], parts.clone(), vec![]);
     assert_eq!(d["heat"]["rows"].as_array().unwrap().iter().map(|r| r["ref"].as_str().unwrap()).collect::<Vec<_>>(), ["U4", "U3", "U2", "U1", "U5"]);
     assert_eq!(d["badge"], json!({"n": 3, "tone": "warn"}), "one net and two parts");
     let long: Vec<Value> = (0..MAX_NETS).map(|i| { let mut r = hot(&format!("U{i}"), 60.0, "no"); r["watts_from"] = json!("\u{1}".repeat(160)); r["rth_from"] = r["watts_from"].clone(); r }).collect();
     let nets = (0..MAX_NETS).map(|i| { let mut r = row(&q(&format!("N{i}")), &Ok(solved(0.5))); r["reason"] = json!("x".repeat(4000)); r }).collect();
-    let d = data("", nets, long); let left = d["heat"]["rows"].as_array().unwrap().len();
+    let d = data("", nets, long, vec![]); let left = d["heat"]["rows"].as_array().unwrap().len();
     assert!(d.to_string().len() <= MAX_BYTES && left > 0 && !d["rows"].as_array().unwrap().is_empty()); assert_eq!(d["heat"]["more"], MAX_NETS - left);
 }
 #[test] fn power_a_save_is_read_once_it_has_rested() {

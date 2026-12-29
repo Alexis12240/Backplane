@@ -41,6 +41,7 @@ import {
   planStatePill,
   planStatusBadge,
   planStepperStates,
+  limitEnd,
   powerNumbers,
   refsFit,
   resolvePlanGuide,
@@ -168,9 +169,10 @@ export class MgmtStrip {
 
   private powerNet = "";
   private heatPart = "";
+  private powerCase = "";
   private powerStatus = "";
   /** The map asked for (one at a time), and the panel data it was asked with: other data is another board or other currents. */
-  private powerMap: { net: string; kind: NetMap["kind"]; of: unknown } | null = null;
+  private powerMap: { net: string; case?: string; kind: NetMap["kind"]; of: unknown } | null = null;
 
   constructor(panelSlot: HTMLElement, stripSlot: HTMLElement, cb: MgmtCallbacks) {
     this.cb = cb;
@@ -305,6 +307,7 @@ export class MgmtStrip {
       this.fabStatus = "";
       this.powerNet = "";
       this.heatPart = "";
+      this.powerCase = "";
       this.powerStatus = "";
       this.setPowerMap(null);
       this.lifeSelectedKey = "";
@@ -2635,7 +2638,7 @@ export class MgmtStrip {
       el.textContent = text;
       return el;
     };
-    const send = (method: Family<"mgmt.power">, of: { net: string } | { ref: string }): void => {
+    const send = (method: Family<"mgmt.power">, of: { net: string } | { ref: string } | { case: string }): void => {
       const gen = this.watchGen;
       this.powerStatus = "";
       void this.cb.hub.rpc<{ probe?: string }>(method, { project: this.project, ...of }).then((r) => {
@@ -2704,6 +2707,7 @@ export class MgmtStrip {
       line.addEventListener("click", () => {
         this.powerNet = active ? "" : r.net;
         this.heatPart = "";
+        this.powerCase = "";
         this.setPowerMap(null);
         // the net is selected in KiCad and lit in the viewers
         if (!active) send("mgmt.power.show", { net: r.net });
@@ -2711,10 +2715,104 @@ export class MgmtStrip {
       });
       listEl.appendChild(row);
     }
+    // what a fault does stands over the nets once there is a case; until then it is an offer at the foot
+    const cases = d.cases;
+    if (cases?.rows?.length) {
+      const top = document.createElement("div");
+      this.renderCases(top, cases, span, send);
+      listEl.prepend(...top.childNodes);
+    }
     if (d.thermal) this.renderThermal(listEl, d.thermal, span);
     if (d.heat) this.renderHeat(listEl, d.heat, span, send, d.thermal?.status === "estimated");
+    if (cases && !cases.rows?.length) this.renderCases(listEl, cases, span, send);
     wrap.appendChild(listEl);
     return wrap;
+  }
+
+  /** The simulated cases: the circuit as it should be, and with each fault. A press paints the case over the board. */
+  private renderCases(
+    listEl: HTMLElement,
+    d: NonNullable<PowerInfo["cases"]>,
+    span: (cls: string, text: string) => HTMLElement,
+    send: (method: Family<"mgmt.power">, of: { case: string }) => void,
+  ): void {
+    const head = document.createElement("div");
+    head.className = "bp-mgmt-head";
+    head.appendChild(span("bp-dim bp-mgmt-flex1", t("gpui.mgmt.cases.title", "Simulated cases")));
+    const button = (id: string, label: string, act: () => void, on = false): HTMLElement => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "bp-mgmt-btn" + (on ? " active" : "");
+      btn.setAttribute("data-testid", id);
+      btn.textContent = label;
+      btn.addEventListener("click", act);
+      return btn;
+    };
+    const ask = d.ask;
+    if (ask) head.appendChild(button("mgmt-case-ask", t("gpui.mgmt.power.ask", "Ask the agent"), () => this.cb.onSendText(ask)));
+    listEl.appendChild(head);
+    if (!d.rows?.length) listEl.appendChild(this.makeEmpty(t("gpui.mgmt.cases.none", "No case yet: how the circuit works, and what each fault does to it.")));
+    for (const r of d.rows ?? []) {
+      const active = this.powerCase === r.case;
+      const row = document.createElement("div");
+      row.className = "bp-mgmt-row" + (active ? " active" : "");
+      row.setAttribute("data-testid", `mgmt-case-row-${r.case}`);
+      const line = document.createElement("div");
+      line.className = "bp-mgmt-row-line";
+      line.append(span("bp-mgmt-flex1", r.case), span(r.tone ? `bp-tone-${r.tone}` : "bp-dim", r.past ? t("gpui.mgmt.cases.past", "{n} past their limits", { n: r.past }) : r.limits?.length ? t("gpui.mgmt.cases.fine", "Within limits") : ""));
+      row.appendChild(line);
+      line.addEventListener("click", () => {
+        const kind = this.powerMap?.case && this.powerMap.kind === "current" ? "current" : "voltage"; // from case to case the same map stays
+        this.powerCase = active ? "" : r.case;
+        this.powerNet = this.heatPart = "";
+        this.setPowerMap(active ? null : { net: "", case: r.case, kind });
+        if (!active) send("mgmt.power.show", { case: r.case });
+        this.render();
+      });
+      if (active) {
+        const box = document.createElement("div");
+        box.className = "bp-power-detail bp-dim";
+        const say = (text: string, cls = ""): void => { const el = document.createElement("div"); el.className = cls; el.textContent = text; box.appendChild(el); };
+        const cells = (cls: string, first: string, rest: string[]): void => {
+          const el = document.createElement("div");
+          el.className = "bp-mgmt-row-line" + cls;
+          el.append(span("bp-mgmt-flex1", first), ...rest.map((x) => span("bp-power-num bp-case-num", x)));
+          box.appendChild(el);
+        };
+        if (r.stale) say(t("gpui.mgmt.cases.stale", "The schematic changed after this was simulated. Ask the agent to simulate it again."), "bp-tone-warn");
+        const bar = document.createElement("div");
+        bar.className = "bp-power-map";
+        bar.append(span("", t("gpui.mgmt.power.map", "Map")));
+        for (const [kind, label] of [["voltage", t("gpui.mgmt.power.map.voltage", "Voltage")], ["current", t("gpui.mgmt.power.map.current", "Current")]] as const) {
+          const on = this.powerMap?.case === r.case && this.powerMap.kind === kind;
+          const btn = button(`mgmt-case-map-${kind}`, label, () => { this.setPowerMap(on ? null : { net: "", case: r.case, kind }); this.render(); }, on);
+          btn.setAttribute("aria-pressed", String(on));
+          bar.append(btn);
+        }
+        box.appendChild(bar);
+        for (const l of r.limits ?? []) {
+          const end = limitEnd(l), has = { what: l.what, value: inUnit(l.value, l.unit), limit: inUnit(end.limit, l.unit) };
+          say(end.least ? t("gpui.mgmt.cases.limit.least", "{what}: {value}, at least {limit}", has) : t("gpui.mgmt.cases.limit.most", "{what}: {value}, at most {limit}", has), l.over ? "bp-tone-bad" : "");
+          say(l.source, "bp-mgmt-faint");
+        }
+        const beside = (r.nets ?? []).some((n) => typeof n.was === "number");
+        const both = [t("gpui.mgmt.cases.was", "Without fault"), t("gpui.mgmt.cases.now", "With fault")];
+        cells(" bp-power-head", t("gpui.mgmt.cases.volts", "Voltage"), beside ? both : [""]);
+        for (const n of r.nets ?? []) cells("", n.net, [...(beside ? [n.was == null ? "" : inUnit(n.was, "V")] : []), inUnit(n.volts, "V")]);
+        cells(" bp-power-head", t("gpui.mgmt.cases.amps", "Current"), beside ? both : [""]);
+        for (const p of r.parts ?? []) cells("", p.ref, [...(beside ? [p.was_amps == null ? "" : inUnit(p.was_amps, "A")] : []), inUnit(p.amps, "A")]);
+        cells(" bp-power-head", t("gpui.mgmt.cases.watts", "Power"), beside ? both : [""]);
+        for (const p of (r.parts ?? []).filter((x) => x.watts > 0 || (x.was_watts ?? 0) > 0)) cells("", p.ref, [...(beside ? [p.was_watts == null ? "" : inUnit(p.was_watts, "W")] : []), inUnit(p.watts, "W")]);
+        if (r.copper) say(t("gpui.mgmt.power.most", "Most loaded: {what}, {amps} of {limit}", { what: r.copper.what, amps: inUnit(r.copper.amps, "A"), limit: inUnit(r.copper.limit_amps, "A") }));
+        if (r.copper_over) say(t("gpui.mgmt.power.over", "{n} over their limit", { n: r.copper_over }), "bp-tone-warn");
+        for (const l of r.left_out ?? []) say(t("gpui.mgmt.cases.left", "{net} is not drawn: {why}", { net: l.net, why: l.why }), "bp-tone-warn");
+        if (r.note) say(r.note);
+        say(t("gpui.mgmt.cases.assumed", "Simulated, not measured: steady state, with the parts that have a model. A part past its limit is shown as if it still worked."), "bp-mgmt-faint");
+        box.appendChild(button("mgmt-case-forget", t("common.remove", "Remove"), () => send("mgmt.power.forget", { case: r.case })));
+        row.appendChild(box);
+      }
+      listEl.appendChild(row);
+    }
   }
 
   /** The whole board's estimated temperature, with its map. */
@@ -2823,6 +2921,8 @@ export class MgmtStrip {
       line.addEventListener("click", () => {
         this.heatPart = active ? "" : r.ref;
         this.powerNet = "";
+        if (this.powerCase) this.setPowerMap(null);
+        this.powerCase = "";
         // the part is selected in KiCad and lit in the viewers
         if (!active) send("mgmt.power.show", { ref: r.ref });
         this.render();
@@ -2872,7 +2972,7 @@ export class MgmtStrip {
   }
 
   /** Asks the hub for a net's map and hands it to the board views, or takes it away. */
-  private setPowerMap(want: { net: string; kind: NetMap["kind"] } | null): void {
+  private setPowerMap(want: { net: string; case?: string; kind: NetMap["kind"] } | null): void {
     if (!want) {
       if (this.powerMap) this.cb.onNetMap?.(null);
       this.powerMap = null;
@@ -2913,9 +3013,9 @@ export class MgmtStrip {
     const on = this.powerMap;
     if (!on) return;
     const d = this.getPanelData<PowerInfo>("power");
-    const has = on.kind === "temperature" ? d?.thermal?.status === "estimated" : d?.rows?.find((r) => r.net === on.net)?.status === "computed";
+    const has = on.case ? d?.cases?.rows?.some((r) => r.case === on.case) : on.kind === "temperature" ? d?.thermal?.status === "estimated" : d?.rows?.find((r) => r.net === on.net)?.status === "computed";
     if (!has) this.setPowerMap(null);
-    else if (d !== on.of) this.setPowerMap({ net: on.net, kind: on.kind });
+    else if (d !== on.of) this.setPowerMap({ net: on.net, case: on.case, kind: on.kind });
     else return;
     this.render();
   }

@@ -244,8 +244,8 @@ function netMapLegend(map: NetMap, light: boolean): HTMLElement {
     el.textContent = text;
     box.appendChild(el);
   };
-  line("bp-v-netmap-title", map.kind === "temperature" ? t("gpui.mgmt.power.map.temperature", "Estimated temperature") : map.kind === "voltage" ? t("gpui.mgmt.power.map.lost", "Volts lost") : t("gpui.mgmt.power.map.density", "Current density"));
-  line("bp-v-netmap-net", map.kind === "temperature" ? t("gpui.mgmt.thermal.air", "Air at {c} °C", { c: threeDigits(map.ambient_c ?? 0) }) : map.net);
+  line("bp-v-netmap-title", map.kind === "temperature" ? t("gpui.mgmt.power.map.temperature", "Estimated temperature") : map.kind === "voltage" ? (map.case ? t("gpui.mgmt.cases.at", "Volts at each point") : t("gpui.mgmt.power.map.lost", "Volts lost")) : t("gpui.mgmt.power.map.density", "Current density"));
+  line("bp-v-netmap-net", map.kind === "temperature" ? t("gpui.mgmt.thermal.air", "Air at {c} °C", { c: threeDigits(map.ambient_c ?? 0) }) : map.case ?? map.net);
   const colors = light ? map.colors.light : map.colors.dark;
   const scale = document.createElement("div"), ramp = document.createElement("div");
   scale.className = "bp-v-netmap-scale";
