@@ -1495,6 +1495,7 @@ function mountApp(): void {
     getThreadId: () => selectedThreadId,
     getThreadGen: () => threadGen,
     onSendText: (text) => { void sendMessage(text); },
+    uploadFile: async (file) => (await uploadAttachedFile(selectedThreadId, file)).path,
     onProbe: (probe) => {
       viewerController?.showProbe?.(probe);
       secondaryViewerController?.showProbe?.(probe);

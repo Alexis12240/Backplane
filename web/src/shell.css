@@ -2025,6 +2025,11 @@ body.bp-resizing iframe {
 .bp-thermal-hottest { color: var(--text); font-size: 12px; }
 .bp-heat-ref { flex: none; }
 .bp-heat-lacks { text-align: right; }
+.bp-models-refs { flex: none; }
+.bp-models-what { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bp-models-offer { flex: none; color: var(--accent); font-size: 11px; }
+.bp-models-found { color: var(--text); }
+.bp-power-detail .bp-models-acts { flex-wrap: wrap; justify-content: flex-start; gap: 6px; padding: 4px 0; }
 .bp-heat-acts { display: flex; justify-content: flex-end; gap: 8px; }
 .bp-power-map { display: flex; align-items: center; gap: 6px; padding: 4px 0; }
 .bp-power-map > span { margin-right: 4px; }

@@ -202,6 +202,16 @@ fn model_matrix(m: &super::ModelRef) -> M {
     let [ox, oy, oz] = m.offset; let [rx, ry, rz] = m.rotate; let [sx, sy, sz] = m.scale;
     mul(&mul(&mul(&mul(&tr(ox, oy, oz), &rot(2, -rz)), &rot(1, -ry)), &rot(0, -rx)), &sc(sx, sy, sz))
 }
+/// Where a model puts one of its points over its footprint (mm, y up, z from the board's face).
+pub fn model_place(m: &super::ModelRef) -> impl Fn([f32; 3]) -> [f64; 3] {
+    let m = model_matrix(m);
+    move |p| std::array::from_fn(|r| (0..3).map(|c| m[r][c] * p[c] as f64).sum::<f64>() + m[r][3])
+}
+/// A point of the board (x right, y down) as its footprint's models have it: the way back through the footprint's place.
+pub fn footprint_flat(fp: &Footprint) -> impl Fn(f64, f64) -> [f64; 2] {
+    let m = footprint_matrix(fp, (0.0, 0.0));
+    move |x, y| { let d = [x - m[0][3], -y - m[1][3]]; [m[0][0] * d[0] + m[1][0] * d[1], m[0][1] * d[0] + m[1][1] * d[1]] }
+}
 /// W M W^-1 as the wire's 12 floats: W = diag(100, -100, 100), so rows and columns 1 change sign and the translation is in 10 um
 fn wire(m: &M) -> [f32; 12] {
     let s = [1.0, -1.0, 1.0];

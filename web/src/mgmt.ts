@@ -58,6 +58,9 @@ import {
   type FabInfo,
   type HeatNeed,
   type HeatRow,
+  type ModelGrade,
+  type ModelRow,
+  type ModelsInfo,
   type PowerInfo,
   type PowerRow,
   type LifeInfo,
@@ -69,6 +72,8 @@ import {
   type PlanLayer,
   type PlanPlacement,
   type PlanRegion,
+  modelFile,
+  modelSearchUrl,
 } from "./mgmt-model";
 import { PlanFloorplannerCanvas, type PlanDrawTool, type PlanGridMode, type PlanViewMode } from "./plan-canvas";
 import type { HubClient } from "./ws";
@@ -87,6 +92,8 @@ export interface MgmtCallbacks {
   /** The net's map to paint over the board, or none. */
   onNetMap?: (map: NetMap | null) => void;
   onHeatFilm?: (film: HeatFilm | null) => void;
+  /** Sends a file of the person's to the hub's machine; its path there. */
+  uploadFile?: (file: File) => Promise<string>;
 }
 
 /** The words for what an estimate needs. */
@@ -168,6 +175,9 @@ export class MgmtStrip {
 
   private powerNet = "";
   private heatPart = "";
+  private modelRow = "";
+  /** What the models panel is doing or says of its last change, and in what tone. */
+  private modelNote: { text: string; tone: string; busy?: boolean } | null = null;
   private powerStatus = "";
   /** The map asked for (one at a time), and the panel data it was asked with: other data is another board or other currents. */
   private powerMap: { net: string; kind: NetMap["kind"]; of: unknown } | null = null;
@@ -522,6 +532,9 @@ export class MgmtStrip {
         break;
       case "power":
         body.appendChild(this.renderPower());
+        break;
+      case "models":
+        body.appendChild(this.renderModels());
         break;
     }
     this.panelEl.replaceChildren(body);
@@ -2614,6 +2627,173 @@ export class MgmtStrip {
     }
 
     return wrap;
+  }
+
+  // ---- 3D models panel ----
+  private renderModels(): HTMLElement {
+    const wrap = document.createElement("div");
+    wrap.className = "bp-mgmt-body";
+    const d = this.getPanelData<ModelsInfo>("models");
+    if (!d || !d.board) {
+      wrap.appendChild(this.makeEmpty(d ? t("gpui.mgmt.power.noboard", "This project has no board.") : t("gpui.mgmt.models.reading", "Looking at the parts' 3D models…")));
+      return wrap;
+    }
+    const span = (cls: string, text: string): HTMLElement => {
+      const el = document.createElement("span");
+      el.className = cls;
+      el.textContent = text;
+      return el;
+    };
+    const busy = this.modelNote?.busy === true;
+    const button = (id: string, label: string, press: () => void): HTMLElement => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "bp-mgmt-btn";
+      btn.disabled = busy;
+      btn.setAttribute("data-testid", id);
+      btn.textContent = label;
+      btn.addEventListener("click", press);
+      return btn;
+    };
+    const say = (note: typeof this.modelNote): void => { this.modelNote = note; this.render(); };
+    const change = (method: Family<"mgmt.models">, params: Record<string, unknown>): void => {
+      const gen = this.watchGen;
+      say({ text: t("gpui.mgmt.models.busy", "KiCad is changing the board…"), tone: "dim", busy: true });
+      void this.cb.hub.rpc<{ changed?: number; saved?: boolean; format_upgrade?: string | null }>(method, { project: this.project, thread: this.cb.getThreadId(), ...params }).then((r) => {
+        if (gen !== this.watchGen) return;
+        say(r.saved ? { text: t("gpui.mgmt.models.done", "{n} parts changed, board saved", { n: r.changed ?? 0 }), tone: "dim" }
+          : { text: t("gpui.mgmt.models.unsaved", "Changed in KiCad, not saved yet: save the board there."), tone: "warn" });
+      }).catch((e) => {
+        if (gen === this.watchGen) say({ text: e instanceof Error ? e.message : String(e), tone: "bad" });
+      });
+    };
+    const rows = d.rows ?? [];
+    const poor = d.badge?.n ?? 0;
+
+    const head = document.createElement("div");
+    head.className = "bp-mgmt-head";
+    head.appendChild(span("bp-dim bp-mgmt-flex1", poor ? t("gpui.mgmt.models.poor", "{n} parts to improve", { n: poor }) : t("gpui.mgmt.models.good", "Every part has a 3D model")));
+    if (d.fills) head.appendChild(button("mgmt-models-fill", t("gpui.mgmt.models.fill", "Use KiCad's on {n}", { n: d.fills }), () => change("mgmt.models.fill", {})));
+    wrap.appendChild(head);
+    if (this.modelNote) {
+      const note = document.createElement("div");
+      note.className = `bp-mgmt-note bp-tone-${this.modelNote.tone}`;
+      note.setAttribute("data-testid", "mgmt-models-note");
+      note.textContent = this.modelNote.text;
+      wrap.appendChild(note);
+    }
+    const listEl = document.createElement("div");
+    listEl.className = "bp-mgmt-rows";
+    listEl.setAttribute("data-testid", "mgmt-models-rows");
+    const words: Record<ModelGrade, string> = {
+      none: t("gpui.mgmt.models.none", "No 3D model: drawn as a box"),
+      missing: t("gpui.mgmt.models.missing", "3D model not found: drawn as a box"),
+      simple: t("gpui.mgmt.models.simple", "Too simple to look like the part"),
+      generic: t("gpui.mgmt.models.generic", "KiCad's model of the package"),
+      own: t("gpui.mgmt.models.own", "A model of their own"),
+    };
+    let last = "";
+    for (const r of rows) {
+      if (r.grade !== last) {
+        last = r.grade;
+        const sub = document.createElement("div");
+        sub.className = "bp-mgmt-row-line bp-power-head bp-dim";
+        const warn = r.grade !== "generic" && r.grade !== "own";
+        sub.append(span(`bp-mgmt-flex1${warn ? " bp-tone-warn" : ""}`, words[r.grade]), span("bp-power-num", String(d.counts?.[r.grade] ?? "")));
+        listEl.appendChild(sub);
+      }
+      const active = this.modelRow === r.id;
+      const row = document.createElement("div");
+      row.className = "bp-mgmt-row" + (active ? " active" : "");
+      row.setAttribute("data-testid", `mgmt-models-row-${r.id}`);
+      const line = document.createElement("div");
+      line.className = "bp-mgmt-row-line";
+      line.append(span("bp-models-refs", refsFit(r.refs)), span("bp-mgmt-flex1 bp-models-what bp-dim", r.mpn || (r.values ?? []).join(", ") || modelFile(r.footprint.split(":").pop() ?? "")));
+      if (r.offer) line.appendChild(span("bp-models-offer", t("gpui.mgmt.models.better", "better one here")));
+      row.appendChild(line);
+      line.addEventListener("click", () => {
+        this.modelRow = active ? "" : r.id;
+        if (!busy) this.modelNote = null;
+        if (!active) {
+          const gen = this.watchGen;
+          void this.cb.hub.rpc<{ probe?: string }>("mgmt.models.show", { project: this.project, refs: r.refs }).then((x) => {
+            if (gen === this.watchGen && x.probe) this.cb.onProbe?.(x.probe);
+          }).catch(() => { /* lighting them is a help, not the point */ });
+        }
+        this.render();
+      });
+      if (active) row.appendChild(this.modelDetail(r, d.folder ?? "", span, button, change, say));
+      listEl.appendChild(row);
+    }
+    if (d.more) listEl.appendChild(this.makeEmpty(t("gpui.mgmt.models.more", "{n} more kinds of part", { n: d.more })));
+    wrap.appendChild(listEl);
+    return wrap;
+  }
+
+  /** A pressed row: what its parts have now, how the last model fitted, and the ways to a better one. */
+  private modelDetail(
+    r: ModelRow,
+    folder: string,
+    span: (cls: string, text: string) => HTMLElement,
+    button: (id: string, label: string, press: () => void) => HTMLElement,
+    change: (method: Family<"mgmt.models">, params: Record<string, unknown>) => void,
+    say: (note: { text: string; tone: string; busy?: boolean } | null) => void,
+  ): HTMLElement {
+    const box = document.createElement("div");
+    box.className = "bp-power-detail bp-dim";
+    box.setAttribute("data-testid", "mgmt-models-detail");
+    box.appendChild(span("", r.footprint));
+    if (r.model) {
+      const now = span("", r.faces ? t("gpui.mgmt.models.now", "Now: {file}, {n} faces", { file: modelFile(r.model), n: r.faces }) : t("gpui.mgmt.models.now.file", "Now: {file}", { file: modelFile(r.model) }));
+      now.title = r.model;
+      box.appendChild(now);
+    }
+    if (r.offer) {
+      box.appendChild(span("bp-models-found", r.offer.from === "library"
+        ? t("gpui.mgmt.models.found.library", "KiCad's library has {file}, {n} faces", { file: modelFile(r.offer.path), n: r.offer.faces ?? 0 })
+        : t("gpui.mgmt.models.found.project", "In the project's folder: {file}, {n} faces", { file: modelFile(r.offer.path), n: r.offer.faces ?? 0 })));
+    }
+    if (r.back && r.fit) {
+      const [w, l, h] = r.fit.model;
+      const sizes = { w, l, h, pw: r.fit.part[0], pl: r.fit.part[1] };
+      box.appendChild(r.fit.ok
+        ? span("", t("gpui.mgmt.models.fits", "The model is {w} × {l} × {h} mm and fits the footprint ({pw} × {pl} mm). Check that pin 1 is at the right end.", sizes))
+        : span("bp-tone-warn", t("gpui.mgmt.models.misfit", "The model is {w} × {l} × {h} mm, the footprint {pw} × {pl} mm: it may be another package.", sizes)));
+    }
+    const refs = r.refs;
+    const acts = document.createElement("div");
+    acts.className = "bp-heat-acts bp-models-acts";
+    const offer = r.offer;
+    if (offer) acts.appendChild(button("mgmt-models-use", offer.from === "library" ? t("gpui.mgmt.models.use.library", "Use KiCad's") : t("gpui.mgmt.models.use.project", "Use this file"), () => change("mgmt.models.set", { refs, path: offer.path })));
+    const upload = this.cb.uploadFile;
+    if (upload) {
+      acts.appendChild(button("mgmt-models-file", t("gpui.mgmt.models.choose", "Choose a file…"), () => {
+        const input = document.createElement("input");
+        input.type = "file";
+        input.accept = ".step,.stp,.wrl";
+        input.addEventListener("change", () => {
+          const file = input.files?.[0];
+          if (!file) return;
+          const gen = this.watchGen;
+          say({ text: t("gpui.mgmt.models.sending", "Sending {file}…", { file: file.name }), tone: "dim", busy: true });
+          void upload(file).then((path) => { if (gen === this.watchGen) change("mgmt.models.set", { refs, path }); })
+            .catch((e) => { if (gen === this.watchGen) say({ text: e instanceof Error ? e.message : String(e), tone: "bad" }); });
+        });
+        input.click();
+      }));
+    }
+    const ask = r.ask;
+    if (ask && r.grade !== "own") acts.appendChild(button("mgmt-models-ask", t("gpui.mgmt.models.ask", "Ask the agent for the maker's"), () => this.cb.onSendText(ask)));
+    const url = r.grade === "own" ? null : modelSearchUrl(r);
+    if (url) acts.appendChild(button("mgmt-models-search", t("gpui.mgmt.models.search", "Search the web"), () => { window.open(url, "_blank", "noopener"); }));
+    if (r.back && r.model) acts.appendChild(button("mgmt-models-turn", t("gpui.mgmt.models.turn", "Turn 90°"), () => change("mgmt.models.turn", { refs })));
+    if (r.back) acts.appendChild(button("mgmt-models-back", t("gpui.mgmt.models.back", "Put back"), () => change("mgmt.models.back", { refs })));
+    box.appendChild(acts);
+    if (!r.offer && r.grade !== "own") {
+      box.appendChild(span("bp-mgmt-faint", r.mpn ? t("gpui.mgmt.models.how", "A STEP file named with {mpn} in {folder} is offered here by itself.", { mpn: r.mpn, folder })
+        : t("gpui.mgmt.models.nompn", "No part number: with one in the BOM the maker's model can be looked for.")));
+    }
+    return box;
   }
 
   // ---- Power panel ----
