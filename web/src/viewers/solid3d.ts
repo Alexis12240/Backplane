@@ -217,7 +217,7 @@ void main() {
     // light that goes a little way in comes round an edge, and through a lens
     inner += s.base * s.soft * 0.35 * (1.0 - nv) * under;
     if (s.through > 0.0) inner = inner * 0.55 + sqrt(max(s.base, vec3(0.0))) * s.through * (0.10 + 0.30 * (1.0 - nv) * (1.0 - nv)) * (under + uFalls[0] * 0.3 * max(0.0, -dot(N, uLampAt[0])));
-    rgb = (inner + spec * back * mix(0.35, 1.0, lamps)) * (1.0 - coat);
+    rgb = (inner + (s.mask > 0.0 ? vec3(0.0) : spec * back * mix(0.35, 1.0, lamps))) * (1.0 - coat); // (a mask has the one gloss, its top's)
     shine = top * coat * mix(0.35, 1.0, lamps);
     if (s.mask == 0.0) rgb += shine;
     gloss = s.metal > 0.5 ? 0.0 : clamp(s.coat, 0.0, 1.0) * (1.0 - smoothstep(0.2, 0.5, roughC));

@@ -93,16 +93,25 @@ void main() {
     if (face.w > 0.05) {
       vec3 R = reflect(-V, N);
       float len = min(uReach * 0.35, far * 0.3), f = 0.04 + 0.96 * pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 5.0);
+      float was = 0.0;
       if (dot(R, N) > 0.02) for (int i = 0; i < 20; i++) {
         float t = len * pow((float(i) + 0.3 + 0.7 * hashAt(gl_FragCoord.yx + 3.7)) / 20.0, 1.6) + 0.02, at;
         vec2 uv = onScreen(p + N * 0.03 + R * t, at);
         if (at <= 0.0 || any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) break;
-        float z = farOf(uv), under = at - z;
-        if (under > 0.0 && under < 0.12 * t + 0.35 && texture(uLight, uv).a > 0.5) {
-          vec2 e = min(uv, 1.0 - uv);
-          c += (texture(uLight, uv).rgb - (room(R) + 0.12)) * f * face.w * smoothstep(0.0, 0.06, min(e.x, e.y)) * (1.0 - t / len);
-          break;
+        if (at > farOf(uv)) {
+          // where it went under, between this step and the one before
+          float lo = was, hi = t;
+          for (int j = 0; j < 5; j++) { float m = (lo + hi) * 0.5; uv = onScreen(p + N * 0.03 + R * m, at); if (at > farOf(uv)) hi = m; else lo = m; }
+          uv = onScreen(p + N * 0.03 + R * hi, at);
+          vec3 to = uEye + wayOf(uv) * farOf(uv) - p;
+          // it has to be there, and stand over the surface it is mirrored in: not be that surface again
+          if (at - farOf(uv) < 0.15 + 0.03 * hi && dot(to, N) > 0.08 + 0.02 * hi && texture(uLight, uv).a > 0.5) {
+            vec2 e = min(uv, 1.0 - uv);
+            c += (texture(uLight, uv).rgb - (room(R) + 0.12)) * f * face.w * smoothstep(0.0, 0.06, min(e.x, e.y)) * (1.0 - hi / len);
+            break;
+          }
         }
+        was = t;
       }
     }
     c = clamp(c, vec3(0.0), vec3(40.0));
