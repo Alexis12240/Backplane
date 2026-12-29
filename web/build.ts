@@ -498,7 +498,6 @@ async function buildInto(outDir: string): Promise<void> {
 
   const entrypoints = [join(SRC_DIR, "app.ts")];
   const wasmEntry = join(SRC_DIR, "wasm.ts");
-  if (existsSync(wasmEntry)) entrypoints.push(wasmEntry);
   const workerEntry = join(SRC_DIR, "viewers/mesh-worker.ts");
   if (existsSync(workerEntry)) entrypoints.push(workerEntry);
   // the side explorer's editor (CodeMirror 6, vendored): its own lazy chunk, loaded when a text file first opens
@@ -521,6 +520,10 @@ async function buildInto(outDir: string): Promise<void> {
     [[join(SRC_DIR, "mgmt.ts")], i18nSource, [viewerSharedPlugin]],
     [[pair], buildI18nBundle(literalI18nKeys([pair])).source],
   ];
+  // the browser app draws boards with the hub page's viewers: of the messages it takes only those they say
+  if (existsSync(wasmEntry)) {
+    builds.push([[wasmEntry], buildI18nBundle(literalI18nKeys([wasmEntry, join(SRC_DIR, "viewers/plot2d.ts"), join(SRC_DIR, "viewers/net-map.ts"), solid3dEntry])).source]);
+  }
   if (existsSync(termEntry)) {
     builds.push([[termEntry], buildI18nBundle(literalI18nKeys([termEntry])).source]);
   }

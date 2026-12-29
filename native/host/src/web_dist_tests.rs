@@ -233,7 +233,8 @@ fn web_dist_is_fresh_and_meets_csp_and_size_budget() {
     assert!(solid3d <= 32 * 1024, "the lazy Solid3D chunk exceeds its 32 KB gz budget: {solid3d} bytes");
     assert!(trace3d <= 16 * 1024, "the lazy traced picture chunk exceeds its 16 KB gz budget: {trace3d} bytes");
     assert!(mesher <= 8 * 1024, "the lazy 3D geometry worker exceeds its 8 KB gz budget: {mesher} bytes");
-    assert!(wasm <= 64 * 1024, "the standalone Browser WASM bundle exceeds its 64 KB gz budget: {wasm} bytes");
+    // (it draws boards in 3D with the hub page's viewer, light and shadows and all)
+    assert!(wasm <= 72 * 1024, "the standalone Browser WASM bundle exceeds its 72 KB gz budget: {wasm} bytes");
 
     // 5. S8 CSP guard: HTML shells must contain no inline scripts or inline style attributes.
     for html_name in ["index.html", "pair.html"] {
