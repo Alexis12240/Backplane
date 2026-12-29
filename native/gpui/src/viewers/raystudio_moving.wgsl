@@ -138,6 +138,60 @@ fn far_of(uv: vec2<f32>) -> f32 { return room.lens.z / max(textureLoad(depth_tex
 fn way_of(uv: vec2<f32>) -> vec3<f32> { return room.fwd.xyz + room.right.xyz * (uv.x * 2.0 - 1.0) * room.lens.x * room.lens.y + room.up.xyz * (1.0 - uv.y * 2.0) * room.lens.x; }
 // where a point is on the screen, and how far in z
 fn on_screen(p: vec3<f32>) -> vec3<f32> { let d = p - room.eye.xyz; let z = dot(d, room.fwd.xyz); return vec3<f32>(dot(d, room.right.xyz) / (z * room.lens.x * room.lens.y) * 0.5 + 0.5, 0.5 - dot(d, room.up.xyz) / (z * room.lens.x) * 0.5, z); }
+// ---- smoke over a part past its limit in the heat film: a drawing that says which one and from when, not a calculation (the web's smoke.ts, whose head says more)
+fn cell3(a: vec3<f32>) -> f32 { var p = fract(a * vec3<f32>(0.1031, 0.1030, 0.0973)); p += dot(p, p.yxz + 33.33); return fract((p.x + p.y) * p.z); }
+fn puff(p: vec3<f32>) -> f32 {
+  let i = floor(p); var f = p - i; f = f * f * (3.0 - 2.0 * f); let o = vec2<f32>(0.0, 1.0);
+  return mix(mix(mix(cell3(i), cell3(i + o.yxx), f.x), mix(cell3(i + o.xyx), cell3(i + o.yyx), f.x), f.y), mix(mix(cell3(i + o.xxy), cell3(i + o.yxy), f.x), mix(cell3(i + o.xyy), cell3(i + o.yyy), f.x), f.y), f.z);
+}
+fn tall(i: u32) -> f32 { return room.size.w * 0.42 * (1.0 - exp(-room.burned[i].x * 0.55)) + 0.01; }
+fn wide_at(i: u32, h: f32) -> f32 { return room.smoke[i].w * 0.7 + h * 0.19; }
+fn drift(i: u32, h: f32) -> vec2<f32> { let l = room.size.w * 0.12; let s = f32(i) * 17.0; let at = h / l - room.burned[i].y * 0.5; return (vec2<f32>(puff(vec3<f32>(at, s, 1.5)), puff(vec3<f32>(at, s, 8.5))) - 0.5) * h * 0.95; }
+// how much of the light a millimetre of it takes
+fn thick(p: vec3<f32>, i: u32, fine: bool) -> f32 {
+  let d = p - room.smoke[i].xyz; let h = d.z * room.lens.w; let top = tall(i);
+  if (h < 0.0 || h > top) { return 0.0; }
+  let r = wide_at(i, h); let o = d.xy - drift(i, h); let q = dot(o, o) / (r * r);
+  if (q > 2.5) { return 0.0; }
+  let at = vec3<f32>(o, h - room.burned[i].y * room.size.w * 0.075) / (room.smoke[i].w * 0.55 + h * 0.13 + room.size.w * 0.012) + f32(i) * 7.0;
+  var n = puff(at) * 0.6 + puff(at * 2.1 + 5.0) * select(0.4, 0.28, fine); if (fine) { n += puff(at * 4.3 + 11.0) * 0.12; }
+  let body = smoothstep(0.26 + 0.22 * h / top, 1.0, exp(-q * 1.2) * (0.10 + 1.55 * n));
+  return body * 2.7 / r * (1.0 - smoothstep(0.25, 1.0, h / top)) * min(1.0, room.burned[i].x * 0.8);
+}
+// what is seen at `far` along the way, through the smoke before it
+fn smoked(was: vec3<f32>, uv: vec2<f32>, way: vec3<f32>, far: f32, dither: f32) -> vec3<f32> {
+  var c = was; let eye = room.eye.xyz; let side = room.lens.w; let clock = room.burned[0].y;
+  for (var i = 0u; i < 6u; i++) {
+    if (room.burned[i].x <= 0.0) { break; }
+    let base = room.smoke[i].xyz; let top = tall(i); let R = wide_at(i, top) * 1.6 + top * 0.48;
+    let o = eye.xy - base.xy; let a = max(dot(way.xy, way.xy), 1e-6); let b = dot(o, way.xy); let k = b * b - a * (dot(o, o) - R * R);
+    if (k > 0.0) {
+      let z0 = (base.z - eye.z) / way.z; let z1 = (base.z + side * top - eye.z) / way.z;
+      let t0 = max(max((-b - sqrt(k)) / a, min(z0, z1)), 0.0); let t1 = min(min((-b + sqrt(k)) / a, max(z0, z1)), far);
+      if (t1 > t0) {
+        let dt = (t1 - t0) / 42.0; let mm = dt * length(way); let lamp = room.lamp_at[0].xyz; var left = 1.0; var sum = vec3<f32>(0.0);
+        for (var s = 0; s < 42; s++) {
+          let p = eye + way * (t0 + (f32(s) + dither) * dt); let x = thick(p, i, true);
+          if (x < 1e-4) { continue; }
+          let r = wide_at(i, (p.z - base.z) * side); let lit = exp(-(thick(p + lamp * r * 0.45, i, false) + thick(p + lamp * r * 1.1, i, false)) * r * 0.9); let stops = 1.0 - exp(-x * mm);
+          sum += left * stops * room.open.xyz * vec3<f32>(0.62, 0.63, 0.66) * (0.26 + 0.74 * lit); left *= 1.0 - stops;
+          if (left < 0.02) { break; }
+        }
+        c = c * left + sum;
+      }
+    }
+    for (var s = 0; s < 9; s++) { // sparks: each a while on its way up, then again from another place
+      let seed = vec2<f32>(f32(s) * 3.7 + f32(i) * 11.0, 5.3); let w = clock * (0.45 + 0.5 * hash_at(seed)) + hash_at(seed + 2.0); let life = fract(w);
+      if (life * 1.6 > room.burned[i].x) { continue; }
+      let h = top * 0.75 * life; let turn = 6.2831853 * hash_at(seed + floor(w) * 1.7) + life * 5.0;
+      let at = on_screen(base + vec3<f32>(drift(i, h) + vec2<f32>(cos(turn), sin(turn)) * wide_at(i, h) * 0.8, h * side));
+      if (at.z <= 0.0 || at.z > far) { continue; }
+      let off = (uv - at.xy) * vec2<f32>(room.lens.y, 1.0) * 2.0 * room.lens.x * at.z; let size = room.size.w * 0.0011 * (1.3 - life);
+      c += vec3<f32>(9.0, 2.6, 0.5) * exp(-dot(off, off) / (size * size)) * (1.0 - life) * (1.0 - life);
+    }
+  }
+  return c;
+}
 @fragment fn fs_last(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
   let uv = at.xy / room.size.xy; let light = textureLoad(light_tex, vec2<i32>(at.xy), 0); let way = way_of(uv); let V = -normalize(way);
   let turn = hash_at(at.xy) * 6.2831853; let rich = room.blur.z > 0.5;
@@ -197,6 +251,10 @@ fn on_screen(p: vec3<f32>) -> vec3<f32> { let d = p - room.eye.xyz; let z = dot(
       }
     }
     c += back * (1.0 - light.a);
+  }
+  if (room.burned[0].x > 0.0) {
+    let down = (room.size.z - room.eye.z) / way.z; let far = select(1e9, far_of(uv), light.a > 0.5);
+    c = smoked(c, uv, way, select(far, min(far, down), down > 0.0), hash_at(at.xy + 5.0));
   }
   return vec4<f32>(as_linear(clamp(toned(c) + (hash_at(at.xy + 11.0) - 0.5) / 255.0, vec3<f32>(0.0), vec3<f32>(1.0))), 1.0);
 }

@@ -1,7 +1,7 @@
 //! The 3D page on the GPU. The model goes into one device buffer when it arrives and stays there; a picture is then one small uniform block, three draws and a read back, on the
 //! worker thread, with a context of its own (gpui lends out neither its device nor a way to draw into its frame on Linux, so the picture reaches it as an image). None from `new`
 //! when the machine has no usable device, or only a software one, which draws slower than raster.rs: the page then uses that. BACKPLANE_SOLID_RENDERER=cpu or gpu forces the choice.
-use super::{raster::Backdrop, relief::Relief, raystudio::{self as studio, Studio}};
+use super::{heatfilm::Smoke, raster::Backdrop, relief::Relief, raystudio::{self as studio, Studio}};
 use super::solid::{Camera, Mesh, RendererMode, FOV};
 use blade_graphics as gpu;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -106,7 +106,7 @@ const MAX_VRAM_CACHE_ENTRIES: usize = 64;
 struct Pipelines { bg: gpu::RenderPipeline, opaque: gpu::RenderPipeline, depth: gpu::RenderPipeline, blend: gpu::RenderPipeline, fade: gpu::RenderPipeline }
 /// `fades`: each group's fade (Mesh::groups), host memory rewritten for each picture, `cap` floats long.
 /// `cache`: bounded LRU of parked VRAM vertex buffers (still backed by live `Arc<Mesh>` via `Weak`) so A→B→A switches avoid re-upload.
-pub struct Gpu { ctx: std::mem::ManuallyDrop<gpu::Context>, encoder: gpu::CommandEncoder, pipes: Pipelines, targets: Vec<Target>, models: Vec<Model>, cache: Vec<Model>, cache_bytes: usize, fades: Option<(gpu::Buffer, usize)>, /** what `heat` was packed to, for the next picture (none: the board as it is) */ pub heat: Option<Vec<f32>>, heat_buf: Option<(gpu::Buffer, usize)>, /** the parts' shadows in the next pictures */ pub relief: Option<Arc<Relief>>, relief_buf: Option<(gpu::Buffer, usize, Option<Arc<Relief>>)>, last: Option<gpu::SyncPoint>, /** the studio, where this device has room for it; else `pipes` draw */ studio: Option<Studio>, pub device: String }
+pub struct Gpu { ctx: std::mem::ManuallyDrop<gpu::Context>, encoder: gpu::CommandEncoder, pipes: Pipelines, targets: Vec<Target>, models: Vec<Model>, cache: Vec<Model>, cache_bytes: usize, fades: Option<(gpu::Buffer, usize)>, /** what `heat` was packed to, for the next picture (none: the board as it is) */ pub heat: Option<Vec<f32>>, heat_buf: Option<(gpu::Buffer, usize)>, /** the parts' shadows in the next pictures */ pub relief: Option<Arc<Relief>>, relief_buf: Option<(gpu::Buffer, usize, Option<Arc<Relief>>)>, last: Option<gpu::SyncPoint>, /** Mux's */ smoke: Option<Smoke>, /** the studio, where this device has room for it; else `pipes` draw */ studio: Option<Studio>, pub device: String }
 
 /// Copies `n` bytes out of the read buffer. It is host memory the CPU does not cache (blade offers none that is: `Upload` is write-combined system memory, and
 /// `Shared` can be the card's own memory across the bus, 75 to 150 ms for one 1600 x 1000 picture on an RTX 5080), where ordinary loads crawl and streaming
@@ -319,7 +319,7 @@ enum Slot { Ready(Gpu), Failed }
 /// Lazily initialized GPU multiplexer: keeps one context per active adapter for the process lifetime (never torn down on exit) and releases
 /// uploaded vertex buffers when switching adapters or dropping to CPU.
 #[derive(Default)]
-pub struct Mux { /** the heat of the next pictures (Heat::pack), or none */ pub heat: Option<Vec<f32>>, /** the parts' shadows in them */ pub relief: Option<Arc<Relief>>, slots: Vec<(u32, Slot)>, active: Option<usize> }
+pub struct Mux { /** the heat of the next pictures (Heat::pack), or none */ pub heat: Option<Vec<f32>>, /** the parts' shadows in them */ pub relief: Option<Arc<Relief>>, /** the smoke over parts past a limit (the studio's only) */ pub smoke: Option<Smoke>, slots: Vec<(u32, Slot)>, active: Option<usize> }
 impl Mux {
     fn slot_index(&mut self, device_id: u32, tag: &str, allow_software: bool) -> usize {
         if let Some(i) = self.slots.iter().position(|(id, _)| *id == device_id) { return i }
@@ -353,7 +353,7 @@ impl Mux {
             let idx = self.slot_index(id, tag, force_gpu);
             if matches!(self.slots[idx].1, Slot::Failed) { continue }
             if let Some(prev) = self.active { if prev != idx { if let Some((_, Slot::Ready(g))) = self.slots.get_mut(prev) { g.clear_all(); } } }
-            let rendered = if let Slot::Ready(g) = &mut self.slots[idx].1 { g.heat.clone_from(&self.heat); g.relief.clone_from(&self.relief); g.render_layers(layers, fades, cam, w, h, back) } else { None };
+            let rendered = if let Slot::Ready(g) = &mut self.slots[idx].1 { g.heat.clone_from(&self.heat); g.relief.clone_from(&self.relief); g.smoke = self.smoke; g.render_layers(layers, fades, cam, w, h, back) } else { None };
             if let Some(px) = rendered {
                 self.active = Some(idx);
                 return Some((px, tag));
@@ -400,7 +400,7 @@ impl Gpu {
         if ctx.capabilities().sample_count_mask & SAMPLES == 0 || (info.is_software_emulated && !allow_software) { return None }
         let encoder = ctx.create_command_encoder(gpu::CommandEncoderDesc { name: "", buffer_count: 2 });
         let pipes = pipelines(&ctx);
-        Some(Gpu { ctx: std::mem::ManuallyDrop::new(ctx), encoder, pipes, targets: Vec::new(), models: Vec::new(), cache: Vec::new(), cache_bytes: 0, fades: None, heat: None, heat_buf: None, relief: None, relief_buf: None, last: None, studio: None, device: info.device_name })
+        Some(Gpu { ctx: std::mem::ManuallyDrop::new(ctx), encoder, pipes, targets: Vec::new(), models: Vec::new(), cache: Vec::new(), cache_bytes: 0, fades: None, heat: None, heat_buf: None, relief: None, relief_buf: None, last: None, smoke: None, studio: None, device: info.device_name })
     }
     fn wait(&mut self) -> bool { match self.last.take() { Some(s) => self.ctx.wait_for(&s, WAIT_MS), None => true } }
     fn same_model(m: &Model, l: &(&Arc<Mesh>, Option<u32>)) -> bool {
@@ -641,7 +641,7 @@ impl Gpu {
         let fading = self.put_fades(fades); let fbuf = self.fades?.0; let (heat, relief) = (self.put_heat(), self.put_relief());
         let mut s = self.studio.take()?;
         let kit = studio::Kit { ctx: &self.ctx, encoder: &mut self.encoder, models: &self.models, fades: fbuf, fading, heat, relief, upload: staging.map(|s| (s, copies)) };
-        let (done, read) = s.draw(kit, layers, fades, cam, w, h, back);
+        let (done, read) = s.draw(kit, layers, fades, cam, w, h, back, self.smoke.as_ref());
         let kept = studio::kept(); let mut px = self.read(done.clone(), read, w, h, if kept { WAIT_MS * 15 } else { WAIT_MS });
         if px.is_none() && self.wait() { // it answers, only not in time: this picture is had late, the next ones plainly
             px = self.read(done, read, w, h, 0); if let Some(b) = staging { self.ctx.destroy_buffer(b); }

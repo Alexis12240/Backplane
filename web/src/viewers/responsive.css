@@ -75,6 +75,7 @@
 }
 
 .bp-v-btn.is-on,
+.bp-v-btn.is-active,
 .bp-v-btn.is-primary {
   border-color: var(--accent);
   color: var(--accent);

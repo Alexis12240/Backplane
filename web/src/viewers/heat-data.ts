@@ -11,6 +11,8 @@ export interface HeatFilm {
   events: Array<{ at: number; kind: string; ref: string; limit_c?: number; of?: string; typical?: boolean }>; no_mass: string[];
 }
 
+/** How long the whole film plays, s. */
+export const PLAYS = 14;
 /** The two instants `s` is between, and how far it is from the first to the second. */
 export function between(at: number[], s: number): [number, number, number] {
   if (at.length < 2) return [0, 0, 0];

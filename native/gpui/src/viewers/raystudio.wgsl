@@ -14,6 +14,7 @@ struct Room {
   blur: vec4<f32>,  // the lens' radius and what it is sharp at; 1: corners and mirrors; 1: the tracer's heat
   lamp_at: array<vec4<f32>, 5>, lamp_right: array<vec4<f32>, 5>, lamp_up: array<vec4<f32>, 5>, lamp_light: array<vec4<f32>, 5>, falls: array<vec4<f32>, 5>,
   shade_at: array<mat4x4<f32>, 4>, shade_span: array<vec4<f32>, 4>, // what a map is across and deep, mm
+  smoke: array<vec4<f32>, 6>, burned: array<vec4<f32>, 6>, // where a plume begins and how wide it is there; how long it has burned (0: none), and the clock
 }
 // what: 0 the view, 1 the table's mirror, 2 a shadow map (which one in `n`); only: 0 what is at rest, 1 what is fading in
 struct Leg { what: u32, only: u32, n: u32, wide: u32, corner: vec2<u32>, count: u32, spare: u32 }

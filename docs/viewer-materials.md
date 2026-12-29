@@ -46,6 +46,18 @@ which draws with `raster.rs`. A part that fades in, and a drag, are never traced
 It is a picture, not a calculation: nothing reads it. SexyRendr (`native/sexcrandr_wgpu`) is the other renderer; it needs KiCad and a graphics card where the
 hub runs and is not in the published packages. The older page renderer of `viewer-pathtrace.md` went with the JavaScript client.
 
+### Smoke in the heat film
+
+When a part passes its limit in the film of how the board warms, smoke and a few sparks rise from it: a sign that says which part and from when. It is an
+**illustration, not a prediction**: a part over its limit need not smoke, nothing works out how it would, and the film's bar says so next to the estimate's own
+note while it is on ("Smoke" there takes it away). What is true in it is the part, the moment and the side of the board, which are the hub's
+(`events` of `mgmt.power.film`, kind `limit`); its shape, colour, height and speed are made up.
+
+It is a volume the view's light is followed through in the last pass (`smoke.ts`, `raystudio_moving.wgsl` `smoked`): procedural noise that rises, 42 steps a pixel
+where it is, darker where more of it stands before the key lamp, behind what is nearer. Its clock is the bar's, so it stands still when the film does and an instant
+always looks the same. At most six parts smoke, only on the side that is seen. The traced picture has none, so a view with smoke is not traced; nor is there any where the
+view is drawn plainly (no GPU), and the desktop then offers no "Smoke".
+
 ### Where the numbers are from
 
 | What | Value | From |

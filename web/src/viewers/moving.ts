@@ -2,6 +2,7 @@
  * mirrored, the dark of corners, what glossy surfaces mirror of the picture itself, and the tone. The traced picture (trace3d.ts) is lit by the same
  * studio, so one goes over into the other. */
 import { LAMP_COUNT, LAMPS, putRig, STUDIO_GLSL, type Rig } from "./studio-light";
+import { SMOKE_GLSL, type Smoke } from "./smoke";
 import { TONE_GLSL } from "./tone";
 
 /** The lamps that throw a shadow, the strongest first, and straight down for what stands close over a table. */
@@ -69,7 +70,7 @@ ${TONE_GLSL}
 float farOf(vec2 uv) { float z = texture(uDepth, uv).r * 2.0 - 1.0; return 2.0 * uLens.z * uLens.w / (uLens.w + uLens.z - z * (uLens.w - uLens.z)); }
 vec3 wayOf(vec2 uv) { vec2 q = (uv * 2.0 - 1.0) * vec2(uLens.x * uLens.y, uLens.x); return uFwd + uRight * q.x + uUp * q.y; }
 vec2 onScreen(vec3 p, out float far) { vec3 d = p - uEye; far = dot(d, uFwd); return vec2(dot(d, uRight) / (far * uLens.x * uLens.y), dot(d, uUp) / (far * uLens.x)) * 0.5 + 0.5; }
-void main() {
+${SMOKE_GLSL}void main() {
   vec4 light = texture(uLight, vUv);
   vec3 way = wayOf(vUv), V = -normalize(way);
   float turn = hashAt(gl_FragCoord.xy) * 6.2831853;
@@ -131,6 +132,10 @@ void main() {
     }
     c += back * (1.0 - light.a);
   }
+  if (uSmokes > 0) {
+    float far = light.a > 0.5 ? farOf(vUv) : 1e9, down = (uTable - uEye.z) / way.z;
+    c = smoked(c, way, down > 0.0 ? min(far, down) : far, hashAt(gl_FragCoord.xy + 5.0));
+  }
   outColor = vec4(toned(c) + (hashAt(gl_FragCoord.xy + 11.0) - 0.5) / 255.0, 1.0);
 }
 `;
@@ -139,6 +144,7 @@ export interface Draw { opaque(): void }
 export interface MovingView {
   mvp: Float32Array; eye: ArrayLike<number>; right: ArrayLike<number>; up: ArrayLike<number>; fwd: ArrayLike<number>; tan: number; near: number; far: number; width: number; height: number;
   low: ArrayLike<number>; high: ArrayLike<number>; table: number; side: 1 | -1; rig: Rig; top: ArrayLike<number>; bottom: ArrayLike<number>;
+  smoke?: Smoke | null;
 }
 function program(gl: WebGL2RenderingContext, vert: string, frag: string): WebGLProgram {
   const p = gl.createProgram()!;
@@ -248,6 +254,8 @@ export class Moving {
     gl.uniform1f(u("uTable"), v.table); gl.uniform1f(u("uReach"), Math.hypot(v.high[0] - v.low[0], v.high[1] - v.low[1])); gl.uniform1i(u("uRich"), this.rich ? 1 : 0);
     const share = new Float32Array(THROW * 3); for (let i = 0; i < THROW; i++) for (let k = 0; k < 3; k++) share[i * 3 + k] = v.rig.falls[i * 3 + k] * Math.max(0, v.rig.at[i * 3 + 2] * v.side) / Math.PI / v.rig.open[k];
     gl.uniform3fv(u("uShare"), share); gl.uniform1fv(u("uHalf"), LAMPS.slice(0, THROW).map((l) => (l.half[0] + l.half[1]) / 2));
+    gl.uniform1i(u("uSmokes"), v.smoke?.many ?? 0);
+    if (v.smoke?.many) { gl.uniform4fv(u("uSmoke"), v.smoke.at); gl.uniform1fv(u("uSmokeAge"), v.smoke.age); gl.uniform1f(u("uClock"), v.smoke.clock); }
     putRig(gl, p, v.rig, v.side); this.putShadows(p);
     gl.bindVertexArray(this.vao); gl.drawArrays(gl.TRIANGLES, 0, 3); gl.bindVertexArray(null);
     gl.bindSampler(4, null); gl.bindSampler(5, null); gl.enable(gl.DEPTH_TEST);

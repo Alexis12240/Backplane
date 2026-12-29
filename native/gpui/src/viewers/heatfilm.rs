@@ -26,9 +26,13 @@ pub fn risk_of(kind: &str) -> String {
         "resistor" => tf("gpui.mgmt.thermal.risk.resistor", &[]), "plastic" => tf("gpui.mgmt.thermal.risk.plastic", &[]), "chip" | "power" => tf("gpui.mgmt.thermal.risk.chip", &[]), _ => String::new(),
     }
 }
+/// Smoke over the parts past a limit (raystudio_moving.wgsl `smoked`): where each plume begins and how wide it is there, and how long it has burned with
+/// the film's clock. A sign that says which part and from when; a part over its limit need not smoke, and the film's bar says so. The web's smoke.ts.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Smoke { pub at: [[f32; 4]; 6], pub burned: [[f32; 4]; 6] }
 /// The board's colours at an instant: each face's rise over the air (K) by its cells, and each part's.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Heat { pub size: (usize, usize), /** left and top, mm, y down */ pub corner: [f32; 2], pub pitch: f32, /** the height between the two faces, mm */ pub mid: f32, /** the scale's length, K */ pub span: f32, pub shades: Arc<Vec<[f32; 3]>>, /** the front's, then the back's */ pub faces: Vec<f32>, parts: HashMap<String, Row> }
+pub struct Heat { pub size: (usize, usize), /** left and top, mm, y down */ pub corner: [f32; 2], pub pitch: f32, /** the height between the two faces, mm */ pub mid: f32, /** the scale's length, K */ pub span: f32, pub shades: Arc<Vec<[f32; 3]>>, /** the front's, then the back's */ pub faces: Vec<f32>, parts: HashMap<String, Row>, /** over the parts past a limit */ pub smoke: Option<Smoke> }
 
 /// How long the whole film plays, s, and how many times faster it can go.
 pub const PLAYS: f32 = 14.0;
@@ -84,7 +88,26 @@ impl Film {
                     None => row[2..].fill((value_at(&self.at, v, s) - self.ambient) as f32),
                 }
                 (k.clone(), row)
-            }).collect() }
+            }).collect(), smoke: None }
+    }
+    /// Whether a part passes a limit in it.
+    pub fn over(&self) -> bool { self.events.iter().any(|e| e.kind == "limit") }
+    /// The film's own clock, s of its playing: most of the simulated time is late, so it goes with the root of it. It stands still with the bar.
+    fn played(&self, s: f64) -> f32 { PLAYS * (s.max(0.0) / self.at.last().copied().unwrap_or(1.0).max(1e-6)).sqrt() as f32 }
+    /// The smoke at `s`: over the parts past a limit by then, first the first, that stand on the side that is seen (`side`: 1 over, -1 under). `at`: a part's box.
+    pub fn smoke(&self, s: f64, side: f32, mid: f32, at: impl Fn(&str) -> Option<([f32; 3], [f32; 3])>) -> Option<Smoke> {
+        let (mut out, mut n, clock) = (Smoke::default(), 0, self.played(s)); let mut seen: Vec<&str> = vec![];
+        for e in self.events.iter().filter(|e| e.kind == "limit" && e.at <= s) {
+            if n == out.at.len() || seen.contains(&e.part.as_str()) { continue }
+            seen.push(&e.part);
+            let (Some((low, high)), age) = (at(&e.part), clock - self.played(e.at)) else { continue };
+            // (the box alone would take a part with long pins for one on the other side)
+            let back = self.bodies.get(&e.part).map_or(high[2] - mid < mid - low[2], |b| b.0 < 0.0);
+            if age <= 0.0 || back == (side > 0.0) { continue }
+            out.at[n] = [(low[0] + high[0]) / 2.0, (low[1] + high[1]) / 2.0, if side > 0.0 { high[2] } else { low[2] }, ((high[0] - low[0]).min(high[1] - low[1]) * 0.4).clamp(0.5, 5.0)];
+            out.burned[n] = [age, clock, 0.0, 0.0]; n += 1;
+        }
+        (n > 0).then_some(out)
     }
     /// What has happened by `s`, the last of it; before anything has, nothing.
     pub fn saying(&self, s: f64) -> String {
@@ -153,6 +176,15 @@ pub(crate) fn sample() -> Value {
 mod tests {
     use super::{between, clock, layered, sample, Film};
     use serde_json::json;
+    #[test] fn heatfilm_a_part_smokes_from_its_limit_on_on_the_side_it_stands_on() {
+        let f = Film::read(&sample()).unwrap();
+        // its pins go farther down than its body stands up
+        let at = |r: &str| (r == "U1").then_some(([0.0, 0.0, -6.0], [4.0, 10.0, 4.0]));
+        assert!(f.over() && f.smoke(49.0, 1.0, 0.0, at).is_none() && f.smoke(100.0, -1.0, 0.0, at).is_none() && f.smoke(100.0, 1.0, 0.0, |_| None).is_none());
+        let s = f.smoke(100.0, 1.0, 0.0, at).unwrap();
+        assert_eq!(s.at[0], [2.0, 5.0, 4.0, 1.6]); assert_eq!(s.burned[1][0], 0.0);
+        assert!((s.burned[0][0] - super::PLAYS * (1.0 - 0.5f32.sqrt())).abs() < 1e-3 && s.burned[0][1] == super::PLAYS);
+    }
     #[test] fn heatfilm_goes_evenly_between_two_instants() {
         assert_eq!((between(&[0.0, 10.0, 30.0], 20.0), between(&[0.0, 10.0], 99.0), between(&[5.0], 1.0)), ((1, 2, 0.5), (0, 1, 1.0), (0, 0, 0.0)));
         let f = Film::read(&sample()).unwrap();

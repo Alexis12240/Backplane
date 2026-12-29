@@ -262,6 +262,13 @@ impl Layers {
         let (center, radius) = if board.is_some() { (first.center, first.radius) } else { bound(&parts) };
         Some(Layers { board, parts, center, radius, heat: None })
     }
+    /// Where a part is, low and high, once it has come.
+    pub fn box_of(&self, r: &str) -> Option<([f32; 3], [f32; 3])> {
+        let (p, k) = self.parts.iter().find_map(|p| Some((p, p.refs.iter().position(|x| x == r)?)))?;
+        let each = p.tris.len() / p.refs.len(); let mut b = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        for t in p.tris.get(k * each..(k + 1) * each)? { for (i, v) in t.iter().enumerate() { b.0[i % 3] = b.0[i % 3].min(*v); b.1[i % 3] = b.1[i % 3].max(*v); } }
+        b.0[0].is_finite().then_some(b)
+    }
     /// Each fade group's instances (the board's group has none).
     pub fn rows(&self, h: &Heat) -> Vec<Vec<Row>> { std::iter::once(vec![]).chain(self.parts.iter().map(|p| p.refs.iter().map(|r| h.part(r)).collect())).collect() }
     /// The heat over `combined`: the parts, and which of them each triangle is of.
@@ -737,7 +744,7 @@ impl Drawer {
         let shadows = relief::of(model.board.as_ref(), &model.parts);
         #[cfg(any(target_os = "linux", target_os = "windows"))] {
             let mut mux = super::solid_gpu::mux().lock().unwrap_or_else(|e| e.into_inner());
-            mux.heat = model.heat.as_ref().map(|h| h.pack(&model.rows(h)));
+            mux.heat = model.heat.as_ref().map(|h| h.pack(&model.rows(h))); mux.smoke = model.heat.as_ref().and_then(|h| h.smoke);
             mux.relief.clone_from(&shadows);
             if mode == RendererMode::Cpu {
                 mux.forget();
@@ -826,7 +833,7 @@ impl Worker {
                 if let Some((px, by)) = drawer.draw(&mesh, &fades, &cam, w, h, ss, &back, &move || wanted(draft, my, g.load(Ordering::Relaxed))) {
                     if let Some(image) = to_image(px, w, h) { if tx.send_blocking(Msg::Image { ticket: my, key: key.clone(), view_rev, image, ms: t0.elapsed().as_secs_f64() * 1000.0, w, h, by, draft }).is_err() { return } }
                     // left still, its light is followed until it is done or something else is asked for
-                    if !draft && by != "cpu" && fades.iter().all(|f| *f >= 1.0) {
+                    if !draft && by != "cpu" && mesh.heat.as_ref().is_none_or(|h| h.smoke.is_none()) && fades.iter().all(|f| *f >= 1.0) {
                         let idle = || g3.load(Ordering::Relaxed) == my && { let p = s2.0.lock().unwrap_or_else(|e| e.into_inner()); p.frames.is_empty() && p.render.is_none() && !p.shutdown && !p.forget };
                         drawer.trace(&mesh, &cam, w, h, &back, &idle, &mut |px| to_image(px, w, h).is_none_or(|image| tx.send_blocking(Msg::Image { ticket: my, key: key.clone(), view_rev, image, ms: t0.elapsed().as_secs_f64() * 1000.0, w, h, by: "traced", draft }).is_ok()));
                     }
@@ -922,6 +929,8 @@ struct SolidCore {
     refined: Vec<([f32; 3], f32)>,
     /// the film of how the board warms, and where on its bar it is (0 to 1)
     film: Option<(Arc<Film>, f32)>,
+    /// whether the parts past a limit smoke in it
+    smokes: bool,
     view_rev: u64,
     image: Option<Arc<RenderImage>>,
     image_key: String,
@@ -945,7 +954,7 @@ impl SolidCore {
     fn new() -> Self {
         SolidCore {
             probe: String::new(), lit: None, mesh: None, key: String::new(), cam: None, touched: false, fit_aspect: 0.0,
-            fitted: ([0.0; 3], 0.0), refined: Vec::new(), film: None, view_rev: 0, image: None, image_key: String::new(),
+            fitted: ([0.0; 3], 0.0), refined: Vec::new(), film: None, smokes: true, view_rev: 0, image: None, image_key: String::new(),
             image_size: (0, 0), image_view_rev: 0, image_gen: 0, retired: Vec::new(), frames: 0, born: Vec::new(),
             parts: (0, 0), prev: None, restored: None, back: raster::Backdrop::DARK, renderer: RendererMode::current(), asked: (0, 0), latest: 0, on_screen: 0, floor: 0,
         }
@@ -1132,7 +1141,12 @@ impl SolidCore {
         let (w, h) = target_px(panel_wh_sf.0, panel_wh_sf.1, panel_wh_sf.2, draft, draft_scale)?;
         self.asked = (w, h);
         let mesh = match &self.film {
-            Some((f, way)) => Arc::new(Layers { board: mesh.board.clone(), parts: mesh.parts.clone(), center: mesh.center, radius: mesh.radius, heat: Some(Arc::new(f.heat(f.seconds(*way), mesh.center[2], relief::of(mesh.board.as_ref(), &mesh.parts).map_or(0.0, |r| r.half)))) }),
+            Some((f, way)) => Arc::new(Layers { board: mesh.board.clone(), parts: mesh.parts.clone(), center: mesh.center, radius: mesh.radius, heat: Some(Arc::new({
+                let (s, mid) = (f.seconds(*way), mesh.center[2]);
+                let mut heat = f.heat(s, mid, relief::of(mesh.board.as_ref(), &mesh.parts).map_or(0.0, |r| r.half));
+                if self.smokes { heat.smoke = f.smoke(s, if cam.eye()[2] < mid { -1.0 } else { 1.0 }, mid, |r| mesh.box_of(r)); }
+                heat
+            })) }),
             None => mesh,
         };
         Some((self.key.clone(), mesh, cam, self.view_rev, w, h))
@@ -1275,12 +1289,17 @@ impl SolidPage {
             .children(film.ticks.iter().map(tick));
         let mut note = tf("gpui.mgmt.thermal.film.note", &[]);
         if !film.no_mass.is_empty() { note = format!("{note} {}", tf("gpui.mgmt.thermal.film.nomass", &[("what", film.no_mass.join(", ").into())])) } // i18n-ok: two sentences of the catalog
+        // smoke is the studio's: a machine that draws plainly has none to offer
+        let smoky = film.over() && rays().1;
+        if smoky && self.core.smokes { note = format!("{note} {}", tf("gpui.mgmt.thermal.film.smoke.note", &[])) } // i18n-ok: two sentences of the catalog
         Some(div().id("film").absolute().left_2().right_2().bottom_2().p_2().flex().flex_col().gap_1().bg(rgba(0x161c26ee)).border_1().border_color(line).text_size(crate::scale::tpx(12.)).text_color(text).occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(div().flex().items_center().gap_2()
                 .child(btn("film:play", tf(if self.film_run.1 { "gpui.mgmt.thermal.film.pause" } else { "gpui.mgmt.thermal.film.play" }, &[])).on_click(cx.listener(|this, _, _, cx| { if this.film_run.1 { this.film_pause() } else { this.film_play(cx) } cx.notify() })))
                 .child(btn("film:speed", format!("{}×", heatfilm::SPEEDS[self.film_run.2])).tooltip(crate::keys::tip(&tf("gpui.mgmt.thermal.film.speed", &[]), "", false)).on_click(cx.listener(|this, _, _, cx| { this.film_run.2 = (this.film_run.2 + 1) % heatfilm::SPEEDS.len(); cx.notify() })))
                 .child(track)
+                .children(smoky.then(|| btn("film:smoke", tf("gpui.mgmt.thermal.film.smoke", &[])).when(self.core.smokes, |d| d.border_color(rgb(0xffe066)))
+                    .on_click(cx.listener(|this, _, _, cx| { this.core.smokes = !this.core.smokes; this.core.bump_view(); this.ask_render(false); cx.notify() }))))
                 .child(btn("film:close", trs("Close")).on_click(cx.listener(|_, _, _, cx| cx.emit(SolidEvent::FilmClosed)))))
             .child(div().flex().flex_wrap().items_center().gap_x_3().gap_y_1()
                 .child(div().flex_shrink_0().w(crate::scale::tpx(110.)).text_size(crate::scale::tpx(16.)).child(heatfilm::clock(s)))

@@ -1,7 +1,7 @@
 //! The 3D page's studio on a GPU with room for it: soft shadows, mirrors and a lamp rig while the view moves (raystudio_moving.wgsl), and, left still, its light followed
 //! ray by ray (raystudio_trace.wgsl). The web's moving.ts, studio-light.ts, trace-bvh.ts and trace3d.ts in Rust, so both clients show one picture: docs/viewer-materials.md.
 //! solid_gpu.rs owns the device and the models' buffers; what fails here, or is too slow, is drawn by its plain pipelines instead.
-use super::{raster::Backdrop, solid::{Camera, Mesh, FOV}, solid_gpu::{self as sg, Model, DEPTH, FORMAT, SAMPLES}};
+use super::{heatfilm::Smoke, raster::Backdrop, solid::{Camera, Mesh, FOV}, solid_gpu::{self as sg, Model, DEPTH, FORMAT, SAMPLES}};
 use blade_graphics as gpu;
 use std::sync::{atomic::{AtomicBool, AtomicU8, Ordering}, Arc, Weak};
 
@@ -25,7 +25,7 @@ const SHADES: usize = 4; const THROW: usize = 3; const SIDE: u32 = 2048;
 /// raystudio.wgsl `Room`
 #[repr(C)] #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, PartialEq, Debug)]
 pub struct Room { eye: [f32; 4], right: [f32; 4], up: [f32; 4], fwd: [f32; 4], lens: [f32; 4], size: [f32; 4], top: [f32; 4], bottom: [f32; 4], open: [f32; 4], blur: [f32; 4],
-    lamp_at: [[f32; 4]; 5], lamp_right: [[f32; 4]; 5], lamp_up: [[f32; 4]; 5], lamp_light: [[f32; 4]; 5], falls: [[f32; 4]; 5], shade_at: [[[f32; 4]; 4]; SHADES], shade_span: [[f32; 4]; SHADES] }
+    lamp_at: [[f32; 4]; 5], lamp_right: [[f32; 4]; 5], lamp_up: [[f32; 4]; 5], lamp_light: [[f32; 4]; 5], falls: [[f32; 4]; 5], shade_at: [[[f32; 4]; 4]; SHADES], shade_span: [[f32; 4]; SHADES], smoke: [[f32; 4]; 6], burned: [[f32; 4]; 6] }
 /// raystudio.wgsl `Leg`
 #[repr(C)] #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 struct Leg { what: u32, only: u32, n: u32, wide: u32, corner: [u32; 2], count: u32, spare: u32 }
@@ -263,9 +263,10 @@ impl Studio {
     }
     fn drop_target(ctx: &gpu::Context, t: Target) { for x in t.full.all().into_iter().chain(t.half.all()).chain([t.out]) { drop_tex(ctx, x); } ctx.destroy_buffer(t.read); }
     /// The moving view's picture, begun: the buffer it will be in. The device is idle.
-    pub fn draw(&mut self, kit: Kit, layers: &[(&Arc<Mesh>, Option<u32>)], fades: &[f32], cam: &Camera, w: usize, h: usize, back: &Backdrop) -> (gpu::SyncPoint, gpu::Buffer) {
+    pub fn draw(&mut self, kit: Kit, layers: &[(&Arc<Mesh>, Option<u32>)], fades: &[f32], cam: &Camera, w: usize, h: usize, back: &Backdrop, smoke: Option<&Smoke>) -> (gpu::SyncPoint, gpu::Buffer) {
         let Kit { ctx, encoder, models, fades: fbuf, fading, heat, relief, upload } = kit;
         let reach = self.reach(layers); let mut room = room(cam, w, h, back, reach); room.blur[2] = if self.rich { 1.0 } else { 0.0 };
+        if let Some(s) = smoke { (room.smoke, room.burned) = (s.at, s.burned); }
         unsafe { *(self.room.data() as *mut Room) = room; } ctx.sync_buffer(self.room);
         let (at, made) = self.target(ctx, (w as u32, h as u32));
         let cast: Cast = (layers.iter().map(|l| Arc::as_ptr(l.0) as usize).collect(), room.lens[3], fades.to_vec());

@@ -14,6 +14,7 @@ import { LAMP_COUNT, LAMPS, putRig, rig, STUDIO_GLSL, type Rig } from "./studio-
 import { lightFor, TONE_GLSL } from "./tone";
 import { SURFACE_GLSL } from "./surface";
 import { LAMP_LIGHT_GLSL, Moving, SHADOW_GLSL, type MovingView } from "./moving";
+import { smokeAt, type Box, type Smoke } from "./smoke";
 import type { Tracer } from "./trace3d";
 import type { TraceBatch, TracePack } from "./trace-bvh";
 import { packRelief, reliefOf, stand, type Relief } from "./relief";
@@ -518,6 +519,29 @@ export class Solid3DViewer {
   setHeatTime(at: number): void {
     if (this.film) { this.film.at = at; this.scheduleDraw(); }
   }
+  /** Whether the parts past a limit smoke (smoke.ts). */
+  setSmoke(on: boolean): void { if (this.smokes !== on) { this.smokes = on; this.scheduleDraw(); } }
+  private smokes = true;
+  private smoke(side: 1 | -1): Smoke | null {
+    const f = this.film;
+    return f && this.smokes ? smokeAt(f.of, f.at, side, (this.boardMid ?? this.center[2]), (ref) => this.boxOf(ref)) : null;
+  }
+  private get boardMid(): number | undefined { return this.relief?.of.mid; }
+  private boxes = new Map<string, Box>();
+  /** Where a part is, once it has come. */
+  private boxOf(ref: string): Box | null {
+    const had = this.boxes.get(ref);
+    if (had) return had;
+    for (const b of this.partBatches) {
+      const k = b.refs?.indexOf(ref) ?? -1;
+      if (k < 0) continue;
+      const each = b.kept.positions.length / b.refs!.length, low = [Infinity, Infinity, Infinity], high = [-Infinity, -Infinity, -Infinity];
+      for (let i = k * each; i < (k + 1) * each; i++) { const v = b.kept.positions[i], a = i % 3; if (v < low[a]) low[a] = v; if (v > high[a]) high[a] = v; }
+      const box = { low, high }; this.boxes.set(ref, box);
+      return box;
+    }
+    return null;
+  }
   /** The film's textures and uniforms for this draw. The faces are sent when the two instants change; between them the shader blends. */
   private putHeat(gl: WebGL2RenderingContext, prog: WebGLProgram, there = false): void {
     const u = (n: string) => gl.getUniformLocation(prog, n);
@@ -947,6 +971,7 @@ export class Solid3DViewer {
   private settle(animating: boolean): void {
     this.stopTrace();
     if (!this.gl || animating || this.traceMode === "off" || this.wireMode !== "off" || this.shadeMode !== "studio" || !this.boardBatch) return;
+    if (this.smoke(this.seenFrom(this.cam?.eye[2] ?? 1))?.many) return; // (the traced picture has no smoke in it)
     if (this.slow && this.traceMode === "auto" || this.noTracer || !this.gl.getExtension("EXT_color_buffer_float")) return;
     this.stillAt = performance.now();
     this.traceRaf = requestAnimationFrame(this.traceStep);
@@ -1077,7 +1102,7 @@ export class Solid3DViewer {
     this.keepUp(now);
     const prog = this.prog, moving = this.wireMode === "off" && this.shadeMode === "studio" ? this.moves() : null;
     const [low, high] = this.reach, side = this.seenFrom(eye[2]);
-    const mv: MovingView = { mvp, eye, right, up, fwd, tan: TAN, near, far, width: pw, height: ph, low, high, side, table: side > 0 ? low[2] - 0.05 : high[2] + 0.05, rig: this.rigs[side > 0 ? 0 : 1], ...this.backdrop() };
+    const mv: MovingView = { mvp, eye, right, up, fwd, tan: TAN, near, far, width: pw, height: ph, low, high, side, table: side > 0 ? low[2] - 0.05 : high[2] + 0.05, rig: this.rigs[side > 0 ? 0 : 1], ...this.backdrop(), smoke: this.smoke(side) };
     const scene = (at: Float32Array, mirrored: boolean): void => {
       gl.useProgram(prog);
       const u = (n: string) => gl.getUniformLocation(prog, n);
@@ -1190,7 +1215,7 @@ export class Solid3DViewer {
   }
   /** What is on show changed: its shadows, its span and the traced picture's triangles are worked out again. */
   private changed(from?: Float32Array): void {
-    this.packed = "no";
+    this.packed = "no"; this.boxes.clear();
     if (this.moving) this.moving.stale = true;
     if (!from) { this.reach = [[Infinity, Infinity, Infinity], [-Infinity, -Infinity, -Infinity]]; return; }
     const [lo, hi] = this.reach;
