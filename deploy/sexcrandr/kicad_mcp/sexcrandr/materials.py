@@ -37,36 +37,52 @@ class Finish:
     # a soft glow of the body colour towards grazing angles. Rendered as sheen
     # in the body colour (real-time stand-in for subsurface scattering).
     scatter: float = 0
+    # Light that goes into the body, for the path tracer: millimetres between two scatters there
+    # (supposed: no maker states it), and whether the body is seen through or only glows.
+    depth: float = 0
+    clear: bool = False
 
 
+def srgb(paint: str) -> RGB:
+    """Linear RGB of a hex paint."""
+    values = (int(paint[i : i + 2], 16) / 255 for i in (0, 2, 4))
+    return tuple(v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in values)
+
+
+# Gold, copper and aluminium reflect what was measured of them: Johnson and Christy, Phys. Rev. B 6, 4370 (1972)
+# for the first two, Rakic, Appl. Opt. 34, 4755 (1995), weighed by the CIE 1931 observer (docs/viewer-materials.md
+# has the table). Tin (0.828 there) and nickel were already within a few hundredths of theirs.
 LIBRARY = {
     "matte_tin": Finish((0.70, 0.71, 0.71), 0.97, 0.255, "cast", 0.55, 0.14, "z", 0.0),
     "bright_tin": Finish((0.81, 0.83, 0.85), 0.97, 0.205, "satin", 0.75, 0.18, "z", 0.12),
     "solder": Finish((0.78, 0.80, 0.82), 0.97, 0.18, "reflow", 1.6),
-    "enig": Finish((0.79, 0.49, 0.18), 1, 0.285, "cast", 1.2, 0.40),
-    "hard_gold": Finish((0.98, 0.62, 0.16), 0.98, 0.18, "brush", 1, 0.3, "x", 0.22),
-    "copper": Finish((0.935, 0.345, 0.228), 0.98, 0.272, "brush", 1.75, 0.84, "z", 0.32),
+    "enig": Finish((1.0, 0.737, 0.363), 1, 0.285, "cast", 1.2, 0.40),
+    "hard_gold": Finish((1.0, 0.737, 0.363), 0.98, 0.18, "brush", 1, 0.3, "x", 0.22),
+    "copper": Finish((0.952, 0.630, 0.519), 0.98, 0.272, "brush", 1.75, 0.84, "z", 0.32),
     "enamel": Finish((0.70, 0.15, 0.026), 0.78, 0.24, "brush", 2, 0.38, "x", 0.2, 0.64, 0.12),
-    "aluminium": Finish((0.81, 0.81, 0.79), 0.94, 0.405, "satin", 1.25, 0.04, "can", 0.05),
-    "aluminium_top": Finish((0.87, 0.87, 0.85), 0.93, 0.395, "brush", 2.6, 0.075, "x", 0.36),
+    "aluminium": Finish((0.907, 0.916, 0.922), 0.94, 0.405, "satin", 1.25, 0.04, "can", 0.05),
+    "aluminium_top": Finish((0.907, 0.916, 0.922), 0.93, 0.395, "brush", 2.6, 0.075, "x", 0.36),
     "steel": Finish((0.68, 0.71, 0.74), 0.99, 0.175, "satin", 0.75, 0.10, "x", 0.09),
     "nickel": Finish((0.66, 0.63, 0.56), 0.96, 0.245, "cast", 1.3, 0.48),
     "shunt_alloy": Finish((0.39, 0.33, 0.23), 0.93, 0.49, "brush", 2.6, 1.1, "z", 0.28),
     "epoxy": Finish((0.008, 0.009, 0.012), 0, 0.54, "cast", 1.3, 1.08),
     "mlcc_tan": Finish((0.33, 0.144, 0.061), 0, 0.48, "sinter", 1, 0.54, coat=0.08),
     "mlcc_grey": Finish((0.245, 0.24, 0.22), 0, 0.51, "sinter", 1, 0.6),
-    "alumina": Finish((0.81, 0.79, 0.73), 0, 0.53, "sinter", 1.2, 0.62),
+    "alumina": Finish((0.81, 0.79, 0.73), 0, 0.53, "sinter", 1.2, 0.62, depth=0.1),
     "ferrite": Finish((0.102, 0.093, 0.083), 0, 0.64, "sinter", 2.3, 1.35),
     # Moulded nylon (XT60 and similar) is dead matte in hand; no clearcoat.
-    "nylon_yellow": Finish((0.80, 0.33, 0.002), 0, 0.78, "peel", 2, 0.3, scatter=0.55),
-    "nylon": Finish((0.075, 0.19, 0.41), 0, 0.78, "peel", 2, 0.3, tint=True, scatter=0.55),
+    "nylon_yellow": Finish((0.80, 0.33, 0.002), 0, 0.78, "peel", 2, 0.3, scatter=0.55, depth=0.3),
+    "nylon": Finish((0.075, 0.19, 0.41), 0, 0.78, "peel", 2, 0.3, tint=True, scatter=0.55, depth=0.3),
     "pbt_black": Finish((0.012, 0.013, 0.015), 0, 0.43, "peel", 1.8, 0.92, coat=0.12),
-    "pbt_white": Finish((0.79, 0.79, 0.755), 0, 0.345, "peel", 1.3, 0.58, coat=0.19),
-    "pbt_beige": Finish((0.77, 0.57, 0.365), 0, 0.36, "peel", 1.3, 0.62, coat=0.17),
+    "pbt_white": Finish((0.79, 0.79, 0.755), 0, 0.345, "peel", 1.3, 0.58, coat=0.19, depth=0.22),
+    "pbt_beige": Finish((0.77, 0.57, 0.365), 0, 0.36, "peel", 1.3, 0.62, coat=0.17, depth=0.2),
     "pbt": Finish((0.007, 0.106, 0.03), 0, 0.425, "peel", 1.8, 0.85, coat=0.14, tint=True),
     "black_resin": Finish((0.008, 0.008, 0.009), 0, 0.31, "cast", 1, 0.36, coat=0.23),
     # The dipped body of an axial resistor, in the colour of its model.
     "lacquer": Finish((0.75, 0.46, 0.21), 0, 0.36, "peel", 1.6, 0.4, coat=0.3, tint=True),
+    # Heat-shrunk PVC of a capacitor or choke, and the glass of a DO-35, in the part's colour.
+    "sleeve": Finish((0.01, 0.011, 0.014), 0, 0.34, "peel", 2.2, 0.3, coat=0.3, coat_rough=0.14, tint=True),
+    "glass": Finish((0.9, 0.42, 0.15), 0, 0.06, "peel", 3, 0.05, coat=0, tint=True, depth=60, clear=True),
     "lens": Finish(
         (0.95, 0.68, 0.19),
         0,
@@ -77,6 +93,8 @@ LIBRARY = {
         coat=0.48,
         coat_rough=0.09,
         tint=True,
+        depth=2.2,
+        clear=True,
     ),
     "ink": Finish((0.026, 0.027, 0.030), 0, 0.62, "cast", 1.1, 0.16, tint=True),
     "blue_ink": Finish((0.012, 0.27, 0.48), 0, 0.60, "cast", 1.1, 0.16),
@@ -84,7 +102,7 @@ LIBRARY = {
     "white_ink": Finish((0.76, 0.75, 0.72), 0, 0.47, "cast", 1.2, 0.68),
     "laser": Finish((0.105, 0.103, 0.095), 0, 0.66, "cast", 1.4, 1),
     "rubber": Finish((0.009, 0.01, 0.012), 0, 0.71, "peel", 2, 1.2),
-    "ptfe": Finish((0.89, 0.88, 0.83), 0, 0.47, "cast", 1.6, 0.6),
+    "ptfe": Finish((0.89, 0.88, 0.83), 0, 0.47, "cast", 1.6, 0.6, depth=0.35),
     "kapton": Finish((0.53, 0.145, 0.009), 0, 0.28, "peel", 2.7, 0.29, coat=0.34),
 }
 
@@ -92,6 +110,7 @@ LIBRARY = {
 PACKAGES = (
     (r"kapton|polyimide", "kapton"),
     (r"teflon|ptfe", "ptfe"),
+    (r"crystal_hc", "steel"),  # a drawn can; its models paint it a flat grey
     (r"grommet|silicone|rubber", "rubber"),
     # A library name can contain "USB" even when the package is an IC.
     (
@@ -310,6 +329,13 @@ def material(name: str, rgb: RGB | None = None, alpha: float = 1.0) -> dict[str,
             "sheenColorFactor": [min(1.0, c * f.scatter * 1.6 + 0.02) for c in colour],
             "sheenRoughnessFactor": 0.7,
         }
+    if f.depth:
+        extensions = result.setdefault("extensions", {})
+        extensions["KHR_materials_volume"] = {"thicknessFactor": 0.001, "attenuationDistance": f.depth * 0.001}
+        if f.clear:
+            extensions["KHR_materials_transmission"] = {"transmissionFactor": 1.0}
+        else:
+            extensions["KHR_materials_diffuse_transmission"] = {"diffuseTransmissionFactor": 1.0}
     if f.anisotropy:
         # Grooves run along U. The broad specular axis is across them.
         result.setdefault("extensions", {})["KHR_materials_anisotropy"] = {
