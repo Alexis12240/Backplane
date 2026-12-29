@@ -345,6 +345,17 @@ export function decodeSolid(n: number, bytes: Uint8Array, runs?: Uint8Array) {
   return { positions, normals, colors, center, radius, triCount: n };
 }
 
+/**
+ * What each triangle is made of, by its colour: a part frame's `looks` (native/host/src/kicad/pcb3d/looks.rs: six bytes a colour). A colour it does
+ * not name, or none at all, is 0: the shader goes by the colour.
+ */
+export function decodeLooks(looks: Uint8Array | undefined, colors: Uint32Array): Uint16Array | undefined {
+  if (!looks?.length || looks.length % 6) return undefined;
+  const v = new DataView(looks.buffer, looks.byteOffset, looks.byteLength), of = new Map<number, number>();
+  for (let i = 0; i < looks.length; i += 6) of.set(v.getUint32(i, true), v.getUint16(i + 4, true));
+  return Uint16Array.from(colors, (c) => of.get(c) ?? 0);
+}
+
 export function decodePart(n: number, bytes: Uint8Array, atBytes: Uint8Array, runs?: Uint8Array) {
   if (n === 0 || n > MAX_TRIANGLES || bytes.length < n * 10) {
     throw new Error("Invalid or oversized part");
@@ -539,7 +550,7 @@ if (typeof self !== "undefined") {
       } else if (msg.kind === "part") {
         const res = decodePart(msg.n, msg.mesh, msg.at, msg.faces);
         (self as unknown as Worker).postMessage(
-          { id: msg.id, kind: "part", key: msg.key, partId: msg.partId, refs: msg.refs, done: msg.done, ...res },
+          { id: msg.id, kind: "part", key: msg.key, partId: msg.partId, refs: msg.refs, done: msg.done, looks: decodeLooks(msg.looks, res.colors), ...res },
           [res.positions.buffer, res.normals.buffer, res.colors.buffer]
         );
       }

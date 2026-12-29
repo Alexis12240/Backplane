@@ -272,12 +272,14 @@ fn is_unmodeled_component(fp: &Footprint) -> bool {
     let prefix = r[..alpha_len].to_ascii_uppercase();
     matches!(prefix.as_str(), "U" | "IC" | "Y" | "X" | "XT" | "D" | "LED" | "Q" | "R" | "C" | "L" | "FB" | "F" | "SW" | "BT")
 }
+/// Its top and its sides.
+const BOX_COLOURS: [u32; 2] = [0x202328, 0x15171b];
 /// The box model: a cube 0..1000 on each axis, sleek two-tone dark matte IC epoxy so fallback bodies blend naturally on the PCB.
 pub fn box_model() -> (u32, Vec<u8>) {
     let (o, l) = (0, 1000);
     let v = |x: i32, y: i32, z: i32| [x * l + o, y * l + o, z * l + o];
     let quad = |a: [i32; 3], b: [i32; 3], c: [i32; 3], d: [i32; 3], col: u32| [([a, b, c], col), ([a, c, d], col)];
-    let (top_col, side_col) = (0x202328u32, 0x15171bu32);
+    let [top_col, side_col] = BOX_COLOURS;
     let faces = [
         quad(v(0, 0, 0), v(0, 1, 0), v(1, 1, 0), v(1, 0, 0), side_col),
         quad(v(0, 0, 1), v(1, 0, 1), v(1, 1, 1), v(0, 1, 1), top_col),
@@ -464,7 +466,7 @@ pub fn parts(key: &str, rev: &str, plan: &Plan, board_tris: u64, cache: &super::
     let boxes = |refs: Vec<String>, at: Vec<[f32; 12]>| {
         if at.is_empty() { return }
         let d = done.fetch_add(at.len() as u32, Relaxed) + at.len() as u32;
-        emit(super::super::plot::part_frame(key, BOX_ID, bn, &bm, &at, &refs, d));
+        emit(super::super::plot::part_frame_faces(key, BOX_ID, bn, &bm, &at, &refs, d, &[], &BOX_COLOURS.map(|c| super::looks::bytes(&[(c, super::looks::Stuff::Mould)])).concat()));
         placed(d);
     };
     boxes(plan.boxes.iter().map(|b| b.0.clone()).collect(), plan.boxes.iter().map(|b| b.1).collect());
@@ -517,7 +519,9 @@ pub fn parts(key: &str, rev: &str, plan: &Plan, board_tris: u64, cache: &super::
             let Some((lod, n, mesh)) = pick else { fall_back(u); continue };
             let id = if lod == 0 { id.clone() } else { format!("{id}~{lod}") };
             let d = done.fetch_add(u.at.len() as u32, Relaxed) + u.at.len() as u32;
-            emit(super::super::plot::part_frame(key, &id, n, &mesh, &u.at, &u.refs, d));
+            let file = u.path.file_stem().unwrap_or_default().to_string_lossy();
+            let looks = super::looks::of(&ts, &file, u.refs.first().map_or("", String::as_str));
+            emit(super::super::plot::part_frame_faces(key, &id, n, &mesh, &u.at, &u.refs, d, &[], &super::looks::bytes(&looks)));
             models.fetch_add(1, Relaxed);
             placed(d);
         }

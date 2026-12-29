@@ -161,7 +161,7 @@ pub fn smooth_normals_in(tris: &[[f32; 9]], keys: &[[i32; 3]], faces: Option<&[u
 /// A screen triangle: vertices in 1/16 pixel, wound so every edge function is positive inside; 1/z at the vertices; camera-space unit normals
 /// (i16 fixed point); its colour; the pixel box it can touch.
 #[derive(Clone, Copy)]
-struct Setup { v: [[i32; 2]; 3], iz: [f32; 3], n: [[i16; 3]; 3], color: u32, fade: f32, /** the part (Warm::rows), or BOARD */ part: u32, bx0: i32, by0: i32, bx1: i32, by1: i32 }
+struct Setup { v: [[i32; 2]; 3], iz: [f32; 3], n: [[i16; 3]; 3], color: u32, look: u16, fade: f32, /** the part (Warm::rows), or BOARD */ part: u32, bx0: i32, by0: i32, bx1: i32, by1: i32 }
 /// What lies over the model's own colours: the parts' shadows, and the board's heat with each part's and which of them each triangle is of (BOARD: none).
 #[derive(Default)] pub struct Over<'a> { pub relief: Option<&'a Relief>, pub warm: Option<Warm<'a>> }
 pub struct Warm<'a> { pub heat: &'a Heat, pub rows: Vec<Row>, pub tris: Vec<u32> }
@@ -173,7 +173,7 @@ fn ceil_div(a: i64, b: i64) -> i64 { -((-a).div_euclid(b)) }
 
 fn quant(n: V3) -> [i16; 3] { let n = norm(n); [(n[0] * 32767.0).round() as i16, (n[1] * 32767.0).round() as i16, (n[2] * 32767.0).round() as i16] }
 
-fn emit(g: &Geo, p: [(V3, V3); 3], color: u32, (fade, part): (f32, u32), out: &mut Vec<Setup>) {
+fn emit(g: &Geo, p: [(V3, V3); 3], (color, look): (u32, u16), (fade, part): (f32, u32), out: &mut Vec<Setup>) {
     let mut s = [[0f32; 2]; 3]; let mut iz = [0f32; 3];
     for k in 0..3 { let z = p[k].0[2]; iz[k] = 1.0 / z; s[k] = [g.cx + p[k].0[0] * iz[k] * g.scale, g.cy - p[k].0[1] * iz[k] * g.scale]; }
     let (minx, maxx) = (s[0][0].min(s[1][0]).min(s[2][0]), s[0][0].max(s[1][0]).max(s[2][0]));
@@ -193,7 +193,7 @@ fn emit(g: &Geo, p: [(V3, V3); 3], color: u32, (fade, part): (f32, u32), out: &m
     let (bx0, bx1) = (ceil_div(mnx - 8, 16).max(0), floor_div(mxx - 8, 16).min(g.w as i64 - 1));
     let (by0, by1) = (ceil_div(mny - 8, 16).max(0), floor_div(mxy - 8, 16).min(g.h as i64 - 1));
     if bx0 > bx1 || by0 > by1 { return }
-    out.push(Setup { v, iz: [iz[0], z1, z2], n: [n0, n1, n2], color, fade, part, bx0: bx0 as i32, by0: by0 as i32, bx1: bx1 as i32, by1: by1 as i32 });
+    out.push(Setup { v, iz: [iz[0], z1, z2], n: [n0, n1, n2], color, look, fade, part, bx0: bx0 as i32, by0: by0 as i32, bx1: bx1 as i32, by1: by1 as i32 });
 }
 
 /// A triangle's fade (0..1): its group's in `fades`, 1 for the board (group 0) and for a mesh without groups.
@@ -205,7 +205,7 @@ pub fn fade_of(mesh: &Mesh, fades: &[f32], i: usize) -> f32 {
 }
 fn project(mesh: &Mesh, fades: &[f32], parts: &[u32], lo: usize, hi: usize, g: &Geo, out: &mut Vec<Setup>) {
     for i in lo..hi {
-        let (t, nm, color) = (&mesh.tris[i], &mesh.normals[i], mesh.colors[i]);
+        let (t, nm, color) = (&mesh.tris[i], &mesh.normals[i], (mesh.colors[i], mesh.looks.get(i).copied().unwrap_or(0)));
         let fade = fade_of(mesh, fades, i);
         if fade <= 0.0 { continue } // a part that has only just arrived: not there yet
         let own = (fade, parts.get(i).copied().unwrap_or(BOARD));
@@ -286,26 +286,55 @@ fn studio(l: &Light, r: V3, rough: f32, metal: f32) -> [f32; 3] {
     let baffle = (0.08 + 0.14 * smoothstep(-0.55, 0.10, q[1]) + 0.52 * strip + 0.45 * smoothstep(0.65, 0.92, q[1])) * mix(0.22, 1.0, metal);
     [baffle + 1.75 * key + 0.72 * fill + 0.55 * lower + 0.86 * face, baffle + 1.68 * key + 0.82 * fill + 0.58 * lower + 0.83 * face, baffle + 1.56 * key + 0.96 * fill + 0.62 * lower + 0.78 * face]
 }
+/// A moulded surface's fine texture: noise on a grid of the model's own, the same bits in solid.wgsl and solid3d.ts.
+fn bump(c: [i32; 3]) -> V3 {
+    let mut h = (c[0] as u32).wrapping_mul(73856093) ^ (c[1] as u32).wrapping_mul(19349663) ^ (c[2] as u32).wrapping_mul(83492791);
+    h = (h ^ (h >> 13)).wrapping_mul(1274126177); h ^= h >> 16;
+    [0, 10, 20].map(|s| (h >> s & 1023) as f32 / 1023.0 - 0.5)
+}
+fn grained(p: V3) -> V3 {
+    let q = p.map(|v| v / 0.07); let a = q.map(|v| v.floor() as i32); let f = q.map(|v| { let f = v - v.floor(); f * f * (3.0 - 2.0 * f) });
+    let mut o = [0f32; 3];
+    for k in 0..8i32 {
+        let on = [k & 1, k >> 1 & 1, k >> 2]; let w: f32 = (0..3).map(|i| if on[i] == 1 { f[i] } else { 1.0 - f[i] }).product();
+        let b = bump(std::array::from_fn(|i| a[i].wrapping_add(on[i]))); for i in 0..3 { o[i] += b[i] * w }
+    }
+    o
+}
+/// Where a point is, for a surface whose look the hub told: the model's own axes seen from the camera, the point, and a pixel's size there (mm).
+struct Spot<'a> { g: &'a Geo, at: V3, pixel: f32 }
+impl Spot<'_> { fn camera(&self, v: V3) -> V3 { [dot(v, self.g.right), dot(v, self.g.up), dot(v, self.g.fwd)] } }
 /// What the lamps give a point (heatfilm.rs `over`), as solid.wgsl has it.
 fn lamps(l: &Light, n: V3, ray: V3) -> f32 { let n = if dot(n, ray) > 0.0 { [-n[0], -n[1], -n[2]] } else { n }; 0.42 + 0.45 * dot(n, l.key).max(0.0) + 0.18 * dot(n, l.fill).max(0.0) }
-/// The colour (linear) of a surface point: `n` camera-space unit normal, `ray` the unit direction from the eye to the point, `c` its wire colour.
+/// The colour (linear) of a surface point: `n` camera-space unit normal, `ray` the unit direction from the eye to the point, `c` its wire colour,
+/// `look` what it is made of (0: not said).
 #[inline]
-fn light(l: &Light, n: V3, ray: V3, c: u32) -> [f32; 3] {
+fn light(l: &Light, n: V3, ray: V3, c: u32, look: u16, spot: &Spot) -> [f32; 3] {
     let base = albedo(c);
     let mut m = estimate(base);
     if c >> 24 != 0 && m[0] < 0.74 { m = [0.26, 0.0, 1.0]; } // a translucent coat that is not silk/FR4 is the soldermask: glossy LPI epoxy
-    let [rough, metal, coat] = m;
+    let (told, part) = (look != 0, |shift: u32, top: u16| (look >> shift & top) as f32 / top as f32);
+    if told { m = [part(11, 31), part(8, 7), part(5, 7)]; }
+    let ([rough, metal, coat], through) = (m, part(0, 7));
     let v = [-ray[0], -ray[1], -ray[2]];
     let n = if dot(n, v) < 0.0 { [-n[0], -n[1], -n[2]] } else { n }; // two-sided: boards are thin, and a back face shows the same as a front
+    let texture = part(3, 3) * (1.0 - smoothstep(0.015, 0.05, spot.pixel));
+    let n = if texture > 0.0 { let b = spot.camera(grained(spot.at)); norm(std::array::from_fn(|i| n[i] + b[i] * texture * 0.24)) } else { n };
     let nv = dot(n, v).max(0.0);
     let f0: [f32; 3] = std::array::from_fn(|i| mix(0.04, base[i], metal));
-    let amb = (1.0 - metal) * (if rough >= 0.70 { 0.72 } else { 0.30 } + 0.12 * n[1].max(0.0) + 0.06 * (-n[1]).max(0.0));
-    let (k, f, rm) = (lit(n, v, l.key, base, f0, rough, metal), lit(n, v, l.fill, base, f0, rough, metal), lit(n, v, l.rim, base, f0, rough, metal));
     let d = 2.0 * dot(n, v); let r = [n[0] * d - v[0], n[1] * d - v[1], n[2] * d - v[2]];
+    // the board's side that is seen has the room over it and the board under it: a surface turned down gets and mirrors less
+    let up = spot.camera([0.0, 0.0, 1.0]); let side = (dot(v, up) * 4.0).clamp(-1.0, 1.0);
+    let (room, around) = if told { (mix(0.30, 1.0, smoothstep(-0.45, 0.25, dot(r, up) * side)), 0.34 + 0.16 * dot(n, up) * side) } else { (1.0, if rough >= 0.70 { 0.72 } else { 0.30 }) };
+    // what goes through a lens or a glass, at its edges and against the lamp; what a metal mirrors of the room at large, beside the lamps
+    let mirror = if told { metal * (0.20 + 0.10 * dot(n, up) * side) * room } else { 0.0 };
+    let glow = mirror + through * (0.32 + 0.50 * (1.0 - nv) * (1.0 - nv) + 0.30 * (-dot(n, l.key)).max(0.0));
+    let amb = (1.0 - metal) * (around + 0.12 * n[1].max(0.0) + 0.06 * (-n[1]).max(0.0));
+    let (k, f, rm) = (lit(n, v, l.key, base, f0, rough, metal), lit(n, v, l.fill, base, f0, rough, metal), lit(n, v, l.rim, base, f0, rough, metal));
     let (env, fe) = (studio(l, r, rough, metal), fresnel(f0, nv));
     let (gloss, fc) = if coat > 0.0 { (studio(l, r, 0.12, 0.0), fresnel([0.048; 3], nv)) } else { ([0.0; 3], [0.0; 3]) };
     std::array::from_fn(|i| {
-        let rgb = base[i] * amb + k[i] * 1.55 + f[i] * 0.85 + rm[i] * 0.38 + env[i] * fe[i] * (1.0 - rough * 0.35) + gloss[i] * fc[i] * coat * 0.95;
+        let rgb = base[i] * amb + k[i] * 1.55 + f[i] * 0.85 + rm[i] * 0.38 + env[i] * fe[i] * (1.0 - rough * 0.35) * room + gloss[i] * fc[i] * coat * 0.95 * room + base[i] * glow;
         rgb / (1.0 + (rgb - 0.8).max(0.0) * 0.28) // a soft shoulder for highlights
     })
 }
@@ -397,11 +426,10 @@ fn draw_tile(tx: i32, ty: i32, ids: &[u32], set: &[Setup], g: &Geo, ss: i32, l: 
             for k in 0..3 { let f = w[k] / sum / 32767.0; for a in 0..3 { n[a] += s.n[k][a] as f32 * f; } }
             let ray = norm([(sxp - g.cx) / g.scale, -(syp - g.cy) / g.scale, 1.0]);
             let n = norm(n);
-            let c = light(l, n, ray, s.color);
-            if over.relief.is_none() && over.warm.is_none() { return c }
             // where this is, from how far it is (1/z is `sum` over the area)
             let z = area / sum; let (x, y) = ((sxp - g.cx) / g.scale * z, -(syp - g.cy) / g.scale * z);
             let at: V3 = std::array::from_fn(|a| g.eye[a] + g.right[a] * x + g.up[a] * y + g.fwd[a] * z);
+            let c = light(l, n, ray, s.color, s.look, &Spot { g, at, pixel: z * ss as f32 / g.scale });
             let lit = over.relief.map_or(1.0, |r| { let f = if dot(n, ray) > 0.0 { -1.0 } else { 1.0 }; r.standing(at, std::array::from_fn(|a| f * (g.right[a] * n[0] + g.up[a] * n[1] + g.fwd[a] * n[2]))) });
             let c = c.map(|v| v * lit);
             let Some(warm) = &over.warm else { return c };
@@ -533,7 +561,7 @@ mod tests {
     use super::*;
 
     fn empty_mesh() -> Mesh {
-        Mesh { tris: Vec::new(), normals: Vec::new(), colors: Vec::new(), center: [0.0; 3], radius: 1.0, groups: Vec::new(), refs: Vec::new(), without: crate::viewers::solid::LeftOut::Nothing }
+        Mesh { tris: Vec::new(), normals: Vec::new(), colors: Vec::new(), center: [0.0; 3], radius: 1.0, groups: Vec::new(), refs: Vec::new(), looks: Vec::new(), without: crate::viewers::solid::LeftOut::Nothing }
     }
 
     #[test] fn raster_handles_zero_dimensions_mismatched_arrays_and_nan_inputs() {

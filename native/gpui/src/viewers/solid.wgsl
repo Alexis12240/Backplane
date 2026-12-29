@@ -4,6 +4,7 @@
 struct Params { eye: vec4<f32>, right: vec4<f32>, up: vec4<f32>, fwd: vec4<f32>, proj: vec4<f32>, bg: vec4<f32>, bg2: vec4<f32> }
 var<uniform> params: Params;
 // group: the fade group, and over it, in the high half, the part's place in its frame from 1 (0: none)
+// nz: the normal's z and, over it, in the high half, what the surface is made of (solid.rs `Mesh::looks`; 0: not said)
 struct Vert { px: f32, py: f32, pz: f32, nxy: u32, nz: u32, color: u32, group: u32 }
 var<storage, read> verts: array<Vert>;
 // each group's fade (a part model arriving fades in, 0 to 1); group 0 is the board, always 1
@@ -23,6 +24,7 @@ struct Out {
   @location(3) @interpolate(flat) fade: f32,
   @location(4) @interpolate(flat) at: u32, // where the part's numbers are in `heat`; 0: the board
   @location(5) @interpolate(flat) part: u32,
+  @location(6) @interpolate(flat) look: u32,
 }
 
 @vertex fn vs_model(@builtin(vertex_index) i: u32) -> Out {
@@ -36,6 +38,7 @@ struct Out {
   o.p = p;
   o.n = vec3<f32>(unpack2x16snorm(v.nxy), unpack2x16snorm(v.nz).x);
   o.color = v.color;
+  o.look = v.nz >> 16u;
   o.fade = fades[v.group & 0xffffu];
   o.part = v.group >> 16u;
   o.at = 0u;
@@ -93,6 +96,20 @@ fn studio(R: vec3<f32>, rough: f32, metal: f32) -> vec3<f32> {
   return vec3<f32>(baffle * mix(0.22, 1.0, metal)) + vec3<f32>(1.75, 1.68, 1.56) * key + vec3<f32>(0.72, 0.82, 0.96) * fill + vec3<f32>(0.55, 0.58, 0.62) * lower + vec3<f32>(0.86, 0.83, 0.78) * face * mix(0.16, 1.0, metal);
 }
 
+// a moulded surface's fine texture: noise on a grid of the model's own, the same bits in solid3d.ts and raster.rs
+fn bump(c: vec3<i32>) -> vec3<f32> {
+  var h = (u32(c.x) * 73856093u) ^ (u32(c.y) * 19349663u) ^ (u32(c.z) * 83492791u);
+  h = (h ^ (h >> 13u)) * 1274126177u;
+  h = h ^ (h >> 16u);
+  return vec3<f32>(f32(h & 1023u), f32((h >> 10u) & 1023u), f32((h >> 20u) & 1023u)) / 1023.0 - 0.5;
+}
+fn grained(p: vec3<f32>) -> vec3<f32> {
+  let q = p / 0.07; let a = vec3<i32>(floor(q)); var f = q - floor(q); f = f * f * (3.0 - 2.0 * f);
+  let lo = mix(mix(bump(a), bump(a + vec3<i32>(1, 0, 0)), f.x), mix(bump(a + vec3<i32>(0, 1, 0)), bump(a + vec3<i32>(1, 1, 0)), f.x), f.y);
+  let hi = mix(mix(bump(a + vec3<i32>(0, 0, 1)), bump(a + vec3<i32>(1, 0, 1)), f.x), mix(bump(a + vec3<i32>(0, 1, 1)), bump(a + vec3<i32>(1, 1, 1)), f.x), f.y);
+  return mix(lo, hi, f.z);
+}
+
 fn face(i: u32, j: u32, at: u32) -> f32 { return heat[at + j * u32(heat[0]) + i]; }
 fn board_rise(p: vec3<f32>) -> f32 {
   let last = vec2<f32>(heat[0] - 1.0, heat[1] - 1.0);
@@ -123,8 +140,11 @@ fn standing(p: vec3<f32>, N: vec3<f32>) -> f32 {
   let o = relief_at(p.xy + N.xy * cell * 1.5); let i = relief_at(p.xy - N.xy * cell * 1.5);
   let there = select(o.zw, o.xy, front); let inside = select(i.z, i.x, front);
   let up = clamp(z / max(inside, 0.5), 0.0, 1.0);
-  let under = clamp((there.x - z - cell) / (cell * 3.0 + 1.0), 0.0, 1.0);
-  return mix(there.y, mix(there.y, 1.0, up) * mix(0.8, 1.0, up), 1.0 - abs(N.z)) * (1.0 - 0.55 * under);
+  // a part's own top: the grid is too coarse for the pins that stand on it, so they shade it less than they do the board
+  let own = clamp((z - 0.3) / 1.2, 0.0, 1.0) * abs(N.z);
+  let under = clamp((there.x - z - cell) / (cell * 3.0 + 1.0), 0.0, 1.0) * (1.0 - 0.8 * own);
+  let light = mix(there.y, 1.0, 0.65 * own);
+  return mix(light, mix(light, 1.0, up) * mix(0.8, 1.0, up), 1.0 - abs(N.z)) * (1.0 - 0.55 * under);
 }
 fn as_srgb(c: vec3<f32>) -> vec3<f32> { return select(1.055 * pow(max(c, vec3<f32>(1e-6)), vec3<f32>(1.0 / 2.4)) - 0.055, 12.92 * c, c <= vec3<f32>(0.0031308)); }
 fn as_linear(c: vec3<f32>) -> vec3<f32> { return select(pow((max(c, vec3<f32>(0.0)) + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045)); }
@@ -146,22 +166,35 @@ fn heated(rgb: vec3<f32>, rise: f32, light: f32) -> vec3<f32> {
   let clear = i.color >> 24u; // the wire's transparency: 0 opaque, 255 clear
   var m = estimate(base);
   if (clear != 0u && m.x < 0.74) { m = vec3<f32>(0.26, 0.0, 1.0); } // a translucent coat that is not silk/FR4 is the soldermask: glossy LPI epoxy
+  let told = i.look != 0u;
+  if (told) { m = vec3<f32>(f32(i.look >> 11u) / 31.0, f32((i.look >> 8u) & 7u) / 7.0, f32((i.look >> 5u) & 7u) / 7.0); }
+  let through = f32(i.look & 7u) / 7.0;
   let rough = m.x; let metal = m.y; let coat = m.z;
   let V = normalize(params.eye.xyz - i.p);
   var N = normalize(i.n);
   if (dot(N, V) < 0.0) { N = -N; } // CAD faces are double-sided: light whichever side shows
+  let texture3 = f32((i.look >> 3u) & 3u) / 3.0 * (1.0 - smoothstep(0.015, 0.05, dot(i.p - params.eye.xyz, fwd) * 2.0 / (params.proj.y * params.bg2.w)));
+  if (texture3 > 0.0) { N = normalize(N + grained(i.p) * texture3 * 0.24); }
   let nv = max(dot(N, V), 0.0);
   let f0 = mix(vec3<f32>(0.04), base, metal);
   let key = normalize(-right * 0.55 + up * 0.75 - fwd * 0.65);
   let fill = normalize(right * 0.85 + up * 0.25 - fwd * 0.35);
   let rim = normalize(-right * 0.35 - up * 0.45 + fwd * 0.82);
-  var rgb = base * (1.0 - metal) * (mix(0.30, 0.72, step(0.70, rough)) + 0.12 * max(dot(N, up), 0.0) + 0.06 * max(dot(N, -up), 0.0));
+  // the board's side that is seen has the room over it and the board under it: a surface turned down gets and mirrors less
+  let side = clamp(V.z * 4.0, -1.0, 1.0);
+  let R = reflect(-V, N);
+  let room = select(1.0, mix(0.30, 1.0, smoothstep(-0.45, 0.25, R.z * side)), told);
+  let around = select(mix(0.30, 0.72, step(0.70, rough)), 0.34 + 0.16 * N.z * side, told);
+  var rgb = base * (1.0 - metal) * (around + 0.12 * max(dot(N, up), 0.0) + 0.06 * max(dot(N, -up), 0.0));
   rgb += lit(N, V, key, base, f0, rough, metal) * 1.55;
   rgb += lit(N, V, fill, base, f0, rough, metal) * 0.85;
   rgb += lit(N, V, rim, base, f0, rough, metal) * 0.38;
-  let R = reflect(-V, N);
-  rgb += studio(R, rough, metal) * fresnel(f0, nv) * (1.0 - rough * 0.35);
-  rgb += studio(R, 0.12, 0.0) * fresnel(vec3<f32>(0.048), nv) * coat * 0.95;
+  rgb += studio(R, rough, metal) * fresnel(f0, nv) * (1.0 - rough * 0.35) * room;
+  rgb += studio(R, 0.12, 0.0) * fresnel(vec3<f32>(0.048), nv) * coat * 0.95 * room;
+  // what a metal mirrors of the room at large, beside the lamps
+  if (told) { rgb += base * metal * (0.20 + 0.10 * N.z * side) * room; }
+  // a lens or a glass glows with what goes through it: at its edges, and against the lamp
+  rgb += base * through * (0.32 + 0.50 * (1.0 - nv) * (1.0 - nv) + 0.30 * max(-dot(N, key), 0.0));
   rgb = rgb / (vec3<f32>(1.0) + max(rgb - vec3<f32>(0.8), vec3<f32>(0.0)) * 0.28); // a soft shoulder for highlights
   let lamps = standing(i.p, N);
   rgb *= lamps;

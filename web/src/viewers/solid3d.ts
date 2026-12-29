@@ -9,7 +9,7 @@
 import { fnv1a64Hex, type CborValue } from "./cbor";
 import { solidViewAngles, type SolidViewName } from "./viewer-tools";
 
-import { between, cells, partRow, type HeatFilm } from "./heat-film";
+import { between, cells, partRow, type HeatFilm } from "./heat-data";
 import { packRelief, reliefOf, stand, type Relief } from "./relief";
 
 export type SolidWireMode = "off" | "overlay" | "only";
@@ -25,6 +25,7 @@ interface GpuSubBatch {
   posBuf: WebGLBuffer;
   nrmBuf: WebGLBuffer;
   colBuf: WebGLBuffer;
+  lookBuf: WebGLBuffer | null;
   vertCount: number;
 }
 
@@ -70,10 +71,12 @@ precision highp float;
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNrm;
 layout(location = 2) in vec4 aCol;
+layout(location = 3) in uint aLook;
 
 uniform mat4 uMvp;
 uniform ivec2 uPart; // the batch's first instance there, and the vertices of one (0: the board)
 
+flat out uint vLook; // what the surface is made of (mesh-worker.ts decodeLooks), 0: not said
 flat out int vPart; // the instance's row of uPartHeat; under 0 for the board
 out vec3 vPos;
 out vec3 vNrm;
@@ -85,6 +88,7 @@ void main() {
   vPos = aPos;
   vNrm = aNrm;
   vCol = aCol;
+  vLook = aLook;
   int vid = gl_VertexID % 3;
   vBary = vid == 0 ? vec3(1.0, 0.0, 0.0) : (vid == 1 ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0));
   gl_Position = uMvp * vec4(aPos, 1.0);
@@ -106,6 +110,8 @@ uniform float uFade;
 uniform int uWireMode;
 uniform int uShadeMode;
 flat in int vPart;
+flat in uint vLook;
+uniform float uPixel; // how much a pixel covers a millimetre away, mm
 uniform bool uHeatOn;
 uniform highp sampler2D uPartHeat; // an instance's row: how high it is over its face, mm (under 0: on the back), then its layers' rises from the board up, K (under 0: not known)
 uniform bool uReliefOn;
@@ -170,6 +176,22 @@ vec3 studio(vec3 R, float rough, float metal) {
   return vec3(baffle * mix(0.22, 1.0, metal)) + vec3(1.75, 1.68, 1.56) * key + vec3(0.72, 0.82, 0.96) * fill + vec3(0.55, 0.58, 0.62) * lower + vec3(0.86, 0.83, 0.78) * face * mix(0.16, 1.0, metal);
 }
 
+// a moulded surface's fine texture: noise on a grid of the model's own, the same bits in solid.wgsl and raster.rs
+vec3 bump(ivec3 c) {
+  uint h = uint(c.x) * 73856093u ^ uint(c.y) * 19349663u ^ uint(c.z) * 83492791u;
+  h = (h ^ (h >> 13)) * 1274126177u;
+  h = h ^ (h >> 16);
+  return vec3(float(h & 1023u), float((h >> 10) & 1023u), float((h >> 20) & 1023u)) / 1023.0 - 0.5;
+}
+vec3 grained(vec3 p) {
+  vec3 q = p / 0.07;
+  ivec3 a = ivec3(floor(q));
+  vec3 f = q - floor(q);
+  f = f * f * (3.0 - 2.0 * f);
+  vec3 lo = mix(mix(bump(a), bump(a + ivec3(1, 0, 0)), f.x), mix(bump(a + ivec3(0, 1, 0)), bump(a + ivec3(1, 1, 0)), f.x), f.y);
+  vec3 hi = mix(mix(bump(a + ivec3(0, 0, 1)), bump(a + ivec3(1, 0, 1)), f.x), mix(bump(a + ivec3(0, 1, 1)), bump(a + ivec3(1, 1, 1)), f.x), f.y);
+  return mix(lo, hi, f.z);
+}
 vec4 reliefAt(vec2 p) { return texture(uRelief, (p - uReliefAt.xy) / (uReliefAt.z * vec2(textureSize(uRelief, 0)))); }
 // how much light gets to a point among the parts (relief.rs standing): a wall reads the ground beside its foot, and more light the higher it is
 float standing(vec3 p, vec3 N) {
@@ -180,8 +202,11 @@ float standing(vec3 p, vec3 N) {
   vec2 there = side > 0.0 ? o.xy : o.zw;
   float inside = side > 0.0 ? i.x : i.z;
   float up = clamp(z / max(inside, 0.5), 0.0, 1.0);
-  float under = clamp((there.x - z - cell) / (cell * 3.0 + 1.0), 0.0, 1.0);
-  return mix(there.y, mix(there.y, 1.0, up) * mix(0.8, 1.0, up), 1.0 - abs(N.z)) * (1.0 - 0.55 * under);
+  // a part's own top: the grid is too coarse for the pins that stand on it, so they shade it less than they do the board
+  float own = clamp((z - 0.3) / 1.2, 0.0, 1.0) * abs(N.z);
+  float under = clamp((there.x - z - cell) / (cell * 3.0 + 1.0), 0.0, 1.0) * (1.0 - 0.8 * own);
+  float light = mix(there.y, 1.0, 0.65 * own);
+  return mix(light, mix(light, 1.0, up) * mix(0.8, 1.0, up), 1.0 - abs(N.z)) * (1.0 - 0.55 * under);
 }
 // a part's rise at a height, evenly from layer to layer
 float layered(int part, float z) {
@@ -203,10 +228,20 @@ void main() {
   float rough = m.x;
   float metal = m.y;
   float coat = m.z;
+  float through = 0.0;
+  bool told = vLook != 0u;
+  if (told) {
+    rough = float(vLook >> 11) / 31.0;
+    metal = float((vLook >> 8) & 7u) / 7.0;
+    coat = float((vLook >> 5) & 7u) / 7.0;
+    through = float(vLook & 7u) / 7.0;
+  }
 
   vec3 V = normalize(uEye - vPos);
   vec3 N = normalize(vNrm);
   if (dot(N, V) < 0.0) N = -N;
+  float texture3 = float((vLook >> 3) & 3u) / 3.0 * (1.0 - smoothstep(0.015, 0.05, dot(vPos - uEye, uFwd) * uPixel));
+  if (texture3 > 0.0 && uShadeMode == 0) N = normalize(N + grained(vPos) * texture3 * 0.24);
   float nv = max(dot(N, V), 0.0);
 
   vec3 keyDir = normalize(-uRight * 0.55 + uUp * 0.75 - uFwd * 0.65);
@@ -226,16 +261,24 @@ void main() {
     rgb = clay * (0.24 + 0.68 * keyN + 0.32 * fillN + 0.18 * rimN);
   } else {
     vec3 f0 = mix(vec3(0.04), base, metal);
-    rgb = base * (1.0 - metal) * (mix(0.30, 0.72, step(0.70, rough)) + 0.12 * max(dot(N, uUp), 0.0) + 0.06 * max(dot(N, -uUp), 0.0));
+    // the board's side that is seen has the room over it and the board under it: a surface turned down gets and mirrors less
+    float side = clamp(V.z * 4.0, -1.0, 1.0);
+    vec3 R = reflect(-V, N);
+    float room = told ? mix(0.30, 1.0, smoothstep(-0.45, 0.25, R.z * side)) : 1.0;
+    float around = told ? 0.34 + 0.16 * N.z * side : mix(0.30, 0.72, step(0.70, rough));
+    rgb = base * (1.0 - metal) * (around + 0.12 * max(dot(N, uUp), 0.0) + 0.06 * max(dot(N, -uUp), 0.0));
     rgb += lit(N, V, keyDir, base, f0, rough, metal) * 1.55;
     rgb += lit(N, V, fillDir, base, f0, rough, metal) * 0.85;
     rgb += lit(N, V, rimDir, base, f0, rough, metal) * 0.38;
 
-    vec3 R = reflect(-V, N);
-    rgb += studio(R, rough, metal) * fresnel(f0, nv) * (1.0 - rough * 0.35);
+    rgb += studio(R, rough, metal) * fresnel(f0, nv) * (1.0 - rough * 0.35) * room;
     if (coat > 0.0) {
-      rgb += studio(R, 0.12, 0.0) * fresnel(vec3(0.048), nv) * coat * 0.95;
+      rgb += studio(R, 0.12, 0.0) * fresnel(vec3(0.048), nv) * coat * 0.95 * room;
     }
+    // what a metal mirrors of the room at large, beside the lamps
+    if (told) rgb += base * metal * (0.20 + 0.10 * N.z * side) * room;
+    // a lens or a glass glows with what goes through it: at its edges, and against the lamp
+    rgb += base * through * (0.32 + 0.50 * (1.0 - nv) * (1.0 - nv) + 0.30 * max(-dot(N, keyDir), 0.0));
     // Soft highlight shoulder
     rgb = rgb / (vec3(1.0) + max(rgb - vec3(0.8), vec3(0.0)) * 0.28);
   }
@@ -395,6 +438,7 @@ export class Solid3DViewer {
   private uFade: WebGLUniformLocation | null = null;
   private uWireMode: WebGLUniformLocation | null = null;
   private uShadeMode: WebGLUniformLocation | null = null;
+  private uPixel: WebGLUniformLocation | null = null;
   private worker: Worker | null = null;
   private film: { of: HeatFilm; cells: Uint16Array; at: number; instant: number } | null = null;
   private heatTex: { faces: WebGLTexture; shades: WebGLTexture; parts: WebGLTexture } | null = null;
@@ -457,6 +501,7 @@ export class Solid3DViewer {
       this.uFade = gl.getUniformLocation(this.prog, "uFade");
       this.uWireMode = gl.getUniformLocation(this.prog, "uWireMode");
       this.uShadeMode = gl.getUniformLocation(this.prog, "uShadeMode");
+      this.uPixel = gl.getUniformLocation(this.prog, "uPixel");
       gl.enable(gl.DEPTH_TEST);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     } else {
@@ -686,6 +731,7 @@ export class Solid3DViewer {
           mesh: meshCopy,
           at: atCopy,
           faces: facesCopy,
+          looks: map.looks instanceof Uint8Array ? new Uint8Array(map.looks) : undefined,
           refs: Array.isArray(map.refs) ? map.refs : [],
           done: typeof map.done === "number" ? map.done : 0,
         },
@@ -712,7 +758,7 @@ export class Solid3DViewer {
       this.cbs.onStatus?.("");
       this.scheduleDraw();
     } else if (msg.kind === "part") {
-      const batch = this.uploadBatch(msg.positions, msg.normals, msg.colors, performance.now());
+      const batch = this.uploadBatch(msg.positions, msg.normals, msg.colors, performance.now(), msg.looks);
       if (batch) this.partBatches.push({ ...batch, refs: msg.refs });
       const r = this.relief;
       if (batch && r && this.boardBatch) { stand(r.of, msg.positions); r.any = r.stale = true; }
@@ -730,7 +776,8 @@ export class Solid3DViewer {
     positions: Float32Array,
     normals: Float32Array,
     colBytes: Uint8Array,
-    vertCount: number
+    vertCount: number,
+    looks: Uint16Array | null
   ): GpuSubBatch | null {
     const gl = this.gl;
     if (!gl || vertCount === 0) return null;
@@ -756,8 +803,17 @@ export class Solid3DViewer {
     gl.enableVertexAttribArray(2);
     gl.vertexAttribPointer(2, 4, gl.UNSIGNED_BYTE, true, 0, 0);
 
+    // without one every vertex reads the attribute's own value, 0
+    const lookBuf = looks ? gl.createBuffer() : null;
+    if (looks && lookBuf) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, lookBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, looks, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(3);
+      gl.vertexAttribIPointer(3, 1, gl.UNSIGNED_SHORT, 0, 0);
+    } else gl.vertexAttribI4ui(3, 0, 0, 0, 0);
+
     gl.bindVertexArray(null);
-    return { vao, posBuf, nrmBuf, colBuf, vertCount };
+    return { vao, posBuf, nrmBuf, colBuf, lookBuf, vertCount };
   }
 
   /** Split triangles into opaque (TT == 0) and translucent (TT > 0) sub-batches for two-pass rendering. */
@@ -765,10 +821,13 @@ export class Solid3DViewer {
     positions: Float32Array,
     normals: Float32Array,
     triColors: Uint32Array,
-    fadeStartMs: number
+    fadeStartMs: number,
+    triLooks?: Uint16Array
   ): GpuBatch | null {
     if (!this.gl) return null;
     const triCount = triColors.length;
+    const looksOf = (clear: boolean | null): Uint16Array | null =>
+      triLooks ? Uint16Array.from(Array.from(triLooks).filter((_, t) => clear === null || triColors[t] >>> 24 > 0 === clear).flatMap((l) => [l, l, l])) : null;
     let opqTris = 0;
     let trnTris = 0;
     for (let t = 0; t < triCount; t++) {
@@ -790,7 +849,7 @@ export class Solid3DViewer {
         colBytes[d + 4] = r; colBytes[d + 5] = g; colBytes[d + 6] = b; colBytes[d + 7] = a;
         colBytes[d + 8] = r; colBytes[d + 9] = g; colBytes[d + 10] = b; colBytes[d + 11] = a;
       }
-      const sub = this.createSubBatch(positions, normals, colBytes, triCount * 3);
+      const sub = this.createSubBatch(positions, normals, colBytes, triCount * 3, looksOf(null));
       if (!sub) return null;
       return trnTris === 0
         ? { opaque: sub, translucent: null, fadeStartMs }
@@ -841,8 +900,8 @@ export class Solid3DViewer {
       }
     }
 
-    const opaque = this.createSubBatch(opqPos, opqNrm, opqCol, opqTris * 3);
-    const translucent = this.createSubBatch(trnPos, trnNrm, trnCol, trnTris * 3);
+    const opaque = this.createSubBatch(opqPos, opqNrm, opqCol, opqTris * 3, looksOf(false));
+    const translucent = this.createSubBatch(trnPos, trnNrm, trnCol, trnTris * 3, looksOf(true));
     if (!opaque && !translucent) return null;
     return { opaque, translucent, fadeStartMs };
   }
@@ -854,6 +913,7 @@ export class Solid3DViewer {
     gl.deleteBuffer(sb.posBuf);
     gl.deleteBuffer(sb.nrmBuf);
     gl.deleteBuffer(sb.colBuf);
+    gl.deleteBuffer(sb.lookBuf);
   }
 
   private deleteBatch(b: GpuBatch | null): void {
@@ -994,6 +1054,7 @@ export class Solid3DViewer {
     gl.uniform3f(this.uUp, up[0], up[1], up[2]);
     gl.uniform3f(this.uFwd, fwd[0], fwd[1], fwd[2]);
     gl.uniform1i(this.uWireMode, this.wireMode === "only" ? 2 : this.wireMode === "overlay" ? 1 : 0);
+    gl.uniform1f(this.uPixel, (2 * Math.tan((17.5 * Math.PI) / 180)) / ph);
     gl.uniform1i(this.uShadeMode, this.shadeMode === "normals" ? 2 : this.shadeMode === "clay" ? 1 : 0);
 
     this.putRelief(gl, this.prog);
