@@ -29,6 +29,14 @@ struct CameraState {
     float focusDistanceM = 0.24f;
     float focusOffsetMm = 0.0f;
     bool ortho = false;
+
+    bool operator==(const CameraState& o) const {
+        return rollDeg == o.rollDeg && yawDeg == o.yawDeg && pitchDeg == o.pitchDeg && distanceM == o.distanceM &&
+               targetOffset.x == o.targetOffset.x && targetOffset.y == o.targetOffset.y &&
+               targetOffset.z == o.targetOffset.z && focalLengthMm == o.focalLengthMm && fstop == o.fstop &&
+               dofEnabled == o.dofEnabled && autoFocus == o.autoFocus && focusDistanceM == o.focusDistanceM &&
+               focusOffsetMm == o.focusOffsetMm && ortho == o.ortho;
+    }
 };
 
 struct RenderSettings {
@@ -90,6 +98,11 @@ class DeferredRenderer {
 
     // Re-tonemap the already-accumulated HDR buffer into `targetView` without tracing a new sample.
     void presentAccumulated(const WgpuContext& ctx, WGPUTextureView targetView);
+
+    // The last clean picture, in the display's format. It stays up while the path tracer's
+    // grain settles out of sight; `showKept` lays it over `targetView`, `much` of it (0..1).
+    WGPUTextureView keptView() const { return mKept.view; }
+    void showKept(const WgpuContext& ctx, WGPUTextureView targetView, float much);
 
     // Run OIDN v2.5.1 in-place on the settled accumulated HDR buffer using accumulated Albedo & Normal AOVs.
     bool denoiseAccumulated(const WgpuContext& ctx, int* outElapsedMs = nullptr);
@@ -154,6 +167,8 @@ class DeferredRenderer {
     uint32_t mSampleCount = 0;
     int mAccumIndex = 0; // ping-pong between mAccum[0] and mAccum[1]
     bool mDenoised = false;
+    GpuTexture mKept;
+    WGPURenderPipeline mKeptPipe = nullptr;
     WGPUTextureFormat mDisplayFormat = WGPUTextureFormat_RGBA8Unorm;
 
     // Geometry buffers

@@ -30,6 +30,8 @@ Rendering a board takes two steps.
 - **Realtime:** deferred PBR with PCSS shadows, SSR, and either a 4-softbox studio or an HDRI. Used while the camera is moving.
 - **Path traced:** a compute-shader path tracer (SAH BVH2, 4 bounces, MIS) denoised by OIDN with albedo and normal AOVs, plus depth of field and Blender's AgX Medium High Contrast tonemap. Used for `--pathtrace` renders and when the interactive view sits idle.
 
+The path tracer's first samples are mostly grain, so an interactive view never shows them. The realtime picture stays up, smoothed over 8 samples once nothing moves, until the traced one is done and denoised, and then fades into it. While the view moves, a frame takes 4 samples if the GPU keeps up with the display, else one.
+
 ## Platforms
 
 | Platform | GPU backend | OIDN device |

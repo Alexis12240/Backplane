@@ -772,6 +772,9 @@ void DeferredRenderer::createTargets(const WgpuContext& ctx, uint32_t w, uint32_
     mHeadlessOut = ctx.createRenderTarget(mWidth, mHeight, WGPUTextureFormat_RGBA8Unorm,
                                           WGPUTextureUsage_CopySrc, "headless_out");
 
+    mKept.release();
+    mKept = ctx.createRenderTarget(mWidth, mHeight, mDisplayFormat, 0, "kept");
+
     rebuildLightingBindGroup(ctx);
     rebuildAccumBindGroups(ctx);
     rebuildPathTraceBindGroups(ctx);
@@ -1342,6 +1345,73 @@ void DeferredRenderer::presentAccumulated(const WgpuContext& ctx, WGPUTextureVie
     wgpuCommandEncoderRelease(enc);
 }
 
+void DeferredRenderer::showKept(const WgpuContext& ctx, WGPUTextureView targetView, float much) {
+    if (!targetView || !mKept.view) return;
+    if (!mKeptPipe) {
+        WGPUShaderModule module = ctx.createShaderModule(
+            "@group(0) @binding(0) var kept : texture_2d<f32>;\n"
+            "@vertex fn vs(@builtin(vertex_index) i : u32) -> @builtin(position) vec4<f32> {\n"
+            "    return vec4<f32>(f32((i << 1u) & 2u) * 2.0 - 1.0, 1.0 - f32(i & 2u) * 2.0, 0.0, 1.0);\n"
+            "}\n"
+            "@fragment fn fs(@builtin(position) at : vec4<f32>) -> @location(0) vec4<f32> {\n"
+            "    return textureLoad(kept, vec2<i32>(at.xy), 0);\n"
+            "}\n", "kept_wgsl");
+        WGPUBlendState blend{};
+        blend.color = {WGPUBlendOperation_Add, WGPUBlendFactor_Constant, WGPUBlendFactor_OneMinusConstant};
+        blend.alpha = blend.color;
+        WGPUColorTargetState t{};
+        t.format = mDisplayFormat;
+        t.blend = &blend;
+        t.writeMask = WGPUColorWriteMask_All;
+        WGPUFragmentState frag{};
+        frag.module = module;
+        frag.entryPoint = wgpuStr("fs");
+        frag.targetCount = 1;
+        frag.targets = &t;
+        WGPURenderPipelineDescriptor rpd{};
+        rpd.label = wgpuStr("kept");
+        rpd.vertex.module = module;
+        rpd.vertex.entryPoint = wgpuStr("vs");
+        rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+        rpd.multisample.count = 1;
+        rpd.multisample.mask = 0xFFFFFFFFu;
+        rpd.fragment = &frag;
+        mKeptPipe = wgpuDeviceCreateRenderPipeline(ctx.device, &rpd);
+        wgpuShaderModuleRelease(module);
+    }
+    WGPUBindGroupEntry e{};
+    e.textureView = mKept.view;
+    WGPUBindGroupLayout layout = wgpuRenderPipelineGetBindGroupLayout(mKeptPipe, 0);
+    WGPUBindGroupDescriptor bgd{};
+    bgd.layout = layout;
+    bgd.entryCount = 1;
+    bgd.entries = &e;
+    WGPUBindGroup group = wgpuDeviceCreateBindGroup(ctx.device, &bgd);
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
+    WGPURenderPassColorAttachment ca{};
+    ca.view = targetView;
+    ca.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+    ca.loadOp = much >= 1.0f ? WGPULoadOp_Clear : WGPULoadOp_Load;
+    ca.storeOp = WGPUStoreOp_Store;
+    WGPURenderPassDescriptor rpd{};
+    rpd.colorAttachmentCount = 1;
+    rpd.colorAttachments = &ca;
+    WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+    const WGPUColor weight{much, much, much, much};
+    wgpuRenderPassEncoderSetBlendConstant(pass, &weight);
+    wgpuRenderPassEncoderSetPipeline(pass, mKeptPipe);
+    wgpuRenderPassEncoderSetBindGroup(pass, 0, group, 0, nullptr);
+    wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+    wgpuRenderPassEncoderEnd(pass);
+    wgpuRenderPassEncoderRelease(pass);
+    WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
+    wgpuQueueSubmit(ctx.queue, 1, &cb);
+    wgpuCommandBufferRelease(cb);
+    wgpuCommandEncoderRelease(enc);
+    wgpuBindGroupRelease(group);
+    wgpuBindGroupLayoutRelease(layout);
+}
+
 bool DeferredRenderer::denoiseAccumulated(const WgpuContext& ctx, int* outElapsedMs) {
     if (mWidth == 0 || mHeight == 0 || mSampleCount == 0) return false;
     wgpuDevicePoll(ctx.device, true, nullptr);
@@ -1513,6 +1583,7 @@ void DeferredRenderer::shutdown() {
     mAovAlbedoAccum[0].release(); mAovAlbedoAccum[1].release();
     mAovNormalAccum[0].release(); mAovNormalAccum[1].release();
     mHeadlessOut.release();
+    mKept.release();
     mHeat.release();
 
     auto relBuf = [](WGPUBuffer& b) { if (b) { wgpuBufferRelease(b); b = nullptr; } };
@@ -1534,6 +1605,7 @@ void DeferredRenderer::shutdown() {
 
     auto relPipe = [](WGPURenderPipeline& p) { if (p) { wgpuRenderPipelineRelease(p); p = nullptr; } };
     relPipe(mShadowPipe); relPipe(mGBufPipe); relPipe(mLightPipe);
+    relPipe(mKeptPipe);
     relPipe(mAccumPipe); relPipe(mTonemapDisplayPipe); relPipe(mTonemapRgba8Pipe);
     if (mPtPipe) { wgpuComputePipelineRelease(mPtPipe); mPtPipe = nullptr; }
 

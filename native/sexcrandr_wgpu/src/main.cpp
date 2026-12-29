@@ -202,6 +202,10 @@ void panCamera(CameraState& camera, float aspect, float dx, float dy) {
     camera.targetOffset += (camUp * dy - camRight * dx) * worldPerHeight;
 }
 
+// One raster sample carries a fixed grain that seems to crawl over a board in motion. The
+// picture takes a few samples a frame where the GPU has time for them, and rests on more.
+constexpr uint32_t kMovingSamples = 4, kRestingSamples = 8;
+
 // The heat film (Heat.h): `heat FILE` shows one, `heat` takes it away, `way 0..1` is where along it
 // the picture stands, `smoke 0|1` is the illustration over a part past its limit.
 bool heatCommand(DeferredRenderer& renderer, const std::string& line) {
@@ -273,7 +277,8 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
     applyShotPreset(cam, s, schema, cli.shot, manifest, aspect());
     renderer.resize(ctx, w, h);
 
-    bool visible = true, moved = true, tracing = false, done = false;
+    bool visible = true, moved = true, rested = false, tracing = false, done = false;
+    uint32_t moving = 1; // samples a frame of a view in motion
     auto lastInput = Clock::now();
     auto act = [&](const std::string& line) {
         std::istringstream in(line);
@@ -348,17 +353,25 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
         cam.ortho = s.value("ortho", false);
         cam.dofEnabled = s.value("dof", true) && !cam.ortho;
         const std::string shot = s.value("shot", std::string("custom"));
-        if (moved) {
-            moved = tracing = done = false;
+        const bool still = Clock::now() - lastInput > std::chrono::milliseconds(180);
+        if (moved || (still && !rested)) {
+            const auto began = Clock::now();
+            const uint32_t samples = moved ? moving : software ? kMovingSamples : kRestingSamples;
             RenderSettings rs = settingsFromJson(s, schema, manifest, assetsDir, ctx, renderer);
             rs.realtime = true;
             renderer.resetAccumulation();
-            renderer.renderSample(ctx, cam, rs, renderer.offscreenView(), true);
-            writeFrame(renderer.readOffscreen(ctx), w, h, 0, cam, shot, raw);
-            done = s.value("realtime", false);
+            for (uint32_t i = 1; i <= samples; ++i)
+                renderer.renderSample(ctx, cam, rs, renderer.offscreenView(), i == samples);
+            const auto picture = renderer.readOffscreen(ctx); // waits for the GPU, so the time is its own
+            const auto took = Clock::now() - began;
+            if (moved && samples == 1 && took < std::chrono::milliseconds(5)) moving = kMovingSamples;
+            else if (moved && samples > 1 && took > std::chrono::milliseconds(16)) moving = 1;
+            writeFrame(picture, w, h, 0, cam, shot, raw);
+            rested = !moved;
+            done = rested && s.value("realtime", false);
+            moved = tracing = false;
             continue;
         }
-        const bool still = Clock::now() - lastInput > std::chrono::milliseconds(180);
         if (done || !still || !renderer.pollBvh(ctx, s.value("flip", false))) {
             SDL_Delay(done ? 8 : 3);
             continue;
@@ -699,6 +712,12 @@ int main(int argc, char** argv) {
         bool live = !embedded && std::getenv("BACKPLANE_STUDIO_LIVE") != nullptr;
         bool firstFrame = true, tracing = false;
         std::chrono::steady_clock::time_point moving{}; // the heat film's last step
+        std::chrono::steady_clock::time_point traced{}; // when the traced picture was done
+        CameraState shownCam;
+        Json shownState;
+        uint32_t movingSamples = 1;
+        int late = 0; // frames that came late with several samples; the third settles it
+        bool wasMoving = false;
         auto handleAction = [&](const std::string& act) {
             edited = true;
             const float curAspect = static_cast<float>(fbW) / static_cast<float>(std::max(1, fbH));
@@ -1037,6 +1056,8 @@ int main(int argc, char** argv) {
             const bool activeMove = drag != "none" || s.value("turntable", false) ||
                 std::chrono::steady_clock::now() - moving < std::chrono::milliseconds(250);
 
+            float kept = 1.0f - std::chrono::duration<float>(std::chrono::steady_clock::now() - traced).count() / 0.25f;
+
             // Center the interactive preview in the uncovered area. Exports
             // keep the original camera and never include the drawer offset.
             CameraState preview = cam;
@@ -1048,39 +1069,66 @@ int main(int argc, char** argv) {
                 offset(preview, view.cx-w*.5f, view.cy-h*.5f);
             }
             const bool ready = (rtMode && !flagRtIndirect) || renderer.pollBvh(ctx, rs.flipBack);
-            if (firstFrame || !ready || rtMode || activeMove) {
+            // A new view or setting is seen at once. What was traced for the last one is of no use.
+            const bool changed = renderer.sampleCount() == 0 || !(preview == shownCam) || s != shownState;
+            shownCam = preview;
+            if (changed) shownState = s;
+            if (firstFrame || !ready || rtMode || activeMove || changed ||
+                (prevWasDeferred && renderer.sampleCount() < kRestingSamples)) {
                 // Realtime mode or active drag: stay in fast 60+ FPS Stage 1 Deferred (never run idle PT!)
                 rs.realtime = true;
                 rs.pathtrace = false;
                 rs.useOidn = false;
                 rs.rtIndirect = flagRtIndirect && ready && !firstFrame;
+                if (changed || !prevWasDeferred || rs.rtIndirect) {
+                    // Frames wait for the display: one that comes late had more samples than it had time for.
+                    if (wasMoving && dt > 0.024f && movingSamples > 1) { movingSamples = 1; ++late; }
+                    else if (wasMoving && dt < 0.018f && late < 3) movingSamples = kMovingSamples;
+                    const uint32_t samples = rs.rtIndirect ? 1 : movingSamples;
+                    renderer.resetAccumulation();
+                    for (uint32_t i = 1; i <= samples; ++i)
+                        renderer.renderSample(ctx, preview, rs, renderer.keptView(), i == samples);
+                    wasMoving = true;
+                } else {
+                    // At rest: smoother with each sample. Two or three alone would lose the single one's own filter.
+                    if (renderer.sampleCount() < kRestingSamples)
+                        renderer.renderSample(ctx, preview, rs, renderer.keptView(),
+                                              renderer.sampleCount() + 1 >= kMovingSamples);
+                    wasMoving = false;
+                }
                 prevWasDeferred = true;
-                renderer.resetAccumulation();
-                renderer.renderSample(ctx, preview, rs, backView, true);
+                renderer.showKept(ctx, backView, 1.0f);
             } else {
                 if (prevWasDeferred) {
                     renderer.resetAccumulation();
                     prevWasDeferred = false;
                 }
                 if (renderer.sampleCount() < targetSamples) {
-                    // Idle progressive Stage 2 Path Tracing + temporally-aligned AOVs up to targetSamples
+                    // Idle progressive Stage 2 Path Tracing + temporally-aligned AOVs up to targetSamples,
+                    // out of sight: its first samples are mostly grain, so the clean picture stays up.
                     rs.realtime = false;
                     rs.pathtrace = true;
                     rs.useOidn = true;
-                    renderer.renderSample(ctx, preview, rs, backView, true);
+                    renderer.renderSample(ctx, preview, rs, nullptr, false);
                     // Trigger live OIDN immediately once targetSamples (e.g. 32 or 96) finishes!
                     if (renderer.sampleCount() >= targetSamples && !renderer.isDenoised()) {
                         int oidnMs = 0;
                         if (renderer.denoiseAccumulated(ctx, &oidnMs)) {
-                            renderer.presentAccumulated(ctx, backView);
                             ui.pushDebugMessage("Denoising finished (" + std::to_string(oidnMs) + " ms)",
                                                 IM_COL32(104, 236, 200, 245), 4.5f, "oidn");
                         }
                     }
+                    if (renderer.sampleCount() >= targetSamples) {
+                        traced = std::chrono::steady_clock::now();
+                        kept = 1.0f;
+                    }
+                    renderer.showKept(ctx, backView, 1.0f);
                 } else {
                     // Converged (+ OIDN denoised): re-present accumulated HDR without burning GPU
                     rs.pathtrace = true;
                     renderer.presentAccumulated(ctx, backView);
+                    // The traced picture comes in over the one it takes the place of.
+                    if (kept > 0.0f) renderer.showKept(ctx, backView, kept);
                 }
             }
 
@@ -1135,7 +1183,8 @@ int main(int argc, char** argv) {
             wgpuCommandBufferRelease(cb);
             wgpuCommandEncoderRelease(enc);
 
-            converged = !edited && ready && !(firstFrame && flagRtIndirect) && !activeMove && (rtMode || renderer.sampleCount() >= targetSamples)
+            converged = !edited && ready && !(firstFrame && flagRtIndirect) && !activeMove && (rtMode ? flagRtIndirect || renderer.sampleCount() >= kRestingSamples
+                                                         : !prevWasDeferred && renderer.sampleCount() >= targetSamples && kept <= 0.0f)
                 && !ImGui::IsAnyItemActive() && std::chrono::steady_clock::now() >= awake;
             wgpuSurfacePresent(ctx.surface);
             ++frames;
