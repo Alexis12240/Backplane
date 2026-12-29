@@ -6,6 +6,8 @@ work=$(cygpath -u "$RUNNER_TEMP")/prueba; cp -r "$src" "$work"; cd "$work" || ex
 powershell -NoProfile -Command "Set-DisplayResolution -Width 1920 -Height 1080 -Force" > /dev/null 2>&1 || true
 shot() { powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$here/../rig/shot.ps1")" -Out "$(cygpath -w "$shots/$1.png")"; }
 fail() { echo "::error::$*"; shot fallo; cp datos/hub.log "$shots/" 2>/dev/null; tail -40 launcher.log datos/hub.log client.log 2>/dev/null; exit 1; }
+# Backplane's own KiCad where its installer puts it: bp.10, which has no 3D models
+[ -d "$RUNNER_TEMP/bp10" ] && mkdir -p "$(cygpath -u "$LOCALAPPDATA")/Backplane/kicad" && mv "$RUNNER_TEMP"/bp10/* "$(cygpath -u "$LOCALAPPDATA")/Backplane/kicad/10.99.0-bp.10"
 # a computer with old model variables that lead nowhere, as an earlier KiCad leaves them
 mkdir -p viejo; for n in 6 7 8 9 10; do export KICAD${n}_3DMODEL_DIR="$(cygpath -m "$PWD/viejo")"; done
 powershell -NoProfile -Command "& '.\\Probar Backplane.cmd'; exit \$LASTEXITCODE" > launcher.log 2>&1 < /dev/null || fail "the launcher answered $?"
@@ -16,7 +18,7 @@ curl -fsS "http://127.0.0.1:$port/hello" | head -c 300 || fail "the hub does not
 sleep 15; shot 0-abre
 cp "$here/walk.json" walk.json; mkdir -p cfg/backplane-gpui; echo '{"lang":"es"}' > cfg/local.json
 BACKPLANE_GPUI_LOCAL=$(cygpath -w "$PWD/cfg/local.json") XDG_CONFIG_HOME=$(cygpath -w "$PWD/cfg") BACKPLANE_GPUI_SIZE=1600x950 \
-  app/backplane-gpui.exe --url "ws://127.0.0.1:$port" --token-file "$(cygpath -w datos/token)" --theme dark --script walk.json --exit-after 600 > client.log 2>&1 & c=$!
+  app/backplane-gpui.exe --url "ws://127.0.0.1:$port" --token-file "$(cygpath -w datos/token)" --theme dark --script walk.json --exit-after 1500 > client.log 2>&1 & c=$!
 for m in $(grep -oE '"mark": *"[^"]+"' walk.json | cut -d'"' -f4); do
   for i in $(seq 420); do grep -q "\"$m\"" client.log && break; kill -0 $c 2>/dev/null || fail "the window closed before $m"; sleep 1; done
   sleep 1; shot "$m"
@@ -27,7 +29,7 @@ kc=$(ls -d "/c/Program Files/KiCad"/*/bin/kicad-cli.exe | tail -1)
 time timeout 400 app/sexcrandr-venv/Scripts/python.exe -I app/sexcrandr-py/cli.py prepare --pcb "$(cygpath -w "$PWD/placa-de-ejemplo/pic_programmer.kicad_pcb")" --kicad-cli "$(cygpath -w "$kc")" > prep.json 2> prep.txt; echo "prepare: $?"
 tail -c 1500 prep.txt; head -c 600 prep.json; echo
 scene=$(app/sexcrandr-venv/Scripts/python.exe -I -c "import json,sys; l=[x for x in open('prep.json',encoding='utf-8') if x.startswith('{')][-1]; d=json.loads(l); print(next(v for v in d.values() if isinstance(v,str) and v.endswith('.json')))")
-time timeout 400 app/backplane-sexcrandr.exe --scene "$scene" --assets app/sexcrandr-assets --headless --out "$(cygpath -w "$shots/5-sexyrendr.png")" --shot hero --width 1600 --height 900 --samples 16 > draw.txt 2>&1; echo "draw: $?"; tail -30 draw.txt | cut -c1-300
+time timeout 400 app/backplane-sexcrandr.exe --scene "$scene" --assets app/sexcrandr-assets --headless --out "$(cygpath -w "$shots/9-sexyrendr.png")" --shot hero --width 1600 --height 900 --samples 16 > draw.txt 2>&1; echo "draw: $?"; tail -30 draw.txt | cut -c1-300
 one() { # NAME SCENE SAMPLES
   local t=$SECONDS; timeout 900 app/backplane-sexcrandr.exe --scene "$2" --assets app/sexcrandr-assets --headless --out "$(cygpath -w "$shots/$1.png")" --shot hero --width 960 --height 640 --samples "$3" > draw.txt 2>&1
   echo "$1, $3 samples: exit $?, $((SECONDS - t)) s"; tail -4 draw.txt | cut -c1-300
@@ -37,7 +39,7 @@ one quieta-1 "$scene" 1; one quieta-32 "$scene" 32
 mkdir -p sin; cp -r placa-de-ejemplo/* sin/; sed -i 's#3DMODEL_DIR}/#3DMODEL_DIR}/no-hay/#' sin/pic_programmer.kicad_pcb
 app/sexcrandr-venv/Scripts/python.exe -I app/sexcrandr-py/cli.py prepare --pcb "$(cygpath -w "$PWD/sin/pic_programmer.kicad_pcb")" --kicad-cli "$(cygpath -w "$kc")" > sin.json 2> sin.txt; echo "prepare without models: $?"; grep -v STAGE sin.txt | tail -5
 sin=$(app/sexcrandr-venv/Scripts/python.exe -I -c "import json; d=json.loads([x for x in open('sin.json',encoding='utf-8') if x.startswith('{')][-1]); print(d['scene_json'])")
-one 6-sin-modelos "$sin" 32
+one 10-sin-modelos "$sin" 32
 cp client.log datos/hub.log "$shots/"; echo '--- hub'; tail -60 datos/hub.log | cut -c1-300; echo '--- window'; grep -E 'SexyRendr|"event":"(first_frame|usable|gpu)"' client.log | cut -c1-300
 grep -q '"event":"usable"' client.log || fail "never usable"
 grep -E '"found":false' client.log | cut -c1-200 && echo "::warning::a control of the walk was not there"

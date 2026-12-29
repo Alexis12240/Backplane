@@ -6,80 +6,121 @@
 "wait": 3000
 },
 {
-"click": "rail:Board"
+"click": "rail:Simulate"
 },
 {
 "wait": 6000
 },
 {
-"click": "mgmt:power"
+"mark": "1-simular"
 },
 {
-"wait": 3000
+"wait": 6000
 },
 {
-"click": "mgmt:case:row:C1 en corto",
+"click": "mgmt:start:fault",
 "within": 120000
+},
+{
+"wait": 75000
+},
+{
+"mark": "2-que-pasa-si-falla"
+},
+{
+"wait": 6000
+},
+{
+"click": "mgmt:start:heat",
+"within": 120000
+},
+{
+"wait": 8000
+},
+{
+"mark": "3-calor"
+},
+{
+"wait": 6000
+},
+{
+"click": "mgmt:start:film",
+"within": 120000
+},
+{
+"wait": 110000
+},
+{
+"mark": "4-ver-como-se-calienta"
+},
+{
+"wait": 6000
+},
+{
+"click": "mgmt:start:film",
+"within": 20000
+},
+{
+"wait": 1000
+},
+{
+"click": "rail:Simulate"
 },
 {
 "wait": 1500
 },
 {
-"wait": 60000
-},
-{
-"mark": "1-fallo-voltaje"
-},
-{
-"wait": 6000
-},
-{
-"click": "mgmt:case:row:C1 en corto"
-},
-{
-"wait": 500
-},
-{
-"click": "mgmt:power:map:temperature"
-},
-{
-"wait": 4000
-},
-{
-"mark": "2-calor"
-},
-{
-"wait": 6000
-},
-{
-"click": "mgmt:power:map:temperature"
-},
-{
-"wait": 500
-},
-{
-"click": "mgmt:models"
-},
-{
-"wait": 4000
-},
-{
-"mark": "3-modelos"
-},
-{
-"wait": 6000
-},
-{
-"click": "mgmt:models"
-},
-{
 "view": "3d"
 },
 {
-"wait": 100000
+"wait": 60000
 },
 {
-"mark": "4-3d"
+"mark": "5-3d"
+},
+{
+"wait": 6000
+},
+{
+"click": "rail:Board"
+},
+{
+"wait": 5000
+},
+{
+"click": "ui:Edit",
+"within": 30000
+},
+{
+"wait": 90000
+},
+{
+"mark": "6-kicad"
+},
+{
+"wait": 6000
+},
+{
+"click": "rail:Simulate"
+},
+{
+"wait": 8000
+},
+{
+"mark": "7-kicad-y-simular"
+},
+{
+"wait": 6000
+},
+{
+"click": "mgmt:start:fault",
+"within": 60000
+},
+{
+"wait": 20000
+},
+{
+"mark": "8-de-kicad-al-mapa"
 },
 {
 "wait": 6000
