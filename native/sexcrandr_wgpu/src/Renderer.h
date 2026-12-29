@@ -2,6 +2,7 @@
 
 #include "Bvh.h"
 #include "GltfLoader.h"
+#include "Heat.h"
 #include "VecMath.h"
 #include "SceneConfig.h"
 #include "WgpuContext.h"
@@ -110,6 +111,7 @@ class DeferredRenderer {
 
     // Accessors for UI / picking
     const SceneBvh& bvh() const { return mBvh; }
+    HeatLayer& heat() { return mHeat; }
     Mat4 assemblyMatrix(bool flipBack) const;
     float topPlaneY(bool flipBack) const;
     void loadHdriIfNeeded(const WgpuContext& ctx, const std::filesystem::path& hdrPath);
@@ -142,6 +144,7 @@ class DeferredRenderer {
     std::future<LoadedScene> mGeometry;
     LoadedScene mScene;
     SceneBvh mBvh;
+    HeatLayer mHeat;
     std::future<SceneBvh> mPending;
     int mPendingFlip = -1;
     int mBvhFlipState = -1;

@@ -93,7 +93,15 @@ Headless PNG capture:
   --focus-offset <mm>        # focus nudge in mm
   --exposure <EV>            # exposure compensation
   --yaw <deg> --pitch <deg>  # camera orbit angles
+
+A board's heat (the answer of the hub's mgmt.power.film):
+  --heat <film.json>         # colour the board and its parts by their temperature
+  --heat-way <0..1>          # where along the film the picture stands (default 1, its end)
 ```
+
+## Heat film
+
+The desktop's "See how it warms" plays on this renderer. It is told on stdin, in the pane and with `--serve` alike: `heat <file>` shows a film, `heat` takes it away, and `way 0..1` moves along it. The colours are laid over the finished picture (`src/Heat.cpp`, `shaders/heat.wgsl`), so a scene without a film is drawn exactly as before. The temperatures are the hub's (`docs/kicad-thermal.md`).
 
 ## Controls
 
