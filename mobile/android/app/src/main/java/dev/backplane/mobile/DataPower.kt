@@ -194,14 +194,14 @@ internal fun PowerPanel() {
 }
 @Composable private fun ColumnScope.Foot(tag: String, remove: () -> Unit, more: @Composable RowScope.() -> Unit = {}) =
     Row(Modifier.align(Alignment.End), horizontalArrangement = Arrangement.spacedBy(6.dp)) { more(); DBtn(Msg.common_remove, false, modifier = Modifier.testTag(tag), small = true, onClick = remove) }
-@Composable private fun most(m: JSONObject?) { if (m != null) Say(Msg.gpui_mgmt_power_most(Power.str(m, "what"), Power.unit(Power.num(m, "amps"), "A"), Power.unit(Power.num(m, "limit_amps"), "A"))) }
+@Composable private fun most(m: JSONObject?) { if (m != null) Say(Msg.gpui_mgmt_power_most(Tr.t(Power.str(m, "what")), Power.unit(Power.num(m, "amps"), "A"), Power.unit(Power.num(m, "limit_amps"), "A"))) }
 
 /** What a pressed net says under itself: its loads, the most loaded piece, what is over, why there is no number, what was assumed. */
 @Composable private fun NetDetail(r: JSONObject, on: String?, map: (String) -> Unit, remove: () -> Unit) = Detail("mgmt.power.detail") {
     val net = Power.str(r, "net"); val done = Power.str(r, "status") == "computed"
     if (done) Maps(on, "mgmt.power.map", map)
     Say(Msg.gpui_mgmt_power_from(Power.str(r, "source"), Power.unit(Power.num(r, "amps"), "A")))
-    Power.str(r, "reason").takeIf { it.isNotEmpty() }?.let { Say(it, if (Power.str(r, "status") == "error") dcs.error else dcs.onSurface) }
+    Power.str(r, "reason").takeIf { it.isNotEmpty() }?.let { Say(Tr.t(it), if (Power.str(r, "status") == "error") dcs.error else dcs.onSurface) }
     Mgmt.objs(r.optJSONArray("loads")).forEach { l -> Line(Power.str(l, "pad"), size = 12) {
         DMono(Power.unit(Power.num(l, "amps"), "A"), dcs.onSurfaceVariant, 11)
         Power.some(l, "was_mv")?.let { DMono("  ${Power.unit(it / 1000, "V")} →", dfaint, 11) }
@@ -210,9 +210,9 @@ internal fun PowerPanel() {
     r.optJSONObject("hot")?.let { h -> Say(Msg.gpui_mgmt_power_hot(Power.three(Power.num(h, "copper_c")), Power.unit(Power.num(h, "drop_mv") / 1000, "V"), Power.unit(Power.num(h, "loss_w"), "W"))) }
     most(r.optJSONObject("most_loaded"))
     r.optJSONObject("was")?.let { w -> val n = Power.numbers(w)
-        if (n != null) Say(Msg.gpui_mgmt_power_compare_before(n[0], n[1], n[2])) else Power.str(w, "reason").takeIf { it.isNotEmpty() }?.let { Say(Msg.gpui_mgmt_power_compare_reason(it)) } }
+        if (n != null) Say(Msg.gpui_mgmt_power_compare_before(n[0], n[1], n[2])) else Power.str(w, "reason").takeIf { it.isNotEmpty() }?.let { Say(Msg.gpui_mgmt_power_compare_reason(Tr.t(it))) } }
     r.optInt("over").takeIf { it > 0 }?.let { Say(Msg.gpui_mgmt_power_over(it), dwarn) }
-    Mgmt.strs(r.optJSONArray("warnings")).forEach { Say(it, dwarn) }
+    Mgmt.strs(r.optJSONArray("warnings")).forEach { Say(Tr.t(it), dwarn) }
     Say(Msg.gpui_mgmt_power_assumed(Power.three(Power.num(r, "copper_c")), Power.three(Power.num(r, "plating_um"))), dfaint)
     Foot("mgmt.power.forget.$net", remove)
 }
@@ -233,10 +233,10 @@ internal fun PowerPanel() {
                 val left = Mgmt.strs(b.optJSONArray("left_out")) + listOfNotNull(b.optInt("left_out_more").takeIf { it > 0 }?.let { "+$it" })
                 if (left.isNotEmpty()) Say(Msg.gpui_mgmt_thermal_left(left.joinToString(", ")), dwarn)
                 val guess = Mgmt.strs(b.optJSONArray("guessed")); if (guess.isNotEmpty()) Say(Msg.gpui_mgmt_thermal_film_nomass(guess.joinToString(", ")), dfaint)
-                Mgmt.strs(b.optJSONArray("warnings")).forEach { Say(it, dwarn) }
+                Mgmt.strs(b.optJSONArray("warnings")).forEach { Say(Tr.t(it), dwarn) }
                 Say(Msg.gpui_mgmt_thermal_assumed, dfaint)
             }
-            "error" -> Say(Power.str(b, "reason"), dcs.error)
+            "error" -> Say(Tr.t(Power.str(b, "reason")), dcs.error)
             else -> Say(Power.lacks(b), dfaint)
         }
     }
@@ -266,7 +266,7 @@ private fun LazyListScope.heat(d: JSONObject, beside: Boolean, sel: Pair<String,
 }
 @Composable private fun HeatDetail(r: JSONObject, ask: (String) -> Unit, remove: () -> Unit) = Detail("mgmt.heat.detail") {
     val part = Power.str(r, "ref"); val reason = Power.str(r, "reason")
-    if (reason.isNotEmpty()) Say(reason, dcs.error)
+    if (reason.isNotEmpty()) Say(Tr.t(reason), dcs.error)
     else listOf(Triple("ambient", Power.some(r, "ambient_c")?.let { "${Power.three(it)} °C" }, null), Triple("power", Power.some(r, "watts")?.let { Power.unit(it, "W") }, "watts_from"), Triple("resistance", Power.some(r, "rth_k_w")?.let { "${Power.three(it)} K/W" }, "rth_from")).forEach { (id, value, from) ->
         Row { DText(Power.need(id), dcs.onSurfaceVariant, 12, Modifier.weight(1f)); DMono(value ?: Msg.gpui_mgmt_heat_gap, if (value != null) dcs.onSurface else dwarn, 12) }
         if (value != null && from != null) Say(Power.str(r, from).ifEmpty { Msg.gpui_mgmt_heat_nofrom }, dfaint)
@@ -321,8 +321,8 @@ private fun LazyListScope.cases(d: JSONObject, sel: Pair<String, String>?, want:
     table(Msg.gpui_mgmt_cases_watts, parts.filter { Power.num(it, "watts") > 0 || Power.num(it, "was_watts") > 0 }, "ref", "watts", "was_watts", "W")
     most(r.optJSONObject("copper"))
     r.optInt("copper_over").takeIf { it > 0 }?.let { Say(Msg.gpui_mgmt_power_over(it), dwarn) }
-    Mgmt.objs(r.optJSONArray("left_out")).forEach { Say(Msg.gpui_mgmt_cases_left(Power.str(it, "net"), Power.str(it, "why")), dwarn) }
-    Power.str(r, "note").takeIf { it.isNotEmpty() }?.let { Say(it) }
+    Mgmt.objs(r.optJSONArray("left_out")).forEach { Say(Msg.gpui_mgmt_cases_left(Power.str(it, "net"), Tr.t(Power.str(it, "why"))), dwarn) }
+    Power.str(r, "note").takeIf { it.isNotEmpty() }?.let { Say(Tr.t(it)) }
     Say(Msg.gpui_mgmt_cases_assumed, dfaint)
     Foot("mgmt.case.forget", remove)
 }

@@ -156,7 +156,8 @@ versions: [{rev, label, at}], against}`
   asked for again when the rows change. KiCad's own window does not show it, and the panel says so.
   `mgmt.power.map {project, kind: "temperature"}`, without a net, is the board's temperature in the same shape (`docs/kicad-thermal.md`, "The map").
   `mgmt.power.film {project}` is how the board warms over simulated time, drawn on the 3D board (same file, "How it warms").
-- Drawn by the desktop and the web client. The phone apps have the data and the calls and no view of it yet.
+- Drawn by the desktop, the web client and the phones (`PowerModel.kt`/`.swift` hold the rules, `DataPower.*` the panel). The phones paint the nets', the
+  cases' and the temperature's maps over their board and schematic; they do not play the film of the board warming up.
 
 ## 3D models (`mgmt.models.<digest>`)
 
@@ -173,7 +174,7 @@ model, offer: {path, from, faces, seated}, back, fit: {model, part, ok}, ask}]}`
   whose place for it is known; `mgmt.models.turn {project, refs, thread?}` turns theirs a quarter; `mgmt.models.back {project, refs, thread?}` puts the earlier ones
   back. Each is one commit of the thread's, written by KiCad, and answers `{changed, saved, fit}`. Without `thread` it is the one open.
 - `ask` is what "Ask the agent" sends as the person's message.
-- Drawn by the desktop and the web client. The phone apps have the data and the calls and no view of it yet.
+- Drawn by the desktop, the web client and the phones. A phone offers no file of its own: the file is on the computer.
 
 ## Adding a panel
 

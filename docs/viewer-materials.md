@@ -38,10 +38,10 @@ cleaned of grain by how uncertain each pixel still is, and stops for good at 256
 itself it stays off where a sample takes over 0.6 s (a machine without a graphics card). It traces the heat film's picture too, where a hot surface is seen in
 the scale's colour and lights nothing about it. The triangles are found by a tree of boxes built in the worker (`trace-bvh.ts`).
 
-**The desktop app** has both pictures too, in Vulkan (`native/gpui/src/viewers/raystudio.rs` and the three `raystudio*.wgsl`: the web's files told in WGSL, so a
-change to one is made to the other). `BACKPLANE_SOLID_STUDIO=off` leaves them out, `on` keeps them however slow. Three things stay as they were: `solid.wgsl` for
-a GPU that takes over 90 ms a picture four times in a row (first the corners and mirrors go, then the studio), `raster.rs` for a machine without one, and macOS,
-which draws with `raster.rs`. A part that fades in, and a drag, are never traced.
+**The desktop app** has both pictures too, in Vulkan or Metal (`native/gpui/src/viewers/raystudio.rs` and the three `raystudio*.wgsl`: the web's files told in WGSL, so a
+change to one is made to the other). `BACKPLANE_SOLID_STUDIO=off` leaves them out, `on` keeps them however slow. Two things stay as they were: `solid.wgsl` for
+a GPU that takes over 90 ms a picture four times in a row (first the corners and mirrors go, then the studio), `raster.rs` for a machine without one. On macOS
+the same shaders run over Metal. A part that fades in, and a drag, are never traced.
 
 It is a picture, not a calculation: nothing reads it. SexyRendr (`native/sexcrandr_wgpu`) is the other renderer; it needs KiCad and a graphics card where the
 hub runs and is not in the published packages. The older page renderer of `viewer-pathtrace.md` went with the JavaScript client.
