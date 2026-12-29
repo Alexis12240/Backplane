@@ -115,7 +115,9 @@ impl Backplane {
             return;
         }
         let Some(other) = gpuuse::other_card(gpuuse::studio_kind(), &solid_gpu::found()) else { return };
-        times(&format!("Auto: slow here, {:.0} ms a picture; the {other} card is weighed next", pace.draw_ms)); // i18n-ok: log
+        if st.weigh.is_none() {
+            times(&format!("Auto: slow here, {:.0} ms a picture; the {other} card is weighed next", pace.draw_ms)); // i18n-ok: log
+        }
         st.weigh = Some((other, pace));
     }
 

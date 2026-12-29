@@ -67,7 +67,7 @@ pub fn pace(line: &str) -> Option<Pace> {
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 impl Pace {
     /// Under some 35 pictures a second by the card's own work, over enough of them to tell.
-    pub fn slow(&self) -> bool { self.pictures >= 8 && self.draw_ms > 28.0 }
+    pub fn slow(&self) -> bool { self.pictures >= 5 && self.draw_ms > 28.0 }
     /// A clear win only: a quarter less time for the same picture. Near a tie the view would go from card to card for nothing.
     pub fn beats(&self, other: &Pace) -> bool { self.pictures >= 8 && self.draw_ms / self.samples as f32 * other.samples as f32 <= other.draw_ms * 0.75 }
 }
