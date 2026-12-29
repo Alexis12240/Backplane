@@ -3,7 +3,7 @@
 name: windows-try
 on:
   push:
-    branches: [claude/project-thread-qx91qi]
+    branches: [trabajo/plataformas]
     paths: ['native/**', 'deploy/sexcrandr/**', 'assets/**', 'web/dist/**', 'test/windows/try/**', '.github/workflows/windows-try.yml']
 concurrency:
   group: windows-try-${{ github.sha }}
@@ -47,7 +47,7 @@ jobs:
         run: |
           python -m pip install -q uv
           uv python install 3.12 --install-dir "$RUNNER_TEMP/py"
-          mkdir -p out/sexcrandr-venv; cp -r "$RUNNER_TEMP"/py/cpython-3.12*/ out/sexcrandr-venv/Scripts
+          mkdir -p out/sexcrandr-venv; cp -r "$(ls -d "$RUNNER_TEMP"/py/cpython-3.12.*/ | head -1)" out/sexcrandr-venv/Scripts
           p=out/sexcrandr-venv/Scripts; rm -f $p/Lib/EXTERNALLY-MANAGED
           $p/python.exe -m pip install -q --only-binary=:all: --no-cache-dir numpy pillow pymupdf
           $p/python.exe -I -c "import numpy, PIL, fitz; print('scene python ok')"
