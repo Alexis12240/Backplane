@@ -174,6 +174,11 @@ void appendGlbFile(const std::filesystem::path& path, MeshRole defaultRole, Load
             lm.clearcoat = m->clearcoat.clearcoat_factor;
             lm.clearcoatRoughness = m->clearcoat.clearcoat_roughness_factor;
         }
+        if (m->has_volume && lm.metallic < 0.5f) {
+            const float mm = m->volume.attenuation_distance * 1000.0f;
+            if (m->has_transmission && m->transmission.transmission_factor > 0.0f) lm.medium = 2.0f + std::clamp(mm, 0.05f, 60.0f);
+            else if (m->has_diffuse_transmission) lm.medium = 1.0f + std::clamp(mm, 0.02f, 0.9f);
+        }
         if (m->has_anisotropy) {
             lm.anisotropy = m->anisotropy.anisotropy_strength;
             float ang = m->anisotropy.anisotropy_rotation;

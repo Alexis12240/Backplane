@@ -44,7 +44,7 @@ struct BvhTri {
     v2_uv  : f32,
     matIdx : u32,
     role   : u32,
-    pad0   : f32,
+    clear  : f32, // 1: light goes through it
     pad1   : f32,
 };
 
@@ -56,7 +56,7 @@ struct BvhMat {
     clearcoatRoughness : f32,
     anisotropy         : f32,
     role               : u32,
-    pad0               : f32,
+    medium             : f32, // 0 opaque, 1 + mm clouded, 2 + mm seen through; mm between two scatters
     pad1               : f32,
 };
 
@@ -171,6 +171,8 @@ fn safeInvDir(d : vec3<f32>) -> vec3<f32> {
     );
 }
 
+var<private> shadowTint : vec3<f32>; // what an any-hit ray lost to the clear bodies on its way
+
 fn traceScene(orig : vec3<f32>, dir : vec3<f32>, tMin : f32, tMax : f32, includeFloor : bool, anyHit : bool) -> HitInfo {
     var best : HitInfo;
     best.hit = false;
@@ -225,6 +227,11 @@ fn traceScene(orig : vec3<f32>, dir : vec3<f32>, tMin : f32, tMax : f32, include
                 if (v < 0.0 || u + v > 1.0) { continue; }
                 let t = f * dot(tri.e2, q);
                 if (t > tMin && t < best.t) {
+                    if (anyHit && tri.clear > 0.5) {
+                        // A lamp's lens or a glass bead colours a shadow, it does not cast a black one.
+                        shadowTint *= 0.94 * sqrt(max(bvhMats[tri.matIdx].baseColor.rgb, vec3<f32>(0.02)));
+                        continue;
+                    }
                     best.hit = true;
                     if (anyHit) { return best; }
                     best.t = t;
@@ -492,6 +499,7 @@ fn evalSoftboxNEE(s : Surface, V : vec3<f32>, sbIdx : i32, u1 : f32, u2 : f32,
     let Le = panelEmission(sb, vec2<f32>(su, sv), cosEmit);
     if (all(Le <= vec3<f32>(0.0))) { return vec3<f32>(0.0); }
     let shadowOrig = s.pos + s.N * 0.00002;
+    shadowTint = vec3<f32>(1.0);
     if (traceScene(shadowOrig, L, 0.00001, dist - 0.0002, false, true).hit) {
         return vec3<f32>(0.0);
     }
@@ -500,7 +508,7 @@ fn evalSoftboxNEE(s : Surface, V : vec3<f32>, sbIdx : i32, u1 : f32, u2 : f32,
     let lightPdf = dist2 / max(1e-8, area * cosEmit);
     let bsdf = evalBsdf(s, V, L);
     let wMis = powerHeuristic(lightPdf * misScale, bsdf.pdf);
-    return (bsdf.f * Le * wMis) / max(1e-8, lightPdf);
+    return (bsdf.f * Le * wMis) * shadowTint / max(1e-8, lightPdf);
 }
 
 // Reconstruct secondary bounce Surface from BVH HitInfo
@@ -578,6 +586,144 @@ fn buildHitSurface(hit : HitInfo, rayOrig : vec3<f32>, rayDir : vec3<f32>) -> Su
     return s;
 }
 
+// ======================== Inside a body: glass, a lamp's lens, pale plastic, ceramic ========================
+const IOR : f32 = 1.5; // glass (N-BK7 1.517) and the epoxy of a lens, near enough for both
+
+struct Passage {
+    surface : bool, // false: it left for the lights and the room, along dir
+    s       : Surface,
+    orig    : vec3<f32>,
+    dir     : vec3<f32>,
+    weight  : vec3<f32>,
+    turned  : bool, // no lamp was sampled for this direction
+};
+
+var<private> walkSeed : u32;
+fn walkRandom() -> f32 {
+    walkSeed = mixBits(walkSeed + 0x9e3779b9u);
+    return f32(walkSeed >> 8u) * (1.0 / 16777216.0);
+}
+
+fn fresnelDielectric(cosIn : f32, eta : f32) -> f32 { // eta: refractive index in over out; 1 beyond the critical angle
+    let sin2 = eta * eta * (1.0 - cosIn * cosIn);
+    if (sin2 >= 1.0) { return 1.0; }
+    let cosOut = sqrt(1.0 - sin2);
+    let a = (eta * cosIn - cosOut) / (eta * cosIn + cosOut);
+    let b = (cosIn - eta * cosOut) / (cosIn + eta * cosOut);
+    return 0.5 * (a * a + b * b);
+}
+
+// What comes out of a clouded body leaves it as from a matt skin.
+fn mattSkin(p : vec3<f32>, N : vec3<f32>) -> Surface {
+    var s : Surface;
+    let onb = buildONB(N);
+    s.pos = p;
+    s.N = N;
+    s.T = onb[0];
+    s.B = onb[1];
+    s.coatN = N;
+    s.albedo = vec3<f32>(1.0);
+    s.rough = 0.95;
+    s.coatRough = 0.6;
+    s.role = 3;
+    return s;
+}
+
+// Follow a ray through clear bodies, and inside the one it starts in when medium > 0, to the next opaque surface, the
+// point where scattered light comes out, or the open.
+fn travel(orig0 : vec3<f32>, dir0 : vec3<f32>, medium0 : f32, color0 : vec3<f32>, includeFloor : bool) -> Passage {
+    var out : Passage;
+    out.weight = vec3<f32>(1.0);
+    out.turned = medium0 > 0.0;
+    var orig = orig0;
+    var dir = dir0;
+    var medium = medium0;
+    var color = color0;
+    var scattered = false;
+    for (var i = 0; i < 24; i++) {
+        let hit = traceScene(orig, dir, select(0.000004, 0.00001, i == 0 && medium == 0.0), 100.0, includeFloor && medium == 0.0, false);
+        if (medium > 0.0) {
+            let see = medium >= 2.0;
+            let free = -log(max(1e-6, 1.0 - walkRandom())) * (medium - select(1.0, 2.0, see)) * 0.001;
+            let length = min(free, select(0.0, hit.t, hit.hit));
+            // A clear body's own colour is the one 4 mm of it leaves.
+            if (see) { out.weight *= pow(max(color, vec3<f32>(0.004)), vec3<f32>(length / 0.004)); }
+            if (hit.hit && free < hit.t) {
+                // Single scattering albedo for a wanted diffuse one: Chiang, Kutz and Burley, SIGGRAPH 2016.
+                let c = clamp(color, vec3<f32>(0.0), vec3<f32>(0.98));
+                let once = vec3<f32>(1.0) - exp(c * (vec3<f32>(-5.09406) + c * (vec3<f32>(2.61188) - 4.31805 * c)));
+                out.weight *= select(once, sqrt(once), see);
+                if (max(out.weight.r, max(out.weight.g, out.weight.b)) < 0.004) { break; }
+                orig += dir * free;
+                let z = 1.0 - 2.0 * walkRandom();
+                let phi = 6.28318530718 * walkRandom();
+                let r = sqrt(max(0.0, 1.0 - z * z));
+                dir = vec3<f32>(r * cos(phi), z, r * sin(phi));
+                scattered = true;
+                continue;
+            }
+        }
+        if (!hit.hit && medium > 0.0 && medium < 2.0) {
+            // Out by a rounded edge, or a gap in the skin: it comes out here all the same.
+            out.surface = true;
+            out.dir = dir;
+            out.s = mattSkin(orig, dir);
+            return out;
+        }
+        if (!hit.hit) { // the open
+            out.orig = orig;
+            out.dir = dir;
+            return out;
+        }
+        if (hit.isFloor) {
+            out.surface = true;
+            out.dir = dir;
+            out.s = buildHitSurface(hit, orig, dir);
+            return out;
+        }
+        let tri = readTriangle(hit.triIdx);
+        let mat = bvhMats[tri.matIdx];
+        let N = normalize(tri.n0 * (1.0 - hit.u - hit.v) + tri.n1 * hit.u + tri.n2 * hit.v);
+        let leaving = dot(cross(tri.e1, tri.e2), dir) * sign(dot(cross(tri.e1, tri.e2), N)) > 0.0;
+        let p = orig + dir * hit.t;
+        if (medium > 0.0 && medium < 2.0 && !leaving && mat.medium == medium) {
+            // At a rounded edge the ray can start just outside its own skin: go in.
+            orig = p + dir * 0.000003;
+            continue;
+        }
+        if ((scattered || (medium > 0.0 && medium < 2.0)) && leaving && mat.medium > 1.0) {
+            out.surface = true;
+            out.dir = dir;
+            out.s = mattSkin(p, N);
+            return out;
+        }
+        if (mat.medium < 2.0) {
+            out.surface = true;
+            out.dir = dir;
+            out.s = buildHitSurface(hit, orig, dir);
+            return out;
+        }
+        let n = select(N, -N, leaving);
+        let eta = select(1.0 / IOR, IOR, leaving);
+        let cosIn = clamp(-dot(dir, n), 0.001, 1.0);
+        if (walkRandom() < fresnelDielectric(cosIn, eta)) {
+            dir = reflect(dir, n);
+            out.turned = true;
+            orig = p + n * 0.000005;
+        } else {
+            dir = normalize(refract(dir, n, eta));
+            orig = p - n * 0.000005;
+            medium = select(mat.medium, 0.0, leaving);
+            color = mat.baseColor.rgb;
+        }
+    }
+    out.surface = false;
+    out.orig = orig;
+    out.dir = dir;
+    out.weight = vec3<f32>(0.0);
+    return out;
+}
+
 // ======================== Main Compute Path Tracer Entry ========================
 @compute @workgroup_size(8, 8, 1)
 fn cs_main(@builtin(global_invocation_id) gid : vec3<u32>) {
@@ -623,6 +769,7 @@ fn cs_main(@builtin(global_invocation_id) gid : vec3<u32>) {
     surf.pos         = reconstructWorldPos(uv, depth);
     surf.N           = normalize(rt1.xyz);
     surf.albedo      = rt0.rgb;
+    var medium       = select(0.0, rt0.a, rt0.a > 1.0 && i32(round(rt3.w)) == 3);
     surf.rough       = max(0.055, rt1.a);
     surf.coatN       = normalize(rt2.xyz);
     surf.clearCoat   = rt2.a;
@@ -663,6 +810,9 @@ fn cs_main(@builtin(global_invocation_id) gid : vec3<u32>) {
 
     let pixel = gid.x + gid.y * W;
     let sample = u32(uPt.screenInfo.z) - 1u;
+    walkSeed = mixBits(pixel * 0x9e3779b9u + 0x1b873593u) ^ mixBits(sample + 0x51ed270bu);
+    let body = surf.albedo;
+    if (medium > 0.0) { surf.albedo = vec3<f32>(0.0); } // its colour is what comes back out of it, below
     var radiance = vec3<f32>(0.0);
     var throughput = vec3<f32>(1.0);
     let maxBounces = i32(round(uPt.studio.w));
@@ -705,13 +855,35 @@ fn cs_main(@builtin(global_invocation_id) gid : vec3<u32>) {
 
         // 2. Importance-sample next BSDF bounce direction
         let nv = max(1e-4, dot(surf.N, V));
+        var nextDir : vec3<f32>;
+        var rayOrig = surf.pos + surf.N * 0.00002;
+        var pdf = 1e12;
+        var enters = 0.0;
+        if (medium > 0.0) {
+            // Most of the light goes in; the skin's own highlight keeps the rest of the samples.
+            enters = medium;
+            medium = 0.0;
+            if (walkRandom() < 0.8) {
+                throughput *= (1.0 - fresnelDielectric(nv, 1.0 / IOR)) / 0.8;
+                if (enters >= 2.0) {
+                    nextDir = normalize(refract(-V, surf.N, 1.0 / IOR));
+                } else {
+                    let d = sampleCosineHemisphere(walkRandom(), walkRandom());
+                    nextDir = -normalize(surf.T * d.x + surf.B * d.y + surf.N * d.z);
+                }
+                rayOrig = surf.pos - surf.N * 0.000005;
+            } else {
+                throughput /= 0.2;
+                enters = 0.0;
+            }
+        }
+        if (enters == 0.0) {
         let wLobes = computeLobeWeights(surf, nv);
         let rLobe = sequence1D(pixel, dim + 4u, sample);
         let xi = sequence2D(pixel, dim + 5u, sample);
         let u1 = xi.x;
         let u2 = xi.y;
 
-        var nextDir : vec3<f32>;
         if (rLobe < wLobes.x) {
             let dLoc = sampleCosineHemisphere(u1, u2);
             nextDir = normalize(surf.T * dLoc.x + surf.B * dLoc.y + surf.N * dLoc.z);
@@ -747,14 +919,16 @@ fn cs_main(@builtin(global_invocation_id) gid : vec3<u32>) {
         let wLum = max(stepWeight.r, max(stepWeight.g, stepWeight.b));
         let wScale = select(1.0, 6.0 / wLum, wLum > 6.0);
         throughput *= stepWeight * wScale;
+        pdf = bsdf.pdf;
+        }
 
         // 3. Trace bounce ray through GPU SAH BVH2 (+ floor plane)
-        let rayOrig = surf.pos + surf.N * 0.00002;
-        let hit = traceScene(rayOrig, nextDir, 0.00001, 100.0, surf.role != 5, false);
-        if (!hit.hit) {
+        let next = travel(rayOrig, nextDir, enters, body, surf.role != 5);
+        throughput *= next.weight;
+        if (!next.surface) {
             // Ray escaped to studio softboxes / dark room / 360 HDRI!
             let selection = select(0.25, 1.0, bounce == 0);
-            var envContrib = throughput * environment(rayOrig, nextDir, bsdf.pdf, selection);
+            var envContrib = throughput * environment(next.orig, next.dir, select(pdf, 1e12, next.turned), selection);
             if (bounce >= 1) {
                 let cLum = dot(envContrib, vec3<f32>(0.2126, 0.7152, 0.0722));
                 if (cLum > 8.0) { envContrib *= 8.0 / cLum; }
@@ -770,8 +944,9 @@ fn cs_main(@builtin(global_invocation_id) gid : vec3<u32>) {
             throughput /= pSurv;
         }
 
-        surf = buildHitSurface(hit, rayOrig, nextDir);
-        V = -nextDir;
+        surf = next.s;
+        V = select(-next.dir, surf.N, dot(surf.N, next.dir) > 0.0); // scattered light comes from within
+
     }
 
     // Bound exceptional radiance before accumulation

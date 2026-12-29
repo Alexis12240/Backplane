@@ -23,6 +23,7 @@ struct MaterialUniforms {
     factors     : vec4<f32>, // x=metallic, y=roughness, z=clearcoat, w=clearcoatRoughness
     brush       : vec4<f32>, // x=anisotropy, y=dirX, z=dirY, w=brushFilter
     maps        : vec4<f32>, // x=hasBaseTex, y=hasMrTex, z=normalScale(0=none), w=role (0=top,1=bot,2=edge,3=comp,4=solder,5=slate)
+    medium      : vec4<f32>, // x=LoadedMaterial::medium
 };
 
 @group(0) @binding(0) var<uniform> uFrame : FrameUniforms;
@@ -519,7 +520,8 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
         aniso = 0.0;
     }
 
-    out.rt0 = vec4<f32>(base, 1.0);
+    // No baked occlusion on a part: over 1 it says what light meets inside it, for the path tracer.
+    out.rt0 = vec4<f32>(base, select(1.0, uMat.medium.x, uMat.medium.x > 1.0 && uFrame.boardParams2.w < 0.5));
     out.rt1 = vec4<f32>(surfN, clamp(rough, 0.06, 0.98));
     out.rt2 = vec4<f32>(surfN, clamp(clearCoat, 0.0, 1.0));
     out.rt3 = vec4<f32>(clamp(metallic, 0.0, 1.0), clamp(clearCoatRough, 0.06, 0.60), aniso, f32(role));
