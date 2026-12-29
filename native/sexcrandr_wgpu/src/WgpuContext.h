@@ -36,6 +36,9 @@ struct GpuTexture {
     }
 };
 
+// One step on the way to a picture, with the seconds since the last one. Said only with `BACKPLANE_STUDIO_TIMING`.
+void sayStep(const char* what);
+
 class WgpuContext {
   public:
     ~WgpuContext() { shutdown(); }

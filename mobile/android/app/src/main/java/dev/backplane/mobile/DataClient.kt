@@ -672,13 +672,13 @@ object DataClient {
 
     /** the hub answered ok:false: it said no (any other failure of a call is the socket's) */
     class Refused(message: String, val code: String = "") : Exception(message)
-    suspend fun call(m: String, p: JSONObject = JSONObject()): JSONObject {
+    suspend fun call(m: String, p: JSONObject = JSONObject(), wait: Long = 25_000): JSONObject {
         val w = ws
         if (conn == Conn.OFFLINE || w == null) throw Exception(Msg.android_offline_cap)
         val id = nextId++
         val d = CompletableDeferred<JSONObject>(); calls[id] = d
         w.send(JSONObject().put("id", id).put("m", m).put("p", p).toString())
-        return try { withTimeout(25_000) { d.await() } } catch (e: TimeoutCancellationException) { calls.remove(id); throw Exception(Msg.android_hub_noanswer) }
+        return try { withTimeout(wait) { d.await() } } catch (e: TimeoutCancellationException) { calls.remove(id); throw Exception(Msg.android_hub_noanswer) }
     }
 
     // ---- sync
@@ -2307,6 +2307,8 @@ object DataClient {
     private var mgmtAsked = ""
     /** the parts a management row asks the board or schematic to light (a BOM line's references, a finding's parts) */
     var lightRefs by mutableStateOf<List<String>>(emptyList())
+    /** the same for nets (the Power panel) */
+    var lightNets by mutableStateOf<List<String>>(emptyList())
     /** Bumped by a BOM row's tap: the board view goes to the parts [lightRefs] lights (a tap on the board itself lights without moving it). */
     var goToRefs by mutableStateOf(0)
     /** the thread the viewer is open on ("Fix with agent" sends there) */
@@ -2339,6 +2341,15 @@ object DataClient {
         call("mgmt.bom.edit", JSONObject().put("project", mgmtProject).put("refs", org.json.JSONArray(refs)).put("field", field).put("value", value))
     suspend fun checksFix(id: String): String = call("kicad.checks.fix", JSONObject().put("project", mgmtProject).put("id", id)).optString("text")
     suspend fun checksFocus(id: String) { call("kicad.checks.focus", JSONObject().put("project", mgmtProject).put("id", id)) }
+    /** `mgmt.power.show|forget|compare`: `of` is what `name` names ("net", "ref", "case" or "rev"). */
+    suspend fun powerCall(what: String, of: String, name: String) { call("mgmt.power.$what", JSONObject().put("project", mgmtProject).put(of, name), 120_000) }
+    /** A net's, a case's or the board's map (docs/MANAGEMENT.md); a ground plane takes the hub the better part of a minute. */
+    suspend fun powerMap(net: String, case: String, kind: String): JSONObject =
+        call("mgmt.power.map", JSONObject().put("project", mgmtProject).put("net", net).put("case", case).put("kind", kind), 120_000)
+    /** How the board warms over time (kicad/thermal.rs `film`): worked out for seconds, on a big board for longer. */
+    suspend fun powerFilm(): JSONObject = call("mgmt.power.film", JSONObject().put("project", mgmtProject), 300_000)
+    /** `mgmt.models.*`: KiCad opens the board and saves it, which takes a while. */
+    suspend fun modelsCall(what: String, p: JSONObject): JSONObject = call("mgmt.models.$what", p.put("project", mgmtProject).put("thread", viewerThread), 180_000)
     suspend fun planGet(pro: String, board: Boolean = true): JSONObject =
         call("plan.get", JSONObject().put("pro", pro.ifEmpty { mgmtProject }).put("board", board))
     suspend fun planApprove(pro: String, layer: String, ids: List<String>, approve: Boolean) {

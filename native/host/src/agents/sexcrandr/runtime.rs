@@ -332,6 +332,7 @@ where
         let before = scene_revision(home, pcb)?;
         match prepare_once(home, prep_cli, pcb, kicad_cli, &models, force, &mut on_stage).await {
             Ok(summary) => {
+                say_standins(kicad_cli, &summary);
                 let mut meta = key.remember(summary);
                 // Older helpers lack a model list. Also retain the pre-export
                 // revision if a save raced dependency validation.
@@ -350,6 +351,15 @@ where
         }
     }
     unreachable!()
+}
+
+/// The log's line for a scene with parts drawn as simple shapes: the KiCad that drew the rest, and where its models were looked for.
+fn say_standins(kicad_cli: &str, summary: &Value) {
+    let n = summary["standins"].as_array().map_or(0, Vec::len);
+    if n > 0 {
+        let (l, of) = (&summary["library"], if kicad_cli.is_empty() { "the KiCad found" } else { kicad_cli });
+        eprintln!("SexyRendr: {n} parts have no 3D model, with {of}; library models not found: {}; looked in {}", l["missing"], l["looked"]);
+    }
 }
 
 async fn prepare_once(
@@ -394,9 +404,11 @@ async fn prepare_once(
 
     let mut stderr_lines = BufReader::new(stderr_pipe).lines();
     let mut stderr_all = String::new();
+    let (begun, mut steps) = (std::time::Instant::now(), String::new());
     let status = timeout(Duration::from_secs(300), async {
         while let Ok(Some(line)) = stderr_lines.next_line().await {
             if let Some((step, total, msg)) = parse_stage_line(&line) {
+                steps.push_str(&format!(", step {step} at {:.1} s", begun.elapsed().as_secs_f32()));
                 on_stage(step, total, msg);
             } else {
                 if !stderr_all.is_empty() {
@@ -417,6 +429,8 @@ async fn prepare_once(
         status,
         stderr_all.trim()
     );
+    let name = pcb.file_name().unwrap_or_default().to_string_lossy();
+    eprintln!("SexyRendr: {name} prepared in {:.1} s{steps}, with {kicad_cli}", begun.elapsed().as_secs_f32());
     let line = stdout
         .lines()
         .rev()

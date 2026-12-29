@@ -20,7 +20,7 @@ pub fn shortcut(it: &Item, current: &str, l: &crate::local::Local) -> String {
         Do::Rail(id, key) => return crate::ui::rail_hint(l, id, key),
         Do::Action(a, _) if a=="studio-open" || a=="studio-png" => a.as_str(),
         Do::Action(a, v) => crate::keys::id_for(a, v, current),
-        Do::AddProject => "new-project", Do::Sidebar => "sidebar", Do::Models => "models", Do::Prev => "prev", Do::Next => "next", Do::Back => "back", Do::Forward => "forward", Do::Uber => "uber", Do::FindAll => "search", Do::Viewer(a) if a == "dock" || a == "popout" => "viewer-window", _ => "",
+        Do::AddProject => "new-project", Do::Settings => "settings", Do::Sidebar => "sidebar", Do::Models => "models", Do::Prev => "prev", Do::Next => "next", Do::Back => "back", Do::Forward => "forward", Do::Uber => "uber", Do::FindAll => "search", Do::Viewer(a) if a == "dock" || a == "popout" => "viewer-window", _ => "",
     };
     if id.is_empty() { String::new() } else { crate::keys::hint(l, id) }
 }
@@ -378,6 +378,7 @@ impl Backplane {
             Do::Rail(id, _) => match id.as_str() {
                 "terminal" => cx.defer(|cx| cx.dispatch_action(&crate::keys::ToggleTerminal)),
                 "simulation" => self.open_simulation(cx),
+                "simulate" => super::mgmt::simulate(self, cx),
                 "diff" => self.rail_press("diff", "", cx),
                 kind => self.rail_press("view-kind", kind, cx),
             },

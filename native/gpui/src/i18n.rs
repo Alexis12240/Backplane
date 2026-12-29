@@ -375,6 +375,14 @@ mod tests {
             assert_eq!((c.translate_to(dated, l).as_deref(), c.translate_to(undated, l).as_deref()), (Some(a), Some(b)));
         }
     }
+    #[test] fn what_a_board_calculation_says_is_said_in_each_language() {
+        let c = cat(); let es = |t: &str| c.translate_to(t, Lang::Es).unwrap_or_default();
+        assert_eq!(es("track [+5V] on F.Cu from (1.5, 2) to (3, 4.25)"), "pista [+5V] en F.Cu de (1.5, 2) a (3, 4.25)");
+        assert_eq!(es("U1.1 and U2.8 are not joined by copper on GND"), "U1.1 y U2.8 no están unidos por cobre en GND");
+        assert_eq!(es("U1.1 and U2.8 are not joined by copper on GND (the net has a zone with no fill: fill zones and save)"), "U1.1 y U2.8 no están unidos por cobre en GND (la red tiene una zona sin rellenar: rellena las zonas y guarda)");
+        assert_eq!(es("The board gives no copper thickness for F.Cu, B.Cu: 35 um (1 oz) is assumed"), "La placa no indica el grosor del cobre de F.Cu, B.Cu: se suponen 35 µm (1 oz)");
+        assert!(c.translate_to("the board has no edge", Lang::Ja).is_some());
+    }
     #[test] fn parts_a_review_could_not_check_are_said_in_each_language() {
         let c = cat();
         for (why, ja, es) in [("the service did not answer", "部品サービスが応答しませんでした", "el servicio no respondió"), ("the service is busy", "部品サービスが混み合っています", "el servicio está ocupado"),

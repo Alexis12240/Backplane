@@ -33,7 +33,16 @@ fn said(a: &Value) -> Result<Value, String> { answer(&board(), &ask(a)?) }
     let v = said(&a).unwrap();
     assert_eq!((&v["junction_range_c"], &v["over_limit"]), (&json!([58.0, 74.0]), &json!("unknown")));
     assert_eq!([74.0, 70.0, 66.0, 65.0].map(|l| at(&a, l)), ["no", "maybe", "maybe", "yes"]);
-    assert_eq!(at(&q(30.0, 0.8, 45.0), 70.0), "no", "no range, nothing hotter to fear");
+    assert_eq!(at(&q(30.0, 0.8, 45.0), 70.0), "no");
+}
+#[test] fn heat_without_a_range_says_what_half_as_much_again_would_be() {
+    // the TLV755P in SOT-23-5 (its datasheet, 5.4): 100.8 K/W on TI's own board, 231.1 on the JEDEC one
+    let mut a = q(30.0, 0.5, 100.8); a["limit_c"] = json!(100);
+    let v = said(&a).unwrap();
+    assert_eq!((&v["junction_c"], &v["over_limit"], &v["no_range"]["junction_c"], &v["no_range"]["over_limit"]), (&json!(80.4), &json!("no"), &json!(105.6), &json!(true)));
+    a["rth_range"] = json!([100.8, 231.1]);
+    let v = said(&a).unwrap();
+    assert_eq!((&v["junction_range_c"][1], &v["over_limit"]), (&json!(145.55), &json!("maybe"))); assert!(v["no_range"].is_null());
 }
 #[test] fn heat_says_when_a_number_has_no_source() {
     let n = |v: Value| v["assumed"].as_array().unwrap().iter().filter(|s| s.as_str().unwrap().contains("source was not given")).count();

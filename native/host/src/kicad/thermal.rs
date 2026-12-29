@@ -133,7 +133,7 @@ fn cut(b: &Body, h: f64, pitch: f64) -> Result<Cut, String> {
     let (x0, y0, x1, y1) = geom::bounds(&b.edge).ok_or("the board has no edge")?;
     let size = |d: f64| ((d / pitch - 1e-6).ceil() as usize).max(1);
     let (nx, ny, nl) = (size(x1 - x0), size(y1 - y0), b.copper.len());
-    if nx * ny * nl > 8_000_000 { return Err("the board is too big to work out its temperature".into()) }
+    if nx * ny * nl > 8_000_000 { return Err("The board is too big to work out its temperature".into()) }
     let fine = Fine { x0, y0, d: pitch / SUB as f64, nx: nx * SUB, ny: ny * SUB };
     let (n, m) = (nx * ny, fine.nx * fine.ny);
     let mut laminate = vec![false; m];
@@ -323,7 +323,7 @@ fn stand(file: &[u8], b: &Pcb, ask: &Ask, warnings: &mut Vec<String>) -> Result<
     body.parts = bodies::parts(b, &board.footprints, &ask.sizes, &watts);
     let mut spots = ask.copper.clone();
     spots.extend(bodies::bare(b, &body.parts, &ask.parts));
-    if spots.iter().map(|s| s.watts).chain(body.parts.iter().map(|p| p.watts)).sum::<f64>() <= 0.0 { return Err("none of the parts with watts has a pad on the board".into()) }
+    if spots.iter().map(|s| s.watts).chain(body.parts.iter().map(|p| p.watts)).sum::<f64>() <= 0.0 { return Err("None of the parts with watts has a pad on the board".into()) }
     Ok((body, spots))
 }
 /// The parts with watts whose size is taken from their outline, no 3D model saying it.
@@ -404,7 +404,7 @@ fn work(file: &[u8], b: &Pcb, ask: &Ask, air: f64) -> Result<(Value, Value), Str
     let (coarse, f) = (solve(&body, &spots, STILL, fine * 2.0)?, solve(&body, &spots, STILL, fine)?);
     let (rise, layer, at) = f.hottest();
     let moved = (coarse.hottest().0 / rise - 1.0).abs();
-    if moved > ROUGH { warnings.push(format!("the hottest point moves {:.0} % when the cells are halved: its temperature is rough", moved * 100.0)) }
+    if moved > ROUGH { warnings.push(format!("The hottest point moves {:.0} % when the cells are halved: its temperature is rough", moved * 100.0)) }
     // the air cools the more the better: the ends of what still air is likely to do, by the coarse cells' own ratio
     let end = |h: f64| -> Result<f64, String> { Ok(air + rise * solve(&body, &spots, h, fine * 2.0)?.hottest().0 / coarse.hottest().0) };
     let range = [end(STILL_RANGE.1)?, end(STILL_RANGE.0)?];

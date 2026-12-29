@@ -5,7 +5,9 @@ import Foundation
 // (DataMgmt.kt) does. Pure: no UI, no socket. Views: DataMgmt.swift.
 enum Mgmt {
     /// The panels this app draws (one the hub has that the phone has no view for stays on the desktop).
-    static let drawn: Set<String> = ["bom", "checks", "plan"]
+    static let drawn: Set<String> = ["bom", "power", "models", "checks", "plan"]
+    /// The panels read beside the drawing: they take its lower part, and what they light or paint is seen above them.
+    static let beside: Set<String> = ["power", "models"]
 
     /// "C2, C4, C37 +1": the references that fit in `max` characters, then how many more.
     static func refsFit(_ refs: [String], max: Int) -> String {

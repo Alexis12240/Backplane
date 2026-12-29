@@ -602,6 +602,29 @@ fn conn_of(cs: &[Cn]) -> HashMap<String, String> {
     out
 }
 
+/// Something that joins a sheet's connections: a wire with its corners, or a point: a pin (`<symbol's id>/pin/<number>`), a junction, a label.
+/// `group`: what is one net on this sheet has one tag, through its labels and power symbols too (the tag `items` gives). `name`: what joins it
+/// to other points without a wire: "l:" a label, "g:" a global one or a power symbol, "h:" one to the sheet above.
+pub struct Tie { pub id: String, pub group: String, pub name: String, pub pts: Vec<Pt>, pub wire: bool }
+fn things(fs: &[&[u8]], lib: &HashMap<&str, Lib>) -> Vec<Cn> {
+    // Conn.things: each later form's things go before the earlier ones'
+    let mut cs: Vec<Cn> = vec![];
+    for (n, f) in fs.iter().enumerate().rev() {
+        let i = form_index(head(f));
+        if matches!(i, 0 | 3 | 5 | 6 | 7 | 15 | 16) { let x = parse(f); conn_form(&mut cs, i, &x, board::key(&x, || format!("n{n}")), lib) }
+    }
+    cs
+}
+/// Every tie of a sheet's forms.
+pub fn ties(fs: &[&[u8]]) -> Vec<Tie> {
+    let lx = parse(first(fs, b"lib_symbols"));
+    let cs = things(fs, &lib_table(&lx));
+    let groups = conn_of(&cs);
+    cs.into_iter().filter_map(|c| {
+        let group = groups.get(c.id()).cloned().unwrap_or_default();
+        match c { Cn::W { id, pts } => Some(Tie { id, group, name: String::new(), pts, wire: true }), Cn::P { id, at, name } => Some(Tie { id, group, name, pts: vec![at], wire: false }), Cn::K { .. } => None }
+    }).collect()
+}
 /// Sch.page: the drawing sheet's items
 fn page(paper: &[u8], tb: &[u8]) -> Vec<Item> {
     let (px, t) = (parse(paper), parse(tb));
@@ -620,12 +643,7 @@ pub fn items_with_settings(fs: &[&[u8]], par: &dyn Fn(usize, &(dyn Fn(usize) -> 
     let lb = first(fs, b"lib_symbols");
     let lx = parse(lb);
     let lib = lib_table(&lx);
-    // Conn.things: each later form's things go before the earlier ones'
-    let mut cs: Vec<Cn> = vec![];
-    for (n, f) in fs.iter().enumerate().rev() {
-        let i = form_index(head(f));
-        if matches!(i, 0 | 3 | 5 | 6 | 7 | 15 | 16) { let x = parse(f); conn_form(&mut cs, i, &x, board::key(&x, || format!("n{n}")), &lib) }
-    }
+    let cs = things(fs, &lib);
     let (lsig, nets) = (board::hash(lb, board::FNV), conn_of(&cs));
     drop(cs);
     let ctx = Ctx { settings, lib: &lib, nets: &nets };

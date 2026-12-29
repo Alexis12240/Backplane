@@ -3,7 +3,7 @@
 // All tab order, badges, counts, and rows come from the hub's `mgmt.*` and `kicad.checks.*`
 // info frames; this module only formats and filters what the hub sends.
 
-import { inUnit } from "./units";
+import { inUnit, threeDigits } from "./units";
 export { inUnit, threeDigits } from "./units";
 
 export interface MgmtPanelTab {
@@ -371,26 +371,109 @@ export interface PowerRow {
   reason?: string;
   drop_mv?: number;
   loss_w?: number;
+  /** the worst drop and the loss with the copper hot */
+  hot?: { copper_c: number; drop_mv: number; loss_w: number };
   load?: number;
-  loads?: Array<{ pad: string; amps: number; drop_mv: number }>;
+  loads?: Array<{ pad: string; amps: number; drop_mv: number; was_mv?: number | null }>;
   more_loads?: number;
   most_loaded?: { what: string; amps: number; limit_amps: number } | null;
   over?: number;
   warnings?: string[];
   copper_c?: number;
   plating_um?: number;
+  /** The same question's answer on the version compared with, and this one less that. */
+  was?: Pick<PowerRow, "status" | "reason" | "drop_mv" | "loss_w" | "load">;
+  change?: { drop_mv: number; loss_w: number; load: number; tone: "" | "warn" | "ok" };
+}
+
+export interface PowerVersion {
+  rev: string;
+  label: string;
+  /** Unix seconds. */
+  at: number;
+}
+
+/** How well a part's 3D model shows it (native/host/src/kicad/partmodels.rs), worst first. */
+/** Where a part is on the 3D board: its middle and half its reach, mm, y up. */
+export interface PartPlace { at: [number, number]; half: number; back: boolean }
+export type ModelGrade = "none" | "missing" | "simple" | "generic" | "own";
+/** The parts of one footprint and part number that have the same 3D model. */
+export interface ModelRow {
+  id: string;
+  refs: string[];
+  footprint: string;
+  values?: string[];
+  /** What to look it up by: its part number, or its value when that is one. */
+  mpn?: string;
+  mfr?: string;
+  grade: ModelGrade;
+  faces?: number | null;
+  model?: string;
+  offer?: { path: string; from: "library" | "project"; faces?: number | null } | null;
+  /** An earlier model can be put back. */
+  back?: boolean;
+  /** Sizes in mm of the model put on and of the part on its footprint, and whether they agree. */
+  fit?: { model: [number, number, number]; part: [number, number]; ok: boolean } | null;
+  ask?: string;
+}
+export interface ModelsInfo {
+  badge?: { n?: number; tone?: string };
+  board?: string;
+  folder?: string;
+  counts?: Record<ModelGrade, number>;
+  /** How many parts KiCad's library has a model for in place of theirs. */
+  fills?: number;
+  more?: number;
+  rows?: ModelRow[];
+}
+/** A model's file name, without the folders it is in. */
+export function modelFile(path: string): string {
+  return path.split(/[\\/]/).pop() ?? path;
+}
+/** The web search for a part's own 3D model; null when nothing names the part. */
+export function modelSearchUrl(r: Pick<ModelRow, "mpn" | "mfr">): string | null {
+  return r.mpn ? bomWebSearchUrl(`${r.mfr ? `${r.mfr} ` : ""}${r.mpn} STEP 3D model`) : null;
 }
 
 export interface PowerInfo {
   badge?: { n?: number; tone?: string };
+  /** What the panel offers first: each simulation there is to see. */
+  starts?: PowerStart[];
   board?: string;
   ask?: string;
   more?: number;
   rows?: PowerRow[];
   heat?: { ask?: string; more?: number; rows?: HeatRow[] };
+  cases?: { ask?: string; more?: number; /** so many are being worked out */ working?: number; rows?: CaseRow[] };
   /** Null while nothing that gives off heat was asked about. */
   thermal?: BoardHeat | null;
+  versions?: PowerVersion[];
+  against?: (PowerVersion & { worse?: number; better?: number; error?: string }) | null;
 }
+/** A simulation to look at, or to ask the agent for (native/host/src/kicad/powerpanel.rs, `starts`). */
+export interface PowerStart {
+  id: "fault" | "voltage" | "current" | "heat" | "film";
+  state: "ready" | "ask" | "working";
+  /** `ready`: the case or the net shown (neither: the whole board), and by what. */
+  case?: string;
+  net?: string;
+  kind?: "voltage" | "current" | "temperature" | "film";
+  /** `ask`: whose request to the agent it sends. */
+  ask?: "cases" | "heat" | "nets";
+  past?: number;
+  c?: number;
+  part?: { ref: string; celsius: number } | null;
+  tone?: string;
+}
+/** Whether the map on is the one this entry shows. */
+export function startOn(s: PowerStart, on: { net: string; case?: string; kind: string } | null): boolean {
+  return on !== null && s.kind === on.kind && (s.case ?? "") === (on.case ?? "") && (s.net ?? "") === on.net;
+}
+/** The request an entry with nothing to show yet sends the agent. */
+export function startAsk(d: PowerInfo, s: PowerStart): string {
+  return (s.ask === "cases" ? d.cases?.ask : s.ask === "heat" ? d.heat?.ask : d.ask) ?? "";
+}
+
 /** The whole board's estimated temperature (native/host/src/kicad/thermal.rs). */
 export interface BoardHeat {
   /** Another when anything in it is. */
@@ -415,6 +498,28 @@ export interface BoardHeat {
   warnings?: string[];
 }
 
+/** A simulated case on the board (native/host/src/kicad/cases.rs): the circuit as it should be (`base`), or with a fault. */
+export interface CaseRow {
+  case: string;
+  base?: boolean;
+  fault?: string[];
+  note?: string;
+  tone?: "" | "bad" | "faint";
+  stale?: boolean;
+  /** How many of its limits it is past, the copper's as one. */
+  past?: number;
+  nets?: Array<{ net: string; volts: number; was?: number }>;
+  parts?: Array<{ ref: string; amps: number; watts: number; was_amps?: number; was_watts?: number }>;
+  limits?: Array<{ what: string; unit: string; value: number; least?: number | null; most?: number | null; source: string; over: boolean }>;
+  copper?: { what: string; net: string; amps: number; limit_amps: number } | null;
+  copper_over?: number;
+  left_out?: Array<{ net: string; why: string }>;
+}
+/** The end of a limit that a value is held to: the least it may be when it is under that, else the most. */
+export function limitEnd(l: { value: number; least?: number | null; most?: number | null }): { least: boolean; limit: number } {
+  return typeof l.least === "number" && (l.value < l.least || typeof l.most !== "number") ? { least: true, limit: l.least } : { least: false, limit: l.most ?? 0 };
+}
+
 /** What a part's estimate needs, by the ids the hub names a gap with. */
 export type HeatNeed = "ambient" | "power" | "resistance";
 
@@ -434,6 +539,8 @@ export interface HeatRow {
   junction_c?: number;
   junction_range_c?: [number, number];
   over_limit?: "no" | "maybe" | "yes" | "unknown";
+  /** without a range: the junction with half as much resistance again */
+  no_range?: { rth_k_w: number; junction_c: number; over_limit: boolean };
   missing?: HeatNeed[];
   ask?: string;
 }
@@ -442,7 +549,7 @@ export function loadPercent(load: number): string {
   return load > 0 && load < 0.01 ? "<1%" : `${Math.round(load * 100)}%`;
 }
 /** A row's volts lost, watts and share of the limit; null when the hub has no numbers for it. */
-export function powerNumbers(r: PowerRow): [string, string, string] | null {
+export function powerNumbers(r: Pick<PowerRow, "status" | "drop_mv" | "loss_w" | "load">): [string, string, string] | null {
   if (r.status !== "computed" || typeof r.drop_mv !== "number" || typeof r.loss_w !== "number" || typeof r.load !== "number") return null;
   return [inUnit(r.drop_mv / 1000, "V"), inUnit(r.loss_w, "W"), loadPercent(r.load)];
 }
@@ -452,7 +559,19 @@ export function heatEstimate(r: HeatRow): string | null {
   return r.status === "estimated" && typeof r.junction_c === "number" ? `≈ ${Math.round(r.junction_c)} °C` : null;
 }
 
-const KNOWN_PANELS = new Set(["bom", "checks", "power", "life", "plan", "fab"]);
+/** A difference with its sign, "=" for none: "+12 mV", "−3 mW". */
+export function signed(v: number, words: (size: number) => string): string {
+  return v === 0 ? "=" : (v > 0 ? "+" : "−") + words(Math.abs(v));
+}
+/** What changed in a row's volts, watts and share of the limit (in points); "same" when nothing did, null when there is nothing to compare. */
+export function powerChange(r: PowerRow): [string, string, string] | "same" | null {
+  const c = r.change;
+  if (!c) return null;
+  if (!c.drop_mv && !c.loss_w && !c.load) return "same";
+  return [signed(c.drop_mv / 1000, (v) => inUnit(v, "V")), signed(c.loss_w, (v) => inUnit(v, "W")), signed(c.load, (v) => `${threeDigits(v * 100)}pp`)];
+}
+
+const KNOWN_PANELS = new Set(["bom", "checks", "power", "models", "life", "plan", "fab"]);
 
 export function mgmtPanelsOf(state: MgmtStateInfo | null | undefined): MgmtPanelTab[] {
   if (!state || !Array.isArray(state.panels)) return [];

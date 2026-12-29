@@ -147,6 +147,9 @@ pub fn rail(input: RailInput<'_>) -> Value {
         add(&mut entries, "board", "Board", "circuit-board", "design", "b", no_board);
         add(&mut entries, "schematic", "Schematic", "cpu", "design", "s", (!input.schematic).then_some("No schematic in this project"));
         add(&mut entries, "3d", "3D", "box", "design", "3", no_board);
+        // What the board's simulations show (kicad/powerpanel.rs, `starts`): no page of its own but the Power panel beside a design view, which
+        // the client opens and lights this row for.
+        if !input.altium { add(&mut entries, "simulate", "Simulate", "flask-conical", "design", "p", no_board); }
         // Mech is a design view like the board's own: it sits with them, not in a group of its own.
         add(&mut entries, "mech", "Mech", "wrench", "design", "m", (!input.mech).then_some("No mechanical parts in this project"));
         // The rare design views are offered from their owner's header, not as rail rows of their own (`under`: a Gerbers toggle on the
@@ -179,6 +182,15 @@ mod tests {
         assert_eq!(host(items.iter().copied(), "missing"), "t3");
         assert_eq!(host(items.iter().copied(), ""), "t3");
         assert_eq!(host(std::iter::empty(), "t0"), "");
+    }
+
+    #[test]
+    fn simulate_stands_with_the_design_views_of_a_board() {
+        let row = |i: RailInput| rail(i).as_array().unwrap().iter().find(|r| r["id"] == "simulate").cloned();
+        let on = row(RailInput { board: true, page: "board", ..Default::default() }).unwrap();
+        assert_eq!((&on["state"], &on["group"], &on["fold"]), (&json!("off"), &json!("design"), &Value::Null));
+        assert_eq!(row(RailInput { schematic: true, ..Default::default() }).unwrap()["fold"], true);
+        assert!(row(RailInput { board: true, altium: true, ..Default::default() }).is_none() && row(RailInput { no_project: true, ..Default::default() }).is_none());
     }
 
     #[test]

@@ -101,6 +101,8 @@ fn strip_additive_2a(mut v: Value) -> Value {
             }
         }
         if let Some(rail) = o.get_mut("rail").and_then(Value::as_array_mut) {
+            // additive: the way to the simulations (present/rail.rs `simulate`), which main's snapshot has none of
+            rail.retain(|e| e["id"] != "simulate");
             for entry in rail {
                 if let Some(eo) = entry.as_object_mut() {
                     eo.remove("present");

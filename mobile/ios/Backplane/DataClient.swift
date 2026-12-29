@@ -228,6 +228,8 @@ final class DataClient {
     private(set) var mgmtDigest: String = ""
     private(set) var mgmtProject: String = ""
     @ObservationIgnored private var mgmtAsked: String = ""
+    /// the Power panel's open row and the map it put over the drawing (DataPower.swift)
+    let power = PowerState()
 
     // a tapped notification: the thread to open and the approval to land on. The views follow these
     var pushThread = ""
@@ -970,7 +972,7 @@ final class DataClient {
         mgmtRev += 1
     }
 
-    private func callRaw(_ m: String, _ p: [String: Any] = [:]) async throws -> Data {
+    private func callRaw(_ m: String, _ p: [String: Any] = [:], wait: Double = 25) async throws -> Data {
         guard conn != .offline, let task else { throw DError(code: "OFFLINE", message: "Offline") }
         let id = nextId; nextId += 1
         guard let msg = WireJSON.data(["id": id, "m": m, "p": p]) else { throw DError(code: "BAD_PARAMS", message: "Not JSON: \(m)") }
@@ -980,7 +982,7 @@ final class DataClient {
                 if let e { Task { @MainActor in self?.calls.removeValue(forKey: id)?.resume(throwing: e) } }
             }
             Task { [weak self] in
-                try? await Task.sleep(for: .seconds(25))
+                try? await Task.sleep(for: .seconds(wait))
                 self?.calls.removeValue(forKey: id)?.resume(throwing: DError(code: "TIMEOUT", message: "The hub did not answer"))
             }
         }
@@ -2651,6 +2653,17 @@ final class DataClient {
     func checksFix(_ id: String) async throws -> String {
         let raw = try await callRaw("kicad.checks.fix", ["project": mgmtProject, "id": id])
         return (((try? JSONSerialization.jsonObject(with: raw)) as? [String: Any])?["text"] as? String) ?? ""
+    }
+    private func object(_ raw: Data) -> [String: Any] { ((try? JSONSerialization.jsonObject(with: raw)) as? [String: Any]) ?? [:] }
+    /// `mgmt.power.show|forget|compare`: `of` is what `name` names ("net", "ref", "case" or "rev").
+    func powerCall(_ what: String, _ of: String, _ name: String) async throws { _ = try await callRaw("mgmt.power." + what, ["project": mgmtProject, of: name], wait: 120) }
+    /// A net's, a case's or the board's map (docs/MANAGEMENT.md); a ground plane takes the hub the better part of a minute.
+    func powerMap(_ w: Power.Want) async throws -> [String: Any] { object(try await callRaw("mgmt.power.map", ["project": mgmtProject, "net": w.net, "case": w.cas, "kind": w.kind], wait: 120)) }
+    /// How the board warms over time (kicad/thermal.rs `film`): worked out for seconds, on a big board for longer.
+    func powerFilm() async throws -> [String: Any] { object(try await callRaw("mgmt.power.film", ["project": mgmtProject], wait: 300)) }
+    /// `mgmt.models.*`: KiCad opens the board and saves it, which takes a while.
+    func modelsCall(_ what: String, _ p: [String: Any], thread: String) async throws -> [String: Any] {
+        object(try await callRaw("mgmt.models." + what, p.merging(["project": mgmtProject, "thread": thread]) { a, _ in a }, wait: 180))
     }
     /// Shows a finding in the open KiCad, when there is one.
     func checksFocus(_ id: String) async { _ = try? await callRaw("kicad.checks.focus", ["project": mgmtProject, "id": id]) }

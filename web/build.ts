@@ -320,7 +320,7 @@ function collectI18nKeys(tsFiles: string[]): string[] {
     "memory.conflict.keep",
   ]);
   for (const k of Object.keys(parseMsg(join(I18N_DIR, "en.msg")))) {
-    if (k.startsWith("push.ui.") || k.startsWith("machines.setup.ui.") || k.startsWith("sexcrandr.")) keys.add(k);
+    if (k.startsWith("push.ui.") || k.startsWith("machines.setup.ui.") || k.startsWith("sexcrandr.") || k.startsWith("kicad.said.") || /^gpui\.mgmt\.[a-z]+\.tab$/.test(k) || k === "gpui.simulate") keys.add(k); // (the hub names the management tabs, and the rail's Simulate)
   }
   return [...keys].sort();
 }
@@ -498,7 +498,6 @@ async function buildInto(outDir: string): Promise<void> {
 
   const entrypoints = [join(SRC_DIR, "app.ts")];
   const wasmEntry = join(SRC_DIR, "wasm.ts");
-  if (existsSync(wasmEntry)) entrypoints.push(wasmEntry);
   const workerEntry = join(SRC_DIR, "viewers/mesh-worker.ts");
   if (existsSync(workerEntry)) entrypoints.push(workerEntry);
   // the side explorer's editor (CodeMirror 6, vendored): its own lazy chunk, loaded when a text file first opens
@@ -518,8 +517,13 @@ async function buildInto(outDir: string): Promise<void> {
   const builds: Array<[readonly string[], string, Bun.BunPlugin[]?]> = [
     [entrypoints, i18nSource],
     [[join(SRC_DIR, "viewers/viewer-pane.ts")], i18nSource, [viewerSharedPlugin]],
+    [[join(SRC_DIR, "mgmt.ts")], i18nSource, [viewerSharedPlugin]],
     [[pair], buildI18nBundle(literalI18nKeys([pair])).source],
   ];
+  // the browser app draws boards with the hub page's viewers: of the messages it takes only those they say
+  if (existsSync(wasmEntry)) {
+    builds.push([[wasmEntry], buildI18nBundle(literalI18nKeys([wasmEntry, join(SRC_DIR, "viewers/plot2d.ts"), join(SRC_DIR, "viewers/net-map.ts"), solid3dEntry])).source]);
+  }
   if (existsSync(termEntry)) {
     builds.push([[termEntry], buildI18nBundle(literalI18nKeys([termEntry])).source]);
   }
@@ -562,11 +566,11 @@ async function buildInto(outDir: string): Promise<void> {
       process.exit(1);
     }
   }
-  // a name the pane imports and app.js does not export would stop the pane from loading in the browser
+  // a name the pane or the management strip imports and app.js does not export would stop the pane from loading in the browser
   const given = new Set([...readFileSync(join(assetsDir, "app.js"), "utf8").matchAll(/export\s*\{([^}]*)\}/g)].flatMap((m) => m[1].split(",").map((x) => x.trim().split(/\s+as\s+/).pop())));
-  for (const m of readFileSync(join(assetsDir, "viewer-pane.js"), "utf8").matchAll(/import\s*\{([^}]*)\}\s*from\s*"\.\/app\.js"/g)) {
+  for (const chunk of ["viewer-pane.js", "mgmt.js"]) for (const m of readFileSync(join(assetsDir, chunk), "utf8").matchAll(/import\s*\{([^}]*)\}\s*from\s*"\.\/app\.js"/g)) {
     const missing = m[1].split(",").map((x) => x.trim().split(/\s+as\s+/)[0]).filter((n) => !given.has(n));
-    if (missing.length) { console.error(`viewer-pane.js imports from app.js what it does not export: ${missing.join(", ")}`); process.exit(1); }
+    if (missing.length) { console.error(`${chunk} imports from app.js what it does not export: ${missing.join(", ")}`); process.exit(1); }
   }
   for (const f of walkFiles(assetsDir)) {
     if (!f.endsWith(".js")) continue;

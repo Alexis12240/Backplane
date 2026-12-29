@@ -2242,6 +2242,13 @@ gpui.solidrenderer.note	Auto keeps light 3D models on integrated graphics and mo
 gpui.solidrenderer.dedicated	Dedicated GPU	専用 GPU	GPU dedicada
 gpui.solidrenderer.integrated	Integrated GPU	内蔵 GPU	GPU integrada
 gpui.solidrenderer.cpu	CPU	CPU	CPU
+gpui.gpuuse.note	Auto: SexyRendr starts on the fastest card, and moves to the other if a board is slow there and the other is clearly quicker. The light viewer keeps small models on the integrated one. CPU turns SexyRendr off.	自動: SexyRendrは最速のGPUで開始し、表示が遅くもう一方が明らかに速い場合はそちらへ移ります。軽量ビューアーは小さなモデルを内蔵GPUで描画します。CPUを選ぶとSexyRendrは無効になります。	Automático: SexyRendr empieza en la tarjeta más rápida y se pasa a la otra si una placa va lenta y la otra es claramente más ágil. El visor ligero deja los modelos pequeños en la integrada. CPU apaga SexyRendr.
+gpui.gpuuse.dedicated	dedicated	専用	dedicada
+gpui.gpuuse.integrated	integrated	内蔵	integrada
+gpui.gpuuse.cpu	processor	プロセッサ	procesador
+gpui.gpuuse.studio	SexyRendr is using: {card}	SexyRendrが使用中: {card}	SexyRendr está usando: {card}
+gpui.gpuuse.page	The light viewer is using: {card}	軽量ビューアーが使用中: {card}	El visor ligero está usando: {card}
+gpui.gpuuse.found	Cards found: {cards}	検出されたGPU: {cards}	Tarjetas encontradas: {cards}
 gpui.where.i.left.off	Where I left off	前回の続き	Donde lo dejé
 gpui.the.thread.list	The thread list	スレッド一覧	La lista de hilos
 gpui.system.ui	System UI	システムUI	Interfaz del sistema
@@ -5392,6 +5399,68 @@ gpui.mgmt.fab.review	Review: {must} must · {should} should · {notes} notes	レ
 gpui.mgmt.fab.stackup	stackup {id}, 50 Ω outer line {w} mm	層構成 {id}、外層50 Ωの線幅 {w} mm	apilado {id}, línea externa 50 Ω {w} mm
 gpui.mgmt.fab.proposed	Proposed:	提案：	Propuesto:
 gpui.mgmt.fab.use	Use	使う	Usar
+gpui.mgmt.fab.fix	To fix	修正が必要	Por corregir
+gpui.mgmt.fab.conflict	Your rule "{rule}" allows {have} for {what}. The fab's limit is {need}.	ルール「{rule}」は{what}に{have}を許可しています。製造元の限界値は{need}です。	Tu regla "{rule}" permite {have} en {what}. El límite del fabricante es {need}.
+gpui.mgmt.fab.conflict.how	Raise it to {need} or more in the project's DRC rules.	プロジェクトのDRCルールで{need}以上に上げてください。	Súbela a {need} o más en las reglas DRC del proyecto.
+gpui.mgmt.fab.suggest	The board setup allows {project} mm for {what}. The fab's limit is {fab} mm.	基板設定は{what}に{project} mmを許可しています。製造元の限界値は{fab} mmです。	La configuración de la placa permite {project} mm en {what}. El límite del fabricante es {fab} mm.
+gpui.mgmt.fab.raise	Raise to {fab} mm	{fab} mmに上げる	Subir a {fab} mm
+gpui.mgmt.fab.drc.missing	KiCad's DRC does not check the fab's limits yet	KiCadのDRCはまだ製造元の限界値を確認していません	El DRC de KiCad aún no comprueba los límites del fabricante
+gpui.mgmt.fab.drc.older	KiCad's DRC checks older fab limits	KiCadのDRCは古い製造元の限界値を確認しています	El DRC de KiCad comprueba límites anteriores del fabricante
+gpui.mgmt.fab.drc.why	They go into the project's DRC rules. Your own rules stay as they are.	プロジェクトのDRCルールに入ります。自分のルールはそのままです。	Se guardan en las reglas DRC del proyecto. Tus reglas quedan como están.
+gpui.mgmt.fab.drc.add	Add the limits	限界値を追加	Añadir los límites
+gpui.mgmt.fab.drc.renew	Update the limits	限界値を更新	Actualizar los límites
+gpui.mgmt.fab.runreview	Run design review	設計レビューを実行	Revisar el diseño
+gpui.mgmt.fab.seefindings	See findings	指摘を見る	Ver hallazgos
+gpui.mgmt.fab.askjudge	Ask the agent to check the datasheets	エージェントにデータシートの確認を頼む	Pedir al agente que revise las hojas de datos
+gpui.mgmt.fab.copysummary	Copy summary	概要をコピー	Copiar resumen
+gpui.mgmt.fab.readon	limits read {day}	限界値の取得日 {day}	límites leídos el {day}
+gpui.mgmt.fab.board	{kind} · {layers} layers · {oz} oz · {mm} mm · {finish}	{kind} · {layers}層 · {oz} oz · {mm} mm · {finish}	{kind} · {layers} capas · {oz} oz · {mm} mm · {finish}
+gpui.mgmt.fab.showlimits	See the fab's {n} limits	製造元の限界値{n}件を見る	Ver los {n} límites del fabricante
+gpui.mgmt.fab.hidelimits	Hide the limits	限界値を隠す	Ocultar los límites
+gpui.mgmt.fab.what.most.copper.layers	most copper layers	銅層の最大数	máximo de capas de cobre
+gpui.mgmt.fab.what.layer.counts	layer counts	層数	cantidades de capas
+gpui.mgmt.fab.what.track.width	track width	配線幅	ancho de pista
+gpui.mgmt.fab.what.copper.to.copper.spacing	copper to copper spacing	銅箔間隔	separación entre cobres
+gpui.mgmt.fab.what.smallest.drilled.hole	smallest drilled hole	最小ドリル穴	taladro más pequeño
+gpui.mgmt.fab.what.largest.drilled.hole	largest drilled hole	最大ドリル穴	taladro más grande
+gpui.mgmt.fab.what.via.hole	via hole	ビア穴	agujero de vía
+gpui.mgmt.fab.what.via.diameter	via diameter	ビア径	diámetro de vía
+gpui.mgmt.fab.what.via.ring	via ring	ビアのリング	anillo de vía
+gpui.mgmt.fab.what.plated.hole.ring	plated hole ring	めっき穴のリング	anillo de agujero metalizado
+gpui.mgmt.fab.what.plated.part.hole	plated part hole	部品用めっき穴	agujero metalizado de componente
+gpui.mgmt.fab.what.non.plated.hole	non-plated hole	非めっき穴	agujero sin metalizar
+gpui.mgmt.fab.what.plated.slot.width	plated slot width	めっき長穴の幅	ancho de ranura metalizada
+gpui.mgmt.fab.what.non.plated.slot.width	non-plated slot width	非めっき長穴の幅	ancho de ranura sin metalizar
+gpui.mgmt.fab.what.via.hole.to.hole	via hole to hole	ビア穴の間隔	entre agujeros de vía
+gpui.mgmt.fab.what.pad.hole.to.hole	pad hole to hole	パッド穴の間隔	entre agujeros de pad
+gpui.mgmt.fab.what.castellated.hole	castellated hole	端面スルーホール径	agujero almenado
+gpui.mgmt.fab.what.via.hole.to.track	via hole to track	ビア穴と配線の間隔	de agujero de vía a pista
+gpui.mgmt.fab.what.plated.hole.to.track	plated hole to track	めっき穴と配線の間隔	de agujero metalizado a pista
+gpui.mgmt.fab.what.non.plated.hole.to.track	non-plated hole to track	非めっき穴と配線の間隔	de agujero sin metalizar a pista
+gpui.mgmt.fab.what.pad.to.track	pad to track	パッドと配線の間隔	de pad a pista
+gpui.mgmt.fab.what.pad.to.pad.different.nets	pad to pad (different nets)	パッド間隔（異なるネット）	entre pads (redes distintas)
+gpui.mgmt.fab.what.copper.to.board.edge	copper to board edge	銅箔と基板端の間隔	del cobre al borde de la placa
+gpui.mgmt.fab.what.copper.to.v.cut	copper to V-cut	銅箔とVカットの間隔	del cobre al corte en V
+gpui.mgmt.fab.what.silkscreen.line	silkscreen line	シルクの線幅	línea de serigrafía
+gpui.mgmt.fab.what.silkscreen.text.height	silkscreen text height	シルク文字の高さ	altura del texto de serigrafía
+gpui.mgmt.fab.what.pad.to.silkscreen	pad to silkscreen	パッドとシルクの間隔	de pad a serigrafía
+gpui.mgmt.fab.what.solder.mask.bridge.pad.gap	solder mask bridge (pad gap)	レジストブリッジ（パッド間）	puente de máscara de soldadura (entre pads)
+gpui.mgmt.fab.what.solder.mask.expansion	solder mask expansion	レジストの拡張	expansión de la máscara de soldadura
+gpui.mgmt.fab.what.smallest.board.side	smallest board side	基板の最小辺	lado más corto de la placa
+gpui.mgmt.fab.what.largest.board.long.side	largest board, long side	最大基板の長辺	placa más grande, lado largo
+gpui.mgmt.fab.what.largest.board.short.side	largest board, short side	最大基板の短辺	placa más grande, lado corto
+gpui.mgmt.fab.what.board.thicknesses	board thicknesses	基板の厚さ	grosores de placa
+gpui.mgmt.fab.what.surface.finishes	surface finishes	表面処理	acabados de superficie
+gpui.mgmt.fab.what.hole.tolerance.plus	hole tolerance (+)	穴の公差（+）	tolerancia de agujero (+)
+gpui.mgmt.fab.what.hole.tolerance.minus	hole tolerance (-)	穴の公差（-）	tolerancia de agujero (-)
+gpui.mgmt.fab.what.impedance.tolerance	impedance tolerance	インピーダンス公差	tolerancia de impedancia
+gpui.mgmt.fab.what.castellated.holes	castellated holes	端面スルーホール	agujeros almenados
+gpui.mgmt.fab.what.via.types	via types	ビアの種類	tipos de vía
+gpui.mgmt.fab.what.microvia.hole	microvia hole	マイクロビア穴	agujero de microvía
+gpui.mgmt.fab.what.largest.microvia.hole	largest microvia hole	最大マイクロビア穴	agujero de microvía más grande
+gpui.mgmt.fab.what.buried.via.hole	buried via hole	埋込ビア穴	agujero de vía enterrada
+gpui.mgmt.fab.what.plated.hole.to.inner.copper	plated hole to inner copper	めっき穴と内層銅箔の間隔	de agujero metalizado a cobre interno
+gpui.mgmt.fab.what.non.plated.hole.ring	non-plated hole ring	非めっき穴のリング	anillo de agujero sin metalizar
 gpui.keys.mgmt.bom	BOM panel beside the design: open or close	設計の横のBOMパネルを開く・閉じる	Panel BOM junto al diseño: abrir o cerrar
 gpui.keys.mgmt.checks	Checks panel beside the design: open or close	設計の横のチェックパネルを開く・閉じる	Panel de comprobaciones junto al diseño: abrir o cerrar
 gpui.keys.mgmt.life	Lifecycle panel beside the design: open or close	設計の横のライフサイクルパネルを開く・閉じる	Panel de ciclo de vida junto al diseño: abrir o cerrar
@@ -5495,6 +5564,14 @@ gpui.gerbers.boardonly	board only	基板だけ	solo placa
 gpui.gerbers.gerbersonly	Gerbers only	ガーバーだけ	solo Gerbers
 gpui.mgmt.life.price.since	since {day}	{day}から	desde {day}
 gpui.mgmt.power.tab	Power	電源	Potencia
+gpui.simulate	Simulate	シミュレート	Simular
+gpui.mgmt.start.title	What do you want to see?	何を見ますか？	¿Qué quieres ver?
+gpui.mgmt.start.fault	What happens if something fails	故障するとどうなるか	Qué pasa si algo falla
+gpui.mgmt.start.voltage	Voltage on the board	基板の電圧	Voltaje en la placa
+gpui.mgmt.start.current	Current on the board	基板の電流	Corriente en la placa
+gpui.mgmt.start.heat	How hot it gets	どこまで熱くなるか	Cuánto se calienta
+gpui.mgmt.start.film.how	In 3D, minute by minute	3D で時間を追って表示	En 3D, minuto a minuto
+gpui.mgmt.start.ask	Not simulated yet. Press to ask the agent.	まだ計算していません。押すとエージェントに依頼します。	Aún sin simular. Pulsa para pedírselo al agente.
 gpui.mgmt.power.reading	Reading the board's copper…	基板の銅箔を読み込み中…	Leyendo el cobre de la placa…
 gpui.mgmt.power.noboard	This project has no board.	このプロジェクトには基板がありません。	Este proyecto no tiene placa.
 gpui.mgmt.power.none	No net worked out yet. Ask the agent, or ask it about one net and its currents.	計算済みのネットはまだありません。エージェントに依頼するか、ネットと電流を指定して質問してください。	Todavía no hay ninguna red calculada. Pídeselo al agente, o pregúntale por una red y sus corrientes.
@@ -5510,6 +5587,7 @@ gpui.mgmt.power.moreloads	{n, plural, one {# more load} other {# more loads}}	{n
 gpui.mgmt.power.most	Most loaded: {what}, {amps} of {limit}	最大負荷: {what}、{limit}中{amps}	Más cargado: {what}, {amps} de {limit}
 gpui.mgmt.power.over	{n, plural, one {# track or via over its limit} other {# tracks and vias over their limit}}	{n, plural, other {上限を超える配線・ビア: #}}	{n, plural, one {# pista o vía supera su límite} other {# pistas y vías superan su límite}}
 gpui.mgmt.power.assumed	Assumes copper at {c} °C and {um} µm on via walls. One way only: the return is a net of its own.	銅箔{c} °C、ビア壁{um} µmと仮定。片道のみ: 戻りは別のネットです。	Supone cobre a {c} °C y {um} µm en las paredes de las vías. Solo la ida: el retorno es otra red.
+gpui.mgmt.power.hot	With the copper at {c} °C: {drop}, {loss}	銅箔が {c} °C の場合: {drop}、{loss}	Con el cobre a {c} °C: {drop}, {loss}
 gpui.mgmt.power.notcomputed	Not worked out	未計算	Sin calcular
 gpui.mgmt.power.failed	Error	エラー	Error
 gpui.mgmt.heat.parts	Estimated temperature: {n, plural, one {# part} other {# parts}}	推定温度: {n, plural, other {# 部品}}	Temperatura estimada: {n, plural, one {# pieza} other {# piezas}}
@@ -5525,12 +5603,13 @@ gpui.mgmt.heat.lacks	Missing: {what}	不足: {what}	Falta: {what}
 gpui.mgmt.heat.gap	missing	不足	falta
 gpui.mgmt.heat.nofrom	source not given	出典の記載なし	sin fuente indicada
 gpui.mgmt.heat.range	Between {lo} and {hi} °C, for {rlo} to {rhi} K/W	{lo}～{hi} °C（{rlo}～{rhi} K/W の場合）	Entre {lo} y {hi} °C, para {rlo} a {rhi} K/W
+gpui.mgmt.heat.norange	No range given: with {rth} K/W, 50 % more, it would be {c} °C	範囲の指定なし: 50 % 高い {rth} K/W なら {c} °C	Sin rango: con {rth} K/W, un 50 % más, estaría a {c} °C
 gpui.mgmt.heat.limit.no	{margin} °C under its limit of {limit} °C	上限 {limit} °C まで {margin} °C の余裕	{margin} °C por debajo de su límite de {limit} °C
 gpui.mgmt.heat.limit.maybe	Over its limit of {limit} °C at the hot end of the range	範囲の高温側で上限 {limit} °C を超過	Supera su límite de {limit} °C en el extremo caliente del rango
 gpui.mgmt.heat.limit.yes	Over its limit of {limit} °C	上限 {limit} °C を超過	Supera su límite de {limit} °C
 gpui.mgmt.heat.limit.unknown	No limit given, so it is not judged	上限の指定がないため判定していません	Sin límite indicado, así que no se juzga
-gpui.mgmt.heat.assumed	Estimate, not a measurement: the inside of the part once its temperature has settled. Heat from the parts nearby is not counted.	推定値であり、測定値ではありません: 温度が安定した後の部品内部の値です。近くの部品の熱は含みません。	Estimación, no medida: el interior de la pieza ya estabilizado. No cuenta el calor de las piezas vecinas.
-gpui.mgmt.heat.alone	Each part as if it were alone on the board: heat from the parts nearby and from the copper is not counted. Where the map shows more, go by the map.	各部品が基板に単独である場合の値です。近くの部品や銅箔からの熱は含みません。マップの方が高い場合は、マップを目安にしてください。	Cada pieza como si estuviera sola en la tarjeta: no cuenta el calor de las piezas vecinas ni del cobre. Si el mapa marca más, guíate por el mapa.
+gpui.mgmt.heat.assumed	Estimate, not a measurement: the inside of the part once its temperature has settled. Heat from the parts nearby is not counted.	推定値であり、測定値ではありません: 温度が安定した後の部品内部の値です。近くの部品の熱は含みません。	Estimación, no medición: el interior de la pieza ya estabilizado. No cuenta el calor de las piezas vecinas.
+gpui.mgmt.heat.alone	Each part as if it were alone on the board: heat from the parts nearby and from the copper is not counted. Where the map shows more, go by the map.	各部品が基板に単独である場合の値です。近くの部品や銅箔からの熱は含みません。マップの方が高い場合は、マップを目安にしてください。	Cada pieza como si estuviera sola en la placa: no cuenta el calor de las piezas vecinas ni del cobre. Si el mapa marca más, guíate por el mapa.
 gpui.mgmt.power.map	Map	マップ	Mapa
 gpui.mgmt.power.map.voltage	Voltage	電圧	Voltaje
 gpui.mgmt.power.map.current	Current	電流	Corriente
@@ -5538,23 +5617,43 @@ gpui.mgmt.power.map.lost	Volts lost	失われた電圧	Voltaje perdido
 gpui.mgmt.power.map.density	Current density	電流密度	Densidad de corriente
 gpui.mgmt.power.map.kicad	The map is on Backplane's own board view: KiCad's window does not show it.	マップは Backplane 自身の基板ビューに表示されます。KiCad のウィンドウには出ません。	El mapa se ve en la placa de Backplane: la ventana de KiCad no lo muestra.
 gpui.mgmt.power.map.temperature	Estimated temperature	推定温度	Temperatura estimada
-gpui.mgmt.thermal.title	Estimated temperature of the board	基板の推定温度	Temperatura estimada de la tarjeta
-gpui.mgmt.thermal.hottest	Hottest point	最も熱い点	Punto más caliente
+gpui.mgmt.cases.title	Simulated cases	シミュレーションした状態	Casos simulados
+gpui.mgmt.cases.none	No case yet: how the circuit works, and what each fault does to it.	まだありません: 回路の正常な動作と、各故障の影響を表示します。	Aún no hay casos: cómo funciona el circuito y qué le hace cada fallo.
+gpui.mgmt.cases.fine	Within limits	上限内	Dentro de los límites
+gpui.mgmt.cases.past	{n, plural, one {# past its limit} other {# past their limits}}	{n, plural, other {上限超過: #}}	{n, plural, one {# fuera de su límite} other {# fuera de su límite}}
+gpui.mgmt.cases.was	Without fault	故障なし	Sin fallo
+gpui.mgmt.cases.now	With fault	故障時	Con fallo
+gpui.mgmt.cases.volts	Voltage	電圧	Voltaje
+gpui.mgmt.cases.part	Part	部品	Pieza
+gpui.mgmt.cases.amps	Current	電流	Corriente
+gpui.mgmt.cases.watts	Power	電力	Potencia
+gpui.mgmt.cases.limit.most	{what}: {value}, at most {limit}	{what}: {value}、上限 {limit}	{what}: {value}, máximo {limit}
+gpui.mgmt.cases.limit.least	{what}: {value}, at least {limit}	{what}: {value}、下限 {limit}	{what}: {value}, mínimo {limit}
+gpui.mgmt.cases.left	{net} is not drawn: {why}	{net} は描画されません: {why}	{net} no se dibuja: {why}
+gpui.mgmt.cases.stale	The schematic changed after this was simulated. Ask the agent to simulate it again.	この後に回路図が変更されました。エージェントに再シミュレーションを依頼してください。	El esquemático cambió después de esta simulación. Pide al agente que la repita.
+gpui.mgmt.cases.assumed	Simulated, not measured: steady state, with the parts that have a model. A part past its limit is shown as if it still worked.	実測ではなくシミュレーションです: モデルのある部品のみの定常状態。上限を超えた部品も動作し続けるものとして表示します。	Simulación, no medición: estado estable, solo con las piezas que tienen modelo. Una pieza fuera de su límite se muestra como si siguiera funcionando.
+gpui.mgmt.cases.at	Volts at each point	各点の電圧	Voltaje en cada punto
+gpui.mgmt.cases.wires	Current in each wire	各配線の電流	Corriente en cada cable
+gpui.mgmt.cases.fault	Fault: {what}	故障: {what}	Fallo: {what}
+gpui.mgmt.thermal.title	Board temperature	基板の推定温度	Calor de la placa
+gpui.mgmt.thermal.hottest	Hottest point of the board	最も熱い点	Punto más caliente de la placa
 gpui.mgmt.thermal.range	Between {lo} and {hi} °C, by how well still air cools it	{lo}～{hi} °C（静止空気の冷え方による）	Entre {lo} y {hi} °C, según cuánto enfríe el aire quieto
 gpui.mgmt.thermal.air	Air at {c} °C	空気 {c} °C	Aire a {c} °C
 gpui.mgmt.thermal.heat	Heat in: {parts} from parts, {copper} from copper. Out by both faces: {out}	入る熱: 部品から {parts}、銅箔から {copper}。両面から出る熱: {out}	Calor que entra: {parts} de las piezas, {copper} del cobre. Sale por las dos caras: {out}
 gpui.mgmt.thermal.left	Not counted, no power known: {what}	電力が不明のため含まず: {what}	Sin contar, potencia desconocida: {what}
-gpui.mgmt.thermal.assumed	Estimate, not a measurement: still air, and no heatsink, fan or enclosure. Each kind of part has typical materials.	推定値であり、測定値ではありません: 静止空気中で、ヒートシンク、ファン、筐体はないものとします。部品の材料は種類ごとの代表値です。	Estimación, no medida: aire quieto, sin disipador, ventilador ni gabinete. Cada tipo de pieza lleva materiales típicos.
+gpui.mgmt.thermal.assumed	Estimate, not a measurement: still air, and no heatsink, fan or enclosure. Each kind of part has typical materials.	推定値であり、測定値ではありません: 静止空気中で、ヒートシンク、ファン、筐体はないものとします。部品の材料は種類ごとの代表値です。	Estimación, no medición: aire quieto, sin disipador, ventilador ni gabinete. Cada tipo de pieza lleva materiales típicos.
 gpui.mgmt.thermal.film	Watch it warm up	温まる様子を見る	Ver cómo se calienta
 gpui.mgmt.thermal.film.working	Working it out…	計算中…	Calculando…
 gpui.mgmt.thermal.film.play	Play	再生	Reproducir
+gpui.mgmt.thermal.film.smoke	Smoke	煙	Humo
+gpui.mgmt.thermal.film.smoke.note	The smoke is an illustration of which part passed its limit, not a prediction that it will smoke.	煙はどの部品が限界を超えたかを示すイラストで、煙が出るという予測ではありません。	El humo ilustra qué pieza pasó su límite; no predice que vaya a humear.
 gpui.mgmt.thermal.film.speed	Speed	速度	Velocidad
 gpui.mgmt.thermal.film.pause	Pause	一時停止	Pausa
 gpui.mgmt.thermal.film.time	Simulated time	シミュレーション時間	Tiempo simulado
 gpui.mgmt.thermal.film.hottest	Hottest point {c} °C	最も熱い点 {c} °C	Punto más caliente: {c} °C
 gpui.mgmt.thermal.film.warms	{ref} warms first	{ref} が最初に温まります	{ref} es la primera en calentarse
 gpui.mgmt.thermal.film.limit	{ref} is over its limit, {c} °C.	{ref} が上限 {c} °C を超えました。	{ref} pasó de su límite, {c} °C.
-gpui.mgmt.thermal.film.note	Estimate, not a measurement. Limits are typical of each kind of part: check the datasheet.	推定値であり、測定値ではありません。上限は部品の種類ごとの代表値です。データシートを確認してください。	Estimación, no medida. Los límites son los típicos de cada tipo de pieza: revisa la hoja de datos.
+gpui.mgmt.thermal.film.note	Estimate, not a measurement. Limits are typical of each kind of part: check the datasheet.	推定値であり、測定値ではありません。上限は部品の種類ごとの代表値です。データシートを確認してください。	Estimación, no medición. Los límites son los típicos de cada tipo de pieza: revisa la hoja de datos.
 gpui.mgmt.thermal.film.nomass	No 3D model, so their size is a guess: {what}	3Dモデルがないため大きさは概算: {what}	Sin modelo 3D, su tamaño es aproximado: {what}
 gpui.mgmt.thermal.film.typical	{ref} is over what its kind usually stands, {c} °C.	{ref} が同種の部品の一般的な上限 {c} °C を超えました。	{ref} pasó de lo que suele aguantar su tipo, {c} °C.
 gpui.mgmt.thermal.part	Hottest part: {ref}, ≈ {c} °C	最も熱い部品: {ref}、約 {c} °C	Pieza más caliente: {ref}, ≈ {c} °C
@@ -5567,7 +5666,49 @@ gpui.mgmt.thermal.risk.ceramic	It may lose capacitance, or crack and short.	容�
 gpui.mgmt.thermal.risk.resistor	Its value may drift, or it may burn open.	抵抗値の変化、または焼損による断線のおそれがあります。	Su valor puede cambiar, o puede quemarse y quedar abierta.
 gpui.mgmt.thermal.risk.plastic	The plastic may soften and the contacts loosen.	樹脂が軟化し、接点が緩むおそれがあります。	El plástico puede ablandarse y los contactos aflojarse.
 gpui.mgmt.thermal.risk.chip	It may shut down, misbehave or fail for good.	停止、誤動作、または故障のおそれがあります。	Puede apagarse, fallar a ratos o dañarse del todo.
+gpui.mgmt.power.compare	Compare	比較	Comparar
+gpui.mgmt.power.compare.tip	The same loads on an earlier version of the board	同じ負荷を基板の以前のバージョンで計算	Los mismos consumos en una versión anterior de la placa
+gpui.mgmt.power.compare.none	git has no earlier version of this board.	この基板の以前のバージョンはgitにありません。	git no tiene ninguna versión anterior de esta placa.
+gpui.mgmt.power.compare.with	Against “{label}” ({day}), with the same loads	「{label}」（{day}）と同じ負荷で比較	Frente a «{label}» ({day}), con los mismos consumos
+gpui.mgmt.power.compare.tally	{worse} worse, {better} better	悪化{worse}、改善{better}	{worse, plural, one {# peor} other {# peores}}, {better, plural, one {# mejor} other {# mejores}}
+gpui.mgmt.power.compare.stop	Stop comparing	比較を終了	Dejar de comparar
+gpui.mgmt.power.compare.unread	The board could not be read in that version.	そのバージョンの基板を読み込めませんでした。	No se pudo leer la placa en esa versión.
+gpui.mgmt.power.compare.same	No change	変化なし	Sin cambio
+gpui.mgmt.power.compare.not	Not compared	比較なし	Sin comparar
+gpui.mgmt.power.compare.before	Before: {drop}, {loss}, load {load}	以前: {drop}、{loss}、負荷率{load}	Antes: {drop}, {loss}, carga {load}
+gpui.mgmt.power.compare.reason	In that version: {reason}	そのバージョン: {reason}	En esa versión: {reason}
 gpui.keys.mgmt.power	Power panel beside the design: open or close	設計横の電源パネル: 開くまたは閉じる	Panel de potencia junto al diseño: abrir o cerrar
+gpui.mgmt.models.tab	3D models	3Dモデル	Modelos 3D
+gpui.mgmt.models.reading	Looking at the parts' 3D models…	部品の3Dモデルを確認中…	Revisando los modelos 3D de las piezas…
+gpui.mgmt.models.poor	{n, plural, one {# part to improve} other {# parts to improve}}	{n, plural, other {改善できる部品: #個}}	{n, plural, one {# pieza por mejorar} other {# piezas por mejorar}}
+gpui.mgmt.models.good	Every part has a 3D model	すべての部品に3Dモデルがあります	Todas las piezas tienen modelo 3D
+gpui.mgmt.models.fill	Use KiCad's on {n}	{n}個にKiCadのモデルを使用	Usar los de KiCad en {n}
+gpui.mgmt.models.busy	KiCad is changing the board…	KiCadが基板を変更中…	KiCad está cambiando la placa…
+gpui.mgmt.models.done	{n, plural, one {# part changed, board saved} other {# parts changed, board saved}}	{n, plural, other {#個の部品を変更し、基板を保存しました}}	{n, plural, one {# pieza cambiada, placa guardada} other {# piezas cambiadas, placa guardada}}
+gpui.mgmt.models.unsaved	Changed in KiCad, not saved yet: save the board there.	KiCadで変更しましたが、まだ保存されていません。KiCadで基板を保存してください。	Cambiado en KiCad, aún sin guardar: guarda la placa ahí.
+gpui.mgmt.models.sending	Sending {file}…	{file}を送信中…	Enviando {file}…
+gpui.mgmt.models.none	No 3D model	3Dモデルなし	Sin modelo 3D
+gpui.mgmt.models.missing	3D model not found: drawn as a box	3Dモデルが見つかりません: 箱として表示	No se encuentra su modelo: se dibuja una caja
+gpui.mgmt.models.simple	Too simple to look like the part	部品らしく見えない簡単すぎるモデル	Demasiado simple para parecerse a la pieza
+gpui.mgmt.models.generic	KiCad's model of the package	KiCadのパッケージ用モデル	Modelo de KiCad del encapsulado
+gpui.mgmt.models.own	A model of their own	部品専用のモデル	Con modelo propio
+gpui.mgmt.models.better	better one here	より良いモデルあり	hay uno mejor
+gpui.mgmt.models.more	{n, plural, one {# more kind of part} other {# more kinds of part}}	{n, plural, other {ほか#種類の部品}}	{n, plural, one {# tipo de pieza más} other {# tipos de pieza más}}
+gpui.mgmt.models.now	Now: {file}, {n, plural, one {# face} other {# faces}}	現在: {file}、{n, plural, other {#面}}	Ahora: {file}, {n, plural, one {# cara} other {# caras}}
+gpui.mgmt.models.now.file	Now: {file}	現在: {file}	Ahora: {file}
+gpui.mgmt.models.found.library	KiCad's library has {file}, {n, plural, one {# face} other {# faces}}	KiCadのライブラリに{file}があります、{n, plural, other {#面}}	La biblioteca de KiCad tiene {file}, {n, plural, one {# cara} other {# caras}}
+gpui.mgmt.models.found.project	In the project's folder: {file}, {n, plural, one {# face} other {# faces}}	プロジェクトのフォルダー内: {file}、{n, plural, other {#面}}	En la carpeta del proyecto: {file}, {n, plural, one {# cara} other {# caras}}
+gpui.mgmt.models.fits	The model is {w} × {l} × {h} mm and fits the footprint ({pw} × {pl} mm). Check that pin 1 is at the right end.	モデルは{w} × {l} × {h} mmで、フットプリント({pw} × {pl} mm)に合います。1番ピンの向きを確認してください。	El modelo mide {w} × {l} × {h} mm y encaja en la huella ({pw} × {pl} mm). Revisa que el pin 1 quede del lado correcto.
+gpui.mgmt.models.misfit	The model is {w} × {l} × {h} mm, the footprint {pw} × {pl} mm: it may be another package.	モデルは{w} × {l} × {h} mm、フットプリントは{pw} × {pl} mmです。別のパッケージかもしれません。	El modelo mide {w} × {l} × {h} mm y la huella {pw} × {pl} mm: puede ser otro encapsulado.
+gpui.mgmt.models.use.library	Use KiCad's	KiCadのモデルを使用	Usar el de KiCad
+gpui.mgmt.models.use.project	Use this file	このファイルを使用	Usar este archivo
+gpui.mgmt.models.choose	Choose a file…	ファイルを選択…	Elegir un archivo…
+gpui.mgmt.models.ask	Ask the agent for the maker's	メーカーのモデルをエージェントに依頼	Pedir al agente el del fabricante
+gpui.mgmt.models.search	Search the web	ウェブで検索	Buscar en la web
+gpui.mgmt.models.turn	Turn 90°	90°回転	Girar 90°
+gpui.mgmt.models.back	Put back	元に戻す	Volver al anterior
+gpui.mgmt.models.how	A STEP file named with {mpn} in {folder} is offered here by itself.	{folder}に名前へ{mpn}を含むSTEPファイルを置くと、ここに候補として表示されます。	Si pones en {folder} un archivo STEP con {mpn} en el nombre, aquí aparece solo.
+gpui.mgmt.models.nompn	No part number: with one in the BOM the maker's model can be looked for.	部品番号がありません。BOMに入力すると、メーカーのモデルを探せます。	Sin número de parte: si lo pones en la BOM se puede buscar el modelo del fabricante.
 gpui.streamer.account	account {n}	アカウント {n}	cuenta {n}
 gpui.streamer.project	Project {n}	プロジェクト {n}	Proyecto {n}
 gpui.streamer.group	Group {n}	グループ {n}	Grupo {n}
@@ -7015,6 +7156,24 @@ sexcrandr.parts	Exporting 3D components & procedural fallbacks...	3D 部品と�
 sexcrandr.maps	Synthesizing PBR soldermask, copper & silkscreen maps...	ソルダーレジスト、銅箔、シルクの PBR マップを生成しています…	Generando mapas PBR de máscara de soldadura, cobre y serigrafía…
 sexcrandr.solder	Generating reflowed solder fillets...	リフローはんだのフィレットを生成しています…	Generando filetes de soldadura por refusión…
 sexcrandr.standins	No 3D model, drawn as simple shapes ({n}): {parts}	3Dモデルがないため簡易形状で表示（{n}）: {parts}	Sin modelo 3D, dibujados como formas simples ({n}): {parts}
+sexcrandr.standins.library	KiCad's 3D model library was not found, drawn as simple shapes ({n}): {parts}	KiCadの3Dモデルライブラリが見つからないため簡易形状で表示（{n}）: {parts}	No se encontró la biblioteca de modelos 3D de KiCad, dibujados como formas simples ({n}): {parts}
+sexcrandr.making	Preparing the realistic view	リアルな表示を準備中	Preparando la vista realista
+sexcrandr.make.board	board	基板	placa
+sexcrandr.make.parts	parts	部品	piezas
+sexcrandr.make.surfaces	mask, copper and silkscreen	レジスト・銅・シルク	máscara, cobre y serigrafía
+sexcrandr.make.solder	solder	はんだ	soldaduras
+sexcrandr.make.light	materials and light	材質と光	materiales y luz
+sexcrandr.part.model	3D model	3Dモデル	Modelo 3D
+sexcrandr.part.simple	None, drawn from its footprint	なし（フットプリントから描画）	No tiene, dibujada a partir de su huella
+sexcrandr.part.footprint	Footprint	フットプリント	Huella
+sexcrandr.menu.board	Show {part} on the board	基板で {part} を表示	Ver {part} en la placa
+sexcrandr.menu.schematic	Show {part} in the schematic	回路図で {part} を表示	Ver {part} en el esquemático
+sexcrandr.menu.closer	Move closer to {part}	{part} に近づく	Acercar a {part}
+sexcrandr.menu.ask	Send {part} to chat…	{part} をチャットに送る…	Enviar {part} al chat…
+sexcrandr.menu.copy	Copy {part}'s data	{part} の情報をコピー	Copiar datos de {part}
+sexcrandr.menu.back.light	Light background	明るい背景	Fondo claro
+sexcrandr.menu.back.dark	Dark background	暗い背景	Fondo oscuro
+sexcrandr.menu.back.auto	Background like the app's theme	アプリのテーマに合わせた背景	Fondo como el tema de la app
 sexcrandr.launch	Launching SexyRendr studio window...	SexyRendr のスタジオウィンドウを開いています…	Abriendo la ventana del estudio de SexyRendr…
 sexcrandr.opened	Opened in SexyRendr	SexyRendr で開きました	Se abrió en SexyRendr
 sexcrandr.phone.title	SexyRendr	SexyRendr	SexyRendr
@@ -7256,6 +7415,29 @@ export10.why.report	KiCad did not write a valid compatibility report.	KiCadが�
 export10.why.timeout	KiCad export timed out after ten minutes. Its export folder stays locked until the command exits.	KiCadのエクスポートが10分でタイムアウトしました。コマンドが終わるまで、エクスポート用フォルダーはロックされたままです。	La exportación de KiCad superó los diez minutos. Su carpeta queda bloqueada hasta que termine el comando.
 export10.why.nowhere	The export did not say where it wrote the copy.	エクスポートがコピーの保存先を返しませんでした。	La exportación no indicó dónde escribió la copia.
 export10.why.runtime	KiCad 10 export needs a healthy Backplane KiCad runtime with export-v10 capability.	KiCad 10へのエクスポートには、export-v10に対応した正常なBackplane用KiCadが必要です。	La exportación para KiCad 10 necesita un KiCad de Backplane en buen estado y compatible con export-v10.
+viewer.rays	Ray traced	レイトレーシング	Trazado de rayos
+viewer.rays.tip	When the view is left still, follow its light ray by ray	表示を止めると、光を一本ずつ追って描画します	Al dejar la vista quieta, seguir su luz rayo por rayo
+kicad.said.track	track [{net}] on {layer} from ({x}, {y}) to ({u}, {v})	{layer} の配線 [{net}] ({x}, {y}) から ({u}, {v})	pista [{net}] en {layer} de ({x}, {y}) a ({u}, {v})
+kicad.said.via	via [{net}] at ({x}, {y})	ビア [{net}] ({x}, {y})	vía [{net}] en ({x}, {y})
+kicad.said.fill	zone fill [{net}] on {layer}	{layer} のゾーン塗りつぶし [{net}]	relleno de zona [{net}] en {layer}
+kicad.said.unjoined	{a} and {b} are not joined by copper on {net}	{net} で {a} と {b} は銅箔でつながっていません	{a} y {b} no están unidos por cobre en {net}
+kicad.said.unjoined.unfilled	{a} and {b} are not joined by copper on {net} (the net has a zone with no fill: fill zones and save)	{net} で {a} と {b} は銅箔でつながっていません (塗りつぶされていないゾーンがあります。ゾーンを塗りつぶして保存してください)	{a} y {b} no están unidos por cobre en {net} (la red tiene una zona sin rellenar: rellena las zonas y guarda)
+kicad.said.nonet	no net {net} on the board	基板にネット {net} がありません	la placa no tiene la red {net}
+kicad.said.nopart	no part {ref} on the board	基板に部品 {ref} がありません	la placa no tiene la pieza {ref}
+kicad.said.both	{pad} is both the source and a load	{pad} が電源と負荷の両方になっています	{pad} es a la vez la fuente y un consumo
+kicad.said.graphic	{net} has copper drawn as a graphic shape ({kind}), which is not modelled	{net} に図形として描かれた銅箔 ({kind}) があり、計算できません	{net} tiene cobre dibujado como gráfico ({kind}), que no se puede calcular
+kicad.said.fine	the plane does not reach {pad} in the mesh: its joint is too fine to model	メッシュ上でプレーンが {pad} に届きません。接続部が細かすぎて計算できません	el plano no llega a {pad} en la malla: su unión es demasiado fina para calcularla
+kicad.said.detailed	the planes are too detailed to mesh as finely as the answer needs	プレーンが細かすぎて、必要な精度で計算できません	los planos tienen demasiado detalle para calcularlos con la precisión necesaria
+kicad.said.detailed.count	the planes are too detailed to mesh ({n} triangles)	プレーンが細かすぎて計算できません (三角形 {n} 個)	los planos tienen demasiado detalle para calcularlos ({n} triángulos)
+kicad.said.thickness	The board gives no copper thickness for {layers}: 35 um (1 oz) is assumed	基板に {layers} の銅箔厚がありません。35 µm (1 oz) と仮定します	La placa no indica el grosor del cobre de {layers}: se suponen 35 µm (1 oz)
+kicad.said.inner	{layer} is taken as {um} um: etched inner copper of {foil} um may be as thin as {least} um (IPC-A-600 class 2), and its share of the drop up to {more} % more	{layer} は {um} µm として計算しています。{foil} µm の内層銅箔はエッチング後 {least} µm まで薄くなることがあり (IPC-A-600 クラス2)、その分の電圧降下は最大 {more} % 増えます	{layer} se toma como {um} µm: el cobre interno de {foil} µm, una vez grabado, puede quedar en {least} µm (IPC-A-600 clase 2), y su parte de la caída subir hasta un {more} %
+kicad.said.custom	Pad {pad} has a custom shape: only its anchor is read	パッド {pad} はカスタム形状です。アンカーだけを読み取ります	El pad {pad} tiene una forma personalizada: solo se lee su ancla
+kicad.said.unfilled	A zone of {net} on {layer} has no fill in the file: fill zones and save, or it is left out	{layer} の {net} のゾーンはファイル内で塗りつぶされていません。塗りつぶして保存しないと計算に入りません	Una zona de {net} en {layer} no está rellena en el archivo: rellena las zonas y guarda, o no se cuenta
+kicad.said.rough	The hottest point moves {n} % when the cells are halved: its temperature is rough	セルを半分にすると最高温点が {n} % 変わります。この温度はおおよその値です	El punto más caliente cambia un {n} % con una malla el doble de fina: su temperatura es aproximada
+kicad.said.nowatts	None of the parts with watts has a pad on the board	電力のある部品のうち、基板にパッドを持つものがありません	Ninguna de las piezas con potencia tiene un pad en la placa
+kicad.said.noedge	the board has no edge	基板に外形線がありません	la placa no tiene contorno
+kicad.said.big	The board is too big to work out its temperature	基板が大きすぎて温度を計算できません	La placa es demasiado grande para calcular su temperatura
+kicad.said.unread	the board could not be read	基板を読み取れませんでした	no se pudo leer la placa
 """#
 
     /// thread.count = {n, plural, one {# thread} other {# threads}}
@@ -8127,6 +8309,15 @@ export10.why.runtime	KiCad 10 export needs a healthy Backplane KiCad runtime wit
 
     /// gpui.keys.used = {key} is already used by {what}.
     static func gpui_keys_used(key: String, what: String) -> String { f("gpui.keys.used", ["key": key, "what": what]) }
+
+    /// gpui.gpuuse.studio = SexyRendr is using: {card}
+    static func gpui_gpuuse_studio(card: String) -> String { f("gpui.gpuuse.studio", ["card": card]) }
+
+    /// gpui.gpuuse.page = The light viewer is using: {card}
+    static func gpui_gpuuse_page(card: String) -> String { f("gpui.gpuuse.page", ["card": card]) }
+
+    /// gpui.gpuuse.found = Cards found: {cards}
+    static func gpui_gpuuse_found(cards: String) -> String { f("gpui.gpuuse.found", ["cards": cards]) }
 
     /// gpui.sidebar.archived.count = Archived ({n})
     static func gpui_sidebar_archived_count(n: String) -> String { f("gpui.sidebar.archived.count", ["n": n]) }
@@ -10756,6 +10947,27 @@ export10.why.runtime	KiCad 10 export needs a healthy Backplane KiCad runtime wit
     /// gpui.mgmt.fab.stackup = stackup {id}, 50 Ω outer line {w} mm
     static func gpui_mgmt_fab_stackup(id: String, w: String) -> String { f("gpui.mgmt.fab.stackup", ["id": id, "w": w]) }
 
+    /// gpui.mgmt.fab.conflict = Your rule "{rule}" allows {have} for {what}. The fab's limit is {need}.
+    static func gpui_mgmt_fab_conflict(rule: String, have: String, what: String, need: String) -> String { f("gpui.mgmt.fab.conflict", ["rule": rule, "have": have, "what": what, "need": need]) }
+
+    /// gpui.mgmt.fab.conflict.how = Raise it to {need} or more in the project's DRC rules.
+    static func gpui_mgmt_fab_conflict_how(need: String) -> String { f("gpui.mgmt.fab.conflict.how", ["need": need]) }
+
+    /// gpui.mgmt.fab.suggest = The board setup allows {project} mm for {what}. The fab's limit is {fab} mm.
+    static func gpui_mgmt_fab_suggest(project: String, what: String, fab: String) -> String { f("gpui.mgmt.fab.suggest", ["project": project, "what": what, "fab": fab]) }
+
+    /// gpui.mgmt.fab.raise = Raise to {fab} mm
+    static func gpui_mgmt_fab_raise(fab: String) -> String { f("gpui.mgmt.fab.raise", ["fab": fab]) }
+
+    /// gpui.mgmt.fab.readon = limits read {day}
+    static func gpui_mgmt_fab_readon(day: String) -> String { f("gpui.mgmt.fab.readon", ["day": day]) }
+
+    /// gpui.mgmt.fab.board = {kind} · {layers} layers · {oz} oz · {mm} mm · {finish}
+    static func gpui_mgmt_fab_board(kind: String, layers: String, oz: String, mm: String, finish: String) -> String { f("gpui.mgmt.fab.board", ["kind": kind, "layers": layers, "oz": oz, "mm": mm, "finish": finish]) }
+
+    /// gpui.mgmt.fab.showlimits = See the fab's {n} limits
+    static func gpui_mgmt_fab_showlimits(n: String) -> String { f("gpui.mgmt.fab.showlimits", ["n": n]) }
+
     /// gpui.mgmt.checks.behind = after {what}
     static func gpui_mgmt_checks_behind(what: String) -> String { f("gpui.mgmt.checks.behind", ["what": what]) }
 
@@ -10837,6 +11049,9 @@ export10.why.runtime	KiCad 10 export needs a healthy Backplane KiCad runtime wit
     /// gpui.mgmt.power.assumed = Assumes copper at {c} °C and {um} µm on via walls. One way only: the return is a net of its own.
     static func gpui_mgmt_power_assumed(c: String, um: String) -> String { f("gpui.mgmt.power.assumed", ["c": c, "um": um]) }
 
+    /// gpui.mgmt.power.hot = With the copper at {c} °C: {drop}, {loss}
+    static func gpui_mgmt_power_hot(c: String, drop: String, loss: String) -> String { f("gpui.mgmt.power.hot", ["c": c, "drop": drop, "loss": loss]) }
+
     /// gpui.mgmt.heat.parts = Estimated temperature: {n, plural, one {# part} other {# parts}}
     static func gpui_mgmt_heat_parts(n: Int) -> String { f("gpui.mgmt.heat.parts", ["n": String(n)]) }
 
@@ -10846,6 +11061,9 @@ export10.why.runtime	KiCad 10 export needs a healthy Backplane KiCad runtime wit
     /// gpui.mgmt.heat.range = Between {lo} and {hi} °C, for {rlo} to {rhi} K/W
     static func gpui_mgmt_heat_range(lo: String, hi: String, rlo: String, rhi: String) -> String { f("gpui.mgmt.heat.range", ["lo": lo, "hi": hi, "rlo": rlo, "rhi": rhi]) }
 
+    /// gpui.mgmt.heat.norange = No range given: with {rth} K/W, 50 % more, it would be {c} °C
+    static func gpui_mgmt_heat_norange(rth: String, c: String) -> String { f("gpui.mgmt.heat.norange", ["rth": rth, "c": c]) }
+
     /// gpui.mgmt.heat.limit.no = {margin} °C under its limit of {limit} °C
     static func gpui_mgmt_heat_limit_no(margin: String, limit: String) -> String { f("gpui.mgmt.heat.limit.no", ["margin": margin, "limit": limit]) }
 
@@ -10854,6 +11072,21 @@ export10.why.runtime	KiCad 10 export needs a healthy Backplane KiCad runtime wit
 
     /// gpui.mgmt.heat.limit.yes = Over its limit of {limit} °C
     static func gpui_mgmt_heat_limit_yes(limit: String) -> String { f("gpui.mgmt.heat.limit.yes", ["limit": limit]) }
+
+    /// gpui.mgmt.cases.past = {n, plural, one {# past its limit} other {# past their limits}}
+    static func gpui_mgmt_cases_past(n: Int) -> String { f("gpui.mgmt.cases.past", ["n": String(n)]) }
+
+    /// gpui.mgmt.cases.limit.most = {what}: {value}, at most {limit}
+    static func gpui_mgmt_cases_limit_most(what: String, value: String, limit: String) -> String { f("gpui.mgmt.cases.limit.most", ["what": what, "value": value, "limit": limit]) }
+
+    /// gpui.mgmt.cases.limit.least = {what}: {value}, at least {limit}
+    static func gpui_mgmt_cases_limit_least(what: String, value: String, limit: String) -> String { f("gpui.mgmt.cases.limit.least", ["what": what, "value": value, "limit": limit]) }
+
+    /// gpui.mgmt.cases.left = {net} is not drawn: {why}
+    static func gpui_mgmt_cases_left(net: String, why: String) -> String { f("gpui.mgmt.cases.left", ["net": net, "why": why]) }
+
+    /// gpui.mgmt.cases.fault = Fault: {what}
+    static func gpui_mgmt_cases_fault(what: String) -> String { f("gpui.mgmt.cases.fault", ["what": what]) }
 
     /// gpui.mgmt.thermal.range = Between {lo} and {hi} °C, by how well still air cools it
     static func gpui_mgmt_thermal_range(lo: String, hi: String) -> String { f("gpui.mgmt.thermal.range", ["lo": lo, "hi": hi]) }
@@ -10890,6 +11123,54 @@ export10.why.runtime	KiCad 10 export needs a healthy Backplane KiCad runtime wit
 
     /// gpui.mgmt.thermal.over.typical = {ref} ≈ {t} °C: over the {c} °C its kind usually stands.
     static func gpui_mgmt_thermal_over_typical(ref: String, t: String, c: String) -> String { f("gpui.mgmt.thermal.over.typical", ["ref": ref, "t": t, "c": c]) }
+
+    /// gpui.mgmt.power.compare.with = Against “{label}” ({day}), with the same loads
+    static func gpui_mgmt_power_compare_with(label: String, day: String) -> String { f("gpui.mgmt.power.compare.with", ["label": label, "day": day]) }
+
+    /// gpui.mgmt.power.compare.tally = {worse} worse, {better} better
+    static func gpui_mgmt_power_compare_tally(worse: Int, better: Int) -> String { f("gpui.mgmt.power.compare.tally", ["worse": String(worse), "better": String(better)]) }
+
+    /// gpui.mgmt.power.compare.before = Before: {drop}, {loss}, load {load}
+    static func gpui_mgmt_power_compare_before(drop: String, loss: String, load: String) -> String { f("gpui.mgmt.power.compare.before", ["drop": drop, "loss": loss, "load": load]) }
+
+    /// gpui.mgmt.power.compare.reason = In that version: {reason}
+    static func gpui_mgmt_power_compare_reason(reason: String) -> String { f("gpui.mgmt.power.compare.reason", ["reason": reason]) }
+
+    /// gpui.mgmt.models.poor = {n, plural, one {# part to improve} other {# parts to improve}}
+    static func gpui_mgmt_models_poor(n: Int) -> String { f("gpui.mgmt.models.poor", ["n": String(n)]) }
+
+    /// gpui.mgmt.models.fill = Use KiCad's on {n}
+    static func gpui_mgmt_models_fill(n: String) -> String { f("gpui.mgmt.models.fill", ["n": n]) }
+
+    /// gpui.mgmt.models.done = {n, plural, one {# part changed, board saved} other {# parts changed, board saved}}
+    static func gpui_mgmt_models_done(n: Int) -> String { f("gpui.mgmt.models.done", ["n": String(n)]) }
+
+    /// gpui.mgmt.models.sending = Sending {file}…
+    static func gpui_mgmt_models_sending(file: String) -> String { f("gpui.mgmt.models.sending", ["file": file]) }
+
+    /// gpui.mgmt.models.more = {n, plural, one {# more kind of part} other {# more kinds of part}}
+    static func gpui_mgmt_models_more(n: Int) -> String { f("gpui.mgmt.models.more", ["n": String(n)]) }
+
+    /// gpui.mgmt.models.now = Now: {file}, {n, plural, one {# face} other {# faces}}
+    static func gpui_mgmt_models_now(file: String, n: Int) -> String { f("gpui.mgmt.models.now", ["file": file, "n": String(n)]) }
+
+    /// gpui.mgmt.models.now.file = Now: {file}
+    static func gpui_mgmt_models_now_file(file: String) -> String { f("gpui.mgmt.models.now.file", ["file": file]) }
+
+    /// gpui.mgmt.models.found.library = KiCad's library has {file}, {n, plural, one {# face} other {# faces}}
+    static func gpui_mgmt_models_found_library(file: String, n: Int) -> String { f("gpui.mgmt.models.found.library", ["file": file, "n": String(n)]) }
+
+    /// gpui.mgmt.models.found.project = In the project's folder: {file}, {n, plural, one {# face} other {# faces}}
+    static func gpui_mgmt_models_found_project(file: String, n: Int) -> String { f("gpui.mgmt.models.found.project", ["file": file, "n": String(n)]) }
+
+    /// gpui.mgmt.models.fits = The model is {w} × {l} × {h} mm and fits the footprint ({pw} × {pl} mm). Check that pin 1 is at the right end.
+    static func gpui_mgmt_models_fits(w: String, l: String, h: String, pw: String, pl: String) -> String { f("gpui.mgmt.models.fits", ["w": w, "l": l, "h": h, "pw": pw, "pl": pl]) }
+
+    /// gpui.mgmt.models.misfit = The model is {w} × {l} × {h} mm, the footprint {pw} × {pl} mm: it may be another package.
+    static func gpui_mgmt_models_misfit(w: String, l: String, h: String, pw: String, pl: String) -> String { f("gpui.mgmt.models.misfit", ["w": w, "l": l, "h": h, "pw": pw, "pl": pl]) }
+
+    /// gpui.mgmt.models.how = A STEP file named with {mpn} in {folder} is offered here by itself.
+    static func gpui_mgmt_models_how(mpn: String, folder: String) -> String { f("gpui.mgmt.models.how", ["mpn": mpn, "folder": folder]) }
 
     /// gpui.streamer.account = account {n}
     static func gpui_streamer_account(n: String) -> String { f("gpui.streamer.account", ["n": n]) }
@@ -11377,6 +11658,24 @@ export10.why.runtime	KiCad 10 export needs a healthy Backplane KiCad runtime wit
     /// sexcrandr.standins = No 3D model, drawn as simple shapes ({n}): {parts}
     static func sexcrandr_standins(n: String, parts: String) -> String { f("sexcrandr.standins", ["n": n, "parts": parts]) }
 
+    /// sexcrandr.standins.library = KiCad's 3D model library was not found, drawn as simple shapes ({n}): {parts}
+    static func sexcrandr_standins_library(n: String, parts: String) -> String { f("sexcrandr.standins.library", ["n": n, "parts": parts]) }
+
+    /// sexcrandr.menu.board = Show {part} on the board
+    static func sexcrandr_menu_board(part: String) -> String { f("sexcrandr.menu.board", ["part": part]) }
+
+    /// sexcrandr.menu.schematic = Show {part} in the schematic
+    static func sexcrandr_menu_schematic(part: String) -> String { f("sexcrandr.menu.schematic", ["part": part]) }
+
+    /// sexcrandr.menu.closer = Move closer to {part}
+    static func sexcrandr_menu_closer(part: String) -> String { f("sexcrandr.menu.closer", ["part": part]) }
+
+    /// sexcrandr.menu.ask = Send {part} to chat…
+    static func sexcrandr_menu_ask(part: String) -> String { f("sexcrandr.menu.ask", ["part": part]) }
+
+    /// sexcrandr.menu.copy = Copy {part}'s data
+    static func sexcrandr_menu_copy(part: String) -> String { f("sexcrandr.menu.copy", ["part": part]) }
+
     /// settings.row.every.agent.gets.these.from.its2 = {what}. Every agent gets these from its next turn.
     static func settings_row_every_agent_gets_these_from_its2(what: String) -> String { f("settings.row.every.agent.gets.these.from.its2", ["what": what]) }
 
@@ -11499,4 +11798,52 @@ export10.why.runtime	KiCad 10 export needs a healthy Backplane KiCad runtime wit
 
     /// export10.hatched.sheet = Hatched polygons and ellipses on the sheet: The fill stays in the copy, but KiCad 10 doesn't draw the hatching. ({n})
     static func export10_hatched_sheet(n: String) -> String { f("export10.hatched.sheet", ["n": n]) }
+
+    /// kicad.said.track = track [{net}] on {layer} from ({x}, {y}) to ({u}, {v})
+    static func kicad_said_track(net: String, layer: String, x: String, y: String, u: String, v: String) -> String { f("kicad.said.track", ["net": net, "layer": layer, "x": x, "y": y, "u": u, "v": v]) }
+
+    /// kicad.said.via = via [{net}] at ({x}, {y})
+    static func kicad_said_via(net: String, x: String, y: String) -> String { f("kicad.said.via", ["net": net, "x": x, "y": y]) }
+
+    /// kicad.said.fill = zone fill [{net}] on {layer}
+    static func kicad_said_fill(net: String, layer: String) -> String { f("kicad.said.fill", ["net": net, "layer": layer]) }
+
+    /// kicad.said.unjoined = {a} and {b} are not joined by copper on {net}
+    static func kicad_said_unjoined(a: String, b: String, net: String) -> String { f("kicad.said.unjoined", ["a": a, "b": b, "net": net]) }
+
+    /// kicad.said.unjoined.unfilled = {a} and {b} are not joined by copper on {net} (the net has a zone with no fill: fill zones and save)
+    static func kicad_said_unjoined_unfilled(a: String, b: String, net: String) -> String { f("kicad.said.unjoined.unfilled", ["a": a, "b": b, "net": net]) }
+
+    /// kicad.said.nonet = no net {net} on the board
+    static func kicad_said_nonet(net: String) -> String { f("kicad.said.nonet", ["net": net]) }
+
+    /// kicad.said.nopart = no part {ref} on the board
+    static func kicad_said_nopart(ref: String) -> String { f("kicad.said.nopart", ["ref": ref]) }
+
+    /// kicad.said.both = {pad} is both the source and a load
+    static func kicad_said_both(pad: String) -> String { f("kicad.said.both", ["pad": pad]) }
+
+    /// kicad.said.graphic = {net} has copper drawn as a graphic shape ({kind}), which is not modelled
+    static func kicad_said_graphic(net: String, kind: String) -> String { f("kicad.said.graphic", ["net": net, "kind": kind]) }
+
+    /// kicad.said.fine = the plane does not reach {pad} in the mesh: its joint is too fine to model
+    static func kicad_said_fine(pad: String) -> String { f("kicad.said.fine", ["pad": pad]) }
+
+    /// kicad.said.detailed.count = the planes are too detailed to mesh ({n} triangles)
+    static func kicad_said_detailed_count(n: String) -> String { f("kicad.said.detailed.count", ["n": n]) }
+
+    /// kicad.said.thickness = The board gives no copper thickness for {layers}: 35 um (1 oz) is assumed
+    static func kicad_said_thickness(layers: String) -> String { f("kicad.said.thickness", ["layers": layers]) }
+
+    /// kicad.said.inner = {layer} is taken as {um} um: etched inner copper of {foil} um may be as thin as {least} um (IPC-A-600 class 2), and its share of the drop up to {more} % more
+    static func kicad_said_inner(layer: String, um: String, foil: String, least: String, more: String) -> String { f("kicad.said.inner", ["layer": layer, "um": um, "foil": foil, "least": least, "more": more]) }
+
+    /// kicad.said.custom = Pad {pad} has a custom shape: only its anchor is read
+    static func kicad_said_custom(pad: String) -> String { f("kicad.said.custom", ["pad": pad]) }
+
+    /// kicad.said.unfilled = A zone of {net} on {layer} has no fill in the file: fill zones and save, or it is left out
+    static func kicad_said_unfilled(net: String, layer: String) -> String { f("kicad.said.unfilled", ["net": net, "layer": layer]) }
+
+    /// kicad.said.rough = The hottest point moves {n} % when the cells are halved: its temperature is rough
+    static func kicad_said_rough(n: String) -> String { f("kicad.said.rough", ["n": n]) }
 }

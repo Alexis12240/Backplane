@@ -4,7 +4,7 @@ import {Redline, type PostMarkup} from "./redline";
 // this renderer is a pure camera + hit-tester with zero idle repaint loops.
 
 import type { Plot2DFrame, PlotChunk } from "./cbor";
-import { mapFits, mapLayers, paintNetMap, type NetMap } from "./net-map";
+import { mapOn, mapLayers, paintNetMap, type NetMap } from "./net-map";
 import { aeCanvasBgCss, aeChunkColor, aeProbeDimCss } from "./ae-theme";
 
 export interface LayerMasks {
@@ -494,6 +494,11 @@ export class Plot2DViewer {
     this.scheduleDraw();
   }
 
+  /** What of the map the plot on show has. */
+  netMapShown(): NetMap | null {
+    return this.frame ? mapOn(this.netMap, this.frame.key) : null;
+  }
+
   setToolMode(mode: PlotToolMode): void {
     if (this.toolMode !== mode) {
       this.toolMode = mode;
@@ -852,10 +857,12 @@ export class Plot2DViewer {
 
     // Cross-probe highlight pass (matches GPUI plotview.rs PROBE_DIM + lit_paths):
     // dim the rest of the plot towards the canvas ground, then redraw lit pieces at full strength + edge outline.
-    const netMap = this.netMap && mapFits(frame.key) ? this.netMap : null;
+    const netMap = mapOn(this.netMap, frame.key);
     if (netMap) {
       ctx.fillStyle = aeProbeDimCss(this.lightTheme, frame.key);
+      ctx.globalAlpha = netMap.sheet ? 0.6 : 1; // (a schematic is there to be read under its numbers)
       ctx.fillRect(0, 0, w, h);
+      ctx.globalAlpha = 1;
       const layers = mapLayers(netMap, (l) => layerHidden(this.masks, l), lift);
       const alpha = (l: number): number => (opacities && l in opacities ? Math.max(0, Math.min(1, opacities[l])) : 1) * (l < 32 && ((dim >>> l) & 1) === 1 ? LAYER_DIM : 1);
       paintNetMap(ctx, netMap, layers, alpha, { cx, cy, scale, halfW, halfH, dpr }, this.lightTheme);

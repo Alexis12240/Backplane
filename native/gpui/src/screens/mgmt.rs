@@ -11,7 +11,7 @@ use std::{collections::HashMap, time::{Duration, Instant}};
 
 /// A panel's client side: drawn from the hub's `mgmt.<id>.<digest>` value (`data`; Null until it arrives).
 pub struct View { pub id: &'static str, pub body: fn(&mut Backplane, &Value, bool, &mut Context<Backplane>) -> AnyElement }
-pub const VIEWS: &[View] = &[View { id: "bom", body: super::mgmt_bom::body }, View { id: "fab", body: super::mgmt_fab::body }, View { id: "checks", body: super::mgmt_checks::body }, View { id: "power", body: super::mgmt_power::body }, View { id: "life", body: super::mgmt_life::body }, View { id: "plan", body: super::mgmt_plan::body }];
+pub const VIEWS: &[View] = &[View { id: "bom", body: super::mgmt_bom::body }, View { id: "fab", body: super::mgmt_fab::body }, View { id: "checks", body: super::mgmt_checks::body }, View { id: "power", body: super::mgmt_power::body }, View { id: "models", body: super::mgmt_models::body }, View { id: "life", body: super::mgmt_life::body }, View { id: "plan", body: super::mgmt_plan::body }];
 
 /// The `mgmt.watch` answer's tag range (Command::Ask): a fresh tag per request rejects stale answers after rapid board switches.
 pub const WATCH_TAG_BASE: u64 = 0x6d67_0000;
@@ -29,6 +29,10 @@ pub const MIN: f32 = 160.0;
 
 #[derive(Default)]
 pub struct Mgmt {
+    /// Desktop disclosure for the full fab reference table, scoped to one project.
+    pub fab_limits_project: Option<String>,
+    /// the Fab panel's Copy: presses so far, and whether its button says Copied now
+    pub fab_copied: u64, pub fab_copied_shown: bool,
     // The screenshot driver reads the state of the panel Review actually rendered,
     // including filtered lists. A subsequent render of the dock has its own state.
     pub review_snapshot: Option<(&'static str, String)>,
@@ -50,14 +54,20 @@ pub struct Mgmt {
     pub life: super::mgmt_life::Ui,
     /// the row pressed in the Power panel: "net" or "ref", and its name
     pub power_sel: Option<(&'static str, String)>,
+    /// it lists the versions to compare with
+    pub power_pick: bool,
     /// its map over the board (screens/netmap.rs)
     pub power_map: super::netmap::State,
+    /// The 3D models panel: the open row, and what its last change came to.
+    pub models: super::mgmt_models::Ui,
     /// the film of how its board warms (viewers/heatfilm.rs): the `id`s of the board's temperatures it fits, the project,
     /// and the film once it is here
     pub power_film: Option<(Vec<Value>, String, Option<std::sync::Arc<crate::viewers::heatfilm::Film>>)>,
     /// a plan review link pressed (screens/linkroute.rs `Route::Plan`): its board (from the project folder), when, and whether that board was picked
     pub plan_next: Option<(String, Instant, bool)>,
     pub plan_sel: Option<String>,
+    /// Simulate pressed where no design was on show: when, until the board's panels are here and Power opens
+    sim_next: Option<Instant>,
     pub plan_stackup_open: bool,
     pub plan_ui: super::mgmt_plan_canvas::State,
 }
@@ -148,7 +158,7 @@ fn want(app: &mut Backplane, project: &str) {
     let tag = next_watch_tag();
     app.screens.mgmt.asked = project.to_string();
     app.screens.mgmt.watch_tag = tag;
-    if app.screens.mgmt.project != project { app.screens.mgmt.digest.clear(); app.screens.mgmt.bom = Default::default(); app.screens.mgmt.checks.reset(); app.screens.mgmt.error.clear(); app.screens.mgmt.power_sel = None; app.screens.mgmt.power_map = Default::default(); app.screens.mgmt.plan_sel = None; app.screens.mgmt.plan_stackup_open = false; app.screens.mgmt.plan_ui.reset(); }
+    if app.screens.mgmt.project != project { app.screens.mgmt.digest.clear(); app.screens.mgmt.bom = Default::default(); app.screens.mgmt.checks.reset(); app.screens.mgmt.error.clear(); app.screens.mgmt.power_sel = None; app.screens.mgmt.power_pick = false; app.screens.mgmt.models = Default::default(); app.screens.mgmt.power_map = Default::default(); app.screens.mgmt.plan_sel = None; app.screens.mgmt.plan_stackup_open = false; app.screens.mgmt.plan_ui.reset(); }
     let _ = app.tx.try_send(Command::Ask("mgmt.watch".into(), json!({"project": project}), tag));
 }
 /// `mgmt.watch`'s answer: the project's digest (what its info keys end in).
@@ -189,6 +199,18 @@ pub fn toggle(app: &mut Backplane, id: &str, cx: &mut Context<Backplane>) {
     if !known { return }
     set(app, toggled(&st, id), json!({"toggle": id}), cx);
 }
+/// Whether the rail's Simulate is lit: the Power panel is open beside a design view.
+pub fn simulating(thread: &Value, m: &Mgmt) -> bool { project_for(thread).is_some() && m.peek()["open"] == "power" }
+/// The rail's Simulate pressed: the Power panel beside the design on show, the board first when none is; pressed again, the panel shuts.
+pub fn simulate(app: &mut Backplane, cx: &mut Context<Backplane>) {
+    let away = super::projects::page_foreign(&app.data, app.project_page.as_deref(), &app.selected);
+    let here = !away && project_for(&app.data["thread"]).is_some();
+    let known = app.screens.mgmt.state()["panels"].as_array().is_some_and(|p| p.iter().any(|x| x["id"] == "power"));
+    if here && known { return toggle(app, "power", cx) }
+    app.screens.mgmt.sim_next = Some(Instant::now());
+    if !here { app.rail_press("view-kind", "board", cx) }
+    app.ui_epoch += 1; cx.notify();
+}
 /// Open the BOM panel filtered to stock / part-number issues (used by the Order card's Review BOM button).
 pub fn open_bom_issues(app: &mut Backplane, cx: &mut Context<Backplane>) {
     app.screens.mgmt.bom.stock_filter = super::mgmt_bom::StockFilter::Issues;
@@ -210,17 +232,20 @@ pub fn controls(thread: &Value, m: &Mgmt) -> Vec<(String, String, String)> {
     v.extend(super::mgmt_life::controls(m));
     v.extend(super::mgmt_fab::controls(m));
     v.extend(super::mgmt_power::controls(m));
+    v.extend(super::mgmt_models::controls(m));
     v.extend(super::mgmt_plan::controls(m));
     v.extend(super::mgmt_checks::controls(m));
     v
 }
 /// A press of one of `controls` (or a key): `toggle:<id>`, `dock:<side>`, or a panel's own (`bom:...`).
 pub fn act(app: &mut Backplane, a: &str, cx: &mut Context<Backplane>) {
-    if let Some(id) = a.strip_prefix("toggle:") { toggle(app, id, cx) }
+    if a == "simulate" { simulate(app, cx) }
+    else if let Some(id) = a.strip_prefix("toggle:") { toggle(app, id, cx) }
     else if let Some(s) = a.strip_prefix("dock:") { dock(app, s, cx) }
     else if let Some(b) = a.strip_prefix("bom:") { super::mgmt_bom::act(app, b, cx) }
     else if let Some(b) = a.strip_prefix("fab:") { super::mgmt_fab::act(app, b, cx) }
     else if let Some(b) = a.strip_prefix("power:") { super::mgmt_power::act(app, b, cx) }
+    else if let Some(b) = a.strip_prefix("models:") { super::mgmt_models::act(app, b, cx) }
     else if let Some(b) = a.strip_prefix("plan:") { super::mgmt_plan::act(app, b, cx) }
     else if let Some(b) = a.strip_prefix("checks:") { super::mgmt_checks::act(app, b, cx) }
     else if let Some(b) = a.strip_prefix("life:") { super::mgmt_life::act(app, b, cx) }
@@ -325,6 +350,14 @@ pub fn host(app: &mut Backplane, page: AnyElement, window: &mut Window, cx: &mut
             PlanStep::Wait => { cx.spawn(async move |this, cx| { cx.background_executor().timer(Duration::from_secs(1)).await; prof_cause!("mgmt.plan_wait"); let _ = this.update(cx, |_, cx| cx.notify()); }).detach(); }
         }
     }
+    if let Some(at) = app.screens.mgmt.sim_next {
+        let st = app.screens.mgmt.state();
+        if st["panels"].as_array().is_some_and(|p| p.iter().any(|x| x["id"] == "power")) {
+            app.screens.mgmt.sim_next = None;
+            if st["open"] != "power" { set(app, toggled(&st, "power"), json!({"open": "power"}), cx) }
+        } else if at.elapsed() > Duration::from_secs(20) { app.screens.mgmt.sim_next = None }
+    }
+    super::mgmt_power::start_next(app, cx);
     let st = app.screens.mgmt.state();
     let panels: Vec<(String, String)> = st["panels"].as_array().into_iter().flatten().map(|p| (p["id"].as_str().unwrap_or("").to_string(), p["label"].as_str().unwrap_or("").to_string())).collect();
     if panels.is_empty() { return page }

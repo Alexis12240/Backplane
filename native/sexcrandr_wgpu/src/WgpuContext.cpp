@@ -20,7 +20,9 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -64,11 +66,16 @@ void onUncapturedError(WGPUDevice const*, WGPUErrorType type, WGPUStringView mes
               << std::string_view(message.data ? message.data : "", message.length) << "\n";
 }
 
+bool gClosing = false; // the device is being given back by this program itself
+
 void onDeviceLost(WGPUDevice const*, WGPUDeviceLostReason reason, WGPUStringView message, void*, void*) {
     if (reason != WGPUDeviceLostReason_Destroyed) {
         std::cerr << "[wgpu DEVICE LOST reason=" << static_cast<int>(reason) << "] "
-                  << std::string_view(message.data ? message.data : "", message.length) << "\n";
+                  << std::string_view(message.data ? message.data : "", message.length) << std::endl;
     }
+    // The card went away under us (its driver was updated or reset, or it was unplugged). Nothing is drawn again from here, and whoever started
+    // this program would go on showing the last picture: ending tells it, and it can start another on a card that works.
+    if (reason == WGPUDeviceLostReason_Unknown && !gClosing) std::_Exit(3);
 }
 
 WGPUSurface createSurfaceFromSDL(WGPUInstance instance, SDL_Window* window) {
@@ -116,10 +123,48 @@ WGPUSurface createSurfaceFromSDL(WGPUInstance instance, SDL_Window* window) {
 #endif
 }
 
+#ifdef _WIN32
+// The full path, in UTF-8, of a file in the program's own folder; empty when it is not there.
+std::string besideProgram(const wchar_t* name) {
+    std::wstring path(32768, L'\0');
+    const DWORD n = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    if (n == 0 || n >= path.size()) return {};
+    path.resize(path.find_last_of(L"\\/", n) + 1);
+    path += name;
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return {};
+    const int size = WideCharToMultiByte(CP_UTF8, 0, path.data(), static_cast<int>(path.size()), nullptr, 0, nullptr, nullptr);
+    std::string out(static_cast<size_t>(size), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, path.data(), static_cast<int>(path.size()), out.data(), size, nullptr, nullptr);
+    return out;
+}
+#endif
+
 } // namespace
+
+void sayStep(const char* what) {
+    static const bool said = std::getenv("BACKPLANE_STUDIO_TIMING") != nullptr;
+    if (!said) return;
+    using Clock = std::chrono::steady_clock;
+    static auto last = Clock::now();
+    const auto now = Clock::now();
+    std::cout << "step " << what << ' ' << std::chrono::duration<double>(now - last).count() << " s" << std::endl;
+    last = now;
+}
 
 bool WgpuContext::init(SDL_Window* window, int width, int height, bool headless) {
     WGPUInstanceDescriptor instDesc{};
+#ifdef _WIN32
+    // Direct3D 12's own shader compiler (FXC) takes many seconds over the path tracer. DXC is quick, and is used where its library is beside the program.
+    WGPUInstanceExtras extras{};
+    const std::string dxc = besideProgram(L"dxcompiler.dll");
+    if (!dxc.empty()) {
+        extras.chain.sType = static_cast<WGPUSType>(WGPUSType_InstanceExtras);
+        extras.dx12ShaderCompiler = WGPUDx12Compiler_Dxc;
+        extras.dxcPath = {dxc.data(), dxc.size()};
+        extras.dxcMaxShaderModel = WGPUDxcMaxShaderModel_V6_5;
+        instDesc.nextInChain = &extras.chain;
+    }
+#endif
     instance = wgpuCreateInstance(&instDesc);
     if (!instance) return false;
 
@@ -130,12 +175,12 @@ bool WgpuContext::init(SDL_Window* window, int width, int height, bool headless)
     struct AdapterWait {
         WGPUAdapter adapter = nullptr;
         bool done = false;
-    } aw;
+    };
 
-    auto requestAdapter = [&](bool forceFallback) -> WGPUAdapter {
+    auto requestAdapter = [&](WGPUPowerPreference power, bool forceFallback) -> WGPUAdapter {
         AdapterWait aw;
         WGPURequestAdapterOptions opts{};
-        opts.powerPreference = WGPUPowerPreference_HighPerformance;
+        opts.powerPreference = power;
         opts.compatibleSurface = surface;
         opts.forceFallbackAdapter = forceFallback;
 #ifdef __linux__
@@ -163,67 +208,90 @@ bool WgpuContext::init(SDL_Window* window, int width, int height, bool headless)
 
     const char* swEnv = std::getenv("SEXCRANDR_SOFTWARE");
     bool wantSoftware = swEnv && swEnv[0] != '\0' && std::string_view(swEnv) != "0";
-    adapter = requestAdapter(wantSoftware);
-    if (!adapter && !wantSoftware) {
-        adapter = requestAdapter(true);
+    auto requestDevice = [&](WGPUAdapter ad) -> WGPUDevice {
+        WGPULimits supportedLimits{};
+        wgpuAdapterGetLimits(ad, &supportedLimits);
+
+        WGPULimits reqLimits = supportedLimits;
+        // Request generous limits supported by this GPU (5+ MRT G-buffer, large BVH storage buffers)
+        reqLimits.maxColorAttachments = std::min<uint32_t>(supportedLimits.maxColorAttachments, 8);
+        reqLimits.maxStorageBuffersPerShaderStage = std::min<uint32_t>(supportedLimits.maxStorageBuffersPerShaderStage, 8);
+        reqLimits.maxSampledTexturesPerShaderStage = std::min<uint32_t>(supportedLimits.maxSampledTexturesPerShaderStage, 16);
+
+        // Optional native features (e.g., Float32Filterable if supported)
+        std::vector<WGPUFeatureName> features;
+        if (wgpuAdapterHasFeature(ad, WGPUFeatureName_Float32Filterable)) {
+            features.push_back(WGPUFeatureName_Float32Filterable);
+        }
+
+        struct DeviceWait {
+            WGPUDevice device = nullptr;
+            bool done = false;
+        } dw;
+
+        WGPUDeviceDescriptor devDesc{};
+        devDesc.label = wgpuStr("sexcrandr_wgpu_device");
+        devDesc.requiredFeatureCount = features.size();
+        devDesc.requiredFeatures = features.empty() ? nullptr : features.data();
+        devDesc.requiredLimits = &reqLimits;
+        devDesc.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowSpontaneous;
+        devDesc.deviceLostCallbackInfo.callback = onDeviceLost;
+        devDesc.uncapturedErrorCallbackInfo.callback = onUncapturedError;
+
+        WGPURequestDeviceCallbackInfo dcb{};
+        dcb.mode = WGPUCallbackMode_AllowSpontaneous;
+        dcb.callback = [](WGPURequestDeviceStatus status, WGPUDevice dev, WGPUStringView msg, void* ud1, void*) {
+            auto* w = static_cast<DeviceWait*>(ud1);
+            if (status == WGPURequestDeviceStatus_Success) {
+                w->device = dev;
+            } else {
+                std::cerr << "[wgpu] Device request failed: "
+                          << std::string_view(msg.data ? msg.data : "", msg.length) << "\n";
+            }
+            w->done = true;
+        };
+        dcb.userdata1 = &dw;
+        wgpuAdapterRequestDevice(ad, &devDesc, dcb);
+        while (!dw.done) wgpuInstanceProcessEvents(instance);
+        return dw.device;
+    };
+
+    // The desktop app's "3D renderer" setting (BACKPLANE_SEXCRANDR_GPU=integrated): the card built into the processor first. Else the fastest one first.
+    // A card that is there but gives no device (its driver is broken, or it is out of memory) is passed over for the other one, then for the processor.
+    const char* gpuEnv = std::getenv("BACKPLANE_SEXCRANDR_GPU");
+    const bool low = gpuEnv && std::string_view(gpuEnv) == "integrated";
+    const WGPUPowerPreference first = low ? WGPUPowerPreference_LowPower : WGPUPowerPreference_HighPerformance;
+    const WGPUPowerPreference second = low ? WGPUPowerPreference_HighPerformance : WGPUPowerPreference_LowPower;
+    struct Try { WGPUPowerPreference power; bool software; };
+    std::vector<Try> tries;
+    if (!wantSoftware) { tries.push_back({first, false}); tries.push_back({second, false}); }
+    tries.push_back({first, true});
+    for (const Try& t : tries) {
+        adapter = requestAdapter(t.power, t.software);
+        if (!adapter) continue;
+        device = requestDevice(adapter);
+        if (device) break;
+        wgpuAdapterRelease(adapter);
+        adapter = nullptr;
     }
-    if (!adapter) return false;
+    if (!device) return false;
 
     WGPUAdapterInfo info{};
     if (wgpuAdapterGetInfo(adapter, &info) == WGPUStatus_Success) {
         if (info.device.data) adapterName.assign(info.device.data, info.device.length);
-        std::cout << "[sexcrandr_wgpu] Adapter: " << adapterName
-                  << (info.backendType == WGPUBackendType_D3D12 ? " (Direct3D 12)"
-                      : info.backendType == WGPUBackendType_Vulkan ? " (Vulkan)" : "") << std::endl;
+        const char* api = info.backendType == WGPUBackendType_D3D12 ? "Direct3D 12"
+                          : info.backendType == WGPUBackendType_Vulkan ? "Vulkan"
+                          : info.backendType == WGPUBackendType_Metal ? "Metal" : "";
+        const char* kind = info.adapterType == WGPUAdapterType_DiscreteGPU ? "dedicated"
+                           : info.adapterType == WGPUAdapterType_IntegratedGPU ? "integrated"
+                           : info.adapterType == WGPUAdapterType_CPU ? "cpu" : "other";
+        std::cout << "[sexcrandr_wgpu] Adapter: " << adapterName;
+        if (*api) std::cout << " (" << api << ")";
+        std::cout << std::endl;
+        // for the app that shows this window: what draws, tab separated (native/gpui/src/viewers/studio.rs)
+        if (std::getenv("BACKPLANE_SEXCRANDR_EMBED")) std::cout << "gpu " << kind << '\t' << api << '\t' << adapterName << std::endl;
         wgpuAdapterInfoFreeMembers(info);
     }
-
-    WGPULimits supportedLimits{};
-    wgpuAdapterGetLimits(adapter, &supportedLimits);
-
-    WGPULimits reqLimits = supportedLimits;
-    // Request generous limits supported by this GPU (5+ MRT G-buffer, large BVH storage buffers)
-    reqLimits.maxColorAttachments = std::min<uint32_t>(supportedLimits.maxColorAttachments, 8);
-    reqLimits.maxStorageBuffersPerShaderStage = std::min<uint32_t>(supportedLimits.maxStorageBuffersPerShaderStage, 8);
-    reqLimits.maxSampledTexturesPerShaderStage = std::min<uint32_t>(supportedLimits.maxSampledTexturesPerShaderStage, 16);
-
-    // Optional native features (e.g., Float32Filterable if supported)
-    std::vector<WGPUFeatureName> features;
-    if (wgpuAdapterHasFeature(adapter, WGPUFeatureName_Float32Filterable)) {
-        features.push_back(WGPUFeatureName_Float32Filterable);
-    }
-
-    struct DeviceWait {
-        WGPUDevice device = nullptr;
-        bool done = false;
-    } dw;
-
-    WGPUDeviceDescriptor devDesc{};
-    devDesc.label = wgpuStr("sexcrandr_wgpu_device");
-    devDesc.requiredFeatureCount = features.size();
-    devDesc.requiredFeatures = features.empty() ? nullptr : features.data();
-    devDesc.requiredLimits = &reqLimits;
-    devDesc.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-    devDesc.deviceLostCallbackInfo.callback = onDeviceLost;
-    devDesc.uncapturedErrorCallbackInfo.callback = onUncapturedError;
-
-    WGPURequestDeviceCallbackInfo dcb{};
-    dcb.mode = WGPUCallbackMode_AllowSpontaneous;
-    dcb.callback = [](WGPURequestDeviceStatus status, WGPUDevice dev, WGPUStringView msg, void* ud1, void*) {
-        auto* w = static_cast<DeviceWait*>(ud1);
-        if (status == WGPURequestDeviceStatus_Success) {
-            w->device = dev;
-        } else {
-            std::cerr << "[wgpu] Device request failed: "
-                      << std::string_view(msg.data ? msg.data : "", msg.length) << "\n";
-        }
-        w->done = true;
-    };
-    dcb.userdata1 = &dw;
-    wgpuAdapterRequestDevice(adapter, &devDesc, dcb);
-    while (!dw.done) wgpuInstanceProcessEvents(instance);
-    device = dw.device;
-    if (!device) return false;
 
     queue = wgpuDeviceGetQueue(device);
 
@@ -259,6 +327,7 @@ void WgpuContext::resizeSurface(int width, int height) {
 }
 
 void WgpuContext::shutdown() {
+    gClosing = true;
     if (surface) { wgpuSurfaceUnconfigure(surface); wgpuSurfaceRelease(surface); surface = nullptr; }
     if (mReadback) { wgpuBufferRelease(mReadback); mReadback = nullptr; mReadbackBytes = 0; }
     if (queue) { wgpuQueueRelease(queue); queue = nullptr; }

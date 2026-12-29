@@ -10,6 +10,8 @@ enum RenderBoard {
 struct RenderStandins: Decodable, Equatable {
     let count: Int
     let refs: [String]
+    /// KiCad's own model library is not on the hub's machine.
+    var library: Bool?
 
     var partsText: String {
         refs.joined(separator: ", ") + (count > refs.count ? "…" : "")

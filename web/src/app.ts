@@ -38,7 +38,7 @@ import { SubViewPane } from "./sub-view";
 import { draftWithEdit, parseQueue, queueActParams, queueEditText, QueueStrip } from "./queue-strip";
 import { signOut } from "./logout";
 import { RUN_IN_TERMINAL_EVENT, parseShareRoute } from "./md";
-import { MgmtStrip } from "./mgmt";
+import { MgmtStrip } from "./mgmt-lazy";
 import { NotifySoundPlayer } from "./notify-sound";
 import { WebNotifier, type WebNotifyTarget } from "./web-notify";
 import { OnboardOverlay, renderOnboardTour } from "./onboard";
@@ -99,6 +99,7 @@ import { parsePopoutHash, popoutTabs, type PopoutSpec } from "./viewer-popout-mo
 import { mountViewerPane } from "./viewers/viewer-lazy";
 import type { NetMap } from "./viewers/net-map";
 import type { HeatFilm } from "./viewers/heat-film";
+import type { PartPlace } from "./mgmt-model";
 
 // What the viewer pane's chunk takes from this one instead of a second copy (build.ts VIEWER_SHARED)
 export { folderSilent, onLocaleChange, t, trs } from "./i18n";
@@ -107,7 +108,7 @@ export { editorButton, openEditor } from "./editor";
 export { mediaCopyButton } from "./media-copy";
 export { GLYPH_PATHS } from "./sidebar";
 export { mountMediaPlayer } from "./viewers/media-player";
-export { kicadLabel } from "./viewers/kicad-icons";
+export { kicadIcon, kicadLabel } from "./viewers/kicad-icons";
 export { canPopOut } from "./viewer-popout-model";
 
 export interface RailHas {
@@ -147,6 +148,7 @@ export type ViewerMountFn = (el: HTMLElement, api: ViewerHostApi) => {
   /** Paints a net's map (kicad/copper_map.rs) over the board, or takes it away. */
   showNetMap?: (map: NetMap | null) => void;
   showHeatFilm?: (film: HeatFilm | null) => void;
+  lookAt?: (part: PartPlace) => void;
 };
 
 type SubId = number | string;
@@ -1441,6 +1443,7 @@ function mountApp(): void {
     const viewerOpen = activeRailKind !== "";
     const splitOpen = viewerOpen && secondaryRailKind !== "";
     const panelOpen = mgmt.isOpen();
+    rail.setSimulating(viewerOpen && mgmt.openId() === "power");
     if (!viewerOpen || activeRailKind !== "mech") {
       viewerFullscreen = false;
     }
@@ -1495,6 +1498,7 @@ function mountApp(): void {
     getThreadId: () => selectedThreadId,
     getThreadGen: () => threadGen,
     onSendText: (text) => { void sendMessage(text); },
+    uploadFile: async (file) => (await uploadAttachedFile(selectedThreadId, file)).path,
     onProbe: (probe) => {
       viewerController?.showProbe?.(probe);
       secondaryViewerController?.showProbe?.(probe);
@@ -1504,9 +1508,17 @@ function mountApp(): void {
       viewerController?.showNetMap?.(map);
       secondaryViewerController?.showNetMap?.(map);
     },
+    onLook: (part) => {
+      viewerController?.lookAt?.(part);
+      secondaryViewerController?.lookAt?.(part);
+    },
     onHeatFilm: (film) => {
       if (film && activeRailKind !== "3d" && activeRailKind !== "split") openViewer("3d");
       viewerController?.showHeatFilm?.(film);
+    },
+    onNeedBoard: (sheet) => {
+      const draws = (kind: string): boolean => kind === "board" || kind === "split" || (sheet && kind === "schematic");
+      if (!draws(activeRailKind) && !draws(secondaryRailKind)) openViewer("board");
     },
     onInsertDraft: (text) => {
       const body = text.trim();
@@ -1546,7 +1558,8 @@ function mountApp(): void {
         break;
       case "rail":
         if (!selectedThreadId && act.id !== "terminal") break;
-        if (activeRailKind === act.id) closeViewer();
+        if (act.id === "simulate") simulate();
+        else if (activeRailKind === act.id) closeViewer();
         else openViewer(act.id);
         break;
       case "thread-act":
@@ -1669,7 +1682,22 @@ function mountApp(): void {
     },
   });
 
+  const onDesignPage = (): boolean => ["board", "schematic", "3d", "split"].includes(activeRailKind);
+  /** The rail's Simulate: the Power panel beside the design on show, the board first when none is; pressed again, the panel shuts. */
+  function simulate(): void {
+    if (onDesignPage() && mgmt.openId() === "power") return mgmt.closePanel();
+    if (!onDesignPage()) openViewer("board", homeProjectId ? projectHostThread.get(homeProjectId) || `project-home-${homeProjectId}` : selectedThreadId);
+    // (a project's page watches no thread's panels: they are its own folder's)
+    const root = homeProjectId ? projects.find((p) => p.id === homeProjectId)?.root : "";
+    if (root) void mgmt.watchProject(root);
+    mgmt.showPanel("power");
+  }
+
   async function openRailAction(id: string, asSplit: boolean): Promise<void> {
+    if (id === "simulate") {
+      if (homeProjectId || selectedThreadId) simulate();
+      return;
+    }
     if (id === "commands") {
       palette.open();
       return;
@@ -3992,7 +4020,7 @@ function mountApp(): void {
       }
       const act:Record<string,PaletteAction>={
         term:{type:"rail",id:"terminal"},files:{type:"rail",id:"files"},diff:{type:"rail",id:"diff"},
-        sidebar:{type:"sidebar"},prev:{type:"prev-thread"},next:{type:"next-thread"},
+        sidebar:{type:"sidebar"},settings:{type:"settings"},prev:{type:"prev-thread"},next:{type:"next-thread"},
         new:{type:"new-thread",projectId:threads.find(t=>t.id===selectedThreadId)?.project||homeProjectId||CHATS}
       };
       for(const [id,a] of Object.entries(act))if(matchesKey(e,id,"")){e.preventDefault();executePaletteAction(a);return}
@@ -4303,10 +4331,12 @@ function mountPopoutApp(spec: PopoutSpec): void {
       onInsertDraft: papi.insertDraft,
       onProbe: (probe) => ctl.showProbe(probe),
       onNetMap: (map) => ctl.showNetMap(map),
+      onLook: (part) => ctl.lookAt(part),
       onHeatFilm: (film) => {
         if (film && curKind !== "3d" && curKind !== "split") openPage("3d");
         ctl.showHeatFilm(film);
       },
+      onNeedBoard: (sheet) => { if (curKind !== "board" && curKind !== "split" && !(sheet && curKind === "schematic")) openPage("board"); },
       onOpenChange: (open) => mainRow.classList.toggle("bp-has-mgmt", open),
     });
     const watchStrip = async (): Promise<void> => {

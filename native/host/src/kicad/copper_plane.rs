@@ -87,6 +87,7 @@ pub struct Sheet { pub layer: usize, pub siemens: f64, pub pts: Vec<Pt>, pub tri
 
 fn root(up: &mut [u32], mut i: u32) -> u32 { while up[i as usize] != i { up[i as usize] = up[up[i as usize] as usize]; i = up[i as usize] } i }
 /// A side of the mesh, and the triangles on it (the second is `FREE` on the sheet's edge).
+#[derive(Clone, Copy)]
 pub struct Side { a: u32, b: u32, pub t: [u32; 2] }
 /// The sides, and for each triangle the side across from each of its corners.
 pub fn sides(tris: &[[u32; 3]]) -> (Vec<Side>, Vec<[u32; 3]>) {
@@ -122,6 +123,7 @@ impl Sheet {
         s.weld();
         s.even();
         s.trim();
+        s.foot(&mut vec![0.0; s.pts.len()]);
         s
     }
     /// Make one of the corners that lie on each other, but never of two contacts.
@@ -159,26 +161,68 @@ impl Sheet {
     /// Turn sides until no two triangles on one have more than half a turn across from it (Delaunay): no corner is needlessly flat, and no
     /// conductance is negative.
     fn even(&mut self) {
-        // each pass turns what it can without touching a triangle twice; most are done after a few
-        for _ in 0..50 {
-            let es = sides(&self.tris).0;
-            let mut touched = vec![false; self.tris.len()];
-            let mut turned = false;
-            for e in es.iter().filter(|e| e.t[1] != FREE) {
-                let (s, t) = (e.t[0] as usize, e.t[1] as usize);
-                if touched[s] || touched[t] { continue }
-                let across = |t: usize| self.tris[t].into_iter().find(|v| *v != e.a && *v != e.b).unwrap_or(e.a);
-                let (c, d) = (across(s), across(t));
-                let p = [e.a, e.b, c, d].map(|i| self.pts[i as usize]);
-                // the cotangents at c and d, over one denominator
-                let angle = |o: Pt| { let (u, v) = ([p[0][0] - o[0], p[0][1] - o[1]], [p[1][0] - o[0], p[1][1] - o[1]]); (u[0] * v[0] + u[1] * v[1], (u[0] * v[1] - u[1] * v[0]).abs()) };
-                let ((cc, cs), (dc, ds)) = (angle(p[2]), angle(p[3]));
-                if cc * ds + dc * cs >= -1e-9 * (cc.abs() * ds + dc.abs() * cs) || cs * ds == 0.0 { continue }
-                self.tris[s] = [c, d, e.a]; self.tris[t] = [c, d, e.b];
-                touched[s] = true; touched[t] = true; turned = true;
-            }
-            if !turned { break }
+        let (mut es, mut of) = sides(&self.tris);
+        // a turned side asks for a look at the four round it
+        let (mut todo, mut on): (Vec<u32>, _) = ((0..es.len() as u32).collect(), vec![true; es.len()]);
+        // (turning always ends; the count is against rounding that goes round in a ring)
+        let mut left = es.len() * 20;
+        while let Some(e) = todo.pop() {
+            on[e as usize] = false;
+            let Side { a, b, t: [s, t] } = es[e as usize];
+            if t == FREE { continue }
+            let (s, t) = (s as usize, t as usize);
+            let across = |t: usize| self.tris[t][(0..3).find(|k| of[t][*k] == e).unwrap_or(0)];
+            let (c, d) = (across(s), across(t));
+            let p = [a, b, c, d].map(|i| self.pts[i as usize]);
+            // the cotangents at c and d, over one denominator
+            let angle = |o: Pt| { let (u, v) = ([p[0][0] - o[0], p[0][1] - o[1]], [p[1][0] - o[0], p[1][1] - o[1]]); (u[0] * v[0] + u[1] * v[1], (u[0] * v[1] - u[1] * v[0]).abs()) };
+            let ((cc, cs), (dc, ds)) = (angle(p[2]), angle(p[3]));
+            if cc * ds + dc * cs >= -1e-9 * (cc.abs() * ds + dc.abs() * cs) || cs * ds == 0.0 { continue }
+            if left == 0 { break }
+            left -= 1;
+            let side = |t: usize, v: u32| of[t][(0..3).find(|k| self.tris[t][*k] == v).unwrap_or(0)];
+            let (ca, cb, da, db) = (side(s, b), side(s, a), side(t, b), side(t, a));
+            self.tris[s] = [c, d, a]; of[s] = [da, ca, e];
+            self.tris[t] = [c, d, b]; of[t] = [db, cb, e];
+            es[e as usize] = Side { a: c.min(d), b: c.max(d), t: [s as u32, t as u32] };
+            for (side, was, now) in [(da, t, s), (cb, s, t)] { for x in &mut es[side as usize].t { if *x == was as u32 { *x = now as u32 } } }
+            for side in [ca, cb, da, db] { if !std::mem::replace(&mut on[side as usize], true) { todo.push(side) } }
         }
+    }
+    /// Give each corner that sees a side of the sheet's edge under more than a right angle its foot on that side. Without it the conductance along the
+    /// side is negative, which holds the three together as no smaller network does, and the search for the volts takes ten times the steps. `v` is
+    /// carried over to the new corners.
+    fn foot(&mut self, v: &mut Vec<f64>) {
+        for _ in 0..20 {
+            let (es, of) = sides(&self.tris);
+            let mut out = Vec::with_capacity(self.tris.len());
+            for (c, of) in self.tris.iter().zip(&of) {
+                let foot = (0..3).find_map(|k| {
+                    if es[of[k] as usize].t[1] != FREE { return None }
+                    let [o, a, b] = [c[k], c[(k + 1) % 3], c[(k + 2) % 3]].map(|i| self.pts[i as usize]);
+                    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                    let (cos, sin) = ((a[0] - o[0]) * (b[0] - o[0]) + (a[1] - o[1]) * (b[1] - o[1]), (dx * (o[1] - a[1]) - dy * (o[0] - a[0])).abs());
+                    let long = dx.hypot(dy);
+                    let s = ((o[0] - a[0]) * dx + (o[1] - a[1]) * dy) / (long * long);
+                    (cos < -0.05 * sin && s.min(1.0 - s) * long > FINE).then_some((k, s, [a[0] + s * dx, a[1] + s * dy]))
+                });
+                let Some((k, s, p)) = foot else { out.push(*c); continue };
+                let (o, a, b, new) = (c[k], c[(k + 1) % 3], c[(k + 2) % 3], self.pts.len() as u32);
+                self.tie.push(self.tie_between(a as usize, b as usize, p));
+                self.pts.push(p);
+                v.push(v[a as usize] + s * (v[b as usize] - v[a as usize]));
+                out.extend([[o, a, new], [o, new, b]]);
+            }
+            if out.len() == self.tris.len() { return }
+            self.tris = out;
+            self.even();
+        }
+    }
+    /// The contact that a point `p` between two corners of the sheet's edge lies on: along a contact, it is on it too.
+    fn tie_between(&self, a: usize, b: usize, p: Pt) -> u32 {
+        let (a, b) = (self.tie[a], self.tie[b]);
+        if a == FREE || b == FREE { return FREE }
+        [a, b].into_iter().find(|t| on_ring(p, &self.contacts[*t as usize].1, 2.0 * FINE)).unwrap_or(FREE)
     }
     /// The nodes that each connected piece of the sheet joins.
     pub fn parts(&self) -> Vec<Vec<usize>> {
@@ -238,8 +282,7 @@ impl Sheet {
             let s = &es[e as usize];
             let (a, b) = (s.a as usize, s.b as usize);
             let p = [(self.pts[a][0] + self.pts[b][0]) / 2.0, (self.pts[a][1] + self.pts[b][1]) / 2.0];
-            // the middle of a side along a contact is on it too
-            let tie = if s.t[1] == FREE && self.tie[a] != FREE && self.tie[b] != FREE { [self.tie[a], self.tie[b]].into_iter().find(|t| on_ring(p, &self.contacts[*t as usize].1, 2.0 * FINE)).unwrap_or(FREE) } else { FREE };
+            let tie = if s.t[1] == FREE { self.tie_between(a, b, p) } else { FREE };
             mid[e as usize] = self.pts.len() as u32;
             self.pts.push(p); self.tie.push(tie); v.push((v[a] + v[b]) / 2.0);
             for t in s.t { if t != FREE { todo.push(of[t as usize][longest[t as usize]]) } }
@@ -258,7 +301,7 @@ impl Sheet {
 }
 
 /// The net with its planes: `res` are conductances between nodes below `n`, `at` a node's place among them.
-pub struct Whole<'a> { pub n: usize, pub at: &'a [usize], pub res: &'a [(usize, usize, f64)], pub src: usize, pub draw: &'a HashMap<usize, f64> }
+pub struct Whole<'a> { pub n: usize, pub at: &'a [usize], pub res: &'a [(usize, usize, f64)], pub src: usize, pub draw: &'a HashMap<usize, f64>, /** the share of the farthest load's volts that is the least a load's own are held against */ pub floor: f64 }
 /// The volts below the source at each node, every conductance they were found with, each sheet's loss, and how much halving the mesh moved a load.
 pub struct Found { pub v: Vec<f64>, pub all: Vec<(usize, usize, f64)>, pub loss: Vec<f64>, pub moved: f64, /** the volts at each sheet's corners */ pub vs: Vec<Vec<f64>> }
 
@@ -286,7 +329,8 @@ impl Whole<'_> {
         if size(sheets) > MOST { return Err(format!("the planes are too detailed to mesh ({} triangles)", size(sheets))) }
         let (mut net, mut vs) = (vec![], sheets.iter().map(|s| vec![0.0; s.pts.len()]).collect::<Vec<_>>());
         self.pass(sheets, ROUGH, &mut net, &mut vs)?;
-        let moved = |a: &[f64], b: &[f64]| loads.iter().map(|l| ((b[*l] - a[*l]) / b[*l]).abs()).fold(0.0, f64::max);
+        // (a load that is all but at the source's volts, among others that are not, is held to a share of the farthest one's)
+        let moved = |a: &[f64], b: &[f64]| { let far = loads.iter().map(|l| b[*l].abs()).fold(0.0, f64::max) * self.floor; loads.iter().map(|l| (b[*l] - a[*l]).abs() / b[*l].abs().max(far)).fold(0.0, f64::max) };
         loop {
             // finer where the most is wrong: the worst triangles that make up four fifths of it, until a round changes little
             let mut calm = false;
@@ -297,7 +341,7 @@ impl Whole<'_> {
                 let (most, mut sum) = (worst.iter().sum::<f64>() * 0.8, 0.0);
                 let least = worst.iter().find(|w| { sum += **w; sum >= most }).copied().unwrap_or(0.0);
                 if least <= 0.0 { break }
-                for ((s, v), w) in sheets.iter_mut().zip(vs.iter_mut()).zip(&wrong) { s.refine(&w.iter().map(|w| *w >= least).collect::<Vec<_>>(), v); s.even() }
+                for ((s, v), w) in sheets.iter_mut().zip(vs.iter_mut()).zip(&wrong) { s.refine(&w.iter().map(|w| *w >= least).collect::<Vec<_>>(), v); s.even(); s.foot(v) }
                 let was = net.clone();
                 self.pass(sheets, ROUGH, &mut net, &mut vs)?;
                 calm = moved(&was, &net) < AIM / 2.0;
@@ -305,7 +349,7 @@ impl Whole<'_> {
             // then every side in two
             let whole = size(sheets) <= MOST;
             if !whole { return Err("the planes are too detailed to mesh as finely as the answer needs".into()) }
-            for (s, v) in sheets.iter_mut().zip(vs.iter_mut()) { let all = vec![true; s.tris.len()]; s.refine(&all, v); s.even() }
+            for (s, v) in sheets.iter_mut().zip(vs.iter_mut()) { let all = vec![true; s.tris.len()]; s.refine(&all, v); s.even(); s.foot(v) }
             let was = net.clone();
             let (all, loss) = self.pass(sheets, 1e-8, &mut net, &mut vs)?;
             let moved = moved(&was, &net);
@@ -336,13 +380,17 @@ impl Level {
         let mut set = |i: usize| if self.diag[i] > 0.0 { x[i] = (r[i] + self.near(i).map(|(j, s)| s * x[j]).sum::<f64>()) / self.diag[i] };
         if back { (0..r.len()).rev().for_each(&mut set) } else { (0..r.len()).for_each(&mut set) }
     }
-    /// Each node with the free neighbour it is tied to the most, or into that neighbour's group when none is free; a node without neighbours in none.
+    /// Each node with the free neighbour it is tied to the most, or into the group of the one it is tied to the most when no free one comes near that; a node without neighbours in none.
     fn pairs(&self) -> (Vec<u32>, usize) {
         let (mut to, mut n) = (vec![FREE; self.diag.len()], 0);
         for i in 0..to.len() {
             if to[i] != FREE { continue }
-            let most = |free: bool| self.near(i).filter(|(j, _)| !free || to[*j] == FREE).max_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((j, _)) = most(true) { to[i] = n; to[j] = n; n += 1 } else if let Some((j, _)) = most(false) { to[i] = to[j] }
+            let Some((top, best)) = self.near(i).max_by(|a, b| a.1.total_cmp(&b.1)) else { continue };
+            // (one that is tied far more to a group than to any free one goes with the group: with the other, two that move together would be held apart)
+            match self.near(i).filter(|(j, s)| to[*j] == FREE && *s >= best * 0.25).max_by(|a, b| a.1.total_cmp(&b.1)) {
+                Some((j, _)) => { to[i] = n; to[j] = n; n += 1 }
+                None => to[i] = to[top],
+            }
         }
         (to, n as usize)
     }
@@ -412,7 +460,8 @@ pub(super) fn conjugate(n: usize, g: &[(usize, usize, f64)], src: usize, draw: &
         l.to = one.iter().map(|t| if *t == FREE { FREE } else { two[*t as usize] }).collect();
         ls.push(Level::new(&ground, &all));
     }
-    let done = draw.values().sum::<f64>() * done;
+    // (loads may give as well as take: the current is what moves, not what is left of it)
+    let done = draw.values().map(|a| a.abs()).sum::<f64>() * done;
     let (mut r, mut ap) = (vec![0.0; n], vec![0.0; n]);
     whole.times(x, &mut ap);
     for i in 0..n { r[i] = if i == src { 0.0 } else { draw.get(&i).copied().unwrap_or(0.0) - ap[i] } }

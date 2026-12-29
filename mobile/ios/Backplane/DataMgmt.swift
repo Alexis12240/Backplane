@@ -32,6 +32,8 @@ struct DataMgmtStrip: View {
     let thread: String
     @Binding var open: String
     let locate: DesignLocate
+    /// lights a net or a part in the drawing without leaving the panel
+    var light: (DesignFocus?) -> Void = { _ in }
 
     private struct Tab: Identifiable, Equatable { var id: String; var label: String }
 
@@ -65,7 +67,7 @@ struct DataMgmtStrip: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity).background(BackplaneDesign.background)
                 } else if !open.isEmpty {
                     DLine()
-                    DataMgmtPanel(client: client, id: open, thread: thread, locate: locate)
+                    DataMgmtPanel(client: client, id: open, thread: thread, locate: locate, light: light)
                 }
                 DLine()
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -96,6 +98,8 @@ struct DataMgmtStrip: View {
         .task(id: "\(project)|\(client.conn == .online)") {
             if !project.isEmpty && client.conn == .online && client.has("mgmt") { await client.mgmtWatch(project) }
         }
+        .onChange(of: client.mgmtDigest, initial: true) { _, d in client.power.show(board: d) }
+        .onChange(of: open) { was, _ in if Mgmt.beside.contains(was) { light(nil) } }
         .onChange(of: home) { _, _ in open = "" }
     }
 }
@@ -106,10 +110,16 @@ struct DataMgmtPanel: View {
     let id: String
     let thread: String
     let locate: DesignLocate
+    var light: (DesignFocus?) -> Void = { _ in }
     var body: some View {
         let _ = client.mgmtRev
         Group {
-            if id == "bom" { DataBomPanel(client: client, locate: locate) } else { DataChecksPanel(client: client, thread: thread, locate: locate) }
+            switch id {
+            case "bom": DataBomPanel(client: client, locate: locate)
+            case "power": DataPowerPanel(client: client, thread: thread, light: light)
+            case "models": DataModelsPanel(client: client, thread: thread, light: light)
+            default: DataChecksPanel(client: client, thread: thread, locate: locate)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(BackplaneDesign.background)
