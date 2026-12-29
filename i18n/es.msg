@@ -7440,3 +7440,5 @@ export10.why.report = KiCad no escribió un informe de compatibilidad válido.
 export10.why.timeout = La exportación de KiCad superó los diez minutos. Su carpeta queda bloqueada hasta que termine el comando.
 export10.why.nowhere = La exportación no indicó dónde escribió la copia.
 export10.why.runtime = La exportación para KiCad 10 necesita un KiCad de Backplane en buen estado y compatible con export-v10.
+viewer.rays = Trazado de rayos
+viewer.rays.tip = Al dejar la vista quieta, seguir su luz rayo por rayo

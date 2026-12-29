@@ -35,8 +35,8 @@ export function stand(r: Relief, tris: Float32Array): void {
   }
 }
 const REACH = [0.8, 2, 4.5, 9], LAMP = [-0.42, 0.34, 0.84], STEPS = 9;
-/** How much light gets to the top of whatever stands at each cell, 0 to 1: less beside what is higher, and less behind it from the lamp. */
-export function lightOn(r: Relief, side: 0 | 1): Float32Array {
+/** How much light gets to the top of whatever stands at each cell, 0 to 1: less beside what is higher, and less behind it from the lamp (`lamp`: unless the lamps throw shadows of their own). */
+export function lightOn(r: Relief, side: 0 | 1, lamp = true): Float32Array {
   const { nx, ny, cell } = r, map = r.high[side], out = new Float32Array(nx * ny).fill(1);
   if (!map.some((h) => h > 0)) return out;
   const at = (i: number, j: number): number => map[Math.min(ny - 1, Math.max(0, Math.round(j))) * nx + Math.min(nx - 1, Math.max(0, Math.round(i)))];
@@ -50,14 +50,14 @@ export function lightOn(r: Relief, side: 0 | 1): Float32Array {
       shut += most / 8;
     }
     let dark = 0;
-    for (let k = 0, d = 0.4; k < STEPS; k++, d *= 1.6) dark = Math.max(dark, Math.min(1, (at(i + LAMP[0] * d / cell, j + LAMP[1] * d / cell) - z - LAMP[2] * d) / (0.2 + 0.25 * d)));
+    if (lamp) for (let k = 0, d = 0.4; k < STEPS; k++, d *= 1.6) dark = Math.max(dark, Math.min(1, (at(i + LAMP[0] * d / cell, j + LAMP[1] * d / cell) - z - LAMP[2] * d) / (0.2 + 0.25 * d)));
     out[j * nx + i] = (1 - 0.85 * shut) * (1 - 0.6 * dark);
   }
   return out;
 }
 /** What the shader reads, four numbers a cell: the front's height and light, and the back's. */
-export function packRelief(r: Relief): Float32Array {
-  const d = new Float32Array(r.nx * r.ny * 4), light = [lightOn(r, 0), lightOn(r, 1)];
+export function packRelief(r: Relief, lamp = true): Float32Array {
+  const d = new Float32Array(r.nx * r.ny * 4), light = [lightOn(r, 0, lamp), lightOn(r, 1, lamp)];
   for (let c = 0; c < r.nx * r.ny; c++) for (const s of [0, 1]) { d[c * 4 + s * 2] = r.high[s][c]; d[c * 4 + s * 2 + 1] = light[s][c]; }
   return d;
 }

@@ -56,7 +56,7 @@ mod tests {
     }
     #[test]
     fn terminal_lazy_assets_require_paired_session() {
-        for path in ["/assets/terminal.js", "/assets/xterm.css", "/assets/editor.js", "/assets/kicad-editor.js", "/assets/solid3d.js", "/assets/usage-chart.js", "/assets/viewer-pane.js"] {
+        for path in ["/assets/terminal.js", "/assets/xterm.css", "/assets/editor.js", "/assets/kicad-editor.js", "/assets/solid3d.js", "/assets/trace3d.js", "/assets/usage-chart.js", "/assets/viewer-pane.js"] {
             assert!(static_asset(path, false).is_none(), "{path} must require pairing");
             assert!(static_asset(path, true).is_some(), "{path} must be served when paired");
         }
@@ -1487,6 +1487,8 @@ fn static_asset_built(path: &str, paired: bool) -> Option<Asset> {
         // the KiCad editor and the mechanical 3D viewer, loaded when one first opens
         "/assets/kicad-editor.js" if paired => asset!("application/javascript", "assets/kicad-editor.js"),
         "/assets/solid3d.js" if paired => asset!("application/javascript", "assets/solid3d.js"),
+        // the 3D view's traced picture, loaded when a board is first left still
+        "/assets/trace3d.js" if paired => asset!("application/javascript", "assets/trace3d.js"),
         // the usage charts of Settings, Accounts, loaded when that page first opens
         "/assets/usage-chart.js" if paired => asset!("application/javascript", "assets/usage-chart.js"),
         // the viewer pane (board, schematic, 3D, Files, Diff, Review, Browser), loaded when one first opens

@@ -2,6 +2,8 @@
 // Mirrors native/gpui/src/viewers/solid.rs (decode_mesh_faces, decode_part_faces)
 // and native/gpui/src/viewers/raster.rs (smooth_normals_in).
 
+import { packTrace } from "./trace-bvh";
+
 const MAX_TRIANGLES = Math.floor((64 << 20) / 84);
 const CREASE_COS = 0.574;
 
@@ -547,6 +549,9 @@ if (typeof self !== "undefined") {
           { id: msg.id, kind: "solid", key: msg.key, ...res },
           [res.positions.buffer, res.normals.buffer, res.colors.buffer]
         );
+      } else if (msg.kind === "trace") {
+        const pack = packTrace(msg.batches);
+        (self as unknown as Worker).postMessage({ id: msg.id, kind: "trace", key: msg.key, pack }, [pack.nodes.buffer, pack.tri.buffer, pack.attr.buffer]);
       } else if (msg.kind === "part") {
         const res = decodePart(msg.n, msg.mesh, msg.at, msg.faces);
         (self as unknown as Worker).postMessage(

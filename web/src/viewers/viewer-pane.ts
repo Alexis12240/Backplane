@@ -635,6 +635,17 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
       syncShadeBtn();
     });
 
+    raysBtn = document.createElement("button");
+    raysBtn.type = "button";
+    raysBtn.className = "bp-v-btn";
+    raysBtn.title = t("viewer.rays.tip", "When the view is left still, follow its light ray by ray");
+    raysBtn.setAttribute("data-testid", "solid-rays");
+    raysBtn.addEventListener("click", () => {
+      solid3d?.setTracing(solid3d.tracingNow() ? "off" : "on");
+      syncRays(0);
+    });
+    syncRays(0);
+
     const resetBtn = document.createElement("button");
     resetBtn.type = "button";
     resetBtn.className = "bp-v-btn";
@@ -667,7 +678,13 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
         setTimeout(() => URL.revokeObjectURL(url), 1000);
       });
     });
-    solidBarEl.append(wireBtn, shadeBtn, resetBtn, snapBtn);
+    solidBarEl.append(wireBtn, shadeBtn, raysBtn, resetBtn, snapBtn);
+  }
+  let raysBtn: HTMLButtonElement | null = null;
+  function syncRays(way: number): void {
+    if (!raysBtn) return;
+    raysBtn.textContent = t("viewer.rays", "Ray traced") + (way > 0 && way < 1 ? ` ${Math.round(way * 100)}%` : "");
+    raysBtn.classList.toggle("is-active", solid3d?.tracingNow() ?? false);
   }
 
   async function applyHistorySelection(): Promise<void> {
@@ -1861,6 +1878,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
           }
         },
         onUserMove: () => void pauseFollowOnUserMove(),
+        onTraced: syncRays,
       });
       viewer.setTheme(light);
       return viewer;

@@ -7463,3 +7463,5 @@ export10.why.report = KiCadが有効な互換性レポートを書き出しま�
 export10.why.timeout = KiCadのエクスポートが10分でタイムアウトしました。コマンドが終わるまで、エクスポート用フォルダーはロックされたままです。
 export10.why.nowhere = エクスポートがコピーの保存先を返しませんでした。
 export10.why.runtime = KiCad 10へのエクスポートには、export-v10に対応した正常なBackplane用KiCadが必要です。
+viewer.rays = レイトレーシング
+viewer.rays.tip = 表示を止めると、光を一本ずつ追って描画します

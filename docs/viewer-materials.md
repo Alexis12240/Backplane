@@ -19,6 +19,44 @@ through 3; 0: not said). `solid3d.ts`, `solid.wgsl` and `raster.rs` have the sam
 Without `looks` (the board itself, an older hub) a surface goes by its colour alone, as below. The phone apps do not read `looks` yet and go by the
 colour.
 
+## The picture: moving and left still (web)
+
+Both are lit by one studio (`web/src/viewers/studio-light.ts`): softboxes far enough away to be directions, over a dim room, on the side of the board that
+is looked at. The studio is made up in the shader, not a photograph. What a surface is to light is one text too (`surface.ts`), and so is the tone
+(`tone.ts`: Khronos' PBR Neutral, then a little contrast; the backdrop and a heat scale's colours come out as the colours they are).
+
+**While it moves** (`moving.ts`, `solid3d.ts`): three lamps throw soft shadows, wider the farther the thing that throws them (four 2048 maps, drawn again
+only when a part comes or the board is turned over); the softboxes and the room are mirrored by how rough a surface is; corners are dark; a glossy
+surface mirrors what is on the screen; the board stands over a table that takes its shadow and mirrors it. When frames take over 45 ms ten times in a turn
+of the board, the corners, the mirrors and the smoothing of edges go, and if that is not enough the frames in between do.
+
+**Left still** for a fifth of a second (`trace3d.ts`, a chunk of its own that loads then): the light is followed ray by ray in the page's own WebGL2, no
+hub, KiCad or graphics card on the hub needed. Light bounces (six turns), parts mirror and colour each other, light goes a little into a pale plastic or a
+ceramic, bends into glass and an LED's lens and is clouded there, part of it goes through the solder mask to the copper, and a real edge is rounded by
+0.045 mm so it catches the light. It adds a sample a pixel at a time in tiles that take under a frame, is shown over the moving view from the fourth on,
+cleaned of grain by how uncertain each pixel still is, and stops for good at 256. A move drops it at once. "Ray traced" in the view's bar turns it off and on; by
+itself it stays off where a sample takes over 0.6 s (a machine without a graphics card). It traces the heat film's picture too, where a hot surface is seen in
+the scale's colour and lights nothing about it. The triangles are found by a tree of boxes built in the worker (`trace-bvh.ts`).
+
+It is a picture, not a calculation: nothing reads it. SexyRendr (`native/sexcrandr_wgpu`) is the other renderer; it needs KiCad and a graphics card where the
+hub runs and is not in the published packages. The older page renderer of `viewer-pathtrace.md` went with the JavaScript client.
+
+### Where the numbers are from
+
+| What | Value | From |
+| --- | --- | --- |
+| Gold, copper: light given back head on, linear sRGB | 1.0, 0.737, 0.363; 0.952, 0.630, 0.519 | n and k of Johnson and Christy, Phys. Rev. B 6, 4370 (1972) |
+| Aluminium | 0.907, 0.916, 0.922 | Rakic, Appl. Opt. 34, 4755 (1995) |
+| Steel, as iron | 0.531, 0.514, 0.494 | Johnson and Christy, Phys. Rev. B 9, 5056 (1974) |
+| Tin | 0.828 | Golovashkin and Motulevich, Sov. Phys. JETP 19, 310 (1964), at 730 nm, its nearest figure to what is seen; taken as grey |
+| Plastic | n 1.585 | polycarbonate, Sultanova et al., Acta Phys. Pol. A 116, 585 (2009) |
+| Ceramic | n 1.77 | alumina (sapphire), Malitson and Dodge (1972) |
+| Glass | n 1.517, drawn with 1.52 | N-BK7, SCHOTT data sheet |
+
+All read from refractiveindex.info's public-domain tables; the metals are ((n-1)^2+k^2)/((n+1)^2+k^2) weighed over 390 to 730 nm by the CIE 1931 observer (the
+fit of Wyman, Sloan and Shirley, 2013) under an equal-energy light. **Supposed**, with no source: the epoxy lens, the coats and the solder mask at n 1.52, how
+much air has browned bare copper, every roughness, grain and waviness, how deep light goes into a body, how a lens is tinted and clouded, and the lamps.
+
 > Paths under `src/` below (`src/core`, `src/server`, `src/web`, `src/mobile`, `src/app`) name the Bend JS tree, removed from this checkout (tag `main-bend-final`). Where the current Rust code for each is, is unverified; look under `native/host/src/` and `native/gpui/`.
 
 `src/web/solid.js` draws the actual Solid triangles; `solid-materials.js` supplies

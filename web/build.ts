@@ -504,6 +504,8 @@ async function buildInto(outDir: string): Promise<void> {
   // the side explorer's editor (CodeMirror 6, vendored): its own lazy chunk, loaded when a text file first opens
   const editorEntry = join(SRC_DIR, "viewers/editor.ts");
   if (existsSync(editorEntry)) entrypoints.push(editorEntry);
+  // the 3D view's traced picture: loaded when a board is first left still (viewers/solid3d.ts)
+  entrypoints.push(join(SRC_DIR, "viewers/trace3d.ts"));
   // the usage charts of Settings, Accounts: loaded when that page first opens
   entrypoints.push(join(SRC_DIR, "usage-chart.ts"));
 
@@ -532,6 +534,16 @@ async function buildInto(outDir: string): Promise<void> {
   if (existsSync(solid3dEntry)) {
     builds.push([[solid3dEntry], buildI18nBundle(literalI18nKeys([solid3dEntry])).source]);
   }
+  // the 3D view's shaders go without their comments and their margins, which no minifier takes out of a string
+  const shaderPlugin: Bun.BunPlugin = {
+    name: "shaders",
+    setup(b) {
+      b.onLoad({ filter: /[\\/]viewers[\\/](solid3d|moving|trace3d|studio-light|surface|tone)\.ts$/ }, (args) => ({
+        loader: "ts",
+        contents: readFileSync(args.path, "utf8").replace(/`[^`]*\bvec[234]\b[^`]*`/g, (s) => s.replace(/\/\/[^\n]*/g, "").replace(/\n\s+/g, "\n")),
+      }));
+    },
+  };
   for (const [entries, catalog, plugins = []] of builds) {
     const res = await Bun.build({
       entrypoints: [...entries],
@@ -542,7 +554,7 @@ async function buildInto(outDir: string): Promise<void> {
       sourcemap: "none",
       splitting: false,
       naming: "[name].[ext]",
-      plugins: [...plugins, i18nPlugin(catalog), providerMarksPlugin, xtermCspPlugin],
+      plugins: [...plugins, shaderPlugin, i18nPlugin(catalog), providerMarksPlugin, xtermCspPlugin],
       define: { __BP_DEV_PROFILE__: DEV_PROFILE ? "true" : "false" },
     });
     if (!res.success) {

@@ -201,6 +201,8 @@ fn web_dist_is_fresh_and_meets_csp_and_size_budget() {
     //    own, and the limit stays near it, so that the next large part becomes a chunk too instead of filling the room.
     //    The Files editor (assets/editor.js: CodeMirror 6 and its merge view, imported only when a file is opened),
     //    the usage charts (assets/usage-chart.js, imported only when Settings, Accounts is opened),
+    //    the 3D view's traced picture (assets/trace3d.js, imported only when a board is left still)
+    //    and its geometry worker (assets/mesh-worker.js, started only by the 3D view),
     //    the viewer pane (assets/viewer-pane.js, imported only when a pane is opened beside the thread)
     //    and the standalone Browser WASM app (assets/wasm.js + assets/wasm.css, loaded only by wasm.html) are not
     //    part of what a normal hub page loads; each has a budget of its own, so none grows unnoticed.
@@ -210,20 +212,24 @@ fn web_dist_is_fresh_and_meets_csp_and_size_budget() {
     let editor = manifest["outputs"]["assets/editor.js"]["gzipBytes"].as_u64().unwrap_or(0);
     let kicad_editor = manifest["outputs"]["assets/kicad-editor.js"]["gzipBytes"].as_u64().unwrap_or(0);
     let solid3d = manifest["outputs"]["assets/solid3d.js"]["gzipBytes"].as_u64().unwrap_or(0);
+    let trace3d = manifest["outputs"]["assets/trace3d.js"]["gzipBytes"].as_u64().unwrap_or(0);
+    let mesher = manifest["outputs"]["assets/mesh-worker.js"]["gzipBytes"].as_u64().unwrap_or(0);
     let wasm = manifest["outputs"]["assets/wasm.js"]["gzipBytes"].as_u64().unwrap_or(0)
         + manifest["outputs"]["assets/wasm.css"]["gzipBytes"].as_u64().unwrap_or(0);
     let charts = manifest["outputs"]["assets/usage-chart.js"]["gzipBytes"].as_u64().unwrap_or(0);
     let viewer = manifest["outputs"]["assets/viewer-pane.js"]["gzipBytes"].as_u64().expect("the lazy viewer pane chunk");
     assert!(
-        gz - editor - kicad_editor - solid3d - wasm - charts - viewer <= 450 * 1024,
-        "web bundle exceeds the 450 KB gz budget: {} bytes (editor {editor}, kicad-editor {kicad_editor}, solid3d {solid3d}, wasm {wasm}, charts {charts}, viewer {viewer})",
-        gz - editor - kicad_editor - solid3d - wasm - charts - viewer
+        gz - editor - kicad_editor - solid3d - trace3d - mesher - wasm - charts - viewer <= 450 * 1024,
+        "web bundle exceeds the 450 KB gz budget: {} bytes (editor {editor}, kicad-editor {kicad_editor}, solid3d {solid3d}, trace3d {trace3d}, mesh-worker {mesher}, wasm {wasm}, charts {charts}, viewer {viewer})",
+        gz - editor - kicad_editor - solid3d - trace3d - mesher - wasm - charts - viewer
     );
     assert!(viewer <= 84 * 1024, "the lazy viewer pane chunk exceeds its 84 KB gz budget: {viewer} bytes");
     assert!(charts <= 8 * 1024, "the lazy usage charts chunk exceeds its 8 KB gz budget: {charts} bytes");
     assert!(editor <= 320 * 1024, "the lazy Files editor chunk exceeds its 320 KB gz budget: {editor} bytes");
     assert!(kicad_editor <= 64 * 1024, "the lazy KiCad editor chunk exceeds its 64 KB gz budget: {kicad_editor} bytes");
     assert!(solid3d <= 32 * 1024, "the lazy Solid3D chunk exceeds its 32 KB gz budget: {solid3d} bytes");
+    assert!(trace3d <= 16 * 1024, "the lazy traced picture chunk exceeds its 16 KB gz budget: {trace3d} bytes");
+    assert!(mesher <= 8 * 1024, "the lazy 3D geometry worker exceeds its 8 KB gz budget: {mesher} bytes");
     assert!(wasm <= 64 * 1024, "the standalone Browser WASM bundle exceeds its 64 KB gz budget: {wasm} bytes");
 
     // 5. S8 CSP guard: HTML shells must contain no inline scripts or inline style attributes.
