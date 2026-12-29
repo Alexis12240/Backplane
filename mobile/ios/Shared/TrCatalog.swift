@@ -7157,6 +7157,15 @@ sexcrandr.maps	Synthesizing PBR soldermask, copper & silkscreen maps...	ソル�
 sexcrandr.solder	Generating reflowed solder fillets...	リフローはんだのフィレットを生成しています…	Generando filetes de soldadura por refusión…
 sexcrandr.standins	No 3D model, drawn as simple shapes ({n}): {parts}	3Dモデルがないため簡易形状で表示（{n}）: {parts}	Sin modelo 3D, dibujados como formas simples ({n}): {parts}
 sexcrandr.standins.library	KiCad's 3D model library was not found, drawn as simple shapes ({n}): {parts}	KiCadの3Dモデルライブラリが見つからないため簡易形状で表示（{n}）: {parts}	No se encontró la biblioteca de modelos 3D de KiCad, dibujados como formas simples ({n}): {parts}
+sexcrandr.making	Preparing the realistic view	リアルな表示を準備中	Preparando la vista realista
+sexcrandr.make.board	board	基板	placa
+sexcrandr.make.parts	parts	部品	piezas
+sexcrandr.make.surfaces	mask, copper and silkscreen	レジスト・銅・シルク	máscara, cobre y serigrafía
+sexcrandr.make.solder	solder	はんだ	soldaduras
+sexcrandr.make.light	materials and light	材質と光	materiales y luz
+sexcrandr.part.model	3D model	3Dモデル	Modelo 3D
+sexcrandr.part.simple	None, drawn from its footprint	なし（フットプリントから描画）	No tiene, dibujada a partir de su huella
+sexcrandr.part.footprint	Footprint	フットプリント	Huella
 sexcrandr.launch	Launching SexyRendr studio window...	SexyRendr のスタジオウィンドウを開いています…	Abriendo la ventana del estudio de SexyRendr…
 sexcrandr.opened	Opened in SexyRendr	SexyRendr で開きました	Se abrió en SexyRendr
 sexcrandr.phone.title	SexyRendr	SexyRendr	SexyRendr
