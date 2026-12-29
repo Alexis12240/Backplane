@@ -82,6 +82,21 @@
 "wait": 6000
 },
 {
+"wait": 45000
+},
+{
+"mark": "5b-cerca"
+},
+{
+"wait": 50000
+},
+{
+"mark": "5c-lejos"
+},
+{
+"wait": 6000
+},
+{
 "click": "rail:Board"
 },
 {
