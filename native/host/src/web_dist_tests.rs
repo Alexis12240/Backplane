@@ -203,7 +203,8 @@ fn web_dist_is_fresh_and_meets_csp_and_size_budget() {
     //    the usage charts (assets/usage-chart.js, imported only when Settings, Accounts is opened),
     //    the 3D view's traced picture (assets/trace3d.js, imported only when a board is left still)
     //    and its geometry worker (assets/mesh-worker.js, started only by the 3D view),
-    //    the viewer pane (assets/viewer-pane.js, imported only when a pane is opened beside the thread)
+    //    the viewer pane (assets/viewer-pane.js, imported only when a pane is opened beside the thread),
+    //    the management strip and its panels (assets/mgmt.js, imported when a thread's project is first watched)
     //    and the standalone Browser WASM app (assets/wasm.js + assets/wasm.css, loaded only by wasm.html) are not
     //    part of what a normal hub page loads; each has a budget of its own, so none grows unnoticed.
     let gz = manifest["totalAssetGzipBytes"]
@@ -218,12 +219,14 @@ fn web_dist_is_fresh_and_meets_csp_and_size_budget() {
         + manifest["outputs"]["assets/wasm.css"]["gzipBytes"].as_u64().unwrap_or(0);
     let charts = manifest["outputs"]["assets/usage-chart.js"]["gzipBytes"].as_u64().unwrap_or(0);
     let viewer = manifest["outputs"]["assets/viewer-pane.js"]["gzipBytes"].as_u64().expect("the lazy viewer pane chunk");
+    let mgmt = manifest["outputs"]["assets/mgmt.js"]["gzipBytes"].as_u64().expect("the lazy management chunk");
     assert!(
-        gz - editor - kicad_editor - solid3d - trace3d - mesher - wasm - charts - viewer <= 450 * 1024,
-        "web bundle exceeds the 450 KB gz budget: {} bytes (editor {editor}, kicad-editor {kicad_editor}, solid3d {solid3d}, trace3d {trace3d}, mesh-worker {mesher}, wasm {wasm}, charts {charts}, viewer {viewer})",
-        gz - editor - kicad_editor - solid3d - trace3d - mesher - wasm - charts - viewer
+        gz - editor - kicad_editor - solid3d - trace3d - mesher - wasm - charts - viewer - mgmt <= 450 * 1024,
+        "web bundle exceeds the 450 KB gz budget: {} bytes (editor {editor}, kicad-editor {kicad_editor}, solid3d {solid3d}, trace3d {trace3d}, mesh-worker {mesher}, wasm {wasm}, charts {charts}, viewer {viewer}, mgmt {mgmt})",
+        gz - editor - kicad_editor - solid3d - trace3d - mesher - wasm - charts - viewer - mgmt
     );
     assert!(viewer <= 84 * 1024, "the lazy viewer pane chunk exceeds its 84 KB gz budget: {viewer} bytes");
+    assert!(mgmt <= 56 * 1024, "the lazy management chunk exceeds its 56 KB gz budget: {mgmt} bytes");
     assert!(charts <= 8 * 1024, "the lazy usage charts chunk exceeds its 8 KB gz budget: {charts} bytes");
     assert!(editor <= 320 * 1024, "the lazy Files editor chunk exceeds its 320 KB gz budget: {editor} bytes");
     assert!(kicad_editor <= 64 * 1024, "the lazy KiCad editor chunk exceeds its 64 KB gz budget: {kicad_editor} bytes");

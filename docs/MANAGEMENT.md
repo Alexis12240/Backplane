@@ -143,7 +143,7 @@ versions: [{rev, label, at}], against}`
   parts over their limit, the hottest first, what lacks a number last. A client always shows the temperature as an estimate.
 - `thermal`: the whole board's estimated temperature (`docs/kicad-thermal.md`), worked out from the watts of the parts in `heat` and the loss of the
   nets in `rows`; null while neither was asked about. A client always shows it as an estimate, with its range.
-- `cases`: circuits simulated on this board, healthy and with a fault (`kicad_sim`'s `case`, `docs/kicad-sim.md` "Cases on the board"): `{ask, rows: [{case,
+- `cases`: circuits simulated on this board, healthy and with a fault (`kicad_sim`'s `case`, `docs/kicad-sim.md` "Cases on the board"; `working`: how many are still being worked out, the nets come first): `{ask, rows: [{case,
   fault, base, note, tone, stale, past, nets: [{net, volts, was}], parts: [{ref, amps, watts, was_amps, was_watts}], more, limits: [{what, unit, value,
   least, most, source, over}], copper, copper_over, left_out: [{net, why}]}]}`. `was*` is the healthy circuit's; `watts` is what the part's pins take in,
   below zero for a supply. `show`, `forget` and `map` take `case` in place of `net`; its map is every net at once, on colours all the project's cases

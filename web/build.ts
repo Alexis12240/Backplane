@@ -518,6 +518,7 @@ async function buildInto(outDir: string): Promise<void> {
   const builds: Array<[readonly string[], string, Bun.BunPlugin[]?]> = [
     [entrypoints, i18nSource],
     [[join(SRC_DIR, "viewers/viewer-pane.ts")], i18nSource, [viewerSharedPlugin]],
+    [[join(SRC_DIR, "mgmt.ts")], i18nSource, [viewerSharedPlugin]],
     [[pair], buildI18nBundle(literalI18nKeys([pair])).source],
   ];
   if (existsSync(termEntry)) {
@@ -562,11 +563,11 @@ async function buildInto(outDir: string): Promise<void> {
       process.exit(1);
     }
   }
-  // a name the pane imports and app.js does not export would stop the pane from loading in the browser
+  // a name the pane or the management strip imports and app.js does not export would stop the pane from loading in the browser
   const given = new Set([...readFileSync(join(assetsDir, "app.js"), "utf8").matchAll(/export\s*\{([^}]*)\}/g)].flatMap((m) => m[1].split(",").map((x) => x.trim().split(/\s+as\s+/).pop())));
-  for (const m of readFileSync(join(assetsDir, "viewer-pane.js"), "utf8").matchAll(/import\s*\{([^}]*)\}\s*from\s*"\.\/app\.js"/g)) {
+  for (const chunk of ["viewer-pane.js", "mgmt.js"]) for (const m of readFileSync(join(assetsDir, chunk), "utf8").matchAll(/import\s*\{([^}]*)\}\s*from\s*"\.\/app\.js"/g)) {
     const missing = m[1].split(",").map((x) => x.trim().split(/\s+as\s+/)[0]).filter((n) => !given.has(n));
-    if (missing.length) { console.error(`viewer-pane.js imports from app.js what it does not export: ${missing.join(", ")}`); process.exit(1); }
+    if (missing.length) { console.error(`${chunk} imports from app.js what it does not export: ${missing.join(", ")}`); process.exit(1); }
   }
   for (const f of walkFiles(assetsDir)) {
     if (!f.endsWith(".js")) continue;
