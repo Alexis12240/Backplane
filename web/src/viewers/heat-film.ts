@@ -1,7 +1,7 @@
 /** How the board warms over time (`mgmt.power.film`, kicad/thermal.rs `film`), drawn on the 3D board, with its bar: play, the instant, what
  * happens by then in words, and the scale. The hub decides the instants, the colours, the numbers on the scale and what happens. */
 import { t } from "../i18n";
-import { valueAt, type HeatFilm } from "./heat-data";
+import { PLAYS, valueAt, type HeatFilm } from "./heat-data";
 export * from "./heat-data";
 
 /** What may happen to a part past its limit, by its kind (kicad/thermal_parts.rs `Kind`). */
@@ -29,16 +29,17 @@ export function saying(film: HeatFilm, s: number): string {
   return `${over} ${riskOf(e.of)}`.trim();
 }
 
-/** How long the whole film plays, s, and how many times faster it can go. */
-const PLAYS = 14;
+/** How many times faster than its own time (PLAYS) it can go. */
 const SPEEDS = [0.5, 1, 2, 4];
 
 /** How far the board turns to each side while the film plays, radians: enough to see that it is solid. */
 const SWAY = 0.28;
 export const turned = (way: number): number => SWAY * Math.sin(way * 2 * Math.PI);
 
-/** The bar under the 3D board. `show` draws an instant; `close` puts the board back as it was. */
-export function filmBar(film: HeatFilm, show: (s: number) => void, close: () => void, sway: (by: number) => void = () => {}): { el: HTMLElement; stop: () => void } {
+/** Whether the smoke is drawn: what the person said last, for every film of this page. */
+let smokes = true;
+/** The bar under the 3D board. `show` draws an instant; `smoke` puts the smoke over the parts past a limit or takes it away; `close` puts the board back as it was. */
+export function filmBar(film: HeatFilm, show: (s: number) => void, close: () => void, sway: (by: number) => void = () => {}, smoke: (on: boolean) => void = () => {}): { el: HTMLElement; stop: () => void } {
   const make = <K extends keyof HTMLElementTagNameMap>(tag: K, cls: string, id = ""): HTMLElementTagNameMap[K] => {
     const e = document.createElement(tag);
     e.className = cls;
@@ -52,6 +53,11 @@ export function filmBar(film: HeatFilm, show: (s: number) => void, close: () => 
   const pace = make("button", "bp-v-btn bp-v-film-pace", "heat-film-speed");
   pace.type = "button";
   let speed = 1;
+  const over = film.events.some((e) => e.kind === "limit"), puff = make("button", "bp-v-btn", "heat-film-smoke");
+  puff.type = "button"; puff.textContent = t("gpui.mgmt.thermal.film.smoke", "Smoke");
+  const puffed = (): void => { puff.classList.toggle("is-active", smokes); puff.setAttribute("aria-pressed", String(smokes)); smoke(smokes); };
+  puffed();
+  puff.addEventListener("click", () => { smokes = !smokes; puffed(); noted(); });
   const paced = (): void => {
     pace.textContent = `${speed}×`;
     pace.title = t("gpui.mgmt.thermal.film.speed", "Speed");
@@ -74,10 +80,12 @@ export function filmBar(film: HeatFilm, show: (s: number) => void, close: () => 
     scale.append(n);
   }
   const top = make("div", "bp-v-film-row"), under = make("div", "bp-v-film-row"), notes = make("div", "bp-v-film-note");
-  top.append(play, pace, way, shut);
+  top.append(play, pace, way, ...(over ? [puff] : []), shut);
   under.append(when, hot, said, scale);
-  notes.textContent = t("gpui.mgmt.thermal.film.note", "Estimate, not a measurement. Limits are typical of each kind of part: check the datasheet.")
-    + (film.no_mass.length ? " " + t("gpui.mgmt.thermal.film.nomass", "No 3D model, so their size is a guess: {what}", { what: film.no_mass.join(", ") }) : "");
+  const noted = (): void => { notes.textContent = t("gpui.mgmt.thermal.film.note", "Estimate, not a measurement. Limits are typical of each kind of part: check the datasheet.")
+    + (film.no_mass.length ? " " + t("gpui.mgmt.thermal.film.nomass", "No 3D model, so their size is a guess: {what}", { what: film.no_mass.join(", ") }) : "")
+    + (over && smokes ? " " + t("gpui.mgmt.thermal.film.smoke.note", "The smoke is an illustration of which part passed its limit, not a prediction that it will smoke.") : ""); };
+  noted();
   el.append(top, under, notes);
 
   let at = 0, frame = 0, last = 0;

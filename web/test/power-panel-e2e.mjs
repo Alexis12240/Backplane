@@ -91,7 +91,7 @@ try {
       step('the hub worked the rows out', { rows: rows.map(r => ({ net: r.net, status: r.status, drop_mv: r.drop_mv, loss_w: r.loss_w, load: r.load, reason: r.reason })) });
 
       await withBrowser(tls, async (context, origin) => {
-        for (const [file, type] of [['app.js', 'application/javascript'], ['viewer-pane.js', 'application/javascript'], ['solid3d.js', 'application/javascript'], ['style.css', 'text/css']]) {
+        for (const [file, type] of [['app.js', 'application/javascript'], ['viewer-pane.js', 'application/javascript'], ['solid3d.js', 'application/javascript'], ['trace3d.js', 'application/javascript'], ['mesh-worker.js', 'application/javascript'], ['style.css', 'text/css']]) {
           const body = await fs.readFile(new URL('assets/' + file, DIST));
           await context.route(u => new URL(u).pathname === '/assets/' + file, r => r.fulfill({ status: 200, contentType: type, body }));
         }
@@ -190,6 +190,7 @@ try {
           // how the board warms, played on the 3D view: the picture changes with the time, and closing it leaves the board as it is
           await tid('mgmt-power-film').click(); await tid('viewer-heat-film').waitFor({ timeout: 300000 }); // (a test build of the hub is slow at it)
           await tid('heat-film-play').click(); await Bun.sleep(4000);
+          if (await tid('solid-rays').evaluate(e => e.classList.contains('is-active'))) await tid('solid-rays').click(); // (the traced picture keeps changing while it settles)
           const stage = await tid('viewer-pane').locator('canvas').first().boundingBox();
           const solid = { screenshot: () => page.screenshot({ clip: { ...stage, height: stage.height * 0.7 } }) }; // (above the film's bar)
           const at = async way => { await tid('heat-film-time').evaluate((e, w) => { e.value = String(w); e.dispatchEvent(new Event('input')); }, way); await Bun.sleep(400); return solid.screenshot(); };

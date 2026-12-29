@@ -5568,6 +5568,8 @@ gpui.mgmt.thermal.assumed	Estimate, not a measurement: still air, and no heatsin
 gpui.mgmt.thermal.film	Watch it warm up	温まる様子を見る	Ver cómo se calienta
 gpui.mgmt.thermal.film.working	Working it out…	計算中…	Calculando…
 gpui.mgmt.thermal.film.play	Play	再生	Reproducir
+gpui.mgmt.thermal.film.smoke	Smoke	煙	Humo
+gpui.mgmt.thermal.film.smoke.note	The smoke is an illustration of which part passed its limit, not a prediction that it will smoke.	煙はどの部品が限界を超えたかを示すイラストで、煙が出るという予測ではありません。	El humo ilustra qué pieza pasó su límite; no predice que vaya a humear.
 gpui.mgmt.thermal.film.speed	Speed	速度	Velocidad
 gpui.mgmt.thermal.film.pause	Pause	一時停止	Pausa
 gpui.mgmt.thermal.film.time	Simulated time	シミュレーション時間	Tiempo simulado
@@ -7307,6 +7309,8 @@ export10.why.report	KiCad did not write a valid compatibility report.	KiCadが�
 export10.why.timeout	KiCad export timed out after ten minutes. Its export folder stays locked until the command exits.	KiCadのエクスポートが10分でタイムアウトしました。コマンドが終わるまで、エクスポート用フォルダーはロックされたままです。	La exportación de KiCad superó los diez minutos. Su carpeta queda bloqueada hasta que termine el comando.
 export10.why.nowhere	The export did not say where it wrote the copy.	エクスポートがコピーの保存先を返しませんでした。	La exportación no indicó dónde escribió la copia.
 export10.why.runtime	KiCad 10 export needs a healthy Backplane KiCad runtime with export-v10 capability.	KiCad 10へのエクスポートには、export-v10に対応した正常なBackplane用KiCadが必要です。	La exportación para KiCad 10 necesita un KiCad de Backplane en buen estado y compatible con export-v10.
+viewer.rays	Ray traced	レイトレーシング	Trazado de rayos
+viewer.rays.tip	When the view is left still, follow its light ray by ray	表示を止めると、光を一本ずつ追って描画します	Al dejar la vista quieta, seguir su luz rayo por rayo
 """#
 
     /// thread.count = {n, plural, one {# thread} other {# threads}}

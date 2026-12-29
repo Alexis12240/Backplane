@@ -38,3 +38,5 @@ pub mod raster;
 pub mod solid;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod solid_gpu;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub mod raystudio;

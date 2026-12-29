@@ -19,6 +19,61 @@ through 3; 0: not said). `solid3d.ts`, `solid.wgsl` and `raster.rs` have the sam
 Without `looks` (the board itself, an older hub) a surface goes by its colour alone, as below. The phone apps do not read `looks` yet and go by the
 colour.
 
+## The picture: moving and left still (web and desktop)
+
+Both are lit by one studio (`web/src/viewers/studio-light.ts`): softboxes far enough away to be directions, over a dim room, on the side of the board that
+is looked at. The studio is made up in the shader, not a photograph. What a surface is to light is one text too (`surface.ts`), and so is the tone
+(`tone.ts`: Khronos' PBR Neutral, then a little contrast; the backdrop and a heat scale's colours come out as the colours they are).
+
+**While it moves** (`moving.ts`, `solid3d.ts`): three lamps throw soft shadows, wider the farther the thing that throws them (four 2048 maps, drawn again
+only when a part comes or the board is turned over); the softboxes and the room are mirrored by how rough a surface is; corners are dark; a glossy
+surface mirrors what is on the screen; the board stands over a table that takes its shadow and mirrors it. When frames take over 45 ms ten times in a turn
+of the board, the corners, the mirrors and the smoothing of edges go, and if that is not enough the frames in between do.
+
+**Left still** for a fifth of a second (`trace3d.ts`, a chunk of its own that loads then): the light is followed ray by ray in the page's own WebGL2, no
+hub, KiCad or graphics card on the hub needed. Light bounces (six turns), parts mirror and colour each other, light goes a little into a pale plastic or a
+ceramic, bends into glass and an LED's lens and is clouded there, part of it goes through the solder mask to the copper, and a real edge is rounded by
+0.045 mm so it catches the light. It adds a sample a pixel at a time in tiles that take under a frame, is shown over the moving view from the fourth on,
+cleaned of grain by how uncertain each pixel still is, and stops for good at 256. A move drops it at once. "Ray traced" in the view's bar turns it off and on; by
+itself it stays off where a sample takes over 0.6 s (a machine without a graphics card). It traces the heat film's picture too, where a hot surface is seen in
+the scale's colour and lights nothing about it. The triangles are found by a tree of boxes built in the worker (`trace-bvh.ts`).
+
+**The desktop app** has both pictures too, in Vulkan (`native/gpui/src/viewers/raystudio.rs` and the three `raystudio*.wgsl`: the web's files told in WGSL, so a
+change to one is made to the other). `BACKPLANE_SOLID_STUDIO=off` leaves them out, `on` keeps them however slow. Three things stay as they were: `solid.wgsl` for
+a GPU that takes over 90 ms a picture four times in a row (first the corners and mirrors go, then the studio), `raster.rs` for a machine without one, and macOS,
+which draws with `raster.rs`. A part that fades in, and a drag, are never traced.
+
+It is a picture, not a calculation: nothing reads it. SexyRendr (`native/sexcrandr_wgpu`) is the other renderer; it needs KiCad and a graphics card where the
+hub runs and is not in the published packages. The older page renderer of `viewer-pathtrace.md` went with the JavaScript client.
+
+### Smoke in the heat film
+
+When a part passes its limit in the film of how the board warms, smoke and a few sparks rise from it: a sign that says which part and from when. It is an
+**illustration, not a prediction**: a part over its limit need not smoke, nothing works out how it would, and the film's bar says so next to the estimate's own
+note while it is on ("Smoke" there takes it away). What is true in it is the part, the moment and the side of the board, which are the hub's
+(`events` of `mgmt.power.film`, kind `limit`); its shape, colour, height and speed are made up.
+
+It is a volume the view's light is followed through in the last pass (`smoke.ts`, `raystudio_moving.wgsl` `smoked`): procedural noise that rises, 42 steps a pixel
+where it is, darker where more of it stands before the key lamp, behind what is nearer. Its clock is the bar's, so it stands still when the film does and an instant
+always looks the same. At most six parts smoke, only on the side that is seen. The traced picture has none, so a view with smoke is not traced; nor is there any where the
+view is drawn plainly (no GPU), and the desktop then offers no "Smoke".
+
+### Where the numbers are from
+
+| What | Value | From |
+| --- | --- | --- |
+| Gold, copper: light given back head on, linear sRGB | 1.0, 0.737, 0.363; 0.952, 0.630, 0.519 | n and k of Johnson and Christy, Phys. Rev. B 6, 4370 (1972) |
+| Aluminium | 0.907, 0.916, 0.922 | Rakic, Appl. Opt. 34, 4755 (1995) |
+| Steel, as iron | 0.531, 0.514, 0.494 | Johnson and Christy, Phys. Rev. B 9, 5056 (1974) |
+| Tin | 0.828 | Golovashkin and Motulevich, Sov. Phys. JETP 19, 310 (1964), at 730 nm, its nearest figure to what is seen; taken as grey |
+| Plastic | n 1.585 | polycarbonate, Sultanova et al., Acta Phys. Pol. A 116, 585 (2009) |
+| Ceramic | n 1.77 | alumina (sapphire), Malitson and Dodge (1972) |
+| Glass | n 1.517, drawn with 1.52 | N-BK7, SCHOTT data sheet |
+
+All read from refractiveindex.info's public-domain tables; the metals are ((n-1)^2+k^2)/((n+1)^2+k^2) weighed over 390 to 730 nm by the CIE 1931 observer (the
+fit of Wyman, Sloan and Shirley, 2013) under an equal-energy light. **Supposed**, with no source: the epoxy lens, the coats and the solder mask at n 1.52, how
+much air has browned bare copper, every roughness, grain and waviness, how deep light goes into a body, how a lens is tinted and clouded, and the lamps.
+
 > Paths under `src/` below (`src/core`, `src/server`, `src/web`, `src/mobile`, `src/app`) name the Bend JS tree, removed from this checkout (tag `main-bend-final`). Where the current Rust code for each is, is unverified; look under `native/host/src/` and `native/gpui/`.
 
 `src/web/solid.js` draws the actual Solid triangles; `solid-materials.js` supplies
@@ -145,3 +200,12 @@ frames took 24.0–25.2 ms and lens frames 20.0–20.6 ms; those short wall-cloc
 samples include rasterization/readback and do not isolate GPU time. The lens
 path also omits MSAA, so its relative timing is not a quality-equivalent speedup.
 See `viewer-loading.md` for progressive geometry and input-latency evidence.
+
+## How finely a part is drawn
+
+- A part's mesh goes out in 0.1 µm integers and its placement takes them to the board's 10 µm (`pcb3d/stream.rs` `FINE`). On the board's own
+  grid the rounded edges of an 0402 or an oscillator collapsed or turned over.
+- Each face of the STEP is shaded by itself, so a flat lid stays flat beside its rounded edge.
+- The apps take a fixed number of triangles for a board and its parts (`APPS_TRIS`). A part goes as it was meshed while it fits (`fits`); else
+  as a coarser copy that stays closed (`coarser`); else as a box. A board with more than 40 parts keeps to 480,000 triangles of its own
+  (`MOST_TRIS_WITH_SOME`), over 150 parts to 380,000: past that its tracks lose their raised edges under the mask before its parts lose detail.
