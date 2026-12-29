@@ -115,6 +115,30 @@
 "wait": 15000
 },
 {
+"open_settings": true
+},
+{
+"wait": 2500
+},
+{
+"click": "set-nav:appearance"
+},
+{
+"wait": 2500
+},
+{
+"mark": "5e-ajustes"
+},
+{
+"wait": 8000
+},
+{
+"click": "ui:Settings"
+},
+{
+"wait": 2000
+},
+{
 "click": "rail:Board"
 },
 {
