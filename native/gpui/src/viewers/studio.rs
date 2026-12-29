@@ -606,7 +606,9 @@ impl ChildPane {
     }
 
     fn tick(&mut self) -> bool {
-        if !matches!(self.child.try_wait(), Ok(None)) {
+        let state = self.child.try_wait();
+        if !matches!(state, Ok(None)) {
+            eprintln!("SexyRendr ended after {:?}: {state:?}", self.started.elapsed());
             return false;
         }
         if self.frame.is_none() && self.container != 0 {
@@ -948,6 +950,9 @@ impl Backplane {
         st.request = 0;
         let r = &reply["result"];
         let phase = r["phase"].as_str().unwrap_or_default();
+        if phase.is_empty() {
+            eprintln!("SexyRendr: {}", reply["error"].as_str().unwrap_or("no answer"));
+        }
         if let Some(job) = r["job"].as_str() {
             st.job = job.into();
         }

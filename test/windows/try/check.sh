@@ -26,7 +26,8 @@ time timeout 400 app/sexcrandr-venv/Scripts/python.exe -I app/sexcrandr-py/cli.p
 tail -c 1500 prep.txt; head -c 600 prep.json; echo
 scene=$(app/sexcrandr-venv/Scripts/python.exe -I -c "import json,sys; l=[x for x in open('prep.json',encoding='utf-8') if x.startswith('{')][-1]; d=json.loads(l); print(next(v for v in d.values() if isinstance(v,str) and v.endswith('.json')))")
 time timeout 400 app/backplane-sexcrandr.exe --scene "$scene" --assets app/sexcrandr-assets --headless --out "$(cygpath -w "$shots/5-sexyrendr.png")" --shot hero --width 1600 --height 900 --samples 16 > draw.txt 2>&1; echo "draw: $?"; tail -30 draw.txt | cut -c1-300
-cp client.log datos/hub.log "$shots/"; echo '--- hub'; tail -60 datos/hub.log | cut -c1-300; echo '--- window'; grep -E '"event":"(first_frame|usable|gpu)"' client.log | cut -c1-300
+(sleep 100; echo quit) | timeout 110 app/backplane-sexcrandr.exe --scene "$scene" --assets app/sexcrandr-assets --width 960 --height 640 --serve --raw > serve.bin 2> serve.txt; echo "serve: $?"; ls -la serve.bin; tail -20 serve.txt | cut -c1-300; grep -a -o "^[a-z]* [0-9 ]*[a-z]*$" serve.bin | head
+cp client.log datos/hub.log "$shots/"; echo '--- hub'; tail -60 datos/hub.log | cut -c1-300; echo '--- window'; grep -E 'SexyRendr|"event":"(first_frame|usable|gpu)"' client.log | cut -c1-300
 grep -q '"event":"usable"' client.log || fail "never usable"
 grep -E '"found":false' client.log | cut -c1-200 && echo "::warning::a control of the walk was not there"
 exit 0
