@@ -21,7 +21,7 @@ struct alignas(16) HeatUbo {
     float board[4];  // bottom and top faces, mm; the board's diagonal, mm; how many shades
     uint32_t size[4]; // cells across and down; the part grid across and down
     float smoke[kPlumes][4];  // where a plume begins, mm in the world, and how wide it is there
-    float burned[kPlumes][4]; // seconds it has burned, the film's clock
+    float burned[kPlumes][4]; // seconds it has burned, the film's clock, the sample
 };
 
 std::vector<uint8_t> base64(const std::string& text) {
@@ -277,6 +277,7 @@ void HeatLayer::sample(const WgpuContext& ctx, WGPUCommandEncoder enc, const sex
             u.smoke[n][0] = from.x * 1000.0f; u.smoke[n][1] = from.y * 1000.0f; u.smoke[n][2] = from.z * 1000.0f;
             u.smoke[n][3] = std::clamp(width, 0.5f, 5.0f);
             u.burned[n][0] = burned; u.burned[n][1] = clock;
+            u.burned[n][2] = float(frame.sample % 1024); // each sample looks between the last ones, so their grain cancels
             ++n;
         }
     }
