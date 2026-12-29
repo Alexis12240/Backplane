@@ -65,17 +65,20 @@ object PowerState {
     /** the board they are of, by its digest */
     var board = ""
     private var of: JSONObject? = null
-    fun clearMap() { want = null; plain = null; asking = false; of = null; closeFilm() }
+    /** the entry pressed while the hub was still working it out: shown when it is ready, unless something else is looked at first */
+    var next by mutableStateOf("")
+    fun clearMap() { next = ""; want = null; plain = null; asking = false; of = null; closeFilm() }
     fun closeFilm() { film = null; filming = false; playing = false; way = 0.0; filmAsk++ }
     private var filmAsk = 0
     fun clear() { clearMap(); sel = null; said = "" }
     /** A press on a map's button: that map, or none when it is the one on. */
-    suspend fun toggle(w: Power.Want, d: JSONObject) { closeFilm(); if (want == w) { clearMap(); return }; want = w; ask(d) }
+    suspend fun toggle(w: Power.Want, d: JSONObject) { next = ""; closeFilm(); if (want == w) { clearMap(); return }; want = w; ask(d) }
     /** The panel's data came anew: the map is asked for again (the one on show stays until then), or goes when what it is of has gone. */
     suspend fun follow(d: JSONObject) { val w = want ?: return; if (of === d || (w.case.isNotEmpty() && Power.working(d))) return; if (!Power.has(d, w)) { clearMap(); return }; ask(d)
         if ((film?.of ?: return) != Power.str(d.optJSONObject("thermal"), "id")) askFilm() }
     /** The film over the temperature's map, or away with it. `still`: it opens at its end and waits (the system asks for no motion). */
     suspend fun film(d: JSONObject, still: Boolean) {
+        next = ""
         if (film != null || filming) { closeFilm(); return }
         val w = Power.Want("", "", "temperature")
         filming = true
@@ -173,17 +176,21 @@ internal fun PowerPanel() {
     val start = { st: JSONObject -> val w = Power.wantOf(st)
         when {
             Power.str(st, "state") == "ask" -> ask(Power.startAsk(d, st))
-            Power.str(st, "state") != "ready" -> {}
+            Power.str(st, "state") != "ready" -> { val id = Power.str(st, "id"); val again = PowerState.next == id; PowerState.clear(); if (!again) PowerState.next = id }
             w.kind == "film" -> run { PowerState.film(d, still) }
             else -> { PowerState.sel = if (want == w && PowerState.film == null) null else if (w.case.isNotEmpty()) "case" to w.case else if (w.net.isNotEmpty()) "net" to w.net else null
                 map(w); if (PowerState.sel != null) run { DataClient.powerCall("show", if (w.case.isNotEmpty()) "case" else "net", w.case + w.net) } }
         } }
+    LaunchedEffect(d) { // the one pressed too early
+        val st = Mgmt.objs(d.optJSONArray("starts")).firstOrNull { Power.str(it, "id") == PowerState.next } ?: return@LaunchedEffect
+        if (Power.str(st, "state") != "working") { PowerState.next = ""; if (Power.str(st, "state") == "ready") start(st) }
+    }
     LazyColumn(Modifier.fillMaxSize().testTag("mgmt.power.rows")) {
         val starts = Mgmt.objs(d.optJSONArray("starts"))
         if (starts.isNotEmpty()) item(key = "starts") {
             Head(Msg.gpui_mgmt_start_title)
             starts.forEach { st -> val (title, under) = Power.startWords(st); val film = Power.str(st, "kind") == "film"
-                Press(if (film) PowerState.film != null else want == Power.wantOf(st) && PowerState.film == null, "mgmt.start.${Power.str(st, "id")}", { start(st) }) {
+                Press(PowerState.next == Power.str(st, "id") || if (film) PowerState.film != null else want == Power.wantOf(st) && PowerState.film == null, "mgmt.start.${Power.str(st, "id")}", { start(st) }) {
                     DText(title, dcs.onSurface, 14, lines = 1)
                     DText(if (film && PowerState.filming) Msg.gpui_mgmt_thermal_film_working else under, if (Power.str(st, "state") == "ready") ink(Power.str(st, "tone"), dcs.onSurfaceVariant) else dfaint, 12, lines = 2)
                 }

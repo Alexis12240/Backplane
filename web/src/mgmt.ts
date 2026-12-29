@@ -404,6 +404,7 @@ export class MgmtStrip {
     }
     if (changed) this.render();
     this.keepPowerMap();
+    this.showNextStart();
   }
 
   private getStateInfo(): MgmtStateInfo | null {
@@ -3005,7 +3006,8 @@ export class MgmtStrip {
     box.appendChild(span("", t("gpui.mgmt.start.title", "What do you want to see?")));
     for (const s of starts) {
       const busy = s.state === "working" || (s.id === "film" && this.filmAsked);
-      const on = startOn(s, this.powerMap);
+      const next = this.startNext === s.id;
+      const on = next || startOn(s, this.powerMap);
       const [icon, title] = {
         fault: ["circle-alert", t("gpui.mgmt.start.fault", "What happens if something fails")],
         voltage: ["zap", t("gpui.mgmt.start.voltage", "Voltage on the board")],
@@ -3024,13 +3026,21 @@ export class MgmtStrip {
       btn.className = "bp-power-start" + (on ? " active" : "") + (s.state === "ready" ? "" : " faint");
       btn.setAttribute("data-testid", `mgmt-start-${s.id}`);
       btn.setAttribute("aria-pressed", String(on));
-      btn.disabled = busy;
+      btn.disabled = busy && s.state !== "working";
       const words = document.createElement("span");
       words.className = "bp-power-start-words";
       words.append(span("", title), span(`bp-power-start-under${s.state === "ready" && s.tone ? ` bp-tone-${s.tone}` : ""}`, under));
       btn.append(makeIcon(icon), words);
       btn.addEventListener("click", () => {
         if (s.state === "ask") { const text = startAsk(d, s); if (text) this.cb.onSendText(text); return; }
+        if (s.state === "working") {
+          // kept, and shown as soon as it is worked out
+          this.powerCase = this.powerNet = this.heatPart = "";
+          this.setPowerMap(null);
+          this.startNext = next ? "" : s.id;
+          this.render();
+          return;
+        }
         if (!s.kind) return;
         if (s.kind === "film") {
           // it plays on the 3D page, where a flat map would only be a light left on in this list
@@ -3306,6 +3316,7 @@ export class MgmtStrip {
 
   /** Asks the hub for a net's map and hands it to the board views, or takes it away. */
   private setPowerMap(want: { net: string; case?: string; kind: NetMap["kind"] } | null): void {
+    this.startNext = "";
     if (!want) {
       if (this.powerMap) this.cb.onNetMap?.(null);
       this.powerMap = null;
@@ -3330,6 +3341,7 @@ export class MgmtStrip {
   /** The temperature a film is of, by what it says: the panel's data comes again for other reasons, too. */
   private warmth(): string { const v = this.getPanelData<PowerInfo>("power")?.thermal; return v?.id ?? JSON.stringify(v ?? null); }
   private askFilm(): void {
+    this.startNext = "";
     this.filmAsked = true;
     this.powerStatus = "";
     this.render();
@@ -3339,6 +3351,17 @@ export class MgmtStrip {
       const fits = [of, film.of ?? of];
       if (fits.includes(this.warmth())) { this.filmOf = fits; this.cb.onHeatFilm?.(film); }
     }).catch((e) => { this.powerStatus = e instanceof Error ? e.message : String(e); }).finally(() => { this.filmAsked = false; this.render(); });
+  }
+
+  /** The entry pressed while the hub was still working it out; anything else looked at first lets it go (`setPowerMap`). */
+  private startNext = "";
+  private showNextStart(): void {
+    if (!this.startNext) return;
+    const now = this.getPanelData<PowerInfo>("power")?.starts?.find((s) => s.id === this.startNext);
+    if (!now || now.state === "working") return;
+    this.startNext = "";
+    this.render(); // (its light goes out first: a press on a lit one takes the map off)
+    if (now.state === "ready") this.panelEl.querySelector<HTMLElement>(`[data-testid="mgmt-start-${now.id}"]`)?.click();
   }
 
   /** The map follows the panel: gone with it, and asked for again when the hub worked the nets out anew. */

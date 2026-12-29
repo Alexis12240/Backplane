@@ -357,6 +357,7 @@ pub fn host(app: &mut Backplane, page: AnyElement, window: &mut Window, cx: &mut
             if st["open"] != "power" { set(app, toggled(&st, "power"), json!({"open": "power"}), cx) }
         } else if at.elapsed() > Duration::from_secs(20) { app.screens.mgmt.sim_next = None }
     }
+    super::mgmt_power::start_next(app, cx);
     let st = app.screens.mgmt.state();
     let panels: Vec<(String, String)> = st["panels"].as_array().into_iter().flatten().map(|p| (p["id"].as_str().unwrap_or("").to_string(), p["label"].as_str().unwrap_or("").to_string())).collect();
     if panels.is_empty() { return page }

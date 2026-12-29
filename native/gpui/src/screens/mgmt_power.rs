@@ -70,11 +70,15 @@ fn select_case(app: &mut Backplane, name: &str, cx: &mut Context<Backplane>) {
     app.ui_epoch += 1; cx.notify();
 }
 /// What the panel offers first (the hub's `starts`), pressed: what it shows is shown, on a page that can draw it, or the agent is asked for it.
-/// Pressed again, a map goes.
+/// Pressed again, a map goes. One still being worked out is kept, and shown when it is ready (`start_next`).
 fn start(app: &mut Backplane, id: &str, cx: &mut Context<Backplane>) {
     let d = app.screens.mgmt.data("power");
     let Some(st) = d["starts"].as_array().into_iter().flatten().find(|x| x["id"] == id).cloned() else { return };
-    match s(&st, "state") { "ready" => {} "ask" => return ask(app, s(match s(&st, "ask") { "cases" => &d["cases"], "heat" => &d["heat"], _ => &d }, "ask").to_string(), cx), _ => return }
+    match s(&st, "state") { "ready" => {} "ask" => return ask(app, s(match s(&st, "ask") { "cases" => &d["cases"], "heat" => &d["heat"], _ => &d }, "ask").to_string(), cx), _ => {
+        let next = if app.screens.mgmt.power_map.next == id { String::new() } else { id.to_string() };
+        app.screens.mgmt.power_sel = None; app.screens.mgmt.power_map = Default::default(); app.screens.mgmt.power_map.next = next;
+        app.ui_epoch += 1; cx.notify(); return
+    } }
     let (case, net, kind) = (s(&st, "case"), s(&st, "net"), s(&st, "kind"));
     if kind == "film" {
         // it plays on the 3D page, where a flat map would only be a light left on in this list
@@ -92,6 +96,19 @@ fn start(app: &mut Backplane, id: &str, cx: &mut Context<Backplane>) {
         if let Some((k, n)) = of { call(app, "mgmt.power.show", k, n) }
     }
     app.ui_epoch += 1; cx.notify();
+}
+/// What becomes of an entry kept while the hub works it out: `None` still waits, `Some(true)` is shown now, `Some(false)` came to nothing.
+fn start_ready(d: &Value, id: &str) -> Option<bool> {
+    if d.is_null() { return None }
+    match d["starts"].as_array().into_iter().flatten().find(|x| x["id"] == id).map(|x| s(x, "state")) { Some("working") => None, Some("ready") => Some(true), _ => Some(false) }
+}
+/// Called as the panel is drawn: the entry pressed too early is shown as soon as there is something to show.
+pub(super) fn start_next(app: &mut Backplane, cx: &mut Context<Backplane>) {
+    if app.screens.mgmt.power_map.next.is_empty() { return }
+    let Some(show) = start_ready(&app.screens.mgmt.data("power"), &app.screens.mgmt.power_map.next) else { return };
+    let id = std::mem::take(&mut app.screens.mgmt.power_map.next);
+    // (after this frame: it can change the page that is being drawn)
+    if show { cx.spawn(async move |this, cx| { let _ = this.update(cx, |this, cx| start(this, &id, cx)); }).detach() }
 }
 /// Whether the map on is the one this entry shows.
 fn start_on(st: &Value, on: Option<&super::netmap::Want>) -> bool { on.is_some_and(|w| w.case == s(st, "case") && w.net == s(st, "net") && w.kind == s(st, "kind")) }
@@ -121,7 +138,7 @@ fn start_words(st: &Value, busy: bool) -> (&'static str, String, String) {
     (icon, tf(title, &[]), under)
 }
 /// What there is to see, at the head of the panel.
-fn starts(mut list: Stateful<Div>, d: &Value, on: Option<&super::netmap::Want>, film: bool, asked: bool, light: bool, cx: &mut Context<Backplane>) -> Stateful<Div> {
+fn starts(mut list: Stateful<Div>, d: &Value, on: Option<&super::netmap::Want>, next: &str, film: bool, asked: bool, light: bool, cx: &mut Context<Backplane>) -> Stateful<Div> {
     let c = |n: &str| theme::color(light, n);
     let rows: Vec<Value> = d["starts"].as_array().cloned().unwrap_or_default();
     if rows.is_empty() { return list }
@@ -129,7 +146,7 @@ fn starts(mut list: Stateful<Div>, d: &Value, on: Option<&super::netmap::Want>, 
     let mut col = div().flex_shrink_0().flex().flex_col().gap_1().px_2().pb_2().border_b_1().border_color(c("rule"));
     for st in &rows {
         let id = s(st, "id").to_string();
-        let (lit, ready) = (start_on(st, on) || film && id == "film", s(st, "state") == "ready");
+        let (lit, ready) = (start_on(st, on) || film && id == "film" || next == id, s(st, "state") == "ready");
         let (icon, title, under) = start_words(st, asked && id == "film");
         let tone = if !ready { "faint" } else { match s(st, "tone") { "bad" => "bad", "warn" => "warn", _ => "dim" } };
         col = col.child(crate::ui::with_rect(div().id(SharedString::from(format!("power-start-{id}"))), { let id = id.clone(); move || format!("mgmt:start:{id}") })
@@ -209,6 +226,7 @@ pub fn act(app: &mut Backplane, a: &str, cx: &mut Context<Backplane>) {
 }
 /// How the board warms, asked of the hub; it is played on the 3D page when it comes.
 fn film(app: &mut Backplane) {
+    app.screens.mgmt.power_map.next.clear();
     let project = app.screens.mgmt.project.clone();
     app.screens.mgmt.power_film = Some((vec![app.screens.mgmt.data("power")["thermal"]["id"].clone()], project.clone(), None));
     let _ = app.tx.try_send(Command::Rpc("mgmt.power.film".into(), Secret(json!({"project": project})), "power-film"));
@@ -498,7 +516,7 @@ pub fn body(app: &mut Backplane, d: &Value, light: bool, cx: &mut Context<Backpl
     let picked = |of: &str| sel.as_ref().filter(|x| x.0 == of).map(|x| x.1.as_str());
     // what a fault does stands over the nets once there is a case; until then it is an offer at the foot
     let (faults, kicad) = (d["cases"]["rows"].as_array().is_some_and(|r| !r.is_empty()), app.screens.kicad.is_some());
-    list = starts(list, d, app.screens.mgmt.power_map.want.as_ref(), film_on(app), asked, light, cx);
+    list = starts(list, d, app.screens.mgmt.power_map.want.as_ref(), &app.screens.mgmt.power_map.next, film_on(app), asked, light, cx);
     if faults { list = cases(list, &d["cases"], picked("case"), map.as_deref(), kicad, light, cx) }
     if rows.is_empty() { list = list.child(div().px_2().py_2().text_color(c("faint")).child(tf("gpui.mgmt.power.none", &[]))) }
     else { list = list.child(div().flex_shrink_0().flex().items_center().gap_2().px_2().h(crate::scale::tpx(22.)).border_b_1().border_color(c("line")).text_size(crate::scale::tpx(11.)).text_color(c("dim"))
@@ -544,6 +562,11 @@ mod tests {
     #[test] fn power_a_map_asked_for_goes_to_a_page_that_draws_it() {
         let v = |open: &str| json!({"open": open});
         assert_eq!(["board", "split", "schematic", "3d", "files"].map(|o| (draws(&v(o), false), draws(&v(o), true))), [(true, true), (true, true), (false, true), (false, false), (false, false)]);
+    }
+    #[test] fn power_an_entry_pressed_too_early_waits_for_its_map() {
+        let d = |state: &str| json!({"starts": [{"id": "fault", "state": state}]});
+        assert_eq!(["working", "ready", "ask"].map(|x| start_ready(&d(x), "fault")), [None, Some(true), Some(false)]);
+        assert_eq!((start_ready(&Value::Null, "fault"), start_ready(&json!({}), "fault")), (None, Some(false)));
     }
     #[test] fn power_an_entry_says_what_a_press_shows() {
         crate::i18n::with_lang("en", || {

@@ -94,7 +94,7 @@ try {
       step('the hub worked the rows out', { rows: rows.map(r => ({ net: r.net, status: r.status, drop_mv: r.drop_mv, loss_w: r.loss_w, load: r.load, reason: r.reason })) });
 
       await withBrowser(tls, async (context, origin) => {
-        for (const [file, type] of [['app.js', 'application/javascript'], ['viewer-pane.js', 'application/javascript'], ['solid3d.js', 'application/javascript'], ['trace3d.js', 'application/javascript'], ['mesh-worker.js', 'application/javascript'], ['style.css', 'text/css']]) {
+        for (const [file, type] of [['app.js', 'application/javascript'], ['mgmt.js', 'application/javascript'], ['viewer-pane.js', 'application/javascript'], ['solid3d.js', 'application/javascript'], ['trace3d.js', 'application/javascript'], ['mesh-worker.js', 'application/javascript'], ['style.css', 'text/css']]) {
           const body = await fs.readFile(new URL('assets/' + file, DIST));
           await context.route(u => new URL(u).pathname === '/assets/' + file, r => r.fulfill({ status: 200, contentType: type, body }));
         }
@@ -134,6 +134,16 @@ try {
             assert.deepEqual(await lights(), [id]); await Bun.sleep(500); await shot('1-' + id);
           }
           await tid('mgmt-start-heat').click(); await Bun.sleep(500); assert.deepEqual(await lights(), []);
+          // pressed while the hub works it out (here: the page is told so until `held` ends): kept, and shown when it is ready
+          await page.evaluate(() => { window.held = true; const parse = JSON.parse; const hold = v => { if (window.held && v && typeof v === 'object') { if (Array.isArray(v.starts)) v.starts = v.starts.map(s => s.id === 'voltage' ? { id: s.id, state: 'working' } : s); else Object.values(v).forEach(hold); } return v; }; JSON.parse = (...a) => hold(parse(...a)); });
+          const saved = await fs.readFile(pcb, 'utf8'), fine = saved.match(/\(net (\d+) "Net-\(P2-P1\)"\)/)[1];
+          const save = by => fs.writeFile(pcb, saved.replace(/\(segment[\s\S]*?\n\t\)/g, s => by !== 1 && s.includes(`(net ${fine})`) ? s.replace(/\(width ([\d.]+)\)/, (_, w) => `(width ${w * by})`) : s));
+          await save(1.1); await tid('mgmt-start-voltage').filter({ hasText: 'Working it out' }).waitFor({ timeout: 120000 });
+          await tid('mgmt-start-voltage').click(); assert.deepEqual(await lights(), ['mgmt-start-voltage']);
+          await page.evaluate(() => { window.held = false; }); await save(1);
+          await tid('mgmt-start-voltage').filter({ hasText: HOT }).waitFor({ timeout: 120000 }); await page.locator('.bp-power-detail').waitFor();
+          assert.deepEqual(await lights(), ['mgmt-start-voltage']); await tid('mgmt-start-voltage').click(); await Bun.sleep(500); assert.deepEqual(await lights(), []);
+          step('an entry pressed too early is shown when it is ready');
           await tid('rail-simulate').click(); await tid('mgmt-power-starts').waitFor({ state: 'detached' }); assert.ok(!(await tid('rail-simulate').getAttribute('class')).includes('active'));
           await tid('rail-simulate').click(); await tid('mgmt-power-starts').waitFor(); await Bun.sleep(1500);
           step('Simulate opens what there is to see, and shuts it');
@@ -215,7 +225,7 @@ try {
           await tid('heat-film-close').click(); await tid('viewer-heat-film').waitFor({ state: 'detached' }); await Bun.sleep(400);
           assert.ok(cold.equals(await solid.screenshot()), 'closed: the board as it is');
           await tid('rail-board').click(); await tid('ke-tab-layers').waitFor(); await Bun.sleep(2500);
-          await press(HOT); await Bun.sleep(300); await press(HOT);
+          await press(HOT); await Bun.sleep(300); // (the film closed the open row)
           step('the film plays on the 3D board');
 
           // the heater's tracks made half as wide and saved: about twice the volts

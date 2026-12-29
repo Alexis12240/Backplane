@@ -124,7 +124,8 @@ versions: [{rev, label, at}], against}`
 - `starts` is the head of the panel, "What do you want to see?": the simulations in plain words, always the same five, `[{id: fault | voltage |
   current | heat | film, state, case?, net?, kind?, ask?, past?, c?, part?, tone?}]`. `ready`: a press shows `case`, `net` or (neither) the whole board
   by `kind`: the fault past the most limits, the healthy circuit (else the most loaded net), the board's temperature, the film. `ask`: nothing
-  was simulated yet, and a press sends the agent the request it names (`cases`, `heat`, or `nets`, the panel's own `ask`). `working`: wait. Absent without a board.
+  was simulated yet, and a press sends the agent the request it names (`cases`, `heat`, or `nets`, the panel's own `ask`). `working`: a press is kept, its entry lit,
+  and shown when it is ready, unless something else is looked at first. Absent without a board.
 - The rail's **Simulate** (`simulate`, after 3D, key `p`; `present/rail.rs`) opens this panel beside the design on show, the board when none is, and
   is lit while it is open. It is no page: pressed again it shuts the panel. KiCad's own simulator is another entry, `simulation`. The phones have no
   rail entry for it: the list is at the head of their Power panel.

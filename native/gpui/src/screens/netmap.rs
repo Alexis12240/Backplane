@@ -72,7 +72,8 @@ impl Map {
 #[derive(Clone, Default, PartialEq)]
 pub struct Want { /** empty for a case and for the temperature */ pub net: String, pub case: String, pub kind: String }
 #[derive(Default)]
-pub struct State { pub want: Option<Want>, of: Value, asked: Option<Instant>, map: Option<Rc<Map>> }
+pub struct State {
+    /** the panel's entry pressed while the hub was still working it out: shown when it is ready, unless something else is looked at first */ pub next: String, pub want: Option<Want>, of: Value, asked: Option<Instant>, map: Option<Rc<Map>> }
 
 /// What a map paints on a plot: itself on the live board, a case's map of the sheet on that sheet of the schematic, nothing on Gerbers or a comparison.
 fn on(map: &Rc<Map>, key: &str) -> Option<Rc<Map>> {
@@ -95,6 +96,7 @@ fn send(app: &mut Backplane) {
 /// A press on Voltage or Current: that map, or none when it is the one on.
 pub fn toggle(app: &mut Backplane, net: &str, case: &str, kind: &str) {
     let want = Some(Want { net: net.into(), case: case.into(), kind: kind.into() });
+    app.screens.mgmt.power_map.next.clear();
     if app.screens.mgmt.power_map.want == want { app.screens.mgmt.power_map = State::default(); return }
     app.screens.mgmt.power_map.want = want;
     send(app);

@@ -27,12 +27,14 @@ final class PowerState {
     /// the hub's news the map was asked with
     @ObservationIgnored private var of: Data?
 
-    func clearMap() { closeFilm(); want = nil; plain = nil; asking = false; of = nil; asked += 1 }
+    /// the entry pressed while the hub was still working it out: shown when it is ready, unless something else is looked at first
+    var next = ""
+    func clearMap() { next = ""; closeFilm(); want = nil; plain = nil; asking = false; of = nil; asked += 1 }
     func clear() { clearMap(); sel = nil; said = "" }
     /// Another board: the last one's map goes.
     func show(board digest: String) { if !digest.isEmpty, digest != board { clear(); board = digest } }
     /// A press on a map's button: that map, or none when it is the one on.
-    func toggle(_ w: Power.Want, _ client: DataClient) { closeFilm(); if want == w { clearMap() } else { want = w; ask(client) } }
+    func toggle(_ w: Power.Want, _ client: DataClient) { next = ""; closeFilm(); if want == w { clearMap() } else { want = w; ask(client) } }
     /// The panel's data came anew: the map is asked for again (the one on show stays until then), or goes when what it is of has gone.
     func follow(_ d: JObject, _ client: DataClient) {
         guard let w = want, of != client.mgmtRaw("power") else { return }
@@ -44,6 +46,7 @@ final class PowerState {
     func closeFilm() { stop(); film = nil; played = nil; filming = false; way = 0; filmAsk += 1 }
     /// The film over the temperature's map, or away with it.
     func toggleFilm(_ client: DataClient) {
+        next = ""
         if film != nil || filming { closeFilm(); return }
         let w = Power.Want(kind: "temperature")
         if want != w { want = w; ask(client) }
@@ -240,9 +243,9 @@ struct DataPowerPanel: View {
             }
         }
         .accessibilityIdentifier("mgmt.power.rows")
-        .onAppear { st.follow(d, client) }
+        .onAppear { st.follow(d, client); startNext(d) }
         .onDisappear { st.stop() }
-        .onChange(of: client.mgmtRaw("power")) { _, _ in if let d = client.mgmtObject("power") { st.follow(d, client) } }
+        .onChange(of: client.mgmtRaw("power")) { _, _ in if let d = client.mgmtObject("power") { st.follow(d, client); startNext(d) } }
         .onChange(of: client.mgmtDigest) { _, _ in picking = false }
     }
     /// What there is to see, at the head of the panel: a press shows it, or asks the agent for it.
@@ -251,17 +254,27 @@ struct DataPowerPanel: View {
         if !all.isEmpty { Head(title: Tr.k("gpui.mgmt.start.title")) { EmptyView() } }
         ForEach(all) { s in
             let words = Power.startWords(s.o), film = Power.str(s.o, "kind") == "film", ready = Power.str(s.o, "state") == "ready"
-            Press(on: film ? st.film != nil : st.want == Power.wantOf(s.o) && st.film == nil, id: "mgmt.start.\(s.id)", act: { start(d, s.o) }) {
+            Press(on: st.next == s.id || (film ? st.film != nil : st.want == Power.wantOf(s.o) && st.film == nil), id: "mgmt.start.\(s.id)", act: { start(d, s.o) }) {
                 Text(words.title).dui(14).foregroundStyle(BackplaneDesign.text).lineLimit(1)
                 Text(streamed(film && st.filming ? Tr.k("gpui.mgmt.thermal.film.working") : words.under)).dui(12).multilineTextAlignment(.leading).lineLimit(2)
                     .foregroundStyle(ready ? ink(Power.str(s.o, "tone"), BackplaneDesign.dim) : BackplaneDesign.faint)
             }
         }
     }
+    /// The one pressed too early.
+    private func startNext(_ d: JObject) {
+        guard let s = Power.objs(d, "starts").first(where: { Power.str($0, "id") == st.next }), Power.str(s, "state") != "working" else { return }
+        st.next = ""
+        if Power.str(s, "state") == "ready" { start(d, s) }
+    }
     private func start(_ d: JObject, _ s: JObject) {
         let w = Power.wantOf(s), state = Power.str(s, "state")
         if state == "ask" { ask(Power.startAsk(d, s)); return }
-        if state != "ready" { return }
+        if state != "ready" {
+            let id = Power.str(s, "id"), again = st.next == id
+            st.clear(); if !again { st.next = id }
+            return
+        }
         if w.kind == "film" { st.toggleFilm(client); return }
         let off = st.want == w && st.film == nil
         st.sel = off ? nil : !w.cas.isEmpty ? .fault(w.cas) : !w.net.isEmpty ? .net(w.net) : nil
