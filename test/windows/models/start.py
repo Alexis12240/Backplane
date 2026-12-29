@@ -72,3 +72,4 @@ for compiler in ("FXC", "DXC"):
         (app / "off.dll").rename(dll)
     serve(f"{compiler}, from the start", scene, 0)
     serve(f"{compiler}, waiting 40 s", scene, 40)
+    serve(f"{compiler}, a scene at once", scene, 0.05)

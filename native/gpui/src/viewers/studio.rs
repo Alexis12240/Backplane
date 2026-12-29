@@ -40,6 +40,13 @@ const SHOTS: &[&str] = &[
 const PARKED: Duration = Duration::from_secs(600);
 /// How long a board is on show in 2D before its 3D is made ready.
 const AHEAD: Duration = Duration::from_millis(1500);
+/// How long the renderer's first picture takes to come over the light page's.
+#[cfg(any(windows, target_os = "macos"))]
+const FADE: Duration = Duration::from_millis(700);
+/// How often the renderer follows the light page's view before its first picture.
+const AIMS: u8 = 6;
+/// The hub's five steps for a scene, and the renderer's own of taking it in.
+const STEPS: u64 = 6;
 static NEXT: AtomicU64 = AtomicU64::new(0x5352_0000_0000_0000);
 
 // Use shared capture labels when present, including camera presets unique to the studio.
@@ -203,6 +210,15 @@ struct ChildPane {
     marker: Arc<Mutex<Option<HitboxId>>>,
     placed: Option<(nc::R, Vec<nc::R>)>,
     root: (i32, i32),
+    /// The part it was last told to light.
+    lit: String,
+    /// It has no picture of this board yet, so it may still be told where the light page's view stands.
+    aiming: bool,
+    /// The view it was last told, and how often: a view that never rests is not followed for ever.
+    look: (Option<[f32; 7]>, u8),
+    /// When its first picture of this board came.
+    #[cfg(any(windows, target_os = "macos"))]
+    arrived: Option<Instant>,
 }
 impl Drop for ChildPane {
     fn drop(&mut self) {
@@ -381,6 +397,8 @@ impl ChildPane {
                 };
                 if !weak
                     .update(cx, |app, cx| {
+                        #[cfg(any(windows, target_os = "macos"))]
+                        let look = app.screens.studio.page.as_ref().and_then(|s| s.read(cx).studio_look());
                         let Some(p) = app
                             .screens
                             .studio
@@ -394,6 +412,13 @@ impl ChildPane {
                         {
                             if picture.is_some() && !p.loaded {
                                 return true;
+                            }
+                            if picture.is_some() && p.aiming {
+                                if p.aim(look) {
+                                    return true;
+                                }
+                                p.aiming = false;
+                                p.arrived = Some(Instant::now());
                             }
                             if let Some(image) = picture {
                                 p.stream.image = Some(image.clone());
@@ -423,6 +448,11 @@ impl ChildPane {
                         }
                         if super::gpuuse::studio_says(&event) {
                             times(&event);
+                            return true;
+                        }
+                        if let Some(part) = event.strip_prefix("picked") {
+                            crate::screens::plotview::probe_part(app, part.trim());
+                            cx.notify();
                             return true;
                         }
                         if event == "refresh" {
@@ -543,6 +573,11 @@ impl ChildPane {
             marker: Default::default(),
             placed: None,
             root: (i32::MIN, 0),
+            lit: String::new(),
+            aiming: true,
+            look: (None, 0),
+            #[cfg(any(windows, target_os = "macos"))]
+            arrived: None,
         })
     }
 
@@ -630,6 +665,19 @@ impl ChildPane {
         self.placed = at;
     }
 
+    /// Tells it where the person has moved the light page's view to, so that its own first picture stands there too. True when it was told
+    /// something new: a picture on its way is then of another view.
+    fn aim(&mut self, look: Option<[f32; 7]>) -> bool {
+        let Some([yaw, pitch, roll, dist, x, y, z]) = look else { return false };
+        if !self.aiming || self.waiting || self.look.0 == look || self.look.1 >= AIMS {
+            return false;
+        }
+        self.look = (look, self.look.1 + 1);
+        self.commands
+            .send(format!("look {yaw} {pitch} {roll} {dist} {x} {y} {z}\n")) // i18n-ok: renderer protocol
+            .is_ok()
+    }
+
     /// Names the scene to show. True when it has been told, or shows it already.
     fn show(&mut self, scene: &Path, dependencies: &[FileStamp], other: bool) -> bool {
         let modified = bp_plat::plat::file_stamp(scene).ok().flatten();
@@ -655,7 +703,10 @@ impl ChildPane {
             #[cfg(any(windows, target_os = "macos"))]
             {
                 self.stream.image = None;
+                self.arrived = None;
             }
+            self.aiming = true;
+            self.look = (None, 0);
             self.loaded = false;
             #[cfg(any(windows, target_os = "macos"))]
             {
@@ -745,9 +796,64 @@ pub struct Studio {
     other: bool,
     /// The thread and board got ready last while 2D was on show.
     ahead: Option<(String, String)>,
+    /// The question how far the hub's preparation is, when it was asked, and its last answer.
+    staging: u64,
+    staged: Option<Instant>,
+    stage: Option<u64>,
+    /// What the scene says of each part, by reference.
+    parts: Arc<Parts>,
+    /// The light page that stands in for the renderer.
+    page: Option<Entity<SolidPage>>,
     width: f32,
     more: bool,
     film_bar: Option<Entity<FilmBar>>,
+}
+
+/// What a click on a part shows of it.
+#[derive(Debug, Default, PartialEq)]
+struct Part {
+    value: String,
+    model: String,
+    footprint: String,
+    /// It has no 3D model and is drawn from its footprint.
+    simple: bool,
+}
+type Parts = std::collections::HashMap<String, Part>;
+
+fn parts_of(scene: &Value) -> Parts {
+    let simple: std::collections::HashSet<&str> =
+        scene["fallback_models"]["generated_refs"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let word = |v: &Value| v.as_str().unwrap_or("").trim().to_owned();
+    scene["components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            let name = word(&c["ref"]);
+            let part = Part {
+                value: word(&c["value"]),
+                model: word(&c["model"]),
+                footprint: word(&c["footprint"]),
+                simple: simple.contains(name.as_str()),
+            };
+            (name, part)
+        })
+        .collect()
+}
+
+/// The line over the light page and how full its bar is: the hub's step, then the renderer taking the scene in.
+fn making(stage: Option<u64>, given: bool) -> (String, f32) {
+    let step = if given { STEPS } else { stage.unwrap_or(0).min(STEPS - 1) };
+    let what = match step {
+        0 => return (format!("{}…", t("sexcrandr.making")), 0.02),
+        1 => t("sexcrandr.make.board"),
+        2 => t("sexcrandr.make.parts"),
+        3 => t("sexcrandr.make.surfaces"),
+        4 | 5 => t("sexcrandr.make.solder"),
+        _ => t("sexcrandr.make.light"),
+    };
+    let line = format!("{} · {what} {step}/{STEPS}", t("sexcrandr.making")); // i18n-ok: joins translated words
+    (line, (step as f32 - 0.5) / STEPS as f32)
 }
 
 fn standins(r: &Value) -> String {
@@ -847,6 +953,23 @@ impl Studio {
         }
         self.request = tag;
         self.since = Some(Instant::now());
+    }
+    /// Asks how far the preparation is while its scene is awaited.
+    fn ask_stage(&mut self, tx: &tokio::sync::mpsc::Sender<Command>) {
+        let wait = Duration::from_millis(if self.staging == 0 { 500 } else { 5000 });
+        if self.request == 0
+            || !self.local
+            || self.still
+            || self.parked.is_some()
+            || self.staged.is_some_and(|at| at.elapsed() < wait)
+        {
+            return;
+        }
+        let tag = NEXT.fetch_add(1, Ordering::Relaxed);
+        let args = json!({"action":"stage","thread":self.thread,"pcb":self.pcb});
+        if tx.try_send(Command::Ask("sexcrandr.pane".into(), args, tag)).is_ok() {
+            (self.staging, self.staged) = (tag, Some(Instant::now()));
+        }
     }
     // A revision check never blocks camera commands or supersedes a render.
     // Its tag is retired on a new request, park, or board switch.
@@ -959,6 +1082,7 @@ impl Studio {
     }
     fn start(&mut self, tx: &tokio::sync::mpsc::Sender<Command>) {
         self.checking = 0;
+        (self.staging, self.staged, self.stage) = (0, None, None);
         if !self.job.is_empty() {
             self.ask(tx, "cancel");
             self.job.clear();
@@ -1077,6 +1201,17 @@ impl Backplane {
             }
             return true;
         }
+        if st.staging == id {
+            st.staging = 0;
+            // nothing at work yet, or no longer: the last step stands
+            if let Some(step) = reply["result"]["step"].as_u64().filter(|_| st.request != 0)
+                && st.stage.is_none_or(|was| was < step)
+            {
+                st.stage = Some(step);
+                cx.notify();
+            }
+            return true;
+        }
         if st.retire_stale(&self.tx, id, reply) {
             return true;
         }
@@ -1116,6 +1251,24 @@ impl Backplane {
                     .is_some_and(|(s, p)| p.show(s, &dependencies, other));
                 if !reused {
                     st.child = scene.and_then(|path| ChildPane::start(Some(path), cx));
+                }
+                if let Some(path) = scene.map(Path::to_owned) {
+                    // what a click on a part says of it
+                    let key = st.key.clone();
+                    cx.spawn(async move |weak, cx| {
+                        let read = async move {
+                            let bytes = std::fs::read(path).ok()?;
+                            Some(parts_of(&serde_json::from_slice::<Value>(&bytes).ok()?))
+                        };
+                        let Some(parts) = cx.background_executor().spawn(read).await else { return };
+                        let _ = weak.update(cx, |app, cx| {
+                            if app.screens.studio.key == key {
+                                app.screens.studio.parts = Arc::new(parts);
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
                 }
                 if let Some(child) = &mut st.child {
                     child.generation = id;
@@ -1203,6 +1356,7 @@ impl Backplane {
                             return false;
                         }
                         st.watch(&app.tx);
+                        st.ask_stage(&app.tx);
                         if let Some(p) = st.child.as_mut() {
                             let pending = !p.ready();
                             if !p.tick() {
@@ -1379,6 +1533,7 @@ impl Backplane {
         let light = self.light();
         let c = |n: &str| theme::color(light, n);
         let film = self.screens.mgmt.film();
+        let probed = crate::screens::plotview::probed_part(self);
         let page: Option<Entity<SolidPage>> = tile
             .map_or_else(|| self.screens.active_solid(), |id| self.screens.tile_solid(id))
             .cloned();
@@ -1432,6 +1587,16 @@ impl Backplane {
             st.child = ChildPane::start(None, cx);
         }
         st.covering = false;
+        if st.page != page {
+            st.page = page.clone();
+        }
+        // The light page opens as the renderer will, and stays where the person turns it.
+        let look = page.as_ref().filter(|_| st.local && !st.still && !st.fallback).and_then(|page| {
+            page.update(cx, |s, _| {
+                s.as_studio();
+                s.studio_look()
+            })
+        });
         let button = |cx: &mut Context<Self>, id: &'static str, label: String| {
             div()
                 .id(id)
@@ -1448,11 +1613,31 @@ impl Backplane {
                 .child(label)
                 .on_click(cx.listener(move |app, _, _, cx| app.studio_action(id, cx)))
         };
+        // Known before the tools are first drawn, so that all that fit are there at once.
+        let weak = cx.entity().downgrade();
+        let ruler = canvas(
+            move |bounds, _, cx| {
+                let w: f32 = bounds.size.width.into();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |app, cx| {
+                        let st = &mut app.screens.studio;
+                        if (st.width - w).abs() > 0.5 {
+                            st.width = w;
+                            cx.notify();
+                        }
+                    });
+                });
+            },
+            |_, _, _, _| {},
+        )
+        .w_full()
+        .h(px(0.));
         let mut panel = div()
             .size_full()
             .min_w_0()
             .flex()
             .flex_col()
+            .child(ruler)
             .text_size(crate::scale::tpx(12.))
             .text_color(c("dim"));
         if st.fallback {
@@ -1473,9 +1658,18 @@ impl Backplane {
             if p.frame.is_none() {
                 p.tick();
             }
+            p.aim(look);
             if !st.missing && p.ready() && (p.generation != 0 || st.request == 0) {
                 #[cfg(not(any(windows, target_os = "macos")))]
                 let marker = p.marker.clone();
+                #[cfg(not(any(windows, target_os = "macos")))]
+                {
+                    p.aiming = false; // its window is up
+                }
+                if p.lit != probed {
+                    let _ = p.commands.send(format!("lit {}\n", probed.replace(['\n', '\r'], " "))); // i18n-ok: renderer protocol
+                    p.lit = probed.clone();
+                }
                 let scheme = crate::mousecfg::solid();
                 let config = json!({"drag":scheme.drags.map(|a| a.name()),"wheel":scheme.wheels.map(|a| a.name()),"invert":crate::mousecfg::invert(),"scale":crate::scale::s()}).to_string();
                 if !cfg!(any(windows, target_os = "macos")) && config != p.bindings {
@@ -1528,26 +1722,6 @@ impl Backplane {
                         extra = extra.child(tool)
                     }
                 }
-                let weak = cx.entity().downgrade();
-                panel = panel.child(
-                    canvas(
-                        move |bounds, _, cx| {
-                            let w: f32 = bounds.size.width.into();
-                            cx.defer(move |cx| {
-                                let _ = weak.update(cx, |app, cx| {
-                                    let st = &mut app.screens.studio;
-                                    if (st.width - w).abs() > 0.5 {
-                                        st.width = w;
-                                        cx.notify();
-                                    }
-                                });
-                            });
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .w_full()
-                    .h(px(0.)),
-                );
                 if n < lengths.len() {
                     row = row.child(
                         button(cx, "more", "…".into())
@@ -1654,6 +1828,61 @@ impl Backplane {
                     }
                     viewport = viewport.child(controls);
                 }
+                if let Some(part) = st.parts.get(&probed) {
+                    let row = |name: String, value: String| {
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(div().flex_none().text_color(c("dim")).child(name))
+                            .child(div().min_w_0().whitespace_normal().child(value))
+                    };
+                    let model = if part.simple { t("sexcrandr.part.simple") } else { part.model.clone() };
+                    viewport = viewport.child(
+                        div()
+                            .id("studio-part")
+                            .when(crate::art::rects_on(), |d| d.child(crate::art::probe_rect("studio:part".into())))
+                            .occlude()
+                            .absolute()
+                            .top_1()
+                            .left_1()
+                            .max_w(relative(0.6))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .px_2()
+                            .py_1()
+                            .bg(c("raise"))
+                            .border_1()
+                            .border_color(c("line"))
+                            .text_color(c("text"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_size(crate::scale::tpx(14.))
+                                    .child(div().flex_none().text_color(c("accent")).child(probed.clone()))
+                                    .child(div().flex_1().min_w_0().truncate().child(part.value.clone()))
+                                    .child(
+                                        div()
+                                            .id("studio-part-close")
+                                            .flex_none()
+                                            .px_1()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(c("line")))
+                                            .child("×")
+                                            .on_click(cx.listener(|app, _, _, cx| {
+                                                crate::screens::plotview::probe_part(app, "");
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .when(!model.is_empty(), |d| d.child(row(t("sexcrandr.part.model"), model)))
+                            .when(!part.footprint.is_empty(), |d| {
+                                d.child(row(t("sexcrandr.part.footprint"), part.footprint.clone()))
+                            }),
+                    );
+                }
                 if !badge.is_empty() {
                     viewport = viewport.child(
                         div()
@@ -1702,6 +1931,24 @@ impl Backplane {
                     }
                 }
                 let film_bar = st.film_bar.clone().filter(|_| film.is_some() && page.is_some());
+                // The light page's picture goes over into the renderer's, of the same view.
+                #[cfg(any(windows, target_os = "macos"))]
+                let viewport = {
+                    let past = p.arrived.map_or(1.0, |at| at.elapsed().as_secs_f32() / FADE.as_secs_f32());
+                    let under = page.clone().filter(|page| past < 1.0 && page.read(cx).shown_key() == key);
+                    st.covering = under.is_some();
+                    if st.covering {
+                        window.request_animation_frame();
+                    }
+                    let solid = if st.covering { past * past * (3.0 - 2.0 * past) } else { 1.0 };
+                    div()
+                        .relative()
+                        .w_full()
+                        .flex_1()
+                        .min_h_0()
+                        .children(under.map(|page| div().absolute().size_full().child(page)))
+                        .child(div().absolute().size_full().occlude().flex().flex_col().opacity(solid).child(viewport))
+                };
                 self.studio_tick(cx);
                 return Some(
                     panel
@@ -1820,13 +2067,43 @@ impl Backplane {
             page.read(cx).shown_key() == key
         });
         st.covering = cover.is_some();
-        self.studio_tick(cx);
-        let line = div().w_full().min_w_0().px_2().child(status);
-        Some(match cover {
-            Some(page) => panel
-                .child(line.flex_none().py_1().truncate())
-                .child(div().relative().flex_1().min_h_0().w_full().child(page))
-                .into_any_element(),
+        let shown = match cover {
+            Some(page) => {
+                let (status, done) = if st.still || !st.local {
+                    (status, 0.0)
+                } else {
+                    making(st.stage, st.request == 0 && st.child.as_ref().is_some_and(|p| !p.waiting))
+                };
+                // as high as the tools that take its place, so the board stays where it is
+                let height = div()
+                    .invisible()
+                    .w(px(0.))
+                    .overflow_hidden()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .child(div().py_1().border_1().child("X"))
+                    .child(div().p_1().border_1().child(crate::art::icon("copy", 16. * crate::scale::s(), c("text"))));
+                let line = div()
+                    .flex_none()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_1()
+                    .py_1()
+                    .overflow_hidden()
+                    .child(height)
+                    .child(div().min_w_0().truncate().child(status));
+                let bar = div().absolute().top_0().left_0().h(px(3.)).w(relative(done)).bg(c("accent"));
+                let mut view = div().relative().flex_1().min_h_0().w_full();
+                #[cfg(any(windows, target_os = "macos"))]
+                if let Some(p) = st.child.as_ref() {
+                    view = view.child(p.sizer());
+                }
+                view = view.child(page).when(done > 0.0, |d| d.child(bar));
+                panel.child(line).child(view).into_any_element()
+            }
             None => panel
                 .child(
                     div()
@@ -1836,10 +2113,12 @@ impl Backplane {
                         .justify_center()
                         .min_w_0()
                         .w_full()
-                        .child(line.text_center().whitespace_normal()),
+                        .child(div().w_full().min_w_0().px_2().text_center().whitespace_normal().child(status)),
                 )
                 .into_any_element(),
-        })
+        };
+        self.studio_tick(cx);
+        Some(shown)
     }
 }
 
@@ -1878,6 +2157,24 @@ mod tests {
         let image = picture::decode(&head, bytes).unwrap();
         assert_eq!(image.size(0).width.0, 3);
         assert!(image.as_bytes(0).unwrap().chunks(4).all(|p| p[3] == 255 && p[0].abs_diff(200) < 3));
+    }
+    #[test]
+    fn a_part_says_its_value_model_and_footprint() {
+        let parts = super::parts_of(&json!({
+            "components":[
+                {"ref":"C1","value":"100nF","model":"C_0805.step","footprint":"Capacitor_SMD:C_0805"},
+                {"ref":"J1","value":"Conn","model":"","footprint":"Lib:Odd"}],
+            "fallback_models":{"generated_refs":["J1"]}}));
+        assert_eq!((parts["C1"].value.as_str(), parts["C1"].model.as_str(), parts["C1"].simple), ("100nF", "C_0805.step", false));
+        assert!(parts["J1"].simple && parts["J1"].footprint == "Lib:Odd");
+        assert!(super::parts_of(&json!(null)).is_empty());
+    }
+    #[test]
+    fn the_wait_for_a_scene_only_goes_forward() {
+        let steps: Vec<f32> = (0..=5).map(|s| super::making(Some(s), false).1).chain([super::making(None, true).1]).collect();
+        assert!(steps.windows(2).all(|w| w[0] < w[1]) && steps[6] < 1.0, "{steps:?}");
+        assert!(super::making(Some(3), false).0.ends_with("3/6"));
+        assert_eq!(super::making(None, false), super::making(Some(0), false));
     }
     #[test]
     fn parts_without_a_model_are_counted_and_named() {

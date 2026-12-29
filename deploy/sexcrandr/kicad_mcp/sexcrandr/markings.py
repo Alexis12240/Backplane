@@ -257,7 +257,7 @@ class Decals:
         uv = ((cells[:, None, :] + 0.5) * _CELL + corners * 34) / np.array(
             atlas().shape[1::-1]
         )
-        self.groups.setdefault(ink, []).append((pos / 1000, uv, side))
+        self.groups.setdefault(ink, []).append((pos / 1000, uv, side, part.get("ref", "")))
 
     def batches(self):
         colors = {
@@ -270,11 +270,11 @@ class Decals:
             "band": ([0.66, 0.63, 0.58, 0.76], 0.6),
         }
         for ink, chunks in self.groups.items():
-            pos = np.concatenate([p for p, _, _ in chunks]).reshape(-1, 3)
-            uv = np.concatenate([uv for _, uv, _ in chunks]).reshape(-1, 2)
+            pos = np.concatenate([p for p, *_ in chunks]).reshape(-1, 3)
+            uv = np.concatenate([uv for _, uv, *_ in chunks]).reshape(-1, 2)
             normal = np.zeros_like(pos)
             normal[:, 1] = np.concatenate(
-                [np.full(len(p) * 4, side) for p, _, side in chunks]
+                [np.full(len(p) * 4, side) for p, _, side, _ in chunks]
             )
             indices = (np.arange(0, len(pos), 4)[:, None] + [0, 1, 2, 0, 2, 3]).ravel()
-            yield ink, colors[ink], pos, normal, uv, indices
+            yield ink, colors[ink], pos, normal, uv, indices, [(ref, len(p) * 6) for p, _, _, ref in chunks]

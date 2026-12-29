@@ -70,6 +70,7 @@ void SceneBvh::build(const LoadedScene& scene, const Mat4& assembly) {
     rawTris.reserve(scene.indices.size() / 3);
     buildInfo.reserve(scene.indices.size() / 3);
 
+    auto run = scene.runs.begin(); // both go up the indices
     for (const auto& sm : scene.submeshes) {
         for (uint32_t i = 0; i + 2 < sm.indexCount; i += 3) {
             const auto& v0 = scene.vertices[scene.indices[sm.firstIndex + i]];
@@ -86,7 +87,11 @@ void SceneBvh::build(const LoadedScene& scene, const Mat4& assembly) {
             Vec3 n1 = normalize(assembly.transformDir({v1.normal[0], v1.normal[1], v1.normal[2]}));
             Vec3 n2 = normalize(assembly.transformDir({v2.normal[0], v2.normal[1], v2.normal[2]}));
 
+            const uint32_t index = sm.firstIndex + i;
+            while (run != scene.runs.end() && index >= run->firstIndex + run->indexCount) ++run;
+
             GpuBvhTri t{};
+            if (run != scene.runs.end() && index >= run->firstIndex) t.part = static_cast<float>(run->part + 1);
             t.v0[0] = p0.x; t.v0[1] = p0.y; t.v0[2] = p0.z; t.u0 = v0.uv[0];
             t.e1[0] = e1.x; t.e1[1] = e1.y; t.e1[2] = e1.z; t.v0_uv = v0.uv[1];
             t.e2[0] = e2.x; t.e2[1] = e2.y; t.e2[2] = e2.z; t.u1 = v1.uv[0];

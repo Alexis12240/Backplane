@@ -17,14 +17,16 @@ port=$(awk '{print $2; exit}' datos/hub.lock); [ -n "$port" ] || fail "no hub"
 curl -fsS "http://127.0.0.1:$port/hello" | head -c 300 || fail "the hub does not answer"; echo
 sleep 15; shot 0-abre
 cp "$here/walk.json" walk.json; mkdir -p cfg/backplane-gpui; echo '{"lang":"es"}' > cfg/local.json
-BACKPLANE_GPUI_LOCAL=$(cygpath -w "$PWD/cfg/local.json") XDG_CONFIG_HOME=$(cygpath -w "$PWD/cfg") BACKPLANE_GPUI_SIZE=1600x950 app/sexcrandr-venv/Scripts/python.exe -I "$(cygpath -w "$here/first.py")" "$port" || tail -20 first.log
+BACKPLANE_GPUI_LOCAL=$(cygpath -w "$PWD/cfg/local.json") XDG_CONFIG_HOME=$(cygpath -w "$PWD/cfg") BACKPLANE_GPUI_SIZE=1600x950 app/sexcrandr-venv/Scripts/python.exe -I "$(cygpath -w "$here/first.py")" "$port" "$(cygpath -w "$shots")" || tail -20 first.log
 BACKPLANE_GPUI_LOCAL=$(cygpath -w "$PWD/cfg/local.json") XDG_CONFIG_HOME=$(cygpath -w "$PWD/cfg") BACKPLANE_GPUI_SIZE=1600x950 \
   app/backplane-gpui.exe --url "ws://127.0.0.1:$port" --token-file "$(cygpath -w datos/token)" --theme dark --script walk.json --exit-after 1500 > client.log 2>&1 & c=$!
 for m in $(grep -oE '"mark": *"[^"]+"' walk.json | cut -d'"' -f4); do
   for i in $(seq 420); do grep -q "\"$m\"" client.log && break; kill -0 $c 2>/dev/null || fail "the window closed before $m"; sleep 1; done
   [ "$m" = 5d-otra-vez ] || sleep 1
   shot "$m"; case $m in 5*) echo "$m: $(tasklist //FI 'IMAGENAME eq backplane-sexcrandr.exe' //NH | grep -c sexcrandr) renderer running";; esac
-  case $m in 5-3d) turn="15 in";; 5b-cerca) turn="25 out";; *) turn=;; esac   # the lamps, close and then far
+  case $m in 5-3d) hand="1410 470";; 5a-clic) hand="1200 780 160 0";; *) hand=;; esac   # a part clicked, then the view turned from beside the board
+  [ -z "$hand" ] || powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$here/mouse.ps1")" $hand
+  case $m in 5a-arrastre) turn="15 in";; 5b-cerca) turn="25 out";; *) turn=;; esac   # the lamps, close and then far
   [ -z "$turn" ] || powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$here/wheel.ps1")" 1348 512 $turn
 done
 kill $c 2>/dev/null; sleep 8; echo "window closed: $(tasklist //FI 'IMAGENAME eq backplane-sexcrandr.exe' //NH | grep -c sexcrandr) renderer running"; grep -a "Adapter" client.log datos/hub.log | head -3

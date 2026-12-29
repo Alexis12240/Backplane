@@ -2,7 +2,7 @@
 //! worker thread, with a context of its own (gpui lends out neither its device nor a way to draw into its frame, so the picture reaches it as an image). None from `new`
 //! when the machine has no usable device, or only a software one, which draws slower than raster.rs: the page then uses that. BACKPLANE_SOLID_RENDERER=cpu or gpu forces the choice.
 use super::{heatfilm::Smoke, raster::Backdrop, relief::Relief, raystudio::{self as studio, Studio}};
-use super::solid::{Camera, Mesh, RendererMode, FOV};
+use super::solid::{Camera, Mesh, RendererMode};
 use blade_graphics as gpu;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -651,7 +651,7 @@ impl Gpu {
         let hbuf = self.put_heat();
         let rbuf = self.put_relief();
         let draws: Vec<(gpu::Buffer, u32, u32)> = self.models.iter().map(|m| (m.verts, m.opaque, m.total)).collect();
-        let f = 1.0 / (FOV / 2.0).tan(); let v = |a: [f32; 3]| [a[0], a[1], a[2], 0.0]; let e = cam.eye();
+        let f = 1.0 / cam.tan; let v = |a: [f32; 3]| [a[0], a[1], a[2], 0.0]; let e = cam.eye();
         let params = Params { eye: v(e), right: v(cam.right), up: v(cam.up), fwd: v(cam.fwd), proj: [f * h as f32 / w as f32, f, (cam.dist * 0.02).max(1e-3), 0.0 /* the pass: 0 at rest, 1 fading parts only */],
             bg: { let t = back.linear().0; [t[0], t[1], t[2], 1.0] }, bg2: { let b = back.linear().1; [b[0], b[1], b[2], h as f32] } };
         self.encoder.start();

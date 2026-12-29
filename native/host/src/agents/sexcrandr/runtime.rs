@@ -269,6 +269,34 @@ fn board_line(home: &Path, pcb: &Path) -> std::sync::Arc<BoardLine> {
     })
 }
 
+/// How far the preparation of each board at work is, (step, of): whoever waits for one can say so.
+static STAGES: std::sync::Mutex<std::collections::BTreeMap<PathBuf, (u32, u32)>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The step the preparation of `pcb` is at, when one is running.
+pub(crate) fn stage_of(pcb: &Path) -> Option<(u32, u32)> {
+    STAGES.lock().unwrap_or_else(|e| e.into_inner()).get(pcb).copied()
+}
+
+/// One board's row in `STAGES`, taken away when its preparation ends in any way.
+struct AtWork<'a>(&'a Path);
+impl AtWork<'_> {
+    fn at(&self, step: u32, total: u32) {
+        STAGES.lock().unwrap_or_else(|e| e.into_inner()).insert(self.0.into(), (step, total));
+    }
+}
+impl Drop for AtWork<'_> {
+    fn drop(&mut self) {
+        STAGES.lock().unwrap_or_else(|e| e.into_inner()).remove(self.0);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn at_work_for_test(pcb: &Path, meanwhile: impl FnOnce()) {
+    let work = AtWork(pcb);
+    work.at(3, 5);
+    meanwhile();
+}
+
 /// Run the cached scene synthesizer (`cli.py prepare`) and return its JSON manifest summary,
 /// streaming optional stage progress updates from stderr.
 pub async fn prepare_scene_with_progress<F>(
@@ -293,6 +321,11 @@ where
         on_stage(4, 5, "Loaded cached PCB scene...".into());
         return Ok(summary);
     }
+    let work = AtWork(pcb);
+    let mut on_stage = |step, total, message| {
+        work.at(step, total);
+        on_stage(step, total, message);
+    };
     // A save during export makes the helper discard its partial scene.
     // Retry that race even on first open, before a client has a revision.
     for attempt in 0..3 {

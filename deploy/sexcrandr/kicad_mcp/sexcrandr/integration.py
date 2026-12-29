@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import shutil
 from pathlib import Path
 from typing import Any
@@ -108,8 +109,11 @@ def extract_components_metadata(ast: list[Any]) -> list[dict[str, Any]]:
         else:
             mount = "smd" if "smd" in kinds else "virtual"
         legacy = {p[1]: str(p[2]) for p in sexpr.find(fp, "fp_text") if len(p) > 2}
+        models = [m for m in sexpr.find(fp, "model") if len(m) > 1 and "hide" not in m[2:] and sexpr.scalar(m, "hide") != "yes"]
         components.append(
             {
+                # the file its 3D shape comes from, for whoever asks what a part is
+                "model": re.split(r"[\\/]", str(models[0][1]))[-1] if models else "",
                 "ref": sexpr.get_property(fp, "Reference", legacy.get("reference", "")),
                 "value": sexpr.get_property(fp, "Value", legacy.get("value", "")),
                 "footprint": str(fp[1]),

@@ -290,6 +290,21 @@ void appendGlbFile(const std::filesystem::path& path, MeshRole defaultRole, Load
             }
             sm.firstIndex = firstIdx;
             sm.indexCount = static_cast<uint32_t>(scene.indices.size()) - firstIdx;
+            if (prim.extras.data) {
+                const Json extras = Json::parse(prim.extras.data, nullptr, false);
+                uint32_t at = firstIdx;
+                if (extras.is_object() && extras.contains("parts")) {
+                    for (const auto& run : extras["parts"]) {
+                        const std::string ref = run.at(0).get<std::string>();
+                        const uint32_t count = std::min(run.at(1).get<uint32_t>(), firstIdx + sm.indexCount - at);
+                        const auto known = std::find(scene.parts.begin(), scene.parts.end(), ref);
+                        const auto part = static_cast<uint32_t>(known - scene.parts.begin());
+                        if (known == scene.parts.end()) scene.parts.push_back(ref);
+                        scene.runs.push_back({part, at, count});
+                        at += count;
+                    }
+                }
+            }
 
             // Compute flat normals if missing from GLB
             if (!accNorm) {

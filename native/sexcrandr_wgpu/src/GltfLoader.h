@@ -70,12 +70,21 @@ struct LoadedSubmesh {
     Vec3 boundsMax{-1e9f, -1e9f, -1e9f};
 };
 
+// Triangles of one part of the board, as preparation left them in a batch.
+struct PartRun {
+    uint32_t part = 0; // index into LoadedScene::parts
+    uint32_t firstIndex = 0;
+    uint32_t indexCount = 0;
+};
+
 struct LoadedScene {
     std::vector<GpuVertex> vertices;
     std::vector<uint32_t> indices;
     std::vector<LoadedMaterial> materials;
     std::vector<LoadedSubmesh> submeshes;
     std::vector<EmbeddedImage> images;
+    std::vector<std::string> parts; // their references
+    std::vector<PartRun> runs;      // in the order of the indices
 
     // Assembly bounds in un-transformed GLB coordinates (meters)
     Vec3 assemblyMin{1e9f, 1e9f, 1e9f};

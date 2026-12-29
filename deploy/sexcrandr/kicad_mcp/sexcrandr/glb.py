@@ -942,6 +942,17 @@ def _resolve_coplanar_zfighting(parts, keys):
     return updated
 
 
+def _runs(chunks):
+    """Whose the triangles of a batch are, in their order: [reference, indices] after another."""
+    runs = []
+    for ref, count in chunks:
+        if runs and runs[-1][0] == ref:
+            runs[-1][1] += count
+        else:
+            runs.append([ref, count])
+    return runs
+
+
 def upgrade_components_glb(
     comp_glb: Path,
     out_glb: Path,
@@ -1157,9 +1168,9 @@ def upgrade_components_glb(
                     uv = _read_accessor(gltf, blob, attrs[uv_set])[src]
                     if np.issubdtype(uv.dtype, np.integer):
                         uv = uv / np.iinfo(uv.dtype).max
-                chunks.append((p[src], unit[src], uv, t, ix))
+                chunks.append((p[src], unit[src], uv, t, ix, ref))
         for batch, faces in plain.items():
-            groups[batch].append(_project_faces(faces, axes, finishes.LIBRARY[batch[0]]))
+            groups[batch].append((*_project_faces(faces, axes, finishes.LIBRARY[batch[0]]), ref))
 
         if marking and surfaces:
             decals.add(part, marking, surfaces, keys, has_pin=has_pin)
@@ -1225,11 +1236,12 @@ def upgrade_components_glb(
             data = np.concatenate([c[i] for c in chunks]).astype(np.float32)
             attrs[attr] = bb.add(data, 5126, kind, 34962, bounds=i == 0)
         offset, indices = 0, []
-        for points, _, _, _, ix in chunks:
+        for points, _, _, _, ix, _ in chunks:
             indices.append(ix + offset)
             offset += len(points)
         primitives.append(
             {
+                "extras": {"parts": _runs((c[5], len(c[4])) for c in chunks)},
                 "attributes": attrs,
                 "indices": bb.add(np.concatenate(indices), 5125, "SCALAR", 34963),
                 "material": len(materials),
@@ -1237,10 +1249,12 @@ def upgrade_components_glb(
         )
         materials.append(mat)
     if decals.groups:
+        # What is printed on a part is of that part, in the order it was printed.
         texture = _embed_png(out, bb, markings.atlas())
-        for ink, (color, roughness), pos, normal, uv, indices in decals.batches():
+        for ink, (color, roughness), pos, normal, uv, indices, inked in decals.batches():
             primitives.append(
                 {
+                    "extras": {"parts": _runs(inked)},
                     "material": len(materials),
                     "attributes": {
                         "POSITION": bb.add(
