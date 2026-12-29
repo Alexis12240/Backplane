@@ -383,6 +383,48 @@ export interface PowerRow {
   plating_um?: number;
 }
 
+/** How well a part's 3D model shows it (native/host/src/kicad/partmodels.rs), worst first. */
+/** Where a part is on the 3D board: its middle and half its reach, mm, y up. */
+export interface PartPlace { at: [number, number]; half: number; back: boolean }
+export type ModelGrade = "none" | "missing" | "simple" | "generic" | "own";
+/** The parts of one footprint and part number that have the same 3D model. */
+export interface ModelRow {
+  id: string;
+  refs: string[];
+  footprint: string;
+  values?: string[];
+  /** What to look it up by: its part number, or its value when that is one. */
+  mpn?: string;
+  mfr?: string;
+  grade: ModelGrade;
+  faces?: number | null;
+  model?: string;
+  offer?: { path: string; from: "library" | "project"; faces?: number | null } | null;
+  /** An earlier model can be put back. */
+  back?: boolean;
+  /** Sizes in mm of the model put on and of the part on its footprint, and whether they agree. */
+  fit?: { model: [number, number, number]; part: [number, number]; ok: boolean } | null;
+  ask?: string;
+}
+export interface ModelsInfo {
+  badge?: { n?: number; tone?: string };
+  board?: string;
+  folder?: string;
+  counts?: Record<ModelGrade, number>;
+  /** How many parts KiCad's library has a model for in place of theirs. */
+  fills?: number;
+  more?: number;
+  rows?: ModelRow[];
+}
+/** A model's file name, without the folders it is in. */
+export function modelFile(path: string): string {
+  return path.split(/[\\/]/).pop() ?? path;
+}
+/** The web search for a part's own 3D model; null when nothing names the part. */
+export function modelSearchUrl(r: Pick<ModelRow, "mpn" | "mfr">): string | null {
+  return r.mpn ? bomWebSearchUrl(`${r.mfr ? `${r.mfr} ` : ""}${r.mpn} STEP 3D model`) : null;
+}
+
 export interface PowerInfo {
   badge?: { n?: number; tone?: string };
   board?: string;
@@ -479,7 +521,7 @@ export function heatEstimate(r: HeatRow): string | null {
   return r.status === "estimated" && typeof r.junction_c === "number" ? `≈ ${Math.round(r.junction_c)} °C` : null;
 }
 
-const KNOWN_PANELS = new Set(["bom", "checks", "power", "life", "plan", "fab"]);
+const KNOWN_PANELS = new Set(["bom", "checks", "power", "models", "life", "plan", "fab"]);
 
 export function mgmtPanelsOf(state: MgmtStateInfo | null | undefined): MgmtPanelTab[] {
   if (!state || !Array.isArray(state.panels)) return [];

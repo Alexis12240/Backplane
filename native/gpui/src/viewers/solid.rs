@@ -152,9 +152,7 @@ pub fn decode_part_faces(n: usize, bytes: &[u8], at: &[u8], runs: &[u8]) -> Resu
         /* i18n-ok: the note is drawn through note_words */ if a.iter().any(|x| !x.is_finite()) { return Err("Invalid part placement".into()) }
         placements.push(a);
     }
-    let cofactors: Option<Vec<[[f32; 3]; 3]>> = (k >= 2)
-        .then(|| placements.iter().map(instance_normal_cofactor).collect())
-        .flatten();
+    let cofactors: Option<Vec<[[f32; 3]; 3]>> = placements.iter().map(instance_normal_cofactor).collect();
     let (mut tris, mut colors) = (Vec::with_capacity(n * k), Vec::with_capacity(n * k));
     let mut keys = if cofactors.is_some() { Vec::new() } else { Vec::with_capacity(n * k * 3) };
     let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
@@ -165,7 +163,7 @@ pub fn decode_part_faces(n: usize, bytes: &[u8], at: &[u8], runs: &[u8]) -> Resu
                 let (x, y, z) = (t[3 * c3], t[3 * c3 + 1], t[3 * c3 + 2]);
                 let w = [a[0] * x + a[1] * y + a[2] * z + a[3], a[4] * x + a[5] * y + a[6] * z + a[7], a[8] * x + a[9] * y + a[10] * z + a[11]];
                 if cofactors.is_none() {
-                    keys.push([w[0].round() as i32, w[1].round() as i32, w[2].round() as i32]);
+                    keys.push(w.map(|v| (v * 100.0).round() as i32)); // a tenth of a micrometre, as the hub meshes a part
                 }
                 // 10 micrometres -> millimetres, y turned up, as decode_mesh
                 o[3 * c3] = w[0] * 0.01; o[3 * c3 + 1] = -w[1] * 0.01; o[3 * c3 + 2] = w[2] * 0.01;
@@ -1394,6 +1392,19 @@ impl SolidPage {
         let fitted = Camera::fit_to(m.center, m.radius, self.core.fit_aspect.max(0.05));
         if name == "fit" { self.core.cam = Some(fitted); self.core.touched = false; self.core.fitted = (m.center, m.radius); }
         else { self.core.cam = Some(fitted.named(name)); self.core.touched = true; }
+        self.core.bump_view();
+        self.ask_render(false);
+    }
+    /// The camera close to a part (mm, y up; `half` its reach), from the way it looks now, or from the part's side of the board when that hides it.
+    pub fn look_at(&mut self, at: [f32; 2], half: f32, back: bool) {
+        let Some(m) = self.core.mesh.clone() else { return };
+        let mut c = self.core.cam.unwrap_or_else(|| Camera::fit_to(m.center, m.radius, self.core.fit_aspect.max(0.05)));
+        if if back { c.fwd[2] < 0.25 } else { c.fwd[2] > -0.25 } {
+            c = Camera::fit_to(m.center, m.radius, self.core.fit_aspect.max(0.05));
+            if back { c = c.named("bottom") }
+        }
+        c.pivot = [at[0], at[1], m.center[2]]; c.shift = [0.0, 0.0]; c.dist = (half.max(1.0) * 9.0).min(m.radius * 4.0); c.place();
+        self.core.cam = Some(c); self.core.touched = true;
         self.core.bump_view();
         self.ask_render(false);
     }

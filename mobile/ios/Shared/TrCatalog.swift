@@ -5588,6 +5588,37 @@ gpui.mgmt.thermal.risk.resistor	Its value may drift, or it may burn open.	抵抗
 gpui.mgmt.thermal.risk.plastic	The plastic may soften and the contacts loosen.	樹脂が軟化し、接点が緩むおそれがあります。	El plástico puede ablandarse y los contactos aflojarse.
 gpui.mgmt.thermal.risk.chip	It may shut down, misbehave or fail for good.	停止、誤動作、または故障のおそれがあります。	Puede apagarse, fallar a ratos o dañarse del todo.
 gpui.keys.mgmt.power	Power panel beside the design: open or close	設計横の電源パネル: 開くまたは閉じる	Panel de potencia junto al diseño: abrir o cerrar
+gpui.mgmt.models.tab	3D models	3Dモデル	Modelos 3D
+gpui.mgmt.models.reading	Looking at the parts' 3D models…	部品の3Dモデルを確認中…	Revisando los modelos 3D de las piezas…
+gpui.mgmt.models.poor	{n, plural, one {# part to improve} other {# parts to improve}}	{n, plural, other {改善できる部品: #個}}	{n, plural, one {# pieza por mejorar} other {# piezas por mejorar}}
+gpui.mgmt.models.good	Every part has a 3D model	すべての部品に3Dモデルがあります	Todas las piezas tienen modelo 3D
+gpui.mgmt.models.fill	Use KiCad's on {n}	{n}個にKiCadのモデルを使用	Usar los de KiCad en {n}
+gpui.mgmt.models.busy	KiCad is changing the board…	KiCadが基板を変更中…	KiCad está cambiando la placa…
+gpui.mgmt.models.done	{n, plural, one {# part changed, board saved} other {# parts changed, board saved}}	{n, plural, other {#個の部品を変更し、基板を保存しました}}	{n, plural, one {# pieza cambiada, placa guardada} other {# piezas cambiadas, placa guardada}}
+gpui.mgmt.models.unsaved	Changed in KiCad, not saved yet: save the board there.	KiCadで変更しましたが、まだ保存されていません。KiCadで基板を保存してください。	Cambiado en KiCad, aún sin guardar: guarda la placa ahí.
+gpui.mgmt.models.sending	Sending {file}…	{file}を送信中…	Enviando {file}…
+gpui.mgmt.models.none	No 3D model	3Dモデルなし	Sin modelo 3D
+gpui.mgmt.models.missing	3D model not found: drawn as a box	3Dモデルが見つかりません: 箱として表示	No se encuentra su modelo: se dibuja una caja
+gpui.mgmt.models.simple	Too simple to look like the part	部品らしく見えない簡単すぎるモデル	Demasiado simple para parecerse a la pieza
+gpui.mgmt.models.generic	KiCad's model of the package	KiCadのパッケージ用モデル	Modelo de KiCad del encapsulado
+gpui.mgmt.models.own	A model of their own	部品専用のモデル	Con modelo propio
+gpui.mgmt.models.better	better one here	より良いモデルあり	hay uno mejor
+gpui.mgmt.models.more	{n, plural, one {# more kind of part} other {# more kinds of part}}	{n, plural, other {ほか#種類の部品}}	{n, plural, one {# tipo de pieza más} other {# tipos de pieza más}}
+gpui.mgmt.models.now	Now: {file}, {n, plural, one {# face} other {# faces}}	現在: {file}、{n, plural, other {#面}}	Ahora: {file}, {n, plural, one {# cara} other {# caras}}
+gpui.mgmt.models.now.file	Now: {file}	現在: {file}	Ahora: {file}
+gpui.mgmt.models.found.library	KiCad's library has {file}, {n, plural, one {# face} other {# faces}}	KiCadのライブラリに{file}があります、{n, plural, other {#面}}	La biblioteca de KiCad tiene {file}, {n, plural, one {# cara} other {# caras}}
+gpui.mgmt.models.found.project	In the project's folder: {file}, {n, plural, one {# face} other {# faces}}	プロジェクトのフォルダー内: {file}、{n, plural, other {#面}}	En la carpeta del proyecto: {file}, {n, plural, one {# cara} other {# caras}}
+gpui.mgmt.models.fits	The model is {w} × {l} × {h} mm and fits the footprint ({pw} × {pl} mm). Check that pin 1 is at the right end.	モデルは{w} × {l} × {h} mmで、フットプリント({pw} × {pl} mm)に合います。1番ピンの向きを確認してください。	El modelo mide {w} × {l} × {h} mm y encaja en la huella ({pw} × {pl} mm). Revisa que el pin 1 quede del lado correcto.
+gpui.mgmt.models.misfit	The model is {w} × {l} × {h} mm, the footprint {pw} × {pl} mm: it may be another package.	モデルは{w} × {l} × {h} mm、フットプリントは{pw} × {pl} mmです。別のパッケージかもしれません。	El modelo mide {w} × {l} × {h} mm y la huella {pw} × {pl} mm: puede ser otro encapsulado.
+gpui.mgmt.models.use.library	Use KiCad's	KiCadのモデルを使用	Usar el de KiCad
+gpui.mgmt.models.use.project	Use this file	このファイルを使用	Usar este archivo
+gpui.mgmt.models.choose	Choose a file…	ファイルを選択…	Elegir un archivo…
+gpui.mgmt.models.ask	Ask the agent for the maker's	メーカーのモデルをエージェントに依頼	Pedir al agente el del fabricante
+gpui.mgmt.models.search	Search the web	ウェブで検索	Buscar en la web
+gpui.mgmt.models.turn	Turn 90°	90°回転	Girar 90°
+gpui.mgmt.models.back	Put back	元に戻す	Volver al anterior
+gpui.mgmt.models.how	A STEP file named with {mpn} in {folder} is offered here by itself.	{folder}に名前へ{mpn}を含むSTEPファイルを置くと、ここに候補として表示されます。	Si pones en {folder} un archivo STEP con {mpn} en el nombre, aquí aparece solo.
+gpui.mgmt.models.nompn	No part number: with one in the BOM the maker's model can be looked for.	部品番号がありません。BOMに入力すると、メーカーのモデルを探せます。	Sin número de parte: si lo pones en la BOM se puede buscar el modelo del fabricante.
 gpui.streamer.account	account {n}	アカウント {n}	cuenta {n}
 gpui.streamer.project	Project {n}	プロジェクト {n}	Proyecto {n}
 gpui.streamer.group	Group {n}	グループ {n}	Grupo {n}
@@ -10931,6 +10962,42 @@ export10.why.runtime	KiCad 10 export needs a healthy Backplane KiCad runtime wit
 
     /// gpui.mgmt.thermal.over.typical = {ref} ≈ {t} °C: over the {c} °C its kind usually stands.
     static func gpui_mgmt_thermal_over_typical(ref: String, t: String, c: String) -> String { f("gpui.mgmt.thermal.over.typical", ["ref": ref, "t": t, "c": c]) }
+
+    /// gpui.mgmt.models.poor = {n, plural, one {# part to improve} other {# parts to improve}}
+    static func gpui_mgmt_models_poor(n: Int) -> String { f("gpui.mgmt.models.poor", ["n": String(n)]) }
+
+    /// gpui.mgmt.models.fill = Use KiCad's on {n}
+    static func gpui_mgmt_models_fill(n: String) -> String { f("gpui.mgmt.models.fill", ["n": n]) }
+
+    /// gpui.mgmt.models.done = {n, plural, one {# part changed, board saved} other {# parts changed, board saved}}
+    static func gpui_mgmt_models_done(n: Int) -> String { f("gpui.mgmt.models.done", ["n": String(n)]) }
+
+    /// gpui.mgmt.models.sending = Sending {file}…
+    static func gpui_mgmt_models_sending(file: String) -> String { f("gpui.mgmt.models.sending", ["file": file]) }
+
+    /// gpui.mgmt.models.more = {n, plural, one {# more kind of part} other {# more kinds of part}}
+    static func gpui_mgmt_models_more(n: Int) -> String { f("gpui.mgmt.models.more", ["n": String(n)]) }
+
+    /// gpui.mgmt.models.now = Now: {file}, {n, plural, one {# face} other {# faces}}
+    static func gpui_mgmt_models_now(file: String, n: Int) -> String { f("gpui.mgmt.models.now", ["file": file, "n": String(n)]) }
+
+    /// gpui.mgmt.models.now.file = Now: {file}
+    static func gpui_mgmt_models_now_file(file: String) -> String { f("gpui.mgmt.models.now.file", ["file": file]) }
+
+    /// gpui.mgmt.models.found.library = KiCad's library has {file}, {n, plural, one {# face} other {# faces}}
+    static func gpui_mgmt_models_found_library(file: String, n: Int) -> String { f("gpui.mgmt.models.found.library", ["file": file, "n": String(n)]) }
+
+    /// gpui.mgmt.models.found.project = In the project's folder: {file}, {n, plural, one {# face} other {# faces}}
+    static func gpui_mgmt_models_found_project(file: String, n: Int) -> String { f("gpui.mgmt.models.found.project", ["file": file, "n": String(n)]) }
+
+    /// gpui.mgmt.models.fits = The model is {w} × {l} × {h} mm and fits the footprint ({pw} × {pl} mm). Check that pin 1 is at the right end.
+    static func gpui_mgmt_models_fits(w: String, l: String, h: String, pw: String, pl: String) -> String { f("gpui.mgmt.models.fits", ["w": w, "l": l, "h": h, "pw": pw, "pl": pl]) }
+
+    /// gpui.mgmt.models.misfit = The model is {w} × {l} × {h} mm, the footprint {pw} × {pl} mm: it may be another package.
+    static func gpui_mgmt_models_misfit(w: String, l: String, h: String, pw: String, pl: String) -> String { f("gpui.mgmt.models.misfit", ["w": w, "l": l, "h": h, "pw": pw, "pl": pl]) }
+
+    /// gpui.mgmt.models.how = A STEP file named with {mpn} in {folder} is offered here by itself.
+    static func gpui_mgmt_models_how(mpn: String, folder: String) -> String { f("gpui.mgmt.models.how", ["mpn": mpn, "folder": folder]) }
 
     /// gpui.streamer.account = account {n}
     static func gpui_streamer_account(n: String) -> String { f("gpui.streamer.account", ["n": n]) }

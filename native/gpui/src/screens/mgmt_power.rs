@@ -61,7 +61,7 @@ fn select_case(app: &mut Backplane, name: &str, cx: &mut Context<Backplane>) {
     app.ui_epoch += 1; cx.notify();
 }
 /// One of the hub's requests (to fill the panel in, or to find a part's missing number), sent as the person's message in the pane's thread.
-fn ask(app: &mut Backplane, text: String, cx: &mut Context<Backplane>) {
+pub(super) fn ask(app: &mut Backplane, text: String, cx: &mut Context<Backplane>) {
     let tid = crate::screens::attach::raw_id(app.data["thread"]["id"].as_str().unwrap_or("")).to_string();
     if text.is_empty() || tid.is_empty() { return }
     let msg = format!("m{}-power", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis()));

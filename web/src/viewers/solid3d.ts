@@ -455,6 +455,8 @@ export class Solid3DViewer {
   // Orbit camera state
   private center: [number, number, number] = [0, 0, 0];
   private target: [number, number, number] = [0, 0, 0];
+  /** The board whose view the person moved: a save of it leaves the camera where it is, until a named view or Fit. */
+  private moved = "";
   private radius = 50;
   private dist = 120;
   private yaw = 0.6;
@@ -752,9 +754,8 @@ export class Solid3DViewer {
       this.boardBatch = this.uploadBatch(msg.positions, msg.normals, msg.colors, 0);
       this.center = [msg.center[0], msg.center[1], msg.center[2]];
       this.relief = { of: reliefOf(msg.positions), tex: this.relief?.tex ?? null, stale: true, any: false };
-      this.target = [msg.center[0], msg.center[1], msg.center[2]];
       this.radius = msg.radius;
-      this.fit();
+      if (!this.moved || this.moved !== msg.key) this.fit();
       this.cbs.onStatus?.("");
       this.scheduleDraw();
     } else if (msg.kind === "part") {
@@ -934,6 +935,7 @@ export class Solid3DViewer {
 
   /** Named camera view preset matching native/gpui/src/viewers/solid.rs Camera::named. */
   setView(view: SolidViewName): void {
+    this.moved = "";
     const fov = (35 * Math.PI) / 180;
     const rect = this.canvas.getBoundingClientRect();
     const aspect = rect.width > 1 && rect.height > 1 ? rect.width / rect.height : 1;
@@ -943,6 +945,16 @@ export class Solid3DViewer {
     const { yaw, pitch } = solidViewAngles(view);
     this.yaw = yaw;
     this.pitch = pitch;
+    this.scheduleDraw();
+  }
+
+  /** The camera close to a part (mm, y up), from the way it looks now, or from its side of the board when that hides it. */
+  lookAt(part: { at: [number, number]; half: number; back: boolean }): void {
+    this.target = [part.at[0], part.at[1], this.center[2]];
+    this.dist = Math.min(this.radius * 4, Math.max(part.half, 1) * 9);
+    if (part.back ? this.pitch > -0.3 : this.pitch < 0.3) this.pitch = part.back ? -0.8 : 0.8;
+    this.moved = this.activeKey;
+    this.cbs.onUserMove?.();
     this.scheduleDraw();
   }
 
@@ -1141,7 +1153,8 @@ export class Solid3DViewer {
         this.dist = Math.max(Math.min(this.radius * 0.015, 0.5), Math.min(this.radius * 20, this.dist * (this.pinchDist / dist)));
       }
       this.pinchDist = dist;
-      this.cbs.onUserMove?.();
+      this.moved = this.activeKey;
+    this.cbs.onUserMove?.();
       this.scheduleDraw();
       return;
     }
@@ -1159,6 +1172,7 @@ export class Solid3DViewer {
       this.yaw += dx * 0.008;
       this.pitch = Math.max(-Math.PI * 0.49, Math.min(Math.PI * 0.49, this.pitch + dy * 0.008));
     }
+    this.moved = this.activeKey;
     this.cbs.onUserMove?.();
     this.scheduleDraw();
   };
@@ -1172,6 +1186,7 @@ export class Solid3DViewer {
     ev.preventDefault();
     const factor = ev.deltaY < 0 ? 1 / 1.16 : 1.16;
     this.dist = Math.max(Math.min(this.radius * 0.015, 0.5), Math.min(this.radius * 20, this.dist * factor));
+    this.moved = this.activeKey;
     this.cbs.onUserMove?.();
     this.scheduleDraw();
   };

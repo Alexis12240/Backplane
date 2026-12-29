@@ -100,6 +100,8 @@ pub struct Footprint {
     pub fab: Vec<Shape>,
     /// attributes: (attr ... dnp), (attr ... exclude_from_bom), board_only
     pub dnp: bool,
+    /// left out of both the BOM and the placement files: a drawing, stitching vias, a jumper of copper
+    pub unplaced: bool,
 }
 
 /// The board's surface finish, from the stackup's `copper_finish`.

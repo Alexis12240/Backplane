@@ -12,6 +12,7 @@ import { mountDiffPane, mountFilesPane, mountReviewPane, type PaneHandle } from 
 import { Plot2DViewer, type LayerMasks } from "./plot2d";
 import { mapTicks, type NetMap } from "./net-map";
 import { filmBar, type HeatFilm } from "./heat-film";
+import type { PartPlace } from "../mgmt-model";
 import { threeDigits } from "../units";
 import { kicadDocumentPath } from "./kicad-path";
 import { kicadLabel } from "./kicad-icons";
@@ -272,6 +273,8 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
   showProbe: (probe: string) => void;
   showNetMap: (map: NetMap | null) => void;
   showHeatFilm: (film: HeatFilm | null) => void;
+  /** The 3D view, when it is the page, goes to a part. */
+  lookAt: (part: PartPlace) => void;
 } {
   const header = document.createElement("div");
   header.className = "bp-vh";
@@ -2319,6 +2322,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     },
     showProbe(probe: string) { void showProbe(probe); },
     showNetMap(map: NetMap | null) { netMap = map; drawNetMap(); },
+    lookAt(part: PartPlace) { if (page === "3d" || page === "split") solid3d?.lookAt(part); },
     showHeatFilm(next: HeatFilm | null) {
       film = next;
       if (!film || (solid3d && (page === "3d" || page === "split"))) { drawFilm(); return; }

@@ -206,6 +206,8 @@ static DETAIL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub fn layers(b: &Board) -> Vec<Layer> { layers_within(b, MOST_TRIS) }
 /// A board with many parts leaves them more room: its own model as fine as fits this many triangles (`stream::board_budget`).
 pub const MOST_TRIS_WITH_PARTS: usize = 380_000;
+/// The same for a board with some dozens of parts: a demo board of 120 parts and 590,000 triangles left them too little, and two came rough.
+pub const MOST_TRIS_WITH_SOME: usize = 480_000;
 /// `layers`, as fine as fits `most` triangles: degrades solder mask relief (full relief -> copper tint without walls -> flat mask)
 /// before coarsening arcs so small boards keep full PBR relief and dense boards stay within budget for their 3D parts.
 /// Within `unless`: nothing, once it is stopped.

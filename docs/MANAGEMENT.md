@@ -149,6 +149,23 @@ loss_w, most_loaded: {what, amps, limit_amps, loss_w}, load, over, warnings, cop
   `mgmt.power.film {project}` is how the board warms over simulated time, drawn on the 3D board (same file, "How it warms").
 - Drawn by the desktop and the web client. The phone apps have the data and the calls and no view of it yet.
 
+## 3D models (`mgmt.models.<digest>`)
+
+The board's parts by how well their 3D model shows them, and the way to a better one (`kicad/modelpanel.rs`; the rules, `kicad/partmodels.rs`,
+are in `docs/kicad-models.md`).
+
+`{badge, board, folder, counts: {none, missing, simple, generic, own}, fills, more, rows: [{id, refs, footprint, values, mpn, mfr, grade, faces,
+model, offer: {path, from, faces, seated}, back, fit: {model, part, ok}, ask}]}`
+
+- A row is the parts of one footprint, part number and model; the worst grade first. The badge counts the parts graded `none`, `missing` or `simple`.
+- `mgmt.models.show {project, refs}` selects the parts in the open KiCad and lights them in the viewers; its `look: {at, half, back}` is the first part's
+  place on the 3D board (mm, y up), which the 3D view then goes to.
+- `mgmt.models.set {project, refs, path, thread?}` puts a model on them; `mgmt.models.fill {project, thread?}` puts KiCad's own on the `fills` parts
+  whose place for it is known; `mgmt.models.turn {project, refs, thread?}` turns theirs a quarter; `mgmt.models.back {project, refs, thread?}` puts the earlier ones
+  back. Each is one commit of the thread's, written by KiCad, and answers `{changed, saved, fit}`. Without `thread` it is the one open.
+- `ask` is what "Ask the agent" sends as the person's message.
+- Drawn by the desktop and the web client. The phone apps have the data and the calls and no view of it yet.
+
 ## Adding a panel
 
 Hub side (`native/host/src/kicad/<yours>.rs`): implement `mgmt::Panel` and call `mgmt::register(Arc::new(YourPanel))` from your `start`:

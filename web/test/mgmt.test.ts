@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { buildBomUndoParams, filterBomLines, findingRefs, heatEstimate, inUnit, isBomWriteCurrent, isChecksFixCurrent, loadPercent, mgmtPanelsOf, powerNumbers } from "../src/mgmt-model";
+import { buildBomUndoParams, filterBomLines, findingRefs, heatEstimate, inUnit, isBomWriteCurrent, isChecksFixCurrent, loadPercent, mgmtPanelsOf, modelFile, modelSearchUrl, powerNumbers } from "../src/mgmt-model";
 
 describe("Management strip pure model", () => {
 
@@ -21,6 +21,13 @@ describe("Management strip pure model", () => {
     expect(powerNumbers(r)).toEqual(["12.5 mV", "250 mW", "50%"]);
     expect(powerNumbers({ ...r, status: "not_computed" })).toBeNull();
     expect(powerNumbers({ net: "P", status: "error" })).toBeNull();
+  });
+
+  test("3D models: a tab of its own, a file by its name, a search only with a part number", () => {
+    expect(mgmtPanelsOf({ panels: [{ id: "models", label: "3D models" }] } as never).map((p) => p.id)).toEqual(["models"]);
+    expect(["${KICAD10_3DMODEL_DIR}/A.3dshapes/B.step", "C:\\x\\y.stp", "z.wrl"].map(modelFile)).toEqual(["B.step", "y.stp", "z.wrl"]);
+    expect(modelSearchUrl({ mpn: "SM02B-SRSS-TB", mfr: "JST" } as never)).toContain("JST%20SM02B-SRSS-TB");
+    expect(modelSearchUrl({ mpn: "", mfr: "JST" } as never)).toBeNull();
   });
 
   test("Heat: whole degrees marked as an estimate, none while a number is missing", () => {

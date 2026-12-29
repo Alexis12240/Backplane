@@ -3177,6 +3177,7 @@ fn waits_far(v: &Value) -> bool {
     if matches!(m, "subscribe" | "unsubscribe" | "thread.entries" | "thread.open" | "link.resolve") { return false }
     // A command can name a remote project in the draft itself.
     if m == "composer.run" && matches!(crate::session::composer::word_of(s(p, "text")), Some(crate::session::composer::Word::Spawn)) { return true }
+    if matches!(m, "mgmt.models.set" | "mgmt.models.fill" | "mgmt.models.turn" | "mgmt.models.back") { return true } // KiCad opens the board and saves it (kicad/modelpanel.rs)
     if m == "mgmt.power.film" { return true } // worked out for seconds (kicad/thermal.rs); a page that hears nothing meanwhile connects anew and loses it
     if m == "clone.repos" || m == "clone.signin" { return true } // gh may take seconds: answered later, the socket keeps answering meanwhile
     machines::is_far(s(p, "thread")) || machines::is_far(s(p, "project")) || matches!(m, "viewer.info" | "viewer.probe")
