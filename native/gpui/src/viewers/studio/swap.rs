@@ -53,7 +53,7 @@ impl ChildPane {
             say += &format!("size {w:.0} {h:.0}\n"); // i18n-ok: renderer protocol
         }
         for (set, line) in [
-            (s.light, "background 1".to_owned()), // i18n-ok: renderer protocol
+            (old.back != "0", format!("background {}", old.back)), // i18n-ok: renderer protocol
             (s.realtime, "set realtime 1".to_owned()), // i18n-ok: renderer protocol
             (!s.mat, "set mat 0".to_owned()), // i18n-ok: renderer protocol
             (!s.dof, "set dof 0".to_owned()), // i18n-ok: renderer protocol
@@ -84,6 +84,7 @@ impl Backplane {
         let st = &mut self.screens.studio;
         let Some(old) = st.child.as_ref() else { return false };
         pane.like(old);
+        pane.back = old.back.clone();
         pane.aiming = false;
         pane.arrived = old.arrived;
         st.next = Some(Next { pane, beat, step: Step::Opening, since: Instant::now(), card: String::new(), on: card });
