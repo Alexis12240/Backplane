@@ -1294,9 +1294,12 @@ impl SolidPage {
     fn film_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (film, way) = self.core.film.as_ref()?;
         let s = film.seconds(*way);
-        let (text, dim, line) = (rgb(0xe6e9ef), rgb(0x9aa3b2), rgb(0x3a4456));
+        // as light or dark as the page it is on
+        let light = self.core.back.top.iter().map(|c| *c as u32).sum::<u32>() > 384;
+        let c = |n: &str| crate::theme::color(light, n);
+        let (text, dim, line, over) = (c("text"), c("dim"), c("line"), c("raise"));
         let btn = |id: &'static str, label: String| crate::ui::with_rect(div().id(id), move || id.to_string()).flex_shrink_0().px_2().h(crate::scale::tpx(TOOL_H)).flex().items_center().border_1().border_color(line).cursor_pointer()
-            .hover(|d| d.bg(rgba(0x2a3548ee))).child(label);
+            .hover(move |d| d.bg(over)).child(label);
         let at = self.film_box.clone();
         let track = crate::ui::with_rect(div().id("film:time"), || "film:time".to_string()).relative().flex_1().min_w(px(80.)).h(px(20.)).cursor_pointer()
             .child(canvas(move |b, _, _| *at.lock().unwrap_or_else(|e| e.into_inner()) = (f32::from(b.left()), f32::from(b.size.width)), |_, _, _, _| {}).absolute().size_full())
@@ -1311,24 +1314,25 @@ impl SolidPage {
             .child(div().absolute().top_0().left_0().right_0().h(px(9.)).flex().children((0..n).map(|i| div().flex_1().h_full().bg(heatfilm::shade(film.colors[i])))))
             .children(film.ticks.iter().map(tick));
         let mut note = tf("gpui.mgmt.thermal.film.note", &[]);
-        if !film.no_mass.is_empty() { note = format!("{note} {}", tf("gpui.mgmt.thermal.film.nomass", &[("what", film.no_mass.join(", ").into())])) } // i18n-ok: two sentences of the catalog
         // smoke is the studio's and SexyRendr's: a machine that draws plainly has none to offer
         let there = matches!(self.film_on, FilmOn::There(_));
         let smoky = film.over() && (there || rays().1);
         if smoky && self.core.smokes { note = format!("{note} {}", tf("gpui.mgmt.thermal.film.smoke.note", &[])) } // i18n-ok: two sentences of the catalog
-        Some(div().id("film").map(|d| if there { d.w_full() } else { d.absolute().left_2().right_2().bottom_2() }).p_2().flex().flex_col().gap_1().bg(rgba(0x161c26ee)).border_1().border_color(line).text_size(crate::scale::tpx(12.)).text_color(text).occlude()
+        // (the list ends the note: nothing closes it)
+        if !film.no_mass.is_empty() { note = format!("{note} {}", tf("gpui.mgmt.thermal.film.nomass", &[("what", film.no_mass.join(", ").into())])) } // i18n-ok: two sentences of the catalog
+        Some(div().id("film").map(|d| if there { d.w_full() } else { d.absolute().left_2().right_2().bottom_2() }).p_2().flex().flex_col().gap_1().bg(c("panel")).border_1().border_color(line).text_size(crate::scale::tpx(12.)).text_color(text).occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(div().flex().items_center().gap_2()
                 .child(btn("film:play", tf(if self.film_run.1 { "gpui.mgmt.thermal.film.pause" } else { "gpui.mgmt.thermal.film.play" }, &[])).on_click(cx.listener(|this, _, _, cx| { if this.film_run.1 { this.film_pause() } else { this.film_play(cx) } cx.notify() })))
-                .child(btn("film:speed", format!("{}×", heatfilm::SPEEDS[self.film_run.2])).tooltip(crate::keys::tip(&tf("gpui.mgmt.thermal.film.speed", &[]), "", false)).on_click(cx.listener(|this, _, _, cx| { this.film_run.2 = (this.film_run.2 + 1) % heatfilm::SPEEDS.len(); cx.notify() })))
+                .child(btn("film:speed", format!("{}×", heatfilm::SPEEDS[self.film_run.2])).tooltip(crate::keys::tip(&tf("gpui.mgmt.thermal.film.speed", &[]), "", light)).on_click(cx.listener(|this, _, _, cx| { this.film_run.2 = (this.film_run.2 + 1) % heatfilm::SPEEDS.len(); cx.notify() })))
                 .child(track)
-                .children(smoky.then(|| btn("film:smoke", tf("gpui.mgmt.thermal.film.smoke", &[])).when(self.core.smokes, |d| d.border_color(rgb(0xffe066)))
+                .children(smoky.then(|| btn("film:smoke", tf("gpui.mgmt.thermal.film.smoke", &[])).when(self.core.smokes, |d| d.border_color(c("accent")))
                     .on_click(cx.listener(|this, _, _, cx| { this.core.smokes = !this.core.smokes; if let FilmOn::There(tell) = &this.film_on { let _ = tell.send(format!("smoke {}\n", this.core.smokes as u8)); } /* i18n-ok: renderer protocol */ this.core.bump_view(); this.ask_render(false); cx.notify() }))))
                 .child(btn("film:close", trs("Close")).on_click(cx.listener(|_, _, _, cx| cx.emit(SolidEvent::FilmClosed)))))
             .child(div().flex().flex_wrap().items_center().gap_x_3().gap_y_1()
                 .child(div().flex_shrink_0().w(crate::scale::tpx(110.)).text_size(crate::scale::tpx(16.)).child(heatfilm::clock(s)))
                 .child(div().flex_shrink_0().child(tf("gpui.mgmt.thermal.film.hottest", &[("c", format!("{:.0}", film.hottest_at(s)).into())])))
-                .children((!there).then(|| div().flex_1().min_w(px(120.)).font_weight(FontWeight::BOLD).child(film.saying(s))))
+                .children((!there).then(|| div().flex_1().min_w(px(320.)).font_weight(FontWeight::BOLD).child(film.saying(s))))
                 .child(scale))
             // a row of one height: SexyRendr's window above it must not change its size as the words do
             .children(there.then(|| div().w_full().h(crate::scale::tpx(36.)).overflow_hidden().line_height(crate::scale::tpx(18.)).font_weight(FontWeight::BOLD).child(film.saying(s))))

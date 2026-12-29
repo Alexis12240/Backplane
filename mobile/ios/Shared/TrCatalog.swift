@@ -5620,8 +5620,8 @@ gpui.mgmt.cases.assumed	Simulated, not measured: steady state, with the parts th
 gpui.mgmt.cases.at	Volts at each point	各点の電圧	Voltaje en cada punto
 gpui.mgmt.cases.wires	Current in each wire	各配線の電流	Corriente en cada cable
 gpui.mgmt.cases.fault	Fault: {what}	故障: {what}	Fallo: {what}
-gpui.mgmt.thermal.title	Estimated temperature of the board	基板の推定温度	Temperatura estimada de la placa
-gpui.mgmt.thermal.hottest	Hottest point	最も熱い点	Punto más caliente
+gpui.mgmt.thermal.title	Board temperature	基板の推定温度	Calor de la placa
+gpui.mgmt.thermal.hottest	Hottest point of the board	最も熱い点	Punto más caliente de la placa
 gpui.mgmt.thermal.range	Between {lo} and {hi} °C, by how well still air cools it	{lo}～{hi} °C（静止空気の冷え方による）	Entre {lo} y {hi} °C, según cuánto enfríe el aire quieto
 gpui.mgmt.thermal.air	Air at {c} °C	空気 {c} °C	Aire a {c} °C
 gpui.mgmt.thermal.heat	Heat in: {parts} from parts, {copper} from copper. Out by both faces: {out}	入る熱: 部品から {parts}、銅箔から {copper}。両面から出る熱: {out}	Calor que entra: {parts} de las piezas, {copper} del cobre. Sale por las dos caras: {out}
@@ -7396,14 +7396,14 @@ kicad.said.graphic	{net} has copper drawn as a graphic shape ({kind}), which is 
 kicad.said.fine	the plane does not reach {pad} in the mesh: its joint is too fine to model	メッシュ上でプレーンが {pad} に届きません。接続部が細かすぎて計算できません	el plano no llega a {pad} en la malla: su unión es demasiado fina para calcularla
 kicad.said.detailed	the planes are too detailed to mesh as finely as the answer needs	プレーンが細かすぎて、必要な精度で計算できません	los planos tienen demasiado detalle para calcularlos con la precisión necesaria
 kicad.said.detailed.count	the planes are too detailed to mesh ({n} triangles)	プレーンが細かすぎて計算できません (三角形 {n} 個)	los planos tienen demasiado detalle para calcularlos ({n} triángulos)
-kicad.said.thickness	the board gives no copper thickness for {layers}: 35 um (1 oz) is assumed	基板に {layers} の銅箔厚がありません。35 µm (1 oz) と仮定します	la placa no indica el grosor del cobre de {layers}: se suponen 35 µm (1 oz)
+kicad.said.thickness	The board gives no copper thickness for {layers}: 35 um (1 oz) is assumed	基板に {layers} の銅箔厚がありません。35 µm (1 oz) と仮定します	La placa no indica el grosor del cobre de {layers}: se suponen 35 µm (1 oz)
 kicad.said.inner	{layer} is taken as {um} um: etched inner copper of {foil} um may be as thin as {least} um (IPC-A-600 class 2), and its share of the drop up to {more} % more	{layer} は {um} µm として計算しています。{foil} µm の内層銅箔はエッチング後 {least} µm まで薄くなることがあり (IPC-A-600 クラス2)、その分の電圧降下は最大 {more} % 増えます	{layer} se toma como {um} µm: el cobre interno de {foil} µm, una vez grabado, puede quedar en {least} µm (IPC-A-600 clase 2), y su parte de la caída subir hasta un {more} %
-kicad.said.custom	pad {pad} has a custom shape: only its anchor is read	パッド {pad} はカスタム形状です。アンカーだけを読み取ります	el pad {pad} tiene una forma personalizada: solo se lee su ancla
-kicad.said.unfilled	a zone of {net} on {layer} has no fill in the file: fill zones and save, or it is left out	{layer} の {net} のゾーンはファイル内で塗りつぶされていません。塗りつぶして保存しないと計算に入りません	una zona de {net} en {layer} no está rellena en el archivo: rellena las zonas y guarda, o no se cuenta
-kicad.said.rough	the hottest point moves {n} % when the cells are halved: its temperature is rough	セルを半分にすると最高温点が {n} % 変わります。この温度はおおよその値です	el punto más caliente cambia un {n} % con una malla el doble de fina: su temperatura es aproximada
-kicad.said.nowatts	none of the parts with watts has a pad on the board	電力のある部品のうち、基板にパッドを持つものがありません	ninguna de las piezas con potencia tiene un pad en la placa
+kicad.said.custom	Pad {pad} has a custom shape: only its anchor is read	パッド {pad} はカスタム形状です。アンカーだけを読み取ります	El pad {pad} tiene una forma personalizada: solo se lee su ancla
+kicad.said.unfilled	A zone of {net} on {layer} has no fill in the file: fill zones and save, or it is left out	{layer} の {net} のゾーンはファイル内で塗りつぶされていません。塗りつぶして保存しないと計算に入りません	Una zona de {net} en {layer} no está rellena en el archivo: rellena las zonas y guarda, o no se cuenta
+kicad.said.rough	The hottest point moves {n} % when the cells are halved: its temperature is rough	セルを半分にすると最高温点が {n} % 変わります。この温度はおおよその値です	El punto más caliente cambia un {n} % con una malla el doble de fina: su temperatura es aproximada
+kicad.said.nowatts	None of the parts with watts has a pad on the board	電力のある部品のうち、基板にパッドを持つものがありません	Ninguna de las piezas con potencia tiene un pad en la placa
 kicad.said.noedge	the board has no edge	基板に外形線がありません	la placa no tiene contorno
-kicad.said.big	the board is too big to work out its temperature	基板が大きすぎて温度を計算できません	la placa es demasiado grande para calcular su temperatura
+kicad.said.big	The board is too big to work out its temperature	基板が大きすぎて温度を計算できません	La placa es demasiado grande para calcular su temperatura
 kicad.said.unread	the board could not be read	基板を読み取れませんでした	no se pudo leer la placa
 """#
 
@@ -11772,18 +11772,18 @@ kicad.said.unread	the board could not be read	基板を読み取れませんで�
     /// kicad.said.detailed.count = the planes are too detailed to mesh ({n} triangles)
     static func kicad_said_detailed_count(n: String) -> String { f("kicad.said.detailed.count", ["n": n]) }
 
-    /// kicad.said.thickness = the board gives no copper thickness for {layers}: 35 um (1 oz) is assumed
+    /// kicad.said.thickness = The board gives no copper thickness for {layers}: 35 um (1 oz) is assumed
     static func kicad_said_thickness(layers: String) -> String { f("kicad.said.thickness", ["layers": layers]) }
 
     /// kicad.said.inner = {layer} is taken as {um} um: etched inner copper of {foil} um may be as thin as {least} um (IPC-A-600 class 2), and its share of the drop up to {more} % more
     static func kicad_said_inner(layer: String, um: String, foil: String, least: String, more: String) -> String { f("kicad.said.inner", ["layer": layer, "um": um, "foil": foil, "least": least, "more": more]) }
 
-    /// kicad.said.custom = pad {pad} has a custom shape: only its anchor is read
+    /// kicad.said.custom = Pad {pad} has a custom shape: only its anchor is read
     static func kicad_said_custom(pad: String) -> String { f("kicad.said.custom", ["pad": pad]) }
 
-    /// kicad.said.unfilled = a zone of {net} on {layer} has no fill in the file: fill zones and save, or it is left out
+    /// kicad.said.unfilled = A zone of {net} on {layer} has no fill in the file: fill zones and save, or it is left out
     static func kicad_said_unfilled(net: String, layer: String) -> String { f("kicad.said.unfilled", ["net": net, "layer": layer]) }
 
-    /// kicad.said.rough = the hottest point moves {n} % when the cells are halved: its temperature is rough
+    /// kicad.said.rough = The hottest point moves {n} % when the cells are halved: its temperature is rough
     static func kicad_said_rough(n: String) -> String { f("kicad.said.rough", ["n": n]) }
 }
