@@ -836,7 +836,7 @@ fn menu_items(name: &str, part: Option<&Part>, pcb: &str, views: &[&str], back: 
         if let Some(p) = part {
             for (what, value) in [("Value", &p.value), ("Footprint", &p.footprint), ("3D model", &p.model)] { // i18n-ok: structured agent prompt context
                 if !value.is_empty() {
-                    about.push(format!("- {what}: {value}"));
+                    about.push(format!("- {what}: {value}")); // i18n-ok: joins translated words
                 }
             }
         }
