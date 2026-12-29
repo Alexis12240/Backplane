@@ -343,9 +343,10 @@ impl Backplane {
             Event::Data(tag,v) if tag==streamer::TAG => self.streamer_ids(&v,cx),
             Event::Data(tag,v) if tag=="hubupd" => { if self.hub_upd_ready && selfupdate::hub_said(&v) { self.app_check(cx); } cx.notify(); }
             Event::Data(tag,v) if tag=="names" => { screens::xprobe::got_names(self,&v); cx.notify(); }
-            Event::Data(tag,v) if tag=="xsel" => { screens::xprobe::got_select(self,&v); cx.notify(); }
+            Event::Data(tag,v) if tag=="xsel" => { screens::xprobe::got_select(self,&v); screens::mgmt_models::look(self,&v["result"]["look"],cx); cx.notify(); }
             Event::Data(tag,v) if tag=="power-map" => { screens::netmap::got(self,&v); self.ui_epoch+=1; cx.notify(); }
             Event::Data(tag,v) if tag=="power-film" => { screens::mgmt_power::got_film(self,&v,cx); self.ui_epoch+=1; cx.notify(); }
+            Event::Data(tag,v) if tag=="models" => { screens::mgmt_models::got(self,&v); self.ui_epoch+=1; cx.notify(); }
             Event::Data(tag,v) if tag=="xsel-tap" => { eprintln!("GPUI_LOG {}",serde_json::json!({"event":"xprobe_tap","ok":v["ok"],"kicad":v["kicad"],"found":v["found"],"error":v["error"]})); }
             #[cfg(feature = "dev-profile")] Event::Data("dev-profile", v) => devprof::hub_report(v),
             Event::Data("composer-launch", v) => {

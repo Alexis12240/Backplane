@@ -12,6 +12,7 @@ import { mountDiffPane, mountFilesPane, mountReviewPane, type PaneHandle } from 
 import { Plot2DViewer, type LayerMasks } from "./plot2d";
 import { mapTicks, type NetMap } from "./net-map";
 import { filmBar, type HeatFilm } from "./heat-film";
+import type { PartPlace } from "../mgmt-model";
 import { threeDigits } from "../units";
 import { kicadDocumentPath } from "./kicad-path";
 import { kicadLabel } from "./kicad-icons";
@@ -244,8 +245,8 @@ function netMapLegend(map: NetMap, light: boolean): HTMLElement {
     el.textContent = text;
     box.appendChild(el);
   };
-  line("bp-v-netmap-title", map.kind === "temperature" ? t("gpui.mgmt.power.map.temperature", "Estimated temperature") : map.kind === "voltage" ? t("gpui.mgmt.power.map.lost", "Volts lost") : t("gpui.mgmt.power.map.density", "Current density"));
-  line("bp-v-netmap-net", map.kind === "temperature" ? t("gpui.mgmt.thermal.air", "Air at {c} °C", { c: threeDigits(map.ambient_c ?? 0) }) : map.net);
+  line("bp-v-netmap-title", map.kind === "temperature" ? t("gpui.mgmt.power.map.temperature", "Estimated temperature") : map.kind === "voltage" ? (map.case ? t("gpui.mgmt.cases.at", "Volts at each point") : t("gpui.mgmt.power.map.lost", "Volts lost")) : map.unit === "A" ? t("gpui.mgmt.cases.wires", "Current in each wire") : t("gpui.mgmt.power.map.density", "Current density"));
+  line("bp-v-netmap-net", map.kind === "temperature" ? t("gpui.mgmt.thermal.air", "Air at {c} °C", { c: threeDigits(map.ambient_c ?? 0) }) : map.case ?? map.net);
   const colors = light ? map.colors.light : map.colors.dark;
   const scale = document.createElement("div"), ramp = document.createElement("div");
   scale.className = "bp-v-netmap-scale";
@@ -272,6 +273,8 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
   showProbe: (probe: string) => void;
   showNetMap: (map: NetMap | null) => void;
   showHeatFilm: (film: HeatFilm | null) => void;
+  /** The 3D view, when it is the page, goes to a part. */
+  lookAt: (part: PartPlace) => void;
 } {
   const header = document.createElement("div");
   header.className = "bp-vh";
@@ -357,9 +360,9 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     filmSlot.replaceChildren(bar.el);
   }
   function drawNetMap(): void {
-    const on = !!netMap && !!plot2d && (page === "board" || page === "split");
-    plot2d?.setNetMap(on ? netMap : null);
-    legendSlot.replaceChildren(...(on && netMap ? [netMapLegend(netMap, isLight())] : []));
+    plot2d?.setNetMap(page === "board" || page === "schematic" || page === "split" ? netMap : null);
+    const on = plot2d?.netMapShown() ?? null;
+    legendSlot.replaceChildren(...(on ? [netMapLegend(on, isLight())] : []));
   }
 
   stageWrap.append(stage, overlayEl, layersPop, infoEl, legendSlot, filmSlot);
@@ -1747,6 +1750,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
             const frame = decodeBloodFfiSceneFrame(payload, `blood:${docPath}`);
             liveFrame = frame;
             plot2d.setFrame(frame);
+            if (netMap) drawNetMap();
             if (kicadEditor) kicadEditor.root.dataset.live = "1";
             setOverlay("none");
           }
@@ -2238,6 +2242,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
       }
       liveFrame = null;
       plot2d.setFrame(frame);
+      if (netMap) drawNetMap();
       void relight();
       const present = plot2d.presentMask();
       if (present !== layerPresent && isLayerPage(page)) {
@@ -2335,6 +2340,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     },
     showProbe(probe: string) { void showProbe(probe); },
     showNetMap(map: NetMap | null) { netMap = map; drawNetMap(); },
+    lookAt(part: PartPlace) { if (page === "3d" || page === "split") solid3d?.lookAt(part); },
     showHeatFilm(next: HeatFilm | null) {
       film = next;
       if (!film || (solid3d && (page === "3d" || page === "split"))) { drawFilm(); return; }

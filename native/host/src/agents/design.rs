@@ -113,6 +113,10 @@ impl Agents {
             }
         }
     }
+    /// Whether the thread holds or waits for the lock of the document at `path`.
+    pub async fn has_doc(self: &Arc<Self>, thread: &str, path: &str) -> bool { self.lock_get(&kc::doc_lock(&kc::doc_of(&kc::route(path)))).await.has(thread) }
+    /// The thread's lock on that document, let go: a person's press took it, and no turn's end will free it.
+    pub async fn free_doc(self: &Arc<Self>, thread: &str, path: &str) { self.tool_lock_release(thread, &json!({"name": kc::doc_lock(&kc::doc_of(&kc::route(path)))})).await; }
     /// `doc_gate` for a file an agent's own tool call writes (a stackup): a lock nobody holds is taken on the spot, as `kicad_gate_take` does.
     pub(crate) async fn doc_gate_take(self: &Arc<Self>, thread: &str, doc: &str) -> Result<(), String> {
         match self.doc_gate(thread, doc).await {

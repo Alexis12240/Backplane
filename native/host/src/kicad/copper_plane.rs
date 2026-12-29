@@ -258,7 +258,7 @@ impl Sheet {
 }
 
 /// The net with its planes: `res` are conductances between nodes below `n`, `at` a node's place among them.
-pub struct Whole<'a> { pub n: usize, pub at: &'a [usize], pub res: &'a [(usize, usize, f64)], pub src: usize, pub draw: &'a HashMap<usize, f64> }
+pub struct Whole<'a> { pub n: usize, pub at: &'a [usize], pub res: &'a [(usize, usize, f64)], pub src: usize, pub draw: &'a HashMap<usize, f64>, /** the share of the farthest load's volts that is the least a load's own are held against */ pub floor: f64 }
 /// The volts below the source at each node, every conductance they were found with, each sheet's loss, and how much halving the mesh moved a load.
 pub struct Found { pub v: Vec<f64>, pub all: Vec<(usize, usize, f64)>, pub loss: Vec<f64>, pub moved: f64, /** the volts at each sheet's corners */ pub vs: Vec<Vec<f64>> }
 
@@ -286,7 +286,8 @@ impl Whole<'_> {
         if size(sheets) > MOST { return Err(format!("the planes are too detailed to mesh ({} triangles)", size(sheets))) }
         let (mut net, mut vs) = (vec![], sheets.iter().map(|s| vec![0.0; s.pts.len()]).collect::<Vec<_>>());
         self.pass(sheets, ROUGH, &mut net, &mut vs)?;
-        let moved = |a: &[f64], b: &[f64]| loads.iter().map(|l| ((b[*l] - a[*l]) / b[*l]).abs()).fold(0.0, f64::max);
+        // (a load that is all but at the source's volts, among others that are not, is held to a share of the farthest one's)
+        let moved = |a: &[f64], b: &[f64]| { let far = loads.iter().map(|l| b[*l].abs()).fold(0.0, f64::max) * self.floor; loads.iter().map(|l| (b[*l] - a[*l]).abs() / b[*l].abs().max(far)).fold(0.0, f64::max) };
         loop {
             // finer where the most is wrong: the worst triangles that make up four fifths of it, until a round changes little
             let mut calm = false;
@@ -412,7 +413,8 @@ pub(super) fn conjugate(n: usize, g: &[(usize, usize, f64)], src: usize, draw: &
         l.to = one.iter().map(|t| if *t == FREE { FREE } else { two[*t as usize] }).collect();
         ls.push(Level::new(&ground, &all));
     }
-    let done = draw.values().sum::<f64>() * done;
+    // (loads may give as well as take: the current is what moves, not what is left of it)
+    let done = draw.values().map(|a| a.abs()).sum::<f64>() * done;
     let (mut r, mut ap) = (vec![0.0; n], vec![0.0; n]);
     whole.times(x, &mut ap);
     for i in 0..n { r[i] = if i == src { 0.0 } else { draw.get(&i).copied().unwrap_or(0.0) - ap[i] } }

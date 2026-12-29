@@ -11,7 +11,7 @@ use std::{collections::HashMap, time::{Duration, Instant}};
 
 /// A panel's client side: drawn from the hub's `mgmt.<id>.<digest>` value (`data`; Null until it arrives).
 pub struct View { pub id: &'static str, pub body: fn(&mut Backplane, &Value, bool, &mut Context<Backplane>) -> AnyElement }
-pub const VIEWS: &[View] = &[View { id: "bom", body: super::mgmt_bom::body }, View { id: "fab", body: super::mgmt_fab::body }, View { id: "checks", body: super::mgmt_checks::body }, View { id: "power", body: super::mgmt_power::body }, View { id: "life", body: super::mgmt_life::body }, View { id: "plan", body: super::mgmt_plan::body }];
+pub const VIEWS: &[View] = &[View { id: "bom", body: super::mgmt_bom::body }, View { id: "fab", body: super::mgmt_fab::body }, View { id: "checks", body: super::mgmt_checks::body }, View { id: "power", body: super::mgmt_power::body }, View { id: "models", body: super::mgmt_models::body }, View { id: "life", body: super::mgmt_life::body }, View { id: "plan", body: super::mgmt_plan::body }];
 
 /// The `mgmt.watch` answer's tag range (Command::Ask): a fresh tag per request rejects stale answers after rapid board switches.
 pub const WATCH_TAG_BASE: u64 = 0x6d67_0000;
@@ -29,6 +29,10 @@ pub const MIN: f32 = 160.0;
 
 #[derive(Default)]
 pub struct Mgmt {
+    /// Desktop disclosure for the full fab reference table, scoped to one project.
+    pub fab_limits_project: Option<String>,
+    /// the Fab panel's Copy: presses so far, and whether its button says Copied now
+    pub fab_copied: u64, pub fab_copied_shown: bool,
     // The screenshot driver reads the state of the panel Review actually rendered,
     // including filtered lists. A subsequent render of the dock has its own state.
     pub review_snapshot: Option<(&'static str, String)>,
@@ -50,8 +54,12 @@ pub struct Mgmt {
     pub life: super::mgmt_life::Ui,
     /// the row pressed in the Power panel: "net" or "ref", and its name
     pub power_sel: Option<(&'static str, String)>,
+    /// it lists the versions to compare with
+    pub power_pick: bool,
     /// its map over the board (screens/netmap.rs)
     pub power_map: super::netmap::State,
+    /// The 3D models panel: the open row, and what its last change came to.
+    pub models: super::mgmt_models::Ui,
     /// the film of how its board warms (viewers/heatfilm.rs): the `id`s of the board's temperatures it fits, the project,
     /// and the film once it is here
     pub power_film: Option<(Vec<Value>, String, Option<std::sync::Arc<crate::viewers::heatfilm::Film>>)>,
@@ -148,7 +156,7 @@ fn want(app: &mut Backplane, project: &str) {
     let tag = next_watch_tag();
     app.screens.mgmt.asked = project.to_string();
     app.screens.mgmt.watch_tag = tag;
-    if app.screens.mgmt.project != project { app.screens.mgmt.digest.clear(); app.screens.mgmt.bom = Default::default(); app.screens.mgmt.checks.reset(); app.screens.mgmt.error.clear(); app.screens.mgmt.power_sel = None; app.screens.mgmt.power_map = Default::default(); app.screens.mgmt.plan_sel = None; app.screens.mgmt.plan_stackup_open = false; app.screens.mgmt.plan_ui.reset(); }
+    if app.screens.mgmt.project != project { app.screens.mgmt.digest.clear(); app.screens.mgmt.bom = Default::default(); app.screens.mgmt.checks.reset(); app.screens.mgmt.error.clear(); app.screens.mgmt.power_sel = None; app.screens.mgmt.power_pick = false; app.screens.mgmt.models = Default::default(); app.screens.mgmt.power_map = Default::default(); app.screens.mgmt.plan_sel = None; app.screens.mgmt.plan_stackup_open = false; app.screens.mgmt.plan_ui.reset(); }
     let _ = app.tx.try_send(Command::Ask("mgmt.watch".into(), json!({"project": project}), tag));
 }
 /// `mgmt.watch`'s answer: the project's digest (what its info keys end in).
@@ -210,6 +218,7 @@ pub fn controls(thread: &Value, m: &Mgmt) -> Vec<(String, String, String)> {
     v.extend(super::mgmt_life::controls(m));
     v.extend(super::mgmt_fab::controls(m));
     v.extend(super::mgmt_power::controls(m));
+    v.extend(super::mgmt_models::controls(m));
     v.extend(super::mgmt_plan::controls(m));
     v.extend(super::mgmt_checks::controls(m));
     v
@@ -221,6 +230,7 @@ pub fn act(app: &mut Backplane, a: &str, cx: &mut Context<Backplane>) {
     else if let Some(b) = a.strip_prefix("bom:") { super::mgmt_bom::act(app, b, cx) }
     else if let Some(b) = a.strip_prefix("fab:") { super::mgmt_fab::act(app, b, cx) }
     else if let Some(b) = a.strip_prefix("power:") { super::mgmt_power::act(app, b, cx) }
+    else if let Some(b) = a.strip_prefix("models:") { super::mgmt_models::act(app, b, cx) }
     else if let Some(b) = a.strip_prefix("plan:") { super::mgmt_plan::act(app, b, cx) }
     else if let Some(b) = a.strip_prefix("checks:") { super::mgmt_checks::act(app, b, cx) }
     else if let Some(b) = a.strip_prefix("life:") { super::mgmt_life::act(app, b, cx) }

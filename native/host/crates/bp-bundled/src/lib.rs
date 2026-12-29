@@ -10,6 +10,7 @@ pub const BUNDLED_FILES: &[(&str, &str)] = &[
     ("skills/manufacturing-review/SKILL.md", include_str!("../../../../../deploy/skills/manufacturing-review/SKILL.md")),
     ("skills/fab-spec/SKILL.md", include_str!("../../../../../deploy/skills/fab-spec/SKILL.md")),
     ("skills/kicad-sim/SKILL.md", include_str!("../../../../../deploy/skills/kicad-sim/SKILL.md")),
+    ("skills/kicad-sim/references/faults.md", include_str!("../../../../../deploy/skills/kicad-sim/references/faults.md")),
     ("skills/kicad-schematic-capture/SKILL.md", include_str!("../../../../../deploy/skills/kicad-schematic-capture/SKILL.md")),
     ("skills/kicad-schematic-capture/references/plan-format.md", include_str!("../../../../../deploy/skills/kicad-schematic-capture/references/plan-format.md")),
     ("skills/freecad/SKILL.md", include_str!("../../../../../deploy/skills/freecad/SKILL.md")),

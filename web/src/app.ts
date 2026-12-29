@@ -99,6 +99,7 @@ import { parsePopoutHash, popoutTabs, type PopoutSpec } from "./viewer-popout-mo
 import { mountViewerPane } from "./viewers/viewer-lazy";
 import type { NetMap } from "./viewers/net-map";
 import type { HeatFilm } from "./viewers/heat-film";
+import type { PartPlace } from "./mgmt-model";
 
 // What the viewer pane's chunk takes from this one instead of a second copy (build.ts VIEWER_SHARED)
 export { folderSilent, onLocaleChange, t, trs } from "./i18n";
@@ -147,6 +148,7 @@ export type ViewerMountFn = (el: HTMLElement, api: ViewerHostApi) => {
   /** Paints a net's map (kicad/copper_map.rs) over the board, or takes it away. */
   showNetMap?: (map: NetMap | null) => void;
   showHeatFilm?: (film: HeatFilm | null) => void;
+  lookAt?: (part: PartPlace) => void;
 };
 
 type SubId = number | string;
@@ -1495,6 +1497,7 @@ function mountApp(): void {
     getThreadId: () => selectedThreadId,
     getThreadGen: () => threadGen,
     onSendText: (text) => { void sendMessage(text); },
+    uploadFile: async (file) => (await uploadAttachedFile(selectedThreadId, file)).path,
     onProbe: (probe) => {
       viewerController?.showProbe?.(probe);
       secondaryViewerController?.showProbe?.(probe);
@@ -1503,6 +1506,10 @@ function mountApp(): void {
       netMap = map;
       viewerController?.showNetMap?.(map);
       secondaryViewerController?.showNetMap?.(map);
+    },
+    onLook: (part) => {
+      viewerController?.lookAt?.(part);
+      secondaryViewerController?.lookAt?.(part);
     },
     onHeatFilm: (film) => {
       if (film && activeRailKind !== "3d" && activeRailKind !== "split") openViewer("3d");
@@ -4303,6 +4310,7 @@ function mountPopoutApp(spec: PopoutSpec): void {
       onInsertDraft: papi.insertDraft,
       onProbe: (probe) => ctl.showProbe(probe),
       onNetMap: (map) => ctl.showNetMap(map),
+      onLook: (part) => ctl.lookAt(part),
       onHeatFilm: (film) => {
         if (film && curKind !== "3d" && curKind !== "split") openPage("3d");
         ctl.showHeatFilm(film);

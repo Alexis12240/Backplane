@@ -66,7 +66,7 @@ fn scale(kind: Kind, peak: f64) -> (Vec<f64>, Vec<(f64, f64)>) {
 }
 /// The peak itself at the top of a legend, unless a number is too near to write both.
 fn topped(mut ticks: Vec<(f64, f64)>, peak: f64) -> Vec<(f64, f64)> { if ticks.last().is_none_or(|t| t.1 < 0.9) { ticks.push((peak, 1.0)) } ticks }
-fn step_of(at: &[f64], v: f64) -> usize { at.iter().rposition(|t| v >= *t).unwrap_or(0) }
+pub fn step_of(at: &[f64], v: f64) -> usize { at.iter().rposition(|t| v >= *t).unwrap_or(0) }
 
 /// The shapes of a map: by layer, by step, outlines that turn one way (and holes the other).
 #[derive(Default)]
@@ -79,7 +79,7 @@ impl Shapes {
 }
 
 /// A stretch of track from `a` to `b`, `half` as wide to each side, with a round end where `round` says.
-fn bar(a: Pt, b: Pt, half: f64, round: [bool; 2]) -> Ring {
+pub fn bar(a: Pt, b: Pt, half: f64, round: [bool; 2]) -> Ring {
     const N: usize = 6;
     let turn = (b[1] - a[1]).atan2(b[0] - a[0]);
     let end = |c: Pt, from: f64, round: bool| (0..=N).filter(move |i| round || *i == 0 || *i == N).map(move |i| { let t = from + std::f64::consts::PI * i as f64 / N as f64; [c[0] + half * t.cos(), c[1] + half * t.sin()] });
@@ -169,9 +169,50 @@ fn to_mm(p: P) -> Pt { [p.0 / 1e6, p.1 / 1e6] }
 /// `{kind, steps, ticks: [[value, place]], colors: {dark, light}, peak, layers: [{layer, name, steps: [[step, [ring]]]}], marks}`. `steps` are where each colour begins (V or
 /// A/mm²) and `ticks` the legend's numbers, 0 at its foot and 1 at its top; a layer's rings are `[x, y, x, y...]`, painted in order with the non-zero rule; `layer` is the plot's own number of it.
 pub fn draw(f: &Field, kind: Kind) -> Value {
+    let (seen, top) = see(f, kind);
+    let (at, ticks) = scale(kind, top.0);
+    paint(&[(f, seen)], kind, top, at, ticks)
+}
+/// Volts and densities that several circuits' maps share, so that one colour means one thing on all of them: from the lowest volts to the highest,
+/// ground among them, and up to the densest current. The fields are lifted (`Field::lift`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Range { pub low: f64, pub high: f64, pub dense: f64 }
+impl Range {
+    pub fn of<'a>(fields: impl Iterator<Item = &'a Field>) -> Range {
+        fields.fold(Range { low: 0.0, high: 0.0, dense: 0.0 }, |r, f| {
+            let (low, high) = f.pads.iter().fold((r.low, r.high), |(l, h), p| (l.min(p.volts), h.max(p.volts)));
+            Range { low, high, dense: r.dense.max(f.dense) }
+        })
+    }
+}
+/// The map of a whole circuit: the copper of several nets, by the volts it is at (not those lost in it) or by its current density.
+pub fn draw_circuit(fields: &[&Field], kind: Kind, range: Range) -> Value {
+    let seen: Vec<_> = fields.iter().map(|f| (*f, see(f, kind))).collect();
+    let mut top: Top = (0.0, None);
+    for (_, (_, t)) in &seen { if t.0 > top.0 { top = *t } }
+    let seen: Vec<_> = seen.into_iter().map(|(f, (s, _))| (f, s)).collect();
+    let (at, ticks) = shared(kind, range);
+    paint(&seen, kind, top, at, ticks)
+}
+/// Where each step of colour begins on a range that several maps share, and the legend's numbers with their places on it.
+pub fn shared(kind: Kind, range: Range) -> (Vec<f64>, Vec<(f64, f64)>) {
+    if kind == Kind::Current { return scale(kind, range.dense) }
+    let span = range.high - range.low;
+    if !(span > 0.0 && span.is_finite()) { return (vec![0.0], vec![]) }
+    let by = round_number(span / TICKS, true);
+    let ticks = ((range.low / by - 1e-9).ceil() as i64..=(range.high / by + 1e-9).floor() as i64).map(|i| (sig(i as f64 * by), (i as f64 * by - range.low) / span)).collect();
+    ((0..FINE).map(|i| range.low + span * i as f64 / FINE as f64).collect(), topped(ticks, range.high))
+}
+/// A field's densest current, A/mm².
+pub fn densest(f: &Field) -> f64 { see(f, Kind::Current).1.0 }
+
+/// The highest value, and where it is.
+type Top = (f64, Option<(Pt, usize)>);
+/// What a field's planes have at their corners, and which of their triangles the source reaches.
+struct Seen { live: Vec<Vec<bool>>, values: Vec<Vec<f64>> }
+fn see(f: &Field, kind: Kind) -> (Seen, Top) {
     let live: Vec<Vec<bool>> = f.sheets.iter().map(reached).collect();
-    // the highest value, and where it is
-    let mut top: (f64, Option<(Pt, usize)>) = (0.0, None);
+    let mut top: Top = (0.0, None);
     let mut higher = |v: f64, p: Pt, l: usize| if v > top.0 { top = (v, Some((p, l))) };
     let mut values: Vec<Vec<f64>> = vec![];
     match kind {
@@ -201,27 +242,34 @@ pub fn draw(f: &Field, kind: Kind) -> Value {
             }
         }
     }
-    let (peak, place) = top;
-    let (at, ticks) = scale(kind, peak);
-    let edges: Vec<_> = f.sheets.iter().map(|p| sides(&p.sheet.tris)).collect();
+    (Seen { live, values }, top)
+}
+fn paint(of: &[(&Field, Seen)], kind: Kind, (peak, place): Top, at: Vec<f64>, ticks: Vec<(f64, f64)>) -> Value {
+    let edges: Vec<Vec<_>> = of.iter().map(|(f, _)| f.sheets.iter().map(|p| sides(&p.sheet.tris)).collect()).collect();
     let mut slack = SLACK;
-    let shapes = loop { let s = shapes(f, kind, &at, &live, &values, &edges, slack); if s.numbers() <= MOST || slack > 1.0 { break s } slack *= 2.0 };
+    let shapes = loop {
+        let mut s = Shapes::default();
+        for ((f, seen), edges) in of.iter().zip(&edges) { shapes(&mut s, f, kind, &at, &seen.live, &seen.values, edges, slack) }
+        if s.numbers() <= MOST * of.len().max(1) || slack > 1.0 { break s }
+        slack *= 2.0
+    };
+    let names = of.first().map(|o| o.0.layers.as_slice()).unwrap_or_default();
 
     let um = |v: f64| (v * 1000.0).round() as i64;
-    let layers: Vec<Value> = shapes.0.iter().rev().map(|(l, by)| json!({"layer": bp_kicad_core::board::layer_id(&f.layers[*l]), "name": f.layers[*l],
+    let layers: Vec<Value> = shapes.0.iter().rev().map(|(l, by)| json!({"layer": bp_kicad_core::board::layer_id(&names[*l]), "name": names[*l],
         "steps": by.iter().map(|(k, rs)| json!([k, rs.iter().map(|r| r.iter().flat_map(|p| [um(p[0]), um(p[1])]).collect::<Vec<_>>()).collect::<Vec<_>>()])).collect::<Vec<_>>()})).collect();
     // the source, the loads and, for current, where it is densest
     let mut marks: Vec<Value> = vec![];
-    for p in f.pads.iter().filter(|p| p.source || p.amps.is_some()) {
+    for p in of.iter().flat_map(|o| &o.0.pads).filter(|p| p.source || p.amps.is_some()) {
         if marks.iter().any(|m| m["pad"] == p.name.as_str()) { continue }
         marks.push(json!({"at": [um(p.centre[0]), um(p.centre[1])], "pad": p.name, "source": p.source, "amps": p.amps.map(sig), "volts": sig(p.volts)}));
     }
-    if let (Kind::Current, Some((p, l))) = (kind, place) { marks.push(json!({"at": [um(p[0]), um(p[1])], "peak": sig(peak), "layer": bp_kicad_core::board::layer_id(&f.layers[l])})) }
+    if let (Kind::Current, Some((p, l))) = (kind, place) { marks.push(json!({"at": [um(p[0]), um(p[1])], "peak": sig(peak), "layer": bp_kicad_core::board::layer_id(&names[l])})) }
     json!({"kind": kind.name(), "steps": at.iter().map(|v| sig(*v)).collect::<Vec<_>>(), "ticks": ticks.iter().map(|(v, p)| json!([sig(*v), sig(*p)])).collect::<Vec<_>>(), "colors": colours(at.len()), "peak": sig(peak), "layers": layers, "marks": marks})
 }
 
-fn shapes(f: &Field, kind: Kind, at: &[f64], live: &[Vec<bool>], values: &[Vec<f64>], edges: &[(Vec<Side>, Vec<[u32; 3]>)], slack: f64) -> Shapes {
-    let mut out = Shapes::default();
+#[allow(clippy::too_many_arguments)]
+fn shapes(out: &mut Shapes, f: &Field, kind: Kind, at: &[f64], live: &[Vec<bool>], values: &[Vec<f64>], edges: &[(Vec<Side>, Vec<[u32; 3]>)], slack: f64) {
     for (((p, on), v), edges) in f.sheets.iter().zip(live).zip(values).zip(edges) {
         let l = p.sheet.layer;
         for (k, t) in at.iter().enumerate() { for r in above(p, edges, v, on, if k == 0 { f64::NEG_INFINITY } else { *t }) { out.add(l, k, thin(&r, slack)) } }
@@ -233,7 +281,7 @@ fn shapes(f: &Field, kind: Kind, at: &[f64], live: &[Vec<bool>], values: &[Vec<f
     if kind == Kind::Voltage { for g in &f.flats { out.outline(g.layer, step_of(at, g.volts), thin(&g.ring, slack)) } }
     let mut barrels: BTreeMap<(usize, usize), f64> = BTreeMap::new(); // a via on a layer: its volts there, or the denser of its barrel's two sides
     for p in &f.pieces { match p.at {
-        Where::Barrel { via, upper } => for (l, v) in [(upper, p.volts.0), (upper + 1, p.volts.1)] { let e = barrels.entry((via, l)).or_insert(0.0); *e = e.max(if kind == Kind::Voltage { v } else { p.density }) },
+        Where::Barrel { via, upper } => for (l, v) in [(upper, p.volts.0), (upper + 1, p.volts.1)] { let e = barrels.entry((via, l)).or_insert(f64::NEG_INFINITY); *e = e.max(if kind == Kind::Voltage { v } else { p.density }) },
         Where::Track { layer, a, b, half } => {
             let (a, b, half) = (to_mm(a), to_mm(b), half / 1e6);
             if kind == Kind::Current { out.outline(layer, step_of(at, p.density), bar(a, b, half, [true; 2])); continue }
@@ -251,7 +299,6 @@ fn shapes(f: &Field, kind: Kind, at: &[f64], live: &[Vec<bool>], values: &[Vec<f
     } }
     for ((via, l), v) in barrels { let (c, d) = f.vias[via]; out.outline(l, step_of(at, v), oval(c, d, d, 0.0)) }
     if kind == Kind::Voltage { for p in &f.pads { for l in p.layers.0..=p.layers.1 { out.outline(l, step_of(at, p.volts), p.ring.clone()) } } }
-    out
 }
 
 #[cfg(test)]

@@ -2019,12 +2019,23 @@ body.bp-resizing iframe {
 .bp-power-head { padding: 4px 8px; font-size: 11px; border-bottom: 1px solid var(--line); }
 .bp-power-num, .bp-power-load { flex: none; width: 66px; text-align: right; white-space: nowrap; }
 .bp-power-load { width: 44px; }
+.bp-case-num { width: 84px; }
+.bp-power-was { width: 80px; color: var(--faint); }
+.bp-power-against { display: flex; gap: 8px; align-items: baseline; }
+.bp-power-against > .bp-mgmt-flex1 { white-space: normal; }
+.bp-power-versions { flex: none; max-height: 40%; overflow-y: auto; border-bottom: 1px solid var(--line); background: var(--panel); }
+.bp-power-versions > .bp-mgmt-row { cursor: pointer; }
 .bp-power-detail { display: flex; flex-direction: column; gap: 2px; padding-top: 4px; font-size: 11px; }
 .bp-power-detail > button { align-self: flex-end; }
 .bp-thermal { display: flex; flex-direction: column; gap: 2px; padding: 4px 8px 6px; border-bottom: 1px solid var(--line); font-size: 11px; }
 .bp-thermal-hottest { color: var(--text); font-size: 12px; }
 .bp-heat-ref { flex: none; }
 .bp-heat-lacks { text-align: right; }
+.bp-models-refs { flex: none; }
+.bp-models-what { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bp-models-offer { flex: none; color: var(--accent); font-size: 11px; }
+.bp-models-found { color: var(--text); }
+.bp-power-detail .bp-models-acts { flex-wrap: wrap; justify-content: flex-start; gap: 6px; padding: 4px 0; }
 .bp-heat-acts { display: flex; justify-content: flex-end; gap: 8px; }
 .bp-power-map { display: flex; align-items: center; gap: 6px; padding: 4px 0; }
 .bp-power-map > span { margin-right: 4px; }

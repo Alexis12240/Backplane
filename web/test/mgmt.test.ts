@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { buildBomUndoParams, filterBomLines, findingRefs, heatEstimate, inUnit, isBomWriteCurrent, isChecksFixCurrent, loadPercent, mgmtPanelsOf, powerNumbers } from "../src/mgmt-model";
+import { buildBomUndoParams, filterBomLines, findingRefs, heatEstimate, inUnit, isBomWriteCurrent, isChecksFixCurrent, loadPercent, mgmtPanelsOf, modelFile, modelSearchUrl, powerChange, powerNumbers } from "../src/mgmt-model";
 
 describe("Management strip pure model", () => {
 
@@ -23,10 +23,25 @@ describe("Management strip pure model", () => {
     expect(powerNumbers({ net: "P", status: "error" })).toBeNull();
   });
 
+  test("3D models: a tab of its own, a file by its name, a search only with a part number", () => {
+    expect(mgmtPanelsOf({ panels: [{ id: "models", label: "3D models" }] } as never).map((p) => p.id)).toEqual(["models"]);
+    expect(["${KICAD10_3DMODEL_DIR}/A.3dshapes/B.step", "C:\\x\\y.stp", "z.wrl"].map(modelFile)).toEqual(["B.step", "y.stp", "z.wrl"]);
+    expect(modelSearchUrl({ mpn: "SM02B-SRSS-TB", mfr: "JST" } as never)).toContain("JST%20SM02B-SRSS-TB");
+    expect(modelSearchUrl({ mpn: "", mfr: "JST" } as never)).toBeNull();
+  });
+
   test("Heat: whole degrees marked as an estimate, none while a number is missing", () => {
     expect(heatEstimate({ ref: "U1", status: "estimated", junction_c: 36.75 })).toBe("≈ 37 °C");
     expect(heatEstimate({ ref: "U1", status: "missing_data", missing: ["power"] })).toBeNull();
     expect(heatEstimate({ ref: "U1", status: "error", reason: "no part U1 on the board" })).toBeNull();
+  });
+
+  test("Power: what changed against another version, with its sign", () => {
+    const r = (drop_mv: number, loss_w: number, load: number) => ({ net: "P", change: { drop_mv, loss_w, load, tone: "" as const } });
+    expect(powerChange(r(12, -0.003, 0.5))).toEqual(["+12 mV", "−3 mW", "+50pp"]);
+    expect(powerChange(r(1200, 0, -0.004))).toEqual(["+1.2 V", "=", "−0.4pp"]);
+    expect(powerChange(r(0, 0, 0))).toBe("same");
+    expect(powerChange({ net: "P" })).toBeNull();
   });
 
   test("delayed BOM edit is discarded after switching project or editor part, and Undo sends original project/refs", () => {
