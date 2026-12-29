@@ -121,7 +121,7 @@
 "wait": 2500
 },
 {
-"click": "set-nav:appearance"
+"click": "set-nav:general"
 },
 {
 "wait": 2500
