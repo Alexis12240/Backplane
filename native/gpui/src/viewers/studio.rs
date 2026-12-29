@@ -3,7 +3,7 @@
 use super::{
     heatfilm::Film,
     kicad_pane, native_child as nc,
-    solid::{FilmBar, FilmOn, SolidPage},
+    solid::{FilmBar, FilmOn, RendererMode, SolidPage},
 };
 use crate::{
     Backplane,
@@ -232,6 +232,7 @@ impl ChildPane {
                 })
                 .to_string(),
             )
+            .env("BACKPLANE_SEXCRANDR_GPU", RendererMode::current().name()) // i18n-ok: child process environment
             .args(["--width", "960", "--height", "640"])
             .current_dir(scene.map_or(bin.as_path(), |s| s).parent()?)
             .stdin(Stdio::piped())
@@ -260,6 +261,8 @@ impl ChildPane {
                 });
             }
         }
+        #[cfg(windows)]
+        cmd.envs(super::solid_gpu::HIDING_LAYERS_OFF);
         let clipboard = ClipboardDir::create();
         let private = clipboard.as_ref().map(|d| d.0.clone());
         if let Some(dir) = &clipboard {
@@ -397,6 +400,9 @@ impl ChildPane {
                                 cx.notify();
                                 return true;
                             }
+                        }
+                        if super::gpuuse::studio_says(&event) {
+                            return true;
                         }
                         if event == "refresh" {
                             app.studio_action("refresh", cx);
@@ -1220,6 +1226,12 @@ impl Backplane {
         }
     }
 
+    /// The card that draws was chosen anew: SexyRendr takes one as it starts, so the one on hand goes and the next look at the board starts another.
+    pub(crate) fn studio_renderer_changed(&mut self) {
+        super::solid_gpu::renderer_changed();
+        self.screens.studio.clear(&self.tx);
+    }
+
     fn studio_park(&mut self) {
         if self.screens.studio.parked.is_none() && !self.screens.studio.park(&self.tx) {
             self.studio_close();
@@ -1232,6 +1244,10 @@ impl Backplane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        // "CPU" asks for no graphics card at all, and SexyRendr is nothing without one: the light page draws.
+        if RendererMode::current() == RendererMode::Cpu {
+            return None;
+        }
         let th = &self.data["thread"];
         let v = &th["viewer"];
         if tile.is_none()
