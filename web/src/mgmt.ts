@@ -3060,7 +3060,7 @@ export class MgmtStrip {
   private renderThermal(listEl: HTMLElement, b: BoardHeat, span: (cls: string, text: string) => HTMLElement): void {
     const head = document.createElement("div");
     head.className = "bp-mgmt-head";
-    head.appendChild(span("bp-dim bp-mgmt-flex1", t("gpui.mgmt.thermal.title", "Estimated temperature of the board")));
+    head.appendChild(span("bp-dim bp-mgmt-flex1", t("gpui.mgmt.thermal.title", "Board temperature")));
     const box = document.createElement("div");
     box.className = "bp-thermal bp-dim";
     box.setAttribute("data-testid", "mgmt-thermal");

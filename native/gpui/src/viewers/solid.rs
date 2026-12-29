@@ -1311,11 +1311,12 @@ impl SolidPage {
             .child(div().absolute().top_0().left_0().right_0().h(px(9.)).flex().children((0..n).map(|i| div().flex_1().h_full().bg(heatfilm::shade(film.colors[i])))))
             .children(film.ticks.iter().map(tick));
         let mut note = tf("gpui.mgmt.thermal.film.note", &[]);
-        if !film.no_mass.is_empty() { note = format!("{note} {}", tf("gpui.mgmt.thermal.film.nomass", &[("what", film.no_mass.join(", ").into())])) } // i18n-ok: two sentences of the catalog
         // smoke is the studio's and SexyRendr's: a machine that draws plainly has none to offer
         let there = matches!(self.film_on, FilmOn::There(_));
         let smoky = film.over() && (there || rays().1);
         if smoky && self.core.smokes { note = format!("{note} {}", tf("gpui.mgmt.thermal.film.smoke.note", &[])) } // i18n-ok: two sentences of the catalog
+        // (the list ends the note: nothing closes it)
+        if !film.no_mass.is_empty() { note = format!("{note} {}", tf("gpui.mgmt.thermal.film.nomass", &[("what", film.no_mass.join(", ").into())])) } // i18n-ok: two sentences of the catalog
         Some(div().id("film").map(|d| if there { d.w_full() } else { d.absolute().left_2().right_2().bottom_2() }).p_2().flex().flex_col().gap_1().bg(rgba(0x161c26ee)).border_1().border_color(line).text_size(crate::scale::tpx(12.)).text_color(text).occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(div().flex().items_center().gap_2()

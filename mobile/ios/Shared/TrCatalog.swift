@@ -5620,7 +5620,7 @@ gpui.mgmt.cases.assumed	Simulated, not measured: steady state, with the parts th
 gpui.mgmt.cases.at	Volts at each point	各点の電圧	Voltaje en cada punto
 gpui.mgmt.cases.wires	Current in each wire	各配線の電流	Corriente en cada cable
 gpui.mgmt.cases.fault	Fault: {what}	故障: {what}	Fallo: {what}
-gpui.mgmt.thermal.title	Estimated temperature of the board	基板の推定温度	Temperatura estimada de la placa
+gpui.mgmt.thermal.title	Board temperature	基板の推定温度	Calor de la placa
 gpui.mgmt.thermal.hottest	Hottest point	最も熱い点	Punto más caliente
 gpui.mgmt.thermal.range	Between {lo} and {hi} °C, by how well still air cools it	{lo}～{hi} °C（静止空気の冷え方による）	Entre {lo} y {hi} °C, según cuánto enfríe el aire quieto
 gpui.mgmt.thermal.air	Air at {c} °C	空気 {c} °C	Aire a {c} °C

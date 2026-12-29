@@ -83,8 +83,9 @@ export function filmBar(film: HeatFilm, show: (s: number) => void, close: () => 
   top.append(play, pace, way, ...(over ? [puff] : []), shut);
   under.append(when, hot, said, scale);
   const noted = (): void => { notes.textContent = t("gpui.mgmt.thermal.film.note", "Estimate, not a measurement. Limits are typical of each kind of part: check the datasheet.")
-    + (film.no_mass.length ? " " + t("gpui.mgmt.thermal.film.nomass", "No 3D model, so their size is a guess: {what}", { what: film.no_mass.join(", ") }) : "")
-    + (over && smokes ? " " + t("gpui.mgmt.thermal.film.smoke.note", "The smoke is an illustration of which part passed its limit, not a prediction that it will smoke.") : ""); };
+    // (the list ends the note: nothing closes it)
+    + (over && smokes ? " " + t("gpui.mgmt.thermal.film.smoke.note", "The smoke is an illustration of which part passed its limit, not a prediction that it will smoke.") : "")
+    + (film.no_mass.length ? " " + t("gpui.mgmt.thermal.film.nomass", "No 3D model, so their size is a guess: {what}", { what: film.no_mass.join(", ") }) : ""); };
   noted();
   el.append(top, under, notes);
 

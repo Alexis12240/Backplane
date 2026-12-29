@@ -2027,6 +2027,7 @@ body.bp-resizing iframe {
 .bp-power-versions > .bp-mgmt-row { cursor: pointer; }
 .bp-power-detail { display: flex; flex-direction: column; gap: 2px; padding-top: 4px; font-size: 11px; }
 .bp-power-detail > button { align-self: flex-end; }
+.bp-power-detail .bp-power-head { padding: 4px 0; }
 .bp-thermal { display: flex; flex-direction: column; gap: 2px; padding: 4px 8px 6px; border-bottom: 1px solid var(--line); font-size: 11px; }
 .bp-thermal-hottest { color: var(--text); font-size: 12px; }
 .bp-heat-ref { flex: none; }
