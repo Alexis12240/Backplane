@@ -22,7 +22,7 @@ BACKPLANE_GPUI_LOCAL=$(cygpath -w "$PWD/cfg/local.json") XDG_CONFIG_HOME=$(cygpa
 for m in $(grep -oE '"mark": *"[^"]+"' walk.json | cut -d'"' -f4); do
   for i in $(seq 420); do grep -q "\"$m\"" client.log && break; kill -0 $c 2>/dev/null || fail "the window closed before $m"; sleep 1; done
   sleep 1; shot "$m"
-  case $m in 5-3d) turn=15;; 5b-cerca) turn=-25;; *) turn=;; esac   # the lamps, close and then far
+  case $m in 5-3d) turn="15 in";; 5b-cerca) turn="25 out";; *) turn=;; esac   # the lamps, close and then far
   [ -z "$turn" ] || powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$here/wheel.ps1")" 1348 512 $turn
 done
 kill $c 2>/dev/null
@@ -39,9 +39,10 @@ one() { # NAME SCENE SAMPLES
 one quieta-1 "$scene" 1; one quieta-32 "$scene" 32
 root=$(cd "$here/../../.." && pwd)
 SEXCRANDR=$(cygpath -w "$PWD/app") BP_E2E_KICAD=$(cygpath -w "$(dirname "$(dirname "$kc")")") timeout 900 app/sexcrandr-venv/Scripts/python.exe "$(cygpath -w "$root/test/sexcrandr/camera_test.py")" 2>&1 | tail -25
+df -h /c /d; ls -la "$TMP" "$TEMP" | head -40
 # the same board where no model is found: every part drawn by the renderer itself
 mkdir -p sin; cp -r placa-de-ejemplo/* sin/; sed -i 's#3DMODEL_DIR}/#3DMODEL_DIR}/no-hay/#' sin/pic_programmer.kicad_pcb
-app/sexcrandr-venv/Scripts/python.exe -I app/sexcrandr-py/cli.py prepare --pcb "$(cygpath -w "$PWD/sin/pic_programmer.kicad_pcb")" --kicad-cli "$(cygpath -w "$kc")" > sin.json 2> sin.txt; echo "prepare without models: $?"; grep -v STAGE sin.txt | tail -5
+app/sexcrandr-venv/Scripts/python.exe -I app/sexcrandr-py/cli.py prepare --pcb "$(cygpath -w "$PWD/sin/pic_programmer.kicad_pcb")" --kicad-cli "$(cygpath -w "$kc")" > sin.json 2> sin.txt; echo "prepare without models: $?"; tail -60 sin.txt
 sin=$(app/sexcrandr-venv/Scripts/python.exe -I -c "import json; d=json.loads([x for x in open('sin.json',encoding='utf-8') if x.startswith('{')][-1]); print(d['scene_json'])")
 one 10-sin-modelos "$sin" 32
 cp client.log datos/hub.log "$shots/"; echo '--- hub'; tail -60 datos/hub.log | cut -c1-300; echo '--- window'; grep -E 'SexyRendr|"event":"(first_frame|usable|gpu)"' client.log | cut -c1-300

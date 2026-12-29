@@ -94,7 +94,7 @@
 "mark": "5c-lejos"
 },
 {
-"wait": 6000
+"wait": 25000
 },
 {
 "click": "rail:Board"

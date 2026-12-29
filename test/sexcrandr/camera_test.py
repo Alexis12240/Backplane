@@ -31,7 +31,7 @@ class Camera(unittest.TestCase):
         shutil.copy(BOARD, board)
         prepared = subprocess.run(
             [sys.executable, "-I", "-B", ROOT / "deploy/sexcrandr/cli.py", "prepare", "--pcb", board,
-             "--kicad-cli", Path(KICAD) / "bin/kicad-cli"], check=True, capture_output=True)
+             "--kicad-cli", Path(KICAD) / "bin/kicad-cli"], check=True, stdout=subprocess.PIPE)
         cls.scene = json.loads(prepared.stdout)["scene_json"]
 
     @classmethod
