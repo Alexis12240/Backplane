@@ -3084,7 +3084,7 @@ export class MgmtStrip {
       head.append(film, btn);
       const line = document.createElement("div");
       line.className = "bp-mgmt-row-line bp-thermal-hottest";
-      line.append(span("bp-mgmt-flex1", t("gpui.mgmt.thermal.hottest", "Hottest point")), span("bp-power-num", `≈ ${Math.round(b.hottest_c ?? 0)} °C`));
+      line.append(span("bp-mgmt-flex1", t("gpui.mgmt.thermal.hottest", "Hottest point of the board")), span("bp-power-num", `≈ ${Math.round(b.hottest_c ?? 0)} °C`));
       box.appendChild(line);
       if (b.hottest_part) say(t("gpui.mgmt.thermal.part", "Hottest part: {ref}, ≈ {c} °C", { ref: b.hottest_part.ref, c: Math.round(b.hottest_part.celsius) }));
       for (const r of b.risks ?? []) {

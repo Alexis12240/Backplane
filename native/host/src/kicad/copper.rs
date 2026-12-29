@@ -202,7 +202,7 @@ pub(super) fn layers(b: &Pcb, warnings: &mut Vec<String>) -> (Vec<f64>, Vec<f64>
     let at = |name: &str| b.stack.iter().position(|l| l.0 == name);
     let mut unknown = vec![];
     let t: Vec<f64> = b.layers.iter().map(|n| match at(n).map(|i| b.stack[i].1).filter(|t| *t > 0) { Some(t) => t as f64, None => { unknown.push(n.as_str()); OZ_NM } }).collect();
-    if !unknown.is_empty() { warnings.push(format!("the board gives no copper thickness for {}: 35 um (1 oz) is assumed", unknown.join(", "))) }
+    if !unknown.is_empty() { warnings.push(format!("The board gives no copper thickness for {}: 35 um (1 oz) is assumed", unknown.join(", "))) }
     let even = b.thickness as f64 / (b.layers.len().max(2) - 1) as f64;
     let gap = |i: usize| -> Option<f64> {
         let (u, v) = (at(&b.layers[i])?, at(&b.layers[i + 1])?);
@@ -439,8 +439,8 @@ fn work(b: &Pcb, ask: &Ask, draw_it: bool, floor: f64) -> Result<(Answer, Option
     let (src, loads) = ends(&mut n)?;
     if let Some(i) = ask.loads.iter().position(|l| l.0 == ask.source) { return Err(format!("{} is both the source and a load", ask.loads[i].0)) }
     let done = |outcome, warnings, field| Ok((Answer { outcome, warnings, copper }, field));
-    for p in b.pads.iter().filter(|p| p.shape == "custom" && b.model.board.pads[p.pad].net == net) { warnings.push(format!("pad {} has a custom shape: only its anchor is read", p.name)) }
-    for (_, ls) in b.unfilled.iter().filter(|u| u.0 == net) { warnings.push(format!("a zone of {} on {ls} has no fill in the file: fill zones and save, or it is left out", ask.net)) }
+    for p in b.pads.iter().filter(|p| p.shape == "custom" && b.model.board.pads[p.pad].net == net) { warnings.push(format!("Pad {} has a custom shape: only its anchor is read", p.name)) }
+    for (_, ls) in b.unfilled.iter().filter(|u| u.0 == net) { warnings.push(format!("A zone of {} on {ls} has no fill in the file: fill zones and save, or it is left out", ask.net)) }
     if let Some((_, kind)) = b.shapes.iter().find(|s| s.0 == net) { return done(Outcome::NotComputed(format!("{} has copper drawn as a graphic shape ({kind}), which is not modelled", ask.net)), warnings, None) }
 
     // what tracks and vias alone join to the source, and what the fills could join besides

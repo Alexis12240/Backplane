@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "totalAssetGzipBytes": 982518,
+  "totalAssetGzipBytes": 982532,
   "styleTokensSha256": "298560e2f18ea0144fb2db50a7856924a4b3b6b25854ca5ae7240228c1c85836",
   "i18nKeys": [
     "action.reason.cancelled.by.system",
@@ -1302,7 +1302,7 @@
     "web.voice.limit",
     "web.voice.tail"
   ],
-  "i18nSubsetSha256": "3524d03e6642d1b394662360ff21fee12a4b4bf7d9134b27172cb49de43d4c27",
+  "i18nSubsetSha256": "2596a67dd9644ebb54de27336f0eaae0bb00c21dbed54cf285d40d050cef4aa9",
   "inputs": {
     "web/src/accounts-model.ts": "90e0cef39ec4d41aac6948623a1ebca0970348d1529e62d54fb10e9320d442b9",
     "web/src/accounts.ts": "921e3ecc58d94d53737736bf5ed99b7a4de6cc8d8c292675d0e055b3395cd83c",
@@ -1356,7 +1356,7 @@
     "web/src/methods.ts": "ca38364a3272e787b5dd0ea9f7f2d8ff81287e6d9779a05cd6366357aa5669a5",
     "web/src/mgmt-lazy.ts": "31613c04cdbc9c44c384f91251be842ba92b7e236566f6fdc1a54cf0b9030a92",
     "web/src/mgmt-model.ts": "d095da67ecdf31d045b4f90fed2eddb006dd4b2ba60a0fcca8a3f878b995b568",
-    "web/src/mgmt.ts": "db3af1e53f12f6cef95bc91e45a20cbe0efa17c096bb4560222eb227c7536bc6",
+    "web/src/mgmt.ts": "a45199668a66adf617441c253898a9a6d77b1874c8cee094f45a397547c8cd28",
     "web/src/model-picker-model.ts": "42f91d56a23da81c5caae40e37867887e6ed8e594eedcd7f3ebd75f36819b4df",
     "web/src/notify-model.ts": "494bf0a22b3af2fefa3b34ac90f5a628f3719241e88c58a8b098d81d231a7109",
     "web/src/notify-sound.ts": "3a386194a97ed6d2e6b09c65f24c1b24f12b7b3149ef0b16c2e56226bbebcd9d",
@@ -1493,9 +1493,9 @@
   },
   "outputs": {
     "assets/app.js": {
-      "bytes": 980126,
-      "gzipBytes": 292292,
-      "sha256": "c2c408741ec77bb29cdcdc705c4803c85c0c62c7f44bc84202b61354e1bd0875"
+      "bytes": 980151,
+      "gzipBytes": 292304,
+      "sha256": "1beb1125d83f96436dd4f9b6757cd62b67ef51c24babef90ca89acde2b9b2f35"
     },
     "assets/bp-wasm-core.wasm": {
       "bytes": 1389872,
@@ -1528,9 +1528,9 @@
       "sha256": "3331522417874df5c36db14a52a5565c55c208d89f0e7e174570d40e6d792f2a"
     },
     "assets/mgmt.js": {
-      "bytes": 148036,
-      "gzipBytes": 40466,
-      "sha256": "38cf1480ed8b590ce1214f3daa81efe9219ddd376bb45745d4cf4c931863eccc"
+      "bytes": 148049,
+      "gzipBytes": 40468,
+      "sha256": "716f084fc1f3adae6d404c40d4aa3e2e9d8984f381e82c388bf76c600ca79109"
     },
     "assets/notify.mp3": {
       "bytes": 12581,
