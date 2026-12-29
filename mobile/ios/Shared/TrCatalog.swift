@@ -2242,7 +2242,7 @@ gpui.solidrenderer.note	Auto keeps light 3D models on integrated graphics and mo
 gpui.solidrenderer.dedicated	Dedicated GPU	専用 GPU	GPU dedicada
 gpui.solidrenderer.integrated	Integrated GPU	内蔵 GPU	GPU integrada
 gpui.solidrenderer.cpu	CPU	CPU	CPU
-gpui.gpuuse.note	Auto: SexyRendr uses the fastest card; the light viewer keeps small models on the integrated one. CPU turns SexyRendr off.	自動: SexyRendrは最速のGPUを使用し、軽量ビューアーは小さなモデルを内蔵GPUで描画します。CPUを選ぶとSexyRendrは無効になります。	Automático: SexyRendr usa la tarjeta más rápida; el visor ligero deja los modelos pequeños en la integrada. CPU apaga SexyRendr.
+gpui.gpuuse.note	Auto: SexyRendr starts on the fastest card, and moves to the other if a board is slow there and the other is clearly quicker. The light viewer keeps small models on the integrated one. CPU turns SexyRendr off.	自動: SexyRendrは最速のGPUで開始し、表示が遅くもう一方が明らかに速い場合はそちらへ移ります。軽量ビューアーは小さなモデルを内蔵GPUで描画します。CPUを選ぶとSexyRendrは無効になります。	Automático: SexyRendr empieza en la tarjeta más rápida y se pasa a la otra si una placa va lenta y la otra es claramente más ágil. El visor ligero deja los modelos pequeños en la integrada. CPU apaga SexyRendr.
 gpui.gpuuse.dedicated	dedicated	専用	dedicada
 gpui.gpuuse.integrated	integrated	内蔵	integrada
 gpui.gpuuse.cpu	processor	プロセッサ	procesador

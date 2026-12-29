@@ -29,6 +29,8 @@ use std::{
 mod picture;
 #[cfg(any(windows, target_os = "macos"))]
 mod stream;
+#[cfg(any(windows, target_os = "macos"))]
+mod swap;
 
 pub(crate) const BRAND: &str = "SexyRendr"; // i18n-ok: product name
 const PNG_OK: &str = "png ok"; // i18n-ok: renderer reply
@@ -201,6 +203,11 @@ struct ChildPane {
     started: Instant,
     /// When it was last given something to show.
     given: Instant,
+    /// Movements in a row it was slow in (`gpuuse::Pace`), and when its view last moved.
+    #[cfg(any(windows, target_os = "macos"))]
+    slow: u32,
+    #[cfg(any(windows, target_os = "macos"))]
+    moved: Instant,
     /// Whether a quick and a finished picture of this scene have come.
     #[cfg(any(windows, target_os = "macos"))]
     pictured: [bool; 2],
@@ -231,7 +238,24 @@ impl Drop for ChildPane {
         let _ = self.child.wait();
     }
 }
+/// Windows gives a renderer working out of sight the time others leave, and full time again once it is on show.
+#[cfg(windows)]
+fn pace_of(child: &Child, full: bool) {
+    use std::os::windows::io::AsRawHandle;
+    unsafe extern "system" {
+        fn SetPriorityClass(process: *mut std::ffi::c_void, class: u32) -> i32;
+    }
+    // SAFETY: the handle is the child's own, open while `child` is; NORMAL_PRIORITY_CLASS or BELOW_NORMAL_PRIORITY_CLASS.
+    unsafe { SetPriorityClass(child.as_raw_handle() as _, if full { 0x20 } else { 0x4000 }) };
+}
+#[cfg(not(windows))]
+fn pace_of(_: &Child, _: bool) {}
+
 impl ChildPane {
+    #[cfg(any(windows, target_os = "macos"))]
+    fn hurry(&self) {
+        pace_of(&self.child, true);
+    }
     fn ready(&self) -> bool {
         #[cfg(any(windows, target_os = "macos"))]
         {
@@ -244,6 +268,10 @@ impl ChildPane {
     }
     /// Without a scene it makes its shaders ready and waits for `show`.
     fn start(scene: Option<&Path>, cx: &mut Context<Backplane>) -> Option<Self> {
+        Self::start_on(scene, super::gpuuse::studio_card(), false, cx)
+    }
+    /// `card`: the one it is to draw on (gpuuse.rs). `quiet`: it works behind the one on show, and gives way to it.
+    fn start_on(scene: Option<&Path>, card: &str, quiet: bool, cx: &mut Context<Backplane>) -> Option<Self> {
         let bin = executable()?;
         if scene.is_some_and(|s| !s.is_absolute() || !s.is_file()) {
             return None;
@@ -264,7 +292,7 @@ impl ChildPane {
                 })
                 .to_string(),
             )
-            .env("BACKPLANE_SEXCRANDR_GPU", RendererMode::current().name()) // i18n-ok: child process environment
+            .env("BACKPLANE_SEXCRANDR_GPU", card) // i18n-ok: child process environment
             .args(["--width", "960", "--height", "640"])
             .current_dir(scene.map_or(bin.as_path(), |s| s).parent()?)
             .stdin(Stdio::piped())
@@ -320,6 +348,9 @@ impl ChildPane {
         #[cfg(any(windows, target_os = "macos"))]
         let export = stream.export.clone();
         let mut child = cmd.spawn().ok()?;
+        if quiet {
+            pace_of(&child, false);
+        }
         let started = Instant::now();
         let mut pipe = child.stdin.take().expect("piped stdin");
         let output = child.stdout.take().expect("piped stdout");
@@ -398,6 +429,27 @@ impl ChildPane {
                 if !weak
                     .update(cx, |app, cx| {
                         #[cfg(any(windows, target_os = "macos"))]
+                        if app.screens.studio.next.as_ref().is_some_and(|n| n.is(started)) {
+                            if let Some(image) = picture.clone()
+                                && let Some(old) = last_frame.replace(image)
+                            {
+                                cx.drop_image(old, None);
+                            }
+                            app.studio_next_says(&event, picture, cx);
+                            return true;
+                        }
+                        #[cfg(any(windows, target_os = "macos"))]
+                        if app.screens.studio.child.as_ref().is_some_and(|p| p.started == started) {
+                            if let Some(pace) = super::gpuuse::pace(&event) {
+                                app.studio_pace(pace, cx);
+                                return true;
+                            }
+                            if event.starts_with("look ") {
+                                app.studio_stands(&event);
+                                return true;
+                            }
+                        }
+                        #[cfg(any(windows, target_os = "macos"))]
                         let look = app.screens.studio.page.as_ref().and_then(|s| s.read(cx).studio_look());
                         let Some(p) = app
                             .screens
@@ -430,6 +482,9 @@ impl ChildPane {
                                     p.ortho = *ortho == "1";
                                     p.view = view.to_string();
                                     let traced = usize::from(*samples != "0");
+                                    if traced == 0 {
+                                        p.moved = Instant::now();
+                                    }
                                     if !std::mem::replace(&mut p.pictured[traced], true) {
                                         times(["first picture", "first finished picture"][traced]); // i18n-ok: log
                                     }
@@ -555,6 +610,10 @@ impl ChildPane {
             commands,
             started,
             given: started,
+            #[cfg(any(windows, target_os = "macos"))]
+            slow: 0,
+            #[cfg(any(windows, target_os = "macos"))]
+            moved: started,
             #[cfg(any(windows, target_os = "macos"))]
             pictured: [false; 2],
             ortho: false,
@@ -768,6 +827,14 @@ pub struct Studio {
     pcb: String,
     local: bool,
     child: Option<ChildPane>,
+    /// The renderer getting ready on another card, and the scenes Auto has weighed the two cards on (swap.rs).
+    #[cfg(any(windows, target_os = "macos"))]
+    next: Option<swap::Next>,
+    #[cfg(any(windows, target_os = "macos"))]
+    weighed: Vec<PathBuf>,
+    /// The card to weigh against, and the pace it has to beat, once the view is left alone.
+    #[cfg(any(windows, target_os = "macos"))]
+    weigh: Option<(&'static str, super::gpuuse::Pace)>,
     job: String,
     request: u64,
     revision: Option<String>,
@@ -1059,6 +1126,8 @@ impl Studio {
             starts,
             cold: self.cold,
             ahead: self.ahead.take(),
+            #[cfg(any(windows, target_os = "macos"))]
+            weighed: std::mem::take(&mut self.weighed),
             ..Default::default()
         };
     }
@@ -1071,7 +1140,14 @@ impl Studio {
         // an answer still to come is for nobody; the hub keeps the scene it makes
         let (thread, key) = (std::mem::take(&mut self.thread), std::mem::take(&mut self.key));
         let (local, width, timer) = (self.local, self.width, self.timer);
+        // Settings cover 3D: the renderer of the card chosen there goes on getting ready behind them
+        #[cfg(any(windows, target_os = "macos"))]
+        let other = (self.next.take(), self.weigh.take());
         self.clear(tx);
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            (self.next, self.weigh) = other;
+        }
         (self.thread, self.key, self.local, self.width) = (thread, key, local, width);
         self.timer = timer; // it ends the wait
         let p = self.child.insert(child);
@@ -1344,10 +1420,12 @@ impl Backplane {
                     .await;
                 if !weak
                     .update(cx, |app, cx| {
-                        let st = &mut app.screens.studio;
-                        if st.timer != timer {
+                        if app.screens.studio.timer != timer {
                             return false;
                         }
+                        #[cfg(any(windows, target_os = "macos"))]
+                        app.studio_next_tick(cx);
+                        let st = &mut app.screens.studio;
                         if st
                             .parked
                             .is_some_and(|at| at.elapsed() >= PARKED)
@@ -1487,10 +1565,22 @@ impl Backplane {
         .detach();
     }
 
-    /// The card that draws was chosen anew: SexyRendr takes one as it starts, so the one on hand goes and the next look at the board starts another.
-    pub(crate) fn studio_renderer_changed(&mut self) {
+    /// The card that draws was chosen anew, and Auto weighs the two again. SexyRendr takes its card as it starts: the one on show stays until another
+    /// is ready (swap.rs), or it goes and the next look at the board starts another.
+    pub(crate) fn studio_renderer_changed(&mut self, cx: &mut Context<Self>) {
         super::solid_gpu::renderer_changed();
+        super::gpuuse::settle(None);
+        self.local.studio_card.clear();
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            self.screens.studio.weighed.clear();
+            if self.studio_other_card(cx) {
+                return;
+            }
+        }
+        super::gpuuse::studio_gone();
         self.screens.studio.clear(&self.tx);
+        cx.notify();
     }
 
     fn studio_park(&mut self) {
@@ -1548,7 +1638,13 @@ impl Backplane {
             } else {
                 None
             };
+            #[cfg(any(windows, target_os = "macos"))]
+            let other = warm.is_some().then(|| (st.next.take(), st.weigh.take()));
             st.clear(&self.tx);
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                (st.next, st.weigh) = other.unwrap_or_default();
+            }
             st.width = width;
             st.other = !same && warm.is_some();
             st.child = warm;

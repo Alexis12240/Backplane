@@ -1,7 +1,8 @@
 //! Which graphics card draws the 3D views, for a person to see: what SexyRendr (a program of its own, `studio.rs`) says it runs on, what the light
 //! viewer's last picture was made by (`solid_gpu.rs`), and the cards found. Settings shows it under "3D renderer".
 use crate::i18n::{t, tf};
-use std::sync::Mutex;
+use super::solid::RendererMode;
+use std::sync::{Mutex, atomic::{AtomicU8, Ordering}};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind { Dedicated, Integrated, Cpu, Other }
@@ -32,8 +33,51 @@ pub fn page_drew(tag: &str, name: &str) {
     if at.as_ref().is_some_and(|c| c.kind == kind && c.name == name) { return }
     *at = Some(Card { kind, api: String::new(), name: name.into() });
 }
-/// The setting changed: what drew before says nothing about what will.
-pub fn changed() { put(&STUDIO, None); put(&PAGE, None); }
+/// The setting changed: what drew the light page before says nothing about what will.
+pub fn changed() { put(&PAGE, None); }
+/// SexyRendr's process is gone, and with it what it said.
+pub fn studio_gone() { put(&STUDIO, None); }
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub fn studio_kind() -> Option<Kind> { get(&STUDIO).map(|c| c.kind) }
+
+// ---- Auto, for SexyRendr: the fastest card by its kind, until the pictures say otherwise ----
+static SETTLED: AtomicU8 = AtomicU8::new(0);
+const NAMES: [&str; 3] = ["", "dedicated", "integrated"];
+/// Auto stays with this card from here on (none: not weighed). As `Local::studio_card` keeps it.
+pub fn settle(kind: Option<Kind>) -> &'static str {
+    let n = match kind { Some(Kind::Dedicated) => 1, Some(Kind::Integrated) => 2, _ => 0 };
+    SETTLED.store(n, Ordering::Relaxed); NAMES[n as usize]
+}
+pub fn settled(kept: &str) { SETTLED.store(NAMES.iter().position(|n| *n == kept).unwrap_or(0) as u8, Ordering::Relaxed); }
+/// What SexyRendr is started with: the setting, or what Auto settled on.
+pub fn studio_card() -> &'static str {
+    let mode = RendererMode::current();
+    match NAMES[SETTLED.load(Ordering::Relaxed) as usize] { "" => mode.name(), card if mode == RendererMode::Auto => card, _ => mode.name() }
+}
+/// How SexyRendr kept up with one movement: `pace PICTURES SECONDS LONGEST_WAIT_MS MEAN_DRAW_MS SAMPLES WIDTH HEIGHT`.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pace { pub pictures: u32, pub draw_ms: f32, pub samples: u32 }
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub fn pace(line: &str) -> Option<Pace> {
+    let v: Vec<&str> = line.strip_prefix("pace ")?.split_whitespace().collect();
+    let p = Pace { pictures: v.first()?.parse().ok()?, draw_ms: v.get(3)?.parse().ok()?, samples: v.get(4)?.parse::<u32>().ok()?.max(1) };
+    (p.draw_ms.is_finite() && p.draw_ms > 0.0).then_some(p)
+}
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+impl Pace {
+    /// Under some 35 pictures a second by the card's own work, over enough of them to tell.
+    pub fn slow(&self) -> bool { self.pictures >= 8 && self.draw_ms > 28.0 }
+    /// A clear win only: a quarter less time for the same picture. Near a tie the view would go from card to card for nothing.
+    pub fn beats(&self, other: &Pace) -> bool { self.pictures >= 8 && self.draw_ms / self.samples as f32 * other.samples as f32 <= other.draw_ms * 0.75 }
+}
+/// The card to weigh against the one that draws: only where the machine has both kinds.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub fn other_card(now: Option<Kind>, found: &[Card]) -> Option<&'static str> {
+    let has = |k| found.iter().any(|c| c.kind == k);
+    if !has(Kind::Dedicated) || !has(Kind::Integrated) { return None }
+    match now? { Kind::Dedicated => Some("integrated"), Kind::Integrated => Some("dedicated"), _ => None }
+}
 
 fn say(c: &Card) -> String {
     let kind = match c.kind { Kind::Dedicated => t("gpui.gpuuse.dedicated"), Kind::Integrated => t("gpui.gpuuse.integrated"), Kind::Cpu => t("gpui.gpuuse.cpu"), Kind::Other => String::new() };
@@ -63,6 +107,22 @@ mod tests {
         assert_eq!((c.kind, c.api.as_str(), c.name.as_str()), (Kind::Dedicated, "Vulkan", "NVIDIA GeForce RTX 4060 Laptop GPU"));
         assert_eq!(read("gpu other\t\tCard").unwrap(), Card { kind: Kind::Other, api: String::new(), name: "Card".into() });
         for no in ["gpu", "gpu dedicated", "loaded", "status gpu"] { assert!(read(no).is_none(), "{no}"); }
+    }
+    #[test] fn auto_moves_only_for_a_clear_win_on_a_machine_with_two_cards() {
+        let p = |line: &str| pace(line).unwrap();
+        let slow = p("pace 40 2.0 120 45.5 1 1400 900");
+        assert_eq!(slow, Pace { pictures: 40, draw_ms: 45.5, samples: 1 });
+        assert!(slow.slow() && !p("pace 40 1.0 30 20 1 1400 900").slow() && !p("pace 3 0.2 90 80 1 1400 900").slow(), "a few pictures say little");
+        assert!(p("pace 16 0.4 30 20 1 1400 900").beats(&slow));
+        assert!(!p("pace 16 0.7 60 40 1 1400 900").beats(&slow), "near a tie it stays");
+        assert!(p("pace 16 1.0 60 40 4 1400 900").beats(&slow), "four samples in that time are more, not the same");
+        for no in ["pace", "pace 1 2 3", "pace 40 2 1 0 1 9 9", "pace 40 2 1 NaN 1 9 9", "status rt"] { assert!(pace(no).is_none(), "{no}"); }
+        let card = |kind| Card { kind, api: String::new(), name: String::new() };
+        let two = [card(Kind::Integrated), card(Kind::Dedicated)];
+        assert_eq!(other_card(Some(Kind::Dedicated), &two), Some("integrated"));
+        assert_eq!(other_card(Some(Kind::Integrated), &two), Some("dedicated"));
+        assert_eq!(other_card(Some(Kind::Dedicated), &two[1..]), None);
+        assert_eq!(other_card(Some(Kind::Cpu), &two), None);
     }
     #[test] fn settings_names_the_card_of_each_viewer_and_leaves_software_out_of_the_cards_found() {
         let card = |kind, api: &str, name: &str| Card { kind, api: api.into(), name: name.into() };

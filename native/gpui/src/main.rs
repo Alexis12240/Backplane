@@ -540,7 +540,7 @@ impl Backplane {
         if !self.local.set(name,value){return;}
         if name=="theme"{theme::choose(&self.local.theme);}
         #[cfg(any(target_os="linux",target_os="windows"))]
-        if name=="solid-renderer"{self.local.renderer_mode().make_current();self.studio_renderer_changed();}
+        if name=="solid-renderer"{self.local.renderer_mode().make_current();self.studio_renderer_changed(cx);}
         if matches!(name,"theme"|"font"){cx.refresh_windows();}
         if name=="sidebar-open"{self.sidebar_open=self.local.sidebar_open;}
         if name=="notifications"{screens::desk::set_enabled(self.local.notifications);}
