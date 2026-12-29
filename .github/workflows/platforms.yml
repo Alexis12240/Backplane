@@ -93,6 +93,9 @@ jobs:
       - name: the newest Xcode 26 here
         run: |
           x=$(ls -d /Applications/Xcode_26*.app | grep -vi beta | sort -V | tail -1); echo "$x"; sudo xcode-select -s "$x"; xcodebuild -version
+      - name: without a call this image's older SDK does not have (iOS 26.4, upstream's CarPlay page)
+        if: matrix.os == 'macos-15-intel'
+        run: sed -i '' '/if #available(iOS 26.4, \*), CPVoiceControlState/,/^        }$/d' mobile/ios/Backplane/CarPlayScene.swift; git diff --stat
       - name: simulator build
         working-directory: mobile/ios
         run: |
