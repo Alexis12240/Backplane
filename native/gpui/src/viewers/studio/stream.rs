@@ -146,6 +146,7 @@ impl ChildPane {
     }
 
     pub(super) fn surface(&self, cx: &mut Context<Backplane>) -> Div {
+        self.shown.draw();
         let mut pane = div()
             .relative()
             .w_full()
