@@ -68,8 +68,8 @@ jobs:
         if: always()
         continue-on-error: true
         run: |
-          cp "$(ls -d "/c/Program Files (x86)/Windows Kits/10/bin"/10.*/x64/dxcompiler.dll | sort -V | tail -1)" out/ && ls -la out/dxcompiler.dll
-          powershell -NoProfile -Command "(Get-Item out/dxcompiler.dll).VersionInfo.FileVersion"
+          cp "$(ls -d "/c/Program Files (x86)/Windows Kits/10/bin"/10.*/x64/dxcompiler.dll | sort -V | tail -1)" out/ && cp "$(ls -d "/c/Program Files (x86)/Windows Kits/10/bin"/10.*/x64/dxil.dll | sort -V | tail -1)" out/ && ls -la out/dxcompiler.dll
+          powershell -NoProfile -Command "(Get-Item out/dxcompiler.dll).VersionInfo.FileVersion; (Get-Item out/dxil.dll).VersionInfo.FileVersion; \$k='HKLM:/SOFTWARE/Microsoft/Windows/CurrentVersion/AppModelUnlock'; (Get-ItemProperty \$k).AllowDevelopmentWithoutDevLicense; Set-ItemProperty \$k AllowDevelopmentWithoutDevLicense 0"
           choco install kicad -y --no-progress | tail -2
           cp -r out app; scripts/windows-redist.sh app; cp app/msvcp140.dll app/sexcrandr-venv/Scripts/; rm -rf app/sexcrandr-py; cp -r deploy/sexcrandr app/sexcrandr-py
           git clone -q --depth 1 --branch 10.0.0 --filter=blob:none --sparse https://gitlab.com/kicad/code/kicad.git kc; git -C kc sparse-checkout set demos/pic_programmer

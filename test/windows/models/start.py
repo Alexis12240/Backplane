@@ -1,4 +1,5 @@
 """start.py APP BOARD KICAD_CLI: how long SexyRendr takes to open a board, step by step, each step twice. APP holds the renderer and sexcrandr-py."""
+import os
 import json
 import subprocess
 import sys
@@ -33,7 +34,7 @@ def prepare(name, *more):
 def serve(name, scene, ahead):
     """The time to the first picture and the first traced one: from the start, or (`ahead`) from a scene given to a renderer that has waited."""
     how = ["--wait"] if ahead else ["--scene", scene]
-    p = subprocess.Popen([app / "backplane-sexcrandr.exe", "--serve", *how, "--assets", app / "sexcrandr-assets", "--width", "700", "--height", "780"],
+    p = subprocess.Popen([app / "backplane-sexcrandr.exe", "--serve", *how, "--assets", app / "sexcrandr-assets", "--width", "700", "--height", "780"], env={**os.environ, "BACKPLANE_STUDIO_TIMING": "1"},
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     t = time.monotonic()
     if ahead:
@@ -56,7 +57,7 @@ def serve(name, scene, ahead):
             break
     else:
         print(f"{name}: ended with {p.wait()}", flush=True)
-    print("  " + " | ".join(said[:12]), flush=True)
+    print("  " + " | ".join(said[:60]), flush=True)
     p.stdin.close()
     p.kill()
     p.wait()
@@ -64,7 +65,7 @@ def serve(name, scene, ahead):
 
 scene = prepare("prepare")
 dll = app / "dxcompiler.dll"
-for compiler in ("FXC", "DXC", "FXC", "DXC"):
+for compiler in ("FXC", "DXC"):
     if compiler == "FXC" and dll.exists():
         dll.rename(app / "off.dll")
     if compiler == "DXC":

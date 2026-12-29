@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -139,6 +140,16 @@ std::string besideProgram(const wchar_t* name) {
 #endif
 
 } // namespace
+
+void sayStep(const char* what) {
+    static const bool said = std::getenv("BACKPLANE_STUDIO_TIMING") != nullptr;
+    if (!said) return;
+    using Clock = std::chrono::steady_clock;
+    static auto last = Clock::now();
+    const auto now = Clock::now();
+    std::cout << "step " << what << ' ' << std::chrono::duration<double>(now - last).count() << " s" << std::endl;
+    last = now;
+}
 
 bool WgpuContext::init(SDL_Window* window, int width, int height, bool headless) {
     WGPUInstanceDescriptor instDesc{};

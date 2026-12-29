@@ -578,8 +578,10 @@ bool DeferredRenderer::loadScene(const WgpuContext& ctx, const sexcrandr::SceneM
     bottom.get();
     surfaces.get();
     back.get();
+    sayStep("board textures");
 
     mScene = mGeometry.get();
+    sayStep("geometry");
     mHeat.sceneChanged();
     if (mScene.vertices.empty() || mScene.indices.empty()) {
         std::cerr << "[sexcrandr_wgpu] Empty geometry for scene: " << manifest.boardName << "\n";
@@ -603,6 +605,8 @@ bool DeferredRenderer::loadScene(const WgpuContext& ctx, const sexcrandr::SceneM
                                                            static_cast<uint32_t>(img.height),
                                                            img.srgb, true, "glb_tex"));
     }
+
+    sayStep("parts textures");
 
     // Create per-material uniform buffers & bind groups
     for (auto& mg : mMaterialsGpu) {

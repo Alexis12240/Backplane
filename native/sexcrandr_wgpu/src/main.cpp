@@ -390,6 +390,7 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
             h = static_cast<uint32_t>(std::clamp(y, 128.0f, 1600.0f));
             renderer.resize(ctx, w, h);
         } else if (op == "load") {
+            sayStep("load");
             auto next = loadManifest(line.substr(5));
             if (!renderer.loadScene(ctx, next, assetsDir)) throw std::runtime_error("Invalid replacement scene");
             // The camera is kept for a save of the same board, and starts again on another.
@@ -400,6 +401,7 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
                 applyShotPreset(cam, s, schema, "hero", manifest, aspect());
             }
             sayHeld(ctx);
+            sayStep("load done");
             std::cout << "loaded" << std::endl;
         } else if (op == "png") {
             // Full quality still from the live camera.
@@ -434,8 +436,10 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
             renderer.resetAccumulation();
             for (uint32_t i = 1; i <= samples; ++i)
                 renderer.renderSample(ctx, cam, rs, renderer.offscreenView(), i == samples);
+            sayStep("picture asked");
             const auto picture = renderer.readOffscreen(ctx); // waits for the GPU, so the time is its own
             const auto took = Clock::now() - began;
+            sayStep("picture here");
             if (moved && samples == 1 && took < std::chrono::milliseconds(5)) moving = kMovingSamples;
             else if (moved && samples > 1 && took > std::chrono::milliseconds(16)) moving = 1;
             writeFrame(picture, w, h, 0, cam, shot, raw);
