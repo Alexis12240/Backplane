@@ -179,7 +179,9 @@ fn temperatures(pcb: &str, parts: &[Value], nets: &Made, sizes: HashMap<String, 
         match q["watts"].as_f64() { Some(w) => ask.parts.push((name, w)), None => ask.left_out.push(name) }
     }
     for k in keys { let a = &nets[k]; if a.maps.is_some() { ask.copper.extend(a.spots.iter().copied()) } else { ask.left_out.push(a.net.clone()) } }
-    let (row, map) = thermal::answer(&bytes, &b, &ask);
+    let (mut row, map) = thermal::answer(&bytes, &b, &ask);
+    // the film says which answer it is of: asking for it can make a new one, by the sizes the 3D view has found by then
+    if map.is_some() { row["id"] = json!(ks::digest(&row.to_string())) }
     Some((rows, Warm { of, row, map: map.map(|m| Arc::new(m.to_string())), ask: Arc::new(ask), film: None }))
 }
 
@@ -197,7 +199,8 @@ fn film(pro: &str) -> Result<Arc<String>, String> {
     let (pcb, stamp) = board(pro);
     let bytes = std::fs::read(&pcb).map_err(|e| e.to_string())?;
     let b = extract::pcb(&bytes).ok_or("the board is being saved")?;
-    let v = thermal::film(&bytes, &b, &w.warm.ask)?;
+    let mut v = thermal::film(&bytes, &b, &w.warm.ask)?;
+    v["of"] = w.warm.row["id"].clone();
     let text = Arc::new(v.to_string());
     if stamp == w.stamp {
         if let Some(now) = worked().lock().unwrap().get_mut(pro).filter(|n| n.stamp == w.stamp && n.warm.of == w.warm.of) { now.warm.film = Some(text.clone()) }

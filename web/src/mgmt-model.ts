@@ -393,6 +393,8 @@ export interface PowerInfo {
 }
 /** The whole board's estimated temperature (native/host/src/kicad/thermal.rs). */
 export interface BoardHeat {
+  /** Another when anything in it is. */
+  id?: string;
   status?: "estimated" | "missing_data" | "error";
   reason?: string;
   missing?: HeatNeed[];

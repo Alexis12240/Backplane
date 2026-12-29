@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "totalAssetGzipBytes": 981532,
+  "totalAssetGzipBytes": 981547,
   "styleTokensSha256": "298560e2f18ea0144fb2db50a7856924a4b3b6b25854ca5ae7240228c1c85836",
   "i18nKeys": [
     "action.reason.cancelled.by.system",
@@ -1265,8 +1265,8 @@
     "web/src/memory-conflicts.ts": "b681134277f8db40e7546036c66cae155ec5c12bd121914793d815f1120ca360",
     "web/src/message-delete.ts": "ae70b4cbcf4238b7d6074ee5875e43ab4028e928b524d911fcbad53d398c7489",
     "web/src/methods.ts": "e28e877fbb51ee6794e1aa5412fe6d9c877e032e9969917d685b2f46a7d02f11",
-    "web/src/mgmt-model.ts": "7efe25d54b39b5f1607f0dccd8f8231affbcfefa23436f2cec0a2c9b6771bdc3",
-    "web/src/mgmt.ts": "ad3708d09fd7270e507420aa338f098bbe4f04ae805db8a49524697adc123b8c",
+    "web/src/mgmt-model.ts": "9dce48c7c2c58854e9dd1e26ee7199b03f50d2265f02cc65a536713ebd61e79e",
+    "web/src/mgmt.ts": "87d4ae9ef15752e268ca653b1de1d2d21fffa69bce253e4c4fe0cf8548d243e7",
     "web/src/model-picker-model.ts": "42f91d56a23da81c5caae40e37867887e6ed8e594eedcd7f3ebd75f36819b4df",
     "web/src/notify-model.ts": "494bf0a22b3af2fefa3b34ac90f5a628f3719241e88c58a8b098d81d231a7109",
     "web/src/notify-sound.ts": "3a386194a97ed6d2e6b09c65f24c1b24f12b7b3149ef0b16c2e56226bbebcd9d",
@@ -1336,7 +1336,7 @@
     "web/src/viewers/files-explorer.ts": "4c5f4e2ff15b3680ee8168c1fb9e416b8be21abea1646116206e04725ab3e717",
     "web/src/viewers/files-model.ts": "808aea245681152b3553b4ae78a02a4257ec032757fd51a8b8bc83296740fe04",
     "web/src/viewers/files.css": "9739b2b324187bab450d19dc1ed7567f25b97a9df822385d3e905d106823ddc4",
-    "web/src/viewers/heat-film.ts": "0a5d470fedb0a25f2843998793b321c567c71c9047d0e14755ca79199d7551fd",
+    "web/src/viewers/heat-film.ts": "35f4d45e0e70731d4e7dd79d04639a30cec821a9c5614b84021d0d5f87484cc9",
     "web/src/viewers/inline-terminal.ts": "361ee54e6172b09a6c181fc34fe2024c4cdc65196d06ae34234a9b2e9f4a4bb4",
     "web/src/viewers/kicad-editor.css": "9910435e380e587dfb4bbf2c1fe425a72f432f7fe32409dfd6c7322515a1d075",
     "web/src/viewers/kicad-editor.ts": "89a3d9ee0c33b212f6038e35bf07a9873444e10a4d8b469f428059b114b6df7d",
@@ -1395,9 +1395,9 @@
   },
   "outputs": {
     "assets/app.js": {
-      "bytes": 1099372,
-      "gzipBytes": 324218,
-      "sha256": "1a63699edacc3a0925b5e26f2fd702c78b1704508086576986a01ca7505db07b"
+      "bytes": 1099429,
+      "gzipBytes": 324233,
+      "sha256": "e26f955819bf32c966f774598dd49458394f4f5a53a696430ffb2a25fbcfc610"
     },
     "assets/bp-wasm-core.wasm": {
       "bytes": 1389872,

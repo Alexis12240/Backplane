@@ -3,6 +3,8 @@
 import { t } from "../i18n";
 
 export interface HeatFilm {
+  /** The `id` of the board's temperature it leads to. */
+  of?: string;
   ambient_c: number; high: number; ticks: number[]; colors: string[];
   at: number[]; x0: number; y0: number; pitch: number; nx: number; ny: number; scale: number; faces: string;
   hottest: number[]; parts: Record<string, number[]>;

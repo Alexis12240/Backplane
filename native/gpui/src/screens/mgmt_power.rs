@@ -93,15 +93,18 @@ pub fn act(app: &mut Backplane, a: &str, cx: &mut Context<Backplane>) {
 /// How the board warms, asked of the hub; it is played on the 3D page when it comes.
 fn film(app: &mut Backplane) {
     let project = app.screens.mgmt.project.clone();
-    app.screens.mgmt.power_film = Some((app.screens.mgmt.data("power")["thermal"].clone(), project.clone(), None));
+    app.screens.mgmt.power_film = Some((vec![app.screens.mgmt.data("power")["thermal"]["id"].clone()], project.clone(), None));
     let _ = app.tx.try_send(Command::Rpc("mgmt.power.film".into(), Secret(json!({"project": project})), "power-film"));
 }
 pub fn got_film(app: &mut Backplane, v: &Value, cx: &mut Context<Backplane>) {
     let film = if v["ok"] == true { crate::viewers::heatfilm::Film::read(&v["result"]).map(std::sync::Arc::new) } else { None };
     eprintln!("GPUI_LOG {}", json!({"event": "power_film", "ok": v["ok"], "read": film.is_some(), "error": v["error"]}));
+    let now = app.screens.mgmt.data("power")["thermal"]["id"].clone();
     let Some(want) = &mut app.screens.mgmt.power_film else { return };
+    // asking can work the temperature out anew, and the film may come before that does
+    want.0.push(v["result"]["of"].clone());
     if film.is_none() { app.screens.mgmt.power_film = None; app.screens.mgmt.error = crate::hub::rpc_error(v); return }
-    if want.1 != app.screens.mgmt.project { app.screens.mgmt.power_film = None; return }
+    if want.1 != app.screens.mgmt.project || !want.0.contains(&now) { app.screens.mgmt.power_film = None; return }
     want.2 = film;
     if !matches!(app.data["thread"]["viewer"]["open"].as_str(), Some("3d" | "split")) { app.rail_press("view-kind", "3d", cx) }
 }
@@ -273,7 +276,7 @@ pub fn body(app: &mut Backplane, d: &Value, light: bool, cx: &mut Context<Backpl
     let sel = app.screens.mgmt.power_sel.clone();
     super::netmap::follow(app, d);
     // a film of what the board no longer is goes
-    if app.screens.mgmt.power_film.as_ref().is_some_and(|f| f.0 != d["thermal"]) { app.screens.mgmt.power_film = None }
+    if app.screens.mgmt.power_film.as_ref().is_some_and(|f| f.2.is_some() && !f.0.contains(&d["thermal"]["id"])) { app.screens.mgmt.power_film = None }
     let asked = app.screens.mgmt.power_film.as_ref().is_some_and(|f| f.2.is_none());
     let map = app.screens.mgmt.power_map.want.as_ref().map(|w| w.1.clone());
     let picked = |of: &str| sel.as_ref().filter(|x| x.0 == of).map(|x| x.1.as_str());

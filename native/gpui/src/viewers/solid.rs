@@ -1966,9 +1966,9 @@ mod tests {
         let mut high = mesh();
         for t in &mut high.tris { for p in t.chunks_exact_mut(3) { let far = [p[0] - m.center[0], p[1] - m.center[1]]; (p[0], p[1]) = (m.center[0] + far[0] * 0.4, m.center[1] + far[1] * 0.4); p[2] += m.radius; } }
         let l = Layers::of(Some(m.clone()), vec![std::sync::Arc::new(high)]).unwrap();
-        g.relief = super::relief::of(l.board.as_ref(), &l.parts);
-        assert!(g.relief.is_some());
-        let over = super::raster::Over { relief: g.relief.as_deref(), warm: None };
+        let shadows = super::relief::of(l.board.as_ref(), &l.parts).expect("a relief");
+        g.relief = Some(shadows.clone());
+        let over = super::raster::Over { relief: Some(&shadows), warm: None };
         let (gpu, flat) = (g.render_layers(&l.list(), &[1.0, 1.0], &c, w, h, &super::raster::Backdrop::DARK).unwrap(), l.combined().unwrap());
         let (cpu, bare) = [over, Default::default()].map(|o| super::raster::render_over(&flat, &[1.0, 1.0], &o, &c, w, h, 3, &super::raster::Backdrop::DARK, ALIVE).unwrap()).into();
         let worst = agree(&gpu, &cpu, w, h);
