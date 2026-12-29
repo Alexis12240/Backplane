@@ -6,7 +6,7 @@ on:
     branches: [claude/project-thread-qx91qi]
     paths: ['native/**', 'deploy/sexcrandr/**', 'assets/**', 'web/dist/**', 'test/windows/try/**', '.github/workflows/windows-try.yml']
 concurrency:
-  group: windows-try-${{ github.ref }}
+  group: windows-try-${{ github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
@@ -32,7 +32,7 @@ jobs:
         run: |
           curl -fsSL --retry 3 -o sdl.zip https://github.com/libsdl-org/SDL/releases/download/release-2.32.10/SDL2-devel-2.32.10-VC.zip
           echo "af347939395a58b365846aaea27391e69f9ec9d4dd650d6ac40802159b418a6e *sdl.zip" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/sdl"; unzip -qo sdl.zip -d "$RUNNER_TEMP/sdl"
+          mkdir -p "$RUNNER_TEMP/sdl"; 7z x -y -o"$(cygpath -w "$RUNNER_TEMP/sdl")" sdl.zip > /dev/null
       - name: build
         run: |
           # cl.exe for Ninja: Visual Studio's own environment
@@ -95,7 +95,7 @@ jobs:
           # helpers this branch does not change, from upstream's newest release
           mkdir rel
           if gh release download -R BackplaneWorks/Backplane -p '*windows-x64*.zip' -D rel; then
-            (cd rel && unzip -qo "$(ls *.zip | head -1)" -d x)
+            (cd rel && 7z x -y -ox "$(ls *.zip | head -1)" > /dev/null)
             for f in backplane-step2glb.exe backplane-voice.exe silero_vad.onnx backplane-browser.exe licenses; do [ -e rel/x/$f ] && cp -r rel/x/$f $d/ || echo "::warning::no $f in the release"; done
           else echo "::warning::upstream's release could not be read: no STEP, voice or browser helper"; fi
           # KiCad's own demo board, at its release tag
