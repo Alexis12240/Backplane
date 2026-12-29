@@ -393,9 +393,9 @@ export function decodePart(n: number, bytes: Uint8Array, atBytes: Uint8Array, ru
   const dv = new DataView(atBytes.buffer, atBytes.byteOffset, atBytes.byteLength);
   const singleFaces = decodeFaceIds(runs, n);
 
-  // Fast path: when >= 2 instances are all uniform-scale rigid/reflected transforms,
+  // Fast path: when the instances are all uniform-scale rigid/reflected transforms,
   // compute smooth normals once on the base part and transform via cofactor(S * M * S).
-  let allRigid = instCount >= 2;
+  let allRigid = true;
   if (allRigid) {
     for (let inst = 0; inst < instCount; inst++) {
       const off = inst * 48;
@@ -508,9 +508,9 @@ export function decodePart(n: number, bytes: Uint8Array, atBytes: Uint8Array, ru
         const wx = a0 * x + a1 * y + a2 * z + a3;
         const wy = a4 * x + a5 * y + a6 * z + a7;
         const wz = a8 * x + a9 * y + a10 * z + a11;
-        keys[ob + k * 3] = Math.round(wx);
-        keys[ob + k * 3 + 1] = Math.round(wy);
-        keys[ob + k * 3 + 2] = Math.round(wz);
+        keys[ob + k * 3] = Math.round(wx * 100);
+        keys[ob + k * 3 + 1] = Math.round(wy * 100);
+        keys[ob + k * 3 + 2] = Math.round(wz * 100);
         positions[ob + k * 3] = wx * 0.01;
         positions[ob + k * 3 + 1] = -wy * 0.01;
         positions[ob + k * 3 + 2] = wz * 0.01;

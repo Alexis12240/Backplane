@@ -45,3 +45,12 @@ with its page and its terms of use; the panel then offers that file. "Search the
 KiCad writes the board (`GetItems` and `UpdateItems` on the footprints, through `kicad_edit`), as one commit of the thread, and the saved file is read
 back: an answer says "saved" only when the file has the model. The first model a part had is kept in `<home>/mgmt/models/<digest>.json`
 until "Put back". A KiCad newer than the one that saved the board writes its own file format, as with any save.
+
+## How finely a part is drawn
+
+- A part's mesh goes out in 0.1 µm integers and its placement takes them to the board's 10 µm (`pcb3d/stream.rs` `FINE`). On the board's own
+  grid the rounded edges of an 0402 or an oscillator collapsed or turned over.
+- Each face of the STEP is shaded by itself, so a flat lid stays flat beside its rounded edge.
+- The apps take a fixed number of triangles for a board and its parts (`APPS_TRIS`). A part goes as it was meshed while it fits (`fits`); else
+  as a coarser copy that stays closed (`coarser`); else as a box. A board with more than 40 parts keeps to 480,000 triangles of its own
+  (`MOST_TRIS_WITH_SOME`), over 150 parts to 380,000: past that its tracks lose their raised edges under the mask before its parts lose detail.
