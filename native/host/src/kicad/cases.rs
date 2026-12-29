@@ -22,6 +22,7 @@ const STILL: f64 = 1e9;
 /// Under this a voltage is the simulator's rounding.
 const NONE_V: f64 = 1e-6;
 const TEXT_MAX: usize = 400;
+const NOTE_MAX: usize = 1200;
 
 fn s<'a>(v: &'a Value, k: &str) -> &'a str { v[k].as_str().unwrap_or("") }
 fn sig(v: f64) -> f64 { if v == 0.0 { 0.0 } else { format!("{v:.4e}").parse().unwrap_or(v) } }
@@ -78,7 +79,7 @@ pub fn floating(nets: &BTreeMap<String, f64>, pads: &[(String, String, f64)], he
 pub fn kept(op: &Value, limits: Vec<Value>, nets: &BTreeMap<String, f64>, pads: &[(String, String, f64)]) -> Value {
     let words = |k: &str| match &op[k] { Value::String(t) => vec![t.clone()], v => v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect() };
     let short = |t: &str| t.trim().chars().take(TEXT_MAX).collect::<String>();
-    json!({"case": short(s(op, "case")), "fault": words("fault"), "note": short(s(op, "note")), "limits": limits,
+    json!({"case": short(s(op, "case")), "fault": words("fault"), "note": s(op, "note").trim().chars().take(NOTE_MAX).collect::<String>(), "limits": limits,
         "how": {"set": op["set"], "directives": op["directives"]},
         "nets": nets.iter().map(|(n, v)| (n.clone(), json!(if v.abs() < NONE_V { 0.0 } else { sig(*v) }))).collect::<serde_json::Map<_, _>>(),
         "pads": pads.iter().map(|(p, n, a)| json!([p, n, if a.abs() < NONE_A { 0.0 } else { *a }])).collect::<Vec<_>>()})
