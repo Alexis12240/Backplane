@@ -28,10 +28,10 @@ jobs:
         env: { BEFORE: "${{ github.event.before }}" }
         run: |
           git cat-file -e "$BEFORE^{commit}" 2>/dev/null || BEFORE=$(git rev-parse HEAD^)
-          f=$(git diff --name-only "$BEFORE" HEAD); all=; echo "$f" | grep -q '^.github/workflows/platforms.yml' && all=1
+          f=$(git diff --name-only "$BEFORE" HEAD); all=; [ "$f" = .github/workflows/platforms.yml ] && ios=1 || ios=
           has() { [ -n "$all" ] || echo "$f" | grep -qE "$1"; }
           has '^native/gpui/' && echo desktop=1 >> "$GITHUB_OUTPUT"
-          has '^(mobile/ios|i18n)/' && echo ios=1 >> "$GITHUB_OUTPUT"
+          { [ -n "$ios" ] || has '^(mobile/ios|i18n)/'; } && echo ios=1 >> "$GITHUB_OUTPUT"
           has '^(mobile/android|i18n)/' && echo android=1 >> "$GITHUB_OUTPUT"
           true
   desktop:
@@ -83,11 +83,16 @@ jobs:
   ios:
     needs: changes
     if: needs.changes.outputs.ios
-    runs-on: macos-latest
+    # both images: whichever GitHub has a machine for (macos-latest was not given one in four tries on Dec 29)
+    strategy: { fail-fast: false, matrix: { os: [macos-15, macos-26] } }
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
+      - name: the newest Xcode 26 here
+        run: |
+          x=$(ls -d /Applications/Xcode_26*.app | grep -vi beta | sort -V | tail -1); echo "$x"; sudo xcode-select -s "$x"; xcodebuild -version
       - name: simulator build
         working-directory: mobile/ios
         run: |
