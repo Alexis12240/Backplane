@@ -79,6 +79,8 @@ enum Power {
 
     /// What a map is asked of: a net, a simulated case, or neither (the board's temperature).
     struct Want: Equatable { var net = ""; var cas = ""; var kind: String }
+    /// The cases are still being worked out: the hub tells the nets first.
+    static func working(_ d: JObject) -> Bool { int(obj(d, "cases"), "working") > 0 }
     /// Whether the panel's data still has what the map is of.
     static func has(_ d: JObject, _ w: Want) -> Bool {
         if !w.cas.isEmpty { return objs(obj(d, "cases"), "rows").contains { str($0, "case") == w.cas } }

@@ -66,6 +66,8 @@ object Power {
 
     /** What a map is asked of: a net, a simulated case, or neither (the board's temperature). */
     data class Want(val net: String, val case: String, val kind: String)
+    /** The cases are still being worked out: the hub tells the nets first. */
+    fun working(d: JSONObject?): Boolean = (some(d?.optJSONObject("cases"), "working") ?: 0.0) > 0
     /** Whether the panel's data still has what the map is of. */
     fun has(d: JSONObject, w: Want): Boolean = when {
         w.case.isNotEmpty() -> Mgmt.objs(d.optJSONObject("cases")?.optJSONArray("rows")).any { str(it, "case") == w.case }

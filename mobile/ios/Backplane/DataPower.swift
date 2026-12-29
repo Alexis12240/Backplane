@@ -36,6 +36,7 @@ final class PowerState {
     /// The panel's data came anew: the map is asked for again (the one on show stays until then), or goes when what it is of has gone.
     func follow(_ d: JObject, _ client: DataClient) {
         guard let w = want, of != client.mgmtRaw("power") else { return }
+        if !w.cas.isEmpty, Power.working(d) { return }
         if !Power.has(d, w) { clearMap(); return }
         ask(client)
         if let film, film.of != Power.str(Power.obj(d, "thermal"), "id") { askFilm(client, opens: false) }
@@ -425,7 +426,7 @@ struct DataPowerPanel: View {
     @ViewBuilder private func faultList(_ d: JObject) -> some View {
         let rows = items(Power.objs(d, "rows"), "case")
         Head(title: Tr.k("gpui.mgmt.cases.title")) { asks(d, "mgmt.case.ask") }
-        if rows.isEmpty { note(Tr.k("gpui.mgmt.cases.none"), BackplaneDesign.faint); DLine() }
+        if rows.isEmpty { note(Tr.k(Power.int(d, "working") > 0 ? "gpui.mgmt.thermal.film.working" : "gpui.mgmt.cases.none"), BackplaneDesign.faint); DLine() }
         ForEach(rows) { r in
             let past = Power.int(r.o, "past"), judged = !Power.objs(r.o, "limits").isEmpty
             Press(on: st.sel == .fault(r.id), id: "mgmt.case.row.\(r.id)", act: { press(.fault(r.id)) }) {

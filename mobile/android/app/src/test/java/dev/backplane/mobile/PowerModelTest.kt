@@ -71,6 +71,9 @@ class PowerModelTest {
         assertEquals(147f, NetMap.placeName(200f, 50f, 40f, 16f, 200f, 13f, mutableListOf()).first, 0f) // near the edge: to the left
         assertEquals(30f to 28f, NetMap.placeOver(50f, 50f, 40f, 16f, 200f, 12f, mutableListOf()))
     }
+    @Test fun theNetsComeBeforeTheCases() {
+        assertEquals(listOf(true, false, false), listOf("""{"cases":{"rows":[],"working":2}}""", """{"cases":{"rows":[]}}""", "{}").map { Power.working(o(it)) })
+    }
     // two instants of a board of two cells by one: the front's cells, then the back's, as little-endian u16
     private val film = """{"of":"7","ambient_c":30,"high":130,"ticks":[30,80,130],"colors":["#000000","#ffffff"],"at":[0,100],"x0":1,"y0":2,"pitch":0.5,"nx":2,"ny":1,"scale":0.01,
         "faces":"AAAAAAAAAAAQJwAAiBMAAA==","hottest":[30,130],"parts":{"U3":[30,130]},"no_mass":["U3"],

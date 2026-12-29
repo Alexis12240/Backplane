@@ -72,7 +72,7 @@ object PowerState {
     /** A press on a map's button: that map, or none when it is the one on. */
     suspend fun toggle(w: Power.Want, d: JSONObject) { closeFilm(); if (want == w) { clearMap(); return }; want = w; ask(d) }
     /** The panel's data came anew: the map is asked for again (the one on show stays until then), or goes when what it is of has gone. */
-    suspend fun follow(d: JSONObject) { val w = want ?: return; if (of === d) return; if (!Power.has(d, w)) { clearMap(); return }; ask(d)
+    suspend fun follow(d: JSONObject) { val w = want ?: return; if (of === d || (w.case.isNotEmpty() && Power.working(d))) return; if (!Power.has(d, w)) { clearMap(); return }; ask(d)
         if ((film?.of ?: return) != Power.str(d.optJSONObject("thermal"), "id")) askFilm() }
     /** The film over the temperature's map, or away with it. `still`: it opens at its end and waits (the system asks for no motion). */
     suspend fun film(d: JSONObject, still: Boolean) {
@@ -356,7 +356,7 @@ private fun LazyListScope.cases(d: JSONObject, sel: Pair<String, String>?, want:
     val rows = Mgmt.objs(d.optJSONArray("rows"))
     item(key = "cases") {
         Head(Msg.gpui_mgmt_cases_title) { if (Power.str(d, "ask").isNotEmpty()) DBtn(Msg.gpui_mgmt_power_ask, false, modifier = Modifier.testTag("mgmt.case.ask"), small = true) { ask(Power.str(d, "ask")) } }
-        if (rows.isEmpty()) { DText(Msg.gpui_mgmt_cases_none, dfaint, 13, Modifier.padding(12.dp)); DLine() }
+        if (rows.isEmpty()) { DText(if (Power.some(d, "working") != null) Msg.gpui_mgmt_thermal_film_working else Msg.gpui_mgmt_cases_none, dfaint, 13, Modifier.padding(12.dp)); DLine() }
     }
     rows.forEach { r -> val name = Power.str(r, "case"); val on = sel == "case" to name
         item(key = "case:$name") {

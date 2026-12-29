@@ -35,6 +35,7 @@ precondition(map.shown(off: 0, lift: 255).map(\.layer) == [31, 0] && map.shown(o
 precondition(NetMap(o(text.replacingOccurrences(of: "\"opacity\":1", with: "\"opacity\":0.6")))!.shown(off: 0, lift: 255).map(\.layer) == [0])
 
 precondition([0, 1].map(map.back) == [true, false]) // the front is told first and painted last
+precondition([##"{"cases":{"rows":[],"working":2}}"##, ##"{"cases":{"rows":[]}}"##, "{}"].map { Power.working(o($0)) } == [true, false, false]) // the nets come before the cases
 
 // a film of two instants, on a board of two cells by one: the front's cells, then the back's, as little-endian u16
 let filmText = ##"{"of":"7","ambient_c":30,"high":130,"ticks":[30,80,130],"colors":["#000000","#ffffff"],"at":[0,100],"x0":1,"y0":2,"pitch":0.5,"nx":2,"ny":1,"scale":0.01,"faces":"AAAAAAAAAAAQJwAAiBMAAA==","hottest":[30,130],"parts":{"U3":[30,130]},"no_mass":["U3"],"events":[{"at":10,"kind":"warms","ref":"U3"},{"at":70,"kind":"limit","ref":"U3","limit_c":100,"of":"plastic","typical":false}]}"##
