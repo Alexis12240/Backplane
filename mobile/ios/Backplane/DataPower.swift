@@ -153,7 +153,7 @@ private struct Line<C: View>: View {
     @ViewBuilder let cells: C
     var body: some View { HStack(spacing: 0) { Text(streamed(name)).dmono(size).foregroundStyle(color).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading); cells } }
 }
-private func note(_ s: String, _ c: Color = BackplaneDesign.dim) -> some View { Text(streamed(s)).dui(13).foregroundStyle(c).padding(12).frame(maxWidth: .infinity, alignment: .leading) }
+@MainActor private func note(_ s: String, _ c: Color = BackplaneDesign.dim) -> some View { Text(streamed(s)).dui(13).foregroundStyle(c).padding(12).frame(maxWidth: .infinity, alignment: .leading) }
 
 /// The film's bar: play, how fast, the instant, and what has happened by then in words. The map over the board shows it.
 private struct FilmBar: View {
