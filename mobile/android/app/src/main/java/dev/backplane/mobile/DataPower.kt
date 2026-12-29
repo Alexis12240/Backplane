@@ -336,15 +336,16 @@ internal fun ModelsPanel() {
     val scope = rememberCoroutineScope(); val uri = androidx.compose.ui.platform.LocalUriHandler.current
     var sel by remember(DataClient.mgmtDigest) { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
-    var note by remember(DataClient.mgmtDigest) { mutableStateOf("" to "dim") }
-    val change = { what: String, p: JSONObject -> if (!busy) { busy = true; note = Msg.gpui_mgmt_models_busy to "dim"; scope.launch {
-        runCatching { DataClient.modelsCall(what, p) }.onSuccess { r -> note = if (r.optBoolean("saved")) Msg.gpui_mgmt_models_done(r.optInt("changed")) to "dim" else Msg.gpui_mgmt_models_unsaved to "warn" }.onFailure { note = Tr.t(it.message ?: "") to "bad" }
+    // what the last change came to, and its tone: plain, a warning, an error
+    var note by remember(DataClient.mgmtDigest) { mutableStateOf("" to 0) }
+    val change = { what: String, p: JSONObject -> if (!busy) { busy = true; note = Msg.gpui_mgmt_models_busy to 0; scope.launch {
+        runCatching { DataClient.modelsCall(what, p) }.onSuccess { r -> note = if (r.optBoolean("saved")) Msg.gpui_mgmt_models_done(r.optInt("changed")) to 0 else Msg.gpui_mgmt_models_unsaved to 1 }.onFailure { note = Tr.t(it.message ?: "") to 2 }
         busy = false } }; Unit }
     val rows = Mgmt.objs(d.optJSONArray("rows")); val poor = d.optJSONObject("badge")?.optInt("n") ?: 0; val fills = d.optInt("fills")
     LazyColumn(Modifier.fillMaxSize().testTag("mgmt.models.rows")) {
         item(key = "top") {
             Head(if (poor > 0) Msg.gpui_mgmt_models_poor(poor) else Msg.gpui_mgmt_models_good) { if (fills > 0) DBtn(Msg.gpui_mgmt_models_fill(fills), false, !busy, Modifier.testTag("mgmt.models.fill"), small = true) { change("fill", JSONObject()) } }
-            if (note.first.isNotEmpty()) { DText(note.first, ink(note.second, dcs.onSurfaceVariant), 12, Modifier.padding(horizontal = 12.dp, vertical = 6.dp).testTag("mgmt.models.note")); DLine() }
+            if (note.first.isNotEmpty()) { DText(note.first, listOf(dcs.onSurfaceVariant, dwarn, dcs.error)[note.second], 12, Modifier.padding(horizontal = 12.dp, vertical = 6.dp).testTag("mgmt.models.note")); DLine() }
         }
         rows.forEachIndexed { i, r ->
             val id = Power.str(r, "id"); val g = Power.str(r, "grade"); val refs = Mgmt.strs(r.optJSONArray("refs")); val on = sel == id
@@ -353,7 +354,7 @@ internal fun ModelsPanel() {
                 DLine() }
             item(key = "row:$id") {
                 Press(on, "mgmt.models.row.$id", {
-                    sel = if (on) "" else id; if (!busy) note = "" to "dim"
+                    sel = if (on) "" else id; if (!busy) note = "" to 0
                     DataClient.lightRefs = if (on) emptyList() else refs
                     if (!on) { DataClient.goToRefs++; scope.launch { runCatching { DataClient.modelsCall("show", JSONObject().put("refs", JSONArray(refs))) } } }
                 }) {
@@ -365,7 +366,7 @@ internal fun ModelsPanel() {
                 if (on) ModelDetail(r, Power.str(d, "folder"), busy) { a -> when (a) {
                     "use" -> change("set", JSONObject().put("refs", JSONArray(refs)).put("path", Power.str(r.optJSONObject("offer"), "path")))
                     "turn", "back" -> change(a, JSONObject().put("refs", JSONArray(refs)))
-                    "ask" -> { val tid = DataClient.viewerThread; if (tid.isNotEmpty()) { DataClient.send(tid, Power.str(r, "ask")); note = Msg.android_mgmt_sent to "dim" } }
+                    "ask" -> { val tid = DataClient.viewerThread; if (tid.isNotEmpty()) { DataClient.send(tid, Power.str(r, "ask")); note = Msg.android_mgmt_sent to 0 } }
                     "search" -> runCatching { uri.openUri("https://www.google.com/search?q=" + java.net.URLEncoder.encode(listOf(Power.str(r, "mfr"), Power.str(r, "mpn"), "STEP 3D model").filter { it.isNotEmpty() }.joinToString(" "), "UTF-8")) } // model names are English everywhere
                 } }
             }

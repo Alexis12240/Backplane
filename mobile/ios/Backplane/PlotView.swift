@@ -673,6 +673,22 @@ final class PlotCanvas: MTKView {
         }
     }
     var viewport: DesignViewport { DesignViewport(size: bounds.size, offset: renderer.off, scale: renderer.scale) }
+    private let overlay = NetMapView(frame: .zero)
+    /// The Power panel's map over this drawing (nil: none), with the drawing's hidden, dimmed and lifted layers.
+    func drawMap(_ map: NetMap?) {
+        overlay.off = renderer.hiddenLayers; overlay.dim = renderer.dimLayers; overlay.lift = Int(renderer.liftLayer)
+        guard map !== overlay.map else { return }
+        overlay.map = map
+        if map == nil { overlay.removeFromSuperview() } else if overlay.superview == nil {
+            overlay.camera = { [weak self] in
+                guard let r = self?.renderer else { return (0, .zero) }
+                return (CGFloat(r.scale), CGPoint(x: CGFloat(r.off.x), y: CGFloat(r.off.y)))
+            }
+            overlay.frame = bounds
+            overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            insertSubview(overlay, at: 0)
+        }
+    }
     func drawReview(_ draft: DesignDraft?) {
         if ink.draft !== draft || (draft == nil && ink.superview != nil) {
             ink.removeFromSuperview()
@@ -1349,6 +1365,7 @@ final class PlotCanvas: MTKView {
         guard renderer != nil else { return }
         layoutPins()
         if ink.draft != nil { ink.setNeedsDisplay() }
+        if overlay.superview != nil { overlay.setNeedsDisplay() }
         #if DEBUG
         if three {
             let o = renderer.orbit
@@ -1485,6 +1502,7 @@ struct PlotCanvasView: UIViewRepresentable {
     var focusID: UUID?
     var focusPoint: [Float]?
     var childSheets: [DSheet] = []
+    var netMap: NetMap?
 
     func makeUIView(context: Context) -> UIView {
         guard let c = PlotCanvas(canvas: .zero) else {
@@ -1546,6 +1564,7 @@ struct PlotCanvasView: UIViewRepresentable {
             c.renderer.liftLayer = viewer.lift ?? 255
             c.setNeedsDisplay()
         }
+        c.drawMap(three ? nil : netMap)
         let changed = frame?.at != context.coordinator.shown || viewer.off != context.coordinator.hidden
         if let f = frame, f.at != context.coordinator.shown || (viewer.look ?? []) != context.coordinator.look {
             context.coordinator.shown = f.at
