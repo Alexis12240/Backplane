@@ -39,4 +39,6 @@ pub mod solid;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 pub mod solid_gpu;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+pub mod gpuuse;
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 pub mod raystudio;

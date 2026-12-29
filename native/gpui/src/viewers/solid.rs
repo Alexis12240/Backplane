@@ -716,6 +716,8 @@ impl RendererMode {
         }
     }
     pub fn as_u8(self) -> u8 { match self { Self::Auto => 0, Self::Dedicated => 1, Self::Integrated => 2, Self::Cpu => 3 } }
+    /// As the setting names it, and SexyRendr is told it.
+    pub fn name(self) -> &'static str { match self { Self::Auto => "auto", Self::Dedicated => "dedicated", Self::Integrated => "integrated", Self::Cpu => "cpu" } }
     pub fn from_u8(v: u8) -> Self { match v { 1 => Self::Dedicated, 2 => Self::Integrated, 3 => Self::Cpu, _ => Self::Auto } }
     /// Make this setting active for render workers (`BACKPLANE_SOLID_RENDERER` still overrides when set).
     pub fn make_current(self) { RENDERER_MODE.store(self.as_u8(), Ordering::Relaxed); }
@@ -754,6 +756,8 @@ impl Drawer {
         }
         let mesh = self.cpu_mesh(model)?;
         let over = raster::Over { relief: shadows.as_deref(), warm: model.heat.as_deref().map(|h| model.warm(h)) };
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+        super::gpuuse::page_drew("cpu", "");
         raster::render_over(&mesh, fades, &over, cam, w, h, ss, back, alive).map(|px| (px, "cpu"))
     }
     /// Follows the light of the view just drawn, sample after sample, and gives each picture worth showing to `show` (false: nobody takes it any more), until it is

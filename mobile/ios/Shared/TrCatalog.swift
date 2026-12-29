@@ -2242,6 +2242,13 @@ gpui.solidrenderer.note	Auto keeps light 3D models on integrated graphics and mo
 gpui.solidrenderer.dedicated	Dedicated GPU	専用 GPU	GPU dedicada
 gpui.solidrenderer.integrated	Integrated GPU	内蔵 GPU	GPU integrada
 gpui.solidrenderer.cpu	CPU	CPU	CPU
+gpui.gpuuse.note	Auto: SexyRendr uses the fastest card; the light viewer keeps small models on the integrated one. CPU turns SexyRendr off.	自動: SexyRendrは最速のGPUを使用し、軽量ビューアーは小さなモデルを内蔵GPUで描画します。CPUを選ぶとSexyRendrは無効になります。	Automático: SexyRendr usa la tarjeta más rápida; el visor ligero deja los modelos pequeños en la integrada. CPU apaga SexyRendr.
+gpui.gpuuse.dedicated	dedicated	専用	dedicada
+gpui.gpuuse.integrated	integrated	内蔵	integrada
+gpui.gpuuse.cpu	processor	プロセッサ	procesador
+gpui.gpuuse.studio	SexyRendr is using: {card}	SexyRendrが使用中: {card}	SexyRendr está usando: {card}
+gpui.gpuuse.page	The light viewer is using: {card}	軽量ビューアーが使用中: {card}	El visor ligero está usando: {card}
+gpui.gpuuse.found	Cards found: {cards}	検出されたGPU: {cards}	Tarjetas encontradas: {cards}
 gpui.where.i.left.off	Where I left off	前回の続き	Donde lo dejé
 gpui.the.thread.list	The thread list	スレッド一覧	La lista de hilos
 gpui.system.ui	System UI	システムUI	Interfaz del sistema
@@ -8285,6 +8292,15 @@ kicad.said.unread	the board could not be read	基板を読み取れませんで�
 
     /// gpui.keys.used = {key} is already used by {what}.
     static func gpui_keys_used(key: String, what: String) -> String { f("gpui.keys.used", ["key": key, "what": what]) }
+
+    /// gpui.gpuuse.studio = SexyRendr is using: {card}
+    static func gpui_gpuuse_studio(card: String) -> String { f("gpui.gpuuse.studio", ["card": card]) }
+
+    /// gpui.gpuuse.page = The light viewer is using: {card}
+    static func gpui_gpuuse_page(card: String) -> String { f("gpui.gpuuse.page", ["card": card]) }
+
+    /// gpui.gpuuse.found = Cards found: {cards}
+    static func gpui_gpuuse_found(cards: String) -> String { f("gpui.gpuuse.found", ["cards": cards]) }
 
     /// gpui.sidebar.archived.count = Archived ({n})
     static func gpui_sidebar_archived_count(n: String) -> String { f("gpui.sidebar.archived.count", ["n": n]) }

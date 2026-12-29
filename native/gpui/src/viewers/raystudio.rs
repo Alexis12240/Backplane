@@ -156,6 +156,9 @@ static SLOW: AtomicBool = AtomicBool::new(false);
 static ABLE: AtomicBool = AtomicBool::new(false);
 /// Whether a view left still turns into the traced picture: by itself where the machine is quick enough, or as the page's button says.
 pub fn tracing() -> bool { ABLE.load(Ordering::Relaxed) && match TRACING.load(Ordering::Relaxed) { 1 => true, 2 => false, _ => !SLOW.load(Ordering::Relaxed) } }
+/// A machine found too slow for the traced picture stays without it; another card is another machine.
+pub fn is_slow() -> bool { SLOW.load(Ordering::Relaxed) }
+pub fn other_card() { SLOW.store(false, Ordering::Relaxed); }
 pub fn set_tracing(on: bool) { TRACING.store(if on { 1 } else { 2 }, Ordering::Relaxed); }
 /// Whether a GPU here can do it at all (known once a picture was drawn).
 pub fn can_trace() -> bool { ABLE.load(Ordering::Relaxed) }
@@ -247,6 +250,8 @@ impl Studio {
         if all.lo[0].is_finite() && all.hi[0].is_finite() { Reach { low: all.lo, high: all.hi } } else { Reach { low: [0.0; 3], high: [1.0; 3] } }
     }
     /// Where to go on when a picture took this long: a machine that cannot keep up loses the corners and the mirrors, then (false) the studio.
+    /// Whether it gave up its costlier light to keep up.
+    pub fn plainer(&self) -> bool { !self.rich }
     pub fn keeps_up(&mut self, ms: f64) -> bool {
         if kept() { return true }
         self.late = if ms > 90.0 { self.late + 1 } else { 0 };
@@ -345,6 +350,16 @@ impl Studio {
         Some((ctx.submit(encoder), t.shown))
     }
     /// The page is put away: what is large goes.
+    /// Everything given back to the card, its shadow maps (64 MB) with it: for a card that draws without the studio from here on.
+    pub fn close(mut self, ctx: &gpu::Context) {
+        self.forget(ctx);
+        for v in std::mem::take(&mut self.layers) { ctx.destroy_texture_view(v); }
+        ctx.destroy_texture_view(self.all); ctx.destroy_texture(self.maps); ctx.destroy_buffer(self.room);
+        ctx.destroy_sampler(self.cmp); ctx.destroy_sampler(self.smooth);
+        let p = &mut self.pipes;
+        for p in [&mut p.deep, &mut p.opaque, &mut p.depth, &mut p.coat, &mut p.fade, &mut p.last] { ctx.destroy_render_pipeline(p); }
+        for p in [&mut p.trace, &mut p.clean, &mut p.show] { ctx.destroy_compute_pipeline(p); }
+    }
     pub fn forget(&mut self, ctx: &gpu::Context) { self.end_trace(ctx); for t in std::mem::take(&mut self.targets) { Self::drop_target(ctx, t); } self.cast = None; }
 }
 fn upload_one(ctx: &gpu::Context, r: &Room) -> gpu::Buffer { send(ctx, bytemuck::bytes_of(r)) }
