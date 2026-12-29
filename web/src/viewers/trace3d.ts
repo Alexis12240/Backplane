@@ -309,7 +309,7 @@ void main() {
     float under = 1.0 - Fc;
     if (lobe == 2) {
       way *= under / pd;
-      if (table) way *= 1.0;
+      if (table) way *= 1.0 - 0.55 * Fs; // (as the moving view has it: far from the board the table is the backdrop)
       else if (s.mask > 0.0) {
         if (rnd().x > s.mask) { o = p - G * eps; continue; } // through the mask, to the copper
       } else way *= 1.0 - schlick(s.f0, nv);
@@ -324,7 +324,7 @@ void main() {
           p = out2 - G * e.t; N = normalize(mix(N, g, step(dot(g, N), 0.98))); G = g;
         }
       }
-    } else if (lobe == 1) way *= under / ps;
+    } else if (lobe == 1) way *= (table ? 0.55 : under) / ps;
     else way *= 1.0 / pc;
     vec3 from = p + G * eps;
     // a lamp looked for

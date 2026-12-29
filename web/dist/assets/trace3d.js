@@ -393,7 +393,7 @@ float rough = lobe == 0 ? (s.mask > 0.0 ? s.rough : 0.12 + 0.3 * s.rough * s.rou
 float under = 1.0 - Fc;
 if (lobe == 2) {
 way *= under / pd;
-if (table) way *= 1.0;
+if (table) way *= 1.0 - 0.55 * Fs; 
 else if (s.mask > 0.0) {
 if (rnd().x > s.mask) { o = p - G * eps; continue; } 
 } else way *= 1.0 - schlick(s.f0, nv);
@@ -408,7 +408,7 @@ if (dot(g, G) < 0.0) g = -g;
 p = out2 - G * e.t; N = normalize(mix(N, g, step(dot(g, N), 0.98))); G = g;
 }
 }
-} else if (lobe == 1) way *= under / ps;
+} else if (lobe == 1) way *= (table ? 0.55 : under) / ps;
 else way *= 1.0 / pc;
 vec3 from = p + G * eps;
 if (!(table && lobe == 1)) {

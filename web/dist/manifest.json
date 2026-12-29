@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "totalAssetGzipBytes": 967416,
+  "totalAssetGzipBytes": 967429,
   "styleTokensSha256": "298560e2f18ea0144fb2db50a7856924a4b3b6b25854ca5ae7240228c1c85836",
   "i18nKeys": [
     "action.reason.cancelled.by.system",
@@ -1367,7 +1367,7 @@
     "web/src/viewers/terminal.ts": "10934289a4a8623a1bc8ca712995b641f89c39b7bb043814f5c2ba2be46e6260",
     "web/src/viewers/tone.ts": "0a37b56ecaf9adc1a6c70a57c534d5dbda9c3ae193f26c54eb57d2ba390d20c1",
     "web/src/viewers/trace-bvh.ts": "471992d824b8d55b6ac5055e294f17fb089f6daf4c752a235a1b7694549fa10c",
-    "web/src/viewers/trace3d.ts": "f1695f3e2806742c7fa211219508c6316ea1c0c2a1305a8e508fe15ca490dc5d",
+    "web/src/viewers/trace3d.ts": "cb2c3b3653339efd7b5ee9465e57230dfdc7400814eb6ae05fcfaeafb9152625",
     "web/src/viewers/viewer-lazy.ts": "98bbc9c288d4c89c964ad45b98a41ca2a16e2e8ba8419cfa0222fc1ca5178a65",
     "web/src/viewers/viewer-pane.ts": "0e4a49cd89bf2a74c1ab78589ac046d8f237486138507fa7ca00459fb2c79552",
     "web/src/viewers/viewer-tools.ts": "7d2655899facf7d350cc5288358b27dab387f9fc9595d6181d0155e195404243",
@@ -1464,9 +1464,9 @@
       "sha256": "1b57279d5fa5fc35ff19faf617d5dab4388ac67bb82579e574bb1cc42c540750"
     },
     "assets/trace3d.js": {
-      "bytes": 33928,
-      "gzipBytes": 12760,
-      "sha256": "7116b01ed5adeb7a4d1936b4105eb2583de3d62b2c6f8f2280d99c0480679c9a"
+      "bytes": 33958,
+      "gzipBytes": 12773,
+      "sha256": "db484525db502bb95eb55cf8e657fec87b8e17c96cf699e0cbecfb3ae495a882"
     },
     "assets/usage-chart.js": {
       "bytes": 15066,
