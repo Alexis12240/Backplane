@@ -344,7 +344,9 @@ async fn request(hub: &Arc<Hub>, who: &Caller, method: &str, p: &Value) -> Resul
         "mgmt.models.show" => return xprobe::select(hub, &json!({"project": pro, "references": refs_of(p)?, "zoom": true, "quick": true})).await,
         "mgmt.models.set" => "set", "mgmt.models.fill" => "fill", "mgmt.models.turn" => "turn", _ => "back",
     };
-    let r = change(hub, who.client, &pro, how, p).await;
+    // a task of its own: a page that goes away does not leave KiCad half told, and the caller's stack is deep enough already
+    let (h, client, q, p) = (hub.clone(), who.client, pro.clone(), p.clone());
+    let r = tokio::spawn(async move { Box::pin(change(&h, client, &q, how, &p)).await }).await.map_err(|e| e.to_string())?;
     publish(hub, &pro).await;
     r
 }

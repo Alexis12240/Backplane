@@ -27,6 +27,7 @@ enum Kind {
 use Kind::*;
 const LIST: &[(&str, Kind)] = &[
     ("git.act", Write), ("git.hunk", Write), ("git.revert", Write), ("project.push", Write),
+    ("mgmt.models.set", Write), ("mgmt.models.fill", Write), ("mgmt.models.turn", Write), ("mgmt.models.back", Write), // KiCad starts, and saves the board
     ("review.checks", Side), // runs the project's own checks in its folder, and may ask the person
     ("onboard.connect", Side), // the account it makes and signs in
     ("git.status", Repo), ("git.diff", Repo), ("git.review", Repo), ("history.refs", Repo), ("history.resolve", Repo), ("history.steps", Repo), ("files.git", Repo), ("files.list", Repo),

@@ -18,7 +18,7 @@ its own and never changes a model without a press. The code is `native/host/src/
   drawn has more than one a lead. Faces are `ADVANCED_FACE` and `FACE_SURFACE` in STEP, polygons in VRML. **The 8 is ours, not a standard**: in
   the 7,251 STEP models of KiCad's library the median is 175 faces, and the plainest that still look like their part (a disc on two leads) have 9 or 10.
 - `own` says whose file it is, not that it is the maker's or that it is right: nothing in a STEP file proves either.
-- Test points, holes, fiducials, logos, parts not fitted and footprints with no reference number are left out.
+- Test points, holes, fiducials, logos, parts not fitted, what is left out of both the BOM and the placement files, and footprints with no reference number are left out.
 
 ## What is offered
 

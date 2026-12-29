@@ -28,6 +28,7 @@ fn step(faces: usize) -> String { format!("ISO-10303-21;\nHEADER;\n{}END-ISO-103
     assert!(real(&f));
     for r in ["TP1", "H2", "REF**", "", "U"] { f.reference = r.into(); assert!(!real(&f), "{r}") }
     f.reference = "J1".into(); assert!(real(&f)); f.dnp = true; assert!(!real(&f));
+    f.dnp = false; f.unplaced = true; assert!(!real(&f));
 }
 #[test] fn grades_and_offers() {
     let d = crate::plat::tmp::dir("partmodels");

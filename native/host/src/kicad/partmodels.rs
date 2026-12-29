@@ -56,8 +56,9 @@ fn faces_of(p: &Path) -> Option<usize> {
 }
 
 /// A footprint that stands for a real part: not a test point, a hole, a mark or a jumper of bare copper, and it has an outline.
+/// What is neither bought nor placed by a machine is no part either.
 pub fn real(fp: &Footprint) -> bool {
-    if fp.dnp || (fp.fab.is_empty() && fp.courtyard.is_empty()) { return false }
+    if fp.dnp || fp.unplaced || (fp.fab.is_empty() && fp.courtyard.is_empty()) { return false }
     let r = fp.reference.trim();
     let letters = r.trim_end_matches(|c: char| !c.is_ascii_alphabetic());
     if letters.is_empty() || letters.len() == r.len() { return false }

@@ -535,7 +535,7 @@ mod tests {
     use super::*;
     use super::super::ModelRef;
     fn fp(x: f64, y: f64, rot: f64, side: Side) -> Footprint {
-        Footprint { reference: "R1".into(), value: String::new(), name: String::new(), at: P2::new(x, y), rot, side, models: vec![], courtyard: vec![Shape::Poly { pts: vec![P2::new(x - 1.0, y - 0.5), P2::new(x + 1.0, y - 0.5), P2::new(x + 1.0, y + 0.5), P2::new(x - 1.0, y + 0.5)], w: 0.05, fill: false }], fab: vec![], dnp: false }
+        Footprint { reference: "R1".into(), value: String::new(), name: String::new(), at: P2::new(x, y), rot, side, models: vec![], courtyard: vec![Shape::Poly { pts: vec![P2::new(x - 1.0, y - 0.5), P2::new(x + 1.0, y - 0.5), P2::new(x + 1.0, y + 0.5), P2::new(x - 1.0, y + 0.5)], w: 0.05, fill: false }], fab: vec![], dnp: false, unplaced: false }
     }
     fn mr(path: &str) -> ModelRef { ModelRef { path: path.into(), offset: [0.0; 3], scale: [1.0; 3], rotate: [0.0; 3], hide: false, opacity: 1.0 } }
     /// a model point (mm, KiCad 3D space) through an instance to the board model's integers

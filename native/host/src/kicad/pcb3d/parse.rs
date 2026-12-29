@@ -368,7 +368,9 @@ fn footprint(p: &mut Part, x: &Sx, parts_only: bool) {
         }
     }
     let dnp = flag(x, "dnp") || x.get("attr").args().iter().any(|a| a.text() == "dnp");
-    p.fps.push(Footprint { reference: r.to_string(), value: v.to_string(), name: x.arg(0).to_string(), at: at_, rot, side, models, courtyard: std::mem::take(&mut acc.crtyd), fab: std::mem::take(&mut acc.fab), dnp });
+    let out = |w: &str| x.get("attr").args().iter().any(|a| a.text() == w);
+    let unplaced = out("exclude_from_bom") && out("exclude_from_pos_files");
+    p.fps.push(Footprint { reference: r.to_string(), value: v.to_string(), name: x.arg(0).to_string(), at: at_, rot, side, models, courtyard: std::mem::take(&mut acc.crtyd), fab: std::mem::take(&mut acc.fab), dnp, unplaced });
     p.acc.append(acc);
 }
 fn via(p: &mut Part, x: &Sx) {

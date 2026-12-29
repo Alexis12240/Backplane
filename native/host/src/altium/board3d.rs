@@ -200,7 +200,7 @@ pub(super) fn place(k: &CompRec, p: &Props, thick: f64) -> ([f64; 3], [f64; 3]) 
 
 fn footprint(k: &CompRec, bodies: &[&Body], embedded: &HashMap<String, Result<PathBuf, String>>, thick: f64, dir: &Path) -> Footprint {
     let mut fp = Footprint { reference: k.refdes.clone(), value: k.value.clone(), name: k.footprint.clone(), at: P2::new(k.x, -k.y), rot: k.rot,
-        side: if k.bottom { Side::Bottom } else { Side::Top }, models: vec![], courtyard: vec![], fab: vec![], dnp: false };
+        side: if k.bottom { Side::Bottom } else { Side::Top }, models: vec![], courtyard: vec![], fab: vec![], dnp: false, unplaced: false };
     for b in bodies {
         // the body's outline on the board: a part whose model does not come is a box over these
         if b.outline.len() >= 3 { fp.courtyard.push(Shape::Poly { pts: b.outline.iter().map(|q| P2::new(q.0, -q.1)).collect(), w: 0.0, fill: false }) }
