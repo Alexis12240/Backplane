@@ -3,7 +3,7 @@
 name: windows-try
 on:
   push:
-    branches: [trabajo/plataformas]
+    branches: [sexyboard/plataformas]
     paths: ['native/**', 'deploy/sexcrandr/**', 'assets/**', 'web/dist/**', 'test/windows/try/**', '.github/workflows/windows-try.yml']
 concurrency:
   group: windows-try-${{ github.sha }}
@@ -101,11 +101,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with: { pattern: part-*, path: "Backplane-prueba/app", merge-multiple: true, run-id: "${{ needs.parts.outputs.run || github.run_id }}", github-token: "${{ github.token }}" }
+        with: { pattern: part-*, path: "SexyBoard-Windows/app", merge-multiple: true, run-id: "${{ needs.parts.outputs.run || github.run_id }}", github-token: "${{ github.token }}" }
       - name: the rest of the folder
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          d=Backplane-prueba/app
+          d=SexyBoard-Windows/app
           scripts/stage-assets.sh assets $d; scripts/build-kistack.sh $d/kistack; scripts/windows-redist.sh $d
           cp -r deploy/sexcrandr/. $d/sexcrandr-py/   # as it is now, when the parts are an earlier run's
           cp $d/msvcp140.dll $d/sexcrandr-venv/Scripts/
@@ -118,25 +118,25 @@ jobs:
           # KiCad's own demo board, at its release tag
           git clone -q --depth 1 --branch 10.0.0 --filter=blob:none --sparse https://gitlab.com/kicad/code/kicad.git kc; git -C kc sparse-checkout set demos/pic_programmer
           mkdir -p $d/demo; cp -r kc/demos/pic_programmer $d/demo/; cp test/windows/try/{seed.py,power.json} $d/demo/
-          for f in "Probar Backplane.cmd" LEEME.txt; do sed 's/$/\r/' "test/windows/try/$f" > "Backplane-prueba/$f"; done   # Windows' line ends
-          git rev-parse HEAD > Backplane-prueba/VERSION.txt
-          du -sh Backplane-prueba; ls -la $d
+          for f in "Probar Backplane.cmd" LEEME.txt; do sed 's/$/\r/' "test/windows/try/$f" > "SexyBoard-Windows/$f"; done   # Windows' line ends
+          git rev-parse HEAD > SexyBoard-Windows/VERSION.txt
+          du -sh SexyBoard-Windows; ls -la $d
       - name: KiCad, as the person has it
         run: choco install kicad -y --no-progress | tail -3; ls "/c/Program Files/KiCad"
       - name: it opens
         id: opens
         run: |
           mkdir -p shots; export XDG_CONFIG_HOME="$RUNNER_TEMP/cfg"
-          bash test/windows/try/check.sh Backplane-prueba shots
+          bash test/windows/try/check.sh SexyBoard-Windows shots
       - name: the pictures, small, in the log
         if: always()
         run: |
           for f in shots/*.png; do
-            Backplane-prueba/app/sexcrandr-venv/Scripts/python.exe -I -c "import sys,io,base64; from PIL import Image; i=Image.open(sys.argv[1]).convert('RGB'); b=io.BytesIO(); i.save(b,'JPEG',quality=82); print('PIC',sys.argv[2]); print(base64.encodebytes(b.getvalue()).decode()); print('PICEND')" "$f" "$(basename "$f" .png)"
+            SexyBoard-Windows/app/sexcrandr-venv/Scripts/python.exe -I -c "import sys,io,base64; from PIL import Image; i=Image.open(sys.argv[1]).convert('RGB'); b=io.BytesIO(); i.save(b,'JPEG',quality=82); print('PIC',sys.argv[2]); print(base64.encodebytes(b.getvalue()).decode()); print('PICEND')" "$f" "$(basename "$f" .png)"
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with: { name: windows-shots, path: shots, retention-days: 14 }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
-        with: { name: Backplane-prueba-windows, path: Backplane-prueba, retention-days: 14, include-hidden-files: true }
+        with: { name: SexyBoard-Windows, path: SexyBoard-Windows, retention-days: 14, include-hidden-files: true }

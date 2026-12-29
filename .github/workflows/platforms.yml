@@ -3,7 +3,7 @@
 name: platforms
 on:
   push:
-    branches: [trabajo/plataformas]
+    branches: [sexyboard/plataformas]
     paths: ['native/gpui/**', 'mobile/**', 'i18n/**', '.github/workflows/platforms.yml']
 concurrency:
   group: platforms-${{ github.sha }}

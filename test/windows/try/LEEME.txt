@@ -1,6 +1,6 @@
-BACKPLANE DE PRUEBA PARA WINDOWS
+SEXYBOARD: BACKPLANE DE PRUEBA PARA WINDOWS, CON SEXYRENDR
 
-1. Descomprime esta carpeta en un sitio de ruta corta, por ejemplo C:\Backplane-prueba. No la abras desde dentro del zip.
+1. Descomprime esta carpeta en un sitio de ruta corta, por ejemplo C:\SexyBoard. No la abras desde dentro del zip.
 2. Doble clic en "Probar Backplane". Si Windows avisa que no reconoce la aplicación: "Más información" y "Ejecutar de todas formas".
    El aviso sale porque el programa no está firmado.
 3. Se abre con la placa pic_programmer, un ejemplo de KiCad. Los vatios y las corrientes son cifras de ejemplo.
