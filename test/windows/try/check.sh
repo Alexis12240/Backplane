@@ -21,11 +21,12 @@ BACKPLANE_GPUI_LOCAL=$(cygpath -w "$PWD/cfg/local.json") XDG_CONFIG_HOME=$(cygpa
   app/backplane-gpui.exe --url "ws://127.0.0.1:$port" --token-file "$(cygpath -w datos/token)" --theme dark --script walk.json --exit-after 1500 > client.log 2>&1 & c=$!
 for m in $(grep -oE '"mark": *"[^"]+"' walk.json | cut -d'"' -f4); do
   for i in $(seq 420); do grep -q "\"$m\"" client.log && break; kill -0 $c 2>/dev/null || fail "the window closed before $m"; sleep 1; done
-  sleep 1; shot "$m"
+  [ "$m" = 5d-otra-vez ] || sleep 1
+  shot "$m"; case $m in 5*) echo "$m: $(tasklist //FI 'IMAGENAME eq backplane-sexcrandr.exe' //NH | grep -c sexcrandr) renderer running";; esac
   case $m in 5-3d) turn="15 in";; 5b-cerca) turn="25 out";; *) turn=;; esac   # the lamps, close and then far
   [ -z "$turn" ] || powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$here/wheel.ps1")" 1348 512 $turn
 done
-kill $c 2>/dev/null
+kill $c 2>/dev/null; sleep 8; echo "window closed: $(tasklist //FI 'IMAGENAME eq backplane-sexcrandr.exe' //NH | grep -c sexcrandr) renderer running"; grep -a "Adapter" client.log datos/hub.log | head -3
 echo "--- the renderer by hand"
 kc=$(ls -d "/c/Program Files/KiCad"/*/bin/kicad-cli.exe | tail -1)
 time timeout 400 app/sexcrandr-venv/Scripts/python.exe -I app/sexcrandr-py/cli.py prepare --pcb "$(cygpath -w "$PWD/placa-de-ejemplo/pic_programmer.kicad_pcb")" --kicad-cli "$(cygpath -w "$kc")" > prep.json 2> prep.txt; echo "prepare: $?"

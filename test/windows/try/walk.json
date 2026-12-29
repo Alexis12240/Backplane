@@ -100,6 +100,24 @@
 "click": "rail:Board"
 },
 {
+"wait": 25000
+},
+{
+"view": "3d"
+},
+{
+"wait": 2500
+},
+{
+"mark": "5d-otra-vez"
+},
+{
+"wait": 15000
+},
+{
+"click": "rail:Board"
+},
+{
 "wait": 5000
 },
 {
