@@ -93,9 +93,11 @@ fn lines(studio: Option<Card>, page: Option<Card>, found: &[Card]) -> Vec<String
 }
 /// What Settings says under "3D renderer". The cards are looked for away from the window's thread, once: the lines have them from the next look on.
 pub fn note() -> String {
-    let mut out = vec![t("gpui.gpuuse.note")];
-    out.extend(lines(get(&STUDIO), get(&PAGE), &super::solid_gpu::found()));
-    out.join("\n")
+    format!("{}\n{}", t("gpui.gpuuse.note"), cards()).trim_end().to_owned() // i18n-ok: joins translated words
+}
+/// The cards that draw and the ones found, a line each.
+pub fn cards() -> String {
+    lines(get(&STUDIO), get(&PAGE), &super::solid_gpu::found()).join("\n")
 }
 
 #[cfg(test)]

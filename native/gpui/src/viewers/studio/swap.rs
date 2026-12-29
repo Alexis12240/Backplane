@@ -106,7 +106,7 @@ impl Backplane {
     }
 
     /// How the renderer on show kept up with the last movement.
-    pub(super) fn studio_pace(&mut self, pace: Pace, cx: &mut Context<Self>) {
+    pub(super) fn studio_pace(&mut self, pace: Pace) {
         let auto = RendererMode::current() == RendererMode::Auto;
         let st = &mut self.screens.studio;
         let Some(p) = st.child.as_mut() else { return };

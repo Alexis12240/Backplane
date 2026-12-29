@@ -98,6 +98,35 @@ fn times(what: &str) {
     }
 }
 
+/// The pictures of a view in motion as the window took them, and as it drew them.
+#[cfg(any(windows, target_os = "macos"))]
+#[derive(Default)]
+struct Shown {
+    taken: u32,
+    drawn: std::cell::Cell<u32>,
+    fresh: std::cell::Cell<bool>,
+    last: Option<Instant>,
+    gap: Duration,
+}
+#[cfg(any(windows, target_os = "macos"))]
+impl Shown {
+    fn add(&mut self, now: Instant) {
+        self.gap = self.last.replace(now).map_or(self.gap, |last| self.gap.max(now - last));
+        self.taken += 1;
+        self.fresh.set(true);
+    }
+    fn draw(&self) {
+        self.drawn.set(self.drawn.get() + u32::from(self.fresh.replace(false)));
+    }
+}
+#[cfg(any(windows, target_os = "macos"))]
+impl std::fmt::Display for Shown {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        // the wait for the picture at rest, some 200 ms after the last move, is one of them
+        write!(f, "the window took {} and drew {}, longest wait {} ms", self.taken, self.drawn.get(), self.gap.as_millis()) // i18n-ok: log
+    }
+}
+
 type FileStamp = (PathBuf, bp_plat::plat::FileStamp);
 
 fn unchanged(files: &[FileStamp]) -> bool {
@@ -211,6 +240,8 @@ struct ChildPane {
     /// Whether a quick and a finished picture of this scene have come.
     #[cfg(any(windows, target_os = "macos"))]
     pictured: [bool; 2],
+    #[cfg(any(windows, target_os = "macos"))]
+    shown: Shown,
     top: u64,
     container: u64,
     frame: Option<u64>,
@@ -441,8 +472,7 @@ impl ChildPane {
                         #[cfg(any(windows, target_os = "macos"))]
                         if app.screens.studio.child.as_ref().is_some_and(|p| p.started == started) {
                             if let Some(pace) = super::gpuuse::pace(&event) {
-                                app.studio_pace(pace, cx);
-                                return true;
+                                app.studio_pace(pace);
                             }
                             if event.starts_with("look ") {
                                 app.studio_stands(&event);
@@ -484,6 +514,7 @@ impl ChildPane {
                                     let traced = usize::from(*samples != "0");
                                     if traced == 0 {
                                         p.moved = Instant::now();
+                                        p.shown.add(Instant::now());
                                     }
                                     if !std::mem::replace(&mut p.pictured[traced], true) {
                                         times(["first picture", "first finished picture"][traced]); // i18n-ok: log
@@ -501,8 +532,21 @@ impl ChildPane {
                                 return true;
                             }
                         }
+                        if event.starts_with("pace ") {
+                            #[cfg(any(windows, target_os = "macos"))]
+                            let event = format!("{event}; {}", std::mem::take(&mut p.shown)); // i18n-ok: log
+                            times(&event);
+                            return true;
+                        }
                         if super::gpuuse::studio_says(&event) {
                             times(&event);
+                            let _ = super::gpuuse::cards(); // looked for from here, away from this thread
+                            cx.background_executor()
+                                .spawn(async {
+                                    Timer::after(Duration::from_secs(5)).await;
+                                    times(&super::gpuuse::cards());
+                                })
+                                .detach();
                             return true;
                         }
                         if let Some(part) = event.strip_prefix("picked") {
@@ -616,6 +660,8 @@ impl ChildPane {
             moved: started,
             #[cfg(any(windows, target_os = "macos"))]
             pictured: [false; 2],
+            #[cfg(any(windows, target_os = "macos"))]
+            shown: Shown::default(),
             ortho: false,
             inspector: false,
             view: String::new(),
