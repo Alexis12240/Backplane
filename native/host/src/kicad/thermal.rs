@@ -1,21 +1,24 @@
 //! Estimated temperature of a board's copper and laminate in steady state (docs/kicad-thermal.md): the heat of the parts and of the copper's
 //! own loss spreads through the layers and leaves by both faces to the air. The board is cut into square cells, one node per copper layer
-//! in each; the copper inside a cell is drawn four times finer, so a gap between two planes is a gap. Every answer is checked: what leaves
-//! by the faces must be what was put in, within `LEAK`. Nothing here is measured, so every answer says what it assumes.
+//! in each, and the parts stand on it as bodies of their own (thermal_parts.rs); the copper inside a cell is drawn four times finer, so a gap between two planes is a gap. Every answer is checked: what leaves
+//! to the air must be what was put in, within `LEAK`. Nothing here is measured, so every answer says what it assumes.
 use super::copper::{self, barrel, map::{magma, round_number}, pad_ring};
 use super::copper_plane::{conjugate, oval};
 use super::formal::extract::Pcb;
 use super::pcb3d::{geom::{self, Pt, Ring}, mesh, parse};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+#[path = "thermal_parts.rs"]
+pub mod bodies;
+use bodies::{Part, Size, TALL};
 
 /// Watts per metre and kelvin: copper foil, and the laminate along the board and through it (glass and epoxy).
 const K_CU: f64 = 390.0;
 const K_ALONG: f64 = 0.8;
 const K_THROUGH: f64 = 0.3;
-/// Joules to warm a cubic metre by a kelvin: copper, and the laminate (1850 kg/m³ at 1000 J/kgK).
+/// Joules to warm a cubic metre by a kelvin: copper, and the laminate (1800 kg/m³ at 940 J/kgK).
 const C_CU: f64 = 3.45e6;
-const C_LAMINATE: f64 = 1.85e6;
+const C_LAMINATE: f64 = 1.7e6;
 /// Still air on a face, convection and radiation together, W/m²K; and the least and the most it is likely to be.
 pub const STILL: f64 = 10.0;
 pub const STILL_RANGE: (f64, f64) = (7.0, 15.0);
@@ -36,10 +39,10 @@ pub struct Spot { pub layer: usize, pub at: Pt, pub watts: f64 }
 pub struct Barrel { pub at: Pt, pub area: f64, pub l0: usize, pub l1: usize }
 /// The board as the heat sees it, mm: its edge (cut-outs by even-odd), each layer's copper (each a ring, its holes on seams) and thickness,
 /// and the way from the middle of each layer to the middle of the next.
-pub struct Body { pub edge: Vec<Ring>, pub copper: Vec<Vec<Ring>>, pub thick: Vec<f64>, pub gaps: Vec<f64>, pub barrels: Vec<Barrel> }
+pub struct Body { pub edge: Vec<Ring>, pub copper: Vec<Vec<Ring>>, pub thick: Vec<f64>, pub gaps: Vec<f64>, pub barrels: Vec<Barrel>, /** the parts that stand on it (bodies) */ pub parts: Vec<Part> }
 
 /// The temperature over the air's: `rise[layer][y * nx + x]`, NaN where there is no board.
-pub struct Field { pub x0: f64, pub y0: f64, pub pitch: f64, pub nx: usize, pub ny: usize, pub rise: Vec<Vec<f64>>, pub into: f64, pub out: f64 }
+pub struct Field { pub x0: f64, pub y0: f64, pub pitch: f64, pub nx: usize, pub ny: usize, pub rise: Vec<Vec<f64>>, /** each part's layers, from the board up */ pub parts: Vec<[f64; TALL]>, pub into: f64, pub out: f64 }
 
 impl Field {
     pub fn hottest(&self) -> (f64, usize, Pt) {
@@ -47,6 +50,8 @@ impl Field {
         for (l, r) in self.rise.iter().enumerate() { for (i, t) in r.iter().enumerate() { if *t > top.0 { top = (*t, l, self.centre(i)) } } }
         top
     }
+    /// The hottest layer of a part.
+    pub fn part(&self, i: usize) -> f64 { self.parts[i].iter().copied().fold(f64::MIN, f64::max) }
     pub fn centre(&self, i: usize) -> Pt { [self.x0 + ((i % self.nx) as f64 + 0.5) * self.pitch, self.y0 + ((i / self.nx) as f64 + 0.5) * self.pitch] }
     /// A layer's cells, each off the board as its neighbours are (0 when it has none), so that the edge is not blended with nothing.
     fn filled(&self, l: usize) -> Vec<f64> {
@@ -80,7 +85,7 @@ pub fn body(b: &Pcb, edge: Vec<Ring>, warnings: &mut Vec<String>) -> Body {
         for l in v.l0..=v.l1 { copper[l].push(oval(at, mm(v.dia), mm(v.dia), 0.0)) }
         if *d > 0 { barrels.push(Barrel { at, area: barrel(*d as f64, PLATING) / 1e12, l0: v.l0, l1: v.l1 }) }
     }
-    Body { edge, copper, thick: thick.iter().map(|t| t / 1e6).collect(), gaps: gaps.iter().map(|g| g / 1e6).collect(), barrels }
+    Body { edge, copper, thick: thick.iter().map(|t| t / 1e6).collect(), gaps: gaps.iter().map(|g| g / 1e6).collect(), barrels, parts: vec![] }
 }
 
 /// Points spread evenly over a ring, about `step` apart: at least its middle.
@@ -121,8 +126,8 @@ pub fn pitch(b: &Body) -> f64 {
     (area * b.copper.len() as f64 / NODES).sqrt().clamp(FINEST, 2.0)
 }
 
-/// The board cut into cells: the ways the heat has between the nodes (`air` is the last, and the coldest), W/K, and what each node takes to warm, J/K.
-struct Cut { f: Field, g: Vec<(usize, usize, f64)>, air: usize, holds: Vec<f64> }
+/// The board cut into cells: the ways the heat has between the nodes (`air` comes after the board's, and is the coldest; then the parts' layers), W/K, and what each node takes to warm, J/K.
+struct Cut { f: Field, g: Vec<(usize, usize, f64)>, air: usize, holds: Vec<f64>, /** the parts' own watts */ own: Vec<(usize, f64)> }
 
 fn cut(b: &Body, h: f64, pitch: f64) -> Result<Cut, String> {
     let (x0, y0, x1, y1) = geom::bounds(&b.edge).ok_or("the board has no edge")?;
@@ -139,7 +144,14 @@ fn cut(b: &Body, h: f64, pitch: f64) -> Result<Cut, String> {
     let node = |l: usize, c: usize| l * n + c;
     let air = nl * n;
     let mut g: Vec<(usize, usize, f64)> = vec![];
-    let mut holds = vec![0.0; air];
+    let mut holds = vec![0.0; air + 1 + b.parts.len() * TALL];
+    // how much of each cell's two faces a part stands over: that much of it gives nothing to the air, the part does
+    let mut under = [vec![0.0; n], vec![0.0; n]];
+    for (i, face) in under.iter_mut().enumerate() {
+        let mut on = vec![false; m];
+        for p in b.parts.iter().filter(|p| p.back == (i == 1)) { fine.draw(std::slice::from_ref(&p.base), &mut on) }
+        for (k, _) in on.iter().enumerate().filter(|p| *p.1 && laminate[p.0]) { face[k / fine.nx / SUB * nx + k % fine.nx / SUB] += 1.0 / (SUB * SUB) as f64 }
+    }
     let cell = pitch * 1e-3;
     let gap = |l: usize| b.gaps.get(l).copied().unwrap_or(0.0);
     for l in 0..nl {
@@ -166,15 +178,35 @@ fn cut(b: &Body, h: f64, pitch: f64) -> Result<Cut, String> {
             if c + nx < n && share[c + nx] > 0.0 { let s = link(c, fine.nx, 1); if s > 0.0 { g.push((node(l, c), node(l, c + nx), s)) } }
             let area = share[c] * cell * cell;
             if l + 1 < nl { g.push((node(l, c), node(l + 1, c), K_THROUGH * area / (gap(l).max(1e-3) * 1e-3))) }
-            for _ in 0..(l == 0) as usize + (l + 1 == nl) as usize { g.push((node(l, c), air, h * area)) }
+            for face in [l == 0, l + 1 == nl].into_iter().zip(&under).filter(|f| f.0).map(|f| f.1) { let open = (share[c] - face[c]).max(0.0) * cell * cell; if open > 0.0 { g.push((node(l, c), air, h * open)) } }
         }
     }
-    let f = Field { x0, y0, pitch, nx, ny, rise: vec![share.iter().map(|s| if *s > 0.0 { 0.0 } else { f64::NAN }).collect(); nl], into: 0.0, out: 0.0 };
+    let f = Field { x0, y0, pitch, nx, ny, parts: vec![], rise: vec![share.iter().map(|s| if *s > 0.0 { 0.0 } else { f64::NAN }).collect(); nl], into: 0.0, out: 0.0 };
     for v in &b.barrels {
         let Some(c) = f.cell(v.at) else { continue };
         for l in v.l0..v.l1 { g.push((node(l, c), node(l + 1, c), K_CU * v.area * 1e-6 / (gap(l).max(1e-3) * 1e-3))) }
     }
-    Ok(Cut { f, g, air, holds })
+    let mut own = vec![];
+    for (i, p) in b.parts.iter().enumerate() {
+        let layer = |k: usize| air + 1 + i * TALL + k;
+        for (k, w) in p.heat().into_iter().enumerate() {
+            holds[layer(k)] = p.holds();
+            g.push((layer(k), air, p.gives(k, h)));
+            if k + 1 < TALL { g.push((layer(k), layer(k + 1), p.between())) }
+            if w > 0.0 { own.push((layer(k), w)) }
+        }
+        for w in &p.ways { g.push((layer(w.from), node(w.layer, near(&f, w.at).ok_or(THIN)?), w.wk)) }
+    }
+    Ok(Cut { f, g, air, holds, own })
+}
+
+const THIN: &str = "the board is thinner than a cell";
+/// The cell of a point; of copper or a part that reaches past the board's edge, the nearest of the board.
+fn near(f: &Field, at: Pt) -> Option<usize> {
+    f.cell(at).or_else(|| {
+        let d = |i: usize| { let p = f.centre(i); (p[0] - at[0]).hypot(p[1] - at[1]) };
+        (0..f.nx * f.ny).filter(|i| f.rise[0][*i].is_finite()).min_by(|a, b| d(*a).total_cmp(&d(*b)))
+    })
 }
 
 impl Cut {
@@ -183,18 +215,15 @@ impl Cut {
         let (f, n) = (&self.f, self.f.nx * self.f.ny);
         let mut heat: HashMap<usize, f64> = HashMap::new();
         for s in spots.iter().filter(|s| s.watts > 0.0) {
-            // copper that reaches past the board's edge heats the nearest of the board
-            let c = f.cell(s.at).or_else(|| {
-                let d = |i: usize| { let p = f.centre(i); (p[0] - s.at[0]).hypot(p[1] - s.at[1]) };
-                (0..n).filter(|i| f.rise[0][*i].is_finite()).min_by(|a, b| d(*a).total_cmp(&d(*b)))
-            }).ok_or("the board is thinner than a cell")?;
+            let c = near(f, s.at).ok_or(THIN)?;
             *heat.entry(s.layer * n + c).or_default() += s.watts;
         }
+        for (i, w) in &self.own { *heat.entry(*i).or_default() += w }
         Ok(heat)
     }
     /// The board's own time, s: what it and the parts take to warm over what its faces give.
-    fn time(&self, parts: &[Spot]) -> Result<f64, String> {
-        let holds: f64 = self.holds.iter().sum::<f64>() + parts.iter().map(|s| s.watts).sum::<f64>();
+    fn time(&self) -> Result<f64, String> {
+        let holds: f64 = self.holds.iter().sum();
         let gives: f64 = self.g.iter().filter(|e| e.1 == self.air).map(|e| e.2).sum();
         if gives > 0.0 { Ok(holds / gives) } else { Err("the board has no face to cool it".into()) }
     }
@@ -204,40 +233,40 @@ impl Cut {
         let f = &self.f;
         let n = f.nx * f.ny;
         let rise = f.rise.iter().enumerate().map(|(l, r)| r.iter().enumerate().map(|(c, v)| if v.is_finite() { t[l * n + c] } else { f64::NAN }).collect()).collect();
-        Field { rise, into, out: self.leaves(t), ..*f }
+        let parts = t[self.air + 1..].chunks_exact(TALL).map(|c| std::array::from_fn(|k| c[k])).collect();
+        Field { rise, parts, into, out: self.leaves(t), ..*f }
     }
 }
 
 /// The rise over the air with these `spots`, both faces giving `h` W/m²K, in cells of `pitch` mm.
 pub fn solve(b: &Body, spots: &[Spot], h: f64, pitch: f64) -> Result<Field, String> {
     let c = cut(b, h, pitch)?;
-    let into: f64 = spots.iter().map(|s| s.watts).sum();
-    let mut t = vec![0.0; c.air + 1];
-    if into > 0.0 { conjugate(c.air + 1, &c.g, c.air, &c.heat(spots)?, 1e-8, &mut t).map_err(|_| "the board's temperature did not settle")? }
+    let heat = c.heat(spots)?;
+    let into: f64 = heat.values().sum();
+    let mut t = vec![0.0; c.holds.len()];
+    if into > 0.0 { conjugate(t.len(), &c.g, c.air, &heat, 1e-8, &mut t).map_err(|_| "the board's temperature did not settle")? }
     let f = c.field(&t, into);
     // `!(<=)`: also when either is not a number
     if !((f.into - f.out).abs() <= f.into * LEAK) { return Err(format!("the heat does not balance: {:.4} W in, {:.4} W out; please report this board", f.into, f.out)) }
     Ok(f)
 }
 
-/// The board at each of `at` (seconds, rising) after the `spots` start, from all of it at the air's temperature. `parts` is what the parts
-/// themselves take to warm, J/K in place of watts, at the pads they warm through. Between two instants one step
-/// is taken whole and again in halves, and the two together cancel the step's own first error. What the board has taken in must be what it holds
+/// The board at each of `at` (seconds, rising) after the `spots` and the parts' own heat start, from all of it at the air's
+/// temperature. Between two instants one step is taken whole and again in halves, and the two together cancel the step's own first error. What the board has taken in must be what it holds
 /// and what it has given off, within `LEAK`.
-pub fn march(b: &Body, spots: &[Spot], parts: &[Spot], h: f64, pitch: f64, at: &[f64]) -> Result<Vec<Field>, String> {
-    let mut c = cut(b, h, pitch)?;
-    let into: f64 = spots.iter().map(|s| s.watts).sum();
+pub fn march(b: &Body, spots: &[Spot], h: f64, pitch: f64, at: &[f64]) -> Result<Vec<Field>, String> {
+    let c = cut(b, h, pitch)?;
     let heat = c.heat(spots)?;
-    for (i, w) in c.heat(parts)? { c.holds[i] += w }
+    let (into, all): (f64, usize) = (heat.values().sum(), c.holds.len());
     // a step back in time is a network too: each node also leaks what it holds, and is given what it held
     let step = |t: &[f64], dt: f64| -> Result<Vec<f64>, String> {
         let (mut g, mut q) = (c.g.clone(), heat.clone());
         for (i, w) in c.holds.iter().enumerate().filter(|w| *w.1 > 0.0) { g.push((i, c.air, w / dt)); if t[i] != 0.0 { *q.entry(i).or_default() += w / dt * t[i] } }
         let mut x = t.to_vec();
-        if !q.is_empty() { conjugate(c.air + 1, &g, c.air, &q, 1e-9, &mut x).map_err(|_| "the board's temperature did not settle")? }
+        if !q.is_empty() { conjugate(all, &g, c.air, &q, 1e-9, &mut x).map_err(|_| "the board's temperature did not settle")? }
         Ok(x)
     };
-    let (mut t, mut now, mut gone, mut out) = (vec![0.0; c.air + 1], 0.0, 0.0, vec![]);
+    let (mut t, mut now, mut gone, mut out) = (vec![0.0; all], 0.0, 0.0, vec![]);
     for &then in at {
         let dt = then - now;
         if dt > 0.0 {
@@ -272,7 +301,7 @@ const ROUGH: f64 = 0.05;
 
 /// The heat: each part's watts, the copper's own loss, and what has no watts to count (parts and nets, by name).
 #[derive(Default)]
-pub struct Ask { pub ambient_c: Option<f64>, pub parts: Vec<(String, f64)>, pub copper: Vec<Spot>, pub left_out: Vec<String>, /** each part's highest temperature, °C, where it was given */ pub limits: Vec<(String, f64)> }
+pub struct Ask { pub ambient_c: Option<f64>, pub parts: Vec<(String, f64)>, pub copper: Vec<Spot>, pub left_out: Vec<String>, /** each part's highest temperature, °C, where it was given */ pub limits: Vec<(String, f64)>, /** what the parts' 3D models say of their size, by reference */ pub sizes: HashMap<String, Size> }
 
 /// A part's watts, spread over the copper of its pads on the board's two faces.
 pub fn part_spots(b: &Pcb, name: &str, watts: f64) -> Option<Vec<Spot>> {
@@ -286,8 +315,26 @@ pub fn part_spots(b: &Pcb, name: &str, watts: f64) -> Option<Vec<Spot>> {
     let all: f64 = at.iter().map(|a| a.2).sum();
     (all > 0.0).then(|| at.into_iter().map(|(layer, at, a)| Spot { layer, at, watts: watts * a / all }).collect())
 }
-/// What a part takes to warm for each mm³ of its 3D model, J/K: between epoxy's 1.7 and steel's or copper's 3.5, most of a package being the first.
-const HOLDS_MM3: f64 = 2e-3;
+/// The board of a file with its parts on it, and the heat that enters at a point of its copper: the nets' loss and the parts' that have no body.
+fn stand(file: &[u8], b: &Pcb, ask: &Ask, warnings: &mut Vec<String>) -> Result<(Body, Vec<Spot>), String> {
+    let board = parse::board(file)?;
+    let mut body = body(b, geom::flat(&mesh::outline(&board).0), warnings);
+    let watts = ask.parts.iter().map(|p| (p.0.as_str(), p.1)).collect();
+    body.parts = bodies::parts(b, &board.footprints, &ask.sizes, &watts);
+    let mut spots = ask.copper.clone();
+    spots.extend(bodies::bare(b, &body.parts, &ask.parts));
+    if spots.iter().map(|s| s.watts).chain(body.parts.iter().map(|p| p.watts)).sum::<f64>() <= 0.0 { return Err("none of the parts with watts has a pad on the board".into()) }
+    Ok((body, spots))
+}
+/// The parts with watts whose size is taken from their outline, no 3D model saying it.
+fn guessed<'a>(body: &'a Body, ask: &'a Ask) -> Vec<&'a str> {
+    ask.parts.iter().map(|p| p.0.as_str()).filter(|n| body.parts.iter().any(|p| p.name == *n && !p.sized)).take(LISTED).collect()
+}
+/// °C over which a part is at risk: the limit it was given, else what is typical of its kind.
+fn limit(ask: &Ask, p: &Part) -> Option<(f64, bool)> { ask.limits.iter().find(|l| l.0 == p.name).map(|l| (l.1, true)).or_else(|| p.fails().map(|c| (c, false))) }
+/// A part past its limit, as the clients take it: `typical` when the limit is its kind's and not its own.
+fn risk(ask: &Ask, p: &Part) -> Option<(f64, Value)> { limit(ask, p).map(|(c, own)| (c, json!({"ref": p.name, "of": p.kind.id(), "limit_c": c, "typical": !own}))) }
+
 /// The film's instants, the most cells it has on a face, and the finest.
 const FRAMES: usize = 30;
 const FILM_CELLS: f64 = 16_000.0;
@@ -296,48 +343,43 @@ const FILM_FINEST: f64 = 0.5;
 const WARMS: f64 = 10.0;
 
 /// How the board warms from the air's temperature to its steady state, for the 3D view: the two faces and every part at the same instants.
-/// `volumes`: mm³ of each part's 3D model, for what the part itself takes to warm; the parts with watts that have none are named, for they
-/// are shown warming sooner than they would. `faces` is base64 of little-endian u16, instant by instant, the front's cells and then the
-/// back's, row by row; a cell is `scale` K over the air for each unit. `colors` go evenly from the air's temperature to `high`, and `ticks` are
+/// `faces` is base64 of little-endian u16, instant by instant, the front's cells and then the back's, row by row; a cell is `scale` K over the
+/// air for each unit. `parts` is each part's hottest layer, and `bodies` all of its layers from the board up, and how far it rises. The parts
+/// with watts that no 3D model gives a size are named in `no_mass`. `colors` go evenly from the air's temperature to `high`, and `ticks` are
 /// the numbers on the scale. `events` is what happens, in order.
-pub fn film(file: &[u8], b: &Pcb, ask: &Ask, volumes: &HashMap<String, f64>) -> Result<Value, String> {
+pub fn film(file: &[u8], b: &Pcb, ask: &Ask) -> Result<Value, String> {
     use base64::Engine;
     let air = ask.ambient_c.ok_or("the air's temperature is missing")?;
-    let edge = geom::flat(&mesh::outline(&parse::board(file)?).0);
-    let body = body(b, edge, &mut vec![]);
-    let mut spots = ask.copper.clone();
-    for (name, w) in &ask.parts { spots.extend(part_spots(b, name, *w).unwrap_or_default()) }
-    if spots.iter().map(|s| s.watts).sum::<f64>() <= 0.0 { return Err("none of the parts with watts has a pad on the board".into()) }
-    let mut names: Vec<&str> = b.pads.iter().filter_map(|p| p.name.rsplit_once('.')).map(|n| n.0).collect();
-    names.sort(); names.dedup();
-    let pads: Vec<(&str, Vec<Spot>)> = names.into_iter().filter_map(|n| part_spots(b, n, 1.0).map(|s| (n, s))).collect();
-    let parts: Vec<Spot> = pads.iter().filter_map(|(n, s)| volumes.get(*n).map(|v| s.iter().map(move |s| Spot { watts: s.watts * v * HOLDS_MM3, ..*s }))).flatten().collect();
+    let (body, spots) = stand(file, b, ask, &mut vec![])?;
     let pitch = (geom::area(&geom::even_odd(&body.edge)) / FILM_CELLS).sqrt().clamp(FILM_FINEST, 4.0);
     // the board as one lump is close to steady after six of its own time; each step is longer than the last, for it slows as it goes
-    let end = 6.0 * cut(&body, STILL, pitch)?.time(&parts)?;
+    let end = 6.0 * cut(&body, STILL, pitch)?.time()?;
     let mut at: Vec<f64> = (0..FRAMES).map(|i| end * (1.25f64.powi(i as i32) - 1.0) / (1.25f64.powi(FRAMES as i32 - 1) - 1.0)).collect();
     at[FRAMES - 1] = end;
-    let frames = march(&body, &spots, &parts, STILL, pitch, &at)?;
-    let of = |s: &[Spot]| -> Vec<f64> { frames.iter().map(|f| air + s.iter().map(|s| s.watts * f.cell(s.at).map_or(0.0, |c| f.rise[s.layer][c])).sum::<f64>()).collect() };
-    let warm: Vec<(&str, Vec<f64>)> = pads.iter().map(|(n, s)| (*n, of(s))).collect();
+    let frames = march(&body, &spots, STILL, pitch, &at)?;
+    let warm: Vec<Vec<f64>> = (0..body.parts.len()).map(|i| frames.iter().map(|f| air + f.part(i)).collect()).collect();
     let when = |t: &[f64], c: f64| (1..t.len()).find(|i| t[*i] >= c).map(|i| if t[i - 1] >= c { at[i - 1] } else { at[i - 1] + (at[i] - at[i - 1]) * (c - t[i - 1]) / (t[i] - t[i - 1]) });
-    let mut events: Vec<(f64, Value)> = warm.iter().filter_map(|(n, t)| when(t, air + WARMS).map(|s| (s, json!({"kind": "warms", "ref": n})))).min_by(|a, b| a.0.total_cmp(&b.0)).into_iter().collect();
-    for (n, limit) in &ask.limits { if let Some(s) = warm.iter().find(|w| w.0 == n).and_then(|w| when(&w.1, *limit)) { events.push((s, json!({"kind": "limit", "ref": n, "limit_c": limit}))) } }
+    let all = || body.parts.iter().zip(&warm);
+    let mut events: Vec<(f64, Value)> = all().filter_map(|(p, t)| when(t, air + WARMS).map(|s| (s, json!({"kind": "warms", "ref": p.name})))).min_by(|a, b| a.0.total_cmp(&b.0)).into_iter().collect();
+    events.extend(all().filter_map(|(p, t)| { let (c, mut v) = risk(ask, p)?; v["kind"] = json!("limit"); Some((when(t, c)?, v)) }));
     events.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let top = frames.iter().map(|f| f.hottest().0).fold(0.0, f64::max);
+    let hottest: Vec<f64> = frames.iter().map(|f| (0..body.parts.len()).map(|i| f.part(i)).fold(f.hottest().0, f64::max)).collect();
+    let top = hottest.iter().copied().fold(0.0, f64::max);
     let (scale, last) = (top.max(1e-6) / 65_535.0, b.layers.len() - 1);
     let mut faces: Vec<u8> = vec![];
-    for f in &frames { for l in [0, last] { for v in f.filled(l) { faces.extend(((v / scale).round() as u16).to_le_bytes()) } } }
+    for f in &frames { for l in [0, last] { for v in f.filled(l) { faces.extend(((v / scale).round().max(0.0) as u16).to_le_bytes()) } } }
     let f = &frames[0];
     let by = round_number(top.max(1.0) / 5.0, true);
     let high = ((air + top.max(1.0)) / by).ceil() * by;
     let ticks: Vec<f64> = std::iter::once(air).chain((1..=8).map(|i| ((air / by).floor() + i as f64) * by).filter(|t| t - air > by * 0.4 && *t <= high)).map(tenth).collect();
-    let no_mass: Vec<&String> = ask.parts.iter().map(|p| &p.0).filter(|n| !volumes.contains_key(*n) && pads.iter().any(|p| p.0 == *n)).take(LISTED).collect();
+    let by_name = |v: &dyn Fn(usize, &Part) -> Value| body.parts.iter().enumerate().map(|(i, p)| (p.name.clone(), v(i, p))).collect::<serde_json::Map<_, _>>();
+    let layers = |i: usize| frames.iter().map(|f| f.parts[i].map(|t| tenth(air + t))).collect::<Vec<_>>();
     Ok(json!({"status": "estimated", "ambient_c": air, "at": at.iter().map(|t| tenth(*t)).collect::<Vec<_>>(), "x0": f.x0, "y0": f.y0, "pitch": f.pitch, "nx": f.nx, "ny": f.ny, "scale": scale,
         "high": high, "ticks": ticks, "colors": magma(SHADES, DARKEST, 1.0),
-        "faces": base64::engine::general_purpose::STANDARD.encode(&faces), "hottest": frames.iter().map(|f| tenth(air + f.hottest().0)).collect::<Vec<_>>(),
-        "parts": warm.iter().map(|(n, t)| (n.to_string(), json!(t.iter().map(|t| tenth(*t)).collect::<Vec<_>>()))).collect::<serde_json::Map<_, _>>(),
-        "events": events.into_iter().map(|(t, mut e)| { e["at"] = json!(tenth(t)); e }).collect::<Vec<_>>(), "no_mass": no_mass}))
+        "faces": base64::engine::general_purpose::STANDARD.encode(&faces), "hottest": hottest.iter().map(|t| tenth(air + t)).collect::<Vec<_>>(),
+        "parts": by_name(&|i, _| json!(warm[i].iter().map(|t| tenth(*t)).collect::<Vec<_>>())),
+        "bodies": by_name(&|i, p| json!({"back": p.back, "high": milli(p.high), "t": layers(i)})),
+        "events": events.into_iter().map(|(t, mut e)| { e["at"] = json!(tenth(t)); e }).collect::<Vec<_>>(), "no_mass": guessed(&body, ask)}))
 }
 fn tenth(v: f64) -> f64 { (v * 10.0).round() / 10.0 }
 fn milli(v: f64) -> f64 { (v * 1e3).round() / 1e3 + 0.0 }
@@ -352,15 +394,11 @@ pub fn answer(file: &[u8], b: &Pcb, ask: &Ask) -> (Value, Option<Value>) {
 }
 
 fn work(file: &[u8], b: &Pcb, ask: &Ask, air: f64) -> Result<(Value, Value), String> {
-    let edge = geom::flat(&mesh::outline(&parse::board(file)?).0);
     let mut warnings = vec![];
-    let body = body(b, edge, &mut warnings);
-    let (mut spots, mut left_out, mut parts) = (ask.copper.clone(), ask.left_out.clone(), vec![]);
-    for (name, w) in &ask.parts {
-        match part_spots(b, name, *w) { Some(s) => { parts.push((name, s.clone())); spots.extend(s) } None => left_out.push(name.clone()) }
-    }
-    let given: f64 = spots.iter().map(|s| s.watts).sum();
-    if given <= 0.0 { return Err("none of the parts with watts has a pad on the board".into()) }
+    let (body, spots) = stand(file, b, ask, &mut warnings)?;
+    let mut left_out = ask.left_out.clone();
+    left_out.extend(ask.parts.iter().map(|p| &p.0).filter(|n| !body.parts.iter().any(|p| p.name == **n) && part_spots(b, n, 1.0).is_none()).cloned());
+    let copper: f64 = ask.copper.iter().map(|s| s.watts).sum();
     // once coarse and once at half the cell: how far the two are apart says how far the cells matter
     let fine = pitch(&body);
     let (coarse, f) = (solve(&body, &spots, STILL, fine * 2.0)?, solve(&body, &spots, STILL, fine)?);
@@ -372,16 +410,24 @@ fn work(file: &[u8], b: &Pcb, ask: &Ask, air: f64) -> Result<(Value, Value), Str
     let range = [end(STILL_RANGE.1)?, end(STILL_RANGE.0)?];
     let more = left_out.len().saturating_sub(LISTED);
     left_out.truncate(LISTED);
-    let v = json!({"status": "estimated", "ambient_c": air, "hottest_c": tenth(air + rise), "range_c": range.map(tenth), "at": at.map(milli), "layer": b.layers[layer],
+    let mut v = json!({"status": "estimated", "ambient_c": air, "hottest_c": tenth(air + rise), "range_c": range.map(tenth), "at": at.map(milli), "layer": b.layers[layer],
         "cooling_w_m2k": STILL, "cooling_range": [STILL_RANGE.0, STILL_RANGE.1],
-        "parts_w": milli(given - ask.copper.iter().map(|s| s.watts).sum::<f64>()), "copper_w": milli(ask.copper.iter().map(|s| s.watts).sum()),
-        "in_w": milli(f.into), "out_w": milli(f.out), "balance_pct": (f.out / given - 1.0).abs() * 100.0, "cell_mm": milli(fine), "mesh_change_pct": tenth(moved * 100.0),
+        "parts_w": milli(f.into - copper), "copper_w": milli(copper),
+        "in_w": milli(f.into), "out_w": milli(f.out), "balance_pct": (f.out / f.into - 1.0).abs() * 100.0, "cell_mm": milli(fine), "mesh_change_pct": tenth(moved * 100.0),
         "left_out": left_out, "left_out_more": more, "warnings": warnings});
-    let warm: Vec<(&String, Pt, f64)> = parts.iter().map(|(name, s)| {
-        let w: f64 = s.iter().map(|s| s.watts).sum();
-        let mean = |of: &dyn Fn(&Spot) -> f64| if w > 0.0 { s.iter().map(|s| of(s) * s.watts).sum::<f64>() / w } else { s.iter().map(of).sum::<f64>() / s.len() as f64 };
-        (*name, [mean(&|s| s.at[0]), mean(&|s| s.at[1])], air + mean(&|s| f.cell(s.at).map_or(rise, |c| f.rise[s.layer][c])))
-    }).collect();
+    // each part with watts by its own temperature, over the middle of its outline; one with no body by the board's under its pads
+    let mut warm: Vec<(&str, Pt, f64)> = body.parts.iter().enumerate().filter(|p| p.1.watts > 0.0).map(|(i, p)| (p.name.as_str(), [(p.base[0][0] + p.base[2][0]) / 2.0, (p.base[0][1] + p.base[2][1]) / 2.0], air + f.part(i))).collect();
+    for (name, _) in ask.parts.iter().filter(|p| p.1 > 0.0 && !body.parts.iter().any(|b| b.name == p.0)) {
+        let Some(s) = part_spots(b, name, 1.0) else { continue };
+        let mean = |of: &dyn Fn(&Spot) -> f64| s.iter().map(|s| of(s) * s.watts).sum::<f64>();
+        warm.push((name, [mean(&|s| s.at[0]), mean(&|s| s.at[1])], air + mean(&|s| f.cell(s.at).map_or(rise, |c| f.rise[s.layer][c]))));
+    }
+    if let Some(p) = warm.iter().max_by(|a, b| a.2.total_cmp(&b.2)) { v["hottest_part"] = json!({"ref": p.0, "celsius": tenth(p.2)}) }
+    let mut risks: Vec<(f64, Value)> = body.parts.iter().enumerate().filter_map(|(i, p)| { let (c, mut v) = risk(ask, p)?; let t = air + f.part(i); v["celsius"] = json!(tenth(t)); (t >= c).then_some((t - c, v)) }).collect();
+    risks.sort_by(|a, b| b.0.total_cmp(&a.0));
+    risks.truncate(LISTED);
+    v["risks"] = json!(risks.into_iter().map(|r| r.1).collect::<Vec<_>>());
+    v["guessed"] = json!(guessed(&body, ask));
     let m = draw(&f, &body.edge, &b.layers, air, &warm)?;
     Ok((v, m))
 }
@@ -389,7 +435,7 @@ fn work(file: &[u8], b: &Pcb, ask: &Ask, air: f64) -> Result<(Value, Value), Str
 /// The temperature of the two faces as the clients take a map (kicad/copper_map.rs), but each face a picture in place of outlines: a layer's `png`
 /// (base64) and the `box` it fills, µm. It is painted over the whole board, so thin enough to see it through (`opacity`); the marks are the parts, by
 /// the mean under their pads, and the hottest point.
-fn draw(f: &Field, edge: &[Ring], names: &[String], air: f64, parts: &[(&String, Pt, f64)]) -> Result<Value, String> {
+fn draw(f: &Field, edge: &[Ring], names: &[String], air: f64, parts: &[(&str, Pt, f64)]) -> Result<Value, String> {
     use base64::Engine;
     let (top, layer, at) = f.hottest();
     let faces: Vec<usize> = if names.len() > 1 { vec![0, names.len() - 1] } else { vec![0] };

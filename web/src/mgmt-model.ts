@@ -396,6 +396,8 @@ export interface PowerInfo {
 }
 /** The whole board's estimated temperature (native/host/src/kicad/thermal.rs). */
 export interface BoardHeat {
+  /** Another when anything in it is. */
+  id?: string;
   status?: "estimated" | "missing_data" | "error";
   reason?: string;
   missing?: HeatNeed[];
@@ -405,6 +407,11 @@ export interface BoardHeat {
   parts_w?: number;
   copper_w?: number;
   out_w?: number;
+  hottest_part?: { ref: string; celsius: number };
+  /** The parts past their limit; `typical`: past what their kind (`of`) usually stands, theirs not being known. */
+  risks?: Array<{ ref: string; of: string; limit_c: number; typical: boolean; celsius: number }>;
+  /** The parts with watts whose size is a guess, for want of a 3D model. */
+  guessed?: string[];
   /** The parts and nets that have no watts to count. */
   left_out?: string[];
   left_out_more?: number;

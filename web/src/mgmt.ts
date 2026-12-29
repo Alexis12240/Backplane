@@ -74,7 +74,7 @@ import {
 import { PlanFloorplannerCanvas, type PlanDrawTool, type PlanGridMode, type PlanViewMode } from "./plan-canvas";
 import type { HubClient } from "./ws";
 import { readPictures, type NetMap } from "./viewers/net-map";
-import type { HeatFilm } from "./viewers/heat-film";
+import { riskOf, type HeatFilm } from "./viewers/heat-film";
 
 export interface MgmtCallbacks {
   hub: HubClient;
@@ -2845,14 +2845,22 @@ export class MgmtStrip {
       line.className = "bp-mgmt-row-line bp-thermal-hottest";
       line.append(span("bp-mgmt-flex1", t("gpui.mgmt.thermal.hottest", "Hottest point")), span("bp-power-num", `≈ ${Math.round(b.hottest_c ?? 0)} °C`));
       box.appendChild(line);
+      if (b.hottest_part) say(t("gpui.mgmt.thermal.part", "Hottest part: {ref}, ≈ {c} °C", { ref: b.hottest_part.ref, c: Math.round(b.hottest_part.celsius) }));
+      for (const r of b.risks ?? []) {
+        const of = { ref: r.ref, t: Math.round(r.celsius), c: r.limit_c };
+        const over = r.typical ? t("gpui.mgmt.thermal.over.typical", "{ref} ≈ {t} °C: over the {c} °C its kind usually stands.", of) : t("gpui.mgmt.thermal.over", "{ref} ≈ {t} °C: over its limit of {c} °C.", of);
+        const check = r.typical ? t("gpui.mgmt.thermal.check", "Check its datasheet.") : "";
+        say([over, riskOf(r.of), check].filter(Boolean).join(" "), "bp-tone-warn");
+      }
       const [lo, hi] = b.range_c ?? [0, 0];
       say(t("gpui.mgmt.thermal.range", "Between {lo} and {hi} °C, by how well still air cools it", { lo: Math.round(lo), hi: Math.round(hi) }));
       say(t("gpui.mgmt.thermal.air", "Air at {c} °C", { c: threeDigits(b.ambient_c ?? 0) }));
       say(t("gpui.mgmt.thermal.heat", "Heat in: {parts} from parts, {copper} from copper. Out by both faces: {out}", { parts: inUnit(b.parts_w ?? 0, "W"), copper: inUnit(b.copper_w ?? 0, "W"), out: inUnit(b.out_w ?? 0, "W") }));
       const left = [...(b.left_out ?? []), ...(b.left_out_more ? [`+${b.left_out_more}`] : [])];
       if (left.length) say(t("gpui.mgmt.thermal.left", "Not counted, no power known: {what}", { what: left.join(", ") }), "bp-tone-warn");
+      if (b.guessed?.length) say(t("gpui.mgmt.thermal.film.nomass", "No 3D model, so their size is a guess: {what}", { what: b.guessed.join(", ") }), "bp-mgmt-faint");
       for (const w of b.warnings ?? []) say(w, "bp-tone-warn");
-      say(t("gpui.mgmt.thermal.assumed", "Estimate, not a measurement: a part's heat all enters by its pads, both faces are in still air, and there is no heatsink, fan or enclosure."), "bp-mgmt-faint");
+      say(t("gpui.mgmt.thermal.assumed", "Estimate, not a measurement: still air, and no heatsink, fan or enclosure. Each kind of part has typical materials."), "bp-mgmt-faint");
     } else if (b.status === "error") say(b.reason ?? "", "bp-tone-bad");
     else { const need = heatNeeds(); say(t("gpui.mgmt.heat.lacks", "Missing: {what}", { what: (b.missing ?? []).map((m) => need[m]).join(", ") }), "bp-mgmt-faint"); }
     listEl.append(head, box);
@@ -2993,23 +3001,25 @@ export class MgmtStrip {
 
   /** The film of how the board warms: worked out by the hub when it is asked for, and played on the 3D board. */
   private filmAsked = false;
-  private filmOf = "";
+  private filmOf: string[] = [];
   /** The temperature a film is of, by what it says: the panel's data comes again for other reasons, too. */
-  private warmth(): string { return JSON.stringify(this.getPanelData<PowerInfo>("power")?.thermal ?? null); }
+  private warmth(): string { const v = this.getPanelData<PowerInfo>("power")?.thermal; return v?.id ?? JSON.stringify(v ?? null); }
   private askFilm(): void {
     this.filmAsked = true;
     this.powerStatus = "";
     this.render();
     const of = this.warmth();
     void this.cb.hub.rpc<HeatFilm>("mgmt.power.film", { project: this.project }, 300_000).then((film) => {
-      if (this.warmth() === of) { this.filmOf = of; this.cb.onHeatFilm?.(film); }
+      // asking can work the temperature out anew, and the film may come before that does
+      const fits = [of, film.of ?? of];
+      if (fits.includes(this.warmth())) { this.filmOf = fits; this.cb.onHeatFilm?.(film); }
     }).catch((e) => { this.powerStatus = e instanceof Error ? e.message : String(e); }).finally(() => { this.filmAsked = false; this.render(); });
   }
 
   /** The map follows the panel: gone with it, and asked for again when the hub worked the nets out anew. */
   private keepPowerMap(): void {
     // a film of what the board no longer is goes
-    if (this.filmOf && this.warmth() !== this.filmOf) { this.filmOf = ""; this.cb.onHeatFilm?.(null); }
+    if (this.filmOf.length && !this.filmOf.includes(this.warmth())) { this.filmOf = []; this.cb.onHeatFilm?.(null); }
     const on = this.powerMap;
     if (!on) return;
     const d = this.getPanelData<PowerInfo>("power");

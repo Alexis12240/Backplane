@@ -7,6 +7,7 @@
 //! bottom face. Angles in degrees as KiCad writes them (counter-clockwise on screen, so with y down a positive angle turns x towards -y).
 pub mod parse;
 pub mod geom;
+pub mod looks;
 pub mod mesh;
 pub mod glbw;
 pub mod models;

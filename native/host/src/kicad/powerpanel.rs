@@ -182,23 +182,25 @@ fn answers(pcb: &str, asks: &[Value], had: &Made) -> Option<Made> {
     Some(made)
 }
 /// The parts' rows, and the whole board's temperature from the watts of the parts and of the nets (kicad/thermal.rs), which is not worked out
-/// again when nothing it rests on changed. None: the file is not a finished board.
-fn temperatures(pcb: &str, parts: &[Value], nets: &Made, had: Warm) -> Option<(Vec<Value>, Warm)> {
+/// again when nothing it rests on changed. `sizes`: the parts', by their 3D models. None: the file is not a finished board.
+fn temperatures(pcb: &str, parts: &[Value], nets: &Made, sizes: HashMap<String, thermal::bodies::Size>, had: Warm) -> Option<(Vec<Value>, Warm)> {
     let bytes = std::fs::read(pcb).ok()?;
     let b = extract::pcb(&bytes)?;
     let rows = parts.iter().map(|q| heat_row(q, &heat::ask(q).and_then(|k| heat::answer(&b, &k)))).collect();
     let mut keys: Vec<&String> = nets.keys().collect();
     keys.sort();
-    let of = json!([parts.iter().map(|q| json!([q["ref"], q["watts"], q["ambient_c"], q["limit_c"]])).collect::<Vec<_>>(), keys]).to_string();
+    let of = json!([parts.iter().map(|q| json!([q["ref"], q["watts"], q["ambient_c"], q["limit_c"]])).collect::<Vec<_>>(), keys, told(&sizes)]).to_string();
     if had.of == of { return Some((rows, had)) }
-    let mut ask = thermal::Ask { ambient_c: parts.iter().filter_map(|q| q["ambient_c"].as_f64()).reduce(f64::max), ..Default::default() };
+    let mut ask = thermal::Ask { ambient_c: parts.iter().filter_map(|q| q["ambient_c"].as_f64()).reduce(f64::max), sizes, ..Default::default() };
     for q in parts {
         let name = q["ref"].as_str().unwrap_or("").to_string();
         if let Some(l) = q["limit_c"].as_f64() { ask.limits.push((name.clone(), l)) }
         match q["watts"].as_f64() { Some(w) => ask.parts.push((name, w)), None => ask.left_out.push(name) }
     }
     for k in keys { let a = &nets[k]; if a.maps.is_some() { ask.copper.extend(a.spots.iter().copied()) } else { ask.left_out.push(a.net.clone()) } }
-    let (row, map) = thermal::answer(&bytes, &b, &ask);
+    let (mut row, map) = thermal::answer(&bytes, &b, &ask);
+    // the film says which answer it is of: asking for it can make a new one, by the sizes the 3D view has found by then
+    if map.is_some() { row["id"] = json!(ks::digest(&row.to_string())) }
     Some((rows, Warm { of, row, map: map.map(|m| Arc::new(m.to_string())), ask: Arc::new(ask), film: None }))
 }
 
@@ -226,9 +228,11 @@ fn case_rows(pcb: &str, kept: &[Value], sch: &str, had: &Cases) -> Option<(Vec<V
     Some((kept.iter().map(|c| cases::row(c, &made[&case_key(c)], base, c["sch"] != sch)).collect(), made))
 }
 
-/// How the board of the last temperature warms (thermal::film), as JSON text. Kept when no part's size was missing: the 3D view may still be
-/// converting the models that say them.
-fn film(pro: &str, cli: &str) -> Result<Arc<String>, String> {
+/// The sizes as text, in order: what the temperature was worked out with.
+fn told(sizes: &HashMap<String, thermal::bodies::Size>) -> String { let mut v: Vec<String> = sizes.iter().map(|(r, s)| format!("{r} {:.2} {:.2} {:.2} {:.1}", s.sides.0, s.sides.1, s.high, s.volume)).collect(); v.sort(); v.join(",") }
+/// How the board of the last temperature warms (thermal::film), as JSON text. A model converted since then makes `publish` work the temperature
+/// out anew, and this with it.
+fn film(pro: &str) -> Result<Arc<String>, String> {
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let none = "the board's temperature is not worked out";
@@ -238,10 +242,10 @@ fn film(pro: &str, cli: &str) -> Result<Arc<String>, String> {
     let (pcb, stamp) = board(pro);
     let bytes = std::fs::read(&pcb).map_err(|e| e.to_string())?;
     let b = extract::pcb(&bytes).ok_or("the board is being saved")?;
-    let sizes = pcb3d::stream::volumes(&bytes, &pcb, cli, &pcb3d::models::Cache::standard()).unwrap_or_default();
-    let v = thermal::film(&bytes, &b, &w.warm.ask, &sizes)?;
+    let mut v = thermal::film(&bytes, &b, &w.warm.ask)?;
+    v["of"] = w.warm.row["id"].clone();
     let text = Arc::new(v.to_string());
-    if v["no_mass"].as_array().is_some_and(|a| a.is_empty()) && stamp == w.stamp {
+    if stamp == w.stamp {
         if let Some(now) = worked().lock().unwrap().get_mut(pro).filter(|n| n.stamp == w.stamp && n.warm.of == w.warm.of) { now.warm.film = Some(text.clone()) }
     }
     Ok(text)
@@ -259,7 +263,7 @@ fn shown() -> &'static Mutex<HashMap<String, Shown>> { SHOWN.get_or_init(Default
 struct Worked { stamp: String, made: Made, warm: Warm, kept: Vec<Value>, cases: Cases }
 /// The board's temperature as last worked out: what it was worked out from, what the panel says of it, and its map as JSON text.
 #[derive(Clone, Default)]
-struct Warm { of: String, row: Value, map: Option<Arc<String>>, ask: Arc<thermal::Ask>, /** how it warms, once asked for and every part's size was known */ film: Option<Arc<String>> }
+struct Warm { of: String, row: Value, map: Option<Arc<String>>, ask: Arc<thermal::Ask>, /** how it warms, once asked for */ film: Option<Arc<String>> }
 fn worked() -> &'static Mutex<HashMap<String, Worked>> { static MADE: OnceLock<Mutex<HashMap<String, Worked>>> = OnceLock::new(); MADE.get_or_init(Default::default) }
 fn show(pro: &str) { shown().lock().unwrap().entry(pro.to_string()).or_insert(Shown { at: 0, seen: String::new(), done: String::new() }).at = crate::hub::now_ms() }
 
@@ -281,6 +285,20 @@ fn stamps(pro: &str) -> (String, String, String) {
     let (pcb, stamp) = board(pro);
     let all = if stamp.is_empty() { String::new() } else { format!("{stamp}/{}", schematics(pro, false)) };
     (pcb, stamp, all)
+/// Waits for the 3D view, which opens with the film, to convert the parts' models that say their sizes: until none is left, or for `STALLED`
+/// looks none was done (no view is open).
+async fn sized(hub: &Arc<Hub>, pro: &str) {
+    const STALLED: usize = 8;
+    let cli = super::ipc::runtime(hub).await.cli;
+    let (mut left, mut same) = (usize::MAX, 0);
+    while same < STALLED {
+        let (p, c) = (pro.to_string(), cli.clone());
+        let look = move || async move { tokio::task::spawn_blocking(move || { let (pcb, _) = board(&p); std::fs::read(&pcb).ok().and_then(|b| pcb3d::stream::waiting(&b, &pcb, &c, &pcb3d::models::Cache::standard()).ok()).unwrap_or(0) }).await.unwrap_or(0) };
+        let now = reach::apart(super::canonical::folder_of(pro), look).await.unwrap_or(0);
+        if now == 0 { return }
+        (left, same) = if now < left { (now, 0) } else { (left, same + 1) };
+        tokio::time::sleep(Duration::from_millis(700)).await;
+    }
 }
 /// Works the panel out and publishes it, unless what is published already is of this board and these questions. One at a time: a board is
 /// read whole, and a second look then finds the first one's answer.
@@ -289,16 +307,19 @@ async fn publish(hub: &Arc<Hub>, pro: &str) {
     let _one = ONE.lock().await;
     let was = shown().lock().unwrap().get(pro).map(|s| s.done.clone()).unwrap_or_default();
     let (home, p) = (hub.cfg.home.clone(), pro.to_string());
+    let cli = super::ipc::runtime(hub).await.cli;
     let made = reach::apart(super::canonical::folder_of(pro), move || async move {
         tokio::task::spawn_blocking(move || {
             let (asks, parts) = (load(&home, &p, Of::Nets), load(&home, &p, Of::Parts));
             let kept = load(&home, &p, Of::Cases);
             let (pcb, stamp, all) = stamps(&p);
-            let now = format!("{all}|{}", json!([asks, parts, kept]));
+            // the 3D view converts the parts' models by and by: each says a part's size once it is there
+            let sizes = if parts.is_empty() || pcb.is_empty() { HashMap::new() } else { std::fs::read(&pcb).ok().and_then(|b| pcb3d::stream::sizes(&b, &pcb, &cli, &pcb3d::models::Cache::standard()).ok()).unwrap_or_default() };
+            let now = format!("{all}|{}", json!([asks, parts, kept, told(&sizes)]));
             if now == was { return None }
             let had = worked().lock().unwrap().get(&p).filter(|w| w.stamp == stamp).cloned().unwrap_or_default();
             let made = if asks.is_empty() || pcb.is_empty() { Made::new() } else { answers(&pcb, &asks, &had.made)? };
-            let (hot, warm) = if (asks.is_empty() && parts.is_empty()) || pcb.is_empty() { Default::default() } else { temperatures(&pcb, &parts, &made, had.warm)? };
+            let (hot, warm) = if (asks.is_empty() && parts.is_empty()) || pcb.is_empty() { Default::default() } else { temperatures(&pcb, &parts, &made, sizes, had.warm)? };
             let (rows, cases) = if kept.is_empty() || pcb.is_empty() { Default::default() } else { case_rows(&pcb, &kept, &schematics(&p, true), &had.cases)? };
             let mut v = data(&pcb, made.values().map(|a| a.row.clone()).collect(), hot, rows);
             v["thermal"] = warm.row.clone();
@@ -445,10 +466,9 @@ async fn request(hub: &Arc<Hub>, method: &str, p: &Value) -> Result<Value, Strin
         return Ok(v)
     }
     if method == "mgmt.power.film" {
-        show(&pro); publish(hub, &pro).await;
-        let cli = super::ipc::runtime(hub).await.cli;
+        show(&pro); sized(hub, &pro).await; publish(hub, &pro).await;
         let q = pro.clone();
-        let text = reach::apart(super::canonical::folder_of(&pro), move || async move { tokio::task::spawn_blocking(move || film(&q, &cli)).await.map_err(|e| e.to_string())? }).await.map_err(|_| "the board's folder does not answer")??;
+        let text = reach::apart(super::canonical::folder_of(&pro), move || async move { tokio::task::spawn_blocking(move || film(&q)).await.map_err(|e| e.to_string())? }).await.map_err(|_| "the board's folder does not answer")??;
         let mut v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
         v["project"] = p["project"].clone();
         return Ok(v)

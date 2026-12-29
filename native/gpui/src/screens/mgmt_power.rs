@@ -119,15 +119,18 @@ pub fn act(app: &mut Backplane, a: &str, cx: &mut Context<Backplane>) {
 /// How the board warms, asked of the hub; it is played on the 3D page when it comes.
 fn film(app: &mut Backplane) {
     let project = app.screens.mgmt.project.clone();
-    app.screens.mgmt.power_film = Some((app.screens.mgmt.data("power")["thermal"].clone(), project.clone(), None));
+    app.screens.mgmt.power_film = Some((vec![app.screens.mgmt.data("power")["thermal"]["id"].clone()], project.clone(), None));
     let _ = app.tx.try_send(Command::Rpc("mgmt.power.film".into(), Secret(json!({"project": project})), "power-film"));
 }
 pub fn got_film(app: &mut Backplane, v: &Value, cx: &mut Context<Backplane>) {
     let film = if v["ok"] == true { crate::viewers::heatfilm::Film::read(&v["result"]).map(std::sync::Arc::new) } else { None };
     eprintln!("GPUI_LOG {}", json!({"event": "power_film", "ok": v["ok"], "read": film.is_some(), "error": v["error"]}));
+    let now = app.screens.mgmt.data("power")["thermal"]["id"].clone();
     let Some(want) = &mut app.screens.mgmt.power_film else { return };
+    // asking can work the temperature out anew, and the film may come before that does
+    want.0.push(v["result"]["of"].clone());
     if film.is_none() { app.screens.mgmt.power_film = None; app.screens.mgmt.error = crate::hub::rpc_error(v); return }
-    if want.1 != app.screens.mgmt.project { app.screens.mgmt.power_film = None; return }
+    if want.1 != app.screens.mgmt.project || !want.0.contains(&now) { app.screens.mgmt.power_film = None; return }
     want.2 = film;
     if !matches!(app.data["thread"]["viewer"]["open"].as_str(), Some("3d" | "split")) { app.rail_press("view-kind", "3d", cx) }
 }
@@ -213,6 +216,13 @@ fn heat_detail(r: &Value, light: bool, cx: &mut Context<Backplane>) -> Div {
     if !s(r, "ask").is_empty() { acts = acts.child(btn(cx, light, format!("mgmt:heat:find:{part}"), tf("gpui.mgmt.power.ask", &[]), false, format!("find:{part}"))) }
     d.child(acts.child(btn(cx, light, format!("mgmt:heat:forget:{part}"), trs("Remove"), false, format!("forgetpart:{part}"))))
 }
+/// A part past its limit in words: what it is over, what may happen, and to check its own limit when only its kind's is known.
+fn risk(r: &Value) -> String {
+    let of = [("ref", s(r, "ref").to_string().into()), ("t", format!("{:.0}", r["celsius"].as_f64().unwrap_or(0.0)).into()), ("c", format!("{:.0}", r["limit_c"].as_f64().unwrap_or(0.0)).into())];
+    let typical = r["typical"] == true;
+    let said = [tf(if typical { "gpui.mgmt.thermal.over.typical" } else { "gpui.mgmt.thermal.over" }, &of), crate::viewers::heatfilm::risk_of(s(r, "of")), if typical { tf("gpui.mgmt.thermal.check", &[]) } else { String::new() }];
+    said.into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ") // i18n-ok: sentences of the catalog
+}
 /// The whole board's estimated temperature, with its map: what it was worked out from, or what is missing.
 fn thermal(list: Stateful<Div>, b: &Value, on: bool, asked: bool, kicad: bool, light: bool, cx: &mut Context<Backplane>) -> Stateful<Div> {
     let c = |n: &str| theme::color(light, n);
@@ -226,12 +236,16 @@ fn thermal(list: Stateful<Div>, b: &Value, on: bool, asked: bool, kicad: bool, l
             top = top.child(btn(cx, light, "mgmt:power:map:temperature".into(), tf("gpui.mgmt.power.map", &[]), on, "map:temperature:".into()));
             d = d.child(div().flex().items_center().gap_2().text_size(crate::scale::tpx(12.)).text_color(c("text")).child(div().flex_1().min_w_0().child(tf("gpui.mgmt.thermal.hottest", &[]))).child(format!("≈ {:.0} °C", num(&b["hottest_c"]))));
             if on && kicad { d = d.child(div().text_color(c("faint")).child(tf("gpui.mgmt.power.map.kicad", &[]))) }
+            if b["hottest_part"].is_object() { d = d.child(tf("gpui.mgmt.thermal.part", &[("ref", s(&b["hottest_part"], "ref").to_string().into()), ("c", format!("{:.0}", num(&b["hottest_part"]["celsius"])).into())])) }
+            for r in b["risks"].as_array().into_iter().flatten() { d = d.child(div().text_color(c("warn")).child(risk(r))) }
             d = d.child(tf("gpui.mgmt.thermal.range", &[("lo", format!("{:.0}", num(&b["range_c"][0])).into()), ("hi", format!("{:.0}", num(&b["range_c"][1])).into())]))
                 .child(tf("gpui.mgmt.thermal.air", &[("c", three(num(&b["ambient_c"])).into())]))
                 .child(tf("gpui.mgmt.thermal.heat", &[("parts", unit(num(&b["parts_w"]), "W").into()), ("copper", unit(num(&b["copper_w"]), "W").into()), ("out", unit(num(&b["out_w"]), "W").into())]));
             let mut left: Vec<String> = b["left_out"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
             if let Some(n) = b["left_out_more"].as_u64().filter(|n| *n > 0) { left.push(format!("+{n}")) }
             if !left.is_empty() { d = d.child(div().text_color(c("warn")).child(tf("gpui.mgmt.thermal.left", &[("what", left.join(", ").into())]))) }
+            let guess: Vec<&str> = b["guessed"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            if !guess.is_empty() { d = d.child(div().text_color(c("faint")).child(tf("gpui.mgmt.thermal.film.nomass", &[("what", guess.join(", ").into())]))) }
             for w in b["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) { d = d.child(div().text_color(c("warn")).child(w.to_string())) }
             d = d.child(div().text_color(c("faint")).child(tf("gpui.mgmt.thermal.assumed", &[])));
         }
@@ -351,7 +365,7 @@ pub fn body(app: &mut Backplane, d: &Value, light: bool, cx: &mut Context<Backpl
     let sel = app.screens.mgmt.power_sel.clone();
     super::netmap::follow(app, d);
     // a film of what the board no longer is goes
-    if app.screens.mgmt.power_film.as_ref().is_some_and(|f| f.0 != d["thermal"]) { app.screens.mgmt.power_film = None }
+    if app.screens.mgmt.power_film.as_ref().is_some_and(|f| f.2.is_some() && !f.0.contains(&d["thermal"]["id"])) { app.screens.mgmt.power_film = None }
     let asked = app.screens.mgmt.power_film.as_ref().is_some_and(|f| f.2.is_none());
     let map = app.screens.mgmt.power_map.want.as_ref().map(|w| w.kind.clone());
     let picked = |of: &str| sel.as_ref().filter(|x| x.0 == of).map(|x| x.1.as_str());
