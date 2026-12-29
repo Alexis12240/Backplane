@@ -83,8 +83,8 @@ jobs:
   ios:
     needs: changes
     if: needs.changes.outputs.ios
-    # both images: whichever GitHub has a machine for (none came in six tries on Dec 29)
-    strategy: { fail-fast: false, matrix: { os: [macos-latest, macos-15] } }
+    # both images: whichever GitHub has a machine for (no arm64 one came in seven tries on Dec 29: an Intel one too)
+    strategy: { fail-fast: false, matrix: { os: [macos-latest, macos-15-intel] } }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
