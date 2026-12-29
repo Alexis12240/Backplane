@@ -7,7 +7,7 @@ on:
     paths: ['native/gpui/**', 'mobile/**', 'i18n/**', '.github/workflows/platforms.yml']
 concurrency:
   group: platforms-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 env:
