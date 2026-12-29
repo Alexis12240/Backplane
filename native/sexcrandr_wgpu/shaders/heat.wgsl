@@ -198,7 +198,7 @@ struct Sample {
     let size = vec2<f32>(textureDimensions(tDepth));
     let pixel = distance(unproject(in.uv + vec2<f32>(0.0, 1.0) / size, 1.0), unproject(in.uv, 1.0)) * 1000.0
               / distance(unproject(in.uv, 1.0) * 1000.0, eye);
-    let s = smoked(eye, way, far, hash2(in.pos.xy + heat.burned[0].y), vec2<f32>(pixel));
+    let s = smoked(eye, way, far, fract(hash2(in.pos.xy) + heat.burned[0].z * 0.61803399), vec2<f32>(pixel));
     out.smoke = vec4<f32>(s.rgb + glow * s.a, s.a);
     return out;
 }
