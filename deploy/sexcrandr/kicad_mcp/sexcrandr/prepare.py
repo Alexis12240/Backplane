@@ -278,7 +278,7 @@ def _compute_digest(
 ) -> str:
     h = hashlib.sha256()
     h.update(
-        f"schema:{SCHEMA_VERSION}|materials:7|dim:{max_dim_px}|dnp:{include_dnp}|fallback:{fallback_models}|assembly:{assembly_realism}".encode()
+        f"schema:{SCHEMA_VERSION}|materials:8|dim:{max_dim_px}|dnp:{include_dnp}|fallback:{fallback_models}|assembly:{assembly_realism}".encode()
     )
     h.update(json.dumps(style_override, sort_keys=True).encode())
     h.update(source_fingerprint(pcb_path, fab)[0])
