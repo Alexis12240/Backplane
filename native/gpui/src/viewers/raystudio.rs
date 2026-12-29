@@ -1,7 +1,7 @@
 //! The 3D page's studio on a GPU with room for it: soft shadows, mirrors and a lamp rig while the view moves (raystudio_moving.wgsl), and, left still, its light followed
 //! ray by ray (raystudio_trace.wgsl). The web's moving.ts, studio-light.ts, trace-bvh.ts and trace3d.ts in Rust, so both clients show one picture: docs/viewer-materials.md.
 //! solid_gpu.rs owns the device and the models' buffers; what fails here, or is too slow, is drawn by its plain pipelines instead.
-use super::{heatfilm::Smoke, raster::Backdrop, solid::{Camera, Mesh, FOV}, solid_gpu::{self as sg, Model, DEPTH, FORMAT, SAMPLES}};
+use super::{heatfilm::Smoke, raster::Backdrop, solid::{Camera, Mesh}, solid_gpu::{self as sg, Model, DEPTH, FORMAT, SAMPLES}};
 use blade_graphics as gpu;
 use std::sync::{atomic::{AtomicBool, AtomicU8, Ordering}, Arc, Weak};
 
@@ -57,7 +57,7 @@ pub fn room(cam: &Camera, w: usize, h: usize, back: &Backdrop, reach: Reach) -> 
     let table = if side > 0.0 { low[2] - 0.05 } else { high[2] + 0.05 };
     let mut r: Room = bytemuck::Zeroable::zeroed();
     (r.eye, r.right, r.up, r.fwd) = (four(eye, 0.0), four(cam.right, 0.0), four(cam.up, 0.0), four(cam.fwd, 0.0));
-    r.lens = [(FOV / 2.0).tan(), w as f32 / h as f32, (cam.dist * 0.02).max(1e-3), side];
+    r.lens = [cam.tan, w as f32 / h as f32, (cam.dist * 0.02).max(1e-3), side];
     r.size = [w as f32, h as f32, table, (high[0] - low[0]).hypot(high[1] - low[1])];
     (r.top, r.bottom) = (four(light_for(back.top), 1.0), four(light_for(back.bottom), 1.0));
     r.blur = [cam.dist * 0.0022, cam.dist, 1.0, 0.0];

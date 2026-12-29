@@ -32,6 +32,8 @@ pub fn samples(w: usize, h: usize, draft: bool) -> usize {
     if px <= 520_000 { 3 } else if px <= 3_000_000 { 2 } else { 1 }
 }
 pub(super) const FOV: f32 = 35.0 * std::f32::consts::PI / 180.0;
+/// Half the upright angle of SexyRendr's 85 mm lens on its 24 mm picture, as a tangent; a panel under 3:2 sees more.
+const STUDIO_TAN: f32 = 12.0 / 85.0;
 
 /// What a very large board is drawn without: the hub says it on the model, the page tells the person.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -278,6 +280,13 @@ impl Layers {
         for p in &self.parts { tris.extend((0..p.tris.len()).map(|i| p.part_of(i).map_or(raster::BOARD, |k| before + k as u32))); before += p.refs.len() as u32; }
         raster::Warm { heat, rows: self.rows(heat).concat(), tris }
     }
+    /// The board's corners, `low[2]` at the lowest point of the board and its parts; none without a board.
+    pub fn stage(&self) -> Option<([f32; 3], [f32; 3])> {
+        let (mut low, mut high) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        for t in &self.board.as_ref()?.tris { for (i, v) in t.iter().enumerate() { low[i % 3] = low[i % 3].min(*v); high[i % 3] = high[i % 3].max(*v); } }
+        for t in self.parts.iter().flat_map(|p| &p.tris) { low[2] = low[2].min(t[2]).min(t[5]).min(t[8]); }
+        low.iter().chain(&high).all(|v| v.is_finite()).then_some((low, high))
+    }
     pub fn tris(&self) -> usize { self.board.as_ref().map_or(0, |b| b.tris.len()) + self.parts.iter().map(|p| p.tris.len()).sum::<usize>() }
     /// Each layer with its fade group.
     pub fn list(&self) -> Vec<(&Arc<Mesh>, Option<u32>)> { self.board.iter().map(|b| (b, Some(0))).chain(self.parts.iter().enumerate().map(|(g, p)| (p, Some(g as u32 + 1)))).collect() }
@@ -485,7 +494,7 @@ pub fn parse_frame(b: &[u8]) -> Option<SolidFrame> {
 /// the view's plane (`shift`, right and up from the pivot at its depth), so a turn keeps the model where the person put it on the screen.
 /// `target` is pivot + right·shift[0] + up·shift[1], kept up to date by every move (`place`).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Camera { pub right: [f32; 3], pub up: [f32; 3], pub fwd: [f32; 3], pub target: [f32; 3], pub dist: f32, pub fit: f32, pub pivot: [f32; 3], pub shift: [f32; 2] }
+pub struct Camera { pub right: [f32; 3], pub up: [f32; 3], pub fwd: [f32; 3], pub target: [f32; 3], pub dist: f32, pub fit: f32, pub pivot: [f32; 3], pub shift: [f32; 2], /** the tangent of half the upright angle it sees */ pub tan: f32 }
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
 fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
 fn mul(a: [f32; 3], s: f32) -> [f32; 3] { [a[0] * s, a[1] * s, a[2] * s] }
@@ -524,7 +533,7 @@ impl Camera {
         let (yaw, pitch) = (0.6f32, 0.7f32);
         let eye_dir = [pitch.cos() * yaw.sin(), -pitch.cos() * yaw.cos(), pitch.sin()];
         let fwd = mul(eye_dir, -1.0); let right = norm(cross(fwd, [0.0, 0.0, 1.0])); let up = cross(right, fwd);
-        Camera { right, up, fwd, target: center, dist: fit, fit, pivot: center, shift: [0.0, 0.0] }
+        Camera { right, up, fwd, target: center, dist: fit, fit, pivot: center, shift: [0.0, 0.0], tan: (FOV / 2.0).tan() }
     }
     /// A standard view of the same model at the same distance (the web's toolbar: Top, Bottom, Front, Right, Back, Left; anything else, Iso, is the fitted view).
     /// Z is up and the part's front faces -Y, so Front looks along +Y from the -Y side. The model is centred again.
@@ -535,8 +544,31 @@ impl Camera {
             "top" => ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0]), "bottom" => ([0.0, 0.0, 1.0], [0.0, -1.0, 0.0]),
             _ => return Camera { target: self.pivot, dist: self.fit, shift: [0.0, 0.0], ..*self },
         };
-        let mut c = Camera { right: [1.0, 0.0, 0.0], up, fwd, target: self.pivot, dist: self.fit, fit: self.fit, pivot: self.pivot, shift: [0.0, 0.0] };
+        let mut c = Camera { right: [1.0, 0.0, 0.0], up, fwd, target: self.pivot, dist: self.fit, fit: self.fit, pivot: self.pivot, shift: [0.0, 0.0], tan: self.tan };
         c.reortho(); c.place(); c
+    }
+    /// SexyRendr's opening view (its `hero` preset and lens), so the board does not move when its picture takes the place of this one. `low` and
+    /// `high` are the board's corners, with `low[2]` the lowest point of the whole assembly: what stands on SexyRendr's table.
+    pub fn studio(low: [f32; 3], high: [f32; 3], aspect: f32) -> Camera {
+        let aspect = if aspect.is_finite() && aspect > 0.05 { aspect } else { 1.0 };
+        let wide = (high[0] - low[0]).hypot(high[1] - low[1]).max(1.0);
+        let (yaw, pitch) = ((-23.0f32).to_radians(), 33.0f32.to_radians());
+        let fwd = [-pitch.cos() * yaw.sin(), pitch.cos() * yaw.cos(), -pitch.sin()];
+        let right = norm(cross(fwd, [0.0, 0.0, 1.0])); let up = cross(right, fwd);
+        let target = [(low[0] + high[0]) / 2.0 - 0.015 * wide, (low[1] + high[1]) / 2.0, low[2] + 3.5];
+        let dist = 2.45 * wide;
+        Camera { right, up, fwd, target, dist, fit: dist, pivot: target, shift: [0.0, 0.0], tan: STUDIO_TAN / (aspect / 1.5).min(1.0) }
+    }
+    /// This view in SexyRendr's words (`look`): yaw, pitch and roll in degrees, then its distance and what it looks at in metres.
+    pub fn studio_look(&self, low: [f32; 3], high: [f32; 3], aspect: f32) -> [f32; 7] {
+        let turned = |v: [f32; 3]| [v[0], v[2], -v[1]]; // Y up there
+        let (f, r) = (turned(self.fwd), turned(self.right));
+        let (yaw, pitch) = ((-f[0]).atan2(-f[2]), (-f[1]).clamp(-1.0, 1.0).asin());
+        let (level, over) = ([yaw.cos(), 0.0, -yaw.sin()], [-yaw.sin() * pitch.sin(), pitch.cos(), -yaw.cos() * pitch.sin()]);
+        let roll = dot(r, over).atan2(dot(r, level));
+        let lens = STUDIO_TAN / (aspect.max(0.05) / 1.5).min(1.0);
+        let t = [self.target[0] - (low[0] + high[0]) / 2.0, self.target[2] - low[2], (low[1] + high[1]) / 2.0 - self.target[1]];
+        [yaw.to_degrees(), pitch.to_degrees(), roll.to_degrees(), self.dist * self.tan / lens / 1000.0, t[0] / 1000.0, t[1] / 1000.0, t[2] / 1000.0]
     }
     pub fn eye(&self) -> [f32; 3] { sub(self.target, mul(self.fwd, self.dist)) }
     fn reortho(&mut self) { self.fwd = norm(self.fwd); self.right = norm(cross(self.fwd, self.up)); self.up = cross(self.right, self.fwd); }
@@ -559,7 +591,7 @@ impl Camera {
     /// alt drag: roll about the view axis; a drag to the right turns the model clockwise on screen (the web's `Orbit.roll`).
     pub fn roll(&mut self, dx: f32) { if !dx.is_finite() { return } let (f, a) = (self.fwd, -dx * 0.008); self.right = rotate(self.right, f, a); self.up = rotate(self.up, f, a); self.reortho(); self.place(); }
     /// World units a pixel at the pivot's depth, in a panel `h` pixels high.
-    pub fn unit(&self, h: f32) -> f32 { let h = if h.is_finite() { h.max(1.0) } else { 1.0 }; 2.0 * (FOV / 2.0).tan() * self.dist / h }
+    pub fn unit(&self, h: f32) -> f32 { let h = if h.is_finite() { h.max(1.0) } else { 1.0 }; 2.0 * self.tan * self.dist / h }
     /// Move the view: a right/middle or shift drag of (dx, dy) pixels in a panel `h` pixels high; the point under the pointer (at the pivot's depth) follows it.
     pub fn pan(&mut self, dx: f32, dy: f32, h: f32) {
         if !dx.is_finite() || !dy.is_finite() { return }
@@ -575,7 +607,7 @@ impl Camera {
         if !k.is_finite() || k <= 0.0 || !self.dist.is_finite() || self.dist <= 0.0 { return }
         let (nx, ny) = (if nx.is_finite() { nx } else { 0.0 }, if ny.is_finite() { ny } else { 0.0 });
         let aspect = if aspect.is_finite() && aspect > 0.0 { aspect } else { 1.0 };
-        let t = (FOV / 2.0).tan();
+        let t = self.tan;
         let d = (self.dist / k).clamp(self.fit / 60.0, self.fit * 20.0);
         let q = d / self.dist;
         let (x, y) = (nx * aspect * t * self.dist, ny * t * self.dist); // the pointer's offset from the view's centre, world units at the pivot's depth
@@ -587,7 +619,7 @@ impl Camera {
 impl Camera {
     /// The ray from the eye through the pointer (nx, ny in -1..1, y up; aspect = width / height), as the pictures are projected: (eye, direction).
     pub fn ray(&self, nx: f32, ny: f32, aspect: f32) -> ([f32; 3], [f32; 3]) {
-        let t = (FOV / 2.0).tan();
+        let t = self.tan;
         (self.eye(), norm(add(self.fwd, add(mul(self.right, nx * aspect * t), mul(self.up, ny * t)))))
     }
 }
@@ -804,12 +836,13 @@ impl Drawer {
 /// Frames queue (every part frame counts; a burst is applied at once, then one model goes to the page); a render request is the latest only.
 /// `forget`: the page was put away: the model's GPU buffer goes (the next picture uploads it again).
 #[derive(Default)] struct Pending { frames: Vec<Vec<u8>>, render: Option<Job>, shutdown: bool, forget: bool }
-struct Worker { slot: Arc<(Mutex<Pending>, Condvar)>, ticket: Arc<AtomicU64> }
+struct Worker { slot: Arc<(Mutex<Pending>, Condvar)>, ticket: Arc<AtomicU64>, /** another renderer needs the machine: a picture is drawn once and its light not followed */ quiet: Arc<std::sync::atomic::AtomicBool> }
 impl Worker {
     fn spawn(tx: async_channel::Sender<Msg>) -> Worker {
         let slot: Arc<(Mutex<Pending>, Condvar)> = Arc::new((Mutex::new(Pending::default()), Condvar::new()));
         let ticket = Arc::new(AtomicU64::new(0));
-        let (s2, g2) = (slot.clone(), ticket.clone());
+        let quiet = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (s2, g2, still) = (slot.clone(), ticket.clone(), quiet.clone());
         std::thread::Builder::new().name("solid-render".into()).spawn(move || { let (mut drawer, mut scene) = (Drawer::default(), Scene::default()); loop {
             let (frames, render) = { let (m, cv) = &*s2; let mut p = m.lock().unwrap_or_else(|e| e.into_inner());
                 while p.frames.is_empty() && p.render.is_none() && !p.shutdown && !p.forget { p = cv.wait(p).unwrap_or_else(|e| e.into_inner()); }
@@ -833,14 +866,14 @@ impl Worker {
                 if let Some((px, by)) = drawer.draw(&mesh, &fades, &cam, w, h, ss, &back, &move || wanted(draft, my, g.load(Ordering::Relaxed))) {
                     if let Some(image) = to_image(px, w, h) { if tx.send_blocking(Msg::Image { ticket: my, key: key.clone(), view_rev, image, ms: t0.elapsed().as_secs_f64() * 1000.0, w, h, by, draft }).is_err() { return } }
                     // left still, its light is followed until it is done or something else is asked for
-                    if !draft && by != "cpu" && mesh.heat.as_ref().is_none_or(|h| h.smoke.is_none()) && fades.iter().all(|f| *f >= 1.0) {
-                        let idle = || g3.load(Ordering::Relaxed) == my && { let p = s2.0.lock().unwrap_or_else(|e| e.into_inner()); p.frames.is_empty() && p.render.is_none() && !p.shutdown && !p.forget };
+                    if !draft && !still.load(Ordering::Relaxed) && by != "cpu" && mesh.heat.as_ref().is_none_or(|h| h.smoke.is_none()) && fades.iter().all(|f| *f >= 1.0) {
+                        let idle = || !still.load(Ordering::Relaxed) && g3.load(Ordering::Relaxed) == my && { let p = s2.0.lock().unwrap_or_else(|e| e.into_inner()); p.frames.is_empty() && p.render.is_none() && !p.shutdown && !p.forget };
                         drawer.trace(&mesh, &cam, w, h, &back, &idle, &mut |px| to_image(px, w, h).is_none_or(|image| tx.send_blocking(Msg::Image { ticket: my, key: key.clone(), view_rev, image, ms: t0.elapsed().as_secs_f64() * 1000.0, w, h, by: "traced", draft }).is_ok()));
                     }
                 }
             }
         } }).ok();
-        Worker { slot, ticket }
+        Worker { slot, ticket, quiet }
     }
     fn forget(&self) { let (m, cv) = &*self.slot; m.lock().unwrap_or_else(|e| e.into_inner()).forget = true; cv.notify_one(); }
     fn submit_frame(&self, bytes: Vec<u8>) { let (m, cv) = &*self.slot; m.lock().unwrap_or_else(|e| e.into_inner()).frames.push(bytes); cv.notify_one(); }
@@ -902,7 +935,7 @@ pub const REFINE_AT: f32 = 0.35;
 /// What a view at rest asks to be refined: the point it looks at and the half-size of what it sees (with room around it), when it sees
 /// less than REFINE_AT of the model (`radius`: the model's); None when the model as meshed is fine enough at that size.
 pub fn refine_focus(cam: &Camera, radius: f32, aspect: f32) -> Option<([f32; 3], f32)> {
-    let half = (FOV / 2.0).tan() * cam.dist * aspect.max(1.0);
+    let half = cam.tan * cam.dist * aspect.max(1.0);
     (half < radius * REFINE_AT).then(|| (cam.target, half * 1.5))
 }
 /// Whether the sphere `b` lies within the sphere `a` (a view inside one refined already asks nothing).
@@ -936,6 +969,8 @@ struct SolidCore {
     key: String,
     cam: Option<Camera>,
     touched: bool,
+    /// SexyRendr is making its picture of this board: open as that one will
+    studio: bool,
     fit_aspect: f32,
     fitted: ([f32; 3], f32),
     refined: Vec<([f32; 3], f32)>,
@@ -963,9 +998,13 @@ struct SolidCore {
     floor: u64,
 }
 impl SolidCore {
+    /// The opening view of a model: SexyRendr's while its own picture is on the way, else fitted to the panel.
+    fn opening(&self, m: &Layers, aspect: f32) -> Camera {
+        match m.stage().filter(|_| self.studio) { Some((low, high)) => Camera::studio(low, high, aspect), None => Camera::fit_to(m.center, m.radius, aspect) }
+    }
     fn new() -> Self {
         SolidCore {
-            probe: String::new(), lit: None, mesh: None, key: String::new(), cam: None, touched: false, fit_aspect: 0.0,
+            probe: String::new(), lit: None, mesh: None, key: String::new(), cam: None, touched: false, studio: false, fit_aspect: 0.0,
             fitted: ([0.0; 3], 0.0), refined: Vec::new(), film: None, smokes: true, view_rev: 0, image: None, image_key: String::new(),
             image_size: (0, 0), image_view_rev: 0, image_gen: 0, retired: Vec::new(), frames: 0, born: Vec::new(),
             parts: (0, 0), prev: None, restored: None, back: raster::Backdrop::DARK, renderer: RendererMode::current(), asked: (0, 0), latest: 0, on_screen: 0, floor: 0,
@@ -1065,12 +1104,12 @@ impl SolidCore {
             let (pw, ph) = panel_wh;
             self.fit_aspect = pw / ph.max(1.0);
             self.touched = false;
-            self.cam = Some(Camera::fit_to(mesh.center, mesh.radius, self.fit_aspect));
+            self.cam = Some(self.opening(&mesh, self.fit_aspect));
             self.fitted = (mesh.center, mesh.radius);
         }
         // a model coming in parts with nothing under them (a STEP streaming) grows: the camera follows it until the person moves it
         else if !self.touched && refit(self.fitted, (mesh.center, mesh.radius)) {
-            self.cam = Some(Camera::fit_to(mesh.center, mesh.radius, self.fit_aspect.max(0.05)));
+            self.cam = Some(self.opening(&mesh, self.fit_aspect.max(0.05)));
             self.fitted = (mesh.center, mesh.radius);
         }
         self.mesh = Some(mesh);
@@ -1224,6 +1263,21 @@ impl SolidPage {
     pub fn set_backdrop(&mut self, back: raster::Backdrop) { if self.core.back != back { self.core.back = back; self.core.bump_view(); self.ask_render(false); } }
     /// The 3D renderer choice (device setting): a change redraws at once using the selected backend.
     pub fn set_renderer(&mut self, mode: RendererMode) { if self.core.renderer != mode { self.core.renderer = mode; self.core.bump_view(); self.ask_render(false); } }
+    /// While SexyRendr makes its picture the model opens as that one will show it. A view the person has moved stays.
+    /// It leaves the machine to SexyRendr meanwhile: following the light of a picture about to go made that one take four times as long.
+    pub fn as_studio(&mut self) {
+        self.worker.quiet.store(true, Ordering::Relaxed);
+        if std::mem::replace(&mut self.core.studio, true) || self.core.touched { return }
+        let Some(m) = self.core.mesh.clone() else { return };
+        self.core.cam = Some(self.core.opening(&m, self.core.fit_aspect.max(0.05)));
+        self.core.bump_view(); self.ask_render(false);
+    }
+    /// Where the person has moved the view to, for SexyRendr to go on from; none when they have not.
+    pub fn studio_look(&self) -> Option<[f32; 7]> {
+        let (cam, m) = (self.core.cam.filter(|_| self.core.touched)?, self.core.mesh.as_ref()?);
+        let (low, high) = m.stage()?;
+        Some(cam.studio_look(low, high, self.core.fit_aspect.max(0.05)))
+    }
     /// The part the hub's probe names ("" none): drawn lit on a board's model, the picture made again when it changes.
     pub fn set_probe(&mut self, r: &str) { if self.core.probe != r { self.core.probe = r.to_string(); self.core.bump_view(); self.ask_render(false); } }
     /// The film of how the board warms, played from its start, or none for the board as it is.
@@ -1238,6 +1292,7 @@ impl SolidPage {
     /// Said once a frame by the window: who draws the film. `anew`: SexyRendr has just been given it and has to hear all of it.
     pub fn film_on(&mut self, on: FilmOn, anew: bool) {
         let back = matches!(on, FilmOn::Here) && !matches!(self.film_on, FilmOn::Here);
+        if matches!(on, FilmOn::Here) { self.worker.quiet.store(false, Ordering::Relaxed); }
         self.film_on = on;
         if anew && let (FilmOn::There(tell), Some((_, way))) = (&self.film_on, &self.core.film) {
             let _ = tell.send(format!("way {way}\nsmoke {}\n", self.core.smokes as u8)); // i18n-ok: renderer protocol
@@ -1678,7 +1733,7 @@ impl Render for SolidPage {
         // a panel whose size differs from the last request re-renders at the right size
         let [pw, ph, sf, _, _] = *self.size.lock().unwrap_or_else(|e| e.into_inner());
         // the model was fitted before the panel's size was known: an untouched camera is fitted again to the real shape
-        if let Some(m) = self.core.mesh.clone() { if pw > 0.0 && ph > 0.0 && !self.core.touched && aspect_changed(self.core.fit_aspect, pw / ph) { self.core.fit_aspect = pw / ph; self.core.cam = Some(Camera::fit_to(m.center, m.radius, self.core.fit_aspect)); self.core.fitted = (m.center, m.radius); self.core.bump_view(); self.ask_render(false); } }
+        if let Some(m) = self.core.mesh.clone() { if pw > 0.0 && ph > 0.0 && !self.core.touched && aspect_changed(self.core.fit_aspect, pw / ph) { self.core.fit_aspect = pw / ph; self.core.cam = Some(self.core.opening(&m, self.core.fit_aspect)); self.core.fitted = (m.center, m.radius); self.core.bump_view(); self.ask_render(false); } }
         if self.core.mesh.is_some() { if let Some(want) = target_px(pw, ph, sf, false, self.draft_scale) { if self.drag.is_none() && want != self.core.asked && self.core.asked.0.saturating_mul(2) != want.0 { self.ask_render(false); } } }
         // the model is here and its first picture is being drawn (a big board on a machine without a usable GPU: a second or two): said, not blank
         let stage = { let t = self.stage_text(); if t.is_empty() && self.core.image.is_none() && self.core.mesh.is_some() { trs(DRAWING) } else { t } };
@@ -1775,6 +1830,24 @@ impl Render for SolidPage {
 #[cfg(test)]
 mod tests {
 
+    #[test]
+    fn the_studio_view_is_sexyrendrs_and_goes_over_in_its_words() {
+        let (low, high) = ([10.0, -90.0, -3.0], [110.0, -20.0, 0.8]);
+        let wide = 100.0f32.hypot(70.0);
+        for aspect in [1.8, 1.0] {
+            let look = Camera::studio(low, high, aspect).studio_look(low, high, aspect);
+            let hero = [-23.0, 33.0, 0.0, 2.45 * wide / 1000.0, -0.015 * wide / 1000.0, 0.0035, 0.0];
+            assert!(look.iter().zip(hero).all(|(a, b)| (a - b).abs() < 1e-3), "{look:?} {hero:?}");
+        }
+        // a panel narrower than 3:2 sees as much across
+        let half = |a: f32| Camera::studio(low, high, a).tan * a;
+        assert!((half(1.0) - half(1.5)).abs() < 1e-5 && Camera::studio(low, high, 2.0).tan == super::STUDIO_TAN);
+        // the left edge of the board is the left edge there, and up is up: seen from above, turned by nothing
+        let mut top = Camera::studio(low, high, 1.5);
+        (top.right, top.up, top.fwd) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]);
+        let look = top.studio_look(low, high, 1.5);
+        assert!((look[1] - 90.0).abs() < 0.1 && (look[0] + look[2]).abs() < 0.1, "{look:?}");
+    }
     #[test] fn a_note_for_another_source_drops_the_old_model_and_the_same_sources_keeps_it() {
         assert!(super::note_keeps_model("2|/a|", "2|/a|"), "the same model: its previous revision stays with the note");
         assert!(!super::note_keeps_model("2|/a|", "2|/b|"), "thread B's model could not be made: A's must not show under B's key");

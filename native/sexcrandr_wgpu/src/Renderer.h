@@ -3,6 +3,7 @@
 #include "Bvh.h"
 #include "GltfLoader.h"
 #include "Heat.h"
+#include "Lit.h"
 #include "VecMath.h"
 #include "SceneConfig.h"
 #include "WgpuContext.h"
@@ -131,6 +132,11 @@ class DeferredRenderer {
     // Until the BVH is there, or with the parts hidden, the board's own plane answers.
     float depthAlong(Vec3 eye, Vec3 dir, bool flipBack, bool parts) const;
 
+    // The reference of the part seen along `dir` from `eye`, or "": the board, or nothing there.
+    std::string partAlong(const WgpuContext& ctx, Vec3 eye, Vec3 dir, bool flipBack);
+    // Outlines a part, or none for "". True when the picture has changed.
+    bool light(const std::string& ref) { return mLit.choose(mScene, ref); }
+
     // Accessors for UI / picking
     const SceneBvh& bvh() const { return mBvh; }
     HeatLayer& heat() { return mHeat; }
@@ -167,6 +173,10 @@ class DeferredRenderer {
     LoadedScene mScene;
     SceneBvh mBvh;
     HeatLayer mHeat;
+    LitPart mLit;
+    void overlays(const WgpuContext& ctx, WGPUCommandEncoder enc, WGPUTextureView target, WGPUTextureFormat format,
+                  WGPUTextureView light);
+    bool mStill = false; // a picture to keep: without the outline of what was picked
     std::future<SceneBvh> mPending;
     std::future<void> mTracing; // writes mPtPipe and its layouts until it is joined
     int mPendingFlip = -1;

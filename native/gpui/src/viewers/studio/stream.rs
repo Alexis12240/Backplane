@@ -8,12 +8,16 @@ use crate::{
 
 pub(super) const SAVE: u8 = 1;
 pub(super) const COPY: u8 = 2;
+/// How far, in pixels, a click may wander.
+const CLICK: f32 = 4.;
 
 #[derive(Default)]
 pub(super) struct Stream {
     pub image: Option<Arc<RenderImage>>,
     pub(super) bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     pub(super) drag: Option<(Action, Point<Pixels>)>,
+    /// Where the button that selects went down, until it moves away from there: let go before that, it is a click.
+    pub(super) press: Option<Point<Pixels>>,
     pub png: Option<PathBuf>,
     pub export: Arc<std::sync::atomic::AtomicU8>,
     pub dof: bool,
@@ -103,38 +107,52 @@ impl ChildPane {
         let _ = self.commands.send(cmd);
     }
 
-    pub(super) fn surface(&self, cx: &mut Context<Backplane>) -> Div {
+    /// Asks for the part under a point of the picture: the answer is `picked REF`.
+    fn pick(&self, at: Point<Pixels>) {
+        let Some(b) = *self.stream.bounds.lock().unwrap() else {
+            return;
+        };
+        let h = f32::from(b.size.height).max(1.);
+        let x = (f32::from(at.x - b.origin.x) - f32::from(b.size.width) * 0.5) / h;
+        let y = f32::from(at.y - b.origin.y) / h - 0.5;
+        let _ = self.commands.send(format!("pick {x} {y}\n")); // i18n-ok: renderer protocol
+    }
+
+    /// Fills the picture's place and tells the renderer its size: also under the light page, so the first picture has it.
+    pub(super) fn sizer(&self) -> impl IntoElement + use<> {
         let bounds = self.stream.bounds.clone();
         let commands = self.commands.clone();
+        canvas(
+            move |b, w, _| {
+                let mut prior = bounds.lock().unwrap();
+                if prior.as_ref().map(|p| p.size) != Some(b.size) {
+                    let width = f32::from(b.size.width);
+                    let height = f32::from(b.size.height);
+                    if width > 1. && height > 1. {
+                        let scale = w.scale_factor().min(2560. / width).min(1600. / height);
+                        let _ = commands.send(format!(
+                            "size {:.0} {:.0}\n", // i18n-ok: renderer protocol
+                            width * scale,
+                            height * scale
+                        ));
+                    }
+                }
+                *prior = Some(b);
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full()
+    }
+
+    pub(super) fn surface(&self, cx: &mut Context<Backplane>) -> Div {
         let mut pane = div()
             .relative()
             .w_full()
             .flex_1()
             .min_h_0()
             .overflow_hidden()
-            .child(
-                canvas(
-                    move |b, w, _| {
-                        let mut prior = bounds.lock().unwrap();
-                        if prior.as_ref().map(|p| p.size) != Some(b.size) {
-                            let width = f32::from(b.size.width);
-                            let height = f32::from(b.size.height);
-                            if width > 1. && height > 1. {
-                                let scale = w.scale_factor().min(2560. / width).min(1600. / height);
-                                let _ = commands.send(format!(
-                                    "size {:.0} {:.0}\n", // i18n-ok: renderer protocol
-                                    width * scale,
-                                    height * scale
-                                ));
-                            }
-                        }
-                        *prior = Some(b);
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .size_full(),
-            )
+            .child(self.sizer())
             .when_some(self.stream.image.clone(), |d, i| {
                 d.child(img(i).absolute().size_full().object_fit(ObjectFit::Contain))
             })
@@ -151,6 +169,13 @@ impl ChildPane {
                 let Some(p) = app.screens.studio.child.as_mut() else {
                     return;
                 };
+                if let Some(at) = p.stream.press {
+                    let (dx, dy) = (f32::from(e.position.x - at.x), f32::from(e.position.y - at.y));
+                    if dx.hypot(dy) <= CLICK {
+                        return;
+                    }
+                    p.stream.press = None;
+                }
                 let Some((action, old)) = p.stream.drag.as_mut() else {
                     return;
                 };
@@ -197,7 +222,10 @@ impl ChildPane {
                        _: &mut Window,
                        _: &mut Context<Backplane>| {
                 if let Some(p) = app.screens.studio.child.as_mut() {
-                    p.stream.drag = None
+                    p.stream.drag = None;
+                    if let Some(at) = p.stream.press.take() {
+                        p.pick(at);
+                    }
                 }
             };
             pane = pane
@@ -207,10 +235,14 @@ impl ChildPane {
                         if let Some(p) = app.screens.studio.child.as_mut()
                             && let Some(b) = mousecfg::button(e.button)
                         {
-                            p.stream.drag = Some((
-                                mousecfg::solid().drag(b, mousecfg::mods(&e.modifiers)),
-                                e.position,
-                            ));
+                            let (scheme, mods) = (mousecfg::solid(), mousecfg::mods(&e.modifiers));
+                            p.stream.press = scheme.selects(b, mods).then_some(e.position);
+                            p.stream.drag = Some((scheme.drag(b, mods), e.position));
+                            // a double click fits, as on the light page
+                            if e.click_count >= 2 && p.stream.press.take().is_some() {
+                                p.stream.drag = None;
+                                let _ = p.commands.send("fit\n".into()); // i18n-ok: renderer protocol
+                            }
                         }
                     }),
                 )

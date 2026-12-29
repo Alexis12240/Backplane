@@ -5,7 +5,7 @@
 //!   * watertight edges: vertices are snapped to 1/16 pixel and tested with exact integer edge functions and the top-left rule, so no pixel is
 //!     lost or drawn twice along a shared edge (no pinholes, no cracks), and supersampling (`ss` x `ss` samples a pixel) smooths the outlines.
 //! A colour is 0xTTRRGGBB in linear light (TT transparency): the wire's meaning, what the phones light too. sRGB is applied once, on the way out (`to_srgb`).
-use super::{heatfilm::{self, Heat, Row}, relief::Relief, solid::{Camera, Mesh, FOV}};
+use super::{heatfilm::{self, Heat, Row}, relief::Relief, solid::{Camera, Mesh}};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -501,7 +501,7 @@ pub fn render_over(mesh: &Mesh, fades: &[f32], over: &Over, cam: &Camera, w: usi
     let ih = i32::try_from(h.checked_mul(ss as usize)?).ok()?;
     let out_len = w.checked_mul(h)?.checked_mul(4)?;
     let ntris = mesh.tris.len().min(mesh.normals.len()).min(mesh.colors.len());
-    let f = 1.0 / (FOV / 2.0).tan();
+    let f = 1.0 / cam.tan;
     let g = Geo { eye: cam.eye(), right: cam.right, up: cam.up, fwd: cam.fwd, near: (cam.dist * 0.02).max(1e-3), cx: iw as f32 / 2.0, cy: ih as f32 / 2.0, scale: ih as f32 / 2.0 * f, w: iw, h: ih };
     let l = Light { key: norm([-0.55, 0.75, -0.65]), fill: norm([0.85, 0.25, -0.35]), rim: norm([-0.35, -0.45, 0.82]), sky_key: norm([-0.42, 0.68, 0.60]), sky_fill: norm([0.82, 0.28, 0.50]), sky_lower: norm([0.0, -0.78, 0.62]),
         top: back.linear().0, bottom: back.linear().1, rows: ih as f32 };

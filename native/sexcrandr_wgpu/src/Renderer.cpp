@@ -581,6 +581,7 @@ bool DeferredRenderer::loadScene(const WgpuContext& ctx, const sexcrandr::SceneM
 
     mScene = mGeometry.get();
     mHeat.sceneChanged();
+    mLit.sceneChanged(mScene);
     if (mScene.vertices.empty() || mScene.indices.empty()) {
         std::cerr << "[sexcrandr_wgpu] Empty geometry for scene: " << manifest.boardName << "\n";
         return false;
@@ -924,6 +925,34 @@ float DeferredRenderer::computeAutofocusDistance(const CameraState& cam, const R
     return std::max(0.01f, cam.distanceM);
 }
 
+void DeferredRenderer::overlays(const WgpuContext& ctx, WGPUCommandEncoder enc, WGPUTextureView target,
+                                WGPUTextureFormat format, WGPUTextureView light) {
+    mHeat.over(ctx, enc, target, format, light);
+    // Over the heat the body keeps its colour: that one is the temperature's.
+    if (!mStill) mLit.over(ctx, enc, target, format, mVertexBuf, mIndexBuf, mWidth, mHeight, !mHeat.active());
+}
+
+std::string DeferredRenderer::partAlong(const WgpuContext& ctx, Vec3 eye, Vec3 dir, bool flipBack) {
+    ensureBvhForFlip(ctx, flipBack);
+    const RayHit hit = mBvh.intersect(eye, dir);
+    if (!hit.hit) return {};
+    const auto& tri = mBvh.triangles[hit.triIdx];
+    if (tri.part > 0.0f) return mScene.parts[static_cast<size_t>(tri.part) - 1];
+    if (tri.role != static_cast<uint32_t>(MeshRole::Solder)) return {};
+    // A joint is of the smallest footprint it lies in.
+    const Vec3 at = inverseMat4(assemblyMatrix(flipBack)).transformPoint(eye + dir * hit.t) * 1000.0f;
+    std::string ref;
+    float least = 1e30f;
+    for (const auto& c : mManifest.components) {
+        const auto& b = c.bounds;
+        const float area = (b[2] - b[0]) * (b[3] - b[1]);
+        if (at.x < b[0] || at.x > b[2] || at.z < b[1] || at.z > b[3] || area >= least) continue;
+        least = area;
+        ref = c.ref;
+    }
+    return ref;
+}
+
 float DeferredRenderer::depthAlong(Vec3 eye, Vec3 dir, bool flipBack, bool parts) const {
     if (parts && mBvhFlipState == int(flipBack)) {
         const RayHit hit = mBvh.intersect(eye, dir);
@@ -1011,6 +1040,14 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     Mat4 vp = proj * view;
     Mat4 invVp = inverseMat4(vp);
     Mat4 model = assemblyMatrix(rs.flipBack);
+    // The outline is drawn once, without the samples' offsets.
+    Mat4 steady = Mat4::perspectiveWGPU(fovyRad, aspect, zNear, zFar, 0.0f, 0.0f);
+    if (cam.ortho) {
+        steady = proj;
+        steady.m[12] += jx;
+        steady.m[13] += jy;
+    }
+    mLit.from(steady * Mat4::lookAt(baseEye, cam.targetOffset, up) * model);
 
     // Orient the rectangular area lights and the jittered shadow camera.
     const float envRot = rs.envRotationDeg * kDeg2Rad;
@@ -1352,7 +1389,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
         wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
         wgpuRenderPassEncoderEnd(pass);
         wgpuRenderPassEncoderRelease(pass);
-        mHeat.over(ctx, enc, targetView, isHeadless ? WGPUTextureFormat_RGBA8Unorm : mDisplayFormat,
+        overlays(ctx, enc, targetView, isHeadless ? WGPUTextureFormat_RGBA8Unorm : mDisplayFormat,
                    mAccum[writeAccum].view);
     }
 
@@ -1381,7 +1418,7 @@ void DeferredRenderer::presentAccumulated(const WgpuContext& ctx, WGPUTextureVie
     wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
     wgpuRenderPassEncoderEnd(pass);
     wgpuRenderPassEncoderRelease(pass);
-    mHeat.over(ctx, enc, targetView, mDisplayFormat, mAccum[lastAccum].view);
+    overlays(ctx, enc, targetView, mDisplayFormat, mAccum[lastAccum].view);
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
     wgpuQueueSubmit(ctx.queue, 1, &cb);
     wgpuCommandBufferRelease(cb);
@@ -1507,6 +1544,7 @@ bool DeferredRenderer::denoiseAccumulated(const WgpuContext& ctx, int* outElapse
 bool DeferredRenderer::renderStillToPng(const WgpuContext& ctx, const CameraState& cam, const RenderSettings& rs,
                                         uint32_t w, uint32_t h, int samples, const std::filesystem::path& outPng,
                                         std::vector<uint8_t>* memory) {
+    struct Still { bool& on; ~Still() { on = false; } } still{mStill = true};
     resize(ctx, w, h);
     resetAccumulation();
     const int n = std::max(1, samples);
@@ -1559,7 +1597,7 @@ bool DeferredRenderer::renderStillToPng(const WgpuContext& ctx, const CameraStat
         wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
         wgpuRenderPassEncoderEnd(pass);
         wgpuRenderPassEncoderRelease(pass);
-        mHeat.over(ctx, enc, mHeadlessOut.view, WGPUTextureFormat_RGBA8Unorm, mAccum[lastAccum].view);
+        overlays(ctx, enc, mHeadlessOut.view, WGPUTextureFormat_RGBA8Unorm, mAccum[lastAccum].view);
         WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
         wgpuQueueSubmit(ctx.queue, 1, &cb);
         wgpuCommandBufferRelease(cb);
@@ -1629,6 +1667,7 @@ void DeferredRenderer::shutdown() {
     mHeadlessOut.release();
     mKept.release();
     mHeat.release();
+    mLit.release();
 
     auto relBuf = [](WGPUBuffer& b) { if (b) { wgpuBufferRelease(b); b = nullptr; } };
     relBuf(mVertexBuf); relBuf(mIndexBuf); relBuf(mSlateVertexBuf); relBuf(mSlateIndexBuf);

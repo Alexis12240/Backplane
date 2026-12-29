@@ -116,6 +116,7 @@ add_executable(sexcrandr_wgpu
     src/GltfLoader.cpp
     src/Bvh.cpp
     src/Heat.cpp
+    src/Lit.cpp
     src/Renderer.cpp
     src/ImGuiWgpu.cpp
     src/NativeDialogs.cpp

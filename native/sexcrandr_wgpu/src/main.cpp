@@ -235,6 +235,34 @@ void anchorCamera(CameraState& cam, const DeferredRenderer& renderer, const Json
     cam.onSurface = true;
 }
 
+// Whose part is seen at (x, y), measured from the centre in view heights: "" for none.
+std::string pickPart(const WgpuContext& ctx, DeferredRenderer& renderer, const CameraState& cam, const Json& s,
+                     float aspect, float x, float y) {
+    const auto axes = cameraAxes(cam, aspect);
+    const Vec3 off = (axes.right * x - axes.up * y) * axes.perDepth;
+    const bool flat = s.value("ortho", false);
+    return renderer.partAlong(ctx, flat ? axes.eye + off * cam.distanceM : axes.eye,
+                              flat ? axes.fwd : normalize(axes.fwd + off), s.value("flip", false));
+}
+
+// `look YAW PITCH ROLL DISTANCE X Y Z`: where the view before this one stood, in degrees and metres.
+bool lookFrom(CameraState& cam, Json& s, const SceneManifest& m, float aspect, const std::string& line) {
+    std::istringstream in(line);
+    std::string op;
+    float v[7];
+    if (!(in >> op) || op != "look") return false;
+    for (float& x : v) if (!(in >> x) || !std::isfinite(x)) return true;
+    fitBoard(cam, m, aspect);
+    cam.yawDeg = std::remainder(v[0], 360.0f);
+    cam.pitchDeg = std::clamp(v[1], -89.5f, 89.5f);
+    cam.rollDeg = std::remainder(v[2], 360.0f);
+    cam.distanceM = std::max(0.002f, v[3]);
+    cam.targetOffset = {v[4], v[5], v[6]};
+    s["shot"] = "custom";
+    s["flip"] = false;
+    return true;
+}
+
 // Nearer than this there is no more to see, and the camera would be in the parts.
 constexpr float kNearestM = 0.012f;
 
@@ -340,7 +368,7 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
     applyShotPreset(cam, s, schema, cli.shot, manifest, aspect());
     renderer.resize(ctx, w, h);
 
-    bool moved = true, rested = false, tracing = false, done = false;
+    bool moved = true, rested = false, tracing = false, done = false, relit = false;
     uint32_t moving = 1; // samples a frame of a view in motion
     auto lastInput = Clock::now();
     std::string lastOp;
@@ -353,7 +381,17 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
         if ((op == "pan" || (op == "orbit" && cam.onSurface)) && op != lastOp)
             anchorCamera(cam, renderer, s, aspect(), 0.0f, 0.0f);
         lastOp = op;
-        if (heatCommand(renderer, line)) {
+        if (op == "pick" && in >> x >> y) {
+            std::cout << "picked " << pickPart(ctx, renderer, cam, s, aspect(), x, y) << std::endl;
+            return;
+        }
+        if (op == "lit") {
+            if (!renderer.light(line.size() > 4 ? line.substr(4) : "")) return;
+            relit = true;
+            if (!done) moved = true;
+            return;
+        }
+        if (heatCommand(renderer, line) || lookFrom(cam, s, manifest, aspect(), line)) {
         } else if (op == "orbit" && in >> x >> y) {
             cam.yawDeg = std::remainder(cam.yawDeg - x * 0.35f, 360.0f);
             cam.pitchDeg = std::clamp(cam.pitchDeg + y * 0.30f, -89.5f, 89.5f);
@@ -441,8 +479,13 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
             writeFrame(picture, w, h, 0, cam, shot, raw);
             rested = !moved;
             done = rested && s.value("realtime", false);
-            moved = tracing = false;
+            moved = tracing = relit = false;
             continue;
+        }
+        if (relit) { // the picture is done: only the outline changes
+            relit = false;
+            renderer.presentAccumulated(ctx, renderer.offscreenView());
+            writeFrame(renderer.readOffscreen(ctx), w, h, tracing ? renderer.sampleCount() : 0, cam, shot, raw);
         }
         if (done || !still || !renderer.pollBvh(ctx, s.value("flip", false))) {
             SDL_Delay(done ? 8 : 3);
@@ -830,7 +873,9 @@ int main(int argc, char** argv) {
             inView(x, y, [&](float a, float u, float v) { anchorCamera(cam, renderer, s, a, u, v); });
         };
         bool live = !embedded && std::getenv("BACKPLANE_STUDIO_LIVE") != nullptr;
-        bool firstFrame = true, tracing = false;
+        bool firstFrame = true, tracing = false, converged = false;
+        int pressX = 0, pressY = 0; // where a click went down; it is one while the pointer stays there
+        bool pressed = false;
         std::chrono::steady_clock::time_point moving{}; // the heat film's last step
         std::chrono::steady_clock::time_point traced{}; // when the traced picture was done
         CameraState shownCam;
@@ -843,6 +888,15 @@ int main(int argc, char** argv) {
             const float curAspect = static_cast<float>(fbW) / static_cast<float>(std::max(1, fbH));
             std::string k = act;
             if (k.rfind("shot:", 0) == 0) k = k.substr(5);
+            if (k.rfind("lit", 0) == 0 && (k.size() == 3 || k[3] == ' ')) {
+                // A picture that is done only takes the outline. One still at work starts again with it.
+                if (renderer.light(k.size() > 4 ? k.substr(4) : "") && !converged) renderer.resetAccumulation();
+                return;
+            }
+            if (lookFrom(cam, s, manifest, curAspect, k)) {
+                renderer.resetAccumulation();
+                return;
+            }
             if (heatCommand(renderer, k)) {
                 moving = std::chrono::steady_clock::now();
                 return;
@@ -976,7 +1030,7 @@ int main(int argc, char** argv) {
 
         std::string lastState, lastStatus;
         bool visible = !embedded;
-        bool converged = false, resting = false;
+        bool resting = false;
         const bool timing = std::getenv("BACKPLANE_STUDIO_TIMING") != nullptr;
         uint64_t frames = 0;
         // Menus, tooltips and queued clicks take the panel a few frames after an input.
@@ -1044,6 +1098,13 @@ int main(int argc, char** argv) {
                         ctx.resizeSurface(fbW, fbH);
                         renderer.resize(ctx, static_cast<uint32_t>(fbW), static_cast<uint32_t>(fbH));
                     }
+                } else if (ev.type == SDL_MOUSEBUTTONUP && ev.button.button == SDL_BUTTON_LEFT && pressed) {
+                    pressed = false;
+                    drag = "none";
+                    const auto view = viewport();
+                    inView(pressX - view.cx, pressY - view.cy, [&](float a, float u, float v) {
+                        std::cout << "picked " << pickPart(ctx, renderer, cam, s, a, u, v) << std::endl;
+                    });
                 } else if (ev.type == SDL_MOUSEBUTTONUP ||
                            (ev.type == SDL_WINDOWEVENT && ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST)) {
                     drag = "none";
@@ -1105,9 +1166,14 @@ int main(int argc, char** argv) {
                             drag = drags[mods & KMOD_ALT ? 5 : mods & KMOD_SHIFT ? 3 : mods & (KMOD_CTRL|KMOD_GUI) ? 4 : 0];
                         else if (ev.button.button == SDL_BUTTON_MIDDLE) drag = drags[1];
                         else if (ev.button.button == SDL_BUTTON_RIGHT) drag = drags[2];
-                        lastMx = ev.button.x; lastMy = ev.button.y;
+                        lastMx = pressX = ev.button.x; lastMy = pressY = ev.button.y;
+                        pressed = embedded && ev.button.button == SDL_BUTTON_LEFT && !(mods & (KMOD_ALT | KMOD_SHIFT | KMOD_CTRL | KMOD_GUI));
                         grabbed = true;
+                    } else if (ev.type == SDL_MOUSEMOTION && pressed && std::abs(ev.motion.x - pressX) <= 4 &&
+                               std::abs(ev.motion.y - pressY) <= 4) {
+                        // still a click
                     } else if (ev.type == SDL_MOUSEMOTION && (drag != "none")) {
+                        pressed = false;
                         int dx = ev.motion.x - lastMx;
                         int dy = ev.motion.y - lastMy;
                         // Turn about what is in the middle; pan holds what is under the pointer.

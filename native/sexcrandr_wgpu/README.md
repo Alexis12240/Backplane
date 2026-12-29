@@ -106,6 +106,12 @@ A board's heat (the answer of the hub's mgmt.power.film):
 
 The desktop's "See how it warms" plays on this renderer. It is told on stdin, in the pane and with `--serve` alike: `heat <file>` shows a film, `heat` takes it away, `way 0..1` moves along it, and `smoke 0|1` turns the smoke off and on. The colours are laid over the finished picture (`src/Heat.cpp`, `shaders/heat.wgsl`), so a scene without a film is drawn exactly as before. The temperatures are the hub's (`docs/kicad-thermal.md`). The smoke only marks which part passed its limit and when. It predicts nothing, and the film's bar says so.
 
+## Parts, and the view before
+
+`components.glb` holds the parts in batches of one material. Each batch says whose its triangles are (`extras.parts`, `[reference, indices]` in order), so a part can be found under the pointer. With `--serve`, `pick X Y` (from the middle, in view heights) is answered `picked REF`, or `picked` alone for the board and for nothing. In the pane a click that does not move says the same. `lit REF` draws an outline round a part over the finished picture and `lit` takes it away (`src/Lit.cpp`). It is not in exported pictures.
+
+`look YAW PITCH ROLL DISTANCE X Y Z` (degrees, metres, the board's middle at zero) puts the camera where the desktop's light 3D page had it, so the board stays where it is when this renderer takes over.
+
 ## Controls
 
 | Input | Action |

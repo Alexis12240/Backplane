@@ -88,6 +88,49 @@ class Camera(unittest.TestCase):
             self.rest()
         self.assertEqual(len(held), 1, held)
 
+    def pick(self, x, y):
+        self.say(f"pick {x} {y}")
+        while line := self.live.stdout.readline().split():
+            if line[0] == b"picked":
+                return b" ".join(line[1:]).decode()
+            if line[0] == b"frame":
+                self.live.stdout.read(int(line[1]))
+        self.fail("the renderer stopped")
+
+    def test_every_triangle_is_somebodys(self):
+        data = Path(self.scene).with_name("components.glb").read_bytes()
+        gltf = json.loads(data[20:20 + int.from_bytes(data[12:16], "little")])
+        named = set()
+        for primitive in (p for mesh in gltf["meshes"] for p in mesh["primitives"]):
+            runs = primitive["extras"]["parts"]
+            self.assertEqual(sum(n for _, n in runs), gltf["accessors"][primitive["indices"]]["count"])
+            named |= {ref for ref, _ in runs}
+        scene = json.loads(Path(self.scene).read_text())
+        self.assertLessEqual(named, {part["ref"] for part in scene["components"]})
+        self.assertGreater(len(named), 3)
+
+    def test_a_click_names_the_part_and_its_outline_leaves_no_trace(self):
+        found = {self.pick(x / 20, y / 20): (x / 20, y / 20) for x in range(-10, 11) for y in range(-8, 9)}
+        refs = {part["ref"] for part in json.loads(Path(self.scene).read_text())["components"]}
+        self.assertLessEqual(set(found), refs | {""})
+        self.assertGreater(len(found), 3)
+        self.assertEqual(self.pick(0, -0.49), "")
+        ref = next(name for name in found if name)
+        self.say(f"lit {ref}")
+        self.assertGreater(np.abs(self.rest() - self.start).max(), 60)
+        self.assertEqual(self.pick(*found[ref]), ref)
+        self.say("lit")
+        self.assertLess(np.abs(self.rest() - self.start).mean(), 0.5)
+
+    def test_it_takes_over_a_view(self):
+        x, z = json.loads(Path(self.scene).read_text())["board_size_mm"][:2]
+        wide = np.hypot(x, z) / 1000
+        self.say("shot top")
+        self.assertGreater(np.abs(self.rest() - self.start).mean(), 5)
+        # the opening view, as the light page says it
+        self.say(f"look -23 33 0 {2.45 * wide} {-0.015 * wide} 0.0035 0")
+        self.assertLess(np.abs(self.rest() - self.start).mean(), 2)
+
     def test_out_undoes_in(self):
         # As deep as the part under the pointer, so the way back is the way there.
         self.say(*["zoom 1.3 0.1 -0.1"] * 6)

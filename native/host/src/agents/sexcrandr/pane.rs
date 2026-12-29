@@ -14,6 +14,10 @@ pub(crate) async fn request(hub: &Arc<Hub>, client: u64, p: &Value) -> Result<Va
         .await
         .context("Missing project")?;
     let pcb = resolve_pcb(&root, p["pcb"].as_str())?;
+    if p["action"] == "stage" {
+        let at = runtime::stage_of(&pcb);
+        return Ok(json!({"phase":"stage","step":at.map(|a| a.0),"total":at.map(|a| a.1)}));
+    }
     if p["action"] != "scene" {
         let mut args = p.clone();
         args["pcb"] = json!(pcb);
@@ -84,6 +88,14 @@ mod tests {
         let cfg = crate::hub::Cfg { home: dir.to_path_buf(), version: "0.14.0".into(), commit: "c".into(), listen: "x".into(), os: "linux".into(), arch: "x64".into() };
         let hub = Hub::start(cfg, Arc::new(crate::presenter::Canned { reply: json!({}) })).await.unwrap();
         crate::hub::TestHub::new(hub, dir)
+    }
+
+    #[test]
+    fn a_board_says_its_step_only_while_it_is_prepared() {
+        let pcb = std::path::Path::new("/stage/of/a.kicad_pcb");
+        assert_eq!(runtime::stage_of(pcb), None);
+        runtime::at_work_for_test(pcb, || assert_eq!(runtime::stage_of(pcb), Some((3, 5))));
+        assert_eq!(runtime::stage_of(pcb), None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
