@@ -37,9 +37,19 @@ fn lighter(b: &Board) -> (Board, Without) {
     o.lettering.clear();
     (o, Without::Lettering)
 }
+/// The triangles that still have a face on the wire's grid: one whose corners fell in a line there is nothing to see, and a GPU that
+/// paints a pixel of it has its depth from a division by nothing, so the pixel shows over the silkscreen and the mask.
+fn drawn(mut ts: Vec<Tri3>) -> Vec<Tri3> {
+    let mut flat = solid::ints(&ts).map(|(t, _)| {
+        let d = |k: usize, a: usize| (t[3 * k + a] - t[a]) as i64;
+        d(1, 1) * d(2, 2) == d(1, 2) * d(2, 1) && d(1, 2) * d(2, 0) == d(1, 0) * d(2, 2) && d(1, 0) * d(2, 1) == d(1, 1) * d(2, 0)
+    }).collect::<Vec<bool>>().into_iter();
+    ts.retain(|_| !flat.next().unwrap_or(false));
+    ts
+}
 /// What the apps draw of a board meshed as `layers`: all of it, or, when that is over `most`, the board made lighter.
 fn plot_for(b: &Board, layers: &[super::Layer], budget: usize, most: usize) -> (Plot, Without) {
-    let plot = |ls: &[super::Layer]| solid::plot(solid::of(&super::glbw::tris(ls)));
+    let plot = |ls: &[super::Layer]| solid::plot(solid::of(&drawn(super::glbw::tris(ls))));
     let whole = plot(layers);
     if b.silk.is_empty() || whole.solid.as_ref().is_none_or(|s| s.n as usize <= most) { return (whole, Without::Nothing) }
     let (light, without) = lighter(b);
@@ -102,11 +112,12 @@ pub fn board_model_with_meta_in(bytes: &[u8], meta: Option<&[u8]>, models: &Path
     Ok(Made { plot, board, seat, #[cfg(test)] layers, ms: (parse_ms, mesh_ms), without })
 }
 
-/// The most triangles the board's own model may take: all a board needs, unless it has so many parts with models that they need the room
+/// The most triangles the board's own model may take: all a board needs, unless it has so many parts with models that they need the room (`EACH`)
 /// (a board's part models are drawn in the same budget, MOST_TRIS, and what does not fit is boxes).
 pub fn board_budget(b: &Board) -> usize {
     let parts = b.footprints.iter().filter(|f| f.models.iter().any(|m| !m.hide && !m.path.trim().is_empty())).count();
-    match parts { 151.. => mesh::MOST_TRIS_WITH_PARTS, 41.. => mesh::MOST_TRIS_WITH_SOME, _ => mesh::MOST_TRIS }
+    if parts <= 40 { return mesh::MOST_TRIS }
+    (MOST_TRIS as usize).saturating_sub(EACH as usize * parts).clamp(mesh::MOST_TRIS_WITH_PARTS, mesh::MOST_TRIS_WITH_SOME)
 }
 /// `board_model` for a board's file, with its companion `<board>.kicad_pcb.backplane.json` rigid-flex regions, kept by content across restarts,
 /// worktrees and saved versions: the solid and the seat are read back (Thunderscope: 1.7 s to mesh, a few ms to read 6 MB), and only the
@@ -126,7 +137,7 @@ pub fn content_key(bytes: &[u8], meta: Option<&[u8]>) -> String {
 }
 /// `board_model_saved`, kept in `dir`, a board's own models written into `models`.
 fn board_model_saved_in(bytes: &[u8], meta: Option<&[u8]>, dir: &Path, models: &Path) -> Result<Made, String> {
-    let file = dir.join(format!("board-solid-v6-{}.bin", content_key(bytes, meta)));
+    let file = dir.join(format!("board-solid-v7-{}.bin", content_key(bytes, meta)));
     if let Some((so, seat, without)) = std::fs::read(&file).ok().and_then(|b| read_kept(&b)) {
         let t = Instant::now();
         let mut board = read_board_footprints(bytes, models)?;
@@ -690,12 +701,12 @@ mod tests {
         assert!(light.silk.iter().all(|(_, s)| matches!(s, super::super::Shape::Seg { w, .. } if *w == 0.12)), "{:?}", light.silk);
         let (none, w) = lighter(&Board { lettering: vec![], ..b.clone() }); assert_eq!((none.silk.len(), w), (0, Without::Silkscreen));
         let layers = mesh::layers_within(&b, mesh::MOST_TRIS); let bytes = |p: &Plot| { let s = p.solid.as_ref().unwrap(); (s.n, s.d.clone()) };
-        let whole = solid::plot(solid::of(&super::super::glbw::tris(&layers))); let n = bytes(&whole).0 as usize;
+        let whole = solid::plot(solid::of(&drawn(super::super::glbw::tris(&layers)))); let n = bytes(&whole).0 as usize;
         let (same, w) = plot_for(&b, &layers, mesh::MOST_TRIS, n); assert_eq!((bytes(&same), w), (bytes(&whole), Without::Nothing));
         let (less, w) = plot_for(&b, &layers, mesh::MOST_TRIS, n - 1); assert_eq!(w, Without::Lettering); assert!(bytes(&less).0 < bytes(&whole).0);
         // the apps are told on the model itself, also when it is read back; a board drawn whole says nothing
         let told = |p: &Plot| p.solid.as_ref().unwrap().without; assert_eq!((told(&whole), told(&less)), ("", "lettering"));
-        assert_eq!(bytes(&less), bytes(&solid::plot(solid::of(&super::super::glbw::tris(&mesh::layers(&light))))));
+        assert_eq!(bytes(&less), bytes(&solid::plot(solid::of(&drawn(super::super::glbw::tris(&mesh::layers(&light)))))));
         for w in [Without::Nothing, Without::Lettering, Without::Silkscreen] { assert_eq!(read_kept(&write_kept(less.solid.as_ref().unwrap(), (1.0, 2.0), w)).unwrap().2, w); }
         assert_eq!(read_kept(&write_kept(less.solid.as_ref().unwrap(), (1.0, 2.0), Without::Silkscreen)).unwrap().0.without, "silkscreen");
         let mut big = less.solid.clone().unwrap(); big.n = APPS_TRIS as u32 + 1;
@@ -720,7 +731,10 @@ mod tests {
             let plan = plan(&made.board, made.seat, &|raw: &str| super::super::models::resolve_in(raw, &dir, &env, &emb));
             let td = crate::plat::tmp::dir("pcb3d-dump");
             let tools = super::super::super::stepglb::machine(&td);
-            parts("2|/r|", "", &plan, 0, &cache, &tools, &std::sync::atomic::AtomicBool::new(false), &|_f: Vec<u8>| {}, &|_| {}); // the cache warm, every model converted
+            let rough = std::sync::Mutex::new(0);
+            let board_tris = made.plot.solid.as_ref().unwrap().n as u64;
+            let times = parts("2|/r|", "", &plan, board_tris, &cache, &tools, &std::sync::atomic::AtomicBool::new(false), &|f: Vec<u8>| { if f[..f.len().min(160)].windows(3).any(|w| w[0].is_ascii_hexdigit() && w[1] == b'~' && (b'1'..=b'5').contains(&w[2])) { *rough.lock().unwrap() += 1 } }, &|_| {}); // the cache warm, every model converted
+            eprintln!("{stem}: meshed in {:.0} ms, {board_tris} triangles, {} models a coarser copy, {} boxes", made.ms.1, rough.lock().unwrap(), times.boxes);
             let side: std::collections::HashMap<&str, &str> = made.board.footprints.iter().map(|f| (f.reference.as_str(), if f.side == Side::Bottom { "B" } else { "F" })).collect();
             let ext = |ts: &[[i32; 9]], a: &[f32; 12]| {
                 let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
@@ -789,7 +803,7 @@ mod tests {
         // nothing but the kept model is written for a board: no file beside it that nobody reads
         let kept: Vec<String> = std::fs::read_dir(&td).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n != "b.kicad_pcb").collect();
         assert_eq!(kept, ["boards"]);
-        assert!(std::fs::read_dir(td.join("boards")).unwrap().flatten().all(|e| e.file_name().to_string_lossy().starts_with("board-solid-v6-")));
+        assert!(std::fs::read_dir(td.join("boards")).unwrap().flatten().all(|e| e.file_name().to_string_lossy().starts_with("board-solid-v7-")));
         std::fs::remove_dir_all(td.join("boards")).unwrap(); assert_eq!(save(&text, None).0, 1, "its kept solid is gone");
     }
 }
