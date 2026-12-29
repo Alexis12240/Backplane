@@ -733,16 +733,16 @@ pub fn set_renderer_choice(s: &str) { RendererMode::parse(s).make_current(); }
 /// What draws: the GPU multiplexer (solid_gpu::mux), or the CPU cores when in CPU mode, no GPU fits, or GPU rendering fails.
 /// `cpu`: the layers made one mesh for the CPU's drawing, and the layers it was made of (Weak: no later mesh can take their addresses).
 /// `tree`: the layers' triangles as the traced picture finds them (raystudio.rs `pack`), and the layers it was made of.
-#[derive(Default)] struct Drawer { #[cfg(any(target_os = "linux", target_os = "windows"))] tree: Option<(Vec<std::sync::Weak<Mesh>>, (Vec<super::raystudio::Node>, Vec<super::raystudio::Tri>))>, cpu: Option<(Vec<std::sync::Weak<Mesh>>, Arc<Mesh>)> }
+#[derive(Default)] struct Drawer { #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))] tree: Option<(Vec<std::sync::Weak<Mesh>>, (Vec<super::raystudio::Node>, Vec<super::raystudio::Tri>))>, cpu: Option<(Vec<std::sync::Weak<Mesh>>, Arc<Mesh>)> }
 impl Drawer {
     fn draw(&mut self, model: &Layers, fades: &[f32], cam: &Camera, w: usize, h: usize, ss: usize, back: &raster::Backdrop, alive: &(dyn Fn() -> bool + Sync)) -> Option<(Vec<u8>, &'static str)> {
         self.draw_with_mode(RendererMode::current(), model, fades, cam, w, h, ss, back, alive)
     }
     fn draw_with_mode(&mut self, mode: RendererMode, model: &Layers, fades: &[f32], cam: &Camera, w: usize, h: usize, ss: usize, back: &raster::Backdrop, alive: &(dyn Fn() -> bool + Sync)) -> Option<(Vec<u8>, &'static str)> {
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         let _ = mode;
         let shadows = relief::of(model.board.as_ref(), &model.parts);
-        #[cfg(any(target_os = "linux", target_os = "windows"))] {
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))] {
             let mut mux = super::solid_gpu::mux().lock().unwrap_or_else(|e| e.into_inner());
             mux.heat = model.heat.as_ref().map(|h| h.pack(&model.rows(h))); mux.smoke = model.heat.as_ref().and_then(|h| h.smoke);
             mux.relief.clone_from(&shadows);
@@ -759,8 +759,8 @@ impl Drawer {
     /// Follows the light of the view just drawn, sample after sample, and gives each picture worth showing to `show` (false: nobody takes it any more), until it is
     /// done, `idle` says something else is wanted, or the machine is too slow for it (raystudio.rs).
     fn trace(&mut self, model: &Layers, cam: &Camera, w: usize, h: usize, back: &raster::Backdrop, idle: &dyn Fn() -> bool, show: &mut dyn FnMut(Vec<u8>) -> bool) {
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))] { let _ = (model, cam, w, h, back, idle, show); }
-        #[cfg(any(target_os = "linux", target_os = "windows"))] {
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))] { let _ = (model, cam, w, h, back, idle, show); }
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))] {
             use super::{raystudio as studio, solid_gpu::mux};
             // a moment first: a view between two moves is not worth beginning
             for _ in 0..9 { if !studio::tracing() || !idle() { return } std::thread::sleep(std::time::Duration::from_millis(20)); }
@@ -798,7 +798,7 @@ impl Drawer {
     }
     /// The model's buffer off the GPU (the page is put away).
     fn forget(&mut self) {
-        #[cfg(any(target_os = "linux", target_os = "windows"))] { super::solid_gpu::mux().lock().unwrap_or_else(|e| e.into_inner()).forget(); self.tree = None; }
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))] { super::solid_gpu::mux().lock().unwrap_or_else(|e| e.into_inner()).forget(); self.tree = None; }
     }
 }
 /// Frames queue (every part frame counts; a burst is applied at once, then one model goes to the page); a render request is the latest only.
@@ -1578,7 +1578,7 @@ impl SolidPage {
         match tool {
             SolidTool::View(view) => self.set_view(view),
             SolidTool::Rays => {
-                #[cfg(any(target_os = "linux", target_os = "windows"))] super::raystudio::set_tracing(!super::raystudio::tracing());
+                #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))] super::raystudio::set_tracing(!super::raystudio::tracing());
                 self.ask_render(false); // begins it, or puts the moving view's picture back
             }
             SolidTool::Snap => {
@@ -1629,8 +1629,8 @@ pub fn tools_that_fit(labels: &[usize], room: f32, k: f32) -> usize {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SolidTool { View(&'static str), Snap, /** the light of a view left still, followed ray by ray, or not */ Rays, ClearProbe }
 /// Whether a view left still is traced, and whether this machine can at all (raystudio.rs).
-#[cfg(any(target_os = "linux", target_os = "windows"))] fn rays() -> (bool, bool) { (super::raystudio::tracing(), super::raystudio::can_trace()) }
-#[cfg(not(any(target_os = "linux", target_os = "windows")))] fn rays() -> (bool, bool) { (false, false) }
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))] fn rays() -> (bool, bool) { (super::raystudio::tracing(), super::raystudio::can_trace()) }
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))] fn rays() -> (bool, bool) { (false, false) }
 
 pub fn solid_tools() -> Vec<crate::pane_tool::PaneTool<SolidTool>> {
     let mut tools = [("viewer.fit", "fit"), ("viewer.c.view.iso", "iso"), ("viewer.c.view.top", "top"), ("viewer.c.view.bottom", "bottom"), ("viewer.c.view.front", "front"), ("viewer.c.view.right", "right"), ("viewer.c.view.back", "back"), ("viewer.c.view.left", "left"), ("viewer.c.view.snap", "snap")].into_iter().map(|(key, view)| {
@@ -1646,7 +1646,7 @@ impl Render for SolidPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // PCB meshes can arrive while Studio owns the pane. Warm the GPU only
         // when this page is displayed for mechanical CAD or as the fallback.
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         super::solid_gpu::prewarm(RendererMode::current());
         self.stats.painted = self.painted_count();
         // a panel whose size differs from the last request re-renders at the right size
@@ -2028,7 +2028,7 @@ mod tests {
             }
         }
     }
-    #[cfg(any(target_os = "linux", target_os = "windows"))] #[test] fn gpu_and_cpu_agree() {
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))] #[test] fn gpu_and_cpu_agree() {
         let Some(mut g) = super::super::solid_gpu::Gpu::for_device(0, true) else { eprintln!("no GPU here: skipped"); return };
         let m = std::sync::Arc::new(mesh()); let (w, h) = (96, 64); let c = Camera::fitted(&m);
         let (a, b) = (g.render(&m, &c, w, h).expect("a picture"), render(&m, &c, w, h, 3, ALIVE).unwrap());
@@ -2070,7 +2070,7 @@ mod tests {
         let worst = agree(&gpu, &cpu, w, h);
         assert!(worst <= 6 && cpu != bare, "shadows: worst difference {worst}");
     }
-    #[cfg(any(target_os = "linux", target_os = "windows"))] fn agree(a: &[u8], b: &[u8], w: usize, h: usize) -> i32 {
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))] fn agree(a: &[u8], b: &[u8], w: usize, h: usize) -> i32 {
         // inside the model, away from edges where the two anti-alias differently: within a couple of levels of each other in every channel
         let mut worst = 0; let mut seen = 0;
         for y in 1..h - 1 { for x in 1..w - 1 { let i = (y * w + x) * 4;

@@ -1,5 +1,5 @@
 //! The 3D page on the GPU. The model goes into one device buffer when it arrives and stays there; a picture is then one small uniform block, three draws and a read back, on the
-//! worker thread, with a context of its own (gpui lends out neither its device nor a way to draw into its frame on Linux, so the picture reaches it as an image). None from `new`
+//! worker thread, with a context of its own (gpui lends out neither its device nor a way to draw into its frame, so the picture reaches it as an image). None from `new`
 //! when the machine has no usable device, or only a software one, which draws slower than raster.rs: the page then uses that. BACKPLANE_SOLID_RENDERER=cpu or gpu forces the choice.
 use super::{heatfilm::Smoke, raster::Backdrop, relief::Relief, raystudio::{self as studio, Studio}};
 use super::solid::{Camera, Mesh, RendererMode, FOV};
@@ -167,6 +167,7 @@ pub const AUTO_DGPU_TRIS: usize = 20_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdapterKind { Integrated, Discrete, Virtual, Cpu, Other }
 impl AdapterKind {
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     fn from_vk(t: i32) -> Self { match t { 1 => Self::Integrated, 2 => Self::Discrete, 3 => Self::Virtual, 4 => Self::Cpu, _ => Self::Other } }
     pub fn tag(self) -> &'static str { match self { Self::Discrete => "dgpu", Self::Integrated => "igpu", _ => "gpu" } }
 }
@@ -224,6 +225,9 @@ fn vk_init_lock() -> std::sync::MutexGuard<'static, ()> {
 /// Minimal Vulkan physical device probe (returns `None` if no Vulkan loader can be opened, so callers may fall back to `device_id = 0`).
 /// Intentionally keeps the loaded Vulkan library handle open for the process lifetime: unloading `libvulkan` / `vulkan-1.dll` and its ICDs
 /// right before `blade-graphics` reloads them is unsafe on NVIDIA drivers.
+#[cfg(target_os = "macos")]
+fn probe_vulkan() -> Option<Vec<Adapter>> { None }
+#[cfg(not(target_os = "macos"))]
 fn probe_vulkan() -> Option<Vec<Adapter>> {
     let _guard = vk_init_lock();
     use std::ffi::{c_char, c_void, CStr};
@@ -307,6 +311,11 @@ fn probe_vulkan() -> Option<Vec<Adapter>> {
     }
 }
 
+/// What to try where the adapters cannot be listed: the system's own choice. A Mac has that one only (Metal), whichever GPU is asked for.
+fn unlisted(mode: RendererMode) -> Vec<(u32, &'static str)> {
+    if matches!(mode, RendererMode::Auto | RendererMode::Dedicated) || cfg!(target_os = "macos") && mode == RendererMode::Integrated { vec![(0, "gpu")] } else { Vec::new() }
+}
+
 pub fn adapters() -> &'static Option<Vec<Adapter>> {
     static LIST: OnceLock<Option<Vec<Adapter>>> = OnceLock::new();
     LIST.get_or_init(probe_vulkan)
@@ -345,7 +354,7 @@ impl Mux {
         let force_gpu = std::env::var("BACKPLANE_SOLID_RENDERER").is_ok_and(|v| v.trim() == "gpu");
         let mut candidates: Vec<(u32, &'static str)> = match adapters() {
             Some(list) => candidate_adapters(list, mode, tris),
-            None => if matches!(mode, RendererMode::Auto | RendererMode::Dedicated) { vec![(0, "gpu")] } else { Vec::new() },
+            None => unlisted(mode),
         };
         if candidates.is_empty() && force_gpu { candidates.push((0, "gpu")); }
         if candidates.is_empty() { self.clear_all(); return None }
@@ -383,7 +392,7 @@ pub fn prewarm(mode: RendererMode) {
         let force_gpu = std::env::var("BACKPLANE_SOLID_RENDERER").is_ok_and(|v| v.trim() == "gpu");
         let candidates = match adapters() {
             Some(list) => candidate_adapters(list, mode, AUTO_DGPU_TRIS),
-            None => if matches!(mode, RendererMode::Auto | RendererMode::Dedicated) { vec![(0, "gpu")] } else { Vec::new() },
+            None => unlisted(mode),
         };
         if let Some(&(id, tag)) = candidates.first() {
             let mut m = mux().lock().unwrap_or_else(|e| e.into_inner());
