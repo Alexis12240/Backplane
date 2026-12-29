@@ -642,15 +642,19 @@ impl Gpu {
         let mut s = self.studio.take()?;
         let kit = studio::Kit { ctx: &self.ctx, encoder: &mut self.encoder, models: &self.models, fades: fbuf, fading, heat, relief, upload: staging.map(|s| (s, copies)) };
         let (done, read) = s.draw(kit, layers, fades, cam, w, h, back);
-        let px = self.read(done, read, w, h);
+        let kept = studio::kept(); let mut px = self.read(done.clone(), read, w, h, if kept { WAIT_MS * 15 } else { WAIT_MS });
+        if px.is_none() && self.wait() { // it answers, only not in time: this picture is had late, the next ones plainly
+            px = self.read(done, read, w, h, 0); if let Some(b) = staging { self.ctx.destroy_buffer(b); }
+            log::info!("3D page: {} is too slow for the studio, drawing plainly", self.device); s.forget(&self.ctx); return px
+        }
         if let Some(b) = staging { self.ctx.destroy_buffer(b); }
         if px.is_some() && !fresh && !s.keeps_up(begun.elapsed().as_secs_f64() * 1000.0) { log::info!("3D page: {} is too slow for the studio, drawing plainly", self.device); s.forget(&self.ctx); return px }
         self.studio = Some(s);
         px
     }
     /// A picture's bytes once the GPU has made it.
-    fn read(&mut self, done: gpu::SyncPoint, from: gpu::Buffer, w: usize, h: usize) -> Option<Vec<u8>> {
-        if !self.ctx.wait_for(&done, WAIT_MS) { self.last = Some(done); return None }
+    fn read(&mut self, done: gpu::SyncPoint, from: gpu::Buffer, w: usize, h: usize, wait: u32) -> Option<Vec<u8>> {
+        if !self.ctx.wait_for(&done, wait) { self.last = Some(done); return None }
         self.ctx.sync_buffer(from);
         let n = w * h * 4; let mut px = Vec::with_capacity(n);
         unsafe { read_back(from.data(), px.as_mut_ptr(), n); px.set_len(n); }
@@ -667,7 +671,7 @@ impl Gpu {
     pub(super) fn trace_on(&mut self, id: u64) -> Option<u32> { if !self.wait() { return None } self.studio.as_mut()?.trace_on(&self.ctx, &mut self.encoder, id, WAIT_MS * 5) }
     pub(super) fn trace_show(&mut self, id: u64, w: usize, h: usize) -> Option<Vec<u8>> {
         let (done, from) = self.studio.as_mut()?.trace_show(&self.ctx, &mut self.encoder, id)?;
-        self.read(done, from, w, h)
+        self.read(done, from, w, h, WAIT_MS * 5)
     }
 }
 impl Mux {

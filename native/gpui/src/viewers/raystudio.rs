@@ -159,6 +159,8 @@ pub fn tracing() -> bool { ABLE.load(Ordering::Relaxed) && match TRACING.load(Or
 pub fn set_tracing(on: bool) { TRACING.store(if on { 1 } else { 2 }, Ordering::Relaxed); }
 /// Whether a GPU here can do it at all (known once a picture was drawn).
 pub fn can_trace() -> bool { ABLE.load(Ordering::Relaxed) }
+/// The setting that keeps the studio however slow it is (BACKPLANE_SOLID_STUDIO=on): pictures of it on a machine without a graphics card.
+pub fn kept() -> bool { std::env::var("BACKPLANE_SOLID_STUDIO").is_ok_and(|v| v.trim() == "on") }
 /// Samples a pixel gets; then nothing runs over the still picture.
 pub const DONE: u32 = 256;
 /// Whether the picture is worth showing again after this many samples.
@@ -246,7 +248,7 @@ impl Studio {
     }
     /// Where to go on when a picture took this long: a machine that cannot keep up loses the corners and the mirrors, then (false) the studio.
     pub fn keeps_up(&mut self, ms: f64) -> bool {
-        if std::env::var("BACKPLANE_SOLID_STUDIO").is_ok_and(|v| v.trim() == "on") { return true }
+        if kept() { return true }
         self.late = if ms > 90.0 { self.late + 1 } else { 0 };
         if self.late < 4 { return true }
         self.late = 0;
@@ -328,7 +330,7 @@ impl Studio {
         if t.row < t.size.1 { return Some(0) }
         t.row = 0; t.count += 1;
         // a machine this slow stays with the moving view, unless it was told to
-        if t.count == 2 && t.took / 2.0 > 600.0 && TRACING.load(Ordering::Relaxed) == 0 { SLOW.store(true, Ordering::Relaxed); return None }
+        if t.count == 2 && t.took / 2.0 > 600.0 && TRACING.load(Ordering::Relaxed) == 0 && !kept() { SLOW.store(true, Ordering::Relaxed); return None }
         Some(t.count)
     }
     /// The traced picture so far, cleaned of its grain, begun: the buffer it will be in.
