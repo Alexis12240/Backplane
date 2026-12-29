@@ -30,45 +30,44 @@ def prepare(name, *more):
     return json.loads(out[0].strip().splitlines()[-1])["scene_json"]
 
 
-def serve(name, scene):
+def serve(name, scene, ahead):
+    """The time to the first picture and the first traced one: from the start, or (`ahead`) from a scene given to a renderer that has waited."""
+    how = ["--wait"] if ahead else ["--scene", scene]
+    p = subprocess.Popen([app / "backplane-sexcrandr.exe", "--serve", *how, "--assets", app / "sexcrandr-assets", "--width", "700", "--height", "780"],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     t = time.monotonic()
-    p = subprocess.Popen([app / "backplane-sexcrandr.exe", "--serve", "--scene", scene, "--assets", app / "sexcrandr-assets", "--width", "700", "--height", "780"],
-                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
-    def said():
-        for line in p.stderr:
-            print(f"  {time.monotonic() - t:6.1f} s {line.decode('utf-8', 'replace').strip()[:200]}")
-    threading.Thread(target=said, daemon=True).start()
+    if ahead:
+        time.sleep(ahead)
+        t = time.monotonic()
+        p.stdin.write(f"load {scene}\n".encode())
     p.stdin.write(b"1\n")
     p.stdin.flush()
-    first = False
-    while line := p.stdout.readline().split():
-        if line[0] != b"frame":
+    first = None
+    said = []
+    while line := p.stdout.readline():
+        words = line.split()
+        if not words or words[0] != b"frame":
+            said.append(line.decode("utf-8", "replace").strip()[:200])
             continue
-        p.stdout.read(int(line[1]))
-        if not first:
-            first = True
-            print(f"{name}: first picture {time.monotonic() - t:.1f} s", flush=True)
-        if line[4] != b"0":
-            print(f"{name}: first traced picture {time.monotonic() - t:.1f} s", flush=True)
+        p.stdout.read(int(words[1]))
+        first = first or time.monotonic() - t
+        if words[4] != b"0":
+            print(f"{name}: first picture {first:.1f} s, first traced {time.monotonic() - t:.1f} s", flush=True)
             break
+    else:
+        print(f"{name}: ended with {p.wait()}", flush=True)
+    print("  " + " | ".join(said[:12]), flush=True)
     p.stdin.close()
     p.kill()
     p.wait()
 
 
-scene = prepare("prepare, first time")
-prepare("prepare, made already")
-serve("renderer, first time", scene)
-serve("renderer, second time", scene)
-# where no model is found the parts' export ends about when the board's does
-text = board.read_text(encoding="utf-8").replace("3DMODEL_DIR}/", "3DMODEL_DIR}/none/")
-bare = board.parent.parent / "bare" / board.name
-bare.parent.mkdir()
-bare.write_text(text, encoding="utf-8")
-now, board = board, bare
-new = app / "sexcrandr-py"
-print("made anew without models, now:", sum(prepare(f"{i}", "--force") is None for i in range(8)), "of 8 failed", flush=True)
-new.rename(app / "new-py")
-(app / "old-py").rename(new)
-print("made anew without models, before:", sum(prepare(f"{i}", "--force") is None for i in range(8)), "of 8 failed", flush=True)
+scene = prepare("prepare")
+dll = app / "dxcompiler.dll"
+for compiler in ("FXC", "DXC", "FXC", "DXC"):
+    if compiler == "FXC" and dll.exists():
+        dll.rename(app / "off.dll")
+    if compiler == "DXC":
+        (app / "off.dll").rename(dll)
+    serve(f"{compiler}, from the start", scene, 0)
+    serve(f"{compiler}, waiting 40 s", scene, 40)

@@ -33,22 +33,3 @@ jobs:
           git clone -q --depth 1 --branch 10.0.0 --filter=blob:none --sparse https://gitlab.com/kicad/code/kicad.git kc; git -C kc sparse-checkout set demos/pic_programmer
       - name: what each one draws
         run: bash test/windows/models/check.sh "$(cygpath -u "$RUNNER_TEMP")"
-  start:
-    runs-on: windows-latest
-    timeout-minutes: 45
-    steps:
-      - run: git config --global core.autocrlf false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { persist-credentials: false }
-      - run: echo "run=$(tr -d ' \r\n' < test/windows/try/parts-from)" >> "$GITHUB_OUTPUT"
-        id: from
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with: { name: part-renderer, path: app, run-id: "${{ steps.from.outputs.run }}", github-token: "${{ github.token }}" }
-      - name: how long the renderer takes to open a board
-        run: |
-          choco install kicad -y --no-progress | tail -2
-          scripts/windows-redist.sh app; cp app/msvcp140.dll app/sexcrandr-venv/Scripts/; rm -rf app/sexcrandr-py; cp -r deploy/sexcrandr app/sexcrandr-py
-          cp -r deploy/sexcrandr app/old-py; sed -i 's/^        parts_dir = tmp_dir .*/        parts_dir = tmp_dir/; /^        parts_dir.mkdir()/d; s/^        shutil.rmtree(parts_dir.*/        raw_comp_glb.unlink(missing_ok=True)/' app/old-py/kicad_mcp/sexcrandr/prepare.py
-          git clone -q --depth 1 --branch 10.0.0 --filter=blob:none --sparse https://gitlab.com/kicad/code/kicad.git kc; git -C kc sparse-checkout set demos/pic_programmer
-          df -h /c /d
-          app/sexcrandr-venv/Scripts/python.exe -I -X utf8 test/windows/models/start.py app kc/demos/pic_programmer/pic_programmer.kicad_pcb "$(ls "/c/Program Files/KiCad"/*/bin/kicad-cli.exe | tail -1)"

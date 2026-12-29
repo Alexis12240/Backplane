@@ -122,10 +122,38 @@ WGPUSurface createSurfaceFromSDL(WGPUInstance instance, SDL_Window* window) {
 #endif
 }
 
+#ifdef _WIN32
+// The full path, in UTF-8, of a file in the program's own folder; empty when it is not there.
+std::string besideProgram(const wchar_t* name) {
+    std::wstring path(32768, L'\0');
+    const DWORD n = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    if (n == 0 || n >= path.size()) return {};
+    path.resize(path.find_last_of(L"\\/", n) + 1);
+    path += name;
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return {};
+    const int size = WideCharToMultiByte(CP_UTF8, 0, path.data(), static_cast<int>(path.size()), nullptr, 0, nullptr, nullptr);
+    std::string out(static_cast<size_t>(size), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, path.data(), static_cast<int>(path.size()), out.data(), size, nullptr, nullptr);
+    return out;
+}
+#endif
+
 } // namespace
 
 bool WgpuContext::init(SDL_Window* window, int width, int height, bool headless) {
     WGPUInstanceDescriptor instDesc{};
+#ifdef _WIN32
+    // Direct3D 12's own shader compiler (FXC) takes many seconds over the path tracer. DXC is quick, and is used where its library is beside the program.
+    WGPUInstanceExtras extras{};
+    const std::string dxc = besideProgram(L"dxcompiler.dll");
+    if (!dxc.empty()) {
+        extras.chain.sType = static_cast<WGPUSType>(WGPUSType_InstanceExtras);
+        extras.dx12ShaderCompiler = WGPUDx12Compiler_Dxc;
+        extras.dxcPath = {dxc.data(), dxc.size()};
+        extras.dxcMaxShaderModel = WGPUDxcMaxShaderModel_V6_5;
+        instDesc.nextInChain = &extras.chain;
+    }
+#endif
     instance = wgpuCreateInstance(&instDesc);
     if (!instance) return false;
 

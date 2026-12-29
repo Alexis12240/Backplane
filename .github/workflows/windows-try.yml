@@ -64,6 +64,16 @@ jobs:
           p=out/sexcrandr-venv/Scripts; rm -f $p/Lib/EXTERNALLY-MANAGED
           $p/python.exe -m pip install -q --only-binary=:all: --no-cache-dir numpy pillow pymupdf
           $p/python.exe -I -c "import numpy, PIL, fitz; print('scene python ok')"
+      - name: how long it takes to a first picture, with each shader compiler
+        if: always()
+        continue-on-error: true
+        run: |
+          cp "$(ls -d "/c/Program Files (x86)/Windows Kits/10/bin"/10.*/x64/dxcompiler.dll | sort -V | tail -1)" out/ && ls -la out/dxcompiler.dll
+          powershell -NoProfile -Command "(Get-Item out/dxcompiler.dll).VersionInfo.FileVersion"
+          choco install kicad -y --no-progress | tail -2
+          cp -r out app; scripts/windows-redist.sh app; cp app/msvcp140.dll app/sexcrandr-venv/Scripts/; rm -rf app/sexcrandr-py; cp -r deploy/sexcrandr app/sexcrandr-py
+          git clone -q --depth 1 --branch 10.0.0 --filter=blob:none --sparse https://gitlab.com/kicad/code/kicad.git kc; git -C kc sparse-checkout set demos/pic_programmer
+          app/sexcrandr-venv/Scripts/python.exe -I -X utf8 test/windows/models/start.py app kc/demos/pic_programmer/pic_programmer.kicad_pcb "$(ls "/c/Program Files/KiCad"/*/bin/kicad-cli.exe | tail -1)"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: part-renderer, path: out, retention-days: 3 }
   programs:
