@@ -41,6 +41,7 @@ fn classify(method: &str, params: &Value) -> Option<Policy> {
         | "mgmt.models.set"
         | "mgmt.models.show"
         | "mgmt.models.turn"
+        | "mgmt.power.compare"
         | "mgmt.power.forget"
         | "mgmt.power.show"
         | "keybinds.set"

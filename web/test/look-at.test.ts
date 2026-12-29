@@ -10,7 +10,7 @@ test("The camera goes to a part, and to the side of the board that it is on", ()
 });
 
 test("A saved board keeps the view the person moved, and fits again after Fit", () => {
-  const v = Object.assign(Object.create(Solid3DViewer.prototype), { center: [50, -40, 0.8], radius: 80, pitch: 0.7, yaw: 0.6, dist: 200, target: [0, 0, 0], cbs: {}, activeKey: "0|b", moved: "", gl: {}, scheduleDraw() {}, deleteBatch() {}, uploadBatch: () => null, canvas: { getBoundingClientRect: () => ({ width: 100, height: 100 }) } });
+  const v = Object.assign(Object.create(Solid3DViewer.prototype), { center: [50, -40, 0.8], radius: 80, pitch: 0.7, yaw: 0.6, dist: 200, target: [0, 0, 0], cbs: {}, activeKey: "0|b", moved: "", gl: {}, scheduleDraw() {}, changed() {}, deleteBatch() {}, uploadBatch: () => null, canvas: { getBoundingClientRect: () => ({ width: 100, height: 100 }) } });
   const saved = () => v.onWorkerMessage({ kind: "solid", key: "0|b", center: [50, -40, 0.8], radius: 80, positions: new Float32Array(9) });
   v.lookAt({ at: [61, -81], half: 4, back: false }); saved();
   expect([v.target[0], v.dist]).toEqual([61, 36]);

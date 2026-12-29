@@ -118,7 +118,8 @@ the rest). A row: `{id, source, severity, rule, title, names, doc}`.
 Volts and watts lost in the board's copper, a row a net (`kicad/powerpanel.rs`; the sums are `kicad_copper`'s, `docs/kicad-copper.md`).
 
 `{badge, board, ask, more, rows: [{net, source, amps, status, tone, reason, drop_mv, worst, loads: [{pad, amps, drop_mv}], more_loads,
-loss_w, most_loaded: {what, amps, limit_amps, loss_w}, load, over, warnings, copper_c, plating_um}], heat, thermal}`
+loss_w, most_loaded: {what, amps, limit_amps, loss_w}, load, over, warnings, copper_c, plating_um, was?, change?}], heat, cases, thermal,
+versions: [{rev, label, at}], against}`
 
 - A row is the last question an agent asked `kicad_copper` about that net on the project's board (`keep: false` asks without a row). The hub
   keeps the question, never the answer (`<home>/mgmt/power/<digest>.json`, at most 40 nets, the oldest dropped), and works every row out
@@ -127,6 +128,14 @@ loss_w, most_loaded: {what, amps, limit_amps, loss_w}, load, over, warnings, cop
   no longer joined, or are gone: `reason`). `drop_mv` is the worst load's (`worst`), `load` the most loaded track's or via's current over its
   limit, `over` how many are over theirs.
 - Order: errors, then the most loaded net first, what was not worked out last. The badge counts errors (`bad`) and nets and parts over a limit (`warn`).
+- **Against another version.** `versions` are the last 30 commits that changed the board file (its history before a rename is not followed).
+  `mgmt.power.compare {project, rev}` takes one of them (`""` stops) and the hub keeps the choice: every net's kept question, with its source,
+  loads and assumptions as they are, is then also asked of the board as that commit has it. `against` is `{rev, label, at, worse, better,
+  error?}` (`error`: that board could not be read), null when nothing is compared. A row gains `was` (that version's `status`, `reason`,
+  `drop_mv`, `loss_w`, `load`, `over`), each load `was_mv`, and, when both sides are `computed`, `change` (the saved board less that version:
+  `drop_mv`, `loss_w`, `load`, and `tone`: `warn` when something rose and nothing fell, `ok` the other way round, else `""`). Under 0.05 %
+  is no change. A pad or net that version lacks makes `was.status` `error`: there is no difference to show, never one against zero.
+  The saved board is always one side; the badge counts it alone. Outside git there are no versions.
 - `heat`: the parts' estimated temperatures, `{ask, more, rows: [{ref, status, tone, reason, watts, watts_from, ambient_c, rth_k_w, rth_range,
   rth_from, limit_c, junction_c, junction_range_c, over_limit, missing, ask}]}`. A row is the last question asked with `kicad_heat`
   (`docs/kicad-heat.md`) about that part, kept like a net's. `status`: `estimated`; `missing_data` (`missing` names what was not given, of

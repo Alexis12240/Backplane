@@ -54,6 +54,8 @@ pub struct Mgmt {
     pub life: super::mgmt_life::Ui,
     /// the row pressed in the Power panel: "net" or "ref", and its name
     pub power_sel: Option<(&'static str, String)>,
+    /// it lists the versions to compare with
+    pub power_pick: bool,
     /// its map over the board (screens/netmap.rs)
     pub power_map: super::netmap::State,
     /// The 3D models panel: the open row, and what its last change came to.
@@ -154,7 +156,7 @@ fn want(app: &mut Backplane, project: &str) {
     let tag = next_watch_tag();
     app.screens.mgmt.asked = project.to_string();
     app.screens.mgmt.watch_tag = tag;
-    if app.screens.mgmt.project != project { app.screens.mgmt.digest.clear(); app.screens.mgmt.bom = Default::default(); app.screens.mgmt.checks.reset(); app.screens.mgmt.error.clear(); app.screens.mgmt.power_sel = None; app.screens.mgmt.models = Default::default(); app.screens.mgmt.power_map = Default::default(); app.screens.mgmt.plan_sel = None; app.screens.mgmt.plan_stackup_open = false; app.screens.mgmt.plan_ui.reset(); }
+    if app.screens.mgmt.project != project { app.screens.mgmt.digest.clear(); app.screens.mgmt.bom = Default::default(); app.screens.mgmt.checks.reset(); app.screens.mgmt.error.clear(); app.screens.mgmt.power_sel = None; app.screens.mgmt.power_pick = false; app.screens.mgmt.models = Default::default(); app.screens.mgmt.power_map = Default::default(); app.screens.mgmt.plan_sel = None; app.screens.mgmt.plan_stackup_open = false; app.screens.mgmt.plan_ui.reset(); }
     let _ = app.tx.try_send(Command::Ask("mgmt.watch".into(), json!({"project": project}), tag));
 }
 /// `mgmt.watch`'s answer: the project's digest (what its info keys end in).

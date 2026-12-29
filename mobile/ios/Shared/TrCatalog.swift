@@ -5651,6 +5651,17 @@ gpui.mgmt.thermal.risk.ceramic	It may lose capacitance, or crack and short.	容�
 gpui.mgmt.thermal.risk.resistor	Its value may drift, or it may burn open.	抵抗値の変化、または焼損による断線のおそれがあります。	Su valor puede cambiar, o puede quemarse y quedar abierta.
 gpui.mgmt.thermal.risk.plastic	The plastic may soften and the contacts loosen.	樹脂が軟化し、接点が緩むおそれがあります。	El plástico puede ablandarse y los contactos aflojarse.
 gpui.mgmt.thermal.risk.chip	It may shut down, misbehave or fail for good.	停止、誤動作、または故障のおそれがあります。	Puede apagarse, fallar a ratos o dañarse del todo.
+gpui.mgmt.power.compare	Compare	比較	Comparar
+gpui.mgmt.power.compare.tip	The same loads on an earlier version of the board	同じ負荷を基板の以前のバージョンで計算	Los mismos consumos en una versión anterior de la placa
+gpui.mgmt.power.compare.none	git has no earlier version of this board.	この基板の以前のバージョンはgitにありません。	git no tiene ninguna versión anterior de esta placa.
+gpui.mgmt.power.compare.with	Against “{label}” ({day}), with the same loads	「{label}」（{day}）と同じ負荷で比較	Frente a «{label}» ({day}), con los mismos consumos
+gpui.mgmt.power.compare.tally	{worse} worse, {better} better	悪化{worse}、改善{better}	{worse, plural, one {# peor} other {# peores}}, {better, plural, one {# mejor} other {# mejores}}
+gpui.mgmt.power.compare.stop	Stop comparing	比較を終了	Dejar de comparar
+gpui.mgmt.power.compare.unread	The board could not be read in that version.	そのバージョンの基板を読み込めませんでした。	No se pudo leer la placa en esa versión.
+gpui.mgmt.power.compare.same	No change	変化なし	Sin cambio
+gpui.mgmt.power.compare.not	Not compared	比較なし	Sin comparar
+gpui.mgmt.power.compare.before	Before: {drop}, {loss}, load {load}	以前: {drop}、{loss}、負荷率{load}	Antes: {drop}, {loss}, carga {load}
+gpui.mgmt.power.compare.reason	In that version: {reason}	そのバージョン: {reason}	En esa versión: {reason}
 gpui.keys.mgmt.power	Power panel beside the design: open or close	設計横の電源パネル: 開くまたは閉じる	Panel de potencia junto al diseño: abrir o cerrar
 gpui.mgmt.models.tab	3D models	3Dモデル	Modelos 3D
 gpui.mgmt.models.reading	Looking at the parts' 3D models…	部品の3Dモデルを確認中…	Revisando los modelos 3D de las piezas…
@@ -11049,6 +11060,18 @@ viewer.rays.tip	When the view is left still, follow its light ray by ray	表示�
 
     /// gpui.mgmt.thermal.over.typical = {ref} ≈ {t} °C: over the {c} °C its kind usually stands.
     static func gpui_mgmt_thermal_over_typical(ref: String, t: String, c: String) -> String { f("gpui.mgmt.thermal.over.typical", ["ref": ref, "t": t, "c": c]) }
+
+    /// gpui.mgmt.power.compare.with = Against “{label}” ({day}), with the same loads
+    static func gpui_mgmt_power_compare_with(label: String, day: String) -> String { f("gpui.mgmt.power.compare.with", ["label": label, "day": day]) }
+
+    /// gpui.mgmt.power.compare.tally = {worse} worse, {better} better
+    static func gpui_mgmt_power_compare_tally(worse: Int, better: Int) -> String { f("gpui.mgmt.power.compare.tally", ["worse": String(worse), "better": String(better)]) }
+
+    /// gpui.mgmt.power.compare.before = Before: {drop}, {loss}, load {load}
+    static func gpui_mgmt_power_compare_before(drop: String, loss: String, load: String) -> String { f("gpui.mgmt.power.compare.before", ["drop": drop, "loss": loss, "load": load]) }
+
+    /// gpui.mgmt.power.compare.reason = In that version: {reason}
+    static func gpui_mgmt_power_compare_reason(reason: String) -> String { f("gpui.mgmt.power.compare.reason", ["reason": reason]) }
 
     /// gpui.mgmt.models.poor = {n, plural, one {# part to improve} other {# parts to improve}}
     static func gpui_mgmt_models_poor(n: Int) -> String { f("gpui.mgmt.models.poor", ["n": String(n)]) }

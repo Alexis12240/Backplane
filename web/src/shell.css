@@ -2020,6 +2020,11 @@ body.bp-resizing iframe {
 .bp-power-num, .bp-power-load { flex: none; width: 66px; text-align: right; white-space: nowrap; }
 .bp-power-load { width: 44px; }
 .bp-case-num { width: 84px; }
+.bp-power-was { width: 80px; color: var(--faint); }
+.bp-power-against { display: flex; gap: 8px; align-items: baseline; }
+.bp-power-against > .bp-mgmt-flex1 { white-space: normal; }
+.bp-power-versions { flex: none; max-height: 40%; overflow-y: auto; border-bottom: 1px solid var(--line); background: var(--panel); }
+.bp-power-versions > .bp-mgmt-row { cursor: pointer; }
 .bp-power-detail { display: flex; flex-direction: column; gap: 2px; padding-top: 4px; font-size: 11px; }
 .bp-power-detail > button { align-self: flex-end; }
 .bp-thermal { display: flex; flex-direction: column; gap: 2px; padding: 4px 8px 6px; border-bottom: 1px solid var(--line); font-size: 11px; }

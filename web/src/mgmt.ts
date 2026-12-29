@@ -42,6 +42,7 @@ import {
   planStatusBadge,
   planStepperStates,
   limitEnd,
+  powerChange,
   powerNumbers,
   refsFit,
   resolvePlanGuide,
@@ -185,6 +186,8 @@ export class MgmtStrip {
   private modelFollow = false;
   /** What the models panel is doing or says of its last change, and in what tone. */
   private modelNote: { text: string; tone: string; busy?: boolean } | null = null;
+  /** The versions to compare with are listed. */
+  private powerPick = false;
   private powerStatus = "";
   /** The map asked for (one at a time), and the panel data it was asked with: other data is another board or other currents. */
   private powerMap: { net: string; case?: string; kind: NetMap["kind"]; of: unknown } | null = null;
@@ -323,6 +326,7 @@ export class MgmtStrip {
       this.powerNet = "";
       this.heatPart = "";
       this.powerCase = "";
+      this.powerPick = false;
       this.powerStatus = "";
       this.setPowerMap(null);
       this.lifeSelectedKey = "";
@@ -2836,7 +2840,7 @@ export class MgmtStrip {
       el.textContent = text;
       return el;
     };
-    const send = (method: Family<"mgmt.power">, of: { net: string } | { ref: string } | { case: string }): void => {
+    const send = (method: Family<"mgmt.power">, of: { net: string } | { ref: string } | { case: string } | { rev: string }): void => {
       const gen = this.watchGen;
       this.powerStatus = "";
       void this.cb.hub.rpc<{ probe?: string }>(method, { project: this.project, ...of }).then((r) => {
@@ -2852,6 +2856,19 @@ export class MgmtStrip {
     const head = document.createElement("div");
     head.className = "bp-mgmt-head";
     head.appendChild(span("bp-dim bp-mgmt-flex1", t("gpui.mgmt.power.nets", "{n} nets", { n: rows.length + (d.more ?? 0) })));
+    const cmp = document.createElement("button");
+    cmp.type = "button";
+    cmp.className = "bp-mgmt-btn" + (this.powerPick || d.against ? " active" : "");
+    cmp.setAttribute("data-testid", "mgmt-power-compare");
+    cmp.textContent = t("gpui.mgmt.power.compare", "Compare");
+    cmp.title = t("gpui.mgmt.power.compare.tip", "The same loads on an earlier version of the board");
+    cmp.addEventListener("click", () => {
+      this.powerPick = !this.powerPick;
+      // the hub looks for new commits
+      if (this.powerPick) void this.cb.hub.rpc("mgmt.watch", { project: this.project }).catch(() => {});
+      this.render();
+    });
+    head.appendChild(cmp);
     const ask = d.ask;
     if (ask) {
       const btn = document.createElement("button");
@@ -2868,6 +2885,21 @@ export class MgmtStrip {
       err.className = "bp-mgmt-note bp-tone-bad";
       err.textContent = this.powerStatus;
       wrap.appendChild(err);
+    }
+
+    if (this.powerPick) wrap.appendChild(this.powerVersions(d, span, (rev) => send("mgmt.power.compare", { rev })));
+    const against = d.against;
+    if (against) {
+      const box = document.createElement("div");
+      box.className = "bp-mgmt-note bp-power-against bp-dim";
+      box.setAttribute("data-testid", "mgmt-power-against");
+      box.append(
+        span("bp-mgmt-flex1", t("gpui.mgmt.power.compare.with", "Against “{label}” ({day}), with the same loads", { label: against.label, day: formatUtcDay(against.at) })),
+        against.error
+          ? span("bp-tone-bad", t("gpui.mgmt.power.compare.unread", "The board could not be read in that version."))
+          : span("", t("gpui.mgmt.power.compare.tally", "{worse} worse, {better} better", { worse: against.worse ?? 0, better: against.better ?? 0 })),
+      );
+      wrap.appendChild(box);
     }
 
     const listEl = document.createElement("div");
@@ -2901,8 +2933,19 @@ export class MgmtStrip {
       if (n) line.append(span("bp-power-num", n[0]), span("bp-power-num", n[1]), span(`bp-power-load${tone}`, n[2]));
       else line.appendChild(span(tone.trim(), r.status === "error" ? t("gpui.mgmt.power.failed", "Error") : t("gpui.mgmt.power.notcomputed", "Not worked out")));
       row.appendChild(line);
+      if (r.was) {
+        const sub = document.createElement("div");
+        sub.className = "bp-mgmt-row-sub bp-dim";
+        const c = powerChange(r);
+        const hue = r.change?.tone ? ` bp-tone-${r.change.tone}` : "";
+        sub.appendChild(span("bp-mgmt-flex1", ""));
+        if (Array.isArray(c)) sub.append(span(`bp-power-num${hue}`, c[0]), span(`bp-power-num${hue}`, c[1]), span(`bp-power-load${hue}`, c[2]));
+        else sub.appendChild(span("bp-mgmt-faint", c ? t("gpui.mgmt.power.compare.same", "No change") : t("gpui.mgmt.power.compare.not", "Not compared")));
+        row.appendChild(sub);
+      }
       if (active) row.appendChild(this.powerDetail(r, span, () => send("mgmt.power.forget", { net: r.net })));
-      line.addEventListener("click", () => {
+      const press = r.was ? [line, line.nextElementSibling as HTMLElement] : [line];
+      for (const el of press) el.addEventListener("click", () => {
         this.powerNet = active ? "" : r.net;
         this.heatPart = "";
         this.powerCase = "";
@@ -3228,6 +3271,34 @@ export class MgmtStrip {
     this.render();
   }
 
+  /** The board's versions to compare with, newest first; the one in use, pressed again, stops the comparison. */
+  private powerVersions(d: PowerInfo, span: (cls: string, text: string) => HTMLElement, pick: (rev: string) => void): HTMLElement {
+    const box = document.createElement("div");
+    box.className = "bp-power-versions";
+    box.setAttribute("data-testid", "mgmt-power-versions");
+    const item = (rev: string, active: boolean, ...parts: HTMLElement[]): void => {
+      const el = document.createElement("div");
+      el.className = "bp-mgmt-row" + (active ? " active" : "");
+      const line = document.createElement("div");
+      line.className = "bp-mgmt-row-line";
+      line.append(...parts);
+      el.appendChild(line);
+      el.addEventListener("click", () => {
+        this.powerPick = false;
+        pick(rev);
+        this.render();
+      });
+      box.appendChild(el);
+    };
+    if (d.against) item("", false, span("bp-mgmt-flex1", t("gpui.mgmt.power.compare.stop", "Stop comparing")));
+    for (const v of d.versions ?? []) {
+      const active = v.rev === d.against?.rev;
+      item(active ? "" : v.rev, active, span("bp-mgmt-flex1", v.label), span("bp-dim", formatUtcDay(v.at)));
+    }
+    if (!d.versions?.length) box.appendChild(this.makeEmpty(t("gpui.mgmt.power.compare.none", "git has no earlier version of this board.")));
+    return box;
+  }
+
   /** A pressed net's loads, its most loaded piece, why it has no number, and what was assumed. */
   private powerDetail(r: PowerRow, span: (cls: string, text: string) => HTMLElement, forget: () => void): HTMLElement {
     const box = document.createElement("div");
@@ -3260,13 +3331,16 @@ export class MgmtStrip {
     for (const l of r.loads ?? []) {
       const el = document.createElement("div");
       el.className = "bp-mgmt-row-line";
-      el.append(span("bp-mgmt-flex1", l.pad), span("", inUnit(l.amps, "A")), span("bp-power-num", inUnit(l.drop_mv / 1000, "V")));
+      el.append(span("bp-mgmt-flex1", l.pad), span("", inUnit(l.amps, "A")), span("bp-power-num bp-power-was", typeof l.was_mv === "number" ? `${inUnit(l.was_mv / 1000, "V")} →` : ""), span("bp-power-num", inUnit(l.drop_mv / 1000, "V")));
       box.appendChild(el);
     }
     if (r.hot) say(t("gpui.mgmt.power.hot", "With the copper at {c} °C: {drop}, {loss}", { c: threeDigits(r.hot.copper_c), drop: inUnit(r.hot.drop_mv / 1000, "V"), loss: inUnit(r.hot.loss_w, "W") }));
     if (r.more_loads) say(t("gpui.mgmt.power.moreloads", "{n} more loads", { n: r.more_loads }));
     const m = r.most_loaded;
     if (m) say(t("gpui.mgmt.power.most", "Most loaded: {what}, {amps} of {limit}", { what: m.what, amps: inUnit(m.amps, "A"), limit: inUnit(m.limit_amps, "A") }));
+    const then = r.was ? powerNumbers(r.was) : null;
+    if (then) say(t("gpui.mgmt.power.compare.before", "Before: {drop}, {loss}, load {load}", { drop: then[0], loss: then[1], load: then[2] }));
+    else if (r.was?.reason) say(t("gpui.mgmt.power.compare.reason", "In that version: {reason}", { reason: r.was.reason }));
     if (r.over) say(t("gpui.mgmt.power.over", "{n} over their limit", { n: r.over }), "bp-tone-warn");
     for (const w of r.warnings ?? []) say(w, "bp-tone-warn");
     say(t("gpui.mgmt.power.assumed", "Assumes copper at {c} °C and {um} µm on via walls.", { c: threeDigits(r.copper_c ?? 20), um: threeDigits(r.plating_um ?? 20) }), "bp-mgmt-faint");

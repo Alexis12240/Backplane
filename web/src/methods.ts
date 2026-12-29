@@ -89,6 +89,7 @@ export type Plain =
   | "mgmt.models.show"
   | "mgmt.models.turn"
   | "mgmt.panel"
+  | "mgmt.power.compare"
   | "mgmt.power.forget"
   | "mgmt.power.map"
   | "mgmt.power.film"
