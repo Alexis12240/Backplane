@@ -741,7 +741,11 @@ private fun PlotTab(thread: DThread, kind: String, path: String, has: Boolean, n
             if (three) { s.mesh(mesh); s.parts(parts) }
             if (s.renderer.off != off || s.renderer.dim != dim || s.renderer.lift != lift) { s.renderer.off = off; s.renderer.dim = dim; s.renderer.lift = lift; s.requestRender() }
         })
-        if (netMap != null) { NetMapPaint(netMap, { cam }, off, dim, lift, aeLight); NetMapLegend(netMap, aeLight, Modifier.align(Alignment.TopEnd).padding(8.dp)) }
+        if (netMap != null) {
+            var legend by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
+            NetMapPaint(netMap, { cam }, off, dim, lift, aeLight, legend)
+            NetMapLegend(netMap, aeLight, Modifier.align(Alignment.TopEnd).padding(8.dp).onSizeChanged { legend = it })
+        }
         val waitingDraw = waitingForFirstDraw(three, frame, drawnFam)
         if ((!three && (frame == null || waitingDraw)) || (three && mesh?.mesh == null && frame == null)) {
             Box(Modifier.fillMaxSize().background(dcs.background))

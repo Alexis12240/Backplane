@@ -5,6 +5,8 @@ import UIKit
 /// netmap.rs, Android's NetMapPaint. Paint only: a touch goes through to the plot. The words and places are PowerModel.swift's.
 final class NetMapView: UIView {
     var map: NetMap? { didSet { if map !== oldValue { read(); setNeedsDisplay() } } }
+    /// the size of the legend in the upper right corner, which the names keep off
+    var legend = CGSize.zero { didSet { if legend != oldValue { setNeedsDisplay() } } }
     var off: UInt32 = 0, dim: UInt32 = 0, lift = 255
     /// points = micrometres × scale + offset
     var camera: () -> (scale: CGFloat, off: CGPoint) = { (0, .zero) }
@@ -52,6 +54,7 @@ final class NetMapView: UIView {
         let all = map.marks.map { (m: $0, p: screen($0.at)) }.filter { view.contains($0.p) }
         let on = all.filter { $0.m.overWire } + all.filter { !$0.m.overWire }
         var taken = on.filter { !$0.m.overWire }.map { let r: CGFloat = $0.m.fault ? 11 : 6; return CGRect(x: $0.p.x - r, y: $0.p.y - r, width: r * 2, height: r * 2) }
+        if legend.width > 0 { taken.append(CGRect(x: bounds.width - legend.width - 8, y: 0, width: legend.width + 8, height: legend.height + 8)) }
         if !map.sheet.isEmpty { taken += map.wires.map { CGRect(origin: screen($0.origin), size: CGSize(width: $0.width * scale, height: $0.height * scale)) } }
         let font = UIFont.monospacedSystemFont(ofSize: 11, weight: .regular)
         let names = on.map { x -> CGRect in

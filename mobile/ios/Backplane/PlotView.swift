@@ -675,7 +675,8 @@ final class PlotCanvas: MTKView {
     var viewport: DesignViewport { DesignViewport(size: bounds.size, offset: renderer.off, scale: renderer.scale) }
     private let overlay = NetMapView(frame: .zero)
     /// The Power panel's map over this drawing (nil: none), with the drawing's hidden, dimmed and lifted layers.
-    func drawMap(_ map: NetMap?) {
+    func drawMap(_ map: NetMap?, legend: CGSize) {
+        overlay.legend = legend
         overlay.off = renderer.hiddenLayers; overlay.dim = renderer.dimLayers; overlay.lift = Int(renderer.liftLayer)
         guard map !== overlay.map else { return }
         overlay.map = map
@@ -1503,6 +1504,7 @@ struct PlotCanvasView: UIViewRepresentable {
     var focusPoint: [Float]?
     var childSheets: [DSheet] = []
     var netMap: NetMap?
+    var mapLegend = CGSize.zero
 
     func makeUIView(context: Context) -> UIView {
         guard let c = PlotCanvas(canvas: .zero) else {
@@ -1564,7 +1566,7 @@ struct PlotCanvasView: UIViewRepresentable {
             c.renderer.liftLayer = viewer.lift ?? 255
             c.setNeedsDisplay()
         }
-        c.drawMap(three ? nil : netMap)
+        c.drawMap(three ? nil : netMap, legend: mapLegend)
         let changed = frame?.at != context.coordinator.shown || viewer.off != context.coordinator.hidden
         if let f = frame, f.at != context.coordinator.shown || (viewer.look ?? []) != context.coordinator.look {
             context.coordinator.shown = f.at

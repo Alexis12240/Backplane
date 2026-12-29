@@ -397,9 +397,10 @@ internal fun ModelsPanel() {
 data class PlotCam(val scale: Float, val x: Float, val y: Float)
 private fun decodePng(b64: String): ImageBitmap? = runCatching { val b = java.util.Base64.getDecoder().decode(b64); BitmapFactory.decodeByteArray(b, 0, b.size).asImageBitmap() }.getOrNull()
 
-/** A map over the dimmed plot, with its source, loads and peak marked. Paint only: a touch goes through to the plot. `off`, `dim`, `lift`: the plot's layers. */
+/** A map over the dimmed plot, with its source, loads and peak marked. Paint only: a touch goes through to the plot. `off`, `dim`, `lift`: the plot's layers. `legend`: the
+ *  size of the legend in the upper right corner, which the names keep off. */
 @Composable
-internal fun NetMapPaint(map: NetMap, cam: () -> PlotCam, off: Int, dim: Int, lift: Int, light: Boolean, modifier: Modifier = Modifier) {
+internal fun NetMapPaint(map: NetMap, cam: () -> PlotCam, off: Int, dim: Int, lift: Int, light: Boolean, legend: IntSize = IntSize.Zero, modifier: Modifier = Modifier) {
     val pics = remember(map) { map.layers.associateWith { if (it.png.isEmpty()) null else decodePng(it.png) } }
     val paths = remember(map) { map.layers.associateWith { l -> l.steps.map { s -> s.color to Path().apply { s.rings.forEach { r -> if (r.size >= 6) { moveTo(r[0], r[1]); for (i in 2 until r.size - 1 step 2) lineTo(r[i], r[i + 1]); close() } } } } } }
     val measure = rememberTextMeasurer(cacheSize = 64)
@@ -422,6 +423,7 @@ internal fun NetMapPaint(map: NetMap, cam: () -> PlotCam, off: Int, dim: Int, li
         class At(val m: NetMap.Mark, val x: Float, val y: Float)
         val on = map.marks.map { At(it, it.x * c.scale + c.x, it.y * c.scale + c.y) }.filter { it.x >= -20 * px && it.y >= -20 * px && it.x <= size.width + 20 * px && it.y <= size.height + 20 * px }.sortedBy { !it.m.overWire }
         val taken = on.filter { !it.m.overWire }.mapTo(mutableListOf()) { val r = (if (it.m.fault) 11 else 6) * px; floatArrayOf(it.x - r, it.y - r, it.x + r, it.y + r) }
+        if (legend.width > 0) taken.add(floatArrayOf(size.width - legend.width - 8 * px, 0f, size.width, legend.height + 8 * px))
         if (map.sheet.isNotEmpty()) map.wires.forEach { b -> taken.add(floatArrayOf(b[0] * c.scale + c.x, b[1] * c.scale + c.y, b[2] * c.scale + c.x, b[3] * c.scale + c.y)) }
         val names = on.map { p -> val t = measure.measure(p.m.text, style, softWrap = false, maxLines = 1); val w = t.size.width + 8 * px
             Triple(t, w, if (p.m.overWire) NetMap.placeOver(p.x, p.y, w, tall, size.width, 13 * px, taken) else NetMap.placeName(p.x, p.y, w, tall, size.width, 13 * px, taken)) }

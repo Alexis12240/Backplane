@@ -842,6 +842,7 @@ struct DataPlotTab: View {
     @State private var menu = false
     @State private var error = ""
     @State private var cameraController = PlotCameraController()
+    @State private var mapLegend = CGSize.zero
     private var three: Bool { kind == "3d" }
     var body: some View {
         let head = three ? "0|" : kind == "schematic" ? "1|" : "0|"
@@ -868,11 +869,11 @@ struct DataPlotTab: View {
                 }, sheet: openSheet, onNote: { x, y in
                     if reviewing { note = DesignNote(x: x, y: y) }
                 }, onPin: { note = DesignNote(parent: $0) }, pins: reviewing ? pins : [], draft: draft,
-                    highlights: hits, focusID: jump, focusPoint: point, childSheets: kind == "schematic" ? DSheet.children(sheets, of: path.isEmpty ? (sheets.first?.file ?? file) : path) : [], netMap: netMap)
+                    highlights: hits, focusID: jump, focusPoint: point, childSheets: kind == "schematic" ? DSheet.children(sheets, of: path.isEmpty ? (sheets.first?.file ?? file) : path) : [], netMap: netMap, mapLegend: mapLegend)
                 .accessibilityIdentifier("data.viewer.surface")
                 .accessibilityValue([frame?.key, mesh?.mesh == nil ? nil : mesh?.key].compactMap { $0 }.joined(separator: "\n")) // what is on show, by the hub's keys (the switch tests read it)
             }
-            if let netMap { NetMapLegend(map: netMap).padding(8).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing).allowsHitTesting(false) }
+            if let netMap { NetMapLegend(map: netMap).onGeometryChange(for: CGSize.self) { $0.size } action: { mapLegend = $0 }.padding(8).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing).allowsHitTesting(false) }
             if three && mesh?.mesh != nil {
                 CADViewerHUD(
                     controller: cameraController,
