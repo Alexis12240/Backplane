@@ -5706,6 +5706,7 @@ gpui.mgmt.cases.left = {net} は描画されません: {why}
 gpui.mgmt.cases.stale = この後に回路図が変更されました。エージェントに再シミュレーションを依頼してください。
 gpui.mgmt.cases.assumed = 実測ではなくシミュレーションです: モデルのある部品のみの定常状態。上限を超えた部品も動作し続けるものとして表示します。
 gpui.mgmt.cases.at = 各点の電圧
+gpui.mgmt.cases.wires = 各配線の電流
 gpui.mgmt.cases.fault = 故障: {what}
 gpui.mgmt.thermal.title = 基板の推定温度
 gpui.mgmt.thermal.hottest = 最も熱い点

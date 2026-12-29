@@ -230,6 +230,16 @@ The first case without a `fault` is the healthy circuit. `limits` need a `source
 and in the panel (`MANAGEMENT.md`, "Power"). A case made before the schematic was last changed is shown as old. It is a steady state: no melting
 fuse, no part failing open, no heat acting back on the circuit, unless a model has it.
 
+### Cases on the schematic
+
+The same case is painted on each sheet (`cases_sheet.rs`, `sheets` of `mgmt.power.map`): the wires by the volts of their net, or by the amps through
+them with an arrow the way the current goes, and the same marks. Which wires are one net is what the viewer's light goes by (`schematic::ties`); its
+name and its currents are those of the pins the case has. A wire carries what the pins past it take. Where wires make a loop, or two labels of one
+name join them, a schematic has no copper to say how the current divides: it is shared as if each wire resisted by its drawn length, which is a
+drawing's convention and not a measurement. A net whose pins on the sheet do not add up leaves by its one sheet pin or global name; with none, or
+with several, its volts are shown and its currents are not. Wires with no modelled pin stay unpainted. A sheet used more than once shows its first
+use. A case made before the schematic was last changed is not painted on it.
+
 ## Models
 
 Where a model for a part without one is looked for, in order (`models` answers what it found as `found`, with where

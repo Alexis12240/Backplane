@@ -1044,10 +1044,10 @@ fn blood_camera([x0, y0, x1, y1]: [f64; 4]) -> Value {
 struct BloodDoc { kind: &'static str, path: String, sheet: String, scene: Value }
 
 /// One place a sheet file is used: its own path of sheet ids ("/<root>/<sheet>"), and of names ("/Power/").
-struct SheetUse { file: PathBuf, ids: String, names: String }
+pub(super) struct SheetUse { pub file: PathBuf, pub ids: String, names: String }
 
 /// The hierarchy under `root` in KiCad's order, a file used twice twice. Files are read once, into `texts`.
-fn sheet_uses(root: &Path, texts: &mut HashMap<PathBuf, Vec<u8>>) -> Vec<SheetUse> {
+pub(super) fn sheet_uses(root: &Path, texts: &mut HashMap<PathBuf, Vec<u8>>) -> Vec<SheetUse> {
     fn walk(file: PathBuf, ids: String, names: String, above: &mut Vec<PathBuf>, texts: &mut HashMap<PathBuf, Vec<u8>>, kids: &mut HashMap<PathBuf, (String, Vec<[String; 3]>)>, out: &mut Vec<SheetUse>) {
         if above.contains(&file) || above.len() > 32 || out.len() >= 4096 { return }
         if !texts.contains_key(&file) {
@@ -1089,7 +1089,7 @@ pub(super) fn sheet_ids(root: &str, file: &str) -> Vec<Value> {
 }
 
 /// Each symbol's reference in one use of its sheet, by the symbol's id.
-fn refs_in(symbols: &[sexpr::Sx], ids: &str) -> HashMap<String, String> {
+pub(super) fn refs_in(symbols: &[sexpr::Sx], ids: &str) -> HashMap<String, String> {
     symbols.iter().map(|s| {
         let own = s.get("instances").all("project").flat_map(|p| p.all("path").collect::<Vec<_>>())
             .find(|p| p.arg(0) == ids).map(|p| p.attr("reference").to_string()).filter(|r| !r.is_empty());

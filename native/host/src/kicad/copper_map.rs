@@ -66,7 +66,7 @@ fn scale(kind: Kind, peak: f64) -> (Vec<f64>, Vec<(f64, f64)>) {
 }
 /// The peak itself at the top of a legend, unless a number is too near to write both.
 fn topped(mut ticks: Vec<(f64, f64)>, peak: f64) -> Vec<(f64, f64)> { if ticks.last().is_none_or(|t| t.1 < 0.9) { ticks.push((peak, 1.0)) } ticks }
-fn step_of(at: &[f64], v: f64) -> usize { at.iter().rposition(|t| v >= *t).unwrap_or(0) }
+pub fn step_of(at: &[f64], v: f64) -> usize { at.iter().rposition(|t| v >= *t).unwrap_or(0) }
 
 /// The shapes of a map: by layer, by step, outlines that turn one way (and holes the other).
 #[derive(Default)]
@@ -79,7 +79,7 @@ impl Shapes {
 }
 
 /// A stretch of track from `a` to `b`, `half` as wide to each side, with a round end where `round` says.
-fn bar(a: Pt, b: Pt, half: f64, round: [bool; 2]) -> Ring {
+pub fn bar(a: Pt, b: Pt, half: f64, round: [bool; 2]) -> Ring {
     const N: usize = 6;
     let turn = (b[1] - a[1]).atan2(b[0] - a[0]);
     let end = |c: Pt, from: f64, round: bool| (0..=N).filter(move |i| round || *i == 0 || *i == N).map(move |i| { let t = from + std::f64::consts::PI * i as f64 / N as f64; [c[0] + half * t.cos(), c[1] + half * t.sin()] });
@@ -191,12 +191,17 @@ pub fn draw_circuit(fields: &[&Field], kind: Kind, range: Range) -> Value {
     let mut top: Top = (0.0, None);
     for (_, (_, t)) in &seen { if t.0 > top.0 { top = *t } }
     let seen: Vec<_> = seen.into_iter().map(|(f, (s, _))| (f, s)).collect();
-    if kind == Kind::Current { let (at, ticks) = scale(kind, range.dense); return paint(&seen, kind, top, at, ticks) }
+    let (at, ticks) = shared(kind, range);
+    paint(&seen, kind, top, at, ticks)
+}
+/// Where each step of colour begins on a range that several maps share, and the legend's numbers with their places on it.
+pub fn shared(kind: Kind, range: Range) -> (Vec<f64>, Vec<(f64, f64)>) {
+    if kind == Kind::Current { return scale(kind, range.dense) }
     let span = range.high - range.low;
-    if !(span > 0.0 && span.is_finite()) { return paint(&seen, kind, top, vec![0.0], vec![]) }
+    if !(span > 0.0 && span.is_finite()) { return (vec![0.0], vec![]) }
     let by = round_number(span / TICKS, true);
     let ticks = ((range.low / by - 1e-9).ceil() as i64..=(range.high / by + 1e-9).floor() as i64).map(|i| (sig(i as f64 * by), (i as f64 * by - range.low) / span)).collect();
-    paint(&seen, kind, top, (0..FINE).map(|i| range.low + span * i as f64 / FINE as f64).collect(), topped(ticks, range.high))
+    ((0..FINE).map(|i| range.low + span * i as f64 / FINE as f64).collect(), topped(ticks, range.high))
 }
 /// A field's densest current, A/mm².
 pub fn densest(f: &Field) -> f64 { see(f, Kind::Current).1.0 }

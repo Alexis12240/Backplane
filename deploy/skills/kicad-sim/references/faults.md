@@ -80,7 +80,7 @@ The same with the protection shorted, to show what it is there for:
 
 ## On the person's board
 
-When the project has a board, show the fault there. `case` runs the operating point with an ammeter in every pin that has a model and keeps it in the Power panel: the person opens it and sees the voltages and the currents in the copper, where the fault is, and what is past its limit, beside the healthy circuit.
+When the project has a board, show the fault there. `case` runs the operating point with an ammeter in every pin that has a model and keeps it in the Power panel: the person opens it and sees the voltages and the currents in the copper, and on the wires of the schematic with an arrow the way each current goes, where the fault is, and what is past its limit, beside the healthy circuit.
 
     [{"case": "Healthy", "at": {"v1": ["J1.1", "J1.2"]}, "limits": [...]},
      {"case": "C1 shorted", "fault": ["C1"], "directives": ["Vflt /VBUS flt_n 0", "Rflt flt_n 0 10m"], "at": {"v1": ["J1.1", "J1.2"], "vflt": ["C1.1", "C1.2"]}, "limits": [...], "note": "..."}]

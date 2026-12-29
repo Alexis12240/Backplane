@@ -2,7 +2,7 @@ import { describe, expect, mock, test } from "bun:test";
 import type { NetMap } from "../src/viewers/net-map";
 
 mock.module("virtual:i18n", () => ({ CATALOGS: {} }));
-const { mapFits, mapLayers, mapTicks, mapValue, markText, placeName } = await import("../src/viewers/net-map");
+const { mapOn, mapLayers, mapTicks, mapValue, markText, mapWires, placeName, placeOver } = await import("../src/viewers/net-map");
 
 const map: NetMap = {
   net: "P", kind: "voltage", steps: [0, 0.01], ticks: [[0, 0], [0.01, 0.8]], colors: { dark: ["#000001", "#000002"], light: ["#000003", "#000004"] }, peak: 0.012,
@@ -13,8 +13,16 @@ const warm: NetMap = { ...map, net: "", kind: "temperature", steps: [40, 45], pe
 
 describe("a net's map over the board", () => {
   test("it is of the live board alone", () => {
-    expect(["0|/p/b.kicad_pcb", "5|/p/b.kicad_pcb", "blood:/p/b.kicad_pcb"].map(mapFits)).toEqual([true, true, true]);
-    expect(["1|/p/b.kicad_sch", "blood:/p/b.kicad_sch", "0|/p/b.kicad_pcb|diff\nHEAD", ""].map(mapFits)).toEqual([false, false, false, false]);
+    expect(["0|/p|", "5|/p|/p/b.kicad_pcb", "blood:/p/b.kicad_pcb"].map(k => mapOn(map, k))).toEqual([map, map, map]);
+    expect(["1|/p|", "blood:/p/b.kicad_sch", "0|/p|diff\nHEAD", ""].map(k => mapOn(map, k))).toEqual([null, null, null, null]);
+  });
+  test("a case has a map of each sheet, in amps", () => {
+    const sheet: NetMap = { ...map, kind: "current", unit: "A", case: "x", sheet: "/p/b.kicad_sch", main: true }, all: NetMap = { ...map, case: "x", sheets: [sheet] };
+    expect(["1|/p|", "1|/p|/p/b.kicad_sch", "1|/p|b.kicad_sch", "blood:/p/b.kicad_sch"].map(k => mapOn(all, k))).toEqual([sheet, sheet, sheet, sheet]);
+    expect(["1|/p|/p/other.kicad_sch", "1|/p|diff\nHEAD"].map(k => mapOn(all, k))).toEqual([null, null]);
+    expect(mapOn(all, "0|/p|")).toBe(all);
+    expect(mapValue(sheet, 0.25)).toBe("250 mA");
+    expect(mapWires({ ...sheet, layers: [{ layer: 14, name: "Wires", steps: [[0, [[0, 1, 9, 1, 9, 2, 0, 2], [0, 0, 1, 1, 0, 1]]]] }] })).toEqual([[0, 1, 9, 2]]);
   });
   test("the back is painted first, a lifted layer last, a hidden one not at all", () => {
     expect(mapLayers(map, () => false, 255).map((l) => l.layer)).toEqual([5, 11, 12]);
@@ -29,6 +37,7 @@ describe("a net's map over the board", () => {
     const taken: Array<[number, number, number, number]> = [];
     expect(placeName(100, 100, 50, 16, 400, taken)).toEqual([113, 92]);
     expect(placeName(380, 50, 50, 16, 400, taken)).toEqual([317, 42]);
+    expect([placeOver(200, 200, 50, 16, 400, taken), placeOver(200, 200, 50, 16, 400, taken)]).toEqual([[175, 178], [175, 206]]);
     for (let i = 0; i < 12; i++) placeName(100 + i, 100 + i * 5 % 7, 120, 16, 400, taken);
     taken.forEach((a, i) => taken.slice(i + 1).forEach(b => expect(a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1]).toBe(true)));
   });

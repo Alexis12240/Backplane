@@ -5683,6 +5683,7 @@ gpui.mgmt.cases.left = {net} is not drawn: {why}
 gpui.mgmt.cases.stale = The schematic changed after this was simulated. Ask the agent to simulate it again.
 gpui.mgmt.cases.assumed = Simulated, not measured: steady state, with the parts that have a model. A part past its limit is shown as if it still worked.
 gpui.mgmt.cases.at = Volts at each point
+gpui.mgmt.cases.wires = Current in each wire
 gpui.mgmt.cases.fault = Fault: {what}
 gpui.mgmt.thermal.title = Estimated temperature of the board
 gpui.mgmt.thermal.hottest = Hottest point

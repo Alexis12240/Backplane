@@ -7,7 +7,7 @@
 //! the open KiCad and lights it in the viewers; `mgmt.power.map {project, net, kind}` is the net's copper coloured by volts or current (kicad/copper_map.rs),
 //! or without a net the board's temperature, drawn over the board, and with `case` a simulated case (kicad/cases.rs); `mgmt.power.film {project}` is how it gets there over
 //! time, for the 3D view; `mgmt.power.forget {project, net | ref}` drops a row. Pure rules first (`keep`, `row`, `data`), tested.
-use super::{cases, copper::{self, map::{self, Kind}}, embed, heat, thermal, formal::extract, kserve as ks, mgmt, pcb3d, xprobe};
+use super::{cases, cases_sheet, copper::{self, map::{self, Kind}}, embed, heat, thermal, formal::extract, kserve as ks, mgmt, pcb3d, xprobe};
 use crate::{api::{Caller, Fut, RpcHandler}, files::reach, hub::Hub};
 use serde_json::{json, Value};
 use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock}, time::Duration};
@@ -416,10 +416,16 @@ async fn request(hub: &Arc<Hub>, method: &str, p: &Value) -> Result<Value, Strin
         if let Some(name) = p["case"].as_str().filter(|n| !n.is_empty()) {
             let kind = Kind::of(kind).ok_or("a case's map is of voltage or current")?;
             let (kept, made) = worked().lock().unwrap().get(&pro).map(|w| (w.kept.clone(), w.cases.clone())).unwrap_or_default();
-            let n = name.to_string();
+            let (n, at) = (name.to_string(), pro.clone());
             let v = tokio::task::spawn_blocking(move || {
                 let all: Vec<_> = kept.iter().filter_map(|c| Some((c, made.get(&case_key(c))?.clone()))).collect();
-                cases::draw(&all, &n, kind)
+                let mut v = cases::draw(&all, &n, kind)?;
+                // the schematic's own maps go with it, unless it has changed since: the wires would no longer be those simulated
+                let now = schematics(&at, true);
+                let of: Vec<&Value> = kept.iter().filter(|c| c["sch"] == now).collect();
+                let sheets = xprobe::files_of(&at).map(|f| cases_sheet::sheets(Path::new(&f.sch))).unwrap_or_default();
+                v["sheets"] = json!(cases_sheet::draw(&sheets, &of, &n, kind));
+                Some(v)
             }).await.map_err(|e| e.to_string())?;
             let mut v = v.ok_or_else(|| format!("{name} has no map: its copper is not worked out"))?;
             v["project"] = p["project"].clone();

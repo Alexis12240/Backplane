@@ -138,7 +138,8 @@ loss_w, most_loaded: {what, amps, limit_amps, loss_w}, load, over, warnings, cop
   fault, base, note, tone, stale, past, nets: [{net, volts, was}], parts: [{ref, amps, watts, was_amps, was_watts}], more, limits: [{what, unit, value,
   least, most, source, over}], copper, copper_over, left_out: [{net, why}]}]}`. `was*` is the healthy circuit's; `watts` is what the part's pins take in,
   below zero for a supply. `show`, `forget` and `map` take `case` in place of `net`; its map is every net at once, on colours all the project's cases
-  share, with marks for the fault and what is past a limit.
+  share, with marks for the fault and what is past a limit. `sheets` in the answer are the same for the schematic, a map for each file (`sheet`), its
+  currents in amps along the wires (`unit`): the Schematic page shows the one of its sheet (`kicad-sim.md`, "Cases on the schematic").
 - `mgmt.power.show {project, net | ref}` selects the net or part in the open KiCad and lights it in the viewers (`editor.kicad.select`'s answer);
   `mgmt.power.forget {project, net | ref}` drops the row. `ask` is what "Ask the agent" sends as the person's message.
 - `mgmt.power.map {project, net, kind}` (`voltage` or `current`) is the net's copper coloured, `docs/kicad-copper.md` "The map". Pressing Voltage or

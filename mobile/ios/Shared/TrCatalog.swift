@@ -5556,6 +5556,7 @@ gpui.mgmt.cases.left	{net} is not drawn: {why}	{net} は描画されません: {
 gpui.mgmt.cases.stale	The schematic changed after this was simulated. Ask the agent to simulate it again.	この後に回路図が変更されました。エージェントに再シミュレーションを依頼してください。	El esquemático cambió después de esta simulación. Pide al agente que la repita.
 gpui.mgmt.cases.assumed	Simulated, not measured: steady state, with the parts that have a model. A part past its limit is shown as if it still worked.	実測ではなくシミュレーションです: モデルのある部品のみの定常状態。上限を超えた部品も動作し続けるものとして表示します。	Simulado, no medido: estado estable, solo con las piezas que tienen modelo. Una pieza fuera de su límite se muestra como si siguiera funcionando.
 gpui.mgmt.cases.at	Volts at each point	各点の電圧	Voltaje en cada punto
+gpui.mgmt.cases.wires	Current in each wire	各配線の電流	Corriente en cada cable
 gpui.mgmt.cases.fault	Fault: {what}	故障: {what}	Fallo: {what}
 gpui.mgmt.thermal.title	Estimated temperature of the board	基板の推定温度	Temperatura estimada de la tarjeta
 gpui.mgmt.thermal.hottest	Hottest point	最も熱い点	Punto más caliente

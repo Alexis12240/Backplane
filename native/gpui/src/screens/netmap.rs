@@ -23,8 +23,8 @@ fn picture(l: &Value, opacity: f32) -> Option<(std::sync::Arc<RenderImage>, [f32
 pub enum What { Source(String), Load(String, f64, f64), Peak(f64), Part(String, f64), /** of a simulated case: the part at fault */ Fault(String), /** and one past its limit: the value, the limit, their unit */ Over(String, f64, f64, String) }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind { Voltage, Current, /** of the whole board: its net is empty */ Temperature }
-pub struct Mark { pub at: (f32, f32), pub what: What }
-pub struct Map { pub net: String, /** the simulated case it is of, a whole circuit: its volts are those each point is at */ pub case: String, pub kind: Kind, /** how solid the paint is: less than 1 for a map that covers the board */ pub opacity: f32, pub air: f64, pub steps: Vec<f64>, /** the legend's numbers and their places on it */ pub ticks: Vec<(f64, f32)>, dark: Vec<u32>, light: Vec<u32>, /** back to front */ pub layers: Vec<Layer>, pub marks: Vec<Mark> }
+pub struct Mark { pub at: (f32, f32), pub what: What, /** a wire's number: it stands over the wire, with no ring */ pub over: bool }
+pub struct Map { pub net: String, /** the simulated case it is of, a whole circuit: its volts are those each point is at */ pub case: String, pub kind: Kind, /** how solid the paint is: less than 1 for a map that covers the board */ pub opacity: f32, pub air: f64, pub steps: Vec<f64>, /** the legend's numbers and their places on it */ pub ticks: Vec<(f64, f32)>, dark: Vec<u32>, light: Vec<u32>, /** back to front */ pub layers: Vec<Layer>, pub marks: Vec<Mark>, /** the numbers of a current are amps along wires, which have no copper to be dense in */ pub amps: bool, /** of a case, on a sheet: whether it is the root, which a plot of no named file is */ main: bool, sheet: bool, /** each sheet of the schematic, by its file */ pub sheets: Vec<(String, Rc<Map>)> }
 
 impl Map {
     pub fn read(v: &Value) -> Option<Map> {
@@ -36,18 +36,24 @@ impl Map {
         let marks = v["marks"].as_array().into_iter().flatten().filter_map(|m| {
             let pad = || m["pad"].as_str().unwrap_or("").to_string();
             let what = if m["fault"] == true { What::Fault(pad()) } else if let Some(o) = m["over"].as_f64() { What::Over(pad(), o, m["limit"].as_f64()?, m["unit"].as_str()?.into()) } else if let Some(p) = m["peak"].as_f64() { What::Peak(p) } else if let Some(c) = m["celsius"].as_f64() { What::Part(pad(), c) } else if m["source"] == true { What::Source(pad()) } else { What::Load(pad(), m["volts"].as_f64()?, m["amps"].as_f64()?) };
-            Some(Mark { at: (m["at"][0].as_f64()? as f32, m["at"][1].as_f64()? as f32), what })
+            Some(Mark { at: (m["at"][0].as_f64()? as f32, m["at"][1].as_f64()? as f32), what, over: m["over_wire"] == true })
         }).collect();
         let kind = match v["kind"].as_str()? { "voltage" => Kind::Voltage, "current" => Kind::Current, "temperature" => Kind::Temperature, _ => return None };
-        let m = Map { net: v["net"].as_str()?.into(), case: v["case"].as_str().unwrap_or("").into(), kind, opacity, air: v["ambient_c"].as_f64().unwrap_or(0.0), steps: v["steps"].as_array()?.iter().filter_map(Value::as_f64).collect(), ticks: v["ticks"].as_array().into_iter().flatten().filter_map(|t| Some((t[0].as_f64()?, t[1].as_f64()? as f32))).collect(), dark: colours("dark"), light: colours("light"), layers, marks };
+        let m = Map { net: v["net"].as_str()?.into(), case: v["case"].as_str().unwrap_or("").into(), kind, opacity, air: v["ambient_c"].as_f64().unwrap_or(0.0), steps: v["steps"].as_array()?.iter().filter_map(Value::as_f64).collect(), ticks: v["ticks"].as_array().into_iter().flatten().filter_map(|t| Some((t[0].as_f64()?, t[1].as_f64()? as f32))).collect(), dark: colours("dark"), light: colours("light"), layers, marks, amps: v["unit"] == "A", main: v["main"] == true, sheet: v["sheet"].is_string(),
+            sheets: v["sheets"].as_array().into_iter().flatten().filter_map(|s| Some((s["sheet"].as_str()?.to_string(), Rc::new(Map::read(s)?)))).collect() };
         (!m.steps.is_empty() && m.dark.len() == m.steps.len() && m.light.len() == m.steps.len()).then_some(m)
     }
+    /// The box of each outline of a sheet but the arrows, left, top, right and bottom.
+    fn wires(&self) -> impl Iterator<Item = [f32; 4]> + '_ {
+        self.layers.iter().flat_map(|l| &l.steps).flat_map(|s| &s.1).filter(|r| r.len() > 6)
+            .map(|r| r.chunks_exact(2).fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]))
+    }
     fn colours(&self, light: bool) -> &[u32] { if light { &self.light } else { &self.dark } }
-    pub fn value(&self, v: f64) -> String { match self.kind { Kind::Voltage => unit(v, "V"), Kind::Current => format!("{} A/mm²", three(v)), Kind::Temperature => format!("{} °C", three(v)) } } // i18n-ok: a value with its unit
+    pub fn value(&self, v: f64) -> String { match self.kind { Kind::Voltage => unit(v, "V"), Kind::Current if self.amps => unit(v, "A"), Kind::Current => format!("{} A/mm²", three(v)), Kind::Temperature => format!("{} °C", three(v)) } } // i18n-ok: a value with its unit
     pub fn mark(&self, m: &Mark) -> String {
         match &m.what {
             What::Source(pad) => pad.clone(),
-            What::Load(pad, volts, amps) => format!("{pad} {}", if self.kind == Kind::Voltage { unit(*volts, "V") } else { unit(*amps, "A") }), // i18n-ok: a pad and a value with its unit
+            What::Load(pad, volts, amps) => format!("{pad} {}", if self.kind == Kind::Voltage { unit(*volts, "V") } else { unit(*amps, "A") }).trim_start().to_string(), // i18n-ok: a pad and a value with its unit
             What::Peak(p) if self.kind == Kind::Temperature => format!("≈ {p:.0} °C"),
             What::Peak(p) => self.value(*p),
             What::Fault(name) => tf("gpui.mgmt.cases.fault", &[("what", name.clone().into())]),
@@ -68,8 +74,16 @@ pub struct Want { /** empty for a case and for the temperature */ pub net: Strin
 #[derive(Default)]
 pub struct State { pub want: Option<Want>, of: Value, asked: Option<Instant>, map: Option<Rc<Map>> }
 
-/// Whether a plot is the live board, which a map is of: not a schematic, Gerbers or a comparison.
-pub fn fits(key: &str) -> bool { (key.starts_with("0|") || key.starts_with("5|")) && !key.contains("|diff\n") }
+/// What a map paints on a plot: itself on the live board, a case's map of the sheet on that sheet of the schematic, nothing on Gerbers or a comparison.
+fn on(map: &Rc<Map>, key: &str) -> Option<Rc<Map>> {
+    if key.contains("|diff\n") { return None }
+    let mut parts = key.splitn(3, '|');
+    match (parts.next()?, parts.next()?, parts.next()?) {
+        ("0" | "5", ..) => Some(map.clone()),
+        ("1", root, file) => map.sheets.iter().find(|s| if file.is_empty() { s.1.main } else { s.0 == file || s.0.strip_prefix(root).is_some_and(|r| r.trim_start_matches('/') == file) }).map(|s| s.1.clone()),
+        _ => None,
+    }
+}
 fn send(app: &mut Backplane) {
     let of = app.screens.mgmt.data("power");
     let project = app.screens.mgmt.project.clone();
@@ -108,7 +122,7 @@ pub fn got(app: &mut Backplane, v: &Value) {
     app.screens.mgmt.error = crate::hub::rpc_error(v);
 }
 /// The map to paint on this plot: only while the Power panel is the one open beside it.
-pub fn shown(m: &super::mgmt::Mgmt, key: &str) -> Option<Rc<Map>> { if fits(key) && m.peek()["open"] == "power" { m.power_map.map.clone() } else { None } }
+pub fn shown(m: &super::mgmt::Mgmt, key: &str) -> Option<Rc<Map>> { if m.peek()["open"] == "power" { on(m.power_map.map.as_ref()?, key) } else { None } }
 
 /// The map tessellated for one zoom and canvas, each step of each layer a path; a camera that only moved paints the same ones moved.
 pub struct Tess { of: Rc<Map>, key: TessKey, layers: Vec<Vec<(usize, Path<Pixels>)>> }
@@ -139,7 +153,8 @@ pub fn paint(window: &mut Window, cx: &mut App, map: &Rc<Map>, kept: Option<Tess
         Some(t) => t,
         None => (Tess::make(map, key, v, b.origin, w, h), (0.0, 0.0)),
     };
-    window.paint_quad(fill(b, dim));
+    // (a schematic is there to be read under its numbers)
+    window.paint_quad(fill(b, if map.sheet { dim.opacity(0.6) } else { dim }));
     let moved = point(px(moved.0), px(moved.1));
     let order = plan(&map.layers.iter().map(|l| l.layer).collect::<Vec<_>>(), masks);
     // a map that lets the board through is painted of the topmost layer alone, or two would mix into a colour of neither
@@ -166,29 +181,40 @@ pub fn place(at: (f32, f32), size: (f32, f32), w: f32, taken: &mut Vec<[f32; 4]>
     taken.push([x, y, x + size.0, y + size.1]);
     (x, y)
 }
+/// Where a wire's number goes: over the middle of the wire, or under it, else as a name.
+pub fn over(at: (f32, f32), size: (f32, f32), w: f32, taken: &mut Vec<[f32; 4]>) -> (f32, f32) {
+    let x = at.0 - size.0 / 2.;
+    let free = |y: &f32| x >= 0. && x + size.0 <= w && !taken.iter().any(|t| x < t[2] && x + size.0 > t[0] && *y < t[3] && y + size.1 > t[1]);
+    let Some(y) = [at.1 - size.1 - 6., at.1 + 6.].into_iter().find(free) else { return place(at, size, w, taken) };
+    taken.push([x, y, x + size.0, y + size.1]);
+    (x, y)
+}
 fn marks(window: &mut Window, cx: &mut App, map: &Map, v: &View, b: Bounds<Pixels>, light: bool) {
     let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
     let (plain, plate): (Hsla, Hsla) = if light { (rgb(0x1b1d21).into(), rgba(0xffffffe0).into()) } else { (rgb(0xeef1f5).into(), rgba(0x0c0e12dc).into()) };
-    let on: Vec<(&Mark, (f32, f32))> = map.marks.iter().map(|m| (m, v.to_px(m.at.0, m.at.1, w, h))).filter(|(_, c)| c.0 >= -20. && c.1 >= -20. && c.0 <= w + 20. && c.1 <= h + 20.).collect();
-    let mut taken: Vec<[f32; 4]> = on.iter().map(|(m, c)| { let r = if matches!(m.what, What::Fault(_)) { 11. } else { 6. }; [c.0 - r, c.1 - r, c.0 + r, c.1 + r] }).collect();
+    let mut on: Vec<(&Mark, (f32, f32))> = map.marks.iter().map(|m| (m, v.to_px(m.at.0, m.at.1, w, h))).filter(|(_, c)| c.0 >= -20. && c.1 >= -20. && c.0 <= w + 20. && c.1 <= h + 20.).collect();
+    // (the wires' numbers first: the rest goes where they and the wires leave room)
+    on.sort_by_key(|(m, _)| !m.over);
+    let mut taken: Vec<[f32; 4]> = on.iter().filter(|(m, _)| !m.over).map(|(m, c)| { let r = if matches!(m.what, What::Fault(_)) { 11. } else { 6. }; [c.0 - r, c.1 - r, c.0 + r, c.1 + r] }).collect();
+    if map.sheet { taken.extend(map.wires().map(|[x0, y0, x1, y1]| { let (a, b) = (v.to_px(x0, y0, w, h), v.to_px(x1, y1, w, h)); [a.0, a.1, b.0, b.1] })) }
     let ink = |m: &Mark| if matches!(m.what, What::Fault(_) | What::Over(..)) { crate::theme::color(light, "bad").into() } else { plain };
     let to = |p: (f32, f32)| point(b.origin.x + px(p.0), b.origin.y + px(p.1));
     let th = crate::scale::tpx(16.); let hi = f32::from(th);
     let names: Vec<(String, f32, (f32, f32))> = on.iter().map(|(m, c)| {
         let text = map.mark(m);
         let tw = say(window, cx, text.clone(), false, plain, None, th) + 8.;
-        let at = place(*c, (tw, hi), w, &mut taken);
+        let at = if m.over { over(*c, (tw, hi), w, &mut taken) } else { place(*c, (tw, hi), w, &mut taken) };
         (text, tw, at)
     }).collect();
     // a name that had to move away is tied to its ring; the ties lie under the rings, the rings under the names
     for ((m, c), (_, tw, at)) in on.iter().zip(&names) {
         let mid = at.1 + hi / 2.;
-        if (mid - c.1).abs() <= 1. { continue }
+        if (mid - c.1).abs() <= if m.over { hi } else { 1. } { continue }
         let mut line = PathBuilder::stroke(px(1.));
         line.move_to(to(*c)); line.line_to(to((if at.0 > c.0 { at.0 } else { at.0 + tw }, mid)));
         if let Ok(p) = line.build() { window.paint_path(p, ink(m)) }
     }
-    for (m, c) in &on {
+    for (m, c) in on.iter().filter(|(m, _)| !m.over) {
         let (ink, fault): (Hsla, bool) = (ink(m), matches!(m.what, What::Fault(_)));
         let disc = |r: f32| Bounds { origin: to((c.0 - r, c.1 - r)), size: gpui::size(px(2. * r), px(2. * r)) };
         // (a ring that shows the part at fault inside it)
@@ -215,7 +241,7 @@ fn say(window: &mut Window, cx: &mut App, text: String, bold: bool, ink: Hsla, a
 fn legend(window: &mut Window, cx: &mut App, map: &Map, b: Bounds<Pixels>, light: bool, up: bool) {
     let c = |n: &str| -> Hsla { crate::theme::color(light, n).into() };
     let (row, pad, tall) = (crate::scale::tpx(15.), px(8.), crate::scale::tpx(136.));
-    let head = [(tf(match map.kind { Kind::Voltage if !map.case.is_empty() => "gpui.mgmt.cases.at", Kind::Voltage => "gpui.mgmt.power.map.lost", Kind::Current => "gpui.mgmt.power.map.density", Kind::Temperature => "gpui.mgmt.power.map.temperature" }, &[]), c("text")),
+    let head = [(tf(match map.kind { Kind::Voltage if !map.case.is_empty() => "gpui.mgmt.cases.at", Kind::Voltage => "gpui.mgmt.power.map.lost", Kind::Current if map.amps => "gpui.mgmt.cases.wires", Kind::Current => "gpui.mgmt.power.map.density", Kind::Temperature => "gpui.mgmt.power.map.temperature" }, &[]), c("text")),
         (if map.kind == Kind::Temperature { tf("gpui.mgmt.thermal.air", &[("c", three(map.air).into())]) } else if !map.case.is_empty() { map.case.clone() } else { map.net.clone() }, c("dim"))];
     let ticks = map.legend();
     let mut wide = 0f32;
@@ -282,12 +308,25 @@ mod tests {
         assert_eq!(m.marks[1..].iter().map(|k| m.mark(k)).collect::<Vec<_>>(), ["U3 8.4 W > 2 W", "C2 -12 V < -1 V", "VCC 500 mV"]);
     }
     #[test] fn netmap_is_of_the_live_board_alone() {
-        for (k, on) in [("0|/p/b.kicad_pcb", true), ("5|/p/b.kicad_pcb", true), ("1|/p/b.kicad_sch", false), ("0|/p/b.kicad_pcb|diff\nHEAD", false), ("", false)] { assert_eq!(fits(k), on, "{k}") }
+        let m = Rc::new(Map::read(&answer("voltage")).unwrap());
+        for (k, is) in [("0|/p|", true), ("5|/p|/p/b.kicad_pcb", true), ("1|/p|", false), ("0|/p|diff\nHEAD", false), ("", false)] { assert_eq!(on(&m, k).is_some(), is, "{k}") }
+    }
+    #[test] fn netmap_of_a_case_has_each_sheet_in_amps() {
+        let (mut v, mut s) = (answer("current"), answer("current"));
+        s["sheet"] = json!("/p/b.kicad_sch"); s["unit"] = json!("A"); s["main"] = json!(true); v["sheets"] = json!([s]);
+        let m = Rc::new(Map::read(&v).unwrap());
+        let sheet = on(&m, "1|/p|").unwrap();
+        for k in ["1|/p|/p/b.kicad_sch", "1|/p|b.kicad_sch"] { assert!(Rc::ptr_eq(&on(&m, k).unwrap(), &sheet), "{k}") }
+        assert_eq!((sheet.value(0.25), m.value(0.25)), ("250 mA".into(), "0.25 A/mm²".into()));
+        assert_eq!(sheet.wires().count(), 0, "outlines of three points are arrows");
+        assert!(on(&m, "1|/p|/p/other.kicad_sch").is_none() && on(&m, "1|/p|diff\nHEAD").is_none());
+        assert!(Rc::ptr_eq(&on(&m, "0|/p|").unwrap(), &m));
     }
     #[test] fn netmap_names_do_not_cover_each_other() {
         let mut taken = vec![];
         assert_eq!(place((100., 100.), (50., 16.), 400., &mut taken), (113., 92.));
         assert_eq!(place((380., 50.), (50., 16.), 400., &mut taken), (317., 42.), "to the left at the edge");
+        assert_eq!((over((200., 200.), (50., 16.), 400., &mut taken), over((200., 200.), (50., 16.), 400., &mut taken)), ((175., 178.), (175., 206.)), "over the wire, then under it");
         for i in 0..12 { place((100. + i as f32, 100. + (i * 5 % 7) as f32), (120., 16.), 400., &mut taken); }
         for (i, a) in taken.iter().enumerate() { for b in &taken[i + 1..] { assert!(a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1], "{a:?} covers {b:?}") } }
     }

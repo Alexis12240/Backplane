@@ -244,7 +244,7 @@ function netMapLegend(map: NetMap, light: boolean): HTMLElement {
     el.textContent = text;
     box.appendChild(el);
   };
-  line("bp-v-netmap-title", map.kind === "temperature" ? t("gpui.mgmt.power.map.temperature", "Estimated temperature") : map.kind === "voltage" ? (map.case ? t("gpui.mgmt.cases.at", "Volts at each point") : t("gpui.mgmt.power.map.lost", "Volts lost")) : t("gpui.mgmt.power.map.density", "Current density"));
+  line("bp-v-netmap-title", map.kind === "temperature" ? t("gpui.mgmt.power.map.temperature", "Estimated temperature") : map.kind === "voltage" ? (map.case ? t("gpui.mgmt.cases.at", "Volts at each point") : t("gpui.mgmt.power.map.lost", "Volts lost")) : map.unit === "A" ? t("gpui.mgmt.cases.wires", "Current in each wire") : t("gpui.mgmt.power.map.density", "Current density"));
   line("bp-v-netmap-net", map.kind === "temperature" ? t("gpui.mgmt.thermal.air", "Air at {c} °C", { c: threeDigits(map.ambient_c ?? 0) }) : map.case ?? map.net);
   const colors = light ? map.colors.light : map.colors.dark;
   const scale = document.createElement("div"), ramp = document.createElement("div");
@@ -357,9 +357,9 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     filmSlot.replaceChildren(bar.el);
   }
   function drawNetMap(): void {
-    const on = !!netMap && !!plot2d && (page === "board" || page === "split");
-    plot2d?.setNetMap(on ? netMap : null);
-    legendSlot.replaceChildren(...(on && netMap ? [netMapLegend(netMap, isLight())] : []));
+    plot2d?.setNetMap(page === "board" || page === "schematic" || page === "split" ? netMap : null);
+    const on = plot2d?.netMapShown() ?? null;
+    legendSlot.replaceChildren(...(on ? [netMapLegend(on, isLight())] : []));
   }
 
   stageWrap.append(stage, overlayEl, layersPop, infoEl, legendSlot, filmSlot);
@@ -1730,6 +1730,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
             const frame = decodeBloodFfiSceneFrame(payload, `blood:${docPath}`);
             liveFrame = frame;
             plot2d.setFrame(frame);
+            if (netMap) drawNetMap();
             if (kicadEditor) kicadEditor.root.dataset.live = "1";
             setOverlay("none");
           }
@@ -2220,6 +2221,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
       }
       liveFrame = null;
       plot2d.setFrame(frame);
+      if (netMap) drawNetMap();
       void relight();
       const present = plot2d.presentMask();
       if (present !== layerPresent && isLayerPage(page)) {

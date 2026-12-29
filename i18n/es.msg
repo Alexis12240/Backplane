@@ -5685,6 +5685,7 @@ gpui.mgmt.cases.left = {net} no se dibuja: {why}
 gpui.mgmt.cases.stale = El esquemático cambió después de esta simulación. Pide al agente que la repita.
 gpui.mgmt.cases.assumed = Simulado, no medido: estado estable, solo con las piezas que tienen modelo. Una pieza fuera de su límite se muestra como si siguiera funcionando.
 gpui.mgmt.cases.at = Voltaje en cada punto
+gpui.mgmt.cases.wires = Corriente en cada cable
 gpui.mgmt.cases.fault = Fallo: {what}
 gpui.mgmt.thermal.title = Temperatura estimada de la tarjeta
 gpui.mgmt.thermal.hottest = Punto más caliente

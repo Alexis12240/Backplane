@@ -178,16 +178,9 @@ pub fn row(case: &Value, r: &Solved, base: Option<&Value>, stale: bool) -> Value
         "tone": if stale { "faint" } else if past > 0 { "bad" } else { "" }})
 }
 
-/// The case's map, on the colours all of the project's cases share. `marks`: where the fault is, each net's volts, and each part past a limit.
-pub fn draw(cases: &[(&Value, Arc<Solved>)], name: &str, kind: Kind) -> Option<Value> {
-    fn fields(s: &Solved) -> impl Iterator<Item = &Field> { s.nets.iter().filter_map(|n| n.1.as_ref().ok()?.1.as_ref()) }
-    let (case, one) = cases.iter().find(|c| c.0["case"] == name)?;
-    let range = Range::of(cases.iter().flat_map(|c| fields(&c.1)));
-    let of: Vec<&Field> = fields(one).collect();
-    if of.is_empty() { return None }
-    let mut v = map::draw_circuit(&of, kind, range);
+/// The marks every map of a case has: where the fault is, and each part past a limit. `place`: where a part is on the map, None when it is not.
+pub(super) fn marks(case: &Value, place: impl Fn(&str) -> Option<[i64; 2]>) -> Vec<Value> {
     let mut marks: Vec<Value> = vec![];
-    let place = |r: &str| one.places.get(r).copied();
     let faults: Vec<&str> = list(case, "fault").filter_map(Value::as_str).collect();
     for r in &faults { if let Some(at) = place(r) { marks.push(json!({"at": at, "pad": r, "fault": true})) } }
     let mut named = BTreeSet::new();
@@ -197,6 +190,18 @@ pub fn draw(cases: &[(&Value, Arc<Solved>)], name: &str, kind: Kind) -> Option<V
         let most = if l["least"].as_f64().is_some_and(|m| l["value"].as_f64().is_some_and(|v| v < m)) { l["least"].clone() } else { l["most"].clone() };
         marks.push(json!({"at": at, "pad": r, "over": l["value"], "limit": most, "unit": l["unit"]}));
     }
+    marks
+}
+
+/// The case's map, on the colours all of the project's cases share. `marks`: where the fault is, each net's volts, and each part past a limit.
+pub fn draw(cases: &[(&Value, Arc<Solved>)], name: &str, kind: Kind) -> Option<Value> {
+    fn fields(s: &Solved) -> impl Iterator<Item = &Field> { s.nets.iter().filter_map(|n| n.1.as_ref().ok()?.1.as_ref()) }
+    let (case, one) = cases.iter().find(|c| c.0["case"] == name)?;
+    let range = Range::of(cases.iter().flat_map(|c| fields(&c.1)));
+    let of: Vec<&Field> = fields(one).collect();
+    if of.is_empty() { return None }
+    let mut v = map::draw_circuit(&of, kind, range);
+    let mut marks = marks(case, |r| one.places.get(r).copied());
     // a net's volts, or the amps through it, by the pad the most goes through
     for (n, a) in &one.nets {
         if !matches!(a, Ok((_, Some(_)))) { continue }

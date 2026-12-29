@@ -20,6 +20,8 @@ export interface NetMapMark {
   over?: number;
   limit?: number;
   unit?: string;
+  /** A wire's number: it stands over the wire, with no ring. */
+  over_wire?: boolean;
 }
 
 export interface NetMap {
@@ -41,11 +43,22 @@ export interface NetMap {
    * instead: a PNG in base64, and its left, top, right and bottom in micrometres. */
   layers: Array<{ layer: number; name: string; steps: Array<[number, number[][]]>; png?: string; box?: [number, number, number, number]; pic?: HTMLImageElement }>;
   marks: NetMapMark[];
+  /** What the numbers are in when the kind alone does not say: amps along a schematic's wires, which have no copper to be dense in. */
+  unit?: string;
+  /** Of a case: the same for each sheet of the schematic, whose file is `sheet`. */
+  sheets?: NetMap[];
+  sheet?: string;
+  /** Whether it is the root sheet, which a plot of no named file is. */
+  main?: boolean;
 }
 
-/** Whether a plot is the live board, which a map is of: not a schematic, Gerbers or a comparison. */
-export function mapFits(key: string): boolean {
-  return /^[05]\|/.test(key) ? !key.includes("|diff\n") : key.startsWith("blood:") && key.endsWith(".kicad_pcb");
+/** What a map paints on a plot: itself on the live board, a case's map of the sheet on that sheet of the schematic, nothing on Gerbers or a comparison. */
+export function mapOn(map: NetMap | null, key: string): NetMap | null {
+  const m = /^(?:([015])\|([^|]*)\||blood:)(.*)$/s.exec(key);
+  if (!map || !m || key.includes("|diff\n")) return null;
+  const [, kind, root, file] = m;
+  if (kind ? kind !== "1" : file!.endsWith(".kicad_pcb")) return map;
+  return map.sheets?.find((s) => file ? s.sheet === file || s.sheet === `${root}/${file}` : s.main) ?? null;
 }
 
 /** The map's layers in the order to paint them: the back first, the lifted one last, hidden ones not at all. A map that lets the board through is
@@ -68,7 +81,7 @@ export async function readPictures(map: NetMap): Promise<NetMap> {
 
 export function mapValue(map: NetMap, v: number): string {
   if (map.kind === "temperature") return `${threeDigits(v)} °C`;
-  return map.kind === "voltage" ? inUnit(v, "V") : `${threeDigits(v)} A/mm²`;
+  return map.kind === "voltage" ? inUnit(v, "V") : map.unit === "A" ? inUnit(v, "A") : `${threeDigits(v)} A/mm²`;
 }
 
 /** What stands beside the legend's ramp: the foot of one that does not begin at zero holds all that is less, too. */
@@ -83,7 +96,7 @@ export function markText(map: NetMap, m: NetMapMark): string {
   if (map.kind === "temperature") return `${m.pad ?? ""} ≈ ${Math.round(m.celsius ?? m.peak ?? 0)} °C`.trim();
   if (typeof m.peak === "number") return mapValue(map, m.peak);
   if (m.source) return m.pad ?? "";
-  return `${m.pad ?? ""} ${map.kind === "voltage" ? inUnit(m.volts ?? 0, "V") : inUnit(m.amps ?? 0, "A")}`;
+  return `${m.pad ?? ""} ${map.kind === "voltage" ? inUnit(m.volts ?? 0, "V") : inUnit(m.amps ?? 0, "A")}`.trimStart();
 }
 
 type Box = [number, number, number, number];
@@ -99,6 +112,20 @@ export function placeName(x: number, y: number, w: number, h: number, width: num
   }
   taken.push([at[0], at[1], at[0] + w, at[1] + h]);
   return at;
+}
+/** Where a wire's number goes: over the middle of the wire, or under it, else as a name. */
+export function placeOver(x: number, y: number, w: number, h: number, width: number, taken: Box[]): [number, number] {
+  const a = x - w / 2, b = [y - h - 6, y + 6].find(b => a >= 0 && a + w <= width && !taken.some(t => a < t[2] && a + w > t[0] && b < t[3] && b + h > t[1]));
+  if (b === undefined) return placeName(x, y, w, h, width, taken);
+  taken.push([a, b, a + w, b + h]);
+  return [a, b];
+}
+/** The box of each outline of a sheet but the arrows. */
+export function mapWires(map: NetMap): Box[] {
+  return map.layers.flatMap(l => l.steps).flatMap(s => s[1]).filter(r => r.length > 6).map(r => {
+    const xs = r.filter((_, i) => i % 2 === 0), ys = r.filter((_, i) => i % 2 === 1);
+    return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+  });
 }
 const paths = new WeakMap<object, Path2D>();
 function pathOf(step: [number, number[][]]): Path2D {
@@ -141,22 +168,25 @@ export function paintNetMap(ctx: CanvasRenderingContext2D, map: NetMap, layers: 
   ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
   ctx.textBaseline = "middle";
   const on = map.marks.map(m => ({ m, x: (m.at[0] - cx) * scale + halfW, y: (m.at[1] - cy) * scale + halfH, ink: m.fault || typeof m.over === "number" ? bad : plain }))
-    .filter(p => p.x >= -20 && p.y >= -20 && p.x <= halfW * 2 + 20 && p.y <= halfH * 2 + 20);
-  const taken: Box[] = on.map(({ m, x, y }) => { const r = m.fault ? 11 : 6; return [x - r, y - r, x + r, y + r]; });
+    .filter(p => p.x >= -20 && p.y >= -20 && p.x <= halfW * 2 + 20 && p.y <= halfH * 2 + 20)
+    .sort((a, b) => Number(!!b.m.over_wire) - Number(!!a.m.over_wire)); // (the wires' numbers first: the rest goes where they and the wires leave room)
+  const taken: Box[] = on.filter(p => !p.m.over_wire).map(({ m, x, y }) => { const r = m.fault ? 11 : 6; return [x - r, y - r, x + r, y + r]; });
+  if (map.sheet) for (const [x0, y0, x1, y1] of mapWires(map)) taken.push([(x0 - cx) * scale + halfW, (y0 - cy) * scale + halfH, (x1 - cx) * scale + halfW, (y1 - cy) * scale + halfH]);
   const names = on.map(({ m, x, y }) => {
     const text = markText(map, m), w = ctx.measureText(text).width + 8;
-    return { text, w, at: placeName(x, y, w, 16, halfW * 2, taken) };
+    return { text, w, at: (m.over_wire ? placeOver : placeName)(x, y, w, 16, halfW * 2, taken) };
   });
   // a name that had to move away is tied to its ring; the ties lie under the rings, the rings under the names
   ctx.lineWidth = 1;
-  on.forEach(({ x, y, ink }, i) => {
+  on.forEach(({ m, x, y, ink }, i) => {
     const { w, at } = names[i]!, mid = at[1] + 8;
-    if (Math.abs(mid - y) <= 1) return;
+    if (Math.abs(mid - y) <= (m.over_wire ? 16 : 1)) return;
     ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(at[0] > x ? at[0] : at[0] + w, mid);
     ctx.strokeStyle = ink; ctx.stroke();
   });
   ctx.lineWidth = 2;
   for (const { m, x, y, ink } of on) {
+    if (m.over_wire) continue;
     ctx.beginPath();
     ctx.arc(x, y, m.fault ? 9 : 5, 0, Math.PI * 2);
     ctx.fillStyle = m.source ? ink : plate;
