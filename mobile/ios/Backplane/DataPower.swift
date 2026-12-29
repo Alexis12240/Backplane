@@ -45,6 +45,8 @@ final class PowerState {
 private func ink(_ tone: String, _ plain: Color) -> Color {
     switch tone { case "ok": BackplaneDesign.ok; case "warn": BackplaneDesign.warn; case "bad": BackplaneDesign.bad; case "faint": BackplaneDesign.faint; case "dim": BackplaneDesign.dim; default: plain }
 }
+/// A sentence of the hub's, in the person's language.
+private func told(_ o: JObject?, _ k: String) -> String { let words = Power.str(o, k); return Tr.t(words) }
 /// One of a list's rows, by its name.
 private struct Item: Identifiable { let id: String; let o: JObject }
 private func items(_ rows: [JObject], _ k: String) -> [Item] { rows.map { Item(id: Power.str($0, k), o: $0) } }
@@ -201,7 +203,7 @@ struct DataPowerPanel: View {
             Button(Tr.k("common.remove")) { forget(of, name) }.buttonStyle(DButton(compact: true)).accessibilityIdentifier("mgmt.power.forget") }
     }
     @ViewBuilder private func most(_ m: JObject?) -> some View {
-        if let m { Say(Tr.gpui_mgmt_power_most(what: Tr.t(Power.str(m, "what")), amps: Power.unit(Power.num(m, "amps"), "A"), limit: Power.unit(Power.num(m, "limit_amps"), "A"))) }
+        if let m { Say(Tr.gpui_mgmt_power_most(what: told(m, "what"), amps: Power.unit(Power.num(m, "amps"), "A"), limit: Power.unit(Power.num(m, "limit_amps"), "A"))) }
     }
 
     // MARK: nets
@@ -256,7 +258,7 @@ struct DataPowerPanel: View {
     }
     @ViewBuilder private func before(_ w: JObject?) -> some View {
         if let n = Power.numbers(w) { Say(Tr.gpui_mgmt_power_compare_before(drop: n[0], loss: n[1], load: n[2])) }
-        else if !Power.str(w, "reason").isEmpty { Say(Tr.gpui_mgmt_power_compare_reason(reason: Tr.t(Power.str(w, "reason")))) }
+        else if !Power.str(w, "reason").isEmpty { Say(Tr.gpui_mgmt_power_compare_reason(reason: told(w, "reason"))) }
     }
 
     // MARK: temperature
@@ -267,7 +269,7 @@ struct DataPowerPanel: View {
             if status == "estimated" { Button(Tr.k("gpui.mgmt.power.map")) { st.toggle(want, client) }.buttonStyle(DButton(primary: st.want == want, compact: true)).accessibilityIdentifier("mgmt.power.map.temperature") }
         }
         VStack(alignment: .leading, spacing: 4) {
-            if status == "estimated" { boardHeat(b) } else if status == "error" { Say(Tr.t(Power.str(b, "reason")), BackplaneDesign.bad) } else { Say(Power.lacks(b), BackplaneDesign.faint) }
+            if status == "estimated" { boardHeat(b) } else if status == "error" { Say(told(b, "reason"), BackplaneDesign.bad) } else { Say(Power.lacks(b), BackplaneDesign.faint) }
         }.padding(.horizontal, 12).padding(.vertical, 8)
         DLine()
     }
@@ -365,7 +367,7 @@ struct DataPowerPanel: View {
             Group {
                 most(Power.obj(r, "copper"))
                 if over > 0 { Say(Tr.gpui_mgmt_power_over(n: over), BackplaneDesign.warn) }
-                ForEach(items(Power.objs(r, "left_out"), "net")) { Say(Tr.gpui_mgmt_cases_left(net: $0.id, why: Tr.t(Power.str($0.o, "why"))), BackplaneDesign.warn) }
+                ForEach(items(Power.objs(r, "left_out"), "net")) { Say(Tr.gpui_mgmt_cases_left(net: $0.id, why: told($0.o, "why")), BackplaneDesign.warn) }
                 if !says.isEmpty { Say(Tr.t(says)) }
                 Say(Tr.k("gpui.mgmt.cases.assumed"), BackplaneDesign.faint)
                 foot("case", name)
