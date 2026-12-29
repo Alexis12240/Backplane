@@ -67,13 +67,11 @@ fn previewBlur(px : vec2<i32>, axis : vec2<i32>, center : vec3<f32>) -> vec3<f32
 fn fs_accum(in : VsOut) -> @location(0) vec4<f32> {
     let px = vec2<i32>(clamp(in.uv * vec2<f32>(uPost.width, uPost.height),
                              vec2<f32>(0.0), vec2<f32>(uPost.width - 1.0, uPost.height - 1.0)));
-    let cur = textureLoad(tCurrent, px, 0);
-    if (uPost.sampleIndex <= 1.5) {
-        if (uPost.filterMode == 1.0 && cur.a > 0.99) {
-            return vec4<f32>(previewBlur(px, vec2<i32>(1,0), cur.rgb), cur.a);
-        }
-        return cur;
+    var cur = textureLoad(tCurrent, px, 0);
+    if (uPost.filterMode == 1.0 && cur.a > 0.99) {
+        cur = vec4<f32>(previewBlur(px, vec2<i32>(1,0), cur.rgb), cur.a);
     }
+    if (uPost.sampleIndex <= 1.5) { return cur; }
     let prev = textureLoad(tHistory, px, 0);
     let w = 1.0 / uPost.sampleIndex;
     return mix(prev, cur, w);
@@ -154,7 +152,8 @@ fn fs_tonemap(in : VsOut) -> @location(0) vec4<f32> {
         // Filter in a compressed domain so a subpixel glint can't wash out its neighbours.
         let avg = (sqrt(n.rgb) + sqrt(s.rgb) + sqrt(w.rgb) + sqrt(e.rgb)) * 0.25;
         hdr = mix(hdr, avg * avg * expMult, weight);
-
+    }
+    if (uPost.filterMode == 1.0 && hdrSample.a > 0.99) {
         hdr = previewBlur(px, vec2<i32>(0,1), hdr / expMult) * expMult;
     }
 
@@ -173,7 +172,7 @@ fn fs_tonemap(in : VsOut) -> @location(0) vec4<f32> {
     // A finite set of aperture samples leaves copies of bright edges
     // roughly R/sqrt(N) pixels apart. Reconstruct only those sparse areas.
     // Fade out as sampling converges and protect in-focus neighbours.
-    if (uPost.sampleIndex >= 4.0 && hdrSample.a > 0.99 && uPost.coc.x != 0.0) {
+    if (uPost.filterMode != 1.0 && uPost.sampleIndex >= 4.0 && hdrSample.a > 0.99 && uPost.coc.x != 0.0) {
         let depth = textureLoad(tDepth, px, 0);
         let coc = abs(depth * uPost.coc.x + uPost.coc.y);
         let spacing = coc * inverseSqrt(uPost.sampleIndex);

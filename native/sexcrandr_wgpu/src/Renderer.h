@@ -28,6 +28,9 @@ struct CameraState {
     bool autoFocus = true;
     float focusDistanceM = 0.24f;
     float focusOffsetMm = 0.0f;
+    // From here on in the iris closes (see lensRadius): a fixed one blurs a close view away. 0 = never.
+    float lensFromM = 0.0f;
+    bool onSurface = false; // the target was put on what is looked at, and the focus is on it
     bool ortho = false;
 
     bool operator==(const CameraState& o) const {
@@ -35,7 +38,8 @@ struct CameraState {
                targetOffset.x == o.targetOffset.x && targetOffset.y == o.targetOffset.y &&
                targetOffset.z == o.targetOffset.z && focalLengthMm == o.focalLengthMm && fstop == o.fstop &&
                dofEnabled == o.dofEnabled && autoFocus == o.autoFocus && focusDistanceM == o.focusDistanceM &&
-               focusOffsetMm == o.focusOffsetMm && ortho == o.ortho;
+               focusOffsetMm == o.focusOffsetMm && lensFromM == o.lensFromM &&
+               onSurface == o.onSurface && ortho == o.ortho;
     }
 };
 
@@ -121,6 +125,10 @@ class DeferredRenderer {
     // Build/rebuild Stage 2 BVH when board flip changes.
     bool pollBvh(const WgpuContext& ctx, bool flipBack);
     void ensureBvhForFlip(const WgpuContext& ctx, bool flipBack);
+
+    // How far along `dir` the scene is from `eye`, in lengths of `dir`; 0 where there is nothing.
+    // Until the BVH is there, or with the parts hidden, the board's own plane answers.
+    float depthAlong(Vec3 eye, Vec3 dir, bool flipBack, bool parts) const;
 
     // Accessors for UI / picking
     const SceneBvh& bvh() const { return mBvh; }
