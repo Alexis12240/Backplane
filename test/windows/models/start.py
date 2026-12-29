@@ -61,5 +61,14 @@ scene = prepare("prepare, first time")
 prepare("prepare, made already")
 serve("renderer, first time", scene)
 serve("renderer, second time", scene)
-for i in range(4):
-    prepare(f"prepare, made anew {i + 1}", "--force")
+# where no model is found the parts' export ends about when the board's does
+text = board.read_text(encoding="utf-8").replace("3DMODEL_DIR}/", "3DMODEL_DIR}/none/")
+bare = board.parent.parent / "bare" / board.name
+bare.parent.mkdir()
+bare.write_text(text, encoding="utf-8")
+now, board = board, bare
+new = app / "sexcrandr-py"
+print("made anew without models, now:", sum(prepare(f"{i}", "--force") is None for i in range(8)), "of 8 failed", flush=True)
+new.rename(app / "new-py")
+(app / "old-py").rename(new)
+print("made anew without models, before:", sum(prepare(f"{i}", "--force") is None for i in range(8)), "of 8 failed", flush=True)

@@ -48,6 +48,7 @@ jobs:
         run: |
           choco install kicad -y --no-progress | tail -2
           scripts/windows-redist.sh app; cp app/msvcp140.dll app/sexcrandr-venv/Scripts/; rm -rf app/sexcrandr-py; cp -r deploy/sexcrandr app/sexcrandr-py
+          cp -r deploy/sexcrandr app/old-py; sed -i 's/^        parts_dir = tmp_dir .*/        parts_dir = tmp_dir/; /^        parts_dir.mkdir()/d; s/^        shutil.rmtree(parts_dir.*/        raw_comp_glb.unlink(missing_ok=True)/' app/old-py/kicad_mcp/sexcrandr/prepare.py
           git clone -q --depth 1 --branch 10.0.0 --filter=blob:none --sparse https://gitlab.com/kicad/code/kicad.git kc; git -C kc sparse-checkout set demos/pic_programmer
           df -h /c /d
           app/sexcrandr-venv/Scripts/python.exe -I -X utf8 test/windows/models/start.py app kc/demos/pic_programmer/pic_programmer.kicad_pcb "$(ls "/c/Program Files/KiCad"/*/bin/kicad-cli.exe | tail -1)"
