@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -61,12 +62,14 @@ class WgpuContext {
                             const char* label = nullptr) const;
 
     // Synchronous GPU readback helpers (for headless PNG export & OIDN denoising)
-    std::vector<uint8_t> readTextureRGBA8(WGPUTexture tex, uint32_t w, uint32_t h) const;
+    // `screen`: opaque and in a window's order of bytes, BGRA.
+    std::vector<uint8_t> readTextureRGBA8(WGPUTexture tex, uint32_t w, uint32_t h, bool screen = false) const;
     std::vector<float> readTextureRGBA32F(WGPUTexture tex, uint32_t w, uint32_t h) const;
 
     // Optional Intel OIDN denoise on linear RGB32F beauty (+ optional albedo & normal AOVs).
     static bool denoiseOidn(std::vector<float>& beautyRgb, const std::vector<float>* albedoRgb,
-                            const std::vector<float>* normalRgb, uint32_t w, uint32_t h);
+                            const std::vector<float>* normalRgb, uint32_t w, uint32_t h,
+                            const std::atomic<bool>* stop = nullptr);
 
     WGPUInstance instance = nullptr;
     WGPUAdapter adapter = nullptr;
@@ -77,6 +80,10 @@ class WgpuContext {
     uint32_t surfaceWidth = 0;
     uint32_t surfaceHeight = 0;
     std::string adapterName;
+
+  private:
+    mutable WGPUBuffer mReadback = nullptr; // kept between the pictures of a session: making one this large each time costs as much as reading it
+    mutable size_t mReadbackBytes = 0;
 };
 
 #ifdef __APPLE__

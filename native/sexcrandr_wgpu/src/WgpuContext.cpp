@@ -260,6 +260,7 @@ void WgpuContext::resizeSurface(int width, int height) {
 
 void WgpuContext::shutdown() {
     if (surface) { wgpuSurfaceUnconfigure(surface); wgpuSurfaceRelease(surface); surface = nullptr; }
+    if (mReadback) { wgpuBufferRelease(mReadback); mReadback = nullptr; mReadbackBytes = 0; }
     if (queue) { wgpuQueueRelease(queue); queue = nullptr; }
     if (device) { wgpuDeviceRelease(device); device = nullptr; }
     if (adapter) { wgpuAdapterRelease(adapter); adapter = nullptr; }
@@ -510,14 +511,19 @@ WGPUBuffer WgpuContext::createBuffer(const void* data, size_t sizeBytes, WGPUBuf
     return buf;
 }
 
-std::vector<uint8_t> WgpuContext::readTextureRGBA8(WGPUTexture tex, uint32_t w, uint32_t h) const {
+std::vector<uint8_t> WgpuContext::readTextureRGBA8(WGPUTexture tex, uint32_t w, uint32_t h, bool screen) const {
     const uint32_t bytesPerRow = ((w * 4) + 255u) & ~255u;
     const size_t totalBytes = static_cast<size_t>(bytesPerRow) * h;
 
-    WGPUBufferDescriptor bd{};
-    bd.size = totalBytes;
-    bd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
-    WGPUBuffer staging = wgpuDeviceCreateBuffer(device, &bd);
+    if (mReadbackBytes != totalBytes) {
+        if (mReadback) wgpuBufferRelease(mReadback);
+        WGPUBufferDescriptor bd{};
+        bd.size = totalBytes;
+        bd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+        mReadback = wgpuDeviceCreateBuffer(device, &bd);
+        mReadbackBytes = totalBytes;
+    }
+    WGPUBuffer staging = mReadback;
 
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(device, nullptr);
     WGPUTexelCopyTextureInfo src{}; src.texture = tex; src.aspect = WGPUTextureAspect_All;
@@ -545,11 +551,21 @@ std::vector<uint8_t> WgpuContext::readTextureRGBA8(WGPUTexture tex, uint32_t w, 
     if (mw.status == WGPUMapAsyncStatus_Success) {
         const auto* mapped = static_cast<const uint8_t*>(wgpuBufferGetConstMappedRange(staging, 0, totalBytes));
         for (uint32_t y = 0; y < h; ++y) {
-            std::memcpy(&out[static_cast<size_t>(y) * w * 4], &mapped[static_cast<size_t>(y) * bytesPerRow], w * 4);
+            uint8_t* to = &out[static_cast<size_t>(y) * w * 4];
+            const uint8_t* from = &mapped[static_cast<size_t>(y) * bytesPerRow];
+            if (!screen) {
+                std::memcpy(to, from, w * 4);
+                continue;
+            }
+            for (uint32_t x = 0; x < w; ++x) {
+                uint32_t p;
+                std::memcpy(&p, from + x * 4, 4);
+                p = 0xff000000u | (p & 0x0000ff00u) | ((p & 0xffu) << 16) | ((p >> 16) & 0xffu);
+                std::memcpy(to + x * 4, &p, 4);
+            }
         }
         wgpuBufferUnmap(staging);
     }
-    wgpuBufferRelease(staging);
     return out;
 }
 
@@ -598,7 +614,8 @@ std::vector<float> WgpuContext::readTextureRGBA32F(WGPUTexture tex, uint32_t w, 
 }
 
 bool WgpuContext::denoiseOidn(std::vector<float>& beautyRgb, const std::vector<float>* albedoRgb,
-                              const std::vector<float>* normalRgb, uint32_t w, uint32_t h) {
+                              const std::vector<float>* normalRgb, uint32_t w, uint32_t h,
+                              const std::atomic<bool>* stop) {
 #ifdef SEXCRANDR_HAS_OIDN
 #ifndef _WIN32
     setenv("HWLOC_HIDE_ERRORS", "2", 0);
@@ -614,6 +631,8 @@ bool WgpuContext::denoiseOidn(std::vector<float>& beautyRgb, const std::vector<f
             bool hasAlb = false, hasNrm = false;
         };
         static OidnCache cache;
+        static const std::atomic<bool>* asked; // read while the filter works, one at a time
+        asked = stop;
 
         const bool wantAlb = albedoRgb && albedoRgb->size() == static_cast<size_t>(w) * h * 3;
         const bool wantNrm = normalRgb && normalRgb->size() == static_cast<size_t>(w) * h * 3;
@@ -636,6 +655,7 @@ bool WgpuContext::denoiseOidn(std::vector<float>& beautyRgb, const std::vector<f
             cache.filter.setImage("output", cache.outBuf, oidn::Format::Float3, w, h);
             cache.filter.set("hdr", true);
             cache.filter.set("cleanAux", true);
+            cache.filter.setProgressMonitorFunction([](void*, double) { return !(asked && asked->load(std::memory_order_relaxed)); });
             cache.filter.commit();
             cache.w = w; cache.h = h;
             cache.hasAlb = wantAlb; cache.hasNrm = wantNrm;
@@ -647,7 +667,9 @@ bool WgpuContext::denoiseOidn(std::vector<float>& beautyRgb, const std::vector<f
         cache.filter.execute();
 
         const char* err = nullptr;
-        if (cache.dev.getError(err) != oidn::Error::None) {
+        const auto error = cache.dev.getError(err);
+        if (error == oidn::Error::Cancelled) return false;
+        if (error != oidn::Error::None) {
             std::cerr << "[OIDN] Error: " << (err ? err : "unknown") << "\n";
             cache = OidnCache{};
             return false;

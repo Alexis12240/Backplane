@@ -1,5 +1,6 @@
 #include "ImGuiWgpu.h"
 #include "NativeDialogs.h"
+#include "Outlet.h"
 #include "VecMath.h"
 #include "Renderer.h"
 #include "SceneConfig.h"
@@ -143,11 +144,23 @@ void applyShotPreset(CameraState& cam, Json& s, const Json& schema, std::string 
     };
 }
 
+// `background 0|1|RRGGBB`: the dark studio, the light one, or the light one painted in a colour.
+bool backgroundCommand(Json& s, const std::string& line) {
+    if (line.rfind("background ", 0) != 0) return false;
+    const std::string v = line.substr(11);
+    const bool hex = v.size() == 6 && v.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos;
+    if (!hex && v != "0" && v != "1") return true;
+    s["bg"] = v == "0" ? 0 : 1;
+    s["bgColor"] = hex ? static_cast<int>(std::stoul(v, nullptr, 16)) : -1;
+    return true;
+}
+
 RenderSettings settingsFromJson(const Json& s, const Json& schema, const SceneManifest& manifest,
                                 const std::filesystem::path& assetsDir,
                                 const WgpuContext& ctx, DeferredRenderer& renderer) {
     RenderSettings rs;
     rs.bgMode = s.value("bg", 0);
+    rs.bgColor = s.value("bgColor", -1);
     rs.hdriIndex = s.value("hdri", 0);
     rs.toneMode = s.value("tone", 0);
     rs.flipBack = s.value("flip", false);
@@ -338,31 +351,76 @@ void warmUp(const WgpuContext& ctx, DeferredRenderer& renderer, const Json& sche
 // followed by that many bytes of JPEG. The hub relays both to a browser.
 // With --raw (a window on this machine) the header says `raw` and the bytes are
 // the picture's opaque BGRA pixels. A renderer without it goes on with JPEG.
-void writeFrame(std::vector<uint8_t> rgba, uint32_t w, uint32_t h, uint32_t samples,
-                const CameraState& cam, const std::string& shot, bool raw) {
-    if (raw) {
-        for (size_t i = 0; i + 3 < rgba.size(); i += 4) {
-            std::swap(rgba[i], rgba[i + 2]);
-            rgba[i + 3] = 255;
+void showFrame(Outlet& out, std::vector<uint8_t> pixels, uint32_t w, uint32_t h, uint32_t samples,
+               const CameraState& cam, const std::string& shot, bool raw) {
+    out.show([pixels = std::move(pixels), w, h, samples, ortho = cam.ortho, shot, raw]() mutable {
+        std::vector<uint8_t> bytes;
+        if (raw) {
+            bytes = std::move(pixels);
+        } else {
+            bytes.reserve(w * h / 4);
+            stbi_write_jpg_to_func([](void* to, void* from, int len) {
+                auto* first = static_cast<uint8_t*>(from);
+                static_cast<std::vector<uint8_t>*>(to)->insert(
+                    static_cast<std::vector<uint8_t>*>(to)->end(), first, first + len);
+            }, &bytes, static_cast<int>(w), static_cast<int>(h), 4, pixels.data(), samples ? 92 : 78);
         }
-        std::cout << "raw " << rgba.size() << ' ' << w << ' ' << h << ' ' << samples << ' '
-                  << (cam.ortho ? 1 : 0) << ' ' << shot << '\n';
-        std::cout.write(reinterpret_cast<const char*>(rgba.data()), static_cast<std::streamsize>(rgba.size()));
-        std::cout.flush();
-        return;
-    }
-    std::vector<uint8_t> jpeg;
-    jpeg.reserve(w * h / 4);
-    stbi_write_jpg_to_func([](void* out, void* bytes, int len) {
-        auto* first = static_cast<uint8_t*>(bytes);
-        static_cast<std::vector<uint8_t>*>(out)->insert(
-            static_cast<std::vector<uint8_t>*>(out)->end(), first, first + len);
-    }, &jpeg, static_cast<int>(w), static_cast<int>(h), 4, rgba.data(), samples ? 92 : 78);
-    std::cout << "frame " << jpeg.size() << ' ' << w << ' ' << h << ' ' << samples << ' '
-              << (cam.ortho ? 1 : 0) << ' ' << shot << '\n';
-    std::cout.write(reinterpret_cast<const char*>(jpeg.data()), static_cast<std::streamsize>(jpeg.size()));
-    std::cout.flush();
+        std::ostringstream header;
+        header << (raw ? "raw " : "frame ") << bytes.size() << ' ' << w << ' ' << h << ' ' << samples << ' '
+               << (ortho ? 1 : 0) << ' ' << shot << '\n';
+        return std::pair(header.str(), std::move(bytes));
+    });
 }
+
+// How many samples a picture of a moving view gets: four where the card has the time, else one. What it had time for a moment ago is no
+// reason to try again at once: a picture in four samples between two in one is seen as a shake.
+class MovingSamples {
+  public:
+    uint32_t count() const { return mCount; }
+    void took(double ms) {
+        if (mCount == 1) {
+            if (ms >= mLimit) return;
+            mOne = ms;
+            mCount = kMovingSamples;
+        } else if (ms <= 16.0) {
+            mLate = 0;
+        } else if (++mLate == 4) {
+            mCount = 1;
+            mLate = 0;
+            mLimit = mOne * 0.7;
+        }
+    }
+    void rested() { mLimit = 5.0; mLate = 0; } // another view may be easier, and a card that slept is slow at first
+
+  private:
+    uint32_t mCount = 1;
+    int mLate = 0;
+    double mLimit = 5.0, mOne = 0.0;
+};
+
+// One movement, for the window's log: `pace PICTURES SECONDS LONGEST_MS DRAW_MS SAMPLES W H`. The longest is from a command to the picture
+// that answers it, so a hand that stops is not counted.
+struct Pace {
+    using Clock = std::chrono::steady_clock;
+    int pictures = 0;
+    double longest = 0, drawn = 0;
+    uint32_t samples = 0;
+    Clock::time_point first, last;
+    static double ms(Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); }
+    void add(Clock::time_point asked, Clock::time_point began, uint32_t n) {
+        last = Clock::now();
+        if (!pictures++) first = began;
+        longest = std::max(longest, ms(last - asked));
+        drawn += ms(last - began);
+        samples = n;
+    }
+    void say(uint32_t w, uint32_t h) {
+        if (pictures > 4)
+            std::cout << "pace " << pictures << ' ' << ms(last - first) / 1000 << ' ' << longest << ' ' << drawn / pictures << ' '
+                      << samples << ' ' << w << ' ' << h << std::endl;
+        *this = {};
+    }
+};
 
 // What the graphics card holds for this program, for a look at whether it grows.
 void sayHeld(const WgpuContext& ctx) {
@@ -394,9 +452,13 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
     applyShotPreset(cam, s, schema, cli.shot, manifest, aspect());
     renderer.resize(ctx, w, h);
 
-    bool moved = true, rested = false, tracing = false, done = false, relit = false;
-    uint32_t moving = 1; // samples a frame of a view in motion
-    auto lastInput = Clock::now();
+    Outlet out;
+    // No screen shows more than this many pictures.
+    constexpr auto kSoonest = std::chrono::milliseconds(6);
+    bool moved = true, rested = false, tracing = false, denoising = false, done = false, relit = false;
+    MovingSamples moving;
+    Pace pace;
+    auto lastInput = Clock::now(), asked = lastInput, lastBegan = lastInput - kSoonest;
     std::string lastOp;
     auto act = [&](const std::string& line) {
         std::istringstream in(line);
@@ -406,9 +468,14 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
         // A turn or a pan starts from what is in the middle.
         if ((op == "pan" || (op == "orbit" && cam.onSurface)) && op != lastOp)
             anchorCamera(cam, renderer, s, aspect(), 0.0f, 0.0f);
-        lastOp = op;
+        if (op != "look?") lastOp = op;
         if (op == "pick" && in >> x >> y) {
             std::cout << "picked " << pickPart(ctx, renderer, cam, s, aspect(), x, y) << std::endl;
+            return;
+        }
+        if (op == "look?") { // where the view stands, as `look` takes it
+            std::cout << "look " << cam.yawDeg << ' ' << cam.pitchDeg << ' ' << cam.rollDeg << ' ' << cam.distanceM << ' '
+                      << cam.targetOffset.x << ' ' << cam.targetOffset.y << ' ' << cam.targetOffset.z << std::endl;
             return;
         }
         if (op == "lit") {
@@ -417,7 +484,7 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
             if (!done) moved = true;
             return;
         }
-        if (heatCommand(renderer, line) || lookFrom(cam, s, manifest, aspect(), line)) {
+        if (heatCommand(renderer, line) || backgroundCommand(s, line) || lookFrom(cam, s, manifest, aspect(), line)) {
         } else if (op == "orbit" && in >> x >> y) {
             cam.yawDeg = std::remainder(cam.yawDeg - x * 0.35f, 360.0f);
             cam.pitchDeg = std::clamp(cam.pitchDeg + y * 0.30f, -89.5f, 89.5f);
@@ -429,8 +496,6 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
             s["exposure"] = std::clamp(x, -4.0f, 4.0f);
         } else if (op == "aperture" && in >> x && std::isfinite(x)) {
             s["aperture"] = std::clamp(x, 1.4f, 32.0f);
-        } else if (op == "background" && in >> x) {
-            s["bg"] = x == 1 ? 1 : 0;
         } else if (op == "pan" && in >> x >> y) {
             panCamera(cam, aspect(), x, y);
             s["shot"] = "custom";
@@ -478,8 +543,9 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
         } else {
             return;
         }
-        moved = true;
         lastInput = Clock::now();
+        if (!moved) asked = lastInput;
+        moved = true;
     };
 
     for (const auto& line : early) act(line);
@@ -491,27 +557,51 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
         const std::string shot = s.value("shot", std::string("custom"));
         const bool still = Clock::now() - lastInput > std::chrono::milliseconds(180);
         if (moved || (still && !rested)) {
-            const auto began = Clock::now();
-            const uint32_t samples = moved ? moving : software ? kMovingSamples : kRestingSamples;
+            // The picture before is still to leave, or it is too soon: what is asked for meanwhile goes into this one.
+            if (!out.room(std::chrono::milliseconds(2))) continue;
+            if (moved && Clock::now() - lastBegan < kSoonest) {
+                SDL_Delay(1);
+                continue;
+            }
+            const auto began = lastBegan = Clock::now();
+            const uint32_t samples = moved ? moving.count() : software ? kMovingSamples : kRestingSamples;
             RenderSettings rs = settingsFromJson(s, schema, manifest, assetsDir, ctx, renderer);
             rs.realtime = true;
+            renderer.dropDenoise();
             renderer.resetAccumulation();
             for (uint32_t i = 1; i <= samples; ++i)
                 renderer.renderSample(ctx, cam, rs, renderer.offscreenView(), i == samples);
-            const auto picture = renderer.readOffscreen(ctx); // waits for the GPU, so the time is its own
-            const auto took = Clock::now() - began;
-            if (moved && samples == 1 && took < std::chrono::milliseconds(5)) moving = kMovingSamples;
-            else if (moved && samples > 1 && took > std::chrono::milliseconds(16)) moving = 1;
-            writeFrame(picture, w, h, 0, cam, shot, raw);
+            auto picture = renderer.readOffscreen(ctx, raw); // waits for the GPU, so the time is its own
+            if (moved) {
+                moving.took(Pace::ms(Clock::now() - began));
+                pace.add(asked, began, samples);
+            }
+            showFrame(out, std::move(picture), w, h, 0, cam, shot, raw);
             rested = !moved;
+            if (rested) {
+                moving.rested();
+                pace.say(w, h);
+            }
             done = rested && s.value("realtime", false);
-            moved = tracing = relit = false;
+            moved = tracing = denoising = relit = false;
             continue;
         }
         if (relit) { // the picture is done: only the outline changes
             relit = false;
             renderer.presentAccumulated(ctx, renderer.offscreenView());
-            writeFrame(renderer.readOffscreen(ctx), w, h, tracing ? renderer.sampleCount() : 0, cam, shot, raw);
+            showFrame(out, renderer.readOffscreen(ctx, raw), w, h, tracing ? renderer.sampleCount() : 0, cam, shot, raw);
+        }
+        if (denoising) { // away from here, and dropped when the view moves
+            const auto clean = renderer.denoiseDone(ctx);
+            if (!clean) {
+                SDL_Delay(3);
+                continue;
+            }
+            if (*clean) renderer.presentAccumulated(ctx, renderer.offscreenView());
+            denoising = false;
+            done = true;
+            showFrame(out, renderer.readOffscreen(ctx, raw), w, h, renderer.sampleCount(), cam, shot, raw);
+            continue;
         }
         if (done || !still || !renderer.pollBvh(ctx, s.value("flip", false))) {
             SDL_Delay(done ? 8 : 3);
@@ -528,9 +618,11 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
         wgpuDevicePoll(ctx.device, true, nullptr);
         const uint32_t n = renderer.sampleCount();
         if (n >= kSamples) {
-            if (renderer.denoiseAccumulated(ctx)) renderer.presentAccumulated(ctx, renderer.offscreenView());
-            done = true;
-            writeFrame(renderer.readOffscreen(ctx), w, h, n, cam, shot, raw);
+            denoising = renderer.beginDenoise(ctx);
+            if (!denoising) {
+                done = true;
+                showFrame(out, renderer.readOffscreen(ctx, raw), w, h, n, cam, shot, raw);
+            }
         }
     }
     return 0;
@@ -903,7 +995,7 @@ int main(int argc, char** argv) {
         bool live = !embedded && std::getenv("BACKPLANE_STUDIO_LIVE") != nullptr;
         bool firstFrame = true, tracing = false, converged = false;
         int pressX = 0, pressY = 0; // where a click went down; it is one while the pointer stays there
-        bool pressed = false;
+        bool pressed = false, asked = false; // with the button that selects, with the one that asks for a menu
         std::chrono::steady_clock::time_point moving{}; // the heat film's last step
         std::chrono::steady_clock::time_point traced{}; // when the traced picture was done
         CameraState shownCam;
@@ -921,7 +1013,7 @@ int main(int argc, char** argv) {
                 if (renderer.light(k.size() > 4 ? k.substr(4) : "") && !converged) renderer.resetAccumulation();
                 return;
             }
-            if (lookFrom(cam, s, manifest, curAspect, k)) {
+            if (backgroundCommand(s, k) || lookFrom(cam, s, manifest, curAspect, k)) {
                 renderer.resetAccumulation();
                 return;
             }
@@ -1126,10 +1218,16 @@ int main(int argc, char** argv) {
                         ctx.resizeSurface(fbW, fbH);
                         renderer.resize(ctx, static_cast<uint32_t>(fbW), static_cast<uint32_t>(fbH));
                     }
-                } else if (ev.type == SDL_MOUSEBUTTONUP && ev.button.button == SDL_BUTTON_LEFT && pressed) {
-                    pressed = false;
+                } else if (ev.type == SDL_MOUSEBUTTONUP && (ev.button.button == SDL_BUTTON_LEFT ? pressed : ev.button.button == SDL_BUTTON_RIGHT && asked)) {
+                    const bool menu = asked;
+                    pressed = asked = false;
                     drag = "none";
                     const auto view = viewport();
+                    if (menu) { // where in the window, for the app to open it there
+                        int ww = 1, wh = 1;
+                        SDL_GetWindowSize(window, &ww, &wh);
+                        std::cout << "menu " << float(pressX) / float(std::max(1, ww)) << ' ' << float(pressY) / float(std::max(1, wh)) << std::endl;
+                    }
                     inView(pressX - view.cx, pressY - view.cy, [&](float a, float u, float v) {
                         std::cout << "picked " << pickPart(ctx, renderer, cam, s, a, u, v) << std::endl;
                     });
@@ -1195,13 +1293,15 @@ int main(int argc, char** argv) {
                         else if (ev.button.button == SDL_BUTTON_MIDDLE) drag = drags[1];
                         else if (ev.button.button == SDL_BUTTON_RIGHT) drag = drags[2];
                         lastMx = pressX = ev.button.x; lastMy = pressY = ev.button.y;
-                        pressed = embedded && ev.button.button == SDL_BUTTON_LEFT && !(mods & (KMOD_ALT | KMOD_SHIFT | KMOD_CTRL | KMOD_GUI));
+                        const bool plain = embedded && !(mods & (KMOD_ALT | KMOD_SHIFT | KMOD_CTRL | KMOD_GUI));
+                        pressed = plain && ev.button.button == SDL_BUTTON_LEFT;
+                        asked = plain && ev.button.button == SDL_BUTTON_RIGHT;
                         grabbed = true;
-                    } else if (ev.type == SDL_MOUSEMOTION && pressed && std::abs(ev.motion.x - pressX) <= 4 &&
+                    } else if (ev.type == SDL_MOUSEMOTION && (pressed || asked) && std::abs(ev.motion.x - pressX) <= 4 &&
                                std::abs(ev.motion.y - pressY) <= 4) {
                         // still a click
                     } else if (ev.type == SDL_MOUSEMOTION && (drag != "none")) {
-                        pressed = false;
+                        pressed = asked = false;
                         int dx = ev.motion.x - lastMx;
                         int dy = ev.motion.y - lastMy;
                         // Turn about what is in the middle; pan holds what is under the pointer.
