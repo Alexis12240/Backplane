@@ -69,6 +69,7 @@ pub mod savegate;
 pub mod edchecks;
 pub mod geomguard;
 pub mod formal;
+pub mod copper;
 pub mod coedit;
 pub mod follow;
 pub mod histsteps;

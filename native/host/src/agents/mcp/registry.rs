@@ -79,6 +79,7 @@ pub(crate) fn builtin_names() -> BTreeSet<String> {
     defs.extend([
         tscircuit_def(),
         files::kicad::ksim_tool::def(),
+        files::kicad::copper::def(),
         pilot::definition(),
         kicad_code::definition(),
     ]);
