@@ -768,9 +768,10 @@ def _bevel_bodies(parts, normals, mats, axes, origin):
             normals[i] = n @ axes.T
 
 
-def _marking_family(part, family):
+def _marking_family(part, family, procedural=False):
     if part.get("mount") != "smd":
-        return None
+        # A leaded part's own model has its lettering or none; the drawn DIP or TO-220 needs it.
+        return "ic" if procedural and re.match(r"(?:U|IC|Q)\d", part["ref"].upper()) else None
     prefix = re.match("[A-Z]*", part["ref"].upper())[0]
     if prefix in ("U", "IC") and family in ("ic", "generic"):
         if (
@@ -1022,7 +1023,7 @@ def upgrade_components_glb(
             if ic_flip is not None:
                 normals = [n @ ic_flip.T for n in normals]
         roles = _ic_roles(parts) if family == "ic" else None
-        marking = _marking_family(part, family)
+        marking = _marking_family(part, family, procedural)
         # Procedural packages only have a generated locator dot. Keep that
         # geometry, never duplicate it. Authored STEP/WRL marks veto the entire overlay.
         if not procedural and roles is not None and "mark" in roles:

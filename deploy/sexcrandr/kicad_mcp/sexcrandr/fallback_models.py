@@ -12,7 +12,7 @@ from typing import Any, NamedTuple
 import numpy as np
 
 from .. import board, sexpr
-from . import glb, materials
+from . import glb, materials, through_hole
 
 # Match words, not arbitrary substrings (e.g. "art" in "Part", "tp" in "Output").
 _SKIP_FP_KEYWORDS = (
@@ -58,7 +58,8 @@ _SKIP_FP_KEYWORDS = (
 def skip_pattern(keywords):
     return re.compile(
         r"(?:^|[^a-z])(?:" + "|".join(keywords) + r")(?![a-z])"
-        r"|mountinghole|testpoint|fiducial|shoggoth|wirepad|solderjumper|(?:^|:)pad_|artwork|graphics"
+        # Not a connector whose name says where its holes are ("MountingHolesOffset9.12mm").
+        r"|mountinghole(?!s?_?offset)|testpoint|fiducial|shoggoth|wirepad|solderjumper|(?:^|:)pad_|artwork|graphics"
     )
 
 
@@ -95,6 +96,12 @@ class Part(NamedTuple):
 def reference(fp):
     return sexpr.get_property(fp, "Reference") or next(
         (str(t[2]) for t in sexpr.find(fp, "fp_text") if len(t) > 2 and t[1] == "reference"), ""
+    )
+
+
+def value(fp):
+    return sexpr.get_property(fp, "Value") or next(
+        (str(t[2]) for t in sexpr.find(fp, "fp_text") if len(t) > 2 and t[1] == "value"), ""
     )
 
 
@@ -191,6 +198,19 @@ def _mesh_refs(doc, blob, refs):
     for root in doc["scenes"][doc.get("scene", 0)].get("nodes", []):
         visit(root)
     return found
+
+
+def _drop_mesh(doc, ref):
+    """Take a part's exported model out of the scene."""
+
+    def clear(i):
+        doc["nodes"][i].pop("mesh", None)
+        for child in doc["nodes"][i].pop("children", []):
+            clear(child)
+
+    for i, node in enumerate(doc["nodes"]):
+        if node.get("name") == ref:
+            clear(i)
 
 
 class Bounds(NamedTuple):
@@ -613,7 +633,19 @@ def _connector(m, kind, body, pads, h):
         block("hard_gold", u * scale, 0, min(rail * 0.75, pitch * scale * 0.55), b * 0.7, h * 0.44, h * 0.59)
 
 
-def _model(kind, body, pads, thickness):
+def _model(kind, body, pads, thickness, part=None, name=""):
+    m = _Model()
+    if part is not None and through_hole.model(
+        m,
+        name,
+        value(part.fp),
+        _outline(part.fp, part.top)[0] or body,
+        pads,
+        part.fp,
+        part.top,
+        thickness,
+    ):
+        return m
     m = _Model()
     x, z, w, d = body
     small = min(w, d)
@@ -696,7 +728,7 @@ def augment_raw_components_glb(
     doc, blob = glb.read_glb(raw_comp_glb)
     refs = {reference(fp) for fp in sexpr.find(pcb_ast, "footprint")} - {""}
     exported = _mesh_refs(doc, blob, refs)
-    generated = []
+    generated, redrawn = [], []
     families = Counter()
     mesh_ids = {}
     mat_ids = {}
@@ -710,19 +742,26 @@ def augment_raw_components_glb(
         meshes = doc.setdefault("meshes", [])
         mats = doc.setdefault("materials", [])
         for part in populated_parts(pcb_ast, include_dnp):
-            if part.ref in exported:
+            stock = [str(m[1]) for m in sexpr.find(part.fp, "model") if len(m) > 1]
+            says_value = len(stock) == 1 and through_hole.SAYS_VALUE.match(stock[0])
+            if part.ref in exported and not says_value:
                 continue
             name = str(part.fp[1]).split(":")[-1].lower()
             family = _family(part.ref, name, part.pads)
             body = _body(name, family, part.pads, *_outline(part.fp, part.top))
-            key = (family, body, part.pads)
+            leaded = any(p.drill for p in part.pads)
+            # What a leaded part looks like depends on its value too: a resistor's bands, a lamp's colour.
+            key = (family, body, part.pads, *((name, value(part.fp)) if leaded else ()))
             if key not in mesh_ids:
-                model = _model(family, body, part.pads, y_top_mm - y_bot_mm)
+                model = _model(
+                    family, body, part.pads, y_top_mm - y_bot_mm, part if leaded else None, name
+                )
                 for finish in model.groups:
                     if finish in mat_ids:
                         continue
                     mat_ids[finish] = len(mats)
-                    rgb = materials.LIBRARY[finish].color
+                    plain, _, paint = finish.partition("#")  # "lacquer#5e3218": that finish in that sRGB colour
+                    rgb = materials.srgb(paint) if paint else materials.LIBRARY[plain].color
                     # Bright neutral whites in KiCad's classifier denote ceramics/ink.
                     if finish in ("bright_tin", "matte_tin"):
                         rgb = (0.65, 0.66, 0.68)
@@ -739,6 +778,11 @@ def augment_raw_components_glb(
                 meshes.append(
                     {"name": "procedural " + family, "primitives": list(model.primitives(bb, mat_ids))}
                 )
+            if part.ref in exported:
+                _drop_mesh(doc, part.ref)
+                redrawn.append(part.ref)
+            else:
+                generated.append(part.ref)
             angle = math.radians(part.angle) / 2
             surface = y_top_mm if part.top else y_bot_mm
             roots.append(len(nodes))
@@ -752,9 +796,8 @@ def augment_raw_components_glb(
                     "scale": [1, 1 if part.top else -1, 1],
                 }
             )
-            generated.append(part.ref)
             families[family] += 1
-    if generated:
+    if generated or redrawn:
         doc["buffers"] = [{"byteLength": len(bb.buf)}]
         glb.write_glb(raw_comp_glb, doc, bytes(bb.buf))
     return {
@@ -763,19 +806,25 @@ def augment_raw_components_glb(
         "generated_refs": sorted(generated),
         "populated_refs": sorted(exported.union(generated)),
         "generated": len(generated),
+        "redrawn_refs": sorted(redrawn),
         "families": dict(families),
+        "paints": sorted(finish for finish in mat_ids if "#" in finish),
     }
 
 
 def finish_overrides(meta, components, overrides):
     """Use known finishes for procedural solids while preserving user override precedence."""
     result = dict(overrides or {})
-    generated = set(meta["generated_refs"])
+    generated = {*meta["generated_refs"], *meta.get("redrawn_refs", [])}
+    paints = meta.get("paints", [])
     for part in components:
         ref = part["ref"]
         if ref in generated:
             result[ref] = {
                 key: materials.resolve(key, key, ref, part["footprint"], overrides or {})
                 for key in materials.LIBRARY
+            } | {
+                paint: materials.resolve((key := paint.partition("#")[0]), key, ref, part["footprint"], overrides or {})
+                for paint in paints
             }
     return result

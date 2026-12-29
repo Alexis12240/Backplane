@@ -48,6 +48,7 @@ struct alignas(16) MatUboData {
     float factors[4];
     float brush[4];
     float maps[4];
+    float medium[4];
 };
 
 // World-space rectangular emitters shared by raster and ray lighting.
@@ -615,6 +616,7 @@ bool DeferredRenderer::loadScene(const WgpuContext& ctx, const sexcrandr::SceneM
         u.maps[1] = lm.mrTex >= 0 ? 1.0f : 0.0f;
         u.maps[2] = lm.normalTex >= 0 ? lm.normalScale : 0.0f;
         u.maps[3] = static_cast<float>(lm.role);
+        u.medium[0] = lm.medium;
         mg.uniformBuf = ctx.createBuffer(&u, sizeof(u), WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "mat_ubo");
 
         WGPUTextureView bcV = mWhiteTex.view;

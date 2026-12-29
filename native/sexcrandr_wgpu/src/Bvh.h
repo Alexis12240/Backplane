@@ -27,7 +27,7 @@ struct alignas(16) GpuBvhTri {
     float n2[3];  float v2_uv;
     uint32_t matIdx;
     uint32_t role;
-    float pad0;
+    float clear; // 1: light goes through it (medium >= 2)
     float pad1;
 };
 static_assert(sizeof(GpuBvhTri) == 112);
@@ -41,7 +41,7 @@ struct alignas(16) GpuBvhMat {
     float clearcoatRoughness;
     float anisotropy;
     uint32_t role;
-    float pad0;
+    float medium; // LoadedMaterial::medium
     float pad1;
 };
 static_assert(sizeof(GpuBvhMat) == 48);

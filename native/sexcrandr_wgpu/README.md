@@ -23,12 +23,12 @@ Web, remote hub connections and desktops without native embedding use the hub’
 
 Rendering a board takes two steps.
 
-**Scene prep** (`deploy/sexcrandr/cli.py`) is run by the hub and cached by content digest under `<project>/.kicad-mcp/sexcrandr/<digest>/`. It exports board and component GLBs through `kicad-cli`, generates PBR maps for soldermask, copper, FR4 weave and silkscreen, builds fallback models for footprints that have none, adds solder fillets and SMD markings, and writes `scene.json`. Progress goes to stderr as `SEXCRANDR_STAGE:<step>/<total>:<message>` lines for the hub to report during a capture.
+**Scene prep** (`deploy/sexcrandr/cli.py`) is run by the hub and cached by content digest under `<project>/.kicad-mcp/sexcrandr/<digest>/`. It exports board and component GLBs through `kicad-cli`, generates PBR maps for soldermask, copper, FR4 weave and silkscreen, builds fallback models for footprints that have none (leaded packages by name, with a resistor's bands and a lamp's colour from the value: `through_hole.py`), adds solder fillets and SMD markings, and writes `scene.json`. Progress goes to stderr as `SEXCRANDR_STAGE:<step>/<total>:<message>` lines for the hub to report during a capture.
 
 **The renderer** (`native/sexcrandr_wgpu/`) has two modes:
 
 - **Realtime:** deferred PBR with PCSS shadows, SSR, and either a 4-softbox studio or an HDRI. Used while the camera is moving.
-- **Path traced:** a compute-shader path tracer (SAH BVH2, 4 bounces, MIS) denoised by OIDN with albedo and normal AOVs, plus depth of field and Blender's AgX Medium High Contrast tonemap. Used for `--pathtrace` renders and when the interactive view sits idle.
+- **Path traced:** a compute-shader path tracer (SAH BVH2, 4 bounces, MIS, light through glass and lenses and scattered inside pale plastic and ceramic) denoised by OIDN with albedo and normal AOVs, plus depth of field and Blender's AgX Medium High Contrast tonemap. Used for `--pathtrace` renders and when the interactive view sits idle.
 
 The path tracer's first samples are mostly grain, so an interactive view never shows them. The realtime picture stays up, smoothed over 8 samples once nothing moves, until the traced one is done and denoised, and then fades into it. While the view moves, a frame takes 4 samples if the GPU keeps up with the display, else one.
 

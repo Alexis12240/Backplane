@@ -45,6 +45,9 @@ struct LoadedMaterial {
     float clearcoatRoughness = 0.10f;
     float anisotropy = 0.0f;
     float anisotropyDir[2] = {1.0f, 0.0f};
+    // What the light that enters the body meets, in millimetres a scatter: 0 nothing enters it, 1 + mm (under 1)
+    // it comes out near by, clouded (a pale plastic, a ceramic), 2 + mm it is seen through (glass, a lamp's lens).
+    float medium = 0.0f;
     float brushFilter = 0.0f; // >0 on brushed aluminum/steel lids
     float normalScale = 1.0f;
     bool doubleSided = true;
