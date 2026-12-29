@@ -65,6 +65,8 @@ LIBRARY = {
     "pbt_beige": Finish((0.77, 0.57, 0.365), 0, 0.36, "peel", 1.3, 0.62, coat=0.17),
     "pbt": Finish((0.007, 0.106, 0.03), 0, 0.425, "peel", 1.8, 0.85, coat=0.14, tint=True),
     "black_resin": Finish((0.008, 0.008, 0.009), 0, 0.31, "cast", 1, 0.36, coat=0.23),
+    # The dipped body of an axial resistor, in the colour of its model.
+    "lacquer": Finish((0.75, 0.46, 0.21), 0, 0.36, "peel", 1.6, 0.4, coat=0.3, tint=True),
     "lens": Finish(
         (0.95, 0.68, 0.19),
         0,
@@ -192,6 +194,7 @@ RULES = {
         ("cream", "alumina"),
         ("white", "alumina"),
         ("silver", "matte_tin"),
+        ("warm", "lacquer"),
         ("*", "black_resin"),
     ),
     "polymer": (("white", "white_ink"), ("silver", "matte_tin"), ("*", "epoxy")),
