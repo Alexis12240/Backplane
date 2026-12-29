@@ -1481,7 +1481,7 @@ gpui.solidrenderer.note	Auto keeps light 3D models on integrated graphics and mo
 gpui.solidrenderer.dedicated	Dedicated GPU	専用 GPU	GPU dedicada
 gpui.solidrenderer.integrated	Integrated GPU	内蔵 GPU	GPU integrada
 gpui.solidrenderer.cpu	CPU	CPU	CPU
-gpui.gpuuse.note	Auto: SexyRendr uses the fastest card; the light viewer keeps small models on the integrated one. CPU turns SexyRendr off.	自動: SexyRendrは最速のGPUを使用し、軽量ビューアーは小さなモデルを内蔵GPUで描画します。CPUを選ぶとSexyRendrは無効になります。	Automático: SexyRendr usa la tarjeta más rápida; el visor ligero deja los modelos pequeños en la integrada. CPU apaga SexyRendr.
+gpui.gpuuse.note	Auto: SexyRendr starts on the fastest card, and moves to the other if a board is slow there and the other is clearly quicker. The light viewer keeps small models on the integrated one. CPU turns SexyRendr off.	自動: SexyRendrは最速のGPUで開始し、表示が遅くもう一方が明らかに速い場合はそちらへ移ります。軽量ビューアーは小さなモデルを内蔵GPUで描画します。CPUを選ぶとSexyRendrは無効になります。	Automático: SexyRendr empieza en la tarjeta más rápida y se pasa a la otra si una placa va lenta y la otra es claramente más ágil. El visor ligero deja los modelos pequeños en la integrada. CPU apaga SexyRendr.
 gpui.gpuuse.dedicated	dedicated	専用	dedicada
 gpui.gpuuse.integrated	integrated	内蔵	integrada
 gpui.gpuuse.cpu	processor	プロセッサ	procesador
@@ -1625,9 +1625,9 @@ presence.move.failed.restarted.during.move	{bot} did not move: this computer res
 presence.move.failed.transfer.failed	{bot} did not move: the copy to {to} did not finish. Nothing was lost. Try again. {bot} still lives on {home}.	{bot} は移動しませんでした：{to} へのコピーが完了しませんでした。失われたものはありません。もう一度お試しください。{bot} は引き続き {home} にいます。	{bot} no se movió: la copia a {to} no terminó. No se perdió nada. Vuelve a intentarlo. {bot} sigue viviendo en {home}.
 presence.move.failed.not.paired	{bot} did not move: {to} is not securely linked to this computer. Pair them again in Settings, Machines, then try again. {bot} still lives on {home}.	{bot} は移動しませんでした：{to} はこのコンピューターと安全にリンクされていません。設定のマシンでもう一度ペアリングしてからお試しください。{bot} は引き続き {home} にいます。	{bot} no se movió: {to} no está vinculada de forma segura con este ordenador. Vuelve a emparejarlas en Ajustes, Máquinas, y vuelve a intentarlo. {bot} sigue viviendo en {home}.
 presence.move.failed.low.memory	{bot} did not move: {to} is short of memory. Close something there, then try again. {bot} still lives on {home}.	{bot} は移動しませんでした：{to} のメモリが足りません。何かを閉じてからもう一度お試しください。{bot} は引き続き {home} にいます。	{bot} no se movió: a {to} le falta memoria. Cierra algo allí y vuelve a intentarlo. {bot} sigue viviendo en {home}.
-presence.move.failed.capabilities.missing	{bot} did not move: {to} runs an older Backplane without required transfer features. Update {to} first, then try again. {bot} still lives on {home}.	{bot} は移動しませんでした：{to} の Backplane が古く、必要な移動機能がありません。先に {to} を更新してからもう一度お試しください。{bot} は引き続き {home} にいます。	{bot} no se movió: {to} usa una versión anterior de Backplane sin las funciones de traslado necesarias. Actualiza {to} primero y vuelve a intentarlo. {bot} sigue viviendo en {home}.
 """,
     """
+presence.move.failed.capabilities.missing	{bot} did not move: {to} runs an older Backplane without required transfer features. Update {to} first, then try again. {bot} still lives on {home}.	{bot} は移動しませんでした：{to} の Backplane が古く、必要な移動機能がありません。先に {to} を更新してからもう一度お試しください。{bot} は引き続き {home} にいます。	{bot} no se movió: {to} usa una versión anterior de Backplane sin las funciones de traslado necesarias. Actualiza {to} primero y vuelve a intentarlo. {bot} sigue viviendo en {home}.
 presence.move.failed.enterprise.sync.failed	{bot} did not move: could not sync your Enterprise session to {to}. Check sign-in and try again. {bot} still lives on {home}.	{bot} は移動しませんでした：{to} への Enterprise セッション同期に失敗しました。サインインを確認してもう一度お試しください。{bot} は引き続き {home} にいます。	{bot} no se movió: no se pudo sincronizar tu sesión de Enterprise con {to}. Revisa el inicio de sesión y vuelve a intentarlo. {bot} sigue viviendo en {home}.
 presence.move.failed.callback.unreachable	{bot} did not move: {to} could not reach this computer back. Check the network link and try again. {bot} still lives on {home}.	{bot} は移動しませんでした：{to} からこのコンピューターへ折り返し接続できませんでした。接続を確認してもう一度お試しください。{bot} は引き続き {home} にいます。	{bot} no se movió: {to} no pudo contactar de vuelta con este ordenador. Comprueba la conexión y vuelve a intentarlo. {bot} sigue viviendo en {home}.
 presence.stale	This changed while you were looking. Here is how it stands now.	表示中に状況が変わりました。現在の状態を表示しています。	Esto cambió mientras lo mirabas. Así está ahora.
@@ -1899,11 +1899,11 @@ gpui.acct.check.sign.in	Check sign-in	サインインを確認	Comprobar sesión
 gpui.acct.sign.in.again	Sign in again	もう一度サインイン	Iniciar sesión de nuevo
 gpui.acct.confirm.delete	Confirm delete	削除を確定	Confirmar eliminación
 gpui.acct.keep	Keep	残す	Conservar
+""",
+    """
 gpui.acct.each.account.is.a.separate	Each account is a separate Claude or Codex subscription sign-in kept on this machine. A thread uses the account picked beside its model; when one runs out of allowance the thread carries on with the next account that has some left.	アカウントはそれぞれ、このマシンに保存されたClaudeまたはCodexのサブスクリプションへのサインインです。スレッドはモデルの横で選んだアカウントを使い、利用枠がなくなると、枠の残っている次のアカウントで続けます。	Cada cuenta es una sesión de suscripción de Claude o Codex distinta guardada en esta máquina. Un hilo usa la cuenta elegida junto a su modelo; cuando una se queda sin cuota, el hilo continúa con la siguiente cuenta que tenga saldo.
 gpui.acct.the.claude.cli.s.own	The Claude CLI's own sign-in on this machine, as before.	このマシンにあるClaude CLI自身のサインイン（従来どおり）。	La propia sesión de Claude CLI en esta máquina, como antes.
 gpui.acct.used.for.new.threads	Used for new threads	新しいスレッドで使用中	Usada para nuevos hilos
-""",
-    """
 gpui.acct.available	Available	利用可能	Disponible
 gpui.acct.add.claude.account	Add Claude account	Claudeのアカウントを追加	Añadir cuenta de Claude
 gpui.acct.add.codex.account	Add Codex account	Codexのアカウントを追加	Añadir cuenta de Codex
@@ -2260,6 +2260,8 @@ gpui.c.dv.keys	j / k line · n / p change · Shift picks more · c comment · s 
 gpui.c.loading.board	Loading the board…	基板を読み込み中…	Cargando la placa…
 gpui.c.loading.stalled	Nothing has arrived for this page after {secs} s. Retry asks for it again.	{secs}秒たってもこのページの内容が届きません。再試行でもう一度要求します。	No ha llegado nada para esta página tras {secs} s. Reintentar la vuelve a pedir.
 gpui.c.loading.schematic	Loading the schematic…	回路図を読み込み中…	Cargando el esquemático…
+""",
+    """
 gpui.c.loading.gerbers	Loading the Gerbers…	ガーバーを読み込み中…	Cargando los Gerber…
 gpui.c.opening	Opening…	開いています…	Abriendo…
 gpui.c.open.it	Open it	開く	Abrirlo
@@ -2272,8 +2274,6 @@ gpui.c.altium.open.tip	Open this design in Altium Designer	このデザインを
 gpui.c.sheets.count	Sheets ({n})	シート（{n}）	Hojas ({n})
 gpui.c.probe.on.top	{ref} is on the top sheet	{ref}は最上位シートにあります	{ref} está en la hoja superior
 gpui.c.probe.on.sheet	{ref} is on the sheet {sheet}	{ref}はシート{sheet}にあります	{ref} está en la hoja {sheet}
-""",
-    """
 gpui.c.split.hide	Hide the {name}	{name}を隠す	Ocultar {name}
 gpui.c.split.show	Show the {name}	{name}を表示	Mostrar {name}
 gpui.c.dl.saved	Saved {file} in {folder}	{folder}に{file}を保存しました	Guardado {file} en {folder}
@@ -2546,10 +2546,10 @@ gpui.ask.anything.bot.thread.project	Ask anything: @bot, >thread, ~machine, %pro
 gpui.first.starting	Starting the hub in {home}.	{home} でハブを起動しています。	Iniciando el hub en {home}.
 gpui.first.pairing	Pairing with {addr}.	{addr} とペアリングしています。	Vinculando con {addr}.
 gpui.give.the.other.computer.s	Give the other computer's address, for example desktop.example.ts.net:3800.	もう一方のコンピューターのアドレスを入力してください（例: desktop.example.ts.net:3800）。	Indica la dirección del otro ordenador, por ejemplo desktop.example.ts.net:3800.
-gpui.type.the.short.code.from	Type the short code from the other computer.	もう一方のコンピューターに表示された短いコードを入力してください。	Escribe el código corto del otro ordenador.
-gpui.where.should.backplane.keep.your	Where should Backplane keep your data?	Backplaneのデータをどこに保存しますか？	¿Dónde debería Backplane guardar tus datos?
 """,
     """
+gpui.type.the.short.code.from	Type the short code from the other computer.	もう一方のコンピューターに表示された短いコードを入力してください。	Escribe el código corto del otro ordenador.
+gpui.where.should.backplane.keep.your	Where should Backplane keep your data?	Backplaneのデータをどこに保存しますか？	¿Dónde debería Backplane guardar tus datos?
 gpui.backplane.keeps.your.threads.settings	Backplane keeps your threads, settings and keys in one folder on this computer. A background program, the hub, runs your agents from that folder. It keeps running when you close this window, so agents finish their work. The folder below is a good choice.	Backplaneはスレッド、設定、キーをこのコンピューターの1つのフォルダに保存します。バックグラウンドのプログラム（ハブ）が、そのフォルダからエージェントを実行します。このウィンドウを閉じても動き続けるので、エージェントは作業を最後まで終えます。下のフォルダがおすすめです。	Backplane guarda tus hilos, ajustes y claves en una carpeta de este ordenador. Un programa en segundo plano, el hub, ejecuta tus agentes desde esa carpeta. Sigue ejecutándose al cerrar esta ventana, para que los agentes terminen su trabajo. La carpeta de abajo es una buena opción.
 gpui.use.this.folder	Use this folder	このフォルダを使う	Usar esta carpeta
 gpui.choose.a.folder2	Choose a folder	フォルダを選ぶ	Elegir una carpeta
@@ -2868,12 +2868,12 @@ gpui.e.tok.output.reasoning	{n} ({r} reasoning)	{n}（推論 {r}）	{n} ({r} raz
 gpui.e.tok.cost	Cost	コスト	Coste
 gpui.e.tok.notreported	not reported	報告なし	no reportado
 gpui.e.tok.speed	Output speed	出力速度	Velocidad de salida
+""",
+    """
 gpui.e.tok.modeltime	Model time	モデル時間	Tiempo de modelo
 gpui.e.tok.modeltime.steps	{time} over {n, plural, one {# step} other {# steps}}	{time}（{n}ステップ）	{time} en {n, plural, one {# paso} other {# pasos}}
 gpui.e.tok.turntime	Turn time	ターン時間	Tiempo de turno
 gpui.e.tok.noturns	no turns counted yet	まだターンは数えられていません	sin turnos contados aún
-""",
-    """
 gpui.e.tok.turns	Turns	ターン数	Turnos
 gpui.e.tok.turns.unknown	{n}, tokens unknown for {m}	{n}（{m}件はトークン不明）	{n}, tokens desconocidos para {m}
 gpui.e.tok.hits	Cache hits	キャッシュヒット	Aciertos de caché

@@ -17,7 +17,7 @@ env:
 defaults:
   run: { shell: bash }
 jobs:
-  # `parts-from`: a run whose built programs are used again, when only the folder or its check changes; empty builds them
+  # `parts-from`: a run whose built programs are used again, the window's built anew over them; empty builds all
   parts:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -78,12 +78,9 @@ jobs:
         with: { name: part-renderer, path: out, retention-days: 3 }
   programs:
     needs: parts
-    if: needs.parts.outputs.run == ''
     strategy:
       matrix:
-        include:
-          - { crate: host, bins: "--bin backplane-hub --bin bp-sh" }
-          - { crate: gpui, bins: "--bin backplane-gpui" }
+        crate: ${{ fromJSON(needs.parts.outputs.run == '' && '["host","gpui"]' || '["gpui"]') }}
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
@@ -97,7 +94,7 @@ jobs:
       - working-directory: native/${{ matrix.crate }}
         run: |
           export BACKPLANE_COMMIT=$(git rev-parse --short HEAD)
-          cargo build --locked --profile fast ${{ matrix.bins }}
+          cargo build --locked --profile fast ${{ matrix.crate == 'host' && '--bin backplane-hub --bin bp-sh' || '--bin backplane-gpui' }}
           mkdir -p out; cp target/fast/*.exe out/; ls -la out
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: "part-${{ matrix.crate }}", path: "native/${{ matrix.crate }}/out", retention-days: 3 }
@@ -112,6 +109,8 @@ jobs:
         with: { persist-credentials: false }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { pattern: part-*, path: "SexyBoard-Windows/app", merge-multiple: true, run-id: "${{ needs.parts.outputs.run || github.run_id }}", github-token: "${{ github.token }}" }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: part-gpui, path: "SexyBoard-Windows/app" }
       - name: the rest of the folder
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
