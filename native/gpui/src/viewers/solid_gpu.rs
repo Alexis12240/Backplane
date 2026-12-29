@@ -1,14 +1,14 @@
 //! The 3D page on the GPU. The model goes into one device buffer when it arrives and stays there; a picture is then one small uniform block, three draws and a read back, on the
 //! worker thread, with a context of its own (gpui lends out neither its device nor a way to draw into its frame on Linux, so the picture reaches it as an image). None from `new`
 //! when the machine has no usable device, or only a software one, which draws slower than raster.rs: the page then uses that. BACKPLANE_SOLID_RENDERER=cpu or gpu forces the choice.
-use super::{raster::Backdrop, relief::Relief};
+use super::{raster::Backdrop, relief::Relief, raystudio::{self as studio, Studio}};
 use super::solid::{Camera, Mesh, RendererMode, FOV};
 use blade_graphics as gpu;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-const SAMPLES: u32 = 4;
-const FORMAT: gpu::TextureFormat = gpu::TextureFormat::Bgra8UnormSrgb; // the byte order gpui's images take, encoded by the hardware
-const DEPTH: gpu::TextureFormat = gpu::TextureFormat::Depth32Float;
+pub(super) const SAMPLES: u32 = 4;
+pub(super) const FORMAT: gpu::TextureFormat = gpu::TextureFormat::Bgra8UnormSrgb; // the byte order gpui's images take, encoded by the hardware
+pub(super) const DEPTH: gpu::TextureFormat = gpu::TextureFormat::Depth32Float;
 /// A GPU that takes this long for one picture is stuck: the page draws that picture itself.
 const WAIT_MS: u32 = 2000;
 
@@ -36,7 +36,7 @@ fn pack_tri(t: &[f32; 9], n: &[f32; 9], (color, look): (u32, u16), group: u32, d
 }
 
 /// A triangle's fade group and, in the high half, which part of its frame it is, from 1 (0: none, or past what fits).
-fn tag(m: &Mesh, group: Option<u32>, i: usize) -> u32 {
+pub(super) fn tag(m: &Mesh, group: Option<u32>, i: usize) -> u32 {
     let g = group.unwrap_or_else(|| m.groups.get(i).copied().unwrap_or(0));
     let part = if g > 0 { m.part_of(i).map_or(0, |k| k + 1) } else { 0 };
     g & 0xffff | if part <= 0xffff { (part as u32) << 16 } else { 0 }
@@ -100,13 +100,13 @@ fn vertices(m: &Mesh, group: Option<u32>) -> (Vec<Vert>, u32) {
 struct Target { size: (u32, u32), msaa: gpu::Texture, msaa_view: gpu::TextureView, depth: gpu::Texture, depth_view: gpu::TextureView, resolve: gpu::Texture, resolve_view: gpu::TextureView, read: gpu::Buffer }
 /// A layer of the model in a buffer of its own (the board, a part frame): `mesh` names it (a Weak keeps its allocation, so no later mesh can
 /// take its address and be mistaken for it), `group` its fade group (None: each triangle's own).
-struct Model { mesh: Weak<Mesh>, group: Option<u32>, verts: gpu::Buffer, opaque: u32, total: u32, bytes: usize }
+pub struct Model { mesh: Weak<Mesh>, group: Option<u32>, pub(super) verts: gpu::Buffer, pub(super) opaque: u32, pub(super) total: u32, bytes: usize }
 const MAX_VRAM_CACHE_BYTES: usize = 128 << 20;
 const MAX_VRAM_CACHE_ENTRIES: usize = 64;
 struct Pipelines { bg: gpu::RenderPipeline, opaque: gpu::RenderPipeline, depth: gpu::RenderPipeline, blend: gpu::RenderPipeline, fade: gpu::RenderPipeline }
 /// `fades`: each group's fade (Mesh::groups), host memory rewritten for each picture, `cap` floats long.
 /// `cache`: bounded LRU of parked VRAM vertex buffers (still backed by live `Arc<Mesh>` via `Weak`) so A→B→A switches avoid re-upload.
-pub struct Gpu { ctx: std::mem::ManuallyDrop<gpu::Context>, encoder: gpu::CommandEncoder, pipes: Pipelines, targets: Vec<Target>, models: Vec<Model>, cache: Vec<Model>, cache_bytes: usize, fades: Option<(gpu::Buffer, usize)>, /** what `heat` was packed to, for the next picture (none: the board as it is) */ pub heat: Option<Vec<f32>>, heat_buf: Option<(gpu::Buffer, usize)>, /** the parts' shadows in the next pictures */ pub relief: Option<Arc<Relief>>, relief_buf: Option<(gpu::Buffer, usize, Option<Arc<Relief>>)>, last: Option<gpu::SyncPoint>, pub device: String }
+pub struct Gpu { ctx: std::mem::ManuallyDrop<gpu::Context>, encoder: gpu::CommandEncoder, pipes: Pipelines, targets: Vec<Target>, models: Vec<Model>, cache: Vec<Model>, cache_bytes: usize, fades: Option<(gpu::Buffer, usize)>, /** what `heat` was packed to, for the next picture (none: the board as it is) */ pub heat: Option<Vec<f32>>, heat_buf: Option<(gpu::Buffer, usize)>, /** the parts' shadows in the next pictures */ pub relief: Option<Arc<Relief>>, relief_buf: Option<(gpu::Buffer, usize, Option<Arc<Relief>>)>, last: Option<gpu::SyncPoint>, /** the studio, where this device has room for it; else `pipes` draw */ studio: Option<Studio>, pub device: String }
 
 /// Copies `n` bytes out of the read buffer. It is host memory the CPU does not cache (blade offers none that is: `Upload` is write-combined system memory, and
 /// `Shared` can be the card's own memory across the bus, 75 to 150 ms for one 1600 x 1000 picture on an RTX 5080), where ordinary loads crawl and streaming
@@ -137,7 +137,7 @@ unsafe fn stream(src: *const u8, dst: *mut u8, n: usize) {
 // and Khronos Vulkan-Loader's `loader_get_icd_and_device` walks the process-global
 // `loader.instances` list while a concurrent `vkEnumeratePhysicalDevices` mutates/frees
 // `inst->icd_terms` on another thread, causing a SIGSEGV in `libvulkan.so.1`.
-fn view(ctx: &gpu::Context, t: gpu::Texture, format: gpu::TextureFormat) -> gpu::TextureView {
+pub(super) fn view(ctx: &gpu::Context, t: gpu::Texture, format: gpu::TextureFormat) -> gpu::TextureView {
     ctx.create_texture_view(t, gpu::TextureViewDesc { name: "", format, dimension: gpu::ViewDimension::D2, subresources: &gpu::TextureSubresources::default() })
 }
 fn pipelines(ctx: &gpu::Context) -> Pipelines {
@@ -324,7 +324,7 @@ impl Mux {
     fn slot_index(&mut self, device_id: u32, tag: &str, allow_software: bool) -> usize {
         if let Some(i) = self.slots.iter().position(|(id, _)| *id == device_id) { return i }
         let slot = match Gpu::for_device(device_id, allow_software) {
-            Some(g) => { log::info!("3D page: opened {tag} adapter {} ({:#x})", g.device, device_id); Slot::Ready(g) }
+            Some(mut g) => { g.studio = Studio::open(&g.ctx); log::info!("3D page: opened {tag} adapter {} ({:#x})", g.device, device_id); Slot::Ready(g) }
             None => Slot::Failed,
         };
         self.slots.push((device_id, slot));
@@ -400,7 +400,7 @@ impl Gpu {
         if ctx.capabilities().sample_count_mask & SAMPLES == 0 || (info.is_software_emulated && !allow_software) { return None }
         let encoder = ctx.create_command_encoder(gpu::CommandEncoderDesc { name: "", buffer_count: 2 });
         let pipes = pipelines(&ctx);
-        Some(Gpu { ctx: std::mem::ManuallyDrop::new(ctx), encoder, pipes, targets: Vec::new(), models: Vec::new(), cache: Vec::new(), cache_bytes: 0, fades: None, heat: None, heat_buf: None, relief: None, relief_buf: None, last: None, device: info.device_name })
+        Some(Gpu { ctx: std::mem::ManuallyDrop::new(ctx), encoder, pipes, targets: Vec::new(), models: Vec::new(), cache: Vec::new(), cache_bytes: 0, fades: None, heat: None, heat_buf: None, relief: None, relief_buf: None, last: None, studio: None, device: info.device_name })
     }
     fn wait(&mut self) -> bool { match self.last.take() { Some(s) => self.ctx.wait_for(&s, WAIT_MS), None => true } }
     fn same_model(m: &Model, l: &(&Arc<Mesh>, Option<u32>)) -> bool {
@@ -576,6 +576,7 @@ impl Gpu {
     }
     /// A picture of the model in layers (each a mesh and its fade group, None: each triangle's own), each group at its fade.
     pub fn render_layers(&mut self, layers: &[(&Arc<Mesh>, Option<u32>)], fades: &[f32], cam: &Camera, w: usize, h: usize, back: &Backdrop) -> Option<Vec<u8>> {
+        if self.studio.is_some() { return self.render_studio(layers, fades, cam, w, h, back) }
         let (staging, copies) = self.prepare_uploads(layers)?;
         let size = (w as u32, h as u32);
         let (at, needs_init) = self.target(size);
@@ -631,12 +632,60 @@ impl Gpu {
     }
 }
 impl Gpu {
+    /// `render_layers` in the studio (raystudio.rs).
+    fn render_studio(&mut self, layers: &[(&Arc<Mesh>, Option<u32>)], fades: &[f32], cam: &Camera, w: usize, h: usize, back: &Backdrop) -> Option<Vec<u8>> {
+        let begun = std::time::Instant::now();
+        let (staging, copies) = self.prepare_uploads(layers)?;
+        if !self.wait() { if let Some(s) = staging { self.ctx.destroy_buffer(s); } return None }
+        let fresh = staging.is_some();
+        let fading = self.put_fades(fades); let fbuf = self.fades?.0; let (heat, relief) = (self.put_heat(), self.put_relief());
+        let mut s = self.studio.take()?;
+        let kit = studio::Kit { ctx: &self.ctx, encoder: &mut self.encoder, models: &self.models, fades: fbuf, fading, heat, relief, upload: staging.map(|s| (s, copies)) };
+        let (done, read) = s.draw(kit, layers, fades, cam, w, h, back);
+        let px = self.read(done, read, w, h);
+        if let Some(b) = staging { self.ctx.destroy_buffer(b); }
+        if px.is_some() && !fresh && !s.keeps_up(begun.elapsed().as_secs_f64() * 1000.0) { log::info!("3D page: {} is too slow for the studio, drawing plainly", self.device); s.forget(&self.ctx); return px }
+        self.studio = Some(s);
+        px
+    }
+    /// A picture's bytes once the GPU has made it.
+    fn read(&mut self, done: gpu::SyncPoint, from: gpu::Buffer, w: usize, h: usize) -> Option<Vec<u8>> {
+        if !self.ctx.wait_for(&done, WAIT_MS) { self.last = Some(done); return None }
+        self.ctx.sync_buffer(from);
+        let n = w * h * 4; let mut px = Vec::with_capacity(n);
+        unsafe { read_back(from.data(), px.as_mut_ptr(), n); px.set_len(n); }
+        Some(px)
+    }
+    /// Begins the traced picture (raystudio.rs `trace`), of the heat the last picture was of.
+    pub(super) fn trace(&mut self, layers: &[(&Arc<Mesh>, Option<u32>)], pack: &(Vec<studio::Node>, Vec<studio::Tri>), cam: &Camera, w: usize, h: usize, back: &Backdrop) -> Option<u64> {
+        if !self.wait() { return None }
+        let heat = self.heat.as_deref().unwrap_or(&[0.0]);
+        Some(self.studio.as_mut()?.trace(&self.ctx, layers, pack, heat, cam, w, h, back))
+    }
+    #[cfg(test)] pub(super) fn studio_for_tests(&self) -> Option<Studio> { Studio::open(&self.ctx) }
+    #[cfg(test)] pub(super) fn put_studio(&mut self, s: Studio) { self.studio = Some(s); }
+    pub(super) fn trace_on(&mut self, id: u64) -> Option<u32> { if !self.wait() { return None } self.studio.as_mut()?.trace_on(&self.ctx, &mut self.encoder, id, WAIT_MS * 5) }
+    pub(super) fn trace_show(&mut self, id: u64, w: usize, h: usize) -> Option<Vec<u8>> {
+        let (done, from) = self.studio.as_mut()?.trace_show(&self.ctx, &mut self.encoder, id)?;
+        self.read(done, from, w, h)
+    }
+}
+impl Mux {
+    fn ready(&mut self) -> Option<&mut Gpu> { match self.slots.get_mut(self.active?) { Some((_, Slot::Ready(g))) => Some(g), _ => None } }
+    /// The view just drawn, traced: begun on the device that drew it (its id there), some rows more, and the picture so far. Between them the
+    /// lock is let go, so another page's picture is not kept waiting; None ends it.
+    pub fn trace(&mut self, layers: &[(&Arc<Mesh>, Option<u32>)], pack: &(Vec<studio::Node>, Vec<studio::Tri>), cam: &Camera, w: usize, h: usize, back: &Backdrop) -> Option<u64> { let heat = self.heat.clone(); let g = self.ready()?; g.heat = heat; g.trace(layers, pack, cam, w, h, back) }
+    pub fn trace_on(&mut self, id: u64) -> Option<u32> { self.ready()?.trace_on(id) }
+    pub fn trace_show(&mut self, id: u64, w: usize, h: usize) -> Option<Vec<u8>> { self.ready()?.trace_show(id, w, h) }
+}
+impl Gpu {
     /// Parks active layers in the bounded VRAM LRU cache when the page is put away so returning
     /// to a still-live `Arc<Mesh>` (A→B→A) avoids re-packing and re-uploading; dropped meshes are pruned.
     pub fn forget(&mut self) {
         if self.wait() {
             self.prune_dead_cache();
             for m in std::mem::take(&mut self.models) { self.park_model(m); }
+            if let Some(s) = &mut self.studio { s.forget(&self.ctx); }
         }
     }
     /// Releases all active and cached VRAM buffers (used when switching adapters or dropping to CPU).
@@ -645,12 +694,14 @@ impl Gpu {
             for m in std::mem::take(&mut self.models) { self.ctx.destroy_buffer(m.verts); }
             for m in std::mem::take(&mut self.cache) { self.ctx.destroy_buffer(m.verts); }
             self.cache_bytes = 0;
+            if let Some(s) = &mut self.studio { s.forget(&self.ctx); }
         }
     }
 }
 impl Drop for Gpu {
     fn drop(&mut self) {
         self.wait();
+        if let Some(mut s) = self.studio.take() { s.forget(&self.ctx); }
         for t in std::mem::take(&mut self.targets) { self.drop_target(t); }
         for m in std::mem::take(&mut self.models) { self.ctx.destroy_buffer(m.verts); }
         for m in std::mem::take(&mut self.cache) { self.ctx.destroy_buffer(m.verts); }

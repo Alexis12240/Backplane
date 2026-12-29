@@ -727,7 +727,8 @@ pub fn set_renderer_choice(s: &str) { RendererMode::parse(s).make_current(); }
 
 /// What draws: the GPU multiplexer (solid_gpu::mux), or the CPU cores when in CPU mode, no GPU fits, or GPU rendering fails.
 /// `cpu`: the layers made one mesh for the CPU's drawing, and the layers it was made of (Weak: no later mesh can take their addresses).
-#[derive(Default)] struct Drawer { cpu: Option<(Vec<std::sync::Weak<Mesh>>, Arc<Mesh>)> }
+/// `tree`: the layers' triangles as the traced picture finds them (raystudio.rs `pack`), and the layers it was made of.
+#[derive(Default)] struct Drawer { #[cfg(any(target_os = "linux", target_os = "windows"))] tree: Option<(Vec<std::sync::Weak<Mesh>>, (Vec<super::raystudio::Node>, Vec<super::raystudio::Tri>))>, cpu: Option<(Vec<std::sync::Weak<Mesh>>, Arc<Mesh>)> }
 impl Drawer {
     fn draw(&mut self, model: &Layers, fades: &[f32], cam: &Camera, w: usize, h: usize, ss: usize, back: &raster::Backdrop, alive: &(dyn Fn() -> bool + Sync)) -> Option<(Vec<u8>, &'static str)> {
         self.draw_with_mode(RendererMode::current(), model, fades, cam, w, h, ss, back, alive)
@@ -750,6 +751,29 @@ impl Drawer {
         let over = raster::Over { relief: shadows.as_deref(), warm: model.heat.as_deref().map(|h| model.warm(h)) };
         raster::render_over(&mesh, fades, &over, cam, w, h, ss, back, alive).map(|px| (px, "cpu"))
     }
+    /// Follows the light of the view just drawn, sample after sample, and gives each picture worth showing to `show` (false: nobody takes it any more), until it is
+    /// done, `idle` says something else is wanted, or the machine is too slow for it (raystudio.rs).
+    fn trace(&mut self, model: &Layers, cam: &Camera, w: usize, h: usize, back: &raster::Backdrop, idle: &dyn Fn() -> bool, show: &mut dyn FnMut(Vec<u8>) -> bool) {
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))] { let _ = (model, cam, w, h, back, idle, show); }
+        #[cfg(any(target_os = "linux", target_os = "windows"))] {
+            use super::{raystudio as studio, solid_gpu::mux};
+            // a moment first: a view between two moves is not worth beginning
+            for _ in 0..9 { if !studio::tracing() || !idle() { return } std::thread::sleep(std::time::Duration::from_millis(20)); }
+            let list = model.list();
+            let made = self.tree.as_ref().is_some_and(|(of, _)| of.len() == list.len() && of.iter().zip(&list).all(|(w, l)| std::sync::Weak::as_ptr(w) == Arc::as_ptr(l.0)));
+            if !made { self.tree = Some((list.iter().map(|l| Arc::downgrade(l.0)).collect(), studio::pack(&list))); }
+            let Some((_, tree)) = &self.tree else { return };
+            if !idle() { return }
+            let gpu = || mux().lock().unwrap_or_else(|e| e.into_inner());
+            let heat = model.heat.as_ref().map(|h| h.pack(&model.rows(h)));
+            let Some(id) = ({ let mut m = gpu(); m.heat = heat; m.trace(&list, tree, cam, w, h, back) }) else { return };
+            while studio::tracing() && idle() {
+                let Some(n) = gpu().trace_on(id) else { return };
+                if studio::worth_showing(n) { let Some(px) = gpu().trace_show(id, w, h) else { return }; if !show(px) { return } }
+                if n >= studio::DONE { return }
+            }
+        }
+    }
     /// The layers as one mesh for the CPU's drawing: the one made last when they are its layers, that one with the new layers appended when
     /// they are its layers and more (parts arriving: not every layer copied again a part), else made again.
     fn cpu_mesh(&mut self, model: &Layers) -> Option<Arc<Mesh>> {
@@ -769,7 +793,7 @@ impl Drawer {
     }
     /// The model's buffer off the GPU (the page is put away).
     fn forget(&mut self) {
-        #[cfg(any(target_os = "linux", target_os = "windows"))] { super::solid_gpu::mux().lock().unwrap_or_else(|e| e.into_inner()).forget(); }
+        #[cfg(any(target_os = "linux", target_os = "windows"))] { super::solid_gpu::mux().lock().unwrap_or_else(|e| e.into_inner()).forget(); self.tree = None; }
     }
 }
 /// Frames queue (every part frame counts; a burst is applied at once, then one model goes to the page); a render request is the latest only.
@@ -800,8 +824,14 @@ impl Worker {
             if let Some((key, mesh, fades, cam, view_rev, w, h, ss, my, draft, back)) = render {
                 let t0 = std::time::Instant::now();
                 let g = g2.clone();
+                let g3 = g.clone();
                 if let Some((px, by)) = drawer.draw(&mesh, &fades, &cam, w, h, ss, &back, &move || wanted(draft, my, g.load(Ordering::Relaxed))) {
-                    if let Some(image) = to_image(px, w, h) { if tx.send_blocking(Msg::Image { ticket: my, key, view_rev, image, ms: t0.elapsed().as_secs_f64() * 1000.0, w, h, by, draft }).is_err() { return } }
+                    if let Some(image) = to_image(px, w, h) { if tx.send_blocking(Msg::Image { ticket: my, key: key.clone(), view_rev, image, ms: t0.elapsed().as_secs_f64() * 1000.0, w, h, by, draft }).is_err() { return } }
+                    // left still, its light is followed until it is done or something else is asked for
+                    if !draft && by != "cpu" && fades.iter().all(|f| *f >= 1.0) {
+                        let idle = || g3.load(Ordering::Relaxed) == my && { let p = s2.0.lock().unwrap_or_else(|e| e.into_inner()); p.frames.is_empty() && p.render.is_none() && !p.shutdown && !p.forget };
+                        drawer.trace(&mesh, &cam, w, h, &back, &idle, &mut |px| to_image(px, w, h).is_none_or(|image| tx.send_blocking(Msg::Image { ticket: my, key: key.clone(), view_rev, image, ms: t0.elapsed().as_secs_f64() * 1000.0, w, h, by: "traced", draft }).is_ok()));
+                    }
                 }
             }
         } }).ok();
@@ -1045,13 +1075,22 @@ impl SolidCore {
     }
     fn apply_image(&mut self, ticket: u64, key: String, view_rev: u64, image: Arc<RenderImage>, w: usize, h: usize) -> bool {
         if !shows_for_key(&self.key, &key, ticket, self.on_screen, self.floor) { return false; } // stale key or ticket: never paint another model's picture
+        self.put_image(ticket, key, view_rev, image, w, h);
+        true
+    }
+    /// The same picture again with more of its light followed (raystudio.rs): only over the picture it is of, which is still the one shown.
+    fn refine_image(&mut self, ticket: u64, key: String, view_rev: u64, image: Arc<RenderImage>, w: usize, h: usize) -> bool {
+        if ticket != self.on_screen || ticket < self.floor || self.key.is_empty() || self.key != key || self.image_key != key || self.image_size != (w, h) { return false }
+        self.put_image(ticket, key, view_rev, image, w, h);
+        true
+    }
+    fn put_image(&mut self, ticket: u64, key: String, view_rev: u64, image: Arc<RenderImage>, w: usize, h: usize) {
         self.on_screen = ticket;
         self.image_key = key;
         self.image_size = (w, h);
         self.image_view_rev = view_rev;
         self.image_gen = self.image_gen.wrapping_add(1);
         if let Some(old) = self.image.replace(image) { self.retired.push((old, self.frames)); }
-        true
     }
     /// Restore `prev` when it matches `key`. Restores its cached pixels immediately only when viewport size, view revision, backdrop and probe still match.
     fn restore_kept(&mut self, key: &str, panel_wh_sf: (f32, f32, f32), draft_scale: f32) -> bool {
@@ -1357,6 +1396,10 @@ impl SolidPage {
             }
             Msg::Building(key) => self.set_stage(Some(Stage { key, text: BUILDING.into(), since: std::time::Instant::now(), about: 0, retrying: false }), cx),
             Msg::Image { ticket, key, view_rev, image, ms, w, h, by, draft } => {
+                if by == "traced" { // its time is the light's, not a picture's
+                    if self.core.refine_image(ticket, key, view_rev, image, w, h) { self.stats = Stats { images: self.stats.images + 1, painted: self.painted_count(), by, ..self.stats }; cx.notify(); }
+                    return
+                }
                 if draft { self.draft_scale = draft_scale(self.draft_scale, ms); }
                 if !self.core.apply_image(ticket, key, view_rev, image, w, h) { return }
                 self.stats = Stats { images: self.stats.images + 1, painted: self.painted_count(), last_ms: ms, last_size: (w, h), by }; cx.notify();
@@ -1517,6 +1560,10 @@ impl SolidPage {
     pub fn run_tool(&mut self, tool: SolidTool, cx: &mut Context<Self>) {
         match tool {
             SolidTool::View(view) => self.set_view(view),
+            SolidTool::Rays => {
+                #[cfg(any(target_os = "linux", target_os = "windows"))] super::raystudio::set_tracing(!super::raystudio::tracing());
+                self.ask_render(false); // begins it, or puts the moving view's picture back
+            }
             SolidTool::Snap => {
                 /* i18n-ok: a folder name */ let dir = std::env::var_os("BACKPLANE_GPUI_SNAP_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| crate::plat::user_home().map(|h| h.join("Pictures/Backplane")).unwrap_or_default());
                 /* i18n-ok: the note is drawn through note_words */ self.note = match self.snap(&dir) { Ok(p) => format!("Saved {}", p.display()), Err(e) => format!("Snap view failed: {e}") };
@@ -1538,7 +1585,8 @@ impl SolidPage {
         let tools = solid_tools(); let n = tools_that_fit(&tools.iter().map(|t| t.label.chars().count()).collect::<Vec<_>>(), room, crate::scale::s());
         for tool in tools.into_iter().take(n) {
             bar = bar.child(div().id(SharedString::from(tool.id)).px_2().h(crate::scale::tpx(TOOL_H)).flex().items_center().text_size(crate::scale::tpx(12.)).text_color(rgb(0xc8ced9)).bg(rgba(0x1d2430dd)).border_1().border_color(rgb(0x3a4456)).cursor_pointer()
-                .hover(|d| d.bg(rgba(0x2a3548ee))).child(tool.label)
+                .hover(|d| d.bg(rgba(0x2a3548ee))).when(tool.active, |d| d.border_color(rgb(0xffe066))).child(tool.label)
+                .when(tool.action == SolidTool::Rays, |d| d.tooltip(crate::keys::tip(&tf("viewer.rays.tip", &[]), "", false)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _, cx| this.run_tool(tool.action, cx))));
         }
@@ -1562,13 +1610,19 @@ pub fn tools_that_fit(labels: &[usize], room: f32, k: f32) -> usize {
     n.max(1).min(labels.len())
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum SolidTool { View(&'static str), Snap, ClearProbe }
+pub enum SolidTool { View(&'static str), Snap, /** the light of a view left still, followed ray by ray, or not */ Rays, ClearProbe }
+/// Whether a view left still is traced, and whether this machine can at all (raystudio.rs).
+#[cfg(any(target_os = "linux", target_os = "windows"))] fn rays() -> (bool, bool) { (super::raystudio::tracing(), super::raystudio::can_trace()) }
+#[cfg(not(any(target_os = "linux", target_os = "windows")))] fn rays() -> (bool, bool) { (false, false) }
 
 pub fn solid_tools() -> Vec<crate::pane_tool::PaneTool<SolidTool>> {
-    [("viewer.fit", "fit"), ("viewer.c.view.iso", "iso"), ("viewer.c.view.top", "top"), ("viewer.c.view.bottom", "bottom"), ("viewer.c.view.front", "front"), ("viewer.c.view.right", "right"), ("viewer.c.view.back", "back"), ("viewer.c.view.left", "left"), ("viewer.c.view.snap", "snap")].into_iter().map(|(key, view)| {
+    let mut tools = [("viewer.fit", "fit"), ("viewer.c.view.iso", "iso"), ("viewer.c.view.top", "top"), ("viewer.c.view.bottom", "bottom"), ("viewer.c.view.front", "front"), ("viewer.c.view.right", "right"), ("viewer.c.view.back", "back"), ("viewer.c.view.left", "left"), ("viewer.c.view.snap", "snap")].into_iter().map(|(key, view)| {
         let action = if view == "snap" { SolidTool::Snap } else { SolidTool::View(view) };
         crate::pane_tool::PaneTool::new(format!("solid-{view}"), t(key), action)
-    }).collect()
+    }).collect::<Vec<_>>();
+    let (on, can) = rays();
+    if can { let mut tool = crate::pane_tool::PaneTool::new("solid-rays", tf("viewer.rays", &[]), SolidTool::Rays); tool.active = on; tools.insert(1, tool); }
+    tools
 }
 
 impl Render for SolidPage {
