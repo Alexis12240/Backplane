@@ -80,7 +80,7 @@ private struct RenderSheet: View {
             VStack(spacing: 10) {
                 if let result {
                     DZoom(decoded: result.1, active: true, preserveZoom: true).frame(maxWidth: .infinity, maxHeight: .infinity)
-                    if let note = standins?.note({ Tr.sexcrandr_standins(n: $0, parts: $1) }) {
+                    if let note = standins?.note({ standins?.library == true ? Tr.sexcrandr_standins_library(n: $0, parts: $1) : Tr.sexcrandr_standins(n: $0, parts: $1) }) {
                         Text(note)
                             .font(.caption)
                             .foregroundStyle(.secondary)

@@ -7149,6 +7149,7 @@ sexcrandr.parts	Exporting 3D components & procedural fallbacks...	3D 部品と�
 sexcrandr.maps	Synthesizing PBR soldermask, copper & silkscreen maps...	ソルダーレジスト、銅箔、シルクの PBR マップを生成しています…	Generando mapas PBR de máscara de soldadura, cobre y serigrafía…
 sexcrandr.solder	Generating reflowed solder fillets...	リフローはんだのフィレットを生成しています…	Generando filetes de soldadura por refusión…
 sexcrandr.standins	No 3D model, drawn as simple shapes ({n}): {parts}	3Dモデルがないため簡易形状で表示（{n}）: {parts}	Sin modelo 3D, dibujados como formas simples ({n}): {parts}
+sexcrandr.standins.library	KiCad's 3D model library was not found, drawn as simple shapes ({n}): {parts}	KiCadの3Dモデルライブラリが見つからないため簡易形状で表示（{n}）: {parts}	No se encontró la biblioteca de modelos 3D de KiCad, dibujados como formas simples ({n}): {parts}
 sexcrandr.launch	Launching SexyRendr studio window...	SexyRendr のスタジオウィンドウを開いています…	Abriendo la ventana del estudio de SexyRendr…
 sexcrandr.opened	Opened in SexyRendr	SexyRendr で開きました	Se abrió en SexyRendr
 sexcrandr.phone.title	SexyRendr	SexyRendr	SexyRendr
@@ -11623,6 +11624,9 @@ kicad.said.unread	the board could not be read	基板を読み取れませんで�
 
     /// sexcrandr.standins = No 3D model, drawn as simple shapes ({n}): {parts}
     static func sexcrandr_standins(n: String, parts: String) -> String { f("sexcrandr.standins", ["n": n, "parts": parts]) }
+
+    /// sexcrandr.standins.library = KiCad's 3D model library was not found, drawn as simple shapes ({n}): {parts}
+    static func sexcrandr_standins_library(n: String, parts: String) -> String { f("sexcrandr.standins.library", ["n": n, "parts": parts]) }
 
     /// settings.row.every.agent.gets.these.from.its2 = {what}. Every agent gets these from its next turn.
     static func settings_row_every_agent_gets_these_from_its2(what: String) -> String { f("settings.row.every.agent.gets.these.from.its2", ["what": what]) }

@@ -75,6 +75,7 @@ jobs:
           dist/sexcrandr/sexcrandr-venv/bin/python -I test/sexcrandr/integration_test.py
           dist/sexcrandr/sexcrandr-venv/bin/python -I test/sexcrandr/fab_style_test.py
           dist/sexcrandr/sexcrandr-venv/bin/python -I test/sexcrandr/finishes_test.py
+          dist/sexcrandr/sexcrandr-venv/bin/python -I test/sexcrandr/leaded_test.py
       - name: download Backplane KiCad runtime
         run: |
           set -euo pipefail

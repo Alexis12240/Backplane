@@ -405,7 +405,7 @@ fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
     let rt4 = textureLoad(tRT4, px, 0);
 
     let base = rt0.rgb;
-    let bakedAO = rt0.a;
+    let bakedAO = min(rt0.a, 1.0); // above 1: a body light enters (gbuffer.wgsl)
     let N = normalize(rt1.xyz);
     let rough = max(0.06, rt1.a);
     let coatN = normalize(rt2.xyz);

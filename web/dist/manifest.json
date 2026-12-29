@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "totalAssetGzipBytes": 985112,
+  "totalAssetGzipBytes": 985287,
   "styleTokensSha256": "298560e2f18ea0144fb2db50a7856924a4b3b6b25854ca5ae7240228c1c85836",
   "i18nKeys": [
     "action.reason.cancelled.by.system",
@@ -1060,6 +1060,7 @@
     "sexcrandr.silk",
     "sexcrandr.solder",
     "sexcrandr.standins",
+    "sexcrandr.standins.library",
     "sexcrandr.starting",
     "sexcrandr.step",
     "sexcrandr.studio",
@@ -1310,7 +1311,7 @@
     "web.voice.limit",
     "web.voice.tail"
   ],
-  "i18nSubsetSha256": "98b9c94d4818726b6d168667f4d24e24d438056c73dd0c057ba01fb29d70033a",
+  "i18nSubsetSha256": "35645b72d93484a07b1abb987d254623b2e40c5f56d05e4c7a7e582a5a57fb40",
   "inputs": {
     "web/src/accounts-model.ts": "90e0cef39ec4d41aac6948623a1ebca0970348d1529e62d54fb10e9320d442b9",
     "web/src/accounts.ts": "921e3ecc58d94d53737736bf5ed99b7a4de6cc8d8c292675d0e055b3395cd83c",
@@ -1453,7 +1454,7 @@
     "web/src/viewers/responsive.css": "34e747e79923693afc56e3c40d72bbbe680c0c8ef001bcac09b58c6d2a73c372",
     "web/src/viewers/review-focus.ts": "c616743f5d63c835908458489e62ed9e614cee8afb2f6c66bb75aa1419837e2a",
     "web/src/viewers/rich-views.ts": "31f5a0266bcb7d345c26211866a4229653c2092eb25b22a288472017f145f118",
-    "web/src/viewers/sexcrandr.ts": "511a1111eea2b8f7522d2fbf9abb21bb61f0d2ef54e5a663332abfda4de8b699",
+    "web/src/viewers/sexcrandr.ts": "41f9f884c687b1d89f4102586495a293a86138ed2b0cd5c2487865ee84e6adb8",
     "web/src/viewers/smoke.ts": "4cd9dbac78d1e958459dd7ab350c79f6d1aab0d9077cd85e9b0c11a8f2ec886d",
     "web/src/viewers/solid3d.ts": "dfad3b2f87130c8bfd58719cfb52f715acb7bf3024e98464ea672979b70bb136",
     "web/src/viewers/solidcraft-web.ts": "80dee77df633b0599c639392789d494183c45a85b33e0c2120a0b59f5d8f77e8",
@@ -1501,9 +1502,9 @@
   },
   "outputs": {
     "assets/app.js": {
-      "bytes": 982340,
-      "gzipBytes": 293076,
-      "sha256": "426d3c257da182c95ae6b17370522d2418560278372b423a3adb51c373730139"
+      "bytes": 982653,
+      "gzipBytes": 293135,
+      "sha256": "f396ddaa98ab13f2c9aa8a84669280e536b0142f4a9c4240da614207c5deec69"
     },
     "assets/bp-wasm-core.wasm": {
       "bytes": 1389872,
@@ -1526,9 +1527,9 @@
       "sha256": "5b0f22a3329f59809216aabe58d8dbbedbd46d29e4a2373a727529daa2441a2c"
     },
     "assets/kicad-editor.js": {
-      "bytes": 85357,
-      "gzipBytes": 28233,
-      "sha256": "6b18f19a33595c0ed1af2d01ae5008b77f56c1641ea60b2ec5aae4eb6cf786f1"
+      "bytes": 85822,
+      "gzipBytes": 28349,
+      "sha256": "87572336d10f4926d6ad06e241591cf6ed1e3218cf4910e425ef5eb03e5bc9c9"
     },
     "assets/mesh-worker.js": {
       "bytes": 11778,
