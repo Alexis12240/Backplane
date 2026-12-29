@@ -5416,6 +5416,68 @@ gpui.mgmt.fab.review	Review: {must} must · {should} should · {notes} notes	レ
 gpui.mgmt.fab.stackup	stackup {id}, 50 Ω outer line {w} mm	層構成 {id}、外層50 Ωの線幅 {w} mm	apilado {id}, línea externa 50 Ω {w} mm
 gpui.mgmt.fab.proposed	Proposed:	提案：	Propuesto:
 gpui.mgmt.fab.use	Use	使う	Usar
+gpui.mgmt.fab.fix	To fix	修正が必要	Por corregir
+gpui.mgmt.fab.conflict	Your rule "{rule}" allows {have} for {what}. The fab's limit is {need}.	ルール「{rule}」は{what}に{have}を許可しています。製造元の限界値は{need}です。	Tu regla "{rule}" permite {have} en {what}. El límite del fabricante es {need}.
+gpui.mgmt.fab.conflict.how	Raise it to {need} or more in the project's DRC rules.	プロジェクトのDRCルールで{need}以上に上げてください。	Súbela a {need} o más en las reglas DRC del proyecto.
+gpui.mgmt.fab.suggest	The board setup allows {project} mm for {what}. The fab's limit is {fab} mm.	基板設定は{what}に{project} mmを許可しています。製造元の限界値は{fab} mmです。	La configuración de la placa permite {project} mm en {what}. El límite del fabricante es {fab} mm.
+gpui.mgmt.fab.raise	Raise to {fab} mm	{fab} mmに上げる	Subir a {fab} mm
+gpui.mgmt.fab.drc.missing	KiCad's DRC does not check the fab's limits yet	KiCadのDRCはまだ製造元の限界値を確認していません	El DRC de KiCad aún no comprueba los límites del fabricante
+gpui.mgmt.fab.drc.older	KiCad's DRC checks older fab limits	KiCadのDRCは古い製造元の限界値を確認しています	El DRC de KiCad comprueba límites anteriores del fabricante
+gpui.mgmt.fab.drc.why	They go into the project's DRC rules. Your own rules stay as they are.	プロジェクトのDRCルールに入ります。自分のルールはそのままです。	Se guardan en las reglas DRC del proyecto. Tus reglas quedan como están.
+gpui.mgmt.fab.drc.add	Add the limits	限界値を追加	Añadir los límites
+gpui.mgmt.fab.drc.renew	Update the limits	限界値を更新	Actualizar los límites
+gpui.mgmt.fab.runreview	Run design review	設計レビューを実行	Revisar el diseño
+gpui.mgmt.fab.seefindings	See findings	指摘を見る	Ver hallazgos
+gpui.mgmt.fab.askjudge	Ask the agent to check the datasheets	エージェントにデータシートの確認を頼む	Pedir al agente que revise las hojas de datos
+gpui.mgmt.fab.copysummary	Copy summary	概要をコピー	Copiar resumen
+gpui.mgmt.fab.readon	limits read {day}	限界値の取得日 {day}	límites leídos el {day}
+gpui.mgmt.fab.board	{kind} · {layers} layers · {oz} oz · {mm} mm · {finish}	{kind} · {layers}層 · {oz} oz · {mm} mm · {finish}	{kind} · {layers} capas · {oz} oz · {mm} mm · {finish}
+gpui.mgmt.fab.showlimits	See the fab's {n} limits	製造元の限界値{n}件を見る	Ver los {n} límites del fabricante
+gpui.mgmt.fab.hidelimits	Hide the limits	限界値を隠す	Ocultar los límites
+gpui.mgmt.fab.what.most.copper.layers	most copper layers	銅層の最大数	máximo de capas de cobre
+gpui.mgmt.fab.what.layer.counts	layer counts	層数	números de capas
+gpui.mgmt.fab.what.track.width	track width	配線幅	ancho de pista
+gpui.mgmt.fab.what.copper.to.copper.spacing	copper to copper spacing	銅箔間隔	separación entre cobres
+gpui.mgmt.fab.what.smallest.drilled.hole	smallest drilled hole	最小ドリル穴	taladro más pequeño
+gpui.mgmt.fab.what.largest.drilled.hole	largest drilled hole	最大ドリル穴	taladro más grande
+gpui.mgmt.fab.what.via.hole	via hole	ビア穴	agujero de vía
+gpui.mgmt.fab.what.via.diameter	via diameter	ビア径	diámetro de vía
+gpui.mgmt.fab.what.via.ring	via ring	ビアのリング	anillo de vía
+gpui.mgmt.fab.what.plated.hole.ring	plated hole ring	めっき穴のリング	anillo de agujero metalizado
+gpui.mgmt.fab.what.plated.part.hole	plated part hole	部品用めっき穴	agujero metalizado de componente
+gpui.mgmt.fab.what.non.plated.hole	non-plated hole	非めっき穴	agujero sin metalizar
+gpui.mgmt.fab.what.plated.slot.width	plated slot width	めっき長穴の幅	ancho de ranura metalizada
+gpui.mgmt.fab.what.non.plated.slot.width	non-plated slot width	非めっき長穴の幅	ancho de ranura sin metalizar
+gpui.mgmt.fab.what.via.hole.to.hole	via hole to hole	ビア穴の間隔	entre agujeros de vía
+gpui.mgmt.fab.what.pad.hole.to.hole	pad hole to hole	パッド穴の間隔	entre agujeros de pad
+gpui.mgmt.fab.what.castellated.hole	castellated hole	端面スルーホール径	agujero almenado
+gpui.mgmt.fab.what.via.hole.to.track	via hole to track	ビア穴と配線の間隔	de agujero de vía a pista
+gpui.mgmt.fab.what.plated.hole.to.track	plated hole to track	めっき穴と配線の間隔	de agujero metalizado a pista
+gpui.mgmt.fab.what.non.plated.hole.to.track	non-plated hole to track	非めっき穴と配線の間隔	de agujero sin metalizar a pista
+gpui.mgmt.fab.what.pad.to.track	pad to track	パッドと配線の間隔	de pad a pista
+gpui.mgmt.fab.what.pad.to.pad.different.nets	pad to pad (different nets)	パッド間隔（異なるネット）	entre pads (redes distintas)
+gpui.mgmt.fab.what.copper.to.board.edge	copper to board edge	銅箔と基板端の間隔	del cobre al borde de la placa
+gpui.mgmt.fab.what.copper.to.v.cut	copper to V-cut	銅箔とVカットの間隔	del cobre al corte en V
+gpui.mgmt.fab.what.silkscreen.line	silkscreen line	シルクの線幅	línea de serigrafía
+gpui.mgmt.fab.what.silkscreen.text.height	silkscreen text height	シルク文字の高さ	altura del texto de serigrafía
+gpui.mgmt.fab.what.pad.to.silkscreen	pad to silkscreen	パッドとシルクの間隔	de pad a serigrafía
+gpui.mgmt.fab.what.solder.mask.bridge.pad.gap	solder mask bridge (pad gap)	レジストブリッジ（パッド間）	puente de máscara de soldadura (entre pads)
+gpui.mgmt.fab.what.solder.mask.expansion	solder mask expansion	レジストの拡張	expansión de la máscara de soldadura
+gpui.mgmt.fab.what.smallest.board.side	smallest board side	基板の最小辺	lado más corto de la placa
+gpui.mgmt.fab.what.largest.board.long.side	largest board, long side	最大基板の長辺	placa más grande, lado largo
+gpui.mgmt.fab.what.largest.board.short.side	largest board, short side	最大基板の短辺	placa más grande, lado corto
+gpui.mgmt.fab.what.board.thicknesses	board thicknesses	基板の厚さ	grosores de placa
+gpui.mgmt.fab.what.surface.finishes	surface finishes	表面処理	acabados de superficie
+gpui.mgmt.fab.what.hole.tolerance.plus	hole tolerance (+)	穴の公差（+）	tolerancia de agujero (+)
+gpui.mgmt.fab.what.hole.tolerance.minus	hole tolerance (-)	穴の公差（-）	tolerancia de agujero (-)
+gpui.mgmt.fab.what.impedance.tolerance	impedance tolerance	インピーダンス公差	tolerancia de impedancia
+gpui.mgmt.fab.what.castellated.holes	castellated holes	端面スルーホール	agujeros almenados
+gpui.mgmt.fab.what.via.types	via types	ビアの種類	tipos de vía
+gpui.mgmt.fab.what.microvia.hole	microvia hole	マイクロビア穴	agujero de microvía
+gpui.mgmt.fab.what.largest.microvia.hole	largest microvia hole	最大マイクロビア穴	agujero de microvía más grande
+gpui.mgmt.fab.what.buried.via.hole	buried via hole	埋込ビア穴	agujero de vía enterrada
+gpui.mgmt.fab.what.plated.hole.to.inner.copper	plated hole to inner copper	めっき穴と内層銅箔の間隔	de agujero metalizado a cobre interno
+gpui.mgmt.fab.what.non.plated.hole.ring	non-plated hole ring	非めっき穴のリング	anillo de agujero sin metalizar
 gpui.keys.mgmt.bom	BOM panel beside the design: open or close	設計の横のBOMパネルを開く・閉じる	Panel BOM junto al diseño: abrir o cerrar
 gpui.keys.mgmt.checks	Checks panel beside the design: open or close	設計の横のチェックパネルを開く・閉じる	Panel de comprobaciones junto al diseño: abrir o cerrar
 gpui.keys.mgmt.life	Lifecycle panel beside the design: open or close	設計の横のライフサイクルパネルを開く・閉じる	Panel de ciclo de vida junto al diseño: abrir o cerrar
@@ -10810,6 +10872,27 @@ cat.lounge.call	pspsps	にゃ？	psps psps
 
     /// gpui.mgmt.fab.stackup = stackup {id}, 50 Ω outer line {w} mm
     static func gpui_mgmt_fab_stackup(id: String, w: String) -> String { f("gpui.mgmt.fab.stackup", ["id": id, "w": w]) }
+
+    /// gpui.mgmt.fab.conflict = Your rule "{rule}" allows {have} for {what}. The fab's limit is {need}.
+    static func gpui_mgmt_fab_conflict(rule: String, have: String, what: String, need: String) -> String { f("gpui.mgmt.fab.conflict", ["rule": rule, "have": have, "what": what, "need": need]) }
+
+    /// gpui.mgmt.fab.conflict.how = Raise it to {need} or more in the project's DRC rules.
+    static func gpui_mgmt_fab_conflict_how(need: String) -> String { f("gpui.mgmt.fab.conflict.how", ["need": need]) }
+
+    /// gpui.mgmt.fab.suggest = The board setup allows {project} mm for {what}. The fab's limit is {fab} mm.
+    static func gpui_mgmt_fab_suggest(project: String, what: String, fab: String) -> String { f("gpui.mgmt.fab.suggest", ["project": project, "what": what, "fab": fab]) }
+
+    /// gpui.mgmt.fab.raise = Raise to {fab} mm
+    static func gpui_mgmt_fab_raise(fab: String) -> String { f("gpui.mgmt.fab.raise", ["fab": fab]) }
+
+    /// gpui.mgmt.fab.readon = limits read {day}
+    static func gpui_mgmt_fab_readon(day: String) -> String { f("gpui.mgmt.fab.readon", ["day": day]) }
+
+    /// gpui.mgmt.fab.board = {kind} · {layers} layers · {oz} oz · {mm} mm · {finish}
+    static func gpui_mgmt_fab_board(kind: String, layers: String, oz: String, mm: String, finish: String) -> String { f("gpui.mgmt.fab.board", ["kind": kind, "layers": layers, "oz": oz, "mm": mm, "finish": finish]) }
+
+    /// gpui.mgmt.fab.showlimits = See the fab's {n} limits
+    static func gpui_mgmt_fab_showlimits(n: String) -> String { f("gpui.mgmt.fab.showlimits", ["n": n]) }
 
     /// gpui.mgmt.checks.behind = after {what}
     static func gpui_mgmt_checks_behind(what: String) -> String { f("gpui.mgmt.checks.behind", ["what": what]) }
