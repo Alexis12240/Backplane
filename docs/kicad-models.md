@@ -52,5 +52,9 @@ until "Put back". A KiCad newer than the one that saved the board writes its own
   grid the rounded edges of an 0402 or an oscillator collapsed or turned over.
 - Each face of the STEP is shaded by itself, so a flat lid stays flat beside its rounded edge.
 - The apps take a fixed number of triangles for a board and its parts (`APPS_TRIS`). A part goes as it was meshed while it fits (`fits`); else
-  as a coarser copy that stays closed (`coarser`); else as a box. A board with more than 40 parts keeps to 480,000 triangles of its own
-  (`MOST_TRIS_WITH_SOME`), over 150 parts to 380,000: past that its tracks lose their raised edges under the mask before its parts lose detail.
+  as a coarser copy that stays closed (`coarser`); else as a box. A board with more than 40 parts leaves 1,500 triangles
+  for each of them (`board_budget`), and has 380,000 to 540,000 of its own.
+- A board's own shapes lose the points they do not need, 3 µm at most (`geom::spare`), and are cut into Delaunay triangles. A triangle with no
+  face left on the wire's 10 µm grid is not sent (`drawn`): some GPUs painted such a needle over the silkscreen, as a faint line across the board.
+- When the raised edges of the tracks do not fit at the finest detail, curves go a little coarser first (`mesh::raise`, 8 µm, then 15 µm).
+  Only a board that is over even then draws its mask flat: KiCad's `video` demo (175 parts), of eight of its demos.
