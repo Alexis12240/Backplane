@@ -22,13 +22,13 @@ struct Vert { p: [f32; 3], nxy: u32, nz: u32, color: u32, group: u32 }
 fn snorm(v: f32) -> u32 { ((v.clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16) as u32 }
 
 #[inline]
-fn pack_tri(t: &[f32; 9], n: &[f32; 9], color: u32, group: u32, dst: &mut Vec<Vert>) {
+fn pack_tri(t: &[f32; 9], n: &[f32; 9], (color, look): (u32, u16), group: u32, dst: &mut Vec<Vert>) {
     for k in 0..3 {
         let nk = &n[3 * k..3 * k + 3];
         dst.push(Vert {
             p: [t[3 * k], t[3 * k + 1], t[3 * k + 2]],
             nxy: snorm(nk[0]) | (snorm(nk[1]) << 16),
-            nz: snorm(nk[2]),
+            nz: snorm(nk[2]) | (look as u32) << 16,
             color,
             group,
         });
@@ -52,12 +52,12 @@ fn vertices(m: &Mesh, group: Option<u32>) -> (Vec<Vert>, u32) {
         let mut opaque_v = Vec::with_capacity(n_tris * 3);
         let mut clear_v = Vec::new();
         for i in 0..n_tris {
-            let c = m.colors[i];
+            let c = m.colors[i]; let look = m.looks.get(i).copied().unwrap_or(0);
             let g = tag(m, group, i);
             if c >> 24 == 0 {
-                pack_tri(&m.tris[i], &m.normals[i], c, g, &mut opaque_v);
+                pack_tri(&m.tris[i], &m.normals[i], (c, look), g, &mut opaque_v);
             } else {
-                pack_tri(&m.tris[i], &m.normals[i], c, g, &mut clear_v);
+                pack_tri(&m.tris[i], &m.normals[i], (c, look), g, &mut clear_v);
             }
         }
         let opaque = opaque_v.len() as u32;
@@ -75,12 +75,12 @@ fn vertices(m: &Mesh, group: Option<u32>) -> (Vec<Vert>, u32) {
                 let mut op = Vec::with_capacity((end - start) * 3);
                 let mut cl = Vec::new();
                 for i in start..end {
-                    let c = m.colors[i];
+                    let c = m.colors[i]; let look = m.looks.get(i).copied().unwrap_or(0);
                     let g = tag(m, group, i);
                     if c >> 24 == 0 {
-                        pack_tri(&m.tris[i], &m.normals[i], c, g, &mut op);
+                        pack_tri(&m.tris[i], &m.normals[i], (c, look), g, &mut op);
                     } else {
-                        pack_tri(&m.tris[i], &m.normals[i], c, g, &mut cl);
+                        pack_tri(&m.tris[i], &m.normals[i], (c, look), g, &mut cl);
                     }
                 }
                 (op, cl)
@@ -676,7 +676,7 @@ mod tests {
             normals: vec![[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]],
             colors: vec![c],
             groups: vec![0],
-            refs: vec![String::new()],
+            refs: vec![String::new()], looks: vec![],
             without: crate::viewers::solid::LeftOut::Nothing,
             center: [x + 0.3, 0.3, 0.0],
             radius: 1.0,
@@ -712,7 +712,7 @@ mod tests {
             normals: vec![[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]],
             colors: vec![0x00ff0000],
             groups: vec![0],
-            refs: vec![String::new()],
+            refs: vec![String::new()], looks: vec![],
             without: crate::viewers::solid::LeftOut::Nothing,
             center: [x + 0.3, 0.3, 0.0],
             radius: 1.0,

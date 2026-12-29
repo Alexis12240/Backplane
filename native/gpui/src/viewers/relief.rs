@@ -90,7 +90,9 @@ impl Relief {
         let (o, i) = (self.at(p[0] + n[0] * far, p[1] + n[1] * far), self.at(p[0] - n[0] * far, p[1] - n[1] * far));
         let up = (z / i[k].max(0.5)).clamp(0.0, 1.0);
         let under = ((o[k] - z - self.cell) / (self.cell * 3.0 + 1.0)).clamp(0.0, 1.0);
-        let light = o[k + 1];
+        // a part's own top: the grid is too coarse for the pins that stand on it, so they shade it less than they do the board
+        let own = ((z - 0.3) / 1.2).clamp(0.0, 1.0) * n[2].abs();
+        let (light, under) = (mix(o[k + 1], 1.0, 0.65 * own), under * (1.0 - 0.8 * own));
         mix(light, mix(light, 1.0, up) * mix(0.8, 1.0, up), 1.0 - n[2].abs()) * (1.0 - 0.55 * under)
     }
     /// What the shader reads: columns, rows, left, bottom, a cell's side, the height between the faces, from it to each, nothing; then the cells.
@@ -122,7 +124,7 @@ mod tests {
         let mut tris = vec![];
         for z in [z0, z1] { tris.push([x0, y0, z, x1, y0, z, x1, y1, z]); tris.push([x0, y0, z, x1, y1, z, x0, y1, z]); }
         let n = tris.len();
-        Mesh { tris, normals: vec![[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]; n], colors: vec![0x808080; n], center: [0.0; 3], radius: 1.0, groups: vec![], refs: vec![], without: LeftOut::Nothing }
+        Mesh { tris, normals: vec![[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]; n], colors: vec![0x808080; n], center: [0.0; 3], radius: 1.0, groups: vec![], refs: vec![], looks: vec![], without: LeftOut::Nothing }
     }
     #[test] fn relief_darkens_the_board_beside_a_part_and_not_far_from_it() {
         let (board, part) = (Arc::new(slab(0.0, 0.0, 60.0, 40.0, 0.0, 1.6)), Arc::new(slab(25.0, 15.0, 35.0, 25.0, 1.6, 9.6)));

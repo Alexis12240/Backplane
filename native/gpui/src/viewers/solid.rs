@@ -45,8 +45,10 @@ impl LeftOut {
 /// `groups`: each triangle's fade group, 0 the board (always shown), k the k-th part frame (it fades in); empty for a model with no parts.
 /// `refs`: a part frame's mesh only: the reference designator of each instance (the frame's `refs`; "" none), its triangles `tris.len() / refs.len()`
 /// an instance in the instances' order. What a click on the model picks (`pick`).
+/// `looks`: what each triangle's surface is made of (the frame's `looks`, by colour; native/host/src/kicad/pcb3d/looks.rs says its bits); 0, or empty for
+/// all of them, is not said, and the light goes by the colour.
 /// `without`: a board's mesh only: what the hub left out of it because the board is so large (the frame's `without`).
-pub struct Mesh { pub tris: Vec<[f32; 9]>, pub normals: Vec<[f32; 9]>, pub colors: Vec<u32>, pub center: [f32; 3], pub radius: f32, pub groups: Vec<u32>, pub refs: Vec<String>, pub without: LeftOut }
+pub struct Mesh { pub tris: Vec<[f32; 9]>, pub normals: Vec<[f32; 9]>, pub colors: Vec<u32>, pub center: [f32; 3], pub radius: f32, pub groups: Vec<u32>, pub refs: Vec<String>, pub looks: Vec<u16>, pub without: LeftOut }
 
 struct Varints<'a> { b: &'a [u8], at: usize, valid: bool }
 impl<'a> Varints<'a> {
@@ -103,7 +105,7 @@ pub fn decode_mesh_faces(n: usize, bytes: &[u8], runs: &[u8]) -> Result<Mesh, St
     let center = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
     let radius = (0..3).map(|a| (hi[a] - lo[a]) * (hi[a] - lo[a])).sum::<f32>().sqrt() / 2.0;
     let normals = raster::smooth_normals_in(&tris, &keys, face_ids(runs, n).as_deref());
-    Ok(Mesh { tris, normals, colors, center, radius: radius.max(1e-3), groups: Vec::new(), refs: Vec::new(), without: LeftOut::Nothing })
+    Ok(Mesh { tris, normals, colors, center, radius: radius.max(1e-3), groups: Vec::new(), refs: Vec::new(), looks: Vec::new(), without: LeftOut::Nothing })
 }
 
 /// Check whether the 3x3 linear part of an instance placement is a non-degenerate uniform-scale
@@ -219,7 +221,15 @@ pub fn decode_part_faces(n: usize, bytes: &[u8], at: &[u8], runs: &[u8]) -> Resu
         });
         raster::smooth_normals_in(&tris, &keys, faces.as_deref())
     };
-    Ok(Mesh { tris, normals, colors, center, radius: radius.max(1e-3), groups: Vec::new(), refs: Vec::new(), without: LeftOut::Nothing })
+    Ok(Mesh { tris, normals, colors, center, radius: radius.max(1e-3), groups: Vec::new(), refs: Vec::new(), looks: Vec::new(), without: LeftOut::Nothing })
+}
+
+/// A part frame's `looks` (six bytes a colour: its four and its look's two, little-endian) as each triangle's; empty when there is none.
+fn looks_of(b: &[u8], colors: &[u32]) -> Vec<u16> {
+    if b.is_empty() || b.len() % 6 != 0 { return Vec::new() }
+    let of: Vec<(u32, u16)> = b.chunks_exact(6).map(|b| (u32::from_le_bytes([b[0], b[1], b[2], b[3]]), u16::from_le_bytes([b[4], b[5]]))).collect();
+    let mut last = (0u32, 0u16);
+    colors.iter().enumerate().map(|(i, c)| { if i == 0 || last.0 != *c { last = (*c, of.iter().find(|o| o.0 == *c).map_or(0, |o| o.1)); } last.1 }).collect()
 }
 
 impl Mesh {
@@ -230,13 +240,18 @@ impl Mesh {
 /// The board and the parts that have come, as one model: the board's triangles (group 0) then each part frame's (group 1, 2...). Its
 /// centre and size are the board's, so arriving parts never move the camera.
 /// One layer's triangles onto a combined mesh, as fade group `g` (what `combine` does a layer).
-pub fn append(m: &mut Mesh, l: &Mesh, g: u32) { m.tris.extend_from_slice(&l.tris); m.normals.extend_from_slice(&l.normals); m.colors.extend_from_slice(&l.colors); m.groups.resize(m.tris.len(), g); }
+pub fn append(m: &mut Mesh, l: &Mesh, g: u32) { m.tris.extend_from_slice(&l.tris); m.normals.extend_from_slice(&l.normals); m.colors.extend_from_slice(&l.colors); m.groups.resize(m.tris.len(), g); tell(m, l); }
+/// A layer's looks onto a combined mesh that has its triangles already; nothing while no layer has any.
+fn tell(m: &mut Mesh, l: &Mesh) {
+    if m.looks.is_empty() && l.looks.is_empty() { return }
+    m.looks.resize(m.tris.len() - l.tris.len(), 0); m.looks.extend_from_slice(&l.looks); m.looks.resize(m.tris.len(), 0);
+}
 pub fn combine(board: Option<&Mesh>, parts: &[Arc<Mesh>]) -> Option<Mesh> {
     let first = board.or(parts.first().map(|p| &**p))?;
     let n = board.map_or(0, |b| b.tris.len()) + parts.iter().map(|p| p.tris.len()).sum::<usize>();
-    let mut m = Mesh { tris: Vec::with_capacity(n), normals: Vec::with_capacity(n), colors: Vec::with_capacity(n), center: first.center, radius: first.radius, groups: Vec::with_capacity(n), refs: Vec::new(), without: LeftOut::Nothing };
+    let mut m = Mesh { tris: Vec::with_capacity(n), normals: Vec::with_capacity(n), colors: Vec::with_capacity(n), center: first.center, radius: first.radius, groups: Vec::with_capacity(n), refs: Vec::new(), looks: Vec::new(), without: LeftOut::Nothing };
     if let Some(b) = board { m.tris.extend_from_slice(&b.tris); m.normals.extend_from_slice(&b.normals); m.colors.extend_from_slice(&b.colors); m.groups.resize(b.tris.len(), 0); }
-    for (g, p) in parts.iter().enumerate() { m.tris.extend_from_slice(&p.tris); m.normals.extend_from_slice(&p.normals); m.colors.extend_from_slice(&p.colors); m.groups.resize(m.tris.len(), g as u32 + 1); }
+    for (g, p) in parts.iter().enumerate() { m.tris.extend_from_slice(&p.tris); m.normals.extend_from_slice(&p.normals); m.colors.extend_from_slice(&p.colors); m.groups.resize(m.tris.len(), g as u32 + 1); tell(&mut m, p); }
     Some(m)
 }
 /// The model on show in layers: the board (fade group 0) and each part frame come so far (group k + 1), each its own allocation, so a
@@ -442,7 +457,7 @@ pub fn parse_frame(b: &[u8]) -> Option<SolidFrame> {
         let runs = match get("faces") { Some(ItemRef::Bytes(b)) => *b, _ => &[] };
         // each instance's reference (one an instance, or none of them: a list of another length names nothing)
         let refs: Vec<String> = match get("refs") { Some(ItemRef::Array(a)) if a.len().saturating_mul(48) == at.len() => a.iter().map(|r| match r { ItemRef::Text(t) => (*t).to_string(), _ => String::new() }).collect(), _ => Vec::new() };
-        return Some(match decode_part_faces(n, mesh, at, runs) { Ok(mut m) => { m.refs = refs; SolidFrame::Part(key, m, done) } Err(e) => SolidFrame::Bad(e) })
+        return Some(match decode_part_faces(n, mesh, at, runs) { Ok(mut m) => { m.refs = refs; if let Some(ItemRef::Bytes(b)) = get("looks") { m.looks = looks_of(b, &m.colors); } SolidFrame::Part(key, m, done) } Err(e) => SolidFrame::Bad(e) })
     }
     let Some(ItemRef::Bytes(mesh)) = get("mesh") else { return None }; // a note about the parts is not a model
     let count = match get("n") { Some(ItemRef::Int(n)) if *n >= 0 => *n as usize, _ => 0 };
@@ -1948,6 +1963,16 @@ mod tests {
         let (a, b) = (g.render(&m, &c, w, h).expect("a picture"), render(&m, &c, w, h, 3, ALIVE).unwrap());
         let worst = agree(&a, &b, w, h);
         assert!(worst <= 4, "worst difference {worst}");
+        // and made of each thing the hub can say, near enough for its texture to show and from under the board
+        for look in [0x4f00u16, 0xa018, 0x8030, 0x21e7, 0x20e0] { for size in [1.0, 0.15 / m.radius] { for under in [false, true] {
+            let mut told = Mesh { looks: vec![look; m.tris.len()], ..(*m).clone() };
+            for t in &mut told.tris { for v in t.iter_mut() { *v *= size; } }
+            (told.center, told.radius) = (told.center.map(|v| v * size), told.radius * size);
+            let mut c = Camera::fitted(&told); if under { c = c.named("bottom"); }
+            let (a, b) = (g.render(&std::sync::Arc::new(told.clone()), &c, w, h).expect("a picture"), render(&told, &c, w, h, 3, ALIVE).unwrap());
+            let worst = agree(&a, &b, w, h);
+            assert!(worst <= 6 && b != render(&Mesh { looks: vec![], ..told }, &c, w, h, 3, ALIVE).unwrap(), "look {look:04x} size {size} under {under}: worst difference {worst}");
+        } } }
         // and with a board's heat over it: the same cube as the board, and again as a part of a known temperature
         let film = super::Film::read(&super::heatfilm::sample()).unwrap();
         for part in [false, true] {

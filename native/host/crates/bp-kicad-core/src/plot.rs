@@ -235,18 +235,20 @@ pub fn parts_frame(key: &str, of: u32, rev: &str) -> Vec<u8> {
     o
 }
 /// One part model and its instances: `{1: "plot", 31: key, part, n, mesh, at, refs, done}`; `at` is 12 little-endian f32 an instance.
-pub fn part_frame(key: &str, id: &str, n: u32, mesh: &[u8], at: &[[f32; 12]], refs: &[String], done: u32) -> Vec<u8> { part_frame_faces(key, id, n, mesh, at, refs, done, &[]) }
-/// `part_frame` with its triangles' B-rep faces (`Solid::faces`), when its mesher said them.
+pub fn part_frame(key: &str, id: &str, n: u32, mesh: &[u8], at: &[[f32; 12]], refs: &[String], done: u32) -> Vec<u8> { part_frame_faces(key, id, n, mesh, at, refs, done, &[], &[]) }
+/// `part_frame` with its triangles' B-rep faces (`Solid::faces`), when its mesher said them, and what its colours are made of
+/// (pcb3d/looks.rs `bytes`), when that is known.
 #[allow(clippy::too_many_arguments)]
-pub fn part_frame_faces(key: &str, id: &str, n: u32, mesh: &[u8], at: &[[f32; 12]], refs: &[String], done: u32, faces: &[u8]) -> Vec<u8> {
-    let mut o = Vec::with_capacity(96 + key.len() + id.len() + mesh.len() + faces.len() + at.len() * 48 + refs.iter().map(|r| r.len() + 2).sum::<usize>());
-    head(&mut o, 5, if faces.is_empty() { 8 } else { 9 }); uint(&mut o, 1); text(&mut o, "plot"); uint(&mut o, 31); text(&mut o, key);
+pub fn part_frame_faces(key: &str, id: &str, n: u32, mesh: &[u8], at: &[[f32; 12]], refs: &[String], done: u32, faces: &[u8], looks: &[u8]) -> Vec<u8> {
+    let mut o = Vec::with_capacity(96 + key.len() + id.len() + mesh.len() + faces.len() + looks.len() + at.len() * 48 + refs.iter().map(|r| r.len() + 2).sum::<usize>());
+    head(&mut o, 5, 8 + !faces.is_empty() as u32 + !looks.is_empty() as u32); uint(&mut o, 1); text(&mut o, "plot"); uint(&mut o, 31); text(&mut o, key);
     text(&mut o, "part"); text(&mut o, id); text(&mut o, "n"); uint(&mut o, n); text(&mut o, "mesh"); bytes(&mut o, mesh);
     text(&mut o, "at"); head(&mut o, 2, (at.len() * 48) as u32);
     for m in at { for x in m { o.extend_from_slice(&x.to_le_bytes()); } }
     text(&mut o, "refs"); head(&mut o, 4, refs.len() as u32); for r in refs { text(&mut o, r) }
     text(&mut o, "done"); uint(&mut o, done);
     if !faces.is_empty() { text(&mut o, "faces"); bytes(&mut o, faces); }
+    if !looks.is_empty() { text(&mut o, "looks"); bytes(&mut o, looks); }
     o
 }
 

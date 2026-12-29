@@ -1136,7 +1136,7 @@ impl Plots {
                                 let mut one = |tris: &[_], faces: &[u8], at: &[[f32; 12]]| {
                                     if tris.is_empty() || tris.len() * at.len() > STREAM_PART_TRIS { return } // too big for one frame: the whole model brings it
                                     let (count, mesh) = solid::part_mesh(tris); n += 1;
-                                    emit(plot::part_frame_faces(&ky, &format!("step{n}"), count, &mesh, at, &[], done, faces))
+                                    emit(plot::part_frame_faces(&ky, &format!("step{n}"), count, &mesh, at, &[], done, faces, &[]))
                                 };
                                 one(&tris, &faces, &[IDENTITY]);
                                 for s in &same { one(&s.tris, &s.faces, &s.at) }

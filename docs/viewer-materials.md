@@ -1,5 +1,24 @@
 # Canvas surface and camera presentation
 
+## What the parts are made of (web and desktop)
+
+The hub says what each surface of a part model is made of, and the 3D views light it by that: tinned and steel metal, gold, copper, aluminium,
+moulding compound, plastic, a capacitor's sleeve, dipped and lacquered coats, ceramic, ferrite, glass, an LED's lens, ink, solder mask.
+`native/host/src/kicad/pcb3d/looks.rs` reads it from
+
+1. the colour: the ones KiCad's own library paints its models in are known by name; any other is a metal only when a metal can have it (a saturated
+   yellow or orange has next to no blue, which gold and copper do have);
+2. the kind of part, from the model's file name, else the reference: one blue is a sleeve on an electrolytic and a housing on a connector;
+3. where the colour is: a grey that is most of a housing standing on leads of another metal is a grey housing.
+
+It is for the eye only. No calculation reads it, a model file does not say its materials, and a maker's own colours can be taken for another
+material. The shape and the detail of a part are its model's.
+
+A part frame carries it as `looks`: six bytes a colour, the colour's four and sixteen bits (roughness 5, metal 3, clear coat 3, grain 2, light let
+through 3; 0: not said). `solid3d.ts`, `solid.wgsl` and `raster.rs` have the same light for it (`gpu_and_cpu_agree` holds the last two together).
+Without `looks` (the board itself, an older hub) a surface goes by its colour alone, as below. The phone apps do not read `looks` yet and go by the
+colour.
+
 > Paths under `src/` below (`src/core`, `src/server`, `src/web`, `src/mobile`, `src/app`) name the Bend JS tree, removed from this checkout (tag `main-bend-final`). Where the current Rust code for each is, is unverified; look under `native/host/src/` and `native/gpui/`.
 
 `src/web/solid.js` draws the actual Solid triangles; `solid-materials.js` supplies
