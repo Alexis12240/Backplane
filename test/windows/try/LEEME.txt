@@ -1,0 +1,9 @@
+BACKPLANE DE PRUEBA PARA WINDOWS
+
+1. Descomprime esta carpeta en un sitio de ruta corta, por ejemplo C:\Backplane-prueba. No la abras desde dentro del zip.
+2. Doble clic en "Probar Backplane". Si Windows avisa que no reconoce la aplicación: "Más información" y "Ejecutar de todas formas".
+   El aviso sale porque el programa no está firmado.
+3. Se abre con la placa pic_programmer, un ejemplo de KiCad. Los vatios y las corrientes son cifras de ejemplo.
+
+Para el 3D realista (SexyRendr) hace falta KiCad 10 o 9 instalado. Los agentes y Git se usan los que ya tengas en Windows.
+Todo se guarda en la carpeta "datos". Tu Backplane instalado, si lo tienes, no cambia. Para borrar la prueba, cierra Backplane y borra la carpeta.

@@ -1,0 +1,117 @@
+# TEMPORARY, this fork's work branch only (not for upstream): the whole branch as a folder a Windows person downloads, unpacks and opens, with the
+# photo renderer (SexyRendr) in it. An untouched helper (STEP, voice, browser) comes from upstream's own release instead of an hour's build.
+name: windows-try
+on:
+  push:
+    branches: [claude/project-thread-qx91qi]
+    paths: ['native/**', 'deploy/sexcrandr/**', 'assets/**', 'web/dist/**', 'test/windows/try/**', '.github/workflows/windows-try.yml']
+concurrency:
+  group: windows-try-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+defaults:
+  run: { shell: bash }
+jobs:
+  renderer:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: command -v ninja || choco install ninja -y --no-progress
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/backplane/sexcrandr-deps
+          key: sexcrandr-deps-${{ hashFiles('scripts/build-sexcrandr.sh', 'native/sexcrandr/assets_src/hdris/manifest.txt') }}
+      - name: SDL2's own Visual C++ kit
+        run: |
+          curl -fsSL --retry 3 -o sdl.zip https://github.com/libsdl-org/SDL/releases/download/release-2.32.10/SDL2-devel-2.32.10-VC.zip
+          echo "af347939395a58b365846aaea27391e69f9ec9d4dd650d6ac40802159b418a6e *sdl.zip" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/sdl"; unzip -qo sdl.zip -d "$RUNNER_TEMP/sdl"
+      - name: build
+        run: |
+          # cl.exe for Ninja: Visual Studio's own environment
+          vs=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' -property installationPath | tr -d '\r')
+          printf '@call "%s\\VC\\Auxiliary\\Build\\vcvars64.bat"\r\n@set PATH=%%PATH%%;C:\\Program Files\\Git\\usr\\bin\r\n@set SDL2_ROOT=%s\r\n@"C:\\Program Files\\Git\\bin\\bash.exe" scripts/build-sexcrandr.sh out/backplane-sexcrandr.exe\r\n' \
+            "$vs" "$(cygpath -m "$RUNNER_TEMP/sdl/SDL2-2.32.10")" > build.cmd
+          CC=cl CXX=cl cmd //c build.cmd
+          [ -f out/SDL2.dll ] || cp "$RUNNER_TEMP/sdl/SDL2-2.32.10/lib/x64/SDL2.dll" out/
+          ls -la out out/sexcrandr-assets
+          usage=$(out/backplane-sexcrandr.exe 2>&1) || true; echo "$usage" | head; grep -q Usage: <<< "$usage"
+      - name: a Python of its own for the scene
+        run: |
+          python -m pip install -q uv
+          uv python install 3.12 --install-dir "$RUNNER_TEMP/py"
+          mkdir -p out/sexcrandr-venv; cp -r "$RUNNER_TEMP"/py/cpython-3.12*/ out/sexcrandr-venv/Scripts
+          p=out/sexcrandr-venv/Scripts; rm -f $p/Lib/EXTERNALLY-MANAGED
+          $p/python.exe -m pip install -q --only-binary=:all: --no-cache-dir numpy pillow pymupdf
+          $p/python.exe -I -c "import numpy, PIL, fitz; print('scene python ok')"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: part-renderer, path: out, retention-days: 3 }
+  programs:
+    strategy:
+      matrix:
+        include:
+          - { crate: host, bins: "--bin backplane-hub --bin bp-sh" }
+          - { crate: gpui, bins: "--bin backplane-gpui" }
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with: { toolchain: stable }
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with: { workspaces: "native/${{ matrix.crate }}", shared-key: "try-${{ matrix.crate }}", cache-on-failure: true }
+      - working-directory: native/${{ matrix.crate }}
+        run: |
+          export BACKPLANE_COMMIT=$(git rev-parse --short HEAD)
+          cargo build --locked --profile fast ${{ matrix.bins }}
+          mkdir -p out; cp target/fast/*.exe out/; ls -la out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: "part-${{ matrix.crate }}", path: "native/${{ matrix.crate }}/out", retention-days: 3 }
+  folder:
+    needs: [renderer, programs]
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { pattern: part-*, path: "Backplane-prueba/app", merge-multiple: true }
+      - name: the rest of the folder
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          d=Backplane-prueba/app
+          scripts/stage-assets.sh assets $d; scripts/build-kistack.sh $d/kistack; scripts/windows-redist.sh $d
+          cp $d/msvcp140.dll $d/sexcrandr-venv/Scripts/
+          # helpers this branch does not change, from upstream's newest release
+          mkdir rel
+          if gh release download -R BackplaneWorks/Backplane -p '*windows-x64*.zip' -D rel; then
+            (cd rel && unzip -qo "$(ls *.zip | head -1)" -d x)
+            for f in backplane-step2glb.exe backplane-voice.exe silero_vad.onnx backplane-browser.exe licenses; do [ -e rel/x/$f ] && cp -r rel/x/$f $d/ || echo "::warning::no $f in the release"; done
+          else echo "::warning::upstream's release could not be read: no STEP, voice or browser helper"; fi
+          # KiCad's own demo board, at its release tag
+          git clone -q --depth 1 --branch 10.0.0 --filter=blob:none --sparse https://gitlab.com/kicad/code/kicad.git kc; git -C kc sparse-checkout set demos/pic_programmer
+          mkdir -p $d/demo; cp -r kc/demos/pic_programmer $d/demo/; cp test/windows/try/{seed.py,power.json} $d/demo/
+          for f in "Probar Backplane.cmd" LEEME.txt; do sed 's/$/\r/' "test/windows/try/$f" > "Backplane-prueba/$f"; done   # Windows' line ends
+          git rev-parse HEAD > Backplane-prueba/VERSION.txt
+          du -sh Backplane-prueba; ls -la $d
+      - name: it opens
+        id: opens
+        run: |
+          mkdir -p shots; export XDG_CONFIG_HOME="$RUNNER_TEMP/cfg"
+          bash test/windows/try/check.sh Backplane-prueba shots
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: windows-shots, path: shots, retention-days: 14 }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: Backplane-prueba-windows, path: Backplane-prueba, retention-days: 14, include-hidden-files: true }

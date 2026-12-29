@@ -1,0 +1,93 @@
+[
+{
+"select": 0
+},
+{
+"wait": 3000
+},
+{
+"click": "rail:Board"
+},
+{
+"wait": 6000
+},
+{
+"click": "mgmt:power"
+},
+{
+"wait": 3000
+},
+{
+"click": "mgmt:case:row:C1 en corto",
+"within": 120000
+},
+{
+"wait": 1500
+},
+{
+"click": "mgmt:case:map:voltage"
+},
+{
+"wait": 3000
+},
+{
+"mark": "1-fallo-voltaje"
+},
+{
+"wait": 6000
+},
+{
+"click": "mgmt:case:map:voltage"
+},
+{
+"click": "mgmt:case:row:C1 en corto"
+},
+{
+"wait": 500
+},
+{
+"click": "mgmt:power:map:temperature"
+},
+{
+"wait": 4000
+},
+{
+"mark": "2-calor"
+},
+{
+"wait": 6000
+},
+{
+"click": "mgmt:power:map:temperature"
+},
+{
+"wait": 500
+},
+{
+"click": "mgmt:models"
+},
+{
+"wait": 4000
+},
+{
+"mark": "3-modelos"
+},
+{
+"wait": 6000
+},
+{
+"click": "mgmt:models"
+},
+{
+"view": "3d"
+},
+{
+"wait": 60000
+},
+{
+"mark": "4-3d"
+},
+{
+"wait": 6000
+}
+]
