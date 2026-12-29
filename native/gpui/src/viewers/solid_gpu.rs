@@ -107,6 +107,10 @@ struct Pipelines { bg: gpu::RenderPipeline, opaque: gpu::RenderPipeline, depth: 
 /// `fades`: each group's fade (Mesh::groups), host memory rewritten for each picture, `cap` floats long.
 /// `cache`: bounded LRU of parked VRAM vertex buffers (still backed by live `Arc<Mesh>` via `Weak`) so A→B→A switches avoid re-upload.
 pub struct Gpu { ctx: std::mem::ManuallyDrop<gpu::Context>, encoder: gpu::CommandEncoder, pipes: Pipelines, targets: Vec<Target>, models: Vec<Model>, cache: Vec<Model>, cache_bytes: usize, fades: Option<(gpu::Buffer, usize)>, /** what `heat` was packed to, for the next picture (none: the board as it is) */ pub heat: Option<Vec<f32>>, heat_buf: Option<(gpu::Buffer, usize)>, /** the parts' shadows in the next pictures */ pub relief: Option<Arc<Relief>>, relief_buf: Option<(gpu::Buffer, usize, Option<Arc<Relief>>)>, last: Option<gpu::SyncPoint>, /** Mux's */ smoke: Option<Smoke>, /** the studio, where this device has room for it; else `pipes` draw */ studio: Option<Studio>, pub device: String }
+// Metal's command buffer and counter objects are not marked Send in Rust, though Metal lets any thread use them, one at a time. A `Gpu` is only ever
+// reached through the lock around it (`mux`), so two threads never use one at once.
+#[cfg(target_os = "macos")]
+unsafe impl Send for Gpu {}
 
 /// Copies `n` bytes out of the read buffer. It is host memory the CPU does not cache (blade offers none that is: `Upload` is write-combined system memory, and
 /// `Shared` can be the card's own memory across the bus, 75 to 150 ms for one 1600 x 1000 picture on an RTX 5080), where ordinary loads crawl and streaming

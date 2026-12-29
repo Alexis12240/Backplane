@@ -6,7 +6,7 @@ on:
     branches: [trabajo/plataformas]
     paths: ['native/gpui/**', 'mobile/**', 'i18n/**', '.github/workflows/platforms.yml']
 concurrency:
-  group: platforms-${{ github.ref }}
+  group: platforms-${{ github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
@@ -83,7 +83,7 @@ jobs:
   ios:
     needs: changes
     if: needs.changes.outputs.ios
-    runs-on: xcode-27
+    runs-on: macos-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
