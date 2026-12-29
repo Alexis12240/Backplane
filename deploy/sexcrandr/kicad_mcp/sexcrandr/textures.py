@@ -13,8 +13,10 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import math
 import os
+import struct
 import subprocess
 import sys
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -375,19 +377,38 @@ def plot_layers(pcb_path, out_dir, kicad_cli):
 def _strip_rows(px_w: int, overlap: int) -> int:
     """Rows of output per strip. A strip also computes `overlap` rows on both sides.
 
-    While an array of floats with its overlap stays under 1 MB the allocator reuses it.
-    Larger ones are returned to the system and faulted in again at every operation. macOS
-    keeps those too, there taller strips only have to outweigh the overlap. On tiny boards
-    the overlap alone is too large for either: 256 rows then.
+    The threads take turns between one array operation and the next, so a strip is as tall as
+    pays off: 64 rows of a full-width board. On Windows an array of floats with its overlap has
+    to stay under 1 MB, larger ones are returned to the system and faulted in again at every
+    operation. On tiny boards the overlap alone is too large: 256 rows then.
     """
     full = 4096 / px_w
-    if sys.platform == "darwin":
-        rows = 64 * full
-        worth = rows >= 4 * overlap
-    else:
-        rows = min(32 * full, 62 * full - 2 * overlap)
-        worth = rows >= overlap
-    return min(256, int(rows)) if worth else 256
+    rows = 64 * full
+    if sys.platform == "win32":
+        rows = min(48 * full, 62 * full - 2 * overlap)
+    return min(256, int(rows)) if rows >= overlap else 256
+
+
+def _write_png(path: Path, pixels: np.ndarray) -> None:
+    """An 8-bit RGB or RGBA picture, each row stored as its difference from the one above.
+
+    As small as Pillow makes it here, in a third of the time: Pillow tries every filter on every row.
+    """
+    h, w, channels = pixels.shape
+    flat = pixels.reshape(h, -1)
+    rows = np.empty((h, 1 + w * channels), np.uint8)
+    rows[:, 0] = 2
+    rows[0, 1:] = flat[0]
+    np.subtract(flat[1:], flat[:-1], out=rows[1:, 1:])
+    with path.open("wb") as out:
+        out.write(b"\x89PNG\r\n\x1a\n")
+        for kind, data in (
+            (b"IHDR", struct.pack(">IIBBBBB", w, h, 8, {3: 2, 4: 6}[channels], 0, 0, 0)),
+            (b"IDAT", zlib.compress(rows, 1)),
+            (b"IEND", b""),
+        ):
+            out.write(struct.pack(">I", len(data)) + kind + data)
+            out.write(struct.pack(">I", zlib.crc32(data, zlib.crc32(kind))))
 
 
 def raster_layers(pcb_path, out_dir, bbox_mm, kicad_cli, max_dim_px, plot=None):
@@ -478,7 +499,9 @@ def synthesize_board_textures(
         data = np.asarray(Image.fromarray(raw).resize((n, n), Image.Resampling.BOX), np.float32)
         data[..., :2] = (data[..., :2] / 127.5 - 1) * finish.strength
         data[..., 2] = (data[..., 2] / mr[..., 1].mean() - 1) * finish.rough
-        return data, period
+        # One plane for each value, as wide as the board: a strip only picks its rows.
+        ix = (np.arange(px_w) % period) * n // period
+        return np.ascontiguousarray(data[:, ix].transpose(2, 0, 1)), period
 
     metal_tile = tile(LIBRARY["enig"]) if style.get("finish", "enig") == "enig" else None
     ink_tile = tile(LIBRARY["white_ink"])
@@ -534,16 +557,20 @@ def synthesize_board_textures(
             dimple = _meniscus(vias, start, C.shape, mm_per_px, support) * (1 - O)
             silk = _gaussian_blur_2d(S, 0.012 / mm_per_px)
             ink_shadow = np.maximum(0, silk - S)
-            base = (
-                masked_fr4[..., None] * np.array(sm["fr4"], dtype=np.float32)
-                + masked_cu[..., None] * np.array(sm["cu"], dtype=np.float32)
-                + (exposed_fr4 + 0.27 * bare_fibers)[..., None]
-                * np.array(EXPOSED_FR4_LIN, dtype=np.float32)
-                + gold[..., None] * np.array(fin_col, dtype=np.float32)
-            )
-            base = base * (1 - S[..., None]) + S[..., None] * np.array(silk_col, dtype=np.float32)
-            base *= (1 - 0.30 * coverage[rows] - 0.45 * ink_shadow)[..., None]
-            base *= (1 - 9 * np.maximum(dimple, 0))[..., None]
+            # A plane at a time: the same sums over 2D arrays, without the cost of interleaving.
+            fibers = exposed_fr4 + 0.27 * bare_fibers
+            bare = 1 - S
+            contact = 1 - 0.30 * coverage[rows] - 0.45 * ink_shadow
+            bowl = 1 - 9 * np.maximum(dimple, 0)
+            base = []
+            for fr4, cu, laminate, metal, silk_lin in np.array(
+                [sm["fr4"], sm["cu"], EXPOSED_FR4_LIN, fin_col, silk_col], dtype=np.float32
+            ).T:
+                plane = masked_fr4 * fr4 + masked_cu * cu + fibers * laminate + gold * metal
+                plane = plane * bare + S * silk_lin
+                plane *= contact
+                plane *= bowl
+                base.append(plane)
 
             rough = (
                 masked_fr4 * sm["rough_fr4"]
@@ -577,17 +604,15 @@ def synthesize_board_textures(
                 if detail is None or not mask.any():
                     continue
                 data, period = detail
-                iy = (np.arange(start, start + len(C)) % period) * len(data) // period
-                ix = (np.arange(px_w) % period) * len(data) // period
-                patch = data[iy[:, None], ix]
-                dx -= patch[..., 0] * mask
-                dy -= patch[..., 1] * mask
-                rough += patch[..., 2] * mask
-            normal = np.stack([-dx, -dy, np.ones_like(dx)], axis=-1)
-            normal /= np.sqrt(1 + dx * dx + dy * dy)[..., None]
+                iy = (np.arange(start, start + len(C)) % period) * data.shape[1] // period
+                dx -= data[0][iy] * mask
+                dy -= data[1][iy] * mask
+                rough += data[2][iy] * mask
+            length = np.sqrt(1 + dx * dx + dy * dy)
+            normal = [-dx / length, -dy / length, 1 / length]
             # Toksvig: the loss in length of a filtered unit normal estimates
             # unresolved slope variance. Broaden both GGX lobes in alpha^2.
-            length_sq = sum(_gaussian_blur_2d(n, 0.85) ** 2 for n in normal.transpose(2, 0, 1))
+            length_sq = sum(_gaussian_blur_2d(n, 0.85) ** 2 for n in normal)
             variance = np.clip(0.5 * (1 - length_sq), 0, 0.025)
             # A resolved slope is geometry, not microfacet noise. Cap the
             # broadening separately for the base and the polished lacquer.
@@ -602,18 +627,19 @@ def synthesize_board_textures(
             corner = np.clip((bend - 0.004) / 0.016, 0, 1) * (1 - O) * (1 - S)
             coat_rough += 0.09 * corner
             rough += 0.04 * corner
-            surface = np.stack([rough, gold * (1 - S), coat, coat_rough], axis=-1)
-            layers = np.stack([C, O, S, 1 - coverage[rows]], axis=-1)
-            for name, data in (
-                ("basecolor", _linear_to_srgb(base)),
-                ("normal", normal * 0.5 + 0.5),
-                ("surface", surface),
-                ("layers", layers),
+            keep = slice(row - start, stop - start)
+            for name, planes in (
+                ("basecolor", [_linear_to_srgb(plane[keep]) for plane in base]),
+                ("normal", [plane[keep] * 0.5 + 0.5 for plane in normal]),
+                ("surface", [rough[keep], (gold * (1 - S))[keep], coat[keep], coat_rough[keep]]),
+                ("layers", [C[keep], O[keep], S[keep], 1 - coverage[row:stop]]),
             ):
-                maps[name][row:stop] = np.rint(np.clip(data[row - start : stop - start], 0, 1) * 255)
+                for channel, plane in enumerate(planes):
+                    maps[name][row:stop, :, channel] = np.rint(np.clip(plane, 0, 1) * 255)
+
         def save(item):
             name, pixels = item
-            Image.fromarray(pixels).save(out_dir / files[f"{side}_{name}"], compress_level=1)
+            _write_png(out_dir / files[f"{side}_{name}"], pixels)
 
         # NumPy releases the GIL for these kernels. Each strip reads a halo
         # from the immutable raster and writes disjoint output rows.

@@ -87,11 +87,11 @@ class Strips(unittest.TestCase):
         self.assertLessEqual(largest, 80 * 4096)
 
     def test_height_follows_width_and_halo(self):
-        for px_w, overlap, rows, mac in (
-            (4096, 7, 32, 64), (4096, 19, 24, 256), (4096, 21, 256, 256), (4096, 300, 256, 256),
-            (2048, 7, 64, 128), (247, 7, 256, 256),
+        for px_w, overlap, rows, windows in (
+            (4096, 7, 64, 48), (4096, 19, 64, 24), (4096, 21, 64, 256), (4096, 300, 256, 256),
+            (2048, 7, 128, 96), (247, 7, 256, 256),
         ):
-            for platform, want in (("linux", rows), ("win32", rows), ("darwin", mac)):
+            for platform, want in (("linux", rows), ("win32", windows), ("darwin", rows)):
                 with mock.patch.object(textures.sys, "platform", platform):
                     self.assertEqual(textures._strip_rows(px_w, overlap), want)
 
