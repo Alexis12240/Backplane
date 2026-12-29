@@ -98,6 +98,8 @@ void fitBoard(CameraState& cam, const SceneManifest& m, float aspect) {
         std::hypot(1.0f, cam.focalLengthMm * std::min(1.0f, aspect / 1.5f) / 12.0f / std::min(1.0f, aspect));
     cam.targetOffset = {0.0f, (m.boardYTop_mm - m.boardYBot_mm) * 0.0005f, 0.0f};
     cam.autoFocus = true;
+    cam.onSurface = false;
+    cam.lensFromM = cam.distanceM;
 }
 
 void applyShotPreset(CameraState& cam, Json& s, const Json& schema, std::string shot,
@@ -116,7 +118,8 @@ void applyShotPreset(CameraState& cam, Json& s, const Json& schema, std::string 
         return;
     }
     const float diag = 0.001f * std::hypot(m.boardSizeX_mm, m.boardSizeZ_mm);
-    cam.distanceM = diag * preset[2].get<float>();
+    cam.distanceM = cam.lensFromM = diag * preset[2].get<float>();
+    cam.onSurface = false;
     s["focal"] = preset[3];
     cam.focalLengthMm = preset[3].get<float>();
     cam.targetOffset = {
@@ -180,26 +183,58 @@ RenderSettings settingsFromJson(const Json& s, const Json& schema, const SceneMa
     return rs;
 }
 
-// Screen-space pan by fractions of the view height, so the board follows the pointer.
-void panCamera(CameraState& camera, float aspect, float dx, float dy) {
+struct CameraAxes { Vec3 eye, right, up, fwd; float perDepth; }; // perDepth: view height over depth
+
+CameraAxes cameraAxes(const CameraState& camera, float aspect) {
     const float focalEff = camera.focalLengthMm * std::min(1.0f, aspect / 1.5f);
-    const float worldPerHeight = camera.distanceM * 24.0f / std::max(1.0f, focalEff);
     const float yaw = camera.yawDeg * kDeg2Rad;
     const float pitch = std::clamp(camera.pitchDeg, -89.5f, 89.5f) * kDeg2Rad;
-    const Vec3 baseEye = camera.targetOffset + Vec3{
-        camera.distanceM * std::cos(pitch) * std::sin(yaw),
-        camera.distanceM * std::sin(pitch),
-        camera.distanceM * std::cos(pitch) * std::cos(yaw),
-    };
+    const Vec3 back{std::cos(pitch) * std::sin(yaw), std::sin(pitch), std::cos(pitch) * std::cos(yaw)};
     const Vec3 baseUp{-std::sin(yaw) * std::sin(pitch), std::cos(pitch),
                       -std::cos(yaw) * std::sin(pitch)};
-    const Vec3 camFwd = normalize(camera.targetOffset - baseEye);
+    const Vec3 fwd = back * -1.0f;
     const float roll = camera.rollDeg * kDeg2Rad;
-    const Vec3 camRight = normalize(cross(camFwd, baseUp)) * std::cos(roll) + baseUp * std::sin(roll);
-    const Vec3 camUp = cross(camRight, camFwd);
-    // Drag right (dx>0) -> board moves right -> target moves left (-camRight)
-    // Drag down  (dy>0) -> board moves down  -> target moves up   (+camUp)
-    camera.targetOffset += (camUp * dy - camRight * dx) * worldPerHeight;
+    const Vec3 right = normalize(cross(fwd, baseUp)) * std::cos(roll) + baseUp * std::sin(roll);
+    return {camera.targetOffset + back * camera.distanceM, right, cross(right, fwd), fwd,
+            24.0f / std::max(1.0f, focalEff)};
+}
+
+// Screen-space pan by fractions of the view height, so the board follows the pointer.
+void panCamera(CameraState& camera, float aspect, float dx, float dy) {
+    const auto axes = cameraAxes(camera, aspect);
+    // Drag right (dx>0) -> board moves right -> target moves left (-right)
+    // Drag down  (dy>0) -> board moves down  -> target moves up   (+up)
+    camera.targetOffset += (axes.up * dy - axes.right * dx) * (camera.distanceM * axes.perDepth);
+}
+
+// Put the target as deep as what is seen at (x, y), measured from the centre in view heights. The
+// view stays as it is; the next move is then measured from the thing looked at. From a target left
+// behind it or in front of it, one step of the wheel was a leap or nothing at all.
+void anchorCamera(CameraState& cam, const DeferredRenderer& renderer, const Json& s, float aspect, float x, float y) {
+    if (cam.ortho) return;
+    const auto axes = cameraAxes(cam, aspect);
+    const Vec3 dir = axes.fwd + (axes.right * x - axes.up * y) * axes.perDepth;
+    const float depth = renderer.depthAlong(axes.eye, dir, s.value("flip", false), s.value("components", true));
+    if (depth <= 0.001f) return;
+    cam.targetOffset = axes.eye + axes.fwd * depth;
+    cam.distanceM = depth;
+    cam.onSurface = true;
+}
+
+// Nearer than this there is no more to see, and the camera would be in the parts.
+constexpr float kNearestM = 0.012f;
+
+// Zoom by z about (x, y). The board stays in sight: no farther than twice where it fills the view.
+void zoomCamera(CameraState& cam, const DeferredRenderer& renderer, const Json& s, const SceneManifest& m,
+                float aspect, float z, float x, float y) {
+    anchorCamera(cam, renderer, s, aspect, x, y);
+    CameraState whole = cam;
+    fitBoard(whole, m, aspect);
+    const float before = cam.distanceM;
+    cam.distanceM = z > 1.0f ? std::max(before / z, std::min(before, kNearestM))
+                             : std::min(before / z, std::max(before, 2.0f * whole.distanceM));
+    const float shift = 1.0f - before / cam.distanceM;
+    panCamera(cam, aspect, x * shift, y * shift);
 }
 
 // One raster sample carries a fixed grain that seems to crawl over a board in motion. The
@@ -280,11 +315,16 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
     bool visible = true, moved = true, rested = false, tracing = false, done = false;
     uint32_t moving = 1; // samples a frame of a view in motion
     auto lastInput = Clock::now();
+    std::string lastOp;
     auto act = [&](const std::string& line) {
         std::istringstream in(line);
         std::string op;
         in >> op;
         float x = 0, y = 0, z = 0;
+        // A turn or a pan starts from what is in the middle.
+        if ((op == "pan" || (op == "orbit" && cam.onSurface)) && op != lastOp)
+            anchorCamera(cam, renderer, s, aspect(), 0.0f, 0.0f);
+        lastOp = op;
         if (heatCommand(renderer, line)) {
         } else if (op == "orbit" && in >> x >> y) {
             cam.yawDeg = std::remainder(cam.yawDeg - x * 0.35f, 360.0f);
@@ -304,10 +344,7 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
             s["shot"] = "custom";
         } else if (op == "zoom" && in >> z >> x >> y && z > 0.0f) {
             // Zoom by z about (x, y), measured from the centre in view heights.
-            const float before = cam.distanceM;
-            cam.distanceM = std::clamp(before / z, 0.005f, 8.0f);
-            const float shift = 1.0f - before / cam.distanceM;
-            panCamera(cam, aspect(), x * shift, y * shift);
+            zoomCamera(cam, renderer, s, manifest, aspect(), z, x, y);
         } else if (op == "shot") {
             std::string name;
             in >> name;
@@ -675,6 +712,7 @@ int main(int argc, char** argv) {
 
         bool running = true;
         std::string drag = "none";
+        bool grabbed = false; // pressed, not moved yet
         std::vector<std::string> drags{"rotate", "pan", "pan", "pan", "rotate", "rotate"};
         std::vector<std::string> wheels{"zoom", "zoom", "zoom", "zoom"};
         float direction = 1;
@@ -708,6 +746,19 @@ int main(int argc, char** argv) {
         auto pan = [&](float x, float y) {
             const float scale = viewport().scale;
             offset(cam, x*scale, y*scale);
+        };
+        // From the centre of the uncovered view, in window units.
+        auto inView = [&](float x, float y, auto&& use) {
+            int w, h;
+            SDL_GetWindowSize(window, &w, &h);
+            const float unit = viewport().scale / std::max(1, h);
+            use(static_cast<float>(std::max(1, w)) / static_cast<float>(std::max(1, h)), x*unit, y*unit);
+        };
+        auto zoomAt = [&](float z, float x, float y) {
+            inView(x, y, [&](float a, float u, float v) { zoomCamera(cam, renderer, s, manifest, a, z, u, v); });
+        };
+        auto anchorAt = [&](float x, float y) {
+            inView(x, y, [&](float a, float u, float v) { anchorCamera(cam, renderer, s, a, u, v); });
         };
         bool live = !embedded && std::getenv("BACKPLANE_STUDIO_LIVE") != nullptr;
         bool firstFrame = true, tracing = false;
@@ -946,7 +997,7 @@ int main(int argc, char** argv) {
                             break;
                         }
                         case SDLK_EQUALS: case SDLK_PLUS: case SDLK_MINUS:
-                            cam.distanceM = std::clamp(cam.distanceM * (key == SDLK_MINUS ? 1.2f : 1/1.2f), 0.005f, 8.0f);
+                            zoomAt(key == SDLK_MINUS ? 1/1.2f : 1.2f, 0.0f, 0.0f);
                             renderer.resetAccumulation();
                             break;
                         case SDLK_o: handleAction("ortho"); break;
@@ -983,9 +1034,17 @@ int main(int argc, char** argv) {
                         else if (ev.button.button == SDL_BUTTON_MIDDLE) drag = drags[1];
                         else if (ev.button.button == SDL_BUTTON_RIGHT) drag = drags[2];
                         lastMx = ev.button.x; lastMy = ev.button.y;
+                        grabbed = true;
                     } else if (ev.type == SDL_MOUSEMOTION && (drag != "none")) {
                         int dx = ev.motion.x - lastMx;
                         int dy = ev.motion.y - lastMy;
+                        // Turn about what is in the middle; pan holds what is under the pointer.
+                        if (grabbed && (drag == "pan" || (drag == "rotate" && cam.onSurface))) {
+                            const auto view = viewport();
+                            const bool held = drag == "pan";
+                            anchorAt(held ? lastMx - view.cx : 0.0f, held ? lastMy - view.cy : 0.0f);
+                        }
+                        grabbed = false;
                         lastMx = ev.motion.x; lastMy = ev.motion.y;
                         if (drag == "rotate") {
                             s["turntable"] = false;
@@ -996,7 +1055,7 @@ int main(int argc, char** argv) {
                             cam.rollDeg += dx * .35f;
                             s["shot"] = "custom";
                         } else if (drag == "zoom") {
-                            cam.distanceM = std::clamp(cam.distanceM * std::exp(.01f * direction * dy), .005f, 8.f);
+                            zoomAt(std::exp(-.01f * direction * dy), 0.0f, 0.0f);
                         } else if (drag == "pan") {
                             pan(dx, dy);
                         }
@@ -1011,14 +1070,12 @@ int main(int argc, char** argv) {
                             renderer.resetAccumulation();
                             continue;
                         }
-                        float before = cam.distanceM;
-                        cam.distanceM = std::clamp(cam.distanceM * std::pow(0.88f, direction * ev.wheel.preciseY),
-                                                   0.005f, 8.0f);
                         int x, y;
                         SDL_GetMouseState(&x, &y);
                         const auto view = viewport();
-                        float shift = 1 - before / cam.distanceM;
-                        pan((x - view.cx) * shift, (y - view.cy) * shift);
+                        // One event of a free-spinning wheel can carry a dozen notches.
+                        const float notches = std::clamp(direction * ev.wheel.preciseY, -4.0f, 4.0f);
+                        zoomAt(std::pow(0.88f, -notches), x - view.cx, y - view.cy);
                         renderer.resetAccumulation();
                     }
                 }
@@ -1056,7 +1113,7 @@ int main(int argc, char** argv) {
             const bool activeMove = drag != "none" || s.value("turntable", false) ||
                 std::chrono::steady_clock::now() - moving < std::chrono::milliseconds(250);
 
-            float kept = 1.0f - std::chrono::duration<float>(std::chrono::steady_clock::now() - traced).count() / 0.25f;
+            float kept = 1.0f - std::chrono::duration<float>(std::chrono::steady_clock::now() - traced).count() / 0.6f;
 
             // Center the interactive preview in the uncovered area. Exports
             // keep the original camera and never include the drawer offset.

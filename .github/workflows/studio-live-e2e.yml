@@ -129,6 +129,7 @@ jobs:
           export STUDIO_LIVE_SOFTWARE=1
           export BP_TMP="$RUNNER_TEMP/bp-tmp"
           export SEXCRANDR="$PWD/dist/sexcrandr"
+          dist/sexcrandr/sexcrandr-venv/bin/python -I test/sexcrandr/camera_test.py
           bun web/test/studio-live-e2e.mjs "$hub_bin" "$PWD/out/studio-live"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()

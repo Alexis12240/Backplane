@@ -301,7 +301,7 @@ fn sampleHdriEnv(dir : vec3<f32>) -> vec3<f32> {
 
 // The world is sampled by the BSDF alone. Only area lamp hits compete
 // with next-event estimation, including when two emitters overlap.
-fn environment(orig : vec3<f32>, dir : vec3<f32>, bsdfPdf : f32, selection : f32) -> vec3<f32> {
+fn environment(orig : vec3<f32>, dir : vec3<f32>, bsdfPdf : f32, selection : f32, lamp : vec3<f32>) -> vec3<f32> {
     if (uPt.lightParams.w > 0.5) { return sampleHdriEnv(dir); }
     var result = studioDome(dir);
     for (var i = 0; i < 4; i++) {
@@ -314,7 +314,7 @@ fn environment(orig : vec3<f32>, dir : vec3<f32>, bsdfPdf : f32, selection : f32
         let uv = vec2<f32>(dot(q, sb.right.xyz) / sb.right.w, dot(q, sb.up.xyz) / sb.up.w);
         if (max(abs(uv.x), abs(uv.y)) <= 1.0) {
             let pdf = t * t / max(1e-8, sb.normal.w * cosine);
-            result += panelEmission(sb, uv, cosine) * powerHeuristic(bsdfPdf, pdf * selection);
+            result += lamp * panelEmission(sb, uv, cosine) * powerHeuristic(bsdfPdf, pdf * selection);
         }
     }
     return result;
@@ -386,7 +386,10 @@ struct Surface {
     role        : i32,
 };
 
+const LAMP_GLARE : f32 = 0.15; // of a lamp's mirror image in the solder mask: see deferred_lighting.wgsl
+
 struct BsdfEval {
+    lamp : vec3<f32>, // the same for light straight from a lamp
     f   : vec3<f32>, // BSDF * cos(N, L)
     pdf : f32,
 };
@@ -405,6 +408,7 @@ fn computeLobeWeights(s : Surface, nv : f32) -> vec3<f32> {
 fn evalBsdf(s : Surface, V : vec3<f32>, L : vec3<f32>) -> BsdfEval {
     var out : BsdfEval;
     out.f = vec3<f32>(0.0);
+    out.lamp = vec3<f32>(0.0);
     out.pdf = 0.0;
 
     let nl = dot(s.N, L);
@@ -471,6 +475,10 @@ fn evalBsdf(s : Surface, V : vec3<f32>, L : vec3<f32>) -> BsdfEval {
     let diffPdf = nl * INV_PI;
     let specPdf = (D * Gv) / max(1e-6, 4.0 * nv);
     out.f = totalBrdf * nl;
+    out.lamp = out.f;
+    if (s.role < 2) {
+        out.lamp = ((diffBrdf + specBrdf * mix(LAMP_GLARE, 1.0, s.metal)) * coatAtten + vec3<f32>(coatBrdf * LAMP_GLARE)) * nl;
+    }
     out.pdf = w.x * diffPdf + w.y * specPdf + w.z * coatPdf;
     return out;
 }
@@ -508,7 +516,7 @@ fn evalSoftboxNEE(s : Surface, V : vec3<f32>, sbIdx : i32, u1 : f32, u2 : f32,
     let lightPdf = dist2 / max(1e-8, area * cosEmit);
     let bsdf = evalBsdf(s, V, L);
     let wMis = powerHeuristic(lightPdf * misScale, bsdf.pdf);
-    return (bsdf.f * Le * wMis) * shadowTint / max(1e-8, lightPdf);
+    return (bsdf.lamp * Le * wMis) * shadowTint / max(1e-8, lightPdf);
 }
 
 // Reconstruct secondary bounce Surface from BVH HitInfo
@@ -859,6 +867,7 @@ fn cs_main(@builtin(global_invocation_id) gid : vec3<u32>) {
         var rayOrig = surf.pos + surf.N * 0.00002;
         var pdf = 1e12;
         var enters = 0.0;
+        var lamp = vec3<f32>(1.0);
         if (medium > 0.0) {
             // Most of the light goes in; the skin's own highlight keeps the rest of the samples.
             enters = medium;
@@ -915,6 +924,7 @@ fn cs_main(@builtin(global_invocation_id) gid : vec3<u32>) {
         if (bsdf.pdf <= 1e-7) { break; }
 
         let stepWeight = bsdf.f / bsdf.pdf;
+        lamp = bsdf.lamp / max(bsdf.f, vec3<f32>(1e-9));
         // Clamp extreme VNDF grazing weight spikes
         let wLum = max(stepWeight.r, max(stepWeight.g, stepWeight.b));
         let wScale = select(1.0, 6.0 / wLum, wLum > 6.0);
@@ -928,7 +938,7 @@ fn cs_main(@builtin(global_invocation_id) gid : vec3<u32>) {
         if (!next.surface) {
             // Ray escaped to studio softboxes / dark room / 360 HDRI!
             let selection = select(0.25, 1.0, bounce == 0);
-            var envContrib = throughput * environment(next.orig, next.dir, select(pdf, 1e12, next.turned), selection);
+            var envContrib = throughput * environment(next.orig, next.dir, select(pdf, 1e12, next.turned), selection, lamp);
             if (bounce >= 1) {
                 let cLum = dot(envContrib, vec3<f32>(0.2126, 0.7152, 0.0722));
                 if (cLum > 8.0) { envContrib *= 8.0 / cLum; }

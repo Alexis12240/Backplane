@@ -886,6 +886,7 @@ void DeferredRenderer::resize(const WgpuContext& ctx, uint32_t w, uint32_t h) {
 float DeferredRenderer::computeAutofocusDistance(const CameraState& cam, const RenderSettings& rs,
                                                  uint32_t w, uint32_t h) const {
     (void)w; (void)h;
+    if (cam.onSurface) return std::max(0.01f, cam.distanceM);
     const float yaw = cam.yawDeg * kDeg2Rad;
     const float pitch = std::clamp(cam.pitchDeg, -89.9f, 89.9f) * kDeg2Rad;
     Vec3 eye = cam.targetOffset + Vec3{
@@ -901,6 +902,25 @@ float DeferredRenderer::computeAutofocusDistance(const CameraState& cam, const R
         if (tPlane > 0.01f && tPlane < 2.0f * cam.distanceM) return tPlane;
     }
     return std::max(0.01f, cam.distanceM);
+}
+
+float DeferredRenderer::depthAlong(Vec3 eye, Vec3 dir, bool flipBack, bool parts) const {
+    if (parts && mBvhFlipState == int(flipBack)) {
+        const RayHit hit = mBvh.intersect(eye, dir);
+        if (hit.hit) return hit.t;
+    }
+    if (std::abs(dir.y) < 1e-4f) return 0.0f;
+    const float t = (topPlaneY(flipBack) - eye.y) / dir.y;
+    const Vec3 at = eye + dir * t;
+    const float diag = 0.001f * std::hypot(mManifest.boardSizeX_mm, mManifest.boardSizeZ_mm);
+    return t > 0.0f && std::hypot(at.x, at.z) < diag ? t : 0.0f;
+}
+
+// The lens of a view from `focusM`. Blur grows with the square of nearness, so the iris closes as
+// the camera comes in, and a part that fills the view is as sharp as the board was from afar.
+static float lensRadius(const CameraState& cam, float focalMm, float focusM) {
+    const float open = 0.5f * (focalMm * 0.001f) / std::clamp(cam.fstop, 1.4f, 32.0f);
+    return cam.lensFromM > 0.0f ? open * std::pow(std::min(1.0f, focusM / cam.lensFromM), 1.5f) : open;
 }
 
 void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& cam, const RenderSettings& rs,
@@ -937,9 +957,10 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     }
     const float focusDist = std::max(0.01f, (cam.autoFocus
         ? computeAutofocusDistance(cam, rs, mWidth, mHeight) : cam.focusDistanceM) + cam.focusOffsetMm * 0.001f);
-    const float fstop = std::clamp(cam.fstop, 1.4f, 32.0f);
-    const float lensRadiusM = 0.5f * (focalMm * 0.001f) / fstop;
-    if (cam.dofEnabled && !cam.ortho && (sampleIdx > 1 || !rs.realtime)) {
+    const float lensRadiusM = lensRadius(cam, focalMm, focusDist);
+    // A few points of the lens would show as as many copies of every edge out of focus, so the
+    // realtime picture is taken through its middle and blurred by depth (previewBlur).
+    if (cam.dofEnabled && !cam.ortho && !rs.realtime) {
         auto [ax, ay] = aperturePoint8Blade(static_cast<int>(sampleIdx));
         float ox = ax * lensRadiusM;
         float oy = ay * lensRadiusM;

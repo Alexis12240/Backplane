@@ -151,6 +151,11 @@ fn studioPanelsAniso(world : vec3<f32>, view : vec3<f32>, n : vec3<f32>, tangent
     return sum;
 }
 
+// The lamps are polarised, as a photographer's are over a glossy board: without it their mirror
+// image turns the solder mask white from some sides. Metal keeps them, and what the mask mirrors
+// besides them stays. The same number as LAMP_GLARE in pathtrace.wgsl.
+const LAMP_GLARE : f32 = 0.15;
+
 // Mean scrim transmission is 0.35 + 0.90*pi/24. Include off-axis
 // spread and the finite aperture's contribution to the mean tangent.
 struct PanelResponse {
@@ -502,12 +507,14 @@ fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
         let lighting = studioLighting(worldPos, N, V, rough, shadow, totalAO);
         let wide = smoothstep(0.25, 0.48, rough) * (1.0 - abs(aniso));
         let reflDir = reflect(-V, N);
-        var envSpec = mix(light, lighting.broadSpec, wide) + domeReflection(reflDir, rough);
-        // Glossy metallic component SSR (e.g. vertical USB-C shells, electrolytic cans, inductor end-caps
-        // reflecting the PCB soldermask, pins, and neighboring components instead of empty dark space!)
-        if (isComponent && metal > 0.35 && rough < 0.48 && uLight.screenParams.w < 0.5) {
+        var envSpec = mix(light, lighting.broadSpec, wide) * select(mix(LAMP_GLARE, 1.0, metal), 1.0, isComponent) + domeReflection(reflDir, rough);
+        // Glossy metallic component SSR (e.g. vertical USB-C shells, inductor end-caps reflecting the
+        // PCB soldermask, pins, and neighboring components instead of empty dark space!) One mirror ray
+        // is only right for polished metal: on a brushed can it draws sharp shreds of what is on the
+        // screen just then, which jump as the camera moves.
+        if (isComponent && metal > 0.35 && rough < 0.26 && uLight.screenParams.w < 0.5) {
             let ssrM = traceSSR(worldPos + N * 0.00015, reflDir, noise);
-            let ssrStrength = ssrM.a * (1.0 - smoothstep(0.22, 0.48, rough));
+            let ssrStrength = ssrM.a * (1.0 - smoothstep(0.12, 0.26, rough));
             envSpec = mix(envSpec, ssrM.rgb * 1.15, ssrStrength * 0.85);
         }
         spec = envSpec * F * comp;
@@ -523,7 +530,7 @@ fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
         if (isHdri) {
             coatLight = sampleHdriDir(reflect(-V, coatN), clamp(coatRough * 5.0, 0.0, 6.0)) * uLight.lightParams.y;
         } else {
-            coatLight = studioPanels(worldPos, V, coatN, coatRough) + domeReflection(reflect(-V, coatN), coatRough);
+            coatLight = studioPanels(worldPos, V, coatN, coatRough) * select(LAMP_GLARE, 1.0, isComponent) + domeReflection(reflect(-V, coatN), coatRough);
         }
         // Screen-space glossy reflections (board clearcoat reflecting components & leads)
         if (!isComponent && uLight.screenParams.w < 0.5) {
