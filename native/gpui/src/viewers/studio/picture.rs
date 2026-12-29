@@ -10,6 +10,22 @@ pub(super) fn header(line: &str) -> bool {
     line.starts_with("frame ") || line.starts_with("raw ")
 }
 
+type Said = (String, Option<Vec<u8>>);
+/// Of the pictures that came one after another while the window was busy, the last: drawing the ones before it would only show the past.
+/// What came after them and is no picture is `held` for the next turn.
+pub(super) fn newest(mut now: Said, mut next: impl FnMut() -> Option<Said>, held: &mut Option<Said>) -> Said {
+    while header(&now.0) {
+        match next() {
+            Some(said) if header(&said.0) => now = said,
+            said => {
+                *held = said;
+                break;
+            }
+        }
+    }
+    now
+}
+
 /// The bytes after a picture's header; None when there are fewer, none or too many, or not a raw picture's `w * h * 4`.
 pub(super) fn read(header: &str, reader: &mut impl Read) -> Option<Vec<u8>> {
     let len = header.split_whitespace().nth(1)?.parse::<usize>().ok()?;
@@ -40,4 +56,21 @@ pub(super) fn decode(header: &str, bytes: Vec<u8>) -> Option<Arc<RenderImage>> {
     let (w, h) = size(header)?;
     let pixels = image::RgbaImage::from_raw(w, h, bytes)?; // gpui's image container holds BGRA
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+    #[test]
+    fn a_busy_window_goes_on_with_the_newest_picture_and_loses_no_word() {
+        let said = |s: &str| (s.to_string(), None);
+        let mut rest = [said("raw 2"), said("raw 3"), said("picked U1"), said("raw 4")].into_iter();
+        let mut held = None;
+        assert_eq!(newest(said("raw 1"), || rest.next(), &mut held).0, "raw 3");
+        assert_eq!(held.take().unwrap().0, "picked U1");
+        assert_eq!(newest(said("picked U1"), || panic!("a word is not a picture"), &mut held).0, "picked U1");
+        assert_eq!(newest(rest.next().unwrap(), || None, &mut held).0, "raw 4");
+        assert!(held.is_none());
+    }
 }

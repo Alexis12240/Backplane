@@ -9,6 +9,8 @@
 #include "WgpuContext.h"
 
 #include <filesystem>
+#include <atomic>
+#include <optional>
 #include <future>
 #include <array>
 #include <memory>
@@ -46,6 +48,7 @@ struct CameraState {
 
 struct RenderSettings {
     int bgMode = 0;            // 0=dark studio, 1=light studio, 2=KiCad gradient, 3=transparent
+    int bgColor = -1;          // 0xRRGGBB the light studio is painted in, or its own grey
     int hdriIndex = 0;         // 0=procedural studio, >0 = bundled HDRI
     int toneMode = 0;          // 0=AgX Medium High, 1=ACES, 2=Linear
     bool flipBack = false;
@@ -115,6 +118,11 @@ class DeferredRenderer {
 
     // Run OIDN v2.5.1 in-place on the settled accumulated HDR buffer using accumulated Albedo & Normal AOVs.
     bool denoiseAccumulated(const WgpuContext& ctx, int* outElapsedMs = nullptr);
+    // The same out of the way, for a view that may be moved meanwhile: begun, asked after (nothing while it works, then whether the
+    // buffer holds the clean picture), and dropped when the picture it is for is no longer wanted.
+    bool beginDenoise(const WgpuContext& ctx);
+    std::optional<bool> denoiseDone(const WgpuContext& ctx);
+    void dropDenoise() { mDenoiseStop = true; mDenoiseWanted = false; }
 
     // Headless multi-sample capture -> PNG (with optional OIDN on Stage 2 path-traced HDR).
     bool renderStillToPng(const WgpuContext& ctx, const CameraState& cam, const RenderSettings& rs,
@@ -123,8 +131,8 @@ class DeferredRenderer {
 
     // Offscreen target for a streamed session (`--serve`), sized by resize().
     WGPUTextureView offscreenView() const { return mHeadlessOut.view; }
-    std::vector<uint8_t> readOffscreen(const WgpuContext& ctx) const {
-        return ctx.readTextureRGBA8(mHeadlessOut.texture, mWidth, mHeight);
+    std::vector<uint8_t> readOffscreen(const WgpuContext& ctx, bool screen = false) const {
+        return ctx.readTextureRGBA8(mHeadlessOut.texture, mWidth, mHeight, screen);
     }
 
     // Build/rebuild Stage 2 BVH when board flip changes.
@@ -190,6 +198,10 @@ class DeferredRenderer {
     uint32_t mSampleCount = 0;
     int mAccumIndex = 0; // ping-pong between mAccum[0] and mAccum[1]
     bool mDenoised = false;
+    std::future<std::vector<float>> mDenoise; // the clean picture, empty when there is none
+    std::atomic<bool> mDenoiseStop{false};
+    bool mDenoiseWanted = false;
+    int mDenoiseMs = 0; // written by the work above, read once it is done
     GpuTexture mKept;
     WGPURenderPipeline mKeptPipe = nullptr;
     WGPUTextureFormat mDisplayFormat = WGPUTextureFormat_RGBA8Unorm;

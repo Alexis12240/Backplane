@@ -7166,6 +7166,14 @@ sexcrandr.make.light	materials and light	材質と光	materiales y luz
 sexcrandr.part.model	3D model	3Dモデル	Modelo 3D
 sexcrandr.part.simple	None, drawn from its footprint	なし（フットプリントから描画）	No tiene, dibujada a partir de su huella
 sexcrandr.part.footprint	Footprint	フットプリント	Huella
+sexcrandr.menu.board	Show {part} on the board	基板で {part} を表示	Ver {part} en la placa
+sexcrandr.menu.schematic	Show {part} in the schematic	回路図で {part} を表示	Ver {part} en el esquemático
+sexcrandr.menu.closer	Move closer to {part}	{part} に近づく	Acercar a {part}
+sexcrandr.menu.ask	Send {part} to chat…	{part} をチャットに送る…	Enviar {part} al chat…
+sexcrandr.menu.copy	Copy {part}'s data	{part} の情報をコピー	Copiar datos de {part}
+sexcrandr.menu.back.light	Light background	明るい背景	Fondo claro
+sexcrandr.menu.back.dark	Dark background	暗い背景	Fondo oscuro
+sexcrandr.menu.back.auto	Background like the app's theme	アプリのテーマに合わせた背景	Fondo como el tema de la app
 sexcrandr.launch	Launching SexyRendr studio window...	SexyRendr のスタジオウィンドウを開いています…	Abriendo la ventana del estudio de SexyRendr…
 sexcrandr.opened	Opened in SexyRendr	SexyRendr で開きました	Se abrió en SexyRendr
 sexcrandr.phone.title	SexyRendr	SexyRendr	SexyRendr
@@ -11652,6 +11660,21 @@ kicad.said.unread	the board could not be read	基板を読み取れませんで�
 
     /// sexcrandr.standins.library = KiCad's 3D model library was not found, drawn as simple shapes ({n}): {parts}
     static func sexcrandr_standins_library(n: String, parts: String) -> String { f("sexcrandr.standins.library", ["n": n, "parts": parts]) }
+
+    /// sexcrandr.menu.board = Show {part} on the board
+    static func sexcrandr_menu_board(part: String) -> String { f("sexcrandr.menu.board", ["part": part]) }
+
+    /// sexcrandr.menu.schematic = Show {part} in the schematic
+    static func sexcrandr_menu_schematic(part: String) -> String { f("sexcrandr.menu.schematic", ["part": part]) }
+
+    /// sexcrandr.menu.closer = Move closer to {part}
+    static func sexcrandr_menu_closer(part: String) -> String { f("sexcrandr.menu.closer", ["part": part]) }
+
+    /// sexcrandr.menu.ask = Send {part} to chat…
+    static func sexcrandr_menu_ask(part: String) -> String { f("sexcrandr.menu.ask", ["part": part]) }
+
+    /// sexcrandr.menu.copy = Copy {part}'s data
+    static func sexcrandr_menu_copy(part: String) -> String { f("sexcrandr.menu.copy", ["part": part]) }
 
     /// settings.row.every.agent.gets.these.from.its2 = {what}. Every agent gets these from its next turn.
     static func settings_row_every_agent_gets_these_from_its2(what: String) -> String { f("settings.row.every.agent.gets.these.from.its2", ["what": what]) }
