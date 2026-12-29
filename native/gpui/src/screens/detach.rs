@@ -364,6 +364,8 @@ impl Backplane {
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward),cx.listener(|app,_,_,cx|app.nav_button(NavigationDirection::Forward,cx)))
             .on_action(cx.listener(|this, _: &crate::OpenPaletteKey, _, cx| if !this.palette_close(cx) { this.palette_open(cx); this.screens.detach.palette_here = true; }))
             .on_action(cx.listener(|this, _: &crate::keys::CloseWindow, _, cx| this.viewer_dock(cx)))
+            // Settings are drawn in the main window: it comes to the front with them
+            .on_action(cx.listener(|this, _: &crate::keys::OpenSettings, _, cx| { this.settings_key(cx); this.show_main_window(cx); }))
             .on_action(cx.listener(|this, _: &crate::keys::ToggleViewerWindow, _, cx| this.viewer_dock(cx)))
             .on_action(cx.listener(|this, _: &crate::ClosePopup, _, cx| { if !this.palette_close(cx) { cx.propagate(); } }))
             .child(root);

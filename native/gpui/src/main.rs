@@ -634,6 +634,11 @@ impl Backplane {
         if opening{self.solidcraft_lend(cx);}
         let _=self.tx.try_send(Command::Action("flag".into(),"settings".into()));cx.notify();
     }
+    /// Ctrl+, (Cmd+,): Settings, over whatever else was open. Pressed again it stays open: Esc or the gear shuts it.
+    pub(crate) fn settings_key(&mut self,cx:&mut Context<Self>){
+        self.palette_close(cx);self.keysheet_close(cx);
+        if !screens::settings::is_open(self){self.open_settings(cx);}
+    }
     /// Bring this Backplane window to the foreground and unminimize it (for notification clicks, protocol links, and tray actions).
     pub(crate) fn focus_window(&mut self, cx: &mut Context<Self>) {
         let _ = self.script_window.update(cx, |_, window, cx| {

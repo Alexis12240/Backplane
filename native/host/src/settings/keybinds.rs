@@ -613,6 +613,7 @@ fn synonyms(id: &str) -> &'static str {
         "new-project" => "create add folder clone git",
         "new" | "new-chat" => "create start message conversation chat",
         "palette" => "launcher run commands actions shortcuts",
+        "settings" => "preferences options configuration configuración",
         "term" => "terminal shell console command line tty",
         "focus-key" => "type cursor input chat reply",
         "files" => "source code editor file tree explorer",
@@ -692,6 +693,7 @@ fn catalog(overrides: &Map) -> Vec<Value> {
             "zoom-out" => ("Zoom out", "Make interface text smaller"),
             "studio-open" => ("SexyRendr", "Open board in SexyRendr photoreal 3D studio"),
             "studio-png" => ("Render", "SexyRendr · PNG"),
+            "settings" => ("Open Settings", ""),
             "viewer-window" => (
                 "Detach viewer",
                 "Move the design into a separate window or dock it",

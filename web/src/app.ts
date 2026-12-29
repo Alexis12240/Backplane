@@ -4020,7 +4020,7 @@ function mountApp(): void {
       }
       const act:Record<string,PaletteAction>={
         term:{type:"rail",id:"terminal"},files:{type:"rail",id:"files"},diff:{type:"rail",id:"diff"},
-        sidebar:{type:"sidebar"},prev:{type:"prev-thread"},next:{type:"next-thread"},
+        sidebar:{type:"sidebar"},settings:{type:"settings"},prev:{type:"prev-thread"},next:{type:"next-thread"},
         new:{type:"new-thread",projectId:threads.find(t=>t.id===selectedThreadId)?.project||homeProjectId||CHATS}
       };
       for(const [id,a] of Object.entries(act))if(matchesKey(e,id,"")){e.preventDefault();executePaletteAction(a);return}
