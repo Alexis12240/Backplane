@@ -696,7 +696,7 @@ pub fn device_finds(rows: &[Row]) -> HashMap<String, Vec<Find>> {
 /* i18n-ok: section headings matched, not drawn */ const DEVICE_PAGES: &[(&str, &str)] = &[("Appearance", "general"), ("Layout", "general"), ("Streaming", "general"), ("Notifications", "notifications"), ("Keyboard shortcuts", "@keys")];
 /// This device's rows on General that are under its first fold (`DEVICE_FOLD`).
 /* i18n-ok: drawn through trs by fold_el */ const DEVICE_FOLD: &str = "Display & 3D";
-/* i18n-ok: row labels matched, not drawn */ const DEVICE_ADV_LABELS: &[&str] = &["3D viewer background", "Custom background colour", "3D renderer", "Sidebar width", "Opens on"];
+/* i18n-ok: row labels matched, not drawn */ const DEVICE_ADV_LABELS: &[&str] = &["3D viewer background", "Custom background colour", "Sidebar width", "Opens on"];
 /// This device's rows on `page` (a canonical page id, or legacy `@keys`/`appearance`/`privacy`), in their order.
 pub fn device_section(page: &str, rows: &[Row]) -> Vec<Row> {
     let mut at = ""; let mut sec = ""; let mut out: Vec<Row> = Vec::new();
