@@ -6,6 +6,7 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.log10
+import kotlin.math.roundToInt
 
 // What the Power and 3D models panels say and what a map over the plot shows, without the screen (DataPower.kt draws it): the desktop's rules
 // (native/gpui/src/screens/mgmt_power.rs, netmap.rs, mgmt_models.rs) and the web's (web/src/viewers/net-map.ts). The hub decides the numbers, the
@@ -98,10 +99,11 @@ class NetMap(
     val net: String, val case: String, val kind: String, val opacity: Float, val air: Double, val amps: Boolean,
     val dark: IntArray, val light: IntArray, /** each number beside the ramp and its place on it, 0 the foot */ val ticks: List<Pair<Double, Float>>,
     /** back to front, as they are painted */ val layers: List<Layer>, val marks: List<Mark>, val sheets: List<NetMap>, val sheet: String, val main: Boolean,
+    /** how the board warms, played over the temperature's map */ val film: HeatFilm? = null,
 ) {
     class Step(val color: Int, val rings: List<FloatArray>)
     class Layer(val layer: Int, val steps: List<Step>, /** the temperature's picture, a PNG in base64, and its left, top, right and bottom */ val png: String, val box: FloatArray?)
-    class Mark(val x: Float, val y: Float, val text: String, /** at fault or past its limit */ val bad: Boolean, val fault: Boolean, val source: Boolean, /** a wire's number: over the wire, with no ring */ val overWire: Boolean)
+    class Mark(val x: Float, val y: Float, val text: String, /** at fault or past its limit */ val bad: Boolean, val fault: Boolean, val source: Boolean, /** a wire's number: over the wire, with no ring */ val overWire: Boolean, /** the pad or the part */ val name: String = "")
 
     fun value(v: Double): String = say(kind, amps, v)
     /** The words beside the ramp: the foot of one that does not begin at zero holds all that is less, too. */
@@ -130,6 +132,8 @@ class NetMap(
         val order = seen.filter { it.layer != lift } + seen.filter { it.layer == lift }
         return if (opacity < 1f) order.takeLast(1) else order
     }
+    /** Whether a layer is the board's back face: the hub tells the front first, and `layers` has it last. */
+    fun back(l: Layer): Boolean = l !== layers.last()
     /** The box of each outline of a sheet but the arrows: a name keeps off them. */
     val wires: List<FloatArray> by lazy { layers.flatMap { it.steps }.flatMap { it.rings }.filter { it.size > 6 }.map(::boxOf) }
 
@@ -166,7 +170,7 @@ class NetMap(
                     source -> pad
                     else -> "$pad ${if (kind == "voltage") Power.unit(Power.num(m, "volts"), "V") else Power.unit(Power.num(m, "amps"), "A")}".trimStart()
                 }
-                Mark(at[0], at[1], text, fault || over != null, fault, source, m.optBoolean("over_wire"))
+                Mark(at[0], at[1], text, fault || over != null, fault, source, m.optBoolean("over_wire"), pad)
             }
             return NetMap(Power.str(v, "net"), Power.str(v, "case"), kind, v.optDouble("opacity", 1.0).toFloat(), Power.num(v, "ambient_c"), amps, dark, light,
                 arrays(v.optJSONArray("ticks")).map { it.optDouble(0) to it.optDouble(1).toFloat() }, layers, marks,
@@ -194,6 +198,77 @@ class NetMap(
             val b = listOf(y - h - gap, y + gap).firstOrNull { free(a, it, w, h, width, taken) } ?: return placeName(x, y, w, h, width, ring, taken)
             taken.add(floatArrayOf(a, b, a + w, b + h))
             return a to b
+        }
+    }
+}
+
+/** How the board warms from the air's temperature to its steady one (`mgmt.power.film`), played over the temperature's map: the web's rules
+ *  (web/src/viewers/heat-film.ts, heat-data.ts). The hub decides the instants, the colours, the numbers on the scale and what happens. */
+class HeatFilm(
+    /** the `id` of the board's temperature it leads to */ val of: String, val air: Double, val high: Double, val ticks: List<Double>, val colors: IntArray,
+    /** the instants, s */ val at: DoubleArray, val nx: Int, val ny: Int, /** left, top, right and bottom, um */ val box: FloatArray, private val scale: Double,
+    private val faces: ByteArray, private val hottest: DoubleArray, private val parts: Map<String, DoubleArray>, val events: List<Event>, val noMass: List<String>,
+) {
+    /** `kind`: "warms" or "limit"; `typical`: the limit is its kind's (`of`), not its own. */
+    class Event(val at: Double, val kind: String, val ref: String, val limit: Double, val of: String, val typical: Boolean)
+    /** Most happens at first, so the bar's way (0 to 1) is the root of the time. */
+    fun seconds(way: Double): Double = way * way * at.last()
+    /** The two instants `s` is between, and how far it is from the first to the second. */
+    private fun between(s: Double): Triple<Int, Int, Double> {
+        if (at.size < 2) return Triple(0, 0, 0.0)
+        var i = 0
+        while (i < at.size - 2 && at[i + 1] <= s) i++
+        return Triple(i, i + 1, ((s - at[i]) / (at[i + 1] - at[i])).coerceIn(0.0, 1.0))
+    }
+    private fun value(v: DoubleArray, s: Double): Double { val (i, j, f) = between(s); return v[i] + (v[j] - v[i]) * f }
+    fun hottest(s: Double): Double = value(hottest, s)
+    /** What has happened by `s`, the last of it; before anything has, nothing. */
+    fun saying(s: Double): String {
+        val e = events.lastOrNull { it.at <= s } ?: return ""
+        if (e.kind != "limit") return Msg.gpui_mgmt_thermal_film_warms(e.ref)
+        val c = Power.three(e.limit)
+        return "${if (e.typical) Msg.gpui_mgmt_thermal_film_typical(e.ref, c) else Msg.gpui_mgmt_thermal_film_limit(e.ref, c)} ${Power.riskOf(e.of)}".trim()
+    }
+    /** The parts' temperatures at `s` where the map has them named; one past its limit by then is marked so. */
+    fun marks(map: NetMap, s: Double): List<NetMap.Mark> = map.marks.mapNotNull { m ->
+        val v = parts[m.name] ?: return@mapNotNull null
+        NetMap.Mark(m.x, m.y, "${m.name} ≈ ${Power.whole(value(v, s))} °C", events.any { it.kind == "limit" && it.ref == m.name && it.at <= s }, false, false, false, m.name)
+    }
+    /** A face at `s`, a colour for each cell, row by row. */
+    fun pixels(s: Double, back: Boolean): IntArray {
+        val (i, j, f) = between(s); val n = nx * ny; val face = if (back) n else 0
+        fun cell(k: Int) = (faces[k * 2].toInt() and 255) or ((faces[k * 2 + 1].toInt() and 255) shl 8)
+        return IntArray(n) { k ->
+            val a = cell(i * 2 * n + face + k); val b = cell(j * 2 * n + face + k)
+            val q = ((a + (b - a) * f) * scale / (high - air)).coerceIn(0.0, 1.0) * (colors.size - 1)
+            val c = q.toInt().coerceAtMost(colors.size - 2); val t = q - c
+            fun part(shift: Int): Int { val x = (colors[c] ushr shift) and 255; val y = (colors[c + 1] ushr shift) and 255; return (x + (y - x) * t).roundToInt() shl shift }
+            (255 shl 24) or part(16) or part(8) or part(0)
+        }
+    }
+    /** The temperature's map with this film over it and the film's own scale: one scale for the whole of it, from the air's temperature. */
+    fun over(map: NetMap): NetMap = NetMap("", "", map.kind, map.opacity, air, false, colors, colors, ticks.map { it to ((it - air) / (high - air)).toFloat() }, map.layers, map.marks, emptyList(), "", false, this)
+
+    companion object {
+        /** How long the whole film plays, s, and how many times faster it can go. */
+        const val PLAYS = 14.0
+        val SPEEDS = listOf(0.5, 1.0, 2.0, 4.0)
+        fun clock(s: Double): String = if (s < 60) "${s.roundToInt()} s" else "${(s / 60).toInt()} min ${(s % 60).toInt().toString().padStart(2, '0')} s"
+        private fun nums(a: JSONArray?): DoubleArray = DoubleArray(a?.length() ?: 0) { a!!.optDouble(it, 0.0) }
+        /** null: not a film this app can play. */
+        fun read(v: JSONObject): HeatFilm? {
+            val at = nums(v.optJSONArray("at")); val hottest = nums(v.optJSONArray("hottest")); val nx = v.optInt("nx"); val ny = v.optInt("ny")
+            val colors = Mgmt.strs(v.optJSONArray("colors")).mapNotNull { it.trimStart('#').toIntOrNull(16) }.toIntArray()
+            val faces = runCatching { java.util.Base64.getDecoder().decode(Power.str(v, "faces")) }.getOrNull() ?: return null
+            val air = Power.num(v, "ambient_c"); val high = Power.num(v, "high")
+            if (at.isEmpty() || hottest.size != at.size || nx <= 0 || ny <= 0 || colors.size < 2 || high <= air || faces.size.toLong() != at.size * 4L * nx * ny) return null
+            val x = Power.num(v, "x0") * 1000; val y = Power.num(v, "y0") * 1000; val cell = Power.num(v, "pitch") * 1000
+            val parts = v.optJSONObject("parts"); val names = parts?.keys()?.asSequence()?.toList() ?: emptyList()
+            return HeatFilm(Power.str(v, "of"), air, high, nums(v.optJSONArray("ticks")).toList(), colors, at, nx, ny,
+                floatArrayOf(x.toFloat(), y.toFloat(), (x + nx * cell).toFloat(), (y + ny * cell).toFloat()), Power.num(v, "scale"), faces, hottest,
+                names.associateWith { nums(parts!!.optJSONArray(it)) }.filterValues { it.size == at.size },
+                Mgmt.objs(v.optJSONArray("events")).map { Event(Power.num(it, "at"), Power.str(it, "kind"), Power.str(it, "ref"), Power.num(it, "limit_c"), Power.str(it, "of"), it.optBoolean("typical")) }.sortedBy { it.at },
+                Mgmt.strs(v.optJSONArray("no_mass")))
         }
     }
 }

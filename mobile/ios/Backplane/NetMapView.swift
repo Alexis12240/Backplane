@@ -4,7 +4,7 @@ import UIKit
 /// A map over the dimmed plot (PlotCanvas puts it above its drawing and redraws it with it), with its source, loads and peak marked: the desktop's
 /// netmap.rs, Android's NetMapPaint. Paint only: a touch goes through to the plot. The words and places are PowerModel.swift's.
 final class NetMapView: UIView {
-    var map: NetMap? { didSet { if map !== oldValue { read(); setNeedsDisplay() } } }
+    var map: NetMap? { didSet { if map !== oldValue { oldValue?.film?.moved = nil; map?.film?.moved = { [weak self] in self?.setNeedsDisplay() }; read(); setNeedsDisplay() } } }
     /// the size of the legend in the upper right corner, which the names keep off
     var legend = CGSize.zero { didSet { if legend != oldValue { setNeedsDisplay() } } }
     var off: UInt32 = 0, dim: UInt32 = 0, lift = 255
@@ -30,18 +30,33 @@ final class NetMapView: UIView {
         pictures = map?.layers.map { $0.png.flatMap { UIImage(data: $0) } } ?? []
     }
 
+    /// A film's face at an instant.
+    private func picture(_ film: HeatFilm, _ s: Double, back: Bool) -> UIImage? {
+        guard let from = CGDataProvider(data: Data(film.pixels(s, back: back)) as CFData),
+              let c = CGImage(width: film.nx, height: film.ny, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: film.nx * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                              bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue), provider: from, decode: nil, shouldInterpolate: true, intent: .defaultIntent) else { return nil }
+        return UIImage(cgImage: c)
+    }
+
     override func draw(_ rect: CGRect) {
         guard let map, let ctx = UIGraphicsGetCurrentContext() else { return }
         let (scale, at) = camera(); guard scale > 0 else { return }
         let light = traitCollection.userInterfaceStyle == .light
         let colours = (light ? map.light : map.dark).map { UIColor(red: CGFloat($0 >> 16 & 255) / 255, green: CGFloat($0 >> 8 & 255) / 255, blue: CGFloat($0 & 255) / 255, alpha: 1).cgColor }
         ctx.setFillColor(UIColor(BackplaneDesign.view).withAlphaComponent(map.sheet.isEmpty ? 0.72 : 0.43).cgColor); ctx.fill(bounds)
+        let film = map.film, now = film.map { $0.seconds($0.way) } ?? 0
         for l in map.shown(off: off, lift: lift) {
             guard let i = map.layers.firstIndex(where: { $0.layer == l.layer }) else { continue }
             ctx.saveGState()
             ctx.translateBy(x: at.x, y: at.y); ctx.scaleBy(x: scale, y: scale)
             let alpha = map.opacity * ((0..<32).contains(l.layer) && dim >> UInt32(l.layer) & 1 == 1 ? 0.25 : 1)
-            if let pic = pictures[i], let box = l.box { ctx.interpolationQuality = .high; pic.draw(in: box, blendMode: .normal, alpha: alpha) }
+            if let film, let pic = pictures[i], let box = l.box {
+                // the instant's colours, cut to the board by the still picture's own edge
+                ctx.saveGState(); ctx.clip(to: box); ctx.interpolationQuality = .high; ctx.setAlpha(alpha); ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+                picture(film, now, back: map.back(i))?.draw(in: film.box, blendMode: .normal, alpha: 1)
+                pic.draw(in: box, blendMode: .destinationIn, alpha: 1)
+                ctx.endTransparencyLayer(); ctx.restoreGState()
+            } else if let pic = pictures[i], let box = l.box { ctx.interpolationQuality = .high; pic.draw(in: box, blendMode: .normal, alpha: alpha) }
             ctx.setAlpha(alpha)
             for (step, p) in paths[i] { ctx.addPath(p); ctx.setFillColor(colours[step]); ctx.fillPath() }
             ctx.restoreGState()
@@ -51,7 +66,7 @@ final class NetMapView: UIView {
         let plate = light ? UIColor(white: 1, alpha: 0.88) : UIColor(rgb: 0x0c0e12).withAlphaComponent(0.86)
         func screen(_ p: CGPoint) -> CGPoint { CGPoint(x: p.x * scale + at.x, y: p.y * scale + at.y) }
         let view = bounds.insetBy(dx: -20, dy: -20)
-        let all = map.marks.map { (m: $0, p: screen($0.at)) }.filter { view.contains($0.p) }
+        let all = (film?.marks(map, now) ?? map.marks).map { (m: $0, p: screen($0.at)) }.filter { view.contains($0.p) }
         let on = all.filter { $0.m.overWire } + all.filter { !$0.m.overWire }
         var taken = on.filter { !$0.m.overWire }.map { let r: CGFloat = $0.m.fault ? 11 : 6; return CGRect(x: $0.p.x - r, y: $0.p.y - r, width: r * 2, height: r * 2) }
         if legend.width > 0 { taken.append(CGRect(x: bounds.width - legend.width - 8, y: 0, width: legend.width + 8, height: legend.height + 8)) }

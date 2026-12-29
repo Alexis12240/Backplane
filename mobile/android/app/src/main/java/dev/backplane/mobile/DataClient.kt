@@ -2346,6 +2346,8 @@ object DataClient {
     /** A net's, a case's or the board's map (docs/MANAGEMENT.md); a ground plane takes the hub the better part of a minute. */
     suspend fun powerMap(net: String, case: String, kind: String): JSONObject =
         call("mgmt.power.map", JSONObject().put("project", mgmtProject).put("net", net).put("case", case).put("kind", kind), 120_000)
+    /** How the board warms over time (kicad/thermal.rs `film`): worked out for seconds, on a big board for longer. */
+    suspend fun powerFilm(): JSONObject = call("mgmt.power.film", JSONObject().put("project", mgmtProject), 300_000)
     /** `mgmt.models.*`: KiCad opens the board and saves it, which takes a while. */
     suspend fun modelsCall(what: String, p: JSONObject): JSONObject = call("mgmt.models.$what", p.put("project", mgmtProject).put("thread", viewerThread), 180_000)
     suspend fun planGet(pro: String, board: Boolean = true): JSONObject =

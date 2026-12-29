@@ -2659,6 +2659,8 @@ final class DataClient {
     func powerCall(_ what: String, _ of: String, _ name: String) async throws { _ = try await callRaw("mgmt.power." + what, ["project": mgmtProject, of: name], wait: 120) }
     /// A net's, a case's or the board's map (docs/MANAGEMENT.md); a ground plane takes the hub the better part of a minute.
     func powerMap(_ w: Power.Want) async throws -> [String: Any] { object(try await callRaw("mgmt.power.map", ["project": mgmtProject, "net": w.net, "case": w.cas, "kind": w.kind], wait: 120)) }
+    /// How the board warms over time (kicad/thermal.rs `film`): worked out for seconds, on a big board for longer.
+    func powerFilm() async throws -> [String: Any] { object(try await callRaw("mgmt.power.film", ["project": mgmtProject], wait: 300)) }
     /// `mgmt.models.*`: KiCad opens the board and saves it, which takes a while.
     func modelsCall(_ what: String, _ p: [String: Any], thread: String) async throws -> [String: Any] {
         object(try await callRaw("mgmt.models." + what, p.merging(["project": mgmtProject, "thread": thread]) { a, _ in a }, wait: 180))

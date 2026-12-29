@@ -16,14 +16,20 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -45,25 +51,58 @@ object PowerState {
     /** "net", "ref" or "case", and its name */
     var sel by mutableStateOf<Pair<String, String>?>(null)
     var want by mutableStateOf<Power.Want?>(null); private set
-    var map by mutableStateOf<NetMap?>(null); private set
+    private var plain by mutableStateOf<NetMap?>(null)
+    /** how the board warms, over the temperature's map while it is on; `way` is how far the bar is, 0 to 1 */
+    var film by mutableStateOf<HeatFilm?>(null); private set
+    var filming by mutableStateOf(false); private set
+    var way by mutableStateOf(0.0)
+    var playing by mutableStateOf(false)
+    var speed by mutableStateOf(1.0)
+    private val played by derivedStateOf { val f = film; val m = plain; if (f != null && m?.kind == "temperature") f.over(m) else null }
+    val map: NetMap? get() = played ?: plain
     var asking by mutableStateOf(false); private set
     var said by mutableStateOf("")
     /** the board they are of, by its digest */
     var board = ""
     private var of: JSONObject? = null
-    fun clearMap() { want = null; map = null; asking = false; of = null }
+    fun clearMap() { want = null; plain = null; asking = false; of = null; closeFilm() }
+    fun closeFilm() { film = null; filming = false; playing = false; way = 0.0; filmAsk++ }
+    private var filmAsk = 0
     fun clear() { clearMap(); sel = null; said = "" }
     /** A press on a map's button: that map, or none when it is the one on. */
-    suspend fun toggle(w: Power.Want, d: JSONObject) { if (want == w) { clearMap(); return }; want = w; ask(d) }
+    suspend fun toggle(w: Power.Want, d: JSONObject) { closeFilm(); if (want == w) { clearMap(); return }; want = w; ask(d) }
     /** The panel's data came anew: the map is asked for again (the one on show stays until then), or goes when what it is of has gone. */
-    suspend fun follow(d: JSONObject) { val w = want ?: return; if (of === d) return; if (Power.has(d, w)) ask(d) else clearMap() }
+    suspend fun follow(d: JSONObject) { val w = want ?: return; if (of === d) return; if (!Power.has(d, w)) { clearMap(); return }; ask(d)
+        if ((film?.of ?: return) != Power.str(d.optJSONObject("thermal"), "id")) askFilm() }
+    /** The film over the temperature's map, or away with it. `still`: it opens at its end and waits (the system asks for no motion). */
+    suspend fun film(d: JSONObject, still: Boolean) {
+        if (film != null || filming) { closeFilm(); return }
+        val w = Power.Want("", "", "temperature")
+        filming = true
+        if (want != w) { want = w; ask(d); if (want != w || !filming) return }
+        if (!askFilm()) return
+        way = if (still) 1.0 else 0.0; playing = !still
+    }
+    private suspend fun askFilm(): Boolean {
+        val n = ++filmAsk
+        filming = true; said = ""
+        val r = runCatching { DataClient.powerFilm() }
+        if (n != filmAsk) return false
+        filming = false
+        val f = r.getOrNull()?.let { HeatFilm.read(it) }
+        if (f == null) { closeFilm(); r.exceptionOrNull()?.let { said = Tr.t(it.message ?: "") }; return false }
+        film = f; return true
+    }
+    /** Play or stop; at its end it starts over. */
+    fun play() { if (!playing && way >= 1) way = 0.0; playing = !playing }
+    fun step(seconds: Double) { way = minOf(1.0, way + seconds / HeatFilm.PLAYS * speed); if (way >= 1) playing = false }
     private suspend fun ask(d: JSONObject) {
         val w = want ?: return
         of = d; asking = true; said = ""
         val r = runCatching { DataClient.powerMap(w.net, w.case, w.kind) }
         if (want != w || of !== d) return
         asking = false
-        r.onSuccess { v -> map = NetMap.read(v) }.onFailure { clearMap(); said = Tr.t(it.message ?: "") }
+        r.onSuccess { v -> plain = NetMap.read(v) }.onFailure { clearMap(); said = Tr.t(it.message ?: "") }
     }
 }
 
@@ -104,6 +143,11 @@ internal fun PowerPanel() {
     val scope = rememberCoroutineScope()
     var picking by remember(DataClient.mgmtDigest) { mutableStateOf(false) }
     LaunchedEffect(d) { PowerState.follow(d) }
+    val still = motionOff()
+    LaunchedEffect(PowerState.playing) { // only while it plays
+        var last = 0L
+        while (PowerState.playing) withFrameNanos { now -> if (last != 0L) PowerState.step(minOf(.1, (now - last) / 1e9)); last = now }
+    }
     // one of the hub's requests (to fill the panel in, or to find a missing number), sent as the person's message in this thread
     val ask = { text: String -> val tid = DataClient.viewerThread; if (text.isNotEmpty() && tid.isNotEmpty()) { DataClient.send(tid, text); PowerState.said = Msg.android_mgmt_sent } }
     val run = { what: suspend () -> Unit -> scope.launch { runCatching { what() }.onFailure { PowerState.said = Tr.t(it.message ?: "") } }; Unit }
@@ -163,7 +207,7 @@ internal fun PowerPanel() {
                 if (on) NetDetail(r, want?.takeIf { it.net == net }?.kind, { map(Power.Want(net, "", it)) }) { forget("net", net) }
             }
         }
-        d.optJSONObject("thermal")?.let { t -> item(key = "thermal") { Thermal(t, want?.kind == "temperature") { map(Power.Want("", "", "temperature")) } } }
+        d.optJSONObject("thermal")?.let { t -> item(key = "thermal") { Thermal(t, want?.kind == "temperature" && PowerState.film == null, { map(Power.Want("", "", "temperature")) }) { run { PowerState.film(d, still) } } } }
         d.optJSONObject("heat")?.let { h -> heat(h, Power.str(d.optJSONObject("thermal"), "status") == "estimated", sel, press, forget, ask) }
         if (!faults && cases != null) cases(cases, null, null, press, map, forget, ask)
     }
@@ -217,10 +261,32 @@ internal fun PowerPanel() {
     Foot("mgmt.power.forget.$net", remove)
 }
 
+/** The film's bar: play, how fast, the instant, and what has happened by then in words. The map over the board shows it. */
+@Composable private fun FilmBar(film: HeatFilm) = Column(Modifier.fillMaxWidth().testTag("mgmt.power.film.bar"), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    val s = film.seconds(PowerState.way); val time = Msg.gpui_mgmt_thermal_film_time
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        DBtn(if (PowerState.playing) Msg.gpui_mgmt_thermal_film_pause else Msg.gpui_mgmt_thermal_film_play, true, modifier = Modifier.testTag("mgmt.power.film.play"), small = true) { PowerState.play() }
+        val pace = Msg.gpui_mgmt_thermal_film_speed
+        DBtn("${Power.three(PowerState.speed)}×", false, modifier = Modifier.testTag("mgmt.power.film.speed").semantics { contentDescription = pace }, small = true) { PowerState.speed = HeatFilm.SPEEDS[(HeatFilm.SPEEDS.indexOf(PowerState.speed) + 1) % HeatFilm.SPEEDS.size] }
+        Spacer(Modifier.weight(1f))
+        DBtn(Msg.common_close, false, modifier = Modifier.testTag("mgmt.power.film.close"), small = true) { PowerState.closeFilm() }
+    }
+    androidx.compose.material3.Slider(PowerState.way.toFloat(), { PowerState.playing = false; PowerState.way = it.toDouble() }, Modifier.fillMaxWidth().testTag("mgmt.power.film.time").semantics { contentDescription = time },
+        colors = androidx.compose.material3.SliderDefaults.colors(thumbColor = dcs.primary, activeTrackColor = dcs.primary, inactiveTrackColor = dcs.outlineVariant))
+    Line(HeatFilm.clock(s)) { DText(Msg.gpui_mgmt_thermal_film_hottest(Power.whole(film.hottest(s))), dcs.onSurface, 12, lines = 1) }
+    // two lines kept for it, so that nothing below jumps as it speaks
+    DText(film.saying(s), if (film.events.any { it.kind == "limit" && it.at <= s }) dwarn else dcs.onSurfaceVariant, 12, Modifier.heightIn(min = 34.dp))
+    Say(Msg.gpui_mgmt_thermal_film_note, dfaint)
+}
+
 /** The whole board's estimated temperature, with its map: what it was worked out from, or what is missing. */
-@Composable private fun Thermal(b: JSONObject, on: Boolean, map: () -> Unit) {
+@Composable private fun Thermal(b: JSONObject, on: Boolean, map: () -> Unit, watch: () -> Unit) {
     val status = Power.str(b, "status")
     Head(Msg.gpui_mgmt_thermal_title) { if (status == "estimated") DBtn(Msg.gpui_mgmt_power_map, on, modifier = Modifier.testTag("mgmt.power.map.temperature"), small = true, onClick = map) }
+    if (status == "estimated") Column(Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp)) {
+        val film = PowerState.film
+        if (film != null) FilmBar(film) else DBtn(if (PowerState.filming) Msg.gpui_mgmt_thermal_film_working else Msg.gpui_mgmt_thermal_film, false, modifier = Modifier.testTag("mgmt.power.film"), small = true, busy = PowerState.filming, onClick = watch)
+    }
     Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         when (status) {
             "estimated" -> {
@@ -395,12 +461,13 @@ internal fun ModelsPanel() {
 // ---- the map over the plot
 /** Where the flat plot stands: pixels = micrometres × scale + offset. */
 data class PlotCam(val scale: Float, val x: Float, val y: Float)
+private fun picture(px: IntArray, w: Int, h: Int): ImageBitmap = android.graphics.Bitmap.createBitmap(px, w, h, android.graphics.Bitmap.Config.ARGB_8888).asImageBitmap()
 private fun decodePng(b64: String): ImageBitmap? = runCatching { val b = java.util.Base64.getDecoder().decode(b64); BitmapFactory.decodeByteArray(b, 0, b.size).asImageBitmap() }.getOrNull()
 
 /** A map over the dimmed plot, with its source, loads and peak marked. Paint only: a touch goes through to the plot. `off`, `dim`, `lift`: the plot's layers. `legend`: the
  *  size of the legend in the upper right corner, which the names keep off. */
 @Composable
-internal fun NetMapPaint(map: NetMap, cam: () -> PlotCam, off: Int, dim: Int, lift: Int, light: Boolean, legend: IntSize = IntSize.Zero, modifier: Modifier = Modifier) {
+internal fun NetMapPaint(map: NetMap, cam: () -> PlotCam, off: Int, dim: Int, lift: Int, light: Boolean, legend: IntSize = IntSize.Zero, modifier: Modifier = Modifier, way: () -> Double = { PowerState.way }) {
     val pics = remember(map) { map.layers.associateWith { if (it.png.isEmpty()) null else decodePng(it.png) } }
     val paths = remember(map) { map.layers.associateWith { l -> l.steps.map { s -> s.color to Path().apply { s.rings.forEach { r -> if (r.size >= 6) { moveTo(r[0], r[1]); for (i in 2 until r.size - 1 step 2) lineTo(r[i], r[i + 1]); close() } } } } } }
     val measure = rememberTextMeasurer(cacheSize = 64)
@@ -412,16 +479,27 @@ internal fun NetMapPaint(map: NetMap, cam: () -> PlotCam, off: Int, dim: Int, li
     Canvas(modifier.fillMaxSize().clipToBounds().testTag("viewer.map")) {
         val c = cam(); if (c.scale <= 0f) return@Canvas
         drawRect(veil)
+        val film = map.film; val now = film?.seconds(way()) ?: 0.0
         for (l in map.shown(off, lift)) {
             val a = map.opacity * if (l.layer in 0..31 && (dim ushr l.layer) and 1 == 1) .25f else 1f
             val pic = pics[l]; val b = l.box
-            if (pic != null && b != null) drawImage(pic, dstOffset = IntOffset((b[0] * c.scale + c.x).toInt(), (b[1] * c.scale + c.y).toInt()), dstSize = IntSize(((b[2] - b[0]) * c.scale).toInt().coerceAtLeast(1), ((b[3] - b[1]) * c.scale).toInt().coerceAtLeast(1)), alpha = a, filterQuality = FilterQuality.Medium)
+            if (pic != null && b != null && film != null) {
+                // the instant's colours, cut to the board by the still picture's own edge
+                val to = Rect(b[0] * c.scale + c.x, b[1] * c.scale + c.y, b[2] * c.scale + c.x, b[3] * c.scale + c.y); val f = film.box
+                clipRect(to.left, to.top, to.right, to.bottom) {
+                    drawContext.canvas.saveLayer(to, Paint().apply { alpha = a })
+                    drawImage(picture(film.pixels(now, map.back(l)), film.nx, film.ny), dstOffset = IntOffset((f[0] * c.scale + c.x).toInt(), (f[1] * c.scale + c.y).toInt()), dstSize = IntSize(((f[2] - f[0]) * c.scale).toInt() + 1, ((f[3] - f[1]) * c.scale).toInt() + 1), filterQuality = FilterQuality.Medium)
+                    drawImage(pic, dstOffset = IntOffset(to.left.toInt(), to.top.toInt()), dstSize = IntSize(to.width.toInt() + 1, to.height.toInt() + 1), filterQuality = FilterQuality.Medium, blendMode = BlendMode.DstIn)
+                    drawContext.canvas.restore()
+                }
+            }
+            else if (pic != null && b != null) drawImage(pic, dstOffset = IntOffset((b[0] * c.scale + c.x).toInt(), (b[1] * c.scale + c.y).toInt()), dstSize = IntSize(((b[2] - b[0]) * c.scale).toInt().coerceAtLeast(1), ((b[3] - b[1]) * c.scale).toInt().coerceAtLeast(1)), alpha = a, filterQuality = FilterQuality.Medium)
             withTransform({ translate(c.x, c.y); scale(c.scale, c.scale, Offset.Zero) }) { paths[l]?.forEach { (step, p) -> drawPath(p, Color(0xFF000000.toInt() or colours[step]), alpha = a) } }
         }
         // a ring each, its name beside it; the wires' numbers first: the rest goes where they and the wires leave room
         val px = 1.dp.toPx(); val tall = 16 * px
         class At(val m: NetMap.Mark, val x: Float, val y: Float)
-        val on = map.marks.map { At(it, it.x * c.scale + c.x, it.y * c.scale + c.y) }.filter { it.x >= -20 * px && it.y >= -20 * px && it.x <= size.width + 20 * px && it.y <= size.height + 20 * px }.sortedBy { !it.m.overWire }
+        val on = (film?.marks(map, now) ?: map.marks).map { At(it, it.x * c.scale + c.x, it.y * c.scale + c.y) }.filter { it.x >= -20 * px && it.y >= -20 * px && it.x <= size.width + 20 * px && it.y <= size.height + 20 * px }.sortedBy { !it.m.overWire }
         val taken = on.filter { !it.m.overWire }.mapTo(mutableListOf()) { val r = (if (it.m.fault) 11 else 6) * px; floatArrayOf(it.x - r, it.y - r, it.x + r, it.y + r) }
         if (legend.width > 0) taken.add(floatArrayOf(size.width - legend.width - 8 * px, 0f, size.width, legend.height + 8 * px))
         if (map.sheet.isNotEmpty()) map.wires.forEach { b -> taken.add(floatArrayOf(b[0] * c.scale + c.x, b[1] * c.scale + c.y, b[2] * c.scale + c.x, b[3] * c.scale + c.y)) }

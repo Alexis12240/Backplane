@@ -124,7 +124,10 @@ final class NetMap {
     /// `png`, `box`: the temperature's picture, and its left, top, right and bottom.
     struct Layer { let layer: Int; let steps: [Step]; let png: Data?; let box: CGRect? }
     /// `bad`: at fault or past its limit. `overWire`: a wire's number, over the wire and with no ring.
-    struct Mark { let at: CGPoint; let text: String; let bad: Bool; let fault: Bool; let source: Bool; let overWire: Bool }
+    struct Mark { let at: CGPoint; let text: String; let bad: Bool; let fault: Bool; let source: Bool; let overWire: Bool
+        /// the pad or the part
+        var name = ""
+    }
 
     let net: String, cas: String, kind: String, opacity: Double, air: Double, amps: Bool
     let dark: [UInt32], light: [UInt32]
@@ -133,6 +136,10 @@ final class NetMap {
     /// back to front, as they are painted
     let layers: [Layer]
     let marks: [Mark], sheets: [NetMap], sheet: String, main: Bool
+    /// how the board warms, played over the temperature's map
+    let film: HeatFilm?
+    /// Whether a layer is the board's back face: the hub tells the front first, and `layers` has it last.
+    func back(_ i: Int) -> Bool { i != layers.count - 1 }
     /// The box of each outline of a sheet but the arrows: a name keeps off them.
     lazy var wires: [CGRect] = layers.flatMap(\.steps).flatMap(\.rings).filter { $0.count > 3 }.map { r in
         let xs = r.map(\.x), ys = r.map(\.y), x = xs.min()!, y = ys.min()!
@@ -169,9 +176,16 @@ final class NetMap {
             else if let peak { text = Self.say(kindOf, inAmps, peak) }
             else if source { text = pad }
             else { text = "\(pad) \(kindOf == "voltage" ? Power.unit(Power.num(m, "volts"), "V") : Power.unit(Power.num(m, "amps"), "A"))".trimmingCharacters(in: .whitespaces) }
-            return Mark(at: CGPoint(x: at[0], y: at[1]), text: text, bad: fault || over != nil, fault: fault, source: source, overWire: Power.flag(m, "over_wire"))
+            return Mark(at: CGPoint(x: at[0], y: at[1]), text: text, bad: fault || over != nil, fault: fault, source: source, overWire: Power.flag(m, "over_wire"), name: pad)
         }
-        sheets = Power.objs(v, "sheets").compactMap(NetMap.init)
+        sheets = Power.objs(v, "sheets").compactMap { NetMap($0) }
+        film = nil
+    }
+    /// The temperature's map with a film over it and the film's own scale: one scale for the whole of it, from the air's temperature.
+    init(_ m: NetMap, film f: HeatFilm) {
+        net = ""; cas = ""; kind = m.kind; opacity = m.opacity; air = f.air; amps = false
+        dark = f.colors; light = f.colors; ticks = f.ticks.map { ($0, ($0 - f.air) / (f.high - f.air)) }
+        layers = m.layers; marks = m.marks; sheets = []; sheet = ""; main = false; film = f
     }
     private static func say(_ kind: String, _ amps: Bool, _ v: Double) -> String {
         kind == "temperature" ? "\(Power.three(v)) °C" : kind == "voltage" ? Power.unit(v, "V") : amps ? Power.unit(v, "A") : "\(Power.three(v)) A/mm²"
@@ -231,4 +245,87 @@ final class NetMap {
         }
         return placeName(p, size, width: width, taken: &taken)
     }
+}
+
+/// How the board warms from the air's temperature to its steady one (`mgmt.power.film`), played over the temperature's map: the web's rules
+/// (web/src/viewers/heat-film.ts, heat-data.ts) and Android's HeatFilm. The hub decides the instants, the colours, the numbers on the scale and
+/// what happens.
+final class HeatFilm {
+    /// `kind`: "warms" or "limit"; `typical`: the limit is its kind's (`of`), not its own.
+    struct Event { let at: Double; let kind: String; let ref: String; let limit: Double; let of: String; let typical: Bool }
+    /// `of`: the `id` of the board's temperature it leads to. `at`: the instants, s. `box`: micrometres.
+    let of: String, air: Double, high: Double, ticks: [Double], colors: [UInt32], at: [Double], nx: Int, ny: Int, box: CGRect, events: [Event]
+    private let scale: Double, faces: [UInt8], hot: [Double], parts: [String: [Double]]
+
+    /// How long the whole film plays, s, and how many times faster it can go.
+    static let plays = 14.0
+    static let speeds = [0.5, 1, 2, 4]
+
+    /// nil: not a film this app can play.
+    init?(_ v: JObject) {
+        at = Power.nums(v["at"]); hot = Power.nums(v["hottest"]); nx = Power.int(v, "nx"); ny = Power.int(v, "ny")
+        colors = Power.strs(v, "colors").compactMap { UInt32($0.drop(while: { $0 == "#" }), radix: 16) }
+        air = Power.num(v, "ambient_c"); high = Power.num(v, "high"); scale = Power.num(v, "scale")
+        guard !at.isEmpty, hot.count == at.count, (1...4096).contains(nx), (1...4096).contains(ny), colors.count > 1, high > air,
+              let cells = Data(base64Encoded: Power.str(v, "faces")), cells.count == at.count * 4 * nx * ny else { return nil }
+        faces = [UInt8](cells); of = Power.str(v, "of"); ticks = Power.nums(v["ticks"])
+        let cell = Power.num(v, "pitch") * 1000, count = at.count
+        box = CGRect(x: Power.num(v, "x0") * 1000, y: Power.num(v, "y0") * 1000, width: Double(nx) * cell, height: Double(ny) * cell)
+        parts = (Power.obj(v, "parts") ?? [:]).mapValues { Power.nums($0) }.filter { $0.value.count == count }
+        events = Power.objs(v, "events").map { Event(at: Power.num($0, "at"), kind: Power.str($0, "kind"), ref: Power.str($0, "ref"), limit: Power.num($0, "limit_c"), of: Power.str($0, "of"), typical: Power.flag($0, "typical")) }.sorted { $0.at < $1.at }
+    }
+
+    /// Most happens at first, so the bar's way (0 to 1) is the root of the time.
+    func seconds(_ way: Double) -> Double { way * way * at[at.count - 1] }
+    static func clock(_ s: Double) -> String {
+        if s < 60 { return "\(Int(s.rounded())) s" }
+        let rest = Int(s) % 60
+        return "\(Int(s) / 60) min \(rest < 10 ? "0" : "")\(rest) s"
+    }
+    /// The two instants `s` is between, and how far it is from the first to the second.
+    private func between(_ s: Double) -> (Int, Int, Double) {
+        if at.count < 2 { return (0, 0, 0) }
+        var i = 0
+        while i < at.count - 2 && at[i + 1] <= s { i += 1 }
+        return (i, i + 1, min(1, max(0, (s - at[i]) / (at[i + 1] - at[i]))))
+    }
+    private func value(_ v: [Double], _ s: Double) -> Double { let (i, j, f) = between(s); return v[i] + (v[j] - v[i]) * f }
+    func hottest(_ s: Double) -> Double { value(hot, s) }
+    func over(_ s: Double) -> Bool { events.contains { $0.kind == "limit" && $0.at <= s } }
+    /// What has happened by `s`, the last of it; before anything has, nothing.
+    func saying(_ s: Double) -> String {
+        guard let e = events.last(where: { $0.at <= s }) else { return "" }
+        if e.kind != "limit" { return Tr.gpui_mgmt_thermal_film_warms(ref: e.ref) }
+        let c = Power.three(e.limit), first = e.typical ? Tr.gpui_mgmt_thermal_film_typical(ref: e.ref, c: c) : Tr.gpui_mgmt_thermal_film_limit(ref: e.ref, c: c)
+        return "\(first) \(Power.riskOf(e.of))".trimmingCharacters(in: .whitespaces)
+    }
+    /// The parts' temperatures at `s` where the map has them named; one past its limit by then is marked so.
+    func marks(_ map: NetMap, _ s: Double) -> [NetMap.Mark] {
+        map.marks.compactMap { m in
+            guard let v = parts[m.name] else { return nil }
+            let past = events.contains { $0.kind == "limit" && $0.ref == m.name && $0.at <= s }
+            return NetMap.Mark(at: m.at, text: "\(m.name) ≈ \(Power.whole(value(v, s))) °C", bad: past, fault: false, source: false, overWire: false, name: m.name)
+        }
+    }
+    /// A face at `s`: red, green, blue and 255 for each cell, row by row.
+    func pixels(_ s: Double, back: Bool) -> [UInt8] {
+        let (i, j, f) = between(s), n = nx * ny, face = back ? n : 0, last = colors.count - 1
+        let shades = colors.map { (Double($0 >> 16 & 255), Double($0 >> 8 & 255), Double($0 & 255)) }
+        var out = [UInt8](repeating: 255, count: n * 4)
+        faces.withUnsafeBufferPointer { b in
+            for k in 0..<n {
+                let p = (i * 2 * n + face + k) * 2, q = (j * 2 * n + face + k) * 2
+                let from = Double(Int(b[p]) | Int(b[p + 1]) << 8), to = Double(Int(b[q]) | Int(b[q + 1]) << 8)
+                let place = min(1, max(0, (from + (to - from) * f) * scale / (high - air))) * Double(last)
+                let c = min(Int(place), last - 1), t = place - Double(c), x = shades[c], y = shades[c + 1]
+                out[k * 4] = UInt8((x.0 + (y.0 - x.0) * t).rounded()); out[k * 4 + 1] = UInt8((x.1 + (y.1 - x.1) * t).rounded()); out[k * 4 + 2] = UInt8((x.2 + (y.2 - x.2) * t).rounded())
+            }
+        }
+        return out
+    }
+
+    /// How far the bar is, 0 to 1, and who draws it.
+    @MainActor private(set) var way = 0.0
+    @MainActor var moved: (@MainActor () -> Void)?
+    @MainActor func go(_ to: Double) { way = to; moved?() }
 }

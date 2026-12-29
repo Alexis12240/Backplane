@@ -157,7 +157,8 @@ versions: [{rev, label, at}], against}`
   `mgmt.power.map {project, kind: "temperature"}`, without a net, is the board's temperature in the same shape (`docs/kicad-thermal.md`, "The map").
   `mgmt.power.film {project}` is how the board warms over simulated time, drawn on the 3D board (same file, "How it warms").
 - Drawn by the desktop, the web client and the phones (`PowerModel.kt`/`.swift` hold the rules, `DataPower.*` the panel). The phones paint the nets', the
-  cases' and the temperature's maps over their board and schematic; they do not play the film of the board warming up.
+  cases' and the temperature's maps over their board and schematic; they play the film over the board's
+  flat map (`HeatFilm`), cut to the board by the still map's picture and with no smoke: a part past its limit turns red.
 
 ## 3D models (`mgmt.models.<digest>`)
 

@@ -9,7 +9,17 @@ final class PowerState {
     enum Row: Equatable { case net(String), part(String), fault(String) }
     var sel: Row?
     private(set) var want: Power.Want?
-    private(set) var map: NetMap?
+    private var plain: NetMap?
+    private var played: NetMap?
+    var map: NetMap? { played ?? plain }
+    /// how the board warms, over the temperature's map while it is on; `way` is how far the bar is, 0 to 1
+    private(set) var film: HeatFilm?
+    private(set) var filming = false
+    private(set) var way = 0.0
+    private(set) var playing = false
+    var speed = 1.0
+    @ObservationIgnored private var filmAsk = 0
+    @ObservationIgnored private var ticking: Task<Void, Never>?
     private(set) var asking = false
     var said = ""
     @ObservationIgnored private var board = ""
@@ -17,16 +27,61 @@ final class PowerState {
     /// the hub's news the map was asked with
     @ObservationIgnored private var of: Data?
 
-    func clearMap() { want = nil; map = nil; asking = false; of = nil; asked += 1 }
+    func clearMap() { closeFilm(); want = nil; plain = nil; asking = false; of = nil; asked += 1 }
     func clear() { clearMap(); sel = nil; said = "" }
     /// Another board: the last one's map goes.
     func show(board digest: String) { if !digest.isEmpty, digest != board { clear(); board = digest } }
     /// A press on a map's button: that map, or none when it is the one on.
-    func toggle(_ w: Power.Want, _ client: DataClient) { if want == w { clearMap() } else { want = w; ask(client) } }
+    func toggle(_ w: Power.Want, _ client: DataClient) { closeFilm(); if want == w { clearMap() } else { want = w; ask(client) } }
     /// The panel's data came anew: the map is asked for again (the one on show stays until then), or goes when what it is of has gone.
     func follow(_ d: JObject, _ client: DataClient) {
         guard let w = want, of != client.mgmtRaw("power") else { return }
-        if Power.has(d, w) { ask(client) } else { clearMap() }
+        if !Power.has(d, w) { clearMap(); return }
+        ask(client)
+        if let film, film.of != Power.str(Power.obj(d, "thermal"), "id") { askFilm(client, opens: false) }
+    }
+    func closeFilm() { stop(); film = nil; played = nil; filming = false; way = 0; filmAsk += 1 }
+    /// The film over the temperature's map, or away with it.
+    func toggleFilm(_ client: DataClient) {
+        if film != nil || filming { closeFilm(); return }
+        let w = Power.Want(kind: "temperature")
+        if want != w { want = w; ask(client) }
+        askFilm(client, opens: true)
+    }
+    private func askFilm(_ client: DataClient, opens: Bool) {
+        filmAsk += 1; filming = true; said = ""
+        let n = filmAsk
+        Task {
+            do {
+                let v = try await client.powerFilm()
+                guard n == filmAsk else { return }
+                guard let f = HeatFilm(v) else { closeFilm(); return }
+                film = f; filming = false; join()
+                // it opens at its end and waits when the system asks for less motion
+                if opens { let still = UIAccessibility.isReduceMotionEnabled; seek(still ? 1 : 0); if !still { play() } } else { seek(way) }
+            } catch { if n == filmAsk { closeFilm(); said = Tr.t(error.localizedDescription) } }
+        }
+    }
+    private func join() { if let film, let plain, plain.kind == "temperature" { played = NetMap(plain, film: film) } else { played = nil } }
+    private func seek(_ to: Double) { way = min(1, max(0, to)); film?.go(way) }
+    /// The person moves the bar.
+    func drag(_ to: Double) { stop(); seek(to) }
+    func stop() { ticking?.cancel(); ticking = nil; playing = false }
+    /// Play or stop; at its end it starts over. It ticks only while it plays.
+    func play() {
+        if playing { stop(); return }
+        if way >= 1 { seek(0) }
+        playing = true
+        ticking = Task { [weak self] in
+            var last = Date()
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 33_000_000)
+                guard let self, !Task.isCancelled else { return }
+                let now = Date()
+                self.seek(self.way + min(0.1, now.timeIntervalSince(last)) / HeatFilm.plays * self.speed); last = now
+                if self.way >= 1 { self.stop(); return }
+            }
+        }
     }
     private func ask(_ client: DataClient) {
         guard let w = want else { return }
@@ -36,7 +91,7 @@ final class PowerState {
             do {
                 let v = try await client.powerMap(w)
                 guard n == asked else { return }
-                map = NetMap(v); asking = false
+                plain = NetMap(v); asking = false; join()
             } catch { if n == asked { clearMap(); said = Tr.t(error.localizedDescription) } }
         }
     }
@@ -99,6 +154,30 @@ private struct Line<C: View>: View {
 }
 private func note(_ s: String, _ c: Color = BackplaneDesign.dim) -> some View { Text(streamed(s)).dui(13).foregroundStyle(c).padding(12).frame(maxWidth: .infinity, alignment: .leading) }
 
+/// The film's bar: play, how fast, the instant, and what has happened by then in words. The map over the board shows it.
+private struct FilmBar: View {
+    @Bindable var st: PowerState
+    let film: HeatFilm
+    var body: some View {
+        let s = film.seconds(st.way), clock = HeatFilm.clock(s), pace = Power.three(st.speed) + "×"
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Button(Tr.k(st.playing ? "gpui.mgmt.thermal.film.pause" : "gpui.mgmt.thermal.film.play")) { st.play() }.buttonStyle(DButton(primary: true, compact: true)).accessibilityIdentifier("mgmt.power.film.play")
+                Button(pace) { let i = HeatFilm.speeds.firstIndex(of: st.speed) ?? 0; st.speed = HeatFilm.speeds[(i + 1) % HeatFilm.speeds.count] }
+                    .buttonStyle(DButton(compact: true)).accessibilityLabel(Tr.k("gpui.mgmt.thermal.film.speed")).accessibilityValue(pace).accessibilityIdentifier("mgmt.power.film.speed")
+                Spacer(minLength: 0)
+                Button(Tr.k("common.close")) { st.closeFilm() }.buttonStyle(DButton(compact: true)).accessibilityIdentifier("mgmt.power.film.close")
+            }
+            Slider(value: Binding(get: { st.way }, set: { st.drag($0) }), in: 0...1).tint(BackplaneDesign.accent)
+                .accessibilityLabel(Tr.k("gpui.mgmt.thermal.film.time")).accessibilityValue(clock).accessibilityIdentifier("mgmt.power.film.time")
+            Line(name: clock) { Text(Tr.gpui_mgmt_thermal_film_hottest(c: Power.whole(film.hottest(s)))).dui(12).foregroundStyle(BackplaneDesign.text).lineLimit(1) }
+            // two lines kept for it, so that nothing below jumps as it speaks
+            Say(film.saying(s), film.over(s) ? BackplaneDesign.warn : BackplaneDesign.dim).frame(minHeight: 32, alignment: .top)
+            Say(Tr.k("gpui.mgmt.thermal.film.note"), BackplaneDesign.faint)
+        }.accessibilityElement(children: .contain).accessibilityIdentifier("mgmt.power.film.bar")
+    }
+}
+
 // MARK: Power
 struct DataPowerPanel: View {
     @Bindable var client: DataClient
@@ -160,6 +239,7 @@ struct DataPowerPanel: View {
         }
         .accessibilityIdentifier("mgmt.power.rows")
         .onAppear { st.follow(d, client) }
+        .onDisappear { st.stop() }
         .onChange(of: client.mgmtRaw("power")) { _, _ in if let d = client.mgmtObject("power") { st.follow(d, client) } }
         .onChange(of: client.mgmtDigest) { _, _ in picking = false }
     }
@@ -266,9 +346,13 @@ struct DataPowerPanel: View {
     @ViewBuilder private func thermal(_ b: JObject) -> some View {
         let status = Power.str(b, "status"), want = Power.Want(kind: "temperature")
         Head(title: Tr.k("gpui.mgmt.thermal.title")) {
-            if status == "estimated" { Button(Tr.k("gpui.mgmt.power.map")) { st.toggle(want, client) }.buttonStyle(DButton(primary: st.want == want, compact: true)).accessibilityIdentifier("mgmt.power.map.temperature") }
+            if status == "estimated" { Button(Tr.k("gpui.mgmt.power.map")) { st.toggle(want, client) }.buttonStyle(DButton(primary: st.want == want && st.film == nil, compact: true)).accessibilityIdentifier("mgmt.power.map.temperature") }
         }
         VStack(alignment: .leading, spacing: 4) {
+            if status == "estimated" {
+                if let film = st.film { FilmBar(st: st, film: film) }
+                else { Button(Tr.k(st.filming ? "gpui.mgmt.thermal.film.working" : "gpui.mgmt.thermal.film")) { st.toggleFilm(client) }.buttonStyle(DButton(compact: true)).accessibilityIdentifier("mgmt.power.film") }
+            }
             if status == "estimated" { boardHeat(b) } else if status == "error" { Say(told(b, "reason"), BackplaneDesign.bad) } else { Say(Power.lacks(b), BackplaneDesign.faint) }
         }.padding(.horizontal, 12).padding(.vertical, 8)
         DLine()

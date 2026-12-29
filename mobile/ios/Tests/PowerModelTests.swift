@@ -34,6 +34,21 @@ precondition(map.on("1|/p|other.kicad_sch") == nil && map.on("2|/p|") == nil && 
 precondition(map.shown(off: 0, lift: 255).map(\.layer) == [31, 0] && map.shown(off: 0, lift: 31).map(\.layer) == [0, 31] && map.shown(off: 1, lift: 255).map(\.layer) == [31])
 precondition(NetMap(o(text.replacingOccurrences(of: "\"opacity\":1", with: "\"opacity\":0.6")))!.shown(off: 0, lift: 255).map(\.layer) == [0])
 
+precondition([0, 1].map(map.back) == [true, false]) // the front is told first and painted last
+
+// a film of two instants, on a board of two cells by one: the front's cells, then the back's, as little-endian u16
+let filmText = ##"{"of":"7","ambient_c":30,"high":130,"ticks":[30,80,130],"colors":["#000000","#ffffff"],"at":[0,100],"x0":1,"y0":2,"pitch":0.5,"nx":2,"ny":1,"scale":0.01,"faces":"AAAAAAAAAAAQJwAAiBMAAA==","hottest":[30,130],"parts":{"U3":[30,130]},"no_mass":["U3"],"events":[{"at":10,"kind":"warms","ref":"U3"},{"at":70,"kind":"limit","ref":"U3","limit_c":100,"of":"plastic","typical":false}]}"##
+let film = HeatFilm(o(filmText))!
+precondition(film.seconds(0.5) == 25 && abs(film.hottest(50) - 80) < 1e-9 && film.box == CGRect(x: 1000, y: 2000, width: 1000, height: 500))
+precondition(film.pixels(0, back: false) == [0, 0, 0, 255, 0, 0, 0, 255] && film.pixels(100, back: false) == [255, 255, 255, 255, 0, 0, 0, 255])
+precondition(film.pixels(100, back: true)[0] == 128) // the back's cell, half way
+precondition(film.saying(5).isEmpty && !film.saying(20).isEmpty && !film.over(20) && film.over(80))
+precondition(HeatFilm.clock(59.4) == "59 s" && HeatFilm.clock(185.9) == "3 min 05 s")
+let warm = NetMap(NetMap(o(##"{"kind":"temperature","opacity":0.7,"steps":[30],"colors":{"dark":["#000000"],"light":["#000000"]},"layers":[],"marks":[{"at":[1,2],"pad":"U3","celsius":130},{"at":[3,4],"peak":130}]}"##))!, film: film)
+precondition(warm.legend().map(\.text) == ["30 °C", "80 °C", "130 °C"] && warm.on("0|/p|") === warm)
+precondition(film.marks(warm, 50).map(\.text) == ["U3 ≈ 80 °C"] && !film.marks(warm, 50)[0].bad && film.marks(warm, 80)[0].bad)
+precondition(HeatFilm(o(filmText.replacingOccurrences(of: "\"nx\":2", with: "\"nx\":3"))) == nil)
+
 // names do not lie over each other
 var taken: [CGRect] = []
 let size = CGSize(width: 40, height: 16)
