@@ -19,7 +19,7 @@ through 3; 0: not said). `solid3d.ts`, `solid.wgsl` and `raster.rs` have the sam
 Without `looks` (the board itself, an older hub) a surface goes by its colour alone, as below. The phone apps do not read `looks` yet and go by the
 colour.
 
-## The picture: moving and left still (web)
+## The picture: moving and left still (web and desktop)
 
 Both are lit by one studio (`web/src/viewers/studio-light.ts`): softboxes far enough away to be directions, over a dim room, on the side of the board that
 is looked at. The studio is made up in the shader, not a photograph. What a surface is to light is one text too (`surface.ts`), and so is the tone
@@ -37,6 +37,11 @@ ceramic, bends into glass and an LED's lens and is clouded there, part of it goe
 cleaned of grain by how uncertain each pixel still is, and stops for good at 256. A move drops it at once. "Ray traced" in the view's bar turns it off and on; by
 itself it stays off where a sample takes over 0.6 s (a machine without a graphics card). It traces the heat film's picture too, where a hot surface is seen in
 the scale's colour and lights nothing about it. The triangles are found by a tree of boxes built in the worker (`trace-bvh.ts`).
+
+**The desktop app** has both pictures too, in Vulkan (`native/gpui/src/viewers/raystudio.rs` and the three `raystudio*.wgsl`: the web's files told in WGSL, so a
+change to one is made to the other). `BACKPLANE_SOLID_STUDIO=off` leaves them out, `on` keeps them however slow. Three things stay as they were: `solid.wgsl` for
+a GPU that takes over 90 ms a picture four times in a row (first the corners and mirrors go, then the studio), `raster.rs` for a machine without one, and macOS,
+which draws with `raster.rs`. A part that fades in, and a drag, are never traced.
 
 It is a picture, not a calculation: nothing reads it. SexyRendr (`native/sexcrandr_wgpu`) is the other renderer; it needs KiCad and a graphics card where the
 hub runs and is not in the published packages. The older page renderer of `viewer-pathtrace.md` went with the JavaScript client.
@@ -183,3 +188,12 @@ frames took 24.0–25.2 ms and lens frames 20.0–20.6 ms; those short wall-cloc
 samples include rasterization/readback and do not isolate GPU time. The lens
 path also omits MSAA, so its relative timing is not a quality-equivalent speedup.
 See `viewer-loading.md` for progressive geometry and input-latency evidence.
+
+## How finely a part is drawn
+
+- A part's mesh goes out in 0.1 µm integers and its placement takes them to the board's 10 µm (`pcb3d/stream.rs` `FINE`). On the board's own
+  grid the rounded edges of an 0402 or an oscillator collapsed or turned over.
+- Each face of the STEP is shaded by itself, so a flat lid stays flat beside its rounded edge.
+- The apps take a fixed number of triangles for a board and its parts (`APPS_TRIS`). A part goes as it was meshed while it fits (`fits`); else
+  as a coarser copy that stays closed (`coarser`); else as a box. A board with more than 40 parts keeps to 480,000 triangles of its own
+  (`MOST_TRIS_WITH_SOME`), over 150 parts to 380,000: past that its tracks lose their raised edges under the mask before its parts lose detail.

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "totalAssetGzipBytes": 967429,
+  "totalAssetGzipBytes": 967428,
   "styleTokensSha256": "298560e2f18ea0144fb2db50a7856924a4b3b6b25854ca5ae7240228c1c85836",
   "i18nKeys": [
     "action.reason.cancelled.by.system",
@@ -1347,7 +1347,7 @@
     "web/src/viewers/kicad-path.ts": "ee7e125561c078dd6d0255ff88c0b0d71f3236a679910db5791dcfb6b8bd043c",
     "web/src/viewers/mech-picker.ts": "6c576aa5c96b398d5e39d417c104fab8e294aaf79d0f25545711819b099db724",
     "web/src/viewers/media-player.ts": "39efcbe37d8f8d658d206da123c92130105232636c1dde7a3a44ec660d7c028c",
-    "web/src/viewers/mesh-worker.ts": "ee34016fd40d0a9cd1c4e9d06d7d7809e279503dc77cdf6a819468c2322ce319",
+    "web/src/viewers/mesh-worker.ts": "d65a6d634e819be89378890439b8a3120bef7cdf6ed2e4cba7ab6cddbd598acf",
     "web/src/viewers/moving.ts": "c930fcba4e8e6dfb0b8775ccbea9bae1c971fdd5b23cbef73de0cfcc679a051e",
     "web/src/viewers/net-map.ts": "ee1e9d546addbf33445dfedac0bb5eec096426c5bdacfe497c088015b06a6371",
     "web/src/viewers/panes.ts": "bd3f7186671fc90cbbd800f5b100ec116ab26e3290facd44de03c401423211bd",
@@ -1434,9 +1434,9 @@
       "sha256": "dc8bf209df0369aee42557f898f82c8a0017235d67ac9e88d5c7b0eb085b9e3e"
     },
     "assets/mesh-worker.js": {
-      "bytes": 11768,
-      "gzipBytes": 5309,
-      "sha256": "08fe30a533445f7ed54800cf2c95b3aef79a2b136ba3c580e57f768f6332bd6b"
+      "bytes": 11778,
+      "gzipBytes": 5308,
+      "sha256": "3331522417874df5c36db14a52a5565c55c208d89f0e7e174570d40e6d792f2a"
     },
     "assets/notify.mp3": {
       "bytes": 12581,
