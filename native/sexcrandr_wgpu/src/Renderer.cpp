@@ -202,8 +202,9 @@ bool DeferredRenderer::init(const WgpuContext& ctx, const std::filesystem::path&
 
 void DeferredRenderer::createPipelines(const WgpuContext& ctx, const std::filesystem::path& shadersDir,
                                        WGPUTextureFormat displayFormat) {
+    // The driver compiles each on one core, and a slow one takes seconds: all at once.
     // 1. Shadow pipeline
-    {
+    auto shadow = std::async(std::launch::async, [&] {
         WGPUBindGroupLayoutEntry e{};
         e.binding = 0;
         e.visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
@@ -244,10 +245,10 @@ void DeferredRenderer::createPipelines(const WgpuContext& ctx, const std::filesy
         mShadowPipe = wgpuDeviceCreateRenderPipeline(ctx.device, &rpd);
         wgpuShaderModuleRelease(mod);
         wgpuPipelineLayoutRelease(pl);
-    }
+    });
 
     // 2. G-Buffer pipeline (5 x RGBA16Float MRTs + Depth32Float)
-    {
+    auto gbuffer = std::async(std::launch::async, [&] {
         WGPUBindGroupLayoutEntry fe[4]{};
         fe[0].binding = 0; fe[0].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment; fe[0].buffer.type = WGPUBufferBindingType_Uniform;
         fe[1].binding = 1; fe[1].visibility = WGPUShaderStage_Fragment; fe[1].sampler.type = WGPUSamplerBindingType_Filtering;
@@ -311,10 +312,10 @@ void DeferredRenderer::createPipelines(const WgpuContext& ctx, const std::filesy
         mGBufPipe = wgpuDeviceCreateRenderPipeline(ctx.device, &rpd);
         wgpuShaderModuleRelease(mod);
         wgpuPipelineLayoutRelease(pl);
-    }
+    });
 
     // 3. Deferred Lighting pipeline (full-screen triangle -> RGBA32Float HDR)
-    {
+    auto light = std::async(std::launch::async, [&] {
         WGPUBindGroupLayoutEntry le[12]{};
         le[0].binding = 0; le[0].visibility = WGPUShaderStage_Fragment; le[0].buffer.type = WGPUBufferBindingType_Uniform;
         le[1].binding = 1; le[1].visibility = WGPUShaderStage_Fragment; le[1].sampler.type = WGPUSamplerBindingType_Filtering;
@@ -355,7 +356,7 @@ void DeferredRenderer::createPipelines(const WgpuContext& ctx, const std::filesy
         mLightPipe = wgpuDeviceCreateRenderPipeline(ctx.device, &rpd);
         wgpuShaderModuleRelease(mod);
         wgpuPipelineLayoutRelease(pl);
-    }
+    });
 
     // 4. Accumulate & Tonemap pipelines
     {
@@ -390,13 +391,22 @@ void DeferredRenderer::createPipelines(const WgpuContext& ctx, const std::filesy
             return wgpuDeviceCreateRenderPipeline(ctx.device, &rpd);
         };
 
-        mAccumPipe = makePostPipe("fs_accum", WGPUTextureFormat_RGBA32Float, "accum_pipe");
-        mTonemapDisplayPipe = makePostPipe("fs_tonemap", displayFormat, "tonemap_display_pipe");
+        auto accum = std::async(std::launch::async, [&] {
+            mAccumPipe = makePostPipe("fs_accum", WGPUTextureFormat_RGBA32Float, "accum_pipe");
+        });
+        auto tone = std::async(std::launch::async, [&] {
+            mTonemapDisplayPipe = makePostPipe("fs_tonemap", displayFormat, "tonemap_display_pipe");
+        });
         mTonemapRgba8Pipe = makePostPipe("fs_tonemap", WGPUTextureFormat_RGBA8Unorm, "tonemap_rgba8_pipe");
+        accum.get();
+        tone.get();
         wgpuShaderModuleRelease(mod);
         wgpuPipelineLayoutRelease(pl);
     }
 
+    shadow.get();
+    gbuffer.get();
+    light.get();
     mShaderDir = shadersDir;
 }
 
@@ -456,6 +466,12 @@ void DeferredRenderer::createTracePipeline(const WgpuContext& ctx) {
         wgpuShaderModuleRelease(mod);
         wgpuPipelineLayoutRelease(pl);
     }
+}
+
+// The largest shader: compiled out of the way, or the view would stop at its first rest.
+void DeferredRenderer::prefetchTrace(const WgpuContext& ctx) {
+    if (!mTracing.valid() && !mPtPipe)
+        mTracing = std::async(std::launch::async, [this, &ctx] { createTracePipeline(ctx); });
 }
 
 void DeferredRenderer::buildFloorShadowMap(const WgpuContext& ctx, bool flipBack) {
@@ -653,6 +669,9 @@ bool DeferredRenderer::loadScene(const WgpuContext& ctx, const sexcrandr::SceneM
 
 bool DeferredRenderer::pollBvh(const WgpuContext& ctx, bool flipBack) {
     if (mBvhFlipState == int(flipBack)) return true;
+    prefetchTrace(ctx);
+    if (mTracing.valid() && mTracing.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+        return false;
     if (mPending.valid()) {
         if (mPending.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
             return false;
@@ -674,6 +693,7 @@ bool DeferredRenderer::pollBvh(const WgpuContext& ctx, bool flipBack) {
 void DeferredRenderer::ensureBvhForFlip(const WgpuContext& ctx, bool flipBack) {
     int want = flipBack ? 1 : 0;
     if (mBvhFlipState == want) return;
+    if (mTracing.valid()) mTracing.get();
     if (!mPtPipe) createTracePipeline(ctx);
     mBvhFlipState = want;
     if (mPending.valid() && mPendingFlip == want)
@@ -1586,6 +1606,7 @@ bool DeferredRenderer::renderStillToPng(const WgpuContext& ctx, const CameraStat
 }
 
 void DeferredRenderer::shutdown() {
+    if (mTracing.valid()) mTracing.wait();
     for (auto& mg : mMaterialsGpu) {
         if (mg.bindGroup) wgpuBindGroupRelease(mg.bindGroup);
         if (mg.uniformBuf) wgpuBufferRelease(mg.uniformBuf);

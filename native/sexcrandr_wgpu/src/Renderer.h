@@ -84,6 +84,7 @@ class DeferredRenderer {
 
     bool init(const WgpuContext& ctx, const std::filesystem::path& assetsDir,
               const std::filesystem::path& shadersDir, WGPUTextureFormat displayFormat);
+    void prefetchTrace(const WgpuContext& ctx);
     void prefetchScene(const sexcrandr::SceneManifest& manifest);
     bool loadScene(const WgpuContext& ctx, const sexcrandr::SceneManifest& manifest,
                    const std::filesystem::path& assetsDir);
@@ -167,6 +168,7 @@ class DeferredRenderer {
     SceneBvh mBvh;
     HeatLayer mHeat;
     std::future<SceneBvh> mPending;
+    std::future<void> mTracing; // writes mPtPipe and its layouts until it is joined
     int mPendingFlip = -1;
     int mBvhFlipState = -1;
 

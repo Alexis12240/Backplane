@@ -36,6 +36,8 @@ const PNG: &str = "PNG"; // i18n-ok: file format
 const SHOTS: &[&str] = &[
     "hero", "top", "bottom", "front", "right", "back", "left", "closeup", "edge", "corner",
 ];
+/// How long a renderer nobody looks at is kept. It draws nothing then, and holds its memory.
+const PARKED: Duration = Duration::from_secs(600);
 static NEXT: AtomicU64 = AtomicU64::new(0x5352_0000_0000_0000);
 
 // Use shared capture labels when present, including camera presets unique to the studio.
@@ -171,8 +173,14 @@ struct ChildPane {
     generation: u64,
     scene: PathBuf,
     modified: bp_plat::plat::FileStamp,
+    /// Started ahead of its scene, which it has not been given yet.
+    waiting: bool,
     embedded: bool,
+    /// Whether its pictures are of the scene it was last given, not of one before.
+    loaded: bool,
     started: Instant,
+    /// When it was last given something to show.
+    given: Instant,
     top: u64,
     container: u64,
     frame: Option<u64>,
@@ -199,12 +207,13 @@ impl ChildPane {
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {
-            self.frame.is_some()
+            self.frame.is_some() && self.loaded
         }
     }
-    fn start(scene: &Path, cx: &mut Context<Backplane>) -> Option<Self> {
+    /// Without a scene it makes its shaders ready and waits for `show`.
+    fn start(scene: Option<&Path>, cx: &mut Context<Backplane>) -> Option<Self> {
         let bin = executable()?;
-        if !scene.is_absolute() || !scene.is_file() {
+        if scene.is_some_and(|s| !s.is_absolute() || !s.is_file()) {
             return None;
         }
         let mut cmd = bp_plat::proc::std_cmd(bp_plat::proc::Kind::Local, &bin);
@@ -223,13 +232,15 @@ impl ChildPane {
                 })
                 .to_string(),
             )
-            .arg("--scene")
-            .arg(scene)
             .args(["--width", "960", "--height", "640"])
-            .current_dir(scene.parent()?)
+            .current_dir(scene.map_or(bin.as_path(), |s| s).parent()?)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        match scene {
+            Some(scene) => cmd.arg("--scene").arg(scene),
+            None => cmd.arg("--wait"),
+        };
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::process::CommandExt;
@@ -362,6 +373,9 @@ impl ChildPane {
                         };
                         #[cfg(any(windows, target_os = "macos"))]
                         {
+                            if picture.is_some() && !p.loaded {
+                                return true;
+                            }
                             if let Some(image) = picture {
                                 p.stream.image = Some(image.clone());
                                 if let Some(old) = last_frame.replace(image) {
@@ -450,6 +464,7 @@ impl ChildPane {
                                 p.view = (*view).into();
                             }
                         }
+                        p.loaded |= event == "loaded";
                         p.embedded |= event == "window";
                         if event == "window" || p.frame.is_none() {
                             p.tick();
@@ -481,13 +496,16 @@ impl ChildPane {
             child,
             commands,
             started,
+            given: started,
             ortho: false,
             inspector: false,
             view: String::new(),
             generation: 0,
             dependencies: Default::default(),
-            scene: scene.to_owned(),
-            modified: bp_plat::plat::file_stamp(scene).ok().flatten(),
+            scene: scene.map(Path::to_owned).unwrap_or_default(),
+            modified: scene.and_then(|s| bp_plat::plat::file_stamp(s).ok().flatten()),
+            waiting: scene.is_none(),
+            loaded: scene.is_some(),
             embedded: cfg!(any(windows, target_os = "macos")),
             top: 0,
             container: 0,
@@ -582,6 +600,39 @@ impl ChildPane {
         self.placed = at;
     }
 
+    /// Names the scene to show. True when it has been told, or shows it already.
+    fn show(&mut self, scene: &Path, dependencies: &[FileStamp], other: bool) -> bool {
+        let modified = bp_plat::plat::file_stamp(scene).ok().flatten();
+        if self.scene == scene
+            && modified.is_some()
+            && self.modified == modified
+            && *self.dependencies == dependencies
+        {
+            return true;
+        }
+        // Older companion builds have no control pipe.
+        if !self.embedded && !self.waiting {
+            return false;
+        }
+        let Some(name) = scene.to_str().filter(|s| !s.contains(['\n', '\r']) && s.len() < 16000)
+        else {
+            return false;
+        };
+        self.scene = scene.into();
+        self.modified = modified;
+        if self.waiting || other {
+            // the picture of another board is not shown for this one
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                self.stream.image = None;
+            }
+            self.loaded = false;
+            self.given = Instant::now();
+        }
+        self.waiting = false;
+        self.commands.send(format!("load {name}\n")).is_ok() // i18n-ok: child IPC command
+    }
+
     /// Gives the renderer the film of how the board warms, or takes it away. True when it has just been given one.
     fn show_film(&mut self, film: Option<&Arc<Film>>) -> bool {
         if self.film.0.as_ref().map(Arc::as_ptr) == film.map(Arc::as_ptr) {
@@ -621,7 +672,7 @@ impl ChildPane {
         }
         // A software GPU can take longer to compile shaders before its first frame.
         let timeout = if cfg!(windows) { 60 } else { 15 };
-        self.ready() || self.started.elapsed() < Duration::from_secs(timeout)
+        self.waiting || self.ready() || self.given.elapsed() < Duration::from_secs(timeout)
     }
 }
 
@@ -652,6 +703,12 @@ pub struct Studio {
     blob: String,
     timer: u64,
     parked: Option<Instant>,
+    /// The light page is on show in the renderer's place until it has a picture.
+    pub(crate) covering: bool,
+    /// The renderer cannot wait for a scene: it is started with one.
+    cold: bool,
+    /// The renderer on hand last showed another board.
+    other: bool,
     width: f32,
     more: bool,
     film_bar: Option<Entity<FilmBar>>,
@@ -822,8 +879,27 @@ impl Studio {
         let starts = std::mem::take(&mut self.starts);
         *self = Self {
             starts,
+            cold: self.cold,
             ..Default::default()
         };
+    }
+    /// Sets the renderer aside when 3D is left: starting it again takes seconds, on every visit. Returns false when there is none to keep.
+    fn park(&mut self, tx: &tokio::sync::mpsc::Sender<Command>) -> bool {
+        if self.child.is_none() || self.still {
+            return false;
+        }
+        let Some(child) = self.child.take() else { return false };
+        // an answer still to come is for nobody; the hub keeps the scene it makes
+        let (thread, key) = (std::mem::take(&mut self.thread), std::mem::take(&mut self.key));
+        let (local, width, timer) = (self.local, self.width, self.timer);
+        self.clear(tx);
+        (self.thread, self.key, self.local, self.width) = (thread, key, local, width);
+        self.timer = timer; // it ends the wait
+        let p = self.child.insert(child);
+        p.generation = 0;
+        *p.marker.lock().unwrap() = None;
+        self.parked = Some(Instant::now());
+        true
     }
     fn start(&mut self, tx: &tokio::sync::mpsc::Sender<Command>) {
         self.checking = 0;
@@ -976,30 +1052,13 @@ impl Backplane {
                     .as_str()
                     .map(Path::new)
                     .filter(|p| p.is_absolute() && p.is_file());
+                // set apart when it was kept for another board
+                let other = std::mem::take(&mut st.other);
                 let reused = scene
-                    .and_then(Path::to_str)
-                    .filter(|s| !s.contains(['\n', '\r']) && s.len() < 16000)
                     .zip(st.child.as_mut())
-                    .is_some_and(|(s, p)| {
-                        let path = Path::new(s);
-                        let modified = bp_plat::plat::file_stamp(path).ok().flatten();
-                        if p.scene == path
-                            && modified.is_some()
-                            && p.modified == modified
-                            && *p.dependencies == dependencies
-                        {
-                            return true;
-                        }
-                        // Older companion builds have no control pipe.
-                        if !p.embedded {
-                            return false;
-                        }
-                        p.scene = path.into();
-                        p.modified = modified;
-                        p.commands.send(format!("load {s}\n")).is_ok() // i18n-ok: child IPC command
-                    });
+                    .is_some_and(|(s, p)| p.show(s, &dependencies, other));
                 if !reused {
-                    st.child = scene.and_then(|path| ChildPane::start(path, cx));
+                    st.child = scene.and_then(|path| ChildPane::start(Some(path), cx));
                 }
                 if let Some(child) = &mut st.child {
                     child.generation = id;
@@ -1081,7 +1140,7 @@ impl Backplane {
                         }
                         if st
                             .parked
-                            .is_some_and(|at| at.elapsed() >= Duration::from_secs(12))
+                            .is_some_and(|at| at.elapsed() >= PARKED)
                         {
                             st.clear(&app.tx);
                             return false;
@@ -1090,7 +1149,17 @@ impl Backplane {
                         if let Some(p) = st.child.as_mut() {
                             let pending = !p.ready();
                             if !p.tick() {
-                                st.fail();
+                                if st.parked.is_some() {
+                                    st.clear(&app.tx);
+                                    return false;
+                                }
+                                if p.waiting {
+                                    // one that knows no --wait has left: it is started with the scene
+                                    st.child = None;
+                                    st.cold = true;
+                                } else {
+                                    st.fail();
+                                }
                                 cx.notify();
                             } else if pending && p.ready() {
                                 cx.notify();
@@ -1141,21 +1210,19 @@ impl Backplane {
         } else {
             board_key(v) == Some(&st.key)
         };
-        if attach::raw_id(th["id"].as_str().unwrap_or("")) != st.thread || th["diff"].is_object() {
+        let away = !active
+            || attach::raw_id(th["id"].as_str().unwrap_or("")) != st.thread
+            || th["diff"].is_object();
+        // One bounded warm slot. The normal frame callback hides the native
+        // surface, and studio_tick continues reaping the process until it expires.
+        if away && st.parked.is_none() {
+            self.studio_park();
+        }
+    }
+
+    fn studio_park(&mut self) {
+        if self.screens.studio.parked.is_none() && !self.screens.studio.park(&self.tx) {
             self.studio_close();
-        } else if !active && st.parked.is_none() {
-            // One bounded warm slot for quick tab switches. The normal
-            // frame callback hides the native surface, and studio_tick
-            // continues reaping the process until it expires.
-            let st = &mut self.screens.studio;
-            if let Some(p) = st.child.as_mut().filter(|p| p.ready() && st.request == 0) {
-                st.checking = 0;
-                p.generation = 0;
-                *p.marker.lock().unwrap() = None;
-                st.parked = Some(Instant::now());
-            } else {
-                self.studio_close();
-            }
         }
     }
 
@@ -1171,7 +1238,7 @@ impl Backplane {
             && v["open"] == "split"
             && !crate::screens::viewer::split_visible().contains(&"3d")
         {
-            self.studio_close();
+            self.studio_park();
             return None;
         }
         let key = if let Some(id) = tile {
@@ -1195,15 +1262,17 @@ impl Backplane {
         let st = &mut self.screens.studio;
         if st.parked.is_some() || st.key != key || st.thread != thread || st.local != local {
             let png = st.thread.is_empty() && st.high;
-            let resume = st.parked.is_some() && st.key == key;
+            let same = st.key == key && st.thread == thread;
+            let resume = st.parked.is_some() && same;
             let width = st.width;
-            let warm = if local && st.local && st.thread == thread {
+            let warm = if local && st.local {
                 st.child.take()
             } else {
                 None
             };
             st.clear(&self.tx);
             st.width = width;
+            st.other = !same && warm.is_some();
             st.child = warm;
             st.thread = thread.into();
             st.key = key.into();
@@ -1235,6 +1304,11 @@ impl Backplane {
                 .detach();
             }
         }
+        // The renderer makes itself ready while the hub prepares the scene.
+        if st.local && !st.still && !st.fallback && !st.cold && st.request != 0 && st.child.is_none() {
+            st.child = ChildPane::start(None, cx);
+        }
+        st.covering = false;
         let button = |cx: &mut Context<Self>, id: &'static str, label: String| {
             div()
                 .id(id)
@@ -1615,9 +1689,22 @@ impl Backplane {
             panel = panel.child(bar);
         }
         let status = st.status.clone();
+        // The board as the light page draws it, there at once, until the renderer has its picture.
+        let cover = page.filter(|_| !st.missing).filter(|page| {
+            if page.read(cx).shown_key() != key {
+                page.update(cx, |p, cx| p.want(key, cx));
+            }
+            page.read(cx).shown_key() == key
+        });
+        st.covering = cover.is_some();
         self.studio_tick(cx);
-        Some(
-            panel
+        let line = div().w_full().min_w_0().px_2().child(status);
+        Some(match cover {
+            Some(page) => panel
+                .child(line.flex_none().py_1().truncate())
+                .child(div().relative().flex_1().min_h_0().w_full().child(page))
+                .into_any_element(),
+            None => panel
                 .child(
                     div()
                         .flex_1()
@@ -1626,18 +1713,10 @@ impl Backplane {
                         .justify_center()
                         .min_w_0()
                         .w_full()
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .px_2()
-                                .text_center()
-                                .whitespace_normal()
-                                .child(status),
-                        ),
+                        .child(line.text_center().whitespace_normal()),
                 )
                 .into_any_element(),
-        )
+        })
     }
 }
 
