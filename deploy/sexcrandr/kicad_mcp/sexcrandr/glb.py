@@ -866,18 +866,22 @@ def _resolve_coplanar_zfighting(parts, keys):
 
         key = keys[i]
         tier = _tier(key)
-        for t_ids in buckets.values():
-            sel = np.asarray(t_ids, dtype=np.intp)
-            w = area_v[sel]
-            tot_area = float(w.sum())
-            n_avg = (fn[sel] * w[:, None]).sum(axis=0)
-            n_len = float(np.linalg.norm(n_avg))
-            if n_len < 1e-12:
-                continue
-            n_avg /= n_len
-            pts = tp[sel].reshape(-1, 3)
-            d_avg = float((pts @ n_avg).mean())
-            patches.append((i, key, tier, n_avg, d_avg, pts.min(axis=0), pts.max(axis=0), tot_area))
+        # A detailed part has tens of thousands of patches: all are worked out together.
+        groups = list(buckets.values())
+        order = np.asarray([t_i for t_ids in groups for t_i in t_ids], dtype=np.intp)
+        counts = np.asarray([len(t_ids) for t_ids in groups])
+        starts = np.concatenate(([0], np.cumsum(counts)[:-1]))
+        w, corners = area_v[order], tp[order]
+        n_sum = np.add.reduceat(fn[order] * w[:, None], starts)
+        n_len = _lengths(n_sum)
+        n_avg = n_sum / np.maximum(n_len, 1e-300)[:, None]
+        along = np.einsum("tcj,tj->t", corners, np.repeat(n_avg, counts, axis=0))
+        d_avg = (np.add.reduceat(along, starts) / (3 * counts)).tolist()
+        low = np.minimum.reduceat(corners.min(axis=1), starts)
+        high = np.maximum.reduceat(corners.max(axis=1), starts)
+        areas = np.add.reduceat(w, starts).tolist()
+        for g in np.flatnonzero(n_len >= 1e-12).tolist():
+            patches.append((i, key, tier, n_avg[g], d_avg[g], low[g], high[g], areas[g]))
 
     if len(patches) < 2:
         return parts

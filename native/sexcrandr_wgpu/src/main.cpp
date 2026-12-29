@@ -310,6 +310,19 @@ void writeFrame(std::vector<uint8_t> rgba, uint32_t w, uint32_t h, uint32_t samp
     std::cout.flush();
 }
 
+// What the graphics card holds for this program, for a look at whether it grows.
+void sayHeld(const WgpuContext& ctx) {
+    if (!std::getenv("BACKPLANE_STUDIO_TIMING")) return;
+    wgpuDevicePoll(ctx.device, true, nullptr);
+    WGPUGlobalReport report{};
+    wgpuGenerateReport(ctx.instance, &report);
+    std::cout << "held buffers " << report.hub.buffers.numAllocated << " textures " << report.hub.textures.numAllocated
+              << " views " << report.hub.textureViews.numAllocated << " groups " << report.hub.bindGroups.numAllocated
+              << " commands " << report.hub.commandBuffers.numAllocated
+              << " pipelines " << report.hub.renderPipelines.numAllocated + report.hub.computePipelines.numAllocated
+              << std::endl;
+}
+
 int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, const Json& schema, Json s,
           const std::filesystem::path& assetsDir, const CliOptions& cli, bool raw, bool visible,
           std::string control, const std::vector<std::string>& early) {
@@ -386,6 +399,7 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
                 cam.rollDeg = 0;
                 applyShotPreset(cam, s, schema, "hero", manifest, aspect());
             }
+            sayHeld(ctx);
             std::cout << "loaded" << std::endl;
         } else if (op == "png") {
             // Full quality still from the live camera.

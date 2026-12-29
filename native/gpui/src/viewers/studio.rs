@@ -38,6 +38,8 @@ const SHOTS: &[&str] = &[
 ];
 /// How long a renderer nobody looks at is kept. It draws nothing then, and holds its memory.
 const PARKED: Duration = Duration::from_secs(600);
+/// How long a board is on show in 2D before its 3D is made ready.
+const AHEAD: Duration = Duration::from_millis(1500);
 static NEXT: AtomicU64 = AtomicU64::new(0x5352_0000_0000_0000);
 
 // Use shared capture labels when present, including camera presets unique to the studio.
@@ -715,6 +717,8 @@ pub struct Studio {
     cold: bool,
     /// The renderer on hand last showed another board.
     other: bool,
+    /// The thread and board got ready last while 2D was on show.
+    ahead: Option<(String, String)>,
     width: f32,
     more: bool,
     film_bar: Option<Entity<FilmBar>>,
@@ -740,6 +744,24 @@ fn badge(status: &str, standins: &str) -> String {
 fn pcb_key(key: &str) -> Option<&str> {
     let file = key.splitn(3, '|').nth(2)?;
     (file.is_empty() || file.to_ascii_lowercase().ends_with(".kicad_pcb")).then_some(key)
+}
+
+/// The board whose 2D page is on show ("" for the project's own), when its 3D is not: that is likely to be asked for next.
+fn flat_board(v: &Value) -> Option<&str> {
+    fn file(key: &Value) -> &str {
+        let file = key.as_str().and_then(|k| k.splitn(3, '|').nth(2)).unwrap_or("");
+        if file.to_ascii_lowercase().ends_with(".kicad_pcb") { file } else { "" }
+    }
+    if crate::screens::viewer::is_tiled(v) {
+        let tiles = v["tiles"].as_object()?;
+        let row = tiles.values().find(|r| matches!(r["kind"].as_str(), Some("board" | "schematic")))?;
+        return (!tiles.values().any(|r| r["kind"] == "3d")).then(|| file(&row["key"]));
+    }
+    match v["open"].as_str()? {
+        "board" | "schematic" => Some(file(&v["key"])),
+        "split" => Some(file(&v["panes"][1]["key"])),
+        _ => None,
+    }
 }
 
 fn board_key(v: &Value) -> Option<&str> {
@@ -886,6 +908,7 @@ impl Studio {
         *self = Self {
             starts,
             cold: self.cold,
+            ahead: self.ahead.take(),
             ..Default::default()
         };
     }
@@ -1224,6 +1247,61 @@ impl Backplane {
         if away && st.parked.is_none() {
             self.studio_park();
         }
+    }
+
+    /// Has the hub prepare the scene of a board that is open in 2D, and starts the renderer beside it: the first 3D of a board
+    /// takes seconds that pass here while the board is looked at. A scene already made costs nothing.
+    pub(crate) fn studio_ahead(&mut self, cx: &mut Context<Self>) {
+        let th = &self.data["thread"];
+        if !crate::screens::viewer::is_open(th) || th["diff"].is_object() {
+            return;
+        }
+        let Some(pcb) = flat_board(&th["viewer"]) else { return };
+        let thread = attach::raw_id(th["id"].as_str().unwrap_or(""));
+        let st = &self.screens.studio;
+        if thread.is_empty() || st.ahead.as_ref().is_some_and(|(t, p)| t == thread && p == pcb) {
+            return;
+        }
+        let local = self.screens.offers.on_home.is_none()
+            && self.screens.attacher.target.as_ref().is_some_and(|t| kicad_pane::local(Some(&t.addr), th))
+            && executable().is_some();
+        if !local {
+            return;
+        }
+        let board = (thread.to_owned(), pcb.to_owned());
+        self.screens.studio.ahead = Some(board.clone());
+        cx.spawn(async move |weak, cx| {
+            // the 2D page comes first
+            cx.background_executor().timer(AHEAD).await;
+            let _ = weak.update(cx, |app, cx| {
+                let th = &app.data["thread"];
+                let here = attach::raw_id(th["id"].as_str().unwrap_or("")) == board.0;
+                let st = &mut app.screens.studio;
+                if st.ahead.as_ref() != Some(&board) {
+                    return;
+                }
+                if !here || flat_board(&th["viewer"]) != Some(board.1.as_str()) {
+                    st.ahead = None; // left, or 3D is on show and asks for itself
+                    return;
+                }
+                // Its answer is for nobody: the hub keeps the scene, and 3D asks for it again.
+                let tag = NEXT.fetch_add(1, Ordering::Relaxed);
+                let ask = json!({"action":"scene","thread":board.0,"pcb":board.1,"force":false});
+                if app.tx.try_send(Command::Ask("sexcrandr.pane".into(), ask, tag)).is_err() {
+                    st.ahead = None;
+                    return;
+                }
+                if st.child.is_none() && st.request == 0 && !st.cold && !st.still {
+                    st.child = ChildPane::start(None, cx);
+                    if st.child.is_some() {
+                        st.local = true;
+                        st.parked = Some(Instant::now());
+                        app.studio_tick(cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// The card that draws was chosen anew: SexyRendr takes one as it starts, so the one on hand goes and the next look at the board starts another.
@@ -1856,6 +1934,21 @@ mod tests {
         assert_eq!(board_key(&v), None);
         assert!(board_key(&json!({"open":"mech","key":"2|root|"})).is_none());
         assert!(board_key(&json!({"open":"3d","key":"2|root|"})).is_some());
+    }
+
+    #[test]
+    fn a_board_in_2d_is_made_ready_for_3d() {
+        let key = "0|root|a.kicad_pcb";
+        assert_eq!(super::flat_board(&json!({"open":"board","key":key})), Some("a.kicad_pcb"));
+        // the project's own board: the hub finds it
+        for v in [json!({"open":"board","key":"0|root|"}), json!({"open":"schematic","key":"1|root|a.kicad_sch"})] {
+            assert_eq!(super::flat_board(&v), Some(""));
+        }
+        let tile = |kind: &str| json!({"kind":kind,"key":key});
+        assert_eq!(super::flat_board(&json!({"tiled":true,"tiles":{"t1":tile("board")}})), Some("a.kicad_pcb"));
+        for v in [json!({"open":"3d","key":key}), json!({"open":"mech"}), json!({}), json!({"tiled":true,"tiles":{"t1":tile("board"),"t2":tile("3d")}}), json!({"tiled":true,"tiles":{"t1":tile("files")}})] {
+            assert_eq!(super::flat_board(&v), None, "{v}");
+        }
     }
 
     #[test]

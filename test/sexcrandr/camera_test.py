@@ -47,7 +47,7 @@ class Camera(unittest.TestCase):
         self.live = subprocess.Popen(
             [Path(BUNDLE) / "backplane-sexcrandr", "--serve", *how, "--width", "480", "--height", "320"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            env={**os.environ, "SEXCRANDR_SOFTWARE": "1"})
+            env={**os.environ, "SEXCRANDR_SOFTWARE": "1", "BACKPLANE_STUDIO_TIMING": "1"})
 
     def tearDown(self):
         self.live.stdin.close()
@@ -68,6 +68,25 @@ class Camera(unittest.TestCase):
             if line[4] != b"0":
                 return np.asarray(Image.open(io.BytesIO(jpeg)).convert("RGB"), dtype=float)
         self.fail("the renderer stopped")
+
+    def assertSame(self, picture, wanted):
+        apart = np.abs(picture - wanted).mean()
+        if apart >= 2 and (out := os.environ.get("CAMERA_OUT")):  # a folder to look at them in
+            for name, pixels in (("is", picture), ("wanted", wanted)):
+                Image.fromarray(pixels.astype(np.uint8)).save(Path(out) / f"{self._testMethodName}-{name}.png")
+        self.assertLess(apart, 2)
+
+    def test_scenes_come_and_go_without_a_trace(self):
+        held = set()
+        for _ in range(6):
+            self.say(f"load {self.scene}")
+            while (line := self.live.stdout.readline().split())[:1] != [b"held"]:
+                self.assertTrue(line, "the renderer stopped")
+                if line[0] == b"frame":
+                    self.live.stdout.read(int(line[1]))
+            held.add(tuple(line))
+            self.rest()
+        self.assertEqual(len(held), 1, held)
 
     def test_out_undoes_in(self):
         # As deep as the part under the pointer, so the way back is the way there.
@@ -102,7 +121,7 @@ class Camera(unittest.TestCase):
         while (line := self.live.stdout.readline().strip()) != b"waiting":
             self.assertTrue(line, "the renderer stopped")
         self.say("1", "set dof 0", f"load {self.scene}")
-        self.assertLess(np.abs(self.rest() - self.start).mean(), 2)
+        self.assertSame(self.rest(), self.start)
         # A save of the same board keeps the view it is seen from.
         self.say("zoom 1.3 0 0")
         near = self.rest()
