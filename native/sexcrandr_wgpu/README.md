@@ -114,12 +114,21 @@ The desktop's "See how it warms" plays on this renderer. It is told on stdin, in
 
 A renderer started with `--wait` draws a small made-up board once and throws the picture away. Graphics drivers finish their shaders at the first draw, and that way it is over before the real board comes.
 
+`look?` is answered with the seven numbers of the view on show.
+
+`background 0`, `1` or `RRGGBB` is the dark studio, the light one, or the light one painted in a colour: the desktop's "3D viewer background" setting. A right click that does not move opens the app's menu: with `--serve` the app asks with `pick`, in the pane the window says `menu X Y` (parts of its width and height) before `picked REF`.
+
+## Pictures of a moving view
+
+With `--serve` a picture is drawn while the one before goes through the pipe (`src/Outlet.h`), and none is drawn while one still waits to leave. A view that moves gets four samples a picture where the card has the time and one where it has not, and the final picture's denoiser is dropped at once when the view moves. The tracer's shader and the BVH are made on threads that give way. After each movement stdout says `pace PICTURES SECONDS LONGEST_MS DRAW_MS SAMPLES W H`; the longest is from a command to the picture that answers it.
+
 ## Controls
 
 | Input | Action |
 | --- | --- |
 | LMB drag | Orbit |
 | RMB / MMB / Shift+LMB drag | Pan |
+| RMB click | The app's menu for the part or the background (embedded) |
 | Wheel | Zoom |
 | `F` | Fit board |
 | `R` | Rotate 90° |

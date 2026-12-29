@@ -14,6 +14,18 @@
 #include <cstdlib>
 #include <iostream>
 #include <future>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__linux__)
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#elif defined(__APPLE__)
+#include <pthread.h>
+#endif
 
 namespace sexcrandr::wgpu_app {
 
@@ -468,10 +480,21 @@ void DeferredRenderer::createTracePipeline(const WgpuContext& ctx) {
     }
 }
 
+// The thread this is called on works on what a view at rest will need, while the view may be moving: the picture goes first.
+static void givesWay() {
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+#elif defined(__linux__)
+    setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
+#elif defined(__APPLE__)
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#endif
+}
+
 // The largest shader: compiled out of the way, or the view would stop at its first rest.
 void DeferredRenderer::prefetchTrace(const WgpuContext& ctx) {
     if (!mTracing.valid() && !mPtPipe)
-        mTracing = std::async(std::launch::async, [this, &ctx] { createTracePipeline(ctx); });
+        mTracing = std::async(std::launch::async, [this, &ctx] { givesWay(); createTracePipeline(ctx); });
 }
 
 void DeferredRenderer::buildFloorShadowMap(const WgpuContext& ctx, bool flipBack) {
@@ -751,6 +774,7 @@ bool DeferredRenderer::pollBvh(const WgpuContext& ctx, bool flipBack) {
     }
     mPendingFlip = int(flipBack);
     mPending = std::async(std::launch::async, [this, matrix = assemblyMatrix(flipBack)] {
+        givesWay();
         SceneBvh result;
         result.build(mScene, matrix);
         return result;
@@ -1230,6 +1254,13 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     } else {
         fu.deskColor[0] = 0.011f; fu.deskColor[1] = 0.012f; fu.deskColor[2] = 0.015f;
     }
+    // The studio's lights fall on it: a surface this much darker than the colour asked for is seen as that colour.
+    const auto painted = [&](int shift) {
+        const float v = float((rs.bgColor >> shift) & 255) / 255.0f;
+        return 0.66f * (v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f));
+    };
+    const bool paint = isLight && rs.bgColor >= 0;
+    if (paint) for (int i = 0; i < 3; ++i) fu.deskColor[i] = painted(16 - 8 * i);
     fu.deskColor[3] = boardDiag;
     wgpuQueueWriteBuffer(ctx.queue, mFrameUbo, 0, &fu, sizeof(fu));
 
@@ -1259,6 +1290,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     } else {
         lu.bgParams[0] = 0.006f; lu.bgParams[1] = 0.007f; lu.bgParams[2] = 0.010f;
     }
+    if (paint) for (int i = 0; i < 3; ++i) lu.bgParams[i] = 1.1f * fu.deskColor[i];
     lu.bgParams[3] = rs.bgMode == 3 ? 1.0f : (rs.bgMode == 2 ? -1.0f : 0.0f);
     wgpuQueueWriteBuffer(ctx.queue, mLightUbo, 0, &lu, sizeof(lu));
 
@@ -1559,53 +1591,73 @@ void DeferredRenderer::showKept(const WgpuContext& ctx, WGPUTextureView targetVi
     wgpuBindGroupLayoutRelease(layout);
 }
 
-bool DeferredRenderer::denoiseAccumulated(const WgpuContext& ctx, int* outElapsedMs) {
+bool DeferredRenderer::beginDenoise(const WgpuContext& ctx) {
     if (mWidth == 0 || mHeight == 0 || mSampleCount == 0) return false;
+    if (mDenoise.valid()) { // one dropped before: it ends at its next step
+        mDenoiseStop = true;
+        mDenoise.wait();
+        mDenoise = {};
+    }
     wgpuDevicePoll(ctx.device, true, nullptr);
     const int lastAccum = 1 - mAccumIndex;
-    auto beautyRgba = ctx.readTextureRGBA32F(mAccum[lastAccum].texture, mWidth, mHeight);
-    auto albRgba = ctx.readTextureRGBA32F(mAovAlbedoAccum[lastAccum].texture, mWidth, mHeight);
-    auto nrmRgba = ctx.readTextureRGBA32F(mAovNormalAccum[lastAccum].texture, mWidth, mHeight);
-
+    auto beauty = ctx.readTextureRGBA32F(mAccum[lastAccum].texture, mWidth, mHeight);
+    auto albedo = ctx.readTextureRGBA32F(mAovAlbedoAccum[lastAccum].texture, mWidth, mHeight);
+    auto normal = ctx.readTextureRGBA32F(mAovNormalAccum[lastAccum].texture, mWidth, mHeight);
     const size_t nPix = static_cast<size_t>(mWidth) * mHeight;
-    if (beautyRgba.size() != nPix * 4 || albRgba.size() != nPix * 4 || nrmRgba.size() != nPix * 4) {
+    if (beauty.size() != nPix * 4 || albedo.size() != nPix * 4 || normal.size() != nPix * 4) {
         std::cerr << "[sexcrandr_wgpu] OIDN readback failed\n";
         return false;
     }
-    std::vector<float> beautyRgb(nPix * 3), albRgb(nPix * 3), nrmRgb(nPix * 3);
-    for (size_t i = 0; i < nPix; ++i) {
-        beautyRgb[i * 3 + 0] = beautyRgba[i * 4 + 0];
-        beautyRgb[i * 3 + 1] = beautyRgba[i * 4 + 1];
-        beautyRgb[i * 3 + 2] = beautyRgba[i * 4 + 2];
-        std::copy_n(&albRgba[i * 4], 3, &albRgb[i * 3]);
-        std::copy_n(&nrmRgba[i * 4], 3, &nrmRgb[i * 3]);
-    }
-    auto tO0 = std::chrono::steady_clock::now();
-    bool okOidn = WgpuContext::denoiseOidn(beautyRgb, &albRgb, &nrmRgb, mWidth, mHeight);
-    auto tO1 = std::chrono::steady_clock::now();
-    auto oMs = std::chrono::duration_cast<std::chrono::milliseconds>(tO1 - tO0).count();
-    if (!okOidn) {
-        std::cerr << "[sexcrandr_wgpu] OIDN requested but denoising failed or is unavailable\n";
-        return false;
-    }
-    std::cout << "[sexcrandr_wgpu] OIDN v2.5.1 denoised " << mWidth << "x" << mHeight
-              << " (" << oMs << " ms)\n";
-    if (outElapsedMs) *outElapsedMs = static_cast<int>(oMs);
-    for (size_t i = 0; i < nPix; ++i) {
-        beautyRgba[i * 4 + 0] = std::max(0.0f, beautyRgb[i * 3 + 0]);
-        beautyRgba[i * 4 + 1] = std::max(0.0f, beautyRgb[i * 3 + 1]);
-        beautyRgba[i * 4 + 2] = std::max(0.0f, beautyRgb[i * 3 + 2]);
-    }
+    mDenoiseStop = false;
+    mDenoiseWanted = true;
+    mDenoise = std::async(std::launch::async, [this, w = mWidth, h = mHeight, beauty = std::move(beauty),
+                                               albedo = std::move(albedo), normal = std::move(normal)]() mutable {
+        const size_t n = static_cast<size_t>(w) * h;
+        std::vector<float> beautyRgb(n * 3), albRgb(n * 3), nrmRgb(n * 3);
+        for (size_t i = 0; i < n; ++i) {
+            std::copy_n(&beauty[i * 4], 3, &beautyRgb[i * 3]);
+            std::copy_n(&albedo[i * 4], 3, &albRgb[i * 3]);
+            std::copy_n(&normal[i * 4], 3, &nrmRgb[i * 3]);
+        }
+        const auto began = std::chrono::steady_clock::now();
+        const bool ok = !mDenoiseStop && WgpuContext::denoiseOidn(beautyRgb, &albRgb, &nrmRgb, w, h, &mDenoiseStop);
+        mDenoiseMs = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - began).count());
+        if (!ok) {
+            if (!mDenoiseStop) std::cerr << "[sexcrandr_wgpu] OIDN requested but denoising failed or is unavailable\n";
+            return std::vector<float>{};
+        }
+        for (size_t i = 0; i < n; ++i)
+            for (int c = 0; c < 3; ++c) beauty[i * 4 + c] = std::max(0.0f, beautyRgb[i * 3 + c]);
+        return std::move(beauty);
+    });
+    return true;
+}
+
+std::optional<bool> DeferredRenderer::denoiseDone(const WgpuContext& ctx) {
+    if (!mDenoise.valid()) return false;
+    if (mDenoise.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return std::nullopt;
+    const auto clean = mDenoise.get();
+    if (!mDenoiseWanted || clean.size() != static_cast<size_t>(mWidth) * mHeight * 4) return false;
+    std::cout << "[sexcrandr_wgpu] OIDN v2.5.1 denoised " << mWidth << "x" << mHeight << " (" << mDenoiseMs << " ms)\n";
     WGPUTexelCopyTextureInfo dst{};
-    dst.texture = mAccum[lastAccum].texture;
+    dst.texture = mAccum[1 - mAccumIndex].texture;
     dst.aspect = WGPUTextureAspect_All;
     WGPUTexelCopyBufferLayout layout{};
     layout.bytesPerRow = mWidth * 16;
     layout.rowsPerImage = mHeight;
     WGPUExtent3D ext{mWidth, mHeight, 1};
-    wgpuQueueWriteTexture(ctx.queue, &dst, beautyRgba.data(), beautyRgba.size() * sizeof(float), &layout, &ext);
+    wgpuQueueWriteTexture(ctx.queue, &dst, clean.data(), clean.size() * sizeof(float), &layout, &ext);
     mDenoised = true;
     return true;
+}
+
+bool DeferredRenderer::denoiseAccumulated(const WgpuContext& ctx, int* outElapsedMs) {
+    if (!beginDenoise(ctx)) return false;
+    mDenoise.wait();
+    const bool ok = denoiseDone(ctx).value_or(false);
+    if (ok && outElapsedMs) *outElapsedMs = mDenoiseMs;
+    return ok;
 }
 
 bool DeferredRenderer::renderStillToPng(const WgpuContext& ctx, const CameraState& cam, const RenderSettings& rs,
@@ -1712,6 +1764,7 @@ bool DeferredRenderer::renderStillToPng(const WgpuContext& ctx, const CameraStat
 
 void DeferredRenderer::shutdown() {
     if (mTracing.valid()) mTracing.wait();
+    if (mDenoise.valid()) { mDenoiseStop = true; mDenoise.wait(); }
     for (auto& mg : mMaterialsGpu) {
         if (mg.bindGroup) wgpuBindGroupRelease(mg.bindGroup);
         if (mg.uniformBuf) wgpuBufferRelease(mg.uniformBuf);
