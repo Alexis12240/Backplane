@@ -1372,7 +1372,7 @@ fn row_el_styled(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<Stri
     let has_field = r.fields.iter().any(|f| fields.contains_key(&f.name));
     let select = select_ui.and_then(|_| super::dropdown::parse(&r.raw));
     let has_ctrl_box = has_field || select.is_some();
-    let controls = !r.buttons.is_empty() || has_ctrl_box || !r.qr.is_empty();
+    let controls = !r.buttons.is_empty() || has_ctrl_box || !r.qr.is_empty() || slider_of(&r.raw).is_some();
     if !controls && r.note.is_empty() && r.raw["step"].is_null() && setup_status(&r.raw).is_none() && !r.raw["readiness"].is_object() {
         return section_micro_head(light, &trs(&r.label), None);
     }
