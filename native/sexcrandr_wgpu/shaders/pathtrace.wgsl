@@ -397,7 +397,9 @@ struct BsdfEval {
 fn computeLobeWeights(s : Surface, nv : f32) -> vec3<f32> {
     let f0 = mix(vec3<f32>(0.16 * s.reflectance * s.reflectance), s.albedo, s.metal);
     let specF = dot(fresnelSchlick(f0, nv), vec3<f32>(0.3333));
-    let coatF = s.clearCoat * (0.04 + 0.96 * pow(1.0 - nv, 5.0));
+    // Rounding can take nv over 1, as for light that comes from within along the normal, and pow of less than 0 is not a number: the
+    // weights then made a lamp count many times.
+    let coatF = s.clearCoat * (0.04 + 0.96 * pow(max(0.0, 1.0 - nv), 5.0));
     let diffW = (1.0 - s.metal) * (1.0 - coatF) * max(0.08, dot(s.albedo, vec3<f32>(0.2126, 0.7152, 0.0722)));
     let specW = max(0.06, specF * (1.0 - coatF));
     let coatW = coatF * 1.4;
@@ -459,7 +461,7 @@ fn evalBsdf(s : Surface, V : vec3<f32>, L : vec3<f32>) -> BsdfEval {
             let ca2 = ca * ca;
             let cd = cnh * cnh * (ca2 - 1.0) + 1.0;
             let Dc = ca2 / max(1e-14, PI * cd * cd);
-            let Fc = s.clearCoat * (0.04 + 0.96 * pow(1.0 - vh, 5.0));
+            let Fc = s.clearCoat * (0.04 + 0.96 * pow(max(0.0, 1.0 - vh), 5.0));
             let Gvc = 2.0 / (1.0 + sqrt(1.0 + ca2 * (1.0 - cnv * cnv) / max(1e-6, cnv * cnv)));
             let Glc = 2.0 / (1.0 + sqrt(1.0 + ca2 * (1.0 - cnl * cnl) / max(1e-6, cnl * cnl)));
             coatBrdf = (Dc * Gvc * Glc * Fc) / max(1e-6, 4.0 * cnv * cnl);
