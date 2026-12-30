@@ -1449,7 +1449,7 @@ impl Backplane {
         if matches!(action, "movie" | "movie-stop") {
             if let Some(p) = &mut st.child {
                 if action == "movie-stop" {
-                    let _ = p.commands.send("film stop\n".into());
+                    let _ = p.commands.send("film stop\n".into()); // i18n-ok: renderer protocol
                 } else if p.movie.is_none()
                     && let Some((movie, line)) = movie::Movie::begin()
                 {
