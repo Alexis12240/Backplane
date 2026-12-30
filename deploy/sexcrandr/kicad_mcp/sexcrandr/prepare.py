@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 import hashlib
 import json
+import multiprocessing
 import os
 import re
 import shutil
@@ -24,6 +25,7 @@ from .integration import (
 )
 
 SCHEMA_VERSION = 4
+_MATERIALS = 10  # raise it when the same board is prepared to other files
 _KICAD_WRL_CRASH_CACHE: dict[str, bool] = {}
 
 
@@ -279,7 +281,7 @@ def _compute_digest(
 ) -> str:
     h = hashlib.sha256()
     h.update(
-        f"schema:{SCHEMA_VERSION}|materials:10|dim:{max_dim_px}|dnp:{include_dnp}|fallback:{fallback_models}|assembly:{assembly_realism}".encode()
+        f"schema:{SCHEMA_VERSION}|materials:{_MATERIALS}|dim:{max_dim_px}|dnp:{include_dnp}|fallback:{fallback_models}|assembly:{assembly_realism}".encode()
     )
     h.update(json.dumps(style_override, sort_keys=True).encode())
     h.update(source_fingerprint(pcb_path, fab)[0])
@@ -304,6 +306,34 @@ def source_fingerprint(pcb_path: Path, fab: dict[str, str] | None = None) -> tup
                 h.update(os.fsencode(path))
                 h.update(hashlib.file_digest(source, "sha256").digest())
     return h.digest(), models | {pcb_path, pcb_path.with_suffix(".fab.json")}
+
+
+def _parts_digest(ast: list[Any], pcb_path: Path, options: str) -> str:
+    """What the parts and their solder come from: all of the board but its tracks, vias, planes and net list."""
+    routing = {"segment", "arc", "via", "zone", "net", "generated"}
+    kept = [node for node in ast if not (isinstance(node, list) and node and node[0] in routing)]
+    h = hashlib.sha256(options.encode())
+    h.update(json.dumps(kept, default=str).encode())
+    for path in sorted(model_paths(pcb_path, pcb_path.read_bytes())):
+        if path.is_file():
+            with path.open("rb") as source:
+                h.update(os.fsencode(path))
+                h.update(hashlib.file_digest(source, "sha256").digest())
+    return h.hexdigest()
+
+
+def _same_parts(scenes: Path, parts: str) -> tuple[Path, dict[str, Any]] | None:
+    """An earlier scene of this board with the very same parts, newest first."""
+    found = sorted(scenes.glob("*/scene.json"), key=lambda path: path.stat().st_mtime, reverse=True)
+    for path in found:
+        try:
+            manifest = json.loads(path.read_text())
+            files = [path.parent / manifest["assets"][name] for name in ("components_glb", "solder_glb")]
+            if manifest["parts_digest"] == parts and all(f.is_file() and f.stat().st_size for f in files):
+                return path.parent, manifest
+        except (KeyError, TypeError, ValueError, OSError):
+            continue
+    return None
 
 
 def _assembly_metadata(footprints, components):
@@ -427,7 +457,9 @@ def prepare_scene(
     kicad_cli = find_kicad_cli()
     with tempfile.TemporaryDirectory(
         prefix=f".tmp_{digest}_", dir=scene_dir.parent
-    ) as staging, ThreadPoolExecutor(max_workers=4) as workers:
+    ) as staging, ThreadPoolExecutor(max_workers=4) as workers, ProcessPoolExecutor(
+        1, multiprocessing.get_context("spawn")
+    ) as painter:
         tmp_dir = Path(staging)
         # 1. Export board-only GLB and components-only GLB separately
         raw_board_glb = tmp_dir / "_board_raw.glb"
@@ -520,8 +552,12 @@ def prepare_scene(
 
         # Separate output files. Join workers before staging can be removed.
         # The exports read the board file themselves, so they run while it is parsed here.
+        painter.submit(tex_mod.warm)
         plot = workers.submit(tex_mod.plot_layers, pcb_path, tmp_dir, kicad_cli)
-        assembly = workers.submit(export_components)
+        # A board saved again with other tracks has the parts it had: those are taken from its last scene.
+        # Only then is the parse waited for before KiCad is asked for the parts.
+        before = not force and next(scene_dir.parent.glob("*/scene.json"), None) is not None
+        assembly = None if before else workers.submit(export_components)
         body = workers.submit(
             _run_glb_export,
             [
@@ -543,12 +579,29 @@ def prepare_scene(
             board.set_exception(exc)
             raise
         board.set_result(ast)
+        parts_digest = _parts_digest(ast, pcb_path, json.dumps(
+            [SCHEMA_VERSION, _MATERIALS, include_dnp, fallback_models, assembly_realism, material_overrides, kicad_cli],
+            sort_keys=True,
+        ))
+        earlier = _same_parts(scene_dir.parent, parts_digest) if before else None
+        if before and not earlier:
+            assembly = workers.submit(export_components)
         bbox_mm = pcb_mod.board_bbox(ast)
         if not bbox_mm:
             raise ValueError(f"Board {pcb_path} has no Edge.Cuts outline")
         style = tex_mod.detect_board_style(ast, fab=fab, overrides=style_override)
-        raster = workers.submit(
-            tex_mod.raster_layers, pcb_path, tmp_dir, bbox_mm, kicad_cli, max_dim_px, plot
+        # The pictures of the board take as long as its parts, and both keep Python busy: a process each.
+        # Of the board it needs the vias alone; the rest would take longer to hand over than to use.
+        begun = painter.submit(
+            tex_mod.begin_board_pictures,
+            plot.result(),
+            pcb_path=pcb_path,
+            pcb_ast=["kicad_pcb", *sexpr.find(ast, "via")],
+            out_dir=tmp_dir,
+            bbox_mm=bbox_mm,
+            kicad_cli=kicad_cli,
+            style=style,
+            max_dim_px=max_dim_px,
         )
         body.result()
 
@@ -559,16 +612,6 @@ def prepare_scene(
 
         _emit_stage(2, 5, "Exporting 3D components & procedural fallbacks...")
 
-        if assembly.result():
-            wrl_mod.append_wrl_models_to_glb(
-                raw_comp_glb,
-                ast,
-                pcb_path,
-                board_meta["y_bot_mm"],
-                board_meta["y_top_mm"],
-                include_dnp=include_dnp,
-            )
-
         # The metadata extractor expects a legacy (at ...). Adapt nested KiCad
         # transforms without mutating the cached AST or the board on disk.
         footprints = ["kicad_pcb"]
@@ -577,50 +620,62 @@ def prepare_scene(
                 fp = [*fp, at]
             footprints.append(fp)
         components = extract_components_metadata(footprints)
-        fallback_meta = fallback_mod.augment_raw_components_glb(
-            raw_comp_glb,
-            ast,
-            board_meta["y_bot_mm"],
-            board_meta["y_top_mm"],
-            include_dnp=include_dnp,
-            enabled=fallback_models,
-        )
-        solder = workers.submit(
-            solder_mod.generate_solder_glb,
-            pcb_ast=ast,
-            out_glb=solder_glb,
-            y_bot_mm=board_meta["y_bot_mm"],
-            y_top_mm=board_meta["y_top_mm"],
-            include_dnp=include_dnp,
-            populated_refs=set(fallback_meta["populated_refs"]),
-        )
+        if earlier:
+            folder, had = earlier
+            shutil.copyfile(folder / had["assets"]["components_glb"], comp_glb)
+            shutil.copyfile(folder / had["assets"]["solder_glb"], solder_glb)
+            fallback_meta, upgraded_mats = had["fallback_models"], had["component_materials_upgraded"]
+            solder = Future()
+            solder.set_result(had["solder"])
+        else:
+            if assembly.result():
+                wrl_mod.append_wrl_models_to_glb(
+                    raw_comp_glb,
+                    ast,
+                    pcb_path,
+                    board_meta["y_bot_mm"],
+                    board_meta["y_top_mm"],
+                    include_dnp=include_dnp,
+                )
+            fallback_meta = fallback_mod.augment_raw_components_glb(
+                raw_comp_glb,
+                ast,
+                board_meta["y_bot_mm"],
+                board_meta["y_top_mm"],
+                include_dnp=include_dnp,
+                enabled=fallback_models,
+            )
+            solder = workers.submit(
+                solder_mod.generate_solder_glb,
+                pcb_ast=ast,
+                out_glb=solder_glb,
+                y_bot_mm=board_meta["y_bot_mm"],
+                y_top_mm=board_meta["y_top_mm"],
+                include_dnp=include_dnp,
+                populated_refs=set(fallback_meta["populated_refs"]),
+            )
 
-        upgraded_mats = glb_mod.upgrade_components_glb(
-            raw_comp_glb,
-            comp_glb,
-            components=_assembly_metadata(footprints, components),
-            assembly_realism=assembly_realism,
-            material_overrides=fallback_mod.finish_overrides(
-                fallback_meta, components, material_overrides
-            ),
+            upgraded_mats = glb_mod.upgrade_components_glb(
+                raw_comp_glb,
+                comp_glb,
+                components=_assembly_metadata(footprints, components),
+                assembly_realism=assembly_realism,
+                material_overrides=fallback_mod.finish_overrides(
+                    fallback_meta, components, material_overrides
+                ),
+            )
+        shaded = painter.submit(
+            tex_mod.end_board_pictures,
+            glb_mod.component_triangles(comp_glb),
+            (board_meta["y_bot_mm"], board_meta["y_top_mm"]),
         )
         raw_board_glb.unlink(missing_ok=True)
         shutil.rmtree(parts_dir, ignore_errors=True)
 
         # 3. Synthesize high-DPI PBR textures (basecolor, surface, normal) for both faces
         _emit_stage(3, 5, "Synthesizing PBR soldermask, copper & silkscreen maps...")
-        tex_meta = tex_mod.synthesize_board_textures(
-            pcb_path=pcb_path,
-            pcb_ast=ast,
-            out_dir=tmp_dir,
-            bbox_mm=bbox_mm,
-            kicad_cli=kicad_cli,
-            style=style,
-            max_dim_px=max_dim_px,
-            components=glb_mod.component_triangles(comp_glb),
-            raster=raster.result(),
-            board_y_mm=(board_meta["y_bot_mm"], board_meta["y_top_mm"]),
-        )
+        begun.result()
+        tex_meta = shaded.result()
 
         # 4. Generate Blender-free procedural reflowed solder fillets
         _emit_stage(4, 5, "Generating reflowed solder fillets...")
@@ -647,6 +702,7 @@ def prepare_scene(
                 "fallback_models": fallback_models,
                 "assembly_realism": assembly_realism,
             },
+            "parts_digest": parts_digest,
             "style": style,
             "include_dnp": include_dnp,
             "assets": {
