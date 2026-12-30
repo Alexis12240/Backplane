@@ -381,6 +381,12 @@ bool heatCommand(DeferredRenderer& renderer, const std::string& line) {
     return true;
 }
 
+// Without a graphics card, a picture is denoised from fewer samples, or a film would take hours.
+bool bySoftware() {
+    const char* said = std::getenv("SEXCRANDR_SOFTWARE");
+    return said && *said && std::string_view(said) != "0";
+}
+
 // `film SECONDS FILE`: once around the board from where the view stands, each picture as finished as a saved one, and a
 // simulation warms meanwhile. `film N TOTAL` says how far it is, `film ok` or `film failed WHY` how it ended.
 // `film stop` ends it. Nothing is left of a film that was not finished.
@@ -610,8 +616,7 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
     using Clock = std::chrono::steady_clock;
-    const char* swEnv = std::getenv("SEXCRANDR_SOFTWARE");
-    const bool software = swEnv && swEnv[0] != '\0' && std::string_view(swEnv) != "0";
+    const bool software = bySoftware();
     const uint32_t kSamples = software ? 4 : 32;
     const int kPngSamples = software ? 4 : 64;
     uint32_t w = static_cast<uint32_t>(cli.width), h = static_cast<uint32_t>(cli.height);
@@ -1225,7 +1230,7 @@ int main(int argc, char** argv) {
             if (act.rfind("film ", 0) == 0) {
                 const bool was = filming.on();
                 filming.command(renderer, act, cam, settingsFromJson(s, schema, manifest, assetsDir, ctx, renderer),
-                                s.value("samples", 32));
+                                bySoftware() ? 4 : s.value("samples", 32));
                 filmed = was && !filming.on();
                 return;
             }
