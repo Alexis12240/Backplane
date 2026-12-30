@@ -86,6 +86,7 @@ When the project has a board, show the fault there. `case` runs the operating po
      {"case": "C1 shorted", "fault": ["C1"], "directives": ["Vflt /VBUS flt_n 0", "Rflt flt_n 0 10m"], "at": {"v1": ["J1.1", "J1.2"], "vflt": ["C1.1", "C1.2"]}, "limits": [...], "note": "..."}]
 
 - The case without a `fault` is what the others stand beside. Give every case the same `limits`.
+- `"run": ".tran 1m 2.4"` with `"tstart"` shows the board at work in 3D: the voltages and the current change along the tracks and each LED lights by its current. Use it when the person wants to see how the board works, and pick one or two periods of what it does. Firmware is not run: give a programmable part's pins as sources in `directives`, with `at`, and say so in `note`. `lamps` gives an LED's datasheet current when you have read it.
 - `at` says where a source or a fault that is not a part of the board touches it: the pad its first node is on, then the second's. A net whose currents do not add up is refused, with the net named.
 - A limit is `{"part": "D1", "amps" or "watts": most, "source"}` or `{"pad": "C2.1", "to": "C2.2", "volts": [least, most], "source"}`. `source` is the datasheet and the line you read it in; a limit without one is refused. Never fill it from memory: without a source leave the limit out and say so.
 - `note` is shown with the case: which models are the maker's, which you wrote from a datasheet, what is assumed, and which parts are not counted.

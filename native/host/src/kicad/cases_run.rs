@@ -2,19 +2,16 @@
 //! keeps the few instants between which every volt and amp goes evenly, and here the copper is solved at each of them, so the 3D page plays what the
 //! simulation found: the volts and the current along the tracks, and each lamp as bright as its current makes it. Nothing moves that was not
 //! simulated: a part without a model is named and stands still. Pure, tested.
-use super::cases::{self, sig, Solved, NONE_A};
+use super::cases::{self, sig};
 use super::copper::map::{self, Kind, Range};
 use super::formal::extract::Pcb;
 use rayon::prelude::*;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The most instants kept, and how far a signal may be from the straight line between two of them, of its unit's whole span.
 pub const INSTANTS: usize = 48;
 pub const STRAY: f64 = 0.15;
-/// Two currents nearer than this share of the densest of the run's are one to the copper.
-const SAME: f64 = 2e-3;
 /// Cells along the longer side of the board, and the finest they get, mm.
 const CELLS: f64 = 1000.0;
 const FINEST: f64 = 0.05;
@@ -46,6 +43,12 @@ pub fn instants(t: &[f64], signals: &[Vec<f64>], most: usize) -> (Vec<usize>, f6
     let mut out: Vec<usize> = parts.iter().map(|p| p.0).chain([end]).collect();
     out.sort_unstable(); out.dedup();
     (out, left)
+}
+/// The mean over time of what goes evenly from point to point.
+pub fn mean(t: &[f64], y: &[f64]) -> f64 {
+    let long = t.last().zip(t.first()).map_or(0.0, |(b, a)| b - a);
+    if long <= 0.0 { return y.first().copied().unwrap_or(0.0) }
+    t.windows(2).zip(y.windows(2)).map(|(t, y)| (t[1] - t[0]) * (y[0] + y[1]) / 2.0).sum::<f64>() / long
 }
 /// Every signal of a unit over the unit's own span, so that a volt and a milliamp weigh by what is seen of them.
 pub fn spanned(of: &[Vec<f64>]) -> Vec<Vec<f64>> {
@@ -158,24 +161,17 @@ pub fn film(b: &Pcb, case: &Value, kind: Kind) -> Result<Value, String> {
     let n = long(case);
     if n == 0 { return Err("this case is a steady state: it has nothing to play".into()) }
     let frames: Vec<Value> = (0..n).map(|k| at(case, k)).collect();
-    let top = frames.iter().flat_map(|c| c["pads"].as_array().into_iter().flatten()).filter_map(|p| p[2].as_f64()).fold(0.0, |m: f64, a| m.max(a.abs()));
-    // the same net with the same currents is solved once, whenever that is
-    let round = |a: f64| if a.abs() < NONE_A { 0 } else { (a / (top * SAME).max(NONE_A)).round() as i64 };
-    let mut need: BTreeMap<(String, Vec<i64>, i64), &Value> = BTreeMap::new();
-    let key = |c: &Value, net: &str| (net.to_string(), c["pads"].as_array().into_iter().flatten().filter(|p| p[1] == net).map(|p| round(p[2].as_f64().unwrap_or(0.0))).collect::<Vec<_>>(), (c["nets"][net].as_f64().unwrap_or(0.0) * 1e3).round() as i64);
-    let nets: Vec<String> = case["nets"].as_object().into_iter().flatten().map(|(n, _)| n.clone()).collect();
-    for c in &frames { for net in &nets { need.entry(key(c, net)).or_insert(c); } }
-    let solved: HashMap<_, Arc<Solved>> = need.into_par_iter().map(|(k, c)| { let s = cases::solve_nets(b, c, Some(&k.0)); (k, Arc::new(s)) }).collect();
-    let of: Vec<Vec<Arc<Solved>>> = frames.iter().map(|c| nets.iter().map(|net| solved[&key(c, net)].clone()).collect()).collect();
-    let range = Range::of(solved.values().flat_map(|s| s.fields()));
-    let maps: Vec<Value> = of.par_iter().map(|s| map::draw_circuit(&s.iter().flat_map(|s| s.fields()).collect::<Vec<_>>(), kind, range)).collect();
+    let fields = cases::solve_run(b, &frames);
+    let range = Range::of(fields.iter().flatten());
+    let maps: Vec<Value> = fields.par_iter().map(|f| map::draw_circuit(&f.iter().collect::<Vec<_>>(), kind, range)).collect();
+    drop(fields);
     let grid = Grid::over(&maps).ok_or("none of its copper is on the board's outer faces")?;
     let pictures: Vec<String> = maps.par_iter().map(|m| runs(&grid.cells(m))).collect();
-    let places = of[0].first().cloned();
-    let mut marks = cases::marks(case, |r| places.as_ref().and_then(|s| s.place(r)));
+    let places = cases::places(b);
+    let mut marks = cases::marks(case, |r| places.get(r).copied());
     // a part that was simulated keeps its colour, and the rest steps back
     let refs = cases::refs(case);
-    marks.extend(refs.iter().filter_map(|r| Some(json!({"at": places.as_ref()?.place(r)?, "pad": r}))));
+    marks.extend(refs.iter().filter_map(|r| Some(json!({"at": places.get(r)?, "pad": r}))));
     let levels: Vec<BTreeMap<String, f64>> = frames.iter().map(lit).collect();
     let lights: serde_json::Map<String, Value> = levels[0].keys().map(|r| (r.clone(), levels.iter().map(|l| json!(sig(l[r]))).collect())).collect();
     let amps: serde_json::Map<String, Value> = refs.iter().map(|r| (r.clone(), frames.iter().map(|c| json!(sig(cases::amps(c, r)))).collect())).collect();

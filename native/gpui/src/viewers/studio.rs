@@ -925,6 +925,8 @@ impl ChildPane {
                 .map(String::from)
         });
         let given = file.is_some() && film.is_some();
+        // one gives way to the next, slowly enough to see what changes
+        let _ = self.commands.send("fade 0.9\n".into()); // i18n-ok: renderer protocol
         let _ = self.commands.send(match file {
             Some(path) if map.is_some() => format!("map {path}\n"), // i18n-ok: renderer protocol
             Some(path) => format!("heat {path}\n"), // i18n-ok: renderer protocol
@@ -2251,6 +2253,7 @@ impl Backplane {
                                     ),
                             )
                             .when(!model.is_empty(), |d| d.child(row(t("sexcrandr.part.model"), model)))
+                            .children(crate::screens::mgmt_power::of_part(&self.screens.mgmt, &probed).into_iter().map(|(name, value, bad)| row(name, value).when(bad, |d| d.text_color(c("bad")))))
                             .when(!part.footprint.is_empty(), |d| {
                                 d.child(row(t("sexcrandr.part.footprint"), part.footprint.clone()))
                             }),
@@ -2356,6 +2359,7 @@ impl Backplane {
                         .children(movie_row)
                         .children(film_bar)
                         .children(map_bar)
+                        .children(crate::screens::mgmt_power::steps_bar(&self.screens.mgmt, light, cx))
                         .into_any_element(),
                 );
             }

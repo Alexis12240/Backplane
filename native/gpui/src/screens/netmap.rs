@@ -22,9 +22,11 @@ fn picture(l: &Value, opacity: f32) -> Option<(std::sync::Arc<RenderImage>, [f32
 #[derive(Debug, PartialEq)]
 pub enum What { Source(String), Load(String, f64, f64), Peak(f64), Part(String, f64), /** of a simulated case: the part at fault */ Fault(String), /** and one past its limit: the value, the limit, their unit */ Over(String, f64, f64, String) }
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Kind { Voltage, Current, /** of the whole board: its net is empty */ Temperature }
+pub enum Kind { Voltage, Current, /** its volts, and whether a hand can touch each part */ Touch, /** of the whole board: its net is empty */ Temperature }
 pub struct Mark { pub at: (f32, f32), pub what: What, /** a wire's number: it stands over the wire, with no ring */ pub over: bool }
-pub struct Map { pub net: String, /** the simulated case it is of, a whole circuit: its volts are those each point is at */ pub case: String, pub kind: Kind, /** how solid the paint is: less than 1 for a map that covers the board */ pub opacity: f32, pub air: f64, pub steps: Vec<f64>, /** the legend's numbers and their places on it */ pub ticks: Vec<(f64, f32)>, dark: Vec<u32>, light: Vec<u32>, /** back to front */ pub layers: Vec<Layer>, pub marks: Vec<Mark>, /** the numbers of a current are amps along wires, which have no copper to be dense in */ pub amps: bool, /** of a case, on a sheet: whether it is the root, which a plot of no named file is */ main: bool, sheet: bool, /** each sheet of the schematic, by its file */ pub sheets: Vec<(String, Rc<Map>)>, /** the hub's own answer but the sheets, for SexyRendr to read (studio.rs); empty for a sheet and for the temperature, which it does not draw so */ pub raw: String, /** some of its copper is between the board's faces */ inner: bool }
+/// What a hand on a part meets, by the hub (kicad/cases.rs `touch`): "ok", "near" a limit, "hot", "volts" or "unknown", and its °C once settled.
+pub struct Hand { pub part: String, pub say: String, pub c: Option<f64>, /** it was still warming when the solder melted */ pub more: bool, pub volts: Option<f64> }
+pub struct Map { /** of a map of what can be touched, the worst first, and its limits: °C, volts dry and wet */ pub hands: Vec<Hand>, pub hand: [f64; 3], pub net: String, /** the simulated case it is of, a whole circuit: its volts are those each point is at */ pub case: String, pub kind: Kind, /** how solid the paint is: less than 1 for a map that covers the board */ pub opacity: f32, pub air: f64, pub steps: Vec<f64>, /** the legend's numbers and their places on it */ pub ticks: Vec<(f64, f32)>, dark: Vec<u32>, light: Vec<u32>, /** back to front */ pub layers: Vec<Layer>, pub marks: Vec<Mark>, /** the numbers of a current are amps along wires, which have no copper to be dense in */ pub amps: bool, /** of a case, on a sheet: whether it is the root, which a plot of no named file is */ main: bool, sheet: bool, /** each sheet of the schematic, by its file */ pub sheets: Vec<(String, Rc<Map>)>, /** the hub's own answer but the sheets, for SexyRendr to read (studio.rs); empty for a sheet and for the temperature, which it does not draw so */ pub raw: String, /** some of its copper is between the board's faces */ inner: bool }
 
 impl Map {
     pub fn read(v: &Value) -> Option<Map> {
@@ -33,13 +35,15 @@ impl Map {
         let opacity = v["opacity"].as_f64().unwrap_or(1.0) as f32;
         let layers = v["layers"].as_array()?.iter().rev().map(|l| Some(Layer { layer: l["layer"].as_u64()? as u32,
             steps: l["steps"].as_array()?.iter().map(|s| Some((s[0].as_u64()? as usize, s[1].as_array()?.iter().map(nums).collect()))).collect::<Option<_>>()?, picture: picture(l, opacity) })).collect::<Option<_>>()?;
-        let marks = v["marks"].as_array().into_iter().flatten().filter_map(|m| {
+        let hands: Vec<Hand> = v["marks"].as_array().into_iter().flatten().filter_map(|m| Some(Hand { part: m["pad"].as_str()?.into(), say: m["touch"].as_str()?.into(), c: m["c"].as_f64(), more: m["more"] == true, volts: m["volts_at"].as_f64() })).collect();
+        let hand = ["c", "volts", "volts_wet"].map(|k| v["touch"][k].as_f64().unwrap_or(0.0));
+        let marks = v["marks"].as_array().into_iter().flatten().filter(|m| m["touch"].is_null()).filter_map(|m| {
             let pad = || m["pad"].as_str().unwrap_or("").to_string();
             let what = if m["fault"] == true { What::Fault(pad()) } else if let Some(o) = m["over"].as_f64() { What::Over(pad(), o, m["limit"].as_f64()?, m["unit"].as_str()?.into()) } else if let Some(p) = m["peak"].as_f64() { What::Peak(p) } else if let Some(c) = m["celsius"].as_f64() { What::Part(pad(), c) } else if m["source"] == true { What::Source(pad()) } else { What::Load(pad(), m["volts"].as_f64()?, m["amps"].as_f64()?) };
             Some(Mark { at: (m["at"][0].as_f64()? as f32, m["at"][1].as_f64()? as f32), what, over: m["over_wire"] == true })
         }).collect();
-        let kind = match v["kind"].as_str()? { "voltage" => Kind::Voltage, "current" => Kind::Current, "temperature" => Kind::Temperature, _ => return None };
-        let m = Map { net: v["net"].as_str()?.into(), case: v["case"].as_str().unwrap_or("").into(), kind, opacity, air: v["ambient_c"].as_f64().unwrap_or(0.0), steps: v["steps"].as_array()?.iter().filter_map(Value::as_f64).collect(), ticks: v["ticks"].as_array().into_iter().flatten().filter_map(|t| Some((t[0].as_f64()?, t[1].as_f64()? as f32))).collect(), dark: colours("dark"), light: colours("light"), layers, marks, amps: v["unit"] == "A", main: v["main"] == true, sheet: v["sheet"].is_string(), raw: if kind == Kind::Temperature || v["sheet"].is_string() { String::new() } else { let mut r = v.clone(); if let Some(o) = r.as_object_mut() { o.remove("sheets"); } r.to_string() },
+        let kind = match v["kind"].as_str()? { "voltage" => Kind::Voltage, "current" => Kind::Current, "touch" => Kind::Touch, "temperature" => Kind::Temperature, _ => return None };
+        let m = Map { hands, hand, net: v["net"].as_str()?.into(), case: v["case"].as_str().unwrap_or("").into(), kind, opacity, air: v["ambient_c"].as_f64().unwrap_or(0.0), steps: v["steps"].as_array()?.iter().filter_map(Value::as_f64).collect(), ticks: v["ticks"].as_array().into_iter().flatten().filter_map(|t| Some((t[0].as_f64()?, t[1].as_f64()? as f32))).collect(), dark: colours("dark"), light: colours("light"), layers, marks, amps: v["unit"] == "A", main: v["main"] == true, sheet: v["sheet"].is_string(), raw: if kind == Kind::Temperature || v["sheet"].is_string() { String::new() } else { let mut r = v.clone(); if let Some(o) = r.as_object_mut() { o.remove("sheets"); } r.to_string() },
             inner: v["layers"].as_array().into_iter().flatten().any(|l| !matches!(l["name"].as_str(), Some("F.Cu" | "B.Cu") | None)), // i18n-ok: KiCad's layer names
             sheets: v["sheets"].as_array().into_iter().flatten().filter_map(|s| Some((s["sheet"].as_str()?.to_string(), Rc::new(Map::read(s)?)))).collect() };
         (!m.steps.is_empty() && m.dark.len() == m.steps.len() && m.light.len() == m.steps.len()).then_some(m)
@@ -50,7 +54,7 @@ impl Map {
             .map(|r| r.chunks_exact(2).fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]))
     }
     fn colours(&self, light: bool) -> &[u32] { if light { &self.light } else { &self.dark } }
-    pub fn value(&self, v: f64) -> String { match self.kind { Kind::Voltage => unit(v, "V"), Kind::Current if self.amps => unit(v, "A"), Kind::Current => format!("{} A/mm²", three(v)), Kind::Temperature => format!("{} °C", three(v)) } } // i18n-ok: a value with its unit
+    pub fn value(&self, v: f64) -> String { match self.kind { Kind::Voltage | Kind::Touch => unit(v, "V"), Kind::Current if self.amps => unit(v, "A"), Kind::Current => format!("{} A/mm²", three(v)), Kind::Temperature => format!("{} °C", three(v)) } } // i18n-ok: a value with its unit
     pub fn mark(&self, m: &Mark) -> String {
         match &m.what {
             What::Source(pad) => pad.clone(),
@@ -64,10 +68,21 @@ impl Map {
     }
     /// What its colours are of.
     fn title(&self) -> String {
-        tf(match self.kind { Kind::Voltage if !self.case.is_empty() => "gpui.mgmt.cases.at", Kind::Voltage => "gpui.mgmt.power.map.lost", Kind::Current if self.amps => "gpui.mgmt.cases.wires", Kind::Current => "gpui.mgmt.power.map.density", Kind::Temperature => "gpui.mgmt.power.map.temperature" }, &[])
+        tf(match self.kind { Kind::Touch => "gpui.mgmt.touch.title", Kind::Voltage if !self.case.is_empty() => "gpui.mgmt.cases.at", Kind::Voltage => "gpui.mgmt.power.map.lost", Kind::Current if self.amps => "gpui.mgmt.cases.wires", Kind::Current => "gpui.mgmt.power.map.density", Kind::Temperature => "gpui.mgmt.power.map.temperature" }, &[])
+    }
+    /// What can be touched, as words: the parts not to, those to be careful with, and how many are fine or not known.
+    fn touching(&self) -> Vec<(String, bool)> {
+        let of = |say: &[&str]| -> Vec<String> { self.hands.iter().filter(|h| say.contains(&h.say.as_str())).map(|h| match h.c { Some(c) if h.say != "volts" => format!("{} {} {c:.0} °C", h.part, if h.more { ">" } else { "≈" }), _ => format!("{} {}", h.part, unit(h.volts.unwrap_or(0.0), "V")) }).collect() }; // i18n-ok: a part and a value with its unit
+        let count = |say: &str| self.hands.iter().filter(|h| h.say == say).count() as u64;
+        let mut out = vec![];
+        for (say, key, bad) in [(&["volts", "hot"][..], "gpui.mgmt.touch.no", true), (&["near"][..], "gpui.mgmt.touch.near", false)] { let v = of(say); if !v.is_empty() { out.push((tf(key, &[("what", super::mgmt_power::few(&v).into())]), bad)) } }
+        for (say, key) in [("ok", "gpui.mgmt.touch.ok"), ("unknown", "gpui.mgmt.touch.unknown")] { if count(say) > 0 { out.push((tf(key, &[("n", count(say).into())]), false)) } }
+        if self.hands.iter().any(|h| h.more) { out.push((tf("gpui.mgmt.touch.melts", &[]), true)) }
+        out
     }
     /// The marks as words, what is wrong first: each with whether it is.
     pub fn words(&self) -> Vec<(String, bool)> {
+        if self.kind == Kind::Touch { return self.touching() }
         let rank = |m: &Mark| match m.what { What::Fault(_) => 0, What::Over(..) => 1, What::Source(_) => 2, What::Peak(_) => 3, _ => 4 };
         let mut all: Vec<&Mark> = self.marks.iter().filter(|m| !m.over && !matches!(m.what, What::Peak(_))).collect();
         all.sort_by_key(|m| rank(m));
@@ -129,6 +144,8 @@ pub fn got(app: &mut Backplane, v: &Value) {
     let st = &mut app.screens.mgmt.power_map;
     let Some(Want { net, case, kind }) = &st.want else { return };
     if v["ok"] == true {
+        // (a film stands until the map that takes its place is here)
+        if app.screens.mgmt.power_steps.is_some() && r["case"] == case.as_str() { app.screens.mgmt.power_film = None }
         if r["net"] == net.as_str() && r["case"].as_str().unwrap_or("") == case && r["kind"] == kind.as_str() && r["project"] == project.as_str() { st.map = Map::read(r).map(Rc::new); }
         return
     }
@@ -140,6 +157,10 @@ pub fn shown(m: &super::mgmt::Mgmt, key: &str) -> Option<Rc<Map>> { if m.peek()[
 
 /// The map for SexyRendr to put on the board's own copper: a net's or a case's, while the Power panel is open beside it.
 pub fn solid(m: &super::mgmt::Mgmt) -> Option<Rc<Map>> { m.power_map.map.as_ref().filter(|x| m.peek()["open"] == "power" && !x.raw.is_empty()).cloned() }
+/// The legend of a circuit at work.
+pub fn run_ticks(r: &crate::viewers::heatfilm::Run) -> Vec<(f32, String)> { apart(r.ticks.iter().map(|(v, at)| (*at, if r.volts { unit(*v, "V") } else { format!("{} A/mm²", three(*v)) })).collect(), 0.2) } // i18n-ok: a value with its unit
+impl State { /// The map asked for is the one on show.
+    pub fn here(&self) -> bool { self.want.as_ref().zip(self.map.as_ref()).is_some_and(|(w, m)| w.case == m.case && w.net == m.net && match m.kind { Kind::Voltage => "voltage", Kind::Current => "current", Kind::Touch => "touch", Kind::Temperature => "temperature" } == w.kind) } }
 /// The numbers of a scale that stand at least `gap` of it apart; its two ends come first.
 fn apart(all: Vec<(f32, String)>, gap: f32) -> Vec<(f32, String)> {
     let Some(end) = all.last().map(|t| t.0) else { return all };
@@ -161,7 +182,7 @@ pub fn bar(map: &Map, light: bool) -> AnyElement {
         .child(div().relative().w_full().max_w(px(560.)).h(px(26.)).child(ramp).children(ticks))
         // a row of one height: SexyRendr's window above it must not change its size with the words
         .child(div().h(tall * 2.).line_height(tall).overflow_hidden().flex().flex_wrap().gap_x_4().children(words))
-        .child(div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(if map.inner { format!("{} {}", tf("gpui.mgmt.power.map.through", &[]), tf("gpui.mgmt.power.map.outer", &[])) } else { tf("gpui.mgmt.power.map.through", &[]) })).into_any_element() // i18n-ok: two sentences of the catalog
+        .child(div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(if map.kind == Kind::Touch { tf("gpui.mgmt.touch.note", &[("c", format!("{:.0}", map.hand[0]).into()), ("v", format!("{:.0}", map.hand[1]).into()), ("wet", format!("{:.0}", map.hand[2]).into())]) } else if map.inner { format!("{} {}", tf("gpui.mgmt.power.map.through", &[]), tf("gpui.mgmt.power.map.outer", &[])) } else { tf("gpui.mgmt.power.map.through", &[]) })).into_any_element() // i18n-ok: two sentences of the catalog
 }
 
 /// The map tessellated for one zoom and canvas, each step of each layer a path; a camera that only moved paints the same ones moved.

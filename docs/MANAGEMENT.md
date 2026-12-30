@@ -121,7 +121,7 @@ Volts and watts lost in the board's copper, a row a net (`kicad/powerpanel.rs`; 
 loss_w, most_loaded: {what, amps, limit_amps, loss_w}, load, over, warnings, copper_c, plating_um, was?, change?}], heat, cases, thermal,
 versions: [{rev, label, at}], against}`
 
-- `starts` is the head of the panel, "What do you want to see?": the simulations in plain words, always the same five, `[{id: fault | voltage |
+- `starts` is the head of the panel, "What do you want to see?": the simulations in plain words, always the same six, `[{id: run (a case that ran over time, `kicad-sim.md`) | fault | voltage |
   current | heat | film, state, case?, net?, kind?, ask?, past?, c?, part?, tone?}]`. `ready`: a press shows `case`, `net` or (neither) the whole board
   by `kind`: the fault past the most limits, the healthy circuit (else the most loaded net), the board's temperature, the film. `ask`: nothing
   was simulated yet, and a press sends the agent the request it names (`cases`, `heat`, or `nets`, the panel's own `ask`). `working`: a press is kept, its entry lit,

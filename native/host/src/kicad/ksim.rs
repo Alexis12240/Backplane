@@ -554,7 +554,10 @@ impl Sim<'_> {
             let from = time[keep[0]];
             // (a part with one pad on a net, or none, is a hole or a mark)
             let still: Vec<&String> = b.refs.iter().filter(|r| !r.is_empty() && !has.contains(*r) && b.pads.iter().filter(|p| p.name.rsplit_once('.').is_some_and(|x| x.0 == r.as_str())).count() > 1).collect();
-            case["run"] = json!({"at": keep.iter().map(|k| kw::round_sig(time[*k] - from, 6)).collect::<Vec<_>>(), "still": still,
+            // (what a part turns into heat is the mean of the stretch, every point of it and not only the instants kept)
+            let mut watts = std::collections::BTreeMap::<&str, f64>::new();
+            for (pad, net, i) in &flow { if let (Some((r, _)), Some(v)) = (pad.rsplit_once('.'), volts.get(net)) { *watts.entry(r).or_default() += super::cases_run::mean(&time, &v.iter().zip(i).map(|(v, i)| v * i).collect::<Vec<_>>()) } }
+            case["run"] = json!({"watts": watts.into_iter().map(|(r, w)| (r.to_string(), json!(kw::round_sig(w, 5)))).collect::<serde_json::Map<_, _>>(), "at": keep.iter().map(|k| kw::round_sig(time[*k] - from, 6)).collect::<Vec<_>>(), "still": still,
                 "nets": volts.iter().map(|(n, v)| (n.clone(), keep.iter().map(|k| kw::round_sig(v[*k], 5)).collect())).collect::<serde_json::Map<_, _>>(),
                 "pads": flow.iter().map(|(p, n, i)| json!([p, n, keep.iter().map(|k| kw::round_sig(i[*k], 5)).collect::<Vec<_>>()])).collect::<Vec<_>>()});
         }

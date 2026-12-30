@@ -119,4 +119,9 @@ fn case(name: &str, amps: f64, fault: &[&str]) -> Value {
     let say = t["marks"].as_array().unwrap().iter().map(|m| (m["pad"].as_str().unwrap(), m["touch"].as_str().unwrap())).collect::<Vec<_>>();
     assert_eq!(say, [("U8", "hot"), ("C1", "hot"), ("R1", "ok"), ("U9", "unknown")], "the hottest of its body counts, and heat from a neighbour burns too");
     assert_eq!((&t["marks"][1]["c"], &t["marks"][2]["volts_at"], &t["lights"]), (&json!(57.5), &json!(10.0), &Value::Null));
+    // where the solder melts the film ends, and what was cool then is not what it comes to
+    let mut film = film; film["events"] = json!([{"kind": "melts", "ref": "U8"}]);
+    let t = touch(&c, json!({"marks": [], "lights": {}}), &film);
+    assert!(t["marks"].as_array().unwrap().iter().all(|m| m["more"] == true && m["touch"] != "ok"));
+    assert_eq!((&t["touch"]["melts"], &t["marks"][0]["touch"]), (&json!(true), &json!("hot")));
 }

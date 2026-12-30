@@ -51,3 +51,27 @@ fn cells(f: &Value, k: usize) -> Vec<u8> {
     assert!(f["marks"].as_array().unwrap().iter().any(|m| m["pad"] == "R1" && m["over"] == 0.5), "its worst instant is judged");
     assert!(film(&b, &at(&c, 0), Kind::Voltage).unwrap_err().contains("steady"));
 }
+
+#[test] fn a_part_that_turns_on_and_off_warms_by_its_mean() {
+    // (half the time at 2 W, points where they fall)
+    assert!((mean(&[0.0, 0.1, 0.5, 0.5, 1.0], &[2.0, 2.0, 2.0, 0.0, 0.0]) - 1.0).abs() < 1e-9);
+    assert_eq!((mean(&[0.0], &[3.0]), mean(&[], &[])), (3.0, 0.0));
+    let case = json!({"nets": {"A": 5.0, "G": 0.0}, "pads": [["R1.1", "A", 1.0], ["R1.2", "G", -1.0]], "run": {"at": [0.0, 1.0], "watts": {"R1": 0.5}, "nets": {"A": [5.0, -70.0], "G": [0.0, 0.0]}}});
+    assert_eq!(cases::heat(&case, &cases::Solved::default()).0, vec![("R1".to_string(), 0.5)]);
+    // a hand meets the most it comes to, not what it is at the instant shown
+    let t = cases::touch(&case, json!({}), &json!({"parts": {"R1": [30.0]}}));
+    assert_eq!((t["marks"][0]["touch"].as_str(), t["marks"][0]["volts_at"].as_f64()), (Some("volts"), Some(70.0)));
+}
+
+#[test] fn copper_solved_once_and_added_up_is_what_each_instant_solved_by_itself_is() {
+    let (b, c) = (shared::board(), ran());
+    let states = [at(&c, 1), at(&c, 2)];
+    let peak = |f: &[&super::super::copper::Field], kind| map::draw_circuit(f, kind, Range::of(f.iter().copied()))["peak"].as_f64().unwrap();
+    for (state, sum) in states.iter().zip(cases::solve_run(&b, &states)) {
+        let alone = cases::solve(&b, state);
+        for kind in Kind::ALL {
+            let (a, z) = (peak(&alone.fields().collect::<Vec<_>>(), kind), peak(&sum.iter().collect::<Vec<_>>(), kind));
+            assert!((a - z).abs() < 0.02 * a, "{} {a} {z}", kind.name());
+        }
+    }
+}

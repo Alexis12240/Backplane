@@ -585,6 +585,7 @@ fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
         totalRadiance = mix(totalRadiance, totalRadiance * 0.62 + rtInd, uLight.screenParams.w);
     }
 
-    totalRadiance += base * (glow * 7.0); // LAMP_LIGHT
+    // (field.wgsl's lampColour and LAMP_LIGHT)
+    totalRadiance += base * base / max(max(base.r, max(base.g, base.b)), 0.001) * (glow * 5.0);
     return vec4<f32>(max(totalRadiance * exposureScale, vec3<f32>(0.0)), 1.0);
 }

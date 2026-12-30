@@ -960,7 +960,7 @@ fn cs_main(@builtin(global_invocation_id) gid : vec3<u32>) {
 
     for (var bounce = 0; bounce < maxBounces; bounce = bounce + 1) {
         let dim = u32(bounce) * 8u;
-        radiance += throughput * surf.albedo * (surf.glow * LAMP_LIGHT);
+        radiance += throughput * lampColour(surf.albedo) * (surf.glow * LAMP_LIGHT);
         // 1. Direct Lighting (NEE) via real BVH shadow rays
         if (!isHdri) {
             if (bounce == 0) {

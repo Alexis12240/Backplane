@@ -355,7 +355,7 @@ fn film(pro: &str, case: &str) -> Result<Arc<String>, String> {
     let bytes = std::fs::read(&pcb).map_err(|e| e.to_string())?;
     let b = extract::pcb(&bytes).ok_or("the board is being saved")?;
     let mut v = thermal::film(&bytes, &b, &ask)?;
-    if !case.is_empty() { v["case"] = json!(case) }
+    if let Some((c, _)) = of { v["case"] = json!(case); if c["run"]["watts"].is_object() { v["mean_of"] = c["run"]["at"].as_array().and_then(|a| a.last()).cloned().unwrap_or_default() } }
     v["of"] = w.warm.row["id"].clone();
     let text = Arc::new(v.to_string());
     if stamp == w.stamp {
@@ -504,7 +504,7 @@ async fn work(home: PathBuf, pro: String, cli: String, was: String) -> Option<(S
         let mut v = data(&pcb, rows, hot, sims, &past, &against);
         v["thermal"] = warm.row.clone();
         // with the air's temperature known, a case can be seen warming too
-        if warm.map.is_some() { for r in v["cases"]["rows"].as_array_mut().into_iter().flatten() { if r["run"].is_null() && r["parts"].as_array().is_some_and(|p| p.iter().any(|p| p["watts"].as_f64() > Some(1e-6))) { r["film"] = json!(true) } } }
+        if warm.map.is_some() { for r in v["cases"]["rows"].as_array_mut().into_iter().flatten() { if r["parts"].as_array().is_some_and(|p| p.iter().any(|p| p["watts"].as_f64() > Some(1e-6))) { r["film"] = json!(true) } } }
         let base = v["cases"]["rows"].as_array().into_iter().flatten().find(|r| r["base"] == true).and_then(|r| r["case"].as_str()).map(String::from);
         for r in v["cases"]["rows"].as_array_mut().into_iter().flatten() { r["steps"] = cases::steps(r, base.as_deref()); }
         if later { v["cases"]["working"] = json!(kept.len()) }

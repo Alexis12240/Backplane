@@ -5,7 +5,9 @@
 
 // How much light a lamp at full brightness gives, against its own colour in the studio's light. Not a measurement: the eye's
 // range is far more than a screen's, and this is where it reads as lit.
-const LAMP_LIGHT : f32 = 7.0;
+const LAMP_LIGHT : f32 = 5.0;
+// Lit from within, a coloured body gives off a deeper colour than it shows by day: the light has gone through it.
+fn lampColour(c : vec3<f32>) -> vec3<f32> { return c * c / max(max(c.r, max(c.g, c.b)), 0.001); }
 
 struct Field {
     inv    : mat4x4<f32>, // from the world to the assembly
