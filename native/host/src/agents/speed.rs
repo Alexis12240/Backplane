@@ -114,7 +114,14 @@ pub fn how(info: &Value, provider: &str, model: &str, mode: &str) -> How {
     }
 }
 /// Claude's `--settings` value: fast mode on or off, said every time, so the person's own saved `/fast` never makes a Normal thread fast.
-pub fn claude_settings(mode: &str) -> String { format!("{{\"fastMode\":{}}}", mode == "fast") }
+/// `design`: a hardware thread's list of Claude Code's own skills has their names without their descriptions (6 thousand characters on every request, more
+/// than KiStack's eleven): each can still be asked for by name. `skillOverrides`, code.claude.com/docs/en/settings-reference.
+pub fn claude_settings(mode: &str, design: bool) -> String {
+    let mut v = serde_json::json!({"fastMode": mode == "fast"});
+    if design { v["skillOverrides"] = NAME_ONLY.iter().map(|k| (k.to_string(), Value::from("name-only"))).collect::<serde_json::Map<_, _>>().into() }
+    v.to_string()
+}
+const NAME_ONLY: [&str; 13] = ["claude-api", "code-review", "dataviz", "fewer-permission-prompts", "init", "keybindings-help", "loop", "plugin-authoring", "run", "security-review", "simplify", "update-config", "workflow-authoring"];
 
 /// The modes `info` says now (the hub's detected models info, or the built-in one), cached as `Arc<Value>`.
 pub fn info_now_arc() -> std::sync::Arc<Value> { crate::settings::models::info_value() }
@@ -161,7 +168,8 @@ mod tests {
         assert_eq!(how(&i, "opencode", "openai/gpt-5", "fast").model.as_deref(), Some("openai/gpt-5-fast"));
         assert_eq!(how(&i, "omp", "openai/gpt-6.1-sol", "fast").args, ["--service-tier", "priority"]);
         assert_eq!(how(&i, "codex", "gpt-6.1-sol", ""), How::default(), "Normal adds nothing");
-        assert_eq!(claude_settings("fast"), r#"{"fastMode":true}"#); assert_eq!(claude_settings(""), r#"{"fastMode":false}"#);
+        assert_eq!(claude_settings("fast", false), r#"{"fastMode":true}"#); assert_eq!(claude_settings("", false), r#"{"fastMode":false}"#);
+        let d: Value = serde_json::from_str(&claude_settings("fast", true)).unwrap(); assert_eq!(d["fastMode"], true); assert_eq!(d["skillOverrides"]["dataviz"], "name-only", "a hardware thread lists Claude Code's own skills by name");
     }
     #[test] fn claude_opus_5_6_versioned_labels_resolve_fast_mode() {
         let mut i = info();

@@ -2957,7 +2957,8 @@ impl Actor {
                 disallowed.push("WebFetch".into());
             }
         }
-        let mut args = rules::claude_args(&rules::ArgsIn { model: &model, session: &session, runtime: &t.runtime, interaction: &t.interaction, prompt: &prompt, dirs: &dirs, effort: &effort, think, plugins: &plugins, mcp_url: &url, mcp_json: &mcp.claude, disallowed: &disallowed, speed, suggest });
+        let design = mcp::hardware(&self.ag, &th).await;
+        let mut args = rules::claude_args(&rules::ArgsIn { model: &model, session: &session, runtime: &t.runtime, interaction: &t.interaction, prompt: &prompt, dirs: &dirs, effort: &effort, think, plugins: &plugins, mcp_url: &url, mcp_json: &mcp.claude, disallowed: &disallowed, speed, suggest, design });
         // the MCP config holds the thread's key, and the system prompt can be ~30 KB: on every platform both go in
         // private run files (0700 dir, 0600 file, removed when the process exits) instead of argv (F-009, #2258)
         let name: String = th.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();

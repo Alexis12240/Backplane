@@ -94,7 +94,7 @@ pub const OPS: &[OpDoc] = &[
         .arg(&[
             req("kind", "board: footprint, pad, track, arc, via, zone, text, shape, net; schematic: symbol, wire, label, text, junction, no_connect, sheet (see {describe: \"kinds\"})"),
             k("ref", "reference(s): \"R3\", \"C*\", [\"R1\", \"R2\"]"), k("near", "[x, y, radius] in mm"), SHEET,
-            k("fields", "true: add a part's fields"), k("raw", "true: KiCad's own items instead of rows"), k("limit", "rows at most (200)"),
+            k("fields", "true: add a part's fields"), k("raw", "true: KiCad's own items instead of rows"), k("ids", "true: each part's uuid too (kicad_ipc needs it; ops here take references)"), k("limit", "rows at most (200)"),
             k("<row key>", "any key of the kind's row matches it: text takes * and ?, a list is any-of"),
         ], false)
         .ex(&[r#"{"find": {"kind": "footprint", "ref": "C*", "fields": true}}"#, r#"{"find": {"kind": "track", "net": "/USB_D+", "layer": "F.Cu"}}"#])
@@ -473,7 +473,7 @@ fn topic(t: &str, board: Option<bool>, caps: Option<&[String]>, extra: &'static 
         "" | "ops" | "all" | "help" | "true" | "*" => {
             let mut stages = Map::new();
             for (stage, what) in STAGES {
-                let rows: Vec<Value> = all(extra).filter(|d| d.stage == *stage && fits(d.on)).map(|d| json!({"op": d.name, "on": d.on.name(), "mode": d.mode.name(), "does": d.summary, "value": d.value})).collect();
+                let rows: Vec<Value> = all(extra).filter(|d| d.stage == *stage && fits(d.on)).map(|d| json!(format!("{} ({}; {}): {} Value: {}", d.name, d.on.name(), d.mode.name(), d.summary, d.value))).collect();
                 if !rows.is_empty() { stages.insert(stage.to_string(), json!({"for": what, "ops": rows})); }
             }
             Ok(json!({

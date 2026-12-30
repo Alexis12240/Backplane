@@ -75,12 +75,16 @@ pub fn claude_env(
 }
 
 /// Claude.args then Hub.agent_args: effort, thinking, plugins and the MCP config follow.
-pub struct ArgsIn<'a> { pub model: &'a str, pub session: &'a str, pub runtime: &'a str, pub interaction: &'a str, pub prompt: &'a str, pub dirs: &'a [String], pub effort: &'a str, #[cfg_attr(not(test), allow(dead_code))] pub think: bool, pub plugins: &'a [String], pub mcp_url: &'a str, /** the --mcp-config JSON (mcpx gen::claude); empty: Backplane's own and pcbparts */ pub mcp_json: &'a str, /** tools Claude is told not to use */ pub disallowed: &'a [String], /** the speed dial's mode (agents/speed.rs): "fast" turns Claude Code's fast mode on */ pub speed: &'a str, /** ask Claude Code for the prompt_suggestion line after each turn (present/suggest.rs) */ pub suggest: bool }
+pub struct ArgsIn<'a> { pub model: &'a str, pub session: &'a str, pub runtime: &'a str, pub interaction: &'a str, pub prompt: &'a str, pub dirs: &'a [String], pub effort: &'a str, #[cfg_attr(not(test), allow(dead_code))] pub think: bool, pub plugins: &'a [String], pub mcp_url: &'a str, /** the --mcp-config JSON (mcpx gen::claude); empty: Backplane's own and pcbparts */ pub mcp_json: &'a str, /** tools Claude is told not to use */ pub disallowed: &'a [String], /** the speed dial's mode (agents/speed.rs): "fast" turns Claude Code's fast mode on */ pub speed: &'a str, /** ask Claude Code for the prompt_suggestion line after each turn (present/suggest.rs) */ pub suggest: bool, /** a hardware thread: Claude Code's own extras stay out of every request (`DESIGN_DENY`, speed.rs `claude_settings`) */ pub design: bool }
+/// Claude Code tools a hardware thread is not given. Their definitions ride in full on every request (15 thousand characters together, a quarter of a
+/// board turn's fixed part) and Backplane has its own way for each: threads and delegation for `Workflow`, `ListAgents` and `SendMessage` (the prompt
+/// already forbids provider-native subagents), `work_run` and `wake_on` for `ScheduleWakeup`, the thread's review cards for `ReportFindings`.
+pub const DESIGN_DENY: [&str; 5] = ["Workflow", "ReportFindings", "ListAgents", "SendMessage", "ScheduleWakeup"];
 pub fn claude_args(a: &ArgsIn) -> Vec<String> {
     let s = |x: &str| x.to_string();
     let mut v: Vec<String> = ["-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages", "--permission-mode"].iter().map(|x| s(x)).collect();
     v.push(s(permission(a.runtime, a.interaction)));
-    v.push(s("--disallowedTools")); v.push(std::iter::once("Agent,Task".to_string()).chain(a.disallowed.iter().cloned()).collect::<Vec<_>>().join(","));
+    v.push(s("--disallowedTools")); v.push(std::iter::once("Agent,Task".to_string()).chain(a.design.then_some(DESIGN_DENY).into_iter().flatten().map(str::to_string)).chain(a.disallowed.iter().cloned()).collect::<Vec<_>>().join(","));
     v.push(s("--append-system-prompt")); v.push(s(a.prompt));
     if !(a.runtime == "full-access" && a.interaction == "default") && !a.runtime.is_empty() { v.extend(["--permission-prompt-tool", "stdio"].iter().map(|x| s(x))); }
     if !a.model.is_empty() { v.push(s("--model")); v.push(s(a.model)); }
@@ -94,7 +98,7 @@ pub fn claude_args(a: &ArgsIn) -> Vec<String> {
     v.push(s("--thinking-display")); v.push(s("summarized"));
     if a.suggest { v.push(s("--prompt-suggestions")); v.push(s("true")); }
     for d in a.plugins { v.push(s("--plugin-dir")); v.push(s(d)); }
-    v.push(s("--settings")); v.push(super::speed::claude_settings(a.speed));
+    v.push(s("--settings")); v.push(super::speed::claude_settings(a.speed, a.design));
     v.push(s("--strict-mcp-config"));
     v.push(s("--mcp-config")); v.push(if a.mcp_json.is_empty() { mcp_config(a.mcp_url) } else { a.mcp_json.to_string() });
     v
@@ -291,7 +295,7 @@ pub fn rules_agent(block: &str, text: &str) -> String { if block.is_empty() { te
 mod tests {
     #[test] fn claudes_mcp_key_is_in_a_private_file_not_argv() {
         let canary = "CANARY0123456789abcdef"; let url = format!("http://127.0.0.1:9/mcp/t1.2?k={canary}");
-        let mut a = claude_args(&ArgsIn { model: "", session: "", runtime: "auto", interaction: "default", prompt: "P", dirs: &[], effort: "", think: false, plugins: &[], mcp_url: &url, mcp_json: "", disallowed: &[], speed: "", suggest: false });
+        let mut a = claude_args(&ArgsIn { model: "", session: "", runtime: "auto", interaction: "default", prompt: "P", dirs: &[], effort: "", think: false, plugins: &[], mcp_url: &url, mcp_json: "", disallowed: &[], speed: "", suggest: false, design: false });
         assert!(a.iter().any(|x| x.contains(canary)), "inline before it is moved");
         let g = crate::plat::tmp::dir("f009"); let d = g.join("mcp"); // a fresh subfolder: mcp_to_file makes it 0700 itself
         let f = mcp_to_file(&mut a, &d, "t1-2.mcp.json").unwrap().expect("moved");
@@ -376,10 +380,11 @@ mod tests {
     }
     #[test] fn modes_map_to_claudes_permission_flags() {
         assert_eq!(permission("full-access", "default"), "bypassPermissions"); assert_eq!(permission("approval-required", "default"), "default"); assert_eq!(permission("full-access", "plan"), "plan");
-        let mk = |m: &'static str, s: &'static str, r: &'static str| ArgsIn { model: m, session: s, runtime: r, interaction: "default", prompt: "P", dirs: &[], effort: "", think: false, plugins: &[], mcp_url: "http://u", mcp_json: "", disallowed: &[], speed: "", suggest: false };
+        let mk = |m: &'static str, s: &'static str, r: &'static str| ArgsIn { model: m, session: s, runtime: r, interaction: "default", prompt: "P", dirs: &[], effort: "", think: false, plugins: &[], mcp_url: "http://u", mcp_json: "", disallowed: &[], speed: "", suggest: false, design: false };
         let a = claude_args(&mk("opus", "S", "full-access")); assert!(!a.contains(&"--permission-prompt-tool".to_string())); assert_eq!(&a[a.len() - 11..a.len() - 7], ["--model", "opus", "--resume", "S"], "the thinking display's two words sit after the session");
         assert!(a.windows(2).any(|w| w == ["--thinking-display", "summarized"]), "the CLI's own summary of the thought, whatever the dial says (an off dial's default display ships the block empty: the turn reads as silence)");
         assert_eq!(&a[a.len() - 5..a.len() - 3], ["--settings", r#"{"fastMode":false}"#], "Normal says fast mode off, whatever the person's own settings saved");
+        let mut d = mk("opus", "", "full-access"); d.design = true; let da = claude_args(&d); assert!(da.windows(2).any(|w| w[0] == "--disallowedTools" && w[1].starts_with("Agent,Task,Workflow,")), "{da:?}");
         let mut f = mk("opus", "", "full-access"); f.speed = "fast"; let fa = claude_args(&f); assert_eq!(fa[fa.len() - 4], r#"{"fastMode":true}"#);
         assert!(claude_args(&mk("", "", "auto")).windows(2).any(|w| w == ["--permission-prompt-tool", "stdio"]));
         let mut x = mk("", "", "full-access"); let dirs = vec!["/k".to_string(), "/h/attachments".to_string()]; x.dirs = &dirs; x.effort = "high"; x.think = true; x.plugins = &dirs[..1];

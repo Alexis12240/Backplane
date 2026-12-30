@@ -37,6 +37,7 @@ runtime's own demo boards. Never on a person's project, and only with their go (
   arms, scoring by KiCad's DRC); `docs/kicad-route-bench.md` has the cases, the numbers and how to run it.
 - `create_e2e.sh HUB RUNTIME [PORT]`: `kicad_edit`'s `create` and new sheets against a real KiCad, no model: a hub of its own, a project built from an
   empty folder (`create_e2e.py`: schematic, two sheets, board, every refusal, `kicad-cli sch erc` and `pcb drc`), last line `PASS n checks`.
+- `replay.py`, `replay_design.json`: what a design turn costs in context with no model and no account (below).
 - `bench.py`: `ref` (the references), `e2e` (each task as one `kicad_edit` call must equal the reference), `run`
   (real turns; a line per run in `WORK/results.jsonl`), `table`.
 
@@ -60,3 +61,25 @@ What is measured, from the CLI's own `result` line: context tokens (input + cach
 turn's requests: what the model read), output tokens, tool calls, wall seconds and the CLI's cost figure. A turn's
 context is roughly its requests times the 40 thousand tokens every request carries, so the count of requests is what
 moves it.
+
+## Without a model
+
+How long the prompt, the tool definitions and the tool answers are is ours to change, and measuring it needs no model
+turn. `replay.py serve` stands in for the Messages API on 127.0.0.1 and answers the real `claude` with the tool calls
+of a script; the CLI, the hub, its prompt, its tools and KiCad are the real ones. The same calls before and after a
+change show what the change does. `replay_design.json` is a whole design turn of 22 requests: skills read, a USB-C
+climate board drawn, imported, placed, routed and rendered.
+
+```sh
+python3 test/kipc_bench/replay.py serve 4900 $W/cap/before test/kipc_bench/replay_design.json &
+# a `claude` that talks to it: a script that runs the real CLI with a scratch HOME (no sign-in is read)
+printf '#!/bin/sh\nexec env -u CLAUDE_CONFIG_DIR HOME=%s ENABLE_TOOL_SEARCH=true ANTHROPIC_BASE_URL=http://127.0.0.1:4900 ANTHROPIC_API_KEY=none %s "$@"\n' \
+  $W/home "$(readlink -f "$(command -v claude)")" > $W/claude-replay; chmod +x $W/claude-replay
+KIPC_BENCH_CLAUDE=$W/claude-replay KIPC_BENCH_THREAD_MODEL=claude-opus-5-6 bun test/kipc_bench/hub.mjs HUB $RT 3861 $W/before &
+mkdir -p $W/before/runs/replay && bun test/kipc_bench/turn.mjs $W/before $W/before/runs/replay "Design a small USB-C climate sensor board."
+python3 test/kipc_bench/replay.py report $W/cap/before $W/cap/after
+```
+
+Name the real CLI by its full path in that script: `claude` on the hub's PATH is this folder's wrapper, which would
+call itself without end. Tokens are estimated from characters (3.6 a token), so read the difference, not the figure.
+How many calls a model makes, and whether its board is right, only `bench.py run` says.
