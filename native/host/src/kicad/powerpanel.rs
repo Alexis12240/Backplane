@@ -314,6 +314,8 @@ fn case_rows(pcb: &str, kept: &[Value], sch: &str, had: &Cases) -> Option<(Vec<V
 
 /// The sizes as text, in order: what the temperature was worked out with.
 fn told(sizes: &HashMap<String, thermal::bodies::Size>) -> String { let mut v: Vec<String> = sizes.iter().map(|(r, s)| format!("{r} {:.2} {:.2} {:.2} {:.1}", s.sides.0, s.sides.1, s.high, s.volume)).collect(); v.sort(); v.join(",") }
+/// What the film of a run is of: the board as it stands and the case. Not the temperature, which is worked out anew as the parts' models are read.
+fn run_of(stamp: &impl std::fmt::Debug, case: &Value) -> Value { json!(ks::digest(&format!("{stamp:?} {case}"))) }
 /// A case that ran, played on the board (cases_run::film), as JSON text; kept until the board or the cases change.
 fn run_film(pro: &str, case: &str, kind: Kind) -> Result<Arc<String>, String> {
     type Last = Option<((String, String), Arc<String>)>;
@@ -325,7 +327,9 @@ fn run_film(pro: &str, case: &str, kind: Kind) -> Result<Arc<String>, String> {
     let key = (pro.to_string(), ks::digest(&format!("{stamp:?} {} {c}", kind.name())));
     if let Some((_, f)) = last.as_ref().filter(|l| l.0 == key) { return Ok(f.clone()) }
     let b = std::fs::read(&pcb).ok().and_then(|t| extract::pcb(&t)).ok_or("the board is being saved")?;
-    let text = Arc::new(cases_run::film(&b, c, kind)?.to_string());
+    let mut v = cases_run::film(&b, c, kind)?;
+    v["of"] = run_of(&stamp, c);
+    let text = Arc::new(v.to_string());
     *last = Some((key, text.clone()));
     Ok(text)
 }
@@ -512,6 +516,7 @@ async fn work(home: PathBuf, pro: String, cli: String, was: String) -> Option<(S
         if warm.map.is_some() { for r in v["cases"]["rows"].as_array_mut().into_iter().flatten() { if r["parts"].as_array().is_some_and(|p| p.iter().any(|p| p["watts"].as_f64() > Some(1e-6))) { r["film"] = json!(true) } } }
         let base = v["cases"]["rows"].as_array().into_iter().flatten().find(|r| r["base"] == true).and_then(|r| r["case"].as_str()).map(String::from);
         for r in v["cases"]["rows"].as_array_mut().into_iter().flatten() { r["steps"] = cases::steps(r, base.as_deref()); }
+        for r in v["cases"]["rows"].as_array_mut().into_iter().flatten() { if r["run"].is_object() { if let Some(c) = kept.iter().find(|c| c["case"] == r["case"]) { r["run"]["of"] = run_of(&stamp, c); } } }
         if later { v["cases"]["working"] = json!(kept.len()) }
         if !pcb.is_empty() { v["starts"] = starts(&v) }
         worked().lock().unwrap().insert(p, Worked { stamp, made, warm, kept: if later { vec![] } else { kept }, cases, then: old.unwrap_or_default(), begun: true });

@@ -261,13 +261,20 @@ fn film_on_top(app: &mut Backplane, case: &str) {
     film_asked(app, case);
     let _ = app.tx.try_send(Command::Rpc("mgmt.power.film".into(), Secret(json!({"project": app.screens.mgmt.project, "case": case})), "power-film"));
 }
+/// What a film is of, by the panel's data: a run (`runs`), of its case on this board; one of the heat, of the temperature that is out. The temperature is
+/// worked out anew when the 3D view has read a part's model, which does not make a run another.
+fn film_of(d: &Value, case: &str, runs: bool) -> Value {
+    if runs { d["cases"]["rows"].as_array().into_iter().flatten().find(|r| r["case"] == case).map(|r| r["run"]["of"].clone()).unwrap_or_default() } else { d["thermal"]["id"].clone() }
+}
 fn film_asked(app: &mut Backplane, case: &str) {
     app.screens.mgmt.power_run.clear();
-    app.screens.mgmt.power_film = Some((vec![app.screens.mgmt.data("power")["thermal"]["id"].clone()], app.screens.mgmt.project.clone(), None, case.into()));
+    app.screens.mgmt.power_film = Some((vec![film_of(&app.screens.mgmt.data("power"), case, false)], app.screens.mgmt.project.clone(), None, case.into()));
 }
 /// A case that ran over time, played on the board; asked of the hub, and shown when it comes.
 fn run(app: &mut Backplane, case: &str, kind: &str) {
     film_asked(app, case); // (the same way in, and the same way out)
+    let of = film_of(&app.screens.mgmt.data("power"), case, true);
+    if let Some(f) = &mut app.screens.mgmt.power_film { f.0 = vec![of] }
     app.screens.mgmt.power_run = kind.into();
     let _ = app.tx.try_send(Command::Rpc("mgmt.power.run".into(), Secret(json!({"project": app.screens.mgmt.project, "case": case, "kind": kind})), "power-film"));
 }
@@ -405,15 +412,14 @@ pub fn of_part(m: &super::mgmt::Mgmt, part: &str) -> Vec<(String, String, bool)>
 pub fn got_film(app: &mut Backplane, v: &Value, cx: &mut Context<Backplane>) {
     let film = if v["ok"] == true { crate::viewers::heatfilm::Film::read(&v["result"]).map(std::sync::Arc::new) } else { None };
     eprintln!("GPUI_LOG {}", json!({"event": "power_film", "ok": v["ok"], "read": film.is_some(), "error": v["error"]}));
-    let now = app.screens.mgmt.data("power")["thermal"]["id"].clone();
-    let kind = app.screens.mgmt.power_run.clone();
+    let (d, kind) = (app.screens.mgmt.data("power"), app.screens.mgmt.power_run.clone());
     let Some(want) = &mut app.screens.mgmt.power_film else { return };
     // (one asked for since is still to come)
     if film.as_ref().is_some_and(|f| f.case != want.3 || f.run.as_ref().map(|r| if r.volts { "voltage" } else { "current" }).unwrap_or("") != kind) { return }
     // asking can work the temperature out anew, and the film may come before that does
     want.0.push(v["result"]["of"].clone());
     if film.is_none() { app.screens.mgmt.power_film = None; app.screens.mgmt.error = crate::hub::rpc_error(v); return }
-    if want.1 != app.screens.mgmt.project || !want.0.contains(&now) { app.screens.mgmt.power_film = None; return }
+    if want.1 != app.screens.mgmt.project || !want.0.contains(&film_of(&d, &want.3, !kind.is_empty())) { app.screens.mgmt.power_film = None; return }
     want.2 = film;
     // it takes the place of the step before it
     if app.screens.mgmt.power_steps.is_some() { app.screens.mgmt.power_map = Default::default() }
@@ -692,7 +698,7 @@ pub fn body(app: &mut Backplane, d: &Value, light: bool, cx: &mut Context<Backpl
     let sel = app.screens.mgmt.power_sel.clone();
     super::netmap::follow(app, d);
     // a film of what the board no longer is goes
-    if app.screens.mgmt.power_film.as_ref().is_some_and(|f| f.2.is_some() && !f.0.contains(&d["thermal"]["id"])) { app.screens.mgmt.power_film = None }
+    if app.screens.mgmt.power_film.as_ref().is_some_and(|f| f.2.is_some() && !f.0.contains(&film_of(d, &f.3, !app.screens.mgmt.power_run.is_empty()))) { app.screens.mgmt.power_film = None }
     let asked = app.screens.mgmt.power_film.as_ref().is_some_and(|f| f.2.is_none() && f.3.is_empty());
     let heats = case_film(app).map(|c| (c.to_string(), app.screens.mgmt.film().is_some()));
     let heats = heats.as_ref().map(|(c, on)| (c.as_str(), *on));
@@ -749,6 +755,13 @@ mod tests {
     #[test] fn power_a_map_asked_for_goes_to_a_page_that_draws_it() {
         let v = |open: &str| json!({"open": open});
         assert_eq!(["board", "split", "schematic", "3d", "files"].map(|o| (draws(&v(o), false, false), draws(&v(o), true, false), draws(&v(o), false, true))), [(true, true, true), (true, true, true), (false, true, false), (false, false, true), (false, false, false)]);
+    }
+    #[test] fn power_a_run_outlives_a_new_temperature_and_not_a_new_board() {
+        let d = |heat: &str, run: &str| json!({"thermal": {"id": heat}, "cases": {"rows": [{"case": "a"}, {"case": "b", "run": {"of": run}}]}});
+        assert_eq!(film_of(&d("1", "x"), "b", true), film_of(&d("2", "x"), "b", true));
+        assert_ne!(film_of(&d("1", "x"), "b", true), film_of(&d("1", "y"), "b", true));
+        assert_ne!(film_of(&d("1", "x"), "", false), film_of(&d("2", "x"), "", false));
+        assert_eq!(film_of(&d("1", "x"), "gone", true), Value::Null);
     }
     #[test] fn power_an_entry_pressed_too_early_waits_for_its_map() {
         let d = |state: &str| json!({"starts": [{"id": "fault", "state": state}]});

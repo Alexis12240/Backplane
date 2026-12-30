@@ -206,7 +206,7 @@
 "wait": 3000
 },
 {
-"click": "rail:Board"
+"view": "board"
 },
 {
 "wait": 5000
