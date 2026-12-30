@@ -127,6 +127,11 @@ fn parts(case: &Value) -> Vec<(String, f64, f64)> {
     out.sort_by(|a, b| b.2.total_cmp(&a.2));
     out
 }
+/// What heats the board in a case: the watts each part turns into heat (a part that gives power has none), and what each net loses in its copper.
+pub(super) fn heat(case: &Value, r: &Solved) -> (Vec<(String, f64)>, Vec<super::thermal::Spot>) {
+    let spots = r.nets.iter().filter_map(|n| n.1.as_ref().ok()?.1.as_ref()).flat_map(|f| f.spots(super::thermal::FINEST)).collect();
+    (parts(case).into_iter().filter(|p| p.2 > 1e-6).map(|p| (p.0, p.2)).collect(), spots)
+}
 /// A limit read against the case: {what, unit, value, least?, most, source, over}. None when the case has nothing of it.
 fn judge(case: &Value, parts: &[(String, f64, f64)], l: &Value) -> Option<Value> {
     let (what, unit, value, least, most) = if let Some(r) = l["part"].as_str() {

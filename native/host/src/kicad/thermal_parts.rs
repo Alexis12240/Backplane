@@ -8,15 +8,19 @@ use super::super::pcb3d::{geom::{self, Pt, Ring}, Footprint, Side};
 use super::{spread, Spot, K_CU};
 use std::collections::HashMap;
 
-/// How many layers a body is cut into, from the board up.
+/// How many layers a body is cut into, from the board up; and how wide its cells are along the board, mm, and how many at most each way.
 pub const TALL: usize = 6;
+const WIDE: f64 = 0.8;
+const MOST: usize = 7;
+/// The most cells all the bodies of a board may have together: past it every body is cut coarser.
+const CELLS: usize = 40_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind { Electrolytic, Tantalum, Ceramic, Film, Resistor, Magnetic, Plastic, Crystal, Power, Tube, Chip }
-/// What a kind is made of. `up`: W/mK from the board to its top. `holds`: J/m³K, all of it together. `core`: its leads reach the heart of it
+/// What a kind is made of. `up`: W/mK from the board to its top. `side`: W/mK along the board. `holds`: J/m³K, all of it together. `core`: its leads reach the heart of it
 /// (a frame, a foil, end caps), not only its underside. `fails`: °C, typical, from where its kind is known to fail; none when that is not
 /// known of the kind.
-pub struct Stuff { pub up: f64, pub holds: f64, pub core: bool, pub fails: Option<f64> }
+pub struct Stuff { pub up: f64, pub side: f64, pub holds: f64, pub core: bool, pub fails: Option<f64> }
 
 /// Moulding compound, W/mK (TI SPRA953).
 const MOULD: f64 = 0.9;
@@ -51,27 +55,27 @@ impl Kind {
         }
     }
     pub fn stuff(self) -> Stuff {
-        let s = |up, holds, core, fails| Stuff { up, holds, core, fails };
+        let s = |up, side, holds, core, fails| Stuff { up, side, holds, core, fails };
         match self {
-            // the foil goes from end to end of the winding: 100 W/mK along it (Cornell Dubilier). 85 °C: the lower of the usual ratings; life halves every 10 °C
-            Kind::Electrolytic => s(100.0, 2.6e6, true, Some(85.0)),
+            // the foil goes from end to end of the winding: 100 W/mK along it and 1 across, from turn to turn (Cornell Dubilier). 85 °C: the lower of the usual ratings; life halves every 10 °C
+            Kind::Electrolytic => s(100.0, 1.0, 2.6e6, true, Some(85.0)),
             // over 85 °C it no longer stands its rated volts (Vishay 40246)
-            Kind::Tantalum => s(3.0, 2.7e6, true, Some(85.0)),
+            Kind::Tantalum => s(3.0, 3.0, 2.7e6, true, Some(85.0)),
             // barium titanate: 2.9 W/mK, 450 J/kgK (Murata); X7R and C0G go to 125 °C (KEMET)
-            Kind::Ceramic => s(2.9, 2.6e6, false, Some(125.0)),
-            Kind::Film => s(0.3, 1.7e6, true, None),
+            Kind::Ceramic => s(2.9, 2.9, 2.6e6, false, Some(125.0)),
+            Kind::Film => s(0.3, 0.3, 1.7e6, true, None),
             // alumina: 25 W/mK, 800 J/kgK at 3850 kg/m³ (CoorsTek); a thick film stands 155 °C (Vishay CRCW)
-            Kind::Resistor => s(25.0, 3.1e6, true, Some(155.0)),
+            Kind::Resistor => s(25.0, 25.0, 3.1e6, true, Some(155.0)),
             // ferrite: 3.5 to 4.3 W/mK, 1050 J/kgK at 4700 kg/m³ (Fair-Rite), with copper wire
-            Kind::Magnetic => s(4.0, 4.2e6, true, None),
+            Kind::Magnetic => s(4.0, 4.0, 4.2e6, true, None),
             // PBT or nylon, with the contacts' brass in what it holds; nylon 66 stands 105 °C for long (WAGO, UL 746C)
-            Kind::Plastic => s(0.3, 2.0e6, true, Some(105.0)),
-            Kind::Crystal => s(15.0, 2.6e6, false, None),
+            Kind::Plastic => s(0.3, 0.3, 2.0e6, true, Some(105.0)),
+            Kind::Crystal => s(15.0, 15.0, 2.6e6, false, None),
             // mostly the copper of the tab; 125 °C is the most the makers advise for a silicon regulator's inside (TI UA78)
-            Kind::Power => s(150.0, 2.9e6, true, Some(125.0)),
-            Kind::Tube => s(1.0, 0.6e6, true, None),
+            Kind::Power => s(150.0, 150.0, 2.9e6, true, Some(125.0)),
+            Kind::Tube => s(1.0, 1.0, 0.6e6, true, None),
             // moulding compound (900 J/kgK at 1835 kg/m³, OSTI 1328167) and a copper frame; 125 °C as above
-            Kind::Chip => s(MOULD, 1.8e6, true, Some(125.0)),
+            Kind::Chip => s(MOULD, MOULD, 1.8e6, true, Some(125.0)),
         }
     }
     /// How tall a body of this kind is, mm, when no 3D model says: from the short side of its outline.
@@ -91,8 +95,9 @@ pub struct Size { pub sides: (f64, f64), pub high: f64, pub volume: f64 }
 #[derive(Clone, Copy, Debug)]
 pub struct Way { pub from: usize, pub layer: usize, pub at: Pt, pub wk: f64 }
 /// A part on the board. `base`: the outline it covers; `area` mm² of a cut through it, `round` mm about it, `high` mm. `sized`: by its 3D model.
+/// `cells`: how many it is cut into along the board's x and y, each `TALL` high. `k`: W/mK along x, along y and up.
 #[derive(Clone, Debug)]
-pub struct Part { pub name: String, pub kind: Kind, pub back: bool, pub base: Ring, pub area: f64, pub round: f64, pub high: f64, pub sized: bool, pub watts: f64, pub ways: Vec<Way> }
+pub struct Part { pub name: String, pub kind: Kind, pub back: bool, pub base: Ring, pub area: f64, pub round: f64, pub high: f64, pub sized: bool, pub cells: (usize, usize), pub k: [f64; 3], pub watts: f64, pub ways: Vec<Way> }
 
 /// Solder and the spread behind it, W/m²K; the air under a body that stands on its leads or lies on its pads.
 const JOINT: f64 = 4e4;
@@ -103,23 +108,82 @@ const WIRE: (f64, f64) = (0.45, 2.0);
 /// Between a chip's frame and each of its leads is moulding compound: how far (mm), and how much wider than the pad the two face each other.
 /// Set so that an 8-pin SOIC has the 68 K/W from its inside to the board of TI's LM358 (RθJB 67.9).
 const APART: (f64, f64) = (0.115, 2.5);
+/// A die's side as a share of its package's, and how much of the package its frame fills.
+const DIE: f64 = 0.4;
+const FRAME: f64 = 0.5;
 /// Lead alloys are not pure copper, and many are steel under it.
 const K_LEAD: f64 = 0.5 * K_CU;
 
+/// Which way a surface looks. The air rises off the top of a warm one, along its sides, and is held under it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Faces { Up, Down, Side }
+/// A surface that the air touches: its node, m², the W/K between the node and it, and the length that the air's flow goes by, m.
+#[derive(Clone, Copy, Debug)]
+pub struct Skin { pub node: usize, pub area: f64, pub behind: f64, pub faces: Faces, pub long: f64 }
+
 impl Part {
-    /// J/K of one layer.
-    pub fn holds(&self) -> f64 { self.kind.stuff().holds * self.area * self.high * 1e-9 / TALL as f64 }
-    /// W/K between two layers.
-    pub fn between(&self) -> f64 { self.kind.stuff().up * self.area * 1e-6 / (self.high * 1e-3 / TALL as f64) }
-    /// W/K of a layer to the air, with `h` W/m²K: its sides, and the top one's top, which the heat reaches through half of it.
-    pub fn gives(&self, layer: usize, h: f64) -> f64 {
-        let side = h * self.round * self.high * 1e-6 / TALL as f64;
-        if layer + 1 < TALL { return side }
-        side + 1.0 / (1.0 / (h * self.area * 1e-6) + 0.5 / self.between())
+    pub fn count(&self) -> usize { self.cells.0 * self.cells.1 * TALL }
+    /// A cell's place among the part's own, by its column, its row and its layer.
+    pub fn cell(&self, x: usize, y: usize, layer: usize) -> usize { (layer * self.cells.1 + y) * self.cells.0 + x }
+    /// The outline's sides, mm.
+    pub fn sides(&self) -> (f64, f64) { (self.base[2][0] - self.base[0][0], self.base[2][1] - self.base[0][1]) }
+    /// How far its leads go beside the body, mm: to the farthest point that they are soldered at.
+    pub fn reach(&self) -> f64 {
+        let (a, b) = (self.base[0], self.base[2]);
+        self.ways.iter().map(|w| (a[0] - w.at[0]).max(w.at[0] - b[0]).max(0.0).hypot((a[1] - w.at[1]).max(w.at[1] - b[1]).max(0.0))).fold(0.0, f64::max)
     }
-    /// Where its own heat arises: in the middle of a chip or a contact, all through the others.
-    pub fn heat(&self) -> [f64; TALL] {
-        if matches!(self.kind, Kind::Chip | Kind::Power | Kind::Plastic | Kind::Tube) { let mut w = [0.0; TALL]; (w[TALL / 2 - 1], w[TALL / 2]) = (self.watts / 2.0, self.watts / 2.0); w } else { [self.watts / TALL as f64; TALL] }
+    /// The cell of a layer that is nearest to a point of the board.
+    pub fn over(&self, at: Pt, layer: usize) -> usize {
+        let (w, l) = self.sides();
+        let n = |d: f64, side: f64, n: usize| (d / side * n as f64).clamp(0.0, n as f64 - 1.0) as usize;
+        self.cell(n(at[0] - self.base[0][0], w, self.cells.0), n(at[1] - self.base[0][1], l, self.cells.1), layer)
+    }
+    /// J/K of one cell.
+    pub fn holds(&self) -> f64 { self.kind.stuff().holds * self.area * self.high * 1e-9 / self.count() as f64 }
+    /// W/K between two layers, all of their cells together.
+    pub fn between(&self) -> f64 { self.k[2] * self.area * 1e-6 / (self.high * 1e-3 / TALL as f64) }
+    /// The ways between its own cells, W/K. A body that is not a box has less of itself in each cell.
+    pub fn within(&self) -> Vec<(usize, usize, f64)> {
+        let ((nx, ny), (w, l)) = (self.cells, self.sides());
+        let (dx, dy, dz) = (w * 1e-3 / nx as f64, l * 1e-3 / ny as f64, self.high * 1e-3 / TALL as f64);
+        let full = (self.area / (w * l)).min(1.0);
+        let up = self.between() / (nx * ny) as f64;
+        let mut g = vec![];
+        for k in 0..TALL {
+            // the copper that a chip sits on spreads its heat to the sides
+            let frame = if self.kind == Kind::Chip && (k + 1 == TALL / 2 || k == TALL / 2) { K_CU * SHEET.0 * 1e-3 * FRAME / 2.0 } else { 0.0 };
+            for y in 0..ny { for x in 0..nx {
+                let c = self.cell(x, y, k);
+                if x + 1 < nx { g.push((c, self.cell(x + 1, y, k), (self.k[0] * dz * full + frame) * dy / dx)) }
+                if y + 1 < ny { g.push((c, self.cell(x, y + 1, k), (self.k[1] * dz * full + frame) * dx / dy)) }
+                if k + 1 < TALL { g.push((c, self.cell(x, y, k + 1), up)) }
+            } }
+        }
+        g
+    }
+    /// What of it the air touches: its sides, and its top, which the heat reaches through half of a layer.
+    pub fn skin(&self) -> Vec<Skin> {
+        let ((nx, ny), (w, l)) = (self.cells, self.sides());
+        let wall = self.round * self.high * 1e-6 / TALL as f64 / (2.0 * (w + l)); // m² of a layer's side for each mm of outline
+        let mut out = vec![];
+        for y in 0..ny { for x in 0..nx {
+            let edge = [x == 0, x + 1 == nx].iter().filter(|e| **e).count() as f64 * l / ny as f64 + [y == 0, y + 1 == ny].iter().filter(|e| **e).count() as f64 * w / nx as f64;
+            if edge > 0.0 { out.extend((0..TALL).map(|k| Skin { node: self.cell(x, y, k), area: wall * edge, behind: f64::INFINITY, faces: Faces::Side, long: self.high * 1e-3 })) }
+            let n = (nx * ny) as f64;
+            out.push(Skin { node: self.cell(x, y, TALL - 1), area: self.area * 1e-6 / n, behind: 2.0 * self.between() / n, faces: if self.back { Faces::Down } else { Faces::Up }, long: self.area / self.round * 1e-3 });
+        } }
+        out
+    }
+    /// Where its own heat arises, W a cell: in the middle of a chip, a tab or a tube, at the height of a connector's contacts, all through the others.
+    pub fn heat(&self) -> Vec<f64> {
+        let mut q = vec![0.0; self.count()];
+        if !matches!(self.kind, Kind::Chip | Kind::Power | Kind::Plastic | Kind::Tube) { q.fill(self.watts / self.count() as f64); return q }
+        let (nx, ny) = self.cells;
+        let die = if self.kind == Kind::Plastic { 1.0 } else { DIE };
+        // how much of the middle's length is in each of `n` cells
+        let share = |i: usize, n: usize| { let (a, b) = (i as f64 / n as f64, (i + 1) as f64 / n as f64); ((b.min(0.5 + die / 2.0) - a.max(0.5 - die / 2.0)) / die).max(0.0) };
+        for y in 0..ny { for x in 0..nx { for k in [TALL / 2 - 1, TALL / 2] { q[self.cell(x, y, k)] = self.watts / 2.0 * share(x, nx) * share(y, ny) } } }
+        q
     }
     /// °C over which its kind is known to fail.
     pub fn fails(&self) -> Option<f64> { self.kind.stuff().fails }
@@ -148,7 +212,12 @@ pub fn parts(b: &Pcb, prints: &[Footprint], sizes: &HashMap<String, Size>, watts
             None => (w * l, 2.0 * (w + l), kind.guess(w.min(l))),
         };
         let base = vec![[b0[0], b0[1]], [b0[2], b0[1]], [b0[2], b0[3]], [b0[0], b0[3]]];
-        let mut p = Part { name: fp.reference.clone(), kind, back, base, area, round, high, sized: size.is_some(), watts: watts.get(fp.reference.as_str()).copied().unwrap_or(0.0), ways: vec![] };
+        let (up, side) = (kind.stuff().up, kind.stuff().side);
+        // a wound capacitor that lies down has its foil's way along the board
+        let lies = kind == Kind::Electrolytic && ["axial", "horizontal"].iter().any(|w| own.contains(w));
+        let k = if !lies { [side, side, up] } else if w > l { [up, side, side] } else { [side, up, side] };
+        let cut = |d: f64| ((d / WIDE).ceil() as usize).clamp(1, MOST);
+        let mut p = Part { name: fp.reference.clone(), kind, back, base, area, round, high, sized: size.is_some(), cells: (cut(w), cut(l)), k, watts: watts.get(fp.reference.as_str()).copied().unwrap_or(0.0), ways: vec![] };
         let heart = if kind.stuff().core { TALL / 2 } else { 0 };
         let (face, half) = (if back { last } else { 0 }, 0.5 / p.between());
         for i in mine {
@@ -174,6 +243,11 @@ pub fn parts(b: &Pcb, prints: &[Footprint], sizes: &HashMap<String, Size>, watts
         let under = 1.0 / (1.0 / (UNDER * area * 1e-6) + half);
         p.ways.extend(points.iter().map(|at| Way { from: 0, layer: face, at: *at, wk: under / points.len() as f64 }));
         out.push(p);
+    }
+    let all: usize = out.iter().map(Part::count).sum();
+    if all > CELLS {
+        let by = (CELLS as f64 / all as f64).sqrt();
+        for p in &mut out { let n = |n: usize| ((n as f64 * by) as usize).max(1); p.cells = (n(p.cells.0), n(p.cells.1)) }
     }
     out
 }

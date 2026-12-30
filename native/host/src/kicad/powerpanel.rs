@@ -284,7 +284,7 @@ fn temperatures(pcb: &str, parts: &[Value], nets: &Made, sizes: HashMap<String, 
     let (mut row, map) = thermal::answer(&bytes, &b, &ask);
     // the film says which answer it is of: asking for it can make a new one, by the sizes the 3D view has found by then
     if map.is_some() { row["id"] = json!(ks::digest(&row.to_string())) }
-    Some((rows, Warm { of, row, map: map.map(|m| Arc::new(m.to_string())), ask: Arc::new(ask), film: None }))
+    Some((rows, Warm { of, row, map: map.map(|m| Arc::new(m.to_string())), ask: Arc::new(ask), films: HashMap::new() }))
 }
 
 /// The cases worked out on a board, by what they rest on; those `had` of the same board are not worked out again.
@@ -307,22 +307,36 @@ fn case_rows(pcb: &str, kept: &[Value], sch: &str, had: &Cases) -> Option<(Vec<V
 /// The sizes as text, in order: what the temperature was worked out with.
 fn told(sizes: &HashMap<String, thermal::bodies::Size>) -> String { let mut v: Vec<String> = sizes.iter().map(|(r, s)| format!("{r} {:.2} {:.2} {:.2} {:.1}", s.sides.0, s.sides.1, s.high, s.volume)).collect(); v.sort(); v.join(",") }
 /// How the board of the last temperature warms (thermal::film), as JSON text. A model converted since then makes `publish` work the temperature
-/// out anew, and this with it.
-fn film(pro: &str) -> Result<Arc<String>, String> {
+/// out anew, and this with it. `case`: the same board and the same air, with the watts of a simulated case in place of the ones asked about.
+fn film(pro: &str, case: &str) -> Result<Arc<String>, String> {
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let none = "the board's temperature is not worked out";
     let w = worked().lock().unwrap().get(pro).cloned().ok_or(none)?;
-    if let Some(f) = w.warm.film { return Ok(f) }
     if w.warm.map.is_none() { return Err(none.into()) }
+    let of = if case.is_empty() { None } else {
+        let c = w.kept.iter().find(|c| c["case"] == case).ok_or_else(|| format!("{case} is not one of the project's cases"))?;
+        Some((c, w.cases.get(&case_key(c)).ok_or_else(|| format!("{case} is not worked out"))?))
+    };
+    let key = of.map(|(c, _)| case_key(c)).unwrap_or_default();
+    if let Some(f) = w.warm.films.get(&key) { return Ok(f.clone()) }
+    let ask = match of {
+        None => w.warm.ask.clone(),
+        Some((c, made)) => {
+            let (parts, copper) = cases::heat(c, made);
+            let ask = &w.warm.ask;
+            Arc::new(thermal::Ask { ambient_c: ask.ambient_c, parts, copper, left_out: vec![], limits: ask.limits.clone(), sizes: ask.sizes.clone() })
+        }
+    };
     let (pcb, stamp) = board(pro);
     let bytes = std::fs::read(&pcb).map_err(|e| e.to_string())?;
     let b = extract::pcb(&bytes).ok_or("the board is being saved")?;
-    let mut v = thermal::film(&bytes, &b, &w.warm.ask)?;
+    let mut v = thermal::film(&bytes, &b, &ask)?;
+    if !case.is_empty() { v["case"] = json!(case) }
     v["of"] = w.warm.row["id"].clone();
     let text = Arc::new(v.to_string());
     if stamp == w.stamp {
-        if let Some(now) = worked().lock().unwrap().get_mut(pro).filter(|n| n.stamp == w.stamp && n.warm.of == w.warm.of) { now.warm.film = Some(text.clone()) }
+        if let Some(now) = worked().lock().unwrap().get_mut(pro).filter(|n| n.stamp == w.stamp && n.warm.of == w.warm.of) { now.warm.films.insert(key, text.clone()); }
     }
     Ok(text)
 }
@@ -383,7 +397,7 @@ fn shown() -> &'static Mutex<HashMap<String, Shown>> { SHOWN.get_or_init(Default
 struct Worked { stamp: String, made: Made, warm: Warm, kept: Vec<Value>, cases: Cases, then: Then, /** the nets have been published */ begun: bool }
 /// The board's temperature as last worked out: what it was worked out from, what the panel says of it, and its map as JSON text.
 #[derive(Clone, Default)]
-struct Warm { of: String, row: Value, map: Option<Arc<String>>, ask: Arc<thermal::Ask>, /** how it warms, once asked for */ film: Option<Arc<String>> }
+struct Warm { of: String, row: Value, map: Option<Arc<String>>, ask: Arc<thermal::Ask>, /** how it warms, once asked for: the board's own, and in a case by what the case rests on */ films: HashMap<String, Arc<String>> }
 fn worked() -> &'static Mutex<HashMap<String, Worked>> { static MADE: OnceLock<Mutex<HashMap<String, Worked>>> = OnceLock::new(); MADE.get_or_init(Default::default) }
 fn show(pro: &str) { shown().lock().unwrap().entry(pro.to_string()).or_default().at = crate::hub::now_ms() }
 
@@ -466,6 +480,8 @@ async fn work(home: PathBuf, pro: String, cli: String, was: String) -> Option<(S
         let against = if pcb.is_empty() { Value::Null } else { against(&version, &rows, old.is_some()) };
         let mut v = data(&pcb, rows, hot, sims, &past, &against);
         v["thermal"] = warm.row.clone();
+        // with the air's temperature known, a case can be seen warming too
+        if warm.map.is_some() { for r in v["cases"]["rows"].as_array_mut().into_iter().flatten() { if r["parts"].as_array().is_some_and(|p| p.iter().any(|p| p["watts"].as_f64() > Some(1e-6))) { r["film"] = json!(true) } } }
         if later { v["cases"]["working"] = json!(kept.len()) }
         if !pcb.is_empty() { v["starts"] = starts(&v) }
         worked().lock().unwrap().insert(p, Worked { stamp, made, warm, kept: if later { vec![] } else { kept }, cases, then: old.unwrap_or_default(), begun: true });
@@ -610,8 +626,8 @@ async fn request(hub: &Arc<Hub>, method: &str, p: &Value) -> Result<Value, Strin
     }
     if method == "mgmt.power.film" {
         show(&pro); sized(hub, &pro).await; publish(hub, &pro).await;
-        let q = pro.clone();
-        let text = reach::apart(super::canonical::folder_of(&pro), move || async move { tokio::task::spawn_blocking(move || film(&q)).await.map_err(|e| e.to_string())? }).await.map_err(|_| "the board's folder does not answer")??;
+        let (q, case) = (pro.clone(), p["case"].as_str().unwrap_or("").to_string());
+        let text = reach::apart(super::canonical::folder_of(&pro), move || async move { tokio::task::spawn_blocking(move || film(&q, &case)).await.map_err(|e| e.to_string())? }).await.map_err(|_| "the board's folder does not answer")??;
         let mut v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
         v["project"] = p["project"].clone();
         return Ok(v)

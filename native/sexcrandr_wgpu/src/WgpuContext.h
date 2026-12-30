@@ -48,14 +48,15 @@ class WgpuContext {
     void shutdown();
 
     WGPUShaderModule createShaderModule(const std::string& wgslSource, const char* label = nullptr) const;
-    WGPUShaderModule loadShaderFile(const std::filesystem::path& path) const;
+    // `pre`: a file of its own that goes in front of it, for what more than one shader calls.
+    WGPUShaderModule loadShaderFile(const std::filesystem::path& path, const std::filesystem::path& pre = {}) const;
 
     // Upload RGBA8 texture with full mipmap chain (box-filtered in linear space for sRGB textures).
     GpuTexture createTextureRGBA8(const uint8_t* rgba, uint32_t w, uint32_t h, bool srgb,
                                   bool genMips = true, const char* label = nullptr) const;
     GpuTexture loadPngTexture(const std::filesystem::path& path, bool srgb, bool genMips = true) const;
     // Load Radiance .hdr equirectangular panorama as RGBA16Float (fallback 1x1 black if missing).
-    GpuTexture loadHdrTexture(const std::filesystem::path& path) const;
+    GpuTexture loadHdrTexture(const std::filesystem::path& path, std::vector<float>* pixels = nullptr) const;
     GpuTexture createSolidTexture(uint8_t r, uint8_t g, uint8_t b, uint8_t a, bool srgb = false) const;
 
     GpuTexture createRenderTarget(uint32_t w, uint32_t h, WGPUTextureFormat fmt,

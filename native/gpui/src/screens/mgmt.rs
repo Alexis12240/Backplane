@@ -61,8 +61,8 @@ pub struct Mgmt {
     /// The 3D models panel: the open row, and what its last change came to.
     pub models: super::mgmt_models::Ui,
     /// the film of how its board warms (viewers/heatfilm.rs): the `id`s of the board's temperatures it fits, the project,
-    /// and the film once it is here
-    pub power_film: Option<(Vec<Value>, String, Option<std::sync::Arc<crate::viewers::heatfilm::Film>>)>,
+    /// the film once it is here, and the simulated case it is of (empty for the board as it was asked about)
+    pub power_film: Option<(Vec<Value>, String, Option<std::sync::Arc<crate::viewers::heatfilm::Film>>, String)>,
     /// a plan review link pressed (screens/linkroute.rs `Route::Plan`): its board (from the project folder), when, and whether that board was picked
     pub plan_next: Option<(String, Instant, bool)>,
     pub plan_sel: Option<String>,

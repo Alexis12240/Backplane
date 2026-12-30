@@ -20,6 +20,8 @@ struct PathTraceUniforms {
     matTint     : vec4<f32>, // rgb = maskTint, w = hasCustomTint
     floorInfo   : vec4<f32>, // rgb = deskColor, w = showMat
     panels : array<StudioPanel, 4>,
+    clipMin : vec4<f32>, // what is left of a cut board, in each axis where max > min; w 1: of its faces, the copper alone
+    clipMax : vec4<f32>, // w: a bit for each role that is not shown
 };
 
 struct BvhNode {
@@ -44,7 +46,7 @@ struct BvhTri {
     v2_uv  : f32,
     matIdx : u32,
     role   : u32,
-    clear  : f32, // 1: light goes through it
+    clear  : f32, // 1: light goes through it, 2: cut out of tMarkings
     pad1   : f32,
 };
 
@@ -72,6 +74,7 @@ fn readTriangle(index: u32) -> BvhTri {
     return bvhTriTail[index - count];
 }
 
+@group(0) @binding(17) var<storage, read> envTable : array<f32>; // EnvTable.h
 @group(0) @binding(4)  var<storage, read> bvhMats  : array<BvhMat>;
 @group(0) @binding(5)  var tRT0         : texture_2d<f32>;
 @group(0) @binding(6)  var tRT1         : texture_2d<f32>;
@@ -85,6 +88,9 @@ fn readTriangle(index: u32) -> BvhTri {
 
 @group(0) @binding(14) var tBoardTopSurface : texture_2d<f32>;
 @group(0) @binding(15) var tBoardBotSurface : texture_2d<f32>;
+@group(0) @binding(18) var tBoardTopLayers : texture_2d<f32>;
+@group(0) @binding(19) var tBoardBotLayers : texture_2d<f32>;
+@group(0) @binding(20) var tMarkings : texture_2d<f32>; // what is printed or etched on the parts
 
 @group(1) @binding(0) var outHdr    : texture_storage_2d<rgba32float, write>;
 @group(1) @binding(1) var outAlbedo : texture_storage_2d<rgba32float, write>;
@@ -150,6 +156,7 @@ struct HitInfo {
     u       : f32,
     v       : f32,
     isFloor : bool,
+    cut     : vec3<f32>, // how the cut faces, when it is what the ray meets
 };
 
 fn intersectAabb(orig : vec3<f32>, invDir : vec3<f32>, bmin : vec3<f32>, bmax : vec3<f32>,
@@ -171,6 +178,20 @@ fn safeInvDir(d : vec3<f32>) -> vec3<f32> {
     );
 }
 
+fn markingAt(tri : BvhTri, u : f32, v : f32) -> vec4<f32> {
+    let w = 1.0 - u - v;
+    let uv = vec2<f32>(tri.u0 * w + tri.u1 * u + tri.u2 * v, tri.v0_uv * w + tri.v1_uv * u + tri.v2_uv * v);
+    return textureSampleLevel(tMarkings, sLinear, uv, 0.0);
+}
+
+// Whether a face of the board has copper at a point of a triangle.
+fn copperAt(tri : BvhTri, u : f32, v : f32) -> bool {
+    let w = 1.0 - u - v;
+    let uv = vec2<f32>(tri.u0 * w + tri.u1 * u + tri.u2 * v, tri.v0_uv * w + tri.v1_uv * u + tri.v2_uv * v);
+    if (tri.role == 0u) { return textureSampleLevel(tBoardTopLayers, sLinear, uv, 0.0).r >= 0.5; }
+    return textureSampleLevel(tBoardBotLayers, sLinear, uv, 0.0).r >= 0.5;
+}
+
 var<private> shadowTint : vec3<f32>; // what an any-hit ray lost to the clear bodies on its way
 
 fn traceScene(orig : vec3<f32>, dir : vec3<f32>, tMin : f32, tMax : f32, includeFloor : bool, anyHit : bool) -> HitInfo {
@@ -181,6 +202,7 @@ fn traceScene(orig : vec3<f32>, dir : vec3<f32>, tMin : f32, tMax : f32, include
     best.u = 0.0;
     best.v = 0.0;
     best.isFloor = false;
+    best.cut = vec3<f32>(0.0);
 
     // Optional analytical cutting mat / studio desk plane at y = 0
     if (includeFloor && abs(uPt.bgParams.w) < 0.5 && dir.y < -1e-6) {
@@ -199,7 +221,27 @@ fn traceScene(orig : vec3<f32>, dir : vec3<f32>, tMin : f32, tMax : f32, include
     if (numNodes == 0u) { return best; }
 
     let invDir = safeInvDir(dir);
-    if (intersectAabb(orig, invDir, bvhNodes[0].bmin, bvhNodes[0].bmax, tMin, best.t) >= 1e29) {
+    // Of a cut board the ray meets only what lies between where it comes into the part that is left and where it goes out.
+    let hidden = u32(uPt.clipMax.w);
+    var tNear = tMin;
+    var tFar = 1e30;
+    var enter = vec3<f32>(0.0);
+    let cutAxes = uPt.clipMax.xyz > uPt.clipMin.xyz;
+    if (any(cutAxes)) {
+        let t0 = (uPt.clipMin.xyz - orig) * invDir;
+        let t1 = (uPt.clipMax.xyz - orig) * invDir;
+        let near = select(vec3<f32>(-1e30), min(t0, t1), cutAxes);
+        let far = select(vec3<f32>(1e30), max(t0, t1), cutAxes);
+        let tIn = max(near.x, max(near.y, near.z));
+        tFar = min(far.x, min(far.y, far.z));
+        if (tIn > tMin) {
+            tNear = tIn;
+            let axis = select(select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 1.0, 0.0), near.y == tIn), vec3<f32>(1.0, 0.0, 0.0), near.x == tIn);
+            enter = -axis * sign(dot(dir, axis));
+        }
+        if (tFar <= tNear) { return best; }
+    }
+    if (intersectAabb(orig, invDir, bvhNodes[0].bmin, bvhNodes[0].bmax, tNear, min(best.t, tFar)) >= 1e29) {
         return best;
     }
 
@@ -226,8 +268,12 @@ fn traceScene(orig : vec3<f32>, dir : vec3<f32>, tMin : f32, tMax : f32, include
                 let v = f * dot(dir, q);
                 if (v < 0.0 || u + v > 1.0) { continue; }
                 let t = f * dot(tri.e2, q);
-                if (t > tMin && t < best.t) {
-                    if (anyHit && tri.clear > 0.5) {
+                if (t > tNear && t < min(best.t, tFar)) {
+                    if (((hidden >> tri.role) & 1u) != 0u) { continue; }
+                    if (uPt.clipMin.w > 0.5 && tri.role < 2u && !copperAt(tri, u, v)) { continue; }
+                    // as gbuffer.wgsl leaves it out
+                    if (tri.clear > 1.5) { if (bvhMats[tri.matIdx].baseColor.a * markingAt(tri, u, v).a < 0.08) { continue; } }
+                    else if (anyHit && tri.clear > 0.5) {
                         // A lamp's lens or a glass bead colours a shadow, it does not cast a black one.
                         shadowTint *= 0.94 * sqrt(max(bvhMats[tri.matIdx].baseColor.rgb, vec3<f32>(0.02)));
                         continue;
@@ -244,8 +290,8 @@ fn traceScene(orig : vec3<f32>, dir : vec3<f32>, tMin : f32, tMax : f32, include
         } else {
             let leftIdx = node.leftOrFirst;
             let rightIdx = leftIdx + 1u;
-            let tL = intersectAabb(orig, invDir, bvhNodes[leftIdx].bmin, bvhNodes[leftIdx].bmax, tMin, best.t);
-            let tR = intersectAabb(orig, invDir, bvhNodes[rightIdx].bmin, bvhNodes[rightIdx].bmax, tMin, best.t);
+            let tL = intersectAabb(orig, invDir, bvhNodes[leftIdx].bmin, bvhNodes[leftIdx].bmax, tNear, min(best.t, tFar));
+            let tR = intersectAabb(orig, invDir, bvhNodes[rightIdx].bmin, bvhNodes[rightIdx].bmax, tNear, min(best.t, tFar));
             if (min(tL, tR) < 1e29) {
                 current = select(rightIdx, leftIdx, tL <= tR);
                 if (max(tL, tR) < 1e29) {
@@ -258,6 +304,15 @@ fn traceScene(orig : vec3<f32>, dir : vec3<f32>, tMin : f32, tMax : f32, include
         if (sp == 0u) { break; }
         sp--;
         current = stack[sp];
+    }
+    // The first thing met is the inside of a body, so the ray came into it through the cut.
+    if (best.hit && !best.isFloor && dot(enter, enter) > 0.5) {
+        let tri = readTriangle(best.triIdx);
+        let g = cross(tri.e1, tri.e2);
+        if (dot(g, dir) * dot(g, tri.n0 + tri.n1 + tri.n2) > 0.0) {
+            best.t = tNear;
+            best.cut = enter;
+        }
     }
     return best;
 }
@@ -299,10 +354,45 @@ fn sampleHdriEnv(dir : vec3<f32>) -> vec3<f32> {
     return textureSampleLevel(tHdri, sLinear, vec2<f32>(u, v), 0.0).rgb * uPt.lightParams.y;
 }
 
-// The world is sampled by the BSDF alone. Only area lamp hits compete
-// with next-event estimation, including when two emitters overlap.
+// How likely `sampleRoom` is to pick this direction, per steradian.
+fn roomPdf(dir : vec3<f32>) -> f32 {
+    let W = u32(envTable[0]);
+    let H = u32(envTable[1]);
+    if (W == 0u) { return 0.0; }
+    let d = normalize(rotStudioY(dir, -uPt.studio.y));
+    let x = min(u32(fract(atan2(d.z, d.x) / (2.0 * PI) + 0.5) * f32(W)), W - 1u);
+    let y = min(u32(acos(clamp(d.y, -1.0, 1.0)) / PI * f32(H)), H - 1u);
+    let row = 3u + H + y * (W + 1u);
+    let share = (envTable[3u + y] - envTable[2u + y]) * (envTable[row + x + 1u] - envTable[row + x]);
+    return share * f32(W) * f32(H) / (2.0 * PI * PI * max(1e-4, sqrt(max(0.0, 1.0 - d.y * d.y))));
+}
+
+// The cell of a rising list of shares that u falls in, and where in it.
+fn shareAt(first : u32, count : u32, u : f32) -> vec2<f32> {
+    var lo = 0u;
+    var hi = count;
+    while (hi - lo > 1u) {
+        let mid = (lo + hi) >> 1u;
+        if (envTable[first + mid] <= u) { lo = mid; } else { hi = mid; }
+    }
+    let a = envTable[first + lo];
+    return vec2<f32>(f32(lo), clamp((u - a) / max(1e-9, envTable[first + lo + 1u] - a), 0.0, 0.9999));
+}
+
+fn sampleRoom(u : vec2<f32>) -> vec3<f32> {
+    let W = u32(envTable[0]);
+    let H = u32(envTable[1]);
+    let y = shareAt(2u, H, u.x);
+    let x = shareAt(3u + H + u32(y.x) * (W + 1u), W, u.y);
+    let theta = PI * (y.x + y.y) / f32(H);
+    let phi = 2.0 * PI * ((x.x + x.y) / f32(W) - 0.5);
+    return rotStudioY(vec3<f32>(sin(theta) * cos(phi), cos(theta), sin(theta) * sin(phi)), uPt.studio.y);
+}
+
+// The studio's dome is sampled by the BSDF alone. Area lamps and the picture of a room
+// compete with next-event estimation, including when two emitters overlap.
 fn environment(orig : vec3<f32>, dir : vec3<f32>, bsdfPdf : f32, selection : f32, lamp : vec3<f32>) -> vec3<f32> {
-    if (uPt.lightParams.w > 0.5) { return sampleHdriEnv(dir); }
+    if (uPt.lightParams.w > 0.5) { return sampleHdriEnv(dir) * powerHeuristic(bsdfPdf, roomPdf(dir)); }
     var result = studioDome(dir);
     for (var i = 0; i < 4; i++) {
         let sb = uPt.panels[i];
@@ -397,7 +487,9 @@ struct BsdfEval {
 fn computeLobeWeights(s : Surface, nv : f32) -> vec3<f32> {
     let f0 = mix(vec3<f32>(0.16 * s.reflectance * s.reflectance), s.albedo, s.metal);
     let specF = dot(fresnelSchlick(f0, nv), vec3<f32>(0.3333));
-    let coatF = s.clearCoat * (0.04 + 0.96 * pow(1.0 - nv, 5.0));
+    // Rounding can take nv over 1, as for light that comes from within along the normal, and pow of less than 0 is not a number: the
+    // weights then made a lamp count many times.
+    let coatF = s.clearCoat * (0.04 + 0.96 * pow(max(0.0, 1.0 - nv), 5.0));
     let diffW = (1.0 - s.metal) * (1.0 - coatF) * max(0.08, dot(s.albedo, vec3<f32>(0.2126, 0.7152, 0.0722)));
     let specW = max(0.06, specF * (1.0 - coatF));
     let coatW = coatF * 1.4;
@@ -459,7 +551,7 @@ fn evalBsdf(s : Surface, V : vec3<f32>, L : vec3<f32>) -> BsdfEval {
             let ca2 = ca * ca;
             let cd = cnh * cnh * (ca2 - 1.0) + 1.0;
             let Dc = ca2 / max(1e-14, PI * cd * cd);
-            let Fc = s.clearCoat * (0.04 + 0.96 * pow(1.0 - vh, 5.0));
+            let Fc = s.clearCoat * (0.04 + 0.96 * pow(max(0.0, 1.0 - vh), 5.0));
             let Gvc = 2.0 / (1.0 + sqrt(1.0 + ca2 * (1.0 - cnv * cnv) / max(1e-6, cnv * cnv)));
             let Glc = 2.0 / (1.0 + sqrt(1.0 + ca2 * (1.0 - cnl * cnl) / max(1e-6, cnl * cnl)));
             coatBrdf = (Dc * Gvc * Glc * Fc) / max(1e-6, 4.0 * cnv * cnl);
@@ -517,6 +609,19 @@ fn evalSoftboxNEE(s : Surface, V : vec3<f32>, sbIdx : i32, u1 : f32, u2 : f32,
     let bsdf = evalBsdf(s, V, L);
     let wMis = powerHeuristic(lightPdf * misScale, bsdf.pdf);
     return (bsdf.lamp * Le * wMis) * shadowTint / max(1e-8, lightPdf);
+}
+
+// Light straight from the room round the board, from where it is bright.
+fn evalRoomNEE(s : Surface, V : vec3<f32>, u : vec2<f32>) -> vec3<f32> {
+    if (envTable[0] < 1.0) { return vec3<f32>(0.0); }
+    let L = sampleRoom(u);
+    if (dot(s.N, L) <= 1e-4) { return vec3<f32>(0.0); }
+    let pdf = roomPdf(L);
+    let bsdf = evalBsdf(s, V, L);
+    if (pdf <= 1e-7 || bsdf.pdf <= 0.0) { return vec3<f32>(0.0); }
+    shadowTint = vec3<f32>(1.0);
+    if (traceScene(s.pos + s.N * 0.00002, L, 0.00001, 100.0, s.role != 5, true).hit) { return vec3<f32>(0.0); }
+    return bsdf.f * sampleHdriEnv(L) * shadowTint * (powerHeuristic(pdf, bsdf.pdf) / pdf);
 }
 
 // Reconstruct secondary bounce Surface from BVH HitInfo
@@ -582,8 +687,15 @@ fn buildHitSurface(hit : HitInfo, rayOrig : vec3<f32>, rayDir : vec3<f32>) -> Su
         s.coatRough = clamp(surface.a, 0.06, 0.60);
         s.aniso = 0.0;
         s.reflectance = 0.3436;
+        if (uPt.clipMin.w > 0.5) { // bare copper, as gbuffer.wgsl reveals it
+            s.albedo = vec3<f32>(0.90, 0.39, 0.14);
+            s.rough = 0.22;
+            s.metal = 1.0;
+            s.clearCoat = 0.0;
+        }
     } else {
         s.albedo = mat.baseColor.rgb;
+        if (tri.clear > 1.5) { s.albedo *= markingAt(tri, hit.u, hit.v).rgb; }
         s.metal = mat.metallic;
         s.rough = clamp(mat.roughness, 0.08, 0.96);
         s.clearCoat = mat.clearcoat;
@@ -591,6 +703,22 @@ fn buildHitSurface(hit : HitInfo, rayOrig : vec3<f32>, rayDir : vec3<f32>) -> Su
         s.aniso = mat.anisotropy;
         s.reflectance = 0.50;
     }
+    if (dot(hit.cut, hit.cut) > 0.5) { // as gbuffer.wgsl has it
+        s.N = hit.cut;
+        s.T = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(hit.cut.x) > 0.5);
+        s.B = cross(s.N, s.T);
+        s.coatN = s.N;
+        if (tri.role <= 2u) { s.albedo = vec3<f32>(0.30, 0.235, 0.105); s.metal = 0.0; }
+        s.rough = select(mix(0.55, 0.32, s.metal), 0.62, tri.role <= 2u);
+        s.clearCoat = 0.0;
+        s.aniso = 0.0;
+        s.reflectance = 0.5;
+        s.role = i32(max(tri.role, 2u));
+    }
+    // the simulation's colour, when there is one (field.wgsl)
+    let map = mapped(s.pos, s.N, s.role, s.albedo);
+    s.albedo = mix(s.albedo, map.rgb, map.a);
+    s.metal *= 1.0 - map.a;
     return s;
 }
 
@@ -683,7 +811,7 @@ fn travel(orig0 : vec3<f32>, dir0 : vec3<f32>, medium0 : f32, color0 : vec3<f32>
             out.dir = dir;
             return out;
         }
-        if (hit.isFloor) {
+        if (hit.isFloor || dot(hit.cut, hit.cut) > 0.5) {
             out.surface = true;
             out.dir = dir;
             out.s = buildHitSurface(hit, orig, dir);
@@ -691,21 +819,22 @@ fn travel(orig0 : vec3<f32>, dir0 : vec3<f32>, medium0 : f32, color0 : vec3<f32>
         }
         let tri = readTriangle(hit.triIdx);
         let mat = bvhMats[tri.matIdx];
+        let clouds = select(mat.medium, 0.0, fieldOn()); // light does not go into a body that wears a simulation's colour
         let N = normalize(tri.n0 * (1.0 - hit.u - hit.v) + tri.n1 * hit.u + tri.n2 * hit.v);
         let leaving = dot(cross(tri.e1, tri.e2), dir) * sign(dot(cross(tri.e1, tri.e2), N)) > 0.0;
         let p = orig + dir * hit.t;
-        if (medium > 0.0 && medium < 2.0 && !leaving && mat.medium == medium) {
+        if (medium > 0.0 && medium < 2.0 && !leaving && clouds == medium) {
             // At a rounded edge the ray can start just outside its own skin: go in.
             orig = p + dir * 0.000003;
             continue;
         }
-        if ((scattered || (medium > 0.0 && medium < 2.0)) && leaving && mat.medium > 1.0) {
+        if ((scattered || (medium > 0.0 && medium < 2.0)) && leaving && clouds > 1.0) {
             out.surface = true;
             out.dir = dir;
             out.s = mattSkin(p, N);
             return out;
         }
-        if (mat.medium < 2.0) {
+        if (clouds < 2.0) {
             out.surface = true;
             out.dir = dir;
             out.s = buildHitSurface(hit, orig, dir);
@@ -721,7 +850,7 @@ fn travel(orig0 : vec3<f32>, dir0 : vec3<f32>, medium0 : f32, color0 : vec3<f32>
         } else {
             dir = normalize(refract(dir, n, eta));
             orig = p - n * 0.000005;
-            medium = select(mat.medium, 0.0, leaving);
+            medium = select(clouds, 0.0, leaving);
             color = mat.baseColor.rgb;
         }
     }
@@ -859,6 +988,10 @@ fn cs_main(@builtin(global_invocation_id) gid : vec3<u32>) {
                 let scale = select(1.0, 8.0 / lum, lum > 8.0);
                 radiance += contrib * scale;
             }
+        } else {
+            let contrib = throughput * evalRoomNEE(surf, V, sequence2D(pixel, dim + 1u, sample));
+            let lum = dot(contrib, vec3<f32>(0.2126, 0.7152, 0.0722));
+            radiance += contrib * select(1.0, 8.0 / lum, bounce > 0 && lum > 8.0);
         }
 
         // 2. Importance-sample next BSDF bounce direction

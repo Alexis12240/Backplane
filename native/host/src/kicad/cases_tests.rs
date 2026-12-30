@@ -54,6 +54,14 @@ fn case(name: &str, amps: f64, fault: &[&str]) -> Value {
     assert_eq!((&f["past"], &f["tone"], &f["copper_over"], &f["left_out"]), (&json!(1), &json!("bad"), &json!(0), &json!([])));
     assert_eq!(f["copper"]["amps"], 1.0);
 }
+#[test] fn cases_the_heat_is_what_the_parts_take_and_the_copper_loses() {
+    let (b, short) = (board(), case("C1 shorted", 1.0, &["C1"]));
+    let (parts, copper) = heat(&short, &solve(&b, &short));
+    assert_eq!(parts, [("R1".to_string(), 10.0)], "the source gives power, and the short has no volts across it");
+    // 1 A along 10, 11.2 and 4 + 20 + 4 mm of 1 mm wide copper: some 0.5 milliohm for each square
+    let lost: f64 = copper.iter().map(|s| s.watts).sum();
+    assert!((0.015..0.03).contains(&lost), "{lost}");
+}
 #[test] fn cases_the_simulators_rounding_is_nothing() {
     let k = kept(&json!({"case": "x"}), vec![], &BTreeMap::from([("OUT".to_string(), 7.6e-22)]), &[("D1.1".into(), "OUT".into(), -3.3e-24)]);
     assert_eq!((&k["nets"]["OUT"], &k["pads"][0][2]), (&json!(0.0), &json!(0.0)));

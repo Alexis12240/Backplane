@@ -506,6 +506,7 @@ export interface CaseRow {
   note?: string;
   tone?: "" | "bad" | "faint";
   stale?: boolean;
+  /** how it warms can be seen */ film?: boolean;
   /** How many of its limits it is past, the copper's as one. */
   past?: number;
   nets?: Array<{ net: string; volts: number; was?: number }>;

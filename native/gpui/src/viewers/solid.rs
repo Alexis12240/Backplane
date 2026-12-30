@@ -1373,6 +1373,7 @@ impl SolidPage {
             .child(div().absolute().top_0().left_0().right_0().h(px(9.)).flex().children((0..n).map(|i| div().flex_1().h_full().bg(heatfilm::shade(film.colors[i])))))
             .children(film.ticks.iter().map(tick));
         let mut note = tf("gpui.mgmt.thermal.film.note", &[]);
+        if !film.case.is_empty() { note = format!("{} {note}", tf("gpui.mgmt.thermal.film.case", &[("case", film.case.clone().into())])) } // i18n-ok: two sentences of the catalog
         // smoke is the studio's and SexyRendr's: a machine that draws plainly has none to offer
         let there = matches!(self.film_on, FilmOn::There(_));
         let smoky = film.over() && (there || rays().1);

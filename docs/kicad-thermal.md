@@ -20,7 +20,16 @@ of those parts. The code is `native/host/src/kicad/thermal.rs`, its tests `therm
 - **Along a layer**: its copper (390 W/mK, the stackup's thickness) and half of the laminate on each side (0.8 W/mK). The copper of a cell is
   drawn four times finer, so a gap between two planes is a gap.
 - **Between layers**: the laminate (0.3 W/mK) and the barrels of the vias, 20 um of plating.
-- **Out**: both faces to the air, 10 W/m²K each, convection and radiation together, as for still air. `range_c` is for 15 and 7 W/m²K.
+- **Out**: both faces of the board and each part's own sides and top, to still air. Each surface gives off what the published correlations say
+  for the way it looks, its size and how warm it is: natural convection, and radiation (emissivity 0.9, assumed for paint and plastic). What is
+  warmer gives off more for each degree, so the answer is worked out again until it no longer moves. `range_c` is for 1.5 and 0.7 times that.
+
+  | Surface | Nusselt number | Its length |
+  |---|---|---|
+  | upright | (0.825 + 0.324 Ra^(1/6))², Churchill and Chu [15] | its height |
+  | flat, looking up | 0.54 Ra^(1/4) [15] | its area over its edge |
+  | flat, looking down | 0.27 Ra^(1/4) [15] | its area over its edge |
+
 - **In**: a part's watts inside its own body ("The parts"), or through its pads by their area when it has no outline; a net's loss where its
   copper loses it.
 - The equations are solved as those of the planes are (`copper_plane.rs`, conjugate gradients with a multigrid).
@@ -64,10 +73,17 @@ the watts given, not measured.
 - `at` are the instants, s, closer together at first. `faces` are the two faces at each, `nx` by `ny` cells of `pitch` from `x0`, `y0`, mm, as
   little-endian 16-bit numbers in base64: `scale` °C each, above `ambient_c`. A client goes evenly between two instants.
 - `parts` are the °C of each part's hottest layer at each instant, and `hottest` the hottest point's, the parts included. `bodies` are all six
-  layers of each, `{back, high, t}`: from the board up, `high` mm in all.
+  layers of each, `{back, high, t}`: from the board up, `high` mm in all. SexyRendr reads the cells too: `box` (left, top, right, bottom, mm),
+  `reach` (how far the leads stand out, mm), `nx` by `ny`, and `cells`, instant by instant and layer by layer, packed as `faces` are.
 - `events`, in order: the part that `warms` first, and each that passes its `limit`: the `limit_c` of its
-  `kicad_heat`, or, marked `typical`, what its kind (`of`) usually stands.
+  `kicad_heat`, or, marked `typical`, what its kind (`of`) usually stands. When something reaches 217 °C, where lead-free solder begins to
+  melt [17], the film ends there with `melts` (the part, or no `ref` for the board): the joints and the watts are no longer those given.
 - `colors`, `ticks` and `high` are the scale, the same for the whole film.
+
+`mgmt.power.film {project, case}` is the same for a simulated case (`docs/kicad-sim.md`, "Cases on the board"): the board and its air are the
+panel's, and the watts are what the simulation says each part takes in and each net loses. A row of `cases` that can be seen so says `film`, and
+the answer names its `case`. Those watts stay the same while the board warms, so a fuse that blows or a regulator that shuts down is not in it,
+and the bar says so.
 
 The web and the desktop draw it on the 3D board, with a bar to play it, move through it and set its speed. A part is painted by its layers, so
 one that is hotter at its foot shows it. The phone apps have the call and no view of it yet.
@@ -75,7 +91,8 @@ one that is hotter at its foot shows it. The phone apps have the call and no vie
 ## The parts
 
 Each part with pads and an outline is a body of its own (`thermal_parts.rs`): six layers from the board up, with the size of its 3D model, or a
-guess from its outline (`guessed`). Its kind is read from the footprint's name, else from its reference. The kind says what it is made of, so
+guess from its outline (`guessed`). Each layer is cut along the board too, into cells of about 0.8 mm (at most 7 by 7), so a resistor is
+hottest in its middle and a chip over its die. Its kind is read from the footprint's name, else from its reference. The kind says what it is made of, so
 metal warms through at once and plastic slowly, and which way its heat goes: by its leads and pads, by the air under it, and by its own sides and
 top to the air. It is a cell method (finite volumes), not a finite element mesh of the part's true shape.
 
@@ -96,6 +113,17 @@ one asked with, or else the kind's typical one. It is a warning to look at the d
 | chip | 0.9 [12] | 1.8 [13], with its frame | 125 inside [11] | shuts down or is damaged |
 | tube | 1 (assumed) | 0.6 (assumed) | none given | |
 
+Along the board a part conducts as it does along its height, but for a wound capacitor: 100 W/mK along its winding and 1 across it [1], whichever
+way it lies. A chip's frame spreads its heat to the sides. That the die is 0.4 of the package's side, and that the frame fills half of it, are
+assumed. A chip, a power part, a tube and a connector are heated in their middle, the others all through.
+
+What the model finds against the datasheets, on `pic_programmer` in still air, from the inside or the film to the air:
+
+| Part | Here, K/W | Datasheet, K/W |
+|---|---|---|
+| 0207 resistor | 126 to 138 | 142, from 0.6 W at 70 °C with the film at 155 [16] |
+| SOIC-8 on TI's JEDEC board | within 15 % | 124.7 [14] |
+
 The leads' shape and alloy, the solder (40 000 W/m²K) and the air gap under a body (120 W/m²K) are assumed. The gap between a chip's frame and
 its leads is set by TI's LM358 in SOIC-8: 67.9 K/W from its inside to the board. The test then finds its 124.7 K/W to still air on a JEDEC
 board with two planes [14] to within 15 %.
@@ -103,9 +131,9 @@ board with two planes [14] to within 15 %.
 ## Sources
 
 The method: the balance of heat over each cell (Incropera and DeWitt, *Fundamentals of Heat and Mass Transfer*, finite differences), the same
-network that TI uses for boards in SNVA419. The board: still air 10 W/m²K, "a widely published figure"
-([TI SNVA419](https://ti.com/lit/snva419)), with 7 and 15 as the ends since the same note works out 7.5 by convection alone and 14.4 with
-radiation; FR-4 0.81 W/mK along and 0.29 through ([Azar and Graebner 1996, in Wikipedia](https://en.wikipedia.org/wiki/FR-4)), 0.94 J/gK
+network that TI uses for boards in [SNVA419](https://ti.com/lit/snva419), whose "widely published figure" of 10 W/m²K for still air the
+correlations are near for a board some tens of degrees over the room, and whose 7.5 (convection alone) and 14.4 (with radiation) set the ends
+of the range. The board: FR-4 0.81 W/mK along and 0.29 through ([Azar and Graebner 1996, in Wikipedia](https://en.wikipedia.org/wiki/FR-4)), 0.94 J/gK
 ([Isola 370HR, table 6](https://pmc.ncbi.nlm.nih.gov/articles/PMC7340094/table/T6)) at 1.8 g/cm³; copper 391 W/mK and 0.385 J/gK (same table).
 
 1. Cornell Dubilier, [wound capacitors in COMSOL](https://ws-bos.comsol.com/story/download/447221/CornellDubilier_CN2017.pdf): 100 W/mK along the winding, 1 across it.
@@ -122,3 +150,6 @@ radiation; FR-4 0.81 W/mK along and 0.29 through ([Azar and Graebner 1996, in Wi
 12. [TI SPRA953](https://ti.com/lit/SPRA953).
 13. [OSTI 1328167](https://www.osti.gov/servlets/purl/1328167): moulding compound, 0.90 J/gK at 1.835 g/cm³.
 14. [TI LM358, thermal information](https://ti.com/document-viewer/LM358/datasheet/GUID-6D406977-775A-4C11-AB6B-61A1BCD385E8).
+15. [DSPE, natural convection](https://www.dspe.nl/knowledge/thermomechanics/chapter-2-in-depth/conduction-in-gasses/regime-5-natural-convection/), after Churchill and Chu 1975 and Bejan, *Convection Heat Transfer*.
+16. [Vishay MRS25](https://docs.rs-online.com/b69a/A700000015807037.pdf): worked out here from its rating.
+17. [Kapp Alloy SAC305](https://www.kappalloy.com/solder-alloy/sac-solders/sac305/): solidus 217 °C, liquidus 220.

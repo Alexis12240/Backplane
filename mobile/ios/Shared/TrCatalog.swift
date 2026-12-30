@@ -5616,6 +5616,8 @@ gpui.mgmt.power.map.current	Current	電流	Corriente
 gpui.mgmt.power.map.lost	Volts lost	失われた電圧	Voltaje perdido
 gpui.mgmt.power.map.density	Current density	電流密度	Densidad de corriente
 gpui.mgmt.power.map.kicad	The map is on Backplane's own board view: KiCad's window does not show it.	マップは Backplane 自身の基板ビューに表示されます。KiCad のウィンドウには出ません。	El mapa se ve en la placa de Backplane: la ventana de KiCad no lo muestra.
+gpui.mgmt.power.map.through	The copper on the far face shows through the board, fainter.	反対面の銅箔は基板を透かして薄く表示されます。	El cobre de la cara opuesta se ve a través de la tarjeta, más tenue.
+gpui.mgmt.power.map.outer	This board's inner layers carry some of it too: they show on the board page, not in 3D.	一部は基板の内層を通ります。内層は3Dではなく基板ページに表示されます。	Parte pasa por capas internas de la tarjeta: se ven en la página de la placa, no en 3D.
 gpui.mgmt.power.map.temperature	Estimated temperature	推定温度	Temperatura estimada
 gpui.mgmt.cases.title	Simulated cases	シミュレーションした状態	Casos simulados
 gpui.mgmt.cases.none	No case yet: how the circuit works, and what each fault does to it.	まだありません: 回路の正常な動作と、各故障の影響を表示します。	Aún no hay casos: cómo funciona el circuito y qué le hace cada fallo.
@@ -5655,6 +5657,9 @@ gpui.mgmt.thermal.film.warms	{ref} warms first	{ref} が最初に温まります
 gpui.mgmt.thermal.film.limit	{ref} is over its limit, {c} °C.	{ref} が上限 {c} °C を超えました。	{ref} pasó de su límite, {c} °C.
 gpui.mgmt.thermal.film.note	Estimate, not a measurement. Limits are typical of each kind of part: check the datasheet.	推定値であり、測定値ではありません。上限は部品の種類ごとの代表値です。データシートを確認してください。	Estimación, no medición. Los límites son los típicos de cada tipo de pieza: revisa la hoja de datos.
 gpui.mgmt.thermal.film.nomass	No 3D model, so their size is a guess: {what}	3Dモデルがないため大きさは概算: {what}	Sin modelo 3D, su tamaño es aproximado: {what}
+gpui.mgmt.thermal.film.melts	{ref} reaches {c} °C: lead-free solder begins to melt there, and the estimate ends.	{ref} が {c} °C に到達。鉛フリーはんだが溶け始めるため、推定はここで終わります。	{ref} llega a {c} °C: ahí empieza a fundirse la soldadura sin plomo y la estimación termina.
+gpui.mgmt.thermal.film.melts.board	The board reaches {c} °C: lead-free solder begins to melt there, and the estimate ends.	基板が {c} °C に到達。鉛フリーはんだが溶け始めるため、推定はここで終わります。	La tarjeta llega a {c} °C: ahí empieza a fundirse la soldadura sin plomo y la estimación termina.
+gpui.mgmt.thermal.film.case	In the case “{case}”, with the power each part draws in the simulation. That power stays the same while it warms: a fuse that blows or a regulator that shuts down is not counted.	ケース「{case}」、各部品のシミュレーション上の消費電力による推定。温まってもその電力は変わらないものとし、ヒューズの溶断やレギュレーターの停止は考慮しません。	En el caso «{case}», con la potencia que cada pieza consume en la simulación. Esa potencia no cambia al calentarse: no cuenta que un fusible se funda ni que un regulador se apague.
 gpui.mgmt.thermal.film.typical	{ref} is over what its kind usually stands, {c} °C.	{ref} が同種の部品の一般的な上限 {c} °C を超えました。	{ref} pasó de lo que suele aguantar su tipo, {c} °C.
 gpui.mgmt.thermal.part	Hottest part: {ref}, ≈ {c} °C	最も熱い部品: {ref}、約 {c} °C	Pieza más caliente: {ref}, ≈ {c} °C
 gpui.mgmt.thermal.over	{ref} ≈ {t} °C: over its limit of {c} °C.	{ref} 約 {t} °C: 上限 {c} °C を超えています。	{ref} ≈ {t} °C: pasa de su límite de {c} °C.
@@ -7136,6 +7141,43 @@ sexcrandr.exposure	Exposure	露出	Exposición
 sexcrandr.aperture	Aperture	絞り	Apertura
 sexcrandr.mat	Cutting mat	カッティングマット	Base de corte
 sexcrandr.dof	Depth of field	被写界深度	Profundidad de campo
+sexcrandr.around	Light around	環境光	Luz del entorno
+sexcrandr.lamp	Main lamp	主照明	Lámpara principal
+sexcrandr.turn	Turn the light	光の向き	Girar la luz
+sexcrandr.light	Surroundings	周囲の光	Ambiente
+sexcrandr.colour	Board colour	基板の色	Color de la placa
+sexcrandr.own	The board's own colour	基板本来の色	El color propio de la placa
+sexcrandr.layers	Layers	レイヤー	Capas
+sexcrandr.layer.components	Parts	部品	Piezas
+sexcrandr.layer.solder	Solder	はんだ	Soldadura
+sexcrandr.layer.silk	Silkscreen	シルク	Serigrafía
+sexcrandr.layer.copper	Copper only	銅のみ	Solo cobre
+sexcrandr.movie	Saving the film	動画を保存中	Guardando el video
+sexcrandr.movie.save	Save a film once around the board	基板を一周する動画を保存	Guardar un video dando la vuelta a la placa
+sexcrandr.movie.min	about {n} min left	残り約{n}分	faltan unos {n} min
+sexcrandr.movie.sec	about {n} s left	残り約{n}秒	faltan unos {n} s
+sexcrandr.movie.stop	Stop	停止	Detener
+sexcrandr.movie.ffmpeg	Saving a film needs ffmpeg, which is not installed	動画の保存には ffmpeg が必要ですが、インストールされていません	Para guardar un video hace falta ffmpeg, que no está instalado
+sexcrandr.cut	Cut	断面	Corte
+sexcrandr.cut.off	None	なし	Sin corte
+sexcrandr.cut.width	Width	幅	Ancho
+sexcrandr.cut.depth	Depth	奥行き	Fondo
+sexcrandr.cut.height	Height	高さ	Alto
+sexcrandr.cut.far	Other end	反対側	Otro lado
+sexcrandr.light.studio	Studio	スタジオ	Estudio
+sexcrandr.light.softbox	Softbox	ソフトボックス	Luz difusa
+sexcrandr.light.crisp	Crisp studio	くっきりしたスタジオ	Estudio nítido
+sexcrandr.light.ceiling	Dark ceiling	暗い天井	Techo oscuro
+sexcrandr.light.soft	Soft and dark	柔らかく暗め	Suave y oscuro
+sexcrandr.light.redteal	Red and teal lamps	赤と青緑の照明	Lámparas roja y turquesa
+sexcrandr.light.neon	Neon	ネオン	Neón
+sexcrandr.light.aero	Aerodynamics workshop	空力の工房	Taller de aerodinámica
+sexcrandr.light.machine	Machine shop	機械工場	Taller mecánico
+sexcrandr.light.garage	Garage	ガレージ	Garaje
+sexcrandr.light.loft	Sunlit loft	日の差すロフト	Estudio con sol
+sexcrandr.light.atrium	Glass atrium	ガラスのアトリウム	Atrio de vidrio
+sexcrandr.light.sunset	Sunset	夕焼け	Atardecer
+sexcrandr.light.night	City at night	夜の街	Ciudad de noche
 sexcrandr.components	Components	部品	Componentes
 sexcrandr.silk	Silkscreen	シルク印刷	Serigrafía
 sexcrandr.shot.closeup	Close-up	接写	Primer plano
@@ -11112,6 +11154,15 @@ kicad.said.unread	the board could not be read	基板を読み取れませんで�
     /// gpui.mgmt.thermal.film.nomass = No 3D model, so their size is a guess: {what}
     static func gpui_mgmt_thermal_film_nomass(what: String) -> String { f("gpui.mgmt.thermal.film.nomass", ["what": what]) }
 
+    /// gpui.mgmt.thermal.film.melts = {ref} reaches {c} °C: lead-free solder begins to melt there, and the estimate ends.
+    static func gpui_mgmt_thermal_film_melts(ref: String, c: String) -> String { f("gpui.mgmt.thermal.film.melts", ["ref": ref, "c": c]) }
+
+    /// gpui.mgmt.thermal.film.melts.board = The board reaches {c} °C: lead-free solder begins to melt there, and the estimate ends.
+    static func gpui_mgmt_thermal_film_melts_board(c: String) -> String { f("gpui.mgmt.thermal.film.melts.board", ["c": c]) }
+
+    /// gpui.mgmt.thermal.film.case = In the case “{case}”, with the power each part draws in the simulation. That power stays the same while it warms: a fuse that blows or a regulator that shuts down is not counted.
+    static func gpui_mgmt_thermal_film_case(`case`: String) -> String { f("gpui.mgmt.thermal.film.case", ["case": `case`]) }
+
     /// gpui.mgmt.thermal.film.typical = {ref} is over what its kind usually stands, {c} °C.
     static func gpui_mgmt_thermal_film_typical(ref: String, c: String) -> String { f("gpui.mgmt.thermal.film.typical", ["ref": ref, "c": c]) }
 
@@ -11651,6 +11702,12 @@ kicad.said.unread	the board could not be read	基板を読み取れませんで�
 
     /// machines.switch.via = via {hub}
     static func machines_switch_via(hub: String) -> String { f("machines.switch.via", ["hub": hub]) }
+
+    /// sexcrandr.movie.min = about {n} min left
+    static func sexcrandr_movie_min(n: String) -> String { f("sexcrandr.movie.min", ["n": n]) }
+
+    /// sexcrandr.movie.sec = about {n} s left
+    static func sexcrandr_movie_sec(n: String) -> String { f("sexcrandr.movie.sec", ["n": n]) }
 
     /// sexcrandr.step = Step {step} of {total} · {seconds}s
     static func sexcrandr_step(step: String, total: String, seconds: String) -> String { f("sexcrandr.step", ["step": step, "total": total, "seconds": seconds]) }

@@ -228,7 +228,7 @@ class HeatFilm(
     /** the instants, s */ val at: DoubleArray, val nx: Int, val ny: Int, /** left, top, right and bottom, um */ val box: FloatArray, private val scale: Double,
     private val faces: ByteArray, private val hottest: DoubleArray, private val parts: Map<String, DoubleArray>, val events: List<Event>, val noMass: List<String>,
 ) {
-    /** `kind`: "warms" or "limit"; `typical`: the limit is its kind's (`of`), not its own. */
+    /** `kind`: "warms", "limit" or "melts" (the film ends there; no `ref`: the board); `typical`: the limit is its kind's (`of`), not its own. */
     class Event(val at: Double, val kind: String, val ref: String, val limit: Double, val of: String, val typical: Boolean)
     /** Most happens at first, so the bar's way (0 to 1) is the root of the time. */
     fun seconds(way: Double): Double = way * way * at.last()
@@ -244,6 +244,7 @@ class HeatFilm(
     /** What has happened by `s`, the last of it; before anything has, nothing. */
     fun saying(s: Double): String {
         val e = events.lastOrNull { it.at <= s } ?: return ""
+        if (e.kind == "melts") return if (e.ref.isEmpty()) Msg.gpui_mgmt_thermal_film_melts_board(Power.three(e.limit)) else Msg.gpui_mgmt_thermal_film_melts(e.ref, Power.three(e.limit))
         if (e.kind != "limit") return Msg.gpui_mgmt_thermal_film_warms(e.ref)
         val c = Power.three(e.limit)
         return "${if (e.typical) Msg.gpui_mgmt_thermal_film_typical(e.ref, c) else Msg.gpui_mgmt_thermal_film_limit(e.ref, c)} ${Power.riskOf(e.of)}".trim()

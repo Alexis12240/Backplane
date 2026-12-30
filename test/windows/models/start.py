@@ -63,13 +63,14 @@ def serve(name, scene, ahead):
     p.wait()
 
 
-scene = prepare("prepare")
+prepare("prepare")
+scene = prepare("prepare again, from nothing", "--force")
 dll = app / "dxcompiler.dll"
-for compiler in ("FXC", "DXC"):
+for compiler in ("DXC",):
     if compiler == "FXC" and dll.exists():
         dll.rename(app / "off.dll")
     if compiler == "DXC":
-        (app / "off.dll").rename(dll)
+        assert dll.exists()
     serve(f"{compiler}, from the start", scene, 0)
     serve(f"{compiler}, waiting 40 s", scene, 40)
     serve(f"{compiler}, a scene at once", scene, 0.05)

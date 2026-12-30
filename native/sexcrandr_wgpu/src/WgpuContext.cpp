@@ -346,10 +346,15 @@ WGPUShaderModule WgpuContext::createShaderModule(const std::string& wgslSource, 
     return wgpuDeviceCreateShaderModule(device, &desc);
 }
 
-WGPUShaderModule WgpuContext::loadShaderFile(const std::filesystem::path& path) const {
+WGPUShaderModule WgpuContext::loadShaderFile(const std::filesystem::path& path, const std::filesystem::path& pre) const {
     std::ifstream f(path);
     if (!f) throw std::runtime_error("Cannot open WGSL shader: " + path.string());
     std::ostringstream ss;
+    if (!pre.empty()) {
+        std::ifstream q(pre);
+        if (!q) throw std::runtime_error("Cannot open WGSL shader: " + pre.string());
+        ss << q.rdbuf();
+    }
     ss << f.rdbuf();
     return createShaderModule(ss.str(), path.filename().string().c_str());
 }
@@ -460,7 +465,7 @@ GpuTexture WgpuContext::loadPngTexture(const std::filesystem::path& path, bool s
     return t;
 }
 
-GpuTexture WgpuContext::loadHdrTexture(const std::filesystem::path& path) const {
+GpuTexture WgpuContext::loadHdrTexture(const std::filesystem::path& path, std::vector<float>* pixels) const {
     GpuTexture out;
     int w = 0, h = 0, ch = 0;
     float* data = std::filesystem::is_regular_file(path) ? stbi_loadf(path.string().c_str(), &w, &h, &ch, 4) : nullptr;
@@ -503,6 +508,7 @@ GpuTexture WgpuContext::loadHdrTexture(const std::filesystem::path& path) const 
 
     std::vector<float> cur(data, data + static_cast<size_t>(w) * h * 4);
     stbi_image_free(data);
+    if (pixels) *pixels = cur;
     uint32_t cw = out.width, chH = out.height;
     for (uint32_t mip = 0; mip < out.mipLevels; ++mip) {
         std::vector<uint16_t> halfBuf(cur.size());

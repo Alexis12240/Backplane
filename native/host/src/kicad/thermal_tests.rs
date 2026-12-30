@@ -1,5 +1,5 @@
 use super::*;
-use super::bodies::{Kind, Way};
+use super::bodies::{Faces, Kind, Skin, Way};
 
 fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Ring { vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]] }
 /// A two-layer board of 1 oz copper with the laminate's 1.5 mm between, `w` by `h` mm.
@@ -14,7 +14,7 @@ fn both(f: &Field, p: Pt) -> f64 { let c = f.cell(p).unwrap(); (f.rise[0][c] + f
     // 1 W all over the front of 50 x 40 mm: the back is warmed through the laminate only
     let b = solid(50.0, 40.0);
     let spots: Vec<Spot> = spread(&b.edge[0], 0.5).into_iter().map(|at| Spot { layer: 0, at, watts: 1.0 / 8000.0 }).collect();
-    let f = solve(&b, &spots, 10.0, 0.5).unwrap();
+    let f = solve(&b, &spots, Air::Even(10.0), 0.5).unwrap();
     let (face, through) = (10.0 * 2e-3, K_THROUGH * 2e-3 / 1.5e-3);
     let front = 1.0 / (face + face * through / (face + through));
     near(f.rise[0][300], front, 1e-4, "front"); near(f.rise[1][300], front * through / (face + through), 1e-4, "back");
@@ -23,7 +23,7 @@ fn both(f: &Field, p: Pt) -> f64 { let c = f.cell(p).unwrap(); (f.rise[0][c] + f
 #[test] fn thermal_a_strip_heated_at_one_end_cools_as_a_fin() {
     let b = solid(100.0, 2.0);
     let spots: Vec<Spot> = (0..2).flat_map(|layer| (0..8).map(move |j| Spot { layer, at: [0.125, 0.125 + j as f64 * 0.25], watts: 0.3 / 16.0 })).collect();
-    let f = solve(&b, &spots, 10.0, 0.25).unwrap();
+    let f = solve(&b, &spots, Air::Even(10.0), 0.25).unwrap();
     let m = (2.0 * 10.0 / SHEET).sqrt();
     for x in [0.02, 0.05, 0.09] {
         let hand = 0.3 / (SHEET * 2e-3 * m) * (m * (0.1 - x)).cosh() / (m * 0.1).sinh();
@@ -33,14 +33,14 @@ fn both(f: &Field, p: Pt) -> f64 { let c = f.cell(p).unwrap(); (f.rise[0][c] + f
 #[test] fn thermal_a_point_in_a_wide_board_follows_the_bessel_function() {
     let b = solid(120.0, 120.0);
     let spots: Vec<Spot> = (0..2).map(|layer| Spot { layer, at: [60.25, 60.25], watts: 1.0 }).collect();
-    let f = solve(&b, &spots, 200.0, 0.5).unwrap();
+    let f = solve(&b, &spots, Air::Even(200.0), 0.5).unwrap();
     let reach = (SHEET / 400.0).sqrt() * 1e3; // mm
     for (n, k0) in [(1.0, 0.421024), (2.0, 0.113894)] { near(both(&f, [60.25 + n * reach, 60.25]), 2.0 * k0 / (std::f64::consts::TAU * SHEET), 0.03, &format!("{n} lengths away")) }
 }
 #[test] fn thermal_a_gap_in_the_copper_holds_the_heat_back() {
     // two halves of copper 1 mm apart on the front only; what leaves on the far side came through the gap's laminate
     let b = Body { edge: vec![rect(0.0, 0.0, 20.0, 10.0)], copper: vec![vec![rect(0.0, 0.0, 10.0, 10.0), rect(11.0, 0.0, 20.0, 10.0)]], thick: vec![0.035], gaps: vec![1.5], barrels: vec![], parts: vec![] };
-    let f = solve(&b, &[Spot { layer: 0, at: [2.1, 5.1], watts: 0.2 }], 10.0, 0.25).unwrap();
+    let f = solve(&b, &[Spot { layer: 0, at: [2.1, 5.1], watts: 0.2 }], Air::Even(10.0), 0.25).unwrap();
     let mean = |x0: f64, x1: f64| { let v: Vec<f64> = (0..f.rise[0].len()).filter(|i| (x0..x1).contains(&f.centre(*i)[0])).map(|i| f.rise[0][i]).collect(); v.iter().sum::<f64>() / v.len() as f64 };
     let crossing = 2.0 * 10.0 * 9.5e-3 * 10e-3 * mean(10.5, 20.0);
     near(mean(9.75, 10.0) - mean(11.0, 11.25), crossing * 1e-3 / (K_ALONG * 0.75e-3 * 10e-3), 0.05, "the step over the gap");
@@ -49,7 +49,7 @@ fn both(f: &Field, p: Pt) -> f64 { let c = f.cell(p).unwrap(); (f.rise[0][c] + f
     let far = |n: usize| {
         let mut b = solid(30.0, 30.0);
         b.barrels = (0..n).map(|i| Barrel { at: [14.0 + (i % 3) as f64, 14.0 + (i / 3) as f64], area: 0.02, l0: 0, l1: 1 }).collect();
-        let f = solve(&b, &[Spot { layer: 0, at: [15.0, 15.0], watts: 1.0 }], 10.0, 0.5).unwrap();
+        let f = solve(&b, &[Spot { layer: 0, at: [15.0, 15.0], watts: 1.0 }], Air::Even(10.0), 0.5).unwrap();
         let c = f.cell([15.0, 15.0]).unwrap(); (f.rise[0][c], f.rise[1][c])
     };
     let (bare, sewn) = (far(0), far(9));
@@ -61,14 +61,14 @@ fn both(f: &Field, p: Pt) -> f64 { let c = f.cell(p).unwrap(); (f.rise[0][c] + f
     let spots: Vec<Spot> = (0..400).map(|i| Spot { layer: i % 2, at: [(i % 20) as f64 + 0.5, (i / 20) as f64 + 0.5], watts: 0.4 / 400.0 }).collect();
     let (rise, tau) = (0.4 / (2.0 * 10.0 * 4e-4), (C_LAMINATE * 1.5e-3 + C_CU * 70e-6) / 20.0);
     let at: Vec<f64> = (0..48).map(|i| 0.5 * 1.2f64.powi(i)).collect();
-    let film = march(&b, &spots, 10.0, 1.0, &at).unwrap();
+    let film = march(&b, &spots, Air::Even(10.0), 1.0, &at).unwrap();
     for (f, t) in film.iter().zip(&at) { near(both(f, [10.0, 10.0]), rise * (1.0 - (-t / tau).exp()), 0.01, &format!("at {t} s")) }
-    near(film.last().unwrap().hottest().0, solve(&b, &spots, 10.0, 1.0).unwrap().hottest().0, 0.005, "and ends where the steady state is");
+    near(film.last().unwrap().hottest().0, solve(&b, &spots, Air::Even(10.0), 1.0).unwrap().hottest().0, 0.005, "and ends where the steady state is");
 }
 /// The place that is heated warms first; a far one later, and never more.
 #[test] fn thermal_the_heat_takes_its_time_to_arrive() {
     let b = solid(60.0, 10.0);
-    let film = march(&b, &[Spot { layer: 0, at: [2.0, 5.0], watts: 1.0 }], 10.0, 1.0, &[0.0, 1.0, 10.0, 100.0, 1000.0]).unwrap();
+    let film = march(&b, &[Spot { layer: 0, at: [2.0, 5.0], watts: 1.0 }], Air::Even(10.0), 1.0, &[0.0, 1.0, 10.0, 100.0, 1000.0]).unwrap();
     let (here, there) = (film.iter().map(|f| both(f, [2.0, 5.0])).collect::<Vec<_>>(), film.iter().map(|f| both(f, [55.0, 5.0])).collect::<Vec<_>>());
     assert!(here[0] == 0.0 && here.windows(2).all(|w| w[0] < w[1]) && here.iter().zip(&there).skip(1).all(|(a, b)| a > b), "{here:?} {there:?}");
     assert!(there[1] / there[4] < 0.01 && here[1] / here[4] > 0.1, "{here:?} {there:?}");
@@ -76,10 +76,10 @@ fn both(f: &Field, p: Pt) -> f64 { let c = f.cell(p).unwrap(); (f.rise[0][c] + f
 #[test] fn thermal_there_is_no_temperature_off_the_board_and_no_heat_is_lost_there() {
     let mut b = solid(20.0, 20.0);
     b.edge.push(rect(5.0, 5.0, 15.0, 15.0));
-    let f = solve(&b, &[Spot { layer: 0, at: [10.0, 6.0], watts: 0.5 }], 10.0, 0.5).unwrap();
+    let f = solve(&b, &[Spot { layer: 0, at: [10.0, 6.0], watts: 0.5 }], Air::Even(10.0), 0.5).unwrap();
     assert!(f.cell([10.0, 10.0]).is_none() && f.cell([-1.0, 2.0]).is_none() && f.cell([2.0, 2.0]).is_some());
     near(f.out, 0.5, 1e-5, "what leaves");
-    assert!(solve(&b, &[], 10.0, 0.5).unwrap().hottest().0 == 0.0, "no heat, no rise");
+    assert!(solve(&b, &[], Air::Even(10.0), 0.5).unwrap().hottest().0 == 0.0, "no heat, no rise");
 }
 
 const ECC83: &[u8] = include_bytes!("../../../../test/files/fixtures/plot/ecc83-pp.kicad_pcb");
@@ -131,6 +131,15 @@ fn said(a: &Ask) -> (Value, Option<Value>) { answer(ECC83, &super::super::formal
     assert_eq!(said(&ask(Some(25.0), &[("X9", 1.0)], vec![])).0["status"], "error", "no such part");
 }
 
+#[test] fn thermal_the_film_ends_where_the_solder_melts() {
+    let mut a = ask(Some(25.0), &[("U1", 8.0)], vec![]);
+    a.sizes = HashMap::from([("U1".to_string(), Size { sides: (22.0, 22.0), high: 40.0, volume: 14_000.0 })]);
+    let v = film(ECC83, &super::super::formal::extract::pcb(ECC83).unwrap(), &a).unwrap();
+    let last = |v: &Value| v.as_array().unwrap().last().unwrap().clone();
+    near(last(&v["hottest"]).as_f64().unwrap(), MELTS, 0.02, "no hotter than that");
+    let e = last(&v["events"]);
+    assert_eq!((&e["kind"], &e["ref"], &e["limit_c"], &e["at"]), (&json!("melts"), &json!("U1"), &json!(MELTS), &last(&v["at"])), "{e}");
+}
 #[test] fn thermal_the_film_starts_at_the_air_and_ends_where_the_map_is() {
     use base64::Engine;
     let mut a = ask(Some(25.0), &[("U1", 0.8), ("R4", 0.05)], vec![]);
@@ -157,18 +166,24 @@ fn said(a: &Ask) -> (Value, Option<Value>) { answer(ECC83, &super::super::formal
     assert_eq!(v["no_mass"], json!(["R4"]));
     let u1 = &v["bodies"]["U1"];
     assert_eq!((u1["high"].as_f64(), u1["t"].as_array().unwrap().len(), u1["t"][3].as_array().unwrap().len()), (Some(40.0), FRAMES, TALL));
+    // its cells are on the faces' scale, and the hottest of them is the number beside it
+    let cells = base64::engine::general_purpose::STANDARD.decode(u1["cells"].as_str().unwrap()).unwrap();
+    let each = (u1["nx"].as_u64().unwrap() * u1["ny"].as_u64().unwrap()) as usize * TALL;
+    assert!(each > TALL && cells.len() == FRAMES * each * 2 && u1["box"].as_array().unwrap().len() == 4, "{each}");
+    let last = cells[(FRAMES - 1) * each * 2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).max().unwrap() as f64 * v["scale"].as_f64().unwrap();
+    near(last, n(&v["parts"]["U1"])[FRAMES - 1] - 25.0, 0.01, "the part's own cells");
 }
 
 // ---- the parts
 
 fn part(kind: Kind, watts: f64) -> Part {
     let at = [10.0, 10.0];
-    Part { name: kind.id().into(), kind, back: false, base: rect(5.0, 5.0, 15.0, 15.0), area: 100.0, round: 40.0, high: 10.0, sized: true, watts, ways: vec![Way { from: 0, layer: 0, at, wk: 0.1 }] }
+    Part { name: kind.id().into(), kind, back: false, base: rect(5.0, 5.0, 15.0, 15.0), area: 100.0, round: 40.0, high: 10.0, sized: true, cells: (1, 1), k: [kind.stuff().side, kind.stuff().side, kind.stuff().up], watts, ways: vec![Way { from: 0, layer: 0, at, wk: 0.1 }] }
 }
 fn with(parts: Vec<Part>) -> Body { Body { parts, ..solid(20.0, 20.0) } }
 /// Heat put into a body leaves by the body and by the board, all of it; and what is in the way of the board's face gives nothing twice.
 #[test] fn thermal_a_part_gives_its_heat_to_the_air_and_to_the_board() {
-    let f = solve(&with(vec![part(Kind::Power, 1.0)]), &[], 10.0, 1.0).unwrap();
+    let f = solve(&with(vec![part(Kind::Power, 1.0)]), &[], Air::Even(10.0), 1.0).unwrap();
     near(f.out, 1.0, 1e-5, "what leaves");
     assert!(f.part(0) > f.hottest().0 && f.hottest().0 > 1.0, "the part is hotter than its board: {} {}", f.part(0), f.hottest().0);
     // 0.1 W/K of way: what goes to the board is what the two are apart by, and the board gives it off
@@ -178,7 +193,7 @@ fn with(parts: Vec<Part>) -> Body { Body { parts, ..solid(20.0, 20.0) } }
 }
 /// Metal is as warm at its top as at its foot; plastic warmed from below stays behind, and catches up only in part.
 #[test] fn thermal_metal_warms_through_at_once_and_plastic_stays_behind() {
-    let warm = |k: Kind| { let mut p = part(k, 0.0); p.ways[0].wk = 1.0; march(&with(vec![p]), &[Spot { layer: 0, at: [10.0, 10.0], watts: 1.0 }], 10.0, 1.0, &[0.0, 30.0, 5000.0]).unwrap().iter().map(|f| f.parts[0]).collect::<Vec<_>>() };
+    let warm = |k: Kind| { let mut p = part(k, 0.0); p.ways[0].wk = 1.0; march(&with(vec![p]), &[Spot { layer: 0, at: [10.0, 10.0], watts: 1.0 }], Air::Even(10.0), 1.0, &[0.0, 30.0, 5000.0]).unwrap().iter().map(|f| f.layers(0)).collect::<Vec<_>>() };
     let (metal, plastic) = (warm(Kind::Power), warm(Kind::Plastic));
     let even = |t: &[f64; TALL]| t[TALL - 1] / t[0];
     assert!(even(&metal[1]) > 0.95 && even(&plastic[1]) < 0.35, "after 30 s: {metal:?} {plastic:?}");
@@ -196,10 +211,36 @@ fn with(parts: Vec<Part>) -> Body { Body { parts, ..solid(20.0, 20.0) } }
 /// An 8-pin SOIC on JEDEC's board with two planes (76 x 114 mm): TI gives the LM358 124.7 K/W from its inside to the air there (RθJA, D package).
 #[test] fn thermal_a_small_package_is_as_hot_as_its_datasheet_says() {
     let pad = |i: usize| [38.0 - 2.7 + 5.4 * (i / 4) as f64, 57.0 - 1.905 + 1.27 * (i % 4) as f64];
-    let mut p = Part { name: "U1".into(), kind: Kind::Chip, back: false, base: rect(36.05, 54.55, 39.95, 59.45), area: 19.1, round: 17.6, high: 1.6, sized: true, watts: 0.5, ways: vec![Way { from: 0, layer: 0, at: [38.0, 57.0], wk: 0.0023 }] };
+    let mut p = Part { name: "U1".into(), kind: Kind::Chip, back: false, base: rect(36.05, 54.55, 39.95, 59.45), area: 19.1, round: 17.6, high: 1.6, sized: true, cells: (5, 7), k: [0.9; 3], watts: 0.5, ways: vec![Way { from: 0, layer: 0, at: [38.0, 57.0], wk: 0.0023 }] };
     p.ways.extend((0..8).map(|i| Way { from: TALL / 2, layer: 0, at: pad(i), wk: bodies::through_mould(0.5 * K_CU * 0.6 * 0.15e-3 / 1.5, 0.6) }));
     let traces: Vec<Ring> = (0..8).map(|i| { let [x, y] = pad(i); if i < 4 { rect(x - 25.0, y - 0.125, x, y + 0.125) } else { rect(x, y - 0.125, x + 25.0, y + 0.125) } }).chain((0..8).map(|i| { let [x, y] = pad(i); rect(x - 0.75, y - 0.3, x + 0.75, y + 0.3) })).collect();
     let plane = vec![rect(1.0, 1.0, 75.0, 113.0)];
     let b = Body { edge: vec![rect(0.0, 0.0, 76.0, 114.0)], copper: vec![traces, plane.clone(), plane, vec![]], thick: vec![0.07, 0.035, 0.035, 0.07], gaps: vec![0.3, 0.8, 0.3], barrels: vec![], parts: vec![p] };
-    near(solve(&b, &[], 10.0, 0.5).unwrap().part(0) / 0.5, 124.7, 0.15, "K/W");
+    near(solve(&b, &[], Air::Still { c: 25.0, times: 1.0 }, 0.5).unwrap().part(0) / 0.5, 124.7, 0.15, "K/W");
+}
+
+/// What still air takes: by hand from the same correlations, for a 100 mm square face and an upright one of 10 mm, 50 K over 25 °C. The
+/// radiation of a painted surface alone is 7 W/m²K there.
+#[test] fn thermal_the_air_takes_more_from_what_is_warmer() {
+    let (still, skin) = (Air::Still { c: 25.0, times: 1.0 }, |faces, long| Skin { node: 0, area: 1.0, behind: f64::INFINITY, faces, long });
+    for (s, h) in [(skin(Faces::Up, 0.025), 7.0 + 9.0), (skin(Faces::Down, 0.025), 7.0 + 4.5), (skin(Faces::Side, 0.01), 7.0 + 13.0)] {
+        near(still.takes(&s, 50.0), h, 0.08, &format!("{s:?}"));
+        assert!(still.takes(&s, 100.0) > still.takes(&s, 50.0) && still.takes(&s, 0.0) > 5.0);
+    }
+    let rise = |w: f64| solve(&with(vec![part(Kind::Power, w)]), &[], still, 1.0).unwrap().part(0);
+    let (one, four) = (rise(1.0), rise(4.0));
+    assert!(four > 2.5 * one && four < 3.6 * one, "four times the watts, less than four times the rise: {one} {four}");
+}
+/// A resistor's leads are at its two ends and its heat all along it: the middle is the hottest, as on any of them.
+#[test] fn thermal_a_resistor_is_hottest_in_its_middle_and_a_chip_over_its_die() {
+    let long = |kind: Kind, cells| { let mut p = part(kind, 0.5);
+        (p.base, p.area, p.round, p.high, p.cells) = (rect(6.0, 9.0, 14.0, 11.0), 12.0, 17.0, 2.0, cells);
+        p.ways = [[5.0, 10.0], [15.0, 10.0]].map(|at| Way { from: TALL / 2, layer: 0, at, wk: 0.03 }).to_vec();
+        let f = solve(&with(vec![p.clone()]), &[], Air::Still { c: 25.0, times: 1.0 }, 0.5).unwrap();
+        near(f.out, 0.5, 0.01, "what leaves");
+        (0..7).map(|x| f.parts[0][p.cell(x, 0, TALL - 1)]).collect::<Vec<_>>() };
+    for k in [Kind::Resistor, Kind::Chip] {
+        let t = long(k, (7, 1));
+        assert!(t[3] > t[1] && t[1] > t[0] && (t[0] - t[6]).abs() < 0.05 * t[3], "{k:?}: {t:?}");
+    }
 }

@@ -1,5 +1,6 @@
 #include "ImGuiWgpu.h"
 #include "NativeDialogs.h"
+#include "Movie.h"
 #include "Outlet.h"
 #include "VecMath.h"
 #include "Renderer.h"
@@ -19,14 +20,17 @@
 #include <imgui_impl_sdl2.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -206,6 +210,13 @@ RenderSettings settingsFromJson(const Json& s, const Json& schema, const SceneMa
             rs.hdriIndex = 0;
         }
     }
+    // A cut: the share of the width, the depth and the height that is left (the window says Z for the height).
+    const auto share = [&](const char* axis, bool from) {
+        if (!s.value(std::string("clip") + axis, false)) return 0.0f;
+        return std::clamp(s.value(std::string(from ? "min" : "max") + axis, from ? 0.0f : 100.0f) * 0.01f, 0.0f, 1.0f);
+    };
+    renderer.cutTo(rs, {share("X", true), share("Z", true), share("Y", true)},
+                   {share("X", false), share("Z", false), share("Y", false)});
     (void)manifest;
     return rs;
 }
@@ -296,6 +307,45 @@ void zoomCamera(CameraState& cam, const DeferredRenderer& renderer, const Json& 
 // picture takes a few samples a frame where the GPU has time for them, and rests on more.
 constexpr uint32_t kMovingSamples = 4, kRestingSamples = 8;
 
+// Whether the traced picture is worth a look before all its samples are there: with the grain sieved out, and only
+// on a computer where the rest is still a while away. On a fast one the finished picture is the next thing seen.
+constexpr uint32_t kSievedFrom = 8;
+bool sieveNow(uint32_t samples, uint32_t all, double tookMs) {
+    return samples >= kSievedFrom && samples % 8 == 0 && samples < all && tookMs / samples * (all - samples) > 300.0;
+}
+
+// `put KEY VALUE`: a number of the window's own panel (ui_schema.json), which `set` has only switches of. Its bounds are the panel's; a
+// board colour (`finish`) brings its tint, coat and roughness.
+bool putCommand(Json& s, const Json& schema, const std::string& line) {
+    std::istringstream in(line);
+    std::string op, key;
+    float v = 0.0f;
+    if (!(in >> op) || op != "put") return false;
+    if (!(in >> key >> v) || !std::isfinite(v) || !s.contains(key) || !s[key].is_number()) return true;
+    struct Bounds { const char* key; float least, most; };
+    const auto last = [&](const char* list) { return schema.contains(list) ? float(schema[list].size()) - 1.0f : 0.0f; };
+    const Bounds bounds[] = {
+        {"hdri", 0, last("hdris")}, {"finish", 0, last("finishes")}, {"env", 0, 2.5f}, {"key", 0, 5}, {"rotation", -180, 180},
+        {"opacity", 0, 100}, {"minX", 0, 100}, {"maxX", 0, 100}, {"minY", 0, 100}, {"maxY", 0, 100}, {"minZ", 0, 100}, {"maxZ", 0, 100},
+    };
+    for (const auto& b : bounds) {
+        if (key != b.key) continue;
+        v = std::clamp(v, b.least, std::max(b.least, b.most));
+        if (key != "hdri" && key != "finish") {
+            s[key] = v;
+            return true;
+        }
+        s[key] = int(v);
+        if (key == "finish" && schema.contains("finishes")) {
+            const auto& f = schema["finishes"][int(v)];
+            s["tint"] = f[1];
+            s["coat"] = f[2];
+            s["rough"] = f[3];
+        }
+    }
+    return true;
+}
+
 // The heat film (Heat.h): `heat FILE` shows one, `heat` takes it away, `way 0..1` is where along it
 // the picture stands, `smoke 0|1` is the illustration over a part past its limit.
 bool heatCommand(DeferredRenderer& renderer, const std::string& line) {
@@ -313,12 +363,130 @@ bool heatCommand(DeferredRenderer& renderer, const std::string& line) {
                 renderer.heat().hide();
             }
         }
-    } else if (op == "way" && in >> x && std::isfinite(x)) renderer.heat().setWay(x);
+    } else if (op == "map") {
+        if (line.size() <= 4) renderer.heat().hide();
+        else {
+            try {
+                renderer.heat().show(CopperMap::read(line.substr(4)));
+            } catch (const std::exception& e) {
+                std::cerr << "[sexcrandr_wgpu] " << e.what() << "\n";
+                renderer.heat().hide();
+            }
+        }
+    } else if (op == "blend" && in >> x && std::isfinite(x)) renderer.heat().setBlend(x);
+    else if (op == "way" && in >> x && std::isfinite(x)) renderer.heat().setWay(x);
     else if (op == "smoke" && in >> x) renderer.heat().setSmoke(x != 0.0f);
     else return false;
     renderer.resetAccumulation();
     return true;
 }
+
+// `film SECONDS FILE`: once around the board from where the view stands, each picture as finished as a saved one, and a
+// simulation warms meanwhile. `film N TOTAL` says how far it is, `film ok` or `film failed WHY` how it ended.
+// `film stop` ends it. Nothing is left of a film that was not finished.
+class Filming {
+  public:
+    static constexpr uint32_t kFps = 30;
+    bool on() const { return mMovie != nullptr; }
+    static constexpr uint32_t kWidth = 1920, kHeight = 1080;
+    // Where a picture of the film is shown whole in one of `w` x `h`: left, top, width, height.
+    static std::array<uint32_t, 4> within(uint32_t w, uint32_t h) {
+        const uint32_t wide = std::max(1u, std::min(w, h * kWidth / kHeight)), high = std::max(1u, std::min(h, w * kHeight / kWidth));
+        return {(w - wide) / 2, (h - high) / 2, wide, high};
+    }
+    // The last one so, black around it.
+    std::vector<uint8_t> shown(uint32_t w, uint32_t h) const {
+        std::vector<uint8_t> out(size_t(w) * h * 4, 0);
+        for (size_t i = 3; i < out.size(); i += 4) out[i] = 255;
+        const auto [left, top, wide, high] = within(w, h);
+        for (uint32_t y = 0; y < high && !mPicture.empty(); ++y) {
+            const uint32_t y0 = y * kHeight / high, y1 = std::max(y0 + 1, (y + 1) * kHeight / high);
+            for (uint32_t x = 0; x < wide; ++x) {
+                const uint32_t x0 = x * kWidth / wide, x1 = std::max(x0 + 1, (x + 1) * kWidth / wide);
+                uint32_t sum[3] = {};
+                for (uint32_t v = y0; v < y1; ++v)
+                    for (uint32_t u = x0; u < x1; ++u)
+                        for (int c = 0; c < 3; ++c) sum[c] += mPicture[(size_t(v) * kWidth + u) * 4 + c];
+                uint8_t* to = &out[(size_t(top + y) * w + left + x) * 4];
+                for (int c = 0; c < 3; ++c) to[c] = uint8_t(sum[c] / ((y1 - y0) * (x1 - x0)));
+            }
+        }
+        return out;
+    }
+    uint32_t samples() const { return uint32_t(mSamples); }
+
+    // True when the line was about a film.
+    bool command(DeferredRenderer& renderer, const std::string& line, const CameraState& cam, const RenderSettings& rs,
+                 int samples) {
+        std::istringstream in(line);
+        std::string op, file;
+        if (!(in >> op) || op != "film") return false;
+        float seconds = 0.0f;
+        if (line == "film stop") {
+            if (on()) end(renderer, "stopped");
+            return true;
+        }
+        if (on() || !(in >> seconds) || !(seconds > 0.0f) || !std::getline(in >> std::ws, file) || file.empty()) return true;
+        mFile = std::filesystem::u8path(file);
+        std::string why;
+        mMovie = Movie::open(mFile, kWidth, kHeight, kFps, why);
+        if (!mMovie) {
+            std::cout << "film failed " << why << std::endl;
+            return true;
+        }
+        mCam = cam;
+        mRs = rs;
+        mRs.pathtrace = mRs.useOidn = true;
+        mRs.realtime = false;
+        mSamples = samples;
+        mShot = 0;
+        mTotal = std::max(1, int(std::lround(std::min(seconds, 120.0f) * kFps)));
+        mWay = renderer.heat().way();
+        std::cout << "film 0 " << mTotal << std::endl;
+        return true;
+    }
+
+    // Keeps a command for after the film. Of a simulation that plays meanwhile only the last instant counts.
+    static void hold(std::vector<std::string>& later, const std::string& line) {
+        if (!later.empty() && line.rfind("way ", 0) == 0 && later.back().rfind("way ", 0) == 0) later.back() = line;
+        else later.push_back(line);
+    }
+
+    // The next picture. True while there is one to show.
+    bool step(const WgpuContext& ctx, DeferredRenderer& renderer) {
+        CameraState cam = mCam;
+        cam.yawDeg = std::remainder(mCam.yawDeg + 360.0f * float(mShot) / float(mTotal), 360.0f);
+        // It is hot for the last sixth, to be looked at.
+        if (renderer.heat().warms()) renderer.heat().setWay(std::min(1.0f, 1.2f * float(mShot) / float(mTotal)));
+        if (!renderer.renderStill(ctx, cam, mRs, kWidth, kHeight, mSamples, mPicture)) return end(renderer, "failed picture");
+        if (!mMovie->add(mPicture.data())) return end(renderer, "failed encoder");
+        std::cout << "film " << ++mShot << ' ' << mTotal << std::endl;
+        if (mShot < mTotal) return true;
+        return end(renderer, mMovie->close() ? "ok" : "failed encoder");
+    }
+
+    bool end(DeferredRenderer& renderer, const char* how) {
+        if (!on()) return false;
+        mMovie.reset();
+        if (std::string_view(how) != "ok") {
+            std::error_code gone;
+            std::filesystem::remove(mFile, gone);
+        }
+        if (renderer.heat().warms()) renderer.heat().setWay(mWay);
+        renderer.resetAccumulation();
+        std::cout << "film " << how << std::endl;
+        return false;
+    }
+
+  private:
+    std::unique_ptr<Movie> mMovie;
+    std::filesystem::path mFile;
+    std::vector<uint8_t> mPicture;
+    CameraState mCam;
+    RenderSettings mRs;
+    int mSamples = 32, mShot = 0, mTotal = 0;
+    float mWay = 1.0f;
+};
 
 // While there is no board to show, a small picture of a made-up one is drawn twice and thrown away:
 // with its shaders finished by then, the first of the real one comes seconds sooner.
@@ -456,11 +624,20 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
     // No screen shows more than this many pictures.
     constexpr auto kSoonest = std::chrono::milliseconds(6);
     bool moved = true, rested = false, tracing = false, denoising = false, done = false, relit = false;
+    Clock::time_point traceBegan{};
     MovingSamples moving;
     Pace pace;
     auto lastInput = Clock::now(), asked = lastInput, lastBegan = lastInput - kSoonest;
     std::string lastOp;
-    auto act = [&](const std::string& line) {
+    Filming filming;
+    std::vector<std::string> later;
+    std::function<void(const std::string&)> act;
+    auto back = [&] { // a film has ended: the view is as it was, and what came meanwhile is done now
+        renderer.resize(ctx, w, h);
+        moved = true;
+        for (const auto& line : std::exchange(later, {})) act(line);
+    };
+    act = [&](const std::string& line) {
         std::istringstream in(line);
         std::string op;
         in >> op;
@@ -468,6 +645,23 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
         // A turn or a pan starts from what is in the middle.
         if ((op == "pan" || (op == "orbit" && cam.onSurface)) && op != lastOp)
             anchorCamera(cam, renderer, s, aspect(), 0.0f, 0.0f);
+        if (op == "film") {
+            const bool was = filming.on();
+            filming.command(renderer, line, cam, settingsFromJson(s, schema, manifest, assetsDir, ctx, renderer),
+                            static_cast<int>(kSamples));
+            if (was && !filming.on()) back();
+            return;
+        }
+        // A film is of one view: what would change it waits until it is done, and another board ends it.
+        if (filming.on()) {
+            if (op == "load") {
+                filming.end(renderer, "stopped");
+                back();
+            } else if (op != "pick" && op != "look?" && op != "lit") {
+                filming.hold(later, line);
+                return;
+            }
+        }
         if (op != "look?") lastOp = op;
         if (op == "pick" && in >> x >> y) {
             std::cout << "picked " << pickPart(ctx, renderer, cam, s, aspect(), x, y) << std::endl;
@@ -484,7 +678,7 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
             if (!done) moved = true;
             return;
         }
-        if (heatCommand(renderer, line) || backgroundCommand(s, line) || lookFrom(cam, s, manifest, aspect(), line)) {
+        if (heatCommand(renderer, line) || backgroundCommand(s, line) || putCommand(s, schema, line) || lookFrom(cam, s, manifest, aspect(), line)) {
         } else if (op == "orbit" && in >> x >> y) {
             cam.yawDeg = std::remainder(cam.yawDeg - x * 0.35f, 360.0f);
             cam.pitchDeg = std::clamp(cam.pitchDeg + y * 0.30f, -89.5f, 89.5f);
@@ -557,6 +751,15 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
         cam.ortho = s.value("ortho", false);
         cam.dofEnabled = s.value("dof", true) && !cam.ortho;
         const std::string shot = s.value("shot", std::string("custom"));
+        if (filming.on()) {
+            const bool more = filming.step(ctx, renderer);
+            auto picture = filming.shown(w, h);
+            if (raw) for (size_t i = 0; i + 3 < picture.size(); i += 4) std::swap(picture[i], picture[i + 2]);
+            if (out.room(std::chrono::milliseconds(0)))
+                showFrame(out, std::move(picture), w, h, filming.samples(), cam, shot, raw);
+            if (!more) back();
+            continue;
+        }
         const bool still = Clock::now() - lastInput > std::chrono::milliseconds(180);
         if (moved || (still && !rested)) {
             // The picture before is still to leave, or it is too soon: what is asked for meanwhile goes into this one.
@@ -616,6 +819,7 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
         if (!tracing) {
             renderer.resetAccumulation();
             tracing = true;
+            traceBegan = Clock::now();
         }
         renderer.renderSample(ctx, cam, rs, renderer.offscreenView(), true);
         // Fence each sample so new input never waits behind a queue of them.
@@ -627,8 +831,12 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
                 done = true;
                 showFrame(out, renderer.readOffscreen(ctx, raw), w, h, n, cam, shot, raw);
             }
+        } else if (sieveNow(n, kSamples, Pace::ms(Clock::now() - traceBegan)) && out.room(std::chrono::milliseconds(0))) {
+            renderer.presentSieved(ctx, renderer.offscreenView());
+            showFrame(out, renderer.readOffscreen(ctx, raw), w, h, n, cam, shot, raw);
         }
     }
+    filming.end(renderer, "stopped");
     return 0;
 }
 
@@ -641,7 +849,7 @@ int main(int argc, char** argv) {
         bool flagRtIndirect = false;
         bool flagOidn = false;
         bool flagServe = false, flagRaw = false, flagWait = false;
-        std::string heatFile, heatWay = "1";
+        std::string heatFile, mapFile, heatWay = "1";
         bool heatSmoke = true;
         std::string customAssetsDir;
         std::string customShadersDir;
@@ -656,6 +864,7 @@ int main(int argc, char** argv) {
             if (a == "--raw") { flagRaw = true; continue; }
             if (a == "--wait") { flagWait = true; continue; }
             if (a == "--heat" && i + 1 < argc) { heatFile = argv[++i]; continue; }
+            if (a == "--map" && i + 1 < argc) { mapFile = argv[++i]; continue; }
             if (a == "--heat-way" && i + 1 < argc) { heatWay = argv[++i]; continue; }
             if (a == "--no-smoke") { heatSmoke = false; continue; }
             if (a == "--assets" && i + 1 < argc) { customAssetsDir = argv[++i]; continue; }
@@ -668,7 +877,7 @@ int main(int argc, char** argv) {
             std::cerr << "Usage: sexcrandr_wgpu --scene <scene.json> [--headless --out out.png] "
                          "[--shot hero|closeup|macro|top|bottom|...] [--width W] [--height H] "
                          "[--samples N] [--pathtrace] [--rt] [--oidn] [--serve [--raw]] [--wait] "
-                         "[--heat film.json [--heat-way 0..1] [--no-smoke]]\n";
+                         "[--heat film.json [--heat-way 0..1] [--no-smoke]] [--map map.json]\n";
             return 1;
         }
 
@@ -772,6 +981,7 @@ int main(int argc, char** argv) {
             phase("scene");
             if (flagWait) std::cout << "loaded" << std::endl;
 
+            if (!mapFile.empty()) renderer.heat().show(CopperMap::read(mapFile));
             if (!heatFile.empty()) {
                 renderer.heat().show(HeatFilm::read(heatFile));
                 heatCommand(renderer, "way " + heatWay);
@@ -1002,12 +1212,29 @@ int main(int argc, char** argv) {
         bool pressed = false, asked = false; // with the button that selects, with the one that asks for a menu
         std::chrono::steady_clock::time_point moving{}; // the heat film's last step
         std::chrono::steady_clock::time_point traced{}; // when the traced picture was done
+        std::chrono::steady_clock::time_point traceBegan{};
         CameraState shownCam;
         Json shownState;
         uint32_t movingSamples = 1;
         int late = 0; // frames that came late with several samples; the third settles it
         bool wasMoving = false;
-        auto handleAction = [&](const std::string& act) {
+        bool filmed = false; // a film has ended: the window has its size back at the next picture
+        Filming filming;
+        std::vector<std::string> later;
+        std::function<void(const std::string&)> handleAction = [&](const std::string& act) {
+            if (act.rfind("film ", 0) == 0) {
+                const bool was = filming.on();
+                filming.command(renderer, act, cam, settingsFromJson(s, schema, manifest, assetsDir, ctx, renderer),
+                                s.value("samples", 32));
+                filmed = was && !filming.on();
+                return;
+            }
+            // A film is of one view: what would change it waits until it is done, and another board ends it.
+            if (filming.on() && act.rfind("load ", 0) != 0) {
+                filming.hold(later, act);
+                return;
+            }
+            if (filming.on()) filmed = !filming.end(renderer, "stopped");
             edited = true;
             const float curAspect = static_cast<float>(fbW) / static_cast<float>(std::max(1, fbH));
             std::string k = act;
@@ -1374,6 +1601,23 @@ int main(int argc, char** argv) {
             cam.dofEnabled = s.value("dof", true) && !cam.ortho;
             RenderSettings rs = settingsFromJson(s, schema, manifest, assetsDir, ctx, renderer);
 
+            if (filming.on()) {
+                if (filming.step(ctx, renderer)) {
+                    const auto part = Filming::within(static_cast<uint32_t>(fbW), static_cast<uint32_t>(fbH));
+                    renderer.presentAccumulated(ctx, backView, &part);
+                    wgpuSurfacePresent(ctx.surface);
+                    wgpuTextureViewRelease(backView);
+                    wgpuTextureRelease(surfTex.texture);
+                    continue;
+                }
+                filmed = true;
+            }
+            if (filmed) {
+                filmed = false;
+                renderer.resize(ctx, static_cast<uint32_t>(fbW), static_cast<uint32_t>(fbH));
+                for (const auto& act : std::exchange(later, {})) handleAction(act);
+            }
+
             const bool rtMode = s.value("realtime", false);
             if (rtMode != prevRtMode) {
                 renderer.resetAccumulation();
@@ -1449,6 +1693,11 @@ int main(int argc, char** argv) {
                         traced = std::chrono::steady_clock::now();
                         kept = 1.0f;
                     }
+                    const uint32_t n = renderer.sampleCount();
+                    if (n == 1) traceBegan = std::chrono::steady_clock::now();
+                    if (sieveNow(n, targetSamples, std::chrono::duration<double, std::milli>(
+                                     std::chrono::steady_clock::now() - traceBegan).count()))
+                        renderer.presentSieved(ctx, renderer.keptView());
                     renderer.showKept(ctx, backView, 1.0f);
                 } else {
                     // Converged (+ OIDN denoised): re-present accumulated HDR without burning GPU
@@ -1533,6 +1782,7 @@ int main(int argc, char** argv) {
             wgpuTextureRelease(surfTex.texture);
         }
 
+        filming.end(renderer, "stopped");
         imguiWgpu.shutdown();
         ImGui_ImplSDL2_Shutdown();
         ImGui::DestroyContext();

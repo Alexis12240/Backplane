@@ -2,6 +2,8 @@
 export interface HeatFilm {
   /** The `id` of the board's temperature it leads to. */
   of?: string;
+  /** The simulated case it is of. */
+  case?: string;
   ambient_c: number; high: number; ticks: number[]; colors: string[];
   at: number[]; x0: number; y0: number; pitch: number; nx: number; ny: number; scale: number; faces: string;
   hottest: number[]; parts: Record<string, number[]>;

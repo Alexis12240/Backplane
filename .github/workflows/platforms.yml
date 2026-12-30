@@ -61,6 +61,12 @@ jobs:
         shell: bash
         working-directory: native/gpui
         run: cargo test --locked --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/shots/suite.txt" | tail -60; test "${PIPESTATUS[0]}" = 0
+      - name: the renderer
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          brew install sdl2 ninja 2>&1 | tail -2; mkdir -p "$RUNNER_TEMP/sx"
+          SDL2_ROOT="$(brew --prefix sdl2)" scripts/build-sexcrandr.sh "$RUNNER_TEMP/sx" 2>&1 | tail -60; test "${PIPESTATUS[0]}" = 0
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with: { name: "desktop-${{ matrix.os }}", path: "${{ runner.temp }}/shots", retention-days: 7 }

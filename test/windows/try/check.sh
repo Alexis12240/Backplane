@@ -43,6 +43,7 @@ one() { # NAME SCENE SAMPLES
   echo "$1, $3 samples: exit $?, $((SECONDS - t)) s"; tail -4 draw.txt | cut -c1-300
 }
 one quieta-1 "$scene" 1; one quieta-32 "$scene" 32
+echo "--- extras"; timeout 1500 app/sexcrandr-venv/Scripts/python.exe -I -X utf8 "$(cygpath -w "$here/extras.py")" "$scene" "$(cygpath -w "$shots")" 2>&1; echo "extras: $?"
 root=$(cd "$here/../../.." && pwd)
 mkdir -p cam; CAMERA_OUT=$(cygpath -w "$PWD/cam") SEXCRANDR=$(cygpath -w "$PWD/app") BP_E2E_KICAD=$(cygpath -w "$(dirname "$(dirname "$kc")")") timeout 900 app/sexcrandr-venv/Scripts/python.exe "$(cygpath -w "$root/test/sexcrandr/camera_test.py")" 2>&1 | tail -25
 cp cam/* "$shots/" 2>/dev/null

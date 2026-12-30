@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::{collections::HashMap, sync::Arc};
 
 pub struct Film {
-    /** the hub's own answer, for SexyRendr to read (studio.rs) */ pub raw: Arc<str>,
+    /** the hub's own answer, for SexyRendr to read (studio.rs) */ pub raw: Arc<str>, /** the simulated case it is of, else empty */ pub case: String,
     pub ambient: f64, pub high: f64, pub ticks: Vec<f64>, /** sRGB, 0 to 1 */ pub colors: Arc<Vec<[f32; 3]>>, pub at: Vec<f64>, pub hottest: Vec<f64>, /** what the hub does not know the size of */ pub no_mass: Vec<String>,
     corner: [f32; 2], pitch: f32, size: (usize, usize), scale: f32, cells: Vec<u16>, parts: HashMap<String, Vec<f64>>, /** each part's layers from the board up at each instant, °C, and how high it stands (under 0: on the back) */ bodies: HashMap<String, (f32, Vec<[f64; 6]>)>, events: Vec<Event>,
 }
@@ -70,7 +70,7 @@ impl Film {
         }).collect();
         let text = |v: &Value| v.as_str().unwrap_or("").to_string();
         let events = v["events"].as_array().into_iter().flatten().filter_map(|e| Some(Event { at: e["at"].as_f64()?, kind: text(&e["kind"]), part: text(&e["ref"]), limit: e["limit_c"].as_f64().unwrap_or(0.0), of: text(&e["of"]), typical: e["typical"] == true })).collect();
-        Some(Film { raw: v.to_string().into(), ambient: v["ambient_c"].as_f64()?, high: v["high"].as_f64()?, ticks: nums(&v["ticks"]), colors: Arc::new(colors), at, hottest, no_mass: v["no_mass"].as_array().into_iter().flatten().map(text).collect(),
+        Some(Film { raw: v.to_string().into(), case: v["case"].as_str().unwrap_or("").into(), ambient: v["ambient_c"].as_f64()?, high: v["high"].as_f64()?, ticks: nums(&v["ticks"]), colors: Arc::new(colors), at, hottest, no_mass: v["no_mass"].as_array().into_iter().flatten().map(text).collect(),
             corner: [num("x0")?, num("y0")?], pitch: num("pitch")?, size, scale: num("scale")?, cells, parts, bodies, events })
     }
     /// Most happens at first, so the bar's way (0 to 1) is the root of the time.
@@ -113,6 +113,7 @@ impl Film {
     /// What has happened by `s`, the last of it; before anything has, nothing.
     pub fn saying(&self, s: f64) -> String {
         let Some(e) = self.events.iter().rfind(|e| e.at <= s) else { return String::new() };
+        if e.kind == "melts" { let c = ("c", format!("{:.0}", e.limit).into()); return if e.part.is_empty() { tf("gpui.mgmt.thermal.film.melts.board", &[c]) } else { tf("gpui.mgmt.thermal.film.melts", &[("ref", e.part.clone().into()), c]) } }
         if e.kind != "limit" { return tf("gpui.mgmt.thermal.film.warms", &[("ref", e.part.clone().into())]) }
         let of = [("ref", e.part.clone().into()), ("c", format!("{:.0}", e.limit).into())];
         let over = if e.typical { tf("gpui.mgmt.thermal.film.typical", &of) } else { tf("gpui.mgmt.thermal.film.limit", &of) };
