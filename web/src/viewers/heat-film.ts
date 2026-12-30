@@ -23,8 +23,8 @@ export const clock = (s: number): string => s < 60 ? `${Math.round(s)} s` : `${M
 export function saying(film: HeatFilm, s: number): string {
   const e = film.events.filter((e) => e.at <= s).at(-1);
   if (!e) return "";
-  if (e.kind === "melts") return e.ref ? t("gpui.mgmt.thermal.film.melts", "{ref} reaches {c} °C, where lead-free solder begins to melt. Past that the estimate no longer holds, so it ends here.", { ref: e.ref, c: e.limit_c ?? 0 })
-    : t("gpui.mgmt.thermal.film.melts.board", "The board reaches {c} °C, where lead-free solder begins to melt. Past that the estimate no longer holds, so it ends here.", { c: e.limit_c ?? 0 });
+  if (e.kind === "melts") return e.ref ? t("gpui.mgmt.thermal.film.melts", "{ref} reaches {c} °C: lead-free solder begins to melt there, and the estimate ends.", { ref: e.ref, c: e.limit_c ?? 0 })
+    : t("gpui.mgmt.thermal.film.melts.board", "The board reaches {c} °C: lead-free solder begins to melt there, and the estimate ends.", { c: e.limit_c ?? 0 });
   if (e.kind !== "limit") return t("gpui.mgmt.thermal.film.warms", "{ref} warms first", { ref: e.ref });
   const c = e.limit_c ?? 0;
   const over = e.typical ? t("gpui.mgmt.thermal.film.typical", "{ref} is over what its kind usually stands, {c} °C.", { ref: e.ref, c }) : t("gpui.mgmt.thermal.film.limit", "{ref} is over its limit, {c} °C.", { ref: e.ref, c });

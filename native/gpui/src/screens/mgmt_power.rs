@@ -461,7 +461,7 @@ fn cases(mut list: Stateful<Div>, d: &Value, sel: Option<&str>, map: Option<&str
             .when(on, |x| x.bg(c("raise")).child(div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(c("accent")))).hover(|x| x.bg(c("panel")))
             .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(name.clone())).child(div().flex_shrink_0().text_color(c(&tone)).child(say));
         list = list.child(row.on_click(cx.listener(move |this, _, _, cx| select_case(this, &name, cx))));
-        if on { list = list.child(case_detail(r, map, film.filter(|f| f.0 == name).map(|f| f.1), kicad, light, cx)) }
+        if on { list = list.child(case_detail(r, map, film.filter(|f| f.0 == s(r, "case")).map(|f| f.1), kicad, light, cx)) }
     }
     list
 }

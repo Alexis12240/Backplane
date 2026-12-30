@@ -5657,8 +5657,8 @@ gpui.mgmt.thermal.film.warms	{ref} warms first	{ref} が最初に温まります
 gpui.mgmt.thermal.film.limit	{ref} is over its limit, {c} °C.	{ref} が上限 {c} °C を超えました。	{ref} pasó de su límite, {c} °C.
 gpui.mgmt.thermal.film.note	Estimate, not a measurement. Limits are typical of each kind of part: check the datasheet.	推定値であり、測定値ではありません。上限は部品の種類ごとの代表値です。データシートを確認してください。	Estimación, no medición. Los límites son los típicos de cada tipo de pieza: revisa la hoja de datos.
 gpui.mgmt.thermal.film.nomass	No 3D model, so their size is a guess: {what}	3Dモデルがないため大きさは概算: {what}	Sin modelo 3D, su tamaño es aproximado: {what}
-gpui.mgmt.thermal.film.melts	{ref} reaches {c} °C, where lead-free solder begins to melt. Past that the estimate no longer holds, so it ends here.	{ref} が {c} °C に達しました。鉛フリーはんだが溶け始める温度です。これより先は推定が成り立たないため、ここで終わります。	{ref} llega a {c} °C, donde empieza a fundirse la soldadura sin plomo. De ahí en adelante la estimación ya no vale, así que termina aquí.
-gpui.mgmt.thermal.film.melts.board	The board reaches {c} °C, where lead-free solder begins to melt. Past that the estimate no longer holds, so it ends here.	基板が {c} °C に達しました。鉛フリーはんだが溶け始める温度です。これより先は推定が成り立たないため、ここで終わります。	La tarjeta llega a {c} °C, donde empieza a fundirse la soldadura sin plomo. De ahí en adelante la estimación ya no vale, así que termina aquí.
+gpui.mgmt.thermal.film.melts	{ref} reaches {c} °C: lead-free solder begins to melt there, and the estimate ends.	{ref} が {c} °C に到達。鉛フリーはんだが溶け始めるため、推定はここで終わります。	{ref} llega a {c} °C: ahí empieza a fundirse la soldadura sin plomo y la estimación termina.
+gpui.mgmt.thermal.film.melts.board	The board reaches {c} °C: lead-free solder begins to melt there, and the estimate ends.	基板が {c} °C に到達。鉛フリーはんだが溶け始めるため、推定はここで終わります。	La tarjeta llega a {c} °C: ahí empieza a fundirse la soldadura sin plomo y la estimación termina.
 gpui.mgmt.thermal.film.case	In the case “{case}”, with the power each part draws in the simulation. That power stays the same while it warms: a fuse that blows or a regulator that shuts down is not counted.	ケース「{case}」、各部品のシミュレーション上の消費電力による推定。温まってもその電力は変わらないものとし、ヒューズの溶断やレギュレーターの停止は考慮しません。	En el caso «{case}», con la potencia que cada pieza consume en la simulación. Esa potencia no cambia al calentarse: no cuenta que un fusible se funda ni que un regulador se apague.
 gpui.mgmt.thermal.film.typical	{ref} is over what its kind usually stands, {c} °C.	{ref} が同種の部品の一般的な上限 {c} °C を超えました。	{ref} pasó de lo que suele aguantar su tipo, {c} °C.
 gpui.mgmt.thermal.part	Hottest part: {ref}, ≈ {c} °C	最も熱い部品: {ref}、約 {c} °C	Pieza más caliente: {ref}, ≈ {c} °C
@@ -11117,10 +11117,10 @@ kicad.said.unread	the board could not be read	基板を読み取れませんで�
     /// gpui.mgmt.thermal.film.nomass = No 3D model, so their size is a guess: {what}
     static func gpui_mgmt_thermal_film_nomass(what: String) -> String { f("gpui.mgmt.thermal.film.nomass", ["what": what]) }
 
-    /// gpui.mgmt.thermal.film.melts = {ref} reaches {c} °C, where lead-free solder begins to melt. Past that the estimate no longer holds, so it ends here.
+    /// gpui.mgmt.thermal.film.melts = {ref} reaches {c} °C: lead-free solder begins to melt there, and the estimate ends.
     static func gpui_mgmt_thermal_film_melts(ref: String, c: String) -> String { f("gpui.mgmt.thermal.film.melts", ["ref": ref, "c": c]) }
 
-    /// gpui.mgmt.thermal.film.melts.board = The board reaches {c} °C, where lead-free solder begins to melt. Past that the estimate no longer holds, so it ends here.
+    /// gpui.mgmt.thermal.film.melts.board = The board reaches {c} °C: lead-free solder begins to melt there, and the estimate ends.
     static func gpui_mgmt_thermal_film_melts_board(c: String) -> String { f("gpui.mgmt.thermal.film.melts.board", ["c": c]) }
 
     /// gpui.mgmt.thermal.film.case = In the case “{case}”, with the power each part draws in the simulation. That power stays the same while it warms: a fuse that blows or a regulator that shuts down is not counted.

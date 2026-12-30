@@ -140,20 +140,25 @@ pub fn shown(m: &super::mgmt::Mgmt, key: &str) -> Option<Rc<Map>> { if m.peek()[
 
 /// The map for SexyRendr to put on the board's own copper: a net's or a case's, while the Power panel is open beside it.
 pub fn solid(m: &super::mgmt::Mgmt) -> Option<Rc<Map>> { m.power_map.map.as_ref().filter(|x| m.peek()["open"] == "power" && !x.raw.is_empty()).cloned() }
+/// The numbers of a scale that stand at least `gap` of it apart; its two ends come first.
+fn apart(all: Vec<(f32, String)>, gap: f32) -> Vec<(f32, String)> {
+    let Some(end) = all.last().map(|t| t.0) else { return all };
+    let mut last = f32::MIN;
+    all.into_iter().filter(|(at, _)| { let keep = *at == end || at - last >= gap && end - at >= gap; if keep { last = *at } keep }).collect()
+}
 /// The row under the 3D view while it wears a map: what the colours are, their scale, and what the marks say.
 pub fn bar(map: &Map, light: bool) -> AnyElement {
     let c = |n: &str| crate::theme::color(light, n);
     let (size, tall) = (crate::scale::tpx(12.), crate::scale::tpx(18.));
     // (as SexyRendr has it: on its own ground, whatever the theme)
     let ramp = div().flex().h(px(9.)).children(map.dark.iter().map(|x| div().flex_1().h_full().bg(rgb(*x))));
-    let ticks = map.legend().into_iter().map(|(at, t)| div().absolute().top(px(11.)).map(|d| if at < 0.1 { d.left_0() } else if at > 0.9 { d.right_0() } else { d.left(relative(at)).ml(px(-14.)) }).whitespace_nowrap().text_size(crate::scale::tpx(10.)).text_color(c("dim")).child(t));
+    let ticks = apart(map.legend(), 0.2).into_iter().map(|(at, t)| div().absolute().top(px(11.)).map(|d| if at < 0.1 { d.left_0() } else if at > 0.9 { d.right_0() } else { d.left(relative(at)).ml(px(-14.)) }).whitespace_nowrap().text_size(crate::scale::tpx(10.)).text_color(c("dim")).child(t));
     let words = map.words().into_iter().take(12).map(|(t, bad)| div().flex_shrink_0().whitespace_nowrap().text_color(c(if bad { "bad" } else { "text" })).when(bad, |d| d.font_weight(FontWeight::BOLD)).child(t));
     crate::ui::with_rect(div().id("solid-map"), || "solid-map".to_string()).w_full().flex_none().p_2().flex().flex_col().gap_1().bg(c("panel")).border_1().border_color(c("line")).text_size(size).text_color(c("text"))
         .child(div().flex().items_center().gap_3()
-            .child(div().flex_1().min_w_0().flex().flex_col()
-                .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::BOLD).child(map.title()))
-                .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(c("dim")).child(if map.case.is_empty() { map.net.clone() } else { map.case.clone() })))
-            .child(div().relative().flex_shrink_0().w(px(320.)).h(px(26.)).child(ramp).children(ticks)))
+            .child(div().flex_shrink_0().whitespace_nowrap().font_weight(FontWeight::BOLD).child(map.title()))
+            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(c("dim")).child(if map.case.is_empty() { map.net.clone() } else { map.case.clone() })))
+        .child(div().relative().w_full().max_w(px(560.)).h(px(26.)).child(ramp).children(ticks))
         // a row of one height: SexyRendr's window above it must not change its size with the words
         .child(div().h(tall * 2.).line_height(tall).overflow_hidden().flex().flex_wrap().gap_x_4().children(words))
         .child(div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(if map.inner { format!("{} {}", tf("gpui.mgmt.power.map.through", &[]), tf("gpui.mgmt.power.map.outer", &[])) } else { tf("gpui.mgmt.power.map.through", &[]) })).into_any_element() // i18n-ok: two sentences of the catalog
@@ -305,6 +310,12 @@ fn legend(window: &mut Window, cx: &mut App, map: &Map, b: Bounds<Pixels>, light
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+    #[test] fn a_scale_in_a_row_has_no_number_over_another() {
+        let all = |v: &[f32]| v.iter().map(|x| (*x, String::new())).collect::<Vec<_>>();
+        let at = |v: &[f32]| apart(all(v), 0.2).into_iter().map(|t| t.0).collect::<Vec<_>>();
+        assert_eq!(at(&[0.0, 0.1, 0.35, 0.5, 0.65, 0.9, 1.0]), [0.0, 0.35, 0.65, 1.0]);
+        assert_eq!((at(&[0.5]), at(&[])), (vec![0.5], vec![]));
+    }
     fn answer(kind: &str) -> Value {
         json!({"net": "P", "kind": kind, "steps": [0.0, 0.01, 0.02], "ticks": [[if kind == "voltage" { 0.0 } else { 0.01 }, 0.0], [0.02, 0.8]], "colors": {"dark": ["#000001", "#000002", "#000003"], "light": ["#000004", "#000005", "#000006"]}, "peak": 0.025,
             "layers": [{"layer": 12, "name": "F.Cu", "steps": [[0, [[0, 0, 1000, 0, 1000, 1000]]], [2, [[0, 0, 500, 0, 500, 500]]]]}, {"layer": 5, "name": "B.Cu", "steps": []}],
