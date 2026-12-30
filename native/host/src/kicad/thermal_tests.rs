@@ -131,6 +131,15 @@ fn said(a: &Ask) -> (Value, Option<Value>) { answer(ECC83, &super::super::formal
     assert_eq!(said(&ask(Some(25.0), &[("X9", 1.0)], vec![])).0["status"], "error", "no such part");
 }
 
+#[test] fn thermal_the_film_ends_where_the_solder_melts() {
+    let mut a = ask(Some(25.0), &[("U1", 8.0)], vec![]);
+    a.sizes = HashMap::from([("U1".to_string(), Size { sides: (22.0, 22.0), high: 40.0, volume: 14_000.0 })]);
+    let v = film(ECC83, &super::super::formal::extract::pcb(ECC83).unwrap(), &a).unwrap();
+    let last = |v: &Value| v.as_array().unwrap().last().unwrap().clone();
+    near(last(&v["hottest"]).as_f64().unwrap(), MELTS, 0.02, "no hotter than that");
+    let e = last(&v["events"]);
+    assert_eq!((&e["kind"], &e["ref"], &e["limit_c"], &e["at"]), (&json!("melts"), &json!("U1"), &json!(MELTS), &last(&v["at"])), "{e}");
+}
 #[test] fn thermal_the_film_starts_at_the_air_and_ends_where_the_map_is() {
     use base64::Engine;
     let mut a = ask(Some(25.0), &[("U1", 0.8), ("R4", 0.05)], vec![]);

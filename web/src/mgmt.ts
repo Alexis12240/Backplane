@@ -3005,7 +3005,7 @@ export class MgmtStrip {
     box.setAttribute("data-testid", "mgmt-power-starts");
     box.appendChild(span("", t("gpui.mgmt.start.title", "What do you want to see?")));
     for (const s of starts) {
-      const busy = s.state === "working" || (s.id === "film" && this.filmAsked);
+      const busy = s.state === "working" || (s.id === "film" && this.filmAsked === "");
       const next = this.startNext === s.id;
       const on = next || startOn(s, this.powerMap);
       const [icon, title] = {
@@ -3124,6 +3124,12 @@ export class MgmtStrip {
           btn.setAttribute("aria-pressed", String(on));
           bar.append(btn);
         }
+        if (r.film) {
+          const busy = this.filmAsked === r.case;
+          const film = button("mgmt-case-film", busy ? t("gpui.mgmt.thermal.film.working", "Working it out…") : t("gpui.mgmt.thermal.film", "Watch it warm up"), () => { this.setPowerMap(null); this.askFilm(r.case); });
+          (film as HTMLButtonElement).disabled = busy;
+          bar.append(film);
+        }
         box.appendChild(bar);
         for (const l of r.limits ?? []) {
           const end = limitEnd(l), has = { what: l.what, value: inUnit(l.value, l.unit), limit: inUnit(end.limit, l.unit) };
@@ -3172,8 +3178,8 @@ export class MgmtStrip {
       film.type = "button";
       film.className = "bp-mgmt-btn";
       film.setAttribute("data-testid", "mgmt-power-film");
-      film.textContent = this.filmAsked ? t("gpui.mgmt.thermal.film.working", "Working it out…") : t("gpui.mgmt.thermal.film", "Watch it warm up");
-      film.disabled = this.filmAsked;
+      film.textContent = this.filmAsked === "" ? t("gpui.mgmt.thermal.film.working", "Working it out…") : t("gpui.mgmt.thermal.film", "Watch it warm up");
+      film.disabled = this.filmAsked === "";
       film.addEventListener("click", () => this.askFilm());
       head.append(film, btn);
       const line = document.createElement("div");
@@ -3335,22 +3341,24 @@ export class MgmtStrip {
     });
   }
 
-  /** The film of how the board warms: worked out by the hub when it is asked for, and played on the 3D board. */
-  private filmAsked = false;
+  /** The film of how the board warms: worked out by the hub when it is asked for, and played on the 3D board. `filmAsked`: the simulated case it is
+   *  asked of, "" for the board as it was asked about. */
+  private filmAsked: string | null = null;
   private filmOf: string[] = [];
   /** The temperature a film is of, by what it says: the panel's data comes again for other reasons, too. */
   private warmth(): string { const v = this.getPanelData<PowerInfo>("power")?.thermal; return v?.id ?? JSON.stringify(v ?? null); }
-  private askFilm(): void {
+  private askFilm(named = ""): void {
     this.startNext = "";
-    this.filmAsked = true;
+    this.filmAsked = named;
     this.powerStatus = "";
     this.render();
     const of = this.warmth();
-    void this.cb.hub.rpc<HeatFilm>("mgmt.power.film", { project: this.project }, 300_000).then((film) => {
+    void this.cb.hub.rpc<HeatFilm>("mgmt.power.film", { project: this.project, case: named }, 300_000).then((film) => {
+      if (this.filmAsked !== named) return; // another was asked for since
       // asking can work the temperature out anew, and the film may come before that does
       const fits = [of, film.of ?? of];
       if (fits.includes(this.warmth())) { this.filmOf = fits; this.cb.onHeatFilm?.(film); }
-    }).catch((e) => { this.powerStatus = e instanceof Error ? e.message : String(e); }).finally(() => { this.filmAsked = false; this.render(); });
+    }).catch((e) => { this.powerStatus = e instanceof Error ? e.message : String(e); }).finally(() => { if (this.filmAsked === named) this.filmAsked = null; this.render(); });
   }
 
   /** The entry pressed while the hub was still working it out; anything else looked at first lets it go (`setPowerMap`). */

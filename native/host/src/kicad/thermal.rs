@@ -392,6 +392,8 @@ fn risk(ask: &Ask, p: &Part) -> Option<(f64, Value)> { limit(ask, p).map(|(c, ow
 const FRAMES: usize = 30;
 const FILM_CELLS: f64 = 16_000.0;
 const FILM_FINEST: f64 = 0.5;
+/// Where lead-free solder (SAC305) begins to melt, °C: a film goes no further.
+const MELTS: f64 = 217.0;
 /// How much over the air a part is when the film first says that it warms, K.
 const WARMS: f64 = 10.0;
 
@@ -411,13 +413,28 @@ pub fn film(file: &[u8], b: &Pcb, ask: &Ask) -> Result<Value, String> {
     let end = 6.0 * cut(&body, still, pitch)?.time()?;
     let mut at: Vec<f64> = (0..FRAMES).map(|i| end * (1.25f64.powi(i as i32) - 1.0) / (1.25f64.powi(FRAMES as i32 - 1) - 1.0)).collect();
     at[FRAMES - 1] = end;
-    let frames = march(&body, &spots, still, pitch, &at)?;
+    let mut frames = march(&body, &spots, still, pitch, &at)?;
+    // past the heat that melts the solder nothing is as it was given any more: neither the joints nor the watts. The film is of the time up to there
+    let peak = |frames: &[Field]| -> Vec<f64> { frames.iter().map(|f| air + (0..body.parts.len()).map(|i| f.part(i)).fold(f.hottest().0, f64::max)).collect() };
+    let melts = passes(&at, &peak(&frames), MELTS);
+    if let Some(end) = melts {
+        let by = end / at[FRAMES - 1];
+        for t in &mut at { *t *= by }
+        frames = march(&body, &spots, still, pitch, &at)?;
+    }
     let warm: Vec<Vec<f64>> = (0..body.parts.len()).map(|i| frames.iter().map(|f| air + f.part(i)).collect()).collect();
-    let when = |t: &[f64], c: f64| (1..t.len()).find(|i| t[*i] >= c).map(|i| if t[i - 1] >= c { at[i - 1] } else { at[i - 1] + (at[i] - at[i - 1]) * (c - t[i - 1]) / (t[i] - t[i - 1]) });
+    let when = |t: &[f64], c: f64| passes(&at, t, c);
     let all = || body.parts.iter().zip(&warm);
     let mut events: Vec<(f64, Value)> = all().filter_map(|(p, t)| when(t, air + WARMS).map(|s| (s, json!({"kind": "warms", "ref": p.name})))).min_by(|a, b| a.0.total_cmp(&b.0)).into_iter().collect();
     events.extend(all().filter_map(|(p, t)| { let (c, mut v) = risk(ask, p)?; v["kind"] = json!("limit"); Some((when(t, c)?, v)) }));
     events.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // the last word: the film ends there. The part that is the hottest then, or none when it is the board
+    if melts.is_some() {
+        let last = |t: &[f64]| t.last().copied().unwrap_or(0.0);
+        let (p, t) = all().max_by(|a, b| last(a.1).total_cmp(&last(b.1))).ok_or("nothing on the board is hot")?;
+        let of = if last(t) >= air + frames[FRAMES - 1].hottest().0 { p.name.as_str() } else { "" };
+        events.push((at[FRAMES - 1], json!({"kind": "melts", "ref": of, "limit_c": MELTS})));
+    }
     let hottest: Vec<f64> = frames.iter().map(|f| (0..body.parts.len()).map(|i| f.part(i)).fold(f.hottest().0, f64::max)).collect();
     let top = hottest.iter().copied().fold(0.0, f64::max);
     let (scale, last) = (top.max(1e-6) / 65_535.0, b.layers.len() - 1);
@@ -436,6 +453,10 @@ pub fn film(file: &[u8], b: &Pcb, ask: &Ask) -> Result<Value, String> {
         "parts": by_name(&|i, _| json!(warm[i].iter().map(|t| tenth(*t)).collect::<Vec<_>>())),
         "bodies": by_name(&|i, p| json!({"back": p.back, "high": milli(p.high), "t": layers(i), "box": sheet(p), "reach": milli(p.reach()), "nx": p.cells.0, "ny": p.cells.1, "cells": packed(i)})),
         "events": events.into_iter().map(|(t, mut e)| { e["at"] = json!(tenth(t)); e }).collect::<Vec<_>>(), "no_mass": guessed(&body, ask)}))
+}
+/// When what is `t` at each instant of `at` first reaches `c`.
+fn passes(at: &[f64], t: &[f64], c: f64) -> Option<f64> {
+    (1..t.len()).find(|i| t[*i] >= c).map(|i| if t[i - 1] >= c { at[i - 1] } else { at[i - 1] + (at[i] - at[i - 1]) * (c - t[i - 1]) / (t[i] - t[i - 1]) })
 }
 /// A part's outline, mm: left, top, right, bottom.
 fn sheet(p: &Part) -> [f64; 4] { [p.base[0][0], p.base[0][1], p.base[2][0], p.base[2][1]].map(milli) }

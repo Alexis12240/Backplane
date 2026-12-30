@@ -276,7 +276,7 @@ final class NetMap {
 /// (web/src/viewers/heat-film.ts, heat-data.ts) and Android's HeatFilm. The hub decides the instants, the colours, the numbers on the scale and
 /// what happens.
 final class HeatFilm {
-    /// `kind`: "warms" or "limit"; `typical`: the limit is its kind's (`of`), not its own.
+    /// `kind`: "warms", "limit" or "melts" (the film ends there; no `ref`: the board); `typical`: the limit is its kind's (`of`), not its own.
     struct Event { let at: Double; let kind: String; let ref: String; let limit: Double; let of: String; let typical: Bool }
     /// `of`: the `id` of the board's temperature it leads to. `at`: the instants, s. `box`: micrometres.
     let of: String, air: Double, high: Double, ticks: [Double], colors: [UInt32], at: [Double], nx: Int, ny: Int, box: CGRect, events: [Event]
@@ -320,6 +320,7 @@ final class HeatFilm {
     /// What has happened by `s`, the last of it; before anything has, nothing.
     func saying(_ s: Double) -> String {
         guard let e = events.last(where: { $0.at <= s }) else { return "" }
+        if e.kind == "melts" { return e.ref.isEmpty ? Tr.gpui_mgmt_thermal_film_melts_board(c: Power.three(e.limit)) : Tr.gpui_mgmt_thermal_film_melts(ref: e.ref, c: Power.three(e.limit)) }
         if e.kind != "limit" { return Tr.gpui_mgmt_thermal_film_warms(ref: e.ref) }
         let c = Power.three(e.limit), first = e.typical ? Tr.gpui_mgmt_thermal_film_typical(ref: e.ref, c: c) : Tr.gpui_mgmt_thermal_film_limit(ref: e.ref, c: c)
         return "\(first) \(Power.riskOf(e.of))".trimmingCharacters(in: .whitespaces)

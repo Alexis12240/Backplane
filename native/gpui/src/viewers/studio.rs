@@ -9,7 +9,7 @@ use crate::{
     Backplane,
     hub::Command,
     i18n::{t, tf, trs},
-    screens::{attach, ctxmenu, images, media_copy},
+    screens::{attach, ctxmenu, images, media_copy, netmap::Map},
     theme,
 };
 use gpui::{prelude::*, *};
@@ -18,6 +18,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, Stdio},
+    rc::Rc,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -209,8 +210,10 @@ impl Drop for ClipboardDir {
 struct ChildPane {
     #[cfg(any(windows, target_os = "macos"))]
     stream: stream::Stream,
-    /// The heat film it shows, how many it was given, and the private folder they are written to.
-    film: (Option<Arc<Film>>, u32),
+    /// The heat film it shows, or the map of a net or a case, how many it was given, and the private folder they are written to.
+    film: Option<Arc<Film>>,
+    map: Option<Rc<Map>>,
+    given_n: u32,
     private: Option<PathBuf>,
     notice: Option<(Instant, String)>,
     status: String,
@@ -683,7 +686,9 @@ impl ChildPane {
         Some(Self {
             #[cfg(any(windows, target_os = "macos"))]
             stream,
-            film: (None, 0),
+            film: None,
+            map: None,
+            given_n: 0,
             private,
             notice: None,
             status: String::new(),
@@ -864,23 +869,28 @@ impl ChildPane {
         self.commands.send(format!("load {name}\n")).is_ok() // i18n-ok: child IPC command
     }
 
-    /// Gives the renderer the film of how the board warms, or takes it away. True when it has just been given one.
-    fn show_film(&mut self, film: Option<&Arc<Film>>) -> bool {
-        if self.film.0.as_ref().map(Arc::as_ptr) == film.map(Arc::as_ptr) {
+    /// Gives the renderer the map of a net or a case, else the film of how the board warms, or takes away what it had. True when it has just been
+    /// given a film.
+    fn show_over(&mut self, film: Option<&Arc<Film>>, map: Option<&Rc<Map>>) -> bool {
+        let film = film.filter(|_| map.is_none());
+        if self.film.as_ref().map(Arc::as_ptr) == film.map(Arc::as_ptr) && self.map.as_ref().map(Rc::as_ptr) == map.map(Rc::as_ptr) {
             return false;
         }
-        self.film.0 = film.cloned();
+        self.film = film.cloned();
+        self.map = map.cloned();
         // a name of its own each time: the renderer may still be reading the one before
-        self.film.1 += 1;
-        let file = film.zip(self.private.as_ref()).and_then(|(film, dir)| {
-            let path = dir.join(format!("film-{}.json", self.film.1));
-            std::fs::write(&path, film.raw.as_bytes()).ok()?;
+        self.given_n += 1;
+        let text = map.map(|m| m.raw.as_bytes()).or(film.map(|f| f.raw.as_bytes()));
+        let file = text.zip(self.private.as_ref()).and_then(|(text, dir)| {
+            let path = dir.join(format!("over-{}.json", self.given_n));
+            std::fs::write(&path, text).ok()?;
             path.to_str()
                 .filter(|p| !p.contains(['\n', '\r']))
                 .map(String::from)
         });
-        let given = file.is_some();
+        let given = file.is_some() && film.is_some();
         let _ = self.commands.send(match file {
+            Some(path) if map.is_some() => format!("map {path}\n"), // i18n-ok: renderer protocol
             Some(path) => format!("heat {path}\n"), // i18n-ok: renderer protocol
             None => "heat\n".into(),                // i18n-ok: renderer protocol
         });
@@ -1119,6 +1129,10 @@ pub fn retry(cx: &mut Context<Backplane>) -> AnyElement {
         .into_any_element()
 }
 impl Studio {
+    /// Whether the 3D page is SexyRendr's: it alone draws a net's map or a case's.
+    pub fn draws(&self) -> bool {
+        self.child.is_some() && self.parked.is_none()
+    }
     pub fn reclaim(&self, window: &Window) {
         if let Some(p) = &self.child {
             if p.container != 0 && nc::has_live_focus(p.container) {
@@ -1784,6 +1798,7 @@ impl Backplane {
         let light = self.light();
         let c = |n: &str| theme::color(light, n);
         let film = self.screens.mgmt.film();
+        let map = crate::screens::netmap::solid(&self.screens.mgmt);
         let back = studio_back(&self.local.viewer_bg, self.local.viewer_bg_rgb, light);
         let probed = crate::screens::plotview::probed_part(self);
         let page: Option<Entity<SolidPage>> = tile
@@ -2185,7 +2200,7 @@ impl Backplane {
                             })),
                     );
                 }
-                let anew = p.show_film(film.as_ref());
+                let anew = p.show_over(film.as_ref(), map.as_ref());
                 if let Some(page) = &page {
                     let tell = FilmOn::There(p.commands.clone());
                     page.update(cx, |s, _| s.film_on(tell, anew));
@@ -2193,7 +2208,8 @@ impl Backplane {
                         st.film_bar = Some(cx.new(|cx| FilmBar::new(page, cx)));
                     }
                 }
-                let film_bar = st.film_bar.clone().filter(|_| film.is_some() && page.is_some());
+                let film_bar = st.film_bar.clone().filter(|_| film.is_some() && map.is_none() && page.is_some());
+                let map_bar = map.as_ref().map(|m| crate::screens::netmap::bar(m, light));
                 // The light page's picture goes over into the renderer's, of the same view.
                 #[cfg(any(windows, target_os = "macos"))]
                 let viewport = {
@@ -2218,6 +2234,7 @@ impl Backplane {
                         .child(row)
                         .child(viewport)
                         .children(film_bar)
+                        .children(map_bar)
                         .into_any_element(),
                 );
             }

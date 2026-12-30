@@ -99,12 +99,15 @@ Headless PNG capture:
 A board's heat (the answer of the hub's mgmt.power.film):
   --heat <film.json>         # colour the board and its parts by their temperature
   --heat-way <0..1>          # where along the film the picture stands (default 1, its end)
+  --map <map.json>           # colour the copper by its volts or its current (the answer of mgmt.power.map)
   --no-smoke                 # without the smoke over the parts past their limit
 ```
 
 ## Heat film
 
-The desktop's "See how it warms" plays on this renderer. It is told on stdin, in the pane and with `--serve` alike: `heat <file>` shows a film, `heat` takes it away, `way 0..1` moves along it, and `smoke 0|1` turns the smoke off and on. The colours are laid over the finished picture (`src/Heat.cpp`, `shaders/heat.wgsl`), so a scene without a film is drawn exactly as before. The temperatures are the hub's (`docs/kicad-thermal.md`). The smoke only marks which part passed its limit and when. It predicts nothing, and the film's bar says so.
+The desktop's "See how it warms" plays on this renderer. It is told on stdin, in the pane and with `--serve` alike: `heat <file>` shows a film, `heat` takes it away, `way 0..1` moves along it, and `smoke 0|1` turns the smoke off and on. The colours take the place of the surfaces' own before the light comes (`shaders/field.wgsl`, `mapped`), so the light, the shadows and the reflections are the scene's; without a film nothing is mapped and the scene is drawn as before. The colour is a scale: below about 525 °C nothing gives off light one can see. The temperatures are the hub's (`docs/kicad-thermal.md`). The smoke only marks which part passed its limit and when. It predicts nothing, and the film's bar says so.
+
+`map <file>` puts a net's or a simulated case's volts or current on the copper of the board's two faces the same way, and `map` takes it away. The far face's copper shows through the board, fainter. What does not carry is dimmed, a part that feeds or draws keeps its colour, a part past a limit is amber and the one at fault is red, by the map's `marks`. `blend 0..1` is how much of the simulation there is, for a film and a map alike.
 
 ## Parts, and the view before
 

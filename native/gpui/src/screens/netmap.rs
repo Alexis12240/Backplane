@@ -3,7 +3,7 @@
 //! source, the loads and the peak marked, and a legend. Paint only: the camera and what is lit stay as they are. The web draws the same (net-map.ts).
 use super::{mgmt_power::{three, unit}, plot::View, plotview::{outline, TessKey}};
 use crate::{hub::Command, i18n::tf, screens::settings::Secret, viewers::layers::{plan, Masks}, Backplane};
-use gpui::*;
+use gpui::{prelude::FluentBuilder as _, *};
 use serde_json::{json, Value};
 use std::{rc::Rc, time::{Duration, Instant}};
 
@@ -24,7 +24,7 @@ pub enum What { Source(String), Load(String, f64, f64), Peak(f64), Part(String, 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind { Voltage, Current, /** of the whole board: its net is empty */ Temperature }
 pub struct Mark { pub at: (f32, f32), pub what: What, /** a wire's number: it stands over the wire, with no ring */ pub over: bool }
-pub struct Map { pub net: String, /** the simulated case it is of, a whole circuit: its volts are those each point is at */ pub case: String, pub kind: Kind, /** how solid the paint is: less than 1 for a map that covers the board */ pub opacity: f32, pub air: f64, pub steps: Vec<f64>, /** the legend's numbers and their places on it */ pub ticks: Vec<(f64, f32)>, dark: Vec<u32>, light: Vec<u32>, /** back to front */ pub layers: Vec<Layer>, pub marks: Vec<Mark>, /** the numbers of a current are amps along wires, which have no copper to be dense in */ pub amps: bool, /** of a case, on a sheet: whether it is the root, which a plot of no named file is */ main: bool, sheet: bool, /** each sheet of the schematic, by its file */ pub sheets: Vec<(String, Rc<Map>)> }
+pub struct Map { pub net: String, /** the simulated case it is of, a whole circuit: its volts are those each point is at */ pub case: String, pub kind: Kind, /** how solid the paint is: less than 1 for a map that covers the board */ pub opacity: f32, pub air: f64, pub steps: Vec<f64>, /** the legend's numbers and their places on it */ pub ticks: Vec<(f64, f32)>, dark: Vec<u32>, light: Vec<u32>, /** back to front */ pub layers: Vec<Layer>, pub marks: Vec<Mark>, /** the numbers of a current are amps along wires, which have no copper to be dense in */ pub amps: bool, /** of a case, on a sheet: whether it is the root, which a plot of no named file is */ main: bool, sheet: bool, /** each sheet of the schematic, by its file */ pub sheets: Vec<(String, Rc<Map>)>, /** the hub's own answer but the sheets, for SexyRendr to read (studio.rs); empty for a sheet and for the temperature, which it does not draw so */ pub raw: String, /** some of its copper is between the board's faces */ inner: bool }
 
 impl Map {
     pub fn read(v: &Value) -> Option<Map> {
@@ -39,7 +39,8 @@ impl Map {
             Some(Mark { at: (m["at"][0].as_f64()? as f32, m["at"][1].as_f64()? as f32), what, over: m["over_wire"] == true })
         }).collect();
         let kind = match v["kind"].as_str()? { "voltage" => Kind::Voltage, "current" => Kind::Current, "temperature" => Kind::Temperature, _ => return None };
-        let m = Map { net: v["net"].as_str()?.into(), case: v["case"].as_str().unwrap_or("").into(), kind, opacity, air: v["ambient_c"].as_f64().unwrap_or(0.0), steps: v["steps"].as_array()?.iter().filter_map(Value::as_f64).collect(), ticks: v["ticks"].as_array().into_iter().flatten().filter_map(|t| Some((t[0].as_f64()?, t[1].as_f64()? as f32))).collect(), dark: colours("dark"), light: colours("light"), layers, marks, amps: v["unit"] == "A", main: v["main"] == true, sheet: v["sheet"].is_string(),
+        let m = Map { net: v["net"].as_str()?.into(), case: v["case"].as_str().unwrap_or("").into(), kind, opacity, air: v["ambient_c"].as_f64().unwrap_or(0.0), steps: v["steps"].as_array()?.iter().filter_map(Value::as_f64).collect(), ticks: v["ticks"].as_array().into_iter().flatten().filter_map(|t| Some((t[0].as_f64()?, t[1].as_f64()? as f32))).collect(), dark: colours("dark"), light: colours("light"), layers, marks, amps: v["unit"] == "A", main: v["main"] == true, sheet: v["sheet"].is_string(), raw: if kind == Kind::Temperature || v["sheet"].is_string() { String::new() } else { let mut r = v.clone(); if let Some(o) = r.as_object_mut() { o.remove("sheets"); } r.to_string() },
+            inner: v["layers"].as_array().into_iter().flatten().any(|l| !matches!(l["name"].as_str(), Some("F.Cu" | "B.Cu") | None)),
             sheets: v["sheets"].as_array().into_iter().flatten().filter_map(|s| Some((s["sheet"].as_str()?.to_string(), Rc::new(Map::read(s)?)))).collect() };
         (!m.steps.is_empty() && m.dark.len() == m.steps.len() && m.light.len() == m.steps.len()).then_some(m)
     }
@@ -60,6 +61,17 @@ impl Map {
             What::Over(name, v, l, u) => format!("{name} {} {} {}", unit(*v, u), if v < l { "<" } else { ">" }, unit(*l, u)), // i18n-ok: a part, its value and its limit
             What::Part(name, c) => format!("{name} ≈ {c:.0} °C"), // i18n-ok: a part and a value with its unit
         }
+    }
+    /// What its colours are of.
+    fn title(&self) -> String {
+        tf(match self.kind { Kind::Voltage if !self.case.is_empty() => "gpui.mgmt.cases.at", Kind::Voltage => "gpui.mgmt.power.map.lost", Kind::Current if self.amps => "gpui.mgmt.cases.wires", Kind::Current => "gpui.mgmt.power.map.density", Kind::Temperature => "gpui.mgmt.power.map.temperature" }, &[])
+    }
+    /// The marks as words, what is wrong first: each with whether it is.
+    pub fn words(&self) -> Vec<(String, bool)> {
+        let rank = |m: &Mark| match m.what { What::Fault(_) => 0, What::Over(..) => 1, What::Source(_) => 2, What::Peak(_) => 3, _ => 4 };
+        let mut all: Vec<&Mark> = self.marks.iter().filter(|m| !m.over && !matches!(m.what, What::Peak(_))).collect();
+        all.sort_by_key(|m| rank(m));
+        all.into_iter().map(|m| (self.mark(m), rank(m) < 2)).collect()
     }
     /// What stands beside the legend's ramp, and where (0 its foot, 1 its top): the foot of one that does not begin at zero holds all that is less, too.
     pub fn legend(&self) -> Vec<(f32, String)> {
@@ -125,6 +137,27 @@ pub fn got(app: &mut Backplane, v: &Value) {
 }
 /// The map to paint on this plot: only while the Power panel is the one open beside it.
 pub fn shown(m: &super::mgmt::Mgmt, key: &str) -> Option<Rc<Map>> { if m.peek()["open"] == "power" { on(m.power_map.map.as_ref()?, key) } else { None } }
+
+/// The map for SexyRendr to put on the board's own copper: a net's or a case's, while the Power panel is open beside it.
+pub fn solid(m: &super::mgmt::Mgmt) -> Option<Rc<Map>> { m.power_map.map.as_ref().filter(|x| m.peek()["open"] == "power" && !x.raw.is_empty()).cloned() }
+/// The row under the 3D view while it wears a map: what the colours are, their scale, and what the marks say.
+pub fn bar(map: &Map, light: bool) -> AnyElement {
+    let c = |n: &str| crate::theme::color(light, n);
+    let (size, tall) = (crate::scale::tpx(12.), crate::scale::tpx(18.));
+    // (as SexyRendr has it: on its own ground, whatever the theme)
+    let ramp = div().flex().h(px(9.)).children(map.dark.iter().map(|x| div().flex_1().h_full().bg(rgb(*x))));
+    let ticks = map.legend().into_iter().map(|(at, t)| div().absolute().top(px(11.)).map(|d| if at < 0.1 { d.left_0() } else if at > 0.9 { d.right_0() } else { d.left(relative(at)).ml(px(-14.)) }).whitespace_nowrap().text_size(crate::scale::tpx(10.)).text_color(c("dim")).child(t));
+    let words = map.words().into_iter().take(12).map(|(t, bad)| div().flex_shrink_0().whitespace_nowrap().text_color(c(if bad { "bad" } else { "text" })).when(bad, |d| d.font_weight(FontWeight::BOLD)).child(t));
+    crate::ui::with_rect(div().id("solid-map"), || "solid-map".to_string()).w_full().flex_none().p_2().flex().flex_col().gap_1().bg(c("panel")).border_1().border_color(c("line")).text_size(size).text_color(c("text"))
+        .child(div().flex().items_center().gap_3()
+            .child(div().flex_1().min_w_0().flex().flex_col()
+                .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::BOLD).child(map.title()))
+                .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(c("dim")).child(if map.case.is_empty() { map.net.clone() } else { map.case.clone() })))
+            .child(div().relative().flex_shrink_0().w(px(320.)).h(px(26.)).child(ramp).children(ticks)))
+        // a row of one height: SexyRendr's window above it must not change its size with the words
+        .child(div().h(tall * 2.).line_height(tall).overflow_hidden().flex().flex_wrap().gap_x_4().children(words))
+        .child(div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(if map.inner { format!("{} {}", tf("gpui.mgmt.power.map.through", &[]), tf("gpui.mgmt.power.map.outer", &[])) } else { tf("gpui.mgmt.power.map.through", &[]) })).into_any_element() // i18n-ok: two sentences of the catalog
+}
 
 /// The map tessellated for one zoom and canvas, each step of each layer a path; a camera that only moved paints the same ones moved.
 pub struct Tess { of: Rc<Map>, key: TessKey, layers: Vec<Vec<(usize, Path<Pixels>)>> }
@@ -243,7 +276,7 @@ fn say(window: &mut Window, cx: &mut App, text: String, bold: bool, ink: Hsla, a
 fn legend(window: &mut Window, cx: &mut App, map: &Map, b: Bounds<Pixels>, light: bool, up: bool) {
     let c = |n: &str| -> Hsla { crate::theme::color(light, n).into() };
     let (row, pad, tall) = (crate::scale::tpx(15.), px(8.), crate::scale::tpx(136.));
-    let head = [(tf(match map.kind { Kind::Voltage if !map.case.is_empty() => "gpui.mgmt.cases.at", Kind::Voltage => "gpui.mgmt.power.map.lost", Kind::Current if map.amps => "gpui.mgmt.cases.wires", Kind::Current => "gpui.mgmt.power.map.density", Kind::Temperature => "gpui.mgmt.power.map.temperature" }, &[]), c("text")),
+    let head = [(map.title(), c("text")),
         (if map.kind == Kind::Temperature { tf("gpui.mgmt.thermal.air", &[("c", three(map.air).into())]) } else if !map.case.is_empty() { map.case.clone() } else { map.net.clone() }, c("dim"))];
     let ticks = map.legend();
     let mut wide = 0f32;

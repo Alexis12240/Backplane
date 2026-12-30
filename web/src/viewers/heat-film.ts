@@ -23,6 +23,8 @@ export const clock = (s: number): string => s < 60 ? `${Math.round(s)} s` : `${M
 export function saying(film: HeatFilm, s: number): string {
   const e = film.events.filter((e) => e.at <= s).at(-1);
   if (!e) return "";
+  if (e.kind === "melts") return e.ref ? t("gpui.mgmt.thermal.film.melts", "{ref} reaches {c} °C, where lead-free solder begins to melt. Past that the estimate no longer holds, so it ends here.", { ref: e.ref, c: e.limit_c ?? 0 })
+    : t("gpui.mgmt.thermal.film.melts.board", "The board reaches {c} °C, where lead-free solder begins to melt. Past that the estimate no longer holds, so it ends here.", { c: e.limit_c ?? 0 });
   if (e.kind !== "limit") return t("gpui.mgmt.thermal.film.warms", "{ref} warms first", { ref: e.ref });
   const c = e.limit_c ?? 0;
   const over = e.typical ? t("gpui.mgmt.thermal.film.typical", "{ref} is over what its kind usually stands, {c} °C.", { ref: e.ref, c }) : t("gpui.mgmt.thermal.film.limit", "{ref} is over its limit, {c} °C.", { ref: e.ref, c });
@@ -82,7 +84,8 @@ export function filmBar(film: HeatFilm, show: (s: number) => void, close: () => 
   const top = make("div", "bp-v-film-row"), under = make("div", "bp-v-film-row"), notes = make("div", "bp-v-film-note");
   top.append(play, pace, way, ...(over ? [puff] : []), shut);
   under.append(when, hot, said, scale);
-  const noted = (): void => { notes.textContent = t("gpui.mgmt.thermal.film.note", "Estimate, not a measurement. Limits are typical of each kind of part: check the datasheet.")
+  const noted = (): void => { notes.textContent = (film.case ? t("gpui.mgmt.thermal.film.case", "In the case “{case}”, with the power each part draws in the simulation. That power stays the same while it warms: a fuse that blows or a regulator that shuts down is not counted.", { case: film.case }) + " " : "")
+    + t("gpui.mgmt.thermal.film.note", "Estimate, not a measurement. Limits are typical of each kind of part: check the datasheet.")
     // (the list ends the note: nothing closes it)
     + (over && smokes ? " " + t("gpui.mgmt.thermal.film.smoke.note", "The smoke is an illustration of which part passed its limit, not a prediction that it will smoke.") : "")
     + (film.no_mass.length ? " " + t("gpui.mgmt.thermal.film.nomass", "No 3D model, so their size is a guess: {what}", { what: film.no_mass.join(", ") }) : ""); };

@@ -163,7 +163,10 @@ versions: [{rev, label, at}], against}`
   Current on an open row lays it over the board and pressing again takes it off; the camera stays. It goes with its row, the panel and the project, and is
   asked for again when the rows change. KiCad's own window does not show it, and the panel says so.
   `mgmt.power.map {project, kind: "temperature"}`, without a net, is the board's temperature in the same shape (`docs/kicad-thermal.md`, "The map").
-  `mgmt.power.film {project}` is how the board warms over simulated time, drawn on the 3D board (same file, "How it warms").
+  `mgmt.power.film {project}` is how the board warms over simulated time, drawn on the 3D board (same file, "How it warms"); with a `case`, how it
+  does in that simulated one.
+  On the 3D page SexyRendr puts a net's map or a case's on the board's own copper (`native/sexcrandr_wgpu/README.md`), with its scale and its marks
+  in a row under the view. The light 3D page does not draw them, and a press goes to the board page.
 - Drawn by the desktop, the web client and the phones (`PowerModel.kt`/`.swift` hold the rules, `DataPower.*` the panel). The phones paint the nets', the
   cases' and the temperature's maps over their board and schematic; they play the film over the board's
   flat map (`HeatFilm`), cut to the board by the still map's picture and with no smoke: a part past its limit turns red.

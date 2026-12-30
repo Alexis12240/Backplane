@@ -62,7 +62,7 @@ pub struct Mgmt {
     pub models: super::mgmt_models::Ui,
     /// the film of how its board warms (viewers/heatfilm.rs): the `id`s of the board's temperatures it fits, the project,
     /// and the film once it is here
-    pub power_film: Option<(Vec<Value>, String, Option<std::sync::Arc<crate::viewers::heatfilm::Film>>)>,
+    pub power_film: Option<(Vec<Value>, String, Option<std::sync::Arc<crate::viewers::heatfilm::Film>>, /** the simulated case it is of, else empty */ String)>,
     /// a plan review link pressed (screens/linkroute.rs `Route::Plan`): its board (from the project folder), when, and whether that board was picked
     pub plan_next: Option<(String, Instant, bool)>,
     pub plan_sel: Option<String>,
