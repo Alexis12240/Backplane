@@ -465,7 +465,7 @@ GpuTexture WgpuContext::loadPngTexture(const std::filesystem::path& path, bool s
     return t;
 }
 
-GpuTexture WgpuContext::loadHdrTexture(const std::filesystem::path& path) const {
+GpuTexture WgpuContext::loadHdrTexture(const std::filesystem::path& path, std::vector<float>* pixels) const {
     GpuTexture out;
     int w = 0, h = 0, ch = 0;
     float* data = std::filesystem::is_regular_file(path) ? stbi_loadf(path.string().c_str(), &w, &h, &ch, 4) : nullptr;
@@ -508,6 +508,7 @@ GpuTexture WgpuContext::loadHdrTexture(const std::filesystem::path& path) const 
 
     std::vector<float> cur(data, data + static_cast<size_t>(w) * h * 4);
     stbi_image_free(data);
+    if (pixels) *pixels = cur;
     uint32_t cw = out.width, chH = out.height;
     for (uint32_t mip = 0; mip < out.mipLevels; ++mip) {
         std::vector<uint16_t> halfBuf(cur.size());

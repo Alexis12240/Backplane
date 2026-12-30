@@ -28,6 +28,7 @@ pub(super) struct Stream {
     pub realtime: bool,
     pub exposure: i32,
     pub aperture: i32,
+    pub dials: super::dials::Dials,
 }
 
 impl ChildPane {
@@ -262,4 +263,136 @@ impl ChildPane {
         }
         pane
     }
+}
+
+/// The track of the cut, as it was last drawn: its left edge and width.
+struct Sawing(Arc<Mutex<(f32, f32)>>);
+struct NoGhost;
+impl Render for NoGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+/// The rows of the panel for `Dials`.
+pub(super) fn dials(d: &super::dials::Dials, light: bool, cx: &mut Context<Backplane>) -> Div {
+    use super::dials::{COLOURS, CUTS, LIGHTS};
+    let c = |n: &str| theme::color(light, n);
+    let press = |cx: &mut Context<Backplane>, id: String| {
+        let action = id.clone();
+        div()
+            .id(SharedString::from(format!("studio-{id}")))
+            .when(crate::art::rects_on(), |d| d.relative().child(crate::art::probe_rect(format!("studio:{id}"))))
+            .cursor_pointer()
+            .hover(|s| s.bg(c("line")))
+            .on_click(cx.listener(move |app, _, _, cx| app.studio_action(&action, cx)))
+    };
+    let word = |cx: &mut Context<Backplane>, id: String, key: &str, on: bool| {
+        press(cx, id).px_2().py_1().when(on, |d| d.text_color(c("accent"))).child(t(key))
+    };
+    let stepper = |cx: &mut Context<Backplane>, key: &str, id: &str, shown: String| {
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(t(key))
+            .child(div().flex_1())
+            .child(press(cx, format!("{id}-")).px_2().py_1().child("−"))
+            .child(shown)
+            .child(press(cx, format!("{id}+")).px_2().py_1().child("+"))
+    };
+    let head = |key: &str| div().pt_1().text_color(c("dim")).child(t(key));
+    let mut colours = div().flex().gap_1();
+    for (at, colour) in COLOURS {
+        let own = colour.is_none();
+        colours = colours.child(
+            press(cx, format!("colour:{at}"))
+                .size(px(24.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_2()
+                .border_color(if d.colour == at { c("accent") } else { c("line") })
+                .when_some(colour, |d, v| d.bg(gpui::rgb(v)).hover(move |s| s.bg(gpui::rgb(v))))
+                .when(own, |d| d.child("A")),
+        );
+    }
+    let mut layers = div().flex().flex_wrap().gap_1();
+    for (name, key, on) in [
+        ("components", "sexcrandr.layer.components", d.layers[0]),
+        ("solder", "sexcrandr.layer.solder", d.layers[1]),
+        ("silk", "sexcrandr.layer.silk", d.layers[2]),
+        ("copper", "sexcrandr.layer.copper", d.layers[3]),
+    ] {
+        layers = layers.child(word(cx, format!("layer:{name}"), key, on));
+    }
+    let mut cuts = div().flex().flex_wrap().gap_1().child(word(cx, "cut:off".into(), "sexcrandr.cut.off", d.cut.is_none()));
+    for (i, (key, _)) in CUTS.iter().enumerate() {
+        cuts = cuts.child(word(cx, format!("cut:{i}"), key, d.cut == Some(i)));
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .w(px(270.))
+        .child(head("sexcrandr.light"))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .child(press(cx, "air-".into()).px_2().py_1().child("‹"))
+                .child(div().flex_1().min_w_0().truncate().text_center().child(t(LIGHTS[d.light])))
+                .child(press(cx, "air+".into()).px_2().py_1().child("›")),
+        )
+        .child(stepper(cx, "sexcrandr.around", "around", format!("{}%", d.around)))
+        .child(stepper(cx, "sexcrandr.lamp", "lamp", format!("{}%", d.lamp)))
+        .child(stepper(cx, "sexcrandr.turn", "turn", format!("{}°", d.turn)))
+        .child(head("sexcrandr.colour"))
+        .child(colours)
+        .child(head("sexcrandr.layers"))
+        .child(layers)
+        .child(head("sexcrandr.cut"))
+        .child(cuts)
+        .when(d.cut.is_some(), |rows| {
+            rows.child(saw(d.at, d.far, light, cx)).child(div().flex().child(word(cx, "cut:far".into(), "sexcrandr.cut.far", d.far)))
+        })
+}
+
+/// Where the cut is: a track to press or drag along.
+fn saw(at: i32, far: bool, light: bool, cx: &mut Context<Backplane>) -> impl IntoElement {
+    let c = |n: &str| theme::color(light, n);
+    let track = Arc::new(Mutex::new((0f32, 0f32)));
+    let (drawn, pressed) = (track.clone(), track.clone());
+    let set = |app: &mut Backplane, (left, w): (f32, f32), x: f32, cx: &mut Context<Backplane>| {
+        if w > 0. {
+            app.studio_action(&format!("at:{:.0}", ((x - left) / w).clamp(0., 1.) * 100.), cx);
+        }
+    };
+    let share = at as f32 / 100.;
+    div()
+        .id("studio-saw")
+        .relative()
+        .h(px(24.))
+        .w_full()
+        .cursor_pointer()
+        .when(crate::art::rects_on(), |d| d.child(crate::art::probe_rect("studio:saw".into())))
+        .child(canvas(move |b, _, _| *drawn.lock().unwrap() = (b.left().into(), b.size.width.into()), |_, _, _, _| {}).absolute().size_full())
+        .child(
+            div().absolute().left_0().right_0().top(px(10.)).h(px(4.)).bg(c("line")).child(
+                div().absolute().h_full().w(relative(if far { 1. - share } else { share })).when(far, |d| d.right_0()).when(!far, |d| d.left_0()).bg(c("accent")),
+            ),
+        )
+        .child(div().absolute().top(px(5.)).left(relative(share * 0.95)).size(px(14.)).bg(c("text")))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |app, e: &MouseDownEvent, _, cx| {
+                let at = *pressed.lock().unwrap();
+                set(app, at, e.position.x.into(), cx)
+            }),
+        )
+        .on_drag(Sawing(track), |_, _, _, cx| cx.new(|_| NoGhost))
+        .on_drag_move(cx.listener(move |app, e: &DragMoveEvent<Sawing>, _, cx| {
+            let at = *e.drag(cx).0.lock().unwrap();
+            set(app, at, e.event.position.x.into(), cx)
+        }))
 }

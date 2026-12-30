@@ -409,7 +409,9 @@ fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
     let rt3 = textureLoad(tRT3, px, 0);
     let rt4 = textureLoad(tRT4, px, 0);
 
-    let base = rt0.rgb;
+    // A body one sees into gives back less light than its surface would: some goes through and stays under it. The
+    // clearer it is the more. The path tracer follows that light; here it is a share, set by comparing the two.
+    let base = rt0.rgb * select(1.0, mix(0.72, 0.36, smoothstep(2.0, 40.0, rt0.a - 2.0)), rt0.a > 2.0);
     let bakedAO = min(rt0.a, 1.0); // above 1: a body light enters (gbuffer.wgsl)
     let N = normalize(rt1.xyz);
     let rough = max(0.06, rt1.a);
@@ -569,10 +571,11 @@ fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
     let h = worldPos.y - uLight.cameraPos.w;
     let below = smoothstep(0.00004, 0.00038, -h);
     if (role == 2 && below > 0.001) {
-        let access = 1.0 / (1.0 + max(0.0, -h) / 0.001);
+        // Down a plated hole there is less light the deeper it is. The bare laminate is the board's outer edge, in the open.
+        let access = mix(1.0, 1.0 / (1.0 + max(0.0, -h) / 0.001), metal);
         let fr4Bounce = base * vec3<f32>(0.065, 0.048, 0.028) * (1.0 - metal);
         let barrelBounce = base * vec3<f32>(0.065, 0.054, 0.036) * metal;
-        totalRadiance = mix(totalRadiance, (totalRadiance * 0.65 + fr4Bounce + barrelBounce) * access, below);
+        totalRadiance = mix(totalRadiance, (totalRadiance * mix(1.0, 0.65, metal) + fr4Bounce + barrelBounce) * access, below);
     }
 
     // Stage 2 RT GI + RT Glossy Reflection blend (no-op when rtBlend == 0)

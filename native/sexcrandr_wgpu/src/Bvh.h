@@ -27,7 +27,7 @@ struct alignas(16) GpuBvhTri {
     float n2[3];  float v2_uv;
     uint32_t matIdx;
     uint32_t role;
-    float clear; // 1: light goes through it (medium >= 2)
+    float clear; // 1: light goes through it (medium >= 2); 2: its markings are cut out of LoadedScene::markings()
     float part;  // whose it is: 1 + the index into LoadedScene::parts, 0 for no part
 };
 static_assert(sizeof(GpuBvhTri) == 112);
@@ -59,7 +59,7 @@ class SceneBvh {
     void build(const LoadedScene& scene, const Mat4& assembly);
 
     // Fast CPU raycast (used for exact subject-aware 3D autofocus & component picking).
-    RayHit intersect(const Vec3& origin, const Vec3& dir, float tMin = 1e-4f, float tMax = 1e30f) const;
+    RayHit intersect(const Vec3& origin, const Vec3& dir, float tMin = 1e-4f, float tMax = 1e30f, uint32_t hidden = 0) const;
 
     std::vector<GpuBvhNode> nodes;
     std::vector<GpuBvhTri> triangles;

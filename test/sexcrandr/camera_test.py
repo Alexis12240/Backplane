@@ -171,6 +171,42 @@ class Camera(unittest.TestCase):
         self.say(f"load {self.scene}")
         self.assertLess(np.abs(self.rest() - near).mean(), 2)
 
+    def test_what_is_cut_away_is_neither_seen_nor_picked(self):
+        spots = [(x / 20, y / 20) for x in range(-10, 11) for y in range(-8, 9)]
+        whole = {self.pick(*spot) for spot in spots}
+        self.say("put minX 0", "put maxX 50", "set clipX 1")
+        self.assertGreater(np.abs(self.rest() - self.start).mean(), 2)
+        half = {self.pick(*spot) for spot in spots}
+        self.assertTrue(half - {""})
+        self.assertLess(half, whole)
+        self.say("set clipX 0")
+        self.assertLess(np.abs(self.rest() - self.start).mean(), 0.5)
+
+    def film(self, until, file):
+        self.say(f"film 0.1 {file}")
+        said = []
+        while line := self.live.stdout.readline().split():
+            if line[0] == b"frame":
+                self.live.stdout.read(int(line[1]))
+            elif line[0] == b"film":
+                said.append(b" ".join(line[1:]).decode())
+                if said[-1] == until:
+                    self.say("film stop")
+                if not said[-1][0].isdigit():
+                    return said
+        self.fail("the renderer stopped")
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg writes the film here")
+    def test_a_film_goes_once_around_and_a_stopped_one_leaves_no_file(self):
+        file = Path(self.tmp.name) / "around.mp4"
+        self.assertEqual(self.film(None, file), ["0 3", "1 3", "2 3", "3 3", "ok"])
+        self.assertIn(b"ftyp", file.read_bytes()[:12])
+        self.rest()  # the film's last picture, as the pane showed it
+        self.assertLess(np.abs(self.rest() - self.start).mean(), 0.5)
+        file.unlink()
+        self.assertEqual(self.film("1 3", file)[-1], "stopped")
+        self.assertEqual(list(file.parent.glob("*.mp4*")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

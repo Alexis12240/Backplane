@@ -4,6 +4,7 @@
 #include "GltfLoader.h"
 #include "Heat.h"
 #include "Lit.h"
+#include "Sieve.h"
 #include "VecMath.h"
 #include "SceneConfig.h"
 #include "WgpuContext.h"
@@ -96,6 +97,8 @@ class DeferredRenderer {
     bool loadScene(const WgpuContext& ctx, const sexcrandr::SceneManifest& manifest,
                    const std::filesystem::path& assetsDir);
     void resize(const WgpuContext& ctx, uint32_t w, uint32_t h);
+    // What a cut leaves, from the share of each axis it goes from and to (0 to 1, the scene's own axes; from >= to: that axis is whole).
+    void cutTo(RenderSettings& rs, Vec3 from, Vec3 to) const;
     void resetAccumulation() { mSampleCount = 0; mDenoised = false; }
     uint32_t sampleCount() const { return mSampleCount; }
     bool isDenoised() const { return mDenoised; }
@@ -109,7 +112,11 @@ class DeferredRenderer {
                       WGPUTextureView targetView, bool runTonemap = true);
 
     // Re-tonemap the already-accumulated HDR buffer into `targetView` without tracing a new sample.
-    void presentAccumulated(const WgpuContext& ctx, WGPUTextureView targetView);
+    // With `part` (left, top, width, height) it is only there, and nothing is laid over it.
+    void presentAccumulated(const WgpuContext& ctx, WGPUTextureView targetView, const std::array<uint32_t, 4>* part = nullptr);
+
+    // The same with the grain of few samples taken out on the graphics card, for the picture on the way.
+    void presentSieved(const WgpuContext& ctx, WGPUTextureView targetView);
 
     // The last clean picture, in the display's format. It stays up while the path tracer's
     // grain settles out of sight; `showKept` lays it over `targetView`, `much` of it (0..1).
@@ -124,6 +131,9 @@ class DeferredRenderer {
     std::optional<bool> denoiseDone(const WgpuContext& ctx);
     void dropDenoise() { mDenoiseStop = true; mDenoiseWanted = false; }
 
+    // One finished picture of `w` x `h`, without the outline of what was picked: RGBA, from the top row down.
+    bool renderStill(const WgpuContext& ctx, const CameraState& cam, const RenderSettings& rs, uint32_t w, uint32_t h,
+                     int samples, std::vector<uint8_t>& rgba);
     // Headless multi-sample capture -> PNG (with optional OIDN on Stage 2 path-traced HDR).
     bool renderStillToPng(const WgpuContext& ctx, const CameraState& cam, const RenderSettings& rs,
                           uint32_t w, uint32_t h, int samples, const std::filesystem::path& outPng,
@@ -185,8 +195,11 @@ class DeferredRenderer {
     SceneBvh mBvh;
     HeatLayer mHeat;
     LitPart mLit;
+    Sieve mSieve;
     void overlays(const WgpuContext& ctx, WGPUCommandEncoder enc, WGPUTextureView target, WGPUTextureFormat format,
                   WGPUTextureView light);
+    void develop(const WgpuContext& ctx, WGPUCommandEncoder enc, WGPUTextureView target, WGPUBindGroup light,
+                 const std::array<uint32_t, 4>* part = nullptr);
     bool mStill = false; // a picture to keep: without the outline of what was picked
     std::future<SceneBvh> mPending;
     std::future<void> mTracing; // writes mPtPipe and its layouts until it is joined
@@ -230,6 +243,7 @@ class DeferredRenderer {
     GpuTexture mFloorShadowTex;
     GpuTexture mHdriTex;
     std::string mLoadedHdriPath;
+    WGPUBuffer mEnvTable = nullptr; // EnvTable.h; of no picture: zeros
     std::vector<GpuTexture> mEmbeddedTextures;
 
     // Render targets
@@ -279,6 +293,13 @@ class DeferredRenderer {
     // Pipelines
     WGPURenderPipeline mShadowPipe = nullptr;
     WGPURenderPipeline mGBufPipe = nullptr;
+    WGPURenderPipeline mCutPipe = nullptr; // made for the first cut
+    WGPUBindGroup mCutBG = nullptr;        // of the targets as they are now
+    void drawCutDepth(const WgpuContext& ctx, WGPUCommandEncoder enc);
+    // What is seen of a cut board along a ray: false when the cut leaves nothing there.
+    bool withinCut(Vec3 eye, Vec3 dir, float& tMin, float& tMax) const;
+    Vec3 mCutMin{}, mCutMax{}; // of the last picture
+    uint32_t mHidden = 0;      // the same: a bit for each MeshRole that is not shown
     WGPURenderPipeline mLightPipe = nullptr;
     std::filesystem::path mShaderDir;
     void createTracePipeline(const WgpuContext& ctx);

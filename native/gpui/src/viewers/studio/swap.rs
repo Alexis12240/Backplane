@@ -47,7 +47,7 @@ impl Next {
 
 impl ChildPane {
     /// What the person set on the renderer on show, and the size of its picture.
-    fn like(&self, old: &ChildPane) {
+    fn like(&mut self, old: &ChildPane) {
         let (s, mut say) = (&old.stream, String::new());
         if let Some((w, h)) = *s.sized.lock().unwrap() {
             say += &format!("size {w:.0} {h:.0}\n"); // i18n-ok: renderer protocol
@@ -66,7 +66,11 @@ impl ChildPane {
                 say.push('\n');
             }
         }
+        say += &s.dials.all();
         let _ = self.commands.send(say);
+        let to = &mut self.stream;
+        (to.realtime, to.mat, to.dof) = (s.realtime, s.mat, s.dof);
+        (to.exposure, to.aperture, to.dials) = (s.exposure, s.aperture, s.dials.clone());
     }
 }
 
@@ -112,7 +116,7 @@ impl Backplane {
         let st = &mut self.screens.studio;
         let Some(p) = st.child.as_mut() else { return };
         p.slow = if pace.slow() { p.slow + 1 } else { 0 };
-        if !auto || p.slow < 2 || p.film.0.is_some() || st.next.is_some() || st.weighed.contains(&p.scene) {
+        if !auto || p.slow < 2 || p.film.is_some() || st.next.is_some() || st.weighed.contains(&p.scene) {
             return;
         }
         let Some(other) = gpuuse::other_card(gpuuse::studio_kind(), &solid_gpu::found()) else { return };

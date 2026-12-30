@@ -28,7 +28,7 @@ Rendering a board takes two steps.
 **The renderer** (`native/sexcrandr_wgpu/`) has two modes:
 
 - **Realtime:** deferred PBR with PCSS shadows, SSR, and either a 4-softbox studio or an HDRI. Used while the camera is moving.
-- **Path traced:** a compute-shader path tracer (SAH BVH2, 4 bounces, MIS, light through glass and lenses and scattered inside pale plastic and ceramic) denoised by OIDN with albedo and normal AOVs, plus depth of field and Blender's AgX Medium High Contrast tonemap. Used for `--pathtrace` renders and when the interactive view sits idle.
+- **Path traced:** a compute-shader path tracer (SAH BVH2, 4 bounces, MIS, light through glass and lenses and scattered inside pale plastic and ceramic) denoised by OIDN with albedo and normal AOVs, plus depth of field and Blender's AgX Medium High Contrast tonemap. Used for `--pathtrace` renders and when the interactive view sits idle. On a slower computer the picture on the way is shown too, with its grain taken out on the graphics card (`shaders/sieve.wgsl`; `SEXCRANDR_SIEVE=1` with `--oidn` renders with it instead, to compare).
 
 The path tracer's first samples are mostly grain, so an interactive view never shows them. The realtime picture stays up, smoothed over 8 samples once nothing moves, until the traced one is done and denoised, and then fades into it. While the view moves, a frame takes 4 samples if the GPU keeps up with the display, else one.
 
@@ -118,6 +118,10 @@ The desktop's "See how it warms" plays on this renderer. It is told on stdin, in
 A renderer started with `--wait` draws a small made-up board once and throws the picture away. Graphics drivers finish their shaders at the first draw, and that way it is over before the real board comes.
 
 `look?` is answered with the seven numbers of the view on show.
+
+`film SECONDS FILE` saves an MP4 of the board once around, from where the view stands (`src/Movie.h`: Media Foundation on Windows, AVFoundation on a Mac, the `ffmpeg` command elsewhere). Every picture is path traced and denoised like a saved one, 1920 x 1080, 30 a second, and a heat film runs along it. It answers `film N TOTAL`, then `film ok`, `film stopped` (after `film stop`, or when another board comes) or `film failed WHY`; a film that was not finished leaves no file. What is asked for meanwhile is done after it.
+
+`put KEY VALUE` sets a number of the panel where `set KEY 0|1` sets a switch: `hdri` (its place in the schema's list), `finish` (the same, with its tint, coat and roughness), `env`, `key`, `rotation`, `opacity`, and a cut: with `set clipX 1` (`Y` the depth, `Z` the height) what lies from `minX` to `maxX` percent of the assembly stays. The cut goes through the bodies, and its faces are filled with what they are made of (`shaders/cut.wgsl`).
 
 `background 0`, `1` or `RRGGBB` is the dark studio, the light one, or the light one painted in a colour: the desktop's "3D viewer background" setting. A right click that does not move opens the app's menu: with `--serve` the app asks with `pick`, in the pane the window says `menu X Y` (parts of its width and height) before `picked REF`.
 

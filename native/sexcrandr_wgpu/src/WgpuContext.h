@@ -56,7 +56,7 @@ class WgpuContext {
                                   bool genMips = true, const char* label = nullptr) const;
     GpuTexture loadPngTexture(const std::filesystem::path& path, bool srgb, bool genMips = true) const;
     // Load Radiance .hdr equirectangular panorama as RGBA16Float (fallback 1x1 black if missing).
-    GpuTexture loadHdrTexture(const std::filesystem::path& path) const;
+    GpuTexture loadHdrTexture(const std::filesystem::path& path, std::vector<float>* pixels = nullptr) const;
     GpuTexture createSolidTexture(uint8_t r, uint8_t g, uint8_t b, uint8_t a, bool srgb = false) const;
 
     GpuTexture createRenderTarget(uint32_t w, uint32_t h, WGPUTextureFormat fmt,

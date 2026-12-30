@@ -10,12 +10,15 @@ copper, mask openings, ink coverage and ambient visibility (white = unoccluded).
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+import functools
 import math
+import multiprocessing
 import os
 import struct
 import subprocess
 import sys
+import threading
 import zlib
 from pathlib import Path
 from typing import Any
@@ -467,18 +470,54 @@ def raster_layers(pcb_path, out_dir, bbox_mm, kicad_cli, max_dim_px, plot=None):
 
 
 def synthesize_board_textures(
+    components: np.ndarray | None = None, board_y_mm: tuple[float, float] = (0.0, 1.6), **board
+) -> dict[str, Any]:
+    """Export 6 KiCad layers in one PDF and synthesize front/back PBR texture sets."""
+    return board_pictures(**board)(components, board_y_mm)
+
+
+_begun = None
+
+
+def warm() -> None:
+    """Asked for first, so that the process is up and has all this loaded when there is work for it."""
+
+    def alone():
+        # A preparation that is no longer wanted is killed: this process would wait for its next work for ever.
+        multiprocessing.parent_process().join()
+        os._exit(1)
+
+    threading.Thread(target=alone, daemon=True).start()
+
+
+def begin_board_pictures(plot, **board) -> None:
+    """The first half of `board_pictures` in a process of its own, from the PDF of the layers."""
+    global _begun
+    begun = Future()
+    begun.set_result(plot)
+    _begun = board_pictures(raster=raster_layers(
+        board["pcb_path"], board["out_dir"], board["bbox_mm"], board["kicad_cli"], board["max_dim_px"], begun
+    ), **board)
+
+
+def end_board_pictures(components: np.ndarray, board_y_mm: tuple[float, float]) -> dict[str, Any]:
+    return _begun(components, board_y_mm)
+
+
+def board_pictures(
     pcb_path: Path,
     out_dir: Path,
     bbox_mm: list[float],
     kicad_cli: str,
     style: dict[str, str],
     max_dim_px: int = 4096,
-    components: np.ndarray | None = None,
-    board_y_mm: tuple[float, float] = (0.0, 1.6),
     pcb_ast: list[Any] | None = None,
     raster: tuple | None = None,
-) -> dict[str, Any]:
-    """Export 6 KiCad layers in one PDF and synthesize front/back PBR texture sets."""
+):
+    """The board's relief and gloss, written to `out_dir`, and a function that writes the rest.
+
+    That one takes the parts' triangles, for their shade on the board, and the height of both faces.
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     if raster is None:
         raster = raster_layers(pcb_path, out_dir, bbox_mm, kicad_cli, max_dim_px)
@@ -522,11 +561,6 @@ def synthesize_board_textures(
 
     def face(side, prefix, pool):
         top = side == "top"
-        coverage = (
-            contact_coverage(components, bbox_mm, board_y_mm[int(top)], top, (px_w, px_h))
-            if components is not None and components.size
-            else np.zeros((px_h, px_w), np.float32)
-        )
         vias = list(_via_dimples(pcb_ast or [], prefix, layer_cov[f"{prefix}.Mask"], bbox_mm))
         maps = {
             name: np.empty((px_h, px_w, channels), np.uint8)
@@ -537,7 +571,9 @@ def synthesize_board_textures(
                 ("layers", 4),
             )
         }
-        def strip(row):
+
+        def cover(row):
+            """What a strip shows, with its halo: the rows, and copper, openings and ink there."""
             start = max(0, row - overlap)
             stop = min(px_h, row + strip_rows)
             rows = slice(start, stop + overlap)
@@ -545,7 +581,42 @@ def synthesize_board_textures(
                 layer_cov[f"{prefix}.{layer}"][rows].astype(np.float32) / 255
                 for layer in ("Cu", "Mask", "SilkS")
             )
-            S = ink * (1 - O)
+            return start, stop, rows, C, O, ink * (1 - O)
+
+        def put(name, row, stop, planes, first=0):
+            for channel, plane in enumerate(planes, first):
+                maps[name][row:stop, :, channel] = np.rint(np.clip(plane, 0, 1) * 255)
+
+        def colour(row, coverage):
+            start, stop, rows, C, O, S = cover(row)
+            gold = C * O
+            masked_cu = C * (1 - O)
+            masked_fr4 = (1 - C) * (1 - O)
+            exposed_fr4 = O * (1 - C)
+            weave = 0.55 * np.cos(x) + 0.45 * np.cos(y[rows]) + 0.32 * np.sin(0.5 * x) * np.sin(0.5 * y[rows])
+            weave *= np.clip(2 - mm_per_px / 0.05, 0, 1)
+            dimple = _meniscus(vias, start, C.shape, mm_per_px, C.copy() if vias else C) * (1 - O)
+            ink_shadow = np.maximum(0, _gaussian_blur_2d(S, 0.012 / mm_per_px) - S)
+            # A plane at a time: the same sums over 2D arrays, without the cost of interleaving.
+            fibers = exposed_fr4 + 0.27 * (weave * exposed_fr4)
+            bare = 1 - S
+            contact = 1 - 0.30 * coverage[rows] - 0.45 * ink_shadow
+            bowl = 1 - 9 * np.maximum(dimple, 0)
+            keep = slice(row - start, stop - start)
+            base = []
+            for fr4, cu, laminate, metal, silk_lin in np.array(
+                [sm["fr4"], sm["cu"], EXPOSED_FR4_LIN, fin_col, silk_col], dtype=np.float32
+            ).T:
+                plane = masked_fr4 * fr4 + masked_cu * cu + fibers * laminate + gold * metal
+                plane = plane * bare + S * silk_lin
+                plane *= contact
+                plane *= bowl
+                base.append(_linear_to_srgb(plane[keep]))
+            put("basecolor", row, stop, base)
+            put("layers", row, stop, [C[keep], O[keep], S[keep], 1 - coverage[row:stop]])
+
+        def shape(row):
+            start, stop, rows, C, O, S = cover(row)
             gold = C * O
             masked_cu = C * (1 - O)
             masked_fr4 = (1 - C) * (1 - O)
@@ -556,21 +627,6 @@ def synthesize_board_textures(
             support = C.copy() if vias else C
             dimple = _meniscus(vias, start, C.shape, mm_per_px, support) * (1 - O)
             silk = _gaussian_blur_2d(S, 0.012 / mm_per_px)
-            ink_shadow = np.maximum(0, silk - S)
-            # A plane at a time: the same sums over 2D arrays, without the cost of interleaving.
-            fibers = exposed_fr4 + 0.27 * bare_fibers
-            bare = 1 - S
-            contact = 1 - 0.30 * coverage[rows] - 0.45 * ink_shadow
-            bowl = 1 - 9 * np.maximum(dimple, 0)
-            base = []
-            for fr4, cu, laminate, metal, silk_lin in np.array(
-                [sm["fr4"], sm["cu"], EXPOSED_FR4_LIN, fin_col, silk_col], dtype=np.float32
-            ).T:
-                plane = masked_fr4 * fr4 + masked_cu * cu + fibers * laminate + gold * metal
-                plane = plane * bare + S * silk_lin
-                plane *= contact
-                plane *= bowl
-                base.append(plane)
 
             rough = (
                 masked_fr4 * sm["rough_fr4"]
@@ -628,33 +684,44 @@ def synthesize_board_textures(
             coat_rough += 0.09 * corner
             rough += 0.04 * corner
             keep = slice(row - start, stop - start)
-            for name, planes in (
-                ("basecolor", [_linear_to_srgb(plane[keep]) for plane in base]),
-                ("normal", [plane[keep] * 0.5 + 0.5 for plane in normal]),
-                ("surface", [rough[keep], (gold * (1 - S))[keep], coat[keep], coat_rough[keep]]),
-                ("layers", [C[keep], O[keep], S[keep], 1 - coverage[row:stop]]),
-            ):
-                for channel, plane in enumerate(planes):
-                    maps[name][row:stop, :, channel] = np.rint(np.clip(plane, 0, 1) * 255)
+            put("normal", row, stop, [plane[keep] * 0.5 + 0.5 for plane in normal])
+            put("surface", row, stop, [rough[keep], (gold * (1 - S))[keep], coat[keep], coat_rough[keep]])
 
-        def save(item):
-            name, pixels = item
-            _write_png(out_dir / files[f"{side}_{name}"], pixels)
+        def save(name):
+            _write_png(out_dir / files[f"{side}_{name}"], maps.pop(name))
 
         # NumPy releases the GIL for these kernels. Each strip reads a halo
         # from the immutable raster and writes disjoint output rows.
-        list(pool.map(strip, range(0, px_h, strip_rows)))
-        list(pool.map(save, maps.items()))
+        list(pool.map(shape, range(0, px_h, strip_rows)))
+        list(pool.map(save, ("normal", "surface")))
 
-    # Both faces at once: contact shade is one thread's work, and each picture is another's.
-    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool, ThreadPoolExecutor(2) as faces:
-        for done in [faces.submit(face, *names, pool) for names in (("top", "F"), ("bot", "B"))]:
-            done.result()
+        def rest(components, board_y_mm, pool):
+            coverage = (
+                contact_coverage(components, bbox_mm, board_y_mm[int(top)], top, (px_w, px_h))
+                if components is not None and components.size
+                else np.zeros((px_h, px_w), np.float32)
+            )
+            list(pool.map(lambda row: colour(row, coverage), range(0, px_h, strip_rows)))
+            list(pool.map(save, ("basecolor", "layers")))
 
-    return {
+        return rest
+
+    def both(jobs, *args):
+        """Both faces at once: contact shade is one thread's work, and each picture is another's."""
+        with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool, ThreadPoolExecutor(2) as faces:
+            return [done.result() for done in [faces.submit(job, *args, pool) for job in jobs]]
+
+    rests = both([functools.partial(face, *names) for names in (("top", "F"), ("bot", "B"))])
+    made = {
         "width_px": px_w,
         "height_px": px_h,
         "mm_per_px": round(mm_per_px, 6),
         "style": style,
         "files": files,
     }
+
+    def finish(components=None, board_y_mm=(0.0, 1.6)):
+        both(rests, components, board_y_mm)
+        return made
+
+    return finish
