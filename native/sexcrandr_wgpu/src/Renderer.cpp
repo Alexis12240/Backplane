@@ -1619,12 +1619,43 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
 }
 
 void DeferredRenderer::presentAccumulated(const WgpuContext& ctx, WGPUTextureView targetView) {
-    if (!targetView || mSampleCount == 0) return;
-    const int lastAccum = 1 - mAccumIndex;
-    if (!mTonemapBG[lastAccum]) return;
+    if (!targetView || mSampleCount == 0 || !mTonemapBG[1 - mAccumIndex]) return;
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
+    develop(ctx, enc, targetView, mTonemapBG[1 - mAccumIndex]);
+    WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
+    wgpuQueueSubmit(ctx.queue, 1, &cb);
+    wgpuCommandBufferRelease(cb);
+    wgpuCommandEncoderRelease(enc);
+}
+
+void DeferredRenderer::presentSieved(const WgpuContext& ctx, WGPUTextureView targetView) {
+    if (!targetView || mSampleCount == 0) return;
+    const int last = 1 - mAccumIndex;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
+    WGPUTextureView clean = mSieve.over(ctx, enc, mShaderDir, mAccum[last].view, mAovAlbedoAccum[last].view,
+                                        mAovNormalAccum[last].view, mGBufDepth.view, mWidth, mHeight);
+    WGPUBindGroupEntry e[5]{};
+    for (uint32_t i = 0; i < 5; ++i) e[i].binding = i;
+    e[0].buffer = mPostUbo; e[0].size = sizeof(PostUboData);
+    e[1].sampler = mClampSampler;
+    e[2].textureView = e[3].textureView = clean;
+    e[4].textureView = mGBufDepth.view;
+    WGPUBindGroupDescriptor bgd{};
+    bgd.layout = mPostBGL; bgd.entryCount = 5; bgd.entries = e;
+    WGPUBindGroup group = wgpuDeviceCreateBindGroup(ctx.device, &bgd);
+    develop(ctx, enc, targetView, group);
+    wgpuBindGroupRelease(group);
+    WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
+    wgpuQueueSubmit(ctx.queue, 1, &cb);
+    wgpuCommandBufferRelease(cb);
+    wgpuCommandEncoderRelease(enc);
+}
+
+// From linear light to the picture on the screen, with what is laid over it.
+void DeferredRenderer::develop(const WgpuContext& ctx, WGPUCommandEncoder enc, WGPUTextureView target, WGPUBindGroup light) {
+    const bool own = target == mHeadlessOut.view;
     WGPURenderPassColorAttachment ca{};
-    ca.view = targetView;
+    ca.view = target;
     ca.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
     ca.loadOp = WGPULoadOp_Clear;
     ca.storeOp = WGPUStoreOp_Store;
@@ -1632,16 +1663,12 @@ void DeferredRenderer::presentAccumulated(const WgpuContext& ctx, WGPUTextureVie
     rpd.colorAttachmentCount = 1;
     rpd.colorAttachments = &ca;
     WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
-    wgpuRenderPassEncoderSetPipeline(pass, mTonemapDisplayPipe);
-    wgpuRenderPassEncoderSetBindGroup(pass, 0, mTonemapBG[lastAccum], 0, nullptr);
+    wgpuRenderPassEncoderSetPipeline(pass, own ? mTonemapRgba8Pipe : mTonemapDisplayPipe);
+    wgpuRenderPassEncoderSetBindGroup(pass, 0, light, 0, nullptr);
     wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
     wgpuRenderPassEncoderEnd(pass);
     wgpuRenderPassEncoderRelease(pass);
-    overlays(ctx, enc, targetView, mDisplayFormat, mAccum[lastAccum].view);
-    WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
-    wgpuQueueSubmit(ctx.queue, 1, &cb);
-    wgpuCommandBufferRelease(cb);
-    wgpuCommandEncoderRelease(enc);
+    overlays(ctx, enc, target, own ? WGPUTextureFormat_RGBA8Unorm : mDisplayFormat, nullptr);
 }
 
 void DeferredRenderer::showKept(const WgpuContext& ctx, WGPUTextureView targetView, float much) {
@@ -1818,29 +1845,12 @@ bool DeferredRenderer::renderStillToPng(const WgpuContext& ctx, const CameraStat
 
     if (doOidn) {
         if (progress) std::cerr << "SEXCRANDR_STAGE:0/1:denoise\n";
-        if (!denoiseAccumulated(ctx)) return false;
-        const int lastAccum = 1 - mAccumIndex;
-
-        // Run final GPU Optical Bloom + Blender 5 AgX Tonemap pass on denoised HDR!
-        WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
-        WGPURenderPassColorAttachment ca{};
-        ca.view = mHeadlessOut.view;
-        ca.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
-        ca.loadOp = WGPULoadOp_Clear;
-        ca.storeOp = WGPUStoreOp_Store;
-        WGPURenderPassDescriptor rpd{};
-        rpd.colorAttachmentCount = 1; rpd.colorAttachments = &ca;
-        WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
-        wgpuRenderPassEncoderSetPipeline(pass, mTonemapRgba8Pipe);
-        wgpuRenderPassEncoderSetBindGroup(pass, 0, mTonemapBG[lastAccum], 0, nullptr);
-        wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
-        wgpuRenderPassEncoderEnd(pass);
-        wgpuRenderPassEncoderRelease(pass);
-        overlays(ctx, enc, mHeadlessOut.view, WGPUTextureFormat_RGBA8Unorm, mAccum[lastAccum].view);
-        WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
-        wgpuQueueSubmit(ctx.queue, 1, &cb);
-        wgpuCommandBufferRelease(cb);
-        wgpuCommandEncoderRelease(enc);
+        if (std::getenv("SEXCRANDR_SIEVE")) { // to compare the two
+            presentSieved(ctx, mHeadlessOut.view);
+        } else {
+            if (!denoiseAccumulated(ctx)) return false;
+            presentAccumulated(ctx, mHeadlessOut.view);
+        }
         wgpuDevicePoll(ctx.device, true, nullptr);
     }
 
@@ -1908,6 +1918,7 @@ void DeferredRenderer::shutdown() {
     mKept.release();
     mHeat.release();
     mLit.release();
+    mSieve.release();
 
     auto relBuf = [](WGPUBuffer& b) { if (b) { wgpuBufferRelease(b); b = nullptr; } };
     relBuf(mVertexBuf); relBuf(mIndexBuf); relBuf(mSlateVertexBuf); relBuf(mSlateIndexBuf);

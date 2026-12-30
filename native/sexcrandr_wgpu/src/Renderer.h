@@ -4,6 +4,7 @@
 #include "GltfLoader.h"
 #include "Heat.h"
 #include "Lit.h"
+#include "Sieve.h"
 #include "VecMath.h"
 #include "SceneConfig.h"
 #include "WgpuContext.h"
@@ -113,6 +114,9 @@ class DeferredRenderer {
     // Re-tonemap the already-accumulated HDR buffer into `targetView` without tracing a new sample.
     void presentAccumulated(const WgpuContext& ctx, WGPUTextureView targetView);
 
+    // The same with the grain of few samples taken out on the graphics card, for the picture on the way.
+    void presentSieved(const WgpuContext& ctx, WGPUTextureView targetView);
+
     // The last clean picture, in the display's format. It stays up while the path tracer's
     // grain settles out of sight; `showKept` lays it over `targetView`, `much` of it (0..1).
     WGPUTextureView keptView() const { return mKept.view; }
@@ -187,8 +191,10 @@ class DeferredRenderer {
     SceneBvh mBvh;
     HeatLayer mHeat;
     LitPart mLit;
+    Sieve mSieve;
     void overlays(const WgpuContext& ctx, WGPUCommandEncoder enc, WGPUTextureView target, WGPUTextureFormat format,
                   WGPUTextureView light);
+    void develop(const WgpuContext& ctx, WGPUCommandEncoder enc, WGPUTextureView target, WGPUBindGroup light);
     bool mStill = false; // a picture to keep: without the outline of what was picked
     std::future<SceneBvh> mPending;
     std::future<void> mTracing; // writes mPtPipe and its layouts until it is joined

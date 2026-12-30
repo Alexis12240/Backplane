@@ -303,6 +303,13 @@ void zoomCamera(CameraState& cam, const DeferredRenderer& renderer, const Json& 
 // picture takes a few samples a frame where the GPU has time for them, and rests on more.
 constexpr uint32_t kMovingSamples = 4, kRestingSamples = 8;
 
+// Whether the traced picture is worth a look before all its samples are there: with the grain sieved out, and only
+// on a computer where the rest is still a while away. On a fast one the finished picture is the next thing seen.
+constexpr uint32_t kSievedFrom = 8;
+bool sieveNow(uint32_t samples, uint32_t all, double tookMs) {
+    return samples >= kSievedFrom && samples % 8 == 0 && samples < all && tookMs / samples * (all - samples) > 300.0;
+}
+
 // `put KEY VALUE`: a number of the window's own panel (ui_schema.json), which `set` has only switches of. Its bounds are the panel's; a
 // board colour (`finish`) brings its tint, coat and roughness.
 bool putCommand(Json& s, const Json& schema, const std::string& line) {
@@ -506,6 +513,7 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
     // No screen shows more than this many pictures.
     constexpr auto kSoonest = std::chrono::milliseconds(6);
     bool moved = true, rested = false, tracing = false, denoising = false, done = false, relit = false;
+    Clock::time_point traceBegan{};
     MovingSamples moving;
     Pace pace;
     auto lastInput = Clock::now(), asked = lastInput, lastBegan = lastInput - kSoonest;
@@ -666,6 +674,7 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
         if (!tracing) {
             renderer.resetAccumulation();
             tracing = true;
+            traceBegan = Clock::now();
         }
         renderer.renderSample(ctx, cam, rs, renderer.offscreenView(), true);
         // Fence each sample so new input never waits behind a queue of them.
@@ -677,6 +686,9 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
                 done = true;
                 showFrame(out, renderer.readOffscreen(ctx, raw), w, h, n, cam, shot, raw);
             }
+        } else if (sieveNow(n, kSamples, Pace::ms(Clock::now() - traceBegan)) && out.room(std::chrono::milliseconds(0))) {
+            renderer.presentSieved(ctx, renderer.offscreenView());
+            showFrame(out, renderer.readOffscreen(ctx, raw), w, h, n, cam, shot, raw);
         }
     }
     return 0;
@@ -1054,6 +1066,7 @@ int main(int argc, char** argv) {
         bool pressed = false, asked = false; // with the button that selects, with the one that asks for a menu
         std::chrono::steady_clock::time_point moving{}; // the heat film's last step
         std::chrono::steady_clock::time_point traced{}; // when the traced picture was done
+        std::chrono::steady_clock::time_point traceBegan{};
         CameraState shownCam;
         Json shownState;
         uint32_t movingSamples = 1;
@@ -1501,6 +1514,11 @@ int main(int argc, char** argv) {
                         traced = std::chrono::steady_clock::now();
                         kept = 1.0f;
                     }
+                    const uint32_t n = renderer.sampleCount();
+                    if (n == 1) traceBegan = std::chrono::steady_clock::now();
+                    if (sieveNow(n, targetSamples, std::chrono::duration<double, std::milli>(
+                                     std::chrono::steady_clock::now() - traceBegan).count()))
+                        renderer.presentSieved(ctx, renderer.keptView());
                     renderer.showKept(ctx, backView, 1.0f);
                 } else {
                     // Converged (+ OIDN denoised): re-present accumulated HDR without burning GPU
