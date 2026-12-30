@@ -5,7 +5,7 @@ SEXYBOARD: BACKPLANE DE PRUEBA PARA WINDOWS, CON SEXYRENDR
    El aviso sale porque el programa no está firmado.
 3. Se abre con la placa pic_programmer, un ejemplo de KiCad. Los vatios y las corrientes son cifras de ejemplo.
 
-En 3D, un clic en una pieza dice cuál es. Arrastrar gira la placa.
+En 3D, un clic en una pieza dice cuál es y arrastrar gira la placa.
 Para el 3D realista (SexyRendr) hace falta KiCad 10 o 9 instalado. Los agentes y Git se usan los que ya tengas en Windows.
 Todo se guarda en la carpeta "datos". Tu Backplane instalado, si lo tienes, no cambia. Para borrar la prueba, cierra Backplane y borra la carpeta.
 
