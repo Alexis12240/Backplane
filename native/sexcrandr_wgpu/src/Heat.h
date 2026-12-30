@@ -56,7 +56,7 @@ struct CopperMap {
     std::vector<float> shades; // display sRGB, rgb after rgb
     std::vector<float> faces;  // place on the scale, 0 to 1, under 0 where nothing of it runs: the front's cells and then the back's
     // What the map says of a part: it feeds or draws (it keeps its own colour), it is past a limit, or it is at fault.
-    enum Says : int { Nothing = 0, Named = 1, Past = 2, Fault = 3 };
+    enum Says : int { Nothing = 0, Named = 1, Past = 2, Fault = 3, Safe = 6 }; // (4 to 5 is how bright a lamp is, field.wgsl)
     std::map<std::string, int> says;
     std::map<std::string, float> lights; // how bright each lamp is, 0 to 1
 };

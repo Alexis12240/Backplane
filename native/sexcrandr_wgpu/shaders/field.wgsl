@@ -53,7 +53,7 @@ fn glowBy(m : u32, world : vec3<f32>, role : i32) -> f32 {
     let p = (uFields.told[m].inv * vec4<f32>(world, 1.0)).xyz * 1000.0;
     let side = select(1u, 0u, p.y > (uFields.told[m].board.x + uFields.told[m].board.y) * 0.5);
     let say = fieldSays(m, p.xz, side);
-    return select(0.0, (say - 4.0) * uFields.told[m].board.z, say >= 4.0);
+    return select(0.0, (say - 4.0) * uFields.told[m].board.z, say >= 4.0 && say < 5.5);
 }
 fn fieldGlow(world : vec3<f32>, role : i32) -> f32 {
     let t = uFields.over.x;
@@ -133,6 +133,7 @@ fn mappedBy(m : u32, world : vec3<f32>, normal : vec3<f32>, role : i32, base : v
             // a part at fault is red and one past a limit amber, and one that feeds or draws keeps its own colour
             let say = fieldPart(m, p.xz, side);
             if (say == 1 || say == 4) { out = base; }
+            if (say == 6) { out = vec3<f32>(0.05, 0.42, 0.14) * (0.35 + 0.8 * own); }
             if (say == 2) { out = vec3<f32>(0.90, 0.36, 0.03) * (0.35 + 0.8 * own); }
             if (say == 3) { out = vec3<f32>(0.80, 0.035, 0.03) * (0.35 + 0.8 * own); }
         }

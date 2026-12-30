@@ -69,7 +69,10 @@ std::map<std::string, int> saysOf(const Json& doc) {
     std::map<std::string, int> says;
     for (const auto& mark : doc.value("marks", Json::array())) {
         const std::string pad = mark.value("pad", "");
-        const int say = mark.value("fault", false) ? CopperMap::Fault : mark.contains("over") ? CopperMap::Past : CopperMap::Named;
+        // whether a hand can touch it, when that is what the map is of
+        const std::string hand = mark.value("touch", "");
+        const int say = !hand.empty() ? hand == "ok" ? CopperMap::Safe : hand == "near" ? CopperMap::Past : hand == "unknown" ? CopperMap::Nothing : CopperMap::Fault
+                      : mark.value("fault", false) ? CopperMap::Fault : mark.contains("over") ? CopperMap::Past : CopperMap::Named;
         int& had = says[pad.substr(0, pad.find('.'))]; // a pad is `U3.2`
         had = std::max(had, say);
     }
