@@ -56,6 +56,12 @@ callers inspect the document instead of replaying blindly.
 The answer is `{results: [one per op], saved, check, nets, shown}`. A change answers with the items as they now are (24
 at most, else their count), so nothing is read again to check it.
 
+An answer stays in the conversation: every later request of the turn sends it again. So it leaves out what names
+nothing or was just said (`short_rows`, `not_echoed`, `import_report` in `kedit.rs`): `find` gives a part's uuid only
+with `ids: true` (or `id`, or where two rows share a reference) and counts a schematic's power symbols instead of
+listing them; a new symbol's row says what KiCad made different from the call; a netlist import says its errors and
+warnings and counts the rest. `test/kipc_bench/replay.py` measures it.
+
 ## New files
 
 An agent starting a project had no way in: `kicad_edit` opened only what was there, so the first schematic was written
@@ -275,7 +281,7 @@ What this model does not know (a custom rule, a rule area's condition) KiCad's c
 
 Before the first change and after the save the hub runs `kicad-cli pcb drc --schematic-parity` (a board) or `sch erc` (the root schematic)
 and answers `check: {by, new: [the findings this edit added, 12 at most], more, elsewhere, left, gone}` (`kedit::check_delta`,
-`checkrun::report_of`): each finding is its kind, its items and its place. Two findings are the same one when only a track's length, the place or the items' order differs (a refill changes those); and on a board, a new finding that names none of the nets or parts the call worked on is set apart as `elsewhere` (its count and the first three), since a refill or a file's first save moves such findings about on a large board. About two seconds each on the boards tried
+`checkrun::report_of`; connections still to route come last, four at most, with their count in `unconnected`): each finding is its kind, its items and its place. Two findings are the same one when only a track's length, the place or the items' order differs (a refill changes those); and on a board, a new finding that names none of the nets or parts the call worked on is set apart as `elsewhere` (its count and the first three), since a refill or a file's first save moves such findings about on a large board. About two seconds each on the boards tried
 (Board A, 8 layers: 2.0 s). `check: false` leaves it out; a call that changes nothing or does not save is not
 checked. After a schematic edit, `nets` is the saved netlist's net of every pin of the parts the call added, moved or
 wired by pin (`checkrun::netlist_of`), so no netlist is exported to see that a pin landed on its net.
@@ -334,7 +340,7 @@ Parts are named by reference; lengths are millimetres, angles degrees, layers as
 
 | Op | What it does |
 |---|---|
-| `{find: {kind, ...match}}` | The rows of a kind. Board: footprint, pad, track, arc, via, zone, text, shape, net. Schematic: symbol, wire, label, text, junction, no_connect, sheet (a sheet symbol's row: `id, name, file, at, size, page, pins: {name: [x, y]}, sheet`). `fields: true` adds a part's fields, `raw: true` gives KiCad's own items, `limit` (200). |
+| `{find: {kind, ...match}}` | The rows of a kind. Board: footprint, pad, track, arc, via, zone, text, shape, net. Schematic: symbol, wire, label, text, junction, no_connect, sheet (a sheet symbol's row: `id, name, file, at, size, page, pins: {name: [x, y]}, sheet`). `fields: true` adds a part's fields, `ids: true` a part's uuid, `raw: true` gives KiCad's own items, `limit` (200). |
 | `{move: refs, by: [dx, dy]}` | Also `to: [x, y]` and `rot`. Supports addressable field placement: `{move: {ref: "C5", field: "Value"}, by: [dx, dy]}` (or `to: [x, y]`, or `{move: "C5", field: "Value", ...}`). |
 | `{set: refs, footprint: "Lib:Name"}` | A board: the footprint exchanged (above), answered with the pads' new places. A schematic: the symbols' Footprint. |
 | `{set: refs or {kind, ...match}, ...row keys}` | Change what the row shows: `value`, `fields: {MPN: ...}`, `at`, `rot`, BOM/board attributes (`dnp`, `in_bom`, `on_board` on symbols, `in_pos`, `in_sim`), a zone's `clearance`, `min_width`, `name`, `priority`, a track's `width`, `layer`, `net`. `raw: {...}` merges into KiCad's own item; a symbol's `definition` is refused (its library symbol is not changed by an update: delete and add). |

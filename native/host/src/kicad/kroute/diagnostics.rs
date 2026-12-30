@@ -2,6 +2,11 @@
 use super::*;
 use serde_json::json;
 
+/// To the micrometre: an agent reads these, and sixteen digits say no more than three.
+fn mm(v: f64) -> f64 {
+    (v * 1000.).round() / 1000.
+}
+
 pub(super) fn obstacle(b: &Board, i: usize, layer: usize) -> Value {
     let it = &b.items[i];
     let kind = match it.kind {
@@ -79,7 +84,7 @@ pub(super) fn failure(
         let d = estimate(p);
         if d < closest {
             closest = d;
-            at = json!({"at":[p.0,p.1],"layer":b.layers[lc/n]});
+            at = json!({"at":[mm(p.0),mm(p.1)],"layer":b.layers[lc/n]});
         }
     }
     let clr = b.net_clearance(net);
@@ -120,8 +125,8 @@ pub(super) fn failure(
         }
         if let Some((l, p, deficit)) = hit {
             let mut row = obstacle(b, i, l);
-            row["at"] = json!([p.0, p.1]);
-            row["deficit_mm"] = json!(deficit);
+            row["at"] = json!([mm(p.0), mm(p.1)]);
+            row["deficit_mm"] = json!(mm(deficit));
             hits.push((best, row));
         }
     }
@@ -132,6 +137,13 @@ pub(super) fn failure(
         .map(|(_, row)| row)
         .filter(|r| r["id"].is_null() || seen.insert(r["id"].clone()))
         .take(3)
+        .map(|mut r| {
+            // a pad is named by its part and number: its id says nothing more
+            if !r["pad"].is_null() {
+                r.as_object_mut().map(|o| o.remove("id"));
+            }
+            r
+        })
         .collect();
     let isolated =
         roots.iter().filter(|r| **r == roots[0]).count() == 1 && b.items[own[0]].kind == Kind::Pad;

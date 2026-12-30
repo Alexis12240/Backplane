@@ -282,6 +282,15 @@ impl Folder {
             intent: p::intent_md_has_hardware_intent(&main), circuit: crate::files::kicad::project::circuit_entry(std::path::Path::new(cwd)).is_some() }
     }
 }
+/// Whether a thread is about hardware: its project has KiCad, Altium or mechanical files, or its words or intent file say so (an empty
+/// folder alone may be any project). A folder that does not answer in time counts as no.
+pub(super) async fn hardware(ag: &Arc<Agents>, thread: &str) -> bool {
+    let (cwd, said) = { let w = ag.world().await; let t = w.threads.get(thread);
+        (w.cwd(thread), t.is_some_and(|t| t.hardware_intent || super::prompt::has_hardware_intent(&t.title))) };
+    if said || cwd.is_empty() { return said }
+    let d = cwd.clone();
+    crate::files::reach::known("tools", &cwd, LISTED, move || Folder::look(&d)).await.is_some_and(|f| f.kicad || f.altium || f.mech || f.intent)
+}
 /// Whether the tool works in the project's folder. (SolidCraft's ask it themselves, solidcad.rs; a job's start and a terminal do too.)
 fn in_folder(name: &str) -> bool {
     !matches!(name, "blender_status" | "blender_runtime" | "blender_library" | "blender_swatches" | "sexcrandr_status")

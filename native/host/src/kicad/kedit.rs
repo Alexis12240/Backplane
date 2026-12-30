@@ -606,8 +606,9 @@ fn merge_schematic_lint(quality: Option<Value>, stats: Option<&SchQualityStats>,
             }),
         );
     }
+    // the findings are the warnings above, word for word: only their counts go beside them (the answer stays in the conversation for good)
     if let Some(gj) = g.to_json(super::schlint::MAX_FINDINGS) {
-        out.insert("geometry".into(), gj);
+        out.insert("geometry".into(), json!({"total": gj["total"], "counts": gj["counts"]}));
     }
     out.insert(
         "next".into(),
@@ -656,8 +657,13 @@ pub fn check_delta(before: &Value, after: &Value, touched: &[String]) -> Value {
     let on = |f: &str| touched.is_empty() || touched.iter().any(|t| f.contains(&format!("[{t}]")) || f.split(|c: char| !(c.is_alphanumeric() || c == '#' || c == '_')).any(|w| w == t));
     for f in now { match was.get_mut(&finding_key(&f)).filter(|c| **c > 0) { Some(c) => { *c -= 1; was_total -= 1 } None if on(&f) => new.push(f), None => elsewhere.push(f) } }
     let by = if after["sheets"].is_array() { "KiCad's ERC of the saved schematic" } else { "KiCad's DRC of the saved board, schematic parity included" };
-    let mut o = json!({"by": by, "new": new.iter().take(12).collect::<Vec<_>>(), "left": left});
-    if new.len() > 12 { o["more"] = json!(new.len() - 12) }
+    // connections not routed yet come last and are shown four at most: on a board just placed there are dozens, and they hid the real findings
+    let (open, mut new): (Vec<String>, Vec<String>) = new.into_iter().partition(|f| f.starts_with("unconnected: "));
+    let mut said = new.len().min(12); let shown = open.len().min(4).min(12 - said); said += shown;
+    let total = new.len() + open.len(); new.truncate(12); new.extend(open.iter().take(shown).cloned());
+    let mut o = json!({"by": by, "new": new, "left": left});
+    if open.len() > shown { o["unconnected"] = json!(open.len()) }
+    if total > said { o["more"] = json!(total - said) }
     if !elsewhere.is_empty() { o["elsewhere"] = json!({"count": elsewhere.len(), "first": elsewhere.iter().take(3).collect::<Vec<_>>(), "note": "on items this edit did not work on: a refill or the file's first save moves such findings about; they are this edit's only if its copper cut a pour there"}) }
     if was_total > 0 { o["gone"] = json!(was_total) }
     o
@@ -794,7 +800,7 @@ fn same(want: &Value, got: &Value) -> bool {
 pub fn matches(sel: &Value, row: &Value) -> bool {
     let Some(o) = sel.as_object() else { return true };
     o.iter().all(|(k, want)| match k.as_str() {
-        "kind" | "fields" | "raw" | "limit" => true,
+        "kind" | "fields" | "raw" | "limit" | "ids" => true,
         "sheet" => row.get("sheet").map_or(true, |s| same(want, s) || want.as_str().is_some_and(|w| s.as_str().is_some_and(|s| s.trim_matches('/') == w.trim_matches('/')))),
         "near" => { let (Some((x, y)), r) = (pair(want), want[2].as_f64().unwrap_or(0.5)) else { return false };
             if row.get("shape_type").is_some() { return graphics::near(row, x, y, r) }
@@ -1587,6 +1593,46 @@ fn cap_array_in_place(a: &mut Vec<Value>, max_items: usize, max_chars: usize, it
     omitted
 }
 
+/// KiCad's report of a netlist import: its errors and warnings (12 at most), and the rest, a line for each net and pin it joined, as a count.
+pub(crate) fn import_report(t: &str) -> String {
+    let lines: Vec<&str> = t.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines.len() <= 6 { return t.trim().to_string() }
+    let bad = |l: &&&str| { let l = l.to_ascii_lowercase(); ["error", "warning", "cannot", "could not", "not found", "failed", "no footprint", "missing"].iter().any(|w| l.contains(w)) };
+    let wrong: Vec<&str> = lines.iter().filter(bad).copied().collect(); let mut out = wrong.iter().take(12).copied().collect::<Vec<_>>();
+    let rest = format!("{} other lines of what it added and joined", lines.len() - out.len()); out.push(&rest); out.join("\n")
+}
+
+/// A new symbol's row without what the call itself said (`asked`, its `symbol` entry): the library name, the fields and value as they were asked, and the
+/// places of pins its `pins` already joined to a net. What KiCad made different stays.
+fn not_echoed(row: &mut Value, asked: &Value, template: &Value) {
+    let Some(o) = row.as_object_mut() else { return };
+    for k in ["lib", "value"] { if o.get(k).is_some_and(|v| *v == asked[k]) { o.remove(k); } }
+    if let Some(f) = o.get_mut("fields").and_then(Value::as_object_mut) {
+        f.retain(|k, v| *v != asked["fields"][k.as_str()] && !(k == "Footprint" && *v == asked["footprint"]));
+        if f.is_empty() { o.remove("fields"); }
+    }
+    let joined = |n: &str| asked["pins"].as_object().is_some_and(|p| p.contains_key(n) || sym_pins(template).iter().any(|x| x.0 == n && p.contains_key(&x.1)));
+    if let Some(p) = o.get_mut("pins").and_then(Value::as_object_mut) { p.retain(|n, _| !joined(n)); if p.is_empty() { o.remove("pins"); } }
+}
+
+/// `find`'s rows as they are answered. An answer is read again with every later request of the turn, so a part's row leaves out what names nothing: its
+/// uuid (36 characters no op needs: a part goes by its reference), unless `ids: true` or `id` asks or two rows share the reference; unit 1; and a
+/// schematic's power symbols and flags, unless the selector has a key that could mean them. The second value: how many of those were left out.
+fn short_rows(kind: &str, sel: &Value, mut rows: Vec<Value>) -> (Vec<Value>, usize) {
+    if !matches!(kind, "footprint" | "symbol") { return (rows, 0) }
+    let mut power = 0;
+    if kind == "symbol" && sel.as_object().is_none_or(|o| o.keys().all(|k| matches!(k.as_str(), "kind" | "fields" | "limit" | "ids" | "sheet"))) {
+        let all = rows.len(); rows.retain(|r| !r["ref"].as_str().unwrap_or("").starts_with('#')); power = all - rows.len();
+    }
+    let mut seen: std::collections::HashMap<String, usize> = Default::default(); for r in &rows { *seen.entry(r["ref"].as_str().unwrap_or("").to_string()).or_insert(0) += 1 }
+    let ids = sel["ids"].as_bool().unwrap_or(false) || !sel["id"].is_null();
+    for r in &mut rows {
+        let rf = r["ref"].as_str().unwrap_or(""); let named = !rf.is_empty() && !rf.ends_with('?') && seen[rf] == 1;
+        if let Some(o) = r.as_object_mut().filter(|_| named) { if !ids { o.remove("id"); } if o.get("unit") == Some(&json!(1)) { o.remove("unit"); } }
+    }
+    (rows, power)
+}
+
 /// A raw response made short: created and updated items as their ids and status, empties dropped,
 /// and verbose arrays/blobs capped so a raw `ipc` op never overflows the tool-result limit.
 pub fn brief(mut msg: Value) -> Value {
@@ -2042,7 +2088,7 @@ impl Run<'_> {
     async fn named(&mut self, kind: &str, sel: &Value, sheet: Option<&Value>) -> Result<Option<Vec<(Value, Value)>>, String> {
         if self.cache.items.contains_key(kind) { return Ok(None) }
         let (Some(who), Some(keys)) = (self.cache.who.get(kind), sel.as_object()) else { return Ok(None) };
-        if keys.keys().any(|k| !matches!(k.as_str(), "kind" | "ref" | "id" | "fields" | "raw" | "limit")) { return Ok(None) }
+        if keys.keys().any(|k| !matches!(k.as_str(), "kind" | "ref" | "id" | "fields" | "raw" | "limit" | "ids")) { return Ok(None) }
         let mut want: Vec<Who> = who.iter().filter(|w| sheet.is_none_or(|s| *s == w.sheet)).cloned().collect();
         let mut asked = false;
         for (key, of) in [("ref", (|w: &Who| w.name.as_str()) as fn(&Who) -> &str), ("id", |w| w.id.as_str())] {
@@ -2323,9 +2369,11 @@ impl Run<'_> {
             let t = self.symbol_template(&it, &sheet).await?;
             if let Some(r) = it["symbol"]["ref"].as_str() { self.planned.insert(r.to_string(), t.clone()); }
             self.templates.insert(it.to_string(), t.clone()); let pins = it["symbol"]["pins"].clone(); out.push(it.clone());
+            let mut done: std::collections::HashSet<(String, i64, i64)> = Default::default(); // a USB socket's four VBUS pins share one point: one wire and one power symbol there, not four on top of each other
             for (pin, net) in pins.as_object().into_iter().flatten() {
                 let net = net.as_str().ok_or("pins is {pin: net name}")?; let all = sym_pins(&t);
                 let Some(p) = all.iter().find(|x| x.0 == *pin).or_else(|| all.iter().find(|x| x.1 == *pin)) else { return Err(format!("{} has no pin `{pin}`: {}", it["symbol"]["lib"].as_str().unwrap_or(""), all.iter().map(|x| x.0.as_str()).collect::<Vec<_>>().join(", "))) };
+                if !done.insert((net.to_string(), (p.2 .0 * 1e4).round() as i64, (p.2 .1 * 1e4).round() as i64)) { continue }
                 let (a, q) = (p.2, ((p.2 .0 + p.3 .0 * 2.54) * 1e4_f64, (p.2 .1 + p.3 .1 * 2.54) * 1e4_f64)); let q = (q.0.round() / 1e4, q.1.round() / 1e4);
                 let mut wire = json!({"wire": [[a.0, a.1], [q.0, q.1]]}); if !it["sheet"].is_null() { wire["sheet"] = it["sheet"].clone() } out.push(wire);
                 // the next free #PWR number
@@ -2723,12 +2771,14 @@ impl Run<'_> {
                         fps.iter().flat_map(|(f, _)| pad_rows(f)).filter(|r| attrs::pad_matches(&sel, r)).collect() }
                     else if sel["raw"].as_bool().unwrap_or(false) { self.pick(&sel).await?.into_iter().map(|(raw, _)| raw).collect() }
                     else { self.pick(&sel).await?.iter().map(|(raw, _)| row(&kind, raw, wf)).collect() };
+                let (rows, power) = if sel["raw"].as_bool().unwrap_or(false) { (rows, 0) } else { short_rows(&kind, &sel, rows) };
                 let n = rows.len(); let (mut kept, mut size) = (vec![], 0usize);
                 for r in rows.into_iter().take(limit) {
                     let r = if r.to_string().len() > FIND_CHARS { compact_raw_item(&r, FIND_CHARS) } else { r };
                     size += r.to_string().len(); if size > FIND_CHARS && !kept.is_empty() { break } kept.push(r)
                 }
                 let shown = kept.len(); let mut out = json!({"rows": kept});
+                if power > 0 { out["power_symbols"] = json!(format!("{power} not listed: {{find: {{kind: \"symbol\", ref: \"#*\"}}}}")) }
                 if n > shown { out["total"] = json!(n); out["truncated"] = json!(n - shown); out["more"] = json!(format!("{} more: narrow the selector (ref, net, layer, a smaller near){}", n - shown, if shown < limit.min(n) { "" } else { " or give limit" })) }
                 Ok(out)
             }
@@ -2958,6 +3008,7 @@ impl Run<'_> {
                         // a new part answers with where its pins are (what a wire joins); power symbols and the wires between are counted, not listed
                         if k == "symbol" { let rf = rw["ref"].as_str().unwrap_or("").to_string(); if rf.starts_with('#') { quiet += 1; continue }
                             let t = self.planned.get(&rf).cloned().unwrap_or(Value::Null); let ps = sym_pins(&t); if !ps.is_empty() && ps.len() <= 24 { rw["pins"] = Value::Object(ps.into_iter().map(|p| (p.0, json!([p.2 .0, p.2 .1]))).collect()) }
+                            if let Some(q) = list.iter().map(|x| &x["symbol"]).find(|q| q["ref"] == json!(rf)) { not_echoed(&mut rw, q, &t) }
                             if let Some(o) = rw.as_object_mut() { o.remove("id"); o.remove("unit"); } self.added.push(rf) }
                         else if list.len() > 6 && matches!(k, "wire" | "junction" | "label") { quiet += 1; continue }
                         ids.push(rw) }
@@ -3406,7 +3457,7 @@ impl Run<'_> {
                 let msg = import_netlist_msg(&spec, &self.doc, &net_path);
                 let res = self.c.call(&format!("{B}ImportNetlist"), msg).await;
                 if let Some(tf) = temp_file { let _ = std::fs::remove_file(tf); }
-                let r = brief(res?);
+                let res = res?; let full_report = res["report"].as_str().map(str::to_string); let r = brief(res);
                 if !spec.dry_run {
                     self.wrote = true;
                     self.refill.all = true;
@@ -3415,6 +3466,7 @@ impl Run<'_> {
                 let mut out = json!({"imported": source});
                 if spec.dry_run { out["dry_run"] = json!(true); }
                 if let Some(m) = r.as_object() { for (k, v) in m { out[k.as_str()] = v.clone(); } }
+                if !spec.dry_run { if let Some(t) = full_report.as_deref() { out["report"] = json!(import_report(t)) } }
                 Ok(out)
             }
             "page_settings" => {
@@ -4006,6 +4058,27 @@ mod tests {
         json!({"id": {"value": format!("id-{r}")}, "position": {"x_nm": x.to_string(), "y_nm": y.to_string()}, "orientation": {"value_degrees": -90.0}, "layer": "BL_B_Cu",
             "reference_field": {"text": {"text": {"text": r}}}, "value_field": {"text": {"text": {"text": v}}},
             "definition": {"items": [{"@type": format!("{BT}Field"), "name": "MPN", "text": {"text": {"text": "X1"}}}, {"@type": format!("{BT}Pad"), "id": {"value": "p1"}, "number": "1", "net": {"name": "GND"}, "position": {"x_nm": "1000000", "y_nm": "2000000"}}]}})
+    }
+    #[test] fn answers_leave_out_what_names_nothing_or_was_just_said() {
+        // find: a part goes by its reference, so its uuid is left out unless asked for or two rows share the reference; power symbols are counted
+        let rows = || vec![json!({"id": "a", "ref": "R1", "unit": 1}), json!({"id": "b", "ref": "U1", "unit": 1}), json!({"id": "c", "ref": "U1", "unit": 2}), json!({"id": "d", "ref": "#PWR01", "unit": 1})];
+        let (r, p) = short_rows("symbol", &json!({"kind": "symbol"}), rows());
+        assert_eq!((r, p), (vec![json!({"ref": "R1"}), json!({"id": "b", "ref": "U1", "unit": 1}), json!({"id": "c", "ref": "U1", "unit": 2})], 1));
+        assert_eq!(short_rows("symbol", &json!({"kind": "symbol", "ids": true}), rows()).0[0]["id"], "a");
+        assert_eq!(short_rows("symbol", &json!({"kind": "symbol", "ref": "#*"}), rows()).1, 0, "a selector that could mean them gets them");
+        assert_eq!(short_rows("track", &json!({"kind": "track"}), vec![json!({"id": "t"})]).0, vec![json!({"id": "t"})], "a track has nothing but its id");
+        // check: a real finding is never behind the connections still to route
+        let v = |t: &str, n: usize| (0..n).map(|i| json!({"type": t, "items": [{"description": format!("{t} {i}")}]})).collect::<Vec<_>>();
+        let d = check_delta(&json!({"violations": []}), &json!({"violations": v("clearance", 2), "unconnected_items": v("unconnected_items", 30)}), &[]);
+        let new = d["new"].as_array().unwrap(); assert_eq!((new.len(), d["unconnected"].as_u64(), d["more"].as_u64(), d["left"].as_u64()), (6, Some(30), Some(26), Some(32)), "{d}");
+        assert!(new[..2].iter().all(|x| x.as_str().unwrap().starts_with("clearance")), "{d}");
+        // a new symbol: what the call said is not said back; what KiCad made different is
+        let mut row = json!({"ref": "R1", "lib": "Device:R", "value": "10k", "at": [1, 2], "fields": {"MPN": "X", "Footprint": "R:0402", "Tol": "1%"}, "pins": {"1": [0, 0], "2": [0, 5]}});
+        not_echoed(&mut row, &json!({"lib": "Device:R", "value": "10k", "footprint": "R:0402", "fields": {"MPN": "X"}, "pins": {"1": "+3V3"}}), &Value::Null);
+        assert_eq!(row, json!({"ref": "R1", "at": [1, 2], "fields": {"Tol": "1%"}, "pins": {"2": [0, 5]}}));
+        // a netlist import: what went wrong, and a count of the rest
+        let t = format!("{}Error: U3 pad 9 not found in footprint.\n", "Connected U1 pin 1 to GND.\n".repeat(40));
+        assert_eq!(import_report(&t), "Error: U3 pad 9 not found in footprint.\n40 other lines of what it added and joined"); assert_eq!(import_report("OK"), "OK");
     }
     #[test] fn a_sheets_file_is_beside_the_one_above_unless_its_path_is_full() {
         let on = |windows| move |f: &str| beside("D:/p/boards", f.to_string(), windows);
@@ -4998,8 +5071,10 @@ mod tests {
         assert_eq!((items[3]["end"].clone(), items[4]["position"].clone(), text2(&items[4]["reference_field"]), lib_id(&items[4]["definition"]["id"])), (to_xy(10.0, 26.54), to_xy(10.0, 26.54), "#PWR001", "power:GND".to_string()));
         // a wire named by a pin starts on the pin and runs square to the point; a label's place may be a pin
         assert_eq!((items[5]["start"].clone(), items[5]["end"].clone(), items[6]["end"].clone(), items[7]["position"].clone()), (to_xy(10.0, 16.0), to_xy(14.0, 16.0), to_xy(14.0, 10.0), to_xy(10.0, 24.0)));
-        // the answer: the part with its pins' places; the rest counted
-        assert_eq!(out["results"][0]["created"][0]["pins"], json!({"1": [10.0, 16.0], "2": [10.0, 24.0]}));
+        // the answer: the part, without the places of the pins this call joined; a pin it left open says where it is
+        assert_eq!(out["results"][0]["created"][0]["pins"], Value::Null);
+        let out = go_on(&fake(None), "/p/b.kicad_sch", json!({"ops": [{"add": [{"symbol": {"lib": "Device:D", "ref": "D7", "at": [10, 20], "pins": {"A": "GND"}}}]}]})).unwrap();
+        assert_eq!(out["results"][0]["created"][0]["pins"], json!({"2": [10.0, 24.0]}));
         let e = go_on(&fake(None), "/p/b.kicad_sch", json!({"ops": [{"add": [{"wire": ["Q9.1", [1, 1]]}]}]})).unwrap_err(); assert!(e.contains("no symbol `Q9`"), "{e}");
         let e = go_on(&fake(None), "/p/b.kicad_sch", json!({"ops": [{"add": [{"symbol": {"lib": "Device:D", "ref": "D7", "at": [1, 1], "pins": {"7": "GND"}}}]}]})).unwrap_err(); assert!(e.contains("has no pin `7`: 1, 2"), "{e}");
     }

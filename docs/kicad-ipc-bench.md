@@ -31,6 +31,29 @@ tokens of prompt and tool definitions, so the number of requests is what moves i
 Of the 48 runs after, 3 were cut short by the benchmark account's usage limit and are left out (rules 1, drc_fix 2);
 the other 45 passed.
 
+## The size of a request, without a model
+
+The same 22 requests of a whole design turn (`replay_design.json`: skills read, a USB-C climate board drawn, imported,
+placed, routed, rendered) before and after shorter tool definitions and answers. Claude Code 2.1.358, Backplane KiCad
+10.99.0-bp.17.4, 2026-12-30; a script in the model's place, so the calls are equal by construction and only their size
+is measured. Tokens are estimated (3.6 characters a token, images by area). Both turns leave the same netlist and the
+same placement.
+
+| what is sent, over the turn | before | after |
+|---|---|---|
+| tool answers | 381,988 | 306,174 |
+| tool definitions | 206,769 | 115,799 |
+| opening text | 128,323 | 89,958 |
+| system prompt | 88,110 | 88,024 |
+| images | 62,337 | 62,337 |
+| the calls | 20,793 | 20,736 |
+| **all** | **888,321** | **683,029 (-23.1%)** |
+
+What went: in a hardware thread, the CLI tools a board never needs (`rules::DESIGN_DENY`) and the descriptions of its
+own coding skills (`speed::claude_settings`); in the answers, what `docs/kicad-edit.md` lists. What is left: the two
+KiStack skills a design turn reads (41 thousand characters) are the largest answers and are KiStack's to shorten. This
+says nothing of how many calls a model makes or how long it takes.
+
 ## Against editing the files directly
 
 The same eight edits, the same check, made two ways on `claude-opus-5-5` (medium effort, 3 runs a task, medians, 2026-11-15,

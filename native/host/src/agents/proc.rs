@@ -1408,7 +1408,7 @@ pub(in crate::agents) mod tests {
             text: text.into(), images: vec![], prompt: prompt.clone(), mcp_url: url.into(), pcbparts_url: crate::mcpx::gen::PCBPARTS.into(), gen: "1".into(), settings: vec![], mcp, ..Default::default() };
         // Claude: inline instructions and MCP config go to files, as the actor does on Windows
         let dirs = vec!["C:\\Users\\x\\kistack".to_string()];
-        let mut ca = rules::claude_args(&rules::ArgsIn { model: "opus", session: "s", runtime: "auto", interaction: "default", prompt: &prompt, dirs: &dirs, effort: "high", think: true, plugins: &dirs, mcp_url: url, mcp_json: &a.mcp.claude, disallowed: &["mcp__x__y".to_string()], speed: "", suggest: false });
+        let mut ca = rules::claude_args(&rules::ArgsIn { model: "opus", session: "s", runtime: "auto", interaction: "default", prompt: &prompt, dirs: &dirs, effort: "high", think: true, plugins: &dirs, mcp_url: url, mcp_json: &a.mcp.claude, disallowed: &["mcp__x__y".to_string()], speed: "", suggest: false, design: false });
         rules::prompt_to_file(&mut ca, &home.join("prompts/t1-2.md")).unwrap();
         let f = rules::mcp_to_file(&mut ca, &home.join("secrets/run"), "t1-2-1.mcp.json").unwrap().expect("moved");
         let i = ca.iter().position(|x| x == "--mcp-config").unwrap(); assert_eq!(ca[i + 1], f.path().to_string_lossy());
@@ -1460,7 +1460,7 @@ pub(in crate::agents) mod tests {
         };
         // 1. Claude (live session + one-shot)
         let dirs = vec!["C:\\Users\\x\\kistack".to_string()];
-        let mut ca = rules::claude_args(&rules::ArgsIn { model: "opus", session: "s", runtime: "auto", interaction: "default", prompt: &prompt, dirs: &dirs, effort: "high", think: true, plugins: &dirs, mcp_url: url, mcp_json: &a.mcp.claude, disallowed: &[], speed: "", suggest: false });
+        let mut ca = rules::claude_args(&rules::ArgsIn { model: "opus", session: "s", runtime: "auto", interaction: "default", prompt: &prompt, dirs: &dirs, effort: "high", think: true, plugins: &dirs, mcp_url: url, mcp_json: &a.mcp.claude, disallowed: &[], speed: "", suggest: false, design: false });
         let rdir = run_dir(&home);
         let cf_mcp = rules::mcp_to_file(&mut ca, &rdir, "c.mcp.json").unwrap().unwrap();
         let cf_prompt = rules::prompt_to_run_file(&mut ca, &rdir, "c.prompt.md").unwrap().unwrap();

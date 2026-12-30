@@ -25,7 +25,7 @@ pub(super) fn valid_kind_for(kind: &str, board: bool) -> Result<(), String> {
 
 /// Non-filter metadata keys that `matches()` ignores; they never satisfy `delete`'s filter guard.
 fn is_non_filter_selector_key(k: &str) -> bool {
-    matches!(k, "kind" | "fields" | "raw" | "limit" | "optional")
+    matches!(k, "kind" | "fields" | "raw" | "limit" | "ids" | "optional")
 }
 
 /// Parsed target of a `delete` op.
