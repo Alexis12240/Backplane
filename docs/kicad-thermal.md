@@ -82,7 +82,8 @@ the watts given, not measured.
 - `colors`, `ticks` and `high` are the scale, the same for the whole film.
 
 `mgmt.power.film {project, case}` is the same for a simulated case (`docs/kicad-sim.md`, "Cases on the board"): the board and its air are the
-panel's, and the watts are what the simulation says each part takes in and each net loses. A row of `cases` that can be seen so says `film`, and
+panel's, and the watts are what the simulation says each part takes in and each net loses. A connector (J, P, CN, TB)
+passes on what it takes in, so that heats nothing on the board. A row of `cases` that can be seen so says `film`, and
 the answer names its `case`. Those watts stay the same while the board warms, so a fuse that blows or a regulator that shuts down is not in it,
 and the bar says so.
 

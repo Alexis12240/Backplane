@@ -10,6 +10,7 @@ pub mod gerber;
 pub mod ksim;
 pub mod heat;
 pub mod thermal;
+pub mod advice;
 pub mod cases;
 mod cases_run;
 mod cases_sheet;

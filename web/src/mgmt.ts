@@ -66,7 +66,7 @@ import {
   type ModelsInfo,
   type PowerInfo,
   type PowerRow,
-  type PowerStart,
+  type PowerAdvice, PowerStart,
   startAsk,
   shownStarts, startOn,
   type LifeInfo,
@@ -2988,10 +2988,43 @@ export class MgmtStrip {
     if (d.thermal) this.renderThermal(listEl, d.thermal, span);
     if (d.heat) this.renderHeat(listEl, d.heat, span, send, d.thermal?.status === "estimated");
     if (cases && !cases.rows?.length) this.renderCases(listEl, cases, span, send);
+    if (d.advice) listEl.prepend(this.renderAdvice(d.advice, span, send));
     const starts = shownStarts(d.starts);
     if (starts.length) listEl.prepend(this.renderStarts(d, starts, span, send));
     wrap.appendChild(listEl);
     return wrap;
+  }
+
+  /** What to improve, the worst first: what is wrong, what to do, and by which source. A press shows where; the button asks the agent to do it. */
+  private renderAdvice(
+    a: PowerAdvice,
+    span: (cls: string, text: string) => HTMLElement,
+    send: (method: Family<"mgmt.power">, of: { net: string } | { ref: string }) => void,
+  ): HTMLElement {
+    const box = document.createElement("div");
+    box.className = "bp-power-starts";
+    box.setAttribute("data-testid", "mgmt-power-advice");
+    box.appendChild(span("", t("gpui.mgmt.advice.title", "What to improve")));
+    if (!a.rows?.length) box.appendChild(span("bp-mgmt-faint", a.working ? t("gpui.mgmt.advice.working", "Looking for what to improve…") : t("gpui.mgmt.advice.none", "Nothing to improve, by what is known of this board")));
+    for (const r of a.rows ?? []) {
+      const row = document.createElement("div");
+      row.className = "bp-power-advice";
+      row.setAttribute("data-testid", `mgmt-advice-${r.id}`);
+      const place = document.createElement("button");
+      place.type = "button";
+      place.className = "bp-power-start-words";
+      place.append(span(`bp-power-start-under bp-tone-${r.tone}`, trs(r.say)), span("", trs(r.do)), span("bp-power-start-under bp-mgmt-faint", trs(r.source)));
+      place.addEventListener("click", () => { if (r.ref) send("mgmt.power.show", { ref: r.ref }); else if (r.net) send("mgmt.power.show", { net: r.net }); });
+      const ask = document.createElement("button");
+      ask.type = "button";
+      ask.className = "bp-mgmt-btn";
+      ask.textContent = t("gpui.mgmt.power.ask", "Ask the agent");
+      ask.addEventListener("click", () => this.cb.onSendText(r.ask));
+      row.append(place, ask);
+      box.appendChild(row);
+    }
+    if (a.more) box.appendChild(span("bp-mgmt-faint", t("gpui.mgmt.advice.more", "and {n} more", { n: a.more })));
+    return box;
   }
 
   /** What there is to see, at the head of the panel: a press shows it, or asks the agent for it. */

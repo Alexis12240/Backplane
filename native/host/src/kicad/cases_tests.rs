@@ -125,3 +125,10 @@ fn case(name: &str, amps: f64, fault: &[&str]) -> Value {
     assert!(t["marks"].as_array().unwrap().iter().all(|m| m["more"] == true && m["touch"] != "ok"));
     assert_eq!((&t["touch"]["melts"], &t["marks"][0]["touch"]), (&json!(true), &json!("hot")));
 }
+
+#[test]
+fn cases_a_connector_passes_its_power_on() {
+    let case = json!({"case": "on", "nets": {"A": 5.0, "G": 0.0}, "pads": [["R1.1", "A", 0.1], ["R1.2", "G", -0.1], ["J3.1", "A", 0.6], ["J3.2", "G", -0.6], ["TB1.1", "A", 0.2], ["JP1.1", "A", 0.1]]});
+    let mut hot: Vec<String> = heat(&case, &Solved::default()).0.into_iter().map(|p| p.0).collect(); hot.sort();
+    assert_eq!(hot, ["JP1", "R1"], "a load off the board heats nothing on it");
+}

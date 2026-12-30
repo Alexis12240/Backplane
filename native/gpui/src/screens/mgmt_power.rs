@@ -170,6 +170,40 @@ fn starts(mut list: Stateful<Div>, d: &Value, on: Option<&super::netmap::Want>, 
     }
     list.child(col)
 }
+/// What to improve, the worst first: what is wrong, what to do, and by which source. A press shows where; the button asks the agent to do it.
+fn advice(mut list: Stateful<Div>, d: &Value, light: bool, cx: &mut Context<Backplane>) -> Stateful<Div> {
+    let (c, a) = (|n: &str| theme::color(light, n), &d["advice"]);
+    if !a.is_object() { return list }
+    let rows: Vec<Value> = a["rows"].as_array().cloned().unwrap_or_default();
+    let mut col = div().flex_shrink_0().flex().flex_col().gap_1().px_2().pt_2().pb_2().border_b_1().border_color(c("rule")).child(div().text_color(c("text")).child(tf("gpui.mgmt.advice.title", &[])));
+    if rows.is_empty() { return list.child(col.child(div().text_size(crate::scale::tpx(11.)).text_color(c("faint")).child(tf(if a["working"] == true { "gpui.mgmt.advice.working" } else { "gpui.mgmt.advice.none" }, &[])))) }
+    for r in &rows {
+        let id = s(r, "id").to_string();
+        let words = div().flex_1().min_w_0().flex().flex_col().gap(px(1.))
+            .child(div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(crate::i18n::tr(s(r, "say")).into_owned()))
+            .child(div().text_color(c("text")).child(crate::i18n::tr(s(r, "do")).into_owned()))
+            .child(div().text_size(crate::scale::tpx(10.)).text_color(c("faint")).child(crate::i18n::tr(s(r, "source")).into_owned()));
+        col = col.child(crate::ui::with_rect(div().id(SharedString::from(format!("power-advice-{id}"))), { let id = id.clone(); move || format!("mgmt:advice:{id}") })
+            .flex_shrink_0().flex().items_start().gap_2().px_2().py_1().border_1().border_color(c("line")).bg(c("panel")).cursor_pointer().hover(|x| x.bg(c("raise")))
+            .child(div().pt(px(2.)).child(crate::art::icon("circle-alert", 14., c(if s(r, "tone") == "bad" { "bad" } else { "warn" }))))
+            .child(words)
+            .child(btn(cx, light, format!("mgmt:advice:ask:{id}"), tf("gpui.mgmt.power.ask", &[]), false, format!("adviceask:{id}")))
+            .on_click(cx.listener(move |this, _, _, cx| advice_show(this, &id, cx))));
+    }
+    if let Some(n) = a["more"].as_u64().filter(|n| *n > 0) { col = col.child(div().text_size(crate::scale::tpx(11.)).text_color(c("faint")).child(tf("gpui.mgmt.advice.more", &[("n", n.into())]))) }
+    list = list.child(col);
+    list
+}
+fn advice_of(app: &Backplane, id: &str) -> Value { app.screens.mgmt.data("power")["advice"]["rows"].as_array().into_iter().flatten().find(|r| s(r, "id") == id).cloned().unwrap_or_default() }
+/// Shows the part or the net that a piece of advice is of, on the page on show or else on the board.
+fn advice_show(app: &mut Backplane, id: &str, cx: &mut Context<Backplane>) {
+    let r = advice_of(app, id);
+    let Some((of, name)) = ["ref", "net"].into_iter().map(|k| (k, s(&r, k).to_string())).find(|x| !x.1.is_empty()) else { return };
+    app.studio_leave_editor(cx);
+    if !shows(&app.data["thread"]["viewer"], &["board", "3d", "split", "schematic"]) { app.rail_press("view-kind", "board", cx) }
+    call(app, "mgmt.power.show", of, &name);
+    app.ui_epoch += 1; cx.notify();
+}
 /// One of the hub's requests (to fill the panel in, or to find a part's missing number), sent as the person's message in the pane's thread.
 pub(super) fn ask(app: &mut Backplane, text: String, cx: &mut Context<Backplane>) {
     let tid = crate::screens::attach::raw_id(app.data["thread"]["id"].as_str().unwrap_or("")).to_string();
@@ -204,6 +238,7 @@ pub fn controls(m: &super::mgmt::Mgmt) -> Vec<(String, String, String)> {
         v.push((format!("mgmt:case:forget:{n}"), "Remove".into(), format!("power:forgetcase:{n}"))); // i18n-ok: ctl ids
     }
     let heat = &m.data("power")["heat"];
+    for r in m.data("power")["advice"]["rows"].as_array().into_iter().flatten() { let id = s(r, "id"); v.push((format!("mgmt:advice:{id}"), crate::i18n::tr(s(r, "do")).into_owned(), format!("power:advice:{id}"))); v.push((format!("mgmt:advice:ask:{id}"), tf("gpui.mgmt.power.ask", &[]), format!("power:adviceask:{id}"))) }
     if m.data("power")["thermal"]["status"] == "estimated" { v.push(("mgmt:power:map:temperature".into(), tf("gpui.mgmt.power.map.temperature", &[]), "power:map:temperature:".into())); v.push(("mgmt:power:film".into(), tf("gpui.mgmt.thermal.film", &[]), "power:film".into())) }
     if heat.is_object() { v.push(("mgmt:heat:ask".into(), "Ask".into(), "power:heatask".into())) } // i18n-ok: ctl ids
     for r in heat["rows"].as_array().into_iter().flatten() {
@@ -219,6 +254,8 @@ pub fn act(app: &mut Backplane, a: &str, cx: &mut Context<Backplane>) {
     let d = app.screens.mgmt.data("power");
     if a == "ask" { ask(app, s(&d, "ask").to_string(), cx) }
     else if let Some(id) = a.strip_prefix("start:") { start(app, id, cx) }
+    else if let Some(id) = a.strip_prefix("advice:") { advice_show(app, id, cx) }
+    else if let Some(id) = a.strip_prefix("adviceask:") { let r = advice_of(app, id); ask(app, s(&r, "ask").to_string(), cx) }
     else if a == "heatask" { ask(app, s(&d["heat"], "ask").to_string(), cx) }
     else if let Some(n) = a.strip_prefix("find:") { let text = d["heat"]["rows"].as_array().into_iter().flatten().find(|r| s(r, "ref") == n).map(|r| s(r, "ask").to_string()); ask(app, text.unwrap_or_default(), cx) }
     else if let Some(n) = a.strip_prefix("row:") { select(app, "net", n, cx) }
@@ -704,6 +741,7 @@ pub fn body(app: &mut Backplane, d: &Value, light: bool, cx: &mut Context<Backpl
     // what a fault does stands over the nets once there is a case; until then it is an offer at the foot
     let (faults, kicad) = (d["cases"]["rows"].as_array().is_some_and(|r| !r.is_empty()), app.screens.kicad.is_some());
     list = starts(list, d, app.screens.mgmt.power_map.want.as_ref(), &app.screens.mgmt.power_map.next, film_on(app), asked, light, cx);
+    list = advice(list, d, light, cx);
     if faults { list = cases(list, &d["cases"], picked("case"), map.as_deref(), heats, plays, told.as_deref(), kicad, light, cx) }
     if rows.is_empty() { list = list.child(div().px_2().py_2().text_color(c("faint")).child(tf("gpui.mgmt.power.none", &[]))) }
     else { list = list.child(div().flex_shrink_0().flex().items_center().gap_2().px_2().h(crate::scale::tpx(22.)).border_b_1().border_color(c("line")).text_size(crate::scale::tpx(11.)).text_color(c("dim"))
