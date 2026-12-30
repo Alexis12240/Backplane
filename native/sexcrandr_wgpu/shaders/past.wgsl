@@ -1,0 +1,122 @@
+// A picture of a moving view goes on from the ones before it: each point is looked up where it stood then, so a few samples a
+// picture look like many, and their grain does not crawl. What was hidden then, or has another light now, starts anew.
+// (Karis: High Quality Temporal Supersampling, SIGGRAPH 2014. Salvi: An Excursion in Temporal Supersampling, GDC 2016.)
+
+struct Uniforms {
+    fromNow : mat4x4<f32>,  // the screen of the last sample to the world, with that sample's offset
+    now     : mat4x4<f32>,  // the world to the screen, without
+    past    : mat4x4<f32>,  // the same of the picture before
+    size    : vec2<f32>,
+    samples : f32,          // in this picture
+    known   : f32,          // whether there is a picture before
+};
+
+@group(0) @binding(0) var<uniform> u : Uniforms;
+@group(0) @binding(1) var smooth_ : sampler;
+@group(0) @binding(2) var tNow : texture_2d<f32>;
+@group(0) @binding(3) var tDepth : texture_depth_2d;
+@group(0) @binding(4) var tPast : texture_2d<f32>;
+@group(0) @binding(5) var tPastFar : texture_2d<f32>; // how far away each point was, and from how many samples it is
+
+@vertex
+fn vs_main(@builtin(vertex_index) i : u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32((i << 1u) & 2u) * 2.0 - 1.0, 1.0 - f32(i & 2u) * 2.0, 0.0, 1.0);
+}
+
+struct Out {
+    @location(0) light : vec4<f32>,
+    @location(1) far : vec2<f32>,
+};
+
+// A glint is weighed as the eye sees it, or one sample of it would outshine all the others.
+fn dim(c : vec3<f32>) -> vec3<f32> { return c / (1.0 + max(c.r, max(c.g, c.b))); }
+fn undim(c : vec3<f32>) -> vec3<f32> { return c / max(1.0 - max(c.r, max(c.g, c.b)), 1e-3); }
+
+// Lightness and two colour differences (YCoCg): a grain's colours lie along the first.
+fn split(c : vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(0.25 * c.r + 0.5 * c.g + 0.25 * c.b, 0.5 * c.r - 0.5 * c.b, -0.25 * c.r + 0.5 * c.g - 0.25 * c.b);
+}
+fn joined(c : vec3<f32>) -> vec3<f32> { return vec3<f32>(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z); }
+
+fn screen(clip : vec4<f32>) -> vec2<f32> { return vec2<f32>(0.5, 0.5) + vec2<f32>(0.5, -0.5) * clip.xy / clip.w; }
+
+// Catmull-Rom in five looks: looked up again and again, a picture read the plain way goes soft.
+fn pastAt(uv : vec2<f32>) -> vec3<f32> {
+    let at = uv * u.size;
+    let mid = floor(at - 0.5) + 0.5;
+    let f = at - mid;
+    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    let w3 = f * f * (-0.5 + 0.5 * f);
+    let w12 = w1 + w2;
+    let p0 = (mid - 1.0) / u.size;
+    let p3 = (mid + 2.0) / u.size;
+    let p12 = (mid + w2 / w12) / u.size;
+    var sum = textureSampleLevel(tPast, smooth_, p12, 0.0).rgb * (w12.x * w12.y);
+    sum += textureSampleLevel(tPast, smooth_, vec2<f32>(p12.x, p0.y), 0.0).rgb * (w12.x * w0.y);
+    sum += textureSampleLevel(tPast, smooth_, vec2<f32>(p0.x, p12.y), 0.0).rgb * (w0.x * w12.y);
+    sum += textureSampleLevel(tPast, smooth_, vec2<f32>(p3.x, p12.y), 0.0).rgb * (w3.x * w12.y);
+    sum += textureSampleLevel(tPast, smooth_, vec2<f32>(p12.x, p3.y), 0.0).rgb * (w12.x * w3.y);
+    let total = w12.x * w12.y + w12.x * (w0.y + w3.y) + w12.y * (w0.x + w3.x);
+    return max(sum / total, vec3<f32>(0.0));
+}
+
+@fragment
+fn fs_main(@builtin(position) at : vec4<f32>) -> Out {
+    let px = vec2<i32>(at.xy);
+    let hi = vec2<i32>(u.size) - 1;
+    let own = textureLoad(tNow, px, 0);
+
+    // What is around it, and which of that is nearest: an edge moves with the body it belongs to.
+    var mean = vec3<f32>(0.0);
+    var square = vec3<f32>(0.0);
+    var near = px;
+    var nearest = 2.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let q = clamp(px + vec2<i32>(x, y), vec2<i32>(0), hi);
+            let c = split(dim(textureLoad(tNow, q, 0).rgb));
+            mean += c / 9.0;
+            square += c * c / 9.0;
+            let z = textureLoad(tDepth, q, 0);
+            if (z < nearest) { nearest = z; near = q; }
+        }
+    }
+    let wide = sqrt(max(square - mean * mean, vec3<f32>(0.0)));
+
+    let uvNear = (vec2<f32>(near) + 0.5) / u.size;
+    let point = u.fromNow * vec4<f32>(uvNear.x * 2.0 - 1.0, 1.0 - 2.0 * uvNear.y, min(nearest, 0.99999), 1.0);
+    let world = vec4<f32>(point.xyz / point.w, 1.0);
+    let clipNow = u.now * world;
+    let clipPast = u.past * world;
+
+    var out : Out;
+    out.light = own;
+    out.far = vec2<f32>(clipNow.w, u.samples);
+    if (u.known < 0.5 || clipPast.w <= 0.0) { return out; }
+    let uv = at.xy / u.size + screen(clipPast) - screen(clipNow);
+    if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) { return out; }
+
+    // Was this point seen then? One of the four around it must be as far away as it was.
+    let corner = vec2<i32>(floor(uv * u.size - 0.5));
+    var off = 1.0;
+    var held = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let was = textureLoad(tPastFar, clamp(corner + vec2<i32>(i & 1, i >> 1u), vec2<i32>(0), hi), 0).xy;
+        let d = abs(was.x - clipPast.w) / clipPast.w;
+        if (d < off) { off = d; held = was.y; }
+    }
+    if (off > 0.008) { return out; }
+
+    let before = split(dim(pastAt(uv)));
+    let room = max(wide * 1.25, vec3<f32>(0.002));
+    let away = abs(before - mean) / room;
+    let far = max(away.x, max(away.y, away.z));
+    let kept = mean + (before - mean) / max(far, 1.0);
+    held = min(held, 28.0);
+    let light = mix(kept, split(dim(own.rgb)), u.samples / (held + u.samples));
+    out.light = vec4<f32>(undim(max(joined(light), vec3<f32>(0.0))), own.a);
+    out.far = vec2<f32>(clipNow.w, held + u.samples);
+    return out;
+}

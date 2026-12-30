@@ -9,7 +9,7 @@ struct AccumUniforms {
     width       : f32,
     height      : f32,
     filterMode  : f32, // 0 = native, 1 = realtime, 2 = settled raster
-    coc         : vec4<f32>,
+    coc         : vec4<f32>, // z: the picture is joined with the ones before (past.wgsl)
 };
 
 @group(0) @binding(0) var<uniform> uPost : AccumUniforms;
@@ -137,7 +137,7 @@ fn fs_tonemap(in : VsOut) -> @location(0) vec4<f32> {
 
     // Single-sample preview: blend across high-contrast diagonals only.
     // Axial line work and all progressive captures keep their native detail.
-    if (uPost.filterMode == 1.0 && uPost.sampleIndex < 1.5 && hdrSample.a > 0.99) {
+    if (uPost.filterMode == 1.0 && uPost.sampleIndex < 1.5 && uPost.coc.z < 0.5 && hdrSample.a > 0.99) {
         let hi = vec2<i32>(res) - 1;
         let n = textureLoad(tCurrent, max(px - vec2<i32>(0,1), vec2<i32>(0)), 0);
         let s = textureLoad(tCurrent, min(px + vec2<i32>(0,1), hi), 0);

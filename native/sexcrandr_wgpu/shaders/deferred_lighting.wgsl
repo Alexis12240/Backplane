@@ -27,6 +27,9 @@ struct LightingUniforms {
     bgParams      : vec4<f32>, // rgb = bgColor, w = gradient (-1), desk (0), transparent (1)
     panels : array<StudioPanel, 4>,
     room : array<vec4<f32>, 9>, // what a photographed room gives a matt surface, by its normal (RoomLight.h)
+    pastViewProj : mat4x4<f32>,
+    past : vec4<f32>, // x = there is a picture before, y = the view moves
+    above : vec4<f32>, // tAbove: x = half over its half width, a depth d is at the height y - z * d, w = it is there
 };
 
 @group(0) @binding(0) var<uniform> uLight : LightingUniforms;
@@ -41,6 +44,8 @@ struct LightingUniforms {
 @group(0) @binding(9) var tShadow : texture_depth_2d;
 @group(0) @binding(10) var tHdri  : texture_2d<f32>;
 @group(0) @binding(11) var tRtGI  : texture_2d<f32>; // Stage 2 RT indirect + reflection buffer (1x1 black in Stage 1)
+@group(0) @binding(12) var tPast  : texture_2d<f32>; // the picture before, linear (past.wgsl)
+@group(0) @binding(13) var tAbove : texture_depth_2d; // the assembly from straight above
 
 struct VsOut {
     @builtin(position) pos : vec4<f32>,
@@ -265,7 +270,7 @@ fn sampleShadowMap(worldPos : vec3<f32>, N : vec3<f32>, noise : f32) -> f32 {
     let ang = noise * 6.2831853;
 
     // 1 spp Realtime preview: physical Percentage-Closer Soft Shadows (PCSS) matching the wide Key softbox
-    if (uLight.screenParams.z <= 1.5) {
+    if (uLight.past.y > 0.5 || uLight.screenParams.z <= 1.5) {
         let searchR = texel * 26.0;
         var blockerSum = 0.0;
         var blockerCnt = 0.0;
@@ -370,6 +375,29 @@ fn computeGTAO(uv : vec2<f32>, worldPos : vec3<f32>, N : vec3<f32>, noise : f32)
 }
 
 // --- Screen-Space Glossy Reflections (SSR) for board clearcoat & component proximity ---
+struct Seen { px : vec2<i32>, uv : vec2<f32>, z : f32, behind : bool, inside : bool };
+fn seenAt(p : vec3<f32>) -> Seen {
+    var s : Seen;
+    let clip = uLight.viewProj * vec4<f32>(p, 1.0);
+    let ndc = clip.xyz / max(clip.w, 1e-6);
+    s.uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    s.inside = clip.w > 0.0 && all(s.uv > vec2<f32>(0.0)) && all(s.uv < vec2<f32>(1.0));
+    s.px = vec2<i32>(clamp(s.uv * uLight.screenParams.xy, vec2<f32>(0.0), uLight.screenParams.xy - vec2<f32>(1.0)));
+    s.z = textureLoad(tDepth, s.px, 0);
+    s.behind = s.z < 0.99999 && ndc.z > s.z + 0.00004;
+    return s;
+}
+
+// A ray of the cone a surface mirrors, by its roughness: near the middle, for the tails are the lamps' (studioPanels).
+fn glossy(ray : vec3<f32>, n : vec3<f32>, rough : f32, noise : f32) -> vec3<f32> {
+    if (uLight.past.y < 0.5) { return ray; }
+    let turn = 6.2831853 * fract(noise * 7.137 + 0.618034 * uLight.screenParams.z);
+    let wide = rough * rough * sqrt(noise);
+    let side = normalize(cross(ray, select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(ray.y) > 0.9)));
+    let bent = normalize(ray + 1.4 * wide * (cos(turn) * side + sin(turn) * cross(ray, side)));
+    return select(ray, bent, dot(bent, n) > 0.0);
+}
+
 fn traceSSR(worldPos : vec3<f32>, reflDir : vec3<f32>, noise : f32) -> vec4<f32> {
     let res = uLight.screenParams.xy;
     let steps = 20;
@@ -378,37 +406,79 @@ fn traceSSR(worldPos : vec3<f32>, reflDir : vec3<f32>, noise : f32) -> vec4<f32>
     for (var i = 1; i <= steps; i = i + 1) {
         let frac = (f32(i) + (noise - 0.5) * 0.7) / f32(steps);
         let t = maxLen * frac * frac; // quadratic spacing: ultra-dense near contact!
-        let p = worldPos + reflDir * t;
-        let clip = uLight.viewProj * vec4<f32>(p, 1.0);
-        if (clip.w <= 0.0) { break; }
-        let ndc = clip.xyz / clip.w;
-        let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-        if (uv.x < 0.01 || uv.x > 0.99 || uv.y < 0.01 || uv.y > 0.99) { break; }
-        let px = vec2<i32>(clamp(uv * res, vec2<f32>(0.0), res - vec2<f32>(1.0)));
-        let sz = textureLoad(tDepth, px, 0);
-        if (sz >= 0.99999) { prevT = t; continue; }
-        if (ndc.z > sz + 0.00004) {
-            let hitP = reconstructWorldPos((vec2<f32>(px) + 0.5) / res, sz);
-            let err = length(hitP - p);
-            let stepSize = max(0.0012, (t - prevT) * 2.5);
-            if (err < stepSize) {
-                let hitAlb = textureLoad(tRT0, px, 0).rgb;
-                let hitN = normalize(textureLoad(tRT1, px, 0).xyz);
-                let hitMetal = textureLoad(tRT3, px, 0).x;
-                let hitRole = textureLoad(tRT3, px, 0).w;
-                if (hitRole > 4.5) { return vec4<f32>(0.0); } // don't reflect floor onto top of board
-                // Shade the reflected hit cleanly with key + overhead studio fill
-                let kd = normalize(uLight.keyDir.xyz);
-                let nl = max(0.0, dot(hitN, kd)) * 0.65 + 0.22;
-                let hitL = hitAlb * mix(nl, nl * 1.45 + 0.25, hitMetal);
-                let edgeFade = smoothstep(0.0, 0.08, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
-                let distFade = 1.0 - smoothstep(maxLen * 0.55, maxLen, t);
-                return vec4<f32>(hitL, edgeFade * distFade);
+        var seen = seenAt(worldPos + reflDir * t);
+        if (!seen.inside) { break; }
+        if (seen.behind) {
+            // Somewhere since the last step it went in: halve the way until the place is known.
+            var before = prevT;
+            var after = t;
+            for (var k = 0; k < 5; k++) {
+                let mid = 0.5 * (before + after);
+                let at = seenAt(worldPos + reflDir * mid);
+                if (at.behind) { after = mid; seen = at; } else { before = mid; }
+            }
+            let p = worldPos + reflDir * after;
+            let hitP = reconstructWorldPos((vec2<f32>(seen.px) + 0.5) / res, seen.z);
+            // Behind a body is not in it: the ray goes on, and may come out on the other side.
+            if (length(hitP - p) < 0.0003 + 0.4 * (t - prevT)) {
+                if (textureLoad(tRT3, seen.px, 0).w > 4.5) { return vec4<f32>(0.0); } // don't reflect floor onto top of board
+                let edgeFade = smoothstep(0.0, 0.08, min(min(seen.uv.x, 1.0 - seen.uv.x), min(seen.uv.y, 1.0 - seen.uv.y)));
+                let fade = edgeFade * (1.0 - smoothstep(maxLen * 0.55, maxLen, after));
+                return vec4<f32>(mirroredBody(seen.px, hitP), fade);
             }
         }
         prevT = t;
     }
     return vec4<f32>(0.0);
+}
+
+// Where a mirrored ray runs into something, by the heights of the assembly seen from above, which knows what the view does not
+// show: xyz the place, w whether there is one. A body is taken as solid down to the board.
+fn barred(p : vec3<f32>, ray : vec3<f32>, noise : f32, fromBoard : bool) -> vec4<f32> {
+    if (uLight.above.w < 0.5) { return vec4<f32>(0.0); }
+    var reach = 0.07;
+    if (ray.y > 0.0) { reach = min(reach, (uLight.above.y - p.y) / max(ray.y, 1e-4)); }
+    let size = vec2<f32>(textureDimensions(tAbove));
+    var free = fromBoard;
+    for (var i = 0; i < 16; i++) {
+        let f = (f32(i) + noise) / 16.0;
+        let q = p + ray * (reach * f * (0.35 + 0.65 * f));
+        let uv = vec2<f32>(0.5) + q.xz * uLight.above.x;
+        if (any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) { break; }
+        let d = textureLoad(tAbove, vec2<i32>(uv * size), 0);
+        let inside = d < 1.0 && q.y < uLight.above.y - uLight.above.z * d - 0.00015;
+        if (inside && free) { return vec4<f32>(q, 1.0); }
+        free = free || !inside;
+    }
+    return vec4<f32>(0.0);
+}
+
+// The light from there: the picture before's, where that shows this very place, and else what little is in the shade of the parts.
+fn barredLight(p : vec3<f32>, ray : vec3<f32>) -> vec3<f32> {
+    let topY = uLight.cameraPos.w;
+    let onBoard = p.y < topY + 0.0004;
+    if (!onBoard) { return vec3<f32>(0.012); }
+    let q = p - ray * ((p.y - topY) / min(ray.y, -0.05));
+    let seen = seenAt(q);
+    if (seen.inside && uLight.past.x > 0.5) {
+        let at = reconstructWorldPos((vec2<f32>(seen.px) + 0.5) / uLight.screenParams.xy, seen.z);
+        if (length(at - q) < 0.0015) { return mirroredBody(seen.px, q); }
+    }
+    return vec3<f32>(0.010, 0.012, 0.011) + 0.05 * domeReflection(vec3<f32>(ray.x, -ray.y, ray.z), 0.2);
+}
+
+// The light of a body seen in a mirror: as the picture before had it, or a guess where there is none.
+fn mirroredBody(px : vec2<i32>, p : vec3<f32>) -> vec3<f32> {
+    if (uLight.past.x > 0.5) {
+        let clip = uLight.pastViewProj * vec4<f32>(p, 1.0);
+        let uv = vec2<f32>(0.5) + vec2<f32>(0.5, -0.5) * clip.xy / max(clip.w, 1e-6);
+        if (clip.w > 0.0 && all(uv > vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0))) {
+            return min(textureSampleLevel(tPast, sLinear, uv, 0.0).rgb, vec3<f32>(8.0));
+        }
+    }
+    let hitN = normalize(textureLoad(tRT1, px, 0).xyz);
+    let nl = max(0.0, dot(hitN, normalize(uLight.keyDir.xyz))) * 0.65 + 0.22;
+    return textureLoad(tRT0, px, 0).rgb * mix(nl, nl * 1.45 + 0.25, textureLoad(tRT3, px, 0).x);
 }
 
 @fragment
@@ -466,7 +536,7 @@ fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
     var contactSh = 1.0;
     if (shadowMap > 0.0 && role != 5) {
         contactSh = screenSpaceContactShadow(worldPos, keyDir, noise);
-        if (uLight.screenParams.z <= 1.5) {
+        if (uLight.past.y > 0.5 || uLight.screenParams.z <= 1.5) {
             contactSh = mix(1.0, contactSh, 0.55);
         }
     }
@@ -544,18 +614,26 @@ fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
         let reflDir = reflect(-V, N);
         var envSpec = mix(light, lighting.broadSpec, wide) * select(mix(LAMP_GLARE, 1.0, metal), 1.0, isComponent);
         let dome = domeReflection(reflDir, rough);
-        if (!isLightMode) { envSpec += dome; }
         // Glossy metallic component SSR (e.g. vertical USB-C shells, inductor end-caps reflecting the
-        // PCB soldermask, pins, and neighboring components instead of empty dark space!) One mirror ray
-        // is only right for polished metal: on a brushed can it draws sharp shreds of what is on the
-        // screen just then, which jump as the camera moves.
-        if (isComponent && metal > 0.35 && rough < 0.26 && uLight.screenParams.w < 0.5) {
-            let ssrM = traceSSR(worldPos + N * 0.00015, reflDir, noise);
-            let ssrStrength = ssrM.a * (1.0 - smoothstep(0.12, 0.26, rough));
-            envSpec = mix(envSpec, ssrM.rgb * 1.15, ssrStrength * 0.85);
+        // PCB soldermask, pins, and neighboring components instead of empty dark space!) A dull metal
+        // mirrors a cone: each sample looks along another ray of it, and the pictures before make it even.
+        var around = select(dome, vec3<f32>(0.0), isLightMode);
+        var seen = 0.0;
+        if (isComponent && metal > 0.35 && rough < 0.45 && uLight.screenParams.w < 0.5) {
+            let ray = glossy(reflDir, N, rough, noise);
+            var ssrM = traceSSR(worldPos + N * 0.00015, ray, noise);
+            if (ssrM.a < 0.01) {
+                let bar = barred(worldPos + N * 0.0003, ray, noise, false);
+                if (bar.w > 0.5) { ssrM = vec4<f32>(barredLight(bar.xyz, ray), 1.0); }
+            }
+            seen = ssrM.a * (1.0 - smoothstep(0.32, 0.45, rough)) * mix(0.6, 1.0, uLight.past.x);
+            around = mix(around, ssrM.rgb, seen);
+            // A body above hides the lamps from the mirror. The board below does not: they are on the other side.
+            envSpec *= 1.0 - seen * smoothstep(-0.05, 0.15, reflDir.y);
         }
+        envSpec += around;
         spec = envSpec * F * comp;
-        if (isLightMode) { spec += dome * mirrored(f0, rough, nv) * hidden(totalAO, rough, nv); }
+        if (isLightMode) { spec += (1.0 - seen) * dome * mirrored(f0, rough, nv) * hidden(totalAO, rough, nv); }
         diffuseIrrad = lighting.diffuse;
         if (isLightMode) { diffuseIrrad += lightRoom(0.5 + 0.5 * N.y) * totalAO; }
     }
@@ -573,7 +651,12 @@ fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
         }
         // Screen-space glossy reflections (board clearcoat reflecting components & leads)
         if (!isComponent && uLight.screenParams.w < 0.5) {
-            let ssr = traceSSR(worldPos + coatN * 0.00012, reflect(-V, coatN), noise);
+            let ray = glossy(reflect(-V, coatN), coatN, coatRough, noise);
+            let ssr = traceSSR(worldPos + coatN * 0.00012, ray, noise);
+            if (ssr.a < 0.01 && ray.y > 0.0 && barred(worldPos, ray, noise, true).w > 0.5) {
+                coatLight = coatLight * 0.06 + vec3<f32>(0.06) * uLight.lightParams.y; // the shaded sides of the parts
+                spec *= 0.3;
+            }
             let ssrFade = ssr.a * (1.0 - smoothstep(0.18, 0.38, coatRough));
             coatLight = mix(coatLight, ssr.rgb, ssrFade * 0.85);
             spec = mix(spec, F * ssr.rgb, ssrFade * 0.45);
