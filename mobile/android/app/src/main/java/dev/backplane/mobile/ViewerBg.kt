@@ -41,5 +41,6 @@ object ViewerBg {
     fun floats(g: Pair<Int, Int>) = FloatArray(6) { i -> val c = if (i < 3) g.first else g.second; ((c shr (16 - 8 * (i % 3))) and 255) / 255f }
 
     // the custom colour's swatches, the desktop's (Slate, Graphite, Sand, Sky, Mint, Rose, Plum, Navy); the first is the default
-    val SWATCHES = listOf(0x8a94a6, 0x5a5f66, 0xd9cfb8, 0xa9c7e8, 0xa8d8c0, 0xe2b4bd, 0x6b5b7b, 0x2f4468)
+    val SWATCHES = listOf(0x8a94a6, 0x5a5f66, 0xd9cfb8, 0xa9c7e8, 0xa8d8c0, 0xe2b4bd, 0x6b5b7b, 0x2f4468,
+        0xf7f8fa, 0x14161a, 0xe0a84a, 0xb8664a, 0x6f7a4a, 0x2f7d7a, 0xb9b0dc, 0x6e2f3f)
 }

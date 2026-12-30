@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "totalAssetGzipBytes": 1014364,
+  "totalAssetGzipBytes": 1014391,
   "styleTokensSha256": "298560e2f18ea0144fb2db50a7856924a4b3b6b25854ca5ae7240228c1c85836",
   "i18nKeys": [
     "action.reason.cancelled.by.system",
@@ -1179,6 +1179,7 @@
     "sexcrandr.menu.back.auto",
     "sexcrandr.menu.back.dark",
     "sexcrandr.menu.back.light",
+    "sexcrandr.menu.back.pick",
     "sexcrandr.menu.board",
     "sexcrandr.menu.closer",
     "sexcrandr.menu.copy",
@@ -1496,7 +1497,7 @@
     "web.voice.limit",
     "web.voice.tail"
   ],
-  "i18nSubsetSha256": "e9bf1b29e2aea7c41c58b00ea49ad64b2dbb38826c28b1e2ab687de861657c5b",
+  "i18nSubsetSha256": "c0f4e8647f48271d9b9e972cae5d004d9053adc2669c2e49635e37722285592a",
   "inputs": {
     "web/src/accounts-model.ts": "90e0cef39ec4d41aac6948623a1ebca0970348d1529e62d54fb10e9320d442b9",
     "web/src/accounts.ts": "381dca3102706c5a6a87a7abdf2184a4e2ff7a384fe10d604a3320331bba97f5",
@@ -1703,9 +1704,9 @@
   },
   "outputs": {
     "assets/app.js": {
-      "bytes": 1019727,
-      "gzipBytes": 306334,
-      "sha256": "45509f6a3935f801f7650c3dff84a113ecc7e881d61d86fedf249047c5d3117a"
+      "bytes": 1019846,
+      "gzipBytes": 306361,
+      "sha256": "e5d62a1ecef4ea1461a4f0a88e67ef0c41d91a6cf5c9d3cf05f6c0b85f6dc077"
     },
     "assets/bp-wasm-core.wasm": {
       "bytes": 1399627,

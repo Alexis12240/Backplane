@@ -81,6 +81,7 @@ struct alignas(16) LightUboData {
     float keyDir[4];
     float bgParams[4];
     StudioPanel panels[4];
+    RoomLight room;
 };
 
 struct alignas(16) PathTraceUboData {
@@ -851,6 +852,7 @@ void DeferredRenderer::loadHdriIfNeeded(const WgpuContext& ctx, const std::files
     if (!nextTex.texture || !nextTex.view) return;
     WGPUBuffer prevTable = mEnvTable;
     const auto table = envTable(pixels, nextTex.width, nextTex.height);
+    mRoomLight = roomLight(pixels, nextTex.width, nextTex.height);
     mEnvTable = ctx.createBuffer(table.data(), table.size() * sizeof(float), WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "env_table");
     GpuTexture prevTex = mHdriTex;
     mHdriTex = nextTex;
@@ -1255,6 +1257,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     const float boardDiag = 0.001f * std::hypot(mManifest.boardSizeX_mm, mManifest.boardSizeZ_mm);
     const float topY = topPlaneY(rs.flipBack);
     LightUboData lu{};
+    lu.room = mRoomLight;
     // cycles_studio.py: distance and full panel dimensions in board diagonals.
     // Integrating max(0, 1 - tan(theta)/tan(beta)) over projected solid
     // angle gives pi * (1 - beta/tan(beta)), beta = half spread.

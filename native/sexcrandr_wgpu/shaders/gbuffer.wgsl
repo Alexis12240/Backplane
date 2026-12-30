@@ -289,7 +289,7 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
             sh = mix(1.0, sampled, inBounds);
         }
 
-        let outerColor = mix(vec3<f32>(0.00015, 0.00018, 0.00024), uFrame.deskColor.rgb * 0.45, isLight);
+        let outerColor = mix(vec3<f32>(0.00015, 0.00018, 0.00024), uFrame.deskColor.rgb * 0.9, isLight);
         var deskCol = mix(outerColor, uFrame.deskColor.rgb, falloff) * mix(0.14, 1.0, sh);
         let deskRough = mix(0.95, clamp(uFrame.floorParams.w, 0.24, 0.92), falloff);
         let deskRefl = mix(0.0, mix(0.08, 0.18, isLight), falloff) * mix(0.18, 1.0, sh);

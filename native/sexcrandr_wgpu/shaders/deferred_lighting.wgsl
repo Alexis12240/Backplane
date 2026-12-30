@@ -26,6 +26,7 @@ struct LightingUniforms {
     keyDir        : vec4<f32>, // xyz = world direction toward key light, w = shadowBias
     bgParams      : vec4<f32>, // rgb = bgColor, w = gradient (-1), desk (0), transparent (1)
     panels : array<StudioPanel, 4>,
+    room : array<vec4<f32>, 9>, // what a photographed room gives a matt surface, by its normal (RoomLight.h)
 };
 
 @group(0) @binding(0) var<uniform> uLight : LightingUniforms;
@@ -97,7 +98,37 @@ fn domeCard(d : vec3<f32>, axisPos : vec3<f32>, size : vec2<f32>, width : f32) -
     return coverage * max(0.45, 1.0 - 0.28 * dot(q,q));
 }
 
+// The light studio's room is one even colour (studioDome in pathtrace.wgsl), and what looks down sees the board, or a little of the desk.
+fn lightRoom(up : f32) -> vec3<f32> {
+    let room = vec3<f32>(0.42, 0.44, 0.47) * uLight.lightParams.y;
+    return mix(uLight.bgParams.rgb * DESK_LIT, room, up);
+}
+const DESK_LIT : f32 = 0.12;
+
+// What a matt white surface gives back of a photographed room that nothing hides.
+fn hdriDiffuse(n : vec3<f32>) -> vec3<f32> {
+    let d = normalize(studioRotate(n));
+    var sum = uLight.room[0].rgb + uLight.room[1].rgb * d.y + uLight.room[2].rgb * d.z + uLight.room[3].rgb * d.x;
+    sum += uLight.room[4].rgb * (d.x * d.y) + uLight.room[5].rgb * (d.y * d.z) + uLight.room[6].rgb * (3.0 * d.z * d.z - 1.0);
+    sum += uLight.room[7].rgb * (d.x * d.z) + uLight.room[8].rgb * (d.x * d.x - d.y * d.y);
+    return max(sum, vec3<f32>(0.0)) * uLight.lightParams.y;
+}
+
+// How much of an even light around it a surface mirrors, by its roughness and the angle it is seen at
+// (Karis: Physically Based Shading on Mobile, 2014).
+fn mirrored(f0 : vec3<f32>, rough : f32, nv : f32) -> vec3<f32> {
+    let r = rough * vec4<f32>(-1.0, -0.0275, -0.572, 0.022) + vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let a = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+    return f0 * (-1.04 * a + r.z) + 1.04 * a + r.w;
+}
+
+// The share of a mirrored room that is not behind a neighbour (Lagarde, de Rousiers: Moving Frostbite to PBR, SIGGRAPH 2014, 4.10.2).
+fn hidden(ao : f32, rough : f32, nv : f32) -> f32 {
+    return clamp(pow(nv + ao, exp2(-16.0 * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
+}
+
 fn domeReflection(ray : vec3<f32>, rough : f32) -> vec3<f32> {
+    if (uLight.lightParams.z > 0.5) { return lightRoom(smoothstep(-0.5 * rough - 0.02, 0.5 * rough + 0.02, ray.y)); }
     let d = studioRotate(ray) * vec3<f32>(-1, 1, -1);
     let width = 2.0 * rough * rough;
     let y = d.y - 0.12;
@@ -456,9 +487,11 @@ fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
         let matShadow = mix(0.24, 1.0, shadow);
         let matAO = mix(0.55, 1.0, gtao) * mix(0.70, 1.0, floorSh);
         let lighting = studioLighting(worldPos, N, V, rough, matShadow, matAO);
-        let diffuse = base * (lighting.diffuse + 0.075);
+        var given = lighting.diffuse + select(vec3<f32>(0.075), lightRoom(1.0) * matAO, isLightMode);
+        if (isHdri) { given = hdriDiffuse(N) * matAO; }
+        let diffuse = base * given;
         var sheen = vec3<f32>(0.0);
-        if (!isLightMode) {
+        {
             let grazing = pow(1.0 - clamp(V.y, 0.0, 1.0), 5.0);
             let specF = 0.16 * reflectance * reflectance + grazing * matSheen * 0.45;
             if (isHdri) {
@@ -499,9 +532,8 @@ fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
         let reflDir = reflect(-V, N);
         let mipLod = clamp(rough * 6.0, 0.0, 7.0);
         let envSpec = sampleHdriDir(reflDir, mipLod) * uLight.lightParams.y;
-        let envDiff = sampleHdriDir(N, 6.0) * uLight.lightParams.y;
         spec = envSpec * F * (1.0 - 0.30 * rough * rough);
-        diffuseIrrad = envDiff * 0.45 + vec3<f32>(1.0, 0.95, 0.90) * (max(0.0, dot(N, keyDir)) * shadow * uLight.lightParams.x * 0.25);
+        diffuseIrrad = hdriDiffuse(N) * totalAO;
     } else {
         let light = studioPanelsAniso(worldPos, V, N, tangentW, roughT, roughB);
         let energy = ggxEnergy(rough * rough, nv);
@@ -509,7 +541,9 @@ fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
         let lighting = studioLighting(worldPos, N, V, rough, shadow, totalAO);
         let wide = smoothstep(0.25, 0.48, rough) * (1.0 - abs(aniso));
         let reflDir = reflect(-V, N);
-        var envSpec = mix(light, lighting.broadSpec, wide) * select(mix(LAMP_GLARE, 1.0, metal), 1.0, isComponent) + domeReflection(reflDir, rough);
+        var envSpec = mix(light, lighting.broadSpec, wide) * select(mix(LAMP_GLARE, 1.0, metal), 1.0, isComponent);
+        let dome = domeReflection(reflDir, rough);
+        if (!isLightMode) { envSpec += dome; }
         // Glossy metallic component SSR (e.g. vertical USB-C shells, inductor end-caps reflecting the
         // PCB soldermask, pins, and neighboring components instead of empty dark space!) One mirror ray
         // is only right for polished metal: on a brushed can it draws sharp shreds of what is on the
@@ -520,7 +554,9 @@ fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
             envSpec = mix(envSpec, ssrM.rgb * 1.15, ssrStrength * 0.85);
         }
         spec = envSpec * F * comp;
+        if (isLightMode) { spec += dome * mirrored(f0, rough, nv) * hidden(totalAO, rough, nv); }
         diffuseIrrad = lighting.diffuse;
+        if (isLightMode) { diffuseIrrad += lightRoom(0.5 + 0.5 * N.y) * totalAO; }
     }
 
     // Clearcoat lobe + screen-space glossy reflections on PCB soldermask & smooth surfaces

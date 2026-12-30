@@ -572,11 +572,11 @@ class MovingSamples {
     double mLimit = 5.0, mOne = 0.0;
 };
 
-// One movement, for the window's log: `pace PICTURES SECONDS LONGEST_MS DRAW_MS SAMPLES W H`. The longest is from a command to the picture
+// One movement, for the window's log: `pace PICTURES SECONDS LONGEST_MS DRAW_MS SAMPLES W H COMMANDS SEND_MS`. The longest is from a command to the picture
 // that answers it, so a hand that stops is not counted.
 struct Pace {
     using Clock = std::chrono::steady_clock;
-    int pictures = 0;
+    int pictures = 0, commands = 0;
     double longest = 0, drawn = 0;
     uint32_t samples = 0;
     Clock::time_point first, last;
@@ -588,10 +588,10 @@ struct Pace {
         drawn += ms(last - began);
         samples = n;
     }
-    void say(uint32_t w, uint32_t h) {
+    void say(uint32_t w, uint32_t h, double sent) {
         if (pictures > 4)
             std::cout << "pace " << pictures << ' ' << ms(last - first) / 1000 << ' ' << longest << ' ' << drawn / pictures << ' '
-                      << samples << ' ' << w << ' ' << h << std::endl;
+                      << samples << ' ' << w << ' ' << h << ' ' << commands << ' ' << sent << std::endl;
         *this = {};
     }
 };
@@ -745,6 +745,7 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
             return;
         }
         lastInput = Clock::now();
+        ++pace.commands;
         if (!moved) asked = lastInput;
         moved = true;
     };
@@ -792,7 +793,7 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
             rested = !moved;
             if (rested) {
                 moving.rested();
-                pace.say(w, h);
+                pace.say(w, h, out.sent());
             }
             done = rested && s.value("realtime", false);
             moved = tracing = denoising = relit = false;

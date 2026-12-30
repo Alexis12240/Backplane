@@ -44,6 +44,8 @@ pub const LOCAL_COPY: &str = "local:copy";
 pub const LOCAL_QUOTE: &str = "local:quote";
 pub const LOCAL_ASK_AI: &str = "local:ask-ai";
 /// Done by the 3D page SexyRendr draws (viewers/studio.rs `studio_action`).
+/// The 3D view's background colours: the value that asks for them, and the probe of the menu that is them.
+pub const BACKDROP: &str = "backdrop";
 pub const LOCAL_STUDIO: &str = "local:studio";
 /// A hub request the item makes (its value: {"m": method, "p": params}); a refusal is shown as the window's error (`Event::Rpc("ctx-rpc")`).
 pub const LOCAL_RPC: &str = "local:rpc";
@@ -366,6 +368,8 @@ impl Backplane {
             Some((a, v)) if a == LOCAL_COPY => { self.ctx_close(cx); cx.write_to_clipboard(ClipboardItem::new_string(v)); return }
             Some((a, v)) if a == LOCAL_QUOTE => { self.ctx_close(cx); self.quote_into_composer(&v, window, cx); return }
             Some((a, v)) if a == LOCAL_ASK_AI => { self.ctx_close(cx); self.insert_context_into_composer(&v, window, cx); return }
+            // the colours, where the menu was, over the view they change
+            Some((a, v)) if a == LOCAL_STUDIO && v == BACKDROP => { let at = m.at; self.screens.ctx = Some(Menu::new(at, vec![], BACKDROP)); cx.notify(); return }
             Some((a, v)) if a == LOCAL_STUDIO => { self.ctx_close(cx); self.studio_action(&v, cx); return }
             Some((a, v)) if a == LOCAL_RPC => { self.ctx_close(cx);
                 if let Ok(c) = serde_json::from_str::<Value>(&v) { if let Some(m) = c["m"].as_str() { let _ = self.tx.try_send(Command::Rpc(m.to_string(), super::settings::Secret(c["p"].clone()), "ctx-rpc")); } }
@@ -454,7 +458,7 @@ pub fn anchored(from: Bounds<Pixels>, window_h: Pixels, n: usize) -> Point<Pixel
 }
 
 /// The menu over everything, with a backdrop that closes it; never past the window's edge.
-pub fn render(cx: &mut Context<Backplane>, window: &Window, light: bool, m: &Menu) -> AnyElement {
+pub fn render(cx: &mut Context<Backplane>, window: &Window, light: bool, l: &crate::local::Local, m: &Menu) -> AnyElement {
     let c = |n: &str| theme::color(light, n);
     let max_h = (window.viewport_size().height - px(8.)).max(px(64.));
     let mut list = div().id("ctx-menu-list").track_scroll(&m.scroll).min_w(px(190.)).max_h(max_h).overflow_y_scroll().flex().flex_col().py_1().border_1().border_color(c("line")).bg(c("panel")).text_size(crate::scale::tpx(12.)).occlude();
@@ -473,6 +477,7 @@ pub fn render(cx: &mut Context<Backplane>, window: &Window, light: bool, m: &Men
             }))
             .on_click(cx.listener(move |this, _, window, cx| this.ctx_click(i, window, cx))));
     }
+    if m.probe == BACKDROP { list = list.child(super::settings::back_picker(cx, light, l)); }
     div().id("ctx-backdrop").absolute().inset_0().occlude()
         .on_click(cx.listener(|this, _, _, cx| { this.ctx_close(cx); }))
         .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| { this.ctx_close(cx); }))
