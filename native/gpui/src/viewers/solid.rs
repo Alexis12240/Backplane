@@ -1320,8 +1320,10 @@ impl SolidPage {
         cx.spawn(async move |weak, cx| {
             let mut last = std::time::Instant::now();
             let mut rounds = 0;
+            // Windows wakes a sleeper at its next tick, 15.6 ms apart: one of 16 ms slept through every other picture.
+            let tick = std::time::Duration::from_millis(if cfg!(windows) { 8 } else { 16 });
             loop {
-                cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
+                cx.background_executor().timer(tick).await;
                 let on = weak.update(cx, |this, cx| {
                     let Some(way) = this.core.film.as_ref().map(|f| f.1).filter(|_| this.film_run.0 == run && this.film_run.1) else { return false };
                     let there = matches!(this.film_on, FilmOn::There(_));

@@ -58,6 +58,12 @@ class Outlet : std::streambuf {
         });
     }
 
+    // How long a picture took to be written, on average since this was last asked, in ms: what the pipe and its reader cost.
+    double sent() {
+        std::lock_guard lock(mMutex);
+        return std::exchange(mSpent, 0.0) / std::max(1, std::exchange(mSent, 0));
+    }
+
   private:
     struct Item { std::string text; Picture picture; };
 
@@ -86,12 +92,17 @@ class Outlet : std::streambuf {
             mItems.pop_front();
             mTaken.notify_all();
             lock.unlock();
+            const auto began = std::chrono::steady_clock::now();
             std::vector<uint8_t> bytes;
             if (item.picture) std::tie(item.text, bytes) = item.picture();
             std::fwrite(item.text.data(), 1, item.text.size(), stdout);
             if (!bytes.empty()) std::fwrite(bytes.data(), 1, bytes.size(), stdout);
             std::fflush(stdout);
             lock.lock();
+            if (item.picture) {
+                mSpent += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+                ++mSent;
+            }
         }
     }
 
@@ -100,6 +111,8 @@ class Outlet : std::streambuf {
     std::deque<Item> mItems;
     std::string mLine;
     bool mEnd = false;
+    double mSpent = 0.0;
+    int mSent = 0;
     std::streambuf* mPrior = nullptr;
     std::thread mWriter; // last: it uses all of the above
 };

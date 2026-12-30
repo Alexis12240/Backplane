@@ -1,5 +1,6 @@
 #pragma once
 
+#include "RoomLight.h"
 #include "Bvh.h"
 #include "GltfLoader.h"
 #include "Heat.h"
@@ -243,6 +244,7 @@ class DeferredRenderer {
     GpuTexture mFloorShadowTex;
     GpuTexture mHdriTex;
     std::string mLoadedHdriPath;
+    RoomLight mRoomLight{};
     WGPUBuffer mEnvTable = nullptr; // EnvTable.h; of no picture: zeros
     std::vector<GpuTexture> mEmbeddedTextures;
 

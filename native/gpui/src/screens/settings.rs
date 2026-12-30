@@ -293,13 +293,14 @@ pub fn chip_w(label: &str) -> f32 { 24. + crate::scale::s() * label.chars().map(
 /// A row's slider (a local row's `raw.slider`: the `local:<name>` it sets, its range, step and value): dragged or pressed anywhere on its
 /// track, it sets the value at that point, snapped to a step.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Slider { pub name: String, pub min: u32, pub max: u32, pub step: u32, pub value: u32 }
+pub struct Slider { pub name: String, pub min: u32, pub max: u32, pub step: u32, pub value: u32, /** the colours along the track, when it sets one */ pub colours: Vec<u32> }
 pub const SLIDER_W: f32 = 220.;
 const THUMB: f32 = 14.;
 pub fn slider_of(raw: &Value) -> Option<Slider> {
     let o = raw["slider"].as_object()?; let n = |k: &str| o.get(k).and_then(Value::as_u64).map(|v| v as u32);
     let (min, max) = (n("min")?, n("max")?); if max <= min { return None }
-    Some(Slider { name: o.get("name")?.as_str()?.to_string(), min, max, step: n("step").unwrap_or(1).max(1), value: n("value").unwrap_or(min).clamp(min, max) })
+    Some(Slider { name: o.get("name")?.as_str()?.to_string(), min, max, step: n("step").unwrap_or(1).max(1), value: n("value").unwrap_or(min).clamp(min, max),
+        colours: o.get("colours").and_then(Value::as_array).into_iter().flatten().filter_map(|c| c.as_u64().map(|c| c as u32)).collect() })
 }
 /// Where along the track (0 to 1) a value sits.
 pub fn slider_frac(sl: &Slider) -> f32 { (sl.value.clamp(sl.min, sl.max) - sl.min) as f32 / (sl.max - sl.min) as f32 }
@@ -312,8 +313,8 @@ pub fn slider_at(sl: &Slider, x: f32, left: f32, w: f32) -> u32 {
 struct SliderDrag(Slider);
 struct NoGhost;
 impl Render for NoGhost { fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement { div() } }
-// the track's left edge and width as last drawn, and the value last set (a drag sets it only when it moves to another stop)
-thread_local! { static SLIDER_BOX: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((0., 0.)) }; static SLIDER_LAST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+// each track's left edge and width as last drawn, and the value last set (a drag sets it only when it moves to another stop)
+thread_local! { static SLIDER_BOX: std::cell::RefCell<HashMap<String, (f32, f32)>> = std::cell::RefCell::default(); static SLIDER_LAST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
 // the window's text registry while Settings or setup draws (`with_sel`): their words select and copy as a message's do (timeline.rs, "outside")
 thread_local! { static SEL: std::cell::RefCell<Option<super::timeline::Reg>> = const { std::cell::RefCell::new(None) }; }
 /// Draw Settings or setup (`f`) with their words selectable, as the blocks of `id` (each frame's replace the last; closed, there are none).
@@ -329,19 +330,53 @@ pub(crate) fn words(cx: &mut Context<Backplane>, light: bool, d: Div, t: String)
         .on_mouse_move(cx.listener(|this, e, _, cx| this.doc_move(e, cx))).child(super::timeline::line_text(&reg, light, t, ""))
 }
 fn slider_set(this: &mut Backplane, sl: &Slider, x: f32, cx: &mut Context<Backplane>) {
-    let (left, w) = SLIDER_BOX.with(|b| b.get()); if w <= 0. { return }
+    let (left, w) = SLIDER_BOX.with(|b| b.borrow().get(&sl.name).copied().unwrap_or_default()); if w <= 0. { return }
     let v = slider_at(sl, x, left, w);
     if SLIDER_LAST.with(|l| l.replace(v)) != v { this.local_press(&sl.name, &v.to_string(), cx); }
+}
+/// The colours along a track that sets one: every hue, or from a grey or black to the colour itself.
+fn track_colours(name: &str, [h, s, v]: [u32; 3]) -> Vec<u32> {
+    let of = crate::local::rgb_of;
+    match name {
+        "viewer-bg-hue" => (0..=6).map(|i| of([i * 60, 90, 95])).collect(),
+        "viewer-bg-saturation" => vec![of([h, 0, v]), of([h, 100, v])],
+        "viewer-bg-brightness" => vec![0, of([h, s, 100])],
+        _ => vec![],
+    }
+}
+/// The three sliders of the custom background colour, by the words beside them.
+pub(crate) fn back_sliders(l: &crate::local::Local) -> [(&'static str, Slider); 3] {
+    let of = |name: &str, max: u32, value: u32| Slider { name: name.into(), min: 0, max, step: 1, value, colours: track_colours(name, l.viewer_bg_hsv) };
+    let [h, s, v] = l.viewer_bg_hsv;
+    /* i18n-ok: drawn through trs */ [("Hue", of("viewer-bg-hue", 359, h)), ("Saturation", of("viewer-bg-saturation", 100, s)), ("Brightness", of("viewer-bg-brightness", 100, v))]
+}
+/// The custom background colour, picked over the 3D view itself: the ready colours, then the three sliders.
+pub(crate) fn back_picker(cx: &mut Context<Backplane>, light: bool, l: &crate::local::Local) -> Div {
+    let c = |n: &str| theme::color(light, n);
+    let mut ready = div().flex().flex_wrap().gap_1();
+    for (j, (name, rgb)) in crate::local::VIEWER_BG_SWATCHES.iter().enumerate() {
+        let b = Btn { label: name.to_string(), action: "local:viewer-bg-color".into(), value: format!("{rgb:06x}"), on: l.viewer_bg == "custom" && l.viewer_bg_rgb == *rgb };
+        ready = ready.children(swatch_el(cx, light, usize::MAX, j, &b));
+    }
+    let mut rows = div().w(px(SLIDER_W + 26.)).px_3().py_1().flex().flex_col().gap_1().child(ready);
+    for (what, sl) in back_sliders(l) { rows = rows.child(div().pt_1().text_color(c("dim")).child(trs(what))).child(slider_el(cx, light, &sl)); }
+    rows
 }
 fn slider_el(cx: &mut Context<Backplane>, light: bool, sl: &Slider) -> AnyElement {
     let c = |n: &str| theme::color(light, n);
     let f = slider_frac(sl);
     let down = sl.clone();
     let n = format!("slider:{}", sl.name);
+    let track = sl.name.clone();
+    let mut line = div().absolute().left(px(THUMB / 2.)).right(px(THUMB / 2.)).top(px(10.)).h(px(4.)).bg(c("bg")).border_1().border_color(c("line")).flex();
+    if sl.colours.is_empty() { line = line.child(div().h_full().w(relative(f)).bg(c("accent"))); }
+    for pair in sl.colours.windows(2) {
+        line = line.top(px(7.)).h(px(10.)).child(div().h_full().flex_1().bg(linear_gradient(90., linear_color_stop(gpui::rgb(pair[0]), 0.), linear_color_stop(gpui::rgb(pair[1]), 1.))));
+    }
     div().id(SharedString::from(n.clone())).relative().w(px(SLIDER_W)).h(px(24.)).flex_none().cursor_pointer()
-        .child(canvas(move |b, w, _| { SLIDER_BOX.with(|x| x.set((f32::from(b.left()), f32::from(b.size.width)))); crate::art::report(&n, b, w.scale_factor()); }, |_, _, _, _| {}).absolute().size_full())
+        .child(canvas(move |b, w, _| { SLIDER_BOX.with(|x| x.borrow_mut().insert(track.clone(), (f32::from(b.left()), f32::from(b.size.width)))); crate::art::report(&n, b, w.scale_factor()); }, |_, _, _, _| {}).absolute().size_full())
         // crisp square track with accent fill up to the square thumb
-        .child(div().absolute().left(px(THUMB / 2.)).right(px(THUMB / 2.)).top(px(10.)).h(px(4.)).bg(c("bg")).border_1().border_color(c("line")).child(div().h_full().w(relative(f)).bg(c("accent"))))
+        .child(line)
         .child(div().absolute().top(px(5.)).left(px(f * (SLIDER_W - THUMB))).size(px(THUMB)).bg(if light { c("accent") } else { c("text") }).border_1().border_color(c("bg")))
         .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, cx| { SLIDER_LAST.with(|l| l.set(down.value)); slider_set(this, &down, f32::from(e.position.x), cx) }))
         .on_drag(SliderDrag(sl.clone()), |_, _, _, cx| cx.new(|_| NoGhost))
@@ -696,7 +731,7 @@ pub fn device_finds(rows: &[Row]) -> HashMap<String, Vec<Find>> {
 /* i18n-ok: section headings matched, not drawn */ const DEVICE_PAGES: &[(&str, &str)] = &[("Appearance", "general"), ("Layout", "general"), ("Streaming", "general"), ("Notifications", "notifications"), ("Keyboard shortcuts", "@keys")];
 /// This device's rows on General that are under its first fold (`DEVICE_FOLD`).
 /* i18n-ok: drawn through trs by fold_el */ const DEVICE_FOLD: &str = "Display & 3D";
-/* i18n-ok: row labels matched, not drawn */ const DEVICE_ADV_LABELS: &[&str] = &["3D viewer background", "Custom background colour", "Sidebar width", "Opens on"];
+/* i18n-ok: row labels matched, not drawn */ const DEVICE_ADV_LABELS: &[&str] = &["3D viewer background", "Custom background colour", "Hue", "Saturation", "Brightness", "Sidebar width", "Opens on"];
 /// This device's rows on `page` (a canonical page id, or legacy `@keys`/`appearance`/`privacy`), in their order.
 pub fn device_section(page: &str, rows: &[Row]) -> Vec<Row> {
     let mut at = ""; let mut sec = ""; let mut out: Vec<Row> = Vec::new();
@@ -1337,7 +1372,7 @@ fn row_el_styled(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<Stri
     let has_field = r.fields.iter().any(|f| fields.contains_key(&f.name));
     let select = select_ui.and_then(|_| super::dropdown::parse(&r.raw));
     let has_ctrl_box = has_field || select.is_some();
-    let controls = !r.buttons.is_empty() || has_ctrl_box || !r.qr.is_empty();
+    let controls = !r.buttons.is_empty() || has_ctrl_box || !r.qr.is_empty() || slider_of(&r.raw).is_some();
     if !controls && r.note.is_empty() && r.raw["step"].is_null() && setup_status(&r.raw).is_none() && !r.raw["readiness"].is_object() {
         return section_micro_head(light, &trs(&r.label), None);
     }
@@ -2206,6 +2241,7 @@ pub fn device_rows(l: &crate::local::Local) -> Vec<Row> {
     editors.push(b(&crate::i18n::t("gpui.editor.default"),"editor","system",l.editor=="system"));
     editors.push(Btn {label: crate::i18n::t("gpui.editor.test"), action:"editor-test".into(), value:String::new(), on:false});
     let editor_note = editor_note(installed, &l.editor);
+    let [hue, saturation, brightness] = back_sliders(l).map(|(what, sl)| Row { raw: serde_json::json!({"slider": {"name": sl.name, "min": sl.min, "max": sl.max, "step": sl.step, "value": sl.value, "colours": sl.colours}}), ..r(what, "", vec![]) });
     let mut rows = vec![
         /* i18n-ok: drawn through trs by row_el, nav_title or the title */ r("Appearance", "", vec![]),
         /* i18n-ok: drawn through trs by row_el, nav_title or the title */ r("Language", "", crate::i18n::CHOICES.iter().map(|(k, key)| b(&crate::i18n::t(key), "lang", k, l.lang == *k)).collect()),
@@ -2218,6 +2254,7 @@ pub fn device_rows(l: &crate::local::Local) -> Vec<Row> {
         /* i18n-ok: drawn through trs by row_el, nav_title or the title */ r("3D viewer background", "", lo::VIEWER_BGS.iter().map(|(k, lab)| b(lab, "viewer-bg", k, l.viewer_bg == *k)).collect()),
         /* i18n-ok: drawn through trs by row_el, nav_title or the title */ r("Custom background colour", lo::VIEWER_BG_SWATCHES.iter().find(|(_, c)| l.viewer_bg == "custom" && l.viewer_bg_rgb == *c).map_or("", |(lab, _)| *lab), lo::VIEWER_BG_SWATCHES.iter().map(|(lab, c)| b(lab, "viewer-bg-color", &format!("{c:06x}"), l.viewer_bg == "custom" && l.viewer_bg_rgb == *c))
             /* i18n-ok: drawn through trs by row_el */ .chain([b("Lighter", "viewer-bg-shade", "+", false), b("Darker", "viewer-bg-shade", "-", false)]).collect()),
+        hue, saturation, brightness,
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         /* i18n-ok: drawn through trs by row_el, nav_title or the title */ r("3D renderer", &crate::viewers::gpuuse::note(), lo::SOLID_RENDERERS.iter().map(|(k, lab)| b(lab, "solid-renderer", k, l.solid_renderer == *k)).collect()),
         /* i18n-ok: drawn through trs by row_el, nav_title or the title */ r("Layout", "", vec![]),
@@ -2341,7 +2378,7 @@ mod tests {    use super::*;
         let pages = ["appearance", "notifications", "privacy", "@keys"];
         let on: Vec<Row> = pages.iter().flat_map(|p| device_section(p, &rows)).collect();
         let names: Vec<String> = on.iter().flat_map(|r| r.buttons.iter().filter_map(|b| b.action.strip_prefix("local:").map(str::to_string)).chain(slider_of(&r.raw).map(|s| s.name))).collect();
-        let mut expected_names = vec!["lang", "theme", "editor", "viewer-bg", "viewer-bg-color", "viewer-bg-shade", "text-reset", "font", "sidebar-width", "sidebar-open", "default-view", "notifications", "streamer", "streamer-share", "streamer-apps", "shortcut", "shortcuts-reset", "text"];
+        let mut expected_names = vec!["lang", "theme", "editor", "viewer-bg", "viewer-bg-color", "viewer-bg-shade", "viewer-bg-hue", "viewer-bg-saturation", "viewer-bg-brightness", "text-reset", "font", "sidebar-width", "sidebar-open", "default-view", "notifications", "streamer", "streamer-share", "streamer-apps", "shortcut", "shortcuts-reset", "text"];
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         expected_names.push("solid-renderer");
         for n in expected_names {
@@ -2349,7 +2386,7 @@ mod tests {    use super::*;
         }
         let controls = |r: &&Row| !r.buttons.is_empty() || slider_of(&r.raw).is_some();
         assert_eq!(on.iter().filter(controls).count(), rows.iter().filter(controls).count(), "every row with a control is on a page, once");
-        let mut expected_appearance = vec!["Language", "Theme", "Open in Editor", "Text size", "Font", "3D viewer background", "Custom background colour"];
+        let mut expected_appearance = vec!["Language", "Theme", "Open in Editor", "Text size", "Font", "3D viewer background", "Custom background colour", "Hue", "Saturation", "Brightness"];
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         expected_appearance.push("3D renderer");
         expected_appearance.extend(["Sidebar width", "Sidebar", "Opens on"]);
