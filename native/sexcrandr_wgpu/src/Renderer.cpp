@@ -1807,9 +1807,8 @@ bool DeferredRenderer::denoiseAccumulated(const WgpuContext& ctx, int* outElapse
     return ok;
 }
 
-bool DeferredRenderer::renderStillToPng(const WgpuContext& ctx, const CameraState& cam, const RenderSettings& rs,
-                                        uint32_t w, uint32_t h, int samples, const std::filesystem::path& outPng,
-                                        std::vector<uint8_t>* memory) {
+bool DeferredRenderer::renderStill(const WgpuContext& ctx, const CameraState& cam, const RenderSettings& rs, uint32_t w,
+                                   uint32_t h, int samples, std::vector<uint8_t>& rgba) {
     struct Still { bool& on; ~Still() { on = false; } } still{mStill = true};
     resize(ctx, w, h);
     resetAccumulation();
@@ -1855,8 +1854,15 @@ bool DeferredRenderer::renderStillToPng(const WgpuContext& ctx, const CameraStat
     }
 
     if (progress) std::cerr << "SEXCRANDR_STAGE:0/1:encode\n";
-    auto rgba = ctx.readTextureRGBA8(mHeadlessOut.texture, w, h);
-    if (rgba.empty()) return false;
+    rgba = ctx.readTextureRGBA8(mHeadlessOut.texture, w, h);
+    return !rgba.empty();
+}
+
+bool DeferredRenderer::renderStillToPng(const WgpuContext& ctx, const CameraState& cam, const RenderSettings& rs,
+                                        uint32_t w, uint32_t h, int samples, const std::filesystem::path& outPng,
+                                        std::vector<uint8_t>* memory) {
+    std::vector<uint8_t> rgba;
+    if (!renderStill(ctx, cam, rs, w, h, samples, rgba)) return false;
     if (outPng.has_parent_path()) std::filesystem::create_directories(outPng.parent_path());
 #ifdef SEXCRANDR_HAS_PNG
     // libpng's fast lossless mode avoids making PNG compression the

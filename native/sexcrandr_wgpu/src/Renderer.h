@@ -130,6 +130,9 @@ class DeferredRenderer {
     std::optional<bool> denoiseDone(const WgpuContext& ctx);
     void dropDenoise() { mDenoiseStop = true; mDenoiseWanted = false; }
 
+    // One finished picture of `w` x `h`, without the outline of what was picked: RGBA, from the top row down.
+    bool renderStill(const WgpuContext& ctx, const CameraState& cam, const RenderSettings& rs, uint32_t w, uint32_t h,
+                     int samples, std::vector<uint8_t>& rgba);
     // Headless multi-sample capture -> PNG (with optional OIDN on Stage 2 path-traced HDR).
     bool renderStillToPng(const WgpuContext& ctx, const CameraState& cam, const RenderSettings& rs,
                           uint32_t w, uint32_t h, int samples, const std::filesystem::path& outPng,

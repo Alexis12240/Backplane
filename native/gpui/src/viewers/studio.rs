@@ -35,6 +35,8 @@ mod stream;
 #[cfg(any(windows, target_os = "macos"))]
 mod swap;
 
+mod movie;
+
 pub(crate) const BRAND: &str = "SexyRendr"; // i18n-ok: product name
 const PNG_OK: &str = "png ok"; // i18n-ok: renderer reply
 const PNG: &str = "PNG"; // i18n-ok: file format
@@ -161,11 +163,15 @@ fn copy_render(image: &Image, write: impl FnOnce(&Image) -> bool) -> bool {
 // The renderer writes a single PNG here. Never accept paths from stdout.
 struct ClipboardDir(PathBuf);
 
-fn save_snapshot(png: &[u8]) -> std::io::Result<String> {
-    let dir = std::env::var_os("BACKPLANE_GPUI_SNAP_DIR") // i18n-ok: process environment
+/// Where a saved picture or film goes.
+fn snap_dir() -> Option<PathBuf> {
+    std::env::var_os("BACKPLANE_GPUI_SNAP_DIR") // i18n-ok: process environment
         .map(PathBuf::from)
         .or_else(|| crate::plat::user_home().map(|h| h.join("Pictures/Backplane"))) // i18n-ok: original viewer directory
-        .ok_or(std::io::ErrorKind::NotFound)?;
+}
+
+fn save_snapshot(png: &[u8]) -> std::io::Result<String> {
+    let dir = snap_dir().ok_or(std::io::ErrorKind::NotFound)?;
     std::fs::create_dir_all(&dir)?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -217,6 +223,8 @@ struct ChildPane {
     map: Option<Rc<Map>>,
     given_n: u32,
     private: Option<PathBuf>,
+    /// The film being saved (movie.rs).
+    movie: Option<movie::Movie>,
     notice: Option<(Instant, String)>,
     status: String,
     bindings: String,
@@ -619,7 +627,25 @@ impl ChildPane {
                                 status.to_string()
                             };
                         }
+                        let mut event = event;
+                        if let Some(said) = movie::said(&event) {
+                            event = match (said, p.movie.take()) {
+                                (movie::Said::At(done, all), Some(mut movie)) => {
+                                    movie.at(done, all);
+                                    p.movie = Some(movie);
+                                    cx.notify();
+                                    return true;
+                                }
+                                (movie::Said::Whole, Some(movie)) => format!("saved:{}", movie.keep()), // i18n-ok: internal
+                                (movie::Said::Failed(why), _) => {
+                                    eprintln!("backplane-gpui: the film failed: {why}"); // i18n-ok: log
+                                    format!("filmless:{why}") // i18n-ok: internal
+                                }
+                                _ => String::new(),
+                            };
+                        }
                         if event.starts_with("saved:")
+                            || event.starts_with("filmless:")
                             || matches!(event.as_str(), "copied" | "failed" | "busy")
                         {
                             let message = match (event.as_str(), bytes) {
@@ -634,6 +660,7 @@ impl ChildPane {
                                 (name, _) if name.starts_with("saved:") => {
                                     format!("{} {}", t("sexcrandr.saved"), &name[6..])
                                 }
+                                ("filmless:ffmpeg", _) => t("sexcrandr.movie.ffmpeg"),
                                 ("busy", _) => format!("{PNG} …"), // i18n-ok: file format and ellipsis
                                 _ => t("notify.failed"),
                             };
@@ -695,6 +722,7 @@ impl ChildPane {
             map: None,
             given_n: 0,
             private,
+            movie: None,
             notice: None,
             status: String::new(),
             bindings: String::new(),
@@ -1418,6 +1446,20 @@ impl Backplane {
             return;
         }
         st.more = false;
+        if matches!(action, "movie" | "movie-stop") {
+            if let Some(p) = &mut st.child {
+                if action == "movie-stop" {
+                    let _ = p.commands.send("film stop\n".into());
+                } else if p.movie.is_none()
+                    && let Some((movie, line)) = movie::Movie::begin()
+                {
+                    p.movie = Some(movie);
+                    let _ = p.commands.send(line);
+                }
+            }
+            cx.notify();
+            return;
+        }
         if SHOTS.contains(&action)
             || matches!(action, "fit" | "ortho" | "inspector" | "export" | "copy")
         {
@@ -2054,8 +2096,9 @@ impl Backplane {
                 }
                 row = row.child(div().flex_1().min_w_0());
                 for (id, icon, label) in [
-                    ("export", "download", t("common.save")),
-                    ("copy", "copy", t("common.copy")),
+                    ("movie", "video", t("sexcrandr.movie.save")),
+                    ("export", "download", format!("{} {PNG}", t("common.save"))), // i18n-ok: localized action and PNG format
+                    ("copy", "copy", format!("{} {PNG}", t("common.copy"))), // i18n-ok: localized action and PNG format
                 ] {
                     row = row.child(
                         div()
@@ -2070,7 +2113,7 @@ impl Backplane {
                             .border_1()
                             .border_color(c("line"))
                             .hover(|s| s.bg(c("raise")))
-                            .tooltip(crate::keys::tip_raw(&format!("{label} {PNG}"), "", light)) // i18n-ok: localized action and PNG format
+                            .tooltip(crate::keys::tip_raw(&label, "", light))
                             .child(crate::art::icon(icon, 16. * crate::scale::s(), c("text")))
                             .on_click(cx.listener(move |app, _, _, cx| app.studio_action(id, cx))),
                     );
@@ -2262,6 +2305,10 @@ impl Backplane {
                 }
                 let film_bar = st.film_bar.clone().filter(|_| film.is_some() && map.is_none() && page.is_some());
                 let map_bar = map.as_ref().map(|m| crate::screens::netmap::bar(m, light));
+                let movie_row = p.movie.as_ref().map(|m| {
+                    let stop = button(cx, "movie-stop", t("sexcrandr.movie.stop"));
+                    m.row(light, stop.flex_none().border_1().border_color(c("line")))
+                });
                 // The renderer's picture comes in over what was there, the light page's of the same view when it had one. The clock runs from
                 // when it is on the screen, not from when it came: a window busy with the light page would eat the sweep up.
                 #[cfg(any(windows, target_os = "macos"))]
@@ -2306,6 +2353,7 @@ impl Backplane {
                     panel
                         .child(row)
                         .child(viewport)
+                        .children(movie_row)
                         .children(film_bar)
                         .children(map_bar)
                         .into_any_element(),

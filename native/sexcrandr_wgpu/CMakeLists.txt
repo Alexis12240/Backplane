@@ -107,7 +107,10 @@ if(APPLE)
     list(APPEND PLATFORM_SOURCES
         "${SEXCRANDR_SHARED_DIR}/src/MacWindowStyle.mm"
         src/MetalSurface.mm
+        src/Movie.mm
     )
+else()
+    list(APPEND PLATFORM_SOURCES src/Movie.cpp)
 endif()
 
 add_executable(sexcrandr_wgpu
@@ -193,6 +196,8 @@ if(APPLE)
         "-framework QuartzCore"
         "-framework IOKit"
         "-framework CoreVideo"
+        "-framework CoreMedia"
+        "-framework AVFoundation"
         "-framework UniformTypeIdentifiers"
     )
     set_target_properties(sexcrandr_wgpu PROPERTIES
@@ -204,7 +209,7 @@ elseif(WIN32)
     target_link_libraries(sexcrandr_wgpu PRIVATE
         "${WGPU_ROOT}/lib/wgpu_native.dll.lib"
         ${SDL2_LINK_TARGET}
-        user32 gdi32 comdlg32 ws2_32 bcrypt userenv ntdll
+        user32 gdi32 comdlg32 ws2_32 bcrypt userenv ntdll mfplat mfreadwrite mfuuid ole32
     )
 else()
     target_link_libraries(sexcrandr_wgpu PRIVATE

@@ -1,5 +1,6 @@
 #include "ImGuiWgpu.h"
 #include "NativeDialogs.h"
+#include "Movie.h"
 #include "Outlet.h"
 #include "VecMath.h"
 #include "Renderer.h"
@@ -24,9 +25,11 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -377,6 +380,96 @@ bool heatCommand(DeferredRenderer& renderer, const std::string& line) {
     return true;
 }
 
+// `film SECONDS FILE`: once around the board from where the view stands, each picture as finished as a saved one, and a
+// simulation warms meanwhile. `film N TOTAL` says how far it is, `film ok` or `film failed WHY` how it ended.
+// `film stop` ends it. Nothing is left of a film that was not finished.
+class Filming {
+  public:
+    static constexpr uint32_t kFps = 30;
+    bool on() const { return mMovie != nullptr; }
+    uint32_t width() const { return mWidth; }
+    uint32_t height() const { return mHeight; }
+    const std::vector<uint8_t>& picture() const { return mPicture; }
+    uint32_t samples() const { return uint32_t(mSamples); }
+
+    // True when the line was about a film. `w` and `h` are the picture's; the file has the same shape, `scale` times as large.
+    bool command(DeferredRenderer& renderer, const std::string& line, const CameraState& cam, const RenderSettings& rs,
+                 uint32_t w, uint32_t h, float scale, int samples) {
+        std::istringstream in(line);
+        std::string op, file;
+        if (!(in >> op) || op != "film") return false;
+        float seconds = 0.0f;
+        if (line == "film stop") {
+            if (on()) end(renderer, "stopped");
+            return true;
+        }
+        if (on() || !(in >> seconds) || !(seconds > 0.0f) || !std::getline(in >> std::ws, file) || file.empty()) return true;
+        // Both sides even, as the encoder needs them, and no larger than its usual level takes.
+        const float most = std::min(scale, 3840.0f / float(std::max(w, h)));
+        mWidth = std::max(2u, uint32_t(float(w) * most) & ~1u);
+        mHeight = std::max(2u, uint32_t(float(h) * most) & ~1u);
+        mFile = std::filesystem::u8path(file);
+        std::string why;
+        mMovie = Movie::open(mFile, mWidth, mHeight, kFps, why);
+        if (!mMovie) {
+            std::cout << "film failed " << why << std::endl;
+            return true;
+        }
+        mCam = cam;
+        mRs = rs;
+        mRs.pathtrace = mRs.useOidn = true;
+        mRs.realtime = false;
+        mSamples = samples;
+        mShot = 0;
+        mTotal = std::max(1, int(std::lround(std::min(seconds, 120.0f) * kFps)));
+        mWay = renderer.heat().way();
+        std::cout << "film 0 " << mTotal << std::endl;
+        return true;
+    }
+
+    // Keeps a command for after the film. Of a simulation that plays meanwhile only the last instant counts.
+    static void hold(std::vector<std::string>& later, const std::string& line) {
+        if (!later.empty() && line.rfind("way ", 0) == 0 && later.back().rfind("way ", 0) == 0) later.back() = line;
+        else later.push_back(line);
+    }
+
+    // The next picture. True while there is one to show.
+    bool step(const WgpuContext& ctx, DeferredRenderer& renderer) {
+        CameraState cam = mCam;
+        cam.yawDeg = std::remainder(mCam.yawDeg + 360.0f * float(mShot) / float(mTotal), 360.0f);
+        // It is hot for the last sixth, to be looked at.
+        if (renderer.heat().warms()) renderer.heat().setWay(std::min(1.0f, 1.2f * float(mShot) / float(mTotal)));
+        if (!renderer.renderStill(ctx, cam, mRs, mWidth, mHeight, mSamples, mPicture)) return end(renderer, "failed picture");
+        if (!mMovie->add(mPicture.data())) return end(renderer, "failed encoder");
+        std::cout << "film " << ++mShot << ' ' << mTotal << std::endl;
+        if (mShot < mTotal) return true;
+        return end(renderer, mMovie->close() ? "ok" : "failed encoder");
+    }
+
+    bool end(DeferredRenderer& renderer, const char* how) {
+        if (!on()) return false;
+        mMovie.reset();
+        if (std::string_view(how) != "ok") {
+            std::error_code gone;
+            std::filesystem::remove(mFile, gone);
+        }
+        if (renderer.heat().warms()) renderer.heat().setWay(mWay);
+        renderer.resetAccumulation();
+        std::cout << "film " << how << std::endl;
+        return false;
+    }
+
+  private:
+    std::unique_ptr<Movie> mMovie;
+    std::filesystem::path mFile;
+    std::vector<uint8_t> mPicture;
+    CameraState mCam;
+    RenderSettings mRs;
+    uint32_t mWidth = 0, mHeight = 0;
+    int mSamples = 32, mShot = 0, mTotal = 0;
+    float mWay = 1.0f;
+};
+
 // While there is no board to show, a small picture of a made-up one is drawn twice and thrown away:
 // with its shaders finished by then, the first of the real one comes seconds sooner.
 void warmUp(const WgpuContext& ctx, DeferredRenderer& renderer, const Json& schema, Json s,
@@ -518,7 +611,15 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
     Pace pace;
     auto lastInput = Clock::now(), asked = lastInput, lastBegan = lastInput - kSoonest;
     std::string lastOp;
-    auto act = [&](const std::string& line) {
+    Filming filming;
+    std::vector<std::string> later;
+    std::function<void(const std::string&)> act;
+    auto back = [&] { // a film has ended: the view is as it was, and what came meanwhile is done now
+        renderer.resize(ctx, w, h);
+        moved = true;
+        for (const auto& line : std::exchange(later, {})) act(line);
+    };
+    act = [&](const std::string& line) {
         std::istringstream in(line);
         std::string op;
         in >> op;
@@ -526,6 +627,24 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
         // A turn or a pan starts from what is in the middle.
         if ((op == "pan" || (op == "orbit" && cam.onSurface)) && op != lastOp)
             anchorCamera(cam, renderer, s, aspect(), 0.0f, 0.0f);
+        if (op == "film") {
+            const bool was = filming.on();
+            const float scale = 1920.0f / static_cast<float>(std::max(w, h));
+            filming.command(renderer, line, cam, settingsFromJson(s, schema, manifest, assetsDir, ctx, renderer), w, h, scale,
+                            static_cast<int>(kSamples));
+            if (was && !filming.on()) back();
+            return;
+        }
+        // A film is of one view: what would change it waits until it is done, and another board ends it.
+        if (filming.on()) {
+            if (op == "load") {
+                filming.end(renderer, "stopped");
+                back();
+            } else if (op != "pick" && op != "look?" && op != "lit") {
+                filming.hold(later, line);
+                return;
+            }
+        }
         if (op != "look?") lastOp = op;
         if (op == "pick" && in >> x >> y) {
             std::cout << "picked " << pickPart(ctx, renderer, cam, s, aspect(), x, y) << std::endl;
@@ -615,6 +734,15 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
         cam.ortho = s.value("ortho", false);
         cam.dofEnabled = s.value("dof", true) && !cam.ortho;
         const std::string shot = s.value("shot", std::string("custom"));
+        if (filming.on()) {
+            const bool more = filming.step(ctx, renderer);
+            auto picture = filming.picture();
+            if (raw) for (size_t i = 0; i + 3 < picture.size(); i += 4) std::swap(picture[i], picture[i + 2]);
+            if (out.room(std::chrono::milliseconds(0)))
+                showFrame(out, std::move(picture), filming.width(), filming.height(), filming.samples(), cam, shot, raw);
+            if (!more) back();
+            continue;
+        }
         const bool still = Clock::now() - lastInput > std::chrono::milliseconds(180);
         if (moved || (still && !rested)) {
             // The picture before is still to leave, or it is too soon: what is asked for meanwhile goes into this one.
@@ -691,6 +819,7 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
             showFrame(out, renderer.readOffscreen(ctx, raw), w, h, n, cam, shot, raw);
         }
     }
+    filming.end(renderer, "stopped");
     return 0;
 }
 
@@ -1072,7 +1201,24 @@ int main(int argc, char** argv) {
         uint32_t movingSamples = 1;
         int late = 0; // frames that came late with several samples; the third settles it
         bool wasMoving = false;
-        auto handleAction = [&](const std::string& act) {
+        bool filmed = false; // a film has ended: the window has its size back at the next picture
+        Filming filming;
+        std::vector<std::string> later;
+        std::function<void(const std::string&)> handleAction = [&](const std::string& act) {
+            if (act.rfind("film ", 0) == 0) {
+                const bool was = filming.on();
+                filming.command(renderer, act, cam, settingsFromJson(s, schema, manifest, assetsDir, ctx, renderer),
+                                static_cast<uint32_t>(fbW), static_cast<uint32_t>(fbH),
+                                1920.0f / static_cast<float>(std::max({fbW, fbH, 1})), s.value("samples", 32));
+                filmed = was && !filming.on();
+                return;
+            }
+            // A film is of one view: what would change it waits until it is done, and another board ends it.
+            if (filming.on() && act.rfind("load ", 0) != 0) {
+                filming.hold(later, act);
+                return;
+            }
+            if (filming.on()) filmed = !filming.end(renderer, "stopped");
             edited = true;
             const float curAspect = static_cast<float>(fbW) / static_cast<float>(std::max(1, fbH));
             std::string k = act;
@@ -1439,6 +1585,22 @@ int main(int argc, char** argv) {
             cam.dofEnabled = s.value("dof", true) && !cam.ortho;
             RenderSettings rs = settingsFromJson(s, schema, manifest, assetsDir, ctx, renderer);
 
+            if (filming.on()) {
+                if (filming.step(ctx, renderer)) {
+                    renderer.presentAccumulated(ctx, backView);
+                    wgpuSurfacePresent(ctx.surface);
+                    wgpuTextureViewRelease(backView);
+                    wgpuTextureRelease(surfTex.texture);
+                    continue;
+                }
+                filmed = true;
+            }
+            if (filmed) {
+                filmed = false;
+                renderer.resize(ctx, static_cast<uint32_t>(fbW), static_cast<uint32_t>(fbH));
+                for (const auto& act : std::exchange(later, {})) handleAction(act);
+            }
+
             const bool rtMode = s.value("realtime", false);
             if (rtMode != prevRtMode) {
                 renderer.resetAccumulation();
@@ -1603,6 +1765,7 @@ int main(int argc, char** argv) {
             wgpuTextureRelease(surfTex.texture);
         }
 
+        filming.end(renderer, "stopped");
         imguiWgpu.shutdown();
         ImGui_ImplSDL2_Shutdown();
         ImGui::DestroyContext();

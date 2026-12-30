@@ -72,6 +72,8 @@ class HeatLayer {
     void hide() { mOn = false; mFilm = {}; mCopper = {}; mFresh = false; }
     // How much of the surfaces' own colour the simulation's has taken over, 0 to 1.
     void setBlend(float blend) { mBlend = std::min(1.0f, std::max(0.0f, blend)); }
+    bool warms() const { return mOn; } // over time, which a map does not
+    float way() const { return mWay; }
     void setWay(float way) { mWay = std::min(1.0f, std::max(0.0f, way)); mFresh = false; }
     void setSmoke(bool on) { mSmoke = on; }
     void sceneChanged() { mStale = true; }
