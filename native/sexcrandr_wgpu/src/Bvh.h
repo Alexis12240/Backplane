@@ -27,7 +27,7 @@ struct alignas(16) GpuBvhTri {
     float n2[3];  float v2_uv;
     uint32_t matIdx;
     uint32_t role;
-    float clear; // 1: light goes through it (medium >= 2)
+    float clear; // 1: light goes through it (medium >= 2); 2: its markings are cut out of LoadedScene::markings()
     float part;  // whose it is: 1 + the index into LoadedScene::parts, 0 for no part
 };
 static_assert(sizeof(GpuBvhTri) == 112);

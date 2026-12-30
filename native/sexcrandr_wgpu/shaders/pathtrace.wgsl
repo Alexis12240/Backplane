@@ -46,7 +46,7 @@ struct BvhTri {
     v2_uv  : f32,
     matIdx : u32,
     role   : u32,
-    clear  : f32, // 1: light goes through it
+    clear  : f32, // 1: light goes through it, 2: cut out of tMarkings
     pad1   : f32,
 };
 
@@ -90,6 +90,7 @@ fn readTriangle(index: u32) -> BvhTri {
 @group(0) @binding(15) var tBoardBotSurface : texture_2d<f32>;
 @group(0) @binding(18) var tBoardTopLayers : texture_2d<f32>;
 @group(0) @binding(19) var tBoardBotLayers : texture_2d<f32>;
+@group(0) @binding(20) var tMarkings : texture_2d<f32>; // what is printed or etched on the parts
 
 @group(1) @binding(0) var outHdr    : texture_storage_2d<rgba32float, write>;
 @group(1) @binding(1) var outAlbedo : texture_storage_2d<rgba32float, write>;
@@ -175,6 +176,12 @@ fn safeInvDir(d : vec3<f32>) -> vec3<f32> {
         select(1e12, 1.0 / d.y, abs(d.y) > 1e-10),
         select(1e12, 1.0 / d.z, abs(d.z) > 1e-10)
     );
+}
+
+fn markingAt(tri : BvhTri, u : f32, v : f32) -> vec4<f32> {
+    let w = 1.0 - u - v;
+    let uv = vec2<f32>(tri.u0 * w + tri.u1 * u + tri.u2 * v, tri.v0_uv * w + tri.v1_uv * u + tri.v2_uv * v);
+    return textureSampleLevel(tMarkings, sLinear, uv, 0.0);
 }
 
 // Whether a face of the board has copper at a point of a triangle.
@@ -264,7 +271,9 @@ fn traceScene(orig : vec3<f32>, dir : vec3<f32>, tMin : f32, tMax : f32, include
                 if (t > tNear && t < min(best.t, tFar)) {
                     if (((hidden >> tri.role) & 1u) != 0u) { continue; }
                     if (uPt.clipMin.w > 0.5 && tri.role < 2u && !copperAt(tri, u, v)) { continue; }
-                    if (anyHit && tri.clear > 0.5) {
+                    // as gbuffer.wgsl leaves it out
+                    if (tri.clear > 1.5) { if (bvhMats[tri.matIdx].baseColor.a * markingAt(tri, u, v).a < 0.08) { continue; } }
+                    else if (anyHit && tri.clear > 0.5) {
                         // A lamp's lens or a glass bead colours a shadow, it does not cast a black one.
                         shadowTint *= 0.94 * sqrt(max(bvhMats[tri.matIdx].baseColor.rgb, vec3<f32>(0.02)));
                         continue;
@@ -686,6 +695,7 @@ fn buildHitSurface(hit : HitInfo, rayOrig : vec3<f32>, rayDir : vec3<f32>) -> Su
         }
     } else {
         s.albedo = mat.baseColor.rgb;
+        if (tri.clear > 1.5) { s.albedo *= markingAt(tri, hit.u, hit.v).rgb; }
         s.metal = mat.metallic;
         s.rough = clamp(mat.roughness, 0.08, 0.96);
         s.clearCoat = mat.clearcoat;

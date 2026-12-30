@@ -430,7 +430,7 @@ void DeferredRenderer::createTracePipeline(const WgpuContext& ctx) {
     const auto& shadersDir = mShaderDir;
     // 5. Stage 2 GPU Compute Multi-Bounce MIS Path Tracer / Real-Time RT GI pipeline
     if (std::filesystem::is_regular_file(shadersDir / "pathtrace.wgsl")) {
-        WGPUBindGroupLayoutEntry e0[20]{};
+        WGPUBindGroupLayoutEntry e0[21]{};
         e0[0].binding = 0; e0[0].visibility = WGPUShaderStage_Compute; e0[0].buffer.type = WGPUBufferBindingType_Uniform;
         e0[1].binding = 1; e0[1].visibility = WGPUShaderStage_Compute; e0[1].sampler.type = WGPUSamplerBindingType_Filtering;
         for (int i = 2; i <= 4; ++i) {
@@ -455,11 +455,11 @@ void DeferredRenderer::createTracePipeline(const WgpuContext& ctx) {
         e0[16].binding = 16;
         e0[17] = e0[3];
         e0[17].binding = 17;
-        for (uint32_t i = 18; i < 20; ++i) {
+        for (uint32_t i = 18; i < 21; ++i) {
             e0[i] = e0[14];
             e0[i].binding = i;
         }
-        WGPUBindGroupLayoutDescriptor d0{}; d0.entryCount = 20; d0.entries = e0;
+        WGPUBindGroupLayoutDescriptor d0{}; d0.entryCount = 21; d0.entries = e0;
         mPtBGL0 = wgpuDeviceCreateBindGroupLayout(ctx.device, &d0);
 
         WGPUBindGroupLayoutEntry e1[3]{};
@@ -973,7 +973,7 @@ void DeferredRenderer::rebuildPathTraceBindGroups(const WgpuContext& ctx) {
         return;
     }
 
-    WGPUBindGroupEntry e0[20]{};
+    WGPUBindGroupEntry e0[21]{};
     e0[0].binding = 0; e0[0].buffer = mPtUbo; e0[0].size = sizeof(PathTraceUboData);
     e0[1].binding = 1; e0[1].sampler = mLinearSampler;
     e0[2].binding = 2; e0[2].buffer = mBvhNodeBuf; e0[2].size = WGPU_WHOLE_SIZE;
@@ -998,9 +998,12 @@ void DeferredRenderer::rebuildPathTraceBindGroups(const WgpuContext& ctx) {
     }
     e0[17].binding = 17; e0[17].buffer = mEnvTable; e0[17].size = WGPU_WHOLE_SIZE;
     e0[18].binding = 18; e0[18].textureView = mTopLay.view ? mTopLay.view : mWhiteTex.view;
+    const int printed = mScene.markings();
+    e0[20].binding = 20;
+    e0[20].textureView = printed >= 0 && size_t(printed) < mEmbeddedTextures.size() ? mEmbeddedTextures[printed].view : mWhiteTex.view;
     e0[19].binding = 19; e0[19].textureView = mBotLay.view ? mBotLay.view : mWhiteTex.view;
     WGPUBindGroupDescriptor bgd0{};
-    bgd0.layout = mPtBGL0; bgd0.entryCount = 20; bgd0.entries = e0;
+    bgd0.layout = mPtBGL0; bgd0.entryCount = 21; bgd0.entries = e0;
     mPtBG0 = wgpuDeviceCreateBindGroup(ctx.device, &bgd0);
 
     WGPUBindGroupEntry e1[3]{};

@@ -65,6 +65,7 @@ void SceneBvh::build(const LoadedScene& scene, const Mat4& assembly) {
         dst.medium = src.medium; dst.pad1 = 0.0f;
     }
 
+    const int printed = scene.markings();
     std::vector<GpuBvhTri> rawTris;
     std::vector<TriBuild> buildInfo;
     rawTris.reserve(scene.indices.size() / 3);
@@ -100,7 +101,8 @@ void SceneBvh::build(const LoadedScene& scene, const Mat4& assembly) {
             t.n2[0] = n2.x; t.n2[1] = n2.y; t.n2[2] = n2.z; t.v2_uv = v2.uv[1];
             t.matIdx = static_cast<uint32_t>(sm.materialIndex);
             t.role = static_cast<uint32_t>(sm.role);
-            t.clear = scene.materials[sm.materialIndex].medium >= 2.0f ? 1.0f : 0.0f;
+            t.clear = scene.materials[sm.materialIndex].medium >= 2.0f ? 1.0f
+                    : sm.role == MeshRole::Component && printed >= 0 && scene.materials[sm.materialIndex].baseColorTex == printed ? 2.0f : 0.0f;
 
             TriBuild tb;
             tb.box.grow(p0); tb.box.grow(p1); tb.box.grow(p2);

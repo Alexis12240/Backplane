@@ -86,6 +86,13 @@ struct LoadedScene {
     std::vector<std::string> parts; // their references
     std::vector<PartRun> runs;      // in the order of the indices
 
+    // The picture of what is printed on the parts, -1 for none: the first that a part's material has.
+    int markings() const {
+        for (const auto& m : materials)
+            if (m.role == MeshRole::Component && m.baseColorTex >= 0) return m.baseColorTex;
+        return -1;
+    }
+
     // Assembly bounds in un-transformed GLB coordinates (meters)
     Vec3 assemblyMin{1e9f, 1e9f, 1e9f};
     Vec3 assemblyMax{-1e9f, -1e9f, -1e9f};
