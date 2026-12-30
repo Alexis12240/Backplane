@@ -27,6 +27,8 @@ use std::{
 
 #[cfg(any(windows, target_os = "macos", test))]
 mod picture;
+#[cfg(any(windows, target_os = "macos", test))]
+mod dials;
 #[cfg(any(windows, target_os = "macos"))]
 mod stream;
 
@@ -40,9 +42,9 @@ const SHOTS: &[&str] = &[
 const PARKED: Duration = Duration::from_secs(600);
 /// How long a board is on show in 2D before its 3D is made ready.
 const AHEAD: Duration = Duration::from_millis(1500);
-/// How long the renderer's first picture takes to come over the light page's.
-#[cfg(any(windows, target_os = "macos"))]
-const FADE: Duration = Duration::from_millis(700);
+/// How long the renderer's first picture takes to come in over what was there.
+#[cfg(any(windows, target_os = "macos", test))]
+const SWEEP: Duration = Duration::from_millis(1100);
 /// How often the renderer follows the light page's view before its first picture.
 const AIMS: u8 = 6;
 /// The hub's five steps for a scene, and the renderer's own of taking it in.
@@ -211,6 +213,9 @@ struct ChildPane {
     /// When its first picture of this board came.
     #[cfg(any(windows, target_os = "macos"))]
     arrived: Option<Instant>,
+    /// It has a first picture that was not on the screen yet.
+    #[cfg(any(windows, target_os = "macos"))]
+    fresh: bool,
 }
 impl Drop for ChildPane {
     fn drop(&mut self) {
@@ -423,7 +428,7 @@ impl ChildPane {
                                     return true;
                                 }
                                 p.aiming = false;
-                                p.arrived = Some(Instant::now());
+                                p.fresh = true;
                             }
                             if let Some(image) = picture {
                                 p.stream.image = Some(image.clone());
@@ -591,6 +596,8 @@ impl ChildPane {
             look: (None, 0),
             #[cfg(any(windows, target_os = "macos"))]
             arrived: None,
+            #[cfg(any(windows, target_os = "macos"))]
+            fresh: false,
         })
     }
 
@@ -717,6 +724,7 @@ impl ChildPane {
             {
                 self.stream.image = None;
                 self.arrived = None;
+                self.fresh = false;
             }
             self.aiming = true;
             self.look = (None, 0);
@@ -893,6 +901,34 @@ fn parts_of(scene: &Value) -> Parts {
             (name, part)
         })
         .collect()
+}
+
+/// How much of the renderer's first picture is in, from the left, by how long it has been on the screen.
+#[cfg(any(windows, target_os = "macos", test))]
+fn swept(shown: Option<Duration>) -> f32 {
+    let past = shown.map_or(1.0, |d| (d.as_secs_f32() / SWEEP.as_secs_f32()).min(1.0));
+    past * past * (3.0 - 2.0 * past)
+}
+
+/// How far the renderer's picture is, over the place it will take.
+fn making_sign((what, done): (String, f32), light: bool) -> Div {
+    let c = |n: &str| theme::color(light, n);
+    div().absolute().bottom(px(20.)).left_0().w_full().flex().justify_center().child(
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w(px(400.))
+            .max_w(relative(0.9))
+            .px_3()
+            .py_2()
+            .bg(c("raise"))
+            .border_1()
+            .border_color(c("line"))
+            .text_color(c("text"))
+            .child(div().whitespace_normal().child(what))
+            .child(div().h(px(5.)).w_full().bg(c("line")).child(div().h_full().w(relative(done)).bg(c("accent")))),
+    )
 }
 
 /// The line over the light page and how full its bar is: the hub's step, then the renderer taking the scene in.
@@ -1183,6 +1219,14 @@ impl Backplane {
             return;
         }
         let st = &mut self.screens.studio;
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(p) = &mut st.child
+            && let Some(commands) = p.stream.dials.act(action)
+        {
+            let _ = p.commands.send(commands);
+            cx.notify();
+            return;
+        }
         #[cfg(any(windows, target_os = "macos"))]
         if matches!(
             action,
@@ -1843,14 +1887,17 @@ impl Backplane {
                         )
                         .size_full(),
                     );
+                // Beside the picture where there is room for both, else over it.
+                #[cfg(any(windows, target_os = "macos"))]
+                let mut beside = None;
                 #[cfg(any(windows, target_os = "macos"))]
                 if p.inspector {
+                    let room = st.width >= 600.;
                     let mut controls = div()
                         .id("studio-options")
-                        .absolute()
-                        .right_0()
-                        .bottom_0()
-                        .max_h_full()
+                        .flex_none()
+                        .when(room, |d| d.h_full().border_l_1().border_color(c("line")))
+                        .when(!room, |d| d.absolute().right_0().bottom(px(34.)).top_0())
                         .overflow_y_scroll()
                         .bg(c("raise"))
                         .occlude()
@@ -1896,7 +1943,12 @@ impl Backplane {
                                 .child(button(cx, plus, "+".into())),
                         );
                     }
-                    viewport = viewport.child(controls);
+                    controls = controls.child(stream::dials(&p.stream.dials, light, cx));
+                    if room {
+                        beside = Some(controls);
+                    } else {
+                        viewport = viewport.child(controls);
+                    }
                 }
                 if let Some(part) = st.parts.get(&probed) {
                     let row = |name: String, value: String| {
@@ -2001,23 +2053,44 @@ impl Backplane {
                     }
                 }
                 let film_bar = st.film_bar.clone().filter(|_| film.is_some() && page.is_some());
-                // The light page's picture goes over into the renderer's, of the same view.
+                // The renderer's picture comes in over what was there, the light page's of the same view when it had one. The clock runs from
+                // when it is on the screen, not from when it came: a window busy with the light page would eat the sweep up.
                 #[cfg(any(windows, target_os = "macos"))]
                 let viewport = {
-                    let past = p.arrived.map_or(1.0, |at| at.elapsed().as_secs_f32() / FADE.as_secs_f32());
-                    let under = page.clone().filter(|page| past < 1.0 && page.read(cx).shown_key() == key);
+                    if std::mem::take(&mut p.fresh) {
+                        p.arrived = Some(Instant::now());
+                    }
+                    let way = swept(p.arrived.map(|at| at.elapsed()));
+                    let wide = p.stream.bounds.lock().unwrap().map(|b| b.size.width);
+                    let under = page.clone().filter(|page| way < 1.0 && page.read(cx).shown_key() == key);
                     st.covering = under.is_some();
-                    if st.covering {
+                    if way < 1.0 {
                         window.request_animation_frame();
                     }
-                    let solid = if st.covering { past * past * (3.0 - 2.0 * past) } else { 1.0 };
-                    div()
-                        .relative()
-                        .w_full()
-                        .flex_1()
-                        .min_h_0()
-                        .children(under.map(|page| div().absolute().size_full().child(page)))
-                        .child(div().absolute().size_full().occlude().flex().flex_col().opacity(solid).child(viewport))
+                    let own = div().absolute().top_0().left_0().h_full().flex().flex_col().child(viewport);
+                    let mut view = div().relative().w_full().flex_1().min_h_0().children(under.map(|page| div().absolute().size_full().child(page)));
+                    if let Some(wide) = wide.filter(|_| way < 1.0) {
+                        let (line, none) = (c("accent"), gpui::Rgba { a: 0., ..c("accent") });
+                        view = view
+                            .child(div().absolute().top_0().left_0().h_full().w(relative(way)).overflow_hidden().occlude().child(own.w(wide)))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .h_full()
+                                    .w(relative(way))
+                                    .flex()
+                                    .justify_end()
+                                    .overflow_hidden()
+                                    .child(div().h_full().w(px(56.)).flex_none().opacity(0.35).bg(linear_gradient(90., linear_color_stop(none, 0.), linear_color_stop(line, 1.))))
+                                    .child(div().h_full().w(px(2.)).flex_none().bg(line)),
+                            )
+                            .child(making_sign(making(None, true), light).opacity(((1.0 - way) * 3.0).min(1.0)));
+                    } else {
+                        view = view.child(own.w_full().occlude());
+                    }
+                    div().flex().w_full().flex_1().min_h_0().child(view.h_full().w_auto().min_w_0()).children(beside)
                 };
                 self.studio_tick(cx);
                 return Some(
@@ -2137,13 +2210,10 @@ impl Backplane {
             page.read(cx).shown_key() == key
         });
         st.covering = cover.is_some();
+        let making = (!st.still && st.local).then(|| making(st.stage, st.request == 0 && st.child.as_ref().is_some_and(|p| !p.waiting)));
         let shown = match cover {
             Some(page) => {
-                let (status, done) = if st.still || !st.local {
-                    (status, 0.0)
-                } else {
-                    making(st.stage, st.request == 0 && st.child.as_ref().is_some_and(|p| !p.waiting))
-                };
+                let (status, done) = making.unwrap_or((status, 0.0));
                 // as high as the tools that take its place, so the board stays where it is
                 let height = div()
                     .invisible()
@@ -2164,15 +2234,23 @@ impl Backplane {
                     .py_1()
                     .overflow_hidden()
                     .child(height)
-                    .child(div().min_w_0().truncate().child(status));
-                let bar = div().absolute().top_0().left_0().h(px(3.)).w(relative(done)).bg(c("accent"));
+                    .when(done == 0.0, |d| d.child(div().min_w_0().truncate().child(status.clone())));
                 let mut view = div().relative().flex_1().min_h_0().w_full();
                 #[cfg(any(windows, target_os = "macos"))]
                 if let Some(p) = st.child.as_ref() {
                     view = view.child(p.sizer());
                 }
-                view = view.child(page).when(done > 0.0, |d| d.child(bar));
+                view = view.child(page).when(done > 0.0, |d| d.child(making_sign((status, done), light)));
                 panel.child(line).child(view).into_any_element()
+            }
+            None if !st.missing && making.is_some() => {
+                // the light page has nothing of this board yet
+                let mut view = div().relative().flex_1().min_h_0().w_full();
+                #[cfg(any(windows, target_os = "macos"))]
+                if let Some(p) = st.child.as_ref() {
+                    view = view.child(p.sizer());
+                }
+                panel.child(view.children(making.map(|m| making_sign(m, light)))).into_any_element()
             }
             None => panel
                 .child(
@@ -2238,6 +2316,14 @@ mod tests {
         assert_eq!((parts["C1"].value.as_str(), parts["C1"].model.as_str(), parts["C1"].simple), ("100nF", "C_0805.step", false));
         assert!(parts["J1"].simple && parts["J1"].footprint == "Lib:Odd");
         assert!(super::parts_of(&json!(null)).is_empty());
+    }
+    #[test]
+    fn the_first_picture_comes_in_once_from_the_left() {
+        use std::time::Duration;
+        let at = |ms| super::swept(Some(Duration::from_millis(ms)));
+        assert_eq!(at(0), 0.0);
+        assert!((1..=22).all(|i| at(i * 50) > at(i * 50 - 50)));
+        assert_eq!((at(1100), at(9000), super::swept(None)), (1.0, 1.0, 1.0));
     }
     #[test]
     fn the_wait_for_a_scene_only_goes_forward() {
