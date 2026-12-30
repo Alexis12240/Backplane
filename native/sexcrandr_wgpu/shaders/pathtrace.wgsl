@@ -20,6 +20,8 @@ struct PathTraceUniforms {
     matTint     : vec4<f32>, // rgb = maskTint, w = hasCustomTint
     floorInfo   : vec4<f32>, // rgb = deskColor, w = showMat
     panels : array<StudioPanel, 4>,
+    clipMin : vec4<f32>, // what is left of a cut board, in each axis where max > min
+    clipMax : vec4<f32>,
 };
 
 struct BvhNode {
@@ -150,6 +152,7 @@ struct HitInfo {
     u       : f32,
     v       : f32,
     isFloor : bool,
+    cut     : vec3<f32>, // how the cut faces, when it is what the ray meets
 };
 
 fn intersectAabb(orig : vec3<f32>, invDir : vec3<f32>, bmin : vec3<f32>, bmax : vec3<f32>,
@@ -181,6 +184,7 @@ fn traceScene(orig : vec3<f32>, dir : vec3<f32>, tMin : f32, tMax : f32, include
     best.u = 0.0;
     best.v = 0.0;
     best.isFloor = false;
+    best.cut = vec3<f32>(0.0);
 
     // Optional analytical cutting mat / studio desk plane at y = 0
     if (includeFloor && abs(uPt.bgParams.w) < 0.5 && dir.y < -1e-6) {
@@ -199,7 +203,26 @@ fn traceScene(orig : vec3<f32>, dir : vec3<f32>, tMin : f32, tMax : f32, include
     if (numNodes == 0u) { return best; }
 
     let invDir = safeInvDir(dir);
-    if (intersectAabb(orig, invDir, bvhNodes[0].bmin, bvhNodes[0].bmax, tMin, best.t) >= 1e29) {
+    // Of a cut board the ray meets only what lies between where it comes into the part that is left and where it goes out.
+    var tNear = tMin;
+    var tFar = 1e30;
+    var enter = vec3<f32>(0.0);
+    let cutAxes = uPt.clipMax.xyz > uPt.clipMin.xyz;
+    if (any(cutAxes)) {
+        let t0 = (uPt.clipMin.xyz - orig) * invDir;
+        let t1 = (uPt.clipMax.xyz - orig) * invDir;
+        let near = select(vec3<f32>(-1e30), min(t0, t1), cutAxes);
+        let far = select(vec3<f32>(1e30), max(t0, t1), cutAxes);
+        let tIn = max(near.x, max(near.y, near.z));
+        tFar = min(far.x, min(far.y, far.z));
+        if (tIn > tMin) {
+            tNear = tIn;
+            let axis = select(select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 1.0, 0.0), near.y == tIn), vec3<f32>(1.0, 0.0, 0.0), near.x == tIn);
+            enter = -axis * sign(dot(dir, axis));
+        }
+        if (tFar <= tNear) { return best; }
+    }
+    if (intersectAabb(orig, invDir, bvhNodes[0].bmin, bvhNodes[0].bmax, tNear, min(best.t, tFar)) >= 1e29) {
         return best;
     }
 
@@ -226,7 +249,7 @@ fn traceScene(orig : vec3<f32>, dir : vec3<f32>, tMin : f32, tMax : f32, include
                 let v = f * dot(dir, q);
                 if (v < 0.0 || u + v > 1.0) { continue; }
                 let t = f * dot(tri.e2, q);
-                if (t > tMin && t < best.t) {
+                if (t > tNear && t < min(best.t, tFar)) {
                     if (anyHit && tri.clear > 0.5) {
                         // A lamp's lens or a glass bead colours a shadow, it does not cast a black one.
                         shadowTint *= 0.94 * sqrt(max(bvhMats[tri.matIdx].baseColor.rgb, vec3<f32>(0.02)));
@@ -244,8 +267,8 @@ fn traceScene(orig : vec3<f32>, dir : vec3<f32>, tMin : f32, tMax : f32, include
         } else {
             let leftIdx = node.leftOrFirst;
             let rightIdx = leftIdx + 1u;
-            let tL = intersectAabb(orig, invDir, bvhNodes[leftIdx].bmin, bvhNodes[leftIdx].bmax, tMin, best.t);
-            let tR = intersectAabb(orig, invDir, bvhNodes[rightIdx].bmin, bvhNodes[rightIdx].bmax, tMin, best.t);
+            let tL = intersectAabb(orig, invDir, bvhNodes[leftIdx].bmin, bvhNodes[leftIdx].bmax, tNear, min(best.t, tFar));
+            let tR = intersectAabb(orig, invDir, bvhNodes[rightIdx].bmin, bvhNodes[rightIdx].bmax, tNear, min(best.t, tFar));
             if (min(tL, tR) < 1e29) {
                 current = select(rightIdx, leftIdx, tL <= tR);
                 if (max(tL, tR) < 1e29) {
@@ -258,6 +281,15 @@ fn traceScene(orig : vec3<f32>, dir : vec3<f32>, tMin : f32, tMax : f32, include
         if (sp == 0u) { break; }
         sp--;
         current = stack[sp];
+    }
+    // The first thing met is the inside of a body, so the ray came into it through the cut.
+    if (best.hit && !best.isFloor && dot(enter, enter) > 0.5) {
+        let tri = readTriangle(best.triIdx);
+        let g = cross(tri.e1, tri.e2);
+        if (dot(g, dir) * dot(g, tri.n0 + tri.n1 + tri.n2) > 0.0) {
+            best.t = tNear;
+            best.cut = enter;
+        }
     }
     return best;
 }
@@ -593,6 +625,18 @@ fn buildHitSurface(hit : HitInfo, rayOrig : vec3<f32>, rayDir : vec3<f32>) -> Su
         s.aniso = mat.anisotropy;
         s.reflectance = 0.50;
     }
+    if (dot(hit.cut, hit.cut) > 0.5) { // as gbuffer.wgsl has it
+        s.N = hit.cut;
+        s.T = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(hit.cut.x) > 0.5);
+        s.B = cross(s.N, s.T);
+        s.coatN = s.N;
+        if (tri.role <= 2u) { s.albedo = vec3<f32>(0.30, 0.235, 0.105); s.metal = 0.0; }
+        s.rough = select(mix(0.55, 0.32, s.metal), 0.62, tri.role <= 2u);
+        s.clearCoat = 0.0;
+        s.aniso = 0.0;
+        s.reflectance = 0.5;
+        s.role = 2;
+    }
     return s;
 }
 
@@ -685,7 +729,7 @@ fn travel(orig0 : vec3<f32>, dir0 : vec3<f32>, medium0 : f32, color0 : vec3<f32>
             out.dir = dir;
             return out;
         }
-        if (hit.isFloor) {
+        if (hit.isFloor || dot(hit.cut, hit.cut) > 0.5) {
             out.surface = true;
             out.dir = dir;
             out.s = buildHitSurface(hit, orig, dir);

@@ -96,6 +96,8 @@ class DeferredRenderer {
     bool loadScene(const WgpuContext& ctx, const sexcrandr::SceneManifest& manifest,
                    const std::filesystem::path& assetsDir);
     void resize(const WgpuContext& ctx, uint32_t w, uint32_t h);
+    // What a cut leaves, from the share of each axis it goes from and to (0 to 1, the scene's own axes; from >= to: that axis is whole).
+    void cutTo(RenderSettings& rs, Vec3 from, Vec3 to) const;
     void resetAccumulation() { mSampleCount = 0; mDenoised = false; }
     uint32_t sampleCount() const { return mSampleCount; }
     bool isDenoised() const { return mDenoised; }
@@ -279,6 +281,12 @@ class DeferredRenderer {
     // Pipelines
     WGPURenderPipeline mShadowPipe = nullptr;
     WGPURenderPipeline mGBufPipe = nullptr;
+    WGPURenderPipeline mCutPipe = nullptr; // made for the first cut
+    WGPUBindGroup mCutBG = nullptr;        // of the targets as they are now
+    void drawCutDepth(const WgpuContext& ctx, WGPUCommandEncoder enc);
+    // What is seen of a cut board along a ray: false when the cut leaves nothing there.
+    bool withinCut(Vec3 eye, Vec3 dir, float& tMin, float& tMax) const;
+    Vec3 mCutMin{}, mCutMax{}; // of the last picture
     WGPURenderPipeline mLightPipe = nullptr;
     std::filesystem::path mShaderDir;
     void createTracePipeline(const WgpuContext& ctx);

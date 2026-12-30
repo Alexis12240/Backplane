@@ -190,18 +190,38 @@ fn matBladeCuts(pMeters : vec2<f32>, pixSize : f32) -> vec2<f32> {
     return vec2<f32>(cut * fade, cut * fade * 0.085);
 }
 
+// Where the camera's ray to p comes into what is left of a cut board, and the way that face looks (0: it does not, or nothing is cut).
+struct Cut { at : vec3<f32>, facing : vec3<f32>, way : vec3<f32> };
+fn cutBefore(p : vec3<f32>) -> Cut {
+    let mn = uFrame.clipMin.xyz;
+    let mx = uFrame.clipMax.xyz;
+    let on = mx > mn;
+    if (!any(on)) { return Cut(p, vec3<f32>(0.0), vec3<f32>(0.0)); }
+    let q = uFrame.viewProj * vec4<f32>(p, 1.0);
+    let n = uFrame.invViewProj * vec4<f32>(q.xy / q.w, 0.0, 1.0);
+    let start = n.xyz / n.w;
+    let way = p - start;
+    // for each axis, how far along the ray the side it meets first is
+    let side = select(mx, mn, way > vec3<f32>(0.0));
+    var t = select(vec3<f32>(-1.0), (side - start) / way, on & (abs(way) > vec3<f32>(1e-9)));
+    let far = max(t.x, max(t.y, t.z));
+    if (far <= 0.0 || far >= 1.0) { return Cut(p, vec3<f32>(0.0), way); }
+    let axis = select(select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 1.0, 0.0), t.y == far), vec3<f32>(1.0, 0.0, 0.0), t.x == far);
+    return Cut(start + way * far, -axis * sign(dot(way, axis)), way);
+}
+
 @fragment
 fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut {
     let p = in.worldPos;
     let mn = uFrame.clipMin.xyz;
     let mx = uFrame.clipMax.xyz;
-    if ((mx.x > mn.x && (p.x < mn.x || p.x > mx.x)) ||
+    let role = i32(round(uMat.maps.w));
+    if (role != 5 && ((mx.x > mn.x && (p.x < mn.x || p.x > mx.x)) ||
         (mx.y > mn.y && (p.y < mn.y || p.y > mx.y)) ||
-        (mx.z > mn.z && (p.z < mn.z || p.z > mx.z))) {
+        (mx.z > mn.z && (p.z < mn.z || p.z > mx.z)))) {
         discard;
     }
 
-    let role = i32(round(uMat.maps.w));
     var N = normalize(in.worldNormal);
     if (!frontFacing) { N = -N; }
     var T = normalize(in.worldTangent.xyz - N * dot(in.worldTangent.xyz, N));
@@ -214,6 +234,38 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
 
     var out : GBufferOut;
     let uv = in.uv;
+
+    // =================== 0. WHAT A CUT GOES THROUGH ===================
+    // The nearest thing seen is the inside of a body: the ray came into it through the cut, and the cut is what is seen. The quarter in
+    // the role tells cut.wgsl to bring the depth there.
+    let texel = max(length(dpdx(p)), length(dpdy(p)));
+    let flat = cross(dpdx(p), dpdy(p));
+    if (role < 5) {
+        let cut = cutBefore(p);
+        if (dot(cut.facing, cut.facing) > 0.5 && dot(flat, cut.way) * dot(flat, in.worldNormal) > 0.0) {
+            var inside = vec3<f32>(0.0);
+            var metal = 0.0;
+            var dull = 0.62;
+            if (role <= 2) {
+                // Glass and resin in plies of about 0.18 mm, as on the routed edge
+                let fade = 1.0 - smoothstep(0.00005, 0.00018, texel);
+                let ply = sin(cut.at.y * (6.2831853 / 0.00018)) * fade;
+                inside = vec3<f32>(0.30, 0.235, 0.105) * (1.0 + 0.20 * ply);
+            } else {
+                inside = uMat.baseColor.rgb;
+                if (uMat.maps.x > 0.5) { inside *= textureSampleLevel(tBaseColor, sLinear, uv, 10.0).rgb; }
+                metal = clamp(uMat.factors.x, 0.0, 1.0);
+                dull = mix(0.55, 0.32, metal); // sawn
+            }
+            let across = normalize(select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(cut.facing.x) > 0.5));
+            out.rt0 = vec4<f32>(inside, 1.0);
+            out.rt1 = vec4<f32>(cut.facing, dull);
+            out.rt2 = vec4<f32>(cut.facing, 0.0);
+            out.rt3 = vec4<f32>(metal, 0.5, 0.0, 2.25);
+            out.rt4 = vec4<f32>(across, 0.5);
+            return out;
+        }
+    }
 
     // =================== 1. CUTTING MAT / STUDIO DESK (role == 5) ===================
     if (role == 5) {

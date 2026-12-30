@@ -116,6 +116,8 @@ A renderer started with `--wait` draws a small made-up board once and throws the
 
 `look?` is answered with the seven numbers of the view on show.
 
+`put KEY VALUE` sets a number of the panel where `set KEY 0|1` sets a switch: `hdri` (its place in the schema's list), `finish` (the same, with its tint, coat and roughness), `env`, `key`, `rotation`, `opacity`, and a cut: with `set clipX 1` (`Y` the depth, `Z` the height) what lies from `minX` to `maxX` percent of the assembly stays. The cut goes through the bodies, and its faces are filled with what they are made of (`shaders/cut.wgsl`).
+
 `background 0`, `1` or `RRGGBB` is the dark studio, the light one, or the light one painted in a colour: the desktop's "3D viewer background" setting. A right click that does not move opens the app's menu: with `--serve` the app asks with `pick`, in the pane the window says `menu X Y` (parts of its width and height) before `picked REF`.
 
 ## Pictures of a moving view

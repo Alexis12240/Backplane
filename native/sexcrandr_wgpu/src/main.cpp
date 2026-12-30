@@ -206,6 +206,13 @@ RenderSettings settingsFromJson(const Json& s, const Json& schema, const SceneMa
             rs.hdriIndex = 0;
         }
     }
+    // A cut: the share of the width, the depth and the height that is left (the window says Z for the height).
+    const auto share = [&](const char* axis, bool from) {
+        if (!s.value(std::string("clip") + axis, false)) return 0.0f;
+        return std::clamp(s.value(std::string(from ? "min" : "max") + axis, from ? 0.0f : 100.0f) * 0.01f, 0.0f, 1.0f);
+    };
+    renderer.cutTo(rs, {share("X", true), share("Z", true), share("Y", true)},
+                   {share("X", false), share("Z", false), share("Y", false)});
     (void)manifest;
     return rs;
 }
@@ -295,6 +302,38 @@ void zoomCamera(CameraState& cam, const DeferredRenderer& renderer, const Json& 
 // One raster sample carries a fixed grain that seems to crawl over a board in motion. The
 // picture takes a few samples a frame where the GPU has time for them, and rests on more.
 constexpr uint32_t kMovingSamples = 4, kRestingSamples = 8;
+
+// `put KEY VALUE`: a number of the window's own panel (ui_schema.json), which `set` has only switches of. Its bounds are the panel's; a
+// board colour (`finish`) brings its tint, coat and roughness.
+bool putCommand(Json& s, const Json& schema, const std::string& line) {
+    std::istringstream in(line);
+    std::string op, key;
+    float v = 0.0f;
+    if (!(in >> op) || op != "put") return false;
+    if (!(in >> key >> v) || !std::isfinite(v) || !s.contains(key) || !s[key].is_number()) return true;
+    struct Bounds { const char* key; float least, most; };
+    const auto last = [&](const char* list) { return schema.contains(list) ? float(schema[list].size()) - 1.0f : 0.0f; };
+    const Bounds bounds[] = {
+        {"hdri", 0, last("hdris")}, {"finish", 0, last("finishes")}, {"env", 0, 2.5f}, {"key", 0, 5}, {"rotation", -180, 180},
+        {"opacity", 0, 100}, {"minX", 0, 100}, {"maxX", 0, 100}, {"minY", 0, 100}, {"maxY", 0, 100}, {"minZ", 0, 100}, {"maxZ", 0, 100},
+    };
+    for (const auto& b : bounds) {
+        if (key != b.key) continue;
+        v = std::clamp(v, b.least, std::max(b.least, b.most));
+        if (key != "hdri" && key != "finish") {
+            s[key] = v;
+            return true;
+        }
+        s[key] = int(v);
+        if (key == "finish" && schema.contains("finishes")) {
+            const auto& f = schema["finishes"][int(v)];
+            s["tint"] = f[1];
+            s["coat"] = f[2];
+            s["rough"] = f[3];
+        }
+    }
+    return true;
+}
 
 // The heat film (Heat.h): `heat FILE` shows one, `heat` takes it away, `way 0..1` is where along it
 // the picture stands, `smoke 0|1` is the illustration over a part past its limit.
@@ -484,7 +523,7 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
             if (!done) moved = true;
             return;
         }
-        if (heatCommand(renderer, line) || backgroundCommand(s, line) || lookFrom(cam, s, manifest, aspect(), line)) {
+        if (heatCommand(renderer, line) || backgroundCommand(s, line) || putCommand(s, schema, line) || lookFrom(cam, s, manifest, aspect(), line)) {
         } else if (op == "orbit" && in >> x >> y) {
             cam.yawDeg = std::remainder(cam.yawDeg - x * 0.35f, 360.0f);
             cam.pitchDeg = std::clamp(cam.pitchDeg + y * 0.30f, -89.5f, 89.5f);

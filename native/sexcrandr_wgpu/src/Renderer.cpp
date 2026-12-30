@@ -92,6 +92,8 @@ struct alignas(16) PathTraceUboData {
     float matTint[4];
     float floorInfo[4];
     StudioPanel panels[4];
+    float clipMin[4];
+    float clipMax[4];
 };
 
 struct alignas(16) PostUboData {
@@ -885,6 +887,7 @@ void DeferredRenderer::createTargets(const WgpuContext& ctx, uint32_t w, uint32_
     mKept.release();
     mKept = ctx.createRenderTarget(mWidth, mHeight, mDisplayFormat, 0, "kept");
 
+    if (mCutBG) { wgpuBindGroupRelease(mCutBG); mCutBG = nullptr; }
     rebuildLightingBindGroup(ctx);
     rebuildAccumBindGroups(ctx);
     rebuildPathTraceBindGroups(ctx);
@@ -1019,9 +1022,89 @@ void DeferredRenderer::overlays(const WgpuContext& ctx, WGPUCommandEncoder enc, 
     if (!mStill) mLit.over(ctx, enc, target, format, mVertexBuf, mIndexBuf, mWidth, mHeight, !mHeat.active());
 }
 
+void DeferredRenderer::cutTo(RenderSettings& rs, Vec3 from, Vec3 to) const {
+    const Mat4 pose = assemblyMatrix(rs.flipBack);
+    const float lo[3] = {mScene.assemblyMin.x, mScene.assemblyMin.y, mScene.assemblyMin.z};
+    const float hi[3] = {mScene.assemblyMax.x, mScene.assemblyMax.y, mScene.assemblyMax.z};
+    const float f[3] = {from.x, from.y, from.z}, t[3] = {to.x, to.y, to.z};
+    float a[3], b[3];
+    for (int i = 0; i < 3; ++i) {
+        // An end that is not moved takes nothing away, not even the outermost faces.
+        a[i] = f[i] <= 0.0f ? lo[i] - 0.001f : lo[i] + (hi[i] - lo[i]) * f[i];
+        b[i] = t[i] >= 1.0f ? hi[i] + 0.001f : lo[i] + (hi[i] - lo[i]) * t[i];
+    }
+    const Vec3 p = pose.transformPoint({a[0], a[1], a[2]}), q = pose.transformPoint({b[0], b[1], b[2]});
+    rs.clipMin = rs.clipMax = {};
+    if (t[0] > f[0]) { rs.clipMin.x = std::min(p.x, q.x); rs.clipMax.x = std::max(p.x, q.x); }
+    if (t[1] > f[1]) { rs.clipMin.y = std::min(p.y, q.y); rs.clipMax.y = std::max(p.y, q.y); }
+    if (t[2] > f[2]) { rs.clipMin.z = std::min(p.z, q.z); rs.clipMax.z = std::max(p.z, q.z); }
+}
+
+bool DeferredRenderer::withinCut(Vec3 eye, Vec3 dir, float& tMin, float& tMax) const {
+    const float lo[3] = {mCutMin.x, mCutMin.y, mCutMin.z}, hi[3] = {mCutMax.x, mCutMax.y, mCutMax.z};
+    const float o[3] = {eye.x, eye.y, eye.z}, d[3] = {dir.x, dir.y, dir.z};
+    for (int i = 0; i < 3; ++i) {
+        if (hi[i] <= lo[i]) continue;
+        if (std::abs(d[i]) < 1e-12f) {
+            if (o[i] < lo[i] || o[i] > hi[i]) return false;
+            continue;
+        }
+        const float a = (lo[i] - o[i]) / d[i], b = (hi[i] - o[i]) / d[i];
+        tMin = std::max(tMin, std::min(a, b));
+        tMax = std::min(tMax, std::max(a, b));
+    }
+    return tMax > tMin;
+}
+
+void DeferredRenderer::drawCutDepth(const WgpuContext& ctx, WGPUCommandEncoder enc) {
+    if (!mCutPipe) {
+        WGPUShaderModule mod = ctx.loadShaderFile(mShaderDir / "cut.wgsl");
+        WGPUDepthStencilState ds{};
+        ds.format = WGPUTextureFormat_Depth32Float;
+        ds.depthWriteEnabled = WGPUOptionalBool_True;
+        ds.depthCompare = WGPUCompareFunction_Always;
+        WGPUFragmentState frag{};
+        frag.module = mod; frag.entryPoint = wgpuStr("fs_main");
+        WGPURenderPipelineDescriptor rpd{};
+        rpd.label = wgpuStr("cut_pipe");
+        rpd.vertex.module = mod; rpd.vertex.entryPoint = wgpuStr("vs_main");
+        rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+        rpd.depthStencil = &ds;
+        rpd.multisample.count = 1; rpd.multisample.mask = 0xFFFFFFFFu;
+        rpd.fragment = &frag;
+        mCutPipe = wgpuDeviceCreateRenderPipeline(ctx.device, &rpd);
+        wgpuShaderModuleRelease(mod);
+    }
+    if (!mCutBG) {
+        WGPUBindGroupLayout layout = wgpuRenderPipelineGetBindGroupLayout(mCutPipe, 0);
+        WGPUBindGroupEntry e[3]{};
+        e[0].binding = 0; e[0].buffer = mFrameUbo; e[0].size = sizeof(FrameUboData);
+        e[1].binding = 1; e[1].textureView = mGBufRT[1].view;
+        e[2].binding = 2; e[2].textureView = mGBufRT[3].view;
+        WGPUBindGroupDescriptor bgd{};
+        bgd.layout = layout; bgd.entryCount = 3; bgd.entries = e;
+        mCutBG = wgpuDeviceCreateBindGroup(ctx.device, &bgd);
+        wgpuBindGroupLayoutRelease(layout);
+    }
+    WGPURenderPassDepthStencilAttachment ds{};
+    ds.view = mGBufDepth.view;
+    ds.depthLoadOp = WGPULoadOp_Load;
+    ds.depthStoreOp = WGPUStoreOp_Store;
+    WGPURenderPassDescriptor rpd{};
+    rpd.depthStencilAttachment = &ds;
+    WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+    wgpuRenderPassEncoderSetPipeline(pass, mCutPipe);
+    wgpuRenderPassEncoderSetBindGroup(pass, 0, mCutBG, 0, nullptr);
+    wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+    wgpuRenderPassEncoderEnd(pass);
+    wgpuRenderPassEncoderRelease(pass);
+}
+
 std::string DeferredRenderer::partAlong(const WgpuContext& ctx, Vec3 eye, Vec3 dir, bool flipBack) {
     ensureBvhForFlip(ctx, flipBack);
-    const RayHit hit = mBvh.intersect(eye, dir);
+    float tMin = 1e-4f, tMax = 1e30f;
+    if (!withinCut(eye, dir, tMin, tMax)) return {};
+    const RayHit hit = mBvh.intersect(eye, dir, tMin, tMax);
     if (!hit.hit) return {};
     const auto& tri = mBvh.triangles[hit.triIdx];
     if (tri.part > 0.0f) return mScene.parts[static_cast<size_t>(tri.part) - 1];
@@ -1041,8 +1124,9 @@ std::string DeferredRenderer::partAlong(const WgpuContext& ctx, Vec3 eye, Vec3 d
 }
 
 float DeferredRenderer::depthAlong(Vec3 eye, Vec3 dir, bool flipBack, bool parts) const {
-    if (parts && mBvhFlipState == int(flipBack)) {
-        const RayHit hit = mBvh.intersect(eye, dir);
+    float tMin = 1e-4f, tMax = 1e30f;
+    if (parts && mBvhFlipState == int(flipBack) && withinCut(eye, dir, tMin, tMax)) {
+        const RayHit hit = mBvh.intersect(eye, dir, tMin, tMax);
         if (hit.hit) return hit.t;
     }
     if (std::abs(dir.y) < 1e-4f) return 0.0f;
@@ -1318,6 +1402,8 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
             ptu.floorInfo[0] = 0.0038f; ptu.floorInfo[1] = 0.0044f; ptu.floorInfo[2] = 0.0056f;
         }
         ptu.floorInfo[3] = rs.showMat ? 1.0f : 0.0f;
+        std::copy_n(fu.clipMin, 4, ptu.clipMin);
+        std::copy_n(fu.clipMax, 4, ptu.clipMax);
         wgpuQueueWriteBuffer(ctx.queue, mPtUbo, 0, &ptu, sizeof(ptu));
     }
 
@@ -1418,6 +1504,11 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
         wgpuRenderPassEncoderEnd(pass);
         wgpuRenderPassEncoderRelease(pass);
     }
+
+    const bool cut = rs.clipMax.x > rs.clipMin.x || rs.clipMax.y > rs.clipMin.y || rs.clipMax.z > rs.clipMin.z;
+    mCutMin = rs.clipMin;
+    mCutMax = rs.clipMax;
+    if (cut) drawCutDepth(ctx, enc);
 
     // --- Pass 3: Stage 2 GPU Compute Path Tracer / RT GI OR Stage 1 Deferred Lighting ---
     if (useRayTracing) {
@@ -1803,6 +1894,7 @@ void DeferredRenderer::shutdown() {
     relBGL(mPtBGL0); relBGL(mPtBGL1);
 
     auto relPipe = [](WGPURenderPipeline& p) { if (p) { wgpuRenderPipelineRelease(p); p = nullptr; } };
+    relBG(mCutBG); relPipe(mCutPipe);
     relPipe(mShadowPipe); relPipe(mGBufPipe); relPipe(mLightPipe);
     relPipe(mKeptPipe);
     relPipe(mAccumPipe); relPipe(mTonemapDisplayPipe); relPipe(mTonemapRgba8Pipe);
