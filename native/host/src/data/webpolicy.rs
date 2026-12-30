@@ -32,6 +32,7 @@ fn classify(method: &str, params: &Value) -> Option<Policy> {
         | "kicad.blood.edit" | "kicad.blood.takeover" | "kicad.blood.review_focus"
         | "kicad.checks.focus"
         | "kicad.checks.run"
+        | "kicad.install.cancel"
         | "message.delete"
         | "message.send"
         | "mgmt.bom.edit"
@@ -75,6 +76,8 @@ fn classify(method: &str, params: &Value) -> Option<Policy> {
         | "thread.quota"
         | "thread.context.mcp"
         | "thread.create"
+        // the uberbot of a hub that has none (Create Uberbot): what it is then told goes as `bot.say` does
+        | "bot.create"
         | "thread.model"
         | "thread.move_project"
         | "thread.move_machine"
@@ -244,12 +247,15 @@ fn classify(method: &str, params: &Value) -> Option<Policy> {
             Some("signin" | "add" | "code" | "cancel" | "check") => Activity,
             _ => Denied,
         },
-        // Changes hub software, installation or update channel.
-        "app.update"
-        | "update.channel"
-        | "update.check"
+        // The hub's own update: what it is doing, and Check now, Cancel download, Restart & install and Later, as `fleet.update.start` already does for every
+        // machine. The hub installs only what the release key signed, on the channel set natively: the channel stays native.
+        "update.status" => Passive,
+        "update.check"
         | "update.now"
-        | "update.status" => Denied,
+        | "update.cancel"
+        | "update.later" => Activity,
+        "app.update"
+        | "update.channel" => Denied,
         // Phone pane input. Native debugger attachment is outside this interface.
         "browser" => match params["op"].as_str() {
             Some("navigate" | "click" | "type" | "press" | "scroll" | "takeover" | "handback") => Activity,
@@ -332,6 +338,26 @@ pub fn policy(method: &str, params: &Value) -> Policy {
     classify(method, params).unwrap_or(Policy::Denied)
 }
 
+/// Whether a paired browser may run this composer word (`/settle`); true for what is no word of the composer.
+fn may_run(word: &str) -> bool {
+    crate::session::slash_args::lookup(word).is_none() || policy("composer.run", &serde_json::json!({"text": word})) != Policy::Denied
+}
+
+/// `hello.commands` for a paired browser: a word it may not run is marked `refused`. The page offers none of those, and still knows each for a
+/// command: typed by hand it is refused in words, never taken for a message.
+pub fn browser_words(mut words: Value) -> Value {
+    for w in words.as_array_mut().into_iter().flatten() {
+        if !may_run(w["word"].as_str().unwrap_or("")) { w["refused"] = Value::Bool(true) }
+    }
+    words
+}
+
+/// `composer.complete` for a paired browser: without the words it may not run.
+pub fn browser_complete(mut reply: Value) -> Value {
+    if let Some(items) = reply["items"].as_array_mut() { items.retain(|i| may_run(i["word"].as_str().unwrap_or(""))) }
+    reply
+}
+
 /// Authorize a data/1 client request (browser or native) against both the browser
 /// allow-list (when `is_browser` is true) and the active Backplane Enterprise policy
 /// (44 capabilities, seat-tier ceiling, org hard-denies, effort caps, provider/model rules,
@@ -379,6 +405,7 @@ mod tests {
             assert_eq!(policy(method, &p), Policy::Denied);
         }
         assert_eq!(policy(method, &json!({"version":"18","consent":true})), Policy::Activity);
+        assert_eq!(policy("kicad.install.cancel", &json!({})), Policy::Activity);
     }
 
     #[test]

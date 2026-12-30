@@ -21,7 +21,7 @@ pub mod thread_actions;
 pub mod pages;
 pub mod event_type;
 pub use event_type::event_type;
-#[cfg(test)] pub use actor::ViewActor;
+#[cfg(test)] pub use actor::{take_reads, ViewActor};
 pub use actor::{target_thread, begin_watch, finish_watch, forget, is_job, record_answer, record_read, record_read_bound, record_reply, record_reply_bound, record_reply_bound_m, replied, replied_late};
 /// Registers this lane's handlers: `thread.search`, `thread.find`, `composer.popup` (sub-ms sigil/slash completion), and message delete, and starts their index (index.rs).
 pub fn start(hub: &Arc<Hub>) {
@@ -73,6 +73,86 @@ const COLD_BODY_BYTES: usize = 1 << 20;
 
 use crate::hub::{Picture, SentBody, SentPicture};
 
+/// Immutable, `Arc`-shared payload produced by `Hub::enrich_shown` (`home`, `presence`, `fleet`,
+/// optional `secondMachinePrompt`, and optional `memoryConflicts` / `memoryConflictUid`).
+/// Carried as a sidecar on `SentPicture` while `body["shown"]` holds `Value::Null` placeholders,
+/// so unchanged `view.update` ticks skip both deep cloning and deep diffing via `Arc::ptr_eq`.
+pub struct EnrichPayload {
+    pub home: Value,
+    pub presence: Value,
+    pub fleet: Value,
+    pub second_machine_prompt: Option<Value>,
+    pub conflicts: Option<(Value, Value)>,
+    bytes: usize,
+}
+
+impl EnrichPayload {
+    pub fn new(
+        home: Value,
+        presence: Value,
+        fleet: Value,
+        second_machine_prompt: Option<Value>,
+        conflicts: Option<(Value, String)>,
+    ) -> Self {
+        let conflicts = conflicts.map(|(c, uid)| (c, Value::String(uid)));
+        let mut bytes = 64
+            + crate::hub::frame_bytes(&home)
+            + crate::hub::frame_bytes(&presence)
+            + crate::hub::frame_bytes(&fleet);
+        if let Some(sm) = &second_machine_prompt {
+            bytes += 24 + crate::hub::frame_bytes(sm);
+        }
+        if let Some((c, uid)) = &conflicts {
+            bytes += 40 + crate::hub::frame_bytes(c) + crate::hub::frame_bytes(uid);
+        }
+        Self { home, presence, fleet, second_machine_prompt, conflicts, bytes }
+    }
+
+    #[inline]
+    pub fn est_bytes(&self) -> usize {
+        self.bytes
+    }
+
+    #[inline]
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        match key {
+            "home" => Some(&self.home),
+            "presence" => Some(&self.presence),
+            "fleet" => Some(&self.fleet),
+            "secondMachinePrompt" => self.second_machine_prompt.as_ref(),
+            "memoryConflicts" => self.conflicts.as_ref().map(|(c, _)| c),
+            "memoryConflictUid" => self.conflicts.as_ref().map(|(_, u)| u),
+            _ => None,
+        }
+    }
+
+    pub fn place_placeholders(&self, o: &mut Map<String, Value>) {
+        o.insert("home".into(), Value::Null);
+        o.insert("presence".into(), Value::Null);
+        o.insert("fleet".into(), Value::Null);
+        if self.second_machine_prompt.is_some() {
+            o.insert("secondMachinePrompt".into(), Value::Null);
+        }
+        if self.conflicts.is_some() {
+            o.insert("memoryConflicts".into(), Value::Null);
+            o.insert("memoryConflictUid".into(), Value::Null);
+        }
+    }
+
+    pub fn hydrate_in_place(&self, o: &mut Map<String, Value>) {
+        o.insert("home".into(), self.home.clone());
+        o.insert("presence".into(), self.presence.clone());
+        o.insert("fleet".into(), self.fleet.clone());
+        if let Some(sm) = &self.second_machine_prompt {
+            o.insert("secondMachinePrompt".into(), sm.clone());
+        }
+        if let Some((conflicts, uid)) = &self.conflicts {
+            o.insert("memoryConflicts".into(), conflicts.clone());
+            o.insert("memoryConflictUid".into(), uid.clone());
+        }
+    }
+}
+
 // The private fields change with each request. The large shared fields
 // already have compact, immutable storage. Preserve their IDs, including
 // across an A -> B -> A transition and a stale pipelined offer.
@@ -84,9 +164,11 @@ struct Frozen {
     picker_agents: Option<(u64, Arc<Value>)>,
     entries: Option<crate::presenter::DeferredEntries>,
     viewer_mech: Option<crate::presenter::DeferredViewerMech>,
-    project_page: Option<(u64, Arc<Value>)>,
+    project_page: Option<Arc<crate::present::screen::DeferredProjectPage>>,
+    usage: Option<(u64, Arc<Value>)>,
     window: Option<Arc<Value>>,
     thread_parts: Option<crate::present::thread::DeferredThreadParts>,
+    enrich: Option<Arc<EnrichPayload>>,
 }
 
 type Freeze = std::sync::LazyLock<Option<Frozen>, Box<dyn FnOnce() -> Option<Frozen> + Send>>;
@@ -153,8 +235,10 @@ impl SentPicture {
             entries: self.thread_entries,
             viewer_mech: self.viewer_mech,
             project_page: self.project_page,
+            usage: self.usage,
             window: self.window,
             thread_parts: self.thread_parts,
+            enrich: self.enrich,
         })
     }
 
@@ -169,8 +253,10 @@ impl SentPicture {
             thread_entries: old.entries.clone(),
             viewer_mech: old.viewer_mech.clone(),
             project_page: old.project_page.clone(),
+            usage: old.usage.clone(),
             window: old.window.clone(),
             thread_parts: old.thread_parts.clone(),
+            enrich: old.enrich.clone(),
         })
     }
 }
@@ -185,17 +271,19 @@ fn demote(old: Box<SentPicture>) -> Option<Picture> {
             e.tail.iter().map(|v| crate::json_budget::weight(v)).sum::<usize>())
         + old.picker_agents.as_ref().map_or(0, |(id, a)| cached_arc_frame_bytes(*id, a))
         + old.viewer_mech.as_ref().map_or(0, |m| cached_arc_frame_bytes(m.id, &m.value))
-        + old.project_page.as_ref().map_or(0, |(id, p)| cached_arc_frame_bytes(*id, p))
+        + old.project_page.as_ref().map_or(0, |pp| cached_arc_frame_bytes(pp.base_id, &pp.base) + pp.est_bytes())
+        + old.usage.as_ref().map_or(0, |(id, u)| cached_arc_frame_bytes(*id, u))
         + old.window.as_ref().map_or(0, |w| cached_arc_frame_bytes(Arc::as_ptr(w) as u64, w))
-        + old.thread_parts.as_ref().and_then(|tp| tp.keys.as_ref()).map_or(0, |tk| cached_arc_map_frame_bytes(tk.id, &tk.map));
+        + old.thread_parts.as_ref().and_then(|tp| tp.keys.as_ref()).map_or(0, |tk| cached_arc_map_frame_bytes(tk.id, &tk.map))
+        + old.enrich.as_ref().map_or(0, |e| e.est_bytes());
     if bytes > COLD_BODY_BYTES {
         crate::present::screen::drop_off_thread(old);
         return None;
     }
-    if private <= 8192 {
+    if private <= 24576 {
         // A short serialized object can still have many tiny nodes.
         let charge = bytes - private + expanded;
-        if expanded <= 32 << 10 && charge <= COLD_BODY_BYTES {
+        if expanded <= 96 << 10 && charge <= COLD_BODY_BYTES {
             return Some(Picture::Shell(old, charge));
         }
     }
@@ -253,7 +341,7 @@ fn compact_bases_round_trip_and_hold_eight_targets() {
     let mut sent = Vec::new();
     for i in 1..=16 {
         let picture = SentPicture { body: body.clone(), snap: None, snap_bots_in_body: false,
-            inv_id: 0, picker_agents: None, thread_entries: None, viewer_mech: None, project_page: None, window: None, thread_parts: None };
+            inv_id: 0, picker_agents: None, thread_entries: None, viewer_mech: None, project_page: None, usage: None, window: None, thread_parts: None, enrich: None };
         keep_sent(&mut sent, SentBody { token: i.to_string(), picture: Picture::Current(Box::new(picture)) }, "");
     }
     assert_eq!(sent.len(), SENT_KEEP);
@@ -273,7 +361,7 @@ fn evicted_delta_token_recovers_a_complete_picture() {
     let reply = |c: &mut Conn, rev, token: &str, text: &str| {
         let p = json!({"requestRevision":rev, "viewDelta":{"version":1,"token":token}});
         let result = json!({"remoteReady":true,"shown":{"text":text},"window":{"older":"cursor"}});
-        Hub::delta_reply(c, &p, result, None, false, 0, None, None, None, None, None, None)
+        Hub::delta_reply(c, &p, result, None, false, 0, None, None, None, None, None, None, None, None)
     };
     let large = "x".repeat(COLD_BODY_BYTES);
     assert_eq!(reply(&mut conn, 1, "", &large)["shown"]["text"], large);
@@ -283,6 +371,103 @@ fn evicted_delta_token_recovers_a_complete_picture() {
     assert_eq!(full["shown"]["text"], "full");
     assert_eq!(full["window"]["older"], "cursor");
     assert_eq!(full["viewDelta"]["token"], "3");
+}
+
+#[test]
+fn deferred_enrich_delta_reply_and_freeze_thaw_round_trip() {
+    let e1 = Arc::new(EnrichPayload::new(
+        json!({"here": "box1", "linked": [{"id": "p1", "online": true}]}),
+        json!({"away": false, "home": "box1"}),
+        json!({"label_key": "fleet.ok"}),
+        None,
+        None,
+    ));
+    let e2 = Arc::new(EnrichPayload::new(
+        json!({"here": "box1", "linked": [{"id": "p1", "online": false}]}),
+        json!({"away": true, "home": "box1"}),
+        json!({"label_key": "fleet.ok"}),
+        Some(json!({"bot": "Alex", "link": "p1"})),
+        Some((json!([{"id": "c1"}]), "uber".into())),
+    ));
+
+    let make_res = |text: &str, en: &EnrichPayload| -> Value {
+        let mut sm = Map::new();
+        sm.insert("text".into(), json!(text));
+        en.place_placeholders(&mut sm);
+        json!({"remoteReady": true, "shown": Value::Object(sm), "window": {"older": "cursor"}})
+    };
+
+    let mut conn = Conn {
+        local_view_socket: false, sent: Vec::new(), client: 0, gen: "1".into(),
+        view_id: String::new(), target: Value::Null, cbor: true, lastrev: 0,
+    };
+
+    // 1. Non-delta full reply must hydrate enrich fields in place.
+    let full = Hub::delta_reply(
+        &mut conn,
+        &json!({"requestRevision": 1}),
+        make_res("v0", &e2),
+        None, false, 0, None, None, None, None, None, None, None,
+        Some(Arc::clone(&e2)),
+    );
+    assert_eq!(full["shown"]["home"], e2.home);
+    assert_eq!(full["shown"]["presence"], e2.presence);
+    assert_eq!(full["shown"]["fleet"], e2.fleet);
+    assert_eq!(full["shown"]["secondMachinePrompt"], e2.second_machine_prompt.as_ref().unwrap().clone());
+    assert_eq!(full["shown"]["memoryConflicts"], e2.conflicts.as_ref().unwrap().0);
+    assert_eq!(full["shown"]["memoryConflictUid"], e2.conflicts.as_ref().unwrap().1);
+
+    // 2. Initial delta reply (unknown/empty base): hydrates full body and records SentPicture with enrich.
+    let r1 = Hub::delta_reply(
+        &mut conn,
+        &json!({"requestRevision": 1, "viewDelta": {"version": 1, "token": ""}}),
+        make_res("v1", &e1),
+        None, false, 0, None, None, None, None, None, None, None,
+        Some(Arc::clone(&e1)),
+    );
+    assert_eq!(r1["shown"]["home"], e1.home);
+    assert_eq!(r1["shown"]["presence"], e1.presence);
+    assert_eq!(r1["viewDelta"]["token"], "1");
+
+    // 3. Unchanged enrich (same Arc) + changed text: emits ONLY text op, zero enrich ops.
+    let r2 = Hub::delta_reply(
+        &mut conn,
+        &json!({"requestRevision": 2, "viewDelta": {"version": 1, "token": "1"}}),
+        make_res("v2", &e1),
+        None, false, 0, None, None, None, None, None, None, None,
+        Some(Arc::clone(&e1)),
+    );
+    assert_eq!(r2["viewDelta"]["base"], "1");
+    assert_eq!(r2["viewDelta"]["ops"], json!([["s", ["shown", "text"], "v2"]]));
+
+    // 4. Freeze -> thaw round-trip preserves `enrich` sidecar.
+    let pic = SentPicture {
+        body: json!({"shown": {"text": "v2", "home": null, "presence": null, "fleet": null}}),
+        snap: None, snap_bots_in_body: false, inv_id: 0, picker_agents: None,
+        thread_entries: None, viewer_mech: None, project_page: None, usage: None,
+        window: None, thread_parts: None, enrich: Some(Arc::clone(&e1)),
+    };
+    let frozen = pic.freeze().expect("freeze");
+    let archive = Archive {
+        bytes: 1024,
+        frozen: Arc::new(std::sync::LazyLock::new(Box::new(move || Some(frozen)))),
+    };
+    let thawed = SentPicture::thaw(&archive).expect("thaw");
+    assert!(Arc::ptr_eq(thawed.enrich.as_ref().unwrap(), &e1));
+
+    // 5. Enrich changed + optional keys added: delta updates shown cleanly.
+    let r3 = Hub::delta_reply(
+        &mut conn,
+        &json!({"requestRevision": 3, "viewDelta": {"version": 1, "token": "2"}}),
+        make_res("v2", &e2),
+        None, false, 0, None, None, None, None, None, None, None,
+        Some(Arc::clone(&e2)),
+    );
+    assert_eq!(r3["viewDelta"]["base"], "2");
+    let ops_str = serde_json::to_string(&r3["viewDelta"]["ops"]).unwrap();
+    assert!(ops_str.contains("secondMachinePrompt"));
+    assert!(ops_str.contains("memoryConflicts"));
+    assert!(ops_str.contains("memoryConflictUid"));
 }
 
 #[test]
@@ -1045,9 +1230,11 @@ impl Hub {
         if m == "view.open" {
             let th = match p["target"]["kind"].as_str() { Some("thread") => p["target"]["id"].as_str().map(str::to_string), Some("bot") => bot.as_ref().map(|(_, t)| t.clone()), _ => None };
             if let (Some(th_id), Some(pol)) = (th.as_deref().filter(|t| !t.is_empty()), crate::statehost::policies()) {
-                if let Some(cwd) = pol.with_state(|st| composer::mention::thread_skill_facts(st, th_id).0).filter(|c| !c.is_empty()) {
-                    crate::agents::skills::warm_popup_index(cwd);
-                }
+                let _ = composer::mention::try_refs(|| {
+                    if let Some(cwd) = pol.with_state(|st| composer::mention::thread_skill_facts(st, th_id).0).filter(|c| !c.is_empty()) {
+                        crate::agents::skills::warm_popup_index(cwd);
+                    }
+                });
             }
             if let (Some(th), Some(pol)) = (th.filter(|t| !t.is_empty() && acknowledges(m, self.far().map_or(false, |f| f.has(t)))), crate::statehost::policy_for(self)) {
                 pol.read_now(&th, now_ms() / 1000, |evs| self.commit_later(evs));
@@ -1093,7 +1280,7 @@ impl Hub {
                 return vec![unavailable(&id)];
             }
         }; // (content-free: kind, action and the presenter's reason)
-        let (mut pol, presented_snap, snap_bots_in_body, presented_picker_agents, presented_thread_entries, presented_viewer_mech, presented_project_page) = (presented.value, presented.snap, presented.snap_bots_in_body, presented.picker_agents, presented.thread_entries, presented.viewer_mech, presented.project_page);
+        let (mut pol, presented_snap, snap_bots_in_body, presented_picker_agents, presented_thread_entries, presented_viewer_mech, presented_project_page, presented_usage) = (presented.value, presented.snap, presented.snap_bots_in_body, presented.picker_agents, presented.thread_entries, presented.viewer_mech, presented.project_page, presented.usage);
         // the policy's verdicts on the request: a refused native-sidebar-page action (Hub.thin.act.native) and a target that does not exist
         // (an unknown bot, room or project: STALE_VIEW), answered before anything is stored
         if let Some(code) = policy_error(&pol) { return vec![error(&id, code)] }
@@ -1110,9 +1297,11 @@ impl Hub {
         // a view.open keeps the bodies held: the next thread's picture is ops from the last one (the sidebar and chrome are the same), not the whole of it again
         let mut result = { prof!("view.assemble"); self.assemble(p, &view_id, rev, pol) };
         // the home (docs/PHONE-DATA.md, The home): where the uberbot lives, for the away row under Bub; a field of the picture, so the keyed delta carries it
-        if let Some(o) = result.get_mut("shown").and_then(Value::as_object_mut) {
-            Box::pin(self.enrich_shown(o, presented_snap.as_deref())).await;
-        }
+        let presented_enrich = if let Some(o) = result.get_mut("shown").and_then(Value::as_object_mut) {
+            Some(Box::pin(self.enrich_shown_deferred(o, presented_snap.as_deref())).await)
+        } else {
+            None
+        };
         let presented_window = if let (Some(w), Some(o)) = (window, result.as_object_mut()) {
             if o.contains_key("window") {
                 o.insert("window".into(), Value::Null);
@@ -1123,7 +1312,7 @@ impl Hub {
         } else {
             None
         };
-        let result = originals.run(|| Self::delta_reply(c, p, result, presented_snap, snap_bots_in_body, inv_id, presented_picker_agents, presented_thread_entries, presented_viewer_mech, presented_project_page, presented_window, presented_thread_parts));
+        let result = originals.run(|| Self::delta_reply(c, p, result, presented_snap, snap_bots_in_body, inv_id, presented_picker_agents, presented_thread_entries, presented_viewer_mech, presented_project_page, presented_usage, presented_window, presented_thread_parts, presented_enrich));
         let mut answer_map = Map::with_capacity(4);
         answer_map.insert("t".into(), Value::String("reply".into()));
         answer_map.insert("id".into(), id.clone());
@@ -1174,15 +1363,8 @@ impl Hub {
         out
     }
 
-    pub(crate) async fn enrich_shown(&self, o: &mut Map<String, Value>, snap: Option<&crate::present::screen::SnapFields>) {
+    pub(crate) async fn enrich_shown_deferred(&self, o: &mut Map<String, Value>, snap: Option<&crate::present::screen::SnapFields>) -> Arc<EnrichPayload> {
         prof!("view.enrich");
-        struct EnrichPayload {
-            home: Value,
-            presence: Value,
-            fleet: Value,
-            second_machine_prompt: Option<Value>,
-            conflicts: Option<(Value, String)>,
-        }
         struct EnrichCached {
             hub_key: std::path::PathBuf,
             policy_rev: u64,
@@ -1224,17 +1406,8 @@ impl Hub {
             }).map(|c| Arc::clone(&c.payload))
         };
         if let Some(hit) = hit_payload {
-            o.insert("home".into(), hit.home.clone());
-            o.insert("presence".into(), hit.presence.clone());
-            o.insert("fleet".into(), hit.fleet.clone());
-            if let Some(sm) = &hit.second_machine_prompt {
-                o.insert("secondMachinePrompt".into(), sm.clone());
-            }
-            if let Some((conflicts, uid)) = &hit.conflicts {
-                o.insert("memoryConflicts".into(), conflicts.clone());
-                o.insert("memoryConflictUid".into(), Value::String(uid.clone()));
-            }
-            return;
+            hit.place_placeholders(o);
+            return hit;
         }
 
         let me = self.arc();
@@ -1331,14 +1504,14 @@ impl Hub {
             let fleet_timed = matches!(fleet_val["label_key"].as_str(), Some("fleet.soak" | "fleet.probation"));
             (home_val, presence_val, fleet_val, sm, conflicts, !is_moving && !pairing_active && !draining && !fleet_timed)
         };
+        let payload = Arc::new(EnrichPayload::new(
+            home_val,
+            presence_val,
+            fleet_val,
+            second_machine_prompt,
+            conflicts_val,
+        ));
         if cacheable {
-            let payload = Arc::new(EnrichPayload {
-                home: home_val.clone(),
-                presence: presence_val.clone(),
-                fleet: fleet_val.clone(),
-                second_machine_prompt: second_machine_prompt.clone(),
-                conflicts: conflicts_val.clone(),
-            });
             let mut cache = ENRICH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
             cache.retain(|c| !(c.hub_key == hub_key && c.bot_name == bot_name));
             if cache.len() >= 16 { cache.remove(0); }
@@ -1351,19 +1524,11 @@ impl Hub {
                 enrich_net_gen,
                 bot_name,
                 at: std::time::Instant::now(),
-                payload,
+                payload: Arc::clone(&payload),
             });
         }
-        o.insert("home".into(), home_val);
-        o.insert("presence".into(), presence_val);
-        o.insert("fleet".into(), fleet_val);
-        if let Some(sm) = second_machine_prompt {
-            o.insert("secondMachinePrompt".into(), sm);
-        }
-        if let Some((conflicts, uid)) = conflicts_val {
-            o.insert("memoryConflicts".into(), conflicts);
-            o.insert("memoryConflictUid".into(), json!(uid));
-        }
+        payload.place_placeholders(o);
+        payload
     }
 
     /// The window object for a thread target (newest page); None for other targets or without program.
@@ -1497,10 +1662,64 @@ impl Hub {
     async fn window_for(&self, p: &Value, before: u64, thread: Option<&str>) -> Option<WindowForOut> {
         let t = p.get("target")?;
         let thread = thread?;
+        let anchor_id = p.get("anchor").and_then(|a| a.get("id")).and_then(Value::as_str).unwrap_or("");
+        let anchor_offset = p.get("anchor").and_then(|a| a.get("offset")).and_then(Value::as_u64);
+        let target_kind = t.get("kind").and_then(Value::as_str).unwrap_or("");
+        let target_id = t.get("id").and_then(Value::as_str).unwrap_or("");
         // a thread of a linked machine: its page and context come from the mirror (net/farstore.rs), not from this hub's model
         let far = self.far().filter(|f| f.has(thread));
         let bot = if far.is_some() { crate::data::far_bot(self, thread) } else { crate::data::bot_chat(thread) }; // (a bot of a linked machine: its mirror's state says)
         if let Some(f) = &far {
+            let far_stamp = f.window_stamp(thread);
+            let far_key_opt = if let Some((ref store_path, stamp)) = far_stamp {
+                let wkey_ref = WindowPageKeyRef {
+                    store_path: store_path.as_path(),
+                    thread,
+                    before,
+                    bot,
+                    epoch: &self.epoch,
+                    target_kind,
+                    target_id,
+                    anchor_id,
+                    anchor_offset,
+                    stamp,
+                };
+                if let Some(hit) = window_page_cache_get(&wkey_ref) {
+                    let window = match hit.window.try_load_hot() {
+                        Some(w) => w,
+                        None => {
+                            let h = Arc::clone(&hit);
+                            tokio::task::spawn_blocking(prof_carry!(move || h.window.load())).await.ok()?
+                        }
+                    };
+                    let hot_page = hit.page_json.try_load_hot();
+                    promote_window(&hit, &window, hot_page.as_ref(), true);
+                    let page_source = match hot_page {
+                        Some(pj) => crate::present::thread::CachedPageSource::from_arc(pj),
+                        None => {
+                            let h = Arc::clone(&hit);
+                            crate::present::thread::CachedPageSource::lazy(hit.key.thread.clone(), move || {
+                                let pj = h.page_json.load();
+                                promote_window_page(&h, &pj);
+                                pj
+                            })
+                        }
+                    };
+                    return Some(WindowForOut {
+                        window,
+                        page_source,
+                        bb: hit.bb,
+                        fp_bb: hit.fp_bb,
+                        rows_fp: hit.rows_fp,
+                        page_size: hit.page_size,
+                        fold_boundary: hit.fold_boundary.clone(),
+                        sub_log_ready: None,
+                    });
+                }
+                Some(wkey_ref.to_owned())
+            } else {
+                None
+            };
             let page = f.page(thread, before, 32)?;
             let bb = if bot { self.backend_before(Some(f), thread, &page).await } else { false };
             let mut req = Map::with_capacity(3);
@@ -1523,9 +1742,31 @@ impl Hub {
             let page_size = pj["pageSize"].as_u64().unwrap_or(32).min(rows_len as u64) as usize;
             let fold_boundary = pj["foldBoundary"].as_str().map(str::to_string);
             let rows_fp = crate::present::thread::fingerprint_rows(pj["rows"].as_array().map(Vec::as_slice).unwrap_or(&[]), fp_bb);
+            let window_arc = Arc::new(w);
+            let pj_arc = Arc::new(pj);
+            if let Some(wkey) = far_key_opt {
+                let w_expanded = crate::json_budget::weight(&window_arc);
+                let pj_expanded = crate::json_budget::weight(&pj_arc);
+                let (window, page_json) = WindowValue::pair(&window_arc, w_expanded, &pj_arc, pj_expanded);
+                let cached = Arc::new(CachedWindowPage {
+                    key: wkey,
+                    window_expanded_bytes: w_expanded,
+                    expanded_bytes: w_expanded + pj_expanded,
+                    bytes: window.packed.bytes() + page_json.packed.bytes(),
+                    window,
+                    page_json,
+                    bb,
+                    fp_bb,
+                    rows_fp,
+                    page_size,
+                    fold_boundary: fold_boundary.clone(),
+                });
+                promote_window(&cached, &window_arc, Some(&pj_arc), false);
+                window_page_cache_put(cached);
+            }
             return Some(WindowForOut {
-                window: Arc::new(w),
-                page_source: crate::present::thread::CachedPageSource::from_arc(Arc::new(pj)),
+                window: window_arc,
+                page_source: crate::present::thread::CachedPageSource::from_arc(pj_arc),
                 bb,
                 fp_bb,
                 rows_fp,
@@ -1535,10 +1776,6 @@ impl Hub {
             });
         }
         let sub_key = crate::agents::bg::log(thread);
-        let anchor_id = p.get("anchor").and_then(|a| a.get("id")).and_then(Value::as_str).unwrap_or("");
-        let anchor_offset = p.get("anchor").and_then(|a| a.get("offset")).and_then(Value::as_u64);
-        let target_kind = t.get("kind").and_then(Value::as_str).unwrap_or("");
-        let target_id = t.get("id").and_then(Value::as_str).unwrap_or("");
         let (cached_hit, cache_key_opt, ents_snap_opt, sub_raw) = {
             let m = self.model().await;
             if !m.threads.contains_key(thread) { return None }
@@ -1804,9 +2041,11 @@ impl Hub {
         picker_agents: Option<(u64, std::sync::Arc<Value>)>,
         thread_entries: Option<crate::presenter::DeferredEntries>,
         viewer_mech: Option<crate::presenter::DeferredViewerMech>,
-        project_page: Option<(u64, std::sync::Arc<Value>)>,
+        project_page: Option<std::sync::Arc<crate::present::screen::DeferredProjectPage>>,
+        usage: Option<(u64, std::sync::Arc<Value>)>,
         window: Option<std::sync::Arc<Value>>,
         thread_parts: Option<crate::present::thread::DeferredThreadParts>,
+        enrich: Option<std::sync::Arc<EnrichPayload>>,
     ) -> Value {
         prof!("view.delta");
         let offered = p["viewDelta"]["version"] == json!(1);
@@ -1830,11 +2069,17 @@ impl Hub {
                 if let Some(vm) = viewer_mech.as_ref() {
                     crate::present::screen::hydrate_viewer_mech_in_place(sm, vm);
                 }
-                if let Some((_, pp)) = project_page.as_ref() {
+                if let Some(pp) = project_page.as_ref() {
                     crate::present::screen::hydrate_project_page_in_place(sm, pp.as_ref());
+                }
+                if let Some((_, u)) = usage.as_ref() {
+                    crate::present::screen::hydrate_usage_in_place(sm, u.as_ref());
                 }
                 if let Some(tp) = thread_parts.as_ref() {
                     crate::present::thread::hydrate_thread_parts_in_place(sm, tp);
+                }
+                if let Some(en) = enrich.as_ref() {
+                    en.hydrate_in_place(sm);
                 }
             }
             return result;
@@ -1850,13 +2095,17 @@ impl Hub {
         let body = Value::Object(body);
         let draft = p["session"]["drafts"][p["session"]["sel"].as_str().unwrap_or("")].as_str().unwrap_or("");
         let mut decoded = None;
-        let old = c.sent.iter().find(|s| s.token == base).and_then(|item| match &item.picture {
-            Picture::Current(pic) | Picture::Shell(pic, _) => Some(pic.as_ref()),
-            Picture::Previous(bytes) => {
-                decoded = SentPicture::thaw(bytes);
-                decoded.as_ref()
-            }
-        });
+        let old = if base.is_empty() {
+            None
+        } else {
+            c.sent.iter().find(|s| s.token == base).and_then(|item| match &item.picture {
+                Picture::Current(pic) | Picture::Shell(pic, _) => Some(pic.as_ref()),
+                Picture::Previous(bytes) => {
+                    decoded = SentPicture::thaw(bytes);
+                    decoded.as_ref()
+                }
+            })
+        };
         let mut meta = Map::with_capacity(4); meta.insert("version".into(), json!(1));
         let out = match old.and_then(|old_s| {
             let ctx = crate::delta::SnapDiffCtx {
@@ -1871,12 +2120,16 @@ impl Hub {
                 new_thread_entries: thread_entries.as_ref(),
                 old_viewer_mech: old_s.viewer_mech.as_ref(),
                 new_viewer_mech: viewer_mech.as_ref(),
-                old_project_page: old_s.project_page.as_ref().map(|(id, v)| (*id, v.as_ref())),
-                new_project_page: project_page.as_ref().map(|(id, v)| (*id, v.as_ref())),
+                old_project_page: old_s.project_page.as_deref(),
+                new_project_page: project_page.as_deref(),
+                old_usage: old_s.usage.as_ref().map(|(id, v)| (*id, v.as_ref())),
+                new_usage: usage.as_ref().map(|(id, v)| (*id, v.as_ref())),
                 old_window: old_s.window.as_deref(),
                 new_window: window.as_deref(),
                 old_thread_parts: old_s.thread_parts.as_ref(),
                 new_thread_parts: thread_parts.as_ref(),
+                old_enrich: old_s.enrich.as_deref(),
+                new_enrich: enrich.as_deref(),
             };
             crate::delta::diff_with_snaps(&old_s.body, &body, &ctx)
         }) {
@@ -1887,7 +2140,7 @@ impl Hub {
             }
             None if crate::delta::draft_is_long(draft) => {
                 let hydrated;
-                let whole_src = if snap.is_some() || picker_agents.is_some() || thread_entries.is_some() || viewer_mech.is_some() || project_page.is_some() || window.is_some() || thread_parts.is_some() {
+                let whole_src = if snap.is_some() || picker_agents.is_some() || thread_entries.is_some() || viewer_mech.is_some() || project_page.is_some() || usage.is_some() || window.is_some() || thread_parts.is_some() || enrich.is_some() {
                     let mut b = body.clone();
                     if let (Some(w), Some(bo)) = (window.as_deref(), b.as_object_mut()) {
                         if bo.contains_key("window") {
@@ -1907,11 +2160,17 @@ impl Hub {
                         if let Some(vm) = viewer_mech.as_ref() {
                             crate::present::screen::hydrate_viewer_mech_in_place(sm, vm);
                         }
-                        if let Some((_, pp)) = project_page.as_ref() {
+                        if let Some(pp) = project_page.as_ref() {
                             crate::present::screen::hydrate_project_page_in_place(sm, pp.as_ref());
+                        }
+                        if let Some((_, u)) = usage.as_ref() {
+                            crate::present::screen::hydrate_usage_in_place(sm, u.as_ref());
                         }
                         if let Some(tp) = thread_parts.as_ref() {
                             crate::present::thread::hydrate_thread_parts_in_place(sm, tp);
+                        }
+                        if let Some(en) = enrich.as_ref() {
+                            en.hydrate_in_place(sm);
                         }
                     }
                     hydrated = b;
@@ -1944,11 +2203,17 @@ impl Hub {
                         if let Some(vm) = viewer_mech.as_ref() {
                             crate::present::screen::hydrate_viewer_mech_in_place(sm, vm);
                         }
-                        if let Some((_, pp)) = project_page.as_ref() {
+                        if let Some(pp) = project_page.as_ref() {
                             crate::present::screen::hydrate_project_page_in_place(sm, pp.as_ref());
+                        }
+                        if let Some((_, u)) = usage.as_ref() {
+                            crate::present::screen::hydrate_usage_in_place(sm, u.as_ref());
                         }
                         if let Some(tp) = thread_parts.as_ref() {
                             crate::present::thread::hydrate_thread_parts_in_place(sm, tp);
+                        }
+                        if let Some(en) = enrich.as_ref() {
+                            en.hydrate_in_place(sm);
                         }
                     }
                     meta.insert("base".into(), json!("")); meta.insert("token".into(), json!(token));
@@ -1958,7 +2223,7 @@ impl Hub {
             }
         };
         keep_sent(&mut c.sent, SentBody { token, picture: Picture::Current(Box::new(SentPicture {
-            body, snap, snap_bots_in_body, inv_id, picker_agents, thread_entries, viewer_mech, project_page, window, thread_parts
+            body, snap, snap_bots_in_body, inv_id, picker_agents, thread_entries, viewer_mech, project_page, usage, window, thread_parts, enrich
         })) }, base);
         out
     }
@@ -2186,6 +2451,95 @@ mod nohelper_tests {
         assert_eq!(v4["calls"], oracle(&h).await);
         assert_eq!(v4["calls"]["c1"]["end"], json!("completed"));
         assert_eq!(v4["calls"]["c1"]["tokens"], json!(1234));
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn far_window_for_cache_hit_invalidation_and_bench() {
+        use crate::net::far::Item;
+        use crate::net::farstore::FarStore;
+        use std::time::Instant;
+
+        let _cache_guard = WINDOW_CACHE_TEST.lock().await;
+        let home = crate::plat::tmp::dir("far-window-cache");
+        let cfg = crate::hub::Cfg {
+            home: home.to_path_buf(),
+            version: "0.1.0".into(),
+            commit: "c".into(),
+            listen: "127.0.0.1:0".into(),
+            os: "linux".into(),
+            arch: "x64".into(),
+        };
+        let h = Hub::start(cfg, std::sync::Arc::new(crate::presenter::Canned { reply: json!({}) })).await.unwrap();
+        let fs = FarStore::open(&home).unwrap();
+        let mut items = vec![
+            Item { n: 1, c: json!({"$":"ProjectCreated","id":"p1","title":"P","root":"/tmp","at":1}) },
+            Item { n: 2, c: json!({"$":"ThreadCreated","id":"t1","project":"p1","title":"Far T","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":1}) },
+        ];
+        for i in 0..40u64 {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            items.push(Item {
+                n: 3 + i,
+                c: json!({"$":"MessagePosted","thread":"t1","msg":format!("fm{i}"),"role":role,"text":format!("far message {i}"),"at":10 + i}),
+            });
+        }
+        fs.take("L1", "ep1", 0, 42, &items).unwrap();
+        h.set_far(fs.clone());
+        clear_window_page_cache_for_test();
+
+        let req = json!({"target": {"kind": "thread", "id": "L1~t1"}});
+        // 1. Cold miss populates WINDOW_PAGE_CACHE
+        let s0 = fs.cache_stats();
+        let w1 = h.window_for(&req, 0, Some("L1~t1")).await.unwrap();
+        let s1 = fs.cache_stats();
+        assert_eq!(s1.misses - s0.misses, 1, "cold far window_for must read FarStore::page once");
+
+        // 2. Warm hit skips FarStore::page completely (0 hits & 0 misses on FarStore)
+        let w2 = h.window_for(&req, 0, Some("L1~t1")).await.unwrap();
+        let s2 = fs.cache_stats();
+        assert_eq!(s2, s1, "warm far window_for must hit WINDOW_PAGE_CACHE without calling FarStore::page");
+        assert_eq!(*w1.window, *w2.window);
+        assert_eq!(w1.rows_fp, w2.rows_fp);
+
+        // 3. New message via FarStore::take invalidates stamp immediately
+        fs.take("L1", "ep1", 42, 43, &[Item {
+            n: 43,
+            c: json!({"$":"MessagePosted","thread":"t1","msg":"fm_new","role":"assistant","text":"brand new far reply","at":100}),
+        }]).unwrap();
+        let w3 = h.window_for(&req, 0, Some("L1~t1")).await.unwrap();
+        assert_ne!(w3.rows_fp, w2.rows_fp, "new far message must invalidate far window_for cache");
+        assert!(w3.window.to_string().contains("fm_new"), "updated far window must include new message");
+
+        // 4. Epoch reset invalidates via unique mirror cache_key_path even with identical line count
+        fs.take("L1", "ep2", 0, 3, &[
+            Item { n: 1, c: json!({"$":"ProjectCreated","id":"p1","title":"P","root":"/tmp","at":1}) },
+            Item { n: 2, c: json!({"$":"ThreadCreated","id":"t1","project":"p1","title":"Far T","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":1}) },
+            Item { n: 3, c: json!({"$":"MessagePosted","thread":"t1","msg":"fm_ep2","role":"user","text":"epoch 2","at":200}) },
+        ]).unwrap();
+        let w_ep2 = h.window_for(&req, 0, Some("L1~t1")).await.unwrap();
+        assert!(w_ep2.window.to_string().contains("fm_ep2"), "epoch reset must invalidate far window_for cache");
+
+        // 5. Microbenchmark: 100 calls uncached (clearing cache each time) vs 100 cached calls
+        let iters = 100usize;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            clear_window_page_cache_for_test();
+            let _ = h.window_for(&req, 0, Some("L1~t1")).await.unwrap();
+        }
+        let uncached_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        let _ = h.window_for(&req, 0, Some("L1~t1")).await.unwrap();
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let _ = h.window_for(&req, 0, Some("L1~t1")).await.unwrap();
+        }
+        let cached_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        eprintln!(
+            "BENCH view.window_for (far thread, {iters} calls): uncached={uncached_ms:.3} ms | cached={cached_ms:.3} ms ({:.1}x faster)",
+            uncached_ms / cached_ms.max(0.0001)
+        );
+        assert!(cached_ms < uncached_ms, "cached far window_for must be faster than uncached");
 
         let _ = std::fs::remove_dir_all(&home);
     }

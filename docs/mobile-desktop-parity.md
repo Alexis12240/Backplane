@@ -34,7 +34,7 @@ Status: **done** (built and driven on the emulator), **built** (iOS: compiled on
 | Viewer tab: Schematic, 3D (the board's model, orbit) | done | **done** (driven) | built | |
 | Viewer tab: Mech (STEP parts, orbit) | done | **done** (driven: bracket.step) | built | needs console FreeCAD on the hub (see below) |
 | Viewer tab: Files (browse, image, PDF, text, Markdown; board/schematic/STEP open in their tab) | done | **done** (driven) | built | `files.entries`, `/files/get` |
-| Viewer tab: Browser (frame, take over, tap = click, address, back, forward, reload, drag = scroll, key field and key row, hand back) | done | **done** (driven: see the live row) | **code** (compiled on the Mac, `BrowserInput` unit-tested there; not run in a simulator) | `BrowserInput.kt`/`.swift`, one table `test/mobile/browser_input_cases.json` |
+| Viewer tab: Browser (frame, input takes over, tap = click, address, back, forward, reload, drag = scroll, key field and key row, handed back when idle) | done | **done** (driven: see the live row) | **code** (compiled on the Mac, `BrowserInput` unit-tested there; not run in a simulator) | `BrowserInput.kt`/`.swift`, one table `test/mobile/browser_input_cases.json` |
 | Viewer tab: Split (schematic, board, 3D; stacked, side by side in landscape) | done | **done** (driven: three panes drawn) | built | `viewer.watch split` |
 | Viewer tab: Diff (unified, + green, - red) | done | **done** (driven: a change made after the first turn shows) | built | `viewer.diff` |
 | Viewer tab: Review (Checks with the checklist, BOM, Comments: add, resolve) | done | **done** (driven: DRC findings and the checklist, a comment added and resolved) | built | `review.*`; Release page: gap |
@@ -50,7 +50,7 @@ Status: **done** (built and driven on the emulator), **built** (iOS: compiled on
 - Hub: Rust `backplane-hub` built here (`cargo build --profile fast`, own target dir), seeded by `scripts/mobile/data-hub.sh` (a project, threads, a bot, a room; stand-in agent).
   `cargo test --profile fast --bin backplane-hub -- data:: notify_for turn_start capabilities`: 12 pass (two new: additions, notify). `bun test/mobile/data_protocol.mjs`: 20 checks pass (base, additions, picture round trip).
 - Android: `scripts/mobile/android-e2e.sh` on the API 34 emulator drives the UI through uiautomator and asserts at every step (pair → search → pin → rename → model picker → settle → mention popup → ask approve → bot thread → room post → add project → attach and send a picture → background notification → Improvements → a thread started). "all steps passed"; screenshots `build/mobile/shots/e2e-*.png`.
-- iOS: `scripts/mobile/ios-check.sh` rsyncs `mobile/ios` to its own folder on hs-mac-mini and runs xcodebuild (Debug simulator, `-DDATA_APP`): the build succeeds and the new views are in the binary. Nothing was run in the simulator.
+- iOS: `scripts/mobile/ios-check.sh` rsyncs `mobile/ios` to its own folder on the macOS builder and runs xcodebuild (Debug simulator, `-DDATA_APP`): the build succeeds and the new views are in the binary. Nothing was run in the simulator.
 - Hub bugs found by driving it: the agents' `turn.start` ignored `attachments`/`agentText` (a picture was never in the history); a model chosen within a provider was not what `thread_json` showed (ModesSet, not ProviderSet); a hub entry without an id crashed the Android list (now keyed by position).
 
 ## Not tested

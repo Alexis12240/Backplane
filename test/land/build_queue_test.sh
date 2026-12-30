@@ -58,8 +58,9 @@ bad_job() ( new bad; hold slot.0 11; hold boat.0 3   # a job no box can take goe
   q bad 3 BUILD_SLOTS=1 BQ_OFFLOAD=1 BQ_OFFLOAD_AFTER=0; sleep 0.5; q good 0.1 BUILD_SLOTS=0 BQ_OFFLOAD=1 BQ_OFFLOAD_AFTER=0
   o=$(order 1); [ "$o" = "good boat," ] || fail "a bad job blocks the box: $o"
   o=$(order 2); [ "$o" = "good boat,bad local," ] || fail "the bad job never ran here: $o"; [ -z "$(ls "$d" | grep line)" ] || fail "it runs and still stands in line: $(ls "$d" | grep line)" )
-unfair() ( new unfair; hold slot.0 1.5; hold slot.1 60   # BQ_FAIR=0 waits in no line; the main builder neither
-  q a 0.1 BUILD_SLOTS=1; q free 0.1 BUILD_SLOTS=2 BQ_FAIR=0; q main 0.1 BUILD_SLOTS=1 BQ_MAIN=1; sleep 0.8
+unfair() ( new unfair; hold slot.0 4; hold slot.1 60   # BQ_FAIR=0 waits in no line; the main builder neither
+  q a 0.1 BUILD_SLOTS=1; q free 0.1 BUILD_SLOTS=2 BQ_FAIR=0; q main 0.1 BUILD_SLOTS=1 BQ_MAIN=1
+  for ((i = 0; i < 80; i++)); do [ "$(ls "$d" | grep -c '^line')" = 1 ] && grep -q 'place ' "$d/a.log" 2>/dev/null && break; sleep 0.05; done
   [ "$(ls "$d" | grep -c '^line')" = 1 ] || fail "tickets: $(ls "$d")"
   o=$(order 3); for j in a free main; do case "$o" in *"$j local"*) ;; *) fail "$j never ran: $o";; esac; done )
 gone() ( new gone; hold slot.0 4   # a waiter killed outright holds nobody up; one that gives up says so (75) and leaves no ticket
@@ -81,7 +82,12 @@ main_waits() ( loop_up mainwaits; hold slot.0 2; hold slot.1 5; lane a 1; sleep 
   o=$(order 2); [ "$o" = "m local,a local," ] && [ -z "$(ended)" ] || fail "the other slot is not the lanes' once main is in: $o ended: $(ended)" )
 main_idle() ( loop_up mainidle; for i in 1 2 3; do lane "j$i" 0.7 $BOX; done; o=$(order 3); [ "$(ended | tr -cd , | wc -c)" -ge 2 ] || fail "lanes took the slot kept for main: $o ended: $(ended)"
   echo "0 1999999999.5" > "$d/main.slot"; lane a 1.5 $BOX; order 4 > /dev/null; lane b 0.1 $BOX; order 5 > /dev/null; case "$(ended)" in *a,*) ;; *) fail "what a dead main left counts: $(ended)";; esac )
-main_over() ( loop_up mainover; hold slot.1 1; main m 2.5; sleep 1.5; lane a 4 $BOX; sleep 0.5; lane b 0.1 $BOX; sleep 2; main m2 0.1   # main ends in slot 0 while a lane sits in slot 1: slot 0 is kept for the next main
+main_over() ( loop_up mainover; hold slot.1 1; main m 2.5   # main ends in slot 0 while a lane sits in slot 1: slot 0 is kept for the next main
+  [ "$(order 1)" = "m local," ] || fail "m did not start first: $(cat "$d/order")"
+  lane a 6 $BOX; [ "$(order 2)" = "m local,a local," ] || fail "a did not start beside m: $(cat "$d/order")"
+  lane b 0.1 $BOX
+  for ((i = 0; i < 100; i++)); do case "$(ended)" in *m,*) break;; esac; sleep 0.05; done
+  main m2 0.1
   o=$(order 4); [ "$o" = "m local,a local,m2 local,b local," ] || fail "the lanes held both slots: $o"; [[ "$(ended)" == m,m2,a,* ]] || fail "ended: $(ended)" )
 no_box() ( loop_up nobox; lane a 2.5; sleep 0.3; lane b 4 $BOX Q_NOBOX=1; sleep 0.3; lane c 0.1; sleep 0.3   # no box for these, main idle: both slots are the lanes', and no third runs
   o=$(order 2); [ "$o" = "a local,b local," ] && [ -z "$(ended)" ] || fail "two lanes do not run at once: $o ended: $(ended)"; main m 2.5; sleep 0.5; lane e 0.1
@@ -91,7 +97,22 @@ main_fits() ( loop_up mainfits; w="BQ_FIT_MB=24342 BQ_SLICE_DIR=$d/none"; lane b
 old_head() ( loop_up oldhead; hold slot.1 1; main m 4; sleep 1.5; sleep 30 & p=$!; pids+=($p); : > "$d/line.5.$p.$(bq_start "$p")"   # an older worktree's ticket (no weight) sees slot 0 only
   lane a 1 BQ_FIT_MB=24342 BQ_JOB_MB=3000 BQ_SLICE_DIR="$d/none"; o=$(order 2); [ "$o" = "m local,a local," ] && [ -z "$(ended)" ] || fail "an old ticket holds up slot 1: $o ended: $(ended)"
   sleep 3; lane b 0.1 BQ_FIT_MB=24342 BQ_JOB_MB=3000 BQ_SLICE_DIR="$d/none"; sleep 1.5; o=$(order 2); [ "$o" = "m local,a local," ] || fail "an old ticket was passed for a slot it can use: $o" )
-all="first_come newcomer no_block boat_only box_turns bad_job unfair gone main_low main_high main_waits main_idle main_over no_box main_fits old_head"; run=(${*:-$all}); jobs=(); bad=0
+bpt_rm_safe() ( new bptrm; local out="$d/outside" t l err mb d2 ro; mkdir -p "$out"; echo keep > "$out/keep.txt"
+  t=$(BPT_BASE="$d" bpt_new); mkdir -p "$t/ro"; echo x > "$t/ro/f"; chmod 0500 "$t/ro"; ln -s "$out" "$t/link-out"
+  bpt_rm "$t" && [ ! -e "$t" ] && [ "$(cat "$out/keep.txt")" = keep ] || fail "real dir + ro child + inner link"
+  ln -s "$out" "$d/top-link"; ln -s "$d/nonexistent" "$d/broken-link"; echo plain > "$d/plain"
+  for l in "$d/top-link" "$d/broken-link"; do ! err=$(bpt_rm "$l" 2>&1) && case "$err" in *"refusing symlink"*) ;; *) false;; esac || fail "symlink not refused: $l: $err"; done
+  [ "$(cat "$out/keep.txt")" = keep ] || fail "symlink target touched"
+  ! err=$(bpt_rm "$d/plain" 2>&1) && case "$err" in *"refusing non-directory"*) ;; *) false;; esac && [ -f "$d/plain" ] || fail "non-dir not refused: $err"
+  if [ "$(id -u)" != 0 ]; then ro="$d/ro-parent"; mkdir -p "$ro/victim"; echo x > "$ro/victim/a"; chmod 0500 "$ro"
+    ! err=$(bpt_rm "$ro/victim" 2>&1) && case "$err" in *"bpt_rm: failed to remove"*) ;; *) false;; esac && [ -d "$ro/victim" ] || { chmod 0700 "$ro"; fail "failed removal not reported: $err"; }
+    chmod 0700 "$ro"; fi
+  mb="$d/mockbin"; mkdir -p "$mb"
+  printf '#!/bin/bash\ncase "$1" in --help) echo "rm: illegal option -- -" >&2; exit 64;; esac\nprintf "%%s\\n" "$*" > "%s/rm-args"\nexec /bin/rm -rf "${@: -1}"\n' "$d" > "$mb/rm"
+  chmod +x "$mb/rm"; d2="$d/bsd-case"; mkdir -p "$d2"; echo hi > "$d2/f"
+  PATH="$mb:$PATH" bpt_rm "$d2" && [ ! -e "$d2" ] || fail "bsd mock rm failed"
+  case "$(cat "$d/rm-args")" in *"-rf -x -- $d2"*) ;; *) fail "bsd -x not chosen: $(cat "$d/rm-args")";; esac )
+all="first_come newcomer no_block boat_only box_turns bad_job unfair gone main_low main_high main_waits main_idle main_over no_box main_fits old_head bpt_rm_safe"; run=(${*:-$all}); jobs=(); bad=0
 for c in "${run[@]}"; do ( trap 'for p in ${pids[@]+"${pids[@]}"}; do kill "$p" 2>/dev/null || :; done' EXIT; pids=(); $c ) & jobs+=($!); done
 for i in "${!run[@]}"; do if wait "${jobs[$i]}"; then echo "build_queue: ${run[$i]} ok"; else echo "build_queue: ${run[$i]} FAILED"; bad=1; fi; done
 [ "$bad" = 0 ] && echo "build_queue_test: all passed"; exit "$bad"

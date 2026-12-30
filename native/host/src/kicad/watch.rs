@@ -1292,8 +1292,8 @@ impl Plots {
             };
             if file.is_empty() { return }
             if native() {
-                let f = file.clone();
-                let Ok(Ok(t)) = tokio::task::spawn_blocking(move || std::panic::catch_unwind(|| plotread::tree(&f))).await else { return };
+                let (f, r) = (file.clone(), root.clone());
+                let Ok(Ok(t)) = tokio::task::spawn_blocking(move || std::panic::catch_unwind(|| plotread::tree_in(&f, &r))).await else { return };
                 if hub.push(client, json!({"t":"sheets","root":root,"slot":slot,"gen":gen.to_string(),"rows":t.rows,"boxes":t.boxes,"ids":t.ids,"top":t.top,"refs":t.refs})) { if let Some((k, v)) = mark { me.st.lock().unwrap().sheet_sent.insert(k, v); } }
                 return
             }
@@ -1465,7 +1465,7 @@ pub fn board_under_root(root: &str, board: &str) -> bool {
 }
 
 impl RpcHandler for KicadRpc {
-    fn methods(&self) -> &'static [&'static str] { &["kicad.redline", "kicad.watch", "kicad.watch.set", "kicad.refine", "kicad.big", "kicad.resync", "kicad.info", "kicad.warm", "kicad.probe", "kicad.open", "sexcrandr.open", "sexcrandr.pane", "kicad.install", "kicad.optimize", "viewer.state", "history.steps"] }
+    fn methods(&self) -> &'static [&'static str] { &["kicad.redline", "kicad.watch", "kicad.watch.set", "kicad.refine", "kicad.big", "kicad.resync", "kicad.info", "kicad.warm", "kicad.probe", "kicad.open", "sexcrandr.open", "sexcrandr.pane", "kicad.install", "kicad.install.cancel", "kicad.optimize", "viewer.state", "history.steps"] }
     fn call<'a>(&'a self, hub: &'a Arc<Hub>, who: &'a Caller, id: &'a Value, method: &'a str, p: &'a Value) -> Fut<'a, Vec<Value>> {
         Box::pin(async move {
             let s = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("").to_string();
@@ -1577,6 +1577,10 @@ impl RpcHandler for KicadRpc {
                     Ok(what) => vec![json!({"t":"reply","id":id,"ok":true,"result":{"started":what}})],
                     Err(why) => vec![json!({"t":"reply","id":id,"ok":false,"error":why})],
                 },
+                "kicad.install.cancel" => {
+                    let cancelled = super::install::cancel(hub).await;
+                    vec![json!({"t":"reply","id":id,"ok":true,"result":{"cancelled":cancelled}})]
+                }
                 "history.steps" => vec![json!({"t":"reply","id":id,"ok":true,"result": super::histsteps::steps(hub, &s("thread"), &s("kind"), &s("file")).await})],
                 "viewer.state" => { // the client says what its viewer shows (the thread is the raw id)
                     viewer_report_from(who.client, &s("thread"), p.get("state").cloned().unwrap_or(Value::Null));
@@ -2316,6 +2320,13 @@ mod tests {
         for far in [json!({"project":"L1~p1"}), json!({"thread":"L1~t1","project":rx}), json!({"project":rx,"on":"L1"}), json!({"project":rx,"remote":{"link":"L1","project":"p1"}})] { assert_eq!(asks("editor.kicad.attach", far.clone()).await, None, "{far}") }
         for (m, p) in [("editor.kicad.attach", json!({"project":format!("{ry}/b.kicad_pro")})), ("kicad.info", json!({"key":format!("0|{rx}|")})), ("files.list", json!({"thread":"t1"})), ("editor.kicad.attach", json!({"project":"/nobody/knows.kicad_pro"}))] {
             assert_eq!(asks(m, p).await, None, "{m}") }
+        // a local folder whose path contains "~" (e.g. Windows 8.3 RUNNER~1 or my~board) is still guarded, not treated as a far id
+        let tilde = crate::plat::tmp::dir("editor-my~board"); let rt = tilde.to_string_lossy().into_owned();
+        hub.commit(&json!({"$":"ProjectCreated","id":"p3","title":"p3","root":rt,"at":3})).await.unwrap();
+        let qt = crate::files::reach::tests::silence(&rt);
+        assert_eq!(asks("editor.kicad.attach", json!({"project":format!("{rt}/b.kicad_pro")})).await, Some(crate::files::reach::Silent(rt.clone())), "tilde path");
+        assert_eq!(asks("mgmt.bom.edit", json!({"project":rt})).await, Some(crate::files::reach::Silent(rt.clone())), "tilde bom");
+        drop(qt);
         drop(quiet); while crate::files::reach::ask(&rx).await.is_err() { tokio::time::sleep(Duration::from_millis(5)).await } assert_eq!(asks("mgmt.watch", json!({"project":rx})).await, None);
         // what it costs a request whose folder is there: BP_REACH_ROUNDS=2000 with --nocapture says it
         let rounds: usize = std::env::var("BP_REACH_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(100); let one = json!({"project":format!("{ry}/b.kicad_pro")});

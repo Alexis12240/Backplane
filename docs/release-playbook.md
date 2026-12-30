@@ -2,12 +2,19 @@
 
 This page comes from docs/release-retro-0.16.0.md. Times are relative to the planned tag time, T. A few steps depend on changes still awaiting the person's approval (see the retro's "Approve to implement" list). Those are marked *(pending)*.
 
+## Telemetry is required for publication
+
+- Publish Backplane through `release.yml` for stable and prerelease tags or through `nightly.yml` for scheduled and manual nightlies. The build requires both Actions secrets, `BACKPLANE_TELEMETRY_KID` and `BACKPLANE_TELEMETRY_KEY`. See [telemetry configuration](telemetry.md#endpoint-key-and-builds).
+- Each native runner checks the packaged hub and a signed loopback send. Before publication, the workflow verifies the signed manifest, the exact target set, the telemetry marker in each native hub, and the nested archives in the legacy bundles. Only nightlies support `linux` and `linux-x64` subsets.
+- Run `scripts/release-dispatch.sh watch RUN_ID` through completion. A failed check stops the release. Fix the inputs and rebuild. Never publish local archives or promote a dry run. Only direct `release.yml` dry runs skip the telemetry gates.
+- To repeat the offline check on staged files before the nightly manifest rename, run `python3 scripts/backplane-verify-release-assets.py DIR --version VERSION --expected-commit SHA --platforms all`. Use the version without the leading `v`, the full commit SHA and the exact platform selection.
+
 ## T-48 h: decide the scope
 
 - [ ] **Write down the release bar once**: the platforms, the gate list below and the known-issue policy. Get the person's OK on it. Any change to the bar later goes in writing, with what it costs in time.
 - [ ] **The Backplane release doesn't wait for a new KiCad.** It ships on the KiCad pins already on main. A new KiCad (bp.N) ships on its own schedule and reaches installs through `kicad-pins.yml` (one `gh workflow run` per platform, docs/kicad-pins.md), with no Backplane point release needed. Hubs that read the feed (the first release after 0.16.1 and later) take it within 6 h. Bumping the compiled pins (`scripts/kicad-pin.py`) is an ordinary change, made whenever convenient.
 - [ ] **Credentials go in the vault now:** the Claude and OpenAI test tokens, plus anything else the gate rows need.
-- [ ] **Machines are ready:** ≥100 GB free on this desktop, ≥40 GB on the Mac mini, ≥30 GB on h@backplane and bp-win. Inotify `max_user_instances` is at least 1024 (put it in `sysctl.d`). Boat is signed in. bp-win's auto-shutdown is suspended for the release window, and its idle watchdog held (`scripts/winvm/winvm-hold.sh bp-win 6h`; [winbuild-vm.md](winbuild-vm.md)). *(pending: #10)*
+- [ ] **Machines are ready:** ≥100 GB free on the primary build workstation, ≥40 GB on the macOS builder, ≥30 GB on remote Linux and Windows builders. Inotify `max_user_instances` is at least 1024 (put it in `sysctl.d`). Boat is signed in. Windows VM auto-shutdown is suspended for the release window, and its idle watchdog held (`scripts/winvm/winvm-hold.sh bp-win 6h`; [winbuild-vm.md](winbuild-vm.md)). *(pending: #10)*
 
 ## T-24 h: cut and freeze
 
@@ -27,7 +34,7 @@ This page comes from docs/release-retro-0.16.0.md. Times are relative to the pla
 | An update from the previous release offers X.Y and restarts into it | ✓ | ✓ | ✓ |
 
 - **Green platforms are locked.** Once a platform passes on a candidate, it isn't rerun unless code for that platform changed. Say so in the candidate's message.
-- On the Mac mini, GUI rows run only in the isolated test user or VM, never in the person's session. Screenshots are cropped to our windows. *(pending: #9)*
+- On the macOS builder, GUI rows run only in the isolated test user or VM, never in an interactive session. Screenshots are cropped to our windows. *(pending: #9)*
 
 ## The full suites: the release-candidate pass
 
@@ -36,7 +43,7 @@ A merge runs only the fast gate (`scripts/land-gate.sh`: `cargo check --all-targ
 | Suite | How | Where |
 |---|---|---|
 | The hub's Windows tests | `scripts/land-windows.sh` from the candidate's checkout (`ci.yml`'s windows-latest set: `ci-hub-windows-filter.sh`, `--retries 1`; a failure not in `scripts/land-windows-known.txt` blocks) | bp-winbuild (bp-win only while `bp-win-ui` is free) |
-| macOS builds and tests | `scripts/mac-build.sh`, `scripts/mac-hub-build.sh` | hs-mac-mini, under `mac-heavy` |
+| macOS builds and tests | `scripts/mac-build.sh`, `scripts/mac-hub-build.sh` | macOS builder, under `mac-heavy` |
 | Linux full gate, e2e suites included | `scripts/dev-build.sh --gate --no-cut` (all crates, e2e and smoke) | a Boat box |
 | The size matrix ([docs/e2e/SIZES.md](e2e/SIZES.md)): every screen at every monitor and tiled size in `sizes.json`, at 80, 100, 125 and 160 % text (every text size at 1280×720 and 1920×1080) | `scripts/e2e-sizes.sh OUT`, no `--quick`; then look at `OUT/contact-*.png` | a Boat box |
 | The screenshot suites | `test/viewers`, the rail scorer; `bun web/test/reply-bubble-e2e.mjs` and `bun web/test/ask-wrap-e2e.mjs` (the web client's chat at narrow, zoomed and wide pages) | a Boat box |

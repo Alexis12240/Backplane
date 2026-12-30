@@ -285,7 +285,7 @@ enum SettingsCatalog {
         // Notifications (extensible for sibling notifications swarm)
         list += [
             SettingsSearchEntry(.notifications, "alerts", "Alerts on this phone", subtitle: "Push notifications on this device", keywords: ["alerts", "push", "mute", "notifications", "dnd"]),
-            SettingsSearchEntry(.notifications, "sound", "Alert sound", subtitle: "Play chime for incoming alerts", keywords: ["sound", "chime", "audio", "ringtone", "test sound"]),
+            SettingsSearchEntry(.notifications, "sound", "Alert sound", subtitle: "Play chime for incoming alerts", keywords: ["sound", "chime", "audio", "ringtone", "test sound", "volume", "ding", "loud", "quiet"]),
             SettingsSearchEntry(.notifications, "haptics", "Haptics", subtitle: "Tactile feedback on taps", keywords: ["haptics", "vibrate", "vibration", "taptic"]),
             SettingsSearchEntry(.notifications, "quiet", "Quiet hours", subtitle: "Mute alerts during scheduled hours", keywords: ["quiet", "dnd", "do not disturb", "sleep", "schedule", "urgent", "timezone"]),
         ]
@@ -311,7 +311,7 @@ enum SettingsCatalog {
         // Voice
         if cap.voice {
             list += [
-                SettingsSearchEntry(.voice, "dictation", "Speech to text", subtitle: "Voice dictation and microphone", keywords: ["voice", "dictation", "mic", "microphone", "speech", "transcribe", "whisper", "always on"]),
+                SettingsSearchEntry(.voice, "dictation", "Speech to text", subtitle: "Voice dictation and microphone", keywords: ["voice", "dictation", "mic", "microphone", "speech", "transcribe", "whisper", "always on", "auto-send", "auto send", "autosend"]),
                 SettingsSearchEntry(.voice, "voice-adv", "Voice dictionary & commands", subtitle: "Custom terms and silence tuning", keywords: ["dictionary", "learned fixes", "eagerness", "silence", "voice commands", "advanced"], inAdvanced: true),
             ]
         }

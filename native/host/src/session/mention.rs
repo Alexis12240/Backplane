@@ -26,7 +26,7 @@ pub fn set_models_value(f: fn() -> std::sync::Arc<Value>) { let _ = MODELS_VAL.s
 #[path = "machine_mention.rs"]
 mod machine;
 pub use machine::{MachineRow, set_machines, machine_choices, scoped_choices, MachineMatch, machine_match, initial_scope, assigned, bind_forward, received_targets};
-pub(crate) use machine::machines_arc;
+pub(crate) use machine::{machines_arc, machines_ptr};
 
 /// The active token byte range `(start, end)` ending at `caret`.
 pub fn token_range_at(draft: &str, caret: usize) -> (usize, usize) { super::super::slash::token_range_at(draft, caret) }
@@ -209,8 +209,19 @@ pub fn about(st: &State, id: &str, plain: String) -> String {
     st.pebble.summary(id).map_or(plain, str::to_string)
 }
 
+// Reference pills and suggestions are optional. Catch inside the presenter, before a panic
+// can unwind through the timeline lock or turn the entire view into PRESENTER_UNAVAILABLE.
+// Keep this boundary narrow. It must never wrap action dispatch or a state change.
+pub(crate) fn try_refs<T>(build: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(build)).ok()
+}
+
 /// The popup rows for the draft in thread `here` at `caret`: `{word, label, desc}` each; empty unless the token at `caret` is a sigil word with something to offer.
 pub fn rows_at(st: &State, here: &str, draft: &str, caret: usize) -> Vec<Value> {
+    try_refs(|| popup_rows(st, here, draft, caret)).unwrap_or_default()
+}
+
+fn popup_rows(st: &State, here: &str, draft: &str, caret: usize) -> Vec<Value> {
     prof!("sigil.rows");
     let (tok_start, tok_end) = token_range_at(draft, caret);
     let tok = &draft[tok_start..tok_end];
@@ -313,6 +324,12 @@ pub fn models_catalog_arc() -> std::sync::Arc<Value> {
     std::sync::Arc::new(serde_json::from_str(&raw).unwrap_or(Value::Null))
 }
 
+/// O(1) identity pointer of the current `MODELS_VAL` catalog snapshot, or `0` if only the
+/// uncached `MODELS` fallback is registered.
+pub(crate) fn models_catalog_ptr() -> usize {
+    MODELS_VAL.get().map_or(0, |f| std::sync::Arc::as_ptr(&f()) as usize)
+}
+
 /// Parses the hub's current models catalog (`MODELS`) once as a JSON `Value`.
 pub fn models_catalog() -> Value {
     (*models_catalog_arc()).clone()
@@ -322,8 +339,8 @@ pub fn models_catalog() -> Value {
 pub fn model_refs_in_catalog(text: &str, all: &Value) -> Vec<Value> {
     let words = sigil_words(text);
     if !words.iter().any(|w| w.starts_with('&')) { return vec![] }
-    words.into_iter().filter(|w| w.starts_with('&')).filter_map(|w| {
-        resolve_model(all, &w[1..]).map(|label| json!({"word": w, "kind": "model", "id": "", "label": label}))
+    words.into_iter().filter_map(|w| {
+        resolve_model(all, w.strip_prefix('&')?).map(|label| json!({"word": w, "kind": "model", "id": "", "label": label}))
     }).collect()
 }
 
@@ -362,7 +379,9 @@ pub fn give_hits(text: &str, threads: &[(String, String)], projects: &[(String, 
     }
     let mut out: Vec<(char, String, String)> = vec![];
     for w in words {
-        let (sig, rest) = (w.chars().next().unwrap(), w[1..].to_ascii_lowercase());
+        let mut chars = w.chars();
+        let Some(sig) = chars.next() else { continue };
+        let rest = chars.as_str().to_ascii_lowercase();
         let hit = match sig {
             '>' => th_by_slug.get(&rest).and_then(|v| v.first()).copied().or_else(|| {
                 let (base, tail) = rest.rsplit_once('-')?;
@@ -388,8 +407,15 @@ pub struct RefIndex<'a> {
     machines: std::sync::Arc<Vec<MachineRow>>,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_REF_LOOKUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl<'a> RefIndex<'a> {
     pub fn new(st: &'a State) -> Self {
+        #[cfg(test)]
+        assert!(!FAIL_REF_LOOKUP.get(), "injected reference lookup failure");
         Self { st, all: models_catalog_arc(), machines: machines_arc() }
     }
 
@@ -407,7 +433,9 @@ impl<'a> RefIndex<'a> {
         let mut out = vec![];
         let mut on = initial_scope(text, |w| machine_match(&self.machines, w));
         for w in words {
-            let (sig, rest) = (w.chars().next().unwrap(), &w[1..]);
+            let mut chars = w.chars();
+            let Some(sig) = chars.next() else { continue };
+            let rest = chars.as_str();
             if sig == '~' {
                 let tag = machine_match(&self.machines, w);
                 if !matches!(tag, MachineMatch::NotTag) { on = tag }
@@ -466,7 +494,7 @@ pub fn has_external_ref_candidate(text: &str) -> bool {
         let mut cs = w.chars();
         match cs.next() {
             Some('~') => {
-                let rest = &w[1..];
+                let rest = cs.as_str();
                 if rest.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
                     && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
                 {
@@ -474,7 +502,7 @@ pub fn has_external_ref_candidate(text: &str) -> bool {
                 }
             }
             Some('&') => {
-                let rest = &w[1..];
+                let rest = cs.as_str();
                 if let Some((pr, m)) = rest.split_once('/') {
                     if !pr.is_empty()
                         && !m.is_empty()
@@ -504,8 +532,46 @@ pub fn refs_plain(st: &State, text: &str) -> Vec<Value> {
     if !has_ref_word(text) { return vec![] }
     RefIndex::new(st).refs_plain(text)
 }
-/// Whether `text` has a word `refs_in` reads at all (`@bot`, `>thread`, `%project`, `#room`, `&model`, `~machine`): the state is only looked through then.
-pub fn has_ref_word(text: &str) -> bool { has_ref_sigil(text) && !sigil_words(text).is_empty() }
+/// Whether a trimmed word `w` can ever resolve in `RefIndex::refs_with`.
+/// Rejects code/prose tokens like `&&`, `&str`, `&mut`, `~/path`, `##`, `>>`, `50%`, `a > b`, `foo@bar`.
+#[inline]
+fn is_ref_candidate(w: &str) -> bool {
+    let mut chars = w.chars();
+    let Some(sig) = chars.next() else { return false };
+    let rest = chars.as_str();
+    if !rest.starts_with(|c: char| c.is_ascii_alphanumeric()) { return false }
+    match sig {
+        '@' | '>' | '%' | '#' => true,
+        '&' => rest.contains('/'),
+        '~' => rest.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')),
+        _ => false,
+    }
+}
+
+/// Whether `text` has a word `refs_in` reads at all (`@bot`, `>thread`, `%project`, `#room`, `&provider/model`, `~machine`):
+/// matches only sigil-prefixed candidate words, ignoring mid-word or standalone/code sigils like
+/// `50%`, `a > b`, `foo@bar`, `&&`, `&str`, `~/path`, or `##`.
+pub fn has_ref_word(text: &str) -> bool {
+    has_ref_sigil(text) && text.split(ref_sep).map(trim_word).any(is_ref_candidate)
+}
+
+/// Compact space-separated sequence of all sigil-prefixed candidate words in `text`, in order.
+/// Resolving `RefIndex::refs_in(hub, &sigil_text(text))` produces the exact same output as
+/// `RefIndex::refs_in(hub, text)` (including `~machine` `initial_scope` semantics) while retaining
+/// only the candidate tokens instead of the full message body.
+pub(crate) fn sigil_text(text: &str) -> String {
+    let mut out = String::new();
+    for raw in text.split(ref_sep) {
+        let w = trim_word(raw);
+        if is_ref_candidate(w) {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(w);
+        }
+    }
+    out
+}
 
 fn sep_end(c: char) -> bool {
     c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '}' | '"' | '\'' | '`')
@@ -536,6 +602,30 @@ pub fn complete(draft: &str, word: &str) -> String { complete_at(draft, draft.le
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn a_ref_word_starts_at_a_char_boundary() {
+        assert!(!has_ref_word("Привет, main"));
+        assert!(!is_ref_candidate("почему?"));
+        assert!(!has_ref_word("цена 50% и всё"));
+        assert!(has_ref_word("Привет @bub"));
+        assert!(is_ref_candidate("@bub"));
+        assert!(!has_ref_word("Привет, main почему не открывается? @"));
+    }
+
+    #[test] fn unicode_around_every_sigil_preserves_reference_order() {
+        for word in ["Привет", "Ελλάδα", "中文", "日本語", "école", "“quotes”", "’tis", "—", "🚀"] {
+            assert_eq!(sigil_text(word), "");
+            for token in ["@bub", ">thread", "%project", "#room", "&provider/model", "~host-1"] {
+                let text = format!("{word} {token} {word} @end");
+                assert!(has_ref_word(&text));
+                assert_eq!(sigil_text(&text), format!("{token} @end"));
+                let bare = format!("{word} {}", token.chars().next().unwrap());
+                assert!(!has_ref_word(&bare));
+                assert!(sigil_text(&bare).is_empty());
+            }
+        }
+        assert_eq!(sigil_text("é @中文 >🚀 #δ %é &α/m ~ой && 50% ~/dir"), "");
+    }
+
     #[test] fn a_give_finds_what_it_names() {
         let l = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
         let (t, p, b) = (l(&[("t1", "Fix the lamp"), ("t2-7", "Same"), ("t3-9", "Same")]), l(&[("p1", "Boards")]), l(&[("b1", "Bub")]));

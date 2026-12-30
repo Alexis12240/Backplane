@@ -640,6 +640,118 @@ impl RpcHandler for Refuses {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crew_recovers_turns_missed_offline_without_opening_chats() {
+    let (hub, port) = up_with("crew-reconnect", r#"{"$":"ThreadCreated","id":"ta","project":"","title":"A","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":1700000040}
+{"$":"ThreadCreated","id":"tb","project":"","title":"B","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":1700000041}
+{"$":"BotSet","id":"a","name":"A","thread":"ta","persona":"Reviewer","at":1700000042}
+{"$":"BotSet","id":"b","name":"B","thread":"tb","persona":"Reviewer","at":1700000043}
+"#).await;
+    let _bots = crate::bots::start_recording(hub.hub.clone()).await;
+    let pol = crate::statehost::start_unshared(hub.hub.clone());
+    for _ in 0..500 { if pol.booted() { break } tokio::time::sleep(Duration::from_millis(10)).await }
+    assert!(pol.booted());
+    async fn directory(ws: &mut Ws) {
+        let directory = ask(ws, 2, "bots.list", json!({})).await;
+        assert_eq!(directory["ok"], true, "{directory}");
+    }
+    async fn crew(ws: &mut Ws, sub: &Value) -> HashMap<String, Value> {
+        let mut rows = HashMap::new();
+        while rows.len() < 2 {
+            let frame = next(ws).await;
+            if frame["k"] != "thread" { continue }
+            assert_eq!(&frame["sub"], sub);
+            assert!(frame.get("seq").is_none());
+            let row = &frame["thread"];
+            assert!(rows.insert(s(row, "id").to_owned(), row.clone()).is_none());
+        }
+        rows
+    }
+    for id in ["ta", "tb"] {
+        hub.commit(&json!({"$":"TurnChanged","thread":id,"state":"running","at":1700000044})).await.unwrap();
+    }
+    let mut ws = open(port, "&enc=json").await;
+    next(&mut ws).await;
+    let shell = ask(&mut ws, 1, "shell.sync", json!({"open":[]})).await;
+    directory(&mut ws).await;
+    let rows = crew(&mut ws, &shell["result"]["sub"]).await;
+    assert_eq!(rows["ta"]["state"], "working");
+    assert_eq!(rows["tb"]["state"], "working");
+    drop(ws);
+
+    hub.commit(&json!({"$":"MessagePosted","thread":"ta","msg":"ma1","role":"assistant","text":"Done checking.","at":1700000045})).await.unwrap();
+    hub.commit(&json!({"$":"TurnChanged","thread":"ta","state":"completed","at":1700000045})).await.unwrap();
+    for _ in 0..200 {
+        if crate::statehost::with_state_of(&hub.hub, |st| st.pebble.is_autosettle_unread("ta")).unwrap_or(false) { break }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(crate::statehost::with_state_of(&hub.hub, |st| st.pebble.is_autosettle_unread("ta")).unwrap_or(false), "unread assistant reply before reconnect");
+    let mut ws = open(port, "&enc=json").await;
+    next(&mut ws).await;
+    let shell = ask(&mut ws, 1, "shell.sync", json!({"open":[],"have":shell["result"]["h"]})).await;
+    directory(&mut ws).await;
+    let rows = crew(&mut ws, &shell["result"]["sub"]).await;
+    assert_eq!(rows["ta"]["state"], "idle");
+    assert_eq!(rows["tb"]["state"], "working");
+    assert!(crate::statehost::with_state_of(&hub.hub, |st| st.pebble.is_autosettle_unread("ta")).unwrap_or(false), "crew refresh must not mark unread bot chat read");
+    assert!(hub.hub.setting("autosettle.read.ta").await.is_none());
+    drop(ws);
+
+    hub.commit(&json!({"$":"TurnChanged","thread":"tb","state":"completed","at":1700000046})).await.unwrap();
+    let mut ws = open(port, "&enc=json").await;
+    next(&mut ws).await;
+    let cold = ask(&mut ws, 1, "shell.sync", json!({"open":[]})).await;
+    let held = &cold["result"];
+    drop(ws);
+    let mut ws = open(port, "&enc=json").await;
+    next(&mut ws).await;
+    directory(&mut ws).await; // the web client asks in the other order
+    let warm = ask(&mut ws, 1, "shell.sync", json!({"open":[],"have":held["h"],"sinceSeq":held["seq"],"epoch":held["epoch"]})).await;
+    assert_eq!(warm["result"]["unchanged"], true, "{warm}");
+    let rows = crew(&mut ws, &warm["result"]["sub"]).await;
+    assert_eq!(rows["ta"]["state"], "idle");
+    assert_eq!(rows["tb"]["state"], "idle");
+    drop(ws);
+
+    // Multiple lists subscriptions + unsubscribe: only surviving lists sub receives crew rows.
+    let mut ws = open(port, "&enc=json").await;
+    next(&mut ws).await;
+    let sub1 = ask(&mut ws, 3, "subscribe", json!({"topic":"lists"})).await;
+    let sub2 = ask(&mut ws, 4, "subscribe", json!({"topic":"lists"})).await;
+    assert_eq!(sub1["ok"], true, "{sub1}");
+    assert_eq!(sub2["ok"], true, "{sub2}");
+    let unsub = ask(&mut ws, 5, "unsubscribe", json!({"sub":sub1["result"]["sub"]})).await;
+    assert_eq!(unsub["ok"], true, "{unsub}");
+    directory(&mut ws).await;
+    let rows = crew(&mut ws, &sub2["result"]["sub"]).await;
+    assert_eq!(rows["ta"]["state"], "idle");
+    assert_eq!(rows["tb"]["state"], "idle");
+    drop(ws);
+
+    // Deleted bot thread offline: reconnect delivers thread.removed so stale Working rows clear.
+    hub.commit(&json!({"$":"ThreadDeleted","id":"tb","at":1700000047})).await.unwrap();
+    let mut ws = open(port, "&enc=json").await;
+    next(&mut ws).await;
+    let shell = ask(&mut ws, 6, "shell.sync", json!({"open":[]})).await;
+    directory(&mut ws).await;
+    let mut got_ta = false;
+    let mut removed_tb = false;
+    while !(got_ta && removed_tb) {
+        let frame = next(&mut ws).await;
+        if frame["k"] == "thread" && frame["thread"]["id"] == "ta" {
+            assert_eq!(frame["sub"], shell["result"]["sub"]);
+            assert!(frame.get("seq").is_none());
+            got_ta = true;
+        } else if frame["k"] == "thread.removed" && frame["id"] == "tb" {
+            assert_eq!(frame["sub"], shell["result"]["sub"]);
+            assert!(frame.get("seq").is_none());
+            removed_tb = true;
+        }
+    }
+    assert!(crate::statehost::with_state_of(&hub.hub, |st| st.pebble.is_autosettle_unread("ta")).unwrap_or(false));
+    assert!(hub.hub.setting("autosettle.read.ta").await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn far_pushes_bot_history_reads() {
     use crate::model::{Page, Row};
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -688,10 +800,29 @@ async fn far_pushes_bot_history_reads() {
     for _ in 0..10 { assert!(far_pushes(&h.hub, &mut subs).await.is_empty()); }
     let unchanged = reads();
     h.mirrors().fold("peer", &[json!({"$":"TurnChanged","thread":TH,"state":"running","at":4})]);
+    let (rows, deleted) = crew_rows(&h.hub, &[TH.into()]).await;
+    assert_eq!(rows.len(), 1);
+    assert!(deleted.is_empty());
+    assert_eq!(rows[0]["id"], TH);
+    assert_eq!(rows[0]["state"], "working");
+    // Far-bot race: crew_pushes must seed far_seen before emitting working so a turn
+    // finishing before the first far_beat is pushed as idle rather than silently baselined.
+    let mut list_subs = Subs::default();
+    list_subs.subs.push((9, Topic::Lists));
+    let initial = crew_pushes(&h.hub, &mut list_subs, &[TH.into()]).await;
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0]["k"], "thread");
+    assert_eq!(initial[0]["sub"], 9);
+    assert_eq!(initial[0]["thread"]["id"], TH);
+    assert_eq!(initial[0]["thread"]["state"], "working");
+    assert!(list_subs.far_seen.is_some());
     assert_eq!(far_pushes(&h.hub, &mut subs).await, vec![d(1, "turn", json!({"thread":TH,"state":"working"}))]);
     let turn = reads();
     // the next prompt its agent predicted comes after the turn and goes with the next message: its row, once each
     h.mirrors().fold("peer", &[json!({"$":"TurnChanged","thread":TH,"state":"completed","at":5}), json!({"$":"SettingSet","key":format!("suggest.{TH}"),"value":"run the tests","at":6})]);
+    let after_finish = far_pushes(&h.hub, &mut list_subs).await;
+    assert!(after_finish.iter().any(|p| p["k"] == "thread" && p["sub"] == 9 && p["thread"]["id"] == TH && p["thread"]["state"] == "idle"),
+        "first far_pushes after crew_pushes must emit idle transition: {after_finish:?}");
     let said = far_pushes(&h.hub, &mut subs).await;
     assert_eq!(said.iter().map(|p| s(p, "k")).collect::<Vec<_>>(), ["turn", "thread"]);
     assert_eq!(said[1]["thread"]["suggest"], "run the tests");
@@ -721,6 +852,10 @@ async fn far_pushes_bot_history_reads() {
     let counts = [unchanged, turn, noise, reads()];
     println!("historical pages (10 unchanged, turn, noise, two replies): {counts:?}");
     assert_eq!(counts, [0, 0, 0, 1]);
+    // Deleted far bot thread emits thread.removed on crew refresh (machines::holder excludes deleted threads).
+    h.mirrors().fold("peer", &[json!({"$":"ThreadDeleted","id":TH,"at":10})]);
+    let removed = crew_pushes(&h.hub, &mut list_subs, &[TH.into()]).await;
+    assert_eq!(removed, vec![d(9, "thread.removed", json!({"id":TH}))]);
 }
 
 /// A phone's message to a thread on a linked machine goes through the far router (held there while that machine is away, cutting into its turn when it arrives),
@@ -1440,6 +1575,15 @@ async fn room_images_data_post_replay_and_snapshot() {
         json!([{"data":img["data"],"mime":"image/jpeg"}]),json!(vec![img;9])] {
         assert_eq!(ask(&mut ws,4,"room.post",json!({"room":"r1","text":"","attachments":list})).await["ok"],false);
     }
+    let missing=ask(&mut ws,5,"room.posts",json!({"room":"never-seen"})).await;
+    assert_eq!(missing["ok"],false,"{missing}");
+    assert_eq!(missing["error"],"unknown room","{missing}");
+    assert!(missing.get("errorCode").is_none(),"missing/unavailable room must not report ROOM_DELETED: {missing}");
+    assert_eq!(ask(&mut ws,6,"room.delete",json!({"room":"r1"})).await["ok"],true);
+    let deleted=ask(&mut ws,7,"room.posts",json!({"room":"r1"})).await;
+    assert_eq!(deleted["ok"],false,"{deleted}");
+    assert_eq!(deleted["error"],"unknown room","{deleted}");
+    assert_eq!(deleted["errorCode"],"ROOM_DELETED","deleted room must report ROOM_DELETED: {deleted}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads=2)]
@@ -2140,7 +2284,7 @@ async fn bench_perf_data_sidebar_far_registry() {
             let join = pol.with_state(|st| crate::present::screen::join_full(st, far, mirrors)).unwrap();
             let marks = mirrors.marks(far.iter().map(|(n, _)| n.as_str()).chain([here.as_str()]));
             let un = crate::present::screen::Unified { far: &join.far, marks: &marks, here: &here, rows: &join.rows };
-            merged_rows_from_local(local_rows, far, &un)
+            merged_rows_from_local(&local_rows, far, &un)
         });
     }
     let proj_old_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
@@ -2150,7 +2294,7 @@ async fn bench_perf_data_sidebar_far_registry() {
     let t0 = Instant::now();
     for _ in 0..iters {
         let local_rows = build_local_project_rows(&hub, &projs, &asks);
-        let _ = with_far(&hub, "", |far, un, _| merged_rows_from_local(local_rows, far, un));
+        let _ = with_far(&hub, "", |far, un, _| merged_rows_from_local(&local_rows, far, un));
     }
     let proj_new_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
 
@@ -2179,7 +2323,7 @@ async fn bench_perf_data_sidebar_far_registry() {
             let join = pol.with_state(|st| crate::present::screen::join_full(st, far, mirrors)).unwrap();
             let marks = mirrors.marks(far.iter().map(|(n, _)| n.as_str()).chain([here.as_str()]));
             let un = crate::present::screen::Unified { far: &join.far, marks: &marks, here: &here, rows: &join.rows };
-            merged_rows_from_local(lr, far, &un).into_iter().map(|x| (x.1, x.2)).collect()
+            merged_rows_from_local(&lr, far, &un).into_iter().map(|x| (x.1, x.2)).collect()
         });
         let digests: HashMap<String, String> = rows.iter().map(|(k, v)| (k.clone(), v.to_string())).collect();
         std::hint::black_box(digests);
@@ -3221,4 +3365,428 @@ async fn bench_data_projects_list_and_far_pushes_live_scale() {
         old_far_merge_ms / new_far_merge_ms.max(0.0001),
         old_digest_ms / new_digest_ms.max(0.0001),
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn accounts_fast_path_handles_signin_and_enforces_browser_policy() {
+    let (h, port) = up_with("accounts-fast", "{\"$\":\"SettingSet\",\"key\":\"web.enabled\",\"value\":\"1\",\"at\":1700000040}\n").await;
+    let bin = crate::plat::tmp::dir("accounts-fast-bin");
+    let mgr = crate::settings::accounts_hub::start_cli(&h.hub, None, crate::agents::proc::Cli::standin(&bin));
+    let al = json!({"provider":"claude","state":"ok","phase":"complete","at":now_ms()/1000,"windows":[{"scope":"five_hour","used_percent":20.0}]});
+    let w = mgr.plant("claude", "Work", "w@x.com", al.clone()).await;
+    let w2 = mgr.plant("claude", "Personal", "p@x.com", al).await;
+
+    // 1. Native data/1 socket over wire::serve_with: all four accounts methods (including signin)
+    // stay well within the 2 MiB Windows tokio-rt-worker debug stack.
+    let mut ws = open(port, "&enc=json").await;
+    let _hello = next(&mut ws).await;
+    let page = ask(&mut ws, 1, "accounts.page", json!({})).await;
+    assert_eq!(page["ok"], true, "{page}");
+    assert!(page["result"]["web"].is_null(), "native socket is not tagged web: {page}");
+    let usage = ask(&mut ws, 2, "accounts.usage", json!({"frame":"7d","profile":w.0,"action":"remove"})).await;
+    assert_eq!(usage["ok"], true, "{usage}");
+    let view = ask(&mut ws, 3, "account.view", json!({"profile":w.0})).await;
+    assert_eq!(view["ok"], true, "{view}");
+    let signin = ask(&mut ws, 4, "account.act", json!({"profile":w.0,"action":"signin"})).await;
+    assert_eq!(signin["ok"], true, "{signin}");
+    drop(ws);
+
+    // 2. Paired browser socket: webpolicy still refuses denied account actions and for_browser
+    // still strips browser-disallowed controls on the fast path.
+    let (reg, _routes) = crate::net::start::open(&h.hub.cfg.home, "127.0.0.1", 0).unwrap();
+    let (req_json, poll_cookie) = reg.browser_request("person@example.com", "Test Browser").unwrap();
+    assert!(reg.browser_decide(req_json["id"].as_str().unwrap(), true));
+    let session_cookie = reg.browser_wait("person@example.com", &poll_cookie).await.unwrap().unwrap();
+    let device_id = reg.browser_verify("person@example.com", &session_cookie, None, false).unwrap();
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (h2, r2, dev2) = (h.hub.clone(), reg.clone(), device_id.clone());
+    let srv = tokio::spawn(async move { socket_with_reg(h2, server_io, true, Principal::Browser { device_id: dev2 }, "bp.ts.net".into(), Some(r2), None).await });
+    let (mut bws, _) = tokio_tungstenite::client_async("ws://bp.ts.net/ws?data=1&enc=json", client_io).await.unwrap();
+    let hello: Value = serde_json::from_str(&bws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    assert_eq!(hello["t"], "hello");
+
+    let bpage = {
+        bws.send(Message::Text(json!({"id":10,"m":"accounts.page","p":{}}).to_string().into())).await.unwrap();
+        loop {
+            let m: Value = serde_json::from_str(&bws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+            if m["t"] == "reply" && m["id"] == 10 { break m }
+        }
+    };
+    assert_eq!(bpage["ok"], true, "{bpage}");
+    assert_eq!(bpage["result"]["web"], true, "for_browser must run on fast path: {bpage}");
+    for pv in bpage["result"]["providers"].as_array().unwrap() {
+        if pv["provider"] == "claude-sync" {
+            assert_eq!(pv["add"], "", "browser must not receive claude-sync add control: {pv}");
+        }
+    }
+
+    for (i, params) in [
+        json!({"profile": w.0, "action": "remove"}),
+        json!({"profile": w.0, "action": "default"}),
+        json!({"provider": "claude-sync", "action": "add"}),
+    ].into_iter().enumerate() {
+        let id = 20 + i as u64;
+        bws.send(Message::Text(json!({"id":id,"m":"account.act","p":params}).to_string().into())).await.unwrap();
+        let rep = loop {
+            let m: Value = serde_json::from_str(&bws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+            if m["t"] == "reply" && m["id"] == id { break m }
+        };
+        assert_eq!(rep["ok"], false, "browser action {params} must be denied: {rep}");
+        assert_eq!(rep["error"], "not allowed for browser", "browser action {params}: {rep}");
+    }
+
+    let bsignin = {
+        bws.send(Message::Text(json!({"id":30,"m":"account.act","p":{"profile":w2.0,"action":"signin"}}).to_string().into())).await.unwrap();
+        loop {
+            let m: Value = serde_json::from_str(&bws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+            if m["t"] == "reply" && m["id"] == 30 { break m }
+        }
+    };
+    assert_eq!(bsignin["ok"], true, "browser signin must remain allowed: {bsignin}");
+    assert_eq!(bsignin["result"]["account"]["web"], true, "for_browser must run on account.act: {bsignin}");
+    assert_eq!(bsignin["result"]["account"]["remove"], "", "browser must not receive remove control: {bsignin}");
+    drop(bws);
+    let _ = srv.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_mcp_tool_call_surfaces_in_thread_entries() {
+    let (h, port) = up("codex-mcp-entries").await;
+    let mut live = open(port, "&enc=json").await;
+    next(&mut live).await;
+    assert_eq!(ask(&mut live, 1, "subscribe", json!({"topic":"thread","thread":"t2"})).await["ok"], true);
+
+    let mut cx = crate::agents::lines::Cx::new("t2");
+    let lines = [
+        json!({"type":"item.started","item":{"id":"m1","type":"mcp_tool_call","server":"backplane","tool":"kicad_sim","arguments":{"path":"/p/lowpass.kicad_sch"},"status":"in_progress"}}),
+        json!({"type":"item.completed","item":{"id":"m1","type":"mcp_tool_call","server":"backplane","tool":"kicad_sim","arguments":{"path":"/p/lowpass.kicad_sch"},"status":"completed"}}),
+        json!({"type":"item.completed","item":{"id":"m2","type":"mcp_tool_call","server":"pcbparts","tool":"jlc_search","arguments":{"query":"150nF 0603"},"status":"completed"}}),
+        json!({"type":"item.completed","item":{"id":"m3","type":"mcp_tool_call","server":"backplane","tool":"kicad_ipc_status","arguments":{},"status":"completed"}}),
+        json!({"type":"item.completed","item":{"id":"m4","type":"mcp_tool_call","server":"backplane","tool":"kicad_edit","arguments":{"path":"/p/board.kicad_pcb"},"status":"failed","error":{"message":"approval required"}}}),
+        json!({"type":"item.completed","item":{"id":"m5","type":"mcp_tool_call","server":"backplane","tool":"kicad_edit","arguments":{"path":"/p/board.kicad_pcb"},"status":"completed","error":null,"result":{"isError":true}}}),
+    ];
+    let mut evs = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        evs.extend(cx.codex_line(line, "codex", "gpt", 1700000100 + i as u64).events);
+    }
+    assert_eq!(evs.len(), 5, "item.started must not emit duplicate activity: {evs:?}");
+
+    let mut pushed = Vec::new();
+    for e in &evs {
+        h.commit(e).await.unwrap();
+        let entry = loop {
+            let f = next(&mut live).await;
+            if f["k"] == "entry" && f["thread"] == "t2" { break f["entry"].clone() }
+        };
+        pushed.push(entry);
+    }
+
+    let mut ws = open(port, "&enc=json").await;
+    next(&mut ws).await;
+    let r = ask(&mut ws, 1, "thread.entries", json!({"thread":"t2","limit":10})).await;
+    let entries = r["result"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 5, "{entries:?}");
+    assert_eq!(entries, &pushed, "live pushed entries must match historical thread.entries");
+    assert_eq!(entries[0]["kind"], "tool");
+    assert_eq!(entries[0]["tool"], json!({"name":"kicad_sim","summary":"/p/lowpass.kicad_sch","state":"done"}));
+    assert_eq!(entries[1]["kind"], "tool");
+    assert_eq!(entries[1]["tool"], json!({"name":"parts_search","summary":"150nF 0603","state":"done"}));
+    assert_eq!(entries[2]["kind"], "tool");
+    assert_eq!(entries[2]["text"], "");
+    assert_eq!(entries[2]["tool"], json!({"name":"kicad_ipc_status","summary":"","state":"done"}));
+    assert_eq!(entries[3]["kind"], "note");
+    assert_eq!(entries[3]["tone"], "error");
+    assert_eq!(entries[3]["label"], "kicad_edit");
+    assert_eq!(entries[3]["text"], "approval required");
+    assert_eq!(entries[4]["kind"], "note");
+    assert_eq!(entries[4]["tone"], "error");
+    assert_eq!(entries[4]["label"], "kicad_edit");
+    assert_eq!(entries[4]["text"], "MCP tool call failed");
+}
+
+#[test]
+fn previews_fast_filter_exact_parity_and_microbenchmark() {
+    use std::time::Instant;
+    let dir = crate::plat::tmp::dir("previews-parity-bench");
+    let path = dir.join("events.jsonl");
+
+    let voice_meta = crate::model::voice_mark::Meta {
+        via: "eot".into(),
+        stt: "parakeet-v2".into(),
+        conf: Some(0.88),
+        doubt: vec!["PA0".into()],
+        edited: false,
+    };
+    let spoken = crate::model::voice_mark::wrap("Route the reset to PA0", &voice_meta);
+    let spoken_blank = crate::model::voice_mark::wrap("   ", &voice_meta);
+    let reply_text = "> earlier question\nActual reply body here";
+    let huge_tool = "x".repeat(8192);
+
+    let cases: Vec<String> = vec![
+        json!({"$":"MessagePosted","thread":"t_u","msg":"m1","role":"user","text":"hello world","at":1}).to_string(),
+        json!({"$":"MessagePosted","thread":"t_a","msg":"m2","role":"assistant","text":"assistant reply\nline 2","at":2}).to_string(),
+        json!({"$":"MessagePosted","thread":"t_v","msg":"m3","role":"user","text":spoken,"at":3}).to_string(),
+        json!({"$":"MessagePosted","thread":"t_vb","msg":"m4","role":"user","text":spoken_blank,"at":4}).to_string(),
+        json!({"$":"MessagePosted","thread":"t_r","msg":"m5","role":"user","text":reply_text,"at":5}).to_string(),
+        json!({"$":"MessagePosted","thread":"t_ra","msg":"m6","role":"assistant","text":reply_text,"at":6}).to_string(),
+        json!({"$":"MessagePosted","thread":"t_blank","msg":"m7","role":"assistant","text":"   \n\t  ","at":7}).to_string(),
+        json!({"$":"ActivityLogged","thread":"t_act","act":"a1","tone":"tool","kind":"Bash","summary":huge_tool,"at":8}).to_string(),
+        json!({"$":"Reminder","thread":"t_rem","id":"rem1","text":"check later","at":9}).to_string(),
+        // Non-standard key order (does not start with `{"$":"`)
+        r#"{"thread":"t_ord","role":"user","$":"MessagePosted","text":"reordered keys","msg":"m10","at":10}"#.to_string(),
+        // Non-string field fallback (role = null)
+        r#"{"$":"MessagePosted","thread":"t_null","msg":"m11","role":null,"text":"fallback value","at":11}"#.to_string(),
+    ];
+
+    // Write parity log + verify 100% match with hydrate_rows + message_preview
+    let mut raw = String::new();
+    for line in &cases {
+        raw.push_str(line);
+        raw.push('\n');
+    }
+    raw.push_str("{corrupt json line\n");
+    std::fs::write(&path, &raw).unwrap();
+    let store = crate::store::Store::open(&path).unwrap();
+    for (idx, line) in cases.iter().enumerate() {
+        let ent = crate::model::Ent { seq: (idx + 1) as u32, ord: (idx + 1) as u32 };
+        let row = crate::model::hydrate_rows(&store, &[ent], true).unwrap().pop().unwrap();
+        let oracle = if row.kind == "msg" && !row.text.trim().is_empty() {
+            Some(message_preview(&row))
+        } else {
+            None
+        };
+        assert_eq!(previews::preview_from_raw(line), Ok(oracle), "parity mismatch on case {idx}: {line}");
+    }
+    assert_eq!(previews::preview_from_raw("{corrupt json line"), Err(()));
+
+    // Verify per-entry corrupt isolation + non-pollution of store.row_cache + microbenchmark
+    let bdir = crate::plat::tmp::dir("previews-bench-log");
+    let bpath = bdir.join("events.jsonl");
+    let mut blog = String::new();
+    blog.push_str("{\"$\":\"ProjectCreated\",\"id\":\"p1\",\"title\":\"P\",\"root\":\"/tmp\",\"at\":1}\n");
+    let n_threads = 160usize;
+    let acts_per_thread = 6usize;
+    for t in 0..n_threads {
+        blog.push_str(&format!(
+            "{{\"$\":\"ThreadCreated\",\"id\":\"th{t}\",\"project\":\"p1\",\"title\":\"T{t}\",\"env\":\"local\",\"branch\":\"\",\"worktree\":\"\",\"provider\":\"claude\",\"model\":\"\",\"at\":10}}\n"
+        ));
+    }
+    let mut at = 100u64;
+    for t in 0..n_threads {
+        at += 1;
+        blog.push_str(&format!(
+            "{{\"$\":\"MessagePosted\",\"thread\":\"th{t}\",\"msg\":\"m{t}\",\"role\":\"assistant\",\"text\":\"Preview text for thread {t}\",\"at\":{at}}}\n"
+        ));
+        for a in 0..acts_per_thread {
+            at += 1;
+            blog.push_str(&format!(
+                "{{\"$\":\"ActivityLogged\",\"thread\":\"th{t}\",\"act\":\"a{t}_{a}\",\"tone\":\"tool\",\"kind\":\"Read\",\"summary\":\"{}\",\"at\":{at}}}\n",
+                "z".repeat(4096)
+            ));
+        }
+    }
+    std::fs::write(&bpath, &blog).unwrap();
+    let bstore = crate::store::Store::open(&bpath).unwrap();
+    bstore.compact(&crate::store::archive::CompactConfig {
+        trigger_bytes: 1,
+        hot_target_bytes: 0,
+        min_archive_bytes: 1,
+        frame_bytes: 64 * 1024,
+        ..Default::default()
+    }).unwrap();
+    let model = crate::model::Model::build(&bstore).unwrap();
+
+    let mk_wants = || -> Vec<previews::Want> {
+        (0..n_threads).map(|t| {
+            let id = format!("th{t}");
+            let meta = model.threads.get(&id).unwrap();
+            previews::Want::new(&id, model.tip(&id), model.preview_snap(&id), meta)
+        }).collect()
+    };
+
+    // New path: check get_many call count and row_cache non-pollution
+    bstore.reset_get_many_calls();
+    let t0 = Instant::now();
+    let got_new = previews::read(&bstore, mk_wants());
+    let new_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let new_calls = bstore.get_many_calls();
+    assert_eq!(got_new.len(), n_threads);
+    for (t, (id, p)) in got_new.iter().enumerate() {
+        assert_eq!(id, &format!("th{t}"));
+        assert_eq!(p, &format!("Preview text for thread {t}"));
+    }
+    assert!(new_calls <= 3, "expected <= 3 batched get_many calls for {n_threads} threads, got {new_calls}");
+    // Confirm row_cache was NOT polluted by previews::read
+    let sample_ents: Vec<crate::model::Ent> = (0..10).map(|t| {
+        let id = format!("th{t}");
+        model.preview_snap(&id).resolve().page_picks(0, 8).picks[0]
+    }).collect();
+    assert!(
+        bstore.cached_rows_batch(&sample_ents, true).iter().all(Option::is_none),
+        "previews::read must not insert rows into store.row_cache"
+    );
+
+    // Baseline comparison: old chunk(64) + hydrate_rows on fresh store (cold frame cache & row_cache)
+    let bstore_old = crate::store::Store::open(&bpath).unwrap();
+    bstore_old.reset_get_many_calls();
+    let t0 = Instant::now();
+    let mut need: Vec<crate::model::Ent> = (0..n_threads)
+        .flat_map(|t| model.preview_snap(&format!("th{t}")).resolve().page_picks(0, 8).picks)
+        .collect();
+    need.sort_unstable_by_key(|e| e.seq);
+    need.dedup_by_key(|e| e.seq);
+    let mut old_words: HashMap<u32, String> = HashMap::new();
+    for c in need.chunks(64) {
+        for r in crate::model::hydrate_rows(&bstore_old, c, true).unwrap() {
+            if r.kind == "msg" && !r.text.trim().is_empty() {
+                old_words.insert(r.seq as u32, message_preview(&r));
+            }
+        }
+    }
+    let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let old_calls = bstore_old.get_many_calls();
+    assert_eq!(old_words.len(), n_threads);
+    eprintln!(
+        "BENCH data.previews ({n_threads} threads x {} entries): old={old_ms:.2} ms ({old_calls} get_many) | new={new_ms:.2} ms ({new_calls} get_many, {:.2}x faster)",
+        acts_per_thread + 1,
+        old_ms / new_ms.max(0.001)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&bdir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn far_pushes_and_projects_list_cache_parity_and_bench() {
+    use std::time::Instant;
+    let (h, _) = up("far-proj-cache").await;
+    let _pol = boot_unshared_policies(&h.hub).await;
+    let hub = &h.hub;
+    let now = crate::hub::now_ms() / 1000;
+
+    // Seed 40 local projects + 3 linked machines with 150 threads each
+    let mut local_evs = Vec::new();
+    let proj_dirs: Vec<_> = (0..40).map(|i| crate::plat::tmp::dir(&format!("fpc-p{i}"))).collect();
+    for (i, d) in proj_dirs.iter().enumerate() {
+        local_evs.push(json!({"$":"ProjectCreated","id":format!("lp{i}"),"title":format!("Local {i}"),"root":d.to_string_lossy(),"at":now - 1000 + i as u64}));
+        local_evs.push(json!({"$":"ThreadCreated","id":format!("lt{i}"),"project":format!("lp{i}"),"title":format!("T {i}"),"provider":"claude","at":now - 500 + i as u64}));
+    }
+    hub.commit_many(&local_evs).await.unwrap();
+    wait_for_policy_state(hub, |st| st.projects.contains_key("lp39")).await;
+
+    let links = ["m1", "m2", "m3"];
+    hub.mirrors().set_names(Arc::new(move || links.map(|l| (l.to_string(), format!("box-{l}"))).to_vec()));
+    for (mi, l) in links.iter().enumerate() {
+        let mut fevs = Vec::new();
+        for p in 0..10 {
+            fevs.push(json!({"$":"ProjectCreated","id":format!("{l}~fp{p}"),"title":format!("Far {mi}-{p}"),"root":format!("/far/{l}/p{p}"),"at":now - 900 + p as u64}));
+        }
+        for t in 0..150 {
+            fevs.push(json!({"$":"ThreadCreated","id":format!("{l}~ft{t}"),"project":format!("{l}~fp{}", t % 10),"title":format!("FarT {t}"),"provider":"claude","at":now - 300 + t as u64}));
+        }
+        fevs.push(json!({"$":"TurnChanged","thread":format!("{l}~ft2"),"state":"completed","at":now - 100}));
+        hub.mirrors().fold(l, &fevs);
+    }
+
+    // 1. local_project_rows_cached & far_stats_by_machine: hit on repeat, exact parity with uncached
+    // Warm project roots once so background `warm_missing_roots_async_then` does not bump `roots_cache_gen` mid-assertion.
+    let _ = local_project_rows_cached(hub, None).await;
+    for _ in 0..50 {
+        if crate::mirror::missing_project_roots(proj_dirs.iter().map(|d| d.to_str().unwrap())).is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    local_proj_rows_cache_clear();
+    machines::far_stats_cache_clear();
+    let cached1 = local_project_rows_cached(hub, None).await;
+    let cached2 = local_project_rows_cached(hub, None).await;
+    let (lhits, lmisses) = local_proj_rows_cache_counts();
+    assert_eq!((lhits, lmisses), (1, 1), "second local_project_rows_cached must hit cache");
+    let uncached = {
+        let projs = { let g = hub.model().await; capture_projects(&g) };
+        let asks = open_ask_counts(hub);
+        build_local_project_rows_with(hub, &projs, &asks, true)
+    };
+    let to_map = |v: &[(String, Value)]| -> HashMap<String, Value> { v.iter().cloned().collect() };
+    assert_eq!(to_map(&cached2), to_map(&uncached), "cached local project rows must match uncached");
+    assert_eq!(to_map(&cached1), to_map(&cached2));
+
+    // Invalidate on local project mutation (AskOpened)
+    hub.commit(&json!({"$":"AskOpened","id":"ask1","thread":"lt0","kind":"perm","at":now + 1})).await.unwrap();
+    wait_for_policy_state(hub, |st| st.asks.contains_key("ask1")).await;
+    let cached3 = local_project_rows_cached(hub, None).await;
+    assert_eq!(to_map(&cached3)["lp0"]["waiting"], json!(1), "AskOpened must invalidate local_project_rows_cached");
+
+    // 2. far_pushes: unrelated RoomPosted & non-sidebar SettingSet on far machine produce 0 pushes and skip thread scan
+    let mut subs = Subs::default();
+    subs.subs.push((1, Topic::Lists));
+    let _ = far_pushes(hub, &mut subs).await;
+
+    // RoomPosted + SettingSet on m1 -> bumps st.rev (and sidebar_rev for RoomPosted), must NOT change far_machine_threads_rev
+    let rev_before = hub.mirrors().shown(|far| {
+        far.iter().find(|(n, _)| n == "box-m1").map(|(_, st)| far_machine_threads_rev(st, true)).unwrap()
+    });
+    hub.mirrors().fold("m1", &[
+        json!({"$":"RoomPosted","room":"m1~r1","msg":"rm1","from":"bot","text":"chatter","at":now + 2}),
+        json!({"$":"SettingSet","key":"usage.m1~ft0","value":"123","at":now + 3}),
+    ]);
+    let rev_after = hub.mirrors().shown(|far| {
+        far.iter().find(|(n, _)| n == "box-m1").map(|(_, st)| far_machine_threads_rev(st, true)).unwrap()
+    });
+    assert_eq!(rev_before, rev_after, "RoomPosted and usage.* must not bust far_machine_threads_rev");
+    let pushes_noop = far_pushes(hub, &mut subs).await;
+    assert!(pushes_noop.is_empty(), "unrelated far RoomPosted/SettingSet must emit 0 pushes: {pushes_noop:?}");
+
+    // Real far changes MUST still be detected:
+    // (a) thread rename
+    hub.mirrors().fold("m1", &[json!({"$":"ThreadRenamed","id":"m1~ft0","title":"Renamed FarT","at":now + 4})]);
+    let p_rename = far_pushes(hub, &mut subs).await;
+    assert!(p_rename.iter().any(|v| v["k"] == "thread" && v["thread"]["id"] == "m1~ft0" && v["thread"]["title"] == "Renamed FarT"), "{p_rename:?}");
+
+    // (b) AskOpened on far thread
+    hub.mirrors().fold("m1", &[json!({"$":"AskOpened","id":"m1~fa1","thread":"m1~ft1","prompt":"ok?","at":now + 5})]);
+    let p_ask = far_pushes(hub, &mut subs).await;
+    assert!(p_ask.iter().any(|v| v["k"] == "thread" && v["thread"]["id"] == "m1~ft1" && v["thread"]["state"] == "asking"), "{p_ask:?}");
+
+    // (c) suggest.<tid> set on far thread (does NOT bump sidebar_rev, MUST still be detected via suggest_acc!)
+    hub.mirrors().fold("m1", &[json!({"$":"SettingSet","key":"suggest.m1~ft2","value":"Run tests next","at":now + 6})]);
+    let p_sug = far_pushes(hub, &mut subs).await;
+    assert!(p_sug.iter().any(|v| v["k"] == "thread" && v["thread"]["id"] == "m1~ft2" && v["thread"]["suggest"] == "Run tests next"), "{p_sug:?}");
+
+    // 3. Microbenchmark: projects.list (uncached local + far stats vs cached) and far_pushes under RoomPosted churn
+    let iters = 30usize;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        local_proj_rows_cache_clear();
+        machines::far_stats_cache_clear();
+        let projs = { let g = hub.model().await; capture_projects(&g) };
+        let asks = open_ask_counts(hub);
+        let lr = build_local_project_rows_with(hub, &projs, &asks, true);
+        let _ = with_far(hub, "", |far, un, _| merged_rows_from_local(&lr, far, un));
+    }
+    let proj_cold_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+    let _ = local_project_rows_cached(hub, None).await;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let lr = local_project_rows_cached(hub, None).await;
+        let _ = with_far(hub, "", |far, un, _| merged_rows_from_local(&lr, far, un));
+    }
+    let proj_warm_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+    let t0 = Instant::now();
+    for i in 0..iters {
+        hub.mirrors().fold("m1", &[json!({"$":"RoomPosted","room":"m1~r1","msg":format!("rm_b{i}"),"from":"bot","text":"ping","at":now + 100 + i as u64})]);
+        let _ = far_pushes(hub, &mut subs).await;
+    }
+    let fp_churn_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+    eprintln!(
+        "BENCH data.projects.list (40 local + 3x150 far): cold={proj_cold_ms:.2} ms | warm={proj_warm_ms:.2} ms ({:.2}x faster); far_pushes(RoomPosted churn)={fp_churn_ms:.3} ms",
+        proj_cold_ms / proj_warm_ms.max(0.001)
+    );
+    let (fhits, _) = machines::far_stats_cache_counts();
+    assert!(fhits >= iters as u64, "expected far_stats_cache hits >= {iters}, got {fhits}");
 }

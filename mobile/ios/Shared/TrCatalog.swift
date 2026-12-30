@@ -459,7 +459,6 @@ ios.pair.fresh	Use a fresh link, QR code, or short code from Settings → Device
 ios.newthread.hint	What should it do?	何をさせますか？	¿Qué debería hacer?
 ios.improve.ask	What would you like to improve?	何を改善したいですか？	¿Qué te gustaría mejorar?
 ios.find.field	Words said in this thread	このスレッドでの発言	Palabras dichas en este hilo
-ios.browser.driving	You have the page: a tap clicks, a drag scrolls, the key field types. Hand it back when you are done.	ページを操作中です：タップでクリック、ドラッグでスクロール、キー欄で入力します。終わったら返してください。	Tienes la página: un toque hace clic, arrastrar desplaza, el campo de teclas escribe. Devuelve el control al terminar.
 ios.ask.answer	Your answer	回答	Tu respuesta
 ios.pair.wrongcode	That code is not correct. Check it and try again.	そのコードは正しくありません。確認してもう一度お試しください。	Ese código no es correcto. Compruébalo e inténtalo de nuevo.
 ios.pair.expired	This invitation expired. Create another in Settings → Devices.	この招待は期限切れです。設定 → デバイス で新しく作成してください。	Esta invitación caducó. Crea otra en Ajustes → Dispositivos.
@@ -829,7 +828,7 @@ palette.search	Search threads	スレッドを検索	Buscar hilos
 palette.findfile	Find file	ファイルを探す	Buscar archivo
 palette.viewer	Viewer: board, schematic, 3D, Mech, files, diff, browser	ビューア：基板、回路図、3D、Mech、ファイル、差分、ブラウザ	Visor: placa, esquemático, 3D, Mech, archivos, diff, navegador
 palette.kicad	Open in KiCad	KiCadで開く	Abrir en KiCad
-palette.kicad10	Open in KiCad 10 (exported copy)	KiCad 10で開く（書き出したコピー）	Abrir en KiCad 10 (copia exportada)
+palette.kicad10	Export project for KiCad 10…	KiCad 10用にプロジェクトを書き出す…	Exportar proyecto para KiCad 10…
 palette.settings	Settings	設定	Ajustes
 palette.update	Update Backplane	Backplaneを更新	Actualizar Backplane
 menu.snooze.hour	Snooze 1 hour	1時間スヌーズ	Posponer 1 hora
@@ -957,10 +956,8 @@ teach.watching	{name} is watching and learning	{name}が見て学習していま
 teach.save	Save this task	このタスクを保存	Guardar esta tarea
 teach.youhave	You have the browser	ブラウザを操作中です	Tú tienes el navegador
 teach.teach	Teach a task	タスクを教える	Enseñar una tarea
-teach.takeover	Take over	引き継ぐ	Tomar el control
 teach.stopsave	Stop & save	停止して保存	Detener y guardar
 teach.discard	Discard	破棄	Descartar
-teach.handback	Hand back	引き渡す	Devolver control
 teach.choice.confirm	Confirm	確認	Confirmar
 teach.choice.continue	Continue	続ける	Continuar
 teach.choice.skip	Skip this step	このステップをスキップ	Saltar este paso
@@ -1193,7 +1190,7 @@ settings.kicad.blood.try	KiCad Blood (Experimental)	KiCad Blood（実験的）	K
 settings.kicad.blood.try.ask	Install KiCad Blood (Experimental)?	KiCad Blood（実験的）を導入しますか？	¿Instalar KiCad Blood (Experimental)?
 settings.kicad.blood.label	KiCad Blood (Experimental)	KiCad Blood（実験的）	KiCad Blood (Experimental)
 settings.kicad.blood.use	Use KiCad Blood	KiCad Blood を使う	Usar KiCad Blood
-settings.kicad.blood.losses	Not included yet: design blocks, Append Board, some less used commands, and KiCad's separate windows. The simulator needs ngspice on the computer KiCad runs on. A project with only multi-board files does not open yet.	まだ未対応: デザインブロック、ボードの追加（Append Board）、使用頻度の低い一部のコマンド、独立した KiCad ウィンドウ。シミュレータを使うには、KiCad を実行するコンピュータに ngspice が必要です。マルチボードのファイルだけのプロジェクトはまだ開けません。	Aún no incluido: los bloques de diseño, añadir otra placa (Append Board), algunos comandos menos usados y las ventanas independientes de KiCad. El simulador necesita ngspice en el ordenador donde se ejecuta KiCad. Un proyecto que solo tiene archivos multiplaca todavía no se abre.
+settings.kicad.blood.losses	Not included yet: design blocks, Append Board, some less used commands, and KiCad's separate windows. The simulator needs ngspice on the computer KiCad runs on.	まだ未対応: デザインブロック、ボードの追加（Append Board）、使用頻度の低い一部のコマンド、独立した KiCad ウィンドウ。シミュレータを使うには、KiCad を実行するコンピュータに ngspice が必要です。	Aún no incluido: los bloques de diseño, añadir otra placa (Append Board), algunos comandos menos usados y las ventanas independientes de KiCad. El simulador necesita ngspice en el ordenador donde se ejecuta KiCad.
 settings.kicad.blood.back	Go back to {version}	{version} に戻す	Volver a {version}
 settings.kicad.blood.hub.note	Downloads and installs on the computer running Backplane, not on this device.	この端末ではなく、Backplane を実行しているコンピュータにダウンロードしてインストールされます。	Se descarga e instala en el ordenador que ejecuta Backplane, no en este dispositivo.
 settings.voice	Voice	音声	Voz
@@ -1459,7 +1456,6 @@ tools.snooze	Snooze	スヌーズ	Posponer
 tools.retry	Retry	再試行	Reintentar
 tools.forkthread	Fork thread	スレッドを分岐	Bifurcar hilo
 google.signature.placeholder	— Sent by Backplane on behalf of {email}	— {email}に代わりBackplaneから送信	— Enviado por Backplane en nombre de {email}
-viewer.kicad10	KiCad 10 copy	KiCad 10のコピー	Copia de KiCad 10
 viewer.unread	This version of the file cannot be read.	このバージョンのファイルは読み込めません。	Esta versión del archivo no se puede leer.
 sidebar.update	update {version}	更新可能：{version}	actualización {version}
 sidebar.path.placeholder	/path/to/project	/path/to/project	/ruta/al/proyecto
@@ -1639,7 +1635,6 @@ mech.turn	Turn the part in the 3D viewer	3Dビューアーでパーツを回転	
 mech.render.tip	Draw the part''s iso, front, top and right views on the hub	ハブでパーツの等角・正面・上面・右側面図を描画	Dibujar las vistas iso, frontal, superior y derecha de la pieza en el hub
 mech.refresh.tip	Look for parts and renders again	パーツとレンダーを再取得	Buscar piezas y renders de nuevo
 viewer.kicad.tip	Open this project in KiCad on the hub''s machine	ハブのKiCadでプロジェクトを開く	Abrir este proyecto en KiCad en la máquina del hub
-viewer.kicad10.tip	Export a separate KiCad 10 copy for stock KiCad	標準KiCad用にKiCad 10形式のコピーを出力	Exportar una copia separada de KiCad 10 para KiCad estándar
 viewer.fit.tip	Show the whole thing (or double-click it)	全体を表示（ダブルクリックでも可）	Mostrar todo completo (o haz doble clic)
 viewer.fit	Fit	全体表示	Ajustar
 viewer.sheet.top	Top sheet	最上位シート	Hoja superior
@@ -1715,6 +1710,8 @@ bots.create.tip	Make the bot	ボットを作成	Crear el bot
 bots.member	Member	メンバー	Miembro
 rooms.create.tip	Make the room	ルームを作成	Crear la sala
 bots.new	New bot	新しいボット	Nuevo bot
+bots.uber.create	Create Uberbot	Uberbot を作成	Crear Uberbot
+bots.uber.have	This hub has an uberbot already.	このハブにはすでに uberbot があります。	Este hub ya tiene un uberbot.
 rooms.new	New room	新しいルーム	Nueva sala
 browser.note.tip	Add a note for what you just did	今の操作に補足を追加	Añadir una nota sobre lo que acabas de hacer
 tasks.value.ask	Ask for this value each time the task runs	実行のたびにこの値を確認	Pedir este valor cada vez que se ejecute la tarea
@@ -1834,7 +1831,6 @@ model.keys	Tab: column · ↑↓: row · ←→: effort · Enter: pick and close
 viewer.solid.waiting	Preparing the model on the hub · {seconds} s{long, select, yes { (a board with its parts or a large assembly takes a while the first time; after that it is cached)} other {}}	ハブでモデルを準備中 · {seconds}秒{long, select, yes {（部品付き基板や大きなアセンブリは初回に時間がかかります。次回からはキャッシュを使います）} other {}}	Preparando el modelo en el hub · {seconds} s{long, select, yes { (una placa con sus piezas o un ensamblaje grande tarda un poco la primera vez; después queda en caché)} other {}}
 viewer.solid.stats	{size} · {triangles} triangles{delayed, select, yes { · loaded in {waited} s} other {}} · built in {built} s	{size} · 三角形{triangles}個{delayed, select, yes { · 読み込み{waited}秒} other {}} · 描画準備{built}秒	{size} · {triangles} triángulos{delayed, select, yes { · cargado en {waited} s} other {}} · generado en {built} s
 viewer.plot.stats	{size}{delayed, select, yes { · loaded in {waited} s} other {}}	{size}{delayed, select, yes { · 読み込み{waited}秒} other {}}	{size}{delayed, select, yes { · cargado en {waited} s} other {}}
-browser.handback.tip	Let the agent drive again	操作をエージェントに戻す	Dejar que el agente vuelva a controlar
 ask.send.tip	Send these files and get the quote	ファイルを送信して見積もりを取得	Enviar estos archivos y obtener la cotización
 ask.send.none	Nothing is sent	送信せずに閉じる	No se envía nada
 ask.notnow	Not now	今はしない	Ahora no
@@ -3223,6 +3219,28 @@ gpui.c.kicad.missing.edit	KiCad isn't installed. Press Edit to install it here.	
 gpui.c.kicad.nowindows	The installed KiCad package works inside Backplane and has no windows of its own. To edit here, press Use KiCad Blood in Settings > Labs.	インストール済みの KiCad パッケージは Backplane の中で動作し、独自のウィンドウはありません。ここで編集するには、設定 > Labs で「KiCad Blood を使う」を押してください。	El paquete de KiCad instalado funciona dentro de Backplane y no tiene ventanas propias. Para editar aquí, pulsa Usar KiCad Blood en Ajustes > Labs.
 gpui.c.kicad.package.other	The installed KiCad package ({version}) is not the one this Backplane needs. Update KiCad above. If no update is offered, update Backplane.	インストール済みの KiCad パッケージ（{version}）は、この Backplane に必要なものではありません。上で KiCad を更新してください。更新が表示されない場合は、Backplane を更新してください。	El paquete de KiCad instalado ({version}) no es el que necesita este Backplane. Actualiza KiCad arriba. Si no se ofrece ninguna actualización, actualiza Backplane.
 gpui.c.gerbers.unread	{file} could not be read: {why}	{file} を読み込めませんでした: {why}	{file} no se pudo leer: {why}
+gpui.c.system.title	System	システム	Sistema
+gpui.c.system.tip	Multi-board system: schematic and 3D assembly	マルチボードシステム：回路図と3Dアセンブリ	Sistema multiplaca: esquema y ensamblaje 3D
+gpui.c.system.schematic	Schematic	回路図	Esquema
+gpui.c.system.assembly	3D assembly	3Dアセンブリ	Ensamblaje 3D
+gpui.c.system.boards	Boards	基板	Placas
+gpui.c.system.missing	Missing	見つかりません	No encontrada
+gpui.c.system.outside	Outside this project's folder	このプロジェクトのフォルダーの外	Fuera de la carpeta de este proyecto
+gpui.c.system.no.boards	This system has no boards yet	このシステムにはまだ基板がありません	Este sistema aún no tiene placas
+gpui.c.system.unread	{file} could not be read: {why}	{file} を読み込めませんでした: {why}	{file} no se pudo leer: {why}
+gpui.c.system.cut	the file is not complete	ファイルが途中で切れています	el archivo está incompleto
+gpui.c.system.other	it is not a multi-board file KiCad can read	KiCadで読めるマルチボードのファイルではありません	no es un archivo multiplaca que KiCad pueda leer
+gpui.c.system.closed	it cannot be opened	開けません	no se puede abrir
+gpui.c.system.asm.missing	The 3D assembly is missing: {file}	3Dアセンブリが見つかりません: {file}	Falta el ensamblaje 3D: {file}
+gpui.c.system.board.missing	{board} is missing: {file}	{board} が見つかりません: {file}	Falta {board}: {file}
+gpui.c.system.board.unnamed	{board} names no board file	{board} には基板ファイルが指定されていません	{board} no indica ningún archivo de placa
+gpui.c.system.needs.blood	The system view needs KiCad Blood. Choose it as the KiCad engine in Settings to see and edit the schematic and the 3D assembly.	システム表示にはKiCad Bloodが必要です。回路図と3Dアセンブリを表示・編集するには、設定でKiCadエンジンとして選んでください。	La vista del sistema necesita KiCad Blood. Elígelo como motor de KiCad en Ajustes para ver y editar el esquema y el ensamblaje 3D.
+gpui.c.system.needs.local	The schematic and the 3D assembly open in Backplane on the computer that has this project.	回路図と3Dアセンブリは、このプロジェクトがあるコンピューターのBackplaneで開けます。	El esquema y el ensamblaje 3D se abren en Backplane en el equipo que tiene este proyecto.
+gpui.c.system.far	Open Backplane on the computer that has this project to see its system.	このシステムを見るには、プロジェクトがあるコンピューターでBackplaneを開いてください。	Abre Backplane en el equipo que tiene este proyecto para ver su sistema.
+gpui.c.system.outside.file	This file is outside the project's folder, or cannot be opened, so it is not shown here.	このファイルはプロジェクトのフォルダーの外にあるか、開けないため、ここには表示されません。	Este archivo está fuera de la carpeta del proyecto o no se puede abrir, así que no se muestra aquí.
+gpui.c.system.ondisk	Changed on disk: {file}. Press Cancel, then open the System page and choose which version to keep.	ディスク上で変更されました：{file}。「キャンセル」を押してから、システムのページで残す方を選んでください。	Cambió en el disco: {file}. Pulsa Cancelar, abre la página Sistema y elige qué versión conservar.
+gpui.c.system.newer	{file} has parts that this version of the editor does not know. It is not opened here, because saving would remove them.	{file} には、このバージョンのエディターが対応していない部分があります。保存すると失われるため、ここでは開きません。	{file} tiene partes que esta versión del editor no conoce. No se abre aquí, porque al guardar se perderían.
+gpui.c.system.newer.waiting	{file} was changed by another program and now has parts that this version of the editor does not know. Your unsaved changes are kept, but cannot be saved into it. They come back here once those parts are gone.	{file} は別のプログラムによって変更され、このバージョンのエディターが対応していない部分が含まれるようになりました。未保存の変更は保持されますが、このファイルには保存できません。その部分がなくなると、ここに戻ります。	Otro programa cambió {file}, que ahora tiene partes que esta versión del editor no conoce. Tus cambios sin guardar se conservan, pero no se pueden guardar en él. Vuelven aquí cuando esas partes ya no estén.
 gpui.c.kicad.package.broken	The installed KiCad package could not be loaded: {why}	インストール済みの KiCad パッケージを読み込めませんでした: {why}	No se pudo cargar el paquete de KiCad instalado: {why}
 gpui.c.kicad.full.screen	Full screen	全画面	Pantalla completa
 gpui.c.kicad.exit.full.screen	Exit full screen	全画面を終了	Salir de pantalla completa
@@ -3532,12 +3550,12 @@ gpui.e.kicad.installing	Installing Backplane KiCad {version}	Backplane KiCad {ve
 gpui.e.kicad.starting	Starting.	開始しています。	Iniciando.
 gpui.e.kicad.ask	Install Backplane KiCad?	Backplane KiCadをインストールしますか？	¿Instalar Backplane KiCad?
 gpui.e.kicad.ask.note	Downloads Backplane KiCad {version} (about 1 GB) from {from}, checks its checksum and unpacks it into {into}. It needs no administrator password and changes nothing else on this computer.	Backplane KiCad {version}（約1 GB）を{from}からダウンロードし、チェックサムを確認して{into}に展開します。管理者パスワードは不要で、このコンピューターのほかの部分は何も変えません。	Descarga Backplane KiCad {version} (alrededor de 1 GB) desde {from}, verifica su suma de comprobación y lo descomprime en {into}. No necesita contraseña de administrador ni cambia nada más en este ordenador.
-gpui.e.kicad.offer	Backplane KiCad {version} for this computer, from {from}. Agents edit boards with it, and it runs the checks and exports.	このコンピューター向けのBackplane KiCad {version}（{from}から）。エージェントはこれで基板を編集し、チェックと書き出しも行います。	Backplane KiCad {version} para este ordenador, desde {from}. Los agentes editan placas con él y ejecuta las comprobaciones y exportaciones.
+gpui.e.kicad.offer	Backplane KiCad {version} for this computer, from {from}. Agents edit boards with it, and it runs the checks and exports. Backplane KiCad saves KiCad 10.99 files; use Export project for KiCad 10… to open a copy in stock KiCad 10.	このコンピューター向けのBackplane KiCad {version}（{from}から）。エージェントはこれで基板を編集し、チェックと書き出しも行います。Backplane KiCadはKiCad 10.99形式で保存します。標準のKiCad 10で開くコピーを作るには「KiCad 10用にプロジェクトを書き出す…」を使ってください。	Backplane KiCad {version} para este ordenador, desde {from}. Los agentes editan placas con él y ejecuta las comprobaciones y exportaciones. Backplane KiCad guarda archivos en formato KiCad 10.99; usa Exportar proyecto para KiCad 10… para abrir una copia en KiCad 10 estándar.
 gpui.e.kicad.own	Backplane's own folder	Backplane専用のフォルダ	Carpeta propia de Backplane
 gpui.e.kicad.notfound	KiCad was not found. Install it below, or set the folder of one you have.	KiCadが見つかりません。下でインストールするか、お持ちのKiCadのフォルダを設定してください。	No se encontró KiCad. Instálalo abajo o indica la carpeta de uno que tengas.
 gpui.e.kicad.found.version	version {version} · {path}	バージョン{version} · {path}	versión {version} · {path}
 gpui.e.kicad.found.stock	stock KiCad {version} · {path}	標準の KiCad {version} · {path}	KiCad estándar {version} · {path}
-gpui.e.kicad.offer.stock	This computer's KiCad is stock KiCad {version}. It can open in windows of its own, and agents cannot edit in it. Backplane KiCad {pin}, from {from}, goes beside it and opens inside Backplane.	このコンピューターのKiCadは標準のKiCad {version}です。独自のウィンドウで開くことがあり、エージェントは編集できません。Backplane KiCad {pin}（{from} から）をその隣に入れると、Backplane の中で開きます。	El KiCad de este ordenador es KiCad estándar {version}. Puede abrirse en sus propias ventanas y los agentes no pueden editar en él. Backplane KiCad {pin}, de {from}, va al lado y se abre dentro de Backplane.
+gpui.e.kicad.offer.stock	This computer's KiCad is stock KiCad {version}. It can open in windows of its own, and agents cannot edit in it. Backplane KiCad {pin}, from {from}, goes beside it and opens inside Backplane. Backplane KiCad saves KiCad 10.99 files; use Export project for KiCad 10… to open a copy in stock KiCad 10.	このコンピューターのKiCadは標準のKiCad {version}です。独自のウィンドウで開くことがあり、エージェントは編集できません。Backplane KiCad {pin}（{from} から）をその隣に入れると、Backplane の中で開きます。Backplane KiCadはKiCad 10.99形式で保存します。標準のKiCad 10で開くコピーを作るには「KiCad 10用にプロジェクトを書き出す…」を使ってください。	El KiCad de este ordenador es KiCad estándar {version}. Puede abrirse en sus propias ventanas y los agentes no pueden editar en él. Backplane KiCad {pin}, de {from}, va al lado y se abre dentro de Backplane. Backplane KiCad guarda archivos en formato KiCad 10.99; usa Exportar proyecto para KiCad 10… para abrir una copia en KiCad 10 estándar.
 gpui.e.kicad.found	found · {path}	検出 · {path}	encontrado · {path}
 gpui.e.kicad.just	version {version} · {path}. Installed by Backplane just now.	バージョン{version} · {path}。Backplaneが今インストールしました。	versión {version} · {path}. Instalado por Backplane ahora mismo.
 gpui.e.kicad.passed	version {version} · {path}. Nothing runs at {set}, so this one is used.	バージョン{version} · {path}。{set}では何も動かないため、こちらを使います。	versión {version} · {path}. No hay nada ejecutable en {set}, así que se usa este.
@@ -4376,12 +4394,9 @@ android.file.noimage	Not a picture this phone can show.	この端末では表示
 android.file.nopreview	No preview for this file ({size}).	このファイルはプレビューできません（{size}）。	Sin vista previa para este archivo ({size}).
 android.pdf.bad	This PDF could not be opened.	この PDF を開けませんでした。	No se pudo abrir este PDF.
 android.pdf.page	page {n} of {total}	{n} / {total} ページ	página {n} de {total}
-android.browser.takeover	Take over	操作を引き継ぐ	Tomar el control
 android.browser.keys	Keys	キー入力	Teclas
-android.browser.handback	Hand back	操作を返す	Devolver control
 android.browser.page	Browser page	ブラウザのページ	Página del navegador
 android.browser.none	No browser page yet. An agent opens one when it needs the web.	ブラウザのページはまだありません。エージェントが必要なときに開きます。	Sin página de navegador aún. Un agente abre una cuando necesita la web.
-android.browser.driving	You have the page: a tap clicks, a drag scrolls, the key field types. Hand it back when you are done.	ページを操作中です: タップでクリック、ドラッグでスクロール、キー入力欄で入力します。終わったら操作を返してください。	Tienes la página: un toque hace clic, arrastrar desplaza, el campo de teclas escribe. Devuelve el control al terminar.
 android.changes.head	CHANGES	変更	CAMBIOS
 android.diff.nogit	This project is not a git repository, so there is nothing to compare.	このプロジェクトは git リポジトリではないため、比較できるものがありません。	Este proyecto no es un repositorio git, así que no hay nada que comparar.
 android.diff.none	No changes.	変更はありません。	Sin cambios.
@@ -5389,6 +5404,13 @@ gpui.mgmt.plan.drawn	The plan's corridors and planes are drawn on the board whil
 gpui.pick.planonce	Plan first, this turn only	このターンだけ先に計画	Planificar primero, solo en este turno
 gpui.pick.planonce.note	Claude proposes a plan and waits for Implement; the thread goes back to its own mode after.	Claude が計画を提案し、「実装」を待ちます。その後スレッドは元のモードに戻ります。	Claude propone un plan y espera a Implementar; después el hilo vuelve a su propio modo.
 hub.view.board.unlisted	That board is not in this project's list yet.	その基板はまだこのプロジェクトの一覧にありません。	Esa placa aún no está en la lista de este proyecto.
+hub.view.system.none	No multi-board system in this project	このプロジェクトにはマルチボードシステムがありません	No hay ningún sistema multiplaca en este proyecto
+hub.view.system.none.next	This page lists the .kicad_mbsch and .kicad_mbasm files in the project's folder.	このページには、プロジェクトのフォルダーにある .kicad_mbsch と .kicad_mbasm のファイルが表示されます。	Esta página muestra los archivos .kicad_mbsch y .kicad_mbasm de la carpeta del proyecto.
+hub.view.system.unnamed	That board is not in this project's system any more.	その基板はもうこのプロジェクトのシステムにありません。	Esa placa ya no está en el sistema de este proyecto.
+hub.view.system.missing	That board's file is missing.	その基板のファイルが見つかりません。	Falta el archivo de esa placa.
+hub.view.system.outside	That board is outside this project's folder. Open its own project to see it.	その基板はこのプロジェクトのフォルダーの外にあります。表示するには、その基板のプロジェクトを開いてください。	Esa placa está fuera de la carpeta de este proyecto. Abre su propio proyecto para verla.
+hub.view.system.far	A system's boards open on the machine that has them.	システムの基板は、それがあるマシンで開きます。	Las placas de un sistema se abren en la máquina que las tiene.
+gpui.c.system.desktop	The schematic and the 3D assembly open in the Backplane desktop app.	回路図と3Dアセンブリは、Backplaneのデスクトップアプリで開けます。	El esquema y el ensamblaje 3D se abren en la aplicación de escritorio de Backplane.
 gpui.mgmt.bom.stocknote	Stock and prices come from one distributor's catalogue. To check others, add their API keys in Settings › API keys and ask your agent.	在庫と価格は一つの販売店のカタログから取得しています。他の販売店を確認するには、設定 › API キーでその API キーを追加し、エージェントに頼んでください。	El stock y los precios vienen del catálogo de un solo distribuidor. Para consultar otros, añade sus claves API en Ajustes › Claves API y pídeselo a tu agente.
 hub.order.pick.more	More parts of the project (optional)	プロジェクトの他の部品（任意）	Más piezas del proyecto (opcional)
 hub.order.pick.phone	Answer "all", or say what to leave out and any parts to add.	「all」と答えるか、外すものと追加する部品を書いてください。	Responde «all», o di qué dejar fuera y qué piezas añadir.
@@ -5842,6 +5864,7 @@ gpui.rail.badge.diff	{n, number} files changed	{n, number} 件のファイルを
 gpui.rail.badge.review	{n} checks failing	{n} 件のチェックが失敗	{n} comprobaciones fallidas
 gpui.rail.badge.terminal	A terminal is running	ターミナルが実行中です	Hay un terminal en ejecución
 gpui.rail.badge.browser	A page is open	ページを開いています	Hay una página abierta
+gpui.ask.open.browser	Open Browser	ブラウザを開く	Abrir navegador
 gpui.rail.add.beside	Add beside the focused tile	フォーカス中のタイルの横に追加	Añadir junto al panel enfocado
 gpui.panestate.next.board	Ask an agent to lay one out.	エージェントに基板のレイアウトを依頼してください。	Pide a un agente que diseñe una placa.
 gpui.panestate.next.schematic	Ask an agent to draw one.	エージェントに回路図の作成を依頼してください。	Pide a un agente que dibuje uno.
@@ -6084,6 +6107,18 @@ web.settings.providers	AI providers	AI プロバイダー	Proveedores de IA
 web.settings.providers.browser	Connect a provider in the Backplane desktop or mobile app under Settings → Accounts.	Backplane のデスクトップまたはモバイルアプリの設定 → アカウントからプロバイダーを接続してください。	Conecta un proveedor en la aplicación de escritorio o móvil de Backplane en Configuración → Cuentas.
 order.lead.days	{days, plural, one {Est. lead time: 1 day} other {Est. lead time: {days} days}}	{days, plural, one {目安納期: 1日} other {目安納期: {days}日}}	{days, plural, one {Plazo estimado: 1 día} other {Plazo estimado: {days} días}}
 order.estimate.warnings	Warning: {warnings}	警告: {warnings}	Aviso: {warnings}
+order.note.sent	Sent for a quote: {n, plural, one {# file} other {# files}} from {dir}	見積もりのために送信しました：{dir} の{n, plural, other {#ファイル}}	Enviado para presupuesto: {n, plural, one {# archivo} other {# archivos}} de {dir}
+order.note.changed	Not sent: in {dir} these files are no longer as you approved them: {files}.	送信していません：{dir} の次のファイルは、承認したときの内容と異なります：{files}。	No enviado: en {dir} estos archivos ya no son como los aprobaste: {files}.
+order.note.changed.more	Not sent: in {dir} these files are no longer as you approved them: {files} and {n} more.	送信していません：{dir} の次のファイルは、承認したときの内容と異なります：{files}、ほか{n}件。	No enviado: en {dir} estos archivos ya no son como los aprobaste: {files} y {n} más.
+order.note.space	Not sent: there is not enough space on the disk for a private copy of the files ({need} MB needed, {free} MB free).	送信していません：ファイルの非公開コピーを作るための空き容量がディスクにありません（必要 {need} MB、空き {free} MB）。	No enviado: no hay espacio suficiente en el disco para una copia privada de los archivos (hacen falta {need} MB, hay {free} MB libres).
+order.note.copy	Not sent: a file could not be copied for sending: {why}.	送信していません：送信用にファイルをコピーできませんでした：{why}。	No enviado: no se pudo copiar un archivo para el envío: {why}.
+order.note.old	Not sent: an earlier Backplane asked you, and it did not note what is in the files. A new question is needed.	送信していません：以前のバージョンのBackplaneによる確認で、ファイルの内容が記録されていませんでした。もう一度確認が必要です。	No enviado: la pregunta la hizo una versión anterior de Backplane, que no registró el contenido de los archivos. Hace falta una pregunta nueva.
+order.note.check	Not sent: the last check of the files found a problem: {why}.	送信していません：ファイルの最終チェックで問題が見つかりました：{why}。	No enviado: la última comprobación de los archivos encontró un problema: {why}.
+order.note.stopped	Not sent: Backplane was stopped after you pressed Send and before the files went out.	送信していません：「送信」を押した後、ファイルを送る前にBackplaneが停止しました。	No enviado: Backplane se detuvo después de que pulsaras Enviar y antes de que salieran los archivos.
+order.note.lost	Not sent: Backplane no longer has the list of files you approved.	送信していません：承認したファイルの一覧がBackplaneに残っていません。	No enviado: Backplane ya no tiene la lista de archivos que aprobaste.
+order.note.unreached	Not sent: the order server could not be reached.	送信していません：注文サーバーに接続できませんでした。	No enviado: no se pudo contactar con el servidor de pedidos.
+order.note.refused	Not sent for a quote: the order server did not take the files: {why}.	見積もりには送信されていません。注文サーバーがファイルを受け付けませんでした：{why}。	No enviado para presupuesto: el servidor de pedidos no aceptó los archivos: {why}.
+order.note.unclear	It is not known whether the order server took the files: no clear answer came back. Nothing was ordered or charged. If it did, Backplane cannot look that quote up; ask for a new quote here when you want one.	注文サーバーがファイルを受け取ったかどうかは不明です。はっきりした応答がありませんでした。注文も請求も発生していません。受け取られていた場合でも、Backplaneからその見積もりを確認することはできません。必要なときは、ここで新しい見積もりを依頼してください。	No se sabe si el servidor de pedidos recibió los archivos: no llegó una respuesta clara. No se ha pedido ni cobrado nada. Si los recibió, Backplane no puede consultar ese presupuesto; pide uno nuevo aquí cuando lo quieras.
 web.home.open	Open project home	プロジェクトホームを開く	Abrir la página del proyecto
 web.home.fold	Hide threads	スレッドを隠す	Ocultar hilos
 web.home.unfold	Show threads	スレッドを表示	Mostrar hilos
@@ -6853,8 +6888,8 @@ web.browser.loading	Loading browser screen…	ブラウザ画面を読み込み�
 web.browser.retry	Reload browser screen	ブラウザ画面を再読み込み	Recargar pantalla del navegador
 web.browser.close	Close tab	タブを閉じる	Cerrar pestaña
 web.browser.paused	Reconnecting to remote hub… Controls paused.	リモートハブに再接続中… 操作を一時停止しています。	Reconectando al hub remoto… Controles en pausa.
-web.browser.you	You have control. Click, scroll, type or paste directly on the page.	操作権があります。ページを直接クリック、スクロール、入力、貼り付けできます。	Tienes el control. Haz clic, desplázate, escribe o pega directamente en la página.
-web.browser.agent	Take over to interact with the page and send keys.	操作権を取得すると、ページの操作やキー入力ができます。	Toma el control para interactuar con la página y enviar teclas.
+web.browser.you	You have the browser. The agent gets it back 20 seconds after you stop, or when you write in the thread.	ブラウザを操作中です。操作をやめて20秒後、またはスレッドに書き込むと、エージェントに戻ります。	Tienes el navegador. El agente lo recupera 20 segundos después de que pares, o cuando escribas en el hilo.
+web.browser.agent	The agent has the browser. Click, scroll or type on the page to take over.	エージェントがブラウザを操作中です。ページをクリック、スクロール、または入力すると引き継げます。	El agente tiene el navegador. Haz clic, desplázate o escribe en la página para tomar el control.
 web.browser.offline	Remote hub offline — waiting to reconnect…	リモートハブがオフラインです。再接続を待っています…	Hub remoto sin conexión. Esperando para reconectar…
 web.browser.reconnect	Remote hub offline — reconnecting…	リモートハブがオフラインです。再接続中…	Hub remoto sin conexión. Reconectando…
 web.browser.empty	No browser page yet. An agent opens one when it needs the web.	まだページはありません。ウェブが必要になるとエージェントが開きます。	Aún no hay ninguna página. El agente abrirá una cuando necesite acceder a la web.
@@ -7296,6 +7331,10 @@ settings.row.approvals.and.questions	Approvals and questions.	承認と質問。
 settings.row.done.failed.or.merged	Done, failed or merged.	完了、失敗、マージ済み。	Terminado, fallido o fusionado.
 settings.row.every.turn.that.ends	Every turn that ends.	終了したすべてのターン。	Cada turno que termina.
 settings.row.notification.sounds	Notification sounds	通知音	Sonidos de notificación
+settings.notify.volume	Notification volume	通知音量	Volumen de notificaciones
+settings.notify.volume.detail	Adjust alert chime loudness.	通知音の音量を調整します。	Ajusta el volumen del timbre de alerta.
+settings.notify.volume.muted	Muted.	ミュート中。	Silenciado.
+settings.notify.test	Test sound	テスト再生	Probar sonido
 settings.row.use.hour.hh.mm.start.and	Use 24-hour HH:MM (start and end must differ).	24時間制のHH:MMで入力してください(開始と終了は別の時刻)。	Usa HH:MM de 24 horas (el inicio y el fin deben ser distintos).
 settings.row.approvals.that.block.an.agent	Approvals that block an agent.	エージェントを止めている承認。	Aprobaciones que bloquean a un agente.
 settings.row.clears.setup.s.progress.and.starts	Clears setup''s progress and starts it again.	セットアップの進行状況を消して最初から始めます。	Borra el progreso de la configuración y la reinicia.
@@ -7480,6 +7519,103 @@ kicad.said.nowatts	None of the parts with watts has a pad on the board	電力の
 kicad.said.noedge	the board has no edge	基板に外形線がありません	la placa no tiene contorno
 kicad.said.big	The board is too big to work out its temperature	基板が大きすぎて温度を計算できません	La placa es demasiado grande para calcular su temperatura
 kicad.said.unread	the board could not be read	基板を読み取れませんでした	no se pudo leer la placa
+onboard.step.hero	Backplane uses your agents to design hardware	Backplaneはあなたのエージェントでハードウェアを設計します	Backplane usa tus agentes para diseñar hardware
+onboard.step.rail.tools	Tools and agents	ツールとエージェント	Herramientas y agentes
+onboard.step.rail.project	Create a project	プロジェクトの作成	Crear un proyecto
+onboard.step.rail.bots	Meet your bots	ボットの紹介	Conoce tus bots
+onboard.step.electronics	Electronics	電子回路	Electrónica
+onboard.step.mechanical	Mechanical CAD	機械CAD	CAD mecánico
+onboard.step.tool.kicad	Schematics and PCB layout	回路図と基板レイアウト	Esquemas y diseño de PCB
+onboard.step.tool.kicad.format	Backplane KiCad saves KiCad 10.99 files; use Export project for KiCad 10… to open a copy in stock KiCad 10.	Backplane KiCadはKiCad 10.99形式で保存します。標準のKiCad 10で開くコピーを作るには「KiCad 10用にプロジェクトを書き出す…」を使ってください。	Backplane KiCad guarda archivos en formato KiCad 10.99; usa Exportar proyecto para KiCad 10… para abrir una copia en KiCad 10 estándar.
+onboard.step.tool.kicad.missing.format	Not installed. Backplane KiCad saves KiCad 10.99 files; use Export project for KiCad 10… to open a copy in stock KiCad 10.	未インストール。Backplane KiCadはKiCad 10.99形式で保存します。標準のKiCad 10で開くコピーを作るには「KiCad 10用にプロジェクトを書き出す…」を使ってください。	No instalado. Backplane KiCad guarda archivos en formato KiCad 10.99; usa Exportar proyecto para KiCad 10… para abrir una copia en KiCad 10 estándar.
+onboard.step.tool.tscircuit	Circuit design in TypeScript	TypeScriptによる回路設計	Diseño de circuitos en TypeScript
+onboard.step.tool.blood	Experimental editor	試験版のエディタ	Editor experimental
+onboard.step.tool.experimental	Experimental	試験版	Experimental
+onboard.step.tool.solidcraft	Parametric 3D modeling	パラメトリック3Dモデリング	Modelado 3D paramétrico
+onboard.step.tool.freecad	Mechanical parts and assemblies	機械部品とアセンブリ	Piezas y ensamblajes mecánicos
+onboard.step.tool.checking	Checking installation…	インストールを確認中…	Comprobando la instalación…
+onboard.step.tool.cli	Command line installed	コマンドライン版をインストール済み	Línea de comandos instalada
+onboard.step.tool.waiting	Waiting for the other KiCad download	もう一方のKiCadのダウンロードを待っています	Esperando la otra descarga de KiCad
+onboard.step.agents	Agents	エージェント	Agentes
+onboard.step.agents.star	The starred one is used for new threads.	星を付けたものが新しいスレッドで使われます。	El marcado con estrella se usa en los hilos nuevos.
+onboard.step.star.make	Make default	既定にする	Usar por defecto
+onboard.step.star.make.this	Make this default	これを既定にする	Usar este por defecto
+onboard.step.signin.needs	Needs sign-in	サインインが必要	Hay que iniciar sesión
+onboard.step.signin.run	Needs sign-in. Run {cmd} in a terminal.	サインインが必要です。ターミナルで{cmd}を実行してください。	Hay que iniciar sesión. Ejecuta {cmd} en un terminal.
+onboard.step.signin.unsure	Sign-in not confirmed. Run {cmd} in a terminal if needed.	サインインを確認できません。必要ならターミナルで{cmd}を実行してください。	Inicio de sesión sin confirmar. Si hace falta, ejecuta {cmd} en un terminal.
+onboard.step.signin.vouch	I'm signed in	サインイン済みです	Ya he iniciado sesión
+onboard.step.signin.vouched	You confirmed this	あなたが確認済み	Lo has confirmado tú
+onboard.step.update.needed	Update needed: version {found} is older than {need}	更新が必要: バージョン{found}は{need}より古いです	Hay que actualizar: la versión {found} es anterior a la {need}
+onboard.step.gate.looking	Looking for agents on this computer.	このコンピューターのエージェントを探しています。	Buscando agentes en este equipo.
+onboard.step.gate.none	Set up at least one agent to continue.	続けるには、エージェントを1つ以上セットアップしてください。	Configura al menos un agente para continuar.
+onboard.step.gate.signin	Sign in to at least one agent to continue.	続けるには、エージェントに1つ以上サインインしてください。	Inicia sesión en al menos un agente para continuar.
+onboard.step.gate.first	Set up an agent first.	先にエージェントをセットアップしてください。	Configura primero un agente.
+onboard.step.more	More options	その他の設定	Más opciones
+onboard.step.enterprise.note	Use your organization's providers, policy and settings.	組織のプロバイダー、ポリシー、設定を使います。	Usa los proveedores, la política y los ajustes de tu organización.
+onboard.step.project.title	Create your first project	最初のプロジェクトを作成	Crea tu primer proyecto
+onboard.step.project.sub	A project is a folder for your boards, parts and code. An existing folder works too.	プロジェクトは、基板、部品、コードを入れるフォルダです。既存のフォルダも使えます。	Un proyecto es una carpeta para tus placas, piezas y código. También sirve una carpeta existente.
+onboard.step.project.create	Create project	プロジェクトを作成	Crear proyecto
+onboard.step.project.name	Project name	プロジェクト名	Nombre del proyecto
+onboard.step.project.where	Where the files go	ファイルの保存先	Dónde se guardan los archivos
+onboard.step.project.need.name	Give the project a name.	プロジェクトに名前を付けてください。	Ponle un nombre al proyecto.
+onboard.step.project.failed	Could not create project.	プロジェクトを作成できませんでした。	No se pudo crear el proyecto.
+onboard.step.project.skip	Skip for now	今はスキップ	Omitir por ahora
+onboard.step.project.prompt	What do you want to build?	何を作りますか？	¿Qué quieres construir?
+onboard.step.project.prompt.hint	Describe the electronics, the simulation and the mechanical parts.	電子回路、シミュレーション、機械部品について書いてください。	Describe la electrónica, la simulación y las piezas mecánicas.
+onboard.step.project.prompt.note	Optional. Leave it blank for an empty project.	任意です。空欄なら空のプロジェクトになります。	Opcional. Déjalo en blanco para un proyecto vacío.
+onboard.step.project.examples	Or start from an example	または例から始める	O empieza con un ejemplo
+onboard.step.project.mechanical	Mechanical	機械	Mecánica
+onboard.step.ex.air	Air quality sensor	空気質センサー	Sensor de calidad del aire
+onboard.step.ex.air.e	ESP32-C6, CO2 sensor, USB-C charging	ESP32-C6、CO2センサー、USB-C充電	ESP32-C6, sensor de CO2, carga por USB-C
+onboard.step.ex.air.s	SPICE on the supply, battery life	電源のSPICE、電池寿命	SPICE de la alimentación, duración de la batería
+onboard.step.ex.air.m	Vented snap-fit case	通気口付きスナップフィットケース	Caja ventilada con cierre a presión
+onboard.step.ex.motor	Brushless motor driver	ブラシレスモータードライバー	Controlador de motor sin escobillas
+onboard.step.ex.motor.e	STM32G4, gate driver, six MOSFETs	STM32G4、ゲートドライバー、MOSFET 6個	STM32G4, driver de puerta, seis MOSFET
+onboard.step.ex.motor.s	SPICE switching, MOSFET temperatures	スイッチングのSPICE、MOSFETの温度	SPICE de la conmutación, temperatura de los MOSFET
+onboard.step.ex.motor.m	Finned aluminum case	フィン付きアルミケース	Caja de aluminio con aletas
+onboard.step.ex.tracker	LoRa GPS tracker	LoRa GPSトラッカー	Localizador GPS con LoRa
+onboard.step.ex.tracker.e	LoRa radio, GPS, solar charging	LoRa無線、GPS、ソーラー充電	Radio LoRa, GPS, carga solar
+onboard.step.ex.tracker.s	EM on the antenna, matching network	アンテナの電磁界解析、整合回路	EM de la antena, red de adaptación
+onboard.step.ex.tracker.m	Sealed outdoor case	屋外用の密閉ケース	Caja sellada para exteriores
+onboard.step.bots.title	Bots handle the work around your design	設計まわりの作業はボットに任せられます	Los bots se encargan del trabajo que rodea tu diseño
+onboard.step.bots.create	Create bot	ボットを作成	Crear bot
+onboard.step.bots.orders	Prepare orders	注文の準備	Preparar pedidos
+onboard.step.bots.orders.note	Collects quotes and gets boards and parts ready to buy. You approve every order.	見積もりを集め、基板と部品を購入できる状態にします。注文は毎回あなたが承認します。	Reúne presupuestos y deja placas y piezas listas para comprar. Tú apruebas cada pedido.
+onboard.step.bots.email	Watch your email	メールの確認	Vigilar tu correo
+onboard.step.bots.email.note	Reads the mail you forward to it and tells you what needs an answer.	転送されたメールを読み、返信が必要なものを知らせます。	Lee el correo que le reenvías y te dice qué necesita respuesta.
+onboard.step.bots.follow	Follow up on work	作業のフォローアップ	Hacer seguimiento del trabajo
+onboard.step.bots.follow.note	Checks on threads and tasks, and picks up what stalled.	スレッドとタスクを確認し、止まっているものを再開します。	Revisa hilos y tareas, y retoma lo que se ha parado.
+onboard.step.bots.coordinate	Coordinate agents	エージェントの調整	Coordinar agentes
+onboard.step.bots.coordinate.note	Starts threads across your projects and remembers how you work.	プロジェクトをまたいでスレッドを開始し、あなたの進め方を覚えます。	Inicia hilos en tus proyectos y recuerda cómo trabajas.
+onboard.step.bots.name	Name your first bot	最初のボットの名前	Ponle nombre a tu primer bot
+onboard.step.bots.where	Where your assistant lives	アシスタントの場所	Dónde vive tu asistente
+onboard.step.bots.where.note	It runs on this computer unless you choose an always-on machine.	常時稼働のマシンを選ばない限り、このコンピューターで動きます。	Funciona en este equipo salvo que elijas una máquina siempre encendida.
+onboard.step.open.bot	Open my bot	ボットを開く	Abrir mi bot
+onboard.step.open.project	Open my project	プロジェクトを開く	Abrir mi proyecto
+onboard.step.settings.steps	Three short steps: your tools and agents, your first project, and your bots.	短い3ステップ: ツールとエージェント、最初のプロジェクト、ボット。	Tres pasos cortos: tus herramientas y agentes, tu primer proyecto y tus bots.
+onboard.step.fact.working	Working	動作OK	Funciona
+onboard.step.fact.setup	Set up	セットアップ済み	Configurado
+onboard.step.checking	Checking	確認中	Comprobando
+onboard.step.fact.yes	Yes	はい	Sí
+onboard.step.fact.no	No	いいえ	No
+cat.lounge.title	Cat lounge	猫の部屋	Salón de gatos
+cat.lounge.hint	Pet a cat with your cursor.	カーソルで猫をなでてください。	Acaricia a un gato con el cursor.
+cat.lounge.likes	{name} likes that	{name}がよろこんでいます	A {name} le gusta
+cat.lounge.purrs	{name} is purring	{name}がゴロゴロいっています	{name} ronronea
+cat.lounge.pets	{n, plural, one {# pet} other {# pets}}	{n, plural, other {#なで}}	{n, plural, one {# caricia} other {# caricias}}
+cat.lounge.call	pspsps	にゃ？	psps psps
+gpui.press.elsewhere	Nothing was changed: that button was for a thread that is no longer open here. Open it and press again.	何も変更していません。そのボタンは、ここではもう開いていないスレッドのものでした。そのスレッドを開いて、もう一度押してください。	No se cambió nada: ese botón era de un hilo que ya no está abierto aquí. Ábrelo y vuelve a pulsarlo.
+gpui.press.away	The hub was away, so something you pressed was not done. Press it again.	ハブに接続できなかったため、押した操作の一部が実行されませんでした。もう一度押してください。	El hub no estaba disponible y algo que pulsaste no se hizo. Vuelve a pulsarlo.
+gpui.press.moved	Some changes were not made: they were waiting for the hub you left.	一部の変更は実行されませんでした。切り替える前のハブへの接続を待っていたものです。	Algunos cambios no se hicieron: esperaban al hub que dejaste.
+update.line.available	{version} is available. Its download was cancelled.	{version}を利用できます。ダウンロードはキャンセルされました。	{version} está disponible. Su descarga se canceló.
+update.line.downloading	{from} → {to} · Downloading {percent}% · {done} of {total} MB	{from} → {to} · ダウンロード中 {percent}% · {done} / {total} MB	{from} → {to} · Descargando {percent}% · {done} de {total} MB
+update.line.downloading.speed	{from} → {to} · Downloading {percent}% · {done} of {total} MB · {speed}	{from} → {to} · ダウンロード中 {percent}% · {done} / {total} MB · {speed}	{from} → {to} · Descargando {percent}% · {done} de {total} MB · {speed}
+update.line.verifying	{from} → {to} · Verifying the download.	{from} → {to} · ダウンロードを検証しています。	{from} → {to} · Verificando la descarga.
+update.line.ready	{version} is ready. Installing it restarts Backplane.	{version}の準備ができました。インストールするとBackplaneが再起動します。	{version} está lista. Al instalarla se reinicia Backplane.
+update.do.download	Download now	今すぐダウンロード	Descargar ahora
+update.do.cancel	Cancel download	ダウンロードをキャンセル	Cancelar descarga
+update.do.install	Restart & install	再起動してインストール	Reiniciar e instalar
+gpui.appupdate.progress	{percent}% · {done} of {total} MB	{percent}% · {done} / {total} MB	{percent}% · {done} de {total} MB
 """#
 
     /// thread.count = {n, plural, one {# thread} other {# threads}}
@@ -9135,6 +9271,27 @@ kicad.said.unread	the board could not be read	基板を読み取れませんで�
     /// gpui.c.gerbers.unread = {file} could not be read: {why}
     static func gpui_c_gerbers_unread(file: String, why: String) -> String { f("gpui.c.gerbers.unread", ["file": file, "why": why]) }
 
+    /// gpui.c.system.unread = {file} could not be read: {why}
+    static func gpui_c_system_unread(file: String, why: String) -> String { f("gpui.c.system.unread", ["file": file, "why": why]) }
+
+    /// gpui.c.system.asm.missing = The 3D assembly is missing: {file}
+    static func gpui_c_system_asm_missing(file: String) -> String { f("gpui.c.system.asm.missing", ["file": file]) }
+
+    /// gpui.c.system.board.missing = {board} is missing: {file}
+    static func gpui_c_system_board_missing(board: String, file: String) -> String { f("gpui.c.system.board.missing", ["board": board, "file": file]) }
+
+    /// gpui.c.system.board.unnamed = {board} names no board file
+    static func gpui_c_system_board_unnamed(board: String) -> String { f("gpui.c.system.board.unnamed", ["board": board]) }
+
+    /// gpui.c.system.ondisk = Changed on disk: {file}. Press Cancel, then open the System page and choose which version to keep.
+    static func gpui_c_system_ondisk(file: String) -> String { f("gpui.c.system.ondisk", ["file": file]) }
+
+    /// gpui.c.system.newer = {file} has parts that this version of the editor does not know. It is not opened here, because saving would remove them.
+    static func gpui_c_system_newer(file: String) -> String { f("gpui.c.system.newer", ["file": file]) }
+
+    /// gpui.c.system.newer.waiting = {file} was changed by another program and now has parts that this version of the editor does not know. Your unsaved changes are kept, but cannot be saved into it. They come back here once those parts are gone.
+    static func gpui_c_system_newer_waiting(file: String) -> String { f("gpui.c.system.newer.waiting", ["file": file]) }
+
     /// gpui.c.kicad.package.broken = The installed KiCad package could not be loaded: {why}
     static func gpui_c_kicad_package_broken(why: String) -> String { f("gpui.c.kicad.package.broken", ["why": why]) }
 
@@ -9330,7 +9487,7 @@ kicad.said.unread	the board could not be read	基板を読み取れませんで�
     /// gpui.e.kicad.ask.note = Downloads Backplane KiCad {version} (about 1 GB) from {from}, checks its checksum and unpacks it into {into}. It needs no administrator password and changes nothing else on this computer.
     static func gpui_e_kicad_ask_note(version: String, from: String, into: String) -> String { f("gpui.e.kicad.ask.note", ["version": version, "from": from, "into": into]) }
 
-    /// gpui.e.kicad.offer = Backplane KiCad {version} for this computer, from {from}. Agents edit boards with it, and it runs the checks and exports.
+    /// gpui.e.kicad.offer = Backplane KiCad {version} for this computer, from {from}. Agents edit boards with it, and it runs the checks and exports. Backplane KiCad saves KiCad 10.99 files; use Export project for KiCad 10… to open a copy in stock KiCad 10.
     static func gpui_e_kicad_offer(version: String, from: String) -> String { f("gpui.e.kicad.offer", ["version": version, "from": from]) }
 
     /// gpui.e.kicad.found.version = version {version} · {path}
@@ -9339,7 +9496,7 @@ kicad.said.unread	the board could not be read	基板を読み取れませんで�
     /// gpui.e.kicad.found.stock = stock KiCad {version} · {path}
     static func gpui_e_kicad_found_stock(version: String, path: String) -> String { f("gpui.e.kicad.found.stock", ["version": version, "path": path]) }
 
-    /// gpui.e.kicad.offer.stock = This computer's KiCad is stock KiCad {version}. It can open in windows of its own, and agents cannot edit in it. Backplane KiCad {pin}, from {from}, goes beside it and opens inside Backplane.
+    /// gpui.e.kicad.offer.stock = This computer's KiCad is stock KiCad {version}. It can open in windows of its own, and agents cannot edit in it. Backplane KiCad {pin}, from {from}, goes beside it and opens inside Backplane. Backplane KiCad saves KiCad 10.99 files; use Export project for KiCad 10… to open a copy in stock KiCad 10.
     static func gpui_e_kicad_offer_stock(version: String, pin: String, from: String) -> String { f("gpui.e.kicad.offer.stock", ["version": version, "pin": pin, "from": from]) }
 
     /// gpui.e.kicad.found = found · {path}
@@ -11331,6 +11488,27 @@ kicad.said.unread	the board could not be read	基板を読み取れませんで�
     /// order.estimate.warnings = Warning: {warnings}
     static func order_estimate_warnings(warnings: String) -> String { f("order.estimate.warnings", ["warnings": warnings]) }
 
+    /// order.note.sent = Sent for a quote: {n, plural, one {# file} other {# files}} from {dir}
+    static func order_note_sent(n: Int, dir: String) -> String { f("order.note.sent", ["n": String(n), "dir": dir]) }
+
+    /// order.note.changed = Not sent: in {dir} these files are no longer as you approved them: {files}.
+    static func order_note_changed(dir: String, files: String) -> String { f("order.note.changed", ["dir": dir, "files": files]) }
+
+    /// order.note.changed.more = Not sent: in {dir} these files are no longer as you approved them: {files} and {n} more.
+    static func order_note_changed_more(dir: String, files: String, n: String) -> String { f("order.note.changed.more", ["dir": dir, "files": files, "n": n]) }
+
+    /// order.note.space = Not sent: there is not enough space on the disk for a private copy of the files ({need} MB needed, {free} MB free).
+    static func order_note_space(need: String, free: String) -> String { f("order.note.space", ["need": need, "free": free]) }
+
+    /// order.note.copy = Not sent: a file could not be copied for sending: {why}.
+    static func order_note_copy(why: String) -> String { f("order.note.copy", ["why": why]) }
+
+    /// order.note.check = Not sent: the last check of the files found a problem: {why}.
+    static func order_note_check(why: String) -> String { f("order.note.check", ["why": why]) }
+
+    /// order.note.refused = Not sent for a quote: the order server did not take the files: {why}.
+    static func order_note_refused(why: String) -> String { f("order.note.refused", ["why": why]) }
+
     /// web.home.lead = Lead time: {n} days
     static func web_home_lead(n: String) -> String { f("web.home.lead", ["n": n]) }
 
@@ -11903,4 +12081,40 @@ kicad.said.unread	the board could not be read	基板を読み取れませんで�
 
     /// kicad.said.rough = The hottest point moves {n} % when the cells are halved: its temperature is rough
     static func kicad_said_rough(n: String) -> String { f("kicad.said.rough", ["n": n]) }
+
+    /// onboard.step.signin.run = Needs sign-in. Run {cmd} in a terminal.
+    static func onboard_step_signin_run(cmd: String) -> String { f("onboard.step.signin.run", ["cmd": cmd]) }
+
+    /// onboard.step.signin.unsure = Sign-in not confirmed. Run {cmd} in a terminal if needed.
+    static func onboard_step_signin_unsure(cmd: String) -> String { f("onboard.step.signin.unsure", ["cmd": cmd]) }
+
+    /// onboard.step.update.needed = Update needed: version {found} is older than {need}
+    static func onboard_step_update_needed(found: String, need: String) -> String { f("onboard.step.update.needed", ["found": found, "need": need]) }
+
+    /// cat.lounge.likes = {name} likes that
+    static func cat_lounge_likes(name: String) -> String { f("cat.lounge.likes", ["name": name]) }
+
+    /// cat.lounge.purrs = {name} is purring
+    static func cat_lounge_purrs(name: String) -> String { f("cat.lounge.purrs", ["name": name]) }
+
+    /// cat.lounge.pets = {n, plural, one {# pet} other {# pets}}
+    static func cat_lounge_pets(n: Int) -> String { f("cat.lounge.pets", ["n": String(n)]) }
+
+    /// update.line.available = {version} is available. Its download was cancelled.
+    static func update_line_available(version: String) -> String { f("update.line.available", ["version": version]) }
+
+    /// update.line.downloading = {from} → {to} · Downloading {percent}% · {done} of {total} MB
+    static func update_line_downloading(from: String, to: String, percent: String, done: String, total: String) -> String { f("update.line.downloading", ["from": from, "to": to, "percent": percent, "done": done, "total": total]) }
+
+    /// update.line.downloading.speed = {from} → {to} · Downloading {percent}% · {done} of {total} MB · {speed}
+    static func update_line_downloading_speed(from: String, to: String, percent: String, done: String, total: String, speed: String) -> String { f("update.line.downloading.speed", ["from": from, "to": to, "percent": percent, "done": done, "total": total, "speed": speed]) }
+
+    /// update.line.verifying = {from} → {to} · Verifying the download.
+    static func update_line_verifying(from: String, to: String) -> String { f("update.line.verifying", ["from": from, "to": to]) }
+
+    /// update.line.ready = {version} is ready. Installing it restarts Backplane.
+    static func update_line_ready(version: String) -> String { f("update.line.ready", ["version": version]) }
+
+    /// gpui.appupdate.progress = {percent}% · {done} of {total} MB
+    static func gpui_appupdate_progress(percent: String, done: String, total: String) -> String { f("gpui.appupdate.progress", ["percent": percent, "done": done, "total": total]) }
 }

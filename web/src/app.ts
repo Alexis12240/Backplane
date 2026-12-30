@@ -19,11 +19,12 @@ import { ChatView, type EntryItem, type ReviewBar, type UnansweredNotice } from 
 import type { MessageRef } from "./user-refs";
 import { ComposerView, holdsParts, tooMuch, type Completion, type MentionItem, type PendingAttachment, type SlashCommand } from "./composer";
 import { DraftStore } from "./drafts";
+import { AskWords } from "./ask-words";
 import { DESK_LOOK_BEAT_MS, DeskPresenceTracker } from "./desk-presence";
 import type { DeliveryView } from "./delivery-ladder";
 import { renderMemoryConflicts, type MemoryConflictCard } from "./memory-conflicts";
 import { renderSecondMachinePrompt, type SecondMachinePromptView } from "./second-machine";
-import { folderSilent, onLocaleChange, setLocale, t, trs } from "./i18n";
+import { folderSilent, NOT_FOR_BROWSER, onLocaleChange, refusedLine, setLocale, t, trs } from "./i18n";
 import { deleteError, deleteParams, postDeleteParams } from "./message-delete";
 import { isTransientSendError, WebOutbox } from "./outbox";
 import { claimLeft, newPage, SentOnce, withoutLeft } from "./sent-once";
@@ -38,6 +39,7 @@ import { SubViewPane } from "./sub-view";
 import { draftWithEdit, parseQueue, queueActParams, queueEditText, QueueStrip } from "./queue-strip";
 import { signOut } from "./logout";
 import { RUN_IN_TERMINAL_EVENT, parseShareRoute } from "./md";
+import { BrowserReveal, browserOffered } from "./browser-reveal";
 import { MgmtStrip } from "./mgmt-lazy";
 import { NotifySoundPlayer } from "./notify-sound";
 import { WebNotifier, type WebNotifyTarget } from "./web-notify";
@@ -48,6 +50,7 @@ import { parseProjectHome, projectCrumbTarget, rawProjectId } from "./project-ho
 import { parseSwarmBoard, SwarmView } from "./swarm";
 import { isLocalNoProviderError, parseNoProvider, type NoProviderNotice } from "./provider-notice";
 import { parseRingList } from "./ring-model";
+import { openUberbotDialog } from "./cat-picker";
 import { SidebarSaver } from "./sidebar-save";
 import {
   buildProjectRailParams,
@@ -96,13 +99,14 @@ import { swarmOfRoomLink } from "./linkroom";
 import { ViewerPopoutHost, canPopOut, runPopoutWindow } from "./viewer-popout";
 import { overflowEdges } from "./overflow-edges";
 import { parsePopoutHash, popoutTabs, type PopoutSpec } from "./viewer-popout-model";
+import { isSolidCraftCad } from "./viewers/files-model";
 import { mountViewerPane } from "./viewers/viewer-lazy";
 import type { NetMap } from "./viewers/net-map";
 import type { HeatFilm } from "./viewers/heat-film";
 import type { PartPlace } from "./mgmt-model";
 
 // What the viewer pane's chunk takes from this one instead of a second copy (build.ts VIEWER_SHARED)
-export { folderSilent, onLocaleChange, t, trs } from "./i18n";
+export { folderSilent, onLocaleChange, refusedLine, t, trs } from "./i18n";
 export { renderMarkdown } from "./md";
 export { editorButton, openEditor } from "./editor";
 export { mediaCopyButton } from "./media-copy";
@@ -116,6 +120,7 @@ export interface RailHas {
   schematic?: boolean;
   mech?: boolean;
   gerbers?: boolean;
+  system?: boolean;
 }
 
 export interface ViewerHostApi {
@@ -182,6 +187,7 @@ function hasForKind(has: RailHas | undefined, kind: string): boolean {
   if (kind === "split") return has.board !== false;
   if (kind === "mech") return has.mech !== false;
   if (kind === "gerbers") return has.gerbers !== false;
+  if (kind === "system") return has.system !== false;
   return true;
 }
 
@@ -488,7 +494,7 @@ function mountApp(): void {
   root.append(topbar, body);
 
   const hub = new HubClient();
-  hub.words = (english) => folderSilent(english) ?? english;
+  hub.words = (english) => english === NOT_FOR_BROWSER ? refusedLine() : folderSilent(english) ?? english;
   let sections: SidebarSection[] | null = null;
   const notifySound = new NotifySoundPlayer();
   notifySound.installUnlockListeners();
@@ -537,6 +543,8 @@ function mountApp(): void {
   let projects: ProjectItem[] = [];
   let threads: ThreadItem[] = [];
   let bots: BotItem[] = [];
+  /** The hub has said its bots: until then "no uberbot" is not known. */
+  let botsKnown = false;
   let rooms: RoomItem[] = [];
   let hostDisplayName = "";
   let favoriteModels: string[] = [];
@@ -627,6 +635,16 @@ function mountApp(): void {
   const projectHostThread = new Map<string, string>();
   const hostPaneState = new Map<string, { primary: string; secondary: string }>();
   const draftStore = new DraftStore<PendingAttachment>();
+  const askWords = new AskWords(draftStore);
+  /** Words typed at a question that was closed without them go into the message field when it is empty. */
+  function wordsBack(entries: readonly EntryItem[]): void {
+    for (const { ask } of entries) {
+      const words = ask ? askWords.closed(selectedThreadId, ask, composer.getDraft()) : "";
+      if (!words) continue;
+      draftStore.set(selectedThreadId, words);
+      composer.setDraft(words, false, false);
+    }
+  }
   let shellHashes: Record<string, string> = {};
   const threadCache = new SnapshotCache<{
     entries: EntryItem[];
@@ -741,6 +759,7 @@ function mountApp(): void {
     const id = rawThreadId(roomId);
     if (!id) return;
     closeProjectHome();
+    browserReveal.went(); // the swarm takes the place of the thread: nobody left its Browser
     closeViewer(true);
     voice.cancel();
     composer.closeModelPicker();
@@ -778,6 +797,52 @@ function mountApp(): void {
     } else {
       hostPaneState.set(key, { primary: activeRailKind, secondary: secondaryRailKind });
     }
+    lookAtBrowser("");
+  }
+
+  // ---- the thread's Browser opens by itself when an agent shows a page there (browser-reveal.ts has the rule)
+  const browserReveal = new BrowserReveal((() => { try { return window.localStorage; } catch { return undefined; } })());
+  type BrowserWatch = { hello: HelloFrame | null; thread: string; sub?: SubId };
+  let browserWatch: BrowserWatch | null = null;
+  let browserTabs = "";
+
+  function browserOnShow(): boolean {
+    const out = popout.state();
+    return out ? out.kind === "browser" && out.thread === selectedThreadId : activeRailKind === "browser" || secondaryRailKind === "browser";
+  }
+
+  /** What is on show now; with the tabs info, an agent's new show opens the Browser. */
+  function lookAtBrowser(tabs: string): void {
+    if (!selectedThreadId || selectedSwarmId || activeViewerThread() !== selectedThreadId) return;
+    const go = browserReveal.step(selectedThreadId, tabs, browserOnShow());
+    // a phone's window has room for the chat or the page, not both: the question's Open Browser and the rail are the way there
+    if (go && window.innerWidth > 600) openViewer("browser", selectedThreadId);
+    chat.setBrowserOffered(browserOffered(browserTabs, browserOnShow()));
+  }
+
+  /** Follows the open thread's Browser; a subscription belongs to its connection. */
+  function watchThreadBrowser(thread: string): void {
+    const old = browserWatch;
+    const hello = hub.hello;
+    if (old?.thread !== thread) browserTabs = "";
+    // the pane was put back as this thread had it: no change until here was the person's
+    browserReveal.went();
+    lookAtBrowser(browserTabs);
+    if (old && old.thread === thread && old.hello === hello) return;
+    if (old?.sub !== undefined && old.hello === hello) void hub.rpc("unsubscribe", { sub: old.sub }).catch(() => {});
+    browserWatch = null;
+    if (!thread || !hub.hasFeature("browserTabs")) return;
+    const mine: BrowserWatch = { hello, thread };
+    browserWatch = mine;
+    void hub.rpc<{ sub?: SubId; tabs?: string }>("subscribe", { topic: "browser", thread }).then((r) => {
+      if (browserWatch !== mine) {
+        if (r.sub !== undefined && hub.hello === hello) void hub.rpc("unsubscribe", { sub: r.sub }).catch(() => {});
+        return;
+      }
+      mine.sub = r.sub;
+      browserTabs = r.tabs ?? "";
+      lookAtBrowser(browserTabs);
+    }).catch(() => { if (browserWatch === mine) browserWatch = null; });
   }
 
   function restoreHostPaneState(hostId: string): void {
@@ -852,6 +917,17 @@ function mountApp(): void {
     onOpenProject: (projectId) => openProjectHome(rawProjectId(projectId)),
     canOpenProject: () => hub.hasFeature("projecthome"),
     onSelectBot: (bot) => { void openThread(bot.thread); },
+    needsUber: () => botsKnown && !bots.some((b) => b.uber),
+    onNewUber: () => {
+      void hub.rpc<{ presets?: Array<{ name: string; color: string }> }>("cat.rig", {}).catch(() => null).then((rig) => {
+        openUberbotDialog(root ?? document.body, rig?.presets ?? [], async (name, color) => {
+          const made = await hub.rpc<{ bot?: string }>("bot.create", { name, color });
+          await loadLists();
+          const b = bots.find((x) => x.id === made.bot);
+          if (b?.thread) void openThread(b.thread);
+        });
+      });
+    },
     onDeleteBot: async (bot) => {
       await hub.rpc("bot.delete", { bot: bot.id });
       const res = await hub.rpc<{ bots?: BotItem[]; rooms?: RoomItem[] }>("bots.list", {}).catch(() => null);
@@ -863,7 +939,7 @@ function mountApp(): void {
       }
       draftStore.clear(bot.thread);
       if (selectedThreadId === bot.thread) {
-        selectedThreadId = ""; void sandboxBadge.refresh();
+        selectedThreadId = ""; watchThreadBrowser(""); void sandboxBadge.refresh();
         composer.setDraft("", false, false);
         composer.setAttachments([]);
         chat.setThread(null, [], false, null, null);
@@ -938,6 +1014,7 @@ function mountApp(): void {
       if (go.kind !== "call") return;
       const next = needAfter(await hub.rpc(go.method, go.params));
       if (next?.kind === "thread") void openThread(next.id);
+      if (next?.kind === "account") void settings.openAccount(next.id);
       void refreshSections();
       void focusView.refresh();
     },
@@ -972,11 +1049,6 @@ function mountApp(): void {
         .catch(() => {});
     },
     onOpenSettings: () => settings.open("machines"),
-    onRetryHomeMove: (to: string) => {
-      void hub.rpc("home.move", { to }).catch(() => {
-        settings.open("machines");
-      });
-    },
   }, crewHost);
 
   const chat = new ChatView(centerEl, {
@@ -1007,6 +1079,7 @@ function mountApp(): void {
     onAckPush: (id, acked) => { void hub.rpc("push.ack", { id, acked }).catch(() => {}); },
     onAckAllPush: (threadId) => { void hub.rpc("push.ack_all", { thread: threadId }).catch(() => {}); },
     onOpenAccounts: () => { openAccounts(); },
+    onOpenBrowser: () => { if (selectedThreadId) openViewer("browser", selectedThreadId); },
     onAnswerAsk: (askId, answer) => {
       if (answer.startsWith("__oauth__:")) {
         const [, authAction, serverId] = answer.split(":");
@@ -1029,10 +1102,16 @@ function mountApp(): void {
           return;
         }
       }
-      void hub.rpc("ask.answer", { ask: askId, answer }).catch((e) => {
+      const thread = selectedThreadId;
+      void askWords.press(thread, askId, () => hub.rpc("ask.answer", { ask: askId, answer })).catch((e) => {
         const msg = e instanceof Error ? e.message : "Could not send answer";
         if (!chat.showProposalError(askId, msg)) composer.showError(msg);
+        if (thread === selectedThreadId) wordsBack(chat.getEntries().filter((x) => x.ask?.id === askId));
       });
+    },
+    askWords: {
+      get: (askId) => askWords.get(selectedThreadId, askId),
+      set: (askId, text) => askWords.set(selectedThreadId, askId, text),
     },
     onDecideApproval: async (params) => {
       try {
@@ -1082,11 +1161,7 @@ function mountApp(): void {
     },
     onUnansweredAction: (action, value) => {
       if (!selectedThreadId) return;
-      if (action === "again" || action === "thread-again") {
-        void hub.rpc("thread.again", { thread: selectedThreadId, value }).catch(() => {});
-      } else {
-        void hub.rpc("thread.act", { thread: selectedThreadId, action, value }).catch(() => {});
-      }
+      void hub.rpc("thread.act", { thread: selectedThreadId, action, value }).catch(() => {});
     },
     // feature `delete`: the hub deletes and pushes `entry.removed` (the row goes then); a refusal is its sentence
     canDeleteEntries: () => hub.hasFeature("delete"),
@@ -1710,6 +1785,7 @@ function mountApp(): void {
           const res = await hub.rpc<{ rail?: RailEntry[]; has?: RailHas; host?: string }>("viewer.rail", {
             project: pid,
             page: id,
+            system: true,
             ensure: true,
           });
           if (homeProjectId !== pid) return;
@@ -1774,6 +1850,8 @@ function mountApp(): void {
 
   connectKeys((method,params)=>hub.rpc(method,{...params}));
   const settings = new SettingsModal(root, {
+    onGetCats: () => ({ bots, first: (bots.find((b) => b.thread === selectedThreadId) ?? bots.find((b) => b.uber))?.id ?? null }),
+    onGetRig: async (look, color, mood) => (await hub.rpc<{ parts?: import("./cat-lounge").RigPart[] }>("cat.rig", { look, color, mood })).parts ?? [],
     onGetApprovalGrants: async () => {
       const res = await hub.rpc<{ grants?: import("./permissions-grants").PersonalApprovalGrantView[] }>("approval.grants.get", {});
       return res.grants ?? [];
@@ -1794,9 +1872,6 @@ function mountApp(): void {
     onLoadDevices: async () => {
       const res = await hub.rpc<{ rows?: SettingsRow[] }>("devices.page", {});
       return res.rows ?? [];
-    },
-    onDevicesAct: async (action, value) => {
-      await hub.rpc("devices.page.act", { action, value });
     },
     machineSetup: {
       allowed: () => hub.getState() === "connected" && hub.hasFeature("machineSetupOwner"),
@@ -1826,16 +1901,8 @@ function mountApp(): void {
     },
     onGetHubTheme: () => hubTheme,
     onGetNotifySound: () => notifySound.isEnabled(),
-    onSetNotifySound: async (on) => {
-      notifySound.setEnabled(on);
-      if (hub.getState() === "connected") {
-        await hub.rpc("notify.page.act", {
-          action: "setting",
-          value: on ? "notify.sound=on" : "notify.sound=off",
-          fields: {},
-        }).catch(() => {});
-      }
-    },
+    onSetNotifySound: (on) => { notifySound.setEnabled(on); },
+    onNotifyVolume: (pct) => { if (pct !== undefined) notifySound.setVolume(pct); return notifySound.getVolume(); },
     onTestNotifySound: () => notifySound.playTest(),
     onGetLocalePref: () => localePref,
     onSetLocalePref: (next) => {
@@ -1853,21 +1920,17 @@ function mountApp(): void {
     onMcpPage: async (ui, fields) => hub.rpc("mcp.page", { ui, fields }),
     onMcpAct: async (action, value, ui, fields, extra) => hub.rpc("mcp.page.act", { action, value, ui, fields, ...(extra ?? {}) }),
     hasSkills: () => hub.hasFeature("skillsettings"),
-    onSkillsPage: async (ui, fields) => hub.rpc("skill.page", { ui, fields }),
     hasSandbox: () => hub.hasFeature("sandbox"),
     onSandboxPage: async () => hub.rpc<SandboxPage>("sandbox.page", {}),
     onSandboxAct: sandboxAct,
     onSandboxChanged: () => sandboxBadge.soon(0),
-    onSkillsAct: async (action, value, ui, fields) => hub.rpc("skill.page.act", { action, value, ui, fields }),
     onLoadLimits: async (editors, labs) => hub.rpc("limits.get", {editors, labs, thread:selectedThreadId}),
     onInstallBlood: async version => { await hub.rpc("kicad.blood.install", { version, consent: true }); },
-    onLoadEnterprise: async () => hub.rpc("enterprise", { op: "status" }),
+    onCancelBlood: async () => { await hub.rpc("kicad.install.cancel", {}); },
     onAccountsPage: async () => hub.rpc("accounts.page", {}),
     onAccountsUsage: () => (hub.hasFeature("accounts.usage") ? (frame) => hub.rpc("accounts.usage", { frame }) : undefined),
     onAccountView: async (profile) => hub.rpc("account.view", { profile }),
     onAccountAct: async (params) => hub.rpc("account.act", params),
-    onSyncEnterprise: async () => hub.rpc("enterprise", { op: "sync_now" }),
-    onEnterpriseLink: async (link) => hub.rpc("enterprise", { op: link ? "autolink_reconnect" : "autolink_unlink" }),
     onSetLimit: async (key, value) => {
       await hub.rpc("limits.set", { key, value });
     },
@@ -1877,6 +1940,14 @@ function mountApp(): void {
       await hub.rpc("notify.page.act", { action, value, fields: fields ?? {} });
     },
     onPushTest: async (force) => hub.rpc("push.test", { force }),
+    onHubUpdateStatus: async () => hub.rpc("update.status", {}),
+    onHubUpdateAct: async (act) => {
+      if (act === "cancel") return hub.rpc("update.cancel", {});
+      if (act === "now") return hub.rpc("update.now", {});
+      if (act === "later") return hub.rpc("update.later", {});
+      // `ask`: this page offers Restart & install itself, so a look installs nothing that automatic updates would not
+      return hub.rpc("update.check", { ask: true });
+    },
     onFleetUpdateStatus: async () => hub.rpc("fleet.update.status", {}),
     onFleetUpdateStart: async (machines, providers, retryFailed) => hub.rpc("fleet.update.start", { ...(machines ? { machines } : {}), ...(providers ? { providers } : {}), ...(retryFailed ? { retryFailed: true } : {}) }),
     onFleetUpdateCancel: async () => hub.rpc("fleet.update.cancel", {}),
@@ -2417,7 +2488,7 @@ function mountApp(): void {
     const ext = path.split(".").pop()?.toLowerCase() ?? "";
     if (ext === "kicad_pcb" || ext === "pcbdoc") return "board";
     if (ext === "kicad_sch" || ext === "schdoc") return "schematic";
-    if (["step", "stp", "glb", "sc", "solidcraft", "iges", "igs", "stl", "3mf", "obj"].includes(ext)) return "mech";
+    if (isSolidCraftCad(path)) return "mech";
     return "files";
   }
 
@@ -2614,8 +2685,8 @@ function mountApp(): void {
       const params = isProject
         ? buildProjectRailParams(projectId, activeRailKind, prefer, hasProjectRail)
         : threadId.startsWith("@room:")
-          ? { room: threadId.slice(6), page: activeRailKind }
-          : { thread: threadId, page: activeRailKind };
+          ? { room: threadId.slice(6), page: activeRailKind, system: true }
+          : { thread: threadId, page: activeRailKind, system: true };
       let res: {
         rail?: RailEntry[] | null;
         items?: RailEntry[];
@@ -2627,7 +2698,7 @@ function mountApp(): void {
         res = await hub.rpc("viewer.rail", params);
       } catch (err) {
         if (isProject && hasProjectRail) {
-          res = await hub.rpc("viewer.rail", { thread: `project-home-${projectId}`, page: activeRailKind });
+          res = await hub.rpc("viewer.rail", { thread: `project-home-${projectId}`, page: activeRailKind, system: true });
         } else {
           throw err;
         }
@@ -2831,6 +2902,7 @@ function mountApp(): void {
       if (bRes) {
         bots = bRes.bots ?? [];
         rooms = bRes.rooms ?? [];
+        botsKnown = true;
       }
       const removed = new Set(sRes.removed ?? []);
       const updatedPids = new Set((sRes.projects ?? []).map((p) => p.id));
@@ -2961,7 +3033,7 @@ function mountApp(): void {
       // a reconnect while a project's home is on show: the thread under it is opened again, the home stays
       await openThread(targetId, homeProjectId !== "");
     } else {
-      selectedThreadId = ""; void sandboxBadge.refresh();
+      selectedThreadId = ""; watchThreadBrowser(""); void sandboxBadge.refresh();
       workStrip.set("", null);
       subView.moved("");
       queueStrip.set("", null);
@@ -3048,7 +3120,7 @@ function mountApp(): void {
     if (otherThread) void sandboxBadge.refresh();
     if (otherThread) {
       const next = draftStore.switchThread(prevThreadId, threadId, composer.getDraft(), composer.getAttachments());
-      composer.setDraft(next.text, false, false);
+      composer.setDraft(next.text || askWords.recover(threadId), false, false);
       composer.setAttachments(next.attachments);
       composer.dismissPopup();
       composer.resetSkillPills();
@@ -3070,6 +3142,7 @@ function mountApp(): void {
     if (!keepHome) {
       restoreHostPaneState(threadId);
     }
+    watchThreadBrowser(threadId);
     workStrip.set(threadId, cached?.work ?? null);
     subView.moved(threadId);
     queueStrip.set(threadId, null);
@@ -3078,6 +3151,7 @@ function mountApp(): void {
       seenByHub(threadId, cached.entries);
       const merged = [...cached.entries, ...localBubbles(threadId, cached.entries)];
       chat.setThread(th, merged, Boolean(cached.olderCursor), cached.review, cached.unanswered);
+      wordsBack(cached.entries);
       railItems = cached.rail;
       rail.setItems(cached.rail);
     } else {
@@ -3172,6 +3246,7 @@ function mountApp(): void {
       seenByHub(threadId, entries);
       threadCache.set(threadId, { entries, ids, olderCursor, review, unanswered, rail: nextRail, hashes, work });
       chat.setThread(th, [...entries, ...localBubbles(threadId, entries)], Boolean(olderCursor), review, unanswered);
+      wordsBack(entries);
       chat.setParas(parseParas(res.paras));
       workStrip.set(threadId, work);
 
@@ -3238,6 +3313,7 @@ function mountApp(): void {
       hashes: cached?.hashes ?? {},
     });
     chat.setThread(th, [...entries, ...localBubbles(threadId, entries)], Boolean(olderCursor), review, unanswered);
+    wordsBack(entries);
 
     if (hub.hasFeature("reviewmode")) {
       void hub.rpc<{ review?: ReviewBar | null }>("thread.review", { thread: threadId }).then((r) => {
@@ -3738,6 +3814,7 @@ function mountApp(): void {
       }
       if (hello.theme) applyHubTheme(hello.theme);
       if (typeof hello.notifySound === "boolean") notifySound.setEnabled(hello.notifySound);
+      if (typeof hello.notifySoundVolume === "number") notifySound.setVolume(hello.notifySoundVolume);
       if (hello.name) {
         hostDisplayName = hello.name;
         sidebar.setHostName(hello.name);
@@ -3778,6 +3855,7 @@ function mountApp(): void {
       // a clone's pushes may have been missed while the socket was down
       addProject.reconcile();
       void flushOutbox();
+      if (selectedThreadId) watchThreadBrowser(selectedThreadId);
     } else {
       chat.setParas([]);
       deskPresence.reset();
@@ -3802,7 +3880,7 @@ function mountApp(): void {
       return;
     }
     if (frame.t === "notify") {
-      notifySound.onNotifyFrame({ sound: frame.sound });
+      notifySound.onNotifyFrame(frame);
       webNotifier.onNotify(frame as Record<string, unknown>);
       return;
     }
@@ -3829,6 +3907,11 @@ function mountApp(): void {
       if(info["keybinds.changed"]) refreshKeys();
       if (Object.prototype.hasOwnProperty.call(info, "sandbox.caps")) sandboxBadge.soon();
       mgmt.handleInfo(info);
+      const tabs = browserWatch ? info[`browser.tabs.${browserWatch.thread}`] : undefined;
+      if (typeof tabs === "string" && browserWatch?.thread === selectedThreadId) {
+        browserTabs = tabs;
+        lookAtBrowser(tabs);
+      }
       if ((homeProjectId || selectedThreadId || selectedSwarmId) && frameAffectsRail(frame as Record<string, unknown>)) {
         scheduleRailRefresh();
       }
@@ -3851,8 +3934,14 @@ function mountApp(): void {
     if (onboard.isOpen() && (p.k === "enterprise" || p.k === "enterprise.status" || p.k === "info" || p.k === "setting" || p.k === "onboard" || p.k === "project" || p.k === "bot" || p.k === "accounts")) {
       void onboard.refresh();
     }
+    if (p.k === "notifySound") {
+      if (typeof p.notifySound === "boolean") notifySound.setEnabled(p.notifySound);
+      if (typeof p.notifySoundVolume === "number") notifySound.setVolume(p.notifySoundVolume);
+      if (settings.isOpen()) void settings.refresh();
+      return;
+    }
     if (p.k === "notify") {
-      notifySound.onNotifyFrame({ sound: p.sound });
+      notifySound.onNotifyFrame(p);
       webNotifier.onNotify(p as unknown as Record<string, unknown>);
       return;
     }
@@ -3910,6 +3999,7 @@ function mountApp(): void {
           seenByHub(p.thread, [entry]);
           if (p.thread === selectedThreadId) {
             chat.upsertEntry(entry, parseIds(p.paras));
+            wordsBack([entry]);
             // a message of the person's (from here or another client) joins or leaves the queue
             if (entry.kind === "user") void refreshQueue(selectedThreadId);
           }
@@ -4228,7 +4318,7 @@ function mountPopoutApp(spec: PopoutSpec): void {
   overflowEdges(tabsEl, t("web.popout.tabs", "Viewer pages"), "popout-tabs");
 
   const hub = new HubClient();
-  hub.words = (english) => folderSilent(english) ?? english;
+  hub.words = (english) => english === NOT_FOR_BROWSER ? refusedLine() : folderSilent(english) ?? english;
   // Popouts boot without mountApp and have their own DOM and hub connection.
   const privacy = new StreamerDom(document.body, () => setStreamer(!isStreamerOn()), crumb);
   let popoutIds = emptyIds();
@@ -4287,7 +4377,7 @@ function mountPopoutApp(spec: PopoutSpec): void {
     if (hub.getState() !== "connected" || !hub.hasFeature("rail")) return;
     const gen = ++railGen;
     try {
-      const res = await hub.rpc<{ rail?: RailEntry[] | null; items?: RailEntry[]; has?: RailHas }>("viewer.rail", { thread: curThread, page: curKind });
+      const res = await hub.rpc<{ rail?: RailEntry[] | null; items?: RailEntry[]; has?: RailHas }>("viewer.rail", { thread: curThread, page: curKind, system: true });
       if (gen !== railGen) return;
       railRows = Array.isArray(res.rail) ? res.rail : Array.isArray(res.items) ? res.items : [];
       renderTabs();

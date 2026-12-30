@@ -276,12 +276,38 @@ pub fn valid_for(text: &str) -> Option<u64> {
 }
 /// The terminal's escape sequences (colour, cursor moves) out of what a CLI on a pty printed.
 pub fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len()); let mut it = s.chars().peekable();
+    let mut out = String::with_capacity(s.len()); let mut it = s.chars().peekable(); let mut row: Option<u32> = None;
     while let Some(c) = it.next() {
-        if c != '\u{1b}' { out.push(c); continue }
+        if c != '\u{1b}' {
+            if c == '\n' { row = row.map(|r| r + 1); }
+            out.push(c); continue
+        }
         match it.peek() {
-            // Claude Code's Ink places words by column (`Paste\e[8Gcode`): a column move is a gap between words
-            Some('[') => { it.next(); while let Some(&d) = it.peek() { it.next(); if ('@'..='~').contains(&d) { if matches!(d, 'G' | 'C') && !out.ends_with([' ', '\n', '\r']) && !out.is_empty() { out.push(' ') } break } } }
+            // Claude Code's Ink places words by column (`Paste\e[8Gcode`), and Windows ConPTY positions rows/cols with `H`/`f`/`A`/`B`/`E`/`F`.
+            // Same-row moves insert a space; row changes insert a newline so line-based checks (`refusal`, `last_said`, whole-token) stay accurate.
+            Some('[') => {
+                it.next(); let mut params = String::new();
+                while let Some(&d) = it.peek() {
+                    it.next();
+                    if ('@'..='~').contains(&d) {
+                        let sep = match d {
+                            'H' | 'f' => {
+                                let r = params.split(';').next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(1);
+                                let changed = row != Some(r); row = Some(r);
+                                if changed { Some('\n') } else { Some(' ') }
+                            }
+                            'A' | 'B' | 'E' | 'F' => { row = None; Some('\n') }
+                            'G' | 'C' => Some(' '),
+                            _ => None,
+                        };
+                        if let Some(ch) = sep {
+                            if !out.is_empty() && (ch == '\n' && !out.ends_with(['\n', '\r']) || ch == ' ' && !out.ends_with([' ', '\n', '\r'])) { out.push(ch); }
+                        }
+                        break
+                    }
+                    params.push(d);
+                }
+            }
             Some(']') => { it.next(); while let Some(d) = it.next() { if d == '\u{7}' { break } if d == '\u{1b}' { it.next(); break } } }
             Some(_) => { it.next(); }
             None => {}
@@ -513,14 +539,22 @@ fn stranded_store(root: &Path, p: &Profile) -> Option<String> {
 // ---- child processes ----
 
 /// On Windows, unwrap npm `.cmd` / `#!/bin/sh` shims directly to their target `.exe` or `node.exe <script>` so probes never go through `cmd.exe` or `sh.exe`.
-fn unshim_cmd(cmd: &Path) -> (PathBuf, Vec<String>) {
+pub(crate) fn unshim_cmd_with(cmd: &Path, path: Option<&std::ffi::OsStr>) -> (PathBuf, Vec<String>) {
     if cfg!(windows) {
-        if let Some((prog, pre)) = crate::agents::proc::unshim(cmd, &|| crate::agents::proc::find_in(crate::agents::proc::search_dirs(), "node", true)) {
+        let find_node = || {
+            path.and_then(|p| {
+                let dirs: Vec<PathBuf> = std::env::split_paths(p).collect();
+                crate::agents::proc::find_in(&dirs, "node", true)
+            })
+            .or_else(|| crate::agents::proc::find_in(crate::agents::proc::search_dirs(), "node", true))
+        };
+        if let Some((prog, pre)) = crate::agents::proc::unshim(cmd, &find_node) {
             return (prog, pre);
         }
     }
     (cmd.to_path_buf(), vec![])
 }
+fn unshim_cmd(cmd: &Path) -> (PathBuf, Vec<String>) { unshim_cmd_with(cmd, None) }
 
 /// Codex's app-server over JSON lines on stdio: requests with ids, notifications to a channel. Closed after its timeout.
 struct Rpc { stdin: ChildStdin, next: u64, pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, How>>>>>, notes: mpsc::UnboundedReceiver<Value>, child: Child }
@@ -577,7 +611,7 @@ impl Rpc {
 /// `account`, null when there is none, and `requiresOpenaiAuth`, whether their provider needs one. None when it does not answer within `limit`.
 pub async fn codex_account(prog: &Path, path: Option<&std::ffi::OsStr>, limit: Duration) -> Option<Value> {
     let deadline = tokio::time::Instant::now() + limit;
-    let (prog, pre) = unshim_cmd(prog);
+    let (prog, pre) = unshim_cmd_with(prog, path);
     let mut c = crate::proc::tokio_cmd_probe(crate::proc::Kind::Agent, &prog);
     if let Some(p) = path { c.env("PATH", p); }
     apply_env(&mut c, &[], false);
@@ -888,8 +922,9 @@ impl Accounts {
     /// `cli_within`, with how it failed.
     async fn cli_how(&self, limit: Duration, p: Option<&Profile>, program: &str, args: &[&str]) -> Result<(i32, Value), How> {
         let prog = (self.resolve)(program).map_err(|_| How::NotFound)?;
+        let (prog, pre) = unshim_cmd(&prog);
         let mut c = crate::proc::tokio_cmd_probe(crate::proc::Kind::Agent, &prog);
-        c.args(args); c.current_dir(&self.root); apply_env(&mut c, &self.environment(p).map_err(|_| How::NoStore)?, p.is_some());
+        c.args(&pre).args(args); c.current_dir(&self.root); apply_env(&mut c, &self.environment(p).map_err(|_| How::NoStore)?, p.is_some());
         c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
         let mut child = spawn(c).await.map_err(|e| How::not_started(&e))?;
         let mut out = child.stdout.take().ok_or(How::Unreadable)?;
@@ -912,8 +947,9 @@ impl Accounts {
     }
     async fn claude_read_with(&self, p: Option<&Profile>, want: &str, read_limit: Duration, exit_grace: Duration) -> Result<Value, String> {
         let prog = (self.resolve)("claude").map_err(|_| "The Claude CLI was not found on this machine.".to_string())?;
+        let (prog, pre) = unshim_cmd(&prog);
         let mut c = crate::proc::tokio_cmd_probe(crate::proc::Kind::Agent, &prog);
-        c.args(claude_pre(p)); c.args(super::models_probe::CLAUDE_PROBE);
+        c.args(&pre).args(claude_pre(p)); c.args(super::models_probe::CLAUDE_PROBE);
         c.current_dir(&self.root); apply_env(&mut c, &self.environment(p).map_err(|_| "This account's private folder could not be verified.".to_string())?, p.is_some());
         c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
         let mut child = spawn(c).await.map_err(|_| "The Claude CLI could not be started.".to_string())?;
@@ -1685,8 +1721,9 @@ impl Accounts {
             self.run_setup_token(&aid, cand, cmds, deadline).await
         } else {
             let Ok(prog) = (self.resolve)("claude") else { return self.cancel(&aid, "failed", "cli_start") };
+            let (prog, pre) = unshim_cmd(&prog);
             let mut c = crate::proc::tokio_cmd_probe(crate::proc::Kind::Agent, &prog);
-            c.args(["auth", "login", "--claudeai"]);
+            c.args(&pre).args(["auth", "login", "--claudeai"]);
             let Ok(mut env) = self.environment(Some(&cand)) else { return self.cancel(&aid, "failed", "cli_start") }; env.push(("BROWSER".into(), "/bin/true".into())); // the CLI prints its own authorization link; no browser is opened here
             apply_env(&mut c, &env, true);
             c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
@@ -1955,17 +1992,30 @@ impl Accounts {
                         { let mut g = self.inner.lock().unwrap(); if g.default_identity != ident { g.default_allowance = None } g.default_identity = ident; }
                         match self.claude_usage(None).await {
                             Ok(u) => { let n = now_s(); let mut g = self.inner.lock().unwrap(); g.default_allowance = Some(u.allowance(n, &label(data["email"].as_str().unwrap_or("")))); g.revision += 1; }
-                            Err(reason) => { let mut g = self.inner.lock().unwrap(); if g.default_allowance.as_ref().map_or(true, |a| a["state"] != "ok") { g.default_allowance = Some(json!({"provider":"claude","state":"unavailable","at":0,"attempted_at":now,"source":"claude-cli-usage","reason":reason,"windows":[]})); g.revision += 1; } }
+                            Err(reason) => {
+                                let mut g = self.inner.lock().unwrap();
+                                match g.default_allowance.as_mut() {
+                                    Some(a) if a["state"] == "ok" => { a["state"] = json!("stale"); g.revision += 1; }
+                                    Some(a) if a["state"] == "stale" && a["windows"].as_array().is_some_and(|w| !w.is_empty()) => {}
+                                    _ => {
+                                        g.default_allowance = Some(json!({"provider":"claude","state":"unavailable","at":0,"attempted_at":now,"source":"claude-cli-usage","reason":reason,"windows":[]}));
+                                        g.revision += 1;
+                                    }
+                                }
+                            }
                         }
                     }
                     r => {
-                        // signed in some other way (a Console key), signed out, or no answer: said plainly, never a guess at who
-                        say("claude", match &r {
-                            Ok((_, d)) if d["loggedIn"] == true => json!({"state":"unknown","reason":"Claude Code is signed in without a subscription (a Console or API key): it does not say whose","email":label(d["email"].as_str().unwrap_or(""))}),
-                            Ok((_, d)) if d["loggedIn"] == false => json!({"state":"signed-out"}),
-                            _ => json!({"state":"unknown","reason":"Claude Code did not say who is signed in"}),
-                        });
-                        let mut g = self.inner.lock().unwrap(); g.default_identity.clear(); g.default_allowance = Some(json!({"provider":"claude","state":"unavailable","at":0,"attempted_at":now,"source":"claude-cli-usage","windows":[]})); g.revision += 1;
+                        let mut g = self.inner.lock().unwrap();
+                        let g = &mut *g;
+                        apply_claude_default_fallback(
+                            &r,
+                            now,
+                            &mut g.default_login,
+                            &mut g.default_identity,
+                            &mut g.default_allowance,
+                            &mut g.revision,
+                        );
                     }
                 }
             }
@@ -1984,25 +2034,102 @@ impl Accounts {
                 rpc.close().await; r
             }.await;
             let (read, limits) = match read { Ok((a, l)) => (Ok(a), l), Err(e) => (Err(e), None) };
-            let login = codex_default_login(read.clone());
-            {
-                let windows = limits.as_ref().map(Self::codex_windows).unwrap_or_default(); let n = now_s();
-                let mut g = self.inner.lock().unwrap();
-                let signed_in = read.as_ref().map_or(false, |a| a["account"]["type"] == "chatgpt");
-                if !signed_in { if g.default_codex_allowance.take().is_some() { g.revision += 1 } }
-                else if !windows.is_empty() {
-                    let email = read.as_ref().ok().and_then(|a| a["account"]["email"].as_str()).map(label).unwrap_or_default();
-                    let mut al = json!({"provider":"codex","state":"ok","at":n,"attempted_at":n,"auth":"chatgpt","source":"codex-app-server","windows":windows});
-                    if !email.is_empty() { al["email"] = json!(email) }
-                    g.default_codex_allowance = Some(al);
-                    g.revision += 1;
-                }
-                // somebody else signed in and their limits did not come: the last one's are not theirs
-                else if g.default_login.get("codex").is_some_and(|was| was["state"] == "known" && login["state"] == "known" && !same_login(was, &json!({"identity":login}))) { if g.default_codex_allowance.take().is_some() { g.revision += 1 } }
-                else if let Some(a) = g.default_codex_allowance.as_mut() { if a["state"] == "ok" { a["state"] = json!("stale"); g.revision += 1 } }
-            }
-            say("codex", login);
+            let n = now_s();
+            let mut g = self.inner.lock().unwrap();
+            let g = &mut *g;
+            apply_codex_default_read(
+                read,
+                limits,
+                n,
+                &mut g.default_login,
+                &mut g.default_codex_allowance,
+                &mut g.revision,
+            );
         }
+    }
+}
+/// Update default Claude login + allowance when `claude auth status` does not report a `claude.ai` subscription.
+/// Confirmed sign-outs or non-subscription logins clear cached identity/allowance; transient probe errors
+/// preserve a previously `"known"` login and mark any cached `"ok"` allowance `"stale"` instead of dropping the row.
+fn apply_claude_default_fallback(
+    r: &Result<(i32, Value), ()>,
+    now: u64,
+    default_login: &mut HashMap<String, Value>,
+    default_identity: &mut String,
+    default_allowance: &mut Option<Value>,
+    revision: &mut u64,
+) {
+    let confirmed_login = match r {
+        Ok((_, d)) if d["loggedIn"] == true => Some(json!({"state":"unknown","reason":"Claude Code is signed in without a subscription (a Console or API key): it does not say whose","email":label(d["email"].as_str().unwrap_or(""))})),
+        Ok((_, d)) if d["loggedIn"] == false => Some(json!({"state":"signed-out"})),
+        _ => None,
+    };
+    if let Some(v) = confirmed_login {
+        if default_login.get("claude") != Some(&v) {
+            default_login.insert("claude".into(), v);
+            *revision += 1;
+        }
+        default_identity.clear();
+        *default_allowance = Some(json!({"provider":"claude","state":"unavailable","at":0,"attempted_at":now,"source":"claude-cli-usage","windows":[]}));
+        *revision += 1;
+        return;
+    }
+    if default_login.get("claude").and_then(|v| v["state"].as_str()) == Some("known") {
+        if let Some(a) = default_allowance.as_mut() {
+            if a["state"] == "ok" {
+                a["state"] = json!("stale");
+                *revision += 1;
+            }
+        }
+        return;
+    }
+    let unknown = json!({"state":"unknown","reason":"Claude Code did not say who is signed in"});
+    if default_login.get("claude") != Some(&unknown) {
+        default_login.insert("claude".into(), unknown);
+        *revision += 1;
+    }
+    default_identity.clear();
+    *default_allowance = Some(json!({"provider":"claude","state":"unavailable","at":0,"attempted_at":now,"source":"claude-cli-usage","windows":[]}));
+    *revision += 1;
+}
+/// Update default Codex login + allowance from `account/read` and optional `account/rateLimits/read`.
+/// Transient RPC failures (`Err(())`) preserve a previously `"known"` Codex login and mark any cached `"ok"` allowance `"stale"`.
+fn apply_codex_default_read(
+    read: Result<Value, ()>,
+    limits: Option<Value>,
+    now: u64,
+    default_login: &mut HashMap<String, Value>,
+    default_codex_allowance: &mut Option<Value>,
+    revision: &mut u64,
+) {
+    if read.is_err() && default_login.get("codex").and_then(|v| v["state"].as_str()) == Some("known") {
+        if let Some(a) = default_codex_allowance.as_mut() {
+            if a["state"] == "ok" {
+                a["state"] = json!("stale");
+                *revision += 1;
+            }
+        }
+        return;
+    }
+    let login = codex_default_login(read.clone());
+    let windows = limits.as_ref().map(Accounts::codex_windows).unwrap_or_default();
+    let signed_in = read.as_ref().map_or(false, |a| a["account"]["type"] == "chatgpt");
+    if !signed_in {
+        if default_codex_allowance.take().is_some() { *revision += 1; }
+    } else if !windows.is_empty() {
+        let email = read.as_ref().ok().and_then(|a| a["account"]["email"].as_str()).map(label).unwrap_or_default();
+        let mut al = json!({"provider":"codex","state":"ok","at":now,"attempted_at":now,"auth":"chatgpt","source":"codex-app-server","windows":windows});
+        if !email.is_empty() { al["email"] = json!(email); }
+        *default_codex_allowance = Some(al);
+        *revision += 1;
+    } else if default_login.get("codex").is_some_and(|was| was["state"] == "known" && login["state"] == "known" && !same_login(was, &json!({"identity":login}))) {
+        if default_codex_allowance.take().is_some() { *revision += 1; }
+    } else if let Some(a) = default_codex_allowance.as_mut() {
+        if a["state"] == "ok" { a["state"] = json!("stale"); *revision += 1; }
+    }
+    if default_login.get("codex") != Some(&login) {
+        default_login.insert("codex".into(), login);
+        *revision += 1;
     }
 }
 /// Classify Codex's default-login `account/read` response for `defaultLogin.codex`.
@@ -2204,9 +2331,20 @@ elif a[:1] == ["setup-token"]:
     # there: raw keys, bracketed paste on; text and Enter in one read is taken as pasted text and never submits (Nov 11: a 132-character code written with
     # its CR hung at "Checking the code…"); Enter on its own, or after a bracketed paste, submits. A refused code draws "OAuth error: … Press Enter to retry."
     # and waits there for good: the CLI does not exit. The success screen is drawn the way its Ink renders (words placed by cursor column).
-    import termios, tty, select
     rec = json.load(open(os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "setup_token.json")))
-    tty.setraw(0)
+    if os.name == "nt":
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        h = k32.GetStdHandle(-10)
+        m = ctypes.c_ulong()
+        if not k32.GetConsoleMode(h, ctypes.byref(m)):
+            sys.exit("setup-token stand-in: GetConsoleMode failed")
+        # disable ENABLE_PROCESSED_INPUT (0x1) | ENABLE_LINE_INPUT (0x2) | ENABLE_ECHO_INPUT (0x4), enable ENABLE_VIRTUAL_TERMINAL_INPUT (0x200)
+        if not k32.SetConsoleMode(h, (m.value & ~0x7) | 0x200):
+            sys.exit("setup-token stand-in: SetConsoleMode failed")
+    else:
+        import tty
+        tty.setraw(0)
     if d: open(os.path.join(d, "setup-token.pid"), "w").write(str(os.getpid()))
     out = lambda t: (os.write(1, t.encode()), None)[1]
     out(rec["prompt"])
@@ -2231,6 +2369,10 @@ elif a[:1] == ["setup-token"]:
                 if i < 0: code += b.decode(); b = b""; break
                 code += b[:i].decode(); b = b[i + 6:]; pasting = False; out(rec["echo"]); continue
             if b.startswith(b"\x1b[200~"): pasting = True; b = b[6:]; continue
+            if b.startswith(b"\x1b[?"):
+                i = 3
+                while i < len(b) and not (0x40 <= b[i] <= 0x7e): i += 1
+                b = b[i + 1:]; continue
             if b in (b"\r", b"\n"): submit(code.strip()); b = b""; break
             if b[:1] in (b"\r", b"\n") and not code: b = b[1:]; continue
             if b[:1] in (b"\r", b"\n"): submit(code.strip()); b = b""; break
@@ -2335,6 +2477,15 @@ for l in sys.stdin:
         assert_eq!(sign_in_url("https://claude.ai/other?code=true&state=s", "claude"), "");
         for bad in ["http://claude.ai/x", "https://evil.example/x", "https://claude.ai.evil.com/x", "https://user:pw@claude.ai/x", "https://claude.ai:8443/x", "https://claude.ai/x?access_token=1", "https://claude.ai/x y", "https://auth.openai.com/x"] { assert_eq!(sign_in_url(bad, "claude"), "", "{bad}") }
         assert!(!sign_in_url("https://auth.openai.com/codex/device", "codex").is_empty()); assert_eq!(sign_in_url("https://claude.ai/x", "codex"), "");
+        // Windows ConPTY separates screen rows with CSI row;col H (no \r/\n): row change gives \n, same-row move gives space
+        assert_eq!(strip_ansi("\x1b[2;1Hhttps://claude.com/cai/oauth/authorize?code=true&state=STATE123\x1b[4;1HHold\x1b[4;6Hon"), "https://claude.com/cai/oauth/authorize?code=true&state=STATE123\nHold on");
+        let refused_conpty = strip_ansi("\x1b[1;1HChecking code...\x1b[2;1HOAuth error: Invalid code\x1b[3;1HPress Enter to retry.");
+        assert_eq!(refusal(&refused_conpty).as_deref(), Some("OAuth error: Invalid code"));
+        let tok = format!("sk-ant-oat01-{}", "B".repeat(90));
+        let ok_conpty = strip_ansi(&format!("\x1b[1;1HYour\x1b[1;6HOAuth\x1b[1;12Htoken (valid for 1 year):\x1b[2;1H{tok}\x1b[3;1HStore this token securely."));
+        assert_eq!(catch_token(&ok_conpty).as_deref(), Some(tok.as_str()));
+        assert!(ok_conpty[ok_conpty.find(&tok).unwrap() + tok.len()..].contains('\n'), "row move ends token line: {ok_conpty:?}");
+        assert_eq!(valid_for(&ok_conpty), Some(TOKEN_LIFE));
     }
     /// Each login's usage is read with its own token from its own store; the CLI's own login with the one in its store; an expired token is not sent (the CLI is
     /// asked instead); a 401 is a dead login; nothing of one account lands on another.
@@ -3064,6 +3215,45 @@ for l in sys.stdin:
         let out_legacy = codex_default_login(Ok(json!({"account":null})));
         assert_eq!(out_legacy["state"], "signed-out");
         assert_eq!(codex_default_login(Err(()))["state"], "unknown");
+    }
+
+    #[test] fn transient_default_probe_errors_keep_known_login_and_mark_allowance_stale() {
+        let mut logins: HashMap<String, Value> = HashMap::new();
+        let mut ident = "id-hash".to_string();
+        let mut claude_al = Some(json!({"provider":"claude","state":"ok","at":100,"windows":[{"scope":"seven_day","used_pct":42.0}]}));
+        let mut rev = 1u64;
+        logins.insert("claude".into(), json!({"state":"known","email":"user@example.com","plan":"max"}));
+
+        // Transient CLI timeout must keep known login + identity + cached windows, marking allowance stale.
+        apply_claude_default_fallback(&Err(()), 200, &mut logins, &mut ident, &mut claude_al, &mut rev);
+        assert_eq!(logins["claude"]["state"], "known");
+        assert_eq!(logins["claude"]["email"], "user@example.com");
+        assert_eq!(ident, "id-hash");
+        assert_eq!(claude_al.as_ref().unwrap()["state"], "stale");
+        assert_eq!(claude_al.as_ref().unwrap()["at"], 100, "stale allowance must not advance timestamp over newer measured data");
+        assert_eq!(claude_al.as_ref().unwrap()["windows"][0]["used_pct"], 42.0);
+        assert_eq!(rev, 2);
+
+        // Confirmed sign-out must still clear identity and allowance.
+        apply_claude_default_fallback(&Ok((0, json!({"loggedIn":false}))), 300, &mut logins, &mut ident, &mut claude_al, &mut rev);
+        assert_eq!(logins["claude"]["state"], "signed-out");
+        assert!(ident.is_empty());
+        assert_eq!(claude_al.as_ref().unwrap()["state"], "unavailable");
+        assert_eq!(claude_al.as_ref().unwrap()["windows"], json!([]));
+
+        // Same preservation for Codex on transient RPC failure vs explicit sign-out.
+        let mut codex_al = Some(json!({"provider":"codex","state":"ok","at":100,"windows":[{"scope":"seven_day","used_pct":21.0}]}));
+        logins.insert("codex".into(), json!({"state":"known","email":"user@example.com","plan":"plus"}));
+        let prev_rev = rev;
+        apply_codex_default_read(Err(()), None, 250, &mut logins, &mut codex_al, &mut rev);
+        assert_eq!(logins["codex"]["state"], "known");
+        assert_eq!(codex_al.as_ref().unwrap()["state"], "stale");
+        assert_eq!(codex_al.as_ref().unwrap()["windows"][0]["used_pct"], 21.0);
+        assert_eq!(rev, prev_rev + 1);
+
+        apply_codex_default_read(Ok(json!({"account":null,"requiresOpenaiAuth":true})), None, 350, &mut logins, &mut codex_al, &mut rev);
+        assert_eq!(logins["codex"]["state"], "signed-out");
+        assert!(codex_al.is_none());
     }
 
     #[cfg(unix)] #[tokio::test(flavor = "multi_thread")] async fn status_bg_returns_immediately_and_deduplicates_single_flight() {

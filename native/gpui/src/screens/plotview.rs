@@ -45,6 +45,14 @@ pub struct PlotView {
     pub sheets_open: bool,
     /// Its search, highlighted row and scroll (screens::sheets).
     pub sheets: super::sheets::SheetsUi,
+    /// Active sheet row ordinal in `sheets`, preserving multi-instance sheet selection across repeated files.
+    pub sheet_ordinal: Option<usize>,
+    /// Frame key at the last mouse-down (guards against stale taps across sheet/file switches).
+    pub down_key: Option<String>,
+    /// Recently navigated away from this schematic frame key via sheet click (suppresses click 2 of a fast double-click).
+    pub navigating_from: Option<(String, std::time::Instant)>,
+    /// Pending double-click on an outside-box Sheetname/Sheetfile label `(frame_key, chunk, info)`, resolved when `Event::Pick` arrives.
+    pub pending_dbl_sheet: Option<(String, usize, u32)>,
     /// Compare / History: the menu is open (1 compare, 2 history); the comparison on show (screens::histbar).
     pub menu: u8, pub compare: Option<super::histbar::Cmp>, pub hist: super::histbar::Hist,
     /// Pieces a cross-probe lights (chunk index, piece info index), and the canvas's focus for the keys.
@@ -56,6 +64,10 @@ pub struct PlotView {
     /// frame that only turned layers on or off, moved the plot (a drag) or dimmed one. `tess_ahead`: the plot is being tessellated around
     /// the camera off the window's thread.
     pub tess: Option<Geo>, pub tess_ahead: std::rc::Rc<std::cell::Cell<bool>>,
+    /// While a wheel or a pinch turns: the plot of an earlier zoom that reaches further than `tess` (zooming out needs it), let go once the
+    /// plot around the camera is there; whether the exact shapes of the new zoom are being made off the window's thread; and whether
+    /// the canvas alone is slow to make (`slow_to_make`): a plot that is not is made in the paint, as ever.
+    pub held: Option<Geo>, pub zoom_pass: std::rc::Rc<std::cell::Cell<bool>>, pub slow: bool,
     /// The paint list last composited from `tess`, and the order it was composited for: a paint of the same layers submits these again,
     /// moved to where the camera is now, instead of walking the chunks once more.
     pub flat: Option<(Vec<(usize, u32)>, std::rc::Rc<Vec<(std::sync::Arc<Vec<Path<Pixels>>>, Hsla)>>)>,
@@ -100,6 +112,8 @@ impl TessKey {
         TessKey { chunks: chunks.iter().map(|c| std::sync::Arc::as_ptr(c) as usize).collect(), scale: v.scale.to_bits(),
             size: [f32::from(b.size.width).to_bits(), f32::from(b.size.height).to_bits()], at: [v.cx, v.cy, f32::from(b.origin.x), f32::from(b.origin.y)], pad }
     }
+    /// The plot of `of`, asked for by the camera `v` on the canvas `b`.
+    fn at(of: &TessKey, v: &View, b: Bounds<Pixels>) -> TessKey { TessKey { chunks: of.chunks.clone(), ..TessKey::of(&[], v, b, 0.0) } }
     /// The same plot drawn the same way (chunks, zoom, canvas size): only where the camera and the canvas are may differ.
     pub fn same_plot(&self, o: &TessKey) -> bool { self.chunks == o.chunks && self.scale == o.scale && self.size == o.size }
     /// The same zoom and canvas size (the plot's chunks may have changed since: a re-plot): what a kept chunk's paths still serve.
@@ -115,6 +129,100 @@ impl TessKey {
     }
     /// How far the paths made for this exact plot are moved to be the paint `now` asks for, or None when they cannot be.
     pub fn moved(&self, now: &TessKey) -> Option<(f32, f32)> { if self.same_plot(now) { self.shifted(now) } else { None } }
+    /// The same chunks on a canvas of the same size: only the camera differs.
+    fn same_source(&self, o: &TessKey) -> bool { self.chunks == o.chunks && self.size == o.size }
+    /// The factor and the offset (px; position * factor + offset) that draw the paths made for `self` where `now`, another zoom of the same
+    /// plot, wants them. None when they do not reach every edge of the canvas there (a zoom out shows no holes), or the zooms are too far apart
+    /// for the line widths and the simplified outlines to pass for a moment.
+    pub fn zoomed(&self, now: &TessKey) -> Option<(f32, (f32, f32))> {
+        if !self.same_source(now) || self.scale == now.scale { return None }
+        let (s0, s1) = (f32::from_bits(self.scale), f32::from_bits(now.scale));
+        let z = s1 / s0;
+        if !z.is_finite() || !(0.25..=4.0).contains(&z) { return None }
+        let mut off = [0f32; 2];
+        for a in 0..2 {
+            let len = f32::from_bits(now.size[a]);
+            let (corner0, corner1) = (self.at[2 + a], now.at[2 + a]);
+            off[a] = corner1 + len * 0.5 + (self.at[a] - now.at[a]) * s1 - z * (corner0 + len * 0.5);
+            // the canvas's two edges, where they lie among the kept paths (which reach 50 px past `pad`: a rounding error is no hole)
+            let (lo, hi) = ((corner1 - off[a]) / z - corner0, (corner1 + len - off[a]) / z - corner0);
+            if lo < -self.pad - 1.0 || hi > len + self.pad + 1.0 { return None }
+        }
+        Some((z, (off[0], off[1])))
+    }
+    /// `self` zoomed out some more: what a wheel that goes on turning asks for soon.
+    fn further_out(&self) -> TessKey { TessKey { scale: (f32::from_bits(self.scale) * 0.6).to_bits(), ..self.clone() } }
+    /// How far the paths reach from the camera's centre, in the plot's own units.
+    fn reach(&self) -> f32 { (f32::from_bits(self.size[0]).min(f32::from_bits(self.size[1])) * 0.5 + self.pad) / f32::from_bits(self.scale) }
+}
+/// Whether making the canvas alone, which just took `ms`, is slow enough for a zoom to draw scaled shapes first: past 40 ms, and then until it
+/// takes less than 25, so that a plot near the limit does not change its way at every step. On a large board the Gerbers take 39 to 110 ms and the
+/// board view 14 to 37 (95th percentile, 2 to 32 processors), an ordinary board 1 to 7: scaled shapes win a board view one frame at best, and its
+/// exact picture came later for them.
+fn slow_to_make(was: bool, ms: f32) -> bool { ms > if was { 25.0 } else { 40.0 } }
+/// Whether a zoom draws the shapes there are, scaled, until the exact ones are made. The paints and the making share the processors, so on a
+/// computer with one or two every zoom is made in its paint. Measured on a large board's Gerbers, 23 or 24 steps each: with 4, 8 and 32 processors
+/// the first picture came 2.3 to 2.6 times sooner and the exact one 10 to 27 ms later (medians; the worst at most half as long again); with 2 the
+/// median was as good, but one exact picture took 477 ms instead of 194 at most. `BACKPLANE_PLOT_ZOOM_KEPT=1` turns it on for any computer, `=0` off.
+fn zoom_kept() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| zoom_kept_on(std::env::var("BACKPLANE_PLOT_ZOOM_KEPT").ok().as_deref(), std::thread::available_parallelism().map_or(1, |n| n.get())))
+}
+fn zoom_kept_on(said: Option<&str>, processors: usize) -> bool { match said { Some("0") => false, Some("1") => true, _ => processors > 2 } }
+/// What a paint draws the plot from.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Shapes {
+    /// `tess`, moved by this much: made for this zoom.
+    Exact((f32, f32)),
+    /// `tess` (or `held`), of another zoom, scaled and moved for the moment; `short`: a little further out they would not reach.
+    Scaled { held: bool, zoom: f32, at: (f32, f32), short: bool },
+    /// Nothing kept will do: made in this paint.
+    Make,
+}
+fn shapes(pv: &PlotView, now: &TessKey, keep: bool) -> Shapes {
+    if let Some(d) = pv.tess.as_ref().and_then(|g| g.key.moved(now)) { return Shapes::Exact(d) }
+    if !keep || !pv.slow { return Shapes::Make }
+    for (held, geo) in [(false, &pv.tess), (true, &pv.held)] {
+        if let Some((zoom, at)) = geo.as_ref().and_then(|g| g.key.zoomed(now)) {
+            let out = now.further_out();
+            let short = ![&pv.tess, &pv.held].into_iter().flatten().any(|g| g.key.zoomed(&out).is_some());
+            return Shapes::Scaled { held, zoom, at, short }
+        }
+    }
+    Shapes::Make
+}
+/// Shapes made off the window's thread arrive while the camera is at `now`: the canvas alone at a new zoom, or (`wide`) the plot around it.
+/// True when the plot is to be painted again.
+fn arrived(pv: &mut PlotView, geo: Geo, wide: bool, now: &TessKey) -> bool {
+    let Some(t) = pv.tess.as_ref() else { pv.tess = Some(geo); pv.flat = None; return true };
+    let exact = t.key.moved(now).is_some();
+    // (a canvas or re-plot that changed meanwhile: this geometry is of the old one, and the paint on show keeps its own)
+    if !t.key.same_source(&geo.key) { return !exact }
+    if t.key.same_plot(&geo.key) || (!exact && geo.key.moved(now).is_some()) {
+        if !wide && exact { return false }
+        let old = pv.tess.replace(geo); pv.flat = None;
+        if wide { pv.held = None } else { hold(pv, old) }
+        whole(pv);
+        return true
+    }
+    if wide {
+        // made for a zoom the wheel has left: it still reaches further than the canvas alone
+        if pv.held.as_ref().map_or(true, |h| geo.key.zoomed(now).is_some() || geo.key.reach() > h.key.reach()) { pv.held = Some(geo) }
+        // (the exact canvas on show has nothing around it yet: the next paint asks for that)
+        return !exact || pv.tess.as_ref().is_some_and(|t| t.key.pad == 0.0)
+    }
+    if exact { return false }
+    let old = pv.tess.replace(geo); pv.flat = None;
+    hold(pv, old);
+    whole(pv);
+    true
+}
+/// The whole plot is in `tess`: nothing reaches further, and no plot around the camera will come to let the held one go.
+fn whole(pv: &mut PlotView) { if pv.tess.as_ref().is_some_and(|t| t.key.pad == f32::INFINITY) { pv.held = None } }
+/// Keep the plot `tess` had for zooming out, if it reaches further than the one held.
+fn hold(pv: &mut PlotView, old: Option<Geo>) {
+    let Some(old) = old else { return };
+    if pv.held.as_ref().map_or(true, |h| !h.key.same_source(&old.key) || old.key.reach() > h.key.reach()) { pv.held = Some(old) }
 }
 /// The plot's geometry at one camera, one chunk at a time: chunk `i`'s paths (its colour unfaded; the fade is applied when the paint list is
 /// composited) and whether any of it was culled for lying outside the canvas and the `pad`. A chunk with nothing to draw is `None`.
@@ -138,7 +246,10 @@ impl TessPool {
             for i in 0..workers {
                 let rx = rx.clone();
                 let _ = std::thread::Builder::new().name(format!("plot-tess-{i}")).spawn(move || {
-                    while let Ok(job) = rx.lock().unwrap().recv() {
+                    loop {
+                        // (the guard goes before the job runs: held in a `while let`, it had the workers take turns)
+                        let job = rx.lock().unwrap().recv();
+                        let Ok(job) = job else { break };
                         job();
                     }
                 });
@@ -216,13 +327,14 @@ impl Geo {
         let mut culled = false;
         let pool = TessPool::get();
         if pool.workers > 1 && jobs.len() >= 8 {
-            let n_jobs = pool.workers.min(jobs.len());
-            let step = (jobs.len() + n_jobs - 1) / n_jobs;
+            // each job on its own, the longest first: one poured layer costs more than all the small ones together
+            let cost = |idxs: &[usize]| idxs.iter().map(|&k| chunks[k].caps.len() + chunks[k].polys.iter().map(|p| p.len()).sum::<usize>()).sum::<usize>();
+            jobs.sort_by_cached_key(|(_, idxs)| std::cmp::Reverse(cost(idxs)));
             let measure = sp.is_some();
             let (done_tx, done_rx) = std::sync::mpsc::channel::<(Vec<(usize, Option<(std::sync::Arc<Vec<Path<Pixels>>>, Hsla, bool)>, bool)>, [f32; 3])>();
             let mut dispatched = 0usize;
             let v_copy = *v;
-            for slice in jobs.chunks(step) {
+            for slice in jobs.chunks(1) {
                 let batch: Vec<(usize, Vec<std::sync::Arc<Chunk>>)> = slice.iter().map(|(slot, idxs)| (*slot, idxs.iter().map(|&k| chunks[k].clone()).collect())).collect();
                 let dtx = done_tx.clone();
                 let job = Box::new(move || {
@@ -360,28 +472,37 @@ pub fn tess_pad(w: f32, h: f32) -> f32 { (w.max(h) * 0.5).clamp(200., 1200.) }
 /// The plot tessellated around where the camera is now, off the window's thread (one at a time): the paints that follow move its paths
 /// (`TessKey::moved`) instead of making them, so a drag costs the window's thread no tessellation. The chunks the plot on show already has
 /// are kept, not made again: a re-plot costs only what it changed.
-fn tess_ahead(this: &Entity<Backplane>, cx: &mut App, slot: usize, chunks: &[std::sync::Arc<Chunk>], v: View, b: Bounds<Pixels>) {
+/// Not `wide`: the canvas alone, for the zoom a wheel or a pinch has just reached; until it is there the paints scale the shapes they have.
+fn tess_ahead(this: &Entity<Backplane>, cx: &mut App, slot: usize, chunks: &[std::sync::Arc<Chunk>], v: View, b: Bounds<Pixels>, wide: bool) {
     this.update(cx, |app, cx| {
         let pv = app.screens.pv(slot);
-        let running = pv.tess_ahead.clone();
+        let running = if wide { pv.tess_ahead.clone() } else { pv.zoom_pass.clone() };
         if running.replace(true) { return }
         let source = pv.key.clone();
         let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
-        let pad = tess_pad(w, h);
+        let pad = if wide { tess_pad(w, h) } else { 0.0 };
         let chunks = chunks.to_vec();
         // the plot on show is kept only if it was made at this very camera: a drag further must re-centre (that is what this pass is for),
         // while a re-plot, whose camera did not move, has only the chunks it changed made again
         let here = TessKey::of(&chunks, &v, b, pad);
         let kept = pv.tess.clone().filter(|g| g.key.shifted(&here) == Some((0.0, 0.0)));
         let owner = app.screens.plots.owner.clone();
+        // (started here: a task of the window's thread first runs when this frame is drawn)
+        let job = cx.background_executor().spawn(async move { let t = std::time::Instant::now(); let (geo, _) = Geo::renew(kept.as_ref(), &chunks, &v, b.origin, w, h, pad, None); (geo, t.elapsed().as_secs_f32() * 1000.0) });
         cx.spawn(async move |weak, cx| {
-            let (geo, _) = cx.background_executor().spawn(async move { Geo::renew(kept.as_ref(), &chunks, &v, b.origin, w, h, pad, None) }).await;
+            let (geo, ms) = job.await;
             let mut geo = geo; if !geo.culled { geo.key.pad = f32::INFINITY; }
             let _ = weak.update(cx, |app, cx| {
-                if !finish_tess(&running, app.screens.plots.owner == owner && app.screens.plots[slot].key == source) { return }
+                if !finish_tess(&running, app.screens.plots.owner == owner && app.screens.plots[slot].key == source) {
+                    // another plot is in this slot now: a zoom of it while this pass ran got none of its own, so paint again, which begins it
+                    if !wide { cx.notify(); }
+                    return
+                }
                 let pv = app.screens.pv(slot);
-                // (a zoom, canvas or re-plot that changed meanwhile: this geometry is of the old one, and the paint on show keeps its own)
-                if pv.tess.as_ref().map_or(true, |t| t.key.same_plot(&geo.key)) { pv.tess = Some(geo); pv.flat = None; cx.notify(); }
+                if !wide { pv.slow = slow_to_make(pv.slow, ms); }
+                let (Some(view), Some(b)) = (pv.view, pv.bounds) else { return };
+                let now = TessKey::at(&geo.key, &view, b);
+                if arrived(pv, geo, wide, &now) { cx.notify(); }
             });
         }).detach();
     });
@@ -1072,7 +1193,7 @@ fn right_click_at(app: &mut Backplane, slot: usize, key: &str, off: u32, pos: Po
             app.screens.pick_slot = Some(slot);
             let req = serde_json::json!({"key": key, "at": p.chunk, "idx": p.info});
             if slot >= 3 { dock_request(app, slot, "pick", req); }
-            else { let _ = app.tx.try_send(Command::Rpc("kicad.info".into(), crate::screens::settings::Secret(req), "pick")); }
+            else { let _ = app.tx.try_send(Command::Rpc("kicad.info".into(), crate::screens::settings::Secret(req), pick_tag(slot))); }
         }
         None => {
             let card = app.screens.pv(slot).card.clone();
@@ -1099,7 +1220,7 @@ pub fn tap_at(app: &mut Backplane, slot: usize, key: &str, off: u32, at: (f32, f
     match next {
         Some(p) => { let req = serde_json::json!({"key": key, "at": p.chunk, "idx": p.info}); pv.picked = Some(p); app.screens.pick_slot = Some(slot);
             if slot >= 3 { dock_request(app, slot, "pick", req); }
-            else { let _ = app.tx.try_send(Command::Rpc("kicad.info".into(), crate::screens::settings::Secret(req), "pick")); } }
+            else { let _ = app.tx.try_send(Command::Rpc("kicad.info".into(), crate::screens::settings::Secret(req), pick_tag(slot))); } }
         None => {
             pv.picked = None;
             for p in app.screens.plots.mounted() { p.probe_at = format!("{key}\u{1}"); }
@@ -1267,7 +1388,7 @@ pub fn canvas_el(cx: &mut Context<Backplane>, slot: usize, focus: Option<FocusHa
     // the hub's masks decide which chunks are drawn, dimmed, and which one is painted last
     let order = crate::viewers::layers::plan(&chunks.iter().map(|c| c.layer).collect::<Vec<_>>(), &masks);
     let this = cx.entity();
-    let (key, off) = (frame.key.clone(), masks.off); let (key2, key3, key_kbd) = (key.clone(), key.clone(), key.clone());
+    let (key, off) = (frame.key.clone(), masks.off); let (key2, key3, key_kbd, key_d1, key_d2, key_d3) = (key.clone(), key.clone(), key.clone(), key.clone(), key.clone(), key.clone());
     let bg = crate::viewers::ae_theme::canvas_bg(light, &fkey);
     // a probe: the rest dims towards the canvas's ground, and what it lights gets an edge in the text's colour (light on the dark ground, dark on the light)
     let (dim, edge): (Hsla, Hsla) = if net_color {
@@ -1290,37 +1411,49 @@ pub fn canvas_el(cx: &mut Context<Backplane>, slot: usize, focus: Option<FocusHa
         let exact = key.clone(); // this very camera: what the probe's light is kept for
         let mut order_sig: Vec<(usize, u32)> = order.iter().map(|&(i, f)| (i, f.to_bits())).collect();
         order_sig.push((usize::MAX, light as u32));
-        let (flat, moved) = match this.update(cx, |app, _| {
+        // A zoom of a plot that is slow to make draws the shapes there are, scaled, and has the exact ones made off this thread.
+        let (flat, moved, zoom) = match this.update(cx, |app, _| {
             let pv = app.screens.pv(slot);
-            let geo = pv.tess.as_ref()?;
-            let d = geo.key.moved(&key)?;
+            let how = shapes(pv, &key, zoom_kept());
+            let geo = match how { Shapes::Make => return None, Shapes::Scaled { held: true, .. } => pv.held.as_ref()?, _ => pv.tess.as_ref()? };
+            // (the list kept is `tess`'s)
+            if matches!(how, Shapes::Scaled { held: true, .. }) { return Some((std::rc::Rc::new(composite_themed(geo, &order, &chunks, &fkey, light)), how, geo.key.pad)) }
             let sig = order_sig.clone();
             let cached = match pv.flat.as_ref() { Some((s, l)) if *s == sig => Some(l.clone()), _ => None };
             let list = match cached {
                 Some(l) => l,
                 None => { let list = std::rc::Rc::new(composite_themed(geo, &order, &chunks, &fkey, light)); pv.flat = Some((sig, list.clone())); list }
             };
-            Some((list, d, geo.key.pad))
+            Some((list, how, geo.key.pad))
         }) {
-            Some((flat, d, pad)) => { if d.0.abs().max(d.1.abs()) > pad * 0.5 || pad == 0.0 { tess_ahead(&this, cx, slot, &chunks, v, b); } (flat, d) }
+            Some((flat, Shapes::Scaled { zoom, at, short, .. }, _)) => {
+                tess_ahead(&this, cx, slot, &chunks, v, b, false);
+                if short { tess_ahead(&this, cx, slot, &chunks, v, b, true); }
+                (flat, at, zoom)
+            }
+            Some((flat, how, pad)) => { let d = if let Shapes::Exact(d) = how { d } else { (0.0, 0.0) }; if d.0.abs().max(d.1.abs()) > pad * 0.5 || pad == 0.0 { tess_ahead(&this, cx, slot, &chunks, v, b, true); } (flat, d, 1.0) }
             None => {
                 // the plot on show is kept chunk by chunk: a re-plot (a save while it is watched) makes only the chunks it changed, and the
                 // paints that follow move the whole plot by the one offset that takes its kept paths to where this camera wants them
                 let kept = this.update(cx, |app, _| app.screens.pv(slot).tess.take());
-                let (mut geo, _made) = Geo::renew(kept.as_ref(), &chunks, &v, b.origin, w, h, 0.0, measure.then_some(&mut sp));
+                let t = std::time::Instant::now();
+                let (mut geo, made) = Geo::renew(kept.as_ref(), &chunks, &v, b.origin, w, h, 0.0, measure.then_some(&mut sp));
+                // (a re-plot that made only some chunks says nothing of what a zoom costs)
+                let ms = (made == chunks.len()).then(|| t.elapsed().as_secs_f32() * 1000.0);
+                let same = kept.as_ref().is_some_and(|k| k.key.same_source(&geo.key));
                 // (the whole plot is on the canvas: this geometry serves wherever the camera goes, and none is made ahead)
                 let was_culled = geo.culled;
                 if !was_culled { geo.key.pad = f32::INFINITY; }
                 let now = geo.key.shifted(&key).unwrap_or((0.0, 0.0));
-                let flat = { let f = std::rc::Rc::new(composite_themed(&geo, &order, &chunks, &fkey, light)); this.update(cx, |app, _| { let pv = app.screens.pv(slot); pv.tess = Some(geo); pv.flat = Some((order_sig.clone(), f.clone())); f }) };
-                if was_culled { tess_ahead(&this, cx, slot, &chunks, v, b); }
-                (flat, now)
+                let flat = { let f = std::rc::Rc::new(composite_themed(&geo, &order, &chunks, &fkey, light)); this.update(cx, |app, _| { let pv = app.screens.pv(slot); if let Some(ms) = ms { pv.slow = slow_to_make(pv.slow && same, ms); } if pv.held.as_ref().is_some_and(|h| !h.key.same_source(&geo.key)) { pv.held = None; } pv.tess = Some(geo); whole(pv); pv.flat = Some((order_sig.clone(), f.clone())); f }) };
+                if was_culled { tess_ahead(&this, cx, slot, &chunks, v, b, true); }
+                (flat, now, 1.0)
             }
         };
         let moved = point(px(moved.0), px(moved.1));
         window.with_content_mask(Some(ContentMask { bounds: b }), |window| {
             let t2 = measure.then(std::time::Instant::now);
-            for (paths, color) in flat.iter() { for path in paths.iter() { window.paint_path_at(path, moved, *color); } }
+            for (paths, color) in flat.iter() { for path in paths.iter() { window.paint_path_zoomed(path, moved, zoom, *color); } }
             if let Some(t2) = t2 { sp[2] += t2.elapsed().as_secs_f32() * 1000.0; }
             // a net's map takes the place of the probe's light: the same net, with its numbers as colours
             if let Some(m) = &map {
@@ -1375,9 +1508,9 @@ pub fn canvas_el(cx: &mut Context<Backplane>, slot: usize, focus: Option<FocusHa
             };
             if let Some(nv) = nv { pv.touched = true; pv.view = Some(nv); super::follow::person_input(this, slot); cx.notify(); }
         })))
-        .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, window, cx| { plot_down(this, slot, e, window, cx) }))
-        .on_mouse_down(crate::mousecfg::BUTTONS[1], cx.listener(move |this, e: &MouseDownEvent, window, cx| { plot_down(this, slot, e, window, cx) }))
-        .on_mouse_down(crate::mousecfg::BUTTONS[2], cx.listener(move |this, e: &MouseDownEvent, window, cx| { plot_down(this, slot, e, window, cx) }))
+        .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, window, cx| { plot_down(this, slot, &key_d1, e, window, cx) }))
+        .on_mouse_down(crate::mousecfg::BUTTONS[1], cx.listener(move |this, e: &MouseDownEvent, window, cx| { plot_down(this, slot, &key_d2, e, window, cx) }))
+        .on_mouse_down(crate::mousecfg::BUTTONS[2], cx.listener(move |this, e: &MouseDownEvent, window, cx| { plot_down(this, slot, &key_d3, e, window, cx) }))
         .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
             if super::redline::pointer(this.screens.pv(slot),e.position,1){cx.notify();return}
             if plot_drag(this.screens.pv(slot), e) {
@@ -1448,7 +1581,7 @@ fn plot_drag(pv: &mut PlotView, event: &MouseMoveEvent) -> bool {
 }
 
 /// A button went down on the plot: the table says whether it drags (and what the drag does) and whether a click of it selects.
-fn plot_down(this: &mut Backplane, slot: usize, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Backplane>) {
+fn plot_down(this: &mut Backplane, slot: usize, key: &str, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Backplane>) {
     if let Some(f) = this.screens.pv(slot).focus.clone() { window.focus(&f); }
     if e.button==MouseButton::Left && super::redline::pointer(this.screens.pv(slot),e.position,0){ person_moved(this,slot); cx.notify();return }
     let Some(b) = crate::mousecfg::button(e.button) else { return };
@@ -1458,43 +1591,119 @@ fn plot_down(this: &mut Backplane, slot: usize, e: &MouseDownEvent, window: &mut
     let act = scheme.drag(b, m);
     pv.drag = Some(at); pv.drag_act = Some(act); pv.drag_btn = Some(e.button);
     pv.down = scheme.selects(b, m).then_some(at);
+    pv.down_key = Some(key.to_string());
     pv.rdown = (b == crate::mouse::Button::Right).then_some(at);
     pv.pending_ctx = None;
+    pv.pending_dbl_sheet = None;
     super::follow::person_input(this, slot); cx.notify();
 }
+/// Schematic layers on a sheet symbol's border that should still cross-probe on single-click
+/// (bus, bus entry, wire, junction, labels, sheet pin).
+fn is_schematic_net_layer(layer: u32) -> bool {
+    matches!(layer, 12 | 13 | 14 | 16 | 17 | 18 | 19 | 22)
+}
+
+/// Whether a selecting tap inside a child sheet symbol box should immediately enter the sub-sheet.
+/// Double-clicks always enter; single-clicks enter unless directly hitting a sheet pin, wire, bus, or label on the border.
+pub fn should_enter_sheet_on_click(click_count: usize, picked_layer: Option<u32>) -> bool {
+    click_count >= 2 || picked_layer.is_none_or(|l| !is_schematic_net_layer(l))
+}
+
 /// Only double-clicking empty off-board background resets the camera to fit; double-clicking a trace, pad, via, or zone on the board
 /// must never yank the zoom all the way out.
 pub fn should_double_click_fit(selecting: bool, click_count: usize, is_tap: bool, hit_anything: bool) -> bool {
     selecting && click_count >= 2 && is_tap && !hit_anything
 }
 
-/// A button came up: a press and release within 4 px of a selecting button is a tap; double-clicking empty off-board background fits the plot again;
+/// A button came up: a press and release within 4 px of a selecting button is a tap; clicking/double-clicking a schematic sub-sheet
+/// symbol enters that sheet; double-clicking empty off-board background fits the plot again;
 /// a press and release within 4 px of the secondary button opens the PCB/Schematic right-click menu ("Send to chat…").
 fn plot_up(this: &mut Backplane, slot: usize, key: &str, off: u32, e: &MouseUpEvent, cx: &mut Context<Backplane>) {
     if e.button==MouseButton::Left && super::redline::pointer(this.screens.pv(slot),e.position,2){cx.notify();return}
     if this.screens.pv(slot).drag_btn != Some(e.button) { return }
     let up = (f32::from(e.position.x), f32::from(e.position.y));
     let selecting = crate::mousecfg::plot().selects(crate::mousecfg::button(e.button).unwrap_or(crate::mouse::Button::Left), crate::mouse::Mods::NONE);
-    let (tap, rtap, view, bounds) = {
+    let (tap, rtap, view, bounds, down_key, sheet_ordinal, markup_open, nav_guard) = {
         let pv = this.screens.pv(slot);
         pv.drag = None; pv.drag_act = None; pv.drag_btn = None;
         let tap = pv.down.take().filter(|d| (d.0 - up.0).abs() < 4. && (d.1 - up.1).abs() < 4.);
         let rtap = pv.rdown.take().filter(|d| (d.0 - up.0).abs() < 4. && (d.1 - up.1).abs() < 4.);
-        (tap, rtap, pv.view, pv.bounds)
+        let dk = pv.down_key.take();
+        let nav_guard = pv.navigating_from.as_ref().is_some_and(|(from_key, at)| {
+            at.elapsed() < std::time::Duration::from_millis(600) && (from_key == key || e.click_count >= 2)
+        });
+        if pv.navigating_from.as_ref().is_some_and(|(_, at)| at.elapsed() >= std::time::Duration::from_millis(600)) {
+            pv.navigating_from = None;
+        }
+        (tap, rtap, pv.view, pv.bounds, dk, pv.sheet_ordinal, pv.markup.open, nav_guard)
     };
     if rtap.is_some() {
         right_click_at(this, slot, key, off, e.position, view, bounds, cx);
     } else if tap.is_some() {
-        let hit_anything = if selecting && e.click_count >= 2 {
-            match (view, bounds) {
-                (Some(v), Some(b)) => {
-                    let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
-                    let (x, y) = v.to_plot(up.0 - f32::from(b.origin.x), up.1 - f32::from(b.origin.y), w, h);
-                    this.screens.plot.frame_for(key).and_then(|f| super::plot::hit(f, x, y, 14. / v.scale, off)).is_some()
-                }
-                _ => false,
+        // Ignore stale mouse-up if the plot changed source mid-click or if this is click 2 right after entering a sheet.
+        if down_key.as_deref().is_some_and(|dk| dk != key) || nav_guard {
+            cx.notify();
+            return;
+        }
+        let plot_pt = match (view, bounds) {
+            (Some(v), Some(b)) => {
+                let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
+                Some((v.to_plot(up.0 - f32::from(b.origin.x), up.1 - f32::from(b.origin.y), w, h), v.scale))
             }
-        } else { false };
+            _ => None,
+        };
+        let picked_hit = plot_pt.and_then(|((x, y), scale)| {
+            this.screens.plot.frame_for(key).filter(|f| f.none.is_empty()).and_then(|f| super::plot::hit(f, x, y, 14. / scale, off))
+        });
+        // Hierarchical schematic sub-sheet entry by clicking or double-clicking a sheet symbol box on the canvas.
+        if selecting && !markup_open && key.starts_with("1|") {
+            let live_ok = this.screens.plot.frame_for(key).is_some_and(|f| f.none.is_empty());
+            if live_ok {
+                if let Some(((x, y), _)) = plot_pt {
+                    let target = {
+                        let (sheets, _) = super::sheets::for_slot(this, slot, key);
+                        let here = super::sheets::active(sheets, key, sheet_ordinal);
+                        super::sheets::hit_child(sheets, here, x, y).map(|idx| (idx, super::sheets::action_file_for_slot(sheets, idx, slot)))
+                    };
+                    if let Some((idx, file)) = target {
+                        if should_enter_sheet_on_click(e.click_count, picked_hit.as_ref().map(|p| p.layer)) {
+                            super::sheets::open_sheet(this, slot, Some(idx), file, key, cx);
+                            return;
+                        }
+                    } else if e.click_count >= 2 {
+                        // Double-clicking a sheet symbol's Sheetname/Sheetfile label (layers 20/21) outside the rectangle opens it too,
+                        // matching the exact clicked piece (or deferring until its `kicad.info` reply arrives).
+                        if let Some(p) = picked_hit.as_ref().filter(|p| matches!(p.layer, 20 | 21)) {
+                            let same_pick = this.screens.pv(slot).picked.as_ref().is_some_and(|prev| prev.chunk == p.chunk && prev.info == p.info);
+                            let card_nav = if same_pick {
+                                this.screens.pv(slot).card.clone().and_then(|card| {
+                                    let (sheets, _) = super::sheets::for_slot(this, slot, key);
+                                    let here = super::sheets::active(sheets, key, sheet_ordinal);
+                                    super::sheets::card_target(&card, sheets, here, key).map(|(idx, file, _)| (idx, file))
+                                })
+                            } else {
+                                None
+                            };
+                            if let Some((idx, file)) = card_nav {
+                                super::sheets::open_sheet(this, slot, idx, file, key, cx);
+                                return;
+                            }
+                            // Card hasn't arrived yet: ask hub for info and open once matching `Event::Pick` arrives.
+                            let pv = this.screens.pv(slot);
+                            pv.pending_dbl_sheet = Some((key.to_string(), p.chunk, p.info));
+                            let req = serde_json::json!({"key": key, "at": p.chunk, "idx": p.info});
+                            pv.picked = Some(p.clone());
+                            this.screens.pick_slot = Some(slot);
+                            if slot >= 3 { dock_request(this, slot, "pick", req); }
+                            else { let _ = this.tx.try_send(Command::Rpc("kicad.info".into(), crate::screens::settings::Secret(req), pick_tag(slot))); }
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        let hit_anything = picked_hit.is_some();
         if should_double_click_fit(selecting, e.click_count, true, hit_anything) {
             this.screens.pv(slot).view = None;
             cx.notify();
@@ -1561,7 +1770,7 @@ pub fn probed_part(app: &Backplane) -> String {
 }
 /// The probe this window just told the hub (and when): until the hub's copy says the same (or 3 s pass), the hub's older probe is not drawn over it.
 static PROBE_SENT: std::sync::Mutex<Option<(String, std::time::Instant)>> = std::sync::Mutex::new(None);
-fn slot_key(app: &Backplane, slot: usize) -> Option<String> {
+pub fn slot_key(app: &Backplane, slot: usize) -> Option<String> {
     match slot {
         0 => app.screens.plot.frame.as_ref().map(|f| f.key.clone()),
         1 | 2 => app.data["thread"]["viewer"]["panes"][slot-1]["key"].as_str().map(str::to_owned),
@@ -1578,6 +1787,27 @@ pub fn dock_plot_targets(app: &Backplane) -> Vec<(usize, String)> {
         let slot = app.screens.plots.tile_slot(id)?;
         Some((slot, slot_key(app, slot)?))
     }).collect()
+}
+
+fn pick_tag(slot: usize) -> &'static str {
+    match slot { 1 => "pick:1", 2 => "pick:2", _ => "pick:0" }
+}
+
+/// Correlate an asynchronous `Event::Pick` reply against the currently active slot, frame key,
+/// and selected piece so delayed earlier picks never clobber selection or trigger navigation.
+pub fn pick_reply_matches(
+    pick_slot: Option<usize>,
+    cur_key: &str,
+    picked: Option<&super::plot::Pick>,
+    reply_slot: usize,
+    reply_key: &str,
+    reply_chunk: usize,
+    reply_info: u32,
+) -> bool {
+    pick_slot == Some(reply_slot)
+        && !reply_key.is_empty()
+        && cur_key == reply_key
+        && picked.is_some_and(|p| p.chunk == reply_chunk && p.info == reply_info)
 }
 
 fn dock_request(app: &Backplane, slot: usize, action: &str, params: serde_json::Value) {
@@ -1643,8 +1873,26 @@ pub fn dock_probe_reply(app: &mut Backplane, reply: &serde_json::Value, cx: &mut
     if reply["action"] == "pick" {
         let Some(p) = pv.picked.as_ref() else { return };
         if reply["chunk"].as_u64() != Some(p.chunk as u64) || reply["piece"].as_u64() != Some(p.info as u64) { return; }
-        let Some(card) = reply["result"]["info"].as_str().and_then(super::plot::card) else { return };
+        let Some(card) = reply["result"]["info"].as_str().and_then(super::plot::card) else {
+            pv.pending_dbl_sheet = None;
+            return;
+        };
+        let reply_key = reply["key"].as_str().unwrap_or("");
+        let dbl_target = pv.pending_dbl_sheet.take()
+            .filter(|(k, ch, inf)| k == reply_key && *ch == p.chunk && *inf == p.info)
+            .map(|(k, _, _)| (k, pv.sheet_ordinal));
         pv.card = Some(card.clone());
+        if let Some((fkey, ord)) = dbl_target {
+            let nav = {
+                let (sheets, _) = super::sheets::for_slot(app, slot, &fkey);
+                let here = super::sheets::active(sheets, &fkey, ord);
+                super::sheets::card_target(&card, sheets, here, &fkey).map(|(idx, file, _)| (idx, file))
+            };
+            if let Some((idx, file)) = nav {
+                super::sheets::open_sheet(app, slot, idx, file, &fkey, cx);
+                return;
+            }
+        }
         cross_probe(app, slot, &card);
         flush_pending_ctx(app, slot, cx);
         report_state(app);
@@ -1872,6 +2120,128 @@ mod tests {
         assert!(geo_empty.chunks[0].is_none());
         assert!(composite(&geo_empty, &[(0, 1.0)]).is_empty());
     }
+    /// A wheel over a plot that is slow to make: `n` steps of `factor` at `at`, exact shapes arriving every fourth step. Answers how many steps made
+    /// shapes in the paint, after checking that every paint covers the canvas and puts each point where the camera has it.
+    fn turn(pv: &mut PlotView, chunks: &[std::sync::Arc<Chunk>], v: &mut View, bd: Bounds<Pixels>, factor: f32, n: usize, keep: bool) -> usize {
+        let (w, h) = (f32::from(bd.size.width), f32::from(bd.size.height));
+        let mut made = 0; let mut pass: Option<View> = None; let mut around: Option<View> = None;
+        for i in 0..n {
+            *v = v.zoom(factor, 120., 90., w, h, 1.0);
+            let now = TessKey::of(chunks, v, bd, 0.0);
+            match shapes(pv, &now, keep) {
+                Shapes::Exact(_) => panic!("a new zoom has no exact shapes yet"),
+                Shapes::Scaled { held, zoom, at, short } => {
+                    let k = &if held { pv.held.as_ref() } else { pv.tess.as_ref() }.unwrap().key;
+                    let v0 = View { cx: k.at[0], cy: k.at[1], scale: f32::from_bits(k.scale) };
+                    for p in [(0., 0.), (80., -60.)] {
+                        let (a, b) = (v0.to_px(p.0, p.1, w, h), v.to_px(p.0, p.1, w, h));
+                        let (ox, oy) = (f32::from(bd.origin.x), f32::from(bd.origin.y));
+                        assert!(((a.0 + ox) * zoom + at.0 - b.0 - ox).abs() < 0.05 && ((a.1 + oy) * zoom + at.1 - b.1 - oy).abs() < 0.05, "step {i}: {a:?} {b:?}");
+                    }
+                    pass.get_or_insert(*v); if short { around.get_or_insert(*v); }
+                }
+                Shapes::Make => { made += 1; pv.tess = Some(Geo::tessellate(chunks, v, bd.origin, w, h, 0.0, None)); pv.slow = true; around.get_or_insert(*v); }
+            }
+            if i % 4 == 3 {
+                for (p, wide) in [(pass.take(), false), (around.take(), true)] {
+                    if let Some(p) = p { arrived(pv, Geo::tessellate(chunks, &p, bd.origin, w, h, if wide { tess_pad(w, h) } else { 0.0 }, None), wide, &now); }
+                }
+            }
+        }
+        made
+    }
+    fn slow_plot() -> (Vec<std::sync::Arc<Chunk>>, View, Bounds<Pixels>, PlotView) {
+        let mk = |x: f32| std::sync::Arc::new(Chunk { layer: 0, color: 0xc83434, alpha: 1.0, caps: vec![x, 0., x + 100., 0., 2.], ..Default::default() });
+        let chunks = vec![mk(-200.), mk(1e6)];
+        let v = View { cx: 5., cy: -3., scale: 1.0 }; let bd = Bounds::new(point(px(300.), px(40.)), size(px(500.), px(400.)));
+        let pv = PlotView { tess: Some(Geo::tessellate(&chunks, &v, bd.origin, 500., 400., tess_pad(500., 400.), None)), slow: true, ..Default::default() };
+        (chunks, v, bd, pv)
+    }
+    #[test] fn a_turning_wheel_makes_no_shapes_in_the_paint() {
+        for factor in [1.07, 1.0 / 1.07] {
+            let (chunks, mut v, bd, mut pv) = slow_plot();
+            assert_eq!(turn(&mut pv, &chunks, &mut v, bd, factor, 24, true), 0, "24 steps of {factor}");
+            // the switch, and a plot that is quick to make: every step makes its shapes, as before
+            let (chunks, mut v, bd, mut pv) = slow_plot();
+            assert_eq!(turn(&mut pv, &chunks, &mut v, bd, factor, 24, false), 24);
+            let (chunks, v, bd, mut pv) = slow_plot(); pv.slow = false;
+            assert_eq!(shapes(&pv, &TessKey::of(&chunks, &v.zoom(factor, 0., 0., 500., 400., 1.0), bd, 0.0), true), Shapes::Make);
+        }
+    }
+    #[test] fn a_plot_near_the_limit_keeps_its_way() {
+        let mut slow = false;
+        let ways: Vec<bool> = [7., 35., 39., 45., 38., 30., 41., 26., 24., 30., 39.].into_iter().map(|ms| { slow = slow_to_make(slow, ms); slow }).collect();
+        assert_eq!(ways, [false, false, false, true, true, true, true, true, false, false, false]);
+    }
+    #[test] fn few_processors_make_every_zoom_in_its_paint() {
+        assert_eq!([1, 2, 3, 4, 8, 32].map(|n| zoom_kept_on(None, n)), [false, false, true, true, true, true]);
+        assert!(zoom_kept_on(Some("1"), 2) && !zoom_kept_on(Some("0"), 32));
+    }
+    #[test] fn a_zoom_out_past_the_kept_shapes_is_made_not_shown_with_holes() {
+        let (chunks, v, bd, pv) = slow_plot();
+        let at = |s: f32| shapes(&pv, &TessKey::of(&chunks, &View { scale: s, ..v }, bd, 0.0), true);
+        // 250 px of canvas and 250 of pad each side: half the zoom is the furthest they reach
+        assert!(matches!(at(0.51), Shapes::Scaled { short: true, .. }));
+        assert!(matches!(at(0.9), Shapes::Scaled { short: false, .. }));
+        assert_eq!(at(0.45), Shapes::Make);
+        assert_eq!(at(4.5), Shapes::Make, "too far apart");
+    }
+    #[test] fn the_wheel_stops_and_the_exact_shapes_take_over_and_stay() {
+        let (chunks, v, bd, mut pv) = slow_plot();
+        let made = |v: &View, pad: f32| Geo::tessellate(&chunks, v, bd.origin, 500., 400., pad, None);
+        let (old, end) = (v.zoom(1.2, 0., 0., 500., 400., 1.0), v.zoom(1.5, 0., 0., 500., 400., 1.0));
+        let now = TessKey::of(&chunks, &end, bd, 0.0);
+        assert!(arrived(&mut pv, made(&old, 0.0), false, &now), "nearer than what there was");
+        assert!(matches!(shapes(&pv, &now, true), Shapes::Scaled { held: false, .. }));
+        assert!(pv.held.is_some(), "the wider one stays for a zoom out");
+        assert!(arrived(&mut pv, made(&end, 0.0), false, &now));
+        assert_eq!(shapes(&pv, &now, true), Shapes::Exact((0.0, 0.0)));
+        // a late one of a zoom that is past does not take the exact picture away
+        assert!(!arrived(&mut pv, made(&old, 0.0), false, &now));
+        assert!(arrived(&mut pv, made(&old, 250.0), true, &now), "nothing is around the canvas yet: paint once more, which asks for it");
+        assert_eq!(shapes(&pv, &now, true), Shapes::Exact((0.0, 0.0)));
+        // the plot around the camera: the same as today ends with, and nothing else is kept
+        assert!(arrived(&mut pv, made(&end, 250.0), true, &now));
+        assert_eq!(shapes(&pv, &now, true), Shapes::Exact((0.0, 0.0)));
+        assert_eq!(pv.tess.as_ref().unwrap().key.pad, 250.0); assert!(pv.held.is_none());
+        // the whole plot on the canvas: there is nothing around it to wait for, so the set of the zoom before goes at once
+        let (small, mut pv) = (vec![chunks[0].clone()], PlotView { slow: true, ..Default::default() });
+        let whole = |v: &View| { let mut g = Geo::tessellate(&small, v, bd.origin, 500., 400., 0.0, None); assert!(!g.culled); g.key.pad = f32::INFINITY; g };
+        pv.tess = Some(whole(&old));
+        assert!(arrived(&mut pv, whole(&end), false, &TessKey::of(&small, &end, bd, 0.0))); assert!(pv.held.is_none(), "one set of shapes at rest");
+    }
+    #[test] fn shapes_of_another_canvas_size_are_not_taken() {
+        let (chunks, end, bd, mut pv) = slow_plot(); let now = TessKey::of(&chunks, &end, bd, 0.0);
+        let small = Geo::tessellate(&chunks, &end, bd.origin, 300., 400., 0.0, None);
+        assert!(!arrived(&mut pv, small, false, &now));
+        assert_eq!(shapes(&pv, &now, true), Shapes::Exact((0.0, 0.0)));
+    }
+    #[test] fn the_pools_workers_run_at_the_same_time() {
+        let pool = TessPool::get();
+        if pool.workers < 2 { return }
+        // each job waits for a word from the other: one after the other, neither gets it
+        let ((a_tx, a_rx), (b_tx, b_rx)) = (std::sync::mpsc::channel::<()>(), std::sync::mpsc::channel::<()>());
+        let (done, got) = std::sync::mpsc::channel::<bool>();
+        for (say, hear) in [(a_tx, b_rx), (b_tx, a_rx)] {
+            let done = done.clone();
+            pool.tx.send(Box::new(move || { let _ = say.send(()); let _ = done.send(hear.recv_timeout(std::time::Duration::from_secs(20)).is_ok()); })).unwrap();
+        }
+        assert_eq!((got.recv(), got.recv()), (Ok(true), Ok(true)), "two jobs, two workers, at once");
+    }
+    #[test] fn the_pool_makes_the_paths_one_thread_makes() {
+        // twelve layers of very unlike size, a track each and a pour on some: the paths of each, at its own place, as `chunk_paths` makes them
+        let chunks: Vec<_> = (0..12u32).map(|i| std::sync::Arc::new(Chunk { layer: i, color: 0x100000 + i, alpha: 1.0,
+            caps: (0..=(i * 7) % 12).flat_map(|k| [-200. + k as f32, i as f32 * 9., 100., k as f32 * 5., 2.]).collect(),
+            polys: if i % 3 == 0 { vec![vec![0., 0., 40. + i as f32, 0., 40., 30.]] } else { vec![] }, ..Default::default() })).collect();
+        let v = View { cx: 0., cy: 0., scale: 1.0 }; let o = point(px(0.), px(0.));
+        let geo = Geo::tessellate(&chunks, &v, o, 500., 400., 0.0, None);
+        for (c, made) in chunks.iter().zip(&geo.chunks) {
+            let (alone, _) = chunk_paths(c, &v, o, 500., 400., 0.0, None);
+            let (paths, col, _) = made.as_ref().unwrap();
+            assert_eq!(*col, color(c, 1.0)); assert_eq!(paths.len(), alone.len());
+            for (a, b) in paths.iter().zip(&alone) { assert_eq!(a.vertex_count(), b.vertex_count()); assert_eq!(a.bounds(), b.bounds()); }
+        }
+    }
     #[test] fn a_replot_makes_only_the_chunks_it_changed() {
         let mk = |color: u32, x: f32| std::sync::Arc::new(Chunk { layer: 0, color, alpha: 1.0, caps: vec![x, 0., x + 100., 0., 2.], ..Default::default() });
         let (a, b, c) = (mk(0xc83434, -200.), mk(0x00cc00, -50.), mk(0x3366ff, 100.));
@@ -2087,5 +2457,35 @@ mod tests {
         // Outside the concave curved flank must NOT be filled (no naive triangle-fan chord spanning the concavity!).
         assert_eq!(hits_at(1150., -260.), 0, "concave exterior above right curved flank must stay empty");
         assert_eq!(hits_at(-1150., 260.), 0, "concave exterior below left curved flank must stay empty");
+    }
+
+    #[test] fn sheet_click_and_double_click_entry_rules() {
+        // Single-clicking inside sheet body/fill/border/text enters immediately
+        assert!(should_enter_sheet_on_click(1, None));
+        assert!(should_enter_sheet_on_click(1, Some(1)));  // sheet fill
+        assert!(should_enter_sheet_on_click(1, Some(3)));  // sheet border
+        assert!(should_enter_sheet_on_click(1, Some(20))); // sheet name
+        assert!(should_enter_sheet_on_click(1, Some(21))); // sheet file
+        // Single-clicking a sheet pin, wire, bus, junction, or label on the sheet edge still cross-probes
+        for net_layer in [12, 13, 14, 16, 17, 18, 19, 22] {
+            assert!(!should_enter_sheet_on_click(1, Some(net_layer)), "single-click on net layer {net_layer} should cross-probe");
+            assert!(should_enter_sheet_on_click(2, Some(net_layer)), "double-click inside sheet box should always enter");
+        }
+        // Double-clicking a sheet piece must never fit-reset the camera
+        assert!(!should_double_click_fit(true, 2, true, true));
+        assert!(should_double_click_fit(true, 2, true, false));
+        // Asynchronous `Event::Pick` correlation rejects delayed replies for other slots, frames, chunks, or pieces
+        assert_eq!(pick_tag(0), "pick:0");
+        assert_eq!(pick_tag(1), "pick:1");
+        assert_eq!(pick_tag(2), "pick:2");
+        let cur = crate::screens::plot::Pick { chunk: 4, info: 17, layer: 20, area: 0, kind: 0, pts: Vec::new(), r: 0.0 };
+        assert!(pick_reply_matches(Some(0), "1|/proj|top.kicad_sch", Some(&cur), 0, "1|/proj|top.kicad_sch", 4, 17));
+        assert!(pick_reply_matches(Some(2), "0|/proj|board.kicad_pcb", Some(&cur), 2, "0|/proj|board.kicad_pcb", 4, 17));
+        assert!(!pick_reply_matches(Some(2), "0|/proj|board.kicad_pcb", Some(&cur), 0, "0|/proj|board.kicad_pcb", 4, 17));
+        assert!(!pick_reply_matches(Some(0), "1|/proj|top.kicad_sch", Some(&cur), 1, "1|/proj|top.kicad_sch", 4, 17));
+        assert!(!pick_reply_matches(Some(0), "1|/proj|sub.kicad_sch", Some(&cur), 0, "1|/proj|top.kicad_sch", 4, 17));
+        assert!(!pick_reply_matches(Some(0), "1|/proj|top.kicad_sch", Some(&cur), 0, "1|/proj|top.kicad_sch", 5, 17));
+        assert!(!pick_reply_matches(Some(0), "1|/proj|top.kicad_sch", Some(&cur), 0, "1|/proj|top.kicad_sch", 4, 18));
+        assert!(!pick_reply_matches(Some(0), "1|/proj|top.kicad_sch", None, 0, "1|/proj|top.kicad_sch", 4, 17));
     }
 }

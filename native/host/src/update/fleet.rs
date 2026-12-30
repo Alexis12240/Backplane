@@ -375,8 +375,9 @@ async fn output_with_etxtbsy_retry(
 }
 
 async fn probe_cli_version(path: &Path, cli_path: Option<&std::ffi::OsStr>) -> String {
-    let mut cmd = proc::tokio_cmd(Kind::Local, path);
-    cmd.arg("--version")
+    let (prog, pre) = crate::settings::accounts_io::unshim_cmd_with(path, cli_path);
+    let mut cmd = proc::tokio_cmd(Kind::Local, &prog);
+    cmd.args(&pre).arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -511,8 +512,13 @@ async fn run_provider_update(
                 let argv = argv.to_vec();
                 let cp = if use_path { child_path.clone() } else { None };
                 async move {
-                    let mut cmd = proc::tokio_cmd(Kind::Local, &exe);
-                    cmd.args(&argv)
+                    let (prog, pre) = if use_path {
+                        crate::settings::accounts_io::unshim_cmd_with(Path::new(&exe), cp.as_deref())
+                    } else {
+                        (PathBuf::from(&exe), vec![])
+                    };
+                    let mut cmd = proc::tokio_cmd(Kind::Local, &prog);
+                    cmd.args(&pre).args(&argv)
                         .stdin(Stdio::null())
                         .stdout(Stdio::piped())
                         .stderr(Stdio::piped())
@@ -547,6 +553,7 @@ async fn run_provider_update(
                             if let Some(bundle) = tools_install::codex_bundle(os, arch) {
                                 let fb_plan = tools_install::codex_plan_for(
                                     tools,
+                                    os,
                                     tools_install::CODEX_TAG,
                                     &[bundle.codex, bundle.code_mode_host],
                                 );
@@ -635,7 +642,7 @@ pub fn app_item_from_status(
         "" | "package" => ("package".into(), format!("{} · updated outside Backplane", vstr(&cur)), false),
         "off" => ("off".into(), format!("{} · self-updates disabled", vstr(&cur)), false),
         "checking" => ("checking".into(), vstr(&cur), false),
-        "downloading" => ("downloading".into(), format!("{} → {}", vstr(&cur), vstr(&avail)), false),
+        "downloading" | "verifying" => ("downloading".into(), format!("{} → {}", vstr(&cur), vstr(&avail)), false),
         "waiting" => (
             "waiting_idle".into(),
             if active_turns > 0 {
@@ -647,6 +654,8 @@ pub fn app_item_from_status(
             },
             false,
         ),
+        "ready" => ("waiting_idle".into(), format!("{} ready · installs when you say so", vstr(&avail)), false),
+        "available" => ("waiting_idle".into(), format!("{} available · its download was cancelled", vstr(&avail)), false),
         "installing" => ("updating".into(), format!("{} → {}", vstr(&cur), vstr(&avail)), false),
         "failed" => ("failed".into(), if note.is_empty() { "Backplane update failed".into() } else { note }, true),
         _ => {
@@ -1087,6 +1096,7 @@ impl FleetUpdater {
                 item.app.state = "checking".into();
                 item.app.note = "Checking for Backplane updates…".into();
                 on_progress(&item);
+                self.updates.asked(hub); // Update all is the person's word for this machine's own update too
                 self.updates.pass(hub, now_ms() / 1000).await;
                 let info = hub.info_now();
                 let ch = rel::channel(&hub.setting("update.channel").await.unwrap_or_default()).to_string();

@@ -1,5 +1,5 @@
 #!/bin/sh
-# The iOS app's unit tests: must run on macOS (locally on hs-mac-mini under the mac-heavy lock, or in the macOS CI job).
+# The iOS app's unit tests: must run on macOS (locally on the macOS builder under the mac-heavy lock, or in the macOS CI job).
 # Each step swiftc-compiles one app source with its test (mobile/ios/Tests, a main.swift) and runs it, no app and no simulator.
 # First the catalog gates: every iOS word goes through i18n/*.msg and the generated TrCatalog.swift is current (docs/i18n/README.md).
 set -eu
@@ -100,14 +100,17 @@ run section-menu SectionMenuTests.swift "" SectionMenu.swift
 run mcp-page McpPageTests.swift "" McpPage.swift
 run skill-pills SkillPillsTests.swift "$ROOT/test/fixtures/skill_pills.json" SkillPills.swift
 run viewer-rail ViewerRailTests.swift "" ViewerRail.swift
+run viewer-system ViewerSystemTests.swift "" ViewerSystem.swift ViewerRail.swift ../Shared/Tr.swift ../Shared/TrCatalog.swift
 run link-grammar LinkGrammarTests.swift "" DataLinkGrammar.swift
 run file-fetch FileFetchTests.swift "" FileFetch.swift DataLinkGrammar.swift
 run render-board RenderBoardTests.swift "" RenderBoard.swift
 run diff-model DiffModelTests.swift "" DiffModel.swift
+run design-review DesignReviewTests.swift "" DesignReview.swift
 run review-model ReviewModelTests.swift "" ReviewModel.swift
 run picture-tries PictureTriesTests.swift "" PictureTries.swift
+run room-refresh RoomRefreshTests.swift "" RoomRefresh.swift
 run solidcraft-web-policy SolidCraftWebPolicyTests.swift "" SolidCraftWebPolicy.swift
-run thread-scroll-logic ThreadScrollLogicTests.swift "" ThreadScrollLogic.swift
+run thread-scroll-logic ThreadScrollLogicTests.swift "$ROOT/mobile/ios/Backplane/DataViews.swift" ThreadScrollLogic.swift
 run connect-lifecycle ConnectLifecycleTests.swift "" ConnectLifecycle.swift
 run settings-model SettingsModelTests.swift "" SettingsModel.swift
 run power-model PowerModelTests.swift "" PowerModel.swift ../Shared/Tr.swift ../Shared/TrCatalog.swift

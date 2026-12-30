@@ -64,7 +64,7 @@ pub(super) fn should_request_open(disconnected: bool, opened: Option<Instant>, n
     disconnected || opened.map_or(true, |t| now.saturating_duration_since(t) > Duration::from_secs(5))
 }
 
-pub struct BrowserPage { pub tools: Entity<super::browser_tools::BrowserTools>, pub header_owner: Option<WeakEntity<crate::Backplane>>, #[cfg(feature = "cef")] pub cef: Option<Entity<super::cef_page::CefPage>>, cef_starting: bool, #[cfg(feature = "cef")] cef_hub: tokio::sync::mpsc::Sender<crate::hub::Command>, #[cfg(feature = "cef")] cef_owner: String, #[cfg(feature = "cef")] cef_start_url: Option<String>, #[cfg(feature = "cef")] cef_tx: Option<async_channel::Sender<super::browser_shots::Msg>>, #[cfg(feature = "cef")] poller_rx: Option<std::sync::mpsc::Receiver<()>>, pub(super) bar: Bar, banner: String, pub light: bool, open_error: Option<String>, opening_since: Instant, image: Option<Arc<RenderImage>>, retired: Vec<Arc<RenderImage>>, pub status: String, stop: Arc<AtomicBool>, visible: Arc<AtomicBool>, asks: Arc<Asks>, wake: std::sync::mpsc::SyncSender<()>, hub_at: (String, String), sight: Sight, /// the window is said to be hidden (for the mouse, without a look at the page)
+pub struct BrowserPage { pub tools: Entity<super::browser_tools::BrowserTools>, pub header_owner: Option<WeakEntity<crate::Backplane>>, #[cfg(feature = "cef")] pub cef: Option<Entity<super::cef_page::CefPage>>, cef_starting: bool, #[cfg(feature = "cef")] cef_hub: tokio::sync::mpsc::Sender<crate::hub::Command>, #[cfg(feature = "cef")] cef_owner: String, #[cfg(feature = "cef")] cef_start_url: Option<String>, #[cfg(feature = "cef")] cef_heard: String, #[cfg(feature = "cef")] cef_tx: Option<async_channel::Sender<super::browser_shots::Msg>>, #[cfg(feature = "cef")] poller_rx: Option<std::sync::mpsc::Receiver<()>>, pub(super) bar: Bar, banner: String, pub light: bool, open_error: Option<String>, opening_since: Instant, image: Option<Arc<RenderImage>>, retired: Vec<Arc<RenderImage>>, pub status: String, stop: Arc<AtomicBool>, visible: Arc<AtomicBool>, asks: Arc<Asks>, wake: std::sync::mpsc::SyncSender<()>, hub_at: (String, String), sight: Sight, /// the window is said to be hidden (for the mouse, without a look at the page)
     hidden: Rc<Cell<bool>>, /// the window that the page listens to
     seen_in: Option<(WindowId, [Subscription; 3])> }
 /// (status, body) of a whole HTTP/1.1 response, de-chunked when it says so.
@@ -85,18 +85,18 @@ impl BrowserPage {
     /// `base` like http://127.0.0.1:3821 (plain or TLS, as the address says), `owner` the page's owner as the hub names it (a bot's id, or the thread's id
     /// for a thread's page: the host passes `BT.World.page`'s value), `token` the hub token (a Bearer header, never logged). The poller fetches only while
     /// `set_visible(true)`; mount the page with the tab and call `set_visible(false)` when another tab is shown.
-    pub fn new(cx: &mut Context<Self>, base: String, owner: String, token: String, hub: tokio::sync::mpsc::Sender<crate::hub::Command>) -> Self {
+    pub fn new(cx: &mut Context<Self>, base: String, owner: String, token: String, hub: tokio::sync::mpsc::Sender<crate::hub::Command>, tabs: &str) -> Self {
         let tools = cx.new(|cx| super::browser_tools::BrowserTools::new(cx, owner.clone(), hub.clone()));
         cx.observe(&tools, |_,_,cx| cx.notify()).detach();
         let hub_tx = hub.clone(); let owner_bar = owner.clone(); let hub_at = (base.clone(), token.clone());
-        let remote = is_remote_browser(&base, &owner);
+        let use_frames = is_remote_browser(&base, &owner) || crate::screens::browser_reveal::live(tabs);
         let stop = Arc::new(AtomicBool::new(false)); let visible = Arc::new(AtomicBool::new(false)); let vis = visible.clone(); let asks: Arc<Asks> = Arc::default(); // fetches only after set_visible(true)
         let (wake, wake_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let (tx, rx) = async_channel::bounded::<super::browser_shots::Msg>(2); // Ok(None): a good fetch of the frame already shown
         // with the `cef` feature and a usable runtime on a local hub, the page is embedded Chromium (cef_page.rs);
-        // for a remote hub or far thread, drive the hub's own browser directly so agent and user share the same tabs and session
+        // for a live page, remote hub or far thread, drive the hub's own browser directly so agent and user share the same tabs and session
         #[cfg(feature = "cef")]
-        let (cef, cef_starting, cef_why, cef_note, use_poller) = if remote {
+        let (cef, cef_starting, cef_why, cef_note, use_poller) = if use_frames {
             (None, false, String::new(), String::new(), true)
         } else { match super::cef_page::engine_port_ready() {
             Some(Ok(port)) => {
@@ -124,12 +124,13 @@ impl BrowserPage {
                                 let page = cx.new(move |cx| super::cef_page::CefPage::new(cx, o, h, port, shelf));
                                 let header_owner = this.header_owner.clone();
                                 let light = this.light;
-                                let start = this.cef_start_url.clone();
+                                let (start, heard) = (this.cef_start_url.clone(), this.cef_heard.clone());
                                 let vis_now = this.sight.tab_shown();
                                 page.update(cx, |p, cx| {
                                     p.header_owner = header_owner;
                                     if p.light != light { p.light = light; }
                                     if let Some(s) = start { p.start = s; }
+                                    p.heard(&heard, cx);
                                     p.set_visible(vis_now);
                                     cx.notify();
                                 });
@@ -167,7 +168,7 @@ impl BrowserPage {
         } };
         #[cfg(not(feature = "cef"))]
         let (cef_starting, use_poller) = (false, true);
-        let _ = remote;
+        let _ = use_frames;
         #[cfg(feature = "cef")]
         let (cef_tx, poller_rx) = if use_poller {
             spawn_poller(base, owner.clone(), token, hub_tx.clone(), stop.clone(), vis, wake_rx, asks.clone(), tx);
@@ -200,7 +201,7 @@ impl BrowserPage {
         #[cfg(not(feature = "cef"))]
         let banner = String::new();
         /* i18n-ok: the status is drawn through trs */ let status = if !cef_note2.is_empty() { cef_note2 } else { "Waiting for the first frame".to_string() };
-        BrowserPage { tools, header_owner: None, #[cfg(feature = "cef")] cef, cef_starting, #[cfg(feature = "cef")] cef_hub: hub, #[cfg(feature = "cef")] cef_owner: owner, #[cfg(feature = "cef")] cef_start_url: None, #[cfg(feature = "cef")] cef_tx, #[cfg(feature = "cef")] poller_rx, bar: Bar::new(cx, hub_tx, owner_bar, wake.clone(), asks.clone()), sight: Sight::new(visible.clone(), asks.clone(), wake.clone()), hidden: Rc::default(), seen_in: None, banner, light: false, open_error: None, opening_since: Instant::now(), image: None, retired: Vec::new(), status, stop, visible, asks, wake, hub_at }
+        BrowserPage { tools, header_owner: None, #[cfg(feature = "cef")] cef, cef_starting, #[cfg(feature = "cef")] cef_hub: hub, #[cfg(feature = "cef")] cef_owner: owner, #[cfg(feature = "cef")] cef_start_url: None, #[cfg(feature = "cef")] cef_heard: String::new(), #[cfg(feature = "cef")] cef_tx, #[cfg(feature = "cef")] poller_rx, bar: Bar::new(cx, hub_tx, owner_bar, wake.clone(), asks.clone()), sight: Sight::new(visible.clone(), asks.clone(), wake.clone()), hidden: Rc::default(), seen_in: None, banner, light: false, open_error: None, opening_since: Instant::now(), image: None, retired: Vec::new(), status, stop, visible, asks, wake, hub_at }
     }
     pub fn take_download(&mut self, event: &serde_json::Value, cx: &mut Context<Self>) {
         self.tools.update(cx, |t,cx|t.receive(&self.hub_at.0,&self.hub_at.1,event,cx));
@@ -235,28 +236,48 @@ impl BrowserPage {
         #[cfg(feature = "cef")]
         if self.cef.is_some() && is_remote_attach_error(why) {
             eprintln!("GPUI_LOG {{\"cef_remote_fallback\":{}}}", serde_json::Value::String(why.to_string()));
-            self.cef = None;
-            self.banner.clear();
-            self.open_error = None;
-            self.opening_since = Instant::now();
-            /* i18n-ok: drawn through trs */ self.status = "Waiting for the first frame".to_string();
-            if let (Some(tx), Some(wrx)) = (self.cef_tx.take(), self.poller_rx.take()) {
-                spawn_poller(self.hub_at.0.clone(), self.cef_owner.clone(), self.hub_at.1.clone(), self.cef_hub.clone(), self.stop.clone(), self.visible.clone(), wrx, self.asks.clone(), tx);
-                let _ = self.wake.try_send(());
-            }
-            cx.notify();
+            self.use_frames(cx);
             return;
         }
         let _ = (why, cx);
     }
+    #[cfg(feature = "cef")]
+    fn use_frames(&mut self, cx: &mut Context<Self>) {
+        self.cef = None;
+        self.banner.clear();
+        self.open_error = None;
+        self.opening_since = Instant::now();
+        /* i18n-ok: drawn through trs */ self.status = "Waiting for the first frame".to_string();
+        if let (Some(tx), Some(wrx)) = (self.cef_tx.take(), self.poller_rx.take()) {
+            spawn_poller(self.hub_at.0.clone(), self.cef_owner.clone(), self.hub_at.1.clone(), self.cef_hub.clone(), self.stop.clone(), self.visible.clone(), wrx, self.asks.clone(), tx);
+            let _ = self.wake.try_send(());
+        }
+        cx.notify();
+    }
+    #[cfg(feature = "cef")]
+    pub fn first_answer(&mut self, id: u64, reply: &serde_json::Value, cx: &mut Context<Self>) {
+        let Some(page) = &self.cef else { return };
+        if !page.update(cx, |p, _| p.first_answer(id, reply)) { return }
+        if let Some(live) = reply["result"].get("live") {
+            self.bar.set_tabs(&live.to_string());
+            self.use_frames(cx);
+        } else if reply["ok"] != true {
+            self.cef_attach_failed(&crate::hub::rpc_error(reply), cx);
+        }
+    }
     /// Wake the frame fetcher immediately when the hub pushes `{"t":"shot","bot":...}`.
     pub fn shot_arrived(&self) { if self.visible.load(Ordering::Relaxed) { let _ = self.wake.try_send(()); } }
     fn retry(&mut self, cx: &mut Context<Self>) { self.open_error = None; self.opening_since = Instant::now(); self.bar.rpc(serde_json::json!({"bot": self.bar.owner, "op": "open"})); cx.notify(); }
-    pub fn set_tabs(&mut self, text: &str, cx: &mut Context<Self>) { self.bar.set_tabs(text); cx.notify(); }
-    pub fn set_taken(&mut self, taken: bool, cx: &mut Context<Self>) {
-        if self.bar.taken != taken { self.bar.taken = taken; cx.notify(); }
+    pub fn set_tabs(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.bar.set_tabs(text);
         #[cfg(feature = "cef")]
-        if let Some(c) = &self.cef { c.update(cx, |p, cx| { if p.taken != taken { p.taken = taken; cx.notify(); } }); }
+        { if let Some(c) = &self.cef { c.update(cx, |p, cx| p.heard(text, cx)); } self.cef_heard = text.to_string(); }
+        cx.notify();
+    }
+    pub fn set_taken(&mut self, taken: bool, cx: &mut Context<Self>) {
+        if self.bar.claim.taken != taken { self.bar.claim.taken = taken; cx.notify(); }
+        #[cfg(feature = "cef")]
+        if let Some(c) = &self.cef { c.update(cx, |p, cx| { if p.claim.taken != taken { p.claim.taken = taken; cx.notify(); } }); }
     }
     pub(crate) fn settled(&self, _cx: &App) -> Option<&'static str> {
         #[cfg(feature = "cef")]
@@ -438,16 +459,32 @@ pub fn page_shortcut(key: &str, shift: bool) -> Option<serde_json::Value> {
     /* i18n-ok: Playwright key chords */ let k = match key { "a" => "ControlOrMeta+a", "c" => "ControlOrMeta+c", "x" => "ControlOrMeta+x", "z" if shift => "Shift+ControlOrMeta+z", "z" => "ControlOrMeta+z", "y" => "ControlOrMeta+y", _ => "" };
     (!k.is_empty()).then(|| serde_json::json!({"op": "press", "key": k}))
 }
+/// Whether the person has the page, as far as this window knows, and when it last said so to the hub. The hub gives the page back to the agent after a time
+/// without the person's input, and the input in an embedded page never passes through it: so `takeover` is said again while they go on, AGAIN apart at most.
+/// The first input after a pause then also comes with one, whatever the hub did meanwhile.
+#[derive(Default)]
+pub struct Claim { pub taken: bool, said: Option<Instant> }
+impl Claim {
+    pub const AGAIN: Duration = Duration::from_secs(2);
+    /// The person did something on the page: whether to say `takeover` (and it counts as said).
+    pub fn due(&mut self, now: Instant) -> bool {
+        let due = !self.taken || self.said.is_none_or(|t| now.duration_since(t) >= Self::AGAIN);
+        if due { self.said(now); }
+        due
+    }
+    /// The hub was told, by `takeover` or by a command that takes the page over itself.
+    pub fn said(&mut self, now: Instant) { self.taken = true; self.said = Some(now); }
+}
 /// The normal browser chrome over the hub's frames: back, forward, reload, an address field, tabs (select, close, new) and the person's mouse, wheel and keys on the page.
-/// Everything goes to the hub as `bots.browser` (the toolbar commands and the person's input; the first one takes the page over from the agent, and "Hand back"
-/// returns it), the tabs come back as the helper's `tabs` event (info `browser.tabs.<owner>`).
+/// Everything goes to the hub as `bots.browser` (the toolbar commands and the person's input; the first one takes the page over from the agent, and the hub
+/// returns it once the person leaves it alone, or writes in the thread), the tabs come back as the helper's `tabs` event (info `browser.tabs.<owner>`).
 pub struct Bar { pub(super) hub: tokio::sync::mpsc::Sender<crate::hub::Command>, pub(super) owner: String, wake: std::sync::mpsc::SyncSender<()>, asks: Arc<Asks>, /// of the picture that the next frame draws (browser_shots.rs)
-    ticket: u64, tabs: Vec<(String, String, String, bool)>, pub(super) url: String, text: String, edit: bool, taken: bool, offline: bool, fresh: bool,
+    ticket: u64, tabs: Vec<(String, String, String, bool)>, pub(super) url: String, text: String, edit: bool, pub(super) claim: Claim, offline: bool, fresh: bool,
     pub(super) context:super::frame_menu::ContextState, dragging: bool, last_drag: (u32, u32), last_drag_at: Option<Instant>,
     focus: FocusHandle, bar_focus: FocusHandle, bounds: Arc<std::sync::Mutex<Option<Bounds<Pixels>>>>, image: (f32, f32), sent_view: (u32, u32, u16), sent_at: Option<Instant> }
 impl Bar {
     fn new(cx: &mut Context<BrowserPage>, hub: tokio::sync::mpsc::Sender<crate::hub::Command>, owner: String, wake: std::sync::mpsc::SyncSender<()>, asks: Arc<Asks>) -> Self {
-        Bar { context:Default::default(), hub, owner, wake, asks, ticket: 0, tabs: Vec::new(), url: String::new(), text: String::new(), edit: false, taken: false, offline: false, fresh: false, dragging: false, last_drag: (0, 0), last_drag_at: None, focus: cx.focus_handle(), bar_focus: cx.focus_handle(), bounds: Arc::default(), image: (1.0, 1.0), sent_view: (0, 0, 0), sent_at: None }
+        Bar { context:Default::default(), hub, owner, wake, asks, ticket: 0, tabs: Vec::new(), url: String::new(), text: String::new(), edit: false, claim: Claim::default(), offline: false, fresh: false, dragging: false, last_drag: (0, 0), last_drag_at: None, focus: cx.focus_handle(), bar_focus: cx.focus_handle(), bounds: Arc::default(), image: (1.0, 1.0), sent_view: (0, 0, 0), sent_at: None }
     }
     fn rpc(&self, p: serde_json::Value) { self.rpc_tag(p, "browser"); }
     fn rpc_tag(&self, p: serde_json::Value, tag: &'static str) { let _ = self.hub.try_send(crate::hub::Command::Rpc("bots.browser".into(), crate::screens::settings::Secret(p), tag)); let _ = self.wake.try_send(()); }
@@ -455,9 +492,10 @@ impl Bar {
         if self.offline { return }
         self.asks.act();
         let mut p = serde_json::json!({"bot": self.owner, "op": "toolbar", "command": command}); if let (Some(o), Some(e)) = (p.as_object_mut(), extra.as_object()) { for (k, v) in e { o.insert(k.clone(), v.clone()); } }
-        self.taken = true; self.rpc(p);
+        self.claim.said(Instant::now()); self.rpc(p);
     }
-    pub(super) fn input(&mut self, p: serde_json::Value) { if self.offline { return } self.asks.act(); if !self.taken { self.taken = true; self.rpc(serde_json::json!({"bot": self.owner, "op": "takeover"})); } let mut p = p; p["bot"] = self.owner.clone().into(); self.rpc(p); }
+    fn take_over(&mut self) { if self.claim.due(Instant::now()) { self.rpc(serde_json::json!({"bot": self.owner, "op": "takeover"})); } }
+    pub(super) fn input(&mut self, p: serde_json::Value) { if self.offline { return } self.asks.act(); self.take_over(); let mut p = p; p["bot"] = self.owner.clone().into(); self.rpc(p); }
     pub fn set_tabs(&mut self, text: &str) {
         eprintln!("GPUI_LOG {{\"browser_tabs\":{}}}", serde_json::Value::String(text.chars().take(600).collect()));
         let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else { self.tabs.clear(); return };
@@ -479,8 +517,6 @@ impl Bar {
             NewTab => { self.toolbar("tabs", serde_json::json!({"new": true})); self.text.clear(); self.edit = true; self.fresh = false; window.focus(&self.bar_focus); }
             Select(id) => self.toolbar("tabs", serde_json::json!({"selectId": id})), Close(id) => self.toolbar("tabs", serde_json::json!({"closeId": id})),
             FocusBar => { window.focus(&self.bar_focus); self.text = self.url.clone(); self.edit = true; self.fresh = true; }
-            TakeOver => { self.taken = true; self.rpc(serde_json::json!({"bot": self.owner, "op": "takeover"})); }
-            HandBack => { self.taken = false; self.rpc(serde_json::json!({"bot": self.owner, "op": "handback"})); }
         }
     }
     fn go(&mut self) {
@@ -519,7 +555,7 @@ impl Bar {
             }
             if k.key == "c" || k.key == "x" {
                 let op = if k.key == "c" { "copy" } else { "cut" };
-                if !self.taken { self.taken = true; self.rpc(serde_json::json!({"bot": self.owner, "op": "takeover"})); }
+                self.take_over();
                 self.rpc_tag(serde_json::json!({"bot": self.owner, "op": op}), "browser-clip");
                 cx.stop_propagation();
                 return;
@@ -550,7 +586,7 @@ impl Bar {
         let focused = self.bar_focus.is_focused(window); let bounds = self.bounds.clone(); let (asks, ticket) = (self.asks.clone(), self.ticket);
         let tabs: Vec<chrome::TabView> = self.tabs.iter().map(|(id, title, url, on)| chrome::TabView { id: id.clone(), title: title.clone(), url: url.clone(), active: *on }).collect();
         let value = if focused && self.edit { self.text.clone() } else { self.url.clone() };
-        let (header, strip) = chrome::render(tools, owner, &tabs, chrome::NavIn { light, value, focused, taken: self.taken && !self.offline, have: !self.tabs.is_empty() && !self.offline, loading: false, can_back: !self.offline, can_forward: !self.offline, bar_focus: &self.bar_focus }, window, cx,
+        let (header, strip) = chrome::render(tools, owner, &tabs, chrome::NavIn { light, value, focused, taken: self.claim.taken && !self.offline, have: !self.tabs.is_empty() && !self.offline, loading: false, can_back: !self.offline, can_forward: !self.offline, bar_focus: &self.bar_focus }, window, cx,
             |this: &mut BrowserPage, a, w, cx| { this.bar.act(a, w); cx.notify(); }, |this, e, w, cx| { this.bar.key(e, w, cx); cx.notify(); });
         if crate::streamer::is_on() {
             return div().size_full().flex().flex_col().bg(c("bg")).child(header).child(strip)
@@ -647,7 +683,7 @@ mod tests {
             let token = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join("token"); std::fs::write(&token, "tok").unwrap();
             let window = cx.open_window(Default::default(), |w, cx| cx.new(|cx| {
                 // a hub on another machine: its pictures, never the engine
-                let page = cx.new(|cx| super::BrowserPage::new(cx, "http://192.0.2.1:9".into(), "t1".into(), "tok".into(), tx));
+                let page = cx.new(|cx| super::BrowserPage::new(cx, "http://192.0.2.1:9".into(), "t1".into(), "tok".into(), tx, ""));
                 let app = cx.new(|cx| { let mut a = crate::screens::text_bounds::test_app(w, cx, token); a.pair = None; a.usable = true; a });
                 Desk { page, focus: cx.focus_handle(), typed: String::new(), did: vec![], app }
             })).unwrap();
@@ -755,6 +791,14 @@ mod tests {
         });
     }
     /// A person's download fetched from the hub lands in the folder under its name, then under a name not taken; a refusal is said.
+    #[test] fn takeover_is_said_first_then_again_while_the_person_goes_on_and_after_a_hand_back() {
+        use super::Claim; use std::time::{Duration, Instant};
+        let (mut c, t) = (Claim::default(), Instant::now()); let ms = Duration::from_millis(1);
+        assert!(c.due(t) && c.taken); assert!(!c.due(t + Claim::AGAIN - ms), "not with every key");
+        assert!(c.due(t + Claim::AGAIN)); assert!(!c.due(t + Claim::AGAIN + ms));
+        c.taken = false; assert!(c.due(t + Claim::AGAIN + ms), "the hub gave it back");
+        c.said(t + Claim::AGAIN * 2); assert!(!c.due(t + Claim::AGAIN * 2 + ms), "a toolbar command said it");
+    }
     #[test] fn a_download_from_the_hub_lands_under_a_name_not_taken() {
         use std::io::{Read, Write};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); let port = l.local_addr().unwrap().port();
