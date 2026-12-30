@@ -473,6 +473,7 @@ struct Surface {
     coatRough   : f32,
     aniso       : f32,
     reflectance : f32,
+    glow : f32, // how brightly a lamp shines (field.wgsl)
     role        : i32,
 };
 
@@ -718,6 +719,7 @@ fn buildHitSurface(hit : HitInfo, rayOrig : vec3<f32>, rayDir : vec3<f32>) -> Su
     // the simulation's colour, when there is one (field.wgsl)
     let map = mapped(s.pos, s.N, s.role, s.albedo);
     s.albedo = mix(s.albedo, map.rgb, map.a);
+    s.glow = fieldGlow(s.pos, s.role) * (1.0 - s.metal);
     s.metal *= 1.0 - map.a;
     return s;
 }
@@ -914,7 +916,8 @@ fn cs_main(@builtin(global_invocation_id) gid : vec3<u32>) {
     surf.coatRough   = max(0.055, rt3.y);
     surf.aniso       = rt3.z;
     surf.role        = i32(round(rt3.w));
-    surf.reflectance = max(0.15, rt4.a);
+    surf.reflectance = select(max(0.15, rt4.a), 0.5, rt4.a > 1.5);
+    surf.glow        = max(0.0, rt4.a - 2.0);
     // Floor role uses rt3.y for matSheen (smooth vignette falloff) & rt3.z for floorSh
     if (surf.role == 5) {
         surf.clearCoat = 0.0;
@@ -957,6 +960,7 @@ fn cs_main(@builtin(global_invocation_id) gid : vec3<u32>) {
 
     for (var bounce = 0; bounce < maxBounces; bounce = bounce + 1) {
         let dim = u32(bounce) * 8u;
+        radiance += throughput * surf.albedo * (surf.glow * LAMP_LIGHT);
         // 1. Direct Lighting (NEE) via real BVH shadow rays
         if (!isHdri) {
             if (bounce == 0) {

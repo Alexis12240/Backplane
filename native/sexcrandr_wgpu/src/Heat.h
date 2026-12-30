@@ -26,8 +26,8 @@ struct HeatFilm {
     struct Limit { double at; std::string ref; };
 
     static HeatFilm read(const std::filesystem::path& path);
-    // `way` runs evenly along the film (0..1). Most of the warming is early, so time is its square.
-    double seconds(float way) const { return double(way) * way * at.back(); }
+    // `way` runs evenly along the film (0..1). Most of the warming is early, so its time is the square; a circuit's runs on evenly.
+    double seconds(float way) const { return (copper ? double(way) : double(way) * way) * at.back(); }
     float played(double seconds) const;
 
     float ambient = 25.0f, high = 100.0f;
@@ -38,6 +38,12 @@ struct HeatFilm {
     std::vector<uint16_t> faces;  // instant by instant, the front's cells and then the back's
     std::map<std::string, Part> parts;
     std::vector<Limit> limits;    // the parts that pass their limit, in order
+
+    // A circuit at work instead (`mgmt.power.run`): the volts or the current of the copper at each instant.
+    bool copper = false;
+    std::vector<uint8_t> steps;   // instant by instant, face by face: one more than the step of the scale, 0 where nothing of it runs
+    std::map<std::string, int> says;                  // as CopperMap has it
+    std::map<std::string, std::vector<float>> lights; // how bright each lamp is at each instant, 0 to 1
 };
 
 // The volts or the current of a board's copper, as the hub draws them (`mgmt.power.map`): outlines in steps of colour,
@@ -52,6 +58,7 @@ struct CopperMap {
     // What the map says of a part: it feeds or draws (it keeps its own colour), it is past a limit, or it is at fault.
     enum Says : int { Nothing = 0, Named = 1, Past = 2, Fault = 3 };
     std::map<std::string, int> says;
+    std::map<std::string, float> lights; // how bright each lamp is, 0 to 1
 };
 
 // Gives the surfaces the colours of a simulation (field.wgsl, which the scene's own shaders are compiled with), and lays
@@ -66,17 +73,23 @@ class HeatLayer {
     };
     struct Views { WGPUTextureView depth; };
 
-    bool active() const { return mOn || mCopper.nx; }
-    void show(HeatFilm film) { hide(); mFilm = std::move(film); mOn = true; mStale = true; mWay = 1.0f; }
-    void show(CopperMap map) { hide(); mCopper = std::move(map); mStale = true; }
-    void hide() { mOn = false; mFilm = {}; mCopper = {}; mFresh = false; }
+    bool active() const { return mNow.any() || mWas.any(); }
+    void show(HeatFilm film) { hide(); mNow.film = std::move(film); mNow.warms = true; }
+    void show(CopperMap map) { hide(); mNow.copper = std::move(map); }
+    // What was shown goes, at once or as slowly as `setFade` said.
+    void hide();
+    // How long one takes to give way to the next, seconds. A picture made on its own has no time, and changes at once.
+    void setFade(float seconds) { mFade = std::min(5.0f, std::max(0.0f, seconds)); }
+    bool fading() const { return mOver < 1.0f; }
+    // A frame has passed. A slow machine takes longer over a change rather than jump through it.
+    void pass(float seconds);
     // How much of the surfaces' own colour the simulation's has taken over, 0 to 1.
     void setBlend(float blend) { mBlend = std::min(1.0f, std::max(0.0f, blend)); }
-    bool warms() const { return mOn; } // over time, which a map does not
-    float way() const { return mWay; }
-    void setWay(float way) { mWay = std::min(1.0f, std::max(0.0f, way)); mFresh = false; }
+    bool warms() const { return mNow.warms; } // over time, which a map does not
+    float way() const { return mNow.way; }
+    void setWay(float way) { mNow.way = std::min(1.0f, std::max(0.0f, way)); mFresh = false; }
     void setSmoke(bool on) { mSmoke = on; }
-    void sceneChanged() { mStale = true; }
+    void sceneChanged() { mNow.placed = mWas.placed = false; }
 
     // field.wgsl's group, for the pipelines that colour a surface. It is there with or without a simulation.
     WGPUBindGroupLayout mapLayout(const WgpuContext& ctx);
@@ -95,19 +108,28 @@ class HeatLayer {
 
   private:
     void createPipelines(const WgpuContext& ctx, const std::filesystem::path& shaders);
-    void placeParts(const sexcrandr::SceneManifest& scene);
-    // The part grid over `wide` by `high` mm from (x0, y0): what `row` says of the part that stands over each spot.
-    template <class Row> void standOver(const sexcrandr::SceneManifest& scene, float x0, float y0, float wide, float high, Row&& row);
-    bool smokes() const { return mOn && mSmoke && !mFilm.limits.empty(); }
+    // One simulation: a film or a map, and where the parts stand in it.
+    struct Told {
+        HeatFilm film;
+        CopperMap copper;
+        bool warms = false, placed = false;
+        float way = 1.0f;
+        std::vector<const HeatFilm::Part*> rows;
+        std::vector<const std::vector<float>*> lamps; // of a circuit's film, by their number in the grid
+        uint32_t gridW = 1, gridH = 1;
+        std::vector<float> grid; // which row (of copper: what the map says of the part) stands over each spot, on the front and then on the back; -1 for none
+        bool any() const { return warms || copper.nx; }
+        void place(const sexcrandr::SceneManifest& scene);
+        // The part grid over `wide` by `high` mm from (x0, y0): what `row` says of the part that stands over each spot.
+        template <class Row> void standOver(const sexcrandr::SceneManifest& scene, float x0, float y0, float wide, float high, Row&& row);
+    };
+    bool smokes() const { return mNow.warms && mSmoke && !mNow.film.limits.empty(); }
 
-    HeatFilm mFilm;
-    CopperMap mCopper;
-    bool mOn = false, mStale = true, mSmoke = true, mFresh = false;
-    float mWay = 1.0f, mBlend = 1.0f;
+    Told mNow, mWas; // the one shown, and the one it takes the place of
+    float mFade = 0.0f, mOver = 1.0f; // seconds a change takes; how far this one is
+    bool mSmoke = true, mFresh = false;
+    float mBlend = 1.0f;
     uint32_t mWidth = 0, mHeight = 0;
-    std::vector<const HeatFilm::Part*> mRows;
-    uint32_t mGridW = 1, mGridH = 1;
-    std::vector<float> mGrid; // which row (of copper: what the map says of the part) stands over each spot, on the front and then on the back; -1 for none
     GpuTexture mMean; // smoke: what it gives back, and how much is seen through it
     WGPUBuffer mUbo = nullptr, mFieldUbo = nullptr, mData = nullptr;
     size_t mDataBytes = 0;
