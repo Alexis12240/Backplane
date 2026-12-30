@@ -430,7 +430,7 @@ void DeferredRenderer::createTracePipeline(const WgpuContext& ctx) {
     const auto& shadersDir = mShaderDir;
     // 5. Stage 2 GPU Compute Multi-Bounce MIS Path Tracer / Real-Time RT GI pipeline
     if (std::filesystem::is_regular_file(shadersDir / "pathtrace.wgsl")) {
-        WGPUBindGroupLayoutEntry e0[18]{};
+        WGPUBindGroupLayoutEntry e0[20]{};
         e0[0].binding = 0; e0[0].visibility = WGPUShaderStage_Compute; e0[0].buffer.type = WGPUBufferBindingType_Uniform;
         e0[1].binding = 1; e0[1].visibility = WGPUShaderStage_Compute; e0[1].sampler.type = WGPUSamplerBindingType_Filtering;
         for (int i = 2; i <= 4; ++i) {
@@ -455,7 +455,11 @@ void DeferredRenderer::createTracePipeline(const WgpuContext& ctx) {
         e0[16].binding = 16;
         e0[17] = e0[3];
         e0[17].binding = 17;
-        WGPUBindGroupLayoutDescriptor d0{}; d0.entryCount = 18; d0.entries = e0;
+        for (uint32_t i = 18; i < 20; ++i) {
+            e0[i] = e0[14];
+            e0[i].binding = i;
+        }
+        WGPUBindGroupLayoutDescriptor d0{}; d0.entryCount = 20; d0.entries = e0;
         mPtBGL0 = wgpuDeviceCreateBindGroupLayout(ctx.device, &d0);
 
         WGPUBindGroupLayoutEntry e1[3]{};
@@ -969,7 +973,7 @@ void DeferredRenderer::rebuildPathTraceBindGroups(const WgpuContext& ctx) {
         return;
     }
 
-    WGPUBindGroupEntry e0[18]{};
+    WGPUBindGroupEntry e0[20]{};
     e0[0].binding = 0; e0[0].buffer = mPtUbo; e0[0].size = sizeof(PathTraceUboData);
     e0[1].binding = 1; e0[1].sampler = mLinearSampler;
     e0[2].binding = 2; e0[2].buffer = mBvhNodeBuf; e0[2].size = WGPU_WHOLE_SIZE;
@@ -993,8 +997,10 @@ void DeferredRenderer::rebuildPathTraceBindGroups(const WgpuContext& ctx) {
         mEnvTable = ctx.createBuffer(none, sizeof(none), WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "env_table");
     }
     e0[17].binding = 17; e0[17].buffer = mEnvTable; e0[17].size = WGPU_WHOLE_SIZE;
+    e0[18].binding = 18; e0[18].textureView = mTopLay.view ? mTopLay.view : mWhiteTex.view;
+    e0[19].binding = 19; e0[19].textureView = mBotLay.view ? mBotLay.view : mWhiteTex.view;
     WGPUBindGroupDescriptor bgd0{};
-    bgd0.layout = mPtBGL0; bgd0.entryCount = 18; bgd0.entries = e0;
+    bgd0.layout = mPtBGL0; bgd0.entryCount = 20; bgd0.entries = e0;
     mPtBG0 = wgpuDeviceCreateBindGroup(ctx.device, &bgd0);
 
     WGPUBindGroupEntry e1[3]{};
@@ -1121,7 +1127,7 @@ std::string DeferredRenderer::partAlong(const WgpuContext& ctx, Vec3 eye, Vec3 d
     ensureBvhForFlip(ctx, flipBack);
     float tMin = 1e-4f, tMax = 1e30f;
     if (!withinCut(eye, dir, tMin, tMax)) return {};
-    const RayHit hit = mBvh.intersect(eye, dir, tMin, tMax);
+    const RayHit hit = mBvh.intersect(eye, dir, tMin, tMax, mHidden);
     if (!hit.hit) return {};
     const auto& tri = mBvh.triangles[hit.triIdx];
     if (tri.part > 0.0f) return mScene.parts[static_cast<size_t>(tri.part) - 1];
@@ -1143,7 +1149,7 @@ std::string DeferredRenderer::partAlong(const WgpuContext& ctx, Vec3 eye, Vec3 d
 float DeferredRenderer::depthAlong(Vec3 eye, Vec3 dir, bool flipBack, bool parts) const {
     float tMin = 1e-4f, tMax = 1e30f;
     if (parts && mBvhFlipState == int(flipBack) && withinCut(eye, dir, tMin, tMax)) {
-        const RayHit hit = mBvh.intersect(eye, dir, tMin, tMax);
+        const RayHit hit = mBvh.intersect(eye, dir, tMin, tMax, mHidden);
         if (hit.hit) return hit.t;
     }
     if (std::abs(dir.y) < 1e-4f) return 0.0f;
@@ -1393,6 +1399,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     lu.bgParams[3] = rs.bgMode == 3 ? 1.0f : (rs.bgMode == 2 ? -1.0f : 0.0f);
     wgpuQueueWriteBuffer(ctx.queue, mLightUbo, 0, &lu, sizeof(lu));
 
+    mHidden = (rs.showBoard ? 0u : 7u) | (rs.showComponents ? 0u : 8u) | (rs.showSolder ? 0u : 16u);
     // Upload Stage 2 Path Tracer UBO when ray tracing or path tracing is active
     const bool useRayTracing = (rs.pathtrace || rs.rtIndirect) && mPtPipe && mPtBG0 && mPtBG1;
     if (useRayTracing) {
@@ -1423,6 +1430,8 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
         ptu.floorInfo[3] = rs.showMat ? 1.0f : 0.0f;
         std::copy_n(fu.clipMin, 4, ptu.clipMin);
         std::copy_n(fu.clipMax, 4, ptu.clipMax);
+        ptu.clipMax[3] = float(mHidden);
+        ptu.clipMin[3] = rs.showCopperOnly && mTopLay.width > 1 ? 1.0f : 0.0f;
         wgpuQueueWriteBuffer(ctx.queue, mPtUbo, 0, &ptu, sizeof(ptu));
     }
 

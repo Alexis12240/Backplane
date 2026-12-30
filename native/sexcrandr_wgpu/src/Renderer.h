@@ -288,6 +288,7 @@ class DeferredRenderer {
     // What is seen of a cut board along a ray: false when the cut leaves nothing there.
     bool withinCut(Vec3 eye, Vec3 dir, float& tMin, float& tMax) const;
     Vec3 mCutMin{}, mCutMax{}; // of the last picture
+    uint32_t mHidden = 0;      // the same: a bit for each MeshRole that is not shown
     WGPURenderPipeline mLightPipe = nullptr;
     std::filesystem::path mShaderDir;
     void createTracePipeline(const WgpuContext& ctx);

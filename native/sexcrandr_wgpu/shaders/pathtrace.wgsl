@@ -20,8 +20,8 @@ struct PathTraceUniforms {
     matTint     : vec4<f32>, // rgb = maskTint, w = hasCustomTint
     floorInfo   : vec4<f32>, // rgb = deskColor, w = showMat
     panels : array<StudioPanel, 4>,
-    clipMin : vec4<f32>, // what is left of a cut board, in each axis where max > min
-    clipMax : vec4<f32>,
+    clipMin : vec4<f32>, // what is left of a cut board, in each axis where max > min; w 1: of its faces, the copper alone
+    clipMax : vec4<f32>, // w: a bit for each role that is not shown
 };
 
 struct BvhNode {
@@ -88,6 +88,8 @@ fn readTriangle(index: u32) -> BvhTri {
 
 @group(0) @binding(14) var tBoardTopSurface : texture_2d<f32>;
 @group(0) @binding(15) var tBoardBotSurface : texture_2d<f32>;
+@group(0) @binding(18) var tBoardTopLayers : texture_2d<f32>;
+@group(0) @binding(19) var tBoardBotLayers : texture_2d<f32>;
 
 @group(1) @binding(0) var outHdr    : texture_storage_2d<rgba32float, write>;
 @group(1) @binding(1) var outAlbedo : texture_storage_2d<rgba32float, write>;
@@ -175,6 +177,14 @@ fn safeInvDir(d : vec3<f32>) -> vec3<f32> {
     );
 }
 
+// Whether a face of the board has copper at a point of a triangle.
+fn copperAt(tri : BvhTri, u : f32, v : f32) -> bool {
+    let w = 1.0 - u - v;
+    let uv = vec2<f32>(tri.u0 * w + tri.u1 * u + tri.u2 * v, tri.v0_uv * w + tri.v1_uv * u + tri.v2_uv * v);
+    if (tri.role == 0u) { return textureSampleLevel(tBoardTopLayers, sLinear, uv, 0.0).r >= 0.5; }
+    return textureSampleLevel(tBoardBotLayers, sLinear, uv, 0.0).r >= 0.5;
+}
+
 var<private> shadowTint : vec3<f32>; // what an any-hit ray lost to the clear bodies on its way
 
 fn traceScene(orig : vec3<f32>, dir : vec3<f32>, tMin : f32, tMax : f32, includeFloor : bool, anyHit : bool) -> HitInfo {
@@ -205,6 +215,7 @@ fn traceScene(orig : vec3<f32>, dir : vec3<f32>, tMin : f32, tMax : f32, include
 
     let invDir = safeInvDir(dir);
     // Of a cut board the ray meets only what lies between where it comes into the part that is left and where it goes out.
+    let hidden = u32(uPt.clipMax.w);
     var tNear = tMin;
     var tFar = 1e30;
     var enter = vec3<f32>(0.0);
@@ -251,6 +262,8 @@ fn traceScene(orig : vec3<f32>, dir : vec3<f32>, tMin : f32, tMax : f32, include
                 if (v < 0.0 || u + v > 1.0) { continue; }
                 let t = f * dot(tri.e2, q);
                 if (t > tNear && t < min(best.t, tFar)) {
+                    if (((hidden >> tri.role) & 1u) != 0u) { continue; }
+                    if (uPt.clipMin.w > 0.5 && tri.role < 2u && !copperAt(tri, u, v)) { continue; }
                     if (anyHit && tri.clear > 0.5) {
                         // A lamp's lens or a glass bead colours a shadow, it does not cast a black one.
                         shadowTint *= 0.94 * sqrt(max(bvhMats[tri.matIdx].baseColor.rgb, vec3<f32>(0.02)));
@@ -665,6 +678,12 @@ fn buildHitSurface(hit : HitInfo, rayOrig : vec3<f32>, rayDir : vec3<f32>) -> Su
         s.coatRough = clamp(surface.a, 0.06, 0.60);
         s.aniso = 0.0;
         s.reflectance = 0.3436;
+        if (uPt.clipMin.w > 0.5) { // bare copper, as gbuffer.wgsl reveals it
+            s.albedo = vec3<f32>(0.90, 0.39, 0.14);
+            s.rough = 0.22;
+            s.metal = 1.0;
+            s.clearCoat = 0.0;
+        }
     } else {
         s.albedo = mat.baseColor.rgb;
         s.metal = mat.metallic;

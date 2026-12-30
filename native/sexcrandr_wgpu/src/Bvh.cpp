@@ -220,7 +220,7 @@ void SceneBvh::build(const LoadedScene& scene, const Mat4& assembly) {
     }
 }
 
-RayHit SceneBvh::intersect(const Vec3& origin, const Vec3& dir, float tMin, float tMax) const {
+RayHit SceneBvh::intersect(const Vec3& origin, const Vec3& dir, float tMin, float tMax, uint32_t hidden) const {
     RayHit best;
     best.t = tMax;
     if (nodes.empty() || triangles.empty()) return best;
@@ -244,6 +244,7 @@ RayHit SceneBvh::intersect(const Vec3& origin, const Vec3& dir, float tMin, floa
         if (n.count > 0) {
             for (uint32_t i = 0; i < n.count; ++i) {
                 const auto& tri = triangles[n.leftOrFirst + i];
+                if ((hidden >> tri.role) & 1u) continue;
                 Vec3 e1{tri.e1[0], tri.e1[1], tri.e1[2]};
                 Vec3 e2{tri.e2[0], tri.e2[1], tri.e2[2]};
                 Vec3 h = cross(dir, e2);
