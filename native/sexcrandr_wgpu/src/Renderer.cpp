@@ -1,4 +1,5 @@
 #include "Renderer.h"
+#include "EnvTable.h"
 #include <stb_image.h>
 
 #ifdef SEXCRANDR_HAS_PNG
@@ -429,7 +430,7 @@ void DeferredRenderer::createTracePipeline(const WgpuContext& ctx) {
     const auto& shadersDir = mShaderDir;
     // 5. Stage 2 GPU Compute Multi-Bounce MIS Path Tracer / Real-Time RT GI pipeline
     if (std::filesystem::is_regular_file(shadersDir / "pathtrace.wgsl")) {
-        WGPUBindGroupLayoutEntry e0[17]{};
+        WGPUBindGroupLayoutEntry e0[18]{};
         e0[0].binding = 0; e0[0].visibility = WGPUShaderStage_Compute; e0[0].buffer.type = WGPUBufferBindingType_Uniform;
         e0[1].binding = 1; e0[1].visibility = WGPUShaderStage_Compute; e0[1].sampler.type = WGPUSamplerBindingType_Filtering;
         for (int i = 2; i <= 4; ++i) {
@@ -452,7 +453,9 @@ void DeferredRenderer::createTracePipeline(const WgpuContext& ctx) {
         }
         e0[16] = e0[3];
         e0[16].binding = 16;
-        WGPUBindGroupLayoutDescriptor d0{}; d0.entryCount = 17; d0.entries = e0;
+        e0[17] = e0[3];
+        e0[17].binding = 17;
+        WGPUBindGroupLayoutDescriptor d0{}; d0.entryCount = 18; d0.entries = e0;
         mPtBGL0 = wgpuDeviceCreateBindGroupLayout(ctx.device, &d0);
 
         WGPUBindGroupLayoutEntry e1[3]{};
@@ -839,8 +842,12 @@ void DeferredRenderer::createBvhGpuBuffers(const WgpuContext& ctx) {
 void DeferredRenderer::loadHdriIfNeeded(const WgpuContext& ctx, const std::filesystem::path& hdrPath) {
     std::string p = hdrPath.string();
     if (p == mLoadedHdriPath) return;
-    GpuTexture nextTex = ctx.loadHdrTexture(hdrPath);
+    std::vector<float> pixels;
+    GpuTexture nextTex = ctx.loadHdrTexture(hdrPath, &pixels);
     if (!nextTex.texture || !nextTex.view) return;
+    WGPUBuffer prevTable = mEnvTable;
+    const auto table = envTable(pixels, nextTex.width, nextTex.height);
+    mEnvTable = ctx.createBuffer(table.data(), table.size() * sizeof(float), WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "env_table");
     GpuTexture prevTex = mHdriTex;
     mHdriTex = nextTex;
     mLoadedHdriPath = p;
@@ -849,6 +856,7 @@ void DeferredRenderer::loadHdriIfNeeded(const WgpuContext& ctx, const std::files
         rebuildPathTraceBindGroups(ctx);
     }
     prevTex.release();
+    if (prevTable) wgpuBufferRelease(prevTable);
     resetAccumulation();
 }
 
@@ -961,7 +969,7 @@ void DeferredRenderer::rebuildPathTraceBindGroups(const WgpuContext& ctx) {
         return;
     }
 
-    WGPUBindGroupEntry e0[17]{};
+    WGPUBindGroupEntry e0[18]{};
     e0[0].binding = 0; e0[0].buffer = mPtUbo; e0[0].size = sizeof(PathTraceUboData);
     e0[1].binding = 1; e0[1].sampler = mLinearSampler;
     e0[2].binding = 2; e0[2].buffer = mBvhNodeBuf; e0[2].size = WGPU_WHOLE_SIZE;
@@ -980,8 +988,13 @@ void DeferredRenderer::rebuildPathTraceBindGroups(const WgpuContext& ctx) {
     // A small scene aliases the first read-only binding without extra allocation.
     e0[16].binding = 16; e0[16].buffer = mBvhTriTail ? mBvhTriTail : mBvhTriBuf;
     e0[16].size = WGPU_WHOLE_SIZE;
+    if (!mEnvTable) {
+        const float none[4]{};
+        mEnvTable = ctx.createBuffer(none, sizeof(none), WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "env_table");
+    }
+    e0[17].binding = 17; e0[17].buffer = mEnvTable; e0[17].size = WGPU_WHOLE_SIZE;
     WGPUBindGroupDescriptor bgd0{};
-    bgd0.layout = mPtBGL0; bgd0.entryCount = 17; bgd0.entries = e0;
+    bgd0.layout = mPtBGL0; bgd0.entryCount = 18; bgd0.entries = e0;
     mPtBG0 = wgpuDeviceCreateBindGroup(ctx.device, &bgd0);
 
     WGPUBindGroupEntry e1[3]{};
@@ -1886,7 +1899,7 @@ void DeferredRenderer::shutdown() {
 
     auto relBuf = [](WGPUBuffer& b) { if (b) { wgpuBufferRelease(b); b = nullptr; } };
     relBuf(mVertexBuf); relBuf(mIndexBuf); relBuf(mSlateVertexBuf); relBuf(mSlateIndexBuf);
-    relBuf(mBvhNodeBuf); relBuf(mBvhTriBuf); relBuf(mBvhTriTail); relBuf(mBvhMatBuf);
+    relBuf(mBvhNodeBuf); relBuf(mBvhTriBuf); relBuf(mBvhTriTail); relBuf(mBvhMatBuf); relBuf(mEnvTable);
     relBuf(mShadowUbo); relBuf(mFrameUbo); relBuf(mLightUbo); relBuf(mPtUbo); relBuf(mPostUbo); relBuf(mSlateMatUbo);
 
     auto relBG = [](WGPUBindGroup& g) { if (g) { wgpuBindGroupRelease(g); g = nullptr; } };

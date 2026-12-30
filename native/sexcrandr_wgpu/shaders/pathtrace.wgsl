@@ -74,6 +74,7 @@ fn readTriangle(index: u32) -> BvhTri {
     return bvhTriTail[index - count];
 }
 
+@group(0) @binding(17) var<storage, read> envTable : array<f32>; // EnvTable.h
 @group(0) @binding(4)  var<storage, read> bvhMats  : array<BvhMat>;
 @group(0) @binding(5)  var tRT0         : texture_2d<f32>;
 @group(0) @binding(6)  var tRT1         : texture_2d<f32>;
@@ -331,10 +332,45 @@ fn sampleHdriEnv(dir : vec3<f32>) -> vec3<f32> {
     return textureSampleLevel(tHdri, sLinear, vec2<f32>(u, v), 0.0).rgb * uPt.lightParams.y;
 }
 
-// The world is sampled by the BSDF alone. Only area lamp hits compete
-// with next-event estimation, including when two emitters overlap.
+// How likely `sampleRoom` is to pick this direction, per steradian.
+fn roomPdf(dir : vec3<f32>) -> f32 {
+    let W = u32(envTable[0]);
+    let H = u32(envTable[1]);
+    if (W == 0u) { return 0.0; }
+    let d = normalize(rotStudioY(dir, -uPt.studio.y));
+    let x = min(u32(fract(atan2(d.z, d.x) / (2.0 * PI) + 0.5) * f32(W)), W - 1u);
+    let y = min(u32(acos(clamp(d.y, -1.0, 1.0)) / PI * f32(H)), H - 1u);
+    let row = 3u + H + y * (W + 1u);
+    let share = (envTable[3u + y] - envTable[2u + y]) * (envTable[row + x + 1u] - envTable[row + x]);
+    return share * f32(W) * f32(H) / (2.0 * PI * PI * max(1e-4, sqrt(max(0.0, 1.0 - d.y * d.y))));
+}
+
+// The cell of a rising list of shares that u falls in, and where in it.
+fn shareAt(first : u32, count : u32, u : f32) -> vec2<f32> {
+    var lo = 0u;
+    var hi = count;
+    while (hi - lo > 1u) {
+        let mid = (lo + hi) >> 1u;
+        if (envTable[first + mid] <= u) { lo = mid; } else { hi = mid; }
+    }
+    let a = envTable[first + lo];
+    return vec2<f32>(f32(lo), clamp((u - a) / max(1e-9, envTable[first + lo + 1u] - a), 0.0, 0.9999));
+}
+
+fn sampleRoom(u : vec2<f32>) -> vec3<f32> {
+    let W = u32(envTable[0]);
+    let H = u32(envTable[1]);
+    let y = shareAt(2u, H, u.x);
+    let x = shareAt(3u + H + u32(y.x) * (W + 1u), W, u.y);
+    let theta = PI * (y.x + y.y) / f32(H);
+    let phi = 2.0 * PI * ((x.x + x.y) / f32(W) - 0.5);
+    return rotStudioY(vec3<f32>(sin(theta) * cos(phi), cos(theta), sin(theta) * sin(phi)), uPt.studio.y);
+}
+
+// The studio's dome is sampled by the BSDF alone. Area lamps and the picture of a room
+// compete with next-event estimation, including when two emitters overlap.
 fn environment(orig : vec3<f32>, dir : vec3<f32>, bsdfPdf : f32, selection : f32, lamp : vec3<f32>) -> vec3<f32> {
-    if (uPt.lightParams.w > 0.5) { return sampleHdriEnv(dir); }
+    if (uPt.lightParams.w > 0.5) { return sampleHdriEnv(dir) * powerHeuristic(bsdfPdf, roomPdf(dir)); }
     var result = studioDome(dir);
     for (var i = 0; i < 4; i++) {
         let sb = uPt.panels[i];
@@ -551,6 +587,19 @@ fn evalSoftboxNEE(s : Surface, V : vec3<f32>, sbIdx : i32, u1 : f32, u2 : f32,
     let bsdf = evalBsdf(s, V, L);
     let wMis = powerHeuristic(lightPdf * misScale, bsdf.pdf);
     return (bsdf.lamp * Le * wMis) * shadowTint / max(1e-8, lightPdf);
+}
+
+// Light straight from the room round the board, from where it is bright.
+fn evalRoomNEE(s : Surface, V : vec3<f32>, u : vec2<f32>) -> vec3<f32> {
+    if (envTable[0] < 1.0) { return vec3<f32>(0.0); }
+    let L = sampleRoom(u);
+    if (dot(s.N, L) <= 1e-4) { return vec3<f32>(0.0); }
+    let pdf = roomPdf(L);
+    let bsdf = evalBsdf(s, V, L);
+    if (pdf <= 1e-7 || bsdf.pdf <= 0.0) { return vec3<f32>(0.0); }
+    shadowTint = vec3<f32>(1.0);
+    if (traceScene(s.pos + s.N * 0.00002, L, 0.00001, 100.0, s.role != 5, true).hit) { return vec3<f32>(0.0); }
+    return bsdf.f * sampleHdriEnv(L) * shadowTint * (powerHeuristic(pdf, bsdf.pdf) / pdf);
 }
 
 // Reconstruct secondary bounce Surface from BVH HitInfo
@@ -910,6 +959,10 @@ fn cs_main(@builtin(global_invocation_id) gid : vec3<u32>) {
                 let scale = select(1.0, 8.0 / lum, lum > 8.0);
                 radiance += contrib * scale;
             }
+        } else {
+            let contrib = throughput * evalRoomNEE(surf, V, sequence2D(pixel, dim + 1u, sample));
+            let lum = dot(contrib, vec3<f32>(0.2126, 0.7152, 0.0722));
+            radiance += contrib * select(1.0, 8.0 / lum, bounce > 0 && lum > 8.0);
         }
 
         // 2. Importance-sample next BSDF bounce direction

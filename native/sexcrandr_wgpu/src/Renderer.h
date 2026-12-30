@@ -232,6 +232,7 @@ class DeferredRenderer {
     GpuTexture mFloorShadowTex;
     GpuTexture mHdriTex;
     std::string mLoadedHdriPath;
+    WGPUBuffer mEnvTable = nullptr; // EnvTable.h; of no picture: zeros
     std::vector<GpuTexture> mEmbeddedTextures;
 
     // Render targets
