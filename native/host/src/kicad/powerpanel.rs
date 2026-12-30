@@ -443,20 +443,20 @@ fn stamps(pro: &str) -> (String, String, String) {
     let all = if stamp.is_empty() { String::new() } else { format!("{stamp}/{}", schematics(pro, false)) };
     (pcb, stamp, all)
 }
-/// Waits for the 3D view, which opens with the film, to convert the parts' models that say their sizes: until none is left, or for `STALLED`
-/// looks none was done (no view is open).
+/// Has the parts' models converted, which say the parts' sizes, before a film is worked out with them: the film opens the 3D view, and the
+/// sizes that view would find later would make the temperature, and the film with it, be worked out all over again. A model on its way already
+/// is waited for. After `PATIENCE` the film goes on with the sizes there are, and the rest are converted meanwhile.
 async fn sized(hub: &Arc<Hub>, pro: &str) {
-    const STALLED: usize = 8;
-    let cli = super::ipc::runtime(hub).await.cli;
-    let (mut left, mut same) = (usize::MAX, 0);
-    while same < STALLED {
-        let (p, c) = (pro.to_string(), cli.clone());
-        let look = move || async move { tokio::task::spawn_blocking(move || { let (pcb, _) = board(&p); std::fs::read(&pcb).ok().and_then(|b| pcb3d::stream::waiting(&b, &pcb, &c, &pcb3d::models::Cache::standard()).ok()).unwrap_or(0) }).await.unwrap_or(0) };
-        let now = reach::apart(super::canonical::folder_of(pro), look).await.unwrap_or(0);
-        if now == 0 { return }
-        (left, same) = if now < left { (now, 0) } else { (left, same + 1) };
-        tokio::time::sleep(Duration::from_millis(700)).await;
-    }
+    const PATIENCE: Duration = Duration::from_secs(120);
+    let (p, cli, home) = (pro.to_string(), super::ipc::runtime(hub).await.cli, hub.cfg.home.clone());
+    let all = move || async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            let (pcb, _) = board(&p);
+            let Ok(bytes) = std::fs::read(&pcb) else { return };
+            if let Err(e) = pcb3d::stream::converted(Default::default(), &bytes, &pcb, &cli, &super::stepglb::machine(&home), &pcb3d::models::Cache::standard(), &Default::default()) { eprintln!("power: the parts' models: {e}") }
+        }).await;
+    };
+    let _ = tokio::time::timeout(PATIENCE, reach::apart(super::canonical::folder_of(pro), all)).await;
 }
 /// Works the panel out and publishes it, unless what is published already is of this board and these questions. One at a time: a board is
 /// read whole, and a second look then finds the first one's answer.
@@ -485,10 +485,15 @@ async fn work(home: PathBuf, pro: String, cli: String, was: String) -> Option<(S
     let past = if pcb.is_empty() { vec![] } else { versions(&pcb).await };
     let (p, at, c, any) = (pro.clone(), pcb.clone(), cli, !parts.is_empty() && !pcb.is_empty());
     // the 3D view converts the parts' models by and by: each says a part's size once it is there
-    let sizes = reach::blocking(move || if any { std::fs::read(&at).ok().and_then(|b| pcb3d::stream::sizes(&b, &at, &c, &pcb3d::models::Cache::standard()).ok()).unwrap_or_default() } else { HashMap::new() }).await;
+    let (sizes, more) = reach::blocking(move || {
+        let (Some(b), cache) = (any.then(|| std::fs::read(&at).ok()).flatten(), pcb3d::models::Cache::standard()) else { return Default::default() };
+        (pcb3d::stream::sizes(&b, &at, &c, &cache).unwrap_or_default(), pcb3d::stream::waiting(&b, &at, &c, &cache).is_ok_and(|n| n > 0))
+    }).await;
+    let had = worked().lock().unwrap().get(&p).cloned().unwrap_or_default();
+    // while more are to come, the temperature that is out stays: it is worked out anew once, with all of them
+    let sizes = if more && had.stamp == stamp && had.warm.map.is_some() { had.warm.ask.sizes.clone() } else { sizes };
     let now = format!("{stamps}|{}", json!([asks, parts, kept, told(&sizes), version, past]));
     if now == was { return None }
-    let had = worked().lock().unwrap().get(&p).cloned().unwrap_or_default();
     let rev = version["rev"].as_str().unwrap_or("").to_string();
     let lacks = had.then.rev != rev || asks.iter().any(|q| !had.then.rows.contains_key(&q.to_string()));
     let before = if rev.is_empty() || pcb.is_empty() || !lacks { None } else { board_at(&pcb, &rev).await };

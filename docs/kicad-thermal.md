@@ -68,8 +68,8 @@ the watts given, not measured.
   made of. A part whose size is a guess, for want of a 3D model, is named in `no_mass`.
 - Each step is taken once whole and once in two halves, and the two together cancel most of the error of a step (`march`). At every instant what
   went in must be what is held and what has left, within 1 %, or it is an error.
-- `of` is the `id` of the `thermal` it leads to. Asking waits for the 3D view to convert the parts' models and takes their sizes, which can
-  change `thermal`: a client drops the film once the panel's `id` is neither that one nor the one it asked with.
+- `of` is the `id` of the `thermal` it leads to. Asking first converts the parts' models the 3D view has not yet, and takes their sizes, which can
+  change `thermal` (once: while models are still to come the panel keeps the temperature it has): a client drops the film once the panel's `id` is neither that one nor the one it asked with.
 - `at` are the instants, s, closer together at first. `faces` are the two faces at each, `nx` by `ny` cells of `pitch` from `x0`, `y0`, mm, as
   little-endian 16-bit numbers in base64: `scale` °C each, above `ambient_c`. A client goes evenly between two instants.
 - `parts` are the °C of each part's hottest layer at each instant, and `hottest` the hottest point's, the parts included. `bodies` are all six
@@ -77,7 +77,8 @@ the watts given, not measured.
   `reach` (how far the leads stand out, mm), `nx` by `ny`, and `cells`, instant by instant and layer by layer, packed as `faces` are.
 - `events`, in order: the part that `warms` first, and each that passes its `limit`: the `limit_c` of its
   `kicad_heat`, or, marked `typical`, what its kind (`of`) usually stands. When something reaches 217 °C, where lead-free solder begins to
-  melt [17], the film ends there with `melts` (the part, or no `ref` for the board): the joints and the watts are no longer those given.
+  melt [17], the film ends there with `melts` (the part, or no `ref` for the board): the joints and the watts are no longer those given. When
+  that is, cells twice as large say first, and the instants are spread over the time up to it.
 - `colors`, `ticks` and `high` are the scale, the same for the whole film.
 
 `mgmt.power.film {project, case}` is the same for a simulated case (`docs/kicad-sim.md`, "Cases on the board"): the board and its air are the

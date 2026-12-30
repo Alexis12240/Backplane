@@ -350,6 +350,10 @@ pub fn model_jobs(b: &Board, resolve: &dyn Fn(&str) -> Option<PathBuf>) -> Vec<(
 /// batch), so that its 3D view later finds them converted. Blocking; returns (models, converted now, ms). `stop`: the board's 3D view
 /// opened and converts them itself, with every worker (the models not started yet are let go at once).
 pub fn prewarm(bytes: &[u8], path: &str, kicad_cli: &str, tools: &[super::super::stepglb::Mesher], cache: &super::models::Cache, stop: &std::sync::atomic::AtomicBool) -> Result<(usize, usize, f64), String> {
+    converted(super::models::Opts::background(), bytes, path, kicad_cli, tools, cache, stop)
+}
+/// The same, as `opts` has it: for one who waits for the models, with every worker. One that another converts by then is waited for.
+pub fn converted(opts: super::models::Opts, bytes: &[u8], path: &str, kicad_cli: &str, tools: &[super::super::stepglb::Mesher], cache: &super::models::Cache, stop: &std::sync::atomic::AtomicBool) -> Result<(usize, usize, f64), String> {
     let t = Instant::now();
     let b = read_board_footprints(bytes, &cache.embedded_dir())?;
     let env = super::models::Env::system((!kicad_cli.is_empty()).then(|| Path::new(kicad_cli)));
@@ -357,7 +361,7 @@ pub fn prewarm(bytes: &[u8], path: &str, kicad_cli: &str, tools: &[super::super:
     let emb = super::models::embedded(bytes, &cache.embedded_dir());
     let jobs = model_jobs(&b, &|raw: &str| super::models::resolve_in(raw, &dir, &env, &emb));
     let (n, fresh) = (jobs.len(), jobs.iter().filter(|(k, _)| cache.lookup(k).is_none()).count());
-    if fresh > 0 { super::models::convert_with(super::models::Opts::background(), cache, jobs, tools, stop, &|_: &str, _| {}) }
+    if fresh > 0 { super::models::convert_with(opts, cache, jobs, tools, stop, &|_: &str, _| {}) }
     Ok((n, fresh, t.elapsed().as_secs_f64() * 1000.0))
 }
 
