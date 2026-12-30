@@ -126,7 +126,7 @@ jobs:
           else echo "::warning::upstream's release could not be read: no STEP, voice or browser helper"; fi
           # KiCad's own demo board, at its release tag
           git clone -q --depth 1 --branch 10.0.0 --filter=blob:none --sparse https://gitlab.com/kicad/code/kicad.git kc; git -C kc sparse-checkout set demos/pic_programmer
-          mkdir -p $d/demo; cp -r kc/demos/pic_programmer $d/demo/; cp test/windows/try/{seed.py,power.json} $d/demo/
+          mkdir -p $d/demo; cp -r kc/demos/pic_programmer $d/demo/; cp -r test/windows/try/{seed.py,power.json,destellador,destellador.json} $d/demo/
           for f in "Probar Backplane.cmd" LEEME.txt; do sed 's/$/\r/' "test/windows/try/$f" > "SexyBoard-Windows/$f"; done   # Windows' line ends
           git rev-parse HEAD > SexyBoard-Windows/VERSION.txt
           du -sh SexyBoard-Windows; ls -la $d

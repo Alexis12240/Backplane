@@ -169,6 +169,49 @@
 "wait": 5000
 },
 {
+"select": 1
+},
+{
+"wait": 3000
+},
+{
+"click": "rail:Simulate"
+},
+{
+"wait": 6000
+},
+{
+"click": "mgmt:start:run",
+"within": 120000
+},
+{
+"wait": 60000
+},
+{
+"mark": "5f-funcionando-1"
+},
+{
+"wait": 3000
+},
+{
+"mark": "5g-funcionando-2"
+},
+{
+"wait": 3000
+},
+{
+"select": 0
+},
+{
+"wait": 3000
+},
+{
+"click": "rail:Board"
+},
+{
+"wait": 5000
+},
+{
 "click": "ui:Edit",
 "within": 30000
 },
