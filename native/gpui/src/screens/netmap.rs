@@ -40,7 +40,7 @@ impl Map {
         }).collect();
         let kind = match v["kind"].as_str()? { "voltage" => Kind::Voltage, "current" => Kind::Current, "temperature" => Kind::Temperature, _ => return None };
         let m = Map { net: v["net"].as_str()?.into(), case: v["case"].as_str().unwrap_or("").into(), kind, opacity, air: v["ambient_c"].as_f64().unwrap_or(0.0), steps: v["steps"].as_array()?.iter().filter_map(Value::as_f64).collect(), ticks: v["ticks"].as_array().into_iter().flatten().filter_map(|t| Some((t[0].as_f64()?, t[1].as_f64()? as f32))).collect(), dark: colours("dark"), light: colours("light"), layers, marks, amps: v["unit"] == "A", main: v["main"] == true, sheet: v["sheet"].is_string(), raw: if kind == Kind::Temperature || v["sheet"].is_string() { String::new() } else { let mut r = v.clone(); if let Some(o) = r.as_object_mut() { o.remove("sheets"); } r.to_string() },
-            inner: v["layers"].as_array().into_iter().flatten().any(|l| !matches!(l["name"].as_str(), Some("F.Cu" | "B.Cu") | None)),
+            inner: v["layers"].as_array().into_iter().flatten().any(|l| !matches!(l["name"].as_str(), Some("F.Cu" | "B.Cu") | None)), // i18n-ok: KiCad's layer names
             sheets: v["sheets"].as_array().into_iter().flatten().filter_map(|s| Some((s["sheet"].as_str()?.to_string(), Rc::new(Map::read(s)?)))).collect() };
         (!m.steps.is_empty() && m.dark.len() == m.steps.len() && m.light.len() == m.steps.len()).then_some(m)
     }
