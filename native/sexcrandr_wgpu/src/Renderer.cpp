@@ -280,11 +280,11 @@ void DeferredRenderer::createPipelines(const WgpuContext& ctx, const std::filesy
         WGPUBindGroupLayoutDescriptor md{}; md.entryCount = 5; md.entries = me;
         mMatBGL = wgpuDeviceCreateBindGroupLayout(ctx.device, &md);
 
-        WGPUBindGroupLayout bgls[2] = {mFrameBGL, mMatBGL};
-        WGPUPipelineLayoutDescriptor pld{}; pld.bindGroupLayoutCount = 2; pld.bindGroupLayouts = bgls;
+        WGPUBindGroupLayout bgls[3] = {mFrameBGL, mMatBGL, mHeat.mapLayout(ctx)};
+        WGPUPipelineLayoutDescriptor pld{}; pld.bindGroupLayoutCount = 3; pld.bindGroupLayouts = bgls;
         WGPUPipelineLayout pl = wgpuDeviceCreatePipelineLayout(ctx.device, &pld);
 
-        WGPUShaderModule mod = ctx.loadShaderFile(shadersDir / "gbuffer.wgsl");
+        WGPUShaderModule mod = ctx.loadShaderFile(shadersDir / "gbuffer.wgsl", shadersDir / "field.wgsl");
 
         WGPUVertexAttribute attrs[4]{};
         attrs[0].format = WGPUVertexFormat_Float32x3; attrs[0].offset = offsetof(GpuVertex, pos);     attrs[0].shaderLocation = 0;
@@ -464,10 +464,10 @@ void DeferredRenderer::createTracePipeline(const WgpuContext& ctx) {
         WGPUBindGroupLayoutDescriptor d1{}; d1.entryCount = 3; d1.entries = e1;
         mPtBGL1 = wgpuDeviceCreateBindGroupLayout(ctx.device, &d1);
 
-        WGPUBindGroupLayout bgls[2] = {mPtBGL0, mPtBGL1};
-        WGPUPipelineLayoutDescriptor pld{}; pld.bindGroupLayoutCount = 2; pld.bindGroupLayouts = bgls;
+        WGPUBindGroupLayout bgls[3] = {mPtBGL0, mPtBGL1, mHeat.mapLayout(ctx)};
+        WGPUPipelineLayoutDescriptor pld{}; pld.bindGroupLayoutCount = 3; pld.bindGroupLayouts = bgls;
         WGPUPipelineLayout pl = wgpuDeviceCreatePipelineLayout(ctx.device, &pld);
-        WGPUShaderModule mod = ctx.loadShaderFile(shadersDir / "pathtrace.wgsl");
+        WGPUShaderModule mod = ctx.loadShaderFile(shadersDir / "pathtrace.wgsl", shadersDir / "field.wgsl");
 
         WGPUComputePipelineDescriptor cpd{};
         cpd.label = wgpuStr("pathtrace_pipe");
@@ -1017,8 +1017,8 @@ float DeferredRenderer::computeAutofocusDistance(const CameraState& cam, const R
 }
 
 void DeferredRenderer::overlays(const WgpuContext& ctx, WGPUCommandEncoder enc, WGPUTextureView target,
-                                WGPUTextureFormat format, WGPUTextureView light) {
-    mHeat.over(ctx, enc, target, format, light);
+                                WGPUTextureFormat format, WGPUTextureView) {
+    mHeat.over(ctx, enc, target, format);
     // Over the heat the body keeps its colour: that one is the temperature's.
     if (!mStill) mLit.over(ctx, enc, target, format, mVertexBuf, mIndexBuf, mWidth, mHeight, !mHeat.active());
 }
@@ -1194,6 +1194,8 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     Mat4 lightView = Mat4::lookAt(lightEye, {0, 0, 0}, {0, 1, 0});
     Mat4 lightProj = Mat4::orthoWGPU(-shHalf, shHalf, -shHalf, shHalf, 0.01f, boardDiag * 5.0f + 0.5f);
     Mat4 lightVP = lightProj * lightView;
+
+    mHeat.prepare(ctx, mManifest, model);
 
     // Upload Shadow UBO
     ShadowUboData su{};
@@ -1399,6 +1401,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
         WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
         wgpuRenderPassEncoderSetPipeline(pass, mGBufPipe);
         wgpuRenderPassEncoderSetBindGroup(pass, 0, mFrameBG, 0, nullptr);
+        wgpuRenderPassEncoderSetBindGroup(pass, 2, mHeat.mapGroup(ctx), 0, nullptr);
 
         // Draw studio desk / cutting mat
         if (rs.bgMode < 2) {
@@ -1429,6 +1432,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
         wgpuComputePassEncoderSetPipeline(cpass, mPtPipe);
         wgpuComputePassEncoderSetBindGroup(cpass, 0, mPtBG0, 0, nullptr);
         wgpuComputePassEncoderSetBindGroup(cpass, 1, mPtBG1, 0, nullptr);
+        wgpuComputePassEncoderSetBindGroup(cpass, 2, mHeat.mapGroup(ctx), 0, nullptr);
         wgpuComputePassEncoderDispatchWorkgroups(cpass, (mWidth + 7u) / 8u, (mHeight + 7u) / 8u, 1u);
         wgpuComputePassEncoderEnd(cpass);
         wgpuComputePassEncoderRelease(cpass);
@@ -1470,7 +1474,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
         runAccumPass(mAovNormalAccum[writeAccum].view, mAovNormalAccumBG[writeAccum]);
     }
     mHeat.sample(ctx, enc, mManifest, mShaderDir, {vp, invVp, model, boardDiag, sampleIdx},
-                 {mGBufRT[0].view, mGBufRT[3].view, mGBufDepth.view, nullptr}, mWidth, mHeight);
+                 {mGBufDepth.view}, mWidth, mHeight);
 
     // --- Pass 5: Optical Bloom + Blender 5 AgX Tonemap ---
     if (runTonemap && targetView) {

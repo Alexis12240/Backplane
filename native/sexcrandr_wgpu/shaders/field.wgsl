@@ -80,6 +80,9 @@ fn fieldBody(p : vec3<f32>, side : u32, row : u32) -> f32 {
     return mix(body, fieldFace(p.xz, side).x, lead);
 }
 
+// Whether a simulation has taken the surfaces over.
+fn fieldOn() -> bool { return uField.board.w > 0.5 && uField.board.z > 0.5; }
+
 // rgb: the surface's colour by the map, a: how much of it is the map's.
 fn mapped(world : vec3<f32>, normal : vec3<f32>, role : i32, base : vec3<f32>) -> vec4<f32> {
     if (uField.board.w < 0.5 || role > 4) { return vec4<f32>(0.0); }
