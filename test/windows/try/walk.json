@@ -191,13 +191,13 @@
 "mark": "5f-funcionando-1"
 },
 {
-"wait": 3000
+"wait": 15000
 },
 {
 "mark": "5g-funcionando-2"
 },
 {
-"wait": 3000
+"wait": 15000
 },
 {
 "select": 0

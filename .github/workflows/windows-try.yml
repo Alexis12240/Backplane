@@ -17,16 +17,19 @@ env:
 defaults:
   run: { shell: bash }
 jobs:
-  # `parts-from`: `run ID`, a run whose built programs are used again, the window's built anew over them; `new` builds all, with the day to make a push of it
+  # `parts-from`: `run ID`, a run whose built programs are used again, the window's built anew over them (`run ID host`: the hub's); `new` builds all, with the day to make a push of it
   parts:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    outputs: { run: "${{ steps.r.outputs.run }}" }
+    outputs: { run: "${{ steps.r.outputs.run }}", crates: "${{ steps.r.outputs.crates }}" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - id: r
-        run: echo "run=$(grep -oE "^run [0-9]+" test/windows/try/parts-from | cut -d" " -f2)" >> "$GITHUB_OUTPUT"
+        run: |
+          read -r how id crate _ < test/windows/try/parts-from
+          if [ "$how" = run ]; then crates="[\"$([ "$crate" = host ] && echo host || echo gpui)\"]"; else id=; crates='["host","gpui"]'; fi
+          { echo "run=$id"; echo "crates=$crates"; } >> "$GITHUB_OUTPUT"
   renderer:
     needs: parts
     if: needs.parts.outputs.run == ''
@@ -80,7 +83,7 @@ jobs:
     needs: parts
     strategy:
       matrix:
-        crate: ${{ fromJSON(needs.parts.outputs.run == '' && '["host","gpui"]' || '["gpui"]') }}
+        crate: ${{ fromJSON(needs.parts.outputs.crates) }}
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
@@ -110,7 +113,8 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { pattern: part-*, path: "SexyBoard-Windows/app", merge-multiple: true, run-id: "${{ needs.parts.outputs.run || github.run_id }}", github-token: "${{ github.token }}" }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with: { name: part-gpui, path: "SexyBoard-Windows/app" }
+        if: needs.parts.outputs.run != ''
+        with: { pattern: part-*, path: "SexyBoard-Windows/app", merge-multiple: true }
       - name: the rest of the folder
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
