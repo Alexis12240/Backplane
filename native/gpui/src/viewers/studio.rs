@@ -577,7 +577,7 @@ impl ChildPane {
                             return true;
                         }
                         if super::gpuuse::studio_says(&event) {
-                            times(&event);
+                            times(&format!("{event}; the 3D renderer setting is {}", RendererMode::current().name())); // i18n-ok: log
                             let _ = super::gpuuse::cards(); // looked for from here, away from this thread
                             cx.background_executor()
                                 .spawn(async {
@@ -1831,6 +1831,7 @@ impl Backplane {
     pub(crate) fn studio_renderer_changed(&mut self, cx: &mut Context<Self>) {
         super::solid_gpu::renderer_changed();
         super::gpuuse::settle(None);
+        times(&format!("the 3D renderer setting is now {}", RendererMode::current().name())); // i18n-ok: log
         self.local.studio_card.clear();
         #[cfg(any(windows, target_os = "macos"))]
         {
