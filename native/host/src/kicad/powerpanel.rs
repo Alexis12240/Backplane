@@ -10,7 +10,7 @@
 //! time, for the 3D view; `mgmt.power.forget {project, net | ref}` drops a row; `mgmt.power.compare {project, rev}` asks
 //! the nets' questions of the board as that commit has it too, and each net's row then says what changed. Pure rules first (`keep`, `row`,
 //! `beside`, `data`), tested.
-use super::{cases, cases_sheet, copper::{self, map::{self, Kind}}, embed, heat, thermal, formal::extract, kserve as ks, mgmt, pcb3d, xprobe};
+use super::{cases, cases_run, cases_sheet, copper::{self, map::{self, Kind}}, embed, heat, thermal, formal::extract, kserve as ks, mgmt, pcb3d, xprobe};
 use crate::{api::{Caller, Fut, RpcHandler}, files::{git, reach}, hub::Hub};
 use serde_json::{json, Value};
 use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock}, time::Duration};
@@ -39,6 +39,7 @@ const ASK_HEAT: &str = "Estimate the temperature of this board's parts in the Po
 // ---- the questions kept
 
 /// What the button sends for the faults.
+const ASK_RUN: &str = "Show this board at work, on the board itself: with kicad_sim's op case and its `run`, simulate a stretch of what the circuit does that the eye can follow (some blinks, a power-up, a button pressed), so that the 3D view plays the volts and the current along the tracks and the LEDs light by their current. Use the makers' models or their datasheets' numbers, give each LED the current its datasheet states its light at in `lamps`, and say in the note which parts are assumed and which have no model. Firmware is not run: if a programmable part drives something, ask me what its pins do or say what you assumed.";
 const ASK_CASES: &str = "Show on this board what happens when something fails: with kicad_sim (its skill, references/faults.md), put the circuit as it should be on the board with the op case, then a case for each fault worth looking at (a shorted capacitor, an overload, the supply reversed). Use the makers' models or their datasheets' numbers, say in each note which parts are assumed, and give every limit with the datasheet it was read in. Ask me about any number you cannot find instead of guessing.";
 
 /// Which questions: the nets' (`kicad_copper`), the parts' (`kicad_heat`), or the simulated cases (`kicad_sim`'s op `case`, kicad/cases.rs). In the kept file each kind has its own list, and a question its name.
@@ -176,7 +177,7 @@ fn case_data(mut rows: Vec<Value>) -> Value {
     rows.sort_by_key(|r| r["base"] != true);
     let all = rows.len();
     loop {
-        let v = json!({"ask": ASK_CASES, "more": all - rows.len(), "rows": rows});
+        let v = json!({"ask": ASK_CASES, "ask_run": ASK_RUN, "more": all - rows.len(), "rows": rows});
         if v.to_string().len() <= MAX_BYTES / 3 || rows.pop().is_none() { return v }
     }
 }
@@ -221,12 +222,19 @@ fn starts(v: &Value) -> Value {
         _ if working => json!({"id": kind, "state": "working"}),
         _ => json!({"id": kind, "state": "ask", "ask": "nets"}),
     };
+    // the circuit at work: a case that ran, the healthy one first
+    let ran = cases().filter(|c| c["run"].is_object()).min_by_key(|c| c["fault"].as_array().is_some_and(|f| !f.is_empty()));
+    let run = match ran {
+        Some(c) => json!({"id": "run", "state": "ready", "case": c["case"], "kind": "run", "seconds": c["run"]["seconds"]}),
+        None if working => json!({"id": "run", "state": "working"}),
+        None => json!({"id": "run", "state": "ask", "ask": "run"}),
+    };
     let t = &v["thermal"];
     let hot = |id: &str, kind: &str| if t["status"] == "estimated" {
         let over = t["risks"].as_array().is_some_and(|r| !r.is_empty());
         json!({"id": id, "state": "ready", "kind": kind, "c": t["hottest_c"], "part": t["hottest_part"], "tone": if over { "warn" } else { "" }})
     } else { json!({"id": id, "state": "ask", "ask": "heat"}) };
-    json!([fault, map("voltage"), map("current"), hot("heat", "temperature"), hot("film", "film")])
+    json!([run, fault, map("voltage"), map("current"), hot("heat", "temperature"), hot("film", "film")])
 }
 /// A question worked out: its row, and the net's maps as JSON text in the order of `Kind::ALL` (none when it has no number).
 #[derive(Clone)]
@@ -306,6 +314,21 @@ fn case_rows(pcb: &str, kept: &[Value], sch: &str, had: &Cases) -> Option<(Vec<V
 
 /// The sizes as text, in order: what the temperature was worked out with.
 fn told(sizes: &HashMap<String, thermal::bodies::Size>) -> String { let mut v: Vec<String> = sizes.iter().map(|(r, s)| format!("{r} {:.2} {:.2} {:.2} {:.1}", s.sides.0, s.sides.1, s.high, s.volume)).collect(); v.sort(); v.join(",") }
+/// A case that ran, played on the board (cases_run::film), as JSON text; kept until the board or the cases change.
+fn run_film(pro: &str, case: &str, kind: Kind) -> Result<Arc<String>, String> {
+    type Last = Option<((String, String), Arc<String>)>;
+    static LAST: Mutex<Last> = Mutex::new(None); // one at a time: a second press waits for the first and finds it done
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let w = worked().lock().unwrap().get(pro).cloned().ok_or("the cases are not worked out")?;
+    let c = w.kept.iter().find(|c| c["case"] == case).ok_or_else(|| format!("{case} is not one of the project's cases"))?;
+    let (pcb, stamp) = board(pro);
+    let key = (pro.to_string(), ks::digest(&format!("{stamp:?} {} {c}", kind.name())));
+    if let Some((_, f)) = last.as_ref().filter(|l| l.0 == key) { return Ok(f.clone()) }
+    let b = std::fs::read(&pcb).ok().and_then(|t| extract::pcb(&t)).ok_or("the board is being saved")?;
+    let text = Arc::new(cases_run::film(&b, c, kind)?.to_string());
+    *last = Some((key, text.clone()));
+    Ok(text)
+}
 /// How the board of the last temperature warms (thermal::film), as JSON text. A model converted since then makes `publish` work the temperature
 /// out anew, and this with it. `case`: the same board and the same air, with the watts of a simulated case in place of the ones asked about.
 fn film(pro: &str, case: &str) -> Result<Arc<String>, String> {
@@ -332,7 +355,7 @@ fn film(pro: &str, case: &str) -> Result<Arc<String>, String> {
     let bytes = std::fs::read(&pcb).map_err(|e| e.to_string())?;
     let b = extract::pcb(&bytes).ok_or("the board is being saved")?;
     let mut v = thermal::film(&bytes, &b, &ask)?;
-    if !case.is_empty() { v["case"] = json!(case) }
+    if let Some((c, _)) = of { v["case"] = json!(case); if c["run"]["watts"].is_object() { v["mean_of"] = c["run"]["at"].as_array().and_then(|a| a.last()).cloned().unwrap_or_default() } }
     v["of"] = w.warm.row["id"].clone();
     let text = Arc::new(v.to_string());
     if stamp == w.stamp {
@@ -482,6 +505,8 @@ async fn work(home: PathBuf, pro: String, cli: String, was: String) -> Option<(S
         v["thermal"] = warm.row.clone();
         // with the air's temperature known, a case can be seen warming too
         if warm.map.is_some() { for r in v["cases"]["rows"].as_array_mut().into_iter().flatten() { if r["parts"].as_array().is_some_and(|p| p.iter().any(|p| p["watts"].as_f64() > Some(1e-6))) { r["film"] = json!(true) } } }
+        let base = v["cases"]["rows"].as_array().into_iter().flatten().find(|r| r["base"] == true).and_then(|r| r["case"].as_str()).map(String::from);
+        for r in v["cases"]["rows"].as_array_mut().into_iter().flatten() { r["steps"] = cases::steps(r, base.as_deref()); }
         if later { v["cases"]["working"] = json!(kept.len()) }
         if !pcb.is_empty() { v["starts"] = starts(&v) }
         worked().lock().unwrap().insert(p, Worked { stamp, made, warm, kept: if later { vec![] } else { kept }, cases, then: old.unwrap_or_default(), begun: true });
@@ -594,12 +619,21 @@ async fn request(hub: &Arc<Hub>, method: &str, p: &Value) -> Result<Value, Strin
         let (net, kind) = (p["net"].as_str().unwrap_or(""), p["kind"].as_str().unwrap_or(""));
         show(&pro); publish(hub, &pro).await;
         if let Some(name) = p["case"].as_str().filter(|n| !n.is_empty()) {
-            let kind = Kind::of(kind).ok_or("a case's map is of voltage or current")?;
+            // what a hand can touch is the volts with the parts judged by how the case warms
+            let touch = kind == "touch";
+            let kind = Kind::of(if touch { "voltage" } else { kind }).ok_or("a case's map is of voltage or current")?;
+            if touch { sized(hub, &pro).await; publish(hub, &pro).await }
             let (kept, made) = worked().lock().unwrap().get(&pro).map(|w| (w.kept.clone(), w.cases.clone())).unwrap_or_default();
             let (n, at) = (name.to_string(), pro.clone());
             let v = tokio::task::spawn_blocking(move || {
                 let all: Vec<_> = kept.iter().filter_map(|c| Some((c, made.get(&case_key(c))?.clone()))).collect();
                 let mut v = cases::draw(&all, &n, kind)?;
+                if touch {
+                    let film: Value = match film(&at, &n) { Ok(f) => serde_json::from_str(&f).ok()?, Err(e) => return Some(json!({"error": e})) };
+                    let mut v = cases::touch(all.iter().find(|c| c.0["case"] == n.as_str())?.0, v, &film);
+                    v["kind"] = json!("touch");
+                    return Some(v)
+                }
                 // the schematic's own maps go with it, unless it has changed since: the wires would no longer be those simulated
                 let now = schematics(&at, true);
                 let of: Vec<&Value> = kept.iter().filter(|c| c["sch"] == now).collect();
@@ -608,6 +642,7 @@ async fn request(hub: &Arc<Hub>, method: &str, p: &Value) -> Result<Value, Strin
                 Some(v)
             }).await.map_err(|e| e.to_string())?;
             let mut v = v.ok_or_else(|| format!("{name} has no map: its copper is not worked out"))?;
+            if let Some(e) = v["error"].as_str() { return Err(e.into()) }
             v["project"] = p["project"].clone();
             return Ok(v)
         }
@@ -622,6 +657,15 @@ async fn request(hub: &Arc<Hub>, method: &str, p: &Value) -> Result<Value, Strin
         };
         let mut v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
         v["project"] = p["project"].clone(); v["net"] = json!(net);
+        return Ok(v)
+    }
+    if method == "mgmt.power.run" {
+        show(&pro); publish(hub, &pro).await;
+        let kind = Kind::of(p["kind"].as_str().unwrap_or("voltage")).ok_or("a run is of voltage or current")?;
+        let (q, case) = (pro.clone(), p["case"].as_str().unwrap_or("").to_string());
+        let text = reach::apart(super::canonical::folder_of(&pro), move || async move { tokio::task::spawn_blocking(move || run_film(&q, &case, kind)).await.map_err(|e| e.to_string())? }).await.map_err(|_| "the board's folder does not answer")??;
+        let mut v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        v["project"] = p["project"].clone();
         return Ok(v)
     }
     if method == "mgmt.power.film" {
@@ -665,7 +709,7 @@ async fn request(hub: &Arc<Hub>, method: &str, p: &Value) -> Result<Value, Strin
 }
 pub struct PowerRpc;
 impl RpcHandler for PowerRpc {
-    fn methods(&self) -> &'static [&'static str] { &["mgmt.power.show", "mgmt.power.map", "mgmt.power.film", "mgmt.power.forget", "mgmt.power.compare"] }
+    fn methods(&self) -> &'static [&'static str] { &["mgmt.power.show", "mgmt.power.map", "mgmt.power.film", "mgmt.power.run", "mgmt.power.forget", "mgmt.power.compare"] }
     fn call<'a>(&'a self, hub: &'a Arc<Hub>, _who: &'a Caller, id: &'a Value, method: &'a str, p: &'a Value) -> Fut<'a, Vec<Value>> {
         Box::pin(async move {
             vec![match request(hub, method, p).await {

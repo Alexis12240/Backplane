@@ -451,6 +451,8 @@ export interface PowerInfo {
   against?: (PowerVersion & { worse?: number; better?: number; error?: string }) | null;
 }
 /** A simulation to look at, or to ask the agent for (native/host/src/kicad/powerpanel.rs, `starts`). */
+/** The entries this page can show: a board at work ("run") is played by the desktop's renderer alone, and a newer hub may tell of others. */
+export const shownStarts = (all: PowerStart[] | undefined): PowerStart[] => (all ?? []).filter((s) => ["fault", "voltage", "current", "heat", "film"].includes(s.id));
 export interface PowerStart {
   id: "fault" | "voltage" | "current" | "heat" | "film";
   state: "ready" | "ask" | "working";

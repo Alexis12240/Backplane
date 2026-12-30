@@ -2,7 +2,7 @@ use super::*;
 use super::super::formal::extract;
 
 /// J1.1 to R1.1 on IN, R1.2 to C1.1 on OUT, C1.2 back to J1.2 on GND: 10 mm tracks, 1 mm wide.
-fn board() -> Pcb {
+pub(in super::super) fn board() -> Pcb {
     let part = |r: &str, x: f64, nets: [&str; 2]| format!("(footprint \"x\" (layer \"F.Cu\") (at {x} 0) (property \"Reference\" \"{r}\") (pad \"1\" smd rect (at 0 0) (size 0.4 0.4) (layers \"F.Cu\") (net \"{}\")) (pad \"2\" smd rect (at 0 5) (size 0.4 0.4) (layers \"F.Cu\") (net \"{}\")))", nets[0], nets[1]);
     let track = |a: (f64, f64), b: (f64, f64), n: &str| format!("(segment (start {} {}) (end {} {}) (width 1) (layer \"F.Cu\") (net \"{n}\"))", a.0, a.1, b.0, b.1);
     let text = format!("(kicad_pcb (general (thickness 1.6)) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal)) (setup (stackup (layer \"F.Cu\" (type \"copper\") (thickness 0.035)) (layer \"dielectric 1\" (type \"core\") (thickness 1.51)) (layer \"B.Cu\" (type \"copper\") (thickness 0.035)))) {} {} {} {} {} {} {})",
@@ -95,4 +95,33 @@ fn case(name: &str, amps: f64, fault: &[&str]) -> Value {
     let named: Vec<_> = m["marks"].as_array().unwrap()[2..].iter().map(|m| (m["pad"].as_str().unwrap().to_string(), m["volts"].as_f64().unwrap())).collect();
     assert_eq!(named, [("GND".to_string(), 0.0), ("IN".into(), 10.0), ("OUT".into(), 0.0)]);
     assert!(draw(&all, "None such", Kind::Voltage).is_none());
+}
+#[test] fn cases_a_fault_is_told_a_step_at_a_time() {
+    let b = board();
+    let (well, short) = (case("Healthy", 0.0, &[]), case("C1 shorted", 1.0, &["C1"]));
+    let mut r = row(&short, &solve(&b, &short), Some(&well), false);
+    assert_eq!(steps(&row(&well, &solve(&b, &well), Some(&well), false), Some("Healthy")), json!([]), "nothing fails in it");
+    assert_eq!(steps(&r, None), json!([]), "there is nothing to compare it with");
+    let ids = |v: &Value| v.as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let s = steps(&r, Some("Healthy"));
+    assert_eq!(ids(&s), ["before", "fault", "current", "past"]);
+    assert_eq!((&s[0]["case"], &s[1]["case"], &s[2]["kind"]), (&json!("Healthy"), &json!("C1 shorted"), &json!("current")));
+    assert_eq!(s[1]["told"], json!([{"what": "OUT", "unit": "V", "was": 10.0, "value": 0.0}]), "the nets that did not move are left out");
+    assert_eq!(s[2]["told"][0]["value"], 1.0);
+    assert_eq!((s[3]["told"].as_array().unwrap().len(), &s[3]["told"][0]["source"]), (1, &json!("a datasheet, rev A")));
+    r["film"] = json!(true);
+    assert_eq!(ids(&steps(&r, Some("Healthy")))[4..], ["heat", "touch"]);
+}
+#[test] fn cases_a_part_nobody_simulated_is_not_called_safe() {
+    let c = case("Healthy", 0.0, &[]);
+    let film = json!({"parts": {"R1": [25.0, 30.0], "C1": [25.0, 40.0], "U9": [25.0, 26.0], "U8": [25.0, 70.0]}, "bodies": {"C1": {"t": [[25, 25], [40, 57.5]]}}});
+    let t = touch(&c, json!({"marks": [], "lights": {}}), &film);
+    let say = t["marks"].as_array().unwrap().iter().map(|m| (m["pad"].as_str().unwrap(), m["touch"].as_str().unwrap())).collect::<Vec<_>>();
+    assert_eq!(say, [("U8", "hot"), ("C1", "hot"), ("R1", "ok"), ("U9", "unknown")], "the hottest of its body counts, and heat from a neighbour burns too");
+    assert_eq!((&t["marks"][1]["c"], &t["marks"][2]["volts_at"], &t["lights"]), (&json!(57.5), &json!(10.0), &Value::Null));
+    // where the solder melts the film ends, and what was cool then is not what it comes to
+    let mut film = film; film["events"] = json!([{"kind": "melts", "ref": "U8"}]);
+    let t = touch(&c, json!({"marks": [], "lights": {}}), &film);
+    assert!(t["marks"].as_array().unwrap().iter().all(|m| m["more"] == true && m["touch"] != "ok"));
+    assert_eq!((&t["touch"]["melts"], &t["marks"][0]["touch"]), (&json!(true), &json!("hot")));
 }

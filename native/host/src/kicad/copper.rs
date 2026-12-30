@@ -10,7 +10,9 @@ use super::formal::geom::Pt;
 use super::formal::polygon::{boundary, inside_eo};
 use super::thermal::Spot;
 use serde_json::{json, Value};
+use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 /// Annealed copper at 20 °C, ohm metres, and its temperature coefficient per kelvin.
 const RHO_20: f64 = 1.724e-8;
@@ -56,11 +58,14 @@ pub enum Outcome { Solved(Solved), NotComputed(String) }
 pub struct Answer { pub outcome: Outcome, pub warnings: Vec<String>, pub copper: Vec<(String, f64)> }
 
 /// A net's copper as it was solved, for `copper_map`: millimetres, volts below the source, amps per square millimetre.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Field { pieces: Vec<Piece>, sheets: Vec<Pour>, flats: Vec<Flat>, pads: Vec<PadAt>, /** each via of the board: its middle and diameter */ vias: Vec<([f64; 2], f64)>, layers: Vec<String>, /** the densest current, A/mm², once lifted */ dense: f64 }
-struct Piece { at: Where, volts: (f64, f64), density: f64, watts: f64 }
+#[derive(Clone)]
+struct Piece { at: Where, volts: (f64, f64), density: f64, watts: f64, /** ohms, and m² */ of: (f64, f64) }
 /// A layer's planes: the mesh with the volts at its corners, and which of its contacts the source reaches.
-struct Pour { sheet: Sheet, volts: Vec<f64>, live: Vec<bool>, thick: f64 }
+#[derive(Clone)]
+struct Pour { sheet: Arc<Sheet>, volts: Vec<f64>, live: Vec<bool>, thick: f64 }
+#[derive(Clone)]
 struct Flat { id: usize, layer: usize, ring: Vec<[f64; 2]>, volts: f64 }
 impl Field {
     /// Where a pad is, mm.
@@ -94,6 +99,31 @@ impl Field {
         sum.into_iter().filter(|e| e.1[0] > 0.0).map(|((layer, ..), [w, x, y])| Spot { layer, at: [x / w, y / w], watts: w }).collect()
     }
 }
+/// The volts of a field's copper alone, in the order the field has it: for one ampere into one load, to be added up.
+struct Volts { pieces: Vec<(f64, f64)>, sheets: Vec<Vec<f64>>, flats: Vec<f64>, pads: Vec<f64> }
+/// A net solved once for each of its loads, on the one mesh its heaviest use asks for. Copper is linear: what it does with any currents is the sum of
+/// what it does with each, so a circuit at work needs no new solution at each instant (cases_run.rs).
+pub struct Basis { field: Field, ones: Vec<Volts> }
+impl Basis {
+    /// The copper with these amps out of the loads, in the order they were asked, and its source at `volts`.
+    pub fn at(&self, amps: &[f64], volts: f64) -> Field {
+        let mut f = self.field.clone();
+        let sum = |of: &dyn Fn(&Volts) -> f64| self.ones.iter().zip(amps).map(|(o, a)| of(o) * a).sum::<f64>();
+        for (i, p) in f.pieces.iter_mut().enumerate() {
+            p.volts = (sum(&|o| o.pieces[i].0), sum(&|o| o.pieces[i].1));
+            let i = (p.volts.1 - p.volts.0) / p.of.0;
+            (p.density, p.watts) = (i.abs() / p.of.1, i * i * p.of.0);
+        }
+        for (k, s) in f.sheets.iter_mut().enumerate() {
+            s.volts.fill(0.0);
+            for (o, a) in self.ones.iter().zip(amps) { for (v, one) in s.volts.iter_mut().zip(&o.sheets[k]) { *v += one * a } }
+        }
+        for (i, x) in f.flats.iter_mut().enumerate() { x.volts = sum(&|o| o.flats[i]) }
+        for (i, x) in f.pads.iter_mut().enumerate() { x.volts = sum(&|o| o.pads[i]) }
+        f.lift(volts)
+    }
+}
+#[derive(Clone)]
 struct PadAt { name: String, centre: [f64; 2], layers: (usize, usize), ring: Vec<[f64; 2]>, volts: f64, source: bool, amps: Option<f64> }
 
 // ---- resistances and limits
@@ -411,13 +441,18 @@ fn solve(n: usize, res: &[(usize, usize, f64)], src: usize, draw: &HashMap<usize
 }
 
 fn positive(ask: &Ask) -> Result<(), String> { match ask.loads.iter().find(|l| !(l.1.is_finite() && l.1 > 0.0)) { Some((p, a)) => Err(format!("load {p}: {a} A is not a current above zero")), None => Ok(()) } }
-pub fn drop(b: &Pcb, ask: &Ask) -> Result<Answer, String> { positive(ask)?; work(b, ask, false, FLOOR).map(|r| r.0) }
+pub fn drop(b: &Pcb, ask: &Ask) -> Result<Answer, String> { positive(ask)?; work(b, ask, false, FLOOR, None).map(|r| r.0) }
 /// The same answer, and the copper it was found in for `copper_map` to draw (none when there is no number).
-pub fn mapped(b: &Pcb, ask: &Ask) -> Result<(Answer, Option<Field>), String> { positive(ask)?; work(b, ask, true, FLOOR) }
+pub fn mapped(b: &Pcb, ask: &Ask) -> Result<(Answer, Option<Field>), String> { positive(ask)?; work(b, ask, true, FLOOR, None) }
 /// The same with what a simulation found at the pads (kicad/cases.rs): a load below zero gives current to the net, one of zero is only a place.
-pub fn mapped_signed(b: &Pcb, ask: &Ask, floor: f64) -> Result<(Answer, Option<Field>), String> { work(b, ask, true, floor) }
+pub fn mapped_signed(b: &Pcb, ask: &Ask, floor: f64) -> Result<(Answer, Option<Field>), String> { work(b, ask, true, floor, None) }
+/// What the net does with an ampere into each load, to add up; `ask` has the most each load comes to, by which the mesh is made.
+pub fn basis(b: &Pcb, ask: &Ask, floor: f64) -> Result<Basis, String> {
+    let mut ones = vec![];
+    match work(b, ask, true, floor, Some(&mut ones))? { (_, Some(field)) => Ok(Basis { field, ones }), (Answer { outcome: Outcome::NotComputed(why), .. }, _) => Err(why), _ => Err("not computed".into()) }
+}
 
-fn work(b: &Pcb, ask: &Ask, draw_it: bool, floor: f64) -> Result<(Answer, Option<Field>), String> {
+fn work(b: &Pcb, ask: &Ask, draw_it: bool, floor: f64, ones: Option<&mut Vec<Volts>>) -> Result<(Answer, Option<Field>), String> {
     if !(-60.0..=200.0).contains(&ask.copper_c) { return Err(format!("copper_c is the copper's temperature, -60 to 200 °C, not {}", ask.copper_c)) }
     if !(5.0..=100.0).contains(&ask.plating_um) { return Err(format!("plating_um is the copper on a via's wall, 5 to 100 um, not {}", ask.plating_um)) }
     if ask.loads.is_empty() { return Err("no loads: give at least one pad and its amps".into()) }
@@ -473,9 +508,12 @@ fn work(b: &Pcb, ask: &Ask, draw_it: bool, floor: f64) -> Result<(Answer, Option
     let (mut at, mut draw) = lay(&mut n, &loads);
     let (mut out, mut poured) = (Solved::default(), vec![]); // the planes' conductances, by the solution's own numbers
     let mut v = vec![];
+    // one ampere into each load, by the same conductances: the nodes' volts, and the sheets' corners'
+    let mut each: Vec<(Vec<f64>, Vec<Vec<f64>>)> = vec![];
     if !by_plane {
         let res: Vec<_> = n.res.iter().filter(|r| at[r.a] != at[r.b] && island.root(r.a) == home).map(|r| (at[r.a], at[r.b], r.r)).collect();
         v = solve(count, &res, at[src], &draw);
+        if ones.is_some() { each = loads.iter().map(|l| (solve(count, &res, at[src], &HashMap::from([(at[*l], 1.0)])), vec![])).collect() }
         let most = loads.iter().map(|l| v[at[*l]].abs()).fold(0.0, f64::max);
         // a fill between two points at different volts carries current: the tracks alone are then not the answer
         let mut span: BTreeMap<usize, (f64, f64)> = BTreeMap::new();
@@ -484,6 +522,7 @@ fn work(b: &Pcb, ask: &Ask, draw_it: bool, floor: f64) -> Result<(Answer, Option
     }
     let mut src = src;
     let mut field = Field::default();
+    let (mut ends_of, mut level, mut pad_at) = (vec![], vec![], vec![]); // the nodes of the field's pieces, flats and pads
     if by_plane {
         // the same net again, with every plane that the source's copper reaches as a mesh
         let fed: BTreeSet<usize> = taps.iter().map(|(k, _)| plane.root(count + k)).collect();
@@ -510,10 +549,20 @@ fn work(b: &Pcb, ask: &Ask, draw_it: bool, floor: f64) -> Result<(Answer, Option
         out.moved = Some(found.moved);
         out.drops = to.iter().map(|l| found.v[*l]).collect();
         poured = found.all[res.len()..].to_vec();
+        if ones.is_some() {
+            let mut all = at.len();
+            let places: Vec<Vec<usize>> = sheets.iter().map(|s| s.places(&at, &mut all)).collect();
+            each = to.par_iter().map(|l| {
+                let mut x = vec![0.0; all];
+                if *l != at[src] { plane::conjugate(all, &found.all, at[src], &HashMap::from([(*l, 1.0)]), 1e-7, &mut x)? }
+                let vs = places.iter().map(|p| p.iter().map(|i| x[*i]).collect()).collect();
+                Ok((x, vs))
+            }).collect::<Result<_, String>>()?;
+        }
         if draw_it {
             field.sheets = sheets.into_iter().zip(found.vs).map(|(s, v)| {
                 let live: Vec<bool> = s.contacts.iter().map(|c| whole.root(at[c.0]) == home).collect();
-                Pour { thick: thick[s.layer] / 1e6, live, sheet: s, volts: v }
+                Pour { thick: thick[s.layer] / 1e6, live, sheet: Arc::new(s), volts: v }
             }).collect();
         }
         v = found.v;
@@ -521,7 +570,7 @@ fn work(b: &Pcb, ask: &Ask, draw_it: bool, floor: f64) -> Result<(Answer, Option
         out.drops = loads.iter().map(|l| v[at[*l]]).collect();
         // a fill that the source's copper touches at one voltage is all at it
         if draw_it { for (k, t) in &taps { if let Some(f) = b.model.board.fills.iter().find(|f| f.id == n.fills[*k].0) {
-            if !field.flats.iter().any(|g| g.id == f.id) { field.flats.push(Flat { id: f.id, layer: f.layer, ring: f.poly.iter().map(|p| mm(fp(*p))).collect(), volts: v[at[*t]] }) }
+            if !field.flats.iter().any(|g| g.id == f.id) { field.flats.push(Flat { id: f.id, layer: f.layer, ring: f.poly.iter().map(|p| mm(fp(*p))).collect(), volts: v[at[*t]] }); level.push(at[*t]) }
         } } }
     }
     let mut net_in: BTreeMap<usize, f64> = draw.iter().map(|(k, a)| (*k, -a)).collect();
@@ -535,7 +584,7 @@ fn work(b: &Pcb, ask: &Ask, draw_it: bool, floor: f64) -> Result<(Answer, Option
         out.watts += i * i * r.r;
         let e = items.entry(r.item).or_insert_with(|| Item { what: b.what[&r.item].clone(), amps: 0.0, limit: r.limit, watts: 0.0 });
         e.amps = e.amps.max(i.abs()); e.watts += i * i * r.r;
-        if draw_it { field.pieces.push(Piece { at: r.at, volts: (v[at[r.a]], v[at[r.b]]), density: i.abs() / (r.area / 1e12), watts: i * i * r.r }) }
+        if draw_it { ends_of.push((at[r.a], at[r.b])); field.pieces.push(Piece { of: (r.r, r.area / 1e12), at: r.at, volts: (v[at[r.a]], v[at[r.b]]), density: i.abs() / (r.area / 1e12), watts: i * i * r.r }) }
     }
     // an inner layer's copper may end thinner than its name
     let last = b.layers.len() - 1;
@@ -555,11 +604,13 @@ fn work(b: &Pcb, ask: &Ask, draw_it: bool, floor: f64) -> Result<(Answer, Option
         for (pn, p) in n.pads.iter().filter(|p| reached.contains(&at[p.0])) {
             let (pad, l) = (&b.pads[*p], &b.model.board.pads[b.pads[*p].pad]);
             let load = ask.loads.iter().position(|l| l.0 == pad.name);
+            pad_at.push(at[*pn]);
             field.pads.push(PadAt { name: pad.name.clone(), centre: mm(fp(pad.centre)), layers: (l.l0, l.l1), ring: pad_ring(pad), volts: v[at[*pn]], source: pad.name == ask.source, amps: load.map(|_| ask.loads.iter().filter(|l| l.0 == pad.name).map(|l| l.1).sum()) });
         }
         field.vias = b.model.board.vias.iter().map(|v| (mm(fp(v.c)), v.dia as f64 / 1e6)).collect();
         field.layers = b.layers.clone();
     }
+    if let Some(ones) = ones { *ones = each.into_iter().map(|(x, sheets)| Volts { pieces: ends_of.iter().map(|(a, b)| (x[*a], x[*b])).collect(), sheets, flats: level.iter().map(|i| x[*i]).collect(), pads: pad_at.iter().map(|i| x[*i]).collect() }).collect() }
     done(Outcome::Solved(out), warnings, draw_it.then_some(field))
 }
 

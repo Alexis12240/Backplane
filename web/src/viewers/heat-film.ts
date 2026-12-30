@@ -86,6 +86,7 @@ export function filmBar(film: HeatFilm, show: (s: number) => void, close: () => 
   under.append(when, hot, said, scale);
   const noted = (): void => { notes.textContent = (film.case ? t("gpui.mgmt.thermal.film.case", "In the case “{case}”, with the power each part draws in the simulation. That power stays the same while it warms: a fuse that blows or a regulator that shuts down is not counted.", { case: film.case }) + " " : "")
     + t("gpui.mgmt.thermal.film.note", "Estimate, not a measurement. Limits are typical of each kind of part: check the datasheet.")
+    + (film.mean_of ? " " + t("gpui.mgmt.thermal.film.mean", "Heat by the mean power of the {n} s simulated, as if it went on so.", { n: Number(film.mean_of.toPrecision(3)) }) : "")
     // (the list ends the note: nothing closes it)
     + (over && smokes ? " " + t("gpui.mgmt.thermal.film.smoke.note", "The smoke is an illustration of which part passed its limit, not a prediction that it will smoke.") : "")
     + (film.no_mass.length ? " " + t("gpui.mgmt.thermal.film.nomass", "No 3D model, so their size is a guess: {what}", { what: film.no_mass.join(", ") }) : ""); };

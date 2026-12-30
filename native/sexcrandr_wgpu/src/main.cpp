@@ -347,7 +347,7 @@ bool putCommand(Json& s, const Json& schema, const std::string& line) {
 }
 
 // The heat film (Heat.h): `heat FILE` shows one, `heat` takes it away, `way 0..1` is where along it
-// the picture stands, `smoke 0|1` is the illustration over a part past its limit.
+// the picture stands, `fade SECONDS` how long the next one takes to come, `smoke 0|1` is the illustration over a part past its limit.
 bool heatCommand(DeferredRenderer& renderer, const std::string& line) {
     std::istringstream in(line);
     std::string op;
@@ -373,6 +373,9 @@ bool heatCommand(DeferredRenderer& renderer, const std::string& line) {
                 renderer.heat().hide();
             }
         }
+    } else if (op == "fade" && in >> x && std::isfinite(x)) {
+        renderer.heat().setFade(x);
+        return true; // the picture stays as it is
     } else if (op == "blend" && in >> x && std::isfinite(x)) renderer.heat().setBlend(x);
     else if (op == "way" && in >> x && std::isfinite(x)) renderer.heat().setWay(x);
     else if (op == "smoke" && in >> x) renderer.heat().setSmoke(x != 0.0f);
@@ -631,6 +634,7 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
     bool moved = true, rested = false, tracing = false, denoising = false, done = false, relit = false;
     Clock::time_point traceBegan{};
     MovingSamples moving;
+    Clock::time_point faded{}; // the last picture: a change of simulation goes on from there
     Pace pace;
     auto lastInput = Clock::now(), asked = lastInput, lastBegan = lastInput - kSoonest;
     std::string lastOp;
@@ -766,6 +770,10 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
             if (!more) back();
             continue;
         }
+        if (renderer.heat().fading()) { // one frame of it with each picture of the view
+            if (!moved) asked = Clock::now();
+            moved = true;
+        }
         const bool still = Clock::now() - lastInput > std::chrono::milliseconds(180);
         if (moved || (still && !rested)) {
             // The picture before is still to leave, or it is too soon: what is asked for meanwhile goes into this one.
@@ -778,6 +786,11 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
             const uint32_t samples = moved ? moving.count() : software ? kMovingSamples : kRestingSamples;
             RenderSettings rs = settingsFromJson(s, schema, manifest, assetsDir, ctx, renderer);
             rs.realtime = true;
+            if (renderer.heat().fading()) {
+                renderer.heat().pass(std::chrono::duration<float>(began - faded).count());
+                lastInput = began;
+            }
+            faded = began;
             renderer.dropDenoise();
             renderer.resetAccumulation();
             for (uint32_t i = 1; i <= samples; ++i)
@@ -1441,6 +1454,11 @@ int main(int argc, char** argv) {
             auto now = std::chrono::steady_clock::now();
             const float dt = std::chrono::duration<float>(now - prevFrameTime).count();
             prevFrameTime = now;
+            if (renderer.heat().fading()) {
+                renderer.heat().pass(dt);
+                renderer.resetAccumulation();
+                moving = now;
+            }
 
             SDL_Event ev;
             while (SDL_PollEvent(&ev)) {

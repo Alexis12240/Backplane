@@ -233,7 +233,7 @@ impl Sheet {
         out.into_values().collect()
     }
     /// Each corner's place among all unknowns: its contact's, else its own from `next` on.
-    fn places(&self, at: &[usize], next: &mut usize) -> Vec<usize> {
+    pub fn places(&self, at: &[usize], next: &mut usize) -> Vec<usize> {
         self.tie.iter().map(|t| if *t == FREE { *next += 1; *next - 1 } else { at[self.contacts[*t as usize].0] }).collect()
     }
     /// The sheet as conductances between corners: half the cotangent of the angle across from a side, per triangle.

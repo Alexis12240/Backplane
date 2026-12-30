@@ -230,6 +230,43 @@ The first case without a `fault` is the healthy circuit. `limits` need a `source
 and in the panel (`MANAGEMENT.md`, "Power"). A case made before the schematic was last changed is shown as old. It is a steady state: no melting
 fuse, no part failing open, no heat acting back on the circuit, unless a model has it.
 
+### A circuit at work
+
+`case` with a `run` (`".tran 1m 2.4"`, `tstart` where the stretch begins) keeps a transient in place of the steady state (`cases_run.rs`). Of its points
+at most 48 instants are kept, each where the signals are farthest from the straight line between those already kept; a run in which a signal still
+strays more than 15 % of its unit's span is refused, and a shorter stretch is asked for. Choose one the eye can follow, a period or two of what it does:
+the page plays it over and over, slower than it is when it is short, and says how many times slower.
+
+- `mgmt.power.run {project, case, kind}` (`kind`: `voltage` or `current`) solves the copper at each distinct state and answers the film the desktop's
+  SexyRendr plays: the volts or the current along the real tracks. The web and the phones do not play it.
+- `lamps: [{part, amps, source}]` is the current an LED's datasheet gives its light at. An LED (by its footprint's name) without one is taken to shine
+  fully at 20 mA, which is an assumption and is said beside the film. How bright that looks is an illustration; the current is the simulation's.
+- The limits are judged at every kept instant and the worst is told. The panel's volts and currents are those of the instant the most flows at.
+- The heat of a run is by the mean power of the stretch, over every point of it, as if it went on so. A power-up that happens once is not that.
+- Firmware is not run. The pins of a programmable part are given as sources in `directives`, and `note` says so. A part without a model stands still
+  and is named.
+
+### A fault, a step at a time
+
+Each case with a fault has `steps` in its row (`cases::steps`): the healthy board, the volts the fault leaves, the current it draws, what passes a
+limit, how it warms, and what a hand can touch. Each names the case and the map to show and what to say beside it, before and after. Each is the
+settled board, not a moment of the change.
+
+### What a hand can touch
+
+`mgmt.power.map {case, kind: "touch"}` marks each part `ok`, `near`, `hot`, `volts` or `unknown` (`cases::hand`), by the temperature it settles at and
+the most volts of its pads to ground:
+
+| Limit | Value | Source |
+|---|---|---|
+| hot | over 51 °C | CENELEC Guide 29, table A.1 (after EN ISO 13732-1): bare metal, contact up to 1 min. Ceramic is 56 and plastic 60; the metal's is taken for every part, as a finger touches its leads |
+| volts | over 60 V dc | IEC 60364-4-41, 414: extra-low voltage in dry places |
+| near | within 10 °C of hot, or over 15 V | 10 °C is an assumption, for what the estimate may be off by; 15 V dc is IEC 60364-4-41's for places that are not dry |
+
+Where the solder melts the film ends with the rest still warming: then no part is called `ok` or `near`, and a temperature is only what it had come
+to (`more`). A part that nobody simulated is `unknown`, unless its neighbours alone bring it over 51 °C. It is an estimate for adults, not permission to touch a live board: a
+capacitor keeps its charge, and a hand can short what it touches.
+
 ### Cases on the schematic
 
 The same case is painted on each sheet (`cases_sheet.rs`, `sheets` of `mgmt.power.map`): the wires by the volts of their net, or by the amps through

@@ -74,6 +74,8 @@ object Power {
         w.kind == "temperature" -> str(d.optJSONObject("thermal"), "status") == "estimated"
         else -> Mgmt.objs(d.optJSONArray("rows")).any { str(it, "net") == w.net && str(it, "status") == "computed" }
     }
+    /** The entries a phone can show: a board at work (`run`) is played on the desktop alone, and a newer hub may tell of others. */
+    fun starts(d: JSONObject): List<JSONObject> = Mgmt.objs(d.optJSONArray("starts")).filter { str(it, "id") in setOf("fault", "voltage", "current", "heat", "film") }
     /** What an entry of `starts` shows. */
     fun wantOf(s: JSONObject): Want = Want(str(s, "net"), str(s, "case"), str(s, "kind"))
     /** The hub's request an entry with nothing to show yet sends the agent. */

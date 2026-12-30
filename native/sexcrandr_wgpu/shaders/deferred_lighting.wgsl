@@ -453,7 +453,8 @@ fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
     let aniso = rt3.z;
     let role = i32(round(rt3.w));
     let tangentW = normalize(rt4.xyz);
-    let reflectance = rt4.a;
+    let glow = max(0.0, rt4.a - 2.0); // gbuffer.wgsl
+    let reflectance = select(rt4.a, 0.5, rt4.a > 1.5);
 
     let worldPos = reconstructWorldPos(in.uv, depth);
     let V = normalize(uLight.cameraPos.xyz - worldPos);
@@ -620,5 +621,7 @@ fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
         totalRadiance = mix(totalRadiance, totalRadiance * 0.62 + rtInd, uLight.screenParams.w);
     }
 
+    // (field.wgsl's lampColour and LAMP_LIGHT)
+    totalRadiance += base * base / max(max(base.r, max(base.g, base.b)), 0.001) * (glow * 5.0);
     return vec4<f32>(max(totalRadiance * exposureScale, vec3<f32>(0.0)), 1.0);
 }
