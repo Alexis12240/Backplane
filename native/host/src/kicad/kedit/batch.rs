@@ -916,7 +916,7 @@ pub fn validate_ops(ops: &[Value], board: bool, path: &str) -> Result<(), String
             }
             "place_board" => {
                 if !board || ops.len() != 1 {
-                    Err("send place_board alone on a saved board, after setting the anchors".into())
+                    Err("send place_board alone on a saved board. It puts the anchors in place itself: at {REF: [x, y, degrees]}".into())
                 } else {
                     placement::guidance(op).map(|_| ())
                 }

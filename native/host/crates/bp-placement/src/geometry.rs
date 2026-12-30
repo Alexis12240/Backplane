@@ -223,19 +223,27 @@ impl Board {
     pub fn rect_at(&self, i: usize, u: Pose) -> Rect {
         self.parts[i].rect.placed(u)
     }
+    /// The whole courtyard as rectangles, grown by the clearance.
+    fn body(&self, i: usize, u: Pose) -> impl Iterator<Item = Rect> + '_ {
+        let p = &self.parts[i];
+        std::iter::once(p.rect)
+            .chain(p.wings.iter().copied())
+            .map(move |r| r.placed(u).grow(self.clearance))
+    }
     /// Board keepouts on the occupied layers, and height zones on the mounted side.
     pub(crate) fn blocked(&self, i: usize, u: Pose) -> bool {
-        let r = self.rect_at(i, u).grow(self.clearance);
         let mask = self.mask_at(i, u);
         let side = self.side_at(i, u);
         let h = self.heights[i];
-        self.obstacles
-            .iter()
-            .any(|k| mask & k.mask != 0 && k.r.hits(r))
-            || self
-                .height_zones
+        self.body(i, u).any(|r| {
+            self.obstacles
                 .iter()
-                .any(|z| side & z.mask != 0 && h > z.max_height && z.r.hits(r))
+                .any(|k| mask & k.mask != 0 && k.r.hits(r))
+                || self
+                    .height_zones
+                    .iter()
+                    .any(|z| side & z.mask != 0 && h > z.max_height && z.r.hits(r))
+        })
     }
     pub(crate) fn conflict(&self, i: usize, u: Pose, j: usize, v: Pose) -> bool {
         let (a, b) = (&self.parts[i], &self.parts[j]);
@@ -249,12 +257,17 @@ impl Board {
             || a.keepouts.iter().any(|k| {
                 mb & layers(k.mask, u.flip) != 0 && t.grow(self.clearance).hits(k.r.placed(u))
             })
+            || (ma & mb != 0
+                && a.wings.iter().any(|w| {
+                    let w = w.placed(u).grow(self.clearance);
+                    b.wings.iter().any(|k| w.hits(k.placed(v)))
+                }))
     }
     /// Within the outline, the part's own allowed area and its allowed sides.
     pub(crate) fn inside(&self, i: usize, u: Pose) -> bool {
-        let r = self.rect_at(i, u).grow(self.clearance);
         (self.parts[i].fixed || self.allowed_sides[i] & self.side_at(i, u) != 0)
-            && self.outline.contains(r)
-            && self.in_allowed_area(i, r)
+            && self
+                .body(i, u)
+                .all(|r| self.outline.contains(r) && self.in_allowed_area(i, r))
     }
 }

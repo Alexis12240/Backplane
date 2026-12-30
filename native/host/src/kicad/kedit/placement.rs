@@ -1,10 +1,15 @@
 //! Whole-board placement. Solve against a clean snapshot off the async executor,
 //! then bind the proposed poses to the live footprints before opening a commit.
 use super::*;
-use bp_placement::{Board, Pose, SolveObserver, SolveOptions, SolveOutcome, Spec};
-use std::time::Instant;
+use bp_placement::{Board, Pose, P, SolveObserver, SolveOptions, SolveOutcome, Spec};
+use std::{collections::BTreeMap, time::Instant};
 
-pub(super) fn guidance(op: &Value) -> Result<Spec, String> {
+/// Positions come out on this grid, in mm, where the part is still legal there.
+const GRID: f64 = 0.1;
+
+type Anchors = BTreeMap<String, Vec<f64>>;
+
+pub(super) fn guidance(op: &Value) -> Result<(Spec, Anchors), String> {
     let doc = op_doc("place_board").unwrap();
     for k in op.as_object().ok_or("expected a place_board op")?.keys() {
         if k != doc.name && k != "dry_run" {
@@ -26,9 +31,18 @@ pub(super) fn guidance(op: &Value) -> Result<Spec, String> {
             ));
         }
     }
-    let s: Spec = serde_json::from_value(arg.clone()).map_err(|e| e.to_string())?;
+    let mut arg = arg.clone();
+    let anchors: Anchors = match arg.as_object_mut().and_then(|o| o.remove("at")) {
+        Some(at) => serde_json::from_value(at)
+            .map_err(|_| "at is {REF: [x, y] or [x, y, degrees]}, in mm on the board")?,
+        None => Anchors::new(),
+    };
+    let mut s: Spec = serde_json::from_value(arg).map_err(|e| e.to_string())?;
+    s.fixed.extend(anchors.keys().cloned());
+    s.fixed.sort();
+    s.fixed.dedup();
     if s.fixed.is_empty() {
-        return Err("position and save anchors first, then list their references in fixed".into());
+        return Err("give the anchors: at {REF: [x, y, degrees]} for those this call puts in place, fixed [REF] for those already there".into());
     }
     if s.near.is_empty()
         && s.decaps.is_empty()
@@ -40,7 +54,7 @@ pub(super) fn guidance(op: &Value) -> Result<Spec, String> {
                 .into(),
         );
     }
-    Ok(s)
+    Ok((s, anchors))
 }
 
 struct Deadline(Instant);
@@ -60,11 +74,23 @@ impl SolveObserver for Deadline {
 struct Proposal {
     board: Board,
     poses: Vec<Pose>,
+    /// Where each footprint is in the file: an anchor in `at` is read moved.
+    was: Vec<(P, f64)>,
     report: Value,
 }
 
-fn solve(bytes: &[u8], spec: Spec, deadline: Instant) -> Result<Proposal, String> {
-    let board = bp_placement::read(bytes, spec)?;
+fn solve(
+    bytes: &[u8],
+    (spec, anchors): (Spec, Anchors),
+    deadline: Instant,
+) -> Result<Proposal, String> {
+    let board = bp_placement::read_at(bytes, spec, &anchors)?;
+    let was = |b: &Board| b.footprints().map(|f| (f.xy, f.angle)).collect::<Vec<_>>();
+    let was = if anchors.is_empty() {
+        was(&board)
+    } else {
+        was(&bp_placement::read(bytes, Spec::default())?)
+    };
     if !board.ignored_copper().is_empty() {
         return Err(format!("place_board needs an unrouted board before pours. Existing copper {:?}. Use local edits.", board.ignored_copper()));
     }
@@ -73,13 +99,14 @@ fn solve(bytes: &[u8], spec: Spec, deadline: Instant) -> Result<Proposal, String
         ..Default::default()
     };
     let start = Instant::now();
-    let poses = match board.solve_with(&options, Some(&Deadline(deadline))) {
+    let mut poses = match board.solve_with(&options, Some(&Deadline(deadline))) {
         SolveOutcome::Solved { poses, .. } => poses,
         SolveOutcome::Unsat { certificate } => return Err(certificate.to_string()),
         SolveOutcome::Cancelled { reason } | SolveOutcome::Exhausted { reason, .. } => {
             return Err(reason)
         }
     };
+    board.round(&mut poses, GRID);
     let ms = start.elapsed().as_millis();
     let score = board.score(&poses);
     if score["movable_conflicts"] != 0 {
@@ -88,61 +115,85 @@ fn solve(bytes: &[u8], spec: Spec, deadline: Instant) -> Result<Proposal, String
             score["movable_conflicts"]
         ));
     }
-    let report = json!({
+    let round = |v: &Value| json!((v.as_f64().unwrap_or(0.) * 100.).round() / 100.);
+    let mut report = json!({
         "engine": "bp-placement", "solver_ms": ms, "footprints": board.part_count(),
         "fixed": board.footprints().filter(|f| f.fixed).count(),
-        "hpwl_mm": score["hpwl"], "proximity_violations": score["proximity_violations"],
-        "decap_mean_mm": score["decap_mean"], "strict_geometry_pass": score["strict_geometry_pass"],
+        "hpwl_mm": round(&score["hpwl"]), "proximity_violations": score["proximity_violations"],
+        "strict_geometry_pass": score["strict_geometry_pass"],
         "overlaps": score["overlaps"], "boundary": score["boundary"],
         "clearance_or_keepout": score["clearance_or_keepout"]
     });
+    // Each capacitor's distance to its pin, and the links past their target, so
+    // nothing has to be measured again to judge the result.
+    if let Some(caps) = score["decaps"].as_object().filter(|c| !c.is_empty()) {
+        report["decap_mean_mm"] = round(&score["decap_mean"]);
+        report["decap_mm"] = caps
+            .iter()
+            .map(|(cap, d)| (cap.clone(), round(&d["mm"])))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+    }
+    if let Some(far) = score["far"].as_array().filter(|f| !f.is_empty()) {
+        report["past_target"] = far
+            .iter()
+            .map(|l| json!({"from": l[0], "to": l[1], "mm": round(&l[2]), "target": l[3]}))
+            .collect();
+    }
     Ok(Proposal {
         board,
         poses,
+        was,
         report,
     })
 }
 
 impl Proposal {
-    fn updates(&self, mut live: Vec<(Value, Value)>) -> Result<Vec<Value>, String> {
+    /// The moved footprints, and how many references found no free place.
+    fn updates(&self, mut live: Vec<(Value, Value)>) -> Result<(Vec<Value>, usize), String> {
         if live.len() != self.board.part_count() {
             return Err("live footprint count differs from the saved board".into());
         }
         live.sort_by(|a, b| text3(&a.0["reference_field"]).cmp(text3(&b.0["reference_field"])));
         let mut updates = vec![];
-        for ((mut raw, _), (input, &pose)) in live
+        let mut parts = vec![];
+        for ((mut raw, _), ((input, &pose), &(was, turned))) in live
             .into_iter()
-            .zip(self.board.footprints().zip(&self.poses))
+            .zip(self.board.footprints().zip(&self.poses).zip(&self.was))
         {
             let name = input.name;
             let layer = if input.bottom { "BL_B_Cu" } else { "BL_F_Cu" };
             let angle = raw["orientation"]["value_degrees"].as_f64().unwrap_or(0.);
-            let delta = (angle - input.angle + 180.).rem_euclid(360.) - 180.;
+            let delta = (angle - turned + 180.).rem_euclid(360.) - 180.;
             if name != text3(&raw["reference_field"])
                 || input.uuid.is_empty()
                 || raw["id"]["value"] != input.uuid
                 || raw["layer"] != layer
-                || !close(mm(&raw["position"]["x_nm"]), input.xy.0)
-                || !close(mm(&raw["position"]["y_nm"]), input.xy.1)
+                || !close(mm(&raw["position"]["x_nm"]), was.0)
+                || !close(mm(&raw["position"]["y_nm"]), was.1)
                 || !close(delta, 0.)
             {
                 return Err(format!(
                     "live footprint {name} differs from the saved board. Refresh and retry"
                 ));
             }
-            if pose == Pose::new(input.xy, 0) {
+            let rot = (pose.angle(input.angle) + 180.).rem_euclid(360.) - 180.;
+            parts.extend(reftext::part(&raw, (pose.xy.0, pose.xy.1), rot));
+            let anchored = input.xy != was || input.angle != turned;
+            if pose == Pose::new(input.xy, 0) && !anchored {
                 continue;
             }
-            if input.fixed || raw["locked"] == "LS_LOCKED" || pose.flip {
+            if input.fixed && !anchored || raw["locked"] == "LS_LOCKED" || pose.flip {
                 return Err(format!(
                     "refusing to move an anchor, locked part or change sides ({name})"
                 ));
             }
-            let rot = (pose.angle(input.angle) + 180.).rem_euclid(360.) - 180.;
             apply("footprint", &mut raw, &json!({"at": pose.xy, "rot": rot}))?;
             updates.push(raw);
         }
-        Ok(updates)
+        let (a, b) = self.board.bounds();
+        let left = reftext::tidy(&parts, &mut updates, [a.0, a.1, b.0, b.1]);
+        Ok((updates, left))
     }
 }
 
@@ -206,11 +257,14 @@ impl Run<'_> {
             return Err("cannot verify an unrouted live board without pours".into());
         }
         let live = self.items("footprint").await?;
-        let updates = proposal.updates(live)?;
+        let (updates, crowded) = proposal.updates(live)?;
         let mut out = proposal.report;
         let dry = op["dry_run"] == true;
         out["dry_run"] = json!(dry);
         out["moves"] = json!(updates.len());
+        if crowded > 0 {
+            out["references_without_room"] = json!(crowded);
+        }
         if self
             .c
             .saved_board(&self.path)
@@ -323,6 +377,32 @@ mod tests {
         }
     }
 
+    /// The anchors go in with the rest: J1 moves and turns, C1 follows it.
+    #[test]
+    fn guided_placement_puts_the_anchors_in_place_too() {
+        let a = json!({"place_board":{"at":{"J1":[5,4,90]},"fixed":["U1"],"decaps":{"C1.1":"J1.1"}}});
+        assert!(guidance(&json!({"place_board":{"at":{"J1":"left"},"decaps":{"C1.1":"J1.1"}}})).is_err());
+        let editor = Editor::default();
+        let out = editor.run_op(a, false);
+        // (the stand-in confirms two moves; three are asked for)
+        assert!(out.unwrap_err().contains("2 of 3"));
+        let log = editor.log.lock().unwrap();
+        let items = &log.iter().find(|(cmd, _)| cmd == "UpdateItems").unwrap().1["items"];
+        let j1 = items.as_array().unwrap().iter().find(|i| i["id"]["value"] == "J1").unwrap();
+        assert_eq!(xy(&j1["position"]), json!([5.0, 4.0]));
+        assert_eq!(j1["orientation"]["value_degrees"], 90.0);
+        let c1 = items.as_array().unwrap().iter().find(|i| i["id"]["value"] == "C1").unwrap();
+        let at = xy(&c1["position"]);
+        let (x, y) = (at[0].as_f64().unwrap(), at[1].as_f64().unwrap());
+        assert!((x - 5.).hypot(y - 4.) < 2., "{at}");
+        for v in [x, y] {
+            assert!((v * 10. - (v * 10.).round()).abs() < 1e-6, "{at}");
+        }
+        // KiCad's own lock still holds against an anchor asked for elsewhere.
+        let locked = json!({"place_board":{"at":{"U1":[12,12]},"fixed":["J1"],"decaps":{"C1.1":"U1.4"}}});
+        assert!(Editor::default().run_op(locked, false).unwrap_err().contains("locked"));
+    }
+
     #[derive(Default)]
     struct Editor {
         issue: &'static str,
@@ -391,7 +471,9 @@ mod tests {
             self.log.lock().unwrap().iter().any(|(name, _)| name == cmd)
         }
         fn run(&self, dry: bool) -> Result<Value, String> {
-            let mut op = op();
+            self.run_op(op(), dry)
+        }
+        fn run_op(&self, mut op: Value, dry: bool) -> Result<Value, String> {
             op["dry_run"] = json!(dry);
             let a = json!({"ops":[op]});
             assert_eq!(writes(&a["ops"]), !dry);

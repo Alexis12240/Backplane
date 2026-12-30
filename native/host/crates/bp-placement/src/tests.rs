@@ -458,3 +458,136 @@ fn inherited_overhang_on_lock_position_is_not_a_movable_conflict() {
     assert_eq!(s["boundary"], json!(["J1"]));
     assert_eq!(s["strict_geometry_pass"], false);
 }
+
+/// A module like the ESP32 ones: its courtyard is wide only at the antenna.
+fn module(courtyard: &str) -> Board {
+    let pcb = format!(
+        r#"(kicad_pcb (gr_rect (start 0 0)(end 40 40)(layer "Edge.Cuts"))
+(footprint "wifi" (layer "F.Cu")(locked yes)(at 20 20 90)(property "Reference" "U1"){courtyard}
+ (pad "1" smd rect (at -4 2 90)(size 1 1)(net "VDD"))(pad "2" smd rect (at 4 2 90)(size 1 1)(net "GND")))
+(footprint "cap" (layer "F.Cu")(at 5 5)(property "Reference" "C1")
+ (fp_rect (start -1 -0.5)(end 1 0.5)(layer "F.CrtYd"))
+ (pad "1" smd rect (at -0.5 0)(size 0.4 0.4)(net "VDD"))
+ (pad "2" smd rect (at 0.5 0)(size 0.4 0.4)(net "GND"))))"#
+    );
+    let spec = json!({"decaps":{"C1.1":"U1.1"}});
+    read(pcb.as_bytes(), serde_json::from_value(spec).unwrap()).unwrap()
+}
+fn yard(points: &[(i32, i32)]) -> String {
+    let next = points.iter().cycle().skip(1);
+    let line = |(a, b): (&(i32, i32), &(i32, i32))| {
+        format!(
+            r#"(fp_line (start {} {})(end {} {})(layer "F.CrtYd"))"#,
+            a.0, a.1, b.0, b.1
+        )
+    };
+    points.iter().zip(next).map(line).collect()
+}
+const TEE: [(i32, i32); 8] = [
+    (-10, -10),
+    (10, -10),
+    (10, 0),
+    (5, 0),
+    (5, 5),
+    (-5, 5),
+    (-5, 0),
+    (-10, 0),
+];
+
+#[test]
+fn a_part_sits_beside_the_narrow_end_of_a_module() {
+    let b = module(&yard(&TEE));
+    let (c, m) = (
+        b.parts.iter().position(|p| p.name == "C1").unwrap(),
+        b.parts.iter().position(|p| p.name == "U1").unwrap(),
+    );
+    assert_eq!(b.parts[m].wings.len(), 2);
+    let area = |r: Rect| r.size().0 * r.size().1;
+    let total: f64 = b.parts[m].wings.iter().map(|&r| area(r)).sum();
+    assert!((area(b.parts[m].rect) + total - 250.).abs() < 1e-6);
+    let x = b.original();
+    // Turned 90 degrees, footprint (x, y) lands at board (20 + y, 20 - x).
+    let hits = |at: P| b.conflict(c, Pose::new(at, 0), m, x[m]);
+    assert!(!hits(P(23., 26.)), "the notch beside the pins is free");
+    assert!(hits(P(15., 27.)), "the antenna's side is not");
+    assert!(hits(P(22., 22.)), "nor is the body");
+    let score = b.score(&b.solve().unwrap());
+    assert_eq!(score["movable_conflicts"], 0);
+    let near = score["decap_mean"].as_f64().unwrap();
+    let whole = module(r#"(fp_rect (start -10 -10)(end 10 5)(layer "F.CrtYd"))"#);
+    let far = whole.score(&whole.solve().unwrap())["decap_mean"]
+        .as_f64()
+        .unwrap();
+    assert!(near + 1. < far, "{near} against {far}");
+}
+
+#[test]
+fn an_odd_courtyard_keeps_its_bounding_box() {
+    let bounds = |s: &str| {
+        let b = module(s);
+        let u = b.parts.iter().find(|p| p.name == "U1").unwrap();
+        assert!(u.wings.is_empty());
+        u.rect.size()
+    };
+    let mut slanted = TEE;
+    slanted[3] = (6, 1);
+    // The first line is the module's top edge: without it the outline is open.
+    let whole = yard(&TEE);
+    let open = &whole[whole.find("))").unwrap() + 2..];
+    for s in [yard(&slanted).as_str(), open] {
+        let s = bounds(s);
+        assert!(
+            (s.0 - 15.).abs() < 1e-6 && (s.1 - 20.).abs() < 1e-6,
+            "{s:?}"
+        );
+    }
+}
+
+#[test]
+fn anchors_are_read_where_they_will_stand_and_links_name_what_is_far() {
+    let spec = || serde_json::from_value(json!({"decaps":{"C1.1":"U1.4"}})).unwrap();
+    let to = |v: serde_json::Value| serde_json::from_value(v).unwrap();
+    let b = read_at(BOARD, spec(), &to(json!({"U1":[14, 6, 0]}))).unwrap();
+    let u1 = b.footprints().find(|f| f.name == "U1").unwrap();
+    assert!(u1.fixed && u1.xy == P(14., 6.) && u1.angle == 0.);
+    // C1.1 at (8.5, 6), U1.4 now at (14, 7).
+    let far = b.score(&b.original())["far"][0].clone();
+    assert_eq!((&far[0], &far[1]), (&json!("C1.1"), &json!("U1.4")));
+    assert!((far[2].as_f64().unwrap() - 5.5f64.hypot(1.)).abs() < 1e-6);
+    for bad in [json!({"U1":[14]}), json!({"U9":[1, 1]})] {
+        assert!(read_at(BOARD, spec(), &to(bad)).is_err());
+    }
+}
+
+#[test]
+fn rounded_positions_stay_legal() {
+    let b = demo();
+    let mut x = b.solve().unwrap();
+    b.round(&mut x, 0.1);
+    let u = x[0].xy;
+    for v in [u.0, u.1] {
+        assert!((v * 10. - (v * 10.).round()).abs() < 1e-6, "{v}");
+    }
+    assert_eq!(b.score(&x)["movable_conflicts"], 0);
+    assert_eq!(x[1], b.original()[1]);
+}
+
+#[test]
+fn a_pad_number_used_twice_is_the_pad_beside_the_others() {
+    let pcb = |net: &str| {
+        format!(
+            r#"(kicad_pcb (gr_rect (start 0 0)(end 20 20)(layer "Edge.Cuts"))
+(footprint "sot223" (layer "F.Cu")(locked yes)(at 10 10)(property "Reference" "U1")
+ (pad "2" smd rect (at 3 0)(size 2 3)(net "{net}"))
+ (pad "1" smd rect (at -3 -2)(size 1 1)(net "GND"))(pad "2" smd rect (at -3 0)(size 1 1)(net "3V3"))
+ (pad "3" smd rect (at -3 2)(size 1 1)(net "5V")))
+(footprint "cap" (layer "F.Cu")(at 3 3)(property "Reference" "C1")(pad "1" smd rect (at 0 0)(size 0.4 0.4)(net "3V3"))))"#
+        )
+    };
+    let read = |net: &str| {
+        let spec = serde_json::from_value(json!({"decaps":{"C1.1":"U1.2"}})).unwrap();
+        read(pcb(net).as_bytes(), spec)
+    };
+    assert_eq!(read("3V3").unwrap().rules[0].b.offset, P(-3., 0.));
+    assert!(read("GND").is_err());
+}

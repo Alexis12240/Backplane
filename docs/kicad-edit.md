@@ -237,25 +237,32 @@ and tested without a KiCad; the driver in `kedit.rs` feeds it KiCad's own items)
   Extend the cut into each obstacle to identify both flanks. A free end uses the net clearance.
   This estimate uses the router's geometry and net classes. It cannot certify a route or check custom rules.
 - **`place_board`** is the default for new, unrouted boards. Use the pinned `layout-placement` skill to
-  group the circuit and decide which pads need short paths. Position the mechanical parts, RF module and
-  major ICs with `move` and save. Include their references in `fixed`. The Rust `bp-placement` solver
-  preserves these poses, KiCad locks and the side of every footprint. It places the rest in one edit.
+  group the circuit and decide which pads need short paths. Give the positions of the mechanical parts, RF
+  module and major ICs in `at`, and the references already in place in `fixed`. The Rust `bp-placement`
+  solver puts the anchors there, preserves them, KiCad locks and the side of every footprint. It places the rest in one edit.
   The agent supplies the guidance. The solver runs locally without a model service.
 
   Send the op alone on a clean, saved board before adding tracks, vias or pours. The following example
-  previews a supply capacitor and a switch-node connection. Omit `dry_run` to solve and apply.
+  places a supply capacitor and a switch-node connection. Add `"dry_run": true` beside `place_board` to
+  see the proposed moves without editing.
 
   ```json
   {"ops":[{"place_board":{
-    "fixed":["J1","U1"],
+    "at":{"J1":[103,110,270],"U1":[120,112]},
     "decaps":{"C1.1":"U1.4"},
     "near":[["L1.1","U1.2",2,3]]
-  },"dry_run":true}]}
+  }}]}
   ```
 
   Use actual same-net pad names from `find` with `kind: "pad"`. Each `near` entry gives two pad names,
   a target distance in mm and a weight. Include critical power and sense paths, paired signals, antenna
   keepouts and any other design-specific constraints. See `{describe: "place_board"}` for all keys.
+  A courtyard that is not one rectangle (a module wider at its antenna) keeps its own shape, so parts can
+  stand beside its narrow end. A pad number used on several pads of one net means the pad nearest the
+  part's others. Free parts land on a 0.1 mm grid, and the
+  references of the parts it moves go to free places beside them (`references_without_room` counts those
+  that found none and stay where the library put them). `decap_mm` gives each capacitor's distance to its pin
+  and `past_target` the links longer than asked. To change the result, send the op again.
   Review the geometry report, including fixed overhangs and missed proximity targets. Read back the
   saved footprints, check KiCad DRC, inspect both sides and verify escape paths before routing.
   Use local edits or the KiStack workflow for boards outside the solver's scope.
@@ -281,7 +288,9 @@ What this model does not know (a custom rule, a rule area's condition) KiCad's c
 
 Before the first change and after the save the hub runs `kicad-cli pcb drc --schematic-parity` (a board) or `sch erc` (the root schematic)
 and answers `check: {by, new: [the findings this edit added, 12 at most], more, elsewhere, left, gone}` (`kedit::check_delta`,
-`checkrun::report_of`; connections still to route come last, four at most, with their count in `unconnected`): each finding is its kind, its items and its place. Two findings are the same one when only a track's length, the place or the items' order differs (a refill changes those); and on a board, a new finding that names none of the nets or parts the call worked on is set apart as `elsewhere` (its count and the first three), since a refill or a file's first save moves such findings about on a large board. About two seconds each on the boards tried
+`checkrun::report_of`; connections still to route come last, four at most, with their count in `unconnected`; findings that say
+the same of the same items are one line with their count, KiCad's numbers and the first three places; silkscreen and text-size
+warnings are not in any of these but in `cosmetic`, their count, kinds and parts, so an agent does not edit until the last is gone): each finding is its kind, its items and its place. Two findings are the same one when only a track's length, the place or the items' order differs (a refill changes those); and on a board, a new finding that names none of the nets or parts the call worked on is set apart as `elsewhere` (its count and the first three), since a refill or a file's first save moves such findings about on a large board. About two seconds each on the boards tried
 (Board A, 8 layers: 2.0 s). `check: false` leaves it out; a call that changes nothing or does not save is not
 checked. After a schematic edit, `nets` is the saved netlist's net of every pin of the parts the call added, moved or
 wired by pin (`checkrun::netlist_of`), so no netlist is exported to see that a pin landed on its net.
@@ -353,7 +362,7 @@ Parts are named by reference; lengths are millimetres, angles degrees, layers as
 | `{rule: {name, condition, constraints: [{type, min, opt, max}], layer, severity}}` | Custom rules by name (`EditCustomRules`); `{rule: {remove: name}}`. |
 | `{refill: true}` or `{refill: []}` | Run KiCad’s full refill, including teardrops and generators. Use `{refill: ["zone-uuid", ...]}` for selected zones only. Subsequent operations read the refreshed geometry. Later copper edits schedule another refill before save. |
 | `{route: nets or parts, width, layers, vias, via: {size, drill}, ripup}` | Route what is unconnected on those nets (above). Answers per net: width, length, vias, layers; `failed` with why; `already_connected`. |
-| `{place_board: {fixed, decaps?, near?, pairs?, clusters?, keepouts?, power?, nets?, clearance?}, dry_run?}` | Model-guided whole-board placement. Provide at least one pin link or functional cluster. |
+| `{place_board: {at?, fixed?, decaps?, near?, pairs?, clusters?, keepouts?, power?, nets?, clearance?}, dry_run?}` | Model-guided whole-board placement. Provide at least one pin link or functional cluster. |
 | `{place: {ref: "U1.26", ...}, within, pad}` | Each part next to that pin (above). Answers its place, rotation, side and the pad's distance. |
 | `{place_footprint: {lib: "Lib:FP", at: [x, y], rot?, layer?, ref?, value?, fields?}}` | Board only: place one footprint (or a list) from a library at `(x, y)` in mm with optional rotation, layer (`F.Cu`/`B.Cu`), ref, value, and fields. Waits out any library load in flight. |
 | `{reload_library: "MyLib" or ["A", "B"] or {type?, scope?, nickname?, all?} or true}` | Reload specific symbol/footprint library tables (`ReloadLibrary`) after editing local `.kicad_sym`/`.kicad_mod` files, or load all libraries (`true`/`"all"`/`{all: true}` -> `LoadAllLibraries`). Nicknames resolve in the project first, with global fallback for missing entries. Give `scope: "global"` or `scope: "project"` to restrict lookup to one table. Does not save or run DRC/ERC. |

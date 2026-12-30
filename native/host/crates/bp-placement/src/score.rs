@@ -169,10 +169,17 @@ impl Board {
         let mut sum = 0.;
         let mut flipped = 0;
         let mut violations = 0;
+        let mut far = vec![];
+        let pad = |pin: Pin| {
+            let p = &self.parts[pin.part];
+            let id = p.pads.iter().find(|d| d.offset == pin.offset);
+            format!("{}.{}", p.name, id.map_or("", |d| &d.id))
+        };
         for rule in &self.rules {
             let d = rule.distance(x);
             if rule.mate.is_none() && d > rule.max {
-                violations += 1
+                violations += 1;
+                far.push(json!([pad(rule.a), pad(rule.b), d, rule.max]))
             }
             if let Some((name, pin)) = &rule.decap {
                 let u = x[rule.a.part];
@@ -186,7 +193,7 @@ impl Board {
         json!({"ignored_copper":self.ignored_copper, "strict_geometry_pass":overlaps.is_empty() && boundary.is_empty() && blocked.is_empty(),
             "movable_conflicts":movable_conflicts, "hpwl":hpwl,"wire_area":wire_area,"weighted_area":weighted_area,"crossings":crossings,
             "decap_mean":if decaps.is_empty(){None}else{Some(sum/decaps.len() as f64)},
-            "wrong_way":flipped,"decaps":decaps,"proximity_violations":violations,
+            "wrong_way":flipped,"decaps":decaps,"proximity_violations":violations,"far":far,
             "sides":sides,
             "quality":self.quality().report(self, x),
             "overlaps":overlaps,"boundary":boundary,"clearance_or_keepout":blocked,"poses":poses})
