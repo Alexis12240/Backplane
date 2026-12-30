@@ -13,10 +13,12 @@ from __future__ import annotations
 from concurrent.futures import Future, ThreadPoolExecutor
 import functools
 import math
+import multiprocessing
 import os
 import struct
 import subprocess
 import sys
+import threading
 import zlib
 from pathlib import Path
 from typing import Any
@@ -479,6 +481,13 @@ _begun = None
 
 def warm() -> None:
     """Asked for first, so that the process is up and has all this loaded when there is work for it."""
+
+    def alone():
+        # A preparation that is no longer wanted is killed: this process would wait for its next work for ever.
+        multiprocessing.parent_process().join()
+        os._exit(1)
+
+    threading.Thread(target=alone, daemon=True).start()
 
 
 def begin_board_pictures(plot, **board) -> None:
