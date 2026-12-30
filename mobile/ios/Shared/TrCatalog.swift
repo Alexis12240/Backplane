@@ -5609,6 +5609,10 @@ gpui.mgmt.start.film.how	In 3D, minute by minute	3D で時間を追って表示	
 gpui.mgmt.start.ask	Not simulated yet. Press to ask the agent.	まだ計算していません。押すとエージェントに依頼します。	Aún sin simular. Pulsa para pedírselo al agente.
 gpui.mgmt.start.run	The board at work	動作中の基板	La placa funcionando
 gpui.mgmt.start.run.how	{case}: volts, current and LEDs, in 3D	{case}: 電圧、電流、LED を3Dで	{case}: voltaje, corriente y LED, en 3D
+gpui.mgmt.advice.title	What to improve	改善できること	Qué mejorar
+gpui.mgmt.advice.working	Looking for what to improve…	改善点を調べています…	Buscando qué mejorar…
+gpui.mgmt.advice.none	Nothing to improve, by what is known of this board	この基板について分かっている範囲では、改善点はありません	Nada que mejorar, con lo que se sabe de esta placa
+gpui.mgmt.advice.more	and {n} more	ほか {n} 件	y {n} más
 gpui.mgmt.run.pace	at its own pace	実時間	a su velocidad real
 gpui.mgmt.run.slow	{n} times slower	{n} 倍遅く再生	{n} veces más lento
 gpui.mgmt.run.note	From the simulation, not a measurement: firmware is not run.	シミュレーションの結果で、測定ではありません。ファームウェアは実行されません。	Sale de la simulación, no de una medición: el programa de los chips no se ejecuta.
@@ -7575,6 +7579,32 @@ kicad.said.nowatts	None of the parts with watts has a pad on the board	電力の
 kicad.said.noedge	the board has no edge	基板に外形線がありません	la placa no tiene contorno
 kicad.said.big	The board is too big to work out its temperature	基板が大きすぎて温度を計算できません	La placa es demasiado grande para calcular su temperatura
 kicad.said.unread	the board could not be read	基板を読み取れませんでした	no se pudo leer la placa
+kicad.said.advice.wide.track	{net} carries {a} A in a track of {w} mm on {layer}, which stands {m} A	{net} は {layer} の幅 {w} mm の配線に {a} A を流していますが、許容は {m} A です	{net} lleva {a} A por una pista de {w} mm en {layer}, que aguanta {m} A
+kicad.said.advice.wide.track.do	Make that track {w} mm wide	その配線の幅を {w} mm にしてください	Ensancha esa pista a {w} mm
+kicad.said.advice.wide.via	{net} carries {a} A through one via, which stands {m} A	{net} は 1 個のビアに {a} A を流していますが、許容は {m} A です	{net} lleva {a} A por una sola vía, que aguanta {m} A
+kicad.said.advice.wide.via.do	Put {n} vias side by side there	そこにビアを {n} 個並べてください	Pon {n} vías juntas ahí
+kicad.said.advice.lost	{net} loses {v} V of its {u} V on the way to {pad}	{net} は {pad} までに {u} V のうち {v} V を失います	{net} pierde {v} V de sus {u} V en el camino a {pad}
+kicad.said.advice.lost.do	Make its tracks about {n} times as wide, or bring the supply nearer	配線を約 {n} 倍の幅にするか、電源を近づけてください	Haz sus pistas unas {n} veces más anchas o acerca la alimentación
+kicad.said.advice.rate	{ref} meets {v} {unit} in «{name}» and its limit is {m} {unit2}	{ref} は「{name}」で {v} {unit} を受けますが、限度は {m} {unit2} です	{ref} recibe {v} {unit} en «{name}» y su límite es {m} {unit2}
+kicad.said.advice.rate.do	Use one for {v} {unit} or more	{v} {unit} 以上のものを使ってください	Usa una pieza de {v} {unit} o más
+kicad.said.advice.rate.least.do	Put a diode before it, so that a reversed supply does not reach it	逆接続の電源が届かないように、手前にダイオードを入れてください	Pon un diodo antes, para que no le llegue la alimentación invertida
+kicad.said.advice.stop	In «{name}», {a} A flow and go past the limit of {refs}	「{name}」では {a} A が流れ、{refs} の限度を超えます	En «{name}» pasan {a} A y se supera el límite de {refs}
+kicad.said.advice.stop.copper	In «{name}», {a} A flow and the copper does not stand them	「{name}」では {a} A が流れ、銅箔が耐えられません	En «{name}» pasan {a} A y el cobre no los aguanta
+kicad.said.advice.stop.do	Put a fuse of {f} A after {ref}: it carries the {a} A of every day, and this fault is {n} times its rating	{ref} の後に {f} A のヒューズを入れてください。通常の {a} A は流れ、この故障は定格の {n} 倍です	Pon un fusible de {f} A después de {ref}: aguanta los {a} A normales, y este fallo es {n} veces su valor
+kicad.said.advice.stop.limit.do	Limit the current that {ref} gives: a fuse would not open in time	{ref} の出す電流を制限してください。ヒューズでは間に合いません	Limita la corriente que entrega {ref}: un fusible no se abriría a tiempo
+kicad.said.advice.cool	{ref} gets to {c} °C and its limit is {m} °C	{ref} は {c} °C になり、限度は {m} °C です	{ref} llega a {c} °C y su límite es {m} °C
+kicad.said.advice.cool.copper.do	Give it {w} × {h} mm of copper on both faces: it would stay near {c} °C	両面に {w} × {h} mm の銅箔を付けてください。約 {c} °C に収まります	Dale {w} × {h} mm de cobre en las dos caras: se quedaría cerca de {c} °C
+kicad.said.advice.cool.sink.do	Put a heat sink on it: at most {r} K/W from its inside to the air	ヒートシンクを付けてください。内部から空気まで {r} K/W 以下です	Ponle un disipador: como máximo {r} K/W desde su interior hasta el aire
+kicad.said.advice.cool.less.do	Lower its power from {a} to {b} W: it would stay near {c} °C	電力を {a} W から {b} W に下げてください。約 {c} °C に収まります	Baja su potencia de {a} a {b} W: se quedaría cerca de {c} °C
+kicad.said.advice.age	{ref} is at {c} °C because of {by}, {d} mm away	{ref} は {d} mm 離れた {by} のために {c} °C になっています	{ref} está a {c} °C por culpa de {by}, a {d} mm
+kicad.said.advice.age.do	Move it {d} mm, to ({x}, {y}): it would stay near {c} °C and last about {n} times as long	{d} mm 動かして ({x}, {y}) に置いてください。約 {c} °C に収まり、寿命は約 {n} 倍になります	Muévelo {d} mm, a ({x}, {y}): se quedaría cerca de {c} °C y duraría unas {n} veces más
+kicad.said.advice.age.rated.do	Use one for 105 °C	105 °C 品を使ってください	Usa uno de 105 °C
+kicad.said.advice.sense	{ref} would read {k} °C too high because of {by}, {d} mm away	{ref} は {d} mm 離れた {by} のために {k} °C 高く読みます	{ref} marcaría {k} °C de más por culpa de {by}, a {d} mm
+kicad.said.advice.sense.do	Move it {d} mm, to ({x}, {y}): it would read {k} °C too high	{d} mm 動かして ({x}, {y}) に置いてください。誤差は {k} °C になります	Muévelo {d} mm, a ({x}, {y}): marcaría {k} °C de más
+kicad.said.advice.sense.slot.do	Cut a slot in the board between it and {by}, and keep the copper planes away from it	{by} との間の基板にスリットを入れ、ベタ銅箔を離してください	Haz una ranura en la placa entre él y {by}, y aleja de él los planos de cobre
+kicad.said.advice.src.again	Worked out again on this board with the change made	この基板で変更後を再計算した値	Recalculado en esta placa con el cambio hecho
+kicad.said.advice.src.sink	(limit less 10 °C, less the air) over its watts	（限度 − 10 °C − 気温）÷ 電力	(límite menos 10 °C, menos el aire) entre sus vatios
+kicad.said.advice.src.five	5 % of the supply at most: assumed	電源の 5 % まで: 仮定	Como máximo 5 % de la alimentación: supuesto
 onboard.step.hero	Backplane uses your agents to design hardware	Backplaneはあなたのエージェントでハードウェアを設計します	Backplane usa tus agentes para diseñar hardware
 onboard.step.rail.tools	Tools and agents	ツールとエージェント	Herramientas y agentes
 onboard.step.rail.project	Create a project	プロジェクトの作成	Crear un proyecto
@@ -11295,6 +11325,9 @@ gpui.appupdate.progress	{percent}% · {done} of {total} MB	{percent}% · {done} 
     /// gpui.mgmt.start.run.how = {case}: volts, current and LEDs, in 3D
     static func gpui_mgmt_start_run_how(`case`: String) -> String { f("gpui.mgmt.start.run.how", ["case": `case`]) }
 
+    /// gpui.mgmt.advice.more = and {n} more
+    static func gpui_mgmt_advice_more(n: String) -> String { f("gpui.mgmt.advice.more", ["n": n]) }
+
     /// gpui.mgmt.run.slow = {n} times slower
     static func gpui_mgmt_run_slow(n: String) -> String { f("gpui.mgmt.run.slow", ["n": n]) }
 
@@ -12176,6 +12209,69 @@ gpui.appupdate.progress	{percent}% · {done} of {total} MB	{percent}% · {done} 
 
     /// kicad.said.rough = The hottest point moves {n} % when the cells are halved: its temperature is rough
     static func kicad_said_rough(n: String) -> String { f("kicad.said.rough", ["n": n]) }
+
+    /// kicad.said.advice.wide.track = {net} carries {a} A in a track of {w} mm on {layer}, which stands {m} A
+    static func kicad_said_advice_wide_track(net: String, a: String, w: String, layer: String, m: String) -> String { f("kicad.said.advice.wide.track", ["net": net, "a": a, "w": w, "layer": layer, "m": m]) }
+
+    /// kicad.said.advice.wide.track.do = Make that track {w} mm wide
+    static func kicad_said_advice_wide_track_do(w: String) -> String { f("kicad.said.advice.wide.track.do", ["w": w]) }
+
+    /// kicad.said.advice.wide.via = {net} carries {a} A through one via, which stands {m} A
+    static func kicad_said_advice_wide_via(net: String, a: String, m: String) -> String { f("kicad.said.advice.wide.via", ["net": net, "a": a, "m": m]) }
+
+    /// kicad.said.advice.wide.via.do = Put {n} vias side by side there
+    static func kicad_said_advice_wide_via_do(n: String) -> String { f("kicad.said.advice.wide.via.do", ["n": n]) }
+
+    /// kicad.said.advice.lost = {net} loses {v} V of its {u} V on the way to {pad}
+    static func kicad_said_advice_lost(net: String, v: String, u: String, pad: String) -> String { f("kicad.said.advice.lost", ["net": net, "v": v, "u": u, "pad": pad]) }
+
+    /// kicad.said.advice.lost.do = Make its tracks about {n} times as wide, or bring the supply nearer
+    static func kicad_said_advice_lost_do(n: String) -> String { f("kicad.said.advice.lost.do", ["n": n]) }
+
+    /// kicad.said.advice.rate = {ref} meets {v} {unit} in «{name}» and its limit is {m} {unit2}
+    static func kicad_said_advice_rate(ref: String, v: String, unit: String, name: String, m: String, unit2: String) -> String { f("kicad.said.advice.rate", ["ref": ref, "v": v, "unit": unit, "name": name, "m": m, "unit2": unit2]) }
+
+    /// kicad.said.advice.rate.do = Use one for {v} {unit} or more
+    static func kicad_said_advice_rate_do(v: String, unit: String) -> String { f("kicad.said.advice.rate.do", ["v": v, "unit": unit]) }
+
+    /// kicad.said.advice.stop = In «{name}», {a} A flow and go past the limit of {refs}
+    static func kicad_said_advice_stop(name: String, a: String, refs: String) -> String { f("kicad.said.advice.stop", ["name": name, "a": a, "refs": refs]) }
+
+    /// kicad.said.advice.stop.copper = In «{name}», {a} A flow and the copper does not stand them
+    static func kicad_said_advice_stop_copper(name: String, a: String) -> String { f("kicad.said.advice.stop.copper", ["name": name, "a": a]) }
+
+    /// kicad.said.advice.stop.do = Put a fuse of {f} A after {ref}: it carries the {a} A of every day, and this fault is {n} times its rating
+    static func kicad_said_advice_stop_do(f: String, ref: String, a: String, n: String) -> String { f("kicad.said.advice.stop.do", ["f": f, "ref": ref, "a": a, "n": n]) }
+
+    /// kicad.said.advice.stop.limit.do = Limit the current that {ref} gives: a fuse would not open in time
+    static func kicad_said_advice_stop_limit_do(ref: String) -> String { f("kicad.said.advice.stop.limit.do", ["ref": ref]) }
+
+    /// kicad.said.advice.cool = {ref} gets to {c} °C and its limit is {m} °C
+    static func kicad_said_advice_cool(ref: String, c: String, m: String) -> String { f("kicad.said.advice.cool", ["ref": ref, "c": c, "m": m]) }
+
+    /// kicad.said.advice.cool.copper.do = Give it {w} × {h} mm of copper on both faces: it would stay near {c} °C
+    static func kicad_said_advice_cool_copper_do(w: String, h: String, c: String) -> String { f("kicad.said.advice.cool.copper.do", ["w": w, "h": h, "c": c]) }
+
+    /// kicad.said.advice.cool.sink.do = Put a heat sink on it: at most {r} K/W from its inside to the air
+    static func kicad_said_advice_cool_sink_do(r: String) -> String { f("kicad.said.advice.cool.sink.do", ["r": r]) }
+
+    /// kicad.said.advice.cool.less.do = Lower its power from {a} to {b} W: it would stay near {c} °C
+    static func kicad_said_advice_cool_less_do(a: String, b: String, c: String) -> String { f("kicad.said.advice.cool.less.do", ["a": a, "b": b, "c": c]) }
+
+    /// kicad.said.advice.age = {ref} is at {c} °C because of {by}, {d} mm away
+    static func kicad_said_advice_age(ref: String, c: String, by: String, d: String) -> String { f("kicad.said.advice.age", ["ref": ref, "c": c, "by": by, "d": d]) }
+
+    /// kicad.said.advice.age.do = Move it {d} mm, to ({x}, {y}): it would stay near {c} °C and last about {n} times as long
+    static func kicad_said_advice_age_do(d: String, x: String, y: String, c: String, n: String) -> String { f("kicad.said.advice.age.do", ["d": d, "x": x, "y": y, "c": c, "n": n]) }
+
+    /// kicad.said.advice.sense = {ref} would read {k} °C too high because of {by}, {d} mm away
+    static func kicad_said_advice_sense(ref: String, k: String, by: String, d: String) -> String { f("kicad.said.advice.sense", ["ref": ref, "k": k, "by": by, "d": d]) }
+
+    /// kicad.said.advice.sense.do = Move it {d} mm, to ({x}, {y}): it would read {k} °C too high
+    static func kicad_said_advice_sense_do(d: String, x: String, y: String, k: String) -> String { f("kicad.said.advice.sense.do", ["d": d, "x": x, "y": y, "k": k]) }
+
+    /// kicad.said.advice.sense.slot.do = Cut a slot in the board between it and {by}, and keep the copper planes away from it
+    static func kicad_said_advice_sense_slot_do(by: String) -> String { f("kicad.said.advice.sense.slot.do", ["by": by]) }
 
     /// onboard.step.signin.run = Needs sign-in. Run {cmd} in a terminal.
     static func onboard_step_signin_run(cmd: String) -> String { f("onboard.step.signin.run", ["cmd": cmd]) }

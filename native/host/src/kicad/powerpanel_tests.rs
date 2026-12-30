@@ -118,16 +118,19 @@ fn hot(part: &str, tj: f64, over: &str) -> Value { heat_row(&json!({"ref": part}
     assert!(!due(&mut s, "") && !due(&mut s, ""), "no board");
 }
 
+/// The projects shown are the process's, not a hub's: of two tests at once, one's watch would publish the other's panel on its own hub.
+static ONE_HUB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// The panel's value once `ok` holds of it.
 async fn panel(hub: &Arc<Hub>, pro: &str, ok: impl Fn(&Value) -> bool) -> Value {
     let key = mgmt::data_key("power", pro); let mut last = Value::Null;
-    for _ in 0..400 {
+    for _ in 0..1200 {
         if let Some(v) = hub.info_now()[&key].as_str().and_then(|t| serde_json::from_str::<Value>(t).ok()) { if ok(&v) { return v } last = v; }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     panic!("the panel never said it; last: {last}")
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn power_a_question_is_a_row_that_follows_the_board() {
+    let _one = ONE_HUB.lock().await;
     let (home, d) = (crate::plat::tmp::dir("power-home"), crate::plat::tmp::dir("power-proj"));
     let cfg = Cfg { home: home.to_path_buf(), version: "0".into(), commit: "c".into(), listen: "127.0.0.1:0".into(), os: "linux".into(), arch: "x64".into() };
     let hub = Hub::start(cfg, Arc::new(Canned { reply: json!({}) })).await.unwrap();
@@ -206,6 +209,7 @@ async fn panel(hub: &Arc<Hub>, pro: &str, ok: impl Fn(&Value) -> bool) -> Value 
     assert!(answers("/no/board", &[other], &had).is_none(), "other amps are another question");
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn power_the_same_loads_on_an_earlier_version() {
+    let _one = ONE_HUB.lock().await;
     let (home, d) = (crate::plat::tmp::dir("power-home"), crate::plat::tmp::dir("power-git"));
     let cfg = Cfg { home: home.to_path_buf(), version: "0".into(), commit: "c".into(), listen: "127.0.0.1:0".into(), os: "linux".into(), arch: "x64".into() };
     let hub = Hub::start(cfg, Arc::new(Canned { reply: json!({}) })).await.unwrap();

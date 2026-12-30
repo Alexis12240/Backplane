@@ -312,6 +312,19 @@ fn case_rows(pcb: &str, kept: &[Value], sch: &str, had: &Cases) -> Option<(Vec<V
     Some((kept.iter().map(|c| cases::row(c, &made[&case_key(c)], base, c["sch"] != sch)).collect(), made))
 }
 
+/// What to do about what the panel shows (advice.rs). The heat is that of the circuit as it should be when a case has it, else of the watts asked
+/// about. None: the file is not a finished board.
+fn advised(pcb: &str, nets: &[Value], rows: &[Value], warm: &Warm, kept: &[Value], made: &Cases) -> Option<Value> {
+    let bytes = std::fs::read(pcb).ok()?;
+    let b = extract::pcb(&bytes)?;
+    let base = kept.iter().find(|c| c["fault"].as_array().is_none_or(|f| f.is_empty())).filter(|c| rows.iter().any(|r| r["case"] == c["case"] && r["stale"] != true));
+    let ask = match base.and_then(|c| Some((c, made.get(&case_key(c))?))) {
+        Some((c, m)) => { let (parts, copper) = cases::heat(c, m); let a = &warm.ask; thermal::Ask { ambient_c: a.ambient_c, parts, copper, left_out: vec![], limits: a.limits.clone(), sizes: a.sizes.clone() } }
+        None => { let a = &warm.ask; thermal::Ask { ambient_c: a.ambient_c, parts: a.parts.clone(), copper: a.copper.clone(), left_out: vec![], limits: a.limits.clone(), sizes: a.sizes.clone() } }
+    };
+    let heat = thermal::advice::advise(&bytes, &b, &ask).unwrap_or_else(|e| { eprintln!("power: the heat's advice: {e}"); vec![] });
+    Some(super::advice::rows(&b, nets, rows, heat))
+}
 /// The sizes as text, in order: what the temperature was worked out with.
 fn told(sizes: &HashMap<String, thermal::bodies::Size>) -> String { let mut v: Vec<String> = sizes.iter().map(|(r, s)| format!("{r} {:.2} {:.2} {:.2} {:.1}", s.sides.0, s.sides.1, s.high, s.volume)).collect(); v.sort(); v.join(",") }
 /// What the film of a run is of: the board as it stands and the case. Not the temperature, which is worked out anew as the parts' models are read.
@@ -421,7 +434,7 @@ static SHOWN: OnceLock<Mutex<HashMap<String, Shown>>> = OnceLock::new();
 fn shown() -> &'static Mutex<HashMap<String, Shown>> { SHOWN.get_or_init(Default::default) }
 /// Each project's questions as last worked out, and the stamp of the board they are of: the maps are made with the rows, so a press draws one at once.
 #[derive(Clone, Default)]
-struct Worked { stamp: String, made: Made, warm: Warm, kept: Vec<Value>, cases: Cases, then: Then, /** the nets have been published */ begun: bool }
+struct Worked { stamp: String, made: Made, warm: Warm, kept: Vec<Value>, cases: Cases, then: Then, /** what to do about it all, and what it rests on; none while it is only known to be wanted */ advice: Option<(String, Option<Value>)>, /** the nets have been published */ begun: bool }
 /// The board's temperature as last worked out: what it was worked out from, what the panel says of it, and its map as JSON text.
 #[derive(Clone, Default)]
 struct Warm { of: String, row: Value, map: Option<Arc<String>>, ask: Arc<thermal::Ask>, /** how it warms, once asked for: the board's own, and in a case by what the case rests on */ films: HashMap<String, Arc<String>> }
@@ -474,13 +487,14 @@ async fn publish(hub: &Arc<Hub>, pro: &str) {
         let (home, p, cli, was) = (home.clone(), p.clone(), cli.clone(), was.clone());
         let made = reach::apart(super::canonical::folder_of(pro), move || work(home, p, cli, was)).await;
         let Ok(Some((now, v))) = made else { return };
-        let whole = v["cases"]["working"].is_null();
+        let whole = v["cases"]["working"].is_null() && v["advice"]["working"].is_null();
         if mgmt::publish(hub, "power", pro, v).await && whole { if let Some(s) = shown().lock().unwrap().get_mut(pro) { s.done = now } }
         if whole { return }
     }
 }
 /// What `publish` publishes and what it is of; None when that is out already (`was`) or the board is being saved. The first time, the nets and
-/// the parts come before the cases, which take far longer: `cases.working` says how many are to come, and the next call works them out.
+/// the parts come before the cases, which take far longer: `cases.working` says how many are to come, and the next call works them out. What to do
+/// about it all comes last, in a call of its own (`advice.working`): it works the board's heat out several times over.
 async fn work(home: PathBuf, pro: String, cli: String, was: String) -> Option<(String, Value)> {
     let (h, p) = (home.clone(), pro.clone());
     let (all, (pcb, stamp, stamps)) = reach::blocking(move || (all_kept(&h, &p), stamps(&p))).await;
@@ -519,7 +533,18 @@ async fn work(home: PathBuf, pro: String, cli: String, was: String) -> Option<(S
         for r in v["cases"]["rows"].as_array_mut().into_iter().flatten() { if r["run"].is_object() { if let Some(c) = kept.iter().find(|c| c["case"] == r["case"]) { r["run"]["of"] = run_of(&stamp, c); } } }
         if later { v["cases"]["working"] = json!(kept.len()) }
         if !pcb.is_empty() { v["starts"] = starts(&v) }
-        worked().lock().unwrap().insert(p, Worked { stamp, made, warm, kept: if later { vec![] } else { kept }, cases, then: old.unwrap_or_default(), begun: true });
+        let rows = |k: &str| v[k]["rows"].as_array().cloned().unwrap_or_default();
+        let (nets, sim) = (v["rows"].as_array().cloned().unwrap_or_default(), rows("cases"));
+        let advice = if pcb.is_empty() || later || nets.is_empty() && sim.is_empty() && warm.map.is_none() { None } else {
+            let rest = ks::digest(&json!([nets, sim, warm.of]).to_string());
+            match had.advice {
+                Some((of, Some(a))) if of == rest => Some((rest, Some(a))),
+                Some((of, None)) if of == rest => { let a = advised(&pcb, &nets, &sim, &warm, &kept, &cases)?; Some((rest, Some(a))) }
+                _ => Some((rest, None)),
+            }
+        };
+        if let Some((_, a)) = &advice { v["advice"] = a.clone().unwrap_or_else(|| json!({"working": true})) }
+        worked().lock().unwrap().insert(p, Worked { stamp, made, advice, warm, kept: if later { vec![] } else { kept }, cases, then: old.unwrap_or_default(), begun: true });
         Some((now, v))
     }).await
 }

@@ -2034,6 +2034,9 @@ body.bp-resizing iframe {
 .bp-power-start-words { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .bp-power-start-words > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bp-power-start-under { font-size: 11px; }
+.bp-power-advice { display: flex; align-items: flex-start; gap: 10px; padding: 6px 10px; background: var(--panel); border: 1px solid var(--line); }
+.bp-power-advice > .bp-power-start-words { text-align: left; background: none; border: 0; padding: 0; }
+.bp-power-advice > .bp-power-start-words > span { white-space: normal; }
 .bp-power-start-under:not([class*="bp-tone-"]) { color: var(--dim); }
 .bp-power-against { display: flex; gap: 8px; align-items: baseline; }
 .bp-power-against > .bp-mgmt-flex1 { white-space: normal; }

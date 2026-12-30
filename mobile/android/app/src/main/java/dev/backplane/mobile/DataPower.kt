@@ -196,6 +196,22 @@ internal fun PowerPanel() {
                 }
             }
         }
+        // what to improve: a press shows where, the button asks the agent to do it
+        d.optJSONObject("advice")?.let { a -> val all = Mgmt.objs(a.optJSONArray("rows"))
+            item(key = "advice") {
+                Head(Msg.gpui_mgmt_advice_title)
+                if (all.isEmpty()) Say(if (a.optBoolean("working")) Msg.gpui_mgmt_advice_working else Msg.gpui_mgmt_advice_none, dfaint)
+                all.forEach { r -> val of = if (Power.str(r, "ref").isNotEmpty()) "ref" else "net"
+                    Press(false, "mgmt.advice.${Power.str(r, "id")}", { if (Power.str(r, of).isNotEmpty()) run { DataClient.powerCall("show", of, Power.str(r, of)) } }) {
+                        DText(Tr.t(Power.str(r, "say")), ink(Power.str(r, "tone"), dcs.onSurfaceVariant), 12)
+                        DText(Tr.t(Power.str(r, "do")), dcs.onSurface, 14)
+                        DText(Tr.t(Power.str(r, "source")), dfaint, 11)
+                        DBtn(Msg.gpui_mgmt_power_ask, false, modifier = Modifier.testTag("mgmt.advice.ask.${Power.str(r, "id")}"), small = true) { ask(Power.str(r, "ask")) }
+                    }
+                }
+                if (a.optInt("more") > 0) Say(Msg.gpui_mgmt_advice_more(a.optInt("more")), dfaint)
+            }
+        }
         item(key = "top") {
             Head(Msg.gpui_mgmt_power_nets(rows.size + d.optInt("more"))) {
                 DBtn(Msg.gpui_mgmt_power_compare, picking || against != null, modifier = Modifier.testTag("mgmt.power.compare"), small = true) {

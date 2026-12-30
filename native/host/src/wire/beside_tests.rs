@@ -61,7 +61,7 @@ impl T {
     assert_eq!(of(Write), "git.act git.hunk git.revert project.push mgmt.models.set mgmt.models.fill mgmt.models.turn mgmt.models.back");
     assert_eq!(of(Side), "review.checks onboard.connect");
     assert_eq!(of(Repo), "git.status git.diff git.review history.refs history.resolve history.steps files.git files.list");
-    assert_eq!(of(Read), "files.video pdf.page fab.look mgmt.bom.alts mgmt.bom.recheck mgmt.power.film project.home thread.btw");
+    assert_eq!(of(Read), "files.video pdf.page fab.look mgmt.bom.alts mgmt.bom.recheck mgmt.power.film mgmt.power.run project.home thread.btw");
     assert_eq!(of(Post), "bots.post");
     assert!(!LIST.iter().any(|l| always(l.0)));
 }

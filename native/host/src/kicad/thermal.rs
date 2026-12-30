@@ -11,6 +11,8 @@ use std::collections::HashMap;
 #[path = "thermal_parts.rs"]
 pub mod bodies;
 use bodies::{Faces, Part, Size, Skin, TALL};
+#[path = "thermal_advice.rs"]
+pub mod advice;
 
 /// Watts per metre and kelvin: copper foil, and the laminate along the board and through it (glass and epoxy).
 const K_CU: f64 = 390.0;

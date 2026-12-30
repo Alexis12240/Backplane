@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "totalAssetGzipBytes": 1014568,
+  "totalAssetGzipBytes": 1016720,
   "styleTokensSha256": "298560e2f18ea0144fb2db50a7856924a4b3b6b25854ca5ae7240228c1c85836",
   "i18nKeys": [
     "action.reason.cancelled.by.system",
@@ -248,6 +248,10 @@
     "gpui.mech.state.stale",
     "gpui.mech.used.in",
     "gpui.mech.usedin",
+    "gpui.mgmt.advice.more",
+    "gpui.mgmt.advice.none",
+    "gpui.mgmt.advice.title",
+    "gpui.mgmt.advice.working",
     "gpui.mgmt.bom.alts",
     "gpui.mgmt.bom.alts.filter.ph",
     "gpui.mgmt.bom.alts.looking",
@@ -616,6 +620,32 @@
     "ios.alerts.allow",
     "ios.effort.xhigh",
     "ios.sub.title",
+    "kicad.said.advice.age",
+    "kicad.said.advice.age.do",
+    "kicad.said.advice.age.rated.do",
+    "kicad.said.advice.cool",
+    "kicad.said.advice.cool.copper.do",
+    "kicad.said.advice.cool.less.do",
+    "kicad.said.advice.cool.sink.do",
+    "kicad.said.advice.lost",
+    "kicad.said.advice.lost.do",
+    "kicad.said.advice.rate",
+    "kicad.said.advice.rate.do",
+    "kicad.said.advice.rate.least.do",
+    "kicad.said.advice.sense",
+    "kicad.said.advice.sense.do",
+    "kicad.said.advice.sense.slot.do",
+    "kicad.said.advice.src.again",
+    "kicad.said.advice.src.five",
+    "kicad.said.advice.src.sink",
+    "kicad.said.advice.stop",
+    "kicad.said.advice.stop.copper",
+    "kicad.said.advice.stop.do",
+    "kicad.said.advice.stop.limit.do",
+    "kicad.said.advice.wide.track",
+    "kicad.said.advice.wide.track.do",
+    "kicad.said.advice.wide.via",
+    "kicad.said.advice.wide.via.do",
     "kicad.said.big",
     "kicad.said.both",
     "kicad.said.custom",
@@ -1498,7 +1528,7 @@
     "web.voice.limit",
     "web.voice.tail"
   ],
-  "i18nSubsetSha256": "c7637cebdfbd3c1c60a4f0ba7d68ec9e0605dc378b7538f2fb9636322e5f6785",
+  "i18nSubsetSha256": "f9f7469c680d63c5eb3af848f8ad9dac98f3b7cab5a60f77614fa2a72c400913",
   "inputs": {
     "web/src/accounts-model.ts": "90e0cef39ec4d41aac6948623a1ebca0970348d1529e62d54fb10e9320d442b9",
     "web/src/accounts.ts": "381dca3102706c5a6a87a7abdf2184a4e2ff7a384fe10d604a3320331bba97f5",
@@ -1560,8 +1590,8 @@
     "web/src/message-delete.ts": "ae70b4cbcf4238b7d6074ee5875e43ab4028e928b524d911fcbad53d398c7489",
     "web/src/methods.ts": "810658b4e2f5033374695b777a72e6b849d8f1621c1340421f32cc7313fb3052",
     "web/src/mgmt-lazy.ts": "27b5732cc5b2ce790e33d839ed62eda0787d05163713898097611283ad210942",
-    "web/src/mgmt-model.ts": "c825766761da23053e4b8eeda66beae96090e5bdbf673ff943cc03e5f08df454",
-    "web/src/mgmt.ts": "c79a921d27c700894032c27fd5f1cd0d68258d7acbb67a8c1391d3f7c68d1763",
+    "web/src/mgmt-model.ts": "5370e552ce9532e86cdee0439291c06e2844eb10144a8300f664a8effe962330",
+    "web/src/mgmt.ts": "8a84043f576d7b41855906ac68a65ffd4feb2ca91b653cba84385a8e36d4ed1d",
     "web/src/model-picker-model.ts": "42f91d56a23da81c5caae40e37867887e6ed8e594eedcd7f3ebd75f36819b4df",
     "web/src/notify-model.ts": "49f5e192258a481ef434b7800f4507d7dea6625825fd6453c4b0d7b2f510eafd",
     "web/src/notify-sound.ts": "e6a51bd4a2feb4dbade796d8ecc9511bce23181082a455a7b505b978709f12bd",
@@ -1594,7 +1624,7 @@
     "web/src/sent-once.ts": "0a141324f1040a79662c380c7547156d2d3619718e1e6c17561625e1563fb42c",
     "web/src/settings-model.ts": "7c9643f33d370c091917b3e040df58c6a761016d23dcdd83bddd569b23aa61d3",
     "web/src/settings.ts": "974b6ff3b300046c9959186909135f7993e059147e7f5b0493dbfb8993b15dfb",
-    "web/src/shell.css": "bc62bd79d1aac3c9c4143073da4d24770df66d55bfc0ce785cd2c9e36ac69a32",
+    "web/src/shell.css": "4a443b4a64d9b8348355f656b7b26ceb63d2bf5c5cb203f5c0e63e57298843ce",
     "web/src/sidebar-lifecycle.css": "cf97dc37e3c0bd3906fcc3c3dc346e2eac0ce69466cffe2820d86097bc8de067",
     "web/src/sidebar-save.ts": "4f0e628b1e60f5bb8f745537916c7a1e56e0d074f206dc6f8d3872bab8608ba9",
     "web/src/sidebar.ts": "48220f11021a57d88c9ab3bbb404cccd97326ba300100b37fbcce8d2330dfcad",
@@ -1705,9 +1735,9 @@
   },
   "outputs": {
     "assets/app.js": {
-      "bytes": 1020148,
-      "gzipBytes": 306453,
-      "sha256": "55743ecc4009a21d24f83049586caf10cf76df55b037cc3fddb84133048c9fde"
+      "bytes": 1026551,
+      "gzipBytes": 308311,
+      "sha256": "d2dd68ad47cf35e868ab874cf0bb8dedbd996a95d106469e2f6ffc4fc34bf8a1"
     },
     "assets/bp-wasm-core.wasm": {
       "bytes": 1399627,
@@ -1745,9 +1775,9 @@
       "sha256": "3331522417874df5c36db14a52a5565c55c208d89f0e7e174570d40e6d792f2a"
     },
     "assets/mgmt.js": {
-      "bytes": 153688,
-      "gzipBytes": 42312,
-      "sha256": "f1f5339f48ad2b7a9d40a9a41fa8004df7836bb538a28ab9dc848539f70b6528"
+      "bytes": 154967,
+      "gzipBytes": 42566,
+      "sha256": "683d6f6373d71acbb17cb17c034aaf4e5707cd8d438b5c3eed640a4291aa9c1a"
     },
     "assets/notify.mp3": {
       "bytes": 12581,
@@ -1765,9 +1795,9 @@
       "sha256": "f990ed91c6df947cde176b53484b35265448db57458881a4c396d720da154d13"
     },
     "assets/style.css": {
-      "bytes": 286349,
-      "gzipBytes": 48529,
-      "sha256": "2f9ead9407e6b2e11cce6be5da77bd7d8dee1ada056f3dfe0bb60b12492b9e23"
+      "bytes": 286634,
+      "gzipBytes": 48569,
+      "sha256": "076c24a1151f2fef31f14376d8a6b0a2b3f6d5608d106f0f15aa4c230a826a98"
     },
     "assets/terminal.js": {
       "bytes": 309329,

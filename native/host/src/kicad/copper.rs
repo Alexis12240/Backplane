@@ -144,6 +144,21 @@ fn limit(w: f64, t: f64, inner: bool) -> f64 {
     if inner { i2221 / 2.0 } else { i2221.min((RISE * w.powf(1.15) * t / 215.3).sqrt()) }
 }
 
+/// What gives an overloaded track or via the copper it lacks: how wide the track must be, or how many vias side by side; and where it is, mm.
+pub enum Remedy { Wider { layer: String, now: f64, then: f64, at: [f64; 2] }, Vias { count: usize, at: [f64; 2] } }
+/// `what` as an `Item` names it, with its amps and its limit. None for anything else.
+pub fn remedy(b: &Pcb, what: &str, amps: f64, limited: f64) -> Option<Remedy> {
+    let (&(kind, id), _) = b.what.iter().filter(|w| w.1 == what && w.0.0 < 2).min_by_key(|w| w.0)?;
+    let mm = |x: i128| x as f64 / 1e6;
+    if kind == 1 { let i = b.model.board.vias.iter().position(|v| v.id == id)?; let v = &b.model.board.vias[i]; return Some(Remedy::Vias { count: (amps / limited).ceil().max(2.0) as usize, at: [mm(v.c.x), mm(v.c.y)] }) }
+    let t = b.raw_tracks.iter().find(|t| t.id == id)?;
+    let thick = layers(b, &mut vec![]).0[t.layer];
+    let stands = |w: f64| limit(w * 1e6, thick, t.layer != 0 && t.layer + 1 != b.layers.len());
+    // to the next twentieth of a millimetre
+    let then = (1..=2000).map(|k| k as f64 * 0.05).find(|w| stands(*w) >= amps)?;
+    Some(Remedy::Wider { layer: b.layers[t.layer].clone(), now: mm(t.w), then, at: [mm((t.a.x + t.b.x) / 2), mm((t.a.y + t.b.y) / 2)] })
+}
+
 fn plane_name(net: &str, layer: &str) -> String { format!("zone fill [{net}] on {layer}") }
 
 // ---- plane geometry

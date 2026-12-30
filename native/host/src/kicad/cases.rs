@@ -165,12 +165,14 @@ pub(super) fn amps(case: &Value, r: &str) -> f64 {
 }
 /// The parts the simulation had.
 pub(super) fn refs(case: &Value) -> BTreeSet<String> { list(case, "pads").filter_map(|p| p[0].as_str()).map(|p| part(p).to_string()).collect() }
+/// A connector, by its reference (IEEE 315: J and P; CN and TB in common use): what it takes in goes on to what is plugged there, and does not heat it.
+fn passes_on(r: &str) -> bool { let at = r.find(|c: char| c.is_ascii_digit()).unwrap_or(r.len()); matches!(&r[..at], "J" | "P" | "CN" | "TB") }
 /// What heats the board in a case: the watts each part turns into heat (a part that gives power has none), and what each net loses in its copper. Of a
 /// circuit that runs, each part's mean over the stretch simulated, as if it went on so; the copper's loss stays that of the instant the most flows at.
 pub(super) fn heat(case: &Value, r: &Solved) -> (Vec<(String, f64)>, Vec<super::thermal::Spot>) {
     let spots = r.nets.iter().filter_map(|n| n.1.as_ref().ok()?.1.as_ref()).flat_map(|f| f.spots(super::thermal::FINEST)).collect();
     let mean = &case["run"]["watts"];
-    (parts(case).into_iter().map(|p| { let w = if mean.is_object() { mean[&p.0].as_f64().unwrap_or(0.0) } else { p.2 }; (p.0, w) }).filter(|p| p.1 > 1e-6).collect(), spots)
+    (parts(case).into_iter().map(|p| { let w = if mean.is_object() { mean[&p.0].as_f64().unwrap_or(0.0) } else { p.2 }; (p.0, w) }).filter(|p| p.1 > 1e-6 && !passes_on(&p.0)).collect(), spots)
 }
 /// A limit read against the case: {what, unit, value, least?, most, source, over}. None when the case has nothing of it.
 fn judge(case: &Value, parts: &[(String, f64, f64)], l: &Value) -> Option<Value> {

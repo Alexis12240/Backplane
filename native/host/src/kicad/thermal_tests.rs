@@ -258,3 +258,18 @@ fn with(parts: Vec<Part>) -> Body { Body { parts, ..solid(20.0, 20.0) } }
     assert!(!melted && at.len() == FRAMES);
     near(frames.last().unwrap().top(), last, 0.02, "steady");
 }
+/// A regulator on a bare board, a capacitor and a sensor beside it: each is told what helps, and the board worked out again says that it does.
+#[test] fn thermal_advice_is_worth_what_it_says() {
+    let at = |kind: Kind, name: &str, x: f64, watts: f64| { let mut p = part(kind, watts); p.name = name.into(); let d = [x - 10.0, 10.0]; for q in &mut p.base { q[0] += d[0]; q[1] += d[1] } p.ways[0].at = [x, 20.0]; p.ways[0].wk = 0.2; p };
+    let bare = |parts: Vec<Part>| { let mut b = solid(100.0, 40.0); for c in &mut b.copper { *c = vec![] } b.parts = parts; b };
+    let ask = Ask { ambient_c: Some(25.0), parts: vec![("U1".into(), 1.5)], ..Default::default() };
+    let said = |b: Body, ask: &Ask, sensors: &[String]| advice::advise_for_test(b, ask, sensors);
+    let all = said(bare(vec![at(Kind::Power, "U1", 40.0, 1.5), at(Kind::Electrolytic, "C1", 29.0, 0.0), at(Kind::Chip, "U2", 51.0, 0.0)]), &Ask { limits: vec![("U1".into(), 60.0)], ..ask }, &["U2".to_string()]);
+    let of = |k: &str| all.iter().find(|a| a["kind"] == k).unwrap_or_else(|| panic!("no {k}: {all:?}"));
+    assert!(of("cool")["say"].as_str().unwrap().ends_with("its limit is 60 °C"), "{all:?}");
+    assert!(of("sense")["say"].as_str().unwrap().contains("because of U1, 11 mm away"), "{all:?}");
+    assert!(of("sense")["do"].as_str().unwrap().starts_with("Move it"), "{all:?}");
+    // nothing warm, nothing to say
+    assert!(said(bare(vec![at(Kind::Power, "U1", 20.0, 0.01), at(Kind::Electrolytic, "C1", 32.0, 0.0)]), &Ask { ambient_c: Some(25.0), parts: vec![("U1".into(), 0.01)], ..Default::default() }, &[]).is_empty());
+    assert!(advice::senses("SHT40-AD1B", "") && advice::senses("x", "Sensor_Humidity:Sensirion_DFN-4") && !advice::senses("LM358", "Package_SO:SOIC-8"));
+}

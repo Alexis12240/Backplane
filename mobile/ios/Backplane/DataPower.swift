@@ -223,6 +223,7 @@ struct DataPowerPanel: View {
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 starts(d)
+                if let a = Power.obj(d, "advice") { advice(a) }
                 Head(title: Tr.gpui_mgmt_power_nets(n: rows.count + Power.int(d, "more"))) {
                     Button(Tr.k("gpui.mgmt.power.compare")) {
                         picking.toggle()
@@ -260,6 +261,22 @@ struct DataPowerPanel: View {
                     .foregroundStyle(ready ? ink(Power.str(s.o, "tone"), BackplaneDesign.dim) : BackplaneDesign.faint)
             }
         }
+    }
+    /// What to improve: a press shows where, the button asks the agent to do it.
+    @ViewBuilder private func advice(_ a: JObject) -> some View {
+        let all = items(Power.objs(a, "rows"), "id")
+        Head(title: Tr.k("gpui.mgmt.advice.title")) { EmptyView() }
+        if all.isEmpty { Say(Tr.k((a["working"] as? Bool) == true ? "gpui.mgmt.advice.working" : "gpui.mgmt.advice.none"), BackplaneDesign.faint) }
+        ForEach(all) { r in
+            let of = Power.str(r.o, "ref").isEmpty ? "net" : "ref"
+            Press(on: false, id: "mgmt.advice.\(r.id)", act: { if !Power.str(r.o, of).isEmpty { call("show", of, Power.str(r.o, of)) } }) {
+                Text(streamed(Tr.t(Power.str(r.o, "say")))).dui(12).multilineTextAlignment(.leading).foregroundStyle(ink(Power.str(r.o, "tone"), BackplaneDesign.dim))
+                Text(streamed(Tr.t(Power.str(r.o, "do")))).dui(14).multilineTextAlignment(.leading).foregroundStyle(BackplaneDesign.text)
+                Text(streamed(Tr.t(Power.str(r.o, "source")))).dui(11).multilineTextAlignment(.leading).foregroundStyle(BackplaneDesign.faint)
+            }
+            asks(r.o, "mgmt.advice.ask.\(r.id)").padding(.horizontal, 12).padding(.vertical, 6)
+        }
+        if Power.int(a, "more") > 0 { Say(Tr.gpui_mgmt_advice_more(n: Power.int(a, "more")), BackplaneDesign.faint) }
     }
     /// The one pressed too early.
     private func startNext(_ d: JObject) {

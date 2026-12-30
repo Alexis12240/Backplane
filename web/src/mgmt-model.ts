@@ -439,6 +439,8 @@ export interface PowerInfo {
   badge?: { n?: number; tone?: string };
   /** What the panel offers first: each simulation there is to see. */
   starts?: PowerStart[];
+  /** What to improve, the worst first (docs/kicad-advice.md); `working` while the hub looks. */
+  advice?: PowerAdvice;
   board?: string;
   ask?: string;
   more?: number;
@@ -453,6 +455,12 @@ export interface PowerInfo {
 /** A simulation to look at, or to ask the agent for (native/host/src/kicad/powerpanel.rs, `starts`). */
 /** The entries this page can show: a board at work ("run") is played by the desktop's renderer alone, and a newer hub may tell of others. */
 export const shownStarts = (all: PowerStart[] | undefined): PowerStart[] => (all ?? []).filter((s) => ["fault", "voltage", "current", "heat", "film"].includes(s.id));
+/** What is wrong (`say`), what to do (`do`) and by which source; `ask` is the request for the agent. */
+export interface PowerAdvice {
+  working?: boolean;
+  more?: number;
+  rows?: { id: string; kind: string; ref?: string; net?: string; case?: string; at?: [number, number]; tone: "bad" | "warn"; say: string; do: string; source: string; ask: string }[];
+}
 export interface PowerStart {
   id: "fault" | "voltage" | "current" | "heat" | "film";
   state: "ready" | "ask" | "working";
