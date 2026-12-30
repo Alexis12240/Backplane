@@ -110,6 +110,7 @@ run solidcraft-web-policy SolidCraftWebPolicyTests.swift "" SolidCraftWebPolicy.
 run thread-scroll-logic ThreadScrollLogicTests.swift "" ThreadScrollLogic.swift
 run connect-lifecycle ConnectLifecycleTests.swift "" ConnectLifecycle.swift
 run settings-model SettingsModelTests.swift "" SettingsModel.swift
+run power-model PowerModelTests.swift "" PowerModel.swift ../Shared/Tr.swift ../Shared/TrCatalog.swift
 run live-paras LiveParasTests.swift "" LiveParas.swift
 run spoken-answer SpokenAnswerTests.swift "" SpokenAnswer.swift ../Shared/Glance.swift ../Shared/Tr.swift ../Shared/TrCatalog.swift
 run spoken-turn SpokenTurnTests.swift "" SpokenTurn.swift SpokenAnswer.swift ../Shared/Glance.swift ../Shared/Tr.swift ../Shared/TrCatalog.swift

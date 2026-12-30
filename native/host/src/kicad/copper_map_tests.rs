@@ -62,7 +62,7 @@ fn painted(m: &Value, l: usize, k: usize) -> f64 {
     assert_eq!(m["layers"][0]["steps"].as_array().unwrap().iter().map(|s| s[0].as_u64().unwrap()).collect::<Vec<_>>(), [step_of(&at, want / 2.0) as u64, FINE as u64 - 1], "57 and 114 A/mm²");
     assert_eq!(m["marks"][2], json!({"at": [15000, 0], "peak": m["peak"], "layer": 12}));
 }
-#[test] fn map_a_plane_is_painted_whole_and_each_step_over_the_one_below() {
+#[test] fn map_a_plane_is_painted_whole_and_each_step_runs_on_under_the_next() {
     // a 20 x 4 mm bar of plane with a 2 mm hole in it, fed across its ends
     let hole: Vec<(f64, f64)> = (0..=24).map(|i| { let t = std::f64::consts::TAU * i as f64 / 24.0; (10.0 + t.sin(), t.cos()) }).collect();
     let mut ring = vec![(0.0, -2.0), (20.0, -2.0), (20.0, 2.0), (10.0, 2.0)];
@@ -74,7 +74,10 @@ fn painted(m: &Value, l: usize, k: usize) -> f64 {
     let steps = v["steps"].as_array().unwrap().len();
     let areas: Vec<f64> = (0..steps).map(|k| painted(&v, 0, k)).collect();
     assert!(areas[0] > 78.0 - holed && areas[0] < 84.0 - holed, "{areas:?}");
-    assert!(areas[..FINE - 1].windows(2).all(|w| w[1] < w[0]), "each step is within the one below (the last is also the feed's own copper): {areas:?}");
+    // a step away from the ends and the hole takes in UNDER of the 64 equal parts of the way
+    let even = 78.0 / FINE as f64 * UNDER as f64;
+    assert!([8, 12, 50, 54].iter().all(|k| areas[*k] > even * 0.5 && areas[*k] < even * 1.5), "each step runs on under the next few, {even} mm²: {areas:?}");
+    assert!((1..FINE - UNDER).all(|k| areas[k] > 0.0 && areas[k] < areas[0] / 4.0), "{areas:?}");
     // the current: 2 A over 4 mm of 35 um away from the hole and the ends, more than twice that beside the hole
     let (p, far) = (&f.sheets[0], 2.0 / (4.0 * 0.035));
     let most = |x0: f64, x1: f64| p.sheet.tris.iter().zip(densities(p)).filter(|(t, _)| t.iter().all(|i| { let x = p.sheet.pts[*i as usize][0]; x0 < x && x < x1 })).map(|(_, d)| d.1).fold(0.0, f64::max);
@@ -84,6 +87,19 @@ fn painted(m: &Value, l: usize, k: usize) -> f64 {
     let first = painted(&c, 0, c["steps"].as_array().unwrap().iter().position(|s| s.as_f64() >= Some(20.0)).unwrap());
     assert!(first > 1.0 && first < 40.0, "a part of it is over 20 A/mm²: {first}");
     assert!(drops[0] > 2.0 * ohms(20e6, 4e6 * 35e3, 20.0));
+}
+#[test] fn map_a_band_of_a_plane_is_what_lies_between_its_ends() {
+    let b = board(20.0, &[track(0.0, -2.0, 0.0, 2.0, 0.2), track(20.0, -2.0, 20.0, 2.0, 0.2), pour(&[(0.0, -2.0), (20.0, -2.0), (20.0, 2.0), (0.0, 2.0)])].concat());
+    let (_, f) = field(&b, 2.0);
+    let p = &f.sheets[0];
+    let (edges, on) = (sides(&p.sheet.tris), (0..p.sheet.tris.len() as u32).collect::<Vec<_>>());
+    let area = |from: f64, to: f64| between(p, &edges, &p.volts, &on, (from, to)).iter().map(|r| area2(r)).sum::<f64>().abs() / 2.0;
+    let (all, top) = (area(f64::NEG_INFINITY, f64::INFINITY), p.volts.iter().fold(0.0, |a: f64, b| a.max(*b)));
+    // however it is cut, inside one triangle or over many, the parts are the whole
+    for n in [2, 7, 64, 5000] {
+        let sum: f64 = (0..=n).map(|k| area(if k == 0 { f64::NEG_INFINITY } else { top * k as f64 / n as f64 }, if k == n { f64::INFINITY } else { top * (k + 1) as f64 / n as f64 })).sum();
+        assert!((sum / all - 1.0).abs() < 1e-6, "{n}: {sum} of {all}");
+    }
 }
 #[test] fn map_copper_the_source_does_not_reach_is_left_out() {
     let far = [track(0.0, 0.0, 10.0, 0.0, 0.5), track(0.0, 5.0, 10.0, 5.0, 0.5)].concat();

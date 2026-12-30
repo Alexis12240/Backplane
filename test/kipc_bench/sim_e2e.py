@@ -215,9 +215,44 @@ def task_stop(t):
     t0 = time.time(); e = t.err([{"run": ".op", "signals": ["out"]}])
     t.ok("after the interrupt the simulator is free: an operating point is answered at once", not e and abs(t.last["results"][0]["run"]["values"]["V(/out)"] - 5) < 1e-6 and time.time() - t0 < 10, e or t.last)
 SLOW = [("V1", "dc 5", ["in", "GND"], None, None), ("R1", "1k", ["in", "out"], None, None), ("C1", "1u", ["out", "GND"], None, None)]
+# The kicad-sim skill's fault recipes (deploy/skills/kicad-sim/references/faults.md), run as they are written there on the circuit they
+# are written for, the numbers against the circuit solved here; with U1, a regulator with no model, every one of them says so and gives no number.
+FAULT = [("V1", "12", ["VIN", "GND"], None, {"Sim.Device": "V", "Sim.Type": "DC", "Sim.Params": "dc=12"}), ("R1", "0.1", ["VIN", "A"], None, None),
+         ("D1", "Schottky", ["A", "VBUS"], None, {"Sim.Device": "D", "Sim.Params": "is=1u n=1 rs=0.05 bv=40", "Sim.Pins": "1=A 2=K"}), ("C1", "100u", ["VBUS", "GND"], None, None), ("R2", "24", ["VBUS", "GND"], None, None)]
+def recipes():
+    import re
+    return {n: json.loads(b) for n, b in re.findall(r"```json recipe=(\S+)\n(.*?)```", open(f"{HERE}/../../deploy/skills/kicad-sim/references/faults.md").read(), re.S)}
+def fault_bus(extra=0.0, short=None):
+    """(VBUS, the supply's current) with `extra` amperes or a short of so many ohms on the net: V1, R1 and D1 (its rs in series) into the load"""
+    lo, hi = 0.0, 200.0; vbus = lambda i: 12 - i * 0.15 - 8.617333e-5 * 300.15 * math.log(1 + i / 1e-6)
+    for _ in range(200):
+        i = (lo + hi) / 2; v = vbus(i); lo, hi = (i, hi) if v / 24 + extra + (v / short if short else 0) > i else (lo, i)
+    return vbus(lo), lo
+def task_fault(t):
+    rec = recipes(); before = open(t.sch).read(); done = []
+    def go(name): done.append(name); return t.sim(rec[name])["results"][0]
+    def num(run, name): return next(v for k, v in run["values"].items() if k.lower().replace("/", "") == name.lower())
+    m = go("models")["models"]; t.ok("fault: every part has a model", m["problems"] == 0 and m["parts"] == [], m)
+    v0, i0 = fault_bus(); run = go("healthy")["run"]; t.near("healthy: V(VBUS)", num(run, "V(VBUS)"), v0, rel=1e-3); t.near("healthy: the supply's current", num(run, "I(R1)"), i0, rel=2e-3)
+    vs, i_s = fault_bus(short=0.01); run = go("short")["run"]; t.near("short: V(VBUS)", num(run, "V(VBUS)"), vs, rel=5e-3); t.near("short: the supply's current", num(run, "I(R1)"), i_s, rel=5e-3); t.near("short: the fault's current", num(run, "I(vflt)"), vs / 0.01, rel=5e-3)
+    ms = go("short-in-time")["run"]["measures"]; t.near("short in time: before", ms["before"], v0, rel=1e-3); t.near("short in time: after", ms["after"], vs, rel=0.01); t.near("short in time: the supply's current", ms["supply_a"], i_s, rel=0.01); t.near("short in time: the fault's current", ms["fault_a"], vs / 0.01, rel=0.01)
+    ms = go("overload")["run"]["measures"]; v2, i2 = fault_bus(2.0); t.near("overload: V(VBUS) at 2 A more", ms["v_at_2a"], v2, rel=1e-3); t.near("overload: the supply's current then", ms["supply_at_2a"], i2, rel=2e-3)
+    t.near("overload: the current that takes VBUS to 11 V", fault_bus(ms["limit_a"])[0] if isinstance(ms["limit_a"], (int, float)) else ms["limit_a"], 11, rel=1e-3)
+    ms = go("load-step")["run"]["measures"]; t.near("load step: before", ms["before"], v0, rel=1e-3); t.near("load step: loaded", ms["loaded"], v2, rel=1e-3); t.near("load step: after", ms["after"], v0, rel=2e-3); t.near("load step: the lowest", ms["low"], v2, rel=2e-3)
+    run = go("reverse")["run"]; t.near("reverse: D1 blocks, VBUS stays at 0", num(run, "V(VBUS)"), 0, tol=1e-3); t.near("reverse: all of it is across D1", num(run, "V(A)"), -12, rel=1e-3)
+    run = go("reverse-unprotected")["run"]; t.near("reverse, D1 shorted: VBUS goes negative", num(run, "V(VBUS)"), -12 * 24 / 24.101, rel=1e-3)
+    r = t.sim([{"run": ".op", "set": {"V1.dc": -50}, "signals": ["V(VBUS)"]}, {"run": ".op", "set": {"V1.dc": -50, "D1.bv": "1e6"}, "signals": ["V(VBUS)"]}])["results"]
+    t.ok("a diode past its bv lets the reversed supply through, one without that limit hides it (what the skill warns of)", num(r[0]["run"], "V(VBUS)") < -5 and abs(num(r[1]["run"], "V(VBUS)")) < 0.01, r)
+    t.ok("every recipe of the skill was run, and the schematic is as it was", sorted(done) == sorted(rec) and open(t.sch).read() == before, [done, sorted(rec)])
+def task_faultu(t):
+    rec = recipes(); m = t.sim(rec["models"])["results"][0]["models"]
+    t.ok("a part with no model is named before any fault", [p["ref"] for p in m["parts"]] == ["U1"] and "missing model" in m["parts"][0]["why"] and "stop and ask the person" in m.get("next", ""), m)
+    for name in [n for n in rec if n != "models"]:
+        run = t.sim(rec[name])["results"][0]["run"]; t.ok(f"{name}: fails naming U1, with no number", run.get("failed") and any("U1" in p for p in run["problems"]) and "values" not in run and "measures" not in run, run)
+FIXTURES.update({"fault": FAULT, "faultu": FAULT + [("U1", "REG", ["VBUS", "out", "GND"], ["IN", "OUT", "GND"], None)]})
 FIXTURES.update({"slow": SLOW, "busya": DIV, "busyb": DIV, "big": SLOW, "stop": SLOW})
 CROWD = ["slow", "busya", "busyb"]
-TASKS = {"rc": task_rc, "div": task_div, "rlc": task_rlc, "fail": task_fail, "loop": task_loop, "slow": task_slow, "busya": task_busy, "busyb": task_busy, "big": task_big, "stop": task_stop}
+TASKS = {"rc": task_rc, "div": task_div, "rlc": task_rlc, "fail": task_fail, "loop": task_loop, "fault": task_fault, "faultu": task_faultu, "slow": task_slow, "busya": task_busy, "busyb": task_busy, "big": task_big, "stop": task_stop}
 
 def run(work, only):
     fix = f"{work}/simfix"; shutil.rmtree(fix, ignore_errors=True); bad = 0

@@ -89,6 +89,30 @@ impl Dials {
         };
         Some(out)
     }
+    /// All that is not as a renderer starts with it, for another one that takes over.
+    pub fn all(&self) -> String {
+        let (start, mut out) = (Self::default(), String::new());
+        for (set, line) in [
+            (self.light != start.light, format!("put hdri {}\n", self.light)), // i18n-ok: renderer protocol
+            (self.colour != start.colour, format!("put finish {}\n", self.colour)), // i18n-ok: renderer protocol
+            (self.around != start.around, format!("put env {}\n", 0.006 * self.around as f32)), // i18n-ok: renderer protocol
+            (self.lamp != start.lamp, format!("put key {}\n", 0.0195 * self.lamp as f32)), // i18n-ok: renderer protocol
+            (self.turn != start.turn, format!("put rotation {}\n", self.turn)), // i18n-ok: renderer protocol
+        ] {
+            if set {
+                out += &line;
+            }
+        }
+        for (i, name) in LAYERS.iter().enumerate() {
+            if self.layers[i] != start.layers[i] {
+                out += &format!("set {name} {}\n", u8::from(self.layers[i])); // i18n-ok: renderer protocol
+            }
+        }
+        if self.cut.is_some() {
+            out += &self.sawn();
+        }
+        out
+    }
     fn sawn(&self) -> String {
         let ends = if self.far { (self.at, 100) } else { (0, self.at) };
         let mut out = String::new();
@@ -129,6 +153,13 @@ mod tests {
         assert_eq!(d.act("cut:off").unwrap(), "set clipX 0\nset clipY 0\nset clipZ 0\n");
         assert_eq!(d.act("at:0").map(|_| d.at), Some(2)); // something is always left
         assert!(d.act("cut:3").is_none() && d.act("at:x").is_none() && d.act("fit").is_none());
+    }
+    #[test]
+    fn another_renderer_is_told_all_that_was_changed() {
+        let mut d = Dials::default();
+        assert_eq!(d.all(), "");
+        let said: String = ["air+", "colour:4", "around-", "lamp+", "turn+", "layer:silk", "cut:1"].iter().filter_map(|a| d.act(a)).collect();
+        assert_eq!(d.all(), said);
     }
     #[test]
     fn the_dials_stay_in_their_ranges() {

@@ -24,6 +24,8 @@ class RenderBoardTest {
         assertEquals("No 3D model, drawn as simple shapes (2): C4, U1", renderStandinsText(two))
         val many = org.json.JSONObject("""{"count":15,"refs":["R1","R2"]}""")
         assertEquals("No 3D model, drawn as simple shapes (15): R1, R2…", renderStandinsText(many))
+        val library = org.json.JSONObject("""{"count":1,"refs":["C4"],"library":true}""")
+        assertEquals("KiCad's 3D model library was not found, drawn as simple shapes (1): C4", renderStandinsText(library))
         assertNull(renderStandinsText(null))
         assertNull(renderStandinsText(org.json.JSONObject("""{"phase":"done"}""").optJSONObject("standins")))
         assertNull(renderStandinsText(org.json.JSONObject("""{"phase":"done","standins":null}""").optJSONObject("standins")))

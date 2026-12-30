@@ -26,4 +26,15 @@ def kicad_cli_path() -> str | None:
     ):
         if Path(cand).is_file():
             return cand
-    return None
+    return windows_kicad_cli()
+
+
+def windows_kicad_cli() -> str | None:
+    """KiCad's own Windows installer adds nothing to PATH: its command line is in `KiCad\\<version>\\bin`, the newest version first."""
+    roots = [os.environ.get("ProgramW6432") or os.environ.get("ProgramFiles"), os.environ.get("LOCALAPPDATA") and os.environ["LOCALAPPDATA"] + "/Programs"]
+    found = [c for r in roots if r for c in Path(r, "KiCad").glob("*/bin/kicad-cli.exe")]
+
+    def version(cli: Path) -> list[int]:
+        return [int(p) if p.isdigit() else 0 for p in cli.parent.parent.name.split(".")]
+
+    return str(max(found, key=version)) if found else None

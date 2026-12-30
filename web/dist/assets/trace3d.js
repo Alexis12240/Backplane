@@ -1,14 +1,14 @@
-var W=[{at:[-0.86,-0.02,0.62],half:[0.36,0.3],light:[12.4,11.7,10.7]},{at:[0.86,0.3,0.4],half:[0.12,0.52],light:[4.6,5.4,6.4]},{at:[-0.25,0.95,0.2],half:[0.8,0.09],light:[3.4,3.6,4]},{at:[-0.3,0.66,0.6],half:[0.42,0.24],light:[0.8,0.86,0.95]},{at:[0.1,-0.55,0.9],half:[0.34,0.16],light:[2.2,2.2,2.2]}],q={over:[0.36,0.39,0.44],side:[0.16,0.175,0.2],under:[0.1,0.1,0.105]},R=W.length,te=(t)=>{let e=Math.hypot(t[0],t[1],t[2])||1;return[t[0]/e,t[1]/e,t[2]/e]},re=(t,e)=>[t[1]*e[2]-t[2]*e[1],t[2]*e[0]-t[0]*e[2],t[0]*e[1]-t[1]*e[0]];function pe(t){let e=W.length,r={at:new Float32Array(e*3),right:new Float32Array(e*4),up:new Float32Array(e*4),light:new Float32Array(e*3),falls:new Float32Array(e*3),open:[0,0,0]};W.forEach((i,a)=>{let c=te([i.at[0],i.at[1],i.at[2]*t]),o=te(re([0,0,1],c)),s=re(c,o);r.at.set(c,a*3),r.right.set([...o,i.half[0]],a*4),r.up.set([...s,i.half[1]],a*4),r.light.set(i.light,a*3);let m=24;for(let w=0;w<m;w++)for(let F=0;F<m;F++){let S=((w+0.5)/m*2-1)*i.half[0],N=((F+0.5)/m*2-1)*i.half[1],d=[0,1,2].map((L)=>c[L]+o[L]*S+s[L]*N),k=Math.hypot(...d),H=4*i.half[0]*i.half[1]/(m*m)/k**3*ce(S/i.half[0],N/i.half[1]),D=Math.max(0,t*d[2]/k);for(let L=0;L<3;L++)r.open[L]+=i.light[L]*H*D/Math.PI,r.falls[a*3+L]+=i.light[L]*H/k}});for(let i=0;i<3;i++){let a=0;for(let c=0;c<64;c++){let o=(c+0.5)/64;a+=(q.side[i]+(q.over[i]-q.side[i])*o)*2*o/64}r.open[i]+=a}return r}var ce=(t,e)=>0.45+0.75*Math.max(0,1-(t*t+e*e)/2)**2,ie=`
-uniform vec3 uLampAt[${R}];
-uniform vec4 uLampRight[${R}];
-uniform vec4 uLampUp[${R}];
-uniform vec3 uLampLight[${R}];
+var ae=[{at:[-0.86,-0.02,0.62],half:[0.36,0.3],light:[12.4,11.7,10.7]},{at:[0.86,0.3,0.4],half:[0.12,0.52],light:[4.6,5.4,6.4]},{at:[-0.25,0.95,0.2],half:[0.8,0.09],light:[3.4,3.6,4]},{at:[-0.3,0.66,0.6],half:[0.42,0.24],light:[0.8,0.86,0.95]},{at:[0.1,-0.55,0.9],half:[0.34,0.16],light:[2.2,2.2,2.2]}],D={over:[0.36,0.39,0.44],side:[0.16,0.175,0.2],under:[0.1,0.1,0.105]},k=ae.length;var ee=`
+uniform vec3 uLampAt[${k}];
+uniform vec4 uLampRight[${k}];
+uniform vec4 uLampUp[${k}];
+uniform vec3 uLampLight[${k}];
 uniform float uSide; 
 float soften(vec2 q) { float r = max(0.0, 1.0 - dot(q, q) * 0.5); return 0.45 + 0.75 * r * r; }
 vec3 room(vec3 d) {
 float z = d.z * uSide;
-vec3 side = vec3(${q.side.join(", ")});
-return z > 0.0 ? mix(side, vec3(${q.over.join(", ")}), z) : mix(side, vec3(${q.under.join(", ")}), min(1.0, -z * 2.0));
+vec3 side = vec3(${D.side.join(", ")});
+return z > 0.0 ? mix(side, vec3(${D.over.join(", ")}), z) : mix(side, vec3(${D.under.join(", ")}), min(1.0, -z * 2.0));
 }
 vec4 lampAt(int i, vec3 d) {
 float c = dot(d, uLampAt[i]);
@@ -17,7 +17,7 @@ vec2 q = vec2(dot(d, uLampRight[i].xyz) / uLampRight[i].w, dot(d, uLampUp[i].xyz
 if (max(abs(q.x), abs(q.y)) > 1.0) return vec4(0.0);
 return vec4(uLampLight[i] * soften(q), 1.0 / (4.0 * uLampRight[i].w * uLampUp[i].w * c * c * c));
 }
-`;function oe(t,e,r,i){let a=(c)=>t.getUniformLocation(e,c);t.uniform3fv(a("uLampAt"),r.at),t.uniform4fv(a("uLampRight"),r.right),t.uniform4fv(a("uLampUp"),r.up),t.uniform3fv(a("uLampLight"),r.light),t.uniform1f(a("uSide"),i)}var I={gold:[1,0.737,0.363],copper:[0.952,0.63,0.519],aluminium:[0.907,0.916,0.922],steel:[0.531,0.514,0.494],tin:[0.828,0.828,0.828]},M=(t)=>((t-1)/(t+1))**2,G=(t)=>`vec3(${t.map((e)=>e.toFixed(3)).join(", ")})`,ae=[0.9,0.76,0.62],se=`
+`;function te(r,e,t,a){let o=(h)=>r.getUniformLocation(e,h);r.uniform3fv(o("uLampAt"),t.at),r.uniform4fv(o("uLampRight"),t.right),r.uniform4fv(o("uLampUp"),t.up),r.uniform3fv(o("uLampLight"),t.light),r.uniform1f(o("uSide"),a)}var z={gold:[1,0.737,0.363],copper:[0.952,0.63,0.519],aluminium:[0.907,0.916,0.922],steel:[0.531,0.514,0.494],tin:[0.828,0.828,0.828]},S=(r)=>((r-1)/(r+1))**2,E=(r)=>`vec3(${r.map((e)=>e.toFixed(3)).join(", ")})`,re=[0.9,0.76,0.62],ie=`
 struct Skin {
 vec3 base;     
 float metal, rough, coat, grain, through, f0;
@@ -40,13 +40,13 @@ du * vec3(k1 + k4 * u.y + k6 * u.z + k7 * u.y * u.z, k2 + k5 * u.z + k4 * u.x + 
 }
 vec3 mirrorOf(vec3 c, float rough) {
 float hi = max(c.r, max(c.g, c.b)), lo = min(c.r, min(c.g, c.b));
-if (hi - lo > hi * 0.18) return c.g > c.r * 0.55 ? ${G(I.gold)} : ${G(I.copper.map((t,e)=>t*ae[e]))};
-return rough > 0.40 ? ${G(I.steel)} : rough > 0.33 ? ${G(I.aluminium)} : ${G(I.tin)};
+if (hi - lo > hi * 0.18) return c.g > c.r * 0.55 ? ${E(z.gold)} : ${E(z.copper.map((r,e)=>r*re[e]))};
+return rough > 0.40 ? ${E(z.steel)} : rough > 0.33 ? ${E(z.aluminium)} : ${E(z.tin)};
 }
 Skin skinOf(vec4 col, uint look) {
 Skin s;
 vec3 c = col.rgb;
-s.base = c; s.metal = 0.0; s.rough = 0.55; s.coat = 0.0; s.grain = 0.0; s.through = 0.0; s.f0 = ${M(1.52).toFixed(4)}; s.mask = 0.0; s.soft = 0.0;
+s.base = c; s.metal = 0.0; s.rough = 0.55; s.coat = 0.0; s.grain = 0.0; s.through = 0.0; s.f0 = ${S(1.52).toFixed(4)}; s.mask = 0.0; s.soft = 0.0;
 float hi = max(c.r, max(c.g, c.b)), lo = min(c.r, min(c.g, c.b));
 if (look != 0u) {
 s.rough = float(look >> 11) / 31.0;
@@ -57,7 +57,7 @@ s.through = float(look & 7u) / 7.0;
 if (s.metal > 0.5) s.base = mirrorOf(c, s.rough);
 else if (s.through == 0.0) {
 bool ceramic = s.grain < 0.5 && s.coat > 0.2 && s.coat < 0.4;
-s.f0 = ceramic ? ${M(1.77).toFixed(4)} : ${M(1.585).toFixed(4)};
+s.f0 = ceramic ? ${S(1.77).toFixed(4)} : ${S(1.585).toFixed(4)};
 s.soft = s.grain < 0.9 ? (ceramic ? 0.10 : 0.22) * smoothstep(0.03, 0.30, hi) : 0.0;
 }
 return s;
@@ -67,7 +67,7 @@ if (lo > 0.80) { s.rough = 0.62; return s; }
 bool gold = c.r > 0.18 && c.g > c.r * 0.50 && c.g < c.r * 1.02 && c.b < c.g * 0.50;
 bool copper = c.r > 0.22 && c.g > c.r * 0.22 && c.g <= c.r * 0.50 && c.b < c.g * 0.50;
 bool grey = hi - lo < hi * 0.16 && lo > 0.18;
-if (gold || copper || grey) { s.metal = 1.0; s.rough = gold ? 0.20 : 0.26; s.base = gold ? ${G(I.gold)} : copper ? ${G(I.copper.map((t,e)=>t*ae[e]))} : ${G(I.tin)}; return s; }
+if (gold || copper || grey) { s.metal = 1.0; s.rough = gold ? 0.20 : 0.26; s.base = gold ? ${E(z.gold)} : copper ? ${E(z.copper.map((r,e)=>r*re[e]))} : ${E(z.tin)}; return s; }
 if (hi < 0.12 && hi - lo < max(0.015, hi * 0.45)) { s.rough = 0.60; s.grain = 1.0; }
 else { s.rough = 0.66; s.grain = 0.5; }
 return s;
@@ -92,7 +92,7 @@ s.base *= 1.0 + (g.x - 0.5) * 0.28 * s.grain * near;
 s.base *= 0.95 + 0.10 * slow.x;
 }
 }
-`;var X=3072;var C=(t,e,r)=>{let i=Math.abs(t)+Math.abs(e)+Math.abs(r)||1,a=t/i,c=e/i;if(r<0){let s=(1-Math.abs(c))*(a>=0?1:-1);c=(1-Math.abs(a))*(c>=0?1:-1),a=s}let o=(s)=>Math.max(0,Math.min(65535,Math.round((s*0.5+0.5)*65535)));return(o(c)<<16|o(a))>>>0};function xe(t){let e=t.reduce((h,n)=>h+n.colors.length,0),r=new Float32Array(e*6),i=new Float32Array(e*3),a=new Uint32Array(e),c=new Uint32Array(e),o=0;t.forEach((h,n)=>{for(let u=0;u<h.colors.length;u++,o++){a[o]=n,c[o]=u;for(let l=0;l<3;l++){let v=h.positions[u*9+l],p=h.positions[u*9+3+l],g=h.positions[u*9+6+l],x=Math.min(v,p,g),O=Math.max(v,p,g);r[o*6+l]=x,r[o*6+3+l]=O,i[o*3+l]=(x+O)/2}}});let s=Uint32Array.from({length:e},(h,n)=>n),m=new Float32Array(Math.max(2,2*e)*8),w=1,F=(h,n)=>{let u=[1/0,1/0,1/0,-1/0,-1/0,-1/0];for(let l=h;l<n;l++){let v=s[l]*6;for(let p=0;p<3;p++){if(r[v+p]<u[p])u[p]=r[v+p];if(r[v+3+p]>u[3+p])u[3+p]=r[v+3+p]}}return u},S=(h,n=0)=>{let u=h[n+3]-h[n],l=h[n+4]-h[n+1],v=h[n+5]-h[n+2];return u<0?0:u*l+l*v+v*u},N=[[0,0,e,0]],d=new Float32Array(96),k=new Uint32Array(16),H=new Float32Array(16);while(N.length){let[h,n,u,l]=N.pop(),v=e?F(n,u):[0,0,0,0,0,0],p=h*8;if(m.set([v[0],v[1],v[2],n,v[3],v[4],v[5],u-n],p),u-n<=3)continue;let g=[1/0,1/0,1/0],x=[-1/0,-1/0,-1/0];for(let T=n;T<u;T++)for(let z=0;z<3;z++){let A=i[s[T]*3+z];if(A<g[z])g[z]=A;if(A>x[z])x[z]=A}let O=S(v)*(u-n),_=-1,Q=0;if(l<40)for(let T=0;T<3;T++){let z=x[T]-g[T];if(!(z>0.000001))continue;k.fill(0);for(let f=0;f<16;f++)d.fill(1/0,f*6,f*6+3),d.fill(-1/0,f*6+3,f*6+6);let A=16/z*0.9999;for(let f=n;f<u;f++){let b=s[f],y=(i[b*3+T]-g[T])*A|0;k[y]++;for(let E=0;E<3;E++){if(r[b*6+E]<d[y*6+E])d[y*6+E]=r[b*6+E];if(r[b*6+3+E]>d[y*6+3+E])d[y*6+3+E]=r[b*6+3+E]}}let P=(f,b)=>{for(let y=0;y<3;y++)f[y]=Math.min(f[y],d[b*6+y]),f[3+y]=Math.max(f[3+y],d[b*6+3+y])},V=[1/0,1/0,1/0,-1/0,-1/0,-1/0],ee=[...V];for(let f=15,b=0;f>0;f--)P(V,f),b+=k[f],H[f]=b?S(V)*b:0;for(let f=0,b=0;f<15;f++){P(ee,f),b+=k[f];let y=S(ee)*b+H[f+1]+S(v)*0.5;if(b&&b<u-n&&y<O)O=y,_=T,Q=g[T]+(f+1)/A}}let U=n;if(_>=0){let T=16/(x[_]-g[_])*0.9999,z=Math.round((Q-g[_])*T);for(let A=n,P=u;A<P;)if(((i[s[A]*3+_]-g[_])*T|0)<z)A++,U=A;else{let V=s[A];s[A]=s[--P],s[P]=V}}else if(u-n<=8)continue;if(U<=n||U>=u)U=n+u>>1;m[p+3]=w,m[p+7]=0,N.push([w,n,U,l+1],[w+1,U,u,l+1]),w+=2}let D=(h)=>Math.max(1,Math.ceil(h/3072)),L=D(w*2),K=D(e*3),Y=D(e),Z=new Float32Array(L*3072*4),B=new Float32Array(K*3072*4),J=new Uint32Array(Y*3072*4);Z.set(m.subarray(0,w*8));for(let h=0;h<e;h++){let n=t[a[s[h]]],u=c[s[h]],l=u*9,{positions:v,normals:p}=n,g=h*12;for(let x=0;x<3;x++)B[g+x]=v[l+x],B[g+4+x]=v[l+3+x]-v[l+x],B[g+8+x]=v[l+6+x]-v[l+x];B[g+3]=n.looks?.[u]??0,B[g+7]=n.first<0?-1:n.first+(n.each?u/n.each|0:0),J.set([C(p[l],p[l+1],p[l+2]),C(p[l+3],p[l+4],p[l+5]),C(p[l+6],p[l+7],p[l+8]),n.colors[u]],h*4)}return{tris:e,wide:3072,nodes:Z,nodeRows:L,tri:B,triRows:K,attr:J,attrRows:Y,low:[m[0],m[1],m[2]],high:[m[4],m[5],m[6]]}}var j=`
+`;var V=3072;var O=(r,e,t)=>{let a=Math.abs(r)+Math.abs(e)+Math.abs(t)||1,o=r/a,h=e/a;if(t<0){let n=(1-Math.abs(h))*(o>=0?1:-1);h=(1-Math.abs(o))*(h>=0?1:-1),o=n}let i=(n)=>Math.max(0,Math.min(65535,Math.round((n*0.5+0.5)*65535)));return(i(h)<<16|i(o))>>>0};function he(r){let e=r.reduce((f,s)=>f+s.colors.length,0),t=new Float32Array(e*6),a=new Float32Array(e*3),o=new Uint32Array(e),h=new Uint32Array(e),i=0;r.forEach((f,s)=>{for(let c=0;c<f.colors.length;c++,i++){o[i]=s,h[i]=c;for(let u=0;u<3;u++){let p=f.positions[c*9+u],m=f.positions[c*9+3+u],x=f.positions[c*9+6+u],v=Math.min(p,m,x),U=Math.max(p,m,x);t[i*6+u]=v,t[i*6+3+u]=U,a[i*3+u]=(v+U)/2}}});let n=Uint32Array.from({length:e},(f,s)=>s),d=new Float32Array(Math.max(2,2*e)*8),R=1,q=(f,s)=>{let c=[1/0,1/0,1/0,-1/0,-1/0,-1/0];for(let u=f;u<s;u++){let p=n[u]*6;for(let m=0;m<3;m++){if(t[p+m]<c[m])c[m]=t[p+m];if(t[p+3+m]>c[3+m])c[3+m]=t[p+3+m]}}return c},I=(f,s=0)=>{let c=f[s+3]-f[s],u=f[s+4]-f[s+1],p=f[s+5]-f[s+2];return c<0?0:c*u+u*p+p*c},G=[[0,0,e,0]],y=new Float32Array(96),A=new Uint32Array(16),C=new Float32Array(16);while(G.length){let[f,s,c,u]=G.pop(),p=e?q(s,c):[0,0,0,0,0,0],m=f*8;if(d.set([p[0],p[1],p[2],s,p[3],p[4],p[5],c-s],m),c-s<=3)continue;let x=[1/0,1/0,1/0],v=[-1/0,-1/0,-1/0];for(let w=s;w<c;w++)for(let T=0;T<3;T++){let F=a[n[w]*3+T];if(F<x[T])x[T]=F;if(F>v[T])v[T]=F}let U=I(p)*(c-s),N=-1,J=0;if(u<40)for(let w=0;w<3;w++){let T=v[w]-x[w];if(!(T>0.000001))continue;A.fill(0);for(let l=0;l<16;l++)y.fill(1/0,l*6,l*6+3),y.fill(-1/0,l*6+3,l*6+6);let F=16/T*0.9999;for(let l=s;l<c;l++){let g=n[l],b=(a[g*3+w]-x[w])*F|0;A[b]++;for(let L=0;L<3;L++){if(t[g*6+L]<y[b*6+L])y[b*6+L]=t[g*6+L];if(t[g*6+3+L]>y[b*6+3+L])y[b*6+3+L]=t[g*6+3+L]}}let B=(l,g)=>{for(let b=0;b<3;b++)l[b]=Math.min(l[b],y[g*6+b]),l[3+b]=Math.max(l[3+b],y[g*6+3+b])},P=[1/0,1/0,1/0,-1/0,-1/0,-1/0],Q=[...P];for(let l=15,g=0;l>0;l--)B(P,l),g+=A[l],C[l]=g?I(P)*g:0;for(let l=0,g=0;l<15;l++){B(Q,l),g+=A[l];let b=I(Q)*g+C[l+1]+I(p)*0.5;if(g&&g<c-s&&b<U)U=b,N=w,J=x[w]+(l+1)/F}}let _=s;if(N>=0){let w=16/(v[N]-x[N])*0.9999,T=Math.round((J-x[N])*w);for(let F=s,B=c;F<B;)if(((a[n[F]*3+N]-x[N])*w|0)<T)F++,_=F;else{let P=n[F];n[F]=n[--B],n[B]=P}}else if(c-s<=8)continue;if(_<=s||_>=c)_=s+c>>1;d[m+3]=R,d[m+7]=0,G.push([R,s,_,u+1],[R+1,_,c,u+1]),R+=2}let H=(f)=>Math.max(1,Math.ceil(f/3072)),X=H(R*2),j=H(e*3),K=H(e),Y=new Float32Array(X*3072*4),M=new Float32Array(j*3072*4),Z=new Uint32Array(K*3072*4);Y.set(d.subarray(0,R*8));for(let f=0;f<e;f++){let s=r[o[n[f]]],c=h[n[f]],u=c*9,{positions:p,normals:m}=s,x=f*12;for(let v=0;v<3;v++)M[x+v]=p[u+v],M[x+4+v]=p[u+3+v]-p[u+v],M[x+8+v]=p[u+6+v]-p[u+v];M[x+3]=s.looks?.[c]??0,M[x+7]=s.first<0?-1:s.first+(s.each?c/s.each|0:0),Z.set([O(m[u],m[u+1],m[u+2]),O(m[u+3],m[u+4],m[u+5]),O(m[u+6],m[u+7],m[u+8]),s.colors[c]],f*4)}return{tris:e,wide:3072,nodes:Y,nodeRows:X,tri:M,triRows:j,attr:Z,attrRows:K,low:[d[0],d[1],d[2]],high:[d[4],d[5],d[6]]}}var W=`
 vec3 toned(vec3 c) {
 c = max(c, vec3(0.0));
 float x = min(c.r, min(c.g, c.b)), off = x < 0.08 ? x - 6.25 * x * x : 0.04;
@@ -116,9 +116,9 @@ if (peak > 0.76) c *= (0.0576 / (1.0 - min(peak, 0.995)) + 0.52) / peak;
 float x = min(c.r, min(c.g, c.b));
 return c + (x < 0.04 ? sqrt(x / 6.25) - x : 0.04);
 }
-`;function be(t){let e=t.map((o)=>{let s=0,m=1;for(let w=0;w<40;w++){let F=(s+m)/2;if(F+(F*F*(3-2*F)-F)*0.22<o)s=F;else m=F}return s<=0.04045?s/12.92:((s+0.055)/1.055)**2.4}),r=Math.max(...e),i=r<0.76?1:(0.0576/(1-Math.min(r,0.995))+0.52)/r,a=Math.min(...e)*i,c=a<0.04?Math.sqrt(a/6.25)-a:0.04;return e.map((o)=>o*i+c)}var ne=256,ue=`#version 300 es
+`;var oe=256,se=`#version 300 es
 void main() { gl_Position = vec4(float((gl_VertexID & 1) * 4 - 1), float((gl_VertexID & 2) * 2 - 1), 0.0, 1.0); }
-`,le=`#version 300 es
+`,ne=`#version 300 es
 precision highp float;
 precision highp int;
 precision highp sampler2D;
@@ -138,8 +138,8 @@ layout(location = 0) out vec4 outSum;
 layout(location = 1) out vec4 outBase;  
 layout(location = 2) out vec4 outFace;  
 const float PI = 3.14159265;
+${ee}
 ${ie}
-${se}
 uvec2 seed;
 int dims = 0;
 const vec2 STEP[8] = vec2[8](vec2(0.7548776, 0.5698403), vec2(0.4142136, 0.7320508), vec2(0.2360680, 0.6457513), vec2(0.3166248, 0.6055513),
@@ -157,7 +157,7 @@ if (d < 8) { uvec2 h = pcg(seed + uvec2(d * 7919, d * 104729)); return fract(vec
 uvec2 h = pcg(seed + uvec2(uint(uAt) * 65537u + uint(d), uint(d) * 7919u + uint(uAt)));
 return vec2(h >> 8) / 16777216.0;
 }
-ivec2 texel(int i) { return ivec2(i % ${X}, i / ${X}); }
+ivec2 texel(int i) { return ivec2(i % ${V}, i / ${V}); }
 float boxAt(vec3 o, vec3 inv, vec3 lo, vec3 hi, float far) {
 vec3 a = (lo - o) * inv, b = (hi - o) * inv, n = min(a, b), f = max(a, b);
 float t0 = max(max(n.x, n.y), max(n.z, 0.0)), t1 = min(min(f.x, f.y), min(f.z, far));
@@ -246,7 +246,7 @@ return normalize(around(N) * vec3(R * cos(p), R * sin(p), sqrt(max(0.0, 1.0 - r.
 }
 vec3 anyWay(vec2 r) { float z = r.x * 2.0 - 1.0, s = sqrt(max(0.0, 1.0 - z * z)), p = 2.0 * PI * r.y; return vec3(s * cos(p), s * sin(p), z); }
 float mis(float a, float b) { return a * a / max(a * a + b * b, 1e-12); }
-${j}
+${W}
 vec4 heatOf(vec3 p, int part) {
 float rise;
 if (part >= 0) {
@@ -288,10 +288,10 @@ float free = cloud > 0.0 ? -log(max(1e-6, 1.0 - rnd().x)) / cloud : 1e9;
 if (h.tri < 0) { inside = false; if (free > 1e8) continue; break; }
 if (free < h.t) { 
 o += d * free; way *= exp(-thick * free);
-vec2 r = rnd(); int i = min(int(r.x * float(${R})), ${R-1}); vec2 q = rnd() * 2.0 - 1.0;
+vec2 r = rnd(); int i = min(int(r.x * float(${k})), ${k-1}); vec2 q = rnd() * 2.0 - 1.0;
 vec3 L = normalize(uLampAt[i] + uLampRight[i].xyz * q.x * uLampRight[i].w + uLampUp[i].xyz * q.y * uLampUp[i].w);
 vec4 lamp = lampAt(i, L);
-if (lamp.w > 0.0) { vec3 clear = vec3(1.0); walk(o, L, 1e6, true, clear); sum += way * clear * lamp.rgb * float(${R}) / (lamp.w * 4.0 * PI); }
+if (lamp.w > 0.0) { vec3 clear = vec3(1.0); walk(o, L, 1e6, true, clear); sum += way * clear * lamp.rgb * float(${k}) / (lamp.w * 4.0 * PI); }
 d = anyWay(rnd()); spent = true;
 if (max(way.r, max(way.g, way.b)) < 0.02) break;
 continue;
@@ -301,7 +301,7 @@ way *= exp(-thick * h.t);
 if (h.tri < 0 && !table) {
 if (first || offTable) { sum += way * backdrop; break; }
 vec3 l = room(d);
-for (int i = 0; i < ${R}; i++) { vec4 lamp = lampAt(i, d); if (lamp.w > 0.0 && !spent) l += lamp.rgb * (chance > 0.0 ? mis(chance, lamp.w / float(${R})) : 1.0); }
+for (int i = 0; i < ${k}; i++) { vec4 lamp = lampAt(i, d); if (lamp.w > 0.0 && !spent) l += lamp.rgb * (chance > 0.0 ? mis(chance, lamp.w / float(${k})) : 1.0); }
 sum += way * (turns > 1 ? min(l, vec3(4.0)) : l);
 break;
 }
@@ -358,7 +358,7 @@ if (s.through > 0.0) {
 float n = inside ? 1.52 : 1.0 / 1.52;
 vec3 H = facet(N, V, s.rough, rnd());
 float c = max(dot(V, H), 0.0), sin2 = n * n * (1.0 - c * c);
-float F = sin2 >= 1.0 ? 1.0 : schlick(${M(1.52).toFixed(4)}, inside ? sqrt(1.0 - sin2) : c);
+float F = sin2 >= 1.0 ? 1.0 : schlick(${S(1.52).toFixed(4)}, inside ? sqrt(1.0 - sin2) : c);
 float often = first ? max(F, 0.35) : F; 
 if (rnd().x < often) {
 way *= F / often;
@@ -383,7 +383,7 @@ continue;
 }
 if (inside) { spent = false; }
 vec3 mirror = mix(vec3(s.f0), s.base, s.metal);
-float Fc = s.coat * schlick(${M(1.52).toFixed(4)}, nv);
+float Fc = s.coat * schlick(${S(1.52).toFixed(4)}, nv);
 float Fs = lum(schlick3(mirror, nv));
 float pick = rnd().x, pc = s.coat > 0.0 ? max(Fc, 0.12 * s.coat) : 0.0, ps = (1.0 - pc) * (s.metal > 0.5 ? 1.0 : clamp(Fs / (Fs + lum(s.base) * (1.0 - s.metal)), 0.12, 0.88)), pd = 1.0 - pc - ps;
 if (s.mask > 0.0) { ps = 0.0; pd = 1.0 - pc; }
@@ -412,14 +412,14 @@ p = out2 - G * e.t; N = normalize(mix(N, g, step(dot(g, N), 0.98))); G = g;
 else way *= 1.0 / pc;
 vec3 from = p + G * eps;
 if (!(table && lobe == 1)) {
-vec2 r = rnd(); int i = min(int(r.x * float(${R})), ${R-1}); vec2 q = rnd() * 2.0 - 1.0;
+vec2 r = rnd(); int i = min(int(r.x * float(${k})), ${k-1}); vec2 q = rnd() * 2.0 - 1.0;
 vec3 L = normalize(uLampAt[i] + uLampRight[i].xyz * q.x * uLampRight[i].w + uLampUp[i].xyz * q.y * uLampUp[i].w);
 vec4 lamp = lampAt(i, L);
 float nl = dot(N, L);
 if (lamp.w > 0.0 && nl > 0.0 && dot(G, L) > 0.0) {
-float pdfL = lamp.w / float(${R}), pdfB; vec3 f;
+float pdfL = lamp.w / float(${k}), pdfB; vec3 f;
 if (lobe == 2) { pdfB = nl / PI; f = vec3(pdfB); }
-else { vec2 g = ggx(N, V, L, rough); pdfB = g.y; float vh = dot(V, normalize(V + L)); f = g.x * (lobe == 0 ? vec3(s.coat * schlick(${M(1.52).toFixed(4)}, vh)) : schlick3(mirror, vh)); }
+else { vec2 g = ggx(N, V, L, rough); pdfB = g.y; float vh = dot(V, normalize(V + L)); f = g.x * (lobe == 0 ? vec3(s.coat * schlick(${S(1.52).toFixed(4)}, vh)) : schlick3(mirror, vh)); }
 vec3 c = way * f * lamp.rgb * mis(pdfL, pdfB) / pdfL;
 if (max(c.r, max(c.g, c.b)) > 1e-4) {
 vec3 clear = vec3(1.0); walk(from, L, 1e6, true, clear);
@@ -435,7 +435,7 @@ vec3 H = facet(N, V, rough, rnd());
 d = reflect(-V, H);
 vec2 g = ggx(N, V, d, rough);
 if (g.y <= 0.0) break;
-way *= g.x / g.y * (lobe == 0 ? vec3(s.coat * schlick(${M(1.52).toFixed(4)}, dot(V, H))) : schlick3(mirror, dot(V, H)));
+way *= g.x / g.y * (lobe == 0 ? vec3(s.coat * schlick(${S(1.52).toFixed(4)}, dot(V, H))) : schlick3(mirror, dot(V, H)));
 chance = g.y;
 }
 glint = lobe != 2 && rough < 0.3;
@@ -452,7 +452,7 @@ outSum = mix(texelFetch(uSum, px, 0), vec4(sum, l * l), k);
 outBase = mix(texelFetch(uBase, px, 0), vec4(solid > 0.0 ? seenBase : backdrop, solid), k);
 outFace = mix(texelFetch(uFace, px, 0), vec4(seenFace, seenFar), k);
 }
-`,fe=`#version 300 es
+`,ce=`#version 300 es
 precision highp float;
 uniform sampler2D uSum, uBase, uFace;
 uniform int uWide;
@@ -490,16 +490,16 @@ sum += vec4(a.rgb, a.a * k) * vec4(vec3(k), 1.0); w += k;
 }
 outColor = vec4(sum.rgb / w, sum.a / (w * max(w * 0.5, 1.0)));
 }
-`,me=`#version 300 es
+`,ue=`#version 300 es
 precision highp float;
 uniform sampler2D uSum, uBase;
 uniform float uIn;
 out vec4 outColor;
-${j}
+${W}
 void main() {
 ivec2 p = ivec2(gl_FragCoord.xy);
 vec3 c = texelFetch(uSum, p, 0).rgb * (texelFetch(uBase, p, 0).rgb + 0.04);
 float d = fract(52.9829189 * fract(dot(vec2(p), vec2(0.06711056, 0.00583715)))) - 0.5;
 outColor = vec4(toned(c) + d / 255.0, uIn);
 }
-`;class he{gl;count=0;samples=ne;prog;vao;scene=null;sums=null;wash=null;size=[0,0];view=null;tile=0;side=128;wait=null;pace=0;begun=0;constructor(t){this.gl=t;t.getExtension("KHR_parallel_shader_compile"),this.vao=t.createVertexArray(),this.prog={trace:this.start(le),clean:this.start(fe),show:this.start(me)}}start(t){let e=this.gl,r=e.createProgram();for(let[i,a]of[[e.VERTEX_SHADER,ue],[e.FRAGMENT_SHADER,t]]){let c=e.createShader(i);e.shaderSource(c,a),e.compileShader(c),e.attachShader(r,c),e.deleteShader(c)}return e.linkProgram(r),r}state="making";get ready(){if(this.state==="making"){let t=this.gl,e=t.getExtension("KHR_parallel_shader_compile"),r=Object.values(this.prog);if(e&&!r.every((a)=>t.getProgramParameter(a,e.COMPLETION_STATUS_KHR)))return!1;let i=r.find((a)=>!t.getProgramParameter(a,t.LINK_STATUS));if(this.state=i?"bad":"good",i)console.warn("3D view: the traced picture is not available here",t.getProgramInfoLog(i),...(t.getAttachedShaders(i)??[]).map((a)=>t.getShaderInfoLog(a)))}return this.state==="good"}get broken(){return this.state==="bad"}tex(t,e,r,i,a,c){let o=this.gl,s=o.createTexture();o.activeTexture(o.TEXTURE8),o.bindTexture(o.TEXTURE_2D,s);for(let m of[o.TEXTURE_MIN_FILTER,o.TEXTURE_MAG_FILTER])o.texParameteri(o.TEXTURE_2D,m,o.NEAREST);for(let m of[o.TEXTURE_WRAP_S,o.TEXTURE_WRAP_T])o.texParameteri(o.TEXTURE_2D,m,o.CLAMP_TO_EDGE);return o.texImage2D(o.TEXTURE_2D,0,r,t,e,0,i,a,c),s}setScene(t){let e=this.gl;if(this.scene)for(let r of Object.values(this.scene))e.deleteTexture(r);this.scene=t&&Math.max(t.nodeRows,t.triRows,t.attrRows)<=e.getParameter(e.MAX_TEXTURE_SIZE)?{nodes:this.tex(t.wide,t.nodeRows,e.RGBA32F,e.RGBA,e.FLOAT,t.nodes),tri:this.tex(t.wide,t.triRows,e.RGBA32F,e.RGBA,e.FLOAT,t.tri),attr:this.tex(t.wide,t.attrRows,e.RGBA32UI,e.RGBA_INTEGER,e.UNSIGNED_INT,t.attr)}:null,this.restart()}get hasScene(){return!!this.scene}frame(t,e,r){let i=this.gl,a=r.map((o)=>this.tex(t,e,o,i.RGBA,i.FLOAT,null)),c=i.createFramebuffer();return i.bindFramebuffer(i.FRAMEBUFFER,c),a.forEach((o,s)=>i.framebufferTexture2D(i.FRAMEBUFFER,i.COLOR_ATTACHMENT0+s,i.TEXTURE_2D,o,0)),i.drawBuffers(r.map((o,s)=>i.COLOR_ATTACHMENT0+s)),i.bindFramebuffer(i.FRAMEBUFFER,null),{fbo:c,tex:a}}free(){for(let t of[...this.sums??[],...this.wash??[]]){this.gl.deleteFramebuffer(t.fbo);for(let e of t.tex)this.gl.deleteTexture(e)}this.sums=this.wash=null}restart(){this.count=0,this.tile=0,this.begun=0}look(t){this.view=t,this.restart()}put(t,e,r,i){let a=this.gl;a.activeTexture(a.TEXTURE0+e),a.bindTexture(a.TEXTURE_2D,i),a.uniform1i(a.getUniformLocation(t,r),e)}quad(){let t=this.gl;t.bindVertexArray(this.vao),t.drawArrays(t.TRIANGLES,0,3),t.bindVertexArray(null)}step(t){let e=this.gl,r=this.view,i=this.scene;if(!r||!i||!this.ready||this.count>=ne)return!1;if(this.wait){if(e.clientWaitSync(this.wait.sync,0,0)===e.TIMEOUT_EXPIRED)return!1;e.deleteSync(this.wait.sync);let k=t-this.wait.since;if(this.wait=null,this.tile===0)this.side=Math.max(64,Math.min(4096,Math.round(this.side*(k<20?1.5:k>45?0.7:1))))}if(!this.sums||this.size[0]!==r.width||this.size[1]!==r.height){this.free(),this.size=[r.width,r.height];let d=[e.RGBA32F,e.RGBA16F,e.RGBA16F];this.sums=[this.frame(r.width,r.height,d),this.frame(r.width,r.height,d)],this.wash=[this.frame(r.width,r.height,[e.RGBA16F]),this.frame(r.width,r.height,[e.RGBA16F])]}if(this.tile===0)this.begun=t,this.cols=Math.ceil(r.width/this.side),this.rows=Math.ceil(r.height/this.side);let a=this.sums[this.count%2],c=this.sums[(this.count+1)%2],o=this.prog.trace,s=(d)=>e.getUniformLocation(o,d);e.useProgram(o),e.disable(e.BLEND),e.disable(e.DEPTH_TEST),e.colorMask(!0,!0,!0,!0),e.bindFramebuffer(e.FRAMEBUFFER,c.fbo),e.viewport(0,0,r.width,r.height),this.put(o,8,"uNodes",i.nodes),this.put(o,9,"uTri",i.tri),this.put(o,10,"uAttr",i.attr),this.put(o,11,"uSum",a.tex[0]),this.put(o,12,"uBase",a.tex[1]),this.put(o,13,"uFace",a.tex[2]);for(let[d,k]of[["uEye",r.eye],["uRight",r.right],["uUp",r.up],["uFwd",r.fwd],["uTop",r.top],["uBottom",r.bottom],["uOpen",r.rig.open]])e.uniform3f(s(d),k[0],k[1],k[2]);e.uniform2f(s("uSize"),r.width,r.height),e.uniform1f(s("uTan"),r.tan),e.uniform1f(s("uTable"),r.table),e.uniform1f(s("uLens"),r.lens),e.uniform1f(s("uFocus"),r.focus),e.uniform1i(s("uAt"),this.count),oe(e,o,r.rig,r.side),e.uniform1i(s("uHeatOn"),0),r.heat?.(o);let m=Math.ceil(r.width/this.cols),w=Math.ceil(r.height/this.rows),F=this.tile%this.cols,S=this.rows-1-(this.tile/this.cols|0);e.enable(e.SCISSOR_TEST),e.scissor(F*m,S*w,m,w),this.quad(),e.disable(e.SCISSOR_TEST),e.bindFramebuffer(e.FRAMEBUFFER,null);let N=e.fenceSync(e.SYNC_GPU_COMMANDS_COMPLETE,0);if(N)this.wait={sync:N,since:t};if(e.flush(),++this.tile<this.cols*this.rows)return!1;return this.tile=0,this.count++,this.pace=t-this.begun,!0}cols=1;rows=1;show(t){let e=this.gl,r=this.sums?.[this.count%2],i=this.wash;if(!r||!i||!this.count)return;e.disable(e.BLEND),e.disable(e.DEPTH_TEST),e.viewport(0,0,this.size[0],this.size[1]);let a=this.prog.clean;e.useProgram(a),this.put(a,12,"uBase",r.tex[1]),this.put(a,13,"uFace",r.tex[2]),e.uniform1f(e.getUniformLocation(a,"uCount"),this.count);let c=r.tex[0];for(let s=0;s<5;s++)e.bindFramebuffer(e.FRAMEBUFFER,i[s%2].fbo),this.put(a,11,"uSum",c),e.uniform1i(e.getUniformLocation(a,"uWide"),1<<s),this.quad(),c=i[s%2].tex[0];e.bindFramebuffer(e.FRAMEBUFFER,null);let o=this.prog.show;if(e.useProgram(o),this.put(o,11,"uSum",c),this.put(o,12,"uBase",r.tex[1]),e.uniform1f(e.getUniformLocation(o,"uIn"),t),t<1)e.enable(e.BLEND);this.quad(),e.disable(e.BLEND),e.enable(e.DEPTH_TEST)}destroy(){if(this.setScene(null),this.free(),this.wait)this.gl.deleteSync(this.wait.sync);for(let t of Object.values(this.prog))this.gl.deleteProgram(t);this.gl.deleteVertexArray(this.vao)}}export{he as Tracer};
+`;class le{gl;count=0;samples=oe;prog;vao;scene=null;sums=null;wash=null;size=[0,0];view=null;tile=0;side=128;wait=null;pace=0;begun=0;constructor(r){this.gl=r;r.getExtension("KHR_parallel_shader_compile"),this.vao=r.createVertexArray(),this.prog={trace:this.start(ne),clean:this.start(ce),show:this.start(ue)}}start(r){let e=this.gl,t=e.createProgram();for(let[a,o]of[[e.VERTEX_SHADER,se],[e.FRAGMENT_SHADER,r]]){let h=e.createShader(a);e.shaderSource(h,o),e.compileShader(h),e.attachShader(t,h),e.deleteShader(h)}return e.linkProgram(t),t}state="making";get ready(){if(this.state==="making"){let r=this.gl,e=r.getExtension("KHR_parallel_shader_compile"),t=Object.values(this.prog);if(e&&!t.every((o)=>r.getProgramParameter(o,e.COMPLETION_STATUS_KHR)))return!1;let a=t.find((o)=>!r.getProgramParameter(o,r.LINK_STATUS));if(this.state=a?"bad":"good",a)console.warn("3D view: the traced picture is not available here",r.getProgramInfoLog(a),...(r.getAttachedShaders(a)??[]).map((o)=>r.getShaderInfoLog(o)))}return this.state==="good"}get broken(){return this.state==="bad"}tex(r,e,t,a,o,h){let i=this.gl,n=i.createTexture();i.activeTexture(i.TEXTURE8),i.bindTexture(i.TEXTURE_2D,n);for(let d of[i.TEXTURE_MIN_FILTER,i.TEXTURE_MAG_FILTER])i.texParameteri(i.TEXTURE_2D,d,i.NEAREST);for(let d of[i.TEXTURE_WRAP_S,i.TEXTURE_WRAP_T])i.texParameteri(i.TEXTURE_2D,d,i.CLAMP_TO_EDGE);return i.texImage2D(i.TEXTURE_2D,0,t,r,e,0,a,o,h),n}setScene(r){let e=this.gl;if(this.scene)for(let t of Object.values(this.scene))e.deleteTexture(t);this.scene=r&&Math.max(r.nodeRows,r.triRows,r.attrRows)<=e.getParameter(e.MAX_TEXTURE_SIZE)?{nodes:this.tex(r.wide,r.nodeRows,e.RGBA32F,e.RGBA,e.FLOAT,r.nodes),tri:this.tex(r.wide,r.triRows,e.RGBA32F,e.RGBA,e.FLOAT,r.tri),attr:this.tex(r.wide,r.attrRows,e.RGBA32UI,e.RGBA_INTEGER,e.UNSIGNED_INT,r.attr)}:null,this.restart()}get hasScene(){return!!this.scene}frame(r,e,t){let a=this.gl,o=t.map((i)=>this.tex(r,e,i,a.RGBA,a.FLOAT,null)),h=a.createFramebuffer();return a.bindFramebuffer(a.FRAMEBUFFER,h),o.forEach((i,n)=>a.framebufferTexture2D(a.FRAMEBUFFER,a.COLOR_ATTACHMENT0+n,a.TEXTURE_2D,i,0)),a.drawBuffers(t.map((i,n)=>a.COLOR_ATTACHMENT0+n)),a.bindFramebuffer(a.FRAMEBUFFER,null),{fbo:h,tex:o}}free(){for(let r of[...this.sums??[],...this.wash??[]]){this.gl.deleteFramebuffer(r.fbo);for(let e of r.tex)this.gl.deleteTexture(e)}this.sums=this.wash=null}restart(){this.count=0,this.tile=0,this.begun=0}look(r){this.view=r,this.restart()}put(r,e,t,a){let o=this.gl;o.activeTexture(o.TEXTURE0+e),o.bindTexture(o.TEXTURE_2D,a),o.uniform1i(o.getUniformLocation(r,t),e)}quad(){let r=this.gl;r.bindVertexArray(this.vao),r.drawArrays(r.TRIANGLES,0,3),r.bindVertexArray(null)}step(r){let e=this.gl,t=this.view,a=this.scene;if(!t||!a||!this.ready||this.count>=oe)return!1;if(this.wait){if(e.clientWaitSync(this.wait.sync,0,0)===e.TIMEOUT_EXPIRED)return!1;e.deleteSync(this.wait.sync);let A=r-this.wait.since;if(this.wait=null,this.tile===0)this.side=Math.max(64,Math.min(4096,Math.round(this.side*(A<20?1.5:A>45?0.7:1))))}if(!this.sums||this.size[0]!==t.width||this.size[1]!==t.height){this.free(),this.size=[t.width,t.height];let y=[e.RGBA32F,e.RGBA16F,e.RGBA16F];this.sums=[this.frame(t.width,t.height,y),this.frame(t.width,t.height,y)],this.wash=[this.frame(t.width,t.height,[e.RGBA16F]),this.frame(t.width,t.height,[e.RGBA16F])]}if(this.tile===0)this.begun=r,this.cols=Math.ceil(t.width/this.side),this.rows=Math.ceil(t.height/this.side);let o=this.sums[this.count%2],h=this.sums[(this.count+1)%2],i=this.prog.trace,n=(y)=>e.getUniformLocation(i,y);e.useProgram(i),e.disable(e.BLEND),e.disable(e.DEPTH_TEST),e.colorMask(!0,!0,!0,!0),e.bindFramebuffer(e.FRAMEBUFFER,h.fbo),e.viewport(0,0,t.width,t.height),this.put(i,8,"uNodes",a.nodes),this.put(i,9,"uTri",a.tri),this.put(i,10,"uAttr",a.attr),this.put(i,11,"uSum",o.tex[0]),this.put(i,12,"uBase",o.tex[1]),this.put(i,13,"uFace",o.tex[2]);for(let[y,A]of[["uEye",t.eye],["uRight",t.right],["uUp",t.up],["uFwd",t.fwd],["uTop",t.top],["uBottom",t.bottom],["uOpen",t.rig.open]])e.uniform3f(n(y),A[0],A[1],A[2]);e.uniform2f(n("uSize"),t.width,t.height),e.uniform1f(n("uTan"),t.tan),e.uniform1f(n("uTable"),t.table),e.uniform1f(n("uLens"),t.lens),e.uniform1f(n("uFocus"),t.focus),e.uniform1i(n("uAt"),this.count),te(e,i,t.rig,t.side),e.uniform1i(n("uHeatOn"),0),t.heat?.(i);let d=Math.ceil(t.width/this.cols),R=Math.ceil(t.height/this.rows),q=this.tile%this.cols,I=this.rows-1-(this.tile/this.cols|0);e.enable(e.SCISSOR_TEST),e.scissor(q*d,I*R,d,R),this.quad(),e.disable(e.SCISSOR_TEST),e.bindFramebuffer(e.FRAMEBUFFER,null);let G=e.fenceSync(e.SYNC_GPU_COMMANDS_COMPLETE,0);if(G)this.wait={sync:G,since:r};if(e.flush(),++this.tile<this.cols*this.rows)return!1;return this.tile=0,this.count++,this.pace=r-this.begun,!0}cols=1;rows=1;show(r){let e=this.gl,t=this.sums?.[this.count%2],a=this.wash;if(!t||!a||!this.count)return;e.disable(e.BLEND),e.disable(e.DEPTH_TEST),e.viewport(0,0,this.size[0],this.size[1]);let o=this.prog.clean;e.useProgram(o),this.put(o,12,"uBase",t.tex[1]),this.put(o,13,"uFace",t.tex[2]),e.uniform1f(e.getUniformLocation(o,"uCount"),this.count);let h=t.tex[0];for(let n=0;n<5;n++)e.bindFramebuffer(e.FRAMEBUFFER,a[n%2].fbo),this.put(o,11,"uSum",h),e.uniform1i(e.getUniformLocation(o,"uWide"),1<<n),this.quad(),h=a[n%2].tex[0];e.bindFramebuffer(e.FRAMEBUFFER,null);let i=this.prog.show;if(e.useProgram(i),this.put(i,11,"uSum",h),this.put(i,12,"uBase",t.tex[1]),e.uniform1f(e.getUniformLocation(i,"uIn"),r),r<1)e.enable(e.BLEND);this.quad(),e.disable(e.BLEND),e.enable(e.DEPTH_TEST)}destroy(){if(this.setScene(null),this.free(),this.wait)this.gl.deleteSync(this.wait.sync);for(let r of Object.values(this.prog))this.gl.deleteProgram(r);this.gl.deleteVertexArray(this.vao)}}export{le as Tracer};

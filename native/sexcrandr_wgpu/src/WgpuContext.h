@@ -36,6 +36,9 @@ struct GpuTexture {
     }
 };
 
+// One step on the way to a picture, with the seconds since the last one. Said only with `BACKPLANE_STUDIO_TIMING`.
+void sayStep(const char* what);
+
 class WgpuContext {
   public:
     ~WgpuContext() { shutdown(); }
@@ -45,7 +48,8 @@ class WgpuContext {
     void shutdown();
 
     WGPUShaderModule createShaderModule(const std::string& wgslSource, const char* label = nullptr) const;
-    WGPUShaderModule loadShaderFile(const std::filesystem::path& path) const;
+    // `pre`: a file of its own that goes in front of it, for what more than one shader calls.
+    WGPUShaderModule loadShaderFile(const std::filesystem::path& path, const std::filesystem::path& pre = {}) const;
 
     // Upload RGBA8 texture with full mipmap chain (box-filtered in linear space for sRGB textures).
     GpuTexture createTextureRGBA8(const uint8_t* rgba, uint32_t w, uint32_t h, bool srgb,

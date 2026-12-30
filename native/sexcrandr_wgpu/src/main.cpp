@@ -352,7 +352,18 @@ bool heatCommand(DeferredRenderer& renderer, const std::string& line) {
                 renderer.heat().hide();
             }
         }
-    } else if (op == "way" && in >> x && std::isfinite(x)) renderer.heat().setWay(x);
+    } else if (op == "map") {
+        if (line.size() <= 4) renderer.heat().hide();
+        else {
+            try {
+                renderer.heat().show(CopperMap::read(line.substr(4)));
+            } catch (const std::exception& e) {
+                std::cerr << "[sexcrandr_wgpu] " << e.what() << "\n";
+                renderer.heat().hide();
+            }
+        }
+    } else if (op == "blend" && in >> x && std::isfinite(x)) renderer.heat().setBlend(x);
+    else if (op == "way" && in >> x && std::isfinite(x)) renderer.heat().setWay(x);
     else if (op == "smoke" && in >> x) renderer.heat().setSmoke(x != 0.0f);
     else return false;
     renderer.resetAccumulation();
@@ -558,6 +569,7 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
             h = static_cast<uint32_t>(std::clamp(y, 128.0f, 1600.0f));
             renderer.resize(ctx, w, h);
         } else if (op == "load") {
+            sayStep("load");
             auto next = loadManifest(line.substr(5));
             if (!renderer.loadScene(ctx, next, assetsDir)) throw std::runtime_error("Invalid replacement scene");
             // The camera is kept for a save of the same board, and starts again on another.
@@ -568,6 +580,7 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
                 applyShotPreset(cam, s, schema, "hero", manifest, aspect());
             }
             sayHeld(ctx);
+            sayStep("load done");
             std::cout << "loaded" << std::endl;
         } else if (op == "png") {
             // Full quality still from the live camera.
@@ -610,7 +623,9 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
             renderer.resetAccumulation();
             for (uint32_t i = 1; i <= samples; ++i)
                 renderer.renderSample(ctx, cam, rs, renderer.offscreenView(), i == samples);
+            sayStep("picture asked");
             auto picture = renderer.readOffscreen(ctx, raw); // waits for the GPU, so the time is its own
+            sayStep("picture here");
             if (moved) {
                 moving.took(Pace::ms(Clock::now() - began));
                 pace.add(asked, began, samples);
@@ -676,7 +691,7 @@ int main(int argc, char** argv) {
         bool flagRtIndirect = false;
         bool flagOidn = false;
         bool flagServe = false, flagRaw = false, flagWait = false;
-        std::string heatFile, heatWay = "1";
+        std::string heatFile, mapFile, heatWay = "1";
         bool heatSmoke = true;
         std::string customAssetsDir;
         std::string customShadersDir;
@@ -691,6 +706,7 @@ int main(int argc, char** argv) {
             if (a == "--raw") { flagRaw = true; continue; }
             if (a == "--wait") { flagWait = true; continue; }
             if (a == "--heat" && i + 1 < argc) { heatFile = argv[++i]; continue; }
+            if (a == "--map" && i + 1 < argc) { mapFile = argv[++i]; continue; }
             if (a == "--heat-way" && i + 1 < argc) { heatWay = argv[++i]; continue; }
             if (a == "--no-smoke") { heatSmoke = false; continue; }
             if (a == "--assets" && i + 1 < argc) { customAssetsDir = argv[++i]; continue; }
@@ -703,7 +719,7 @@ int main(int argc, char** argv) {
             std::cerr << "Usage: sexcrandr_wgpu --scene <scene.json> [--headless --out out.png] "
                          "[--shot hero|closeup|macro|top|bottom|...] [--width W] [--height H] "
                          "[--samples N] [--pathtrace] [--rt] [--oidn] [--serve [--raw]] [--wait] "
-                         "[--heat film.json [--heat-way 0..1] [--no-smoke]]\n";
+                         "[--heat film.json [--heat-way 0..1] [--no-smoke]] [--map map.json]\n";
             return 1;
         }
 
@@ -807,6 +823,7 @@ int main(int argc, char** argv) {
             phase("scene");
             if (flagWait) std::cout << "loaded" << std::endl;
 
+            if (!mapFile.empty()) renderer.heat().show(CopperMap::read(mapFile));
             if (!heatFile.empty()) {
                 renderer.heat().show(HeatFilm::read(heatFile));
                 heatCommand(renderer, "way " + heatWay);

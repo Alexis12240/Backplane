@@ -15,6 +15,8 @@ const CLICK: f32 = 4.;
 pub(super) struct Stream {
     pub image: Option<Arc<RenderImage>>,
     pub(super) bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    /// The size it was told, in the screen's own pixels.
+    pub(super) sized: Arc<Mutex<Option<(f32, f32)>>>,
     pub(super) drag: Option<(Action, Point<Pixels>)>,
     /// Where the button that selects, or the one that asks for a menu (true), went down, until it moves away from there: let go before
     /// that, it is a click.
@@ -128,7 +130,7 @@ impl ChildPane {
     /// Fills the picture's place and tells the renderer its size: also under the light page, so the first picture has it.
     pub(super) fn sizer(&self) -> impl IntoElement + use<> {
         let bounds = self.stream.bounds.clone();
-        let commands = self.commands.clone();
+        let (commands, sized) = (self.commands.clone(), self.stream.sized.clone());
         canvas(
             move |b, w, _| {
                 let mut prior = bounds.lock().unwrap();
@@ -137,6 +139,7 @@ impl ChildPane {
                     let height = f32::from(b.size.height);
                     if width > 1. && height > 1. {
                         let scale = w.scale_factor().min(2560. / width).min(1600. / height);
+                        *sized.lock().unwrap() = Some((width * scale, height * scale));
                         let _ = commands.send(format!(
                             "size {:.0} {:.0}\n", // i18n-ok: renderer protocol
                             width * scale,
@@ -153,6 +156,7 @@ impl ChildPane {
     }
 
     pub(super) fn surface(&self, cx: &mut Context<Backplane>) -> Div {
+        self.shown.draw();
         let mut pane = div()
             .relative()
             .w_full()

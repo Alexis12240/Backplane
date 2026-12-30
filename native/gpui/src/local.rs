@@ -33,6 +33,8 @@ pub struct Local {
     /// Per-machine, per-project overrides. Hiding a model never touches the design.
     pub mech_shelf: BTreeMap<String, BTreeMap<String,bool>>,
     pub theme: String, pub viewer_bg: String, pub viewer_bg_rgb: u32, pub solid_renderer: String, pub text_pct: u32, pub font: String, pub sidebar_px: u32, pub viewer_px: u32, pub sidebar_open: bool,
+    /// The card Auto found quicker for SexyRendr on this device ("dedicated" or "integrated"; "": not weighed, the fastest by its kind).
+    pub studio_card: String,
     /// The Diff page in one column or two ("split"): this device's choice, kept across restarts ("": not chosen, the hub's).
     pub diff_mode: String,
     pub editor: String, pub notifications: bool, pub default_view: String, pub shortcuts: BTreeMap<String, String>,
@@ -56,7 +58,7 @@ pub struct Local {
     pub viewer_detached: bool, pub viewer_window: Vec<f32>,
 }
 impl Default for Local {
-    fn default() -> Self { Local { diff_mode: String::new(), mech_shelf: Default::default(), lang: "auto".into(), theme: "hub".into(), viewer_bg: "auto".into(), viewer_bg_rgb: VIEWER_BG_SWATCHES[0].1, solid_renderer: "auto".into(), text_pct: 100, font: FONTS[0].0.into(), sidebar_px: 264, viewer_px: 0, sidebar_open: true, editor: String::new(), notifications: true, default_view: "last".into(), favs: vec![], shortcuts: BTreeMap::new(), split_hide: String::new(), split_main: 0., split_side: 0., streamer: false, streamer_share: true, streamer_apps: false, kicad_update_later: String::new(), app_channel: String::new(), side_tab: String::new(), viewer_detached: false, viewer_window: Vec::new() } }
+    fn default() -> Self { Local { studio_card: String::new(), diff_mode: String::new(), mech_shelf: Default::default(), lang: "auto".into(), theme: "hub".into(), viewer_bg: "auto".into(), viewer_bg_rgb: VIEWER_BG_SWATCHES[0].1, solid_renderer: "auto".into(), text_pct: 100, font: FONTS[0].0.into(), sidebar_px: 264, viewer_px: 0, sidebar_open: true, editor: String::new(), notifications: true, default_view: "last".into(), favs: vec![], shortcuts: BTreeMap::new(), split_hide: String::new(), split_main: 0., split_side: 0., streamer: false, streamer_share: true, streamer_apps: false, kicad_update_later: String::new(), app_channel: String::new(), side_tab: String::new(), viewer_detached: false, viewer_window: Vec::new() } }
 }
 
 pub fn path() -> Option<PathBuf> {
@@ -89,7 +91,7 @@ impl Local {
         l
     }
     /// What the app starts with; the language, 3D renderer, and desktop notifications toggle in force are set from it here, once.
-    pub fn load() -> Local { let l = path().map(|p| Local::read(&p)).unwrap_or_default(); crate::i18n::set_choice(&l.lang); crate::viewers::solid::set_renderer_choice(&l.solid_renderer); crate::screens::desk::set_enabled(l.notifications); l }
+    pub fn load() -> Local { let l = path().map(|p| Local::read(&p)).unwrap_or_default(); crate::i18n::set_choice(&l.lang); crate::viewers::solid::set_renderer_choice(&l.solid_renderer); #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))] crate::viewers::gpuuse::settled(&l.studio_card); crate::screens::desk::set_enabled(l.notifications); l }
     /// Written beside and renamed; a failure is said once on stderr and changes nothing else.
     pub fn save(&self) { self.try_save(); }
     pub fn try_save(&self) -> bool { path().is_some_and(|p| self.save_to(&p)) }

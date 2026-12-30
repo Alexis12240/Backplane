@@ -1,0 +1,35 @@
+# TEMPORARY, this fork's work branch only (not for upstream): which 3D models each KiCad a person can have on Windows gives SexyRendr.
+name: windows-models
+on:
+  push:
+    branches: [sexyboard/plataformas]
+    paths: ['.github/workflows/windows-models.yml', 'deploy/sexcrandr/**', 'test/windows/models/**']
+concurrency:
+  group: windows-models-${{ github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run: { shell: bash }
+jobs:
+  models:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: KiCad 10 and Backplane's own three
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          choco install kicad -y --no-progress | tail -2
+          python -m pip install -q numpy pillow pymupdf
+          cd "$RUNNER_TEMP"
+          for v in 10 17.3 18.1; do
+            from=$(grep -oE "const $([ $v = 18.1 ] && echo BLOOD_FROM || echo FROM): &str = \"[^\"]+\"" "$GITHUB_WORKSPACE/native/host/src/kicad/install.rs" | cut -d'"' -f2)
+            curl -fsSL --retry 3 -o $v.zip "https://$from/releases/download/backplane-kicad-v10.99.0-bp.$v/backplane-kicad-windows-x86_64-10.99.0-bp.$v.zip" && 7z x -y -obp$v $v.zip > /dev/null; rm -f $v.zip
+          done
+          git clone -q --depth 1 --branch 10.0.0 --filter=blob:none --sparse https://gitlab.com/kicad/code/kicad.git kc; git -C kc sparse-checkout set demos/pic_programmer
+      - name: what each one draws
+        run: bash test/windows/models/check.sh "$(cygpath -u "$RUNNER_TEMP")"

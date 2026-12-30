@@ -343,9 +343,10 @@ impl Backplane {
             Event::Data(tag,v) if tag==streamer::TAG => self.streamer_ids(&v,cx),
             Event::Data(tag,v) if tag=="hubupd" => { if self.hub_upd_ready && selfupdate::hub_said(&v) { self.app_check(cx); } cx.notify(); }
             Event::Data(tag,v) if tag=="names" => { screens::xprobe::got_names(self,&v); cx.notify(); }
-            Event::Data(tag,v) if tag=="xsel" => { screens::xprobe::got_select(self,&v); cx.notify(); }
+            Event::Data(tag,v) if tag=="xsel" => { screens::xprobe::got_select(self,&v); screens::mgmt_models::look(self,&v["result"]["look"],cx); cx.notify(); }
             Event::Data(tag,v) if tag=="power-map" => { screens::netmap::got(self,&v); self.ui_epoch+=1; cx.notify(); }
             Event::Data(tag,v) if tag=="power-film" => { screens::mgmt_power::got_film(self,&v,cx); self.ui_epoch+=1; cx.notify(); }
+            Event::Data(tag,v) if tag=="models" => { screens::mgmt_models::got(self,&v); self.ui_epoch+=1; cx.notify(); }
             Event::Data(tag,v) if tag=="xsel-tap" => { eprintln!("GPUI_LOG {}",serde_json::json!({"event":"xprobe_tap","ok":v["ok"],"kicad":v["kicad"],"found":v["found"],"error":v["error"]})); }
             #[cfg(feature = "dev-profile")] Event::Data("dev-profile", v) => devprof::hub_report(v),
             Event::Data("composer-launch", v) => {
@@ -538,6 +539,8 @@ impl Backplane {
         if name=="hub-check"{let _=self.tx.try_send(hub::Command::Rpc("update.check".into(),screens::settings::Secret(serde_json::json!({})),"hubchk"));return;}
         if !self.local.set(name,value){return;}
         if name=="theme"{theme::choose(&self.local.theme);}
+        #[cfg(any(target_os="linux",target_os="windows"))]
+        if name=="solid-renderer"{self.local.renderer_mode().make_current();self.studio_renderer_changed(cx);}
         if matches!(name,"theme"|"font"){cx.refresh_windows();}
         if name=="sidebar-open"{self.sidebar_open=self.local.sidebar_open;}
         if name=="notifications"{screens::desk::set_enabled(self.local.notifications);}
@@ -630,6 +633,11 @@ impl Backplane {
         if !opening{ui.open_local=false;ui.keys=false;ui.hubs=false;ui.accounts=false;} else {let (page,keys,hubs,accounts)=screens::settings::reopen(&ui.left);ui.open_local=true;ui.keys=keys;ui.hubs=hubs;ui.accounts=accounts;ui.page=page;self.screens.focus_settings=true;if accounts{screens::accounts::open_page(self,cx);}}
         if opening{self.solidcraft_lend(cx);}
         let _=self.tx.try_send(Command::Action("flag".into(),"settings".into()));cx.notify();
+    }
+    /// Ctrl+, (Cmd+,): Settings, over whatever else was open. Pressed again it stays open: Esc or the gear shuts it.
+    pub(crate) fn settings_key(&mut self,cx:&mut Context<Self>){
+        self.palette_close(cx);self.keysheet_close(cx);
+        if !screens::settings::is_open(self){self.open_settings(cx);}
     }
     /// Bring this Backplane window to the foreground and unminimize it (for notification clicks, protocol links, and tray actions).
     pub(crate) fn focus_window(&mut self, cx: &mut Context<Self>) {

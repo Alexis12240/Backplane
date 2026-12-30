@@ -1,5 +1,5 @@
 //! The 3D page on the GPU. The model goes into one device buffer when it arrives and stays there; a picture is then one small uniform block, three draws and a read back, on the
-//! worker thread, with a context of its own (gpui lends out neither its device nor a way to draw into its frame on Linux, so the picture reaches it as an image). None from `new`
+//! worker thread, with a context of its own (gpui lends out neither its device nor a way to draw into its frame, so the picture reaches it as an image). None from `new`
 //! when the machine has no usable device, or only a software one, which draws slower than raster.rs: the page then uses that. BACKPLANE_SOLID_RENDERER=cpu or gpu forces the choice.
 use super::{heatfilm::Smoke, raster::Backdrop, relief::Relief, raystudio::{self as studio, Studio}};
 use super::solid::{Camera, Mesh, RendererMode};
@@ -107,6 +107,10 @@ struct Pipelines { bg: gpu::RenderPipeline, opaque: gpu::RenderPipeline, depth: 
 /// `fades`: each group's fade (Mesh::groups), host memory rewritten for each picture, `cap` floats long.
 /// `cache`: bounded LRU of parked VRAM vertex buffers (still backed by live `Arc<Mesh>` via `Weak`) so A→B→A switches avoid re-upload.
 pub struct Gpu { ctx: std::mem::ManuallyDrop<gpu::Context>, encoder: gpu::CommandEncoder, pipes: Pipelines, targets: Vec<Target>, models: Vec<Model>, cache: Vec<Model>, cache_bytes: usize, fades: Option<(gpu::Buffer, usize)>, /** what `heat` was packed to, for the next picture (none: the board as it is) */ pub heat: Option<Vec<f32>>, heat_buf: Option<(gpu::Buffer, usize)>, /** the parts' shadows in the next pictures */ pub relief: Option<Arc<Relief>>, relief_buf: Option<(gpu::Buffer, usize, Option<Arc<Relief>>)>, last: Option<gpu::SyncPoint>, /** Mux's */ smoke: Option<Smoke>, /** the studio, where this device has room for it; else `pipes` draw */ studio: Option<Studio>, pub device: String }
+// Metal's command buffer and counter objects are not marked Send in Rust, though Metal lets any thread use them, one at a time. A `Gpu` is only ever
+// reached through the lock around it (`mux`), so two threads never use one at once.
+#[cfg(target_os = "macos")]
+unsafe impl Send for Gpu {}
 
 /// Copies `n` bytes out of the read buffer. It is host memory the CPU does not cache (blade offers none that is: `Upload` is write-combined system memory, and
 /// `Shared` can be the card's own memory across the bus, 75 to 150 ms for one 1600 x 1000 picture on an RTX 5080), where ordinary loads crawl and streaming
@@ -167,6 +171,7 @@ pub const AUTO_DGPU_TRIS: usize = 20_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdapterKind { Integrated, Discrete, Virtual, Cpu, Other }
 impl AdapterKind {
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     fn from_vk(t: i32) -> Self { match t { 1 => Self::Integrated, 2 => Self::Discrete, 3 => Self::Virtual, 4 => Self::Cpu, _ => Self::Other } }
     pub fn tag(self) -> &'static str { match self { Self::Discrete => "dgpu", Self::Integrated => "igpu", _ => "gpu" } }
 }
@@ -216,14 +221,32 @@ pub fn candidate_adapters(adapters: &[Adapter], mode: RendererMode, tris: usize)
 /// NVIDIA's Linux Vulkan ICD (`libGLX_nvidia.so.0`) races on global init if two threads call
 /// `vkCreateInstance` concurrently, and Khronos Vulkan-Loader's `vkDestroyDevice` walks global
 /// `loader.instances` while `vkEnumeratePhysicalDevices` mutates `inst->icd_terms`.
-fn vk_init_lock() -> std::sync::MutexGuard<'static, ()> {
+fn vk_init_lock() -> VkInit {
     static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    VkInit::new(LOCK.lock().unwrap_or_else(|e| e.into_inner()))
 }
+/// On a Windows laptop with two cards, the driver's own Vulkan layer may list only the one it would choose, and the other could never be picked here.
+/// Each layer names the variable that turns it off; it is set only while a list or a device is made, so programs started from here do not have it.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+/* i18n-ok: process environment */ pub const HIDING_LAYERS_OFF: [(&str, &str); 2] = [("DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1", "1"), ("DISABLE_LAYER_NV_OPTIMUS_1", "1")];
+struct VkInit { #[cfg(target_os = "windows")] set: Vec<&'static str>, _held: std::sync::MutexGuard<'static, ()> }
+impl VkInit {
+    fn new(held: std::sync::MutexGuard<'static, ()>) -> Self {
+        // SAFETY: Windows' own environment calls take a lock (std's note on `set_var`).
+        #[cfg(target_os = "windows")]
+        let set = HIDING_LAYERS_OFF.iter().filter(|(k, _)| std::env::var_os(k).is_none()).map(|(k, v)| { unsafe { std::env::set_var(k, v) }; *k }).collect();
+        VkInit { #[cfg(target_os = "windows")] set, _held: held }
+    }
+}
+#[cfg(target_os = "windows")]
+impl Drop for VkInit { fn drop(&mut self) { for k in &self.set { unsafe { std::env::remove_var(k) } } } }
 
 /// Minimal Vulkan physical device probe (returns `None` if no Vulkan loader can be opened, so callers may fall back to `device_id = 0`).
 /// Intentionally keeps the loaded Vulkan library handle open for the process lifetime: unloading `libvulkan` / `vulkan-1.dll` and its ICDs
 /// right before `blade-graphics` reloads them is unsafe on NVIDIA drivers.
+#[cfg(target_os = "macos")]
+fn probe_vulkan() -> Option<Vec<Adapter>> { None }
+#[cfg(not(target_os = "macos"))]
 fn probe_vulkan() -> Option<Vec<Adapter>> {
     let _guard = vk_init_lock();
     use std::ffi::{c_char, c_void, CStr};
@@ -307,10 +330,30 @@ fn probe_vulkan() -> Option<Vec<Adapter>> {
     }
 }
 
+/// What to try where the adapters cannot be listed: the system's own choice. A Mac has that one only (Metal), whichever GPU is asked for.
+fn unlisted(mode: RendererMode) -> Vec<(u32, &'static str)> {
+    if matches!(mode, RendererMode::Auto | RendererMode::Dedicated) || cfg!(target_os = "macos") && mode == RendererMode::Integrated { vec![(0, "gpu")] } else { Vec::new() }
+}
+
 pub fn adapters() -> &'static Option<Vec<Adapter>> {
-    static LIST: OnceLock<Option<Vec<Adapter>>> = OnceLock::new();
     LIST.get_or_init(probe_vulkan)
 }
+static LIST: OnceLock<Option<Vec<Adapter>>> = OnceLock::new();
+/// The cards listed, for a person to read. Never waits: the first call has them listed on a thread of its own.
+pub fn found() -> Vec<super::gpuuse::Card> {
+    use super::gpuuse::{Card, Kind};
+    static ASKED: std::sync::Once = std::sync::Once::new();
+    if LIST.get().is_none() { ASKED.call_once(|| { let _ = std::thread::Builder::new().name("gpu-list".into()).spawn(|| { adapters(); }); }); }
+    let kind = |k| match k { AdapterKind::Discrete => Kind::Dedicated, AdapterKind::Integrated => Kind::Integrated, AdapterKind::Cpu => Kind::Cpu, _ => Kind::Other };
+    LIST.get().and_then(Option::as_ref).into_iter().flatten().map(|a| Card { kind: kind(a.kind), api: String::new(), name: a.name.clone() }).collect()
+}
+/// The setting was changed by the person: a card that failed before is tried again, and Auto weighs the integrated one anew.
+pub fn renderer_changed() { AGAIN.store(true, std::sync::atomic::Ordering::Relaxed); super::gpuuse::changed(); }
+static AGAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The size Auto chooses by. A model counts as heavy on a machine whose integrated card could not give the full picture of a light one (`tired`), and
+/// while the dedicated card is already drawing (`there`): two views side by side, or a board whose parts are still arriving, would move everything
+/// between the cards at each picture.
+fn weight(tris: usize, tired: bool, there: bool) -> usize { if tired || there { tris.max(AUTO_DGPU_TRIS) } else { tris } }
 
 /// An adapter slot: once a device fails a picture it is marked `Failed` and leaked (`std::mem::forget`) for the rest of the process
 /// rather than torn down or retried, because a wedged GPU driver can hang or double-free on teardown.
@@ -319,7 +362,7 @@ enum Slot { Ready(Gpu), Failed }
 /// Lazily initialized GPU multiplexer: keeps one context per active adapter for the process lifetime (never torn down on exit) and releases
 /// uploaded vertex buffers when switching adapters or dropping to CPU.
 #[derive(Default)]
-pub struct Mux { /** the heat of the next pictures (Heat::pack), or none */ pub heat: Option<Vec<f32>>, /** the parts' shadows in them */ pub relief: Option<Arc<Relief>>, /** the smoke over parts past a limit (the studio's only) */ pub smoke: Option<Smoke>, slots: Vec<(u32, Slot)>, active: Option<usize> }
+pub struct Mux { /** the heat of the next pictures (Heat::pack), or none */ pub heat: Option<Vec<f32>>, /** the parts' shadows in them */ pub relief: Option<Arc<Relief>>, /** the smoke over parts past a limit (the studio's only) */ pub smoke: Option<Smoke>, slots: Vec<(u32, Slot)>, active: Option<usize>, /** the integrated card fell short of the full picture */ tired: bool, /** the card the traced picture was last weighed on (raystudio.rs `is_slow`) */ weighed: Option<u32> }
 impl Mux {
     fn slot_index(&mut self, device_id: u32, tag: &str, allow_software: bool) -> usize {
         if let Some(i) = self.slots.iter().position(|(id, _)| *id == device_id) { return i }
@@ -341,11 +384,18 @@ impl Mux {
         }
     }
     pub fn render_layers(&mut self, mode: RendererMode, tris: usize, layers: &[(&Arc<Mesh>, Option<u32>)], fades: &[f32], cam: &Camera, w: usize, h: usize, back: &Backdrop) -> Option<(Vec<u8>, &'static str)> {
+        if AGAIN.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            self.clear_all(); // and no active one, so the slots can move
+            self.slots.retain(|(_, s)| matches!(s, Slot::Ready(_))); self.tired = false;
+        }
         if mode == RendererMode::Cpu { self.clear_all(); return None }
         let force_gpu = std::env::var("BACKPLANE_SOLID_RENDERER").is_ok_and(|v| v.trim() == "gpu");
         let mut candidates: Vec<(u32, &'static str)> = match adapters() {
-            Some(list) => candidate_adapters(list, mode, tris),
-            None => if matches!(mode, RendererMode::Auto | RendererMode::Dedicated) { vec![(0, "gpu")] } else { Vec::new() },
+            Some(list) => {
+                let there = self.active.and_then(|i| self.slots.get(i)).is_some_and(|(id, _)| list.iter().any(|a| a.id == *id && a.kind == AdapterKind::Discrete));
+                candidate_adapters(list, mode, weight(tris, self.tired, there))
+            }
+            None => unlisted(mode),
         };
         if candidates.is_empty() && force_gpu { candidates.push((0, "gpu")); }
         if candidates.is_empty() { self.clear_all(); return None }
@@ -353,9 +403,17 @@ impl Mux {
             let idx = self.slot_index(id, tag, force_gpu);
             if matches!(self.slots[idx].1, Slot::Failed) { continue }
             if let Some(prev) = self.active { if prev != idx { if let Some((_, Slot::Ready(g))) = self.slots.get_mut(prev) { g.clear_all(); } } }
+            if self.weighed != Some(id) { if self.weighed.is_some() { studio::other_card(); } self.weighed = Some(id); }
             let rendered = if let Slot::Ready(g) = &mut self.slots[idx].1 { g.heat.clone_from(&self.heat); g.relief.clone_from(&self.relief); g.smoke = self.smoke; g.render_layers(layers, fades, cam, w, h, back) } else { None };
             if let Some(px) = rendered {
                 self.active = Some(idx);
+                if let Slot::Ready(g) = &self.slots[idx].1 {
+                    super::gpuuse::page_drew(tag, &g.device);
+                    if mode == RendererMode::Auto && tag == "igpu" && !self.tired && (studio::is_slow() || g.studio.as_ref().is_none_or(Studio::plainer)) {
+                        log::info!("3D page: {} falls short of the full picture; the dedicated card draws from here on, where there is one", g.device);
+                        self.tired = true;
+                    }
+                }
                 return Some((px, tag));
             }
             log::warn!("3D page: GPU device {id:#x} ({tag}) failed a picture, trying fallback");
@@ -383,7 +441,7 @@ pub fn prewarm(mode: RendererMode) {
         let force_gpu = std::env::var("BACKPLANE_SOLID_RENDERER").is_ok_and(|v| v.trim() == "gpu");
         let candidates = match adapters() {
             Some(list) => candidate_adapters(list, mode, AUTO_DGPU_TRIS),
-            None => if matches!(mode, RendererMode::Auto | RendererMode::Dedicated) { vec![(0, "gpu")] } else { Vec::new() },
+            None => unlisted(mode),
         };
         if let Some(&(id, tag)) = candidates.first() {
             let mut m = mux().lock().unwrap_or_else(|e| e.into_inner());
@@ -645,10 +703,10 @@ impl Gpu {
         let kept = studio::kept(); let mut px = self.read(done.clone(), read, w, h, if kept { WAIT_MS * 15 } else { WAIT_MS });
         if px.is_none() && self.wait() { // it answers, only not in time: this picture is had late, the next ones plainly
             px = self.read(done, read, w, h, 0); if let Some(b) = staging { self.ctx.destroy_buffer(b); }
-            log::info!("3D page: {} is too slow for the studio, drawing plainly", self.device); s.forget(&self.ctx); return px
+            log::info!("3D page: {} is too slow for the studio, drawing plainly", self.device); s.close(&self.ctx); return px
         }
         if let Some(b) = staging { self.ctx.destroy_buffer(b); }
-        if px.is_some() && !fresh && !s.keeps_up(begun.elapsed().as_secs_f64() * 1000.0) { log::info!("3D page: {} is too slow for the studio, drawing plainly", self.device); s.forget(&self.ctx); return px }
+        if px.is_some() && !fresh && !s.keeps_up(begun.elapsed().as_secs_f64() * 1000.0) { log::info!("3D page: {} is too slow for the studio, drawing plainly", self.device); s.close(&self.ctx); return px }
         self.studio = Some(s);
         px
     }
@@ -705,7 +763,7 @@ impl Gpu {
 impl Drop for Gpu {
     fn drop(&mut self) {
         self.wait();
-        if let Some(mut s) = self.studio.take() { s.forget(&self.ctx); }
+        if let Some(s) = self.studio.take() { s.close(&self.ctx); }
         for t in std::mem::take(&mut self.targets) { self.drop_target(t); }
         for m in std::mem::take(&mut self.models) { self.ctx.destroy_buffer(m.verts); }
         for m in std::mem::take(&mut self.cache) { self.ctx.destroy_buffer(m.verts); }
@@ -794,4 +852,49 @@ mod tests {
         renderer.join().unwrap();
     }
 
+    fn one() -> Arc<Mesh> {
+        Arc::new(Mesh {
+            tris: vec![[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]], normals: vec![[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]], colors: vec![0x00ff0000],
+            groups: vec![0], refs: vec![String::new()], looks: vec![], without: crate::viewers::solid::LeftOut::Nothing, center: [0.3, 0.3, 0.0], radius: 1.0,
+        })
+    }
+    #[test]
+    fn auto_moves_to_the_dedicated_card_and_stays_while_it_draws() {
+        let two = [Adapter { id: 1, kind: AdapterKind::Integrated, name: "i".into() }, Adapter { id: 2, kind: AdapterKind::Discrete, name: "d".into() }];
+        let first = |tris, tired, there| candidate_adapters(&two, RendererMode::Auto, weight(tris, tired, there))[0].1;
+        assert_eq!(first(100, false, false), "igpu", "a light model alone");
+        assert_eq!(first(AUTO_DGPU_TRIS, false, false), "dgpu", "a heavy one");
+        assert_eq!(first(100, false, true), "dgpu", "a light one beside a heavy one: no going back and forth");
+        assert_eq!(first(100, true, false), "dgpu", "a light one the integrated card could not draw in full");
+        // what the person asked for by name is not Auto's to weigh
+        assert_eq!(candidate_adapters(&two, RendererMode::Integrated, weight(9_000_000, true, true)), vec![(1, "igpu")]);
+        // one card only: it draws whatever the weight
+        assert_eq!(candidate_adapters(&two[..1], RendererMode::Auto, weight(9_000_000, true, true)), vec![(1, "igpu")]);
+    }
+    /// On a machine with an integrated and a dedicated card (or a Vulkan layer that pretends so); nothing to see on any other.
+    #[test]
+    fn two_cards_are_each_drawn_with_as_asked() {
+        let kinds = |k| adapters().as_ref().is_some_and(|l| l.iter().any(|a| a.kind == k));
+        if !kinds(AdapterKind::Integrated) || !kinds(AdapterKind::Discrete) { eprintln!("not two cards here: skipped"); return }
+        let (m, mut mux) = (one(), Mux::default());
+        let cam = Camera::fitted(&m);
+        let mut on = |mux: &mut Mux, mode, tris| mux.render_layers(mode, tris, &[(&m, Some(0))], &[1.0], &cam, 64, 64, &Backdrop::DARK).map(|r| r.1);
+        assert_eq!(on(&mut mux, RendererMode::Dedicated, 1), Some("dgpu"));
+        assert_eq!(on(&mut mux, RendererMode::Integrated, AUTO_DGPU_TRIS), Some("igpu"));
+        assert_eq!(on(&mut mux, RendererMode::Cpu, 1), None);
+        mux.tired = false; // software cards are too slow for the studio, and say so
+        assert_eq!(on(&mut mux, RendererMode::Auto, 1), Some("igpu"));
+        assert_eq!(on(&mut mux, RendererMode::Auto, AUTO_DGPU_TRIS), Some("dgpu"));
+        assert_eq!(on(&mut mux, RendererMode::Auto, 1), Some("dgpu"), "it stays while it draws");
+        mux.tired = false; mux.forget();
+        assert_eq!(on(&mut mux, RendererMode::Auto, 1), Some("igpu"), "every page put away: weighed anew");
+        mux.tired = true;
+        assert_eq!(on(&mut mux, RendererMode::Auto, 1), Some("dgpu"), "the integrated one fell short");
+        // the dedicated card failed: the integrated one draws, and the setting chosen again tries it once more
+        let at = mux.slots.iter().position(|(id, _)| adapters().as_ref().unwrap().iter().any(|a| a.id == *id && a.kind == AdapterKind::Discrete)).unwrap();
+        mux.clear_all(); mux.slots[at].1 = Slot::Failed;
+        assert_eq!(on(&mut mux, RendererMode::Dedicated, 1), Some("igpu"));
+        renderer_changed();
+        assert_eq!(on(&mut mux, RendererMode::Dedicated, 1), Some("dgpu"));
+    }
 }

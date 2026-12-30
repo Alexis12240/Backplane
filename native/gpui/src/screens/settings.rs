@@ -696,7 +696,7 @@ pub fn device_finds(rows: &[Row]) -> HashMap<String, Vec<Find>> {
 /* i18n-ok: section headings matched, not drawn */ const DEVICE_PAGES: &[(&str, &str)] = &[("Appearance", "general"), ("Layout", "general"), ("Streaming", "general"), ("Notifications", "notifications"), ("Keyboard shortcuts", "@keys")];
 /// This device's rows on General that are under its first fold (`DEVICE_FOLD`).
 /* i18n-ok: drawn through trs by fold_el */ const DEVICE_FOLD: &str = "Display & 3D";
-/* i18n-ok: row labels matched, not drawn */ const DEVICE_ADV_LABELS: &[&str] = &["3D viewer background", "Custom background colour", "3D renderer", "Sidebar width", "Opens on"];
+/* i18n-ok: row labels matched, not drawn */ const DEVICE_ADV_LABELS: &[&str] = &["3D viewer background", "Custom background colour", "Sidebar width", "Opens on"];
 /// This device's rows on `page` (a canonical page id, or legacy `@keys`/`appearance`/`privacy`), in their order.
 pub fn device_section(page: &str, rows: &[Row]) -> Vec<Row> {
     let mut at = ""; let mut sec = ""; let mut out: Vec<Row> = Vec::new();
@@ -2219,7 +2219,7 @@ pub fn device_rows(l: &crate::local::Local) -> Vec<Row> {
         /* i18n-ok: drawn through trs by row_el, nav_title or the title */ r("Custom background colour", lo::VIEWER_BG_SWATCHES.iter().find(|(_, c)| l.viewer_bg == "custom" && l.viewer_bg_rgb == *c).map_or("", |(lab, _)| *lab), lo::VIEWER_BG_SWATCHES.iter().map(|(lab, c)| b(lab, "viewer-bg-color", &format!("{c:06x}"), l.viewer_bg == "custom" && l.viewer_bg_rgb == *c))
             /* i18n-ok: drawn through trs by row_el */ .chain([b("Lighter", "viewer-bg-shade", "+", false), b("Darker", "viewer-bg-shade", "-", false)]).collect()),
         #[cfg(any(target_os = "linux", target_os = "windows"))]
-        /* i18n-ok: drawn through trs by row_el, nav_title or the title */ r("3D renderer", "Auto uses the dedicated GPU for heavy models.", lo::SOLID_RENDERERS.iter().map(|(k, lab)| b(lab, "solid-renderer", k, l.solid_renderer == *k)).collect()),
+        /* i18n-ok: drawn through trs by row_el, nav_title or the title */ r("3D renderer", &crate::viewers::gpuuse::note(), lo::SOLID_RENDERERS.iter().map(|(k, lab)| b(lab, "solid-renderer", k, l.solid_renderer == *k)).collect()),
         /* i18n-ok: drawn through trs by row_el, nav_title or the title */ r("Layout", "", vec![]),
         /* i18n-ok: drawn through trs by row_el, nav_title or the title */ r("Sidebar width", &tf("gpui.settings.px", &[("px", l.sidebar_px.into())]), vec![b("Narrower", "sidebar-width", "-", false), b("Wider", "sidebar-width", "+", false)]),
         /* i18n-ok: drawn through trs by row_el, nav_title or the title */ r("Sidebar", "At launch", vec![b("Open", "sidebar-open", "on", l.sidebar_open), b("Folded", "sidebar-open", "off", !l.sidebar_open)]),

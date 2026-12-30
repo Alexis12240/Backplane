@@ -68,8 +68,8 @@ flate2 = { version = "1.1", default-features = false, features = ["rust_backend"
 x11rb = { version = "0.13", default-features = false, features = ["shape", "xfixes"] }
 gpui = { version = "=0.2.2", default-features = false, features = ["x11"] }
 
-# The 3D page's own GPU context (viewers/solid_gpu.rs): Vulkan offscreen on Linux and Windows.
-[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+# The 3D page's own GPU context (viewers/solid_gpu.rs), offscreen: Vulkan on Linux and Windows, Metal on macOS.
+[target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))'.dependencies]
 blade-graphics = "0.7.0"
 blade-macros = "0.3.0"
 bytemuck = { version = "1", features = ["derive"] }

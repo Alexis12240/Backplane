@@ -27,6 +27,9 @@ pub const NEEDS: [(&str, &str, &str); 3] = [
     ("power", "watts", "the watts the part turns into heat: measured, or worked out from its currents and voltages"),
     ("resistance", "rth_k_w", "the thermal resistance from junction to air (θJA), K/W: the datasheet's thermal table, for copper like this board's"),
 ];
+/// Without a range the answer also has the junction with this many times the resistance: a datasheet's value may change by half between a board
+/// with one copper layer and one with four (Texas Instruments SPRA953C, 1.2).
+const NO_RANGE: f64 = 1.5;
 /// The words kept of where a number comes from.
 const FROM_MAX: usize = 160;
 
@@ -51,7 +54,7 @@ pub fn estimate(q: &Ask) -> Outcome {
 pub const TOOL: &str = "kicad_heat";
 
 pub fn def() -> Value {
-    json!({"name": TOOL, "description": "Estimated junction temperature of one part of the board in steady state: ambient_c + watts × rth_k_w. Leave out any number you do not have: the answer is then `missing_data`, names what is missing and gives no temperature. Never fill one in by guessing; find it, or ask the person. Give everything again when you have it. An estimate, not a measurement: report it as one, with what it assumes. The junction only, not the case or the board; heat from the parts nearby is not counted.",
+    json!({"name": TOOL, "description": "Estimated junction temperature of one part of the board in steady state: ambient_c + watts × rth_k_w. Without rth_range the answer also has `no_range`, the junction with half as much resistance again: say it too. Leave out any number you do not have: the answer is then `missing_data`, names what is missing and gives no temperature. Never fill one in by guessing; find it, or ask the person. Give everything again when you have it. An estimate, not a measurement: report it as one, with what it assumes. The junction only, not the case or the board; heat from the parts nearby is not counted.",
         "inputSchema": {"type": "object", "properties": {
             "path": {"type": "string", "description": "Absolute path of the board (.kicad_pcb)."},
             "ref": {"type": "string", "description": "The part's reference (\"U1\")."},
@@ -111,6 +114,10 @@ pub fn answer(b: &Pcb, q: &Ask) -> Result<Value, String> {
             v["junction_c"] = json!(round(junction_c));
             if let Some((lo, hi)) = range_c { v["junction_range_c"] = json!([round(lo), round(hi)]) }
             v["over_limit"] = json!(over.id());
+            if let (None, Some(r)) = (q.rth_range, q.rth_k_w) {
+                let c = estimate(&Ask { rth_k_w: Some(r * NO_RANGE), ..q.clone() });
+                if let Outcome::Estimated { junction_c, over, .. } = c { v["no_range"] = json!({"rth_k_w": r * NO_RANGE, "junction_c": round(junction_c), "over_limit": over == Over::Yes}) }
+            }
             let mut assumed = vec!["steady state: the watts have run long enough for the temperature to settle", "the thermal resistance given holds for this part on this board, in this air", "no heat from the parts nearby, and none carried away through a heatsink or enclosure unless the resistance counts it"];
             if q.watts_from.is_empty() { assumed.push("the watts, whose source was not given") }
             if q.rth_from.is_empty() { assumed.push("the thermal resistance, whose source was not given") }

@@ -3,13 +3,14 @@
 //   BP_TMP=… bun web/test/power-panel-e2e.mjs <hub test executable> <screenshot dir>
 // The browser is served the freshly built web/dist. The panel's questions are seeded in the hub's home, as `kicad_copper` keeps them.
 // Covers: a row a net with its numbers, one of them through the ground plane; the map of volts and of current over the board, with the camera left
-// where it was; a press lights the net's copper on the board and shows its loads; a save of the board changes the number; Remove drops the row;
+// where it was; a press lights the net's copper on the board and shows its loads; a save of the board changes the number; Compare says what changed since a commit, for the same loads, and stops;
+// Remove drops the row;
 // the film of how the board warms, on the 3D view;
 // under the nets, the parts' estimated temperatures: a press lights the part, one with a number missing says which and sends the request for it;
 // "Ask the agent" sends the hub's request.
 import assert from 'node:assert/strict';
 import { withBrowser, withTestTls } from '../../test/web/rig.mjs';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import { createServer } from 'node:net';
@@ -28,6 +29,8 @@ await fs.mkdir(output, { recursive: true });
 for (const ext of ['kicad_pcb', 'kicad_sch', 'kicad_prl']) await fs.copyFile(new URL('plot/ecc83-pp.' + ext, fixtures), path.join(project, 'ecc83-pp.' + ext));
 const pro = path.join(project, 'ecc83-pp.kicad_pro'), pcb = path.join(project, 'ecc83-pp.kicad_pcb');
 await fs.writeFile(pro, '{}');
+const git = (...a) => execFileSync('git', ['-C', project, '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...a], { stdio: 'ignore' });
+git('init', '-q'); git('add', '.'); git('commit', '-qm', 'First layout');
 await fs.mkdir(agents);
 await fs.writeFile(path.join(temp, 'registry-clock'), String(Date.now()));
 await fs.writeFile(path.join(agents, 'claude'), '#!/bin/sh\nexec bun "$BP_WEB_STANDIN" "$@"\n', { mode: 0o700 });
@@ -40,9 +43,9 @@ await fs.writeFile(seed, [
 ].map(e => JSON.stringify(e)).join('\n') + '\n');
 
 // ---- the questions: the heater, a signal net, and the ground, which has a plane
-const HOT = 'Net-(P4-PM)', FINE = 'Net-(P2-P1)', PLANE = 'GND';
+const HOT = 'Net-(P4-PM)', FINE = 'Net-(P2-P1)', SAME = 'Net-(P3-P1)', PLANE = 'GND';
 const ask = (net, source, loads) => ({ net, source, loads: loads.map(([pad, amps]) => ({ pad, amps })), copper_c: 20, plating_um: 20 });
-const asks = [ask(HOT, 'P4.2', [['U1.4', 5], ['U1.5', 5]]), ask(FINE, 'P2.1', [['R3.1', 0.05]]), ask(PLANE, 'P1.1', [['P3.2', 0.3]])];
+const asks = [ask(HOT, 'P4.2', [['U1.4', 5], ['U1.5', 5]]), ask(FINE, 'P2.1', [['R3.1', 0.05]]), ask(SAME, 'P3.1', [['C1.1', 0.1]]), ask(PLANE, 'P1.1', [['P3.2', 0.3]])];
 // ---- the parts: the valve inside its limit, the connector over it, a resistor with a number missing (made-up numbers)
 const heat = [{ ref: 'U1', ambient_c: 30, watts: 0.8, watts_from: 'example figure', rth_k_w: 45, rth_range: [35, 55], rth_from: 'example figure', limit_c: 125 },
   { ref: 'P4', ambient_c: 45, watts: 1.2, rth_k_w: 55, limit_c: 105 }, { ref: 'R1', ambient_c: 30, watts: 0.15, watts_from: 'example figure' }];
@@ -85,13 +88,13 @@ try {
       await fs.writeFile(kept, JSON.stringify({ project: pro, asks, heat }));
       const rowsNow = async () => { const v = (await rpc('mgmt.watch', { project: pro })).data?.power; return v?.rows ?? []; };
       const until = async (what, ok) => { for (let i = 0; i < 600; i++) { const r = await rowsNow(); if (ok(r)) return r; await Bun.sleep(150); } assert.fail(what + ': ' + JSON.stringify(await rowsNow())); };
-      const rows = await until('three rows', r => r.length === 3);
+      const rows = await until('four rows', r => r.length === 4);
       const of = net => rows.find(r => r.net === net);
       assert.equal(of(HOT).status, 'computed'); assert.equal(of(FINE).status, 'computed'); assert.equal(of(PLANE).status, 'computed');
       step('the hub worked the rows out', { rows: rows.map(r => ({ net: r.net, status: r.status, drop_mv: r.drop_mv, loss_w: r.loss_w, load: r.load, reason: r.reason })) });
 
       await withBrowser(tls, async (context, origin) => {
-        for (const [file, type] of [['app.js', 'application/javascript'], ['viewer-pane.js', 'application/javascript'], ['solid3d.js', 'application/javascript'], ['trace3d.js', 'application/javascript'], ['mesh-worker.js', 'application/javascript'], ['style.css', 'text/css']]) {
+        for (const [file, type] of [['app.js', 'application/javascript'], ['mgmt.js', 'application/javascript'], ['viewer-pane.js', 'application/javascript'], ['solid3d.js', 'application/javascript'], ['trace3d.js', 'application/javascript'], ['mesh-worker.js', 'application/javascript'], ['style.css', 'text/css']]) {
           const body = await fs.readFile(new URL('assets/' + file, DIST));
           await context.route(u => new URL(u).pathname === '/assets/' + file, r => r.fulfill({ status: 200, contentType: type, body }));
         }
@@ -112,9 +115,9 @@ try {
           await tid('sidebar-list').waitFor();
           await tid('thread-row-t1').click();
           await tid('timeline').waitFor();
-          await tid('rail-board').click();
+          // Simulate, with nothing open: the board, and the panel beside it
+          await tid('rail-simulate').click();
           await tid('viewer-pane').waitFor();
-          await tid('mgmt-tab-power').click();
           await tid('mgmt-power-rows').waitFor();
           await tid('ke-tab-layers').click(); // the editor's side panel closed: the whole board shows
           await tid('viewer-pane').getByRole('button', { name: 'Fit', exact: true }).first().click();
@@ -122,6 +125,28 @@ try {
           await shot('1-panel');
           const board = tid('viewer-pane').locator('canvas').first();
           const dark = await board.screenshot();
+          // what there is to see: a press shows it over the board and lights its entry, another takes it off; what was never simulated is offered
+          const lights = () => page.locator('[data-testid^="mgmt-start-"][aria-pressed="true"]').evaluateAll(e => e.map(x => x.dataset.testid));
+          assert.equal(await tid('mgmt-power-starts').locator('button').count(), 5); assert.match(await tid('mgmt-start-fault').textContent(), /Not simulated yet/);
+          assert.ok((await tid('rail-simulate').getAttribute('class')).includes('active'));
+          for (const id of ['mgmt-start-voltage', 'mgmt-start-heat']) {
+            await tid(id).click(); for (let i = 0; dark.equals(await board.screenshot()); i++) { assert.ok(i < 100, id + ' draws its map'); await Bun.sleep(300); }
+            assert.deepEqual(await lights(), [id]); await Bun.sleep(500); await shot('1-' + id);
+          }
+          await tid('mgmt-start-heat').click(); await Bun.sleep(500); assert.deepEqual(await lights(), []);
+          // pressed while the hub works it out (here: the page is told so until `held` ends): kept, and shown when it is ready
+          await page.evaluate(() => { window.held = true; const parse = JSON.parse; const hold = v => { if (window.held && v && typeof v === 'object') { if (Array.isArray(v.starts)) v.starts = v.starts.map(s => s.id === 'voltage' ? { id: s.id, state: 'working' } : s); else Object.values(v).forEach(hold); } return v; }; JSON.parse = (...a) => hold(parse(...a)); });
+          const saved = await fs.readFile(pcb, 'utf8'), fine = saved.match(/\(net (\d+) "Net-\(P2-P1\)"\)/)[1];
+          const save = by => fs.writeFile(pcb, saved.replace(/\(segment[\s\S]*?\n\t\)/g, s => by !== 1 && s.includes(`(net ${fine})`) ? s.replace(/\(width ([\d.]+)\)/, (_, w) => `(width ${w * by})`) : s));
+          await save(1.1); await tid('mgmt-start-voltage').filter({ hasText: 'Working it out' }).waitFor({ timeout: 120000 });
+          await tid('mgmt-start-voltage').click(); assert.deepEqual(await lights(), ['mgmt-start-voltage']);
+          await page.evaluate(() => { window.held = false; }); await save(1);
+          await tid('mgmt-start-voltage').filter({ hasText: HOT }).waitFor({ timeout: 120000 }); await page.locator('.bp-power-detail').waitFor();
+          assert.deepEqual(await lights(), ['mgmt-start-voltage']); await tid('mgmt-start-voltage').click(); await Bun.sleep(500); assert.deepEqual(await lights(), []);
+          step('an entry pressed too early is shown when it is ready');
+          await tid('rail-simulate').click(); await tid('mgmt-power-starts').waitFor({ state: 'detached' }); assert.ok(!(await tid('rail-simulate').getAttribute('class')).includes('active'));
+          await tid('rail-simulate').click(); await tid('mgmt-power-starts').waitFor(); await Bun.sleep(1500);
+          step('Simulate opens what there is to see, and shuts it');
 
           await tid('mgmt-power-row-' + HOT).locator('.bp-mgmt-row-line').first().click();
           await page.locator('.bp-v-info-title').filter({ hasText: 'net ' + HOT }).waitFor();
@@ -146,7 +171,7 @@ try {
           await tid('mgmt-heat-find').click();
           await tid('timeline').getByText("R1's temperature is not estimated yet").first().waitFor();
           await tid('mgmt-heat-forget').click();
-          await tid('mgmt-heat-row-R1').waitFor({ state: 'detached' });
+          await tid('mgmt-heat-row-R1').waitFor({ state: 'detached', timeout: 120000 });
           await tid('mgmt-power-row-' + HOT).locator('.bp-mgmt-row-line').first().click(); await Bun.sleep(400);
           step('the parts have their estimates, and a missing number is asked for');
           // the maps: each draws, and with it off the board is the picture it was, fitted and also zoomed and moved
@@ -188,7 +213,7 @@ try {
           step('the maps draw, and leave the camera where it was');
 
           // how the board warms, played on the 3D view: the picture changes with the time, and closing it leaves the board as it is
-          await tid('mgmt-power-film').click(); await tid('viewer-heat-film').waitFor({ timeout: 300000 }); // (a test build of the hub is slow at it)
+          await tid('mgmt-start-film').click(); await tid('viewer-heat-film').waitFor({ timeout: 300000 }); // (a test build of the hub is slow at it)
           await tid('heat-film-play').click(); await Bun.sleep(4000);
           if (await tid('solid-rays').evaluate(e => e.classList.contains('is-active'))) await tid('solid-rays').click(); // (the traced picture keeps changing while it settles)
           const stage = await tid('viewer-pane').locator('canvas').first().boundingBox();
@@ -200,7 +225,7 @@ try {
           await tid('heat-film-close').click(); await tid('viewer-heat-film').waitFor({ state: 'detached' }); await Bun.sleep(400);
           assert.ok(cold.equals(await solid.screenshot()), 'closed: the board as it is');
           await tid('rail-board').click(); await tid('ke-tab-layers').waitFor(); await Bun.sleep(2500);
-          await press(HOT); await Bun.sleep(300); await press(HOT);
+          await press(HOT); await Bun.sleep(300); // (the film closed the open row)
           step('the film plays on the 3D board');
 
           // the heater's tracks made half as wide and saved: about twice the volts
@@ -217,9 +242,36 @@ try {
           assert.ok(kept.equals(await board.screenshot()), 'after a save the net itself is lit, not other copper');
           step('a save changed the number', { was, after });
 
+          // against the first commit, with the same loads: the heater worse, a net made wider better, one untouched and the plane the same
+          const idFine = text.match(/\(net (\d+) "Net-\(P2-P1\)"\)/)[1];
+          await fs.writeFile(pcb, thin.replace(/\(segment[\s\S]*?\n\t\)/g, s => s.includes(`(net ${idFine})`) ? s.replace(/\(width ([\d.]+)\)/, (_, w) => `(width ${w * 2})`) : s));
+          git('commit', '-qam', 'Thinner heater, wider input');
+          await tid('mgmt-power-compare').click();
+          const versions = tid('mgmt-power-versions').locator('.bp-mgmt-row');
+          await versions.filter({ hasText: 'Thinner heater' }).waitFor(); // a commit made since the panel opened
+          assert.equal(await versions.count(), 2);
+          await shot('4-versions');
+          await versions.filter({ hasText: 'First layout' }).click();
+          await tid('mgmt-power-against').waitFor();
+          const diff = await until('the comparison', r => r.find(x => x.net === FINE)?.change?.drop_mv < 0);
+          const by = net => diff.find(r => r.net === net);
+          assert.deepEqual([HOT, FINE, SAME].map(n => by(n).change.tone), ['warn', 'ok', '']);
+          assert.equal(by(HOT).was.drop_mv, was, 'the first version gives the number it gave before the change');
+          assert.deepEqual(by(HOT).loads.map(l => [l.pad, l.amps]).sort(), [['U1.4', 5], ['U1.5', 5]], 'the same loads');
+          assert.ok(Math.abs(by(HOT).drop_mv - by(HOT).was.drop_mv - by(HOT).change.drop_mv) < 1e-3);
+          assert.equal(by(SAME).change.drop_mv, 0); assert.equal(by(PLANE).change.drop_mv, 0);
+          const changed = net => tid('mgmt-power-row-' + net).locator('.bp-mgmt-row-sub');
+          await changed(HOT).filter({ hasText: '+' }).waitFor(); await changed(FINE).filter({ hasText: '−' }).waitFor();
+          await tid('viewer-pane').getByRole('button', { name: 'Fit', exact: true }).first().click().catch(() => {});
+          await Bun.sleep(1500); await shot('5-compared');
+          step('two versions compared', { rows: diff.map(r => ({ net: r.net, was: r.was.drop_mv, now: r.drop_mv, change: r.change })) });
+          await tid('mgmt-power-compare').click(); await versions.first().click();
+          await tid('mgmt-power-against').waitFor({ state: 'detached' });
+          assert.equal(await page.locator('.bp-power-detail').count(), 1); assert.equal(await changed(HOT).count(), 0);
+
           await tid('mgmt-power-forget').click();
-          await tid('mgmt-power-row-' + HOT).waitFor({ state: 'detached' });
-          assert.equal((await rowsNow()).length, 2);
+          await tid('mgmt-power-row-' + HOT).waitFor({ state: 'detached', timeout: 120000 });
+          assert.equal((await rowsNow()).length, 3);
           await tid('mgmt-power-ask').click();
           await tid('timeline').getByText("Fill in this board's Power panel").first().waitFor();
           step('Remove dropped the row, and Ask sent the request');

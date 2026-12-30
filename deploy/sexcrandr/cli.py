@@ -32,12 +32,19 @@ def main() -> int:
         # A parsed board is millions of lists that stay until this short run
         # ends. Collecting among them again and again only costs time.
         gc.disable()
-        from kicad_mcp import safety
+        from kicad_mcp import model_dirs, safety
+        from kicad_mcp.sexcrandr.integration import find_kicad_cli
         from kicad_mcp.sexcrandr.prepare import file_stamp, model_paths, prepare_scene
 
         pcb = Path(args.pcb).resolve()
         if args.kicad_cli:
             os.environ["KICAD_CLI"] = args.kicad_cli
+        try:
+            kicad = find_kicad_cli()
+        except FileNotFoundError:
+            kicad = ""  # preparation says so, unless the scene is made already
+        # before the inputs are listed: they are the models this finds
+        library = model_dirs.choose(kicad, pcb.read_bytes())
         cache = safety.ProjectCache()
         # Record inputs before digest computation. The hub checks them again
         # after publication, including model candidates which do not exist yet.
@@ -61,6 +68,8 @@ def main() -> int:
                     "component_count": len(meta.get("components", [])),
                     # parts with no 3D model, drawn as simple shapes
                     "standins": (meta.get("fallback_models") or {}).get("generated_refs", []),
+                    # of KiCad's own library: models not found, and the folders looked in
+                    "library": library,
                 }
             )
         )

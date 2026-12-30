@@ -748,6 +748,8 @@ impl RendererMode {
         }
     }
     pub fn as_u8(self) -> u8 { match self { Self::Auto => 0, Self::Dedicated => 1, Self::Integrated => 2, Self::Cpu => 3 } }
+    /// As the setting names it, and SexyRendr is told it.
+    pub fn name(self) -> &'static str { match self { Self::Auto => "auto", Self::Dedicated => "dedicated", Self::Integrated => "integrated", Self::Cpu => "cpu" } }
     pub fn from_u8(v: u8) -> Self { match v { 1 => Self::Dedicated, 2 => Self::Integrated, 3 => Self::Cpu, _ => Self::Auto } }
     /// Make this setting active for render workers (`BACKPLANE_SOLID_RENDERER` still overrides when set).
     pub fn make_current(self) { RENDERER_MODE.store(self.as_u8(), Ordering::Relaxed); }
@@ -765,16 +767,16 @@ pub fn set_renderer_choice(s: &str) { RendererMode::parse(s).make_current(); }
 /// What draws: the GPU multiplexer (solid_gpu::mux), or the CPU cores when in CPU mode, no GPU fits, or GPU rendering fails.
 /// `cpu`: the layers made one mesh for the CPU's drawing, and the layers it was made of (Weak: no later mesh can take their addresses).
 /// `tree`: the layers' triangles as the traced picture finds them (raystudio.rs `pack`), and the layers it was made of.
-#[derive(Default)] struct Drawer { #[cfg(any(target_os = "linux", target_os = "windows"))] tree: Option<(Vec<std::sync::Weak<Mesh>>, (Vec<super::raystudio::Node>, Vec<super::raystudio::Tri>))>, cpu: Option<(Vec<std::sync::Weak<Mesh>>, Arc<Mesh>)> }
+#[derive(Default)] struct Drawer { #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))] tree: Option<(Vec<std::sync::Weak<Mesh>>, (Vec<super::raystudio::Node>, Vec<super::raystudio::Tri>))>, cpu: Option<(Vec<std::sync::Weak<Mesh>>, Arc<Mesh>)> }
 impl Drawer {
     fn draw(&mut self, model: &Layers, fades: &[f32], cam: &Camera, w: usize, h: usize, ss: usize, back: &raster::Backdrop, alive: &(dyn Fn() -> bool + Sync)) -> Option<(Vec<u8>, &'static str)> {
         self.draw_with_mode(RendererMode::current(), model, fades, cam, w, h, ss, back, alive)
     }
     fn draw_with_mode(&mut self, mode: RendererMode, model: &Layers, fades: &[f32], cam: &Camera, w: usize, h: usize, ss: usize, back: &raster::Backdrop, alive: &(dyn Fn() -> bool + Sync)) -> Option<(Vec<u8>, &'static str)> {
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         let _ = mode;
         let shadows = relief::of(model.board.as_ref(), &model.parts);
-        #[cfg(any(target_os = "linux", target_os = "windows"))] {
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))] {
             let mut mux = super::solid_gpu::mux().lock().unwrap_or_else(|e| e.into_inner());
             mux.heat = model.heat.as_ref().map(|h| h.pack(&model.rows(h))); mux.smoke = model.heat.as_ref().and_then(|h| h.smoke);
             mux.relief.clone_from(&shadows);
@@ -786,13 +788,15 @@ impl Drawer {
         }
         let mesh = self.cpu_mesh(model)?;
         let over = raster::Over { relief: shadows.as_deref(), warm: model.heat.as_deref().map(|h| model.warm(h)) };
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+        super::gpuuse::page_drew("cpu", "");
         raster::render_over(&mesh, fades, &over, cam, w, h, ss, back, alive).map(|px| (px, "cpu"))
     }
     /// Follows the light of the view just drawn, sample after sample, and gives each picture worth showing to `show` (false: nobody takes it any more), until it is
     /// done, `idle` says something else is wanted, or the machine is too slow for it (raystudio.rs).
     fn trace(&mut self, model: &Layers, cam: &Camera, w: usize, h: usize, back: &raster::Backdrop, idle: &dyn Fn() -> bool, show: &mut dyn FnMut(Vec<u8>) -> bool) {
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))] { let _ = (model, cam, w, h, back, idle, show); }
-        #[cfg(any(target_os = "linux", target_os = "windows"))] {
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))] { let _ = (model, cam, w, h, back, idle, show); }
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))] {
             use super::{raystudio as studio, solid_gpu::mux};
             // a moment first: a view between two moves is not worth beginning
             for _ in 0..9 { if !studio::tracing() || !idle() { return } std::thread::sleep(std::time::Duration::from_millis(20)); }
@@ -830,7 +834,7 @@ impl Drawer {
     }
     /// The model's buffer off the GPU (the page is put away).
     fn forget(&mut self) {
-        #[cfg(any(target_os = "linux", target_os = "windows"))] { super::solid_gpu::mux().lock().unwrap_or_else(|e| e.into_inner()).forget(); self.tree = None; }
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))] { super::solid_gpu::mux().lock().unwrap_or_else(|e| e.into_inner()).forget(); self.tree = None; }
     }
 }
 /// Frames queue (every part frame counts; a burst is applied at once, then one model goes to the page); a render request is the latest only.
@@ -1349,9 +1353,12 @@ impl SolidPage {
     fn film_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (film, way) = self.core.film.as_ref()?;
         let s = film.seconds(*way);
-        let (text, dim, line) = (rgb(0xe6e9ef), rgb(0x9aa3b2), rgb(0x3a4456));
+        // as light or dark as the page it is on
+        let light = self.core.back.top.iter().map(|c| *c as u32).sum::<u32>() > 384;
+        let c = |n: &str| crate::theme::color(light, n);
+        let (text, dim, line, over) = (c("text"), c("dim"), c("line"), c("raise"));
         let btn = |id: &'static str, label: String| crate::ui::with_rect(div().id(id), move || id.to_string()).flex_shrink_0().px_2().h(crate::scale::tpx(TOOL_H)).flex().items_center().border_1().border_color(line).cursor_pointer()
-            .hover(|d| d.bg(rgba(0x2a3548ee))).child(label);
+            .hover(move |d| d.bg(over)).child(label);
         let at = self.film_box.clone();
         let track = crate::ui::with_rect(div().id("film:time"), || "film:time".to_string()).relative().flex_1().min_w(px(80.)).h(px(20.)).cursor_pointer()
             .child(canvas(move |b, _, _| *at.lock().unwrap_or_else(|e| e.into_inner()) = (f32::from(b.left()), f32::from(b.size.width)), |_, _, _, _| {}).absolute().size_full())
@@ -1366,24 +1373,26 @@ impl SolidPage {
             .child(div().absolute().top_0().left_0().right_0().h(px(9.)).flex().children((0..n).map(|i| div().flex_1().h_full().bg(heatfilm::shade(film.colors[i])))))
             .children(film.ticks.iter().map(tick));
         let mut note = tf("gpui.mgmt.thermal.film.note", &[]);
-        if !film.no_mass.is_empty() { note = format!("{note} {}", tf("gpui.mgmt.thermal.film.nomass", &[("what", film.no_mass.join(", ").into())])) } // i18n-ok: two sentences of the catalog
+        if !film.case.is_empty() { note = format!("{} {note}", tf("gpui.mgmt.thermal.film.case", &[("case", film.case.clone().into())])) } // i18n-ok: two sentences of the catalog
         // smoke is the studio's and SexyRendr's: a machine that draws plainly has none to offer
         let there = matches!(self.film_on, FilmOn::There(_));
         let smoky = film.over() && (there || rays().1);
         if smoky && self.core.smokes { note = format!("{note} {}", tf("gpui.mgmt.thermal.film.smoke.note", &[])) } // i18n-ok: two sentences of the catalog
-        Some(div().id("film").map(|d| if there { d.w_full() } else { d.absolute().left_2().right_2().bottom_2() }).p_2().flex().flex_col().gap_1().bg(rgba(0x161c26ee)).border_1().border_color(line).text_size(crate::scale::tpx(12.)).text_color(text).occlude()
+        // (the list ends the note: nothing closes it)
+        if !film.no_mass.is_empty() { note = format!("{note} {}", tf("gpui.mgmt.thermal.film.nomass", &[("what", film.no_mass.join(", ").into())])) } // i18n-ok: two sentences of the catalog
+        Some(div().id("film").map(|d| if there { d.w_full() } else { d.absolute().left_2().right_2().bottom_2() }).p_2().flex().flex_col().gap_1().bg(c("panel")).border_1().border_color(line).text_size(crate::scale::tpx(12.)).text_color(text).occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(div().flex().items_center().gap_2()
                 .child(btn("film:play", tf(if self.film_run.1 { "gpui.mgmt.thermal.film.pause" } else { "gpui.mgmt.thermal.film.play" }, &[])).on_click(cx.listener(|this, _, _, cx| { if this.film_run.1 { this.film_pause() } else { this.film_play(cx) } cx.notify() })))
-                .child(btn("film:speed", format!("{}×", heatfilm::SPEEDS[self.film_run.2])).tooltip(crate::keys::tip(&tf("gpui.mgmt.thermal.film.speed", &[]), "", false)).on_click(cx.listener(|this, _, _, cx| { this.film_run.2 = (this.film_run.2 + 1) % heatfilm::SPEEDS.len(); cx.notify() })))
+                .child(btn("film:speed", format!("{}×", heatfilm::SPEEDS[self.film_run.2])).tooltip(crate::keys::tip(&tf("gpui.mgmt.thermal.film.speed", &[]), "", light)).on_click(cx.listener(|this, _, _, cx| { this.film_run.2 = (this.film_run.2 + 1) % heatfilm::SPEEDS.len(); cx.notify() })))
                 .child(track)
-                .children(smoky.then(|| btn("film:smoke", tf("gpui.mgmt.thermal.film.smoke", &[])).when(self.core.smokes, |d| d.border_color(rgb(0xffe066)))
+                .children(smoky.then(|| btn("film:smoke", tf("gpui.mgmt.thermal.film.smoke", &[])).when(self.core.smokes, |d| d.border_color(c("accent")))
                     .on_click(cx.listener(|this, _, _, cx| { this.core.smokes = !this.core.smokes; if let FilmOn::There(tell) = &this.film_on { let _ = tell.send(format!("smoke {}\n", this.core.smokes as u8)); } /* i18n-ok: renderer protocol */ this.core.bump_view(); this.ask_render(false); cx.notify() }))))
                 .child(btn("film:close", trs("Close")).on_click(cx.listener(|_, _, _, cx| cx.emit(SolidEvent::FilmClosed)))))
             .child(div().flex().flex_wrap().items_center().gap_x_3().gap_y_1()
                 .child(div().flex_shrink_0().w(crate::scale::tpx(110.)).text_size(crate::scale::tpx(16.)).child(heatfilm::clock(s)))
                 .child(div().flex_shrink_0().child(tf("gpui.mgmt.thermal.film.hottest", &[("c", format!("{:.0}", film.hottest_at(s)).into())])))
-                .children((!there).then(|| div().flex_1().min_w(px(120.)).font_weight(FontWeight::BOLD).child(film.saying(s))))
+                .children((!there).then(|| div().flex_1().min_w(px(320.)).font_weight(FontWeight::BOLD).child(film.saying(s))))
                 .child(scale))
             // a row of one height: SexyRendr's window above it must not change its size as the words do
             .children(there.then(|| div().w_full().h(crate::scale::tpx(36.)).overflow_hidden().line_height(crate::scale::tpx(18.)).font_weight(FontWeight::BOLD).child(film.saying(s))))
@@ -1538,6 +1547,19 @@ impl SolidPage {
         self.core.bump_view();
         self.ask_render(false);
     }
+    /// The camera close to a part (mm, y up; `half` its reach), from the way it looks now, or from the part's side of the board when that hides it.
+    pub fn look_at(&mut self, at: [f32; 2], half: f32, back: bool) {
+        let Some(m) = self.core.mesh.clone() else { return };
+        let mut c = self.core.cam.unwrap_or_else(|| Camera::fit_to(m.center, m.radius, self.core.fit_aspect.max(0.05)));
+        if if back { c.fwd[2] < 0.25 } else { c.fwd[2] > -0.25 } {
+            c = Camera::fit_to(m.center, m.radius, self.core.fit_aspect.max(0.05));
+            if back { c = c.named("bottom") }
+        }
+        c.pivot = [at[0], at[1], m.center[2]]; c.shift = [0.0, 0.0]; c.dist = (half.max(1.0) * 9.0).min(m.radius * 4.0); c.place();
+        self.core.cam = Some(c); self.core.touched = true;
+        self.core.bump_view();
+        self.ask_render(false);
+    }
     /// A move of the camera by a key or the wheel: a draft now, the full picture once nothing has moved it for 150 ms.
     fn moved(&mut self, cx: &mut Context<Self>) {
         self.core.touched = true; self.core.bump_view(); self.ask_render(true); self.wheel += 1; let n = self.wheel;
@@ -1659,7 +1681,7 @@ impl SolidPage {
         match tool {
             SolidTool::View(view) => self.set_view(view),
             SolidTool::Rays => {
-                #[cfg(any(target_os = "linux", target_os = "windows"))] super::raystudio::set_tracing(!super::raystudio::tracing());
+                #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))] super::raystudio::set_tracing(!super::raystudio::tracing());
                 self.ask_render(false); // begins it, or puts the moving view's picture back
             }
             SolidTool::Snap => {
@@ -1710,8 +1732,8 @@ pub fn tools_that_fit(labels: &[usize], room: f32, k: f32) -> usize {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SolidTool { View(&'static str), Snap, /** the light of a view left still, followed ray by ray, or not */ Rays, ClearProbe }
 /// Whether a view left still is traced, and whether this machine can at all (raystudio.rs).
-#[cfg(any(target_os = "linux", target_os = "windows"))] fn rays() -> (bool, bool) { (super::raystudio::tracing(), super::raystudio::can_trace()) }
-#[cfg(not(any(target_os = "linux", target_os = "windows")))] fn rays() -> (bool, bool) { (false, false) }
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))] fn rays() -> (bool, bool) { (super::raystudio::tracing(), super::raystudio::can_trace()) }
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))] fn rays() -> (bool, bool) { (false, false) }
 
 pub fn solid_tools() -> Vec<crate::pane_tool::PaneTool<SolidTool>> {
     let mut tools = [("viewer.fit", "fit"), ("viewer.c.view.iso", "iso"), ("viewer.c.view.top", "top"), ("viewer.c.view.bottom", "bottom"), ("viewer.c.view.front", "front"), ("viewer.c.view.right", "right"), ("viewer.c.view.back", "back"), ("viewer.c.view.left", "left"), ("viewer.c.view.snap", "snap")].into_iter().map(|(key, view)| {
@@ -1727,7 +1749,7 @@ impl Render for SolidPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // PCB meshes can arrive while Studio owns the pane. Warm the GPU only
         // when this page is displayed for mechanical CAD or as the fallback.
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         super::solid_gpu::prewarm(RendererMode::current());
         self.stats.painted = self.painted_count();
         // a panel whose size differs from the last request re-renders at the right size
@@ -2127,7 +2149,7 @@ mod tests {
             }
         }
     }
-    #[cfg(any(target_os = "linux", target_os = "windows"))] #[test] fn gpu_and_cpu_agree() {
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))] #[test] fn gpu_and_cpu_agree() {
         let Some(mut g) = super::super::solid_gpu::Gpu::for_device(0, true) else { eprintln!("no GPU here: skipped"); return };
         let m = std::sync::Arc::new(mesh()); let (w, h) = (96, 64); let c = Camera::fitted(&m);
         let (a, b) = (g.render(&m, &c, w, h).expect("a picture"), render(&m, &c, w, h, 3, ALIVE).unwrap());
@@ -2169,7 +2191,7 @@ mod tests {
         let worst = agree(&gpu, &cpu, w, h);
         assert!(worst <= 6 && cpu != bare, "shadows: worst difference {worst}");
     }
-    #[cfg(any(target_os = "linux", target_os = "windows"))] fn agree(a: &[u8], b: &[u8], w: usize, h: usize) -> i32 {
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))] fn agree(a: &[u8], b: &[u8], w: usize, h: usize) -> i32 {
         // inside the model, away from edges where the two anti-alias differently: within a couple of levels of each other in every channel
         let mut worst = 0; let mut seen = 0;
         for y in 1..h - 1 { for x in 1..w - 1 { let i = (y * w + x) * 4;

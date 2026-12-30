@@ -10,16 +10,22 @@ namespace {
 
 constexpr float kPlays = 14.0f;    // seconds the film lasts at its normal speed: the smoke's own clock
 constexpr float kGridMm = 0.25f;
+constexpr float kCopperCells = 2000.0f; // the most cells along a face for the copper's map
 constexpr float kReachMm = 3.0f;   // a body may stand out this far from its footprint's box
 constexpr size_t kPlumes = 6;
+constexpr size_t kRow = 10;       // numbers in a part's row (field.wgsl, fieldBody)
+
+struct alignas(16) FieldUbo {
+    float inv[16];
+    float cells[4];   // left and top of the cells, mm; their two pitches, mm
+    float board[4];   // bottom and top faces, mm; how much of the map there is; its kind: 0 none, 1 heat, 2 copper
+    uint32_t size[4]; // cells across and down; the part grid across and down
+    uint32_t from[4]; // the shades' count; where the faces, the parts' rows and the part grid begin
+};
 
 struct alignas(16) HeatUbo {
-    float viewProj[16];
     float invViewProj[16];
-    float invAssembly[16];
-    float field[4];  // left and top of the cells, mm; their pitch, mm; the scale's length, K
-    float board[4];  // bottom and top faces, mm; the board's diagonal, mm; how many shades
-    uint32_t size[4]; // cells across and down; the part grid across and down
+    float board[4];  // the board's diagonal, mm
     float smoke[kPlumes][4];  // where a plume begins, mm in the world, and how wide it is there
     float burned[kPlumes][4]; // seconds it has burned, the film's clock, the sample
 };
@@ -50,6 +56,25 @@ std::pair<size_t, float> between(const std::vector<double>& at, double s) {
     return {i, float(std::clamp((s - at[i]) / std::max(1e-9, at[i + 1] - at[i]), 0.0, 1.0))};
 }
 
+// Colours as the hub writes them, `#rrggbb`.
+std::vector<float> shadesOf(const Json& colors) {
+    std::vector<float> out;
+    for (const auto& c : colors) {
+        const std::string hex = c;
+        const unsigned rgb = hex.size() == 7 ? unsigned(std::stoul(hex.substr(1), nullptr, 16)) : 0;
+        for (int shift : {16, 8, 0}) out.push_back(float(rgb >> shift & 255) / 255.0f);
+    }
+    if (out.size() < 6) throw std::runtime_error("Invalid map: colors");
+    return out;
+}
+
+std::vector<uint16_t> words(const std::string& text) {
+    const auto bytes = base64(text);
+    std::vector<uint16_t> out(bytes.size() / 2);
+    for (size_t i = 0; i < out.size(); ++i) out[i] = uint16_t(bytes[2 * i] | bytes[2 * i + 1] << 8);
+    return out;
+}
+
 } // namespace
 
 HeatFilm HeatFilm::read(const std::filesystem::path& path) {
@@ -64,32 +89,101 @@ HeatFilm HeatFilm::read(const std::filesystem::path& path) {
     f.nx = doc.at("nx");
     f.ny = doc.at("ny");
     f.at = doc.at("at").get<std::vector<double>>();
-    for (const auto& c : doc.at("colors")) {
-        const std::string hex = c;
-        const unsigned rgb = hex.size() == 7 ? unsigned(std::stoul(hex.substr(1), nullptr, 16)) : 0;
-        for (int shift : {16, 8, 0}) f.shades.push_back(float(rgb >> shift & 255) / 255.0f);
-    }
-    const auto bytes = base64(doc.at("faces").get_ref<const std::string&>());
+    f.shades = shadesOf(doc.at("colors"));
+    f.faces = words(doc.at("faces").get_ref<const std::string&>());
     const uint64_t cells = uint64_t(f.nx) * f.ny;
-    if (f.at.empty() || f.shades.size() < 6 || !cells || cells > (1u << 22) || !(f.pitch > 0.0f) ||
-        bytes.size() != cells * 2 * f.at.size() * 2)
+    if (f.at.empty() || !cells || cells > (1u << 22) || !(f.pitch > 0.0f) || f.faces.size() != cells * 2 * f.at.size())
         throw std::runtime_error("Invalid heat film");
-    f.faces.resize(bytes.size() / 2);
-    for (size_t i = 0; i < f.faces.size(); ++i) f.faces[i] = uint16_t(bytes[2 * i] | bytes[2 * i + 1] << 8);
     for (const auto& [ref, body] : doc.at("bodies").items()) {
         Part p;
         p.high = std::max(0.01f, body.at("high").get<float>());
         p.back = body.value("back", false);
-        for (const auto& row : body.at("t")) {
-            auto t = row.get<std::array<float, 6>>();
-            for (auto& v : t) v -= f.ambient;
-            p.layers.push_back(t);
-        }
-        if (p.layers.size() == f.at.size()) f.parts[ref] = std::move(p);
+        p.box = body.at("box").get<std::array<float, 4>>();
+        p.reach = body.value("reach", 0.0f);
+        p.nx = body.at("nx");
+        p.ny = body.at("ny");
+        p.cells = words(body.at("cells").get_ref<const std::string&>());
+        if (p.nx && p.ny && p.cells.size() == uint64_t(p.nx) * p.ny * 6 * f.at.size()) f.parts[ref] = std::move(p);
     }
     for (const auto& e : doc.at("events"))
         if (e.value("kind", "") == "limit") f.limits.push_back({e.at("at"), e.at("ref")});
     return f;
+}
+
+CopperMap CopperMap::read(const std::filesystem::path& path) {
+    const Json whole = readJson(path);
+    const Json& doc = whole.contains("map") ? whole.at("map") : whole;
+    CopperMap m;
+    const Json& colors = doc.at("colors");
+    m.shades = shadesOf(colors.is_object() ? colors.at("dark") : colors);
+    const float last = std::max<float>(1.0f, float(m.shades.size() / 3 - 1));
+    float box[4] = {1e9f, 1e9f, -1e9f, -1e9f};
+    auto each = [&](auto&& take) {
+        for (const auto& layer : doc.at("layers")) {
+            const std::string name = layer.at("name");
+            if (name != "F.Cu" && name != "B.Cu") continue;
+            for (const auto& step : layer.at("steps"))
+                take(name == "B.Cu", std::max(0.0f, step.at(0).get<float>()) / last, step.at(1));
+        }
+    };
+    each([&](bool, float, const Json& rings) {
+        for (const auto& ring : rings)
+            for (size_t i = 0; i + 1 < ring.size(); i += 2) {
+                const float x = ring[i].get<float>() * 1e-3f, y = ring[i + 1].get<float>() * 1e-3f;
+                box[0] = std::min(box[0], x); box[1] = std::min(box[1], y);
+                box[2] = std::max(box[2], x); box[3] = std::max(box[3], y);
+            }
+    });
+    if (!(box[2] > box[0] && box[3] > box[1]) || box[2] - box[0] > 2000.0f || box[3] - box[1] > 2000.0f)
+        throw std::runtime_error("Nothing of the map is on the board's outer faces");
+    m.pitch = std::max(0.05f, std::max(box[2] - box[0], box[3] - box[1]) / kCopperCells);
+    // an empty cell all round, so that nothing runs on past the copper
+    m.x0 = box[0] - 1.5f * m.pitch;
+    m.y0 = box[1] - 1.5f * m.pitch;
+    m.nx = uint32_t(std::ceil((box[2] - m.x0) / m.pitch)) + 2;
+    m.ny = uint32_t(std::ceil((box[3] - m.y0) / m.pitch)) + 2;
+    const size_t cells = size_t(m.nx) * m.ny;
+    m.faces.assign(cells * 2, -1.0f);
+    // Each step over the last, by the non-zero rule along the middle of each row.
+    std::vector<std::vector<std::pair<float, int>>> rows(m.ny);
+    each([&](bool back, float way, const Json& rings) {
+        for (auto& row : rows) row.clear();
+        for (const auto& ring : rings) {
+            const size_t n = ring.size() / 2;
+            for (size_t i = 0; i < n; ++i) {
+                const size_t k = (i + 1) % n;
+                const float ax = ring[2 * i].get<float>() * 1e-3f, ay = ring[2 * i + 1].get<float>() * 1e-3f;
+                const float bx = ring[2 * k].get<float>() * 1e-3f, by = ring[2 * k + 1].get<float>() * 1e-3f;
+                if (ay == by) continue;
+                const int turn = by > ay ? 1 : -1;
+                const int from = std::max(0, int(std::ceil((std::min(ay, by) - m.y0) / m.pitch - 0.5f)));
+                const int to = std::min(int(m.ny), int(std::ceil((std::max(ay, by) - m.y0) / m.pitch - 0.5f)));
+                for (int j = from; j < to; ++j) {
+                    const float y = m.y0 + (j + 0.5f) * m.pitch;
+                    rows[j].push_back({ax + (y - ay) / (by - ay) * (bx - ax), turn});
+                }
+            }
+        }
+        for (uint32_t j = 0; j < m.ny; ++j) {
+            auto& row = rows[j];
+            std::sort(row.begin(), row.end());
+            int wind = 0;
+            for (size_t i = 0; i + 1 < row.size(); ++i) {
+                wind += row[i].second;
+                if (!wind) continue;
+                const int a = std::max(0, int(std::ceil((row[i].first - m.x0) / m.pitch - 0.5f)));
+                const int b = std::min(int(m.nx), int(std::ceil((row[i + 1].first - m.x0) / m.pitch - 0.5f)));
+                for (int x = a; x < b; ++x) m.faces[(back ? cells : 0) + size_t(j) * m.nx + x] = way;
+            }
+        }
+    });
+    for (const auto& mark : doc.value("marks", Json::array())) {
+        const std::string pad = mark.value("pad", "");
+        const int say = mark.value("fault", false) ? Fault : mark.contains("over") ? Past : Named;
+        int& had = m.says[pad.substr(0, pad.find('.'))]; // a pad is `U3.2`
+        had = std::max(had, say);
+    }
+    return m;
 }
 
 float HeatFilm::played(double s) const {
@@ -99,30 +193,22 @@ float HeatFilm::played(double s) const {
 void HeatLayer::createPipelines(const WgpuContext& ctx, const std::filesystem::path& shaders) {
     if (mSamplePipe) return;
     mModule = ctx.loadShaderFile(shaders / "heat.wgsl");
-    WGPUBindGroupLayoutEntry e[8]{};
-    for (uint32_t i = 0; i < 8; ++i) {
-        e[i].binding = i;
-        e[i].visibility = WGPUShaderStage_Fragment;
-        e[i].texture.viewDimension = WGPUTextureViewDimension_2D;
-        e[i].texture.sampleType = WGPUTextureSampleType_UnfilterableFloat;
-    }
-    auto buffer = [&](int i, WGPUBufferBindingType type) {
-        e[i].texture = {};
-        e[i].buffer.type = type;
-    };
-    buffer(0, WGPUBufferBindingType_Uniform);
-    buffer(1, WGPUBufferBindingType_ReadOnlyStorage);
-    buffer(2, WGPUBufferBindingType_ReadOnlyStorage);
-    e[5].texture.sampleType = WGPUTextureSampleType_Depth;
+    WGPUBindGroupLayoutEntry e[2]{};
+    e[0].binding = 0;
+    e[0].visibility = WGPUShaderStage_Fragment;
+    e[0].buffer.type = WGPUBufferBindingType_Uniform;
+    e[1].binding = 1;
+    e[1].visibility = WGPUShaderStage_Fragment;
+    e[1].texture.viewDimension = WGPUTextureViewDimension_2D;
+    e[1].texture.sampleType = WGPUTextureSampleType_Depth;
     WGPUBindGroupLayoutDescriptor bgl{};
-    bgl.entryCount = 6;
+    bgl.entryCount = 2;
     bgl.entries = e;
     mSampleBGL = wgpuDeviceCreateBindGroupLayout(ctx.device, &bgl);
-    for (uint32_t i = 0; i < 4; ++i) {
-        e[i] = e[4];
-        e[i].binding = i;
-    }
-    bgl.entryCount = 4;
+    e[1].binding = 0;
+    e[1].texture.sampleType = WGPUTextureSampleType_UnfilterableFloat;
+    bgl.entryCount = 1;
+    bgl.entries = &e[1];
     mOverBGL = wgpuDeviceCreateBindGroupLayout(ctx.device, &bgl);
     WGPUPipelineLayoutDescriptor pld{};
     pld.bindGroupLayoutCount = 1;
@@ -135,17 +221,15 @@ void HeatLayer::createPipelines(const WgpuContext& ctx, const std::filesystem::p
     WGPUBlendState mean{};
     mean.color = {WGPUBlendOperation_Add, WGPUBlendFactor_Constant, WGPUBlendFactor_OneMinusConstant};
     mean.alpha = mean.color;
-    WGPUColorTargetState targets[3]{};
-    for (auto& t : targets) {
-        t.format = WGPUTextureFormat_RGBA16Float;
-        t.blend = &mean;
-        t.writeMask = WGPUColorWriteMask_All;
-    }
+    WGPUColorTargetState kept{};
+    kept.format = WGPUTextureFormat_RGBA16Float;
+    kept.blend = &mean;
+    kept.writeMask = WGPUColorWriteMask_All;
     WGPUFragmentState frag{};
     frag.module = mModule;
     frag.entryPoint = wgpuStr("fs_sample");
-    frag.targetCount = 3;
-    frag.targets = targets;
+    frag.targetCount = 1;
+    frag.targets = &kept;
     WGPURenderPipelineDescriptor rpd{};
     rpd.label = wgpuStr("heat_sample");
     rpd.layout = layout;
@@ -162,28 +246,45 @@ void HeatLayer::createPipelines(const WgpuContext& ctx, const std::filesystem::p
 
 // Which part stands over each quarter millimetre, seen from the front and from the back. The
 // geometry is batched by material, so a part is found by the box of its footprint.
-void HeatLayer::placeParts(const WgpuContext& ctx, const sexcrandr::SceneManifest& scene) {
+void HeatLayer::placeParts(const sexcrandr::SceneManifest& scene) {
     mStale = false;
     mRows.clear();
-    mGridW = uint32_t(std::clamp(std::ceil(mFilm.nx * mFilm.pitch / kGridMm), 1.0f, 2048.0f));
-    mGridH = uint32_t(std::clamp(std::ceil(mFilm.ny * mFilm.pitch / kGridMm), 1.0f, 2048.0f));
-    const float dx = mFilm.nx * mFilm.pitch / mGridW, dy = mFilm.ny * mFilm.pitch / mGridH;
+    if (!mOn) {
+        // every part is asked for, so that none takes its neighbour's
+        standOver(scene, mCopper.x0, mCopper.y0, mCopper.nx * mCopper.pitch, mCopper.ny * mCopper.pitch, [&](const std::string& ref) {
+            const auto found = mCopper.says.find(ref);
+            return found == mCopper.says.end() ? 0.0f : float(found->second);
+        });
+        return;
+    }
+    standOver(scene, mFilm.x0, mFilm.y0, mFilm.nx * mFilm.pitch, mFilm.ny * mFilm.pitch, [&](const std::string& ref) {
+        const auto found = mFilm.parts.find(ref);
+        if (found == mFilm.parts.end()) return -1.0f;
+        mRows.push_back(&found->second);
+        return float(mRows.size() - 1);
+    });
+}
+
+template <class Row>
+void HeatLayer::standOver(const sexcrandr::SceneManifest& scene, float x0, float y0, float wide, float high, Row&& of) {
+    mGridW = uint32_t(std::clamp(std::ceil(wide / kGridMm), 1.0f, 2048.0f));
+    mGridH = uint32_t(std::clamp(std::ceil(high / kGridMm), 1.0f, 2048.0f));
+    const float dx = wide / mGridW, dy = high / mGridH;
     const size_t cells = size_t(mGridW) * mGridH;
-    std::vector<int32_t> grid(cells * 2, -1);
+    mGrid.assign(cells * 2, -1.0f);
     std::vector<float> best(cells * 2, 1e30f);
     for (const auto& c : scene.components) {
-        const auto found = mFilm.parts.find(c.ref);
-        const auto row = int32_t(mRows.size());
-        mRows.push_back(found == mFilm.parts.end() ? nullptr : &found->second);
+        const float row = of(c.ref);
+        if (row < 0.0f) continue;
         const auto& b = c.bounds;
         const float area = std::max(0.0f, b[2] - b[0]) * std::max(0.0f, b[3] - b[1]);
-        const int i0 = std::max(0, int((b[0] - kReachMm - mFilm.x0) / dx));
-        const int j0 = std::max(0, int((b[1] - kReachMm - mFilm.y0) / dy));
-        const int i1 = std::min(int(mGridW) - 1, int((b[2] + kReachMm - mFilm.x0) / dx));
-        const int j1 = std::min(int(mGridH) - 1, int((b[3] + kReachMm - mFilm.y0) / dy));
+        const int i0 = std::max(0, int((b[0] - kReachMm - x0) / dx));
+        const int j0 = std::max(0, int((b[1] - kReachMm - y0) / dy));
+        const int i1 = std::min(int(mGridW) - 1, int((b[2] + kReachMm - x0) / dx));
+        const int j1 = std::min(int(mGridH) - 1, int((b[3] + kReachMm - y0) / dy));
         for (int j = j0; j <= j1; ++j) {
             for (int i = i0; i <= i1; ++i) {
-                const float x = mFilm.x0 + (i + 0.5f) * dx, y = mFilm.y0 + (j + 0.5f) * dy;
+                const float x = x0 + (i + 0.5f) * dx, y = y0 + (j + 0.5f) * dy;
                 const float ox = std::max({b[0] - x, x - b[2], 0.0f}), oy = std::max({b[1] - y, y - b[3], 0.0f});
                 const float off = std::hypot(ox, oy);
                 if (off > kReachMm) continue;
@@ -193,66 +294,123 @@ void HeatLayer::placeParts(const WgpuContext& ctx, const sexcrandr::SceneManifes
                     // A lead comes through to the other side, but what stands there goes first.
                     const float r = rank + (c.bottom() == (side == 1) ? 0.0f : 1e7f);
                     const size_t at = side * cells + size_t(j) * mGridW + i;
-                    if (r < best[at]) { best[at] = r; grid[at] = row; }
+                    if (r < best[at]) { best[at] = r; mGrid[at] = row; }
                 }
             }
         }
     }
-    if (mGrid) wgpuBufferRelease(mGrid);
-    mGrid = ctx.createBuffer(grid.data(), grid.size() * sizeof(int32_t), WGPUBufferUsage_Storage, "heat_grid");
+}
+
+WGPUBindGroupLayout HeatLayer::mapLayout(const WgpuContext& ctx) {
+    if (mFieldBGL) return mFieldBGL;
+    WGPUBindGroupLayoutEntry e[2]{};
+    for (uint32_t i = 0; i < 2; ++i) {
+        e[i].binding = i;
+        e[i].visibility = WGPUShaderStage_Fragment | WGPUShaderStage_Compute;
+        e[i].buffer.type = i ? WGPUBufferBindingType_ReadOnlyStorage : WGPUBufferBindingType_Uniform;
+    }
+    WGPUBindGroupLayoutDescriptor bgl{};
+    bgl.entryCount = 2;
+    bgl.entries = e;
+    return mFieldBGL = wgpuDeviceCreateBindGroupLayout(ctx.device, &bgl);
+}
+
+WGPUBindGroup HeatLayer::mapGroup(const WgpuContext& ctx) {
+    if (mFieldBG) return mFieldBG;
+    if (!mFieldUbo) {
+        const FieldUbo none{};
+        mFieldUbo = ctx.createBuffer(nullptr, sizeof(FieldUbo), WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "field_ubo");
+        wgpuQueueWriteBuffer(ctx.queue, mFieldUbo, 0, &none, sizeof(none));
+    }
+    if (!mData) {
+        const float none[4]{};
+        mData = ctx.createBuffer(none, sizeof(none), WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "field_at");
+        mDataBytes = sizeof(none);
+    }
+    WGPUBindGroupEntry e[2]{};
+    e[0].binding = 0; e[0].buffer = mFieldUbo; e[0].size = sizeof(FieldUbo);
+    e[1].binding = 1; e[1].buffer = mData; e[1].size = WGPU_WHOLE_SIZE;
+    WGPUBindGroupDescriptor bgd{};
+    bgd.layout = mapLayout(ctx);
+    bgd.entryCount = 2;
+    bgd.entries = e;
+    return mFieldBG = wgpuDeviceCreateBindGroup(ctx.device, &bgd);
+}
+
+void HeatLayer::prepare(const WgpuContext& ctx, const sexcrandr::SceneManifest& scene, const Mat4& assembly) {
+    mapGroup(ctx);
+    FieldUbo u{};
+    if (!active()) { wgpuQueueWriteBuffer(ctx.queue, mFieldUbo, 0, &u, sizeof(u)); return; }
+    if (mStale) { placeParts(scene); mFresh = false; }
+    const std::vector<float>& shades = mOn ? mFilm.shades : mCopper.shades;
+    const uint32_t nx = mOn ? mFilm.nx : mCopper.nx, ny = mOn ? mFilm.ny : mCopper.ny;
+    const size_t cells = size_t(nx) * ny * 2;
+    const size_t faces = shades.size(), rows = faces + cells;
+    const size_t grid = rows + (mOn ? mRows.size() * kRow : 0);
+    if (!mFresh) {
+        std::vector<float> data;
+        data.reserve(grid + mGrid.size() + 1);
+        // the scale is what is shown; a surface's own colour is in light
+        for (float v : shades) data.push_back(v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f));
+        if (mOn) {
+            const auto [i, f] = between(mFilm.at, mFilm.seconds(mWay));
+            const size_t next = std::min(i + 1, mFilm.at.size() - 1);
+            const float unit = mFilm.scale / std::max(0.1f, mFilm.high - mFilm.ambient);
+            auto put = [&, i = i, f = f](const std::vector<uint16_t>& from, size_t n) {
+                const uint16_t *a = &from[i * n], *b = &from[next * n];
+                for (size_t c = 0; c < n; ++c) data.push_back((a[c] + (float(b[c]) - a[c]) * f) * unit);
+            };
+            put(mFilm.faces, cells);
+            size_t at = grid + mGrid.size();
+            for (const auto* p : mRows) {
+                data.insert(data.end(), p->box.begin(), p->box.end());
+                data.insert(data.end(), {p->high, p->back ? 1.0f : 0.0f, p->reach, float(p->nx), float(p->ny), float(at)});
+                at += size_t(p->nx) * p->ny * 6;
+            }
+            data.insert(data.end(), mGrid.begin(), mGrid.end());
+            for (const auto* p : mRows) put(p->cells, size_t(p->nx) * p->ny * 6);
+        } else {
+            data.insert(data.end(), mCopper.faces.begin(), mCopper.faces.end());
+            data.insert(data.end(), mGrid.begin(), mGrid.end());
+        }
+        const size_t bytes = data.size() * sizeof(float);
+        if (bytes != mDataBytes) {
+            if (mData) wgpuBufferRelease(mData);
+            mData = ctx.createBuffer(nullptr, bytes, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "field_at");
+            mDataBytes = bytes;
+            wgpuBindGroupRelease(mFieldBG);
+            mFieldBG = nullptr;
+            mapGroup(ctx);
+        }
+        wgpuQueueWriteBuffer(ctx.queue, mData, 0, data.data(), bytes);
+        mFresh = true;
+    }
+    const Mat4 back = inverseMat4(assembly);
+    std::memcpy(u.inv, back.m, sizeof(u.inv));
+    u.cells[0] = mOn ? mFilm.x0 : mCopper.x0; u.cells[1] = mOn ? mFilm.y0 : mCopper.y0;
+    u.cells[2] = u.cells[3] = mOn ? mFilm.pitch : mCopper.pitch;
+    u.board[0] = scene.boardYBot_mm; u.board[1] = scene.boardYTop_mm; u.board[2] = mBlend; u.board[3] = mOn ? 1.0f : 2.0f;
+    u.size[0] = nx; u.size[1] = ny; u.size[2] = mGridW; u.size[3] = mGridH;
+    u.from[0] = uint32_t(shades.size() / 3); u.from[1] = uint32_t(faces); u.from[2] = uint32_t(rows); u.from[3] = uint32_t(grid);
+    wgpuQueueWriteBuffer(ctx.queue, mFieldUbo, 0, &u, sizeof(u));
 }
 
 void HeatLayer::sample(const WgpuContext& ctx, WGPUCommandEncoder enc, const sexcrandr::SceneManifest& scene,
                        const std::filesystem::path& shaders, const Frame& frame, const Views& views,
                        uint32_t width, uint32_t height) {
-    if (!mOn) return;
+    if (!smokes()) return;
     createPipelines(ctx, shaders);
-    if (mStale) placeParts(ctx, scene);
-    if (width != mWidth || height != mHeight || !mMean[0].view) {
-        for (auto& t : mMean) {
-            t.release();
-            t = ctx.createRenderTarget(width, height, WGPUTextureFormat_RGBA16Float, 0, "heat_mean");
-        }
+    if (width != mWidth || height != mHeight || !mMean.view) {
+        mMean.release();
+        mMean = ctx.createRenderTarget(width, height, WGPUTextureFormat_RGBA16Float, 0, "smoke_mean");
         mWidth = width;
         mHeight = height;
     }
-
-    // The film between two of its instants: the shades, the faces, and each part's layers.
     const double now = mFilm.seconds(mWay);
-    const auto [i, f] = between(mFilm.at, now);
-    const size_t next = std::min(i + 1, mFilm.at.size() - 1);
-    const size_t cells = size_t(mFilm.nx) * mFilm.ny * 2;
-    std::vector<float> data(mFilm.shades);
-    data.reserve(data.size() + cells + mRows.size() * 8 + 8);
-    const uint16_t* a = &mFilm.faces[i * cells];
-    const uint16_t* b = &mFilm.faces[next * cells];
-    for (size_t c = 0; c < cells; ++c) data.push_back((a[c] + (float(b[c]) - a[c]) * f) * mFilm.scale);
-    for (const auto* p : mRows) {
-        data.push_back(p ? p->high : 1.0f);
-        data.push_back(p && p->back ? 1.0f : 0.0f);
-        for (int l = 0; l < 6; ++l)
-            data.push_back(p ? p->layers[i][l] + (p->layers[next][l] - p->layers[i][l]) * f : -1.0f);
-    }
-    if (mRows.empty()) data.resize(data.size() + 8, -1.0f);
-    const size_t bytes = data.size() * sizeof(float);
-    if (bytes != mDataBytes) {
-        if (mData) wgpuBufferRelease(mData);
-        mData = ctx.createBuffer(nullptr, bytes, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "heat_data");
-        mDataBytes = bytes;
-    }
-    wgpuQueueWriteBuffer(ctx.queue, mData, 0, data.data(), bytes);
-
     HeatUbo u{};
-    std::memcpy(u.viewProj, frame.viewProj.m, sizeof(u.viewProj));
     std::memcpy(u.invViewProj, frame.invViewProj.m, sizeof(u.invViewProj));
-    const Mat4 back = inverseMat4(frame.assembly);
-    std::memcpy(u.invAssembly, back.m, sizeof(u.invAssembly));
-    u.field[0] = mFilm.x0; u.field[1] = mFilm.y0; u.field[2] = mFilm.pitch;
-    u.field[3] = std::max(0.1f, mFilm.high - mFilm.ambient);
-    u.board[0] = scene.boardYBot_mm; u.board[1] = scene.boardYTop_mm;
-    u.board[2] = frame.diagM * 1000.0f; u.board[3] = float(mFilm.shades.size() / 3);
-    u.size[0] = mFilm.nx; u.size[1] = mFilm.ny; u.size[2] = mGridW; u.size[3] = mGridH;
-    if (mSmoke) {
+    u.board[0] = frame.diagM * 1000.0f;
+    {
         const float clock = mFilm.played(now);
         size_t n = 0;
         std::vector<std::string> seen;
@@ -283,29 +441,22 @@ void HeatLayer::sample(const WgpuContext& ctx, WGPUCommandEncoder enc, const sex
     }
     wgpuQueueWriteBuffer(ctx.queue, mUbo, 0, &u, sizeof(u));
 
-    WGPUBindGroupEntry e[6]{};
-    for (uint32_t k = 0; k < 6; ++k) e[k].binding = k;
-    e[0].buffer = mUbo; e[0].size = sizeof(HeatUbo);
-    e[1].buffer = mData; e[1].size = WGPU_WHOLE_SIZE;
-    e[2].buffer = mGrid; e[2].size = WGPU_WHOLE_SIZE;
-    e[3].textureView = views.albedo;
-    e[4].textureView = views.role;
-    e[5].textureView = views.depth;
+    WGPUBindGroupEntry e[2]{};
+    e[0].binding = 0; e[0].buffer = mUbo; e[0].size = sizeof(HeatUbo);
+    e[1].binding = 1; e[1].textureView = views.depth;
     WGPUBindGroupDescriptor bgd{};
     bgd.layout = mSampleBGL;
-    bgd.entryCount = 6;
+    bgd.entryCount = 2;
     bgd.entries = e;
     WGPUBindGroup group = wgpuDeviceCreateBindGroup(ctx.device, &bgd);
-    WGPURenderPassColorAttachment ca[3]{};
-    for (int k = 0; k < 3; ++k) {
-        ca[k].view = mMean[k].view;
-        ca[k].depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
-        ca[k].loadOp = frame.sample <= 1 ? WGPULoadOp_Clear : WGPULoadOp_Load;
-        ca[k].storeOp = WGPUStoreOp_Store;
-    }
+    WGPURenderPassColorAttachment ca{};
+    ca.view = mMean.view;
+    ca.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+    ca.loadOp = frame.sample <= 1 ? WGPULoadOp_Clear : WGPULoadOp_Load;
+    ca.storeOp = WGPUStoreOp_Store;
     WGPURenderPassDescriptor rpd{};
-    rpd.colorAttachmentCount = 3;
-    rpd.colorAttachments = ca;
+    rpd.colorAttachmentCount = 1;
+    rpd.colorAttachments = &ca;
     WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
     const double w = 1.0 / std::max(1u, frame.sample);
     const WGPUColor weight{w, w, w, w};
@@ -319,8 +470,8 @@ void HeatLayer::sample(const WgpuContext& ctx, WGPUCommandEncoder enc, const sex
 }
 
 void HeatLayer::over(const WgpuContext& ctx, WGPUCommandEncoder enc, WGPUTextureView target,
-                     WGPUTextureFormat format, WGPUTextureView light) {
-    if (!mOn || !mMean[0].view) return;
+                     WGPUTextureFormat format) {
+    if (!smokes() || !mMean.view) return;
     auto& pipe = mOverPipes[format];
     if (!pipe) {
         WGPUBlendState blend{};
@@ -346,15 +497,12 @@ void HeatLayer::over(const WgpuContext& ctx, WGPUCommandEncoder enc, WGPUTexture
         rpd.fragment = &frag;
         pipe = wgpuDeviceCreateRenderPipeline(ctx.device, &rpd);
     }
-    WGPUBindGroupEntry e[4]{};
-    for (uint32_t k = 0; k < 4; ++k) {
-        e[k].binding = k;
-        e[k].textureView = k < 3 ? mMean[k].view : light;
-    }
+    WGPUBindGroupEntry e{};
+    e.textureView = mMean.view;
     WGPUBindGroupDescriptor bgd{};
     bgd.layout = mOverBGL;
-    bgd.entryCount = 4;
-    bgd.entries = e;
+    bgd.entryCount = 1;
+    bgd.entries = &e;
     WGPUBindGroup group = wgpuDeviceCreateBindGroup(ctx.device, &bgd);
     WGPURenderPassColorAttachment ca{};
     ca.view = target;
@@ -374,8 +522,11 @@ void HeatLayer::over(const WgpuContext& ctx, WGPUCommandEncoder enc, WGPUTexture
 }
 
 void HeatLayer::release() {
-    for (auto& t : mMean) t.release();
-    for (auto* b : {&mUbo, &mData, &mGrid}) if (*b) { wgpuBufferRelease(*b); *b = nullptr; }
+    mMean.release();
+    if (mFieldBG) { wgpuBindGroupRelease(mFieldBG); mFieldBG = nullptr; }
+    if (mFieldBGL) { wgpuBindGroupLayoutRelease(mFieldBGL); mFieldBGL = nullptr; }
+    mFresh = false;
+    for (auto* b : {&mUbo, &mFieldUbo, &mData}) if (*b) { wgpuBufferRelease(*b); *b = nullptr; }
     mDataBytes = 0;
     for (auto& [format, pipe] : mOverPipes) if (pipe) wgpuRenderPipelineRelease(pipe);
     mOverPipes.clear();

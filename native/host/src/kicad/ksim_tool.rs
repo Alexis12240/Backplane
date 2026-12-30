@@ -59,7 +59,8 @@ impl Agents {
         let libs: Vec<(std::path::PathBuf, &'static str)> = [("share/kicad/symbols", "kicad"), ("share/kicad/simulation", "kicad"), ("share/kicad/backplane-library", "library")].into_iter()
             .map(|(d, what)| (std::path::Path::new(&env.root).join(d), what)).filter(|(d, _)| d.is_dir()).collect();
         let log = ksim_log::file(&self.hub.cfg.home);
-        let ctx = ksim::Ctx { project_dir, libs, now: crate::agents::now_s(), log: Some(log.clone()), gui, stop: Some({
+        let board = super::xprobe::files_of(&pro).map(|f| f.pcb.into()).unwrap_or_default();
+        let ctx = ksim::Ctx { project_dir, libs, board, now: crate::agents::now_s(), log: Some(log.clone()), gui, stop: Some({
             // a call dropped while its run is out (the turn was interrupted): the run is stopped, not left to ngspice
             let (ag, th, p) = (self.clone(), thread.to_string(), path.to_string());
             ksim::Stop(Arc::new(move |m: Value| { let (ag, th, p) = (ag.clone(), th.clone(), p.clone()); tokio::spawn(async move { let _ = ag.kicad_call(&th, &p, "kiapi.backplane.sim.StopSimulation", m).await; }); })) }) };
@@ -74,7 +75,8 @@ impl Agents {
             let _ = tokio::task::spawn_blocking(move || for l in lines { ksim_log::append(&log, &l) }).await;
         }
         match r {
-            Ok(mut v) => { let p = via.person.lock().unwrap().clone(); if !p.is_null() { v["person"] = p }
+            Ok(mut v) => { super::powerpanel::remember_cases(&self.hub, &pro, &mut v).await;
+                let p = via.person.lock().unwrap().clone(); if !p.is_null() { v["person"] = p }
                 // as kicad_edit's: no push while the page holds the embedded KiCad (the frame on show is the person's; kicad/follow.rs `tool_shows`)
                 let saved = v["saved"].as_str() == Some(path);
                 if super::follow::tool_shows(saved, saved && super::follow::in_pane(thread, path), a["show"].as_bool().unwrap_or(true)) { if self.viewer_show(thread, path, "", false, false).await.0 { v["shown"] = json!(true) } }

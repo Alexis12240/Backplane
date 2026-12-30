@@ -312,15 +312,17 @@ fn spawn_detached(
     Ok(pid)
 }
 
-/// The parts a scene draws as simple shapes, having no 3D model of them: how many, and the first of them. Null when every part has its own.
+/// The parts a scene draws as simple shapes, having no 3D model of them: how many, and the first of them; `library` when KiCad's own model
+/// library is not on this machine. Null when every part has its own.
 fn standins(meta: &Value) -> Value {
     let refs: Vec<&str> = meta["standins"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    if refs.is_empty() { Value::Null } else { json!({"count": refs.len(), "refs": refs.iter().take(12).collect::<Vec<_>>()}) }
+    if refs.is_empty() { Value::Null } else { json!({"count": refs.len(), "refs": refs.iter().take(12).collect::<Vec<_>>(), "library": meta["library"]["none"] == true}) }
 }
 /// The same as one line, worded as an export's missing parts.
 fn standins_note(meta: &Value) -> Option<String> {
     let refs: Vec<&str> = meta["standins"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    (!refs.is_empty()).then(|| format!("{}. Simple shapes are drawn in their place", bp_kicad_core::release::missing_parts(&refs)))
+    (!refs.is_empty()).then(|| format!("{}. Simple shapes are drawn in their place{}", bp_kicad_core::release::missing_parts(&refs),
+        if meta["library"]["none"] == true { ". KiCad's 3D model library was not found on this computer" } else { "" }))
 }
 
 /// A hub-owned PNG destination and a listener for a headless capture. Agent

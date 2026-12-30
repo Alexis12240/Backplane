@@ -635,8 +635,12 @@ fn buildHitSurface(hit : HitInfo, rayOrig : vec3<f32>, rayDir : vec3<f32>) -> Su
         s.clearCoat = 0.0;
         s.aniso = 0.0;
         s.reflectance = 0.5;
-        s.role = 2;
+        s.role = i32(max(tri.role, 2u));
     }
+    // the simulation's colour, when there is one (field.wgsl)
+    let map = mapped(s.pos, s.N, s.role, s.albedo);
+    s.albedo = mix(s.albedo, map.rgb, map.a);
+    s.metal *= 1.0 - map.a;
     return s;
 }
 
@@ -737,21 +741,22 @@ fn travel(orig0 : vec3<f32>, dir0 : vec3<f32>, medium0 : f32, color0 : vec3<f32>
         }
         let tri = readTriangle(hit.triIdx);
         let mat = bvhMats[tri.matIdx];
+        let clouds = select(mat.medium, 0.0, fieldOn()); // light does not go into a body that wears a simulation's colour
         let N = normalize(tri.n0 * (1.0 - hit.u - hit.v) + tri.n1 * hit.u + tri.n2 * hit.v);
         let leaving = dot(cross(tri.e1, tri.e2), dir) * sign(dot(cross(tri.e1, tri.e2), N)) > 0.0;
         let p = orig + dir * hit.t;
-        if (medium > 0.0 && medium < 2.0 && !leaving && mat.medium == medium) {
+        if (medium > 0.0 && medium < 2.0 && !leaving && clouds == medium) {
             // At a rounded edge the ray can start just outside its own skin: go in.
             orig = p + dir * 0.000003;
             continue;
         }
-        if ((scattered || (medium > 0.0 && medium < 2.0)) && leaving && mat.medium > 1.0) {
+        if ((scattered || (medium > 0.0 && medium < 2.0)) && leaving && clouds > 1.0) {
             out.surface = true;
             out.dir = dir;
             out.s = mattSkin(p, N);
             return out;
         }
-        if (mat.medium < 2.0) {
+        if (clouds < 2.0) {
             out.surface = true;
             out.dir = dir;
             out.s = buildHitSurface(hit, orig, dir);
@@ -767,7 +772,7 @@ fn travel(orig0 : vec3<f32>, dir0 : vec3<f32>, medium0 : f32, color0 : vec3<f32>
         } else {
             dir = normalize(refract(dir, n, eta));
             orig = p - n * 0.000005;
-            medium = select(mat.medium, 0.0, leaving);
+            medium = select(clouds, 0.0, leaving);
             color = mat.baseColor.rgb;
         }
     }

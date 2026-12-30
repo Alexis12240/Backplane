@@ -3,13 +3,13 @@
 use super::{
     heatfilm::Film,
     kicad_pane, native_child as nc,
-    solid::{FilmBar, FilmOn, SolidPage},
+    solid::{FilmBar, FilmOn, RendererMode, SolidPage},
 };
 use crate::{
     Backplane,
     hub::Command,
     i18n::{t, tf, trs},
-    screens::{attach, ctxmenu, images, media_copy},
+    screens::{attach, ctxmenu, images, media_copy, netmap::Map},
     theme,
 };
 use gpui::{prelude::*, *};
@@ -18,6 +18,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, Stdio},
+    rc::Rc,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -31,6 +32,8 @@ mod picture;
 mod dials;
 #[cfg(any(windows, target_os = "macos"))]
 mod stream;
+#[cfg(any(windows, target_os = "macos"))]
+mod swap;
 
 pub(crate) const BRAND: &str = "SexyRendr"; // i18n-ok: product name
 const PNG_OK: &str = "png ok"; // i18n-ok: renderer reply
@@ -85,6 +88,46 @@ fn executable() -> Option<PathBuf> {
         .map(PathBuf::from)
         .unwrap_or(bin);
     (bin.is_absolute() && bin.is_file()).then_some(bin)
+}
+
+/// What the way to the first picture took, a line a step with the time of day in UTC, in the file `BACKPLANE_STUDIO_TIMES` names
+/// (a window started from Windows' desktop has no other place to say it).
+fn times(what: &str) {
+    let Some(path) = std::env::var_os("BACKPLANE_STUDIO_TIMES") else { return }; // i18n-ok: process environment
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let (s, ms) = (now.as_secs() % 86400, now.subsec_millis());
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{:02}:{:02}:{:02}.{ms:03} {what}", s / 3600, s / 60 % 60, s % 60); // i18n-ok: log
+    }
+}
+
+/// The pictures of a view in motion as the window took them, and as it drew them.
+#[cfg(any(windows, target_os = "macos"))]
+#[derive(Default)]
+struct Shown {
+    taken: u32,
+    drawn: std::cell::Cell<u32>,
+    fresh: std::cell::Cell<bool>,
+    last: Option<Instant>,
+    gap: Duration,
+}
+#[cfg(any(windows, target_os = "macos"))]
+impl Shown {
+    fn add(&mut self, now: Instant) {
+        self.gap = self.last.replace(now).map_or(self.gap, |last| self.gap.max(now - last));
+        self.taken += 1;
+        self.fresh.set(true);
+    }
+    fn draw(&self) {
+        self.drawn.set(self.drawn.get() + u32::from(self.fresh.replace(false)));
+    }
+}
+#[cfg(any(windows, target_os = "macos"))]
+impl std::fmt::Display for Shown {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        // the wait for the picture at rest, some 200 ms after the last move, is one of them
+        write!(f, "the window took {} and drew {}, longest wait {} ms", self.taken, self.drawn.get(), self.gap.as_millis()) // i18n-ok: log
+    }
 }
 
 type FileStamp = (PathBuf, bp_plat::plat::FileStamp);
@@ -169,8 +212,10 @@ impl Drop for ClipboardDir {
 struct ChildPane {
     #[cfg(any(windows, target_os = "macos"))]
     stream: stream::Stream,
-    /// The heat film it shows, how many it was given, and the private folder they are written to.
-    film: (Option<Arc<Film>>, u32),
+    /// The heat film it shows, or the map of a net or a case, how many it was given, and the private folder they are written to.
+    film: Option<Arc<Film>>,
+    map: Option<Rc<Map>>,
+    given_n: u32,
     private: Option<PathBuf>,
     notice: Option<(Instant, String)>,
     status: String,
@@ -192,6 +237,16 @@ struct ChildPane {
     started: Instant,
     /// When it was last given something to show.
     given: Instant,
+    /// Movements in a row it was slow in (`gpuuse::Pace`), and when its view last moved.
+    #[cfg(any(windows, target_os = "macos"))]
+    slow: u32,
+    #[cfg(any(windows, target_os = "macos"))]
+    moved: Instant,
+    /// Whether a quick and a finished picture of this scene have come.
+    #[cfg(any(windows, target_os = "macos"))]
+    pictured: [bool; 2],
+    #[cfg(any(windows, target_os = "macos"))]
+    shown: Shown,
     top: u64,
     container: u64,
     frame: Option<u64>,
@@ -228,7 +283,24 @@ impl Drop for ChildPane {
         let _ = self.child.wait();
     }
 }
+/// Windows gives a renderer working out of sight the time others leave, and full time again once it is on show.
+#[cfg(windows)]
+fn pace_of(child: &Child, full: bool) {
+    use std::os::windows::io::AsRawHandle;
+    unsafe extern "system" {
+        fn SetPriorityClass(process: *mut std::ffi::c_void, class: u32) -> i32;
+    }
+    // SAFETY: the handle is the child's own, open while `child` is; NORMAL_PRIORITY_CLASS or BELOW_NORMAL_PRIORITY_CLASS.
+    unsafe { SetPriorityClass(child.as_raw_handle() as _, if full { 0x20 } else { 0x4000 }) };
+}
+#[cfg(not(windows))]
+fn pace_of(_: &Child, _: bool) {}
+
 impl ChildPane {
+    #[cfg(any(windows, target_os = "macos"))]
+    fn hurry(&self) {
+        pace_of(&self.child, true);
+    }
     fn ready(&self) -> bool {
         #[cfg(any(windows, target_os = "macos"))]
         {
@@ -241,6 +313,10 @@ impl ChildPane {
     }
     /// Without a scene it makes its shaders ready and waits for `show`.
     fn start(scene: Option<&Path>, cx: &mut Context<Backplane>) -> Option<Self> {
+        Self::start_on(scene, super::gpuuse::studio_card(), false, cx)
+    }
+    /// `card`: the one it is to draw on (gpuuse.rs). `quiet`: it works behind the one on show, and gives way to it.
+    fn start_on(scene: Option<&Path>, card: &str, quiet: bool, cx: &mut Context<Backplane>) -> Option<Self> {
         let bin = executable()?;
         if scene.is_some_and(|s| !s.is_absolute() || !s.is_file()) {
             return None;
@@ -261,6 +337,7 @@ impl ChildPane {
                 })
                 .to_string(),
             )
+            .env("BACKPLANE_SEXCRANDR_GPU", card) // i18n-ok: child process environment
             .args(["--width", "960", "--height", "640"])
             .current_dir(scene.map_or(bin.as_path(), |s| s).parent()?)
             .stdin(Stdio::piped())
@@ -289,6 +366,8 @@ impl ChildPane {
                 });
             }
         }
+        #[cfg(windows)]
+        cmd.envs(super::solid_gpu::HIDING_LAYERS_OFF);
         let clipboard = ClipboardDir::create();
         let private = clipboard.as_ref().map(|d| d.0.clone());
         if let Some(dir) = &clipboard {
@@ -314,6 +393,9 @@ impl ChildPane {
         #[cfg(any(windows, target_os = "macos"))]
         let export = stream.export.clone();
         let mut child = cmd.spawn().ok()?;
+        if quiet {
+            pace_of(&child, false);
+        }
         let started = Instant::now();
         let mut pipe = child.stdin.take().expect("piped stdin");
         let output = child.stdout.take().expect("piped stdout");
@@ -408,6 +490,26 @@ impl ChildPane {
                 if !weak
                     .update(cx, |app, cx| {
                         #[cfg(any(windows, target_os = "macos"))]
+                        if app.screens.studio.next.as_ref().is_some_and(|n| n.is(started)) {
+                            if let Some(image) = picture.clone()
+                                && let Some(old) = last_frame.replace(image)
+                            {
+                                cx.drop_image(old, None);
+                            }
+                            app.studio_next_says(&event, picture, cx);
+                            return true;
+                        }
+                        #[cfg(any(windows, target_os = "macos"))]
+                        if app.screens.studio.child.as_ref().is_some_and(|p| p.started == started) {
+                            if let Some(pace) = super::gpuuse::pace(&event) {
+                                app.studio_pace(pace);
+                            }
+                            if event.starts_with("look ") {
+                                app.studio_stands(&event);
+                                return true;
+                            }
+                        }
+                        #[cfg(any(windows, target_os = "macos"))]
                         let look = app.screens.studio.page.as_ref().and_then(|s| s.read(cx).studio_look());
                         let Some(p) = app
                             .screens
@@ -439,6 +541,14 @@ impl ChildPane {
                                 if let [_, _, _, _, samples, ortho, view] = fields.as_slice() {
                                     p.ortho = *ortho == "1";
                                     p.view = view.to_string();
+                                    let traced = usize::from(*samples != "0");
+                                    if traced == 0 {
+                                        p.moved = Instant::now();
+                                        p.shown.add(Instant::now());
+                                    }
+                                    if !std::mem::replace(&mut p.pictured[traced], true) {
+                                        times(["first picture", "first finished picture"][traced]); // i18n-ok: log
+                                    }
                                     p.status = if *samples == "0" {
                                         t("sexcrandr.realtime")
                                     } else {
@@ -451,6 +561,23 @@ impl ChildPane {
                                 cx.notify();
                                 return true;
                             }
+                        }
+                        if event.starts_with("pace ") {
+                            #[cfg(any(windows, target_os = "macos"))]
+                            let event = format!("{event}; {}", std::mem::take(&mut p.shown)); // i18n-ok: log
+                            times(&event);
+                            return true;
+                        }
+                        if super::gpuuse::studio_says(&event) {
+                            times(&event);
+                            let _ = super::gpuuse::cards(); // looked for from here, away from this thread
+                            cx.background_executor()
+                                .spawn(async {
+                                    Timer::after(Duration::from_secs(5)).await;
+                                    times(&super::gpuuse::cards());
+                                })
+                                .detach();
+                            return true;
                         }
                         // the pane's own window: its next answer is what was right-clicked there
                         if let Some(at) = event.strip_prefix("menu ") {
@@ -560,10 +687,13 @@ impl ChildPane {
             }
         })
         .detach();
+        times(if scene.is_some() { "renderer started with a scene" } else { "renderer started, waiting for a scene" }); // i18n-ok: log
         Some(Self {
             #[cfg(any(windows, target_os = "macos"))]
             stream,
-            film: (None, 0),
+            film: None,
+            map: None,
+            given_n: 0,
             private,
             notice: None,
             status: String::new(),
@@ -572,6 +702,14 @@ impl ChildPane {
             commands,
             started,
             given: started,
+            #[cfg(any(windows, target_os = "macos"))]
+            slow: 0,
+            #[cfg(any(windows, target_os = "macos"))]
+            moved: started,
+            #[cfg(any(windows, target_os = "macos"))]
+            pictured: [false; 2],
+            #[cfg(any(windows, target_os = "macos"))]
+            shown: Shown::default(),
             ortho: false,
             inspector: false,
             view: String::new(),
@@ -729,29 +867,38 @@ impl ChildPane {
             self.aiming = true;
             self.look = (None, 0);
             self.loaded = false;
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                self.pictured = [false; 2];
+            }
             self.given = Instant::now();
         }
         self.waiting = false;
         self.commands.send(format!("load {name}\n")).is_ok() // i18n-ok: child IPC command
     }
 
-    /// Gives the renderer the film of how the board warms, or takes it away. True when it has just been given one.
-    fn show_film(&mut self, film: Option<&Arc<Film>>) -> bool {
-        if self.film.0.as_ref().map(Arc::as_ptr) == film.map(Arc::as_ptr) {
+    /// Gives the renderer the map of a net or a case, else the film of how the board warms, or takes away what it had. True when it has just been
+    /// given a film.
+    fn show_over(&mut self, film: Option<&Arc<Film>>, map: Option<&Rc<Map>>) -> bool {
+        let film = film.filter(|_| map.is_none());
+        if self.film.as_ref().map(Arc::as_ptr) == film.map(Arc::as_ptr) && self.map.as_ref().map(Rc::as_ptr) == map.map(Rc::as_ptr) {
             return false;
         }
-        self.film.0 = film.cloned();
+        self.film = film.cloned();
+        self.map = map.cloned();
         // a name of its own each time: the renderer may still be reading the one before
-        self.film.1 += 1;
-        let file = film.zip(self.private.as_ref()).and_then(|(film, dir)| {
-            let path = dir.join(format!("film-{}.json", self.film.1));
-            std::fs::write(&path, film.raw.as_bytes()).ok()?;
+        self.given_n += 1;
+        let text = map.map(|m| m.raw.as_bytes()).or(film.map(|f| f.raw.as_bytes()));
+        let file = text.zip(self.private.as_ref()).and_then(|(text, dir)| {
+            let path = dir.join(format!("over-{}.json", self.given_n));
+            std::fs::write(&path, text).ok()?;
             path.to_str()
                 .filter(|p| !p.contains(['\n', '\r']))
                 .map(String::from)
         });
-        let given = file.is_some();
+        let given = file.is_some() && film.is_some();
         let _ = self.commands.send(match file {
+            Some(path) if map.is_some() => format!("map {path}\n"), // i18n-ok: renderer protocol
             Some(path) => format!("heat {path}\n"), // i18n-ok: renderer protocol
             None => "heat\n".into(),                // i18n-ok: renderer protocol
         });
@@ -759,7 +906,9 @@ impl ChildPane {
     }
 
     fn tick(&mut self) -> bool {
-        if !matches!(self.child.try_wait(), Ok(None)) {
+        let state = self.child.try_wait();
+        if !matches!(state, Ok(None)) {
+            eprintln!("SexyRendr ended after {:?}: {state:?}", self.started.elapsed()); // i18n-ok: log
             return false;
         }
         if self.frame.is_none() && self.container != 0 {
@@ -783,6 +932,14 @@ pub struct Studio {
     pcb: String,
     local: bool,
     child: Option<ChildPane>,
+    /// The renderer getting ready on another card, and the scenes Auto has weighed the two cards on (swap.rs).
+    #[cfg(any(windows, target_os = "macos"))]
+    next: Option<swap::Next>,
+    #[cfg(any(windows, target_os = "macos"))]
+    weighed: Vec<PathBuf>,
+    /// The card to weigh against, and the pace it has to beat, once the view is left alone.
+    #[cfg(any(windows, target_os = "macos"))]
+    weigh: Option<(&'static str, super::gpuuse::Pace)>,
     job: String,
     request: u64,
     revision: Option<String>,
@@ -954,7 +1111,8 @@ fn standins(r: &Value) -> String {
     let refs: Vec<&str> = r["refs"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let more = if n > refs.len() as u64 { "…" } else { "" };
     let parts = format!("{}{more}", refs.join(", "));
-    crate::i18n::tf("sexcrandr.standins", &[("n", n.into()), ("parts", parts.as_str().into())])
+    let key = if r["library"] == true { "sexcrandr.standins.library" } else { "sexcrandr.standins" };
+    crate::i18n::tf(key, &[("n", n.into()), ("parts", parts.as_str().into())])
 }
 
 /// The corner's line: the renderer's status, which stays once a picture is done, and the parts drawn without a model.
@@ -1007,6 +1165,10 @@ pub fn retry(cx: &mut Context<Backplane>) -> AnyElement {
         .into_any_element()
 }
 impl Studio {
+    /// Whether the 3D page is SexyRendr's: it alone draws a net's map or a case's.
+    pub fn draws(&self) -> bool {
+        self.child.is_some() && self.parked.is_none()
+    }
     pub fn reclaim(&self, window: &Window) {
         if let Some(p) = &self.child {
             if p.container != 0 && nc::has_live_focus(p.container) {
@@ -1037,6 +1199,7 @@ impl Studio {
             self.starts.insert(tag, self.thread.clone());
         }
         if action == "scene" {
+            times("3D asks for the scene"); // i18n-ok: log
             self.force = false;
         }
         self.request = tag;
@@ -1147,6 +1310,8 @@ impl Studio {
             starts,
             cold: self.cold,
             ahead: self.ahead.take(),
+            #[cfg(any(windows, target_os = "macos"))]
+            weighed: std::mem::take(&mut self.weighed),
             ..Default::default()
         };
     }
@@ -1159,7 +1324,14 @@ impl Studio {
         // an answer still to come is for nobody; the hub keeps the scene it makes
         let (thread, key) = (std::mem::take(&mut self.thread), std::mem::take(&mut self.key));
         let (local, width, timer) = (self.local, self.width, self.timer);
+        // Settings cover 3D: the renderer of the card chosen there goes on getting ready behind them
+        #[cfg(any(windows, target_os = "macos"))]
+        let other = (self.next.take(), self.weigh.take());
         self.clear(tx);
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            (self.next, self.weigh) = other;
+        }
         (self.thread, self.key, self.local, self.width) = (thread, key, local, width);
         self.timer = timer; // it ends the wait
         let p = self.child.insert(child);
@@ -1341,6 +1513,9 @@ impl Backplane {
         st.request = 0;
         let r = &reply["result"];
         let phase = r["phase"].as_str().unwrap_or_default();
+        if phase.is_empty() {
+            eprintln!("SexyRendr: {}", reply["error"].as_str().unwrap_or("no answer")); // i18n-ok: log
+        }
         if let Some(job) = r["job"].as_str() {
             st.job = job.into();
         }
@@ -1352,6 +1527,7 @@ impl Backplane {
         }
         match phase {
             "scene" if st.local && !st.still => {
+                times("the scene is here"); // i18n-ok: log
                 if st.pcb.is_empty()
                     && let Some(pcb) = r["pcb"].as_str()
                 {
@@ -1463,10 +1639,12 @@ impl Backplane {
                     .await;
                 if !weak
                     .update(cx, |app, cx| {
-                        let st = &mut app.screens.studio;
-                        if st.timer != timer {
+                        if app.screens.studio.timer != timer {
                             return false;
                         }
+                        #[cfg(any(windows, target_os = "macos"))]
+                        app.studio_next_tick(cx);
+                        let st = &mut app.screens.studio;
                         if st
                             .parked
                             .is_some_and(|at| at.elapsed() >= PARKED)
@@ -1585,6 +1763,7 @@ impl Backplane {
                     st.ahead = None; // left, or 3D is on show and asks for itself
                     return;
                 }
+                times("a scene is asked for ahead of 3D"); // i18n-ok: log
                 // Its answer is for nobody: the hub keeps the scene, and 3D asks for it again.
                 let tag = NEXT.fetch_add(1, Ordering::Relaxed);
                 let ask = json!({"action":"scene","thread":board.0,"pcb":board.1,"force":false});
@@ -1605,6 +1784,24 @@ impl Backplane {
         .detach();
     }
 
+    /// The card that draws was chosen anew, and Auto weighs the two again. SexyRendr takes its card as it starts: the one on show stays until another
+    /// is ready (swap.rs), or it goes and the next look at the board starts another.
+    pub(crate) fn studio_renderer_changed(&mut self, cx: &mut Context<Self>) {
+        super::solid_gpu::renderer_changed();
+        super::gpuuse::settle(None);
+        self.local.studio_card.clear();
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            self.screens.studio.weighed.clear();
+            if self.studio_other_card(cx) {
+                return;
+            }
+        }
+        super::gpuuse::studio_gone();
+        self.screens.studio.clear(&self.tx);
+        cx.notify();
+    }
+
     fn studio_park(&mut self) {
         if self.screens.studio.parked.is_none() && !self.screens.studio.park(&self.tx) {
             self.studio_close();
@@ -1617,6 +1814,10 @@ impl Backplane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        // "CPU" asks for no graphics card at all, and SexyRendr is nothing without one: the light page draws.
+        if RendererMode::current() == RendererMode::Cpu {
+            return None;
+        }
         let th = &self.data["thread"];
         let v = &th["viewer"];
         if tile.is_none()
@@ -1641,6 +1842,7 @@ impl Backplane {
         let light = self.light();
         let c = |n: &str| theme::color(light, n);
         let film = self.screens.mgmt.film();
+        let map = crate::screens::netmap::solid(&self.screens.mgmt);
         let back = studio_back(&self.local.viewer_bg, self.local.viewer_bg_rgb, light);
         let probed = crate::screens::plotview::probed_part(self);
         let page: Option<Entity<SolidPage>> = tile
@@ -1657,7 +1859,13 @@ impl Backplane {
             } else {
                 None
             };
+            #[cfg(any(windows, target_os = "macos"))]
+            let other = warm.is_some().then(|| (st.next.take(), st.weigh.take()));
             st.clear(&self.tx);
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                (st.next, st.weigh) = other.unwrap_or_default();
+            }
             st.width = width;
             st.other = !same && warm.is_some();
             st.child = warm;
@@ -2044,7 +2252,7 @@ impl Backplane {
                             })),
                     );
                 }
-                let anew = p.show_film(film.as_ref());
+                let anew = p.show_over(film.as_ref(), map.as_ref());
                 if let Some(page) = &page {
                     let tell = FilmOn::There(p.commands.clone());
                     page.update(cx, |s, _| s.film_on(tell, anew));
@@ -2052,7 +2260,8 @@ impl Backplane {
                         st.film_bar = Some(cx.new(|cx| FilmBar::new(page, cx)));
                     }
                 }
-                let film_bar = st.film_bar.clone().filter(|_| film.is_some() && page.is_some());
+                let film_bar = st.film_bar.clone().filter(|_| film.is_some() && map.is_none() && page.is_some());
+                let map_bar = map.as_ref().map(|m| crate::screens::netmap::bar(m, light));
                 // The renderer's picture comes in over what was there, the light page's of the same view when it had one. The clock runs from
                 // when it is on the screen, not from when it came: a window busy with the light page would eat the sweep up.
                 #[cfg(any(windows, target_os = "macos"))]
@@ -2098,6 +2307,7 @@ impl Backplane {
                         .child(row)
                         .child(viewport)
                         .children(film_bar)
+                        .children(map_bar)
                         .into_any_element(),
                 );
             }
@@ -2339,6 +2549,7 @@ mod tests {
         let note = "No 3D model, drawn as simple shapes (1): C4";
         assert_eq!(super::badge("32 spp · OIDN", note), format!("32 spp · OIDN · {note}"));
         assert_eq!((super::badge("", note), super::badge("32 spp · OIDN", "")), (note.into(), "32 spp · OIDN".into()));
+        assert_eq!(super::standins(&json!({"count":1,"refs":["C4"],"library":true})), "KiCad's 3D model library was not found, drawn as simple shapes (1): C4");
         assert!(super::standins(&json!({"count":14,"refs":["C4"]})).ends_with("(14): C4…"));
     }
     #[test]

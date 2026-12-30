@@ -134,6 +134,36 @@ impl Env {
             .filter(|k| process(k).is_none_or(|v| v.is_empty()))
             .filter_map(|k| { let v = self.get(&k).filter(|v| Path::new(v).is_dir())?.to_string(); Some((k, v)) }).collect()
     }
+    /// Whether a model is one of KiCad's libraries' (any folder models are looked for in).
+    pub fn library(&self, p: &Path) -> bool { self.all_3d_dirs().iter().any(|d| p.starts_with(d)) }
+    /// The STEP models of KiCad's libraries of this name, as `<Library>.3dshapes/<name>`, in order. The folders are read once.
+    pub fn library_named(&self, stem: &str) -> Vec<String> { self.library_where(&|n| n == stem) }
+    /// The same, of every name `want` says yes to.
+    pub fn library_where(&self, want: &dyn Fn(&str) -> bool) -> Vec<String> {
+        type Names = HashMap<String, Vec<String>>;
+        static READ: Mutex<Option<HashMap<PathBuf, std::sync::Arc<Names>>>> = Mutex::new(None);
+        let mut out = vec![];
+        for d in self.all_3d_dirs() {
+            let had = READ.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&d).cloned());
+            let names = had.unwrap_or_else(|| {
+                let mut n = Names::new();
+                for lib in std::fs::read_dir(&d).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".3dshapes")) {
+                    for f in std::fs::read_dir(lib.path()).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("step"))) {
+                        let s = f.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                        n.entry(s.clone()).or_default().push(format!("{}/{s}", lib.file_name().to_string_lossy()));
+                    }
+                }
+                for v in n.values_mut() { v.sort() }
+                let n = std::sync::Arc::new(n);
+                READ.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(d, n.clone());
+                n
+            });
+            let mut at: Vec<_> = names.iter().filter(|(n, _)| want(n)).flat_map(|(_, v)| v.iter().cloned()).collect();
+            at.sort();
+            out.extend(at);
+        }
+        out
+    }
     /// All distinct existing 3D model root dirs (explicit `KICAD*_3DMODEL_DIR` vars + all discovered system dirs).
     fn all_3d_dirs(&self) -> Vec<PathBuf> {
         let mut out: Vec<PathBuf> = vec![];

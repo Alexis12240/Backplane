@@ -257,6 +257,9 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
                 metal = clamp(uMat.factors.x, 0.0, 1.0);
                 dull = mix(0.55, 0.32, metal); // sawn
             }
+            let map = mapped(cut.at, cut.facing, max(role, 2), inside);
+            inside = mix(inside, map.rgb, map.a);
+            metal *= 1.0 - map.a;
             let across = normalize(select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(cut.facing.x) > 0.5));
             out.rt0 = vec4<f32>(inside, 1.0);
             out.rt1 = vec4<f32>(cut.facing, dull);
@@ -490,6 +493,8 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
             clearCoat = 0.0;
         }
 
+        let map = mapped(in.worldPos, N, role, tinted);
+        tinted = mix(tinted, map.rgb, map.a); metallic *= 1.0 - map.a;
         out.rt0 = vec4<f32>(tinted, ao);
         out.rt1 = vec4<f32>(surfN, rough);
         out.rt2 = vec4<f32>(ccN, clearCoat);
@@ -572,8 +577,10 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
         aniso = 0.0;
     }
 
+    let map = mapped(in.worldPos, N, role, base);
+    base = mix(base, map.rgb, map.a); metallic *= 1.0 - map.a;
     // No baked occlusion on a part: over 1 it says what light meets inside it, for the path tracer.
-    out.rt0 = vec4<f32>(base, select(1.0, uMat.medium.x, uMat.medium.x > 1.0 && uFrame.boardParams2.w < 0.5));
+    out.rt0 = vec4<f32>(base, select(1.0, uMat.medium.x, map.a < 0.5 && uMat.medium.x > 1.0 && uFrame.boardParams2.w < 0.5));
     out.rt1 = vec4<f32>(surfN, clamp(rough, 0.06, 0.98));
     out.rt2 = vec4<f32>(surfN, clamp(clearCoat, 0.0, 1.0));
     out.rt3 = vec4<f32>(clamp(metallic, 0.0, 1.0), clamp(clearCoatRough, 0.06, 0.60), aniso, f32(role));

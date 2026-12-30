@@ -23,7 +23,7 @@ pub trait Panel: Send + Sync {
 }
 
 /// The tabs' order: known panels in this order, others after them by id.
-const ORDER: &[&str] = &["bom", "checks", "power", "life", "plan", "review"];
+const ORDER: &[&str] = &["bom", "checks", "power", "models", "life", "plan", "review"];
 pub const SIDES: &[&str] = &["right", "bottom"];
 pub const MIN_SIZE: u32 = 160;
 pub const MAX_SIZE: u32 = 1600;

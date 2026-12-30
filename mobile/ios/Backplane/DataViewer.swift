@@ -275,6 +275,20 @@ struct DataViewerView: View {
         tab = page
         railState = railState.onLocalSelect()
     }
+    /// A drawing with the management strip under it. A panel takes the whole page; one read beside the drawing (`Mgmt.beside`) its lower part.
+    private func withPanels(of project: String, @ViewBuilder _ plot: @escaping () -> some View) -> some View {
+        GeometryReader { geo in
+            let half = Mgmt.beside.contains(mgmtOpen), tall = max(180, geo.size.height * 0.56), use = mgmtOpen.isEmpty || half
+            ZStack(alignment: .bottom) {
+                plot().frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(.bottom, !client.has("mgmt") ? 0 : half ? tall : 44).allowsHitTesting(use).accessibilityHidden(!use)
+                if client.has("mgmt") {
+                    DataMgmtStrip(client: client, project: project, home: files?.root ?? "", thread: thread.id, open: $mgmtOpen, locate: locate, light: { focus = $0 })
+                        .frame(height: half ? tall : nil)
+                }
+            }
+        }
+    }
     init(client: DataClient, thread: DThread, openFile: String = "", line: Int = 0, tab openTab: String = "", session: DesignSession? = nil) {
         let scope = BoardPreference(hub: client.usingKey, project: thread.project, thread: thread.id)
         self.session = session
@@ -514,24 +528,14 @@ struct DataViewerView: View {
             Group {
                 switch tab {
                 case "Board":
-                    ZStack(alignment: .bottom) {
-                        DataPlotTab(client: client, thread: thread, kind: "board", path: pcbPath, has: files == nil || !(files?.pcb ?? "").isEmpty || board != nil || target != nil, none: "No board in this project yet", file: pcbPath.isEmpty ? files?.pcb ?? "" : pcbPath, root: files?.root ?? "", focus: $focus, drafts: $drafts)
+                    withPanels(of: panelsOf) {
+                        DataPlotTab(client: client, thread: thread, kind: "board", panel: mgmtOpen, path: pcbPath, has: files == nil || !(files?.pcb ?? "").isEmpty || board != nil || target != nil, none: "No board in this project yet", file: pcbPath.isEmpty ? files?.pcb ?? "" : pcbPath, root: files?.root ?? "", focus: $focus, drafts: $drafts)
                             .id("board|" + pcbPath)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .padding(.bottom, client.has("mgmt") ? 44 : 0).allowsHitTesting(mgmtOpen.isEmpty).accessibilityHidden(!mgmtOpen.isEmpty)
-                        if client.has("mgmt") {
-                            DataMgmtStrip(client: client, project: panelsOf, home: files?.root ?? "", thread: thread.id, open: $mgmtOpen, locate: locate)
-                        }
                     }
                 case "Schematic":
-                    ZStack(alignment: .bottom) {
-                        DataPlotTab(client: client, thread: thread, kind: "schematic", path: schPath, has: files == nil || !(files?.sch ?? "").isEmpty || board != nil || target != nil, none: "No schematic in this project yet", tree: board?.sch ?? "", openSheet: openSheet, sheets: sheets, awaitingSheet: pendingSheet, file: schPath.isEmpty ? files?.sch ?? "" : schPath, root: files?.root ?? "", focus: $focus, drafts: $drafts)
+                    withPanels(of: panelsOf) {
+                        DataPlotTab(client: client, thread: thread, kind: "schematic", panel: mgmtOpen, path: schPath, has: files == nil || !(files?.sch ?? "").isEmpty || board != nil || target != nil, none: "No schematic in this project yet", tree: board?.sch ?? "", openSheet: openSheet, sheets: sheets, awaitingSheet: pendingSheet, file: schPath.isEmpty ? files?.sch ?? "" : schPath, root: files?.root ?? "", focus: $focus, drafts: $drafts)
                             .id("sch|" + schPath)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .padding(.bottom, client.has("mgmt") ? 44 : 0).allowsHitTesting(mgmtOpen.isEmpty).accessibilityHidden(!mgmtOpen.isEmpty)
-                        if client.has("mgmt") {
-                            DataMgmtStrip(client: client, project: panelsOf, home: files?.root ?? "", thread: thread.id, open: $mgmtOpen, locate: locate)
-                        }
                     }
                 // unknown files (no hub yet) still open the 3D view: it shows the model it showed last
                 case "3D": DataPlotTab(client: client, thread: thread, kind: "3d", path: board?.pcb ?? "", has: files == nil || !(files?.pcb ?? "").isEmpty || board != nil, none: "No board in this project yet", focus: $focus, drafts: $drafts)
@@ -805,6 +809,8 @@ struct DataPlotTab: View {
     let client: DataClient
     let thread: DThread
     let kind: String
+    /// the management panel open beside it
+    var panel = ""
     let path: String
     let has: Bool
     let none: String
@@ -836,6 +842,7 @@ struct DataPlotTab: View {
     @State private var menu = false
     @State private var error = ""
     @State private var cameraController = PlotCameraController()
+    @State private var mapLegend = CGSize.zero
     private var three: Bool { kind == "3d" }
     var body: some View {
         let head = three ? "0|" : kind == "schematic" ? "1|" : "0|"
@@ -850,6 +857,7 @@ struct DataPlotTab: View {
         let parts = mesh.flatMap { client.plots.parts.parts($0.key) }
         let present = Set(frame?.chunks.map { $0.layer } ?? [])
         let bits = present.filter { $0 >= 0 && $0 < 32 }.reduce(UInt32(0)) { $0 | (1 << UInt32($1)) }
+        let netMap = panel == "power" && !three && comparing.isEmpty ? frame.flatMap { client.power.map?.on($0.key) } : nil
         ZStack(alignment: .topLeading) {
             if let v = plainViewer(open: three ? "3d" : kind, source: kind + "|" + path, picked: picked, off: layers?.off ?? 0, dim: layers?.dim ?? 0, lift: layers?.lift ?? 255, light: scheme == .light) {
                 PlotCanvasView(frame: (frame?.none.isEmpty ?? true) ? frame : nil, mesh: mesh, parts: parts, scope: thread.id, viewer: v, cameraController: cameraController, pick: { p in
@@ -861,10 +869,11 @@ struct DataPlotTab: View {
                 }, sheet: openSheet, onNote: { x, y in
                     if reviewing { note = DesignNote(x: x, y: y) }
                 }, onPin: { note = DesignNote(parent: $0) }, pins: reviewing ? pins : [], draft: draft,
-                    highlights: hits, focusID: jump, focusPoint: point, childSheets: kind == "schematic" ? DSheet.children(sheets, of: path.isEmpty ? (sheets.first?.file ?? file) : path) : [])
+                    highlights: hits, focusID: jump, focusPoint: point, childSheets: kind == "schematic" ? DSheet.children(sheets, of: path.isEmpty ? (sheets.first?.file ?? file) : path) : [], netMap: netMap, mapLegend: mapLegend)
                 .accessibilityIdentifier("data.viewer.surface")
                 .accessibilityValue([frame?.key, mesh?.mesh == nil ? nil : mesh?.key].compactMap { $0 }.joined(separator: "\n")) // what is on show, by the hub's keys (the switch tests read it)
             }
+            if let netMap { NetMapLegend(map: netMap).onGeometryChange(for: CGSize.self) { $0.size } action: { mapLegend = $0 }.padding(8).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing).allowsHitTesting(false) }
             if three && mesh?.mesh != nil {
                 CADViewerHUD(
                     controller: cameraController,
@@ -901,7 +910,7 @@ struct DataPlotTab: View {
                         .padding(.horizontal, 12).frame(minHeight: 44).background(BackplaneDesign.panel)
                 }.padding(.top, 54)
             }
-            if !info.isEmpty && draft == nil && !menu && refs == nil {
+            if !info.isEmpty && draft == nil && !menu && refs == nil && !Mgmt.beside.contains(panel) {
                 GeometryReader { geo in
                     DesignInspector(info: info, source: frame?.key ?? "") { next in
                         clearPick()
@@ -933,6 +942,8 @@ struct DataPlotTab: View {
         .onChange(of: frame?.at) { _, _ in
             if focus == nil { clearPick() }
         }
+        // a new map: the whole drawing in view
+        .onChange(of: netMap.map(ObjectIdentifier.init)) { was, now in if was == nil, now != nil { cameraController.fit() } }
         .task(id: ProbeRequest(at: frame?.at, focus: focus, drawing: draft != nil, awaiting: awaitingSheet)) {
             guard let frame, !three, frame.none.isEmpty, draft == nil else { return }
             if focus == nil {

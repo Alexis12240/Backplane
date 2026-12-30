@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -430,7 +431,11 @@ def prepare_scene(
         tmp_dir = Path(staging)
         # 1. Export board-only GLB and components-only GLB separately
         raw_board_glb = tmp_dir / "_board_raw.glb"
-        raw_comp_glb = tmp_dir / "_components_raw.glb"
+        # KiCad writes a GLB under one fixed name beside its output and renames it when done: two exports at once into one folder
+        # write over each other, and the board arrives cut short. So the parts' has a folder of its own.
+        parts_dir = tmp_dir / "_parts"
+        parts_dir.mkdir()
+        raw_comp_glb = parts_dir / "_components_raw.glb"
         board_glb = tmp_dir / "board.glb"
         comp_glb = tmp_dir / "components.glb"
         solder_glb = tmp_dir / "solder.glb"
@@ -600,7 +605,7 @@ def prepare_scene(
             ),
         )
         raw_board_glb.unlink(missing_ok=True)
-        raw_comp_glb.unlink(missing_ok=True)
+        shutil.rmtree(parts_dir, ignore_errors=True)
 
         # 3. Synthesize high-DPI PBR textures (basecolor, surface, normal) for both faces
         _emit_stage(3, 5, "Synthesizing PBR soldermask, copper & silkscreen maps...")
