@@ -47,9 +47,9 @@ const SHOTS: &[&str] = &[
 const PARKED: Duration = Duration::from_secs(600);
 /// How long a board is on show in 2D before its 3D is made ready.
 const AHEAD: Duration = Duration::from_millis(1500);
-/// How long the renderer's first picture takes to come in over what was there.
+/// How long the renderer's first picture takes to fade in over the light page's.
 #[cfg(any(windows, target_os = "macos", test))]
-const SWEEP: Duration = Duration::from_millis(1100);
+const FADE: Duration = Duration::from_millis(700);
 /// How often the renderer follows the light page's view before its first picture.
 const AIMS: u8 = 6;
 /// The hub's five steps for a scene, and the renderer's own of taking it in.
@@ -667,7 +667,7 @@ impl ChildPane {
                             let now = Instant::now();
                             p.notice = Some((now, message));
                             let duration = if event == "copied" {
-                                Duration::from_millis(1800)
+                                Duration::from_millis(700)
                             } else {
                                 Duration::from_secs(4)
                             };
@@ -1053,6 +1053,8 @@ fn menu_items(name: &str, part: Option<&Part>, pcb: &str, views: &[&str], back: 
         let tick = if back == mode { "✓ " } else { "" };
         items.push(does(format!("{tick}{}", t(key)), mode));
     }
+    let tick = if back == "custom" { "✓ " } else { "" };
+    items.push(does(format!("{tick}{}", t("sexcrandr.menu.back.pick")), ctxmenu::BACKDROP));
     items
 }
 
@@ -1088,10 +1090,10 @@ fn parts_of(scene: &Value) -> Parts {
         .collect()
 }
 
-/// How much of the renderer's first picture is in, from the left, by how long it has been on the screen.
+/// How solid the renderer's first picture is, by how long it has been on the screen.
 #[cfg(any(windows, target_os = "macos", test))]
-fn swept(shown: Option<Duration>) -> f32 {
-    let past = shown.map_or(1.0, |d| (d.as_secs_f32() / SWEEP.as_secs_f32()).min(1.0));
+fn faded(shown: Option<Duration>) -> f32 {
+    let past = shown.map_or(1.0, |d| (d.as_secs_f32() / FADE.as_secs_f32()).min(1.0));
     past * past * (3.0 - 2.0 * past)
 }
 
@@ -2310,42 +2312,27 @@ impl Backplane {
                     m.row(light, stop.flex_none().border_1().border_color(c("line")))
                 });
                 // The renderer's picture comes in over what was there, the light page's of the same view when it had one. The clock runs from
-                // when it is on the screen, not from when it came: a window busy with the light page would eat the sweep up.
+                // when it is on the screen, not from when it came: a window busy with the light page would eat the fade up.
                 #[cfg(any(windows, target_os = "macos"))]
                 let viewport = {
                     if std::mem::take(&mut p.fresh) {
                         p.arrived = Some(Instant::now());
                     }
-                    let way = swept(p.arrived.map(|at| at.elapsed()));
-                    let wide = p.stream.bounds.lock().unwrap().map(|b| b.size.width);
+                    let way = faded(p.arrived.map(|at| at.elapsed()));
                     let under = page.clone().filter(|page| way < 1.0 && page.read(cx).shown_key() == key);
                     st.covering = under.is_some();
-                    if way < 1.0 {
+                    let way = if st.covering { way } else { 1.0 };
+                    if st.covering {
                         window.request_animation_frame();
                     }
                     let own = div().absolute().top_0().left_0().h_full().flex().flex_col().child(viewport);
-                    let mut view = div().relative().w_full().flex_1().min_h_0().children(under.map(|page| div().absolute().size_full().child(page)));
-                    if let Some(wide) = wide.filter(|_| way < 1.0) {
-                        let (line, none) = (c("accent"), gpui::Rgba { a: 0., ..c("accent") });
-                        view = view
-                            .child(div().absolute().top_0().left_0().h_full().w(relative(way)).overflow_hidden().occlude().child(own.w(wide)))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .left_0()
-                                    .h_full()
-                                    .w(relative(way))
-                                    .flex()
-                                    .justify_end()
-                                    .overflow_hidden()
-                                    .child(div().h_full().w(px(56.)).flex_none().opacity(0.35).bg(linear_gradient(90., linear_color_stop(none, 0.), linear_color_stop(line, 1.))))
-                                    .child(div().h_full().w(px(2.)).flex_none().bg(line)),
-                            )
-                            .child(making_sign(making(None, true), light).opacity(((1.0 - way) * 3.0).min(1.0)));
-                    } else {
-                        view = view.child(own.w_full().occlude());
-                    }
+                    let view = div()
+                        .relative()
+                        .w_full()
+                        .flex_1()
+                        .min_h_0()
+                        .children(under.map(|page| div().absolute().size_full().child(page)))
+                        .child(own.w_full().occlude().opacity(way));
                     div().flex().w_full().flex_1().min_h_0().child(view.h_full().w_auto().min_w_0()).children(beside)
                 };
                 self.studio_tick(cx);
@@ -2576,12 +2563,12 @@ mod tests {
         assert!(super::parts_of(&json!(null)).is_empty());
     }
     #[test]
-    fn the_first_picture_comes_in_once_from_the_left() {
+    fn the_first_picture_fades_in_once() {
         use std::time::Duration;
-        let at = |ms| super::swept(Some(Duration::from_millis(ms)));
+        let at = |ms| super::faded(Some(Duration::from_millis(ms)));
         assert_eq!(at(0), 0.0);
-        assert!((1..=22).all(|i| at(i * 50) > at(i * 50 - 50)));
-        assert_eq!((at(1100), at(9000), super::swept(None)), (1.0, 1.0, 1.0));
+        assert!((1..=14).all(|i| at(i * 50) > at(i * 50 - 50)));
+        assert_eq!((at(700), at(9000), super::faded(None)), (1.0, 1.0, 1.0));
     }
     #[test]
     fn the_wait_for_a_scene_only_goes_forward() {
@@ -2692,9 +2679,9 @@ mod tests {
         let on = does("U1", Some(&part), &["board", "schematic"]);
         assert_eq!(on[..3], ["view:board", "view:schematic", "zoom 2.5 0 0"]);
         assert!(on[3].contains("U1") && on[3].contains("74HC14") && on[3].contains("a.kicad_pcb"));
-        assert_eq!(on[5..], ["fit", "light", "dark", "auto"]);
+        assert_eq!(on[5..], ["fit", "light", "dark", "auto", "backdrop"]);
         assert!(!does("U1", None, &["board"]).contains(&"view:schematic".to_string()));
-        assert_eq!(does("", None, &["board", "schematic"]), ["fit", "light", "dark", "auto"]);
+        assert_eq!(does("", None, &["board", "schematic"]), ["fit", "light", "dark", "auto", "backdrop"]);
         let ticked: Vec<_> = super::menu_items("", None, "", &[], "light", None).into_iter().filter(|i| i.label.starts_with('✓')).map(|i| i.value).collect();
         assert_eq!(ticked, ["light"]);
     }

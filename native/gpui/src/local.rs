@@ -9,7 +9,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 /* i18n-ok: labels the settings page draws through tr */ pub const VIEWER_BGS: [(&str, &str); 4] = [("auto", "Auto"), ("light", "Light"), ("dark", "Dark"), ("custom", "Custom")];
 /// Which renderer draws the 3D view: Auto keeps light models on integrated graphics and migrates heavy ones to a dedicated GPU when available.
 /* i18n-ok: labels the settings page draws through tr */ pub const SOLID_RENDERERS: [(&str, &str); 4] = [("auto", "Auto"), ("dedicated", "Dedicated GPU"), ("integrated", "Integrated GPU"), ("cpu", "CPU")];
-/* i18n-ok: labels the settings page draws through tr; colour names */ pub const VIEWER_BG_SWATCHES: [(&str, u32); 8] = [("Slate", 0x8a94a6), ("Graphite", 0x5a5f66), ("Sand", 0xd9cfb8), ("Sky", 0xa9c7e8), ("Mint", 0xa8d8c0), ("Rose", 0xe2b4bd), ("Plum", 0x6b5b7b), ("Navy", 0x2f4468)];
+/* i18n-ok: labels the settings page draws through tr; colour names */ pub const VIEWER_BG_SWATCHES: [(&str, u32); 16] = [("Slate", 0x8a94a6), ("Graphite", 0x5a5f66), ("Sand", 0xd9cfb8), ("Sky", 0xa9c7e8), ("Mint", 0xa8d8c0), ("Rose", 0xe2b4bd), ("Plum", 0x6b5b7b), ("Navy", 0x2f4468), ("Snow", 0xf7f8fa), ("Ink", 0x14161a), ("Amber", 0xe0a84a), ("Terracotta", 0xb8664a), ("Olive", 0x6f7a4a), ("Teal", 0x2f7d7a), ("Lilac", 0xb9b0dc), ("Wine", 0x6e2f3f)];
 /* i18n-ok: labels the settings page draws through tr; font names */ pub const FONTS: [(&str, &str); 3] = [("JetBrains Mono", "JetBrains Mono"), ("Noto Sans Mono CJK JP", "Noto Sans Mono"), (".SystemUIFont", "System UI")];
 /* i18n-ok: labels the settings page draws through tr; font names */ pub const VIEWS: [(&str, &str); 2] = [("last", "Where I left off"), ("list", "The thread list")];
 /// This device's app's release channels (`update::rel::channel`'s names): stable, beta, or nightly.
@@ -32,7 +32,10 @@ pub struct Local {
     pub lang: String,
     /// Per-machine, per-project overrides. Hiding a model never touches the design.
     pub mech_shelf: BTreeMap<String, BTreeMap<String,bool>>,
-    pub theme: String, pub viewer_bg: String, pub viewer_bg_rgb: u32, pub solid_renderer: String, pub text_pct: u32, pub font: String, pub sidebar_px: u32, pub viewer_px: u32, pub sidebar_open: bool,
+    pub theme: String, pub viewer_bg: String, pub viewer_bg_rgb: u32,
+    /// The custom colour as the sliders hold it: hue (0 to 359), saturation and brightness (0 to 100). A grey keeps the hue it came from.
+    pub viewer_bg_hsv: [u32; 3],
+    pub solid_renderer: String, pub text_pct: u32, pub font: String, pub sidebar_px: u32, pub viewer_px: u32, pub sidebar_open: bool,
     /// The card Auto found quicker for SexyRendr on this device ("dedicated" or "integrated"; "": not weighed, the fastest by its kind).
     pub studio_card: String,
     /// The Diff page in one column or two ("split"): this device's choice, kept across restarts ("": not chosen, the hub's).
@@ -58,7 +61,7 @@ pub struct Local {
     pub viewer_detached: bool, pub viewer_window: Vec<f32>,
 }
 impl Default for Local {
-    fn default() -> Self { Local { studio_card: String::new(), diff_mode: String::new(), mech_shelf: Default::default(), lang: "auto".into(), theme: "hub".into(), viewer_bg: "auto".into(), viewer_bg_rgb: VIEWER_BG_SWATCHES[0].1, solid_renderer: "auto".into(), text_pct: 100, font: FONTS[0].0.into(), sidebar_px: 264, viewer_px: 0, sidebar_open: true, editor: String::new(), notifications: true, default_view: "last".into(), favs: vec![], shortcuts: BTreeMap::new(), split_hide: String::new(), split_main: 0., split_side: 0., streamer: false, streamer_share: true, streamer_apps: false, kicad_update_later: String::new(), app_channel: String::new(), side_tab: String::new(), viewer_detached: false, viewer_window: Vec::new() } }
+    fn default() -> Self { Local { studio_card: String::new(), diff_mode: String::new(), mech_shelf: Default::default(), lang: "auto".into(), theme: "hub".into(), viewer_bg: "auto".into(), viewer_bg_rgb: VIEWER_BG_SWATCHES[0].1, viewer_bg_hsv: hsv_of(VIEWER_BG_SWATCHES[0].1, 0), solid_renderer: "auto".into(), text_pct: 100, font: FONTS[0].0.into(), sidebar_px: 264, viewer_px: 0, sidebar_open: true, editor: String::new(), notifications: true, default_view: "last".into(), favs: vec![], shortcuts: BTreeMap::new(), split_hide: String::new(), split_main: 0., split_side: 0., streamer: false, streamer_share: true, streamer_apps: false, kicad_update_later: String::new(), app_channel: String::new(), side_tab: String::new(), viewer_detached: false, viewer_window: Vec::new() } }
 }
 
 pub fn path() -> Option<PathBuf> {
@@ -67,6 +70,19 @@ pub fn path() -> Option<PathBuf> {
     Some(base.join("backplane-gpui/local-settings.json"))
 }
 
+/// A colour as hue (0 to 359), saturation and brightness (0 to 100). A grey has no hue of its own: `hue` stays.
+pub fn hsv_of(rgb: u32, hue: u32) -> [u32; 3] {
+    let [r, g, b] = [16, 8, 0].map(|sh| (rgb >> sh & 255) as f32);
+    let (most, least) = (r.max(g).max(b), r.min(g).min(b));
+    let span = most - least;
+    if span == 0. { return [hue, 0, (most / 2.55).round() as u32] }
+    let sixth = if most == r { (g - b) / span } else if most == g { (b - r) / span + 2. } else { (r - g) / span + 4. };
+    [(sixth * 60.).rem_euclid(360.).round() as u32 % 360, (span / most * 100.).round() as u32, (most / 2.55).round() as u32]
+}
+pub fn rgb_of([h, s, v]: [u32; 3]) -> u32 {
+    let (s, v) = (s.min(100) as f32 / 100., v.min(100) as f32 * 2.55);
+    [5., 3., 1.].iter().fold(0, |rgb, n| { let k = (n + h as f32 / 60.) % 6.; rgb << 8 | (v * (1. - s * k.min(4. - k).clamp(0., 1.))).round() as u32 })
+}
 fn step(v: u32, dir: i32, (lo, hi, by): (u32, u32, u32)) -> u32 { (if dir < 0 { v.saturating_sub(by) } else { v + by }).clamp(lo, hi) }
 /// `v` at the nearest stop of a range (`lo` + a whole number of steps), within it.
 pub fn snap(v: u32, (lo, hi, by): (u32, u32, u32)) -> u32 { (lo + (v.clamp(lo, hi) - lo + by / 2) / by * by).min(hi) }
@@ -82,6 +98,7 @@ impl Local {
         if !THEMES.iter().any(|(k, _)| *k == l.theme) { l.theme = "hub".into() }
         if !VIEWER_BGS.iter().any(|(k, _)| *k == l.viewer_bg) { l.viewer_bg = "auto".into() }
         l.viewer_bg_rgb &= 0xff_ffff;
+        if rgb_of(l.viewer_bg_hsv) != l.viewer_bg_rgb { l.viewer_bg_hsv = hsv_of(l.viewer_bg_rgb, l.viewer_bg_hsv[0] % 360); }
         if !SOLID_RENDERERS.iter().any(|(k, _)| *k == l.solid_renderer) { l.solid_renderer = "auto".into() }
         if !VIEWS.iter().any(|(k, _)| *k == l.default_view) { l.default_view = "last".into() }
         if l.font.is_empty() { l.font = FONTS[0].0.into() }
@@ -112,10 +129,15 @@ impl Local {
             "theme" if THEMES.iter().any(|(k, _)| *k == value) => self.theme = value.into(),
             "viewer-bg" if VIEWER_BGS.iter().any(|(k, _)| *k == value) => self.viewer_bg = value.into(),
             "solid-renderer" if SOLID_RENDERERS.iter().any(|(k, _)| *k == value) => self.solid_renderer = value.into(),
-            "viewer-bg-color" => { let Ok(c) = u32::from_str_radix(value.trim_start_matches('#'), 16) else { return false }; if value.trim_start_matches('#').len() != 6 { return false } self.viewer_bg_rgb = c; self.viewer_bg = "custom".into(); }
+            "viewer-bg-color" => { let Ok(c) = u32::from_str_radix(value.trim_start_matches('#'), 16) else { return false }; if value.trim_start_matches('#').len() != 6 { return false } self.viewer_bg_rgb = c; self.viewer_bg_hsv = hsv_of(c, self.viewer_bg_hsv[0]); self.viewer_bg = "custom".into(); }
+            "viewer-bg-hue" | "viewer-bg-saturation" | "viewer-bg-brightness" => {
+                let (at, most) = match name { "viewer-bg-hue" => (0, 359), "viewer-bg-saturation" => (1, 100), _ => (2, 100) };
+                let Ok(n) = value.parse::<u32>() else { return false };
+                self.viewer_bg_hsv[at] = n.min(most); self.viewer_bg_rgb = rgb_of(self.viewer_bg_hsv); self.viewer_bg = "custom".into();
+            }
             "viewer-bg-shade" => { // a step lighter ("+") or darker ("-") of the custom colour
                 let k = if value == "-" { 0.9 } else { 1.0 / 0.9 };
-                let c = self.viewer_bg_rgb; self.viewer_bg_rgb = [16, 8, 0].iter().fold(0u32, |a, sh| a | ((((c >> sh) & 255) as f32 * k).round().clamp(0.0, 255.0) as u32) << sh); self.viewer_bg = "custom".into();
+                let c = self.viewer_bg_rgb; self.viewer_bg_rgb = [16, 8, 0].iter().fold(0u32, |a, sh| a | ((((c >> sh) & 255) as f32 * k).round().clamp(0.0, 255.0) as u32) << sh); self.viewer_bg_hsv = hsv_of(self.viewer_bg_rgb, self.viewer_bg_hsv[0]); self.viewer_bg = "custom".into();
             }
             // "-"/"+" a step, or a percentage (the slider), snapped to a stop and kept in the range
             "text" => self.text_pct = match value { "-" | "+" => step(self.text_pct, if value == "-" { -1 } else { 1 }, TEXT_PCT), v => { let Ok(n) = v.parse::<u32>() else { return false }; snap(n, TEXT_PCT) } },
@@ -163,6 +185,24 @@ pub fn save_before_effect<T>(state: &mut T, mut save: impl FnMut(&T) -> bool, ef
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_custom_background_is_any_colour() {
+        for (name, rgb) in VIEWER_BG_SWATCHES {
+            let back = rgb_of(hsv_of(rgb, 0));
+            for sh in [16, 8, 0] { assert!((back >> sh & 255).abs_diff(rgb >> sh & 255) <= 3, "{name}: {rgb:06x} came back as {back:06x}"); }
+        }
+        assert_eq!([[0, 100, 100], [120, 100, 100], [240, 100, 100], [60, 100, 50], [77, 0, 100]].map(rgb_of), [0xff0000, 0x00ff00, 0x0000ff, 0x808000, 0xffffff]);
+        let mut l = Local::default();
+        assert!(l.set("viewer-bg-color", "3060c0") && l.viewer_bg == "custom");
+        let hue = l.viewer_bg_hsv[0];
+        assert!(l.set("viewer-bg-saturation", "0") && l.viewer_bg_rgb == 0xbfbfbf, "{:06x}", l.viewer_bg_rgb);
+        assert!(l.set("viewer-bg-saturation", "75") && l.viewer_bg_hsv[0] == hue, "a grey keeps the hue it came from");
+        assert!(l.set("viewer-bg-brightness", "400") && l.viewer_bg_hsv[2] == 100 && !l.set("viewer-bg-hue", "red"));
+        // a file from before the sliders has only the colour
+        let old = tmp("hsv"); std::fs::write(&old, r#"{"viewer_bg":"custom","viewer_bg_rgb":3104960}"#).unwrap();
+        let l = Local::read(&old);
+        assert_eq!((l.viewer_bg_rgb, l.viewer_bg_hsv), (3104960, hsv_of(3104960, l.viewer_bg_hsv[0])));
+    }
     fn tmp(n: &str) -> crate::tmp::TempFile { crate::tmp::file(&format!("local-{n}"), "local.json") }
     #[test]
     fn save_before_effect_counts_and_retries_a_failed_write() {

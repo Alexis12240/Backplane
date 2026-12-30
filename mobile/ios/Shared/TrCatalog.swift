@@ -2237,6 +2237,17 @@ gpui.viewerbg.mint	Mint	ミント	Menta
 gpui.viewerbg.rose	Rose	ローズ	Rosa
 gpui.viewerbg.plum	Plum	プラム	Ciruela
 gpui.viewerbg.navy	Navy	ネイビー	Marino
+gpui.viewerbg.snow	Snow	スノー	Nieve
+gpui.viewerbg.ink	Ink	インク	Tinta
+gpui.viewerbg.amber	Amber	アンバー	Ámbar
+gpui.viewerbg.terracotta	Terracotta	テラコッタ	Terracota
+gpui.viewerbg.olive	Olive	オリーブ	Oliva
+gpui.viewerbg.teal	Teal	ティール	Turquesa
+gpui.viewerbg.lilac	Lilac	ライラック	Lila
+gpui.viewerbg.wine	Wine	ワイン	Vino
+gpui.viewerbg.hue	Hue	色相	Tono
+gpui.viewerbg.saturation	Saturation	彩度	Saturación
+gpui.viewerbg.brightness	Brightness	明るさ	Brillo
 gpui.solidrenderer	3D renderer	3D レンダラー	Renderizador 3D
 gpui.solidrenderer.note	Auto keeps light 3D models on integrated graphics and moves heavy models to a dedicated GPU when available.	自動は軽量な3Dモデルを内蔵グラフィックスで描画し、重いモデルは利用可能な場合に専用GPUへ切り替えます。	Automático mantiene los modelos 3D ligeros en la gráfica integrada y cambia los pesados a la GPU dedicada cuando hay una disponible.
 gpui.solidrenderer.dedicated	Dedicated GPU	専用 GPU	GPU dedicada
@@ -7141,6 +7152,43 @@ sexcrandr.exposure	Exposure	露出	Exposición
 sexcrandr.aperture	Aperture	絞り	Apertura
 sexcrandr.mat	Cutting mat	カッティングマット	Base de corte
 sexcrandr.dof	Depth of field	被写界深度	Profundidad de campo
+sexcrandr.around	Light around	環境光	Luz del entorno
+sexcrandr.lamp	Main lamp	主照明	Lámpara principal
+sexcrandr.turn	Turn the light	光の向き	Girar la luz
+sexcrandr.light	Surroundings	周囲の光	Ambiente
+sexcrandr.colour	Board colour	基板の色	Color de la placa
+sexcrandr.own	The board's own colour	基板本来の色	El color propio de la placa
+sexcrandr.layers	Layers	レイヤー	Capas
+sexcrandr.layer.components	Parts	部品	Piezas
+sexcrandr.layer.solder	Solder	はんだ	Soldadura
+sexcrandr.layer.silk	Silkscreen	シルク	Serigrafía
+sexcrandr.layer.copper	Copper only	銅のみ	Solo cobre
+sexcrandr.movie	Saving the film	動画を保存中	Guardando el video
+sexcrandr.movie.save	Save a film once around the board	基板を一周する動画を保存	Guardar un video dando la vuelta a la placa
+sexcrandr.movie.min	about {n} min left	残り約{n}分	faltan unos {n} min
+sexcrandr.movie.sec	about {n} s left	残り約{n}秒	faltan unos {n} s
+sexcrandr.movie.stop	Stop	停止	Detener
+sexcrandr.movie.ffmpeg	Saving a film needs ffmpeg, which is not installed	動画の保存には ffmpeg が必要ですが、インストールされていません	Para guardar un video hace falta ffmpeg, que no está instalado
+sexcrandr.cut	Cut	断面	Corte
+sexcrandr.cut.off	None	なし	Sin corte
+sexcrandr.cut.width	Width	幅	Ancho
+sexcrandr.cut.depth	Depth	奥行き	Fondo
+sexcrandr.cut.height	Height	高さ	Alto
+sexcrandr.cut.far	Other end	反対側	Otro lado
+sexcrandr.light.studio	Studio	スタジオ	Estudio
+sexcrandr.light.softbox	Softbox	ソフトボックス	Luz difusa
+sexcrandr.light.crisp	Crisp studio	くっきりしたスタジオ	Estudio nítido
+sexcrandr.light.ceiling	Dark ceiling	暗い天井	Techo oscuro
+sexcrandr.light.soft	Soft and dark	柔らかく暗め	Suave y oscuro
+sexcrandr.light.redteal	Red and teal lamps	赤と青緑の照明	Lámparas roja y turquesa
+sexcrandr.light.neon	Neon	ネオン	Neón
+sexcrandr.light.aero	Aerodynamics workshop	空力の工房	Taller de aerodinámica
+sexcrandr.light.machine	Machine shop	機械工場	Taller mecánico
+sexcrandr.light.garage	Garage	ガレージ	Garaje
+sexcrandr.light.loft	Sunlit loft	日の差すロフト	Estudio con sol
+sexcrandr.light.atrium	Glass atrium	ガラスのアトリウム	Atrio de vidrio
+sexcrandr.light.sunset	Sunset	夕焼け	Atardecer
+sexcrandr.light.night	City at night	夜の街	Ciudad de noche
 sexcrandr.components	Components	部品	Componentes
 sexcrandr.silk	Silkscreen	シルク印刷	Serigrafía
 sexcrandr.shot.closeup	Close-up	接写	Primer plano
@@ -7179,6 +7227,7 @@ sexcrandr.menu.copy	Copy {part}'s data	{part} の情報をコピー	Copiar datos
 sexcrandr.menu.back.light	Light background	明るい背景	Fondo claro
 sexcrandr.menu.back.dark	Dark background	暗い背景	Fondo oscuro
 sexcrandr.menu.back.auto	Background like the app's theme	アプリのテーマに合わせた背景	Fondo como el tema de la app
+sexcrandr.menu.back.pick	More background colours…	背景の色をもっと見る…	Más colores de fondo…
 sexcrandr.launch	Launching SexyRendr studio window...	SexyRendr のスタジオウィンドウを開いています…	Abriendo la ventana del estudio de SexyRendr…
 sexcrandr.opened	Opened in SexyRendr	SexyRendr で開きました	Se abrió en SexyRendr
 sexcrandr.phone.title	SexyRendr	SexyRendr	SexyRendr
@@ -11665,6 +11714,12 @@ kicad.said.unread	the board could not be read	基板を読み取れませんで�
 
     /// machines.switch.via = via {hub}
     static func machines_switch_via(hub: String) -> String { f("machines.switch.via", ["hub": hub]) }
+
+    /// sexcrandr.movie.min = about {n} min left
+    static func sexcrandr_movie_min(n: String) -> String { f("sexcrandr.movie.min", ["n": n]) }
+
+    /// sexcrandr.movie.sec = about {n} s left
+    static func sexcrandr_movie_sec(n: String) -> String { f("sexcrandr.movie.sec", ["n": n]) }
 
     /// sexcrandr.step = Step {step} of {total} · {seconds}s
     static func sexcrandr_step(step: String, total: String, seconds: String) -> String { f("sexcrandr.step", ["step": step, "total": total, "seconds": seconds]) }
