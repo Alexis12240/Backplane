@@ -303,9 +303,9 @@ void zoomCamera(CameraState& cam, const DeferredRenderer& renderer, const Json& 
     panCamera(cam, aspect, x * shift, y * shift);
 }
 
-// One raster sample carries a fixed grain that seems to crawl over a board in motion. The
-// picture takes a few samples a frame where the GPU has time for them, and rests on more.
-constexpr uint32_t kMovingSamples = 4, kRestingSamples = 8;
+// A picture of a moving view is joined with the ones before it (Past.h), so two samples are enough
+// where the GPU has time for them. It rests on more.
+constexpr uint32_t kMovingSamples = 2, kRestingSamples = 8;
 
 // Whether the traced picture is worth a look before all its samples are there: with the grain sieved out, and only
 // on a computer where the rest is still a while away. On a fast one the finished picture is the next thing seen.
@@ -549,8 +549,8 @@ void showFrame(Outlet& out, std::vector<uint8_t> pixels, uint32_t w, uint32_t h,
     });
 }
 
-// How many samples a picture of a moving view gets: four where the card has the time, else one. What it had time for a moment ago is no
-// reason to try again at once: a picture in four samples between two in one is seen as a shake.
+// How many samples a picture of a moving view gets: two where the card has the time, else one. What it had time for a moment ago is no
+// reason to try again at once: a picture in more samples between two in one is seen as a shake.
 class MovingSamples {
   public:
     uint32_t count() const { return mCount; }
@@ -783,7 +783,7 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
                 continue;
             }
             const auto began = lastBegan = Clock::now();
-            const uint32_t samples = moved ? moving.count() : software ? kMovingSamples : kRestingSamples;
+            const uint32_t samples = moved ? moving.count() : software ? 4 : kRestingSamples;
             RenderSettings rs = settingsFromJson(s, schema, manifest, assetsDir, ctx, renderer);
             rs.realtime = true;
             if (renderer.heat().fading()) {

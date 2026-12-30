@@ -1,0 +1,38 @@
+#pragma once
+
+#include "VecMath.h"
+#include "WgpuContext.h"
+
+#include <filesystem>
+
+namespace sexcrandr::wgpu_app {
+
+// The pictures before this one, for a view that moves: shaders/past.wgsl.
+class Past {
+  public:
+    struct View {
+        Mat4 fromNow; // the last sample's screen to the world
+        Mat4 now;     // the world to the screen, without the samples' offsets
+        uint32_t samples = 1;
+    };
+    // The light of `now` (`width` x `height`, linear) joined with what the pictures before knew. It is kept for the next.
+    WGPUTextureView join(const WgpuContext& ctx, WGPUCommandEncoder enc, const std::filesystem::path& shaders, WGPUSampler smooth,
+                         WGPUTextureView now, WGPUTextureView depth, const View& view, uint32_t width, uint32_t height);
+    // The last joined picture, if there is one, and where the world stood in it.
+    WGPUTextureView last() const { return mKnown ? mLight[mAt].view : nullptr; }
+    const Mat4& lastView() const { return mView; }
+    void forget() { mKnown = false; }
+    void release();
+
+  private:
+    WGPUBindGroupLayout mBGL = nullptr;
+    WGPURenderPipeline mPipe = nullptr;
+    WGPUBuffer mUbo = nullptr;
+    GpuTexture mLight[2], mFar[2];
+    Mat4 mView{};
+    uint32_t mWidth = 0, mHeight = 0;
+    int mAt = 0;
+    bool mKnown = false;
+};
+
+} // namespace sexcrandr::wgpu_app
