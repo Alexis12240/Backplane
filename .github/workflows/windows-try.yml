@@ -4,7 +4,7 @@ name: windows-try
 on:
   push:
     branches: [sexyboard/plataformas]
-    paths: ['native/**', 'deploy/sexcrandr/**', 'assets/**', 'web/dist/**', 'test/windows/try/**', '.github/workflows/windows-try.yml']
+    paths: [test/windows/try/parts-from]   # only a push that asks for a folder builds one
 concurrency:
   group: windows-try-${{ github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -17,7 +17,7 @@ env:
 defaults:
   run: { shell: bash }
 jobs:
-  # `parts-from`: a run whose built programs are used again, the window's built anew over them; empty builds all
+  # `parts-from`: `run ID`, a run whose built programs are used again, the window's built anew over them; `new` builds all, with the day to make a push of it
   parts:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -26,7 +26,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - id: r
-        run: echo "run=$(tr -dc 0-9 < test/windows/try/parts-from)" >> "$GITHUB_OUTPUT"
+        run: echo "run=$(grep -oE "^run [0-9]+" test/windows/try/parts-from | cut -d" " -f2)" >> "$GITHUB_OUTPUT"
   renderer:
     needs: parts
     if: needs.parts.outputs.run == ''

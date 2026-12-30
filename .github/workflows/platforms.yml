@@ -1,10 +1,11 @@
 # TEMPORARY, this fork's work branch only (not for upstream): builds and tests the clients the cloud container cannot
-# (macOS, iOS, Windows, Android), on GitHub's standard runners. Pushes that touch nothing below run nothing.
+# (macOS, iOS, Windows, Android), on GitHub's standard runners. Only a push that changes `test/windows/try/platforms-now` runs it:
+# that file names what to build (desktop, ios, android), so ordinary pushes spend nothing.
 name: platforms
 on:
   push:
     branches: [sexyboard/plataformas]
-    paths: ['native/gpui/**', 'mobile/**', 'i18n/**', '.github/workflows/platforms.yml']
+    paths: [test/windows/try/platforms-now]
 concurrency:
   group: platforms-${{ github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -23,17 +24,10 @@ jobs:
     outputs: { desktop: "${{ steps.c.outputs.desktop }}", ios: "${{ steps.c.outputs.ios }}", android: "${{ steps.c.outputs.android }}" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { fetch-depth: 0, persist-credentials: false }
+        with: { persist-credentials: false }
       - id: c
-        env: { BEFORE: "${{ github.event.before }}" }
         run: |
-          git cat-file -e "$BEFORE^{commit}" 2>/dev/null || BEFORE=$(git rev-parse HEAD^)
-          f=$(git diff --name-only "$BEFORE" HEAD); all=; echo "$f" | grep -q '^.github/workflows/platforms.yml' && ios=1 || ios=
-          has() { [ -n "$all" ] || echo "$f" | grep -qE "$1"; }
-          has '^native/gpui/' && echo desktop=1 >> "$GITHUB_OUTPUT"
-          { [ -n "$ios" ] || has '^(mobile/ios|i18n)/'; } && echo ios=1 >> "$GITHUB_OUTPUT"
-          has '^(mobile/android|i18n)/' && echo android=1 >> "$GITHUB_OUTPUT"
-          true
+          for w in desktop ios android; do if grep -qw "$w" test/windows/try/platforms-now; then echo "$w=1" >> "$GITHUB_OUTPUT"; fi; done
   desktop:
     needs: changes
     if: needs.changes.outputs.desktop
@@ -89,8 +83,7 @@ jobs:
   ios:
     needs: changes
     if: needs.changes.outputs.ios
-    # both images: whichever GitHub has a machine for (no arm64 one came in seven tries on Dec 29: an Intel one too)
-    strategy: { fail-fast: false, matrix: { os: [macos-latest, macos-15-intel] } }
+    strategy: { fail-fast: false, matrix: { os: [macos-latest] } }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -99,10 +92,6 @@ jobs:
       - name: the newest Xcode 26 here
         run: |
           x=$(ls -d /Applications/Xcode_26*.app | grep -vi beta | sort -V | tail -1); echo "$x"; sudo xcode-select -s "$x"; xcodebuild -version
-      - name: without a call this image's older SDK does not have (iOS 26.4, upstream's CarPlay page)
-        if: matrix.os == 'macos-15-intel'
-        run: |
-          sed -i '' '/if #available(iOS 26.4, \*), CPVoiceControlState/,/^        }$/d' mobile/ios/Backplane/CarPlayScene.swift; git diff --stat
       - name: simulator build
         working-directory: mobile/ios
         run: |
