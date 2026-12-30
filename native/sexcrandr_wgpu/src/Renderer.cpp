@@ -1618,10 +1618,11 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     wgpuCommandEncoderRelease(enc);
 }
 
-void DeferredRenderer::presentAccumulated(const WgpuContext& ctx, WGPUTextureView targetView) {
+void DeferredRenderer::presentAccumulated(const WgpuContext& ctx, WGPUTextureView targetView,
+                                          const std::array<uint32_t, 4>* part) {
     if (!targetView || mSampleCount == 0 || !mTonemapBG[1 - mAccumIndex]) return;
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
-    develop(ctx, enc, targetView, mTonemapBG[1 - mAccumIndex]);
+    develop(ctx, enc, targetView, mTonemapBG[1 - mAccumIndex], part);
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
     wgpuQueueSubmit(ctx.queue, 1, &cb);
     wgpuCommandBufferRelease(cb);
@@ -1652,7 +1653,8 @@ void DeferredRenderer::presentSieved(const WgpuContext& ctx, WGPUTextureView tar
 }
 
 // From linear light to the picture on the screen, with what is laid over it.
-void DeferredRenderer::develop(const WgpuContext& ctx, WGPUCommandEncoder enc, WGPUTextureView target, WGPUBindGroup light) {
+void DeferredRenderer::develop(const WgpuContext& ctx, WGPUCommandEncoder enc, WGPUTextureView target, WGPUBindGroup light,
+                               const std::array<uint32_t, 4>* part) {
     const bool own = target == mHeadlessOut.view;
     WGPURenderPassColorAttachment ca{};
     ca.view = target;
@@ -1665,10 +1667,11 @@ void DeferredRenderer::develop(const WgpuContext& ctx, WGPUCommandEncoder enc, W
     WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
     wgpuRenderPassEncoderSetPipeline(pass, own ? mTonemapRgba8Pipe : mTonemapDisplayPipe);
     wgpuRenderPassEncoderSetBindGroup(pass, 0, light, 0, nullptr);
+    if (part) wgpuRenderPassEncoderSetViewport(pass, float((*part)[0]), float((*part)[1]), float((*part)[2]), float((*part)[3]), 0.0f, 1.0f);
     wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
     wgpuRenderPassEncoderEnd(pass);
     wgpuRenderPassEncoderRelease(pass);
-    overlays(ctx, enc, target, own ? WGPUTextureFormat_RGBA8Unorm : mDisplayFormat, nullptr);
+    if (!part) overlays(ctx, enc, target, own ? WGPUTextureFormat_RGBA8Unorm : mDisplayFormat, nullptr);
 }
 
 void DeferredRenderer::showKept(const WgpuContext& ctx, WGPUTextureView targetView, float much) {

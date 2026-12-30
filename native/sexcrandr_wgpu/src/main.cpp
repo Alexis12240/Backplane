@@ -20,6 +20,7 @@
 #include <imgui_impl_sdl2.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -387,14 +388,36 @@ class Filming {
   public:
     static constexpr uint32_t kFps = 30;
     bool on() const { return mMovie != nullptr; }
-    uint32_t width() const { return mWidth; }
-    uint32_t height() const { return mHeight; }
-    const std::vector<uint8_t>& picture() const { return mPicture; }
+    static constexpr uint32_t kWidth = 1920, kHeight = 1080;
+    // Where a picture of the film is shown whole in one of `w` x `h`: left, top, width, height.
+    static std::array<uint32_t, 4> within(uint32_t w, uint32_t h) {
+        const uint32_t wide = std::max(1u, std::min(w, h * kWidth / kHeight)), high = std::max(1u, std::min(h, w * kHeight / kWidth));
+        return {(w - wide) / 2, (h - high) / 2, wide, high};
+    }
+    // The last one so, black around it.
+    std::vector<uint8_t> shown(uint32_t w, uint32_t h) const {
+        std::vector<uint8_t> out(size_t(w) * h * 4, 0);
+        for (size_t i = 3; i < out.size(); i += 4) out[i] = 255;
+        const auto [left, top, wide, high] = within(w, h);
+        for (uint32_t y = 0; y < high && !mPicture.empty(); ++y) {
+            const uint32_t y0 = y * kHeight / high, y1 = std::max(y0 + 1, (y + 1) * kHeight / high);
+            for (uint32_t x = 0; x < wide; ++x) {
+                const uint32_t x0 = x * kWidth / wide, x1 = std::max(x0 + 1, (x + 1) * kWidth / wide);
+                uint32_t sum[3] = {};
+                for (uint32_t v = y0; v < y1; ++v)
+                    for (uint32_t u = x0; u < x1; ++u)
+                        for (int c = 0; c < 3; ++c) sum[c] += mPicture[(size_t(v) * kWidth + u) * 4 + c];
+                uint8_t* to = &out[(size_t(top + y) * w + left + x) * 4];
+                for (int c = 0; c < 3; ++c) to[c] = uint8_t(sum[c] / ((y1 - y0) * (x1 - x0)));
+            }
+        }
+        return out;
+    }
     uint32_t samples() const { return uint32_t(mSamples); }
 
-    // True when the line was about a film. `w` and `h` are the picture's; the file has the same shape, `scale` times as large.
+    // True when the line was about a film.
     bool command(DeferredRenderer& renderer, const std::string& line, const CameraState& cam, const RenderSettings& rs,
-                 uint32_t w, uint32_t h, float scale, int samples) {
+                 int samples) {
         std::istringstream in(line);
         std::string op, file;
         if (!(in >> op) || op != "film") return false;
@@ -404,13 +427,9 @@ class Filming {
             return true;
         }
         if (on() || !(in >> seconds) || !(seconds > 0.0f) || !std::getline(in >> std::ws, file) || file.empty()) return true;
-        // Both sides even, as the encoder needs them, and no larger than its usual level takes.
-        const float most = std::min(scale, 3840.0f / float(std::max(w, h)));
-        mWidth = std::max(2u, uint32_t(float(w) * most) & ~1u);
-        mHeight = std::max(2u, uint32_t(float(h) * most) & ~1u);
         mFile = std::filesystem::u8path(file);
         std::string why;
-        mMovie = Movie::open(mFile, mWidth, mHeight, kFps, why);
+        mMovie = Movie::open(mFile, kWidth, kHeight, kFps, why);
         if (!mMovie) {
             std::cout << "film failed " << why << std::endl;
             return true;
@@ -439,7 +458,7 @@ class Filming {
         cam.yawDeg = std::remainder(mCam.yawDeg + 360.0f * float(mShot) / float(mTotal), 360.0f);
         // It is hot for the last sixth, to be looked at.
         if (renderer.heat().warms()) renderer.heat().setWay(std::min(1.0f, 1.2f * float(mShot) / float(mTotal)));
-        if (!renderer.renderStill(ctx, cam, mRs, mWidth, mHeight, mSamples, mPicture)) return end(renderer, "failed picture");
+        if (!renderer.renderStill(ctx, cam, mRs, kWidth, kHeight, mSamples, mPicture)) return end(renderer, "failed picture");
         if (!mMovie->add(mPicture.data())) return end(renderer, "failed encoder");
         std::cout << "film " << ++mShot << ' ' << mTotal << std::endl;
         if (mShot < mTotal) return true;
@@ -465,7 +484,6 @@ class Filming {
     std::vector<uint8_t> mPicture;
     CameraState mCam;
     RenderSettings mRs;
-    uint32_t mWidth = 0, mHeight = 0;
     int mSamples = 32, mShot = 0, mTotal = 0;
     float mWay = 1.0f;
 };
@@ -629,8 +647,7 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
             anchorCamera(cam, renderer, s, aspect(), 0.0f, 0.0f);
         if (op == "film") {
             const bool was = filming.on();
-            const float scale = 1920.0f / static_cast<float>(std::max(w, h));
-            filming.command(renderer, line, cam, settingsFromJson(s, schema, manifest, assetsDir, ctx, renderer), w, h, scale,
+            filming.command(renderer, line, cam, settingsFromJson(s, schema, manifest, assetsDir, ctx, renderer),
                             static_cast<int>(kSamples));
             if (was && !filming.on()) back();
             return;
@@ -736,10 +753,10 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
         const std::string shot = s.value("shot", std::string("custom"));
         if (filming.on()) {
             const bool more = filming.step(ctx, renderer);
-            auto picture = filming.picture();
+            auto picture = filming.shown(w, h);
             if (raw) for (size_t i = 0; i + 3 < picture.size(); i += 4) std::swap(picture[i], picture[i + 2]);
             if (out.room(std::chrono::milliseconds(0)))
-                showFrame(out, std::move(picture), filming.width(), filming.height(), filming.samples(), cam, shot, raw);
+                showFrame(out, std::move(picture), w, h, filming.samples(), cam, shot, raw);
             if (!more) back();
             continue;
         }
@@ -1208,8 +1225,7 @@ int main(int argc, char** argv) {
             if (act.rfind("film ", 0) == 0) {
                 const bool was = filming.on();
                 filming.command(renderer, act, cam, settingsFromJson(s, schema, manifest, assetsDir, ctx, renderer),
-                                static_cast<uint32_t>(fbW), static_cast<uint32_t>(fbH),
-                                1920.0f / static_cast<float>(std::max({fbW, fbH, 1})), s.value("samples", 32));
+                                s.value("samples", 32));
                 filmed = was && !filming.on();
                 return;
             }
@@ -1587,7 +1603,8 @@ int main(int argc, char** argv) {
 
             if (filming.on()) {
                 if (filming.step(ctx, renderer)) {
-                    renderer.presentAccumulated(ctx, backView);
+                    const auto part = Filming::within(static_cast<uint32_t>(fbW), static_cast<uint32_t>(fbH));
+                    renderer.presentAccumulated(ctx, backView, &part);
                     wgpuSurfacePresent(ctx.surface);
                     wgpuTextureViewRelease(backView);
                     wgpuTextureRelease(surfTex.texture);

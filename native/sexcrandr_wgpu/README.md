@@ -119,7 +119,7 @@ A renderer started with `--wait` draws a small made-up board once and throws the
 
 `look?` is answered with the seven numbers of the view on show.
 
-`film SECONDS FILE` saves an MP4 of the board once around, from where the view stands (`src/Movie.h`: Media Foundation on Windows, AVFoundation on a Mac, the `ffmpeg` command elsewhere). Every picture is path traced and denoised like a saved one, 1920 pixels on the long side, 30 a second, and a heat film runs along it. It answers `film N TOTAL`, then `film ok`, `film stopped` (after `film stop`, or when another board comes) or `film failed WHY`; a film that was not finished leaves no file. What is asked for meanwhile is done after it.
+`film SECONDS FILE` saves an MP4 of the board once around, from where the view stands (`src/Movie.h`: Media Foundation on Windows, AVFoundation on a Mac, the `ffmpeg` command elsewhere). Every picture is path traced and denoised like a saved one, 1920 x 1080, 30 a second, and a heat film runs along it. It answers `film N TOTAL`, then `film ok`, `film stopped` (after `film stop`, or when another board comes) or `film failed WHY`; a film that was not finished leaves no file. What is asked for meanwhile is done after it.
 
 `put KEY VALUE` sets a number of the panel where `set KEY 0|1` sets a switch: `hdri` (its place in the schema's list), `finish` (the same, with its tint, coat and roughness), `env`, `key`, `rotation`, `opacity`, and a cut: with `set clipX 1` (`Y` the depth, `Z` the height) what lies from `minX` to `maxX` percent of the assembly stays. The cut goes through the bodies, and its faces are filled with what they are made of (`shaders/cut.wgsl`).
 

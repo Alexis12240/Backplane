@@ -112,7 +112,8 @@ class DeferredRenderer {
                       WGPUTextureView targetView, bool runTonemap = true);
 
     // Re-tonemap the already-accumulated HDR buffer into `targetView` without tracing a new sample.
-    void presentAccumulated(const WgpuContext& ctx, WGPUTextureView targetView);
+    // With `part` (left, top, width, height) it is only there, and nothing is laid over it.
+    void presentAccumulated(const WgpuContext& ctx, WGPUTextureView targetView, const std::array<uint32_t, 4>* part = nullptr);
 
     // The same with the grain of few samples taken out on the graphics card, for the picture on the way.
     void presentSieved(const WgpuContext& ctx, WGPUTextureView targetView);
@@ -197,7 +198,8 @@ class DeferredRenderer {
     Sieve mSieve;
     void overlays(const WgpuContext& ctx, WGPUCommandEncoder enc, WGPUTextureView target, WGPUTextureFormat format,
                   WGPUTextureView light);
-    void develop(const WgpuContext& ctx, WGPUCommandEncoder enc, WGPUTextureView target, WGPUBindGroup light);
+    void develop(const WgpuContext& ctx, WGPUCommandEncoder enc, WGPUTextureView target, WGPUBindGroup light,
+                 const std::array<uint32_t, 4>* part = nullptr);
     bool mStill = false; // a picture to keep: without the outline of what was picked
     std::future<SceneBvh> mPending;
     std::future<void> mTracing; // writes mPtPipe and its layouts until it is joined
