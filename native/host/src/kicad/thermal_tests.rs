@@ -244,3 +244,17 @@ fn with(parts: Vec<Part>) -> Body { Body { parts, ..solid(20.0, 20.0) } }
         assert!(t[3] > t[1] && t[1] > t[0] && (t[0] - t[6]).abs() < 0.05 * t[3], "{k:?}: {t:?}");
     }
 }
+/// A film that ends where the solder melts is worked out once: its last instant is that one, its instants are spread over the time up to it, and each
+/// is what the board is then. One that never comes to that goes on to the end.
+#[test] fn thermal_a_film_ends_where_it_melts_and_is_the_board_as_it_warms() {
+    let (still, body) = (Air::Still { c: 25.0, times: 1.0 }, with(vec![part(Kind::Power, 4.0)]));
+    let last = solve(&body, &[], still, 1.0).unwrap().top();
+    let (at, frames, melted) = instants(&body, &[], still, 1.0, last * 0.6).unwrap();
+    assert!(melted && at.len() == frames.len() && (FRAMES - 3..FRAMES + 4).contains(&at.len()), "{at:?}");
+    assert!(at.windows(2).all(|t| t[0] < t[1]) && frames.windows(2).all(|f| f[0].top() < f[1].top()), "{at:?}");
+    near(frames.last().unwrap().top(), last * 0.6, 0.01, "where it ends");
+    for (a, b) in frames.iter().zip(&march(&body, &[], still, 1.0, &at).unwrap()) { assert!((a.top() - b.top()).abs() < 0.02 * last, "{} {}", a.top(), b.top()) }
+    let (at, frames, melted) = instants(&body, &[], still, 1.0, last * 2.0).unwrap();
+    assert!(!melted && at.len() == FRAMES);
+    near(frames.last().unwrap().top(), last, 0.02, "steady");
+}

@@ -361,6 +361,7 @@ impl Whole<'_> {
 
 /// A network of conductances, each node's to its neighbours and one to the source's own voltage; and the smaller network its nodes are
 /// gathered into, whose solution steers this one's (algebraic multigrid by aggregation).
+#[derive(Clone)]
 struct Level { diag: Vec<f64>, row: Vec<usize>, col: Vec<u32>, val: Vec<f64>, to: Vec<u32> }
 
 impl Level {
@@ -437,45 +438,73 @@ fn guess(ls: &[Level], r: &[f64]) -> Vec<f64> {
     x
 }
 
-/// Volts below `src`, in `x` (where the search starts too), with `draw` amps taken out: conjugate gradients, steered by ever smaller networks.
-/// Stops when no node is out of balance by more than `done` of the current.
-pub(super) fn conjugate(n: usize, g: &[(usize, usize, f64)], src: usize, draw: &HashMap<usize, f64>, done: f64, x: &mut [f64]) -> Result<(), String> {
-    x[src] = 0.0;
-    let (mut ground, mut all) = (vec![0.0; n], Vec::with_capacity(g.len()));
-    for &(a, b, s) in g { if a == src { ground[b] += s } else if b == src { ground[a] += s } else { all.push((a.min(b) as u32, a.max(b) as u32, s)) } }
-    merge(&mut all);
-    let whole = Level::new(&ground, &all);
-    // the few negative conductances (a flat corner on the sheet's edge) are left out of what steers
-    all.iter_mut().for_each(|e| e.2 = e.2.max(0.0)); ground.iter_mut().for_each(|s| *s = s.max(0.0));
-    let mut ls = vec![Level::new(&ground, &all)];
-    while let Some(l) = ls.last_mut().filter(|l| l.diag.len() > 30) {
-        let (one, m) = l.pairs();
-        let (sum, some) = gather(&ground, &all, &one, m);
-        let (two, k) = Level::new(&sum, &some).pairs();
-        // a group that has no neighbour left stands by itself
-        let (mut two, mut k) = (two, k);
-        for t in &mut two { if *t == FREE { *t = k as u32; k += 1 } }
-        if k == 0 || k >= l.diag.len() { break }
-        (ground, all) = gather(&sum, &some, &two, k);
-        l.to = one.iter().map(|t| if *t == FREE { FREE } else { two[*t as usize] }).collect();
-        ls.push(Level::new(&ground, &all));
+/// Volts below `src`, in `x` (where the search starts too), with `draw` amps taken out.
+pub(super) fn conjugate(n: usize, g: &[(usize, usize, f64)], src: usize, draw: &HashMap<usize, f64>, done: f64, x: &mut [f64]) -> Result<(), String> { let mut all = vec![0.0; n]; for (i, a) in draw { all[*i] += a } Net::new(n, g, src).solve(&[], &all, done, x) }
+
+/// A network ready to be solved: gathering its nodes takes as long as an answer or two, and rests on nothing but the conductances between
+/// them, so what only the way to the source changes in (the heat a board gives to the air, or holds) is asked of the same one.
+#[derive(Clone)]
+pub(super) struct Net { src: usize, /** each node's own conductance to the source */ ground: Vec<f64>, whole: Level, ls: Vec<Level>, /** each level's `diag` without the ways to the source: the whole one's, then those that steer */ own: Vec<Vec<f64>> }
+impl Net {
+    pub fn new(n: usize, g: &[(usize, usize, f64)], src: usize) -> Net {
+        let (mut ground, mut all, none) = (vec![0.0; n], Vec::with_capacity(g.len()), vec![0.0; n]);
+        for &(a, b, s) in g { if a == src { ground[b] += s } else if b == src { ground[a] += s } else { all.push((a.min(b) as u32, a.max(b) as u32, s)) } }
+        merge(&mut all);
+        let whole = Level::new(&none, &all);
+        // the few negative conductances (a flat corner on the sheet's edge) are left out of what steers
+        all.iter_mut().for_each(|e| e.2 = e.2.max(0.0));
+        let mut ls = vec![Level::new(&none, &all)];
+        while let Some(l) = ls.last_mut().filter(|l| l.diag.len() > 30) {
+            let (one, m) = l.pairs();
+            let (sum, some) = gather(&vec![0.0; l.diag.len()], &all, &one, m);
+            let (two, k) = Level::new(&sum, &some).pairs();
+            // a group that has no neighbour left stands by itself
+            let (mut two, mut k) = (two, k);
+            for t in &mut two { if *t == FREE { *t = k as u32; k += 1 } }
+            if k == 0 || k >= l.diag.len() { break }
+            let none;
+            (none, all) = gather(&sum, &some, &two, k);
+            l.to = one.iter().map(|t| if *t == FREE { FREE } else { two[*t as usize] }).collect();
+            ls.push(Level::new(&none, &all));
+        }
+        let own = std::iter::once(&whole).chain(&ls).map(|l| l.diag.clone()).collect();
+        Net { src, ground, whole, ls, own }
     }
-    // (loads may give as well as take: the current is what moves, not what is left of it)
-    let done = draw.values().map(|a| a.abs()).sum::<f64>() * done;
-    let (mut r, mut ap) = (vec![0.0; n], vec![0.0; n]);
-    whole.times(x, &mut ap);
-    for i in 0..n { r[i] = if i == src { 0.0 } else { draw.get(&i).copied().unwrap_or(0.0) - ap[i] } }
-    let mut p = vec![0.0; n];
-    let mut was = 0.0;
-    for _ in 0..500 {
-        if r.iter().all(|r| r.abs() <= done) { return Ok(()) }
-        let z = guess(&ls, &r);
-        let b = if was > 0.0 { dot(&z, &ap) / was } else { 0.0 };
-        for i in 0..n { p[i] = z[i] - b * p[i] }
-        whole.times(&p, &mut ap);
-        was = dot(&p, &ap);
-        let a = dot(&p, &r) / was;
-        for i in 0..n { x[i] += a * p[i]; r[i] -= a * ap[i] }
+    /// The volts below the source, in `x`, with `more` conductance from nodes to the source besides the network's own: conjugate gradients, steered by ever
+    /// smaller networks. Stops when no node is out of balance by more than `done` of the current.
+    pub fn solve(&mut self, more: &[(usize, f64)], draw: &[f64], done: f64, x: &mut [f64]) -> Result<(), String> {
+        let (n, src) = (self.ground.len(), self.src);
+        x[src] = 0.0;
+        let mut ground = self.ground.clone();
+        for (i, s) in more { ground[*i] += s }
+        let with = |l: &mut Level, own: &[f64], ground: &[f64]| for (d, (o, g)) in l.diag.iter_mut().zip(own.iter().zip(ground)) { *d = o + g };
+        with(&mut self.whole, &self.own[0], &ground);
+        ground.iter_mut().for_each(|s| *s = s.max(0.0));
+        for i in 0..self.ls.len() {
+            with(&mut self.ls[i], &self.own[i + 1], &ground);
+            let Some(next) = self.ls.get(i + 1) else { break };
+            let mut sum = vec![0.0; next.diag.len()];
+            for (s, t) in ground.iter().zip(&self.ls[i].to) { if *t != FREE { sum[*t as usize] += s } }
+            ground = sum;
+        }
+        let (whole, ls) = (&self.whole, &self.ls);
+        // (loads may give as well as take: the current is what moves, not what is left of it)
+        let done = draw.iter().map(|a| a.abs()).sum::<f64>() * done;
+        let (mut r, mut ap) = (vec![0.0; n], vec![0.0; n]);
+        whole.times(x, &mut ap);
+        for i in 0..n { r[i] = if i == src { 0.0 } else { draw[i] - ap[i] } }
+        let mut p = vec![0.0; n];
+        let mut was = 0.0;
+        for _ in 0..500 {
+            if r.iter().all(|r| r.abs() <= done) { return Ok(()) }
+            let z = guess(ls, &r);
+            let b = if was > 0.0 { dot(&z, &ap) / was } else { 0.0 };
+            for i in 0..n { p[i] = z[i] - b * p[i] }
+            whole.times(&p, &mut ap);
+            was = dot(&p, &ap);
+            let a = dot(&p, &r) / was;
+            for i in 0..n { x[i] += a * p[i]; r[i] -= a * ap[i] }
+        }
+        Err("the planes' currents did not settle".into())
     }
-    Err("the planes' currents did not settle".into())
 }
