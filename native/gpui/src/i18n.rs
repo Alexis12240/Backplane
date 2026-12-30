@@ -361,6 +361,13 @@ fn translate(text: &str) -> Option<String> {
 mod tests {
     use super::*;
     fn cat() -> Catalog { Catalog::from_all(EN_MSG, JA_MSG, ES_MSG) }
+    #[test]
+    fn the_board_views_loading_line_is_wholly_in_the_language() {
+        with_lang("es", || {
+            assert_eq!(trs("Placing parts: 46 of 56"), "Colocando piezas: 46 de 56");
+            assert_eq!(trs("Converting 3D models with FreeCAD: 3 of 9 · 12 of 56 parts placed"), "Convirtiendo modelos 3D con FreeCAD: 3 de 9 · 12 de 56 piezas colocadas");
+        });
+    }
     #[test] fn the_real_catalogs_parse_and_the_known_words_translate() {
         let c = cat();
         assert!(c.keys().len() > 1000);

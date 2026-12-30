@@ -3074,6 +3074,8 @@ gpui.c.solid.no.count	missing triangle count	三角形の数がありません	f
 gpui.c.solid.drawing	Drawing the view…	ビューを描画中…	Dibujando la vista…
 gpui.c.solid.building	Building the view…	ビューを構築中…	Construyendo la vista…
 gpui.c.solid.parts	parts {done}/{of}	部品 {done}/{of}	piezas {done}/{of}
+gpui.c.solid.placing	Placing parts: {done} of {of}	部品を配置中：{done} / {of}	Colocando piezas: {done} de {of}
+gpui.c.solid.converting	Converting 3D models with {tool}: {made} of {models} · {done} of {of} parts placed	{tool} で 3D モデルを変換中：{made} / {models} · 部品 {done} / {of} を配置	Convirtiendo modelos 3D con {tool}: {made} de {models} · {done} de {of} piezas colocadas
 gpui.c.solid.none	No 3D model yet	3Dモデルはまだありません	Sin modelo 3D aún
 gpui.c.solid.previous	{why} — previous saved revision shown	{why} — 前回保存されたリビジョンを表示しています	{why} — se muestra la revisión guardada anterior
 gpui.c.solid.saved	Saved {path}	{path}を保存しました	Guardado {path}
@@ -9153,6 +9155,12 @@ gpui.appupdate.progress	{percent}% · {done} of {total} MB	{percent}% · {done} 
 
     /// gpui.c.solid.parts = parts {done}/{of}
     static func gpui_c_solid_parts(done: String, of: String) -> String { f("gpui.c.solid.parts", ["done": done, "of": of]) }
+
+    /// gpui.c.solid.placing = Placing parts: {done} of {of}
+    static func gpui_c_solid_placing(done: String, of: String) -> String { f("gpui.c.solid.placing", ["done": done, "of": of]) }
+
+    /// gpui.c.solid.converting = Converting 3D models with {tool}: {made} of {models} · {done} of {of} parts placed
+    static func gpui_c_solid_converting(tool: String, made: String, models: String, done: String, of: String) -> String { f("gpui.c.solid.converting", ["tool": tool, "made": made, "models": models, "done": done, "of": of]) }
 
     /// gpui.c.solid.previous = {why} — previous saved revision shown
     static func gpui_c_solid_previous(why: String) -> String { f("gpui.c.solid.previous", ["why": why]) }
