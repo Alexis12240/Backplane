@@ -19,7 +19,7 @@ Board:
 - {flip: refs}: to the other side; an op of its own with no other key: [{flip: "D1"}, {move: "D1", to: [10, 20], rot: 90}]
 - {route: nets or refs, width?, layers?, ripup?}: finds the tracks itself; never work out track coordinates
 - {place: {"C5": "U1.26"}, within: 2}: next to that pin
-- {place_board: {fixed: [refs]}, dry_run: true}: a whole new board; read layout-placement and describe it first
+- {place_board: {at: {U1: [x, y, degrees]}, decaps: {"C1.1": "U1.4"}, near: [...]}}: a whole new board; read layout-placement and describe it first
 - {rule: {name, condition: "A.NetClass == 'HV'", constraints: [{type: "clearance", min: 0.2}], layer?, severity?}}: constraints is a list, each with a type and min, opt or max as numbers in mm
 - {netclass: {name, clearance, track_width, via_diameter, via_drill, diff_pair_width, diff_pair_gap, patterns: ["/USB*"]}}
 - {place_footprint: {lib: "Lib:Name", at, ref}}, {import_netlist: true}, optimize, refill, check, stackup
@@ -27,4 +27,4 @@ Board:
 Schematic: plan_check, plan_apply, audit, nets, render, pins, localsym (kicad-schematic-capture skill).
 Files and libraries: page_settings, title_block, reload_library: "MyLib", lib_search, lib_inspect, lib_table, lib_save, lib_import, revert, close, ipc.
 
-A failed op drops the call's item changes; rules, net classes and library changes stay. `check.new` empty: this edit added no finding. saved: false comes with not_saved. If the person is working there the answer says on what: ask if it touches that, else repeat with person_seen: true.
+A failed op drops the call's item changes; rules, net classes and library changes stay. `check.new` empty: this edit added no finding. `check.cosmetic` is silkscreen only: the board is done with it. saved: false comes with not_saved. If the person is working there the answer says on what: ask if it touches that, else repeat with person_seen: true.

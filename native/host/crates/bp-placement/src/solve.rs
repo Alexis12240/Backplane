@@ -140,6 +140,33 @@ enum AttemptResult {
 }
 
 impl Board {
+    /// Moves each free part to the nearest point of a `step` mm grid where it is
+    /// still legal, so positions read as round numbers. A part with no such point
+    /// within two steps stays where it is.
+    pub fn round(&self, x: &mut [Pose], step: f64) {
+        for i in 0..x.len() {
+            if self.parts[i].fixed || self.pinned_xy(i).is_some() {
+                continue;
+            }
+            let (from, near) = (x[i], snap_grid(x[i].xy, step));
+            let mut sites: Vec<Pose> = (-2..=2)
+                .flat_map(|a| (-2..=2).map(move |b| (a, b)))
+                .map(|(a, b)| Pose {
+                    xy: snap_grid(near + P(a as f64, b as f64) * step, step),
+                    ..from
+                })
+                .collect();
+            sites.sort_by(|a, b| a.xy.dist(from.xy).total_cmp(&b.xy.dist(from.xy)));
+            let free = |u: Pose, x: &[Pose]| {
+                self.inside(i, u)
+                    && !self.blocked(i, u)
+                    && (0..x.len()).all(|j| j == i || !self.conflict(i, u, j, x[j]))
+            };
+            if let Some(u) = sites.into_iter().find(|&u| free(u, x)) {
+                x[i] = u
+            }
+        }
+    }
     /// Full single-part geometric + per-component constraint admissibility check.
     /// `self.inside(i, u)` checks outline, `in_allowed_area`, and `allowed_sides`.
     /// `self.blocked(i, u)` checks side keepouts and height zones.

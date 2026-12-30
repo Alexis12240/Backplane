@@ -12,7 +12,7 @@ pub mod unsat;
 
 use geometry::{Line, Outline, Rect};
 pub use geometry::{Pose, P};
-pub use input::read;
+pub use input::{read, read_at};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap as Map, BTreeSet};
 
@@ -448,6 +448,10 @@ pub(crate) struct Part {
     pub fallback: bool,
     pub pads: Vec<Pad>,
     pub keepouts: Vec<Obstacle>,
+    /// Courtyard outside `rect`, when the courtyard is not one rectangle (a
+    /// module that is wider at its antenna). Also in `keepouts`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub wings: Vec<Rect>,
     pub power: bool,
     pub zone: Option<Rect>,
     pub anchor: Option<P>,
@@ -567,9 +571,19 @@ impl Board {
                     offset: pad.offset,
                 };
                 let key = format!("{}.{}", p.name, pad.id);
+                // One number on several pads (a tab and its pin, thermal pads) is
+                // one place to be near when they share a net: the pad closest to
+                // the part's other pads.
+                let spread: f64 = p.pads.iter().map(|o| o.offset.dist(pad.offset)).sum();
                 pads.entry(key)
-                    .and_modify(|v| *v = None)
-                    .or_insert(Some((pin, pad.net.clone())));
+                    .and_modify(|v: &mut Option<(Pin, String, f64)>| match v {
+                        Some((_, net, _)) if *net != pad.net => *v = None,
+                        Some((at, _, best)) if spread < *best - 1e-9 => {
+                            (*at, *best) = (pin, spread)
+                        }
+                        _ => {}
+                    })
+                    .or_insert(Some((pin, pad.net.clone(), spread)));
                 if !pad.net.is_empty() {
                     nets.entry(pad.net.clone()).or_default().push(pin)
                 }
@@ -997,10 +1011,12 @@ impl Board {
                     .and_then(Option::as_ref)
                     .ok_or_else(|| format!("missing or ambiguous pad {key}"))
             };
-            let (i, n) = get(a)?;
-            let (j, m) = get(b)?;
+            let (i, n, _) = get(a)?;
+            let (j, m, _) = get(b)?;
             if n != m || n.is_empty() || i.part == j.part {
-                return Err(format!("invalid connection {a} to {b}"));
+                return Err(format!(
+                    "invalid connection {a} to {b}: {a} is on net \"{n}\", {b} on \"{m}\""
+                ));
             }
             Ok((*i, *j))
         };
@@ -1151,6 +1167,10 @@ impl Board {
     pub fn quality(&self) -> &quality::Quality {
         self.quality
             .get_or_init(|| quality::Quality::with(self, self.quality_weights))
+    }
+    /// The outline's bounding box.
+    pub fn bounds(&self) -> (P, P) {
+        (self.outline.bounds.0, self.outline.bounds.1)
     }
     /// Number of footprints on the board.
     pub fn part_count(&self) -> usize {

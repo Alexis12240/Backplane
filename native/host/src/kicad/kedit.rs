@@ -646,10 +646,49 @@ fn library_free(report: &mut Value, src: &str) {
     if let Some(a) = report["schematic_parity"].as_array_mut() { arr(a) }
     if let Some(ss) = report["sheets"].as_array_mut() { for s in ss { if let Some(a) = s["violations"].as_array_mut() { arr(a) } } }
 }
-/// What an edit changed in KiCad's check: the findings that are new (12 at most, then their count), how many went away and how many are left.
+/// The rule and the measure KiCad gives for each finding, "(board setup constraints min hole 0.3000 mm; actual 0.2000 mm)", by the finding's line.
+fn numbers(report: &Value) -> std::collections::HashMap<String, String> {
+    let said = |v: &Value| { let d = v["description"].as_str()?; let (a, b) = (d.find('(')?, d.rfind(')')?); (a < b && d[a..b].contains(|c: char| c.is_ascii_digit())).then(|| d[a..=b].replace("board setup constraints ", "")) };
+    let of = |list: &Value, m: &mut std::collections::HashMap<String, String>| for v in list.as_array().into_iter().flatten() {
+        if let (Some(d), Some(f)) = (said(v), findings(&json!({"violations": [v]})).pop()) { m.insert(f, d); }
+    };
+    let mut m = std::collections::HashMap::new(); of(&report["violations"], &mut m);
+    for s in report["sheets"].as_array().into_iter().flatten() { of(&s["violations"], &mut m) }
+    m
+}
+/// Whether a board finding is about how the print looks: KiCad's own warnings on silkscreen and text size. A board is made the same with
+/// them. A project that raises one to an error means it, and then it is a finding like any other.
+fn cosmetic(v: &Value) -> bool {
+    v["severity"] == "warning" && matches!(v["type"].as_str().unwrap_or(""), "silk_overlap" | "silk_over_copper" | "silk_edge_clearance" | "text_height" | "text_thickness")
+}
+/// The report without its cosmetic findings, and those alone.
+fn looks_apart(report: &Value) -> (Value, Value) {
+    let (looks, real): (Vec<Value>, Vec<Value>) = report["violations"].as_array().into_iter().flatten().cloned().partition(cosmetic);
+    let mut r = report.clone(); if r["violations"].is_array() { r["violations"] = json!(real) }
+    (r, json!({"violations": looks}))
+}
+/// Findings that say the same of the same items are one line with their count (a module's twelve thermal vias are one thing to fix, and
+/// they hid what came after them), each with its numbers and where the first ones are. The count goes with the line.
+fn alike(found: Vec<String>, numbers: &std::collections::HashMap<String, String>) -> Vec<(String, usize)> {
+    let mut groups: Vec<(String, Vec<String>)> = vec![]; let mut at = std::collections::HashMap::new();
+    for f in found { let i = *at.entry(finding_key(&f)).or_insert_with_key(|k| { groups.push((k.clone(), vec![])); groups.len() - 1 }); groups[i].1.push(f) }
+    groups.into_iter().map(|(_, of)| {
+        let (what, _) = of[0].split_once(" @").unwrap_or((&of[0], "")); let n = of.len();
+        let mut line = if n > 1 { what.replacen(": ", &format!(" x{n}: "), 1) } else { what.to_string() };
+        if let Some(d) = numbers.get(&of[0]) { line.push(' '); line.push_str(d) }
+        let mut places = of.iter().filter_map(|f| f.split_once(" @").map(|p| p.1)).take(3).collect::<Vec<_>>().join(" ");
+        if n > 3 && !places.is_empty() { places.push_str(" ...") }
+        if !places.is_empty() { line.push_str(" @"); line.push_str(&places) }
+        (line, n)
+    }).collect()
+}
+/// What an edit changed in KiCad's check: the findings that are new (12 at most, alike ones together, then their count), how many went away and how many are left.
 /// `touched` (nets and references the edit worked on; empty: everything) keeps a finding on something else out of `new`: a refill or the first
 /// save of a file moves findings about on a large board (a pour's island elsewhere, a library warning), and those are `elsewhere`: their count and the first three.
+/// Warnings on how the print looks are not in any of these: an agent told of them one by one edits until none is left (sixteen edits in a
+/// row on a finished board, and it hid half the references). They are `cosmetic`: how many, of what kind, on what, and when to stop.
 pub fn check_delta(before: &Value, after: &Value, touched: &[String]) -> Value {
+    let ((before, looked), (after, looks)) = (looks_apart(before), looks_apart(after)); let (before, after) = (&before, &after);
     // what was there, as a count per key: each finding now takes one of its key's (the same multiset match as a linear search, in O(n))
     let mut was: std::collections::HashMap<String, usize> = std::collections::HashMap::new(); let mut was_total = 0usize;
     for f in findings(before) { *was.entry(finding_key(&f)).or_insert(0) += 1; was_total += 1 }
@@ -658,14 +697,23 @@ pub fn check_delta(before: &Value, after: &Value, touched: &[String]) -> Value {
     for f in now { match was.get_mut(&finding_key(&f)).filter(|c| **c > 0) { Some(c) => { *c -= 1; was_total -= 1 } None if on(&f) => new.push(f), None => elsewhere.push(f) } }
     let by = if after["sheets"].is_array() { "KiCad's ERC of the saved schematic" } else { "KiCad's DRC of the saved board, schematic parity included" };
     // connections not routed yet come last and are shown four at most: on a board just placed there are dozens, and they hid the real findings
-    let (open, mut new): (Vec<String>, Vec<String>) = new.into_iter().partition(|f| f.starts_with("unconnected: "));
-    let mut said = new.len().min(12); let shown = open.len().min(4).min(12 - said); said += shown;
-    let total = new.len() + open.len(); new.truncate(12); new.extend(open.iter().take(shown).cloned());
+    let (open, new): (Vec<String>, Vec<String>) = new.into_iter().partition(|f| f.starts_with("unconnected: "));
+    let all = new.len(); let mut new = alike(new, &numbers(after)); let lines = new.len().min(12); let shown = open.len().min(4).min(12 - lines);
+    let said = new.iter().take(12).map(|g| g.1).sum::<usize>() + shown;
+    let total = all + open.len(); new.truncate(12);
+    let mut new: Vec<String> = new.into_iter().map(|g| g.0).collect(); new.extend(open.iter().take(shown).cloned());
     let mut o = json!({"by": by, "new": new, "left": left});
     if open.len() > shown { o["unconnected"] = json!(open.len()) }
     if total > said { o["more"] = json!(total - said) }
     if !elsewhere.is_empty() { o["elsewhere"] = json!({"count": elsewhere.len(), "first": elsewhere.iter().take(3).collect::<Vec<_>>(), "note": "on items this edit did not work on: a refill or the file's first save moves such findings about; they are this edit's only if its copper cut a pour there"}) }
     if was_total > 0 { o["gone"] = json!(was_total) }
+    let (looked, looks) = (findings(&looked), findings(&looks));
+    if !looks.is_empty() && looked == looks { o["cosmetic"] = json!({"count": looks.len()}) } // as the last answer said
+    else if !looks.is_empty() {
+        let mut kinds = std::collections::BTreeMap::new(); for f in &looks { *kinds.entry(f.split(": ").next().unwrap_or("").to_string()).or_insert(0) += 1 }
+        let parts: std::collections::BTreeSet<&str> = looks.iter().flat_map(|f| f.split(" of ").skip(1)).filter_map(|t| t.split([' ', '\'']).next()).filter(|t| !t.is_empty()).collect();
+        o["cosmetic"] = json!({"count": looks.len(), "kinds": kinds, "parts": parts, "note": "print only, not counted above: the board is finished with these. Move all the references in at most one edit, after routing; never hide one"});
+    }
     o
 }
 
@@ -2010,6 +2058,7 @@ fn op_doc(v: &str) -> Option<&'static describe::OpDoc> { describe::all(EXTRA).fi
 fn unknown_op(op: &Value) -> String { let keys: Vec<&str> = op.as_object().into_iter().flat_map(|o| o.keys().map(String::as_str)).collect(); describe::unknown_op(&keys, &verbs().collect::<Vec<_>>()) }
 mod route;
 mod placement;
+mod reftext;
 mod power;
 fn verb(op: &Value) -> &'static str { op.as_object().and_then(|o| verbs().find(|v| o.contains_key(*v))).unwrap_or("") }
 /// A selector from an op's target: an object as it is; text or a list of texts are references of the document's parts.
@@ -4072,6 +4121,19 @@ mod tests {
         let d = check_delta(&json!({"violations": []}), &json!({"violations": v("clearance", 2), "unconnected_items": v("unconnected_items", 30)}), &[]);
         let new = d["new"].as_array().unwrap(); assert_eq!((new.len(), d["unconnected"].as_u64(), d["more"].as_u64(), d["left"].as_u64()), (6, Some(30), Some(26), Some(32)), "{d}");
         assert!(new[..2].iter().all(|x| x.as_str().unwrap().starts_with("clearance")), "{d}");
+        // twelve thermal vias of one pad are one line, with the numbers that tell what to change, and do not hide the thirteenth finding
+        let via = |i: usize| json!({"type": "drill_out_of_range", "description": "Drill out of range (board setup constraints min hole 0.3000 mm; actual 0.2000 mm)", "items": [{"description": "PTH pad 19 [GND] of U1", "pos": {"x": i, "y": 2.5}}]});
+        let mut all: Vec<Value> = (0..12).map(via).collect(); all.push(json!({"type": "silk_overlap", "description": "Silkscreen overlap", "items": [{"description": "Text of R1", "pos": {"x": 9, "y": 9}}]}));
+        let d = check_delta(&json!({}), &json!({"violations": all}), &[]);
+        assert_eq!(d["new"], json!(["drill_out_of_range x12: PTH pad 19 [GND] of U1 (min hole 0.3000 mm; actual 0.2000 mm) @0,2.5 1,2.5 2,2.5 ...", "silk_overlap: Text of R1 @9,9"]), "{d}");
+        assert_eq!((d["left"].as_u64(), d["more"].is_null()), (Some(13), true), "{d}");
+        // warnings on the print are counted apart and never looked like work left; one the project calls an error is a finding
+        let silk = |sev: &str| json!({"type": "silk_overlap", "severity": sev, "items": [{"description": "Reference field of R1", "pos": {"x": 9, "y": 9}}, {"description": "Segment of U3 on F.Silkscreen"}]});
+        let d = check_delta(&json!({}), &json!({"violations": [silk("warning"), silk("warning")]}), &[]);
+        assert_eq!((d["new"].clone(), d["left"].as_u64(), d["cosmetic"]["count"].as_u64(), d["cosmetic"]["kinds"].clone()), (json!([]), Some(0), Some(2), json!({"silk_overlap": 2})), "{d}");
+        assert_eq!(d["cosmetic"]["parts"], json!(["R1", "U3"]), "{d}");
+        let d = check_delta(&json!({}), &json!({"violations": [silk("error")]}), &[]);
+        assert!(d["new"].as_array().unwrap().len() == 1 && d["cosmetic"].is_null(), "{d}");
         // a new symbol: what the call said is not said back; what KiCad made different is
         let mut row = json!({"ref": "R1", "lib": "Device:R", "value": "10k", "at": [1, 2], "fields": {"MPN": "X", "Footprint": "R:0402", "Tol": "1%"}, "pins": {"1": [0, 0], "2": [0, 5]}});
         not_echoed(&mut row, &json!({"lib": "Device:R", "value": "10k", "footprint": "R:0402", "fields": {"MPN": "X"}, "pins": {"1": "+3V3"}}), &Value::Null);

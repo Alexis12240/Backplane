@@ -104,7 +104,119 @@ fn keepouts(f: &Sx, angle: f64) -> Result<Vec<Obstacle>, String> {
     Ok(out)
 }
 
-fn footprint(f: &Sx) -> Result<Part, String> {
+/// Splits a courtyard of right angles into the largest rectangle that holds
+/// `pads` and the rectangles left around it. None when it is one rectangle, is
+/// not made of right angles, is open, or no rectangle inside it holds the pads:
+/// the caller then uses the bounding box, which is never smaller.
+fn split(lines: &[Line], pads: Rect) -> Option<(Rect, Vec<Rect>)> {
+    const NEAR: f64 = 1e-4;
+    let axis = |get: fn(P) -> f64| {
+        let mut v: Vec<f64> = lines.iter().flat_map(|l| [get(l.0), get(l.1)]).collect();
+        v.sort_by(f64::total_cmp);
+        v.dedup_by(|a, b| *a - *b < NEAR);
+        v
+    };
+    let (xs, ys) = (axis(|p| p.0), axis(|p| p.1));
+    if xs.len() < 2 || ys.len() < 2 || xs.len() * ys.len() > 400 {
+        return None;
+    }
+    if lines
+        .iter()
+        .any(|l| (l.0 .0 - l.1 .0).abs() >= NEAR && (l.0 .1 - l.1 .1).abs() >= NEAR)
+    {
+        return None;
+    }
+    let (w, h) = (xs.len() - 1, ys.len() - 1);
+    let cell =
+        |x0: usize, y0: usize, x1: usize, y1: usize| Rect(P(xs[x0], ys[y0]), P(xs[x1], ys[y1]));
+    // Even-odd along each row, and again along each column: an open outline
+    // disagrees with itself.
+    let mut inside = vec![false; w * h];
+    for y in 0..h {
+        let at = (ys[y] + ys[y + 1]) / 2.;
+        let mut on = false;
+        for x in 0..=w {
+            on ^= lines
+                .iter()
+                .filter(|l| {
+                    (l.0 .0 - xs[x]).abs() < NEAR
+                        && (l.1 .0 - xs[x]).abs() < NEAR
+                        && (l.0 .1 > at) != (l.1 .1 > at)
+                })
+                .count()
+                % 2
+                == 1;
+            if x < w {
+                inside[y * w + x] = on
+            }
+        }
+        if on {
+            return None;
+        }
+    }
+    for x in 0..w {
+        let at = (xs[x] + xs[x + 1]) / 2.;
+        let mut on = false;
+        for y in 0..=h {
+            on ^= lines
+                .iter()
+                .filter(|l| {
+                    (l.0 .1 - ys[y]).abs() < NEAR
+                        && (l.1 .1 - ys[y]).abs() < NEAR
+                        && (l.0 .0 > at) != (l.1 .0 > at)
+                })
+                .count()
+                % 2
+                == 1;
+            if on != (y < h && inside[y * w + x]) {
+                return None;
+            }
+        }
+    }
+    if inside.iter().all(|&c| c) {
+        return None;
+    }
+    // Largest rectangle of the cells still in `left`, holding `must`.
+    let largest = |left: &[bool], must: Option<Rect>| {
+        let mut best: Option<(f64, [usize; 4])> = None;
+        for y0 in 0..h {
+            for x0 in 0..w {
+                let mut wide = w;
+                for y1 in y0..h {
+                    wide = (x0..wide).find(|x| !left[y1 * w + x]).unwrap_or(wide);
+                    if wide <= x0 {
+                        break;
+                    }
+                    let r = cell(x0, y0, wide, y1 + 1);
+                    let area = r.size().0 * r.size().1;
+                    if must.is_none_or(|m| r.grow(NEAR).union(m) == r.grow(NEAR))
+                        && best.is_none_or(|b| area > b.0 + 1e-9)
+                    {
+                        best = Some((area, [x0, y0, wide, y1 + 1]))
+                    }
+                }
+            }
+        }
+        best.map(|b| b.1)
+    };
+    let mut left = inside;
+    let mut out = vec![];
+    let mut must = Some(pads);
+    while left.iter().any(|&c| c) {
+        let [x0, y0, x1, y1] = largest(&left, must.take())?;
+        for y in y0..y1 {
+            left[y * w + x0..y * w + x1].fill(false);
+        }
+        out.push(cell(x0, y0, x1, y1));
+    }
+    let main = out.remove(0);
+    Some((main, out))
+}
+
+/// Where a part goes before the solve: [x, y] or [x, y, degrees].
+type Anchors = Map<String, Vec<f64>>;
+
+fn footprint(f: &Sx, anchors: &Anchors) -> Result<Part, String> {
     let name = prop(f, "Reference").to_owned();
     let t = f.get("transform");
     let (xy, angle) = if t.name() == "transform" {
@@ -116,6 +228,14 @@ fn footprint(f: &Sx) -> Result<Part, String> {
         let a = f.get("at");
         (point(a)?, if a.arg(2).is_empty() { 0. } else { num(a, 2)? })
     };
+    let to = anchors.get(&name);
+    let (xy, angle, turned) = match to {
+        Some(v) => {
+            let to = v.get(2).copied().unwrap_or(angle);
+            (P(v[0], v[1]), to, to - angle)
+        }
+        None => (xy, angle, 0.),
+    };
     let side = match f.attr("layer") {
         "F.Cu" => 1,
         "B.Cu" => 2,
@@ -124,6 +244,8 @@ fn footprint(f: &Sx) -> Result<Part, String> {
     let mut mask = side;
     let mut points = vec![];
     let mut round = false;
+    let mut yards = 0;
+    let mut lines = vec![];
     for g in f.args() {
         if g.attr("layer") == "Edge.Cuts" {
             return Err(format!("footprint edge on {name}"));
@@ -133,10 +255,19 @@ fn footprint(f: &Sx) -> Result<Part, String> {
         }
         mask |= if g.attr("layer") == "B.CrtYd" { 2 } else { 1 };
         round |= matches!(g.name(), "fp_arc" | "fp_circle");
-        points.extend(shape(g)?.0.into_iter().map(|p| p.rotate(angle)));
+        yards |= if g.attr("layer") == "B.CrtYd" { 2 } else { 1 };
+        let (pts, closed) = shape(g)?;
+        let from = points.len();
+        points.extend(pts.into_iter().map(|p| p.rotate(angle)));
+        let pts = &points[from..];
+        lines.extend(pts.windows(2).map(|w| Line(w[0], w[1])));
+        if closed {
+            lines.push(Line(pts[pts.len() - 1], pts[0]))
+        }
     }
     let fallback = points.is_empty();
     let mut pads = vec![];
+    let drawn = points.len();
     let mut keepouts = keepouts(f, angle)?;
     for p in f.all("pad") {
         let at = p.get("at");
@@ -145,7 +276,7 @@ fn footprint(f: &Sx) -> Result<Part, String> {
             0.
         } else {
             num(at, 2)?
-        };
+        } + turned;
         let half = point(p.get("size"))? * 0.5;
         let center = offset
             + if p.get("offset").name() == "offset" {
@@ -175,7 +306,12 @@ fn footprint(f: &Sx) -> Result<Part, String> {
             offset,
         });
     }
-    let rect = Rect::bounds(points.into_iter())
+    let shaped = if round || yards == 3 {
+        None
+    } else {
+        Rect::bounds(points[drawn..].iter().copied()).and_then(|pads| split(&lines, pads))
+    };
+    let whole = Rect::bounds(points.into_iter())
         .ok_or_else(|| format!("no pad or courtyard for {name}"))?
         .grow(if fallback {
             0.15
@@ -184,7 +320,10 @@ fn footprint(f: &Sx) -> Result<Part, String> {
         } else {
             0.
         });
-    let fixed = f.attr("locked") == "yes" || f.args().iter().any(|v| v.text() == "locked");
+    let (rect, wings) = shaped.unwrap_or((whole, vec![]));
+    keepouts.extend(wings.iter().map(|&r| Obstacle { mask, r }));
+    let fixed = to.is_some()
+        || f.attr("locked") == "yes" || f.args().iter().any(|v| v.text() == "locked");
     Ok(Part {
         uuid: f.attr("uuid").to_owned(),
         name,
@@ -197,6 +336,7 @@ fn footprint(f: &Sx) -> Result<Part, String> {
         fallback,
         fixed,
         keepouts,
+        wings,
         power: false,
         zone: None,
         anchor: None,
@@ -206,6 +346,17 @@ fn footprint(f: &Sx) -> Result<Part, String> {
 }
 
 pub fn read(bytes: &[u8], spec: Spec) -> Result<Board, String> {
+    read_at(bytes, spec, &Map::new())
+}
+
+/// Reads the board as if the parts in `anchors` already stood there, fixed.
+pub fn read_at(bytes: &[u8], spec: Spec, anchors: &Anchors) -> Result<Board, String> {
+    if let Some((name, _)) = anchors
+        .iter()
+        .find(|(_, v)| !(2..=3).contains(&v.len()) || v.iter().any(|n| !n.is_finite()))
+    {
+        return Err(format!("{name} goes at [x, y] or [x, y, degrees]"));
+    }
     let mut edges = vec![];
     let mut margin = 0.;
     let mut parts = vec![];
@@ -235,7 +386,7 @@ pub fn read(bytes: &[u8], spec: Spec) -> Result<Board, String> {
             *copper.entry(x.name().to_owned()).or_default() += 1;
         }
         match x.name() {
-            "footprint" => parts.push(footprint(&x)?),
+            "footprint" => parts.push(footprint(&x, anchors)?),
             "zone" => {
                 if x.get("keepout").name() != "keepout" {
                     *copper.entry("zone".to_owned()).or_default() += 1;
@@ -255,6 +406,9 @@ pub fn read(bytes: &[u8], spec: Spec) -> Result<Board, String> {
             }
             _ => (),
         }
+    }
+    if let Some(name) = anchors.keys().find(|n| parts.iter().all(|p| p.name != **n)) {
+        return Err(format!("no footprint {name} on the board"));
     }
     parts.sort_by(|a, b| a.name.cmp(&b.name));
     let mut board = Board::compile(parts, Outline::new(edges, margin)?, obstacles, spec)?;
