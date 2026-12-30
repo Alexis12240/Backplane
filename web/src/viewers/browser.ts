@@ -2,13 +2,15 @@
 // Displays GET /bots/<thread>/screen.jpg (same-origin cookie, cache: "no-store"), refetched on
 // `{"t":"shot","bot":<thread>,"n":N}` pushes, and drives the page via the hub's `browser` RPC.
 
-import { t } from "../i18n";
+import { refusedLine, t } from "../i18n";
 import type { ViewerHostApi } from "../app";
 import type { PaneHandle } from "./panes";
 import {
   BROWSER_KEY_BUTTONS,
   browserAddress,
   browserTabsOpen,
+  claimDue,
+  keyTakesOver,
   mapClickToPageCoords,
   mapKeyToBrowserOp,
   normalizeBrowserUrl,
@@ -27,7 +29,6 @@ export function mountBrowserPane(
   let alive = true;
   let driving = false;
   let offline = false;
-  let lastHttpStatus = 0;
   let hasFrame = false;
   let objectUrl = "";
   let fetching = false;
@@ -35,8 +36,6 @@ export function mountBrowserPane(
   let lastShotN = -1;
   let abortCtrl: AbortController | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  let resizeTimer: ReturnType<typeof setTimeout> | null = null;
-  let lastViewport = { w: 0, h: 0, dpr: 0 };
   const queue = new SerialQueue();
 
   const root = document.createElement("div");
@@ -49,7 +48,7 @@ export function mountBrowserPane(
   tabStrip.setAttribute("data-testid", "browser-tabs");
   tabStrip.hidden = true;
 
-  // Top navigation + takeover toolbar
+  // Top navigation. The person's first input takes the page over; the hub hands it back once they stop.
   const navBar = document.createElement("div");
   navBar.className = "bp-browser-nav";
   navBar.setAttribute("role", "group");
@@ -133,11 +132,11 @@ export function mountBrowserPane(
     if (!urlForm.contains(e.relatedTarget as Node | null)) showAddress();
   });
 
-  const driveBtn = mkBtn("", "browser-takeover");
-  driveBtn.classList.add("bp-browser-control");
-  const controlName = document.createElement("span");
-  const controlAction = document.createElement("span");
-  driveBtn.append(controlName, controlAction);
+  // Who drives the page: to read, not to press.
+  const driverEl = document.createElement("span");
+  driverEl.className = "bp-browser-control";
+  driverEl.setAttribute("role", "status");
+  driverEl.setAttribute("data-testid", "browser-driver");
   const tabsBtn = mkBtn("", "browser-toggle-tabs", t("sidebar.tabs", "Tabs"));
   tabsBtn.append(glyph("M2 4h20v16H2zM2 10h20M11 4v6M3 6h7M3 8h7"));
   tabsBtn.hidden = true;
@@ -167,7 +166,7 @@ export function mountBrowserPane(
       moreBtn.focus();
     }
   });
-  navBar.append(backBtn, fwdBtn, reloadBtn, urlForm, tabsBtn, driveBtn, moreBtn, more);
+  navBar.append(backBtn, fwdBtn, reloadBtn, urlForm, tabsBtn, driverEl, moreBtn, more);
   // Use the existing viewer row, leaving the host thread, window controls
   // and their refresh lifecycle with the viewer. Standalone embeds own a row.
   if (header) {
@@ -218,7 +217,7 @@ export function mountBrowserPane(
   const quickButtons: HTMLButtonElement[] = [];
   for (const [label, keyName] of BROWSER_KEY_BUTTONS) {
     const kb = mkBtn(label, `browser-key-${keyName}`, keyName);
-    kb.addEventListener("click", () => runOp("press", { key: keyName }));
+    kb.addEventListener("click", () => personOp("press", { key: keyName }));
     quickButtons.push(kb);
     quickRow.append(kb);
   }
@@ -343,26 +342,24 @@ export function mountBrowserPane(
   }
 
   function syncDrivingUi(): void {
-    const canDrive = driving && !offline;
+    const canDrive = !offline && (hasFrame || tabCount > 0);
     driveBar.hidden = !canDrive;
-    driveBtn.hidden = !hasFrame && (offline || !tabCount);
+    driverEl.hidden = !hasFrame && (offline || !tabCount);
     // Older hubs may have neither tab actions nor a remote keyboard.
     // At narrow widths the menu is still needed for Forward and Reload.
     moreBtn.classList.toggle("bp-browser-compact-only", !canDrive && Boolean(newTab.hidden));
     if (offline) setMore(false);
     moreBtn.hidden = offline;
-    driveBtn.title = offline
+    driverEl.title = offline
       ? t("web.browser.paused", "Reconnecting to remote hub… Controls paused.")
       : driving
-        ? t("web.browser.you", "You have control. Click, scroll, type or paste directly on the page.")
-        : t("web.browser.agent", "Take over to interact with the page and send keys.");
-    controlName.textContent = offline ? t("fleet.offline", "Offline") : driving ? t("secret.you", "You") : t("model.col.agent", "Agent");
-    controlAction.textContent = offline ? "" : driving ? t("teach.handback", "Hand back") : t("teach.takeover", "Take over");
-    driveBtn.setAttribute("aria-label", controlName.textContent + " · " + controlAction.textContent);
-    driveBtn.setAttribute("data-testid", driving ? "browser-handback" : "browser-takeover");
-    driveBtn.classList.toggle("is-on", driving && !offline);
+        ? t("web.browser.you", "You have the browser. The agent gets it back 20 seconds after you stop, or when you write in the thread.")
+        : t("web.browser.agent", "The agent has the browser. Click, scroll or type on the page to take over.");
+    driverEl.textContent = offline ? t("fleet.offline", "Offline") : driving ? t("secret.you", "You") : t("model.col.agent", "Agent");
+    driverEl.dataset.driver = offline ? "" : driving ? "person" : "agent";
+    driverEl.classList.toggle("is-on", driving && !offline);
     img.classList.toggle("is-driving", canDrive);
-    for (const el of [backBtn, fwdBtn, reloadBtn, goBtn, driveBtn, sendTextBtn, ...foldedButtons, ...quickButtons]) {
+    for (const el of [backBtn, fwdBtn, reloadBtn, goBtn, sendTextBtn, ...foldedButtons, ...quickButtons]) {
       el.disabled = offline;
     }
     newTab.disabled = offline;
@@ -391,15 +388,32 @@ export function mountBrowserPane(
   }
 
   function tookControl(): void {
+    if (driving) return;
     driving = true;
     syncDrivingUi();
   }
 
+  let claimedAt = -Infinity;
+  /** The person's input on the page, after a `takeover` when one is due. */
+  function claim(): void {
+    const now = performance.now();
+    if (!claimDue(driving, claimedAt, now)) return;
+    claimedAt = now;
+    runOp("takeover", {}, tookControl);
+  }
+  function personOp(op: import("../methods").Sent<"browser">["op"], extra: Record<string, unknown> = {}): void {
+    claim();
+    runOp(op, extra);
+  }
+
+  // The hub takes the page over with a toolbar command itself.
   function sendToolbar(command: BrowserToolbarCommand): void {
+    claimedAt = performance.now();
     runOp("toolbar", { command }, tookControl);
   }
 
   function sendTab(action: { new: true } | { selectId: string } | { closeId: string }): void {
+    claimedAt = performance.now();
     runOp("toolbar", { command: "tabs", ...action }, tookControl);
   }
 
@@ -420,43 +434,19 @@ export function mountBrowserPane(
     currentUrl = url;
     frameWrap.focus();
     showAddress();
-    if (!driving) {
-      runOp("takeover", {}, () => {
-        driving = true;
-        syncDrivingUi();
-      });
-    }
-    runOp("navigate", { url }, () => {
-      driving = true;
-      syncDrivingUi();
-    });
-  });
-
-  driveBtn.addEventListener("click", () => {
-    if (driving) {
-      runOp("handback", {}, () => {
-        driving = false;
-        syncDrivingUi();
-      });
-    } else {
-      runOp("takeover", {}, () => {
-        driving = true;
-        syncDrivingUi();
-        frameWrap.focus();
-      });
-    }
+    personOp("navigate", { url });
   });
 
   function flushTypedText(): void {
     const text = keysInput.value;
     if (!text) return;
     keysInput.value = "";
-    runOp("type", { text });
+    personOp("type", { text });
   }
 
   sendTextBtn.addEventListener("click", flushTypedText);
   keysInput.addEventListener("keydown", (e) => {
-    if (!driving || offline) return;
+    if (offline || (!driving && !keyTakesOver(e.key))) return;
     // Tab sends a remote Tab. Shift+Tab leaves this field for the other controls.
     if (e.key === "Tab" && e.shiftKey) return;
     if (e.key === "Enter") {
@@ -464,7 +454,7 @@ export function mountBrowserPane(
       if (keysInput.value) {
         flushTypedText();
       }
-      runOp("press", { key: "Enter" });
+      personOp("press", { key: "Enter" });
       return;
     }
     if (
@@ -478,13 +468,13 @@ export function mountBrowserPane(
     ) {
       e.preventDefault();
       e.stopPropagation();
-      runOp("press", { key: e.key });
+      personOp("press", { key: e.key });
     }
   });
 
   img.addEventListener("click", (e) => {
     frameWrap.focus();
-    if (!driving || offline || !hasFrame) return;
+    if (offline || !hasFrame) return;
     const rect = img.getBoundingClientRect();
     const coords = mapClickToPageCoords(e.clientX, e.clientY, {
       left: rect.left,
@@ -495,11 +485,11 @@ export function mountBrowserPane(
       naturalHeight: img.naturalHeight,
     });
     if (!coords) return;
-    runOp("click", coords);
+    personOp("click", coords);
   });
 
   frameWrap.addEventListener("keydown", (e) => {
-    if (!driving || offline || !hasFrame) return;
+    if (offline || !hasFrame) return;
     if ((e.ctrlKey || e.metaKey) && !e.altKey) {
       const k = e.key.toLowerCase();
       if (k === "v") {
@@ -508,52 +498,29 @@ export function mountBrowserPane(
       }
       if (k === "c" || k === "x") {
         e.preventDefault();
-        const op = k === "c" ? "copy" : "cut";
-        void queue.enqueue(async () => {
-          if (!alive || offline) return;
-          try {
-            const res = (await api.hub.rpc("browser", { thread: threadId, op })) as
-              | { text?: string; result?: { text?: string } }
-              | undefined;
-            const copied =
-              typeof res?.text === "string"
-                ? res.text
-                : typeof res?.result?.text === "string"
-                  ? res.result.text
-                  : "";
-            if (copied && navigator.clipboard?.writeText) {
-              await navigator.clipboard.writeText(copied).catch(() => {});
-            }
-          } catch {
-            // Fallback to key press if hub policy does not expose copy/cut yet
-            runOp("press", { key: k === "c" ? "ControlOrMeta+c" : "ControlOrMeta+x" });
-          }
-        });
+        // the page's text cannot come here (webpolicy.rs `browser`): said, so nobody pastes an old clipboard for it
+        setError(refusedLine());
         return;
       }
     }
     const mapped = mapKeyToBrowserOp(e);
-    if (!mapped) return;
+    if (!mapped || (!driving && !keyTakesOver(e.key))) return;
     e.preventDefault();
-    runOp(mapped.op, mapped.op === "type" ? { text: mapped.text } : { key: mapped.key });
+    personOp(mapped.op, mapped.op === "type" ? { text: mapped.text } : { key: mapped.key });
   });
 
   frameWrap.addEventListener("paste", (e) => {
-    if (!driving || offline || !hasFrame) return;
+    if (offline || !hasFrame) return;
     const text = e.clipboardData?.getData("text/plain") ?? "";
     if (!text) return;
     e.preventDefault();
-    runOp("type", { text });
+    personOp("type", { text });
   });
 
   retryBtn.addEventListener("click", () => {
     retryBtn.hidden = true;
     emptyText.textContent = t("web.browser.loading", "Loading browser screen…");
-    if (lastHttpStatus === 404) {
-      runOp("open");
-    } else {
-      void loadFrame();
-    }
+    void loadFrame();
   });
 
   function scheduleReconnectPoll(): void {
@@ -569,12 +536,12 @@ export function mountBrowserPane(
   img.addEventListener(
     "wheel",
     (e) => {
-      if (!driving || offline || !hasFrame) return;
+      if (offline || !hasFrame) return;
       e.preventDefault();
       const dx = Math.round(e.deltaX);
       const dy = Math.round(e.deltaY);
       if (dx === 0 && dy === 0) return;
-      runOp("scroll", { dx, dy });
+      personOp("scroll", { dx, dy });
     },
     { passive: false }
   );
@@ -597,7 +564,6 @@ export function mountBrowserPane(
           signal: abortCtrl.signal,
         });
         if (!alive) return;
-        lastHttpStatus = res.status;
         if (res.ok) {
           const blob = await res.blob();
           if (!alive) return;
@@ -741,34 +707,6 @@ export function mountBrowserPane(
   };
   document.addEventListener("visibilitychange", onVisible);
 
-  let resizeObs: ResizeObserver | null = null;
-  if (typeof ResizeObserver !== "undefined") {
-    resizeObs = new ResizeObserver((entries) => {
-      if (!alive || offline) return;
-      const rect = entries[0]?.contentRect;
-      if (!rect) return;
-      const w = Math.round(rect.width);
-      const h = Math.round(rect.height);
-      const dpr = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
-      if (w < 64 || h < 64) return;
-      if (
-        Math.abs(w - lastViewport.w) <= 8 &&
-        Math.abs(h - lastViewport.h) <= 8 &&
-        dpr === lastViewport.dpr
-      ) {
-        return;
-      }
-      if (resizeTimer !== null) clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(() => {
-        resizeTimer = null;
-        if (!alive || offline) return;
-        lastViewport = { w, h, dpr };
-        void api.hub.rpc("browser", { thread: threadId, op: "viewport", width: w, height: h, dpr }).catch(() => {});
-      }, 300);
-    });
-    resizeObs.observe(frameWrap);
-  }
-
   syncDrivingUi();
   watchBrowser();
   void loadFrame();
@@ -783,9 +721,7 @@ export function mountBrowserPane(
       unsub();
       if (watch?.sub && api.hub.hello === watch.hello) unwatch(watch.sub);
       document.removeEventListener("visibilitychange", onVisible);
-      resizeObs?.disconnect();
       if (reconnectTimer !== null) clearTimeout(reconnectTimer);
-      if (resizeTimer !== null) clearTimeout(resizeTimer);
       abortCtrl?.abort();
       if (objectUrl) {
         URL.revokeObjectURL(objectUrl);

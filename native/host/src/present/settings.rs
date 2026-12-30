@@ -29,7 +29,7 @@ const AKA: &[(&str, &[&str])] = &[
     ("general", &["Appearance", "Theme", "Dark", "Light", "Font", "Font size", "Scale", "Text size", "Sidebar", "Thread list", "Tray", "System tray", "Menu bar", "Menu bar icon", "Threads", "Threads and git", "Git", "Worktrees", "Attachments", "Mouse", "Trackpad", "Zoom", "Pan", "Scroll", "Browser", "Start page", "Keyboard", "Shortcuts"]),
     ("accounts", &["AI providers", "Providers", "API keys", "API key", "Token", "Secret", "Secrets", "Credentials", "Usage", "Budget", "Limits", "Spend limit", "Cost cap", "Quota", "Usage reserve", "Ordering", "Buy it", "Order", "Prices", "Failover", "Fallback"]),
     ("enterprise", &["Cloud", "SSO", "Hubs", "Remote hub", "Sync", "Autolink", "Sign in"]),
-    ("notifications", &["Time zone", "Webhook", "Quiet hours", "Do not disturb", "DND", "Sleep", "Mute", "Alerts", "Sound"]),
+    ("notifications", &["Time zone", "Webhook", "Quiet hours", "Do not disturb", "DND", "Sleep", "Mute", "Alerts", "Sound", "Volume", "Ding"]),
     ("agents", &["Writing", "Model", "Provider", "Thinking", "Titles and commit messages", "Permissions", "Approvals", "Grants", "MCP", "MCP servers", "Skills", "Custom skills", "SKILL.md", "Rules", "Task board", "Assistant", "Bots", "Executive Focus", "Chief of Staff", "Morning Brief", "End-of-Day Sweep", "Focus"]),
     ("voice", &["Ring", "Ring & recordings", "Pebble", "Dictation", "Microphone", "Mic", "Audio", "Speech", "Transcribe"]),
     ("machines", &["Devices", "Web UI", "Phone", "Pair a phone", "QR code", "Browser access", "Paired devices", "Shared files", "Web address", "Proxy", "LAN", "Network", "Tailscale", "Home"]),
@@ -119,30 +119,51 @@ fn onoff(on: bool) -> &'static str { if on { "on" } else { "off" } }
 
 /// The channel a stored value means, by the rule the updater itself follows (`update::rel::channel`): the unknown is stable.
 fn update_channel(raw: &str) -> &'static str { crate::update::rel::channel(raw) }
-/// What to say about updates, and whether Check now is offered, from info `update.status` (`update/svc.rs`). One sentence for every client: the phones get it in `update.status`.
-pub fn update_line(status: &str) -> (String, bool) {
+/// What every client shows of the hub's updater (info `update.status`, `update/svc.rs`): one sentence, how much is here (0 to 1), and what may be pressed. The desktop
+/// draws it as a row, the web and the phones get it in `update.status`. `check`: Check now is offered (all a phone's page asks). `key` and `args`: the sentence in the
+/// catalogs (`i18n/*.msg`), for the web; "" for one with words of its own (why it failed).
+#[derive(Default)]
+pub struct UpdateLook { pub line: String, pub key: &'static str, pub args: Value, pub check: bool, pub progress: Option<f64>, pub tone: &'static str, pub buttons: Vec<Value> }
+pub fn update_look(status: &str) -> UpdateLook {
     let v: Value = serde_json::from_str(status).unwrap_or_default();
-    let g = |k: &str| v[k].as_str().unwrap_or("").to_string();
-    let (avail, note) = (g("available"), g("note"));
+    let g = |k: &str| v[k].as_str().unwrap_or("").to_string(); let n = |k: &str| v[k].as_u64().unwrap_or(0);
+    let (avail, note) = (g("available"), g("note")); let (done, total, speed) = (n("done"), n("total"), n("speed"));
+    // the two versions in one form: a tag has its v, the running build's version has none
+    let (from, to) = (g("current").trim_start_matches('v').to_string(), avail.trim_start_matches('v').to_string());
+    let check = || btn("Check now", "update-check", "", false);
+    let install = || btn("Restart & install", "update-now", "", true);
+    let l = |line: String, key: &'static str, buttons: Vec<Value>| UpdateLook { line, key, buttons, args: json!({"version": avail}), ..Default::default() };
     match g("state").as_str() {
-        "" | "package" => ("Updated by its package.".to_string(), false),
-        "off" => ("Updates are off on this machine.".to_string(), false),
-        "checking" => ("Checking for updates.".to_string(), false),
-        "downloading" => (format!("Downloading {avail}."), false),
-        "waiting" => (format!("{avail} installs when running turns finish."), false),
-        "installing" => (format!("Installing {avail}. Backplane restarts once it is ready."), false),
-        "failed" => (if note.is_empty() { "The last update failed.".to_string() } else { note }, true),
-        _ => (if note.is_empty() { "Up to date, checked hourly.".to_string() } else { note }, true),
+        "" | "package" => l("Updated by its package.".into(), "settings.update.packaged", vec![]),
+        "off" => l("Updates are off on this machine.".into(), "android.hub.update.off", vec![]),
+        "checking" => l("Checking for updates.".into(), "android.hub.update.checking", vec![]),
+        "available" => UpdateLook { check: true, ..l(format!("{avail} is available. Its download was cancelled."), "update.line.available", vec![btn("Download now", "update-check", "", true)]) },
+        "downloading" => {
+            let cancel = vec![btn("Cancel download", "update-cancel", "", false)];
+            if total == 0 { return l(format!("Downloading {avail}."), "android.hub.update.downloading", cancel) }
+            let (pct, have, all) = (done.min(total) * 100 / total, done / 1_000_000, total.div_ceil(1_000_000));
+            let (mut line, mut key) = (format!("{from} → {to} · Downloading {pct}% · {have} of {all} MB"), "update.line.downloading");
+            if speed > 0 { line += &format!(" · {}", rate_words(speed)); key = "update.line.downloading.speed"; }
+            UpdateLook { progress: Some((done as f64 / total as f64).min(1.)), args: json!({"from": from, "to": to, "percent": pct, "done": have, "total": all, "speed": rate_words(speed)}), ..l(line, key, cancel) }
+        }
+        "verifying" => UpdateLook { progress: Some(1.), args: json!({"from": from, "to": to}), ..l(format!("{from} → {to} · Verifying the download."), "update.line.verifying", vec![]) },
+        "waiting" => l(format!("{avail} installs when running turns finish."), "android.hub.update.waiting", vec![install(), btn("Later", "update-later", "", false)]),
+        "ready" => UpdateLook { check: true, ..l(format!("{avail} is ready. Installing it restarts Backplane."), "update.line.ready", vec![install(), if v["held"] == true { check() } else { btn("Later", "update-later", "", false) }]) },
+        "installing" => l(format!("Installing {avail}. Backplane restarts once it is ready."), "android.hub.update.installing", vec![]),
+        "failed" => { let (line, key) = if note.is_empty() { ("The last update failed.".to_string(), "android.hub.update.failed") } else { (note, "") };
+            UpdateLook { check: true, tone: "bad", ..l(line, key, vec![btn("Retry", "update-check", "", true)]) } }
+        _ => { let (line, key) = if note.is_empty() { ("Up to date, checked hourly.".to_string(), "settings.update.current") } else { (note, "") };
+            UpdateLook { check: true, ..l(line, key, vec![check()]) } }
     }
 }
+fn rate_words(bytes: u64) -> String { if bytes >= 100_000 { format!("{:.1} MB/s", bytes as f64 / 1e6) } else { format!("{} kB/s", (bytes / 1000).max(1)) } }
 fn update_row(version: &str, status: &str) -> Value {
-    let (line, check) = update_line(status);
-    // waiting on running turns: Update now goes ahead anyway (update.now; the turns continue after the restart)
-    let waiting = serde_json::from_str::<Value>(status).map_or(false, |v| v["state"] == "waiting");
-    let mut b = if check { vec![btn("Check now", "update-check", "", false)] } else { vec![] };
-    if waiting { b.push(btn("Update now", "update-now", "", false)); }
+    let l = update_look(status);
     // "Hub": a desktop client puts its own version beside this row (native/gpui selfupdate.rs), and the two can differ
-    row(&format!("Hub: Backplane {version}"), &line, b)
+    let mut r = row(&format!("Hub: Backplane {version}"), &l.line, l.buttons);
+    if let Some(p) = l.progress { r["progress"] = json!(p); }
+    if !l.tone.is_empty() { r["tone"] = json!(l.tone); }
+    r
 }
 
 /// Settings › Browser: the start page a new or empty Browser tab opens (settings/browser_start.rs, the phones draw the same rows from `browser.page`).
@@ -372,6 +393,22 @@ pub fn notifications(st: &State, session: &Value, info: &Value) -> Vec<Value> {
     let mut sound_btns = chips(&["on", "off"], onoff(sound), crate::push::SOUND);
     sound_btns.push(btn("Test sound", "notify-sound-test", "", false));
     v.push(row("Notification sounds", "", sound_btns));
+    let vol = crate::push::sound_volume(st.settings.get(crate::push::SOUND_VOLUME).map(String::as_str));
+    let mut vol_row = row(
+        "Notification volume",
+        if vol == 0 { "Muted." } else { "Adjust alert chime loudness." },
+        vec![],
+    );
+    vol_row["slider"] = json!({
+        "name": crate::push::SOUND_VOLUME,
+        "action": "setting",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "value": vol,
+        "unit": "%",
+    });
+    v.push(vol_row);
     v.push(row("Phones", "Push alerts pause while the thread is open.", vec![]));
     let ends = quiet_ends(st);
     v.push(row("Quiet hours", "",
@@ -474,19 +511,20 @@ fn model_select(id: &str, key: &str, current: &str, ids: &[&str], labels: &Value
     })
 }
 /// Settings > Agents, as far as the hub knows it: the default provider and model for new threads and thinking. The page adds the failover order (`fallback`) and the writing model (`writing`) under it, both under Advanced.
-fn agents(st: &State, info: &Value) -> Vec<Value> {
-    let models: Value = info["models"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(Value::Null);
+fn agents(st: &State, info: &Value, models: &Value, need_select: bool) -> Vec<Value> {
     let prov = set(st, "agent.provider", "claude");
     let cli = models["about"][prov]["cli"].as_str().unwrap_or("");
     let raw_model = set(st, "agent.model", "");
-    let model_clean = crate::settings::models::sanitize_model(prov, raw_model, models.is_object().then_some(&models));
+    let model_clean = crate::settings::models::sanitize_model(prov, raw_model, models.is_object().then_some(models));
     let model = model_clean.as_str();
-    let updates = agent_updates(&models, info);
-    let ids = model_ids(&models, prov, "", model, true);
+    let updates = agent_updates(models, info);
+    let ids = model_ids(models, prov, "", model, true);
     let labels = &models["about"][prov]["labels"];
     let label = labels[if model.is_empty() { "default" } else { model }].as_str().unwrap_or("");
     let mut model_row = row("Model", if label == model { "" } else { label }, chips(&ids, model, "agent.model"));
-    model_row["select"] = model_select("agent-model", "agent.model", model, &ids, labels);
+    if need_select {
+        model_row["select"] = model_select("agent-model", "agent.model", model, &ids, labels);
+    }
     vec![
         head("New threads"),
         row("Provider", &if !super::keys::is_installed(&models, prov) { format!("{prov} is not installed") } else if cli.contains("--version failed") || cli.starts_with('/') { String::new() } else { cli.to_string() }, chips(PROVIDERS, prov, "agent.provider")),
@@ -528,7 +566,7 @@ fn ordering(st: &State) -> Vec<Value> {
     v
 }
 
-/// Settings > About and updates, its first rows: the hub's version with what its updater is doing (Check now, Update now), the channel it follows,
+/// Settings > About and updates, its first rows: the hub's version with what its updater is doing (its download and what may be pressed: `update_look`), the channel it follows,
 /// the one-click fleet update card, and the silent idle-safe background auto-update toggles + status log.
 fn updates(st: &State, info: &Value) -> Vec<Value> {
     let version = info["version"].as_str().unwrap_or("");
@@ -1003,7 +1041,7 @@ fn rules(st: &State, session: &Value) -> Vec<Value> {
     v
 }
 
-fn timezone(st: &State, session: &Value, info: &Value) -> Vec<Value> {
+fn timezone(st: &State, session: &Value, info: &Value, need_select: bool) -> Vec<Value> {
     let zone = zone_of(st).0;
     let auto = !set(st, "person.tz", "").is_empty();
     let from = if !set(st, "person.tz.device", "").is_empty() { "phone" } else if !set(st, "tz.machine", "").is_empty() { "machine" } else { "utc" };
@@ -1011,22 +1049,22 @@ fn timezone(st: &State, session: &Value, info: &Value) -> Vec<Value> {
         (true, "phone") => "Follow your phone's time zone again", (true, "machine") => "Follow this machine's time zone again", (true, _) => "Go back to UTC until your phone or this machine reports a time zone",
         (false, "phone") => "Automatic: following your phone's time zone", (false, "machine") => "Automatic: following this machine's time zone", (false, _) => "Automatic: UTC until your phone or this machine reports a time zone",
     };
-    let now_secs = info["now"].as_u64().map(|ms| ms / 1000).unwrap_or_else(|| crate::hub::now_ms() / 1000);
-    let options: Vec<Value> = crate::settings::zone::options_at(now_secs).into_iter().map(|o| {
-        json!({"value": o.name, "label": o.label, "offset": o.offset, "abbr": o.abbr})
-    }).collect();
-    let current_label = crate::settings::zone::option_label_at(&zone, now_secs);
     // automatic (nothing set by hand): what that means is the zone's own note, on a line of its own; set by hand, a row offers going back to it
     let note = if auto { "" } else { tip };
     let mut tz_row = row("Time zone", note, vec![]);
-    tz_row["select"] = json!({
-        "id": "tzname",
-        "action": "tz-set",
-        "current": zone,
-        "currentLabel": current_label,
-        "placeholder": "Search time zones…",
-        "options": options,
-    });
+    if need_select {
+        let now_secs = info["now"].as_u64().map(|ms| ms / 1000).unwrap_or_else(|| crate::hub::now_ms() / 1000);
+        let options = crate::settings::zone::options_json_at(now_secs);
+        let current_label = crate::settings::zone::option_label_at(&zone, now_secs);
+        tz_row["select"] = json!({
+            "id": "tzname",
+            "action": "tz-set",
+            "current": zone,
+            "currentLabel": current_label,
+            "placeholder": "Search time zones…",
+            "options": options.as_ref().clone(),
+        });
+    }
     let mut v = vec![tz_row];
     if auto { v.push(row("Automatic", tip, vec![btn("Automatic", "tz-auto", "", false)])); }
     if draft(session, "@tz.err") == "bad" { v.push(row_tone("", "That is not a time zone name (like Europe/Helsinki)", "bad")); }
@@ -1088,17 +1126,18 @@ fn mouse(st: &State) -> Vec<Value> {
 }
 
 /// Settings > Agents, its writing rows (TextGen, under Advanced): the small model that titles threads, names branches and writes commit messages: `text.provider` (claude, codex, grok or muse) and `text.model` ("" is the provider's light model).
-fn writing(st: &State, info: &Value) -> Vec<Value> {
+fn writing(st: &State, models: &Value, need_select: bool) -> Vec<Value> {
     const TEXT: &[&str] = &["claude", "codex", "grok", "muse"];
-    let models: Value = info["models"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(Value::Null);
     let prov = { let p = set(st, "text.provider", "claude").trim(); if TEXT.contains(&p) { p } else { "claude" } };
     let raw_model = set(st, "text.model", "").trim();
-    let model_clean = crate::settings::models::sanitize_model(prov, raw_model, models.is_object().then_some(&models));
+    let model_clean = crate::settings::models::sanitize_model(prov, raw_model, models.is_object().then_some(models));
     let model = model_clean.as_str();
-    let ids = model_ids(&models, prov, "", model, true);
+    let ids = model_ids(models, prov, "", model, true);
     let labels = &models["about"][prov]["labels"];
     let mut model_row = row("Model for titles, branch names and commit messages", if model.is_empty() { "The provider's light model." } else { "" }, chips(&ids, model, "text.model"));
-    model_row["select"] = model_select("text-model", "text.model", model, &ids, labels);
+    if need_select {
+        model_row["select"] = model_select("text-model", "text.model", model, &ids, labels);
+    }
     vec![
         row("Writing: provider", "", chips(TEXT, prov, "text.provider")),
         model_row,
@@ -1154,10 +1193,12 @@ pub fn install_row(session: &Value, info: &Value, pkg: Option<&crate::files::kic
         _ if draft(session, "@kinstall") == "ask" => row("Install Backplane KiCad?", &format!("Downloads Backplane KiCad {} ({}) from {from}, checks its checksum and unpacks it into {into}. It needs no administrator password and changes nothing else on this computer.", p.version, crate::files::kicad::install::size_words(p)),
             vec![btn("Install", "kicad-install", p.version, true), btn("Cancel", "kicad-install-cancel", "", false)]),
         "failed" => row("Install KiCad", &format!("{note}."), vec![btn("Try again", "kicad-install-ask", "", true)]),
-        // why, in what the person sees with the KiCad they have: its own windows, and no agent in it
-        _ if i("kicad.status") == "stock" => row("Install Backplane KiCad", &format!("This computer's KiCad is stock KiCad{}. It can open in windows of its own, and agents cannot edit in it. Backplane KiCad {}, from {from}, goes beside it and opens inside Backplane.", if i("kicad.version").is_empty() { String::new() } else { format!(" {}", i("kicad.version")) }, p.version),
+        // why, in what the person sees with the KiCad they have: stock works for viewing/export; Backplane's patched build is optional alongside it
+        _ if i("kicad.status") == "stock" => row("Install Backplane KiCad", &format!("Using stock KiCad{}. It works for viewing, checks, and export, but does not include Backplane's IPC editing API. Backplane's patched KiCad {} (from {from}) installs separately alongside it for live agent editing and the built-in editor. {}", if i("kicad.version").is_empty() { String::new() } else { format!(" {}", i("kicad.version")) }, p.version, crate::files::kicad::install::KICAD_FORMAT_NOTE),
             vec![btn("Install Backplane KiCad", "kicad-install-ask", "", true)]),
-        _ => row("Install KiCad", &format!("Backplane KiCad {} for this computer, from {from}. Agents edit boards with it, and it runs the checks and exports.", p.version), vec![btn("Install KiCad", "kicad-install-ask", "", true)]),
+        _ if i("kicad.status") == "old" => row("Update Backplane KiCad", &format!("Backplane KiCad{} is an older patched build (live IPC editing needs 10.99.0-bp.4 or newer). Backplane KiCad {}, from {from}, installs beside it. {}", if i("kicad.version").is_empty() { String::new() } else { format!(" {}", i("kicad.version")) }, p.version, crate::files::kicad::install::KICAD_FORMAT_NOTE),
+            vec![btn("Update Backplane KiCad", "kicad-install-ask", "", true)]),
+        _ => row("Install KiCad", &format!("Backplane KiCad {} for this computer, from {from}. Agents edit boards with it, and it runs the checks and exports. {}", p.version, crate::files::kicad::install::KICAD_FORMAT_NOTE), vec![btn("Install KiCad", "kicad-install-ask", "", true)]),
     })
 }
 
@@ -1308,12 +1349,25 @@ pub fn solidcraft_rows(st: &State, session: &Value, info: &Value) -> Vec<Value> 
     v
 }
 
-/// The install row while it runs: setup's words and bar (`onboard::install_progress`).
+/// Whether `actual` CLI path falls under (or equals) a user-configured `kicad.path` (`configured`),
+/// handling Windows backslashes, trailing separators, surrounding quotes, and case-insensitive Windows paths.
+pub(crate) fn path_matches_prefix(actual: &str, configured: &str) -> bool {
+    let cfg = crate::files::kicad::ipc::clean_path_input(configured).replace('\\', "/");
+    let cfg = cfg.trim_end_matches('/');
+    if cfg.is_empty() { return true }
+    let act = actual.trim().replace('\\', "/");
+    let act = act.trim_end_matches('/');
+    let ci = cfg!(windows) || crate::plat::dirs::win_abs(actual) || crate::plat::dirs::win_abs(&cfg);
+    let (a, c) = if ci { (act.to_ascii_lowercase(), cfg.to_ascii_lowercase()) } else { (act.to_string(), cfg.to_string()) };
+    a == c || a.strip_prefix(&c).is_some_and(|rest| rest.starts_with('/'))
+}
+/// The install row while it runs: setup's words and bar (`onboard::install_progress`), with a Cancel button while cancellable.
 fn running_row(label: &str, st: &Value, version: &str, note: &str) -> Value {
     let (words, bar) = super::onboard::install_progress(st, &format!(" {version}"), note);
     // the label names it already: the note is the step alone
     let step = words.split_once(&format!("KiCad {version}. ")).map(|(_, w)| w.to_string()).or_else(|| words.split_once(&format!("KiCad {version}: ")).map(|(_, w)| format!("Downloading: {w}"))).unwrap_or(words);
-    let mut r = row(label, &step, vec![]); if let Some(b) = bar { r["progress"] = json!(b); } r
+    let btns = if st["cancellable"] == false { vec![] } else { vec![btn("Cancel", "kicad-install-stop", "", false)] };
+    let mut r = row(label, &step, btns); if let Some(b) = bar { r["progress"] = json!(b); } r
 }
 /// Settings > CAD: the KiCad the hub found (what it told: `kicad.*`), Install KiCad while none is, the path field, the IPC switch, and FreeCAD.
 fn cad(st: &State, session: &Value, info: &Value) -> Vec<Value> { cad_with(st, session, info, crate::files::kicad::install::package(), freecad_plan(st)) }
@@ -1322,20 +1376,29 @@ fn cad_with(st: &State, session: &Value, info: &Value, pkg: Option<&crate::files
     let installed_ver = { let pv = i("kicad.package_version"); if !pv.is_empty() { pv } else { i("kicad.version") } };
     let cli_name = std::path::Path::new(i("kicad.cli")).file_name().and_then(|s| s.to_str()).unwrap_or("");
     let on_blood = crate::files::kicad::install::is_blood_version(installed_ver) || cli_name == "blood-kicad-cli" || cli_name == "blood-kicad-cli.exe";
+    let kset = crate::files::kicad::ipc::clean_path_input(set(st, "kicad.path", ""));
     let kicad = match (i("kicad.status"), i("kicad.version"), i("kicad.cli")) {
         ("stock", v, c) if !c.is_empty() => if v.is_empty() { "Stock KiCad".to_string() } else { format!("Stock KiCad {v}") },
+        ("broken", _, c) if !c.is_empty() => format!("Found at {c}, but it could not start."),
         (_, _, c) if !c.is_empty() && on_blood => format!("KiCad Blood {installed_ver} (Experimental){}",
             if i("kicad.library").is_empty() { String::new() } else { format!(" · library {}", i("kicad.library").split(' ').next().unwrap_or("")) }),
         (_, v, c) if !c.is_empty() => format!("{}{}", if v.is_empty() { "Found".to_string() } else { format!("Version {v}") },
             if i("kicad.library").is_empty() { String::new() } else { format!(" · library {}", i("kicad.library").split(' ').next().unwrap_or("")) }),
         ("checking", _, _) => "Checking…".to_string(),
+        _ if !kset.is_empty() => format!("KiCad was not found at {kset}. Check the path or install below."),
         _ => "Not found. Install below or set a custom path.".to_string(),
     };
     let done: Value = serde_json::from_str(i("kicad.install")).unwrap_or_default();
     let kicad = if done["state"] == "done" && !i("kicad.cli").is_empty() { format!("{kicad}. Installed by Backplane just now.") } else { kicad };
     // a path set below that holds no KiCad is passed over for the next one found (kicad/ipc.rs `runtime`): say so, as FreeCAD's row does
-    let kset = set(st, "kicad.path", "").trim().trim_end_matches('/');
-    let kicad = if !kset.is_empty() && !i("kicad.cli").is_empty() && !i("kicad.cli").starts_with(kset) { format!("{kicad}. Nothing runs at {kset}, so this one is used.") } else { kicad };
+    let kicad = if !kset.is_empty() && !i("kicad.cli").is_empty() && !path_matches_prefix(i("kicad.cli"), &kset) { format!("{kicad}. Nothing runs at {kset}, so this one is used.") } else { kicad };
+    let is_backplane = !i("kicad.cli").is_empty()
+        && (i("kicad.status") == "ok" || on_blood || i("kicad.version").contains("-bp."));
+    let kicad = if is_backplane {
+        format!("{kicad}\n{}", crate::files::kicad::install::KICAD_FORMAT_NOTE)
+    } else {
+        kicad
+    };
     let path = if session["drafts"]["@f.kpath"].is_string() { draft(session, "@f.kpath") } else { set(st, "kicad.path", "") };
     let free = if i("freecad").is_empty() { if set(st, "freecad.path", "").is_empty() { "FreeCAD was not found. Mechanical parts are made with it.".to_string() } else { "FreeCAD was not found at that path.".to_string() } } else { i("freecad").to_string() };
     let fpath = if session["drafts"]["@f.fpath"].is_string() { draft(session, "@f.fpath") } else { set(st, "freecad.path", "") };
@@ -1422,7 +1485,7 @@ fn keys(session: &Value, info: &Value) -> Vec<Value> {
 
 /// The failover order (Fallbackv.rows): one ordered list of providers (or provider/model) per hub, on unless turned off, Claude, Codex, Antigravity and Grok until the person
 /// sets one. Edited with `setting fallback.chain=...` (Move up, Move down, Remove, Add, Default order).
-fn fallback(st: &State, info: &Value) -> Vec<Value> {
+fn fallback(st: &State, info: &Value, need_select: bool) -> Vec<Value> {
     use crate::settings::fallback as fb;
     let caps: Value = info["models"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(Value::Null);
     let chain = fb::chain_of(st.settings.get("fallback.chain").map(String::as_str));
@@ -1453,7 +1516,9 @@ fn fallback(st: &State, info: &Value) -> Vec<Value> {
     if !providers.is_empty() {
         v.push(row("Add a provider", "", chips(&providers, ap, "fallback.add.provider")));
         let mut add_model_row = row("Add a model", "", chips(&models, am, "fallback.add.model"));
-        add_model_row["select"] = model_select("fallback-add-model", "fallback.add.model", am, &models, &caps["about"][ap]["labels"]);
+        if need_select {
+            add_model_row["select"] = model_select("fallback-add-model", "fallback.add.model", am, &models, &caps["about"][ap]["labels"]);
+        }
         v.push(add_model_row);
         let target = fb::Target { provider: ap.to_string(), model: if am == "default" { String::new() } else { am.to_string() } };
         let mut next = chain.clone(); next.push(target.clone());
@@ -1964,7 +2029,11 @@ fn quiet_end(rows: &[Value]) -> usize {
     ["Quiet from and until", "Quiet hours"].iter().find_map(|l| rows.iter().position(|r| r["label"] == *l)).map_or(rows.len(), |i| i + 1)
 }
 /// One page's rows (without the way back), the rarely needed (`adv`) last, each part in its own order.
+#[cfg(test)]
 fn rows_of(st: &State, session: &Value, info: &Value, p: &str) -> Vec<Value> {
+    rows_of_inner(st, session, info, p, true)
+}
+fn rows_of_inner(st: &State, session: &Value, info: &Value, p: &str, need_select: bool) -> Vec<Value> {
     let rows = match p {
         "general" => {
             let mut r = appearance(st);
@@ -1988,7 +2057,7 @@ fn rows_of(st: &State, session: &Value, info: &Value, p: &str) -> Vec<Value> {
             let chain = crate::settings::fallback::chain_of(st.settings.get("fallback.chain").map(String::as_str));
             let on = crate::settings::fallback::chain_on(st.settings.get("fallback.on").map(String::as_str));
             r.push(fold("Failover", &if on { chain.iter().map(|t| crate::settings::fallback::provider_name(&t.provider).to_string()).collect::<Vec<_>>().join(" · ") } else { "Off".into() }));
-            r.extend(fallback(st, info).into_iter().map(adv));
+            r.extend(fallback(st, info, need_select).into_iter().map(adv));
             r
         }
         "enterprise" => vec![],
@@ -1996,12 +2065,13 @@ fn rows_of(st: &State, session: &Value, info: &Value, p: &str) -> Vec<Value> {
         "notifications" => {
             let mut r = notifications(st, session, info);
             let at = quiet_end(&r);
-            r.splice(at..at, timezone(st, session, info));
+            r.splice(at..at, timezone(st, session, info, need_select));
             r.extend(webhook(st, session).into_iter().map(adv));
             r
         }
         "agents" => {
-            let mut a = agents(st, info);
+            let models: Value = info["models"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(Value::Null);
+            let mut a = agents(st, info, &models, need_select);
             a.extend(focus_rows(st));
             a.extend(sandbox_folded(sandbox(st, session, info)));
             let (sk, sk_ask) = asks_folded(skills(session, info), "skill-allow");
@@ -2011,7 +2081,7 @@ fn rows_of(st: &State, session: &Value, info: &Value, p: &str) -> Vec<Value> {
             a.extend(rules(st, session));
             a.extend(server_changes(mc_ask, sk_ask));
             a.push(fold("Titles & commit messages", &crate::settings::fallback::provider_name(match set(st, "text.provider", "claude").trim() { "" => "claude", p => p })));
-            a.extend(writing(st, info).into_iter().map(adv));
+            a.extend(writing(st, &models, need_select).into_iter().map(adv));
             a
         }
         "voice" => {
@@ -2081,7 +2151,7 @@ const ALSO: &[(&str, &str)] = &[("Quiet hours", "night do not disturb dnd silenc
     ("Keep Backplane's commits off my branch", "git commits refs"), ("Provider", "default agent claude codex"), ("Model", "default model opus fable sonnet effort"),
     ("Show thinking", "reasoning thoughts"), ("Suggest the next prompt", "prompt suggestions ghost text tab complete autocomplete"), ("Failover order", "fallback usage limit accounts switch"), ("Writing: provider", "titles names commit messages small model"),
     ("API keys", "api key token secret credential vault"), ("New key", "api key token secret credential env environment variable"),
-    ("Speech to text", "dictation transcribe whisper voice mic microphone audio"), ("Always on", "hands free listen"), ("Send when I'm done", "end of turn auto send"),
+    ("Speech to text", "dictation transcribe whisper voice mic microphone audio"), ("Auto-send dictation", "dictation auto send autosend composer manual review"), ("Always on", "hands free listen"), ("Send when I'm done", "end of turn auto send"),
     ("KiCad", "path kicad-cli install cad pcb schematic board eda"), ("FreeCAD", "path install mechanical cad 3d step"), ("SolidCraft", "path install step cad 3d mechanical"), ("Mech tab", "mechanical viewer step 3d cad solidcraft freecad"),
     ("Board 3D", "render model cad pcb 3d"), ("Open designs in", "viewer kicad editor cad pcb schematic"), ("Plan before routing", "routing plan approve"),
     ("Show tray icon", "system tray menu bar status icon"), ("Start page", "browser home new tab"), ("Zoom direction", "scroll wheel invert natural"), ("Back and forward buttons", "mouse thumb side button xbutton navigate history previous next"), ("Pan direction", "scroll trackpad pan natural invert reverse direction macos"), ("Ordering", "buy it order boards parts purchase"),
@@ -2107,7 +2177,7 @@ fn page_words(st: &State, session: &Value, info: &Value, id: &str) -> (String, S
         r.extend(developer(st));
         r
     } else {
-        rows_of(st, session, info, id)
+        rows_of_inner(st, session, info, id, false)
     };
     // a heading (a label and nothing else: Git, Web UI, Paired devices) is not a setting, and a search does not list it; a page is found by its
     // headings' names through its `aka` (what Devices shows only once browser access is on, or something is paired or shared, too)
@@ -2133,6 +2203,15 @@ pub fn mark_changed(rows: &mut [Value], fresh: &[Value]) {
         let r = &all[i];
         if r["fields"].as_array().map_or(false, |f| !f.is_empty()) { return None }
         let d = fresh.iter().filter(|f| f["label"] == r["label"]).nth(nth(all, i))?;
+        if let (Some(rs), Some(ds)) = (r["slider"].as_object(), d["slider"].as_object()) {
+            let (rv, dv) = (rs.get("value").and_then(Value::as_u64), ds.get("value").and_then(Value::as_u64));
+            if rv == dv { return None }
+            let reset = match (ds.get("action").and_then(Value::as_str), ds.get("name").and_then(Value::as_str), dv) {
+                (Some("setting"), Some(name), Some(val)) => json!({"action": "setting", "value": format!("{name}={val}")}),
+                _ => Value::Null,
+            };
+            return Some(reset);
+        }
         let (now, was) = (lit(r), lit(d));
         if now.is_empty() || was.is_empty() || names(&now) == names(&was) { return None }
         Some(if was.len() == 1 && presses(r) == presses(d) { json!({"action": was[0]["action"], "value": was[0]["value"]}) } else { Value::Null })
@@ -2156,8 +2235,8 @@ pub fn view(st: &State, session: &Value, info: &Value) -> Value {
         let mut back = row(title, "", vec![btn("‹ Settings", "settings-page", "", false)]);
         back["pageId"] = json!(p);
         let mut r = vec![back];
-        let mut rows = rows_of(st, session, info, p);
-        if p != "about" { mark_changed(&mut rows, &rows_of(&State::default(), session, info, p)); }
+        let mut rows = rows_of_inner(st, session, info, p, true);
+        if p != "about" { mark_changed(&mut rows, &rows_of_inner(&State::default(), session, info, p, false)); }
         r.extend(rows);
         r
     };
@@ -2198,6 +2277,8 @@ pub fn act(hub: &str, session: &Value, action: &str, value: &str) -> Option<Out>
         "agent-update" => { send(hub, "onboard.install", json!({"tool": format!("update:{value}")}), &mut cmds, &mut rid); json!({}) }
         "update-check" => { send(hub, "update.check", json!({}), &mut cmds, &mut rid); json!({}) }
         "update-now" => { send(hub, "update.now", json!({}), &mut cmds, &mut rid); json!({}) }
+        "update-cancel" => { send(hub, "update.cancel", json!({}), &mut cmds, &mut rid); json!({}) }
+        "update-later" => { send(hub, "update.later", json!({}), &mut cmds, &mut rid); json!({}) }
         "fleet-update-start" => {
             let params = if value.is_empty() { json!({}) } else { json!({"machines": [value]}) };
             send(hub, "fleet.update.start", params, &mut cmds, &mut rid);
@@ -2233,13 +2314,17 @@ pub fn act(hub: &str, session: &Value, action: &str, value: &str) -> Option<Out>
         "device-invite" | "device-revoke" | "device-uninvite" | "device-share-revoke" | "device-addr" | "device-lan-on" | "device-lan-off" => return device_act(action, value).map(|patch| Out { patch, cmds }),
         "kicad-path" => {
             if !session["drafts"]["@f.kpath"].is_string() { return Some(Out { patch: json!({}), cmds }) }
-            let raw = draft(session, "@f.kpath").trim().to_string();
+            let raw = crate::files::kicad::ipc::clean_path_input(draft(session, "@f.kpath"));
             send(hub, "setting.set", json!({"key": "kicad.path", "value": raw}), &mut cmds, &mut rid);
             json!({"drafts": {"@f.kpath": raw}})
         }
         // Install KiCad: the first press asks (what, from where, into where); Install is the consent the hub needs; Cancel sends nothing
         "kicad-install-ask" => json!({"drafts": {"@kinstall": "ask"}}),
         "kicad-install-cancel" => json!({"drafts": {"@kinstall": ""}}),
+        "kicad-install-stop" => {
+            send(hub, "kicad.install.cancel", json!({}), &mut cmds, &mut rid);
+            json!({"drafts": {"@kinstall": "", "@kblood": ""}})
+        }
         "kicad-install" => {
             if draft(session, "@kinstall") != "ask" { return Some(Out { patch: json!({"drafts": {"@kinstall": "ask"}}), cmds }) }
             let p = if value.trim().is_empty() { json!({"consent": true}) } else { json!({"consent": true, "version": value.trim()}) };
@@ -2653,7 +2738,8 @@ mod tests {
         // Experimental KiCad Blood row (Settings > Labs): hidden when OFFER_BLOOD=false and not on disk; shown when OFFER_BLOOD=true;
         // "Go back to <version>" on 18.0; "Use KiCad Blood" when 18.0 is on disk under legacy (even when OFFER_BLOOD=false).
         let s0 = st(&[]);
-        let info17 = json!({"kicad.status": "ok", "kicad.cli": "/h/kicad/10.99.0-bp.17.3/bin/kicad-cli", "kicad.version": "10.99.0-bp.17.3", "kicad.package_version": "10.99.0-bp.17.3"});
+        let reg_ver = crate::files::kicad::install::LINUX.version;
+        let info17 = json!({"kicad.status": "ok", "kicad.cli": format!("/h/kicad/{reg_ver}/bin/kicad-cli"), "kicad.version": reg_ver, "kicad.package_version": reg_ver});
         assert!(install_row(&json!({}), &info17, Some(&crate::files::kicad::install::LINUX)).is_none());
         assert!(blood_try_row(&s0, &json!({}), &info17, Some(&crate::files::kicad::install::LINUX_BLOOD), Some("10.99.0-bp.17.3"), None, false).is_none(), "Blood row hidden when OFFER_BLOOD=false");
         let row_blood = blood_try_row(&s0, &json!({}), &info17, Some(&crate::files::kicad::install::LINUX_BLOOD), Some("10.99.0-bp.17.3"), None, true).expect("blood row on 17.3");
@@ -2664,31 +2750,31 @@ mod tests {
         let ask_blood = blood_try_row(&s0, &json!({"drafts": {"@kblood": "ask"}}), &info17, Some(&crate::files::kicad::install::LINUX_BLOOD), Some("10.99.0-bp.17.3"), None, true).unwrap();
         assert_eq!(ask_blood["label"], "Install KiCad Blood (Experimental)?");
         assert!(ask_blood["note"].as_str().unwrap().contains(crate::files::kicad::install::BLOOD_FROM));
-        assert_eq!(ask_blood["buttons"][0]["value"], "10.99.0-bp.18.1");
-        let o = act("h", &json!({"rid": 4, "drafts": {"@kblood": "ask"}}), "kicad-blood-install", "10.99.0-bp.18.1").unwrap();
-        assert_eq!(o.cmds[0]["text"].as_str().unwrap(), r#"{"id":4,"m":"kicad.install","p":{"consent":true,"version":"10.99.0-bp.18.1"}}"#);
+        assert_eq!(ask_blood["buttons"][0]["value"], "10.99.0-bp.18.2");
+        let o = act("h", &json!({"rid": 4, "drafts": {"@kblood": "ask"}}), "kicad-blood-install", "10.99.0-bp.18.2").unwrap();
+        assert_eq!(o.cmds[0]["text"].as_str().unwrap(), r#"{"id":4,"m":"kicad.install","p":{"consent":true,"version":"10.99.0-bp.18.2"}}"#);
         // On 17.3: Editors does NOT duplicate the Blood install row; Labs shows it when OFFER_BLOOD=true (or when 18.0 is on disk).
         let labs_rows = view(&s0, &json!({"drafts": {"@settings.page": "labs"}}), &info17)["rows"].as_array().unwrap().clone();
         assert_eq!(labs_rows.iter().any(|r| r["label"] == "KiCad Blood (Experimental)"), crate::files::kicad::install::OFFER_BLOOD);
         let editors_rows = view(&s0, &json!({"drafts": {"@settings.page": "editors"}}), &info17)["rows"].as_array().unwrap().clone();
         assert!(!editors_rows.iter().any(|r| r["label"] == "KiCad Blood (Experimental)"), "Editors must not duplicate Blood install row on 17.x");
         // Blood-to-Blood update in install_row also cites BLOOD_FROM
-        let b18_1 = crate::files::kicad::install::Package { version: "10.99.0-bp.18.1", release: "backplane-kicad-v10.99.0-bp.18.1", asset: "backplane-kicad-linux-x86_64-10.99.0-bp.18.1.tar.gz", ..crate::files::kicad::install::LINUX_BLOOD };
-        let info18 = json!({"kicad.status": "ok", "kicad.cli": "/h/kicad/10.99.0-bp.18.0/bin/blood-kicad-cli", "kicad.version": "10.99.0-bp.17.4", "kicad.package_version": "10.99.0-bp.18.0"});
-        let upd18 = install_row(&json!({"drafts": {"@kinstall": "ask"}}), &info18, Some(&b18_1)).expect("18.0 -> 18.1 update");
+        let b18_2 = crate::files::kicad::install::LINUX_BLOOD;
+        let info18 = json!({"kicad.status": "ok", "kicad.cli": "/h/kicad/10.99.0-bp.18.1/bin/blood-kicad-cli", "kicad.version": "10.99.0-bp.17.4", "kicad.package_version": "10.99.0-bp.18.1"});
+        let upd18 = install_row(&json!({"drafts": {"@kinstall": "ask"}}), &info18, Some(&b18_2)).expect("18.1 -> 18.2 update");
         assert!(upd18["note"].as_str().unwrap().contains(crate::files::kicad::install::BLOOD_FROM));
-        assert!(install_row(&json!({}), &info18, Some(&crate::files::kicad::install::LINUX_BLOOD)).is_some(), "18.0 installed is offered the pinned 18.1");
-        let mut info18_1 = info18.clone();
-        info18_1["kicad.cli"] = json!("/h/kicad/10.99.0-bp.18.1/bin/blood-kicad-cli");
-        info18_1["kicad.package_version"] = json!("10.99.0-bp.18.1");
-        assert!(install_row(&json!({}), &info18_1, Some(&crate::files::kicad::install::LINUX_BLOOD)).is_none(), "18.1 installed must not say 18.1 is out");
-        // On 18.0: Editors cleanly reports active KiCad Blood version as Experimental.
+        assert!(install_row(&json!({}), &info18, Some(&crate::files::kicad::install::LINUX_BLOOD)).is_some(), "18.1 installed is offered the pinned 18.2");
+        let mut info18_2 = info18.clone();
+        info18_2["kicad.cli"] = json!("/h/kicad/10.99.0-bp.18.2/bin/blood-kicad-cli");
+        info18_2["kicad.package_version"] = json!("10.99.0-bp.18.2");
+        assert!(install_row(&json!({}), &info18_2, Some(&crate::files::kicad::install::LINUX_BLOOD)).is_none(), "18.2 installed must not say 18.2 is out");
+        // On 18.1: Editors cleanly reports active KiCad Blood version as Experimental.
         let editors18 = view(&s0, &json!({"drafts": {"@settings.page": "editors"}}), &info18)["rows"].as_array().unwrap().clone();
-        assert!(editors18.iter().find(|r| r["label"] == "KiCad").unwrap()["note"].as_str().unwrap().contains("KiCad Blood 10.99.0-bp.18.0 (Experimental)"));
-        let solo_blood = blood_try_row(&s0, &json!({}), &info18, Some(&crate::files::kicad::install::LINUX_BLOOD), None, Some("10.99.0-bp.18.0"), false).expect("Labs still names active KiCad Blood even with no regular KiCad on disk");
+        assert!(editors18.iter().find(|r| r["label"] == "KiCad").unwrap()["note"].as_str().unwrap().contains("KiCad Blood 10.99.0-bp.18.1 (Experimental)"));
+        let solo_blood = blood_try_row(&s0, &json!({}), &info18, Some(&crate::files::kicad::install::LINUX_BLOOD), None, Some("10.99.0-bp.18.1"), false).expect("Labs still names active KiCad Blood even with no regular KiCad on disk");
         assert_eq!(solo_blood["label"], "KiCad Blood (Experimental)");
         assert!(solo_blood["buttons"].as_array().unwrap().is_empty());
-        let back_row = blood_try_row(&s0, &json!({}), &info18, Some(&crate::files::kicad::install::LINUX_BLOOD), Some("10.99.0-bp.17.4"), Some("10.99.0-bp.18.0"), false).expect("go-back row on Blood even with OFFER_BLOOD=false");
+        let back_row = blood_try_row(&s0, &json!({}), &info18, Some(&crate::files::kicad::install::LINUX_BLOOD), Some("10.99.0-bp.17.4"), Some("10.99.0-bp.18.1"), false).expect("go-back row on Blood even with OFFER_BLOOD=false");
         assert_eq!(back_row["label"], "KiCad Blood (Experimental)");
         assert_eq!(back_row["buttons"][0]["label"], "Go back to 10.99.0-bp.17.4");
         assert_eq!(back_row["buttons"][0]["action"], "setting");
@@ -2723,11 +2809,40 @@ mod tests {
         assert!(install_row(&json!({}), &info174, Some(&crate::files::kicad::install::LINUX_BLOOD)).is_none());
         let leg174_row = blood_try_row(&s_leg, &json!({}), &info174, Some(&crate::files::kicad::install::LINUX_BLOOD), Some("10.99.0-bp.17.4"), Some("10.99.0-bp.18.0"), false).expect("Use KiCad Blood on legacy 17.4");
         assert_eq!(leg174_row["buttons"][0]["label"], "Use KiCad Blood");
+        // Running install rows expose a Cancel button that sends kicad.install.cancel.
+        assert_eq!(run_row["buttons"][0], btn("Cancel", "kicad-install-stop", "", false));
+        let o_stop = act("h", &json!({"rid": 7, "drafts": {"@kinstall": "ask"}}), "kicad-install-stop", "").unwrap();
+        assert_eq!(o_stop.cmds[0]["text"].as_str().unwrap(), r#"{"id":7,"m":"kicad.install.cancel","p":{}}"#);
+        // Stock KiCad 10.0.9 copy in Settings clarifies viewing/export work and Backplane's patched runtime is optional alongside it.
+        let info_stock = json!({"kicad.status": "stock", "kicad.version": "10.0.9", "kicad.cli": r"C:\Program Files\KiCad\10.0\bin\kicad-cli.exe"});
+        let stock_offer = install_row(&json!({}), &info_stock, Some(&crate::files::kicad::install::WINDOWS)).unwrap();
+        let stock_note = stock_offer["note"].as_str().unwrap();
+        assert!(stock_note.contains("Using stock KiCad 10.0.9") && stock_note.contains("patched KiCad") && !stock_note.to_lowercase().contains("too old"), "{stock_note}");
+        // Windows path prefix matching handles backslashes, trailing slashes, quotes, and case insensitivity without false warnings.
+        assert!(path_matches_prefix(r"C:\Program Files\KiCad\10.0\bin\kicad-cli.exe", r"c:\program files\kicad\10.0\"));
+        assert!(path_matches_prefix(r"C:\Program Files\KiCad\10.0\bin\kicad-cli.exe", r#""C:/Program Files/KiCad/10.0""#));
+        assert!(!path_matches_prefix(r"C:\Program Files\KiCad\10.02\bin\kicad-cli.exe", r"C:\Program Files\KiCad\10.0"));
+        let s_win_path = st(&[("kicad.path", r"c:\program files\kicad\10.0\")]);
+        let win_rows = cad_with(&s_win_path, &json!({}), &info_stock, Some(&crate::files::kicad::install::WINDOWS), None);
+        assert!(!win_rows[0]["note"].as_str().unwrap().contains("Nothing runs at"), "{}", win_rows[0]["note"]);
         // Custom kicad.path overrides kicad.engine=auto, so hide the row rather than showing a button that does nothing
         let s_custom = st(&[("kicad.path", "/opt/my-kicad/bin/kicad-cli")]);
         assert!(blood_try_row(&s_custom, &json!({}), &info17, Some(&crate::files::kicad::install::LINUX_BLOOD), Some("10.99.0-bp.17.3"), Some("10.99.0-bp.18.0"), true).is_none());
         let info_custom = json!({"kicad.status": "ok", "kicad.source": "setting", "kicad.cli": "/opt/my-kicad/bin/kicad-cli", "kicad.version": "10.99.0-bp.17.3", "kicad.package_version": "10.99.0-bp.17.3"});
         assert!(blood_try_row(&s0, &json!({}), &info_custom, Some(&crate::files::kicad::install::LINUX_BLOOD), Some("10.99.0-bp.17.3"), Some("10.99.0-bp.18.0"), true).is_none());
+        // Settings > Editors surfaces the 10.99 format / Export project for KiCad 10 note on its own line for Backplane KiCad and install offers, not for stock or broken stock KiCad
+        let format_note = crate::files::kicad::install::KICAD_FORMAT_NOTE;
+        let kicad_note = editors_rows.iter().find(|r| r["label"] == "KiCad").unwrap()["note"].as_str().unwrap();
+        assert!(kicad_note.lines().any(|line| line == format_note), "expected standalone translatable line: {kicad_note}");
+        let info_stock = json!({"kicad.status": "stock", "kicad.cli": "/usr/bin/kicad-cli", "kicad.version": "10.0.9"});
+        let stock_editors = cad_with(&s0, &json!({}), &info_stock, Some(&crate::files::kicad::install::LINUX), None);
+        assert!(!stock_editors.iter().find(|r| r["label"] == "KiCad").unwrap()["note"].as_str().unwrap().contains(format_note));
+        assert!(stock_editors.iter().find(|r| r["label"] == "Install Backplane KiCad").unwrap()["note"].as_str().unwrap().contains(format_note));
+        let info_broken_stock = json!({"kicad.status": "broken", "kicad.cli": "/usr/bin/kicad-cli", "kicad.version": "10.0.9"});
+        let broken_editors = cad_with(&s0, &json!({}), &info_broken_stock, Some(&crate::files::kicad::install::LINUX), None);
+        assert!(!broken_editors.iter().find(|r| r["label"] == "KiCad").unwrap()["note"].as_str().unwrap().contains(format_note));
+        let missing_editors = cad_with(&s0, &json!({}), &json!({"kicad.status": "missing"}), Some(&crate::files::kicad::install::LINUX), None);
+        assert!(missing_editors.iter().find(|r| r["label"] == "Install KiCad").unwrap()["note"].as_str().unwrap().contains(format_note));
     }
     #[test] fn usage_adds_the_thread_totals_per_provider() {
         let mut s = st(&[("tok.t.a", "2/100/50/0/30/0/2000000000/2/2"), ("tok.t.b", "1/10/0/0/5/0/0/0/1"), ("tok.t.c", "3/1/1/1/1/0/0/0/3")]);
@@ -2831,6 +2946,7 @@ mod tests {
         const ON: (&str, &str) = ("voice.always", "on"); // (what is under it shows only then)
         for (page, k, v) in [("voice", "voice.always.words", "2"), ("voice", "voice.always.ms", "400"), ("voice", "voice.always.speaker", "on"), ("voice", "voice.always.pause.call", "off"),
             ("voice", "voice.always.pause.lock", "off"), ("voice", "voice.always.pause.away", "on"), ("voice", "voice.always.target", "bub"), ("voice", "voice.always.ignore", "OBS, Zoom"),
+            ("voice", "voice.auto_send", "off"),
             ("voice", "voice.eot", "off"), ("voice", "voice.eot.jev", "on"), ("voice", "voice.eot.model", "jev-9"), ("voice", "voice.eot.threshold", "0.5"), ("voice", "voice.eot.learned", "0.05\t3\t1"),
             ("voice", "voice.cmd.send", "over now"), ("voice", "voice.cmd.send", "-"), ("voice", "voice.cmd.scratch", "on"), ("voice", "voice.cmd.newline", "on"), ("voice", "voice.cmd.cancel", "on"),
             ("voice", "voice.cmd.auto", "5"), ("editors", "solidcraft.path", "/opt/sc")] {
@@ -2843,6 +2959,7 @@ mod tests {
         }
         let lit = |kv: &[(&str, &str)], label: &str| by(&rows(true, "voice", kv), label)["buttons"].as_array().unwrap().iter().filter(|b| b["on"] == true).map(|b| s(b, "label").to_string()).collect::<Vec<_>>();
         assert_eq!((lit(&[], "Always on"), lit(&[ON], "Always on"), lit(&[ON, ("voice.always", "")], "Always on")), (vec!["Off".to_string()], vec!["On".to_string()], vec!["Off".to_string()]));
+        assert_eq!((lit(&[], "Auto-send dictation"), lit(&[("voice.auto_send", "off")], "Auto-send dictation"), lit(&[("voice.auto_send", "off"), ("voice.auto_send", "")], "Auto-send dictation")), (vec!["On".to_string()], vec!["Off".to_string()], vec!["On".to_string()]));
         assert_eq!((lit(&[], "Send when I'm done"), lit(&[("voice.eot", "off")], "Send when I'm done"), lit(&[("voice.eot", "off"), ("voice.eot", "")], "Send when I'm done")), (vec!["On".to_string()], vec!["Off".to_string()], vec!["On".to_string()]));
     }
     #[test] fn about_and_bug_url_read_version_from_info_without_global_state() {
@@ -2865,7 +2982,7 @@ mod tests {
         "setting:order.enabled", "setting:order.estimates", "setting:plan.routing", "setting:recall.bots", "setting:restart.continue", "setting:settle.done",
         "setting:settle.idle.minutes", "setting:settle.personal.minutes", "setting:sidebar.attention", "setting:sidebar.groups", "setting:sidebar.view",
         "setting:telemetry.reset", "setting:telemetry.share", "setting:text.model", "setting:text.provider", "setting:thread.env", "setting:ui.theme",
-        "setting:eda.backend", "setting:update.channel", "setting:viewer.board3d", "setting:viewer.designMode", "setting:viewer.mech", "setting:voice.always",
+        "setting:eda.backend", "setting:update.channel", "setting:viewer.board3d", "setting:viewer.designMode", "setting:viewer.mech", "setting:voice.always", "setting:voice.auto_send",
         "setting:voice.cmd.auto", "setting:voice.cmd.cancel", "setting:voice.cmd.newline", "setting:voice.cmd.scratch", "setting:voice.cmd.send",
         "setting:voice.device", "setting:voice.engine", "setting:voice.eot", "setting:voice.eot.jev", "setting:voice.eot.threshold", "setting:voice.model",
         "solidcraft-path", "telemetry-on", "tz-set", "voice-jev-model", "voice-op", "voice-phrases", "voice-term"];
@@ -2915,6 +3032,37 @@ mod tests {
     }
     /// The window finds a masked box by the Save in its row (gpui screens/settings.rs `own_box`): a row with such a box has one Save, a row with a
     /// Save has one such box, and no two rows of a page share a box or a Save. A box that breaks this could store another box's text.
+    #[test] fn the_hub_s_update_says_how_far_it_is_and_what_may_be_pressed() {
+        let look = |v: Value| update_look(&v.to_string());
+        let press = |l: &UpdateLook| l.buttons.iter().map(|b| (b["label"].as_str().unwrap().to_string(), b["action"].as_str().unwrap().to_string())).collect::<Vec<_>>();
+        let p = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+        let of = |state: &str| json!({"state": state, "current": "0.17.3", "available": "v0.17.4", "note": ""});
+        let mut d = of("downloading"); d["done"] = json!(148_900_000u64); d["total"] = json!(411_200_000u64); d["speed"] = json!(8_240_000u64);
+        let l = look(d.clone());
+        assert_eq!(l.line, "0.17.3 → 0.17.4 · Downloading 36% · 148 of 412 MB · 8.2 MB/s"); assert_eq!(press(&l), p(&[("Cancel download", "update-cancel")]));
+        assert!((l.progress.unwrap() - 0.362).abs() < 0.001 && !l.check);
+        d["speed"] = json!(0); assert_eq!(look(d.clone()).line, "0.17.3 → 0.17.4 · Downloading 36% · 148 of 412 MB", "no speed yet, or none any more");
+        d["speed"] = json!(42_000); assert!(look(d.clone()).line.ends_with("42 kB/s"));
+        d["total"] = json!(0); let l = look(d); assert_eq!((l.line.as_str(), l.progress), ("Downloading v0.17.4.", None), "a size nobody knows is no bar");
+        let l = look(of("verifying")); assert_eq!((l.progress, press(&l).len()), (Some(1.), 0));
+        assert_eq!(press(&look(of("waiting"))), p(&[("Restart & install", "update-now"), ("Later", "update-later")]));
+        let mut r = of("ready"); assert_eq!(press(&look(r.clone())), p(&[("Restart & install", "update-now"), ("Later", "update-later")]));
+        r["held"] = json!(true); assert_eq!(press(&look(r)), p(&[("Restart & install", "update-now"), ("Check now", "update-check")]), "Later was said");
+        assert_eq!(press(&look(of("available"))), p(&[("Download now", "update-check")]));
+        let mut f = of("failed"); f["note"] = json!("the download's checksum does not match"); let l = look(f);
+        assert_eq!((l.line.as_str(), l.tone, l.check), ("the download's checksum does not match", "bad", true)); assert_eq!(press(&l), p(&[("Retry", "update-check")]));
+        assert_eq!(press(&look(of("idle"))), p(&[("Check now", "update-check")]));
+        for s in ["", "package", "off", "checking", "installing"] { assert!(look(of(s)).buttons.is_empty(), "{s}"); }
+        // the row the desktop draws; and each sentence is the catalog's own, so every client can say it in its language
+        let row = update_row("0.17.3", &of("verifying").to_string()); assert_eq!((row["label"].as_str(), row["progress"].as_f64()), (Some("Hub: Backplane 0.17.3"), Some(1.)));
+        let en = include_str!("../../../../i18n/en.msg");
+        let mut some = of("downloading"); some["done"] = json!(1); some["total"] = json!(9_000_000); let mut fast = some.clone(); fast["speed"] = json!(5_000_000);
+        for v in ["package", "off", "checking", "available", "downloading", "verifying", "waiting", "ready", "installing", "failed", "idle"].map(of).into_iter().chain([some, fast]) {
+            let l = look(v); let mut said = en.lines().find_map(|x| x.strip_prefix(&format!("{} = ", l.key))).unwrap_or_else(|| panic!("no {}", l.key)).to_string();
+            for (k, a) in l.args.as_object().unwrap() { said = said.replace(&format!("{{{k}}}"), &a.as_str().map_or_else(|| a.to_string(), str::to_string)); }
+            assert_eq!(said, l.line, "{}", l.key);
+        }
+    }
     #[test] fn every_masked_box_stands_beside_one_save_of_its_own() {
         let (st, none) = (State::default(), json!({}));
         let mut pages: Vec<(String, Vec<Value>)> = PAGES.iter().map(|(id, _)| (id.to_string(), rows_of(&st, &none, &none, id))).collect();
@@ -2973,5 +3121,72 @@ mod tests {
         assert_eq!(note("23:00-07:00", "23:00"), "", "and once the hub has it");
         assert_eq!(note("", "25:00"), "Use 24-hour HH:MM (start and end must differ).");
         assert_eq!(note("", "07:00"), "Use 24-hour HH:MM (start and end must differ).", "the same as the saved Until");
+    }
+
+    #[test]
+    fn shallow_rows_match_full_rows_for_page_words_and_mark_changed() {
+        let s_custom = st(&[
+            ("person.tz", "America/New_York"),
+            ("agent.provider", "codex"),
+            ("agent.model", "gpt-5"),
+            ("text.provider", "grok"),
+            ("notify.all", "on"),
+            ("ui.theme", "dark"),
+        ]);
+        let session = json!({"open": {"settings": true}, "drafts": {}});
+        let info = json!({
+            "now": 1_782_907_200_000u64,
+            "models": json!({
+                "claude": ["opus", "sonnet"],
+                "codex": ["gpt-5", "o3"],
+                "grok": ["grok-4"],
+                "about": {"claude": {"labels": {}}, "codex": {"labels": {}}, "grok": {"labels": {}}}
+            }).to_string()
+        });
+        let empty = |r: &Value, k: &str| r[k].as_array().map_or(true, Vec::is_empty);
+        let heading = |r: &Value| r["fold"] == true || r["note"].as_str().unwrap_or("").is_empty() && empty(r, "buttons") && empty(r, "fields") && empty(r, "qr") && r["slider"].is_null();
+        let words_from = |rows: &[Value]| {
+            let found: Vec<(&str, String)> = rows.iter().filter(|r| !heading(r)).filter_map(|r| Some((r["label"].as_str().filter(|l| !l.is_empty())?, r["note"].as_str().unwrap_or("").replace('\n', " ")))).collect();
+            (found.iter().map(|(l, _)| *l).collect::<Vec<_>>().join("\n"), found.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>().join("\n"), found.iter().map(|(l, _)| also(l)).collect::<Vec<_>>().join("\n"))
+        };
+        for &(id, _) in PAGES {
+            if id == "about" { continue }
+            let full = rows_of_inner(&s_custom, &session, &info, id, true);
+            let shallow = rows_of_inner(&s_custom, &session, &info, id, false);
+            assert_eq!(words_from(&shallow), words_from(&full), "page_words parity for {id}");
+
+            let mut marked_full = full.clone();
+            let mut marked_shallow = full;
+            mark_changed(&mut marked_full, &rows_of_inner(&State::default(), &session, &info, id, true));
+            mark_changed(&mut marked_shallow, &rows_of_inner(&State::default(), &session, &info, id, false));
+            assert_eq!(marked_shallow, marked_full, "mark_changed parity for {id}");
+        }
+    }
+
+    #[test]
+    fn bench_present_settings_menu_and_notifications() {
+        let s_custom = st(&[("person.tz", "America/New_York"), ("notify.all", "on")]);
+        let info = json!({"now": 1_782_907_200_000u64});
+        let menu_sess = json!({"open": {"settings": true}, "drafts": {}});
+        let notif_sess = json!({"open": {"settings": true}, "drafts": {"@settings.page": "notifications"}});
+        // Warm cache
+        let _ = view(&s_custom, &notif_sess, &info);
+        let iters = 30;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            let v = view(&s_custom, &menu_sess, &info);
+            assert_eq!(v["rows"].as_array().unwrap().len(), PAGES.len());
+        }
+        let menu_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            let v = view(&s_custom, &notif_sess, &info);
+            assert!(v["rows"].as_array().unwrap().len() > 5);
+        }
+        let notif_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        eprintln!(
+            "BENCH present::settings::view: menu={menu_ms:.3} ms, notifications={notif_ms:.3} ms"
+        );
     }
 }

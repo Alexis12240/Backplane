@@ -354,7 +354,7 @@ impl Bots {
         b.find_missed().await; // before the first request: what was posted earlier is heard earlier
         hub.register_rpc(Arc::new(Rpc(b.clone())));
         hub.register_rpc(Arc::new(super::focus_tools::FocusRpc(b.clone())));
-        // the browser driver's wake (a task run asked for, a teach recording finished, or browser hand-back):
+        // the browser driver's wake (a task run asked for, a teach recording finished, or a client's `handback`):
         // bots hear it via `say`, and regular project threads receive a person-initiated turn.
         if let Some(d) = crate::term::driver::get(&hub) {
             let me = Arc::downgrade(&b);
@@ -618,7 +618,7 @@ impl Bots {
                 let v = if r == "off" { "off" } else { "on" };
                 vec![json!({"$":"SettingSet","key":format!("recall.bot.{bot}"),"value":v,"at":now})]
             } else {
-                // a new name (Settings, setup's Your uberbot): free and well formed; the bot's chat is titled with it too
+                // a new name (Settings, setup's Meet your bots): free and well formed; the bot's chat is titled with it too
                 let name = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty() && *n != b.name).map(str::to_string);
                 if let Some(n) = &name {
                     if !name_ok(n) { return vec![err(id, "a bot's name is 1 to 24 letters, digits, - or _")] }
@@ -872,6 +872,10 @@ fn human(who: &Caller, p: &Value) -> Option<u64> { if who.client > 0 && matches!
 
 struct Rpc(Arc<Bots>);
 impl RpcHandler for Rpc {
+    /// A member thread of the room, or the thread of a bot in it.
+    fn hears<'a>(&'a self, room: &'a str, thread: &'a str) -> Fut<'a, bool> {
+        Box::pin(async move { let w = self.0.world_read().await; w.room(room).is_some_and(|r| r.members.iter().any(|m| m.strip_prefix(super::world::THREAD) == Some(thread) || w.bot(m).is_some_and(|b| b.thread == thread))) })
+    }
     fn methods(&self) -> &'static [&'static str] { &["bots.create", "bots.edit", "bots.delete", "bots.say", "bots.room", "bots.room_keep", "bots.room_delete", "bots.post", "bots.remember", "bots.forget", "bots.space", "bots.uber", "bots.routine", "bots.routine_delete", "bots.routine_run", "bots.hook", "bots.hook_token", "bots.hook_revoke", "bots.pin", "bots.uber_home", "bots.uber_join", "bots.projects", "bots.project_state", "rules.set", "rules.drop", "board.set", "board.drop"] }
     fn call<'a>(&'a self, _hub: &'a Arc<Hub>, who: &'a Caller, id: &'a Value, method: &'a str, p: &'a Value) -> Fut<'a, Vec<Value>> {
         Box::pin(async move {
@@ -880,7 +884,12 @@ impl RpcHandler for Rpc {
                 "bots.create" => b.create(id, p).await,
                 "bots.edit" => b.edit(id, p).await,
                 "bots.delete" => b.delete(id, p).await,
-                "bots.say" => b.say(id, gs(p, "bot"), gs(p, "text"), gs(p, "msg"), gs(p, "reply"), human(who, p)).await,
+                "bots.say" => {
+                    let star = human(who, p);
+                    // as a message in a thread does: the bot's browser page is its own again
+                    if star.is_some() { if let Some(d) = crate::term::driver::get(&b.hub) { d.person_spoke(gs(p, "bot")).await } }
+                    b.say(id, gs(p, "bot"), gs(p, "text"), gs(p, "msg"), gs(p, "reply"), star).await
+                }
                 "bots.room" => b.room(id, p).await,
                 "bots.room_keep" => b.room_keep(id, gs(p, "room")).await,
                 "bots.room_delete" => { let _tx = b.tx_lock().await; b.commit_reply(id, vec![json!({"$":"RoomDeleted","id":gs(p, "room"),"at":now_s()})]).await }

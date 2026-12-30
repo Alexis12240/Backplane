@@ -3,6 +3,7 @@
 pub mod chat;
 pub mod thread_context;
 pub mod asks;
+pub mod browser_reveal;
 pub mod review;
 pub mod popover;
 pub mod dropdown;
@@ -50,6 +51,7 @@ pub mod swarm;
 pub mod drafts;
 pub mod first;
 pub mod onboard;
+pub mod onboard_steps;
 pub mod delivery_ladder;
 pub mod memory_conflicts;
 pub mod second_machine;
@@ -105,6 +107,7 @@ pub mod strip;
 pub mod term;
 pub mod settings;
 pub mod cards;
+pub mod catlounge;
 pub mod catpick;
 pub mod accounts;
 pub mod combo;
@@ -134,7 +137,7 @@ pub mod planmode;
 pub mod proposal_card;
 mod glue;
 pub(crate) use glue::kept_models;
-pub(crate) use glue::{box_thread, effective_popup_skills};
+pub(crate) use glue::{box_thread, browser_owner, effective_popup_skills};
 
 /// Fast composer popup rows returned directly by `composer.popup` (bypasses full `view.action("draft")` round-trip).
 #[derive(Clone, Debug, Default)]
@@ -236,7 +239,9 @@ pub struct Screens {
     pub browser_kept: std::collections::VecDeque<(String, Entity<crate::viewers::browser::BrowserPage>)>,
     /// Latest `browser.tabs.<owner>` JSON received from the hub, kept across tab switches so opening Browser immediately shows the remote tab strip.
     pub browser_tabs: HashMap<String, String>,
-    /// Latest `drive.<owner>` mode received from the hub ("" / "takeover" / "teach"), kept across tab switches so "Hand back" stays accurate.
+    /// Which shows of an agent's page this window answered, and where the person left the Browser (browser_reveal.rs).
+    pub browser_reveal: browser_reveal::Reveal,
+    /// Latest `drive.<owner>` mode received from the hub ("" / "takeover" / "teach"), kept across tab switches: a page opened again knows who drives it.
     pub browser_teach: HashMap<(String,bool), String>,
     pub browser_drive: HashMap<String, String>,
     /// The embedded KiCad editor (viewers/kicad_pane.rs) while the person edits, and every `editor.kicad.<digest>` the hub published (JSON).
@@ -258,6 +263,8 @@ pub struct Screens {
     /// Cross-probing from the chat and the viewers (screens/xprobe.rs): the thread's design names, a zoom waiting for the hub's probe.
     pub xprobe: xprobe::State,
     /// the editor drawn in a window of its own (popped out), and the pane's full-size mode (the sidebar and the thread give it their room)
+    /// The secret cat lounge under a bot's Settings, while the person is in it (catlounge.rs).
+    pub lounge: Option<Entity<catlounge::Lounge>>,
     /// The viewer in a window of its own (detach.rs).
     pub detach: detach::Detach,
     pub kicad_window: Option<gpui::AnyWindowHandle>,
@@ -407,6 +414,14 @@ pub struct Screens {
     pub runs_at: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
 }
 
+#[derive(Clone, Debug)]
+pub struct PendingSheetNav {
+    pub ordinal: Option<usize>,
+    pub dest_file: String,
+    pub from_key: String,
+    pub at: std::time::Instant,
+}
+
 /// Cameras and input state belong to the selected thread and its mounted slots.
 #[derive(Default)]
 pub struct PlotSlots {
@@ -417,6 +432,8 @@ pub struct PlotSlots {
     tiles: HashMap<String, TileSlot>,
     next_tile: usize,
     previous: Option<(String, HashMap<usize, plotview::PlotView>, HashMap<String, TileSlot>)>,
+    /// Preserves sheet instance ordinal and double-click guard across tile PlotView remounts.
+    pending_sheet_nav: HashMap<String, PendingSheetNav>,
 }
 
 struct TileSlot {
@@ -441,6 +458,7 @@ impl PlotSlots {
             let old = std::mem::replace(&mut self.slots, slots);
             let old_tiles = std::mem::replace(&mut self.tiles, tiles);
             for tile in self.tiles.values_mut() { tile.keys.clear(); tile.pending.clear(); }
+            self.pending_sheet_nav.clear();
             self.previous = Some((std::mem::replace(&mut self.owner, owner.into()), old, old_tiles));
         }
         if open {
@@ -460,9 +478,27 @@ impl PlotSlots {
             if !self.tiles.contains_key(id) {
                 self.next_tile = self.next_tile.max(2) + 1;
                 let slot = self.next_tile;
-                self.slot(slot);
+                let pending = self.pending_sheet_nav.get(id).cloned();
+                let pv = self.slot(slot);
+                if let Some(p) = pending {
+                    if p.at.elapsed() < std::time::Duration::from_secs(5) {
+                        let tile_src = row["source"].as_str().unwrap_or("");
+                        if p.dest_file.is_empty() || tile_src.is_empty() || plot::sheet_path_matches(&p.dest_file, tile_src, "") || p.dest_file.ends_with(tile_src) {
+                            pv.sheet_ordinal = p.ordinal;
+                        }
+                    }
+                    if p.at.elapsed() < std::time::Duration::from_millis(600) {
+                        pv.navigating_from = Some((p.from_key, p.at));
+                    }
+                }
                 self.tiles.insert(id.clone(), TileSlot { slot, source: tile_source(row), keys: Vec::new(), pending: Vec::new() });
             }
+        }
+    }
+
+    pub fn record_sheet_nav(&mut self, slot: usize, ordinal: Option<usize>, dest_file: String, from_key: String) {
+        if let Some(tid) = self.tile_for_slot(slot).map(str::to_owned) {
+            self.pending_sheet_nav.insert(tid, PendingSheetNav { ordinal, dest_file, from_key, at: std::time::Instant::now() });
         }
     }
 
@@ -487,7 +523,12 @@ impl PlotSlots {
             let keys: Vec<_> = watch["tiles"][id].as_array().into_iter().flatten()
                 .filter_map(|key| key.as_str().filter(|k| !k.is_empty()).map(str::to_owned)).collect();
             if !tile.keys.is_empty() && tile.keys.first() != keys.first() {
-                self.slots.insert(tile.slot, plotview::PlotView { measure: self.measure, ..Default::default() });
+                let mut pv = plotview::PlotView { measure: self.measure, ..Default::default() };
+                if let Some(p) = self.pending_sheet_nav.get(id) {
+                    if p.at.elapsed() < std::time::Duration::from_secs(5) { pv.sheet_ordinal = p.ordinal; }
+                    if p.at.elapsed() < std::time::Duration::from_millis(600) { pv.navigating_from = Some((p.from_key.clone(), p.at)); }
+                }
+                self.slots.insert(tile.slot, pv);
             }
             if watch["pending"] == true {
                 tile.keys.retain(|k| keys.contains(k));
@@ -592,7 +633,7 @@ impl Screens {
         let imp = improvements::Imp::new(&drafts_path, target.clone());
         let unsent = unsent::Unsent::open(unsent::beside(&drafts_path, unsent::FILES[0]));
         let unsent_rooms = unsent::Unsent::open_rooms(unsent::beside(&drafts_path, unsent::FILES[1]));
-        Self { page_refused: None, folder_waits: Default::default(), folded_orders: Default::default(), order_notes: Default::default(), nav: Default::default(), tile_menu: Default::default(), parts: Default::default(), side_force: false, side_shown: true, pending_notify_sub: None, pending_notify_ask: None, runs_at: Default::default(), hubbar: Default::default(), elsewhere: None, media_copy: Default::default(), offers: Default::default(), star: None, tm_notice: None, tm_shown: String::new(), gp_notice: None, term: term::Term::new(_cx.focus_handle()), pad: None, voice: Default::default(), streamer: Default::default(), setup: Default::default(), setup_focus: _cx.focus_handle(), keysheet: false, halt_open: Default::default(), kcomment: None, acct: Default::default(), ctx_open: false, usage_models_expanded: false, usage_spark_sel: None, usage_scroll: Default::default(), thread_context: Default::default(), ctx_chip: Default::default(), box_at: Default::default(), pick_slot: None, last_state: String::new(), kicad_shown: (false, String::new()), ask_inputs: HashMap::new(), attacher: attach::Attacher::new(target), drafts: drafts::Writer::start(drafts_path, saved), unsent, unsent_rooms, offsets: HashMap::new(), seeking: None, restore_ask: String::new(), delete_ask: String::new(), delete_sent: None, paging: None, paging_cursor: None, paging_error: None, paging_slow_armed: false, reg: Default::default(), projects: Default::default(), files: Default::default(), downloads: Default::default(), solids: Default::default(), solid_slot: None, solid_order: Default::default(), tile_pages: Default::default(), retired_solids: Vec::new(), browser: None, browser_kept: Default::default(), browser_tabs: HashMap::new(), browser_teach: HashMap::new(), browser_drive: HashMap::new(), kicad: None, kicad_loan: None, kicad_update: kicad_update::Update::from_env(), kicad_infos: HashMap::new(), kicad_closed: Default::default(), kicad_adrift_tried: Default::default(), host_sends: Default::default(), mgmt: Default::default(), detach: Default::default(), kicad_window: None, kicad_full: false, kicad_screen: false, solidcraft: None, solidcraft_infos: HashMap::new(), solidcraft_window: None, solidcraft_full: false, solidcraft_create_next: false, kicad_comments_seen: Default::default(), xprobe: Default::default(), rail_scroll: Default::default(), rail_last_lit: None, rail_pending: None, rail_at: None, rail_metric: None, focus_field: None, rename_was: None, bots_open: String::new(), plot_click: None, plot: Default::default(), dock: Default::default(), plots: Default::default(), picker_open: false, pick: Default::default(), panels: Default::default(), head: Default::default(), palette: Default::default(), find: Default::default(), focus: Default::default(), lightbox: None, draft_skills: Default::default(), suggest: Default::default(), popup_off: None, popup_shut: false, popup_fast: None, popup_seq: 0, fields: HashMap::new(), settings_focus: _cx.focus_handle(), focus_settings: false, settings_was_open: false, settings_ui: Default::default(), parsed: Default::default(), working_pulse: None, born: HashMap::new(), pages_read: Default::default(), shown_at: std::time::Instant::now(), images: Default::default(), ctx_img: None, ctx_save: None, ctx_field: None, img_poll: false, home_scroll: Default::default(), home_list: gpui::ListState::new(0, gpui::ListAlignment::Top, gpui::px(1200.)), home_list_key: String::new(), home_anchors: Default::default(), thread_feed: Default::default(), room_feed: Default::default(), swarm_feed: Default::default(), room_list: gpui::ListState::new(0, gpui::ListAlignment::Bottom, gpui::px(timeline::RUNWAY)).short_at_top(), room_list_key: String::new(), room_post_sigs: Vec::new(), swarm_list: gpui::ListState::new(0, gpui::ListAlignment::Bottom, gpui::px(timeline::RUNWAY)), swarm_list_key: String::new(), swarm_post_sigs: Vec::new(), await_draft: None, pending_draft: None, draft_timer: false, last_caret: 0, proposals: Default::default(), export10: Default::default(), export10_focus: _cx.focus_handle(), export10_was_open: false, studio: Default::default(), imp, devbar: None, devbar_confirm: None, ctx: None, scroll_logged: None, popup_ix: 0, popup_key: String::new(), popup_scroll: Default::default(),  held: Default::default(), hold_threads: vec![], hold_projects: vec![], root_focus: _cx.focus_handle(), side_focus: _cx.focus_handle(), side_hover: None, pane_scrolls: HashMap::new(), pane_over: None, pane_gen: 0, crew_open: false, crew_bounces: HashMap::new(), top_bounces: HashMap::new(), edit_after: None, rail_labels: Default::default(), plan_expanded: Default::default(), plan_revising: None }
+        Self { browser_reveal: Default::default(), lounge: None, page_refused: None, folder_waits: Default::default(), folded_orders: Default::default(), order_notes: Default::default(), nav: Default::default(), tile_menu: Default::default(), parts: Default::default(), side_force: false, side_shown: true, pending_notify_sub: None, pending_notify_ask: None, runs_at: Default::default(), hubbar: Default::default(), elsewhere: None, media_copy: Default::default(), offers: Default::default(), star: None, tm_notice: None, tm_shown: String::new(), gp_notice: None, term: term::Term::new(_cx.focus_handle()), pad: None, voice: Default::default(), streamer: Default::default(), setup: Default::default(), setup_focus: _cx.focus_handle(), keysheet: false, halt_open: Default::default(), kcomment: None, acct: Default::default(), ctx_open: false, usage_models_expanded: false, usage_spark_sel: None, usage_scroll: Default::default(), thread_context: Default::default(), ctx_chip: Default::default(), box_at: Default::default(), pick_slot: None, last_state: String::new(), kicad_shown: (false, String::new()), ask_inputs: HashMap::new(), attacher: attach::Attacher::new(target), drafts: drafts::Writer::start(drafts_path, saved), unsent, unsent_rooms, offsets: HashMap::new(), seeking: None, restore_ask: String::new(), delete_ask: String::new(), delete_sent: None, paging: None, paging_cursor: None, paging_error: None, paging_slow_armed: false, reg: Default::default(), projects: Default::default(), files: Default::default(), downloads: Default::default(), solids: Default::default(), solid_slot: None, solid_order: Default::default(), tile_pages: Default::default(), retired_solids: Vec::new(), browser: None, browser_kept: Default::default(), browser_tabs: HashMap::new(), browser_teach: HashMap::new(), browser_drive: HashMap::new(), kicad: None, kicad_loan: None, kicad_update: kicad_update::Update::from_env(), kicad_infos: HashMap::new(), kicad_closed: Default::default(), kicad_adrift_tried: Default::default(), host_sends: Default::default(), mgmt: Default::default(), detach: Default::default(), kicad_window: None, kicad_full: false, kicad_screen: false, solidcraft: None, solidcraft_infos: HashMap::new(), solidcraft_window: None, solidcraft_full: false, solidcraft_create_next: false, kicad_comments_seen: Default::default(), xprobe: Default::default(), rail_scroll: Default::default(), rail_last_lit: None, rail_pending: None, rail_at: None, rail_metric: None, focus_field: None, rename_was: None, bots_open: String::new(), plot_click: None, plot: Default::default(), dock: Default::default(), plots: Default::default(), picker_open: false, pick: Default::default(), panels: Default::default(), head: Default::default(), palette: Default::default(), find: Default::default(), focus: Default::default(), lightbox: None, draft_skills: Default::default(), suggest: Default::default(), popup_off: None, popup_shut: false, popup_fast: None, popup_seq: 0, fields: HashMap::new(), settings_focus: _cx.focus_handle(), focus_settings: false, settings_was_open: false, settings_ui: Default::default(), parsed: Default::default(), working_pulse: None, born: HashMap::new(), pages_read: Default::default(), shown_at: std::time::Instant::now(), images: Default::default(), ctx_img: None, ctx_save: None, ctx_field: None, img_poll: false, home_scroll: Default::default(), home_list: gpui::ListState::new(0, gpui::ListAlignment::Top, gpui::px(1200.)), home_list_key: String::new(), home_anchors: Default::default(), thread_feed: Default::default(), room_feed: Default::default(), swarm_feed: Default::default(), room_list: gpui::ListState::new(0, gpui::ListAlignment::Bottom, gpui::px(timeline::RUNWAY)).short_at_top(), room_list_key: String::new(), room_post_sigs: Vec::new(), swarm_list: gpui::ListState::new(0, gpui::ListAlignment::Bottom, gpui::px(timeline::RUNWAY)), swarm_list_key: String::new(), swarm_post_sigs: Vec::new(), await_draft: None, pending_draft: None, draft_timer: false, last_caret: 0, proposals: Default::default(), export10: Default::default(), export10_focus: _cx.focus_handle(), export10_was_open: false, studio: Default::default(), imp, devbar: None, devbar_confirm: None, ctx: None, scroll_logged: None, popup_ix: 0, popup_key: String::new(), popup_scroll: Default::default(),  held: Default::default(), hold_threads: vec![], hold_projects: vec![], root_focus: _cx.focus_handle(), side_focus: _cx.focus_handle(), side_hover: None, pane_scrolls: HashMap::new(), pane_over: None, pane_gen: 0, crew_open: false, crew_bounces: HashMap::new(), top_bounces: HashMap::new(), edit_after: None, rail_labels: Default::default(), plan_expanded: Default::default(), plan_revising: None }
     }
 }
 

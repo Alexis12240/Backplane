@@ -70,3 +70,16 @@ function pattern(english: string): RegExp {
   if (!re) patterns.set(english, re = new RegExp(`^${english.split(/(\{\w+\})/).map((s, i) => i % 2 ? `(?<${s.slice(1, -1)}>.+?)` : s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("")}$`, "s"));
   return re;
 }
+
+/** What became of an order's files, a line of the hub's with a name or a reason in it (native/host/src/settings/order.rs): which message of the English
+ *  catalog it is and the values in it, null for any other text. The longest message first: "… and 2 more." is also the shorter one's text. */
+export function orderNote(en: Record<string, string>, english: string): { key: string; vars: Record<string, string> } | null {
+  if (!english.startsWith("Not sent")) return null;
+  for (const [key, v] of Object.entries(en).filter(([k, v]) => k.startsWith("order.note.") && v.startsWith("Not sent") && v.includes("{")).sort((a, b) => b[1].length - a[1].length)) {
+    const names: string[] = [];
+    const re = v.split(/(\{[a-zA-Z0-9_]+\})/).map((x, i) => (i % 2 ? (names.push(x.slice(1, -1)), "(.+)") : x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))).join("");
+    const m = new RegExp(`^${re}$`, "s").exec(english);
+    if (m) return { key, vars: Object.fromEntries(names.map((n, i) => [n, m[i + 1]])) };
+  }
+  return null;
+}

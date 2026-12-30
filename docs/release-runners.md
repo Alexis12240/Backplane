@@ -1,72 +1,67 @@
-# Release builds on our machines
+# Self-hosted release runners
 
-0.16.0 on: release.yml's macOS and Windows jobs build on our own machines, through self-hosted runners that GitHub dispatches. GitHub's
-machines only build Linux (x64, arm64) and Android, which are quick and run in parallel, and run `publish` (ubuntu-latest), which signs manifest.json. The
-release key (`BACKPLANE_RELEASE_KEY`, `BACKPLANE_RELEASE_KEY_ID`), the Android keystore and the telemetry key (`BACKPLANE_TELEMETRY_KID`/`KEY`, baked into the
-hub on a tag push) are repo secrets only. A self-hosted job gets them from GitHub just as a hosted one does, so a hub built on the mini or on bp-win is the
-same hub that GitHub would build.
+`release.yml` can build desktop and Android artifacts on opt-in self-hosted runners configured via repository variables. GitHub-hosted runners always handle `linux-arm64` (`ubuntu-22.04-arm`) and `publish` (`ubuntu-latest`), which signs `manifest.json`. Repository secrets (the release signing key, Android keystore, and telemetry credentials) are injected by GitHub into self-hosted jobs the same way as GitHub-hosted jobs, so release artifacts built on self-hosted runners match GitHub-hosted ones.
 
-## Routing (repo variables)
+## Routing (repository variables)
 
-| variable | jobs | value | unset |
+| variable | jobs | self-hosted role | unset (default) |
 | --- | --- | --- | --- |
-| `RELEASE_MAC_RUNNER` | build and smoke darwin-arm64 | `bp-mac` (the Mac mini, `~/bp-runner`) | macos-latest |
-| `RELEASE_WIN_RUNNER` | build and smoke windows-x64 | `bp-win-nightly` (bp-win, `C:\actions-runner`) | windows-latest |
-| | build windows-x64 (not a nightly) | `bp-winbuild-release` (bp-winbuild, 32 cores; `release-dispatch.sh` starts it under `winbuild-vm`) | windows-latest |
-| `RELEASE_LINUX_RUNNER` | build linux-x64 | `bp-linux-release` (an ubuntu:22.04 container, `scripts/ci-linux/up.sh`, on the Boat box named in `~/.config/bp-ci/linux-box`) | ubuntu-22.04 |
+| `RELEASE_MAC_RUNNER` | build darwin-arm64 | macOS release runner label (e.g. `bp-mac`) | `macos-latest` |
+| `RELEASE_MAC_SMOKE_RUNNER` | smoke darwin-arm64 | macOS GUI smoke runner label (e.g. `bp-mac-smoke`) | `macos-latest` |
+| `RELEASE_LINUX_RUNNER` | build linux-x64 | Linux release runner label (e.g. `bp-linux-release`, `ubuntu:22.04` container for glibc 2.35 parity) | `ubuntu-22.04` |
+| `RELEASE_LINUX_SMOKE_RUNNER` | smoke linux-x64 | Linux smoke runner label (e.g. `bp-linux-release`) | `ubuntu-22.04` |
+| `RELEASE_ANDROID_RUNNER` | build android | Android release runner label (e.g. `bp-android-release`) | `ubuntu-latest` |
+| `RELEASE_WIN_RUNNER` | build windows-x64 | Windows release runner label (e.g. `bp-win-release`, or release-only fallback `bp-winbuild-release`) | `windows-latest` |
+| `RELEASE_WIN_SMOKE_RUNNER` | smoke windows-x64 | Windows GUI smoke runner label (e.g. `bp-win-smoke` or `bp-win-nightly`) | `windows-latest` |
 
-A `RELEASE_*` variable applies to every run while it is set: tags, dry runs and nightlies. It comes ahead of the `NIGHTLY_*` ones (docs/nightly.md), which
-apply only to nightlies. linux-x64 (ubuntu-22.04, so the archive keeps glibc 2.35), linux-arm64 (ubuntu-22.04-arm; we have no ARM machine) and android
-(ubuntu-latest) always run on GitHub's images. **The variables are set only while a release uses them.** Set them before a dry run or a tag push, and delete
-them once its jobs are done:
+A `RELEASE_*` variable applies to every `release.yml` run while set: tags, dry runs, and nightlies (except `RELEASE_WIN_RUNNER=bp-winbuild-release`, which nightlies skip because that fallback role is release-only). `RELEASE_*` variables take precedence over `NIGHTLY_*` variables ([nightly.md](nightly.md)), which apply only to nightlies. `linux-arm64` (`ubuntu-22.04-arm`) always runs on GitHub-hosted infrastructure.
 
-    gh variable set RELEASE_MAC_RUNNER -b bp-mac -R BackplaneWorks/Backplane
-    gh variable set RELEASE_WIN_RUNNER -b bp-win-nightly -R BackplaneWorks/Backplane
-    gh variable delete RELEASE_MAC_RUNNER -R BackplaneWorks/Backplane; gh variable delete RELEASE_WIN_RUNNER -R BackplaneWorks/Backplane
+**Set variables only while a release window is active.** If a variable is set while its runner is offline, GitHub queues the job for up to 24 hours instead of falling back to GitHub-hosted runners. Delete the variables once the run completes:
 
-If a variable is set and its runner is offline, the job waits in the queue (up to 24 hours) and never falls back to GitHub. Start the machine and its runner first.
+```sh
+gh variable set RELEASE_MAC_RUNNER -b <mac-label> -R BackplaneWorks/Backplane
+gh variable set RELEASE_LINUX_RUNNER -b bp-linux-release -R BackplaneWorks/Backplane
+gh variable set RELEASE_ANDROID_RUNNER -b bp-android-release -R BackplaneWorks/Backplane
+gh variable set RELEASE_WIN_RUNNER -b <win-label> -R BackplaneWorks/Backplane
 
-Run a release through `scripts/release-dispatch.sh dispatch` (a dry run) or `watch RUN_ID` (a tag push): GitHub cannot start a deallocated VM or the
-mini's runner, and the script brings each named machine up under its lock and stops it after. Check first with
-`gh api repos/BackplaneWorks/Backplane/actions/runners`; on 2026-11-19 all four runners were offline, as they are between releases.
+# After the run completes:
+for v in RELEASE_MAC_RUNNER RELEASE_MAC_SMOKE_RUNNER RELEASE_LINUX_RUNNER RELEASE_LINUX_SMOKE_RUNNER RELEASE_ANDROID_RUNNER RELEASE_WIN_RUNNER RELEASE_WIN_SMOKE_RUNNER; do
+  gh variable delete "$v" -R BackplaneWorks/Backplane 2>/dev/null || true
+done
+```
 
-Pre-merge gates never run on these runners (the guards below refuse pull requests, and `ci.yml` from main too: a runner that builds what ships
-shares nothing with CI, [ci.md](ci.md)). The merge gate stays a script on our machines: `scripts/land.sh` on the
-desktop, `scripts/mac-build.sh` on the mini, `scripts/winbuild-kicad.sh` on bp-winbuild (AGENTS.md, "Builds and gates").
+## Dispatching runs (`scripts/release-dispatch.sh`)
 
-## Every release runner refuses all but the release and the nightly
+GitHub Actions cannot wake on-demand local runners or deallocated cloud VMs. Run a release through `scripts/release-dispatch.sh dispatch` (manual dry run) or `scripts/release-dispatch.sh watch RUN_ID` (tag push or nightly). The script reads the active `RELEASE_*_RUNNER` repository variables, loads private host/service/directory mappings from the local out-of-repo file `~/.config/bp-ci/runners.env` (override with `BP_CI_RUNNERS_CONF`), brings each required runner up under its local lock, waits for the workflow to finish, stops the runners, and exits non-zero if the workflow or [telemetry gate](release-playbook.md#telemetry-is-required-for-publication) fails.
 
-A runner has roles (`runner-guard.roles` beside its guard). The runners on this page have `release` and `nightly`, which is also what a runner
-without a roles file has; the CI fleet (`ci`) and the Mac's signing runner (`release nightly testflight`) are in [ci.md](ci.md). The rules below
-are those two roles'.
+Check registered runners with `gh api repos/BackplaneWorks/Backplane/actions/runners`; on-demand release runners stay offline between runs.
 
-This repo is public. A fork's pull request runs its own copy of the workflows, so it can name any runner's label. The org is on GitHub Free, so runner
-groups can't be limited to workflows. Each runner therefore has a job-started hook (`ACTIONS_RUNNER_HOOK_JOB_STARTED` in its `.env`). The hook lives on the
-machine, so no workflow or pull request can change it. A non-zero exit fails the job before any of its steps runs. It allows only these jobs from
-`BackplaneWorks/Backplane`, judged by `GITHUB_WORKFLOW_REF` and `GITHUB_EVENT_NAME`:
+Pre-merge gates never run on release runners (the runner guards refuse pull requests and `ci.yml` runs: release runners share no accounts, checkouts, or caches with CI; see [ci.md](ci.md)).
+
+## Runner guard security model
+
+Every self-hosted runner installs a job-started hook (`ACTIONS_RUNNER_HOOK_JOB_STARTED` in its `.env`) that lives on the runner host outside the repository, where no workflow or pull request can modify it. A non-zero exit fails the job before any step runs.
+
+A runner's allowed roles live in `runner-guard.roles` beside the hook script (when absent, the default is `release nightly`; CI and signing runners are documented in [ci.md](ci.md)). Because this repository is public and a fork's pull request runs its own copy of workflows, the guard enforces `GITHUB_REPOSITORY`, `GITHUB_WORKFLOW_REF`, and `GITHUB_EVENT_NAME` directly:
 
 | workflow ref | event |
 | --- | --- |
-| `.github/workflows/nightly.yml@refs/heads/main` | schedule, workflow_dispatch (it calls release.yml; the ref stays nightly.yml's) |
-| `.github/workflows/release.yml@refs/tags/v…` | push (a tag release) |
-| `.github/workflows/release.yml@refs/heads/main` | workflow_dispatch (a dry run) |
-| `.github/workflows/release.yml@refs/heads/release/<name>` | workflow_dispatch (a release-branch dry run; dispatch needs write access, the same trust as main) |
+| `.github/workflows/nightly.yml@refs/heads/main` | `schedule`, `workflow_dispatch` (calls `release.yml`; ref remains `nightly.yml`) |
+| `.github/workflows/release.yml@refs/tags/v…` | `push` (tag release) |
+| `.github/workflows/release.yml@refs/heads/main` | `workflow_dispatch` (dry run) |
+| `.github/workflows/release.yml@refs/heads/release/<name>` | `workflow_dispatch` (release-branch dry run; dispatch requires write access) |
 
-It refuses everything else: pull_request and pull_request_target (whatever their branch), other workflows, other branches, a ref with anything but
-`[A-Za-z0-9._/@-]` in it. The rules live in `scripts/runner-guard.sh` (macOS: copied to `~/bp-runner/runner-guard.sh`) and in `scripts/runner-guard.ps1`
-(bp-win: `C:\actions-runner\runner-guard.ps1`). Change both together and copy them back to the machines. Check one by hand with
-`env -i GITHUB_REPOSITORY=BackplaneWorks/Backplane GITHUB_EVENT_NAME=pull_request GITHUB_WORKFLOW_REF=BackplaneWorks/Backplane/.github/workflows/release.yml@refs/pull/1/merge sh scripts/runner-guard.sh`
-(this must exit 1).
+Everything else is refused: `pull_request`, `pull_request_target`, other workflows, other branches, or any ref containing characters outside `[A-Za-z0-9._/@-]`. The rules live in `scripts/runner-guard.sh` (Linux/macOS) and `scripts/runner-guard.ps1` (Windows). Update both together and re-deploy them to runner hosts. Verify locally:
 
-## The machines
+```sh
+env -i GITHUB_REPOSITORY=BackplaneWorks/Backplane GITHUB_EVENT_NAME=pull_request \
+  GITHUB_WORKFLOW_REF=BackplaneWorks/Backplane/.github/workflows/release.yml@refs/pull/1/merge \
+  sh scripts/runner-guard.sh   # must exit 1
+```
 
-**bp-win** (Azure VM, 4 vCPU, 16 GB). Runner `bp-win` (label `bp-win-nightly`) in `C:\actions-runner`, started at logon by the scheduled task
-`GitHubActionsRunner`. The VM is deallocated every day at 07:00 UTC (its DevTestLab auto-shutdown), and by its idle watchdog after 30 minutes with nothing running: no ssh, RDP, session-agent or runner job, no GUI test process (Backplane, KiCad, python), no copy, nothing new under `C:\bp`, no hold, and the desktop holds it while `bp-win-ui` is held ([winbuild-vm.md](winbuild-vm.md)); start it with `az vm start -g BP-WIN-RG -n bp-win` and give it a minute. For a release window whose Windows jobs it takes, hold it: `scripts/winvm/winvm-hold.sh bp-win 6h`. Windows KiCad builds no longer run here: they run on bp-winbuild. Its Windows
-Update active hours are 05:00 to 23:00 UTC: outside them an update can restart it mid-build, as one nightly found. The job then fails, and its run is started
-again. It has no Chocolatey; the build takes CMake and Ninja from Visual Studio, and Git's `usr\bin` goes ahead of System32 (release.yml).
+## Platform runner notes
 
-**The Mac mini** (hs-mac-mini, macOS 26). Runner `bp-mac-mini` (label `bp-mac`) in `~/bp-runner`. It is **not** a service: start it with `./run.sh` only while
-holding the `mac-heavy` lock, and stop it once the release's darwin jobs are done. Its `.env` gives it a home of its own (`HOME`, `RUSTUP_HOME`,
-`CARGO_HOME` inside the folder), `BACKPLANE_KICAD_NO_SYSTEM=1`, its own `KICAD_CONFIG_HOME` and `KICAD_DOCUMENTS_HOME`, and the `HOMEBREW_NO_*` variables, so
-a build never reads or changes the person's settings. A build needs 15 to 20 GB free; check `df -h ~` first. The macOS floor check in the build (every
-Mach-O at macOS 13.0 or lower) keeps a build on macOS 26 installable on older Macs.
+- **Linux x64 (`bp-linux-release`)**: runs inside an `ubuntu:22.04` Docker container (`scripts/ci-linux/up.sh`) with a persistent runner-home volume and read-only guard mount (`/opt/bp/runner-guard.sh`) so Linux release archives preserve glibc 2.35 compatibility.
+- **macOS arm64 (`bp-mac` / `bp-mac-smoke`)**: runs on a macOS host with isolated `HOME`, `RUSTUP_HOME`, `CARGO_HOME`, `SCCACHE_DIR`, `BACKPLANE_KICAD_NO_SYSTEM=1`, `KICAD_CONFIG_HOME`, `KICAD_DOCUMENTS_HOME`, and `HOMEBREW_NO_*` in the runner `.env`. The build enforces the macOS 13.0 deployment floor on every Mach-O binary. Ensure at least 15–20 GB free disk space before a build.
+- **Android (`bp-android-release`)**: runs on a Linux host with the Android SDK and `runner-guard.sh` configured in its runner `.env`.
+- **Windows x64 (`bp-win-release` / `bp-win-smoke`, optional cloud VM fallback `bp-winbuild-release` / `bp-win-nightly`)**: runs on a Windows host with Visual Studio Build Tools, Windows SDK (`fxc.exe`), Python 3, isolated Rust/sccache directories, and `runner-guard.ps1` (plus `runner-guard.release-only` on release-only fallback VMs). Keep cloud fallback VMs deallocated when idle ([winbuild-vm.md](winbuild-vm.md)).

@@ -212,6 +212,12 @@ pub(crate) fn release_hot_packed() {
     drop(entries);
 }
 
+#[cfg(test)]
+pub(crate) fn hot_packed_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn hot_packed_contains(data: &Arc<[u8]>) -> bool {
     let g = HOT_PACKED.lock().unwrap_or_else(|e| e.into_inner());
     let key = Arc::downgrade(data);
@@ -603,6 +609,19 @@ impl DeferredPack {
             p.bytes()
         } else {
             self.bytes.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    #[inline]
+    fn packed_budget_bytes(&self) -> usize {
+        if let Some(p) = self.packed.get() {
+            p.bytes()
+        } else {
+            let est = self.bytes.load(std::sync::atomic::Ordering::Relaxed);
+            // Typical JSON timelines deflate 5x-10x; estimate 4x while pending so large active
+            // threads are admitted without violating RSS bounds, then switch to exact deflated
+            // bytes as soon as `finish()` completes.
+            (est / 4).max(est.min(1024))
         }
     }
 }
@@ -1021,11 +1040,23 @@ impl Packed {
             Self::Pending(d) => d.bytes(),
         }
     }
+
+    /// Cache-budget byte weight: exact deflated bytes for `Deflated` and finished `Pending`,
+    /// or a conservative deflated estimate (`est / 4`) while a `Pending` deflate is still in flight.
+    #[inline]
+    pub fn packed_budget_bytes(&self) -> usize {
+        match self {
+            Self::Small(v) => crate::json_budget::weight(v),
+            Self::Deflated(data, ids, _, _) => data.len() + ids.as_ref().map_or(0, |v| v.len() * 8),
+            Self::Pending(d) => d.packed_budget_bytes(),
+        }
+    }
 }
 
 #[cfg(test)]
 #[test]
 fn packed_round_trip_preserves_order_and_unicode() {
+    let _hot_guard = hot_packed_test_lock();
     assert!(std::mem::size_of::<Packed>() <= std::mem::size_of::<serde_json::Value>());
     let value = serde_json::json!({"z":["🧩".repeat(4096), 1.25], "a":null});
     let packed = Packed::from(value.clone());

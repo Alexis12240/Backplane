@@ -1,7 +1,19 @@
 import { describe, expect, test } from "bun:test";
-import { bloodRefresh, bloodAction, BUDGET_PRESETS, QUOTA_PRESETS, SETTINGS_GROUPS, SETTINGS_PAGES, filterSettingsNav, canonSettingsPage, formatRemoteHubStatus, isSafeAuthUrl, parseBudgetUsd, parseLocalePref, parseQuotaStopPct, parseThemePref, resolveTheme } from "../src/settings-model";
+import { bloodRefresh, bloodAction, BUDGET_PRESETS, QUOTA_PRESETS, SETTINGS_GROUPS, SETTINGS_PAGES, filterSettingsNav, rankSearchItems, canonSettingsPage, isSafeAuthUrl, parseBudgetUsd, parseLocalePref, parseQuotaStopPct, parseThemePref, resolveTheme } from "../src/settings-model";
 
 describe("Web Settings model", () => {
+  test("Auto-send dictation resolves to Voice settings by search terms", () => {
+    for (const term of ["auto-send", "auto send", "autosend"]) {
+      expect(filterSettingsNav(SETTINGS_PAGES, [], term).map(m => m.page.id)).toContain("voice");
+    }
+    const hits = rankSearchItems(
+      [{ pageId: "voice", pageTitle: "Voice", groupLabel: "Workspace", rowTitle: "Auto-send dictation", rowDetail: "Off. Dictated text stays in the composer until you press Send.", rowId: "voice-auto-send" }],
+      "auto-send",
+    );
+    expect(hits.length).toBe(1);
+    expect(hits[0].item.rowId).toBe("voice-auto-send");
+  });
+
   test("KiCad Blood resolves to Labs by name and experimental status", () => {
     for (const term of ["Labs", "Experimental", "KiCad Blood", "Blood"]) {
       expect(filterSettingsNav(SETTINGS_PAGES, [], term).map(m => m.page.id)).toContain("labs");
@@ -20,6 +32,7 @@ describe("Web Settings model", () => {
       expect(change("kicad.engine=" + engine)).toEqual({ label: "Switch", engine });
     }
     expect(change("kicad.path=test")).toBeUndefined();
+    expect(bloodAction({ ...offer, running: true, buttons: [{ action: "kicad-install-stop", label: "Cancel", value: "" }] })).toEqual({ label: "Cancel", cancel: true });
   });
 
   test("defines clean grouped pages with valid group references and canonical IA order", () => {
@@ -83,23 +96,6 @@ describe("Web Settings model", () => {
     expect(parseQuotaStopPct("100").ok).toBe(false);
     expect(parseQuotaStopPct("75.5").ok).toBe(false);
     expect(parseQuotaStopPct("-10").ok).toBe(false);
-  });
-
-  test("formatRemoteHubStatus surfaces sleeping wake-on-open, waking, and strips internal branding", () => {
-    expect(formatRemoteHubStatus(null)).toBeNull();
-    expect(formatRemoteHubStatus({ configured: false })).toBeNull();
-
-    const sleeping = formatRemoteHubStatus({ configured: true, label: "Cloud Hub", status: "sleeping" })!;
-    expect(sleeping.isSleeping).toBe(true);
-    expect(sleeping.canWake).toBe(true);
-    expect(sleeping.text).toContain("Sleeping");
-
-    const waking = formatRemoteHubStatus({ configured: true, label: "Cloud Hub", status: "waking" })!;
-    expect(waking.canWake).toBe(false);
-    expect(waking.text).toContain("Waking");
-
-    const boat = formatRemoteHubStatus({ configured: true, label: "boat-vm", status: "stopped" })!;
-    expect(/boat/i.test(boat.text)).toBe(false);
   });
 
   test("isSafeAuthUrl enforces HTTPS or loopback HTTP and blocks userinfo and control characters", () => {

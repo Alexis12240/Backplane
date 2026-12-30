@@ -2,7 +2,7 @@
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore virtual module injected by web/build.ts
 import { CATALOGS } from "virtual:i18n";
-import { interpolate, read, silentFolder } from "./i18n-format";
+import { interpolate, orderNote, read, silentFolder } from "./i18n-format";
 
 let currentLocale = detectLocale();
 const localeListeners = new Set<(locale: string) => void>();
@@ -72,12 +72,21 @@ export function trs(english: string): string {
   const parts = /^Parts not checked: (.+?), (\d+) of (\d+) lines\. This matters only if the fab places the parts\.$/.exec(english);
   const why = parts && ({ "the service did not answer": "silent", "the service is busy": "busy", "the service refused": "refused", "the service did not answer in time": "late" } as Record<string, string>)[parts[1]];
   if (parts && why) return t(`review.parts.${why}`, english, { n: parts[2], of: parts[3] });
+  const note = orderNote(CATALOGS.en || {}, english);
+  if (note) return t(note.key, english, note.vars);
   const said = read(english, SAID);
   if (said) return t(said.key, english, said.vars);
   return folderSilent(english) ?? english;
 }
 /** The hub's words on a board's calculations (native/host/src/kicad/copper.rs, thermal.rs); of two that fit, the longer comes first. */
 const SAID = Object.entries((CATALOGS.en ?? {}) as Record<string, string>).filter(([k]) => k.startsWith("kicad.said.")).sort((a, b) => b[1].length - a[1].length);
+
+/** The hub's answer to a request its browser policy refuses (native/host/src/data/webpolicy.rs). */
+export const NOT_FOR_BROWSER = "not allowed for browser";
+/** What the person reads for it, and where a control would only be refused. */
+export function refusedLine(): string {
+  return t("web.refused", "Not available in a browser. Use the desktop app.");
+}
 
 /** The hub's words for a project's folder that does not answer (its drive is gone), in the person's language; null for any other text. */
 export function folderSilent(english: string): string | null {

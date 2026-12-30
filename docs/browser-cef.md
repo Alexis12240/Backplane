@@ -22,8 +22,19 @@ Default builds do not have it; the Browser tab then shows the hub's JPEG frames 
 - **Agent**: CEF's DevTools port is on loopback (`BACKPLANE_CEF_CDP_PORT`, else a free port). The client sends the hub `bots.browser {op:"attach", endpoint, urls, active}`;
   the hub (`term/driver.rs`) passes it to its browser helper (`tools/browser`, op `attach`: `connectOverCDP` to the loopback endpoint) which makes that page the
   owner's active page, so `preview_*` act on what the person sees. Only loopback endpoints are accepted. The first mouse/key input takes the page over
-  (`op:"takeover"`: the agent's calls are refused with "The person has the browser…"); the toolbar's "Hand back" sends `handback`.
+  (`op:"takeover"`, said again every 2 s at most while they go on: the agent's calls wait, and are refused after 45 s); the hub hands it back 20 s after
+  the last input, or when the person sends a message or answers a question in the thread (`docs/browser-native.md`).
   The attach path assumes the client and hub share a machine (loopback).
+- **Whose page it shows** — A window reuses its Browser for that owner. When a new pane finds a live tab in
+  `browser.tabs.<owner>`, it shows the hub's interactive frames for that exact tab, keeping form state and sibling tabs.
+  Without a live tab in the cache, the first CEF tab starts at the parked address or `about:blank`. Its automatic
+  attach asks for `preferLive`. If the agent already has a page or navigation in progress, the helper returns its
+  tab list and the client switches to those frames. Otherwise the helper opens the owner's last address or configured
+  start page. Explicit new tabs and tab switches still select the requested DevTools `target`. When a helper restarts,
+  the desktop can attach its own page again (`again`).
+- **Opening by itself**: `shown` in the tabs info is when an agent last showed the page. A window that comes to the thread after that opens its Browser once
+  for each show, except where the person left it (`screens/browser_reveal.rs`; the web client has the same rule in `web/src/browser-reveal.ts`). A waiting
+  question's card has **Open Browser** while a page is open and not on show.
 - **Hub presenter**: the Rust hub's viewer panel now accepts kind `browser` (`present/viewer.rs`), which was missing, so the tab could not be opened.
 - **Test**: `test/cef/cef_e2e.sh CLIENT HUB` (private Xvfb + i3, local hub, stand-in agent, local page; real XTest mouse/keys via `xinput.py`; CDP; the agent through
   the hub's MCP `preview_evaluate`). Script steps: `{"cef":{"goto":url|"back"|"forward":true|"click":[x,y]|"type":text|"handback":true|"report":true}}`.
@@ -41,8 +52,7 @@ Default builds do not have it; the Browser tab then shows the hub's JPEG frames 
   the archive's own `libcef.so` with `LD_LIBRARY_PATH` unset. It also rejects unstripped CEF, SwiftShader and Vulkan libraries and loose copies of
   the JetBrains Mono and Noto Sans CJK JP fonts embedded in the Linux client.
 
-Not done / known limits: remote JPEG frames for attached pages (`--jpeg-dir` screencast skips them, so web/phone viewers do not mirror the embedded page);
-the first click is not swallowed (it both takes over and reaches the page); no downloads/file dialogs/drag-and-drop; only `window.open` popups that CEF reports to
+Known limits include the following. The first click is not swallowed (it both takes over and reaches the page); no downloads/file dialogs/drag-and-drop; only `window.open` popups that CEF reports to
 `on_before_popup` become tabs (script popups lose their opener); teach-mode recording is not wired to native clicks; GPU path untested (Xvfb software).
 
 **Layout**: CEF reads `icudtl.dat`, the paks and the snapshot from the directory `libcef.so` was loaded from (the link's own directory, not its target's). A missing file is a

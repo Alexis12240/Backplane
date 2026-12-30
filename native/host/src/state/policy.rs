@@ -52,7 +52,7 @@ pub fn lean_keeps(k: &str) -> bool {
     if ["voice.engine", "voice.model", "voice.device"].contains(&k) || k.starts_with("voice.e.") || k.starts_with("voice.l.") { return true }
     // The page's other switches and choices (voice/always.rs, eot.rs, cmds.rs): a word, a number or a line the person typed. Each by its name, never `voice.` as a whole: a key or a record
     // that grows must not come in with them. Without them the page said Always on is Off while the microphone was open, and its switch could only turn it on again.
-    if ["voice.always", "voice.always.words", "voice.always.ms", "voice.always.speaker", "voice.always.pause.call", "voice.always.pause.lock", "voice.always.pause.away", "voice.always.target", "voice.always.ignore",
+    if ["voice.auto_send", "voice.always", "voice.always.words", "voice.always.ms", "voice.always.speaker", "voice.always.pause.call", "voice.always.pause.lock", "voice.always.pause.away", "voice.always.target", "voice.always.ignore",
         "voice.eot", "voice.eot.jev", "voice.eot.model", "voice.eot.threshold", "voice.eot.learned",
         "voice.cmd.send", "voice.cmd.scratch", "voice.cmd.newline", "voice.cmd.cancel", "voice.cmd.auto"].contains(&k) { return true }
     // Three more choices of one word each (present/settings.rs, agents/quota.rs, present/design_mode.rs): the tray icon, the subagents' effort, what opens a design. Without them
@@ -307,6 +307,7 @@ pub struct Policy {
     passive: AtomicBool,
     no_outward: AtomicBool,
     enrich_rev: std::sync::atomic::AtomicU64,
+    bots_meta_rev: std::sync::atomic::AtomicU64,
     sidebar_rev: std::sync::atomic::AtomicU64,
     jump_rev: std::sync::atomic::AtomicU64,
     state_rev: std::sync::atomic::AtomicU64,
@@ -324,6 +325,7 @@ impl Policy {
             passive: AtomicBool::new(std::env::var("BACKPLANE_PASSIVE").map_or(false, |v| v == "1")),
             no_outward: AtomicBool::new(false),
             enrich_rev: std::sync::atomic::AtomicU64::new(0),
+            bots_meta_rev: std::sync::atomic::AtomicU64::new(0),
             sidebar_rev: std::sync::atomic::AtomicU64::new(0),
             jump_rev: std::sync::atomic::AtomicU64::new(0),
             state_rev: std::sync::atomic::AtomicU64::new(0),
@@ -341,9 +343,11 @@ impl Policy {
         self.join_rev.store(st.join_rev, Ordering::Release);
         self.proj_usage_rev.store(st.proj_usage_rev, Ordering::Release);
         self.enrich_rev.store(st.enrich_rev.wrapping_add(1), Ordering::Release);
+        self.bots_meta_rev.store(st.bots_meta_rev.wrapping_add(1), Ordering::Release);
     }
     fn clear_revs(&self) {
         self.enrich_rev.store(0, Ordering::Release);
+        self.bots_meta_rev.store(0, Ordering::Release);
         self.sidebar_rev.store(0, Ordering::Release);
         self.jump_rev.store(0, Ordering::Release);
         self.state_rev.store(0, Ordering::Release);
@@ -352,6 +356,9 @@ impl Policy {
     }
     /// Lock-free revision counter for `view.enrich` caching (0 while booting, non-zero once booted and bumped on enrich-affecting events).
     pub fn enrich_rev(&self) -> u64 { self.enrich_rev.load(Ordering::Acquire) }
+    /// Tightly-scoped lock-free revision counter for `bots::api::view_meta` (0 while booting; bumped only on
+    /// `BotSet`, `BotDeleted`, `UberSet`, `UberOp`, `uber.bot`, `uber.uid`, and `uber.r.*.memx:*`).
+    pub fn bots_meta_rev(&self) -> u64 { self.bots_meta_rev.load(Ordering::Acquire) }
     /// Lock-free `(sidebar_rev, jump_rev, state_rev)` snapshot (`None` while booting or resyncing).
     pub fn state_revs(&self) -> Option<(u64, u64, u64)> {
         if !self.booted.load(Ordering::Acquire) { return None }

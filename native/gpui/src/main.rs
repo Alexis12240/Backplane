@@ -11,6 +11,7 @@ mod delta;
 mod json_budget;
 mod hub;
 mod reconnect;
+mod presses;
 mod i18n;
 #[cfg(test)]
 mod i18n_scan;
@@ -49,6 +50,7 @@ mod approval_cards_view;
 mod viewers;
 mod theme;
 mod wire;
+mod whose;
 /// The bots' cats (which look a name gives, Different cat, the fur's tint), shared by path with the hub, so a name gives one cat on both.
 #[allow(dead_code)]
 #[path = "../../host/src/bots/cat.rs"]
@@ -86,6 +88,8 @@ impl Backplane {
     pub(crate) fn view_show(&mut self,thread:&str,kind:&str,path:&str,token:&str,cx:&mut Context<Self>){
         if !(self.selected==thread||self.selected.ends_with(&format!("|{thread}"))||thread.is_empty()) {return}
         let Some(cmd)=screens::viewer::show_command(&self.data["thread"]["viewer"],kind,path,token) else {return};
+        // a Browser the person left in this thread stays shut (screens/browser_reveal.rs)
+        if kind=="browser" {if self.screens.browser_reveal.left(&screens::browser_owner(&self.data,&self.selected)) || !self.browser_ask() {return}} else {self.screens.browser_reveal.agent_moved();}
         let _=self.tx.try_send(cmd); cx.notify();
     }
     /// An agent's viewer_show named the KiCad frame the embedded pane is to show (the hub saw it show another: the person's strip tab;
@@ -270,6 +274,12 @@ impl Backplane {
                 return;
             },
             Event::Plot(b)=>self.plot_received(b,cx),
+            #[cfg(feature="cef")]
+            Event::Answer(id,reply) if id>>48==0x6273=>{
+                for (_,page) in self.screens.browser.iter().chain(&self.screens.browser_kept) {
+                    page.update(cx,|p,cx|p.first_answer(id,&reply,cx));
+                }
+            },
             Event::Answer(id,reply) if id>>48==0x6272=>{
                 if let Some((_,page))=&self.screens.browser { page.update(cx,|p,cx|p.context_answer(id,&reply,cx)); }
             },
@@ -342,6 +352,8 @@ impl Backplane {
             Event::Data(tag, v) if tag == "dock-watch" => self.dock_watch(&v, cx),
             Event::Data(tag,v) if tag==streamer::TAG => self.streamer_ids(&v,cx),
             Event::Data(tag,v) if tag=="hubupd" => { if self.hub_upd_ready && selfupdate::hub_said(&v) { self.app_check(cx); } cx.notify(); }
+            // a press that was given up (presses.rs): in Settings where the person looks, else over the message box
+            Event::Data(tag,text) if tag=="press-lost" =>{let text=text.as_str().unwrap_or("").to_string();eprintln!("GPUI_LOG {}",serde_json::json!({"press_lost":text}));if screens::settings::is_open(self){self.screens.settings_ui.in_flight.on_refused();self.screens.settings_ui.refused=Some(text);}else{self.note=text;}self.ui_epoch+=1;cx.notify();},
             Event::Data(tag,v) if tag=="names" => { screens::xprobe::got_names(self,&v); cx.notify(); }
             Event::Data(tag,v) if tag=="xsel" => { screens::xprobe::got_select(self,&v); screens::mgmt_models::look(self,&v["result"]["look"],cx); cx.notify(); }
             Event::Data(tag,v) if tag=="power-map" => { screens::netmap::got(self,&v); self.ui_epoch+=1; cx.notify(); }
@@ -417,7 +429,7 @@ impl Backplane {
             // the first message of a thread a page's Send made: refused, the text comes back (never merged) and the error shows; taken, it is done
             Event::Rpc("first-message",ok,why)=>{ let text=self.screens.projects.sending.take(); if !ok { self.screens.projects.refused=why; if let Some(t)=text { let now=self.input.read(cx).content.to_string(); if let Some(t)=screens::projects::give_back(t,&now,&mut self.screens.projects.restore) { self.input.update(cx,|i,cx|i.set(t,cx)); } } } cx.notify(); },
             Event::Term(key,pid,b,reset,state)=>self.term_frame(&key,pid,&b,reset,state,cx),
-            Event::Hello=>{if self.to_moved_build(cx){return}screens::desk::reset();self.hub_upd_ready=true;self.ask_hub_update(cx);self.streamer_hello(cx);screens::enterprise::refresh_status(self);let was=std::mem::replace(&mut self.had_hello,true);self.term_rejoin(cx);if was{self.kicad_rejoin(cx);self.solidcraft_rejoin(cx);/* the viewer's state again on the new connection (whose page holds KiCad: Follow agent, kicad/follow.rs) */self.screens.last_state.clear();screens::plotview::report_state(self);}{let key=self.screens.offers.on_home.clone().or_else(||self.hubs.first().map(|h|h.key.clone())).unwrap_or_default();let others=hubs::others(&self.hubs,&key);self.screens.unsent_rooms.others=others.clone();self.screens.unsent.others=others;}self.screens.unsent.live=true;self.send_unsent();self.sync_unsent_bubbles();self.screens.unsent_rooms.live=true;self.room_posts_changed(cx);},
+            Event::Hello=>{if self.to_moved_build(cx){return}self.screens.plot.reset_sheet_gens();screens::desk::reset();self.hub_upd_ready=true;self.ask_hub_update(cx);self.streamer_hello(cx);screens::enterprise::refresh_status(self);let was=std::mem::replace(&mut self.had_hello,true);self.term_rejoin(cx);if was{self.kicad_rejoin(cx);self.solidcraft_rejoin(cx);/* the viewer's state again on the new connection (whose page holds KiCad: Follow agent, kicad/follow.rs) */self.screens.last_state.clear();screens::plotview::report_state(self);}{let key=self.screens.offers.on_home.clone().or_else(||self.hubs.first().map(|h|h.key.clone())).unwrap_or_default();let others=hubs::others(&self.hubs,&key);self.screens.unsent_rooms.others=others.clone();self.screens.unsent.others=others;}self.screens.unsent.live=true;self.send_unsent();self.sync_unsent_bubbles();self.screens.unsent_rooms.live=true;self.room_posts_changed(cx);},
             Event::Star(v)=>self.star_offer(&v,cx),
             Event::TmNotice(v)=>self.tm_notice(&v,cx),
             Event::GpNotice(v)=>self.gp_notice(&v,cx),
@@ -437,7 +449,7 @@ impl Backplane {
             Event::PlotTooBig(n)=>self.screens.plot.too_big(n),
             Event::Refs(r)=>{ if r.get("resolved").is_some() { screens::histbar::resolved(self,&r,cx); } else { let hist=&mut self.screens.plots[0].hist; hist.refs_why=screens::histbar::refs_why(&r); hist.refs=if hist.refs_why.is_empty() {screens::plot::refs_of(&r)} else {None}; } cx.notify(); }
             Event::Steps(r)=>{ self.screens.plots[0].hist.steps=screens::histbar::steps_of(&r); screens::histbar::arrived(self); cx.notify(); }
-            Event::Sheets(rows,refs)=>{ self.screens.plot.sheets=screens::plot::sheet_rows(&rows); self.screens.plot.sheet_refs=screens::plot::sheet_refs(&refs); cx.notify(); }
+            Event::Sheets(sf)=>{ self.screens.plot.receive_sheets(sf.root, sf.slot, sf.seq, &sf.rows, &sf.boxes, &sf.refs); cx.notify(); }
             Event::BrowserDownload(event)=>{
                 if let Some((_,page))=self.screens.browser.iter().chain(&self.screens.browser_kept).find(|(o,_)| event["bot"]==*o) {
                     page.update(cx,|p,cx|p.take_download(&event,cx));
@@ -452,9 +464,13 @@ impl Backplane {
                 }
             },
             Event::BrowserTabs(owner,text)=>{
+                let offered=self.browser_offered();
                 if text.is_empty() { self.screens.browser_tabs.remove(&owner); }
                 else if self.screens.browser_tabs.contains_key(&owner) || self.screens.browser_tabs.len() < 256 { self.screens.browser_tabs.insert(owner.clone(), text.clone()); }
                 if let Some((o,page))=&self.screens.browser {if *o==owner {let page=page.clone();page.update(cx,|p,cx|p.set_tabs(&text,cx));}}
+                self.browser_follow();
+                // a waiting question's card has Open Browser from now, or no more
+                if self.browser_offered()!=offered {self.ui_epoch+=1;cx.notify();}
             },
             Event::BrowserShot(owner,_n)=>{if let Some((o,page))=&self.screens.browser {if *o==owner {page.read(cx).shot_arrived();}}},
             Event::BrowserDrive(owner,mode)=>{
@@ -485,7 +501,7 @@ impl Backplane {
                 closing::if_they_stay(move||say(false));
             },
             Event::ViewShow(thread,kind,path,frame,token)=>{self.view_show(&thread,&kind,&path,&token,cx);self.kicad_bring(&thread,&frame,cx);self.solidcraft_follow(&thread,&path,cx);},
-            Event::Pick(info)=>{ let slot=self.screens.pick_slot.unwrap_or(0); let card=screens::plot::card(&info); let still_picked={ let pv=self.screens.pv(slot); if pv.picked.is_some() { pv.card=card.clone(); true } else { false } }; if still_picked { if let Some(c)=card { screens::plotview::cross_probe(self,slot,&c); } } screens::plotview::flush_pending_ctx(self, slot, cx); screens::plotview::report_state(self); cx.notify(); }
+            Event::Pick(reply)=>{ let cur_key = screens::plotview::slot_key(self, reply.slot).unwrap_or_default(); let matched = screens::plotview::pick_reply_matches(self.screens.pick_slot, &cur_key, self.screens.pv(reply.slot).picked.as_ref(), reply.slot, &reply.key, reply.chunk, reply.info); if !matched { return; } let slot = reply.slot; let card = screens::plot::card(&reply.text); let dbl_target = { let pv = self.screens.pv(slot); pv.card = card.clone(); pv.pending_dbl_sheet.take().filter(|(k, ch, inf)| *k == reply.key && *ch == reply.chunk && *inf == reply.info).map(|(k, _, _)| (k, pv.sheet_ordinal)) }; if let Some(c) = card { if let Some((fkey, ord)) = dbl_target { let nav = { let (sheets, _) = screens::sheets::for_slot(self, slot, &fkey); let here = screens::sheets::active(sheets, &fkey, ord); screens::sheets::card_target(&c, sheets, here, &fkey).map(|(idx, file, _)| (idx, file)) }; if let Some((idx, file)) = nav { screens::sheets::open_sheet(self, slot, idx, file, &fkey, cx); return; } } screens::plotview::cross_probe(self, slot, &c); } screens::plotview::flush_pending_ctx(self, slot, cx); screens::plotview::report_state(self); cx.notify(); }
             Event::Probe(slot,m) if slot>=3=>{ screens::plotview::frame_on(self,slot-3,&m); cx.notify(); }
             Event::Probe(slot,m)=>{ eprintln!("GPUI_LOG {}",serde_json::json!({"event":"probe_lit","slot":slot,"n":m.len()})); let pv=self.screens.pv(slot); if (pv.picked.is_some() || screens::plotview::probing(&pv.probe_at)) && pv.lit.len()<20000 { pv.lit.extend(m); } cx.notify(); }
             Event::Status(s)=>self.connection_status(s),
@@ -520,6 +536,7 @@ impl Backplane {
     /// A press of a `local:<name>` button in the settings dialog: this device's own setting, applied here and kept in the local file; the hub hears nothing.
     pub fn local_press(&mut self,name:&str,value:&str,cx:&mut Context<Self>){
         if name=="app-check"{self.app_check(cx);return;}
+        if name=="app-check-stop"{selfupdate::stop_check();cx.notify();return;}
         if name=="app-restart"{
             if !selfupdate::can_restart_now() {
                 self.note=crate::i18n::trs("Close other Backplane windows first to update.");
@@ -589,7 +606,7 @@ impl Backplane {
             cx.notify();
             return;
         };
-        let mut last_state=selfupdate::status_state();
+        let mut last_state=selfupdate::moved();
         cx.spawn(async move|this,cx|{
             let mut exit_ok=true;
             loop{
@@ -599,7 +616,7 @@ impl Backplane {
                     Ok(None)=>{}
                     Err(_)=>{exit_ok=false;break;}
                 }
-                let state_now=selfupdate::status_state();
+                let state_now=selfupdate::moved();
                 if state_now!=last_state{
                     last_state=state_now;
                     if this.update(cx,|_,cx|cx.notify()).is_err(){break;}
@@ -759,7 +776,7 @@ impl Backplane {
         let follow=screens::viewer::is_open(&self.data["thread"]).then(||screens::viewer::active_kind(&self.data["thread"]["viewer"],None)).and_then(|k|screens::projects::page_view(&self.data,Some(&pid),&self.selected,&k));
         // the page's box is its own: empty when the page opens over a thread (that thread's draft stays saved and comes back with it)
         self.leave_refused_list(cx);let prev=self.project_page.replace(pid.clone());if prev.is_none(){self.input.update(cx,|i,cx|i.set(String::new(),cx));}
-        if prev.as_deref()!=Some(pid.as_str()){self.screens.projects.refused.clear();} // another page: the last one's refusal is not this one's
+        if prev.as_deref()!=Some(pid.as_str()){self.screens.projects.refused.clear();self.clear_transient_error();} // another page: the last one's refusal is not this one's
         // the page's box has the keys, as a thread's does on open (its blue border said so; typed letters went to the window's keys: "b" opened Board)
         self.want_focus=true;self.ui_epoch+=1;cx.notify();
         if let Some((t,k))=follow {self.page_viewer(t,k,cx);}}
@@ -793,9 +810,21 @@ impl Backplane {
         }
         cx.notify();}
     /// An action for the hub from a click or key; one that goes somewhere (projects::leaves_page) closes the project's page first.
-    pub fn go(&mut self,action:&str,value:String,cx:&mut Context<Self>){if action=="open-thread" {if !value.is_empty() {self.select_id(value,cx);} return} if screens::projects::leaves_page(action)&&self.project_page.take().is_some(){self.ui_epoch+=1;let restored=self.drafts.get(&self.selected).cloned().unwrap_or_default();self.screens.last_caret=restored.len();self.input.update(cx,|i,cx|i.set(restored,cx));}let _=self.tx.try_send(Command::Action(action.into(),value));cx.notify();}
+    pub fn go(&mut self,action:&str,value:String,cx:&mut Context<Self>){if action=="open-thread" {if !value.is_empty() {self.select_id(value,cx);} return} if action=="room" {self.clear_transient_error();} if screens::projects::leaves_page(action)&&self.project_page.take().is_some(){self.ui_epoch+=1;let restored=self.drafts.get(&self.selected).cloned().unwrap_or_default();self.screens.last_caret=restored.len();self.input.update(cx,|i,cx|i.set(restored,cx));}let _=self.tx.try_send(whose::now(action,&value));cx.notify();}
+    /// Clear a thread- or project-scoped refusal/error banner on navigation, keeping connection loss
+    /// and tracked project-push refusal notices visible (the dismiss button can still clear them).
+    fn clear_transient_error(&mut self) {
+        if self.screens.projects.push_refused.as_ref().is_some_and(|(_, why)| *why == self.error) {
+            return;
+        }
+        if ui::is_dismissible_error(&self.error) {
+            self.error.clear();
+            self.screens.page_refused = None;
+        }
+    }
     pub(crate) fn select_id(&mut self,id:String,cx:&mut Context<Self>) {let page_open=self.project_page.take().is_some();self.ui_epoch+=1;self.screens.panels.sub_view=None;
         let raw=id.rsplit_once('|').map_or(id.as_str(),|(_,id)|id).to_string();
+        if raw!=self.selected || page_open {self.clear_transient_error();}
         self.leave_refused_list(cx);
         // over a project's page the box held the page's text, not the thread's draft: the thread keeps its own
         let current=screens::drafts::leaving(&self.drafts,&self.selected,&self.input.read(cx).content,page_open);
@@ -993,7 +1022,7 @@ impl Backplane {
     /// Ctrl/Cmd-C with no text field focused (a click in the timeline leaves none): copy what is selected there.
     fn copy_selection(&mut self,_:&CopySelection,_:&mut Window,cx:&mut Context<Self>){self.timeline_copy(cx);}
     fn select_all_keyed(&mut self,_:&SelectAllKey,window:&mut Window,cx:&mut Context<Self>){self.select_all_key(Some(window),cx);}
-    fn close_popup(&mut self,_:&ClosePopup,window:&mut Window,cx:&mut Context<Self>){if self.screens.dock.cancel_drag(){cx.notify();return;}if screens::export10::visible(self){screens::export10::on_key(self,"escape",cx);return;}if screens::migrate::is_up(&self.data){return;}if self.kcomment_escape(cx){return;}if screens::asks::escape_revise(self,cx)||screens::asks::escape_box(self,window,cx){return;}if self.screens.plots[0].part_search.is_some() && self.screens.plots[0].part_search.take().is_some(){cx.notify();return;}if viewers::boards::escape(self,cx){return;}if screens::sheets::escape(self,cx){return;}if viewers::layers::escape(self,cx){return;}if self.pad_escape(window,cx){return;}if self.ctx_close(cx){return;}if screens::machines::escape(self,cx){return;}if screens::thread_context::close(self,cx){return;}if self.screens.acct.menu{self.combo_account(window,cx);return;}if self.picker_keys(){self.picker_close(cx);return;}if screens::filesui::escape(self,window,cx){return;}if self.palette_close(cx){return;}if self.keysheet_close(cx){return;}if self.find_close(cx){return;}if screens::histbar::escape(self){cx.notify();return;}if self.lightbox_close(window,cx){return;}if self.screens.picker_open{self.picker_close(cx);return;}if screens::dropdown::escape(self,cx){return;}if screens::settings::escape_search(self,cx){return;}if screens::settings::is_open(self){screens::settings::close(self,cx);return;}if self.data["tour"].is_object(){screens::settings::flush_fields(self);/* Esc backs out of Enterprise sign-in form, otherwise Finish later (keeps current step) */let a=if self.data["tour"]["enterprise_form"]["mode"]=="idle"{"ob-back"}else{"ob-skip"};let _=self.tx.try_send(Command::Action(a.into(),String::new()));cx.notify();return;}if screens::improvements::escape(self,cx){return;}if screens::focus::escape(self,cx){return;}if screens::projects::search_escape(self,window,cx){return;}if self.term_hide(cx){return;}if self.screens.panels.sub_view.is_some(){self.sub_back(cx);return;}if let Some(a)=screens::projects::close_on_escape(&self.data){let _=self.tx.try_send(a);cx.notify();return;}if let Some(a)=screens::tools::close_question(&self.data) {let _=self.tx.try_send(a);}else if self.data["settings"].is_object() {let _=self.tx.try_send(Command::Action("flag".into(),"settings".into()));}else if let Some(a)=screens::bots::close_form(&self.data) {let _=self.tx.try_send(a);}else if self.input.read(cx).popup_open {let (draft, caret) = { let r = self.input.read(cx); (r.content.to_string(), r.editor().head()) }; self.screens.popup_off=Some((draft, caret));}else if self.suggest_away(cx) {}else if self.screens.ctx_open || !self.selection_escape(cx) {if !self.escape_rest(window,cx)&&keys::escape_is_the_pages(window){cx.propagate();return;}}cx.notify();}
+    fn close_popup(&mut self,_:&ClosePopup,window:&mut Window,cx:&mut Context<Self>){if self.screens.dock.cancel_drag(){cx.notify();return;}if screens::export10::visible(self){screens::export10::on_key(self,"escape",cx);return;}if screens::migrate::is_up(&self.data){return;}if self.kcomment_escape(cx){return;}if screens::asks::escape_revise(self,cx)||screens::asks::escape_box(self,window,cx){return;}if self.screens.plots[0].part_search.is_some() && self.screens.plots[0].part_search.take().is_some(){cx.notify();return;}if viewers::boards::escape(self,cx){return;}if screens::sheets::escape(self,cx){return;}if viewers::layers::escape(self,cx){return;}if self.pad_escape(window,cx){return;}if self.ctx_close(cx){return;}if screens::machines::escape(self,cx){return;}if screens::thread_context::close(self,cx){return;}if self.screens.acct.menu{self.combo_account(window,cx);return;}if self.picker_keys(){self.picker_close(cx);return;}if screens::filesui::escape(self,window,cx){return;}if self.palette_close(cx){return;}if self.keysheet_close(cx){return;}if self.find_close(cx){return;}if screens::histbar::escape(self){cx.notify();return;}if self.lightbox_close(window,cx){return;}if self.screens.picker_open{self.picker_close(cx);return;}if screens::dropdown::escape(self,cx){return;}if screens::settings::escape_search(self,cx){return;}if screens::settings::is_open(self){screens::settings::close(self,cx);return;}if self.data["tour"].is_object(){screens::settings::flush_fields(self);/* Esc backs out of Enterprise sign-in form, otherwise Finish later (keeps current step) */let a=if self.data["tour"]["enterprise_form"]["mode"]=="idle"{"ob-back"}else{"ob-skip"};let _=self.tx.try_send(Command::Action(a.into(),String::new()));cx.notify();return;}if screens::improvements::escape(self,cx){return;}if screens::catlounge::escape(self,cx){return;}if screens::focus::escape(self,cx){return;}if screens::projects::search_escape(self,window,cx){return;}if self.term_hide(cx){return;}if self.screens.panels.sub_view.is_some(){self.sub_back(cx);return;}if let Some(a)=screens::projects::close_on_escape(&self.data){let _=self.tx.try_send(a);cx.notify();return;}if let Some(a)=screens::tools::close_question(&self.data) {let _=self.tx.try_send(a);}else if self.data["settings"].is_object() {let _=self.tx.try_send(Command::Action("flag".into(),"settings".into()));}else if let Some(a)=screens::bots::close_form(&self.data) {let _=self.tx.try_send(a);}else if self.input.read(cx).popup_open {let (draft, caret) = { let r = self.input.read(cx); (r.content.to_string(), r.editor().head()) }; self.screens.popup_off=Some((draft, caret));}else if self.suggest_away(cx) {}else if self.screens.ctx_open || !self.selection_escape(cx) {if !self.escape_rest(window,cx)&&keys::escape_is_the_pages(window){cx.propagate();return;}}cx.notify();}
 }
 /// Every key binding, from the defaults and this device's shortcut choices (called again when one changes).
 static OPENED:std::sync::LazyLock<(async_channel::Sender<String>,async_channel::Receiver<String>)>=std::sync::LazyLock::new(||async_channel::bounded(8));

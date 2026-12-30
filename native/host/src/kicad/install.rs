@@ -7,7 +7,76 @@
 //! It refuses without the person's consent, while one runs, on a hub with no published package, and when KiCad is already found.
 use crate::hub::Hub;
 use serde_json::json;
-use std::{path::{Path, PathBuf}, process::Stdio, sync::{atomic::{AtomicBool, Ordering}, Arc}};
+use std::{path::{Path, PathBuf}, process::Stdio, sync::{atomic::{AtomicU32, AtomicU8, Ordering}, Arc, Mutex, OnceLock}};
+
+/// Error sentinel returned internally when the person cancels a KiCad download or install.
+pub const CANCELLED_ERR: &str = "Download cancelled";
+
+const PHASE_RUNNING: u8 = 0;
+const PHASE_COMMITTED: u8 = 1;
+const PHASE_CANCELLED: u8 = 2;
+
+/// Per-install cancellation handle with an atomic commit point:
+/// - Before commit (`rename` into destination): `cancel()` transitions `Running -> Cancelled`, kills the downloader process group, and wakes async waits.
+/// - At commit: `try_commit()` atomically transitions `Running -> Committed`; once committed, `cancel()` returns `false` so an already-installed runtime is never reported as cancelled.
+#[derive(Default)]
+pub struct CancelState {
+    phase: AtomicU8,
+    child_pid: AtomicU32,
+    notify: tokio::sync::Notify,
+}
+impl CancelState {
+    pub fn new() -> Arc<Self> { Arc::new(Self::default()) }
+    pub fn is_cancelled(&self) -> bool { self.phase.load(Ordering::SeqCst) == PHASE_CANCELLED }
+    #[cfg(test)]
+    pub fn is_committed(&self) -> bool { self.phase.load(Ordering::SeqCst) == PHASE_COMMITTED }
+    /// Atomically commit the install right before renaming the staged runtime into place. Returns `false` if already cancelled.
+    pub fn try_commit(&self) -> bool {
+        self.phase.compare_exchange(PHASE_RUNNING, PHASE_COMMITTED, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    }
+    pub fn set_child(&self, pid: u32) {
+        self.child_pid.store(pid, Ordering::SeqCst);
+        if self.is_cancelled() { self.kill_child(); }
+    }
+    pub fn clear_child(&self) { self.child_pid.store(0, Ordering::SeqCst); }
+    pub fn kill_child(&self) {
+        let pid = self.child_pid.swap(0, Ordering::SeqCst);
+        if pid != 0 { crate::plat::proc::kill_group(pid, crate::plat::proc::KILL); }
+    }
+    /// Request cancellation. Returns `false` if the install already passed its commit point; returns `true` if cancelled (or already cancelling).
+    pub fn cancel(&self) -> bool {
+        match self.phase.compare_exchange(PHASE_RUNNING, PHASE_CANCELLED, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) | Err(PHASE_CANCELLED) => {
+                self.kill_child();
+                self.notify.notify_waiters();
+                true
+            }
+            Err(_) => false,
+        }
+    }
+    pub async fn wait(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if self.is_cancelled() { return }
+            notified.await;
+        }
+    }
+}
+
+struct ActiveInstall {
+    version: String,
+    state: Arc<CancelState>,
+    done: Arc<tokio::sync::Notify>,
+}
+/// Single owner of install lifecycle (replaces a separate `RUNNING` atomic so registration, cancellation, terminal state publication, and reuse are serialized).
+static ACTIVE: OnceLock<Mutex<Option<ActiveInstall>>> = OnceLock::new();
+fn active_slot() -> &'static Mutex<Option<ActiveInstall>> { ACTIVE.get_or_init(|| Mutex::new(None)) }
+
+/// Whether an automatic install or managed upgrade for `target_version` was suppressed by user cancellation (`onboard.kicad.auto`).
+pub fn auto_suppressed(auto_setting: &str, target_version: &str) -> bool {
+    let s = auto_setting.trim();
+    s == "cancelled" || s.strip_prefix("cancelled:").is_some_and(|v| v.is_empty() || v == target_version)
+}
 
 #[derive(Debug, PartialEq)]
 pub struct Package { pub platform: &'static str, pub version: &'static str, pub release: &'static str, pub asset: &'static str, pub sha256: &'static str, pub format: &'static str, pub cli: &'static str, pub size: u64,
@@ -18,16 +87,16 @@ pub struct Package { pub platform: &'static str, pub version: &'static str, pub 
 // Keep a compatible Apple silicon runtime for Macs below the current build's deployment target.
 const MAC_15: Package = Package { platform: "darwin-arm64", version: "10.99.0-bp.13.6", release: "backplane-kicad-v10.99.0-bp.13.6", asset: "backplane-kicad-darwin-arm64-10.99.0-bp.13.6.tar.gz", sha256: "bf8ac75a6e009dbe9941397ab3188901c25b2f3c1e123f128ce1f381f3723808", format: "tar.gz", cli: "bin/kicad-cli", size: 1118273079, caps: &[], min_os: &[15, 0] };
 // scripts/kicad-pin.py updates one line per platform. The signed feed can supply a newer compatible pin.
-pub const LINUX: Package = Package { platform: "linux-x86_64", version: "10.99.0-bp.17.3", release: "backplane-kicad-v10.99.0-bp.17.3", asset: "backplane-kicad-linux-x86_64-10.99.0-bp.17.3.tar.gz", sha256: "fedefdc866a843acd2247dcdd97b3a672cd6e8e1700bb20ccb75ec084d151623", format: "tar.gz", cli: "bin/kicad-cli", size: 1036206624, caps: &[], min_os: &[] };
+pub const LINUX: Package = Package { platform: "linux-x86_64", version: "10.99.0-bp.17.4", release: "backplane-kicad-v10.99.0-bp.17.4", asset: "backplane-kicad-linux-x86_64-10.99.0-bp.17.4.tar.gz", sha256: "064e8028109823405c8215430d463fbe4cf000b344c9ccda23a2c2d42c7e3901", format: "tar.gz", cli: "bin/kicad-cli", size: 1036196195, caps: &[], min_os: &[] };
 // linux-aarch64 (#1871): no runtime with this asset is published yet. Until scripts/kicad-pin.py writes this line from one, its fields fail
 // `check_package` and `pick` says none is published for this computer (NoPackage), as before.
 pub const LINUX_ARM: Package = Package { platform: "linux-aarch64", version: "", release: "", asset: "", sha256: "PIN-ME", format: "tar.gz", cli: "bin/kicad-cli", size: 0, caps: &[], min_os: &[] };
-pub const MAC: Package = Package { platform: "darwin-arm64", version: "10.99.0-bp.17.3", release: "backplane-kicad-v10.99.0-bp.17.3", asset: "backplane-kicad-darwin-arm64-10.99.0-bp.17.3.tar.gz", sha256: "2754b32f9f99739af60ed0e66f4a096ea7f379004aa5248059a7c6f8db84fa6d", format: "tar.gz", cli: "bin/kicad-cli", size: 1119681963, caps: &[], min_os: &[26, 0] };
-pub const WINDOWS: Package = Package { platform: "windows-x86_64", version: "10.99.0-bp.17.3", release: "backplane-kicad-v10.99.0-bp.17.3", asset: "backplane-kicad-windows-x86_64-10.99.0-bp.17.3.zip", sha256: "ea8d926579529898c7a55d49b5aae3c924566ecee56d8522448025013bc337f4", format: "zip", cli: "bin/kicad-cli.exe", size: 877410300, caps: &[], min_os: &[] };
-// KiCad Blood runtimes (10.99.0-bp.18.0+, now 18.1 from source a12fecb71b). Kept beside the regular pins so new installs can choose either line via DEFAULT_BLOOD.
-pub const LINUX_BLOOD: Package = Package { platform: "linux-x86_64", version: "10.99.0-bp.18.1", release: "backplane-kicad-v10.99.0-bp.18.1", asset: "backplane-kicad-linux-x86_64-10.99.0-bp.18.1.tar.gz", sha256: "f0351136a22f4f215962e87e5ee961274be4dd2aec1fe5b727194e06d212b604", format: "tar.gz", cli: "bin/blood-kicad-cli", size: 844495682, caps: &[], min_os: &[] };
-pub const MAC_BLOOD: Package = Package { platform: "darwin-arm64", version: "10.99.0-bp.18.1", release: "backplane-kicad-v10.99.0-bp.18.1", asset: "backplane-kicad-darwin-arm64-10.99.0-bp.18.1.tar.gz", sha256: "a8c8984aeb86b238e3270115c1d82b2edfbf699da6f223b50d3a001bc734b0eb", format: "tar.gz", cli: "bin/blood-kicad-cli", size: 756832518, caps: &[], min_os: &[15, 0] };
-pub const WINDOWS_BLOOD: Package = Package { platform: "windows-x86_64", version: "10.99.0-bp.18.1", release: "backplane-kicad-v10.99.0-bp.18.1", asset: "backplane-kicad-windows-x86_64-10.99.0-bp.18.1.zip", sha256: "5f2f5998bb145a477987b356258e9d6164b341b909e3d58b6b3766338a721530", format: "zip", cli: "bin/blood-kicad-cli.exe", size: 787636453, caps: &[], min_os: &[] };
+pub const MAC: Package = Package { platform: "darwin-arm64", version: "10.99.0-bp.17.4", release: "backplane-kicad-v10.99.0-bp.17.4", asset: "backplane-kicad-darwin-arm64-10.99.0-bp.17.4.tar.gz", sha256: "6981db206b31fe8348c8e20546f8213d2e34e33b141f26366939cf1b0abbb7a4", format: "tar.gz", cli: "bin/kicad-cli", size: 1119674964, caps: &[], min_os: &[26, 0] };
+pub const WINDOWS: Package = Package { platform: "windows-x86_64", version: "10.99.0-bp.17.4", release: "backplane-kicad-v10.99.0-bp.17.4", asset: "backplane-kicad-windows-x86_64-10.99.0-bp.17.4.zip", sha256: "542ec19a91a8eb035a806da3dfa57723bed6bbbe36568810dd1dfb4f381b98f0", format: "zip", cli: "bin/kicad-cli.exe", size: 877410641, caps: &[], min_os: &[] };
+// KiCad Blood runtimes (10.99.0-bp.18.0+, now 18.2 from source e668ecac7a). Kept beside the regular pins so new installs can choose either line via DEFAULT_BLOOD.
+pub const LINUX_BLOOD: Package = Package { platform: "linux-x86_64", version: "10.99.0-bp.18.2", release: "backplane-kicad-v10.99.0-bp.18.2", asset: "backplane-kicad-linux-x86_64-10.99.0-bp.18.2.tar.gz", sha256: "d540884f3ef8070074270f232b164ae7897461a76fbec823b1bc3c003a0cd657", format: "tar.gz", cli: "bin/blood-kicad-cli", size: 844536781, caps: &[], min_os: &[] };
+pub const MAC_BLOOD: Package = Package { platform: "darwin-arm64", version: "10.99.0-bp.18.2", release: "backplane-kicad-v10.99.0-bp.18.2", asset: "backplane-kicad-darwin-arm64-10.99.0-bp.18.2.tar.gz", sha256: "749beb43ea382acc799f4c8272c40fc5ad49a5e3517063f0063455cd3c790efe", format: "tar.gz", cli: "bin/blood-kicad-cli", size: 757042346, caps: &[], min_os: &[15, 0] };
+pub const WINDOWS_BLOOD: Package = Package { platform: "windows-x86_64", version: "10.99.0-bp.18.2", release: "backplane-kicad-v10.99.0-bp.18.2", asset: "backplane-kicad-windows-x86_64-10.99.0-bp.18.2.zip", sha256: "4d8aea5f2739ac43d936088e3033111b8bfee31797eef8e56fa2a3787d68af57", format: "zip", cli: "bin/blood-kicad-cli.exe", size: 787740610, caps: &[], min_os: &[] };
 /// Whether Settings > Labs offers to download and install experimental KiCad Blood (18.0+) and `kicad.install` accepts it.
 /// False stops new downloads of it; whoever has it keeps it.
 /// "Use KiCad Blood" and "Go back" depend only on what is on disk.
@@ -89,7 +158,9 @@ pub fn blood_package() -> Option<&'static Package> {
         .filter(|p| too_old(p, &os_version()).is_none())
 }
 /// What KiCad Blood does not have, or needs, compared with regular Backplane KiCad.
-pub const BLOOD_LOSSES: &str = "Not included yet: design blocks, Append Board, some less used commands, and KiCad's separate windows. The simulator needs ngspice on the computer KiCad runs on. A project with only multi-board files does not open yet.";
+pub const BLOOD_LOSSES: &str = "Not included yet: design blocks, Append Board, some less used commands, and KiCad's separate windows. The simulator needs ngspice on the computer KiCad runs on.";
+/// Upfront file-format note for Backplane KiCad (10.99 dev format vs stock KiCad 10.0).
+pub const KICAD_FORMAT_NOTE: &str = "Backplane KiCad saves KiCad 10.99 files; use Export project for KiCad 10… to open a copy in stock KiCad 10.";
 /// This hub's package (the hub's own OS, never a connecting client's); None where none is published or this OS is older than the package's
 /// floor (`too_old`): a runtime that would not start is never installed.
 /// The pin is the signed feed's when it has taken a newer one for this platform (`pins::taken`), else the compiled one.
@@ -319,6 +390,9 @@ pub fn names_ok_for_windows(names: &[String]) -> Result<(), String> {
 /// and its CRC checked as it is read.
 pub fn unzip(zip: &Path, root: &str, into: &Path) -> Result<(), String> { unzip_capped(zip, root, into, UNZIP_CAP) }
 pub fn unzip_capped(zip: &Path, root: &str, into: &Path, cap: u64) -> Result<(), String> {
+    unzip_capped_cancel(zip, root, into, cap, None)
+}
+fn unzip_capped_cancel(zip: &Path, root: &str, into: &Path, cap: u64, cancel: Option<&CancelState>) -> Result<(), String> {
     let f = std::fs::File::open(zip).map_err(|e| format!("Could not read the KiCad archive: {e}"))?;
     let mut a = zip::ZipArchive::new(std::io::BufReader::new(f)).map_err(|e| format!("Could not read the KiCad archive: {e}"))?;
     let names: Vec<String> = (0..a.len()).map(|i| a.name_for_index(i).unwrap_or("").replace('\\', "/")).collect();
@@ -328,6 +402,7 @@ pub fn unzip_capped(zip: &Path, root: &str, into: &Path, cap: u64) -> Result<(),
     for i in 0..a.len() { total = total.saturating_add(a.by_index_raw(i).map_err(|e| format!("Could not read the KiCad archive: {e}"))?.size()); }
     if total > cap { return Err(format!("The KiCad archive would unpack to {} MB, more than the {} MB allowed", total >> 20, cap >> 20)) }
     for (i, n) in names.iter().enumerate() {
+        if cancel.is_some_and(CancelState::is_cancelled) { return Err(CANCELLED_ERR.into()) }
         let mut e = a.by_index(i).map_err(|e| format!("Could not read the KiCad archive: {e}"))?;
         if e.is_symlink() { return Err(format!("Unsafe link in the KiCad archive: {n}")) }
         let to = n.strip_prefix("./").unwrap_or(n).split('/').filter(|c| !c.is_empty()).fold(into.to_path_buf(), |p, c| p.join(c));
@@ -368,7 +443,11 @@ async fn spawn_busy(c: &mut tokio::process::Command) -> std::io::Result<tokio::p
     }
 }
 /// One program to its end (through proc.rs, in its own group, its output into the log); Err with its last line when it fails.
-pub(crate) async fn tool(prog: &Path, args: &[String], log: &Path, mut tick: impl FnMut()) -> Result<String, String> {
+pub(crate) async fn tool(prog: &Path, args: &[String], log: &Path, tick: impl FnMut()) -> Result<String, String> {
+    tool_with_cancel(prog, args, log, tick, None).await
+}
+async fn tool_with_cancel(prog: &Path, args: &[String], log: &Path, mut tick: impl FnMut(), cancel: Option<&CancelState>) -> Result<String, String> {
+    if cancel.is_some_and(CancelState::is_cancelled) { return Err(CANCELLED_ERR.into()) }
     let out = std::fs::OpenOptions::new().create(true).append(true).open(log).map_err(|e| e.to_string())?;
     let err = out.try_clone().map_err(|e| e.to_string())?;
     let mut c = crate::proc::tokio_cmd(crate::proc::Kind::Net, prog);
@@ -376,10 +455,59 @@ pub(crate) async fn tool(prog: &Path, args: &[String], log: &Path, mut tick: imp
     crate::plat::proc::own_group_tokio(&mut c);
     let from = std::fs::metadata(log).map_or(0, |m| m.len());
     let mut child = spawn_busy(&mut c).await.map_err(|e| format!("could not start {}: {e}", prog.display()))?;
+    if let Some(pid) = child.id() {
+        crate::plat::proc::adopt(pid, false);
+        if let Some(cs) = cancel { cs.set_child(pid); }
+    }
     let mut so = child.stdout.take();
     let read = tokio::spawn(async move { let mut s = String::new(); if let Some(o) = so.as_mut() { let _ = tokio::io::AsyncReadExt::read_to_string(o, &mut s).await; } s });
-    let status = loop { match tokio::time::timeout(std::time::Duration::from_secs(1), child.wait()).await { Ok(r) => break r.map_err(|e| e.to_string())?, Err(_) => tick() } };
-    let text = read.await.unwrap_or_default(); drop(out);
+    let status = loop {
+        if let Some(cs) = cancel {
+            tokio::select! {
+                biased;
+                _ = cs.wait() => {
+                    cs.kill_child();
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    cs.clear_child();
+                    read.abort();
+                    return Err(CANCELLED_ERR.into())
+                }
+                r = tokio::time::timeout(std::time::Duration::from_secs(1), child.wait()) => match r {
+                    Ok(r) => break r.map_err(|e| e.to_string())?,
+                    Err(_) => tick(),
+                }
+            }
+        } else {
+            match tokio::time::timeout(std::time::Duration::from_secs(1), child.wait()).await {
+                Ok(r) => break r.map_err(|e| e.to_string())?,
+                Err(_) => tick(),
+            }
+        }
+    };
+    // Keep group ownership through stdout collection so a descendant retaining the pipe is still killed on cancel.
+    let text = if let Some(cs) = cancel {
+        let mut read = read;
+        tokio::select! {
+            biased;
+            _ = cs.wait() => {
+                cs.kill_child();
+                cs.clear_child();
+                read.abort();
+                return Err(CANCELLED_ERR.into())
+            }
+            r = &mut read => {
+                cs.clear_child();
+                r.unwrap_or_default()
+            }
+        }
+    } else {
+        read.await.unwrap_or_default()
+    };
+    if cancel.is_some_and(CancelState::is_cancelled) {
+        return Err(CANCELLED_ERR.into())
+    }
+    drop(out);
     if status.success() { return Ok(text) }
     // what it said itself (not an earlier step's line), else what its exit code means
     let said = std::fs::read(log).ok().map(|b| String::from_utf8_lossy(b.get(from as usize..).unwrap_or(&[])).into_owned()).unwrap_or_default();
@@ -437,12 +565,28 @@ impl Meter {
 /// `wget -c`). A wrong digest removes it.
 pub fn partial(parent: &Path, p: &Package) -> PathBuf { parent.join(".partial").join(p.asset) }
 /// The size of `url` from its headers (a HEAD through the same downloader, redirects followed: the last Content-Length); 0 when not said.
-async fn length(g: &Getter, url: &str) -> u64 {
+async fn length_with_cancel(g: &Getter, url: &str, cancel: Option<&CancelState>) -> u64 {
+    if cancel.is_some_and(CancelState::is_cancelled) { return 0 }
     let (prog, args): (&Path, Vec<&str>) = match g { Getter::Curl(x) => (x, vec!["--proto", "=https", "--tlsv1.2", "-fsSIL", "--max-time", "20", url]), Getter::Wget(x) => (x, vec!["--spider", "-S", "--https-only", "--timeout=20", "--tries=1", url]) };
     let mut c = crate::proc::tokio_cmd(crate::proc::Kind::Net, prog); c.args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    crate::plat::proc::own_group_tokio(&mut c);
     c.kill_on_drop(true);
     let Ok(child) = spawn_busy(&mut c).await else { return 0 };
-    let Ok(Ok(o)) = tokio::time::timeout(std::time::Duration::from_secs(25), child.wait_with_output()).await else { return 0 };
+    if let Some(pid) = child.id() {
+        crate::plat::proc::adopt(pid, false);
+        if let Some(cs) = cancel { cs.set_child(pid); }
+    }
+    let out = if let Some(cs) = cancel {
+        tokio::select! {
+            biased;
+            _ = cs.wait() => { cs.kill_child(); None }
+            r = tokio::time::timeout(std::time::Duration::from_secs(25), child.wait_with_output()) => r.ok().and_then(Result::ok),
+        }
+    } else {
+        tokio::time::timeout(std::time::Duration::from_secs(25), child.wait_with_output()).await.ok().and_then(Result::ok)
+    };
+    if let Some(cs) = cancel { cs.clear_child(); }
+    let Some(o) = out else { return 0 };
     content_length(&format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
 }
 /// The last Content-Length in a run of response headers (after redirects, the file's own).
@@ -471,8 +615,18 @@ fn take_lock(parent: &Path, version: &str) -> Result<Held, String> {
     Err("Another KiCad installation is active; retry when it finishes".into())
 }
 /// The fetch, step by step; each step's words go to `step` and the log. Ok(the installed folder).
+#[cfg(all(test, unix))]
 pub async fn fetch(t: &Tools, base: &str, parent: &Path, p: &Package, log: &Path, step: &mut impl FnMut(String), bytes: &mut impl FnMut(Bytes)) -> Result<PathBuf, String> {
+    fetch_with_cancel(t, base, parent, p, log, step, bytes, None).await
+}
+pub(crate) async fn fetch_with_cancel(t: &Tools, base: &str, parent: &Path, p: &Package, log: &Path, step: &mut impl FnMut(String), bytes: &mut impl FnMut(Bytes), cancel: Option<Arc<CancelState>>) -> Result<PathBuf, String> {
     check_package(p)?;
+    let cancelled = || cancel.as_deref().is_some_and(CancelState::is_cancelled);
+    let cleanup_partial = |pkg: &Path| {
+        let _ = std::fs::remove_file(pkg);
+        if let Some(d) = pkg.parent() { let _ = std::fs::remove_dir(d); }
+    };
+    if cancelled() { return Err(CANCELLED_ERR.into()) }
     let say = |step: &mut dyn FnMut(String), s: String| { if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) { let _ = std::io::Write::write_all(&mut f, format!("{s}\n").as_bytes()); } step(s) };
     let dir = parent.join(p.version);
     if dir.exists() || dir.symlink_metadata().is_ok() { return Err(format!("{} already exists; the installation there is kept. Set its path in Settings, CAD, or remove it and try again", dir.display())) }
@@ -486,7 +640,8 @@ pub async fn fetch(t: &Tools, base: &str, parent: &Path, p: &Package, log: &Path
     let gp = match &t.get { Getter::Curl(x) | Getter::Wget(x) => x.clone() };
     let url = format!("{base}{}", p.asset);
     let have = |f: &Path| std::fs::metadata(f).map_or(0, |m| m.len());
-    let total = length(&t.get, &url).await;
+    let total = length_with_cancel(&t.get, &url, cancel.as_deref()).await;
+    if cancelled() { cleanup_partial(&pkg); return Err(CANCELLED_ERR.into()) }
     let before = have(&pkg);
     // megabytes rounded as Bytes::words rounds them (the stop said 102, the continue said 101 for the same file)
     let mb = |b: u64| (b + (1 << 19)) >> 20;
@@ -496,35 +651,66 @@ pub async fn fetch(t: &Tools, base: &str, parent: &Path, p: &Package, log: &Path
     // a download already whole (an earlier try ended after it) is not asked for again: a server answers a range past the end with an error
     if !(total > 0 && before == total) {
         let mut ok = Err(String::new());
-        for _ in 0..3 { ok = tool(&gp, &get_args(&t.get, &url, &pkg), log, || bytes(meter.at(std::time::Instant::now(), have(&pkg), total))).await; if ok.is_ok() { break } tokio::time::sleep(std::time::Duration::from_secs(2)).await }
+        for _ in 0..3 {
+            if cancelled() { cleanup_partial(&pkg); return Err(CANCELLED_ERR.into()) }
+            ok = tool_with_cancel(&gp, &get_args(&t.get, &url, &pkg), log, || bytes(meter.at(std::time::Instant::now(), have(&pkg), total)), cancel.as_deref()).await;
+            if ok.is_ok() { break }
+            if cancelled() { cleanup_partial(&pkg); return Err(CANCELLED_ERR.into()) }
+            if let Some(cs) = cancel.as_deref() {
+                tokio::select! {
+                    biased;
+                    _ = cs.wait() => { cleanup_partial(&pkg); return Err(CANCELLED_ERR.into()) }
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                }
+            } else {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+        }
         if let Err(why) = ok {
+            if cancelled() { cleanup_partial(&pkg); return Err(CANCELLED_ERR.into()) }
             bytes(Bytes { done: have(&pkg), total, rate: 0, eta: 0 }); // the row's bar where it stopped (the failure carries these bytes)
             let got = have(&pkg);
             let at = if got == 0 { String::new() } else { format!(" at {}", Bytes { done: got, total, rate: 0, eta: 0 }.words().replace(" so far", "")) };
             return Err(format!("The download stopped{at} ({})", if why.is_empty() { "no answer".to_string() } else { why }))
         }
     }
+    if cancelled() { cleanup_partial(&pkg); return Err(CANCELLED_ERR.into()) }
     let got = have(&pkg); bytes(Bytes { done: got, total: total.max(got), rate: 0, eta: 0 });
-    tool(&gp, &get_args(&t.get, &format!("{base}SHA256SUMS"), &sums), log, || {}).await.map_err(|_| format!("Could not download {base}SHA256SUMS"))?;
+    if let Err(why) = tool_with_cancel(&gp, &get_args(&t.get, &format!("{base}SHA256SUMS"), &sums), log, || {}, cancel.as_deref()).await {
+        if cancelled() || why == CANCELLED_ERR { cleanup_partial(&pkg); return Err(CANCELLED_ERR.into()) }
+        return Err(format!("Could not download {base}SHA256SUMS"))
+    }
+    if cancelled() { cleanup_partial(&pkg); return Err(CANCELLED_ERR.into()) }
     say(step, "Checking the checksum".into());
     let want = sum_for(&std::fs::read_to_string(&sums).unwrap_or_default(), p.asset).unwrap_or_default();
     let pk = pkg.clone(); let got = tokio::task::spawn_blocking(move || sha256_file(&pk)).await.map_err(|e| e.to_string())??; // the digest
-    if want != got || got != p.sha256 { let _ = std::fs::remove_file(&pkg); if let Some(d) = pkg.parent() { let _ = std::fs::remove_dir(d); } return Err("KiCad archive checksum mismatch (the download was removed; Try again downloads it anew)".into()) }
+    if cancelled() { cleanup_partial(&pkg); return Err(CANCELLED_ERR.into()) }
+    if want != got || got != p.sha256 { cleanup_partial(&pkg); return Err("KiCad archive checksum mismatch (the download was removed; Try again downloads it anew)".into()) }
     let mut magic = [0u8; 4]; let _ = std::io::Read::read(&mut std::fs::File::open(&pkg).map_err(|e| e.to_string())?, &mut magic);
     let fmt_ok = match p.format { "tar.gz" => magic[..3] == [0x1f, 0x8b, 0x08], "zip" => magic == [0x50, 0x4b, 0x03, 0x04], _ => false };
     if !fmt_ok { return Err("KiCad archive header does not match its platform format".into()) }
+    if cancelled() { cleanup_partial(&pkg); return Err(CANCELLED_ERR.into()) }
     say(step, "Unpacking".into());
     let root = format!("backplane-kicad-{}-{}", p.platform, p.version);
     let unpack = stage.join("unpack"); std::fs::create_dir(&unpack).map_err(|e| e.to_string())?;
     if p.format == "zip" {
-        let (z, r, u) = (pkg.clone(), root.clone(), unpack.clone());
-        tokio::task::spawn_blocking(move || unzip(&z, &r, &u)).await.map_err(|e| e.to_string())??;
+        let (z, r, u, cs) = (pkg.clone(), root.clone(), unpack.clone(), cancel.clone());
+        let res = tokio::task::spawn_blocking(move || unzip_capped_cancel(&z, &r, &u, UNZIP_CAP, cs.as_deref())).await.map_err(|e| e.to_string())?;
+        if let Err(e) = res { if cancelled() || e == CANCELLED_ERR { cleanup_partial(&pkg); return Err(CANCELLED_ERR.into()) } return Err(e) }
     } else {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        let members = tool(&t.tar, &s(&["-tzf", &pkg.to_string_lossy()]), log, || {}).await.map_err(|e| format!("Could not read the KiCad archive: {e}"))?;
+        let members = match tool_with_cancel(&t.tar, &s(&["-tzf", &pkg.to_string_lossy()]), log, || {}, cancel.as_deref()).await {
+            Ok(m) => m,
+            Err(e) if cancelled() || e == CANCELLED_ERR => { cleanup_partial(&pkg); return Err(CANCELLED_ERR.into()) }
+            Err(e) => return Err(format!("Could not read the KiCad archive: {e}")),
+        };
         members_ok(&members, &root, p.platform.starts_with("windows"))?;
-        tool(&t.tar, &s(&["-xzf", &pkg.to_string_lossy(), "-C", &unpack.to_string_lossy()]), log, || {}).await.map_err(|e| format!("Could not unpack KiCad: {e}"))?;
+        if let Err(e) = tool_with_cancel(&t.tar, &s(&["-xzf", &pkg.to_string_lossy(), "-C", &unpack.to_string_lossy()]), log, || {}, cancel.as_deref()).await {
+            if cancelled() || e == CANCELLED_ERR { cleanup_partial(&pkg); return Err(CANCELLED_ERR.into()) }
+            return Err(format!("Could not unpack KiCad: {e}"))
+        }
     }
+    if cancelled() { cleanup_partial(&pkg); return Err(CANCELLED_ERR.into()) }
     let runtime = unpack.join(&root);
     links_inside(&unpack, &runtime)?;
     let cli = runtime.join(p.cli);
@@ -549,14 +735,19 @@ pub async fn fetch(t: &Tools, base: &str, parent: &Path, p: &Package, log: &Path
     }
     manifest_ok(&std::fs::read_to_string(runtime.join("manifest.json")).unwrap_or_default(), p)?;
     if !crate::update::bundles::visible(&dir) {
+        if cancelled() { cleanup_partial(&pkg); return Err(CANCELLED_ERR.into()) }
         say(step, "Testing the new KiCad CLI".into());
         let ok = tokio::task::spawn_blocking(move || super::ipc::cli_version_output_path(&cli)
             .is_some_and(|out| out.status.success() && !out.stdout.is_empty())).await.map_err(|e| e.to_string())?;
         if !ok { return Err("KiCad failed its startup check. Keeping the previous version".into()) }
     }
     if dir.exists() || dir.symlink_metadata().is_ok() { return Err("Runtime destination appeared; existing installation preserved".into()) }
+    // Atomic commit point: once try_commit succeeds, cancellation is refused so an installed runtime is never reported as cancelled.
+    if let Some(cs) = cancel.as_deref() {
+        if !cs.try_commit() { cleanup_partial(&pkg); return Err(CANCELLED_ERR.into()) }
+    }
     std::fs::rename(&runtime, &dir).map_err(|e| format!("Could not move KiCad into {}: {e}", dir.display()))?;
-    let _ = std::fs::remove_file(&pkg); if let Some(d) = pkg.parent() { let _ = std::fs::remove_dir(d); }
+    cleanup_partial(&pkg);
     say(step, format!("Installed in {}", dir.display()));
     drop(held);
     Ok(dir)
@@ -611,7 +802,7 @@ pub fn decide(pkg: Option<&Package>, status: &str, version: &str, install_state:
         ("ok", _) => Action::Nothing,
         ("" | "checking", _) => Action::Wait,
         (_, None) => Action::NoPackage,
-        ("missing", Some(_)) if install_state != "failed" => Action::Auto,
+        ("missing", Some(_)) if !matches!(install_state, "failed" | "cancelled") => Action::Auto,
         _ => Action::Offer,
     }
 }
@@ -688,11 +879,12 @@ pub fn update_offer_os(p: Option<&Package>, status: &str, version: &str, caps: &
     if !(over_stock || (status == "ok" && older(version, p))) { return None }
     let have: Vec<&str> = caps.iter().map(String::as_str).collect();
     let to13 = to13(p);
-    // over stock KiCad (which the pane cannot show here): the pane, with the libraries
-    let reason = if over_stock { format!("It brings KiCad into Backplane's pane{}, with KiCad's standard libraries and Backplane's own.", if os == "macos" { " on the Mac" } else { "" }) }
+    // over stock KiCad (which the pane cannot show here): clarify that stock KiCad works for viewing/export and Backplane's patched build installs beside it
+    let ver = if version.is_empty() { String::new() } else { format!(" {version}") };
+    let reason = if over_stock { format!("Stock KiCad{ver} works for viewing and export. Install Backplane's patched KiCad ({}) alongside it to edit inside Backplane{}, with KiCad's and Backplane's libraries.", p.version, if os == "macos" { " on the Mac" } else { "" }) }
                  else { update_reason_os(&have, version, os, to13).unwrap_or_default() };
     let from = if over_stock { format!("stock KiCad {version}").trim().to_string() } else { version.to_string() };
-    Some(json!({"offer": true, "from": from, "to": p.version, "reason": reason, "mb": p.size >> 20, "size": size_words(p)}))
+    Some(json!({"offer": true, "stock": over_stock, "from": from, "to": p.version, "reason": reason, "mb": p.size >> 20, "size": size_words(p)}))
 }
 /// Why a request is refused, None when it may run. `found`: the KiCad `ipc::runtime` found ("" for none); `status` its status. Only a compatible
 /// Backplane KiCad refuses: a stock or old one is what the install replaces as the runtime the hub picks (the managed folder is searched first).
@@ -711,15 +903,20 @@ pub fn last_line(text: &str) -> String { text.lines().rev().map(str::trim).find(
 
 /// Run the installer to its end: the fetch in Rust, or `standin` (a program given `args`), detached, its output into `log`.
 /// `step` hears each new last line while it runs. Ok(the installed folder) or Err(why, the installer's own last words).
-pub async fn run(standin: Option<&Path>, parent: &Path, p: &Package, log: &Path, mut step: impl FnMut(String), mut bytes: impl FnMut(Bytes)) -> Result<String, String> {
+async fn run_with_cancel(standin: Option<&Path>, parent: &Path, p: &Package, log: &Path, mut step: impl FnMut(String), mut bytes: impl FnMut(Bytes), cancel: Option<Arc<CancelState>>) -> Result<String, String> {
     std::fs::create_dir_all(parent).map_err(|e| format!("could not make {}: {e}", parent.display()))?;
     let Some(standin) = standin else {
         let _ = std::fs::write(log, "");
         let t = tools()?;
-        let r = fetch(&t, &base_url(p), parent, p, log, &mut step, &mut bytes).await.map(|d| d.to_string_lossy().into_owned());
-        if let Err(why) = &r { if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(log) { let _ = std::io::Write::write_all(&mut f, format!("Failed: {why}\n").as_bytes()); } }
+        let r = fetch_with_cancel(&t, &base_url(p), parent, p, log, &mut step, &mut bytes, cancel).await.map(|d| d.to_string_lossy().into_owned());
+        if let Err(why) = &r {
+            if why != CANCELLED_ERR {
+                if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(log) { let _ = std::io::Write::write_all(&mut f, format!("Failed: {why}\n").as_bytes()); }
+            }
+        }
         return r;
     };
+    if cancel.as_deref().is_some_and(CancelState::is_cancelled) { return Err(CANCELLED_ERR.into()) }
     let out = std::fs::File::create(log).map_err(|e| format!("could not write {}: {e}", log.display()))?;
     let err = out.try_clone().map_err(|e| e.to_string())?;
     // Net: it downloads (a copy of the log runs none)
@@ -728,24 +925,94 @@ pub async fn run(standin: Option<&Path>, parent: &Path, p: &Package, log: &Path,
     crate::plat::proc::own_group_tokio(&mut c);
     // "Text file busy": an installer written a moment ago is still open for writing in a child another thread just forked (spawn_busy)
     let mut child = spawn_busy(&mut c).await.map_err(|e| format!("could not start the installer: {e}"))?;
-    if let Some(id) = child.id() { crate::plat::proc::adopt(id, false) }
+    if let Some(id) = child.id() {
+        crate::plat::proc::adopt(id, false);
+        if let Some(cs) = cancel.as_deref() { cs.set_child(id); }
+    }
     let mut said = String::new();
     let status = loop {
-        let done = tokio::time::timeout(std::time::Duration::from_millis(300), child.wait()).await;
+        let done = if let Some(cs) = cancel.as_deref() {
+            tokio::select! {
+                biased;
+                _ = cs.wait() => {
+                    cs.kill_child();
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    cs.clear_child();
+                    return Err(CANCELLED_ERR.into())
+                }
+                r = tokio::time::timeout(std::time::Duration::from_millis(300), child.wait()) => r,
+            }
+        } else {
+            tokio::time::timeout(std::time::Duration::from_millis(300), child.wait()).await
+        };
         let now = last_line(&std::fs::read_to_string(log).unwrap_or_default());
         if !now.is_empty() && now != said { said = now.clone(); step(now) }
         if let Ok(r) = done { break r.map_err(|e| e.to_string())? }
     };
     let dir = parent.join(p.version);
+    if let Some(cs) = cancel.as_deref() {
+        cs.clear_child();
+        if cs.is_cancelled() { return Err(CANCELLED_ERR.into()) }
+        if status.success() && dir.join(p.cli).is_file() {
+            let _ = cs.try_commit();
+        }
+    }
     if status.success() && dir.join(p.cli).is_file() { Ok(dir.to_string_lossy().into()) }
     else if status.success() { Err(format!("the installer ended without {}", dir.join(p.cli).display())) }
     else { Err(if said.is_empty() { format!("the installer stopped ({status})") } else { said }) }
 }
 
-static RUNNING: AtomicBool = AtomicBool::new(false);
-/// What Settings > CAD's row says: `{"state":"running"|"failed"|"done"|"updated","version","note"}` in info `kicad.install`.
+/// Cancel an in-progress KiCad download/install immediately (kills its downloader process group, waits for cleanup and
+/// terminal state publication, and records `onboard.kicad.auto = "cancelled:<ver>"` so setup and automatic managed
+/// upgrades do not restart the cancelled version).
+/// Returns `false` if no install is running or if the install already passed its atomic commit/finalization point.
+pub async fn cancel(hub: &Arc<Hub>) -> bool {
+    let active = {
+        let g = active_slot().lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref().map(|a| (a.version.clone(), a.state.clone(), a.done.clone()))
+    };
+    if let Some((ver, state, done)) = active {
+        let finished = done.notified();
+        if !state.cancel() {
+            // Already committed/finalized: refuse cancellation so we never contradict a finished install or failure.
+            return false;
+        }
+        eprintln!("kicad: cancelling Backplane KiCad {ver} download");
+        let marker = if ver.is_empty() { "cancelled".to_string() } else { format!("cancelled:{ver}") };
+        let _ = hub.commit(&json!({"$":"SettingSet","key":"onboard.kicad.auto","value":marker,"at":crate::hub::now_ms() / 1000})).await;
+        // Wait briefly for the runner task to reap its child, remove stage/partial, publish "cancelled", and release ACTIVE.
+        let still_mine = || {
+            let g = active_slot().lock().unwrap_or_else(|e| e.into_inner());
+            g.as_ref().is_some_and(|a| Arc::ptr_eq(&a.state, &state))
+        };
+        if still_mine() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), finished).await;
+        }
+        return true;
+    }
+    let info = hub.info_now();
+    let st: serde_json::Value = serde_json::from_str(info["kicad.install"].as_str().unwrap_or("")).unwrap_or_default();
+    if st["state"] == "running" && st["cancellable"] != false {
+        // Only clear a stale "running" entry if no new install started meanwhile.
+        if running() { return false }
+        let ver = st["version"].as_str().unwrap_or("").to_string();
+        let marker = if ver.is_empty() { "cancelled".to_string() } else { format!("cancelled:{ver}") };
+        let _ = hub.commit(&json!({"$":"SettingSet","key":"onboard.kicad.auto","value":marker,"at":crate::hub::now_ms() / 1000})).await;
+        say(hub, "cancelled", &ver, CANCELLED_ERR).await;
+        return true;
+    }
+    false
+}
+
+/// What Settings > CAD's row says: `{"state":"running"|"failed"|"done"|"updated"|"cancelled","version","note"}` in info `kicad.install`.
 /// An info key is not in the log, so open views are told to ask again (`bump_views`): the row moves with each step.
 async fn say(hub: &Arc<Hub>, state: &str, version: &str, note: &str) { say_bytes(hub, state, version, note, None).await }
+/// Like `say`, marking a committed post-rename wait as non-cancellable so UIs hide Cancel.
+async fn say_noncancellable(hub: &Arc<Hub>, state: &str, version: &str, note: &str) {
+    let v = json!({"state": state, "version": version, "note": note, "cancellable": false});
+    hub.set_info("kicad.install", &v.to_string()).await; hub.bump_views();
+}
 /// The same with the download's progress: `done`, `total` (bytes; 0 not known), `rate` (bytes a second), `eta` (seconds; 0 not known).
 async fn say_bytes(hub: &Arc<Hub>, state: &str, version: &str, note: &str, b: Option<Bytes>) {
     let mut v = json!({"state": state, "version": version, "note": note});
@@ -753,7 +1020,7 @@ async fn say_bytes(hub: &Arc<Hub>, state: &str, version: &str, note: &str, b: Op
     hub.set_info("kicad.install", &v.to_string()).await; hub.bump_views();
 }
 /// Whether an install runs in this hub now (a "running" left in `kicad.install` by a hub that stopped is not).
-pub fn running() -> bool { RUNNING.load(Ordering::SeqCst) }
+pub fn running() -> bool { active_slot().lock().unwrap_or_else(|e| e.into_inner()).is_some() }
 /// A download an earlier try left (`partial`), with its size: the next install continues it.
 pub fn partial_bytes(home: &Path, p: &Package) -> u64 { std::fs::metadata(partial(&parent(home), p)).map_or(0, |m| m.len()) }
 
@@ -883,7 +1150,10 @@ async fn start_install(hub: &Arc<Hub>, consent: bool, automatic: bool, requested
     let env = super::ipc::pick(candidates_for_engine(&places, &engine));
     let pkg_ver = super::ipc::package_version(&env);
     let pkg = resolve_install_target(is_blood_env(&env), automatic, requested, regular_package(), blood_package(), OFFER_BLOOD)?;
-    if automatic && !pkg.is_some_and(|p| managed_upgrade(&places, &env, p)) { return Ok(String::new()) }
+    if automatic {
+        let auto_set = hub.setting("onboard.kicad.auto").await.unwrap_or_default();
+        if !pkg.is_some_and(|p| managed_upgrade(&places, &env, p) && !auto_suppressed(&auto_set, p.version)) { return Ok(String::new()) }
+    }
     if let Some(why) = refusal(&env.cli, &env.status, &pkg_ver, consent, running(), pkg) { return Err(why) }
     let p = pkg.expect("refusal checks the package");
     let parent = parent(&hub.cfg.home);
@@ -891,63 +1161,101 @@ async fn start_install(hub: &Arc<Hub>, consent: bool, automatic: bool, requested
     let folder = folder_words(&parent, std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).as_deref(), cfg!(windows));
     if let Some(why) = space_refusal(need_bytes(p, partial_bytes(&hub.cfg.home, p)), free_bytes(&parent), &folder) { eprintln!("kicad: install refused: {why}"); return Err(why) }
     let hold = automatic.then(|| crate::update::bundles::Hold::new(parent.join(p.version))).transpose()?;
-    if RUNNING.swap(true, Ordering::SeqCst) { return Err("KiCad is being installed already".into()) }
+    let cancel_state = CancelState::new();
+    let done_notify = Arc::new(tokio::sync::Notify::new());
+    {
+        let mut g = active_slot().lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_some() { return Err("KiCad is being installed already".into()) }
+        *g = Some(ActiveInstall { version: p.version.to_string(), state: cancel_state.clone(), done: done_notify.clone() });
+    }
+    // An explicit user-consented install clears a prior cancellation marker once accepted so retries and future upgrades work normally.
+    if !automatic && hub.setting("onboard.kicad.auto").await.as_deref().is_some_and(|v| v == "cancelled" || v.starts_with("cancelled:")) {
+        let _ = hub.commit(&json!({"$":"SettingSet","key":"onboard.kicad.auto","value":"","at":crate::hub::now_ms() / 1000})).await;
+    }
     // a stand-in installer (tests and rigs): the same arguments, so no real KiCad is downloaded or touched
     let standin = std::env::var_os("BACKPLANE_KICAD_INSTALLER").filter(|s| !s.is_empty()).map(PathBuf::from);
     eprintln!("kicad: installing Backplane KiCad {} into {}{}", p.version, parent.display(), standin.as_ref().map_or(String::new(), |s| format!(" (stand-in {})", s.display())));
     let from = base_url(p); let repo = from_for(p); let from = if from.contains(repo) { repo.to_string() } else { from };
-    say(hub, "running", p.version, &format!("Starting the download from {from}")).await;
+    if !cancel_state.is_cancelled() {
+        say(hub, "running", p.version, &format!("Starting the download from {from}")).await;
+    }
     let started = format!("installing Backplane KiCad {} into {}", p.version, parent.display());
     let h = hub.clone();
     tokio::spawn(async move {
         // the steps' words and, while it downloads, its bytes (at most twice a second to the views)
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Result<String, Bytes>>();
         let h2 = h.clone();
+        let cancel_relay = cancel_state.clone();
         let relay = tokio::spawn(async move {
             let (mut note, mut last, mut seen) = (String::new(), std::time::Instant::now() - std::time::Duration::from_secs(1), Bytes::default());
-            while let Some(m) = rx.recv().await { match m {
-                Ok(l) => { let dl = l.starts_with("Downloading"); note = l.clone(); if !dl { say(&h2, "running", p.version, &l).await } else { say_bytes(&h2, "running", p.version, &l, Some(Bytes::default())).await } }
-                Err(b) => { seen = b; if last.elapsed().as_millis() >= 500 || (b.total > 0 && b.done >= b.total) { last = std::time::Instant::now(); say_bytes(&h2, "running", p.version, &note, Some(b)).await } }
-            } }
+            while let Some(m) = rx.recv().await {
+                if cancel_relay.is_cancelled() { break }
+                match m {
+                    Ok(l) => { let dl = l.starts_with("Downloading"); note = l.clone(); if !dl { say(&h2, "running", p.version, &l).await } else { say_bytes(&h2, "running", p.version, &l, Some(Bytes::default())).await } }
+                    Err(b) => { seen = b; if last.elapsed().as_millis() >= 500 || (b.total > 0 && b.done >= b.total) { last = std::time::Instant::now(); say_bytes(&h2, "running", p.version, &note, Some(b)).await } }
+                }
+            }
             seen
         });
         let tx2 = tx.clone();
-        let r = run(standin.as_deref(), &parent, p, &parent.join(".install.log"), |l| { let _ = tx.send(Ok(l)); }, |b| { let _ = tx2.send(Err(b)); }).await;
+        let r = run_with_cancel(standin.as_deref(), &parent, p, &parent.join(".install.log"), |l| { let _ = tx.send(Ok(l)); }, |b| { let _ = tx2.send(Err(b)); }, Some(cancel_state.clone())).await;
         drop(tx2);
         drop(tx); let seen = relay.await.unwrap_or_default();
+        // Once committed (r.is_ok()), cancellation is refused: publish non-cancellable state while waiting on the visibility hold.
         if r.is_ok() {
             if let Some(gate) = &hold {
                 let busy = async || super::ipc::busy().await || super::embed::any_session_live();
                 if busy().await {
-                    say(&h, "running", p.version, "Verified. Waiting for KiCad sessions to close or Backplane to restart").await;
+                    say_noncancellable(&h, "running", p.version, "Verified. Waiting for KiCad sessions to close or Backplane to restart").await;
                     gate.wait(busy).await;
                 }
             }
         }
         drop(hold);
-        RUNNING.store(false, Ordering::SeqCst);
-        // An explicit install of KiCad Blood that succeeded leaves `legacy` so the newly installed runtime takes effect immediately.
-        // A failed install never changes the setting.
-        if r.is_ok() && !automatic && is_blood_package(p) && h.setting("kicad.engine").await.as_deref() == Some("legacy") {
-            let _ = h.commit(&json!({"$":"SettingSet","key":"kicad.engine","value":"auto","at":crate::hub::now_ms() / 1000})).await;
-        }
-        // Settings > Editors/Labs names the new KiCad (and its Install row goes) before the install says it is done: whoever reads "done" reads the new status with it
-        super::ipc::publish_cad(&h).await;
-        // the pane's `support` from the new runtime (its manifest and api.desc), before anyone reads "done": else the pane kept the missing
-        // runtime's until something read it again
-        if r.is_ok() { let env = super::ipc::runtime(&h).await; super::embed::refresh_support(&h.cfg.home, &env); }
-        match &r {
-            Ok(dir) => {
-                super::ae_theme::sync_for_runtime(p.version, "dark");
-                eprintln!("kicad: installed Backplane KiCad {} in {dir}", p.version);
-                // "done" instructs desktop clients to reopen the active pane.
-                // Background upgrades only change subsequent launches.
-                say(&h, if automatic { "updated" } else { "done" }, p.version, &format!("Installed Backplane KiCad {} in {dir}", p.version)).await
+        // Atomically finalize non-cancelled failures before async publish_cad() so a concurrent cancel() cannot return true and then be contradicted by "failed".
+        let was_cancelled = if matches!(&r, Err(why) if why == CANCELLED_ERR) || cancel_state.is_cancelled() {
+            true
+        } else if r.is_err() {
+            !cancel_state.try_commit() && cancel_state.is_cancelled()
+        } else {
+            false
+        };
+        if was_cancelled {
+            eprintln!("kicad: install of Backplane KiCad {} cancelled", p.version);
+            say(&h, "cancelled", p.version, CANCELLED_ERR).await;
+        } else {
+            // An explicit install of KiCad Blood that succeeded leaves `legacy` so the newly installed runtime takes effect immediately.
+            // A failed install never changes the setting.
+            if r.is_ok() {
+                say_noncancellable(&h, "running", p.version, "Finishing installation").await;
+                if !automatic && is_blood_package(p) && h.setting("kicad.engine").await.as_deref() == Some("legacy") {
+                    let _ = h.commit(&json!({"$":"SettingSet","key":"kicad.engine","value":"auto","at":crate::hub::now_ms() / 1000})).await;
+                }
             }
-            // a stopped download is not a failure for good: its own words, and its bytes (the bar stays where it got to)
-            Err(why) if why.starts_with("The download stopped") => { eprintln!("kicad: download stopped: {why}"); say_bytes(&h, "failed", p.version, why, Some(Bytes { rate: 0, eta: 0, ..seen })).await }
-            Err(why) => { eprintln!("kicad: install failed: {why}"); say(&h, "failed", p.version, &format!("KiCad install failed: {why}")).await }
+            // Settings > Editors/Labs names the new KiCad (and its Install row goes) before the install says it is done: whoever reads "done" reads the new status with it
+            super::ipc::publish_cad(&h).await;
+            // the pane's `support` from the new runtime (its manifest and api.desc), before anyone reads "done": else the pane kept the missing
+            // runtime's until something read it again
+            if r.is_ok() { let env = super::ipc::runtime(&h).await; super::embed::refresh_support(&h.cfg.home, &env); }
+            match &r {
+                Ok(dir) => {
+                    super::ae_theme::sync_for_runtime(p.version, "dark");
+                    eprintln!("kicad: installed Backplane KiCad {} in {dir}", p.version);
+                    // "done" instructs desktop clients to reopen the active pane.
+                    // Background upgrades only change subsequent launches.
+                    say(&h, if automatic { "updated" } else { "done" }, p.version, &format!("Installed Backplane KiCad {} in {dir}", p.version)).await
+                }
+                // a stopped download is not a failure for good: its own words, and its bytes (the bar stays where it got to)
+                Err(why) if why.starts_with("The download stopped") => { eprintln!("kicad: download stopped: {why}"); say_bytes(&h, "failed", p.version, why, Some(Bytes { rate: 0, eta: 0, ..seen })).await }
+                Err(why) => { eprintln!("kicad: install failed: {why}"); say(&h, "failed", p.version, &format!("KiCad install failed: {why}")).await }
+            }
         }
+        // Release lifecycle slot only AFTER terminal state is published so no subsequent install can race with this task's progress or terminal status.
+        {
+            let mut g = active_slot().lock().unwrap_or_else(|e| e.into_inner());
+            if g.as_ref().is_some_and(|a| Arc::ptr_eq(&a.state, &cancel_state)) { *g = None; }
+        }
+        done_notify.notify_waiters();
         h.bump_views();
     });
     Ok(started)
@@ -1025,7 +1333,7 @@ mod tests {
             std::fs::write(src.join("share/backplane/api.desc"), "x").unwrap();
             let serve = r.join("serve"); std::fs::create_dir_all(&serve).unwrap(); let asset = format!("{root}.tar.gz");
             assert!(std::process::Command::new("tar").arg("-czf").arg(serve.join(&asset)).arg("-C").arg(r.join("src")).arg(&root).status().unwrap().success());
-            let sum = String::from_utf8(std::process::Command::new("sha256sum").arg(serve.join(&asset)).output().unwrap().stdout).unwrap().split(' ').next().unwrap().to_string();
+            let sum = sha256_file(&serve.join(&asset)).unwrap();
             std::fs::write(serve.join("SHA256SUMS"), format!("{sum}  {asset}\n")).unwrap();
             let bin = r.join("bin"); std::fs::create_dir_all(&bin).unwrap();
             exe(&bin.join("curl"), &format!("#!/bin/sh\nhead=; case \"$*\" in *-fsSIL*) head=1;; esac\nwhile [ $# -gt 1 ]; do [ \"$1\" = -o ] && out=$2; shift; done\nf={}/$(basename \"$1\")\n[ -f \"$f\" ] || exit 22\nif [ -n \"$head\" ]; then echo 'HTTP/2 200'; echo \"Content-Length: $(wc -c <\"$f\")\"; exit 0; fi\ncp \"$f\" \"$out\"\n", serve.display()));
@@ -1066,7 +1374,7 @@ mod tests {
         std::fs::write(src.join("share/backplane/api.desc"), "x").unwrap();
         let serve = r.join("serve"); std::fs::create_dir_all(&serve).unwrap(); let asset = format!("{root}.tar.gz");
         assert!(std::process::Command::new("tar").arg("-czf").arg(serve.join(&asset)).arg("-C").arg(r.join("src")).arg(&root).status().unwrap().success());
-        let sum = String::from_utf8(std::process::Command::new("sha256sum").arg(serve.join(&asset)).output().unwrap().stdout).unwrap().split(' ').next().unwrap().to_string();
+        let sum = sha256_file(&serve.join(&asset)).unwrap();
         std::fs::write(serve.join("SHA256SUMS"), format!("{sum}  {asset}\n")).unwrap();
         let bin = r.join("bin"); std::fs::create_dir_all(&bin).unwrap();
         // curl -fsSL -o OUT URL: the file of that name from serve/ (fails like curl -f for anything else)
@@ -1120,40 +1428,41 @@ mod tests {
             version: "10.99.0-bp.13.6".into(),
             ..Default::default()
         };
+        let reg_ver = LINUX.version;
         let k17 = Env {
-            cli: parent.join("10.99.0-bp.17.3/bin/kicad-cli").to_string_lossy().into(),
+            cli: parent.join(format!("{reg_ver}/bin/kicad-cli")).to_string_lossy().into(),
             status: "ok".into(),
-            version: "10.99.0-bp.17.3".into(),
+            version: reg_ver.into(),
             ..Default::default()
         };
-        // Regular -> regular stays automatic (13.6 -> 17.3), regardless of DEFAULT_BLOOD / OFFER_BLOOD
+        // Regular -> regular stays automatic (13.6 -> current regular pin), regardless of DEFAULT_BLOOD / OFFER_BLOOD
         assert_eq!(resolve_install_target(false, true, None, Some(&LINUX), Some(&LINUX_BLOOD), false), Ok(Some(&LINUX)));
         assert_eq!(resolve_install_target(false, true, None, Some(&LINUX), Some(&LINUX_BLOOD), true), Ok(Some(&LINUX)));
         assert!(managed_upgrade(&places, &k13, &LINUX));
         // Regular -> Blood is NEVER automatic
         assert!(!managed_upgrade(&places, &k17, &LINUX_BLOOD));
-        // Strip above the pane NEVER offers 18.0 to a 17.3 user under either pin
-        assert!(update_offer_os(Some(&LINUX), "ok", "10.99.0-bp.17.3", &[], "linux").is_none());
-        assert!(update_offer_os(Some(&LINUX_BLOOD), "ok", "10.99.0-bp.17.3", &[], "linux").is_none());
-        // Regular 13.6 on regular default offers 17.3 in the strip
-        assert_eq!(update_offer_os(Some(&LINUX), "ok", "10.99.0-bp.13.6", &[], "linux").unwrap()["to"], "10.99.0-bp.17.3");
-        // Race guard: strip offered 13.6 -> 17.3, auto-update finished first, user presses Update -> NEVER installs Blood
+        // Strip above the pane NEVER offers 18.0 to a current regular user under either pin
+        assert!(update_offer_os(Some(&LINUX), "ok", reg_ver, &[], "linux").is_none());
+        assert!(update_offer_os(Some(&LINUX_BLOOD), "ok", reg_ver, &[], "linux").is_none());
+        // Regular 13.6 on regular default offers the pinned regular version in the strip
+        assert_eq!(update_offer_os(Some(&LINUX), "ok", "10.99.0-bp.13.6", &[], "linux").unwrap()["to"], reg_ver);
+        // Race guard: strip offered 13.6 -> current regular pin, auto-update finished first, user presses Update -> NEVER installs Blood
         let target_no_ver = resolve_install_target(false, false, None, Some(&LINUX), Some(&LINUX_BLOOD), true).unwrap();
         assert_eq!(target_no_ver, Some(&LINUX));
-        assert!(refusal(&k17.cli, "ok", "10.99.0-bp.17.3", true, false, target_no_ver).is_some(), "older client with no version is refused once 17.3 is installed, never switched to Blood");
-        let target_17 = resolve_install_target(false, false, Some("10.99.0-bp.17.3"), Some(&LINUX), Some(&LINUX_BLOOD), true).unwrap();
+        assert!(refusal(&k17.cli, "ok", reg_ver, true, false, target_no_ver).is_some(), "older client with no version is refused once current regular pin is installed, never switched to Blood");
+        let target_17 = resolve_install_target(false, false, Some(reg_ver), Some(&LINUX), Some(&LINUX_BLOOD), true).unwrap();
         assert_eq!(target_17, Some(&LINUX));
-        assert!(refusal(&k17.cli, "ok", "10.99.0-bp.17.3", true, false, target_17).is_some());
+        assert!(refusal(&k17.cli, "ok", reg_ver, true, false, target_17).is_some());
         // Stale offered version -> rejected, never falls back to Blood
         assert!(resolve_install_target(false, false, Some("10.99.0-bp.13.6"), Some(&LINUX), Some(&LINUX_BLOOD), true).is_err());
         // OFFER_BLOOD = false refuses an explicit request for the pinned Blood; OFFER_BLOOD = true accepts it
         assert!(resolve_install_target(false, false, Some(LINUX_BLOOD.version), Some(&LINUX), Some(&LINUX_BLOOD), false).is_err());
         assert_eq!(resolve_install_target(false, false, Some(LINUX_BLOOD.version), Some(&LINUX), Some(&LINUX_BLOOD), true), Ok(Some(&LINUX_BLOOD)));
-        // Blood 18.0 -> Blood 18.1 stays automatic even when regular is default and OFFER_BLOOD is false; Blood 18.0 -> regular 17.3 NEVER happens
+        // Blood 18.1 -> Blood 18.2 stays automatic even when regular is default and OFFER_BLOOD is false; Blood 18.1 -> regular 17.3 NEVER happens
         assert_eq!(resolve_install_target(true, true, None, Some(&LINUX), Some(&LINUX_BLOOD), false), Ok(Some(&LINUX_BLOOD)));
-        let b18_dir = parent.join("10.99.0-bp.18.0");
+        let b18_dir = parent.join("10.99.0-bp.18.1");
         std::fs::create_dir_all(b18_dir.join("bin")).unwrap();
-        std::fs::write(b18_dir.join("manifest.json"), r#"{"version":"10.99.0-bp.18.0","engineVersion":"10.99.0-bp.17.4+blood","engine":"blood"}"#).unwrap();
+        std::fs::write(b18_dir.join("manifest.json"), r#"{"version":"10.99.0-bp.18.1","engineVersion":"10.99.0-bp.17.4+blood","engine":"blood"}"#).unwrap();
         let b18 = Env {
             cli: b18_dir.join("bin/blood-kicad-cli").to_string_lossy().into(),
             root: b18_dir.to_string_lossy().into(),
@@ -1161,8 +1470,8 @@ mod tests {
             version: "10.99.0-bp.17.4+blood".into(),
             ..Default::default()
         };
-        let b18_1 = Package { version: "10.99.0-bp.18.1", release: "backplane-kicad-v10.99.0-bp.18.1", asset: "backplane-kicad-linux-x86_64-10.99.0-bp.18.1.tar.gz", ..LINUX_BLOOD };
-        assert!(managed_upgrade(&places, &b18, &b18_1));
+        let b18_2 = LINUX_BLOOD;
+        assert!(managed_upgrade(&places, &b18, &b18_2));
         assert!(!managed_upgrade(&places, &b18, &LINUX));
         // After Go back (legacy set) with 17.2 and 18.0 on disk, start_install sees 17.2 (not 18.0):
         // explicit Update KiCad to 17.3 is allowed, and automatic updates follow 17.x rather than Blood.
@@ -1188,11 +1497,11 @@ mod tests {
             let ver_leg = super::super::ipc::package_version(&env_leg);
             assert_eq!(ver_leg, "10.99.0-bp.17.2", "legacy prefers regular 17.2 over 18.0 on disk");
             assert!(!is_blood_env(&env_leg));
-            assert_eq!(resolve_install_target(is_blood_env(&env_leg), false, Some("10.99.0-bp.17.3"), Some(&LINUX), Some(&LINUX_BLOOD), false), Ok(Some(&LINUX)));
-            assert!(refusal(&env_leg.cli, &env_leg.status, &ver_leg, true, false, Some(&LINUX)).is_none(), "17.2 -> 17.3 update allowed under legacy");
+            assert_eq!(resolve_install_target(is_blood_env(&env_leg), false, Some(reg_ver), Some(&LINUX), Some(&LINUX_BLOOD), false), Ok(Some(&LINUX)));
+            assert!(refusal(&env_leg.cli, &env_leg.status, &ver_leg, true, false, Some(&LINUX)).is_none(), "17.2 -> current regular pin update allowed under legacy");
             assert_eq!(resolve_install_target(is_blood_env(&env_leg), true, None, Some(&LINUX), Some(&LINUX_BLOOD), false), Ok(Some(&LINUX)));
             assert!(managed_upgrade(&places_leg, &env_leg, &LINUX));
-            assert!(!managed_upgrade(&places_leg, &env_leg, &b18_1));
+            assert!(!managed_upgrade(&places_leg, &env_leg, &b18_2));
         }
         // On Blood 18.0 with regular default, no offer to downgrade to 17.3
         assert!(update_offer_os(Some(&LINUX), "ok", "10.99.0-bp.18.0", &[], "linux").is_none());
@@ -1379,6 +1688,108 @@ mod tests {
             }); });
             assert!(std::fs::read_dir(&parent).unwrap().next().is_none(), "round {n}: nothing left");
         }
+    }
+
+    #[test] fn stock_kicad_and_cancelled_download_never_trigger_auto_install() {
+        assert_eq!(decide(Some(&WINDOWS), "stock", "10.0.9", ""), Action::Offer);
+        assert_eq!(decide(Some(&WINDOWS), "missing", "", ""), Action::Auto);
+        assert_eq!(decide(Some(&WINDOWS), "missing", "", "cancelled"), Action::Offer);
+        assert_eq!(decide(Some(&WINDOWS), "missing", "", "failed"), Action::Offer);
+        let offer = update_offer_os(Some(&WINDOWS), "stock", "10.0.9", &[], "windows").expect("stock offer on windows");
+        assert_eq!(offer["stock"], true);
+        let reason = offer["reason"].as_str().unwrap();
+        assert!(reason.contains("Stock KiCad 10.0.9 works for viewing and export"), "{reason}");
+        assert!(reason.contains("Backplane's patched KiCad"), "{reason}");
+        assert!(!reason.to_lowercase().contains("too old"), "{reason}");
+        // Commit point prevents post-rename cancellation; cancellation before commit prevents commit.
+        let cs_commit = CancelState::new();
+        assert!(cs_commit.try_commit());
+        assert!(cs_commit.is_committed());
+        assert!(!cs_commit.cancel(), "cannot cancel after commit point");
+        assert!(!cs_commit.is_cancelled());
+        let cs_cancel = CancelState::new();
+        assert!(cs_cancel.cancel());
+        assert!(cs_cancel.is_cancelled());
+        assert!(!cs_cancel.try_commit(), "cannot commit after cancellation");
+        // Cancelled version suppresses automatic managed upgrades until a newer version or explicit retry.
+        assert!(auto_suppressed("cancelled", WINDOWS.version));
+        assert!(auto_suppressed(&format!("cancelled:{}", WINDOWS.version), WINDOWS.version));
+        assert!(!auto_suppressed("cancelled:10.99.0-bp.17.2", WINDOWS.version));
+        assert!(!auto_suppressed("", WINDOWS.version));
+    }
+
+    #[cfg(unix)] #[test] fn cancelling_tool_kills_descendant_holding_stdout_pipe() {
+        let r = tmp("rf-cancel-desc");
+        let prog = r.join("parent.sh");
+        let pid_file = r.join("child.pid");
+        let ready = r.join("child.ready");
+        // Parent spawns a background descendant that inherits stdout and exits immediately; stdout stays open until killed.
+        exe(&prog, &format!(
+            "#!/bin/sh\nsleep 60 &\necho $! > {}\ntouch {}\nexit 0\n",
+            pid_file.display(), ready.display()
+        ));
+        let cancel = CancelState::new();
+        let cancel_trigger = cancel.clone();
+        let ready_watch = ready.clone();
+        let log = r.join("log");
+        let res = rt().block_on(async {
+            let trigger = tokio::spawn(async move {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !ready_watch.is_file() && std::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                assert!(ready_watch.is_file(), "descendant should have started");
+                cancel_trigger.cancel();
+            });
+            let got = tool_with_cancel(&prog, &[], &log, || {}, Some(cancel.as_ref())).await;
+            trigger.await.unwrap();
+            got
+        });
+        assert_eq!(res, Err(CANCELLED_ERR.into()));
+        let desc_pid: u32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        // Wait briefly for the kernel to reap the killed grandchild (which is reparented to init/subreaper after parent exits).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while crate::plat::proc::alive(desc_pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!crate::plat::proc::alive(desc_pid), "descendant process {desc_pid} holding stdout must be killed on cancel");
+    }
+
+    #[cfg(unix)] #[test] fn cancelling_fetch_kills_downloader_and_cleans_stage_and_partial() {
+        let r = tmp("rf-cancel");
+        let (p, _) = fixture_v(&r, false, "0.0.1-bp.9");
+        let bin = r.join("slowbin"); std::fs::create_dir_all(&bin).unwrap();
+        let pid_file = r.join("curl.pid");
+        let started = r.join("curl.started");
+        exe(&bin.join("curl"), &format!(
+            "#!/bin/sh\ncase \"$*\" in *-fsSIL*) echo 'HTTP/2 200'; echo 'Content-Length: 1000000'; exit 0;; esac\nwhile [ $# -gt 1 ]; do [ \"$1\" = -o ] && out=$2; shift; done\necho $$ > {}\nprintf partial > \"$out\"\ntouch {}\nsleep 60\n",
+            pid_file.display(), started.display()
+        ));
+        let t = tools_in(false, None, &sysdirs(&bin)).unwrap();
+        let cancel = CancelState::new();
+        let cancel_trigger = cancel.clone();
+        let started_watch = started.clone();
+        let parent = r.join("home/kicad");
+        let log = r.join("log");
+        let res = rt().block_on(async {
+            let trigger = tokio::spawn(async move {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !started_watch.is_file() && std::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                assert!(started_watch.is_file(), "stand-in curl should have started");
+                cancel_trigger.cancel();
+            });
+            let got = fetch_with_cancel(&t, "https://x/r/", &parent, &p, &log, &mut |_| {}, &mut |_| {}, Some(cancel)).await;
+            trigger.await.unwrap();
+            got
+        });
+        assert_eq!(res, Err(CANCELLED_ERR.into()));
+        let child_pid: u32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        assert!(!crate::plat::proc::alive(child_pid), "downloader process {child_pid} must be terminated on cancel");
+        assert!(!parent.join(p.version).exists(), "cancelled install must not move runtime into place");
+        assert!(!partial(&parent, &p).exists(), "cancelled install removes partial download");
+        assert!(!parent.join(format!(".install-{}.lock", p.version)).exists(), "lock removed on cancel");
     }
 
     // ---- the real thing, for CI (windows-latest) and any machine with a network: `cargo test real_ -- --ignored --nocapture --test-threads=1` ----

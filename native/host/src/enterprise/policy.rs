@@ -2507,7 +2507,7 @@ impl PolicyState {
             "bot.say" | "bots.say" | "bot.tasks.act" | "bots.give" | "presence.act" => {
                 self.check_capability(Capability::ComputeBotsOperate)
             }
-            "bots.create" | "bots.delete" | "bot.delete" | "bots.routine" | "home.move" => {
+            "bots.create" | "bot.create" | "bots.delete" | "bot.delete" | "bots.routine" | "home.move" => {
                 self.check_capability(Capability::ComputeBotsManage)
             }
             "approval.cards.act" | "approval.grants.revoke" | "prompt.second_machine.act" => {
@@ -2551,7 +2551,7 @@ impl PolicyState {
             "order.buy" | "order.cancel" | "thread.buy" => self.check_capability(Capability::OrdersApprove),
 
             // Admin / updates
-            "app.update" | "update.now" | "update.channel" | "fleet.update.start" | "fleet.update.cancel" | "fleet.update.settings" => {
+            "app.update" | "update.now" | "update.cancel" | "update.later" | "update.channel" | "fleet.update.start" | "fleet.update.cancel" | "fleet.update.settings" => {
                 self.check_capability(Capability::AdminManage)
             }
 

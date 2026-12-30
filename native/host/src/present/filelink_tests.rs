@@ -32,3 +32,42 @@ fn open(thread: &str, pid: &str, action: &'static str, value: &str) -> Plan { Pl
     assert_eq!(plan_of("ta", "/w/amp/src/main.rs"), open("ta", "pa", "fm-open", "src/main.rs"));
     assert_eq!(plan_of("ta", "/w/amp/fw/app.bin"), Plan::Os("/w/amp/fw/app.bin".into()));
 }
+
+#[test] fn allowed_normalizes_windows_paths_and_preserves_posix_case() {
+    assert_eq!(allowed_key(r"C:\Dev\Fixtures\Jig_v5.STEP"), "c:/dev/fixtures/jig_v5.step");
+    assert_eq!(allowed_key(r"\\?\C:\Dev\Fixtures\Jig_v5.step"), "c:/dev/fixtures/jig_v5.step");
+    assert_eq!(allowed_key(r"\\?\UNC\Server\Share\CAD\Part.step"), "//server/share/cad/part.step");
+    assert_eq!(allowed_key("/home/User/CAD/Part.step"), "/home/User/CAD/Part.step");
+
+    let win_fwd = "C:/Work/Fixtures/pogo_jig_test_norm.step";
+    let win_back = r"c:\work\fixtures\Pogo_Jig_Test_Norm.STEP";
+    let win_ext = r"\\?\C:\Work\Fixtures\pogo_jig_test_norm.step";
+    allow(win_fwd);
+    assert!(allowed(win_fwd), "exact match");
+    assert!(allowed(win_back), "Windows backslash and case variant must match");
+    assert!(allowed(win_ext), "Windows \\\\?\\ extended path must match");
+
+    let posix_a = "/tmp/bp-filelink-test/CaseA.step";
+    let posix_b = "/tmp/bp-filelink-test/casea.step";
+    allow(posix_a);
+    assert!(allowed(posix_a));
+    assert!(!allowed(posix_b), "POSIX paths stay case-sensitive");
+}
+
+#[cfg(unix)]
+#[test] fn a_short_project_link_can_resolve_to_a_longer_unicode_path() {
+    let dir = crate::plat::tmp::canonical("project-link");
+    let root = dir.join("root");
+    let folder = "🚀".repeat(48);
+    std::fs::create_dir_all(root.join(&folder)).unwrap();
+    let target = root.join(&folder).join("板.kicad_pro");
+    std::fs::write(&target, "").unwrap();
+    let link = dir.join("a.kicad_pro");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let mut s = st();
+    s.apply(&json!({"$":"ProjectCreated","id":"pl","title":"Link","root":root.to_string_lossy(),"at":10}));
+    s.apply(&json!({"$":"ThreadCreated","id":"tl","project":"pl","title":"Link","at":11}));
+    let pcb = target.with_extension("kicad_pcb");
+    assert_eq!(plan(&s, "tl", link.to_str().unwrap(), "", &|f| f == pcb.to_str().unwrap()),
+        open("tl", "pl", "fm-open", &format!("{folder}/板.kicad_pcb")));
+}
