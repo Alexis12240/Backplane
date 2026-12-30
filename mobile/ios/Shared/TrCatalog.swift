@@ -12241,7 +12241,7 @@ gpui.appupdate.progress	{percent}% · {done} of {total} MB	{percent}% · {done} 
     static func kicad_said_advice_stop_copper(name: String, a: String) -> String { f("kicad.said.advice.stop.copper", ["name": name, "a": a]) }
 
     /// kicad.said.advice.stop.do = Put a fuse of {f} A after {ref}: it carries the {a} A of every day, and this fault is {n} times its rating
-    static func kicad_said_advice_stop_do(f: String, ref: String, a: String, n: String) -> String { f("kicad.said.advice.stop.do", ["f": f, "ref": ref, "a": a, "n": n]) }
+    static func kicad_said_advice_stop_do(f: String, ref: String, a: String, n: String) -> String { Self.f("kicad.said.advice.stop.do", ["f": f, "ref": ref, "a": a, "n": n]) }
 
     /// kicad.said.advice.stop.limit.do = Limit the current that {ref} gives: a fuse would not open in time
     static func kicad_said_advice_stop_limit_do(ref: String) -> String { f("kicad.said.advice.stop.limit.do", ["ref": ref]) }
