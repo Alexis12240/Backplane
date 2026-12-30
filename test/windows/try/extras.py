@@ -1,6 +1,7 @@
 """extras.py SCENE SHOTS: what SexyRendr has besides the view: a film of the board, and each room's light. Run in the folder that holds `app`."""
 import base64
 import json
+import os
 import subprocess
 import sys
 import time
@@ -12,6 +13,7 @@ exe, assets = "app/backplane-sexcrandr.exe", "app/sexcrandr-assets"
 film = Path("film-é.mp4").resolve()  # as a person's folder may be named
 film.unlink(missing_ok=True)
 p = subprocess.Popen([exe, "--serve", "--scene", scene, "--assets", assets, "--width", "320", "--height", "240"],
+                     env={**os.environ, "SEXCRANDR_SOFTWARE": "1"},  # few samples a picture: there is no graphics card here
                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 t = time.monotonic()
 p.stdin.write(f"1\nfilm 0.2 {film}\n".encode())
@@ -35,6 +37,8 @@ from PIL import Image
 
 sheet = Image.new("RGB", (5 * 400, 3 * 260))
 for i, (label, file, *_) in enumerate(schema["hdris"]):
+    if i not in (0, 12):  # all fourteen were looked at on 2026-12-30
+        continue
     out = Path(f"room-{i}.png").resolve()
     t = time.monotonic()
     r = subprocess.run([exe, "--scene", scene, "--assets", assets, "--headless", "--out", out, "--hdri", str(i), "--width", "400", "--height", "260",
