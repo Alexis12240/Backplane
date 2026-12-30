@@ -6,6 +6,10 @@ One setting, shared by the Mech viewer (STEP/GLB parts) and the 3D board viewer,
 `viewer_bg`: `auto` (default) | `light` | `dark` | `custom`; `viewer_bg_custom`: `#rrggbb` (sRGB), used when `custom`.
 `auto` follows the app's theme (the phone's light/dark, the desktop's resolved theme) and changes live with it. The viewer redraws when either changes.
 
+On the desktop the custom colour is one of 16 swatches (`VIEWER_BG_SWATCHES` in `native/gpui/src/local.rs`; Android has the same list) or any colour by three sliders: `viewer-bg-hue` (0 to 360), `viewer-bg-saturation` and `viewer-bg-brightness` (0 to 100). They are in Settings, and in the board view's right-click menu under More background colours. The sliders' values are kept beside the colour, so a grey keeps the hue it came from.
+
+In SexyRendr the picture that moves and the final one must be equally bright on every background: a light left out of `deferred_lighting.wgsl` shows as the view dimming while it turns.
+
 ## The background: a vertical gradient, top to bottom, sRGB bytes
 | resolved | top | bottom |
 | --- | --- | --- |

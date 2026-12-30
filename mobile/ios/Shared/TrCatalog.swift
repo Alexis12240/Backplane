@@ -2237,6 +2237,17 @@ gpui.viewerbg.mint	Mint	ミント	Menta
 gpui.viewerbg.rose	Rose	ローズ	Rosa
 gpui.viewerbg.plum	Plum	プラム	Ciruela
 gpui.viewerbg.navy	Navy	ネイビー	Marino
+gpui.viewerbg.snow	Snow	スノー	Nieve
+gpui.viewerbg.ink	Ink	インク	Tinta
+gpui.viewerbg.amber	Amber	アンバー	Ámbar
+gpui.viewerbg.terracotta	Terracotta	テラコッタ	Terracota
+gpui.viewerbg.olive	Olive	オリーブ	Oliva
+gpui.viewerbg.teal	Teal	ティール	Turquesa
+gpui.viewerbg.lilac	Lilac	ライラック	Lila
+gpui.viewerbg.wine	Wine	ワイン	Vino
+gpui.viewerbg.hue	Hue	色相	Tono
+gpui.viewerbg.saturation	Saturation	彩度	Saturación
+gpui.viewerbg.brightness	Brightness	明るさ	Brillo
 gpui.solidrenderer	3D renderer	3D レンダラー	Renderizador 3D
 gpui.solidrenderer.note	Auto keeps light 3D models on integrated graphics and moves heavy models to a dedicated GPU when available.	自動は軽量な3Dモデルを内蔵グラフィックスで描画し、重いモデルは利用可能な場合に専用GPUへ切り替えます。	Automático mantiene los modelos 3D ligeros en la gráfica integrada y cambia los pesados a la GPU dedicada cuando hay una disponible.
 gpui.solidrenderer.dedicated	Dedicated GPU	専用 GPU	GPU dedicada
@@ -7216,6 +7227,7 @@ sexcrandr.menu.copy	Copy {part}'s data	{part} の情報をコピー	Copiar datos
 sexcrandr.menu.back.light	Light background	明るい背景	Fondo claro
 sexcrandr.menu.back.dark	Dark background	暗い背景	Fondo oscuro
 sexcrandr.menu.back.auto	Background like the app's theme	アプリのテーマに合わせた背景	Fondo como el tema de la app
+sexcrandr.menu.back.pick	More background colours…	背景の色をもっと見る…	Más colores de fondo…
 sexcrandr.launch	Launching SexyRendr studio window...	SexyRendr のスタジオウィンドウを開いています…	Abriendo la ventana del estudio de SexyRendr…
 sexcrandr.opened	Opened in SexyRendr	SexyRendr で開きました	Se abrió en SexyRendr
 sexcrandr.phone.title	SexyRendr	SexyRendr	SexyRendr
