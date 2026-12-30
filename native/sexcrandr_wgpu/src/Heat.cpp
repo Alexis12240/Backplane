@@ -15,12 +15,20 @@ constexpr float kReachMm = 3.0f;   // a body may stand out this far from its foo
 constexpr size_t kPlumes = 6;
 constexpr size_t kRow = 10;       // numbers in a part's row (field.wgsl, fieldBody)
 
+constexpr float kLamp = 4.0f;     // from here to 5 the part grid says how bright a lamp is (field.wgsl, fieldGlow)
+constexpr float kLamps = 10.0f;   // and from here on, before the numbers go to the shader, which lamp of a film it is
+
 struct alignas(16) FieldUbo {
     float inv[16];
     float cells[4];   // left and top of the cells, mm; their two pitches, mm
     float board[4];   // bottom and top faces, mm; how much of the map there is; its kind: 0 none, 1 heat, 2 copper
     uint32_t size[4]; // cells across and down; the part grid across and down
     uint32_t from[4]; // the shades' count; where the faces, the parts' rows and the part grid begin
+    uint32_t more[4]; // where the shades begin
+};
+struct FieldsUbo {
+    FieldUbo of[2];  // the one shown, and the one it takes the place of
+    float over[4];   // how far the change is
 };
 
 struct alignas(16) HeatUbo {
@@ -56,6 +64,21 @@ std::pair<size_t, float> between(const std::vector<double>& at, double s) {
     return {i, float(std::clamp((s - at[i]) / std::max(1e-9, at[i + 1] - at[i]), 0.0, 1.0))};
 }
 
+// What the marks of a map say of its parts.
+std::map<std::string, int> saysOf(const Json& doc) {
+    std::map<std::string, int> says;
+    for (const auto& mark : doc.value("marks", Json::array())) {
+        const std::string pad = mark.value("pad", "");
+        // whether a hand can touch it, when that is what the map is of
+        const std::string hand = mark.value("touch", "");
+        const int say = !hand.empty() ? hand == "ok" ? CopperMap::Safe : hand == "near" ? CopperMap::Past : hand == "unknown" ? CopperMap::Nothing : CopperMap::Fault
+                      : mark.value("fault", false) ? CopperMap::Fault : mark.contains("over") ? CopperMap::Past : CopperMap::Named;
+        int& had = says[pad.substr(0, pad.find('.'))]; // a pad is `U3.2`
+        had = std::max(had, say);
+    }
+    return says;
+}
+
 // Colours as the hub writes them, `#rrggbb`.
 std::vector<float> shadesOf(const Json& colors) {
     std::vector<float> out;
@@ -80,16 +103,37 @@ std::vector<uint16_t> words(const std::string& text) {
 HeatFilm HeatFilm::read(const std::filesystem::path& path) {
     const Json doc = readJson(path);
     HeatFilm f;
-    f.ambient = doc.at("ambient_c");
-    f.high = doc.at("high");
+    f.ambient = doc.value("ambient_c", 25.0f);
+    f.high = doc.value("high", 100.0f);
     f.x0 = doc.at("x0");
     f.y0 = doc.at("y0");
     f.pitch = doc.at("pitch");
-    f.scale = doc.at("scale");
+    f.scale = doc.value("scale", 1.0f);
     f.nx = doc.at("nx");
     f.ny = doc.at("ny");
     f.at = doc.at("at").get<std::vector<double>>();
-    f.shades = shadesOf(doc.at("colors"));
+    const Json& colors = doc.at("colors");
+    f.shades = shadesOf(colors.is_object() ? colors.at("dark") : colors);
+    if (doc.value("copper", false)) {
+        f.copper = true;
+        const uint64_t all = uint64_t(f.nx) * f.ny * 2 * f.at.size();
+        if (f.at.empty() || !f.nx || !f.ny || uint64_t(f.nx) * f.ny > (1u << 22) || all > (1u << 28) || !(f.pitch > 0.0f))
+            throw std::runtime_error("Invalid film of a circuit");
+        // each instant is runs of the same step, its value and then how many there are, less one
+        f.steps.reserve(all);
+        for (const auto& frame : doc.at("frames")) {
+            const auto runs = base64(frame.get_ref<const std::string&>());
+            for (size_t i = 0; i + 1 < runs.size() && f.steps.size() < all; i += 2) f.steps.insert(f.steps.end(), size_t(runs[i + 1]) + 1, runs[i]);
+        }
+        if (f.steps.size() != all) throw std::runtime_error("Invalid film of a circuit");
+        f.says = saysOf(doc);
+        const Json lamps = doc.value("lights", Json::object());
+        for (const auto& [ref, levels] : lamps.items()) {
+            auto of = levels.get<std::vector<float>>();
+            if (of.size() == f.at.size()) f.lights[ref] = std::move(of);
+        }
+        return f;
+    }
     f.faces = words(doc.at("faces").get_ref<const std::string&>());
     const uint64_t cells = uint64_t(f.nx) * f.ny;
     if (f.at.empty() || !cells || cells > (1u << 22) || !(f.pitch > 0.0f) || f.faces.size() != cells * 2 * f.at.size())
@@ -177,12 +221,9 @@ CopperMap CopperMap::read(const std::filesystem::path& path) {
             }
         }
     });
-    for (const auto& mark : doc.value("marks", Json::array())) {
-        const std::string pad = mark.value("pad", "");
-        const int say = mark.value("fault", false) ? Fault : mark.contains("over") ? Past : Named;
-        int& had = m.says[pad.substr(0, pad.find('.'))]; // a pad is `U3.2`
-        had = std::max(had, say);
-    }
+    m.says = saysOf(doc);
+    const Json lamps = doc.value("lights", Json::object());
+    for (const auto& [ref, level] : lamps.items()) m.lights[ref] = std::clamp(level.get<float>(), 0.0f, 1.0f);
     return m;
 }
 
@@ -246,32 +287,46 @@ void HeatLayer::createPipelines(const WgpuContext& ctx, const std::filesystem::p
 
 // Which part stands over each quarter millimetre, seen from the front and from the back. The
 // geometry is batched by material, so a part is found by the box of its footprint.
-void HeatLayer::placeParts(const sexcrandr::SceneManifest& scene) {
-    mStale = false;
-    mRows.clear();
-    if (!mOn) {
+void HeatLayer::Told::place(const sexcrandr::SceneManifest& scene) {
+    placed = true;
+    rows.clear();
+    if (!warms) {
         // every part is asked for, so that none takes its neighbour's
-        standOver(scene, mCopper.x0, mCopper.y0, mCopper.nx * mCopper.pitch, mCopper.ny * mCopper.pitch, [&](const std::string& ref) {
-            const auto found = mCopper.says.find(ref);
-            return found == mCopper.says.end() ? 0.0f : float(found->second);
+        standOver(scene, copper.x0, copper.y0, copper.nx * copper.pitch, copper.ny * copper.pitch, [&](const std::string& ref) {
+            const auto found = copper.says.find(ref);
+            const auto lamp = copper.lights.find(ref);
+            const float say = found == copper.says.end() ? 0.0f : float(found->second);
+            return lamp != copper.lights.end() && say < float(CopperMap::Fault) ? kLamp + 0.999f * lamp->second : say;
         });
         return;
     }
-    standOver(scene, mFilm.x0, mFilm.y0, mFilm.nx * mFilm.pitch, mFilm.ny * mFilm.pitch, [&](const std::string& ref) {
-        const auto found = mFilm.parts.find(ref);
-        if (found == mFilm.parts.end()) return -1.0f;
-        mRows.push_back(&found->second);
-        return float(mRows.size() - 1);
+    if (film.copper) {
+        lamps.clear();
+        standOver(scene, film.x0, film.y0, film.nx * film.pitch, film.ny * film.pitch, [&](const std::string& ref) {
+            const auto found = film.says.find(ref);
+            const auto lamp = film.lights.find(ref);
+            if (lamp == film.lights.end() || (found != film.says.end() && found->second == CopperMap::Fault))
+                return found == film.says.end() ? 0.0f : float(found->second);
+            lamps.push_back(&lamp->second);
+            return kLamps + float(lamps.size() - 1);
+        });
+        return;
+    }
+    standOver(scene, film.x0, film.y0, film.nx * film.pitch, film.ny * film.pitch, [&](const std::string& ref) {
+        const auto found = film.parts.find(ref);
+        if (found == film.parts.end()) return -1.0f;
+        rows.push_back(&found->second);
+        return float(rows.size() - 1);
     });
 }
 
 template <class Row>
-void HeatLayer::standOver(const sexcrandr::SceneManifest& scene, float x0, float y0, float wide, float high, Row&& of) {
-    mGridW = uint32_t(std::clamp(std::ceil(wide / kGridMm), 1.0f, 2048.0f));
-    mGridH = uint32_t(std::clamp(std::ceil(high / kGridMm), 1.0f, 2048.0f));
-    const float dx = wide / mGridW, dy = high / mGridH;
-    const size_t cells = size_t(mGridW) * mGridH;
-    mGrid.assign(cells * 2, -1.0f);
+void HeatLayer::Told::standOver(const sexcrandr::SceneManifest& scene, float x0, float y0, float wide, float high, Row&& of) {
+    gridW = uint32_t(std::clamp(std::ceil(wide / kGridMm), 1.0f, 2048.0f));
+    gridH = uint32_t(std::clamp(std::ceil(high / kGridMm), 1.0f, 2048.0f));
+    const float dx = wide / gridW, dy = high / gridH;
+    const size_t cells = size_t(gridW) * gridH;
+    grid.assign(cells * 2, -1.0f);
     std::vector<float> best(cells * 2, 1e30f);
     for (const auto& c : scene.components) {
         const float row = of(c.ref);
@@ -280,8 +335,8 @@ void HeatLayer::standOver(const sexcrandr::SceneManifest& scene, float x0, float
         const float area = std::max(0.0f, b[2] - b[0]) * std::max(0.0f, b[3] - b[1]);
         const int i0 = std::max(0, int((b[0] - kReachMm - x0) / dx));
         const int j0 = std::max(0, int((b[1] - kReachMm - y0) / dy));
-        const int i1 = std::min(int(mGridW) - 1, int((b[2] + kReachMm - x0) / dx));
-        const int j1 = std::min(int(mGridH) - 1, int((b[3] + kReachMm - y0) / dy));
+        const int i1 = std::min(int(gridW) - 1, int((b[2] + kReachMm - x0) / dx));
+        const int j1 = std::min(int(gridH) - 1, int((b[3] + kReachMm - y0) / dy));
         for (int j = j0; j <= j1; ++j) {
             for (int i = i0; i <= i1; ++i) {
                 const float x = x0 + (i + 0.5f) * dx, y = y0 + (j + 0.5f) * dy;
@@ -293,8 +348,8 @@ void HeatLayer::standOver(const sexcrandr::SceneManifest& scene, float x0, float
                 for (int side = 0; side < 2; ++side) {
                     // A lead comes through to the other side, but what stands there goes first.
                     const float r = rank + (c.bottom() == (side == 1) ? 0.0f : 1e7f);
-                    const size_t at = side * cells + size_t(j) * mGridW + i;
-                    if (r < best[at]) { best[at] = r; mGrid[at] = row; }
+                    const size_t at = side * cells + size_t(j) * gridW + i;
+                    if (r < best[at]) { best[at] = r; grid[at] = row; }
                 }
             }
         }
@@ -318,8 +373,8 @@ WGPUBindGroupLayout HeatLayer::mapLayout(const WgpuContext& ctx) {
 WGPUBindGroup HeatLayer::mapGroup(const WgpuContext& ctx) {
     if (mFieldBG) return mFieldBG;
     if (!mFieldUbo) {
-        const FieldUbo none{};
-        mFieldUbo = ctx.createBuffer(nullptr, sizeof(FieldUbo), WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "field_ubo");
+        const FieldsUbo none{};
+        mFieldUbo = ctx.createBuffer(nullptr, sizeof(FieldsUbo), WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "field_ubo");
         wgpuQueueWriteBuffer(ctx.queue, mFieldUbo, 0, &none, sizeof(none));
     }
     if (!mData) {
@@ -328,7 +383,7 @@ WGPUBindGroup HeatLayer::mapGroup(const WgpuContext& ctx) {
         mDataBytes = sizeof(none);
     }
     WGPUBindGroupEntry e[2]{};
-    e[0].binding = 0; e[0].buffer = mFieldUbo; e[0].size = sizeof(FieldUbo);
+    e[0].binding = 0; e[0].buffer = mFieldUbo; e[0].size = sizeof(FieldsUbo);
     e[1].binding = 1; e[1].buffer = mData; e[1].size = WGPU_WHOLE_SIZE;
     WGPUBindGroupDescriptor bgd{};
     bgd.layout = mapLayout(ctx);
@@ -337,42 +392,94 @@ WGPUBindGroup HeatLayer::mapGroup(const WgpuContext& ctx) {
     return mFieldBG = wgpuDeviceCreateBindGroup(ctx.device, &bgd);
 }
 
+void HeatLayer::hide() {
+    mFresh = false;
+    if (mFade > 0.0f && mNow.any()) { mWas = std::move(mNow); mOver = 0.0f; }
+    else if (mFade > 0.0f && !mWas.any()) mOver = 0.0f; // the first comes over the board itself
+    else if (mFade <= 0.0f) { mWas = {}; mOver = 1.0f; }
+    mNow = {};
+}
+
+void HeatLayer::pass(float seconds) {
+    if (!fading()) return;
+    mOver = std::min(1.0f, mOver + std::min(seconds / std::max(mFade, 1e-3f), 0.125f));
+    if (!fading()) { mWas = {}; mFresh = false; }
+}
+
 void HeatLayer::prepare(const WgpuContext& ctx, const sexcrandr::SceneManifest& scene, const Mat4& assembly) {
     mapGroup(ctx);
-    FieldUbo u{};
+    FieldsUbo u{};
+    u.over[0] = 1.0f;
     if (!active()) { wgpuQueueWriteBuffer(ctx.queue, mFieldUbo, 0, &u, sizeof(u)); return; }
-    if (mStale) { placeParts(scene); mFresh = false; }
-    const std::vector<float>& shades = mOn ? mFilm.shades : mCopper.shades;
-    const uint32_t nx = mOn ? mFilm.nx : mCopper.nx, ny = mOn ? mFilm.ny : mCopper.ny;
-    const size_t cells = size_t(nx) * ny * 2;
-    const size_t faces = shades.size(), rows = faces + cells;
-    const size_t grid = rows + (mOn ? mRows.size() * kRow : 0);
-    if (!mFresh) {
-        std::vector<float> data;
-        data.reserve(grid + mGrid.size() + 1);
-        // the scale is what is shown; a surface's own colour is in light
-        for (float v : shades) data.push_back(v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f));
-        if (mOn) {
-            const auto [i, f] = between(mFilm.at, mFilm.seconds(mWay));
-            const size_t next = std::min(i + 1, mFilm.at.size() - 1);
-            const float unit = mFilm.scale / std::max(0.1f, mFilm.high - mFilm.ambient);
-            auto put = [&, i = i, f = f](const std::vector<uint16_t>& from, size_t n) {
-                const uint16_t *a = &from[i * n], *b = &from[next * n];
-                for (size_t c = 0; c < n; ++c) data.push_back((a[c] + (float(b[c]) - a[c]) * f) * unit);
-            };
-            put(mFilm.faces, cells);
-            size_t at = grid + mGrid.size();
-            for (const auto* p : mRows) {
-                data.insert(data.end(), p->box.begin(), p->box.end());
-                data.insert(data.end(), {p->high, p->back ? 1.0f : 0.0f, p->reach, float(p->nx), float(p->ny), float(at)});
-                at += size_t(p->nx) * p->ny * 6;
+    const Mat4 back = inverseMat4(assembly);
+    std::vector<float> data;
+    size_t base = 0; // where this one's numbers begin
+    for (int which = 0; which < 2; ++which) {
+        Told& told = which ? mWas : mNow;
+        if (!told.any()) continue;
+        if (!told.placed) { told.place(scene); mFresh = false; }
+        const HeatFilm& film = told.film;
+        const std::vector<float>& shades = told.warms ? film.shades : told.copper.shades;
+        const uint32_t nx = told.warms ? film.nx : told.copper.nx, ny = told.warms ? film.ny : told.copper.ny;
+        const size_t cells = size_t(nx) * ny * 2;
+        const size_t faces = base + shades.size(), rows = faces + cells;
+        const size_t grid = rows + (told.warms ? told.rows.size() * kRow : 0), after = grid + told.grid.size();
+        size_t end = after;
+        if (told.warms) for (const auto* p : told.rows) end += size_t(p->nx) * p->ny * 6;
+        if (!mFresh) {
+            data.reserve(end + 1);
+            // the scale is what is shown; a surface's own colour is in light
+            for (float v : shades) data.push_back(v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f));
+            if (told.warms) {
+                const auto [i, f] = between(film.at, film.seconds(told.way));
+                const size_t next = std::min(i + 1, film.at.size() - 1);
+                const float unit = film.scale / std::max(0.1f, film.high - film.ambient);
+                auto put = [&, i = i, f = f](const std::vector<uint16_t>& from, size_t n) {
+                    const uint16_t *a = &from[i * n], *b = &from[next * n];
+                    for (size_t c = 0; c < n; ++c) data.push_back((a[c] + (float(b[c]) - a[c]) * f) * unit);
+                };
+                if (film.copper) {
+                    const uint8_t *a = &film.steps[i * cells], *b = &film.steps[next * cells];
+                    const float last = std::max<float>(1.0f, float(shades.size() / 3 - 1));
+                    for (size_t c = 0; c < cells; ++c) {
+                        // where only one of the two has a value, that one stands
+                        const float from = a[c] ? a[c] : b[c], to = b[c] ? b[c] : a[c];
+                        data.push_back(from > 0.0f ? (from + (to - from) * f - 1.0f) / last : -1.0f);
+                    }
+                    for (float v : told.grid) {
+                        if (v >= kLamps) {
+                            const auto& lamp = *told.lamps[size_t(v - kLamps)];
+                            v = kLamp + 0.999f * std::clamp(lamp[i] + (lamp[next] - lamp[i]) * f, 0.0f, 1.0f);
+                        }
+                        data.push_back(v);
+                    }
+                } else {
+                put(film.faces, cells);
+                size_t at = after;
+                for (const auto* p : told.rows) {
+                    data.insert(data.end(), p->box.begin(), p->box.end());
+                    data.insert(data.end(), {p->high, p->back ? 1.0f : 0.0f, p->reach, float(p->nx), float(p->ny), float(at)});
+                    at += size_t(p->nx) * p->ny * 6;
+                }
+                data.insert(data.end(), told.grid.begin(), told.grid.end());
+                for (const auto* p : told.rows) put(p->cells, size_t(p->nx) * p->ny * 6);
+                }
+            } else {
+                data.insert(data.end(), told.copper.faces.begin(), told.copper.faces.end());
+                data.insert(data.end(), told.grid.begin(), told.grid.end());
             }
-            data.insert(data.end(), mGrid.begin(), mGrid.end());
-            for (const auto* p : mRows) put(p->cells, size_t(p->nx) * p->ny * 6);
-        } else {
-            data.insert(data.end(), mCopper.faces.begin(), mCopper.faces.end());
-            data.insert(data.end(), mGrid.begin(), mGrid.end());
         }
+        FieldUbo& of = u.of[which];
+        std::memcpy(of.inv, back.m, sizeof(of.inv));
+        of.cells[0] = told.warms ? film.x0 : told.copper.x0; of.cells[1] = told.warms ? film.y0 : told.copper.y0;
+        of.cells[2] = of.cells[3] = told.warms ? film.pitch : told.copper.pitch;
+        of.board[0] = scene.boardYBot_mm; of.board[1] = scene.boardYTop_mm; of.board[2] = mBlend; of.board[3] = told.warms && !film.copper ? 1.0f : 2.0f;
+        of.size[0] = nx; of.size[1] = ny; of.size[2] = told.gridW; of.size[3] = told.gridH;
+        of.from[0] = uint32_t(shades.size() / 3); of.from[1] = uint32_t(faces); of.from[2] = uint32_t(rows); of.from[3] = uint32_t(grid);
+        of.more[0] = uint32_t(base);
+        base = end;
+    }
+    if (!mFresh && !data.empty()) {
         const size_t bytes = data.size() * sizeof(float);
         if (bytes != mDataBytes) {
             if (mData) wgpuBufferRelease(mData);
@@ -385,13 +492,8 @@ void HeatLayer::prepare(const WgpuContext& ctx, const sexcrandr::SceneManifest& 
         wgpuQueueWriteBuffer(ctx.queue, mData, 0, data.data(), bytes);
         mFresh = true;
     }
-    const Mat4 back = inverseMat4(assembly);
-    std::memcpy(u.inv, back.m, sizeof(u.inv));
-    u.cells[0] = mOn ? mFilm.x0 : mCopper.x0; u.cells[1] = mOn ? mFilm.y0 : mCopper.y0;
-    u.cells[2] = u.cells[3] = mOn ? mFilm.pitch : mCopper.pitch;
-    u.board[0] = scene.boardYBot_mm; u.board[1] = scene.boardYTop_mm; u.board[2] = mBlend; u.board[3] = mOn ? 1.0f : 2.0f;
-    u.size[0] = nx; u.size[1] = ny; u.size[2] = mGridW; u.size[3] = mGridH;
-    u.from[0] = uint32_t(shades.size() / 3); u.from[1] = uint32_t(faces); u.from[2] = uint32_t(rows); u.from[3] = uint32_t(grid);
+    // it sets off and arrives gently
+    u.over[0] = mOver * mOver * (3.0f - 2.0f * mOver);
     wgpuQueueWriteBuffer(ctx.queue, mFieldUbo, 0, &u, sizeof(u));
 }
 
@@ -406,20 +508,20 @@ void HeatLayer::sample(const WgpuContext& ctx, WGPUCommandEncoder enc, const sex
         mWidth = width;
         mHeight = height;
     }
-    const double now = mFilm.seconds(mWay);
+    const double now = mNow.film.seconds(mNow.way);
     HeatUbo u{};
     std::memcpy(u.invViewProj, frame.invViewProj.m, sizeof(u.invViewProj));
     u.board[0] = frame.diagM * 1000.0f;
     {
-        const float clock = mFilm.played(now);
+        const float clock = mNow.film.played(now);
         size_t n = 0;
         std::vector<std::string> seen;
-        for (const auto& limit : mFilm.limits) {
+        for (const auto& limit : mNow.film.limits) {
             if (n == kPlumes || limit.at > now) break;
-            const auto part = mFilm.parts.find(limit.ref);
+            const auto part = mNow.film.parts.find(limit.ref);
             const auto where = std::find_if(scene.components.begin(), scene.components.end(),
                                             [&](const auto& c) { return c.ref == limit.ref; });
-            if (part == mFilm.parts.end() || where == scene.components.end() ||
+            if (part == mNow.film.parts.end() || where == scene.components.end() ||
                 std::find(seen.begin(), seen.end(), limit.ref) != seen.end()) continue;
             seen.push_back(limit.ref);
             const auto& box = where->bounds;
@@ -428,7 +530,7 @@ void HeatLayer::sample(const WgpuContext& ctx, WGPUCommandEncoder enc, const sex
             const Vec3 from = frame.assembly.transformPoint(
                 {(box[0] + box[2]) * 0.0005f, y * 0.001f, (box[1] + box[3]) * 0.0005f});
             const Vec3 up = frame.assembly.transformDir({0.0f, part->second.back ? -1.0f : 1.0f, 0.0f});
-            const float burned = clock - mFilm.played(limit.at);
+            const float burned = clock - mNow.film.played(limit.at);
             // Only on the side that faces up: smoke does not go through a board.
             if (up.y <= 0.0f || burned <= 0.0f) continue;
             const float width = std::min(box[2] - box[0], box[3] - box[1]) * 0.4f;

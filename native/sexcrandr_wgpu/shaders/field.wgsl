@@ -3,50 +3,75 @@
 // gloss and what is mirrored are the scene's. The numbers and the scale are the hub's.
 // gbuffer.wgsl and pathtrace.wgsl are compiled with this in front of them; HeatLayer fills the group.
 
+// How much light a lamp at full brightness gives, against its own colour in the studio's light. Not a measurement: the eye's
+// range is far more than a screen's, and this is where it reads as lit.
+const LAMP_LIGHT : f32 = 5.0;
+// Lit from within, a coloured body gives off a deeper colour than it shows by day: the light has gone through it.
+fn lampColour(c : vec3<f32>) -> vec3<f32> { return c * c / max(max(c.r, max(c.g, c.b)), 0.001); }
+
 struct Field {
     inv    : mat4x4<f32>, // from the world to the assembly
     cells  : vec4<f32>,   // left and top of the cells, mm; their two pitches, mm
     board  : vec4<f32>,   // bottom and top faces, mm; how much of the map there is, 0 to 1; its kind: 1 heat, 2 copper
     size   : vec4<u32>,   // cells across and down; the part grid across and down
     start  : vec4<u32>,   // where in the numbers begin: the shades' count; the faces; the parts' rows; the part grid
+    more   : vec4<u32>,   // where its shades begin
 };
-@group(2) @binding(0) var<uniform> uField : Field;
+// The one shown, and the one it takes the place of while the two change over.
+struct Fields { told : array<Field, 2>, over : vec4<f32> }; // over.x: how far the change is, 0 to 1
+@group(2) @binding(0) var<uniform> uFields : Fields;
 @group(2) @binding(1) var<storage, read> fieldAt : array<f32>;
 
 const LUMA : vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 
 // A place on the scale, 0 to 1, as a surface's own colour.
-fn fieldShade(way : f32) -> vec3<f32> {
-    let last = uField.start.x - 1u;
+fn fieldShade(m : u32, way : f32) -> vec3<f32> {
+    let last = uFields.told[m].start.x - 1u;
     let q = clamp(way, 0.0, 1.0) * f32(last);
-    let k = min(u32(q), last - 1u) * 3u;
+    let k = uFields.told[m].more.x + min(u32(q), last - 1u) * 3u;
     let a = vec3<f32>(fieldAt[k], fieldAt[k + 1u], fieldAt[k + 2u]);
     let b = vec3<f32>(fieldAt[k + 3u], fieldAt[k + 4u], fieldAt[k + 5u]);
     return mix(a, b, q - floor(min(q, f32(last) - 1.0)));
 }
 
 // The four cells round a point of a face. y: how much of them has a value (a cell under 0 has none).
-fn fieldFace(p : vec2<f32>, side : u32) -> vec2<f32> {
-    let last = vec2<f32>(uField.size.xy) - 1.0;
-    let q = clamp((p - uField.cells.xy) / uField.cells.zw - 0.5, vec2<f32>(0.0), last);
+fn fieldFace(m : u32, p : vec2<f32>, side : u32) -> vec2<f32> {
+    let last = vec2<f32>(uFields.told[m].size.xy) - 1.0;
+    let q = clamp((p - uFields.told[m].cells.xy) / uFields.told[m].cells.zw - 0.5, vec2<f32>(0.0), last);
     let a = vec2<u32>(q);
     let b = min(a + 1u, vec2<u32>(last));
     let f = q - vec2<f32>(a);
-    let w = uField.size.x;
-    let at = uField.start.y + side * w * uField.size.y;
+    let w = uFields.told[m].size.x;
+    let at = uFields.told[m].start.y + side * w * uFields.told[m].size.y;
     let v = vec4<f32>(fieldAt[at + a.y * w + a.x], fieldAt[at + a.y * w + b.x], fieldAt[at + b.y * w + a.x], fieldAt[at + b.y * w + b.x]);
     let g = vec4<f32>((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y) * step(vec4<f32>(0.0), v);
     let all = dot(g, vec4<f32>(1.0));
     return vec2<f32>(dot(g, v) / max(all, 1e-6), all);
 }
 
-// The row of the part that stands over a point on a side of the board (of copper: what the map says of it), -1 for none.
-fn fieldPart(p : vec2<f32>, side : u32) -> i32 {
-    let wide = vec2<f32>(uField.size.xy) * uField.cells.zw;
-    let last = vec2<i32>(uField.size.zw) - 1;
-    let q = vec2<u32>(clamp(vec2<i32>(floor((p - uField.cells.xy) / wide * vec2<f32>(uField.size.zw))), vec2<i32>(0), last));
-    return i32(fieldAt[uField.start.w + (side * uField.size.w + q.y) * uField.size.z + q.x]);
+// How bright the lamp at a point is, 0 to 1: a part whose light the circuit's current makes.
+fn glowBy(m : u32, world : vec3<f32>, role : i32) -> f32 {
+    if (uFields.told[m].board.w < 1.5 || role != 3) { return 0.0; }
+    let p = (uFields.told[m].inv * vec4<f32>(world, 1.0)).xyz * 1000.0;
+    let side = select(1u, 0u, p.y > (uFields.told[m].board.x + uFields.told[m].board.y) * 0.5);
+    let say = fieldSays(m, p.xz, side);
+    return select(0.0, (say - 4.0) * uFields.told[m].board.z, say >= 4.0 && say < 5.5);
 }
+fn fieldGlow(world : vec3<f32>, role : i32) -> f32 {
+    let t = uFields.over.x;
+    let now = glowBy(0u, world, role);
+    if (t >= 1.0) { return now; }
+    return mix(glowBy(1u, world, role), now, t);
+}
+
+// The row of the part that stands over a point on a side of the board (of copper: what the map says of it), -1 for none.
+fn fieldSays(m : u32, p : vec2<f32>, side : u32) -> f32 {
+    let wide = vec2<f32>(uFields.told[m].size.xy) * uFields.told[m].cells.zw;
+    let last = vec2<i32>(uFields.told[m].size.zw) - 1;
+    let q = vec2<u32>(clamp(vec2<i32>(floor((p - uFields.told[m].cells.xy) / wide * vec2<f32>(uFields.told[m].size.zw))), vec2<i32>(0), last));
+    return fieldAt[uFields.told[m].start.w + (side * uFields.told[m].size.w + q.y) * uFields.told[m].size.z + q.x];
+}
+fn fieldPart(m : u32, p : vec2<f32>, side : u32) -> i32 { return i32(floor(fieldSays(m, p, side))); }
 
 // One layer of a part's cells, evenly from middle to middle.
 fn fieldLayer(at : u32, n : vec2<u32>, q : vec2<f32>, k : u32) -> f32 {
@@ -61,13 +86,13 @@ fn fieldLayer(at : u32, n : vec2<u32>, q : vec2<f32>, k : u32) -> f32 {
 // A part's own heat at a point of it: by its cells inside of its body, and along a lead from the body to the copper it
 // is soldered to. A row holds the body's left, top, right and bottom, its height, whether it is on the back, how far its
 // leads reach, its cells across and down, and where they begin.
-fn fieldBody(p : vec3<f32>, side : u32, row : u32) -> f32 {
-    let o = uField.start.z + row * 10u;
+fn fieldBody(m : u32, p : vec3<f32>, side : u32, row : u32) -> f32 {
+    let o = uFields.told[m].start.z + row * 10u;
     let box = vec4<f32>(fieldAt[o], fieldAt[o + 1u], fieldAt[o + 2u], fieldAt[o + 3u]);
     let back = fieldAt[o + 5u] > 0.5;
-    let up = select(p.y - uField.board.y, uField.board.x - p.y, back);
+    let up = select(p.y - uFields.told[m].board.y, uFields.told[m].board.x - p.y, back);
     // a lead's end on the other side of the board
-    if (up < -0.02) { return fieldFace(p.xz, select(1u, 0u, back)).x; }
+    if (up < -0.02) { return fieldFace(m, p.xz, select(1u, 0u, back)).x; }
     let n = vec2<u32>(u32(fieldAt[o + 7u]), u32(fieldAt[o + 8u]));
     let at = u32(fieldAt[o + 9u]);
     let q = clamp((p.xz - box.xy) / max(box.zw - box.xy, vec2<f32>(1e-3)) * vec2<f32>(n) - 0.5, vec2<f32>(0.0), vec2<f32>(n - 1u));
@@ -77,47 +102,60 @@ fn fieldBody(p : vec3<f32>, side : u32, row : u32) -> f32 {
     let off = length(max(max(box.xy - p.xz, p.xz - box.zw), vec2<f32>(0.0)));
     let lead = clamp((off - 0.15) / max(fieldAt[o + 6u], 0.3), 0.0, 1.0);
     if (lead <= 0.0) { return body; }
-    return mix(body, fieldFace(p.xz, side).x, lead);
+    return mix(body, fieldFace(m, p.xz, side).x, lead);
 }
 
 // Whether a simulation has taken the surfaces over.
-fn fieldOn() -> bool { return uField.board.w > 0.5 && uField.board.z > 0.5; }
+fn fieldOn() -> bool {
+    let m = select(1u, 0u, uFields.over.x > 0.5);
+    return uFields.told[m].board.w > 0.5 && uFields.told[m].board.z > 0.5;
+}
 
 // rgb: the surface's colour by the map, a: how much of it is the map's.
-fn mapped(world : vec3<f32>, normal : vec3<f32>, role : i32, base : vec3<f32>) -> vec4<f32> {
-    if (uField.board.w < 0.5 || role > 4) { return vec4<f32>(0.0); }
-    let p = (uField.inv * vec4<f32>(world, 1.0)).xyz * 1000.0;
-    let side = select(1u, 0u, p.y > (uField.board.x + uField.board.y) * 0.5);
+fn mappedBy(m : u32, world : vec3<f32>, normal : vec3<f32>, role : i32, base : vec3<f32>) -> vec4<f32> {
+    if (uFields.told[m].board.w < 0.5 || role > 4) { return vec4<f32>(0.0); }
+    let p = (uFields.told[m].inv * vec4<f32>(world, 1.0)).xyz * 1000.0;
+    let side = select(1u, 0u, p.y > (uFields.told[m].board.x + uFields.told[m].board.y) * 0.5);
     // what the surface has of its own: print, copper and bands still show, by how light they are
     let own = sqrt(clamp(dot(base, LUMA), 0.0, 1.0));
-    if (uField.board.w > 1.5) {
+    if (uFields.told[m].board.w > 1.5) {
         // copper: what carries has the scale's colour, and the rest steps back
         let grey = vec3<f32>(dot(base, LUMA));
         let rest = mix(grey, base, 0.35) * 0.55;
         var c = vec2<f32>(0.0);
         var o = vec2<f32>(0.0);
         if (role < 2 || role == 4) {
-            c = fieldFace(p.xz, side);
+            c = fieldFace(m, p.xz, side);
             // the other face's copper shows through the board, fainter; not through what is soldered on this one
-            if (role < 2) { o = fieldFace(p.xz, 1u - side); }
+            if (role < 2) { o = fieldFace(m, p.xz, 1u - side); }
         }
-        var out = mix(rest, fieldShade(o.x) * 0.55 + 0.012, 0.8 * smoothstep(0.35, 0.65, o.y));
-        out = mix(out, fieldShade(c.x), smoothstep(0.35, 0.65, c.y));
+        var out = mix(rest, fieldShade(m, o.x) * 0.55 + 0.012, 0.8 * smoothstep(0.35, 0.65, o.y));
+        out = mix(out, fieldShade(m, c.x), smoothstep(0.35, 0.65, c.y));
         if (role == 3) {
             // a part at fault is red and one past a limit amber, and one that feeds or draws keeps its own colour
-            let say = fieldPart(p.xz, side);
-            if (say == 1) { out = base; }
+            let say = fieldPart(m, p.xz, side);
+            if (say == 1 || say == 4) { out = base; }
+            if (say == 6) { out = vec3<f32>(0.05, 0.42, 0.14) * (0.35 + 0.8 * own); }
             if (say == 2) { out = vec3<f32>(0.90, 0.36, 0.03) * (0.35 + 0.8 * own); }
             if (say == 3) { out = vec3<f32>(0.80, 0.035, 0.03) * (0.35 + 0.8 * own); }
         }
-        return vec4<f32>(out, uField.board.z);
+        return vec4<f32>(out, uFields.told[m].board.z);
     }
     var way = 0.0;
-    if (role == 2) { way = mix(fieldFace(p.xz, 1u).x, fieldFace(p.xz, 0u).x, clamp((p.y - uField.board.x) / max(uField.board.y - uField.board.x, 1e-3), 0.0, 1.0)); }
+    if (role == 2) { way = mix(fieldFace(m, p.xz, 1u).x, fieldFace(m, p.xz, 0u).x, clamp((p.y - uFields.told[m].board.x) / max(uFields.told[m].board.y - uFields.told[m].board.x, 1e-3), 0.0, 1.0)); }
     else {
-        way = fieldFace(p.xz, side).x;
-        if (role == 3) { let row = fieldPart(p.xz, side); if (row >= 0) { way = fieldBody(p, side, u32(row)); } }
+        way = fieldFace(m, p.xz, side).x;
+        if (role == 3) { let row = fieldPart(m, p.xz, side); if (row >= 0) { way = fieldBody(m, p, side, u32(row)); } }
     }
-    return vec4<f32>(fieldShade(way) * (0.72 + 0.5 * own) + 0.02 * own * own, uField.board.z);
+    return vec4<f32>(fieldShade(m, way) * (0.72 + 0.5 * own) + 0.02 * own * own, uFields.told[m].board.z);
 }
 
+// The same, with what was shown before going as this comes.
+fn mapped(world : vec3<f32>, normal : vec3<f32>, role : i32, base : vec3<f32>) -> vec4<f32> {
+    let now = mappedBy(0u, world, normal, role, base);
+    let t = uFields.over.x;
+    if (t >= 1.0) { return now; }
+    let was = mappedBy(1u, world, normal, role, base);
+    let a = mix(was.a, now.a, t);
+    return vec4<f32>(mix(was.rgb * was.a, now.rgb * now.a, t) / max(a, 1e-6), a);
+}

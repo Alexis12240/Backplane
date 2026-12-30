@@ -250,7 +250,7 @@ struct DataPowerPanel: View {
     }
     /// What there is to see, at the head of the panel: a press shows it, or asks the agent for it.
     @ViewBuilder private func starts(_ d: JObject) -> some View {
-        let all = items(Power.objs(d, "starts"), "id")
+        let all = items(Power.starts(d), "id")
         if !all.isEmpty { Head(title: Tr.k("gpui.mgmt.start.title")) { EmptyView() } }
         ForEach(all) { s in
             let words = Power.startWords(s.o), film = Power.str(s.o, "kind") == "film", ready = Power.str(s.o, "state") == "ready"
@@ -263,7 +263,7 @@ struct DataPowerPanel: View {
     }
     /// The one pressed too early.
     private func startNext(_ d: JObject) {
-        guard let s = Power.objs(d, "starts").first(where: { Power.str($0, "id") == st.next }), Power.str(s, "state") != "working" else { return }
+        guard let s = Power.starts(d).first(where: { Power.str($0, "id") == st.next }), Power.str(s, "state") != "working" else { return }
         st.next = ""
         if Power.str(s, "state") == "ready" { start(d, s) }
     }

@@ -11,6 +11,8 @@ export interface HeatFilm {
   bodies?: Record<string, { back: boolean; high: number; t: number[][] }>;
   /** `typical`: the limit is its kind's (`of`), not its own. */
   events: Array<{ at: number; kind: string; ref: string; limit_c?: number; of?: string; typical?: boolean }>; no_mass: string[];
+  /** The watts are the mean of so many seconds of the circuit at work. */
+  mean_of?: number;
 }
 
 /** How long the whole film plays, s. */

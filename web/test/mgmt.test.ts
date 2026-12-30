@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { buildBomUndoParams, filterBomLines, findingRefs, heatEstimate, inUnit, isBomWriteCurrent, isChecksFixCurrent, loadPercent, mgmtPanelsOf, modelFile, modelSearchUrl, powerChange, powerNumbers, startAsk, startOn } from "../src/mgmt-model";
+import { buildBomUndoParams, filterBomLines, findingRefs, heatEstimate, inUnit, isBomWriteCurrent, isChecksFixCurrent, loadPercent, mgmtPanelsOf, modelFile, modelSearchUrl, powerChange, powerNumbers, shownStarts, startAsk, startOn } from "../src/mgmt-model";
 
 describe("Management strip pure model", () => {
   test("what the Power panel offers first: lit by its own map, and asking whose request it names", () => {
@@ -84,4 +84,10 @@ describe("Management strip pure model", () => {
     // Switched project -> discarded
     expect(isChecksFixCurrent(start, { watchGen: 2, project: "/proj/B", threadId: "t1", threadGen: 5 })).toBe(false);
   });
+});
+
+test("an entry only the desktop can play, or a newer hub's, is left out", () => {
+  const all = [{ id: "run", state: "ready" }, { id: "film", state: "ready" }] as unknown as Parameters<typeof shownStarts>[0];
+  expect(shownStarts(all).map((s) => s.id)).toEqual(["film"]);
+  expect(shownStarts(undefined)).toEqual([]);
 });

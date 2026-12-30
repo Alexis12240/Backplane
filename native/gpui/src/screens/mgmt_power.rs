@@ -25,6 +25,10 @@ pub fn numbers(r: &Value) -> Option<[String; 3]> {
     if r["status"] != "computed" { return None }
     Some([unit(r["drop_mv"].as_f64()? / 1000.0, "V"), unit(r["loss_w"].as_f64()?, "W"), percent(r["load"].as_f64()?)])
 }
+/// A value that moves from frame to frame, by three digits; what is nothing beside a millionth is nothing.
+pub fn rounded(v: f64) -> f64 { if v.abs() < 1e-6 { 0.0 } else { v } }
+/// The first names of a list, and how many more.
+pub fn few(of: &[String]) -> String { let more = of.len().saturating_sub(5); format!("{}{}", of.iter().take(5).cloned().collect::<Vec<_>>().join(", "), if more > 0 { format!(" +{more}") } else { String::new() }) } // i18n-ok: names and a count
 /// A difference with its sign, "=" for none: "+12 mV", "−3 mW".
 fn signed(v: f64, words: impl Fn(f64) -> String) -> String { if v == 0.0 { "=".into() } else { format!("{}{}", if v > 0.0 { "+" } else { "−" }, words(v.abs())) } } // i18n-ok: a sign and a number
 /// What changed in a row's volts, watts and share of the limit (in points); None when there is nothing to compare.
@@ -61,6 +65,7 @@ pub fn select(app: &mut Backplane, of: &'static str, name: &str, cx: &mut Contex
 fn select_case(app: &mut Backplane, name: &str, cx: &mut Context<Backplane>) {
     let sel = Some(("case", name.to_string()));
     let kind = app.screens.mgmt.power_map.want.as_ref().filter(|w| !w.case.is_empty()).map_or("voltage".to_string(), |w| w.kind.clone());
+    app.screens.mgmt.power_steps = None;
     if app.screens.mgmt.power_sel == sel { app.screens.mgmt.power_sel = None; app.screens.mgmt.power_map = Default::default(); }
     else {
         app.screens.mgmt.power_sel = sel;
@@ -74,13 +79,17 @@ fn select_case(app: &mut Backplane, name: &str, cx: &mut Context<Backplane>) {
 fn start(app: &mut Backplane, id: &str, cx: &mut Context<Backplane>) {
     let d = app.screens.mgmt.data("power");
     let Some(st) = d["starts"].as_array().into_iter().flatten().find(|x| x["id"] == id).cloned() else { return };
-    match s(&st, "state") { "ready" => {} "ask" => return ask(app, s(match s(&st, "ask") { "cases" => &d["cases"], "heat" => &d["heat"], _ => &d }, "ask").to_string(), cx), _ => {
+    match s(&st, "state") { "ready" => {} "ask" => return ask(app, s(match s(&st, "ask") { "run" => return ask(app, s(&d["cases"], "ask_run").to_string(), cx), "cases" => &d["cases"], "heat" => &d["heat"], _ => &d }, "ask").to_string(), cx), _ => {
         let next = if app.screens.mgmt.power_map.next == id { String::new() } else { id.to_string() };
         app.screens.mgmt.power_sel = None; app.screens.mgmt.power_map = Default::default(); app.screens.mgmt.power_map.next = next;
         app.ui_epoch += 1; cx.notify(); return
     } }
     let (case, net, kind) = (s(&st, "case"), s(&st, "net"), s(&st, "kind"));
-    if kind == "film" {
+    app.screens.mgmt.power_steps = None;
+    if kind == "run" {
+        app.screens.mgmt.power_sel = Some(("case", case.to_string())); app.screens.mgmt.power_map = Default::default();
+        if run_on(app, case).is_some() { app.screens.mgmt.power_film = None } else { run(app, case, "voltage") }
+    } else if kind == "film" {
         // it plays on the 3D page, where a flat map would only be a light left on in this list
         let playing = film_on(app) && shows(&app.data["thread"]["viewer"], &["3d", "split"]);
         app.screens.mgmt.power_sel = None; app.screens.mgmt.power_map = Default::default();
@@ -118,6 +127,8 @@ fn draws(viewer: &Value, case: bool, solid: bool) -> bool {
 }
 /// Whether the film is what this list has on: a map asked for since takes the light.
 fn film_on(app: &Backplane) -> bool { app.screens.mgmt.film().is_some_and(|f| f.case.is_empty()) && app.screens.mgmt.power_map.want.is_none() }
+/// The map a run of this case is played by, when it is on or on its way.
+fn run_on<'a>(app: &'a Backplane, case: &str) -> Option<&'a str> { let m = &app.screens.mgmt; m.power_film.as_ref().filter(|f| f.3 == case && !m.power_run.is_empty()).map(|_| m.power_run.as_str()) }
 /// Whether one of these pages is on show.
 fn shows(viewer: &Value, kinds: &[&str]) -> bool {
     let kind = |k: &str| kinds.contains(&k);
@@ -125,12 +136,13 @@ fn shows(viewer: &Value, kinds: &[&str]) -> bool {
 }
 /// An entry's icon, its words, and what it says of itself.
 fn start_words(st: &Value, busy: bool) -> (&'static str, String, String) {
-    let (icon, title) = match s(st, "id") { "fault" => ("circle-alert", "gpui.mgmt.start.fault"), "voltage" => ("zap", "gpui.mgmt.start.voltage"), "current" => ("gauge", "gpui.mgmt.start.current"), "heat" => ("sun", "gpui.mgmt.start.heat"), _ => ("play", "gpui.mgmt.thermal.film") };
+    let (icon, title) = match s(st, "id") { "run" => ("play", "gpui.mgmt.start.run"), "fault" => ("circle-alert", "gpui.mgmt.start.fault"), "voltage" => ("zap", "gpui.mgmt.start.voltage"), "current" => ("gauge", "gpui.mgmt.start.current"), "heat" => ("sun", "gpui.mgmt.start.heat"), _ => ("play", "gpui.mgmt.thermal.film") };
     let past = st["past"].as_u64().unwrap_or(0);
     let under = if busy || s(st, "state") == "working" { tf("gpui.mgmt.thermal.film.working", &[]) }
         else if s(st, "state") != "ready" { tf("gpui.mgmt.start.ask", &[]) }
         else if past > 0 { format!("{}: {}", s(st, "case"), tf("gpui.mgmt.cases.past", &[("n", past.into())])) } // i18n-ok: a case's name and the catalog's words
         else if s(st, "kind") == "film" { tf("gpui.mgmt.start.film.how", &[]) }
+        else if s(st, "kind") == "run" { tf("gpui.mgmt.start.run.how", &[("case", s(st, "case").to_string().into())]) }
         else if s(st, "kind") == "temperature" {
             let p = &st["part"];
             if p.is_object() { tf("gpui.mgmt.thermal.part", &[("ref", s(p, "ref").to_string().into()), ("c", format!("{:.0}", p["celsius"].as_f64().unwrap_or(0.0)).into())]) } else { format!("≈ {:.0} °C", st["c"].as_f64().unwrap_or(0.0)) }
@@ -186,7 +198,9 @@ pub fn controls(m: &super::mgmt::Mgmt) -> Vec<(String, String, String)> {
         v.push((format!("mgmt:case:row:{n}"), n.to_string(), format!("power:case:{n}")));
         if !m.power_sel.as_ref().is_some_and(|x| x.0 == "case" && x.1 == n) { continue }
         for (kind, label) in MAPS { v.push((format!("mgmt:case:map:{kind}"), tf(label, &[]), format!("power:casemap:{kind}:{n}"))) }
-        if r["film"] == true { v.push((format!("mgmt:case:film:{n}"), tf("gpui.mgmt.thermal.film", &[]), format!("power:casefilm:{n}"))) }
+        if has_steps(r) { v.push((format!("mgmt:case:steps:{n}"), tf("gpui.mgmt.step.show", &[]), format!("power:steps:{n}"))) }
+        if r["run"].is_object() { for (kind, label) in MAPS { v.push((format!("mgmt:case:run:{kind}"), tf(label, &[]), format!("power:caserun:{kind}:{n}"))) } }
+        if r["film"] == true { v.push((format!("mgmt:case:touch:{n}"), tf("gpui.mgmt.touch.show", &[]), format!("power:casemap:touch:{n}"))); v.push((format!("mgmt:case:film:{n}"), tf("gpui.mgmt.thermal.film", &[]), format!("power:casefilm:{n}"))) }
         v.push((format!("mgmt:case:forget:{n}"), "Remove".into(), format!("power:forgetcase:{n}"))); // i18n-ok: ctl ids
     }
     let heat = &m.data("power")["heat"];
@@ -214,7 +228,19 @@ pub fn act(app: &mut Backplane, a: &str, cx: &mut Context<Backplane>) {
     else if a == "caseask" { ask(app, s(&d["cases"], "ask").to_string(), cx) }
     else if let Some(n) = a.strip_prefix("case:") { select_case(app, n, cx) }
     else if let Some(n) = a.strip_prefix("forgetcase:") { call(app, "mgmt.power.forget", "case", n); cx.notify() }
-    else if let Some((kind, n)) = a.strip_prefix("casemap:").and_then(|x| x.split_once(':')) { super::netmap::toggle(app, "", n, kind); app.ui_epoch += 1; cx.notify() }
+    else if let Some((kind, n)) = a.strip_prefix("casemap:").and_then(|x| x.split_once(':')) {
+        app.screens.mgmt.power_steps = None; app.screens.mgmt.power_film = None;
+        super::netmap::toggle(app, "", n, kind);
+        // whether a hand can touch a part is painted on the parts themselves
+        if kind == "touch" && app.screens.mgmt.power_map.want.is_some() { to_3d(app, cx) }
+        app.ui_epoch += 1; cx.notify()
+    }
+    else if let Some((kind, n)) = a.strip_prefix("caserun:").and_then(|x| x.split_once(':')) {
+        app.screens.mgmt.power_steps = None; app.screens.mgmt.power_map = Default::default();
+        if run_on(app, n) == Some(kind) { app.screens.mgmt.power_film = None } else { run(app, n, kind) }
+        app.ui_epoch += 1; cx.notify()
+    }
+    else if let Some(n) = a.strip_prefix("steps:") { if app.screens.mgmt.power_steps.as_ref().is_some_and(|x| x.case == n) { steps_end(app) } else { super::plotview::probe_part(app, ""); step_to(app, n, 0, true, cx) } app.ui_epoch += 1; cx.notify() }
     else if a == "compare" {
         app.screens.mgmt.power_pick ^= true;
         // the hub looks for new commits
@@ -222,31 +248,175 @@ pub fn act(app: &mut Backplane, a: &str, cx: &mut Context<Backplane>) {
         app.ui_epoch += 1; cx.notify()
     }
     else if let Some(rev) = a.strip_prefix("against:") { app.screens.mgmt.power_pick = false; call(app, "mgmt.power.compare", "rev", rev); app.ui_epoch += 1; cx.notify() }
-    else if let Some(n) = a.strip_prefix("casefilm:") { if case_film(app) == Some(n) { app.screens.mgmt.power_film = None } else { app.screens.mgmt.power_map = Default::default(); film(app, n) } app.ui_epoch += 1; cx.notify() }
+    else if let Some(n) = a.strip_prefix("casefilm:") { app.screens.mgmt.power_steps = None; if case_film(app) == Some(n) { app.screens.mgmt.power_film = None } else { app.screens.mgmt.power_map = Default::default(); film(app, n) } app.ui_epoch += 1; cx.notify() }
     else if a == "film" { film(app, ""); app.ui_epoch += 1; cx.notify() }
     else if let Some((kind, n)) = a.strip_prefix("map:").and_then(|x| x.split_once(':')) { super::netmap::toggle(app, n, "", kind); app.ui_epoch += 1; cx.notify() }
 }
 /// The simulated case whose film is on or on its way.
-fn case_film(app: &Backplane) -> Option<&str> { app.screens.mgmt.power_film.as_ref().map(|f| f.3.as_str()).filter(|c| !c.is_empty()) }
+fn case_film(app: &Backplane) -> Option<&str> { if !app.screens.mgmt.power_run.is_empty() { return None } app.screens.mgmt.power_film.as_ref().map(|f| f.3.as_str()).filter(|c| !c.is_empty()) }
 /// How the board warms, or how it does in a simulated case, asked of the hub; it is played on the 3D page when it comes.
-fn film(app: &mut Backplane, case: &str) {
-    app.screens.mgmt.power_map.next.clear();
-    let project = app.screens.mgmt.project.clone();
-    app.screens.mgmt.power_film = Some((vec![app.screens.mgmt.data("power")["thermal"]["id"].clone()], project.clone(), None, case.into()));
-    let _ = app.tx.try_send(Command::Rpc("mgmt.power.film".into(), Secret(json!({"project": project, "case": case})), "power-film"));
+fn film(app: &mut Backplane, case: &str) { app.screens.mgmt.power_map.next.clear(); film_on_top(app, case) }
+/// The same, over what is shown until it comes.
+fn film_on_top(app: &mut Backplane, case: &str) {
+    film_asked(app, case);
+    let _ = app.tx.try_send(Command::Rpc("mgmt.power.film".into(), Secret(json!({"project": app.screens.mgmt.project, "case": case})), "power-film"));
+}
+fn film_asked(app: &mut Backplane, case: &str) {
+    app.screens.mgmt.power_run.clear();
+    app.screens.mgmt.power_film = Some((vec![app.screens.mgmt.data("power")["thermal"]["id"].clone()], app.screens.mgmt.project.clone(), None, case.into()));
+}
+/// A case that ran over time, played on the board; asked of the hub, and shown when it comes.
+fn run(app: &mut Backplane, case: &str, kind: &str) {
+    film_asked(app, case); // (the same way in, and the same way out)
+    app.screens.mgmt.power_run = kind.into();
+    let _ = app.tx.try_send(Command::Rpc("mgmt.power.run".into(), Secret(json!({"project": app.screens.mgmt.project, "case": case, "kind": kind})), "power-film"));
+}
+fn to_3d(app: &mut Backplane, cx: &mut Context<Backplane>) {
+    app.studio_leave_editor(cx);
+    if !shows(&app.data["thread"]["viewer"], &["3d", "split"]) { app.rail_press("view-kind", "3d", cx) }
+}
+
+// ---- a fault, a step at a time
+
+/// Where a fault's telling is (`steps` of the case's row, decided by the hub). `auto`: it goes on by itself; `turn`: which telling this is, a newer
+/// one ends the last's timer.
+pub struct Steps { pub case: String, pub at: usize, pub auto: bool, turn: u64 }
+/// How long a step stands before the next, s; one that warms, once its film has played.
+const STANDS: f32 = 6.0;
+fn has_steps(r: &Value) -> bool { r["steps"].as_array().is_some_and(|x| !x.is_empty()) }
+fn steps_of(m: &super::mgmt::Mgmt, case: &str) -> Vec<Value> { m.data("power")["cases"]["rows"].as_array().into_iter().flatten().find(|r| r["case"] == case).and_then(|r| r["steps"].as_array().cloned()).unwrap_or_default() }
+fn steps_end(app: &mut Backplane) { app.screens.mgmt.power_steps = None; app.screens.mgmt.power_film = None; app.screens.mgmt.power_map = Default::default(); }
+fn step_to(app: &mut Backplane, case: &str, at: usize, auto: bool, cx: &mut Context<Backplane>) {
+    let all = steps_of(&app.screens.mgmt, case);
+    let Some(step) = all.get(at) else { return steps_end(app) };
+    let turn = app.screens.mgmt.power_steps.as_ref().map_or(0, |x| x.turn) + 1;
+    app.screens.mgmt.power_steps = Some(Steps { case: case.into(), at, auto: auto && at + 1 < all.len(), turn });
+    let (of, kind) = (s(step, "case").to_string(), s(step, "kind").to_string());
+    if kind == "film" { film_on_top(app, &of) } else {
+        // what is shown stays until the next is here
+        if app.screens.mgmt.power_film.as_ref().is_some_and(|f| f.2.is_none()) { app.screens.mgmt.power_film = None }
+        if app.screens.mgmt.power_map.want.as_ref().is_none_or(|w| w.case != of || w.kind != kind) { super::netmap::toggle(app, "", &of, &kind) }
+    }
+    to_3d(app, cx);
+    if app.screens.mgmt.power_steps.as_ref().is_some_and(|x| x.auto) { step_timer(turn, cx) }
+}
+/// Counts from when the step is on show, not from when it was asked for.
+fn step_timer(turn: u64, cx: &mut Context<Backplane>) {
+    cx.spawn(async move |weak, cx| {
+        let mut since: Option<std::time::Instant> = None;
+        loop {
+            cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
+            let on = weak.update(cx, |app, cx| {
+                let m = &app.screens.mgmt;
+                let Some((case, at)) = m.power_steps.as_ref().filter(|x| x.turn == turn && x.auto).map(|x| (x.case.clone(), x.at)) else { return false };
+                let film = steps_of(m, &case).get(at).is_some_and(|x| x["kind"] == "film");
+                let here = if film { m.film().is_some() } else { m.power_map.here() };
+                if !here || !app.screens.studio.draws() { since = None; return true }
+                let stands = if film { crate::viewers::heatfilm::PLAYS + 3.0 } else { STANDS };
+                if since.get_or_insert_with(std::time::Instant::now).elapsed().as_secs_f32() < stands { return true }
+                step_to(app, &case, at + 1, true, cx); app.ui_epoch += 1; cx.notify();
+                false
+            });
+            if !on.unwrap_or(false) { return }
+        }
+    }).detach();
+}
+/// A step in words: its title, and what stands beside it, each with whether it is past a limit.
+fn step_words(step: &Value, fault: &str) -> (String, Vec<(String, bool)>) {
+    let num = |v: &Value| v.as_f64().unwrap_or(0.0);
+    let id = s(step, "id");
+    let title = match id { "before" => tf("gpui.mgmt.step.before", &[]), "fault" => tf("gpui.mgmt.step.fault", &[("what", fault.to_string().into())]), "current" => tf("gpui.mgmt.step.current", &[]), "past" => tf("gpui.mgmt.step.past", &[]), "heat" => tf("gpui.mgmt.step.heat", &[]), _ => tf("gpui.mgmt.touch.title", &[]) };
+    let mut said: Vec<(String, bool)> = step["told"].as_array().into_iter().flatten().map(|t| {
+        let (u, v) = (s(t, "unit"), num(&t["value"]));
+        if t["over"] == true {
+            let what = if t["copper"].is_string() { trs(s(t, "copper")) } else { s(t, "what").to_string() };
+            let least = t["least"].as_f64().filter(|m| v < *m);
+            return (tf(if least.is_some() { "gpui.mgmt.cases.limit.least" } else { "gpui.mgmt.cases.limit.most" }, &[("what", what.into()), ("value", unit(v, u).into()), ("limit", unit(least.unwrap_or(num(&t["most"])), u).into())]), true)
+        }
+        (match t["was"].as_f64() { Some(w) => format!("{}: {} → {}", s(t, "what"), unit(w, u), unit(v, u)), None => format!("{}: {}", s(t, "what"), unit(v, u)) }, false) // i18n-ok: a name and its values
+    }).collect();
+    if said.is_empty() { match id { "past" => said.push((tf("gpui.mgmt.step.none", &[]), false)), "fault" | "current" => said.push((tf("gpui.mgmt.step.same", &[]), false)), _ => {} } }
+    (title, said)
+}
+/// The row under the 3D view while a fault is told: which step this is, what changes in it, and the way back and on.
+pub fn steps_bar(m: &super::mgmt::Mgmt, light: bool, cx: &mut Context<Backplane>) -> Option<AnyElement> {
+    let on = m.power_steps.as_ref()?;
+    let all = steps_of(m, &on.case);
+    let step = all.get(on.at)?;
+    let c = |n: &str| theme::color(light, n);
+    let fault: Vec<String> = m.data("power")["cases"]["rows"].as_array().into_iter().flatten().find(|r| r["case"] == on.case.as_str()).and_then(|r| r["fault"].as_array().cloned()).unwrap_or_default().iter().filter_map(|f| f.as_str().map(String::from)).collect();
+    let (title, said) = step_words(step, &few(&fault));
+    let (case, at, last, auto) = (on.case.clone(), on.at, all.len() - 1, on.auto);
+    let press = |id: &'static str, label: String, on: bool, to: Option<(usize, bool)>, cx: &mut Context<Backplane>| {
+        let case = case.clone();
+        crate::ui::with_rect(div().id(id), move || id.to_string()).flex_shrink_0().px_2().h(crate::scale::tpx(24.)).flex().items_center().border_1().border_color(c(if on { "accent" } else { "line" })).cursor_pointer().hover(|d| d.bg(c("raise"))).child(label)
+            .on_click(cx.listener(move |app, _, _, cx| { match to { Some((i, auto)) => step_to(app, &case, i, auto, cx), None => steps_end(app) } app.ui_epoch += 1; cx.notify() }))
+    };
+    let dots = div().flex().items_center().gap_1().children((0..=last).map(|i| {
+        let case = case.clone();
+        div().id(("step", i)).py_1().cursor_pointer().child(div().w(px(22.)).h(px(4.)).bg(c(if i == at { "accent" } else if i < at { "dim" } else { "line" })))
+            .on_click(cx.listener(move |app, _, _, cx| { step_to(app, &case, i, false, cx); app.ui_epoch += 1; cx.notify() }))
+    }));
+    let tall = crate::scale::tpx(18.);
+    let played = press("step:play", tf(if auto { "gpui.mgmt.thermal.film.pause" } else { "gpui.mgmt.thermal.film.play" }, &[]), auto, Some(if auto { (at, false) } else if at == last { (0, true) } else { (at, true) }), cx);
+    let (back, next, close) = (press("step:back", tf("gpui.mgmt.step.back", &[]), false, Some((at.saturating_sub(1), false)), cx), press("step:next", tf("gpui.mgmt.step.next", &[]), false, Some((if at == last { 0 } else { at + 1 }, false)), cx), press("step:close", trs("Close"), false, None, cx));
+    Some(crate::ui::with_rect(div().id("steps"), || "steps".to_string()).w_full().flex_none().p_2().flex().flex_col().gap_1().bg(c("panel")).border_1().border_color(c("line")).text_size(crate::scale::tpx(12.)).text_color(c("text"))
+        .child(div().w_full().flex().items_center().gap_2()
+            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(crate::scale::tpx(14.)).font_weight(FontWeight::BOLD).child(format!("{}. {title}", at + 1))).child(dots).child(close)) // i18n-ok: a number and the step's title
+        // (a row of one height: SexyRendr's window above it must not change its size with the words)
+        .child(div().h(tall * 2.).line_height(tall).overflow_hidden().flex().flex_wrap().gap_x_4().children(said.into_iter().map(|(t, bad)| div().flex_shrink_0().whitespace_nowrap().when(bad, |d| d.text_color(c("bad")).font_weight(FontWeight::BOLD)).child(t))))
+        .child(div().w_full().flex().items_center().gap_2().child(played).child(back).child(next)
+            .child(div().flex_1().min_w_0().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(tf("gpui.mgmt.step.note", &[])))).into_any_element())
+}
+/// What a simulation on show says of a part that was clicked: each line's name and words, and whether it is past a limit.
+pub fn of_part(m: &super::mgmt::Mgmt, part: &str) -> Vec<(String, String, bool)> {
+    let film = m.film();
+    let map = super::netmap::solid(m);
+    let case = map.as_ref().map(|x| x.case.clone()).or(film.as_ref().map(|f| f.case.clone())).unwrap_or_default();
+    if case.is_empty() || part.is_empty() { return vec![] }
+    let d = m.data("power");
+    let Some(r) = d["cases"]["rows"].as_array().into_iter().flatten().find(|r| r["case"] == case.as_str()) else { return vec![] };
+    let num = |v: &Value| v.as_f64().unwrap_or(0.0);
+    let mut out = vec![(tf("gpui.mgmt.part.case", &[]), case, false)];
+    // of a circuit at work: the most it comes to, as the row's numbers are of one instant
+    let most = film.as_ref().and_then(|f| f.run.as_ref()).and_then(|r| r.parts.get(part)).map(|v| v.iter().copied().fold(0.0, f64::max));
+    if let Some(a) = most { out.push((tf("gpui.mgmt.cases.amps", &[]), tf("gpui.mgmt.part.upto", &[("v", unit(a, "A").into())]), false)) }
+    else { match r["parts"].as_array().into_iter().flatten().find(|p| p["ref"] == part) {
+        Some(p) => for (key, now, was, u) in [("gpui.mgmt.cases.amps", "amps", "was_amps", "A"), ("gpui.mgmt.cases.watts", "watts", "was_watts", "W")] {
+            let text = match p[was].as_f64() { Some(w) if w != num(&p[now]) => format!("{} → {}", unit(w, u), unit(num(&p[now]), u)), _ => unit(num(&p[now]), u) };
+            out.push((tf(key, &[]), text, false));
+        },
+        None => out.push((tf("gpui.mgmt.cases.amps", &[]), tf("gpui.mgmt.part.none", &[]), false)),
+    } }
+    for l in r["limits"].as_array().into_iter().flatten().filter(|l| l["what"] == part) {
+        let (v, u) = (num(&l["value"]), s(l, "unit"));
+        let limit = l["least"].as_f64().filter(|m| v < *m || l["most"].is_null()).unwrap_or(num(&l["most"]));
+        out.push((tf("gpui.mgmt.part.limit", &[]), format!("{} / {}", unit(v, u), unit(limit, u)), l["over"] == true));
+    }
+    if r["fault"].as_array().is_some_and(|f| f.iter().any(|f| f == part)) { out.push((tf("gpui.mgmt.part.fault", &[]), tf("gpui.mgmt.part.fault.yes", &[]), true)) }
+    if let Some((c, more)) = film.as_ref().filter(|f| f.run.is_none()).and_then(|f| f.settled(part)) { out.push((tf("gpui.mgmt.part.settles", &[]), format!("{} {c:.0} °C", if more { ">" } else { "≈" }), false)) } // i18n-ok: a value with its unit
+    if let Some(h) = map.as_ref().and_then(|x| x.hands.iter().find(|h| h.part == part)) {
+        if let Some(c) = h.c { out.push((tf("gpui.mgmt.part.settles", &[]), format!("{} {c:.0} °C", if h.more { ">" } else { "≈" }), false)) } // i18n-ok: a value with its unit
+        let key = match h.say.as_str() { "ok" => "gpui.mgmt.part.touch.ok", "near" => "gpui.mgmt.part.touch.near", "hot" => "gpui.mgmt.part.touch.hot", "volts" => "gpui.mgmt.part.touch.volts", _ => "gpui.mgmt.part.touch.unknown" };
+        out.push((tf("gpui.mgmt.part.touch", &[]), tf(key, &[]), matches!(h.say.as_str(), "hot" | "volts")));
+    }
+    out
 }
 pub fn got_film(app: &mut Backplane, v: &Value, cx: &mut Context<Backplane>) {
     let film = if v["ok"] == true { crate::viewers::heatfilm::Film::read(&v["result"]).map(std::sync::Arc::new) } else { None };
     eprintln!("GPUI_LOG {}", json!({"event": "power_film", "ok": v["ok"], "read": film.is_some(), "error": v["error"]}));
     let now = app.screens.mgmt.data("power")["thermal"]["id"].clone();
+    let kind = app.screens.mgmt.power_run.clone();
     let Some(want) = &mut app.screens.mgmt.power_film else { return };
     // (one asked for since is still to come)
-    if film.as_ref().is_some_and(|f| f.case != want.3) { return }
+    if film.as_ref().is_some_and(|f| f.case != want.3 || f.run.as_ref().map(|r| if r.volts { "voltage" } else { "current" }).unwrap_or("") != kind) { return }
     // asking can work the temperature out anew, and the film may come before that does
     want.0.push(v["result"]["of"].clone());
     if film.is_none() { app.screens.mgmt.power_film = None; app.screens.mgmt.error = crate::hub::rpc_error(v); return }
     if want.1 != app.screens.mgmt.project || !want.0.contains(&now) { app.screens.mgmt.power_film = None; return }
     want.2 = film;
+    // it takes the place of the step before it
+    if app.screens.mgmt.power_steps.is_some() { app.screens.mgmt.power_map = Default::default() }
     if !matches!(app.data["thread"]["viewer"]["open"].as_str(), Some("3d" | "split")) { app.rail_press("view-kind", "3d", cx) }
 }
 impl super::mgmt::Mgmt {
@@ -443,7 +613,7 @@ fn heat(mut list: Stateful<Div>, d: &Value, beside: bool, sel: Option<&str>, lig
 }
 
 /// The simulated cases (the hub's kicad/cases.rs): the circuit as it should be, and with each fault. What a pressed one says is the hub's.
-fn cases(mut list: Stateful<Div>, d: &Value, sel: Option<&str>, map: Option<&str>, film: Option<(&str, bool)>, kicad: bool, light: bool, cx: &mut Context<Backplane>) -> Stateful<Div> {
+fn cases(mut list: Stateful<Div>, d: &Value, sel: Option<&str>, map: Option<&str>, film: Option<(&str, bool)>, run: Option<(&str, &str)>, told: Option<&str>, kicad: bool, light: bool, cx: &mut Context<Backplane>) -> Stateful<Div> {
     let c = |n: &str| theme::color(light, n);
     let mut top = div().flex_shrink_0().min_h(crate::scale::tpx(super::head::ROW_H)).flex().items_center().gap_2().px_2().border_b_1().border_color(c("rule")).text_size(crate::scale::tpx(11.)).text_color(c("dim"))
         .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(tf("gpui.mgmt.cases.title", &[])));
@@ -461,12 +631,12 @@ fn cases(mut list: Stateful<Div>, d: &Value, sel: Option<&str>, map: Option<&str
             .when(on, |x| x.bg(c("raise")).child(div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(c("accent")))).hover(|x| x.bg(c("panel")))
             .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(name.clone())).child(div().flex_shrink_0().text_color(c(&tone)).child(say));
         list = list.child(row.on_click(cx.listener(move |this, _, _, cx| select_case(this, &name, cx))));
-        if on { list = list.child(case_detail(r, map, film.filter(|f| f.0 == s(r, "case")).map(|f| f.1), kicad, light, cx)) }
+        if on { list = list.child(case_detail(r, map, film.filter(|f| f.0 == s(r, "case")).map(|f| f.1), run.filter(|x| x.0 == s(r, "case")).map(|x| x.1), told == Some(s(r, "case")), kicad, light, cx)) }
     }
     list
 }
 /// `film`: how the case warms is on show (true) or being worked out.
-fn case_detail(r: &Value, map: Option<&str>, film: Option<bool>, kicad: bool, light: bool, cx: &mut Context<Backplane>) -> Div {
+fn case_detail(r: &Value, map: Option<&str>, film: Option<bool>, playing: Option<&str>, telling: bool, kicad: bool, light: bool, cx: &mut Context<Backplane>) -> Div {
     let c = |n: &str| theme::color(light, n);
     let num = |v: &Value| v.as_f64().unwrap_or(0.0);
     let list = |k: &str| r[k].as_array().cloned().unwrap_or_default();
@@ -475,6 +645,10 @@ fn case_detail(r: &Value, map: Option<&str>, film: Option<bool>, kicad: bool, li
     if r["stale"] == true { d = d.child(div().text_color(c("warn")).child(tf("gpui.mgmt.cases.stale", &[]))) }
     d = d.child(div().flex().items_center().gap_1().child(div().flex_1().child(tf("gpui.mgmt.power.map", &[])))
         .children(MAPS.map(|(kind, label)| btn(cx, light, format!("mgmt:case:map:{kind}"), tf(label, &[]), map == Some(kind), format!("casemap:{kind}:{name}")))));
+    if has_steps(r) { d = d.child(div().flex().justify_end().child(btn(cx, light, format!("mgmt:case:steps:{name}"), tf("gpui.mgmt.step.show", &[]), telling, format!("steps:{name}")))) }
+    if r["run"].is_object() { d = d.child(div().flex().items_center().gap_1().child(div().flex_1().child(tf("gpui.mgmt.start.run", &[])))
+        .children(MAPS.map(|(kind, label)| btn(cx, light, format!("mgmt:case:run:{kind}"), tf(label, &[]), playing == Some(kind), format!("caserun:{kind}:{name}"))))) }
+    if r["film"] == true { d = d.child(div().flex().justify_end().child(btn(cx, light, format!("mgmt:case:touch:{name}"), tf("gpui.mgmt.touch.show", &[]), map == Some("touch"), format!("casemap:touch:{name}")))) }
     if r["film"] == true { d = d.child(div().flex().justify_end().child(btn(cx, light, format!("mgmt:case:film:{name}"), tf(if film == Some(false) { "gpui.mgmt.thermal.film.working" } else { "gpui.mgmt.thermal.film" }, &[]), film == Some(true), format!("casefilm:{name}")))) }
     if kicad && map.is_some() { d = d.child(div().text_color(c("faint")).child(tf("gpui.mgmt.power.map.kicad", &[]))) }
     for l in list("limits") {
@@ -523,11 +697,14 @@ pub fn body(app: &mut Backplane, d: &Value, light: bool, cx: &mut Context<Backpl
     let heats = case_film(app).map(|c| (c.to_string(), app.screens.mgmt.film().is_some()));
     let heats = heats.as_ref().map(|(c, on)| (c.as_str(), *on));
     let map = app.screens.mgmt.power_map.want.as_ref().map(|w| w.kind.clone());
+    let plays = app.screens.mgmt.power_film.as_ref().filter(|_| !app.screens.mgmt.power_run.is_empty()).map(|f| (f.3.clone(), app.screens.mgmt.power_run.clone()));
+    let plays = plays.as_ref().map(|(c, k)| (c.as_str(), k.as_str()));
+    let told = app.screens.mgmt.power_steps.as_ref().map(|x| x.case.clone());
     let picked = |of: &str| sel.as_ref().filter(|x| x.0 == of).map(|x| x.1.as_str());
     // what a fault does stands over the nets once there is a case; until then it is an offer at the foot
     let (faults, kicad) = (d["cases"]["rows"].as_array().is_some_and(|r| !r.is_empty()), app.screens.kicad.is_some());
     list = starts(list, d, app.screens.mgmt.power_map.want.as_ref(), &app.screens.mgmt.power_map.next, film_on(app), asked, light, cx);
-    if faults { list = cases(list, &d["cases"], picked("case"), map.as_deref(), heats, kicad, light, cx) }
+    if faults { list = cases(list, &d["cases"], picked("case"), map.as_deref(), heats, plays, told.as_deref(), kicad, light, cx) }
     if rows.is_empty() { list = list.child(div().px_2().py_2().text_color(c("faint")).child(tf("gpui.mgmt.power.none", &[]))) }
     else { list = list.child(div().flex_shrink_0().flex().items_center().gap_2().px_2().h(crate::scale::tpx(22.)).border_b_1().border_color(c("line")).text_size(crate::scale::tpx(11.)).text_color(c("dim"))
         .child(div().flex_1().min_w_0().child(tf("gpui.mgmt.power.net", &[]))).child(column(0).child(tf("gpui.mgmt.power.drop", &[]))).child(column(1).child(tf("gpui.mgmt.power.loss", &[])))
@@ -557,7 +734,7 @@ pub fn body(app: &mut Backplane, d: &Value, light: bool, cx: &mut Context<Backpl
     }
     if d["thermal"].is_object() { list = thermal(list, &d["thermal"], map_on(app, "temperature"), asked, app.screens.kicad.is_some(), light, cx) }
     if d["heat"].is_object() { list = heat(list, &d["heat"], d["thermal"]["status"] == "estimated", picked("ref"), light, cx) }
-    if !faults && d["cases"].is_object() { list = cases(list, &d["cases"], None, None, None, kicad, light, cx) }
+    if !faults && d["cases"].is_object() { list = cases(list, &d["cases"], None, None, None, None, None, kicad, light, cx) }
     div().size_full().flex().flex_col().child(top).children(picks).children(than).child(list).into_any_element()
 }
 

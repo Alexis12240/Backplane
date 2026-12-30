@@ -182,11 +182,11 @@ internal fun PowerPanel() {
                 map(w); if (PowerState.sel != null) run { DataClient.powerCall("show", if (w.case.isNotEmpty()) "case" else "net", w.case + w.net) } }
         } }
     LaunchedEffect(d) { // the one pressed too early
-        val st = Mgmt.objs(d.optJSONArray("starts")).firstOrNull { Power.str(it, "id") == PowerState.next } ?: return@LaunchedEffect
+        val st = Power.starts(d).firstOrNull { Power.str(it, "id") == PowerState.next } ?: return@LaunchedEffect
         if (Power.str(st, "state") != "working") { PowerState.next = ""; if (Power.str(st, "state") == "ready") start(st) }
     }
     LazyColumn(Modifier.fillMaxSize().testTag("mgmt.power.rows")) {
-        val starts = Mgmt.objs(d.optJSONArray("starts"))
+        val starts = Power.starts(d)
         if (starts.isNotEmpty()) item(key = "starts") {
             Head(Msg.gpui_mgmt_start_title)
             starts.forEach { st -> val (title, under) = Power.startWords(st); val film = Power.str(st, "kind") == "film"

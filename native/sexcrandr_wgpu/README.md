@@ -109,6 +109,10 @@ The desktop's "See how it warms" plays on this renderer. It is told on stdin, in
 
 `map <file>` puts a net's or a simulated case's volts or current on the copper of the board's two faces the same way, and `map` takes it away. The far face's copper shows through the board, fainter. What does not carry is dimmed, a part that feeds or draws keeps its colour, a part past a limit is amber and the one at fault is red, by the map's `marks`. `blend 0..1` is how much of the simulation there is, for a film and a map alike.
 
+One simulation gives way to the next: with `fade <seconds>` the film or map that comes takes the place of the one before it evenly over that time (0, as it starts: at once).
+
+A film with `"copper": true` is a circuit at work (`docs/kicad-sim.md`): `frames` are the copper of both faces at each instant of `at`, and `lights` how bright each lamp is there, 0 to 1. A lamp gives off that much light, onto the board and in the path tracer too; how much light full is, is an illustration (`LAMP_LIGHT` in `field.wgsl`). A map's mark with `touch` (`ok`, `near`, `hot`, `volts`, `unknown`) colours its part green, amber, red or grey.
+
 ## Parts, and the view before
 
 `components.glb` holds the parts in batches of one material. Each batch says whose its triangles are (`extras.parts`, `[reference, indices]` in order), so a part can be found under the pointer. With `--serve`, `pick X Y` (from the middle, in view heights) is answered `picked REF`, or `picked` alone for the board and for nothing. In the pane a click that does not move says the same. `lit REF` draws an outline round a part over the finished picture and `lit` takes it away (`src/Lit.cpp`). It is not in exported pictures.
@@ -127,7 +131,7 @@ A renderer started with `--wait` draws a small made-up board once and throws the
 
 ## Pictures of a moving view
 
-With `--serve` a picture is drawn while the one before goes through the pipe (`src/Outlet.h`), and none is drawn while one still waits to leave. A view that moves gets four samples a picture where the card has the time and one where it has not, and the final picture's denoiser is dropped at once when the view moves. The tracer's shader and the BVH are made on threads that give way. After each movement stdout says `pace PICTURES SECONDS LONGEST_MS DRAW_MS SAMPLES W H COMMANDS SEND_MS`; the longest is from a command to the picture that answers it, the commands are how many moves arrived, and the last is the mean time a picture took to leave.
+With `--serve` a picture is drawn while the one before goes through the pipe (`src/Outlet.h`), and none is drawn while one still waits to leave. A view that moves gets two samples a picture where the card has the time and one where it has not, joined with the pictures before it (`shaders/past.wgsl`): each point is looked up where it stood, and what was hidden or is lit otherwise now starts anew. What its metal and its solder mask mirror is looked for in the picture, and what the picture does not show in the heights of the assembly from above (`mAbove`). The final picture's denoiser is dropped at once when the view moves. The tracer's shader and the BVH are made on threads that give way. After each movement stdout says `pace PICTURES SECONDS LONGEST_MS DRAW_MS SAMPLES W H COMMANDS SEND_MS`; the longest is from a command to the picture that answers it, the commands are how many moves arrived, and the last is the mean time a picture took to leave.
 
 ## Controls
 

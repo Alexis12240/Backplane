@@ -75,6 +75,7 @@ class PowerModelTest {
         val d = o("""{"ask":"nets","cases":{"ask":"cases"},"heat":{"ask":"heat"}}""")
         assertEquals(listOf("cases", "heat", "nets"), listOf("cases", "heat", "nets").map { Power.startAsk(d, o("""{"state":"ask","ask":"$it"}""")) })
         assertEquals(Power.Want("", "Short", "voltage"), Power.wantOf(o("""{"id":"fault","case":"Short","kind":"voltage"}""")))
+        assertEquals(1, Power.starts(o("""{"starts":[{"id":"run","state":"ready"},{"id":"film","state":"ready"}]}""")).size)
         assertEquals("VCC", Power.startWords(o("""{"id":"voltage","state":"ready","net":"VCC","kind":"voltage"}""")).second)
         assertEquals(true, Power.startWords(o("""{"id":"fault","state":"ready","case":"Short","kind":"voltage","past":3}""")).second.startsWith("Short: 3"))
     }

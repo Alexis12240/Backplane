@@ -5,6 +5,7 @@
 #include "GltfLoader.h"
 #include "Heat.h"
 #include "Lit.h"
+#include "Past.h"
 #include "Sieve.h"
 #include "VecMath.h"
 #include "SceneConfig.h"
@@ -197,6 +198,11 @@ class DeferredRenderer {
     HeatLayer mHeat;
     LitPart mLit;
     Sieve mSieve;
+    Past mPast;            // the pictures of a moving view before this one
+    bool mJoined = false;  // whether the picture on show is joined with them
+    uint32_t mMoving = 0;  // samples of a moving view so far: each looks a little beside the ones before
+    WGPUTextureView mLightPast = nullptr; // what mLightBG was made with
+    WGPUBindGroup postGroup(const WgpuContext& ctx, WGPUTextureView light) const;
     void overlays(const WgpuContext& ctx, WGPUCommandEncoder enc, WGPUTextureView target, WGPUTextureFormat format,
                   WGPUTextureView light);
     void develop(const WgpuContext& ctx, WGPUCommandEncoder enc, WGPUTextureView target, WGPUBindGroup light,
@@ -251,6 +257,14 @@ class DeferredRenderer {
     // Render targets
     static constexpr uint32_t kShadowSize = 2048;
     GpuTexture mShadowDepth;
+    // The assembly from straight above, as heights: what a mirrored ray runs into, also where the view does not show it.
+    // It is of the scene alone, so it is drawn again only when that changes, or what of it is shown.
+    static constexpr uint32_t kAboveSize = 1024;
+    GpuTexture mAbove;
+    WGPUBuffer mAboveUbo = nullptr;
+    WGPUBindGroup mAboveBG = nullptr;
+    std::array<float, 9> mAboveOf{};
+    bool mAboveKnown = false;
     GpuTexture mGBufRT[5]; // RT0..RT4 (RGBA16Float)
     GpuTexture mGBufDepth; // Depth32Float
     GpuTexture mHdrCurrent;        // RGBA32Float (single sample lighting / path-trace output)

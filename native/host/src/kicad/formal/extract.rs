@@ -49,6 +49,8 @@ pub struct Pcb {
     pub pads: Vec<PadRef>,
     /// footprint references, by `Box3.id` and by the pad ids' footprint
     pub refs: Vec<String>,
+    /// each footprint's library name ("LED_THT:LED_D5.0mm"), as `refs`
+    pub prints: Vec<String>,
     /// tracks as drawn (the IR's diagonal tracks are cut into collinear pieces, see `split`)
     pub raw_tracks: Vec<Track>,
     /// track drill of each via, by position in `Board.vias`
@@ -231,6 +233,7 @@ fn footprint(b: &mut Pcb, x: &Sx, table: &HashMap<String, String>) {
         .or_else(|| x.args().iter().find(|c| c.name() == "fp_text" && c.arg(0) == "reference").map(|c| c.arg(1).to_string())).unwrap_or_default();
     let fp_index = b.refs.len();
     b.refs.push(refd.clone());
+    b.prints.push(x.arg(0).to_string());
     let back = x.attr("layer") == "B.Cu";
     let last = b.layers.len() - 1;
     for p in x.all("pad") {

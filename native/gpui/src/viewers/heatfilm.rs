@@ -5,9 +5,12 @@ use crate::i18n::tf;
 use serde_json::Value;
 use std::{collections::HashMap, sync::Arc};
 
+/// A circuit at work (`mgmt.power.run`, the hub's kicad/cases_run.rs) in place of how it warms: only SexyRendr paints it, on the board's own copper.
+pub struct Run { /** by volts, else by current */ pub volts: bool, /** the legend's numbers and their places on it */ pub ticks: Vec<(f64, f32)>, /** the nets that move, the most first: their volts at each instant */ pub nets: Vec<(String, Vec<f64>)>, /** the most amps through a part */ pub parts: HashMap<String, Vec<f64>>, pub lights: HashMap<String, Vec<f64>>, /** a lamp whose full current nobody gave */ pub guessed: bool, /** the parts nobody simulated */ pub still: Vec<String> }
 pub struct Film {
+    pub run: Option<Run>,
     /** the hub's own answer, for SexyRendr to read (studio.rs) */ pub raw: Arc<str>, /** the simulated case it is of, else empty */ pub case: String,
-    pub ambient: f64, pub high: f64, pub ticks: Vec<f64>, /** sRGB, 0 to 1 */ pub colors: Arc<Vec<[f32; 3]>>, pub at: Vec<f64>, pub hottest: Vec<f64>, /** what the hub does not know the size of */ pub no_mass: Vec<String>,
+    /** the watts are the mean of so many seconds of the circuit at work, s */ pub mean_of: Option<f64>, pub ambient: f64, pub high: f64, pub ticks: Vec<f64>, /** sRGB, 0 to 1 */ pub colors: Arc<Vec<[f32; 3]>>, pub at: Vec<f64>, pub hottest: Vec<f64>, /** what the hub does not know the size of */ pub no_mass: Vec<String>,
     corner: [f32; 2], pitch: f32, size: (usize, usize), scale: f32, cells: Vec<u16>, parts: HashMap<String, Vec<f64>>, /** each part's layers from the board up at each instant, °C, and how high it stands (under 0: on the back) */ bodies: HashMap<String, (f32, Vec<[f64; 6]>)>, events: Vec<Event>,
 }
 struct Event { at: f64, kind: String, part: String, limit: f64, /** the part's kind */ of: String, /** the limit is its kind's, not its own */ typical: bool }
@@ -47,6 +50,8 @@ pub fn between(at: &[f64], s: f64) -> (usize, usize, f64) {
     (i, i + 1, ((s - at[i]) / (at[i + 1] - at[i])).clamp(0.0, 1.0))
 }
 fn value_at(at: &[f64], v: &[f64], s: f64) -> f64 { let (i, j, f) = between(at, s); match (v.get(i), v.get(j)) { (Some(a), Some(b)) => a + (b - a) * f, _ => 0.0 } }
+/// A circuit's own time: thousandths where they count.
+pub fn instant(s: f64, all: f64) -> String { if all < 0.1 { format!("{:.2} ms", s * 1e3) } else if all < 10.0 { format!("{s:.2} s") } else { clock(s) } } // i18n-ok: units
 pub fn clock(s: f64) -> String { if s < 59.5 { format!("{s:.0} s") } else { let s = s.round() as u64; format!("{} min {:02} s", s / 60, s % 60) } } // i18n-ok: units
 
 impl Film {
@@ -55,6 +60,7 @@ impl Film {
         let nums = |v: &Value| -> Vec<f64> { v.as_array().into_iter().flatten().filter_map(Value::as_f64).collect() };
         let num = |k: &str| v[k].as_f64().map(|n| n as f32);
         let at = nums(&v["at"]);
+        if v["copper"] == true { return Film::at_work(v, at) }
         let size = (v["nx"].as_u64()? as usize, v["ny"].as_u64()? as usize);
         let bytes = base64::engine::general_purpose::STANDARD.decode(v["faces"].as_str()?).ok()?;
         let cells: Vec<u16> = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
@@ -70,14 +76,37 @@ impl Film {
         }).collect();
         let text = |v: &Value| v.as_str().unwrap_or("").to_string();
         let events = v["events"].as_array().into_iter().flatten().filter_map(|e| Some(Event { at: e["at"].as_f64()?, kind: text(&e["kind"]), part: text(&e["ref"]), limit: e["limit_c"].as_f64().unwrap_or(0.0), of: text(&e["of"]), typical: e["typical"] == true })).collect();
-        Some(Film { raw: v.to_string().into(), case: v["case"].as_str().unwrap_or("").into(), ambient: v["ambient_c"].as_f64()?, high: v["high"].as_f64()?, ticks: nums(&v["ticks"]), colors: Arc::new(colors), at, hottest, no_mass: v["no_mass"].as_array().into_iter().flatten().map(text).collect(),
+        Some(Film { run: None, mean_of: v["mean_of"].as_f64(), raw: v.to_string().into(), case: v["case"].as_str().unwrap_or("").into(), ambient: v["ambient_c"].as_f64()?, high: v["high"].as_f64()?, ticks: nums(&v["ticks"]), colors: Arc::new(colors), at, hottest, no_mass: v["no_mass"].as_array().into_iter().flatten().map(text).collect(),
             corner: [num("x0")?, num("y0")?], pitch: num("pitch")?, size, scale: num("scale")?, cells, parts, bodies, events })
     }
-    /// Most happens at first, so the bar's way (0 to 1) is the root of the time.
-    pub fn seconds(&self, way: f32) -> f64 { (way as f64).powi(2) * self.at.last().copied().unwrap_or(0.0) }
+    fn at_work(v: &Value, at: Vec<f64>) -> Option<Film> {
+        let nums = |v: &Value| -> Vec<f64> { v.as_array().into_iter().flatten().filter_map(Value::as_f64).collect() };
+        let each = |v: &Value| -> HashMap<String, Vec<f64>> { v.as_object().into_iter().flatten().map(|(k, v)| (k.clone(), nums(v))).filter(|x| x.1.len() == at.len()).collect() };
+        let colors: Vec<[f32; 3]> = v["colors"]["dark"].as_array()?.iter().filter_map(|c| u32::from_str_radix(c.as_str()?.trim_start_matches('#'), 16).ok()).map(|c| [16, 8, 0].map(|s| (c >> s & 255) as f32 / 255.0)).collect();
+        if at.len() < 2 || colors.len() < 2 || v["frames"].as_array()?.len() != at.len() { return None }
+        let span = |s: &[f64]| s.iter().copied().fold(f64::MIN, f64::max) - s.iter().copied().fold(f64::MAX, f64::min);
+        let mut nets: Vec<(String, Vec<f64>)> = each(&v["nets"]).into_iter().filter(|n| span(&n.1) > 1e-3).collect();
+        nets.sort_by(|a, b| span(&b.1).total_cmp(&span(&a.1)).then_with(|| a.0.cmp(&b.0)));
+        let run = Run { volts: v["kind"] == "voltage", ticks: v["ticks"].as_array().into_iter().flatten().filter_map(|t| Some((t[0].as_f64()?, t[1].as_f64()? as f32))).collect(), nets, parts: each(&v["parts"]), lights: each(&v["lights"]),
+            guessed: v["lamps"].as_array().into_iter().flatten().any(|l| l["source"].is_null()), still: v["still"].as_array().into_iter().flatten().filter_map(|r| r.as_str().map(String::from)).collect() };
+        Some(Film { run: Some(run), mean_of: None, raw: v.to_string().into(), case: v["case"].as_str().unwrap_or("").into(), ambient: 0.0, high: 1.0, ticks: vec![], colors: Arc::new(colors), hottest: vec![0.0; at.len()], at, no_mass: vec![],
+            corner: [0.0; 2], pitch: 1.0, size: (1, 1), scale: 1.0, cells: vec![], parts: HashMap::new(), bodies: HashMap::new(), events: vec![] })
+    }
+    /// How long it plays, s: what a circuit does goes at its own pace where an eye can follow it.
+    pub fn plays(&self) -> f32 { match &self.run { Some(_) => (self.at.last().copied().unwrap_or(0.0) as f32).clamp(5.0, 30.0), None => PLAYS } }
+    /// How many times slower than it is that shows it, 1 for its own pace.
+    pub fn slowed(&self) -> f64 { self.plays() as f64 / self.at.last().copied().unwrap_or(1.0).max(1e-12) }
+    /// The value of one of its signals at `s`.
+    pub fn of(&self, v: &[f64], s: f64) -> f64 { value_at(&self.at, v, s) }
+    /// What a part comes to, °C, and whether it was still warming when the solder melted and the film ended.
+    pub fn settled(&self, r: &str) -> Option<(f64, bool)> { Some((self.parts.get(r)?.last().copied()?, self.events.iter().any(|e| e.kind == "melts"))) }
+    /// Most happens at first, so the bar's way (0 to 1) is the root of the time; a circuit's goes on evenly.
+    pub fn seconds(&self, way: f32) -> f64 { if self.run.is_some() { return way as f64 * self.at.last().copied().unwrap_or(0.0) } (way as f64).powi(2) * self.at.last().copied().unwrap_or(0.0) }
     pub fn hottest_at(&self, s: f64) -> f64 { value_at(&self.at, &self.hottest, s) }
     /// `mid`: the height between the board's faces, and `half` how far each is from it, mm.
     pub fn heat(&self, s: f64, mid: f32, half: f32) -> Heat {
+        // what runs in the copper is not this view's to paint: the board as it is
+        if self.run.is_some() { return Heat { size: (1, 1), corner: self.corner, pitch: 1.0, mid, span: 1.0, shades: self.colors.clone(), faces: vec![0.0; 2], parts: HashMap::new(), smoke: None } }
         let ((i, j, f), n) = (between(&self.at, s), self.size.0 * self.size.1 * 2);
         let (a, b) = (&self.cells[i * n..][..n], &self.cells[j * n..][..n]);
         Heat { size: self.size, corner: self.corner, pitch: self.pitch, mid, span: (self.high - self.ambient).max(0.1) as f32, shades: self.colors.clone(),
@@ -186,6 +215,16 @@ mod tests {
         let s = f.smoke(100.0, 1.0, 0.0, at).unwrap();
         assert_eq!(s.at[0], [2.0, 5.0, 4.0, 1.6]); assert_eq!(s.burned[1][0], 0.0);
         assert!((s.burned[0][0] - super::PLAYS * (1.0 - 0.5f32.sqrt())).abs() < 1e-3 && s.burned[0][1] == super::PLAYS);
+    }
+    #[test] fn heatfilm_a_circuit_at_work_goes_at_its_own_pace() {
+        let v = json!({"copper": true, "case": "Blinks", "kind": "voltage", "at": [0.0, 1.0, 8.0], "frames": ["", "", ""], "colors": {"dark": ["#000000", "#ffffff"]}, "ticks": [[0, 0], [5, 1]], "nets": {"GND": [0, 0, 0], "VCC": [5, 5, 5], "LED": [0, 2, 0], "OUT": [0, 5, 1]}, "parts": {"D1": [0.0, 0.01, 0.0]}, "lights": {"D1": [0, 0.5, 0]}, "lamps": [{"ref": "D1", "amps": 0.02}], "still": ["U1"]});
+        let f = Film::read(&v).unwrap(); let r = f.run.as_ref().unwrap();
+        assert_eq!(r.nets.iter().map(|n| n.0.as_str()).collect::<Vec<_>>(), ["OUT", "LED"], "what stands still is not said");
+        assert_eq!((f.seconds(0.5), f.plays(), f.slowed(), f.of(&r.nets[0].1, 0.5)), (4.0, 8.0, 1.0, 2.5));
+        assert!(r.volts && r.guessed && !f.over() && f.heat(4.0, 0.0, 0.8).board([1.0, 1.0, 1.0]) == 0.0);
+        let mut quick = v.clone(); quick["at"] = json!([0.0, 0.001, 0.002]);
+        assert_eq!((Film::read(&quick).unwrap().slowed().round(), super::instant(0.001, 0.002)), (2500.0, "1.00 ms".into()));
+        let mut torn = v; torn["frames"] = json!([""]); assert!(Film::read(&torn).is_none());
     }
     #[test] fn heatfilm_goes_evenly_between_two_instants() {
         assert_eq!((between(&[0.0, 10.0, 30.0], 20.0), between(&[0.0, 10.0], 99.0), between(&[5.0], 1.0)), ((1, 2, 0.5), (0, 1, 1.0), (0, 0, 0.0)));

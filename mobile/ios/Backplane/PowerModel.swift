@@ -87,6 +87,8 @@ enum Power {
         if w.kind == "temperature" { return str(obj(d, "thermal"), "status") == "estimated" }
         return objs(d, "rows").contains { str($0, "net") == w.net && str($0, "status") == "computed" }
     }
+    /// The entries a phone can show: a board at work (`run`) is played on the desktop alone, and a newer hub may tell of others.
+    static func starts(_ d: JObject) -> [JObject] { objs(d, "starts").filter { ["fault", "voltage", "current", "heat", "film"].contains(str($0, "id")) } }
     /// What an entry of `starts` shows.
     static func wantOf(_ s: JObject) -> Want { Want(net: str(s, "net"), cas: str(s, "case"), kind: str(s, "kind")) }
     /// The hub's request an entry with nothing to show yet sends the agent.

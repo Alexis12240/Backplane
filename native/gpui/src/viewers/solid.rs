@@ -1228,6 +1228,8 @@ pub struct SolidPage {
     /** runs in normal clients too (one relaxed atomic per qualifying paint); measures the GPUI paint callback with non-zero bounds, not GPU presentation */
     painted: Arc<AtomicU64>, painted_gen: Arc<AtomicU64>, pub stats: Stats,
 }
+/// How often a circuit at work is played again by itself.
+const ROUNDS: usize = 20;
 impl SolidPage {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let (tx, rx) = async_channel::bounded::<Msg>(4);
@@ -1317,17 +1319,21 @@ impl SolidPage {
         let run = self.film_run.0;
         cx.spawn(async move |weak, cx| {
             let mut last = std::time::Instant::now();
-            // Windows wakes a sleeper at its next tick, 15.6 ms apart: one of 16 ms slept through every other picture.
-            let tick = std::time::Duration::from_millis(if cfg!(windows) { 8 } else { 16 });
+            let mut rounds = 0;
             loop {
-                cx.background_executor().timer(tick).await;
+                // Windows' timers go off at its next tick, 15.6 ms apart, and a picture that takes a little longer then waits for the one
+                // after. A thread's own sleep is exact (std's, by a high-resolution timer).
+                if cfg!(windows) { cx.background_executor().spawn(async { std::thread::sleep(std::time::Duration::from_millis(6)) }).await }
+                else { cx.background_executor().timer(std::time::Duration::from_millis(16)).await }
                 let on = weak.update(cx, |this, cx| {
                     let Some(way) = this.core.film.as_ref().map(|f| f.1).filter(|_| this.film_run.0 == run && this.film_run.1) else { return false };
                     let there = matches!(this.film_on, FilmOn::There(_));
                     if matches!(this.film_on, FilmOn::Coming) || !there && this.core.mesh.is_none() { last = std::time::Instant::now(); return true } // it starts when there is a model to play it on
                     if !there && this.core.on_screen < this.core.latest && last.elapsed().as_secs_f32() < 1.0 { return true }
-                    let way = way + last.elapsed().as_secs_f32().min(0.2) / heatfilm::PLAYS * heatfilm::SPEEDS[this.film_run.2];
+                    let way = way + last.elapsed().as_secs_f32().min(0.2) / this.core.film.as_ref().map_or(heatfilm::PLAYS, |f| f.0.plays()) * heatfilm::SPEEDS[this.film_run.2];
                     last = std::time::Instant::now();
+                    // a circuit at work goes on, over and over, but not for ever before nobody
+                    let way = if way >= 1.0 && rounds < ROUNDS && this.core.film.as_ref().is_some_and(|f| f.0.run.is_some()) { rounds += 1; 0.0 } else { way };
                     // the board turns a little to each side and back, enough to see that it is solid; a hand on it has its way
                     let was = this.core.film.as_ref().map_or(way, |f| f.1);
                     if !there && this.press_btn.is_none() { if let Some(c) = &mut this.core.cam { c.turn(heatfilm::turned(way.min(1.0)) - heatfilm::turned(was)) } }
@@ -1374,14 +1380,37 @@ impl SolidPage {
         let scale = div().relative().flex_shrink_0().w(px(260.)).h(px(26.)).mx_2()
             .child(div().absolute().top_0().left_0().right_0().h(px(9.)).flex().children((0..n).map(|i| div().flex_1().h_full().bg(heatfilm::shade(film.colors[i])))))
             .children(film.ticks.iter().map(tick));
+        let scale = match &film.run { None => scale, Some(r) => div().relative().flex_shrink_0().w(px(320.)).h(px(26.)).mx_2()
+            .child(div().absolute().top_0().left_0().right_0().h(px(9.)).flex().children((0..n).map(|i| div().flex_1().h_full().bg(heatfilm::shade(film.colors[i])))))
+            .children(crate::screens::netmap::run_ticks(r).into_iter().map(|(at, t)| div().absolute().top(px(11.)).map(|d| if at < 0.1 { d.left_0() } else if at > 0.9 { d.right_0() } else { d.left(relative(at)).ml(px(-14.)) }).whitespace_nowrap().text_size(crate::scale::tpx(10.)).text_color(dim).child(t))) };
         let mut note = tf("gpui.mgmt.thermal.film.note", &[]);
-        if !film.case.is_empty() { note = format!("{} {note}", tf("gpui.mgmt.thermal.film.case", &[("case", film.case.clone().into())])) } // i18n-ok: two sentences of the catalog
+        if film.run.is_some() { note = String::new() }
+        else if !film.case.is_empty() { note = format!("{} {note}", tf("gpui.mgmt.thermal.film.case", &[("case", film.case.clone().into())])) } // i18n-ok: two sentences of the catalog
         // smoke is the studio's and SexyRendr's: a machine that draws plainly has none to offer
         let there = matches!(self.film_on, FilmOn::There(_));
         let smoky = film.over() && (there || rays().1);
+        if let Some(n) = film.mean_of { note = format!("{note} {}", tf("gpui.mgmt.thermal.film.mean", &[("n", crate::screens::mgmt_power::three(n).into())])) } // i18n-ok: two sentences of the catalog
         if smoky && self.core.smokes { note = format!("{note} {}", tf("gpui.mgmt.thermal.film.smoke.note", &[])) } // i18n-ok: two sentences of the catalog
         // (the list ends the note: nothing closes it)
         if !film.no_mass.is_empty() { note = format!("{note} {}", tf("gpui.mgmt.thermal.film.nomass", &[("what", film.no_mass.join(", ").into())])) } // i18n-ok: two sentences of the catalog
+        // what a circuit does: its nets' volts now, and what of it is not simulated
+        let (mut when, mut hot) = (heatfilm::clock(s), tf("gpui.mgmt.thermal.film.hottest", &[("c", format!("{:.0}", film.hottest_at(s)).into())]));
+        let mut saying = film.saying(s);
+        if let Some(r) = &film.run {
+            let slow = film.slowed();
+            when = heatfilm::instant(s, film.at.last().copied().unwrap_or(0.0));
+            hot = format!("{}: {} · {}", film.case, tf(if r.volts { "gpui.mgmt.cases.at" } else { "gpui.mgmt.power.map.density" }, &[]), if slow < 1.05 { tf("gpui.mgmt.run.pace", &[]) } else { tf("gpui.mgmt.run.slow", &[("n", if slow < 3.0 { format!("{slow:.1}") } else { format!("{slow:.0}") }.into())]) }); // i18n-ok: a case's name and the catalog's words
+            let unit = crate::screens::mgmt_power::unit;
+            let mut now: Vec<String> = r.nets.iter().take(4).map(|(n, v)| format!("{n} {}", unit(crate::screens::mgmt_power::rounded(film.of(v, s)), "V"))).collect(); // i18n-ok: a net and its volts
+            let mut lamps: Vec<(&String, f64)> = r.lights.keys().filter_map(|k| Some((k, film.of(r.parts.get(k)?, s)))).collect();
+            lamps.sort_by(|a, b| a.0.cmp(b.0));
+            now.extend(lamps.into_iter().take(4).map(|(k, a)| format!("{k} {}", unit(crate::screens::mgmt_power::rounded(a), "A")))); // i18n-ok: a lamp and its current
+            saying = now.join("   ");
+            note = tf("gpui.mgmt.run.note", &[]);
+            if !r.lights.is_empty() { note = format!("{note} {}", tf(if r.guessed { "gpui.mgmt.run.lamps.guess" } else { "gpui.mgmt.run.lamps" }, &[])) } // i18n-ok: sentences of the catalog
+            if !r.still.is_empty() { note = format!("{note} {}", tf("gpui.mgmt.run.still", &[("what", crate::screens::mgmt_power::few(&r.still).into())])) } // i18n-ok: sentences of the catalog
+            if !there { note = tf("gpui.mgmt.run.engine", &[]) }
+        }
         Some(div().id("film").map(|d| if there { d.w_full() } else { d.absolute().left_2().right_2().bottom_2() }).p_2().flex().flex_col().gap_1().bg(c("panel")).border_1().border_color(line).text_size(crate::scale::tpx(12.)).text_color(text).occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(div().flex().items_center().gap_2()
@@ -1392,12 +1421,12 @@ impl SolidPage {
                     .on_click(cx.listener(|this, _, _, cx| { this.core.smokes = !this.core.smokes; if let FilmOn::There(tell) = &this.film_on { let _ = tell.send(format!("smoke {}\n", this.core.smokes as u8)); } /* i18n-ok: renderer protocol */ this.core.bump_view(); this.ask_render(false); cx.notify() }))))
                 .child(btn("film:close", trs("Close")).on_click(cx.listener(|_, _, _, cx| cx.emit(SolidEvent::FilmClosed)))))
             .child(div().flex().flex_wrap().items_center().gap_x_3().gap_y_1()
-                .child(div().flex_shrink_0().w(crate::scale::tpx(110.)).text_size(crate::scale::tpx(16.)).child(heatfilm::clock(s)))
-                .child(div().flex_shrink_0().child(tf("gpui.mgmt.thermal.film.hottest", &[("c", format!("{:.0}", film.hottest_at(s)).into())])))
-                .children((!there).then(|| div().flex_1().min_w(px(320.)).font_weight(FontWeight::BOLD).child(film.saying(s))))
+                .child(div().flex_shrink_0().w(crate::scale::tpx(110.)).text_size(crate::scale::tpx(16.)).child(when))
+                .child(div().min_w_0().child(hot))
+                .children((!there).then(|| div().flex_1().min_w(px(320.)).font_weight(FontWeight::BOLD).child(saying.clone())))
                 .child(scale))
             // a row of one height: SexyRendr's window above it must not change its size as the words do
-            .children(there.then(|| div().w_full().h(crate::scale::tpx(36.)).overflow_hidden().line_height(crate::scale::tpx(18.)).font_weight(FontWeight::BOLD).child(film.saying(s))))
+            .children(there.then(|| div().w_full().h(crate::scale::tpx(36.)).overflow_hidden().line_height(crate::scale::tpx(18.)).font_weight(FontWeight::BOLD).child(saying)))
             .child(div().text_size(crate::scale::tpx(11.)).text_color(dim).child(note)).into_any_element())
     }
     /// A click on a board's model (a press let go where it went down): the part under it is lit and told to the window (`SolidEvent::Pick`), which

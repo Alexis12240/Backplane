@@ -13,7 +13,7 @@ use std::sync::Arc;
 const LOST: f64 = 0.01;
 const LOST_A: f64 = 1e-4;
 /// Under this a net carries nothing: its copper is drawn at its volts alone.
-const NONE_A: f64 = 1e-9;
+pub(super) const NONE_A: f64 = 1e-9;
 /// The planes' mesh is made finer until halving it moves no pad's volts by more than 1 % of this share of the farthest pad's: a return path that
 /// meets on a plane has pads whose volts all but cancel, which no board is read to.
 const NEAR: f64 = 0.05;
@@ -25,7 +25,7 @@ const TEXT_MAX: usize = 400;
 const NOTE_MAX: usize = 1200;
 
 fn s<'a>(v: &'a Value, k: &str) -> &'a str { v[k].as_str().unwrap_or("") }
-fn sig(v: f64) -> f64 { if v == 0.0 { 0.0 } else { format!("{v:.4e}").parse().unwrap_or(v) } }
+pub(super) fn sig(v: f64) -> f64 { if v == 0.0 { 0.0 } else { format!("{v:.4e}").parse().unwrap_or(v) } }
 fn list<'a>(v: &'a Value, k: &str) -> impl Iterator<Item = &'a Value> { v[k].as_array().into_iter().flatten() }
 /// The part a pad is of: "U3" of "U3.1".
 fn part(pad: &str) -> &str { pad.rsplit_once('.').map_or(pad, |p| p.0) }
@@ -80,7 +80,7 @@ pub fn kept(op: &Value, limits: Vec<Value>, nets: &BTreeMap<String, f64>, pads: 
     let words = |k: &str| match &op[k] { Value::String(t) => vec![t.clone()], v => v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect() };
     let short = |t: &str| t.trim().chars().take(TEXT_MAX).collect::<String>();
     json!({"case": short(s(op, "case")), "fault": words("fault"), "note": s(op, "note").trim().chars().take(NOTE_MAX).collect::<String>(), "limits": limits,
-        "how": {"set": op["set"], "directives": op["directives"]},
+        "how": {"set": op["set"], "directives": op["directives"], "run": op["run"]},
         "nets": nets.iter().map(|(n, v)| (n.clone(), json!(if v.abs() < NONE_V { 0.0 } else { sig(*v) }))).collect::<serde_json::Map<_, _>>(),
         "pads": pads.iter().map(|(p, n, a)| json!([p, n, if a.abs() < NONE_A { 0.0 } else { *a }])).collect::<Vec<_>>()})
 }
@@ -109,9 +109,39 @@ pub fn solve(b: &Pcb, case: &Value) -> Solved {
         let ask = copper::Ask { net: net.into(), source: pads[0].0.into(), loads, copper_c: 20.0, plating_um: 20.0 };
         nets.push((net.to_string(), copper::mapped_signed(b, &ask, if still { STILL } else { NEAR }).map(|(a, f)| (a, f.map(|f| f.lift(volts))))));
     }
+    Solved { nets, places: places(b) }
+}
+/// The copper of a case that ran, at each of its `states`: each net solved once and added up for the currents of each (copper::Basis). None where
+/// there is no copper to show.
+pub(super) fn solve_run(b: &Pcb, states: &[Value]) -> Vec<Vec<super::copper::Field>> {
+    use rayon::prelude::*;
+    let Some(first) = states.first() else { return vec![] };
+    // each net's pads, and what goes into them at each state
+    let mut by: BTreeMap<&str, Vec<(&str, Vec<f64>)>> = BTreeMap::new();
+    for (i, p) in list(first, "pads").enumerate() {
+        let of = by.entry(p[1].as_str().unwrap_or("")).or_default();
+        let (name, a): (_, Vec<f64>) = (p[0].as_str().unwrap_or(""), states.iter().map(|c| c["pads"][i][2].as_f64().unwrap_or(0.0)).collect());
+        match of.iter_mut().find(|x| x.0 == name) { Some(x) => x.1.iter_mut().zip(a).for_each(|(x, a)| *x += a), None => of.push((name, a)) }
+    }
+    let most = |p: &(&str, Vec<f64>)| p.1.iter().fold(0.0, |m: f64, a| m.max(a.abs()));
+    let nets: Vec<Vec<super::copper::Field>> = by.into_par_iter().filter_map(|(net, mut pads)| {
+        if pads.len() < 2 { return None }
+        pads.sort_by(|a, b| most(b).total_cmp(&most(a)));
+        let still = most(&pads[0]) < NONE_A;
+        let loads = pads[1..].iter().map(|p| (p.0.to_string(), if still { 1e-12 } else { most(p) })).collect();
+        let basis = copper::basis(b, &copper::Ask { net: net.into(), source: pads[0].0.into(), loads, copper_c: 20.0, plating_um: 20.0 }, if still { STILL } else { NEAR }).ok()?;
+        let volts: Vec<f64> = states.iter().map(|c| c["nets"][net].as_f64()).collect::<Option<_>>()?;
+        Some(volts.par_iter().enumerate().map(|(k, v)| basis.at(&pads[1..].iter().map(|p| p.1[k]).collect::<Vec<_>>(), *v)).collect())
+    }).collect();
+    let mut out: Vec<Vec<super::copper::Field>> = states.iter().map(|_| vec![]).collect();
+    for net in nets { for (o, f) in out.iter_mut().zip(net) { o.push(f) } }
+    out
+}
+/// The middle of each part's pads, um.
+pub(super) fn places(b: &Pcb) -> BTreeMap<String, [i64; 2]> {
     let mut at: BTreeMap<String, (f64, f64, f64)> = BTreeMap::new();
     for p in &b.pads { let e = at.entry(part(&p.name).into()).or_default(); e.0 += p.centre.x as f64; e.1 += p.centre.y as f64; e.2 += 1.0 }
-    Solved { nets, places: at.into_iter().map(|(r, (x, y, n))| (r, [(x / n / 1e3).round() as i64, (y / n / 1e3).round() as i64])).collect() }
+    at.into_iter().map(|(r, (x, y, n))| (r, [(x / n / 1e3).round() as i64, (y / n / 1e3).round() as i64])).collect()
 }
 
 /// What the simulation says of the parts, the most power first: {ref, amps (the most through a pin), watts (what its pins take in)}.
@@ -127,10 +157,20 @@ fn parts(case: &Value) -> Vec<(String, f64, f64)> {
     out.sort_by(|a, b| b.2.total_cmp(&a.2));
     out
 }
-/// What heats the board in a case: the watts each part turns into heat (a part that gives power has none), and what each net loses in its copper.
+/// The most amps through a pin of a part.
+pub(super) fn amps(case: &Value, r: &str) -> f64 {
+    let mut pins: BTreeMap<&str, f64> = BTreeMap::new();
+    for p in list(case, "pads") { if let Some(pad) = p[0].as_str().filter(|p| part(p) == r) { *pins.entry(pad).or_default() += p[2].as_f64().unwrap_or(0.0) } }
+    pins.values().fold(0.0, |m, a| m.max(a.abs()))
+}
+/// The parts the simulation had.
+pub(super) fn refs(case: &Value) -> BTreeSet<String> { list(case, "pads").filter_map(|p| p[0].as_str()).map(|p| part(p).to_string()).collect() }
+/// What heats the board in a case: the watts each part turns into heat (a part that gives power has none), and what each net loses in its copper. Of a
+/// circuit that runs, each part's mean over the stretch simulated, as if it went on so; the copper's loss stays that of the instant the most flows at.
 pub(super) fn heat(case: &Value, r: &Solved) -> (Vec<(String, f64)>, Vec<super::thermal::Spot>) {
     let spots = r.nets.iter().filter_map(|n| n.1.as_ref().ok()?.1.as_ref()).flat_map(|f| f.spots(super::thermal::FINEST)).collect();
-    (parts(case).into_iter().filter(|p| p.2 > 1e-6).map(|p| (p.0, p.2)).collect(), spots)
+    let mean = &case["run"]["watts"];
+    (parts(case).into_iter().map(|p| { let w = if mean.is_object() { mean[&p.0].as_f64().unwrap_or(0.0) } else { p.2 }; (p.0, w) }).filter(|p| p.1 > 1e-6).collect(), spots)
 }
 /// A limit read against the case: {what, unit, value, least?, most, source, over}. None when the case has nothing of it.
 fn judge(case: &Value, parts: &[(String, f64, f64)], l: &Value) -> Option<Value> {
@@ -149,7 +189,13 @@ pub fn readable(case: &Value) -> Result<(), String> {
     let p = parts(case);
     match list(case, "limits").find(|l| judge(case, &p, l).is_none()) { None => Ok(()), Some(l) => Err(format!("the limit {l} is of a part or pad that has no model in this simulation: its value is not known")) }
 }
-fn judged(case: &Value) -> Vec<Value> { let p = parts(case); list(case, "limits").filter_map(|l| judge(case, &p, l)).collect() }
+/// Every limit against the case; of one that ran, against the instant that comes nearest to it or goes farthest past.
+fn judged(case: &Value) -> Vec<Value> {
+    let frames: Vec<Value> = match super::cases_run::long(case) { 0 => vec![case.clone()], n => (0..n).map(|k| super::cases_run::at(case, k)).collect() };
+    let parts: Vec<_> = frames.iter().map(parts).collect();
+    let past = |j: &Value| { let v = j["value"].as_f64().unwrap_or(0.0); j["most"].as_f64().map_or(f64::NEG_INFINITY, |m| v - m).max(j["least"].as_f64().map_or(f64::NEG_INFINITY, |m| m - v)) };
+    list(case, "limits").filter_map(|l| frames.iter().zip(&parts).filter_map(|(c, p)| judge(c, p, l)).max_by(|a, b| past(a).total_cmp(&past(b)))).collect()
+}
 
 /// The case's row. `base`: the circuit as it should be, whose volts stand beside this one's. `stale`: the schematic changed since.
 /// `tone`: `bad` when a fault takes something past its limit, or the copper cannot carry it; `faint` when the numbers are of an older schematic.
@@ -181,6 +227,84 @@ pub fn row(case: &Value, r: &Solved, base: Option<&Value>, stale: bool) -> Value
     json!({"case": case["case"], "fault": case["fault"], "base": base.is_some_and(|b| b["case"] == case["case"]), "note": case["note"], "nets": nets, "parts": rows, "more": more, "limits": limits,
         "copper": worst.map_or(Value::Null, |w| w.1), "copper_over": over, "left_out": left, "past": past, "stale": stale,
         "tone": if stale { "faint" } else if past > 0 { "bad" } else { "" }})
+    // what it says of itself when it can be played: how long it is, and who stands still in it
+    .as_object().cloned().map(|mut o| {
+        if super::cases_run::long(case) > 0 { o.insert("run".into(), json!({"seconds": case["run"]["at"].as_array().and_then(|a| a.last()), "still": case["run"]["still"]})); }
+        Value::Object(o)
+    }).unwrap_or_default()
+}
+
+/// What a fault does, a step at a time, from the case's own row: the healthy circuit, the volts it leaves, the current it draws, who passes a limit, and
+/// how it warms. Each is the circuit settled so, not a moment of the change. `case` and `kind` say what to show; `told` is what stands beside it.
+pub fn steps(row: &Value, base: Option<&str>) -> Value {
+    let Some(base) = base.filter(|_| row["base"] != true && row["fault"].as_array().is_some_and(|f| !f.is_empty())) else { return json!([]) };
+    const MOST: usize = 4;
+    let num = |v: &Value| v.as_f64().unwrap_or(0.0);
+    // what changed the most of its own size first, and only what an eye would call a change
+    let changed = |of: &str, name: &str, now: &str, was: &str, unit: &str| -> Vec<Value> {
+        let mut all: Vec<(f64, Value)> = list(row, of).filter_map(|r| {
+            let (n, w) = (num(&r[now]).abs(), num(&r[was]).abs());
+            let off = (num(&r[now]) - num(&r[was])).abs();
+            (off > 0.02 * n.max(w) && off > 1e-6).then(|| (off, json!({"what": r[name], "unit": unit, "was": if r[was].is_null() { json!(0.0) } else { r[was].clone() }, "value": r[now]})))
+        }).collect();
+        all.sort_by(|a, b| b.0.total_cmp(&a.0));
+        all.into_iter().take(MOST).map(|x| x.1).collect()
+    };
+    let show = |id: &str, case: &Value, kind: &str, told: Vec<Value>| json!({"id": id, "case": case, "kind": kind, "told": told});
+    let me = &row["case"];
+    let healthy = json!(base);
+    let mut out = vec![
+        show("before", &healthy, "voltage", list(row, "nets").filter(|n| num(&n["was"]).abs() > 0.0).take(MOST).map(|n| json!({"what": n["net"], "unit": "V", "value": n["was"]})).collect()),
+        show("fault", me, "voltage", changed("nets", "net", "volts", "was", "V")),
+        show("current", me, "current", changed("parts", "ref", "amps", "was_amps", "A")),
+    ];
+    let mut past: Vec<Value> = list(row, "limits").filter(|l| l["over"] == true).cloned().collect();
+    if row["copper_over"].as_u64().unwrap_or(0) > 0 && row["copper"].is_object() { past.push(json!({"copper": row["copper"]["what"], "unit": "A", "value": row["copper"]["amps"], "most": row["copper"]["limit_amps"], "over": true, "n": row["copper_over"]})) }
+    out.push(show("past", me, "current", past));
+    if row["film"] == true { out.push(show("heat", me, "film", vec![])); out.push(show("touch", me, "touch", vec![])) }
+    json!(out)
+}
+
+/// Held by a hand for up to a minute, bare metal burns above this, °C (CENELEC Guide 29, table A.1, after EN ISO 13732-1; ceramic 56, plastic 60). The
+/// metal's is taken for every part: a finger that touches one touches its leads.
+pub const HAND_C: f64 = 51.0;
+/// Direct voltage is touched without protection up to this in a dry place, and up to the second one anywhere (IEC 60364-4-41, 414).
+pub const HAND_V: [f64; 2] = [60.0, 15.0];
+/// This near the limit a part is one to be careful with: an estimate is not that exact. An assumption.
+const HAND_NEAR_C: f64 = 10.0;
+/// What a hand on a part meets: "ok", "near" a limit, too "hot", too many "volts", or "unknown" when a number is missing.
+pub fn hand(celsius: Option<f64>, volts: Option<f64>) -> &'static str {
+    let v = volts.map(f64::abs);
+    if v.is_some_and(|v| v > HAND_V[0]) { return "volts" }
+    if celsius.is_some_and(|c| c > HAND_C) { return "hot" }
+    let (Some(c), Some(v)) = (celsius, v) else { return "unknown" };
+    if c > HAND_C - HAND_NEAR_C || v > HAND_V[1] { "near" } else { "ok" }
+}
+/// The case's volts with every part by what a hand on it meets, from how it warms (`film`, of the same case), once it has settled.
+pub fn touch(case: &Value, mut map: Value, film: &Value) -> Value {
+    let simulated = refs(case);
+    // (the most a net comes to at any time)
+    let peak = |net: &str| list(&case["run"]["nets"], net).chain([&case["nets"][net]]).filter_map(Value::as_f64).fold(0.0, |m: f64, v| m.max(v.abs()));
+    // a film ends where the solder melts, with the rest still warming: no part is known to stay cool, and one is only known to come to more
+    let melts = list(film, "events").any(|e| e["kind"] == "melts");
+    let mut marks: Vec<Value> = vec![];
+    for (r, t) in film["parts"].as_object().into_iter().flatten() {
+        let layers = film["bodies"][r]["t"].as_array().and_then(|t| t.last()).and_then(Value::as_array);
+        let hottest = layers.into_iter().flatten().chain(t.as_array().and_then(|t| t.last())).filter_map(Value::as_f64).reduce(f64::max);
+        // what nobody simulated has neither its own heat nor its volts in this
+        let known = simulated.contains(r);
+        let volts = known.then(|| list(case, "pads").filter(|p| p[0].as_str().is_some_and(|p| part(p) == r)).filter_map(|p| Some(peak(p[1].as_str()?))).fold(0.0, f64::max));
+        let say = hand(hottest.filter(|c| known && !melts || *c > HAND_C), volts);
+        let mut m = json!({"at": [0, 0], "pad": r, "touch": say, "c": hottest, "volts_at": volts});
+        if melts { m["more"] = json!(true) }
+        marks.push(m);
+    }
+    let rank = |m: &Value| match m["touch"].as_str() { Some("volts") => 0, Some("hot") => 1, Some("near") => 2, Some("ok") => 3, _ => 4 };
+    marks.sort_by(|a, b| rank(a).cmp(&rank(b)).then(b["c"].as_f64().unwrap_or(0.0).total_cmp(&a["c"].as_f64().unwrap_or(0.0))));
+    map["marks"] = json!(marks);
+    map["touch"] = json!({"c": HAND_C, "volts": HAND_V[0], "volts_wet": HAND_V[1], "melts": melts});
+    if let Some(o) = map.as_object_mut() { o.remove("lights"); }
+    map
 }
 
 /// The marks every map of a case has: where the fault is, and each part past a limit. `place`: where a part is on the map, None when it is not.
@@ -200,10 +324,9 @@ pub(super) fn marks(case: &Value, place: impl Fn(&str) -> Option<[i64; 2]>) -> V
 
 /// The case's map, on the colours all of the project's cases share. `marks`: where the fault is, each net's volts, and each part past a limit.
 pub fn draw(cases: &[(&Value, Arc<Solved>)], name: &str, kind: Kind) -> Option<Value> {
-    fn fields(s: &Solved) -> impl Iterator<Item = &Field> { s.nets.iter().filter_map(|n| n.1.as_ref().ok()?.1.as_ref()) }
     let (case, one) = cases.iter().find(|c| c.0["case"] == name)?;
-    let range = Range::of(cases.iter().flat_map(|c| fields(&c.1)));
-    let of: Vec<&Field> = fields(one).collect();
+    let range = Range::of(cases.iter().flat_map(|c| c.1.fields()));
+    let of: Vec<&Field> = one.fields().collect();
     if of.is_empty() { return None }
     let mut v = map::draw_circuit(&of, kind, range);
     let mut marks = marks(case, |r| one.places.get(r).copied());
@@ -217,13 +340,18 @@ pub fn draw(cases: &[(&Value, Arc<Solved>)], name: &str, kind: Kind) -> Option<V
     }
     if kind == Kind::Current && range.dense > 1e-6 { marks.extend(v["marks"].as_array().into_iter().flatten().filter(|m| m["peak"].as_f64().is_some_and(|p| p > 1e-6)).cloned()) }
     v["marks"] = json!(marks); v["case"] = json!(name); v["net"] = json!("");
+    let lit = super::cases_run::lit(case);
+    if !lit.is_empty() { v["lights"] = json!(lit.into_iter().map(|(r, l)| (r, json!(sig(l)))).collect::<serde_json::Map<_, _>>()) }
     Some(v)
 }
-impl Solved { fn pad(&self, net: &str, pad: &str) -> Option<[i64; 2]> {
+impl Solved {
+    pub(super) fn fields(&self) -> impl Iterator<Item = &Field> { self.nets.iter().filter_map(|n| n.1.as_ref().ok()?.1.as_ref()) }
+    pub(super) fn place(&self, r: &str) -> Option<[i64; 2]> { self.places.get(r).copied() }
+    fn pad(&self, net: &str, pad: &str) -> Option<[i64; 2]> {
     let f = self.nets.iter().find(|n| n.0 == net)?.1.as_ref().ok()?.1.as_ref()?;
     f.pad(pad).map(|c| c.map(|v| (v * 1e3).round() as i64))
 } }
 
 #[cfg(test)]
 #[path = "cases_tests.rs"]
-mod tests;
+pub(super) mod tests;

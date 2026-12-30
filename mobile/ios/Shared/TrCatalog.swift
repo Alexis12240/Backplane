@@ -3074,6 +3074,8 @@ gpui.c.solid.no.count	missing triangle count	三角形の数がありません	f
 gpui.c.solid.drawing	Drawing the view…	ビューを描画中…	Dibujando la vista…
 gpui.c.solid.building	Building the view…	ビューを構築中…	Construyendo la vista…
 gpui.c.solid.parts	parts {done}/{of}	部品 {done}/{of}	piezas {done}/{of}
+gpui.c.solid.placing	Placing parts: {done} of {of}	部品を配置中：{done} / {of}	Colocando piezas: {done} de {of}
+gpui.c.solid.converting	Converting 3D models with {tool}: {made} of {models} · {done} of {of} parts placed	{tool} で 3D モデルを変換中：{made} / {models} · 部品 {done} / {of} を配置	Convirtiendo modelos 3D con {tool}: {made} de {models} · {done} de {of} piezas colocadas
 gpui.c.solid.none	No 3D model yet	3Dモデルはまだありません	Sin modelo 3D aún
 gpui.c.solid.previous	{why} — previous saved revision shown	{why} — 前回保存されたリビジョンを表示しています	{why} — se muestra la revisión guardada anterior
 gpui.c.solid.saved	Saved {path}	{path}を保存しました	Guardado {path}
@@ -5605,6 +5607,47 @@ gpui.mgmt.start.current	Current on the board	基板の電流	Corriente en la pla
 gpui.mgmt.start.heat	How hot it gets	どこまで熱くなるか	Cuánto se calienta
 gpui.mgmt.start.film.how	In 3D, minute by minute	3D で時間を追って表示	En 3D, minuto a minuto
 gpui.mgmt.start.ask	Not simulated yet. Press to ask the agent.	まだ計算していません。押すとエージェントに依頼します。	Aún sin simular. Pulsa para pedírselo al agente.
+gpui.mgmt.start.run	The board at work	動作中の基板	La placa funcionando
+gpui.mgmt.start.run.how	{case}: volts, current and LEDs, in 3D	{case}: 電圧、電流、LED を3Dで	{case}: voltaje, corriente y LED, en 3D
+gpui.mgmt.run.pace	at its own pace	実時間	a su velocidad real
+gpui.mgmt.run.slow	{n} times slower	{n} 倍遅く再生	{n} veces más lento
+gpui.mgmt.run.note	From the simulation, not a measurement: firmware is not run.	シミュレーションの結果で、測定ではありません。ファームウェアは実行されません。	Sale de la simulación, no de una medición: el programa de los chips no se ejecuta.
+gpui.mgmt.run.lamps	An LED shines by its current.	LED は電流に応じて光ります。	Cada LED brilla según su corriente.
+gpui.mgmt.run.lamps.guess	An LED shines by its current; where no datasheet was given, full light is assumed at 20 mA.	LED は電流に応じて光ります。データシートがない場合は 20 mA で最大と仮定します。	Cada LED brilla según su corriente; sin hoja de datos se supone que brilla al máximo con 20 mA.
+gpui.mgmt.run.still	Without a model, not simulated: {what}	モデルがなく、シミュレーション対象外: {what}	Sin modelo, no se simulan: {what}
+gpui.mgmt.run.engine	The volts and the current along the tracks are painted by SexyRendr, which is not on here.	配線上の電圧と電流は SexyRendr が描きますが、ここでは動作していません。	El voltaje y la corriente por las pistas los pinta SexyRendr, que aquí no está activo.
+gpui.mgmt.step.show	Step by step	順を追って見る	Paso a paso
+gpui.mgmt.step.before	The board without the fault	故障のない基板	La placa sin el fallo
+gpui.mgmt.step.fault	{what} fails: the voltage	{what} が故障: 電圧	Falla {what}: así queda el voltaje
+gpui.mgmt.step.current	The current it draws	流れる電流	La corriente que provoca
+gpui.mgmt.step.past	Who passes a limit	限界を超えるもの	Quién pasa su límite
+gpui.mgmt.step.heat	How it heats up	温まり方	Cómo se calienta
+gpui.mgmt.step.none	Nothing passes a limit that was given.	指定された限界を超えるものはありません。	Nada pasa de los límites que se dieron.
+gpui.mgmt.step.same	Nothing changes to speak of.	目立った変化はありません。	Casi nada cambia.
+gpui.mgmt.step.back	Back	前へ	Anterior
+gpui.mgmt.step.next	Next	次へ	Siguiente
+gpui.mgmt.step.note	Each step is the board once it has settled, not the instant it changes. Simulation, not a measurement.	各段階は落ち着いた後の状態で、変化の瞬間ではありません。シミュレーションで、測定ではありません。	Cada paso es la placa ya estable, no el instante del cambio. Es simulación, no medición.
+gpui.mgmt.touch.show	What can be touched	触れてよい部品	Qué se puede tocar
+gpui.mgmt.touch.title	What a hand can touch	手で触れてよいもの	Qué se puede tocar con la mano
+gpui.mgmt.touch.no	Do not touch: {what}	触れない: {what}	No tocar: {what}
+gpui.mgmt.touch.near	With care: {what}	注意: {what}	Con cuidado: {what}
+gpui.mgmt.touch.ok	{n, plural, one {# part within the limits} other {# parts within the limits}}	{n, plural, other {限界内の部品 # 個}}	{n, plural, one {# pieza dentro de los límites} other {# piezas dentro de los límites}}
+gpui.mgmt.touch.unknown	{n, plural, one {# part not known} other {# parts not known}}	{n, plural, other {不明な部品 # 個}}	{n, plural, one {# pieza sin datos} other {# piezas sin datos}}
+gpui.mgmt.touch.melts	The rest was still warming when the solder melted.	はんだが溶けた時点で、残りはまだ温まる途中でした。	Lo demás aún se calentaba al fundirse la soldadura.
+gpui.mgmt.part.upto	up to {v}	最大 {v}	hasta {v}
+gpui.mgmt.touch.note	Green: within {c} °C (bare metal held for a minute, CENELEC Guide 29) and {wet} V. Amber: near, or up to {v} V, which is only for dry places (IEC 60364-4-41). Red: over. An estimate, not permission to touch a live board: a capacitor also keeps its charge.	緑: {c} °C（金属に1分間接触、CENELEC Guide 29）と {wet} V 以内。黄: 限界に近い、または乾燥した場所に限られる {v} V まで（IEC 60364-4-41）。赤: 超過。推定であり、通電中の基板に触れてよいという意味ではありません。コンデンサーには電荷も残ります。	Verde: por debajo de {c} °C (metal, un minuto de contacto, CENELEC Guide 29) y de {wet} V. Ámbar: cerca, o hasta {v} V, que solo vale en seco (IEC 60364-4-41). Rojo: por encima. Es una estimación, no un permiso para tocar una placa encendida: un condensador además guarda carga.
+gpui.mgmt.part.case	Simulated case	シミュレーション	Caso simulado
+gpui.mgmt.part.none	none, or it has no model	なし、またはモデルなし	ninguna, o no tiene modelo
+gpui.mgmt.part.limit	Of its limit	限界に対して	De su límite
+gpui.mgmt.part.fault	Fault	故障	Fallo
+gpui.mgmt.part.fault.yes	this is the part that fails	この部品が故障	esta es la pieza que falla
+gpui.mgmt.part.settles	Settles at	到達温度	Llega a
+gpui.mgmt.part.touch	By hand	手で触れる	Con la mano
+gpui.mgmt.part.touch.ok	within the limits	限界内	dentro de los límites
+gpui.mgmt.part.touch.near	with care, near a limit	注意、限界に近い	con cuidado, cerca de un límite
+gpui.mgmt.part.touch.hot	no, it burns	不可、やけどします	no, quema
+gpui.mgmt.part.touch.volts	no, too many volts	不可、電圧が高すぎます	no, demasiado voltaje
+gpui.mgmt.part.touch.unknown	not known	不明	sin datos
 gpui.mgmt.power.reading	Reading the board's copper…	基板の銅箔を読み込み中…	Leyendo el cobre de la placa…
 gpui.mgmt.power.noboard	This project has no board.	このプロジェクトには基板がありません。	Este proyecto no tiene placa.
 gpui.mgmt.power.none	No net worked out yet. Ask the agent, or ask it about one net and its currents.	計算済みのネットはまだありません。エージェントに依頼するか、ネットと電流を指定して質問してください。	Todavía no hay ninguna red calculada. Pídeselo al agente, o pregúntale por una red y sus corrientes.
@@ -5693,6 +5736,7 @@ gpui.mgmt.thermal.film.nomass	No 3D model, so their size is a guess: {what}	3D�
 gpui.mgmt.thermal.film.melts	{ref} reaches {c} °C: lead-free solder begins to melt there, and the estimate ends.	{ref} が {c} °C に到達。鉛フリーはんだが溶け始めるため、推定はここで終わります。	{ref} llega a {c} °C: ahí empieza a fundirse la soldadura sin plomo y la estimación termina.
 gpui.mgmt.thermal.film.melts.board	The board reaches {c} °C: lead-free solder begins to melt there, and the estimate ends.	基板が {c} °C に到達。鉛フリーはんだが溶け始めるため、推定はここで終わります。	La tarjeta llega a {c} °C: ahí empieza a fundirse la soldadura sin plomo y la estimación termina.
 gpui.mgmt.thermal.film.case	In the case “{case}”, with the power each part draws in the simulation. That power stays the same while it warms: a fuse that blows or a regulator that shuts down is not counted.	ケース「{case}」、各部品のシミュレーション上の消費電力による推定。温まってもその電力は変わらないものとし、ヒューズの溶断やレギュレーターの停止は考慮しません。	En el caso «{case}», con la potencia que cada pieza consume en la simulación. Esa potencia no cambia al calentarse: no cuenta que un fusible se funda ni que un regulador se apague.
+gpui.mgmt.thermal.film.mean	Heat by the mean power of the {n} s simulated, as if it went on so.	発熱はシミュレーションした {n} 秒間の平均電力で、その状態が続くと仮定しています。	El calor usa la potencia media de los {n} s simulados, como si siguiera así.
 gpui.mgmt.thermal.film.typical	{ref} is over what its kind usually stands, {c} °C.	{ref} が同種の部品の一般的な上限 {c} °C を超えました。	{ref} pasó de lo que suele aguantar su tipo, {c} °C.
 gpui.mgmt.thermal.part	Hottest part: {ref}, ≈ {c} °C	最も熱い部品: {ref}、約 {c} °C	Pieza más caliente: {ref}, ≈ {c} °C
 gpui.mgmt.thermal.over	{ref} ≈ {t} °C: over its limit of {c} °C.	{ref} 約 {t} °C: 上限 {c} °C を超えています。	{ref} ≈ {t} °C: pasa de su límite de {c} °C.
@@ -9154,6 +9198,12 @@ gpui.appupdate.progress	{percent}% · {done} of {total} MB	{percent}% · {done} 
     /// gpui.c.solid.parts = parts {done}/{of}
     static func gpui_c_solid_parts(done: String, of: String) -> String { f("gpui.c.solid.parts", ["done": done, "of": of]) }
 
+    /// gpui.c.solid.placing = Placing parts: {done} of {of}
+    static func gpui_c_solid_placing(done: String, of: String) -> String { f("gpui.c.solid.placing", ["done": done, "of": of]) }
+
+    /// gpui.c.solid.converting = Converting 3D models with {tool}: {made} of {models} · {done} of {of} parts placed
+    static func gpui_c_solid_converting(tool: String, made: String, models: String, done: String, of: String) -> String { f("gpui.c.solid.converting", ["tool": tool, "made": made, "models": models, "done": done, "of": of]) }
+
     /// gpui.c.solid.previous = {why} — previous saved revision shown
     static func gpui_c_solid_previous(why: String) -> String { f("gpui.c.solid.previous", ["why": why]) }
 
@@ -11242,6 +11292,36 @@ gpui.appupdate.progress	{percent}% · {done} of {total} MB	{percent}% · {done} 
     /// gpui.mgmt.life.price.since = since {day}
     static func gpui_mgmt_life_price_since(day: String) -> String { f("gpui.mgmt.life.price.since", ["day": day]) }
 
+    /// gpui.mgmt.start.run.how = {case}: volts, current and LEDs, in 3D
+    static func gpui_mgmt_start_run_how(`case`: String) -> String { f("gpui.mgmt.start.run.how", ["case": `case`]) }
+
+    /// gpui.mgmt.run.slow = {n} times slower
+    static func gpui_mgmt_run_slow(n: String) -> String { f("gpui.mgmt.run.slow", ["n": n]) }
+
+    /// gpui.mgmt.run.still = Without a model, not simulated: {what}
+    static func gpui_mgmt_run_still(what: String) -> String { f("gpui.mgmt.run.still", ["what": what]) }
+
+    /// gpui.mgmt.step.fault = {what} fails: the voltage
+    static func gpui_mgmt_step_fault(what: String) -> String { f("gpui.mgmt.step.fault", ["what": what]) }
+
+    /// gpui.mgmt.touch.no = Do not touch: {what}
+    static func gpui_mgmt_touch_no(what: String) -> String { f("gpui.mgmt.touch.no", ["what": what]) }
+
+    /// gpui.mgmt.touch.near = With care: {what}
+    static func gpui_mgmt_touch_near(what: String) -> String { f("gpui.mgmt.touch.near", ["what": what]) }
+
+    /// gpui.mgmt.touch.ok = {n, plural, one {# part within the limits} other {# parts within the limits}}
+    static func gpui_mgmt_touch_ok(n: Int) -> String { f("gpui.mgmt.touch.ok", ["n": String(n)]) }
+
+    /// gpui.mgmt.touch.unknown = {n, plural, one {# part not known} other {# parts not known}}
+    static func gpui_mgmt_touch_unknown(n: Int) -> String { f("gpui.mgmt.touch.unknown", ["n": String(n)]) }
+
+    /// gpui.mgmt.part.upto = up to {v}
+    static func gpui_mgmt_part_upto(v: String) -> String { f("gpui.mgmt.part.upto", ["v": v]) }
+
+    /// gpui.mgmt.touch.note = Green: within {c} °C (bare metal held for a minute, CENELEC Guide 29) and {wet} V. Amber: near, or up to {v} V, which is only for dry places (IEC 60364-4-41). Red: over. An estimate, not permission to touch a live board: a capacitor also keeps its charge.
+    static func gpui_mgmt_touch_note(c: String, wet: String, v: String) -> String { f("gpui.mgmt.touch.note", ["c": c, "wet": wet, "v": v]) }
+
     /// gpui.mgmt.power.nets = {n, plural, one {# net} other {# nets}}
     static func gpui_mgmt_power_nets(n: Int) -> String { f("gpui.mgmt.power.nets", ["n": String(n)]) }
 
@@ -11331,6 +11411,9 @@ gpui.appupdate.progress	{percent}% · {done} of {total} MB	{percent}% · {done} 
 
     /// gpui.mgmt.thermal.film.case = In the case “{case}”, with the power each part draws in the simulation. That power stays the same while it warms: a fuse that blows or a regulator that shuts down is not counted.
     static func gpui_mgmt_thermal_film_case(`case`: String) -> String { f("gpui.mgmt.thermal.film.case", ["case": `case`]) }
+
+    /// gpui.mgmt.thermal.film.mean = Heat by the mean power of the {n} s simulated, as if it went on so.
+    static func gpui_mgmt_thermal_film_mean(n: String) -> String { f("gpui.mgmt.thermal.film.mean", ["n": n]) }
 
     /// gpui.mgmt.thermal.film.typical = {ref} is over what its kind usually stands, {c} °C.
     static func gpui_mgmt_thermal_film_typical(ref: String, c: String) -> String { f("gpui.mgmt.thermal.film.typical", ["ref": ref, "c": c]) }

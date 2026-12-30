@@ -34,8 +34,8 @@ pub const OPS: &[(&str, bool, &str, &str)] = &[
     ("run", false, "{run: \".tran 1u 10m\" | true, set?: {R1: \"2k\", \"V1.dc\": 3.3}, signals?, measures?, waves?, directives?, options?, tstart?, max_points?, max_run_points?, retry?, netlist?, log?, timeout?, show?}",
         "run an analysis (true: the saved one) and answer operating-point values, measures and a line per signal; `set` values are for this run only; `waves: true` (or a point count) adds each signal as a few points; `directives` are netlist lines for this run (.options, .ic, .include, .model), `options` KiCad's netlist options ({save_all_currents: false}); a transient that does not converge is tried again with gear, looser tolerances, then a smaller step (`needed` says which; `retry: false` leaves it); a long transient: `tstart: \"8m\"` keeps only the data from then on (measure the end of a run this way), `timeout` is its limit in seconds (120; the run is stopped there and the answer says how far it was), 200000 points of each signal are read (`thinned` says so; `max_points` for more)"),
     ("loopgain", false, "{loopgain: \"U1.2\", run?: \".ac dec 50 1 100meg\", set?, directives?, waves?}", "a feedback loop's gain, broken at a pin (reference.pin number) in the netlist only: crossover frequency, phase margin, gain margin and DC loop gain (Tian's method: voltage and current injection combined, the operating point kept); `waves` adds the curve"),
-    ("case", false, "{case: name, directives?, set?, at?: {device: [pad, pad]}, fault?: refs, limits?: [{part, amps | watts, source} | {pad, to?, volts: [least, most], source}], note?}",
-        "put the circuit's operating point on the board: an .op with the current into every pin that has a model, kept in the Power panel beside the design, which paints each net's volts and the current's way over the copper and names what is past its limit. First the circuit as it should be (no `fault`), then one case a fault, the fault in `directives` or `set` as for a run and the faulted parts in `fault`. `at` says which pads each device of the directives touches, its first node first (a supply V: [the pad at +, the pad at -]). A limit needs the `source` it was read in (datasheet, revision, line); `note` says where the models come from and what is assumed. The schematic and its board must have the same nets"),
+    ("case", false, "{case: name, directives?, set?, at?: {device: [pad, pad]}, fault?: refs, limits?: [{part, amps | watts, source} | {pad, to?, volts: [least, most], source}], run?: \".tran 1m 2\", tstart?, lamps?: [{part, amps, source}], note?}",
+        "put the circuit's operating point on the board: an .op with the current into every pin that has a model, kept in the Power panel beside the design, which paints each net's volts and the current's way over the copper and names what is past its limit. First the circuit as it should be (no `fault`), then one case a fault, the fault in `directives` or `set` as for a run and the faulted parts in `fault`. `at` says which pads each device of the directives touches, its first node first (a supply V: [the pad at +, the pad at -]). A limit needs the `source` it was read in (datasheet, revision, line); `note` says where the models come from and what is assumed. With `run`, a transient in place of the steady state, the board is seen at work: volts and current change along the tracks and the LEDs light by their current. Choose a stretch the eye can follow, a few of what it does (some blinks, one power-up), as 48 instants are kept of it; a supply that comes up needs a source with a ramp or a pulse. Firmware is not run: give the pins of a programmable part as sources in `directives`, with `at`, and say so in `note`. `lamps`: the current an LED's datasheet gives its light at (20 mA is assumed otherwise). The schematic and its board must have the same nets"),
     ("sweep", false, "{sweep: \"R1\" | \"V1.dc\" | {param: name}, values | from, to, steps?, log? | series, run, measures, set?}", "one run per value, the measures as a table; nothing is written"),
     ("tune", false, "{tune: \"R1\", measure, target, from, to, series?, tol?, max_runs?, run, set?, write?}", "the value that brings a measure to its target (a search over runs), from an E series when named; `write: true` puts it on the schematic"),
     ("stats", false, "{stats: true | {thread?}}", "the simulation log's totals: actions, runs, ngspice time, failures, answer sizes and token cost per turn"),
@@ -73,6 +73,8 @@ const WAIT_MS: u64 = 1000;
 /// Points kept of each vector when the op names no `max_points` (KiCad thins the rest: every Nth point), and the most an op may ask for.
 /// The hub holds a reply's vectors once, 32 bytes a point: 200,000 points of a time axis and four signals are 32 MB.
 pub const POINTS: u64 = 200_000;
+/// Points of each signal read of a case that runs: its instants are chosen among them.
+const CASE_POINTS: u64 = 6000;
 pub const POINTS_MAX: u64 = 2_000_000;
 /// A transient whose own line says it computes more points than this is refused before ngspice: KiCad would hold them all.
 const TRAN_POINTS_MAX: f64 = 2e7;
@@ -504,25 +506,61 @@ impl Sim<'_> {
             meters.push((pad.clone(), net.clone(), s(k, "insert").split_whitespace().next().unwrap_or("").to_string()));
         }
         self.breaks = breaks;
-        let r = self.exec(".op", &op["directives"], fixed, &[], &[], op).await; self.breaks.clear(); let r = r?;
+        // over time when it says how long: the circuit at work in place of where it settles
+        let command = match &op["run"] { Value::Null | Value::Bool(false) => ".op".to_string(), run => { let c = command_of(run.as_str().unwrap_or(""))?; if !c.to_ascii_lowercase().starts_with(".tran") { return Err("a case's run is a transient (\".tran 1m 2\"); without one it is the operating point".into()) } c } };
+        let runs = command != ".op";
+        let devices: Vec<String> = placed.iter().map(|p| p.0.clone()).collect();
+        let mut plain = op.clone();
+        if runs { plain["max_points"] = json!(CASE_POINTS) }
+        // (naming one current is what makes KiCad keep them all)
+        let read_too: Vec<String> = if runs { nodes.values().filter(|n| *n != "0").cloned().chain(meters.iter().map(|m| format!("I({})", m.2))).chain(devices.iter().map(|d| format!("I({d})"))).collect() } else { vec![] };
+        let r = self.exec(&command, &op["directives"], fixed, &read_too, &[], &plain).await; self.breaks.clear(); let r = r?;
         if s(&r, "status") != "SIM_OK" { return Err(Self::failed(&r)) }
-        let read = |name: &str| sig_of(&r, name).ok().and_then(|g| g.y.first().copied()).filter(|v| v.is_finite());
+        let read = |name: &str| sig_of(&r, name).ok().map(|g| g.y).filter(|y| !y.is_empty() && y.iter().all(|v| v.is_finite()));
         let through = |device: &str| read(&format!("I({device})")).or_else(|| read(&format!("{}#branch", device.to_ascii_lowercase())));
-        let mut nets = std::collections::BTreeMap::new();
-        for (net, node) in &nodes { nets.insert(net.clone(), if node == "0" || node.eq_ignore_ascii_case("gnd") { 0.0 } else { read(node).ok_or(format!("the run has no volts of {net}: {}", names_of(&r)))? }); }
+        let time = if runs { sig_of(&r, read_too.first().ok_or("nothing to read")?)?.x } else { vec![0.0] };
+        let whole = |y: Vec<f64>, what: &str| if y.len() == time.len() { Ok(y) } else { Err(format!("{what} has {} points and the run {}", y.len(), time.len())) };
+        let mut volts = std::collections::BTreeMap::new();
+        for (net, node) in &nodes { volts.insert(net.clone(), if node == "0" || node.eq_ignore_ascii_case("gnd") { vec![0.0; time.len()] } else { whole(read(node).ok_or(format!("the run has no volts of {net}: {}", names_of(&r)))?, net)? }); }
         let held: std::collections::BTreeSet<String> = placed.iter().flat_map(|p| p.1.iter().map(|x| x.1.clone())).collect();
-        let mut at: Vec<(String, String, f64)> = vec![];
-        for (pad, net, meter) in meters { let i = through(&meter).ok_or(format!("the run has no current into {pad}"))?; at.push((pad, net, i)) }
+        let mut flow: Vec<(String, String, Vec<f64>)> = vec![];
+        for (pad, net, meter) in meters { let i = whole(through(&meter).ok_or(format!("the run has no current into {pad}"))?, &pad)?; flow.push((pad, net, i)) }
         for (device, [a, z]) in placed {
-            let i = through(&device).ok_or(format!("the run has no current through {device}: at names the directives' devices"))?;
-            for ((pad, net), i) in [(a, i), (z, -i)] {
-                if !nets.contains_key(&net) { return Err(format!("{pad} is on {net}, where no part has a model: its volts are not known")) }
-                at.push((pad, net, i));
+            let i = whole(through(&device).ok_or(format!("the run has no current through {device}: at names the directives' devices"))?, &device)?;
+            let back = i.iter().map(|v| -v).collect();
+            for ((pad, net), i) in [(a, i), (z, back)] {
+                if !volts.contains_key(&net) { return Err(format!("{pad} is on {net}, where no part has a model: its volts are not known")) }
+                flow.push((pad, net, i));
             }
         }
-        cases::balanced(&at)?;
-        let floats = cases::floating(&nets, &at, &held);
-        let case = cases::kept(op, limits, &nets, &at);
+        let leds: Vec<String> = b.refs.iter().zip(&b.prints).filter(|(_, p)| p.rsplit(':').next().is_some_and(|n| n.to_ascii_uppercase().starts_with("LED"))).map(|(r, _)| r.clone()).collect();
+        let has: std::collections::BTreeSet<String> = flow.iter().filter_map(|f| f.0.rsplit_once('.')).map(|(r, _)| r.to_string()).collect();
+        let lamps = super::cases_run::lamps(op, &leds, &has)?;
+        let (keep, stray) = if runs {
+            let mut all = super::cases_run::spanned(&volts.values().cloned().collect::<Vec<_>>());
+            all.extend(super::cases_run::spanned(&flow.iter().map(|f| f.2.clone()).collect::<Vec<_>>()));
+            super::cases_run::instants(&time, &all, super::cases_run::INSTANTS)
+        } else { (vec![0], 0.0) };
+        if stray > super::cases_run::STRAY { return Err(format!("this run changes more often than {} instants can show (a signal strays {:.0} % of its span between them): run a shorter stretch of it, with tstart where it begins", super::cases_run::INSTANTS, stray * 100.0)) }
+        let state = |k: usize| (volts.iter().map(|(n, v)| (n.clone(), v[k])).collect::<std::collections::BTreeMap<_, _>>(), flow.iter().map(|(p, n, i)| (p.clone(), n.clone(), i[k])).collect::<Vec<_>>());
+        for k in &keep { cases::balanced(&state(*k).1).map_err(|e| if runs { format!("{e} (at {} s)", kw::round_sig(time[*k], 3)) } else { e })? }
+        // the panel's numbers are of the instant the most flows at
+        let most = keep.iter().copied().max_by(|a, b| { let all = |k: usize| flow.iter().map(|f| f.2[k].abs()).sum::<f64>(); all(*a).total_cmp(&all(*b)) }).unwrap_or(0);
+        let (nets, at) = state(most);
+        let floats = if runs { vec![] } else { cases::floating(&nets, &at, &held) };
+        let mut case = cases::kept(op, limits, &nets, &at);
+        if !lamps.is_empty() { case["lamps"] = json!(lamps) }
+        if runs {
+            let from = time[keep[0]];
+            // (a part with one pad on a net, or none, is a hole or a mark)
+            let still: Vec<&String> = b.refs.iter().filter(|r| !r.is_empty() && !has.contains(*r) && b.pads.iter().filter(|p| p.name.rsplit_once('.').is_some_and(|x| x.0 == r.as_str())).count() > 1).collect();
+            // (what a part turns into heat is the mean of the stretch, every point of it and not only the instants kept)
+            let mut watts = std::collections::BTreeMap::<&str, f64>::new();
+            for (pad, net, i) in &flow { if let (Some((r, _)), Some(v)) = (pad.rsplit_once('.'), volts.get(net)) { *watts.entry(r).or_default() += super::cases_run::mean(&time, &v.iter().zip(i).map(|(v, i)| v * i).collect::<Vec<_>>()) } }
+            case["run"] = json!({"watts": watts.into_iter().map(|(r, w)| (r.to_string(), json!(kw::round_sig(w, 5)))).collect::<serde_json::Map<_, _>>(), "at": keep.iter().map(|k| kw::round_sig(time[*k] - from, 6)).collect::<Vec<_>>(), "still": still,
+                "nets": volts.iter().map(|(n, v)| (n.clone(), keep.iter().map(|k| kw::round_sig(v[*k], 5)).collect())).collect::<serde_json::Map<_, _>>(),
+                "pads": flow.iter().map(|(p, n, i)| json!([p, n, keep.iter().map(|k| kw::round_sig(i[*k], 5)).collect::<Vec<_>>()])).collect::<Vec<_>>()});
+        }
         cases::readable(&case)?;
         let mut out = json!({"case": case});
         if !floats.is_empty() { out["warnings"] = json!([format!("nothing draws current on {}: those volts are the models' leakage and not the circuit's. Behind a part that blocks, the net floats to whatever leaks most; give the parts on it the leakage of their datasheets (a capacitor's as a resistor) and run the case again before you report it", floats.join(", "))]) }

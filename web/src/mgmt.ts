@@ -68,7 +68,7 @@ import {
   type PowerRow,
   type PowerStart,
   startAsk,
-  startOn,
+  shownStarts, startOn,
   type LifeInfo,
   type MgmtStateInfo,
   type PlanBand,
@@ -2988,7 +2988,8 @@ export class MgmtStrip {
     if (d.thermal) this.renderThermal(listEl, d.thermal, span);
     if (d.heat) this.renderHeat(listEl, d.heat, span, send, d.thermal?.status === "estimated");
     if (cases && !cases.rows?.length) this.renderCases(listEl, cases, span, send);
-    if (d.starts?.length) listEl.prepend(this.renderStarts(d, d.starts, span, send));
+    const starts = shownStarts(d.starts);
+    if (starts.length) listEl.prepend(this.renderStarts(d, starts, span, send));
     wrap.appendChild(listEl);
     return wrap;
   }
