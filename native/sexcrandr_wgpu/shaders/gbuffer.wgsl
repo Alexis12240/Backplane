@@ -532,6 +532,7 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
             clearCoat = 0.0;
         }
 
+        if (layerDims.x > 1u) { copperHere = copperMask; }
         let map = mapped(in.worldPos, N, role, tinted);
         metallic = metalLeft(in.worldPos, role, metallic);
         tinted = painted(tinted, map, metallic);

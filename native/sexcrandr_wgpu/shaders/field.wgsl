@@ -158,6 +158,26 @@ fn fieldBody(m : u32, p : vec3<f32>, side : u32, row : u32) -> f32 {
     return mix(body, fieldFace(m, p.xz, side).x, lead);
 }
 
+// The other face's, through the board: over a cell and a half, or the cells' own edges are seen, and the glass scatters it as much.
+fn fieldThrough(m : u32, p : vec2<f32>, side : u32) -> vec2<f32> {
+    let d = uFields.told[m].cells.zw * 0.75;
+    var all = vec2<f32>(0.0);
+    for (var i = 0u; i < 4u; i++) {
+        let c = fieldFace(m, p + d * (vec2<f32>(f32(i & 1u), f32(i >> 1u)) * 2.0 - 1.0), side);
+        all += vec2<f32>(c.x * c.y, c.y);
+    }
+    return vec2<f32>(all.x / max(all.y, 1e-6), all.y * 0.25);
+}
+
+// How much copper the board's own picture has where a face is drawn, under 0 where that is not known (a reflection). The map's cells are
+// coarser than that picture: with it they only say which copper is coloured, and the track's edge is the drawn one.
+var<private> copperHere : f32 = -1.0;
+// How much of a surface the scale colours, from how much of the cells round it have a value.
+fn colouredBy(cells : f32, role : i32) -> f32 {
+    if (role < 2 && copperHere >= 0.0) { return smoothstep(0.0, 0.1, cells) * copperHere; }
+    return smoothstep(0.35, 0.65, cells);
+}
+
 // Whether heat has taken the surfaces over: then a body's skin says how hot it is, and nothing is seen through it. Over a map of the copper
 // the parts are as they are.
 fn fieldOn() -> bool {
@@ -181,10 +201,10 @@ fn mappedBy(m : u32, world : vec3<f32>, normal : vec3<f32>, role : i32, base : v
         if (role < 2 || role == 4) {
             c = fieldFace(m, p.xz, side);
             // the other face's copper shows through the board, fainter; not through what is soldered on this one
-            if (role < 2) { o = fieldFace(m, p.xz, 1u - side); }
+            if (role < 2) { o = fieldThrough(m, p.xz, 1u - side); }
         }
-        var out = mix(rest, fieldShade(m, o.x) * 0.55 + 0.012, 0.8 * smoothstep(0.35, 0.65, o.y));
-        out = mix(out, fieldShade(m, c.x), smoothstep(0.35, 0.65, c.y));
+        var out = mix(rest, fieldShade(m, o.x) * 0.55 + 0.012, 0.8 * smoothstep(0.1, 0.9, o.y));
+        out = mix(out, fieldShade(m, c.x), colouredBy(c.y, role));
         let shown = dotBy(m, world, normal, role);
         if (shown.x >= 0.0) { out = mix(DOT_DARK, DOT_LIGHT, min(1.0, shown.x * 4.0)); }
         else if (role == 3) {
@@ -219,7 +239,7 @@ fn metalBy(m : u32, world : vec3<f32>, role : i32) -> f32 {
         return select(1.0, 1.0 - on, say == 2 || say == 3 || say == 6);
     }
     if (role == 2) { return 1.0; }
-    return 1.0 - on * smoothstep(0.35, 0.65, fieldFace(m, p.xz, side).y);
+    return 1.0 - on * colouredBy(fieldFace(m, p.xz, side).y, role);
 }
 fn metalLeft(world : vec3<f32>, role : i32, metal : f32) -> f32 {
     if (metal <= 0.0) { return 0.0; }
