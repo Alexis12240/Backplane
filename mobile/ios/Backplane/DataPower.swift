@@ -269,10 +269,11 @@ struct DataPowerPanel: View {
         if all.isEmpty { Say(Tr.k((a["working"] as? Bool) == true ? "gpui.mgmt.advice.working" : "gpui.mgmt.advice.none"), BackplaneDesign.faint) }
         ForEach(all) { r in
             let of = Power.str(r.o, "ref").isEmpty ? "net" : "ref"
+            let say = Power.str(r.o, "say"), fix = Power.str(r.o, "do"), source = Power.str(r.o, "source")
             Press(on: false, id: "mgmt.advice.\(r.id)", act: { if !Power.str(r.o, of).isEmpty { call("show", of, Power.str(r.o, of)) } }) {
-                Text(streamed(Tr.t(Power.str(r.o, "say")))).dui(12).multilineTextAlignment(.leading).foregroundStyle(ink(Power.str(r.o, "tone"), BackplaneDesign.dim))
-                Text(streamed(Tr.t(Power.str(r.o, "do")))).dui(14).multilineTextAlignment(.leading).foregroundStyle(BackplaneDesign.text)
-                Text(streamed(Tr.t(Power.str(r.o, "source")))).dui(11).multilineTextAlignment(.leading).foregroundStyle(BackplaneDesign.faint)
+                Text(streamed(Tr.t(say))).dui(12).multilineTextAlignment(.leading).foregroundStyle(ink(Power.str(r.o, "tone"), BackplaneDesign.dim))
+                Text(streamed(Tr.t(fix))).dui(14).multilineTextAlignment(.leading).foregroundStyle(BackplaneDesign.text)
+                Text(streamed(Tr.t(source))).dui(11).multilineTextAlignment(.leading).foregroundStyle(BackplaneDesign.faint)
             }
             asks(r.o, "mgmt.advice.ask.\(r.id)").padding(.horizontal, 12).padding(.vertical, 6)
         }
