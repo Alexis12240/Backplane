@@ -5607,6 +5607,17 @@ gpui.mgmt.start.current	Current on the board	基板の電流	Corriente en la pla
 gpui.mgmt.start.heat	How hot it gets	どこまで熱くなるか	Cuánto se calienta
 gpui.mgmt.start.film.how	In 3D, minute by minute	3D で時間を追って表示	En 3D, minuto a minuto
 gpui.mgmt.start.ask	Not simulated yet. Press to ask the agent.	まだ計算していません。押すとエージェントに依頼します。	Aún sin simular. Pulsa para pedírselo al agente.
+gpui.mgmt.start.live	Work the parts	部品を操作する	Tocar las piezas
+gpui.mgmt.start.live.how	{parts}: press, turn or unplug them while the circuit runs	{parts}: 回路を動かしたまま、押す・回す・抜く	{parts}: apriétalas, gíralas o desconéctalas con el circuito andando
+gpui.mgmt.live.title	Press, turn or unplug the parts	部品を押す・回す・抜く	Aprieta, gira o desconecta las piezas
+gpui.mgmt.live.starting	Starting the circuit…	回路を起動しています…	Encendiendo el circuito…
+gpui.mgmt.live.pressed	pressed	押下中	apretado
+gpui.mgmt.live.free	released	解放	suelto
+gpui.mgmt.live.thrown	on	オン	encendido
+gpui.mgmt.live.plugged	plugged in	接続中	conectado
+gpui.mgmt.live.unplugged	unplugged	切断	desconectado
+gpui.mgmt.live.slow	The circuit runs at {n} % of real time: it is too much for this computer to follow	回路は実時間の {n} % で動いています。このコンピューターには重すぎます	El circuito va al {n} % del tiempo real: es demasiado para este equipo
+gpui.mgmt.live.note	The circuit runs live in KiCad's simulator. What a part has no model for is not simulated.	回路は KiCad のシミュレーターで動いています。モデルのない部品は計算されません。	El circuito corre en vivo en el simulador de KiCad. Lo que no tiene modelo no se simula.
 gpui.mgmt.start.run	The board at work	動作中の基板	La placa funcionando
 gpui.mgmt.start.run.how	{case}: volts, current and LEDs, in 3D	{case}: 電圧、電流、LED を3Dで	{case}: voltaje, corriente y LED, en 3D
 gpui.mgmt.advice.title	What to improve	改善できること	Qué mejorar
@@ -11321,6 +11332,12 @@ gpui.appupdate.progress	{percent}% · {done} of {total} MB	{percent}% · {done} 
 
     /// gpui.mgmt.life.price.since = since {day}
     static func gpui_mgmt_life_price_since(day: String) -> String { f("gpui.mgmt.life.price.since", ["day": day]) }
+
+    /// gpui.mgmt.start.live.how = {parts}: press, turn or unplug them while the circuit runs
+    static func gpui_mgmt_start_live_how(parts: String) -> String { f("gpui.mgmt.start.live.how", ["parts": parts]) }
+
+    /// gpui.mgmt.live.slow = The circuit runs at {n} % of real time: it is too much for this computer to follow
+    static func gpui_mgmt_live_slow(n: String) -> String { f("gpui.mgmt.live.slow", ["n": n]) }
 
     /// gpui.mgmt.start.run.how = {case}: volts, current and LEDs, in 3D
     static func gpui_mgmt_start_run_how(`case`: String) -> String { f("gpui.mgmt.start.run.how", ["case": `case`]) }
