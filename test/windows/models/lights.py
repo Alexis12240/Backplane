@@ -1,0 +1,105 @@
+"""lights.py APP SCENE MAP SHOTS: the lit LEDs of a board with each of Direct3D 12's shader compilers: the moving picture, the traced one and a traced
+film put together from smaller pictures. APP holds the renderer. Ends with 1 when one of them is missing or a shader was refused."""
+import base64
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+app, scene, field, shots = (Path(a).resolve() for a in sys.argv[1:5])
+exe, assets = app / "backplane-sexcrandr.exe", app / "sexcrandr-assets"
+env = {**os.environ, "SEXCRANDR_SOFTWARE": "1", "SEXCRANDR_ASSETS_DIR": str(assets), "BACKPLANE_STUDIO_TIMING": "1"}
+lit = {"nets": {}, "lights": {f"D{i}": 1 for i in range(1, 9)}}
+bad = []
+
+
+def refused(name, said):
+    wrong = [x for x in said if any(w in x.lower() for w in ("error", "panick", "invalid", "not supported"))]
+    if wrong:
+        bad.append(name)
+        print(f"{name}: SAID\n  " + "\n  ".join(wrong[:12]), flush=True)
+
+
+def view(name):
+    t, said, moving = time.monotonic(), [], None
+    traced = None
+    p = subprocess.Popen([exe, "--serve", "--scene", scene, "--assets", assets, "--width", "720", "--height", "450"], env=env,
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    stop = threading.Timer(330, p.kill)
+    stop.start()
+    cx, cy = json.loads(scene.read_text(encoding="utf-8"))["board_center_mm"]
+    at = f"{(117 - cx) / 1000:.6f} 0.002 {(113 - cy) / 1000:.6f}"
+
+    def send(*lines):
+        p.stdin.write(("\n".join(lines) + "\n").encode())
+        p.stdin.flush()
+
+    send("1", f"map {field}", "now " + json.dumps(lit), *(f"look {-24 + k * 0.2:.1f} 38 0 0.06 {at}" for k in range(6)))
+    while line := p.stdout.readline():
+        words = line.split()
+        if words and words[0] in (b"frame", b"raw"):
+            picture = p.stdout.read(int(words[1]))
+            if words[4] == b"0":
+                moving = picture
+            elif moving:
+                traced, n = picture, int(words[4])
+                if n >= 8:
+                    break
+            continue
+        said.append(line.decode("utf-8", "replace").strip()[:400])
+    stop.cancel()
+    p.kill()
+    p.wait()
+    if moving:
+        (shots / f"{name}-moving.jpg").write_bytes(moving)
+    if traced:
+        (shots / f"{name}-traced.jpg").write_bytes(traced)
+    print(f"{name}: moving {'yes' if moving else 'NO'}, traced {f'{n} samples' if traced else 'NO'}, {time.monotonic() - t:.0f} s", flush=True)
+    print("  " + " | ".join(said[:40]), flush=True)
+    refused(name, said)
+    if not (moving and traced):
+        bad.append(name)
+
+
+def film(name, larger):
+    out, script, t = shots / f"{name}-film.mp4", shots / "film.json", time.monotonic()
+    script.write_text(json.dumps({"shots": [{"seconds": 0.1, "path": [{"look": "board", "yaw": -24, "pitch": 34}, {"yaw": -20, "pitch": 36}]}]}))
+    p = subprocess.Popen([exe, "--scene", scene, "--play", script, "--save", out, "--pathtrace", "--studio", "dark", "--width", "640", "--height", "360"],
+                         env={**env, "SEXCRANDR_LARGER": "2" if larger else "1"}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    stop = threading.Timer(330, p.kill)
+    stop.start()
+    said = []
+    for line in p.stdout:
+        said.append(line.decode("utf-8", "replace").strip()[:400])
+        if said[-1].split()[:2] in (["play", "ok"], ["play", "failed"], ["play", "stopped"]):
+            break
+    stop.cancel()
+    p.kill()
+    p.wait()
+    size = out.stat().st_size if out.exists() else 0
+    print(f"{name}, film{' from smaller pictures' if larger else ''}: {size} bytes, {time.monotonic() - t:.0f} s", flush=True)
+    print("  " + " | ".join(said[-12:]), flush=True)
+    refused(name + " film", said)
+    if not size or not said or not said[-1].startswith("play ok"):
+        bad.append(name + " film")
+    elif size < 3_000_000:
+        print("FILM\n" + base64.encodebytes(out.read_bytes()).decode() + "FILMEND")
+
+
+dll, off = app / "dxcompiler.dll", app / "off.dll"
+for compiler in ("DXC", "FXC"):
+    if compiler == "FXC":
+        dll.rename(off)
+    else:
+        assert dll.exists()
+    try:
+        view(compiler)
+        film(compiler, larger=compiler == "DXC")
+    finally:
+        if off.exists():
+            off.rename(dll)
+print("refused or missing:", bad or "none", flush=True)
+sys.exit(1 if bad else 0)

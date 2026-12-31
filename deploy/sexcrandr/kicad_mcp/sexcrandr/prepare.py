@@ -25,7 +25,7 @@ from .integration import (
 )
 
 SCHEMA_VERSION = 4
-_MATERIALS = 12  # raise it when the same board is prepared to other files
+_MATERIALS = 13  # raise it when the same board is prepared to other files
 _KICAD_WRL_CRASH_CACHE: dict[str, bool] = {}
 
 

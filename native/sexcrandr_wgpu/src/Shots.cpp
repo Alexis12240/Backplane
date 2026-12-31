@@ -66,11 +66,12 @@ Shots Shots::read(const std::string& text, const DeferredRenderer& renderer, con
     int index = 0;
     for (const auto& shot : doc["shots"]) {
         const std::string where = "shot " + std::to_string(++index);
-        only(shot, {"name", "seconds", "hold", "path", "ease", "side", "build", "apart"}, where);
+        only(shot, {"name", "seconds", "hold", "path", "ease", "side", "build", "apart", "live"}, where);
         Shot s{};
         const float lasts = number(shot, "seconds", 5.0f, 0.1f, 120.0f, where);
         const float hold = number(shot, "hold", 0.0f, 0.0f, 30.0f, where);
         s.from = now;
+        s.live = number(shot, "live", out.mShots.empty() ? 0.0f : out.mShots.back().live + now - out.mShots.back().from, 0.0f, 3600.0f, where);
         s.moves = now + lasts;
         s.to = now = s.moves + hold;
         s.even = shot.contains("ease") && shot["ease"].is_boolean() && !shot["ease"].get<bool>();
@@ -173,6 +174,12 @@ Shots Shots::read(const std::string& text, const DeferredRenderer& renderer, con
 }
 
 float Shots::fitted(float aspect) const { return mAcross * std::max(1.0f, aspect / 1.75f); }
+
+float Shots::live(float at) const {
+    size_t i = 0;
+    while (i + 1 < mShots.size() && at >= mShots[i + 1].from) ++i;
+    return mShots[i].live + at - mShots[i].from;
+}
 
 bool Shots::moment(float at, float before, float aspect, CameraState& cam, bool& flip, Building& built) const {
     size_t i = 0;

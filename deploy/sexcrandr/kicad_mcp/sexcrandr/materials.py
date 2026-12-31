@@ -56,7 +56,7 @@ def srgb(paint: str) -> RGB:
 LIBRARY = {
     "matte_tin": Finish((0.70, 0.71, 0.71), 0.97, 0.255, "cast", 0.55, 0.14, "z", 0.0),
     "bright_tin": Finish((0.828, 0.828, 0.828), 0.97, 0.205, "satin", 0.75, 0.18, "z", 0.12),
-    "solder": Finish((0.80, 0.80, 0.80), 0.97, 0.18, "reflow", 1.6),
+    "solder": Finish((0.80, 0.80, 0.80), 0.97, 0.27, "reflow", 1.6),
     "enig": Finish((1.0, 0.737, 0.363), 1, 0.285, "cast", 1.2, 0.40),
     "hard_gold": Finish((1.0, 0.737, 0.363), 0.98, 0.18, "brush", 1, 0.3, "x", 0.22),
     "copper": Finish((0.952, 0.630, 0.519), 0.98, 0.272, "brush", 1.75, 0.84, "z", 0.32),
@@ -361,17 +361,31 @@ def material(name: str, rgb: RGB | None = None, alpha: float = 1.0) -> dict[str,
 
 
 def _sac_maps() -> tuple[np.ndarray, np.ndarray]:
-    """Periodic 1.6 mm patch of frozen capillary waves and tin grain."""
+    """Periodic 1.6 mm patch of lead-free solder: frozen waves, and tin grains whose dendrites stand out dull.
+
+    Tin freezes first, as dendrites, and what is left shrinks back from between them. Each grain has its own way for
+    the arms, and shows them more or less. How large and how rough they are is supposed (docs/viewer-materials.md).
+    """
+    n = 256
     rng = np.random.default_rng(305)
-    y, x = np.mgrid[:256, :256] * (math.tau / 256)
-    phase = 11 * x + 5 * y + 1.5 * np.cos(4 * y - x) + 0.8 * np.sin(3 * x + 2 * y)
-    wave = np.sin(phase) + 0.55 * np.sin(13 * y - 4 * x + 1.6 * np.sin(3 * x))
-    height = 0.065 * wave + 0.010 * rng.normal(size=x.shape)
+    y, x = np.mgrid[:n, :n] * (math.tau / n)
+    wave = np.sin(2 * x + y + 1.5 * np.cos(2 * y - x)) + 0.55 * np.sin(3 * y - x + 1.6 * np.sin(x))
+    # the grain each texel is in: the nearest of the seeds, round the patch's edges too, along a wavering border
+    seeds = rng.random((14, 2)) * math.tau
+    wx, wy = x + 0.16 * np.sin(5 * y + 2 * x), y + 0.16 * np.sin(4 * x - 3 * y)
+    far = np.stack([(2 - np.cos(wx - a) - np.cos(wy - b)) for a, b in seeds])
+    grain = far.argmin(axis=0)
+    # whole turns across the patch, so that it repeats: arms about 60 um apart
+    arms = np.stack([(round(26 * math.cos(a)), round(26 * math.sin(a))) for a in rng.random(14) * math.pi])
+    shown = rng.uniform(0.25, 1.0, 14)[grain]
+    u, v = arms[grain, 0], arms[grain, 1]
+    ripple = np.sin(u * x + v * y + 0.9 * np.sin(3 * x - 2 * y)) * (0.75 + 0.25 * np.sin((v * x - u * y) // 4))
+    height = 0.30 * wave + shown * (0.20 * ripple + 0.06 * rng.normal(size=x.shape))
     du, dv = [(np.roll(height, 1, axis=i) - np.roll(height, -1, axis=i)) * 0.5 for i in (1, 0)]
     normal = np.stack([du, dv, np.ones_like(x)], axis=-1)
     normal /= np.linalg.norm(normal, axis=-1, keepdims=True)
     mr = np.full(normal.shape, 255, np.uint8)
-    mr[..., 1] = np.clip(237 + 10 * wave + rng.normal(0, 5, x.shape), 0, 255)
+    mr[..., 1] = np.clip(130 + 90 * shown + 10 * ripple + rng.normal(0, 5, x.shape), 0, 255)
     return np.rint(127.5 * (normal + 1)).astype(np.uint8), mr
 
 
