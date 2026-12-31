@@ -206,6 +206,34 @@ fn mappedBy(m : u32, world : vec3<f32>, normal : vec3<f32>, role : i32, base : v
     return vec4<f32>(fieldShade(m, way) * (0.72 + 0.5 * own) + 0.02 * own * own, uFields.told[m].board.z);
 }
 
+// How much of a metal is still one under the map. Heat paints everything over, and so do the scale's colours on copper and a part's fault;
+// what a map of the copper only sets back, a shell or a pad that carries nothing, goes on looking like the metal it is.
+fn metalBy(m : u32, world : vec3<f32>, role : i32) -> f32 {
+    let on = uFields.told[m].board.z;
+    if (uFields.told[m].board.w < 0.5 || role > 4) { return 1.0; }
+    if (uFields.told[m].board.w < 1.5) { return 1.0 - on; }
+    let p = (uFields.told[m].inv * vec4<f32>(world, 1.0)).xyz * 1000.0;
+    let side = select(1u, 0u, p.y > (uFields.told[m].board.x + uFields.told[m].board.y) * 0.5);
+    if (role == 3) {
+        let say = fieldPart(m, p.xz, side);
+        return select(1.0, 1.0 - on, say == 2 || say == 3 || say == 6);
+    }
+    if (role == 2) { return 1.0; }
+    return 1.0 - on * smoothstep(0.35, 0.65, fieldFace(m, p.xz, side).y);
+}
+fn metalLeft(world : vec3<f32>, role : i32, metal : f32) -> f32 {
+    if (metal <= 0.0) { return 0.0; }
+    let now = metalBy(0u, world, role);
+    let t = uFields.over.x;
+    if (t >= 1.0) { return metal * now; }
+    return metal * mix(metalBy(1u, world, role), now, t);
+}
+
+// The surface's colour with the map's on it. A metal that is still one (left) keeps its own: dimmed, a mirror goes black.
+fn painted(base : vec3<f32>, map : vec4<f32>, left : f32) -> vec3<f32> {
+    return mix(base, map.rgb, map.a * (1.0 - smoothstep(0.5, 0.95, left)));
+}
+
 // The same, with what was shown before going as this comes.
 fn mapped(world : vec3<f32>, normal : vec3<f32>, role : i32, base : vec3<f32>) -> vec4<f32> {
     let now = mappedBy(0u, world, normal, role, base);

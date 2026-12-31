@@ -270,8 +270,8 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
                 dull = mix(0.55, 0.32, metal); // sawn
             }
             let map = mapped(cut.at, cut.facing, max(role, 2), inside);
-            inside = mix(inside, map.rgb, map.a);
-            metal *= 1.0 - map.a;
+            metal = metalLeft(cut.at, max(role, 2), metal);
+            inside = painted(inside, map, metal);
             let across = normalize(select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(cut.facing.x) > 0.5));
             out.rt0 = vec4<f32>(inside, 1.0);
             out.rt1 = vec4<f32>(cut.facing, dull);
@@ -530,7 +530,8 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
         }
 
         let map = mapped(in.worldPos, N, role, tinted);
-        tinted = mix(tinted, map.rgb, map.a); metallic *= 1.0 - map.a;
+        metallic = metalLeft(in.worldPos, role, metallic);
+        tinted = painted(tinted, map, metallic);
         out.rt0 = vec4<f32>(tinted, ao);
         out.rt1 = vec4<f32>(surfN, rough);
         out.rt2 = vec4<f32>(ccN, clearCoat);
@@ -614,7 +615,8 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
     }
 
     let map = mapped(in.worldPos, N, role, base);
-    base = mix(base, map.rgb, map.a); metallic *= 1.0 - map.a;
+    metallic = metalLeft(in.worldPos, role, metallic);
+    base = painted(base, map, metallic);
     // No baked occlusion on a part: over 1 it says what light meets inside it, for the path tracer.
     out.rt0 = vec4<f32>(base, select(1.0, uMat.medium.x, !fieldOn() && uMat.medium.x > 1.0 && uFrame.boardParams2.w < 0.5));
     out.rt1 = vec4<f32>(surfN, clamp(rough, 0.06, 0.98));

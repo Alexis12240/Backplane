@@ -745,9 +745,9 @@ fn buildHitSurface(hit : HitInfo, rayOrig : vec3<f32>, rayDir : vec3<f32>) -> Su
     }
     // the simulation's colour, when there is one (field.wgsl)
     let map = mapped(s.pos, s.N, s.role, s.albedo);
-    s.albedo = mix(s.albedo, map.rgb, map.a);
     s.glow = fieldGlow(s.pos, s.N, s.role) * (1.0 - s.metal);
-    s.metal *= 1.0 - map.a;
+    s.metal = metalLeft(s.pos, s.role, s.metal);
+    s.albedo = painted(s.albedo, map, s.metal);
     return s;
 }
 
