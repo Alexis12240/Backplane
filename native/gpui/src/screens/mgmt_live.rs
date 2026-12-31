@@ -238,7 +238,7 @@ mod tests {
         assert_eq!((sounds(&json!({"answers": {"BZ1": {"is": "tone", "at": 0.0}}})), sounds(&json!({}))), (None, None));
     }
     #[test] fn live_where_a_piece_stands_goes_to_the_renderer() {
-        let l = Live { case: "a".into(), project: String::new(), turn: 1, picture: None, acts: vec![json!({"ref": "SW1", "does": "press", "down_mm": 0.25}), json!({"ref": "RV1", "does": "turn", "turn_deg": 280.0})], at: vec![1.0, 1.0], now: json!({"nets": {"A": 1.0}, "lights": {}}), seq: 1, held: None, drawn: Instant::now() };
-        assert_eq!(given(&l), ["pose SW1 0.25 0", "pose RV1 0 140", "now {\"nets\":{\"A\":1.0},\"lights\":{}}"]);
+        let l = Live { case: "a".into(), project: String::new(), turn: 1, picture: None, acts: vec![json!({"ref": "SW1", "does": "press", "down_mm": 0.25}), json!({"ref": "RV1", "does": "turn", "turn_deg": 280.0})], at: vec![1.0, 1.0], now: json!({"nets": {"A": 1.0}, "lights": {}, "screens": {"DS1": {"dots": "", "level": 1.0}}}), seq: 1, held: None, drawn: Instant::now() };
+        assert_eq!(given(&l), ["pose SW1 0.25 0", "pose RV1 0 140", "now {\"nets\":{\"A\":1.0},\"lights\":{},\"screens\":{\"DS1\":{\"dots\":\"\",\"level\":1.0}}}"]);
     }
 }
