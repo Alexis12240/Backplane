@@ -151,11 +151,11 @@ pub const OPS: &[OpDoc] = &[
         .ex(&[r#"{"rule": {"name": "usb_gap", "condition": "A.NetClass == 'USB'", "constraints": [{"type": "clearance", "min": 0.2}]}}"#]),
     OpDoc::new("refill", "routing", On::Board, Mode::Immediate, "Run KiCad's full refill with true or [], or name the zones to refill by ID. Copper edits also refill before save.", "true or an array of zone IDs")
         .ex(&[r#"{"refill": true}"#]),
-    OpDoc::new("route", "routing", On::Board, Mode::Commit, "Route what is unconnected on nets: tracks and vias at the net class's width and clearance.", "nets or parts: \"/LED*\", [\"/SDA\", \"R3\", \"U1.4\"]")
+    OpDoc::new("route", "routing", On::Board, Mode::Commit, "Route what is unconnected on nets: tracks and vias at the net class's width and clearance.", "\"*\" (every net), or nets or parts: \"/LED*\", [\"/SDA\", \"R3\", \"U1.4\"]")
         .top(&[k("width", "mm (the net class's when left out)"), k("layers", "[\"F.Cu\", \"In1.Cu\"] the layers allowed"), k("vias", "false: no vias"), k("via", "{size, drill} in mm"),
-            k("ripup", "true: take the nets' old tracks up first"), k("budget", "search seconds (60; 300 at most)"), k("atomic", "true: a failed net skips every change of this route")], true)
+            k("ripup", "true: take the nets' old tracks up first"), k("budget", "search seconds (60, 120 for \"*\"; 300 at most)"), k("atomic", "true: a failed net skips every change of this route")], true)
         .ex(&[r#"{"route": ["/SDA", "/SCL"], "layers": ["F.Cu"], "vias": false}"#, r#"{"route": ["/USB_D+", "/USB_D-"], "ripup": true, "atomic": true}"#])
-        .notes(&["Avoids track/via keepouts on the board and in footprints, and other nets’ signal-layer pours. Answers per net: length, vias, layers, or `failed` with why. Do not work out track coordinates yourself."]),
+        .notes(&["A new board: {route: \"*\"} once, before the pours. It orders the nets itself and finds room that net after net in separate calls does not.", "Avoids track/via keepouts on the board and in footprints, and other nets’ signal-layer pours. Answers per net: length, vias, layers, or `failed` with why. Do not work out track coordinates yourself."]),
     OpDoc::new("optimize", "routing", On::Board, Mode::Commit, "KiCad's Optimize Selected Tracks on the lines of the tracks named: segments merged, corners straightened, pad entries cleaned; the pours refilled after.", "nets or parts: \"/LED*\", [\"R3\", \"U1.4\"]; track ids; {kind: \"track\", net, layer, near: [x, y, r]}; or \"selection\" (what is selected in KiCad)")
         .top(&[k("obtuse", "true: keep the optimized lines to obtuse corners")], true)
         .ex(&[r#"{"optimize": "/LED*"}"#, r#"{"optimize": {"kind": "track", "net": "/SDA", "layer": "F.Cu", "near": [120.5, 80.2, 0.1]}}"#])

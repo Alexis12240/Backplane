@@ -216,7 +216,8 @@ and tested without a KiCad; the driver in `kedit.rs` feeds it KiCad's own items)
   up with its net and routed again, and an old track's end where a pad stood before the exchange is cut back to where it
   still joins something. The router keeps the original track if deleting or shortening it would lose
   contact with any filled island on the same net and layer.
-  An explicit `budget` in seconds overrides the default search time (60 s). The ceiling is 300 s or the
+  An explicit `budget` in seconds overrides the default search time (60 s, or 120 s
+  for `route: "*"`, the whole board: route a new one that way in one call, before its pours). The ceiling is 300 s or the
   configured route timeout if higher, bounded by the remaining total call time. A time cut reports
   `budget_s` and `budgeted`. Exhausting a search window does not prove a net unroutable.
   With `{route: ["D+", "D-"], ripup: true, atomic: true}`, a failed net or expired search budget skips
@@ -290,7 +291,7 @@ Before the first change and after the save the hub runs `kicad-cli pcb drc --sch
 and answers `check: {by, new: [the findings this edit added, 12 at most], more, elsewhere, left, gone}` (`kedit::check_delta`,
 `checkrun::report_of`; connections still to route come last, four at most, with their count in `unconnected`; findings that say
 the same of the same items are one line with their count, KiCad's numbers and the first three places; silkscreen and text-size
-warnings are not in any of these but in `cosmetic`, their count, kinds and parts, so an agent does not edit until the last is gone): each finding is its kind, its items and its place. Two findings are the same one when only a track's length, the place or the items' order differs (a refill changes those); and on a board, a new finding that names none of the nets or parts the call worked on is set apart as `elsewhere` (its count and the first three), since a refill or a file's first save moves such findings about on a large board. About two seconds each on the boards tried
+warnings are not in any of these but in `cosmetic`, their count, kinds and parts, so an agent does not edit until the last is gone), and a new `starved_thermal` comes with `fix`, the one edit that ends it (the zone's `pad_connection: "pth_thermal"`): each finding is its kind, its items and its place. Two findings are the same one when only a track's length, the place or the items' order differs (a refill changes those); and on a board, a new finding that names none of the nets or parts the call worked on is set apart as `elsewhere` (its count and the first three), since a refill or a file's first save moves such findings about on a large board. About two seconds each on the boards tried
 (Board A, 8 layers: 2.0 s). `check: false` leaves it out; a call that changes nothing or does not save is not
 checked. After a schematic edit, `nets` is the saved netlist's net of every pin of the parts the call added, moved or
 wired by pin (`checkrun::netlist_of`), so no netlist is exported to see that a pin landed on its net.
