@@ -701,12 +701,16 @@ class Playing {
             return end(ctx, renderer, whole && !failed ? "ok" : "failed encoder");
         }
         const bool traced = mTrace && !mShots->builds();
-        // On the processor a large film is put together from pictures of half its width and height (past.wgsl).
+        // On the processor a large film is put together from pictures of half its width and height, or as many times smaller as asked
+        // (past.wgsl).
         static const char* asked = std::getenv("SEXCRANDR_LARGER");
-        const bool half = mWidth % 2 == 0 && mHeight % 2 == 0 && (asked ? *asked == '2' : bySoftware() && mHeight > 1080);
-        rs.larger = half ? 2 : 1;
+        rs.larger = std::clamp(asked ? float(std::atof(asked)) : bySoftware() && mHeight > 1080 ? 2.0f : 1.0f, 1.0f, 3.0f);
+        const auto width = uint32_t(std::lround(float(mWidth) / rs.larger)), height = uint32_t(std::lround(float(mHeight) / rs.larger));
+        rs.larger = float(mHeight) / float(height);
+        if (grown(width, rs.larger) != mWidth) rs.larger = 1.0f; // no such whole size
+        const bool half = rs.larger > 1.0f;
         const uint32_t samples = !bySoftware() ? kFinest : half ? 1 : 2;
-        renderer.resize(ctx, mWidth / rs.larger, mHeight / rs.larger);
+        renderer.resize(ctx, half ? width : mWidth, half ? height : mHeight);
         if (traced) {
             static const bool alone = std::getenv("SEXCRANDR_ALONE") != nullptr; // to compare: nothing from the pictures before
             if (!renderer.renderTraced(ctx, cam, rs, mTrace, alone || !bySoftware(), alone)) return end(ctx, renderer, "failed picture");

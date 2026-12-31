@@ -13,7 +13,7 @@ class Glare {
     // Where the glow will be, to be bound before there is any; anew for each size.
     WGPUTextureView resize(const WgpuContext& ctx, uint32_t width, uint32_t height);
     void spread(const WgpuContext& ctx, WGPUCommandEncoder enc, const std::filesystem::path& shaders, WGPUTextureView light, float exposure,
-                uint32_t larger = 1); // how many times larger `light` is than the picture resize was told of
+                float larger = 1.0f); // how many times larger `light` is than the picture resize was told of
     WGPUTextureView view() const { return mUp.empty() ? nullptr : mUp[0].view; }
     void release();
 
