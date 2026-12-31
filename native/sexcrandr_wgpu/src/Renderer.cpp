@@ -55,6 +55,7 @@ struct alignas(16) FrameUboData {
     float matLogoRect[4];
     float deskColor[4];
     float wipe[4];
+    float fine[4];
 };
 
 struct alignas(16) MatUboData {
@@ -1125,6 +1126,7 @@ void DeferredRenderer::createTargets(const WgpuContext& ctx, uint32_t w, uint32_
         mAovNormalAccum[i] = ctx.createRenderTarget(mWidth, mHeight, WGPUTextureFormat_RGBA32Float,
                                                     WGPUTextureUsage_CopySrc, "aov_nrm_accum");
     }
+    mLarger.release();
     mHeadlessOut.release();
     mHeadlessOut = ctx.createRenderTarget(mWidth, mHeight, WGPUTextureFormat_RGBA8Unorm,
                                           WGPUTextureUsage_CopySrc, "headless_out");
@@ -1643,6 +1645,8 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     if (paint) for (int i = 0; i < 3; ++i) fu.deskColor[i] = painted(16 - 8 * i);
     fu.deskColor[3] = boardDiag;
     std::copy_n(mWipe, 4, fu.wipe);
+    fu.fine[0] = 1.0f / float(rs.larger);
+    fu.fine[1] = -std::log2(float(rs.larger));
     wgpuQueueWriteBuffer(ctx.queue, mFrameUbo, 0, &fu, sizeof(fu));
 
     // Upload Lighting UBO
@@ -1767,6 +1771,13 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     pu.coc[2] = joining && mPast.last() ? 1.0f : 0.0f;
     pu.coc[3] = onward ? 1.0f : 0.0f;
     wgpuQueueWriteBuffer(ctx.queue, mPostUbo, 0, &pu, sizeof(pu));
+    if (onward && runTonemap && rs.larger > 1) { // a film larger than what is traced for it is developed at its own size
+        pu.width *= float(rs.larger);
+        pu.height *= float(rs.larger);
+        pu.coc[0] *= float(rs.larger);
+        pu.coc[1] *= float(rs.larger);
+        mPostLarger.assign(reinterpret_cast<const uint8_t*>(&pu), reinterpret_cast<const uint8_t*>(&pu) + sizeof(pu));
+    }
 
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
     // With SEXCRANDR_PROFILE each pass is waited for by itself and said with its time.
@@ -2022,7 +2033,7 @@ void DeferredRenderer::presentSieved(const WgpuContext& ctx, WGPUTextureView tar
 // From linear light to the picture on the screen, with what is laid over it.
 void DeferredRenderer::develop(const WgpuContext& ctx, WGPUCommandEncoder enc, WGPUTextureView target, WGPUBindGroup light,
                                const std::array<uint32_t, 4>* part) {
-    const bool own = target == mHeadlessOut.view;
+    const bool own = target == mHeadlessOut.view || target == mLarger.view;
     WGPURenderPassColorAttachment ca{};
     ca.view = target;
     ca.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
@@ -2199,13 +2210,18 @@ bool DeferredRenderer::renderTraced(const WgpuContext& ctx, const CameraState& c
     static const bool timed = std::getenv("SEXCRANDR_PROFILE") != nullptr;
     if (timed) std::cout << "pass clean " << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count() << std::endl;
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
-    mPastTraced.join(ctx, enc, mShaderDir, mLinearSampler, mClean.view, mGBufDepth.view, mTracedView, mWidth, mHeight, true);
+    mPastTraced.join(ctx, enc, mShaderDir, mLinearSampler, mClean.view, mGBufDepth.view, mTracedView, mWidth * rs.larger, mHeight * rs.larger, true);
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
     wgpuQueueSubmit(ctx.queue, 1, &cb);
     wgpuCommandBufferRelease(cb);
     wgpuCommandEncoderRelease(enc);
     mCleanShown = true;
-    presentAccumulated(ctx, mHeadlessOut.view);
+    if (rs.larger > 1) {
+        if (!mLarger.view) mLarger = ctx.createRenderTarget(mWidth * rs.larger, mHeight * rs.larger, WGPUTextureFormat_RGBA8Unorm,
+                                                            WGPUTextureUsage_CopySrc, "larger");
+        wgpuQueueWriteBuffer(ctx.queue, mPostUbo, 0, mPostLarger.data(), mPostLarger.size());
+    }
+    presentAccumulated(ctx, rs.larger > 1 ? mLarger.view : mHeadlessOut.view);
     return true;
 }
 
@@ -2329,6 +2345,7 @@ void DeferredRenderer::shutdown() {
     mAccum[0].release(); mAccum[1].release();
     mAovAlbedoAccum[0].release(); mAovAlbedoAccum[1].release();
     mAovNormalAccum[0].release(); mAovNormalAccum[1].release();
+    mLarger.release();
     mHeadlessOut.release();
     mKept.release();
     mHeat.release();

@@ -34,11 +34,16 @@ fn vs_main(@builtin(vertex_index) vid : u32) -> VsOut {
     return out;
 }
 
+// The depth at a pixel of the picture. A traced film's is larger than what it is made from.
+fn depthAt(px : vec2<i32>) -> f32 {
+    return textureLoad(tDepth, px * vec2<i32>(textureDimensions(tDepth)) / vec2<i32>(vec2<f32>(uPost.width, uPost.height)), 0);
+}
+
 // Separable thin-lens preview. The variance of either projected axis of
 // a uniform disk of radius R is R^2 / 4. Reject sharp foreground samples
 // to keep nearby silhouettes from bleeding into distant surfaces.
 fn previewBlur(px : vec2<i32>, axis : vec2<i32>, center : vec3<f32>) -> vec3<f32> {
-    let z = textureLoad(tDepth, px, 0);
+    let z = depthAt(px);
     let big = max(1.0, uPost.height / 1080.0);
     let radius = min(18.0 * big, abs(z * uPost.coc.x + uPost.coc.y));
     if (radius < 0.5) { return center; }
@@ -52,7 +57,7 @@ fn previewBlur(px : vec2<i32>, axis : vec2<i32>, center : vec3<f32>) -> vec3<f32
         for (var sign = -1; sign <= 1; sign += 2) {
             let q = clamp(px + axis * (i32(r) * sign), vec2<i32>(0), hi);
             let tap = textureLoad(tCurrent, q, 0);
-            let tz = textureLoad(tDepth, q, 0);
+            let tz = depthAt(q);
             let tr = abs(tz * uPost.coc.x + uPost.coc.y);
             let visible = select(smoothstep(r - 1.0, r + 0.5, tr), 1.0, tz >= z);
             let w = visible * tap.a * kernel;
@@ -68,7 +73,7 @@ fn previewBlur(px : vec2<i32>, axis : vec2<i32>, center : vec3<f32>) -> vec3<f32
 fn lensBlur(px : vec2<i32>, center : vec3<f32>) -> vec3<f32> {
     let hi = vec2<i32>(vec2<f32>(uPost.width, uPost.height)) - 1;
     let most = uPost.height / 40.0;
-    let z = textureLoad(tDepth, px, 0);
+    let z = depthAt(px);
     let own = min(most, abs(z * uPost.coc.x + uPost.coc.y));
     // A body in front that is out of focus spreads over a sharp one: look for one round about.
     var radius = own;
@@ -76,7 +81,7 @@ fn lensBlur(px : vec2<i32>, center : vec3<f32>) -> vec3<f32> {
     for (var i = 0; i < 12; i++) {
         let away = most * sqrt((f32(i) + 0.5) / 12.0);
         let q = clamp(px + vec2<i32>(round(axis * away)), vec2<i32>(0), hi);
-        let tz = textureLoad(tDepth, q, 0);
+        let tz = depthAt(q);
         let tr = min(most, abs(tz * uPost.coc.x + uPost.coc.y));
         if (tz < z && tr > away - 2.0) { radius = max(radius, tr); }
         axis = vec2<f32>(-0.737369 * axis.x - 0.675490 * axis.y, 0.675490 * axis.x - 0.737369 * axis.y);
@@ -89,7 +94,7 @@ fn lensBlur(px : vec2<i32>, center : vec3<f32>) -> vec3<f32> {
     for (var i = 0; i < count; i++) {
         let away = radius * sqrt((f32(i) + 0.5) / f32(count));
         let q = clamp(px + vec2<i32>(round(axis * away)), vec2<i32>(0), hi);
-        let tz = textureLoad(tDepth, q, 0);
+        let tz = depthAt(q);
         var tr = min(most, abs(tz * uPost.coc.x + uPost.coc.y));
         if (tz > z) { tr = min(tr, own); }
         let tap = textureLoad(tCurrent, q, 0);
@@ -214,7 +219,7 @@ fn fs_tonemap(in : VsOut) -> @location(0) vec4<f32> {
     // roughly R/sqrt(N) pixels apart. Reconstruct only those sparse areas.
     // Fade out as sampling converges and protect in-focus neighbours.
     if (uPost.filterMode != 1.0 && uPost.sampleIndex >= 4.0 && hdrSample.a > 0.99 && uPost.coc.x != 0.0 && uPost.coc.w < 0.5) {
-        let depth = textureLoad(tDepth, px, 0);
+        let depth = depthAt(px);
         let coc = abs(depth * uPost.coc.x + uPost.coc.y);
         let spacing = coc * inverseSqrt(uPost.sampleIndex);
         if (spacing > 0.55) {
@@ -228,7 +233,7 @@ fn fs_tonemap(in : VsOut) -> @location(0) vec4<f32> {
                 let delta = axis * (sqrt(t) * radius);
                 let q = clamp(px + vec2<i32>(round(delta)), vec2<i32>(0), hi);
                 let tap = textureLoad(tCurrent, q, 0);
-                let tr = abs(textureLoad(tDepth, q, 0) * uPost.coc.x + uPost.coc.y);
+                let tr = abs(depthAt(q) * uPost.coc.x + uPost.coc.y);
                 let weight = tap.a * exp(-1.6 * t) * smoothstep(0.15 * coc, 0.6 * coc, tr);
                 sum += tap.rgb * (weight * expMult);
                 total += weight;

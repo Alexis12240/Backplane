@@ -6,7 +6,7 @@ struct Uniforms {
     fromNow : mat4x4<f32>,  // the screen of the last sample to the world, with that sample's offset
     now     : mat4x4<f32>,  // the world to the screen, without
     past    : mat4x4<f32>,  // the same of the picture before
-    size    : vec2<f32>,
+    size    : vec2<f32>,    // of the joined picture
     samples : f32,          // in this picture
     known   : f32,          // whether there is a picture before
     onBoard : mat4x4<f32>,  // the world to the board, m
@@ -67,7 +67,7 @@ fn pastAt(tex : texture_2d<f32>, uv : vec2<f32>) -> vec3<f32> {
 // Where the point of a pixel was in the picture before: xy, how far away it is now, and from how many samples it was, 0 where it is new.
 fn found(at : vec2<f32>, near : vec2<i32>, nearest : f32) -> vec4<f32> {
     let hi = vec2<i32>(u.size) - 1;
-    let uvNear = (vec2<f32>(near) + 0.5) / u.size;
+    let uvNear = (vec2<f32>(near) + 0.5) / vec2<f32>(textureDimensions(tDepth));
     let point = u.fromNow * vec4<f32>(uvNear.x * 2.0 - 1.0, 1.0 - 2.0 * uvNear.y, min(nearest, 0.99999), 1.0);
     let world = vec4<f32>(point.xyz / point.w, 1.0);
     let clipNow = u.now * world;
@@ -143,41 +143,57 @@ fn fs_main(@builtin(position) at : vec4<f32>) -> Out {
 
 // The same for a picture of a traced film, whose grain has been taken out of each picture by itself. What that leaves is soft and
 // differs from one picture to the next, so what is around a pixel is looked at wider, or it would be taken for a change and shimmer.
+// The film may be larger than what is traced for it. Each picture is taken a part of a pixel off the last, so a point of the film is
+// met now by one, now by another, and takes from each as much as it lies near one of its pixels' middles.
 @fragment
 fn fs_traced(@builtin(position) at : vec4<f32>) -> Out {
-    let px = vec2<i32>(at.xy);
-    let hi = vec2<i32>(u.size) - 1;
-    let own = textureLoad(tNow, px, 0);
+    let size = vec2<i32>(textureDimensions(tDepth));
+    let hi = size - 1;
+    let larger = u.size.y / f32(size.y);
+    // Where the point is in the picture as it was taken, with its offset.
+    let middle = u.now * (u.fromNow * vec4<f32>(0.0, 0.0, 0.5, 1.0));
+    let own = at.xy / larger - (screen(middle) - 0.5) * vec2<f32>(size);
+    let px = clamp(vec2<i32>(floor(own)), vec2<i32>(0), hi);
     var mean = vec3<f32>(0.0);
     var square = vec3<f32>(0.0);
+    var here = vec4<f32>(0.0);
+    var total = 0.0;
     var near = px;
     var nearest = 2.0;
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
-            let c = split(dim(textureLoad(tNow, clamp(px + vec2<i32>(x, y), vec2<i32>(0), hi), 0).rgb));
+            let q = clamp(px + vec2<i32>(x, y), vec2<i32>(0), hi);
+            let taken = textureLoad(tNow, q, 0);
+            let c = split(dim(taken.rgb));
             mean += c / 9.0;
             square += c * c / 9.0;
-            let q = clamp(px + vec2<i32>(x, y), vec2<i32>(0), hi);
+            let away = own - (vec2<f32>(px + vec2<i32>(x, y)) + 0.5);
+            let w = exp(-TRACED_REACH * dot(away, away));
+            here += vec4<f32>(c, taken.a) * w;
+            total += w;
             let z = textureLoad(tDepth, q, 0);
             if (z < nearest) { nearest = z; near = q; }
         }
     }
+    here /= total;
+    let away = (own - vec2<f32>(px) - 0.5) * larger;
+    let worth = u.samples * exp(-0.5 * dot(away, away) * (larger - 1.0));
     let was = found(at.xy, near, nearest);
     var out : Out;
-    out.light = own;
-    out.far = vec2<f32>(was.z, u.samples);
+    out.light = vec4<f32>(undim(max(joined(here.rgb), vec3<f32>(0.0))), here.a);
+    out.far = vec2<f32>(was.z, worth);
     if (was.w == 0.0) { return out; }
     let wide = TRACED_ROOM * sqrt(max(square - mean * mean, vec3<f32>(0.0))) + TRACED_SHIMMER * mean.x + 0.002;
     let before = split(dim(max(pastAt(tPast, was.xy), vec3<f32>(0.0))));
-    let away = abs(before - mean) / wide;
-    let far = max(away.x, max(away.y, away.z));
-    let kept = mean + (before - mean) / max(far, 1.0);
+    let off = abs(before - mean) / wide;
+    let kept = mean + (before - mean) / max(max(off.x, max(off.y, off.z)), 1.0);
     let held = min(was.w, TRACED_HELD * u.samples);
-    let light = mix(kept, split(dim(own.rgb)), u.samples / (held + u.samples));
-    out.light = vec4<f32>(undim(max(joined(light), vec3<f32>(0.0))), own.a);
-    out.far = vec2<f32>(was.z, held + u.samples);
+    let light = mix(kept, here.rgb, worth / (held + worth));
+    out.light = vec4<f32>(undim(max(joined(light), vec3<f32>(0.0))), here.a);
+    out.far = vec2<f32>(was.z, held + worth);
     return out;
 }
+const TRACED_REACH : f32 = 4.0;    // how fast a pixel counts for less with its distance, in pixels squared
 const TRACED_ROOM : f32 = 1.5;     // in standard deviations
 const TRACED_SHIMMER : f32 = 0.15; // of the light there
 const TRACED_HELD : f32 = 15.0;    // pictures
