@@ -17,7 +17,7 @@ Add on a schematic: {symbol: {lib: "Device:C", ref, value, at, rot?, footprint?,
 
 Board:
 - {flip: refs}: to the other side; an op of its own with no other key: [{flip: "D1"}, {move: "D1", to: [10, 20], rot: 90}]
-- {route: nets or refs, width?, layers?, ripup?}: finds the tracks itself; never work out track coordinates
+- {route: "*" or nets or refs, width?, layers?, ripup?}: finds the tracks itself, "*" the whole board in one go; never work out track coordinates
 - {place: {"C5": "U1.26"}, within: 2}: next to that pin
 - {place_board: {at: {U1: [x, y, degrees]}, decaps: {"C1.1": "U1.4"}, near: [...]}}: a whole new board; read layout-placement and describe it first
 - {rule: {name, condition: "A.NetClass == 'HV'", constraints: [{type: "clearance", min: 0.2}], layer?, severity?}}: constraints is a list, each with a type and min, opt or max as numbers in mm

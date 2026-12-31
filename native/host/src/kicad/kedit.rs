@@ -707,6 +707,9 @@ pub fn check_delta(before: &Value, after: &Value, touched: &[String]) -> Value {
     if total > said { o["more"] = json!(total - said) }
     if !elsewhere.is_empty() { o["elsewhere"] = json!({"count": elsewhere.len(), "first": elsewhere.iter().take(3).collect::<Vec<_>>(), "note": "on items this edit did not work on: a refill or the file's first save moves such findings about; they are this edit's only if its copper cut a pour there"}) }
     if was_total > 0 { o["gone"] = json!(was_total) }
+    if o["new"].as_array().is_some_and(|n| n.iter().any(|f| f.as_str().is_some_and(|f| f.starts_with("starved_thermal")))) {
+        o["fix"] = json!("starved_thermal: one edit for all, not track by track: {set: {kind: \"zone\", net: ...}, pad_connection: \"pth_thermal\"} joins surface pads solidly and keeps the reliefs of through-hole pads");
+    }
     let (looked, looks) = (findings(&looked), findings(&looks));
     if !looks.is_empty() && looked == looks { o["cosmetic"] = json!({"count": looks.len()}) } // as the last answer said
     else if !looks.is_empty() {
@@ -3154,7 +3157,9 @@ impl Run<'_> {
                 let mut stands: Vec<kr::Item> = board.items.iter().filter(|i| matches!(i.kind, kr::Kind::Pad | kr::Kind::Via) && self.vacated.iter().any(|v| v.0 == i.net)).cloned().collect();
                 let left = self.deadline.saturating_duration_since(std::time::Instant::now());
                 if left.is_zero() { return Err(format!("kicad_edit timed out after {} before board routing", fmt_dur(self.timeouts.total))) }
-                let route_limit = route_budget(op["budget"].as_f64(), self.timeouts.route, left);
+                // a whole board gets twice the time of a net or two: cut short, it leaves a net to finish by hand
+                let default = if op["route"] == json!("*") { self.timeouts.route * 2 } else { self.timeouts.route };
+                let route_limit = route_budget(op["budget"].as_f64(), default, left);
                 let deadline = std::time::Instant::now() + route_limit;
                 type Res = Vec<(String, Result<kr::Routed, (kr::Routed, String)>)>;
                 let (res, wof, budgeted, unrouted, board) = tokio::time::timeout(route_limit + std::time::Duration::from_secs(5), tokio::task::spawn_blocking(move || { let mut order = nets; let all = order.clone();
@@ -4127,6 +4132,9 @@ mod tests {
         let d = check_delta(&json!({}), &json!({"violations": all}), &[]);
         assert_eq!(d["new"], json!(["drill_out_of_range x12: PTH pad 19 [GND] of U1 (min hole 0.3000 mm; actual 0.2000 mm) @0,2.5 1,2.5 2,2.5 ...", "silk_overlap: Text of R1 @9,9"]), "{d}");
         assert_eq!((d["left"].as_u64(), d["more"].is_null()), (Some(13), true), "{d}");
+        assert!(d["fix"].is_null());
+        let d = check_delta(&json!({}), &json!({"violations": [{"type": "starved_thermal", "severity": "error", "items": [{"description": "Zone [GND] on F.Cu"}]}]}), &[]);
+        assert!(d["fix"].as_str().unwrap().contains("pth_thermal"), "{d}");
         // warnings on the print are counted apart and never looked like work left; one the project calls an error is a finding
         let silk = |sev: &str| json!({"type": "silk_overlap", "severity": sev, "items": [{"description": "Reference field of R1", "pos": {"x": 9, "y": 9}}, {"description": "Segment of U3 on F.Silkscreen"}]});
         let d = check_delta(&json!({}), &json!({"violations": [silk("warning"), silk("warning")]}), &[]);
