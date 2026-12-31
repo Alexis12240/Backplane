@@ -84,9 +84,10 @@ pub fn got(app: &mut Backplane, tag: &str, v: &Value, cx: &mut Context<Backplane
         app.screens.studio.tell(&format!("now {}", json!({"nets": r["nets"], "lights": r["lights"]}))); // i18n-ok: renderer protocol
     }
     next(app);
-    // the numbers under the view: as often as they can be read
+    // the numbers under the view: as often as they can be read, once there is one
+    let up = app.screens.studio.up();
     let Some(l) = &mut app.screens.mgmt.power_live else { return false };
-    let due = new && l.drawn.elapsed() > Duration::from_millis(100);
+    let due = new && up && l.drawn.elapsed() > Duration::from_millis(100);
     if due { l.drawn = Instant::now() }
     due
 }

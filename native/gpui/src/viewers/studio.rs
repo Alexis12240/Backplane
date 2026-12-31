@@ -975,8 +975,14 @@ impl ChildPane {
         if self.container != 0 {
             nc::discard_events_for(self.container);
         }
-        // A software GPU can take longer to compile shaders before its first frame.
-        let timeout = if cfg!(windows) { 60 } else { 15 };
+        // A software GPU can take longer to compile shaders before its first frame, and a processor that draws it all has other work too.
+        let timeout = if super::gpuuse::studio_kind() == Some(super::gpuuse::Kind::Cpu) {
+            240
+        } else if cfg!(windows) {
+            60
+        } else {
+            15
+        };
         self.waiting || self.ready() || self.given.elapsed() < Duration::from_secs(timeout)
     }
 }
@@ -1228,6 +1234,10 @@ impl Studio {
         if let Some(p) = &self.child {
             let _ = p.commands.send(format!("{line}\n")); // i18n-ok: renderer protocol
         }
+    }
+    /// Whether its picture is up.
+    pub fn up(&self) -> bool {
+        self.parked.is_none() && self.child.as_ref().is_some_and(ChildPane::ready)
     }
     /// Whether the 3D page is SexyRendr's: it alone draws a net's map or a case's.
     pub fn draws(&self) -> bool {
