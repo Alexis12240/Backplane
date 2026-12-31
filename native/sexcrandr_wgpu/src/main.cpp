@@ -2,6 +2,7 @@
 #include "NativeDialogs.h"
 #include "Movie.h"
 #include "Outlet.h"
+#include "Shots.h"
 #include "VecMath.h"
 #include "Renderer.h"
 #include "SceneConfig.h"
@@ -399,8 +400,8 @@ class Filming {
     bool on() const { return mMovie != nullptr; }
     static constexpr uint32_t kWidth = 1920, kHeight = 1080;
     // Where a picture of the film is shown whole in one of `w` x `h`: left, top, width, height.
-    static std::array<uint32_t, 4> within(uint32_t w, uint32_t h) {
-        const uint32_t wide = std::max(1u, std::min(w, h * kWidth / kHeight)), high = std::max(1u, std::min(h, w * kHeight / kWidth));
+    static std::array<uint32_t, 4> within(uint32_t w, uint32_t h, uint32_t width = kWidth, uint32_t height = kHeight) {
+        const uint32_t wide = std::max(1u, std::min(w, h * width / height)), high = std::max(1u, std::min(h, w * height / width));
         return {(w - wide) / 2, (h - high) / 2, wide, high};
     }
     // The last one so, black around it.
@@ -495,6 +496,113 @@ class Filming {
     RenderSettings mRs;
     int mSamples = 32, mShot = 0, mTotal = 0;
     float mWay = 1.0f;
+};
+
+// `--play FILE [--save FILE.mp4]`: a script of shots (Shots.h) in the window, at the pace of the clock, or as fast as the card draws them
+// while they are saved. Every picture is a drawn one (the moving view's), so a second of film is a matter of seconds.
+class Playing {
+  public:
+    static constexpr uint32_t kFps = 30;
+    bool on() const { return mShots.has_value(); }
+    bool flip() const { return mFlip; } // whether the last picture showed the back
+    bool saving() const { return mMovie != nullptr; }
+    float share() const { return mShots ? std::min(1.0f, mAt / mShots->seconds()) : 1.0f; }
+    static constexpr uint32_t kFinest = 8; // samples of a saved picture
+
+    // Says `play began SECONDS` or `play failed WHY`.
+    bool begin(DeferredRenderer& renderer, const SceneManifest& manifest, const std::filesystem::path& script,
+               const std::filesystem::path& save, uint32_t width, uint32_t height) {
+        try {
+            const auto bytes = readBytes(script);
+            mShots = Shots::read(std::string(bytes.begin(), bytes.end()), renderer, manifest);
+        } catch (const std::exception& e) {
+            std::cout << "play failed " << e.what() << std::endl;
+            return false;
+        }
+        mAt = 0.0f;
+        mShot = 0;
+        mWidth = width & ~1u; // as an MP4 has them
+        mHeight = height & ~1u;
+        if (!save.empty()) {
+            mFile = save;
+            mPart = save;
+            mPart.replace_filename("." + save.stem().string() + ".part.mp4"); // seen under its name when it is whole
+            std::string why;
+            mMovie = Movie::open(mPart, mWidth, mHeight, kFps, why);
+            if (!mMovie) {
+                mShots.reset();
+                std::cout << "play failed " << why << std::endl;
+                return false;
+            }
+        }
+        std::cout << "play began " << mShots->seconds() << std::endl;
+        return true;
+    }
+
+    uint32_t width() const { return mWidth; }
+    uint32_t height() const { return mHeight; }
+
+    // Puts the scene as it is at the moment that comes, `dt` seconds after the last. False when there is none left.
+    bool pose(const WgpuContext& ctx, DeferredRenderer& renderer, CameraState& cam, RenderSettings& rs, float aspect, float dt) {
+        const float before = mAt;
+        if (mMovie) mAt = float(mShot) / float(kFps);
+        else mAt += mFirst ? 0.0f : dt;
+        mFirst = false;
+        if (mAt >= mShots->seconds()) return false;
+        Building built;
+        cam.ortho = false;
+        if (mShots->moment(mAt, before, aspect, cam, rs.flipBack, built)) renderer.forgetPast();
+        mFlip = rs.flipBack;
+        renderer.build(ctx, built);
+        rs.bakedAO *= built.placed;
+        rs.realtime = true;
+        rs.pathtrace = rs.useOidn = rs.rtIndirect = false;
+        renderer.resetAccumulation();
+        return true;
+    }
+
+    // One picture of the film: drawn, and written. False when it has ended, well or not.
+    bool step(const WgpuContext& ctx, DeferredRenderer& renderer, CameraState& cam, RenderSettings rs) {
+        const uint32_t samples = bySoftware() ? 2 : kFinest;
+        if (!pose(ctx, renderer, cam, rs, float(mWidth) / float(mHeight), 0.0f)) {
+            const bool whole = mMovie->close();
+            std::error_code failed;
+            if (whole) std::filesystem::rename(mPart, mFile, failed);
+            return end(ctx, renderer, whole && !failed ? "ok" : "failed encoder");
+        }
+        renderer.resize(ctx, mWidth, mHeight);
+        for (uint32_t i = 1; i <= samples; ++i) renderer.renderSample(ctx, cam, rs, renderer.offscreenView(), i == samples);
+        const auto picture = renderer.readOffscreen(ctx);
+        if (!mMovie->add(picture.data())) return end(ctx, renderer, "failed encoder");
+        ++mShot;
+        if (mShot % kFps == 0) std::cout << "play " << int(100.0f * share()) << std::endl;
+        return true;
+    }
+
+    // Leaves the board whole.
+    bool end(const WgpuContext& ctx, DeferredRenderer& renderer, const char* how) {
+        if (!on()) return false;
+        mMovie.reset();
+        std::error_code gone;
+        if (!mPart.empty()) std::filesystem::remove(mPart, gone);
+        mPart.clear();
+        mShots.reset();
+        mFirst = true;
+        renderer.build(ctx, {});
+        renderer.forgetPast();
+        renderer.resetAccumulation();
+        std::cout << "play " << how << std::endl;
+        return false;
+    }
+
+  private:
+    std::optional<Shots> mShots;
+    std::unique_ptr<Movie> mMovie;
+    std::filesystem::path mFile, mPart;
+    uint32_t mWidth = Filming::kWidth, mHeight = Filming::kHeight;
+    float mAt = 0.0f;
+    int mShot = 0;
+    bool mFirst = true, mFlip = false;
 };
 
 // While there is no board to show, a small picture of a made-up one is drawn twice and thrown away:
@@ -869,7 +977,8 @@ int main(int argc, char** argv) {
         bool flagOidn = false;
         bool flagServe = false, flagRaw = false, flagWait = false;
         std::string heatFile, mapFile, heatWay = "1";
-        bool heatSmoke = true;
+        bool heatSmoke = true, fullscreen = false;
+        std::filesystem::path playFile, saveFile;
         std::string customAssetsDir;
         std::string customShadersDir;
         std::vector<char*> filteredArgv;
@@ -886,6 +995,9 @@ int main(int argc, char** argv) {
             if (a == "--map" && i + 1 < argc) { mapFile = argv[++i]; continue; }
             if (a == "--heat-way" && i + 1 < argc) { heatWay = argv[++i]; continue; }
             if (a == "--no-smoke") { heatSmoke = false; continue; }
+            if (a == "--play" && i + 1 < argc) { playFile = std::filesystem::u8path(argv[++i]); continue; }
+            if (a == "--save" && i + 1 < argc) { saveFile = std::filesystem::u8path(argv[++i]); continue; }
+            if (a == "--fullscreen") { fullscreen = true; continue; }
             if (a == "--assets" && i + 1 < argc) { customAssetsDir = argv[++i]; continue; }
             if (a == "--shaders" && i + 1 < argc) { customShadersDir = argv[++i]; continue; }
             filteredArgv.push_back(argv[i]);
@@ -896,7 +1008,8 @@ int main(int argc, char** argv) {
             std::cerr << "Usage: sexcrandr_wgpu --scene <scene.json> [--headless --out out.png] "
                          "[--shot hero|closeup|macro|top|bottom|...] [--width W] [--height H] "
                          "[--samples N] [--pathtrace] [--rt] [--oidn] [--serve [--raw]] [--wait] "
-                         "[--heat film.json [--heat-way 0..1] [--no-smoke]] [--map map.json]\n";
+                         "[--heat film.json [--heat-way 0..1] [--no-smoke]] [--map map.json] "
+                         "[--play shots.json [--save film.mp4] [--fullscreen]]\n";
             return 1;
         }
 
@@ -1008,6 +1121,20 @@ int main(int argc, char** argv) {
             }
             if (flagServe) return serve(ctx, renderer, std::move(manifest), schema, std::move(s), assetsDir, cli, flagRaw,
                                         shownEarly, std::move(control), early);
+
+            if (!playFile.empty()) { // the same film, with nobody looking
+                if (saveFile.empty()) saveFile = std::filesystem::path(playFile).replace_extension(".mp4");
+                CameraState cam;
+                applyShotPreset(cam, s, schema, cli.shot, manifest, float(cli.width) / float(std::max(1, cli.height)));
+                cam.focalLengthMm = s.value("focal", 85.0f);
+                cam.fstop = s.value("aperture", 18.0f);
+                cam.dofEnabled = cli.dof;
+                Playing playing;
+                if (!playing.begin(renderer, manifest, playFile, saveFile, uint32_t(cli.width), uint32_t(cli.height))) return 6;
+                const RenderSettings rs = settingsFromJson(s, schema, manifest, assetsDir, ctx, renderer);
+                while (playing.step(ctx, renderer, cam, rs)) {}
+                return std::filesystem::is_regular_file(saveFile) ? 0 : 6;
+            }
 
             std::vector<std::string> shots = cli.shots;
             if (shots.empty()) shots.push_back(cli.shot);
@@ -1237,6 +1364,14 @@ int main(int argc, char** argv) {
         uint32_t movingSamples = 1;
         int late = 0; // frames that came late with several samples; the third settles it
         bool wasMoving = false;
+        Playing playing;
+        if (!playFile.empty()) {
+            if (fullscreen) SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP);
+            s["hud"] = s["inspector"] = false;
+            playing.begin(renderer, manifest, playFile, saveFile, uint32_t(cli.width), uint32_t(cli.height));
+        }
+        uint32_t playSamples = kMovingSamples;
+        int playLate = 0;
         bool filmed = false; // a film has ended: the window has its size back at the next picture
         Filming filming;
         std::vector<std::string> later;
@@ -1497,6 +1632,16 @@ int main(int argc, char** argv) {
                         handleAction(views[key - SDLK_0]);
                         continue;
                     }
+                    if (key == SDLK_ESCAPE && !embedded && !ev.key.repeat && (!playFile.empty() || (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN_DESKTOP))) {
+                        if (playing.on()) filmed = !playing.end(ctx, renderer, "stopped");
+                        else if (!playFile.empty()) running = false; // the window was opened for the script
+                        else SDL_SetWindowFullscreen(window, 0);
+                        continue;
+                    }
+                    if (key == SDLK_SPACE && !playFile.empty() && !playing.on()) { // once more, to look at
+                        playing.begin(renderer, manifest, playFile, {}, 0, 0);
+                        continue;
+                    }
                     switch (key) {
                         case SDLK_LEFT: case SDLK_RIGHT: case SDLK_UP: case SDLK_DOWN: {
                             int x = (key == SDLK_RIGHT) - (key == SDLK_LEFT);
@@ -1625,6 +1770,34 @@ int main(int argc, char** argv) {
             cam.dofEnabled = s.value("dof", true) && !cam.ortho;
             RenderSettings rs = settingsFromJson(s, schema, manifest, assetsDir, ctx, renderer);
 
+            if (playing.on()) {
+                const auto shown = [&] {
+                    wgpuSurfacePresent(ctx.surface);
+                    wgpuTextureViewRelease(backView);
+                    wgpuTextureRelease(surfTex.texture);
+                };
+                if (playing.saving()) {
+                    if (playing.step(ctx, renderer, cam, rs)) {
+                        const auto part = Filming::within(static_cast<uint32_t>(fbW), static_cast<uint32_t>(fbH), playing.width(), playing.height());
+                        renderer.presentAccumulated(ctx, backView, &part);
+                        shown();
+                        SDL_SetWindowTitle(window, ("SexyRendr — " + std::to_string(int(100.0f * playing.share())) + " %").c_str());
+                        continue;
+                    }
+                } else if (playing.pose(ctx, renderer, cam, rs, float(fbW) / float(std::max(1, fbH)), dt)) {
+                    // A late picture had more samples than there was time for.
+                    if (dt > 0.024f && ++playLate == 4) playSamples = 1;
+                    for (uint32_t i = 1; i <= playSamples; ++i)
+                        renderer.renderSample(ctx, cam, rs, renderer.keptView(), i == playSamples);
+                    renderer.showKept(ctx, backView, 1.0f);
+                    shown();
+                    continue;
+                } else playing.end(ctx, renderer, "ok");
+                SDL_SetWindowTitle(window, title.c_str());
+                s["shot"] = "custom";
+                s["flip"] = playing.flip();
+                filmed = true;
+            }
             if (filming.on()) {
                 if (filming.step(ctx, renderer)) {
                     const auto part = Filming::within(static_cast<uint32_t>(fbW), static_cast<uint32_t>(fbH));
@@ -1807,6 +1980,7 @@ int main(int argc, char** argv) {
         }
 
         filming.end(renderer, "stopped");
+        playing.end(ctx, renderer, "stopped");
         imguiWgpu.shutdown();
         ImGui_ImplSDL2_Shutdown();
         ImGui::DestroyContext();

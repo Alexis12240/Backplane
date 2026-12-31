@@ -9,8 +9,12 @@ struct ShadowUniforms {
 
 @group(0) @binding(0) var<uniform> uShadow : ShadowUniforms;
 
+struct PartAt { foot : vec4<f32>, off : vec4<f32> }; // Renderer.h, mPartsBuf
+@group(0) @binding(1) var<storage, read> uParts : array<PartAt>;
+
 struct VsIn {
     @location(0) pos : vec3<f32>,
+    @location(4) part : u32,
 };
 
 struct VsOut {
@@ -20,7 +24,8 @@ struct VsOut {
 
 @vertex
 fn vs_main(v : VsIn) -> VsOut {
-    let wp = (uShadow.model * vec4<f32>(v.pos, 1.0)).xyz;
+    let at = uParts[v.part];
+    let wp = (uShadow.model * vec4<f32>(at.foot.xyz + (v.pos - at.foot.xyz) * at.foot.w + at.off.xyz, 1.0)).xyz;
     var out : VsOut;
     out.clipPos = uShadow.lightVP * vec4<f32>(wp, 1.0);
     out.worldPos = wp;

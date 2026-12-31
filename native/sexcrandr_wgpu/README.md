@@ -129,6 +129,14 @@ A renderer started with `--wait` draws a small made-up board once and throws the
 
 `background 0`, `1` or `RRGGBB` is the dark studio, the light one, or the light one painted in a colour: the desktop's "3D viewer background" setting. A right click that does not move opens the app's menu: with `--serve` the app asks with `pick`, in the pane the window says `menu X Y` (parts of its width and height) before `picked REF`.
 
+## Shots
+
+`--play FILE.json` plays a script of shots (`src/Shots.h`) in the window at the pace of the clock, with `--fullscreen` over the whole screen. With `--save FILE.mp4` each picture is written as it is drawn, `--width` by `--height` at 30 a second, as fast as the card allows; `--headless` does that without a window. Escape ends it and, once it has ended, closes the window; Space plays it again. stdout says `play began SECONDS`, `play PERCENT`, then `play ok`, `play stopped` or `play failed WHY`. The file has its name only when it is whole.
+
+The script is `{"shots": [{"seconds", "hold", "ease", "side", "build", "apart", "path": [{"look", "width", "yaw", "pitch", "roll", "height"}]}]}`; the hub's tool `sexcrandr_shots` says what each means (`native/host/src/agents/sexcrandr/shots.rs`). What it names wrongly is refused before anything is drawn.
+
+The pictures are the moving view's, drawn and not path traced: the path tracer has the board only whole. A layer comes over the board from its left (`wipe` in `gbuffer.wgsl`), and a part stands where `mPartsBuf` puts it, by the reference its vertices carry (`Building` in `src/Renderer.h`).
+
 ## Pictures of a moving view
 
 With `--serve` a picture is drawn while the one before goes through the pipe (`src/Outlet.h`), and none is drawn while one still waits to leave. A view that moves gets two samples a picture where the card has the time and one where it has not, joined with the pictures before it (`shaders/past.wgsl`): each point is looked up where it stood, and what was hidden or is lit otherwise now starts anew. What its metal and its solder mask mirror is looked for in the picture, and what the picture does not show in the heights of the assembly from above (`mAbove`). The final picture's denoiser is dropped at once when the view moves. The tracer's shader and the BVH are made on threads that give way. After each movement stdout says `pace PICTURES SECONDS LONGEST_MS DRAW_MS SAMPLES W H COMMANDS SEND_MS`; the longest is from a command to the picture that answers it, the commands are how many moves arrived, and the last is the mean time a picture took to leave.

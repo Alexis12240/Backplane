@@ -1,11 +1,12 @@
 //! Photoreal native PCB studio renderer (`sexcrandr` / UI name `SexyRendr`).
 //!
-//! Exposes `sexcrandr_status`, `sexcrandr_render`, and `sexcrandr_open` to agents, plus
+//! Exposes `sexcrandr_status`, `sexcrandr_render`, `sexcrandr_shots` and `sexcrandr_open` to agents, plus
 //! `open_viewer` for the GPUI viewer toolbar's **SexyRendr** companion window button.
 pub(crate) mod pane;
 pub(crate) mod runtime;
 pub(crate) mod mobile;
 mod live;
+mod shots;
 
 use crate::{
     files::kicad::{canonical, ipc, project},
@@ -114,6 +115,7 @@ pub fn tools() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        shots::tool(),
     ]
 }
 
@@ -557,6 +559,12 @@ async fn run(
     let force = args.get("force_prepare").and_then(Value::as_bool).unwrap_or(false);
     let (scene_json, prep_meta) = ensure_scene(hub, &inst, &pcb, force, capture).await?;
 
+    if op == "shots" {
+        let mut v = shots::play(&hub.cfg.home, project_dir, &pcb, &inst, &scene_json, args).await?;
+        v["warning"] = json!(standins_note(&prep_meta));
+        return Ok(v);
+    }
+
     if op == "open" {
         let width = args.get("width").and_then(Value::as_i64).unwrap_or(1600);
         let height = args.get("height").and_then(Value::as_i64).unwrap_or(1000);
@@ -864,7 +872,7 @@ mod tests {
 
     #[test]
     fn schemas_validate_shots_dims_and_reject_bad_inputs() {
-        assert_eq!(tools().len(), 3);
+        assert_eq!(tools().len(), 4);
         assert!(validate("render", &json!({"shot":"hero","width":1920,"height":1080,"samples":64})).is_ok());
         assert!(validate("render", &json!({"shot":"invalid"})).is_err());
         assert!(validate("render", &json!({"studio":"bogus"})).is_err());

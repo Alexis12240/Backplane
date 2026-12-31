@@ -1,6 +1,6 @@
 ---
 name: sexcrandr
-description: Photoreal Cycles-grade PCB renders and interactive native 3D studio viewer (SexyRendr). Use when the user asks for sexy renders, SexyRendr, sexcrandr, photoreal PCB shots, marketing renders, studio board photos, or close-up PCB renders.
+description: Photoreal Cycles-grade PCB renders and interactive native 3D studio viewer (SexyRendr). Use when the user asks for sexy renders, SexyRendr, sexcrandr, photoreal PCB shots, marketing renders, studio board photos, close-up PCB renders, camera shots, fly-overs, or a video of a board being built or assembled.
 ---
 
 # SexyRendr (`sexcrandr`)
@@ -26,6 +26,24 @@ Native `wgpu-native` (Metal on macOS, Vulkan on Linux, D3D12 on Windows) + Dear 
   - **Shots**: `hero` (default 3/4), `closeup` (macro), `corner`, `edge` (low grazing), `top`, `bottom`, `front`, `back`, `left`, `right`.
   - **Resolution & quality**: default `1920x1080` at `32` spp path-traced + OIDN (~0.6–4 s on GPU); supports up to `3840x2160` (4K) and `256` spp.
 - **`sexcrandr_open`**: Launch the interactive **SexyRendr** companion OS window detached on the board (60 FPS realtime orbit + live progressive path-traced settle).
+- **`sexcrandr_shots`**: Play camera shots in a large window, live, while they are saved as an MP4. No editing afterwards.
+
+## Shots
+
+Turn what the person describes into poses; do not ask them for angles. `look` is `"board"`, a part's reference or `[x, y]` in millimetres; `width` is how many millimetres the picture spans there, so a smaller one is nearer.
+
+```json
+{"shots": [
+  {"name": "layers", "seconds": 6, "build": ["copper", "mask", "silkscreen", "solder"], "path": [{"look": "board", "yaw": -30, "pitch": 55}, {"yaw": 0, "pitch": 40}]},
+  {"name": "parts", "seconds": 7, "hold": 1, "build": ["parts"], "path": [{"yaw": 25, "pitch": 30}]},
+  {"name": "closer", "seconds": 4, "path": [{"look": "U3", "yaw": 10, "pitch": 20}]}
+]}
+```
+
+- From above to 35°: poses with `pitch` 89 and 35. Once around: `yaw` 0 and 360 with `"ease": false`. Skimming the copper: `pitch` 8, `width` 15 to 30, and a row of `[x, y]` along a free lane.
+- `"apart": true` with `"build": ["parts"]` is an exploded view that comes together.
+- A portrait film: `width` 1080, `height` 1920.
+- Say what it is: an animation of the real design, not of its manufacture.
 
 ## Recommended One-Shot Workflow
 

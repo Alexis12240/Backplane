@@ -15,6 +15,7 @@
 #include <atomic>
 #include <optional>
 #include <future>
+#include <map>
 #include <array>
 #include <memory>
 #include <string>
@@ -83,6 +84,16 @@ struct RenderSettings {
     Vec3 maskBare{0.55f, 0.55f, 0.55f};
     Vec3 clipMin{0.0f, 0.0f, 0.0f};
     Vec3 clipMax{0.0f, 0.0f, 0.0f};
+};
+
+// How much of the board is there, for a script that builds it (Shots.h): the share of its width each layer has come to, from the left,
+// and for each part (as in partNames) how high above its place it is, in metres, and its size, 0 to 1. No parts said: all in place.
+struct Building {
+    float copper = 1, mask = 1, silk = 1, solder = 1;
+    float placed = 1; // of all the parts: how much of the shade they cast on the board, which is baked, there is
+    struct Part { float lift, size; };
+    std::vector<Part> parts;
+    bool whole() const { return copper >= 1 && mask >= 1 && silk >= 1 && solder >= 1 && parts.empty(); }
 };
 
 class DeferredRenderer {
@@ -163,6 +174,12 @@ class DeferredRenderer {
     // Accessors for UI / picking
     const SceneBvh& bvh() const { return mBvh; }
     HeatLayer& heat() { return mHeat; }
+    // Only for the drawn picture: the path tracer has the board whole.
+    void build(const WgpuContext& ctx, const Building& built);
+    const std::vector<std::string>& partNames() const { return mScene.parts; }
+    // The box of each part, in the scene's own metres.
+    std::map<std::string, std::pair<Vec3, Vec3>> partBounds() const;
+    void forgetPast() { mPast.forget(); }
     Mat4 assemblyMatrix(bool flipBack) const;
     float topPlaneY(bool flipBack) const;
     void loadHdriIfNeeded(const WgpuContext& ctx, const std::filesystem::path& hdrPath);
@@ -179,6 +196,7 @@ class DeferredRenderer {
 
     void createPipelines(const WgpuContext& ctx, const std::filesystem::path& shadersDir,
                          WGPUTextureFormat displayFormat);
+    void shadowGroups(const WgpuContext& ctx);
     void createTargets(const WgpuContext& ctx, uint32_t w, uint32_t h);
     void buildFloorShadowMap(const WgpuContext& ctx, bool flipBack);
     void rebuildLightingBindGroup(const WgpuContext& ctx);
@@ -229,6 +247,11 @@ class DeferredRenderer {
     // Geometry buffers
     WGPUBuffer mVertexBuf = nullptr;
     WGPUBuffer mIndexBuf = nullptr;
+    WGPUBuffer mWhoseBuf = nullptr; // for each vertex, 1 + its part, or 0
+    WGPUBuffer mPartsBuf = nullptr; // for each of those: middle x, foot y, middle z, size; the way it is off its place
+    std::vector<std::array<float, 8>> mPartsAt;
+    bool mPartsMoved = false;
+    float mWipe[4] = {1e9f, 1e9f, 1e9f, 1e9f}; // Building's layers, as x in the picture; past it there is none
     WGPUBuffer mSlateVertexBuf = nullptr;
     WGPUBuffer mSlateIndexBuf = nullptr;
 

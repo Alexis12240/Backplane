@@ -196,6 +196,44 @@ class Camera(unittest.TestCase):
                     return said
         self.fail("the renderer stopped")
 
+    def play(self, shots, save):
+        script = Path(self.tmp.name) / "shots.json"
+        script.write_text(json.dumps(shots))
+        ran = subprocess.run(
+            [Path(BUNDLE) / "backplane-sexcrandr", "--scene", self.scene, "--headless", "--width", "320", "--height", "180",
+             "--play", script, "--save", save], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            env={**os.environ, "SEXCRANDR_SOFTWARE": "1"})
+        return [line[5:] for line in ran.stdout.splitlines() if line.startswith("play ")]
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg writes the film here")
+    def test_shots_build_the_board_and_end_with_all_of_it(self):
+        save = Path(self.tmp.name) / "shots.mp4"
+        still = {"seconds": 0.1, "path": [{"look": "board", "width": 90, "yaw": 0, "pitch": 60}]}
+        self.assertEqual(self.play({"shots": [
+            {**still, "seconds": 0.5, "build": ["copper", "mask", "silkscreen", "solder", "parts"]}, still]}, save)[-1], "ok")
+        raw = subprocess.run(["ffmpeg", "-loglevel", "error", "-i", save, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                             check=True, stdout=subprocess.PIPE).stdout
+        film = np.frombuffer(raw, np.uint8).reshape(-1, 180, 320, 3).astype(float)
+        self.assertEqual(len(film), 18)
+        self.assertEqual(self.play({"shots": [still]}, save)[-1], "ok")
+        raw = subprocess.run(["ffmpeg", "-loglevel", "error", "-i", save, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                             check=True, stdout=subprocess.PIPE).stdout
+        whole = np.frombuffer(raw, np.uint8).reshape(-1, 180, 320, 3).astype(float)
+        # Pictures drawn from few samples, so not to the last grain.
+        end, start = (np.abs(film[i] - whole[-1]).mean() for i in (-1, 0))
+        self.assertLess(end, 4)
+        self.assertGreater(start, 3 * end)
+
+    def test_a_script_that_cannot_be_played_says_why_and_leaves_no_file(self):
+        save = Path(self.tmp.name) / "none.mp4"
+        for shots, why in (({"shots": []}, "at least one shot"), ({"shots": [{"zoom": 2}]}, "no such key `zoom`"),
+                           ({"shots": [{"path": [{"look": "Q99"}]}]}, "there is no part Q99"),
+                           ({"shots": [{"apart": True}]}, "`apart` goes with")):
+            said = self.play(shots, save)
+            self.assertEqual(len(said), 1)
+            self.assertIn(why, said[0])
+        self.assertFalse(save.exists())
+
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg writes the film here")
     def test_a_film_goes_once_around_and_a_stopped_one_leaves_no_file(self):
         file = Path(self.tmp.name) / "around.mp4"
