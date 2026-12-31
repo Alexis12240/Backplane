@@ -10,6 +10,8 @@ pub(super) const SAVE: u8 = 1;
 pub(super) const COPY: u8 = 2;
 /// How far, in pixels, a click may wander.
 const CLICK: f32 = 4.;
+/// How long a view is at rest before its card may be asleep.
+const WAKE: Duration = Duration::from_secs(2);
 
 /// `Asked`: where the press went down, and whether it has been let go before the answer came.
 #[derive(Clone, Copy, Default)]
@@ -39,6 +41,8 @@ pub(super) struct Stream {
     pub exposure: i32,
     pub aperture: i32,
     pub dials: super::dials::Dials,
+    /// When the renderer was last told that the pointer is over its view.
+    woke: Option<Instant>,
 }
 
 impl Stream {
@@ -114,6 +118,13 @@ impl ChildPane {
             _ => return,
         };
         let _ = self.commands.send(format!("{cmd}\n"));
+    }
+    /// The pointer is over a view that has been at rest: a movement may be next, and a graphics card asleep takes a while to come up to speed.
+    fn wake(&mut self) {
+        if self.moved.elapsed() > WAKE && self.stream.woke.is_none_or(|at| at.elapsed() > WAKE) {
+            self.stream.woke = Some(Instant::now());
+            let _ = self.commands.send("wake\n".into()); // i18n-ok: renderer protocol
+        }
     }
     fn movement(&self, op: Scroll, at: Point<Pixels>) {
         let Some(b) = *self.stream.bounds.lock().unwrap() else {
@@ -225,6 +236,9 @@ impl ChildPane {
                         return;
                     }
                     p.stream.press = None;
+                }
+                if p.stream.drag.is_none() {
+                    p.wake();
                 }
                 let Some((action, old)) = p.stream.drag.as_mut() else {
                     return;

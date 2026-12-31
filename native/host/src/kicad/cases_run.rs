@@ -185,6 +185,11 @@ pub fn film(b: &Pcb, case: &Value, kind: Kind) -> Result<Value, String> {
         "steps": maps[0]["steps"], "ticks": maps[0]["ticks"], "colors": maps[0]["colors"], "marks": marks, "lights": lights, "lamps": case["lamps"], "nets": case["run"]["nets"], "parts": amps, "still": case["run"]["still"]}))
 }
 
+/// The nets a worked circuit's volts are measured from (acts.rs, `kept`).
+fn ground(case: &Value) -> std::collections::BTreeSet<&str> {
+    case["live"]["nets"].as_array().into_iter().flatten().filter(|n| n[1].is_null()).filter_map(|n| n[0].as_str()).collect()
+}
+
 /// The picture of a case whose parts are worked while it runs (livesim.rs): the cells say which net each is of, one more than its place in `nets`, and
 /// what changes comes after it, net by net. A net is one colour: what is lost along its copper is far less than what a press changes.
 pub fn live(b: &Pcb, case: &Value, made: &cases::Solved) -> Result<Value, String> {
@@ -194,7 +199,9 @@ pub fn live(b: &Pcb, case: &Value, made: &cases::Solved) -> Result<Value, String
     let maps: Vec<Value> = of.par_iter().map(|n| map::draw_circuit(&[n.1], Kind::Voltage, range)).collect();
     let grid = Grid::over(&maps).ok_or("none of its copper is on the board's outer faces")?;
     let mut cells = vec![0u8; grid.nx * grid.ny * 2];
-    for (i, m) in maps.iter().enumerate() { for (c, v) in cells.iter_mut().zip(grid.cells(m)) { if v > 0 { *c = i as u8 + 1 } } }
+    // The net the volts are measured from never changes, and its plane is most of a board: painted, it hides what does. It stays as the board has it.
+    let still = ground(case);
+    for (i, m) in maps.iter().enumerate().filter(|(i, _)| !still.contains(of[*i].0)) { for (c, v) in cells.iter_mut().zip(grid.cells(m)) { if v > 0 { *c = i as u8 + 1 } } }
     let places = cases::places(b);
     let mut marks = cases::marks(case, |r| places.get(r).copied());
     let refs = cases::refs(case);
