@@ -276,7 +276,7 @@ struct DataPowerPanel: View {
             }
             asks(r.o, "mgmt.advice.ask.\(r.id)").padding(.horizontal, 12).padding(.vertical, 6)
         }
-        if Power.int(a, "more") > 0 { Say(Tr.gpui_mgmt_advice_more(n: Power.int(a, "more")), BackplaneDesign.faint) }
+        if Power.int(a, "more") > 0 { Say(Tr.gpui_mgmt_advice_more(n: String(Power.int(a, "more"))), BackplaneDesign.faint) }
     }
     /// The one pressed too early.
     private func startNext(_ d: JObject) {
