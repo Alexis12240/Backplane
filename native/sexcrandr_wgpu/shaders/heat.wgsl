@@ -132,6 +132,15 @@ fn smoked(eye : vec3<f32>, way : vec3<f32>, far : f32, dither : f32) -> vec4<f32
 // ---- the mean of the samples over the tonemapped picture
 @group(0) @binding(0) var tSmoke : texture_2d<f32>;
 @fragment fn fs_over(in : VsOut) -> @location(0) vec4<f32> {
-    let s = textureLoad(tSmoke, vec2<i32>(in.pos.xy), 0);
+    // A film may be larger than its smoke.
+    let size = vec2<f32>(textureDimensions(tSmoke));
+    let at = in.uv * size - 0.5;
+    let f = at - floor(at);
+    var s = vec4<f32>(0.0);
+    for (var i = 0; i < 4; i++) {
+        let o = vec2<f32>(f32(i & 1), f32(i >> 1u));
+        let share = mix(1.0 - f, f, o);
+        s += textureLoad(tSmoke, vec2<i32>(clamp(floor(at) + o, vec2<f32>(0.0), size - 1.0)), 0) * (share.x * share.y);
+    }
     return vec4<f32>(s.rgb, 1.0 - s.a);
 }
