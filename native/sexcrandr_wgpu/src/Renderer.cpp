@@ -1344,7 +1344,11 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     Vec3 target = cam.targetOffset;
     // A moving view goes on from its pictures before (Past.h), so its samples do not begin again with each.
     const bool joining = rs.realtime && !rs.pathtrace && !rs.rtIndirect;
-    const uint32_t offset = joining ? 1 + mMoving++ % 16 : sampleIdx;
+    // So does a traced film, or its grain would stand still.
+    const bool onward = rs.onward && rs.pathtrace;
+    mCleanShown = false;
+    const uint32_t place = onward ? 1 + mTraced++ % 4096 : sampleIdx;
+    const uint32_t offset = joining ? 1 + mMoving++ % 16 : place;
     if (offset > 1) {
         jx = static_cast<float>((halton(static_cast<int>(offset), 2) - 0.5) * (2.0 / mWidth));
         jy = static_cast<float>((halton(static_cast<int>(offset), 3) - 0.5) * (2.0 / mHeight));
@@ -1355,7 +1359,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     // A few points of the lens would show as as many copies of every edge out of focus, so the
     // realtime picture is taken through its middle and blurred by depth (previewBlur).
     if (cam.dofEnabled && !cam.ortho && !rs.realtime) {
-        auto [ax, ay] = aperturePoint8Blade(static_cast<int>(sampleIdx));
+        auto [ax, ay] = aperturePoint8Blade(static_cast<int>(place));
         float ox = ax * lensRadiusM;
         float oy = ay * lensRadiusM;
         // True planar thin-lens shift: translate camera parallel to film plane & shear projection
@@ -1595,7 +1599,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
         ptu.lightParams[3] = rs.hdriIndex > 0 ? 1.0f : 0.0f;
         ptu.screenInfo[0] = static_cast<float>(mWidth);
         ptu.screenInfo[1] = static_cast<float>(mHeight);
-        ptu.screenInfo[2] = static_cast<float>(sampleIdx);
+        ptu.screenInfo[2] = static_cast<float>(place);
         ptu.screenInfo[3] = static_cast<float>(mBvh.nodes.size());
         ptu.bgParams[0] = lu.bgParams[0]; ptu.bgParams[1] = lu.bgParams[1];
         ptu.bgParams[2] = lu.bgParams[2]; ptu.bgParams[3] = lu.bgParams[3];
@@ -1797,6 +1801,12 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     if (mJoined) shown = postGroup(ctx, mPast.join(ctx, enc, mShaderDir, mLinearSampler, mAccum[writeAccum].view, mGBufDepth.view,
                                                    {invVp, steady * Mat4::lookAt(baseEye, cam.targetOffset, up), sampleIdx, inverseMat4(model), mHeat.newPictures()}, mWidth, mHeight));
 
+    if (onward && runTonemap) {
+        // It is cleaned first, and joined with the ones before then (renderTraced).
+        mTracedView = {invVp, steady * Mat4::lookAt(baseEye, cam.targetOffset, up), sampleIdx, inverseMat4(model), mHeat.newPictures()};
+        runTonemap = false;
+    }
+
     lap("past");
     // --- Pass 5: Optical Bloom + Blender 5 AgX Tonemap ---
     if (runTonemap && targetView) {
@@ -1830,8 +1840,8 @@ void DeferredRenderer::presentAccumulated(const WgpuContext& ctx, WGPUTextureVie
                                           const std::array<uint32_t, 4>* part) {
     if (!targetView || mSampleCount == 0 || !mTonemapBG[1 - mAccumIndex]) return;
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
-    if (mJoined && mPast.last()) {
-        WGPUBindGroup shown = postGroup(ctx, mPast.last());
+    if (mCleanShown || (mJoined && mPast.last())) {
+        WGPUBindGroup shown = postGroup(ctx, mCleanShown ? mPastTraced.last() : mPast.last());
         develop(ctx, enc, targetView, shown, part);
         wgpuBindGroupRelease(shown);
     } else {
@@ -2028,6 +2038,38 @@ bool DeferredRenderer::denoiseAccumulated(const WgpuContext& ctx, int* outElapse
     return ok;
 }
 
+bool DeferredRenderer::renderTraced(const WgpuContext& ctx, const CameraState& cam, RenderSettings rs, uint32_t samples, bool finest,
+                                    bool alone) {
+    rs.pathtrace = rs.useOidn = rs.onward = true;
+    rs.realtime = rs.rtIndirect = false;
+    ensureBvhForFlip(ctx, rs.flipBack);
+    if (!mPtPipe || !mPtBG0 || !mPtBG1) return false;
+    if (alone) mPastTraced.forget();
+    if (mClean.width != mWidth || mClean.height != mHeight || !mClean.view) {
+        mClean.release();
+        mClean = ctx.createRenderTarget(mWidth, mHeight, WGPUTextureFormat_RGBA16Float, WGPUTextureUsage_CopyDst, "clean");
+        mClean.width = mWidth;
+        mClean.height = mHeight;
+    }
+    resetAccumulation();
+    for (uint32_t i = 1; i <= samples; ++i) renderSample(ctx, cam, rs, mHeadlessOut.view, i == samples);
+    const auto began = std::chrono::steady_clock::now();
+    const int last = 1 - mAccumIndex;
+    if (!ctx.denoiseInto({mAccum[last].texture, mAovAlbedoAccum[last].texture, mAovNormalAccum[last].texture}, mClean.texture,
+                         mWidth, mHeight, finest)) return false;
+    static const bool timed = std::getenv("SEXCRANDR_PROFILE") != nullptr;
+    if (timed) std::cout << "pass clean " << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count() << std::endl;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
+    mPastTraced.join(ctx, enc, mShaderDir, mLinearSampler, mClean.view, mGBufDepth.view, mTracedView, mWidth, mHeight, true);
+    WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
+    wgpuQueueSubmit(ctx.queue, 1, &cb);
+    wgpuCommandBufferRelease(cb);
+    wgpuCommandEncoderRelease(enc);
+    mCleanShown = true;
+    presentAccumulated(ctx, mHeadlessOut.view);
+    return true;
+}
+
 bool DeferredRenderer::renderStill(const WgpuContext& ctx, const CameraState& cam, const RenderSettings& rs, uint32_t w,
                                    uint32_t h, int samples, std::vector<uint8_t>& rgba) {
     struct Still { bool& on; ~Still() { on = false; } } still{mStill = true};
@@ -2135,6 +2177,8 @@ void DeferredRenderer::shutdown() {
     mBotBC.release(); mBotSurf.release(); mBotNorm.release(); mBotLay.release();
     mMatLogoTex.release(); mFloorShadowTex.release(); mHdriTex.release(); mRtIndirect.release();
     mShadowDepth.release();
+    mPastTraced.release();
+    mClean.release();
     mAbove.release();
     if (mAboveUbo) { wgpuBufferRelease(mAboveUbo); mAboveUbo = nullptr; }
     if (mAboveBG) { wgpuBindGroupRelease(mAboveBG); mAboveBG = nullptr; }

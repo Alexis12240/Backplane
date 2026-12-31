@@ -126,89 +126,163 @@ void SceneBvh::build(const LoadedScene& scene, const Mat4& assembly, const std::
         return;
     }
 
-    nodes.reserve(rawTris.size() * 2);
+    // A board is long thin triangles that lie across one another's boxes, so a triangle may stand in both halves of a split, each with
+    // the box of its part there (Stich, Friedrich, Dietrich: Spatial Splits in Bounding Volume Hierarchies, HPG 2009). One that a shadow ray
+    // goes through and is tinted by stays whole, or it would count twice.
+    size_t spare = rawTris.size() / 2; // how many more there may be for it
+    nodes.reserve((rawTris.size() + spare) * 2);
     nodes.emplace_back(); // root = 0
+    std::vector<uint32_t> order; // the triangles as the leaves have them
+    order.reserve(rawTris.size() + spare);
 
-    struct Bin { Aabb box; uint32_t count = 0; };
+    struct Bin { Aabb box; uint32_t in = 0, out = 0; };
+    constexpr int kBins = 16;
+    // What a step down the tree costs, in triangles tested.
+    constexpr float kStep = 2.0f;
 
-    auto subdivide = [&](auto&& self, uint32_t nodeIdx, uint32_t first, uint32_t count, int depth) -> void {
-        constexpr int kBins = 16;
-        Aabb bounds, centBounds;
-        for (uint32_t i = first; i < first + count; ++i) {
-            bounds.grow(buildInfo[i].box);
-            centBounds.grow(buildInfo[i].centroid);
+    // The part of a triangle between two planes across an axis, within the box it has already.
+    const auto between = [&](const TriBuild& ref, int axis, float lo, float hi) {
+        const GpuBvhTri& t = rawTris[ref.srcIdx];
+        const Vec3 p0{t.v0[0], t.v0[1], t.v0[2]};
+        Vec3 poly[8]{p0, p0 + Vec3{t.e1[0], t.e1[1], t.e1[2]}, p0 + Vec3{t.e2[0], t.e2[1], t.e2[2]}};
+        int n = 3;
+        for (const float side : {1.0f, -1.0f}) {
+            const float plane = side > 0 ? lo : hi;
+            Vec3 cut[8];
+            int m = 0;
+            for (int i = 0; i < n; ++i) {
+                const Vec3 a = poly[i], b = poly[(i + 1) % n];
+                const float da = side * (a[axis] - plane), db = side * (b[axis] - plane);
+                if (da >= 0) cut[m++] = a;
+                if ((da > 0 && db < 0) || (da < 0 && db > 0)) cut[m++] = a + (b - a) * (da / (da - db));
+            }
+            n = m;
+            std::copy_n(cut, n, poly);
         }
+        Aabb box;
+        for (int i = 0; i < n; ++i) box.grow(poly[i]);
+        // The cut's rounding must leave no gap a ray slips through.
+        const float slack = 1e-7f + 1e-6f * std::max(std::fabs(lo), std::fabs(hi));
+        const Vec3 more{slack, slack, slack};
+        box.mn = vmax(box.mn - more, ref.box.mn);
+        box.mx = vmin(box.mx + more, ref.box.mx);
+        return box;
+    };
+    const auto real = [](const Aabb& b) { return b.mn.x <= b.mx.x && b.mn.y <= b.mx.y && b.mn.z <= b.mx.z; };
+
+    float whole = 0.0f;
+    auto subdivide = [&](auto&& self, uint32_t nodeIdx, std::vector<TriBuild> refs, int depth) -> void {
+        const uint32_t count = static_cast<uint32_t>(refs.size());
+        Aabb bounds, centBounds;
+        for (auto& r : refs) {
+            r.centroid = (r.box.mn + r.box.mx) * 0.5f;
+            bounds.grow(r.box);
+            centBounds.grow(r.centroid);
+        }
+        if (depth == 0) whole = bounds.area();
         auto& node = nodes[nodeIdx];
         node.bmin[0] = bounds.mn.x; node.bmin[1] = bounds.mn.y; node.bmin[2] = bounds.mn.z;
         node.bmax[0] = bounds.mx.x; node.bmax[1] = bounds.mx.y; node.bmax[2] = bounds.mx.z;
-
+        const auto leaf = [&] {
+            nodes[nodeIdx].leftOrFirst = static_cast<uint32_t>(order.size());
+            nodes[nodeIdx].count = count;
+            for (const auto& r : refs) order.push_back(r.srcIdx);
+        };
         // GPU traversal stores at most one pending sibling per level.
         // Stop splitting pathological trees instead of silently dropping hits.
-        if (count <= 4 || depth == 32) {
-            node.leftOrFirst = first;
-            node.count = count;
-            return;
-        }
+        if (count <= 1 || depth == 32) return leaf();
 
-        float bestCost = 1e30f;
-        int bestAxis = -1;
-        float bestSplit = 0.0f;
-
+        struct Best { float cost = 1e30f; int axis = -1; float at = 0.0f; uint32_t more = 0; Aabb left, right; };
+        // The cheapest of the planes between the bins.
+        const auto sweep = [&](Best& best, const Bin* bins, int axis, float from, float span) {
+            Aabb rightBox[kBins];
+            uint32_t rightCount[kBins];
+            Aabb box;
+            uint32_t n = 0;
+            for (int i = kBins - 1; i > 0; --i) {
+                box.grow(bins[i].box);
+                n += bins[i].out;
+                rightBox[i] = box;
+                rightCount[i] = n;
+            }
+            box = Aabb{};
+            n = 0;
+            for (int i = 1; i < kBins; ++i) {
+                box.grow(bins[i - 1].box);
+                n += bins[i - 1].in;
+                if (n == 0 || rightCount[i] == 0) continue;
+                const float cost = n * box.area() + rightCount[i] * rightBox[i].area();
+                if (cost < best.cost) best = {cost, axis, from + span * (float(i) / kBins), n + rightCount[i] - count, box, rightBox[i]};
+            }
+        };
+        Best object, space;
         for (int axis = 0; axis < 3; ++axis) {
-            float cMin = centBounds.mn[axis];
-            float cMax = centBounds.mx[axis];
-            float span = cMax - cMin;
+            const float from = centBounds.mn[axis], span = centBounds.mx[axis] - from;
             if (span < 1e-7f) continue;
-
             Bin bins[kBins];
-            float scale = static_cast<float>(kBins) / span;
-            for (uint32_t i = first; i < first + count; ++i) {
-                int b = std::min(kBins - 1, std::max(0, static_cast<int>((buildInfo[i].centroid[axis] - cMin) * scale)));
-                bins[b].count++;
-                bins[b].box.grow(buildInfo[i].box);
+            for (const auto& r : refs) {
+                Bin& b = bins[std::clamp(int((r.centroid[axis] - from) * (kBins / span)), 0, kBins - 1)];
+                ++b.in;
+                ++b.out;
+                b.box.grow(r.box);
             }
-
-            float leftArea[kBins - 1], rightArea[kBins - 1];
-            uint32_t leftCount[kBins - 1], rightCount[kBins - 1];
-            Aabb lb, rb;
-            uint32_t lc = 0, rc = 0;
-            for (int i = 0; i < kBins - 1; ++i) {
-                lc += bins[i].count;
-                lb.grow(bins[i].box);
-                leftCount[i] = lc;
-                leftArea[i] = lb.area();
-
-                int ri = kBins - 1 - i;
-                rc += bins[ri].count;
-                rb.grow(bins[ri].box);
-                rightCount[kBins - 2 - i] = rc;
-                rightArea[kBins - 2 - i] = rb.area();
-            }
-
-            for (int i = 0; i < kBins - 1; ++i) {
-                if (leftCount[i] == 0 || rightCount[i] == 0) continue;
-                float cost = leftCount[i] * leftArea[i] + rightCount[i] * rightArea[i];
-                if (cost < bestCost) {
-                    bestCost = cost;
-                    bestAxis = axis;
-                    bestSplit = cMin + span * (static_cast<float>(i + 1) / kBins);
+            sweep(object, bins, axis, from, span);
+        }
+        // Worth a look only where the halves would lie well across one another.
+        Aabb both;
+        both.mn = vmax(object.left.mn, object.right.mn);
+        both.mx = vmin(object.left.mx, object.right.mx);
+        if (spare > 0 && (object.axis < 0 || (real(both) && both.area() > 1e-3f * whole))) {
+            for (int axis = 0; axis < 3; ++axis) {
+                const float from = bounds.mn[axis], span = bounds.mx[axis] - from;
+                if (span < 1e-6f) continue;
+                Bin bins[kBins];
+                const auto bin = [&](float x) { return std::clamp(int((x - from) * (kBins / span)), 0, kBins - 1); };
+                for (const auto& r : refs) {
+                    int first = bin(r.box.mn[axis]), last = bin(r.box.mx[axis]);
+                    if (rawTris[r.srcIdx].clear == 1.0f) first = last = bin(r.centroid[axis]);
+                    ++bins[first].in;
+                    ++bins[last].out;
+                    if (first == last) bins[first].box.grow(r.box);
+                    else for (int i = first; i <= last; ++i) {
+                        const Aabb part = between(r, axis, from + span * (float(i) / kBins), from + span * (float(i + 1) / kBins));
+                        if (real(part)) bins[i].box.grow(part);
+                    }
                 }
+                sweep(space, bins, axis, from, span);
             }
         }
-
-        float leafCost = static_cast<float>(count) * bounds.area();
-        if (bestAxis < 0 || bestCost >= leafCost) {
-            node.leftOrFirst = first;
-            node.count = count;
-            return;
+        const bool cuts = space.axis >= 0 && space.cost < object.cost && space.more <= spare;
+        const Best& best = cuts ? space : object;
+        if (best.axis < 0 || (count <= 4 && kStep * bounds.area() + best.cost >= count * bounds.area())) {
+            if (count <= 8 || best.axis < 0) return leaf();
         }
 
-        auto midIt = std::partition(buildInfo.begin() + first, buildInfo.begin() + first + count,
-                                    [&](const TriBuild& tb) { return tb.centroid[bestAxis] < bestSplit; });
-        uint32_t leftCnt = static_cast<uint32_t>(midIt - (buildInfo.begin() + first));
-        if (leftCnt == 0 || leftCnt == count) {
-            leftCnt = count / 2;
+        std::vector<TriBuild> left, right;
+        if (cuts) {
+            for (const auto& r : refs) {
+                const float lo = r.box.mn[best.axis], hi = r.box.mx[best.axis];
+                if (rawTris[r.srcIdx].clear == 1.0f || hi <= best.at || lo >= best.at) {
+                    (hi <= best.at || (lo < best.at && r.centroid[best.axis] < best.at) ? left : right).push_back(r);
+                    continue;
+                }
+                TriBuild a = r, b = r;
+                a.box = between(r, best.axis, lo, best.at);
+                b.box = between(r, best.axis, best.at, hi);
+                const bool isA = real(a.box), isB = real(b.box);
+                if (isA) left.push_back(a);
+                if (isB) right.push_back(b);
+                if (!isA && !isB) left.push_back(r);
+            }
+        } else {
+            for (const auto& r : refs) (r.centroid[best.axis] < best.at ? left : right).push_back(r);
         }
+        if (left.empty() || right.empty() || left.size() + right.size() > count + spare) {
+            left.assign(refs.begin(), refs.begin() + count / 2);
+            right.assign(refs.begin() + count / 2, refs.end());
+        }
+        spare -= left.size() + right.size() - count;
+        std::vector<TriBuild>().swap(refs);
 
         uint32_t leftChild = static_cast<uint32_t>(nodes.size());
         nodes.emplace_back();
@@ -216,16 +290,14 @@ void SceneBvh::build(const LoadedScene& scene, const Mat4& assembly, const std::
         nodes[nodeIdx].leftOrFirst = leftChild;
         nodes[nodeIdx].count = 0;
 
-        self(self, leftChild, first, leftCnt, depth + 1);
-        self(self, leftChild + 1, first + leftCnt, count - leftCnt, depth + 1);
+        self(self, leftChild, std::move(left), depth + 1);
+        self(self, leftChild + 1, std::move(right), depth + 1);
     };
 
-    subdivide(subdivide, 0, 0, static_cast<uint32_t>(buildInfo.size()), 0);
+    subdivide(subdivide, 0, std::move(buildInfo), 0);
 
-    triangles.resize(buildInfo.size());
-    for (size_t i = 0; i < buildInfo.size(); ++i) {
-        triangles[i] = rawTris[buildInfo[i].srcIdx];
-    }
+    triangles.resize(order.size());
+    for (size_t i = 0; i < order.size(); ++i) triangles[i] = rawTris[order[i]];
 }
 
 RayHit SceneBvh::intersect(const Vec3& origin, const Vec3& dir, float tMin, float tMax, uint32_t hidden) const {

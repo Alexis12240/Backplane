@@ -507,8 +507,9 @@ class Filming {
         if (on() || !(in >> seconds) || !(seconds > 0.0f) || !std::getline(in >> std::ws, file) || file.empty()) return true;
         mFile = std::filesystem::u8path(file);
         std::string why;
-        mMovie = Movie::open(mFile, kWidth, kHeight, kFps, why);
-        if (!mMovie) {
+        auto movie = Movie::open(mFile, kWidth, kHeight, kFps, why);
+        if (movie) mMovie = std::make_unique<MovieQueue>(std::move(movie), size_t(kWidth) * kHeight * 4);
+        else {
             std::cout << "film failed " << why << std::endl;
             return true;
         }
@@ -537,7 +538,7 @@ class Filming {
         // It is hot for the last sixth, to be looked at.
         if (renderer.heat().warms()) renderer.heat().setWay(std::min(1.0f, 1.2f * float(mShot) / float(mTotal)));
         if (!renderer.renderStill(ctx, cam, mRs, kWidth, kHeight, mSamples, mPicture)) return end(renderer, "failed picture");
-        if (!mMovie->add(mPicture.data())) return end(renderer, "failed encoder");
+        if (!mMovie->add(mPicture)) return end(renderer, "failed encoder");
         std::cout << "film " << ++mShot << ' ' << mTotal << std::endl;
         if (mShot < mTotal) return true;
         return end(renderer, mMovie->close() ? "ok" : "failed encoder");
@@ -557,7 +558,7 @@ class Filming {
     }
 
   private:
-    std::unique_ptr<Movie> mMovie;
+    std::unique_ptr<MovieQueue> mMovie;
     std::filesystem::path mFile;
     std::vector<uint8_t> mPicture;
     CameraState mCam;
@@ -576,6 +577,9 @@ class Playing {
     bool saving() const { return mMovie != nullptr; }
     float share() const { return mShots ? std::min(1.0f, mAt / mShots->seconds()) : 1.0f; }
     static constexpr uint32_t kFinest = 8; // samples of a saved picture
+    // A saved film is traced like a finished picture instead of drawn, `samples` new ones a picture (0: as many as suits the computer),
+    // unless its script builds the board, for the tracer has it only whole.
+    void trace(int samples) { mTrace = samples > 0 ? uint32_t(samples) : bySoftware() ? 2u : 4u; }
 
     // Says `play began SECONDS` or `play failed WHY`.
     bool begin(DeferredRenderer& renderer, const SceneManifest& manifest, const std::filesystem::path& script,
@@ -596,8 +600,9 @@ class Playing {
             mPart = save;
             mPart.replace_filename("." + save.stem().string() + ".part.mp4"); // seen under its name when it is whole
             std::string why;
-            mMovie = Movie::open(mPart, mWidth, mHeight, kFps, why);
-            if (!mMovie) {
+            auto movie = Movie::open(mPart, mWidth, mHeight, kFps, why);
+            if (movie) mMovie = std::make_unique<MovieQueue>(std::move(movie), size_t(mWidth) * mHeight * 4);
+            else {
                 mShots.reset();
                 std::cout << "play failed " << why << std::endl;
                 return false;
@@ -639,9 +644,11 @@ class Playing {
             return end(ctx, renderer, whole && !failed ? "ok" : "failed encoder");
         }
         renderer.resize(ctx, mWidth, mHeight);
-        for (uint32_t i = 1; i <= samples; ++i) renderer.renderSample(ctx, cam, rs, renderer.offscreenView(), i == samples);
-        const auto picture = renderer.readOffscreen(ctx);
-        if (!mMovie->add(picture.data())) return end(ctx, renderer, "failed encoder");
+        if (mTrace && !mShots->builds()) {
+            static const bool alone = std::getenv("SEXCRANDR_ALONE") != nullptr; // to compare: nothing from the pictures before
+            if (!renderer.renderTraced(ctx, cam, rs, mTrace, alone || !bySoftware(), alone)) return end(ctx, renderer, "failed picture");
+        } else for (uint32_t i = 1; i <= samples; ++i) renderer.renderSample(ctx, cam, rs, renderer.offscreenView(), i == samples);
+        if (!mMovie->add(renderer.readOffscreen(ctx))) return end(ctx, renderer, "failed encoder");
         ++mShot;
         if (mShot % kFps == 0) std::cout << "play " << int(100.0f * share()) << std::endl;
         return true;
@@ -665,8 +672,9 @@ class Playing {
 
   private:
     std::optional<Shots> mShots;
-    std::unique_ptr<Movie> mMovie;
+    std::unique_ptr<MovieQueue> mMovie;
     std::filesystem::path mFile, mPart;
+    uint32_t mTrace = 0;
     uint32_t mWidth = Filming::kWidth, mHeight = Filming::kHeight;
     float mAt = 0.0f;
     int mShot = 0;
@@ -1206,6 +1214,7 @@ int main(int argc, char** argv) {
                 cam.fstop = s.value("aperture", 18.0f);
                 cam.dofEnabled = cli.dof;
                 Playing playing;
+                if (flagPathtrace) playing.trace(cli.samples);
                 if (!playing.begin(renderer, manifest, playFile, saveFile, uint32_t(cli.width), uint32_t(cli.height))) return 6;
                 const RenderSettings rs = settingsFromJson(s, schema, manifest, assetsDir, ctx, renderer);
                 while (playing.step(ctx, renderer, cam, rs)) {}
@@ -1445,6 +1454,7 @@ int main(int argc, char** argv) {
         if (!playFile.empty()) {
             if (fullscreen) SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP);
             s["hud"] = s["inspector"] = false;
+            if (flagPathtrace) playing.trace(cli.samples);
             playing.begin(renderer, manifest, playFile, saveFile, uint32_t(cli.width), uint32_t(cli.height));
         }
         uint32_t playSamples = kMovingSamples;

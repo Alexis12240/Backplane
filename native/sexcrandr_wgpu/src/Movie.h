@@ -1,5 +1,11 @@
 #pragma once
 
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include <vector>
+
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -25,6 +31,27 @@ class Movie {
     static uint32_t rate(uint32_t width, uint32_t height, uint32_t fps) {
         return static_cast<uint32_t>(uint64_t(width) * height * fps / 4);
     }
+};
+
+// Writes a film on a thread of its own, so the next picture is drawn while the last one is written. Two may wait: more would only fill the
+// memory where the writer is the slower one.
+class MovieQueue {
+  public:
+    MovieQueue(std::unique_ptr<Movie> movie, size_t bytes);
+    ~MovieQueue();
+    // False once a picture before could not be written.
+    bool add(std::vector<uint8_t> rgba);
+    // Waits for the last picture. Whether the file is whole.
+    bool close();
+
+  private:
+    std::unique_ptr<Movie> mMovie;
+    size_t mBytes;
+    std::mutex mLock;
+    std::condition_variable mTurn;
+    std::deque<std::vector<uint8_t>> mWaiting;
+    bool mEnd = false, mFailed = false, mDrop = false;
+    std::thread mWriter;
 };
 
 } // namespace sexcrandr::wgpu_app

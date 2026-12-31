@@ -330,6 +330,7 @@ void WgpuContext::shutdown() {
     gClosing = true;
     if (surface) { wgpuSurfaceUnconfigure(surface); wgpuSurfaceRelease(surface); surface = nullptr; }
     if (mReadback) { wgpuBufferRelease(mReadback); mReadback = nullptr; mReadbackBytes = 0; }
+    if (mGrainy) { wgpuBufferRelease(mGrainy); mGrainy = nullptr; mGrainyBytes = 0; }
     if (queue) { wgpuQueueRelease(queue); queue = nullptr; }
     if (device) { wgpuDeviceRelease(device); device = nullptr; }
     if (adapter) { wgpuAdapterRelease(adapter); adapter = nullptr; }
@@ -756,6 +757,105 @@ bool WgpuContext::denoiseOidn(std::vector<float>& beautyRgb, const std::vector<f
     }
 #else
     (void)beautyRgb; (void)albedoRgb; (void)normalRgb; (void)w; (void)h;
+    return false;
+#endif
+}
+
+bool WgpuContext::denoiseInto(const std::array<WGPUTexture, 3>& from, WGPUTexture to, uint32_t w, uint32_t h, bool finest) const {
+#ifdef SEXCRANDR_HAS_OIDN
+#ifndef _WIN32
+    setenv("HWLOC_HIDE_ERRORS", "2", 0);
+#endif
+    const uint32_t row = (w * 16 + 255u) & ~255u, rowOut = (w * 8 + 255u) & ~255u;
+    const size_t one = static_cast<size_t>(row) * h, all = one * from.size(), clean = static_cast<size_t>(rowOut) * h;
+    if (mGrainyBytes != all) {
+        if (mGrainy) wgpuBufferRelease(mGrainy);
+        WGPUBufferDescriptor bd{};
+        bd.size = all;
+        bd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+        mGrainy = wgpuDeviceCreateBuffer(device, &bd);
+        mGrainyBytes = all;
+    }
+    const WGPUExtent3D ext{w, h, 1};
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(device, nullptr);
+    for (size_t i = 0; i < from.size(); ++i) {
+        WGPUTexelCopyTextureInfo src{};
+        src.texture = from[i];
+        src.aspect = WGPUTextureAspect_All;
+        WGPUTexelCopyBufferInfo dst{};
+        dst.buffer = mGrainy;
+        dst.layout = {one * i, row, h};
+        wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &ext);
+    }
+    WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
+    wgpuQueueSubmit(queue, 1, &cb);
+    wgpuCommandBufferRelease(cb);
+    wgpuCommandEncoderRelease(enc);
+    struct MapWait { bool done = false; WGPUMapAsyncStatus status = WGPUMapAsyncStatus_Error; } mw;
+    WGPUBufferMapCallbackInfo mcb{};
+    mcb.mode = WGPUCallbackMode_AllowSpontaneous;
+    mcb.callback = [](WGPUMapAsyncStatus st, WGPUStringView, void* ud1, void*) {
+        auto* m = static_cast<MapWait*>(ud1);
+        m->status = st;
+        m->done = true;
+    };
+    mcb.userdata1 = &mw;
+    wgpuBufferMapAsync(mGrainy, WGPUMapMode_Read, 0, all, mcb);
+    while (!mw.done) wgpuDevicePoll(device, true, nullptr);
+    if (mw.status != WGPUMapAsyncStatus_Success) return false;
+    const void* mapped = wgpuBufferGetConstMappedRange(mGrainy, 0, all);
+    struct Unmap { WGPUBuffer b; ~Unmap() { if (b) wgpuBufferUnmap(b); } } unmap{mGrainy};
+    try {
+        struct Kept {
+            oidn::DeviceRef dev;
+            oidn::FilterRef filter;
+            oidn::BufferRef in, out;
+            uint32_t w = 0, h = 0;
+            bool finest = false;
+            std::vector<uint8_t> clean;
+        };
+        static Kept k;
+        if (!k.dev) {
+            k.dev = oidn::newDevice(oidn::DeviceType::Default);
+            k.dev.commit();
+        }
+        if (!k.filter || k.w != w || k.h != h || k.finest != finest) {
+            k.in = k.dev.newBuffer(all);
+            k.out = k.dev.newBuffer(clean);
+            k.clean.assign(clean, 0);
+            for (size_t i = 6; i < clean; i += 8) k.clean[i + 1] = 0x3c; // opaque: the denoiser leaves the fourth number as it is
+            k.out.write(0, clean, k.clean.data());
+            k.filter = k.dev.newFilter("RT");
+            const char* names[] = {"color", "albedo", "normal"};
+            for (size_t i = 0; i < 3; ++i) k.filter.setImage(names[i], k.in, oidn::Format::Float3, w, h, one * i, 16, row);
+            k.filter.setImage("output", k.out, oidn::Format::Half3, w, h, 0, 8, rowOut);
+            k.filter.set("hdr", true);
+            k.filter.set("cleanAux", true);
+            k.filter.set("quality", finest ? oidn::Quality::High : oidn::Quality::Fast);
+            k.filter.commit();
+            k.w = w; k.h = h;
+            k.finest = finest;
+        }
+        k.in.write(0, all, mapped);
+        k.filter.execute();
+        const char* err = nullptr;
+        if (k.dev.getError(err) != oidn::Error::None) {
+            std::cerr << "[OIDN] Error: " << (err ? err : "unknown") << "\n";
+            k = Kept{};
+            return false;
+        }
+        k.out.read(0, clean, k.clean.data());
+        WGPUTexelCopyTextureInfo dst{};
+        dst.texture = to;
+        dst.aspect = WGPUTextureAspect_All;
+        const WGPUTexelCopyBufferLayout layout{0, rowOut, h};
+        wgpuQueueWriteTexture(queue, &dst, k.clean.data(), clean, &layout, &ext);
+        return true;
+    } catch (...) {
+        return false;
+    }
+#else
+    (void)from; (void)to; (void)w; (void)h; (void)finest;
     return false;
 #endif
 }
