@@ -46,7 +46,7 @@ inline bool intersectAabb(const Vec3& orig, const Vec3& invDir, const float bmin
 
 } // namespace
 
-void SceneBvh::build(const LoadedScene& scene, const Mat4& assembly, const std::vector<Moved>& moved) {
+void SceneBvh::build(const LoadedScene& scene, const Mat4& assembly, const std::vector<Moved>& moved, bool split) {
     nodes.clear();
     triangles.clear();
     materials.clear();
@@ -129,7 +129,7 @@ void SceneBvh::build(const LoadedScene& scene, const Mat4& assembly, const std::
     // A board is long thin triangles that lie across one another's boxes, so a triangle may stand in both halves of a split, each with
     // the box of its part there (Stich, Friedrich, Dietrich: Spatial Splits in Bounding Volume Hierarchies, HPG 2009). One that a shadow ray
     // goes through and is tinted by stays whole, or it would count twice.
-    size_t spare = rawTris.size() / 2; // how many more there may be for it
+    size_t spare = split ? rawTris.size() / 2 : 0; // how many more there may be for it
     nodes.reserve((rawTris.size() + spare) * 2);
     nodes.emplace_back(); // root = 0
     std::vector<uint32_t> order; // the triangles as the leaves have them

@@ -336,6 +336,9 @@ class DeferredRenderer {
     WGPUBindGroup mShadowBG = nullptr;
     WGPUBindGroup mFrameBG = nullptr;
     WGPUBindGroup mLightBG = nullptr;
+#ifdef SEXCRANDR_RAYS
+    BpRays mRays = nullptr; // the triangles as the card's ray tracing cores have them
+#endif
     WGPUBindGroup mPtBG0 = nullptr;
     WGPUBindGroup mPtBG1 = nullptr;
     WGPUBindGroup mAccumBG[2] = {nullptr, nullptr};

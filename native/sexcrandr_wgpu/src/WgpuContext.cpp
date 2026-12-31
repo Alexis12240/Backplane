@@ -208,6 +208,7 @@ bool WgpuContext::init(SDL_Window* window, int width, int height, bool headless)
 
     const char* swEnv = std::getenv("SEXCRANDR_SOFTWARE");
     bool wantSoftware = swEnv && swEnv[0] != '\0' && std::string_view(swEnv) != "0";
+    bool tree = false;
     auto requestDevice = [&](WGPUAdapter ad) -> WGPUDevice {
         WGPULimits supportedLimits{};
         wgpuAdapterGetLimits(ad, &supportedLimits);
@@ -223,6 +224,19 @@ bool WgpuContext::init(SDL_Window* window, int width, int height, bool headless)
         if (wgpuAdapterHasFeature(ad, WGPUFeatureName_Float32Filterable)) {
             features.push_back(WGPUFeatureName_Float32Filterable);
         }
+
+#ifdef SEXCRANDR_RAYS
+        // The ray tracing cores. Of a card that has them only through Direct3D 12 they are left alone: nobody has tried that here.
+        // A processor has none, and its own version of them is asked for by name.
+        const char* cores = std::getenv("SEXCRANDR_RAYS");
+        WGPUAdapterInfo card{};
+        if (wgpuAdapterGetInfo(ad, &card) == WGPUStatus_Success) {
+            rays = !tree && wgpuAdapterHasFeature(ad, static_cast<WGPUFeatureName>(WGPUNativeFeature_RayQuery)) && card.backendType == WGPUBackendType_Vulkan &&
+                   (cores ? *cores == '1' : card.adapterType != WGPUAdapterType_CPU);
+            wgpuAdapterInfoFreeMembers(card);
+        }
+        if (rays) features.push_back(static_cast<WGPUFeatureName>(WGPUNativeFeature_RayQuery));
+#endif
 
         struct DeviceWait {
             WGPUDevice device = nullptr;
@@ -270,6 +284,11 @@ bool WgpuContext::init(SDL_Window* window, int width, int height, bool headless)
         adapter = requestAdapter(t.power, t.software);
         if (!adapter) continue;
         device = requestDevice(adapter);
+        if (!device && rays) { // as it was before the cores were used
+            tree = true;
+            device = requestDevice(adapter);
+            tree = false;
+        }
         if (device) break;
         wgpuAdapterRelease(adapter);
         adapter = nullptr;
@@ -287,6 +306,7 @@ bool WgpuContext::init(SDL_Window* window, int width, int height, bool headless)
                            : info.adapterType == WGPUAdapterType_CPU ? "cpu" : "other";
         std::cout << "[sexcrandr_wgpu] Adapter: " << adapterName;
         if (*api) std::cout << " (" << api << ")";
+        if (rays) std::cout << ", ray tracing cores";
         std::cout << std::endl;
         // for the app that shows this window: what draws, tab separated (native/gpui/src/viewers/studio.rs)
         if (std::getenv("BACKPLANE_SEXCRANDR_EMBED")) std::cout << "gpu " << kind << '\t' << api << '\t' << adapterName << std::endl;
@@ -347,13 +367,13 @@ WGPUShaderModule WgpuContext::createShaderModule(const std::string& wgslSource, 
     return wgpuDeviceCreateShaderModule(device, &desc);
 }
 
-WGPUShaderModule WgpuContext::loadShaderFile(const std::filesystem::path& path, const std::filesystem::path& pre) const {
+WGPUShaderModule WgpuContext::loadShaderFile(const std::filesystem::path& path, const std::vector<std::filesystem::path>& pre) const {
     std::ifstream f(path);
     if (!f) throw std::runtime_error("Cannot open WGSL shader: " + path.string());
     std::ostringstream ss;
-    if (!pre.empty()) {
-        std::ifstream q(pre);
-        if (!q) throw std::runtime_error("Cannot open WGSL shader: " + pre.string());
+    for (const auto& part : pre) {
+        std::ifstream q(part);
+        if (!q) throw std::runtime_error("Cannot open WGSL shader: " + part.string());
         ss << q.rdbuf();
     }
     ss << f.rdbuf();

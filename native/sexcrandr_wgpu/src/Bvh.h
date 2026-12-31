@@ -58,7 +58,8 @@ class SceneBvh {
     // Build binned-SAH BVH2 in world space (after applying `assembly` matrix to all scene vertices).
     // `moved`: where each of the scene's moving pieces is: the point it turns about, how far (radians), and the way it is off its place.
     struct Moved { Vec3 about, off; float turn = 0; };
-    void build(const LoadedScene& scene, const Mat4& assembly, const std::vector<Moved>& moved = {});
+    // `split`: a triangle may stand in more than one leaf, which is quicker to search. Without it each is there once.
+    void build(const LoadedScene& scene, const Mat4& assembly, const std::vector<Moved>& moved = {}, bool split = true);
 
     // Fast CPU raycast (used for exact subject-aware 3D autofocus & component picking).
     RayHit intersect(const Vec3& origin, const Vec3& dir, float tMin = 1e-4f, float tMax = 1e30f, uint32_t hidden = 0) const;

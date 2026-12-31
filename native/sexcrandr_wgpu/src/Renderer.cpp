@@ -371,7 +371,7 @@ void DeferredRenderer::createPipelines(const WgpuContext& ctx, const std::filesy
         WGPUPipelineLayoutDescriptor pld{}; pld.bindGroupLayoutCount = 3; pld.bindGroupLayouts = bgls;
         WGPUPipelineLayout pl = wgpuDeviceCreatePipelineLayout(ctx.device, &pld);
 
-        WGPUShaderModule mod = ctx.loadShaderFile(shadersDir / "gbuffer.wgsl", shadersDir / "field.wgsl");
+        WGPUShaderModule mod = ctx.loadShaderFile(shadersDir / "gbuffer.wgsl", {shadersDir / "field.wgsl"});
 
         WGPUVertexAttribute attrs[4]{};
         attrs[0].format = WGPUVertexFormat_Float32x3; attrs[0].offset = offsetof(GpuVertex, pos);     attrs[0].shaderLocation = 0;
@@ -552,7 +552,10 @@ void DeferredRenderer::createTracePipeline(const WgpuContext& ctx) {
             e0[i].binding = i;
         }
         WGPUBindGroupLayoutDescriptor d0{}; d0.entryCount = 21; d0.entries = e0;
-        mPtBGL0 = wgpuDeviceCreateBindGroupLayout(ctx.device, &d0);
+#ifdef SEXCRANDR_RAYS
+        if (ctx.rays) mPtBGL0 = bpRaysBindGroupLayout(ctx.device, &d0, 21);
+#endif
+        if (!mPtBGL0) mPtBGL0 = wgpuDeviceCreateBindGroupLayout(ctx.device, &d0);
 
         WGPUBindGroupLayoutEntry e1[3]{};
         for (int i = 0; i < 3; ++i) {
@@ -568,7 +571,8 @@ void DeferredRenderer::createTracePipeline(const WgpuContext& ctx) {
         WGPUBindGroupLayout bgls[3] = {mPtBGL0, mPtBGL1, mHeat.mapLayout(ctx)};
         WGPUPipelineLayoutDescriptor pld{}; pld.bindGroupLayoutCount = 3; pld.bindGroupLayouts = bgls;
         WGPUPipelineLayout pl = wgpuDeviceCreatePipelineLayout(ctx.device, &pld);
-        WGPUShaderModule mod = ctx.loadShaderFile(shadersDir / "pathtrace.wgsl", shadersDir / "field.wgsl");
+        WGPUShaderModule mod = 
+            ctx.loadShaderFile(shadersDir / "pathtrace.wgsl", {shadersDir / (ctx.rays ? "rays.wgsl" : "tree.wgsl"), shadersDir / "field.wgsl"});
 
         WGPUComputePipelineDescriptor cpd{};
         cpd.label = wgpuStr("pathtrace_pipe");
@@ -919,10 +923,10 @@ bool DeferredRenderer::pollBvh(const WgpuContext& ctx, bool flipBack) {
     }
     mPendingFlip = int(flipBack);
     mPendingPosed = mPosed;
-    mPending = std::async(std::launch::async, [this, matrix = assemblyMatrix(flipBack), moved = mMoved] {
+    mPending = std::async(std::launch::async, [this, matrix = assemblyMatrix(flipBack), moved = mMoved, split = !ctx.rays] {
         givesWay();
         SceneBvh result;
-        result.build(mScene, matrix, moved);
+        result.build(mScene, matrix, moved, split);
         return result;
     });
     return false;
@@ -939,7 +943,7 @@ void DeferredRenderer::ensureBvhForFlip(const WgpuContext& ctx, bool flipBack, b
     if (begun)
         mBvh = mPending.get();
     else
-        mBvh.build(mScene, assemblyMatrix(flipBack), mMoved);
+        mBvh.build(mScene, assemblyMatrix(flipBack), mMoved, !ctx.rays);
     createBvhGpuBuffers(ctx);
 }
 
@@ -961,17 +965,53 @@ void DeferredRenderer::createBvhGpuBuffers(const WgpuContext& ctx) {
         rebuildPathTraceBindGroups(ctx);
         return;
     }
-    if (!mBvh.nodes.empty()) {
-        mBvhNodeBuf = ctx.createBuffer(mBvh.nodes.data(), mBvh.nodes.size() * sizeof(GpuBvhNode),
+    const GpuBvhNode* nodes = mBvh.nodes.data();
+    size_t nodeCount = mBvh.nodes.size();
+    const std::vector<GpuBvhTri>* triangles = &mBvh.triangles;
+#ifdef SEXCRANDR_RAYS
+    if (mRays) { bpRaysRelease(mRays); mRays = nullptr; }
+    GpuBvhNode root{};
+    std::vector<GpuBvhTri> lots;
+    if (ctx.rays && !mBvh.nodes.empty()) {
+        // As rays.wgsl has them: the triangles that stop every ray, then the others. Neither lot may be empty, so each begins with one that nothing meets.
+        lots.reserve(mBvh.triangles.size() + 2);
+        lots.push_back({});
+        for (const auto& tri : mBvh.triangles) if (tri.clear < 0.5f) lots.push_back(tri);
+        root = mBvh.nodes[0];
+        root.leftOrFirst = uint32_t(lots.size());
+        lots.push_back({});
+        for (const auto& tri : mBvh.triangles) if (tri.clear >= 0.5f) lots.push_back(tri);
+        std::vector<Vec3> corners;
+        corners.reserve(lots.size() * 3);
+        for (const auto& tri : lots) {
+            const Vec3 at{tri.v0[0], tri.v0[1], tri.v0[2]};
+            corners.insert(corners.end(), {at, at + Vec3{tri.e1[0], tri.e1[1], tri.e1[2]}, at + Vec3{tri.e2[0], tri.e2[1], tri.e2[2]}});
+        }
+        static_assert(sizeof(Vec3) == 12);
+        WGPUBuffer buffer = ctx.createBuffer(corners.data(), corners.size() * sizeof(Vec3), BpRaysVertices, "ray_corners");
+        mRays = bpRaysCreate(ctx.device, buffer, root.leftOrFirst * 3, uint32_t(corners.size()) - root.leftOrFirst * 3);
+        wgpuBufferRelease(buffer);
+        if (!mRays) {
+            std::cerr << "[sexcrandr] the card would not take the board for its ray tracing cores, retaining raster preview\n";
+            rebuildPathTraceBindGroups(ctx);
+            return;
+        }
+        nodes = &root;
+        nodeCount = 1;
+        triangles = &lots;
+    }
+#endif
+    if (nodeCount) {
+        mBvhNodeBuf = ctx.createBuffer(nodes, nodeCount * sizeof(GpuBvhNode),
                                        WGPUBufferUsage_Storage, "bvh_nodes");
     }
-    if (!mBvh.triangles.empty()) {
-        const size_t count = std::min(mBvh.triangles.size(), capacity);
-        mBvhTriBuf = ctx.createBuffer(mBvh.triangles.data(), count * sizeof(GpuBvhTri),
+    if (!triangles->empty()) {
+        const size_t count = std::min(triangles->size(), capacity);
+        mBvhTriBuf = ctx.createBuffer(triangles->data(), count * sizeof(GpuBvhTri),
                                       WGPUBufferUsage_Storage, "bvh_tris");
-        if (count < mBvh.triangles.size()) {
-            mBvhTriTail = ctx.createBuffer(mBvh.triangles.data() + count,
-                (mBvh.triangles.size() - count) * sizeof(GpuBvhTri),
+        if (count < triangles->size()) {
+            mBvhTriTail = ctx.createBuffer(triangles->data() + count,
+                (triangles->size() - count) * sizeof(GpuBvhTri),
                 WGPUBufferUsage_Storage, "bvh_tris_tail");
         }
     }
@@ -1149,7 +1189,10 @@ void DeferredRenderer::rebuildPathTraceBindGroups(const WgpuContext& ctx) {
     e0[19].binding = 19; e0[19].textureView = mBotLay.view ? mBotLay.view : mWhiteTex.view;
     WGPUBindGroupDescriptor bgd0{};
     bgd0.layout = mPtBGL0; bgd0.entryCount = 21; bgd0.entries = e0;
-    mPtBG0 = wgpuDeviceCreateBindGroup(ctx.device, &bgd0);
+#ifdef SEXCRANDR_RAYS
+    if (mRays) mPtBG0 = bpRaysBindGroup(ctx.device, &bgd0, 21, mRays);
+#endif
+    if (!mPtBG0) mPtBG0 = wgpuDeviceCreateBindGroup(ctx.device, &bgd0);
 
     WGPUBindGroupEntry e1[3]{};
     e1[0].binding = 0; e1[0].textureView = mHdrCurrent.view;
@@ -2203,6 +2246,9 @@ void DeferredRenderer::shutdown() {
     auto relBG = [](WGPUBindGroup& g) { if (g) { wgpuBindGroupRelease(g); g = nullptr; } };
     relBG(mShadowBG); relBG(mFrameBG); relBG(mLightBG); relBG(mSlateMatBG);
     relBG(mPtBG0); relBG(mPtBG1);
+#ifdef SEXCRANDR_RAYS
+    if (mRays) { bpRaysRelease(mRays); mRays = nullptr; }
+#endif
     relBG(mAccumBG[0]); relBG(mAccumBG[1]);
     relBG(mAovAlbedoAccumBG[0]); relBG(mAovAlbedoAccumBG[1]);
     relBG(mAovNormalAccumBG[0]); relBG(mAovNormalAccumBG[1]);

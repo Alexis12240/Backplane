@@ -2,6 +2,10 @@
 
 #include <webgpu/webgpu.h>
 #include <webgpu/wgpu.h>
+#if __has_include(<bp_rays.h>)
+#include <bp_rays.h>
+#define SEXCRANDR_RAYS 1
+#endif
 
 #include <array>
 #include <cstdint>
@@ -49,8 +53,8 @@ class WgpuContext {
     void shutdown();
 
     WGPUShaderModule createShaderModule(const std::string& wgslSource, const char* label = nullptr) const;
-    // `pre`: a file of its own that goes in front of it, for what more than one shader calls.
-    WGPUShaderModule loadShaderFile(const std::filesystem::path& path, const std::filesystem::path& pre = {}) const;
+    // `pre`: files of their own that go in front of it, for what more than one shader calls.
+    WGPUShaderModule loadShaderFile(const std::filesystem::path& path, const std::vector<std::filesystem::path>& pre = {}) const;
 
     // Upload RGBA8 texture with full mipmap chain (box-filtered in linear space for sRGB textures).
     GpuTexture createTextureRGBA8(const uint8_t* rgba, uint32_t w, uint32_t h, bool srgb,
@@ -83,6 +87,7 @@ class WgpuContext {
     WGPUInstance instance = nullptr;
     WGPUAdapter adapter = nullptr;
     WGPUDevice device = nullptr;
+    bool rays = false; // the card finds what a ray meets by itself (bp_rays.h)
     WGPUQueue queue = nullptr;
     WGPUSurface surface = nullptr;
     WGPUTextureFormat surfaceFormat = WGPUTextureFormat_BGRA8Unorm;
