@@ -1,14 +1,31 @@
 name: front-try
+# Temporary: the part of the folder's test that works the board `boton`, over the folder of an earlier run (test/windows/try/again-from).
 on:
   push:
     branches: [sexyboard/plataformas]
-    paths: [.github/workflows/front-try.yml, test/windows/try/front.py]
-permissions: { contents: read }
+    paths: [test/windows/try/again-from]
+permissions: { contents: read, actions: read }
+defaults: { run: { shell: bash } }
 jobs:
-  front:
+  boton:
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 40
     steps:
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - run: python test/windows/try/front.py
+      - id: from
+        run: read -r id _ < test/windows/try/again-from; echo "id=$id" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: SexyBoard-Windows, path: SexyBoard-Windows, run-id: "${{ steps.from.outputs.id }}", github-token: "${{ github.token }}" }
+      - name: KiCad, as the person has it
+        run: |
+          choco install kicad -y --no-progress | tail -3
+          from=$(grep -oE 'const FROM: &str = "[^"]+"' native/host/src/kicad/install.rs | cut -d'"' -f2); cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o k.zip "https://$from/releases/download/backplane-kicad-v10.99.0-bp.10/backplane-kicad-windows-x86_64-10.99.0-bp.10.zip" && 7z x -y -obp10 k.zip > /dev/null; rm -f k.zip
+      - run: mkdir -p shots; export XDG_CONFIG_HOME="$RUNNER_TEMP/cfg"; WALK=walk-boton bash test/windows/try/check.sh SexyBoard-Windows shots
+      - if: always()
+        run: |
+          for f in shots/*.png; do
+            SexyBoard-Windows/app/sexcrandr-venv/Scripts/python.exe -I -c "import sys,io,base64; from PIL import Image; i=Image.open(sys.argv[1]).convert('RGB'); b=io.BytesIO(); i.save(b,'JPEG',quality=82); print('PIC',sys.argv[2]); print(base64.encodebytes(b.getvalue()).decode()); print('PICEND')" "$f" "$(basename "$f" .png)"
+          done

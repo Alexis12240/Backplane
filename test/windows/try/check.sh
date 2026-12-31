@@ -17,10 +17,10 @@ echo "hub.lock: $(cat datos/hub.lock)"
 port=$(awk '{print $2; exit}' datos/hub.lock); [ -n "$port" ] || fail "no hub"
 curl -fsS "http://127.0.0.1:$port/hello" | head -c 300 || fail "the hub does not answer"; echo
 sleep 15; shot 0-abre
-cp "$here/walk.json" walk.json; mkdir -p cfg/backplane-gpui; echo '{"lang":"es"}' > cfg/local.json
-BACKPLANE_GPUI_LOCAL=$(cygpath -w "$PWD/cfg/local.json") XDG_CONFIG_HOME=$(cygpath -w "$PWD/cfg") BACKPLANE_GPUI_SIZE=1600x950 app/sexcrandr-venv/Scripts/python.exe -I "$(cygpath -w "$here/first.py")" "$port" "$(cygpath -w "$shots")" || tail -20 first.log
+cp "$here/${WALK:-walk}.json" walk.json; mkdir -p cfg/backplane-gpui; echo '{"lang":"es"}' > cfg/local.json
+[ -n "${WALK:-}" ] || BACKPLANE_GPUI_LOCAL=$(cygpath -w "$PWD/cfg/local.json") XDG_CONFIG_HOME=$(cygpath -w "$PWD/cfg") BACKPLANE_GPUI_SIZE=1600x950 app/sexcrandr-venv/Scripts/python.exe -I "$(cygpath -w "$here/first.py")" "$port" "$(cygpath -w "$shots")" || tail -20 first.log
 BACKPLANE_GPUI_LOCAL=$(cygpath -w "$PWD/cfg/local.json") XDG_CONFIG_HOME=$(cygpath -w "$PWD/cfg") BACKPLANE_GPUI_SIZE=1600x950 \
-  BACKPLANE_STUDIO_TIMES=$(cygpath -w "$PWD/walk-3d.log") app/backplane-gpui.exe --url "ws://127.0.0.1:$port" --token-file "$(cygpath -w datos/token)" --theme dark --script walk.json --exit-after 1800 > client.log 2>&1 & c=$!
+  BACKPLANE_STUDIO_TIMES=$(cygpath -w "$PWD/walk-3d.log") app/backplane-gpui.exe --url "ws://127.0.0.1:$port" --token-file "$(cygpath -w datos/token)" --theme dark --script walk.json --exit-after 2400 > client.log 2>&1 & c=$!
 for m in $(grep -oE '"mark": *"[^"]+"' walk.json | cut -d'"' -f4); do
   for i in $(seq 420); do grep -q "\"$m\"" client.log && break; kill -0 $c 2>/dev/null || fail "the window closed before $m"; sleep 1; done
   [ "$m" = 5d-otra-vez ] || sleep 1
@@ -31,7 +31,8 @@ for m in $(grep -oE '"mark": *"[^"]+"' walk.json | cut -d'"' -f4); do
   case $m in 5a-arrastre) turn="15 in";; 5b-cerca) turn="25 out";; *) turn=;; esac   # the lamps, close and then far
   [ -z "$turn" ] || powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$here/wheel.ps1")" 1348 512 $turn
   case $m in
-    5h-piezas) echo "--- the parts by hand; $(live) simulating"; timeout 240 app/sexcrandr-venv/Scripts/python.exe -I -X utf8 "$(cygpath -w "$here/hands.py")" client.log "$(cygpath -w "$shots")" 2>&1;;
+    5h-piezas) for i in $(seq 120); do [ "$(grep -oE "the scene is here|first picture$" walk-3d.log | tail -1)" = "first picture" ] && break; sleep 2; done; sleep 3; shot 5h-0-listo
+      echo "--- the parts by hand; $(live) simulating"; tail -4 walk-3d.log; timeout 240 app/sexcrandr-venv/Scripts/python.exe -I -X utf8 "$(cygpath -w "$here/hands.py")" client.log "$(cygpath -w "$shots")" 2>&1;;
     5i-tomas) echo "--- shots played live"; grep -a '"power_live' client.log | tail -4 | cut -c1-300
       app/sexcrandr-venv/Scripts/python.exe -I app/sexcrandr-py/cli.py prepare --pcb "$(cygpath -w "$PWD/placa-boton/boton.kicad_pcb")" --kicad-cli "$(cygpath -w "$(ls -d "/c/Program Files/KiCad"/*/bin/kicad-cli.exe | tail -1)")" > boton.txt 2> boton-err.txt; echo "prepare: $?"
       b=$(app/sexcrandr-venv/Scripts/python.exe -I -c "import json; print(json.loads([x for x in open('boton.txt',encoding='utf-8') if x.startswith('{')][-1])['scene_json'])")
@@ -41,6 +42,7 @@ done
 echo "with another board in view: $(live) simulating"
 kill $c 2>/dev/null; sleep 8; echo "window closed: $(tasklist //FI 'IMAGENAME eq backplane-sexcrandr.exe' //NH | grep -c sexcrandr) renderer running"; grep -a "Adapter" client.log datos/hub.log | head -3
 echo "--- 3d.log"; cat walk-3d.log
+[ -z "${WALK:-}" ] || { grep -a "power_live\|SexyRendr" client.log | cut -c1-250; exit 0; }   # a short one: only its own part of the board
 echo "--- the renderer by hand"
 kc=$(ls -d "/c/Program Files/KiCad"/*/bin/kicad-cli.exe | tail -1)
 time timeout 400 app/sexcrandr-venv/Scripts/python.exe -I app/sexcrandr-py/cli.py prepare --pcb "$(cygpath -w "$PWD/placa-de-ejemplo/pic_programmer.kicad_pcb")" --kicad-cli "$(cygpath -w "$kc")" > prep.json 2> prep.txt; echo "prepare: $?"

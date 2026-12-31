@@ -95,7 +95,8 @@ jobs:
       - name: without a call this image's older SDK does not have (iOS 26.4, upstream's CarPlay page)
         if: matrix.os == 'macos-15-intel'
         run: |
-          sed -i '' '/if #available(iOS 26.4, \*), CPVoiceControlState/,/^        }$/d' mobile/ios/Backplane/CarPlayScene.swift; git diff --stat
+          sed -i '' '/if #available(iOS 26.4, \*), CPVoiceControlState/,/^        }$/d' mobile/ios/Backplane/CarPlayScene.swift
+          sed -i '' 's/allSatisfy { $0 == $1 || $0 == "•" || $1 == "•" }/allSatisfy { (x: Character, y: Character) -> Bool in x == y || x == "•" || y == "•" }/' mobile/ios/Backplane/SpokenAnswer.swift; git diff --stat
       - name: simulator build
         working-directory: mobile/ios
         run: |

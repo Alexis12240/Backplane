@@ -25,6 +25,40 @@ def front():
     return name.value
 
 
+def ways(pid):
+    """Temporary: what brings its window before the others, from outside of it."""
+    found, proc = [], ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+    def each(w, _):
+        who = ctypes.c_ulong()
+        user.GetWindowThreadProcessId(ctypes.c_void_p(w), ctypes.byref(who))
+        if who.value == pid and user.IsWindowVisible(ctypes.c_void_p(w)):
+            found.append(w)
+        return True
+
+    user.EnumWindows(proc(each), None)
+    user.GetForegroundWindow.restype = ctypes.c_void_p
+    for w in found:
+        h, name = ctypes.c_void_p(w), ctypes.create_unicode_buffer(99)
+        user.GetWindowTextW(h, name, 99)
+        print(f"  {name.value!r}: style {user.GetWindowLongW(h, -16) & 0xFFFFFFFF:x}, extended {user.GetWindowLongW(h, -20) & 0xFFFFFFFF:x}", flush=True)
+
+        def say(what, got=""):
+            time.sleep(0.7)
+            print(f"  {what} {got}: on top {front()!r}, in use {'it' if user.GetForegroundWindow() == w else 'another'}", flush=True)
+
+        def place(after):
+            return user.SetWindowPos(h, ctypes.c_void_p(after), 0, 0, 0, 0, 0x13)
+
+        say("topmost", place(-1)), say("no longer topmost", place(-2)), say("at the bottom", place(1))
+        say("SetForegroundWindow", user.SetForegroundWindow(h)), place(1)
+        me, it = ctypes.windll.kernel32.GetCurrentThreadId(), user.GetWindowThreadProcessId(ctypes.c_void_p(user.GetForegroundWindow()), None)
+        user.AttachThreadInput(me, it, True)
+        got = user.SetForegroundWindow(h)
+        user.AttachThreadInput(me, it, False)
+        say("joined", got)
+
+
 out = Path("tomas-canción").resolve()
 out.mkdir(exist_ok=True)
 film, script = out / "película.mp4", out / "guión.json"
@@ -47,6 +81,7 @@ for line in p.stdout:
     if line.startswith("play began"):
         time.sleep(4)
         print("in front:", front(), flush=True)
+        ways(p.pid)
         ImageGrab.grab().save(shots / "5i-1-tomas-en-vivo.png")
     if line.split()[1] in ("ok", "failed", "stopped"):
         break
