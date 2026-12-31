@@ -10,6 +10,8 @@ struct ShadowUniforms {
 @group(0) @binding(0) var<uniform> uShadow : ShadowUniforms;
 
 struct PartAt { foot : vec4<f32>, off : vec4<f32> }; // Renderer.h, mPartsBuf
+// A point of a part, or a way on it, turned with it about its own upright middle.
+fn turned(d : vec3<f32>, by : f32) -> vec3<f32> { return vec3<f32>(cos(by) * d.x + sin(by) * d.z, d.y, cos(by) * d.z - sin(by) * d.x); }
 @group(0) @binding(1) var<storage, read> uParts : array<PartAt>;
 
 struct VsIn {
@@ -25,7 +27,7 @@ struct VsOut {
 @vertex
 fn vs_main(v : VsIn) -> VsOut {
     let at = uParts[v.part];
-    let wp = (uShadow.model * vec4<f32>(at.foot.xyz + (v.pos - at.foot.xyz) * at.foot.w + at.off.xyz, 1.0)).xyz;
+    let wp = (uShadow.model * vec4<f32>(at.foot.xyz + turned(v.pos - at.foot.xyz, at.off.w) * at.foot.w + at.off.xyz, 1.0)).xyz;
     var out : VsOut;
     out.clipPos = uShadow.lightVP * vec4<f32>(wp, 1.0);
     out.worldPos = wp;

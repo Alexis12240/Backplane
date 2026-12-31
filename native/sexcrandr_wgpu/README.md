@@ -123,6 +123,8 @@ A renderer started with `--wait` draws a small made-up board once and throws the
 
 `look?` is answered with the seven numbers of the view on show.
 
+A part's run named `REF/cap` in `extras.parts` is the piece of it a hand moves (a button's cap, a potentiometer's dial); to everything else it is `REF`. `pose REF DOWN_MM TURN_DEG` puts it in and round from where its model has it. A copper picture with `live` and `acts` can be worked: `now {"nets": {NET: VOLTS}, "lights": {REF: 0..1}}` changes its colours and lights, and a press on one of its parts says `down REF`, `drag DX DY` and `up` in place of turning the view. With `--serve` the app asks with `hold X Y`, answered `down REF`, or `down` alone.
+
 `film SECONDS FILE` saves an MP4 of the board once around, from where the view stands (`src/Movie.h`: Media Foundation on Windows, AVFoundation on a Mac, the `ffmpeg` command elsewhere). Every picture is path traced and denoised like a saved one, 1920 x 1080, 30 a second, and a heat film runs along it. It answers `film N TOTAL`, then `film ok`, `film stopped` (after `film stop`, or when another board comes) or `film failed WHY`; a film that was not finished leaves no file. What is asked for meanwhile is done after it.
 
 `put KEY VALUE` sets a number of the panel where `set KEY 0|1` sets a switch: `hdri` (its place in the schema's list), `finish` (the same, with its tint, coat and roughness), `env`, `key`, `rotation`, `opacity`, and a cut: with `set clipX 1` (`Y` the depth, `Z` the height) what lies from `minX` to `maxX` percent of the assembly stays. The cut goes through the bodies, and its faces are filled with what they are made of (`shaders/cut.wgsl`).

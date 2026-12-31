@@ -46,7 +46,7 @@ inline bool intersectAabb(const Vec3& orig, const Vec3& invDir, const float bmin
 
 } // namespace
 
-void SceneBvh::build(const LoadedScene& scene, const Mat4& assembly) {
+void SceneBvh::build(const LoadedScene& scene, const Mat4& assembly, const std::vector<Moved>& moved) {
     nodes.clear();
     triangles.clear();
     materials.clear();
@@ -77,22 +77,28 @@ void SceneBvh::build(const LoadedScene& scene, const Mat4& assembly) {
             const auto& v0 = scene.vertices[scene.indices[sm.firstIndex + i]];
             const auto& v1 = scene.vertices[scene.indices[sm.firstIndex + i + 1]];
             const auto& v2 = scene.vertices[scene.indices[sm.firstIndex + i + 2]];
-            Vec3 p0 = assembly.transformPoint({v0.pos[0], v0.pos[1], v0.pos[2]});
-            Vec3 p1 = assembly.transformPoint({v1.pos[0], v1.pos[1], v1.pos[2]});
-            Vec3 p2 = assembly.transformPoint({v2.pos[0], v2.pos[1], v2.pos[2]});
+            const uint32_t index = sm.firstIndex + i;
+            while (run != scene.runs.end() && index >= run->firstIndex + run->indexCount) ++run;
+            const bool of = run != scene.runs.end() && index >= run->firstIndex;
+            const Moved* by = of && run->moves >= 0 && size_t(run->moves) < moved.size() ? &moved[run->moves] : nullptr;
+            auto turned = [&](Vec3 d) { // as gbuffer.wgsl does
+                const float c = std::cos(by->turn), n = std::sin(by->turn);
+                return Vec3{c * d.x + n * d.z, d.y, c * d.z - n * d.x};
+            };
+            auto place = [&](const float* p) {
+                const Vec3 at{p[0], p[1], p[2]};
+                return assembly.transformPoint(by ? by->about + turned(at - by->about) + by->off : at);
+            };
+            auto way = [&](const float* n) { const Vec3 d{n[0], n[1], n[2]}; return normalize(assembly.transformDir(by ? turned(d) : d)); };
+            Vec3 p0 = place(v0.pos), p1 = place(v1.pos), p2 = place(v2.pos);
             Vec3 e1 = p1 - p0;
             Vec3 e2 = p2 - p0;
             if (length(cross(e1, e2)) < 1e-13f) continue;
 
-            Vec3 n0 = normalize(assembly.transformDir({v0.normal[0], v0.normal[1], v0.normal[2]}));
-            Vec3 n1 = normalize(assembly.transformDir({v1.normal[0], v1.normal[1], v1.normal[2]}));
-            Vec3 n2 = normalize(assembly.transformDir({v2.normal[0], v2.normal[1], v2.normal[2]}));
-
-            const uint32_t index = sm.firstIndex + i;
-            while (run != scene.runs.end() && index >= run->firstIndex + run->indexCount) ++run;
+            Vec3 n0 = way(v0.normal), n1 = way(v1.normal), n2 = way(v2.normal);
 
             GpuBvhTri t{};
-            if (run != scene.runs.end() && index >= run->firstIndex) t.part = static_cast<float>(run->part + 1);
+            if (of) t.part = static_cast<float>(run->part + 1);
             t.v0[0] = p0.x; t.v0[1] = p0.y; t.v0[2] = p0.z; t.u0 = v0.uv[0];
             t.e1[0] = e1.x; t.e1[1] = e1.y; t.e1[2] = e1.z; t.v0_uv = v0.uv[1];
             t.e2[0] = e2.x; t.e2[1] = e2.y; t.e2[2] = e2.z; t.u1 = v1.uv[0];

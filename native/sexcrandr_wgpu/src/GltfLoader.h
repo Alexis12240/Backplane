@@ -75,6 +75,7 @@ struct PartRun {
     uint32_t part = 0; // index into LoadedScene::parts
     uint32_t firstIndex = 0;
     uint32_t indexCount = 0;
+    int32_t moves = -1; // index into LoadedScene::moving, -1: it stands still
 };
 
 struct LoadedScene {
@@ -84,6 +85,7 @@ struct LoadedScene {
     std::vector<LoadedSubmesh> submeshes;
     std::vector<EmbeddedImage> images;
     std::vector<std::string> parts; // their references
+    std::vector<uint32_t> moving;   // what a hand moves of a part (its run is called `SW1/cap`): whose each is, in `parts`
     std::vector<PartRun> runs;      // in the order of the indices
 
     // The picture of what is printed on the parts, -1 for none: the first that a part's material has.
