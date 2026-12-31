@@ -4,6 +4,7 @@
 #include "VecMath.h"
 #include "WgpuContext.h"
 
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #include <map>
@@ -59,6 +60,15 @@ struct CopperMap {
     enum Says : int { Nothing = 0, Named = 1, Past = 2, Fault = 3, Safe = 6 }; // (4 to 5 is how bright a lamp is, field.wgsl)
     std::map<std::string, int> says;
     std::map<std::string, float> lights; // how bright each lamp is, 0 to 1
+
+    // A circuit worked by hand while it runs (`mgmt.power.live`): the cells say whose they are, and the volts come after.
+    std::vector<uint8_t> whose;     // one more than the net's place in `nets`, 0 for none
+    std::vector<std::string> nets;
+    std::vector<float> ways;        // each net's place on the scale
+    float low = 0.0f, high = 1.0f;  // the volts at its two ends
+    std::vector<std::string> acts;  // the parts a hand works
+    // What the circuit does now: `{nets: {NAME: volts}, lights: {REF: 0..1}}`. False: nothing an eye would see has changed.
+    bool now(const Json& said);
 };
 
 // Gives the surfaces the colours of a simulation (field.wgsl, which the scene's own shaders are compiled with), and lays
@@ -88,6 +98,10 @@ class HeatLayer {
     bool warms() const { return mNow.warms; } // over time, which a map does not
     float way() const { return mNow.way; }
     void setWay(float way) { mNow.way = std::min(1.0f, std::max(0.0f, way)); mFresh = false; }
+    // The parts a hand works in what is shown, and what their circuit does now.
+    bool works() const { return !mNow.copper.acts.empty(); }
+    bool worked(const std::string& ref) const { const auto& a = mNow.copper.acts; return std::find(a.begin(), a.end(), ref) != a.end(); }
+    bool now(const Json& said) { if (!mNow.copper.now(said)) return false; mFresh = false; return true; }
     void setSmoke(bool on) { mSmoke = on; }
     void sceneChanged() { mNow.placed = mWas.placed = false; }
 
@@ -115,6 +129,7 @@ class HeatLayer {
         bool warms = false, placed = false;
         float way = 1.0f;
         std::vector<const HeatFilm::Part*> rows;
+        std::vector<const float*> bright; // of a circuit worked by hand, in the same way
         std::vector<const std::vector<float>*> lamps; // of a circuit's film, by their number in the grid
         uint32_t gridW = 1, gridH = 1;
         std::vector<float> grid; // which row (of copper: what the map says of the part) stands over each spot, on the front and then on the back; -1 for none

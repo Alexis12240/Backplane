@@ -158,6 +158,19 @@ CopperMap CopperMap::read(const std::filesystem::path& path) {
     const Json whole = readJson(path);
     const Json& doc = whole.contains("map") ? whole.at("map") : whole;
     CopperMap m;
+    if (doc.value("live", false)) {
+        const HeatFilm f = HeatFilm::read(path); // written the same way: one instant, of whose cells they are
+        m.x0 = f.x0; m.y0 = f.y0; m.pitch = f.pitch; m.nx = f.nx; m.ny = f.ny;
+        m.shades = f.shades; m.whose = f.steps; m.says = f.says;
+        m.nets = doc.at("nets").get<std::vector<std::string>>();
+        m.ways.assign(m.nets.size() + 1, 0.0f);
+        m.low = doc.at("range").at(0); m.high = std::max(m.low + 1e-6f, doc.at("range").at(1).get<float>());
+        for (const auto& lamp : doc.value("lamps", Json::array())) m.lights[lamp.at("ref").get<std::string>()] = 0.0f;
+        for (const auto& act : doc.value("acts", Json::array())) m.acts.push_back(act.at("ref"));
+        m.faces.resize(m.whose.size());
+        for (size_t i = 0; i < m.whose.size(); ++i) m.faces[i] = m.whose[i] && m.whose[i] <= m.nets.size() ? 0.0f : -1.0f;
+        return m;
+    }
     const Json& colors = doc.at("colors");
     m.shades = shadesOf(colors.is_object() ? colors.at("dark") : colors);
     const float last = std::max<float>(1.0f, float(m.shades.size() / 3 - 1));
@@ -227,6 +240,31 @@ CopperMap CopperMap::read(const std::filesystem::path& path) {
     return m;
 }
 
+bool CopperMap::now(const Json& said) {
+    if (whose.empty() || !said.is_object()) return false;
+    constexpr float kSeen = 0.004f; // a change under a step of a screen's 256
+    bool changed = false, copper = false;
+    const Json volts = said.value("nets", Json::object()), lit = said.value("lights", Json::object());
+    for (size_t i = 0; i < nets.size(); ++i) {
+        const auto v = volts.find(nets[i]);
+        if (v == volts.end() || !v->is_number()) continue;
+        const float way = std::clamp((v->get<float>() - low) / (high - low), 0.0f, 1.0f);
+        if (std::fabs(way - ways[i + 1]) < kSeen) continue;
+        ways[i + 1] = way;
+        copper = true;
+    }
+    if (copper) for (size_t i = 0; i < faces.size(); ++i) if (faces[i] >= 0.0f) faces[i] = ways[whose[i]];
+    for (auto& [ref, level] : lights) {
+        const auto v = lit.find(ref);
+        if (v == lit.end() || !v->is_number()) continue;
+        const float to = std::clamp(v->get<float>(), 0.0f, 1.0f);
+        if (std::fabs(to - level) < kSeen && (to > 0.0f) == (level > 0.0f)) continue;
+        level = to;
+        changed = true;
+    }
+    return changed || copper;
+}
+
 float HeatFilm::played(double s) const {
     return kPlays * float(std::sqrt(std::max(0.0, s) / std::max(1e-6, at.back())));
 }
@@ -291,11 +329,16 @@ void HeatLayer::Told::place(const sexcrandr::SceneManifest& scene) {
     placed = true;
     rows.clear();
     if (!warms) {
+        bright.clear();
         // every part is asked for, so that none takes its neighbour's
         standOver(scene, copper.x0, copper.y0, copper.nx * copper.pitch, copper.ny * copper.pitch, [&](const std::string& ref) {
             const auto found = copper.says.find(ref);
             const auto lamp = copper.lights.find(ref);
             const float say = found == copper.says.end() ? 0.0f : float(found->second);
+            if (!copper.whose.empty() && lamp != copper.lights.end() && say < float(CopperMap::Fault)) {
+                bright.push_back(&lamp->second);
+                return kLamps + float(bright.size() - 1);
+            }
             return lamp != copper.lights.end() && say < float(CopperMap::Fault) ? kLamp + 0.999f * lamp->second : say;
         });
         return;
@@ -466,7 +509,7 @@ void HeatLayer::prepare(const WgpuContext& ctx, const sexcrandr::SceneManifest& 
                 }
             } else {
                 data.insert(data.end(), told.copper.faces.begin(), told.copper.faces.end());
-                data.insert(data.end(), told.grid.begin(), told.grid.end());
+                for (float v : told.grid) data.push_back(v >= kLamps ? kLamp + 0.999f * *told.bright[size_t(v - kLamps)] : v);
             }
         }
         FieldUbo& of = u.of[which];

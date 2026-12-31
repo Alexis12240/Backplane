@@ -9,7 +9,7 @@ use crate::{
     Backplane,
     hub::Command,
     i18n::{t, tf, trs},
-    screens::{attach, ctxmenu, images, media_copy, netmap::Map},
+    screens::{attach, ctxmenu, images, media_copy, mgmt_live::Live, netmap::Map},
     theme,
 };
 use gpui::{prelude::*, *};
@@ -220,6 +220,8 @@ struct ChildPane {
     stream: stream::Stream,
     /// The heat film it shows, or the map of a net or a case, how many it was given, and the private folder they are written to.
     film: Option<Arc<Film>>,
+    /// The picture of the circuit a hand works (mgmt_live.rs).
+    live: Option<Arc<str>>,
     map: Option<Rc<Map>>,
     given_n: u32,
     private: Option<PathBuf>,
@@ -608,6 +610,14 @@ impl ChildPane {
                             cx.notify();
                             return true;
                         }
+                        if crate::screens::mgmt_live::of_hand(&event) {
+                            crate::screens::mgmt_live::event(app, &event, cx);
+                            #[cfg(any(windows, target_os = "macos"))]
+                            if app.screens.studio.child.as_mut().is_some_and(|p| p.stream.took(&event)) {
+                                crate::screens::mgmt_live::event(app, "up", cx);
+                            }
+                            return true;
+                        }
                         if event == "refresh" {
                             app.studio_action("refresh", cx);
                             return true;
@@ -719,6 +729,7 @@ impl ChildPane {
             #[cfg(any(windows, target_os = "macos"))]
             stream,
             film: None,
+            live: None,
             map: None,
             given_n: 0,
             private,
@@ -907,16 +918,21 @@ impl ChildPane {
 
     /// Gives the renderer the map of a net or a case, else the film of how the board warms, or takes away what it had. True when it has just been
     /// given a film.
-    fn show_over(&mut self, film: Option<&Arc<Film>>, map: Option<&Rc<Map>>) -> bool {
+    fn show_over(&mut self, film: Option<&Arc<Film>>, map: Option<&Rc<Map>>, hand: Option<&Live>) -> bool {
+        // a circuit worked by hand goes before both, and where its parts stand goes after its picture
+        let live = hand.and_then(|l| l.picture.clone());
+        let (film, map) = if live.is_some() { (None, None) } else { (film, map) };
         let film = film.filter(|_| map.is_none());
-        if self.film.as_ref().map(Arc::as_ptr) == film.map(Arc::as_ptr) && self.map.as_ref().map(Rc::as_ptr) == map.map(Rc::as_ptr) {
+        let same = self.live.as_ref().map(Arc::as_ptr) == live.as_ref().map(Arc::as_ptr);
+        if same && self.film.as_ref().map(Arc::as_ptr) == film.map(Arc::as_ptr) && self.map.as_ref().map(Rc::as_ptr) == map.map(Rc::as_ptr) {
             return false;
         }
+        let was = std::mem::replace(&mut self.live, live.clone());
         self.film = film.cloned();
         self.map = map.cloned();
         // a name of its own each time: the renderer may still be reading the one before
         self.given_n += 1;
-        let text = map.map(|m| m.raw.as_bytes()).or(film.map(|f| f.raw.as_bytes()));
+        let text = live.as_ref().map(|l| l.as_bytes()).or(map.map(|m| m.raw.as_bytes())).or(film.map(|f| f.raw.as_bytes()));
         let file = text.zip(self.private.as_ref()).and_then(|(text, dir)| {
             let path = dir.join(format!("over-{}.json", self.given_n));
             std::fs::write(&path, text).ok()?;
@@ -928,10 +944,20 @@ impl ChildPane {
         // one gives way to the next, slowly enough to see what changes
         let _ = self.commands.send("fade 0.9\n".into()); // i18n-ok: renderer protocol
         let _ = self.commands.send(match file {
-            Some(path) if map.is_some() => format!("map {path}\n"), // i18n-ok: renderer protocol
+            Some(path) if map.is_some() || live.is_some() => format!("map {path}\n"), // i18n-ok: renderer protocol
             Some(path) => format!("heat {path}\n"), // i18n-ok: renderer protocol
             None => "heat\n".into(),                // i18n-ok: renderer protocol
         });
+        // what a hand left pressed or turned is as its model has it when the circuit goes
+        if let Some(was) = was.filter(|_| live.is_none()) {
+            let acts = serde_json::from_str::<Value>(&was).unwrap_or_default();
+            for r in acts["acts"].as_array().into_iter().flatten().filter_map(|a| a["ref"].as_str()) {
+                let _ = self.commands.send(format!("pose {r} 0 0\n")); // i18n-ok: renderer protocol
+            }
+        }
+        for line in hand.filter(|_| live.is_some()).map(crate::screens::mgmt_live::given).into_iter().flatten() {
+            let _ = self.commands.send(line + "\n");
+        }
         given
     }
 
@@ -1197,6 +1223,12 @@ pub fn retry(cx: &mut Context<Backplane>) -> AnyElement {
         .into_any_element()
 }
 impl Studio {
+    /// A line for the renderer on show.
+    pub fn tell(&self, line: &str) {
+        if let Some(p) = &self.child {
+            let _ = p.commands.send(format!("{line}\n")); // i18n-ok: renderer protocol
+        }
+    }
     /// Whether the 3D page is SexyRendr's: it alone draws a net's map or a case's.
     pub fn draws(&self) -> bool {
         self.child.is_some() && self.parked.is_none()
@@ -1890,6 +1922,7 @@ impl Backplane {
         let c = |n: &str| theme::color(light, n);
         let film = self.screens.mgmt.film();
         let map = crate::screens::netmap::solid(&self.screens.mgmt);
+        let live = crate::screens::mgmt_live::on(&self.screens.mgmt);
         let back = studio_back(&self.local.viewer_bg, self.local.viewer_bg_rgb, light);
         let probed = crate::screens::plotview::probed_part(self);
         let page: Option<Entity<SolidPage>> = tile
@@ -2301,7 +2334,7 @@ impl Backplane {
                             })),
                     );
                 }
-                let anew = p.show_over(film.as_ref(), map.as_ref());
+                let anew = p.show_over(film.as_ref(), map.as_ref(), live);
                 if let Some(page) = &page {
                     let tell = FilmOn::There(p.commands.clone());
                     page.update(cx, |s, _| s.film_on(tell, anew));
@@ -2348,6 +2381,7 @@ impl Backplane {
                         .children(film_bar)
                         .children(map_bar)
                         .children(crate::screens::mgmt_power::steps_bar(&self.screens.mgmt, light, cx))
+                        .children(crate::screens::mgmt_live::bar(&self.screens.mgmt, light, cx))
                         .into_any_element(),
                 );
             }

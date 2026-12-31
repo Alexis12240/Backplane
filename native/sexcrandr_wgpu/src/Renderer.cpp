@@ -246,17 +246,48 @@ void DeferredRenderer::build(const WgpuContext& ctx, const Building& built) {
     const float layers[4] = {built.copper, built.mask, built.silk, built.solder};
     for (int i = 0; i < 4; ++i) mWipe[i] = layers[i] >= 1.0f ? 1e9f : -half + 2.0f * half * layers[i];
     if (built.parts.empty() && !mPartsMoved) return;
+    mBuilt = built;
+    writeParts(ctx);
+    mPartsMoved = !built.parts.empty();
+}
+
+void DeferredRenderer::writeParts(const WgpuContext& ctx) {
     std::vector<std::array<float, 8>> at = mPartsAt;
+    const size_t parts = mScene.parts.size();
     for (size_t i = 0; i < at.size(); ++i) {
         const float way = at[i][5];
         at[i][5] = 0;
-        if (i < 1 || i > built.parts.size()) continue;
-        at[i][3] = built.parts[i - 1].size;
-        at[i][5] = way * built.parts[i - 1].lift;
+        // a piece comes with its part
+        const bool piece = i > parts;
+        const size_t of = piece ? mScene.moving[i - parts - 1] + 1 : i;
+        if (of >= 1 && of <= mBuilt.parts.size()) {
+            const auto& b = mBuilt.parts[of - 1];
+            at[i][3] = b.size;
+            at[i][5] = way * b.lift;
+            if (piece) for (int k = 0; k < 3; ++k) at[i][4 + k] += (mPartsAt[of][k] - at[i][k]) * (1.0f - b.size);
+        }
+        if (piece) {
+            const auto& m = mMoved[i - parts - 1];
+            at[i][4] += m.off.x; at[i][5] += m.off.y; at[i][6] += m.off.z; at[i][7] = m.turn;
+        }
     }
     wgpuQueueWriteBuffer(ctx.queue, mPartsBuf, 0, at.data(), at.size() * sizeof(at[0]));
-    mPartsMoved = !built.parts.empty();
     mAboveKnown = false; // the heights are of the parts as they stand
+}
+
+bool DeferredRenderer::pose(const WgpuContext& ctx, const std::string& ref, float down, float turn) {
+    for (size_t i = 0; i < mScene.moving.size(); ++i) {
+        if (mScene.parts[mScene.moving[i]] != ref) continue;
+        const float way = mPartsAt[1 + mScene.parts.size() + i][5]; // up, from its side of the board
+        auto& m = mMoved[i];
+        if (m.off.y == -way * down && m.turn == -way * turn) return false;
+        m.off = {0, -way * down, 0};
+        m.turn = -way * turn;
+        ++mPosed;
+        writeParts(ctx);
+        return true;
+    }
+    return false;
 }
 
 void DeferredRenderer::createPipelines(const WgpuContext& ctx, const std::filesystem::path& shadersDir,
@@ -756,7 +787,8 @@ bool DeferredRenderer::loadScene(const WgpuContext& ctx, const sexcrandr::SceneM
     // Whose each vertex is, and where each part stands: in its place.
     std::vector<uint32_t> whose(mScene.vertices.size(), 0);
     for (const auto& run : mScene.runs)
-        for (uint32_t i = 0; i < run.indexCount; ++i) whose[mScene.indices[run.firstIndex + i]] = run.part + 1;
+        for (uint32_t i = 0; i < run.indexCount; ++i)
+            whose[mScene.indices[run.firstIndex + i]] = run.moves < 0 ? run.part + 1 : uint32_t(1 + mScene.parts.size() + run.moves);
     mPartsAt.assign(mScene.parts.size() + 1, {0, 0, 0, 1, 0, 0, 0, 0});
     for (const auto& [ref, box] : partBounds()) {
         const size_t at = 1 + size_t(std::find(mScene.parts.begin(), mScene.parts.end(), ref) - mScene.parts.begin());
@@ -764,6 +796,25 @@ bool DeferredRenderer::loadScene(const WgpuContext& ctx, const sexcrandr::SceneM
         const bool below = (lo.y + hi.y) * 0.5f < 0.0005f * (manifest.boardYBot_mm + manifest.boardYTop_mm);
         mPartsAt[at] = {(lo.x + hi.x) * 0.5f, below ? hi.y : lo.y, (lo.z + hi.z) * 0.5f, 1, 0, below ? -1.0f : 1.0f, 0, 0};
     }
+    // and each piece that moves about its own middle, on the side its part is on
+    mMoved.assign(mScene.moving.size(), {});
+    for (size_t i = 0; i < mMoved.size(); ++i) {
+        Vec3 lo{1e9f, 1e9f, 1e9f}, hi{-1e9f, -1e9f, -1e9f};
+        for (const auto& run : mScene.runs) {
+            if (run.moves != int32_t(i)) continue;
+            for (uint32_t k = 0; k < run.indexCount; ++k) {
+                const float* p = mScene.vertices[mScene.indices[run.firstIndex + k]].pos;
+                lo = vmin(lo, {p[0], p[1], p[2]});
+                hi = vmax(hi, {p[0], p[1], p[2]});
+            }
+        }
+        const float way = mPartsAt[1 + mScene.moving[i]][5];
+        mMoved[i].about = {(lo.x + hi.x) * 0.5f, way < 0 ? hi.y : lo.y, (lo.z + hi.z) * 0.5f};
+        const Vec3& a = mMoved[i].about;
+        mPartsAt.push_back({a.x, a.y, a.z, 1, 0, way, 0, 0});
+    }
+    mBuilt = {};
+    mPosed = mBvhPosed = mPendingPosed = 0;
     mPartsMoved = false;
     std::fill(std::begin(mWipe), std::end(mWipe), 1e9f);
     if (mWhoseBuf) wgpuBufferRelease(mWhoseBuf);
@@ -853,39 +904,42 @@ bool DeferredRenderer::loadScene(const WgpuContext& ctx, const sexcrandr::SceneM
 }
 
 bool DeferredRenderer::pollBvh(const WgpuContext& ctx, bool flipBack) {
-    if (mBvhFlipState == int(flipBack)) return true;
+    if (mBvhFlipState == int(flipBack) && mBvhPosed == mPosed) return true;
     prefetchTrace(ctx);
     if (mTracing.valid() && mTracing.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
         return false;
     if (mPending.valid()) {
         if (mPending.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
             return false;
-        if (mPendingFlip == int(flipBack)) {
+        if (mPendingFlip == int(flipBack) && mPendingPosed == mPosed) {
             ensureBvhForFlip(ctx, flipBack);
             return true;
         }
         mPending.get();
     }
     mPendingFlip = int(flipBack);
-    mPending = std::async(std::launch::async, [this, matrix = assemblyMatrix(flipBack)] {
+    mPendingPosed = mPosed;
+    mPending = std::async(std::launch::async, [this, matrix = assemblyMatrix(flipBack), moved = mMoved] {
         givesWay();
         SceneBvh result;
-        result.build(mScene, matrix);
+        result.build(mScene, matrix, moved);
         return result;
     });
     return false;
 }
 
-void DeferredRenderer::ensureBvhForFlip(const WgpuContext& ctx, bool flipBack) {
+void DeferredRenderer::ensureBvhForFlip(const WgpuContext& ctx, bool flipBack, bool exact) {
     int want = flipBack ? 1 : 0;
-    if (mBvhFlipState == want) return;
+    if (mBvhFlipState == want && (mBvhPosed == mPosed || !exact)) return;
     if (mTracing.valid()) mTracing.get();
     if (!mPtPipe) createTracePipeline(ctx);
     mBvhFlipState = want;
-    if (mPending.valid() && mPendingFlip == want)
+    const bool begun = mPending.valid() && mPendingFlip == want && mPendingPosed == mPosed;
+    mBvhPosed = mPosed;
+    if (begun)
         mBvh = mPending.get();
     else
-        mBvh.build(mScene, assemblyMatrix(flipBack));
+        mBvh.build(mScene, assemblyMatrix(flipBack), mMoved);
     createBvhGpuBuffers(ctx);
 }
 
@@ -1218,7 +1272,7 @@ void DeferredRenderer::drawCutDepth(const WgpuContext& ctx, WGPUCommandEncoder e
 }
 
 std::string DeferredRenderer::partAlong(const WgpuContext& ctx, Vec3 eye, Vec3 dir, bool flipBack) {
-    ensureBvhForFlip(ctx, flipBack);
+    ensureBvhForFlip(ctx, flipBack, false); // (a piece that a hand has pressed in is still whose it is)
     float tMin = 1e-4f, tMax = 1e30f;
     if (!withinCut(eye, dir, tMin, tMax)) return {};
     const RayHit hit = mBvh.intersect(eye, dir, tMin, tMax, mHidden);

@@ -953,6 +953,40 @@ def _runs(chunks):
     return runs
 
 
+# Footprints whose part a hand presses or turns (docs/kicad-sim.md, "Parts that are worked").
+_WORKED = re.compile(r"(^|:)(SW_PUSH|PUSH_|SW_TACTILE|POTENTIOMETER_)", re.IGNORECASE)
+
+
+def _cap(fp, locals_):
+    """Which of a part's faces are the piece a hand moves, its cap or its shaft: they
+    stand in the upper half of what is over the board, and within the middle three
+    quarters of the body, where a lid or a frame reaches the sides and its rivets the
+    corners. None for a part that has no such piece."""
+    if not _WORKED.search(fp or "") or not locals_:
+        return set()
+    boxes = [(p.min(axis=0), p.max(axis=0)) for p in locals_]
+    lo = np.min([b[0] for b in boxes], axis=0)
+    hi = np.max([b[1] for b in boxes], axis=0)
+    # the pins are no part of how wide the body is
+    body = [b for b in boxes if b[1][1] > 0.25 * hi[1]]
+    if not body or hi[1] <= 0:
+        return set()
+    lo = np.min([b[0] for b in body], axis=0)
+    hi = np.max([b[1] for b in body], axis=0)
+    mid, half = (lo + hi) / 2, (hi - lo) / 2 * 0.75
+    out = {
+        i
+        for i, (a, b) in enumerate(boxes)
+        if (a[0] >= mid[0] - half[0] and b[0] <= mid[0] + half[0])
+        and (a[2] >= mid[2] - half[2] and b[2] <= mid[2] + half[2])
+        and a[1] >= 0.5 * hi[1]
+    }
+    # the piece is what stands highest there; a part all of which would move has none
+    if not out or len(out) == len(boxes) or max(boxes[i][1][1] for i in out) < hi[1] - 5e-4:
+        return set()
+    return out
+
+
 def upgrade_components_glb(
     comp_glb: Path,
     out_glb: Path,
@@ -1088,10 +1122,12 @@ def upgrade_components_glb(
 
         parts = _resolve_coplanar_zfighting(parts, [info[-1] for info in resolved_info])
         plain = {}
+        cap = _cap(fp, [np.asarray(local)[np.unique(idx)] for _, _, idx, local in parts])
 
         for i, (prim, p, idx, local) in enumerate(parts):
             attrs = prim["attributes"]
             n = normals[i]
+            name = f"{ref}/cap" if i in cap else ref
             # Its own colour: a tinted finish must not take the last primitive's.
             mat, pbr, rgb, alpha, base_map, uv_set, source, inferred, key = resolved_info[i]
             if marking:
@@ -1160,7 +1196,7 @@ def upgrade_components_glb(
                 )
                 chunks = groups.setdefault(batch, [])
                 if authored is None and f.direction != "can":
-                    plain.setdefault(batch, []).append((p, local, n, split_idx))
+                    plain.setdefault((batch, name), []).append((p, local, n, split_idx))
                     continue
                 unit = _unit(n)
                 src, uv, t, ix = _project(local, axes, unit, split_idx, f)
@@ -1168,9 +1204,9 @@ def upgrade_components_glb(
                     uv = _read_accessor(gltf, blob, attrs[uv_set])[src]
                     if np.issubdtype(uv.dtype, np.integer):
                         uv = uv / np.iinfo(uv.dtype).max
-                chunks.append((p[src], unit[src], uv, t, ix, ref))
-        for batch, faces in plain.items():
-            groups[batch].append((*_project_faces(faces, axes, finishes.LIBRARY[batch[0]]), ref))
+                chunks.append((p[src], unit[src], uv, t, ix, name))
+        for (batch, name), faces in plain.items():
+            groups[batch].append((*_project_faces(faces, axes, finishes.LIBRARY[batch[0]]), name))
 
         if marking and surfaces:
             decals.add(part, marking, surfaces, keys, has_pin=has_pin)

@@ -295,12 +295,18 @@ void appendGlbFile(const std::filesystem::path& path, MeshRole defaultRole, Load
                 uint32_t at = firstIdx;
                 if (extras.is_object() && extras.contains("parts")) {
                     for (const auto& run : extras["parts"]) {
-                        const std::string ref = run.at(0).get<std::string>();
+                        const std::string name = run.at(0).get<std::string>(), ref = name.substr(0, name.find("/cap"));
                         const uint32_t count = std::min(run.at(1).get<uint32_t>(), firstIdx + sm.indexCount - at);
                         const auto known = std::find(scene.parts.begin(), scene.parts.end(), ref);
                         const auto part = static_cast<uint32_t>(known - scene.parts.begin());
                         if (known == scene.parts.end()) scene.parts.push_back(ref);
-                        scene.runs.push_back({part, at, count});
+                        int32_t moves = -1;
+                        if (ref != name) {
+                            const auto had = std::find(scene.moving.begin(), scene.moving.end(), part);
+                            moves = static_cast<int32_t>(had - scene.moving.begin());
+                            if (had == scene.moving.end()) scene.moving.push_back(part);
+                        }
+                        scene.runs.push_back({part, at, count, moves});
                         at += count;
                     }
                 }

@@ -34,7 +34,7 @@ const LIST: &[(&str, Kind)] = &[
     ("review.checks", Side), // runs the project's own checks in its folder, and may ask the person
     ("onboard.connect", Side), // the account it makes and signs in
     ("git.status", Repo), ("git.diff", Repo), ("git.review", Repo), ("history.refs", Repo), ("history.resolve", Repo), ("history.steps", Repo), ("files.git", Repo), ("files.list", Repo),
-    ("files.video", Read), ("pdf.page", Read), ("fab.look", Read), ("mgmt.bom.alts", Read), ("mgmt.bom.recheck", Read), ("mgmt.power.film", Read), ("mgmt.power.run", Read),
+    ("files.video", Read), ("pdf.page", Read), ("fab.look", Read), ("mgmt.bom.alts", Read), ("mgmt.bom.recheck", Read), ("mgmt.power.film", Read), ("mgmt.power.live", Read), ("mgmt.power.run", Read),
     ("project.home", Read), // the window only reads with it; its `op: "intent"` writes the goal and notes, and no window sends that
     ("thread.btw", Read), // a side question: no turn sees it and nothing is logged
     ("bots.post", Post),

@@ -33,6 +33,8 @@ struct MaterialUniforms {
 @group(0) @binding(3) var tMatLogo : texture_2d<f32>;
 
 struct PartAt { foot : vec4<f32>, off : vec4<f32> }; // Renderer.h, mPartsBuf
+// A point of a part, or a way on it, turned with it about its own upright middle.
+fn turned(d : vec3<f32>, by : f32) -> vec3<f32> { return vec3<f32>(cos(by) * d.x + sin(by) * d.z, d.y, cos(by) * d.z - sin(by) * d.x); }
 @group(0) @binding(4) var<storage, read> uParts : array<PartAt>;
 
 @group(1) @binding(0) var<uniform> uMat : MaterialUniforms;
@@ -69,10 +71,10 @@ struct GBufferOut {
 fn vs_main(v : VsIn) -> VsOut {
     let isSlate = uMat.maps.w > 4.5;
     let at = uParts[v.part];
-    let wp = select((uFrame.model * vec4<f32>(at.foot.xyz + (v.pos - at.foot.xyz) * at.foot.w + at.off.xyz, 1.0)).xyz, v.pos, isSlate);
+    let wp = select((uFrame.model * vec4<f32>(at.foot.xyz + turned(v.pos - at.foot.xyz, at.off.w) * at.foot.w + at.off.xyz, 1.0)).xyz, v.pos, isSlate);
     let m3 = mat3x3<f32>(uFrame.model[0].xyz, uFrame.model[1].xyz, uFrame.model[2].xyz);
-    let wn = select(normalize(m3 * v.normal), v.normal, isSlate);
-    let wt = select(normalize(m3 * v.tangent.xyz), v.tangent.xyz, isSlate);
+    let wn = select(normalize(m3 * turned(v.normal, at.off.w)), v.normal, isSlate);
+    let wt = select(normalize(m3 * turned(v.tangent.xyz, at.off.w)), v.tangent.xyz, isSlate);
 
     var out : VsOut;
     out.clipPos = uFrame.viewProj * vec4<f32>(wp, 1.0);

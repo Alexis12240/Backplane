@@ -181,6 +181,7 @@ fn classify(method: &str, params: &Value) -> Option<Policy> {
         | "mgmt.power.map"
         | "mgmt.power.film"
         | "mgmt.power.run"
+        | "mgmt.power.live"
         | "mgmt.watch"
         | "models.list"
         | "plan.get"

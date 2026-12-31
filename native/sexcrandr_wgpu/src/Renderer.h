@@ -160,7 +160,7 @@ class DeferredRenderer {
 
     // Build/rebuild Stage 2 BVH when board flip changes.
     bool pollBvh(const WgpuContext& ctx, bool flipBack);
-    void ensureBvhForFlip(const WgpuContext& ctx, bool flipBack);
+    void ensureBvhForFlip(const WgpuContext& ctx, bool flipBack, bool exact = true);
 
     // How far along `dir` the scene is from `eye`, in lengths of `dir`; 0 where there is nothing.
     // Until the BVH is there, or with the parts hidden, the board's own plane answers.
@@ -176,6 +176,9 @@ class DeferredRenderer {
     HeatLayer& heat() { return mHeat; }
     // Only for the drawn picture: the path tracer has the board whole.
     void build(const WgpuContext& ctx, const Building& built);
+    // What a hand moves of a part, its cap or its shaft: pressed in by so many metres, and turned by so many radians clockwise as it is looked at.
+    // False: it has no such piece, or it is there already.
+    bool pose(const WgpuContext& ctx, const std::string& ref, float down, float turn);
     const std::vector<std::string>& partNames() const { return mScene.parts; }
     // The box of each part, in the scene's own metres.
     std::map<std::string, std::pair<Vec3, Vec3>> partBounds() const;
@@ -249,7 +252,11 @@ class DeferredRenderer {
     WGPUBuffer mIndexBuf = nullptr;
     WGPUBuffer mWhoseBuf = nullptr; // for each vertex, 1 + its part, or 0
     WGPUBuffer mPartsBuf = nullptr; // for each of those: middle x, foot y, middle z, size; the way it is off its place
-    std::vector<std::array<float, 8>> mPartsAt;
+    std::vector<std::array<float, 8>> mPartsAt; // the parts' and then the moving pieces'
+    std::vector<SceneBvh::Moved> mMoved; // of those pieces, where a hand has them
+    Building mBuilt;
+    void writeParts(const WgpuContext& ctx);
+    uint32_t mPosed = 0, mBvhPosed = 0, mPendingPosed = 0; // how often one has moved; and had when the BVH was begun
     bool mPartsMoved = false;
     float mWipe[4] = {1e9f, 1e9f, 1e9f, 1e9f}; // Building's layers, as x in the picture; past it there is none
     WGPUBuffer mSlateVertexBuf = nullptr;

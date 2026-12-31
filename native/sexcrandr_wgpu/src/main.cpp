@@ -385,6 +385,23 @@ bool heatCommand(DeferredRenderer& renderer, const std::string& line) {
     return true;
 }
 
+// A circuit worked by hand (Heat.h, CopperMap): `now JSON` is what it does, as the hub tells it, and `pose REF DOWN_MM TURN_DEG` where a
+// hand has a part's cap or shaft. Whether the line was one of these, and whether the picture is another for it.
+enum class Hand { No, Same, Changed };
+Hand handCommand(const WgpuContext& ctx, DeferredRenderer& renderer, const std::string& line) {
+    bool changed = false;
+    if (line.rfind("now ", 0) == 0) changed = renderer.heat().now(Json::parse(line.substr(4), nullptr, false));
+    else if (line.rfind("pose ", 0) == 0) {
+        std::istringstream in(line.substr(5));
+        std::string ref;
+        float down = 0.0f, turn = 0.0f;
+        if (in >> ref >> down >> turn && std::isfinite(down) && std::isfinite(turn))
+            changed = renderer.pose(ctx, ref, std::clamp(down, 0.0f, 20.0f) * 0.001f, turn * kDeg2Rad);
+    } else return Hand::No;
+    if (changed) renderer.resetAccumulation();
+    return changed ? Hand::Changed : Hand::Same;
+}
+
 // Without a graphics card, a picture is denoised from fewer samples, or a film would take hours.
 bool bySoftware() {
     const char* said = std::getenv("SEXCRANDR_SOFTWARE");
@@ -795,7 +812,15 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
             if (!done) moved = true;
             return;
         }
-        if (heatCommand(renderer, line) || backgroundCommand(s, line) || putCommand(s, schema, line) || lookFrom(cam, s, manifest, aspect(), line)) {
+        // `hold X Y`: a press goes down there. The answer is `down REF` when it is on a part a hand works, else `down`.
+        if (op == "hold" && in >> x >> y) {
+            const auto ref = pickPart(ctx, renderer, cam, s, aspect(), x, y);
+            std::cout << "down" << (renderer.heat().worked(ref) ? " " + ref : "") << std::endl;
+            return;
+        }
+        const Hand hand = handCommand(ctx, renderer, line);
+        if (hand == Hand::Same) return;
+        if (hand == Hand::Changed || heatCommand(renderer, line) || backgroundCommand(s, line) || putCommand(s, schema, line) || lookFrom(cam, s, manifest, aspect(), line)) {
         } else if (op == "orbit" && in >> x >> y) {
             cam.yawDeg = std::remainder(cam.yawDeg - x * 0.35f, 360.0f);
             cam.pitchDeg = std::clamp(cam.pitchDeg + y * 0.30f, -89.5f, 89.5f);
@@ -1355,6 +1380,7 @@ int main(int argc, char** argv) {
         bool live = !embedded && std::getenv("BACKPLANE_STUDIO_LIVE") != nullptr;
         bool firstFrame = true, tracing = false, converged = false;
         int pressX = 0, pressY = 0; // where a click went down; it is one while the pointer stays there
+        std::string held; // the part a hand has hold of (`down REF`, `drag DX DY`, `up`)
         bool pressed = false, asked = false; // with the button that selects, with the one that asks for a menu
         std::chrono::steady_clock::time_point moving{}; // the heat film's last step
         std::chrono::steady_clock::time_point traced{}; // when the traced picture was done
@@ -1400,6 +1426,10 @@ int main(int argc, char** argv) {
             }
             if (backgroundCommand(s, k) || lookFrom(cam, s, manifest, curAspect, k)) {
                 renderer.resetAccumulation();
+                return;
+            }
+            if (const Hand hand = handCommand(ctx, renderer, k); hand != Hand::No) {
+                if (hand == Hand::Changed) moving = std::chrono::steady_clock::now();
                 return;
             }
             if (heatCommand(renderer, k)) {
@@ -1608,6 +1638,15 @@ int main(int argc, char** argv) {
                         ctx.resizeSurface(fbW, fbH);
                         renderer.resize(ctx, static_cast<uint32_t>(fbW), static_cast<uint32_t>(fbH));
                     }
+                } else if (!held.empty() && (ev.type == SDL_MOUSEMOTION ||
+                           (ev.type == SDL_MOUSEBUTTONUP && ev.button.button == SDL_BUTTON_LEFT) ||
+                           (ev.type == SDL_WINDOWEVENT && ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST))) {
+                    if (ev.type == SDL_MOUSEMOTION) {
+                        std::cout << "drag " << ev.motion.x - pressX << ' ' << ev.motion.y - pressY << std::endl;
+                    } else {
+                        held.clear();
+                        std::cout << "up" << std::endl;
+                    }
                 } else if (ev.type == SDL_MOUSEBUTTONUP && (ev.button.button == SDL_BUTTON_LEFT ? pressed : ev.button.button == SDL_BUTTON_RIGHT && asked)) {
                     const bool menu = asked;
                     pressed = asked = false;
@@ -1684,6 +1723,19 @@ int main(int argc, char** argv) {
                     if (ev.type == SDL_MOUSEBUTTONDOWN) {
                         if (embedded) std::cout << "dismiss" << std::endl;
                         const auto mods = SDL_GetModState();
+                        if (ev.button.button == SDL_BUTTON_LEFT && !(mods & (KMOD_ALT | KMOD_SHIFT | KMOD_CTRL | KMOD_GUI))) {
+                            // a part a hand works is worked, and the view stays as it is
+                            const auto view = viewport();
+                            inView(ev.button.x - view.cx, ev.button.y - view.cy, [&](float a, float u, float v) {
+                                if (renderer.heat().works()) held = pickPart(ctx, renderer, cam, s, a, u, v);
+                            });
+                            if (!renderer.heat().worked(held)) held.clear();
+                            if (!held.empty()) {
+                                pressX = ev.button.x; pressY = ev.button.y;
+                                std::cout << "down " << held << std::endl;
+                                continue;
+                            }
+                        }
                         if (ev.button.button == SDL_BUTTON_LEFT && ev.button.clicks == 2) {
                             handleAction("fit");
                             continue;
