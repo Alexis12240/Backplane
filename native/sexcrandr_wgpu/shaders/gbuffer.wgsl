@@ -16,6 +16,7 @@ struct FrameUniforms {
     matParams     : vec4<f32>, // x=gridHalfX, y=gridHalfZ, z=stepM, w=matMode (0=off,1=on,2=hdriTrim)
     matLogoRect   : vec4<f32>, // x=x0, y=z0, z=invW, w=invH
     deskColor     : vec4<f32>, // rgb = baseColor, w = boardDiag
+    wipe          : vec4<f32>, // how far, as x, there is copper, mask, silkscreen, solder
 };
 
 struct MaterialUniforms {
@@ -31,6 +32,9 @@ struct MaterialUniforms {
 @group(0) @binding(2) var tFloorShadow : texture_2d<f32>;
 @group(0) @binding(3) var tMatLogo : texture_2d<f32>;
 
+struct PartAt { foot : vec4<f32>, off : vec4<f32> }; // Renderer.h, mPartsBuf
+@group(0) @binding(4) var<storage, read> uParts : array<PartAt>;
+
 @group(1) @binding(0) var<uniform> uMat : MaterialUniforms;
 @group(1) @binding(1) var tBaseColor : texture_2d<f32>;
 @group(1) @binding(2) var tSurface   : texture_2d<f32>;
@@ -42,6 +46,7 @@ struct VsIn {
     @location(1) normal  : vec3<f32>,
     @location(2) tangent : vec4<f32>,
     @location(3) uv      : vec2<f32>,
+    @location(4) part    : u32,
 };
 
 struct VsOut {
@@ -63,7 +68,8 @@ struct GBufferOut {
 @vertex
 fn vs_main(v : VsIn) -> VsOut {
     let isSlate = uMat.maps.w > 4.5;
-    let wp = select((uFrame.model * vec4<f32>(v.pos, 1.0)).xyz, v.pos, isSlate);
+    let at = uParts[v.part];
+    let wp = select((uFrame.model * vec4<f32>(at.foot.xyz + (v.pos - at.foot.xyz) * at.foot.w + at.off.xyz, 1.0)).xyz, v.pos, isSlate);
     let m3 = mat3x3<f32>(uFrame.model[0].xyz, uFrame.model[1].xyz, uFrame.model[2].xyz);
     let wn = select(normalize(m3 * v.normal), v.normal, isSlate);
     let wt = select(normalize(m3 * v.tangent.xyz), v.tangent.xyz, isSlate);
@@ -221,6 +227,8 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
         (mx.z > mn.z && (p.z < mn.z || p.z > mx.z)))) {
         discard;
     }
+
+    if (role == 4 && p.x > uFrame.wipe.w) { discard; }
 
     var N = normalize(in.worldNormal);
     if (!frontFacing) { N = -N; }
@@ -420,7 +428,18 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
         var base = textureSample(tBaseColor, sLinear, uv).rgb;
         let baseLod5 = textureSampleLevel(tBaseColor, sLinear, uv, 5.0).rgb;
         let layerDims = textureDimensions(tLayers, 0);
-        let layer = textureSample(tLayers, sLinear, uv);
+        var layer = textureSample(tLayers, sLinear, uv);
+        // A board still being made: the bare laminate, then its copper, then the mask over it, then the print.
+        var opacity = uFrame.boardParams.x;
+        var laminate = vec3<f32>(0.17, 0.10, 0.05);
+        if (p.x > min(uFrame.wipe.x, uFrame.wipe.y)) {
+            opacity = 0.0;
+            laminate = vec3<f32>(0.30, 0.27, 0.15); // as the routed edge has it, in more light
+            layer.a = 1.0;
+            layer = vec4<f32>(select(layer.r, 0.0, p.x > uFrame.wipe.x), 0.0, 0.0, layer.a);
+            nTan = select(nTan, vec3<f32>(0.0, 0.0, 1.0), p.x > uFrame.wipe.x);
+        }
+        let printed = select(uFrame.boardParams.y, 0.0, p.x > uFrame.wipe.z);
 
         var tinted = mix(base * uFrame.maskTint.rgb, base, s.g);
         var visibility = 1.0;
@@ -429,14 +448,14 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
         var padOpening = 0.0;
 
         if (layerDims.x > 1u) {
-            let ink = layer.b * uFrame.boardParams.y;
+            let ink = layer.b * printed;
             silkMask = ink;
             copperMask = layer.r;
             padOpening = step(0.5, layer.g) * s.g;
             let isolate = uFrame.boardParams.z;
             if (isolate > 0.5 && layer.r < 0.5) { discard; }
-            let reveal = max(isolate, (1.0 - uFrame.boardParams.x) * (1.0 - layer.g) * (1.0 - ink));
-            let metal = mix(vec3<f32>(0.17, 0.10, 0.05), vec3<f32>(0.90, 0.39, 0.14), layer.r);
+            let reveal = max(isolate, (1.0 - opacity) * (1.0 - layer.g) * (1.0 - ink));
+            let metal = mix(laminate, vec3<f32>(0.90, 0.39, 0.14), layer.r);
             visibility = layer.a;
             let hidden = layer.b - ink;
             if (hidden > 0.0) {
@@ -473,7 +492,7 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
         let rawSlope = length(nTan.xy);
         nTan = vec3<f32>(nTan.xy * smoothstep(0.016, 0.036, rawSlope) * uFrame.boardParams2.x, nTan.z);
 
-        let resin = (1.0 - s.g) * (1.0 - silkMask) * uFrame.boardParams.x;
+        let resin = (1.0 - s.g) * (1.0 - silkMask) * opacity;
         let micro = fr4MicroSurface(p.xz, copperMask);
 
         let ccN = normalize(tbn * normalize(vec3<f32>(nTan.xy - micro.xy * (0.65 * resin), nTan.z)));
