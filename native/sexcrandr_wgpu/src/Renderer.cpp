@@ -1638,6 +1638,21 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     wgpuQueueWriteBuffer(ctx.queue, mPostUbo, 0, &pu, sizeof(pu));
 
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
+    // With SEXCRANDR_PROFILE each pass is waited for by itself and said with its time.
+    static const bool timed = std::getenv("SEXCRANDR_PROFILE") != nullptr;
+    auto passBegan = std::chrono::steady_clock::now();
+    const auto lap = [&](const char* pass) {
+        if (!timed) return;
+        WGPUCommandBuffer part = wgpuCommandEncoderFinish(enc, nullptr);
+        wgpuQueueSubmit(ctx.queue, 1, &part);
+        wgpuCommandBufferRelease(part);
+        wgpuCommandEncoderRelease(enc);
+        wgpuDevicePoll(ctx.device, true, nullptr);
+        const auto now = std::chrono::steady_clock::now();
+        std::cout << "pass " << pass << ' ' << std::chrono::duration<double, std::milli>(now - passBegan).count() << std::endl;
+        passBegan = now;
+        enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
+    };
 
     // --- Pass 1: Shadow Map (skipped in Stage 2 ray-traced mode!). The samples of a moving view share one. ---
     const auto drawBodies = [&](WGPUTextureView depth, WGPUBindGroup from) {
@@ -1666,6 +1681,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     };
     if (!useRayTracing && !(joining && sampleIdx > 1)) drawBodies(mShadowDepth.view, mShadowBG);
     if (drawAbove) drawBodies(mAbove.view, mAboveBG);
+    lap("shadow");
 
     // --- Pass 2: Deferred G-Buffer (5 MRTs + Depth) ---
     {
@@ -1722,6 +1738,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     mCutMin = rs.clipMin;
     mCutMax = rs.clipMax;
     if (cut) drawCutDepth(ctx, enc);
+    lap("surfaces");
 
     // --- Pass 3: Stage 2 GPU Compute Path Tracer / RT GI OR Stage 1 Deferred Lighting ---
     if (useRayTracing) {
@@ -1749,6 +1766,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
         wgpuRenderPassEncoderRelease(pass);
     }
 
+    lap(useRayTracing ? "trace" : "light");
     // --- Pass 4: Progressive HDR Accumulation (+ Temporally-Aligned OIDN AOV Accumulation) ---
     auto runAccumPass = [&](WGPUTextureView dstView, WGPUBindGroup bg) {
         WGPURenderPassColorAttachment ca{};
@@ -1773,11 +1791,13 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     mHeat.sample(ctx, enc, mManifest, mShaderDir, {vp, invVp, model, boardDiag, sampleIdx},
                  {mGBufDepth.view}, mWidth, mHeight);
 
+    lap("sum");
     mJoined = joining && runTonemap && targetView;
     WGPUBindGroup shown = mTonemapBG[writeAccum];
     if (mJoined) shown = postGroup(ctx, mPast.join(ctx, enc, mShaderDir, mLinearSampler, mAccum[writeAccum].view, mGBufDepth.view,
                                                    {invVp, steady * Mat4::lookAt(baseEye, cam.targetOffset, up), sampleIdx, inverseMat4(model), mHeat.newPictures()}, mWidth, mHeight));
 
+    lap("past");
     // --- Pass 5: Optical Bloom + Blender 5 AgX Tonemap ---
     if (runTonemap && targetView) {
         WGPURenderPassColorAttachment ca{};
@@ -1798,6 +1818,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
                    mAccum[writeAccum].view);
     }
     if (mJoined) wgpuBindGroupRelease(shown);
+    lap("develop");
 
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
     wgpuQueueSubmit(ctx.queue, 1, &cb);
