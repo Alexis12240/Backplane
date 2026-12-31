@@ -174,8 +174,8 @@ fn at(case: &Value, y: &Value) -> Value {
         "pads": l["pads"].as_array().into_iter().flatten().map(|p| json!([p[0], p[1], of(&p[2]) * p[3].as_f64().unwrap_or(1.0)])).collect::<Vec<_>>()})
 }
 /// How the renderer shows a part whose work cannot be seen from outside it, below 0 where a lamp's light is above it: -3 a fault (a fuse that has
-/// melted), -2 past a limit (a regulator that gives no more), -1 at work, 0 at rest.
-fn shown(what: &str, n: f64) -> f64 { match what { "open" if n > 0.5 => -3.0, "arm" if n > 0.5 => -1.0, "tone" if n > 0.0 => -1.0, "rpm" if n.abs() > 1.0 => -1.0, "reg" if n > 1.5 => -2.0, "reg" if n > 0.5 => -1.0, "diode" | "bjt" | "fet" if n != 0.0 => -1.0, _ => 0.0 } }
+/// melted, a regulator too hot to go on), -2 past a limit (a regulator that gives no more, a resistor with more watts than it bears), -1 at work, 0 at rest.
+fn shown(what: &str, n: f64) -> f64 { match what { "open" if n > 0.5 => -3.0, "arm" if n > 0.5 => -1.0, "tone" if n > 0.0 => -1.0, "rpm" if n.abs() > 1.0 => -1.0, "reg" if n > 2.5 => -3.0, "reg" if n > 1.5 => -2.0, "charge" | "load" if n != 0.0 => -2.0, "rail" if n.abs() > 0.5 => -1.0, "out" if n > 0.5 => -1.0, "reg" if n > 0.5 => -1.0, "diode" | "bjt" | "fet" if n != 0.0 => -1.0, _ => 0.0 } }
 /// What the window is told of a picture: the volts of each net, the most amps through each part, and how bright each lamp is. A lamp's light is its
 /// mean since the picture before, as an eye sees one that flickers (the Talbot-Plateau law).
 fn told(case: &Value, seq: u64, v: &Value) -> Value {
@@ -188,6 +188,21 @@ fn told(case: &Value, seq: u64, v: &Value) -> Value {
     for a in case["live"]["answers"].as_array().into_iter().flatten() {
         let (r, what) = (a[0].as_str().unwrap_or(""), a[1].as_str().unwrap_or(""));
         let y = |i: &Value| i.as_u64().and_then(|i| v["y"][i as usize].as_f64()).unwrap_or(0.0);
+        // (how hot a part is goes with what else it says)
+        if what == "degc" { answers.entry(r).or_insert_with(|| json!({}))["degc"] = json!(sig(y(&a[2]))); continue }
+        if what == "load" {
+            let watts: f64 = now["pads"].as_array().into_iter().flatten().filter(|p| p[0].as_str().and_then(|p| p.rsplit_once('.')).is_some_and(|p| p.0 == r)).map(|p| p[2].as_f64().unwrap_or(0.0) * now["nets"][p[1].as_str().unwrap_or("")].as_f64().unwrap_or(0.0)).sum();
+            let most = a[3].as_f64().unwrap_or(0.0);
+            let over = most > 0.0 && watts > most;
+            if over { answers.insert(r.into(), json!({"is": what, "at": 1.0, "watts": sig(watts), "most": most})); }
+            lights.insert(r.into(), json!(shown(what, f64::from(over)))); continue
+        }
+        if what == "charge" {
+            let (volts, most) = (y(&a[2][0]) - y(&a[2][1]), a[3].as_f64().unwrap_or(0.0));
+            let n = super::acts::charge(volts, most, a[4] == true);
+            if n != 0.0 || a[5] == true { answers.insert(r.into(), json!({"is": what, "at": n, "volts": sig(volts.abs()), "most": most})); }
+            lights.insert(r.into(), json!(shown(what, n))); continue
+        }
         let mut n = y(&a[2]);
         if a[2].is_array() {
             // (a lamp is told by its light)
@@ -197,10 +212,14 @@ fn told(case: &Value, seq: u64, v: &Value) -> Value {
             let out = sign * (first - low);
             n = if what == "diode" { super::acts::diode(out, amps, k) } else { super::acts::transistor(what == "bjt", out, sign * (y(&a[2][1]) - low), amps, k) };
             answers.insert(r.into(), json!({"is": what, "at": n, "volts": sig(out.abs()), "amps": sig(amps)}));
-        } else { answers.insert(r.into(), json!({"is": what, "at": sig(n)})); }
-        lights.insert(r.into(), json!(shown(what, n)));
+        } else { let e = answers.entry(r).or_insert_with(|| json!({})); e["is"] = json!(what); e["at"] = json!(sig(n)); }
+        // (the halves of a part, U3A and U3B, are one body: it shows the more that either says)
+        let body = super::acts::body(what, r);
+        let had = lights.get(body).and_then(Value::as_f64).unwrap_or(0.0);
+        lights.insert(body.into(), json!(shown(what, n).min(had)));
     }
-    json!({"answers": answers, "seq": seq, "t": v["t"], "pace": v["pace"], "nets": now["nets"], "parts": parts, "lights": lights})
+    let lamps: Vec<&Value> = case["lamps"].as_array().into_iter().flatten().map(|l| &l["ref"]).collect();
+    json!({"answers": answers, "lamps": lamps, "seq": seq, "t": v["t"], "pace": v["pace"], "nets": now["nets"], "parts": parts, "lights": lights})
 }
 
 /// Starts the circuit of a case in place of the one that ran in its project.

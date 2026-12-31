@@ -44,7 +44,8 @@ fn the_netlist_that_is_worked() {
     let l = live(".title x\n.save all\n.probe alli\nR1 led a 150\n.subckt two a b\nV1 a b 1\n.ends\nV1 vin 0 dc 5\n.tran 1m 1\n+ 0 1m\n.model D D(Is=1)\n+ N=2\nRload vin 0 10\n.op\n.end\n", &acts, &node, &["Rload".into()], 0.01, 60.0);
     let all = l.join("\n");
     for has in ["V1 actp1 0 dc 5", "Sact1_p actp1 vin actl1 0 ACTPLUG", "Vactl0 actl0 0 dc 0 external", "Vact0_0 vin act0_0 dc 0", "Sact0_0 act0_0 led actl0 0 ACTON", "V1 a b 1", "+ N=2", "Vactd_Rload vin actd_Rload dc 0", "Rload actd_Rload 0 10", ".tran 0.01 60 0 0.01"] { assert!(all.contains(has), "{has}\n{all}") }
-    for not in [".op", ".save", ".probe", "+ 0 1m"] { assert!(!all.contains(not), "{not}\n{all}") }
+    for not in [".op", ".save", ".probe", "+ 0 1m"] { assert!(!l.iter().any(|x| x.starts_with(not) && !x.starts_with(".options")), "{not}\n{all}") }
+    assert!(l.contains(&".options chgtol=1e-11".to_string()));
     assert_eq!(l.last().unwrap(), ".end");
     assert_eq!(still(&acts, &node), ["Vact0_0 vin act0_0 dc 0", "Ract0_0 act0_0 led 1e8", "Ractv0 led 0 1e7", "Ractv1 vin 0 1e7"]);
 }
@@ -53,18 +54,18 @@ fn the_netlist_that_is_worked() {
 #[test]
 fn what_the_parts_answer() {
     let lib = bp_bundled::BUNDLED_FILES.iter().find(|f| f.0.ends_with("answering.lib")).unwrap().1;
-    let net = ".title x\n.include \"m.lib\"\n.include \"gone.lib\"\nXK1 a b c d 0 RELAY_G5LE_DC5\nX2 a 0 BUZZER_ABI009\nXM1 a 0 MOTOR_RE140RA\nXF1 a b FUSE_0451_500\nXU1 a b OTHER\nXU2 a 0 b REG_L7805\n.end\n";
+    let net = ".title x\n.include \"m.lib\"\n.include \"gone.lib\"\nXK1 a b c d 0 RELAY_G5LE_DC5\nX2 a 0 BUZZER_ABI009\nXM1 a 0 MOTOR_RE140RA\nXF1 a b FUSE_0451_500\nXU1 a b OTHER\nXU2 a 0 b REG_L7805\nXU3 a b c d e f g h OPAMP_LM358\nXU4 a b c d e f g h TIMER_NE555\n.end\n";
     let all = whole(net, |f| (f == "m.lib").then(|| lib.to_string()));
     assert!(all.contains(".include \"gone.lib\"") && !all.contains("m.lib") && !all.contains("Omron"), "{all}");
     let lines: Vec<String> = all.lines().map(String::from).collect();
     let got: Vec<String> = answers(&lines).into_iter().map(|a| format!("{} {} {}", a.0, a.1, a.2)).collect();
-    assert_eq!(got, ["K1 arm xk1.bp_arm", "X2 tone x2.bp_tone", "M1 rpm xm1.bp_rpm", "F1 open xf1.bp_open", "U2 reg xu2.bp_reg"]);
+    assert_eq!(got, ["K1 arm xk1.bp_arm", "X2 tone x2.bp_tone", "M1 rpm xm1.bp_rpm", "F1 open xf1.bp_open", "U2 degc xu2.bp_degc", "U2 reg xu2.bp_reg", "U3A rail xu3.bp_rail_a", "U3B rail xu3.bp_rail_b", "U4 out xu4.bp_out"]);
 }
 
 #[test]
 fn what_is_read_of_it() {
     let acts = [super::of("SW1", "Switch:SW_Push", "", "", &pins(&["1", "2"])).unwrap().unwrap()];
-    let v = kept(".title\n.end", &acts, &map(&[("SW1.1", "VIN")]), &["Racth0 X 0 1g".into()], &[], &map(&[("/VIN", "/VIN"), ("GND", "0")]), &[("SW1.1".into(), "/VIN".into(), "Vact0_0".into(), 1.0), ("SW1.2".into(), "GND".into(), "Vact0_0".into(), -1.0)]);
+    let v = kept(".title\n.end", &acts, &map(&[("SW1.1", "VIN")]), &["Racth0 X 0 1g".into()], &[], &map(&[("/VIN", "/VIN"), ("GND", "0")]), &[("SW1.1".into(), "/VIN".into(), "Vact0_0".into(), 1.0), ("SW1.2".into(), "GND".into(), "Vact0_0".into(), -1.0)], &BTreeMap::new());
     assert_eq!(v["read"], json!(["/vin", "vact0_0#branch"]));
     assert_eq!(v["nets"], json!([["/VIN", 0], ["GND", null]]));
     assert_eq!(v["pads"][1], json!(["SW1.2", "GND", 1, -1.0]));
@@ -82,4 +83,14 @@ fn what_a_diode_and_a_transistor_do() {
     assert_eq!((diode(0.7, 0.01, 0.0), diode(-5.0, 1e-9, 75.0), diode(-5.1, 0.005, 4.875), diode(-5.0, 9e-4, 40.0)), (1.0, 0.0, -1.0, 0.0));
     assert_eq!((transistor(true, 0.1, 0.75, 0.01, 0.0), transistor(true, 3.0, 0.7, 0.01, 0.0), transistor(false, 0.2, 5.0, 0.1, 2.0), transistor(false, 5.0, 2.5, 0.05, 2.0), transistor(false, 5.0, 0.0, 1e-9, 2.0)), (1.0, 0.5, 1.0, 0.5, 0.0));
     assert_eq!((number("4.7k"), number("1meg"), number("10.4n"), number("4.931e-13"), number("5mA"), number("x")), (Some(4700.0), Some(1e6), Some(10.4 * 1e-9), Some(4.931e-13), Some(0.005), None));
+}
+
+/// What a resistor and a capacitor bear by their size or by their own word, and what a capacitor's volts do to it.
+#[test]
+fn what_a_part_bears() {
+    assert_eq!((bears("Resistor_SMD:R_0603_1608Metric", "10k"), bears("Resistor_THT:R_Axial_DIN0207_L6.3mm_D2.5mm_P7.62mm_Horizontal", "1R 2W"), bears("Resistor_THT:R_Array_SIP10", "1k")), ((0.125, false), (2.0, false), (0.0, false)));
+    assert_eq!((bears("Capacitor_THT:CP_Radial_D5.0mm_P2.00mm", "10uF/16V"), bears("Capacitor_SMD:C_0603_1608Metric", "100n")), ((16.0, true), (0.0, false)));
+    assert_eq!((charge(5.0, 16.0, true), charge(17.0, 16.0, true), charge(-5.0, 16.0, true), charge(-5.0, 0.0, false)), (0.0, 1.0, -1.0, 0.0));
+    let lines = ["C1 /A 0 10u", "C2 /A 0 100n", ".subckt S a b", "C3 a b 1", ".ends", "C4 b a 470uF"].map(String::from);
+    assert_eq!(capacitors(&lines), [("C1".to_string(), ["/a".to_string(), "0".into()], false), ("C4".into(), ["b".into(), "a".into()], true)]);
 }

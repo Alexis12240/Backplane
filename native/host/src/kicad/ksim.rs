@@ -595,7 +595,8 @@ impl Sim<'_> {
                 "pads": flow.iter().map(|(p, n, i)| json!([p, n, keep.iter().map(|k| kw::round_sig(i[*k], 5)).collect::<Vec<_>>()])).collect::<Vec<_>>()});
         }
         cases::readable(&case)?;
-        if !acts.is_empty() { case["live"] = acts::kept(&acts::whole(s(&nl, "netlist"), |f| std::fs::read(self.ctx.project_dir.join(f)).ok().map(|t| String::from_utf8_lossy(&t).into_owned())), &acts, &pins, &hanging, &metered, &nodes, &taps) }
+        let bears = b.refs.iter().zip(&b.prints).filter(|(r, _)| r.starts_with(['R', 'C'])).map(|(r, p)| (r.clone(), acts::bears(p, all["models"].as_array().into_iter().flatten().find(|m| s(m, "reference") == r).map_or("", |m| s(m, "value"))))).collect();
+        if !acts.is_empty() { case["live"] = acts::kept(&acts::whole(s(&nl, "netlist"), |f| std::fs::read(self.ctx.project_dir.join(f)).ok().map(|t| String::from_utf8_lossy(&t).into_owned())), &acts, &pins, &hanging, &metered, &nodes, &taps, &bears) }
         let mut out = json!({"case": case});
         let mut warnings: Vec<String> = unknown;
         if !floats.is_empty() { warnings.push(format!("nothing draws current on {}: those volts are the models' leakage and not the circuit's. Behind a part that blocks, the net floats to whatever leaks most; give the parts on it the leakage of their datasheets (a capacitor's as a resistor) and run the case again before you report it", floats.join(", "))) }

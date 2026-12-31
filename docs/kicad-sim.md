@@ -276,7 +276,8 @@ The first four are taken for other makers' parts too, and there they are assumpt
 
 What a part does with its current is told by its model, by a node inside its `.subckt` (`acts::answers`): `bp_arm` (a relay's armature, 0 to 1), `bp_tone`
 (Hz), `bp_rpm`, `bp_open` (1: a fuse has melted), `bp_reg` (a regulator: 0 its input is too low, 1 it holds its output, 2 it is at its current limit, drawn in
-the colour of a part past its limit). Any model can have one. The bar says it in words, a melted fuse is drawn in the colour of a fault, and
+the colour of a part past its limit, 3 it is too hot and holds back, drawn as a fault), `bp_degc` (its junction), `bp_rail` (an amplifier: 1 as high as it goes, -1 as
+low, 0 in range), `bp_out` (1 an output that is high). A node ending in `_a` or `_b` is told of that half (`U3A`, `U3B`). Any model can have one. The bar says it in words, a melted fuse is drawn in the colour of a fault, and
 a tone is played at its pitch, one at a time, as loud as the notifications are set (Linux by `paplay` or `aplay`, Windows; not on a Mac yet).
 `deploy/skills/kicad-sim/references/answering.lib` has the models, each with its source:
 
@@ -287,17 +288,25 @@ a tone is played at its pitch, one at a time, as loud as the notifications are s
 | Multicomp Pro ABI-009-RC | 6 V, 4 to 8 V, 30 mA at most, 2300 ± 300 Hz | sounds from 4 V | draws its most, evenly with the volts |
 | Mabuchi RE-140RA-18100 | 3 V: 10900 r/min and 0.16 A free, 2.04 A held still | 10900 r/min, 0.160 A | 0.1 s to come up to speed; nothing on its shaft |
 | Littelfuse 0451.500 | 0.42 Ω, melts at 0.0795 A²s, holds 100 % for 4 h, opens within 5 s at 200 % | 3.4 A opens it in 7 ms | 150 % is the most it holds for ever |
-
 | Green LED, 5 mm InGaN | no maker's table was found: ten points one person measured on a LED with no name (sci.electronics.design) | at most 16 mV off; 3.21 V at 20 mA, where Avago HLMP-HM65 says 3.2 V typical | the curve's shape is that one LED's |
 | 1N4148, 1N4007 | Diodes Incorporated's SPICE parameters | 0.74 V at 10 mA (1N4148W's sheet: 0.855 at most), 0.92 V at 1 A (1 V at most) | |
 | 1N5819 | the most its sheet allows (onsemi 1N5817/D): 0.34, 0.6 and 0.9 V at 0.1, 1 and 3 A | 0.341 V, 0.600 V | the limits stand for the values; under 0.1 A it is a guess. The maker's SPICE model breaks the sheet's limit and is not used |
 | BZX84C5V1 | Diodes Incorporated's model, made one diode | 5.10 V at 5 mA, 4.79 V at 1 mA | |
 | 2N3904, 2N3906 | the SPICE parameters in Fairchild's datasheets | 2N3904: 0.09 V at 10 mA with 1 mA of base (0.2 at most), gain 160 at 8 mA; 2N3906: 0.06 V (0.25 at most) | |
 | 2N7000 | the typical values of onsemi NDS7002A/D | 2.03 V at 1 mA (2.1), 1.20 ohm at 10 V, 1.80 ohm at 4.5 V | leaks its most, 1 µA at 48 V. A real one's threshold is 0.8 to 3 V |
-| L7805C, AMS1117-3.3 | output, dropout, own draw, limit (ST DocID2143, AMS) | 4.97 V at 0.5 A and 3.30 V at 0.1 A; follow the input under 7 V and 4.4 V; limits 1.83 A with 9 V in and 1.1 A | the dropout at 1 A at every current; 10 µs to answer; they never shut off for heat |
+| L7805C, AMS1117-3.3 | output, dropout, own draw, limit (ST DocID2143, AMS) | 4.99 V at 0.5 A and 3.30 V at 0.1 A; follow the input under 7 V and 4.4 V; limits 1.82 A with 9 V in and 1.1 A | the dropout at 1 A at every current; 10 µs to answer |
+| Their heat | L7805: 50 °C/W to the air, 5 to the tab (ST), off at 150 °C (TI LM340, SNOSBT0L). AMS1117: 90, 15 and 165 °C (AMS) | L7805 with 9 V in and 1 ohm on its output: held back after 3.5 s, near 150 °C | one mass, its package's weight (MCC) as copper or the like: 0.743 and 0.0447 J/K; no heatsink, air at 25 °C. A real one goes off and on again round its limit; the model settles on it |
+| NE555 | TI SLFS022K: thresholds at 1/3 and 2/3 of the supply, 1.7 V lost when high, 0.15 V at 8 mA when low | 1.50 Hz with 1k, 47k and 10 µF, where the sheet's formula says 1.52 | the drop when high is that at 100 mA at every current |
+| LM358 | TI SLOS068AB: gain 100000, 0.7 MHz, 0.3 V/µs, tops 1.5 V under the supply, 40 mA out and 20 in | a follower at 1 V gives 1.00 V | nears its limits evenly; no offset, no bias current |
+| LM393 | TI SLCS005AH: 0.13 V at 4 mA, 1.3 µs | 0.130 V at 4 mA | takes 6 mA at most (what the sheet assures); no offset |
 
 A diode, a bipolar transistor or a MOSFET with a plain `.model`, whoever wrote it, needs no node: `acts::devices` finds it and livesim tells what it does from the
 volts of its pins and its amps. Under 0.1 mA it is said to block or to be off (an assumption: what a small part leaks is far less).
+
+Resistors and capacitors need no model either. A resistor is told only past the watts it bears, drawn past its limit: what its value states (`1R 2W`), or by its footprint
+(chips: Vishay document 20035; through-hole: Yageo CFR). A footprint that is not known says nothing. A capacitor of 100 µF or more tells what it is charged to
+(under that it is over before it can be followed, an assumption); any from 1 µF is told when it is past the volts its value states (`10uF/16V`), or when a polarized one
+is charged backwards by more than 1 V (Nichicon's technical notes).
 
 | It says | When |
 |---|---|

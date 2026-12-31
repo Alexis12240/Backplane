@@ -144,10 +144,12 @@ pub fn whole(netlist: &str, read: impl Fn(&str) -> Option<String>) -> String {
     }
     out
 }
-/// What the parts whose model says so answer with: the part, what of it is told (`arm`, `tone`, `rpm`, `open`, `reg`), and the node it is read at. A model says
+/// What a model can say by a node of its .subckt, `bp_` and one of these; `bp_rail_a` is the half A of a part with two.
+const ANSWERS: [&str; 8] = ["arm", "tone", "rpm", "open", "reg", "degc", "rail", "out"];
+/// What the parts whose model says so answer with: the part, what of it is told (`ANSWERS`), and the node it is read at. A model says
 /// it by a node of that name after `bp_` inside its .subckt (references/answering.lib).
 pub fn answers(lines: &[String]) -> Vec<(String, &'static str, String)> {
-    let (mut models, mut at, mut parts) = (BTreeMap::<String, Vec<&'static str>>::new(), vec![], vec![]);
+    let (mut models, mut at, mut parts) = (BTreeMap::<String, Vec<(&'static str, String)>>::new(), vec![], vec![]);
     for l in lines {
         let low = l.trim().to_ascii_lowercase();
         let w: Vec<&str> = low.split_whitespace().collect();
@@ -158,16 +160,18 @@ pub fn answers(lines: &[String]) -> Vec<(String, &'static str, String)> {
                 let of = w[1..].iter().take_while(|t| !t.contains('=') && **t != "params:").last().unwrap_or(&"").to_string();
                 parts.push((l.split_whitespace().next().unwrap_or("").to_string(), of));
             }
-            Some(_) if at.len() == 1 => for k in ["arm", "tone", "rpm", "open", "reg"] {
-                if w[1..].iter().any(|t| t.strip_prefix("bp_") == Some(k)) { let m = models.entry(at[0].clone()).or_default(); if !m.contains(&k) { m.push(k) } }
+            Some(_) if at.len() == 1 => for (k, half) in w[1..].iter().filter_map(|t| t.strip_prefix("bp_")).map(|t| t.split_once('_').unwrap_or((t, ""))) {
+                let Some(k) = ANSWERS.iter().find(|a| **a == k) else { continue };
+                let m = models.entry(at[0].clone()).or_default();
+                if !m.contains(&(*k, half.to_string())) { m.push((*k, half.to_string())) }
             },
             _ => {}
         }
     }
     // (KiCad puts an X before the reference of a part that has none)
-    parts.into_iter().flat_map(|(x, of)| models.get(&of).cloned().unwrap_or_default().into_iter().map(move |k| {
+    parts.into_iter().flat_map(|(x, of)| models.get(&of).cloned().unwrap_or_default().into_iter().map(move |(k, half)| {
         let part = if x[1..].starts_with(|c: char| c.is_ascii_alphabetic()) { x[1..].to_string() } else { x.clone() };
-        (part, k, format!("{}.bp_{k}", x.to_ascii_lowercase()))
+        (part + &half.to_ascii_uppercase(), k, format!("{}.bp_{k}{}{half}", x.to_ascii_lowercase(), if half.is_empty() { "" } else { "_" }))
     })).collect()
 }
 /// A number as SPICE writes it: `4.7k`, `1meg`, `5mA`.
@@ -222,6 +226,38 @@ pub fn diode(v: f64, amps: f64, breaks: f64) -> f64 { if amps < FLOWS { 0.0 } el
 pub fn transistor(bipolar: bool, out: f64, on: f64, amps: f64, threshold: f64) -> f64 {
     if amps < FLOWS { 0.0 } else if if bipolar { out < on } else { out < on - threshold } { 1.0 } else { 0.5 }
 }
+/// The part whose half is told: U3 for U3A, where a half is what a model says of it.
+pub fn body<'a>(what: &str, part: &'a str) -> &'a str { if ["rail", "out"].contains(&what) { part.trim_end_matches(|c: char| c.is_ascii_uppercase()) } else { part } }
+/// What a resistor or a capacitor bears, by its footprint and its value: watts for a resistor, volts for a capacitor (0: not known), and if it has a
+/// plus side. The watts are what the makers of that size give at 70 C: Vishay D/CRCW e3 (20035, 2025) for chips, Yageo CFR (2023) for a body with leads.
+/// A value that says its own (`10uF/16V`, `1R 2W`) goes first.
+pub fn bears(print: &str, value: &str) -> (f64, bool) {
+    let name = print.rsplit(':').next().unwrap_or("");
+    let said = |u: char| value.split(|c: char| c.is_whitespace() || "/,;_".contains(c)).skip(1).filter_map(|w| w.trim().strip_suffix([u, u.to_ascii_lowercase()])).find_map(number);
+    if name.starts_with("R_") {
+        const SIZES: [(&str, f64); 13] = [("_0402_", 0.1), ("_0603_", 0.125), ("_0805_", 0.125), ("_1206_", 0.25), ("_1210_", 0.5), ("_1218_", 1.0), ("_2010_", 0.75), ("_2512_", 1.0), ("DIN0204_", 1.0 / 6.0), ("DIN0207_", 0.25), ("DIN0309_", 0.5), ("DIN0414_", 1.0), ("DIN0516_", 2.0)];
+        return (said('W').or_else(|| SIZES.iter().find(|s| name.contains(s.0)).map(|s| s.1)).unwrap_or(0.0), false)
+    }
+    (said('V').unwrap_or(0.0), name.starts_with("CP_"))
+}
+/// From how many farads a capacitor is looked at, and its charge always told: under the second it is over before it can be followed, and it is told only
+/// with volts it does not bear. Both are assumptions.
+const SEEN: [f64; 2] = [1e-6, 1e-4];
+/// The capacitors of a netlist that are told: the part, its two nodes, and if its charge always is.
+pub fn capacitors(lines: &[String]) -> Vec<(String, [String; 2], bool)> {
+    let mut deep = 0;
+    lines.iter().filter_map(|l| {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        let low = w.first()?.to_ascii_lowercase();
+        if low == ".subckt" { deep += 1 } else if low == ".ends" { deep -= 1 }
+        if deep > 0 || !low.starts_with('c') || w.len() < 4 { return None }
+        let of = w[3..].iter().find_map(|v| number(v.trim_start_matches("C=").trim_start_matches("c=").trim_matches(['{', '}', '\''])))?;
+        (of >= SEEN[0]).then(|| (w[0].to_string(), [w[1].to_ascii_lowercase(), w[2].to_ascii_lowercase()], of >= SEEN[1]))
+    }).collect()
+}
+/// What a capacitor does with its volts: 0 it holds them, 1 they are more than it is made for, -1 they are the wrong way round, by more than the
+/// volt an electrolytic bears for a moment.
+pub fn charge(volts: f64, most: f64, plus: bool) -> f64 { if plus && volts < -1.0 { -1.0 } else if most > 0.0 && volts.abs() > most { 1.0 } else { 0.0 } }
 /// The netlist of a case with its parts worked by hand while it runs. `metered`: the devices of the directives whose current is read and that are no
 /// source, each behind an ammeter (`Vactd_NAME`). `netlist` is KiCad's, whose analysis and whose own lines for the parts (`still`
 /// is not in it) are left out. Each part has a node of its own, `actlN`, that livesim.rs drives with where the part stands.
@@ -264,6 +300,8 @@ pub fn live(netlist: &str, acts: &[Act], node: &BTreeMap<String, String>, metere
     out.push(format!(".model ACTON SW(Ron={CLOSED} Roff={OPEN:e} Vt=0.5 Vh=0.05)"));
     out.push(format!(".model ACTPLUG SW(Ron={CLOSED} Roff={OUT:e} Vt=0.5 Vh=0.05)"));
     out.push(format!(".model ACTOFF SW(Ron={CLOSED} Roff={OPEN:e} Vt=-0.5 Vh=0.05)"));
+    // (the charge SPICE minds by default, 1e-14 C, has it crawl over picofarads nobody can see: this is ten of them by a volt)
+    if !out.iter().any(|l| l.to_ascii_lowercase().contains("chgtol")) { out.push(".options chgtol=1e-11".into()) }
     out.push(format!(".tran {step} {long} 0 {step}"));
     out.push(".end".into());
     out
@@ -281,7 +319,7 @@ pub fn node(net: &str) -> String {
 const TEXT_MAX: usize = 200_000;
 /// What a case keeps for its parts to be worked: the netlist, what is read of it, and which of those each net and pad is. `taps`: each pad, its net,
 /// the ammeter its current is in and which way it goes.
-pub fn kept(netlist: &str, acts: &[Act], pins: &BTreeMap<String, String>, hanging: &[String], metered: &[String], nodes: &BTreeMap<String, String>, taps: &[(String, String, String, f64)]) -> Value {
+pub fn kept(netlist: &str, acts: &[Act], pins: &BTreeMap<String, String>, hanging: &[String], metered: &[String], nodes: &BTreeMap<String, String>, taps: &[(String, String, String, f64)], bears: &BTreeMap<String, (f64, bool)>) -> Value {
     if netlist.is_empty() || netlist.len() > TEXT_MAX { return Value::Null }
     let mut lines = live(netlist, acts, pins, metered, super::livesim::STEP, super::livesim::LONG);
     let end = lines.len() - 2;
@@ -295,6 +333,13 @@ pub fn kept(netlist: &str, acts: &[Act], pins: &BTreeMap<String, String>, hangin
         let of: Vec<Value> = d.nodes.into_iter().map(|n| if n == "0" || n == "gnd" { Value::Null } else { json!(at(n)) }).collect();
         json!([d.part, d.is, of, d.k, d.sign])
     }));
+    told.extend(capacitors(&lines).into_iter().map(|(part, n, always)| {
+        let (most, plus) = bears.get(&part).copied().unwrap_or_default();
+        let of: Vec<Value> = n.into_iter().map(|n| if n == "0" || n == "gnd" { Value::Null } else { json!(at(n)) }).collect();
+        json!([part, "charge", of, most, plus, always])
+    }));
+    // (a resistor is told once it takes more than it bears)
+    told.extend(bears.iter().filter(|(r, b)| r.starts_with('R') && b.0 > 0.0 && taps.iter().any(|t| t.0.rsplit_once('.').is_some_and(|p| p.0 == r.as_str()))).map(|(r, b)| json!([r, "load", null, b.0])));
     json!({"answers": told, "lines": lines, "read": read, "acts": said(acts), "nets": nets, "pads": pads})
 }
 /// The parts as the window has them: `{ref, does, at}`, in the order livesim.rs knows them by.

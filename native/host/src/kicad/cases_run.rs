@@ -194,7 +194,7 @@ pub fn live(b: &Pcb, case: &Value, made: &cases::Solved) -> Result<Value, String
     let refs = cases::refs(case);
     marks.extend(refs.iter().filter_map(|r| Some(json!({"at": places.get(r)?, "pad": r}))));
     let first = maps.first().ok_or("no copper")?;
-    let lamps: Vec<Value> = case["lamps"].as_array().into_iter().flatten().cloned().chain(case["live"]["answers"].as_array().into_iter().flatten().filter(|a| !case["lamps"].as_array().into_iter().flatten().any(|l| l["ref"] == a[0])).map(|a| json!({"ref": a[0]}))).collect();
+    let lamps: Vec<Value> = case["lamps"].as_array().into_iter().flatten().cloned().chain(case["live"]["answers"].as_array().into_iter().flatten().filter(|a| !case["lamps"].as_array().into_iter().flatten().any(|l| l["ref"] == a[0])).map(|a| json!({"ref": super::acts::body(a[1].as_str().unwrap_or(""), a[0].as_str().unwrap_or(""))}))).collect();
     Ok(json!({"copper": true, "live": true, "case": case["case"], "kind": "voltage", "at": [0.0], "x0": grid.x0, "y0": grid.y0, "pitch": grid.pitch, "nx": grid.nx, "ny": grid.ny, "frames": [runs(&cells)],
         "range": volts, "nets": of.iter().map(|n| n.0).collect::<Vec<_>>(), "colors": first["colors"], "steps": first["steps"], "ticks": first["ticks"], "marks": marks, "lamps": lamps, "acts": case["live"]["acts"], "parts": refs}))
 }

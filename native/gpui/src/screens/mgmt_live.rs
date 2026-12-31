@@ -57,18 +57,24 @@ fn seen(amps: f64) -> f64 { if amps.abs() < 1e-6 { 0.0 } else { amps } }
 /// What a part answers, in words: `K1 pulled in`.
 fn answer(r: &str, a: &Value) -> String {
     let at = a["at"].as_f64().unwrap_or(0.0);
-    let with = |key: &str| tf(key, &[("a", super::mgmt_power::unit(seen(a["amps"].as_f64().unwrap_or(0.0)), "A").into()), ("v", super::mgmt_power::unit((a["volts"].as_f64().unwrap_or(0.0) * 1e3).round() / 1e3, "V").into())]);
+    let with = |key: &str| tf(key, &[("a", super::mgmt_power::unit(seen(a["amps"].as_f64().unwrap_or(0.0)), "A").into()), ("v", super::mgmt_power::unit((a["volts"].as_f64().unwrap_or(0.0) * 1e3).round() / 1e3, "V").into()),
+        ("w", super::mgmt_power::unit(a["watts"].as_f64().unwrap_or(0.0), "W").into()), ("m", super::mgmt_power::unit(a["most"].as_f64().unwrap_or(0.0), if a["is"] == "load" { "W" } else { "V" }).into())]);
     let is = match s(a, "is") {
         "diode" => with(if at > 0.0 { "gpui.mgmt.live.conducts" } else if at < 0.0 { "gpui.mgmt.live.holds" } else { "gpui.mgmt.live.blocks" }),
         "bjt" | "fet" => with(if at > 0.75 { "gpui.mgmt.live.on" } else if at > 0.0 { "gpui.mgmt.live.part" } else { "gpui.mgmt.live.off" }),
-        "reg" => tf(if at > 1.5 { "gpui.mgmt.live.limit" } else if at > 0.5 { "gpui.mgmt.live.steady" } else { "gpui.mgmt.live.low" }, &[]),
+        "reg" => tf(if at > 2.5 { "gpui.mgmt.live.hot" } else if at > 1.5 { "gpui.mgmt.live.limit" } else if at > 0.5 { "gpui.mgmt.live.steady" } else { "gpui.mgmt.live.low" }, &[]),
+        "charge" => with(if at > 0.0 { "gpui.mgmt.live.strained" } else if at < 0.0 { "gpui.mgmt.live.reversed" } else { "gpui.mgmt.live.charged" }),
+        "load" => with("gpui.mgmt.live.loaded"),
+        "rail" => tf(if at > 0.5 { "gpui.mgmt.live.top" } else if at < -0.5 { "gpui.mgmt.live.bottom" } else { "gpui.mgmt.live.linear" }, &[]),
+        "out" => tf(if at > 0.5 { "gpui.mgmt.live.high" } else { "gpui.mgmt.live.lowout" }, &[]),
         "arm" => tf(if at > 0.5 { "gpui.mgmt.live.arm" } else { "gpui.mgmt.live.free" }, &[]),
         "tone" if at > 0.0 => tf("gpui.mgmt.live.tone", &[("n", super::mgmt_power::unit(at, "Hz").into())]),
         "tone" => tf("gpui.mgmt.live.quiet", &[]),
         "rpm" => tf("gpui.mgmt.live.rpm", &[("n", format!("{:.0}", (at / 10.0).round() * 10.0).into())]),
         _ => tf(if at > 0.5 { "gpui.mgmt.live.open" } else { "gpui.mgmt.live.whole" }, &[]),
     };
-    format!("{r}: {is}") // i18n-ok: a name and what it does
+    let hot = a["degc"].as_f64().map(|c| format!(", {c:.0} °C")).unwrap_or_default(); // i18n-ok: a number and its unit
+    format!("{r}: {is}{hot}") // i18n-ok: a name and what it does
 }
 fn next(app: &Backplane) { if let Some(l) = &app.screens.mgmt.power_live { ask(app, json!({"do": "next", "since": l.seq}), "power-live-next") } }
 
@@ -197,8 +203,11 @@ pub fn bar(m: &super::mgmt::Mgmt, light: bool, cx: &mut Context<Backplane>) -> O
     }
     // what lights, how much and by what current; then the volts of the nets
     let num = |v: &Value| v.as_f64().unwrap_or(0.0);
-    let mut told: Vec<String> = l.now["lights"].as_object().into_iter().flatten().filter(|(r, _)| l.now["answers"][r.as_str()].is_null()).map(|(r, v)| format!("{r}: {} · {:.0} %", super::mgmt_power::unit(seen(num(&l.now["parts"][r])), "A"), num(v) * 100.0)).collect(); // i18n-ok: a name and its numbers
-    told.extend(l.now["answers"].as_object().into_iter().flatten().map(|(r, a)| answer(r, a)));
+    let mut told: Vec<String> = l.now["lights"].as_object().into_iter().flatten().filter(|(r, _)| l.now["lamps"].as_array().into_iter().flatten().any(|x| x == r.as_str())).map(|(r, v)| format!("{r}: {} · {:.0} %", super::mgmt_power::unit(seen(num(&l.now["parts"][r])), "A"), num(v) * 100.0)).collect(); // i18n-ok: a name and its numbers
+    // (what is past a limit first, as the hub marks it: the room is short)
+    let mut said: Vec<(bool, String)> = l.now["answers"].as_object().into_iter().flatten().map(|(r, a)| (num(&l.now["lights"][r]) > -1.5, answer(r, a))).collect();
+    said.sort_by_key(|s| s.0);
+    told.extend(said.into_iter().map(|s| s.1));
     told.extend(l.now["nets"].as_object().into_iter().flatten().filter(|(_, v)| num(v).abs() > 1e-3).map(|(n, v)| format!("{n}: {}", super::mgmt_power::unit((num(v) * 1e3).round() / 1e3, "V")))); // i18n-ok: a net and its volts
     let slow = l.now["pace"].as_f64().filter(|p| *p > 0.0 && *p < 0.8);
     let title = if l.picture.is_none() { tf("gpui.mgmt.live.starting", &[]) } else { tf("gpui.mgmt.live.title", &[]) };
@@ -206,7 +215,7 @@ pub fn bar(m: &super::mgmt::Mgmt, light: bool, cx: &mut Context<Backplane>) -> O
         .child(div().w_full().flex().items_center().gap_2().child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(crate::scale::tpx(14.)).font_weight(FontWeight::BOLD).child(title)).child(close))
         .child(parts)
         // (one height, whatever it says: SexyRendr's window above it must not change its size with the words)
-        .child(div().h(crate::scale::tpx(18.) * 4.).line_height(crate::scale::tpx(18.)).overflow_hidden().flex().flex_wrap().gap_x_4().children(told.into_iter().map(|t| div().flex_shrink_0().whitespace_nowrap().child(t))))
+        .child(div().h(crate::scale::tpx(18.) * 5.).line_height(crate::scale::tpx(18.)).overflow_hidden().flex().flex_wrap().gap_x_4().children(told.into_iter().map(|t| div().flex_shrink_0().whitespace_nowrap().child(t))))
         .child(div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(match slow { Some(p) => tf("gpui.mgmt.live.slow", &[("n", format!("{:.0}", p * 100.0).into())]), None => tf("gpui.mgmt.live.note", &[]) }))
         .into_any_element())
 }

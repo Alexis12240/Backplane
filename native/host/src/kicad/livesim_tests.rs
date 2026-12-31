@@ -14,5 +14,10 @@ fn a_picture_told() {
     let v = told(&q, 1, &json!({"y": [0.1, 0.7, 0.02, 2.0], "mean": [0.1, 0.7, 0.02, 2.0]}));
     assert_eq!(v["answers"], json!({"Q1": {"is": "bjt", "at": 1.0, "volts": 0.1, "amps": 0.02}, "D2": {"is": "diode", "at": 0.0, "volts": 0.7, "amps": 0.0}, "U1": {"is": "reg", "at": 2.0}}));
     assert_eq!(v["lights"], json!({"Q1": -1.0, "D1": 1.0, "D2": 0.0, "U1": -2.0}));
+    // a resistor with a watt on a quarter, a capacitor the wrong way round, a regulator's heat and the halves of an amplifier
+    let r = json!({"live": {"nets": [["A", 0], ["GND", null]], "pads": [["R1.1", "A", 1, 1.0], ["R1.2", "GND", 1, -1.0], ["R2.1", "A", 1, 0.1]], "answers": [["R1", "load", null, 0.25], ["R2", "load", null, 0.25], ["C1", "charge", [null, 0], 16.0, true], ["U1", "degc", 2], ["U1", "reg", 3], ["U2A", "rail", 3], ["U2B", "rail", 4]]}});
+    let v = told(&r, 1, &json!({"y": [5.0, 0.2, 96.0, 1.0, 0.0], "mean": [5.0, 0.2, 96.0, 1.0, 0.0]}));
+    assert_eq!(v["answers"], json!({"R1": {"is": "load", "at": 1.0, "watts": 1.0, "most": 0.25}, "C1": {"is": "charge", "at": -1.0, "volts": 5.0, "most": 16.0}, "U1": {"is": "reg", "at": 1.0, "degc": 96.0}, "U2A": {"is": "rail", "at": 1.0}, "U2B": {"is": "rail", "at": 0.0}}));
+    assert_eq!(v["lights"], json!({"R1": -2.0, "R2": 0.0, "C1": -2.0, "U1": -1.0, "U2": -1.0}));
     assert_eq!(told(&case, 4, &json!({"error": "x"}))["error"], "x");
 }
