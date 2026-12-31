@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <numeric>
 
@@ -26,6 +27,36 @@ struct TriBuild {
     Vec3 centroid;
     uint32_t srcIdx;
 };
+
+// Out here, and `subdivide` below not a generic lambda: Visual C++ 14.52 ends with an internal error on them inside of one.
+constexpr int kBins = 16;
+// What a step down the tree costs, in triangles tested.
+constexpr float kStep = 2.0f;
+struct Bin { Aabb box; uint32_t in = 0, out = 0; };
+struct Best { float cost = 1e30f; int axis = -1; float at = 0.0f; uint32_t more = 0; Aabb left, right; };
+
+// The cheapest of the planes between the bins of `count` triangles.
+void sweep(Best& best, const Bin* bins, int axis, float from, float span, uint32_t count) {
+    Aabb rightBox[kBins];
+    uint32_t rightCount[kBins];
+    Aabb box;
+    uint32_t n = 0;
+    for (int i = kBins - 1; i > 0; --i) {
+        box.grow(bins[i].box);
+        n += bins[i].out;
+        rightBox[i] = box;
+        rightCount[i] = n;
+    }
+    box = Aabb{};
+    n = 0;
+    for (int i = 1; i < kBins; ++i) {
+        box.grow(bins[i - 1].box);
+        n += bins[i - 1].in;
+        if (n == 0 || rightCount[i] == 0) continue;
+        const float cost = n * box.area() + rightCount[i] * rightBox[i].area();
+        if (cost < best.cost) best = {cost, axis, from + span * (float(i) / kBins), n + rightCount[i] - count, box, rightBox[i]};
+    }
+}
 
 inline bool intersectAabb(const Vec3& orig, const Vec3& invDir, const float bmin[3], const float bmax[3],
                           float tMin, float tMax, float& tHit) {
@@ -135,11 +166,6 @@ void SceneBvh::build(const LoadedScene& scene, const Mat4& assembly, const std::
     std::vector<uint32_t> order; // the triangles as the leaves have them
     order.reserve(rawTris.size() + spare);
 
-    struct Bin { Aabb box; uint32_t in = 0, out = 0; };
-    static constexpr int kBins = 16; // static: Visual C++ does not see it in a lambda within a lambda
-    // What a step down the tree costs, in triangles tested.
-    constexpr float kStep = 2.0f;
-
     // The part of a triangle between two planes across an axis, within the box it has already.
     const auto between = [&](const TriBuild& ref, int axis, float lo, float hi) {
         const GpuBvhTri& t = rawTris[ref.srcIdx];
@@ -171,7 +197,7 @@ void SceneBvh::build(const LoadedScene& scene, const Mat4& assembly, const std::
     const auto real = [](const Aabb& b) { return b.mn.x <= b.mx.x && b.mn.y <= b.mx.y && b.mn.z <= b.mx.z; };
 
     float whole = 0.0f;
-    auto subdivide = [&](auto&& self, uint32_t nodeIdx, std::vector<TriBuild> refs, int depth) -> void {
+    std::function<void(uint32_t, std::vector<TriBuild>, int)> subdivide = [&](uint32_t nodeIdx, std::vector<TriBuild> refs, int depth) {
         const uint32_t count = static_cast<uint32_t>(refs.size());
         Aabb bounds, centBounds;
         for (auto& r : refs) {
@@ -192,29 +218,6 @@ void SceneBvh::build(const LoadedScene& scene, const Mat4& assembly, const std::
         // Stop splitting pathological trees instead of silently dropping hits.
         if (count <= 1 || depth == 32) return leaf();
 
-        struct Best { float cost = 1e30f; int axis = -1; float at = 0.0f; uint32_t more = 0; Aabb left, right; };
-        // The cheapest of the planes between the bins.
-        const auto sweep = [&](Best& best, const Bin* bins, int axis, float from, float span) {
-            Aabb rightBox[kBins];
-            uint32_t rightCount[kBins];
-            Aabb box;
-            uint32_t n = 0;
-            for (int i = kBins - 1; i > 0; --i) {
-                box.grow(bins[i].box);
-                n += bins[i].out;
-                rightBox[i] = box;
-                rightCount[i] = n;
-            }
-            box = Aabb{};
-            n = 0;
-            for (int i = 1; i < kBins; ++i) {
-                box.grow(bins[i - 1].box);
-                n += bins[i - 1].in;
-                if (n == 0 || rightCount[i] == 0) continue;
-                const float cost = n * box.area() + rightCount[i] * rightBox[i].area();
-                if (cost < best.cost) best = {cost, axis, from + span * (float(i) / kBins), n + rightCount[i] - count, box, rightBox[i]};
-            }
-        };
         Best object, space;
         for (int axis = 0; axis < 3; ++axis) {
             const float from = centBounds.mn[axis], span = centBounds.mx[axis] - from;
@@ -226,7 +229,7 @@ void SceneBvh::build(const LoadedScene& scene, const Mat4& assembly, const std::
                 ++b.out;
                 b.box.grow(r.box);
             }
-            sweep(object, bins, axis, from, span);
+            sweep(object, bins, axis, from, span, count);
         }
         // Worth a look only where the halves would lie well across one another.
         Aabb both;
@@ -249,7 +252,7 @@ void SceneBvh::build(const LoadedScene& scene, const Mat4& assembly, const std::
                         if (real(part)) bins[i].box.grow(part);
                     }
                 }
-                sweep(space, bins, axis, from, span);
+                sweep(space, bins, axis, from, span, count);
             }
         }
         const bool cuts = space.axis >= 0 && space.cost < object.cost && space.more <= spare;
@@ -290,11 +293,11 @@ void SceneBvh::build(const LoadedScene& scene, const Mat4& assembly, const std::
         nodes[nodeIdx].leftOrFirst = leftChild;
         nodes[nodeIdx].count = 0;
 
-        self(self, leftChild, std::move(left), depth + 1);
-        self(self, leftChild + 1, std::move(right), depth + 1);
+        subdivide(leftChild, std::move(left), depth + 1);
+        subdivide(leftChild + 1, std::move(right), depth + 1);
     };
 
-    subdivide(subdivide, 0, std::move(buildInfo), 0);
+    subdivide(0, std::move(buildInfo), 0);
 
     triangles.resize(order.size());
     for (size_t i = 0; i < order.size(); ++i) triangles[i] = rawTris[order[i]];
