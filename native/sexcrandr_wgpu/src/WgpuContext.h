@@ -87,6 +87,7 @@ class WgpuContext {
     WGPUInstance instance = nullptr;
     WGPUAdapter adapter = nullptr;
     WGPUDevice device = nullptr;
+    bool software = false; // no card: the shaders run on the processor
     bool rays = false; // the card finds what a ray meets by itself (bp_rays.h)
     WGPUQueue queue = nullptr;
     WGPUSurface surface = nullptr;

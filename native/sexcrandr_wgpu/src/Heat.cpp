@@ -496,17 +496,17 @@ WGPUBindGroup HeatLayer::mapGroup(const WgpuContext& ctx) {
     if (mFieldBG) return mFieldBG;
     if (!mFieldUbo) {
         const FieldsUbo none{};
-        mFieldUbo = ctx.createBuffer(nullptr, sizeof(FieldsUbo), WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "field_ubo");
+        mFieldUbo = ctx.createBuffer(nullptr, sizeof(FieldsUbo), WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc, "field_ubo");
         wgpuQueueWriteBuffer(ctx.queue, mFieldUbo, 0, &none, sizeof(none));
     }
     if (!mData) {
         const float none[4]{};
-        mData = ctx.createBuffer(none, sizeof(none), WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "field_at");
+        mData = ctx.createBuffer(none, sizeof(none), WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc, "field_at");
         mDataBytes = sizeof(none);
     }
     if (!mLamps) {
         const std::vector<uint8_t> none(kLampHead + kMostLamps * sizeof(LampGpu));
-        mLamps = ctx.createBuffer(none.data(), none.size(), WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "lamps");
+        mLamps = ctx.createBuffer(none.data(), none.size(), WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc, "lamps");
     }
     WGPUBindGroupEntry e[3]{};
     e[2].binding = 2; e[2].buffer = mLamps; e[2].size = WGPU_WHOLE_SIZE;
@@ -681,7 +681,7 @@ void HeatLayer::prepare(const WgpuContext& ctx, const sexcrandr::SceneManifest& 
         const size_t bytes = data.size() * sizeof(float);
         if (bytes != mDataBytes) {
             if (mData) wgpuBufferRelease(mData);
-            mData = ctx.createBuffer(nullptr, bytes, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "field_at");
+            mData = ctx.createBuffer(nullptr, bytes, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc, "field_at");
             mDataBytes = bytes;
             wgpuBindGroupRelease(mFieldBG);
             mFieldBG = nullptr;

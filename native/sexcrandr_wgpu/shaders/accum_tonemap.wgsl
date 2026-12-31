@@ -89,7 +89,7 @@ fn lensBlur(px : vec2<i32>, center : vec3<f32>) -> vec4<f32> {
         axis = vec2<f32>(-0.737369 * axis.x - 0.675490 * axis.y, 0.675490 * axis.x - 0.737369 * axis.y);
     }
     if (radius < 0.5) { return vec4<f32>(center, radius); }
-    let count = clamp(i32(radius * radius * 1.5), 8, 56);
+    let count = clamp(i32(radius * radius * 1.5), 8, 32);
     var total = 1.0 / max(1.0, own * own);
     var sum = center * total;
     axis = vec2<f32>(1.0, 0.0);
@@ -116,7 +116,7 @@ fn fs_lens(in : VsOut) -> @location(0) vec4<f32> {
 }
 
 // That at a pixel of the picture, and where it is narrow the blur of the pixel itself.
-const LENS_WIDE : f32 = 3.0;
+const LENS_WIDE : f32 = 2.0;
 fn lensAt(px : vec2<i32>, uv : vec2<f32>, center : vec3<f32>) -> vec3<f32> {
     let size = vec2<f32>(textureDimensions(tLens));
     let hi = vec2<i32>(size) - 1;

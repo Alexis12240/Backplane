@@ -10,6 +10,7 @@
 #include "Sieve.h"
 #include "VecMath.h"
 #include "SceneConfig.h"
+#include "CpuTrace.h"
 #include "WgpuContext.h"
 
 #include <filesystem>
@@ -235,12 +236,16 @@ class DeferredRenderer {
     SceneBvh mBvh;
     HeatLayer mHeat;
     LitPart mLit;
+#ifdef SEXCRANDR_CPU_TRACE
+    CpuTrace mCpuTrace;
+#endif
     Sieve mSieve;
     Past mPast;            // the pictures of a moving view before this one
     Past mPastTraced;      // the same of a traced film
     Past mPastLarger;      // and of a drawn one larger than what is drawn for it
     bool mShowLarger = false;
     Past* mPastNow = &mPast; // which of the two that are drawn
+    static void timed(const WgpuContext& ctx, WGPUCommandEncoder& enc, const char* pass); // with SEXCRANDR_PROFILE: how long since the last
     void showLarger(const WgpuContext& ctx, Past& past, WGPUTextureView light, const char* way, float larger);
     GpuTexture mClean;     // its last picture, without its grain
     Past* mLargerShown = nullptr;
