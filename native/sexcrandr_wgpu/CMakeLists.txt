@@ -164,8 +164,10 @@ else()
         COMMAND "${SEXCRANDR_CLANG}" -std=c++17 -O3 -DNDEBUG -mavx2 -mfma -mf16c -mbmi -w ${CPU_TRACE_FLAGS}
                 -ffp-contract=fast -fno-math-errno -freciprocal-math -fno-signed-zeros -fno-trapping-math
                 -I "${WGPU_ROOT}/include" -I "${CMAKE_CURRENT_SOURCE_DIR}/cpu" -I "${SEXCRANDR_SHARED_DIR}/src"
+                "-I$<JOIN:$<TARGET_PROPERTY:nlohmann_json::nlohmann_json,INTERFACE_INCLUDE_DIRECTORIES>,;-I>"
                 -c "${CMAKE_CURRENT_SOURCE_DIR}/src/CpuTrace.cpp" -o "${CPU_TRACE}"
-        DEPENDS src/CpuTrace.cpp src/CpuTrace.h src/Bvh.h src/WgpuContext.h cpu/metal.h cpu/wide.h cpu/pathtrace.inc)
+        DEPENDS src/CpuTrace.cpp src/CpuTrace.h src/Bvh.h src/WgpuContext.h cpu/metal.h cpu/wide.h cpu/pathtrace.inc
+        COMMAND_EXPAND_LISTS)
     target_sources(sexcrandr_wgpu PRIVATE "${CPU_TRACE}")
     target_compile_definitions(sexcrandr_wgpu PRIVATE SEXCRANDR_CPU_TRACE=1)
 endif()
