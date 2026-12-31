@@ -2,6 +2,7 @@
 #include "NativeDialogs.h"
 #include "Movie.h"
 #include "Outlet.h"
+#include "Live.h"
 #include "Shots.h"
 #include "VecMath.h"
 #include "Renderer.h"
@@ -633,6 +634,7 @@ class Playing {
     static constexpr uint32_t kFinest = 8; // samples of a saved picture
     // A saved film is traced like a finished picture instead of drawn, `samples` new ones a picture (0: as many as suits the computer),
     // unless its script builds the board, for the tracer has it only whole.
+    void live(Live&& circuit) { mLive = std::move(circuit); }
     void trace(int samples) { mTrace = samples > 0 ? uint32_t(samples) : bySoftware() ? 2u : 4u; }
 
     // Says `play began SECONDS` or `play failed WHY`.
@@ -681,6 +683,7 @@ class Playing {
         if (mShots->moment(mAt, before, aspect, cam, rs.flipBack, built)) renderer.forgetPast();
         mFlip = rs.flipBack;
         renderer.build(ctx, built);
+        for (const auto& said : mLive.at(mShots->live(mAt))) handCommand(ctx, renderer, said);
         rs.bakedAO *= built.placed;
         rs.realtime = rs.waits = true;
         rs.pathtrace = rs.useOidn = rs.rtIndirect = false;
@@ -731,6 +734,7 @@ class Playing {
 
   private:
     std::optional<Shots> mShots;
+    Live mLive;
     std::unique_ptr<MovieQueue> mMovie;
     std::filesystem::path mFile, mPart;
     uint32_t mTrace = 0;
@@ -1153,7 +1157,7 @@ int main(int argc, char** argv) {
         bool flagRtIndirect = false;
         bool flagOidn = false;
         bool flagServe = false, flagRaw = false, flagWait = false;
-        std::string heatFile, mapFile, heatWay = "1";
+        std::string heatFile, mapFile, liveFile, heatWay = "1";
         bool heatSmoke = true, fullscreen = false;
         std::filesystem::path playFile, saveFile;
         std::string customAssetsDir;
@@ -1170,6 +1174,7 @@ int main(int argc, char** argv) {
             if (a == "--wait") { flagWait = true; continue; }
             if (a == "--heat" && i + 1 < argc) { heatFile = argv[++i]; continue; }
             if (a == "--map" && i + 1 < argc) { mapFile = argv[++i]; continue; }
+            if (a == "--live" && i + 1 < argc) { liveFile = argv[++i]; continue; }
             if (a == "--heat-way" && i + 1 < argc) { heatWay = argv[++i]; continue; }
             if (a == "--no-smoke") { heatSmoke = false; continue; }
             if (a == "--play" && i + 1 < argc) { playFile = std::filesystem::u8path(argv[++i]); continue; }
@@ -1185,7 +1190,7 @@ int main(int argc, char** argv) {
             std::cerr << "Usage: sexcrandr_wgpu --scene <scene.json> [--headless --out out.png] "
                          "[--shot hero|closeup|macro|top|bottom|...] [--width W] [--height H] "
                          "[--samples N] [--pathtrace] [--rt] [--oidn] [--serve [--raw]] [--wait] "
-                         "[--heat film.json [--heat-way 0..1] [--no-smoke]] [--map map.json] "
+                         "[--heat film.json [--heat-way 0..1] [--no-smoke]] [--map map.json [--live live.json]] "
                          "[--play shots.json [--save film.mp4] [--fullscreen]]\n";
             return 1;
         }
@@ -1307,6 +1312,7 @@ int main(int argc, char** argv) {
                 cam.fstop = s.value("aperture", 18.0f);
                 cam.dofEnabled = cli.dof;
                 Playing playing;
+                if (!liveFile.empty()) playing.live(Live::read(std::filesystem::u8path(liveFile)));
                 if (flagPathtrace) playing.trace(cli.samples);
                 if (!playing.begin(renderer, manifest, playFile, saveFile, uint32_t(cli.width), uint32_t(cli.height))) return 6;
                 const RenderSettings rs = settingsFromJson(s, schema, manifest, assetsDir, ctx, renderer);
@@ -1547,6 +1553,8 @@ int main(int argc, char** argv) {
         if (!playFile.empty()) {
             if (fullscreen) SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP);
             s["hud"] = s["inspector"] = false;
+            if (!mapFile.empty()) renderer.heat().show(CopperMap::read(mapFile));
+            if (!liveFile.empty()) playing.live(Live::read(std::filesystem::u8path(liveFile)));
             if (flagPathtrace) playing.trace(cli.samples);
             playing.begin(renderer, manifest, playFile, saveFile, uint32_t(cli.width), uint32_t(cli.height));
         }
