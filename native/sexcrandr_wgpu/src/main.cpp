@@ -17,6 +17,9 @@
 #define SDL_MAIN_HANDLED
 #endif
 #include <SDL.h>
+#ifdef _WIN32
+#include <SDL_syswm.h>
+#endif
 #include <imgui.h>
 #include <imgui_impl_sdl2.h>
 
@@ -51,6 +54,54 @@ using namespace sexcrandr;
 using namespace sexcrandr::wgpu_app;
 
 namespace {
+
+#ifdef _WIN32
+// Windows opens what a background process starts behind the window in use, and gives it no keys. A script's window comes over the others once, when it
+// has a picture, and is one among them again; until it is clicked, Escape is heard for as long as it is the one on top.
+class InFront {
+  public:
+    void tick(SDL_Window* window) {
+        if (++mTurn < 3) return; // the first pictures
+        if (mStep == 0) {
+            mWindow = handle(window);
+            if (!mWindow) return;
+            place(HWND_TOPMOST);
+            mSince = SDL_GetTicks64();
+            mStep = 1;
+        } else if (mStep == 1 && SDL_GetTicks64() - mSince > 300) {
+            place(HWND_NOTOPMOST);
+            mStep = 2;
+        }
+        const SHORT key = GetAsyncKeyState(VK_ESCAPE); // the low bit: pressed since the last time, however long a picture took
+        const bool down = (key & 0x8000) != 0;
+        if ((down || (key & 1)) && !mDown && GetForegroundWindow() != mWindow && onTop()) {
+            SDL_Event e{};
+            e.type = SDL_KEYDOWN;
+            e.key.state = SDL_PRESSED;
+            e.key.keysym.sym = SDLK_ESCAPE;
+            SDL_PushEvent(&e);
+        }
+        mDown = down;
+    }
+
+  private:
+    static HWND handle(SDL_Window* window) {
+        SDL_SysWMinfo info;
+        SDL_VERSION(&info.version);
+        return SDL_GetWindowWMInfo(window, &info) ? info.info.win.window : nullptr;
+    }
+    void place(HWND after) const { SetWindowPos(mWindow, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
+    bool onTop() const {
+        RECT r{};
+        GetWindowRect(mWindow, &r);
+        return GetAncestor(WindowFromPoint({(r.left + r.right) / 2, (r.top + r.bottom) / 2}), GA_ROOT) == mWindow;
+    }
+    HWND mWindow = nullptr;
+    int mStep = 0, mTurn = 0;
+    Uint64 mSince = 0;
+    bool mDown = false;
+};
+#endif
 
 // Preserve single-byte visibility messages for older hosts. New actions
 // are newline-delimited and may arrive split across arbitrary pipe reads.
@@ -1393,12 +1444,6 @@ int main(int argc, char** argv) {
         Playing playing;
         if (!playFile.empty()) {
             if (fullscreen) SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP);
-#ifdef _WIN32
-            // Windows opens what a background process starts behind the window in use: over the others once, and then one among them.
-            SDL_SetWindowAlwaysOnTop(window, SDL_TRUE);
-            SDL_RaiseWindow(window);
-            SDL_SetWindowAlwaysOnTop(window, SDL_FALSE);
-#endif
             s["hud"] = s["inspector"] = false;
             playing.begin(renderer, manifest, playFile, saveFile, uint32_t(cli.width), uint32_t(cli.height));
         }
@@ -1579,7 +1624,13 @@ int main(int argc, char** argv) {
         std::chrono::steady_clock::time_point awake{};
         for (const auto& line : early) handleAction(line);
         if (embedded && flagWait) std::cout << "loaded" << std::endl;
+#ifdef _WIN32
+        InFront front;
+#endif
         while (running) {
+#ifdef _WIN32
+            if (!playFile.empty()) front.tick(window);
+#endif
             // Detached windows keep their own event loop and survive hub EOF.
             if (!embedded) {
                 const bool shown = visible;
