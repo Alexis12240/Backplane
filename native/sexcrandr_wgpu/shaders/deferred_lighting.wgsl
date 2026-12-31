@@ -576,6 +576,17 @@ fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
         let inside = textureLoad(tRtGI, px, 0);
         through = inside.rgb;
         body = 0.64 * inside.a;
+    } else if (rt0.a > 2.0 && i32(round(rt3.w)) == 3 && lamps.count > 0u) {
+        // Until the tracer's shader is there to look into it, a lit body shows its chip's light at least, as through a ball of its width.
+        let at = reconstructWorldPos(in.uv, depth);
+        let to = normalize(at - uLight.cameraPos.xyz);
+        for (var i = 0u; i < min(lamps.count, MOST_LAMPS); i++) {
+            let l = lamps.lamp[i];
+            if (distance(at, l.body.xyz) > l.reach.x * 1.05) { continue; }
+            let far = 2.0 * l.body.w * max(0.25, dot(normalize(rt1.xyz), -to));
+            for (var k = 0; k < 4; k++) { through += 0.35 * lampHaze(l, at, to, far, (f32(k) + 0.5) * 0.25); }
+            break;
+        }
     }
     let base = rt0.rgb * body;
     let bakedAO = min(rt0.a, 1.0); // above 1: a body light enters (gbuffer.wgsl)
