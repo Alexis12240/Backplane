@@ -690,7 +690,6 @@ class Playing {
 
     // One picture of the film: drawn, and written. False when it has ended, well or not.
     bool step(const WgpuContext& ctx, DeferredRenderer& renderer, CameraState& cam, RenderSettings rs) {
-        const uint32_t samples = bySoftware() ? 2 : kFinest;
         if (!pose(ctx, renderer, cam, rs, float(mWidth) / float(mHeight), 0.0f)) {
             const bool whole = mMovie->close();
             std::error_code failed;
@@ -700,8 +699,9 @@ class Playing {
         const bool traced = mTrace && !mShots->builds();
         // On the processor a large film is put together from pictures of half its width and height (past.wgsl).
         static const char* asked = std::getenv("SEXCRANDR_LARGER");
-        const bool half = traced && mWidth % 2 == 0 && mHeight % 2 == 0 && (asked ? *asked == '2' : bySoftware() && mHeight > 1080);
+        const bool half = mWidth % 2 == 0 && mHeight % 2 == 0 && (asked ? *asked == '2' : bySoftware() && mHeight > 1080);
         rs.larger = half ? 2 : 1;
+        const uint32_t samples = !bySoftware() ? kFinest : half ? 1 : 2;
         renderer.resize(ctx, mWidth / rs.larger, mHeight / rs.larger);
         if (traced) {
             static const bool alone = std::getenv("SEXCRANDR_ALONE") != nullptr; // to compare: nothing from the pictures before

@@ -19,10 +19,11 @@ class Past {
         Mat4 onBoard{};                              // the world to the board, m
         std::vector<std::array<float, 6>> begun{};   // displays that show another picture than before: corner and two sides, mm on it
     };
-    // The light of `now` (`width` x `height`, linear) joined with what the pictures before knew. It is kept for the next.
+    // The light of `now` (`width` x `height`, linear) joined with what the pictures before knew. It is kept for the next. `way`: the shader's entry,
+    // the same each time.
     WGPUTextureView join(const WgpuContext& ctx, WGPUCommandEncoder enc, const std::filesystem::path& shaders, WGPUSampler smooth,
                          WGPUTextureView now, WGPUTextureView depth, const View& view, uint32_t width, uint32_t height,
-                         bool traced = false);
+                         const char* way = "fs_main");
     // The last joined picture, if there is one, and where the world stood in it.
     WGPUTextureView last() const { return mKnown ? mLight[mAt].view : nullptr; }
     const Mat4& lastView() const { return mView; }
