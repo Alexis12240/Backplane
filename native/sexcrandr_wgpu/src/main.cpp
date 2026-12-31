@@ -623,7 +623,7 @@ class Playing {
         mFlip = rs.flipBack;
         renderer.build(ctx, built);
         rs.bakedAO *= built.placed;
-        rs.realtime = true;
+        rs.realtime = rs.waits = true;
         rs.pathtrace = rs.useOidn = rs.rtIndirect = false;
         renderer.resetAccumulation();
         return true;
@@ -688,7 +688,7 @@ void warmUp(const WgpuContext& ctx, DeferredRenderer& renderer, const Json& sche
     cam.fstop = s.value("aperture", 18.0f);
     cam.dofEnabled = s.value("dof", true);
     RenderSettings rs = settingsFromJson(s, schema, manifest, assetsDir, ctx, renderer);
-    rs.realtime = true;
+    rs.realtime = rs.waits = true;
     renderer.light("A");
     renderer.resetAccumulation();
     for (int i = 0; i < 2; ++i) renderer.renderSample(ctx, cam, rs, renderer.offscreenView(), i == 1);

@@ -15,6 +15,8 @@ struct Lamp {
 };
 struct Lamps { count : u32, a : u32, b : u32, c : u32, lamp : array<Lamp> };
 
+// A bound of its own on every loop over them: llvmpipe reads a count of anything where no pixel of a group is left, and fell over.
+const MOST_LAMPS : u32 = 256u;
 const LAMP_PI : f32 = 3.14159265359;
 
 fn lampIntensity(l : Lamp, away : vec3<f32>) -> vec3<f32> {

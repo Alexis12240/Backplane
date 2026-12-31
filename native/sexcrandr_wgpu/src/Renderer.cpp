@@ -578,6 +578,9 @@ void DeferredRenderer::createTracePipeline(const WgpuContext& ctx) {
         cpd.compute.module = mod;
         cpd.compute.entryPoint = wgpuStr("cs_main");
         mPtPipe = wgpuDeviceCreateComputePipeline(ctx.device, &cpd);
+        cpd.label = wgpuStr("clear_pipe");
+        cpd.compute.entryPoint = wgpuStr("cs_clear");
+        mClearPipe = wgpuDeviceCreateComputePipeline(ctx.device, &cpd);
         wgpuShaderModuleRelease(mod);
         wgpuPipelineLayoutRelease(pl);
     }
@@ -791,6 +794,7 @@ bool DeferredRenderer::loadScene(const WgpuContext& ctx, const sexcrandr::SceneM
         lens.below = (lens.lo.y + lens.hi.y) * 0.5f < 0.0005f * (manifest.boardYBot_mm + manifest.boardYTop_mm);
     }
     mHeat.setLenses(std::move(lenses));
+    mHasClear = std::any_of(mScene.materials.begin(), mScene.materials.end(), [](const auto& m) { return m.medium >= 2.0f; });
     if (mScene.vertices.empty() || mScene.indices.empty()) {
         std::cerr << "[sexcrandr_wgpu] Empty geometry for scene: " << manifest.boardName << "\n";
         return false;
@@ -1084,7 +1088,7 @@ void DeferredRenderer::rebuildLightingBindGroup(const WgpuContext& ctx) {
     le[8].binding = 8;   le[8].textureView = mGBufDepth.view;
     le[9].binding = 9;   le[9].textureView = mShadowDepth.view;
     le[10].binding = 10; le[10].textureView = mHdriTex.view;
-    le[11].binding = 11; le[11].textureView = mRtIndirect.view;
+    le[11].binding = 11; le[11].textureView = mAovAlbedoCur.view; // (which only a path traced picture has another use for)
     mLightPast = mPast.last();
     le[12].binding = 12; le[12].textureView = mLightPast ? mLightPast : mRtIndirect.view;
     le[13].binding = 13; le[13].textureView = mAbove.view;
@@ -1133,6 +1137,7 @@ void DeferredRenderer::rebuildAccumBindGroups(const WgpuContext& ctx) {
 void DeferredRenderer::rebuildPathTraceBindGroups(const WgpuContext& ctx) {
     if (mPtBG0) { wgpuBindGroupRelease(mPtBG0); mPtBG0 = nullptr; }
     if (mPtBG1) { wgpuBindGroupRelease(mPtBG1); mPtBG1 = nullptr; }
+    if (mClearBG1) { wgpuBindGroupRelease(mClearBG1); mClearBG1 = nullptr; }
     if (!mPtPipe || !mPtBGL0 || !mPtBGL1 || !mBvhNodeBuf || !mBvhTriBuf || !mBvhMatBuf ||
         !mGBufDepth.view || !mHdrCurrent.view) {
         return;
@@ -1178,6 +1183,8 @@ void DeferredRenderer::rebuildPathTraceBindGroups(const WgpuContext& ctx) {
     WGPUBindGroupDescriptor bgd1{};
     bgd1.layout = mPtBGL1; bgd1.entryCount = 3; bgd1.entries = e1;
     mPtBG1 = wgpuDeviceCreateBindGroup(ctx.device, &bgd1);
+    std::swap(e1[0].textureView, e1[1].textureView);
+    mClearBG1 = wgpuDeviceCreateBindGroup(ctx.device, &bgd1);
 }
 
 void DeferredRenderer::resize(const WgpuContext& ctx, uint32_t w, uint32_t h) {
@@ -1338,6 +1345,11 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
                                     WGPUTextureView targetView, bool runTonemap) {
     if (mWidth == 0 || mHeight == 0) return;
     if (rs.pathtrace || rs.rtIndirect) ensureBvhForFlip(ctx, rs.flipBack);
+    // A clear body is seen through once the scene's tree is there. A piece that a hand turns meanwhile is still about where it was.
+    bool clear = mHasClear && !rs.pathtrace && !rs.rtIndirect && !rs.chromePreview && !mPartsMoved;
+    if (clear && rs.waits) ensureBvhForFlip(ctx, rs.flipBack, false);
+    else if (clear && mBvhFlipState != int(rs.flipBack)) pollBvh(ctx, rs.flipBack);
+    clear = clear && mBvhFlipState == int(rs.flipBack) && !mTracing.valid() && mClearPipe && mPtBG0 && mClearBG1;
 
     const uint32_t sampleIdx = mSampleCount + 1;
     const float aspect = static_cast<float>(mWidth) / static_cast<float>(std::max(1u, mHeight));
@@ -1578,6 +1590,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     lu.screenParams[1] = static_cast<float>(mHeight);
     lu.screenParams[2] = static_cast<float>(joining ? 1 + mMoving % 64 : sampleIdx);
     lu.past[1] = joining ? 1.0f : 0.0f;
+    lu.past[2] = clear ? 1.0f : 0.0f;
     if (joining && mPast.last()) {
         std::memcpy(lu.pastViewProj, mPast.lastView().m, sizeof(lu.pastViewProj));
         lu.past[0] = 1.0f;
@@ -1600,7 +1613,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     mHidden = (rs.showBoard ? 0u : 7u) | (rs.showComponents ? 0u : 8u) | (rs.showSolder ? 0u : 16u);
     // Upload Stage 2 Path Tracer UBO when ray tracing or path tracing is active
     const bool useRayTracing = (rs.pathtrace || rs.rtIndirect) && mPtPipe && mPtBG0 && mPtBG1;
-    if (useRayTracing) {
+    if (useRayTracing || clear) {
         PathTraceUboData ptu{};
         std::memcpy(ptu.panels, lu.panels, sizeof(lu.panels));
         std::memcpy(ptu.invViewProj, invVp.m, sizeof(ptu.invViewProj));
@@ -1615,7 +1628,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
         ptu.lightParams[3] = rs.hdriIndex > 0 ? 1.0f : 0.0f;
         ptu.screenInfo[0] = static_cast<float>(mWidth);
         ptu.screenInfo[1] = static_cast<float>(mHeight);
-        ptu.screenInfo[2] = static_cast<float>(sampleIdx);
+        ptu.screenInfo[2] = clear ? lu.screenParams[2] : static_cast<float>(sampleIdx);
         ptu.screenInfo[3] = static_cast<float>(mBvh.nodes.size());
         ptu.bgParams[0] = lu.bgParams[0]; ptu.bgParams[1] = lu.bgParams[1];
         ptu.bgParams[2] = lu.bgParams[2]; ptu.bgParams[3] = lu.bgParams[3];
@@ -1761,16 +1774,18 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     lap("surfaces");
 
     // --- Pass 3: Stage 2 GPU Compute Path Tracer / RT GI OR Stage 1 Deferred Lighting ---
-    if (useRayTracing) {
+    if (useRayTracing || clear) {
         WGPUComputePassEncoder cpass = wgpuCommandEncoderBeginComputePass(enc, nullptr);
-        wgpuComputePassEncoderSetPipeline(cpass, mPtPipe);
+        wgpuComputePassEncoderSetPipeline(cpass, clear ? mClearPipe : mPtPipe);
         wgpuComputePassEncoderSetBindGroup(cpass, 0, mPtBG0, 0, nullptr);
-        wgpuComputePassEncoderSetBindGroup(cpass, 1, mPtBG1, 0, nullptr);
+        wgpuComputePassEncoderSetBindGroup(cpass, 1, clear ? mClearBG1 : mPtBG1, 0, nullptr);
         wgpuComputePassEncoderSetBindGroup(cpass, 2, mHeat.mapGroup(ctx), 0, nullptr);
         wgpuComputePassEncoderDispatchWorkgroups(cpass, (mWidth + 7u) / 8u, (mHeight + 7u) / 8u, 1u);
         wgpuComputePassEncoderEnd(cpass);
         wgpuComputePassEncoderRelease(cpass);
-    } else {
+        if (clear) lap("clear");
+    }
+    if (!useRayTracing) {
         WGPURenderPassColorAttachment ca{};
         ca.view = mHdrCurrent.view;
         ca.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
@@ -2057,6 +2072,7 @@ bool DeferredRenderer::renderStill(const WgpuContext& ctx, const CameraState& ca
     const bool doOidn = rs.useOidn && (rs.pathtrace || rs.rtIndirect);
     RenderSettings capture = rs;
     if (n > 1) capture.realtime = false;
+    capture.waits = true;
     if (rs.pathtrace || rs.rtIndirect) {
         ensureBvhForFlip(ctx, rs.flipBack);
         if (!mPtPipe || !mPtBG0 || !mPtBG1) {
@@ -2178,7 +2194,7 @@ void DeferredRenderer::shutdown() {
 
     auto relBG = [](WGPUBindGroup& g) { if (g) { wgpuBindGroupRelease(g); g = nullptr; } };
     relBG(mShadowBG); relBG(mFrameBG); relBG(mLightBG); relBG(mSlateMatBG);
-    relBG(mPtBG0); relBG(mPtBG1);
+    relBG(mPtBG0); relBG(mPtBG1); relBG(mClearBG1);
     relBG(mAccumBG[0]); relBG(mAccumBG[1]);
     relBG(mAovAlbedoAccumBG[0]); relBG(mAovAlbedoAccumBG[1]);
     relBG(mAovNormalAccumBG[0]); relBG(mAovNormalAccumBG[1]);
@@ -2194,6 +2210,7 @@ void DeferredRenderer::shutdown() {
     relPipe(mKeptPipe);
     relPipe(mAccumPipe); relPipe(mTonemapDisplayPipe); relPipe(mTonemapRgba8Pipe);
     if (mPtPipe) { wgpuComputePipelineRelease(mPtPipe); mPtPipe = nullptr; }
+    if (mClearPipe) { wgpuComputePipelineRelease(mClearPipe); mClearPipe = nullptr; }
 
     if (mLinearSampler) { wgpuSamplerRelease(mLinearSampler); mLinearSampler = nullptr; }
     if (mClampSampler)  { wgpuSamplerRelease(mClampSampler);  mClampSampler = nullptr; }

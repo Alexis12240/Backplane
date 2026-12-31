@@ -820,7 +820,7 @@ fn mattSkin(p : vec3<f32>, N : vec3<f32>) -> Surface {
 fn lampRound(p : vec3<f32>) -> i32 {
     var best = -1;
     var near = 1.0;
-    for (var i = 0u; i < lamps.count; i++) {
+    for (var i = 0u; i < min(lamps.count, MOST_LAMPS); i++) {
         let d = distance(p, lamps.lamp[i].body.xyz) / (lamps.lamp[i].reach.x * 1.02);
         if (d < near) { near = d; best = i32(i); }
     }
@@ -1189,4 +1189,135 @@ fn cs_main(@builtin(global_invocation_id) gid : vec3<u32>) {
     if (any(radiance != radiance)) { radiance = vec3<f32>(0.0); }
     radiance = clamp(radiance, vec3<f32>(0.0), vec3<f32>(80.0));
     textureStore(outHdr, px, vec4<f32>(radiance * max(uPt.studio.z, 0.001), 1.0));
+}
+
+// ======================== What is seen through a clear body, for the picture that is drawn ========================
+// The light of a surface that is seen through one: the lamps from their middles, with no look for what stands between but for the key.
+fn plainLight(s : Surface, V : vec3<f32>) -> vec3<f32> {
+    var given = vec3<f32>(0.0);
+    var spec = vec3<f32>(0.0);
+    let R = reflect(-V, s.N);
+    let f0 = mix(vec3<f32>(0.16 * s.reflectance * s.reflectance), s.albedo, s.metal);
+    if (uPt.lightParams.w > 0.5) {
+        given = sampleHdriEnv(s.N) * 0.8;
+        spec = sampleHdriEnv(R);
+    } else {
+        for (var i = 0; i < 4; i++) {
+            let sb = uPt.panels[i];
+            let q = sb.center.xyz - s.pos;
+            let d2 = dot(q, q);
+            let l = q * inverseSqrt(d2);
+            let c = max(0.0, -dot(l, sb.normal.xyz));
+            let footprint = (sb.right.w * sb.right.w + sb.up.w * sb.up.w) / d2;
+            let spread = max(0.0, c - sb.center.w * sqrt(max(0.0, 1.0 - c * c) + 0.19 * footprint));
+            var e = sb.radiance.rgb * (0.468 * spread * sb.normal.w * INV_PI / d2);
+            if (i == 0 && dot(s.N, l) > 0.0) {
+                shadowTint = vec3<f32>(1.0);
+                if (traceScene(s.pos + s.N * 0.00002, l, 0.00001, sqrt(d2) - 0.0002, false, true).hit) { e = vec3<f32>(0.0); }
+                e *= shadowTint;
+            }
+            given += e * max(0.0, dot(s.N, l));
+            // a lobe about as wide as the lamp is large
+            let wide = max(s.rough * s.rough, 0.02) + footprint * 0.25;
+            spec += e * (pow(max(0.0, dot(R, l)), 2.0 / wide) * (1.0 + 1.0 / wide) * 0.5);
+        }
+        given += vec3<f32>(0.055);
+        spec += studioDome(R);
+    }
+    for (var i = 0u; i < min(lamps.count, 32u); i++) {
+        let l = lamps.lamp[i];
+        let q = l.body.xyz - s.pos;
+        let d2 = max(dot(q, q), l.body.w * l.body.w);
+        let w = q * inverseSqrt(max(dot(q, q), 1e-12));
+        let e = lampIntensity(l, -w) * (INV_PI / d2);
+        given += e * max(0.0, dot(s.N, w));
+        spec += e * (max(0.0, dot(R, w)) * 0.5);
+    }
+    return s.albedo * (1.0 - s.metal) * given + f0 * spec + lampColour(s.albedo) * (s.glow * LAMP_LIGHT);
+}
+
+// The way of the light through a clear body is one and the same in each picture, or it would crawl in a moving one: it bends at each
+// surface, and its reflections within are left out but for the whole ones. rgb: the light that comes out toward the eye; a: how much of the
+// body on that way is cloud, which deferred_lighting.wgsl lights as a surface.
+@compute @workgroup_size(8, 8, 1)
+fn cs_clear(@builtin(global_invocation_id) gid : vec3<u32>) {
+    if (f32(gid.x) >= uPt.screenInfo.x || f32(gid.y) >= uPt.screenInfo.y) { return; }
+    let px = vec2<i32>(gid.xy);
+    let rt0 = textureLoad(tRT0, px, 0);
+    if (rt0.a < 2.0) { return; }
+    let depth = textureLoad(tDepth, px, 0);
+    if (depth >= 0.99999 || i32(round(textureLoad(tRT3, px, 0).w)) != 3) { return; }
+    let p0 = reconstructWorldPos((vec2<f32>(gid.xy) + vec2<f32>(0.5)) / uPt.screenInfo.xy, depth);
+    let V = normalize(uPt.cameraPos.xyz - p0);
+    var N0 = normalize(textureLoad(tRT1, px, 0).xyz);
+    if (dot(N0, V) < 0.0) { N0 = -N0; }
+    let jitter = fract(52.9829189 * fract(dot(vec2<f32>(gid.xy) + 5.588238 * uPt.screenInfo.z, vec2<f32>(0.06711056, 0.00583715))));
+
+    var weight = vec3<f32>(1.0 - fresnelDielectric(max(0.001, dot(N0, V)), 1.0 / IOR));
+    var light = vec3<f32>(0.0);
+    var cloud = 0.0;
+    var clearSoFar = 1.0;
+    var color = max(rt0.rgb, vec3<f32>(0.004));
+    var medium = rt0.a;
+    var dir = normalize(refract(-V, N0, 1.0 / IOR));
+    var orig = p0 - N0 * 0.000005;
+    var lit = -1;
+    if (medium >= 2.0) { lit = lampRound(orig); }
+    var done = false;
+    for (var i = 0; i < 9; i++) {
+        let within = medium >= 2.0;
+        let hit = traceScene(orig, dir, 0.000004, 100.0, !within, false);
+        if (within) {
+            let way = select(0.0, hit.t, hit.hit);
+            if (lit >= 0) {
+                let l = lamps.lamp[lit];
+                var seen = lampChip(l, orig, dir, way);
+                // (a quarter each, and what is scattered more than once: a share, set by comparing with travel())
+                for (var k = 0; k < 4; k++) { seen += 0.35 * lampHaze(l, orig, dir, way, (f32(k) + jitter) * 0.25); }
+                light += weight * seen;
+            }
+            let through = exp(-way * 1000.0 / max(medium - 2.0, 0.01));
+            if (i < 3) { cloud += clearSoFar * (1.0 - through); clearSoFar *= through; }
+            weight *= pow(color, vec3<f32>(way / 0.004)) * through;
+        }
+        if (!hit.hit) {
+            light += weight * environment(orig, dir, 1e12, 1.0, vec3<f32>(1.0));
+            done = true;
+            break;
+        }
+        var opaque = hit.isFloor || dot(hit.cut, hit.cut) > 0.5;
+        var mat : BvhMat;
+        var tri : BvhTri;
+        if (!opaque) {
+            tri = readTriangle(hit.triIdx);
+            mat = bvhMats[tri.matIdx];
+            opaque = mat.medium < 2.0 || fieldOn();
+        }
+        if (opaque) {
+            light += weight * plainLight(buildHitSurface(hit, orig, dir), -dir);
+            done = true;
+            break;
+        }
+        let N = normalize(tri.n0 * (1.0 - hit.u - hit.v) + tri.n1 * hit.u + tri.n2 * hit.v);
+        let leaving = dot(cross(tri.e1, tri.e2), dir) * sign(dot(cross(tri.e1, tri.e2), N)) > 0.0;
+        let p = orig + dir * hit.t;
+        let n = select(N, -N, leaving);
+        let eta = select(1.0 / IOR, IOR, leaving);
+        let F = fresnelDielectric(clamp(-dot(dir, n), 0.001, 1.0), eta);
+        if (F > 0.5) {
+            weight *= F;
+            dir = reflect(dir, n);
+            orig = p + n * 0.000005;
+        } else {
+            weight *= 1.0 - F;
+            dir = normalize(refract(dir, n, eta));
+            orig = p - n * 0.000005;
+            medium = select(mat.medium, 0.0, leaving);
+            color = max(mat.baseColor.rgb, vec3<f32>(0.004));
+            lit = -1;
+            if (!leaving) { lit = lampRound(orig); }
+        }
+    }
+    if (!done) { cloud = min(1.0, cloud + clearSoFar * 0.5); }
+    textureStore(outHdr, px, vec4<f32>(clamp(light, vec3<f32>(0.0), vec3<f32>(40.0)), clamp(cloud, 0.001, 1.0)));
 }

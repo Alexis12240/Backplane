@@ -64,6 +64,7 @@ struct RenderSettings {
     bool showCopperOnly = false;
     bool chromePreview = false;
     bool realtime = false;
+    bool waits = false; // each picture is kept: what one needs is waited for, and not drawn without until it is there
     bool pathtrace = false;    // Stage 2 progressive multi-bounce path tracer
     bool rtIndirect = false;   // Stage 2 interactive RT bounce/reflections
     bool useOidn = false;      // Stage 2 OIDN final export denoise
@@ -328,6 +329,7 @@ class DeferredRenderer {
     WGPUBindGroup mLightBG = nullptr;
     WGPUBindGroup mPtBG0 = nullptr;
     WGPUBindGroup mPtBG1 = nullptr;
+    WGPUBindGroup mClearBG1 = nullptr;
     WGPUBindGroup mAccumBG[2] = {nullptr, nullptr};
     WGPUBindGroup mAovAlbedoAccumBG[2] = {nullptr, nullptr};
     WGPUBindGroup mAovNormalAccumBG[2] = {nullptr, nullptr};
@@ -350,6 +352,8 @@ class DeferredRenderer {
     std::filesystem::path mShaderDir;
     void createTracePipeline(const WgpuContext& ctx);
     WGPUComputePipeline mPtPipe = nullptr;
+    WGPUComputePipeline mClearPipe = nullptr; // what is seen through clear bodies in the picture that is drawn
+    bool mHasClear = false;
     WGPURenderPipeline mAccumPipe = nullptr;
     WGPURenderPipeline mTonemapDisplayPipe = nullptr;
     WGPURenderPipeline mTonemapRgba8Pipe = nullptr;
