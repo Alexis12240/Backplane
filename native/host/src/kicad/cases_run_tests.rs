@@ -58,17 +58,18 @@ fn cells(f: &Value, k: usize) -> Vec<u8> {
 #[test] fn a_worked_circuits_ground_keeps_the_boards_own_colour() {
     let (b, mut c) = (shared::board(), at(&ran(), 1));
     c["live"] = json!({"nets": [["IN", 0], ["OUT", 1], ["GND", null]]});
-    let of = |c: &Value| {
+    let painted = |c: &Value| {
         let f = live(&b, c, &cases::solve(&b, c)).unwrap();
         let names: Vec<String> = serde_json::from_value(f["nets"].clone()).unwrap();
         let seen: BTreeSet<u8> = cells(&f, 0).into_iter().collect();
-        ((f["nx"].clone(), f["ny"].clone()), names.iter().enumerate().filter(|(i, _)| seen.contains(&(*i as u8 + 1))).map(|(_, n)| n.clone()).collect::<Vec<_>>())
+        names.iter().enumerate().filter(|(i, _)| seen.contains(&(*i as u8 + 1))).map(|(_, n)| n.clone()).collect::<Vec<_>>()
     };
-    let (size, painted) = of(&c);
-    assert_eq!(painted, ["IN", "OUT"]);
-    // (a circuit kept without that word is painted whole, over the same ground)
+    assert_eq!(painted(&c), ["IN", "OUT"]);
+    // so the picture is the same when its copper was never worked out
+    assert_eq!(live(&b, &c, &cases::solve_but(&b, &c, &ground(&c))).unwrap(), live(&b, &c, &cases::solve(&b, &c)).unwrap());
+    // (a circuit kept without that word is painted whole)
     c["live"] = Value::Null;
-    assert_eq!(of(&c), (size, ["GND", "IN", "OUT"].map(String::from).to_vec()));
+    assert_eq!(painted(&c), ["GND", "IN", "OUT"]);
 }
 
 #[test] fn a_part_that_turns_on_and_off_warms_by_its_mean() {

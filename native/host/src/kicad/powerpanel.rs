@@ -204,8 +204,9 @@ fn data(board: &str, mut rows: Vec<Value>, parts: Vec<Value>, cases: Vec<Value>,
 }
 /// What the panel offers first: a fault, the volts, the amps, the heat, and the board warming up. `state` `ready`: a press shows `case` or `net`
 /// (neither: the whole board) by `kind`, and the rest is what it says of itself. `ask`: nothing to show yet, and a press sends the agent the
-/// request `ask` names (`cases`, `heat`, or `nets`: the panel's own). `working`: it is being worked out.
-fn starts(v: &Value) -> Value {
+/// request `ask` names (`cases`, `heat`, or `nets`: the panel's own). `working`: it is being worked out. `kept`: the project's cases, whose parts can
+/// be worked before their numbers are there.
+fn starts(v: &Value, kept: &[Value]) -> Value {
     let cases = || v["cases"]["rows"].as_array().into_iter().flatten();
     let working = !v["cases"]["working"].is_null();
     // the fault that takes the most past its limit; the first of equals
@@ -231,9 +232,8 @@ fn starts(v: &Value) -> Value {
         None => json!({"id": "run", "state": "ask", "ask": "run"}),
     };
     // the parts a hand works: the healthy circuit first
-    let act = match cases().filter(|c| c["acts"].as_array().is_some_and(|a| !a.is_empty())).min_by_key(|c| c["fault"].as_array().is_some_and(|f| !f.is_empty())) {
-        Some(c) => json!({"id": "live", "state": "ready", "case": c["case"], "kind": "live", "acts": c["acts"]}),
-        None if working => json!({"id": "live", "state": "working"}),
+    let act = match kept.iter().filter(|c| c["live"]["acts"].as_array().is_some_and(|a| !a.is_empty())).min_by_key(|c| c["fault"].as_array().is_some_and(|f| !f.is_empty())) {
+        Some(c) => json!({"id": "live", "state": "ready", "case": c["case"], "kind": "live", "acts": c["live"]["acts"]}),
         None => json!({"id": "live", "state": "ask", "ask": "live"}),
     };
     let t = &v["thermal"];
@@ -353,13 +353,16 @@ fn run_film(pro: &str, case: &str, kind: Kind) -> Result<Arc<String>, String> {
     *last = Some((key, text.clone()));
     Ok(text)
 }
-/// A case to be worked by hand, and its picture (cases_run::live).
-fn live_case(pro: &str, case: &str) -> Result<(Value, Value), String> {
-    let w = worked().lock().unwrap().get(pro).cloned().ok_or("the cases are not worked out")?;
-    let c = w.kept.iter().find(|c| c["case"] == case).ok_or_else(|| format!("{case} is not one of the project's cases"))?;
-    let made = w.cases.get(&case_key(c)).ok_or_else(|| format!("{case} is not worked out"))?;
-    let b = std::fs::read(board(pro).0).ok().and_then(|t| extract::pcb(&t)).ok_or("the board is being saved")?;
-    Ok((c.clone(), cases_run::live(&b, c, made)?))
+/// A case to be worked by hand, and its picture (cases_run::live). It does not wait for the panel: with none of its numbers yet, the copper of
+/// this case alone is worked out, and not the ground's, which is not painted.
+fn live_case(home: &Path, pro: &str, case: &str) -> Result<(Value, Value), String> {
+    let kept = load(home, pro, Of::Cases);
+    let c = kept.iter().find(|c| c["case"] == case).ok_or_else(|| format!("{case} is not one of the project's cases"))?;
+    let (pcb, stamp) = board(pro);
+    let b = std::fs::read(pcb).ok().and_then(|t| extract::pcb(&t)).ok_or("the board is being saved")?;
+    let made = worked().lock().unwrap().get(pro).filter(|w| w.stamp == stamp).and_then(|w| w.cases.get(&case_key(c)).cloned());
+    let made = made.unwrap_or_else(|| Arc::new(cases::solve_but(&b, c, &cases_run::ground(c))));
+    Ok((c.clone(), cases_run::live(&b, c, &made)?))
 }
 /// How the board of the last temperature warms (thermal::film), as JSON text. A model converted since then makes `publish` work the temperature
 /// out anew, and this with it. `case`: the same board and the same air, with the watts of a simulated case in place of the ones asked about.
@@ -566,7 +569,7 @@ async fn work(home: PathBuf, pro: String, cli: String, was: String) -> Option<(S
         for r in v["cases"]["rows"].as_array_mut().into_iter().flatten() { r["steps"] = cases::steps(r, base.as_deref()); }
         for r in v["cases"]["rows"].as_array_mut().into_iter().flatten() { if r["run"].is_object() { if let Some(c) = kept.iter().find(|c| c["case"] == r["case"]) { r["run"]["of"] = run_of(&stamp, c); } } }
         if later { v["cases"]["working"] = json!(kept.len()) }
-        if !pcb.is_empty() { v["starts"] = starts(&v) }
+        if !pcb.is_empty() { v["starts"] = starts(&v, &kept) }
         let rows = |k: &str| v[k]["rows"].as_array().cloned().unwrap_or_default();
         let (nets, sim) = (v["rows"].as_array().cloned().unwrap_or_default(), rows("cases"));
         let advice = if pcb.is_empty() || later || nets.is_empty() && sim.is_empty() && warm.map.is_none() { None } else {
@@ -742,11 +745,11 @@ async fn request(hub: &Arc<Hub>, method: &str, p: &Value) -> Result<Value, Strin
     }
     if method == "mgmt.power.live" {
         let begins = p["do"] == "start";
-        if begins { answered(hub, &pro).await }
+        if begins { show(&pro) }
         // (which KiCad is in use is asked once, when it starts)
         let kicad = if begins { super::ipc::runtime(hub).await.root } else { String::new() };
-        let (q, name) = (pro.clone(), p["case"].as_str().unwrap_or("").to_string());
-        let mut v = super::livesim::request(&pro, p, move || live_case(&q, &name), kicad).await?;
+        let (home, q, name) = (hub.cfg.home.clone(), pro.clone(), p["case"].as_str().unwrap_or("").to_string());
+        let mut v = super::livesim::request(&pro, p, move || live_case(&home, &q, &name), kicad).await?;
         if begins { v["project"] = p["project"].clone() }
         return Ok(v)
     }
