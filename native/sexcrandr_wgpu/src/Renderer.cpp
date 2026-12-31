@@ -1416,7 +1416,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     if (mWidth == 0 || mHeight == 0) return;
     if (rs.pathtrace || rs.rtIndirect) ensureBvhForFlip(ctx, rs.flipBack);
     // A clear body is seen through once the scene's tree is there. A piece that a hand turns meanwhile is still about where it was.
-    bool clear = mHasClear && !rs.pathtrace && !rs.rtIndirect && !rs.chromePreview && !mPartsMoved;
+    bool clear = mHasClear && !rs.pathtrace && !rs.rtIndirect && !rs.chromePreview;
     if (clear && rs.waits) ensureBvhForFlip(ctx, rs.flipBack, false);
     else if (clear && mBvhFlipState != int(rs.flipBack)) pollBvh(ctx, rs.flipBack);
     clear = clear && mBvhFlipState == int(rs.flipBack) && !mTracing.valid() && mClearPipe && mPtBG0 && mClearBG1;

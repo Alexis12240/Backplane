@@ -1236,7 +1236,7 @@ fn cs_clear(@builtin(global_invocation_id) at : vec3<u32>) {
     if (f32(gid.x) >= uPt.screenInfo.x || f32(gid.y) >= uPt.screenInfo.y) { return; }
     let px = vec2<i32>(gid);
     let rt0 = textureLoad(tRT0, px, 0);
-    if (rt0.a < 2.0) { return; }
+    if (rt0.a < 2.0 || rt0.a > 100.0) { return; }
     let depth = textureLoad(tDepth, px, 0);
     if (depth >= 0.99999 || i32(round(textureLoad(tRT3, px, 0).w)) != 3) { return; }
     let p0 = reconstructWorldPos((vec2<f32>(gid) + vec2<f32>(0.5)) / uPt.screenInfo.xy, depth);
