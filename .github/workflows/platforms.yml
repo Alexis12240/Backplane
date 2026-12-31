@@ -102,6 +102,7 @@ jobs:
           xcodebuild -quiet -project Backplane.xcodeproj -scheme Backplane -configuration Debug \
             -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath build/dd \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= COMPILER_INDEX_STORE_ENABLE=NO \
+            OTHER_SWIFT_FLAGS='$(inherited) -Xfrontend -solver-expression-time-threshold=900' ONLY_ACTIVE_ARCH=NO ARCHS=x86_64 \
             SWIFT_ACTIVE_COMPILATION_CONDITIONS="DEBUG GPUI_NATIVE DATA_APP" build
       - name: unit tests
         run: scripts/mobile/ios-unit-tests.sh
