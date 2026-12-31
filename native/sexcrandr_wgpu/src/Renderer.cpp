@@ -54,6 +54,7 @@ struct alignas(16) FrameUboData {
     float matParams[4];
     float matLogoRect[4];
     float deskColor[4];
+    float wipe[4];
 };
 
 struct alignas(16) MatUboData {
@@ -200,15 +201,6 @@ bool DeferredRenderer::init(const WgpuContext& ctx, const std::filesystem::path&
 
     createPipelines(ctx, shadersDir, displayFormat);
 
-    // Shadow bind group
-    WGPUBindGroupEntry sbe{};
-    sbe.binding = 0; sbe.buffer = mShadowUbo; sbe.size = sizeof(ShadowUboData);
-    WGPUBindGroupDescriptor sbgd{};
-    sbgd.layout = mShadowBGL; sbgd.entryCount = 1; sbgd.entries = &sbe;
-    mShadowBG = wgpuDeviceCreateBindGroup(ctx.device, &sbgd);
-    sbe.buffer = mAboveUbo;
-    mAboveBG = wgpuDeviceCreateBindGroup(ctx.device, &sbgd);
-
     // Slate material bind group
     WGPUBindGroupEntry smE[5]{};
     smE[0].binding = 0; smE[0].buffer = mSlateMatUbo; smE[0].size = sizeof(MatUboData);
@@ -223,16 +215,63 @@ bool DeferredRenderer::init(const WgpuContext& ctx, const std::filesystem::path&
     return mGBufPipe != nullptr && mLightPipe != nullptr && mAccumPipe != nullptr;
 }
 
+void DeferredRenderer::shadowGroups(const WgpuContext& ctx) {
+    WGPUBindGroupEntry e[2]{};
+    e[0].binding = 0; e[0].size = sizeof(ShadowUboData);
+    e[1].binding = 1; e[1].buffer = mPartsBuf; e[1].size = WGPU_WHOLE_SIZE;
+    WGPUBindGroupDescriptor d{};
+    d.layout = mShadowBGL; d.entryCount = 2; d.entries = e;
+    for (auto [group, from] : {std::pair{&mShadowBG, mShadowUbo}, std::pair{&mAboveBG, mAboveUbo}}) {
+        if (*group) wgpuBindGroupRelease(*group);
+        e[0].buffer = from;
+        *group = wgpuDeviceCreateBindGroup(ctx.device, &d);
+    }
+}
+
+std::map<std::string, std::pair<Vec3, Vec3>> DeferredRenderer::partBounds() const {
+    std::map<std::string, std::pair<Vec3, Vec3>> out;
+    for (const auto& run : mScene.runs) {
+        auto& [lo, hi] = out.try_emplace(mScene.parts[run.part], Vec3{1e9f, 1e9f, 1e9f}, Vec3{-1e9f, -1e9f, -1e9f}).first->second;
+        for (uint32_t i = 0; i < run.indexCount; ++i) {
+            const float* p = mScene.vertices[mScene.indices[run.firstIndex + i]].pos;
+            lo = vmin(lo, {p[0], p[1], p[2]});
+            hi = vmax(hi, {p[0], p[1], p[2]});
+        }
+    }
+    return out;
+}
+
+void DeferredRenderer::build(const WgpuContext& ctx, const Building& built) {
+    const float half = mManifest.boardSizeX_mm * 0.0005f + 0.0002f;
+    const float layers[4] = {built.copper, built.mask, built.silk, built.solder};
+    for (int i = 0; i < 4; ++i) mWipe[i] = layers[i] >= 1.0f ? 1e9f : -half + 2.0f * half * layers[i];
+    if (built.parts.empty() && !mPartsMoved) return;
+    std::vector<std::array<float, 8>> at = mPartsAt;
+    for (size_t i = 0; i < at.size(); ++i) {
+        const float way = at[i][5];
+        at[i][5] = 0;
+        if (i < 1 || i > built.parts.size()) continue;
+        at[i][3] = built.parts[i - 1].size;
+        at[i][5] = way * built.parts[i - 1].lift;
+    }
+    wgpuQueueWriteBuffer(ctx.queue, mPartsBuf, 0, at.data(), at.size() * sizeof(at[0]));
+    mPartsMoved = !built.parts.empty();
+    mAboveKnown = false; // the heights are of the parts as they stand
+}
+
 void DeferredRenderer::createPipelines(const WgpuContext& ctx, const std::filesystem::path& shadersDir,
                                        WGPUTextureFormat displayFormat) {
     // The driver compiles each on one core, and a slow one takes seconds: all at once.
     // 1. Shadow pipeline
     auto shadow = std::async(std::launch::async, [&] {
-        WGPUBindGroupLayoutEntry e{};
-        e.binding = 0;
-        e.visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
-        e.buffer.type = WGPUBufferBindingType_Uniform;
-        WGPUBindGroupLayoutDescriptor d{}; d.entryCount = 1; d.entries = &e;
+        WGPUBindGroupLayoutEntry e[2]{};
+        e[0].binding = 0;
+        e[0].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
+        e[0].buffer.type = WGPUBufferBindingType_Uniform;
+        e[1].binding = 1;
+        e[1].visibility = WGPUShaderStage_Vertex;
+        e[1].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+        WGPUBindGroupLayoutDescriptor d{}; d.entryCount = 2; d.entries = e;
         mShadowBGL = wgpuDeviceCreateBindGroupLayout(ctx.device, &d);
 
         WGPUPipelineLayoutDescriptor pld{}; pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &mShadowBGL;
@@ -244,6 +283,11 @@ void DeferredRenderer::createPipelines(const WgpuContext& ctx, const std::filesy
         WGPUVertexBufferLayout vbl{};
         vbl.arrayStride = sizeof(GpuVertex); vbl.stepMode = WGPUVertexStepMode_Vertex;
         vbl.attributeCount = 1; vbl.attributes = &attr;
+        WGPUVertexAttribute part{};
+        part.format = WGPUVertexFormat_Uint32; part.offset = 0; part.shaderLocation = 4;
+        WGPUVertexBufferLayout buffers[2] = {vbl, {}};
+        buffers[1].arrayStride = sizeof(uint32_t); buffers[1].stepMode = WGPUVertexStepMode_Vertex;
+        buffers[1].attributeCount = 1; buffers[1].attributes = &part;
 
         WGPUDepthStencilState ds{};
         ds.format = WGPUTextureFormat_Depth32Float;
@@ -259,7 +303,7 @@ void DeferredRenderer::createPipelines(const WgpuContext& ctx, const std::filesy
         rpd.label = wgpuStr("shadow_pipe");
         rpd.layout = pl;
         rpd.vertex.module = mod; rpd.vertex.entryPoint = wgpuStr("vs_main");
-        rpd.vertex.bufferCount = 1; rpd.vertex.buffers = &vbl;
+        rpd.vertex.bufferCount = 2; rpd.vertex.buffers = buffers;
         rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
         rpd.primitive.cullMode = WGPUCullMode_None;
         rpd.depthStencil = &ds;
@@ -272,12 +316,13 @@ void DeferredRenderer::createPipelines(const WgpuContext& ctx, const std::filesy
 
     // 2. G-Buffer pipeline (5 x RGBA16Float MRTs + Depth32Float)
     auto gbuffer = std::async(std::launch::async, [&] {
-        WGPUBindGroupLayoutEntry fe[4]{};
+        WGPUBindGroupLayoutEntry fe[5]{};
         fe[0].binding = 0; fe[0].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment; fe[0].buffer.type = WGPUBufferBindingType_Uniform;
         fe[1].binding = 1; fe[1].visibility = WGPUShaderStage_Fragment; fe[1].sampler.type = WGPUSamplerBindingType_Filtering;
         fe[2].binding = 2; fe[2].visibility = WGPUShaderStage_Fragment; fe[2].texture.sampleType = WGPUTextureSampleType_Float; fe[2].texture.viewDimension = WGPUTextureViewDimension_2D;
         fe[3].binding = 3; fe[3].visibility = WGPUShaderStage_Fragment; fe[3].texture.sampleType = WGPUTextureSampleType_Float; fe[3].texture.viewDimension = WGPUTextureViewDimension_2D;
-        WGPUBindGroupLayoutDescriptor fd{}; fd.entryCount = 4; fd.entries = fe;
+        fe[4].binding = 4; fe[4].visibility = WGPUShaderStage_Vertex; fe[4].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+        WGPUBindGroupLayoutDescriptor fd{}; fd.entryCount = 5; fd.entries = fe;
         mFrameBGL = wgpuDeviceCreateBindGroupLayout(ctx.device, &fd);
 
         WGPUBindGroupLayoutEntry me[5]{};
@@ -306,6 +351,11 @@ void DeferredRenderer::createPipelines(const WgpuContext& ctx, const std::filesy
         WGPUVertexBufferLayout vbl{};
         vbl.arrayStride = sizeof(GpuVertex); vbl.stepMode = WGPUVertexStepMode_Vertex;
         vbl.attributeCount = 4; vbl.attributes = attrs;
+        WGPUVertexAttribute part{};
+        part.format = WGPUVertexFormat_Uint32; part.offset = 0; part.shaderLocation = 4;
+        WGPUVertexBufferLayout buffers[2] = {vbl, {}};
+        buffers[1].arrayStride = sizeof(uint32_t); buffers[1].stepMode = WGPUVertexStepMode_Vertex;
+        buffers[1].attributeCount = 1; buffers[1].attributes = &part;
 
         WGPUColorTargetState targets[5]{};
         for (int i = 0; i < 5; ++i) {
@@ -326,7 +376,7 @@ void DeferredRenderer::createPipelines(const WgpuContext& ctx, const std::filesy
         rpd.label = wgpuStr("gbuffer_pipe");
         rpd.layout = pl;
         rpd.vertex.module = mod; rpd.vertex.entryPoint = wgpuStr("vs_main");
-        rpd.vertex.bufferCount = 1; rpd.vertex.buffers = &vbl;
+        rpd.vertex.bufferCount = 2; rpd.vertex.buffers = buffers;
         rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
         rpd.primitive.cullMode = WGPUCullMode_None;
         rpd.depthStencil = &ds;
@@ -546,13 +596,14 @@ void DeferredRenderer::buildFloorShadowMap(const WgpuContext& ctx, bool flipBack
     (void)flipBack;
 
     if (mFrameBG) { wgpuBindGroupRelease(mFrameBG); mFrameBG = nullptr; }
-    WGPUBindGroupEntry fe[4]{};
+    WGPUBindGroupEntry fe[5]{};
     fe[0].binding = 0; fe[0].buffer = mFrameUbo; fe[0].size = sizeof(FrameUboData);
     fe[1].binding = 1; fe[1].sampler = mLinearSampler;
     fe[2].binding = 2; fe[2].textureView = mFloorShadowTex.view;
     fe[3].binding = 3; fe[3].textureView = mMatLogoTex.view;
+    fe[4].binding = 4; fe[4].buffer = mPartsBuf; fe[4].size = WGPU_WHOLE_SIZE;
     WGPUBindGroupDescriptor fbgd{};
-    fbgd.layout = mFrameBGL; fbgd.entryCount = 4; fbgd.entries = fe;
+    fbgd.layout = mFrameBGL; fbgd.entryCount = 5; fbgd.entries = fe;
     mFrameBG = wgpuDeviceCreateBindGroup(ctx.device, &fbgd);
 }
 
@@ -701,6 +752,27 @@ bool DeferredRenderer::loadScene(const WgpuContext& ctx, const sexcrandr::SceneM
                                   WGPUBufferUsage_Vertex, "scene_vb");
     mIndexBuf = ctx.createBuffer(mScene.indices.data(), mScene.indices.size() * sizeof(uint32_t),
                                  WGPUBufferUsage_Index, "scene_ib");
+
+    // Whose each vertex is, and where each part stands: in its place.
+    std::vector<uint32_t> whose(mScene.vertices.size(), 0);
+    for (const auto& run : mScene.runs)
+        for (uint32_t i = 0; i < run.indexCount; ++i) whose[mScene.indices[run.firstIndex + i]] = run.part + 1;
+    mPartsAt.assign(mScene.parts.size() + 1, {0, 0, 0, 1, 0, 0, 0, 0});
+    for (const auto& [ref, box] : partBounds()) {
+        const size_t at = 1 + size_t(std::find(mScene.parts.begin(), mScene.parts.end(), ref) - mScene.parts.begin());
+        const auto& [lo, hi] = box;
+        const bool below = (lo.y + hi.y) * 0.5f < 0.0005f * (manifest.boardYBot_mm + manifest.boardYTop_mm);
+        mPartsAt[at] = {(lo.x + hi.x) * 0.5f, below ? hi.y : lo.y, (lo.z + hi.z) * 0.5f, 1, 0, below ? -1.0f : 1.0f, 0, 0};
+    }
+    mPartsMoved = false;
+    std::fill(std::begin(mWipe), std::end(mWipe), 1e9f);
+    if (mWhoseBuf) wgpuBufferRelease(mWhoseBuf);
+    if (mPartsBuf) wgpuBufferRelease(mPartsBuf);
+    mWhoseBuf = ctx.createBuffer(whose.data(), whose.size() * sizeof(uint32_t), WGPUBufferUsage_Vertex, "scene_whose");
+    std::vector<std::array<float, 8>> still = mPartsAt;
+    for (auto& p : still) p[4] = p[5] = p[6] = 0;
+    mPartsBuf = ctx.createBuffer(still.data(), still.size() * sizeof(still[0]), WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "scene_parts");
+    shadowGroups(ctx);
 
     // Upload embedded GLB textures (markings atlas, brushed metal maps, STEP textures)
     for (auto& t : mEmbeddedTextures) t.release();
@@ -1412,6 +1484,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     const bool paint = isLight && rs.bgColor >= 0;
     if (paint) for (int i = 0; i < 3; ++i) fu.deskColor[i] = painted(16 - 8 * i);
     fu.deskColor[3] = boardDiag;
+    std::copy_n(mWipe, 4, fu.wipe);
     wgpuQueueWriteBuffer(ctx.queue, mFrameUbo, 0, &fu, sizeof(fu));
 
     // Upload Lighting UBO
@@ -1525,6 +1598,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
         wgpuRenderPassEncoderSetPipeline(pass, mShadowPipe);
         wgpuRenderPassEncoderSetBindGroup(pass, 0, from, 0, nullptr);
         wgpuRenderPassEncoderSetVertexBuffer(pass, 0, mVertexBuf, 0, WGPU_WHOLE_SIZE);
+        wgpuRenderPassEncoderSetVertexBuffer(pass, 1, mWhoseBuf, 0, WGPU_WHOLE_SIZE);
         wgpuRenderPassEncoderSetIndexBuffer(pass, mIndexBuf, WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE);
         for (const auto& sm : mScene.submeshes) {
             if (sm.role == MeshRole::BoardTop || sm.role == MeshRole::BoardBot || sm.role == MeshRole::BoardEdge) {
@@ -1569,12 +1643,14 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
         if (rs.bgMode < 2) {
             wgpuRenderPassEncoderSetBindGroup(pass, 1, mSlateMatBG, 0, nullptr);
             wgpuRenderPassEncoderSetVertexBuffer(pass, 0, mSlateVertexBuf, 0, WGPU_WHOLE_SIZE);
+            wgpuRenderPassEncoderSetVertexBuffer(pass, 1, mWhoseBuf, 0, WGPU_WHOLE_SIZE);
             wgpuRenderPassEncoderSetIndexBuffer(pass, mSlateIndexBuf, WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE);
             wgpuRenderPassEncoderDrawIndexed(pass, 6, 1, 0, 0, 0);
         }
 
         // Draw PCB + components + solder
         wgpuRenderPassEncoderSetVertexBuffer(pass, 0, mVertexBuf, 0, WGPU_WHOLE_SIZE);
+        wgpuRenderPassEncoderSetVertexBuffer(pass, 1, mWhoseBuf, 0, WGPU_WHOLE_SIZE);
         wgpuRenderPassEncoderSetIndexBuffer(pass, mIndexBuf, WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE);
         for (const auto& sm : mScene.submeshes) {
             if (sm.role == MeshRole::BoardTop || sm.role == MeshRole::BoardBot || sm.role == MeshRole::BoardEdge) {
@@ -2001,7 +2077,7 @@ void DeferredRenderer::shutdown() {
     mPast.release();
 
     auto relBuf = [](WGPUBuffer& b) { if (b) { wgpuBufferRelease(b); b = nullptr; } };
-    relBuf(mVertexBuf); relBuf(mIndexBuf); relBuf(mSlateVertexBuf); relBuf(mSlateIndexBuf);
+    relBuf(mVertexBuf); relBuf(mIndexBuf); relBuf(mWhoseBuf); relBuf(mPartsBuf); relBuf(mSlateVertexBuf); relBuf(mSlateIndexBuf);
     relBuf(mBvhNodeBuf); relBuf(mBvhTriBuf); relBuf(mBvhTriTail); relBuf(mBvhMatBuf); relBuf(mEnvTable);
     relBuf(mShadowUbo); relBuf(mFrameUbo); relBuf(mLightUbo); relBuf(mPtUbo); relBuf(mPostUbo); relBuf(mSlateMatUbo);
 

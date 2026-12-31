@@ -122,6 +122,7 @@ add_executable(sexcrandr_wgpu
     src/Lit.cpp
     src/Sieve.cpp
     src/Past.cpp
+    src/Shots.cpp
     src/Renderer.cpp
     src/ImGuiWgpu.cpp
     src/NativeDialogs.cpp
