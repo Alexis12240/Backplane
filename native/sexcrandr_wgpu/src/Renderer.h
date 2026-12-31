@@ -70,6 +70,8 @@ struct RenderSettings {
     bool rtIndirect = false;   // Stage 2 interactive RT bounce/reflections
     bool useOidn = false;      // Stage 2 OIDN final export denoise
     bool onward = false;       // a traced picture that goes on from the ones before it: only by renderTraced
+    uint32_t larger = 1;       // and how many times wider and higher than what is traced for it: only by renderTraced, 1 or 2
+    int looks = 4;             // of such a picture: the samples of a pixel that shows a clear body, for each of the others
 
     float exposure = -0.35f;
     float keyIntensity = 1.0f;
@@ -163,6 +165,11 @@ class DeferredRenderer {
     WGPUTextureView offscreenView() const { return mHeadlessOut.view; }
     std::vector<uint8_t> readOffscreen(const WgpuContext& ctx, bool screen = false) const {
         return ctx.readTextureRGBA8(mHeadlessOut.texture, mWidth, mHeight, screen);
+    }
+
+    // The last picture of renderTraced with `larger` over 1.
+    std::vector<uint8_t> readLarger(const WgpuContext& ctx) const {
+        return ctx.readTextureRGBA8(mLarger.texture, mLarger.width, mLarger.height);
     }
 
     // Build/rebuild Stage 2 BVH when board flip changes.
@@ -316,6 +323,8 @@ class DeferredRenderer {
     GpuTexture mAovAlbedoAccum[2]; // RGBA32Float (Stage 2 OIDN albedo AOV running average)
     GpuTexture mAovNormalAccum[2]; // RGBA32Float (Stage 2 OIDN normal AOV running average)
     GpuTexture mRtIndirect;        // RGBA16Float (placeholder)
+    GpuTexture mLarger;            // the same for a traced film larger than the rest
+    std::vector<uint8_t> mPostLarger;
     GpuTexture mHeadlessOut;       // RGBA8Unorm (for headless PNG readback)
 
     // Uniform buffers

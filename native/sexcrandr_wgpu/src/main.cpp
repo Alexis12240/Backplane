@@ -697,12 +697,17 @@ class Playing {
             if (whole) std::filesystem::rename(mPart, mFile, failed);
             return end(ctx, renderer, whole && !failed ? "ok" : "failed encoder");
         }
-        renderer.resize(ctx, mWidth, mHeight);
-        if (mTrace && !mShots->builds()) {
+        const bool traced = mTrace && !mShots->builds();
+        // On the processor a large film is put together from pictures of half its width and height (past.wgsl).
+        static const char* asked = std::getenv("SEXCRANDR_LARGER");
+        const bool half = traced && mWidth % 2 == 0 && mHeight % 2 == 0 && (asked ? *asked == '2' : bySoftware() && mHeight > 1080);
+        rs.larger = half ? 2 : 1;
+        renderer.resize(ctx, mWidth / rs.larger, mHeight / rs.larger);
+        if (traced) {
             static const bool alone = std::getenv("SEXCRANDR_ALONE") != nullptr; // to compare: nothing from the pictures before
             if (!renderer.renderTraced(ctx, cam, rs, mTrace, alone || !bySoftware(), alone)) return end(ctx, renderer, "failed picture");
         } else for (uint32_t i = 1; i <= samples; ++i) renderer.renderSample(ctx, cam, rs, renderer.offscreenView(), i == samples);
-        if (!mMovie->add(renderer.readOffscreen(ctx))) return end(ctx, renderer, "failed encoder");
+        if (!mMovie->add(half ? renderer.readLarger(ctx) : renderer.readOffscreen(ctx))) return end(ctx, renderer, "failed encoder");
         ++mShot;
         if (mShot % kFps == 0) std::cout << "play " << int(100.0f * share()) << std::endl;
         return true;

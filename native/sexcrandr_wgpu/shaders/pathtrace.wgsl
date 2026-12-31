@@ -13,7 +13,7 @@ struct StudioPanel {
 struct PathTraceUniforms {
     invViewProj : mat4x4<f32>,
     cameraPos   : vec4<f32>, // xyz = eye, w = boardTopY
-    studio      : vec4<f32>, // x = boardDiagM, y = envRotRad, z = exposureScale (1.0), w = maxBounces
+    studio      : vec4<f32>, // x = boardDiagM, y = envRotRad, z = samples of a pixel that shows a clear body, w = maxBounces
     lightParams : vec4<f32>, // x = keyIntensity, y = envIntensity, z = isLightMode, w = isHdri
     screenInfo  : vec4<f32>, // x = width, y = height, z = sampleIdx, w = numNodes
     bgParams    : vec4<f32>, // rgb = bgColor, w = gradient (-1), desk (0), transparent (1)
@@ -913,93 +913,11 @@ fn travel(orig0 : vec3<f32>, dir0 : vec3<f32>, medium0 : f32, color0 : vec3<f32>
     return out;
 }
 
-// ======================== Main Compute Path Tracer Entry ========================
-@compute @workgroup_size(8, 8, 1)
-fn cs_main(@builtin(global_invocation_id) gid : vec3<u32>) {
-    let W = u32(uPt.screenInfo.x);
-    let H = u32(uPt.screenInfo.y);
-    if (gid.x >= W || gid.y >= H) { return; }
-
-    let px = vec2<i32>(i32(gid.x), i32(gid.y));
-    let uv = (vec2<f32>(f32(gid.x), f32(gid.y)) + vec2<f32>(0.5)) / uPt.screenInfo.xy;
-    let depth = textureLoad(tDepth, px, 0);
-
-    // Background / skybox pixel
-    if (depth >= 0.99999) {
-        if (uPt.bgParams.w > 0.5) {
-            textureStore(outHdr, px, vec4<f32>(0.0, 0.0, 0.0, 0.0));
-            textureStore(outAlbedo, px, vec4<f32>(0.0));
-            textureStore(outNormal, px, vec4<f32>(0.0, 0.0, 1.0, 0.0));
-            return;
-        }
-        let farP = reconstructWorldPos(uv, 0.999);
-        let rayDir = normalize(farP - uPt.cameraPos.xyz);
-        var bg : vec3<f32>;
-        if (uPt.lightParams.w > 0.5) {
-            bg = sampleHdriEnv(rayDir);
-        } else {
-            let grad = clamp(rayDir.y * 0.5 + 0.5, 0.0, 1.0);
-            bg = uPt.bgParams.rgb * mix(0.65, 1.15, grad);
-        }
-        textureStore(outHdr, px, vec4<f32>(bg, 1.0));
-        textureStore(outAlbedo, px, vec4<f32>(clamp(bg, vec3<f32>(0), vec3<f32>(1)), 1.0));
-        textureStore(outNormal, px, vec4<f32>(0.0, 0.0, 1.0, 0.0));
-        return;
-    }
-
-    // Load Primary Hit from Stage 1's Full-Detail Procedural G-Buffer!
-    let rt0 = textureLoad(tRT0, px, 0);
-    let rt1 = textureLoad(tRT1, px, 0);
-    let rt2 = textureLoad(tRT2, px, 0);
-    let rt3 = textureLoad(tRT3, px, 0);
-    let rt4 = textureLoad(tRT4, px, 0);
-
-    var surf : Surface;
-    surf.pos         = reconstructWorldPos(uv, depth);
-    surf.N           = normalize(rt1.xyz);
-    surf.albedo      = rt0.rgb;
-    var medium       = select(0.0, rt0.a, rt0.a > 1.0 && i32(round(rt3.w)) == 3);
-    surf.rough       = max(0.055, rt1.a);
-    surf.coatN       = normalize(rt2.xyz);
-    surf.clearCoat   = rt2.a;
-    surf.metal       = rt3.x;
-    surf.coatRough   = max(0.055, rt3.y);
-    surf.aniso       = rt3.z;
-    surf.role        = i32(round(rt3.w));
-    surf.reflectance = select(max(0.15, rt4.a), 0.5, rt4.a > 1.5);
-    surf.glow        = max(0.0, rt4.a - 2.0);
-    // Floor role uses rt3.y for matSheen (smooth vignette falloff) & rt3.z for floorSh
-    if (surf.role == 5) {
-        surf.clearCoat = 0.0;
-        surf.coatRough = 0.5;
-        surf.aniso = 0.0;
-        surf.reflectance = rt4.a;
-    }
-
-    var T = rt4.xyz - surf.N * dot(rt4.xyz, surf.N);
-    if (dot(T, T) > 1e-6) {
-        surf.T = normalize(T);
-    } else {
-        let onb = buildONB(surf.N);
-        surf.T = onb[0];
-    }
-    surf.B = cross(surf.N, surf.T);
-
-    var V = normalize(uPt.cameraPos.xyz - surf.pos);
-    if (dot(surf.N, V) < 0.0) { surf.N = -surf.N; surf.coatN = -surf.coatN; }
-
-    // First-hit guides retain mapped normals, the actual conductor colour
-    // and dielectric F0. They use exactly the same AA and lens samples as beauty.
-    let f0 = 0.16 * surf.reflectance * surf.reflectance;
-    let dielectric = surf.albedo * (1.0 - f0) + f0;
-    let aovAlb = mix(dielectric, surf.albedo, surf.metal);
-    let coat = 0.04 * surf.clearCoat;
-    let aovN = normalize(mix(surf.N, surf.coatN, surf.clearCoat));
-    textureStore(outAlbedo, px, vec4<f32>(clamp(aovAlb * (1.0 - coat) + coat, vec3<f32>(0), vec3<f32>(1)), 1.0));
-    textureStore(outNormal, px, vec4<f32>(aovN, 0.0));
-
-    let pixel = gid.x + gid.y * W;
-    let sample = u32(uPt.screenInfo.z) - 1u;
+// The light that comes back from what a pixel shows, by one way through the scene.
+fn seenFrom(first : Surface, toEye : vec3<f32>, clear : f32, pixel : u32, sample : u32) -> vec3<f32> {
+    var surf = first;
+    var V = toEye;
+    var medium = clear;
     walkSeed = mixBits(pixel * 0x9e3779b9u + 0x1b873593u) ^ mixBits(sample + 0x51ed270bu);
     let body = surf.albedo;
     if (medium > 0.0) { surf.albedo = vec3<f32>(0.0); } // its colour is what comes back out of it, below
@@ -1163,11 +1081,104 @@ fn cs_main(@builtin(global_invocation_id) gid : vec3<u32>) {
         V = select(-next.dir, surf.N, dot(surf.N, next.dir) > 0.0); // scattered light comes from within
 
     }
-
     // Bound exceptional radiance before accumulation
-    if (any(radiance != radiance)) { radiance = vec3<f32>(0.0); }
-    radiance = clamp(radiance, vec3<f32>(0.0), vec3<f32>(80.0));
-    textureStore(outHdr, px, vec4<f32>(radiance * max(uPt.studio.z, 0.001), 1.0));
+    if (any(radiance != radiance)) { return vec3<f32>(0.0); }
+    return clamp(radiance, vec3<f32>(0.0), vec3<f32>(80.0));
+}
+
+// ======================== Main Compute Path Tracer Entry ========================
+@compute @workgroup_size(8, 8, 1)
+fn cs_main(@builtin(global_invocation_id) gid : vec3<u32>) {
+    let W = u32(uPt.screenInfo.x);
+    let H = u32(uPt.screenInfo.y);
+    if (gid.x >= W || gid.y >= H) { return; }
+
+    let px = vec2<i32>(i32(gid.x), i32(gid.y));
+    let uv = (vec2<f32>(f32(gid.x), f32(gid.y)) + vec2<f32>(0.5)) / uPt.screenInfo.xy;
+    let depth = textureLoad(tDepth, px, 0);
+
+    // Background / skybox pixel
+    if (depth >= 0.99999) {
+        if (uPt.bgParams.w > 0.5) {
+            textureStore(outHdr, px, vec4<f32>(0.0, 0.0, 0.0, 0.0));
+            textureStore(outAlbedo, px, vec4<f32>(0.0));
+            textureStore(outNormal, px, vec4<f32>(0.0, 0.0, 1.0, 0.0));
+            return;
+        }
+        let farP = reconstructWorldPos(uv, 0.999);
+        let rayDir = normalize(farP - uPt.cameraPos.xyz);
+        var bg : vec3<f32>;
+        if (uPt.lightParams.w > 0.5) {
+            bg = sampleHdriEnv(rayDir);
+        } else {
+            let grad = clamp(rayDir.y * 0.5 + 0.5, 0.0, 1.0);
+            bg = uPt.bgParams.rgb * mix(0.65, 1.15, grad);
+        }
+        textureStore(outHdr, px, vec4<f32>(bg, 1.0));
+        textureStore(outAlbedo, px, vec4<f32>(clamp(bg, vec3<f32>(0), vec3<f32>(1)), 1.0));
+        textureStore(outNormal, px, vec4<f32>(0.0, 0.0, 1.0, 0.0));
+        return;
+    }
+
+    // Load Primary Hit from Stage 1's Full-Detail Procedural G-Buffer!
+    let rt0 = textureLoad(tRT0, px, 0);
+    let rt1 = textureLoad(tRT1, px, 0);
+    let rt2 = textureLoad(tRT2, px, 0);
+    let rt3 = textureLoad(tRT3, px, 0);
+    let rt4 = textureLoad(tRT4, px, 0);
+
+    var surf : Surface;
+    surf.pos         = reconstructWorldPos(uv, depth);
+    surf.N           = normalize(rt1.xyz);
+    surf.albedo      = rt0.rgb;
+    var medium       = select(0.0, rt0.a, rt0.a > 1.0 && i32(round(rt3.w)) == 3);
+    surf.rough       = max(0.055, rt1.a);
+    surf.coatN       = normalize(rt2.xyz);
+    surf.clearCoat   = rt2.a;
+    surf.metal       = rt3.x;
+    surf.coatRough   = max(0.055, rt3.y);
+    surf.aniso       = rt3.z;
+    surf.role        = i32(round(rt3.w));
+    surf.reflectance = select(max(0.15, rt4.a), 0.5, rt4.a > 1.5);
+    surf.glow        = max(0.0, rt4.a - 2.0);
+    // Floor role uses rt3.y for matSheen (smooth vignette falloff) & rt3.z for floorSh
+    if (surf.role == 5) {
+        surf.clearCoat = 0.0;
+        surf.coatRough = 0.5;
+        surf.aniso = 0.0;
+        surf.reflectance = rt4.a;
+    }
+
+    var T = rt4.xyz - surf.N * dot(rt4.xyz, surf.N);
+    if (dot(T, T) > 1e-6) {
+        surf.T = normalize(T);
+    } else {
+        let onb = buildONB(surf.N);
+        surf.T = onb[0];
+    }
+    surf.B = cross(surf.N, surf.T);
+
+    var V = normalize(uPt.cameraPos.xyz - surf.pos);
+    if (dot(surf.N, V) < 0.0) { surf.N = -surf.N; surf.coatN = -surf.coatN; }
+
+    // First-hit guides retain mapped normals, the actual conductor colour
+    // and dielectric F0. They use exactly the same AA and lens samples as beauty.
+    let f0 = 0.16 * surf.reflectance * surf.reflectance;
+    let dielectric = surf.albedo * (1.0 - f0) + f0;
+    let aovAlb = mix(dielectric, surf.albedo, surf.metal);
+    let coat = 0.04 * surf.clearCoat;
+    let aovN = normalize(mix(surf.N, surf.coatN, surf.clearCoat));
+    textureStore(outAlbedo, px, vec4<f32>(clamp(aovAlb * (1.0 - coat) + coat, vec3<f32>(0), vec3<f32>(1)), 1.0));
+    textureStore(outNormal, px, vec4<f32>(aovN, 0.0));
+
+    let pixel = gid.x + gid.y * W;
+    let sample = u32(uPt.screenInfo.z) - 1u;
+    // What is inside a clear body comes to the eye by a way that nothing says to the denoiser, so there a film's few samples are more.
+    let looks = select(1u, max(1u, u32(uPt.studio.z)), medium >= 2.0);
+    var radiance = vec3<f32>(0.0);
+    for (var i = 0u; i < looks; i++) { radiance += seenFrom(surf, V, medium, pixel, sample * looks + i) / f32(looks); }
+
+    textureStore(outHdr, px, vec4<f32>(radiance, 1.0));
 }
 
 // ======================== What is seen through a clear body, for the picture that is drawn ========================
@@ -1225,7 +1236,7 @@ fn cs_clear(@builtin(global_invocation_id) at : vec3<u32>) {
     if (f32(gid.x) >= uPt.screenInfo.x || f32(gid.y) >= uPt.screenInfo.y) { return; }
     let px = vec2<i32>(gid);
     let rt0 = textureLoad(tRT0, px, 0);
-    if (rt0.a < 2.0) { return; }
+    if (rt0.a < 2.0 || rt0.a > 100.0) { return; }
     let depth = textureLoad(tDepth, px, 0);
     if (depth >= 0.99999 || i32(round(textureLoad(tRT3, px, 0).w)) != 3) { return; }
     let p0 = reconstructWorldPos((vec2<f32>(gid) + vec2<f32>(0.5)) / uPt.screenInfo.xy, depth);
