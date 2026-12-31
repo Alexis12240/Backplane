@@ -591,28 +591,18 @@ struct DataViewerView: View {
         let liveThread = client.threads.first { $0.id == thread.id }
         let scope = preference
         let designStep = client.entries[thread.id]?.last(where: { $0.kind == "step" })?.id ?? ""
-        let filesKey = [client.usingKey, thread.project, thread.id, String(online), liveThread?.state ?? "", designStep, filesListingSig]
+        let filesKey: [String] = [client.usingKey, thread.project, thread.id, String(online), liveThread?.state ?? "", designStep, filesListingSig]
         let strip = railState.strip(hasRail: hasRail, gerbersSupported: hasGerbers)
         let splitToggle = railState.splitToggle(hasRail: hasRail, currentTab: tab)
         let gerbersToggle = railState.gerbersToggle(hasRail: hasRail, gerbersSupported: hasGerbers, currentTab: tab)
-        let railKey = [
-            thread.id,
-            online ? "1" : "0",
-            hasRail ? "1" : "0",
-            hasProjectRail ? "1" : "0",
-            hasGerbers ? "1" : "0",
-            liveThread?.state ?? "",
-            String(liveThread?.state == "working" ? 0 : (liveThread?.updatedAt ?? 0)),
-            files?.root ?? "",
-            files?.pcb ?? "",
-            files?.sch ?? "",
-            String(files?.boards.count ?? 0),
-            client.plots.frame?.key ?? "",
-            client.plots.frame?.none ?? "",
-            client.plots.mesh?.none ?? "",
-            filesListingSig,
-            String(railRefreshTick),
-        ].joined(separator: "|")
+        let flags: [String] = [online, hasRail, hasProjectRail, hasGerbers].map { $0 ? "1" : "0" }
+        let updated: Int = liveThread?.state == "working" ? 0 : liveThread?.updatedAt ?? 0
+        let reach: String = ([thread.id] + flags + [liveThread?.state ?? "", String(updated)]).joined(separator: "|")
+        let boards: Int = files?.boards.count ?? 0
+        let seen: String = [files?.root ?? "", files?.pcb ?? "", files?.sch ?? "", String(boards)].joined(separator: "|")
+        let plots = client.plots
+        let plotted: String = [plots.frame?.key ?? "", plots.frame?.none ?? "", plots.mesh?.none ?? "", filesListingSig, String(railRefreshTick)].joined(separator: "|")
+        let railKey = [reach, seen, plotted].joined(separator: "|")
         let loads = whole(strip, split: splitToggle, gerbers: gerbersToggle, of: liveThread, scope: scope)
             .background(BackplaneDesign.background)
             .dataBar(thread.title.isEmpty ? Tr.t("New thread") : thread.title)
