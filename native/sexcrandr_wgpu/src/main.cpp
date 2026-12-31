@@ -2,6 +2,7 @@
 #include "NativeDialogs.h"
 #include "Movie.h"
 #include "Outlet.h"
+#include "Pictures.h"
 #include "Shots.h"
 #include "VecMath.h"
 #include "Renderer.h"
@@ -1134,6 +1135,7 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--board-pictures") return drawBoardPictures();
     try {
         // Parse extra Stage 2 flags cleanly alongside standard SceneConfig::parseCli
         bool flagPathtrace = false;

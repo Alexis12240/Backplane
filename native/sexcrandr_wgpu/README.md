@@ -103,6 +103,10 @@ A board's heat (the answer of the hub's mgmt.power.film):
   --no-smoke                 # without the smoke over the parts past their limit
 ```
 
+`--board-pictures`, on its own, opens nothing and draws nothing on the card: it is the preparation's helper. It takes a board's layers on
+its input and gives back its colour, surface, relief and layer pictures (`Pictures.cpp`), several times faster than the NumPy sums it stands
+for (`textures.py`, which does them itself without it). A change to one is a change to both: `test/sexcrandr/native_test.py` compares them.
+
 ## Heat film
 
 The desktop's "See how it warms" plays on this renderer. It is told on stdin, in the pane and with `--serve` alike: `heat <file>` shows a film, `heat` takes it away, `way 0..1` moves along it, and `smoke 0|1` turns the smoke off and on. The colours take the place of the surfaces' own before the light comes (`shaders/field.wgsl`, `mapped`), so the light, the shadows and the reflections are the scene's; without a film nothing is mapped and the scene is drawn as before. The colour is a scale: below about 525 °C nothing gives off light one can see. The temperatures are the hub's (`docs/kicad-thermal.md`). The smoke only marks which part passed its limit and when. It predicts nothing, and the film's bar says so.

@@ -386,6 +386,10 @@ async fn prepare_once(
         cmd.arg("--force");
     }
     cmd.envs(models.iter().map(|(k, v)| (k, v)));
+    // The renderer does the sums of the board's pictures several times faster than NumPy, which does them where it cannot.
+    if let Some(bin) = find_binary(home).filter(|bin| find_assets(bin, home).is_some_and(|dir| is_wgpu_assets(&dir))) {
+        cmd.env("SEXCRANDR_PAINTER", bin);
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

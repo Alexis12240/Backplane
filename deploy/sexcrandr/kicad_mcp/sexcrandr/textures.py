@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
 import functools
+import json
 import math
 import multiprocessing
 import os
@@ -265,7 +266,10 @@ def laminate_surface(stackup: list[Any]) -> np.ndarray:
 
 
 def contact_coverage(triangles: np.ndarray, bbox_mm, surface_mm, top, size):
-    """Project actual component silhouettes. Near faces block more sky than distant overhangs."""
+    """Project actual component silhouettes. Near faces block more sky than distant overhangs.
+
+    No larger than 3072 pixels: whoever paints with it enlarges it to `size`.
+    """
     w, h = size
     x0, z0, x1, z1 = bbox_mm
     scale = min(1.0, 3072 / max(w, h))
@@ -295,7 +299,17 @@ def contact_coverage(triangles: np.ndarray, bbox_mm, surface_mm, top, size):
         blurred = mask.filter(ImageFilter.GaussianBlur(max(0.5, radius * density)))
         shadow += np.asarray(blurred) * np.float32(weight / 255)
         low = high
-    return np.asarray(Image.fromarray(shadow).resize(size, Image.Resampling.BILINEAR))
+    return shadow
+
+
+def contact_shades(components, bbox_mm, board_y_mm, size):
+    """The parts' shade on the top and on the bottom face, or None with no parts."""
+    if components is None or not components.size:
+        return None
+    with ThreadPoolExecutor(2) as pool:
+        return list(pool.map(
+            lambda top: contact_coverage(components, bbox_mm, board_y_mm[int(top)], top, size), (True, False)
+        ))
 
 
 def _via_dimples(ast, prefix, openings, bbox_mm):
@@ -403,6 +417,10 @@ def _write_png(path: Path, pixels: np.ndarray) -> None:
     rows[:, 0] = 2
     rows[0, 1:] = flat[0]
     np.subtract(flat[1:], flat[:-1], out=rows[1:, 1:])
+    _write_rows(path, rows, w, h, channels)
+
+
+def _write_rows(path: Path, rows, w: int, h: int, channels: int) -> None:
     with path.open("wb") as out:
         out.write(b"\x89PNG\r\n\x1a\n")
         for kind, data in (
@@ -414,19 +432,22 @@ def _write_png(path: Path, pixels: np.ndarray) -> None:
             out.write(struct.pack(">I", zlib.crc32(data, zlib.crc32(kind))))
 
 
+def picture_size(bbox_mm, max_dim_px: int) -> tuple[int, int]:
+    """Pixels of the board's pictures, in the exact proportions of the board."""
+    x0, y0, x1, y1 = bbox_mm
+    w_mm = max(1.0, x1 - x0)
+    h_mm = max(1.0, y1 - y0)
+    if w_mm >= h_mm:
+        return max_dim_px, max(64, round(max_dim_px * h_mm / w_mm))
+    return max(64, round(max_dim_px * w_mm / h_mm)), max_dim_px
+
+
 def raster_layers(pcb_path, out_dir, bbox_mm, kicad_cli, max_dim_px, plot=None):
     """Rasterize all pages on a single worker, independent of assembly geometry."""
     x0, y0, x1, y1 = bbox_mm
     w_mm = max(1.0, x1 - x0)
     h_mm = max(1.0, y1 - y0)
-
-    # Target pixel resolution preserving exact board aspect ratio
-    if w_mm >= h_mm:
-        px_w = max_dim_px
-        px_h = max(64, round(max_dim_px * h_mm / w_mm))
-    else:
-        px_h = max_dim_px
-        px_w = max(64, round(max_dim_px * w_mm / h_mm))
+    px_w, px_h = picture_size(bbox_mm, max_dim_px)
     mm_per_px = w_mm / px_w
     scale_x = px_w / (w_mm * MM_TO_PT)
     scale_y = px_h / (h_mm * MM_TO_PT)
@@ -473,7 +494,9 @@ def synthesize_board_textures(
     components: np.ndarray | None = None, board_y_mm: tuple[float, float] = (0.0, 1.6), **board
 ) -> dict[str, Any]:
     """Export 6 KiCad layers in one PDF and synthesize front/back PBR texture sets."""
-    return board_pictures(**board)(components, board_y_mm)
+    finish = board_pictures(**board)
+    size = board["raster"][:2] if board.get("raster") else picture_size(board["bbox_mm"], board.get("max_dim_px", 4096))
+    return finish(contact_shades(components, board["bbox_mm"], board_y_mm, size))
 
 
 _begun = None
@@ -500,8 +523,55 @@ def begin_board_pictures(plot, **board) -> None:
     ), **board)
 
 
-def end_board_pictures(components: np.ndarray, board_y_mm: tuple[float, float]) -> dict[str, Any]:
-    return _begun(components, board_y_mm)
+def end_board_pictures(shades: list[np.ndarray] | None) -> dict[str, Any]:
+    return _begun(shades)
+
+
+class _Native:
+    """The renderer's own program doing the sums of `board_pictures`, several times faster than NumPy.
+
+    The hub names it in SEXCRANDR_PAINTER. It is given the layers and gives back each picture's rows, ready to be
+    compressed (native/sexcrandr_wgpu/src/Pictures.cpp).
+    """
+
+    def __init__(self, program: str):
+        # Its errors go nowhere: the hub reads this process's own, and whatever goes wrong here NumPy does instead.
+        self.child = subprocess.Popen(
+            [program, "--board-pictures"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if self.child.stdout.readline(64).strip() != b"pictures 1":
+            self.close()
+            raise OSError("not a painter of board pictures")
+
+    def send(self, *parts) -> None:
+        for part in parts:
+            self.child.stdin.write(part)
+        self.child.stdin.flush()
+
+    def receive(self, w, h, paths) -> None:
+        with ThreadPoolExecutor(len(paths)) as pool:
+            written = []
+            for path, channels in paths:
+                rows = np.empty((h, 1 + w * channels), np.uint8)
+                view, got = memoryview(rows).cast("B"), 0
+                while got < len(view):
+                    n = self.child.stdout.readinto(view[got:])
+                    if not n:
+                        raise OSError("the painter of board pictures ended")
+                    got += n
+                written.append(pool.submit(_write_rows, path, rows, w, h, channels))
+            for done in written:
+                done.result()
+
+    def close(self) -> None:
+        self.child.kill()
+        self.child.wait()
+        for end in (self.child.stdin, self.child.stdout):
+            try:
+                end.close()
+            except OSError:
+                pass  # what was still to be written to it
 
 
 def board_pictures(
@@ -516,7 +586,7 @@ def board_pictures(
 ):
     """The board's relief and gloss, written to `out_dir`, and a function that writes the rest.
 
-    That one takes the parts' triangles, for their shade on the board, and the height of both faces.
+    That one takes the parts' shade on both faces (`contact_shades`).
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     if raster is None:
@@ -558,6 +628,68 @@ def board_pictures(
     for side in ("top", "bot"):
         for name in ("basecolor", "surface", "normal", "layers"):
             files[f"{side}_{name}"] = f"{side}_{name}.png"
+
+    coat_rough_base = 0.25 if style.get("soldermask") == "matte_black" else 0.085
+    made = {
+        "width_px": px_w,
+        "height_px": px_h,
+        "mm_per_px": round(mm_per_px, 6),
+        "style": style,
+        "files": files,
+    }
+
+    def in_numpy():
+        rests = both([functools.partial(face, *names) for names in (("top", "F"), ("bot", "B"))])
+
+        def finish(shades=None):
+            both(rests, shades)
+            return made
+
+        return finish
+
+    def natively(program):
+        painter = _Native(program)
+        try:
+            tiles = [None if tile is None else (tile[0].shape[1], tile[1]) for tile in (metal_tile, ink_tile)]
+            job = {
+                "size": [px_w, px_h], "mm_per_px": mm_per_px, "halo": overlap,
+                # Its strips are as tall as fits the processor's own memory with their halo.
+                "rows": max(32, 2 * overlap),
+                "rough": [
+                    sm["rough_fr4"], sm["rough_cu"], sm["coat_fr4"], sm["coat_cu"],
+                    fin_rough, LIBRARY["white_ink"].rough, coat_rough_base,
+                ],
+                "paint": [sm["fr4"], sm["cu"], EXPOSED_FR4_LIN, fin_col, silk_col],
+                "vias": [list(_via_dimples(pcb_ast or [], p, layer_cov[f"{p}.Mask"], bbox_mm)) for p in "FB"],
+                "metal": tiles[0], "ink": tiles[1],
+            }
+            painter.send(
+                json.dumps(job).encode() + b"\n",
+                *(np.ascontiguousarray(layer_cov[f"{p}.{layer}"]) for p in "FB" for layer in ("Cu", "Mask", "SilkS")),
+                *(tile[0].astype(np.float32, copy=False) for tile in (metal_tile, ink_tile) if tile),
+            )
+            painter.receive(px_w, px_h, [
+                (out_dir / files[f"{side}_{name}"], n) for side in ("top", "bot") for name, n in (("normal", 3), ("surface", 4))
+            ])
+        except BaseException:
+            painter.close()
+            raise
+
+        def finish(shades=None):
+            try:
+                for part in shades or [np.zeros((0, 0), np.float32)] * 2:
+                    painter.send(struct.pack("=II", *part.shape[::-1]), np.ascontiguousarray(part, np.float32))
+                painter.receive(px_w, px_h, [
+                    (out_dir / files[f"{side}_{name}"], n)
+                    for side in ("top", "bot") for name, n in (("basecolor", 3), ("layers", 4))
+                ])
+            except (OSError, ValueError):
+                return in_numpy()(shades)
+            finally:
+                painter.close()
+            return made
+
+        return finish
 
     def face(side, prefix, pool):
         top = side == "top"
@@ -641,8 +773,7 @@ def board_pictures(
                 + masked_cu * sm["coat_cu"]
                 + 0.04 * exposed_fr4
             ) * (1 - S)
-            coat_rough = 0.25 if style.get("soldermask") == "matte_black" else 0.085
-            coat_rough = (coat_rough + 0.020 * masked_fr4) * (1 - S) + 0.20 * S
+            coat_rough = (coat_rough_base + 0.020 * masked_fr4) * (1 - S) + 0.20 * S
             coat_rough += (0.48 - coat_rough) * exposed_fr4
 
             # Keep 8-bit normal map free of sub-LSB micro-noise (which quantizes into flat-shaded
@@ -695,10 +826,10 @@ def board_pictures(
         list(pool.map(shape, range(0, px_h, strip_rows)))
         list(pool.map(save, ("normal", "surface")))
 
-        def rest(components, board_y_mm, pool):
+        def rest(shades, pool):
             coverage = (
-                contact_coverage(components, bbox_mm, board_y_mm[int(top)], top, (px_w, px_h))
-                if components is not None and components.size
+                np.asarray(Image.fromarray(shades[side == "bot"]).resize((px_w, px_h), Image.Resampling.BILINEAR))
+                if shades
                 else np.zeros((px_h, px_w), np.float32)
             )
             list(pool.map(lambda row: colour(row, coverage), range(0, px_h, strip_rows)))
@@ -711,17 +842,9 @@ def board_pictures(
         with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool, ThreadPoolExecutor(2) as faces:
             return [done.result() for done in [faces.submit(job, *args, pool) for job in jobs]]
 
-    rests = both([functools.partial(face, *names) for names in (("top", "F"), ("bot", "B"))])
-    made = {
-        "width_px": px_w,
-        "height_px": px_h,
-        "mm_per_px": round(mm_per_px, 6),
-        "style": style,
-        "files": files,
-    }
-
-    def finish(components=None, board_y_mm=(0.0, 1.6)):
-        both(rests, components, board_y_mm)
-        return made
-
-    return finish
+    if program := os.environ.get("SEXCRANDR_PAINTER"):
+        try:
+            return natively(program)
+        except (OSError, ValueError):
+            pass
+    return in_numpy()

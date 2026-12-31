@@ -664,10 +664,15 @@ def prepare_scene(
                     fallback_meta, components, material_overrides
                 ),
             )
+        # Their shade is drawn here, while the other process is still at the first half of the pictures.
         shaded = painter.submit(
             tex_mod.end_board_pictures,
-            glb_mod.component_triangles(comp_glb),
-            (board_meta["y_bot_mm"], board_meta["y_top_mm"]),
+            tex_mod.contact_shades(
+                glb_mod.component_triangles(comp_glb),
+                bbox_mm,
+                (board_meta["y_bot_mm"], board_meta["y_top_mm"]),
+                tex_mod.picture_size(bbox_mm, max_dim_px),
+            ),
         )
         raw_board_glb.unlink(missing_ok=True)
         shutil.rmtree(parts_dir, ignore_errors=True)
