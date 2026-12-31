@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Child, Stdio},
+    process::Stdio,
     rc::Rc,
     sync::{
         Arc, Mutex,
@@ -36,6 +36,7 @@ mod stream;
 mod swap;
 
 mod movie;
+mod proc;
 
 pub(crate) const BRAND: &str = "SexyRendr"; // i18n-ok: product name
 const PNG_OK: &str = "png ok"; // i18n-ok: renderer reply
@@ -231,7 +232,7 @@ struct ChildPane {
     status: String,
     bindings: String,
     dependencies: Arc<Vec<FileStamp>>,
-    child: Child,
+    child: proc::Proc,
     commands: std::sync::mpsc::Sender<String>,
     ortho: bool,
     inspector: bool,
@@ -284,32 +285,19 @@ struct ChildPane {
 }
 impl Drop for ChildPane {
     fn drop(&mut self) {
-        let _ = self.child.kill();
+        self.child.end();
         if self.container != 0 {
             nc::note_pane_on_screen(self.top, self.container, false);
             nc::discard_events_for(self.container);
             nc::destroy(self.container);
         }
-        let _ = self.child.wait();
     }
 }
-/// Windows gives a renderer working out of sight the time others leave, and full time again once it is on show.
-#[cfg(windows)]
-fn pace_of(child: &Child, full: bool) {
-    use std::os::windows::io::AsRawHandle;
-    unsafe extern "system" {
-        fn SetPriorityClass(process: *mut std::ffi::c_void, class: u32) -> i32;
-    }
-    // SAFETY: the handle is the child's own, open while `child` is; NORMAL_PRIORITY_CLASS or BELOW_NORMAL_PRIORITY_CLASS.
-    unsafe { SetPriorityClass(child.as_raw_handle() as _, if full { 0x20 } else { 0x4000 }) };
-}
-#[cfg(not(windows))]
-fn pace_of(_: &Child, _: bool) {}
 
 impl ChildPane {
     #[cfg(any(windows, target_os = "macos"))]
     fn hurry(&self) {
-        pace_of(&self.child, true);
+        self.child.hurry();
     }
     fn ready(&self) -> bool {
         #[cfg(any(windows, target_os = "macos"))]
@@ -402,25 +390,13 @@ impl ChildPane {
         };
         #[cfg(any(windows, target_os = "macos"))]
         let export = stream.export.clone();
-        let mut child = cmd.spawn().ok()?;
-        if quiet {
-            pace_of(&child, false);
-        }
         let started = Instant::now();
-        let mut pipe = child.stdin.take().expect("piped stdin");
-        let output = child.stdout.take().expect("piped stdout");
         // A blocking save dialog or GPU upload must never stall the desktop.
         let (commands, rx) = std::sync::mpsc::channel::<String>();
-        std::thread::spawn(move || {
-            for cmd in rx {
-                if pipe.write_all(cmd.as_bytes()).is_err() {
-                    break;
-                }
-            }
-        });
         let (sender, events) =
             async_channel::bounded(if cfg!(any(windows, target_os = "macos")) { 2 } else { 32 });
-        std::thread::spawn(move || {
+        let what = if scene.is_some() { "renderer started with a scene" } else { "renderer started, waiting for a scene" }; // i18n-ok: log
+        let child = proc::Proc::start(cmd, quiet, rx, move || times(what), move |output| {
             let mut reader = BufReader::new(output);
             while let Some(mut line) = (&mut reader).lines().next().and_then(Result::ok) {
                 #[cfg(any(windows, target_os = "macos"))]
@@ -724,7 +700,6 @@ impl ChildPane {
             }
         })
         .detach();
-        times(if scene.is_some() { "renderer started with a scene" } else { "renderer started, waiting for a scene" }); // i18n-ok: log
         Some(Self {
             #[cfg(any(windows, target_os = "macos"))]
             stream,
@@ -962,13 +937,15 @@ impl ChildPane {
     }
 
     fn tick(&mut self) -> bool {
-        let state = self.child.try_wait();
-        if !matches!(state, Ok(None)) {
-            eprintln!("SexyRendr ended after {:?}: {state:?}", self.started.elapsed()); // i18n-ok: log
+        if let Some(how) = self.child.ended() {
+            eprintln!("SexyRendr ended after {:?}: {how}", self.started.elapsed()); // i18n-ok: log
             return false;
         }
-        if self.frame.is_none() && self.container != 0 {
-            self.frame = nc::adopt_window(self.child.id(), self.container, self.top)
+        if self.frame.is_none()
+            && self.container != 0
+            && let Some(id) = self.child.id()
+        {
+            self.frame = nc::adopt_window(id, self.container, self.top)
                 .first()
                 .copied();
         }

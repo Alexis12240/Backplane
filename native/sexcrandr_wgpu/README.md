@@ -122,7 +122,7 @@ A film with `"copper": true` is a circuit at work (`docs/kicad-sim.md`): `frames
 
 A renderer started with `--wait` draws a small made-up board once and throws the picture away. Graphics drivers finish their shaders at the first draw, and that way it is over before the real board comes.
 
-`look?` is answered with the seven numbers of the view on show.
+`look?` is answered with the seven numbers of the view on show. `wake` says that the pointer has come over a view at rest: the card is given a little to do, so that it is up to speed when a movement follows. `size W H` goes up to 3840 by 2400, and `png` is 3840 wide on a graphics card.
 
 A part's run named `REF/cap` in `extras.parts` is the piece of it a hand moves (a button's cap, a potentiometer's dial); to everything else it is `REF`. `pose REF DOWN_MM TURN_DEG` puts it in and round from where its model has it. A copper picture with `live` and `acts` can be worked: `now {"nets": {NET: VOLTS}, "lights": {REF: 0..1}}` changes its colours and lights, and a press on one of its parts says `down REF`, `drag DX DY` and `up` in place of turning the view. With `--serve` the app asks with `hold X Y`, answered `down REF`, or `down` alone.
 

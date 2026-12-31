@@ -3,7 +3,7 @@
 struct AccumUniforms {
     sampleIndex : f32, // 1.0 on first sample, increments 2.0, 3.0 ...
     exposure    : f32, // EV stops
-    bloomAmount : f32, // subtle optical Fog Glow (0.045 default)
+    bloomAmount : f32, // of the glow round what is too bright, 1 as the eye has it
     vignette    : f32, // subtle macro-prime corner vignette (0.075 default)
     toneMode    : f32, // 0=AgX Medium High, 1=ACES, 2=Linear
     width       : f32,
@@ -15,7 +15,7 @@ struct AccumUniforms {
 @group(0) @binding(0) var<uniform> uPost : AccumUniforms;
 @group(0) @binding(1) var sLinear : sampler;
 @group(0) @binding(2) var tCurrent : texture_2d<f32>;
-@group(0) @binding(3) var tHistory : texture_2d<f32>;
+@group(0) @binding(3) var tHistory : texture_2d<f32>; // fs_tonemap: the glow (glare.wgsl)
 
 @group(0) @binding(4) var tDepth : texture_depth_2d;
 
@@ -198,24 +198,18 @@ fn fs_tonemap(in : VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // Lightweight optical Fog Glow (12-tap wide ring around bright specular highlights > 1.2)
+    // The glow round what is too bright to be shown (glare.wgsl): smaller than the picture, and smoothed between its points here.
     if (uPost.bloomAmount > 0.001) {
-        var glow = vec3<f32>(0.0);
-        let radii = array<f32, 3>(3.5, 9.0, 20.0);
-        let rWeights = array<f32, 3>(0.50, 0.32, 0.18);
-        for (var r = 0; r < 3; r = r + 1) {
-            let rad = radii[r];
-            for (var k = 0; k < 4; k = k + 1) {
-                let ang = f32(k) * 1.5707963 + f32(r) * 0.52;
-                let off = vec2<f32>(cos(ang), sin(ang)) * (rad / res);
-                let tapPx = vec2<i32>(clamp((in.uv + off) * res, vec2<f32>(0.0), res - vec2<f32>(1.0)));
-                let tap = textureLoad(tCurrent, tapPx, 0).rgb * expMult;
-                let luma = dot(tap, vec3<f32>(0.2126, 0.7152, 0.0722));
-                let bright = max(0.0, luma - 1.15) / max(luma, 1e-4);
-                glow += tap * (bright * rWeights[r] * 0.25);
-            }
-        }
-        hdr += glow * uPost.bloomAmount;
+        let size = vec2<f32>(textureDimensions(tHistory));
+        let at = in.uv * size - 0.5;
+        let c = vec2<i32>(floor(at));
+        let f = fract(at);
+        let hi = vec2<i32>(size) - 1;
+        let a = textureLoad(tHistory, clamp(c, vec2<i32>(0), hi), 0).rgb;
+        let b = textureLoad(tHistory, clamp(c + vec2<i32>(1, 0), vec2<i32>(0), hi), 0).rgb;
+        let d = textureLoad(tHistory, clamp(c + vec2<i32>(0, 1), vec2<i32>(0), hi), 0).rgb;
+        let e = textureLoad(tHistory, clamp(c + vec2<i32>(1, 1), vec2<i32>(0), hi), 0).rgb;
+        hdr += mix(mix(a, b, f.x), mix(d, e, f.x), f.y) * uPost.bloomAmount;
     }
 
     // Gentle physical macro-prime corner vignetting (~7.5% at corners, zero at center)

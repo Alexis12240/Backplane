@@ -66,8 +66,9 @@ pub fn pace(line: &str) -> Option<Pace> {
 }
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 impl Pace {
-    /// Under some 35 pictures a second by the card's own work, over enough of them to tell.
-    pub fn slow(&self) -> bool { self.pictures >= 5 && self.draw_ms > 28.0 }
+    /// Under some 35 pictures a second by the card's own work, over enough of them to tell: the first few after a rest are slow on a card that slept
+    /// (40 ms each on an RTX 3060 that then takes 10), and say nothing of the card.
+    pub fn slow(&self) -> bool { self.pictures >= 20 && self.draw_ms > 28.0 }
     /// A clear win only: a quarter less time for the same picture. Near a tie the view would go from card to card for nothing.
     pub fn beats(&self, other: &Pace) -> bool { self.pictures >= 8 && self.draw_ms / self.samples as f32 * other.samples as f32 <= other.draw_ms * 0.75 }
 }
@@ -115,6 +116,7 @@ mod tests {
         let slow = p("pace 40 2.0 120 45.5 1 1400 900");
         assert_eq!(slow, Pace { pictures: 40, draw_ms: 45.5, samples: 1 });
         assert!(slow.slow() && !p("pace 40 1.0 30 20 1 1400 900").slow() && !p("pace 3 0.2 90 80 1 1400 900").slow(), "a few pictures say little");
+        assert!(!p("pace 5 0.2538 65.9286 50.5327 1 866 838 14 1.06354").slow() && !p("pace 11 0.400819 78.3936 34.3639 1 866 838 53 1.08062").slow(), "a card that slept");
         assert!(p("pace 16 0.4 30 20 1 1400 900").beats(&slow));
         assert!(!p("pace 16 0.7 60 40 1 1400 900").beats(&slow), "near a tie it stays");
         assert!(p("pace 16 1.0 60 40 4 1400 900").beats(&slow), "four samples in that time are more, not the same");

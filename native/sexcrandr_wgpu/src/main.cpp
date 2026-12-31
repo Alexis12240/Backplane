@@ -31,9 +31,11 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 #ifdef _WIN32
@@ -105,27 +107,39 @@ class InFront {
 
 // Preserve single-byte visibility messages for older hosts. New actions
 // are newline-delimited and may arrive split across arbitrary pipe reads.
+// What a circuit worked by hand says of its displays is by far the longest line. More than this is no renderer's command.
+constexpr size_t kLongestLine = size_t(4) << 20;
 template<class Dispatch>
 bool readControls(bool& visible, std::string& line, Dispatch dispatch) {
+    // As much as has come at once: byte by byte, each was two calls to the system.
+    std::array<char, 65536> came;
     for (;;) {
-        char ch;
 #ifdef _WIN32
         HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
         DWORD available, count;
         if (!PeekNamedPipe(input, nullptr, 0, nullptr, &available, nullptr)) return false;
         if (!available) return true;
-        if (!ReadFile(input, &ch, 1, &count, nullptr) || !count) return false;
+        if (!ReadFile(input, came.data(), static_cast<DWORD>(came.size()), &count, nullptr) || !count) return false;
 #else
         pollfd input{STDIN_FILENO, POLLIN, 0};
         if (poll(&input, 1, 0) <= 0) return true;
-        if (read(STDIN_FILENO, &ch, 1) != 1) return false;
+        const ssize_t count = read(STDIN_FILENO, came.data(), came.size());
+        if (count <= 0) return false;
 #endif
-        if (line.empty() && (ch == '1' || ch == '0')) visible = ch == '1';
-        else if (ch == '\n') {
+        const std::string_view text(came.data(), static_cast<size_t>(count));
+        for (size_t at = 0; at < text.size();) {
+            if (line.empty() && (text[at] == '1' || text[at] == '0')) {
+                visible = text[at++] == '1';
+                continue;
+            }
+            const size_t end = std::min(text.find('\n', at), text.size());
+            line += text.substr(at, end - at);
+            if (line.size() > kLongestLine) return false;
+            at = end + 1;
+            if (end == text.size()) break;
             if (!line.empty()) dispatch(line);
             line.clear();
-        } else if (line.size() < 16384) line += ch;
-        else return false;
+        }
     }
 }
 
@@ -238,7 +252,7 @@ RenderSettings settingsFromJson(const Json& s, const Json& schema, const SceneMa
     rs.normalStrength = 1.15f * s.value("relief", 1.0f);
     rs.clearCoatScale = s.value("coat", 1.0f);
     rs.roughnessScale = s.value("rough", 1.0f);
-    rs.bloomAmount = s.value("bloom", true) ? 0.045f : 0.0f;
+    rs.bloomAmount = s.value("bloom", true) ? 1.0f : 0.0f;
 
     const std::string tintHex = s.value("tint", std::string("#ffffff"));
     rs.maskTint = hexToLinear(tintHex);
@@ -436,6 +450,46 @@ bool heatCommand(DeferredRenderer& renderer, const std::string& line) {
     return true;
 }
 
+// The film `heat FILE` names, read away from the picture: it is megabytes of text, and a view on the move stood still for it. What is said of
+// the simulation meanwhile is about this film, and waits for it.
+class FilmReader {
+  public:
+    // Whether the line was taken: it starts a film, or waits for the one that is read.
+    bool take(const std::string& op, const std::string& line) {
+        if (op == "heat" || op == "map") { // another takes its place
+            if (mFilm.valid()) mDropped.push_back(std::move(mFilm));
+            mFilm = {};
+            mSince.clear();
+            if (op == "map" || line.size() <= 5) return false;
+            mFilm = std::async(std::launch::async, [path = line.substr(5)] { return HeatFilm::read(path); });
+            return true;
+        }
+        if (!mFilm.valid() || (op != "way" && op != "smoke" && op != "fade" && op != "blend" && op != "now" && op != "pose")) return false;
+        mSince.push_back(line);
+        return true;
+    }
+    // Shows it once it is read. True then, and `said` is what waited for it.
+    bool ready(DeferredRenderer& renderer, std::vector<std::string>& said) {
+        using namespace std::chrono_literals;
+        mDropped.erase(std::remove_if(mDropped.begin(), mDropped.end(), [](auto& f) { return f.wait_for(0s) == std::future_status::ready; }), mDropped.end());
+        if (!mFilm.valid() || mFilm.wait_for(0s) != std::future_status::ready) return false;
+        try {
+            renderer.heat().show(mFilm.get());
+        } catch (const std::exception& e) {
+            std::cerr << "[sexcrandr_wgpu] " << e.what() << "\n";
+            renderer.heat().hide();
+        }
+        renderer.resetAccumulation();
+        said = std::exchange(mSince, {});
+        return true;
+    }
+
+  private:
+    std::future<HeatFilm> mFilm;
+    std::vector<std::future<HeatFilm>> mDropped; // a future waits for its thread as it goes
+    std::vector<std::string> mSince;
+};
+
 // A circuit worked by hand (Heat.h, CopperMap): `now JSON` is what it does, as the hub tells it, and `pose REF DOWN_MM TURN_DEG` where a
 // hand has a part's cap or shaft. Whether the line was one of these, and whether the picture is another for it.
 enum class Hand { No, Same, Changed };
@@ -628,7 +682,7 @@ class Playing {
         mFlip = rs.flipBack;
         renderer.build(ctx, built);
         rs.bakedAO *= built.placed;
-        rs.realtime = true;
+        rs.realtime = rs.waits = true;
         rs.pathtrace = rs.useOidn = rs.rtIndirect = false;
         renderer.resetAccumulation();
         return true;
@@ -696,12 +750,25 @@ void warmUp(const WgpuContext& ctx, DeferredRenderer& renderer, const Json& sche
     cam.fstop = s.value("aperture", 18.0f);
     cam.dofEnabled = s.value("dof", true);
     RenderSettings rs = settingsFromJson(s, schema, manifest, assetsDir, ctx, renderer);
-    rs.realtime = true;
+    rs.realtime = rs.waits = true;
     renderer.light("A");
     renderer.resetAccumulation();
     for (int i = 0; i < 2; ++i) renderer.renderSample(ctx, cam, rs, renderer.offscreenView(), i == 1);
     renderer.readOffscreen(ctx);
     renderer.light("");
+    // and once with a film over it: the shaders of its smoke were made as the first one began to play, and it stood still for them
+    HeatFilm film;
+    film.at = {0.0, 1.0};
+    film.nx = film.ny = 1;
+    film.pitch = 100.0f;
+    film.faces.assign(4, 0);
+    film.shades = {0, 0, 0, 1, 1, 1};
+    film.limits.push_back({0.0, "A"});
+    renderer.heat().show(std::move(film));
+    renderer.resetAccumulation();
+    renderer.renderSample(ctx, cam, rs, renderer.offscreenView(), true);
+    renderer.readOffscreen(ctx);
+    renderer.heat().hide();
     if (std::getenv("BACKPLANE_STUDIO_TIMING"))
         std::cout << "startup warm " << std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - began).count() << " ms" << std::endl;
@@ -815,6 +882,8 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
     Outlet out;
     // No screen shows more than this many pictures.
     constexpr auto kSoonest = std::chrono::milliseconds(6);
+    bool sized = false; // to another size, which takes every picture's memory anew: once a picture, however often it was said
+    FilmReader film;
     bool moved = true, rested = false, tracing = false, denoising = false, done = false, relit = false;
     Clock::time_point traceBegan{};
     MovingSamples moving;
@@ -827,6 +896,7 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
     std::function<void(const std::string&)> act;
     auto back = [&] { // a film has ended: the view is as it was, and what came meanwhile is done now
         renderer.resize(ctx, w, h);
+        sized = false;
         moved = true;
         for (const auto& line : std::exchange(later, {})) act(line);
     };
@@ -850,12 +920,12 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
             if (op == "load") {
                 filming.end(renderer, "stopped");
                 back();
-            } else if (op != "pick" && op != "look?" && op != "lit") {
+            } else if (op != "pick" && op != "look?" && op != "lit" && op != "wake") {
                 filming.hold(later, line);
                 return;
             }
         }
-        if (op != "look?") lastOp = op;
+        if (op != "look?" && op != "wake") lastOp = op;
         if (op == "pick" && in >> x >> y) {
             std::cout << "picked " << pickPart(ctx, renderer, cam, s, aspect(), x, y) << std::endl;
             return;
@@ -863,6 +933,12 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
         if (op == "look?") { // where the view stands, as `look` takes it
             std::cout << "look " << cam.yawDeg << ' ' << cam.pitchDeg << ' ' << cam.rollDeg << ' ' << cam.distanceM << ' '
                       << cam.targetOffset.x << ' ' << cam.targetOffset.y << ' ' << cam.targetOffset.z << std::endl;
+            return;
+        }
+        if (op == "wake") { // the pointer is over a view at rest: a card that slept is slow in the first pictures of a movement
+            if (!done || Clock::now() - lastBegan < std::chrono::seconds(2)) return;
+            lastBegan = Clock::now();
+            for (int i = 0; i < 4; ++i) renderer.presentAccumulated(ctx, renderer.offscreenView());
             return;
         }
         if (op == "lit") {
@@ -877,6 +953,7 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
             std::cout << "down" << (renderer.heat().worked(ref) ? " " + ref : "") << std::endl;
             return;
         }
+        if (film.take(op, line)) return;
         const Hand hand = handCommand(ctx, renderer, line);
         if (hand == Hand::Same) return;
         if (hand == Hand::Changed || heatCommand(renderer, line) || backgroundCommand(s, line) || putCommand(s, schema, line) || lookFrom(cam, s, manifest, aspect(), line)) {
@@ -910,9 +987,9 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
             if (!(in >> key >> on) || !s.contains(key) || !s[key].is_boolean()) return;
             s[key] = on != 0;
         } else if (op == "size" && in >> x >> y) {
-            w = static_cast<uint32_t>(std::clamp(x, 128.0f, 2560.0f));
-            h = static_cast<uint32_t>(std::clamp(y, 128.0f, 1600.0f));
-            renderer.resize(ctx, w, h);
+            w = static_cast<uint32_t>(std::clamp(x, 128.0f, 3840.0f));
+            h = static_cast<uint32_t>(std::clamp(y, 128.0f, 2400.0f));
+            sized = true;
         } else if (op == "load") {
             sayStep("load");
             auto next = loadManifest(line.substr(5));
@@ -932,7 +1009,8 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
             RenderSettings rs = settingsFromJson(s, schema, manifest, assetsDir, ctx, renderer);
             rs.pathtrace = rs.useOidn = true;
             rs.realtime = false;
-            const float scale = std::max(1.0f, 2560.0f / static_cast<float>(std::max(w, h)));
+            // 4K, where a graphics card draws it
+            const float scale = std::max(1.0f, (software ? 2560.0f : 3840.0f) / static_cast<float>(std::max(w, h)));
             const bool ok = renderer.renderStillToPng(ctx, cam, rs, static_cast<uint32_t>(w * scale),
                                                       static_cast<uint32_t>(h * scale), kPngSamples, line.substr(4));
             std::cout << "png " << (ok ? "ok" : "failed") << std::endl;
@@ -953,6 +1031,16 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
         cam.ortho = s.value("ortho", false);
         cam.dofEnabled = s.value("dof", true) && !cam.ortho;
         const std::string shot = s.value("shot", std::string("custom"));
+        if (std::vector<std::string> said; !filming.on() && film.ready(renderer, said)) {
+            lastInput = Clock::now();
+            if (!moved) asked = lastInput;
+            moved = true;
+            for (const auto& line : said) act(line);
+        }
+        if (sized && !filming.on()) {
+            renderer.resize(ctx, w, h);
+            sized = false;
+        }
         if (filming.on()) {
             const bool more = filming.step(ctx, renderer);
             auto picture = filming.shown(w, h);
