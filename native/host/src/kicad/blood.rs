@@ -1096,42 +1096,7 @@ pub(super) async fn rpc(hub: &Arc<Hub>, method: &str, p: &Value) -> Result<Value
 
 mod scene {
     use super::*;
-    use std::{ffi::c_void, sync::OnceLock};
-    /// Loads a library by its absolute path and never unloads it.
-    #[cfg(unix)]
-    fn library(file: &Path) -> Option<*mut c_void> {
-        use std::os::unix::ffi::OsStrExt;
-        let path = std::ffi::CString::new(file.as_os_str().as_bytes()).ok()?;
-        let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-        (!handle.is_null()).then_some(handle)
-    }
-    #[cfg(unix)]
-    unsafe fn symbol(library: *mut c_void, name: &std::ffi::CStr) -> *mut c_void {
-        unsafe { libc::dlsym(library, name.as_ptr()) }
-    }
-    #[cfg(windows)]
-    fn library(file: &Path) -> Option<*mut c_void> {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::System::LibraryLoader::{
-            LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LoadLibraryExW,
-        };
-        let path: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
-        // Its own folder and the system's: never the working directory or PATH.
-        let handle = unsafe {
-            LoadLibraryExW(
-                path.as_ptr(),
-                std::ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
-            )
-        };
-        (!handle.is_null()).then_some(handle)
-    }
-    #[cfg(windows)]
-    unsafe fn symbol(library: *mut c_void, name: &std::ffi::CStr) -> *mut c_void {
-        use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
-        unsafe { GetProcAddress(library, name.as_ptr().cast()) }
-            .map_or(std::ptr::null_mut(), |f| f as *mut c_void)
-    }
+    use std::sync::OnceLock;
     #[repr(C)]
     #[derive(Default, Clone, serde::Serialize)]
     struct Info {
@@ -1248,16 +1213,14 @@ mod scene {
         // SAFETY: only the installed or host-configured library is loaded. All
         // signatures and repr(C) layouts correspond to kicad_blood.h ABI 1.
         unsafe {
-            let handle = library(&file)
+            let handle = crate::files::kicad::dl::Lib::open(&file)
                 .ok_or_else(|| format!("Could not load {}", file.display()))?;
             macro_rules! sym {
                 ($name:literal,$ty:ty) => {{
                     let name = concat!($name, "\0").as_bytes();
-                    let ptr = symbol(handle, std::ffi::CStr::from_bytes_with_nul_unchecked(name));
-                    if ptr.is_null() {
-                        return Err(format!("Missing Blood symbol {}", $name));
-                    }
-                    std::mem::transmute::<*mut c_void, $ty>(ptr)
+                    handle
+                        .get::<$ty>(std::ffi::CStr::from_bytes_with_nul_unchecked(name))
+                        .ok_or(concat!("Missing Blood symbol ", $name))?
                 }};
             }
             if sym!("kb_abi_version", unsafe extern "C" fn() -> u32)() != 1 {

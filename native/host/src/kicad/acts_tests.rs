@@ -1,0 +1,61 @@
+use super::*;
+fn pins(n: &[&str]) -> Vec<String> { n.iter().map(|p| p.to_string()).collect() }
+fn map(of: &[(&str, &str)]) -> BTreeMap<String, String> { of.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect() }
+
+#[test]
+fn ohms_as_people_write_them() {
+    for (t, v) in [("4k7", 4700.0), ("10k", 1e4), ("2.2M", 2.2e6), ("100R", 100.0), ("150", 150.0), ("0R1", 0.1), ("2k Ω", 2000.0), ("2k/0.5W", 2000.0)] { assert_eq!(ohms(t), Some(v), "{t}") }
+    for t in ["", "POT", "100n", "k", "0", "1.2k3"] { assert_eq!(ohms(t), None, "{t}") }
+}
+
+/// A four pin button: its pads are 1, 1, 2, 2, so two pins of a side are one, as they are inside it. One whose pins are not known is not guessed at.
+#[test]
+fn what_a_hand_does_to_each() {
+    let of = |r: &str, sym: &str, foot: &str, v: &str, p: &[&str]| super::of(r, sym, foot, v, &pins(p));
+    let does = |a: Option<Result<Act, String>>| a.unwrap().unwrap().does;
+    assert_eq!(does(of("SW1", "Switch:SW_Push", "Button_Switch_THT:SW_PUSH_6mm_H5mm", "", &["1", "2"])), Does::Press);
+    assert_eq!(does(of("S1", "mine:X", "Button_Switch_THT:SW_PUSH_6mm_H5mm", "", &["1", "2"])), Does::Press);
+    assert_eq!(does(of("SW2", "Switch:SW_SPDT", "", "", &["1", "2", "3"])), Does::Throw);
+    let rv = of("RV1", "Device:R_Potentiometer", "Potentiometer_THT:Potentiometer_Bourns_3339P_Vertical", "2k", &["1", "2", "3"]).unwrap().unwrap();
+    assert_eq!((rv.does, rv.ohms, rv.rest), (Does::Turn, 2000.0, 0.5));
+    assert!(of("SW3", "mine:SW_Odd", "x:SW_PUSH_12", "", &["1", "2", "3", "4"]).unwrap().is_err());
+    assert!(of("RV2", "Device:R_Potentiometer", "", "trim", &["1", "2", "3"]).unwrap().is_err());
+    assert!(of("R1", "Device:R", "Resistor_SMD:R_0603_1608Metric", "150", &["1", "2"]).is_none());
+}
+
+#[test]
+fn a_pin_nobody_connected_joins_nothing() {
+    let rv = super::of("RV1", "Device:R_Potentiometer", "", "2k", &pins(&["1", "2", "3"])).unwrap().unwrap();
+    let w = wired(rv.clone(), &map(&[("RV1.2", "A"), ("RV1.3", "B")])).unwrap().unwrap();
+    // the half that is left is the one that shrinks as it turns
+    assert_eq!(w.contacts, vec![Contact { a: "2".into(), b: "3".into(), worked: false }]);
+    assert_eq!(wired(rv, &map(&[("RV1.2", "A")])).unwrap(), None);
+    let five = super::of("SW1", "Switch:SW_MEC_5G", "", "", &pins(&["1", "2", "3", "4"])).unwrap().unwrap();
+    assert_eq!(wired(five.clone(), &map(&[("SW1.2", "A"), ("SW1.3", "B")])).unwrap().unwrap().contacts[0].a, "2");
+    assert!(wired(five, &map(&[("SW1.1", "A"), ("SW1.2", "C"), ("SW1.3", "B")])).is_err());
+}
+
+/// KiCad's analysis is replaced, the supply goes through its plug, and each part has where it stands.
+#[test]
+fn the_netlist_that_is_worked() {
+    let b = wired(super::of("SW1", "Switch:SW_Push", "", "", &pins(&["1", "2"])).unwrap().unwrap(), &map(&[("SW1.1", "A"), ("SW1.2", "B")])).unwrap().unwrap();
+    let acts = [b, plug("J1", "V1")];
+    let node = map(&[("SW1.1", "vin"), ("SW1.2", "led")]);
+    let l = live(".title x\n.save all\n.probe alli\nR1 led a 150\n.subckt two a b\nV1 a b 1\n.ends\nV1 vin 0 dc 5\n.tran 1m 1\n+ 0 1m\n.model D D(Is=1)\n+ N=2\nRload vin 0 10\n.op\n.end\n", &acts, &node, &["Rload".into()], 0.01, 60.0);
+    let all = l.join("\n");
+    for has in ["V1 actp1 0 dc 5", "Sact1_p actp1 vin actl1 0 ACTON", "Vactl0 actl0 0 dc 0 external", "Vact0_0 vin act0_0 dc 0", "Sact0_0 act0_0 led actl0 0 ACTON", "V1 a b 1", "+ N=2", "Vactd_Rload vin actd_Rload dc 0", "Rload actd_Rload 0 10", ".tran 0.01 60 0 0.01"] { assert!(all.contains(has), "{has}\n{all}") }
+    for not in [".op", ".save", ".probe", "0 1m"] { assert!(!all.contains(not), "{not}\n{all}") }
+    assert_eq!(l.last().unwrap(), ".end");
+    assert_eq!(still(&acts, &node), ["Vact0_0 vin act0_0 dc 0", "Ract0_0 act0_0 led 1e8", "Ractv0 led 0 1e7", "Ractv1 vin 0 1e7"]);
+}
+
+#[test]
+fn what_is_read_of_it() {
+    let acts = [super::of("SW1", "Switch:SW_Push", "", "", &pins(&["1", "2"])).unwrap().unwrap()];
+    let v = kept(".title\n.end", &acts, &map(&[("SW1.1", "VIN")]), &["Racth0 X 0 1g".into()], &[], &map(&[("/VIN", "/VIN"), ("GND", "0")]), &[("SW1.1".into(), "/VIN".into(), "Vact0_0".into(), 1.0), ("SW1.2".into(), "GND".into(), "Vact0_0".into(), -1.0)]);
+    assert_eq!(v["read"], json!(["/vin", "vact0_0#branch"]));
+    assert_eq!(v["nets"], json!([["/VIN", 0], ["GND", null]]));
+    assert_eq!(v["pads"][1], json!(["SW1.2", "GND", 1, -1.0]));
+    assert_eq!(v["lines"].as_array().unwrap().last().unwrap(), ".end");
+    assert_eq!(node("Net-(D1-A)"), "Net-_D1-A_");
+}

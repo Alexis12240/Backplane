@@ -11,6 +11,14 @@ pub(super) const COPY: u8 = 2;
 /// How far, in pixels, a click may wander.
 const CLICK: f32 = 4.;
 
+/// `Asked`: where the press went down, and whether it has been let go before the answer came.
+#[derive(Clone, Copy, Default)]
+pub(super) enum Hold {
+    #[default]
+    No,
+    Asked(Point<Pixels>, bool),
+    On(Point<Pixels>),
+}
 #[derive(Default)]
 pub(super) struct Stream {
     pub image: Option<Arc<RenderImage>>,
@@ -21,6 +29,8 @@ pub(super) struct Stream {
     /// Where the button that selects, or the one that asks for a menu (true), went down, until it moves away from there: let go before
     /// that, it is a click.
     pub(super) press: Option<(Point<Pixels>, bool)>,
+    /// A press on a circuit that is worked by hand (mgmt_live.rs): asked whose part it is on, or holding it.
+    pub(super) hold: Hold,
     pub png: Option<PathBuf>,
     pub export: Arc<std::sync::atomic::AtomicU8>,
     pub dof: bool,
@@ -29,6 +39,23 @@ pub(super) struct Stream {
     pub exposure: i32,
     pub aperture: i32,
     pub dials: super::dials::Dials,
+}
+
+impl Stream {
+    /// The renderer has said whose part a press is on (`down REF`, or `down` for none). True: it has been let go already.
+    pub(super) fn took(&mut self, said: &str) -> bool {
+        let Hold::Asked(at, gone) = self.hold else {
+            return false;
+        };
+        let on = said.starts_with("down ");
+        self.hold = if on && !gone { Hold::On(at) } else { Hold::No };
+        if on {
+            // the part is worked, and the view stays as it is
+            self.drag = None;
+            self.press = None;
+        }
+        on && gone
+    }
 }
 
 impl ChildPane {
@@ -115,6 +142,13 @@ impl ChildPane {
         Some(format!("zoom 2.5 {x} {y}")) // i18n-ok: renderer protocol
     }
 
+    /// A point of the picture from its middle, in its heights.
+    fn within(&self, at: Point<Pixels>) -> Option<(f32, f32)> {
+        let b = (*self.stream.bounds.lock().unwrap())?;
+        let h = f32::from(b.size.height).max(1.);
+        Some(((f32::from(at.x - b.origin.x) - f32::from(b.size.width) * 0.5) / h, f32::from(at.y - b.origin.y) / h - 0.5))
+    }
+
     /// Asks for the part under a point of the picture: the answer is `picked REF`. With `menu`, one opens there with it.
     fn pick(&mut self, at: Point<Pixels>, menu: bool) {
         let Some(b) = *self.stream.bounds.lock().unwrap() else {
@@ -176,7 +210,12 @@ impl ChildPane {
                 let _ = p.commands.send(format!("zoom {z} 0 0\n")); // i18n-ok: renderer protocol
                 cx.stop_propagation();
             }))
-            .on_mouse_move(cx.listener(|app, e: &MouseMoveEvent, _, _| {
+            .on_mouse_move(cx.listener(|app, e: &MouseMoveEvent, _, cx| {
+                if let Some(Hold::On(at)) = app.screens.studio.child.as_ref().map(|p| p.stream.hold) {
+                    let (dx, dy) = (f32::from(e.position.x - at.x), f32::from(e.position.y - at.y));
+                    crate::screens::mgmt_live::event(app, &format!("drag {dx} {dy}"), cx); // i18n-ok: renderer protocol
+                    return;
+                }
                 let Some(p) = app.screens.studio.child.as_mut() else {
                     return;
                 };
@@ -231,18 +270,31 @@ impl ChildPane {
             let end = |app: &mut Backplane,
                        _: &MouseUpEvent,
                        _: &mut Window,
-                       _: &mut Context<Backplane>| {
+                       cx: &mut Context<Backplane>| {
+                let mut let_go = false;
                 if let Some(p) = app.screens.studio.child.as_mut() {
+                    match std::mem::take(&mut p.stream.hold) {
+                        Hold::On(_) => let_go = true,
+                        Hold::Asked(at, false) => {
+                            p.stream.hold = Hold::Asked(at, true);
+                            p.stream.press = None;
+                        }
+                        _ => {}
+                    }
                     p.stream.drag = None;
                     if let Some((at, menu)) = p.stream.press.take() {
                         p.pick(at, menu);
                     }
+                }
+                if let_go {
+                    crate::screens::mgmt_live::event(app, "up", cx);
                 }
             };
             pane = pane
                 .on_mouse_down(
                     button,
                     cx.listener(|app, e: &MouseDownEvent, _, _| {
+                        let works = e.button == MouseButton::Left && !e.modifiers.modified() && crate::screens::mgmt_live::ready(&app.screens.mgmt);
                         if let Some(p) = app.screens.studio.child.as_mut()
                             && let Some(b) = mousecfg::button(e.button)
                         {
@@ -250,6 +302,10 @@ impl ChildPane {
                             let menu = e.button == MouseButton::Right && !e.modifiers.modified();
                             p.stream.press = (menu || scheme.selects(b, mods)).then_some((e.position, menu));
                             p.stream.drag = Some((scheme.drag(b, mods), e.position));
+                            if works && let Some((x, y)) = p.within(e.position) {
+                                p.stream.hold = Hold::Asked(e.position, false);
+                                let _ = p.commands.send(format!("hold {x} {y}\n")); // i18n-ok: renderer protocol
+                            }
                             // a double click fits, as on the light page
                             if !menu && e.click_count >= 2 && p.stream.press.take().is_some() {
                                 p.stream.drag = None;

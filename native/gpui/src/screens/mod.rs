@@ -131,6 +131,7 @@ pub mod kcomment;
 pub mod mgmt_checks;
 pub mod mgmt_life;
 pub mod mgmt_power;
+pub mod mgmt_live;
 pub mod mgmt_models;
 pub mod netmap;
 pub mod planmode;

@@ -246,6 +246,32 @@ the page plays it over and over, slower than it is when it is short, and says ho
 - Firmware is not run. The pins of a programmable part are given as sources in `directives`, and `note` says so. A part without a model stands still
   and is named.
 
+### Parts that are worked
+
+"Work the parts" in the Power panel runs a case's circuit without an end while a person presses, turns and unplugs its parts in SexyRendr, on the
+desktop. The web and the phones do not show it.
+
+- What a hand does to a part and what that joins is one table (`acts.rs`, `of`): `press` springs back, `throw` stays, `turn` goes from 0 to 1, `plug` is
+  the connector a supply of `directives` comes in by (`at`). It goes by KiCad's symbol, else by a footprint that names the kind. A part whose pins are not
+  known is named in the case's notes and is not worked: a guess would close a circuit that is open. Such parts need no model, excluded from simulation or not.
+- The hub starts itself again as `backplane-hub --live-sim` (`livesim.rs`), which loads the ngspice that comes with KiCad and runs a transient no
+  faster than the clock. Where each part stands is a source it asks for at every step. A computer that cannot keep up is said to be slow, and how much.
+- `mgmt.power.live {project, case, do: start | set | next | stop, n, to, since}`: `start` answers the copper with its nets, `set` puts part `n` at `to`,
+  `next` answers when there is something newer than `since`, or after 3 s. A circuit nobody asks about for 12 s is stopped.
+- What the renderer shows is each net's volts and each LED's light by its current. The heat is not worked out live, and no limit is judged.
+
+| Value | Taken | Source |
+|---|---|---|
+| closed contact | 0.1 Ω | Omron B3F (Cat. No. A070): contact resistance 100 mΩ max., initial |
+| open contact | 100 MΩ | the same: insulation resistance 100 MΩ min. at 250 VDC |
+| a cap's way in | 0.25 mm | the same: pretravel 0.25 +0.2/-0.1 mm |
+| a potentiometer's turn | 280° | Alps RK09K: total rotational angle 280°±5° |
+| wiper's direction | clockwise goes from pin 1 to pin 3 | an assumption |
+| a potentiometer's end | 0.1 % of its whole | an assumption |
+| a voltmeter on each side of a contact | 10 MΩ | an assumption: without it a net let go of shows the volts that leak through 100 MΩ |
+
+The first four are taken for other makers' parts too, and there they are assumptions. Contacts do not bounce here; a real one does (B3F: 5 ms max.).
+
 ### A fault, a step at a time
 
 Each case with a fault has `steps` in its row (`cases::steps`): the healthy board, the volts the fault leaves, the current it draws, what passes a

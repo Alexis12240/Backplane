@@ -1,0 +1,209 @@
+//! The parts a hand works (docs/kicad-sim.md, "Parts that are worked"): what each kind of them is to a person (it is pressed, thrown, turned or
+//! plugged in) and to the circuit (which pins its contact joins, and when). One table says it, `of`; everything after it goes by `Does` and the
+//! contacts, so another kind of part is another row there. What the pins of a part do is known from its KiCad symbol or footprint, or it is not
+//! worked at all: a guess here would close a circuit that is open. Pure, tested; livesim.rs runs it.
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+/// A closed contact, ohms, and an open one: Omron B3F, Cat. No. A070, "Contact resistance 100 mΩ max. (initial value)", "Insulation resistance
+/// 100 MΩ min." (at 250 VDC). Taken for every switch whose own nobody gave.
+pub const CLOSED: f64 = 0.1;
+pub const OPEN: f64 = 1e8;
+/// What a voltmeter loads a net with, ohms: 10 MΩ, as handheld meters commonly have. An assumption: no maker's sheet was read for it. One is on each side of every contact and on what a supply feeds, or a
+/// net that is let go of would show the volts that leak through 100 MΩ, which nobody reads at a bench.
+const METER: f64 = 1e7;
+/// How far a button's cap goes in before its contact closes, mm: Omron B3F (the same sheet), "Pretravel (PT) 0.25 +0.2/-0.1 mm". And how far round a
+/// potentiometer goes, degrees: Alps RK09K, "Total rotational angle 280°±5°". Assumptions for the parts of other makers.
+const DOWN_MM: f64 = 0.25;
+const TURN_DEG: f64 = 280.0;
+/// What stays between a potentiometer's wiper and its end, of its whole. An assumption, for a turned-down one not to be a perfect short.
+const END: f64 = 0.001;
+
+/// What a hand does to it. `Press` springs back; `Throw` stays; `Turn` goes from 0 to 1, clockwise; `Plug` is what feeds the board.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Does { Press, Throw, Turn, Plug }
+impl Does { pub fn name(self) -> &'static str { match self { Does::Press => "press", Does::Throw => "throw", Does::Turn => "turn", Does::Plug => "plug" } } }
+
+/// Two pins that are joined while the part stands on one side of its middle.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Contact { /** a pin; `1|2`: either, being one inside the part */ pub a: String, pub b: String,
+    /** joined while it is worked (pressed, thrown over), else while it is not; of what turns, the half that grows with it */ pub worked: bool }
+#[derive(Clone, Debug, PartialEq)]
+pub struct Act { pub part: String, pub does: Does, pub contacts: Vec<Contact>, /** a potentiometer's whole, ohms: its pins are the end, the wiper and the other end */ pub ohms: f64, /** where it stands to begin with */ pub rest: f64,
+    /** what feeds the board through it, by the name of its device in the directives */ pub device: String }
+
+/// `4k7`, `10k`, `2.2M`, `100R`, `100`: ohms.
+pub fn ohms(text: &str) -> Option<f64> {
+    let t: String = text.trim().split([' ', '/', ',']).next()?.trim_end_matches(['Ω', 'Ω']).to_string();
+    let at = t.find(|c: char| c.is_ascii_alphabetic());
+    let (num, by) = match at {
+        None => (t, 1.0),
+        Some(i) => { let by = match t.as_bytes()[i] { b'k' | b'K' => 1e3, b'M' => 1e6, b'R' | b'r' => 1.0, _ => return None }; let rest = &t[i + 1..];
+            if !rest.chars().all(|c| c.is_ascii_digit()) || (t[..i].contains('.') && !rest.is_empty()) { return None }
+            (if rest.is_empty() { t[..i].to_string() } else { format!("{}.{rest}", &t[..i]) }, by) }
+    };
+    num.parse::<f64>().ok().map(|n| n * by).filter(|n| *n > 0.0 && n.is_finite())
+}
+
+/// What a hand does to a part and what that joins: by its symbol, else by its footprint where that names the kind and it has the kind's pins. None: not
+/// a part that is worked. Err: it is one, and what its pins do is not known.
+pub fn of(part: &str, symbol: &str, print: &str, value: &str, pins: &[String]) -> Option<Result<Act, String>> {
+    let entry = symbol.rsplit(':').next().unwrap_or("");
+    let foot = print.rsplit(':').next().unwrap_or("").to_ascii_uppercase();
+    let make = |does, contacts: &[(&str, &str, bool)], ohms| Ok(Act { part: part.into(), does, contacts: contacts.iter().map(|c| Contact { a: c.0.into(), b: c.1.into(), worked: c.2 }).collect(), ohms, rest: if does == Does::Turn { 0.5 } else { 0.0 }, device: String::new() });
+    let letters: String = part.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+    let is = |n: usize| pins.len() == n;
+    // the symbols of KiCad's Switch and Device libraries, by what their drawing joins
+    let known = match entry {
+        "SW_Push" | "SW_Push_45deg" | "SW_MEC_5E" | "SW_Push_LED" | "SW_Omron_B3FS" => Some(make(Does::Press, &[("1", "2", true)], 0.0)),
+        // the two pins of each side are one: 1 and 2, 3 and 4
+        "SW_MEC_5G" => Some(make(Does::Press, &[("1|2", "3|4", true)], 0.0)),
+        "SW_Push_Dual" => Some(make(Does::Press, &[("1", "2", true), ("3", "4", true)], 0.0)),
+        "SW_Push_Open" => Some(make(Does::Press, &[("1", "2", false)], 0.0)),
+        "SW_Push_SPDT" => Some(make(Does::Press, &[("2", "1", false), ("2", "3", true)], 0.0)),
+        "SW_SPST" | "SW_DIP_x01" => Some(make(Does::Throw, &[("1", "2", true)], 0.0)),
+        "SW_SPDT" => Some(make(Does::Throw, &[("2", "1", false), ("2", "3", true)], 0.0)),
+        "SW_DPDT_x2" => Some(make(Does::Throw, &[("2", "1", false), ("2", "3", true), ("5", "4", false), ("5", "6", true)], 0.0)),
+        _ => None,
+    };
+    if let Some(k) = known { return Some(k) }
+    let turns = entry.starts_with("R_Potentiometer") || letters == "RV" || foot.starts_with("POTENTIOMETER_");
+    if turns {
+        if entry.contains("Dual") || !is(3) { return Some(Err(format!("{part} has {} pins: which are its ends and its wiper is not known", pins.len()))) }
+        return Some(ohms(value).ok_or(format!("{part}'s value ({value}) is not its resistance")).and_then(|o| make(Does::Turn, &[("1", "2", true), ("2", "3", false)], o)));
+    }
+    let button = foot.starts_with("SW_PUSH") || foot.starts_with("PUSH_") || foot.starts_with("SW_TACTILE");
+    let throws = foot.starts_with("SW_SPST") || foot.starts_with("SW_DIP_SPSTX01") || (foot.starts_with("SW_") && foot.contains("SPDT"));
+    if button && is(2) { return Some(make(Does::Press, &[("1", "2", true)], 0.0)) }
+    if throws && foot.contains("SPDT") && is(3) { return Some(make(Does::Throw, &[("2", "1", false), ("2", "3", true)], 0.0)) }
+    if throws && is(2) { return Some(make(Does::Throw, &[("1", "2", true)], 0.0)) }
+    if button || throws || entry.starts_with("SW_") || letters == "SW" { return Some(Err(format!("{part}: which of its {} pins it joins is not known", pins.len()))) }
+    None
+}
+/// The part as it is on its board, where `net` is each connected pad's net: a contact with a pin nobody connected joins nothing. None: it has none left.
+pub fn wired(mut a: Act, net: &BTreeMap<String, String>) -> Result<Option<Act>, String> {
+    let part = a.part.clone();
+    let pick = |pins: &str| -> Result<Option<String>, String> {
+        let on: Vec<(&str, &String)> = pins.split('|').filter_map(|p| Some((p, net.get(&format!("{part}.{p}"))?))).collect();
+        if on.windows(2).any(|w| w[0].1 != w[1].1) { return Err(format!("{part}: its pins {pins} are one inside it and are on two nets of the board")) }
+        Ok(on.first().map(|p| p.0.to_string()))
+    };
+    let mut out = vec![];
+    for c in &a.contacts { if let (Some(x), Some(y)) = (pick(&c.a)?, pick(&c.b)?) { out.push(Contact { a: x, b: y, worked: c.worked }) } }
+    a.contacts = out;
+    Ok((!a.contacts.is_empty()).then_some(a))
+}
+/// What feeds the board through a connector: a voltage source of the directives that touches it, plugged in to begin with.
+pub fn plug(part: &str, device: &str) -> Act { Act { part: part.into(), does: Does::Plug, contacts: vec![], ohms: 0.0, rest: 1.0, device: device.into() } }
+
+/// Each contact of the parts: the pad a current goes in at, the one it leaves by, and the ammeter it goes through.
+pub fn meters(acts: &[Act]) -> Vec<(String, String, String)> {
+    acts.iter().enumerate().flat_map(|(n, a)| a.contacts.iter().enumerate().map(move |(m, c)| (format!("{}.{}", a.part, c.a), format!("{}.{}", a.part, c.b), format!("Vact{n}_{m}")))).collect()
+}
+/// The parts as they stand to begin with, in SPICE's words. `node`: the node a pad is on.
+pub fn still(acts: &[Act], node: &BTreeMap<String, String>) -> Vec<String> {
+    let mut out = joined(acts, node, |n, a, m| {
+        let ohms = if a.does == Does::Turn { share(a.rest, a.contacts[m].worked) * a.ohms } else if (a.rest > 0.5) == a.contacts[m].worked { CLOSED } else { OPEN };
+        (format!("Ract{n}_{m}"), format!("{ohms:e}"))
+    });
+    out.extend(volted(acts, node, &[]));
+    out
+}
+/// How much of a potentiometer turned to `to` lies between its first end and its wiper (`first`), or its wiper and the other end.
+fn share(to: f64, first: bool) -> f64 { END + (1.0 - 2.0 * END) * if first { to } else { 1.0 - to } }
+/// A voltmeter on each net of a contact, and on those in `more`.
+fn volted(acts: &[Act], node: &BTreeMap<String, String>, more: &[String]) -> Vec<String> {
+    let of = acts.iter().filter(|a| a.does != Does::Turn).flat_map(|a| a.contacts.iter().flat_map(move |c| [&c.a, &c.b]).filter_map(move |p| node.get(&format!("{}.{p}", a.part))));
+    let on: std::collections::BTreeSet<&String> = of.chain(more).filter(|n| *n != "0" && !n.eq_ignore_ascii_case("gnd")).collect();
+    on.into_iter().enumerate().map(|(i, n)| format!("Ractv{i} {n} 0 {METER:e}")).collect()
+}
+/// Each contact: an ammeter from its first pin, and behind it to its second what `what` says (a device's name, and what follows its nodes).
+fn joined(acts: &[Act], node: &BTreeMap<String, String>, what: impl Fn(usize, &Act, usize) -> (String, String)) -> Vec<String> {
+    let mut out = vec![];
+    for (n, a) in acts.iter().enumerate() { for (m, c) in a.contacts.iter().enumerate() {
+        let at = |pin: &str| node.get(&format!("{}.{pin}", a.part)).map_or("0", String::as_str);
+        let (name, rest) = what(n, a, m);
+        out.push(format!("Vact{n}_{m} {} act{n}_{m} dc 0", at(&c.a)));
+        out.push(format!("{name} act{n}_{m} {} {rest}", at(&c.b)));
+    } }
+    out
+}
+/// The netlist of a case with its parts worked by hand while it runs. `metered`: the devices of the directives whose current is read and that are no
+/// source, each behind an ammeter (`Vactd_NAME`). `netlist` is KiCad's, whose analysis and whose own lines for the parts (`still`
+/// is not in it) are left out. Each part has a node of its own, `actlN`, that livesim.rs drives with where the part stands.
+pub fn live(netlist: &str, acts: &[Act], node: &BTreeMap<String, String>, metered: &[String], step: f64, long: f64) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    let (mut control, mut fed, mut left, mut deep) = (false, vec![], false, 0);
+    let mut supplied: Vec<String> = vec![];
+    for (i, l) in netlist.lines().enumerate() {
+        let low = l.trim().to_ascii_lowercase();
+        if low.starts_with(".control") { control = true }
+        let skip = control || [".op", ".tran", ".ac", ".dc ", ".end", ".probe", ".save", ".meas", ".noise", ".tf", ".sp ", ".four"].iter().any(|w| low.starts_with(w)) && !low.starts_with(".ends") && !low.starts_with(".option");
+        if low.starts_with(".endc") { control = false }
+        // (a line goes on in the next one that begins with a plus)
+        if low.starts_with('+') { if !left { out.push(l.trim_end().to_string()) } continue }
+        left = i > 0 && (skip || low.is_empty() || low.starts_with('*'));
+        if left { continue }
+        if low.starts_with(".subckt") { deep += 1 } else if low.starts_with(".ends") { deep -= 1 }
+        if deep > 0 { out.push(l.trim_end().to_string()); continue }
+        // what feeds the board goes through a contact of its own
+        let first = low.split_whitespace().next().unwrap_or("").to_string();
+        if let Some(n) = acts.iter().position(|a| a.does == Does::Plug && a.device.eq_ignore_ascii_case(&first)).filter(|_| i > 0) {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            if w.len() > 3 { out.push(format!("{} actp{n} {}", w[0], w[2..].join(" "))); supplied.push(w[1].to_string()); fed.push(format!("Sact{n}_p actp{n} {} actl{n} 0 ACTON", w[1])); continue }
+        }
+        if let Some(d) = metered.iter().find(|d| d.eq_ignore_ascii_case(&first)).filter(|_| i > 0) {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            if w.len() > 3 { out.push(format!("{} actd_{d} {}", w[0], w[2..].join(" "))); fed.push(format!("Vactd_{d} {} actd_{d} dc 0", w[1])); continue }
+        }
+        out.push(l.trim_end().to_string());
+    }
+    if out.is_empty() { out.push("live".into()) }
+    out.extend(fed);
+    for (n, _) in acts.iter().enumerate() { out.push(format!("Vactl{n} actl{n} 0 dc 0 external")); out.push(format!("Ractl{n} actl{n} 0 1meg")) }
+    out.extend(joined(acts, node, |n, a, m| match (a.does, a.contacts[m].worked) {
+        (Does::Turn, _) => { let way = if a.contacts[m].worked { format!("V(actl{n})") } else { format!("(1-V(actl{n}))") }; (format!("Ract{n}_{m}"), format!("r='{:e}*({END}+{}*{way})'", a.ohms, 1.0 - 2.0 * END)) }
+        (_, true) => (format!("Sact{n}_{m}"), format!("actl{n} 0 ACTON")),
+        (_, false) => (format!("Sact{n}_{m}"), format!("0 actl{n} ACTOFF")),
+    }));
+    out.extend(volted(acts, node, &supplied));
+    out.push(format!(".model ACTON SW(Ron={CLOSED} Roff={OPEN:e} Vt=0.5 Vh=0.05)"));
+    out.push(format!(".model ACTOFF SW(Ron={CLOSED} Roff={OPEN:e} Vt=-0.5 Vh=0.05)"));
+    out.push(format!(".tran {step} {long} 0 {step}"));
+    out.push(".end".into());
+    out
+}
+/// A device whose own current ngspice keeps.
+pub fn sourced(device: &str) -> bool { device.starts_with(['V', 'v']) }
+/// The ammeter `live` puts before a device that is no source.
+pub fn meter_of(device: &str) -> String { format!("Vactd_{device}") }
+/// The node of a net nothing simulated is on, by the name KiCad's netlist would give it: SPICE takes no space, bracket, comma or equals sign.
+pub fn node(net: &str) -> String {
+    let n: String = net.replace("{slash}", "/").chars().map(|c| if c.is_whitespace() || "()=,{}".contains(c) { '_' } else { c }).collect();
+    if n.eq_ignore_ascii_case("gnd") { "0".into() } else { n }
+}
+/// The most text a case keeps to be worked, bytes: a vendor's model can be a book.
+const TEXT_MAX: usize = 200_000;
+/// What a case keeps for its parts to be worked: the netlist, what is read of it, and which of those each net and pad is. `taps`: each pad, its net,
+/// the ammeter its current is in and which way it goes.
+pub fn kept(netlist: &str, acts: &[Act], pins: &BTreeMap<String, String>, hanging: &[String], metered: &[String], nodes: &BTreeMap<String, String>, taps: &[(String, String, String, f64)]) -> Value {
+    if netlist.is_empty() || netlist.len() > TEXT_MAX { return Value::Null }
+    let mut lines = live(netlist, acts, pins, metered, super::livesim::STEP, super::livesim::LONG);
+    let end = lines.len() - 2;
+    lines.splice(end..end, hanging.iter().cloned());
+    let mut read: Vec<String> = vec![];
+    let mut at = |n: String| match read.iter().position(|r| *r == n) { Some(i) => i, None => { read.push(n); read.len() - 1 } };
+    let nets: Vec<Value> = nodes.iter().map(|(net, n)| json!([net, if n == "0" || n.eq_ignore_ascii_case("gnd") { Value::Null } else { json!(at(n.to_ascii_lowercase())) }])).collect();
+    let pads: Vec<Value> = taps.iter().map(|(p, n, m, way)| json!([p, n, at(format!("{}#branch", m.to_ascii_lowercase())), way])).collect();
+    json!({"lines": lines, "read": read, "acts": said(acts), "nets": nets, "pads": pads})
+}
+/// The parts as the window has them: `{ref, does, at}`, in the order livesim.rs knows them by.
+pub fn said(acts: &[Act]) -> Value { acts.iter().map(|a| {
+    let mut v = json!({"ref": a.part, "does": a.does.name(), "at": a.rest});
+    match a.does { Does::Press => v["down_mm"] = json!(DOWN_MM), Does::Turn => { v["turn_deg"] = json!(TURN_DEG); v["ohms"] = json!(a.ohms) } _ => {} }
+    v
+}).collect() }
+
+#[cfg(test)]
+#[path = "acts_tests.rs"]
+mod tests;

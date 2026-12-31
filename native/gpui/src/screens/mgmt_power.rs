@@ -63,6 +63,7 @@ pub fn select(app: &mut Backplane, of: &'static str, name: &str, cx: &mut Contex
 }
 /// A case pressed: it is painted over the board, by the same map as the case before it; pressed again, it goes.
 fn select_case(app: &mut Backplane, name: &str, cx: &mut Context<Backplane>) {
+    super::mgmt_live::stop(app);
     let sel = Some(("case", name.to_string()));
     let kind = app.screens.mgmt.power_map.want.as_ref().filter(|w| !w.case.is_empty()).map_or("voltage".to_string(), |w| w.kind.clone());
     app.screens.mgmt.power_steps = None;
@@ -79,13 +80,20 @@ fn select_case(app: &mut Backplane, name: &str, cx: &mut Context<Backplane>) {
 fn start(app: &mut Backplane, id: &str, cx: &mut Context<Backplane>) {
     let d = app.screens.mgmt.data("power");
     let Some(st) = d["starts"].as_array().into_iter().flatten().find(|x| x["id"] == id).cloned() else { return };
-    match s(&st, "state") { "ready" => {} "ask" => return ask(app, s(match s(&st, "ask") { "run" => return ask(app, s(&d["cases"], "ask_run").to_string(), cx), "cases" => &d["cases"], "heat" => &d["heat"], _ => &d }, "ask").to_string(), cx), _ => {
+    match s(&st, "state") { "ready" => {} "ask" => return ask(app, s(match s(&st, "ask") { "run" => return ask(app, s(&d["cases"], "ask_run").to_string(), cx), "live" => return ask(app, s(&d["cases"], "ask_live").to_string(), cx), "cases" => &d["cases"], "heat" => &d["heat"], _ => &d }, "ask").to_string(), cx), _ => {
         let next = if app.screens.mgmt.power_map.next == id { String::new() } else { id.to_string() };
         app.screens.mgmt.power_sel = None; app.screens.mgmt.power_map = Default::default(); app.screens.mgmt.power_map.next = next;
         app.ui_epoch += 1; cx.notify(); return
     } }
     let (case, net, kind) = (s(&st, "case"), s(&st, "net"), s(&st, "kind"));
     app.screens.mgmt.power_steps = None;
+    if kind == "live" {
+        let was = super::mgmt_live::on(&app.screens.mgmt).is_some_and(|l| l.case == case);
+        app.screens.mgmt.power_sel = Some(("case", case.to_string())); app.screens.mgmt.power_map = Default::default(); app.screens.mgmt.power_film = None;
+        if was { super::mgmt_live::stop(app) } else { super::mgmt_live::start(app, case) }
+        app.ui_epoch += 1; cx.notify(); return
+    }
+    super::mgmt_live::stop(app); // one thing is shown at a time
     if kind == "run" {
         app.screens.mgmt.power_sel = Some(("case", case.to_string())); app.screens.mgmt.power_map = Default::default();
         if run_on(app, case).is_some() { app.screens.mgmt.power_film = None } else { run(app, case, "voltage") }
@@ -136,12 +144,13 @@ fn shows(viewer: &Value, kinds: &[&str]) -> bool {
 }
 /// An entry's icon, its words, and what it says of itself.
 fn start_words(st: &Value, busy: bool) -> (&'static str, String, String) {
-    let (icon, title) = match s(st, "id") { "run" => ("play", "gpui.mgmt.start.run"), "fault" => ("circle-alert", "gpui.mgmt.start.fault"), "voltage" => ("zap", "gpui.mgmt.start.voltage"), "current" => ("gauge", "gpui.mgmt.start.current"), "heat" => ("sun", "gpui.mgmt.start.heat"), _ => ("play", "gpui.mgmt.thermal.film") };
+    let (icon, title) = match s(st, "id") { "live" => ("circle-play", "gpui.mgmt.start.live"), "run" => ("play", "gpui.mgmt.start.run"), "fault" => ("circle-alert", "gpui.mgmt.start.fault"), "voltage" => ("zap", "gpui.mgmt.start.voltage"), "current" => ("gauge", "gpui.mgmt.start.current"), "heat" => ("sun", "gpui.mgmt.start.heat"), _ => ("play", "gpui.mgmt.thermal.film") };
     let past = st["past"].as_u64().unwrap_or(0);
     let under = if busy || s(st, "state") == "working" { tf("gpui.mgmt.thermal.film.working", &[]) }
         else if s(st, "state") != "ready" { tf("gpui.mgmt.start.ask", &[]) }
         else if past > 0 { format!("{}: {}", s(st, "case"), tf("gpui.mgmt.cases.past", &[("n", past.into())])) } // i18n-ok: a case's name and the catalog's words
         else if s(st, "kind") == "film" { tf("gpui.mgmt.start.film.how", &[]) }
+        else if s(st, "kind") == "live" { let of: Vec<&str> = st["acts"].as_array().into_iter().flatten().map(|a| s(a, "ref")).collect(); tf("gpui.mgmt.start.live.how", &[("parts", of.join(", ").into())]) }
         else if s(st, "kind") == "run" { tf("gpui.mgmt.start.run.how", &[("case", s(st, "case").to_string().into())]) }
         else if s(st, "kind") == "temperature" {
             let p = &st["part"];
@@ -315,7 +324,7 @@ fn run(app: &mut Backplane, case: &str, kind: &str) {
     app.screens.mgmt.power_run = kind.into();
     let _ = app.tx.try_send(Command::Rpc("mgmt.power.run".into(), Secret(json!({"project": app.screens.mgmt.project, "case": case, "kind": kind})), "power-film"));
 }
-fn to_3d(app: &mut Backplane, cx: &mut Context<Backplane>) {
+pub(super) fn to_3d(app: &mut Backplane, cx: &mut Context<Backplane>) {
     app.studio_leave_editor(cx);
     if !shows(&app.data["thread"]["viewer"], &["3d", "split"]) { app.rail_press("view-kind", "3d", cx) }
 }

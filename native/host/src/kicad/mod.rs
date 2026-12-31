@@ -13,6 +13,9 @@ pub mod thermal;
 pub mod advice;
 pub mod cases;
 mod cases_run;
+mod acts;
+pub mod dl;
+pub mod livesim;
 mod cases_sheet;
 pub mod powerpanel;
 pub mod partmodels;
@@ -292,7 +295,7 @@ const ASKS: &[&str] = &[
     "kicad.names", "kicad.open", "kicad.optimize", "kicad.redline", "kicad.blood.scene", "kicad.blood.edit", "kicad.blood.takeover", "kicad.blood.review_focus",
     "kicad.checks.watch", "kicad.checks.run", "kicad.checks.list", "kicad.checks.focus", "kicad.checks.fix", "kicad.checks.set",
     "mgmt.watch", "mgmt.panel", "mgmt.refresh", "mgmt.bom.edit", "mgmt.bom.alts", "mgmt.bom.search", "mgmt.bom.recheck",
-    "mgmt.power.show", "mgmt.power.map", "mgmt.power.film", "mgmt.power.run", "mgmt.power.forget", "mgmt.power.compare",
+    "mgmt.power.show", "mgmt.power.map", "mgmt.power.film", "mgmt.power.run", "mgmt.power.live", "mgmt.power.forget", "mgmt.power.compare",
     "mgmt.models.show", "mgmt.models.set", "mgmt.models.fill", "mgmt.models.turn", "mgmt.models.back",
 ];
 /// Those that look for the files as well but come while a person works in the pane (its place on the screen, a button held down) or leaves it: no check is

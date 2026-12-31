@@ -210,6 +210,7 @@ async fn hub_main(inherited: Option<String>) {
     if std::env::args().nth(1).as_deref() == Some(agents::sandbox::exec::FLAG) { let a: Vec<String> = std::env::args().skip(2).collect(); std::process::exit(agents::sandbox::exec::main(&a)) }
     if std::env::args().nth(1).as_deref() == Some("--mcp-run") { let a: Vec<String> = std::env::args().skip(2).collect(); std::process::exit(mcpx::run::main(&a)) }
     if std::env::args().nth(1).as_deref() == Some("--mcp-headers") { let a: Vec<String> = std::env::args().skip(2).collect(); std::process::exit(mcpx::run::headers_main(&a)) }
+    if std::env::args().nth(1).as_deref() == Some(files::kicad::livesim::FLAG) { std::process::exit(files::kicad::livesim::main()) }
     if std::env::args().nth(1).as_deref() == Some("--render") { std::process::exit(render_cli()) }
     if std::env::args().nth(1).as_deref() == Some("--harness-audit") {
         let a: Vec<String> = std::env::args().skip(2).collect();

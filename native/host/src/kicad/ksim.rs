@@ -6,7 +6,7 @@
 //! [`run`] drives the ops over the same `Call` `kicad_edit` uses (the document's one-writer lock, the co-editing actor name, the save's
 //! commit to main), so it is tested here against a stand-in KiCad. The table [`OPS`] is what the tool's description and the docs are
 //! made from: an op's name and words are there, its work in [`Sim::op`].
-use super::{kedit::{self, Call}, ksim_parts as kp, ksim_wave::{self as kw, Sig}};
+use super::{acts, kedit::{self, Call}, ksim_parts as kp, ksim_wave::{self as kw, Sig}};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
@@ -35,7 +35,7 @@ pub const OPS: &[(&str, bool, &str, &str)] = &[
         "run an analysis (true: the saved one) and answer operating-point values, measures and a line per signal; `set` values are for this run only; `waves: true` (or a point count) adds each signal as a few points; `directives` are netlist lines for this run (.options, .ic, .include, .model), `options` KiCad's netlist options ({save_all_currents: false}); a transient that does not converge is tried again with gear, looser tolerances, then a smaller step (`needed` says which; `retry: false` leaves it); a long transient: `tstart: \"8m\"` keeps only the data from then on (measure the end of a run this way), `timeout` is its limit in seconds (120; the run is stopped there and the answer says how far it was), 200000 points of each signal are read (`thinned` says so; `max_points` for more)"),
     ("loopgain", false, "{loopgain: \"U1.2\", run?: \".ac dec 50 1 100meg\", set?, directives?, waves?}", "a feedback loop's gain, broken at a pin (reference.pin number) in the netlist only: crossover frequency, phase margin, gain margin and DC loop gain (Tian's method: voltage and current injection combined, the operating point kept); `waves` adds the curve"),
     ("case", false, "{case: name, directives?, set?, at?: {device: [pad, pad]}, fault?: refs, limits?: [{part, amps | watts, source} | {pad, to?, volts: [least, most], source}], run?: \".tran 1m 2\", tstart?, lamps?: [{part, amps, source}], note?}",
-        "put the circuit's operating point on the board: an .op with the current into every pin that has a model, kept in the Power panel beside the design, which paints each net's volts and the current's way over the copper and names what is past its limit. First the circuit as it should be (no `fault`), then one case a fault, the fault in `directives` or `set` as for a run and the faulted parts in `fault`. `at` says which pads each device of the directives touches, its first node first (a supply V: [the pad at +, the pad at -]). A limit needs the `source` it was read in (datasheet, revision, line); `note` says where the models come from and what is assumed. With `run`, a transient in place of the steady state, the board is seen at work: volts and current change along the tracks and the LEDs light by their current. Choose a stretch the eye can follow, a few of what it does (some blinks, one power-up), as 48 instants are kept of it; a supply that comes up needs a source with a ramp or a pulse. Firmware is not run: give the pins of a programmable part as sources in `directives`, with `at`, and say so in `note`. `lamps`: the current an LED's datasheet gives its light at (20 mA is assumed otherwise). The schematic and its board must have the same nets"),
+        "put the circuit's operating point on the board: an .op with the current into every pin that has a model, kept in the Power panel beside the design, which paints each net's volts and the current's way over the copper and names what is past its limit. First the circuit as it should be (no `fault`), then one case a fault, the fault in `directives` or `set` as for a run and the faulted parts in `fault`. `at` says which pads each device of the directives touches, its first node first (a supply V: [the pad at +, the pad at -]). A limit needs the `source` it was read in (datasheet, revision, line); `note` says where the models come from and what is assumed. With `run`, a transient in place of the steady state, the board is seen at work: volts and current change along the tracks and the LEDs light by their current. Choose a stretch the eye can follow, a few of what it does (some blinks, one power-up), as 48 instants are kept of it; a supply that comes up needs a source with a ramp or a pulse. Buttons, switches, potentiometers and the connector a supply comes in by are worked by hand on the 3D page while the circuit runs: they need no model, so exclude them from simulation and the case puts them in by their symbol or footprint, and give the supply its connector in `at`. Firmware is not run: give the pins of a programmable part as sources in `directives`, with `at`, and say so in `note`. `lamps`: the current an LED's datasheet gives its light at (20 mA is assumed otherwise). The schematic and its board must have the same nets"),
     ("sweep", false, "{sweep: \"R1\" | \"V1.dc\" | {param: name}, values | from, to, steps?, log? | series, run, measures, set?}", "one run per value, the measures as a table; nothing is written"),
     ("tune", false, "{tune: \"R1\", measure, target, from, to, series?, tol?, max_runs?, run, set?, write?}", "the value that brings a measure to its target (a search over runs), from an E series when named; `write: true` puts it on the schematic"),
     ("stats", false, "{stats: true | {thread?}}", "the simulation log's totals: actions, runs, ngspice time, failures, answer sizes and token cost per turn"),
@@ -485,10 +485,17 @@ impl Sim<'_> {
         let b = tokio::task::spawn_blocking(move || std::fs::read(&file).ok().and_then(|t| extract::pcb(&t))).await.ok().flatten().ok_or("the board is not a finished .kicad_pcb")?;
         let placed = cases::placed(op, &b)?;
         let all = self.models(&[], false).await?;
-        let refs = all["models"].as_array().into_iter().flatten().filter(|m| !has_error(m) && m["exclude_from_sim"] != true && m["dnp"] != true).map(|m| s(m, "reference").to_string()).collect();
+        let mut refs: std::collections::BTreeSet<String> = all["models"].as_array().into_iter().flatten().filter(|m| !has_error(m) && m["exclude_from_sim"] != true && m["dnp"] != true).map(|m| s(m, "reference").to_string()).collect();
+        // what a hand works is put in as it stands at rest, in place of the model it may have
+        let (acts, unknown) = acts_of(&all, &b, &placed);
+        let worked: std::collections::BTreeSet<String> = acts.iter().filter(|a| a.does != acts::Does::Plug).map(|a| a.part.clone()).collect();
+        let modelled: std::collections::BTreeSet<String> = worked.intersection(&refs).cloned().collect();
+        refs.retain(|r| !worked.contains(r));
         let pads = cases::pads_of(&b, &refs);
         if pads.is_empty() { return Err("no part with a model has a pad on the board".into()) }
-        let breaks: Vec<Value> = pads.iter().filter_map(|(p, _)| p.rsplit_once('.')).map(|(r, pin)| json!({"reference": r, "pin": pin, "insert": "Vcase_{name} {net} {pin} dc 0"})).collect();
+        let breaks: Vec<Value> = pads.iter().filter_map(|(p, _)| p.rsplit_once('.')).map(|(r, pin)| json!({"reference": r, "pin": pin, "insert": "Vcase_{name} {net} {pin} dc 0"}))
+            // (a model that is replaced hangs on nothing)
+            .chain(cases::pads_of(&b, &modelled).iter().filter_map(|(p, _)| p.rsplit_once('.')).map(|(r, pin)| json!({"reference": r, "pin": pin, "insert": "Ract_{name} 0 {pin} 1k"}))).collect();
         let fixed = overrides_of(&op["set"])?;
         let nl = self.call("GetSimulationNetlist", json!({"document": self.doc, "command": ".op", "overrides": fixed, "directives": op["directives"].as_array().cloned().unwrap_or_default(), "breaks": breaks})).await?;
         let broken: Vec<&Value> = nl["broken"].as_array().into_iter().flatten().collect();
@@ -506,6 +513,18 @@ impl Sim<'_> {
             meters.push((pad.clone(), net.clone(), s(k, "insert").split_whitespace().next().unwrap_or("").to_string()));
         }
         self.breaks = breaks;
+        // the parts a hand works: a net nothing else simulated is on is called as KiCad would, and is not left floating
+        let (mut pins, mut directives) = (std::collections::BTreeMap::<String, String>::new(), op["directives"].as_array().cloned().unwrap_or_default());
+        let mut hanging = vec![];
+        let on = cases::pads_of(&b, &worked);
+        for (pad, net) in &on {
+            if !nodes.contains_key(net) { let n = acts::node(net); if n != "0" { hanging.push(format!("Racth{} {n} 0 1g", hanging.len())) } nodes.insert(net.clone(), n); }
+            pins.insert(pad.clone(), nodes[net].clone());
+        }
+        directives.extend(hanging.iter().chain(&acts::still(&acts, &pins)).map(|l| json!(l)));
+        let directives = json!(directives);
+        let net_of = |pad: &str| on.iter().find(|p| p.0 == pad).map(|p| (p.0.clone(), p.1.clone()));
+        let contacts: Vec<((String, String), (String, String), String)> = acts::meters(&acts).into_iter().filter_map(|(x, y, m)| Some((net_of(&x)?, net_of(&y)?, m))).collect();
         // over time when it says how long: the circuit at work in place of where it settles
         let command = match &op["run"] { Value::Null | Value::Bool(false) => ".op".to_string(), run => { let c = command_of(run.as_str().unwrap_or(""))?; if !c.to_ascii_lowercase().starts_with(".tran") { return Err("a case's run is a transient (\".tran 1m 2\"); without one it is the operating point".into()) } c } };
         let runs = command != ".op";
@@ -513,8 +532,8 @@ impl Sim<'_> {
         let mut plain = op.clone();
         if runs { plain["max_points"] = json!(CASE_POINTS) }
         // (naming one current is what makes KiCad keep them all)
-        let read_too: Vec<String> = if runs { nodes.values().filter(|n| *n != "0").cloned().chain(meters.iter().map(|m| format!("I({})", m.2))).chain(devices.iter().map(|d| format!("I({d})"))).collect() } else { vec![] };
-        let r = self.exec(&command, &op["directives"], fixed, &read_too, &[], &plain).await; self.breaks.clear(); let r = r?;
+        let read_too: Vec<String> = if runs { nodes.values().filter(|n| *n != "0").cloned().chain(meters.iter().map(|m| format!("I({})", m.2))).chain(devices.iter().map(|d| format!("I({d})"))).chain(contacts.iter().map(|m| format!("I({})", m.2))).collect() } else { vec![] };
+        let r = self.exec(&command, &directives, fixed, &read_too, &[], &plain).await; self.breaks.clear(); let r = r?;
         if s(&r, "status") != "SIM_OK" { return Err(Self::failed(&r)) }
         let read = |name: &str| sig_of(&r, name).ok().map(|g| g.y).filter(|y| !y.is_empty() && y.iter().all(|v| v.is_finite()));
         let through = |device: &str| read(&format!("I({device})")).or_else(|| read(&format!("{}#branch", device.to_ascii_lowercase())));
@@ -522,8 +541,19 @@ impl Sim<'_> {
         let whole = |y: Vec<f64>, what: &str| if y.len() == time.len() { Ok(y) } else { Err(format!("{what} has {} points and the run {}", y.len(), time.len())) };
         let mut volts = std::collections::BTreeMap::new();
         for (net, node) in &nodes { volts.insert(net.clone(), if node == "0" || node.eq_ignore_ascii_case("gnd") { vec![0.0; time.len()] } else { whole(read(node).ok_or(format!("the run has no volts of {net}: {}", names_of(&r)))?, net)? }); }
-        let held: std::collections::BTreeSet<String> = placed.iter().flat_map(|p| p.1.iter().map(|x| x.1.clone())).collect();
+        // (what is behind an open contact is at no volts of its own, and is not an oversight)
+        let held: std::collections::BTreeSet<String> = placed.iter().flat_map(|p| p.1.iter().map(|x| x.1.clone())).chain(contacts.iter().flat_map(|m| [m.0.1.clone(), m.1.1.clone()])).collect();
         let mut flow: Vec<(String, String, Vec<f64>)> = vec![];
+        // the ammeter each number of the case is read at while its parts are worked
+        let mut taps: Vec<(String, String, String, f64)> = meters.iter().map(|(p, n, m)| (p.clone(), n.clone(), m.clone(), 1.0)).collect();
+        let metered: Vec<String> = devices.iter().filter(|d| !acts::sourced(d)).cloned().collect();
+        for (a, z, m) in contacts.iter().map(|c| (&c.0, &c.1, c.2.clone())).chain(placed.iter().map(|(d, [a, z])| (a, z, if acts::sourced(d) { d.clone() } else { acts::meter_of(d) }))) {
+            taps.push((a.0.clone(), a.1.clone(), m.clone(), 1.0)); taps.push((z.0.clone(), z.1.clone(), m, -1.0));
+        }
+        for (a, z, m) in &contacts {
+            let i = whole(through(m).ok_or(format!("the run has no current through {}", a.0))?, &a.0)?;
+            flow.push((z.0.clone(), z.1.clone(), i.iter().map(|v| -v).collect())); flow.push((a.0.clone(), a.1.clone(), i));
+        }
         for (pad, net, meter) in meters { let i = whole(through(&meter).ok_or(format!("the run has no current into {pad}"))?, &pad)?; flow.push((pad, net, i)) }
         for (device, [a, z]) in placed {
             let i = whole(through(&device).ok_or(format!("the run has no current through {device}: at names the directives' devices"))?, &device)?;
@@ -562,8 +592,11 @@ impl Sim<'_> {
                 "pads": flow.iter().map(|(p, n, i)| json!([p, n, keep.iter().map(|k| kw::round_sig(i[*k], 5)).collect::<Vec<_>>()])).collect::<Vec<_>>()});
         }
         cases::readable(&case)?;
+        if !acts.is_empty() { case["live"] = acts::kept(s(&nl, "netlist"), &acts, &pins, &hanging, &metered, &nodes, &taps) }
         let mut out = json!({"case": case});
-        if !floats.is_empty() { out["warnings"] = json!([format!("nothing draws current on {}: those volts are the models' leakage and not the circuit's. Behind a part that blocks, the net floats to whatever leaks most; give the parts on it the leakage of their datasheets (a capacitor's as a resistor) and run the case again before you report it", floats.join(", "))]) }
+        let mut warnings: Vec<String> = unknown;
+        if !floats.is_empty() { warnings.push(format!("nothing draws current on {}: those volts are the models' leakage and not the circuit's. Behind a part that blocks, the net floats to whatever leaks most; give the parts on it the leakage of their datasheets (a capacitor's as a resistor) and run the case again before you report it", floats.join(", "))) }
+        if !warnings.is_empty() { out["warnings"] = json!(warnings) }
         Ok(out)
     }
     /// A failed run in one line.
@@ -854,6 +887,29 @@ async fn open(c: &dyn Call, path: &str) -> Result<Value, String> {
 /// A path under the project as Sim.Library and the agent see it: '/' between its parts on every OS, so a schematic set up on Windows
 /// finds its model on macOS and Linux too (KiCad on Windows reads '/' as well).
 fn slash_rel(p: &Path) -> String { p.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/") }
+
+/// The parts of the board a hand works (acts.rs), and what is not known of those that look like one. `placed`: where the directives' own devices are:
+/// what they stand for is already told of, and what feeds a connector can be unplugged.
+fn acts_of(all: &Value, b: &super::formal::extract::Pcb, placed: &[(String, [(String, String); 2])]) -> (Vec<acts::Act>, Vec<String>) {
+    let rows: std::collections::HashMap<&str, &Value> = all["models"].as_array().into_iter().flatten().map(|m| (s(m, "reference"), m)).collect();
+    let of = |pad: &str| pad.rsplit_once('.').map_or(pad, |p| p.0).to_string();
+    let told: Vec<String> = placed.iter().flat_map(|p| p.1.iter().map(|x| of(&x.0))).collect();
+    let (mut out, mut unknown) = (vec![], vec![]);
+    for (r, print) in b.refs.iter().zip(&b.prints).filter(|(r, _)| !r.is_empty() && !told.contains(r)) {
+        let row = rows.get(r.as_str());
+        if row.is_some_and(|m| m["dnp"] == true) { continue }
+        let mut pins: Vec<String> = b.pads.iter().filter_map(|p| p.name.rsplit_once('.').filter(|x| x.0 == r.as_str() && !x.1.is_empty()).map(|x| x.1.to_string())).collect();
+        pins.sort(); pins.dedup();
+        let nets = super::cases::pads_of(b, &[r.clone()].into()).into_iter().collect();
+        match acts::of(r, row.map_or("", |m| s(m, "lib_id")), print, row.map_or("", |m| s(m, "value")), &pins).map(|a| a.and_then(|a| acts::wired(a, &nets))) {
+            Some(Ok(Some(a))) => out.push(a),
+            Some(Err(e)) => unknown.push(format!("{e}: it is left as the schematic has it, and cannot be worked in the 3D view")),
+            _ => {}
+        }
+    }
+    for (d, [a, _]) in placed.iter().filter(|p| acts::sourced(&p.0)) { let r = of(&a.0); if !out.iter().any(|x: &acts::Act| x.part == r) { out.push(acts::plug(&r, d)) } }
+    (out, unknown)
+}
 
 #[cfg(test)]
 mod tests {

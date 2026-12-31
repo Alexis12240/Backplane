@@ -91,6 +91,8 @@ pub fn kept(op: &Value, limits: Vec<Value>, nets: &BTreeMap<String, f64>, pads: 
 #[derive(Default)]
 pub struct Solved { nets: Vec<(String, Result<(Answer, Option<Field>), String>)>, places: BTreeMap<String, [i64; 2]> }
 
+impl Solved { /** each net with copper to show */ pub(super) fn named(&self) -> Vec<(&str, &Field)> { self.nets.iter().filter_map(|(n, a)| Some((n.as_str(), a.as_ref().ok()?.1.as_ref()?))).collect() } }
+
 pub fn solve(b: &Pcb, case: &Value) -> Solved {
     let mut by: BTreeMap<&str, Vec<(&str, f64)>> = BTreeMap::new();
     for p in list(case, "pads") {
@@ -232,6 +234,8 @@ pub fn row(case: &Value, r: &Solved, base: Option<&Value>, stale: bool) -> Value
     // what it says of itself when it can be played: how long it is, and who stands still in it
     .as_object().cloned().map(|mut o| {
         if super::cases_run::long(case) > 0 { o.insert("run".into(), json!({"seconds": case["run"]["at"].as_array().and_then(|a| a.last()), "still": case["run"]["still"]})); }
+        // the parts a hand can work in it
+        if case["live"]["acts"].is_array() { o.insert("acts".into(), case["live"]["acts"].clone()); }
         Value::Object(o)
     }).unwrap_or_default()
 }

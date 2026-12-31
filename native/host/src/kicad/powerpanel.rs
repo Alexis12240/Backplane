@@ -40,6 +40,7 @@ const ASK_HEAT: &str = "Estimate the temperature of this board's parts in the Po
 
 /// What the button sends for the faults.
 const ASK_RUN: &str = "Show this board at work, on the board itself: with kicad_sim's op case and its `run`, simulate a stretch of what the circuit does that the eye can follow (some blinks, a power-up, a button pressed), so that the 3D view plays the volts and the current along the tracks and the LEDs light by their current. Use the makers' models or their datasheets' numbers, give each LED the current its datasheet states its light at in `lamps`, and say in the note which parts are assumed and which have no model. Firmware is not run: if a programmable part drives something, ask me what its pins do or say what you assumed.";
+const ASK_LIVE: &str = "Let me work the parts of this board by hand while its circuit runs: with kicad_sim's op case, put the circuit as it should be on the board, with its supply in `directives` and in `at` the connector it comes in by. Buttons, switches and potentiometers need no model: exclude them and the case puts them in by their symbol or footprint, and says which it could not. Use the makers' models or their datasheets' numbers for the rest, give each LED the current its datasheet states its light at in `lamps`, and say in the note which parts are assumed and which have no model.";
 const ASK_CASES: &str = "Show on this board what happens when something fails: with kicad_sim (its skill, references/faults.md), put the circuit as it should be on the board with the op case, then a case for each fault worth looking at (a shorted capacitor, an overload, the supply reversed). Use the makers' models or their datasheets' numbers, say in each note which parts are assumed, and give every limit with the datasheet it was read in. Ask me about any number you cannot find instead of guessing.";
 
 /// Which questions: the nets' (`kicad_copper`), the parts' (`kicad_heat`), or the simulated cases (`kicad_sim`'s op `case`, kicad/cases.rs). In the kept file each kind has its own list, and a question its name.
@@ -177,7 +178,7 @@ fn case_data(mut rows: Vec<Value>) -> Value {
     rows.sort_by_key(|r| r["base"] != true);
     let all = rows.len();
     loop {
-        let v = json!({"ask": ASK_CASES, "ask_run": ASK_RUN, "more": all - rows.len(), "rows": rows});
+        let v = json!({"ask": ASK_CASES, "ask_run": ASK_RUN, "ask_live": ASK_LIVE, "more": all - rows.len(), "rows": rows});
         if v.to_string().len() <= MAX_BYTES / 3 || rows.pop().is_none() { return v }
     }
 }
@@ -229,12 +230,18 @@ fn starts(v: &Value) -> Value {
         None if working => json!({"id": "run", "state": "working"}),
         None => json!({"id": "run", "state": "ask", "ask": "run"}),
     };
+    // the parts a hand works: the healthy circuit first
+    let act = match cases().filter(|c| c["acts"].as_array().is_some_and(|a| !a.is_empty())).min_by_key(|c| c["fault"].as_array().is_some_and(|f| !f.is_empty())) {
+        Some(c) => json!({"id": "live", "state": "ready", "case": c["case"], "kind": "live", "acts": c["acts"]}),
+        None if working => json!({"id": "live", "state": "working"}),
+        None => json!({"id": "live", "state": "ask", "ask": "live"}),
+    };
     let t = &v["thermal"];
     let hot = |id: &str, kind: &str| if t["status"] == "estimated" {
         let over = t["risks"].as_array().is_some_and(|r| !r.is_empty());
         json!({"id": id, "state": "ready", "kind": kind, "c": t["hottest_c"], "part": t["hottest_part"], "tone": if over { "warn" } else { "" }})
     } else { json!({"id": id, "state": "ask", "ask": "heat"}) };
-    json!([run, fault, map("voltage"), map("current"), hot("heat", "temperature"), hot("film", "film")])
+    json!([act, run, fault, map("voltage"), map("current"), hot("heat", "temperature"), hot("film", "film")])
 }
 /// A question worked out: its row, and the net's maps as JSON text in the order of `Kind::ALL` (none when it has no number).
 #[derive(Clone)]
@@ -345,6 +352,14 @@ fn run_film(pro: &str, case: &str, kind: Kind) -> Result<Arc<String>, String> {
     let text = Arc::new(v.to_string());
     *last = Some((key, text.clone()));
     Ok(text)
+}
+/// A case to be worked by hand, and its picture (cases_run::live).
+fn live_case(pro: &str, case: &str) -> Result<(Value, Value), String> {
+    let w = worked().lock().unwrap().get(pro).cloned().ok_or("the cases are not worked out")?;
+    let c = w.kept.iter().find(|c| c["case"] == case).ok_or_else(|| format!("{case} is not one of the project's cases"))?;
+    let made = w.cases.get(&case_key(c)).ok_or_else(|| format!("{case} is not worked out"))?;
+    let b = std::fs::read(board(pro).0).ok().and_then(|t| extract::pcb(&t)).ok_or("the board is being saved")?;
+    Ok((c.clone(), cases_run::live(&b, c, made)?))
 }
 /// How the board of the last temperature warms (thermal::film), as JSON text. A model converted since then makes `publish` work the temperature
 /// out anew, and this with it. `case`: the same board and the same air, with the watts of a simulated case in place of the ones asked about.
@@ -703,6 +718,16 @@ async fn request(hub: &Arc<Hub>, method: &str, p: &Value) -> Result<Value, Strin
         v["project"] = p["project"].clone();
         return Ok(v)
     }
+    if method == "mgmt.power.live" {
+        let begins = p["do"] == "start";
+        if begins { show(&pro); publish(hub, &pro).await; }
+        // (which KiCad is in use is asked once, when it starts)
+        let kicad = if begins { super::ipc::runtime(hub).await.root } else { String::new() };
+        let (q, name) = (pro.clone(), p["case"].as_str().unwrap_or("").to_string());
+        let mut v = super::livesim::request(&pro, p, move || live_case(&q, &name), kicad).await?;
+        if begins { v["project"] = p["project"].clone() }
+        return Ok(v)
+    }
     if method == "mgmt.power.film" {
         show(&pro); sized(hub, &pro).await; publish(hub, &pro).await;
         let (q, case) = (pro.clone(), p["case"].as_str().unwrap_or("").to_string());
@@ -744,7 +769,7 @@ async fn request(hub: &Arc<Hub>, method: &str, p: &Value) -> Result<Value, Strin
 }
 pub struct PowerRpc;
 impl RpcHandler for PowerRpc {
-    fn methods(&self) -> &'static [&'static str] { &["mgmt.power.show", "mgmt.power.map", "mgmt.power.film", "mgmt.power.run", "mgmt.power.forget", "mgmt.power.compare"] }
+    fn methods(&self) -> &'static [&'static str] { &["mgmt.power.show", "mgmt.power.map", "mgmt.power.film", "mgmt.power.run", "mgmt.power.live", "mgmt.power.forget", "mgmt.power.compare"] }
     fn call<'a>(&'a self, hub: &'a Arc<Hub>, _who: &'a Caller, id: &'a Value, method: &'a str, p: &'a Value) -> Fut<'a, Vec<Value>> {
         Box::pin(async move {
             vec![match request(hub, method, p).await {
