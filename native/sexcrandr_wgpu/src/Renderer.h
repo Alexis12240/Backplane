@@ -70,6 +70,7 @@ struct RenderSettings {
     bool rtIndirect = false;   // Stage 2 interactive RT bounce/reflections
     bool useOidn = false;      // Stage 2 OIDN final export denoise
     bool onward = false;       // a traced picture that goes on from the ones before it: only by renderTraced
+    int looks = 8;             // of such a picture: the samples of a pixel that shows a clear body, for each of the others
 
     float exposure = -0.35f;
     float keyIntensity = 1.0f;

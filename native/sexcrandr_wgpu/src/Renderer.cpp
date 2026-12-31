@@ -1457,8 +1457,8 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
         ? computeAutofocusDistance(cam, rs, mWidth, mHeight) : cam.focusDistanceM) + cam.focusOffsetMm * 0.001f);
     const float lensRadiusM = lensRadius(cam, focalMm, focusDist);
     // A few points of the lens would show as as many copies of every edge out of focus, so the
-    // realtime picture is taken through its middle and blurred by depth (previewBlur).
-    if (cam.dofEnabled && !cam.ortho && !rs.realtime) {
+    // realtime picture is taken through its middle and blurred by depth (previewBlur). So is a traced film's (lensBlur).
+    if (cam.dofEnabled && !cam.ortho && !rs.realtime && !onward) {
         auto [ax, ay] = aperturePoint8Blade(static_cast<int>(place));
         float ox = ax * lensRadiusM;
         float oy = ay * lensRadiusM;
@@ -1717,7 +1717,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
         ptu.cameraPos[0] = eye.x; ptu.cameraPos[1] = eye.y; ptu.cameraPos[2] = eye.z; ptu.cameraPos[3] = topY;
         ptu.studio[0] = std::max(0.02f, boardDiag);
         ptu.studio[1] = envRot;
-        ptu.studio[2] = 1.0f;
+        ptu.studio[2] = float(onward ? std::max(1, rs.looks) : 1);
         ptu.studio[3] = clear ? float(clearAt[0] + clearAt[1] * 4096u) : rs.pathtrace ? 4.0f : 2.0f;
         ptu.lightParams[0] = rs.keyIntensity;
         ptu.lightParams[1] = rs.envIntensity;
@@ -1765,6 +1765,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
         pu.coc[1] = scale * (1.0f / zNear - 1.0f / focusDist);
     }
     pu.coc[2] = joining && mPast.last() ? 1.0f : 0.0f;
+    pu.coc[3] = onward ? 1.0f : 0.0f;
     wgpuQueueWriteBuffer(ctx.queue, mPostUbo, 0, &pu, sizeof(pu));
 
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
