@@ -65,7 +65,7 @@ fn what_the_parts_answer() {
 #[test]
 fn what_is_read_of_it() {
     let acts = [super::of("SW1", "Switch:SW_Push", "", "", &pins(&["1", "2"])).unwrap().unwrap()];
-    let v = kept(".title\n.end", &acts, &map(&[("SW1.1", "VIN")]), &["Racth0 X 0 1g".into()], &[], &map(&[("/VIN", "/VIN"), ("GND", "0")]), &[("SW1.1".into(), "/VIN".into(), "Vact0_0".into(), 1.0), ("SW1.2".into(), "GND".into(), "Vact0_0".into(), -1.0)], &BTreeMap::new());
+    let v = kept(".title\n.end", &acts, &map(&[("SW1.1", "VIN")]), &["Racth0 X 0 1g".into()], &[], &map(&[("/VIN", "/VIN"), ("GND", "0")]), &[("SW1.1".into(), "/VIN".into(), "Vact0_0".into(), 1.0), ("SW1.2".into(), "GND".into(), "Vact0_0".into(), -1.0)], &BTreeMap::new(), &BTreeMap::new());
     assert_eq!(v["read"], json!(["/vin", "vact0_0#branch"]));
     assert_eq!(v["nets"], json!([["/VIN", 0], ["GND", null]]));
     assert_eq!(v["pads"][1], json!(["SW1.2", "GND", 1, -1.0]));

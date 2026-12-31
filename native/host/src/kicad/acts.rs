@@ -319,7 +319,7 @@ pub fn node(net: &str) -> String {
 const TEXT_MAX: usize = 200_000;
 /// What a case keeps for its parts to be worked: the netlist, what is read of it, and which of those each net and pad is. `taps`: each pad, its net,
 /// the ammeter its current is in and which way it goes.
-pub fn kept(netlist: &str, acts: &[Act], pins: &BTreeMap<String, String>, hanging: &[String], metered: &[String], nodes: &BTreeMap<String, String>, taps: &[(String, String, String, f64)], bears: &BTreeMap<String, (f64, bool)>) -> Value {
+pub fn kept(netlist: &str, acts: &[Act], pins: &BTreeMap<String, String>, hanging: &[String], metered: &[String], nodes: &BTreeMap<String, String>, taps: &[(String, String, String, f64)], bears: &BTreeMap<String, (f64, bool)>, programs: &BTreeMap<String, (Vec<u8>, f64)>) -> Value {
     if netlist.is_empty() || netlist.len() > TEXT_MAX { return Value::Null }
     let mut lines = live(netlist, acts, pins, metered, super::livesim::STEP, super::livesim::LONG);
     let end = lines.len() - 2;
@@ -340,7 +340,14 @@ pub fn kept(netlist: &str, acts: &[Act], pins: &BTreeMap<String, String>, hangin
     }));
     // (a resistor is told once it takes more than it bears)
     told.extend(bears.iter().filter(|(r, b)| r.starts_with('R') && b.0 > 0.0 && taps.iter().any(|t| t.0.rsplit_once('.').is_some_and(|p| p.0 == r.as_str()))).map(|(r, b)| json!([r, "load", null, b.0])));
-    json!({"answers": told, "lines": lines, "read": read, "acts": said(acts), "nets": nets, "pads": pads})
+    let (mut chips, drives) = super::chips::found(&lines, programs, &mut at);
+    let end = lines.len() - 2;
+    lines.splice(end..end, drives);
+    // (its pins, and not what feeds it)
+    for c in &mut chips { c["pads"] = taps.iter().filter(|t| t.0.rsplit_once('.').is_some_and(|p| c["ref"] == p.0) && nodes.get(&t.1).is_some_and(|n| { let n = n.to_ascii_lowercase(); n != "0" && c["fed"].as_array().is_some_and(|f| !f.iter().any(|f| *f == n.as_str())) })).map(|t| json!(t.0)).collect() }
+    let mut v = json!({"answers": told, "lines": lines, "read": read, "acts": said(acts), "nets": nets, "pads": pads});
+    if !chips.is_empty() { v["chips"] = json!(chips) }
+    v
 }
 /// The parts as the window has them: `{ref, does, at}`, in the order livesim.rs knows them by.
 pub fn said(acts: &[Act]) -> Value { acts.iter().map(|a| {

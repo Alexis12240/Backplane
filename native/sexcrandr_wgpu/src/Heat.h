@@ -67,7 +67,16 @@ struct CopperMap {
     std::vector<float> ways;        // each net's place on the scale
     float low = 0.0f, high = 1.0f;  // the volts at its two ends
     std::vector<std::string> acts;  // the parts a hand works
-    // What the circuit does now: `{nets: {NAME: volts}, lights: {REF: 0..1}}`. False: nothing an eye would see has changed.
+    // A display that shows what a program draws on it: the corner its picture begins at and its two sides, mm on the board.
+    struct Screen {
+        std::array<float, 2> at{}, across{}, down{};
+        bool back = false;
+        uint32_t wide = 0, tall = 0;   // dots; the width is a multiple of 16
+        float level = 0.0f;            // how bright its dots are, 0 to 1
+        std::vector<uint8_t> dots;     // row after row, eight to a byte, the leftmost the highest bit; none: it is dark
+    };
+    std::map<std::string, Screen> screens;
+    // What the circuit does now: `{nets: {NAME: volts}, lights: {REF: 0..1}, screens: {REF: {dots, level}}}`. False: nothing an eye would see has changed.
     bool now(const Json& said);
 };
 

@@ -205,3 +205,62 @@ Xa 3 2 1 4 8 bp_out_a HALF_LM393
 Xb 5 6 7 4 8 bp_out_b HALF_LM393
 Bq 8 4 I=0.45m*min(1,max(0,V(8,4)/2))
 .ends
+
+* --- Chips that run a program. What the pins do is not SPICE's: the hub runs the compiled program (docs/kicad-sim.md, "A program on a chip") and moves
+* each pin through its chip_ node: 0 let go, 1 held up by the chip's own resistor, 2 driven low, 3 driven high. In an ordinary run they stay at 0.
+* A pin gives and takes 20 mA with 0.8 and 0.9 V lost at most (5 V, 85 C), which are taken as the values: 40 and 45 ohm; its own resistor is 20 to
+* 50k (35k taken). ATmega328P, Microchip DS40002061.
+* (VSS is the pin called GND: that name is node 0 inside any model.)
+.subckt CHIP_PIN p v g c
+Bh v p I=max(0,min(1,V(c)-2))*V(v,p)/40
+Bl p g I=max(0,1-abs(V(c)-2))*V(p,g)/45
+Bu v p I=max(0,1-abs(V(c)-1))*V(v,p)/35k
+Rl p g 100meg
+Rc c 0 1meg
+.ends
+* ATmega328P: draws 5.2 mA at 8 MHz and 5 V (typical) and is taken to draw twice that at the 16 MHz of an Arduino Uno; its converter's reference pin
+* has 32k to ground. Its second ground pin (22 of the DIP) is VSS2, joined to the first inside. Its program needs a clock: 16 MHz unless the case says another, whatever is on XTAL1 and XTAL2.
+.subckt MCU_ATMEGA328P PB0 PB1 PB2 PB3 PB4 PB5 PB6 PB7 PC0 PC1 PC2 PC3 PC4 PC5 PD0 PD1 PD2 PD3 PD4 PD5 PD6 PD7 VCC AVCC AREF VSS VSS2 RESET
+Xpb0 PB0 VCC VSS chip_pb0 CHIP_PIN
+Xpb1 PB1 VCC VSS chip_pb1 CHIP_PIN
+Xpb2 PB2 VCC VSS chip_pb2 CHIP_PIN
+Xpb3 PB3 VCC VSS chip_pb3 CHIP_PIN
+Xpb4 PB4 VCC VSS chip_pb4 CHIP_PIN
+Xpb5 PB5 VCC VSS chip_pb5 CHIP_PIN
+Xpb6 PB6 VCC VSS chip_pb6 CHIP_PIN
+Xpb7 PB7 VCC VSS chip_pb7 CHIP_PIN
+Xpc0 PC0 VCC VSS chip_pc0 CHIP_PIN
+Xpc1 PC1 VCC VSS chip_pc1 CHIP_PIN
+Xpc2 PC2 VCC VSS chip_pc2 CHIP_PIN
+Xpc3 PC3 VCC VSS chip_pc3 CHIP_PIN
+Xpc4 PC4 VCC VSS chip_pc4 CHIP_PIN
+Xpc5 PC5 VCC VSS chip_pc5 CHIP_PIN
+Xpd0 PD0 VCC VSS chip_pd0 CHIP_PIN
+Xpd1 PD1 VCC VSS chip_pd1 CHIP_PIN
+Xpd2 PD2 VCC VSS chip_pd2 CHIP_PIN
+Xpd3 PD3 VCC VSS chip_pd3 CHIP_PIN
+Xpd4 PD4 VCC VSS chip_pd4 CHIP_PIN
+Xpd5 PD5 VCC VSS chip_pd5 CHIP_PIN
+Xpd6 PD6 VCC VSS chip_pd6 CHIP_PIN
+Xpd7 PD7 VCC VSS chip_pd7 CHIP_PIN
+Bq VCC VSS I=(0.2+0.8*V(chip_on))*10.4m*min(1,max(0,V(VCC,VSS)/5))
+Ron chip_on 0 1meg
+Ra AVCC VCC 1g
+Rg VSS2 VSS 0.1
+Rr AREF VSS 32k
+Rs VCC RESET 45k
+.ends
+* A 128 x 64 OLED module with an SSD1306 on the two-wire bus, as Adafruit's 938: 3 to 5 V, about 20 mA from its supply while it shows (its shop page;
+* it goes with how many dots are lit, which is left out), 10k to its supply on each wire of the bus (assumed). Its address is in its name: 0x3C or 0x3D.
+.subckt SCREEN_SSD1306_3C VIN VSS SDA SCL
+Bq VIN VSS I=V(chip_on)*20m*min(1,max(0,V(VIN,VSS)/3))
+Ron chip_on 0 1meg
+Rd VIN SDA 10k
+Rk VIN SCL 10k
+.ends
+.subckt SCREEN_SSD1306_3D VIN VSS SDA SCL
+Bq VIN VSS I=V(chip_on)*20m*min(1,max(0,V(VIN,VSS)/3))
+Ron chip_on 0 1meg
+Rd VIN SDA 10k
+Rk VIN SCL 10k
+.ends

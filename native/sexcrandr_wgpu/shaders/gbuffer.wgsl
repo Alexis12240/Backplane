@@ -606,7 +606,7 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
     out.rt2 = vec4<f32>(surfN, clamp(clearCoat, 0.0, 1.0));
     out.rt3 = vec4<f32>(clamp(metallic, 0.0, 1.0), clamp(clearCoatRough, 0.06, 0.60), aniso, f32(role));
     // Over 1 the reflectance is 0.5, and the rest how brightly a lamp shines (field.wgsl).
-    let glow = fieldGlow(in.worldPos, role) * (1.0 - clamp(metallic, 0.0, 1.0));
+    let glow = fieldGlow(in.worldPos, N, role) * (1.0 - clamp(metallic, 0.0, 1.0));
     out.rt4 = vec4<f32>(worldBrushT, select(0.5, 2.0 + glow, glow > 0.0));
     return out;
 }

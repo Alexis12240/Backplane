@@ -14,6 +14,7 @@ pub mod advice;
 pub mod cases;
 mod cases_run;
 mod acts;
+mod chips;
 pub mod dl;
 pub mod livesim;
 mod cases_sheet;

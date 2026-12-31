@@ -71,6 +71,9 @@ fn answer(r: &str, a: &Value) -> String {
         "tone" if at > 0.0 => tf("gpui.mgmt.live.tone", &[("n", super::mgmt_power::unit(at, "Hz").into())]),
         "tone" => tf("gpui.mgmt.live.quiet", &[]),
         "rpm" => tf("gpui.mgmt.live.rpm", &[("n", format!("{:.0}", (at / 10.0).round() * 10.0).into())]),
+        "mcu" if a["amps"].is_number() && at > 0.0 => tf("gpui.mgmt.live.pinpast", &[("a", super::mgmt_power::unit(seen(a["amps"].as_f64().unwrap_or(0.0)), "A").into()), ("m", super::mgmt_power::unit(a["most"].as_f64().unwrap_or(0.0), "A").into())]),
+        "mcu" => tf(if at > 2.5 { "gpui.mgmt.live.lost" } else if at > 0.5 { "gpui.mgmt.live.running" } else { "gpui.mgmt.live.unfed" }, &[]) + &(match s(a, "says") { "" => String::new(), l => format!(", “{l}”") }), // i18n-ok: what it wrote, as it wrote it
+        "screen" => tf(if at > 1.5 { "gpui.mgmt.live.showing" } else if at > 0.5 { "gpui.mgmt.live.dark" } else { "gpui.mgmt.live.unfed" }, &[]),
         _ => tf(if at > 0.5 { "gpui.mgmt.live.open" } else { "gpui.mgmt.live.whole" }, &[]),
     };
     let hot = a["degc"].as_f64().map(|c| format!(", {c:.0} °C")).unwrap_or_default(); // i18n-ok: a number and its unit
@@ -110,7 +113,7 @@ pub fn got(app: &mut Backplane, tag: &str, v: &Value, cx: &mut Context<Backplane
     if new && r["nets"].is_object() {
         l.now = r.clone();
         super::sound::tone(sounds(r));
-        app.screens.studio.tell(&format!("now {}", json!({"nets": r["nets"], "lights": r["lights"]}))); // i18n-ok: renderer protocol
+        app.screens.studio.tell(&format!("now {}", json!({"nets": r["nets"], "lights": r["lights"], "screens": r["screens"]}))); // i18n-ok: renderer protocol
     }
     next(app);
     // the numbers under the view: as often as they can be read
@@ -122,7 +125,7 @@ pub fn got(app: &mut Backplane, tag: &str, v: &Value, cx: &mut Context<Backplane
 /// The picture has been given to a renderer: where everything stands goes after it.
 pub fn given(l: &Live) -> Vec<String> {
     let mut out: Vec<String> = (0..l.acts.len()).map(|n| pose(l, n)).collect();
-    if l.now.is_object() { out.push(format!("now {}", json!({"nets": l.now["nets"], "lights": l.now["lights"]}))) } // i18n-ok: renderer protocol
+    if l.now.is_object() { out.push(format!("now {}", json!({"nets": l.now["nets"], "lights": l.now["lights"], "screens": l.now["screens"]}))) } // i18n-ok: renderer protocol
     out
 }
 /// Where a part's piece stands, for the renderer: how far in, mm, and how far round from where its model has it, degrees.

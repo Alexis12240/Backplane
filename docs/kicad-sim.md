@@ -243,8 +243,8 @@ the page plays it over and over, slower than it is when it is short, and says ho
   fully at 20 mA, which is an assumption and is said beside the film. How bright that looks is an illustration; the current is the simulation's.
 - The limits are judged at every kept instant and the worst is told. The panel's volts and currents are those of the instant the most flows at.
 - The heat of a run is by the mean power of the stretch, over every point of it, as if it went on so. A power-up that happens once is not that.
-- Firmware is not run. The pins of a programmable part are given as sources in `directives`, and `note` says so. A part without a model stands still
-  and is named.
+- Firmware is not run in a `run`. The pins of a programmable part are given as sources in `directives`, and `note` says so. While the parts are worked,
+  an ATmega328P runs its own ("A program on a chip", below). A part without a model stands still and is named.
 
 ### Parts that are worked
 
@@ -316,6 +316,31 @@ is charged backwards by more than 1 V (Nichicon's technical notes).
 | partly on | in between: it amplifies, and warms the most |
 
 A part inside a `.subckt` with no `bp_` node only tells its amps. A melted fuse stays open until the page is closed and opened again. A case keeps its model files' text, so it can be worked after its project has moved.
+
+### A program on a chip
+
+A case with `programs: {U1: "firmware/blink.hex"}` (or `{U1: {file, mhz}}`, 16 MHz without it) runs that program while its parts are worked: the compiled one, as the
+Arduino IDE's "Export compiled binary" or `avr-objcopy -O ihex` writes it. The part has the model `MCU_ATMEGA328P` of `answering.lib` (the chip of an Arduino Uno, the
+only one so far). A 128 x 64 display with an SSD1306 on its SDA and SCL is `SCREEN_SSD1306_3C` or `SCREEN_SSD1306_3D`, by its address.
+
+- The chip is emulated in the hub (`native/host/crates/bp-avr`, written from Microchip's DS40002198 and DS40002061): every instruction by its clocks, the ports
+  and pin interrupts, timers 0, 1 and 2 with their PWM, the converter, the serial port's sending, the two-wire bus and SPI as master, the EEPROM. It was run beside avr8js, an open
+  emulator, over 200,000 random instructions; where the two differ the manual was followed. Not there: the watchdog, writing the flash, what the serial port
+  receives, input capture, answering as a slave on the bus.
+- ngspice and the chip go together (`chips.rs`): at each step ngspice says the volts of the pins and how far it means to go, the chip runs that far, and the step is
+  cut to end where a pin of it changes. Changes closer than 2 µs are one. A pin is a resistor to the supply or to ground, so what hangs on it loads it.
+- A pin hears high over 0.6 of the supply and low under 0.3, and between them what it heard before. The chip starts 65 ms after its supply passes 2.7 V, and forgets when it goes.
+- The bus is not worked wave by wave: a byte takes its time, needs both wires held up, and reaches the display on the same two nets.
+  The display understands the SSD1306's commands but for scrolling by itself, and shows nothing until its charge pump and its panel are turned on, as the real one.
+- The page says that the program runs and the last line it sent over its serial port, and when a pin gives more than the 40 mA it bears (drawn past its limit).
+  What the display shows is drawn on its glass in the 3D, for the footprints `Display:Adafruit_SSD1306` and `Adafruit_SSD1306_No_Mounting_Holes`.
+
+| Part | From its maker | Assumed |
+|---|---|---|
+| ATmega328P | a pin loses 0.8 V giving and 0.9 V taking 20 mA at 5 V and 85 °C at most; its pull-up 20 to 50k; draws 5.2 mA at 8 MHz | those limits stand for the values, 35k, twice the draw at 16 MHz; the clock is the case's, whatever is on XTAL1 and XTAL2 |
+| SSD1306 display, as Adafruit's 938 | 3 to 5 V, about 20 mA while it shows; address 0x3C or 0x3D | 10k to its supply on each wire; the draw does not follow how many dots are lit; starts by itself, as the module's own reset does; how bright it looks is an illustration |
+
+Inside a model `GND` is ngspice's node 0, wherever it is wired: a model's ground pin needs another name (`VSS` here), or what flows there is missing at its pad.
 
 ### A fault, a step at a time
 

@@ -14,6 +14,7 @@ constexpr float kCopperCells = 2000.0f; // the most cells along a face for the c
 constexpr float kReachMm = 3.0f;   // a body may stand out this far from its footprint's box
 constexpr size_t kPlumes = 6;
 constexpr size_t kRow = 10;       // numbers in a part's row (field.wgsl, fieldBody)
+constexpr size_t kScreen = 10;  // the numbers of a display before its dots, sixteen of which are one number (field.wgsl)
 
 constexpr float kLamp = 4.0f;     // from here to 5 the part grid says how bright a lamp is (field.wgsl, fieldGlow)
 constexpr float kLamps = 10.0f;   // and from here on, before the numbers go to the shader, which lamp of a film it is
@@ -167,6 +168,16 @@ CopperMap CopperMap::read(const std::filesystem::path& path) {
         m.low = doc.at("range").at(0); m.high = std::max(m.low + 1e-6f, doc.at("range").at(1).get<float>());
         for (const auto& lamp : doc.value("lamps", Json::array())) m.lights[lamp.at("ref").get<std::string>()] = 0.0f;
         for (const auto& act : doc.value("acts", Json::array())) m.acts.push_back(act.at("ref"));
+        for (const auto& s : doc.value("screens", Json::array())) {
+            CopperMap::Screen one;
+            one.at = s.at("at").get<std::array<float, 2>>();
+            one.across = s.at("across").get<std::array<float, 2>>();
+            one.down = s.at("down").get<std::array<float, 2>>();
+            one.back = s.value("back", false);
+            one.wide = s.at("wide");
+            one.tall = s.at("tall");
+            if (one.wide && one.tall && one.wide % 16 == 0 && one.wide <= 1024 && one.tall <= 1024) m.screens[s.at("ref").get<std::string>()] = std::move(one);
+        }
         m.faces.resize(m.whose.size());
         for (size_t i = 0; i < m.whose.size(); ++i) m.faces[i] = m.whose[i] && m.whose[i] <= m.nets.size() ? 0.0f : -1.0f;
         return m;
@@ -260,6 +271,18 @@ bool CopperMap::now(const Json& said) {
         const float to = std::clamp(v->get<float>(), -float(Fault), 1.0f); // (below 0: what it says, as a mark does)
         if (std::fabs(to - level) < kSeen && (to > 0.0f) == (level > 0.0f)) continue;
         level = to;
+        changed = true;
+    }
+    const Json shown = said.value("screens", Json::object());
+    for (auto& [ref, screen] : screens) {
+        const auto v = shown.find(ref);
+        if (v == shown.end() || !v->is_object()) continue;
+        std::vector<uint8_t> dots = base64(v->value("dots", ""));
+        if (dots.size() != size_t(screen.wide / 8) * screen.tall) dots.clear();
+        const float level = std::clamp(v->value("level", 0.0f), 0.0f, 1.0f);
+        if (dots == screen.dots && std::fabs(level - screen.level) < kSeen) continue;
+        screen.dots = std::move(dots);
+        screen.level = level;
         changed = true;
     }
     return changed || copper;
@@ -469,6 +492,7 @@ void HeatLayer::prepare(const WgpuContext& ctx, const sexcrandr::SceneManifest& 
         const size_t grid = rows + (told.warms ? told.rows.size() * kRow : 0), after = grid + told.grid.size();
         size_t end = after;
         if (told.warms) for (const auto* p : told.rows) end += size_t(p->nx) * p->ny * 6;
+        else for (const auto& [ref, s] : told.copper.screens) end += kScreen + size_t(s.wide / 16) * s.tall;
         if (!mFresh) {
             data.reserve(end + 1);
             // the scale is what is shown; a surface's own colour is in light
@@ -513,6 +537,12 @@ void HeatLayer::prepare(const WgpuContext& ctx, const sexcrandr::SceneManifest& 
                     const float l = v >= kLamps ? *told.bright[size_t(v - kLamps)] : 0.0f;
                     data.push_back(v < kLamps ? v : l < 0.0f ? -l : kLamp + 0.999f * l);
                 }
+                for (const auto& [ref, s] : told.copper.screens) {
+                    data.insert(data.end(), {s.at[0], s.at[1], s.across[0], s.across[1], s.down[0], s.down[1], s.back ? 1.0f : 0.0f,
+                                             float(s.wide), float(s.tall), s.dots.empty() ? 0.0f : s.level});
+                    for (size_t i = 0; i < size_t(s.wide / 16) * s.tall; ++i)
+                        data.push_back(s.dots.empty() ? 0.0f : float(s.dots[2 * i] * 256 + s.dots[2 * i + 1]));
+                }
             }
         }
         FieldUbo& of = u.of[which];
@@ -522,7 +552,7 @@ void HeatLayer::prepare(const WgpuContext& ctx, const sexcrandr::SceneManifest& 
         of.board[0] = scene.boardYBot_mm; of.board[1] = scene.boardYTop_mm; of.board[2] = mBlend; of.board[3] = told.warms && !film.copper ? 1.0f : 2.0f;
         of.size[0] = nx; of.size[1] = ny; of.size[2] = told.gridW; of.size[3] = told.gridH;
         of.from[0] = uint32_t(shades.size() / 3); of.from[1] = uint32_t(faces); of.from[2] = uint32_t(rows); of.from[3] = uint32_t(grid);
-        of.more[0] = uint32_t(base);
+        of.more[0] = uint32_t(base); of.more[1] = uint32_t(after); of.more[2] = told.warms ? 0u : uint32_t(told.copper.screens.size());
         base = end;
     }
     if (!mFresh && !data.empty()) {
