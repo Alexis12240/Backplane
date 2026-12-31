@@ -110,13 +110,34 @@ std::vector<uint16_t> words(const std::string& text) {
 
 } // namespace
 
-// `{"rated": {"D1": {"mcd": 720, "deg": 20}}}`
+// `{"lamps": [{"ref": "D1", "mcd": 720, "deg": 20, "nm": 590}]}`
 static std::map<std::string, LampRating> ratedOf(const Json& doc) {
     std::map<std::string, LampRating> out;
-    const Json rated = doc.value("rated", Json::object());
-    for (const auto& [ref, r] : rated.items())
-        out[ref] = {std::clamp(r.value("mcd", 0.0f), 0.0f, 1e6f), std::clamp(r.value("deg", 0.0f), 0.0f, 170.0f)};
+    if (!doc.contains("lamps") || !doc["lamps"].is_array()) return out;
+    for (const auto& l : doc["lamps"]) {
+        if (!l.is_object() || !l.contains("ref") || !l["ref"].is_string()) continue;
+        const auto of = [&](const char* key, float most) { return l.contains(key) && l[key].is_number() ? std::clamp(l[key].get<float>(), 0.0f, most) : 0.0f; };
+        out[l["ref"].get<std::string>()] = {of("mcd", 1e6f), of("deg", 170.0f), of("nm", 780.0f)};
+    }
     return out;
+}
+
+// The colour of light of one wavelength, linear, as near as a screen has it. The CIE 1931 observer by the sums of Gaussians of Wyman, Sloan
+// and Shirley, Simple Analytic Approximations to the CIE XYZ Color Matching Functions, JCGT 2013. What no screen shows is brought in with white.
+static std::array<float, 3> spectral(float nm) {
+    const auto g = [&](float a, float mid, float below, float above) {
+        const float t = (nm - mid) * (nm < mid ? below : above);
+        return a * std::exp(-0.5f * t * t);
+    };
+    const float x = g(0.362f, 442.0f, 0.0624f, 0.0374f) + g(1.056f, 599.8f, 0.0264f, 0.0323f) + g(-0.065f, 501.1f, 0.0490f, 0.0382f);
+    const float y = g(0.821f, 568.8f, 0.0213f, 0.0247f) + g(0.286f, 530.9f, 0.0613f, 0.0322f);
+    const float z = g(1.217f, 437.0f, 0.0845f, 0.0278f) + g(0.681f, 459.0f, 0.0385f, 0.0725f);
+    std::array<float, 3> c{3.2406f * x - 1.5372f * y - 0.4986f * z, -0.9689f * x + 1.8758f * y + 0.0415f * z, 0.0557f * x - 0.2040f * y + 1.0570f * z};
+    const float least = std::min(0.0f, std::min(c[0], std::min(c[1], c[2])));
+    float most = 1e-6f;
+    for (float& v : c) most = std::max(most, v -= least);
+    for (float& v : c) v = std::max(v / most, 0.002f);
+    return c;
 }
 
 HeatFilm HeatFilm::read(const std::filesystem::path& path) {
@@ -534,26 +555,28 @@ void HeatLayer::writeLamps(const WgpuContext& ctx, const Mat4& assembly, float o
         const auto& rated = mNow.warms ? mNow.film.rated : mNow.copper.rated;
         const auto own = rated.find(ref);
         const Vec3 size = lens.hi - lens.lo, middle = (lens.lo + lens.hi) * 0.5f;
-        const float radius = 0.5f * std::min(size.x, size.z);
-        const bool domed = size.y > 1.8f * radius;
-        const float deg = own != rated.end() && own->second.deg > 0 ? own->second.deg : domed ? 20.0f : 120.0f;
+        const Vec3 along{std::fabs(lens.toward.x), std::fabs(lens.toward.y), std::fabs(lens.toward.z)};
+        const float tall = dot(size, along);
+        const float radius = 0.5f * std::min({size.x + along.x, size.y + along.y, size.z + along.z}); // (its length is not in question)
+        const float deg = own != rated.end() && own->second.deg > 0 ? own->second.deg : lens.domed ? 20.0f : 120.0f;
         const float power = std::max(0.5f, std::log(0.5f) / std::log(std::cos(deg * 0.5f * 3.14159265f / 180.0f)));
         const float flux = 2.0f * 3.14159265f / (power + 1.0f);
         const float candela = own != rated.end() && own->second.mcd > 0 ? own->second.mcd * 1e-3f : kLumens / flux;
-        const float foot = lens.below ? -1.0f : 1.0f;
-        const Vec3 chip{middle.x, (lens.below ? lens.hi.y : lens.lo.y) + foot * size.y * (domed ? 0.42f : 0.3f), middle.z};
+        const float deep = tall * (lens.domed ? 0.58f : 0.7f); // from the chip to the tip
+        const Vec3 chip = middle + lens.toward * (tall * 0.5f - deep);
         // Light that has gone through coloured resin is of a deeper colour than the resin is by day.
         std::array<float, 3> c;
         for (int k = 0; k < 3; ++k) c[k] = lens.color[k] * lens.color[k];
+        if (own != rated.end() && own->second.nm >= 400) c = spectral(own->second.nm);
         const float luma = std::max(1e-3f, 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2]);
         const float whole = level * candela * kStudioLight / kStudioLux / luma;
-        const Vec3 at = assembly.transformPoint(chip), mid = assembly.transformPoint(middle), up = normalize(assembly.transformDir({0, foot, 0}));
+        const Vec3 at = assembly.transformPoint(chip), mid = assembly.transformPoint(middle), up = normalize(assembly.transformDir(lens.toward));
         LampGpu l{};
         l.chip[0] = at.x; l.chip[1] = at.y; l.chip[2] = at.z; l.chip[3] = 0.2f * radius;
         l.body[0] = mid.x; l.body[1] = mid.y; l.body[2] = mid.z; l.body[3] = radius;
         l.up[0] = up.x; l.up[1] = up.y; l.up[2] = up.z; l.up[3] = power;
         for (int k = 0; k < 3; ++k) { l.light[k] = c[k] * whole; l.resin[k] = std::clamp(lens.color[k], 0.004f, 1.0f); }
-        l.light[3] = 1.0f - std::exp(-std::fabs((lens.below ? lens.lo.y : lens.hi.y) - chip.y) * 1000.0f / lens.scatter);
+        l.light[3] = 1.0f - std::exp(-deep * 1000.0f / lens.scatter);
         l.resin[3] = lens.scatter;
         l.reach[0] = 0.5f * length(size);
         l.reach[1] = flux;

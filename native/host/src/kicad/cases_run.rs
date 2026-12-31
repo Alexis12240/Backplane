@@ -57,14 +57,20 @@ pub fn spanned(of: &[Vec<f64>]) -> Vec<Vec<f64>> {
     of.iter().map(|s| s.iter().map(|v| v / span).collect()).collect()
 }
 
-/// The lamps of a case: those it names with the current their light is given at, and the board's LEDs at `LAMP_A`.
+/// The lamps of a case: those it names with the current their light is given at, and the board's LEDs at `LAMP_A`. What else a datasheet says of the
+/// light (`mcd` along the axis, `deg` across which half of it is left, `nm`) goes with them: the 3D shines by it (lamps.wgsl).
 pub fn lamps(op: &Value, leds: &[String], has: &BTreeSet<String>) -> Result<Vec<Value>, String> {
     let mut out = vec![];
     for l in op["lamps"].as_array().into_iter().flatten() {
         let (r, a) = (l["part"].as_str().unwrap_or(""), l["amps"].as_f64().unwrap_or(0.0));
         if r.is_empty() || a <= 0.0 || l["source"].as_str().is_none_or(|t| t.trim().is_empty()) { return Err(format!("a lamp is {{part: \"D2\", amps: the current its datasheet gives its light at, source}}, not {l}")) }
         if !has.contains(r) { return Err(format!("the lamp {r} has no model in this simulation: its current is not known")) }
-        out.push(json!({"ref": r, "amps": a, "source": l["source"]}));
+        let mut lamp = json!({"ref": r, "amps": a, "source": l["source"]});
+        for (key, least, most) in [("mcd", 0.1, 1e6), ("deg", 1.0, 170.0), ("nm", 380.0, 780.0)] {
+            if l[key].is_null() { continue }
+            lamp[key] = json!(l[key].as_f64().filter(|v| (least..=most).contains(v)).ok_or_else(|| format!("the lamp {r}: {key} is {least} to {most}, not {}", l[key]))?);
+        }
+        out.push(lamp);
     }
     for r in leds { if has.contains(r) && !out.iter().any(|l| l["ref"] == r.as_str()) { out.push(json!({"ref": r, "amps": LAMP_A})) } }
     Ok(out)

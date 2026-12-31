@@ -791,7 +791,31 @@ bool DeferredRenderer::loadScene(const WgpuContext& ctx, const sexcrandr::SceneM
         }
         std::copy_n(mat.baseColor, 3, lens.color.begin());
         lens.scatter = mat.medium - 2.0f;
-        lens.below = (lens.lo.y + lens.hi.y) * 0.5f < 0.0005f * (manifest.boardYBot_mm + manifest.boardYTop_mm);
+    }
+    // A bullet shines out of its narrower end, whichever way it lies. A flat one shines away from the board.
+    for (auto& [ref, lens] : lenses) {
+        const Vec3 size = lens.hi - lens.lo, middle = (lens.lo + lens.hi) * 0.5f;
+        const float side = middle.y < 0.0005f * (manifest.boardYBot_mm + manifest.boardYTop_mm) ? -1.0f : 1.0f;
+        lens.toward = {0, side, 0};
+        const float s[3] = {size.x, size.y, size.z}, m[3] = {middle.x, middle.y, middle.z}, lo[3] = {lens.lo.x, lens.lo.y, lens.lo.z};
+        const int a = s[0] > s[1] && s[0] > s[2] ? 0 : s[1] > s[2] ? 1 : 2, b = (a + 1) % 3, c = (a + 2) % 3;
+        if (s[a] < 1.05f * std::max(s[b], s[c]) || std::max(s[b], s[c]) > 1.35f * std::min(s[b], s[c])) continue;
+        lens.domed = true;
+        float wide[2] = {0, 0};
+        for (const auto& run : mScene.runs) {
+            if (mScene.parts[run.part] != ref) continue;
+            for (uint32_t i = 0; i < run.indexCount; ++i) {
+                const float* p = mScene.vertices[mScene.indices[run.firstIndex + i]].pos;
+                const float t = (p[a] - lo[a]) / s[a], r = std::hypot(p[b] - m[b], p[c] - m[c]);
+                if (r > 0.55f * std::max(s[b], s[c])) continue; // a lead that goes on past the lens
+                if (t > -0.01f && t < 0.12f) wide[0] = std::max(wide[0], r);
+                if (t > 0.88f && t < 1.01f) wide[1] = std::max(wide[1], r);
+            }
+        }
+        if (std::fabs(wide[0] - wide[1]) < 0.05f * s[b] && a == 1) continue;
+        float to[3] = {0, 0, 0};
+        to[a] = wide[0] < wide[1] ? -1.0f : 1.0f;
+        lens.toward = {to[0], to[1], to[2]};
     }
     mHeat.setLenses(std::move(lenses));
     mHasClear = std::any_of(mScene.materials.begin(), mScene.materials.end(), [](const auto& m) { return m.medium >= 2.0f; });

@@ -13,8 +13,9 @@
 
 namespace sexcrandr::wgpu_app {
 
-// What a lamp's data sheet says of it at its full current: the light along its axis, and the angle across which there is at least half of that.
-struct LampRating { float mcd = 0, deg = 0; };
+// What a lamp's data sheet says of it at its full current: the light along its axis, the angle across which there is at least half of that,
+// and the wavelength its colour is that of. 0 where it is not known.
+struct LampRating { float mcd = 0, deg = 0, nm = 0; };
 
 // How a board warms over simulated time, as the hub works it out (`mgmt.power.film`).
 // The hub decides the instants, the colours and what happens. This only reads it.
@@ -126,7 +127,8 @@ class HeatLayer {
         Vec3 lo{1e9f, 1e9f, 1e9f}, hi{-1e9f, -1e9f, -1e9f};
         std::array<float, 3> color{1, 1, 1};
         float scatter = 2.0f; // mm between two scatters
-        bool below = false;   // it stands under the board
+        Vec3 toward{0, 1, 0}; // where it shines
+        bool domed = false;   // a bullet along that way, and not a flat one
     };
     void setLenses(std::map<std::string, Lens> lenses) { mLenses = std::move(lenses); sceneChanged(); mFresh = false; }
     const std::map<std::string, Lens>& lenses() const { return mLenses; }
