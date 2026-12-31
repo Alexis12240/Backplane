@@ -159,7 +159,7 @@ jobs:
           mkdir -p $d/demo; cp -r kc/demos/pic_programmer $d/demo/; cp -r test/windows/try/{seed.py,power.json,destellador,destellador.json,boton,boton.json} $d/demo/
           for f in "Probar Backplane.cmd" LEEME.txt; do sed 's/$/\r/' "test/windows/try/$f" > "SexyBoard-Windows/$f"; done   # Windows' line ends
           if [ "${{ contains(needs.parts.outputs.rays, '1') }}" = true ]; then   # another way in, should a card draw wrong with its ray tracing cores
-            sed 's/^start /set "SEXCRANDR_RAYS=0"\n&/' "test/windows/try/Probar Backplane.cmd" | sed 's/$/\r/' > "SexyBoard-Windows/Probar sin nucleos RTX.cmd"
+            sed 's/^start /set "SEXCRANDR_RAYS=0"\n&/; s/^rem .*/rem Igual que "Probar Backplane", pero SexyRendr no usa los nucleos de trazado de la tarjeta RTX. Es para cuando el 3D se ve raro o se cierra./' "test/windows/try/Probar Backplane.cmd" | sed 's/$/\r/' > "SexyBoard-Windows/Probar sin nucleos RTX.cmd"
           fi
           git rev-parse HEAD > SexyBoard-Windows/VERSION.txt
           du -sh SexyBoard-Windows; ls -la $d
