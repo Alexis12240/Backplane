@@ -36,7 +36,7 @@ for m in $(grep -oE '"mark": *"[^"]+"' walk.json | cut -d'"' -f4); do
     5i-tomas) echo "--- shots played live"; grep -a '"power_live' client.log | tail -4 | cut -c1-300
       app/sexcrandr-venv/Scripts/python.exe -I app/sexcrandr-py/cli.py prepare --pcb "$(cygpath -w "$PWD/placa-boton/boton.kicad_pcb")" --kicad-cli "$(cygpath -w "$(ls -d "/c/Program Files/KiCad"/*/bin/kicad-cli.exe | tail -1)")" > boton.txt 2> boton-err.txt; echo "prepare: $?"
       b=$(app/sexcrandr-venv/Scripts/python.exe -I -c "import json; print(json.loads([x for x in open('boton.txt',encoding='utf-8') if x.startswith('{')][-1])['scene_json'])")
-      timeout 150 app/sexcrandr-venv/Scripts/python.exe -I -X utf8 "$(cygpath -w "$here/tomas.py")" "$b" "$(cygpath -w "$shots")" 2>&1; echo "shots: $?";;
+      timeout 170 app/sexcrandr-venv/Scripts/python.exe -I -X utf8 "$(cygpath -w "$here/tomas.py")" "$b" "$(cygpath -w "$shots")" 2>&1; echo "shots: $?";;
   esac
 done
 echo "with another board in view: $(live) simulating"

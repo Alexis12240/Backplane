@@ -52,7 +52,7 @@ t = time.monotonic()
 p = subprocess.Popen(["app/backplane-sexcrandr.exe", "--scene", scene, "--play", script, "--studio", "dark", "--width", "640", "--height", "360", "--save", film,
                       "--fullscreen"], env={**os.environ, "SEXCRANDR_SOFTWARE": "1", "SEXCRANDR_ASSETS_DIR": str(Path("app/sexcrandr-assets").resolve())},
                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
-threading.Timer(85, p.kill).start()  # it stays open on the board once it has ended
+threading.Timer(140, p.kill).start()  # it stays open on the board once it has ended
 for line in p.stdout:
     line = line.decode("utf-8", "replace").strip()
     if not line.startswith("play "):
@@ -65,7 +65,7 @@ for line in p.stdout:
 user.keybd_event(0x1B, 0, 0, 0), time.sleep(0.05), user.keybd_event(0x1B, 0, 2, 0)  # Escape, which no window of its own is given
 try:
     p.wait(15)
-    print("Escape closed it", flush=True)
+    print("Escape closed it:", p.returncode, flush=True)
 except subprocess.TimeoutExpired:
     print("Escape did NOT close it", flush=True)
     p.kill()
