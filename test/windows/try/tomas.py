@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -25,6 +26,21 @@ def front():
     return name.value
 
 
+def watch():
+    """Says what is on top each time that it is another, with a picture of the first time that it is the film's."""
+    was, seen = "", False
+    while True:
+        now = front().split(" — ")[0].split(" (")[0]
+        if now != was:
+            print(f"  {time.monotonic() - t:.1f} s: on top is {now!r}", flush=True)
+            was = now
+        if now == "SexyRendr" and not seen:
+            seen = True
+            time.sleep(6)
+            ImageGrab.grab().save(shots / "5i-1-tomas-en-vivo.png")
+        time.sleep(0.5)
+
+
 out = Path("tomas-canción").resolve()
 out.mkdir(exist_ok=True)
 film, script = out / "película.mp4", out / "guión.json"
@@ -36,8 +52,6 @@ t = time.monotonic()
 p = subprocess.Popen(["app/backplane-sexcrandr.exe", "--scene", scene, "--play", script, "--studio", "dark", "--width", "640", "--height", "360", "--save", film,
                       "--fullscreen"], env={**os.environ, "SEXCRANDR_SOFTWARE": "1", "SEXCRANDR_ASSETS_DIR": str(Path("app/sexcrandr-assets").resolve())},
                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
-import threading
-
 threading.Timer(85, p.kill).start()  # it stays open on the board once it has ended
 for line in p.stdout:
     line = line.decode("utf-8", "replace").strip()
@@ -45,9 +59,7 @@ for line in p.stdout:
         continue
     print(f"  {time.monotonic() - t:.1f} s: {line}", flush=True)
     if line.startswith("play began"):
-        time.sleep(20)  # two pictures, without a graphics card
-        print("in front:", front(), flush=True)
-        ImageGrab.grab().save(shots / "5i-1-tomas-en-vivo.png")
+        threading.Thread(target=watch, daemon=True).start()
     if line.split()[1] in ("ok", "failed", "stopped"):
         break
 user.keybd_event(0x1B, 0, 0, 0), time.sleep(0.05), user.keybd_event(0x1B, 0, 2, 0)  # Escape, which no window of its own is given
