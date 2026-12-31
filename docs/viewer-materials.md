@@ -71,6 +71,19 @@ view is drawn plainly (no GPU), and the desktop then offers no "Smoke".
 | Ceramic | n 1.77 | alumina (sapphire), Malitson and Dodge (1972) |
 | Glass | n 1.517, drawn with 1.52 | N-BK7, SCHOTT data sheet |
 
+SexyRendr's own (`materials.py`, `textures.py`, `metalDip` in its shaders):
+
+| What | Value | From |
+| --- | --- | --- |
+| Nickel | 0.692, 0.641, 0.560 | Johnson and Christy, Phys. Rev. B 9, 5056 (1974) |
+| Stainless steel | 0.545, 0.531, 0.509 | iron, chromium and nickel of the same paper, by the share of each in it (74, 18, 8 %): an estimate, not a measured steel |
+| What a metal gives back at 82 degrees, over Schlick's curve | gold 0.97, 1.00, 0.98; copper 0.98, 0.95, 0.95; aluminium 0.88, 0.90, 0.93; nickel 0.82, 0.83, 0.87; iron 0.77, 0.77, 0.80; chromium 0.74, 0.75, 0.82; tin 0.82 | Fresnel's equations with the n and k above; the shape of the dip is Hoffman's F82 (2019), as in OpenPBR |
+
+The shader has the dip from the metal's colour, by a line fitted to those seven. Without it Schlick's curve is up to 0.20 too bright near grazing for
+chromium, 0.18 for iron and 0.17 for tin; with each metal's own dip the error is at most 0.024. Light that goes aslant through the solder mask to the copper takes the longer way
+through it (Beer and Lambert, n 1.5). **Supposed**: how much of the copper's light the mask leaves as a mirror's (`shine`) and how rough that copper
+is, and the colour of the board's cut edge, all by the look of boards.
+
 All read from refractiveindex.info's public-domain tables; the metals are ((n-1)^2+k^2)/((n+1)^2+k^2) weighed over 390 to 730 nm by the CIE 1931 observer (the
 fit of Wyman, Sloan and Shirley, 2013) under an equal-energy light. **Supposed**, with no source: the epoxy lens, the coats and the solder mask at n 1.52, how
 much air has browned bare copper, every roughness, grain and waviness, how deep light goes into a body, how a lens is tinted and clouded, and the lamps.

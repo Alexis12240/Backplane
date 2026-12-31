@@ -386,6 +386,24 @@ fn fresnelSchlick(f0 : vec3<f32>, cosTheta : f32) -> vec3<f32> {
     return f0 + (vec3<f32>(1.0) - f0) * (x2 * x2 * x);
 }
 
+// A measured metal gives back less light just before grazing than Schlick's curve has it: the dip of its n and k at 82 degrees
+// (Hoffman, Eurographics MAM 2019, as OpenPBR has it). How deep, from the colour: fitted to gold, copper, aluminium, nickel, iron,
+// chromium and tin (docs/viewer-materials.md). Taken from what Schlick gives, for a surface that is `metal` of a metal.
+fn metalDip(f0 : vec3<f32>, cosTheta : f32, metal : f32) -> vec3<f32> {
+    let top = max(f0.r, max(f0.g, f0.b));
+    let coloured = smoothstep(0.2, 0.45, (top - min(f0.r, min(f0.g, f0.b))) / max(top, 1e-4));
+    let kept = mix(min(0.59 + 0.34 * top, 0.92), 0.97, coloured);
+    let x = clamp(1.0 - cosTheta, 0.0, 1.0);
+    let x2 = x * x;
+    // 1 / (m (1-m)^6) with m = 1/7 is 17.65, and (1-m)^5 is 0.4627
+    return (f0 + (vec3<f32>(1.0) - f0) * 0.4627) * ((1.0 - kept) * metal * 17.651 * (1.0 - x) * x2 * x2 * x2);
+}
+
+// The angle light has inside a coat of refractive index 1.5: a metal under one is never seen at grazing.
+fn underCoat(cosTheta : f32, coat : f32) -> f32 {
+    return mix(cosTheta, sqrt(1.0 - (1.0 - min(1.0, cosTheta * cosTheta)) / 2.25), clamp(coat, 0.0, 1.0));
+}
+
 fn D_GGX_Aniso(hx : f32, hy : f32, hz : f32, ax : f32, ay : f32) -> f32 {
     let a2 = ax * ay;
     let d = (hx * hx) / (ax * ax) + (hy * hy) / (ay * ay) + hz * hz;
@@ -446,7 +464,7 @@ struct BsdfEval {
 
 fn computeLobeWeights(s : Surface, nv : f32) -> vec3<f32> {
     let f0 = mix(vec3<f32>(0.16 * s.reflectance * s.reflectance), s.albedo, s.metal);
-    let specF = dot(fresnelSchlick(f0, nv), vec3<f32>(0.3333));
+    let specF = dot(fresnelSchlick(f0, underCoat(nv, s.clearCoat * s.metal)), vec3<f32>(0.3333));
     // Rounding can take nv over 1, as for light that comes from within along the normal, and pow of less than 0 is not a number: the
     // weights then made a lamp count many times.
     let coatF = s.clearCoat * (0.04 + 0.96 * pow(max(0.0, 1.0 - nv), 5.0));
@@ -487,7 +505,8 @@ fn evalBsdf(s : Surface, V : vec3<f32>, L : vec3<f32>) -> BsdfEval {
     let hLoc = vec3<f32>(dot(H, s.T), dot(H, s.B), nh);
 
     let f0 = mix(vec3<f32>(0.16 * s.reflectance * s.reflectance), s.albedo, s.metal);
-    let F = fresnelSchlick(f0, vh);
+    let within = underCoat(vh, s.clearCoat * s.metal);
+    let F = max(vec3<f32>(0.0), fresnelSchlick(f0, within) - metalDip(f0, within, s.metal));
     let D = D_GGX_Aniso(hLoc.x, hLoc.y, hLoc.z, ax, ay);
     let Gv = G1_GGX_Aniso(vLoc.x, vLoc.y, vLoc.z, ax, ay);
     let Gl = G1_GGX_Aniso(lLoc.x, lLoc.y, lLoc.z, ax, ay);
@@ -516,7 +535,10 @@ fn evalBsdf(s : Surface, V : vec3<f32>, L : vec3<f32>) -> BsdfEval {
             let Glc = 2.0 / (1.0 + sqrt(1.0 + ca2 * (1.0 - cnl * cnl) / max(1e-6, cnl * cnl)));
             coatBrdf = (Dc * Gvc * Glc * Fc) / max(1e-6, 4.0 * cnv * cnl);
             coatPdf = (Dc * Gvc * vh) / max(1e-6, 4.0 * cnv * vh);
-            coatAtten = 1.0 - Fc;
+            // What lies under it is lit and seen through it: once in, once out.
+            let inward = 1.0 - s.clearCoat * (0.04 + 0.96 * pow(max(0.0, 1.0 - cnl), 5.0));
+            let outward = 1.0 - s.clearCoat * (0.04 + 0.96 * pow(max(0.0, 1.0 - cnv), 5.0));
+            coatAtten = inward * outward;
         }
     }
 
@@ -686,7 +708,7 @@ fn buildHitSurface(hit : HitInfo, rayOrig : vec3<f32>, rayDir : vec3<f32>) -> Su
         }
         // Use the packed face maps for every finish, including silver and
         // exposed copper. A colour threshold cannot distinguish them from ink.
-        s.albedo = mix(bc, bc * uPt.matTint.rgb, (1.0 - surface.g) * uPt.matTint.w);
+        s.albedo = mix(bc, bc * uPt.matTint.rgb, (1.0 - smoothstep(0.7, 1.0, surface.g)) * uPt.matTint.w);
         s.rough = clamp(surface.r, 0.06, 0.98);
         s.metal = surface.g;
         s.clearCoat = surface.b;

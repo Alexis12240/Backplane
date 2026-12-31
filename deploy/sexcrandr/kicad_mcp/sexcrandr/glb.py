@@ -1116,6 +1116,7 @@ def upgrade_components_glb(
                 float(local[:, 1].mean()) * 1000,
                 source=source,
                 role=roles[i] if roles is not None else "",
+                low_mm=float(local[:, 1].min()) * 1000,
             )
             key = finishes.resolve(inferred, source, ref, fp, material_overrides or {})
             resolved_info.append((mat, pbr, rgb, alpha, base_map, uv_set, source, inferred, key))

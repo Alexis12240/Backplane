@@ -575,7 +575,9 @@ void HeatLayer::writeLamps(const WgpuContext& ctx, const Mat4& assembly, float o
         l.chip[0] = at.x; l.chip[1] = at.y; l.chip[2] = at.z; l.chip[3] = 0.2f * radius;
         l.body[0] = mid.x; l.body[1] = mid.y; l.body[2] = mid.z; l.body[3] = radius;
         l.up[0] = up.x; l.up[1] = up.y; l.up[2] = up.z; l.up[3] = power;
-        for (int k = 0; k < 3; ++k) { l.light[k] = c[k] * whole; l.resin[k] = std::clamp(lens.color[k], 0.004f, 1.0f); }
+        // Its light is of about one wavelength: the resin dims it, and its colour stays.
+        const float passes = (c[0] * lens.color[0] + c[1] * lens.color[1] + c[2] * lens.color[2]) / std::max(1e-4f, c[0] + c[1] + c[2]);
+        for (int k = 0; k < 3; ++k) { l.light[k] = c[k] * whole; l.resin[k] = std::clamp(passes, 0.004f, 1.0f); }
         l.light[3] = 1.0f - std::exp(-deep * 1000.0f / lens.scatter);
         l.resin[3] = lens.scatter;
         l.reach[0] = 0.5f * length(size);
