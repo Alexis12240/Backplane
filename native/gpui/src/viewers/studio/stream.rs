@@ -42,7 +42,7 @@ pub(super) struct Stream {
     pub aperture: i32,
     pub dials: super::dials::Dials,
     /// When the renderer was last told that the pointer is over its view.
-    woke: Option<Instant>,
+    pub(super) woke: Option<Instant>,
 }
 
 impl Stream {
