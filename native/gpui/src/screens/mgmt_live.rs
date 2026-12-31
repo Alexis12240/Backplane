@@ -48,6 +48,21 @@ pub fn stop(app: &mut Backplane) {
     if app.screens.mgmt.power_live.is_none() { return }
     ask(app, json!({"do": "stop"}), "power-live-set");
     app.screens.mgmt.power_live = None;
+    super::sound::tone(None);
+}
+/// What sounds now, Hz: the first sounder that does.
+fn sounds(now: &Value) -> Option<u32> { now["answers"].as_object()?.values().find_map(|a| (a["is"] == "tone").then(|| a["at"].as_f64()).flatten().filter(|h| *h > 0.0).map(|h| h.round() as u32)) }
+/// What a part answers, in words: `K1 pulled in`.
+fn answer(r: &str, a: &Value) -> String {
+    let at = a["at"].as_f64().unwrap_or(0.0);
+    let is = match s(a, "is") {
+        "arm" => tf(if at > 0.5 { "gpui.mgmt.live.arm" } else { "gpui.mgmt.live.free" }, &[]),
+        "tone" if at > 0.0 => tf("gpui.mgmt.live.tone", &[("n", super::mgmt_power::unit(at, "Hz").into())]),
+        "tone" => tf("gpui.mgmt.live.quiet", &[]),
+        "rpm" => tf("gpui.mgmt.live.rpm", &[("n", format!("{:.0}", (at / 10.0).round() * 10.0).into())]),
+        _ => tf(if at > 0.5 { "gpui.mgmt.live.open" } else { "gpui.mgmt.live.whole" }, &[]),
+    };
+    format!("{r}: {is}") // i18n-ok: a name and what it does
 }
 fn next(app: &Backplane) { if let Some(l) = &app.screens.mgmt.power_live { ask(app, json!({"do": "next", "since": l.seq}), "power-live-next") } }
 
@@ -62,6 +77,7 @@ pub fn got(app: &mut Backplane, tag: &str, v: &Value, cx: &mut Context<Backplane
         if tag == "power-live-next" && l.picture.is_none() { return false }
         eprintln!("GPUI_LOG {}", json!({"event": "power_live", "error": error}));
         app.screens.mgmt.power_live = None;
+        super::sound::tone(None);
         if !error.is_empty() && error != "over" { app.screens.mgmt.error = error }
         return true
     }
@@ -81,6 +97,7 @@ pub fn got(app: &mut Backplane, tag: &str, v: &Value, cx: &mut Context<Backplane
     l.seq = seq;
     if new && r["nets"].is_object() {
         l.now = r.clone();
+        super::sound::tone(sounds(r));
         app.screens.studio.tell(&format!("now {}", json!({"nets": r["nets"], "lights": r["lights"]}))); // i18n-ok: renderer protocol
     }
     next(app);
@@ -174,7 +191,8 @@ pub fn bar(m: &super::mgmt::Mgmt, light: bool, cx: &mut Context<Backplane>) -> O
     }
     // what lights, how much and by what current; then the volts of the nets
     let num = |v: &Value| v.as_f64().unwrap_or(0.0);
-    let mut told: Vec<String> = l.now["lights"].as_object().into_iter().flatten().map(|(r, v)| format!("{r}: {} · {:.0} %", super::mgmt_power::unit(num(&l.now["parts"][r]), "A"), num(v) * 100.0)).collect(); // i18n-ok: a name and its numbers
+    let mut told: Vec<String> = l.now["lights"].as_object().into_iter().flatten().filter(|(r, _)| l.now["answers"][r.as_str()].is_null()).map(|(r, v)| format!("{r}: {} · {:.0} %", super::mgmt_power::unit(num(&l.now["parts"][r]), "A"), num(v) * 100.0)).collect(); // i18n-ok: a name and its numbers
+    told.extend(l.now["answers"].as_object().into_iter().flatten().map(|(r, a)| answer(r, a)));
     told.extend(l.now["nets"].as_object().into_iter().flatten().filter(|(_, v)| num(v).abs() > 1e-3).map(|(n, v)| format!("{n}: {}", super::mgmt_power::unit((num(v) * 1e3).round() / 1e3, "V")))); // i18n-ok: a net and its volts
     let slow = l.now["pace"].as_f64().filter(|p| *p > 0.0 && *p < 0.8);
     let title = if l.picture.is_none() { tf("gpui.mgmt.live.starting", &[]) } else { tf("gpui.mgmt.live.title", &[]) };
@@ -189,13 +207,17 @@ pub fn bar(m: &super::mgmt::Mgmt, light: bool, cx: &mut Context<Backplane>) -> O
 
 #[cfg(test)]
 mod tests {
-    use super::{given, goes, Hand, Instant, Live};
+    use super::{given, sounds, goes, Hand, Instant, Live};
     use serde_json::json;
     #[test] fn live_a_button_springs_back_a_switch_stays_and_a_knob_turns() {
         assert_eq!((goes("press", 0.0, Hand::Down), goes("press", 0.0, Hand::Up)), (Some(1.0), Some(0.0)));
         assert_eq!((goes("throw", 1.0, Hand::Down), goes("throw", 1.0, Hand::Up)), (Some(0.0), None));
         assert_eq!((goes("turn", 0.5, Hand::Down), goes("turn", 0.5, Hand::Moved(0.25)), goes("turn", 0.5, Hand::Moved(-2.0))), (None, Some(0.75), Some(0.0)));
         assert_eq!(goes("plug", 1.0, Hand::Down), Some(0.0));
+    }
+    #[test] fn live_a_sounder_is_heard_while_it_sounds() {
+        assert_eq!(sounds(&json!({"answers": {"BZ1": {"is": "tone", "at": 2300.0}, "K1": {"is": "arm", "at": 1.0}}})), Some(2300));
+        assert_eq!((sounds(&json!({"answers": {"BZ1": {"is": "tone", "at": 0.0}}})), sounds(&json!({}))), (None, None));
     }
     #[test] fn live_where_a_piece_stands_goes_to_the_renderer() {
         let l = Live { case: "a".into(), project: String::new(), turn: 1, picture: None, acts: vec![json!({"ref": "SW1", "does": "press", "down_mm": 0.25}), json!({"ref": "RV1", "does": "turn", "turn_deg": 280.0})], at: vec![1.0, 1.0], now: json!({"nets": {"A": 1.0}, "lights": {}}), seq: 1, held: None, drawn: Instant::now() };

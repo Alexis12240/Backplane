@@ -49,6 +49,18 @@ fn the_netlist_that_is_worked() {
     assert_eq!(still(&acts, &node), ["Vact0_0 vin act0_0 dc 0", "Ract0_0 act0_0 led 1e8", "Ractv0 led 0 1e7", "Ractv1 vin 0 1e7"]);
 }
 
+/// A model file is written into the netlist, and each part whose model has a `bp_` node answers with it. Every part of the skill's file does.
+#[test]
+fn what_the_parts_answer() {
+    let lib = bp_bundled::BUNDLED_FILES.iter().find(|f| f.0.ends_with("answering.lib")).unwrap().1;
+    let net = ".title x\n.include \"m.lib\"\n.include \"gone.lib\"\nXK1 a b c d 0 RELAY_G5LE_DC5\nX2 a 0 BUZZER_ABI009\nXM1 a 0 MOTOR_RE140RA\nXF1 a b FUSE_0451_500\nXU1 a b OTHER\n.end\n";
+    let all = whole(net, |f| (f == "m.lib").then(|| lib.to_string()));
+    assert!(all.contains(".include \"gone.lib\"") && !all.contains("m.lib") && !all.contains("Omron"), "{all}");
+    let lines: Vec<String> = all.lines().map(String::from).collect();
+    let got: Vec<String> = answers(&lines).into_iter().map(|a| format!("{} {} {}", a.0, a.1, a.2)).collect();
+    assert_eq!(got, ["K1 arm xk1.bp_arm", "X2 tone x2.bp_tone", "M1 rpm xm1.bp_rpm", "F1 open xf1.bp_open"]);
+}
+
 #[test]
 fn what_is_read_of_it() {
     let acts = [super::of("SW1", "Switch:SW_Push", "", "", &pins(&["1", "2"])).unwrap().unwrap()];

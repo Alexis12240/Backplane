@@ -130,6 +130,46 @@ fn joined(acts: &[Act], node: &BTreeMap<String, String>, what: impl Fn(usize, &A
     } }
     out
 }
+/// A netlist with the model files it names written into it: a case is kept after its project has moved, and is read for what its parts answer. A file
+/// `read` does not have stays named.
+pub fn whole(netlist: &str, read: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::new();
+    for l in netlist.lines() {
+        let named = l.trim().get(..9).filter(|w| w.eq_ignore_ascii_case(".include ")).map(|_| l.trim()[9..].trim().trim_matches('"'));
+        match named.and_then(&read) {
+            // (the file's own remarks and its end are not the circuit's)
+            Some(t) => for l in t.lines().filter(|l| { let l = l.trim(); !l.is_empty() && !l.starts_with('*') && !l.eq_ignore_ascii_case(".end") }) { out.push_str(l.trim_end()); out.push('\n') },
+            None => { out.push_str(l); out.push('\n') }
+        }
+    }
+    out
+}
+/// What the parts whose model says so answer with: the part, what of it is told (`arm`, `tone`, `rpm`, `open`), and the node it is read at. A model says
+/// it by a node of that name after `bp_` inside its .subckt (references/answering.lib).
+pub fn answers(lines: &[String]) -> Vec<(String, &'static str, String)> {
+    let (mut models, mut at, mut parts) = (BTreeMap::<String, Vec<&'static str>>::new(), vec![], vec![]);
+    for l in lines {
+        let low = l.trim().to_ascii_lowercase();
+        let w: Vec<&str> = low.split_whitespace().collect();
+        match w.first() {
+            Some(&".subckt") => at.push(w.get(1).unwrap_or(&"").to_string()),
+            Some(&".ends") => { at.pop(); }
+            Some(f) if at.is_empty() && f.starts_with('x') => {
+                let of = w[1..].iter().take_while(|t| !t.contains('=') && **t != "params:").last().unwrap_or(&"").to_string();
+                parts.push((l.split_whitespace().next().unwrap_or("").to_string(), of));
+            }
+            Some(_) if at.len() == 1 => for k in ["arm", "tone", "rpm", "open"] {
+                if w[1..].iter().any(|t| t.strip_prefix("bp_") == Some(k)) { let m = models.entry(at[0].clone()).or_default(); if !m.contains(&k) { m.push(k) } }
+            },
+            _ => {}
+        }
+    }
+    // (KiCad puts an X before the reference of a part that has none)
+    parts.into_iter().flat_map(|(x, of)| models.get(&of).cloned().unwrap_or_default().into_iter().map(move |k| {
+        let part = if x[1..].starts_with(|c: char| c.is_ascii_alphabetic()) { x[1..].to_string() } else { x.clone() };
+        (part, k, format!("{}.bp_{k}", x.to_ascii_lowercase()))
+    })).collect()
+}
 /// The netlist of a case with its parts worked by hand while it runs. `metered`: the devices of the directives whose current is read and that are no
 /// source, each behind an ammeter (`Vactd_NAME`). `netlist` is KiCad's, whose analysis and whose own lines for the parts (`still`
 /// is not in it) are left out. Each part has a node of its own, `actlN`, that livesim.rs drives with where the part stands.
@@ -198,7 +238,8 @@ pub fn kept(netlist: &str, acts: &[Act], pins: &BTreeMap<String, String>, hangin
     let mut at = |n: String| match read.iter().position(|r| *r == n) { Some(i) => i, None => { read.push(n); read.len() - 1 } };
     let nets: Vec<Value> = nodes.iter().map(|(net, n)| json!([net, if n == "0" || n.eq_ignore_ascii_case("gnd") { Value::Null } else { json!(at(n.to_ascii_lowercase())) }])).collect();
     let pads: Vec<Value> = taps.iter().map(|(p, n, m, way)| json!([p, n, at(format!("{}#branch", m.to_ascii_lowercase())), way])).collect();
-    json!({"lines": lines, "read": read, "acts": said(acts), "nets": nets, "pads": pads})
+    let told: Vec<Value> = answers(&lines).into_iter().map(|(part, what, node)| json!([part, what, at(node)])).collect();
+    json!({"answers": told, "lines": lines, "read": read, "acts": said(acts), "nets": nets, "pads": pads})
 }
 /// The parts as the window has them: `{ref, does, at}`, in the order livesim.rs knows them by.
 pub fn said(acts: &[Act]) -> Value { acts.iter().map(|a| {

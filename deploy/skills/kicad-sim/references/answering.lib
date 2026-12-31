@@ -1,0 +1,65 @@
+* Parts that answer to a current where a person sees or hears it, for a circuit that is worked by hand (docs/kicad-sim.md, "Parts that answer").
+* Each says its source, and what is assumed. A part of another maker has other numbers: change them for its datasheet's.
+* A node called bp_... is what the page shows: bp_arm a relay's armature (0 at rest, 1 pulled in), bp_tone what a sounder sounds at, Hz,
+* bp_rpm a shaft's turns a minute, bp_open 1 for a fuse that has melted.
+
+* --- LEDs: the diode law with a series resistance, V = N Vt ln(I/Is) + Rs I, fitted by least squares to measured points at 25 C.
+* Red, Stanley EFR5365S (5 mm). Points of 10 uA to 50 mA: Bee Technologies, Device Modeling Report EFR5365S (2005). Worst 25 mV off.
+.model LED_RED D(Is=3.629e-18 N=2.079 Rs=6.295)
+* Yellow, Stanley FY3863X (3 mm). 10 uA to 50 mA: Bee Technologies, Device Modeling Report FY3863X. Worst 9 mV off.
+.model LED_YELLOW D(Is=7.731e-24 N=1.51 Rs=0.8944)
+* Blue, OptoSupply OSUB3131P (3 mm). 1 to 100 mA: Bee Technologies, Device Modeling Report OSUB3131P. Worst 9 mV off; below 1 mA it is a guess.
+.model LED_BLUE D(Is=5.288e-13 N=4.699 Rs=5.462)
+* White, OptoSupply OSWT5111A (5 mm). 0.5 to 50 mA at 40 C: Bee Technologies, Device Modeling Report OSWT5111A. Worst 19 mV off.
+.model LED_WHITE D(Is=1.045e-15 N=3.773 Rs=12.23)
+
+* --- Relay, Omron G5LE-1 DC5 (Cat. No. K100-E1-06): coil 63 ohm, must operate at 75 % of 5 V, must release at 10 %, operate 10 ms max., release
+* 5 ms max., contacts 100 mohm max., insulation 100 Mohm min. The limits are taken as the values. The coil's inductance is not in the sheet: left out.
+* Pins as KiCad's Relay:G5LE-1: 1 common, 2 and 5 coil, 3 closed when pulled in, 4 closed at rest.
+.subckt RELAY_G5LE_DC5 1 2 3 4 5
+Rcoil 2 5 63
+Bcoil bp_v 0 V=abs(V(2,5))
+Rh bp_h 0 1k
+Sh bp_one bp_h bp_v 0 PULL
+Vone bp_one 0 1
+Carm bp_arm 0 1
+Barm 0 bp_arm I=V(bp_h)>0.5 ? 100*min(1,(1-V(bp_arm))*50) : -200*min(1,V(bp_arm)*50)
+Bno bp_no 0 V=V(bp_arm)-0.95
+Bnc bp_nc 0 V=0.05-V(bp_arm)
+Sno 1 3 bp_no 0 CONTACT
+Snc 1 4 bp_nc 0 CONTACT
+.model PULL SW(Ron=1 Roff=1e9 Vt=2.125 Vh=1.625)
+.model CONTACT SW(Ron=0.1 Roff=1e8 Vt=0 Vh=0.01)
+.ends
+
+* --- Buzzer with its own drive, Multicomp Pro ABI-009-RC: 6 VDC rated, sounds from 4 to 8 V, 30 mA max. at 6 V, 2300 +/-300 Hz. The most it
+* draws is taken for what it draws, evenly with the volts. Pin 1 is the plus.
+.subckt BUZZER_ABI009 1 2
+R1 1 2 200
+Btone bp_tone 0 V=V(1,2)>4 ? 2300 : 0
+.ends
+
+* --- DC motor, Mabuchi RE-140RA-18100 with nothing on its shaft: at 3 V 10900 r/min and 0.16 A free, 2.04 A held still. From those, R = 3/2.04 and
+* the volts per rad/s = (3 - 0.16 R)/1141.5. How long it takes to come up to speed is not in the sheet: 0.1 s is
+* assumed (5596 = 1/(0.1 (2.4218e-3/R + 0.16/1141.5))).
+.subckt MOTOR_RE140RA 1 2
+R1 1 a 1.4706
+Vi a b 0
+Be b 2 V=2.4218e-3*V(w)
+Cw w 0 1
+Bw 0 w I=(I(Vi)-0.16*V(w)/1141.5)*5596
+Brpm bp_rpm 0 V=V(w)*9.5493
+.ends
+
+* --- Fuse, Littelfuse 0451.500 (NANO2, fast-acting, 0.5 A): 0.42 ohm cold, melts at 0.0795 A2s; holds 4 h at 100 % and opens within 5 s at 200 %.
+* It warms by I2t and loses it at the rate that lets it hold 150 % for ever: that is assumed, between the two the sheet gives. It stays open.
+.subckt FUSE_0451_500 1 2
+Rf 1 a 0.42
+Vi a b 0
+Cx x 0 1
+Bx 0 x I=V(x)<1 ? I(Vi)*I(Vi)/0.0795-V(x)*7.075 : (2-V(x))*200
+Bo bp_open 0 V=V(x)>1.2 ? 1 : 0
+Bn n 0 V=1.2-V(x)
+Sf b 2 n 0 LINK
+.model LINK SW(Ron=1m Roff=1e9 Vt=0 Vh=0.05)
+.ends

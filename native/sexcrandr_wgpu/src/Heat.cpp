@@ -257,7 +257,7 @@ bool CopperMap::now(const Json& said) {
     for (auto& [ref, level] : lights) {
         const auto v = lit.find(ref);
         if (v == lit.end() || !v->is_number()) continue;
-        const float to = std::clamp(v->get<float>(), 0.0f, 1.0f);
+        const float to = std::clamp(v->get<float>(), -float(Fault), 1.0f); // (below 0: what it says, as a mark does)
         if (std::fabs(to - level) < kSeen && (to > 0.0f) == (level > 0.0f)) continue;
         level = to;
         changed = true;
@@ -509,7 +509,10 @@ void HeatLayer::prepare(const WgpuContext& ctx, const sexcrandr::SceneManifest& 
                 }
             } else {
                 data.insert(data.end(), told.copper.faces.begin(), told.copper.faces.end());
-                for (float v : told.grid) data.push_back(v >= kLamps ? kLamp + 0.999f * *told.bright[size_t(v - kLamps)] : v);
+                for (float v : told.grid) {
+                    const float l = v >= kLamps ? *told.bright[size_t(v - kLamps)] : 0.0f;
+                    data.push_back(v < kLamps ? v : l < 0.0f ? -l : kLamp + 0.999f * l);
+                }
             }
         }
         FieldUbo& of = u.of[which];

@@ -272,6 +272,23 @@ desktop. The web and the phones do not show it.
 
 The first four are taken for other makers' parts too, and there they are assumptions. Contacts do not bounce here; a real one does (B3F: 5 ms max.).
 
+### Parts that answer
+
+What a part does with its current is told by its model, by a node inside its `.subckt` (`acts::answers`): `bp_arm` (a relay's armature, 0 to 1), `bp_tone`
+(Hz), `bp_rpm`, `bp_open` (1: a fuse has melted). Any model can have one. The bar says it in words, a melted fuse is drawn in the colour of a fault, and
+a tone is played at its pitch, one at a time, as loud as the notifications are set (Linux by `paplay` or `aplay`, Windows; not on a Mac yet).
+`deploy/skills/kicad-sim/references/answering.lib` has the models, each with its source:
+
+| Part | From its maker | Checked in ngspice | Assumed |
+|---|---|---|---|
+| LEDs: Stanley EFR5365S red, FY3863X yellow, OptoSupply OSUB3131P blue, OSWT5111A white | the diode law with a series resistance, fitted to measured points (Bee Technologies' device modeling reports) | at most 25 mV off the points | blue below 1 mA; white was measured at 40 °C |
+| Omron G5LE-1 DC5 | coil 63 Ω, operates at 75 %, releases at 10 %, 10 ms and 5 ms at most, 100 mΩ, 100 MΩ (K100-E1-06) | pulls in 9.5 ms after 5 V | the limits stand for the values; no coil inductance |
+| Multicomp Pro ABI-009-RC | 6 V, 4 to 8 V, 30 mA at most, 2300 ± 300 Hz | sounds from 4 V | draws its most, evenly with the volts |
+| Mabuchi RE-140RA-18100 | 3 V: 10900 r/min and 0.16 A free, 2.04 A held still | 10900 r/min, 0.160 A | 0.1 s to come up to speed; nothing on its shaft |
+| Littelfuse 0451.500 | 0.42 Ω, melts at 0.0795 A²s, holds 100 % for 4 h, opens within 5 s at 200 % | 3.4 A opens it in 7 ms | 150 % is the most it holds for ever |
+
+A melted fuse stays open until the page is closed and opened again. A case keeps its model files' text, so it can be worked after its project has moved.
+
 ### A fault, a step at a time
 
 Each case with a fault has `steps` in its row (`cases::steps`): the healthy board, the volts the fault leaves, the current it draws, what passes a

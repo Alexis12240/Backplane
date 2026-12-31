@@ -289,6 +289,63 @@ fn spawn_playback(vol: u8) {
     }
 }
 
+/// The tone of a sounder that is worked on the 3D page, Hz: it goes on until another call. None: silence. It is as loud as the notifications are set.
+pub fn tone(hz: Option<u32>) {
+    static ON: Mutex<Option<u32>> = Mutex::new(None);
+    let mut on = ON.lock().unwrap();
+    let hz = hz.filter(|h| (20..=20_000).contains(h) && volume() > 0);
+    if *on == hz { return }
+    *on = hz;
+    hum(hz.map(|h| tone_wav(h, volume())));
+}
+/// A second of a tone, a whole number of its waves, so that it goes round without a click. A sounder's plate gives its odd harmonics too: a third of the
+/// third is an illustration, the pitch is the part's.
+fn tone_wav(hz: u32, vol: u8) -> Vec<u8> {
+    const RATE: u32 = 44_100;
+    let gain = 0.2 * volume_gain(vol) * i16::MAX as f32;
+    let mut out = Vec::with_capacity(44 + 2 * RATE as usize);
+    out.extend(b"RIFF"); out.extend((36 + 2 * RATE).to_le_bytes()); out.extend(b"WAVEfmt "); // i18n-ok: WAV header
+    out.extend(16u32.to_le_bytes()); out.extend(1u16.to_le_bytes()); out.extend(1u16.to_le_bytes());
+    out.extend(RATE.to_le_bytes()); out.extend((2 * RATE).to_le_bytes()); out.extend(2u16.to_le_bytes()); out.extend(16u16.to_le_bytes());
+    out.extend(b"data"); out.extend((2 * RATE).to_le_bytes()); // i18n-ok: WAV header
+    for i in 0..RATE {
+        let at = std::f32::consts::TAU * ((i as u64 * hz as u64) % RATE as u64) as f32 / RATE as f32;
+        let third = if hz * 3 < RATE / 2 { (3.0 * at).sin() / 3.0 } else { 0.0 };
+        out.extend((((at.sin() + third) * gain) as i16).to_le_bytes());
+    }
+    out
+}
+#[cfg(target_os = "windows")]
+fn hum(wav: Option<Vec<u8>>) {
+    const LOOPED: u32 = 0x0001 | 0x0002 | 0x0004 | 0x0008; // SND_ASYNC, SND_NODEFAULT, SND_MEMORY, SND_LOOP
+    #[link(name = "winmm")]
+    unsafe extern "system" { fn PlaySoundW(psz_sound: *const u8, hmod: *mut core::ffi::c_void, fdw_sound: u32) -> i32; }
+    // (what plays is read while it plays: it is dropped once the next has taken its place)
+    static PLAYS: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+    let mut plays = PLAYS.lock().unwrap();
+    unsafe { PlaySoundW(wav.as_ref().map_or(core::ptr::null(), |w| w.as_ptr()), core::ptr::null_mut(), if wav.is_some() { LOOPED } else { 0 }); }
+    *plays = wav;
+}
+#[cfg(not(target_os = "windows"))]
+fn hum(wav: Option<Vec<u8>>) {
+    use std::io::Write;
+    // the player is given the tone for as long as it is on, and ends with its input
+    static PLAYS: Mutex<Option<std::process::Child>> = Mutex::new(None);
+    let mut plays = PLAYS.lock().unwrap();
+    if let Some(mut c) = plays.take() { let _ = c.kill(); let _ = c.wait(); }
+    let Some(wav) = wav else { return };
+    #[cfg(target_os = "macos")]
+    let players: &[(&str, &[&str])] = &[];
+    #[cfg(not(target_os = "macos"))]
+    let players: &[(&str, &[&str])] = &[("paplay", &["--raw", "--rate=44100", "--channels=1", "--format=s16le", "--latency-msec=60"]), ("aplay", &["-q", "-t", "raw", "-r", "44100", "-c", "1", "-f", "S16_LE", "-B", "60000"])]; // i18n-ok: players' arguments
+    for (prog, args) in players {
+        let Ok(mut c) = std::process::Command::new(prog).args(*args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() else { continue };
+        if let Some(mut to) = c.stdin.take() { std::thread::spawn(move || while to.write_all(&wav[44..]).is_ok() {}); }
+        *plays = Some(c);
+        return;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

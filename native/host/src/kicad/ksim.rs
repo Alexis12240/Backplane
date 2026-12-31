@@ -27,7 +27,7 @@ pub const OPS: &[(&str, bool, &str, &str)] = &[
         "assign a model as KiCad's dialog would: a built-in device with its parameters, a library file's .subckt or .model with a pin map {pin number: node} (by name when the names match, else by order, answered), or raw SPICE"),
     ("exclude", true, "{exclude: refs | group | {ref|lib|value: pattern}}", "exclude from simulation: references, a group (connectors, mounting_holes, test_points, fiducials, mechanical, jumpers), \"no_model\" (every part of those groups that has no model), or a pattern; answers the parts it took"),
     ("include", true, "{include: refs | ...}", "the reverse of exclude"),
-    ("import", true, "{import: {file | text, url, licence?, as?}, to?: refs, name?, pins?}", "keep a fetched model file in the project's sim/models/ with its source URL and licence line, answer its .subckt/.model names and nodes, and assign it to `to`"),
+    ("import", true, "{import: {file | text, url, licence?, as?}, to?: refs, name?, pins?}", "`file: \"answering.lib\"` is the skill's own: LED_RED, LED_YELLOW, LED_BLUE, LED_WHITE, RELAY_G5LE_DC5, BUZZER_ABI009, MOTOR_RE140RA and FUSE_0451_500, from their makers' numbers. Else keep a fetched model file in the project's sim/models/ with its source URL and licence line, answer its .subckt/.model names and nodes, and assign it to `to`"),
     ("source", true, "{source: {type: dc|sin|pulse|pwl|exp|am|sffm, current?, ref?, pos, neg?, value?, params?, ac?, at?, bom?}}", "add a source symbol (Simulation_SPICE) between two nets, out of the BOM and off the board (bom: true keeps it in); neg defaults to GND"),
     ("probe", true, "{probe: signals | {pin: \"R1.2\", name}}", "name what to read: signals join the saved analysis' traces and this call's runs; a pin gets a net label first"),
     ("analysis", true, "{analysis: \".ac dec 20 1 1meg\", signals?, tab?} | {analysis: true}", "save the analysis with the design (what the person's Simulator opens with); true reads what is saved"),
@@ -66,6 +66,9 @@ impl std::fmt::Debug for Stop { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -
 struct Running { stop: Option<Stop>, msg: Option<Value> }
 impl Drop for Running { fn drop(&mut self) { if let (Some(f), Some(m)) = (&self.stop, self.msg.take()) { (f.0)(m) } } }
 
+/// Parts that answer where a person sees or hears it, with their sources: LEDs by colour, a relay, a buzzer, a motor, a fuse.
+const ANSWERING: &str = "answering.lib";
+fn answering() -> &'static str { bp_bundled::BUNDLED_FILES.iter().find(|f| f.0 == "skills/kicad-sim/references/answering.lib").map_or("", |f| f.1) }
 const BUSY: &str = "a simulation of this project is running (the person's, or another agent's): this one was not started. Ask again when it ends";
 /// How long one request waits for a run before asking again (the API serves one request at a time), and what a run gets when none is given.
 /// How long one request waits for a run (the project's other requests wait behind it on the same connection, so not long).
@@ -592,7 +595,7 @@ impl Sim<'_> {
                 "pads": flow.iter().map(|(p, n, i)| json!([p, n, keep.iter().map(|k| kw::round_sig(i[*k], 5)).collect::<Vec<_>>()])).collect::<Vec<_>>()});
         }
         cases::readable(&case)?;
-        if !acts.is_empty() { case["live"] = acts::kept(s(&nl, "netlist"), &acts, &pins, &hanging, &metered, &nodes, &taps) }
+        if !acts.is_empty() { case["live"] = acts::kept(&acts::whole(s(&nl, "netlist"), |f| std::fs::read(self.ctx.project_dir.join(f)).ok().map(|t| String::from_utf8_lossy(&t).into_owned())), &acts, &pins, &hanging, &metered, &nodes, &taps) }
         let mut out = json!({"case": case});
         let mut warnings: Vec<String> = unknown;
         if !floats.is_empty() { warnings.push(format!("nothing draws current on {}: those volts are the models' leakage and not the circuit's. Behind a part that blocks, the net floats to whatever leaks most; give the parts on it the leakage of their datasheets (a capacitor's as a resistor) and run the case again before you report it", floats.join(", "))) }
@@ -643,8 +646,12 @@ impl Sim<'_> {
                 if refs.is_empty() { return Ok(json!({(if v == "exclude" { "excluded" } else { "included" }): [], "note": "no part matches"})) }
                 self.assign(json!({"references": refs, "exclude_from_sim": v == "exclude"})).await?;
                 Ok(json!({(if v == "exclude" { "excluded" } else { "included" }): list(&refs, 40)})) }
-            "import" => { let i = &op["import"];
+            "import" => { let mut i = op["import"].clone();
+                if i["file"] == ANSWERING && !self.ctx.project_dir.join(ANSWERING).exists() { for (k, v) in [("url", "Backplane, kicad-sim references/answering.lib (its sources are in it)"), ("licence", "MIT")] { if s(&i, k).is_empty() { i[k] = json!(v) } } }
+                let i = &i;
                 let text = match (i["text"].as_str(), i["file"].as_str()) { (Some(t), _) => t.to_string(),
+                    // the parts that come with the skill, unless the project has a file of that name
+                    (None, Some(f)) if f == ANSWERING && !self.ctx.project_dir.join(f).exists() => answering().to_string(),
                     (None, Some(f)) => { let p = if Path::new(f).is_absolute() { PathBuf::from(f) } else { self.ctx.project_dir.join(f) };
                         if p.metadata().map_or(0, |m| m.len()) > 8 << 20 { return Err(format!("{f} is over 8 MB: not a model file (an archive? unpack it and give the .lib inside)")) }
                         String::from_utf8_lossy(&std::fs::read(&p).map_err(|e| format!("cannot read {}: {e}", p.display()))?).into_owned() }
@@ -907,6 +914,8 @@ fn acts_of(all: &Value, b: &super::formal::extract::Pcb, placed: &[(String, [(St
             _ => {}
         }
     }
+    // (as a person looks for them: SW2 before SW10)
+    out.sort_by_key(|a: &acts::Act| { let n = a.part.trim_end_matches(|c: char| c.is_ascii_digit()).len(); (a.part[..n].to_string(), a.part[n..].parse::<u64>().unwrap_or(0)) });
     for (d, [a, _]) in placed.iter().filter(|p| acts::sourced(&p.0)) { let r = of(&a.0); if !out.iter().any(|x: &acts::Act| x.part == r) { out.push(acts::plug(&r, d)) } }
     (out, unknown)
 }
