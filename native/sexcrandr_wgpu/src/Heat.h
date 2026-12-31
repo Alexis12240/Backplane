@@ -73,6 +73,7 @@ struct CopperMap {
         bool back = false;
         uint32_t wide = 0, tall = 0;   // dots; the width is a multiple of 16
         float level = 0.0f;            // how bright its dots are, 0 to 1
+        bool fresh = false;            // another picture than the last one drawn
         std::vector<uint8_t> dots;     // row after row, eight to a byte, the leftmost the highest bit; none: it is dark
     };
     std::map<std::string, Screen> screens;
@@ -111,6 +112,8 @@ class HeatLayer {
     bool works() const { return !mNow.copper.acts.empty(); }
     bool worked(const std::string& ref) const { const auto& a = mNow.copper.acts; return std::find(a.begin(), a.end(), ref) != a.end(); }
     bool now(const Json& said) { if (!mNow.copper.now(said)) return false; mFresh = false; return true; }
+    // The displays with another picture since this was last asked, each its corner and two sides, mm on the board.
+    std::vector<std::array<float, 6>> newPictures();
     void setSmoke(bool on) { mSmoke = on; }
     void sceneChanged() { mNow.placed = mWas.placed = false; }
 

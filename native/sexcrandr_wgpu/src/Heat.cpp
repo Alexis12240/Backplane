@@ -1,5 +1,6 @@
 #include "Heat.h"
 
+#include <utility>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -281,11 +282,20 @@ bool CopperMap::now(const Json& said) {
         if (dots.size() != size_t(screen.wide / 8) * screen.tall) dots.clear();
         const float level = std::clamp(v->value("level", 0.0f), 0.0f, 1.0f);
         if (dots == screen.dots && std::fabs(level - screen.level) < kSeen) continue;
+        screen.fresh = true;
         screen.dots = std::move(dots);
         screen.level = level;
         changed = true;
     }
     return changed || copper;
+}
+
+std::vector<std::array<float, 6>> HeatLayer::newPictures() {
+    std::vector<std::array<float, 6>> out;
+    for (auto& [ref, s] : mNow.copper.screens) {
+        if (std::exchange(s.fresh, false)) out.push_back({s.at[0], s.at[1], s.across[0], s.across[1], s.down[0], s.down[1]});
+    }
+    return out;
 }
 
 float HeatFilm::played(double s) const {

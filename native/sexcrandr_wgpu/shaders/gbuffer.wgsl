@@ -232,6 +232,8 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
 
     if (role == 4 && p.x > uFrame.wipe.w) { discard; }
 
+    stepAcross = dpdx(in.worldPos);
+    stepDown = dpdy(in.worldPos);
     var N = normalize(in.worldNormal);
     if (!frontFacing) { N = -N; }
     var T = normalize(in.worldTangent.xyz - N * dot(in.worldTangent.xyz, N));

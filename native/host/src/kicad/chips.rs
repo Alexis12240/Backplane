@@ -196,8 +196,8 @@ fn code(a: &Avr, port: usize, bit: u8) -> f64 { let on = |v: [u8; 3]| v[port] >>
 // ---- on the board
 
 /// Where the picture is on the screens whose footprint is known, from its pads 1 and 8: the footprint, how far apart those are, and the glass's left, top,
-/// right and bottom from pad 1, mm, as KiCad's footprint draws it.
-const GLASS: [(&str, f64, [f64; 4]); 2] = [("Adafruit_SSD1306", 17.78, [-5.588, 5.588, 23.368, 20.066]), ("Adafruit_SSD1306_No_Mounting_Holes", 17.78, [-5.588, 5.588, 23.368, 20.066])];
+/// right and bottom from pad 1, mm, as its 3D model in KiCad's library has it.
+const GLASS: [(&str, f64, [f64; 4]); 2] = [("Adafruit_SSD1306", 17.78, [-5.2, 6.2, 21.98, 19.68]), ("Adafruit_SSD1306_No_Mounting_Holes", 17.78, [-5.2, 6.2, 21.98, 19.68])];
 /// `{ref, at: [x, y], across: [x, y], down: [x, y], back, wide, tall}`: the corner its picture begins at and its two sides, mm on the board.
 pub fn screens(b: &super::formal::extract::Pcb, case: &Value) -> Vec<Value> {
     case["live"]["chips"].as_array().into_iter().flatten().filter(|c| c["address"].is_u64()).filter_map(|c| {

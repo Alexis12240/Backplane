@@ -328,7 +328,7 @@ only one so far). A 128 x 64 display with an SSD1306 on its SDA and SCL is `SCRE
   emulator, over 200,000 random instructions; where the two differ the manual was followed. Not there: the watchdog, writing the flash, what the serial port
   receives, input capture, answering as a slave on the bus.
 - ngspice and the chip go together (`chips.rs`): at each step ngspice says the volts of the pins and how far it means to go, the chip runs that far, and the step is
-  cut to end where a pin of it changes. Changes closer than 2 µs are one. A pin is a resistor to the supply or to ground, so what hangs on it loads it.
+  cut to end where a pin of it changes. Changes closer than 2 µs are one. The volts and amps on the page are the mean since the picture before, as a meter reads PWM. A pin is a resistor to the supply or to ground, so what hangs on it loads it.
 - A pin hears high over 0.6 of the supply and low under 0.3, and between them what it heard before. The chip starts 65 ms after its supply passes 2.7 V, and forgets when it goes.
 - The bus is not worked wave by wave: a byte takes its time, needs both wires held up, and reaches the display on the same two nets.
   The display understands the SSD1306's commands but for scrolling by itself, and shows nothing until its charge pump and its panel are turned on, as the real one.

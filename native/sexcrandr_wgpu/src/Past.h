@@ -3,7 +3,9 @@
 #include "VecMath.h"
 #include "WgpuContext.h"
 
+#include <array>
 #include <filesystem>
+#include <vector>
 
 namespace sexcrandr::wgpu_app {
 
@@ -14,6 +16,8 @@ class Past {
         Mat4 fromNow; // the last sample's screen to the world
         Mat4 now;     // the world to the screen, without the samples' offsets
         uint32_t samples = 1;
+        Mat4 onBoard{};                              // the world to the board, m
+        std::vector<std::array<float, 6>> begun{};   // displays that show another picture than before: corner and two sides, mm on it
     };
     // The light of `now` (`width` x `height`, linear) joined with what the pictures before knew. It is kept for the next.
     WGPUTextureView join(const WgpuContext& ctx, WGPUCommandEncoder enc, const std::filesystem::path& shaders, WGPUSampler smooth,

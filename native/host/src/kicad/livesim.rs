@@ -198,7 +198,9 @@ fn shown(what: &str, n: f64) -> f64 { match what { "open" if n > 0.5 => -3.0, "a
 fn told(case: &Value, seq: u64, v: &Value) -> Value {
     if v["error"].is_string() || v["over"] == true { let mut v = v.clone(); v["seq"] = json!(seq); return v }
     let (now, mean) = (at(case, &v["y"]), at(case, &v["mean"]));
-    let parts: serde_json::Map<String, Value> = super::cases::refs(&now).into_iter().map(|r| { let a = super::cases::amps(&now, &r); (r, json!(sig(a))) }).collect();
+    // (a pin that a program switches is read as a meter would, by its mean: the instant says on or off by chance)
+    let read = if v["chips"].as_object().is_some_and(|c| !c.is_empty()) { &mean } else { &now };
+    let parts: serde_json::Map<String, Value> = super::cases::refs(read).into_iter().map(|r| { let a = super::cases::amps(read, &r); (r, json!(sig(a))) }).collect();
     let lights: serde_json::Map<String, Value> = super::cases_run::lit(&mean).into_iter().map(|(r, l)| (r, json!(sig(l)))).collect();
     let mut lights = lights;
     let mut answers = serde_json::Map::new();
@@ -247,7 +249,7 @@ fn told(case: &Value, seq: u64, v: &Value) -> Value {
         answers.insert(r.clone(), c);
     }
     let lamps: Vec<&Value> = case["lamps"].as_array().into_iter().flatten().map(|l| &l["ref"]).collect();
-    json!({"screens": screens, "answers": answers, "lamps": lamps, "seq": seq, "t": v["t"], "pace": v["pace"], "nets": now["nets"], "parts": parts, "lights": lights})
+    json!({"screens": screens, "answers": answers, "lamps": lamps, "seq": seq, "t": v["t"], "pace": v["pace"], "nets": read["nets"], "parts": parts, "lights": lights})
 }
 
 /// Starts the circuit of a case in place of the one that ran in its project.
