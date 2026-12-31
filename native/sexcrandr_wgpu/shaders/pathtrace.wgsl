@@ -196,6 +196,21 @@ fn copperAt(tri : BvhTri, u : f32, v : f32) -> bool {
 
 var<private> shadowTint : vec3<f32>; // what an any-hit ray lost to the clear bodies on its way
 
+// Whether a ray goes on through a triangle it meets: one that is not shown, is cut out there, or, for a shadow, is clear.
+fn passes(tri : BvhTri, u : f32, v : f32, hidden : u32, anyHit : bool) -> bool {
+    if (((hidden >> tri.role) & 1u) != 0u) { return true; }
+    if (uPt.clipMin.w > 0.5 && tri.role < 2u && !copperAt(tri, u, v)) { return true; }
+    // as gbuffer.wgsl leaves it out
+    if (tri.clear > 1.5) { return bvhMats[tri.matIdx].baseColor.a * markingAt(tri, u, v).a < 0.08; }
+    if (anyHit && tri.clear > 0.5) {
+        // A lamp's lens or a glass bead colours a shadow, it does not cast a black one.
+        shadowTint *= 0.94 * sqrt(max(bvhMats[tri.matIdx].baseColor.rgb, vec3<f32>(0.02)));
+        return true;
+    }
+    return false;
+}
+
+// `meet`, the search itself, is in tree.wgsl for any card and in rays.wgsl for one with ray tracing cores.
 fn traceScene(orig : vec3<f32>, dir : vec3<f32>, tMin : f32, tMax : f32, includeFloor : bool, anyHit : bool) -> HitInfo {
     var best : HitInfo;
     best.hit = false;
@@ -247,66 +262,8 @@ fn traceScene(orig : vec3<f32>, dir : vec3<f32>, tMin : f32, tMax : f32, include
         return best;
     }
 
-    // Keep the near child in a register. Only push deferred siblings.
-    // The SAH builder caps the maximum number of splits at 32.
-    var stack : array<u32, 32>;
-    var sp = 0u;
-    var current = 0u;
-    loop {
-        let node = bvhNodes[current];
-        if (node.count > 0u) {
-            let first = node.leftOrFirst;
-            let last = first + node.count;
-            for (var i = first; i < last; i = i + 1u) {
-                let tri = readTriangle(i);
-                let h = cross(dir, tri.e2);
-                let a = dot(tri.e1, h);
-                if (abs(a) < 1e-11) { continue; }
-                let f = 1.0 / a;
-                let s = orig - tri.v0;
-                let u = f * dot(s, h);
-                if (u < 0.0 || u > 1.0) { continue; }
-                let q = cross(s, tri.e1);
-                let v = f * dot(dir, q);
-                if (v < 0.0 || u + v > 1.0) { continue; }
-                let t = f * dot(tri.e2, q);
-                if (t > tNear && t < min(best.t, tFar)) {
-                    if (((hidden >> tri.role) & 1u) != 0u) { continue; }
-                    if (uPt.clipMin.w > 0.5 && tri.role < 2u && !copperAt(tri, u, v)) { continue; }
-                    // as gbuffer.wgsl leaves it out
-                    if (tri.clear > 1.5) { if (bvhMats[tri.matIdx].baseColor.a * markingAt(tri, u, v).a < 0.08) { continue; } }
-                    else if (anyHit && tri.clear > 0.5) {
-                        // A lamp's lens or a glass bead colours a shadow, it does not cast a black one.
-                        shadowTint *= 0.94 * sqrt(max(bvhMats[tri.matIdx].baseColor.rgb, vec3<f32>(0.02)));
-                        continue;
-                    }
-                    best.hit = true;
-                    if (anyHit) { return best; }
-                    best.t = t;
-                    best.triIdx = i;
-                    best.u = u;
-                    best.v = v;
-                    best.isFloor = false;
-                }
-            }
-        } else {
-            let leftIdx = node.leftOrFirst;
-            let rightIdx = leftIdx + 1u;
-            let tL = intersectAabb(orig, invDir, bvhNodes[leftIdx].bmin, bvhNodes[leftIdx].bmax, tNear, min(best.t, tFar));
-            let tR = intersectAabb(orig, invDir, bvhNodes[rightIdx].bmin, bvhNodes[rightIdx].bmax, tNear, min(best.t, tFar));
-            if (min(tL, tR) < 1e29) {
-                current = select(rightIdx, leftIdx, tL <= tR);
-                if (max(tL, tR) < 1e29) {
-                    stack[sp] = select(leftIdx, rightIdx, tL <= tR);
-                    sp++;
-                }
-                continue;
-            }
-        }
-        if (sp == 0u) { break; }
-        sp--;
-        current = stack[sp];
-    }
+    meet(&best, orig, dir, tNear, tFar, hidden, anyHit);
+    if (anyHit && best.hit) { return best; }
     // The first thing met is the inside of a body, so the ray came into it through the cut.
     if (best.hit && !best.isFloor && dot(enter, enter) > 0.5) {
         let tri = readTriangle(best.triIdx);

@@ -43,7 +43,7 @@ fn joined(c : vec3<f32>) -> vec3<f32> { return vec3<f32>(c.x + c.y - c.z, c.x + 
 fn screen(clip : vec4<f32>) -> vec2<f32> { return vec2<f32>(0.5, 0.5) + vec2<f32>(0.5, -0.5) * clip.xy / clip.w; }
 
 // Catmull-Rom in five looks: looked up again and again, a picture read the plain way goes soft.
-fn pastAt(uv : vec2<f32>) -> vec3<f32> {
+fn pastAt(tex : texture_2d<f32>, uv : vec2<f32>) -> vec3<f32> {
     let at = uv * u.size;
     let mid = floor(at - 0.5) + 0.5;
     let f = at - mid;
@@ -55,13 +55,49 @@ fn pastAt(uv : vec2<f32>) -> vec3<f32> {
     let p0 = (mid - 1.0) / u.size;
     let p3 = (mid + 2.0) / u.size;
     let p12 = (mid + w2 / w12) / u.size;
-    var sum = textureSampleLevel(tPast, smooth_, p12, 0.0).rgb * (w12.x * w12.y);
-    sum += textureSampleLevel(tPast, smooth_, vec2<f32>(p12.x, p0.y), 0.0).rgb * (w12.x * w0.y);
-    sum += textureSampleLevel(tPast, smooth_, vec2<f32>(p0.x, p12.y), 0.0).rgb * (w0.x * w12.y);
-    sum += textureSampleLevel(tPast, smooth_, vec2<f32>(p3.x, p12.y), 0.0).rgb * (w3.x * w12.y);
-    sum += textureSampleLevel(tPast, smooth_, vec2<f32>(p12.x, p3.y), 0.0).rgb * (w12.x * w3.y);
+    var sum = textureSampleLevel(tex, smooth_, p12, 0.0).rgb * (w12.x * w12.y);
+    sum += textureSampleLevel(tex, smooth_, vec2<f32>(p12.x, p0.y), 0.0).rgb * (w12.x * w0.y);
+    sum += textureSampleLevel(tex, smooth_, vec2<f32>(p0.x, p12.y), 0.0).rgb * (w0.x * w12.y);
+    sum += textureSampleLevel(tex, smooth_, vec2<f32>(p3.x, p12.y), 0.0).rgb * (w3.x * w12.y);
+    sum += textureSampleLevel(tex, smooth_, vec2<f32>(p12.x, p3.y), 0.0).rgb * (w12.x * w3.y);
     let total = w12.x * w12.y + w12.x * (w0.y + w3.y) + w12.y * (w0.x + w3.x);
-    return max(sum / total, vec3<f32>(0.0));
+    return sum / total;
+}
+
+// Where the point of a pixel was in the picture before: xy, how far away it is now, and from how many samples it was, 0 where it is new.
+fn found(at : vec2<f32>, near : vec2<i32>, nearest : f32) -> vec4<f32> {
+    let hi = vec2<i32>(u.size) - 1;
+    let uvNear = (vec2<f32>(near) + 0.5) / u.size;
+    let point = u.fromNow * vec4<f32>(uvNear.x * 2.0 - 1.0, 1.0 - 2.0 * uvNear.y, min(nearest, 0.99999), 1.0);
+    let world = vec4<f32>(point.xyz / point.w, 1.0);
+    let clipNow = u.now * world;
+    let clipPast = u.past * world;
+
+    let anew = vec4<f32>(0.0, 0.0, clipNow.w, 0.0);
+    if (u.known < 0.5 || clipPast.w <= 0.0) { return anew; }
+    // Numbers one over the other cannot be read: a display's new picture has nothing of the one before.
+    let spot = (u.onBoard * world).xyz * 1000.0;
+    for (var i = 0; i < 4; i++) {
+        let a = u.begun[i][0];
+        let b = u.begun[i][1];
+        if (b.z < 0.5) { break; }
+        let q = vec2<f32>(dot(spot.xz - a.xy, a.zw) / dot(a.zw, a.zw), dot(spot.xz - a.xy, b.xy) / dot(b.xy, b.xy));
+        if (all(q > vec2<f32>(0.0)) && all(q < vec2<f32>(1.0))) { return anew; }
+    }
+    let uv = at / u.size + screen(clipPast) - screen(clipNow);
+    if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) { return anew; }
+
+    // Was this point seen then? One of the four around it must be as far away as it was.
+    let corner = vec2<i32>(floor(uv * u.size - 0.5));
+    var off = 1.0;
+    var held = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let was = textureLoad(tPastFar, clamp(corner + vec2<i32>(i & 1, i >> 1u), vec2<i32>(0), hi), 0).xy;
+        let d = abs(was.x - clipPast.w) / clipPast.w;
+        if (d < off) { off = d; held = was.y; }
+    }
+    if (off > 0.008) { return anew; }
+    return vec4<f32>(uv, clipNow.w, held);
 }
 
 @fragment
@@ -87,47 +123,61 @@ fn fs_main(@builtin(position) at : vec4<f32>) -> Out {
     }
     let wide = sqrt(max(square - mean * mean, vec3<f32>(0.0)));
 
-    let uvNear = (vec2<f32>(near) + 0.5) / u.size;
-    let point = u.fromNow * vec4<f32>(uvNear.x * 2.0 - 1.0, 1.0 - 2.0 * uvNear.y, min(nearest, 0.99999), 1.0);
-    let world = vec4<f32>(point.xyz / point.w, 1.0);
-    let clipNow = u.now * world;
-    let clipPast = u.past * world;
-
+    let was = found(at.xy, near, nearest);
     var out : Out;
     out.light = own;
-    out.far = vec2<f32>(clipNow.w, u.samples);
-    if (u.known < 0.5 || clipPast.w <= 0.0) { return out; }
-    // Numbers one over the other cannot be read: a display's new picture has nothing of the one before.
-    let spot = (u.onBoard * world).xyz * 1000.0;
-    for (var i = 0; i < 4; i++) {
-        let a = u.begun[i][0];
-        let b = u.begun[i][1];
-        if (b.z < 0.5) { break; }
-        let q = vec2<f32>(dot(spot.xz - a.xy, a.zw) / dot(a.zw, a.zw), dot(spot.xz - a.xy, b.xy) / dot(b.xy, b.xy));
-        if (all(q > vec2<f32>(0.0)) && all(q < vec2<f32>(1.0))) { return out; }
-    }
-    let uv = at.xy / u.size + screen(clipPast) - screen(clipNow);
-    if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) { return out; }
+    out.far = vec2<f32>(was.z, u.samples);
+    if (was.w == 0.0) { return out; }
 
-    // Was this point seen then? One of the four around it must be as far away as it was.
-    let corner = vec2<i32>(floor(uv * u.size - 0.5));
-    var off = 1.0;
-    var held = 0.0;
-    for (var i = 0; i < 4; i++) {
-        let was = textureLoad(tPastFar, clamp(corner + vec2<i32>(i & 1, i >> 1u), vec2<i32>(0), hi), 0).xy;
-        let d = abs(was.x - clipPast.w) / clipPast.w;
-        if (d < off) { off = d; held = was.y; }
-    }
-    if (off > 0.008) { return out; }
-
-    let before = split(dim(pastAt(uv)));
+    let before = split(dim(max(pastAt(tPast, was.xy), vec3<f32>(0.0))));
     let room = max(wide * 1.25, vec3<f32>(0.002));
     let away = abs(before - mean) / room;
     let far = max(away.x, max(away.y, away.z));
     let kept = mean + (before - mean) / max(far, 1.0);
-    held = min(held, 28.0);
+    let held = min(was.w, 28.0);
     let light = mix(kept, split(dim(own.rgb)), u.samples / (held + u.samples));
     out.light = vec4<f32>(undim(max(joined(light), vec3<f32>(0.0))), own.a);
-    out.far = vec2<f32>(clipNow.w, held + u.samples);
+    out.far = vec2<f32>(was.z, held + u.samples);
     return out;
 }
+
+// The same for a picture of a traced film, whose grain has been taken out of each picture by itself. What that leaves is soft and
+// differs from one picture to the next, so what is around a pixel is looked at wider, or it would be taken for a change and shimmer.
+@fragment
+fn fs_traced(@builtin(position) at : vec4<f32>) -> Out {
+    let px = vec2<i32>(at.xy);
+    let hi = vec2<i32>(u.size) - 1;
+    let own = textureLoad(tNow, px, 0);
+    var mean = vec3<f32>(0.0);
+    var square = vec3<f32>(0.0);
+    var near = px;
+    var nearest = 2.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let c = split(dim(textureLoad(tNow, clamp(px + vec2<i32>(x, y), vec2<i32>(0), hi), 0).rgb));
+            mean += c / 9.0;
+            square += c * c / 9.0;
+            let q = clamp(px + vec2<i32>(x, y), vec2<i32>(0), hi);
+            let z = textureLoad(tDepth, q, 0);
+            if (z < nearest) { nearest = z; near = q; }
+        }
+    }
+    let was = found(at.xy, near, nearest);
+    var out : Out;
+    out.light = own;
+    out.far = vec2<f32>(was.z, u.samples);
+    if (was.w == 0.0) { return out; }
+    let wide = TRACED_ROOM * sqrt(max(square - mean * mean, vec3<f32>(0.0))) + TRACED_SHIMMER * mean.x + 0.002;
+    let before = split(dim(max(pastAt(tPast, was.xy), vec3<f32>(0.0))));
+    let away = abs(before - mean) / wide;
+    let far = max(away.x, max(away.y, away.z));
+    let kept = mean + (before - mean) / max(far, 1.0);
+    let held = min(was.w, TRACED_HELD * u.samples);
+    let light = mix(kept, split(dim(own.rgb)), u.samples / (held + u.samples));
+    out.light = vec4<f32>(undim(max(joined(light), vec3<f32>(0.0))), own.a);
+    out.far = vec2<f32>(was.z, held + u.samples);
+    return out;
+}
+const TRACED_ROOM : f32 = 1.5;     // in standard deviations
+const TRACED_SHIMMER : f32 = 0.15; // of the light there
+const TRACED_HELD : f32 = 15.0;    // pictures
