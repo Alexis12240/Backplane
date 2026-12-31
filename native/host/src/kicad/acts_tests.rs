@@ -53,12 +53,12 @@ fn the_netlist_that_is_worked() {
 #[test]
 fn what_the_parts_answer() {
     let lib = bp_bundled::BUNDLED_FILES.iter().find(|f| f.0.ends_with("answering.lib")).unwrap().1;
-    let net = ".title x\n.include \"m.lib\"\n.include \"gone.lib\"\nXK1 a b c d 0 RELAY_G5LE_DC5\nX2 a 0 BUZZER_ABI009\nXM1 a 0 MOTOR_RE140RA\nXF1 a b FUSE_0451_500\nXU1 a b OTHER\n.end\n";
+    let net = ".title x\n.include \"m.lib\"\n.include \"gone.lib\"\nXK1 a b c d 0 RELAY_G5LE_DC5\nX2 a 0 BUZZER_ABI009\nXM1 a 0 MOTOR_RE140RA\nXF1 a b FUSE_0451_500\nXU1 a b OTHER\nXU2 a 0 b REG_L7805\n.end\n";
     let all = whole(net, |f| (f == "m.lib").then(|| lib.to_string()));
     assert!(all.contains(".include \"gone.lib\"") && !all.contains("m.lib") && !all.contains("Omron"), "{all}");
     let lines: Vec<String> = all.lines().map(String::from).collect();
     let got: Vec<String> = answers(&lines).into_iter().map(|a| format!("{} {} {}", a.0, a.1, a.2)).collect();
-    assert_eq!(got, ["K1 arm xk1.bp_arm", "X2 tone x2.bp_tone", "M1 rpm xm1.bp_rpm", "F1 open xf1.bp_open"]);
+    assert_eq!(got, ["K1 arm xk1.bp_arm", "X2 tone x2.bp_tone", "M1 rpm xm1.bp_rpm", "F1 open xf1.bp_open", "U2 reg xu2.bp_reg"]);
 }
 
 #[test]
@@ -70,4 +70,16 @@ fn what_is_read_of_it() {
     assert_eq!(v["pads"][1], json!(["SW1.2", "GND", 1, -1.0]));
     assert_eq!(v["lines"].as_array().unwrap().last().unwrap(), ".end");
     assert_eq!(node("Net-(D1-A)"), "Net-_D1-A_");
+}
+
+/// The diodes and transistors of a netlist, with what their models say; those inside a .subckt are its own.
+#[test]
+fn what_a_diode_and_a_transistor_do() {
+    let lines: Vec<String> = [".model Z D( IS = 1n BV=4.875", "+ N=1)", ".model N NPN(Bf=100)", ".model P PNP(Bf=100)", ".model M VDMOS(Vto=2.035 Kp=1)", ".model PM PMOS(VTO=-1.5)", ".subckt S a b", "D9 a b Z", ".ends", "D1 A 0 Z", "Q1 c B 0 N", "QU2 c b VCC P", "M1 d g 0 M", "M2 d g s s PM w=1u", "D2 a b GONE"].map(String::from).to_vec();
+    let got: Vec<_> = devices(&lines).into_iter().map(|d| (d.part, d.is, d.nodes.join(" "), d.k, d.sign)).collect();
+    let want = [("D1", "diode", "a 0", 4.875, 1.0), ("Q1", "bjt", "c b 0", 0.0, 1.0), ("U2", "bjt", "c b vcc", 0.0, -1.0), ("M1", "fet", "d g 0", 2.035, 1.0), ("M2", "fet", "d g s", 1.5, -1.0)];
+    assert_eq!(got, want.map(|(a, b, c, k, s)| (a.to_string(), b, c.to_string(), k, s)));
+    assert_eq!((diode(0.7, 0.01, 0.0), diode(-5.0, 1e-9, 75.0), diode(-5.1, 0.005, 4.875), diode(-5.0, 9e-4, 40.0)), (1.0, 0.0, -1.0, 0.0));
+    assert_eq!((transistor(true, 0.1, 0.75, 0.01, 0.0), transistor(true, 3.0, 0.7, 0.01, 0.0), transistor(false, 0.2, 5.0, 0.1, 2.0), transistor(false, 5.0, 2.5, 0.05, 2.0), transistor(false, 5.0, 0.0, 1e-9, 2.0)), (1.0, 0.5, 1.0, 0.5, 0.0));
+    assert_eq!((number("4.7k"), number("1meg"), number("10.4n"), number("4.931e-13"), number("5mA"), number("x")), (Some(4700.0), Some(1e6), Some(10.4 * 1e-9), Some(4.931e-13), Some(0.005), None));
 }

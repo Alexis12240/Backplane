@@ -174,8 +174,8 @@ fn at(case: &Value, y: &Value) -> Value {
         "pads": l["pads"].as_array().into_iter().flatten().map(|p| json!([p[0], p[1], of(&p[2]) * p[3].as_f64().unwrap_or(1.0)])).collect::<Vec<_>>()})
 }
 /// How the renderer shows a part whose work cannot be seen from outside it, below 0 where a lamp's light is above it: -3 a fault (a fuse that has
-/// melted), -1 at work, 0 at rest.
-fn shown(what: &str, n: f64) -> f64 { match what { "open" if n > 0.5 => -3.0, "arm" if n > 0.5 => -1.0, "tone" if n > 0.0 => -1.0, "rpm" if n.abs() > 1.0 => -1.0, _ => 0.0 } }
+/// melted), -2 past a limit (a regulator that gives no more), -1 at work, 0 at rest.
+fn shown(what: &str, n: f64) -> f64 { match what { "open" if n > 0.5 => -3.0, "arm" if n > 0.5 => -1.0, "tone" if n > 0.0 => -1.0, "rpm" if n.abs() > 1.0 => -1.0, "reg" if n > 1.5 => -2.0, "reg" if n > 0.5 => -1.0, "diode" | "bjt" | "fet" if n != 0.0 => -1.0, _ => 0.0 } }
 /// What the window is told of a picture: the volts of each net, the most amps through each part, and how bright each lamp is. A lamp's light is its
 /// mean since the picture before, as an eye sees one that flickers (the Talbot-Plateau law).
 fn told(case: &Value, seq: u64, v: &Value) -> Value {
@@ -186,8 +186,18 @@ fn told(case: &Value, seq: u64, v: &Value) -> Value {
     let mut lights = lights;
     let mut answers = serde_json::Map::new();
     for a in case["live"]["answers"].as_array().into_iter().flatten() {
-        let (r, what, n) = (a[0].as_str().unwrap_or(""), a[1].as_str().unwrap_or(""), a[2].as_u64().and_then(|i| v["y"][i as usize].as_f64()).unwrap_or(0.0));
-        answers.insert(r.into(), json!({"is": what, "at": sig(n)}));
+        let (r, what) = (a[0].as_str().unwrap_or(""), a[1].as_str().unwrap_or(""));
+        let y = |i: &Value| i.as_u64().and_then(|i| v["y"][i as usize].as_f64()).unwrap_or(0.0);
+        let mut n = y(&a[2]);
+        if a[2].is_array() {
+            // (a lamp is told by its light)
+            if lights.contains_key(r) { continue }
+            let (k, sign, amps) = (a[3].as_f64().unwrap_or(0.0), a[4].as_f64().unwrap_or(1.0), super::cases::amps(&now, r));
+            let (first, low) = (y(&a[2][0]), y(&a[2][a[2].as_array().map_or(0, Vec::len) - 1]));
+            let out = sign * (first - low);
+            n = if what == "diode" { super::acts::diode(out, amps, k) } else { super::acts::transistor(what == "bjt", out, sign * (y(&a[2][1]) - low), amps, k) };
+            answers.insert(r.into(), json!({"is": what, "at": n, "volts": sig(out.abs()), "amps": sig(amps)}));
+        } else { answers.insert(r.into(), json!({"is": what, "at": sig(n)})); }
         lights.insert(r.into(), json!(shown(what, n)));
     }
     json!({"answers": answers, "seq": seq, "t": v["t"], "pace": v["pace"], "nets": now["nets"], "parts": parts, "lights": lights})

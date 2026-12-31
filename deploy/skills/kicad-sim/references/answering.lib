@@ -1,7 +1,8 @@
 * Parts that answer to a current where a person sees or hears it, for a circuit that is worked by hand (docs/kicad-sim.md, "Parts that answer").
 * Each says its source, and what is assumed. A part of another maker has other numbers: change them for its datasheet's.
 * A node called bp_... is what the page shows: bp_arm a relay's armature (0 at rest, 1 pulled in), bp_tone what a sounder sounds at, Hz,
-* bp_rpm a shaft's turns a minute, bp_open 1 for a fuse that has melted.
+* bp_rpm a shaft's turns a minute, bp_open 1 for a fuse that has melted, bp_reg a regulator: 0 its input is too low, 1 it holds its output, 2 it is
+* at its current limit. A diode, a bipolar transistor or a MOSFET with a plain .model needs none: what it does is told from its volts and amps.
 
 * --- LEDs: the diode law with a series resistance, V = N Vt ln(I/Is) + Rs I, fitted by least squares to measured points at 25 C.
 * Red, Stanley EFR5365S (5 mm). Points of 10 uA to 50 mA: Bee Technologies, Device Modeling Report EFR5365S (2005). Worst 25 mV off.
@@ -12,6 +13,10 @@
 .model LED_BLUE D(Is=5.288e-13 N=4.699 Rs=5.462)
 * White, OptoSupply OSWT5111A (5 mm). 0.5 to 50 mA at 40 C: Bee Technologies, Device Modeling Report OSWT5111A. Worst 19 mV off.
 .model LED_WHITE D(Is=1.045e-15 N=3.773 Rs=12.23)
+* Green, true green (InGaN, 525 nm, 5 mm). No maker's table of points was found: the curve is that of ten points one person measured on a LED with no
+* name, 0.44 to 15.5 mA (sci.electronics.design, "Green LED I-V Curve"), worst 16 mV off. At 20 mA it gives 3.21 V; Avago HLMP-HM65 (AV02-1485EN) says 3.2 V
+* typical, 2.8 to 3.8 V. A yellow-green one (GaP, AlInGaP) drops about 2 V: this is not its curve.
+.model LED_GREEN D(Is=4.931e-13 N=4.887 Rs=6.275)
 
 * --- Relay, Omron G5LE-1 DC5 (Cat. No. K100-E1-06): coil 63 ohm, must operate at 75 % of 5 V, must release at 10 %, operate 10 ms max., release
 * 5 ms max., contacts 100 mohm max., insulation 100 Mohm min. The limits are taken as the values. The coil's inductance is not in the sheet: left out.
@@ -62,4 +67,47 @@ Bo bp_open 0 V=V(x)>1.2 ? 1 : 0
 Bn n 0 V=1.2-V(x)
 Sf b 2 n 0 LINK
 .model LINK SW(Ron=1m Roff=1e9 Vt=0 Vh=0.05)
+.ends
+
+* --- Diodes, by the parameters their maker gives (Diodes Incorporated, SPICE models of 1N4148W, 1N4007 and BZX84C5V1, given "as is").
+.model DIODE_1N4148 D(Is=10.4n N=2.07 Rs=51.5m Bv=75 Ibv=1u Cjo=2p M=0.333 Tt=5.76n)
+.model DIODE_1N4007 D(Is=76.9p N=1.45 Rs=42m Bv=1000 Ibv=5u Cjo=26.5p M=0.333 Tt=4.32u)
+* Schottky 1N5819, solved for the most its sheet allows (onsemi 1N5817/D Rev. 11): 0.34 V at 0.1 A, 0.6 V at 1 A, 0.9 V at 3 A. A real one drops less.
+* Its maker's SPICE model (Diodes Incorporated) drops 0.76 V at 1 A, over the limit of the sheet, and is not used. Under 0.1 A it is a guess.
+.model DIODE_1N5819 D(Is=0.0008598 N=2.674 Rs=0.112 Bv=40 Ibv=1m Cjo=203p M=0.333)
+* Zener 5.1 V. The maker's is two diodes and 2.74 V in series; this is the same curve in one: 5.1 V at 5 mA, N 3 and 44.5 ohm past it.
+.model ZENER_BZX84C5V1 D(Is=28.3p N=1.1 Rs=44.5 Bv=4.875 Ibv=5m Nbv=3 Cjo=66.2p Vj=0.75 M=0.33 Tt=50.1n)
+
+* --- Bipolar transistors, by the parameters in their datasheets (Fairchild, 2N3904/MMBT3904/PZT3904 and 2N3906/MMBT3906/PZT3906, Rev A, 2001).
+.model BJT_2N3904 NPN(Is=6.734f Xti=3 Eg=1.11 Vaf=74.03 Bf=416.4 Ne=1.259 Ise=6.734f Ikf=66.78m Xtb=1.5 Br=0.7371 Nc=2 Isc=0 Ikr=0 Rc=1 Cjc=3.638p Mjc=0.3085 Vjc=0.75 Fc=0.5 Cje=4.493p Mje=0.2593 Vje=0.75 Tr=239.5n Tf=301.2p Itf=0.4 Vtf=4 Xtf=2 Rb=10)
+.model BJT_2N3906 PNP(Is=1.41f Xti=3 Eg=1.11 Vaf=18.7 Bf=180.7 Ne=1.5 Ise=0 Ikf=80m Xtb=1.5 Br=4.977 Nc=2 Isc=0 Ikr=0 Rc=2.5 Cjc=9.728p Mjc=0.5776 Vjc=0.75 Fc=0.5 Cje=8.063p Mje=0.3677 Vje=0.75 Tr=33.42n Tf=179.3p Itf=0.4 Vtf=4 Xtf=6 Rb=10)
+
+* --- MOSFET 2N7000, solved for the typical values of onsemi NDS7002A/D Rev. 11: 2.1 V at 1 mA, 1.2 ohm at 10 V and 0.5 A, 1.8 ohm at 4.5 V and 75 mA,
+* 320 mS at 0.2 A, Ciss 20 pF, Coss 11 pF, Crss 4 pF. Its threshold may be 0.8 to 3 V: a board must not count on 2.1. The diode in it is the 2N7002's (0.88 V, 115 mA),
+* and off it leaks its most, 1 uA at 48 V.
+.model FET_2N7000 VDMOS(Vto=2.035 Kp=0.4805 Rs=0.844 Rd=0.0775 Rds=48meg Cgs=16p Cgdmax=20p Cgdmin=4p Cjo=17p Is=2.8e-16)
+
+* --- Regulators: the output is held while the input is more than the dropout above it, then follows it; past the current limit it falls. The limits
+* are taken as the values where the sheet gives no typical. Each answers in 10 us, which
+* is assumed. Neither warms up nor shuts itself off when hot: look at its heat.
+* L7805C (TO-220), ST DocID2143 Rev 33: 5 V, drops 2 V at 1 A (assumed at every current), draws 8 mA max., 100 mV max. from 5 mA to 1.5 A, 2.2 A
+* peak limit, 0.75 A with 35 V across it (a straight line between them is assumed). Pins as KiCad's Regulator_Linear:L7805: 1 in, 2 ground, 3 out.
+.subckt REG_L7805 1 2 3
+Bt t 2 V=min(5,max(0,V(1,2)-2))
+Rt t s 1k
+Ct s 2 10n
+Bi 1 3 I=max(0,min(V(s,3)/0.067,V(l)))
+Bl l 0 V=max(0.75,2.2-1.45*max(0,V(1,3))/35)
+Bq 1 2 I=8m*min(1,max(0,V(1,2)/2))
+Breg bp_reg 0 V=V(1,2)<7 ? 0 : (V(s,3)/0.067>V(l) ? 2 : 1)
+.ends
+* AMS1117-3.3, Advanced Monolithic Systems: 3.3 V, drops 1.1 V at 1 A (assumed at every current), draws 5 mA, 15 mV max. from 0 to 1 A, limit 1.1 A.
+* 15 V at most on its input. Pins as KiCad's Regulator_Linear:AMS1117-3.3: 1 ground, 2 out, 3 in.
+.subckt REG_AMS1117_33 1 2 3
+Bt t 1 V=min(3.3,max(0,V(3,1)-1.1))
+Rt t s 1k
+Ct s 1 10n
+Bi 3 2 I=max(0,min(V(s,2)/0.015,1.1))
+Bq 3 1 I=5m*min(1,max(0,V(3,1)/1.1))
+Breg bp_reg 0 V=V(3,1)<4.4 ? 0 : (V(s,2)/0.015>1.1 ? 2 : 1)
 .ends

@@ -275,7 +275,8 @@ The first four are taken for other makers' parts too, and there they are assumpt
 ### Parts that answer
 
 What a part does with its current is told by its model, by a node inside its `.subckt` (`acts::answers`): `bp_arm` (a relay's armature, 0 to 1), `bp_tone`
-(Hz), `bp_rpm`, `bp_open` (1: a fuse has melted). Any model can have one. The bar says it in words, a melted fuse is drawn in the colour of a fault, and
+(Hz), `bp_rpm`, `bp_open` (1: a fuse has melted), `bp_reg` (a regulator: 0 its input is too low, 1 it holds its output, 2 it is at its current limit, drawn in
+the colour of a part past its limit). Any model can have one. The bar says it in words, a melted fuse is drawn in the colour of a fault, and
 a tone is played at its pitch, one at a time, as loud as the notifications are set (Linux by `paplay` or `aplay`, Windows; not on a Mac yet).
 `deploy/skills/kicad-sim/references/answering.lib` has the models, each with its source:
 
@@ -287,7 +288,25 @@ a tone is played at its pitch, one at a time, as loud as the notifications are s
 | Mabuchi RE-140RA-18100 | 3 V: 10900 r/min and 0.16 A free, 2.04 A held still | 10900 r/min, 0.160 A | 0.1 s to come up to speed; nothing on its shaft |
 | Littelfuse 0451.500 | 0.42 Ω, melts at 0.0795 A²s, holds 100 % for 4 h, opens within 5 s at 200 % | 3.4 A opens it in 7 ms | 150 % is the most it holds for ever |
 
-A melted fuse stays open until the page is closed and opened again. A case keeps its model files' text, so it can be worked after its project has moved.
+| Green LED, 5 mm InGaN | no maker's table was found: ten points one person measured on a LED with no name (sci.electronics.design) | at most 16 mV off; 3.21 V at 20 mA, where Avago HLMP-HM65 says 3.2 V typical | the curve's shape is that one LED's |
+| 1N4148, 1N4007 | Diodes Incorporated's SPICE parameters | 0.74 V at 10 mA (1N4148W's sheet: 0.855 at most), 0.92 V at 1 A (1 V at most) | |
+| 1N5819 | the most its sheet allows (onsemi 1N5817/D): 0.34, 0.6 and 0.9 V at 0.1, 1 and 3 A | 0.341 V, 0.600 V | the limits stand for the values; under 0.1 A it is a guess. The maker's SPICE model breaks the sheet's limit and is not used |
+| BZX84C5V1 | Diodes Incorporated's model, made one diode | 5.10 V at 5 mA, 4.79 V at 1 mA | |
+| 2N3904, 2N3906 | the SPICE parameters in Fairchild's datasheets | 2N3904: 0.09 V at 10 mA with 1 mA of base (0.2 at most), gain 160 at 8 mA; 2N3906: 0.06 V (0.25 at most) | |
+| 2N7000 | the typical values of onsemi NDS7002A/D | 2.03 V at 1 mA (2.1), 1.20 ohm at 10 V, 1.80 ohm at 4.5 V | leaks its most, 1 µA at 48 V. A real one's threshold is 0.8 to 3 V |
+| L7805C, AMS1117-3.3 | output, dropout, own draw, limit (ST DocID2143, AMS) | 4.97 V at 0.5 A and 3.30 V at 0.1 A; follow the input under 7 V and 4.4 V; limits 1.83 A with 9 V in and 1.1 A | the dropout at 1 A at every current; 10 µs to answer; they never shut off for heat |
+
+A diode, a bipolar transistor or a MOSFET with a plain `.model`, whoever wrote it, needs no node: `acts::devices` finds it and livesim tells what it does from the
+volts of its pins and its amps. Under 0.1 mA it is said to block or to be off (an assumption: what a small part leaks is far less).
+
+| It says | When |
+|---|---|
+| conducts, blocks | a diode with its anode over its cathode; else |
+| holds | a diode in reverse past 0.8 of its model's `Bv` (a zener) |
+| fully on | a bipolar transistor with both junctions forward biased (VCE under VBE); a MOSFET with VDS under VGS - VT (Sedra and Smith, Microelectronic Circuits) |
+| partly on | in between: it amplifies, and warms the most |
+
+A part inside a `.subckt` with no `bp_` node only tells its amps. A melted fuse stays open until the page is closed and opened again. A case keeps its model files' text, so it can be worked after its project has moved.
 
 ### A fault, a step at a time
 

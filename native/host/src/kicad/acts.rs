@@ -144,7 +144,7 @@ pub fn whole(netlist: &str, read: impl Fn(&str) -> Option<String>) -> String {
     }
     out
 }
-/// What the parts whose model says so answer with: the part, what of it is told (`arm`, `tone`, `rpm`, `open`), and the node it is read at. A model says
+/// What the parts whose model says so answer with: the part, what of it is told (`arm`, `tone`, `rpm`, `open`, `reg`), and the node it is read at. A model says
 /// it by a node of that name after `bp_` inside its .subckt (references/answering.lib).
 pub fn answers(lines: &[String]) -> Vec<(String, &'static str, String)> {
     let (mut models, mut at, mut parts) = (BTreeMap::<String, Vec<&'static str>>::new(), vec![], vec![]);
@@ -158,7 +158,7 @@ pub fn answers(lines: &[String]) -> Vec<(String, &'static str, String)> {
                 let of = w[1..].iter().take_while(|t| !t.contains('=') && **t != "params:").last().unwrap_or(&"").to_string();
                 parts.push((l.split_whitespace().next().unwrap_or("").to_string(), of));
             }
-            Some(_) if at.len() == 1 => for k in ["arm", "tone", "rpm", "open"] {
+            Some(_) if at.len() == 1 => for k in ["arm", "tone", "rpm", "open", "reg"] {
                 if w[1..].iter().any(|t| t.strip_prefix("bp_") == Some(k)) { let m = models.entry(at[0].clone()).or_default(); if !m.contains(&k) { m.push(k) } }
             },
             _ => {}
@@ -169,6 +169,58 @@ pub fn answers(lines: &[String]) -> Vec<(String, &'static str, String)> {
         let part = if x[1..].starts_with(|c: char| c.is_ascii_alphabetic()) { x[1..].to_string() } else { x.clone() };
         (part, k, format!("{}.bp_{k}", x.to_ascii_lowercase()))
     })).collect()
+}
+/// A number as SPICE writes it: `4.7k`, `1meg`, `5mA`.
+fn number(text: &str) -> Option<f64> {
+    let t = text.trim().to_ascii_lowercase();
+    let end = t.char_indices().find(|(i, c)| !(c.is_ascii_digit() || *c == '.' || "+-".contains(*c) && (*i == 0 || t[..*i].ends_with('e')) || *c == 'e' && t[i + 1..].starts_with(|n: char| n.is_ascii_digit() || n == '-' || n == '+'))).map_or(t.len(), |(i, _)| i);
+    let of = match &t[end..] { r if r.starts_with("meg") => 1e6, r => match r.chars().next() { Some('t') => 1e12, Some('g') => 1e9, Some('k') => 1e3, Some('m') => 1e-3, Some('u') => 1e-6, Some('n') => 1e-9, Some('p') => 1e-12, Some('f') => 1e-15, _ => 1.0 } };
+    t[..end].parse::<f64>().ok().map(|n| n * of)
+}
+/// A diode or a transistor whose model is a plain `.model`: what it does is told from the volts of its nodes (`does`).
+#[derive(Debug, PartialEq)]
+pub struct Device { pub part: String, pub is: &'static str, /** anode, cathode; collector, base, emitter; drain, gate, source */ pub nodes: Vec<String>, /** the breakdown volts of a diode (0: its model has none); -1 for a PNP, 1 for an NPN; the threshold of a MOSFET, and its sign the same */ pub k: f64, pub sign: f64 }
+pub fn devices(lines: &[String]) -> Vec<Device> {
+    let (mut models, mut parts, mut deep) = (BTreeMap::<String, String>::new(), vec![], 0);
+    let mut whole: Vec<String> = vec![];
+    for l in lines { match (l.trim_start().strip_prefix('+'), whole.last_mut()) { (Some(more), Some(w)) => { w.push(' '); w.push_str(more) } _ => whole.push(l.trim().to_string()) } }
+    for l in &whole {
+        let low = l.to_ascii_lowercase().replace(['(', ')', ','], " ").replace(" =", "=").replace("= ", "=");
+        let w: Vec<&str> = low.split_whitespace().collect();
+        match w.first() {
+            Some(&".subckt") => deep += 1,
+            Some(&".ends") => deep -= 1,
+            _ if deep > 0 => {}
+            Some(&".model") if w.len() > 2 => { models.insert(w[1].into(), w[2..].join(" ")); }
+            Some(f) if f.starts_with(['d', 'q', 'm']) => parts.push((l.split_whitespace().next().unwrap_or("").to_string(), w[1..].iter().map(|s| s.to_string()).collect::<Vec<_>>())),
+            _ => {}
+        }
+    }
+    parts.into_iter().filter_map(|(name, w)| {
+        let (is, pins) = match name.as_bytes()[0].to_ascii_lowercase() { b'd' => ("diode", 2), b'q' => ("bjt", 3), _ => ("fet", 3) };
+        // (a transistor may have one more node, its substrate or its body, before the name of its model)
+        let model = w.iter().skip(pins).take(2).find_map(|m| models.get(m))?;
+        let of = |k: &str| model.split_whitespace().find_map(|p| p.strip_prefix(k)?.strip_prefix('=')).and_then(number);
+        let kind = model.split_whitespace().next().unwrap_or("");
+        let down = ["pnp", "pmos"].contains(&kind) || model.split_whitespace().any(|p| p == "pchan");
+        let known = match is { "diode" => kind == "d", "bjt" => ["npn", "pnp"].contains(&kind), _ => ["nmos", "pmos", "vdmos"].contains(&kind) };
+        let sign = if down { -1.0 } else { 1.0 };
+        let k = match is { "diode" => of("bv").unwrap_or(0.0).abs(), "bjt" => 0.0, _ => of("vto").or_else(|| of("vth0")).unwrap_or(0.0) * sign };
+        // (KiCad puts the letter of SPICE before a reference that does not begin with it: it is the part's name without it)
+        let part = if name[1..].starts_with(|c: char| c.is_ascii_alphabetic()) { name[1..].to_string() } else { name };
+        (known && w.len() > pins).then(|| Device { part, is, nodes: w[..pins].to_vec(), k, sign })
+    }).collect()
+}
+/// The current a diode or a transistor is said to conduct from, amps: under it is what leaks. An assumption: a small-signal part leaks nanoamps, a
+/// Schottky up to a milliamp in reverse, which is told by its breakdown volts and not by this.
+pub const FLOWS: f64 = 1e-4;
+/// What a diode does, by the volts from its anode to its cathode: 1 it conducts, 0 it blocks, -1 it holds a voltage in reverse (a zener).
+pub fn diode(v: f64, amps: f64, breaks: f64) -> f64 { if amps < FLOWS { 0.0 } else if v > 0.0 { 1.0 } else if breaks > 0.0 && -v > 0.8 * breaks { -1.0 } else { 0.0 } }
+/// What a transistor does: 0 off, 1 fully on, 0.5 in between, where it amplifies and warms. A bipolar one is saturated with both its junctions forward
+/// biased; a MOSFET is in its ohmic region with VDS under VGS - VT (Sedra and Smith, Microelectronic Circuits, chapters 5 and 6).
+/// `out`: collector or drain to emitter or source; `on`: base or gate to it; both turned over for a PNP or a P channel.
+pub fn transistor(bipolar: bool, out: f64, on: f64, amps: f64, threshold: f64) -> f64 {
+    if amps < FLOWS { 0.0 } else if if bipolar { out < on } else { out < on - threshold } { 1.0 } else { 0.5 }
 }
 /// The netlist of a case with its parts worked by hand while it runs. `metered`: the devices of the directives whose current is read and that are no
 /// source, each behind an ammeter (`Vactd_NAME`). `netlist` is KiCad's, whose analysis and whose own lines for the parts (`still`
@@ -238,7 +290,11 @@ pub fn kept(netlist: &str, acts: &[Act], pins: &BTreeMap<String, String>, hangin
     let mut at = |n: String| match read.iter().position(|r| *r == n) { Some(i) => i, None => { read.push(n); read.len() - 1 } };
     let nets: Vec<Value> = nodes.iter().map(|(net, n)| json!([net, if n == "0" || n.eq_ignore_ascii_case("gnd") { Value::Null } else { json!(at(n.to_ascii_lowercase())) }])).collect();
     let pads: Vec<Value> = taps.iter().map(|(p, n, m, way)| json!([p, n, at(format!("{}#branch", m.to_ascii_lowercase())), way])).collect();
-    let told: Vec<Value> = answers(&lines).into_iter().map(|(part, what, node)| json!([part, what, at(node)])).collect();
+    let mut told: Vec<Value> = answers(&lines).into_iter().map(|(part, what, node)| json!([part, what, at(node)])).collect();
+    told.extend(devices(&lines).into_iter().map(|d| {
+        let of: Vec<Value> = d.nodes.into_iter().map(|n| if n == "0" || n == "gnd" { Value::Null } else { json!(at(n)) }).collect();
+        json!([d.part, d.is, of, d.k, d.sign])
+    }));
     json!({"answers": told, "lines": lines, "read": read, "acts": said(acts), "nets": nets, "pads": pads})
 }
 /// The parts as the window has them: `{ref, does, at}`, in the order livesim.rs knows them by.

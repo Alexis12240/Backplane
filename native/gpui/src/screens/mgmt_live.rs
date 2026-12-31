@@ -52,10 +52,16 @@ pub fn stop(app: &mut Backplane) {
 }
 /// What sounds now, Hz: the first sounder that does.
 fn sounds(now: &Value) -> Option<u32> { now["answers"].as_object()?.values().find_map(|a| (a["is"] == "tone").then(|| a["at"].as_f64()).flatten().filter(|h| *h > 0.0).map(|h| h.round() as u32)) }
+/// A current as it is told: under a microamp is none.
+fn seen(amps: f64) -> f64 { if amps.abs() < 1e-6 { 0.0 } else { amps } }
 /// What a part answers, in words: `K1 pulled in`.
 fn answer(r: &str, a: &Value) -> String {
     let at = a["at"].as_f64().unwrap_or(0.0);
+    let with = |key: &str| tf(key, &[("a", super::mgmt_power::unit(seen(a["amps"].as_f64().unwrap_or(0.0)), "A").into()), ("v", super::mgmt_power::unit((a["volts"].as_f64().unwrap_or(0.0) * 1e3).round() / 1e3, "V").into())]);
     let is = match s(a, "is") {
+        "diode" => with(if at > 0.0 { "gpui.mgmt.live.conducts" } else if at < 0.0 { "gpui.mgmt.live.holds" } else { "gpui.mgmt.live.blocks" }),
+        "bjt" | "fet" => with(if at > 0.75 { "gpui.mgmt.live.on" } else if at > 0.0 { "gpui.mgmt.live.part" } else { "gpui.mgmt.live.off" }),
+        "reg" => tf(if at > 1.5 { "gpui.mgmt.live.limit" } else if at > 0.5 { "gpui.mgmt.live.steady" } else { "gpui.mgmt.live.low" }, &[]),
         "arm" => tf(if at > 0.5 { "gpui.mgmt.live.arm" } else { "gpui.mgmt.live.free" }, &[]),
         "tone" if at > 0.0 => tf("gpui.mgmt.live.tone", &[("n", super::mgmt_power::unit(at, "Hz").into())]),
         "tone" => tf("gpui.mgmt.live.quiet", &[]),
@@ -191,7 +197,7 @@ pub fn bar(m: &super::mgmt::Mgmt, light: bool, cx: &mut Context<Backplane>) -> O
     }
     // what lights, how much and by what current; then the volts of the nets
     let num = |v: &Value| v.as_f64().unwrap_or(0.0);
-    let mut told: Vec<String> = l.now["lights"].as_object().into_iter().flatten().filter(|(r, _)| l.now["answers"][r.as_str()].is_null()).map(|(r, v)| format!("{r}: {} · {:.0} %", super::mgmt_power::unit(num(&l.now["parts"][r]), "A"), num(v) * 100.0)).collect(); // i18n-ok: a name and its numbers
+    let mut told: Vec<String> = l.now["lights"].as_object().into_iter().flatten().filter(|(r, _)| l.now["answers"][r.as_str()].is_null()).map(|(r, v)| format!("{r}: {} · {:.0} %", super::mgmt_power::unit(seen(num(&l.now["parts"][r])), "A"), num(v) * 100.0)).collect(); // i18n-ok: a name and its numbers
     told.extend(l.now["answers"].as_object().into_iter().flatten().map(|(r, a)| answer(r, a)));
     told.extend(l.now["nets"].as_object().into_iter().flatten().filter(|(_, v)| num(v).abs() > 1e-3).map(|(n, v)| format!("{n}: {}", super::mgmt_power::unit((num(v) * 1e3).round() / 1e3, "V")))); // i18n-ok: a net and its volts
     let slow = l.now["pace"].as_f64().filter(|p| *p > 0.0 && *p < 0.8);
@@ -200,7 +206,7 @@ pub fn bar(m: &super::mgmt::Mgmt, light: bool, cx: &mut Context<Backplane>) -> O
         .child(div().w_full().flex().items_center().gap_2().child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(crate::scale::tpx(14.)).font_weight(FontWeight::BOLD).child(title)).child(close))
         .child(parts)
         // (one height, whatever it says: SexyRendr's window above it must not change its size with the words)
-        .child(div().h(crate::scale::tpx(18.) * 2.).line_height(crate::scale::tpx(18.)).overflow_hidden().flex().flex_wrap().gap_x_4().children(told.into_iter().map(|t| div().flex_shrink_0().whitespace_nowrap().child(t))))
+        .child(div().h(crate::scale::tpx(18.) * 4.).line_height(crate::scale::tpx(18.)).overflow_hidden().flex().flex_wrap().gap_x_4().children(told.into_iter().map(|t| div().flex_shrink_0().whitespace_nowrap().child(t))))
         .child(div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(match slow { Some(p) => tf("gpui.mgmt.live.slow", &[("n", format!("{:.0}", p * 100.0).into())]), None => tf("gpui.mgmt.live.note", &[]) }))
         .into_any_element())
 }

@@ -9,5 +9,10 @@ fn a_picture_told() {
     let relay = json!({"live": {"nets": [], "pads": [], "answers": [["K1", "arm", 0], ["F1", "open", 1]]}});
     let v = told(&relay, 1, &json!({"y": [0.99, 1.0], "mean": [0.5, 0.5]}));
     assert_eq!((&v["answers"]["K1"], &v["lights"]), (&json!({"is": "arm", "at": 0.99}), &json!({"F1": -3.0, "K1": -1.0})));
+    // a transistor that sinks 20 mA, its lamp, a diode in reverse and a regulator at its limit
+    let q = json!({"lamps": [{"ref": "D1", "amps": 0.02}], "live": {"nets": [], "pads": [["Q1.3", "C", 2, 1.0], ["D1.2", "C", 2, 1.0]], "answers": [["Q1", "bjt", [0, 1, null], 0.0, 1.0], ["D1", "diode", [0, null], 0.0, 1.0], ["D2", "diode", [null, 1], 0.0, 1.0], ["U1", "reg", 3]]}});
+    let v = told(&q, 1, &json!({"y": [0.1, 0.7, 0.02, 2.0], "mean": [0.1, 0.7, 0.02, 2.0]}));
+    assert_eq!(v["answers"], json!({"Q1": {"is": "bjt", "at": 1.0, "volts": 0.1, "amps": 0.02}, "D2": {"is": "diode", "at": 0.0, "volts": 0.7, "amps": 0.0}, "U1": {"is": "reg", "at": 2.0}}));
+    assert_eq!(v["lights"], json!({"Q1": -1.0, "D1": 1.0, "D2": 0.0, "U1": -2.0}));
     assert_eq!(told(&case, 4, &json!({"error": "x"}))["error"], "x");
 }
