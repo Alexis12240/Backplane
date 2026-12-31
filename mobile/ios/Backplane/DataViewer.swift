@@ -516,6 +516,73 @@ struct DataViewerView: View {
         default: DataBrowserTab(client: client, thread: thread)
         }
     }
+    @ViewBuilder private func pickers(_ board: DBoardRow?, sheet schPath: String) -> some View {
+        let pickerLayout = verticalSize == .compact ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+        if verticalSize != .compact || mgmtOpen.isEmpty {
+            pickerLayout {
+                if let on = board, ["Board", "Schematic", "3D", "Split"].contains(tab) {
+                    let bn = boardName(on.label)
+                    DataPickerHead(what: Tr.t("Board"), name: bn.0, sub: bn.1) { choosing = "boards" }.accessibilityIdentifier("data.viewer.boards")
+                }
+                if (tab == "Schematic" || tab == "Split"), sheets.count > 1 {
+                    let root = files?.root ?? ""
+                    let on = DSheet.active(sheets, path: schPath, instanceId: instance, root: root) ?? sheets[0]
+                    let parent = DSheet.parent(sheets, of: on)
+                    DataPickerHead(
+                        what: Tr.t("Sheet"),
+                        name: on.name,
+                        sub: Tr.ios_viewer_sheets_n(n: sheets.count),
+                        upAction: parent.map { p in { openSheet(p.id) } },
+                        upLabel: parent?.name ?? ""
+                    ) { choosing = "sheets" }.accessibilityIdentifier("data.viewer.sheets")
+                }
+            }
+        }
+    }
+    private func whole(_ strip: [DViewerRailTab], split splitToggle: DViewerSplitToggle, gerbers gerbersToggle: DViewerGerbersToggle, of liveThread: DThread?, scope: BoardPreference) -> some View {
+        VStack(spacing: 0) {
+            pages(strip, split: splitToggle, gerbers: gerbersToggle)
+            if !railState.disabledWhy.isEmpty {
+                Text(Tr.t(railState.disabledWhy)).dmono(11).foregroundStyle(BackplaneDesign.dim).lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.vertical, 6)
+                    .background(BackplaneDesign.background).accessibilityIdentifier("data.vtab.why")
+            }
+            DLine()
+            cads(scope)
+            let board = files?.board(boardPick)
+            let pcbPath = target?.tab == "Board" ? target!.path : (board?.pcb ?? "")
+            if let path = RenderBoard.path(tab: tab, explicit: target?.tab == "Board" ? target?.path : nil,
+                                           selected: board?.pcb, fallback: files?.pcb) {
+                RenderHeader(client: client, thread: thread.id, pcb: path, supported: files?.sexcrandr == true)
+                    .id(client.usingKey + "|" + thread.id + "|" + path)
+            }
+            let schPath = target?.tab == "Schematic" ? target!.path : (sheetPick.isEmpty ? (board?.sch ?? "") : sheetPick)
+            pickers(board, sheet: schPath)
+            let shownTarget = target?.tab == tab ? target?.path : nil
+            let panelsOf = PlanFloorplannerLogic.resolveMgmtProject(
+                targetPath: shownTarget,
+                selectedBoard: board.map { PlanBoardRef(value: $0.value, pcb: $0.pcb, sch: $0.sch, project: $0.project) },
+                boards: (files?.boards ?? []).map { PlanBoardRef(value: $0.value, pcb: $0.pcb, sch: $0.sch, project: $0.project) },
+                root: files?.root ?? ""
+            )
+            page(liveThread, board: board, pcb: pcbPath, sheet: schPath, panels: panelsOf)
+        }
+    }
+    /// What a picker opens: the boards or the sheets.
+    @ViewBuilder private func choices(_ scope: BoardPreference) -> some View {
+        if choosing == "boards", let on = files?.board(boardPick) {
+            DataPickerList(title: Tr.t("Boards"), search: (files?.boards.count ?? 0) > 6, rows: (files?.boards ?? []).map { b in let (n, f) = boardName(b.label); return DataPickerRow(id: b.value, name: n, sub: [f, b.isDefault ? Tr.t("Default board") : ""].filter { !$0.isEmpty }.joined(separator: " · "), on: b.value == on.value, depth: 0) }) { v in
+                defer { choosing = nil }
+                guard scope == loadedScope, scope == preference, let files, files.boards.contains(where: { $0.value == v }) else { return }
+                scope.pick(v, available: files.boards.map(\.value))
+                linkedBoard = ""; boardPick = v; target = nil; sheetPick = ""; instance = ""; standaloneRoot = ""
+            }
+        } else {
+            let cur = target?.tab == "Schematic" ? target!.path : (sheetPick.isEmpty ? (files?.board(boardPick)?.sch ?? "") : sheetPick)
+            let current = DSheet.active(sheets, path: cur, instanceId: instance, root: files?.root ?? "") ?? sheets.first
+            DataPickerList(title: Tr.t("Sheets"), search: sheets.count > 10, rows: sheets.enumerated().map { i, s in DataPickerRow(id: s.id, name: s.name, sub: (s.file as NSString).lastPathComponent, on: s.id == current?.id, depth: s.depth, path: DSheet.path(sheets, i)) }) { v in openSheet(v); choosing = nil }
+        }
+    }
     var body: some View {
         let hasRail = client.has("rail")
         let hasProjectRail = client.has("rail.project")
@@ -546,165 +613,107 @@ struct DataViewerView: View {
             filesListingSig,
             String(railRefreshTick),
         ].joined(separator: "|")
-        VStack(spacing: 0) {
-            pages(strip, split: splitToggle, gerbers: gerbersToggle)
-            if !railState.disabledWhy.isEmpty {
-                Text(Tr.t(railState.disabledWhy)).dmono(11).foregroundStyle(BackplaneDesign.dim).lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.vertical, 6)
-                    .background(BackplaneDesign.background).accessibilityIdentifier("data.vtab.why")
+        let loads = whole(strip, split: splitToggle, gerbers: gerbersToggle, of: liveThread, scope: scope)
+            .background(BackplaneDesign.background)
+            .dataBar(thread.title.isEmpty ? Tr.t("New thread") : thread.title)
+            .onChange(of: hasRail) { _, now in
+                railState = railState.onFeatureChanged(hasRail: now)
             }
-            DLine()
-            cads(scope)
-            let board = files?.board(boardPick)
-            let pcbPath = target?.tab == "Board" ? target!.path : (board?.pcb ?? "")
-            if let path = RenderBoard.path(tab: tab, explicit: target?.tab == "Board" ? target?.path : nil,
-                                           selected: board?.pcb, fallback: files?.pcb) {
-                RenderHeader(client: client, thread: thread.id, pcb: path, supported: files?.sexcrandr == true)
-                    .id(client.usingKey + "|" + thread.id + "|" + path)
-            }
-            let schPath = target?.tab == "Schematic" ? target!.path : (sheetPick.isEmpty ? (board?.sch ?? "") : sheetPick)
-            let pickerLayout = verticalSize == .compact ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
-            if verticalSize != .compact || mgmtOpen.isEmpty {
-                pickerLayout {
-                    if let on = board, ["Board", "Schematic", "3D", "Split"].contains(tab) {
-                        let bn = boardName(on.label)
-                        DataPickerHead(what: Tr.t("Board"), name: bn.0, sub: bn.1) { choosing = "boards" }.accessibilityIdentifier("data.viewer.boards")
-                    }
-                    if (tab == "Schematic" || tab == "Split"), sheets.count > 1 {
-                        let root = files?.root ?? ""
-                        let on = DSheet.active(sheets, path: schPath, instanceId: instance, root: root) ?? sheets[0]
-                        let parent = DSheet.parent(sheets, of: on)
-                        DataPickerHead(
-                            what: Tr.t("Sheet"),
-                            name: on.name,
-                            sub: Tr.ios_viewer_sheets_n(n: sheets.count),
-                            upAction: parent.map { p in { openSheet(p.id) } },
-                            upLabel: parent?.name ?? ""
-                        ) { choosing = "sheets" }.accessibilityIdentifier("data.viewer.sheets")
-                    }
+            .task(id: filesKey) {
+                if let loadedScope, loadedScope != scope {
+                    files = nil; self.loadedScope = nil; linkedBoard = ""; boardPick = ""; target = nil
+                    sheetPick = ""; instance = ""; focus = nil
                 }
-            }
-            let shownTarget = target?.tab == tab ? target?.path : nil
-            let panelsOf = PlanFloorplannerLogic.resolveMgmtProject(
-                targetPath: shownTarget,
-                selectedBoard: board.map { PlanBoardRef(value: $0.value, pcb: $0.pcb, sch: $0.sch, project: $0.project) },
-                boards: (files?.boards ?? []).map { PlanBoardRef(value: $0.value, pcb: $0.pcb, sch: $0.sch, project: $0.project) },
-                root: files?.root ?? ""
-            )
-            page(liveThread, board: board, pcb: pcbPath, sheet: schPath, panels: panelsOf)
-        }
-        .background(BackplaneDesign.background)
-        .dataBar(thread.title.isEmpty ? Tr.t("New thread") : thread.title)
-        .onChange(of: hasRail) { _, now in
-            railState = railState.onFeatureChanged(hasRail: now)
-        }
-        .task(id: filesKey) {
-            if let loadedScope, loadedScope != scope {
-                files = nil; self.loadedScope = nil; linkedBoard = ""; boardPick = ""; target = nil
-                sheetPick = ""; instance = ""; focus = nil
-            }
-            guard online else { return }
-            if files == nil {
-                // a slow or dropped answer is asked again (three tries): without it the picker and the pages' files never came until the viewer was reopened
-                for i in 0..<3 {
-                    let reply = await client.viewerFiles(thread.id)
-                    guard !Task.isCancelled else { return }
-                    if let reply { accept(reply, scope: scope); break }
-                    try? await Task.sleep(nanoseconds: UInt64(1_500_000_000 * (i + 1)))
-                    guard !Task.isCancelled else { return }
+                guard online else { return }
+                if files == nil {
+                    // a slow or dropped answer is asked again (three tries): without it the picker and the pages' files never came until the viewer was reopened
+                    for i in 0..<3 {
+                        let reply = await client.viewerFiles(thread.id)
+                        guard !Task.isCancelled else { return }
+                        if let reply { accept(reply, scope: scope); break }
+                        try? await Task.sleep(nanoseconds: UInt64(1_500_000_000 * (i + 1)))
+                        guard !Task.isCancelled else { return }
+                    }
+                } else if let updated = await client.viewerFiles(thread.id), !Task.isCancelled {
+                    accept(updated, scope: scope)
                 }
-            } else if let updated = await client.viewerFiles(thread.id), !Task.isCancelled {
-                accept(updated, scope: scope)
+                if !client.has("rail") && !(files?.pcb ?? "").isEmpty && tab == "Files" && openFile.isEmpty && railState.localSelectionSeq == 0 { tab = "Board" }
+                #if DEBUG || BP_MEASURE
+                // a check without hands: BACKPLANE_VTAB opens that tab (BACKPLANE_SELECT=viewer:<thread> opens the viewer)
+                if let t = ProcessInfo.processInfo.environment["BACKPLANE_VTAB"], tabs.contains(t) { tab = t; railState = railState.onLocalSelect() }
+                #endif
             }
-            if !client.has("rail") && !(files?.pcb ?? "").isEmpty && tab == "Files" && openFile.isEmpty && railState.localSelectionSeq == 0 { tab = "Board" }
-            #if DEBUG || BP_MEASURE
-            // a check without hands: BACKPLANE_VTAB opens that tab (BACKPLANE_SELECT=viewer:<thread> opens the viewer)
-            if let t = ProcessInfo.processInfo.environment["BACKPLANE_VTAB"], tabs.contains(t) { tab = t; railState = railState.onLocalSelect() }
-            #endif
-        }
-        .task(id: railKey) {
-            if !hasRail {
-                railState = railState.onFeatureChanged(hasRail: false)
-                return
-            }
-            guard online else { return }
-            let (nextState, req) = railState.beginRequest(threadId: thread.id, hasRail: true)
-            railState = nextState
-            let got: DViewerRailReply?
-            switch ViewerRail.railTarget(threadId: thread.id, hasProjectRail: hasProjectRail) {
-            case .project(let pid):
-                if let projReply = await client.viewerRailProject(pid, page: ViewerRail.idForTab(tab), diff: tab == "Diff") {
-                    got = projReply
+            .task(id: railKey) {
+                if !hasRail {
+                    railState = railState.onFeatureChanged(hasRail: false)
+                    return
+                }
+                guard online else { return }
+                let (nextState, req) = railState.beginRequest(threadId: thread.id, hasRail: true)
+                railState = nextState
+                let got: DViewerRailReply?
+                switch ViewerRail.railTarget(threadId: thread.id, hasProjectRail: hasProjectRail) {
+                case .project(let pid):
+                    if let projReply = await client.viewerRailProject(pid, page: ViewerRail.idForTab(tab), diff: tab == "Diff") {
+                        got = projReply
+                    } else {
+                        got = await client.viewerRail(thread.id, page: ViewerRail.idForTab(tab), diff: tab == "Diff")
+                    }
+                case .thread(let tid):
+                    got = await client.viewerRail(tid, page: ViewerRail.idForTab(tab), diff: tab == "Diff")
+                }
+                if let got {
+                    let out = railState.onReply(
+                        req,
+                        entries: got.rail,
+                        has: got.has,
+                        hasRail: client.has("rail"),
+                        gerbersSupported: client.has("gerbers"),
+                        currentTab: tab,
+                        hasFileLink: !openFile.isEmpty
+                    )
+                    if out.refetch {
+                        railRefreshTick += 1
+                    } else if out.accepted {
+                        railState = out.state
+                        if out.stopWatch {
+                            client.stopWatching(thread.id)
+                        }
+                        if out.tab != tab { target = nil }
+                        tab = out.tab
+                    }
                 } else {
-                    got = await client.viewerRail(thread.id, page: ViewerRail.idForTab(tab), diff: tab == "Diff")
+                    railState = railState.onFailure(req, hasRail: client.has("rail"))
                 }
-            case .thread(let tid):
-                got = await client.viewerRail(tid, page: ViewerRail.idForTab(tab), diff: tab == "Diff")
             }
-            if let got {
-                let out = railState.onReply(
-                    req,
-                    entries: got.rail,
-                    has: got.has,
-                    hasRail: client.has("rail"),
-                    gerbersSupported: client.has("gerbers"),
-                    currentTab: tab,
-                    hasFileLink: !openFile.isEmpty
-                )
-                if out.refetch {
-                    railRefreshTick += 1
-                } else if out.accepted {
-                    railState = out.state
-                    if out.stopWatch {
-                        client.stopWatching(thread.id)
-                    }
-                    if out.tab != tab { target = nil }
-                    tab = out.tab
+        loads
+            .onDisappear {
+                session?.scope = scope
+                session?.tab = tab
+                session?.board = boardPick
+                session?.sheet = sheetPick
+                session?.instance = instance
+                session?.drafts = drafts
+                client.stopWatching(thread.id)
+            }
+            .onChange(of: target?.path) { _, path in
+                // A file selected in Files must also drive the picker, 3D and BOM.
+                if let path, let files { selectBoard(for: path, in: files) }
+            }
+            .onChange(of: files?.boards) { _, _ in
+                if let path = target?.path, let files { selectBoard(for: path, in: files) }
+            }
+            .onChange(of: sheets) { _, rows in
+                if let path = pendingSheet, let match = DSheet.match(rows, path: path) {
+                    pendingSheet = nil
+                    sheetPick = match.file == rows.first?.file ? "" : match.file
+                    instance = match.id
                 }
-            } else {
-                railState = railState.onFailure(req, hasRail: client.has("rail"))
             }
-        }
-        .onDisappear {
-            session?.scope = scope
-            session?.tab = tab
-            session?.board = boardPick
-            session?.sheet = sheetPick
-            session?.instance = instance
-            session?.drafts = drafts
-            client.stopWatching(thread.id)
-        }
-        .onChange(of: target?.path) { _, path in
-            // A file selected in Files must also drive the picker, 3D and BOM.
-            if let path, let files { selectBoard(for: path, in: files) }
-        }
-        .onChange(of: files?.boards) { _, _ in
-            if let path = target?.path, let files { selectBoard(for: path, in: files) }
-        }
-        .onChange(of: sheets) { _, rows in
-            if let path = pendingSheet, let match = DSheet.match(rows, path: path) {
-                pendingSheet = nil
-                sheetPick = match.file == rows.first?.file ? "" : match.file
-                instance = match.id
-            }
-        }
-        .onChange(of: focus) { _, next in if next == nil { pendingSheet = nil } }
-        .onChange(of: boardPick) { _, _ in pendingSheet = nil; sheetPick = ""; instance = ""; standaloneRoot = ""; focus = nil; mgmtOpen = "" }
-        .onChange(of: tab) { _, _ in mgmtOpen = ""; if let f = focus, f.point != nil && tab != f.page { focus = nil } }
-        .sheet(isPresented: Binding(get: { choosing != nil }, set: { if !$0 { choosing = nil } })) {
-            if choosing == "boards", let on = files?.board(boardPick) {
-                DataPickerList(title: Tr.t("Boards"), search: (files?.boards.count ?? 0) > 6, rows: (files?.boards ?? []).map { b in let (n, f) = boardName(b.label); return DataPickerRow(id: b.value, name: n, sub: [f, b.isDefault ? Tr.t("Default board") : ""].filter { !$0.isEmpty }.joined(separator: " · "), on: b.value == on.value, depth: 0) }) { v in
-                    defer { choosing = nil }
-                    guard scope == loadedScope, scope == preference, let files, files.boards.contains(where: { $0.value == v }) else { return }
-                    scope.pick(v, available: files.boards.map(\.value))
-                    linkedBoard = ""; boardPick = v; target = nil; sheetPick = ""; instance = ""; standaloneRoot = ""
-                }
-            } else {
-                let cur = target?.tab == "Schematic" ? target!.path : (sheetPick.isEmpty ? (files?.board(boardPick)?.sch ?? "") : sheetPick)
-                let current = DSheet.active(sheets, path: cur, instanceId: instance, root: files?.root ?? "") ?? sheets.first
-                DataPickerList(title: Tr.t("Sheets"), search: sheets.count > 10, rows: sheets.enumerated().map { i, s in DataPickerRow(id: s.id, name: s.name, sub: (s.file as NSString).lastPathComponent, on: s.id == current?.id, depth: s.depth, path: DSheet.path(sheets, i)) }) { v in openSheet(v); choosing = nil }
-            }
-        }
+            .onChange(of: focus) { _, next in if next == nil { pendingSheet = nil } }
+            .onChange(of: boardPick) { _, _ in pendingSheet = nil; sheetPick = ""; instance = ""; standaloneRoot = ""; focus = nil; mgmtOpen = "" }
+            .onChange(of: tab) { _, _ in mgmtOpen = ""; if let f = focus, f.point != nil && tab != f.page { focus = nil } }
+            .sheet(isPresented: Binding(get: { choosing != nil }, set: { if !$0 { choosing = nil } })) { choices(scope) }
     }
 }
 
