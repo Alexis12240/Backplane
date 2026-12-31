@@ -2067,6 +2067,10 @@ impl PolicyState {
             "sexcrandr_status" => self.check_capability(Capability::BoardsRead),
             "sexcrandr_render" => self.check_capability(Capability::BoardsWrite),
             "sexcrandr_open" => self.check_capability(Capability::ToolsShellExec),
+            "sexcrandr_shots" => {
+                self.check_capability(Capability::BoardsWrite)?;
+                self.check_capability(Capability::ToolsShellExec)
+            }
             "solidcraft_inspect_design" | "solidcraft_measure" | "solidcraft_body_topology"
             | "solidcraft_pending" | "solidcraft_skill_reference" | "solidcraft_look"
             | "solidcraft_summary" | "solidcraft_status" | "solidcraft_find_commands"

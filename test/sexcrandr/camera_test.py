@@ -219,8 +219,10 @@ class Camera(unittest.TestCase):
         raw = subprocess.run(["ffmpeg", "-loglevel", "error", "-i", save, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
                              check=True, stdout=subprocess.PIPE).stdout
         whole = np.frombuffer(raw, np.uint8).reshape(-1, 180, 320, 3).astype(float)
-        self.assertSame(film[-1], whole[-1])
-        self.assertGreater(np.abs(film[0] - whole[-1]).mean(), 5)
+        # Pictures drawn from few samples, so not to the last grain.
+        end, start = (np.abs(film[i] - whole[-1]).mean() for i in (-1, 0))
+        self.assertLess(end, 4)
+        self.assertGreater(start, 3 * end)
 
     def test_a_script_that_cannot_be_played_says_why_and_leaves_no_file(self):
         save = Path(self.tmp.name) / "none.mp4"

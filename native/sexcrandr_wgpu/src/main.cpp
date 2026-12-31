@@ -1632,8 +1632,9 @@ int main(int argc, char** argv) {
                         handleAction(views[key - SDLK_0]);
                         continue;
                     }
-                    if (key == SDLK_ESCAPE && !embedded && !ev.key.repeat && (playing.on() || (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN_DESKTOP))) {
+                    if (key == SDLK_ESCAPE && !embedded && !ev.key.repeat && (!playFile.empty() || (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN_DESKTOP))) {
                         if (playing.on()) filmed = !playing.end(ctx, renderer, "stopped");
+                        else if (!playFile.empty()) running = false; // the window was opened for the script
                         else SDL_SetWindowFullscreen(window, 0);
                         continue;
                     }

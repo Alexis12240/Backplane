@@ -131,7 +131,7 @@ A renderer started with `--wait` draws a small made-up board once and throws the
 
 ## Shots
 
-`--play FILE.json` plays a script of shots (`src/Shots.h`) in the window at the pace of the clock, with `--fullscreen` over the whole screen. With `--save FILE.mp4` each picture is written as it is drawn, `--width` by `--height` at 30 a second, as fast as the card allows; `--headless` does that without a window. Escape ends it, Space plays it again. stdout says `play began SECONDS`, `play PERCENT`, then `play ok`, `play stopped` or `play failed WHY`. The file has its name only when it is whole.
+`--play FILE.json` plays a script of shots (`src/Shots.h`) in the window at the pace of the clock, with `--fullscreen` over the whole screen. With `--save FILE.mp4` each picture is written as it is drawn, `--width` by `--height` at 30 a second, as fast as the card allows; `--headless` does that without a window. Escape ends it and, once it has ended, closes the window; Space plays it again. stdout says `play began SECONDS`, `play PERCENT`, then `play ok`, `play stopped` or `play failed WHY`. The file has its name only when it is whole.
 
 The script is `{"shots": [{"seconds", "hold", "ease", "side", "build", "apart", "path": [{"look", "width", "yaw", "pitch", "roll", "height"}]}]}`; the hub's tool `sexcrandr_shots` says what each means (`native/host/src/agents/sexcrandr/shots.rs`). What it names wrongly is refused before anything is drawn.
 
