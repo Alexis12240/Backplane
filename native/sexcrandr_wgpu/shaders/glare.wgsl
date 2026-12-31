@@ -17,8 +17,8 @@ fn vs_main(@builtin(vertex_index) i : u32) -> At {
 @fragment
 fn fs_first(in : At) -> @location(0) vec4<f32> {
     let size = vec2<i32>(textureDimensions(from_));
-    let block = i32(uGlare.a);
-    let corner = vec2<i32>(in.pos.xy) * block;
+    let block = i32(ceil(uGlare.a));
+    let corner = vec2<i32>(floor(in.pos.xy) * uGlare.a);
     var sum = vec3<f32>(0.0);
     for (var y = 0; y < block; y++) {
         for (var x = 0; x < block; x++) {
