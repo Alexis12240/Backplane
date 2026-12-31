@@ -371,7 +371,7 @@ void DeferredRenderer::createPipelines(const WgpuContext& ctx, const std::filesy
         WGPUPipelineLayoutDescriptor pld{}; pld.bindGroupLayoutCount = 3; pld.bindGroupLayouts = bgls;
         WGPUPipelineLayout pl = wgpuDeviceCreatePipelineLayout(ctx.device, &pld);
 
-        WGPUShaderModule mod = ctx.loadShaderFile(shadersDir / "gbuffer.wgsl", shadersDir / "field.wgsl");
+        WGPUShaderModule mod = ctx.loadShaderFile(shadersDir / "gbuffer.wgsl", {shadersDir / "field.wgsl"});
 
         WGPUVertexAttribute attrs[4]{};
         attrs[0].format = WGPUVertexFormat_Float32x3; attrs[0].offset = offsetof(GpuVertex, pos);     attrs[0].shaderLocation = 0;
@@ -420,7 +420,7 @@ void DeferredRenderer::createPipelines(const WgpuContext& ctx, const std::filesy
 
     // 3. Deferred Lighting pipeline (full-screen triangle -> RGBA32Float HDR)
     auto light = std::async(std::launch::async, [&] {
-        WGPUBindGroupLayoutEntry le[14]{};
+        WGPUBindGroupLayoutEntry le[15]{};
         le[0].binding = 0; le[0].visibility = WGPUShaderStage_Fragment; le[0].buffer.type = WGPUBufferBindingType_Uniform;
         le[1].binding = 1; le[1].visibility = WGPUShaderStage_Fragment; le[1].sampler.type = WGPUSamplerBindingType_Filtering;
         le[2].binding = 2; le[2].visibility = WGPUShaderStage_Fragment; le[2].sampler.type = WGPUSamplerBindingType_NonFiltering;
@@ -438,12 +438,14 @@ void DeferredRenderer::createPipelines(const WgpuContext& ctx, const std::filesy
         le[12] = le[11]; le[12].binding = 12;
         le[13] = le[9]; le[13].binding = 13;
 
-        WGPUBindGroupLayoutDescriptor ld{}; ld.entryCount = 14; ld.entries = le;
+        le[14].binding = 14; le[14].visibility = WGPUShaderStage_Fragment; le[14].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+
+        WGPUBindGroupLayoutDescriptor ld{}; ld.entryCount = 15; ld.entries = le;
         mLightBGL = wgpuDeviceCreateBindGroupLayout(ctx.device, &ld);
 
         WGPUPipelineLayoutDescriptor pld{}; pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &mLightBGL;
         WGPUPipelineLayout pl = wgpuDeviceCreatePipelineLayout(ctx.device, &pld);
-        WGPUShaderModule mod = ctx.loadShaderFile(shadersDir / "deferred_lighting.wgsl");
+        WGPUShaderModule mod = ctx.loadShaderFile(shadersDir / "deferred_lighting.wgsl", {shadersDir / "lamps.wgsl"});
 
         WGPUColorTargetState ct{};
         ct.format = WGPUTextureFormat_RGBA32Float;
@@ -568,7 +570,7 @@ void DeferredRenderer::createTracePipeline(const WgpuContext& ctx) {
         WGPUBindGroupLayout bgls[3] = {mPtBGL0, mPtBGL1, mHeat.mapLayout(ctx)};
         WGPUPipelineLayoutDescriptor pld{}; pld.bindGroupLayoutCount = 3; pld.bindGroupLayouts = bgls;
         WGPUPipelineLayout pl = wgpuDeviceCreatePipelineLayout(ctx.device, &pld);
-        WGPUShaderModule mod = ctx.loadShaderFile(shadersDir / "pathtrace.wgsl", shadersDir / "field.wgsl");
+        WGPUShaderModule mod = ctx.loadShaderFile(shadersDir / "pathtrace.wgsl", {shadersDir / "field.wgsl", shadersDir / "lamps.wgsl"});
 
         WGPUComputePipelineDescriptor cpd{};
         cpd.label = wgpuStr("pathtrace_pipe");
@@ -772,6 +774,23 @@ bool DeferredRenderer::loadScene(const WgpuContext& ctx, const sexcrandr::SceneM
     sayStep("geometry");
     mHeat.sceneChanged();
     mLit.sceneChanged(mScene);
+    std::map<std::string, HeatLayer::Lens> lenses;
+    for (const auto& run : mScene.runs) {
+        const auto of = std::find_if(mScene.submeshes.begin(), mScene.submeshes.end(), [&](const auto& sm) {
+            return run.firstIndex >= sm.firstIndex && run.firstIndex < sm.firstIndex + sm.indexCount; });
+        if (of == mScene.submeshes.end() || mScene.materials[of->materialIndex].medium < 2.0f) continue;
+        const auto& mat = mScene.materials[of->materialIndex];
+        auto& lens = lenses[mScene.parts[run.part]];
+        for (uint32_t i = 0; i < run.indexCount; ++i) {
+            const float* p = mScene.vertices[mScene.indices[run.firstIndex + i]].pos;
+            lens.lo = vmin(lens.lo, {p[0], p[1], p[2]});
+            lens.hi = vmax(lens.hi, {p[0], p[1], p[2]});
+        }
+        std::copy_n(mat.baseColor, 3, lens.color.begin());
+        lens.scatter = mat.medium - 2.0f;
+        lens.below = (lens.lo.y + lens.hi.y) * 0.5f < 0.0005f * (manifest.boardYBot_mm + manifest.boardYTop_mm);
+    }
+    mHeat.setLenses(std::move(lenses));
     if (mScene.vertices.empty() || mScene.indices.empty()) {
         std::cerr << "[sexcrandr_wgpu] Empty geometry for scene: " << manifest.boardName << "\n";
         return false;
@@ -1054,7 +1073,7 @@ void DeferredRenderer::createTargets(const WgpuContext& ctx, uint32_t w, uint32_
 
 void DeferredRenderer::rebuildLightingBindGroup(const WgpuContext& ctx) {
     if (mLightBG) { wgpuBindGroupRelease(mLightBG); mLightBG = nullptr; }
-    WGPUBindGroupEntry le[14]{};
+    WGPUBindGroupEntry le[15]{};
     le[0].binding = 0; le[0].buffer = mLightUbo; le[0].size = sizeof(LightUboData);
     le[1].binding = 1; le[1].sampler = mLinearSampler;
     le[2].binding = 2; le[2].sampler = mClampSampler;
@@ -1070,7 +1089,8 @@ void DeferredRenderer::rebuildLightingBindGroup(const WgpuContext& ctx) {
     le[12].binding = 12; le[12].textureView = mLightPast ? mLightPast : mRtIndirect.view;
     le[13].binding = 13; le[13].textureView = mAbove.view;
     WGPUBindGroupDescriptor lbgd{};
-    lbgd.layout = mLightBGL; lbgd.entryCount = 14; lbgd.entries = le;
+    le[14].binding = 14; le[14].buffer = mHeat.lamps(ctx); le[14].size = WGPU_WHOLE_SIZE;
+    lbgd.layout = mLightBGL; lbgd.entryCount = 15; lbgd.entries = le;
     mLightBG = wgpuDeviceCreateBindGroup(ctx.device, &lbgd);
 }
 

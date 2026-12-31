@@ -1,0 +1,49 @@
+// Lamps as the light sources they are: a chip in a body of resin. HeatLayer::prepare fills the list from what the circuit does, in the
+// scene's own light, whose measure is in Heat.cpp (kStudioLux). pathtrace.wgsl and deferred_lighting.wgsl are compiled with this in front.
+//
+// The light a lamp throws follows its data sheet: the intensity along its axis and the angle at which half of it is left, as the power of a
+// cosine, and the share the resin clouds goes everywhere alike. What is seen of the body is the light of the chip that the resin scatters
+// toward the eye on the way (single scattering from a point: Kulla and Fajardo, Importance Sampling Techniques for Path Tracing in
+// Participating Media, EGSR 2012), dimmed by the resin's own colour (Beer and Lambert).
+struct Lamp {
+    chip  : vec4<f32>, // where it is; its radius, m
+    body  : vec4<f32>, // the middle of its lens; the radius of a sphere of the lens's width
+    up    : vec4<f32>, // where it shines; the power of the cosine
+    light : vec4<f32>, // along its axis, candela in the scene's light; the share that is clouded
+    resin : vec4<f32>, // what 4 mm of the resin leave of each colour; mm between two scatters
+    reach : vec4<f32>, // the radius of a sphere round the lens; all the light it gives, in units of `light`
+};
+struct Lamps { count : u32, a : u32, b : u32, c : u32, lamp : array<Lamp> };
+
+const LAMP_PI : f32 = 3.14159265359;
+
+fn lampIntensity(l : Lamp, away : vec3<f32>) -> vec3<f32> {
+    let c = max(0.0, dot(away, l.up.xyz));
+    return l.light.rgb * mix(pow(c, l.up.w), l.reach.y / (4.0 * LAMP_PI), l.light.w);
+}
+// The same inside the resin, before its surface bends it: a chip on a flat base, and a little to the side.
+fn chipIntensity(l : Lamp, away : vec3<f32>) -> vec3<f32> {
+    return l.light.rgb * (l.reach.y / LAMP_PI * (0.8 * max(0.0, dot(away, l.up.xyz)) + 0.05));
+}
+// What a way of so many metres through the resin leaves.
+fn resinLeaves(l : Lamp, way : f32) -> vec3<f32> { return pow(l.resin.rgb, vec3<f32>(way / 0.004)) * exp(-way * 1000.0 / l.resin.w); }
+
+// The chip's light scattered to `eye` along the first `far` metres of a way through the resin, looked for at one place, u of the angle the
+// way is seen under from the chip.
+fn lampHaze(l : Lamp, eye : vec3<f32>, dir : vec3<f32>, far : f32, u : f32) -> vec3<f32> {
+    let along = dot(l.chip.xyz - eye, dir);
+    let off = max(length(eye + dir * along - l.chip.xyz), l.chip.w * 0.5);
+    let a = atan2(-along, off);
+    let b = atan2(far - along, off);
+    let t = clamp(along + off * tan(mix(a, b, u)), 0.0, far);
+    let to = eye + dir * t - l.chip.xyz;
+    let r = max(length(to), l.chip.w * 0.5);
+    // one over the distance squared and the density of u cancel but for the angle
+    return chipIntensity(l, to / r) * resinLeaves(l, t + r) * ((b - a) / off * 1000.0 / l.resin.w / (4.0 * LAMP_PI));
+}
+// The chip itself, where the way runs through it.
+fn lampChip(l : Lamp, eye : vec3<f32>, dir : vec3<f32>, far : f32) -> vec3<f32> {
+    let along = dot(l.chip.xyz - eye, dir);
+    if (along < 0.0 || along > far || length(eye + dir * along - l.chip.xyz) > l.chip.w) { return vec3<f32>(0.0); }
+    return chipIntensity(l, -dir) * resinLeaves(l, along) / (LAMP_PI * l.chip.w * l.chip.w);
+}

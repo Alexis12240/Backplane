@@ -346,13 +346,13 @@ WGPUShaderModule WgpuContext::createShaderModule(const std::string& wgslSource, 
     return wgpuDeviceCreateShaderModule(device, &desc);
 }
 
-WGPUShaderModule WgpuContext::loadShaderFile(const std::filesystem::path& path, const std::filesystem::path& pre) const {
+WGPUShaderModule WgpuContext::loadShaderFile(const std::filesystem::path& path, const std::vector<std::filesystem::path>& pre) const {
     std::ifstream f(path);
     if (!f) throw std::runtime_error("Cannot open WGSL shader: " + path.string());
     std::ostringstream ss;
-    if (!pre.empty()) {
-        std::ifstream q(pre);
-        if (!q) throw std::runtime_error("Cannot open WGSL shader: " + pre.string());
+    for (const auto& one : pre) {
+        std::ifstream q(one);
+        if (!q) throw std::runtime_error("Cannot open WGSL shader: " + one.string());
         ss << q.rdbuf();
     }
     ss << f.rdbuf();

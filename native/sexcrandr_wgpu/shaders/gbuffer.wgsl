@@ -603,7 +603,7 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
     let map = mapped(in.worldPos, N, role, base);
     base = mix(base, map.rgb, map.a); metallic *= 1.0 - map.a;
     // No baked occlusion on a part: over 1 it says what light meets inside it, for the path tracer.
-    out.rt0 = vec4<f32>(base, select(1.0, uMat.medium.x, map.a < 0.5 && uMat.medium.x > 1.0 && uFrame.boardParams2.w < 0.5));
+    out.rt0 = vec4<f32>(base, select(1.0, uMat.medium.x, !fieldOn() && uMat.medium.x > 1.0 && uFrame.boardParams2.w < 0.5));
     out.rt1 = vec4<f32>(surfN, clamp(rough, 0.06, 0.98));
     out.rt2 = vec4<f32>(surfN, clamp(clearCoat, 0.0, 1.0));
     out.rt3 = vec4<f32>(clamp(metallic, 0.0, 1.0), clamp(clearCoatRough, 0.06, 0.60), aniso, f32(role));

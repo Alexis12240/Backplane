@@ -92,6 +92,8 @@ fn readTriangle(index: u32) -> BvhTri {
 @group(0) @binding(19) var tBoardBotLayers : texture_2d<f32>;
 @group(0) @binding(20) var tMarkings : texture_2d<f32>; // what is printed or etched on the parts
 
+@group(2) @binding(2) var<storage, read> lamps : Lamps;
+
 @group(1) @binding(0) var outHdr    : texture_storage_2d<rgba32float, write>;
 @group(1) @binding(1) var outAlbedo : texture_storage_2d<rgba32float, write>;
 @group(1) @binding(2) var outNormal : texture_storage_2d<rgba32float, write>;
@@ -612,6 +614,52 @@ fn evalSoftboxNEE(s : Surface, V : vec3<f32>, sbIdx : i32, u1 : f32, u2 : f32,
     return (bsdf.lamp * Le * wMis) * shadowTint / max(1e-8, lightPdf);
 }
 
+// How likely lampNEE looks this way if it looks at this lamp.
+fn lampPdf(l : Lamp, p : vec3<f32>) -> f32 {
+    let q = l.body.w / distance(p, l.body.xyz);
+    if (q > 0.98) { return 0.0; }
+    return 1.0 / (2.0 * PI * (1.0 - sqrt(1.0 - q * q)));
+}
+
+// Light straight from one of the board's own lamps, the likelier the more of it comes here.
+fn lampNEE(s : Surface, V : vec3<f32>, pick : f32, u : vec2<f32>) -> vec3<f32> {
+    if (lamps.count == 0u) { return vec3<f32>(0.0); }
+    let some = min(lamps.count, 16u);
+    let first = select(0u, u32(pick * 7919.0) % lamps.count, lamps.count > some);
+    var all = 0.0;
+    var share : array<f32, 16>;
+    for (var i = 0u; i < some; i++) {
+        let l = lamps.lamp[(first + i) % lamps.count];
+        let q = l.body.xyz - s.pos;
+        let d2 = max(dot(q, q), l.body.w * l.body.w);
+        let w = q * inverseSqrt(max(dot(q, q), 1e-12));
+        share[i] = dot(lampIntensity(l, -w), vec3<f32>(0.2126, 0.7152, 0.0722)) / d2 * max(0.02, dot(s.N, w) + l.body.w * inverseSqrt(d2));
+        all += share[i];
+    }
+    if (all <= 1e-7) { return vec3<f32>(0.0); }
+    var left = fract(pick * 7919.0) * all;
+    var k = 0u;
+    for (; k + 1u < some; k++) { if (left < share[k]) { break; } left -= share[k]; }
+    let l = lamps.lamp[(first + k) % lamps.count];
+    let q = l.body.xyz - s.pos;
+    let d = length(q);
+    let w = q / max(d, 1e-9);
+    let pdf = lampPdf(l, s.pos);
+    var L = w;
+    if (pdf > 0.0) {
+        let c = 1.0 - u.x / (2.0 * PI * pdf);
+        let r = sqrt(max(0.0, 1.0 - c * c));
+        let onb = buildONB(w);
+        L = onb[0] * (r * cos(2.0 * PI * u.y)) + onb[1] * (r * sin(2.0 * PI * u.y)) + w * c;
+    }
+    if (dot(s.N, L) <= 1e-4) { return vec3<f32>(0.0); }
+    let bsdf = evalBsdf(s, V, L);
+    shadowTint = vec3<f32>(1.0);
+    if (d > l.body.w * 1.1 && traceScene(s.pos + s.N * 0.00002, L, 0.00001, d - l.body.w * 1.05, false, true).hit) { return vec3<f32>(0.0); }
+    let much = lampIntensity(l, -w) / max(d * d, l.body.w * l.body.w);
+    return bsdf.f * much * shadowTint * (select(1.0, powerHeuristic(pdf, bsdf.pdf), pdf > 0.0) * all / max(share[k], 1e-9) * f32(lamps.count) / f32(some));
+}
+
 // Light straight from the room round the board, from where it is bright.
 fn evalRoomNEE(s : Surface, V : vec3<f32>, u : vec2<f32>) -> vec3<f32> {
     if (envTable[0] < 1.0) { return vec3<f32>(0.0); }
@@ -734,6 +782,7 @@ struct Passage {
     dir     : vec3<f32>,
     weight  : vec3<f32>,
     turned  : bool, // no lamp was sampled for this direction
+    glow    : vec3<f32>, // the light of the lamps whose bodies it went through
 };
 
 var<private> walkSeed : u32;
@@ -767,9 +816,21 @@ fn mattSkin(p : vec3<f32>, N : vec3<f32>) -> Surface {
     return s;
 }
 
+// The lit lamp in whose body a point is, -1 for none.
+fn lampRound(p : vec3<f32>) -> i32 {
+    var best = -1;
+    var near = 1.0;
+    for (var i = 0u; i < lamps.count; i++) {
+        let d = distance(p, lamps.lamp[i].body.xyz) / (lamps.lamp[i].reach.x * 1.02);
+        if (d < near) { near = d; best = i32(i); }
+    }
+    return best;
+}
+
+// `chip`: whether the chip of a lamp is seen sharply this way, or only what its resin scatters.
 // Follow a ray through clear bodies, and inside the one it starts in when medium > 0, to the next opaque surface, the
 // point where scattered light comes out, or the open.
-fn travel(orig0 : vec3<f32>, dir0 : vec3<f32>, medium0 : f32, color0 : vec3<f32>, includeFloor : bool) -> Passage {
+fn travel(orig0 : vec3<f32>, dir0 : vec3<f32>, medium0 : f32, color0 : vec3<f32>, includeFloor : bool, chip : bool) -> Passage {
     var out : Passage;
     out.weight = vec3<f32>(1.0);
     out.turned = medium0 > 0.0;
@@ -778,8 +839,17 @@ fn travel(orig0 : vec3<f32>, dir0 : vec3<f32>, medium0 : f32, color0 : vec3<f32>
     var medium = medium0;
     var color = color0;
     var scattered = false;
+    var inLamp = -1;
+    if (medium >= 2.0) { inLamp = lampRound(orig); }
     for (var i = 0; i < 24; i++) {
         let hit = traceScene(orig, dir, select(0.000004, 0.00001, i == 0 && medium == 0.0), 100.0, includeFloor && medium == 0.0, false);
+        if (inLamp >= 0 && medium >= 2.0) {
+            let l = lamps.lamp[inLamp];
+            let far = select(0.0, hit.t, hit.hit);
+            var seen = lampHaze(l, orig, dir, far, walkRandom());
+            if (!scattered && chip) { seen += lampChip(l, orig, dir, far); }
+            out.glow += out.weight * seen;
+        }
         if (medium > 0.0) {
             let see = medium >= 2.0;
             let free = -log(max(1e-6, 1.0 - walkRandom())) * (medium - select(1.0, 2.0, see)) * 0.001;
@@ -854,6 +924,7 @@ fn travel(orig0 : vec3<f32>, dir0 : vec3<f32>, medium0 : f32, color0 : vec3<f32>
             orig = p - n * 0.000005;
             medium = select(clouds, 0.0, leaving);
             color = mat.baseColor.rgb;
+            if (medium >= 2.0) { inLamp = lampRound(orig); }
         }
     }
     out.surface = false;
@@ -998,6 +1069,10 @@ fn cs_main(@builtin(global_invocation_id) gid : vec3<u32>) {
             radiance += contrib * select(1.0, 8.0 / lum, bounce > 0 && lum > 8.0);
         }
 
+        // and from the board's own lamps, which count apart from the clamps: they are found on purpose
+        let ownLight = throughput * lampNEE(surf, V, walkRandom(), vec2<f32>(walkRandom(), walkRandom()));
+        radiance += ownLight * min(1.0, select(40.0, 8.0, bounce > 0) / max(dot(ownLight, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-6));
+
         // 2. Importance-sample next BSDF bounce direction
         let nv = max(1e-4, dot(surf.N, V));
         var nextDir : vec3<f32>;
@@ -1070,7 +1145,21 @@ fn cs_main(@builtin(global_invocation_id) gid : vec3<u32>) {
         }
 
         // 3. Trace bounce ray through GPU SAH BVH2 (+ floor plane)
-        let next = travel(rayOrig, nextDir, enters, body, surf.role != 5);
+        let next = travel(rayOrig, nextDir, enters, body, surf.role != 5, pdf > 400.0);
+        if (any(next.glow > vec3<f32>(0.0))) {
+            // A lamp met by a look about was looked for by lampNEE as well.
+            var own = throughput * next.glow;
+            if (enters == 0.0) {
+                var toward = 0.0;
+                for (var i = 0u; i < min(lamps.count, 16u); i++) {
+                    let l = lamps.lamp[i];
+                    let q = l.body.xyz - surf.pos;
+                    if (length(cross(q, nextDir)) < l.reach.x && dot(q, nextDir) > 0.0) { toward = max(toward, lampPdf(l, surf.pos)); }
+                }
+                own *= powerHeuristic(pdf, toward);
+            }
+            radiance += own * min(1.0, select(60.0, 8.0, bounce > 0) / max(dot(own, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-6));
+        }
         throughput *= next.weight;
         if (!next.surface) {
             // Ray escaped to studio softboxes / dark room / 360 HDRI!

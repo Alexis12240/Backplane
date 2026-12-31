@@ -13,6 +13,9 @@
 
 namespace sexcrandr::wgpu_app {
 
+// What a lamp's data sheet says of it at its full current: the light along its axis, and the angle across which there is at least half of that.
+struct LampRating { float mcd = 0, deg = 0; };
+
 // How a board warms over simulated time, as the hub works it out (`mgmt.power.film`).
 // The hub decides the instants, the colours and what happens. This only reads it.
 struct HeatFilm {
@@ -45,6 +48,7 @@ struct HeatFilm {
     std::vector<uint8_t> steps;   // instant by instant, face by face: one more than the step of the scale, 0 where nothing of it runs
     std::map<std::string, int> says;                  // as CopperMap has it
     std::map<std::string, std::vector<float>> lights; // how bright each lamp is at each instant, 0 to 1
+    std::map<std::string, LampRating> rated;
 };
 
 // The volts or the current of a board's copper, as the hub draws them (`mgmt.power.map`): outlines in steps of colour,
@@ -60,6 +64,7 @@ struct CopperMap {
     enum Says : int { Nothing = 0, Named = 1, Past = 2, Fault = 3, Safe = 6 }; // (4 to 5 is how bright a lamp is, field.wgsl)
     std::map<std::string, int> says;
     std::map<std::string, float> lights; // how bright each lamp is, 0 to 1
+    std::map<std::string, LampRating> rated;
 
     // A circuit worked by hand while it runs (`mgmt.power.live`): the cells say whose they are, and the volts come after.
     std::vector<uint8_t> whose;     // one more than the net's place in `nets`, 0 for none
@@ -116,6 +121,15 @@ class HeatLayer {
     std::vector<std::array<float, 6>> newPictures();
     void setSmoke(bool on) { mSmoke = on; }
     void sceneChanged() { mNow.placed = mWas.placed = false; }
+    // The clear body of a lamp, in the scene's metres, for the parts that have one: its light comes from within (lamps.wgsl).
+    struct Lens {
+        Vec3 lo{1e9f, 1e9f, 1e9f}, hi{-1e9f, -1e9f, -1e9f};
+        std::array<float, 3> color{1, 1, 1};
+        float scatter = 2.0f; // mm between two scatters
+        bool below = false;   // it stands under the board
+    };
+    void setLenses(std::map<std::string, Lens> lenses) { mLenses = std::move(lenses); sceneChanged(); mFresh = false; }
+    WGPUBuffer lamps(const WgpuContext& ctx) { mapGroup(ctx); return mLamps; }
 
     // field.wgsl's group, for the pipelines that colour a surface. It is there with or without a simulation.
     WGPUBindGroupLayout mapLayout(const WgpuContext& ctx);
@@ -142,14 +156,20 @@ class HeatLayer {
         float way = 1.0f;
         std::vector<const HeatFilm::Part*> rows;
         std::vector<const float*> bright; // of a circuit worked by hand, in the same way
+        std::vector<bool> lensed;         // of either: it has a lens
+        float level(const std::string& ref) const; // how bright the lamp is now, 0 to 1
         std::vector<const std::vector<float>*> lamps; // of a circuit's film, by their number in the grid
         uint32_t gridW = 1, gridH = 1;
         std::vector<float> grid; // which row (of copper: what the map says of the part) stands over each spot, on the front and then on the back; -1 for none
         bool any() const { return warms || copper.nx; }
-        void place(const sexcrandr::SceneManifest& scene);
+        void place(const sexcrandr::SceneManifest& scene, const std::map<std::string, Lens>& lenses);
         // The part grid over `wide` by `high` mm from (x0, y0): what `row` says of the part that stands over each spot.
         template <class Row> void standOver(const sexcrandr::SceneManifest& scene, float x0, float y0, float wide, float high, Row&& row);
     };
+    void writeLamps(const WgpuContext& ctx, const Mat4& assembly, float over);
+    std::map<std::string, Lens> mLenses;
+    WGPUBuffer mLamps = nullptr;
+    bool mLampsLit = false;
     bool smokes() const { return mNow.warms && mSmoke && !mNow.film.limits.empty(); }
 
     Told mNow, mWas; // the one shown, and the one it takes the place of
