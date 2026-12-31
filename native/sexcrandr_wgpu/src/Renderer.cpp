@@ -2069,10 +2069,13 @@ void DeferredRenderer::presentAccumulated(const WgpuContext& ctx, WGPUTextureVie
             wgpuRenderPassEncoderEnd(pass);
             wgpuRenderPassEncoderRelease(pass);
             wgpuBindGroupRelease(group);
+            timed(ctx, enc, "lens");
         }
         WGPUBindGroup shown = postGroup(ctx, light, lens ? mLens.view : nullptr);
         if (mGlares) mGlare.spread(ctx, enc, mShaderDir, light, mGlareExposure, targetView == mLarger.view ? mShownLarger : 1.0f);
+        timed(ctx, enc, "spread");
         develop(ctx, enc, targetView, shown, part);
+        timed(ctx, enc, "develop");
         wgpuBindGroupRelease(shown);
     } else {
         if (mGlares) mGlare.spread(ctx, enc, mShaderDir, mAccum[1 - mAccumIndex].view, mGlareExposure);
@@ -2273,10 +2276,26 @@ bool DeferredRenderer::denoiseAccumulated(const WgpuContext& ctx, int* outElapse
 }
 
 // Joins `light` with the pictures of a film before it, `larger` times wider and higher than it is, and develops that.
+void DeferredRenderer::timed(const WgpuContext& ctx, WGPUCommandEncoder& enc, const char* pass) {
+    static const bool wanted = std::getenv("SEXCRANDR_PROFILE") != nullptr;
+    static auto began = std::chrono::steady_clock::now();
+    if (!wanted) return;
+    WGPUCommandBuffer part = wgpuCommandEncoderFinish(enc, nullptr);
+    wgpuQueueSubmit(ctx.queue, 1, &part);
+    wgpuCommandBufferRelease(part);
+    wgpuCommandEncoderRelease(enc);
+    wgpuDevicePoll(ctx.device, true, nullptr);
+    const auto now = std::chrono::steady_clock::now();
+    if (pass) std::cout << "pass " << pass << ' ' << std::chrono::duration<double, std::milli>(now - began).count() << std::endl;
+    began = now;
+    enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
+}
+
 void DeferredRenderer::showLarger(const WgpuContext& ctx, Past& past, WGPUTextureView light, const char* way, float larger) {
-    const auto began = std::chrono::steady_clock::now();
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
+    timed(ctx, enc, nullptr);
     past.join(ctx, enc, mShaderDir, mLinearSampler, light, mGBufDepth.view, mTracedView, grown(mWidth, larger), grown(mHeight, larger), way);
+    timed(ctx, enc, "join");
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
     wgpuQueueSubmit(ctx.queue, 1, &cb);
     wgpuCommandBufferRelease(cb);
@@ -2291,11 +2310,6 @@ void DeferredRenderer::showLarger(const WgpuContext& ctx, Past& past, WGPUTextur
     mLargerShown = &past;
     mShownLarger = larger;
     presentAccumulated(ctx, larger > 1.0f ? mLarger.view : mHeadlessOut.view);
-    static const bool timed = std::getenv("SEXCRANDR_PROFILE") != nullptr;
-    if (timed) {
-        wgpuDevicePoll(ctx.device, true, nullptr);
-        std::cout << "pass finish " << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count() << std::endl;
-    }
 }
 
 bool DeferredRenderer::renderTraced(const WgpuContext& ctx, const CameraState& cam, RenderSettings rs, uint32_t samples, bool finest,
