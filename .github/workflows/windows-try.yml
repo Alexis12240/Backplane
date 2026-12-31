@@ -18,7 +18,7 @@ defaults:
   run: { shell: bash }
 jobs:
   # `parts-from`: `run ID`, a run whose built programs are used again, the window's built anew over them (`run ID host`: the hub's); `new` builds all, with the day to make a push of it;
-  # `renderer`: the renderer alone, tried without a window, as published and with the ray tracing cores' library
+  # `renderer`: the renderer alone, tried without a window, as published and with the ray tracing cores' library (`new DAY LETTER rays`: the folder with that)
   parts:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -28,9 +28,9 @@ jobs:
         with: { persist-credentials: false }
       - id: r
         run: |
-          read -r how id crate _ < test/windows/try/parts-from
+          read -r how id crate cores < test/windows/try/parts-from
           if [ "$how" = run ]; then crates="[\"$([ "$crate" = host ] && echo host || echo gpui)\"]"; else id=; crates='["host","gpui"]'; fi
-          rays='["0"]'; if [ "$how" = renderer ]; then rays='["0","1"]' crates='[]'; fi
+          rays='["0"]'; if [ "$how" = renderer ]; then rays='["0","1"]' crates='[]'; elif [ "$cores" = rays ]; then rays='["1"]'; fi
           { echo "run=$id"; echo "crates=$crates"; echo "rays=$rays"; } >> "$GITHUB_OUTPUT"
   renderer:
     needs: parts
@@ -103,7 +103,7 @@ jobs:
           for f in lights/*.jpg; do echo "PIC ${{ matrix.rays }}-$(basename "$f" .jpg)"; base64 "$f"; echo PICEND; done
           exit $r
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with: { name: "${{ matrix.rays == '1' && 'renderer-rays' || 'part-renderer' }}", path: out, retention-days: 3 }
+        with: { name: "${{ matrix.rays == '1' && needs.parts.outputs.crates == '[]' && 'renderer-rays' || 'part-renderer' }}", path: out, retention-days: 3 }
   programs:
     needs: parts
     if: needs.parts.outputs.crates != '[]'
@@ -158,6 +158,9 @@ jobs:
           git clone -q --depth 1 --branch 10.0.0 --filter=blob:none --sparse https://gitlab.com/kicad/code/kicad.git kc; git -C kc sparse-checkout set demos/pic_programmer
           mkdir -p $d/demo; cp -r kc/demos/pic_programmer $d/demo/; cp -r test/windows/try/{seed.py,power.json,destellador,destellador.json,boton,boton.json} $d/demo/
           for f in "Probar Backplane.cmd" LEEME.txt; do sed 's/$/\r/' "test/windows/try/$f" > "SexyBoard-Windows/$f"; done   # Windows' line ends
+          if [ "${{ contains(needs.parts.outputs.rays, '1') }}" = true ]; then   # another way in, should a card draw wrong with its ray tracing cores
+            sed 's/^start /set "SEXCRANDR_RAYS=0"\n&/' "test/windows/try/Probar Backplane.cmd" | sed 's/$/\r/' > "SexyBoard-Windows/Probar sin nucleos RTX.cmd"
+          fi
           git rev-parse HEAD > SexyBoard-Windows/VERSION.txt
           du -sh SexyBoard-Windows; ls -la $d
       - name: KiCad, as the person has it

@@ -11,4 +11,6 @@ En 3D, un clic en una pieza dice cuál es y arrastrar gira la placa.
 Para el 3D realista (SexyRendr) hace falta KiCad 10 o 9 instalado. Los agentes y Git se usan los que ya tengas en Windows.
 Todo se guarda en la carpeta "datos". Tu Backplane instalado, si lo tienes, no cambia. Para borrar la prueba, cierra Backplane y borra la carpeta.
 
+Con una tarjeta RTX, SexyRendr usa sus núcleos de trazado de rayos. Si algo se ve raro o el 3D se cierra, cierra Backplane y abre "Probar sin nucleos RTX", si está: es lo mismo sin ellos.
+
 Si el 3D tarda o va trabado, manda datos\hub.log y datos\3d.log: dicen cuánto tomó cada paso y qué tarjeta gráfica dibuja.
