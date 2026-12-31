@@ -136,7 +136,7 @@ void SceneBvh::build(const LoadedScene& scene, const Mat4& assembly, const std::
     order.reserve(rawTris.size() + spare);
 
     struct Bin { Aabb box; uint32_t in = 0, out = 0; };
-    constexpr int kBins = 16;
+    static constexpr int kBins = 16; // static: Visual C++ does not see it in a lambda within a lambda
     // What a step down the tree costs, in triangles tested.
     constexpr float kStep = 2.0f;
 
