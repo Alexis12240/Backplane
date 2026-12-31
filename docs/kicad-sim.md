@@ -243,8 +243,8 @@ the page plays it over and over, slower than it is when it is short, and says ho
   fully at 20 mA, which is an assumption and is said beside the film. How bright that looks is an illustration; the current is the simulation's.
 - The limits are judged at every kept instant and the worst is told. The panel's volts and currents are those of the instant the most flows at.
 - The heat of a run is by the mean power of the stretch, over every point of it, as if it went on so. A power-up that happens once is not that.
-- Firmware is not run. The pins of a programmable part are given as sources in `directives`, and `note` says so. A part without a model stands still
-  and is named.
+- Firmware is not run in a `run`. The pins of a programmable part are given as sources in `directives`, and `note` says so. While the parts are worked,
+  an ATmega328P runs its own ("A program on a chip", below). A part without a model stands still and is named.
 
 ### Parts that are worked
 
@@ -271,6 +271,76 @@ desktop. The web and the phones do not show it.
 | a voltmeter on each side of a contact | 10 MΩ | an assumption: without it a net let go of shows the volts that leak through 100 MΩ |
 
 The first four are taken for other makers' parts too, and there they are assumptions. Contacts do not bounce here; a real one does (B3F: 5 ms max.).
+
+### Parts that answer
+
+What a part does with its current is told by its model, by a node inside its `.subckt` (`acts::answers`): `bp_arm` (a relay's armature, 0 to 1), `bp_tone`
+(Hz), `bp_rpm`, `bp_open` (1: a fuse has melted), `bp_reg` (a regulator: 0 its input is too low, 1 it holds its output, 2 it is at its current limit, drawn in
+the colour of a part past its limit, 3 it is too hot and holds back, drawn as a fault), `bp_degc` (its junction), `bp_rail` (an amplifier: 1 as high as it goes, -1 as
+low, 0 in range), `bp_out` (1 an output that is high). A node ending in `_a` or `_b` is told of that half (`U3A`, `U3B`). Any model can have one. The bar says it in words, a melted fuse is drawn in the colour of a fault, and
+a tone is played at its pitch, one at a time, as loud as the notifications are set (Linux by `paplay` or `aplay`, Windows; not on a Mac yet).
+`deploy/skills/kicad-sim/references/answering.lib` has the models, each with its source:
+
+| Part | From its maker | Checked in ngspice | Assumed |
+|---|---|---|---|
+| LEDs: Stanley EFR5365S red, FY3863X yellow, OptoSupply OSUB3131P blue, OSWT5111A white | the diode law with a series resistance, fitted to measured points (Bee Technologies' device modeling reports) | at most 25 mV off the points | blue below 1 mA; white was measured at 40 °C |
+| Omron G5LE-1 DC5 | coil 63 Ω, operates at 75 %, releases at 10 %, 10 ms and 5 ms at most, 100 mΩ, 100 MΩ (K100-E1-06) | pulls in 9.5 ms after 5 V | the limits stand for the values; no coil inductance |
+| Multicomp Pro ABI-009-RC | 6 V, 4 to 8 V, 30 mA at most, 2300 ± 300 Hz | sounds from 4 V | draws its most, evenly with the volts |
+| Mabuchi RE-140RA-18100 | 3 V: 10900 r/min and 0.16 A free, 2.04 A held still | 10900 r/min, 0.160 A | 0.1 s to come up to speed; nothing on its shaft |
+| Littelfuse 0451.500 | 0.42 Ω, melts at 0.0795 A²s, holds 100 % for 4 h, opens within 5 s at 200 % | 3.4 A opens it in 7 ms | 150 % is the most it holds for ever |
+| Green LED, 5 mm InGaN | no maker's table was found: ten points one person measured on a LED with no name (sci.electronics.design) | at most 16 mV off; 3.21 V at 20 mA, where Avago HLMP-HM65 says 3.2 V typical | the curve's shape is that one LED's |
+| 1N4148, 1N4007 | Diodes Incorporated's SPICE parameters | 0.74 V at 10 mA (1N4148W's sheet: 0.855 at most), 0.92 V at 1 A (1 V at most) | |
+| 1N5819 | the most its sheet allows (onsemi 1N5817/D): 0.34, 0.6 and 0.9 V at 0.1, 1 and 3 A | 0.341 V, 0.600 V | the limits stand for the values; under 0.1 A it is a guess. The maker's SPICE model breaks the sheet's limit and is not used |
+| BZX84C5V1 | Diodes Incorporated's model, made one diode | 5.10 V at 5 mA, 4.79 V at 1 mA | |
+| 2N3904, 2N3906 | the SPICE parameters in Fairchild's datasheets | 2N3904: 0.09 V at 10 mA with 1 mA of base (0.2 at most), gain 160 at 8 mA; 2N3906: 0.06 V (0.25 at most) | |
+| 2N7000 | the typical values of onsemi NDS7002A/D | 2.03 V at 1 mA (2.1), 1.20 ohm at 10 V, 1.80 ohm at 4.5 V | leaks its most, 1 µA at 48 V. A real one's threshold is 0.8 to 3 V |
+| L7805C, AMS1117-3.3 | output, dropout, own draw, limit (ST DocID2143, AMS) | 4.99 V at 0.5 A and 3.30 V at 0.1 A; follow the input under 7 V and 4.4 V; limits 1.82 A with 9 V in and 1.1 A | the dropout at 1 A at every current; 10 µs to answer |
+| Their heat | L7805: 50 °C/W to the air, 5 to the tab (ST), off at 150 °C (TI LM340, SNOSBT0L). AMS1117: 90, 15 and 165 °C (AMS) | L7805 with 9 V in and 1 ohm on its output: held back after 3.5 s, near 150 °C | one mass, its package's weight (MCC) as copper or the like: 0.743 and 0.0447 J/K; no heatsink, air at 25 °C. A real one goes off and on again round its limit; the model settles on it |
+| NE555 | TI SLFS022K: thresholds at 1/3 and 2/3 of the supply, 1.7 V lost when high, 0.15 V at 8 mA when low | 1.50 Hz with 1k, 47k and 10 µF, where the sheet's formula says 1.52 | the drop when high is that at 100 mA at every current |
+| LM358 | TI SLOS068AB: gain 100000, 0.7 MHz, 0.3 V/µs, tops 1.5 V under the supply, 40 mA out and 20 in | a follower at 1 V gives 1.00 V | nears its limits evenly; no offset, no bias current |
+| LM393 | TI SLCS005AH: 0.13 V at 4 mA, 1.3 µs | 0.130 V at 4 mA | takes 6 mA at most (what the sheet assures); no offset |
+
+A diode, a bipolar transistor or a MOSFET with a plain `.model`, whoever wrote it, needs no node: `acts::devices` finds it and livesim tells what it does from the
+volts of its pins and its amps. Under 0.1 mA it is said to block or to be off (an assumption: what a small part leaks is far less).
+
+Resistors and capacitors need no model either. A resistor is told only past the watts it bears, drawn past its limit: what its value states (`1R 2W`), or by its footprint
+(chips: Vishay document 20035; through-hole: Yageo CFR). A footprint that is not known says nothing. A capacitor of 100 µF or more tells what it is charged to
+(under that it is over before it can be followed, an assumption); any from 1 µF is told when it is past the volts its value states (`10uF/16V`), or when a polarized one
+is charged backwards by more than 1 V (Nichicon's technical notes).
+
+| It says | When |
+|---|---|
+| conducts, blocks | a diode with its anode over its cathode; else |
+| holds | a diode in reverse past 0.8 of its model's `Bv` (a zener) |
+| fully on | a bipolar transistor with both junctions forward biased (VCE under VBE); a MOSFET with VDS under VGS - VT (Sedra and Smith, Microelectronic Circuits) |
+| partly on | in between: it amplifies, and warms the most |
+
+A part inside a `.subckt` with no `bp_` node only tells its amps. A melted fuse stays open until the page is closed and opened again. A case keeps its model files' text, so it can be worked after its project has moved.
+
+### A program on a chip
+
+A case with `programs: {U1: "firmware/blink.hex"}` (or `{U1: {file, mhz}}`, 16 MHz without it) runs that program while its parts are worked: the compiled one, as the
+Arduino IDE's "Export compiled binary" or `avr-objcopy -O ihex` writes it. The part has the model `MCU_ATMEGA328P` of `answering.lib` (the chip of an Arduino Uno, the
+only one so far). A 128 x 64 display with an SSD1306 on its SDA and SCL is `SCREEN_SSD1306_3C` or `SCREEN_SSD1306_3D`, by its address.
+
+- The chip is emulated in the hub (`native/host/crates/bp-avr`, written from Microchip's DS40002198 and DS40002061): every instruction by its clocks, the ports
+  and pin interrupts, timers 0, 1 and 2 with their PWM, the converter, the serial port's sending, the two-wire bus and SPI as master, the EEPROM. It was run beside avr8js, an open
+  emulator, over 200,000 random instructions; where the two differ the manual was followed. Not there: the watchdog, writing the flash, what the serial port
+  receives, input capture, answering as a slave on the bus.
+- ngspice and the chip go together (`chips.rs`): at each step ngspice says the volts of the pins and how far it means to go, the chip runs that far, and the step is
+  cut to end where a pin of it changes. Changes closer than 2 µs are one. The volts and amps on the page are the mean since the picture before, as a meter reads PWM. A pin is a resistor to the supply or to ground, so what hangs on it loads it.
+- A pin hears high over 0.6 of the supply and low under 0.3, and between them what it heard before. The chip starts 65 ms after its supply passes 2.7 V, and forgets when it goes.
+- The bus is not worked wave by wave: a byte takes its time, needs both wires held up, and reaches the display on the same two nets.
+  The display understands the SSD1306's commands but for scrolling by itself, and shows nothing until its charge pump and its panel are turned on, as the real one.
+- The page says that the program runs and the last line it sent over its serial port, and when a pin gives more than the 40 mA it bears (drawn past its limit).
+  What the display shows is drawn on its glass in the 3D, for the footprints `Display:Adafruit_SSD1306` and `Adafruit_SSD1306_No_Mounting_Holes`.
+
+| Part | From its maker | Assumed |
+|---|---|---|
+| ATmega328P | a pin loses 0.8 V giving and 0.9 V taking 20 mA at 5 V and 85 °C at most; its pull-up 20 to 50k; draws 5.2 mA at 8 MHz | those limits stand for the values, 35k, twice the draw at 16 MHz; the clock is the case's, whatever is on XTAL1 and XTAL2 |
+| SSD1306 display, as Adafruit's 938 | 3 to 5 V, about 20 mA while it shows; address 0x3C or 0x3D | 10k to its supply on each wire; the draw does not follow how many dots are lit; starts by itself, as the module's own reset does; how bright it looks is an illustration |
+
+Inside a model `GND` is ngspice's node 0, wherever it is wired: a model's ground pin needs another name (`VSS` here), or what flows there is missing at its pad.
 
 ### A fault, a step at a time
 

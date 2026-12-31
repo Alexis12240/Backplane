@@ -1776,7 +1776,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     mJoined = joining && runTonemap && targetView;
     WGPUBindGroup shown = mTonemapBG[writeAccum];
     if (mJoined) shown = postGroup(ctx, mPast.join(ctx, enc, mShaderDir, mLinearSampler, mAccum[writeAccum].view, mGBufDepth.view,
-                                                   {invVp, steady * Mat4::lookAt(baseEye, cam.targetOffset, up), sampleIdx}, mWidth, mHeight));
+                                                   {invVp, steady * Mat4::lookAt(baseEye, cam.targetOffset, up), sampleIdx, inverseMat4(model), mHeat.newPictures()}, mWidth, mHeight));
 
     // --- Pass 5: Optical Bloom + Blender 5 AgX Tonemap ---
     if (runTonemap && targetView) {

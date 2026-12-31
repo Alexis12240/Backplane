@@ -1,0 +1,5 @@
+[package]
+name = "bp-avr"
+version = "0.17.4"
+edition = "2021"
+publish = false

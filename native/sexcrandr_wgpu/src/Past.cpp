@@ -1,13 +1,17 @@
 #include "Past.h"
 
+#include <algorithm>
 #include <cstring>
 
 namespace sexcrandr::wgpu_app {
 
 namespace {
+constexpr size_t kDisplays = 4; // past.wgsl
 struct alignas(16) Ubo {
     float fromNow[16], now[16], past[16];
     float width, height, samples, known;
+    float onBoard[16];
+    float begun[kDisplays][8]; // the first number after the six: whether there is one
 };
 } // namespace
 
@@ -76,7 +80,12 @@ WGPUTextureView Past::join(const WgpuContext& ctx, WGPUCommandEncoder enc, const
     u.width = float(width);
     u.height = float(height);
     u.samples = float(view.samples);
-    u.known = mKnown ? 1.0f : 0.0f;
+    u.known = mKnown && view.begun.size() <= kDisplays ? 1.0f : 0.0f;
+    std::memcpy(u.onBoard, view.onBoard.m, sizeof(u.onBoard));
+    for (size_t i = 0; i < std::min(view.begun.size(), kDisplays); ++i) {
+        std::memcpy(u.begun[i], view.begun[i].data(), sizeof(view.begun[i]));
+        u.begun[i][6] = 1.0f;
+    }
     wgpuQueueWriteBuffer(ctx.queue, mUbo, 0, &u, sizeof(u));
 
     const int to = 1 - mAt;

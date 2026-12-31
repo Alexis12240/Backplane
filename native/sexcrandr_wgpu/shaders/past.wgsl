@@ -9,6 +9,8 @@ struct Uniforms {
     size    : vec2<f32>,
     samples : f32,          // in this picture
     known   : f32,          // whether there is a picture before
+    onBoard : mat4x4<f32>,  // the world to the board, m
+    begun   : array<array<vec4<f32>, 2>, 4>, // displays that show another picture: corner and one side, mm; the other side, and whether there is one
 };
 
 @group(0) @binding(0) var<uniform> u : Uniforms;
@@ -95,6 +97,15 @@ fn fs_main(@builtin(position) at : vec4<f32>) -> Out {
     out.light = own;
     out.far = vec2<f32>(clipNow.w, u.samples);
     if (u.known < 0.5 || clipPast.w <= 0.0) { return out; }
+    // Numbers one over the other cannot be read: a display's new picture has nothing of the one before.
+    let spot = (u.onBoard * world).xyz * 1000.0;
+    for (var i = 0; i < 4; i++) {
+        let a = u.begun[i][0];
+        let b = u.begun[i][1];
+        if (b.z < 0.5) { break; }
+        let q = vec2<f32>(dot(spot.xz - a.xy, a.zw) / dot(a.zw, a.zw), dot(spot.xz - a.xy, b.xy) / dot(b.xy, b.xy));
+        if (all(q > vec2<f32>(0.0)) && all(q < vec2<f32>(1.0))) { return out; }
+    }
     let uv = at.xy / u.size + screen(clipPast) - screen(clipNow);
     if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) { return out; }
 

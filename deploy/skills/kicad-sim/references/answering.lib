@@ -1,0 +1,266 @@
+* Parts that answer to a current where a person sees or hears it, for a circuit that is worked by hand (docs/kicad-sim.md, "Parts that answer").
+* Each says its source, and what is assumed. A part of another maker has other numbers: change them for its datasheet's.
+* A node called bp_... is what the page shows: bp_arm a relay's armature (0 at rest, 1 pulled in), bp_tone what a sounder sounds at, Hz,
+* bp_rpm a shaft's turns a minute, bp_open 1 for a fuse that has melted, bp_reg a regulator, bp_degc how hot, bp_rail an
+* amplifier, bp_out an output (each says its numbers below). A diode, a bipolar transistor or a MOSFET with a plain .model needs none: what it does is told from its volts and amps.
+
+* --- LEDs: the diode law with a series resistance, V = N Vt ln(I/Is) + Rs I, fitted by least squares to measured points at 25 C.
+* Red, Stanley EFR5365S (5 mm). Points of 10 uA to 50 mA: Bee Technologies, Device Modeling Report EFR5365S (2005). Worst 25 mV off.
+.model LED_RED D(Is=3.629e-18 N=2.079 Rs=6.295)
+* Yellow, Stanley FY3863X (3 mm). 10 uA to 50 mA: Bee Technologies, Device Modeling Report FY3863X. Worst 9 mV off.
+.model LED_YELLOW D(Is=7.731e-24 N=1.51 Rs=0.8944)
+* Blue, OptoSupply OSUB3131P (3 mm). 1 to 100 mA: Bee Technologies, Device Modeling Report OSUB3131P. Worst 9 mV off; below 1 mA it is a guess.
+.model LED_BLUE D(Is=5.288e-13 N=4.699 Rs=5.462)
+* White, OptoSupply OSWT5111A (5 mm). 0.5 to 50 mA at 40 C: Bee Technologies, Device Modeling Report OSWT5111A. Worst 19 mV off.
+.model LED_WHITE D(Is=1.045e-15 N=3.773 Rs=12.23)
+* Green, true green (InGaN, 525 nm, 5 mm). No maker's table of points was found: the curve is that of ten points one person measured on a LED with no
+* name, 0.44 to 15.5 mA (sci.electronics.design, "Green LED I-V Curve"), worst 16 mV off. At 20 mA it gives 3.21 V; Avago HLMP-HM65 (AV02-1485EN) says 3.2 V
+* typical, 2.8 to 3.8 V. A yellow-green one (GaP, AlInGaP) drops about 2 V: this is not its curve.
+.model LED_GREEN D(Is=4.931e-13 N=4.887 Rs=6.275)
+
+* --- Relay, Omron G5LE-1 DC5 (Cat. No. K100-E1-06): coil 63 ohm, must operate at 75 % of 5 V, must release at 10 %, operate 10 ms max., release
+* 5 ms max., contacts 100 mohm max., insulation 100 Mohm min. The limits are taken as the values. The coil's inductance is not in the sheet: left out.
+* Pins as KiCad's Relay:G5LE-1: 1 common, 2 and 5 coil, 3 closed when pulled in, 4 closed at rest.
+.subckt RELAY_G5LE_DC5 1 2 3 4 5
+Rcoil 2 5 63
+Bcoil bp_v 0 V=abs(V(2,5))
+Rh bp_h 0 1k
+Sh bp_one bp_h bp_v 0 PULL
+Vone bp_one 0 1
+Carm bp_arm 0 1
+Barm 0 bp_arm I=V(bp_h)>0.5 ? 100*min(1,(1-V(bp_arm))*50) : -200*min(1,V(bp_arm)*50)
+Bno bp_no 0 V=V(bp_arm)-0.95
+Bnc bp_nc 0 V=0.05-V(bp_arm)
+Sno 1 3 bp_no 0 CONTACT
+Snc 1 4 bp_nc 0 CONTACT
+.model PULL SW(Ron=1 Roff=1e9 Vt=2.125 Vh=1.625)
+.model CONTACT SW(Ron=0.1 Roff=1e8 Vt=0 Vh=0.01)
+.ends
+
+* --- Buzzer with its own drive, Multicomp Pro ABI-009-RC: 6 VDC rated, sounds from 4 to 8 V, 30 mA max. at 6 V, 2300 +/-300 Hz. The most it
+* draws is taken for what it draws, evenly with the volts. Pin 1 is the plus.
+.subckt BUZZER_ABI009 1 2
+R1 1 2 200
+Btone bp_tone 0 V=V(1,2)>4 ? 2300 : 0
+.ends
+
+* --- DC motor, Mabuchi RE-140RA-18100 with nothing on its shaft: at 3 V 10900 r/min and 0.16 A free, 2.04 A held still. From those, R = 3/2.04 and
+* the volts per rad/s = (3 - 0.16 R)/1141.5. How long it takes to come up to speed is not in the sheet: 0.1 s is
+* assumed (5596 = 1/(0.1 (2.4218e-3/R + 0.16/1141.5))).
+.subckt MOTOR_RE140RA 1 2
+R1 1 a 1.4706
+Vi a b 0
+Be b 2 V=2.4218e-3*V(w)
+Cw w 0 1
+Bw 0 w I=(I(Vi)-0.16*V(w)/1141.5)*5596
+Brpm bp_rpm 0 V=V(w)*9.5493
+.ends
+
+* --- Fuse, Littelfuse 0451.500 (NANO2, fast-acting, 0.5 A): 0.42 ohm cold, melts at 0.0795 A2s; holds 4 h at 100 % and opens within 5 s at 200 %.
+* It warms by I2t and loses it at the rate that lets it hold 150 % for ever: that is assumed, between the two the sheet gives. It stays open.
+.subckt FUSE_0451_500 1 2
+Rf 1 a 0.42
+Vi a b 0
+Cx x 0 1
+Bx 0 x I=4.398*V(p,n)/(1+14.66*abs(V(p,n)))-V(x)*44u-(V(x)>V(top) ? (V(x)-V(top))*100 : (V(x)<5m ? (V(x)-5m)*100 : 0))
+Bo bp_open 0 V=V(x)>1.2 ? 1 : 0
+Bn n 0 V=1.2-V(x)
+Sf b 2 n 0 LINK
+.model LINK SW(Ron=1m Roff=1e9 Vt=0 Vh=0.05)
+.ends
+
+* --- Diodes, by the parameters their maker gives (Diodes Incorporated, SPICE models of 1N4148W, 1N4007 and BZX84C5V1, given "as is").
+.model DIODE_1N4148 D(Is=10.4n N=2.07 Rs=51.5m Bv=75 Ibv=1u Cjo=2p M=0.333 Tt=5.76n)
+.model DIODE_1N4007 D(Is=76.9p N=1.45 Rs=42m Bv=1000 Ibv=5u Cjo=26.5p M=0.333 Tt=4.32u)
+* Schottky 1N5819, solved for the most its sheet allows (onsemi 1N5817/D Rev. 11): 0.34 V at 0.1 A, 0.6 V at 1 A, 0.9 V at 3 A. A real one drops less.
+* Its maker's SPICE model (Diodes Incorporated) drops 0.76 V at 1 A, over the limit of the sheet, and is not used. Under 0.1 A it is a guess.
+.model DIODE_1N5819 D(Is=0.0008598 N=2.674 Rs=0.112 Bv=40 Ibv=1m Cjo=203p M=0.333)
+* Zener 5.1 V. The maker's is two diodes and 2.74 V in series; this is the same curve in one: 5.1 V at 5 mA, N 3 and 44.5 ohm past it.
+.model ZENER_BZX84C5V1 D(Is=28.3p N=1.1 Rs=44.5 Bv=4.875 Ibv=5m Nbv=3 Cjo=66.2p Vj=0.75 M=0.33 Tt=50.1n)
+
+* --- Bipolar transistors, by the parameters in their datasheets (Fairchild, 2N3904/MMBT3904/PZT3904 and 2N3906/MMBT3906/PZT3906, Rev A, 2001).
+.model BJT_2N3904 NPN(Is=6.734f Xti=3 Eg=1.11 Vaf=74.03 Bf=416.4 Ne=1.259 Ise=6.734f Ikf=66.78m Xtb=1.5 Br=0.7371 Nc=2 Isc=0 Ikr=0 Rc=1 Cjc=3.638p Mjc=0.3085 Vjc=0.75 Fc=0.5 Cje=4.493p Mje=0.2593 Vje=0.75 Tr=239.5n Tf=301.2p Itf=0.4 Vtf=4 Xtf=2 Rb=10)
+.model BJT_2N3906 PNP(Is=1.41f Xti=3 Eg=1.11 Vaf=18.7 Bf=180.7 Ne=1.5 Ise=0 Ikf=80m Xtb=1.5 Br=4.977 Nc=2 Isc=0 Ikr=0 Rc=2.5 Cjc=9.728p Mjc=0.5776 Vjc=0.75 Fc=0.5 Cje=8.063p Mje=0.3677 Vje=0.75 Tr=33.42n Tf=179.3p Itf=0.4 Vtf=4 Xtf=6 Rb=10)
+
+* --- MOSFET 2N7000, solved for the typical values of onsemi NDS7002A/D Rev. 11: 2.1 V at 1 mA, 1.2 ohm at 10 V and 0.5 A, 1.8 ohm at 4.5 V and 75 mA,
+* 320 mS at 0.2 A, Ciss 20 pF, Coss 11 pF, Crss 4 pF. Its threshold may be 0.8 to 3 V: a board must not count on 2.1. The diode in it is the 2N7002's (0.88 V, 115 mA),
+* and off it leaks its most, 1 uA at 48 V.
+.model FET_2N7000 VDMOS(Vto=2.035 Kp=0.4805 Rs=0.844 Rd=0.0775 Rds=48meg Cgs=16p Cgdmax=20p Cgdmin=4p Cjo=17p Is=2.8e-16)
+
+* --- Regulators: the output is held while the input is more than the dropout above it, then follows it; past the current limit it falls. The limits
+* are taken as the values where the sheet gives no typical. Each answers in 10 us, which is assumed. bp_reg: 0 its input is too low, 1 it holds its
+* output, 2 it is at its current limit, 3 it is too hot and holds back; bp_degc its junction, C. It warms from 25 C by its volts times its amps through the
+* sheet's resistances (cold when it is switched on, and in an .op), with the package's weight as copper (385 J/kg K) to warm: with a board's copper to help a small one warms less and slower. At its limit
+* temperature it gives no more than keeps it there, within 3 C; a real one may go off and on. That, the 25 C and the copper are assumed (1.93 g and
+* 0.116 g: MCC's list of package weights).
+* L7805C (TO-220, no heatsink), ST DocID2143 Rev 33: 5 V, drops 2 V at 1 A (assumed at every current), draws 8 mA max., 100 mV max. from 5 mA to
+* 1.5 A, 2.2 A peak limit, 0.75 A with 35 V across it (a straight line between them is assumed), 5 C/W to the case and 50 C/W to the air. Off at 150 C:
+* TI's sheet of the same part (LM340, SNOSBT0L), ST's gives no number. Pins as KiCad's Regulator_Linear:L7805: 1 in, 2 ground, 3 out.
+.subckt REG_L7805 1 2 3
+Bt t 2 V=min(5,max(0,V(1,2)-2))
+Rt t s 1k
+Ct s 2 10n
+Bu u 0 V=(V(s,3)+sqrt(V(s,3)*V(s,3)+4u))/2
+Bi 1 i I=V(u)/(0.02+V(u)/V(l))
+Vi i 3 0
+Bl l 0 V=1m+(1-V(off))*max(0.75,2.2-1.45*max(0,V(1,3))/35)
+Bq 1 2 I=8m*min(1,max(0,V(1,2)/2))
+Bp 0 case I=V(w)*min(1,time*1000)
+Bw w 0 V=max(0,V(1,3))*I(Vi)+8m*max(0,V(1,2))
+Ccase case 0 0.743
+Rcase case 0 45
+Bj bp_degc 0 V=25+V(case)+5*V(w)*min(1,time*1000)
+Rj bp_degc j 1k
+Cj j 0 10u
+Boff off 0 V=0.5+0.5*tanh((V(j)-150)/3)
+Breg bp_reg 0 V=V(off)>0.1 ? 3 : (V(1,2)<7 ? 0 : (I(Vi)>0.95*V(l) ? 2 : 1))
+.ends
+* AMS1117-3.3 (SOT-223), Advanced Monolithic Systems: 3.3 V, drops 1.1 V at 1 A (assumed at every current), draws 5 mA, 15 mV max. from 0 to 1 A, limit
+* 1.1 A, 15 C/W to its tab and 90 C/W to the air, off at 165 C. 15 V at most on its input. Pins as KiCad's Regulator_Linear:AMS1117-3.3: 1 ground, 2 out, 3 in.
+.subckt REG_AMS1117_33 1 2 3
+Bt t 1 V=min(3.3,max(0,V(3,1)-1.1))
+Rt t s 1k
+Ct s 1 10n
+Bu u 0 V=(V(s,2)+sqrt(V(s,2)*V(s,2)+4u))/2
+Bi 3 i I=V(u)/(3m+V(u)/V(l))
+Vi i 2 0
+Bl l 0 V=1m+1.1*(1-V(off))
+Bq 3 1 I=5m*min(1,max(0,V(3,1)/1.1))
+Bp 0 case I=V(w)*min(1,time*1000)
+Bw w 0 V=max(0,V(3,2))*I(Vi)+5m*max(0,V(3,1))
+Ccase case 0 0.0447
+Rcase case 0 75
+Bj bp_degc 0 V=25+V(case)+15*V(w)*min(1,time*1000)
+Rj bp_degc j 1k
+Cj j 0 10u
+Boff off 0 V=0.5+0.5*tanh((V(j)-165)/3)
+Breg bp_reg 0 V=V(off)>0.1 ? 3 : (V(3,1)<4.4 ? 0 : (I(Vi)>0.95*V(l) ? 2 : 1))
+.ends
+
+* --- Analog chips, written from their sheets' typical values and not their makers' models. bp_rail: an amplifier whose output is as high (1) or as low (-1)
+* as it goes, 0 in between, where it does what its feedback asks; bp_out: 1 an output that is high (or let go), 0 low. _a and _b are the halves.
+* A few picofarads (a nanofarad for the amplifier) on an output are there for the simulator to settle and are not in the sheets.
+* Timer NE555, TI SLFS022K: three 5k resistors set 2/3 and 1/3 of the supply (3.33 and 1.67 V at 5 V), reset under 0.7 V, the output drops 1.7 V when high
+* (at 100 mA; assumed at every current) and has 19 ohm when low (0.15 V at 8 mA), as its discharge has. Draws 2 mA high, 3 mA low. 4.5 to 16 V.
+* A blinker never settles, so where a circuit settles (.op) its output is taken as high.
+* Pins 1 ground, 2 trigger, 3 out, 4 reset, 5 control, 6 threshold, 7 discharge, 8 supply.
+.subckt TIMER_NE555 1 2 3 4 5 6 7 8
+R1 8 5 5k
+R2 5 m 5k
+R3 m 1 5k
+Bq q 0 V=0.5+0.5*tanh((V(k)-0.5)*20)
+Vkick kick 0 PULSE(0 1 1u 1u 1u 20u)
+Bs s 0 V=0.5+0.5*tanh((V(m,1)-V(2,1))*200)
+Br r 0 V=(0.5+0.5*tanh((V(6,1)-V(5,1))*200))*(1-V(s))
+Be e 0 V=(0.5+0.5*tanh((V(8,1)-3)*5))*(0.5+0.5*tanh((V(4,1)-0.7)*20))
+Bset 0 k I=1m*(V(e)*(V(s)+V(kick))*(1-V(k))-(V(r)+1-V(e))*V(k)+V(k)*(1-V(k))*(V(k)-0.5))
+Ck k 0 1n
+Rk k 0 1e9
+Cd 7 1 10p
+Co 3 1 10p
+Bu u 0 V=(V(8,3)-1.7+sqrt((V(8,3)-1.7)*(V(8,3)-1.7)+4u))/2
+Bh 8 3 I=V(q)*V(u)/(3+V(u)/0.2)
+Bl 3 1 I=(1-V(q))*V(3,1)/(18+abs(V(3,1))/0.2)
+Bd 7 1 I=(1-V(q))*V(7,1)/(18+abs(V(7,1))/0.2)
+Bi 8 1 I=(V(q)*2m+(1-V(q))*3m)*min(1,max(0,V(8,1)/4.5))
+Bo bp_out 0 V=V(q)
+.ends
+* Two operational amplifiers LM358, TI SLOS068AB: gain 100000, 0.7 MHz, 0.3 V/us, the output goes from 5 mV to 1.5 V under the supply, gives 40 mA at most
+* and takes 20 (it nears them evenly, which is assumed), draws 0.35 mA each. Its offset (3 mV typical, either way) and its 20 nA of bias are left out; 10 ohm inside its output is assumed.
+* Pins as KiCad's Amplifier_Operational:LM358: 1 out, 2 -, 3 +, 4 ground, 5 +, 6 -, 7 out, 8 supply.
+.subckt HALF_LM358 p n o g v bp_rail
+Bx 0 x I=4.398*V(p,n)/(1+14.66*abs(V(p,n)))
+Rx x 0 22.7k
+Cx x 0 1u
+Btop top 0 V=max(5m,V(v,g)-1.5)
+Blow low 0 V=5m
+Dtop x top STOP
+Dlow low x STOP
+Bo g s I=V(x)>V(o,g) ? (V(x)-V(o,g))/(10+(V(x)-V(o,g))/40m) : (V(x)-V(o,g))/(10+(V(o,g)-V(x))/20m)
+Vs s o 0
+Co o g 1n
+Bq v g I=0.35m*min(1,max(0,V(v,g)/3))+(I(Vs)>0 ? I(Vs) : 0)
+Rr bp_rail 0 1meg
+Br bp_rail 0 V=V(p,n)>3m && V(x)>V(top)-1m ? 1 : (V(p,n)<-3m && V(x)<5m ? -1 : 0)
+.model STOP D(N=0.1 Is=1n)
+.ends
+.subckt OPAMP_LM358 1 2 3 4 5 6 7 8
+Xa 3 2 1 4 8 bp_rail_a HALF_LM358
+Xb 5 6 7 4 8 bp_rail_b HALF_LM358
+.ends
+* Two comparators LM393, TI SLCS005AH: each pulls its output low with its - over its +, else lets it go: 0.13 V at 4 mA, 6 mA for sure (taken for its most),
+* answers in 1.3 us, draws 0.45 mA in all. Its offset (2 mV typical) is left out. The output needs a resistor to the supply.
+* Pins as KiCad's Comparator:LM393: 1 out, 2 -, 3 +, 4 ground, 5 +, 6 -, 7 out, 8 supply.
+.subckt HALF_LM393 p n o g v bp_out
+Bc c 0 V=0.5+0.5*tanh(V(p,n)*2000)
+Rc c d 1k
+Cd d 0 1.3n
+Bs o g I=(1-V(d))*V(o,g)/(10.8+abs(V(o,g))/6m)*min(1,max(0,V(v,g)/2))
+Roff o g 1g
+Co o g 10p
+Bo bp_out 0 V=V(d)>0.5 ? 1 : 0
+.ends
+.subckt COMPARATOR_LM393 1 2 3 4 5 6 7 8
+Xa 3 2 1 4 8 bp_out_a HALF_LM393
+Xb 5 6 7 4 8 bp_out_b HALF_LM393
+Bq 8 4 I=0.45m*min(1,max(0,V(8,4)/2))
+.ends
+
+* --- Chips that run a program. What the pins do is not SPICE's: the hub runs the compiled program (docs/kicad-sim.md, "A program on a chip") and moves
+* each pin through its chip_ node: 0 let go, 1 held up by the chip's own resistor, 2 driven low, 3 driven high. In an ordinary run they stay at 0.
+* A pin gives and takes 20 mA with 0.8 and 0.9 V lost at most (5 V, 85 C), which are taken as the values: 40 and 45 ohm; its own resistor is 20 to
+* 50k (35k taken). ATmega328P, Microchip DS40002061.
+* (VSS is the pin called GND: that name is node 0 inside any model.)
+.subckt CHIP_PIN p v g c
+Bh v p I=max(0,min(1,V(c)-2))*V(v,p)/40
+Bl p g I=max(0,1-abs(V(c)-2))*V(p,g)/45
+Bu v p I=max(0,1-abs(V(c)-1))*V(v,p)/35k
+Rl p g 100meg
+Rc c 0 1meg
+.ends
+* ATmega328P: draws 5.2 mA at 8 MHz and 5 V (typical) and is taken to draw twice that at the 16 MHz of an Arduino Uno; its converter's reference pin
+* has 32k to ground. Its second ground pin (22 of the DIP) is VSS2, joined to the first inside. Its program needs a clock: 16 MHz unless the case says another, whatever is on XTAL1 and XTAL2.
+.subckt MCU_ATMEGA328P PB0 PB1 PB2 PB3 PB4 PB5 PB6 PB7 PC0 PC1 PC2 PC3 PC4 PC5 PD0 PD1 PD2 PD3 PD4 PD5 PD6 PD7 VCC AVCC AREF VSS VSS2 RESET
+Xpb0 PB0 VCC VSS chip_pb0 CHIP_PIN
+Xpb1 PB1 VCC VSS chip_pb1 CHIP_PIN
+Xpb2 PB2 VCC VSS chip_pb2 CHIP_PIN
+Xpb3 PB3 VCC VSS chip_pb3 CHIP_PIN
+Xpb4 PB4 VCC VSS chip_pb4 CHIP_PIN
+Xpb5 PB5 VCC VSS chip_pb5 CHIP_PIN
+Xpb6 PB6 VCC VSS chip_pb6 CHIP_PIN
+Xpb7 PB7 VCC VSS chip_pb7 CHIP_PIN
+Xpc0 PC0 VCC VSS chip_pc0 CHIP_PIN
+Xpc1 PC1 VCC VSS chip_pc1 CHIP_PIN
+Xpc2 PC2 VCC VSS chip_pc2 CHIP_PIN
+Xpc3 PC3 VCC VSS chip_pc3 CHIP_PIN
+Xpc4 PC4 VCC VSS chip_pc4 CHIP_PIN
+Xpc5 PC5 VCC VSS chip_pc5 CHIP_PIN
+Xpd0 PD0 VCC VSS chip_pd0 CHIP_PIN
+Xpd1 PD1 VCC VSS chip_pd1 CHIP_PIN
+Xpd2 PD2 VCC VSS chip_pd2 CHIP_PIN
+Xpd3 PD3 VCC VSS chip_pd3 CHIP_PIN
+Xpd4 PD4 VCC VSS chip_pd4 CHIP_PIN
+Xpd5 PD5 VCC VSS chip_pd5 CHIP_PIN
+Xpd6 PD6 VCC VSS chip_pd6 CHIP_PIN
+Xpd7 PD7 VCC VSS chip_pd7 CHIP_PIN
+Bq VCC VSS I=(0.2+0.8*V(chip_on))*10.4m*min(1,max(0,V(VCC,VSS)/5))
+Ron chip_on 0 1meg
+Ra AVCC VCC 1g
+Rg VSS2 VSS 0.1
+Rr AREF VSS 32k
+Rs VCC RESET 45k
+.ends
+* A 128 x 64 OLED module with an SSD1306 on the two-wire bus, as Adafruit's 938: 3 to 5 V, about 20 mA from its supply while it shows (its shop page;
+* it goes with how many dots are lit, which is left out), 10k to its supply on each wire of the bus (assumed). Its address is in its name: 0x3C or 0x3D.
+.subckt SCREEN_SSD1306_3C VIN VSS SDA SCL
+Bq VIN VSS I=V(chip_on)*20m*min(1,max(0,V(VIN,VSS)/3))
+Ron chip_on 0 1meg
+Rd VIN SDA 10k
+Rk VIN SCL 10k
+.ends
+.subckt SCREEN_SSD1306_3D VIN VSS SDA SCL
+Bq VIN VSS I=V(chip_on)*20m*min(1,max(0,V(VIN,VSS)/3))
+Ron chip_on 0 1meg
+Rd VIN SDA 10k
+Rk VIN SCL 10k
+.ends

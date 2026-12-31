@@ -15,12 +15,18 @@ struct Field {
     board  : vec4<f32>,   // bottom and top faces, mm; how much of the map there is, 0 to 1; its kind: 1 heat, 2 copper
     size   : vec4<u32>,   // cells across and down; the part grid across and down
     start  : vec4<u32>,   // where in the numbers begin: the shades' count; the faces; the parts' rows; the part grid
-    more   : vec4<u32>,   // where its shades begin
+    more   : vec4<u32>,   // where its shades begin; where its displays do; how many
 };
 // The one shown, and the one it takes the place of while the two change over.
 struct Fields { told : array<Field, 2>, over : vec4<f32> }; // over.x: how far the change is, 0 to 1
 @group(2) @binding(0) var<uniform> uFields : Fields;
 @group(2) @binding(1) var<storage, read> fieldAt : array<f32>;
+
+// The light of an organic display's dots (white), and its glass where none is lit.
+const DOT_LIGHT : vec3<f32> = vec3<f32>(0.86, 0.94, 1.0);
+// How much of a lamp's light a dot gives: read as white, and an edge that is half lit still as half.
+const DOT_SHINE : f32 = 0.24;
+const DOT_DARK : vec3<f32> = vec3<f32>(0.006, 0.006, 0.008);
 
 const LUMA : vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 
@@ -49,19 +55,66 @@ fn fieldFace(m : u32, p : vec2<f32>, side : u32) -> vec2<f32> {
     return vec2<f32>(dot(g, v) / max(all, 1e-6), all);
 }
 
+// How far one step across and one down the picture go over what is drawn, in the world: dots smaller than that are averaged, or a number a moment on
+// the glass cannot be read. Only a pass with neighbours can say; the path tracer averages by its samples.
+var<private> stepAcross : vec3<f32> = vec3<f32>(0.0);
+var<private> stepDown : vec3<f32> = vec3<f32>(0.0);
+
+// What a display shows at a point of its glass: under 0 where there is none, and else how much of it is lit; y: how bright it is set.
+fn fieldDot(m : u32, p : vec2<f32>, side : u32) -> vec2<f32> {
+    var at = uFields.told[m].more.y;
+    for (var i = 0u; i < uFields.told[m].more.z; i++) {
+        let off = p - vec2<f32>(fieldAt[at], fieldAt[at + 1u]);
+        let across = vec2<f32>(fieldAt[at + 2u], fieldAt[at + 3u]);
+        let down = vec2<f32>(fieldAt[at + 4u], fieldAt[at + 5u]);
+        let q = vec2<f32>(dot(off, across) / dot(across, across), dot(off, down) / dot(down, down));
+        let n = vec2<u32>(u32(fieldAt[at + 7u]), u32(fieldAt[at + 8u]));
+        if (all(q >= vec2<f32>(0.0)) && all(q < vec2<f32>(1.0)) && (fieldAt[at + 6u] > 0.5) == (side == 1u)) {
+            let bright = (0.25 + 0.75 * fieldAt[at + 9u]) * step(1e-4, fieldAt[at + 9u]);
+            if (bright <= 0.0) { return vec2<f32>(0.0); }
+            let u = (uFields.told[m].inv * vec4<f32>(stepAcross, 0.0)).xz * 1000.0;
+            let v = (uFields.told[m].inv * vec4<f32>(stepDown, 0.0)).xz * 1000.0;
+            let qu = vec2<f32>(dot(u, across) / dot(across, across), dot(u, down) / dot(down, down));
+            let qv = vec2<f32>(dot(v, across) / dot(across, across), dot(v, down) / dot(down, down));
+            let still = dot(u, u) + dot(v, v) == 0.0;
+            let tries = select(16u, 1u, still);
+            var lit = 0u;
+            for (var k = 0u; k < tries; k++) {
+                let o = select((vec2<f32>(f32(k % 4u), f32(k / 4u)) + 0.5) / 4.0 - 0.5, vec2<f32>(0.0), still);
+                let d = min(vec2<u32>(clamp(q + qu * o.x + qv * o.y, vec2<f32>(0.0), vec2<f32>(1.0)) * vec2<f32>(n)), n - 1u);
+                lit += (u32(fieldAt[at + 10u + d.y * (n.x / 16u) + d.x / 16u]) >> (15u - d.x % 16u)) & 1u;
+            }
+            return vec2<f32>(f32(lit) / f32(tries), bright);
+        }
+        at += 10u + n.x / 16u * n.y;
+    }
+    return vec2<f32>(-1.0);
+}
+// The same for a surface: only what faces away from the board and stands off it is the glass.
+fn dotBy(m : u32, world : vec3<f32>, normal : vec3<f32>, role : i32) -> vec2<f32> {
+    if (uFields.told[m].more.z == 0u || role != 3) { return vec2<f32>(-1.0); }
+    let p = (uFields.told[m].inv * vec4<f32>(world, 1.0)).xyz * 1000.0;
+    let front = p.y > (uFields.told[m].board.x + uFields.told[m].board.y) * 0.5;
+    let up = normalize((uFields.told[m].inv * vec4<f32>(normal, 0.0)).xyz).y * select(-1.0, 1.0, front);
+    if (up < 0.9) { return vec2<f32>(-1.0); }
+    return fieldDot(m, p.xz, select(1u, 0u, front));
+}
+
 // How bright the lamp at a point is, 0 to 1: a part whose light the circuit's current makes.
-fn glowBy(m : u32, world : vec3<f32>, role : i32) -> f32 {
+fn glowBy(m : u32, world : vec3<f32>, normal : vec3<f32>, role : i32) -> f32 {
     if (uFields.told[m].board.w < 1.5 || role != 3) { return 0.0; }
+    let shown = dotBy(m, world, normal, role);
+    if (shown.x >= 0.0) { return shown.x * shown.y * DOT_SHINE * uFields.told[m].board.z; }
     let p = (uFields.told[m].inv * vec4<f32>(world, 1.0)).xyz * 1000.0;
     let side = select(1u, 0u, p.y > (uFields.told[m].board.x + uFields.told[m].board.y) * 0.5);
     let say = fieldSays(m, p.xz, side);
     return select(0.0, (say - 4.0) * uFields.told[m].board.z, say >= 4.0 && say < 5.5);
 }
-fn fieldGlow(world : vec3<f32>, role : i32) -> f32 {
+fn fieldGlow(world : vec3<f32>, normal : vec3<f32>, role : i32) -> f32 {
     let t = uFields.over.x;
-    let now = glowBy(0u, world, role);
+    let now = glowBy(0u, world, normal, role);
     if (t >= 1.0) { return now; }
-    return mix(glowBy(1u, world, role), now, t);
+    return mix(glowBy(1u, world, normal, role), now, t);
 }
 
 // The row of the part that stands over a point on a side of the board (of copper: what the map says of it), -1 for none.
@@ -131,7 +184,9 @@ fn mappedBy(m : u32, world : vec3<f32>, normal : vec3<f32>, role : i32, base : v
         }
         var out = mix(rest, fieldShade(m, o.x) * 0.55 + 0.012, 0.8 * smoothstep(0.35, 0.65, o.y));
         out = mix(out, fieldShade(m, c.x), smoothstep(0.35, 0.65, c.y));
-        if (role == 3) {
+        let shown = dotBy(m, world, normal, role);
+        if (shown.x >= 0.0) { out = mix(DOT_DARK, DOT_LIGHT, min(1.0, shown.x * 4.0)); }
+        else if (role == 3) {
             // a part at fault is red and one past a limit amber, and one that feeds or draws keeps its own colour
             let say = fieldPart(m, p.xz, side);
             if (say == 1 || say == 4) { out = base; }

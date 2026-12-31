@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = [".", "crates/bp-md", "crates/bp-bundled", "crates/bp-plat", "crates/bp-kicad-core", "crates/bp-prof", "crates/bp-placement"]
-default-members = [".", "crates/bp-md", "crates/bp-bundled", "crates/bp-plat", "crates/bp-kicad-core", "crates/bp-prof", "crates/bp-placement"]
+members = [".", "crates/bp-md", "crates/bp-bundled", "crates/bp-plat", "crates/bp-kicad-core", "crates/bp-prof", "crates/bp-placement", "crates/bp-avr"]
+default-members = [".", "crates/bp-md", "crates/bp-bundled", "crates/bp-plat", "crates/bp-kicad-core", "crates/bp-prof", "crates/bp-placement", "crates/bp-avr"]
 
 [package]
 name = "backplane-hub"
@@ -37,6 +37,7 @@ dev-profile = ["dep:bp-prof"]
 
 [dependencies]
 bp-md = { path = "crates/bp-md" }
+bp-avr = { path = "crates/bp-avr" }
 bp-bundled = { path = "crates/bp-bundled" }
 bp-plat = { path = "crates/bp-plat" }
 bp-kicad-core = { path = "crates/bp-kicad-core" }
@@ -120,12 +121,17 @@ strip = "none"
 
 [profile.fast.package."*"]
 opt-level = 3
+# (a chip runs its 16 million cycles a second in it)
+[profile.fast.package.bp-avr]
+opt-level = 3
 
 # Test builds (cargo test uses dev): line tables for panic backtraces, none for dependencies; less to compile and link on every edit.
 [profile.dev]
 debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
+[profile.dev.package.bp-avr]
+opt-level = 3
 # the hub's heap (src/alloc.rs): without this its C code is built with -O0, and everything that allocates is half as slow again in a debug hub
 [profile.dev.package.tikv-jemalloc-sys]
 opt-level = 3
