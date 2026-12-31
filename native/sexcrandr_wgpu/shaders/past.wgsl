@@ -146,13 +146,19 @@ fn fs_main(@builtin(position) at : vec4<f32>) -> Out {
 // The film may be larger than what is traced for it. Each picture is taken a part of a pixel off the last, so a point of the film is
 // met now by one, now by another, and takes from each as much as it lies near one of its pixels' middles.
 @fragment
-fn fs_traced(@builtin(position) at : vec4<f32>) -> Out {
+fn fs_traced(@builtin(position) at : vec4<f32>) -> Out { return larger(at, TRACED_ROOM, TRACED_SHIMMER, TRACED_HELD); }
+// And for a drawn one larger than what is drawn for it.
+@fragment
+fn fs_larger(@builtin(position) at : vec4<f32>) -> Out { return larger(at, 1.25, 0.0, 28.0); }
+
+// `room` in standard deviations, `shimmer` of the light there, `most` pictures
+fn larger(at : vec4<f32>, room : f32, shimmer : f32, most : f32) -> Out {
     let size = vec2<i32>(textureDimensions(tDepth));
     let hi = size - 1;
-    let larger = u.size.y / f32(size.y);
+    let times = u.size.y / f32(size.y);
     // Where the point is in the picture as it was taken, with its offset.
     let middle = u.now * (u.fromNow * vec4<f32>(0.0, 0.0, 0.5, 1.0));
-    let own = at.xy / larger - (screen(middle) - 0.5) * vec2<f32>(size);
+    let own = at.xy / times - (screen(middle) - 0.5) * vec2<f32>(size);
     let px = clamp(vec2<i32>(floor(own)), vec2<i32>(0), hi);
     var mean = vec3<f32>(0.0);
     var square = vec3<f32>(0.0);
@@ -176,18 +182,18 @@ fn fs_traced(@builtin(position) at : vec4<f32>) -> Out {
         }
     }
     here /= total;
-    let away = (own - vec2<f32>(px) - 0.5) * larger;
-    let worth = u.samples * exp(-0.5 * dot(away, away) * (larger - 1.0));
+    let away = (own - vec2<f32>(px) - 0.5) * times;
+    let worth = u.samples * exp(-0.5 * dot(away, away) * (times - 1.0));
     let was = found(at.xy, near, nearest);
     var out : Out;
     out.light = vec4<f32>(undim(max(joined(here.rgb), vec3<f32>(0.0))), here.a);
     out.far = vec2<f32>(was.z, worth);
     if (was.w == 0.0) { return out; }
-    let wide = TRACED_ROOM * sqrt(max(square - mean * mean, vec3<f32>(0.0))) + TRACED_SHIMMER * mean.x + 0.002;
+    let wide = room * sqrt(max(square - mean * mean, vec3<f32>(0.0))) + shimmer * mean.x + 0.002;
     let before = split(dim(max(pastAt(tPast, was.xy), vec3<f32>(0.0))));
     let off = abs(before - mean) / wide;
     let kept = mean + (before - mean) / max(max(off.x, max(off.y, off.z)), 1.0);
-    let held = min(was.w, TRACED_HELD * u.samples);
+    let held = min(was.w, most * u.samples);
     let light = mix(kept, here.rgb, worth / (held + worth));
     out.light = vec4<f32>(undim(max(joined(light), vec3<f32>(0.0))), here.a);
     out.far = vec2<f32>(was.z, held + worth);

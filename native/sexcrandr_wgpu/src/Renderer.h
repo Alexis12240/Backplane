@@ -70,7 +70,7 @@ struct RenderSettings {
     bool rtIndirect = false;   // Stage 2 interactive RT bounce/reflections
     bool useOidn = false;      // Stage 2 OIDN final export denoise
     bool onward = false;       // a traced picture that goes on from the ones before it: only by renderTraced
-    uint32_t larger = 1;       // and how many times wider and higher than what is traced for it: only by renderTraced, 1 or 2
+    uint32_t larger = 1;       // and how many times wider and higher than what is traced for it: 1 or 2, for renderTraced and a realtime picture
     int looks = 4;             // of such a picture: the samples of a pixel that shows a clear body, for each of the others
 
     float exposure = -0.35f;
@@ -196,7 +196,7 @@ class DeferredRenderer {
     const std::vector<std::string>& partNames() const { return mScene.parts; }
     // The box of each part, in the scene's own metres.
     std::map<std::string, std::pair<Vec3, Vec3>> partBounds() const;
-    void forgetPast() { mPast.forget(); mPastTraced.forget(); }
+    void forgetPast() { mPast.forget(); mPastTraced.forget(); mPastLarger.forget(); }
     Mat4 assemblyMatrix(bool flipBack) const;
     float topPlaneY(bool flipBack) const;
     void loadHdriIfNeeded(const WgpuContext& ctx, const std::filesystem::path& hdrPath);
@@ -235,7 +235,12 @@ class DeferredRenderer {
     Sieve mSieve;
     Past mPast;            // the pictures of a moving view before this one
     Past mPastTraced;      // the same of a traced film
+    Past mPastLarger;      // and of a drawn one larger than what is drawn for it
+    bool mShowLarger = false;
+    Past* mPastNow = &mPast; // which of the two that are drawn
+    void showLarger(const WgpuContext& ctx, Past& past, WGPUTextureView light, const char* way, uint32_t larger);
     GpuTexture mClean;     // its last picture, without its grain
+    Past* mLargerShown = nullptr;
     bool mCleanShown = false;
     Past::View mTracedView;
     uint32_t mTraced = 0;  // samples of it so far
