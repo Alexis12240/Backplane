@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "deploy/sexcrandr")
 
 import numpy as np  # noqa: E402
 
-from kicad_mcp.sexcrandr import glb  # noqa: E402
+from kicad_mcp.sexcrandr import glb, materials  # noqa: E402
 
 RED, PIN = (0.448, 0.010, 0.004), (0.645, 0.638, 0.572)
 BLUE = (0.017, 0.134, 0.487)
@@ -63,6 +63,19 @@ class FinishesTest(unittest.TestCase):
     def test_a_chip_resistor_still_has_its_black_overcoat(self):
         colours = upgraded("R1", "Resistor_SMD:R_0603", [(0.01, 0.01, 0.01), PIN])
         self.assertLess(min(max(c) for c in colours), 0.02)
+
+    def test_what_is_metal_is_not_taken_for_plastic(self):
+        def finish(ref, footprint, colour, **where):
+            return materials.classify(materials.package(ref, footprint, "", "smd"), colour, **where)
+
+        # a tactile switch's stamped cover, a connector's bronze contacts, a potentiometer's legs
+        self.assertEqual(finish("SW1", "Button_Switch_SMD:SW_Push", (0.221, 0.221, 0.221)), "steel")
+        self.assertEqual(finish("J1", "Connector_JST:JST_SH", (0.429, 0.328, 0.242)), "bright_tin")
+        self.assertEqual(finish("RV1", "Potentiometer_THT:P", (0.604, 0.507, 0.263), low_mm=-3), "bright_tin")
+        # and bodies stay bodies
+        self.assertEqual(finish("SW1", "Button_Switch_SMD:SW_Push", (0.02, 0.02, 0.02)), "pbt_black")
+        self.assertEqual(finish("J1", "Connector_JST:JST_SH", (0.871, 0.791, 0.604)), "pbt_beige")
+        self.assertEqual(finish("RV1", "Potentiometer_THT:P", (0.604, 0.507, 0.263)), "pbt_beige")
 
 
 if __name__ == "__main__":

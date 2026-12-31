@@ -35,6 +35,8 @@ MM_TO_PT = 72.0 / 25.4
 # Linear RGB presets for common PCB soldermask colors:
 # Mask over bare laminate (fr4) and over copper (cu), linear RGB. The two differ on a real
 # board: darker over laminate, and yellow turns olive. Colours match ui_schema.json finishes.
+# shine: of the light that comes back from copper under the mask, the share the copper mirrors. The rest the pigment scatters:
+# all of it in a white mask, nearly all in a black one. Supposed, by the look of boards: no maker states it.
 SOLDERMASK_PRESETS: dict[str, dict[str, Any]] = {
     "red": {
         "fr4": (0.04092, 0.00152, 0.00518),  # #390510
@@ -43,6 +45,7 @@ SOLDERMASK_PRESETS: dict[str, dict[str, Any]] = {
         "rough_cu": 0.19,
         "coat_fr4": 0.59,
         "coat_cu": 0.68,
+        "shine": 0.45,
     },
     "green": {
         "fr4": (0.00121, 0.02416, 0.01444),  # #042b20
@@ -51,6 +54,7 @@ SOLDERMASK_PRESETS: dict[str, dict[str, Any]] = {
         "rough_cu": 0.18,
         "coat_fr4": 0.62,
         "coat_cu": 0.70,
+        "shine": 0.45,
     },
     "black": {
         "fr4": (0.005, 0.006, 0.009),
@@ -59,6 +63,7 @@ SOLDERMASK_PRESETS: dict[str, dict[str, Any]] = {
         "rough_cu": 0.23,
         "coat_fr4": 0.49,
         "coat_cu": 0.58,
+        "shine": 0.1,
     },
     "matte_black": {
         "fr4": (0.007, 0.008, 0.011),
@@ -67,6 +72,7 @@ SOLDERMASK_PRESETS: dict[str, dict[str, Any]] = {
         "rough_cu": 0.43,
         "coat_fr4": 0.08,
         "coat_cu": 0.14,
+        "shine": 0.1,
     },
     "blue": {
         "fr4": (0.00273, 0.016, 0.05127),  # #092240
@@ -75,6 +81,7 @@ SOLDERMASK_PRESETS: dict[str, dict[str, Any]] = {
         "rough_cu": 0.18,
         "coat_fr4": 0.61,
         "coat_cu": 0.70,
+        "shine": 0.45,
     },
     "navy": {
         "fr4": (0.004, 0.012, 0.040),
@@ -83,6 +90,7 @@ SOLDERMASK_PRESETS: dict[str, dict[str, Any]] = {
         "rough_cu": 0.19,
         "coat_fr4": 0.61,
         "coat_cu": 0.70,
+        "shine": 0.42,
     },
     "white": {
         "fr4": (0.6445, 0.6445, 0.5841),  # #d2d2c9
@@ -91,6 +99,7 @@ SOLDERMASK_PRESETS: dict[str, dict[str, Any]] = {
         "rough_cu": 0.17,
         "coat_fr4": 0.65,
         "coat_cu": 0.70,
+        "shine": 0.0,
     },
     "purple": {
         "fr4": (0.01444, 0.00402, 0.0382),  # #200d37
@@ -99,6 +108,7 @@ SOLDERMASK_PRESETS: dict[str, dict[str, Any]] = {
         "rough_cu": 0.18,
         "coat_fr4": 0.60,
         "coat_cu": 0.68,
+        "shine": 0.42,
     },
     "yellow": {
         "fr4": (0.13287, 0.05613, 0.00368),  # #66430c
@@ -107,6 +117,7 @@ SOLDERMASK_PRESETS: dict[str, dict[str, Any]] = {
         "rough_cu": 0.19,
         "coat_fr4": 0.60,
         "coat_cu": 0.68,
+        "shine": 0.25,
     },
 }
 
@@ -226,8 +237,8 @@ def detect_board_style(
 def _laminate_layers(stackup: list[Any]) -> tuple[np.ndarray, np.ndarray]:
     """Routed edge from top to bottom, using the design's relative ply thicknesses."""
     colors = {
-        "prepreg": (173, 129, 66),
-        "core": (138, 98, 44),
+        "prepreg": (172, 153, 104),
+        "core": (151, 131, 85),
         "copper": (121, 66, 39),
     }
     layers = []
@@ -635,6 +646,8 @@ def board_pictures(
                 + 0.025 * bare_fibers
                 + gold * fin_rough
             )
+            # Under the mask it is the copper's own roughness that is seen, etched for the mask to hold on to.
+            rough += masked_cu * sm["shine"] * (0.46 - sm["rough_cu"])
             rough = rough * (1 - S) + S * LIBRARY["white_ink"].rough
             coat = (
                 masked_fr4 * sm["coat_fr4"]
@@ -685,7 +698,7 @@ def board_pictures(
             rough += 0.04 * corner
             keep = slice(row - start, stop - start)
             put("normal", row, stop, [plane[keep] * 0.5 + 0.5 for plane in normal])
-            put("surface", row, stop, [rough[keep], (gold * (1 - S))[keep], coat[keep], coat_rough[keep]])
+            put("surface", row, stop, [rough[keep], ((gold + sm["shine"] * masked_cu) * (1 - S))[keep], coat[keep], coat_rough[keep]])
 
         def save(name):
             _write_png(out_dir / files[f"{side}_{name}"], maps.pop(name))

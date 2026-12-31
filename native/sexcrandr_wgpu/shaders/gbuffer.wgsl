@@ -445,7 +445,9 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
         }
         let printed = select(uFrame.boardParams.y, 0.0, p.x > uFrame.wipe.z);
 
-        var tinted = mix(base * uFrame.maskTint.rgb, base, s.g);
+        // Under the mask the copper shines through it: surface.g is there the share of light that comes back from it (textures.py).
+        var plated = smoothstep(0.7, 1.0, s.g);
+        var tinted = mix(base * uFrame.maskTint.rgb, base, plated);
         var visibility = 1.0;
         var silkMask = 0.0;
         var copperMask = 0.0;
@@ -455,6 +457,7 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
             let ink = layer.b * printed;
             silkMask = ink;
             copperMask = layer.r;
+            plated = s.g * layer.g;
             padOpening = step(0.5, layer.g) * s.g;
             let isolate = uFrame.boardParams.z;
             if (isolate > 0.5 && layer.r < 0.5) { discard; }
@@ -475,6 +478,16 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
             tinted = mix(tinted, metal * (0.7 + 0.3 * visibility), reveal);
             s = mix(s, vec4<f32>(mix(0.62, 0.22, layer.r), layer.r, 0.0, 0.12), reveal);
             nTan = vec3<f32>(nTan.xy * (1.0 - hidden), nTan.z);
+            // The mask's colour is the one it leaves light that goes straight down to the copper and back. Aslant the way through it is
+            // longer, and it takes more (Beer and Lambert; the way bends towards the normal by 1.5).
+            let shining = s.g * (1.0 - layer.g) * (1.0 - reveal);
+            if (shining > 0.01) {
+                let cosine = abs(dot(N, normalize(uFrame.cameraPos.xyz - p)));
+                let longer = inverseSqrt(1.0 - (1.0 - cosine * cosine) / 2.25);
+                let copper = vec3<f32>(0.952, 0.630, 0.519);
+                let aslant = copper * pow(clamp(tinted / copper, vec3<f32>(0.0005), vec3<f32>(1.0)), vec3<f32>(longer));
+                tinted = mix(tinted, aslant, min(1.0, 2.2 * shining)); // what the pigment scatters has not been down there
+            }
         }
 
         if (silkMask > 0.001) {
@@ -496,7 +509,7 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
         let rawSlope = length(nTan.xy);
         nTan = vec3<f32>(nTan.xy * smoothstep(0.016, 0.036, rawSlope) * uFrame.boardParams2.x, nTan.z);
 
-        let resin = (1.0 - s.g) * (1.0 - silkMask) * opacity;
+        let resin = (1.0 - plated) * (1.0 - silkMask) * opacity;
         let micro = fr4MicroSurface(p.xz, copperMask);
 
         let ccN = normalize(tbn * normalize(vec3<f32>(nTan.xy - micro.xy * (0.65 * resin), nTan.z)));

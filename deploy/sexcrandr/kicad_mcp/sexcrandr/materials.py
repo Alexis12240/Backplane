@@ -51,19 +51,20 @@ def srgb(paint: str) -> RGB:
 
 # Gold, copper and aluminium reflect what was measured of them: Johnson and Christy, Phys. Rev. B 6, 4370 (1972)
 # for the first two, Rakic, Appl. Opt. 34, 4755 (1995), weighed by the CIE 1931 observer (docs/viewer-materials.md
-# has the table). Tin (0.828 there) and nickel were already within a few hundredths of theirs.
+# has the table). Tin is Golovashkin and Motulevich's, nickel Johnson and Christy's of 1974, and steel is stainless: their iron,
+# chromium and nickel by its share of each (74, 18 and 8 %).
 LIBRARY = {
     "matte_tin": Finish((0.70, 0.71, 0.71), 0.97, 0.255, "cast", 0.55, 0.14, "z", 0.0),
-    "bright_tin": Finish((0.81, 0.83, 0.85), 0.97, 0.205, "satin", 0.75, 0.18, "z", 0.12),
-    "solder": Finish((0.78, 0.80, 0.82), 0.97, 0.18, "reflow", 1.6),
+    "bright_tin": Finish((0.828, 0.828, 0.828), 0.97, 0.205, "satin", 0.75, 0.18, "z", 0.12),
+    "solder": Finish((0.80, 0.80, 0.80), 0.97, 0.18, "reflow", 1.6),
     "enig": Finish((1.0, 0.737, 0.363), 1, 0.285, "cast", 1.2, 0.40),
     "hard_gold": Finish((1.0, 0.737, 0.363), 0.98, 0.18, "brush", 1, 0.3, "x", 0.22),
     "copper": Finish((0.952, 0.630, 0.519), 0.98, 0.272, "brush", 1.75, 0.84, "z", 0.32),
     "enamel": Finish((0.70, 0.15, 0.026), 0.78, 0.24, "brush", 2, 0.38, "x", 0.2, 0.64, 0.12),
     "aluminium": Finish((0.907, 0.916, 0.922), 0.94, 0.405, "satin", 1.25, 0.04, "can", 0.05),
     "aluminium_top": Finish((0.907, 0.916, 0.922), 0.93, 0.395, "brush", 2.6, 0.075, "x", 0.36),
-    "steel": Finish((0.68, 0.71, 0.74), 0.99, 0.175, "satin", 0.75, 0.10, "x", 0.09),
-    "nickel": Finish((0.66, 0.63, 0.56), 0.96, 0.245, "cast", 1.3, 0.48),
+    "steel": Finish((0.545, 0.531, 0.509), 0.99, 0.175, "satin", 0.75, 0.10, "x", 0.09),
+    "nickel": Finish((0.692, 0.641, 0.560), 0.98, 0.245, "cast", 1.3, 0.48),
     "shunt_alloy": Finish((0.39, 0.33, 0.23), 0.93, 0.49, "brush", 2.6, 1.1, "z", 0.28),
     "epoxy": Finish((0.008, 0.009, 0.012), 0, 0.54, "cast", 1.3, 1.08),
     "mlcc_tan": Finish((0.33, 0.144, 0.061), 0, 0.48, "sinter", 1, 0.54, coat=0.08),
@@ -135,6 +136,7 @@ PACKAGES = (
     (r"\bd(_|\b)|diode|tvs|sod-", "diode"),
     (r"package_", "ic"),
     (r"nylon", "nylon"),
+    (r"\bsw_|tact|push.?button|b3f|b3u|kmr|pts\d", "switch"),
 )
 CLASSES = {
     "J": "connector",
@@ -147,6 +149,7 @@ CLASSES = {
     "U": "ic",
     "Q": "ic",
     "RV": "trim",
+    "SW": "switch",
     "RS": "shunt",
     "CP": "can",
 }
@@ -189,10 +192,19 @@ RULES = {
         ("cream", "pbt_beige"),
         ("silver", "bright_tin"),
         ("dark", "pbt_black"),
+        ("contact", "bright_tin"),
+        ("*", "pbt"),
+    ),
+    # The cover of a tactile switch is stamped from steel, and models paint it a middling grey.
+    "switch": (
+        ("silver", "bright_tin"),
+        ("dark", "pbt_black"),
+        ("grey", "steel"),
         ("*", "pbt"),
     ),
     "trim": (
         ("dark", "ink"),
+        ("leg", "bright_tin"),
         ("cream", "pbt_beige"),
         ("white", "pbt_white"),
         ("warm_silver", "pbt_white"),
@@ -253,7 +265,7 @@ def package(ref: str, footprint: str, model: str, mount: str) -> str:
 
 
 def classify(
-    family: str, rgb: RGB, height_mm: float = 2, *, source: str = "", role: str = ""
+    family: str, rgb: RGB, height_mm: float = 2, *, source: str = "", role: str = "", low_mm: float = 0
 ) -> str:
     if family in LIBRARY and family not in RULES:
         return family
@@ -277,6 +289,7 @@ def classify(
         "dark": dark,
         "dark_base": dark and height_mm < 1.4,
         "foot": height_mm < 0.32,
+        "leg": low_mm < -1.5,  # goes through the board
         "white": min(rgb) > 0.72,
         "cream": r > 0.63 and g > 0.55 and 0.38 < b < r - 0.10,
         "warm_silver": value > 0.5 and r > b + 0.04,
@@ -289,6 +302,8 @@ def classify(
         "warm": r > 1.16 * g and g > b and spread > 0.035,
         "gold": r > 0.55 and 0.2 < g < 0.82 and b < 0.36 and r > 1.12 * g,
         "gold_pin": b > 0.2 or r < 0.7,
+        # The dull bronze some makers paint a connector's contacts. Housings are paler, or of a clear colour.
+        "contact": 0.2 < value < 0.5 and r > 1.16 * g and g > 1.16 * b and spread < 0.25,
         "*": True,
     }
     return next(name for test, name in RULES[family] if tests[test])
