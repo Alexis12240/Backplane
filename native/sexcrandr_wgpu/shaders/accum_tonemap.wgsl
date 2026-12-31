@@ -9,7 +9,7 @@ struct AccumUniforms {
     width       : f32,
     height      : f32,
     filterMode  : f32, // 0 = native, 1 = realtime, 2 = settled raster
-    coc         : vec4<f32>, // z: the picture is joined with the ones before (past.wgsl); w: it is a traced film's, taken through the middle of the lens
+    coc         : vec4<f32>, // z: the picture is joined with the ones before (past.wgsl); w: 1 it is a film's, taken through the middle of the lens, 2 and fs_lens has been over it
 };
 
 @group(0) @binding(0) var<uniform> uPost : AccumUniforms;
@@ -18,6 +18,7 @@ struct AccumUniforms {
 @group(0) @binding(3) var tHistory : texture_2d<f32>; // fs_tonemap: the glow (glare.wgsl)
 
 @group(0) @binding(4) var tDepth : texture_depth_2d;
+@group(0) @binding(5) var tLens : texture_2d<f32>; // fs_tonemap: what fs_lens made, for a picture larger than its depth
 
 struct VsOut {
     @builtin(position) pos : vec4<f32>,
@@ -70,7 +71,8 @@ fn previewBlur(px : vec2<i32>, axis : vec2<i32>, center : vec3<f32>) -> vec3<f32
 
 // What the whole lens makes of a picture taken through its middle: a point is spread over a disk of the radius its depth gives it, so a
 // pixel takes from each point round it whose disk reaches here. What lies behind it reaches no wider than it is blurred itself.
-fn lensBlur(px : vec2<i32>, center : vec3<f32>) -> vec3<f32> {
+// The last number is how wide it is spread there, in pixels.
+fn lensBlur(px : vec2<i32>, center : vec3<f32>) -> vec4<f32> {
     let hi = vec2<i32>(vec2<f32>(uPost.width, uPost.height)) - 1;
     let most = uPost.height / 40.0;
     let z = depthAt(px);
@@ -86,7 +88,7 @@ fn lensBlur(px : vec2<i32>, center : vec3<f32>) -> vec3<f32> {
         if (tz < z && tr > away - 2.0) { radius = max(radius, tr); }
         axis = vec2<f32>(-0.737369 * axis.x - 0.675490 * axis.y, 0.675490 * axis.x - 0.737369 * axis.y);
     }
-    if (radius < 0.5) { return center; }
+    if (radius < 0.5) { return vec4<f32>(center, radius); }
     let count = clamp(i32(radius * radius * 1.5), 8, 56);
     var total = 1.0 / max(1.0, own * own);
     var sum = center * total;
@@ -103,7 +105,37 @@ fn lensBlur(px : vec2<i32>, center : vec3<f32>) -> vec3<f32> {
         total += w;
         axis = vec2<f32>(-0.737369 * axis.x - 0.675490 * axis.y, 0.675490 * axis.x - 0.737369 * axis.y);
     }
-    return sum / total;
+    return vec4<f32>(sum / total, radius);
+}
+
+// For a picture larger than its depth: the blur at each point of the depth. Where it is wide nothing finer is to be seen.
+@fragment
+fn fs_lens(in : VsOut) -> @location(0) vec4<f32> {
+    let px = vec2<i32>(in.uv * vec2<f32>(uPost.width, uPost.height));
+    return lensBlur(px, textureLoad(tCurrent, px, 0).rgb);
+}
+
+// That at a pixel of the picture, and where it is narrow the blur of the pixel itself.
+const LENS_WIDE : f32 = 3.0;
+fn lensAt(px : vec2<i32>, uv : vec2<f32>, center : vec3<f32>) -> vec3<f32> {
+    let size = vec2<f32>(textureDimensions(tLens));
+    let hi = vec2<i32>(size) - 1;
+    let here = textureLoad(tLens, min(vec2<i32>(uv * size), hi), 0).a;
+    if (here < 0.5) { return center; }
+    var own = center;
+    if (here < LENS_WIDE + 1.0) { own = lensBlur(px, center).rgb; }
+    if (here < LENS_WIDE) { return own; }
+    let at = uv * size - 0.5;
+    let c = vec2<i32>(floor(at));
+    let f = at - floor(at);
+    var sum = vec4<f32>(0.0);
+    for (var i = 0; i < 4; i++) {
+        let o = vec2<i32>(i & 1, i >> 1u);
+        let tap = textureLoad(tLens, clamp(c + o, vec2<i32>(0), hi), 0);
+        let share = mix(1.0 - f, f, vec2<f32>(o));
+        sum += vec4<f32>(tap.rgb, 1.0) * (share.x * share.y * select(0.001, 1.0, tap.a > 0.6 * here));
+    }
+    return mix(own, sum.rgb / sum.a, clamp(here - LENS_WIDE, 0.0, 1.0));
 }
 
 // Pass A: Running HDR average (writes RGBA32Float accumulation target)
@@ -201,7 +233,10 @@ fn fs_tonemap(in : VsOut) -> @location(0) vec4<f32> {
         hdr = previewBlur(px, vec2<i32>(0,1), hdr / expMult) * expMult;
     }
 
-    if (uPost.coc.w > 0.5 && uPost.coc.x != 0.0 && hdrSample.a > 0.99) { hdr = lensBlur(px, hdrSample.rgb) * expMult; }
+    if (uPost.coc.w > 0.5 && uPost.coc.x != 0.0 && hdrSample.a > 0.99) {
+        if (uPost.coc.w > 1.5) { hdr = lensAt(px, in.uv, hdrSample.rgb) * expMult; }
+        else { hdr = lensBlur(px, hdrSample.rgb).rgb * expMult; }
+    }
 
     // Compact reconstruction filter for the raster box samples. Accumulate
     // in scene linear space before tone mapping to keep fine specular energy.

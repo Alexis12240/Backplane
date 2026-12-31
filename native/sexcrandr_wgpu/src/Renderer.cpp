@@ -470,7 +470,7 @@ void DeferredRenderer::createPipelines(const WgpuContext& ctx, const std::filesy
 
     // 4. Accumulate & Tonemap pipelines
     {
-        WGPUBindGroupLayoutEntry pe[5]{};
+        WGPUBindGroupLayoutEntry pe[6]{};
         pe[0].binding = 0; pe[0].visibility = WGPUShaderStage_Fragment; pe[0].buffer.type = WGPUBufferBindingType_Uniform;
         pe[1].binding = 1; pe[1].visibility = WGPUShaderStage_Fragment; pe[1].sampler.type = WGPUSamplerBindingType_NonFiltering;
         pe[2].binding = 2; pe[2].visibility = WGPUShaderStage_Fragment; pe[2].texture.sampleType = WGPUTextureSampleType_UnfilterableFloat; pe[2].texture.viewDimension = WGPUTextureViewDimension_2D;
@@ -478,7 +478,9 @@ void DeferredRenderer::createPipelines(const WgpuContext& ctx, const std::filesy
         pe[4].binding = 4; pe[4].visibility = WGPUShaderStage_Fragment;
         pe[4].texture.sampleType = WGPUTextureSampleType_Depth;
         pe[4].texture.viewDimension = WGPUTextureViewDimension_2D;
-        WGPUBindGroupLayoutDescriptor pd{}; pd.entryCount = 5; pd.entries = pe;
+        pe[5] = pe[3];
+        pe[5].binding = 5;
+        WGPUBindGroupLayoutDescriptor pd{}; pd.entryCount = 6; pd.entries = pe;
         mPostBGL = wgpuDeviceCreateBindGroupLayout(ctx.device, &pd);
 
         WGPUPipelineLayoutDescriptor pld{}; pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &mPostBGL;
@@ -510,6 +512,7 @@ void DeferredRenderer::createPipelines(const WgpuContext& ctx, const std::filesy
         mTonemapRgba8Pipe = makePostPipe("fs_tonemap", WGPUTextureFormat_RGBA8Unorm, "tonemap_rgba8_pipe");
         accum.get();
         tone.get();
+        mLensPipe = makePostPipe("fs_lens", WGPUTextureFormat_RGBA16Float, "lens_pipe");
         wgpuShaderModuleRelease(mod);
         wgpuPipelineLayoutRelease(pl);
     }
@@ -1127,6 +1130,7 @@ void DeferredRenderer::createTargets(const WgpuContext& ctx, uint32_t w, uint32_
                                                     WGPUTextureUsage_CopySrc, "aov_nrm_accum");
     }
     mLarger.release();
+    mLens.release();
     mHeadlessOut.release();
     mHeadlessOut = ctx.createRenderTarget(mWidth, mHeight, WGPUTextureFormat_RGBA8Unorm,
                                           WGPUTextureUsage_CopySrc, "headless_out");
@@ -1173,14 +1177,15 @@ void DeferredRenderer::rebuildAccumBindGroups(const WgpuContext& ctx) {
         if (mTonemapBG[i]) { wgpuBindGroupRelease(mTonemapBG[i]); mTonemapBG[i] = nullptr; }
 
         auto makeAccum = [&](WGPUTextureView curView, WGPUTextureView histView) {
-            WGPUBindGroupEntry ae[5]{};
+            WGPUBindGroupEntry ae[6]{};
             ae[0].binding = 0; ae[0].buffer = mPostUbo; ae[0].size = sizeof(PostUboData);
             ae[1].binding = 1; ae[1].sampler = mClampSampler;
             ae[2].binding = 2; ae[2].textureView = curView;
             ae[3].binding = 3; ae[3].textureView = histView;
             ae[4].binding = 4; ae[4].textureView = mGBufDepth.view;
             WGPUBindGroupDescriptor abgd{};
-            abgd.layout = mPostBGL; abgd.entryCount = 5; abgd.entries = ae;
+            ae[5].binding = 5; ae[5].textureView = mWhiteTex.view;
+            abgd.layout = mPostBGL; abgd.entryCount = 6; abgd.entries = ae;
             return wgpuDeviceCreateBindGroup(ctx.device, &abgd);
         };
 
@@ -1189,14 +1194,15 @@ void DeferredRenderer::rebuildAccumBindGroups(const WgpuContext& ctx) {
         mAovNormalAccumBG[i] = makeAccum(mAovNormalCur.view, mAovNormalAccum[1 - i].view);
 
         // Tonemap pass reads mAccum[i] (as tCurrent)
-        WGPUBindGroupEntry te[5]{};
+        WGPUBindGroupEntry te[6]{};
         te[0].binding = 0; te[0].buffer = mPostUbo; te[0].size = sizeof(PostUboData);
         te[1].binding = 1; te[1].sampler = mClampSampler;
         te[2].binding = 2; te[2].textureView = mAccum[i].view;
         te[3].binding = 3; te[3].textureView = mGlare.view();
         te[4].binding = 4; te[4].textureView = mGBufDepth.view;
         WGPUBindGroupDescriptor tbgd{};
-        tbgd.layout = mPostBGL; tbgd.entryCount = 5; tbgd.entries = te;
+        te[5].binding = 5; te[5].textureView = mWhiteTex.view;
+        tbgd.layout = mPostBGL; tbgd.entryCount = 6; tbgd.entries = te;
         mTonemapBG[i] = wgpuDeviceCreateBindGroup(ctx.device, &tbgd);
     }
 }
@@ -1287,7 +1293,8 @@ void DeferredRenderer::overlays(const WgpuContext& ctx, WGPUCommandEncoder enc, 
                                 WGPUTextureFormat format, WGPUTextureView) {
     mHeat.over(ctx, enc, target, format);
     // Over the heat the body keeps its colour: that one is the temperature's.
-    if (!mStill) mLit.over(ctx, enc, target, format, mVertexBuf, mIndexBuf, mWidth, mHeight, !mHeat.active());
+    const uint32_t larger = target == mLarger.view ? mShownLarger : 1;
+    if (!mStill) mLit.over(ctx, enc, target, format, mVertexBuf, mIndexBuf, mWidth * larger, mHeight * larger, !mHeat.active());
 }
 
 void DeferredRenderer::cutTo(RenderSettings& rs, Vec3 from, Vec3 to) const {
@@ -1781,6 +1788,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
         pu.height *= float(rs.larger);
         pu.coc[0] *= float(rs.larger);
         pu.coc[1] *= float(rs.larger);
+        if (pu.coc[0] != 0.0f) pu.coc[3] = 2.0f;
         mPostLarger.assign(reinterpret_cast<const uint8_t*>(&pu), reinterpret_cast<const uint8_t*>(&pu) + sizeof(pu));
     }
 
@@ -1993,8 +2001,27 @@ void DeferredRenderer::presentAccumulated(const WgpuContext& ctx, WGPUTextureVie
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
     if (mCleanShown || (mJoined && mPast.last())) {
         WGPUTextureView light = mCleanShown ? mLargerShown->last() : mPast.last();
-        WGPUBindGroup shown = postGroup(ctx, light);
-        if (mGlares) mGlare.spread(ctx, enc, mShaderDir, light, mGlareExposure);
+        const bool lens = mCleanShown && targetView == mLarger.view && mLens.view;
+        if (lens) {
+            WGPUBindGroup group = postGroup(ctx, light);
+            WGPURenderPassColorAttachment ca{};
+            ca.view = mLens.view;
+            ca.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+            ca.loadOp = WGPULoadOp_Clear;
+            ca.storeOp = WGPUStoreOp_Store;
+            WGPURenderPassDescriptor rpd{};
+            rpd.colorAttachmentCount = 1;
+            rpd.colorAttachments = &ca;
+            WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+            wgpuRenderPassEncoderSetPipeline(pass, mLensPipe);
+            wgpuRenderPassEncoderSetBindGroup(pass, 0, group, 0, nullptr);
+            wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+            wgpuRenderPassEncoderEnd(pass);
+            wgpuRenderPassEncoderRelease(pass);
+            wgpuBindGroupRelease(group);
+        }
+        WGPUBindGroup shown = postGroup(ctx, light, lens ? mLens.view : nullptr);
+        if (mGlares) mGlare.spread(ctx, enc, mShaderDir, light, mGlareExposure, targetView == mLarger.view ? mShownLarger : 1);
         develop(ctx, enc, targetView, shown, part);
         wgpuBindGroupRelease(shown);
     } else {
@@ -2007,16 +2034,17 @@ void DeferredRenderer::presentAccumulated(const WgpuContext& ctx, WGPUTextureVie
     wgpuCommandEncoderRelease(enc);
 }
 
-WGPUBindGroup DeferredRenderer::postGroup(const WgpuContext& ctx, WGPUTextureView light) const {
-    WGPUBindGroupEntry e[5]{};
-    for (uint32_t i = 0; i < 5; ++i) e[i].binding = i;
+WGPUBindGroup DeferredRenderer::postGroup(const WgpuContext& ctx, WGPUTextureView light, WGPUTextureView lens) const {
+    WGPUBindGroupEntry e[6]{};
+    for (uint32_t i = 0; i < 6; ++i) e[i].binding = i;
     e[0].buffer = mPostUbo; e[0].size = sizeof(PostUboData);
     e[1].sampler = mClampSampler;
     e[2].textureView = light;
     e[3].textureView = mGlare.view();
     e[4].textureView = mGBufDepth.view;
+    e[5].textureView = lens ? lens : mWhiteTex.view;
     WGPUBindGroupDescriptor bgd{};
-    bgd.layout = mPostBGL; bgd.entryCount = 5; bgd.entries = e;
+    bgd.layout = mPostBGL; bgd.entryCount = 6; bgd.entries = e;
     return wgpuDeviceCreateBindGroup(ctx.device, &bgd);
 }
 
@@ -2206,10 +2234,12 @@ void DeferredRenderer::showLarger(const WgpuContext& ctx, Past& past, WGPUTextur
     if (larger > 1) {
         if (!mLarger.view) mLarger = ctx.createRenderTarget(mWidth * larger, mHeight * larger, WGPUTextureFormat_RGBA8Unorm,
                                                             WGPUTextureUsage_CopySrc, "larger");
+        if (!mLens.view) mLens = ctx.createRenderTarget(mWidth, mHeight, WGPUTextureFormat_RGBA16Float, 0, "lens");
         wgpuQueueWriteBuffer(ctx.queue, mPostUbo, 0, mPostLarger.data(), mPostLarger.size());
     }
     mCleanShown = true;
     mLargerShown = &past;
+    mShownLarger = larger;
     presentAccumulated(ctx, larger > 1 ? mLarger.view : mHeadlessOut.view);
     static const bool timed = std::getenv("SEXCRANDR_PROFILE") != nullptr;
     if (timed) {
@@ -2365,6 +2395,7 @@ void DeferredRenderer::shutdown() {
     mAovAlbedoAccum[0].release(); mAovAlbedoAccum[1].release();
     mAovNormalAccum[0].release(); mAovNormalAccum[1].release();
     mLarger.release();
+    mLens.release();
     mHeadlessOut.release();
     mKept.release();
     mHeat.release();
@@ -2389,6 +2420,7 @@ void DeferredRenderer::shutdown() {
     relBG(mTonemapBG[0]); relBG(mTonemapBG[1]);
 
     auto relBGL = [](WGPUBindGroupLayout& l) { if (l) { wgpuBindGroupLayoutRelease(l); l = nullptr; } };
+    if (mLensPipe) { wgpuRenderPipelineRelease(mLensPipe); mLensPipe = nullptr; }
     relBGL(mShadowBGL); relBGL(mFrameBGL); relBGL(mMatBGL); relBGL(mLightBGL); relBGL(mPostBGL);
     relBGL(mPtBGL0); relBGL(mPtBGL1);
 

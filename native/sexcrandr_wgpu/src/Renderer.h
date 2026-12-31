@@ -241,13 +241,14 @@ class DeferredRenderer {
     void showLarger(const WgpuContext& ctx, Past& past, WGPUTextureView light, const char* way, uint32_t larger);
     GpuTexture mClean;     // its last picture, without its grain
     Past* mLargerShown = nullptr;
+    uint32_t mShownLarger = 1; // how many times larger than what is drawn mLarger is
     bool mCleanShown = false;
     Past::View mTracedView;
     uint32_t mTraced = 0;  // samples of it so far
     bool mJoined = false;  // whether the picture on show is joined with them
     uint32_t mMoving = 0;  // samples of a moving view so far: each looks a little beside the ones before
     WGPUTextureView mLightPast = nullptr; // what mLightBG was made with
-    WGPUBindGroup postGroup(const WgpuContext& ctx, WGPUTextureView light) const;
+    WGPUBindGroup postGroup(const WgpuContext& ctx, WGPUTextureView light, WGPUTextureView lens = nullptr) const;
     void overlays(const WgpuContext& ctx, WGPUCommandEncoder enc, WGPUTextureView target, WGPUTextureFormat format,
                   WGPUTextureView light);
     void develop(const WgpuContext& ctx, WGPUCommandEncoder enc, WGPUTextureView target, WGPUBindGroup light,
@@ -329,6 +330,8 @@ class DeferredRenderer {
     GpuTexture mAovNormalAccum[2]; // RGBA32Float (Stage 2 OIDN normal AOV running average)
     GpuTexture mRtIndirect;        // RGBA16Float (placeholder)
     GpuTexture mLarger;            // the same for a traced film larger than the rest
+    GpuTexture mLens;              // its blur (fs_lens)
+    WGPURenderPipeline mLensPipe = nullptr;
     std::vector<uint8_t> mPostLarger;
     GpuTexture mHeadlessOut;       // RGBA8Unorm (for headless PNG readback)
 
