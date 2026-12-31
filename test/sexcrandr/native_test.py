@@ -63,7 +63,7 @@ class Native(unittest.TestCase):
 
     def test_it_ends_when_it_is_left_alone(self):
         done = subprocess.run([PROGRAM, "--board-pictures"], stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
-        self.assertEqual((done.returncode, done.stdout), (0, b"pictures 1\n"))
+        self.assertEqual((done.returncode, done.stdout), (0, b"pictures 2\n"))
 
 
 if __name__ == "__main__":

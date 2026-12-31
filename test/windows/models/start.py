@@ -66,7 +66,7 @@ def serve(name, scene, ahead):
 prepare("prepare")
 scene = prepare("prepare again, from nothing", "--force")
 dll = app / "dxcompiler.dll"
-for compiler in ("DXC",):
+for compiler in ("DXC",):  # FXC: lights.py
     if compiler == "FXC" and dll.exists():
         dll.rename(app / "off.dll")
     if compiler == "DXC":

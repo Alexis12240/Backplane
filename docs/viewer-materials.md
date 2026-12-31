@@ -81,7 +81,11 @@ SexyRendr's own (`materials.py`, `textures.py`, `metalDip` in its shaders):
 
 The shader has the dip from the metal's colour, by a line fitted to those seven. Without it Schlick's curve is up to 0.20 too bright near grazing for
 chromium, 0.18 for iron and 0.17 for tin; with each metal's own dip the error is at most 0.024. Light that goes aslant through the solder mask to the copper takes the longer way
-through it (Beer and Lambert, n 1.5). **Supposed**: how much of the copper's light the mask leaves as a mirror's (`shine`) and how rough that copper
+through it (Beer and Lambert, n 1.5). The mask is thinner on a track's shoulder,
+where it runs off while wet: 15 to 25 um on top of the copper and 10 to 15 at its edge are typical (Atlas PCB's guide; NCAB asks for at least 5 to 8 there), so
+0.6 of the way through it, and more of the copper shows. How wide that shoulder is, is **supposed**. Lead-free solder is dull and grained because its tin freezes first, as dendrites,
+and the rest shrinks back from between them (Circuits Assembly, 2006); how large the grains are, how far apart their arms and how rough is **supposed**.
+**Supposed**: how much of the copper's light the mask leaves as a mirror's (`shine`) and how rough that copper
 is, and the colour of the board's cut edge, all by the look of boards.
 
 All read from refractiveindex.info's public-domain tables; the metals are ((n-1)^2+k^2)/((n+1)^2+k^2) weighed over 390 to 730 nm by the CIE 1931 observer (the

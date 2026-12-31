@@ -36,6 +36,9 @@ struct Board {
     int w = 0, h = 0, halo = 0;
     float mm = 1;
     float roughFr4, roughCu, coatFr4, coatCu, roughMetal, roughInk, coatRough;
+    float mirror = 0;   // of the light that comes back from copper under the mask, what the copper mirrors
+    float shine = 0;    // the same at a track's shoulder, where the mask is thinnest
+    float thinner[3];   // and how much more light comes through there, by colour: the exponent
     float paint[5][3];  // lacquer over laminate, lacquer over copper, bare laminate, metal, ink
     Tile metal, inkTile;
     Face face[2];
@@ -244,7 +247,7 @@ void shape(const Board& b, const Face& f, Strip& s, uint8_t* normals, uint8_t* s
         for (size_t x = 0; x < w; ++x, a += 3, e += 4) {
             for (int i = 0; i < 3; ++i) a[i] = level(n[i][at + x] * 0.5f + 0.5f);
             e[0] = level(base[x]);
-            e[1] = level(c[x] * o[x] * (1 - ink[x]));
+            e[1] = level((c[x] * o[x] + b.mirror * c[x] * (1 - o[x])) * (1 - ink[x]));
             e[2] = level(coat[x]);
             e[3] = level(lacquer[x]);
         }
@@ -276,13 +279,14 @@ Reach reach(int at, int in, int out) {
 }
 
 void colour(const Board& b, const Face& f, Strip& s, const std::vector<Reach>& columns, uint8_t* base, uint8_t* layers) {
-    enum { SHADOW = PLANES };
+    enum { SHADOW = PLANES, WIDE };
     const size_t w = s.w;
-    s.plane(SHADOW);
+    s.plane(WIDE);
     float *C = s.plane(COPPER), *O = s.plane(OPEN), *S = s.plane(INK), *depth = s.plane(DEPTH);
-    float* silk = s.plane(SHADOW);
+    float *silk = s.plane(SHADOW), *wide = s.plane(WIDE);
     meniscus(s, f.vias, b.mm, depth, nullptr);
     blur(s, S, silk, s.plane(BETWEEN), 0.012f / b.mm);
+    if (b.shine > 0) blur(s, C, wide, s.plane(BETWEEN), 0.035f / b.mm);
     Floats shade(w), out(w * 3);
     for (int y = s.first; y < s.last; ++y) {
         const size_t at = y * w;
@@ -295,14 +299,17 @@ void colour(const Board& b, const Face& f, Strip& s, const std::vector<Reach>& c
                 shade[x] = (one[c.first] * c.one + one[next] * c.two) * r.one + (two[c.first] * c.one + two[next] * c.two) * r.two;
             }
         }
-        const float *c = C + at, *o = O + at, *ink = S + at, *d = depth + at, *k = silk + at;
+        const float *c = C + at, *o = O + at, *ink = S + at, *d = depth + at, *k = silk + at, *spread = wide + at;
         const float cy = b.cosY[s.start + y], sy = b.sinY[s.start + y];
         for (size_t x = 0; x < w; ++x) {
             const float over = (1 - c[x]) * (1 - o[x]), covered = c[x] * (1 - o[x]), bare = o[x] * (1 - c[x]), metal = c[x] * o[x];
             const float fibers = bare + 0.27f * ((b.cosX[x] + cy + b.sinX[x] * sy) * b.weave * bare);
             const float dark = (1 - 0.30f * shade[x] - 0.45f * std::max(0.0f, k[x] - ink[x])) * (1 - 9 * std::max(d[x] * (1 - o[x]), 0.0f));
+            // A track's shoulder, 0.07 mm wide: less mask to go through (Beer and Lambert).
+            const float shoulder = b.shine > 0 && covered > 0 ? clamp01(2 - 2 * spread[x]) : 0;
             for (int i = 0; i < 3; ++i) {
-                const float v = over * b.paint[0][i] + covered * b.paint[1][i] + fibers * b.paint[2][i] + metal * b.paint[3][i];
+                float v = over * b.paint[0][i] + covered * b.paint[1][i] + fibers * b.paint[2][i] + metal * b.paint[3][i];
+                if (shoulder > 0) v += b.shine * covered * b.paint[1][i] * (std::exp(b.thinner[i] * shoulder) - 1);
                 out[x * 3 + i] = clamp01((v * (1 - ink[x]) + ink[x] * b.paint[4][i]) * dark);
             }
         }
@@ -389,7 +396,7 @@ bool readTile(const nlohmann::json& said, int w, Tile& tile) {
 }
 
 int draw() {
-    std::fputs("pictures 1\n", stdout);
+    std::fputs("pictures 2\n", stdout);
     std::fflush(stdout);
     std::string line;
     for (int c; (c = std::getchar()) != '\n';) {
@@ -406,9 +413,11 @@ int draw() {
     if (b.w < 2 || b.h < 2 || b.w > 32768 || b.h > 32768 || !(b.mm > 0) || b.halo < 0 || rows < 1) return 2;
     const auto& r = said.at("rough");
     b.roughFr4 = r.at(0), b.roughCu = r.at(1), b.coatFr4 = r.at(2), b.coatCu = r.at(3);
-    b.roughMetal = r.at(4), b.roughInk = r.at(5), b.coatRough = r.at(6);
+    b.roughMetal = r.at(4), b.roughInk = r.at(5), b.coatRough = r.at(6), b.mirror = r.at(7);
     for (int i = 0; i < 5; ++i)
         for (int j = 0; j < 3; ++j) b.paint[i][j] = said.at("paint").at(i).at(j);
+    b.shine = said.at("shoulder").at(0);
+    for (int i = 0; i < 3; ++i) b.thinner[i] = said.at("shoulder").at(i + 1);
     const size_t all = size_t(b.w) * b.h;
     for (int i = 0; i < 2; ++i) {
         for (const auto& v : said.at("vias").at(i)) b.face[i].vias.push_back({v.at(0), v.at(1), v.at(2)});

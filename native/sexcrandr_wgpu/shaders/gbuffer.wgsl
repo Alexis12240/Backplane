@@ -17,6 +17,7 @@ struct FrameUniforms {
     matLogoRect   : vec4<f32>, // x=x0, y=z0, z=invW, w=invH
     deskColor     : vec4<f32>, // rgb = baseColor, w = boardDiag
     wipe          : vec4<f32>, // how far, as x, there is copper, mask, silkscreen, solder
+    fine          : vec4<f32>, // x: a pixel here in pixels of the picture it goes into (past.wgsl), one over; y: its logarithm to base 2, for the textures
 };
 
 struct MaterialUniforms {
@@ -57,6 +58,7 @@ struct VsOut {
     @location(1) worldNormal   : vec3<f32>,
     @location(2) worldTangent  : vec4<f32>,
     @location(3) uv            : vec2<f32>,
+    @location(4) @interpolate(flat) away : f32, // 1: it is on its way to its place, where the tree of rays has it already
 };
 
 struct GBufferOut {
@@ -82,6 +84,7 @@ fn vs_main(v : VsIn) -> VsOut {
     out.worldNormal = wn;
     out.worldTangent = vec4<f32>(wt, v.tangent.w);
     out.uv = v.uv;
+    out.away = select(0.0, 1.0, !isSlate && (dot(at.off.xyz, at.off.xyz) > 1e-10 || at.foot.w < 0.999));
     return out;
 }
 
@@ -121,7 +124,7 @@ fn fr4MicroSurface(pMeters : vec2<f32>, copperMask : f32) -> vec3<f32> {
     let mm = pMeters * 1000.0;
     let freq = 6.2831853 * vec2<f32>(44.0, 32.0) / 25.4;
     let phase = mm * freq;
-    let weaveFp = max(length(dpdx(phase)), length(dpdy(phase))) / 6.2831853;
+    let weaveFp = max(length(dpdx(phase)), length(dpdy(phase))) / 6.2831853 * uFrame.fine.x;
     let weaveFade = 1.0 - smoothstep(0.28, 0.80, weaveFp);
     let a = sin(phase * 0.5);
     let b = cos(phase * 0.5);
@@ -131,11 +134,11 @@ fn fr4MicroSurface(pMeters : vec2<f32>, copperMask : f32) -> vec3<f32> {
     let weaveAmt = mix(1.0, 0.40, copperMask);
 
     let g1 = mm * 9.0;
-    let fp1 = max(length(dpdx(g1)), length(dpdy(g1)));
+    let fp1 = max(length(dpdx(g1)), length(dpdy(g1))) * uFrame.fine.x;
     let g2 = mm * 19.5 + vec2<f32>(13.7, 29.1);
-    let fp2 = max(length(dpdx(g2)), length(dpdy(g2)));
+    let fp2 = max(length(dpdx(g2)), length(dpdy(g2))) * uFrame.fine.x;
     let g3 = mm * 38.0 + vec2<f32>(41.3, 17.9);
-    let fp3 = max(length(dpdx(g3)), length(dpdy(g3)));
+    let fp3 = max(length(dpdx(g3)), length(dpdy(g3))) * uFrame.fine.x;
     let grit = lacquerSlope(g1, fp1) * 0.55
              + lacquerSlope(g2, fp2) * 0.85
              + lacquerSlope(g3, fp3) * 0.70;
@@ -149,7 +152,7 @@ fn sdRoundBox(p : vec2<f32>, b : vec2<f32>, r : f32) -> f32 {
 }
 
 fn matGridLine1D(coord : f32, spacing : f32, widthM : f32) -> f32 {
-    let fw = max(fwidth(coord), 1e-6);
+    let fw = max(fwidth(coord) * uFrame.fine.x, 1e-6);
     let u = coord / spacing;
     let du = fw / spacing;
     let dist = abs(fract(u + 0.5) - 0.5) * spacing;
@@ -161,7 +164,7 @@ fn matGridLine1D(coord : f32, spacing : f32, widthM : f32) -> f32 {
 }
 
 fn matSingleLine(coord : f32, targetPos : f32, widthM : f32) -> f32 {
-    let fw = max(fwidth(coord), 1e-6);
+    let fw = max(fwidth(coord) * uFrame.fine.x, 1e-6);
     let dist = abs(coord - targetPos);
     let halfW = max(widthM * 0.5, fw * 0.55);
     let line = 1.0 - smoothstep(halfW - fw * 0.5, halfW + fw * 0.5, dist);
@@ -270,8 +273,8 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
                 dull = mix(0.55, 0.32, metal); // sawn
             }
             let map = mapped(cut.at, cut.facing, max(role, 2), inside);
-            inside = mix(inside, map.rgb, map.a);
-            metal *= 1.0 - map.a;
+            metal = metalLeft(cut.at, max(role, 2), metal);
+            inside = painted(inside, map, metal);
             let across = normalize(select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(cut.facing.x) > 0.5));
             out.rt0 = vec4<f32>(inside, 1.0);
             out.rt1 = vec4<f32>(cut.facing, dull);
@@ -297,7 +300,7 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
         if (invSpan > 0.0 && shDims.x > 1u) {
             let sUv = vec2<f32>(0.5 + p.x * invSpan, 0.5 + p.z * invSpan);
             let inBounds = step(0.005, sUv.x) * step(sUv.x, 0.995) * step(0.005, sUv.y) * step(sUv.y, 0.995);
-            let sampled = textureSample(tFloorShadow, sLinear, clamp(sUv, vec2<f32>(0.005), vec2<f32>(0.995))).r;
+            let sampled = textureSampleBias(tFloorShadow, sLinear, clamp(sUv, vec2<f32>(0.005), vec2<f32>(0.995)), uFrame.fine.y).r;
             sh = mix(1.0, sampled, inBounds);
         }
 
@@ -330,7 +333,7 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
 
             let sdf = sdRoundBox(p.xz, matHalf, cornerR);
             if (matOn > 1.5 && sdf > stepM * 0.025) { discard; }
-            let fp = fwidth(p.xz);
+            let fp = fwidth(p.xz) * uFrame.fine.x;
             let fwEdge = max(length(fp), 1e-5);
             let matMask = 1.0 - smoothstep(-fwEdge * 0.65, fwEdge * 0.65, sdf);
 
@@ -390,7 +393,7 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
             let logoDims = textureDimensions(tMatLogo, 0);
             let lUv = vec2<f32>((p.x - uFrame.matLogoRect.x) * uFrame.matLogoRect.z,
                                 (p.z - uFrame.matLogoRect.y) * uFrame.matLogoRect.w);
-            let logoSample = textureSample(tMatLogo, sLinear, clamp(lUv, vec2<f32>(0.0), vec2<f32>(1.0))).a;
+            let logoSample = textureSampleBias(tMatLogo, sLinear, clamp(lUv, vec2<f32>(0.0), vec2<f32>(1.0)), uFrame.fine.y).a;
             if (uFrame.matLogoRect.z > 0.0 && uFrame.matLogoRect.w > 0.0 && logoDims.x > 1u) {
                 let kBox = abs(lUv - vec2<f32>(0.5)) - vec2<f32>(0.49, 0.46);
                 let kSdf = length(max(kBox, vec2<f32>(0.0))) + min(max(kBox.x, kBox.y), 0.0) - 0.04;
@@ -427,12 +430,12 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
 
     // =================== 2. PCB TOP / BOTTOM FACES (role == 0 || role == 1) ===================
     if (role == 0 || role == 1) {
-        var s = textureSample(tSurface, sLinear, uv);
-        var nTan = textureSample(tNormal, sLinear, uv).xyz * 2.0 - 1.0;
-        var base = textureSample(tBaseColor, sLinear, uv).rgb;
+        var s = textureSampleBias(tSurface, sLinear, uv, uFrame.fine.y);
+        var nTan = textureSampleBias(tNormal, sLinear, uv, uFrame.fine.y).xyz * 2.0 - 1.0;
+        var base = textureSampleBias(tBaseColor, sLinear, uv, uFrame.fine.y).rgb;
         let baseLod5 = textureSampleLevel(tBaseColor, sLinear, uv, 5.0).rgb;
         let layerDims = textureDimensions(tLayers, 0);
-        var layer = textureSample(tLayers, sLinear, uv);
+        var layer = textureSampleBias(tLayers, sLinear, uv, uFrame.fine.y);
         // A board still being made: the bare laminate, then its copper, then the mask over it, then the print.
         var opacity = uFrame.boardParams.x;
         var laminate = vec3<f32>(0.17, 0.10, 0.05);
@@ -495,7 +498,7 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
         }
         // Subtle 14 um micro-crystalline ENIG gold breakup on exposed pad openings
         let cCell = p.xz * 71428.0;
-        let cFp = max(length(dpdx(cCell)), length(dpdy(cCell)));
+        let cFp = max(length(dpdx(cCell)), length(dpdy(cCell))) * uFrame.fine.x;
         let cFade = 1.0 - smoothstep(0.35, 0.95, cFp);
         if (padOpening > 0.5 && cFade > 0.001) {
             let crys = hash21(floor(cCell)) - 0.5;
@@ -529,8 +532,10 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
             clearCoat = 0.0;
         }
 
+        if (layerDims.x > 1u) { copperHere = copperMask; }
         let map = mapped(in.worldPos, N, role, tinted);
-        tinted = mix(tinted, map.rgb, map.a); metallic *= 1.0 - map.a;
+        metallic = metalLeft(in.worldPos, role, metallic);
+        tinted = painted(tinted, map, metallic);
         out.rt0 = vec4<f32>(tinted, ao);
         out.rt1 = vec4<f32>(surfN, rough);
         out.rt2 = vec4<f32>(ccN, clearCoat);
@@ -546,12 +551,12 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
     var clearCoat = uMat.factors.z;
     let clearCoatRough = uMat.factors.w;
 
-    let baseTex = textureSample(tBaseColor, sLinear, uv);
+    let baseTex = textureSampleBias(tBaseColor, sLinear, uv, uFrame.fine.y);
     if (uMat.maps.x > 0.5) {
         if (uMat.baseColor.a * baseTex.a < 0.08) { discard; }
         base *= baseTex.rgb;
     }
-    let mrTex = textureSample(tSurface, sLinear, uv);
+    let mrTex = textureSampleBias(tSurface, sLinear, uv, uFrame.fine.y);
     let meanR = textureSampleLevel(tSurface, sLinear, uv, 10.0).g;
     if (uMat.maps.y > 0.5) {
         metallic *= mrTex.b;
@@ -562,9 +567,9 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
         rough *= r;
     }
 
-    let nTex = textureSample(tNormal, sLinear, uv).xyz * 2.0 - 1.0;
+    let nTex = textureSampleBias(tNormal, sLinear, uv, uFrame.fine.y).xyz * 2.0 - 1.0;
     let nDims = vec2<f32>(textureDimensions(tNormal, 0));
-    let uvFoot = max(length(dpdx(uv * nDims)), length(dpdy(uv * nDims)));
+    let uvFoot = max(length(dpdx(uv * nDims)), length(dpdy(uv * nDims))) * uFrame.fine.x;
     var surfN = N;
     if (uMat.maps.z > 0.0) {
         let brushFilter = 1.0 / (1.0 + 0.55 * uvFoot);
@@ -574,7 +579,7 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
     }
 
     // 30 um mineral-filled epoxy mold grain on matte dark IC packages
-    let pixM = max(length(dpdx(p)), length(dpdy(p)));
+    let pixM = max(length(dpdx(p)), length(dpdy(p))) * uFrame.fine.x;
     let compLuma = dot(base, vec3<f32>(0.2126, 0.7152, 0.0722));
     let moldFade = 1.0 - smoothstep(0.000018, 0.000065, pixM);
     if (metallic < 0.1 && compLuma < 0.08 && uFrame.boardParams2.w < 0.5 && moldFade > 0.001) {
@@ -614,9 +619,11 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
     }
 
     let map = mapped(in.worldPos, N, role, base);
-    base = mix(base, map.rgb, map.a); metallic *= 1.0 - map.a;
+    metallic = metalLeft(in.worldPos, role, metallic);
+    base = painted(base, map, metallic);
     // No baked occlusion on a part: over 1 it says what light meets inside it, for the path tracer.
-    out.rt0 = vec4<f32>(base, select(1.0, uMat.medium.x, !fieldOn() && uMat.medium.x > 1.0 && uFrame.boardParams2.w < 0.5));
+    // (100 more: a clear body that cannot be seen through yet)
+    out.rt0 = vec4<f32>(base, select(1.0, uMat.medium.x + select(0.0, 100.0 * in.away, uMat.medium.x >= 2.0), !fieldOn() && uMat.medium.x > 1.0 && uFrame.boardParams2.w < 0.5));
     out.rt1 = vec4<f32>(surfN, clamp(rough, 0.06, 0.98));
     out.rt2 = vec4<f32>(surfN, clamp(clearCoat, 0.0, 1.0));
     out.rt3 = vec4<f32>(clamp(metallic, 0.0, 1.0), clamp(clearCoatRough, 0.06, 0.60), aniso, f32(role));

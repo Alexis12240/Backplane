@@ -55,6 +55,7 @@ struct alignas(16) FrameUboData {
     float matLogoRect[4];
     float deskColor[4];
     float wipe[4];
+    float fine[4];
 };
 
 struct alignas(16) MatUboData {
@@ -469,7 +470,7 @@ void DeferredRenderer::createPipelines(const WgpuContext& ctx, const std::filesy
 
     // 4. Accumulate & Tonemap pipelines
     {
-        WGPUBindGroupLayoutEntry pe[5]{};
+        WGPUBindGroupLayoutEntry pe[6]{};
         pe[0].binding = 0; pe[0].visibility = WGPUShaderStage_Fragment; pe[0].buffer.type = WGPUBufferBindingType_Uniform;
         pe[1].binding = 1; pe[1].visibility = WGPUShaderStage_Fragment; pe[1].sampler.type = WGPUSamplerBindingType_NonFiltering;
         pe[2].binding = 2; pe[2].visibility = WGPUShaderStage_Fragment; pe[2].texture.sampleType = WGPUTextureSampleType_UnfilterableFloat; pe[2].texture.viewDimension = WGPUTextureViewDimension_2D;
@@ -477,7 +478,9 @@ void DeferredRenderer::createPipelines(const WgpuContext& ctx, const std::filesy
         pe[4].binding = 4; pe[4].visibility = WGPUShaderStage_Fragment;
         pe[4].texture.sampleType = WGPUTextureSampleType_Depth;
         pe[4].texture.viewDimension = WGPUTextureViewDimension_2D;
-        WGPUBindGroupLayoutDescriptor pd{}; pd.entryCount = 5; pd.entries = pe;
+        pe[5] = pe[3];
+        pe[5].binding = 5;
+        WGPUBindGroupLayoutDescriptor pd{}; pd.entryCount = 6; pd.entries = pe;
         mPostBGL = wgpuDeviceCreateBindGroupLayout(ctx.device, &pd);
 
         WGPUPipelineLayoutDescriptor pld{}; pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &mPostBGL;
@@ -509,6 +512,7 @@ void DeferredRenderer::createPipelines(const WgpuContext& ctx, const std::filesy
         mTonemapRgba8Pipe = makePostPipe("fs_tonemap", WGPUTextureFormat_RGBA8Unorm, "tonemap_rgba8_pipe");
         accum.get();
         tone.get();
+        mLensPipe = makePostPipe("fs_lens", WGPUTextureFormat_RGBA16Float, "lens_pipe");
         wgpuShaderModuleRelease(mod);
         wgpuPipelineLayoutRelease(pl);
     }
@@ -1125,6 +1129,8 @@ void DeferredRenderer::createTargets(const WgpuContext& ctx, uint32_t w, uint32_
         mAovNormalAccum[i] = ctx.createRenderTarget(mWidth, mHeight, WGPUTextureFormat_RGBA32Float,
                                                     WGPUTextureUsage_CopySrc, "aov_nrm_accum");
     }
+    mLarger.release();
+    mLens.release();
     mHeadlessOut.release();
     mHeadlessOut = ctx.createRenderTarget(mWidth, mHeight, WGPUTextureFormat_RGBA8Unorm,
                                           WGPUTextureUsage_CopySrc, "headless_out");
@@ -1154,7 +1160,7 @@ void DeferredRenderer::rebuildLightingBindGroup(const WgpuContext& ctx) {
     le[9].binding = 9;   le[9].textureView = mShadowDepth.view;
     le[10].binding = 10; le[10].textureView = mHdriTex.view;
     le[11].binding = 11; le[11].textureView = mAovAlbedoCur.view; // (which only a path traced picture has another use for)
-    mLightPast = mPast.last();
+    mLightPast = mPastNow->last();
     le[12].binding = 12; le[12].textureView = mLightPast ? mLightPast : mRtIndirect.view;
     le[13].binding = 13; le[13].textureView = mAbove.view;
     WGPUBindGroupDescriptor lbgd{};
@@ -1171,14 +1177,15 @@ void DeferredRenderer::rebuildAccumBindGroups(const WgpuContext& ctx) {
         if (mTonemapBG[i]) { wgpuBindGroupRelease(mTonemapBG[i]); mTonemapBG[i] = nullptr; }
 
         auto makeAccum = [&](WGPUTextureView curView, WGPUTextureView histView) {
-            WGPUBindGroupEntry ae[5]{};
+            WGPUBindGroupEntry ae[6]{};
             ae[0].binding = 0; ae[0].buffer = mPostUbo; ae[0].size = sizeof(PostUboData);
             ae[1].binding = 1; ae[1].sampler = mClampSampler;
             ae[2].binding = 2; ae[2].textureView = curView;
             ae[3].binding = 3; ae[3].textureView = histView;
             ae[4].binding = 4; ae[4].textureView = mGBufDepth.view;
             WGPUBindGroupDescriptor abgd{};
-            abgd.layout = mPostBGL; abgd.entryCount = 5; abgd.entries = ae;
+            ae[5].binding = 5; ae[5].textureView = mWhiteTex.view;
+            abgd.layout = mPostBGL; abgd.entryCount = 6; abgd.entries = ae;
             return wgpuDeviceCreateBindGroup(ctx.device, &abgd);
         };
 
@@ -1187,14 +1194,15 @@ void DeferredRenderer::rebuildAccumBindGroups(const WgpuContext& ctx) {
         mAovNormalAccumBG[i] = makeAccum(mAovNormalCur.view, mAovNormalAccum[1 - i].view);
 
         // Tonemap pass reads mAccum[i] (as tCurrent)
-        WGPUBindGroupEntry te[5]{};
+        WGPUBindGroupEntry te[6]{};
         te[0].binding = 0; te[0].buffer = mPostUbo; te[0].size = sizeof(PostUboData);
         te[1].binding = 1; te[1].sampler = mClampSampler;
         te[2].binding = 2; te[2].textureView = mAccum[i].view;
         te[3].binding = 3; te[3].textureView = mGlare.view();
         te[4].binding = 4; te[4].textureView = mGBufDepth.view;
         WGPUBindGroupDescriptor tbgd{};
-        tbgd.layout = mPostBGL; tbgd.entryCount = 5; tbgd.entries = te;
+        te[5].binding = 5; te[5].textureView = mWhiteTex.view;
+        tbgd.layout = mPostBGL; tbgd.entryCount = 6; tbgd.entries = te;
         mTonemapBG[i] = wgpuDeviceCreateBindGroup(ctx.device, &tbgd);
     }
 }
@@ -1285,7 +1293,8 @@ void DeferredRenderer::overlays(const WgpuContext& ctx, WGPUCommandEncoder enc, 
                                 WGPUTextureFormat format, WGPUTextureView) {
     mHeat.over(ctx, enc, target, format);
     // Over the heat the body keeps its colour: that one is the temperature's.
-    if (!mStill) mLit.over(ctx, enc, target, format, mVertexBuf, mIndexBuf, mWidth, mHeight, !mHeat.active());
+    const uint32_t larger = target == mLarger.view ? mShownLarger : 1;
+    if (!mStill) mLit.over(ctx, enc, target, format, mVertexBuf, mIndexBuf, mWidth * larger, mHeight * larger, !mHeat.active());
 }
 
 void DeferredRenderer::cutTo(RenderSettings& rs, Vec3 from, Vec3 to) const {
@@ -1414,7 +1423,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     if (mWidth == 0 || mHeight == 0) return;
     if (rs.pathtrace || rs.rtIndirect) ensureBvhForFlip(ctx, rs.flipBack);
     // A clear body is seen through once the scene's tree is there. A piece that a hand turns meanwhile is still about where it was.
-    bool clear = mHasClear && !rs.pathtrace && !rs.rtIndirect && !rs.chromePreview && !mPartsMoved;
+    bool clear = mHasClear && !rs.pathtrace && !rs.rtIndirect && !rs.chromePreview;
     if (clear && rs.waits) ensureBvhForFlip(ctx, rs.flipBack, false);
     else if (clear && mBvhFlipState != int(rs.flipBack)) pollBvh(ctx, rs.flipBack);
     clear = clear && mBvhFlipState == int(rs.flipBack) && !mTracing.valid() && mClearPipe && mPtBG0 && mClearBG1;
@@ -1444,9 +1453,13 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     Vec3 target = cam.targetOffset;
     // A moving view goes on from its pictures before (Past.h), so its samples do not begin again with each.
     const bool joining = rs.realtime && !rs.pathtrace && !rs.rtIndirect;
+    // A film larger than what is drawn for it is joined, blurred by the lens and developed at its own size (showLarger).
+    const bool grows = joining && rs.larger > 1;
+    mPastNow = grows ? &mPastLarger : &mPast;
     // So does a traced film, or its grain would stand still.
     const bool onward = rs.onward && rs.pathtrace;
     mCleanShown = false;
+    mShowLarger = runTonemap && targetView;
     const uint32_t place = onward ? 1 + mTraced++ % 4096 : sampleIdx;
     const uint32_t offset = joining ? 1 + mMoving++ % 16 : place;
     if (offset > 1) {
@@ -1457,8 +1470,8 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
         ? computeAutofocusDistance(cam, rs, mWidth, mHeight) : cam.focusDistanceM) + cam.focusOffsetMm * 0.001f);
     const float lensRadiusM = lensRadius(cam, focalMm, focusDist);
     // A few points of the lens would show as as many copies of every edge out of focus, so the
-    // realtime picture is taken through its middle and blurred by depth (previewBlur).
-    if (cam.dofEnabled && !cam.ortho && !rs.realtime) {
+    // realtime picture is taken through its middle and blurred by depth (previewBlur). So is a traced film's (lensBlur).
+    if (cam.dofEnabled && !cam.ortho && !rs.realtime && !onward) {
         auto [ax, ay] = aperturePoint8Blade(static_cast<int>(place));
         float ox = ax * lensRadiusM;
         float oy = ay * lensRadiusM;
@@ -1643,6 +1656,8 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     if (paint) for (int i = 0; i < 3; ++i) fu.deskColor[i] = painted(16 - 8 * i);
     fu.deskColor[3] = boardDiag;
     std::copy_n(mWipe, 4, fu.wipe);
+    fu.fine[0] = 1.0f / float(rs.larger);
+    fu.fine[1] = -std::log2(float(rs.larger));
     wgpuQueueWriteBuffer(ctx.queue, mFrameUbo, 0, &fu, sizeof(fu));
 
     // Upload Lighting UBO
@@ -1663,11 +1678,11 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     lu.screenParams[2] = static_cast<float>(joining ? 1 + mMoving % 64 : sampleIdx);
     lu.past[1] = joining ? 1.0f : 0.0f;
     lu.past[2] = clear ? 1.0f : 0.0f;
-    if (joining && mPast.last()) {
-        std::memcpy(lu.pastViewProj, mPast.lastView().m, sizeof(lu.pastViewProj));
+    if (joining && mPastNow->last()) {
+        std::memcpy(lu.pastViewProj, mPastNow->lastView().m, sizeof(lu.pastViewProj));
         lu.past[0] = 1.0f;
     }
-    if (joining && mPast.last() != mLightPast) rebuildLightingBindGroup(ctx);
+    if (joining && mPastNow->last() != mLightPast) rebuildLightingBindGroup(ctx);
     lu.screenParams[3] = rs.rtIndirect ? 1.0f : 0.0f;
     lu.keyDir[0] = keyDir.x; lu.keyDir[1] = keyDir.y; lu.keyDir[2] = keyDir.z;
     lu.keyDir[3] = 1.5f * (2.0f * shHalf / kShadowSize);
@@ -1717,7 +1732,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
         ptu.cameraPos[0] = eye.x; ptu.cameraPos[1] = eye.y; ptu.cameraPos[2] = eye.z; ptu.cameraPos[3] = topY;
         ptu.studio[0] = std::max(0.02f, boardDiag);
         ptu.studio[1] = envRot;
-        ptu.studio[2] = 1.0f;
+        ptu.studio[2] = float(onward ? std::max(1, rs.looks) : 1);
         ptu.studio[3] = clear ? float(clearAt[0] + clearAt[1] * 4096u) : rs.pathtrace ? 4.0f : 2.0f;
         ptu.lightParams[0] = rs.keyIntensity;
         ptu.lightParams[1] = rs.envIntensity;
@@ -1764,8 +1779,18 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
         pu.coc[0] = scale * (1.0f / zFar - 1.0f / zNear);
         pu.coc[1] = scale * (1.0f / zNear - 1.0f / focusDist);
     }
-    pu.coc[2] = joining && mPast.last() ? 1.0f : 0.0f;
+    pu.coc[2] = joining && mPastNow->last() ? 1.0f : 0.0f;
+    pu.coc[3] = onward || grows ? 1.0f : 0.0f;
+    if (grows) pu.filterMode = 0.0f;
     wgpuQueueWriteBuffer(ctx.queue, mPostUbo, 0, &pu, sizeof(pu));
+    if ((onward || grows) && runTonemap && rs.larger > 1) { // a film larger than what is traced for it is developed at its own size
+        pu.width *= float(rs.larger);
+        pu.height *= float(rs.larger);
+        pu.coc[0] *= float(rs.larger);
+        pu.coc[1] *= float(rs.larger);
+        if (pu.coc[0] != 0.0f) pu.coc[3] = 2.0f;
+        mPostLarger.assign(reinterpret_cast<const uint8_t*>(&pu), reinterpret_cast<const uint8_t*>(&pu) + sizeof(pu));
+    }
 
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
     // With SEXCRANDR_PROFILE each pass is waited for by itself and said with its time.
@@ -1925,13 +1950,13 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
                  {mGBufDepth.view}, mWidth, mHeight);
 
     lap("sum");
-    mJoined = joining && runTonemap && targetView;
+    mJoined = joining && !grows && runTonemap && targetView;
     WGPUBindGroup shown = mTonemapBG[writeAccum];
     if (mJoined) shown = postGroup(ctx, mPast.join(ctx, enc, mShaderDir, mLinearSampler, mAccum[writeAccum].view, mGBufDepth.view,
                                                    {invVp, steady * Mat4::lookAt(baseEye, cam.targetOffset, up), sampleIdx, inverseMat4(model), mHeat.newPictures()}, mWidth, mHeight));
 
-    if (onward && runTonemap) {
-        // It is cleaned first, and joined with the ones before then (renderTraced).
+    if ((onward || grows) && runTonemap) {
+        // A traced one is cleaned first, and joined with the ones before then (renderTraced).
         mTracedView = {invVp, steady * Mat4::lookAt(baseEye, cam.targetOffset, up), sampleIdx, inverseMat4(model), mHeat.newPictures()};
         runTonemap = false;
     }
@@ -1967,6 +1992,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     wgpuQueueSubmit(ctx.queue, 1, &cb);
     wgpuCommandBufferRelease(cb);
     wgpuCommandEncoderRelease(enc);
+    if (grows && mShowLarger) showLarger(ctx, mPastLarger, mAccum[writeAccum].view, "fs_larger", rs.larger);
 }
 
 void DeferredRenderer::presentAccumulated(const WgpuContext& ctx, WGPUTextureView targetView,
@@ -1974,9 +2000,28 @@ void DeferredRenderer::presentAccumulated(const WgpuContext& ctx, WGPUTextureVie
     if (!targetView || mSampleCount == 0 || !mTonemapBG[1 - mAccumIndex]) return;
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
     if (mCleanShown || (mJoined && mPast.last())) {
-        WGPUTextureView light = mCleanShown ? mPastTraced.last() : mPast.last();
-        WGPUBindGroup shown = postGroup(ctx, light);
-        if (mGlares) mGlare.spread(ctx, enc, mShaderDir, light, mGlareExposure);
+        WGPUTextureView light = mCleanShown ? mLargerShown->last() : mPast.last();
+        const bool lens = mCleanShown && targetView == mLarger.view && mLens.view;
+        if (lens) {
+            WGPUBindGroup group = postGroup(ctx, light);
+            WGPURenderPassColorAttachment ca{};
+            ca.view = mLens.view;
+            ca.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+            ca.loadOp = WGPULoadOp_Clear;
+            ca.storeOp = WGPUStoreOp_Store;
+            WGPURenderPassDescriptor rpd{};
+            rpd.colorAttachmentCount = 1;
+            rpd.colorAttachments = &ca;
+            WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+            wgpuRenderPassEncoderSetPipeline(pass, mLensPipe);
+            wgpuRenderPassEncoderSetBindGroup(pass, 0, group, 0, nullptr);
+            wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+            wgpuRenderPassEncoderEnd(pass);
+            wgpuRenderPassEncoderRelease(pass);
+            wgpuBindGroupRelease(group);
+        }
+        WGPUBindGroup shown = postGroup(ctx, light, lens ? mLens.view : nullptr);
+        if (mGlares) mGlare.spread(ctx, enc, mShaderDir, light, mGlareExposure, targetView == mLarger.view ? mShownLarger : 1);
         develop(ctx, enc, targetView, shown, part);
         wgpuBindGroupRelease(shown);
     } else {
@@ -1989,16 +2034,17 @@ void DeferredRenderer::presentAccumulated(const WgpuContext& ctx, WGPUTextureVie
     wgpuCommandEncoderRelease(enc);
 }
 
-WGPUBindGroup DeferredRenderer::postGroup(const WgpuContext& ctx, WGPUTextureView light) const {
-    WGPUBindGroupEntry e[5]{};
-    for (uint32_t i = 0; i < 5; ++i) e[i].binding = i;
+WGPUBindGroup DeferredRenderer::postGroup(const WgpuContext& ctx, WGPUTextureView light, WGPUTextureView lens) const {
+    WGPUBindGroupEntry e[6]{};
+    for (uint32_t i = 0; i < 6; ++i) e[i].binding = i;
     e[0].buffer = mPostUbo; e[0].size = sizeof(PostUboData);
     e[1].sampler = mClampSampler;
     e[2].textureView = light;
     e[3].textureView = mGlare.view();
     e[4].textureView = mGBufDepth.view;
+    e[5].textureView = lens ? lens : mWhiteTex.view;
     WGPUBindGroupDescriptor bgd{};
-    bgd.layout = mPostBGL; bgd.entryCount = 5; bgd.entries = e;
+    bgd.layout = mPostBGL; bgd.entryCount = 6; bgd.entries = e;
     return wgpuDeviceCreateBindGroup(ctx.device, &bgd);
 }
 
@@ -2021,7 +2067,7 @@ void DeferredRenderer::presentSieved(const WgpuContext& ctx, WGPUTextureView tar
 // From linear light to the picture on the screen, with what is laid over it.
 void DeferredRenderer::develop(const WgpuContext& ctx, WGPUCommandEncoder enc, WGPUTextureView target, WGPUBindGroup light,
                                const std::array<uint32_t, 4>* part) {
-    const bool own = target == mHeadlessOut.view;
+    const bool own = target == mHeadlessOut.view || target == mLarger.view;
     WGPURenderPassColorAttachment ca{};
     ca.view = target;
     ca.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
@@ -2176,6 +2222,32 @@ bool DeferredRenderer::denoiseAccumulated(const WgpuContext& ctx, int* outElapse
     return ok;
 }
 
+// Joins `light` with the pictures of a film before it, `larger` times wider and higher than it is, and develops that.
+void DeferredRenderer::showLarger(const WgpuContext& ctx, Past& past, WGPUTextureView light, const char* way, uint32_t larger) {
+    const auto began = std::chrono::steady_clock::now();
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
+    past.join(ctx, enc, mShaderDir, mLinearSampler, light, mGBufDepth.view, mTracedView, mWidth * larger, mHeight * larger, way);
+    WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
+    wgpuQueueSubmit(ctx.queue, 1, &cb);
+    wgpuCommandBufferRelease(cb);
+    wgpuCommandEncoderRelease(enc);
+    if (larger > 1) {
+        if (!mLarger.view) mLarger = ctx.createRenderTarget(mWidth * larger, mHeight * larger, WGPUTextureFormat_RGBA8Unorm,
+                                                            WGPUTextureUsage_CopySrc, "larger");
+        if (!mLens.view) mLens = ctx.createRenderTarget(mWidth, mHeight, WGPUTextureFormat_RGBA16Float, 0, "lens");
+        wgpuQueueWriteBuffer(ctx.queue, mPostUbo, 0, mPostLarger.data(), mPostLarger.size());
+    }
+    mCleanShown = true;
+    mLargerShown = &past;
+    mShownLarger = larger;
+    presentAccumulated(ctx, larger > 1 ? mLarger.view : mHeadlessOut.view);
+    static const bool timed = std::getenv("SEXCRANDR_PROFILE") != nullptr;
+    if (timed) {
+        wgpuDevicePoll(ctx.device, true, nullptr);
+        std::cout << "pass finish " << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count() << std::endl;
+    }
+}
+
 bool DeferredRenderer::renderTraced(const WgpuContext& ctx, const CameraState& cam, RenderSettings rs, uint32_t samples, bool finest,
                                     bool alone) {
     rs.pathtrace = rs.useOidn = rs.onward = true;
@@ -2197,14 +2269,7 @@ bool DeferredRenderer::renderTraced(const WgpuContext& ctx, const CameraState& c
                          mWidth, mHeight, finest)) return false;
     static const bool timed = std::getenv("SEXCRANDR_PROFILE") != nullptr;
     if (timed) std::cout << "pass clean " << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count() << std::endl;
-    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
-    mPastTraced.join(ctx, enc, mShaderDir, mLinearSampler, mClean.view, mGBufDepth.view, mTracedView, mWidth, mHeight, true);
-    WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
-    wgpuQueueSubmit(ctx.queue, 1, &cb);
-    wgpuCommandBufferRelease(cb);
-    wgpuCommandEncoderRelease(enc);
-    mCleanShown = true;
-    presentAccumulated(ctx, mHeadlessOut.view);
+    showLarger(ctx, mPastTraced, mClean.view, "fs_traced", rs.larger);
     return true;
 }
 
@@ -2317,6 +2382,7 @@ void DeferredRenderer::shutdown() {
     mMatLogoTex.release(); mFloorShadowTex.release(); mHdriTex.release(); mRtIndirect.release();
     mGlare.release();
     mShadowDepth.release();
+    mPastLarger.release();
     mPastTraced.release();
     mClean.release();
     mAbove.release();
@@ -2328,6 +2394,8 @@ void DeferredRenderer::shutdown() {
     mAccum[0].release(); mAccum[1].release();
     mAovAlbedoAccum[0].release(); mAovAlbedoAccum[1].release();
     mAovNormalAccum[0].release(); mAovNormalAccum[1].release();
+    mLarger.release();
+    mLens.release();
     mHeadlessOut.release();
     mKept.release();
     mHeat.release();
@@ -2352,6 +2420,7 @@ void DeferredRenderer::shutdown() {
     relBG(mTonemapBG[0]); relBG(mTonemapBG[1]);
 
     auto relBGL = [](WGPUBindGroupLayout& l) { if (l) { wgpuBindGroupLayoutRelease(l); l = nullptr; } };
+    if (mLensPipe) { wgpuRenderPipelineRelease(mLensPipe); mLensPipe = nullptr; }
     relBGL(mShadowBGL); relBGL(mFrameBGL); relBGL(mMatBGL); relBGL(mLightBGL); relBGL(mPostBGL);
     relBGL(mPtBGL0); relBGL(mPtBGL1);
 

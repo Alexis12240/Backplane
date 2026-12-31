@@ -70,6 +70,8 @@ struct RenderSettings {
     bool rtIndirect = false;   // Stage 2 interactive RT bounce/reflections
     bool useOidn = false;      // Stage 2 OIDN final export denoise
     bool onward = false;       // a traced picture that goes on from the ones before it: only by renderTraced
+    uint32_t larger = 1;       // and how many times wider and higher than what is traced for it: 1 or 2, for renderTraced and a realtime picture
+    int looks = 4;             // of such a picture: the samples of a pixel that shows a clear body, for each of the others
 
     float exposure = -0.35f;
     float keyIntensity = 1.0f;
@@ -165,6 +167,11 @@ class DeferredRenderer {
         return ctx.readTextureRGBA8(mHeadlessOut.texture, mWidth, mHeight, screen);
     }
 
+    // The last picture of renderTraced with `larger` over 1.
+    std::vector<uint8_t> readLarger(const WgpuContext& ctx) const {
+        return ctx.readTextureRGBA8(mLarger.texture, mLarger.width, mLarger.height);
+    }
+
     // Build/rebuild Stage 2 BVH when board flip changes.
     bool pollBvh(const WgpuContext& ctx, bool flipBack);
     void ensureBvhForFlip(const WgpuContext& ctx, bool flipBack, bool exact = true);
@@ -189,7 +196,7 @@ class DeferredRenderer {
     const std::vector<std::string>& partNames() const { return mScene.parts; }
     // The box of each part, in the scene's own metres.
     std::map<std::string, std::pair<Vec3, Vec3>> partBounds() const;
-    void forgetPast() { mPast.forget(); mPastTraced.forget(); }
+    void forgetPast() { mPast.forget(); mPastTraced.forget(); mPastLarger.forget(); }
     Mat4 assemblyMatrix(bool flipBack) const;
     float topPlaneY(bool flipBack) const;
     void loadHdriIfNeeded(const WgpuContext& ctx, const std::filesystem::path& hdrPath);
@@ -228,14 +235,20 @@ class DeferredRenderer {
     Sieve mSieve;
     Past mPast;            // the pictures of a moving view before this one
     Past mPastTraced;      // the same of a traced film
+    Past mPastLarger;      // and of a drawn one larger than what is drawn for it
+    bool mShowLarger = false;
+    Past* mPastNow = &mPast; // which of the two that are drawn
+    void showLarger(const WgpuContext& ctx, Past& past, WGPUTextureView light, const char* way, uint32_t larger);
     GpuTexture mClean;     // its last picture, without its grain
+    Past* mLargerShown = nullptr;
+    uint32_t mShownLarger = 1; // how many times larger than what is drawn mLarger is
     bool mCleanShown = false;
     Past::View mTracedView;
     uint32_t mTraced = 0;  // samples of it so far
     bool mJoined = false;  // whether the picture on show is joined with them
     uint32_t mMoving = 0;  // samples of a moving view so far: each looks a little beside the ones before
     WGPUTextureView mLightPast = nullptr; // what mLightBG was made with
-    WGPUBindGroup postGroup(const WgpuContext& ctx, WGPUTextureView light) const;
+    WGPUBindGroup postGroup(const WgpuContext& ctx, WGPUTextureView light, WGPUTextureView lens = nullptr) const;
     void overlays(const WgpuContext& ctx, WGPUCommandEncoder enc, WGPUTextureView target, WGPUTextureFormat format,
                   WGPUTextureView light);
     void develop(const WgpuContext& ctx, WGPUCommandEncoder enc, WGPUTextureView target, WGPUBindGroup light,
@@ -316,6 +329,10 @@ class DeferredRenderer {
     GpuTexture mAovAlbedoAccum[2]; // RGBA32Float (Stage 2 OIDN albedo AOV running average)
     GpuTexture mAovNormalAccum[2]; // RGBA32Float (Stage 2 OIDN normal AOV running average)
     GpuTexture mRtIndirect;        // RGBA16Float (placeholder)
+    GpuTexture mLarger;            // the same for a traced film larger than the rest
+    GpuTexture mLens;              // its blur (fs_lens)
+    WGPURenderPipeline mLensPipe = nullptr;
+    std::vector<uint8_t> mPostLarger;
     GpuTexture mHeadlessOut;       // RGBA8Unorm (for headless PNG readback)
 
     // Uniform buffers

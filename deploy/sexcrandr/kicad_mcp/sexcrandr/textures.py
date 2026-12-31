@@ -38,6 +38,9 @@ MM_TO_PT = 72.0 / 25.4
 # board: darker over laminate, and yellow turns olive. Colours match ui_schema.json finishes.
 # shine: of the light that comes back from copper under the mask, the share the copper mirrors. The rest the pigment scatters:
 # all of it in a white mask, nearly all in a black one. Supposed, by the look of boards: no maker states it.
+# Mask runs off a track's edges while it is wet: 15 to 25 um on top of the copper, 10 to 15 at its shoulder (docs/viewer-materials.md).
+COPPER_LIN = (0.952, 0.630, 0.519)
+SHOULDER = 1 - 12.5 / 20  # how much thinner the mask is there
 SOLDERMASK_PRESETS: dict[str, dict[str, Any]] = {
     "red": {
         "fr4": (0.04092, 0.00152, 0.00518),  # #390510
@@ -551,7 +554,7 @@ class _Native:
             [program, "--board-pictures"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        if self.child.stdout.readline(64).strip() != b"pictures 1":
+        if self.child.stdout.readline(64).strip() != b"pictures 2":
             self.close()
             raise OSError("not a painter of board pictures")
 
@@ -634,7 +637,7 @@ def board_pictures(
     sigma_cu = 0.023 / mm_per_px
     # Limit peak memory for macro textures. Include the full convolution
     # footprint, derivatives and AA kernel in the overlap between strips.
-    overlap = math.ceil(3 * sigma_cu) + 4
+    overlap = max(math.ceil(3 * sigma_cu) + 4, math.ceil(3 * 0.035 / mm_per_px))
     strip_rows = _strip_rows(px_w, overlap)
     for side in ("top", "bot"):
         for name in ("basecolor", "surface", "normal", "layers"):
@@ -667,9 +670,12 @@ def board_pictures(
                 # Its strips are as tall as fits the processor's own memory with their halo.
                 "rows": max(32, 2 * overlap),
                 "rough": [
-                    sm["rough_fr4"], sm["rough_cu"], sm["coat_fr4"], sm["coat_cu"],
-                    fin_rough, LIBRARY["white_ink"].rough, coat_rough_base,
+                    sm["rough_fr4"], sm["rough_cu"] + sm["shine"] * (0.46 - sm["rough_cu"]), sm["coat_fr4"], sm["coat_cu"],
+                    fin_rough, LIBRARY["white_ink"].rough, coat_rough_base, sm["shine"],
                 ],
+                # how much a track's shoulder shows of the copper, and how many times more light its thinner mask lets through
+                "shoulder": [min(1.0, 2.2 * sm["shine"])]
+                + [-math.log(max(cu / copper, 0.002)) * SHOULDER for cu, copper in zip(sm["cu"], COPPER_LIN)],
                 "paint": [sm["fr4"], sm["cu"], EXPOSED_FR4_LIN, fin_col, silk_col],
                 "vias": [list(_via_dimples(pcb_ast or [], p, layer_cov[f"{p}.Mask"], bbox_mm)) for p in "FB"],
                 "metal": tiles[0], "ink": tiles[1],
@@ -746,11 +752,16 @@ def board_pictures(
             contact = 1 - 0.30 * coverage[rows] - 0.45 * ink_shadow
             bowl = 1 - 9 * np.maximum(dimple, 0)
             keep = slice(row - start, stop - start)
+            # How far into a shoulder: 1 at the copper's edge, none 0.07 mm inside of it. What the pigment scatters is not changed.
+            shoulder = np.clip(2 - 2 * _gaussian_blur_2d(C, 0.035 / mm_per_px), 0, 1) * SHOULDER
+            seen = min(1.0, 2.2 * sm["shine"]) * masked_cu
             base = []
-            for fr4, cu, laminate, metal, silk_lin in np.array(
-                [sm["fr4"], sm["cu"], EXPOSED_FR4_LIN, fin_col, silk_col], dtype=np.float32
+            for fr4, cu, copper, laminate, metal, silk_lin in np.array(
+                [sm["fr4"], sm["cu"], COPPER_LIN, EXPOSED_FR4_LIN, fin_col, silk_col], dtype=np.float32
             ).T:
                 plane = masked_fr4 * fr4 + masked_cu * cu + fibers * laminate + gold * metal
+                if sm["shine"]:  # less mask to go through (Beer and Lambert)
+                    plane += seen * cu * (np.exp(-math.log(max(cu / copper, 0.002)) * shoulder) - 1)
                 plane = plane * bare + S * silk_lin
                 plane *= contact
                 plane *= bowl

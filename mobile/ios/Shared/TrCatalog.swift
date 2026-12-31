@@ -5609,6 +5609,37 @@ gpui.mgmt.start.film.how	In 3D, minute by minute	3D で時間を追って表示	
 gpui.mgmt.start.ask	Not simulated yet. Press to ask the agent.	まだ計算していません。押すとエージェントに依頼します。	Aún sin simular. Pulsa para pedírselo al agente.
 gpui.mgmt.start.live	Work the parts	部品を操作する	Tocar las piezas
 gpui.mgmt.start.live.how	{parts}: press, turn or unplug them while the circuit runs	{parts}: 回路を動かしたまま、押す・回す・抜く	{parts}: apriétalas, gíralas o desconéctalas con el circuito andando
+gpui.mgmt.live.arm	pulled in	動作中	accionado
+gpui.mgmt.live.dark	on, nothing shown	電源あり、表示なし	encendida, sin nada en pantalla
+gpui.mgmt.live.lost	program lost: it reached what is no instruction	プログラム停止：命令でない所に到達	programa perdido: llegó a algo que no es una instrucción
+gpui.mgmt.live.pinpast	a pin gives {a}, past the {m} it bears	ピン電流 {a}、許容 {m} を超過	un pin entrega {a}, más de los {m} que soporta
+gpui.mgmt.live.running	running its program	プログラム実行中	corriendo su programa
+gpui.mgmt.live.showing	showing	表示中	mostrando
+gpui.mgmt.live.tone	sounds at {n}	{n} で鳴動	suena a {n}
+gpui.mgmt.live.quiet	quiet	無音	callado
+gpui.mgmt.live.rpm	{n} r/min	{n} r/min	{n} rpm
+gpui.mgmt.live.open	blown	溶断	fundido
+gpui.mgmt.live.unfed	no supply	電源なし	sin alimentación
+gpui.mgmt.live.whole	whole	正常	entero
+gpui.mgmt.live.conducts	conducts {a}, drops {v}	導通 {a}、降下 {v}	conduce {a}, le quedan {v}
+gpui.mgmt.live.holds	holds {v}, {a}	{v} を保持、{a}	sostiene {v}, {a}
+gpui.mgmt.live.blocks	blocks {v}	阻止 {v}	bloquea {v}
+gpui.mgmt.live.on	fully on, {a}	完全オン、{a}	encendido del todo, {a}
+gpui.mgmt.live.part	partly on, {a}, drops {v}	部分オン、{a}、降下 {v}	encendido a medias, {a}, le quedan {v}
+gpui.mgmt.live.off	off	オフ	apagado
+gpui.mgmt.live.limit	at its current limit	電流制限中	en su límite de corriente
+gpui.mgmt.live.steady	holds its output	出力を保持	sostiene su salida
+gpui.mgmt.live.low	input too low	入力電圧不足	entrada demasiado baja
+gpui.mgmt.live.hot	too hot, holds back	過熱のため抑制中	demasiado caliente, se frena
+gpui.mgmt.live.strained	{v} on a part for {m}	{m} 用の部品に {v}	{v} en una pieza de {m}
+gpui.mgmt.live.reversed	{v} the wrong way round	{v} の逆電圧	{v} al revés
+gpui.mgmt.live.charged	charged to {v}	{v} まで充電	cargado a {v}
+gpui.mgmt.live.loaded	{w}, too much for {m}	{w}、{m} 用には過大	{w}, demasiado para {m}
+gpui.mgmt.live.top	as high as it goes	上限に到達	en su máximo
+gpui.mgmt.live.bottom	as low as it goes	下限に到達	en su mínimo
+gpui.mgmt.live.linear	in range	範囲内	en su rango
+gpui.mgmt.live.high	output high	出力 高	salida alta
+gpui.mgmt.live.lowout	output low	出力 低	salida baja
 gpui.mgmt.live.title	Press, turn or unplug the parts	部品を押す・回す・抜く	Aprieta, gira o desconecta las piezas
 gpui.mgmt.live.starting	Starting the circuit…	回路を起動しています…	Encendiendo el circuito…
 gpui.mgmt.live.pressed	pressed	押下中	apretado
@@ -11335,6 +11366,42 @@ gpui.appupdate.progress	{percent}% · {done} of {total} MB	{percent}% · {done} 
 
     /// gpui.mgmt.start.live.how = {parts}: press, turn or unplug them while the circuit runs
     static func gpui_mgmt_start_live_how(parts: String) -> String { f("gpui.mgmt.start.live.how", ["parts": parts]) }
+
+    /// gpui.mgmt.live.pinpast = a pin gives {a}, past the {m} it bears
+    static func gpui_mgmt_live_pinpast(a: String, m: String) -> String { f("gpui.mgmt.live.pinpast", ["a": a, "m": m]) }
+
+    /// gpui.mgmt.live.tone = sounds at {n}
+    static func gpui_mgmt_live_tone(n: String) -> String { f("gpui.mgmt.live.tone", ["n": n]) }
+
+    /// gpui.mgmt.live.rpm = {n} r/min
+    static func gpui_mgmt_live_rpm(n: String) -> String { f("gpui.mgmt.live.rpm", ["n": n]) }
+
+    /// gpui.mgmt.live.conducts = conducts {a}, drops {v}
+    static func gpui_mgmt_live_conducts(a: String, v: String) -> String { f("gpui.mgmt.live.conducts", ["a": a, "v": v]) }
+
+    /// gpui.mgmt.live.holds = holds {v}, {a}
+    static func gpui_mgmt_live_holds(v: String, a: String) -> String { f("gpui.mgmt.live.holds", ["v": v, "a": a]) }
+
+    /// gpui.mgmt.live.blocks = blocks {v}
+    static func gpui_mgmt_live_blocks(v: String) -> String { f("gpui.mgmt.live.blocks", ["v": v]) }
+
+    /// gpui.mgmt.live.on = fully on, {a}
+    static func gpui_mgmt_live_on(a: String) -> String { f("gpui.mgmt.live.on", ["a": a]) }
+
+    /// gpui.mgmt.live.part = partly on, {a}, drops {v}
+    static func gpui_mgmt_live_part(a: String, v: String) -> String { f("gpui.mgmt.live.part", ["a": a, "v": v]) }
+
+    /// gpui.mgmt.live.strained = {v} on a part for {m}
+    static func gpui_mgmt_live_strained(v: String, m: String) -> String { f("gpui.mgmt.live.strained", ["v": v, "m": m]) }
+
+    /// gpui.mgmt.live.reversed = {v} the wrong way round
+    static func gpui_mgmt_live_reversed(v: String) -> String { f("gpui.mgmt.live.reversed", ["v": v]) }
+
+    /// gpui.mgmt.live.charged = charged to {v}
+    static func gpui_mgmt_live_charged(v: String) -> String { f("gpui.mgmt.live.charged", ["v": v]) }
+
+    /// gpui.mgmt.live.loaded = {w}, too much for {m}
+    static func gpui_mgmt_live_loaded(w: String, m: String) -> String { f("gpui.mgmt.live.loaded", ["w": w, "m": m]) }
 
     /// gpui.mgmt.live.slow = The circuit runs at {n} % of real time: it is too much for this computer to follow
     static func gpui_mgmt_live_slow(n: String) -> String { f("gpui.mgmt.live.slow", ["n": n]) }

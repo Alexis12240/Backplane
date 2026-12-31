@@ -35,7 +35,8 @@ WGPUTextureView Glare::resize(const WgpuContext& ctx, uint32_t width, uint32_t h
     return mUp[0].view;
 }
 
-void Glare::spread(const WgpuContext& ctx, WGPUCommandEncoder enc, const std::filesystem::path& shaders, WGPUTextureView light, float exposure) {
+void Glare::spread(const WgpuContext& ctx, WGPUCommandEncoder enc, const std::filesystem::path& shaders, WGPUTextureView light, float exposure,
+                   uint32_t larger) {
     if (mDown.empty()) return;
     if (!mFirst) {
         WGPUBindGroupLayoutEntry e[4]{};
@@ -127,7 +128,7 @@ void Glare::spread(const WgpuContext& ctx, WGPUCommandEncoder enc, const std::fi
     const size_t levels = mDown.size();
     for (size_t i = 0; i < levels; ++i) {
         const float degrees = kPictureDegrees / (float(mHeight) / float(mBlock)) * float(1u << i);
-        const Ubo u{std::exp2(exposure), std::min(0.2f, spreadTo(degrees)), float(mBlock), i + 1 < levels ? 1.0f : 0.0f};
+        const Ubo u{std::exp2(exposure), std::min(0.2f, spreadTo(degrees)), float(mBlock * larger), i + 1 < levels ? 1.0f : 0.0f};
         wgpuQueueWriteBuffer(ctx.queue, mUbo[i], 0, &u, sizeof(u));
     }
     draw(mFirst, mLightBGL, 0, light, mNone.view, mDown[0].view);

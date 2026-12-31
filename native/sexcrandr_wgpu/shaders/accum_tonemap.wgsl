@@ -9,7 +9,7 @@ struct AccumUniforms {
     width       : f32,
     height      : f32,
     filterMode  : f32, // 0 = native, 1 = realtime, 2 = settled raster
-    coc         : vec4<f32>, // z: the picture is joined with the ones before (past.wgsl)
+    coc         : vec4<f32>, // z: the picture is joined with the ones before (past.wgsl); w: 1 it is a film's, taken through the middle of the lens, 2 and fs_lens has been over it
 };
 
 @group(0) @binding(0) var<uniform> uPost : AccumUniforms;
@@ -18,6 +18,7 @@ struct AccumUniforms {
 @group(0) @binding(3) var tHistory : texture_2d<f32>; // fs_tonemap: the glow (glare.wgsl)
 
 @group(0) @binding(4) var tDepth : texture_depth_2d;
+@group(0) @binding(5) var tLens : texture_2d<f32>; // fs_tonemap: what fs_lens made, for a picture larger than its depth
 
 struct VsOut {
     @builtin(position) pos : vec4<f32>,
@@ -34,24 +35,30 @@ fn vs_main(@builtin(vertex_index) vid : u32) -> VsOut {
     return out;
 }
 
+// The depth at a pixel of the picture. A traced film's is larger than what it is made from.
+fn depthAt(px : vec2<i32>) -> f32 {
+    return textureLoad(tDepth, px * vec2<i32>(textureDimensions(tDepth)) / vec2<i32>(vec2<f32>(uPost.width, uPost.height)), 0);
+}
+
 // Separable thin-lens preview. The variance of either projected axis of
 // a uniform disk of radius R is R^2 / 4. Reject sharp foreground samples
 // to keep nearby silhouettes from bleeding into distant surfaces.
 fn previewBlur(px : vec2<i32>, axis : vec2<i32>, center : vec3<f32>) -> vec3<f32> {
-    let z = textureLoad(tDepth, px, 0);
-    let radius = min(18.0, abs(z * uPost.coc.x + uPost.coc.y));
+    let z = depthAt(px);
+    let big = max(1.0, uPost.height / 1080.0);
+    let radius = min(18.0 * big, abs(z * uPost.coc.x + uPost.coc.y));
     if (radius < 0.5) { return center; }
     let hi = vec2<i32>(vec2<f32>(uPost.width, uPost.height)) - 1;
     var sum = center;
     var total = 1.0;
-    let count = min(10, i32(ceil(radius)));
+    let count = min(i32(10.0 * big), i32(ceil(radius)));
     for (var i = 1; i <= count; i++) {
         let r = round(f32(i) * max(1.0, radius / f32(count)));
         let kernel = exp(-1.65 * r * r / (radius * radius));
         for (var sign = -1; sign <= 1; sign += 2) {
             let q = clamp(px + axis * (i32(r) * sign), vec2<i32>(0), hi);
             let tap = textureLoad(tCurrent, q, 0);
-            let tz = textureLoad(tDepth, q, 0);
+            let tz = depthAt(q);
             let tr = abs(tz * uPost.coc.x + uPost.coc.y);
             let visible = select(smoothstep(r - 1.0, r + 0.5, tr), 1.0, tz >= z);
             let w = visible * tap.a * kernel;
@@ -60,6 +67,75 @@ fn previewBlur(px : vec2<i32>, axis : vec2<i32>, center : vec3<f32>) -> vec3<f32
         }
     }
     return sum / total;
+}
+
+// What the whole lens makes of a picture taken through its middle: a point is spread over a disk of the radius its depth gives it, so a
+// pixel takes from each point round it whose disk reaches here. What lies behind it reaches no wider than it is blurred itself.
+// The last number is how wide it is spread there, in pixels.
+fn lensBlur(px : vec2<i32>, center : vec3<f32>) -> vec4<f32> {
+    let hi = vec2<i32>(vec2<f32>(uPost.width, uPost.height)) - 1;
+    let most = uPost.height / 40.0;
+    let z = depthAt(px);
+    let own = min(most, abs(z * uPost.coc.x + uPost.coc.y));
+    // A body in front that is out of focus spreads over a sharp one: look for one round about.
+    var radius = own;
+    var axis = vec2<f32>(1.0, 0.0);
+    for (var i = 0; i < 12; i++) {
+        let away = most * sqrt((f32(i) + 0.5) / 12.0);
+        let q = clamp(px + vec2<i32>(round(axis * away)), vec2<i32>(0), hi);
+        let tz = depthAt(q);
+        let tr = min(most, abs(tz * uPost.coc.x + uPost.coc.y));
+        if (tz < z && tr > away - 2.0) { radius = max(radius, tr); }
+        axis = vec2<f32>(-0.737369 * axis.x - 0.675490 * axis.y, 0.675490 * axis.x - 0.737369 * axis.y);
+    }
+    if (radius < 0.5) { return vec4<f32>(center, radius); }
+    let count = clamp(i32(radius * radius * 1.5), 8, 56);
+    var total = 1.0 / max(1.0, own * own);
+    var sum = center * total;
+    axis = vec2<f32>(1.0, 0.0);
+    for (var i = 0; i < count; i++) {
+        let away = radius * sqrt((f32(i) + 0.5) / f32(count));
+        let q = clamp(px + vec2<i32>(round(axis * away)), vec2<i32>(0), hi);
+        let tz = depthAt(q);
+        var tr = min(most, abs(tz * uPost.coc.x + uPost.coc.y));
+        if (tz > z) { tr = min(tr, own); }
+        let tap = textureLoad(tCurrent, q, 0);
+        let w = tap.a * smoothstep(away - 1.0, away + 0.5, tr) / max(1.0, tr * tr);
+        sum += tap.rgb * w;
+        total += w;
+        axis = vec2<f32>(-0.737369 * axis.x - 0.675490 * axis.y, 0.675490 * axis.x - 0.737369 * axis.y);
+    }
+    return vec4<f32>(sum / total, radius);
+}
+
+// For a picture larger than its depth: the blur at each point of the depth. Where it is wide nothing finer is to be seen.
+@fragment
+fn fs_lens(in : VsOut) -> @location(0) vec4<f32> {
+    let px = vec2<i32>(in.uv * vec2<f32>(uPost.width, uPost.height));
+    return lensBlur(px, textureLoad(tCurrent, px, 0).rgb);
+}
+
+// That at a pixel of the picture, and where it is narrow the blur of the pixel itself.
+const LENS_WIDE : f32 = 3.0;
+fn lensAt(px : vec2<i32>, uv : vec2<f32>, center : vec3<f32>) -> vec3<f32> {
+    let size = vec2<f32>(textureDimensions(tLens));
+    let hi = vec2<i32>(size) - 1;
+    let here = textureLoad(tLens, min(vec2<i32>(uv * size), hi), 0).a;
+    if (here < 0.5) { return center; }
+    var own = center;
+    if (here < LENS_WIDE + 1.0) { own = lensBlur(px, center).rgb; }
+    if (here < LENS_WIDE) { return own; }
+    let at = uv * size - 0.5;
+    let c = vec2<i32>(floor(at));
+    let f = at - floor(at);
+    var sum = vec4<f32>(0.0);
+    for (var i = 0; i < 4; i++) {
+        let o = vec2<i32>(i & 1, i >> 1u);
+        let tap = textureLoad(tLens, clamp(c + o, vec2<i32>(0), hi), 0);
+        let share = mix(1.0 - f, f, vec2<f32>(o));
+        sum += vec4<f32>(tap.rgb, 1.0) * (share.x * share.y * select(0.001, 1.0, tap.a > 0.6 * here));
+    }
+    return mix(own, sum.rgb / sum.a, clamp(here - LENS_WIDE, 0.0, 1.0));
 }
 
 // Pass A: Running HDR average (writes RGBA32Float accumulation target)
@@ -157,6 +233,11 @@ fn fs_tonemap(in : VsOut) -> @location(0) vec4<f32> {
         hdr = previewBlur(px, vec2<i32>(0,1), hdr / expMult) * expMult;
     }
 
+    if (uPost.coc.w > 0.5 && uPost.coc.x != 0.0 && hdrSample.a > 0.99) {
+        if (uPost.coc.w > 1.5) { hdr = lensAt(px, in.uv, hdrSample.rgb) * expMult; }
+        else { hdr = lensBlur(px, hdrSample.rgb).rgb * expMult; }
+    }
+
     // Compact reconstruction filter for the raster box samples. Accumulate
     // in scene linear space before tone mapping to keep fine specular energy.
     if (uPost.filterMode == 2.0 && uPost.sampleIndex >= 4.0 && hdrSample.a > 0.99) {
@@ -172,8 +253,8 @@ fn fs_tonemap(in : VsOut) -> @location(0) vec4<f32> {
     // A finite set of aperture samples leaves copies of bright edges
     // roughly R/sqrt(N) pixels apart. Reconstruct only those sparse areas.
     // Fade out as sampling converges and protect in-focus neighbours.
-    if (uPost.filterMode != 1.0 && uPost.sampleIndex >= 4.0 && hdrSample.a > 0.99 && uPost.coc.x != 0.0) {
-        let depth = textureLoad(tDepth, px, 0);
+    if (uPost.filterMode != 1.0 && uPost.sampleIndex >= 4.0 && hdrSample.a > 0.99 && uPost.coc.x != 0.0 && uPost.coc.w < 0.5) {
+        let depth = depthAt(px);
         let coc = abs(depth * uPost.coc.x + uPost.coc.y);
         let spacing = coc * inverseSqrt(uPost.sampleIndex);
         if (spacing > 0.55) {
@@ -187,7 +268,7 @@ fn fs_tonemap(in : VsOut) -> @location(0) vec4<f32> {
                 let delta = axis * (sqrt(t) * radius);
                 let q = clamp(px + vec2<i32>(round(delta)), vec2<i32>(0), hi);
                 let tap = textureLoad(tCurrent, q, 0);
-                let tr = abs(textureLoad(tDepth, q, 0) * uPost.coc.x + uPost.coc.y);
+                let tr = abs(depthAt(q) * uPost.coc.x + uPost.coc.y);
                 let weight = tap.a * exp(-1.6 * t) * smoothstep(0.15 * coc, 0.6 * coc, tr);
                 sum += tap.rgb * (weight * expMult);
                 total += weight;

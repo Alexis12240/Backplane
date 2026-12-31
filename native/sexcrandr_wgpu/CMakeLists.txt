@@ -125,6 +125,7 @@ add_executable(sexcrandr_wgpu
     src/Pictures.cpp
     src/Glare.cpp
     src/Shots.cpp
+    src/Live.cpp
     src/MovieQueue.cpp
     src/Renderer.cpp
     src/ImGuiWgpu.cpp

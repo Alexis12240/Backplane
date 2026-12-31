@@ -158,6 +158,26 @@ fn fieldBody(m : u32, p : vec3<f32>, side : u32, row : u32) -> f32 {
     return mix(body, fieldFace(m, p.xz, side).x, lead);
 }
 
+// The other face's, through the board: over a cell and a half, or the cells' own edges are seen, and the glass scatters it as much.
+fn fieldThrough(m : u32, p : vec2<f32>, side : u32) -> vec2<f32> {
+    let d = uFields.told[m].cells.zw * 0.75;
+    var all = vec2<f32>(0.0);
+    for (var i = 0u; i < 4u; i++) {
+        let c = fieldFace(m, p + d * (vec2<f32>(f32(i & 1u), f32(i >> 1u)) * 2.0 - 1.0), side);
+        all += vec2<f32>(c.x * c.y, c.y);
+    }
+    return vec2<f32>(all.x / max(all.y, 1e-6), all.y * 0.25);
+}
+
+// How much copper the board's own picture has where a face is drawn, under 0 where that is not known (a reflection). The map's cells are
+// coarser than that picture: with it they only say which copper is coloured, and the track's edge is the drawn one.
+var<private> copperHere : f32 = -1.0;
+// How much of a surface the scale colours, from how much of the cells round it have a value.
+fn colouredBy(cells : f32, role : i32) -> f32 {
+    if (role < 2 && copperHere >= 0.0) { return smoothstep(0.0, 0.1, cells) * copperHere; }
+    return smoothstep(0.35, 0.65, cells);
+}
+
 // Whether heat has taken the surfaces over: then a body's skin says how hot it is, and nothing is seen through it. Over a map of the copper
 // the parts are as they are.
 fn fieldOn() -> bool {
@@ -181,10 +201,10 @@ fn mappedBy(m : u32, world : vec3<f32>, normal : vec3<f32>, role : i32, base : v
         if (role < 2 || role == 4) {
             c = fieldFace(m, p.xz, side);
             // the other face's copper shows through the board, fainter; not through what is soldered on this one
-            if (role < 2) { o = fieldFace(m, p.xz, 1u - side); }
+            if (role < 2) { o = fieldThrough(m, p.xz, 1u - side); }
         }
-        var out = mix(rest, fieldShade(m, o.x) * 0.55 + 0.012, 0.8 * smoothstep(0.35, 0.65, o.y));
-        out = mix(out, fieldShade(m, c.x), smoothstep(0.35, 0.65, c.y));
+        var out = mix(rest, fieldShade(m, o.x) * 0.55 + 0.012, 0.8 * smoothstep(0.1, 0.9, o.y));
+        out = mix(out, fieldShade(m, c.x), colouredBy(c.y, role));
         let shown = dotBy(m, world, normal, role);
         if (shown.x >= 0.0) { out = mix(DOT_DARK, DOT_LIGHT, min(1.0, shown.x * 4.0)); }
         else if (role == 3) {
@@ -204,6 +224,34 @@ fn mappedBy(m : u32, world : vec3<f32>, normal : vec3<f32>, role : i32, base : v
         if (role == 3) { let row = fieldPart(m, p.xz, side); if (row >= 0) { way = fieldBody(m, p, side, u32(row)); } }
     }
     return vec4<f32>(fieldShade(m, way) * (0.72 + 0.5 * own) + 0.02 * own * own, uFields.told[m].board.z);
+}
+
+// How much of a metal is still one under the map. Heat paints everything over, and so do the scale's colours on copper and a part's fault;
+// what a map of the copper only sets back, a shell or a pad that carries nothing, goes on looking like the metal it is.
+fn metalBy(m : u32, world : vec3<f32>, role : i32) -> f32 {
+    let on = uFields.told[m].board.z;
+    if (uFields.told[m].board.w < 0.5 || role > 4) { return 1.0; }
+    if (uFields.told[m].board.w < 1.5) { return 1.0 - on; }
+    let p = (uFields.told[m].inv * vec4<f32>(world, 1.0)).xyz * 1000.0;
+    let side = select(1u, 0u, p.y > (uFields.told[m].board.x + uFields.told[m].board.y) * 0.5);
+    if (role == 3) {
+        let say = fieldPart(m, p.xz, side);
+        return select(1.0, 1.0 - on, say == 2 || say == 3 || say == 6);
+    }
+    if (role == 2) { return 1.0; }
+    return 1.0 - on * colouredBy(fieldFace(m, p.xz, side).y, role);
+}
+fn metalLeft(world : vec3<f32>, role : i32, metal : f32) -> f32 {
+    if (metal <= 0.0) { return 0.0; }
+    let now = metalBy(0u, world, role);
+    let t = uFields.over.x;
+    if (t >= 1.0) { return metal * now; }
+    return metal * mix(metalBy(1u, world, role), now, t);
+}
+
+// The surface's colour with the map's on it. A metal that is still one (left) keeps its own: dimmed, a mirror goes black.
+fn painted(base : vec3<f32>, map : vec4<f32>, left : f32) -> vec3<f32> {
+    return mix(base, map.rgb, map.a * (1.0 - smoothstep(0.5, 0.95, left)));
 }
 
 // The same, with what was shown before going as this comes.
