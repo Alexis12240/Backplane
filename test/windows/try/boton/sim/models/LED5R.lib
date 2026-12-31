@@ -1,0 +1,1 @@
+.model LED5R D(Is=1e-18 N=2 Rs=3)

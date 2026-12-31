@@ -5,6 +5,7 @@ src=$1 shots=$(realpath "$2") here=$(cd "$(dirname "$0")" && pwd)
 work=$(cygpath -u "$RUNNER_TEMP")/prueba; cp -r "$src" "$work"; cd "$work" || exit 1
 powershell -NoProfile -Command "Set-DisplayResolution -Width 1920 -Height 1080 -Force" > /dev/null 2>&1 || true
 shot() { powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$here/../rig/shot.ps1")" -Out "$(cygpath -w "$shots/$1.png")"; }
+live() { powershell -NoProfile -Command "@(Get-CimInstance Win32_Process | Where-Object { \$_.CommandLine -like '*--live-sim*' -and \$_.Name -like 'backplane-hub*' }).Count" | tr -d '\r'; }
 fail() { echo "::error::$*"; shot fallo; cp datos/hub.log "$shots/" 2>/dev/null; tail -40 launcher.log datos/hub.log client.log 2>/dev/null; exit 1; }
 # Backplane's own KiCad where its installer puts it: bp.10, which has no 3D models
 [ -d "$RUNNER_TEMP/bp10" ] && mkdir -p "$(cygpath -u "$LOCALAPPDATA")/Backplane/kicad" && mv "$RUNNER_TEMP"/bp10/* "$(cygpath -u "$LOCALAPPDATA")/Backplane/kicad/10.99.0-bp.10"
@@ -19,7 +20,7 @@ sleep 15; shot 0-abre
 cp "$here/walk.json" walk.json; mkdir -p cfg/backplane-gpui; echo '{"lang":"es"}' > cfg/local.json
 BACKPLANE_GPUI_LOCAL=$(cygpath -w "$PWD/cfg/local.json") XDG_CONFIG_HOME=$(cygpath -w "$PWD/cfg") BACKPLANE_GPUI_SIZE=1600x950 app/sexcrandr-venv/Scripts/python.exe -I "$(cygpath -w "$here/first.py")" "$port" "$(cygpath -w "$shots")" || tail -20 first.log
 BACKPLANE_GPUI_LOCAL=$(cygpath -w "$PWD/cfg/local.json") XDG_CONFIG_HOME=$(cygpath -w "$PWD/cfg") BACKPLANE_GPUI_SIZE=1600x950 \
-  BACKPLANE_STUDIO_TIMES=$(cygpath -w "$PWD/walk-3d.log") app/backplane-gpui.exe --url "ws://127.0.0.1:$port" --token-file "$(cygpath -w datos/token)" --theme dark --script walk.json --exit-after 1500 > client.log 2>&1 & c=$!
+  BACKPLANE_STUDIO_TIMES=$(cygpath -w "$PWD/walk-3d.log") app/backplane-gpui.exe --url "ws://127.0.0.1:$port" --token-file "$(cygpath -w datos/token)" --theme dark --script walk.json --exit-after 1800 > client.log 2>&1 & c=$!
 for m in $(grep -oE '"mark": *"[^"]+"' walk.json | cut -d'"' -f4); do
   for i in $(seq 420); do grep -q "\"$m\"" client.log && break; kill -0 $c 2>/dev/null || fail "the window closed before $m"; sleep 1; done
   [ "$m" = 5d-otra-vez ] || sleep 1
@@ -29,7 +30,15 @@ for m in $(grep -oE '"mark": *"[^"]+"' walk.json | cut -d'"' -f4); do
   [ "$m" != 5d-otra-vez ] || powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$here/keys.ps1")" 188   # Ctrl and the comma, over the 3D
   case $m in 5a-arrastre) turn="15 in";; 5b-cerca) turn="25 out";; *) turn=;; esac   # the lamps, close and then far
   [ -z "$turn" ] || powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$here/wheel.ps1")" 1348 512 $turn
+  case $m in
+    5h-piezas) echo "--- the parts by hand; $(live) simulating"; timeout 240 app/sexcrandr-venv/Scripts/python.exe -I -X utf8 "$(cygpath -w "$here/hands.py")" client.log "$(cygpath -w "$shots")" 2>&1;;
+    5i-tomas) echo "--- shots played live"; grep -a '"power_live' client.log | tail -4 | cut -c1-300
+      app/sexcrandr-venv/Scripts/python.exe -I app/sexcrandr-py/cli.py prepare --pcb "$(cygpath -w "$PWD/placa-boton/boton.kicad_pcb")" --kicad-cli "$(cygpath -w "$(ls -d "/c/Program Files/KiCad"/*/bin/kicad-cli.exe | tail -1)")" > boton.txt 2> boton-err.txt; echo "prepare: $?"
+      b=$(app/sexcrandr-venv/Scripts/python.exe -I -c "import json; print(json.loads([x for x in open('boton.txt',encoding='utf-8') if x.startswith('{')][-1])['scene_json'])")
+      timeout 150 app/sexcrandr-venv/Scripts/python.exe -I -X utf8 "$(cygpath -w "$here/tomas.py")" "$b" "$(cygpath -w "$shots")" 2>&1; echo "shots: $?";;
+  esac
 done
+echo "with another board in view: $(live) simulating"
 kill $c 2>/dev/null; sleep 8; echo "window closed: $(tasklist //FI 'IMAGENAME eq backplane-sexcrandr.exe' //NH | grep -c sexcrandr) renderer running"; grep -a "Adapter" client.log datos/hub.log | head -3
 echo "--- 3d.log"; cat walk-3d.log
 echo "--- the renderer by hand"

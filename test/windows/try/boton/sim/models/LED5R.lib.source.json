@@ -1,0 +1,13 @@
+{
+  "file": "LED5R.lib",
+  "url": "https://example.com/assumed-led",
+  "licence": "assumed",
+  "fetched_at": 1798696199,
+  "sha256": "2e974280f74a1316fa0ceceb288be86c52ee4fc3a8d5cab88e2df0e936def032",
+  "models": [
+    {
+      "name": "LED5R",
+      "model": "D"
+    }
+  ]
+}

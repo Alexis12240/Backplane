@@ -1393,6 +1393,12 @@ int main(int argc, char** argv) {
         Playing playing;
         if (!playFile.empty()) {
             if (fullscreen) SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP);
+#ifdef _WIN32
+            // Windows opens what a background process starts behind the window in use: over the others once, and then one among them.
+            SDL_SetWindowAlwaysOnTop(window, SDL_TRUE);
+            SDL_RaiseWindow(window);
+            SDL_SetWindowAlwaysOnTop(window, SDL_FALSE);
+#endif
             s["hud"] = s["inspector"] = false;
             playing.begin(renderer, manifest, playFile, saveFile, uint32_t(cli.width), uint32_t(cli.height));
         }

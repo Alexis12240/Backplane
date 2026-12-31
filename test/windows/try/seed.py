@@ -1,5 +1,5 @@
-"""seed.py HOME DEMO: a fresh hub home with two projects: KiCad's own demo board pic_programmer, with example currents and watts for its Power panel,
-and a flasher of two lamps with its simulation in time ("a circuit at work").
+"""seed.py HOME DEMO: a fresh hub home with three projects: KiCad's own demo board pic_programmer, with example currents and watts for its Power panel,
+and a flasher of two lamps with its simulation in time ("a circuit at work"), and a board with a button, a potentiometer and a plug to be worked by hand.
 A home already in use is left alone. The watts and currents are examples, and say so."""
 import json
 import shutil
@@ -40,4 +40,5 @@ def project(n, name, folder, power, at):
 
 project(1, "pic_programmer", "placa-de-ejemplo", "power.json", now)
 project(2, "destellador", "placa-destellador", "destellador.json", now - 60)
+project(3, "boton", "placa-boton", "boton.json", now - 120)
 (home / "events.jsonl").write_text("".join(json.dumps(e, separators=(",", ":")) + "\n" for e in events), encoding="utf-8", newline="\n")

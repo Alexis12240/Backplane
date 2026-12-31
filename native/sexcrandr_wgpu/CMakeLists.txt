@@ -208,6 +208,7 @@ if(APPLE)
     )
 elseif(WIN32)
     target_compile_definitions(sexcrandr_wgpu PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN SDL_MAIN_HANDLED)
+    target_sources(sexcrandr_wgpu PRIVATE src/windows.manifest)
     target_link_libraries(sexcrandr_wgpu PRIVATE
         "${WGPU_ROOT}/lib/wgpu_native.dll.lib"
         ${SDL2_LINK_TARGET}

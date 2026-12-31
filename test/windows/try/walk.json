@@ -200,6 +200,43 @@
 "wait": 15000
 },
 {
+"select": 2
+},
+{
+"wait": 3000
+},
+{
+"click": "rail:Simulate"
+},
+{
+"wait": 6000
+},
+{
+"click": "mgmt:start:live",
+"within": 120000
+},
+{
+"wait": 60000
+},
+{
+"mark": "5h-piezas"
+},
+{
+"wait": 170000
+},
+{
+"click": "live:RV1:more"
+},
+{
+"wait": 3000
+},
+{
+"mark": "5i-tomas"
+},
+{
+"wait": 170000
+},
+{
 "select": 0
 },
 {
