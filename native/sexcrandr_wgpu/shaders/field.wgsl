@@ -158,10 +158,11 @@ fn fieldBody(m : u32, p : vec3<f32>, side : u32, row : u32) -> f32 {
     return mix(body, fieldFace(m, p.xz, side).x, lead);
 }
 
-// Whether a simulation has taken the surfaces over.
+// Whether heat has taken the surfaces over: then a body's skin says how hot it is, and nothing is seen through it. Over a map of the copper
+// the parts are as they are.
 fn fieldOn() -> bool {
     let m = select(1u, 0u, uFields.over.x > 0.5);
-    return uFields.told[m].board.w > 0.5 && uFields.told[m].board.z > 0.5;
+    return uFields.told[m].board.w > 0.5 && uFields.told[m].board.w < 1.5 && uFields.told[m].board.z > 0.5;
 }
 
 // rgb: the surface's colour by the map, a: how much of it is the map's.

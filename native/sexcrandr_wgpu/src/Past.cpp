@@ -16,7 +16,8 @@ struct alignas(16) Ubo {
 } // namespace
 
 WGPUTextureView Past::join(const WgpuContext& ctx, WGPUCommandEncoder enc, const std::filesystem::path& shaders, WGPUSampler smooth,
-                           WGPUTextureView now, WGPUTextureView depth, const View& view, uint32_t width, uint32_t height) {
+                           WGPUTextureView now, WGPUTextureView depth, const View& view, uint32_t width, uint32_t height,
+                           bool traced) {
     if (!mPipe) {
         WGPUBindGroupLayoutEntry e[6]{};
         for (uint32_t i = 0; i < 6; ++i) {
@@ -45,7 +46,7 @@ WGPUTextureView Past::join(const WgpuContext& ctx, WGPUCommandEncoder enc, const
         t[0].writeMask = t[1].writeMask = WGPUColorWriteMask_All;
         WGPUFragmentState frag{};
         frag.module = module;
-        frag.entryPoint = wgpuStr("fs_main");
+        frag.entryPoint = wgpuStr(traced ? "fs_traced" : "fs_main");
         frag.targetCount = 2;
         frag.targets = t;
         WGPURenderPipelineDescriptor rpd{};

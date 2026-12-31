@@ -28,7 +28,7 @@ struct LightingUniforms {
     panels : array<StudioPanel, 4>,
     room : array<vec4<f32>, 9>, // what a photographed room gives a matt surface, by its normal (RoomLight.h)
     pastViewProj : mat4x4<f32>,
-    past : vec4<f32>, // x = there is a picture before, y = the view moves
+    past : vec4<f32>, // x = there is a picture before, y = the view moves, z = pathtrace.wgsl has looked through the clear bodies
     above : vec4<f32>, // tAbove: x = half over its half width, a depth d is at the height y - z * d, w = it is there
 };
 
@@ -43,8 +43,9 @@ struct LightingUniforms {
 @group(0) @binding(8) var tDepth  : texture_depth_2d;
 @group(0) @binding(9) var tShadow : texture_depth_2d;
 @group(0) @binding(10) var tHdri  : texture_2d<f32>;
-@group(0) @binding(11) var tRtGI  : texture_2d<f32>; // Stage 2 RT indirect + reflection buffer (1x1 black in Stage 1)
+@group(0) @binding(11) var tRtGI  : texture_2d<f32>; // what is seen through clear bodies (cs_clear)
 @group(0) @binding(12) var tPast  : texture_2d<f32>; // the picture before, linear (past.wgsl)
+@group(0) @binding(14) var<storage, read> lamps : Lamps;
 @group(0) @binding(13) var tAbove : texture_depth_2d; // the assembly from straight above
 
 struct VsOut {
@@ -485,13 +486,52 @@ fn barredLight(p : vec3<f32>, ray : vec3<f32>) -> vec3<f32> {
     return vec3<f32>(0.010, 0.012, 0.011) + 0.05 * domeReflection(vec3<f32>(ray.x, -ray.y, ray.z), 0.2);
 }
 
+// What the board's own lamps give a surface, over pi. The view of the board from above says what stands between.
+fn lampsAt(p : vec3<f32>, N : vec3<f32>, V : vec3<f32>, rough : f32, noise : f32) -> PanelResponse {
+    var sum : PanelResponse;
+    let nv = max(0.001, dot(N, V));
+    let size = vec2<f32>(textureDimensions(tAbove));
+    for (var i = 0u; i < min(lamps.count, MOST_LAMPS); i++) {
+        let l = lamps.lamp[i];
+        let q = l.body.xyz - p;
+        let d2 = dot(q, q);
+        let d = sqrt(max(d2, 1e-12));
+        let w = q / d;
+        let wide = l.body.w / d;
+        let facing = clamp((dot(N, w) + 0.5 * wide) / (1.0 + 0.5 * wide), 0.0, 1.0);
+        let comes = lampIntensity(l, -w) / (LAMP_PI * max(d2, l.body.w * l.body.w));
+        let much = comes * facing;
+        if (max(much.r, max(much.g, much.b)) < 0.002) { continue; }
+        var open = 1.0;
+        var free = false; // under a part that hangs over, the way starts below what is seen from above
+        if (uLight.above.w > 0.5 && d > l.reach.x * 1.3) {
+            for (var k = 0; k < 5; k++) {
+                let at = p + w * (0.0004 + (d - l.reach.x * 1.15) * (f32(k) + noise) / 5.0);
+                let uv = vec2<f32>(0.5) + at.xz * uLight.above.x;
+                if (any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) { break; }
+                let far = textureLoad(tAbove, vec2<i32>(uv * size), 0);
+                let under = far < 1.0 && at.y < uLight.above.y - uLight.above.z * far - 0.0002;
+                if (under && free) { open = 0.0; break; }
+                free = free || !under;
+            }
+        }
+        sum.diffuse += much * open;
+        let nl = max(0.0, dot(N, w)); // (as studioLighting)
+        let nh = max(0.0, dot(N, normalize(w + V)));
+        let a2 = rough * rough * rough * rough + wide * wide * 0.25;
+        let g = nh * nh * (a2 - 1.0) + 1.0;
+        sum.broadSpec += comes * (open * a2 * nl / max(1e-8, 2.0 * g * g * (nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2))));
+    }
+    return sum;
+}
+
 // The light of a body seen in a mirror: as the picture before had it, or a guess where there is none.
 fn mirroredBody(px : vec2<i32>, p : vec3<f32>) -> vec3<f32> {
     if (uLight.past.x > 0.5) {
         let clip = uLight.pastViewProj * vec4<f32>(p, 1.0);
         let uv = vec2<f32>(0.5) + vec2<f32>(0.5, -0.5) * clip.xy / max(clip.w, 1e-6);
         if (clip.w > 0.0 && all(uv > vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0))) {
-            return min(textureSampleLevel(tPast, sLinear, uv, 0.0).rgb, vec3<f32>(8.0));
+            return min(textureSampleLevel(tPast, sLinear, uv, 0.0).rgb, vec3<f32>(24.0));
         }
     }
     let hitN = normalize(textureLoad(tRT1, px, 0).xyz);
@@ -530,7 +570,14 @@ fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
 
     // A body one sees into gives back less light than its surface would: some goes through and stays under it. The
     // clearer it is the more. The path tracer follows that light; here it is a share, set by comparing the two.
-    let base = rt0.rgb * select(1.0, mix(0.72, 0.36, smoothstep(2.0, 40.0, rt0.a - 2.0)), rt0.a > 2.0);
+    var body = select(1.0, mix(0.72, 0.36, smoothstep(2.0, 40.0, rt0.a - 2.0)), rt0.a > 2.0);
+    var through = vec3<f32>(0.0);
+    if (uLight.past.z > 0.5 && rt0.a > 2.0 && i32(round(rt3.w)) == 3) {
+        let inside = textureLoad(tRtGI, px, 0);
+        through = inside.rgb;
+        body = 0.64 * inside.a;
+    }
+    let base = rt0.rgb * body;
     let bakedAO = min(rt0.a, 1.0); // above 1: a body light enters (gbuffer.wgsl)
     let N = normalize(rt1.xyz);
     let rough = max(0.06, rt1.a);
@@ -597,6 +644,7 @@ fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
             let rtInd = textureLoad(tRtGI, px, 0).rgb;
             color = mix(color, color * 0.55 + rtInd * exposureScale, uLight.screenParams.w);
         }
+        if (lamps.count > 0u) { color += base * lampsAt(worldPos, N, V, rough, noise).diffuse * exposureScale; }
         return vec4<f32>(color, 1.0);
     }
 
@@ -723,6 +771,11 @@ fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
         totalRadiance = mix(totalRadiance, totalRadiance * 0.62 + rtInd, uLight.screenParams.w);
     }
 
+    if (lamps.count > 0u) {
+        let own = lampsAt(worldPos, N, V, rough, noise);
+        totalRadiance += diffCol * own.diffuse + F * own.broadSpec;
+    }
+    totalRadiance += through;
     // (field.wgsl's lampColour and LAMP_LIGHT)
     totalRadiance += base * base / max(max(base.r, max(base.g, base.b)), 0.001) * (glow * 5.0);
     return vec4<f32>(max(totalRadiance * exposureScale, vec3<f32>(0.0)), 1.0);

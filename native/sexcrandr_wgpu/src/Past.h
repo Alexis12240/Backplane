@@ -21,7 +21,8 @@ class Past {
     };
     // The light of `now` (`width` x `height`, linear) joined with what the pictures before knew. It is kept for the next.
     WGPUTextureView join(const WgpuContext& ctx, WGPUCommandEncoder enc, const std::filesystem::path& shaders, WGPUSampler smooth,
-                         WGPUTextureView now, WGPUTextureView depth, const View& view, uint32_t width, uint32_t height);
+                         WGPUTextureView now, WGPUTextureView depth, const View& view, uint32_t width, uint32_t height,
+                         bool traced = false);
     // The last joined picture, if there is one, and where the world stood in it.
     WGPUTextureView last() const { return mKnown ? mLight[mAt].view : nullptr; }
     const Mat4& lastView() const { return mView; }

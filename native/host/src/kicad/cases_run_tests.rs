@@ -34,6 +34,9 @@ fn cells(f: &Value, k: usize) -> Vec<u8> {
     let l = lamps(&json!({"lamps": [{"part": "D1", "amps": 0.01, "source": "a datasheet"}]}), &["D1".into(), "D2".into(), "D3".into()], &has).unwrap();
     assert_eq!(l, [json!({"ref": "D1", "amps": 0.01, "source": "a datasheet"}), json!({"ref": "D2", "amps": LAMP_A})], "one without a model has no light");
     assert!(lamps(&json!({"lamps": [{"part": "D1", "amps": 0.01}]}), &[], &has).is_err(), "no source");
+    let shines = |nm: f64| lamps(&json!({"lamps": [{"part": "D1", "amps": 0.02, "mcd": 720, "deg": 20, "nm": nm, "source": "a datasheet"}]}), &[], &has);
+    assert_eq!((&shines(590.0).unwrap()[0]["mcd"], &shines(590.0).unwrap()[0]["nm"]), (&json!(720.0), &json!(590.0)));
+    assert!(shines(59.0).unwrap_err().contains("nm"));
     assert!(lamps(&json!({"lamps": [{"part": "D9", "amps": 0.01, "source": "x"}]}), &[], &has).unwrap_err().contains("no model"));
 }
 #[test] fn cases_run_plays_the_volts_over_the_copper() {
@@ -50,6 +53,22 @@ fn cells(f: &Value, k: usize) -> Vec<u8> {
     assert_eq!((&f["lights"]["C1"], &f["still"], &f["parts"]["R1"]), (&json!([0.0, 1.0, 0.5]), &json!(["U9"]), &json!([0.0, 0.5, 0.25])));
     assert!(f["marks"].as_array().unwrap().iter().any(|m| m["pad"] == "R1" && m["over"] == 0.5), "its worst instant is judged");
     assert!(film(&b, &at(&c, 0), Kind::Voltage).unwrap_err().contains("steady"));
+}
+
+#[test] fn a_worked_circuits_ground_keeps_the_boards_own_colour() {
+    let (b, mut c) = (shared::board(), at(&ran(), 1));
+    c["live"] = json!({"nets": [["IN", 0], ["OUT", 1], ["GND", null]]});
+    let of = |c: &Value| {
+        let f = live(&b, c, &cases::solve(&b, c)).unwrap();
+        let names: Vec<String> = serde_json::from_value(f["nets"].clone()).unwrap();
+        let seen: BTreeSet<u8> = cells(&f, 0).into_iter().collect();
+        ((f["nx"].clone(), f["ny"].clone()), names.iter().enumerate().filter(|(i, _)| seen.contains(&(*i as u8 + 1))).map(|(_, n)| n.clone()).collect::<Vec<_>>())
+    };
+    let (size, painted) = of(&c);
+    assert_eq!(painted, ["IN", "OUT"]);
+    // (a circuit kept without that word is painted whole, over the same ground)
+    c["live"] = Value::Null;
+    assert_eq!(of(&c), (size, ["GND", "IN", "OUT"].map(String::from).to_vec()));
 }
 
 #[test] fn a_part_that_turns_on_and_off_warms_by_its_mean() {
