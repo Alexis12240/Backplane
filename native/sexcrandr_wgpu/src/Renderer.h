@@ -5,6 +5,7 @@
 #include "GltfLoader.h"
 #include "Heat.h"
 #include "Lit.h"
+#include "Glare.h"
 #include "Past.h"
 #include "Sieve.h"
 #include "VecMath.h"
@@ -64,9 +65,11 @@ struct RenderSettings {
     bool showCopperOnly = false;
     bool chromePreview = false;
     bool realtime = false;
+    bool waits = false; // each picture is kept: what one needs is waited for, and not drawn without until it is there
     bool pathtrace = false;    // Stage 2 progressive multi-bounce path tracer
     bool rtIndirect = false;   // Stage 2 interactive RT bounce/reflections
     bool useOidn = false;      // Stage 2 OIDN final export denoise
+    bool onward = false;       // a traced picture that goes on from the ones before it: only by renderTraced
 
     float exposure = -0.35f;
     float keyIntensity = 1.0f;
@@ -77,7 +80,7 @@ struct RenderSettings {
     float normalStrength = 1.0f;
     float clearCoatScale = 1.0f;
     float roughnessScale = 1.0f;
-    float bloomAmount = 0.045f;
+    float bloomAmount = 1.0f;
     float vignette = 0.075f;
     bool hasCustomTint = false;
     Vec3 maskTint{1.0f, 1.0f, 1.0f};
@@ -144,6 +147,10 @@ class DeferredRenderer {
     std::optional<bool> denoiseDone(const WgpuContext& ctx);
     void dropDenoise() { mDenoiseStop = true; mDenoiseWanted = false; }
 
+    // One picture of a film, traced in a few samples that are joined with those of the pictures before it, and cleaned of its grain: into the
+    // offscreen target. `alone`: without the ones before.
+    bool renderTraced(const WgpuContext& ctx, const CameraState& cam, RenderSettings rs, uint32_t samples, bool finest, bool alone = false);
+
     // One finished picture of `w` x `h`, without the outline of what was picked: RGBA, from the top row down.
     bool renderStill(const WgpuContext& ctx, const CameraState& cam, const RenderSettings& rs, uint32_t w, uint32_t h,
                      int samples, std::vector<uint8_t>& rgba);
@@ -182,7 +189,7 @@ class DeferredRenderer {
     const std::vector<std::string>& partNames() const { return mScene.parts; }
     // The box of each part, in the scene's own metres.
     std::map<std::string, std::pair<Vec3, Vec3>> partBounds() const;
-    void forgetPast() { mPast.forget(); }
+    void forgetPast() { mPast.forget(); mPastTraced.forget(); }
     Mat4 assemblyMatrix(bool flipBack) const;
     float topPlaneY(bool flipBack) const;
     void loadHdriIfNeeded(const WgpuContext& ctx, const std::filesystem::path& hdrPath);
@@ -220,6 +227,11 @@ class DeferredRenderer {
     LitPart mLit;
     Sieve mSieve;
     Past mPast;            // the pictures of a moving view before this one
+    Past mPastTraced;      // the same of a traced film
+    GpuTexture mClean;     // its last picture, without its grain
+    bool mCleanShown = false;
+    Past::View mTracedView;
+    uint32_t mTraced = 0;  // samples of it so far
     bool mJoined = false;  // whether the picture on show is joined with them
     uint32_t mMoving = 0;  // samples of a moving view so far: each looks a little beside the ones before
     WGPUTextureView mLightPast = nullptr; // what mLightBG was made with
@@ -326,11 +338,18 @@ class DeferredRenderer {
     WGPUBindGroup mShadowBG = nullptr;
     WGPUBindGroup mFrameBG = nullptr;
     WGPUBindGroup mLightBG = nullptr;
+#ifdef SEXCRANDR_RAYS
+    BpRays mRays = nullptr; // the triangles as the card's ray tracing cores have them
+#endif
     WGPUBindGroup mPtBG0 = nullptr;
     WGPUBindGroup mPtBG1 = nullptr;
+    WGPUBindGroup mClearBG1 = nullptr;
     WGPUBindGroup mAccumBG[2] = {nullptr, nullptr};
     WGPUBindGroup mAovAlbedoAccumBG[2] = {nullptr, nullptr};
     WGPUBindGroup mAovNormalAccumBG[2] = {nullptr, nullptr};
+    Glare mGlare;
+    float mGlareExposure = 0.0f; // of the picture last drawn
+    bool mGlares = true;
     WGPUBindGroup mTonemapBG[2] = {nullptr, nullptr};
     WGPUBindGroup mSlateMatBG = nullptr;
 
@@ -350,6 +369,8 @@ class DeferredRenderer {
     std::filesystem::path mShaderDir;
     void createTracePipeline(const WgpuContext& ctx);
     WGPUComputePipeline mPtPipe = nullptr;
+    WGPUComputePipeline mClearPipe = nullptr; // what is seen through clear bodies in the picture that is drawn
+    bool mHasClear = false;
     WGPURenderPipeline mAccumPipe = nullptr;
     WGPURenderPipeline mTonemapDisplayPipe = nullptr;
     WGPURenderPipeline mTonemapRgba8Pipe = nullptr;

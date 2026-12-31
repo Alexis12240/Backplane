@@ -449,7 +449,7 @@ static SHOWN: OnceLock<Mutex<HashMap<String, Shown>>> = OnceLock::new();
 fn shown() -> &'static Mutex<HashMap<String, Shown>> { SHOWN.get_or_init(Default::default) }
 /// Each project's questions as last worked out, and the stamp of the board they are of: the maps are made with the rows, so a press draws one at once.
 #[derive(Clone, Default)]
-struct Worked { stamp: String, made: Made, warm: Warm, kept: Vec<Value>, cases: Cases, then: Then, /** what to do about it all, and what it rests on; none while it is only known to be wanted */ advice: Option<(String, Option<Value>)>, /** the nets have been published */ begun: bool }
+struct Worked { /** what all of it is of, but the advice; empty while the cases are to come */ of: String, stamp: String, made: Made, warm: Warm, kept: Vec<Value>, cases: Cases, then: Then, /** what to do about it all, and what it rests on; none while it is only known to be wanted */ advice: Option<(String, Option<Value>)>, /** the nets have been published */ begun: bool }
 /// The board's temperature as last worked out: what it was worked out from, what the panel says of it, and its map as JSON text.
 #[derive(Clone, Default)]
 struct Warm { of: String, row: Value, map: Option<Arc<String>>, ask: Arc<thermal::Ask>, /** how it warms, once asked for: the board's own, and in a case by what the case rests on */ films: HashMap<String, Arc<String>> }
@@ -507,10 +507,21 @@ async fn publish(hub: &Arc<Hub>, pro: &str) {
         if whole { return }
     }
 }
-/// What `publish` publishes and what it is of; None when that is out already (`was`) or the board is being saved. The first time, the nets and
-/// the parts come before the cases, which take far longer: `cases.working` says how many are to come, and the next call works them out. What to do
-/// about it all comes last, in a call of its own (`advice.working`): it works the board's heat out several times over.
-async fn work(home: PathBuf, pro: String, cli: String, was: String) -> Option<(String, Value)> {
+/// Has the panel worked out as far as a request needs: the nets, the temperature and the cases as they are asked for now. Not the advice, which
+/// takes longer than all of them: the panel gets it when it is done.
+async fn answered(hub: &Arc<Hub>, pro: &str) {
+    show(pro);
+    let (home, p, cli) = (hub.cfg.home.clone(), pro.to_string(), super::ipc::runtime(hub).await.cli);
+    let Ok(now) = reach::apart(super::canonical::folder_of(pro), move || async move { asked(home, p, cli).await.now }).await else { return };
+    let out = || worked().lock().unwrap().get(pro).is_some_and(|w| w.of == now);
+    if out() { return }
+    let (h, p) = (hub.clone(), pro.to_string());
+    let all = tokio::spawn(async move { publish(&h, &p).await });
+    while !all.is_finished() && !out() { tokio::time::sleep(Duration::from_millis(20)).await }
+}
+/// What the panel is asked for, as the board and the project's file stand, and what an answer to all that is of (`now`).
+struct Asked { pcb: String, stamp: String, asks: Vec<Value>, parts: Vec<Value>, kept: Vec<Value>, version: Value, past: Vec<Value>, sizes: HashMap<String, thermal::bodies::Size>, had: Worked, now: String }
+async fn asked(home: PathBuf, pro: String, cli: String) -> Asked {
     let (h, p) = (home.clone(), pro.clone());
     let (all, (pcb, stamp, stamps)) = reach::blocking(move || (all_kept(&h, &p), stamps(&p))).await;
     let list = |of: Of| all[of.list()].as_array().cloned().unwrap_or_default();
@@ -526,6 +537,14 @@ async fn work(home: PathBuf, pro: String, cli: String, was: String) -> Option<(S
     // while more are to come, the temperature that is out stays: it is worked out anew once, with all of them
     let sizes = if more && had.stamp == stamp && had.warm.map.is_some() { had.warm.ask.sizes.clone() } else { sizes };
     let now = format!("{stamps}|{}", json!([asks, parts, kept, told(&sizes), version, past]));
+    Asked { pcb, stamp, asks, parts, kept, version, past, sizes, had, now }
+}
+/// What `publish` publishes and what it is of; None when that is out already (`was`) or the board is being saved. The first time, the nets and
+/// the parts come before the cases, which take far longer: `cases.working` says how many are to come, and the next call works them out. What to do
+/// about it all comes last, in a call of its own (`advice.working`): it works the board's heat out several times over.
+async fn work(home: PathBuf, pro: String, cli: String, was: String) -> Option<(String, Value)> {
+    let Asked { pcb, stamp, asks, parts, kept, version, past, sizes, had, now } = asked(home, pro.clone(), cli).await;
+    let p = pro;
     if now == was { return None }
     let rev = version["rev"].as_str().unwrap_or("").to_string();
     let lacks = had.then.rev != rev || asks.iter().any(|q| !had.then.rows.contains_key(&q.to_string()));
@@ -559,7 +578,10 @@ async fn work(home: PathBuf, pro: String, cli: String, was: String) -> Option<(S
             }
         };
         if let Some((_, a)) = &advice { v["advice"] = a.clone().unwrap_or_else(|| json!({"working": true})) }
-        worked().lock().unwrap().insert(p, Worked { stamp, made, advice, warm, kept: if later { vec![] } else { kept }, cases, then: old.unwrap_or_default(), begun: true });
+        let (mut all, mut warm) = (worked().lock().unwrap(), warm);
+        // a film asked for while the advice was worked out stays
+        if let Some(w) = all.get(&p).filter(|w| w.stamp == stamp && w.warm.of == warm.of) { for (k, f) in &w.warm.films { warm.films.entry(k.clone()).or_insert_with(|| f.clone()); } }
+        all.insert(p, Worked { of: if later { String::new() } else { now.clone() }, stamp, made, advice, warm, kept: if later { vec![] } else { kept }, cases, then: old.unwrap_or_default(), begun: true });
         Some((now, v))
     }).await
 }
@@ -667,12 +689,12 @@ async fn request(hub: &Arc<Hub>, method: &str, p: &Value) -> Result<Value, Strin
     if method == "mgmt.power.map" {
         // `net` is left out for the temperature, which is the whole board's
         let (net, kind) = (p["net"].as_str().unwrap_or(""), p["kind"].as_str().unwrap_or(""));
-        show(&pro); publish(hub, &pro).await;
+        answered(hub, &pro).await;
         if let Some(name) = p["case"].as_str().filter(|n| !n.is_empty()) {
             // what a hand can touch is the volts with the parts judged by how the case warms
             let touch = kind == "touch";
             let kind = Kind::of(if touch { "voltage" } else { kind }).ok_or("a case's map is of voltage or current")?;
-            if touch { sized(hub, &pro).await; publish(hub, &pro).await }
+            if touch { sized(hub, &pro).await; answered(hub, &pro).await }
             let (kept, made) = worked().lock().unwrap().get(&pro).map(|w| (w.kept.clone(), w.cases.clone())).unwrap_or_default();
             let (n, at) = (name.to_string(), pro.clone());
             let v = tokio::task::spawn_blocking(move || {
@@ -710,7 +732,7 @@ async fn request(hub: &Arc<Hub>, method: &str, p: &Value) -> Result<Value, Strin
         return Ok(v)
     }
     if method == "mgmt.power.run" {
-        show(&pro); publish(hub, &pro).await;
+        answered(hub, &pro).await;
         let kind = Kind::of(p["kind"].as_str().unwrap_or("voltage")).ok_or("a run is of voltage or current")?;
         let (q, case) = (pro.clone(), p["case"].as_str().unwrap_or("").to_string());
         let text = reach::apart(super::canonical::folder_of(&pro), move || async move { tokio::task::spawn_blocking(move || run_film(&q, &case, kind)).await.map_err(|e| e.to_string())? }).await.map_err(|_| "the board's folder does not answer")??;
@@ -720,7 +742,7 @@ async fn request(hub: &Arc<Hub>, method: &str, p: &Value) -> Result<Value, Strin
     }
     if method == "mgmt.power.live" {
         let begins = p["do"] == "start";
-        if begins { show(&pro); publish(hub, &pro).await; }
+        if begins { answered(hub, &pro).await }
         // (which KiCad is in use is asked once, when it starts)
         let kicad = if begins { super::ipc::runtime(hub).await.root } else { String::new() };
         let (q, name) = (pro.clone(), p["case"].as_str().unwrap_or("").to_string());
@@ -729,7 +751,7 @@ async fn request(hub: &Arc<Hub>, method: &str, p: &Value) -> Result<Value, Strin
         return Ok(v)
     }
     if method == "mgmt.power.film" {
-        show(&pro); sized(hub, &pro).await; publish(hub, &pro).await;
+        show(&pro); sized(hub, &pro).await; answered(hub, &pro).await;
         let (q, case) = (pro.clone(), p["case"].as_str().unwrap_or("").to_string());
         let text = reach::apart(super::canonical::folder_of(&pro), move || async move { tokio::task::spawn_blocking(move || film(&q, &case)).await.map_err(|e| e.to_string())? }).await.map_err(|_| "the board's folder does not answer")??;
         let mut v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;

@@ -17,6 +17,14 @@ constexpr size_t kPlumes = 6;
 constexpr size_t kRow = 10;       // numbers in a part's row (field.wgsl, fieldBody)
 constexpr size_t kScreen = 10;  // the numbers of a display before its dots, sixteen of which are one number (field.wgsl)
 
+// lamps.wgsl. Its measure is light on the board: the studio's lamps give a level surface kStudioLight in the scene's units (the sum of
+// DeferredRenderer's four panels), which is taken to be kStudioLux. That is a choice, the light of a desk at work (EN 12464-1): the scene
+// says how its lamps stand to one another and not how bright they are.
+constexpr float kStudioLight = 2.72f, kStudioLux = 500.0f;
+// A lamp whose data sheet is not known: 720 mcd across 20 degrees, a common 3 mm one at 20 mA (Stanley FY3863X), are 0.1 lm in all.
+constexpr float kLumens = 0.1f;
+struct LampGpu { float chip[4], body[4], up[4], light[4], resin[4], reach[4]; };
+constexpr size_t kLampHead = 16, kMostLamps = 256;
 constexpr float kLamp = 4.0f;     // from here to 5 the part grid says how bright a lamp is (field.wgsl, fieldGlow)
 constexpr float kLamps = 10.0f;   // and from here on, before the numbers go to the shader, which lamp of a film it is
 
@@ -102,6 +110,36 @@ std::vector<uint16_t> words(const std::string& text) {
 
 } // namespace
 
+// `{"lamps": [{"ref": "D1", "mcd": 720, "deg": 20, "nm": 590}]}`
+static std::map<std::string, LampRating> ratedOf(const Json& doc) {
+    std::map<std::string, LampRating> out;
+    if (!doc.contains("lamps") || !doc["lamps"].is_array()) return out;
+    for (const auto& l : doc["lamps"]) {
+        if (!l.is_object() || !l.contains("ref") || !l["ref"].is_string()) continue;
+        const auto of = [&](const char* key, float most) { return l.contains(key) && l[key].is_number() ? std::clamp(l[key].get<float>(), 0.0f, most) : 0.0f; };
+        out[l["ref"].get<std::string>()] = {of("mcd", 1e6f), of("deg", 170.0f), of("nm", 780.0f)};
+    }
+    return out;
+}
+
+// The colour of light of one wavelength, linear, as near as a screen has it. The CIE 1931 observer by the sums of Gaussians of Wyman, Sloan
+// and Shirley, Simple Analytic Approximations to the CIE XYZ Color Matching Functions, JCGT 2013. What no screen shows is brought in with white.
+static std::array<float, 3> spectral(float nm) {
+    const auto g = [&](float a, float mid, float below, float above) {
+        const float t = (nm - mid) * (nm < mid ? below : above);
+        return a * std::exp(-0.5f * t * t);
+    };
+    const float x = g(0.362f, 442.0f, 0.0624f, 0.0374f) + g(1.056f, 599.8f, 0.0264f, 0.0323f) + g(-0.065f, 501.1f, 0.0490f, 0.0382f);
+    const float y = g(0.821f, 568.8f, 0.0213f, 0.0247f) + g(0.286f, 530.9f, 0.0613f, 0.0322f);
+    const float z = g(1.217f, 437.0f, 0.0845f, 0.0278f) + g(0.681f, 459.0f, 0.0385f, 0.0725f);
+    std::array<float, 3> c{3.2406f * x - 1.5372f * y - 0.4986f * z, -0.9689f * x + 1.8758f * y + 0.0415f * z, 0.0557f * x - 0.2040f * y + 1.0570f * z};
+    const float least = std::min(0.0f, std::min(c[0], std::min(c[1], c[2])));
+    float most = 1e-6f;
+    for (float& v : c) most = std::max(most, v -= least);
+    for (float& v : c) v = std::max(v / most, 0.002f);
+    return c;
+}
+
 HeatFilm HeatFilm::read(const std::filesystem::path& path) {
     const Json doc = readJson(path);
     HeatFilm f;
@@ -134,6 +172,7 @@ HeatFilm HeatFilm::read(const std::filesystem::path& path) {
             auto of = levels.get<std::vector<float>>();
             if (of.size() == f.at.size()) f.lights[ref] = std::move(of);
         }
+        f.rated = ratedOf(doc);
         return f;
     }
     f.faces = words(doc.at("faces").get_ref<const std::string&>());
@@ -168,6 +207,7 @@ CopperMap CopperMap::read(const std::filesystem::path& path) {
         m.ways.assign(m.nets.size() + 1, 0.0f);
         m.low = doc.at("range").at(0); m.high = std::max(m.low + 1e-6f, doc.at("range").at(1).get<float>());
         for (const auto& lamp : doc.value("lamps", Json::array())) m.lights[lamp.at("ref").get<std::string>()] = 0.0f;
+        m.rated = ratedOf(doc);
         for (const auto& act : doc.value("acts", Json::array())) m.acts.push_back(act.at("ref"));
         for (const auto& s : doc.value("screens", Json::array())) {
             CopperMap::Screen one;
@@ -249,6 +289,7 @@ CopperMap CopperMap::read(const std::filesystem::path& path) {
     m.says = saysOf(doc);
     const Json lamps = doc.value("lights", Json::object());
     for (const auto& [ref, level] : lamps.items()) m.lights[ref] = std::clamp(level.get<float>(), 0.0f, 1.0f);
+    m.rated = ratedOf(doc);
     return m;
 }
 
@@ -358,11 +399,12 @@ void HeatLayer::createPipelines(const WgpuContext& ctx, const std::filesystem::p
 
 // Which part stands over each quarter millimetre, seen from the front and from the back. The
 // geometry is batched by material, so a part is found by the box of its footprint.
-void HeatLayer::Told::place(const sexcrandr::SceneManifest& scene) {
+void HeatLayer::Told::place(const sexcrandr::SceneManifest& scene, const std::map<std::string, Lens>& lenses) {
     placed = true;
     rows.clear();
     if (!warms) {
         bright.clear();
+        lensed.clear();
         // every part is asked for, so that none takes its neighbour's
         standOver(scene, copper.x0, copper.y0, copper.nx * copper.pitch, copper.ny * copper.pitch, [&](const std::string& ref) {
             const auto found = copper.says.find(ref);
@@ -370,20 +412,24 @@ void HeatLayer::Told::place(const sexcrandr::SceneManifest& scene) {
             const float say = found == copper.says.end() ? 0.0f : float(found->second);
             if (!copper.whose.empty() && lamp != copper.lights.end() && say < float(CopperMap::Fault)) {
                 bright.push_back(&lamp->second);
+                lensed.push_back(lenses.count(ref) > 0);
                 return kLamps + float(bright.size() - 1);
             }
-            return lamp != copper.lights.end() && say < float(CopperMap::Fault) ? kLamp + 0.999f * lamp->second : say;
+            if (lamp == copper.lights.end() || say >= float(CopperMap::Fault)) return say;
+            return lenses.count(ref) ? float(CopperMap::Named) : kLamp + 0.999f * lamp->second;
         });
         return;
     }
     if (film.copper) {
         lamps.clear();
+        lensed.clear();
         standOver(scene, film.x0, film.y0, film.nx * film.pitch, film.ny * film.pitch, [&](const std::string& ref) {
             const auto found = film.says.find(ref);
             const auto lamp = film.lights.find(ref);
             if (lamp == film.lights.end() || (found != film.says.end() && found->second == CopperMap::Fault))
                 return found == film.says.end() ? 0.0f : float(found->second);
             lamps.push_back(&lamp->second);
+            lensed.push_back(lenses.count(ref) > 0);
             return kLamps + float(lamps.size() - 1);
         });
         return;
@@ -434,14 +480,14 @@ void HeatLayer::Told::standOver(const sexcrandr::SceneManifest& scene, float x0,
 
 WGPUBindGroupLayout HeatLayer::mapLayout(const WgpuContext& ctx) {
     if (mFieldBGL) return mFieldBGL;
-    WGPUBindGroupLayoutEntry e[2]{};
-    for (uint32_t i = 0; i < 2; ++i) {
+    WGPUBindGroupLayoutEntry e[3]{};
+    for (uint32_t i = 0; i < 3; ++i) {
         e[i].binding = i;
         e[i].visibility = WGPUShaderStage_Fragment | WGPUShaderStage_Compute;
         e[i].buffer.type = i ? WGPUBufferBindingType_ReadOnlyStorage : WGPUBufferBindingType_Uniform;
     }
     WGPUBindGroupLayoutDescriptor bgl{};
-    bgl.entryCount = 2;
+    bgl.entryCount = 3;
     bgl.entries = e;
     return mFieldBGL = wgpuDeviceCreateBindGroupLayout(ctx.device, &bgl);
 }
@@ -458,12 +504,17 @@ WGPUBindGroup HeatLayer::mapGroup(const WgpuContext& ctx) {
         mData = ctx.createBuffer(none, sizeof(none), WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "field_at");
         mDataBytes = sizeof(none);
     }
-    WGPUBindGroupEntry e[2]{};
+    if (!mLamps) {
+        const std::vector<uint8_t> none(kLampHead + kMostLamps * sizeof(LampGpu));
+        mLamps = ctx.createBuffer(none.data(), none.size(), WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "lamps");
+    }
+    WGPUBindGroupEntry e[3]{};
+    e[2].binding = 2; e[2].buffer = mLamps; e[2].size = WGPU_WHOLE_SIZE;
     e[0].binding = 0; e[0].buffer = mFieldUbo; e[0].size = sizeof(FieldsUbo);
     e[1].binding = 1; e[1].buffer = mData; e[1].size = WGPU_WHOLE_SIZE;
     WGPUBindGroupDescriptor bgd{};
     bgd.layout = mapLayout(ctx);
-    bgd.entryCount = 2;
+    bgd.entryCount = 3;
     bgd.entries = e;
     return mFieldBG = wgpuDeviceCreateBindGroup(ctx.device, &bgd);
 }
@@ -482,10 +533,69 @@ void HeatLayer::pass(float seconds) {
     if (!fading()) { mWas = {}; mFresh = false; }
 }
 
+float HeatLayer::Told::level(const std::string& ref) const {
+    if (!warms) {
+        const auto l = copper.lights.find(ref);
+        const auto says = copper.says.find(ref);
+        return l == copper.lights.end() || (says != copper.says.end() && says->second == CopperMap::Fault) ? 0.0f : std::max(0.0f, l->second);
+    }
+    const auto l = film.lights.find(ref);
+    const auto says = film.says.find(ref);
+    if (l == film.lights.end() || (says != film.says.end() && says->second == CopperMap::Fault)) return 0.0f;
+    const auto [i, f] = between(film.at, film.seconds(way));
+    const size_t next = std::min(i + 1, film.at.size() - 1);
+    return std::clamp(l->second[i] + (l->second[next] - l->second[i]) * f, 0.0f, 1.0f);
+}
+
+void HeatLayer::writeLamps(const WgpuContext& ctx, const Mat4& assembly, float over) {
+    std::vector<LampGpu> lit;
+    if (active()) for (const auto& [ref, lens] : mLenses) {
+        const float level = mBlend * (over * mNow.level(ref) + (1.0f - over) * mWas.level(ref));
+        if (level < 1e-4f || lit.size() == kMostLamps) continue;
+        const auto& rated = mNow.warms ? mNow.film.rated : mNow.copper.rated;
+        const auto own = rated.find(ref);
+        const Vec3 size = lens.hi - lens.lo, middle = (lens.lo + lens.hi) * 0.5f;
+        const Vec3 along{std::fabs(lens.toward.x), std::fabs(lens.toward.y), std::fabs(lens.toward.z)};
+        const float tall = dot(size, along);
+        const float radius = 0.5f * std::min({size.x + along.x, size.y + along.y, size.z + along.z}); // (its length is not in question)
+        const float deg = own != rated.end() && own->second.deg > 0 ? own->second.deg : lens.domed ? 20.0f : 120.0f;
+        const float power = std::max(0.5f, std::log(0.5f) / std::log(std::cos(deg * 0.5f * 3.14159265f / 180.0f)));
+        const float flux = 2.0f * 3.14159265f / (power + 1.0f);
+        const float candela = own != rated.end() && own->second.mcd > 0 ? own->second.mcd * 1e-3f : kLumens / flux;
+        const float deep = tall * (lens.domed ? 0.58f : 0.7f); // from the chip to the tip
+        const Vec3 chip = middle + lens.toward * (tall * 0.5f - deep);
+        // Light that has gone through coloured resin is of a deeper colour than the resin is by day.
+        std::array<float, 3> c;
+        for (int k = 0; k < 3; ++k) c[k] = lens.color[k] * lens.color[k];
+        if (own != rated.end() && own->second.nm >= 400) c = spectral(own->second.nm);
+        const float luma = std::max(1e-3f, 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2]);
+        const float whole = level * candela * kStudioLight / kStudioLux / luma;
+        const Vec3 at = assembly.transformPoint(chip), mid = assembly.transformPoint(middle), up = normalize(assembly.transformDir(lens.toward));
+        LampGpu l{};
+        l.chip[0] = at.x; l.chip[1] = at.y; l.chip[2] = at.z; l.chip[3] = 0.2f * radius;
+        l.body[0] = mid.x; l.body[1] = mid.y; l.body[2] = mid.z; l.body[3] = radius;
+        l.up[0] = up.x; l.up[1] = up.y; l.up[2] = up.z; l.up[3] = power;
+        // Its light is of about one wavelength: the resin dims it, and its colour stays.
+        const float passes = (c[0] * lens.color[0] + c[1] * lens.color[1] + c[2] * lens.color[2]) / std::max(1e-4f, c[0] + c[1] + c[2]);
+        for (int k = 0; k < 3; ++k) { l.light[k] = c[k] * whole; l.resin[k] = std::clamp(passes, 0.004f, 1.0f); }
+        l.light[3] = 1.0f - std::exp(-deep * 1000.0f / lens.scatter);
+        l.resin[3] = lens.scatter;
+        l.reach[0] = 0.5f * length(size);
+        l.reach[1] = flux;
+        lit.push_back(l);
+    }
+    if (lit.empty() && !mLampsLit) return;
+    mLampsLit = !lit.empty();
+    const uint32_t head[4] = {uint32_t(lit.size()), 0, 0, 0};
+    wgpuQueueWriteBuffer(ctx.queue, mLamps, 0, head, sizeof(head));
+    if (!lit.empty()) wgpuQueueWriteBuffer(ctx.queue, mLamps, kLampHead, lit.data(), lit.size() * sizeof(LampGpu));
+}
+
 void HeatLayer::prepare(const WgpuContext& ctx, const sexcrandr::SceneManifest& scene, const Mat4& assembly) {
     mapGroup(ctx);
     FieldsUbo u{};
     u.over[0] = 1.0f;
+    writeLamps(ctx, assembly, mOver * mOver * (3.0f - 2.0f * mOver));
     if (!active()) { wgpuQueueWriteBuffer(ctx.queue, mFieldUbo, 0, &u, sizeof(u)); return; }
     const Mat4 back = inverseMat4(assembly);
     std::vector<float> data;
@@ -493,7 +603,7 @@ void HeatLayer::prepare(const WgpuContext& ctx, const sexcrandr::SceneManifest& 
     for (int which = 0; which < 2; ++which) {
         Told& told = which ? mWas : mNow;
         if (!told.any()) continue;
-        if (!told.placed) { told.place(scene); mFresh = false; }
+        if (!told.placed) { told.place(scene, mLenses); mFresh = false; }
         const HeatFilm& film = told.film;
         const std::vector<float>& shades = told.warms ? film.shades : told.copper.shades;
         const uint32_t nx = told.warms ? film.nx : told.copper.nx, ny = told.warms ? film.ny : told.copper.ny;
@@ -524,7 +634,9 @@ void HeatLayer::prepare(const WgpuContext& ctx, const sexcrandr::SceneManifest& 
                         data.push_back(from > 0.0f ? (from + (to - from) * f - 1.0f) / last : -1.0f);
                     }
                     for (float v : told.grid) {
-                        if (v >= kLamps) {
+                        if (v >= kLamps && told.lensed[size_t(v - kLamps)]) {
+                            v = float(CopperMap::Named);
+                        } else if (v >= kLamps) {
                             const auto& lamp = *told.lamps[size_t(v - kLamps)];
                             v = kLamp + 0.999f * std::clamp(lamp[i] + (lamp[next] - lamp[i]) * f, 0.0f, 1.0f);
                         }
@@ -545,7 +657,7 @@ void HeatLayer::prepare(const WgpuContext& ctx, const sexcrandr::SceneManifest& 
                 data.insert(data.end(), told.copper.faces.begin(), told.copper.faces.end());
                 for (float v : told.grid) {
                     const float l = v >= kLamps ? *told.bright[size_t(v - kLamps)] : 0.0f;
-                    data.push_back(v < kLamps ? v : l < 0.0f ? -l : kLamp + 0.999f * l);
+                    data.push_back(v < kLamps ? v : l < 0.0f ? -l : told.lensed[size_t(v - kLamps)] ? float(CopperMap::Named) : kLamp + 0.999f * l);
                 }
                 for (const auto& [ref, s] : told.copper.screens) {
                     data.insert(data.end(), {s.at[0], s.at[1], s.across[0], s.across[1], s.down[0], s.down[1], s.back ? 1.0f : 0.0f,
@@ -710,6 +822,8 @@ void HeatLayer::over(const WgpuContext& ctx, WGPUCommandEncoder enc, WGPUTexture
 }
 
 void HeatLayer::release() {
+    if (mLamps) { wgpuBufferRelease(mLamps); mLamps = nullptr; }
+    mLampsLit = false;
     mMean.release();
     if (mFieldBG) { wgpuBindGroupRelease(mFieldBG); mFieldBG = nullptr; }
     if (mFieldBGL) { wgpuBindGroupLayoutRelease(mFieldBGL); mFieldBGL = nullptr; }

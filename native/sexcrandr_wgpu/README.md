@@ -55,6 +55,7 @@ Environment overrides:
 | Variable | Effect |
 | --- | --- |
 | `WGPU_ROOT` | Use a local `wgpu-native` SDK |
+| `WGPU_RAYS=1` | Build `wgpu-native` here with a graphics card's ray tracing cores in reach (cargo and clang, once) |
 | `OIDN_ROOT` | Use a local OIDN SDK |
 | `SEXCRANDR_NO_OIDN=1` | Build without OIDN |
 | `HDRIS_DIR` | Use a local directory holding the 13 `.hdr` files |
@@ -141,11 +142,17 @@ A part's run named `REF/cap` in `extras.parts` is the piece of it a hand moves (
 
 The script is `{"shots": [{"seconds", "hold", "ease", "side", "build", "apart", "path": [{"look", "width", "yaw", "pitch", "roll", "height"}]}]}`; the hub's tool `sexcrandr_shots` says what each means (`native/host/src/agents/sexcrandr/shots.rs`). What it names wrongly is refused before anything is drawn.
 
-The pictures are the moving view's, drawn and not path traced: the path tracer has the board only whole. A layer comes over the board from its left (`wipe` in `gbuffer.wgsl`), and a part stands where `mPartsBuf` puts it, by the reference its vertices carry (`Building` in `src/Renderer.h`).
+The pictures are the moving view's, drawn. With `--pathtrace` a saved film is path traced instead, `--samples` a picture (without it 2 on the processor, 4 on a graphics card): each is denoised and then joined with the ones before it (`fs_traced` in `past.wgsl`), so few are enough. A script that builds the board is drawn all the same: the path tracer has the board only whole. A film is written by a thread of its own while the next picture is made (`src/MovieQueue.cpp`). A layer comes over the board from its left (`wipe` in `gbuffer.wgsl`), and a part stands where `mPartsBuf` puts it, by the reference its vertices carry (`Building` in `src/Renderer.h`).
 
 ## Pictures of a moving view
 
 With `--serve` a picture is drawn while the one before goes through the pipe (`src/Outlet.h`), and none is drawn while one still waits to leave. A view that moves gets two samples a picture where the card has the time and one where it has not, joined with the pictures before it (`shaders/past.wgsl`): each point is looked up where it stood, and what was hidden or is lit otherwise now starts anew. What its metal and its solder mask mirror is looked for in the picture, and what the picture does not show in the heights of the assembly from above (`mAbove`). The final picture's denoiser is dropped at once when the view moves. The tracer's shader and the BVH are made on threads that give way. After each movement stdout says `pace PICTURES SECONDS LONGEST_MS DRAW_MS SAMPLES W H COMMANDS SEND_MS`; the longest is from a command to the picture that answers it, the commands are how many moves arrived, and the last is the mean time a picture took to leave.
+
+## What a ray meets
+
+`traceScene` in `pathtrace.wgsl` asks `meet`, which there are two of. `tree.wgsl` walks the tree of `src/Bvh.cpp` and works on every card. `rays.wgsl` asks the card's ray tracing cores, and is used when the library was built for it (`WGPU_RAYS=1`, `rays/`), the card has them and the graphics API is Vulkan: the first line then ends in `, ray tracing cores`. The picture is the same. `SEXCRANDR_RAYS=0` goes back to the tree, and `SEXCRANDR_RAYS=1` uses the processor's own version of the cores, which is no quicker and is there for tests.
+
+`SEXCRANDR_PROFILE=1` says how long each pass takes.
 
 ## Controls
 

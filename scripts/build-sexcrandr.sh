@@ -11,6 +11,7 @@
 #
 # Environment overrides:
 #   WGPU_ROOT         Local wgpu-native v29 SDK path (skips download)
+#   WGPU_RAYS         Set to 1 to build wgpu-native here with the graphics card's ray tracing cores in reach
 #   OIDN_ROOT         Local OIDN v2.5.1 SDK path (skips download)
 #   SEXCRANDR_NO_OIDN Set to 1 to build without OIDN denoising
 #   HDRIS_DIR         Local directory containing the 13 .hdr files (skips download)
@@ -144,6 +145,17 @@ if [ -z "$WGPU" ]; then
   fi
 fi
 [ -f "$WGPU/include/webgpu/webgpu.h" ] || { echo "build-sexcrandr: wgpu-native SDK not found at $WGPU" >&2; exit 1; }
+# The same library with the ray tracing cores of a graphics card in reach, built here once (cargo and clang, some minutes).
+if [ "${WGPU_RAYS:-0}" = 1 ] && [ ! -f "$WGPU/include/bp_rays.h" ]; then
+  key=$(cat scripts/build-wgpu-rays.sh native/sexcrandr_wgpu/rays/* | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-12)
+  RAYS="$DEPS/wgpu-rays-$key-$PLAT"
+  if [ ! -f "$RAYS/include/bp_rays.h" ]; then
+    rm -rf "$RAYS.tmp"
+    sh scripts/build-wgpu-rays.sh "$WGPU" "$RAYS.tmp" >&2
+    rm -rf "$RAYS" && mv "$RAYS.tmp" "$RAYS"
+  fi
+  WGPU="$RAYS"
+fi
 
 # 2. Resolve or fetch pinned OIDN v2.5.1 SDK (optional if SEXCRANDR_NO_OIDN=1)
 OIDN=${OIDN_ROOT:-}

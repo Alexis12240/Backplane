@@ -34,6 +34,9 @@ fn cells(f: &Value, k: usize) -> Vec<u8> {
     let l = lamps(&json!({"lamps": [{"part": "D1", "amps": 0.01, "source": "a datasheet"}]}), &["D1".into(), "D2".into(), "D3".into()], &has).unwrap();
     assert_eq!(l, [json!({"ref": "D1", "amps": 0.01, "source": "a datasheet"}), json!({"ref": "D2", "amps": LAMP_A})], "one without a model has no light");
     assert!(lamps(&json!({"lamps": [{"part": "D1", "amps": 0.01}]}), &[], &has).is_err(), "no source");
+    let shines = |nm: f64| lamps(&json!({"lamps": [{"part": "D1", "amps": 0.02, "mcd": 720, "deg": 20, "nm": nm, "source": "a datasheet"}]}), &[], &has);
+    assert_eq!((&shines(590.0).unwrap()[0]["mcd"], &shines(590.0).unwrap()[0]["nm"]), (&json!(720.0), &json!(590.0)));
+    assert!(shines(59.0).unwrap_err().contains("nm"));
     assert!(lamps(&json!({"lamps": [{"part": "D9", "amps": 0.01, "source": "x"}]}), &[], &has).unwrap_err().contains("no model"));
 }
 #[test] fn cases_run_plays_the_volts_over_the_copper() {

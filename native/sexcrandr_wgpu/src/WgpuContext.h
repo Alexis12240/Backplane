@@ -2,7 +2,12 @@
 
 #include <webgpu/webgpu.h>
 #include <webgpu/wgpu.h>
+#if __has_include(<bp_rays.h>)
+#include <bp_rays.h>
+#define SEXCRANDR_RAYS 1
+#endif
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <atomic>
@@ -48,8 +53,8 @@ class WgpuContext {
     void shutdown();
 
     WGPUShaderModule createShaderModule(const std::string& wgslSource, const char* label = nullptr) const;
-    // `pre`: a file of its own that goes in front of it, for what more than one shader calls.
-    WGPUShaderModule loadShaderFile(const std::filesystem::path& path, const std::filesystem::path& pre = {}) const;
+    // `pre`: files of their own that go in front of it, for what more than one shader calls.
+    WGPUShaderModule loadShaderFile(const std::filesystem::path& path, const std::vector<std::filesystem::path>& pre = {}) const;
 
     // Upload RGBA8 texture with full mipmap chain (box-filtered in linear space for sRGB textures).
     GpuTexture createTextureRGBA8(const uint8_t* rgba, uint32_t w, uint32_t h, bool srgb,
@@ -75,9 +80,14 @@ class WgpuContext {
                             const std::vector<float>* normalRgb, uint32_t w, uint32_t h,
                             const std::atomic<bool>* stop = nullptr);
 
+    // The same for a picture of a film, from textures of RGBA32Float (its light, the surfaces' colours, their normals) into one of
+    // RGBA16Float: nothing is turned into another format on the way. `finest` takes four times as long as without.
+    bool denoiseInto(const std::array<WGPUTexture, 3>& from, WGPUTexture to, uint32_t w, uint32_t h, bool finest) const;
+
     WGPUInstance instance = nullptr;
     WGPUAdapter adapter = nullptr;
     WGPUDevice device = nullptr;
+    bool rays = false; // the card finds what a ray meets by itself (bp_rays.h)
     WGPUQueue queue = nullptr;
     WGPUSurface surface = nullptr;
     WGPUTextureFormat surfaceFormat = WGPUTextureFormat_BGRA8Unorm;
@@ -88,6 +98,8 @@ class WgpuContext {
   private:
     mutable WGPUBuffer mReadback = nullptr; // kept between the pictures of a session: making one this large each time costs as much as reading it
     mutable size_t mReadbackBytes = 0;
+    mutable WGPUBuffer mGrainy = nullptr; // the same of denoiseInto
+    mutable size_t mGrainyBytes = 0;
 };
 
 #ifdef __APPLE__
