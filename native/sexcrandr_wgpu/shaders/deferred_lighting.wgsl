@@ -257,6 +257,24 @@ fn sampleHdriDir(dir : vec3<f32>, mipLod : f32) -> vec3<f32> {
     return textureSampleLevel(tHdri, sLinear, vec2<f32>(u, v), mipLod).rgb;
 }
 
+// A measured metal gives back less light just before grazing than Schlick's curve has it: the dip of its n and k at 82 degrees
+// (Hoffman, Eurographics MAM 2019, as OpenPBR has it). How deep, from the colour: fitted to gold, copper, aluminium, nickel, iron,
+// chromium and tin (docs/viewer-materials.md). Taken from what Schlick gives, for a surface that is `metal` of a metal.
+fn metalDip(f0 : vec3<f32>, cosTheta : f32, metal : f32) -> vec3<f32> {
+    let top = max(f0.r, max(f0.g, f0.b));
+    let coloured = smoothstep(0.2, 0.45, (top - min(f0.r, min(f0.g, f0.b))) / max(top, 1e-4));
+    let kept = mix(min(0.59 + 0.34 * top, 0.92), 0.97, coloured);
+    let x = clamp(1.0 - cosTheta, 0.0, 1.0);
+    let x2 = x * x;
+    // 1 / (m (1-m)^6) with m = 1/7 is 17.65, and (1-m)^5 is 0.4627
+    return (f0 + (vec3<f32>(1.0) - f0) * 0.4627) * ((1.0 - kept) * metal * 17.651 * (1.0 - x) * x2 * x2 * x2);
+}
+
+// The angle light has inside a coat of refractive index 1.5: a metal under one is never seen at grazing.
+fn underCoat(cosTheta : f32, coat : f32) -> f32 {
+    return mix(cosTheta, sqrt(1.0 - (1.0 - min(1.0, cosTheta * cosTheta)) / 2.25), clamp(coat, 0.0, 1.0));
+}
+
 // --- Shadow map PCF (multi-sample) + true contact-hardening PCSS (1 spp realtime) ---
 fn sampleShadowMap(worldPos : vec3<f32>, N : vec3<f32>, noise : f32) -> f32 {
     let bias = uLight.keyDir.w;
@@ -592,8 +610,9 @@ fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
     }
 
     let f0 = mix(vec3<f32>(0.16 * reflectance * reflectance), base, metal);
-    let fresnel = pow(1.0 - nv, 5.0);
-    let F = mix(f0, max(f0, vec3<f32>(1.0 - rough * 0.74)), fresnel);
+    let within = underCoat(nv, clearCoat * metal);
+    let fresnel = pow(1.0 - within, 5.0);
+    let F = max(vec3<f32>(0.0), mix(f0, max(f0, vec3<f32>(1.0 - rough * 0.74)), fresnel) - metalDip(f0, within, metal));
 
     var spec = vec3<f32>(0.0);
     var diffuseIrrad = vec3<f32>(0.0);
