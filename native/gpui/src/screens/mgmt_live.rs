@@ -189,7 +189,8 @@ pub fn bar(m: &super::mgmt::Mgmt, light: bool, cx: &mut Context<Backplane>) -> O
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{given, goes, Hand, Instant, Live};
+    use serde_json::json;
     #[test] fn live_a_button_springs_back_a_switch_stays_and_a_knob_turns() {
         assert_eq!((goes("press", 0.0, Hand::Down), goes("press", 0.0, Hand::Up)), (Some(1.0), Some(0.0)));
         assert_eq!((goes("throw", 1.0, Hand::Down), goes("throw", 1.0, Hand::Up)), (Some(0.0), None));
@@ -198,6 +199,6 @@ mod tests {
     }
     #[test] fn live_where_a_piece_stands_goes_to_the_renderer() {
         let l = Live { case: "a".into(), project: String::new(), turn: 1, picture: None, acts: vec![json!({"ref": "SW1", "does": "press", "down_mm": 0.25}), json!({"ref": "RV1", "does": "turn", "turn_deg": 280.0})], at: vec![1.0, 1.0], now: json!({"nets": {"A": 1.0}, "lights": {}}), seq: 1, held: None, drawn: Instant::now() };
-        assert_eq!(given(&l), ["pose SW1 0.25 0", "pose RV1 0 140", "now {\"lights\":{},\"nets\":{\"A\":1.0}}"]);
+        assert_eq!(given(&l), ["pose SW1 0.25 0", "pose RV1 0 140", "now {\"nets\":{\"A\":1.0},\"lights\":{}}"]);
     }
 }

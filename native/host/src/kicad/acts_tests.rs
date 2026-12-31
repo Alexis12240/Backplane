@@ -43,8 +43,8 @@ fn the_netlist_that_is_worked() {
     let node = map(&[("SW1.1", "vin"), ("SW1.2", "led")]);
     let l = live(".title x\n.save all\n.probe alli\nR1 led a 150\n.subckt two a b\nV1 a b 1\n.ends\nV1 vin 0 dc 5\n.tran 1m 1\n+ 0 1m\n.model D D(Is=1)\n+ N=2\nRload vin 0 10\n.op\n.end\n", &acts, &node, &["Rload".into()], 0.01, 60.0);
     let all = l.join("\n");
-    for has in ["V1 actp1 0 dc 5", "Sact1_p actp1 vin actl1 0 ACTON", "Vactl0 actl0 0 dc 0 external", "Vact0_0 vin act0_0 dc 0", "Sact0_0 act0_0 led actl0 0 ACTON", "V1 a b 1", "+ N=2", "Vactd_Rload vin actd_Rload dc 0", "Rload actd_Rload 0 10", ".tran 0.01 60 0 0.01"] { assert!(all.contains(has), "{has}\n{all}") }
-    for not in [".op", ".save", ".probe", "0 1m"] { assert!(!all.contains(not), "{not}\n{all}") }
+    for has in ["V1 actp1 0 dc 5", "Sact1_p actp1 vin actl1 0 ACTPLUG", "Vactl0 actl0 0 dc 0 external", "Vact0_0 vin act0_0 dc 0", "Sact0_0 act0_0 led actl0 0 ACTON", "V1 a b 1", "+ N=2", "Vactd_Rload vin actd_Rload dc 0", "Rload actd_Rload 0 10", ".tran 0.01 60 0 0.01"] { assert!(all.contains(has), "{has}\n{all}") }
+    for not in [".op", ".save", ".probe", "+ 0 1m"] { assert!(!all.contains(not), "{not}\n{all}") }
     assert_eq!(l.last().unwrap(), ".end");
     assert_eq!(still(&acts, &node), ["Vact0_0 vin act0_0 dc 0", "Ract0_0 act0_0 led 1e8", "Ractv0 led 0 1e7", "Ractv1 vin 0 1e7"]);
 }

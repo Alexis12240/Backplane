@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 /// 100 MΩ min." (at 250 VDC). Taken for every switch whose own nobody gave.
 pub const CLOSED: f64 = 0.1;
 pub const OPEN: f64 = 1e8;
+/// A plug pulled out joins nothing: a number for SPICE, which takes no infinity.
+const OUT: f64 = 1e12;
 /// What a voltmeter loads a net with, ohms: 10 MΩ, as handheld meters commonly have. An assumption: no maker's sheet was read for it. One is on each side of every contact and on what a supply feeds, or a
 /// net that is let go of would show the volts that leak through 100 MΩ, which nobody reads at a bench.
 const METER: f64 = 1e7;
@@ -150,7 +152,7 @@ pub fn live(netlist: &str, acts: &[Act], node: &BTreeMap<String, String>, metere
         let first = low.split_whitespace().next().unwrap_or("").to_string();
         if let Some(n) = acts.iter().position(|a| a.does == Does::Plug && a.device.eq_ignore_ascii_case(&first)).filter(|_| i > 0) {
             let w: Vec<&str> = l.split_whitespace().collect();
-            if w.len() > 3 { out.push(format!("{} actp{n} {}", w[0], w[2..].join(" "))); supplied.push(w[1].to_string()); fed.push(format!("Sact{n}_p actp{n} {} actl{n} 0 ACTON", w[1])); continue }
+            if w.len() > 3 { out.push(format!("{} actp{n} {}", w[0], w[2..].join(" "))); supplied.push(w[1].to_string()); fed.push(format!("Sact{n}_p actp{n} {} actl{n} 0 ACTPLUG", w[1])); continue }
         }
         if let Some(d) = metered.iter().find(|d| d.eq_ignore_ascii_case(&first)).filter(|_| i > 0) {
             let w: Vec<&str> = l.split_whitespace().collect();
@@ -168,6 +170,7 @@ pub fn live(netlist: &str, acts: &[Act], node: &BTreeMap<String, String>, metere
     }));
     out.extend(volted(acts, node, &supplied));
     out.push(format!(".model ACTON SW(Ron={CLOSED} Roff={OPEN:e} Vt=0.5 Vh=0.05)"));
+    out.push(format!(".model ACTPLUG SW(Ron={CLOSED} Roff={OUT:e} Vt=0.5 Vh=0.05)"));
     out.push(format!(".model ACTOFF SW(Ron={CLOSED} Roff={OPEN:e} Vt=-0.5 Vh=0.05)"));
     out.push(format!(".tran {step} {long} 0 {step}"));
     out.push(".end".into());
