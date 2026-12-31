@@ -133,6 +133,8 @@ class HeatLayer {
     void setLenses(std::map<std::string, Lens> lenses) { mLenses = std::move(lenses); sceneChanged(); mFresh = false; }
     const std::map<std::string, Lens>& lenses() const { return mLenses; }
     WGPUBuffer lamps(const WgpuContext& ctx) { mapGroup(ctx); return mLamps; }
+    WGPUBuffer fields() const { return mFieldUbo; }
+    WGPUBuffer fieldAt() const { return mData; }
 
     // field.wgsl's group, for the pipelines that colour a surface. It is there with or without a simulation.
     WGPUBindGroupLayout mapLayout(const WgpuContext& ctx);

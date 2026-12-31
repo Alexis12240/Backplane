@@ -1,0 +1,8 @@
+[package]
+name = "wgsl2c"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+naga = { version = "=29.0.3", features = ["wgsl-in", "msl-out"] }
+
+[workspace]

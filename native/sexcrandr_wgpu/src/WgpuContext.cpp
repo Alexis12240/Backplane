@@ -301,6 +301,7 @@ bool WgpuContext::init(SDL_Window* window, int width, int height, bool headless)
         const char* api = info.backendType == WGPUBackendType_D3D12 ? "Direct3D 12"
                           : info.backendType == WGPUBackendType_Vulkan ? "Vulkan"
                           : info.backendType == WGPUBackendType_Metal ? "Metal" : "";
+        software = info.adapterType == WGPUAdapterType_CPU;
         const char* kind = info.adapterType == WGPUAdapterType_DiscreteGPU ? "dedicated"
                            : info.adapterType == WGPUAdapterType_IntegratedGPU ? "integrated"
                            : info.adapterType == WGPUAdapterType_CPU ? "cpu" : "other";
@@ -395,7 +396,7 @@ GpuTexture WgpuContext::createTextureRGBA8(const uint8_t* rgba, uint32_t w, uint
     td.mipLevelCount = out.mipLevels;
     td.sampleCount = 1;
     td.format = out.format;
-    td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+    td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst | WGPUTextureUsage_CopySrc;
     out.texture = wgpuDeviceCreateTexture(device, &td);
 
     // Encode the 2x2 box average in linear light. Avoid 15 pow calls per
@@ -500,7 +501,7 @@ GpuTexture WgpuContext::loadHdrTexture(const std::filesystem::path& path, std::v
         td.mipLevelCount = 1;
         td.sampleCount = 1;
         td.format = out.format;
-        td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+        td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst | WGPUTextureUsage_CopySrc;
         out.texture = wgpuDeviceCreateTexture(device, &td);
         uint16_t zero[4] = {0, 0, 0, floatToHalf(1.0f)};
         WGPUTexelCopyTextureInfo dst{}; dst.texture = out.texture; dst.aspect = WGPUTextureAspect_All;
@@ -524,7 +525,7 @@ GpuTexture WgpuContext::loadHdrTexture(const std::filesystem::path& path, std::v
     td.mipLevelCount = out.mipLevels;
     td.sampleCount = 1;
     td.format = out.format;
-    td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+    td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst | WGPUTextureUsage_CopySrc;
     out.texture = wgpuDeviceCreateTexture(device, &td);
 
     std::vector<float> cur(data, data + static_cast<size_t>(w) * h * 4);

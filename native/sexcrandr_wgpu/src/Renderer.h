@@ -10,6 +10,7 @@
 #include "Sieve.h"
 #include "VecMath.h"
 #include "SceneConfig.h"
+#include "CpuTrace.h"
 #include "WgpuContext.h"
 
 #include <filesystem>
@@ -235,6 +236,9 @@ class DeferredRenderer {
     SceneBvh mBvh;
     HeatLayer mHeat;
     LitPart mLit;
+#ifdef SEXCRANDR_CPU_TRACE
+    CpuTrace mCpuTrace;
+#endif
     Sieve mSieve;
     Past mPast;            // the pictures of a moving view before this one
     Past mPastTraced;      // the same of a traced film
