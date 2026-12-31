@@ -238,7 +238,7 @@ RenderSettings settingsFromJson(const Json& s, const Json& schema, const SceneMa
     rs.normalStrength = 1.15f * s.value("relief", 1.0f);
     rs.clearCoatScale = s.value("coat", 1.0f);
     rs.roughnessScale = s.value("rough", 1.0f);
-    rs.bloomAmount = s.value("bloom", true) ? 0.045f : 0.0f;
+    rs.bloomAmount = s.value("bloom", true) ? 1.0f : 0.0f;
 
     const std::string tintHex = s.value("tint", std::string("#ffffff"));
     rs.maskTint = hexToLinear(tintHex);

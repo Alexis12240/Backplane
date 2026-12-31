@@ -129,6 +129,7 @@ class HeatLayer {
         bool below = false;   // it stands under the board
     };
     void setLenses(std::map<std::string, Lens> lenses) { mLenses = std::move(lenses); sceneChanged(); mFresh = false; }
+    const std::map<std::string, Lens>& lenses() const { return mLenses; }
     WGPUBuffer lamps(const WgpuContext& ctx) { mapGroup(ctx); return mLamps; }
 
     // field.wgsl's group, for the pipelines that colour a surface. It is there with or without a simulation.

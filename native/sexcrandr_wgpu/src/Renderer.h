@@ -5,6 +5,7 @@
 #include "GltfLoader.h"
 #include "Heat.h"
 #include "Lit.h"
+#include "Glare.h"
 #include "Past.h"
 #include "Sieve.h"
 #include "VecMath.h"
@@ -78,7 +79,7 @@ struct RenderSettings {
     float normalStrength = 1.0f;
     float clearCoatScale = 1.0f;
     float roughnessScale = 1.0f;
-    float bloomAmount = 0.045f;
+    float bloomAmount = 1.0f;
     float vignette = 0.075f;
     bool hasCustomTint = false;
     Vec3 maskTint{1.0f, 1.0f, 1.0f};
@@ -333,6 +334,9 @@ class DeferredRenderer {
     WGPUBindGroup mAccumBG[2] = {nullptr, nullptr};
     WGPUBindGroup mAovAlbedoAccumBG[2] = {nullptr, nullptr};
     WGPUBindGroup mAovNormalAccumBG[2] = {nullptr, nullptr};
+    Glare mGlare;
+    float mGlareExposure = 0.0f; // of the picture last drawn
+    bool mGlares = true;
     WGPUBindGroup mTonemapBG[2] = {nullptr, nullptr};
     WGPUBindGroup mSlateMatBG = nullptr;
 

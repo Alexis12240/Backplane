@@ -1065,6 +1065,7 @@ void DeferredRenderer::createTargets(const WgpuContext& ctx, uint32_t w, uint32_
     mHeadlessOut = ctx.createRenderTarget(mWidth, mHeight, WGPUTextureFormat_RGBA8Unorm,
                                           WGPUTextureUsage_CopySrc, "headless_out");
 
+    mGlare.resize(ctx, mWidth, mHeight);
     mKept.release();
     mKept = ctx.createRenderTarget(mWidth, mHeight, mDisplayFormat, 0, "kept");
 
@@ -1126,7 +1127,7 @@ void DeferredRenderer::rebuildAccumBindGroups(const WgpuContext& ctx) {
         te[0].binding = 0; te[0].buffer = mPostUbo; te[0].size = sizeof(PostUboData);
         te[1].binding = 1; te[1].sampler = mClampSampler;
         te[2].binding = 2; te[2].textureView = mAccum[i].view;
-        te[3].binding = 3; te[3].textureView = mAccum[1 - i].view;
+        te[3].binding = 3; te[3].textureView = mGlare.view();
         te[4].binding = 4; te[4].textureView = mGBufDepth.view;
         WGPUBindGroupDescriptor tbgd{};
         tbgd.layout = mPostBGL; tbgd.entryCount = 5; tbgd.entries = te;
@@ -1613,6 +1614,31 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     mHidden = (rs.showBoard ? 0u : 7u) | (rs.showComponents ? 0u : 8u) | (rs.showSolder ? 0u : 16u);
     // Upload Stage 2 Path Tracer UBO when ray tracing or path tracing is active
     const bool useRayTracing = (rs.pathtrace || rs.rtIndirect) && mPtPipe && mPtBG0 && mPtBG1;
+    // The part of the picture that has clear bodies in it, in groups of 8 x 8.
+    uint32_t clearAt[4]{};
+    if (clear) {
+        float lo[2] = {1, 1}, hi[2] = {-1, -1};
+        for (const auto& [ref, lens] : mHeat.lenses()) for (int i = 0; i < 8; ++i) {
+            const Vec3 p = model.transformPoint({i & 1 ? lens.hi.x : lens.lo.x, i & 2 ? lens.hi.y : lens.lo.y, i & 4 ? lens.hi.z : lens.lo.z});
+            const float* m = vp.m;
+            const float w = m[3] * p.x + m[7] * p.y + m[11] * p.z + m[15];
+            const float at[2] = {m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12], m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13]};
+            for (int k = 0; k < 2; ++k) {
+                lo[k] = w > 1e-5f ? std::min(lo[k], at[k] / w) : -1.0f;
+                hi[k] = w > 1e-5f ? std::max(hi[k], at[k] / w) : 1.0f;
+            }
+        }
+        const float size[2] = {float(mWidth), float(mHeight)};
+        std::swap(lo[1], hi[1]);
+        lo[1] = -lo[1];
+        hi[1] = -hi[1];
+        for (int k = 0; k < 2; ++k) {
+            const float from = std::clamp((lo[k] * 0.5f + 0.5f) * size[k] - 8.0f, 0.0f, size[k]), to = std::clamp((hi[k] * 0.5f + 0.5f) * size[k] + 8.0f, 0.0f, size[k]);
+            clearAt[k] = uint32_t(from) / 8u;
+            clearAt[2 + k] = to > from ? (uint32_t(std::ceil(to)) + 7u) / 8u - clearAt[k] : 0u;
+        }
+        if (clearAt[2] == 0 || clearAt[3] == 0) clear = false;
+    }
     if (useRayTracing || clear) {
         PathTraceUboData ptu{};
         std::memcpy(ptu.panels, lu.panels, sizeof(lu.panels));
@@ -1621,7 +1647,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
         ptu.studio[0] = std::max(0.02f, boardDiag);
         ptu.studio[1] = envRot;
         ptu.studio[2] = 1.0f;
-        ptu.studio[3] = rs.pathtrace ? 4.0f : 2.0f;
+        ptu.studio[3] = clear ? float(clearAt[0] + clearAt[1] * 4096u) : rs.pathtrace ? 4.0f : 2.0f;
         ptu.lightParams[0] = rs.keyIntensity;
         ptu.lightParams[1] = rs.envIntensity;
         ptu.lightParams[2] = isLight ? 1.0f : 0.0f;
@@ -1780,7 +1806,8 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
         wgpuComputePassEncoderSetBindGroup(cpass, 0, mPtBG0, 0, nullptr);
         wgpuComputePassEncoderSetBindGroup(cpass, 1, clear ? mClearBG1 : mPtBG1, 0, nullptr);
         wgpuComputePassEncoderSetBindGroup(cpass, 2, mHeat.mapGroup(ctx), 0, nullptr);
-        wgpuComputePassEncoderDispatchWorkgroups(cpass, (mWidth + 7u) / 8u, (mHeight + 7u) / 8u, 1u);
+        if (clear) wgpuComputePassEncoderDispatchWorkgroups(cpass, clearAt[2], clearAt[3], 1u);
+        else wgpuComputePassEncoderDispatchWorkgroups(cpass, (mWidth + 7u) / 8u, (mHeight + 7u) / 8u, 1u);
         wgpuComputePassEncoderEnd(cpass);
         wgpuComputePassEncoderRelease(cpass);
         if (clear) lap("clear");
@@ -1833,6 +1860,10 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
                                                    {invVp, steady * Mat4::lookAt(baseEye, cam.targetOffset, up), sampleIdx, inverseMat4(model), mHeat.newPictures()}, mWidth, mHeight));
 
     lap("past");
+    mGlares = rs.bloomAmount > 0.001f;
+    mGlareExposure = rs.exposure;
+    if (mGlares && runTonemap && targetView) mGlare.spread(ctx, enc, mShaderDir, mJoined ? mPast.last() : mAccum[writeAccum].view, rs.exposure);
+    lap("glare");
     // --- Pass 5: Optical Bloom + Blender 5 AgX Tonemap ---
     if (runTonemap && targetView) {
         WGPURenderPassColorAttachment ca{};
@@ -1867,9 +1898,11 @@ void DeferredRenderer::presentAccumulated(const WgpuContext& ctx, WGPUTextureVie
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
     if (mJoined && mPast.last()) {
         WGPUBindGroup shown = postGroup(ctx, mPast.last());
+        if (mGlares) mGlare.spread(ctx, enc, mShaderDir, mPast.last(), mGlareExposure);
         develop(ctx, enc, targetView, shown, part);
         wgpuBindGroupRelease(shown);
     } else {
+        if (mGlares) mGlare.spread(ctx, enc, mShaderDir, mAccum[1 - mAccumIndex].view, mGlareExposure);
         develop(ctx, enc, targetView, mTonemapBG[1 - mAccumIndex], part);
     }
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
@@ -1883,7 +1916,8 @@ WGPUBindGroup DeferredRenderer::postGroup(const WgpuContext& ctx, WGPUTextureVie
     for (uint32_t i = 0; i < 5; ++i) e[i].binding = i;
     e[0].buffer = mPostUbo; e[0].size = sizeof(PostUboData);
     e[1].sampler = mClampSampler;
-    e[2].textureView = e[3].textureView = light;
+    e[2].textureView = light;
+    e[3].textureView = mGlare.view();
     e[4].textureView = mGBufDepth.view;
     WGPUBindGroupDescriptor bgd{};
     bgd.layout = mPostBGL; bgd.entryCount = 5; bgd.entries = e;
@@ -1897,6 +1931,7 @@ void DeferredRenderer::presentSieved(const WgpuContext& ctx, WGPUTextureView tar
     WGPUTextureView clean = mSieve.over(ctx, enc, mShaderDir, mAccum[last].view, mAovAlbedoAccum[last].view,
                                         mAovNormalAccum[last].view, mGBufDepth.view, mWidth, mHeight);
     WGPUBindGroup group = postGroup(ctx, clean);
+    if (mGlares) mGlare.spread(ctx, enc, mShaderDir, clean, mGlareExposure);
     develop(ctx, enc, targetView, group);
     wgpuBindGroupRelease(group);
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
@@ -2170,6 +2205,7 @@ void DeferredRenderer::shutdown() {
     mTopBC.release(); mTopSurf.release(); mTopNorm.release(); mTopLay.release();
     mBotBC.release(); mBotSurf.release(); mBotNorm.release(); mBotLay.release();
     mMatLogoTex.release(); mFloorShadowTex.release(); mHdriTex.release(); mRtIndirect.release();
+    mGlare.release();
     mShadowDepth.release();
     mAbove.release();
     if (mAboveUbo) { wgpuBufferRelease(mAboveUbo); mAboveUbo = nullptr; }

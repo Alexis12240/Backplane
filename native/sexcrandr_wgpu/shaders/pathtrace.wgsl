@@ -1240,18 +1240,20 @@ fn plainLight(s : Surface, V : vec3<f32>) -> vec3<f32> {
 // surface, and its reflections within are left out but for the whole ones. rgb: the light that comes out toward the eye; a: how much of the
 // body on that way is cloud, which deferred_lighting.wgsl lights as a surface.
 @compute @workgroup_size(8, 8, 1)
-fn cs_clear(@builtin(global_invocation_id) gid : vec3<u32>) {
+fn cs_clear(@builtin(global_invocation_id) at : vec3<u32>) {
+    let corner = u32(uPt.studio.w); // in groups, where the clear bodies begin in the picture
+    let gid = at.xy + 8u * vec2<u32>(corner % 4096u, corner / 4096u);
     if (f32(gid.x) >= uPt.screenInfo.x || f32(gid.y) >= uPt.screenInfo.y) { return; }
-    let px = vec2<i32>(gid.xy);
+    let px = vec2<i32>(gid);
     let rt0 = textureLoad(tRT0, px, 0);
     if (rt0.a < 2.0) { return; }
     let depth = textureLoad(tDepth, px, 0);
     if (depth >= 0.99999 || i32(round(textureLoad(tRT3, px, 0).w)) != 3) { return; }
-    let p0 = reconstructWorldPos((vec2<f32>(gid.xy) + vec2<f32>(0.5)) / uPt.screenInfo.xy, depth);
+    let p0 = reconstructWorldPos((vec2<f32>(gid) + vec2<f32>(0.5)) / uPt.screenInfo.xy, depth);
     let V = normalize(uPt.cameraPos.xyz - p0);
     var N0 = normalize(textureLoad(tRT1, px, 0).xyz);
     if (dot(N0, V) < 0.0) { N0 = -N0; }
-    let jitter = fract(52.9829189 * fract(dot(vec2<f32>(gid.xy) + 5.588238 * uPt.screenInfo.z, vec2<f32>(0.06711056, 0.00583715))));
+    let jitter = fract(52.9829189 * fract(dot(vec2<f32>(gid) + 5.588238 * uPt.screenInfo.z, vec2<f32>(0.06711056, 0.00583715))));
 
     var weight = vec3<f32>(1.0 - fresnelDielectric(max(0.001, dot(N0, V)), 1.0 / IOR));
     var light = vec3<f32>(0.0);
