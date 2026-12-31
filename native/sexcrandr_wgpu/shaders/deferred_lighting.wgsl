@@ -570,9 +570,9 @@ fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
 
     // A body one sees into gives back less light than its surface would: some goes through and stays under it. The
     // clearer it is the more. The path tracer follows that light; here it is a share, set by comparing the two.
-    var body = select(1.0, mix(0.72, 0.36, smoothstep(2.0, 40.0, rt0.a - 2.0)), rt0.a > 2.0);
+    var body = select(1.0, mix(0.72, 0.36, smoothstep(2.0, 40.0, rt0.a % 100.0 - 2.0)), rt0.a > 2.0);
     var through = vec3<f32>(0.0);
-    if (uLight.past.z > 0.5 && rt0.a > 2.0 && i32(round(rt3.w)) == 3) {
+    if (uLight.past.z > 0.5 && rt0.a > 2.0 && rt0.a < 100.0 && i32(round(rt3.w)) == 3) {
         let inside = textureLoad(tRtGI, px, 0);
         through = inside.rgb;
         body = 0.64 * inside.a;
