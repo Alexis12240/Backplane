@@ -1293,8 +1293,8 @@ void DeferredRenderer::overlays(const WgpuContext& ctx, WGPUCommandEncoder enc, 
                                 WGPUTextureFormat format, WGPUTextureView) {
     mHeat.over(ctx, enc, target, format);
     // Over the heat the body keeps its colour: that one is the temperature's.
-    const uint32_t larger = target == mLarger.view ? mShownLarger : 1;
-    if (!mStill) mLit.over(ctx, enc, target, format, mVertexBuf, mIndexBuf, mWidth * larger, mHeight * larger, !mHeat.active());
+    const float larger = target == mLarger.view ? mShownLarger : 1.0f;
+    if (!mStill) mLit.over(ctx, enc, target, format, mVertexBuf, mIndexBuf, grown(mWidth, larger), grown(mHeight, larger), !mHeat.active());
 }
 
 void DeferredRenderer::cutTo(RenderSettings& rs, Vec3 from, Vec3 to) const {
@@ -1454,7 +1454,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     // A moving view goes on from its pictures before (Past.h), so its samples do not begin again with each.
     const bool joining = rs.realtime && !rs.pathtrace && !rs.rtIndirect;
     // A film larger than what is drawn for it is joined, blurred by the lens and developed at its own size (showLarger).
-    const bool grows = joining && rs.larger > 1;
+    const bool grows = joining && rs.larger > 1.0f;
     mPastNow = grows ? &mPastLarger : &mPast;
     // So does a traced film, or its grain would stand still.
     const bool onward = rs.onward && rs.pathtrace;
@@ -1656,8 +1656,8 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     if (paint) for (int i = 0; i < 3; ++i) fu.deskColor[i] = painted(16 - 8 * i);
     fu.deskColor[3] = boardDiag;
     std::copy_n(mWipe, 4, fu.wipe);
-    fu.fine[0] = 1.0f / float(rs.larger);
-    fu.fine[1] = -std::log2(float(rs.larger));
+    fu.fine[0] = 1.0f / rs.larger;
+    fu.fine[1] = -std::log2(rs.larger);
     wgpuQueueWriteBuffer(ctx.queue, mFrameUbo, 0, &fu, sizeof(fu));
 
     // Upload Lighting UBO
@@ -1783,11 +1783,11 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     pu.coc[3] = onward || grows ? 1.0f : 0.0f;
     if (grows) pu.filterMode = 0.0f;
     wgpuQueueWriteBuffer(ctx.queue, mPostUbo, 0, &pu, sizeof(pu));
-    if ((onward || grows) && runTonemap && rs.larger > 1) { // a film larger than what is traced for it is developed at its own size
-        pu.width *= float(rs.larger);
-        pu.height *= float(rs.larger);
-        pu.coc[0] *= float(rs.larger);
-        pu.coc[1] *= float(rs.larger);
+    if ((onward || grows) && runTonemap && rs.larger > 1.0f) { // a film larger than what is traced for it is developed at its own size
+        pu.width = float(grown(mWidth, rs.larger));
+        pu.height = float(grown(mHeight, rs.larger));
+        pu.coc[0] *= rs.larger;
+        pu.coc[1] *= rs.larger;
         if (pu.coc[0] != 0.0f) pu.coc[3] = 2.0f;
         mPostLarger.assign(reinterpret_cast<const uint8_t*>(&pu), reinterpret_cast<const uint8_t*>(&pu) + sizeof(pu));
     }
@@ -2021,7 +2021,7 @@ void DeferredRenderer::presentAccumulated(const WgpuContext& ctx, WGPUTextureVie
             wgpuBindGroupRelease(group);
         }
         WGPUBindGroup shown = postGroup(ctx, light, lens ? mLens.view : nullptr);
-        if (mGlares) mGlare.spread(ctx, enc, mShaderDir, light, mGlareExposure, targetView == mLarger.view ? mShownLarger : 1);
+        if (mGlares) mGlare.spread(ctx, enc, mShaderDir, light, mGlareExposure, targetView == mLarger.view ? mShownLarger : 1.0f);
         develop(ctx, enc, targetView, shown, part);
         wgpuBindGroupRelease(shown);
     } else {
@@ -2223,16 +2223,16 @@ bool DeferredRenderer::denoiseAccumulated(const WgpuContext& ctx, int* outElapse
 }
 
 // Joins `light` with the pictures of a film before it, `larger` times wider and higher than it is, and develops that.
-void DeferredRenderer::showLarger(const WgpuContext& ctx, Past& past, WGPUTextureView light, const char* way, uint32_t larger) {
+void DeferredRenderer::showLarger(const WgpuContext& ctx, Past& past, WGPUTextureView light, const char* way, float larger) {
     const auto began = std::chrono::steady_clock::now();
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
-    past.join(ctx, enc, mShaderDir, mLinearSampler, light, mGBufDepth.view, mTracedView, mWidth * larger, mHeight * larger, way);
+    past.join(ctx, enc, mShaderDir, mLinearSampler, light, mGBufDepth.view, mTracedView, grown(mWidth, larger), grown(mHeight, larger), way);
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
     wgpuQueueSubmit(ctx.queue, 1, &cb);
     wgpuCommandBufferRelease(cb);
     wgpuCommandEncoderRelease(enc);
-    if (larger > 1) {
-        if (!mLarger.view) mLarger = ctx.createRenderTarget(mWidth * larger, mHeight * larger, WGPUTextureFormat_RGBA8Unorm,
+    if (larger > 1.0f) {
+        if (!mLarger.view) mLarger = ctx.createRenderTarget(grown(mWidth, larger), grown(mHeight, larger), WGPUTextureFormat_RGBA8Unorm,
                                                             WGPUTextureUsage_CopySrc, "larger");
         if (!mLens.view) mLens = ctx.createRenderTarget(mWidth, mHeight, WGPUTextureFormat_RGBA16Float, 0, "lens");
         wgpuQueueWriteBuffer(ctx.queue, mPostUbo, 0, mPostLarger.data(), mPostLarger.size());
@@ -2240,7 +2240,7 @@ void DeferredRenderer::showLarger(const WgpuContext& ctx, Past& past, WGPUTextur
     mCleanShown = true;
     mLargerShown = &past;
     mShownLarger = larger;
-    presentAccumulated(ctx, larger > 1 ? mLarger.view : mHeadlessOut.view);
+    presentAccumulated(ctx, larger > 1.0f ? mLarger.view : mHeadlessOut.view);
     static const bool timed = std::getenv("SEXCRANDR_PROFILE") != nullptr;
     if (timed) {
         wgpuDevicePoll(ctx.device, true, nullptr);

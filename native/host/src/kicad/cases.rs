@@ -93,7 +93,9 @@ pub struct Solved { nets: Vec<(String, Result<(Answer, Option<Field>), String>)>
 
 impl Solved { /** each net with copper to show */ pub(super) fn named(&self) -> Vec<(&str, &Field)> { self.nets.iter().filter_map(|(n, a)| Some((n.as_str(), a.as_ref().ok()?.1.as_ref()?))).collect() } }
 
-pub fn solve(b: &Pcb, case: &Value) -> Solved {
+pub fn solve(b: &Pcb, case: &Value) -> Solved { solve_but(b, case, &Default::default()) }
+/// The same without the nets in `not`: a ground plane takes longer than all the others together.
+pub(super) fn solve_but(b: &Pcb, case: &Value, not: &std::collections::BTreeSet<&str>) -> Solved {
     let mut by: BTreeMap<&str, Vec<(&str, f64)>> = BTreeMap::new();
     for p in list(case, "pads") {
         let of = by.entry(p[1].as_str().unwrap_or("")).or_default();
@@ -103,7 +105,7 @@ pub fn solve(b: &Pcb, case: &Value) -> Solved {
     let mut nets = vec![];
     for (net, mut pads) in by {
         let Some(volts) = case["nets"][net].as_f64() else { continue };
-        if pads.len() < 2 { continue }
+        if pads.len() < 2 || not.contains(net) { continue }
         // the pad the most goes through is the source; what the others take is asked of it, below zero where they give
         pads.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
         let still = pads[0].1.abs() < NONE_A;

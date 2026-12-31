@@ -2,6 +2,8 @@
 #include "NativeDialogs.h"
 #include "Movie.h"
 #include "Outlet.h"
+#include "Live.h"
+#include "Pictures.h"
 #include "Shots.h"
 #include "VecMath.h"
 #include "Renderer.h"
@@ -633,6 +635,7 @@ class Playing {
     static constexpr uint32_t kFinest = 8; // samples of a saved picture
     // A saved film is traced like a finished picture instead of drawn, `samples` new ones a picture (0: as many as suits the computer),
     // unless its script builds the board, for the tracer has it only whole.
+    void live(Live&& circuit) { mLive = std::move(circuit); }
     void trace(int samples) { mTrace = samples > 0 ? uint32_t(samples) : bySoftware() ? 2u : 4u; }
 
     // Says `play began SECONDS` or `play failed WHY`.
@@ -681,6 +684,7 @@ class Playing {
         if (mShots->moment(mAt, before, aspect, cam, rs.flipBack, built)) renderer.forgetPast();
         mFlip = rs.flipBack;
         renderer.build(ctx, built);
+        for (const auto& said : mLive.at(mShots->live(mAt))) handCommand(ctx, renderer, said);
         rs.bakedAO *= built.placed;
         rs.realtime = rs.waits = true;
         rs.pathtrace = rs.useOidn = rs.rtIndirect = false;
@@ -697,12 +701,16 @@ class Playing {
             return end(ctx, renderer, whole && !failed ? "ok" : "failed encoder");
         }
         const bool traced = mTrace && !mShots->builds();
-        // On the processor a large film is put together from pictures of half its width and height (past.wgsl).
+        // On the processor a large film is put together from pictures of half its width and height, or as many times smaller as asked
+        // (past.wgsl).
         static const char* asked = std::getenv("SEXCRANDR_LARGER");
-        const bool half = mWidth % 2 == 0 && mHeight % 2 == 0 && (asked ? *asked == '2' : bySoftware() && mHeight > 1080);
-        rs.larger = half ? 2 : 1;
+        rs.larger = std::clamp(asked ? float(std::atof(asked)) : bySoftware() && mHeight > 1080 ? 2.0f : 1.0f, 1.0f, 3.0f);
+        const auto width = uint32_t(std::lround(float(mWidth) / rs.larger)), height = uint32_t(std::lround(float(mHeight) / rs.larger));
+        rs.larger = float(mHeight) / float(height);
+        if (grown(width, rs.larger) != mWidth) rs.larger = 1.0f; // no such whole size
+        const bool half = rs.larger > 1.0f;
         const uint32_t samples = !bySoftware() ? kFinest : half ? 1 : 2;
-        renderer.resize(ctx, mWidth / rs.larger, mHeight / rs.larger);
+        renderer.resize(ctx, half ? width : mWidth, half ? height : mHeight);
         if (traced) {
             static const bool alone = std::getenv("SEXCRANDR_ALONE") != nullptr; // to compare: nothing from the pictures before
             if (!renderer.renderTraced(ctx, cam, rs, mTrace, alone || !bySoftware(), alone)) return end(ctx, renderer, "failed picture");
@@ -731,6 +739,7 @@ class Playing {
 
   private:
     std::optional<Shots> mShots;
+    Live mLive;
     std::unique_ptr<MovieQueue> mMovie;
     std::filesystem::path mFile, mPart;
     uint32_t mTrace = 0;
@@ -1147,13 +1156,14 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--board-pictures") return drawBoardPictures();
     try {
         // Parse extra Stage 2 flags cleanly alongside standard SceneConfig::parseCli
         bool flagPathtrace = false;
         bool flagRtIndirect = false;
         bool flagOidn = false;
         bool flagServe = false, flagRaw = false, flagWait = false;
-        std::string heatFile, mapFile, heatWay = "1";
+        std::string heatFile, mapFile, liveFile, heatWay = "1";
         bool heatSmoke = true, fullscreen = false;
         std::filesystem::path playFile, saveFile;
         std::string customAssetsDir;
@@ -1170,6 +1180,7 @@ int main(int argc, char** argv) {
             if (a == "--wait") { flagWait = true; continue; }
             if (a == "--heat" && i + 1 < argc) { heatFile = argv[++i]; continue; }
             if (a == "--map" && i + 1 < argc) { mapFile = argv[++i]; continue; }
+            if (a == "--live" && i + 1 < argc) { liveFile = argv[++i]; continue; }
             if (a == "--heat-way" && i + 1 < argc) { heatWay = argv[++i]; continue; }
             if (a == "--no-smoke") { heatSmoke = false; continue; }
             if (a == "--play" && i + 1 < argc) { playFile = std::filesystem::u8path(argv[++i]); continue; }
@@ -1185,7 +1196,7 @@ int main(int argc, char** argv) {
             std::cerr << "Usage: sexcrandr_wgpu --scene <scene.json> [--headless --out out.png] "
                          "[--shot hero|closeup|macro|top|bottom|...] [--width W] [--height H] "
                          "[--samples N] [--pathtrace] [--rt] [--oidn] [--serve [--raw]] [--wait] "
-                         "[--heat film.json [--heat-way 0..1] [--no-smoke]] [--map map.json] "
+                         "[--heat film.json [--heat-way 0..1] [--no-smoke]] [--map map.json [--live live.json]] "
                          "[--play shots.json [--save film.mp4] [--fullscreen]]\n";
             return 1;
         }
@@ -1307,6 +1318,7 @@ int main(int argc, char** argv) {
                 cam.fstop = s.value("aperture", 18.0f);
                 cam.dofEnabled = cli.dof;
                 Playing playing;
+                if (!liveFile.empty()) playing.live(Live::read(std::filesystem::u8path(liveFile)));
                 if (flagPathtrace) playing.trace(cli.samples);
                 if (!playing.begin(renderer, manifest, playFile, saveFile, uint32_t(cli.width), uint32_t(cli.height))) return 6;
                 const RenderSettings rs = settingsFromJson(s, schema, manifest, assetsDir, ctx, renderer);
@@ -1547,6 +1559,8 @@ int main(int argc, char** argv) {
         if (!playFile.empty()) {
             if (fullscreen) SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP);
             s["hud"] = s["inspector"] = false;
+            if (!mapFile.empty()) renderer.heat().show(CopperMap::read(mapFile));
+            if (!liveFile.empty()) playing.live(Live::read(std::filesystem::u8path(liveFile)));
             if (flagPathtrace) playing.trace(cli.samples);
             playing.begin(renderer, manifest, playFile, saveFile, uint32_t(cli.width), uint32_t(cli.height));
         }

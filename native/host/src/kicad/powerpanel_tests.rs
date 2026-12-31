@@ -39,19 +39,21 @@ fn solved(load: f64) -> Value {
     assert_eq!(data("", rows[..2].to_vec(), vec![], vec![], &[], &Value::Null)["badge"], json!({"n": 0, "tone": ""}));
 }
 #[test] fn power_the_panel_offers_what_there_is_to_see_and_asks_for_the_rest() {
-    let pick = |v: &Value| starts(v).as_array().unwrap().iter().map(|s| format!("{} {} {}", s["id"].as_str().unwrap(), s["state"].as_str().unwrap(), s["case"].as_str().or(s["net"].as_str()).or(s["ask"].as_str()).unwrap_or("-"))).collect::<Vec<_>>();
+    let pick = |v: &Value| starts(v, &[]).as_array().unwrap().iter().map(|s| format!("{} {} {}", s["id"].as_str().unwrap(), s["state"].as_str().unwrap(), s["case"].as_str().or(s["net"].as_str()).or(s["ask"].as_str()).unwrap_or("-"))).collect::<Vec<_>>();
     assert_eq!(pick(&json!({"rows": [], "cases": {"rows": []}, "thermal": null})), ["live ask live", "run ask run", "fault ask cases", "voltage ask nets", "current ask nets", "heat ask heat", "film ask heat"]);
     // the nets come before the cases: a net stands in, and the fault says it is on its way
     let mut v = json!({"rows": [{"net": "A", "status": "error"}, {"net": "VCC", "status": "computed"}], "cases": {"rows": [], "working": 2}, "thermal": {"status": "missing_data"}});
-    assert_eq!(pick(&v), ["live working -", "run working -", "fault working -", "voltage ready VCC", "current ready VCC", "heat ask heat", "film ask heat"]);
+    assert_eq!(pick(&v), ["live ask live", "run working -", "fault working -", "voltage ready VCC", "current ready VCC", "heat ask heat", "film ask heat"]);
     v["cases"] = json!({"rows": [{"case": "Fine", "base": true}, {"case": "Open", "past": 0}, {"case": "Short", "past": 3}, {"case": "Reversed", "past": 3}]});
     v["thermal"] = json!({"status": "estimated", "hottest_c": 157.2, "risks": [{"ref": "U3"}]});
     assert_eq!(pick(&v), ["live ask live", "run ask run", "fault ready Short", "voltage ready Fine", "current ready Fine", "heat ready -", "film ready -"]);
-    assert_eq!((&starts(&v)[5]["c"], &starts(&v)[5]["tone"]), (&json!(157.2), &json!("warn")));
+    assert_eq!((&starts(&v, &[])[5]["c"], &starts(&v, &[])[5]["tone"]), (&json!(157.2), &json!("warn")));
     v["cases"]["rows"][3]["run"] = json!({"seconds": 2.0});
     assert_eq!(pick(&v)[1], "run ready Reversed");
-    v["cases"]["rows"][0]["acts"] = json!([{"ref": "SW1", "does": "press"}]);
-    assert_eq!(pick(&v)[0], "live ready Fine");
+    // the parts a hand works are known before any number is: the healthy circuit first
+    let hand = |name: &str, fault: Value| json!({"case": name, "fault": fault, "live": {"acts": [{"ref": "SW1", "does": "press"}]}});
+    let live = starts(&json!({"cases": {"rows": [], "working": 2}}), &[hand("Short", json!(["C1"])), hand("Fine", json!([]))])[0].clone();
+    assert_eq!((&live["state"], &live["case"], &live["acts"][0]["ref"]), (&json!("ready"), &json!("Fine"), &json!("SW1")));
 }
 #[test] fn power_the_published_value_is_bounded() {
     let mut big = solved(0.5);

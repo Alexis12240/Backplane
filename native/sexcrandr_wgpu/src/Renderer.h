@@ -51,6 +51,9 @@ struct CameraState {
     }
 };
 
+// A side of a picture `larger` times as large.
+inline uint32_t grown(uint32_t side, float larger) { return uint32_t(float(side) * larger + 0.5f); }
+
 struct RenderSettings {
     int bgMode = 0;            // 0=dark studio, 1=light studio, 2=KiCad gradient, 3=transparent
     int bgColor = -1;          // 0xRRGGBB the light studio is painted in, or its own grey
@@ -70,7 +73,7 @@ struct RenderSettings {
     bool rtIndirect = false;   // Stage 2 interactive RT bounce/reflections
     bool useOidn = false;      // Stage 2 OIDN final export denoise
     bool onward = false;       // a traced picture that goes on from the ones before it: only by renderTraced
-    uint32_t larger = 1;       // and how many times wider and higher than what is traced for it: 1 or 2, for renderTraced and a realtime picture
+    float larger = 1.0f;       // and how many times wider and higher than what is traced for it, 1 to 3: for renderTraced and a realtime picture
     int looks = 4;             // of such a picture: the samples of a pixel that shows a clear body, for each of the others
 
     float exposure = -0.35f;
@@ -238,10 +241,10 @@ class DeferredRenderer {
     Past mPastLarger;      // and of a drawn one larger than what is drawn for it
     bool mShowLarger = false;
     Past* mPastNow = &mPast; // which of the two that are drawn
-    void showLarger(const WgpuContext& ctx, Past& past, WGPUTextureView light, const char* way, uint32_t larger);
+    void showLarger(const WgpuContext& ctx, Past& past, WGPUTextureView light, const char* way, float larger);
     GpuTexture mClean;     // its last picture, without its grain
     Past* mLargerShown = nullptr;
-    uint32_t mShownLarger = 1; // how many times larger than what is drawn mLarger is
+    float mShownLarger = 1.0f; // how many times larger than what is drawn mLarger is
     bool mCleanShown = false;
     Past::View mTracedView;
     uint32_t mTraced = 0;  // samples of it so far

@@ -17,6 +17,8 @@ class Shots {
 
     float seconds() const { return mSeconds; }
     bool builds() const { return mBuilds; }
+    // Where the simulation that is filmed (Live.h) stands then: it goes on from shot to shot, unless one says `live`.
+    float live(float at) const;
     // The moment `at` seconds in: moves the camera (its lens stays) and says how much of the board is there. True where one shot is
     // cut to another since `before`, so nothing of the picture before is of use.
     bool moment(float at, float before, float aspect, CameraState& cam, bool& flip, Building& built) const;
@@ -31,6 +33,7 @@ class Shots {
     struct Span { float from = -1, to = -1, seen = -1; }; // seconds; from < 0: it is there all along; seen >= 0: above the board from then on
     struct Shot {
         float from, moves, to; // seconds; it stands still after `moves`
+        float live;            // seconds into the simulation as it begins
         bool even, cut, flip;
         std::vector<Pose> path;
     };

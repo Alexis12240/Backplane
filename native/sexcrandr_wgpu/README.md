@@ -104,6 +104,10 @@ A board's heat (the answer of the hub's mgmt.power.film):
   --no-smoke                 # without the smoke over the parts past their limit
 ```
 
+`--board-pictures`, on its own, opens nothing and draws nothing on the card: it is the preparation's helper. It takes a board's layers on
+its input and gives back its colour, surface, relief and layer pictures (`Pictures.cpp`), several times faster than the NumPy sums it stands
+for (`textures.py`, which does them itself without it). A change to one is a change to both: `test/sexcrandr/native_test.py` compares them.
+
 ## Heat film
 
 The desktop's "See how it warms" plays on this renderer. It is told on stdin, in the pane and with `--serve` alike: `heat <file>` shows a film, `heat` takes it away, `way 0..1` moves along it, and `smoke 0|1` turns the smoke off and on. The colours take the place of the surfaces' own before the light comes (`shaders/field.wgsl`, `mapped`), so the light, the shadows and the reflections are the scene's; without a film nothing is mapped and the scene is drawn as before. The colour is a scale: below about 525 °C nothing gives off light one can see. The temperatures are the hub's (`docs/kicad-thermal.md`). The smoke only marks which part passed its limit and when. It predicts nothing, and the film's bar says so.
@@ -138,9 +142,11 @@ A part's run named `REF/cap` in `extras.parts` is the piece of it a hand moves (
 
 The script is `{"shots": [{"seconds", "hold", "ease", "side", "build", "apart", "path": [{"look", "width", "yaw", "pitch", "roll", "height"}]}]}`; the hub's tool `sexcrandr_shots` says what each means (`native/host/src/agents/sexcrandr/shots.rs`). What it names wrongly is refused before anything is drawn.
 
+With `--map MAP.json --live LIVE.json` a circuit is worked while the camera moves: its LEDs dim, its tracks change colour, its knobs turn. The file is `{"hz": 30, "frames": [{"nets": {NAME: volts}, "lights": {REF: 0..1}, "screens", "poses": {REF: [mm down, degrees turned]}}]}` (`src/Live.h`), evenly filled in between two frames. A shot that says `"live": SECONDS` begins there in it; one that does not goes on from the shot before.
+
 The pictures are the moving view's, drawn. With `--pathtrace` a saved film is path traced instead, `--samples` a picture (without it 2 on the processor, 4 on a graphics card): each is denoised and then joined with the ones before it (`fs_traced` in `past.wgsl`), so few are enough. A script that builds the board is drawn all the same: the path tracer has the board only whole. A film is written by a thread of its own while the next picture is made (`src/MovieQueue.cpp`). A layer comes over the board from its left (`wipe` in `gbuffer.wgsl`), and a part stands where `mPartsBuf` puts it, by the reference its vertices carry (`Building` in `src/Renderer.h`).
 
-A film higher than 1080 lines is put together on the processor from pictures of half its size (`RenderSettings::larger`, `fs_larger` and `fs_traced` in `past.wgsl`): each is taken a part of a pixel off the last, so the film has finer detail than any one of them. `SEXCRANDR_LARGER=1` makes every picture at the film's own size, `2` at half of it on a graphics card too. The first pictures after a cut are softer, for they have none before them.
+A film higher than 1080 lines is put together on the processor from pictures of half its size (`RenderSettings::larger`, `fs_larger` and `fs_traced` in `past.wgsl`): each is taken a part of a pixel off the last, so the film has finer detail than any one of them. `SEXCRANDR_LARGER=1` makes every picture at the film's own size; a larger number, up to `3` and not only a whole one, makes them that many times smaller, on a graphics card too. The first pictures after a cut are softer, for they have none before them.
 
 With few samples a picture the lens is not sampled, or edges would jump from one picture to the next: the picture is taken through the middle of the lens and each point spread by its depth afterwards (`lensBlur` in `accum_tonemap.wgsl`). Where that is wide, a film put together from smaller pictures is blurred at their size (`fs_lens`). A traced picture looks four times (`RenderSettings::looks`) into what is clear.
 
