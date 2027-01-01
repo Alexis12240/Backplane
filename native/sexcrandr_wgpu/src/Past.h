@@ -28,6 +28,7 @@ class Past {
     // The last joined picture, if there is one, and where the world stood in it.
     WGPUTextureView last() const { return mKnown ? mLight[mAt].view : nullptr; }
     const Mat4& lastView() const { return mView; }
+    const GpuTexture& picture() const { return mLight[mAt]; }
     // The last joined picture, when it was made elsewhere (CpuFinish.h): four half floats a point.
     void know(const WgpuContext& ctx, const std::vector<uint16_t>& light, uint32_t width, uint32_t height, const Mat4& view);
     // The same, for one that is made in the card: where to put it, and that it is there.

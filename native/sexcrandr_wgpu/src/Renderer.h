@@ -8,6 +8,7 @@
 #include "Glare.h"
 #include "Past.h"
 #include "Steady.h"
+#include "Between.h"
 #include "Sieve.h"
 #include "VecMath.h"
 #include "SceneConfig.h"
@@ -77,6 +78,7 @@ struct RenderSettings {
     bool rtIndirect = false;   // Stage 2 interactive RT bounce/reflections
     bool useOidn = false;      // Stage 2 OIDN final export denoise
     bool together = false;     // its samples look the same way, for a denoiser that puts pictures together by where each looked (Steady.h)
+    bool surfaces = false;     // only its surfaces are drawn: by renderBetween
     bool onward = false;       // a traced picture that goes on from the ones before it: only by renderTraced
     bool film = false;         // a realtime picture that is written, not shown: the whole lens is made of it (lensBlur), and not a sketch
     float larger = 1.0f;       // and how many times wider and higher than what is traced for it, 1 to 3: for renderTraced and a realtime picture
@@ -176,6 +178,12 @@ class DeferredRenderer {
     std::vector<uint8_t> readOffscreen(const WgpuContext& ctx, std::vector<uint8_t> memory = {}) const {
         return ctx.readTextureRGBA8(mHeadlessOut.texture, mWidth, mHeight, std::move(memory));
     }
+
+    // Keeps the last picture of renderTraced, so that ones between it and the one kept before can be made.
+    void keepKey(const WgpuContext& ctx);
+    void forgetKeys() { mBetween.forget(); mPastShown.forget(); }
+    // A picture of the same scene from between where the last two kept were seen, `along` the way from the older, 0 to 1. False: it has to be traced.
+    bool renderBetween(const WgpuContext& ctx, const CameraState& cam, RenderSettings rs, float along);
 
     // Memory for the next such picture: taking as much anew for each costs more than filling it.
     void lend(std::vector<uint8_t> memory) { mLent = std::move(memory); }
@@ -283,6 +291,9 @@ class DeferredRenderer {
     Past::View mTracedView;
     float mTracedEye[3]{};
     Steady mSteady;
+    Between mBetween;
+    Past mPastShown;       // its pictures, joined one with the next as the traced ones are
+    GpuTexture mSum;       // where the one that is made is added up
     uint32_t mLooked = 0;  // pictures of a traced film so far
     float mTaken[2]{}; // the sum of its samples' offsets
     uint32_t mTraced = 0;  // samples of it so far

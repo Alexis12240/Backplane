@@ -68,4 +68,25 @@ std::vector<std::string> Live::at(float at) const {
     return out;
 }
 
+bool Live::between(const std::vector<std::string>& then, const std::vector<std::string>& from, const std::vector<std::string>& to, float along) {
+    if (then == from && then == to) return true;
+    if (then.size() != from.size() || then.size() != to.size()) return false;
+    for (size_t i = 0; i < then.size(); ++i) {
+        if (then[i] == from[i] && then[i] == to[i]) continue;
+        if (then[i].rfind("now ", 0) || from[i].rfind("now ", 0) || to[i].rfind("now ", 0)) return false; // a cap or a shaft that moves
+        const Json c = Json::parse(then[i].substr(4)), a = Json::parse(from[i].substr(4)), b = Json::parse(to[i].substr(4));
+        if (c.value("screens", Json()) != a.value("screens", Json()) || c.value("screens", Json()) != b.value("screens", Json())) return false;
+        for (const auto& [key, most] : {std::pair{"nets", 0.05f}, std::pair{"lights", 0.01f}}) { // volts; of a lamp's full light
+            if (c.contains(key) != a.contains(key) || c.contains(key) != b.contains(key)) return false;
+            if (!c.contains(key)) continue;
+            for (const auto& [name, v] : c[key].items()) {
+                if (!a[key].contains(name) || !b[key].contains(name)) return false;
+                const float x = a[key][name].get<float>(), y = b[key][name].get<float>();
+                if (std::fabs(v.get<float>() - (x + (y - x) * along)) > most) return false;
+            }
+        }
+    }
+    return true;
+}
+
 } // namespace sexcrandr::wgpu_app

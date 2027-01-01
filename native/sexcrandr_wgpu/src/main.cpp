@@ -652,6 +652,8 @@ class Playing {
         }
         mAt = 0.0f;
         mShot = 0;
+        mKey = mNext = -1;
+        renderer.forgetKeys();
         mWidth = width & ~1u; // as an MP4 has them
         mHeight = height & ~1u;
         if (!save.empty()) {
@@ -722,7 +724,35 @@ class Playing {
         renderer.resize(ctx, half ? width : mWidth, half ? height : mHeight);
         if (traced) {
             static const bool alone = std::getenv("SEXCRANDR_ALONE") != nullptr; // to compare: nothing from the pictures before
-            if (!renderer.renderTraced(ctx, cam, rs, mTrace, alone || !mSparing, alone)) return end(ctx, renderer, "failed picture");
+            // One that others are made of is traced as often as half of them would have been: its grain would be in each of them.
+            uint32_t samplesMore = 1;
+            const auto trace = [&] { return renderer.renderTraced(ctx, cam, rs, mTrace * samplesMore, alone || !mSparing, alone); };
+            if (mCut || !mShot) mKey = mNext = -1;
+            const bool still = !alone && !half && !renderer.heat().warms() && !renderer.heat().fading();
+            const auto many = [](int pictures) { return uint32_t(std::clamp(pictures / 2, 1, 4)); };
+            if (mKey >= 0 && mNext < mShot) {
+                mNext = still ? reach(mKey, cam, rs, float(mWidth) / float(mHeight)) : -1;
+                if (mNext > mShot) {
+                    const int now = std::exchange(mShot, mNext);
+                    pose(ctx, renderer, cam, rs, float(mWidth) / float(mHeight), 0.0f);
+                    rs.film = true;
+                    samplesMore = many(mNext - mKey);
+                    if (!trace()) return end(ctx, renderer, "failed picture");
+                    renderer.keepKey(ctx);
+                    mShot = now;
+                    pose(ctx, renderer, cam, rs, float(mWidth) / float(mHeight), 0.0f);
+                    rs.film = true;
+                }
+            }
+            // The one that was traced ahead is made like the ones that lead to it, and so is no other to the eye.
+            if (!(mNext >= mShot && renderer.renderBetween(ctx, cam, rs, float(mShot - mKey) / float(mNext - mKey)))) {
+                samplesMore = still ? many(reach(mShot, cam, rs, float(mWidth) / float(mHeight)) - mShot) : 1;
+                if (!trace()) return end(ctx, renderer, "failed picture");
+                mKey = mShot;
+                mNext = -1;
+                renderer.forgetKeys();
+                if (!half) renderer.keepKey(ctx);
+            } else if (mNext == mShot) mKey = mNext;
         } else {
             // What the mirrors show and the fine detail come from the pictures before: the first after a cut is made a few times over.
             for (int k = mCut ? kFirst : 1; k > 0; --k) {
@@ -736,11 +766,42 @@ class Playing {
         } else {
             if (half) mFetched.begin(ctx, renderer.larger().texture, renderer.larger().width, renderer.larger().height);
             else mFetched.begin(ctx, renderer.offscreen(), mWidth, mHeight);
-            if (mFetched.waiting() > 1 && !fetch(ctx)) return end(ctx, renderer, "failed encoder");
+            return shown(ctx, renderer);
         }
-        ++mShot;
-        if (mShot % kFps == 0) std::cout << "play " << int(100.0f * share()) << std::endl;
-        return true;
+        return said();
+    }
+
+    // How far the next traced picture can be from `key`, so that those between are made out of the two (Between.h), or -1.
+    // Nothing but the camera may move, and that by little: what a mirror shows moves with it.
+    int reach(int key, const CameraState& cam, const RenderSettings& rs, float aspect) const {
+        static const char* asked = std::getenv("SEXCRANDR_BETWEEN"); // 0: each is traced; or the most that are not, one after the other
+        const int most = asked ? std::atoi(asked) : 7;
+        constexpr float kTurn = 0.027f; // of the distance
+        const auto at = [&](int shot, CameraState& c) {
+            Building built;
+            bool flip = rs.flipBack;
+            const float t = float(shot) / float(kFps);
+            return t < mShots->seconds() && !mShots->moment(t, t - 1.0f / float(kFps), aspect, c, flip, built) && flip == rs.flipBack;
+        };
+        const auto eye = [](const CameraState& c) {
+            const float yaw = c.yawDeg * kDeg2Rad, pitch = c.pitchDeg * kDeg2Rad;
+            return c.targetOffset + Vec3{std::cos(pitch) * std::sin(yaw), std::sin(pitch), std::cos(pitch) * std::cos(yaw)} * c.distanceM;
+        };
+        CameraState from = cam, c = cam;
+        at(key, from);
+        std::vector<std::vector<std::string>> circuit{mLive.at(mShots->live(float(key) / float(kFps)))};
+        int far = -1;
+        for (int k = key + 1; k <= key + 1 + most; ++k) {
+            if (!at(k, c)) break;
+            circuit.push_back(mLive.at(mShots->live(float(k) / float(kFps))));
+            bool even = true;
+            for (int i = 1; i < k - key && even; ++i) even = Live::between(circuit[size_t(i)], circuit.front(), circuit.back(), float(i) / float(k - key));
+            if (!even) break;
+            const Vec3 moved = eye(c) - eye(from);
+            if (std::sqrt(dot(moved, moved)) > kTurn * std::min(c.distanceM, from.distanceM)) break;
+            far = k;
+        }
+        return far > key + 1 ? far : -1;
     }
 
     // Whether the film is made the finest way or the sparing one. A card is asked for its first picture the finest way, and then for it again,
@@ -795,8 +856,19 @@ class Playing {
         return mMovie->add(std::move(picture));
     }
 
+    bool said() {
+        ++mShot;
+        if (mShot % kFps == 0) std::cout << "play " << int(100.0f * share()) << std::endl;
+        return true;
+    }
+    bool shown(const WgpuContext& ctx, DeferredRenderer& renderer) {
+        if (mFetched.waiting() > 1 && !fetch(ctx)) return end(ctx, renderer, "failed encoder");
+        return said();
+    }
+
     std::optional<Shots> mShots;
     Fetched mFetched;
+    int mKey = -1, mNext = -1; // pictures: the last that was traced and is written, and one that is traced ahead
     Live mLive;
     std::unique_ptr<MovieQueue> mMovie;
     std::filesystem::path mFile, mPart;

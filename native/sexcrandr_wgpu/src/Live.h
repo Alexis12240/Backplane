@@ -18,6 +18,8 @@ class Live {
     bool any() const { return !mFrames.empty(); }
     // The commands (`now`, `pose`) that put a scene as it was `at` seconds in; before the first and after the last it stands still.
     std::vector<std::string> at(float at) const;
+    // Whether what those say at a moment is as far along between two others as `along`, to the eye: light adds up, so a picture of it is a share of each.
+    static bool between(const std::vector<std::string>& then, const std::vector<std::string>& from, const std::vector<std::string>& to, float along);
 
   private:
     float mHz = 30.0f;

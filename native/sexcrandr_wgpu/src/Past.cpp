@@ -21,7 +21,7 @@ void Past::size(const WgpuContext& ctx, uint32_t width, uint32_t height) {
         for (int i = 0; i < 2; ++i) {
             mLight[i].release();
             mFar[i].release();
-            mLight[i] = ctx.createRenderTarget(width, height, WGPUTextureFormat_RGBA16Float, WGPUTextureUsage_CopyDst, "past_light");
+            mLight[i] = ctx.createRenderTarget(width, height, WGPUTextureFormat_RGBA16Float, WGPUTextureUsage_CopyDst | WGPUTextureUsage_CopySrc, "past_light");
             mFar[i] = ctx.createRenderTarget(width, height, WGPUTextureFormat_RG16Float, 0, "past_far");
         }
         mWidth = width;
