@@ -172,6 +172,17 @@ else()
     target_compile_definitions(sexcrandr_wgpu PRIVATE SEXCRANDR_CPU_TRACE=1)
 endif()
 
+# What finishes a film's picture on the processor itself. Last of the sources, so that nothing of it stands for what others share.
+if(NOT APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    target_sources(sexcrandr_wgpu PRIVATE src/CpuFinish.cpp)
+    target_compile_definitions(sexcrandr_wgpu PRIVATE SEXCRANDR_CPU_FINISH=1)
+    if(MSVC)
+        set_source_files_properties(src/CpuFinish.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/fp:fast")
+    else()
+        set_source_files_properties(src/CpuFinish.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c;-ffp-contract=fast;-fno-math-errno")
+    endif()
+endif()
+
 find_package(PNG 1.6 QUIET)
 if(PNG_FOUND)
     target_link_libraries(sexcrandr_wgpu PRIVATE PNG::PNG)

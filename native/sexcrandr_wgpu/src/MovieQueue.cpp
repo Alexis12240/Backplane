@@ -5,16 +5,21 @@ namespace sexcrandr::wgpu_app {
 MovieQueue::MovieQueue(std::unique_ptr<Movie> movie, size_t bytes) : mMovie(std::move(movie)), mBytes(bytes) {
     mWriter = std::thread([this] {
         for (;;) {
-            std::vector<uint8_t> next;
+            std::future<std::vector<uint8_t>> coming;
             {
                 std::unique_lock lock(mLock);
                 mTurn.wait(lock, [&] { return mEnd || !mWaiting.empty(); });
                 if (mDrop || mWaiting.empty()) return;
-                next = std::move(mWaiting.front());
+                coming = std::move(mWaiting.front());
                 mWaiting.pop_front();
             }
             mTurn.notify_all();
-            if (mMovie->add(next.data())) continue;
+            auto next = coming.get();
+            if (next.size() == mBytes && mMovie->add(next.data())) { // of another size it could not be read back
+                std::lock_guard lock(mLock);
+                mSpent = std::move(next);
+                continue;
+            }
             {
                 std::lock_guard lock(mLock);
                 mFailed = true;
@@ -35,7 +40,13 @@ MovieQueue::~MovieQueue() {
 }
 
 bool MovieQueue::add(std::vector<uint8_t> rgba) {
-    if (rgba.size() != mBytes) return false; // it could not be read back
+    if (rgba.size() != mBytes) return false;
+    std::promise<std::vector<uint8_t>> made;
+    made.set_value(std::move(rgba));
+    return add(made.get_future());
+}
+
+bool MovieQueue::add(std::future<std::vector<uint8_t>> rgba) {
     std::unique_lock lock(mLock);
     mTurn.wait(lock, [&] { return mFailed || mWaiting.size() < 2; });
     if (mFailed) return false;
@@ -43,6 +54,11 @@ bool MovieQueue::add(std::vector<uint8_t> rgba) {
     lock.unlock();
     mTurn.notify_all();
     return true;
+}
+
+std::vector<uint8_t> MovieQueue::spent() {
+    std::lock_guard lock(mLock);
+    return std::move(mSpent);
 }
 
 bool MovieQueue::close() {
