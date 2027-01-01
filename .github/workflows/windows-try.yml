@@ -102,6 +102,18 @@ jobs:
           $py -I -X utf8 test/windows/models/lights.py app "$scene" test/windows/models/leds/map.json lights && r=0 || r=$?
           for f in lights/*.jpg; do echo "PIC ${{ matrix.rays }}-$(basename "$f" .jpg)"; base64 "$f"; echo PICEND; done
           exit $r
+      - name: the renderer by itself, to lay over a folder that a person has, and its films timed, small
+        if: matrix.rays == '1' && needs.parts.outputs.crates == '[]'
+        run: |
+          m=SexyBoard-Motor; mkdir -p $m/app; for f in out/*; do [ "$(basename "$f")" = sexcrandr-venv ] || cp -r "$f" $m/app/; done
+          cp test/windows/try/medir-clips.py $m/; sed 's/$/\r/' "test/windows/try/Medir clips 4K.cmd" > "$m/Medir clips 4K.cmd"; git rev-parse HEAD > $m/VERSION.txt
+          du -sh $m; ls -la $m $m/app; ls $m/app/OpenImageDenoise_device_cuda.dll
+          mkdir -p app/demo medir; cp -r kc/demos/pic_programmer app/demo/; cp $m/medir-clips.py $m/VERSION.txt medir/
+          MEDIR_SEGUNDOS=0.1 MEDIR_TAMANO=640x360 MEDIR_LIMITE=60 timeout 600 app/sexcrandr-venv/Scripts/python.exe -I -X utf8 medir/medir-clips.py "$(cygpath -w "$PWD/app")"
+          grep -q "NO SALIO" medir/resultado-clips-4k.txt && exit 1 || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.rays == '1' && needs.parts.outputs.crates == '[]'
+        with: { name: SexyBoard-Motor, path: SexyBoard-Motor, retention-days: 14 }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: "${{ matrix.rays == '1' && needs.parts.outputs.crates == '[]' && 'renderer-rays' || 'part-renderer' }}", path: out, retention-days: 3 }
   programs:
