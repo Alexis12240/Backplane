@@ -2475,7 +2475,7 @@ bool DeferredRenderer::renderTraced(const WgpuContext& ctx, const CameraState& c
         mClean.height = mHeight;
     }
     resetAccumulation();
-    rs.together = mSteady.may(ctx);
+    rs.together = mSteady.may(ctx, rs.larger > 1.0f);
     for (uint32_t i = 1; i <= samples; ++i) renderSample(ctx, cam, rs, mHeadlessOut.view, i == samples);
     if (rs.together) {
         const auto began = std::chrono::steady_clock::now();

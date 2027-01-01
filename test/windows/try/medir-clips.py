@@ -208,7 +208,7 @@ for n, (name, file, seconds, traced, how) in enumerate((
     ("1. Dibujado", "1-dibujado", SECONDS, False, {}),
     ("2. Trazado", "2-trazado", SECONDS, True, {}),
     ("3. Trazado a mitad de resolucion y armado en 4K", "3-trazado-a-la-mitad", SECONDS, True, {"SEXCRANDR_LARGER": "2"}),
-    ("4. Trazado, con el limpiador de antes", "4-trazado-como-antes", SECONDS, True, {"SEXCRANDR_STEADY": "0"}),
+    ("4. Trazado, con el limpiador nuevo", "4-trazado-limpiador-nuevo", SECONDS, True, {"SEXCRANDR_STEADY": "1"}),
     ("5. Trazado a la mitad, con el limpiador de antes", "5-mitad-como-antes", SECONDS, True, {"SEXCRANDR_LARGER": "2", "SEXCRANDR_STEADY": "0"}),
     ("6. Por etapas: dibujado (mas lento, cada etapa se espera)", "6-etapas-dibujado", 0.2, False, {"SEXCRANDR_PROFILE": "1"}),
     ("7. Por etapas: trazado", "7-etapas-trazado", 0.2, True, {"SEXCRANDR_PROFILE": "1"}),
