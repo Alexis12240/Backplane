@@ -20,6 +20,8 @@ bad = []
 
 
 def refused(name, said):
+    # A Windows without Vulkan says this of each card asked for before Direct3D's own answers.
+    said = [x for x in said if "Adapter request failed: Validation Error" not in x]
     wrong = [x for x in said if any(w in x.lower() for w in ("error", "panick", "invalid", "not supported"))]
     if wrong:
         bad.append(name)
