@@ -116,6 +116,7 @@ struct alignas(16) PostUboData {
     float height;
     float filterMode;
     float coc[4]; // pixel radius = abs(depth * coc.x + coc.y)
+    float shift[4];
 };
 
 } // namespace
@@ -1809,6 +1810,10 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     pu.coc[2] = joining && mPastNow->last() ? 1.0f : 0.0f;
     pu.coc[3] = onward || grows ? 1.0f : 0.0f;
     if (grows) pu.filterMode = 0.0f;
+    if (joining || onward) {
+        pu.shift[0] = jx * float(mWidth) * 0.5f;
+        pu.shift[1] = -jy * float(mHeight) * 0.5f;
+    }
     wgpuQueueWriteBuffer(ctx.queue, mPostUbo, 0, &pu, sizeof(pu));
     if ((onward || grows) && runTonemap && rs.larger > 1.0f) { // a film larger than what is traced for it is developed at its own size
         pu.width = float(grown(mWidth, rs.larger));

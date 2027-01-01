@@ -10,6 +10,7 @@ struct AccumUniforms {
     height      : f32,
     filterMode  : f32, // 0 = native, 1 = realtime, 2 = settled raster
     coc         : vec4<f32>, // z: the picture is joined with the ones before (past.wgsl); w: 1 it is a film's, taken through the middle of the lens, 2 and fs_lens has been over it
+    shift       : vec4<f32>, // xy: the offset the depth was taken with, in its pixels, where the picture has none any more (past.wgsl)
 };
 
 @group(0) @binding(0) var<uniform> uPost : AccumUniforms;
@@ -37,7 +38,9 @@ fn vs_main(@builtin(vertex_index) vid : u32) -> VsOut {
 
 // The depth at a pixel of the picture. A traced film's is larger than what it is made from.
 fn depthAt(px : vec2<i32>) -> f32 {
-    return textureLoad(tDepth, px * vec2<i32>(textureDimensions(tDepth)) / vec2<i32>(vec2<f32>(uPost.width, uPost.height)), 0);
+    let size = vec2<f32>(textureDimensions(tDepth));
+    let at = (vec2<f32>(px) + 0.5) * size / vec2<f32>(uPost.width, uPost.height) - uPost.shift.xy;
+    return textureLoad(tDepth, clamp(vec2<i32>(floor(at)), vec2<i32>(0), vec2<i32>(size) - 1), 0);
 }
 
 // Separable thin-lens preview. The variance of either projected axis of
