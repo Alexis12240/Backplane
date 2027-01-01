@@ -157,7 +157,8 @@ jobs:
           # KiCad's own demo board, at its release tag
           git clone -q --depth 1 --branch 10.0.0 --filter=blob:none --sparse https://gitlab.com/kicad/code/kicad.git kc; git -C kc sparse-checkout set demos/pic_programmer
           mkdir -p $d/demo; cp -r kc/demos/pic_programmer $d/demo/; cp -r test/windows/try/{seed.py,power.json,destellador,destellador.json,boton,boton.json} $d/demo/
-          for f in "Probar Backplane.cmd" LEEME.txt; do sed 's/$/\r/' "test/windows/try/$f" > "SexyBoard-Windows/$f"; done   # Windows' line ends
+          cp test/windows/try/medir-clips.py SexyBoard-Windows/
+          for f in "Probar Backplane.cmd" "Medir clips 4K.cmd" LEEME.txt; do sed 's/$/\r/' "test/windows/try/$f" > "SexyBoard-Windows/$f"; done   # Windows' line ends
           if [ "${{ contains(needs.parts.outputs.rays, '1') }}" = true ]; then   # another way in, should a card draw wrong with its ray tracing cores
             sed 's/^start /set "SEXCRANDR_RAYS=0"\n&/; s/^rem .*/rem Igual que "Probar Backplane", pero SexyRendr no usa los nucleos de trazado de la tarjeta RTX. Es para cuando el 3D se ve raro o se cierra./' "test/windows/try/Probar Backplane.cmd" | sed 's/$/\r/' > "SexyBoard-Windows/Probar sin nucleos RTX.cmd"
           fi
@@ -166,8 +167,6 @@ jobs:
       - name: KiCad, as the person has it
         run: |
           choco install kicad -y --no-progress | tail -3; ls "/c/Program Files/KiCad"
-          from=$(grep -oE 'const FROM: &str = "[^"]+"' native/host/src/kicad/install.rs | cut -d'"' -f2); cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 -o k.zip "https://$from/releases/download/backplane-kicad-v10.99.0-bp.10/backplane-kicad-windows-x86_64-10.99.0-bp.10.zip" && 7z x -y -obp10 k.zip > /dev/null; rm -f k.zip; ls bp10/*; find bp10 -iname "*ngspice*" | head
       - name: it opens
         id: opens
         run: |

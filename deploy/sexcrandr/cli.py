@@ -11,6 +11,24 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 
+def say_why(pcb: Path, kicad: str) -> None:
+    """Of a board that was not prepared: whether a newer KiCad than `kicad` saved it, which that one cannot read. One line for the hub."""
+    import re
+    import subprocess
+
+    try:
+        with pcb.open("rb") as f:
+            head = f.read(4096)
+        made = re.search(rb'\(generator_version\s+"(\d+)\.(\d+)[^"]*"\)', head)
+        here = subprocess.run([kicad, "version"], capture_output=True, text=True, timeout=30).stdout.strip()
+        mine = re.match(r"(\d+)\.(\d+)", here)
+        if made and mine and tuple(map(int, made.groups())) > tuple(map(int, mine.groups())):
+            by = b".".join(made.groups()).decode()
+            print("SEXCRANDR_WHY:" + json.dumps({"why": "newer", "board": by, "kicad": here}), file=sys.stderr, flush=True)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="sexcrandr-prep")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -52,7 +70,15 @@ def main() -> int:
         fab = pcb.with_suffix(".fab.json")
         inputs[str(fab)] = file_stamp(fab, regular_only=True)
         inputs.update({str(p): file_stamp(p) for p in model_paths(pcb, pcb.read_bytes())})
-        res = prepare_scene(cache, pcb=str(pcb), force=args.force)
+        try:
+            res = prepare_scene(cache, pcb=str(pcb), force=args.force)
+        except Exception as e:
+            said = getattr(e, "stderr", None)
+            if said:  # of a program that it ran
+                print(said.decode("utf-8", "replace") if isinstance(said, bytes) else said, file=sys.stderr)
+            if kicad:
+                say_why(pcb, kicad)
+            raise
         scene_json = Path(res["scene_json"]).resolve()
         meta = res
         print(

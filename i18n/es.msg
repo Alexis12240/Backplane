@@ -7497,6 +7497,7 @@ sexcrandr.saved = Guardado
 sexcrandr.studio = Estudio
 sexcrandr.starting = Iniciando la preparación de la escena de SexyRendr…
 sexcrandr.failed = No se pudo iniciar SexyRendr
+sexcrandr.newer = Se guardó con KiCad {board} y el KiCad {kicad} de aquí no puede leerla
 sexcrandr.ready = Ventana del estudio lista
 sexcrandr.step = Paso {step} de {total} · {seconds} s
 sexcrandr.open = Abrir la placa en el estudio 3D fotorrealista de SexyRendr

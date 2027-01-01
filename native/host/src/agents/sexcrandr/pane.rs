@@ -72,7 +72,7 @@ pub(crate) fn scene_later(hub: &Arc<Hub>, client: u64, id: &Value, p: &Value) {
                     Ok(result) => json!({"t":"reply","id":id,"ok":true,"result":result}),
                     Err(e) => {
                         eprintln!("SexyRendr scene failed: {e:#}");
-                        json!({"t":"reply","id":id,"ok":false,"error":e.to_string()})
+                        json!({"t":"reply","id":id,"ok":false,"error":e.to_string(),"why":runtime::Newer::said(&e)})
                     }
                 }]
             });

@@ -244,6 +244,30 @@ pub fn parse_stage_line(line: &str) -> Option<(u32, u32, String)> {
     Some((step, total, msg.trim().to_string()))
 }
 
+/// Why a board was not prepared, where the preparation can tell (`SEXCRANDR_WHY:{json}`, deploy/sexcrandr/cli.py): an older KiCad than the one that saved it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Newer {
+    pub board: String,
+    pub kicad: String,
+}
+impl std::fmt::Display for Newer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "The board was saved with KiCad {}, and KiCad {} here cannot read it", self.board, self.kicad)
+    }
+}
+impl std::error::Error for Newer {}
+impl Newer {
+    /// What a window is told of a failure, to say it in its own words; null where the reason is not this one.
+    pub fn said(e: &anyhow::Error) -> Value {
+        e.downcast_ref::<Newer>().map_or(Value::Null, |n| serde_json::json!({"why": "newer", "board": n.board, "kicad": n.kicad}))
+    }
+}
+
+pub fn parse_why_line(line: &str) -> Option<Newer> {
+    let v: Value = serde_json::from_str(line.trim().strip_prefix("SEXCRANDR_WHY:")?).ok()?;
+    (v["why"] == "newer").then(|| Newer { board: v["board"].as_str().unwrap_or_default().into(), kicad: v["kicad"].as_str().unwrap_or_default().into() })
+}
+
 #[path = "scene_cache.rs"]
 mod scene_cache;
 pub(crate) use scene_cache::current as scene_revision;
@@ -411,13 +435,15 @@ async fn prepare_once(
     });
 
     let mut stderr_lines = BufReader::new(stderr_pipe).lines();
-    let mut stderr_all = String::new();
+    let (mut stderr_all, mut why) = (String::new(), None);
     let (begun, mut steps) = (std::time::Instant::now(), String::new());
     let status = timeout(Duration::from_secs(300), async {
         while let Ok(Some(line)) = stderr_lines.next_line().await {
             if let Some((step, total, msg)) = parse_stage_line(&line) {
                 steps.push_str(&format!(", step {step} at {:.1} s", begun.elapsed().as_secs_f32()));
                 on_stage(step, total, msg);
+            } else if let Some(newer) = parse_why_line(&line) {
+                why = Some(newer);
             } else {
                 if !stderr_all.is_empty() {
                     stderr_all.push('\n');
@@ -431,6 +457,9 @@ async fn prepare_once(
     .context("SexyRendr scene preparation timed out after 300s")??;
 
     let stdout = stdout_task.await.unwrap_or_default();
+    if let Some(newer) = why.filter(|_| !status.success()) {
+        return Err(newer.into());
+    }
     ensure!(
         status.success(),
         "SexyRendr scene preparation failed ({}): {}",
