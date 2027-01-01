@@ -1,5 +1,9 @@
 #include "Movie.h"
 
+#include <chrono>
+#include <cstdlib>
+#include <iostream>
+
 namespace sexcrandr::wgpu_app {
 
 MovieQueue::MovieQueue(std::unique_ptr<Movie> movie, size_t bytes) : mMovie(std::move(movie)), mBytes(bytes) {
@@ -15,7 +19,11 @@ MovieQueue::MovieQueue(std::unique_ptr<Movie> movie, size_t bytes) : mMovie(std:
             }
             mTurn.notify_all();
             auto next = coming.get();
-            if (next.size() == mBytes && mMovie->add(next.data())) { // of another size it could not be read back
+            const auto began = std::chrono::steady_clock::now();
+            const bool written = next.size() == mBytes && mMovie->add(next.data()); // of another size it could not be read back
+            static const bool timed = std::getenv("SEXCRANDR_PROFILE") != nullptr;
+            if (timed) std::cout << "pass write " + std::to_string(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count()) + "\n" << std::flush;
+            if (written) {
                 std::lock_guard lock(mLock);
                 mSpent = std::move(next);
                 continue;

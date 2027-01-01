@@ -20,6 +20,9 @@ sed -i.bak 's/^pub mod conv;/pub mod conv;\nmod rays;/' "$SRC/src/lib.rs"
 sed -i.bak -e 's/experimental_features: wgt::ExperimentalFeatures::disabled()/experimental_features: unsafe { wgt::ExperimentalFeatures::enabled() }/' \
   -e 's/required_limits: match unsafe { des.requiredLimits.as_ref() } {/required_limits: crate::rays::limits(map_features(make_slice(des.requiredFeatures, des.requiredFeatureCount)), match unsafe { des.requiredLimits.as_ref() } {/' \
   -e '/None => base_limits,/{n;s/},/}),/;}' "$SRC/src/conv.rs"
+# for the memory it shares; wgpu-hal has this very one already, so that no version changes
+printf '\n[target."cfg(any(windows, target_os = \\"linux\\"))".dependencies]\nash = { version = "0.38", default-features = false }\n' >> "$SRC/Cargo.toml"
+sed -i.bak '/^name = "wgpu-native"$/,/^]$/s/^dependencies = \[$/dependencies = [\n "ash",/' "$SRC/Cargo.lock"
 grep -q 'ExperimentalFeatures::enabled' "$SRC/src/conv.rs" && grep -q 'rays::limits' "$SRC/src/conv.rs" && grep -q '^mod rays' "$SRC/src/lib.rs" ||
   { echo "build-wgpu-rays: the source has changed" >&2; exit 1; }
 (cd "$SRC" && CARGO_TARGET_DIR="${WGPU_RAYS_TARGET:-$WORK/target}" cargo build --release --locked ${JOBS:+-j "$JOBS"})

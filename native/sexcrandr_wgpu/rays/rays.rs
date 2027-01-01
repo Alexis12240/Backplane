@@ -189,3 +189,122 @@ pub unsafe extern "C" fn bpRaysBindGroup(
     }
     Arc::into_raw(Arc::new(WGPUBindGroupImpl { context: device.context.clone(), id }))
 }
+
+/// A buffer of the card's own memory that another library on the same card can have too, as `bpSharedCreate` gives it.
+#[cfg(any(windows, target_os = "linux"))]
+mod shared {
+    use super::*;
+    use ash::vk;
+
+    #[cfg(windows)]
+    const KIND: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32;
+    #[cfg(not(windows))]
+    const KIND: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
+
+    unsafe fn make(
+        device: &hal::vulkan::Device,
+        size: u64,
+        card: *mut u8,
+    ) -> Result<(hal::vulkan::Buffer, isize), String> {
+        let raw = device.raw_device();
+        let instance = device.shared_instance().raw_instance();
+        let said = |what: &str, why: vk::Result| format!("{what}: {why}");
+        #[cfg(windows)]
+        let needed = ash::khr::external_memory_win32::NAME;
+        #[cfg(not(windows))]
+        let needed = ash::khr::external_memory_fd::NAME;
+        if !device.enabled_device_extensions().contains(&needed) {
+            return Err("the driver does not share memory".into());
+        }
+        let mut id = vk::PhysicalDeviceIDProperties::default();
+        let mut all = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
+        instance.get_physical_device_properties2(device.raw_physical_device(), &mut all);
+        std::ptr::copy_nonoverlapping(id.device_uuid.as_ptr(), card, 16);
+
+        let mut outside = vk::ExternalMemoryBufferCreateInfo::default().handle_types(KIND);
+        let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        let info = vk::BufferCreateInfo::default().size(size).usage(usage).push_next(&mut outside);
+        let buffer = raw.create_buffer(&info, None).map_err(|e| said("buffer", e))?;
+        let wants = raw.get_buffer_memory_requirements(buffer);
+        let kinds = instance.get_physical_device_memory_properties(device.raw_physical_device());
+        let kind = (0..kinds.memory_type_count).find(|&i| {
+            wants.memory_type_bits & (1 << i) != 0
+                && kinds.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        });
+        let Some(kind) = kind else {
+            raw.destroy_buffer(buffer, None);
+            return Err("no memory of the card's own".into());
+        };
+        let mut given = vk::ExportMemoryAllocateInfo::default().handle_types(KIND);
+        let info = vk::MemoryAllocateInfo::default().allocation_size(wants.size).memory_type_index(kind).push_next(&mut given);
+        let memory = match raw.allocate_memory(&info, None) {
+            Ok(memory) => memory,
+            Err(e) => {
+                raw.destroy_buffer(buffer, None);
+                return Err(said("memory", e));
+            }
+        };
+        #[cfg(windows)]
+        let handle = ash::khr::external_memory_win32::Device::new(instance, raw)
+            .get_memory_win32_handle(&vk::MemoryGetWin32HandleInfoKHR::default().memory(memory).handle_type(KIND))
+            .map(|h| h as isize);
+        #[cfg(not(windows))]
+        let handle = ash::khr::external_memory_fd::Device::new(instance, raw)
+            .get_memory_fd(&vk::MemoryGetFdInfoKHR::default().memory(memory).handle_type(KIND))
+            .map(|h| h as isize);
+        match raw.bind_buffer_memory(buffer, memory, 0).and(handle) {
+            Ok(handle) => Ok((hal::vulkan::Buffer::from_raw_managed(buffer, memory, 0, size), handle)),
+            Err(e) => {
+                raw.destroy_buffer(buffer, None);
+                raw.free_memory(memory, None);
+                Err(said("handle", e))
+            }
+        }
+    }
+
+    pub(super) unsafe fn create(device: native::WGPUDevice, size: u64, handle: *mut isize, card: *mut u8) -> native::WGPUBuffer {
+        let device = device.as_ref().expect("invalid device");
+        let context = &device.context;
+        let made = match context.device_as_hal::<hal::vulkan::Api>(device.id) {
+            Some(raw) => make(&raw, size, card),
+            None => Err("not through Vulkan".into()),
+        };
+        let (buffer, out) = match made {
+            Ok(made) => made,
+            Err(why) => {
+                eprintln!("[shared] {why}");
+                return std::ptr::null();
+            }
+        };
+        let desc = wgt::BufferDescriptor {
+            label: None,
+            size,
+            usage: wgt::BufferUsages::COPY_SRC | wgt::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        };
+        let (id, failed) = context.create_buffer_from_hal::<hal::vulkan::Api>(buffer, device.id, &desc, None);
+        *handle = out;
+        if let Some(why) = failed {
+            eprintln!("[shared] {why:?}");
+        }
+        Arc::into_raw(Arc::new(WGPUBufferImpl {
+            context: context.clone(),
+            id,
+            error_sink: device.error_sink.clone(),
+            data: BufferData { usage: native::WGPUBufferUsage_CopySrc | native::WGPUBufferUsage_CopyDst, size },
+        }))
+    }
+}
+
+/// `size` bytes for copies, with a handle to them for another library (an NT handle, which stays the caller's to close, or a file descriptor)
+/// and the card's 16 byte UUID. Null, and why on stderr, where there is no such thing.
+#[no_mangle]
+pub unsafe extern "C" fn bpSharedCreate(device: native::WGPUDevice, size: u64, handle: *mut isize, card: *mut u8) -> native::WGPUBuffer {
+    #[cfg(any(windows, target_os = "linux"))]
+    return shared::create(device, size, handle, card);
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (device, size, handle, card);
+        std::ptr::null()
+    }
+}

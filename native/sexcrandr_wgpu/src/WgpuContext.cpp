@@ -9,6 +9,12 @@
 #include <OpenImageDenoise/oidn.hpp>
 #endif
 
+#if defined(SEXCRANDR_RAYS) && defined(__linux__)
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 #include <SDL.h>
 #include <SDL_syswm.h>
 #ifdef None
@@ -616,6 +622,67 @@ WGPUBuffer WgpuContext::createBuffer(const void* data, size_t sizeBytes, WGPUBuf
     return buf;
 }
 
+void Fetched::begin(const WgpuContext& ctx, WGPUTexture from, uint32_t w, uint32_t h) {
+    mDevice = ctx.device;
+    Slot& s = mSlots[(mFirst + mWaiting) % kMost];
+    const uint32_t pitch = (w * 4 + 255u) & ~255u;
+    s.w = w;
+    s.h = h;
+    s.done = s.ok = false;
+    if (s.bytes != size_t(pitch) * h) {
+        if (s.buffer) wgpuBufferRelease(s.buffer);
+        s.bytes = size_t(pitch) * h;
+        WGPUBufferDescriptor bd{};
+        bd.size = s.bytes;
+        bd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+        s.buffer = wgpuDeviceCreateBuffer(ctx.device, &bd);
+    }
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
+    WGPUTexelCopyTextureInfo src{};
+    src.texture = from;
+    src.aspect = WGPUTextureAspect_All;
+    WGPUTexelCopyBufferInfo dst{};
+    dst.buffer = s.buffer;
+    dst.layout = {0, pitch, h};
+    const WGPUExtent3D ext{w, h, 1};
+    wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &ext);
+    WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
+    s.turn = wgpuQueueSubmitForIndex(ctx.queue, 1, &cb);
+    wgpuCommandBufferRelease(cb);
+    wgpuCommandEncoderRelease(enc);
+    WGPUBufferMapCallbackInfo how{};
+    how.mode = WGPUCallbackMode_AllowSpontaneous;
+    how.callback = [](WGPUMapAsyncStatus st, WGPUStringView, void* to, void*) {
+        static_cast<Slot*>(to)->ok = st == WGPUMapAsyncStatus_Success;
+        static_cast<Slot*>(to)->done = true;
+    };
+    how.userdata1 = &s;
+    wgpuBufferMapAsync(s.buffer, WGPUMapMode_Read, 0, s.bytes, how);
+    ++mWaiting;
+}
+
+void Fetched::take(const WgpuContext& ctx, std::vector<uint8_t>& to) {
+    if (!mWaiting) { to.clear(); return; }
+    Slot& s = mSlots[mFirst];
+    mFirst = (mFirst + 1) % kMost;
+    --mWaiting;
+    while (!s.done) wgpuDevicePoll(ctx.device, true, &s.turn); // for this one only: what was sent after it goes on
+    if (!s.ok) { to.clear(); return; }
+    to.resize(size_t(s.w) * s.h * 4);
+    const auto* mapped = static_cast<const uint8_t*>(wgpuBufferGetConstMappedRange(s.buffer, 0, s.bytes));
+    for (uint32_t y = 0; y < s.h; ++y) std::memcpy(&to[size_t(y) * s.w * 4], mapped + size_t(y) * (s.bytes / s.h), s.w * 4);
+    wgpuBufferUnmap(s.buffer);
+}
+
+void Fetched::forget() {
+    for (; mWaiting; --mWaiting, mFirst = (mFirst + 1) % kMost)
+        while (!mSlots[mFirst].done) wgpuDevicePoll(mDevice, true, nullptr);
+    for (Slot& s : mSlots) {
+        if (s.buffer) wgpuBufferRelease(s.buffer);
+        s = {};
+    }
+}
+
 std::vector<uint8_t> WgpuContext::readTextureRGBA8(WGPUTexture tex, uint32_t w, uint32_t h, bool screen) const {
     const uint32_t bytesPerRow = ((w * 4) + 255u) & ~255u;
     const size_t totalBytes = static_cast<size_t>(bytesPerRow) * h;
@@ -841,10 +908,215 @@ bool WgpuContext::look(const std::vector<const GpuTexture*>& at, const std::func
     return true;
 }
 
+#if defined(SEXCRANDR_HAS_OIDN) && defined(SEXCRANDR_RAYS) && !defined(__APPLE__)
+namespace {
+
+// The denoiser at work in the card's own memory: where the library that draws and the one that cleans are on the same card, the pictures need not
+// cross to the processor's memory and back, which for one of 4K is 900 MB.
+class OnCard {
+  public:
+    bool clean(const WgpuContext& ctx, const std::array<WGPUTexture, 3>& from, WGPUTexture to, uint32_t w, uint32_t h, oidn::Quality quality) {
+        if (mNot) return false;
+        try {
+            if (const char* why = tried(ctx, from, to, w, h, quality)) {
+                std::cerr << "[sexcrandr_wgpu] Denoising by way of the processor's memory: " << why << std::endl;
+                mNot = true;
+            }
+        } catch (...) {
+            mNot = true;
+        }
+        if (mNot) forget();
+        return !mNot;
+    }
+
+  private:
+    bool mNot = false, mSure = false;
+    WGPUBuffer mBuffer = nullptr;
+    oidn::DeviceRef mDev;
+    oidn::BufferRef mSame; // mBuffer, as the denoiser has it
+    oidn::FilterRef mFilter;
+    uint32_t mWidth = 0, mHeight = 0;
+    oidn::Quality mQuality = oidn::Quality::Default;
+    void* mSeen = nullptr; // for a test without a card (SEXCRANDR_SHARED=1)
+    size_t mBytes = 0, mSeenBytes = 0;
+
+    void forget() {
+        mFilter = {};
+        mSame = {};
+        mDev = {};
+#ifndef _WIN32
+        if (mSeen) munmap(mSeen, mSeenBytes);
+        mSeen = nullptr;
+#endif
+        if (mBuffer) wgpuBufferRelease(mBuffer);
+        mBuffer = nullptr;
+        mWidth = mHeight = 0;
+        mSure = false;
+    }
+
+    const char* failed() {
+        const char* why = nullptr;
+        if (mDev.getError(why) == oidn::Error::None) return nullptr;
+        std::cerr << "[OIDN] " << (why ? why : "unknown") << std::endl;
+        return "the denoiser would not";
+    }
+
+    static void send(const WgpuContext& ctx, WGPUCommandEncoder enc) {
+        WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
+        wgpuQueueSubmit(ctx.queue, 1, &cb);
+        wgpuCommandBufferRelease(cb);
+        wgpuCommandEncoderRelease(enc);
+    }
+
+    // Whether what the renderer has at some places of the buffer is what the denoiser has there.
+    bool same(const WgpuContext& ctx, size_t at, size_t bytes) {
+        constexpr size_t kPiece = 4096;
+        constexpr int kPieces = 8;
+        WGPUBufferDescriptor bd{};
+        bd.size = kPiece * kPieces;
+        bd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+        WGPUBuffer seen = wgpuDeviceCreateBuffer(ctx.device, &bd);
+        WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
+        std::vector<uint8_t> theirs(size_t(bd.size));
+        for (int i = 0; i < kPieces; ++i) {
+            const size_t place = at + (bytes - kPiece) / kPieces * size_t(i) / kPiece * kPiece;
+            wgpuCommandEncoderCopyBufferToBuffer(enc, mBuffer, place, seen, kPiece * size_t(i), kPiece);
+            mSame.read(place, kPiece, theirs.data() + kPiece * size_t(i));
+        }
+        send(ctx, enc);
+        struct Wait { bool done = false, ok = false; } wait;
+        WGPUBufferMapCallbackInfo cb{};
+        cb.mode = WGPUCallbackMode_AllowSpontaneous;
+        cb.callback = [](WGPUMapAsyncStatus st, WGPUStringView, void* to, void*) {
+            *static_cast<Wait*>(to) = {true, st == WGPUMapAsyncStatus_Success};
+        };
+        cb.userdata1 = &wait;
+        wgpuBufferMapAsync(seen, WGPUMapMode_Read, 0, size_t(bd.size), cb);
+        while (!wait.done) wgpuDevicePoll(ctx.device, true, nullptr);
+        const void* ours = wait.ok ? wgpuBufferGetConstMappedRange(seen, 0, size_t(bd.size)) : nullptr;
+        const bool equal = ours && std::memcmp(ours, theirs.data(), theirs.size()) == 0;
+        wgpuBufferRelease(seen);
+        return equal;
+    }
+
+    // Null when it is done, or why it can not be.
+    const char* tried(const WgpuContext& ctx, const std::array<WGPUTexture, 3>& from, WGPUTexture to, uint32_t w, uint32_t h, oidn::Quality quality) {
+        static const char* asked = std::getenv("SEXCRANDR_SHARED");
+        const bool test = asked && *asked == '1';
+        if (asked && *asked == '0') return "as SEXCRANDR_SHARED says";
+        if (ctx.software && !test) return "there is no card";
+        const uint32_t row = (w * 16 + 255u) & ~255u, rowOut = (w * 8 + 255u) & ~255u;
+        const size_t one = size_t(row) * h, all = one * from.size(), clean = size_t(rowOut) * h;
+        if (w != mWidth || h != mHeight) {
+            forget();
+            wgpuDevicePoll(ctx.device, true, nullptr);
+            constexpr size_t kWhole = size_t(2) << 20; // so that the card gives just as much as it is asked for
+            mBytes = (all + clean + kWhole - 1) / kWhole * kWhole;
+            intptr_t handle = 0;
+            oidn::UUID card{};
+            mBuffer = bpSharedCreate(ctx.device, mBytes, &handle, card.bytes);
+            if (!mBuffer) return "the card shares none";
+#ifdef _WIN32
+            struct Close { HANDLE h; ~Close() { CloseHandle(h); } } close{reinterpret_cast<HANDLE>(handle)};
+            constexpr auto kKind = oidn::ExternalMemoryTypeFlag::OpaqueWin32;
+#else
+            constexpr auto kKind = oidn::ExternalMemoryTypeFlag::OpaqueFD;
+#endif
+            mDev = test ? oidn::newDevice(oidn::DeviceType::CPU) : oidn::newDevice(card);
+            if (!mDev || failed()) return "the denoiser does not know this card";
+            mDev.commit();
+            if (failed()) return "the denoiser does not run on this card";
+#ifndef _WIN32
+            if (test) {
+                struct stat file{};
+                fstat(int(handle), &file);
+                mSeenBytes = size_t(file.st_size);
+                mSeen = mmap(nullptr, mSeenBytes, PROT_READ | PROT_WRITE, MAP_SHARED, int(handle), 0);
+                ::close(int(handle));
+                if (mSeen == MAP_FAILED) mSeen = nullptr;
+                // Mesa's own renderer begins such a file with its size and where in it the memory is.
+                size_t head[2] = {};
+                if (mSeen) std::memcpy(head, mSeen, sizeof head);
+                if (!mSeen || head[1] + mBytes > mSeenBytes) return "the test's memory is not to be seen";
+                mSame = mDev.newBuffer(static_cast<uint8_t*>(mSeen) + head[1], mBytes);
+            } else
+#endif
+            {
+                if (!(mDev.get<oidn::ExternalMemoryTypeFlags>("externalMemoryTypes") & kKind)) return "the denoiser shares none on this card";
+#ifdef _WIN32
+                mSame = mDev.newBuffer(kKind, close.h, nullptr, mBytes);
+#else
+                mSame = mDev.newBuffer(kKind, int(handle), mBytes); // which has the descriptor from here on
+#endif
+            }
+            if (!mSame || failed()) return "the denoiser would not have the card's memory";
+            std::vector<uint8_t> opaque(clean, 0);
+            for (size_t i = 6; i < clean; i += 8) opaque[i + 1] = 0x3c; // the denoiser leaves the fourth number as it is
+            mSame.write(all, clean, opaque.data());
+            mWidth = w;
+            mHeight = h;
+        }
+        if (!mFilter || quality != mQuality) {
+            mFilter = mDev.newFilter("RT");
+            const char* names[] = {"color", "albedo", "normal"};
+            for (size_t i = 0; i < from.size(); ++i) mFilter.setImage(names[i], mSame, oidn::Format::Float3, w, h, one * i, 16, row);
+            mFilter.setImage("output", mSame, oidn::Format::Half3, w, h, all, 8, rowOut);
+            mFilter.set("hdr", true);
+            mFilter.set("cleanAux", true);
+            mFilter.set("quality", quality);
+            mFilter.commit();
+            if (const char* why = failed()) return why;
+            mQuality = quality;
+        }
+        const WGPUExtent3D ext{w, h, 1};
+        const auto place = [&](size_t at, uint32_t pitch) {
+            WGPUTexelCopyBufferInfo b{};
+            b.buffer = mBuffer;
+            b.layout = {at, pitch, h};
+            return b;
+        };
+        const auto picture = [](WGPUTexture t) {
+            WGPUTexelCopyTextureInfo i{};
+            i.texture = t;
+            i.aspect = WGPUTextureAspect_All;
+            return i;
+        };
+        WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
+        for (size_t i = 0; i < from.size(); ++i) {
+            const auto src = picture(from[i]);
+            const auto dst = place(one * i, row);
+            wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &ext);
+        }
+        send(ctx, enc);
+        wgpuDevicePoll(ctx.device, true, nullptr); // the denoiser begins when the card has ended
+        if (!mSure && !same(ctx, 0, all)) return "what is drawn does not get to the denoiser";
+        mFilter.execute();
+        if (const char* why = failed()) return why;
+        if (!mSure && !same(ctx, all, clean)) return "what is denoised does not come back";
+        if (!mSure) std::cerr << "[sexcrandr_wgpu] Denoising in the card's own memory" << std::endl;
+        mSure = true;
+        enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
+        const auto src = place(all, rowOut);
+        const auto dst = picture(to);
+        wgpuCommandEncoderCopyBufferToTexture(enc, &src, &dst, &ext);
+        send(ctx, enc);
+        return nullptr;
+    }
+};
+
+} // namespace
+#endif
+
 bool WgpuContext::denoiseInto(const std::array<WGPUTexture, 3>& from, WGPUTexture to, uint32_t w, uint32_t h, bool finest) const {
 #ifdef SEXCRANDR_HAS_OIDN
 #ifndef _WIN32
     setenv("HWLOC_HIDE_ERRORS", "2", 0);
+#endif
+    // The highest takes over twice as long as the one in between, for a picture of a film that differs by less than its own grain.
+    const auto quality = finest ? oidn::Quality::Balanced : oidn::Quality::Fast;
+#if defined(SEXCRANDR_RAYS) && !defined(__APPLE__)
+    static OnCard onCard;
+    if (onCard.clean(*this, from, to, w, h, quality)) return true;
 #endif
     const uint32_t row = (w * 16 + 255u) & ~255u, rowOut = (w * 8 + 255u) & ~255u;
     const size_t one = static_cast<size_t>(row) * h, all = one * from.size(), clean = static_cast<size_t>(rowOut) * h;
@@ -911,7 +1183,7 @@ bool WgpuContext::denoiseInto(const std::array<WGPUTexture, 3>& from, WGPUTextur
             k.filter.setImage("output", k.out, oidn::Format::Half3, w, h, 0, 8, rowOut);
             k.filter.set("hdr", true);
             k.filter.set("cleanAux", true);
-            k.filter.set("quality", finest ? oidn::Quality::High : oidn::Quality::Fast);
+            k.filter.set("quality", quality);
             k.filter.commit();
             k.w = w; k.h = h;
             k.finest = finest;

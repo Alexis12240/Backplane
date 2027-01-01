@@ -113,4 +113,27 @@ class WgpuContext {
 void* createMetalLayerForSDLWindow(SDL_Window* window);
 #endif
 
+// Fetches the pictures of a film from the card while the next is drawn, so that the card never waits for the one before to get here.
+class Fetched {
+  public:
+    ~Fetched() { forget(); }
+    void begin(const WgpuContext& ctx, WGPUTexture from, uint32_t w, uint32_t h);
+    size_t waiting() const { return mWaiting; }
+    // The oldest of them, RGBA from the top row down, into `to`; empty where it could not be had.
+    void take(const WgpuContext& ctx, std::vector<uint8_t>& to);
+    void forget();
+
+  private:
+    static constexpr size_t kMost = 2;
+    struct Slot {
+        WGPUBuffer buffer = nullptr;
+        size_t bytes = 0;
+        uint32_t w = 0, h = 0;
+        WGPUSubmissionIndex turn = 0;
+        bool done = false, ok = false;
+    } mSlots[kMost];
+    size_t mFirst = 0, mWaiting = 0;
+    WGPUDevice mDevice = nullptr;
+};
+
 } // namespace sexcrandr::wgpu_app
