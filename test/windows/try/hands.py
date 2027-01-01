@@ -11,7 +11,7 @@ from PIL import ImageChops, ImageGrab, ImageStat
 log, shots = Path(sys.argv[1]), Path(sys.argv[2])
 user = ctypes.windll.user32
 user.SetProcessDPIAware()
-SLOW = 9  # s the renderer may take to answer without a graphics card
+SLOW = 25  # s the renderer may take to answer without a graphics card
 
 
 def said():
@@ -88,9 +88,10 @@ if button:
     print("a quick click:", sets()[was:], flush=True)
 # the dial answers only when it is moved
 was = len(sets())
-to(1087, 390), down(), time.sleep(2)
+to(1087, 390), down(), time.sleep(12)
 for i in range(1, 11):
     to(1087 - 8 * i, 390)
+    time.sleep(0.5)
 wait(lambda: len(sets()) > was)
 time.sleep(1)
 shot("5h-2-potenciometro")

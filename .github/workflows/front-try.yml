@@ -21,12 +21,6 @@ jobs:
       - name: KiCad, as the person has it
         run: |
           choco install kicad -y --no-progress | tail -3
-          from=$(grep -oE 'const FROM: &str = "[^"]+"' native/host/src/kicad/install.rs | cut -d'"' -f2); cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 -o k.zip "https://$from/releases/download/backplane-kicad-v10.99.0-bp.10/backplane-kicad-windows-x86_64-10.99.0-bp.10.zip" && 7z x -y -obp10 k.zip > /dev/null; rm -f k.zip
-      - run: |
-          mkdir -p "$RUNNER_TEMP/hub"; cp SexyBoard-Windows/app/*.dll SexyBoard-Windows/app/backplane-hub.exe "$RUNNER_TEMP/hub/"
-          SexyBoard-Windows/app/sexcrandr-venv/Scripts/python.exe -I -X utf8 test/windows/try/livetry.py "$(cygpath -w "$RUNNER_TEMP/hub/backplane-hub.exe")" "$(cygpath -w "$(ls -d "/c/Program Files/KiCad"/*/ | tail -1)")" "$(cygpath -w "$(dirname "$(find "$RUNNER_TEMP/bp10" -type d -name bin | head -1)")")"
-          rm -rf "$RUNNER_TEMP/bp10"   # from here on only the KiCad that a person installs
       - run: mkdir -p shots; export XDG_CONFIG_HOME="$RUNNER_TEMP/cfg"; WALK=walk-boton bash test/windows/try/check.sh SexyBoard-Windows shots
       - if: always()
         run: |

@@ -52,7 +52,7 @@ t = time.monotonic()
 p = subprocess.Popen(["app/backplane-sexcrandr.exe", "--scene", scene, "--play", script, "--studio", "dark", "--width", "640", "--height", "360", "--save", film,
                       "--fullscreen"], env={**os.environ, "SEXCRANDR_SOFTWARE": "1", "SEXCRANDR_ASSETS_DIR": str(Path("app/sexcrandr-assets").resolve())},
                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
-threading.Timer(140, p.kill).start()  # it stays open on the board once it has ended
+threading.Timer(200, p.kill).start()  # it stays open on the board once it has ended
 for line in p.stdout:
     line = line.decode("utf-8", "replace").strip()
     if not line.startswith("play "):

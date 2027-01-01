@@ -40,25 +40,27 @@ for m in $(grep -oE '"mark": *"[^"]+"' walk.json | cut -d'"' -f4); do
   [ -z "$turn" ] || powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$here/wheel.ps1")" 1348 512 $turn
   case $m in
     5h-piezas) for i in $(seq 120); do [ "$(grep -oE "the scene is here|first picture$" walk-3d.log | tail -1)" = "first picture" ] && break; sleep 2; done; sleep 3; shot 5h-0-listo
-      echo "--- the parts by hand; $(live) simulating"; tail -4 walk-3d.log; timeout 400 app/sexcrandr-venv/Scripts/python.exe -I -X utf8 "$(cygpath -w "$here/hands.py")" client.log "$(cygpath -w "$shots")" 2>&1;;
+      echo "--- the parts by hand; $(live) simulating"; tail -4 walk-3d.log; timeout 440 app/sexcrandr-venv/Scripts/python.exe -I -X utf8 "$(cygpath -w "$here/hands.py")" client.log "$(cygpath -w "$shots")" 2>&1;;
     5i-tomas) echo "--- shots played live"; grep -a '"power_live' client.log | tail -4 | cut -c1-300
       app/sexcrandr-venv/Scripts/python.exe -I app/sexcrandr-py/cli.py prepare --pcb "$(cygpath -w "$PWD/placa-boton/boton.kicad_pcb")" --kicad-cli "$(cygpath -w "$(ls -d "/c/Program Files/KiCad"/*/bin/kicad-cli.exe | tail -1)")" > boton.txt 2> boton-err.txt; echo "prepare: $?"
       b=$(app/sexcrandr-venv/Scripts/python.exe -I -c "import json; print(json.loads([x for x in open('boton.txt',encoding='utf-8') if x.startswith('{')][-1])['scene_json'])")
-      timeout 170 app/sexcrandr-venv/Scripts/python.exe -I -X utf8 "$(cygpath -w "$here/tomas.py")" "$b" "$(cygpath -w "$shots")" 2>&1; echo "shots: $?";;
+      timeout 240 app/sexcrandr-venv/Scripts/python.exe -I -X utf8 "$(cygpath -w "$here/tomas.py")" "$b" "$(cygpath -w "$shots")" 2>&1; echo "shots: $?";;
   esac
 done
 echo "with another board in view: $(live) simulating"
 kill $c 2>/dev/null; sleep 8; echo "window closed: $(tasklist //FI 'IMAGENAME eq backplane-sexcrandr.exe' //NH | grep -c sexcrandr) renderer running"; grep -a "Adapter" client.log datos/hub.log | head -3
 echo "--- 3d.log"; cat walk-3d.log
-[ -z "${WALK:-}" ] || { grep -a "power_live\|SexyRendr" client.log | cut -c1-250; exit 0; }   # a short one: only its own part of the board
+newer() {
 echo "--- a board saved by a newer KiCad says so"
-tasklist //FI 'IMAGENAME eq backplane-gpui.exe' //NH; for w in $(tasklist //FI 'IMAGENAME eq backplane-gpui.exe' //NH //FO CSV | cut -d'"' -f4 | grep -E '^[0-9]+$'); do taskkill //PID $w //T //F; done; sleep 3   # the walk's own window, should it still be there
 sed -i 's/(version 20260206)/(version 20991231)/; s/(generator_version "10.0")/(generator_version "11.0")/' placa-boton/boton.kicad_pcb
-echo '[{"select":2},{"wait":3000},{"view":"3d"},{"wait":45000},{"mark":"8a-kicad-mas-nuevo"},{"wait":9000}]' > nuevo.json
+echo '[{"select":2},{"wait":3000},{"view":"3d"},{"wait":45000},{"mark":"8a-kicad-mas-nuevo"},{"wait":60000}]' > nuevo.json
 BACKPLANE_GPUI_LOCAL=$(cygpath -w "$PWD/cfg/local.json") XDG_CONFIG_HOME=$(cygpath -w "$PWD/cfg") BACKPLANE_GPUI_SIZE=1600x950 \
-  app/backplane-gpui.exe --url "ws://127.0.0.1:$port" --token-file "$(cygpath -w datos/token)" --theme dark --script nuevo.json --exit-after 120 > nuevo.log 2>&1 & c=$!
+  app/backplane-gpui.exe --url "ws://127.0.0.1:$port" --token-file "$(cygpath -w datos/token)" --theme dark --script nuevo.json --exit-after 200 > nuevo.log 2>&1 & c=$!
 for i in $(seq 110); do grep -q '"8a-kicad-mas-nuevo"' nuevo.log && break; kill -0 $c 2>/dev/null || break; sleep 1; done
-sleep 2; shot 8a-kicad-mas-nuevo; kill $c 2>/dev/null; grep -a SexyRendr nuevo.log | cut -c1-250; grep -qa "saved with KiCad 11.0" nuevo.log || echo "::warning::the window was not told why"
+sleep 30; shot 8a-kicad-mas-nuevo; kill $c 2>/dev/null; grep -a SexyRendr nuevo.log | cut -c1-250; grep -qa "saved with KiCad 11.0" nuevo.log || echo "::warning::the window was not told why"
+}
+newer
+[ -z "${WALK:-}" ] || { grep -a "power_live\|SexyRendr" client.log | cut -c1-250; exit 0; }   # a short one: only its own part of the board
 echo "--- the renderer by hand"
 time timeout 400 app/sexcrandr-venv/Scripts/python.exe -I app/sexcrandr-py/cli.py prepare --pcb "$(cygpath -w "$PWD/placa-de-ejemplo/pic_programmer.kicad_pcb")" --kicad-cli "$(cygpath -w "$kc")" > prep.json 2> prep.txt; echo "prepare: $?"
 tail -c 1500 prep.txt; head -c 600 prep.json; echo

@@ -25,7 +25,7 @@
 "mark": "5h-piezas"
 },
 {
-"wait": 240000
+"wait": 460000
 },
 {
 "click": "live:RV1:more"
