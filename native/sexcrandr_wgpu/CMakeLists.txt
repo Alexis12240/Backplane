@@ -140,7 +140,7 @@ add_executable(sexcrandr_wgpu
 )
 
 # Path tracing on the processor itself, where there is no card (cpu/translate.py). metal.h is written with vectors that only clang has.
-find_program(SEXCRANDR_CLANG clang++)
+find_program(SEXCRANDR_CLANG clang++ HINTS "$ENV{ProgramFiles}/LLVM/bin")
 set(CPU_TRACE_MARKS "//")
 foreach(SHD tree field lamps pathtrace)
     file(READ "shaders/${SHD}.wgsl" SHD_TEXT)
