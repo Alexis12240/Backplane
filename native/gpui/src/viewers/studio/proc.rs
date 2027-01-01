@@ -147,14 +147,14 @@ mod tests {
     fn what_was_said_before_it_was_there_arrives_in_order() {
         let (tell, rx) = mpsc::channel();
         let (heard, said) = mpsc::channel();
-        tell.send("size 1 2\n".to_owned()).unwrap();
-        tell.send("load a\n".to_owned()).unwrap();
-        let p = Proc::start(sh("read a; read b; echo \"$a,$b\""), false, rx, || {}, move |mut out| {
+        tell.send("size 1 2\n".to_owned()).unwrap(); // i18n-ok: test
+        tell.send("load a\n".to_owned()).unwrap(); // i18n-ok: test
+        let p = Proc::start(sh("read a; read b; echo \"$a,$b\""), false, rx, || {}, move |mut out| { // i18n-ok: test
             let mut text = String::new();
             out.read_to_string(&mut text).unwrap();
             heard.send(text).unwrap();
         });
-        assert_eq!(said.recv_timeout(Duration::from_secs(5)).unwrap(), "size 1 2,load a\n");
+        assert_eq!(said.recv_timeout(Duration::from_secs(5)).unwrap(), "size 1 2,load a\n"); // i18n-ok: test
         until(|| p.ended().is_some());
     }
 
@@ -172,7 +172,7 @@ mod tests {
     fn one_nobody_wants_any_more_does_not_stay() {
         let (_tell, rx) = mpsc::channel();
         let (heard, closed) = mpsc::channel();
-        let p = Proc::start(sh("exec sleep 60"), true, rx, || {}, move |mut out| {
+        let p = Proc::start(sh("exec sleep 60"), true, rx, || {}, move |mut out| { // i18n-ok: test
             let _ = out.read_to_end(&mut Vec::new());
             heard.send(()).unwrap();
         });

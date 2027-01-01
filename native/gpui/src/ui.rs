@@ -1424,7 +1424,7 @@ impl Backplane {
             let thread = &self.data["thread"];
             let editor = self.kicad_for(thread, cx);
             let studio = if editor.is_none() && !thread["diff"].is_object() { self.studio_view(None,window,cx) } else { None };
-            let (fallback, covering) = (self.screens.studio.fallback, self.screens.studio.covering);
+            let (fallback, covering) = (self.screens.studio.fallback.then(|| self.screens.studio.why.clone()), self.screens.studio.covering);
             let thread = &self.data["thread"];
             let solidcraft = self.solidcraft_for(thread, cx);
             let solid = self.screens.active_solid().cloned();

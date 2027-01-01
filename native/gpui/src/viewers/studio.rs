@@ -554,6 +554,10 @@ impl ChildPane {
                             times(&event);
                             return true;
                         }
+                        if event.starts_with("woke ") {
+                            times(&event);
+                            return true;
+                        }
                         if super::gpuuse::studio_says(&event) {
                             times(&format!("{event}; the 3D renderer setting is {}", RendererMode::current().name())); // i18n-ok: log
                             let _ = super::gpuuse::cards(); // looked for from here, away from this thread
@@ -997,6 +1001,8 @@ pub struct Studio {
     still: bool,
     high: bool,
     pub fallback: bool,
+    /// Why there is no scene, where the hub can tell; else empty.
+    pub why: String,
     status: String,
     /// The parts drawn as simple shapes, having no 3D model; empty when every part has its own.
     standins: String,
@@ -1197,7 +1203,18 @@ fn board_key(v: &Value) -> Option<&str> {
     pcb_key(key)
 }
 
-pub fn retry(cx: &mut Context<Backplane>) -> AnyElement {
+/// What the hub says of a board that was not prepared, in words for the page.
+fn why_not(reply: &Value) -> String {
+    let w = if reply["why"].is_object() { &reply["why"] } else { &reply["result"]["why"] }; // of a scene, or of a picture made by the hub
+    match (w["why"].as_str(), w["board"].as_str(), w["kicad"].as_str()) {
+        (Some("newer"), Some(board), Some(kicad)) => tf("sexcrandr.newer", &[("board", board.into()), ("kicad", kicad.into())]),
+        _ => String::new(),
+    }
+}
+
+/// The line over the light viewer when the renderer did not start: why, where that is known. A press tries again.
+pub fn retry(why: &str, cx: &mut Context<Backplane>) -> AnyElement {
+    let said = [&t("sexcrandr.failed"), why, &t("tools.retry")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
     div()
         .id("studio-retry")
         .max_w_full()
@@ -1205,7 +1222,7 @@ pub fn retry(cx: &mut Context<Backplane>) -> AnyElement {
         .px_2()
         .text_size(crate::scale::tpx(11.))
         .cursor_pointer()
-        .child(format!("{} · {}", t("sexcrandr.failed"), t("tools.retry")))
+        .child(said)
         .on_click(cx.listener(|app, _, _, cx| app.studio_action("open", cx)))
         .into_any_element()
 }
@@ -1254,7 +1271,7 @@ impl Studio {
             self.starts.insert(tag, self.thread.clone());
         }
         if action == "scene" {
-            times("3D asks for the scene"); // i18n-ok: log
+            times(["3D asks for the scene", "3D asks for the scene again, by hand"][usize::from(self.force)]); // i18n-ok: log
             self.force = false;
         }
         self.request = tag;
@@ -1308,7 +1325,10 @@ impl Studio {
     fn watch_answer(&mut self, tx: &tokio::sync::mpsc::Sender<Command>, phase: &str) -> bool {
         self.checking = 0;
         match phase {
-            "changed" => self.start(tx),
+            "changed" => {
+                times("a file the scene was made from has changed"); // i18n-ok: log
+                self.start(tx)
+            }
             "board" if !self.missing => {
                 if !self.job.is_empty() {
                     self.ask(tx, "cancel");
@@ -1407,6 +1427,7 @@ impl Studio {
         }
         self.blob.clear();
         self.fallback = false;
+        self.why.clear();
         self.status = t("sexcrandr.starting");
         self.ask(
             tx,
@@ -1580,6 +1601,7 @@ impl Backplane {
             return true;
         }
         st.request = 0;
+        st.why = why_not(reply);
         let r = &reply["result"];
         let phase = r["phase"].as_str().unwrap_or_default();
         if phase.is_empty() {
@@ -1653,7 +1675,7 @@ impl Backplane {
                 st.checked = Some(Instant::now());
                 st.status = capture_label("error", &t("notify.failed"));
             }
-            _ if st.local && !st.still => {
+            _ if st.local && !st.still && st.why.is_empty() => {
                 // Even loopback hubs may have a different filesystem or no
                 // local scene. Give the headless API a chance before the mesh.
                 st.still = true;
@@ -2547,7 +2569,7 @@ impl Backplane {
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, Studio, board_key, unchanged};
+    use super::{Command, Studio, board_key, unchanged, why_not};
     use serde_json::json;
     #[test]
     fn a_raw_picture_is_drawn_byte_for_byte_and_a_jpeg_still_decodes() {
@@ -2658,6 +2680,14 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         assert!(!unchanged(&[(exe.clone(), None)]));
         assert!(!unchanged(&[(exe, Some((0, 0, 0, 0, 0)))]));
+    }
+
+    #[test]
+    fn a_board_of_a_newer_kicad_is_said_so() {
+        let why = why_not(&serde_json::json!({"ok": false, "why": {"why": "newer", "board": "10.99", "kicad": "10.0.8"}}));
+        assert!(why.contains("10.99") && why.contains("10.0.8"), "{why}");
+        assert!(why_not(&serde_json::json!({"ok": false, "error": "x", "why": null})).is_empty());
+        assert_eq!(why, why_not(&serde_json::json!({"ok": true, "result": {"phase": "failed", "why": {"why": "newer", "board": "10.99", "kicad": "10.0.8"}}})));
     }
 
     #[test]

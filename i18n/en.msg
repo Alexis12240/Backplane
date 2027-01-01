@@ -7497,6 +7497,7 @@ sexcrandr.saved = Saved
 sexcrandr.studio = Studio
 sexcrandr.starting = Starting SexyRendr scene preparation...
 sexcrandr.failed = Could not start SexyRendr
+sexcrandr.newer = Saved with KiCad {board}; KiCad {kicad} here cannot read it
 sexcrandr.ready = Studio window ready
 sexcrandr.step = Step {step} of {total} · {seconds}s
 sexcrandr.open = Open board in SexyRendr photoreal 3D studio
