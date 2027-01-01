@@ -236,7 +236,7 @@ bool DeferredRenderer::init(const WgpuContext& ctx, const std::filesystem::path&
     smD.layout = mMatBGL; smD.entryCount = 5; smD.entries = smE;
     mSlateMatBG = wgpuDeviceCreateBindGroup(ctx.device, &smD);
 
-    return mGBufPipe != nullptr && mLightPipe != nullptr && mAccumPipe != nullptr;
+    return mGBufPipe[0] != nullptr && mLightPipe != nullptr && mAccumPipe != nullptr;
 }
 
 void DeferredRenderer::shadowGroups(const WgpuContext& ctx) {
@@ -437,7 +437,16 @@ void DeferredRenderer::createPipelines(const WgpuContext& ctx, const std::filesy
         rpd.depthStencil = &ds;
         rpd.multisample.count = 1; rpd.multisample.mask = 0xFFFFFFFFu;
         rpd.fragment = &frag;
-        mGBufPipe = wgpuDeviceCreateRenderPipeline(ctx.device, &rpd);
+        const auto one = [&, rpd, frag](double surface) mutable {
+            WGPUConstantEntry which{};
+            which.key = wgpuStr("SURFACE"); which.value = surface;
+            frag.constantCount = 1; frag.constants = &which;
+            rpd.fragment = &frag;
+            return wgpuDeviceCreateRenderPipeline(ctx.device, &rpd);
+        };
+        std::future<WGPURenderPipeline> each[4];
+        for (int i = 0; i < 4; ++i) each[i] = std::async(std::launch::async, one, double(i));
+        for (int i = 0; i < 4; ++i) mGBufPipe[i] = each[i].get();
         wgpuShaderModuleRelease(mod);
         wgpuPipelineLayoutRelease(pl);
     });
@@ -945,6 +954,7 @@ bool DeferredRenderer::loadScene(const WgpuContext& ctx, const sexcrandr::SceneM
         u.maps[1] = lm.mrTex >= 0 ? 1.0f : 0.0f;
         u.maps[2] = lm.normalTex >= 0 ? lm.normalScale : 0.0f;
         u.maps[3] = static_cast<float>(lm.role);
+        mg.surface = lm.role == MeshRole::BoardTop || lm.role == MeshRole::BoardBot ? 0 : u.maps[0] > 0.0f || u.maps[1] > 0.0f || u.maps[2] > 0.0f ? 1 : 2;
         u.medium[0] = lm.medium;
         mg.uniformBuf = ctx.createBuffer(&u, sizeof(u), WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "mat_ubo");
 
@@ -1893,12 +1903,33 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
         rpd.depthStencilAttachment = &ds;
 
         WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
-        wgpuRenderPassEncoderSetPipeline(pass, mGBufPipe);
         wgpuRenderPassEncoderSetBindGroup(pass, 0, mFrameBG, 0, nullptr);
         wgpuRenderPassEncoderSetBindGroup(pass, 2, mHeat.mapGroup(ctx), 0, nullptr);
 
-        // Draw studio desk / cutting mat
+        // What is nearest first: a pixel that is hidden by then is not worked out. The parts, the board they stand on, the desk under it.
+        wgpuRenderPassEncoderSetVertexBuffer(pass, 0, mVertexBuf, 0, WGPU_WHOLE_SIZE);
+        wgpuRenderPassEncoderSetVertexBuffer(pass, 1, mWhoseBuf, 0, WGPU_WHOLE_SIZE);
+        wgpuRenderPassEncoderSetIndexBuffer(pass, mIndexBuf, WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE);
+        const Vec3 from = inverseMat4(assemblyMatrix(rs.flipBack)).transformPoint(eye);
+        const MeshRole facing = from.y > 0.5f * (mScene.assemblyMin.y + mScene.assemblyMax.y) ? MeshRole::BoardTop : MeshRole::BoardBot;
+        const auto turn = [&](MeshRole role) {
+            return role == MeshRole::Component ? 0 : role == MeshRole::Solder ? 1 : role == facing ? 2 : role == MeshRole::BoardEdge ? 3 : 4;
+        };
+        int set = -1;
+        for (int now = 0; now < 5; ++now) for (const auto& sm : mScene.submeshes) {
+            if (turn(sm.role) != now) continue;
+            if (sm.role == MeshRole::BoardTop || sm.role == MeshRole::BoardBot || sm.role == MeshRole::BoardEdge) {
+                if (!rs.showBoard) continue;
+            } else if (sm.role == MeshRole::Component && !rs.showComponents) continue;
+            else if (sm.role == MeshRole::Solder && !rs.showSolder) continue;
+            const int surface = mMaterialsGpu[sm.materialIndex].surface;
+            if (surface != set) wgpuRenderPassEncoderSetPipeline(pass, mGBufPipe[set = surface]);
+            wgpuRenderPassEncoderSetBindGroup(pass, 1, mMaterialsGpu[sm.materialIndex].bindGroup, 0, nullptr);
+            wgpuRenderPassEncoderDrawIndexed(pass, sm.indexCount, 1, sm.firstIndex, 0, 0);
+        }
+        // Studio desk / cutting mat
         if (rs.bgMode < 2) {
+            wgpuRenderPassEncoderSetPipeline(pass, mGBufPipe[3]);
             wgpuRenderPassEncoderSetBindGroup(pass, 1, mSlateMatBG, 0, nullptr);
             wgpuRenderPassEncoderSetVertexBuffer(pass, 0, mSlateVertexBuf, 0, WGPU_WHOLE_SIZE);
             wgpuRenderPassEncoderSetVertexBuffer(pass, 1, mWhoseBuf, 0, WGPU_WHOLE_SIZE);
@@ -1906,18 +1937,6 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
             wgpuRenderPassEncoderDrawIndexed(pass, 6, 1, 0, 0, 0);
         }
 
-        // Draw PCB + components + solder
-        wgpuRenderPassEncoderSetVertexBuffer(pass, 0, mVertexBuf, 0, WGPU_WHOLE_SIZE);
-        wgpuRenderPassEncoderSetVertexBuffer(pass, 1, mWhoseBuf, 0, WGPU_WHOLE_SIZE);
-        wgpuRenderPassEncoderSetIndexBuffer(pass, mIndexBuf, WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE);
-        for (const auto& sm : mScene.submeshes) {
-            if (sm.role == MeshRole::BoardTop || sm.role == MeshRole::BoardBot || sm.role == MeshRole::BoardEdge) {
-                if (!rs.showBoard) continue;
-            } else if (sm.role == MeshRole::Component && !rs.showComponents) continue;
-            else if (sm.role == MeshRole::Solder && !rs.showSolder) continue;
-            wgpuRenderPassEncoderSetBindGroup(pass, 1, mMaterialsGpu[sm.materialIndex].bindGroup, 0, nullptr);
-            wgpuRenderPassEncoderDrawIndexed(pass, sm.indexCount, 1, sm.firstIndex, 0, 0);
-        }
         wgpuRenderPassEncoderEnd(pass);
         wgpuRenderPassEncoderRelease(pass);
     }
@@ -2603,7 +2622,7 @@ void DeferredRenderer::shutdown() {
 
     auto relPipe = [](WGPURenderPipeline& p) { if (p) { wgpuRenderPipelineRelease(p); p = nullptr; } };
     relBG(mCutBG); relPipe(mCutPipe);
-    relPipe(mShadowPipe); relPipe(mGBufPipe); relPipe(mLightPipe);
+    relPipe(mShadowPipe); for (auto& p : mGBufPipe) relPipe(p); relPipe(mLightPipe);
     relPipe(mKeptPipe);
     relPipe(mAccumPipe); relPipe(mTonemapDisplayPipe); relPipe(mTonemapRgba8Pipe);
     if (mPtPipe) { wgpuComputePipelineRelease(mPtPipe); mPtPipe = nullptr; }

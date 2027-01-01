@@ -28,6 +28,10 @@ struct MaterialUniforms {
     medium      : vec4<f32>, // x=LoadedMaterial::medium
 };
 
+// What a pipeline draws (Renderer.h, Surface), so that no pixel goes through what is for another: 0 a face of the board, 1 a part, the solder
+// or the routed edge, 2 the same without pictures, 3 the desk.
+override SURFACE : i32 = 0;
+
 @group(0) @binding(0) var<uniform> uFrame : FrameUniforms;
 @group(0) @binding(1) var sLinear : sampler;
 @group(0) @binding(2) var tFloorShadow : texture_2d<f32>;
@@ -227,13 +231,13 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
     let mn = uFrame.clipMin.xyz;
     let mx = uFrame.clipMax.xyz;
     let role = i32(round(uMat.maps.w));
-    if (role != 5 && ((mx.x > mn.x && (p.x < mn.x || p.x > mx.x)) ||
+    if (SURFACE != 3 && ((mx.x > mn.x && (p.x < mn.x || p.x > mx.x)) ||
         (mx.y > mn.y && (p.y < mn.y || p.y > mx.y)) ||
         (mx.z > mn.z && (p.z < mn.z || p.z > mx.z)))) {
         discard;
     }
 
-    if (role == 4 && p.x > uFrame.wipe.w) { discard; }
+    if (SURFACE != 0 && role == 4 && p.x > uFrame.wipe.w) { discard; }
 
     stepAcross = dpdx(in.worldPos);
     stepDown = dpdy(in.worldPos);
@@ -255,7 +259,7 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
     // the role tells cut.wgsl to bring the depth there.
     let texel = max(length(dpdx(p)), length(dpdy(p)));
     let flat = cross(dpdx(p), dpdy(p));
-    if (role < 5) {
+    if (SURFACE != 3) {
         let cut = cutBefore(p);
         if (dot(cut.facing, cut.facing) > 0.5 && dot(flat, cut.way) * dot(flat, in.worldNormal) > 0.0) {
             var inside = vec3<f32>(0.0);
@@ -286,7 +290,7 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
     }
 
     // =================== 1. CUTTING MAT / STUDIO DESK (role == 5) ===================
-    if (role == 5) {
+    if (SURFACE == 3) {
         let invSpan = uFrame.floorParams.x;
         let innerR = max(uFrame.floorParams.y, 0.0001);
         let outerR = max(uFrame.floorParams.z, innerR + 0.0001);
@@ -429,7 +433,7 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
     }
 
     // =================== 2. PCB TOP / BOTTOM FACES (role == 0 || role == 1) ===================
-    if (role == 0 || role == 1) {
+    if (SURFACE == 0) {
         var s = textureSampleBias(tSurface, sLinear, uv, uFrame.fine.y);
         var nTan = textureSampleBias(tNormal, sLinear, uv, uFrame.fine.y).xyz * 2.0 - 1.0;
         var base = textureSampleBias(tBaseColor, sLinear, uv, uFrame.fine.y).rgb;
@@ -551,31 +555,33 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
     var clearCoat = uMat.factors.z;
     let clearCoatRough = uMat.factors.w;
 
-    let baseTex = textureSampleBias(tBaseColor, sLinear, uv, uFrame.fine.y);
-    if (uMat.maps.x > 0.5) {
-        if (uMat.baseColor.a * baseTex.a < 0.08) { discard; }
-        base *= baseTex.rgb;
-    }
-    let mrTex = textureSampleBias(tSurface, sLinear, uv, uFrame.fine.y);
-    let meanR = textureSampleLevel(tSurface, sLinear, uv, 10.0).g;
-    if (uMat.maps.y > 0.5) {
-        metallic *= mrTex.b;
-        var r = mrTex.g;
-        if (metallic > 0.6 && uMat.brush.w > 0.0) {
-            r = mix(meanR, r, uMat.brush.w);
-        }
-        rough *= r;
-    }
-
-    let nTex = textureSampleBias(tNormal, sLinear, uv, uFrame.fine.y).xyz * 2.0 - 1.0;
-    let nDims = vec2<f32>(textureDimensions(tNormal, 0));
-    let uvFoot = max(length(dpdx(uv * nDims)), length(dpdy(uv * nDims))) * uFrame.fine.x;
     var surfN = N;
-    if (uMat.maps.z > 0.0) {
-        let brushFilter = 1.0 / (1.0 + 0.55 * uvFoot);
-        let anisoSoft = select(1.0, 0.65, uMat.brush.w > 0.0);
-        let tn = normalize(vec3<f32>(nTex.xy * (uMat.maps.z * brushFilter * anisoSoft), nTex.z));
-        surfN = normalize(tbn * tn);
+    if (SURFACE == 1) {
+        let baseTex = textureSampleBias(tBaseColor, sLinear, uv, uFrame.fine.y);
+        if (uMat.maps.x > 0.5) {
+            if (uMat.baseColor.a * baseTex.a < 0.08) { discard; }
+            base *= baseTex.rgb;
+        }
+        let mrTex = textureSampleBias(tSurface, sLinear, uv, uFrame.fine.y);
+        let meanR = textureSampleLevel(tSurface, sLinear, uv, 10.0).g;
+        if (uMat.maps.y > 0.5) {
+            metallic *= mrTex.b;
+            var r = mrTex.g;
+            if (metallic > 0.6 && uMat.brush.w > 0.0) {
+                r = mix(meanR, r, uMat.brush.w);
+            }
+            rough *= r;
+        }
+
+        let nTex = textureSampleBias(tNormal, sLinear, uv, uFrame.fine.y).xyz * 2.0 - 1.0;
+        let nDims = vec2<f32>(textureDimensions(tNormal, 0));
+        let uvFoot = max(length(dpdx(uv * nDims)), length(dpdy(uv * nDims))) * uFrame.fine.x;
+        if (uMat.maps.z > 0.0) {
+            let brushFilter = 1.0 / (1.0 + 0.55 * uvFoot);
+            let anisoSoft = select(1.0, 0.65, uMat.brush.w > 0.0);
+            let tn = normalize(vec3<f32>(nTex.xy * (uMat.maps.z * brushFilter * anisoSoft), nTex.z));
+            surfN = normalize(tbn * tn);
+        }
     }
 
     // 30 um mineral-filled epoxy mold grain on matte dark IC packages
