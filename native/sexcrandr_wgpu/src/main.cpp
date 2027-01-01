@@ -724,12 +724,12 @@ class Playing {
         renderer.resize(ctx, half ? width : mWidth, half ? height : mHeight);
         if (traced) {
             static const bool alone = std::getenv("SEXCRANDR_ALONE") != nullptr; // to compare: nothing from the pictures before
-            // One that others are made of is traced as often as half of them would have been: its grain would be in each of them.
+            // One that others are made of is traced as often as they would have been, up to four of them: its grain would be in each.
             uint32_t samplesMore = 1;
             const auto trace = [&] { return renderer.renderTraced(ctx, cam, rs, mTrace * samplesMore, alone || !mSparing, alone); };
             if (mCut || !mShot) mKey = mNext = -1;
             const bool still = !alone && !half && !renderer.heat().warms() && !renderer.heat().fading();
-            const auto many = [](int pictures) { return uint32_t(std::clamp(pictures / 2, 1, 4)); };
+            const auto many = [](int pictures) { return uint32_t(std::clamp(pictures, 1, 4)); };
             if (mKey >= 0 && mNext < mShot) {
                 mNext = still ? reach(mKey, cam, rs, float(mWidth) / float(mHeight)) : -1;
                 if (mNext > mShot) {
@@ -746,7 +746,8 @@ class Playing {
             }
             // The one that was traced ahead is made like the ones that lead to it, and so is no other to the eye.
             if (!(mNext >= mShot && renderer.renderBetween(ctx, cam, rs, float(mShot - mKey) / float(mNext - mKey)))) {
-                samplesMore = still ? many(reach(mShot, cam, rs, float(mWidth) / float(mHeight)) - mShot) : 1;
+                const int far = still ? reach(mShot, cam, rs, float(mWidth) / float(mHeight)) : -1;
+                samplesMore = far < 0 ? 1 : mCut ? 4 : many(far - mShot); // the first has none before it
                 if (!trace()) return end(ctx, renderer, "failed picture");
                 mKey = mShot;
                 mNext = -1;
@@ -775,7 +776,7 @@ class Playing {
     // Nothing but the camera may move, and that by little: what a mirror shows moves with it.
     int reach(int key, const CameraState& cam, const RenderSettings& rs, float aspect) const {
         static const char* asked = std::getenv("SEXCRANDR_BETWEEN"); // 0: each is traced; or the most that are not, one after the other
-        const int most = asked ? std::atoi(asked) : 7;
+        const int most = asked ? std::atoi(asked) : 15;
         constexpr float kTurn = 0.027f; // of the distance
         const auto at = [&](int shot, CameraState& c) {
             Building built;

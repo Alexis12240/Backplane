@@ -81,6 +81,18 @@ class Finish(unittest.TestCase):
     def test_traced(self):  # with another grain
         self.same(1.5, 0.02, 1280, 720, 2, "--pathtrace")
 
+    def test_pictures_between_two_traced_ones(self):  # Between.h
+        films = {}
+        for between in ("0", "15"):
+            with unittest.mock.patch.dict(os.environ, {"SEXCRANDR_BETWEEN": between, "SEXCRANDR_PROFILE": "1"}):
+                films[between] = self.film(True, 640, 360, 1, "--pathtrace", "--samples", "4")
+            self.assertEqual("pass between" in self.said, between != "0")
+        self.assertEqual(films["0"].shape, films["15"].shape)
+        for i, (each, some) in enumerate(zip(films["0"], films["15"])):
+            with self.subTest(picture=i):
+                self.assertLess(np.sqrt(((each - some)[..., :3] ** 2).mean()), 4)
+                self.assertEqual(some[..., 3].min(), 255)
+
     def test_it_knows_by_itself_that_there_is_no_card(self):
         alone = self.film(True, 1920, 1200, None, software="")
         if not self.no_card:
