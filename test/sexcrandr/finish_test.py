@@ -45,15 +45,17 @@ class Finish(unittest.TestCase):
         (cls.dir / "bin/ffmpeg").write_text(KEEPS)
         (cls.dir / "bin/ffmpeg").chmod(0o755)
 
-    def film(self, by_hand, width, height, larger, *how):
+    def film(self, by_hand, width, height, larger, *how, software="1"):
         raw = self.dir / "raw"
+        larger = {"SEXCRANDR_LARGER": str(larger)} if larger else {}
         said = subprocess.run(
             [Path(BUNDLE) / "backplane-sexcrandr", "--headless", "--scene", self.scene, "--play", self.dir / "film.json",
              "--save", self.dir / "film.mp4", "--samples", "1", "--width", str(width), "--height", str(height), *how],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=300,
-            env={**os.environ, "SEXCRANDR_SOFTWARE": "1", "SEXCRANDR_CPU": str(int(by_hand)), "SEXCRANDR_LARGER": str(larger),
+            env={**os.environ, "SEXCRANDR_SOFTWARE": software, "SEXCRANDR_CPU": str(int(by_hand)), **larger,
                  "RAW": str(raw), "PATH": f"{self.dir / 'bin'}:{os.environ['PATH']}"}).stdout
         self.assertIn("play ok", said)
+        self.no_card = "llvmpipe" in said
         return np.fromfile(raw, np.uint8).reshape(-1, height, width, 4).astype(int)
 
     def same(self, rms, far, *how):
@@ -76,6 +78,12 @@ class Finish(unittest.TestCase):
 
     def test_traced(self):  # with another grain
         self.same(1.5, 0.02, 1280, 720, 2, "--pathtrace")
+
+    def test_it_knows_by_itself_that_there_is_no_card(self):
+        alone = self.film(True, 1920, 1200, None, software="")
+        if not self.no_card:
+            self.skipTest("this computer has one")
+        np.testing.assert_array_equal(alone, self.film(True, 1920, 1200, None))
 
 
 if __name__ == "__main__":
