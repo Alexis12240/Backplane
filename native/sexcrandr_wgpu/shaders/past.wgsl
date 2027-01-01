@@ -64,16 +64,30 @@ fn pastAt(tex : texture_2d<f32>, uv : vec2<f32>) -> vec3<f32> {
     return sum / total;
 }
 
-// Where the point of a pixel was in the picture before: xy, how far away it is now, and from how many samples it was, 0 where it is new.
-fn found(at : vec2<f32>, near : vec2<i32>, nearest : f32) -> vec4<f32> {
+// How far away what a pixel of the depth shows is.
+fn farOf(q : vec2<i32>) -> f32 {
+    let uv = (vec2<f32>(q) + 0.5) / vec2<f32>(textureDimensions(tDepth));
+    let point = u.fromNow * vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - 2.0 * uv.y, min(textureLoad(tDepth, q, 0), 0.99999), 1.0);
+    return (u.now * vec4<f32>(point.xyz / point.w, 1.0)).w;
+}
+
+// Where the point of a pixel was in the picture before: xy, how far away the pixel's own `self_` is now, and from how many samples it was,
+// 0 where it is new. It moves with the nearest round about; where that was not seen then, the pixel may still be what it was behind it.
+fn found(at : vec2<f32>, self_ : vec2<i32>, near : vec2<i32>) -> vec4<f32> {
+    var was = foundWith(at, near);
+    if (was.w == 0.0 && any(near != self_)) { was = foundWith(at, self_); }
+    return vec4<f32>(was.xy, farOf(self_), was.w);
+}
+// The same, 0 and the samples, where it moves with what a pixel of the depth shows.
+fn foundWith(at : vec2<f32>, near : vec2<i32>) -> vec4<f32> {
     let hi = vec2<i32>(u.size) - 1;
     let uvNear = (vec2<f32>(near) + 0.5) / vec2<f32>(textureDimensions(tDepth));
-    let point = u.fromNow * vec4<f32>(uvNear.x * 2.0 - 1.0, 1.0 - 2.0 * uvNear.y, min(nearest, 0.99999), 1.0);
+    let point = u.fromNow * vec4<f32>(uvNear.x * 2.0 - 1.0, 1.0 - 2.0 * uvNear.y, min(textureLoad(tDepth, near, 0), 0.99999), 1.0);
     let world = vec4<f32>(point.xyz / point.w, 1.0);
     let clipNow = u.now * world;
     let clipPast = u.past * world;
 
-    let anew = vec4<f32>(0.0, 0.0, clipNow.w, 0.0);
+    let anew = vec4<f32>(0.0);
     if (u.known < 0.5 || clipPast.w <= 0.0) { return anew; }
     // Numbers one over the other cannot be read: a display's new picture has nothing of the one before.
     let spot = (u.onBoard * world).xyz * 1000.0;
@@ -87,7 +101,8 @@ fn found(at : vec2<f32>, near : vec2<i32>, nearest : f32) -> vec4<f32> {
     let uv = at / u.size + screen(clipPast) - screen(clipNow);
     if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) { return anew; }
 
-    // Was this point seen then? One of the four around it must be as far away as it was.
+    // Was this point seen then? One of the four around it must be as far away as it was, or one as far off as the nearest was looked for:
+    // along an edge the offset of each picture has now the body in that reach, now not, and the edge would start anew again and again.
     let corner = vec2<i32>(floor(uv * u.size - 0.5));
     var off = 1.0;
     var held = 0.0;
@@ -96,8 +111,15 @@ fn found(at : vec2<f32>, near : vec2<i32>, nearest : f32) -> vec4<f32> {
         let d = abs(was.x - clipPast.w) / clipPast.w;
         if (d < off) { off = d; held = was.y; }
     }
+    let reach = i32(ceil(u.size.x / f32(textureDimensions(tDepth).x)));
+    for (var i = 0; i < 4 && off > 0.008; i++) {
+        let o = vec2<i32>(select(-reach, 1 + reach, (i & 1) == 1), select(-reach, 1 + reach, i > 1));
+        let was = textureLoad(tPastFar, clamp(corner + o, vec2<i32>(0), hi), 0).xy;
+        let d = abs(was.x - clipPast.w) / clipPast.w;
+        if (d < off) { off = d; held = was.y; }
+    }
     if (off > 0.008) { return anew; }
-    return vec4<f32>(uv, clipNow.w, held);
+    return vec4<f32>(uv, 0.0, held);
 }
 
 @fragment
@@ -123,7 +145,7 @@ fn fs_main(@builtin(position) at : vec4<f32>) -> Out {
     }
     let wide = sqrt(max(square - mean * mean, vec3<f32>(0.0)));
 
-    let was = found(at.xy, near, nearest);
+    let was = found(at.xy, px, near);
     var out : Out;
     out.light = own;
     out.far = vec2<f32>(was.z, u.samples);
@@ -184,7 +206,7 @@ fn larger(at : vec4<f32>, room : f32, shimmer : f32, most : f32) -> Out {
     here /= total;
     let away = (own - vec2<f32>(px) - 0.5) * times;
     let worth = u.samples * exp(-0.5 * dot(away, away) * (times - 1.0));
-    let was = found(at.xy, near, nearest);
+    let was = found(at.xy, px, near);
     var out : Out;
     out.light = vec4<f32>(undim(max(joined(here.rgb), vec3<f32>(0.0))), here.a);
     out.far = vec2<f32>(was.z, worth);

@@ -301,6 +301,7 @@ bool WgpuContext::init(SDL_Window* window, int width, int height, bool headless)
         const char* api = info.backendType == WGPUBackendType_D3D12 ? "Direct3D 12"
                           : info.backendType == WGPUBackendType_Vulkan ? "Vulkan"
                           : info.backendType == WGPUBackendType_Metal ? "Metal" : "";
+        software = info.adapterType == WGPUAdapterType_CPU;
         const char* kind = info.adapterType == WGPUAdapterType_DiscreteGPU ? "dedicated"
                            : info.adapterType == WGPUAdapterType_IntegratedGPU ? "integrated"
                            : info.adapterType == WGPUAdapterType_CPU ? "cpu" : "other";
@@ -351,6 +352,7 @@ void WgpuContext::shutdown() {
     if (surface) { wgpuSurfaceUnconfigure(surface); wgpuSurfaceRelease(surface); surface = nullptr; }
     if (mReadback) { wgpuBufferRelease(mReadback); mReadback = nullptr; mReadbackBytes = 0; }
     if (mGrainy) { wgpuBufferRelease(mGrainy); mGrainy = nullptr; mGrainyBytes = 0; }
+    if (mLooked) { wgpuBufferRelease(mLooked); mLooked = nullptr; mLookedBytes = 0; }
     if (queue) { wgpuQueueRelease(queue); queue = nullptr; }
     if (device) { wgpuDeviceRelease(device); device = nullptr; }
     if (adapter) { wgpuAdapterRelease(adapter); adapter = nullptr; }
@@ -395,7 +397,7 @@ GpuTexture WgpuContext::createTextureRGBA8(const uint8_t* rgba, uint32_t w, uint
     td.mipLevelCount = out.mipLevels;
     td.sampleCount = 1;
     td.format = out.format;
-    td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+    td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst | WGPUTextureUsage_CopySrc;
     out.texture = wgpuDeviceCreateTexture(device, &td);
 
     // Encode the 2x2 box average in linear light. Avoid 15 pow calls per
@@ -500,7 +502,7 @@ GpuTexture WgpuContext::loadHdrTexture(const std::filesystem::path& path, std::v
         td.mipLevelCount = 1;
         td.sampleCount = 1;
         td.format = out.format;
-        td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+        td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst | WGPUTextureUsage_CopySrc;
         out.texture = wgpuDeviceCreateTexture(device, &td);
         uint16_t zero[4] = {0, 0, 0, floatToHalf(1.0f)};
         WGPUTexelCopyTextureInfo dst{}; dst.texture = out.texture; dst.aspect = WGPUTextureAspect_All;
@@ -524,7 +526,7 @@ GpuTexture WgpuContext::loadHdrTexture(const std::filesystem::path& path, std::v
     td.mipLevelCount = out.mipLevels;
     td.sampleCount = 1;
     td.format = out.format;
-    td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+    td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst | WGPUTextureUsage_CopySrc;
     out.texture = wgpuDeviceCreateTexture(device, &td);
 
     std::vector<float> cur(data, data + static_cast<size_t>(w) * h * 4);
@@ -779,6 +781,57 @@ bool WgpuContext::denoiseOidn(std::vector<float>& beautyRgb, const std::vector<f
     (void)beautyRgb; (void)albedoRgb; (void)normalRgb; (void)w; (void)h;
     return false;
 #endif
+}
+
+bool WgpuContext::look(const std::vector<const GpuTexture*>& at, const std::function<void(const uint8_t* const*, const size_t*)>& see) const {
+    std::vector<size_t> pitch, first;
+    size_t all = 0;
+    for (const auto* t : at) {
+        const size_t point = t->format == WGPUTextureFormat_RGBA32Float ? 16 : t->format == WGPUTextureFormat_RGBA16Float ? 8 : 4;
+        pitch.push_back((t->width * point + 255) & ~size_t(255));
+        first.push_back(all);
+        all += pitch.back() * t->height;
+    }
+    if (mLookedBytes < all) {
+        if (mLooked) wgpuBufferRelease(mLooked);
+        WGPUBufferDescriptor bd{};
+        bd.size = all;
+        bd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+        mLooked = wgpuDeviceCreateBuffer(device, &bd);
+        mLookedBytes = all;
+    }
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(device, nullptr);
+    for (size_t i = 0; i < at.size(); ++i) {
+        WGPUTexelCopyTextureInfo src{};
+        src.texture = at[i]->texture;
+        src.aspect = WGPUTextureAspect_All;
+        WGPUTexelCopyBufferInfo dst{};
+        dst.buffer = mLooked;
+        dst.layout = {first[i], uint32_t(pitch[i]), at[i]->height};
+        const WGPUExtent3D ext{at[i]->width, at[i]->height, 1};
+        wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &ext);
+    }
+    WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
+    wgpuQueueSubmit(queue, 1, &cb);
+    wgpuCommandBufferRelease(cb);
+    wgpuCommandEncoderRelease(enc);
+    struct Wait { bool done = false, ok = false; } wait;
+    WGPUBufferMapCallbackInfo info{};
+    info.mode = WGPUCallbackMode_AllowSpontaneous;
+    info.callback = [](WGPUMapAsyncStatus s, WGPUStringView, void* w, void*) {
+        static_cast<Wait*>(w)->ok = s == WGPUMapAsyncStatus_Success;
+        static_cast<Wait*>(w)->done = true;
+    };
+    info.userdata1 = &wait;
+    wgpuBufferMapAsync(mLooked, WGPUMapMode_Read, 0, all, info);
+    while (!wait.done) wgpuDevicePoll(device, true, nullptr);
+    if (!wait.ok) return false;
+    const auto* bytes = static_cast<const uint8_t*>(wgpuBufferGetConstMappedRange(mLooked, 0, all));
+    std::vector<const uint8_t*> where;
+    for (const size_t f : first) where.push_back(bytes + f);
+    see(where.data(), pitch.data());
+    wgpuBufferUnmap(mLooked);
+    return true;
 }
 
 bool WgpuContext::denoiseInto(const std::array<WGPUTexture, 3>& from, WGPUTexture to, uint32_t w, uint32_t h, bool finest) const {

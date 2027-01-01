@@ -108,7 +108,7 @@ class PipedMovie : public Movie {
         const char* args[] = {"ffmpeg", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", size.c_str(),
                               "-r", pace.c_str(), "-i", "-", "-vf", "scale=out_color_matrix=bt709:out_range=tv", "-pix_fmt", "yuv420p",
                               "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-                              "-crf", "16", "-movflags", "+faststart", file.c_str(), nullptr};
+                              "-preset", "superfast", "-crf", "16", "-movflags", "+faststart", file.c_str(), nullptr};
         posix_spawn_file_actions_t moves;
         posix_spawn_file_actions_init(&moves);
         posix_spawn_file_actions_adddup2(&moves, ends[0], STDIN_FILENO);

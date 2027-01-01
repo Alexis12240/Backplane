@@ -139,6 +139,50 @@ add_executable(sexcrandr_wgpu
     "${IMGUI_ROOT}/backends/imgui_impl_sdl2.cpp"
 )
 
+# Path tracing on the processor itself, where there is no card (cpu/translate.py). metal.h is written with vectors that only clang has.
+find_program(SEXCRANDR_CLANG clang++ HINTS "$ENV{ProgramFiles}/LLVM/bin")
+set(CPU_TRACE_MARKS "//")
+foreach(SHD tree field lamps pathtrace)
+    file(READ "shaders/${SHD}.wgsl" SHD_TEXT)
+    string(REPLACE "\r\n" "\n" SHD_TEXT "${SHD_TEXT}")
+    string(SHA256 SHD_MARK "${SHD_TEXT}")
+    string(APPEND CPU_TRACE_MARKS " ${SHD_MARK}")
+endforeach()
+file(STRINGS cpu/pathtrace.inc CPU_TRACE_MADE LIMIT_COUNT 1)
+if(APPLE OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" OR NOT SEXCRANDR_CLANG)
+    message(STATUS "No path tracing on the processor itself: it needs clang++ and x86-64")
+elseif(NOT CPU_TRACE_MADE STREQUAL CPU_TRACE_MARKS)
+    message(WARNING "The shaders have changed since cpu/pathtrace.inc was made of them, so it is left out: run cpu/translate.py")
+else()
+    set(CPU_TRACE "${CMAKE_CURRENT_BINARY_DIR}/CpuTrace${CMAKE_CXX_OUTPUT_EXTENSION}")
+    if(MSVC)
+        set(CPU_TRACE_FLAGS -fms-runtime-lib=dll)
+    else()
+        set(CPU_TRACE_FLAGS -fPIC)
+    endif()
+    add_custom_command(OUTPUT "${CPU_TRACE}"
+        COMMAND "${SEXCRANDR_CLANG}" -std=c++17 -O3 -DNDEBUG -mavx2 -mfma -mf16c -mbmi -w ${CPU_TRACE_FLAGS}
+                -ffp-contract=fast -fno-math-errno -freciprocal-math -fno-signed-zeros -fno-trapping-math
+                -I "${WGPU_ROOT}/include" -I "${CMAKE_CURRENT_SOURCE_DIR}/cpu" -I "${SEXCRANDR_SHARED_DIR}/src"
+                "-I$<JOIN:$<TARGET_PROPERTY:nlohmann_json::nlohmann_json,INTERFACE_INCLUDE_DIRECTORIES>,;-I>"
+                -c "${CMAKE_CURRENT_SOURCE_DIR}/src/CpuTrace.cpp" -o "${CPU_TRACE}"
+        DEPENDS src/CpuTrace.cpp src/CpuTrace.h src/Bvh.h src/WgpuContext.h cpu/metal.h cpu/wide.h cpu/pathtrace.inc
+        COMMAND_EXPAND_LISTS)
+    target_sources(sexcrandr_wgpu PRIVATE "${CPU_TRACE}")
+    target_compile_definitions(sexcrandr_wgpu PRIVATE SEXCRANDR_CPU_TRACE=1)
+endif()
+
+# What finishes a film's picture on the processor itself. Last of the sources, so that nothing of it stands for what others share.
+if(NOT APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    target_sources(sexcrandr_wgpu PRIVATE src/CpuFinish.cpp)
+    target_compile_definitions(sexcrandr_wgpu PRIVATE SEXCRANDR_CPU_FINISH=1)
+    if(MSVC)
+        set_source_files_properties(src/CpuFinish.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/fp:fast")
+    else()
+        set_source_files_properties(src/CpuFinish.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c;-ffp-contract=fast;-fno-math-errno")
+    endif()
+endif()
+
 find_package(PNG 1.6 QUIET)
 if(PNG_FOUND)
     target_link_libraries(sexcrandr_wgpu PRIVATE PNG::PNG)

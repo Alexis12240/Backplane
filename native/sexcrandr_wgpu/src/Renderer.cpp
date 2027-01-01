@@ -15,6 +15,9 @@
 #include <cstdlib>
 #include <iostream>
 #include <future>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -113,6 +116,7 @@ struct alignas(16) PostUboData {
     float height;
     float filterMode;
     float coc[4]; // pixel radius = abs(depth * coc.x + coc.y)
+    float shift[4];
 };
 
 } // namespace
@@ -137,6 +141,25 @@ float DeferredRenderer::topPlaneY(bool flipBack) const {
     return liftY + (flipBack ? (midYM - mManifest.boardYBot_mm * 0.001f)
                              : (mManifest.boardYTop_mm * 0.001f - midYM));
 }
+
+#if defined(SEXCRANDR_CPU_TRACE) || defined(SEXCRANDR_CPU_FINISH)
+bool CpuTrace::able() {
+    static const bool can = [] {
+        const char* said = std::getenv("SEXCRANDR_CPU");
+        if (said && *said == '0') return false;
+#ifdef _MSC_VER
+        int a[4], b[4];
+        __cpuid(a, 1);
+        __cpuidex(b, 7, 0);
+        constexpr int kFirst = 1 << 12 | 1 << 27 | 1 << 28 | 1 << 29; // FMA, XSAVE in use, AVX, F16C
+        return (a[2] & kFirst) == kFirst && (_xgetbv(0) & 6) == 6 && (b[1] & (1 << 5)) && (b[1] & (1 << 3));
+#else
+        return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c") && __builtin_cpu_supports("bmi");
+#endif
+    }();
+    return can;
+}
+#endif
 
 bool DeferredRenderer::init(const WgpuContext& ctx, const std::filesystem::path& assetsDir,
                             const std::filesystem::path& shadersDir, WGPUTextureFormat displayFormat) {
@@ -513,6 +536,7 @@ void DeferredRenderer::createPipelines(const WgpuContext& ctx, const std::filesy
         accum.get();
         tone.get();
         mLensPipe = makePostPipe("fs_lens", WGPUTextureFormat_RGBA16Float, "lens_pipe");
+        mNearPipe = makePostPipe("fs_near", WGPUTextureFormat_RGBA16Float, "near_pipe");
         wgpuShaderModuleRelease(mod);
         wgpuPipelineLayoutRelease(pl);
     }
@@ -1082,7 +1106,7 @@ void DeferredRenderer::loadHdriIfNeeded(const WgpuContext& ctx, const std::files
     WGPUBuffer prevTable = mEnvTable;
     const auto table = envTable(pixels, nextTex.width, nextTex.height);
     mRoomLight = roomLight(pixels, nextTex.width, nextTex.height);
-    mEnvTable = ctx.createBuffer(table.data(), table.size() * sizeof(float), WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "env_table");
+    mEnvTable = ctx.createBuffer(table.data(), table.size() * sizeof(float), WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc, "env_table");
     GpuTexture prevTex = mHdriTex;
     mHdriTex = nextTex;
     mLoadedHdriPath = p;
@@ -1102,21 +1126,21 @@ void DeferredRenderer::createTargets(const WgpuContext& ctx, uint32_t w, uint32_
     mJoined = false;
     for (int i = 0; i < 5; ++i) {
         mGBufRT[i].release();
-        mGBufRT[i] = ctx.createRenderTarget(mWidth, mHeight, WGPUTextureFormat_RGBA16Float, 0, "gbuf_rt");
+        mGBufRT[i] = ctx.createRenderTarget(mWidth, mHeight, WGPUTextureFormat_RGBA16Float, WGPUTextureUsage_CopySrc, "gbuf_rt");
     }
     mGBufDepth.release();
-    mGBufDepth = ctx.createRenderTarget(mWidth, mHeight, WGPUTextureFormat_Depth32Float, 0, "gbuf_depth");
+    mGBufDepth = ctx.createRenderTarget(mWidth, mHeight, WGPUTextureFormat_Depth32Float, WGPUTextureUsage_CopySrc, "gbuf_depth");
 
     mHdrCurrent.release();
     mHdrCurrent = ctx.createRenderTarget(mWidth, mHeight, WGPUTextureFormat_RGBA32Float,
-                                         WGPUTextureUsage_StorageBinding, "hdr_cur");
+                                         WGPUTextureUsage_StorageBinding | WGPUTextureUsage_CopyDst, "hdr_cur");
 
     mAovAlbedoCur.release();
     mAovAlbedoCur = ctx.createRenderTarget(mWidth, mHeight, WGPUTextureFormat_RGBA32Float,
-                                           WGPUTextureUsage_StorageBinding, "aov_alb_cur");
+                                           WGPUTextureUsage_StorageBinding | WGPUTextureUsage_CopyDst, "aov_alb_cur");
     mAovNormalCur.release();
     mAovNormalCur = ctx.createRenderTarget(mWidth, mHeight, WGPUTextureFormat_RGBA32Float,
-                                           WGPUTextureUsage_StorageBinding, "aov_nrm_cur");
+                                           WGPUTextureUsage_StorageBinding | WGPUTextureUsage_CopyDst, "aov_nrm_cur");
 
     for (int i = 0; i < 2; ++i) {
         mAccum[i].release();
@@ -1131,6 +1155,7 @@ void DeferredRenderer::createTargets(const WgpuContext& ctx, uint32_t w, uint32_
     }
     mLarger.release();
     mLens.release();
+    mNear.release();
     mHeadlessOut.release();
     mHeadlessOut = ctx.createRenderTarget(mWidth, mHeight, WGPUTextureFormat_RGBA8Unorm,
                                           WGPUTextureUsage_CopySrc, "headless_out");
@@ -1208,6 +1233,9 @@ void DeferredRenderer::rebuildAccumBindGroups(const WgpuContext& ctx) {
 }
 
 void DeferredRenderer::rebuildPathTraceBindGroups(const WgpuContext& ctx) {
+#ifdef SEXCRANDR_CPU_TRACE
+    mCpuTrace.forget();
+#endif
     if (mPtBG0) { wgpuBindGroupRelease(mPtBG0); mPtBG0 = nullptr; }
     if (mPtBG1) { wgpuBindGroupRelease(mPtBG1); mPtBG1 = nullptr; }
     if (mClearBG1) { wgpuBindGroupRelease(mClearBG1); mClearBG1 = nullptr; }
@@ -1237,7 +1265,7 @@ void DeferredRenderer::rebuildPathTraceBindGroups(const WgpuContext& ctx) {
     e0[16].size = WGPU_WHOLE_SIZE;
     if (!mEnvTable) {
         const float none[4]{};
-        mEnvTable = ctx.createBuffer(none, sizeof(none), WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "env_table");
+        mEnvTable = ctx.createBuffer(none, sizeof(none), WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc, "env_table");
     }
     e0[17].binding = 17; e0[17].buffer = mEnvTable; e0[17].size = WGPU_WHOLE_SIZE;
     e0[18].binding = 18; e0[18].textureView = mTopLay.view ? mTopLay.view : mWhiteTex.view;
@@ -1453,13 +1481,14 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     Vec3 target = cam.targetOffset;
     // A moving view goes on from its pictures before (Past.h), so its samples do not begin again with each.
     const bool joining = rs.realtime && !rs.pathtrace && !rs.rtIndirect;
-    // A film larger than what is drawn for it is joined, blurred by the lens and developed at its own size (showLarger).
-    const bool grows = joining && rs.larger > 1.0f;
+    // A film is joined, blurred by the lens and developed at its own size, which may be larger than what is drawn for it (showLarger).
+    const bool grows = joining && (rs.film || rs.larger > 1.0f);
     mPastNow = grows ? &mPastLarger : &mPast;
     // So does a traced film, or its grain would stand still.
     const bool onward = rs.onward && rs.pathtrace;
     mCleanShown = false;
     mShowLarger = runTonemap && targetView;
+    mUnseen = rs.unseen;
     const uint32_t place = onward ? 1 + mTraced++ % 4096 : sampleIdx;
     const uint32_t offset = joining ? 1 + mMoving++ % 16 : place;
     if (offset > 1) {
@@ -1725,8 +1754,8 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
         }
         if (clearAt[2] == 0 || clearAt[3] == 0) clear = false;
     }
+    PathTraceUboData ptu{};
     if (useRayTracing || clear) {
-        PathTraceUboData ptu{};
         std::memcpy(ptu.panels, lu.panels, sizeof(lu.panels));
         std::memcpy(ptu.invViewProj, invVp.m, sizeof(ptu.invViewProj));
         ptu.cameraPos[0] = eye.x; ptu.cameraPos[1] = eye.y; ptu.cameraPos[2] = eye.z; ptu.cameraPos[3] = topY;
@@ -1782,6 +1811,10 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     pu.coc[2] = joining && mPastNow->last() ? 1.0f : 0.0f;
     pu.coc[3] = onward || grows ? 1.0f : 0.0f;
     if (grows) pu.filterMode = 0.0f;
+    if (joining || onward) {
+        pu.shift[0] = jx * float(mWidth) * 0.5f;
+        pu.shift[1] = -jy * float(mHeight) * 0.5f;
+    }
     wgpuQueueWriteBuffer(ctx.queue, mPostUbo, 0, &pu, sizeof(pu));
     if ((onward || grows) && runTonemap && rs.larger > 1.0f) { // a film larger than what is traced for it is developed at its own size
         pu.width = float(grown(mWidth, rs.larger));
@@ -1896,7 +1929,32 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     lap("surfaces");
 
     // --- Pass 3: Stage 2 GPU Compute Path Tracer / RT GI OR Stage 1 Deferred Lighting ---
-    if (useRayTracing || clear) {
+    bool byHand = false;
+#ifdef SEXCRANDR_CPU_TRACE
+    if (useRayTracing && !clear && ctx.software && CpuTrace::able()) {
+        WGPUCommandBuffer part = wgpuCommandEncoderFinish(enc, nullptr);
+        wgpuQueueSubmit(ctx.queue, 1, &part);
+        wgpuCommandBufferRelease(part);
+        wgpuCommandEncoderRelease(enc);
+        const auto or1 = [&](const GpuTexture& t) { return t.view ? &t : &mWhiteTex; };
+        const int printed = mScene.markings();
+        const GpuTexture* const out[3] = {&mHdrCurrent, &mAovAlbedoCur, &mAovNormalCur};
+        mHeat.mapGroup(ctx);
+        byHand = mCpuTrace.trace(ctx,
+            {{"uPt", &ptu, sizeof(ptu)}, {"bvhNodes", mBvh.nodes.data(), mBvh.nodes.size() * sizeof(GpuBvhNode)},
+             {"bvhTris", mBvh.triangles.data(), mBvh.triangles.size() * sizeof(GpuBvhTri)}, {"bvhTriTail", mBvh.triangles.data(), 0},
+             {"bvhMats", mBvh.materials.data(), mBvh.materials.size() * sizeof(GpuBvhMat)}},
+            {{"uFields", mHeat.fields()}, {"fieldAt", mHeat.fieldAt()}, {"lamps", mHeat.lamps(ctx)}, {"envTable", mEnvTable}},
+            {{"tRT0_", &mGBufRT[0], false}, {"tRT1_", &mGBufRT[1], false}, {"tRT2_", &mGBufRT[2], false}, {"tRT3_", &mGBufRT[3], false},
+             {"tRT4_", &mGBufRT[4], false}, {"tDepth", &mGBufDepth, false}, {"tHdri", &mHdriTex, true}, {"tBoardTopBC", or1(mTopBC), true},
+             {"tBoardBotBC", or1(mBotBC), true}, {"tBoardTopSurface", &mTopSurf, true}, {"tBoardBotSurface", &mBotSurf, true},
+             {"tBoardTopLayers", or1(mTopLay), true}, {"tBoardBotLayers", or1(mBotLay), true},
+             {"tMarkings", printed >= 0 && size_t(printed) < mEmbeddedTextures.size() ? &mEmbeddedTextures[printed] : &mWhiteTex, true}},
+            out, mWidth, mHeight);
+        enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
+    }
+#endif
+    if (!byHand && (useRayTracing || clear)) {
         WGPUComputePassEncoder cpass = wgpuCommandEncoderBeginComputePass(enc, nullptr);
         wgpuComputePassEncoderSetPipeline(cpass, clear ? mClearPipe : mPtPipe);
         wgpuComputePassEncoderSetBindGroup(cpass, 0, mPtBG0, 0, nullptr);
@@ -1992,7 +2050,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     wgpuQueueSubmit(ctx.queue, 1, &cb);
     wgpuCommandBufferRelease(cb);
     wgpuCommandEncoderRelease(enc);
-    if (grows && mShowLarger) showLarger(ctx, mPastLarger, mAccum[writeAccum].view, "fs_larger", rs.larger);
+    if (grows && mShowLarger) showLarger(ctx, mPastLarger, mAccum[writeAccum], "fs_larger", rs.larger);
 }
 
 void DeferredRenderer::presentAccumulated(const WgpuContext& ctx, WGPUTextureView targetView,
@@ -2002,10 +2060,10 @@ void DeferredRenderer::presentAccumulated(const WgpuContext& ctx, WGPUTextureVie
     if (mCleanShown || (mJoined && mPast.last())) {
         WGPUTextureView light = mCleanShown ? mLargerShown->last() : mPast.last();
         const bool lens = mCleanShown && targetView == mLarger.view && mLens.view;
-        if (lens) {
-            WGPUBindGroup group = postGroup(ctx, light);
+        const auto over = [&](WGPURenderPipeline pipe, WGPUTextureView to, WGPUTextureView with) {
+            WGPUBindGroup group = postGroup(ctx, light, with);
             WGPURenderPassColorAttachment ca{};
-            ca.view = mLens.view;
+            ca.view = to;
             ca.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
             ca.loadOp = WGPULoadOp_Clear;
             ca.storeOp = WGPUStoreOp_Store;
@@ -2013,16 +2071,26 @@ void DeferredRenderer::presentAccumulated(const WgpuContext& ctx, WGPUTextureVie
             rpd.colorAttachmentCount = 1;
             rpd.colorAttachments = &ca;
             WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
-            wgpuRenderPassEncoderSetPipeline(pass, mLensPipe);
+            wgpuRenderPassEncoderSetPipeline(pass, pipe);
             wgpuRenderPassEncoderSetBindGroup(pass, 0, group, 0, nullptr);
             wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
             wgpuRenderPassEncoderEnd(pass);
             wgpuRenderPassEncoderRelease(pass);
             wgpuBindGroupRelease(group);
+        };
+        if (mCleanShown) {
+            if (!mNear.view) mNear = ctx.createRenderTarget((mWidth + 15) / 16, (mHeight + 15) / 16, WGPUTextureFormat_RGBA16Float, 0, "near");
+            over(mNearPipe, mNear.view, nullptr);
         }
-        WGPUBindGroup shown = postGroup(ctx, light, lens ? mLens.view : nullptr);
+        if (lens) {
+            over(mLensPipe, mLens.view, mNear.view);
+            timed(ctx, enc, "lens");
+        }
+        WGPUBindGroup shown = postGroup(ctx, light, lens ? mLens.view : mCleanShown ? mNear.view : nullptr);
         if (mGlares) mGlare.spread(ctx, enc, mShaderDir, light, mGlareExposure, targetView == mLarger.view ? mShownLarger : 1.0f);
+        timed(ctx, enc, "spread");
         develop(ctx, enc, targetView, shown, part);
+        timed(ctx, enc, "develop");
         wgpuBindGroupRelease(shown);
     } else {
         if (mGlares) mGlare.spread(ctx, enc, mShaderDir, mAccum[1 - mAccumIndex].view, mGlareExposure);
@@ -2223,29 +2291,136 @@ bool DeferredRenderer::denoiseAccumulated(const WgpuContext& ctx, int* outElapse
 }
 
 // Joins `light` with the pictures of a film before it, `larger` times wider and higher than it is, and develops that.
-void DeferredRenderer::showLarger(const WgpuContext& ctx, Past& past, WGPUTextureView light, const char* way, float larger) {
-    const auto began = std::chrono::steady_clock::now();
+void DeferredRenderer::timed(const WgpuContext& ctx, WGPUCommandEncoder& enc, const char* pass) {
+    static const bool wanted = std::getenv("SEXCRANDR_PROFILE") != nullptr;
+    static auto began = std::chrono::steady_clock::now();
+    if (!wanted) return;
+    WGPUCommandBuffer part = wgpuCommandEncoderFinish(enc, nullptr);
+    wgpuQueueSubmit(ctx.queue, 1, &part);
+    wgpuCommandBufferRelease(part);
+    wgpuCommandEncoderRelease(enc);
+    wgpuDevicePoll(ctx.device, true, nullptr);
+    const auto now = std::chrono::steady_clock::now();
+    if (pass) std::cout << "pass " << pass << ' ' << std::chrono::duration<double, std::milli>(now - began).count() << std::endl;
+    began = now;
+    enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
+}
+
+#ifdef SEXCRANDR_CPU_FINISH
+bool DeferredRenderer::finishByHand(const WgpuContext& ctx, const GpuTexture& light, bool traced, float larger) {
+    PostUboData pu;
+    if (!ctx.software || larger <= 1.0f || !CpuTrace::able() || mPostLarger.size() != sizeof(pu)) return false;
+    std::memcpy(&pu, mPostLarger.data(), sizeof(pu));
+    if (pu.toneMode >= 0.5f) return false;
+    if (mDeveloping.valid()) mDeveloping.wait(); // it reads what is written here
+    static const bool timed = std::getenv("SEXCRANDR_PROFILE") != nullptr;
+    auto began = std::chrono::steady_clock::now();
+    const auto lap = [&](const char* pass) {
+        const auto now = std::chrono::steady_clock::now();
+        if (timed) std::cout << "pass " << pass << ' ' << std::chrono::duration<double, std::milli>(now - began).count() << std::endl;
+        began = now;
+    };
+    const uint32_t w = grown(mWidth, larger), h = grown(mHeight, larger);
+    CpuFinish::View view{};
+    std::memcpy(view.fromNow, mTracedView.fromNow.m, sizeof(view.fromNow));
+    std::memcpy(view.now, mTracedView.now.m, sizeof(view.now));
+    std::memcpy(view.onBoard, mTracedView.onBoard.m, sizeof(view.onBoard));
+    view.samples = float(mTracedView.samples);
+    view.displays = mTracedView.begun.size();
+    view.begun = view.displays ? reinterpret_cast<const float(*)[6]>(mTracedView.begun.data()) : nullptr;
+    if (!ctx.look({&light, &mGBufDepth}, [&](const uint8_t* const* at, const size_t* pitch) {
+            lap("read");
+            mFinish.join({at[0], pitch[0], light.format == WGPUTextureFormat_RGBA16Float, at[1], pitch[1], mWidth, mHeight}, view,
+                         traced ? CpuFinish::Way{1.5f, 0.15f, 15.0f} : CpuFinish::Way{1.25f, 0.0f, 28.0f}, w, h); // past.wgsl's
+        })) return false;
+    if (!traced) {
+        std::vector<uint16_t> before;
+        mFinish.small(before);
+        mPastLarger.know(ctx, before, mWidth, mHeight, mTracedView.now);
+    }
+    lap("join");
+    if (mUnseen) return true;
+    const CpuFinish::Tone tone{pu.exposure, pu.bloomAmount, pu.vignette, {pu.coc[0], pu.coc[1]}, {pu.shift[0], pu.shift[1]}};
+    struct Glow { std::vector<uint8_t> light; size_t pitch = 0; uint32_t w = 1, h = 1; } glow;
+    if (mGlares && mGlare.first()) {
+        const GpuTexture& first = *mGlare.first();
+        std::vector<uint16_t> bright;
+        mFinish.bright(mGlareExposure, mGlare.block() * larger, first.width, first.height, bright);
+        WGPUTexelCopyTextureInfo to{};
+        to.texture = first.texture;
+        to.aspect = WGPUTextureAspect_All;
+        WGPUTexelCopyBufferLayout layout{};
+        layout.bytesPerRow = first.width * 8;
+        layout.rowsPerImage = first.height;
+        const WGPUExtent3D size{first.width, first.height, 1};
+        wgpuQueueWriteTexture(ctx.queue, &to, bright.data(), bright.size() * 2, &layout, &size);
+        WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
+        mGlare.spread(ctx, enc, mShaderDir, nullptr, mGlareExposure, larger);
+        WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
+        wgpuQueueSubmit(ctx.queue, 1, &cb);
+        wgpuCommandBufferRelease(cb);
+        wgpuCommandEncoderRelease(enc);
+        const GpuTexture& made = *mGlare.glow();
+        if (!ctx.look({&made}, [&](const uint8_t* const* at, const size_t* pitch) {
+                glow = {{at[0], at[0] + pitch[0] * made.height}, pitch[0], made.width, made.height};
+            })) return false;
+        lap("spread");
+    }
+    std::promise<std::vector<uint8_t>> seen;
+    mByHand = seen.get_future();
+    mDeveloping = std::async(std::launch::async, [this, tone, glow = std::move(glow), seen = std::move(seen), to = std::move(mLent)]() mutable {
+        mFinish.develop(tone, glow.light.empty() ? nullptr : glow.light.data(), glow.pitch, glow.w, glow.h, to);
+        seen.set_value(std::move(to));
+    });
+    mLent.clear();
+    if (timed) {
+        mDeveloping.wait();
+        lap("develop");
+    }
+    if (mHeat.active() || (!mStill && mLit.any())) { // what lies over the picture is still the shaders'
+        const auto seenAs = mByHand.get();
+        WGPUTexelCopyTextureInfo to{};
+        to.texture = mLarger.texture;
+        to.aspect = WGPUTextureAspect_All;
+        WGPUTexelCopyBufferLayout layout{};
+        layout.bytesPerRow = w * 4;
+        layout.rowsPerImage = h;
+        const WGPUExtent3D size{w, h, 1};
+        wgpuQueueWriteTexture(ctx.queue, &to, seenAs.data(), seenAs.size(), &layout, &size);
+        WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
+        overlays(ctx, enc, mLarger.view, WGPUTextureFormat_RGBA8Unorm, nullptr);
+        WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
+        wgpuQueueSubmit(ctx.queue, 1, &cb);
+        wgpuCommandBufferRelease(cb);
+        wgpuCommandEncoderRelease(enc);
+    }
+    return true;
+}
+#endif
+
+void DeferredRenderer::showLarger(const WgpuContext& ctx, Past& past, const GpuTexture& light, const char* way, float larger) {
+    mByHand = {};
+    mShownLarger = larger;
+    if (larger > 1.0f && !mLarger.view) mLarger = ctx.createRenderTarget(grown(mWidth, larger), grown(mHeight, larger), WGPUTextureFormat_RGBA8Unorm,
+                                                                         WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst, "larger");
+#ifdef SEXCRANDR_CPU_FINISH
+    if (finishByHand(ctx, light, &past == &mPastTraced, larger)) return;
+#endif
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
-    past.join(ctx, enc, mShaderDir, mLinearSampler, light, mGBufDepth.view, mTracedView, grown(mWidth, larger), grown(mHeight, larger), way);
+    timed(ctx, enc, nullptr);
+    past.join(ctx, enc, mShaderDir, mLinearSampler, light.view, mGBufDepth.view, mTracedView, grown(mWidth, larger), grown(mHeight, larger), way);
+    timed(ctx, enc, "join");
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
     wgpuQueueSubmit(ctx.queue, 1, &cb);
     wgpuCommandBufferRelease(cb);
     wgpuCommandEncoderRelease(enc);
     if (larger > 1.0f) {
-        if (!mLarger.view) mLarger = ctx.createRenderTarget(grown(mWidth, larger), grown(mHeight, larger), WGPUTextureFormat_RGBA8Unorm,
-                                                            WGPUTextureUsage_CopySrc, "larger");
         if (!mLens.view) mLens = ctx.createRenderTarget(mWidth, mHeight, WGPUTextureFormat_RGBA16Float, 0, "lens");
         wgpuQueueWriteBuffer(ctx.queue, mPostUbo, 0, mPostLarger.data(), mPostLarger.size());
     }
     mCleanShown = true;
     mLargerShown = &past;
-    mShownLarger = larger;
     presentAccumulated(ctx, larger > 1.0f ? mLarger.view : mHeadlessOut.view);
-    static const bool timed = std::getenv("SEXCRANDR_PROFILE") != nullptr;
-    if (timed) {
-        wgpuDevicePoll(ctx.device, true, nullptr);
-        std::cout << "pass finish " << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count() << std::endl;
-    }
 }
 
 bool DeferredRenderer::renderTraced(const WgpuContext& ctx, const CameraState& cam, RenderSettings rs, uint32_t samples, bool finest,
@@ -2254,10 +2429,10 @@ bool DeferredRenderer::renderTraced(const WgpuContext& ctx, const CameraState& c
     rs.realtime = rs.rtIndirect = false;
     ensureBvhForFlip(ctx, rs.flipBack);
     if (!mPtPipe || !mPtBG0 || !mPtBG1) return false;
-    if (alone) mPastTraced.forget();
+    if (alone) { mPastTraced.forget(); forgetFinish(); }
     if (mClean.width != mWidth || mClean.height != mHeight || !mClean.view) {
         mClean.release();
-        mClean = ctx.createRenderTarget(mWidth, mHeight, WGPUTextureFormat_RGBA16Float, WGPUTextureUsage_CopyDst, "clean");
+        mClean = ctx.createRenderTarget(mWidth, mHeight, WGPUTextureFormat_RGBA16Float, WGPUTextureUsage_CopyDst | WGPUTextureUsage_CopySrc, "clean");
         mClean.width = mWidth;
         mClean.height = mHeight;
     }
@@ -2269,7 +2444,7 @@ bool DeferredRenderer::renderTraced(const WgpuContext& ctx, const CameraState& c
                          mWidth, mHeight, finest)) return false;
     static const bool timed = std::getenv("SEXCRANDR_PROFILE") != nullptr;
     if (timed) std::cout << "pass clean " << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count() << std::endl;
-    showLarger(ctx, mPastTraced, mClean.view, "fs_traced", rs.larger);
+    showLarger(ctx, mPastTraced, mClean, "fs_traced", rs.larger);
     return true;
 }
 
@@ -2396,6 +2571,7 @@ void DeferredRenderer::shutdown() {
     mAovNormalAccum[0].release(); mAovNormalAccum[1].release();
     mLarger.release();
     mLens.release();
+    mNear.release();
     mHeadlessOut.release();
     mKept.release();
     mHeat.release();
@@ -2421,6 +2597,7 @@ void DeferredRenderer::shutdown() {
 
     auto relBGL = [](WGPUBindGroupLayout& l) { if (l) { wgpuBindGroupLayoutRelease(l); l = nullptr; } };
     if (mLensPipe) { wgpuRenderPipelineRelease(mLensPipe); mLensPipe = nullptr; }
+    if (mNearPipe) { wgpuRenderPipelineRelease(mNearPipe); mNearPipe = nullptr; }
     relBGL(mShadowBGL); relBGL(mFrameBGL); relBGL(mMatBGL); relBGL(mLightBGL); relBGL(mPostBGL);
     relBGL(mPtBGL0); relBGL(mPtBGL1);
 

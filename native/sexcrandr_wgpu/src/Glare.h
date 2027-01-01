@@ -14,6 +14,10 @@ class Glare {
     WGPUTextureView resize(const WgpuContext& ctx, uint32_t width, uint32_t height);
     void spread(const WgpuContext& ctx, WGPUCommandEncoder enc, const std::filesystem::path& shaders, WGPUTextureView light, float exposure,
                 float larger = 1.0f); // how many times larger `light` is than the picture resize was told of
+    // The first level, for whoever has it already: then `light` is null.
+    const GpuTexture* first() const { return mDown.empty() ? nullptr : &mDown[0]; }
+    float block() const { return float(mBlock); }
+    const GpuTexture* glow() const { return mUp.empty() ? nullptr : &mUp[0]; }
     WGPUTextureView view() const { return mUp.empty() ? nullptr : mUp[0].view; }
     void release();
 

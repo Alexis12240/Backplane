@@ -10,6 +10,8 @@
 #include "Sieve.h"
 #include "VecMath.h"
 #include "SceneConfig.h"
+#include "CpuFinish.h"
+#include "CpuTrace.h"
 #include "WgpuContext.h"
 
 #include <filesystem>
@@ -20,6 +22,7 @@
 #include <array>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace sexcrandr::wgpu_app {
@@ -73,7 +76,9 @@ struct RenderSettings {
     bool rtIndirect = false;   // Stage 2 interactive RT bounce/reflections
     bool useOidn = false;      // Stage 2 OIDN final export denoise
     bool onward = false;       // a traced picture that goes on from the ones before it: only by renderTraced
+    bool film = false;         // a realtime picture that is written, not shown: the whole lens is made of it (lensBlur), and not a sketch
     float larger = 1.0f;       // and how many times wider and higher than what is traced for it, 1 to 3: for renderTraced and a realtime picture
+    bool unseen = false;       // it is only for the next one to go on from: what would only be looked at may be left out
     int looks = 4;             // of such a picture: the samples of a pixel that shows a clear body, for each of the others
 
     float exposure = -0.35f;
@@ -170,9 +175,14 @@ class DeferredRenderer {
         return ctx.readTextureRGBA8(mHeadlessOut.texture, mWidth, mHeight, screen);
     }
 
+    // Memory for the next such picture: taking as much anew for each costs more than filling it.
+    void lend(std::vector<uint8_t> memory) { mLent = std::move(memory); }
     // The last picture of renderTraced with `larger` over 1.
-    std::vector<uint8_t> readLarger(const WgpuContext& ctx) const {
-        return ctx.readTextureRGBA8(mLarger.texture, mLarger.width, mLarger.height);
+    std::future<std::vector<uint8_t>> readLarger(const WgpuContext& ctx) {
+        if (mByHand.valid()) return std::move(mByHand);
+        std::promise<std::vector<uint8_t>> read;
+        read.set_value(ctx.readTextureRGBA8(mLarger.texture, mLarger.width, mLarger.height));
+        return read.get_future();
     }
 
     // Build/rebuild Stage 2 BVH when board flip changes.
@@ -199,7 +209,7 @@ class DeferredRenderer {
     const std::vector<std::string>& partNames() const { return mScene.parts; }
     // The box of each part, in the scene's own metres.
     std::map<std::string, std::pair<Vec3, Vec3>> partBounds() const;
-    void forgetPast() { mPast.forget(); mPastTraced.forget(); mPastLarger.forget(); }
+    void forgetPast() { mPast.forget(); mPastTraced.forget(); mPastLarger.forget(); forgetFinish(); }
     Mat4 assemblyMatrix(bool flipBack) const;
     float topPlaneY(bool flipBack) const;
     void loadHdriIfNeeded(const WgpuContext& ctx, const std::filesystem::path& hdrPath);
@@ -235,13 +245,31 @@ class DeferredRenderer {
     SceneBvh mBvh;
     HeatLayer mHeat;
     LitPart mLit;
+#ifdef SEXCRANDR_CPU_TRACE
+    CpuTrace mCpuTrace;
+#endif
+#ifdef SEXCRANDR_CPU_FINISH
+    CpuFinish mFinish;
+    bool finishByHand(const WgpuContext& ctx, const GpuTexture& light, bool traced, float larger); // showLarger without a card
+#endif
+    std::future<std::vector<uint8_t>> mByHand; // the last picture so made, until it is read
+    std::vector<uint8_t> mLent;
+    std::future<void> mDeveloping; // it is developed while the next is drawn
     Sieve mSieve;
     Past mPast;            // the pictures of a moving view before this one
     Past mPastTraced;      // the same of a traced film
     Past mPastLarger;      // and of a drawn one larger than what is drawn for it
     bool mShowLarger = false;
+    bool mUnseen = false;
     Past* mPastNow = &mPast; // which of the two that are drawn
-    void showLarger(const WgpuContext& ctx, Past& past, WGPUTextureView light, const char* way, float larger);
+    void forgetFinish() {
+#ifdef SEXCRANDR_CPU_FINISH
+        if (mDeveloping.valid()) mDeveloping.wait();
+        mFinish.forget();
+#endif
+    }
+    static void timed(const WgpuContext& ctx, WGPUCommandEncoder& enc, const char* pass); // with SEXCRANDR_PROFILE: how long since the last
+    void showLarger(const WgpuContext& ctx, Past& past, const GpuTexture& light, const char* way, float larger);
     GpuTexture mClean;     // its last picture, without its grain
     Past* mLargerShown = nullptr;
     float mShownLarger = 1.0f; // how many times larger than what is drawn mLarger is
@@ -333,8 +361,9 @@ class DeferredRenderer {
     GpuTexture mAovNormalAccum[2]; // RGBA32Float (Stage 2 OIDN normal AOV running average)
     GpuTexture mRtIndirect;        // RGBA16Float (placeholder)
     GpuTexture mLarger;            // the same for a traced film larger than the rest
+    GpuTexture mNear;              // how far what is out of focus in front reaches, one number for 16 by 16 pixels (fs_near)
     GpuTexture mLens;              // its blur (fs_lens)
-    WGPURenderPipeline mLensPipe = nullptr;
+    WGPURenderPipeline mLensPipe = nullptr, mNearPipe = nullptr;
     std::vector<uint8_t> mPostLarger;
     GpuTexture mHeadlessOut;       // RGBA8Unorm (for headless PNG readback)
 
