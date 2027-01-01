@@ -721,6 +721,7 @@ class Playing {
             // What the mirrors show and the fine detail come from the pictures before: the first after a cut is made a few times over.
             for (int k = mCut ? kFirst : 1; k > 0; --k) {
                 renderer.resetAccumulation();
+                rs.unseen = k > 1;
                 for (uint32_t i = 1; i <= samples; ++i) renderer.renderSample(ctx, cam, rs, renderer.offscreenView(), i == samples);
             }
         }

@@ -1488,6 +1488,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     const bool onward = rs.onward && rs.pathtrace;
     mCleanShown = false;
     mShowLarger = runTonemap && targetView;
+    mUnseen = rs.unseen;
     const uint32_t place = onward ? 1 + mTraced++ % 4096 : sampleIdx;
     const uint32_t offset = joining ? 1 + mMoving++ % 16 : place;
     if (offset > 1) {
@@ -2338,6 +2339,7 @@ bool DeferredRenderer::finishByHand(const WgpuContext& ctx, const GpuTexture& li
         mPastLarger.know(ctx, before, mWidth, mHeight, mTracedView.now);
     }
     lap("join");
+    if (mUnseen) return true;
     const CpuFinish::Tone tone{pu.exposure, pu.bloomAmount, pu.vignette, {pu.coc[0], pu.coc[1]}, {pu.shift[0], pu.shift[1]}};
     struct Glow { std::vector<uint8_t> light; size_t pitch = 0; uint32_t w = 1, h = 1; } glow;
     if (mGlares && mGlare.first()) {

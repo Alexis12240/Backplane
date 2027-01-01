@@ -78,6 +78,7 @@ struct RenderSettings {
     bool onward = false;       // a traced picture that goes on from the ones before it: only by renderTraced
     bool film = false;         // a realtime picture that is written, not shown: the whole lens is made of it (lensBlur), and not a sketch
     float larger = 1.0f;       // and how many times wider and higher than what is traced for it, 1 to 3: for renderTraced and a realtime picture
+    bool unseen = false;       // it is only for the next one to go on from: what would only be looked at may be left out
     int looks = 4;             // of such a picture: the samples of a pixel that shows a clear body, for each of the others
 
     float exposure = -0.35f;
@@ -259,6 +260,7 @@ class DeferredRenderer {
     Past mPastTraced;      // the same of a traced film
     Past mPastLarger;      // and of a drawn one larger than what is drawn for it
     bool mShowLarger = false;
+    bool mUnseen = false;
     Past* mPastNow = &mPast; // which of the two that are drawn
     void forgetFinish() {
 #ifdef SEXCRANDR_CPU_FINISH
