@@ -16,6 +16,7 @@ class Past {
         Mat4 fromNow; // the last sample's screen to the world
         Mat4 now;     // the world to the screen, without the samples' offsets
         uint32_t samples = 1;
+        float taken[2]{}; // how far off the samples looked on average, as a part of the picture: where the middle of their sum is
         Mat4 onBoard{};                              // the world to the board, m
         std::vector<std::array<float, 6>> begun{};   // displays that show another picture than before: corner and two sides, mm on it
     };

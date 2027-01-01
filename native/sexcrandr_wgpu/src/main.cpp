@@ -667,6 +667,7 @@ class Playing {
                 return false;
             }
         }
+        sayStep("film");
         std::cout << "play began " << mShots->seconds() << std::endl;
         return true;
     }
@@ -758,6 +759,8 @@ class Playing {
             else for (uint32_t i = 1; i <= finest(); ++i) renderer.renderSample(ctx, cam, rs, renderer.offscreenView(), i == finest());
             renderer.readOffscreen(ctx);
             took = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+            sayStep(k ? "second picture" : "first picture");
+            if (took <= kMost) break; // with its shaders to make, and quick all the same
         }
         renderer.forgetPast();
         mSparing = took > kMost;
@@ -1393,6 +1396,8 @@ int main(int argc, char** argv) {
                 return 3;
             }
             phase("raster");
+            sayStep("drawing shaders");
+            if (!playFile.empty() && !saveFile.empty()) renderer.prefetchTrace(ctx); // a film wants them for its first picture
             if (flagWait) {
                 renderer.prefetchTrace(ctx);
                 std::cout << "waiting" << std::endl;

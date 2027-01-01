@@ -1,4 +1,5 @@
-"""medir-clips.py [APP]: how long this computer takes to save a 4K film with SexyRendr, drawn and traced, and traced from half the size.
+"""medir-clips.py [APP]: how long this computer takes to save a 4K film with SexyRendr, drawn and traced, and traced from half the size,
+how long each step of the start takes, and how fast a view turns.
 Started by "Medir clips 4K.cmd", beside it in the folder that holds `app`. Writes resultado-clips-4k.txt there, and the films in clips-4k."""
 import json
 import os
@@ -67,12 +68,64 @@ def card(fields):
         return []
 
 
+def steps_of(said):
+    """The steps of the start that took a while, from the renderer's `step NAME SECONDS s`."""
+    steps = [s[5:].rsplit(" ", 2) for s in said if s.startswith("step ") and s.endswith(" s")]
+    return ", ".join(f"{name} {float(took):.2f}" for name, took, _ in steps if float(took) >= 0.01)
+
+
+def turn(width, height, seconds=4.0):
+    """Turns the view as the app does: each picture is asked for when the one before has arrived."""
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith("SEXCRANDR_")}, "SEXCRANDR_ASSETS_DIR": str(app / "sexcrandr-assets"), "BACKPLANE_STUDIO_TIMING": "1"}
+    start, said, times = time.monotonic(), [], []
+    p = subprocess.Popen([str(exe), "--headless", "--scene", board, "--serve", "--raw", "--studio", "dark", "--width", str(width), "--height", str(height)],
+                         env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **quiet)
+    stop = threading.Timer(MOST, p.kill)
+    stop.start()
+
+    def picture():
+        while line := p.stdout.readline():
+            words = line.split()
+            if words[:1] == [b"raw"]:
+                left = int(words[1])
+                while left and (piece := p.stdout.read(left)):
+                    left -= len(piece)
+                if left or words[4] == b"0":  # not one of a view at rest, traced
+                    return not left
+                continue
+            said.append(line.decode("utf-8", "replace").strip()[:300])
+        return False
+
+    first = None
+    try:
+        if picture():
+            first = last = time.monotonic()
+            while last - first < seconds:
+                p.stdin.write(b"orbit 2 0.3\n")
+                p.stdin.flush()
+                if not picture():
+                    break
+                times.append(time.monotonic() - last)
+                last = time.monotonic()
+    except OSError:
+        pass
+    stop.cancel()
+    p.kill()
+    p.wait()
+    say(f"Girar la vista a {width}x{height}:")
+    if not times:
+        return say("  NO SALIO: " + " | ".join(said[-6:]))
+    times = sorted(times[len(times) // 5:])  # the first ones wake the card up
+    say(f"  primera imagen a los {first - start:.1f} s; luego {len(times) / sum(times):.1f} imagenes por segundo ({times[len(times) // 2] * 1000:.1f} ms cada una, la mas lenta {times[-1] * 1000:.0f})")
+    say("  arranque por pasos, en s: " + steps_of([s for s in said if not s.startswith("step picture")]))
+
+
 def film(name, file, seconds, traced, **settings):
     """Saves one. Says its seconds a picture, from the times that the renderer says `play`, and how busy the card was meanwhile."""
     script, movie = out / "guion.json", out / (file + ".mp4")
     script.write_text(json.dumps({"shots": [{"seconds": seconds, "path": [{"look": "board", "yaw": -30, "pitch": 36}, {"yaw": -12, "pitch": 30}]}]}), encoding="utf-8")
     movie.unlink(missing_ok=True)
-    env = {**{k: v for k, v in os.environ.items() if not k.startswith("SEXCRANDR_")}, "SEXCRANDR_ASSETS_DIR": str(app / "sexcrandr-assets"), **settings}
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith("SEXCRANDR_")}, "SEXCRANDR_ASSETS_DIR": str(app / "sexcrandr-assets"), "BACKPLANE_STUDIO_TIMING": "1", **settings}
     print(f"{name}...", flush=True)
     start, began, half, end, said, over, busy = time.monotonic(), None, None, None, [], [], []
     p = subprocess.Popen([str(exe), "--headless", "--scene", board, "--play", str(script), "--save", str(movie), "--studio", "dark", "--width", SIZE[0], "--height", SIZE[1],
@@ -123,6 +176,8 @@ def film(name, file, seconds, traced, **settings):
         mean = [f"{sum(c) / len(c):.0f}" if c else "?" for c in number]
         most = [f"{max(c):.0f}" if c else "?" for c in number]
         say(f"  tarjeta: trabajo medio {mean[0]} %, memoria hasta {most[1]} MB, {mean[2]} W, {mean[3]} MHz, hasta {most[4]} grados")
+    if steps := steps_of(said):
+        say("  arranque por pasos, en s: " + steps)
     passes = {}
     for s in said:
         w = s.split()
@@ -155,4 +210,6 @@ for n, (name, file, seconds, traced, how) in enumerate((
 )):
     time.sleep(REST if n else 0)
     film(name, file, seconds, traced, **how)
+for width, height in ((1280, 720), (1920, 1080), (3840, 2160)):
+    turn(width, height)
 say(f"Terminado en {(time.monotonic() - before) / 60:.1f} min.")

@@ -1010,7 +1010,10 @@ bool DeferredRenderer::pollBvh(const WgpuContext& ctx, bool flipBack) {
 void DeferredRenderer::ensureBvhForFlip(const WgpuContext& ctx, bool flipBack, bool exact) {
     int want = flipBack ? 1 : 0;
     if (mBvhFlipState == want && (mBvhPosed == mPosed || !exact)) return;
-    if (mTracing.valid()) mTracing.get();
+    if (mTracing.valid()) {
+        mTracing.get();
+        sayStep("tracing shaders");
+    }
     if (!mPtPipe) createTracePipeline(ctx);
     mBvhFlipState = want;
     const bool begun = mPending.valid() && mPendingFlip == want && mPendingPosed == mPosed;
@@ -1019,7 +1022,9 @@ void DeferredRenderer::ensureBvhForFlip(const WgpuContext& ctx, bool flipBack, b
         mBvh = mPending.get();
     else
         mBvh.build(mScene, assemblyMatrix(flipBack), mMoved, !ctx.rays);
+    sayStep("tree");
     createBvhGpuBuffers(ctx);
+    sayStep("tree sent");
 }
 
 void DeferredRenderer::createBvhGpuBuffers(const WgpuContext& ctx) {
@@ -2011,11 +2016,19 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     mJoined = joining && !grows && runTonemap && targetView;
     WGPUBindGroup shown = mTonemapBG[writeAccum];
     if (mJoined) shown = postGroup(ctx, mPast.join(ctx, enc, mShaderDir, mLinearSampler, mAccum[writeAccum].view, mGBufDepth.view,
-                                                   {invVp, steady * Mat4::lookAt(baseEye, cam.targetOffset, up), sampleIdx, inverseMat4(model), mHeat.newPictures()}, mWidth, mHeight));
+                                                   {invVp, steady * Mat4::lookAt(baseEye, cam.targetOffset, up), sampleIdx, {}, inverseMat4(model), mHeat.newPictures()}, mWidth, mHeight));
 
+    if (onward || grows) {
+        if (sampleIdx <= 1) mTaken[0] = mTaken[1] = 0.0f;
+        const Mat4 back = steady * Mat4::lookAt(baseEye, cam.targetOffset, up) * invVp; // from this sample's screen to one without its offset
+        const float over = back.m[11] * 0.5f + back.m[15];
+        mTaken[0] += 0.5f * (back.m[8] * 0.5f + back.m[12]) / over;
+        mTaken[1] -= 0.5f * (back.m[9] * 0.5f + back.m[13]) / over;
+    }
     if ((onward || grows) && runTonemap) {
         // A traced one is cleaned first, and joined with the ones before then (renderTraced).
-        mTracedView = {invVp, steady * Mat4::lookAt(baseEye, cam.targetOffset, up), sampleIdx, inverseMat4(model), mHeat.newPictures()};
+        mTracedView = {invVp, steady * Mat4::lookAt(baseEye, cam.targetOffset, up), sampleIdx, {}, inverseMat4(model), mHeat.newPictures()};
+        for (int i = 0; i < 2; ++i) mTracedView.taken[i] = mTaken[i] / float(std::max(1u, sampleIdx));
         runTonemap = false;
     }
 
@@ -2326,6 +2339,7 @@ bool DeferredRenderer::finishByHand(const WgpuContext& ctx, const GpuTexture& li
     std::memcpy(view.now, mTracedView.now.m, sizeof(view.now));
     std::memcpy(view.onBoard, mTracedView.onBoard.m, sizeof(view.onBoard));
     view.samples = float(mTracedView.samples);
+    std::memcpy(view.taken, mTracedView.taken, sizeof(view.taken));
     view.displays = mTracedView.begun.size();
     view.begun = view.displays ? reinterpret_cast<const float(*)[6]>(mTracedView.begun.data()) : nullptr;
     if (!ctx.look({&light, &mGBufDepth}, [&](const uint8_t* const* at, const size_t* pitch) {

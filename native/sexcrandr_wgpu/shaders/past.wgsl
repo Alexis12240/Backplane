@@ -10,6 +10,7 @@ struct Uniforms {
     samples : f32,          // in this picture
     known   : f32,          // whether there is a picture before
     onBoard : mat4x4<f32>,  // the world to the board, m
+    taken   : vec4<f32>,    // xy: how far off the samples of this picture looked on average, as a part of it
     begun   : array<array<vec4<f32>, 2>, 4>, // displays that show another picture: corner and one side, mm; the other side, and whether there is one
 };
 
@@ -178,9 +179,8 @@ fn larger(at : vec4<f32>, room : f32, shimmer : f32, most : f32) -> Out {
     let size = vec2<i32>(textureDimensions(tDepth));
     let hi = size - 1;
     let times = u.size.y / f32(size.y);
-    // Where the point is in the picture as it was taken, with its offset.
-    let middle = u.now * (u.fromNow * vec4<f32>(0.0, 0.0, 0.5, 1.0));
-    let own = at.xy / times - (screen(middle) - 0.5) * vec2<f32>(size);
+    // Where the point is in the picture as it was taken, with the middle of its samples' offsets: that of the last one alone shook the film.
+    let own = at.xy / times - u.taken.xy * vec2<f32>(size);
     let px = clamp(vec2<i32>(floor(own)), vec2<i32>(0), hi);
     var mean = vec3<f32>(0.0);
     var square = vec3<f32>(0.0);

@@ -11,6 +11,7 @@ struct alignas(16) Ubo {
     float fromNow[16], now[16], past[16];
     float width, height, samples, known;
     float onBoard[16];
+    float taken[4];
     float begun[kDisplays][8]; // the first number after the six: whether there is one
 };
 } // namespace
@@ -100,6 +101,8 @@ WGPUTextureView Past::join(const WgpuContext& ctx, WGPUCommandEncoder enc, const
     u.width = float(width);
     u.height = float(height);
     u.samples = float(view.samples);
+    u.taken[0] = view.taken[0];
+    u.taken[1] = view.taken[1];
     u.known = mKnown && view.begun.size() <= kDisplays ? 1.0f : 0.0f;
     std::memcpy(u.onBoard, view.onBoard.m, sizeof(u.onBoard));
     for (size_t i = 0; i < std::min(view.begun.size(), kDisplays); ++i) {

@@ -194,8 +194,7 @@ void CpuFinish::join(const Light& in, const View& view, const Way& way, uint32_t
     });
 
     const float larger = float(height) / float(h);
-    const Four behind = times(view.fromNow, 0.0f, 0.0f, 0.5f, 1.0f), middle = times(view.now, behind.x, behind.y, behind.z, behind.w);
-    const Side across(width, in.width, larger, (screenX(middle) - 0.5f) * float(w)), down(height, in.height, larger, (screenY(middle) - 0.5f) * float(h));
+    const Side across(width, in.width, larger, view.taken[0] * float(w)), down(height, in.height, larger, view.taken[1] * float(h));
     const uint16_t *before = mLight[mAt].data(), *beforeFar = mFar[mAt].data();
     const int W = int(width), H = int(height), reach = int(std::ceil(float(W) / float(w)));
     // past.wgsl, foundWith: from how many samples a point is that moved so, 0 where it was not seen then.

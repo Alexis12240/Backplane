@@ -19,6 +19,7 @@ class CpuFinish {
     struct View { // past.wgsl's Uniforms
         float fromNow[16], now[16], onBoard[16];
         float samples;
+        float taken[2];
         const float (*begun)[6];
         size_t displays;
     };

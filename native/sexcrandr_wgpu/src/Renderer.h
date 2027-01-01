@@ -278,6 +278,7 @@ class DeferredRenderer {
     float mShownLarger = 1.0f; // how many times larger than what is drawn mLarger is
     bool mCleanShown = false;
     Past::View mTracedView;
+    float mTaken[2]{}; // the sum of its samples' offsets
     uint32_t mTraced = 0;  // samples of it so far
     bool mJoined = false;  // whether the picture on show is joined with them
     uint32_t mMoving = 0;  // samples of a moving view so far: each looks a little beside the ones before
