@@ -310,7 +310,14 @@ bool WgpuContext::init(SDL_Window* window, int width, int height, bool headless)
         if (rays) std::cout << ", ray tracing cores";
         std::cout << std::endl;
         // for the app that shows this window: what draws, tab separated (native/gpui/src/viewers/studio.rs)
-        if (std::getenv("BACKPLANE_SEXCRANDR_EMBED")) std::cout << "gpu " << kind << '\t' << api << '\t' << adapterName << std::endl;
+        if (std::getenv("BACKPLANE_SEXCRANDR_EMBED")) {
+            std::cout << "gpu " << kind << '\t' << api << '\t' << adapterName << std::endl;
+#ifdef SEXCRANDR_RAYS
+            std::cout << "rays " << (rays ? "on" : "off") << std::endl;
+#else
+            std::cout << "rays none" << std::endl; // a build without them
+#endif
+        }
         wgpuAdapterInfoFreeMembers(info);
     }
 

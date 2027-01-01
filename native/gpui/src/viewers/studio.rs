@@ -565,6 +565,10 @@ impl ChildPane {
                                 .detach();
                             return true;
                         }
+                        if let Some(rays) = event.strip_prefix("rays ") {
+                            times(match rays { "on" => "ray tracing cores: in use", "off" => "ray tracing cores: not in use", _ => "ray tracing cores: this build has no use of them" }); // i18n-ok: log
+                            return true;
+                        }
                         // the pane's own window: its next answer is what was right-clicked there
                         if let Some(at) = event.strip_prefix("menu ") {
                             let mut at = at.split(' ').filter_map(|v| v.parse::<f32>().ok());

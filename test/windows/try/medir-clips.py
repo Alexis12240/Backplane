@@ -1,0 +1,154 @@
+"""medir-clips.py [APP]: how long this computer takes to save a 4K film with SexyRendr, drawn and traced, with the card's ray tracing cores and without.
+Started by "Medir clips 4K.cmd", beside it in the folder that holds `app`. Writes resultado-clips-4k.txt there, and the films in clips-4k."""
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+here = Path(__file__).resolve().parent
+app = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else next((d for d in (here / "app", here) if (d / "sexcrandr-assets").is_dir()), here / "app")
+windows = os.name == "nt"
+exe = app / ("backplane-sexcrandr.exe" if windows else "backplane-sexcrandr")
+out, report = here / "clips-4k", here / "resultado-clips-4k.txt"
+SECONDS, MOST = float(os.environ.get("MEDIR_SEGUNDOS", 2)), float(os.environ.get("MEDIR_LIMITE", 150))  # of film; of waiting for one
+SIZE = os.environ.get("MEDIR_TAMANO", "3840x2160").split("x")
+quiet = {"creationflags": subprocess.CREATE_NO_WINDOW} if windows else {}
+lines = []
+
+
+def say(text=""):
+    print(text, flush=True)
+    lines.append(text)
+    report.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")  # as it goes: a run cut short leaves what it had
+
+
+def give_up(text):
+    say(text)
+    sys.exit(1)
+
+
+def kicads():
+    for root in {os.environ.get("ProgramFiles", r"C:\Program Files"), str(Path(os.environ.get("LOCALAPPDATA", "")) / "Programs")}:
+        yield from sorted(Path(root, "KiCad").glob("*/bin/kicad-cli.exe"), reverse=True)
+    if found := shutil.which("kicad-cli"):
+        yield Path(found)
+
+
+def scene():
+    """KiCad's own example board, prepared as the app does it (and at once when the app has)."""
+    if given := os.environ.get("MEDIR_ESCENA"):
+        return given
+    board = next((b for b in (here / "placa-de-ejemplo/pic_programmer.kicad_pcb", app / "demo/pic_programmer/pic_programmer.kicad_pcb") if b.exists()), None)
+    if not board:
+        give_up("No encuentro la placa de ejemplo pic_programmer.")
+    cli = next(kicads(), None)
+    if not cli:
+        give_up("No encuentro KiCad 10 o 9 instalado en Archivos de programa.")
+    print("Preparando la placa de ejemplo...", flush=True)
+    p = subprocess.run([sys.executable, "-I", "-X", "utf8", str(app / "sexcrandr-py/cli.py"), "prepare", "--pcb", str(board), "--kicad-cli", str(cli)],
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", **quiet)
+    for line in reversed(p.stdout.splitlines()):
+        if line.startswith("{") and "scene_json" in line:
+            return json.loads(line)["scene_json"]
+    give_up("No se pudo preparar la placa:\n" + "\n".join((p.stdout + p.stderr).splitlines()[-12:]))
+
+
+def card(fields):
+    """What NVIDIA's own tool says of the card, or nothing."""
+    try:
+        p = subprocess.run(["nvidia-smi", "--query-gpu=" + fields, "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10, **quiet)
+        return [v.strip() for v in p.stdout.splitlines()[0].split(",")] if p.returncode == 0 and p.stdout.strip() else []
+    except (OSError, subprocess.TimeoutExpired, IndexError):
+        return []
+
+
+def film(name, file, seconds, traced, **settings):
+    """Saves one. Says its seconds a picture, from the times that the renderer says `play`, and how busy the card was meanwhile."""
+    script, movie = out / "guion.json", out / (file + ".mp4")
+    script.write_text(json.dumps({"shots": [{"seconds": seconds, "path": [{"look": "board", "yaw": -30, "pitch": 36}, {"yaw": -12, "pitch": 30}]}]}), encoding="utf-8")
+    movie.unlink(missing_ok=True)
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith("SEXCRANDR_")}, "SEXCRANDR_ASSETS_DIR": str(app / "sexcrandr-assets"), **settings}
+    print(f"{name}...", flush=True)
+    start, began, half, end, said, over, busy = time.monotonic(), None, None, None, [], [], []
+    p = subprocess.Popen([str(exe), "--headless", "--scene", board, "--play", str(script), "--save", str(movie), "--studio", "dark", "--width", SIZE[0], "--height", SIZE[1],
+                          *(["--pathtrace"] if traced else [])], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **quiet)
+
+    def late():
+        over.append(1)
+        p.kill()
+
+    def watch():
+        while p.poll() is None:
+            if began and len(v := card("utilization.gpu,memory.used,power.draw,clocks.gr,temperature.gpu")) == 5:
+                busy.append(v)
+            time.sleep(0.5)
+
+    stop = threading.Timer(MOST, late)
+    stop.start()
+    threading.Thread(target=watch, daemon=True).start()
+    for line in p.stdout:
+        now, line = time.monotonic(), line.decode("utf-8", "replace").strip()
+        words = line.split()
+        if words[:1] == ["play"] and len(words) > 1:
+            if words[1] == "began":
+                began = now
+            elif words[1].isdigit():
+                half = half or now
+            elif words[1] == "ok":
+                end = now
+        said.append(line[:300])
+    p.wait()
+    stop.cancel()
+    pictures = round(seconds * 30)
+    cores = any("ray tracing cores" in s for s in said)
+    say(f"{name}:")
+    if end and began and movie.exists():
+        say(f"  {(end - start):.1f} s en total para {pictures} imagenes ({movie.stat().st_size / 1e6:.1f} MB); arranque {began - start:.1f} s")
+        say(f"  {(end - began) / pictures:.3f} s por imagen, con la primera")
+        if half and pictures > 30:
+            each = (end - half) / (pictures - 30)
+            say(f"  {each:.3f} s por imagen ya en marcha: un minuto de clip serian {each * 1800 / 60:.1f} min")
+    elif over:
+        say(f"  PASO DEL LIMITE de {MOST:.0f} s" + (f"; la imagen 30 salio a los {half - began:.1f} s de empezar" if half and began else ", sin llegar a la imagen 30" if began else ", sin empezar"))
+    else:
+        say(f"  NO SALIO (codigo {p.returncode})")
+    say(f"  nucleos de trazado en uso: {'si' if cores else 'no'}")
+    if busy:
+        number = [[float(v) for v in col if v.replace(".", "", 1).isdigit()] for col in zip(*busy)]
+        mean = [f"{sum(c) / len(c):.0f}" if c else "?" for c in number]
+        most = [f"{max(c):.0f}" if c else "?" for c in number]
+        say(f"  tarjeta: trabajo medio {mean[0]} %, memoria hasta {most[1]} MB, {mean[2]} W, {mean[3]} MHz, hasta {most[4]} grados")
+    passes = {}
+    for s in said:
+        w = s.split()
+        if w[:1] == ["pass"] and len(w) == 3:
+            passes.setdefault(w[1], []).append(float(w[2]))
+    if passes:
+        say("  por etapa, en ms: " + ", ".join(f"{k} {sorted(v)[len(v) // 2]:.1f}" for k, v in passes.items()))
+    rest = [s for s in said if s and s.split()[0] not in ("play", "pass", "step")]
+    say("  el motor dijo: " + " | ".join(rest[:6] if end else rest[-12:]))
+    for part in out.glob(".*.part.mp4"):
+        part.unlink(missing_ok=True)
+
+
+if not exe.exists():
+    give_up("Pon estos dos archivos en la carpeta donde esta \"Probar Backplane\" y vuelve a abrirlo. Aqui no encuentro el motor.")
+out.mkdir(exist_ok=True)
+version = next((f.read_text(encoding="utf-8").strip()[:9] for f in (here / "VERSION.txt",) if f.exists()), "?")
+say(f"SexyRendr, clips de {SIZE[0]}x{SIZE[1]} a 30 imagenes por segundo. Version {version}, {platform.system()} {platform.release()}, {os.cpu_count()} hilos")
+say("Tarjeta NVIDIA: " + (", ".join(card("name,driver_version,memory.total,power.limit")) or "nvidia-smi no respondio"))
+board = scene()
+before = time.monotonic()
+film("1. Dibujado, con nucleos", "1-dibujado", SECONDS, False)
+film("2. Dibujado, sin nucleos", "2-dibujado-sin-nucleos", SECONDS, False, SEXCRANDR_RAYS="0")
+film("3. Trazado, con nucleos", "3-trazado", SECONDS, True)
+film("4. Trazado, sin nucleos", "4-trazado-sin-nucleos", SECONDS, True, SEXCRANDR_RAYS="0")
+film("5. Trazado a mitad de resolucion y armado en 4K, con nucleos", "5-trazado-rapido", SECONDS, True, SEXCRANDR_LARGER="2")
+film("6. Por etapas: dibujado (mas lento, cada etapa se espera)", "6-etapas-dibujado", 0.2, False, SEXCRANDR_PROFILE="1")
+film("7. Por etapas: trazado", "7-etapas-trazado", 0.2, True, SEXCRANDR_PROFILE="1")
+say(f"Terminado en {(time.monotonic() - before) / 60:.1f} min.")
