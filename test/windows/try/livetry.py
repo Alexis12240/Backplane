@@ -7,16 +7,17 @@ import time
 from pathlib import Path
 
 LINES = ["live", "V1 vcc 0 dc 5", "R1 vcc a 1k", "Sa a 0 ctl 0 SWM", ".model SWM sw(vt=0.5 vh=0 ron=0.1 roff=100meg)", "Vactl0 ctl 0 dc 0 external", "Rctl ctl 0 1meg", "C1 a 0 1u", ".tran 0.01 1800 0 0.01 uic", ".end"]
+POLY = ["E1 b 0 poly(1) a 0 0 2"]  # which is one of the code models'
 for root in map(Path, sys.argv[2:]):
     library = next((f for f in (root / "bin/ngspice.dll", root / "bin/libngspice-0.dll") if f.is_file()), None)
-    models = sorted(library.parent.joinpath("ngspice").glob("*.cm")) if library else []
-    print(f"--- {root}: {library}; {len(models)} code models beside it; elsewhere: {[str(p.parent) for p in root.rglob('spice2poly.cm')]}", flush=True)
+    models = sorted((root / "lib/ngspice").glob("*.cm"))
+    print(f"--- {root}: {library}; {len(models)} code models", flush=True)
     if not library:
         continue
     p = subprocess.Popen([sys.argv[1], "--live-sim"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     said, began = [], time.monotonic()
     threading.Thread(target=lambda: [said.append((time.monotonic() - began, x)) for x in p.stdout], daemon=True).start()
-    p.stdin.write((json.dumps({"library": str(library), "models": [str(m) for m in models], "lines": LINES, "read": ["a"], "at": [0.0], "chips": []}) + "\n").encode())
+    p.stdin.write((json.dumps({"library": f"{root}/bin/{library.name}", "models": [str(m) for m in models], "lines": LINES[:-2] + POLY[:len(models)] + LINES[-2:], "read": ["a", "b"][:1 + min(1, len(models))], "at": [0.0], "chips": []}) + "\n").encode())
     p.stdin.flush()
     time.sleep(20)
     alive = p.poll() is None

@@ -153,7 +153,7 @@ pub fn main() -> i32 {
             init(said, quiet, exit, step, begun, running, std::ptr::null_mut());
             let mut id: c_int = 0;
             start(stands, std::ptr::null(), sync, &mut id, std::ptr::null_mut());
-            for m in texts("models") { tell(&format!("codemodel {m}")); }
+            for m in texts("models") { tell(&format!("codemodel '{m}'")); }
             ERRORS.lock().unwrap().clear(); // (a code model it has already)
             let mut lines = texts("lines");
             let end = lines.pop().unwrap_or_default();
@@ -258,7 +258,8 @@ async fn start(pro: &str, case: Value, kicad: &str) -> Result<Arc<Session>, Stri
     let l = &case["live"];
     if !l["lines"].is_array() { return Err("this case was simulated before parts could be worked: run it again".into()) }
     let library = library(Path::new(kicad)).ok_or("this KiCad has no simulator that can be worked while it runs")?;
-    let models: Vec<PathBuf> = library.parent().map(|d| d.join("ngspice")).and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|x| x == "cm")).collect();
+    // (beside the library, and on Windows in KiCad's `lib`)
+    let models: Vec<PathBuf> = library.parent().map(|d| d.join("ngspice")).into_iter().chain([Path::new(kicad).join("lib").join("ngspice")]).find_map(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|x| x == "cm")).collect();
     let stands: Vec<f64> = l["acts"].as_array().into_iter().flatten().map(|a| a["at"].as_f64().unwrap_or(0.0)).collect();
     let job = json!({"library": library, "models": models, "lines": l["lines"], "read": l["read"], "at": stands, "chips": l["chips"]});
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;

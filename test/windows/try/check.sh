@@ -15,6 +15,8 @@ one_new() { prepare "$PWD/nuevas/$1/$1.kicad_pcb" > nuevas/$1.txt 2> nuevas/$1-e
 one_new destellador   # alone: the first makes KiCad's settings
 one_new pic_programmer & one_new boton & wait
 for b in pic_programmer destellador boton; do grep -q '"scene_json"' nuevas/$b.txt && echo "prepared from nothing: $b" || { tail -20 nuevas/$b-err.txt; echo "::error::$b is not prepared by this KiCad"; exit 1; }; done
+app/sexcrandr-venv/Scripts/python.exe -I -X utf8 "$(cygpath -w "$here/livetry.py")" "$(cygpath -w "$PWD/app/backplane-hub.exe")" "$(cygpath -w "$(dirname "$(dirname "$kc")")")" > livetry.txt 2>&1; cat livetry.txt
+grep -q "alive after 20 s: True" livetry.txt || { echo "::error::no circuit can be worked with this KiCad"; exit 1; }
 # a computer with old model variables that lead nowhere, as an earlier KiCad leaves them
 mkdir -p viejo; for n in 6 7 8 9 10; do export KICAD${n}_3DMODEL_DIR="$(cygpath -m "$PWD/viejo")"; done
 powershell -NoProfile -Command "& '.\\Probar Backplane.cmd'; exit \$LASTEXITCODE" > launcher.log 2>&1 < /dev/null || fail "the launcher answered $?"
@@ -50,12 +52,13 @@ kill $c 2>/dev/null; sleep 8; echo "window closed: $(tasklist //FI 'IMAGENAME eq
 echo "--- 3d.log"; cat walk-3d.log
 [ -z "${WALK:-}" ] || { grep -a "power_live\|SexyRendr" client.log | cut -c1-250; exit 0; }   # a short one: only its own part of the board
 echo "--- a board saved by a newer KiCad says so"
+tasklist //FI 'IMAGENAME eq backplane-gpui.exe' //NH; for w in $(tasklist //FI 'IMAGENAME eq backplane-gpui.exe' //NH //FO CSV | cut -d'"' -f4 | grep -E '^[0-9]+$'); do taskkill //PID $w //T //F; done; sleep 3   # the walk's own window, should it still be there
 sed -i 's/(version 20260206)/(version 20991231)/; s/(generator_version "10.0")/(generator_version "11.0")/' placa-boton/boton.kicad_pcb
 echo '[{"select":2},{"wait":3000},{"view":"3d"},{"wait":45000},{"mark":"8a-kicad-mas-nuevo"},{"wait":9000}]' > nuevo.json
 BACKPLANE_GPUI_LOCAL=$(cygpath -w "$PWD/cfg/local.json") XDG_CONFIG_HOME=$(cygpath -w "$PWD/cfg") BACKPLANE_GPUI_SIZE=1600x950 \
   app/backplane-gpui.exe --url "ws://127.0.0.1:$port" --token-file "$(cygpath -w datos/token)" --theme dark --script nuevo.json --exit-after 120 > nuevo.log 2>&1 & c=$!
 for i in $(seq 110); do grep -q '"8a-kicad-mas-nuevo"' nuevo.log && break; kill -0 $c 2>/dev/null || break; sleep 1; done
-shot 8a-kicad-mas-nuevo; kill $c 2>/dev/null; grep -a SexyRendr nuevo.log | cut -c1-250; grep -qa "saved with KiCad 11.0" nuevo.log || echo "::warning::the window was not told why"
+sleep 2; shot 8a-kicad-mas-nuevo; kill $c 2>/dev/null; grep -a SexyRendr nuevo.log | cut -c1-250; grep -qa "saved with KiCad 11.0" nuevo.log || echo "::warning::the window was not told why"
 echo "--- the renderer by hand"
 time timeout 400 app/sexcrandr-venv/Scripts/python.exe -I app/sexcrandr-py/cli.py prepare --pcb "$(cygpath -w "$PWD/placa-de-ejemplo/pic_programmer.kicad_pcb")" --kicad-cli "$(cygpath -w "$kc")" > prep.json 2> prep.txt; echo "prepare: $?"
 tail -c 1500 prep.txt; head -c 600 prep.json; echo
