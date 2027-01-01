@@ -184,7 +184,11 @@ def film(name, file, seconds, traced, **settings):
         if w[:1] == ["pass"] and len(w) == 3:
             passes.setdefault(w[1], []).append(float(w[2]))
     if passes:
-        say("  por etapa, en ms: " + ", ".join(f"{k} {sorted(v)[len(v) // 2]:.1f}" for k, v in passes.items()))
+        names = {"clean": "limpiar", "trace": "trazar", "fetch": "traer la imagen", "write": "codificar el video"}
+        say("  por etapa, en ms: " + ", ".join(f"{names.get(k, k)} {sorted(v)[len(v) // 2]:.1f}" for k, v in passes.items()))
+    for which in ("Film written by", "temporal denoiser", "Denoising from picture"):
+        if line := next((s for s in said if which in s), None):
+            say("  " + line.replace("[sexcrandr_wgpu] ", ""))
     rest = [s for s in said if s and s.split()[0] not in ("play", "pass", "step")]
     say("  el motor dijo: " + " | ".join(rest[:6] if end else rest[-12:]))
     for part in out.glob(".*.part.mp4"):
@@ -204,9 +208,11 @@ for n, (name, file, seconds, traced, how) in enumerate((
     ("1. Dibujado", "1-dibujado", SECONDS, False, {}),
     ("2. Trazado", "2-trazado", SECONDS, True, {}),
     ("3. Trazado a mitad de resolucion y armado en 4K", "3-trazado-a-la-mitad", SECONDS, True, {"SEXCRANDR_LARGER": "2"}),
-    ("4. Trazado, limpiando por la memoria del procesador", "4-trazado-como-antes", SECONDS, True, {"SEXCRANDR_SHARED": "0"}),
-    ("5. Por etapas: dibujado (mas lento, cada etapa se espera)", "5-etapas-dibujado", 0.2, False, {"SEXCRANDR_PROFILE": "1"}),
-    ("6. Por etapas: trazado", "6-etapas-trazado", 0.2, True, {"SEXCRANDR_PROFILE": "1"}),
+    ("4. Trazado, con el limpiador de antes", "4-trazado-como-antes", SECONDS, True, {"SEXCRANDR_STEADY": "0"}),
+    ("5. Trazado a la mitad, con el limpiador de antes", "5-mitad-como-antes", SECONDS, True, {"SEXCRANDR_LARGER": "2", "SEXCRANDR_STEADY": "0"}),
+    ("6. Por etapas: dibujado (mas lento, cada etapa se espera)", "6-etapas-dibujado", 0.2, False, {"SEXCRANDR_PROFILE": "1"}),
+    ("7. Por etapas: trazado", "7-etapas-trazado", 0.2, True, {"SEXCRANDR_PROFILE": "1"}),
+    ("8. Por etapas: trazado a la mitad", "8-etapas-mitad", 0.2, True, {"SEXCRANDR_PROFILE": "1", "SEXCRANDR_LARGER": "2"}),
 )):
     time.sleep(REST if n else 0)
     film(name, file, seconds, traced, **how)

@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import numpy as np
@@ -51,10 +52,11 @@ class Finish(unittest.TestCase):
         said = subprocess.run(
             [Path(BUNDLE) / "backplane-sexcrandr", "--headless", "--scene", self.scene, "--play", self.dir / "film.json",
              "--save", self.dir / "film.mp4", "--samples", "1", "--width", str(width), "--height", str(height), *how],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=300,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300,
             env={**os.environ, "SEXCRANDR_SOFTWARE": software, "SEXCRANDR_CPU": str(int(by_hand)), **larger,
                  "RAW": str(raw), "PATH": f"{self.dir / 'bin'}:{os.environ['PATH']}"}).stdout
         self.assertIn("play ok", said)
+        self.said = said
         self.no_card = "llvmpipe" in said
         return np.fromfile(raw, np.uint8).reshape(-1, height, width, 4).astype(int)
 
@@ -84,6 +86,19 @@ class Finish(unittest.TestCase):
         if not self.no_card:
             self.skipTest("this computer has one")
         np.testing.assert_array_equal(alone, self.film(True, 1920, 1200, None))
+
+    def test_denoised_from_picture_to_picture(self):  # Steady.h, with what scripts/build-oidn3.sh made
+        if not (Path(BUNDLE) / "sexcrandr-lib/libOpenImageDenoise3.so").exists():
+            self.skipTest("the bundle was built without it")
+        films = {}
+        for steady in "10":
+            with unittest.mock.patch.dict(os.environ, {"SEXCRANDR_STEADY": steady}):
+                films[steady] = self.film(False, 640, 360, 2, "--pathtrace")
+            self.assertEqual("Denoising from picture to picture" in self.said, steady == "1")
+        many = self.film(False, 640, 360, 1, "--pathtrace", "--samples", "24")
+        off = {k: np.sqrt(((v[-1] - many[-1])[..., :3] ** 2).mean()) for k, v in films.items()}
+        self.assertLess(off["1"], off["0"])
+        self.assertEqual(films["1"][..., 3].min(), 255)
 
 
 if __name__ == "__main__":

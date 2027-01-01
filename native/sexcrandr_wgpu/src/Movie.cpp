@@ -7,6 +7,8 @@
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <mferror.h>
+#include <mftransform.h>
+#include <iostream>
 #else
 #include <cerrno>
 #include <csignal>
@@ -64,7 +66,29 @@ class WindowsMovie : public Movie {
         // RGB runs from the bottom row up unless its rows are said to be a positive distance apart.
         if (FAILED(hr = in->SetUINT32(MF_MT_DEFAULT_STRIDE, w * 4))) return hr;
         if (FAILED(hr = mWriter->SetInputMediaType(mStream, in.p, nullptr))) return hr;
-        return mWriter->BeginWriting();
+        if (FAILED(hr = mWriter->BeginWriting())) return hr;
+        say();
+        return hr;
+    }
+    // For the log: what makes the film, and whether that is the graphics card's.
+    void say() {
+        Com<IMFSinkWriterEx> parts;
+        if (FAILED(mWriter->QueryInterface(IID_PPV_ARGS(&parts)))) return;
+        for (DWORD i = 0;; ++i) {
+            GUID kind{};
+            Com<IMFTransform> part;
+            if (FAILED(parts->GetTransformForStream(mStream, i, &kind, &part)) || !part.p) return;
+            if (kind != MFT_CATEGORY_VIDEO_ENCODER) continue;
+            Com<IMFAttributes> is;
+            WCHAR name[128] = L"";
+            UINT32 n = 0;
+            const bool card = SUCCEEDED(part->GetAttributes(&is)) && is.p && SUCCEEDED(is->GetStringLength(MFT_ENUM_HARDWARE_URL_Attribute, &n));
+            if (is.p) is->GetString(MFT_FRIENDLY_NAME_Attribute, name, 128, nullptr);
+            char plain[256] = "";
+            WideCharToMultiByte(CP_UTF8, 0, name, -1, plain, sizeof plain, nullptr, nullptr);
+            std::cerr << "[sexcrandr_wgpu] Film written by " << (card ? "the graphics card" : "the processor") << (*plain ? ": " : "") << plain << std::endl;
+            return;
+        }
     }
     bool add(const uint8_t* rgba) override {
         const DWORD bytes = mWidth * mHeight * 4;

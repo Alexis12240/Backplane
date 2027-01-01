@@ -14,6 +14,7 @@
 #   WGPU_RAYS         Set to 1 to build wgpu-native here with the graphics card's ray tracing cores in reach
 #   OIDN_ROOT         Local OIDN v2.5.1 SDK path (skips download)
 #   SEXCRANDR_NO_OIDN Set to 1 to build without OIDN denoising
+#   OIDN3_ROOT        What scripts/build-oidn3.sh made, for films that are denoised from picture to picture (optional)
 #   HDRIS_DIR         Local directory containing the 13 .hdr files (skips download)
 #   SDL2_ROOT         Optional SDL2 dev kit path (Linux: the usr/ of libsdl2-dev, libsdl2-2.0-0 and libsdl2-classic, unpacked with dpkg -x, will do)
 #   JOBS              Compile jobs at once (default: the build tool's own)
@@ -235,6 +236,7 @@ if [ "$UNAME_S" = "Darwin" ]; then
   install_name_tool -change "$WGPU/lib/libwgpu_native.dylib" "@rpath/libwgpu_native.dylib" "$OUT" 2>/dev/null || true
 elif [ -n "$EXE" ]; then
   cp -f "$WGPU/lib"/*.dll "$OUT_DIR/" 2>/dev/null || true
+  [ -z "${OIDN3_ROOT:-}" ] || cp -f "$OIDN3_ROOT/lib"/*.dll "$OIDN3_ROOT"/OpenImageDenoise3-* "$OUT_DIR/"
   [ -n "$OIDN" ] && [ -d "$OIDN/bin" ] && cp -f "$OIDN/bin"/*.dll "$OUT_DIR/" 2>/dev/null || true
   if [ -f "$BUILD/SDL2.dll" ]; then
     cp -f "$BUILD/SDL2.dll" "$OUT_DIR/SDL2.dll"
@@ -243,6 +245,7 @@ elif [ -n "$EXE" ]; then
   fi
 else
   cp -a "$WGPU/lib"/libwgpu_native*.so* "$LIB_OUT/" 2>/dev/null || true
+  [ -z "${OIDN3_ROOT:-}" ] || cp -f "$OIDN3_ROOT/lib"/*.so "$OIDN3_ROOT"/OpenImageDenoise3-* "$LIB_OUT/"
   if [ -n "$OIDN" ] && [ -d "$OIDN/lib" ]; then
     # Include the device backends and their transitive SYCL and TBB runtimes.
     cp -a "$OIDN/lib"/lib*.so* "$LIB_OUT/"

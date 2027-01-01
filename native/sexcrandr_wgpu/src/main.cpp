@@ -787,8 +787,11 @@ class Playing {
   private:
     // The oldest picture on its way here goes to the film.
     bool fetch(const WgpuContext& ctx) {
+        static const bool timed = std::getenv("SEXCRANDR_PROFILE") != nullptr;
+        const auto began = std::chrono::steady_clock::now();
         auto picture = mMovie->spent();
         mFetched.take(ctx, picture);
+        if (timed) std::cout << "pass fetch " << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count() << std::endl;
         return mMovie->add(std::move(picture));
     }
 
