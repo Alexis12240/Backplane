@@ -3,6 +3,7 @@
 #include "CpuFinish.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -114,11 +115,36 @@ inline __m256 curve(__m256 x) { // agxCurveScalar
     const __m256 size = _mm256_andnot_ps(all(-0.0f), d);
     return _mm256_fmadd_ps(d, powOf(_mm256_add_ps(all(1), powOf(_mm256_mul_ps(size, lim), pwr)), under), all(0.48929125f));
 }
-inline __m256 encoded(__m256 c) { // linearToSrgb
-    c = _mm256_min_ps(least0(c), all(1));
-    const __m256 hi = _mm256_fmadd_ps(all(1.055f), powOf(c, all(1.0f / 2.4f)), all(-0.055f));
-    return _mm256_blendv_ps(hi, _mm256_mul_ps(c, all(12.92f)), _mm256_cmp_ps(c, all(0.0031308f), _CMP_LE_OQ));
-}
+// A function of one number from 2^From to 2^To, straight between 2^Fine places an octave. A lookup takes a third of the time of two powers.
+template <int From, int To, int Fine> struct Curved {
+    static constexpr int kShift = 23 - Fine, kFirst = (127 + From) << 23, kPlaces = (To - From) << Fine;
+    alignas(32) float value[kPlaces + 1], rise[kPlaces + 1];
+    template <class F> explicit Curved(F&& of) {
+        for (int i = 0; i <= kPlaces; i += 8) {
+            const __m256i at = _mm256_add_epi32(_mm256_set1_epi32(i), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
+            alignas(32) float eight[8];
+            _mm256_store_ps(eight, of(_mm256_castsi256_ps(_mm256_add_epi32(_mm256_slli_epi32(at, kShift), _mm256_set1_epi32(kFirst)))));
+            for (int k = 0; k < 8 && i + k <= kPlaces; ++k) value[i + k] = eight[k];
+        }
+        for (int i = 0; i < kPlaces; ++i) rise[i] = (value[i + 1] - value[i]) / float(1 << kShift);
+        rise[kPlaces] = 0.0f;
+    }
+    __m256 operator()(__m256 x) const {
+        const __m256i last = _mm256_set1_epi32(kPlaces << kShift);
+        const __m256i far = _mm256_max_epi32(_mm256_setzero_si256(), _mm256_min_epi32(last, _mm256_sub_epi32(_mm256_castps_si256(x), _mm256_set1_epi32(kFirst))));
+        const __m256i at = _mm256_srli_epi32(far, kShift), on = _mm256_and_si256(far, _mm256_set1_epi32((1 << kShift) - 1));
+        return _mm256_fmadd_ps(_mm256_cvtepi32_ps(on), _mm256_i32gather_ps(rise, at, 4), _mm256_i32gather_ps(value, at, 4));
+    }
+};
+struct Tones {
+    Curved<-11, 3, 7> agx{[](__m256 x) { return curve(x); }}; // it is level outside of these
+    Curved<-10, 1, 8> opened{[](__m256 x) { return powOf(x, all(2.4f)); }};
+    Curved<-9, 0, 8> closed{[](__m256 x) { return _mm256_fmadd_ps(all(1.055f), powOf(x, all(1.0f / 2.4f)), all(-0.055f)); }};
+    __m256 encoded(__m256 c) const { // linearToSrgb
+        c = _mm256_min_ps(least0(c), all(1));
+        return _mm256_blendv_ps(closed(c), _mm256_mul_ps(c, all(12.92f)), _mm256_cmp_ps(c, all(0.0031308f), _CMP_LE_OQ));
+    }
+};
 inline __m256 part(__m256 v) { return _mm256_sub_ps(v, _mm256_floor_ps(v)); }
 } // namespace
 
@@ -203,6 +229,19 @@ void CpuFinish::join(const Light& in, const View& view, const Way& way, uint32_t
         // One of the four around it must be as far away as it was, or one a little farther out.
         const int ix = int(std::floor(ax - 0.5f)), iy = int(std::floor(ay - 0.5f));
         float off = move[3], seen = 0.0f;
+        if (ix >= 0 && iy >= 0 && ix + 1 < W && iy + 1 < H) { // nearly always: the four lie together
+            const uint16_t* q = beforeFar + (size_t(iy) * W + ix) * 2;
+            const __m256 was = _mm256_cvtph_ps(_mm_unpacklo_epi64(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(q)), _mm_loadl_epi64(reinterpret_cast<const __m128i*>(q + size_t(W) * 2))));
+            const __m256 away = _mm256_shuffle_ps(_mm256_andnot_ps(all(-0.0f), _mm256_sub_ps(was, all(move[3]))), was, 0xd8); // two of how far off, two of how many, twice
+            const __m128 o4 = _mm_shuffle_ps(_mm256_castps256_ps128(away), _mm256_extractf128_ps(away, 1), 0x44), s4 = _mm_shuffle_ps(_mm256_castps256_ps128(away), _mm256_extractf128_ps(away, 1), 0xee);
+            const __m128 l2 = _mm_min_ps(o4, _mm_movehl_ps(o4, o4)), least = _mm_min_ss(l2, _mm_shuffle_ps(l2, l2, 1));
+            if (_mm_cvtss_f32(least) <= 0.008f * move[3]) {
+                const int which = _mm_movemask_ps(_mm_cmpeq_ps(o4, _mm_shuffle_ps(least, least, 0)));
+                alignas(16) float from[4];
+                _mm_store_ps(from, s4);
+                return from[which & 1 ? 0 : which & 2 ? 1 : which & 4 ? 2 : 3];
+            }
+        }
         for (const int out : {0, reach}) {
             const int x0 = std::clamp(ix - out, 0, W - 1), x1 = std::clamp(ix + 1 + out, 0, W - 1), y0 = std::clamp(iy - out, 0, H - 1), y1 = std::clamp(iy + 1 + out, 0, H - 1);
             uint32_t raw[4];
@@ -341,9 +380,10 @@ struct Lens {
     const uint16_t* light;
     const float *depth, *focus, *spread; // of what was drawn: how deep, how wide it is blurred (less than 0 behind what is sharp), and that as it is used
     const int *atX, *atY;        // which of the points drawn a point of the picture is
-    int W, H, w;
+    float byX, byY, offX, offY;  // and how that is reckoned
+    int W, H, w, h;
     float most;
-    alignas(32) float ways[49][2][48]; // of 8 to 48 looks: where each lies on a disk as wide as 1
+    alignas(32) float ways[49][3][48]; // of 8 to 48 looks: where each lies on a disk as wide as 1, and how far from its middle
     Lens() {
         float a[2] = {1.0f, 0.0f}, axis[48][2];
         for (auto& v : axis) {
@@ -356,6 +396,7 @@ struct Lens {
             const float r = i < n ? std::sqrt((float(i) + 0.5f) / float(n)) : 0.0f;
             ways[n][0][i] = axis[i][0] * r;
             ways[n][1][i] = axis[i][1] * r;
+            ways[n][2][i] = r;
         }
     }
     static __m256 step(__m256 from, __m256 over, __m256 v) { // smoothstep, `over` 1 by its width
@@ -369,8 +410,12 @@ struct Lens {
         const __m256i zero = _mm256_setzero_si256();
         const __m256i qx = _mm256_max_epi32(zero, _mm256_min_epi32(_mm256_set1_epi32(W - 1), _mm256_add_epi32(_mm256_set1_epi32(x), _mm256_cvtps_epi32(ox))));
         const __m256i qy = _mm256_max_epi32(zero, _mm256_min_epi32(_mm256_set1_epi32(H - 1), _mm256_add_epi32(_mm256_set1_epi32(y), _mm256_cvtps_epi32(oy))));
-        return {_mm256_add_epi32(_mm256_mullo_epi32(_mm256_i32gather_epi32(atY, qy, 4), _mm256_set1_epi32(w)), _mm256_i32gather_epi32(atX, qx, 4)), qx, qy,
-                _mm256_sqrt_ps(_mm256_fmadd_ps(ox, ox, _mm256_mul_ps(oy, oy)))};
+        const auto drawn = [&](__m256i q, float by, float off, int size) {
+            const __m256i at = _mm256_cvttps_epi32(least0(_mm256_fmadd_ps(_mm256_cvtepi32_ps(q), all(by), all(off))));
+            return _mm256_min_epi32(at, _mm256_set1_epi32(size - 1));
+        };
+        return {_mm256_add_epi32(_mm256_mullo_epi32(drawn(qy, byY, offY, h), _mm256_set1_epi32(w)), drawn(qx, byX, offX, w)), qx, qy,
+                _mm256_mul_ps(r, _mm256_load_ps(&ways[count][2][i]))};
     }
     // Adds what of the light each look gives. `clear`: a point seen through gives less.
     void take(const Looks& l, __m256 share, int n, bool clear, __m128& sum) const {
@@ -380,13 +425,17 @@ struct Lens {
         _mm256_store_si256(reinterpret_cast<__m256i*>(px), l.x);
         _mm256_store_si256(reinterpret_cast<__m256i*>(py), l.y);
         _mm256_store_ps(s, share);
-        for (int k = 0; k < std::min(8, n); ++k) {
-            if (s[k] <= 0.0f) continue;
-            const __m128 tap = halves(light + (size_t(py[k]) * W + px[k]) * 4);
-            __m128 much = _mm_set1_ps(s[k]);
-            if (clear) much = _mm_mul_ps(_mm_shuffle_ps(tap, tap, 0xff), much);
-            sum = _mm_fmadd_ps(_mm_blend_ps(tap, _mm_set1_ps(1.0f), 8), much, sum);
+        for (int k = std::max(n, 0); k < 8; ++k) s[k] = 0.0f;
+        __m256 both = _mm256_setzero_ps();
+        for (int k = 0; k < 8; k += 2) {
+            if (s[k] <= 0.0f && s[k + 1] <= 0.0f) continue;
+            const auto at = [&](int i) { return _mm_loadl_epi64(reinterpret_cast<const __m128i*>(light + (size_t(py[i]) * W + px[i]) * 4)); };
+            const __m256 tap = _mm256_cvtph_ps(_mm_unpacklo_epi64(at(k), at(k + 1)));
+            __m256 much = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_set1_ps(s[k])), _mm_set1_ps(s[k + 1]), 1);
+            if (clear) much = _mm256_mul_ps(_mm256_shuffle_ps(tap, tap, 0xff), much);
+            both = _mm256_fmadd_ps(_mm256_blend_ps(tap, all(1.0f), 0x88), much, both);
         }
+        sum = _mm_add_ps(sum, _mm_add_ps(_mm256_castps256_ps128(both), _mm256_extractf128_ps(both, 1)));
     }
     // The last number is how wide it is spread there.
     __m128 blur(int x, int y, __m128 center, float ahead) const {
@@ -439,12 +488,15 @@ void CpuFinish::develop(const Tone& tone, const uint8_t* glow, size_t glowPitch,
     const uint16_t* light = mLight[mAt].data();
     const bool blurs = tone.coc[0] != 0.0f;
     static Lens lens;
+    static const Tones tones;
     std::vector<int> atX(W), atY(H);
     for (int x = 0; x < W; ++x) atX[x] = std::clamp(int(std::floor((float(x) + 0.5f) * float(w) / float(W) - tone.shift[0])), 0, w - 1);
     for (int y = 0; y < H; ++y) atY[y] = std::clamp(int(std::floor((float(y) + 0.5f) * float(h) / float(H) - tone.shift[1])), 0, h - 1);
     if (blurs) {
         lens.light = light; lens.depth = mDepth.data(); lens.focus = mFocus.data(); lens.spread = mSpread.data(); lens.atX = atX.data(); lens.atY = atY.data();
-        lens.W = W; lens.H = H; lens.w = w;
+        lens.W = W; lens.H = H; lens.w = w; lens.h = h;
+        lens.byX = float(w) / float(W); lens.byY = float(h) / float(H);
+        lens.offX = 0.5f * lens.byX - tone.shift[0]; lens.offY = 0.5f * lens.byY - tone.shift[1];
         lens.most = float(H) / 40.0f;
         bands(uint32_t(h), [&](uint32_t y) {
             for (size_t p = size_t(y) * w; p < size_t(y + 1) * w; ++p) {
@@ -497,11 +549,13 @@ void CpuFinish::develop(const Tone& tone, const uint8_t* glow, size_t glowPitch,
         return all;
     };
     const auto lensX = between(W, w), lensY = between(H, h), glowX = between(W, int(glowWidth)), glowY = between(H, int(glowHeight));
+    std::vector<float> aside(W); // how far a column is from the middle, squared and twice
+    for (int x = 0; x < W; ++x) { const float u = (float(x) + 0.5f) / float(W) - 0.5f; aside[x] = u * u * 2.0f; }
     const __m128 bright = _mm_set1_ps(std::exp2(tone.exposure)), bloom = _mm_set1_ps(tone.bloom);
     bands(uint32_t(H), [&](uint32_t y) {
         alignas(32) float line[4][8];
         const float v = (float(y) + 0.5f) / float(H), lf = lensY[y].f;
-        const int ly[2] = {lensY[y].a, lensY[y].b};
+        const float above = (v - 0.5f) * (v - 0.5f) * 2.0f;
         thread_local std::vector<float> shine; // the glow along this row
         if (glow) {
             shine.resize(size_t(glowWidth) * 4);
@@ -513,55 +567,76 @@ void CpuFinish::develop(const Tone& tone, const uint8_t* glow, size_t glowPitch,
             }
         }
         const float* shines = shine.data();
+        // What the lens spreads, along this row: the light times its share and the share, and the widest of what is hardly spread. With both
+        // rows blended already, a point has only its own two to blend.
+        thread_local std::vector<float> wides, narrows;
+        if (blurs) {
+            wides.resize(size_t(w) * 4);
+            narrows.resize(size_t(w));
+            const float *first = &mLens[size_t(lensY[y].a) * w * 4], *second = &mLens[size_t(lensY[y].b) * w * 4];
+            for (int i = 0; i < w; ++i) {
+                const float *p = first + i * 4, *q = second + i * 4;
+                const float sp = (1.0f - lf) * std::clamp(p[3] - kLensWide, 0.0f, 1.0f), sq = lf * std::clamp(q[3] - kLensWide, 0.0f, 1.0f);
+                const __m128 one = _mm_set1_ps(1.0f);
+                _mm_storeu_ps(&wides[size_t(i) * 4], _mm_fmadd_ps(_mm_blend_ps(_mm_loadu_ps(p), one, 8), _mm_set1_ps(sp),
+                                                                   _mm_mul_ps(_mm_blend_ps(_mm_loadu_ps(q), one, 8), _mm_set1_ps(sq))));
+                narrows[i] = std::max(p[3] < kLensWide + 1.0f ? p[3] : 0.0f, q[3] < kLensWide + 1.0f ? q[3] : 0.0f);
+            }
+        }
+        const auto two = [](const float* from, int a, int b) { return _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(from + size_t(a) * 4)), _mm_loadu_ps(from + size_t(b) * 4), 1); };
+        const auto blend = [&](const float* from, const Between& p, const Between& q) {
+            const __m256 a = two(from, p.a, q.a), f = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_set1_ps(p.f)), _mm_set1_ps(q.f), 1);
+            return _mm256_fmadd_ps(_mm256_sub_ps(two(from, p.b, q.b), a), f, a);
+        };
         for (int x0 = 0; x0 < W; x0 += 8) {
             const int n = std::min(8, W - x0);
-            __m128 eight[8]{};
-            for (int k = 0; k < n; ++k) {
-                const int x = x0 + k;
-                const float u = (float(x) + 0.5f) / float(W);
-                const __m128 center = halves(light + (size_t(y) * W + x) * 4);
-                __m128 c = center;
-                const float alpha = _mm_cvtss_f32(_mm_shuffle_ps(center, center, 0xff));
-                if (blurs && alpha > 0.99f) {
+            __m256 pair[4]{};
+            for (int k = 0; k < n; k += 2) { // two points at once
+                const int x = x0 + k, next = std::min(x + 1, W - 1);
+                const uint16_t* row = light + size_t(y) * W * 4;
+                const __m256 center = next > x ? _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(row + size_t(x) * 4)))
+                                               : _mm256_broadcast_ps(std::array<__m128, 1>{halves(row + size_t(x) * 4)}.data());
+                __m256 c = center;
+                if (blurs) {
                     // lensAt: on the edge between what is sharp and what is not, as much of each as lies on its side.
-                    const int lx[2] = {lensX[x].a, lensX[x].b};
-                    const float f = lensX[x].f;
-                    __m128 wide = _mm_setzero_ps();
-                    float narrow = 0.0f;
-                    for (int i = 0; i < 4; ++i) {
-                        const float* tap = &mLens[(size_t(ly[i >> 1]) * w + lx[i & 1]) * 4];
-                        const float s = ((i & 1) ? f : 1.0f - f) * ((i >> 1) ? lf : 1.0f - lf) * std::clamp(tap[3] - kLensWide, 0.0f, 1.0f);
-                        wide = _mm_fmadd_ps(_mm_blend_ps(_mm_loadu_ps(tap), _mm_set1_ps(1.0f), 8), _mm_set1_ps(s), wide);
-                        if (tap[3] < kLensWide + 1.0f) narrow = std::max(narrow, tap[3]);
+                    const __m256 alpha = _mm256_shuffle_ps(center, center, 0xff), whole = _mm256_cmp_ps(alpha, all(0.99f), _CMP_GT_OQ);
+                    const __m256 wide = blend(wides.data(), lensX[x], lensX[next]), much = _mm256_shuffle_ps(wide, wide, 0xff);
+                    const float narrow[2] = {std::max(narrows[lensX[x].a], narrows[lensX[x].b]), std::max(narrows[lensX[next].a], narrows[lensX[next].b])};
+                    if (narrow[0] >= 0.5f || narrow[1] >= 0.5f) {
+                        const int solid = _mm256_movemask_ps(whole), little = _mm256_movemask_ps(_mm256_cmp_ps(much, all(0.999f), _CMP_LT_OQ));
+                        __m128 each[2] = {_mm256_castps256_ps128(center), _mm256_extractf128_ps(center, 1)};
+                        for (int i = 0; i < 2; ++i)
+                            if (narrow[i] >= 0.5f && (solid >> (i * 4) & 1) && (little >> (i * 4) & 1)) each[i] = lens.blur(i ? next : x, int(y), each[i], narrow[i]);
+                        c = _mm256_insertf128_ps(_mm256_castps128_ps256(each[0]), each[1], 1);
                     }
-                    const float much = _mm_cvtss_f32(_mm_shuffle_ps(wide, wide, 0xff));
-                    if (much < 0.999f && narrow >= 0.5f) c = lens.blur(x, int(y), center, narrow);
-                    c = _mm_fmadd_ps(c, _mm_set1_ps(1.0f - much), wide);
+                    c = _mm256_blendv_ps(center, _mm256_fmadd_ps(c, _mm256_sub_ps(all(1.0f), much), wide), whole);
                 }
-                c = _mm_mul_ps(c, bright);
-                if (glow) {
-                    const __m128 a = _mm_loadu_ps(shines + glowX[x].a * 4), b = _mm_loadu_ps(shines + glowX[x].b * 4);
-                    c = _mm_add_ps(c, _mm_fmadd_ps(_mm_sub_ps(b, a), _mm_set1_ps(glowX[x].f), a));
-                }
-                const float d2 = ((u - 0.5f) * (u - 0.5f) + (v - 0.5f) * (v - 0.5f)) * 2.0f;
-                eight[k] = lane(_mm_mul_ps(c, _mm_set1_ps(1.0f - std::clamp(d2 * tone.vignette, 0.0f, 0.35f))), center);
+                c = _mm256_mul_ps(c, _mm256_broadcastss_ps(bright));
+                if (glow) c = _mm256_add_ps(c, blend(shines, glowX[x], glowX[next]));
+                const float darker[2] = {1.0f - std::clamp((aside[x] + above) * tone.vignette, 0.0f, 0.35f), 1.0f - std::clamp((aside[next] + above) * tone.vignette, 0.0f, 0.35f)};
+                c = _mm256_mul_ps(c, _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_set1_ps(darker[0])), _mm_set1_ps(darker[1]), 1));
+                pair[k / 2] = _mm256_blend_ps(c, center, 0x88);
             }
-            for (int half = 0; half < 2; ++half) {
-                __m128 a = eight[half * 4], b = eight[half * 4 + 1], c = eight[half * 4 + 2], d = eight[half * 4 + 3];
-                _MM_TRANSPOSE4_PS(a, b, c, d);
-                _mm_store_ps(line[0] + half * 4, a); _mm_store_ps(line[1] + half * 4, b); _mm_store_ps(line[2] + half * 4, c); _mm_store_ps(line[3] + half * 4, d);
+            {   // from four numbers a point to eight points a number
+                const __m256 a = _mm256_permute2f128_ps(pair[0], pair[2], 0x20), b = _mm256_permute2f128_ps(pair[0], pair[2], 0x31);
+                const __m256 c = _mm256_permute2f128_ps(pair[1], pair[3], 0x20), d = _mm256_permute2f128_ps(pair[1], pair[3], 0x31);
+                const __m256 p = _mm256_unpacklo_ps(a, b), q = _mm256_unpackhi_ps(a, b), r = _mm256_unpacklo_ps(c, d), t = _mm256_unpackhi_ps(c, d);
+                _mm256_store_ps(line[0], _mm256_shuffle_ps(p, r, 0x44));
+                _mm256_store_ps(line[1], _mm256_shuffle_ps(p, r, 0xee));
+                _mm256_store_ps(line[2], _mm256_shuffle_ps(q, t, 0x44));
+                _mm256_store_ps(line[3], _mm256_shuffle_ps(q, t, 0xee));
             }
             // tonemapAgXMediumHigh
             const __m256 r = least0(_mm256_load_ps(line[0])), gr = least0(_mm256_load_ps(line[1])), b = least0(_mm256_load_ps(line[2]));
-            const __m256 sx = curve(mix3(0.573793f, r, 0.345088f, gr, 0.081119f, b)), sy = curve(mix3(0.094147f, r, 0.830934f, gr, 0.074919f, b)),
-                         sz = curve(mix3(0.083802f, r, 0.081830f, gr, 0.834368f, b));
-            const __m256 ox = powOf(least0(mix3(1.057168f, sx, -0.039414f, sy, -0.017754f, sz)), all(2.4f)), oy = powOf(least0(mix3(-0.023556f, sx, 0.984542f, sy, 0.039014f, sz)), all(2.4f)),
-                         oz = powOf(least0(mix3(-0.266861f, sx, 0.149165f, sy, 1.117696f, sz)), all(2.4f));
+            const __m256 sx = tones.agx(mix3(0.573793f, r, 0.345088f, gr, 0.081119f, b)), sy = tones.agx(mix3(0.094147f, r, 0.830934f, gr, 0.074919f, b)),
+                         sz = tones.agx(mix3(0.083802f, r, 0.081830f, gr, 0.834368f, b));
+            const __m256 ox = tones.opened(least0(mix3(1.057168f, sx, -0.039414f, sy, -0.017754f, sz))), oy = tones.opened(least0(mix3(-0.023556f, sx, 0.984542f, sy, 0.039014f, sz))),
+                         oz = tones.opened(least0(mix3(-0.266861f, sx, 0.149165f, sy, 1.117696f, sz)));
             const __m256 xs = _mm256_add_ps(all(float(x0)), _mm256_setr_ps(0, 1, 2, 3, 4, 5, 6, 7));
             const __m256 dither = _mm256_mul_ps(_mm256_sub_ps(part(_mm256_mul_ps(all(52.9829189f), part(_mm256_fmadd_ps(all(0.06711056f), xs, all(0.00583715f * float(y)))))), all(0.5f)), all(1.0f / 255.0f));
             const auto byte = [&](__m256 c, __m256 more) { return _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_min_ps(all(1), least0(_mm256_add_ps(c, more))), all(255.0f))); };
-            const __m256i br = byte(encoded(mix3(1.6605f, ox, -0.5876f, oy, -0.0728f, oz)), dither), bg = byte(encoded(mix3(-0.1246f, ox, 1.1329f, oy, -0.0083f, oz)), dither),
-                          bb = byte(encoded(mix3(-0.0182f, ox, -0.1006f, oy, 1.1187f, oz)), dither), ba = byte(_mm256_load_ps(line[3]), _mm256_setzero_ps());
+            const __m256i br = byte(tones.encoded(mix3(1.6605f, ox, -0.5876f, oy, -0.0728f, oz)), dither), bg = byte(tones.encoded(mix3(-0.1246f, ox, 1.1329f, oy, -0.0083f, oz)), dither),
+                          bb = byte(tones.encoded(mix3(-0.0182f, ox, -0.1006f, oy, 1.1187f, oz)), dither), ba = byte(_mm256_load_ps(line[3]), _mm256_setzero_ps());
             alignas(32) uint32_t done[8];
             _mm256_store_si256(reinterpret_cast<__m256i*>(done), _mm256_or_si256(_mm256_or_si256(br, _mm256_slli_epi32(bg, 8)), _mm256_or_si256(_mm256_slli_epi32(bb, 16), _mm256_slli_epi32(ba, 24))));
             std::memcpy(&to[(size_t(y) * W + x0) * 4], done, size_t(n) * 4);
