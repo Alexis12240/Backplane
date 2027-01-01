@@ -175,12 +175,16 @@ bool WgpuContext::init(SDL_Window* window, int width, int height, bool headless)
     extras.backends = WGPUInstanceBackend_Vulkan;
     instDesc.nextInChain = &extras.chain;
 #endif
+    bool asking = false; // whether there is a card with Vulkan: where there is none a window can not be given to an instance that has nothing else
+#ifdef _WIN32
+    asking = true;
+#endif
     const auto begin = [&] {
         if (surface) wgpuSurfaceRelease(surface);
         if (instance) wgpuInstanceRelease(instance);
         surface = nullptr;
         instance = wgpuCreateInstance(&instDesc);
-        if (instance && !headless && window) surface = createSurfaceFromSDL(instance, window);
+        if (instance && !headless && window && !asking) surface = createSurfaceFromSDL(instance, window);
         return instance != nullptr;
     };
     sayStep("begun");
@@ -311,7 +315,9 @@ bool WgpuContext::init(SDL_Window* window, int width, int height, bool headless)
     } else {
         extras.backends = WGPUInstanceBackend_All;
     }
+    asking = false;
     if (extras.backends == WGPUInstanceBackend_All && !begin()) return false;
+    if (!surface && !headless && window) surface = createSurfaceFromSDL(instance, window);
     sayStep("cards");
 #endif
     const auto take = [&] {
