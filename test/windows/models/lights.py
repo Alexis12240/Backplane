@@ -92,7 +92,7 @@ def film(name, larger, size=("640", "360"), **more):
     out, script, t = shots / f"{name}-film.mp4", shots / "film.json", time.monotonic()
     script.write_text(json.dumps({"shots": [{"seconds": 0.1, "path": [{"look": "board", "yaw": -24, "pitch": 34}, {"yaw": -20, "pitch": 36}]}]}))
     p = subprocess.Popen([exe, "--scene", scene, "--play", script, "--save", out, "--pathtrace", "--studio", "dark", "--width", size[0], "--height", size[1]],
-                         env={**env, "SEXCRANDR_LARGER": "2" if larger else "1", **more}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                         env={k: v for k, v in {**env, "SEXCRANDR_LARGER": "2" if larger else "1", **more}.items() if v is not None}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     stop = threading.Timer(330, p.kill)
     stop.start()
     said = []
@@ -125,6 +125,7 @@ for compiler in ("DXC", "FXC"):
         if compiler == "DXC":  # what the processor does by itself, and without it
             film("4K", True, ("3840", "2160"))
             film("4K without SEXCRANDR_CPU", True, ("3840", "2160"), SEXCRANDR_CPU="0")
+            film("4K, not told that there is no card", True, ("3840", "2160"), SEXCRANDR_SOFTWARE=None, SEXCRANDR_LARGER=None)
     finally:
         if off.exists():
             off.rename(dll)
