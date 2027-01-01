@@ -78,6 +78,7 @@ struct RenderSettings {
     bool useOidn = false;      // Stage 2 OIDN final export denoise
     bool surfaces = false;     // only its surfaces are drawn: by renderBetween
     bool onward = false;       // a traced picture that goes on from the ones before it: only by renderTraced
+    bool sure = false;         // a traced picture with hardly a grain: the others of a film are made of it (Between.h)
     bool film = false;         // a realtime picture that is written, not shown: the whole lens is made of it (lensBlur), and not a sketch
     float larger = 1.0f;       // and how many times wider and higher than what is traced for it, 1 to 3: for renderTraced and a realtime picture
     bool unseen = false;       // it is only for the next one to go on from: what would only be looked at may be left out

@@ -23,6 +23,7 @@ class Past {
         Mat4 onBoard{};                              // the world to the board, m
         std::vector<std::array<float, 6>> begun{};   // displays that show another picture than before: corner and two sides, mm on it
         float most = kHeld;                         // pictures that a traced film goes on from
+        bool sure = false;                           // it has hardly a grain
     };
     // The light of `now` (`width` x `height`, linear) joined with what the pictures before knew. It is kept for the next. `way`: the shader's entry,
     // the same each time.

@@ -726,7 +726,7 @@ class Playing {
             static const bool alone = std::getenv("SEXCRANDR_ALONE") != nullptr; // to compare: nothing from the pictures before
             // One that others are made of is traced as often as they would have been, up to four of them: its grain would be in each.
             uint32_t samplesMore = 1;
-            const auto trace = [&] { return renderer.renderTraced(ctx, cam, rs, mTrace * samplesMore, alone || !mSparing, alone); };
+            const auto trace = [&] { rs.sure = samplesMore > 1; return renderer.renderTraced(ctx, cam, rs, mTrace * samplesMore, alone || !mSparing, alone); };
             if (mCut || !mShot) mKey = mNext = -1;
             const bool still = !alone && !half && !renderer.heat().warms() && !renderer.heat().fading();
             const auto many = [](int pictures) { return uint32_t(std::clamp(pictures, 1, 4)); };
@@ -775,9 +775,8 @@ class Playing {
     // How far the next traced picture can be from `key`, so that those between are made out of the two (Between.h), or -1.
     // Nothing but the camera may move, and that by little: what a mirror shows moves with it.
     int reach(int key, const CameraState& cam, const RenderSettings& rs, float aspect) const {
-        // The most that are not traced, one after the other. None unless asked for: what passes behind a lit lens is left with its colour beside it.
-        static const char* asked = std::getenv("SEXCRANDR_BETWEEN");
-        const int most = asked ? std::atoi(asked) : 0;
+        static const char* asked = std::getenv("SEXCRANDR_BETWEEN"); // 0: each is traced; or the most that are not, one after the other
+        const int most = asked ? std::atoi(asked) : 15;
         if (most <= 0) return -1;
         constexpr float kTurn = 0.027f; // of the distance
         const auto at = [&](int shot, CameraState& c) {
