@@ -181,7 +181,7 @@ struct Session { case: Value, tell: tokio::sync::mpsc::UnboundedSender<String>, 
 use std::sync::Arc;
 fn sessions() -> &'static Mutex<std::collections::HashMap<String, Arc<Session>>> { static ALL: OnceLock<Mutex<std::collections::HashMap<String, Arc<Session>>>> = OnceLock::new(); ALL.get_or_init(Default::default) }
 /// How long a circuit runs on with nobody looking.
-const ALONE: Duration = Duration::from_secs(12);
+const ALONE: Duration = Duration::from_secs(60); // (a window that draws its first 3D without a graphics card is away for 20 s and more)
 
 /// The case at a picture's numbers (`y`, in the order of its `read`).
 fn at(case: &Value, y: &Value) -> Value {
@@ -275,6 +275,7 @@ async fn start(pro: &str, case: Value, kicad: &str) -> Result<Arc<Session>, Stri
     let (s, pro) = (me.clone(), pro.to_string());
     tokio::spawn(async move {
         let (mut lines, mut seq) = (tokio::io::BufReader::new(from).lines(), 0);
+        let mut failed = false;
         let mut look = tokio::time::interval(Duration::from_secs(2));
         loop {
             tokio::select! {
@@ -282,14 +283,16 @@ async fn start(pro: &str, case: Value, kicad: &str) -> Result<Arc<Session>, Stri
                     let v = match l { Ok(Some(l)) => serde_json::from_str::<Value>(&l).unwrap_or_default(), _ => json!({"error": "the simulator stopped"}) };
                     let over = v["error"].is_string() || v["over"] == true;
                     seq += 1; let _ = seen.send(Arc::new(told(&s.case, seq, &v)));
-                    if over { break }
+                    if over { failed = v["error"].is_string(); if failed { eprintln!("live simulation ended: {}", v["error"].as_str().unwrap_or("")) } break }
                 }
                 Some(l) = said.recv() => { if to.write_all(l.as_bytes()).await.is_err() { break } }
                 () = s.end.notified() => break,
-                _ = look.tick() => if s.asked.lock().unwrap().elapsed() > ALONE { break },
+                _ = look.tick() => if s.asked.lock().unwrap().elapsed() > ALONE { eprintln!("live simulation ended: nobody has looked for {} s", ALONE.as_secs()); break },
             }
         }
         let _ = child.kill().await;
+        // (why it failed is there for who asks a little later)
+        if failed { let _ = tokio::time::timeout(ALONE, s.end.notified()).await; }
         let mut all = sessions().lock().unwrap();
         if all.get(&pro).is_some_and(|x| Arc::ptr_eq(x, &s)) { all.remove(&pro); }
     });
