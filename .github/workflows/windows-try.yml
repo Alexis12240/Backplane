@@ -67,9 +67,16 @@ jobs:
         run: |
           # cl.exe for Ninja: Visual Studio's own environment
           vs=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' -property installationPath | tr -d '\r')
-          printf '@call "%s\\VC\\Auxiliary\\Build\\vcvars64.bat"\r\n@set PATH=%%PATH%%;C:\\Program Files\\Git\\usr\\bin\r\n@set SDL2_ROOT=%s\r\n@"C:\\Program Files\\Git\\bin\\bash.exe" scripts/build-sexcrandr.sh out/backplane-sexcrandr.exe\r\n' \
+          printf '@call "%s\\VC\\Auxiliary\\Build\\vcvars64.bat"\r\n@set PATH=%%PATH%%;C:\\Program Files\\Git\\usr\\bin\r\n@set SDL2_ROOT=%s\r\n@"C:\\Program Files\\Git\\bin\\bash.exe" build-all.sh\r\n' \
             "$vs" "$(cygpath -m "$RUNNER_TEMP/sdl/SDL2-2.32.10")" > build.cmd
-          CC=cl CXX=cl cmd //c build.cmd
+          cat > build-all.sh <<'SH'
+          if [ "$RAYS" = 1 ]; then   # the denoiser that goes on from picture to picture; the renderer does without it
+            if sh scripts/build-oidn3.sh out-oidn3 > oidn3.log 2>&1; then export OIDN3_ROOT=$PWD/out-oidn3; ls -la out-oidn3 out-oidn3/lib
+            else echo "::warning::OIDN 3 was not built"; grep -n -i "error" oidn3.log | head -40; echo "--- its end"; tail -60 oidn3.log; fi
+          fi
+          exec sh scripts/build-sexcrandr.sh out/backplane-sexcrandr.exe
+          SH
+          RAYS=${{ matrix.rays }} CC=cl CXX=cl cmd //c build.cmd
           [ -f out/SDL2.dll ] || cp "$RUNNER_TEMP/sdl/SDL2-2.32.10/lib/x64/SDL2.dll" out/
           ls -la out out/sexcrandr-assets
           usage=$(out/backplane-sexcrandr.exe 2>&1) || true; echo "$usage" | head; grep -q Usage: <<< "$usage"
