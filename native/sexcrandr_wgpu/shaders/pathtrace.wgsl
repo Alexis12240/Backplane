@@ -563,8 +563,19 @@ fn powerHeuristic(a : f32, b : f32) -> f32 {
 }
 
 // Evaluate Next Event Estimation on one specific softbox (with real BVH shadow ray!)
+// Whether a light that would give `much` is worth the look for what stands before it. Of those that hardly show only some are looked
+// for, and count for the others: on the mean it is the same light (Russian roulette; Arvo and Kirk, Particle Transport and Image Synthesis, SIGGRAPH 1990).
+const WORTH_A_LOOK : f32 = 0.004; // white is 1
+fn worthALook(much : vec3<f32>) -> f32 {
+    let most = max(much.r, max(much.g, much.b));
+    if (most >= WORTH_A_LOOK) { return 1.0; }
+    if (walkRandom() * WORTH_A_LOOK >= most) { return 0.0; }
+    return WORTH_A_LOOK / most;
+}
+
+// `through`: how much of the light reaches the eye from here.
 fn evalSoftboxNEE(s : Surface, V : vec3<f32>, sbIdx : i32, u1 : f32, u2 : f32,
-                  misScale : f32) -> vec3<f32> {
+                  misScale : f32, through : vec3<f32>) -> vec3<f32> {
     let sb = uPt.panels[sbIdx];
     let su = u1 * 2.0 - 1.0;
     let sv = u2 * 2.0 - 1.0;
@@ -580,17 +591,16 @@ fn evalSoftboxNEE(s : Surface, V : vec3<f32>, sbIdx : i32, u1 : f32, u2 : f32,
 
     let Le = panelEmission(sb, vec2<f32>(su, sv), cosEmit);
     if (all(Le <= vec3<f32>(0.0))) { return vec3<f32>(0.0); }
-    let shadowOrig = s.pos + s.N * 0.00002;
-    shadowTint = vec3<f32>(1.0);
-    if (traceScene(shadowOrig, L, 0.00001, dist - 0.0002, false, true).hit) {
-        return vec3<f32>(0.0);
-    }
-
     let area = sb.normal.w;
     let lightPdf = dist2 / max(1e-8, area * cosEmit);
     let bsdf = evalBsdf(s, V, L);
     let wMis = powerHeuristic(lightPdf * misScale, bsdf.pdf);
-    return (bsdf.lamp * Le * wMis) * shadowTint / max(1e-8, lightPdf);
+    let light = bsdf.lamp * Le * (wMis / max(1e-8, lightPdf));
+    let share = worthALook(light * through);
+    if (share == 0.0) { return vec3<f32>(0.0); }
+    shadowTint = vec3<f32>(1.0);
+    if (traceScene(s.pos + s.N * 0.00002, L, 0.00001, dist - 0.0002, false, true).hit) { return vec3<f32>(0.0); }
+    return light * shadowTint * share;
 }
 
 // How likely lampNEE looks this way if it looks at this lamp.
@@ -601,7 +611,7 @@ fn lampPdf(l : Lamp, p : vec3<f32>) -> f32 {
 }
 
 // Light straight from one of the board's own lamps, the likelier the more of it comes here.
-fn lampNEE(s : Surface, V : vec3<f32>, pick : f32, u : vec2<f32>) -> vec3<f32> {
+fn lampNEE(s : Surface, V : vec3<f32>, pick : f32, u : vec2<f32>, through : vec3<f32>) -> vec3<f32> {
     if (lamps.count == 0u) { return vec3<f32>(0.0); }
     let some = min(lamps.count, 16u);
     let first = select(0u, u32(pick * 7919.0) % lamps.count, lamps.count > some);
@@ -633,10 +643,13 @@ fn lampNEE(s : Surface, V : vec3<f32>, pick : f32, u : vec2<f32>) -> vec3<f32> {
     }
     if (dot(s.N, L) <= 1e-4) { return vec3<f32>(0.0); }
     let bsdf = evalBsdf(s, V, L);
+    let much = lampIntensity(l, -w) / max(d * d, l.body.w * l.body.w);
+    let light = bsdf.f * much * (select(1.0, powerHeuristic(pdf, bsdf.pdf), pdf > 0.0) * all / max(share[k], 1e-9) * f32(lamps.count) / f32(some));
+    let worth = worthALook(light * through);
+    if (worth == 0.0) { return vec3<f32>(0.0); }
     shadowTint = vec3<f32>(1.0);
     if (d > l.body.w * 1.1 && traceScene(s.pos + s.N * 0.00002, L, 0.00001, d - l.body.w * 1.05, false, true).hit) { return vec3<f32>(0.0); }
-    let much = lampIntensity(l, -w) / max(d * d, l.body.w * l.body.w);
-    return bsdf.f * much * shadowTint * (select(1.0, powerHeuristic(pdf, bsdf.pdf), pdf > 0.0) * all / max(share[k], 1e-9) * f32(lamps.count) / f32(some));
+    return light * shadowTint * worth;
 }
 
 // Light straight from the room round the board, from where it is bright.
@@ -914,7 +927,8 @@ fn travel(orig0 : vec3<f32>, dir0 : vec3<f32>, medium0 : f32, color0 : vec3<f32>
 }
 
 // The light that comes back from what a pixel shows, by one way through the scene.
-fn seenFrom(first : Surface, toEye : vec3<f32>, clear : f32, pixel : u32, sample : u32) -> vec3<f32> {
+// `straight`: how much of the light that falls straight on `first` this look brings. One look at it is enough for all that go on inside.
+fn seenFrom(first : Surface, toEye : vec3<f32>, clear : f32, pixel : u32, sample : u32, straight : f32) -> vec3<f32> {
     var surf = first;
     var V = toEye;
     var medium = clear;
@@ -930,13 +944,15 @@ fn seenFrom(first : Surface, toEye : vec3<f32>, clear : f32, pixel : u32, sample
         let dim = u32(bounce) * 8u;
         radiance += throughput * lampColour(surf.albedo) * (surf.glow * LAMP_LIGHT);
         // 1. Direct Lighting (NEE) via real BVH shadow rays
-        if (!isHdri) {
+        let falls = throughput * select(1.0, straight, bounce == 0);
+        if (falls.x + falls.y + falls.z == 0.0) {
+        } else if (!isHdri) {
             if (bounce == 0) {
                 // Stratify the first vertex by emitter.
                 var direct0 = vec3<f32>(0.0);
                 for (var li = 0; li < 4; li = li + 1) {
                     let uvLight = sequence2D(pixel, u32(li), sample);
-                    direct0 += evalSoftboxNEE(surf, V, li, uvLight.x, uvLight.y, 1.0);
+                    direct0 += evalSoftboxNEE(surf, V, li, uvLight.x, uvLight.y, 1.0, vec3<f32>(1.0));
                 }
                 // Subtle thin-wall warm-ivory dielectric SSS wrap on pale plastic connectors
                 if (surf.role == 3) {
@@ -948,12 +964,12 @@ fn seenFrom(first : Surface, toEye : vec3<f32>, clear : f32, pixel : u32, sample
                         direct0 += surf.albedo * pale * vec3<f32>(0.06, 0.05, 0.038) * (0.35 + thinRim);
                     }
                 }
-                radiance += throughput * direct0;
+                radiance += falls * direct0;
             } else {
                 // On secondary bounces, pick 1 of 4 softboxes uniformly (pdf * 0.25)
                 let li = i32(sequence1D(pixel, dim, sample) * 4.0);
                 let uvLight = sequence2D(pixel, dim + 1u, sample);
-                let dBounce = evalSoftboxNEE(surf, V, li, uvLight.x, uvLight.y, 0.25) * 4.0;
+                let dBounce = evalSoftboxNEE(surf, V, li, uvLight.x, uvLight.y, 0.25, throughput * 4.0) * 4.0;
                 // Gentle indirect firefly clamp (matches Cycles sample_clamp_indirect = 8.0)
                 let contrib = throughput * dBounce;
                 let lum = dot(contrib, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -961,13 +977,15 @@ fn seenFrom(first : Surface, toEye : vec3<f32>, clear : f32, pixel : u32, sample
                 radiance += contrib * scale;
             }
         } else {
-            let contrib = throughput * evalRoomNEE(surf, V, sequence2D(pixel, dim + 1u, sample));
+            let contrib = falls * evalRoomNEE(surf, V, sequence2D(pixel, dim + 1u, sample));
             let lum = dot(contrib, vec3<f32>(0.2126, 0.7152, 0.0722));
             radiance += contrib * select(1.0, 8.0 / lum, bounce > 0 && lum > 8.0);
         }
 
         // and from the board's own lamps, which count apart from the clamps: they are found on purpose
-        let ownLight = throughput * lampNEE(surf, V, walkRandom(), vec2<f32>(walkRandom(), walkRandom()));
+        let pick = vec3<f32>(walkRandom(), walkRandom(), walkRandom());
+        var ownLight = vec3<f32>(0.0);
+        if (falls.x + falls.y + falls.z > 0.0) { ownLight = falls * lampNEE(surf, V, pick.x, pick.yz, throughput); }
         radiance += ownLight * min(1.0, select(40.0, 8.0, bounce > 0) / max(dot(ownLight, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-6));
 
         // 2. Importance-sample next BSDF bounce direction
@@ -1176,7 +1194,7 @@ fn cs_main(@builtin(global_invocation_id) gid : vec3<u32>) {
     // What is inside a clear body comes to the eye by a way that nothing says to the denoiser, so there a film's few samples are more.
     let looks = select(1u, max(1u, u32(uPt.studio.z)), medium >= 2.0);
     var radiance = vec3<f32>(0.0);
-    for (var i = 0u; i < looks; i++) { radiance += seenFrom(surf, V, medium, pixel, sample * looks + i) / f32(looks); }
+    for (var i = 0u; i < looks; i++) { radiance += seenFrom(surf, V, medium, pixel, sample * looks + i, select(0.0, f32(looks), i == 0u)) / f32(looks); }
 
     textureStore(outHdr, px, vec4<f32>(radiance, 1.0));
 }
