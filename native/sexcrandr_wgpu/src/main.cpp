@@ -633,7 +633,8 @@ class Playing {
     bool flip() const { return mFlip; } // whether the last picture showed the back
     bool saving() const { return mMovie != nullptr; }
     float share() const { return mShots ? std::min(1.0f, mAt / mShots->seconds()) : 1.0f; }
-    static constexpr uint32_t kFinest = 8; // samples of a saved picture
+    // Samples of a saved picture, which goes on from the ones before: twice as many look the same. A larger one needs fewer, for its pixels are finer.
+    uint32_t finest() const { return mHeight > 1080 ? 2 : 4; }
     // A saved film is traced like a finished picture instead of drawn, `samples` new ones a picture (0: as many as suits the computer),
     // unless its script builds the board, for the tracer has it only whole.
     void live(Live&& circuit) { mLive = std::move(circuit); }
@@ -697,7 +698,9 @@ class Playing {
     // One picture of the film: drawn, and written. False when it has ended, well or not.
     bool step(const WgpuContext& ctx, DeferredRenderer& renderer, CameraState& cam, RenderSettings rs) {
         if (!pose(ctx, renderer, cam, rs, float(mWidth) / float(mHeight), 0.0f)) {
-            const bool whole = mMovie->close();
+            bool whole = true;
+            while (whole && mFetched.waiting()) whole = fetch(ctx);
+            whole = mMovie->close() && whole;
             std::error_code failed;
             if (whole) std::filesystem::rename(mPart, mFile, failed);
             return end(ctx, renderer, whole && !failed ? "ok" : "failed encoder");
@@ -713,7 +716,7 @@ class Playing {
         if (grown(width, rs.larger) != mWidth) rs.larger = 1.0f; // no such whole size
         rs.film = true;
         const bool half = rs.larger > 1.0f;
-        const uint32_t samples = !mSparing ? kFinest : half ? 1 : 2;
+        const uint32_t samples = !mSparing ? finest() : half ? 1 : 2;
         if (half) renderer.lend(mMovie->spent());
         renderer.resize(ctx, half ? width : mWidth, half ? height : mHeight);
         if (traced) {
@@ -727,7 +730,13 @@ class Playing {
                 for (uint32_t i = 1; i <= samples; ++i) renderer.renderSample(ctx, cam, rs, renderer.offscreenView(), i == samples);
             }
         }
-        if (!(half ? mMovie->add(renderer.readLarger(ctx)) : mMovie->add(renderer.readOffscreen(ctx)))) return end(ctx, renderer, "failed encoder");
+        if (half && renderer.byHand()) {
+            if (!mMovie->add(renderer.readLarger(ctx))) return end(ctx, renderer, "failed encoder");
+        } else {
+            if (half) mFetched.begin(ctx, renderer.larger().texture, renderer.larger().width, renderer.larger().height);
+            else mFetched.begin(ctx, renderer.offscreen(), mWidth, mHeight);
+            if (mFetched.waiting() > 1 && !fetch(ctx)) return end(ctx, renderer, "failed encoder");
+        }
         ++mShot;
         if (mShot % kFps == 0) std::cout << "play " << int(100.0f * share()) << std::endl;
         return true;
@@ -746,7 +755,7 @@ class Playing {
             const auto began = std::chrono::steady_clock::now();
             renderer.resetAccumulation();
             if (traced) renderer.renderTraced(ctx, cam, rs, mTrace, true, false);
-            else for (uint32_t i = 1; i <= kFinest; ++i) renderer.renderSample(ctx, cam, rs, renderer.offscreenView(), i == kFinest);
+            else for (uint32_t i = 1; i <= finest(); ++i) renderer.renderSample(ctx, cam, rs, renderer.offscreenView(), i == finest());
             renderer.readOffscreen(ctx);
             took = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
         }
@@ -758,6 +767,7 @@ class Playing {
     // Leaves the board whole.
     bool end(const WgpuContext& ctx, DeferredRenderer& renderer, const char* how) {
         if (!on()) return false;
+        mFetched.forget();
         mMovie.reset();
         std::error_code gone;
         if (!mPart.empty()) std::filesystem::remove(mPart, gone);
@@ -772,7 +782,15 @@ class Playing {
     }
 
   private:
+    // The oldest picture on its way here goes to the film.
+    bool fetch(const WgpuContext& ctx) {
+        auto picture = mMovie->spent();
+        mFetched.take(ctx, picture);
+        return mMovie->add(std::move(picture));
+    }
+
     std::optional<Shots> mShots;
+    Fetched mFetched;
     Live mLive;
     std::unique_ptr<MovieQueue> mMovie;
     std::filesystem::path mFile, mPart;

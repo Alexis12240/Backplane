@@ -1,4 +1,4 @@
-"""medir-clips.py [APP]: how long this computer takes to save a 4K film with SexyRendr, drawn and traced, with the card's ray tracing cores and without.
+"""medir-clips.py [APP]: how long this computer takes to save a 4K film with SexyRendr, drawn and traced, and traced from half the size.
 Started by "Medir clips 4K.cmd", beside it in the folder that holds `app`. Writes resultado-clips-4k.txt there, and the films in clips-4k."""
 import json
 import os
@@ -144,11 +144,15 @@ say(f"SexyRendr, clips de {SIZE[0]}x{SIZE[1]} a 30 imagenes por segundo. Version
 say("Tarjeta NVIDIA: " + (", ".join(card("name,driver_version,memory.total,power.limit")) or "nvidia-smi no respondio"))
 board = scene()
 before = time.monotonic()
-film("1. Dibujado, con nucleos", "1-dibujado", SECONDS, False)
-film("2. Dibujado, sin nucleos", "2-dibujado-sin-nucleos", SECONDS, False, SEXCRANDR_RAYS="0")
-film("3. Trazado, con nucleos", "3-trazado", SECONDS, True)
-film("4. Trazado, sin nucleos", "4-trazado-sin-nucleos", SECONDS, True, SEXCRANDR_RAYS="0")
-film("5. Trazado a mitad de resolucion y armado en 4K, con nucleos", "5-trazado-rapido", SECONDS, True, SEXCRANDR_LARGER="2")
-film("6. Por etapas: dibujado (mas lento, cada etapa se espera)", "6-etapas-dibujado", 0.2, False, SEXCRANDR_PROFILE="1")
-film("7. Por etapas: trazado", "7-etapas-trazado", 0.2, True, SEXCRANDR_PROFILE="1")
+REST = float(os.environ.get("MEDIR_PAUSA", 10))  # s between films, for a laptop's card to cool a little
+for n, (name, file, seconds, traced, how) in enumerate((
+    ("1. Dibujado", "1-dibujado", SECONDS, False, {}),
+    ("2. Trazado", "2-trazado", SECONDS, True, {}),
+    ("3. Trazado a mitad de resolucion y armado en 4K", "3-trazado-a-la-mitad", SECONDS, True, {"SEXCRANDR_LARGER": "2"}),
+    ("4. Trazado, limpiando por la memoria del procesador", "4-trazado-como-antes", SECONDS, True, {"SEXCRANDR_SHARED": "0"}),
+    ("5. Por etapas: dibujado (mas lento, cada etapa se espera)", "5-etapas-dibujado", 0.2, False, {"SEXCRANDR_PROFILE": "1"}),
+    ("6. Por etapas: trazado", "6-etapas-trazado", 0.2, True, {"SEXCRANDR_PROFILE": "1"}),
+)):
+    time.sleep(REST if n else 0)
+    film(name, file, seconds, traced, **how)
 say(f"Terminado en {(time.monotonic() - before) / 60:.1f} min.")
