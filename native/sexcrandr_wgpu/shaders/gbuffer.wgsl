@@ -17,7 +17,7 @@ struct FrameUniforms {
     matLogoRect   : vec4<f32>, // x=x0, y=z0, z=invW, w=invH
     deskColor     : vec4<f32>, // rgb = baseColor, w = boardDiag
     wipe          : vec4<f32>, // how far, as x, there is copper, mask, silkscreen, solder
-    fine          : vec4<f32>, // x: a pixel here in pixels of the picture it goes into (past.wgsl), one over; y: its logarithm to base 2, for the textures
+    fine          : vec4<f32>, // x: a pixel here in pixels of the picture it goes into (past.wgsl), one over; y: its logarithm to base 2, for the textures; z: 1 to see the board's relief from near
 };
 
 struct MaterialUniforms {
@@ -27,6 +27,10 @@ struct MaterialUniforms {
     maps        : vec4<f32>, // x=hasBaseTex, y=hasMrTex, z=normalScale(0=none), w=role (0=top,1=bot,2=edge,3=comp,4=solder,5=slate)
     medium      : vec4<f32>, // x=LoadedMaterial::medium
 };
+
+// What a pipeline draws (Renderer.h, Surface), so that no pixel goes through what is for another: 0 a face of the board, 1 a part, the solder
+// or the routed edge, 2 the same without pictures, 3 the desk.
+override SURFACE : i32 = 0;
 
 @group(0) @binding(0) var<uniform> uFrame : FrameUniforms;
 @group(0) @binding(1) var sLinear : sampler;
@@ -221,19 +225,61 @@ fn cutBefore(p : vec3<f32>) -> Cut {
     return Cut(start + way * far, -axis * sign(dot(way, axis)), way);
 }
 
+// The board's relief over its pads' top, in metres, from the same layers and heights as its normals (Pictures.cpp): 34 um of copper, a mask that
+// stands 19 um over what it leaves open, 25 um of ink. A part stands on the pads, so they stay where the mesh is.
+const RELIEF_TOP : f32 = 0.000044;
+const RELIEF_LOW : f32 = -0.000034;
+fn reliefAt(uv : vec2<f32>, level : f32) -> f32 {
+    let l = textureSampleLevel(tLayers, sLinear, uv, level);
+    return (34.0 * l.r - 19.0 * l.g + 25.0 * l.b * (1.0 - l.g) - 15.0) * 1e-6;
+}
+// Where the camera's ray to p first meets that relief, as texture coordinates (parallax occlusion mapping: Tatarchuk, 2006). across, down: the
+// picture's steps of p; du, dv: the same of uv. zw: where what it is made of is to be read: a side has the stuff of what it is the side of, and the maps
+// have there the mix and the shade they draw round it.
+fn reliefSeen(p : vec3<f32>, uv : vec2<f32>, N : vec3<f32>, across : vec3<f32>, down : vec3<f32>, du : vec2<f32>, dv : vec2<f32>, share : f32) -> vec4<f32> {
+    let way = normalize(uFrame.cameraPos.xyz - p);
+    let up = max(dot(way, N), 0.08);
+    let along = (way - N * dot(way, N)) / up; // over the board for each metre of height
+    // that as texture coordinates: the steps of p and of uv are two sides of the same map
+    let aa = dot(across, across); let ab = dot(across, down); let bb = dot(down, down);
+    let det = aa * bb - ab * ab;
+    if (det <= 1e-30) { return uv.xyxy; }
+    let qa = dot(along, across); let qb = dot(along, down);
+    let slide = (du * (qa * bb - qb * ab) + dv * (qb * aa - qa * ab)) / det * share;
+    let dims = vec2<f32>(textureDimensions(tLayers, 0));
+    let level = max(0.0, 0.5 * log2(max(min(dot(du * dims, du * dims), dot(dv * dims, dv * dims)), 1e-6)));
+    // a step for each texel it crosses, 8 to 40
+    let steps = clamp(ceil(length(slide * dims) * (RELIEF_TOP - RELIEF_LOW) * 1.5), 8.0, 40.0);
+    let fall = (RELIEF_TOP - RELIEF_LOW) / steps;
+    var h = RELIEF_TOP;
+    var was = h - reliefAt(uv + slide * h, level);
+    for (var i = 0; i < 40; i++) {
+        if (f32(i) >= steps) { break; }
+        h -= fall;
+        let over = h - reliefAt(uv + slide * h, level);
+        if (over <= 0.0) { h += fall * over / min(over - was, -1e-9); break; }
+        was = over;
+    }
+    let at = uv + slide * h;
+    let onward = slide / max(length(slide * dims), 1e-9) * exp2(level);
+    let inner = at - onward * 2.5;
+    let side = smoothstep(0.000004, 0.000010, reliefAt(inner, level) - reliefAt(at, level));
+    return vec4<f32>(at, mix(at, inner, side));
+}
+
 @fragment
 fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut {
     let p = in.worldPos;
     let mn = uFrame.clipMin.xyz;
     let mx = uFrame.clipMax.xyz;
     let role = i32(round(uMat.maps.w));
-    if (role != 5 && ((mx.x > mn.x && (p.x < mn.x || p.x > mx.x)) ||
+    if (SURFACE != 3 && ((mx.x > mn.x && (p.x < mn.x || p.x > mx.x)) ||
         (mx.y > mn.y && (p.y < mn.y || p.y > mx.y)) ||
         (mx.z > mn.z && (p.z < mn.z || p.z > mx.z)))) {
         discard;
     }
 
-    if (role == 4 && p.x > uFrame.wipe.w) { discard; }
+    if (SURFACE != 0 && role == 4 && p.x > uFrame.wipe.w) { discard; }
 
     stepAcross = dpdx(in.worldPos);
     stepDown = dpdy(in.worldPos);
@@ -255,7 +301,7 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
     // the role tells cut.wgsl to bring the depth there.
     let texel = max(length(dpdx(p)), length(dpdy(p)));
     let flat = cross(dpdx(p), dpdy(p));
-    if (role < 5) {
+    if (SURFACE != 3) {
         let cut = cutBefore(p);
         if (dot(cut.facing, cut.facing) > 0.5 && dot(flat, cut.way) * dot(flat, in.worldNormal) > 0.0) {
             var inside = vec3<f32>(0.0);
@@ -286,7 +332,7 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
     }
 
     // =================== 1. CUTTING MAT / STUDIO DESK (role == 5) ===================
-    if (role == 5) {
+    if (SURFACE == 3) {
         let invSpan = uFrame.floorParams.x;
         let innerR = max(uFrame.floorParams.y, 0.0001);
         let outerR = max(uFrame.floorParams.z, innerR + 0.0001);
@@ -429,13 +475,23 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
     }
 
     // =================== 2. PCB TOP / BOTTOM FACES (role == 0 || role == 1) ===================
-    if (role == 0 || role == 1) {
-        var s = textureSampleBias(tSurface, sLinear, uv, uFrame.fine.y);
-        var nTan = textureSampleBias(tNormal, sLinear, uv, uFrame.fine.y).xyz * 2.0 - 1.0;
-        var base = textureSampleBias(tBaseColor, sLinear, uv, uFrame.fine.y).rgb;
-        let baseLod5 = textureSampleLevel(tBaseColor, sLinear, uv, 5.0).rgb;
+    if (SURFACE == 0) {
+        let du = dpdx(in.uv);
+        let dv = dpdy(in.uv);
+        var uv = in.uv;
+        var stuff = in.uv;
+        let near = uFrame.fine.z * (1.0 - smoothstep(0.000012, 0.000030, min(length(stepAcross), length(stepDown)) * uFrame.fine.x));
+        if (near > 0.0 && textureDimensions(tLayers, 0).x > 1u && uFrame.boardParams.x > 0.5) {
+            let seen = reliefSeen(p, uv, N, stepAcross, stepDown, du, dv, near);
+            uv = seen.xy;
+            stuff = seen.zw;
+        }
+        let sharper = exp2(uFrame.fine.y);
+        var s = textureSampleGrad(tSurface, sLinear, stuff, du * sharper, dv * sharper);
+        var nTan = textureSampleGrad(tNormal, sLinear, uv, du * sharper, dv * sharper).xyz * 2.0 - 1.0;
+        var base = textureSampleGrad(tBaseColor, sLinear, stuff, du * sharper, dv * sharper).rgb;
         let layerDims = textureDimensions(tLayers, 0);
-        var layer = textureSampleBias(tLayers, sLinear, uv, uFrame.fine.y);
+        var layer = textureSampleGrad(tLayers, sLinear, stuff, du * sharper, dv * sharper);
         // A board still being made: the bare laminate, then its copper, then the mask over it, then the print.
         var opacity = uFrame.boardParams.x;
         var laminate = vec3<f32>(0.17, 0.10, 0.05);
@@ -469,7 +525,7 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
             visibility = layer.a;
             let hidden = layer.b - ink;
             if (hidden > 0.0) {
-                base = mix(base, baseLod5, hidden);
+                base = mix(base, textureSampleLevel(tBaseColor, sLinear, uv, 5.0).rgb, hidden);
                 s = mix(s, vec4<f32>(0.21, 0.0, 0.65, 0.09), hidden);
             }
             if (uFrame.maskTint.w > 0.5) {
@@ -506,9 +562,7 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
         }
 
         // Suppress sub-2-LSB normal map quantization while keeping trace bevels, via dimples & raised silk
-        // The baked board normal is authored in a bottom-origin UV frame.
-        // GLB texture coordinates run down the image, so reverse the V slope.
-        nTan.y = -nTan.y;
+        // The map's slopes go down the picture, as its texture coordinates and the bitangent of both faces do (glb.py): nothing to turn.
         let rawSlope = length(nTan.xy);
         nTan = vec3<f32>(nTan.xy * smoothstep(0.016, 0.036, rawSlope) * uFrame.boardParams2.x, nTan.z);
 
@@ -551,31 +605,32 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
     var clearCoat = uMat.factors.z;
     let clearCoatRough = uMat.factors.w;
 
-    let baseTex = textureSampleBias(tBaseColor, sLinear, uv, uFrame.fine.y);
-    if (uMat.maps.x > 0.5) {
-        if (uMat.baseColor.a * baseTex.a < 0.08) { discard; }
-        base *= baseTex.rgb;
-    }
-    let mrTex = textureSampleBias(tSurface, sLinear, uv, uFrame.fine.y);
-    let meanR = textureSampleLevel(tSurface, sLinear, uv, 10.0).g;
-    if (uMat.maps.y > 0.5) {
-        metallic *= mrTex.b;
-        var r = mrTex.g;
-        if (metallic > 0.6 && uMat.brush.w > 0.0) {
-            r = mix(meanR, r, uMat.brush.w);
-        }
-        rough *= r;
-    }
-
-    let nTex = textureSampleBias(tNormal, sLinear, uv, uFrame.fine.y).xyz * 2.0 - 1.0;
-    let nDims = vec2<f32>(textureDimensions(tNormal, 0));
-    let uvFoot = max(length(dpdx(uv * nDims)), length(dpdy(uv * nDims))) * uFrame.fine.x;
     var surfN = N;
-    if (uMat.maps.z > 0.0) {
-        let brushFilter = 1.0 / (1.0 + 0.55 * uvFoot);
-        let anisoSoft = select(1.0, 0.65, uMat.brush.w > 0.0);
-        let tn = normalize(vec3<f32>(nTex.xy * (uMat.maps.z * brushFilter * anisoSoft), nTex.z));
-        surfN = normalize(tbn * tn);
+    if (SURFACE == 1) {
+        let baseTex = textureSampleBias(tBaseColor, sLinear, uv, uFrame.fine.y);
+        if (uMat.maps.x > 0.5) {
+            if (uMat.baseColor.a * baseTex.a < 0.08) { discard; }
+            base *= baseTex.rgb;
+        }
+        let mrTex = textureSampleBias(tSurface, sLinear, uv, uFrame.fine.y);
+        if (uMat.maps.y > 0.5) {
+            metallic *= mrTex.b;
+            var r = mrTex.g;
+            if (metallic > 0.6 && uMat.brush.w > 0.0) {
+                r = mix(textureSampleLevel(tSurface, sLinear, uv, 10.0).g, r, uMat.brush.w);
+            }
+            rough *= r;
+        }
+
+        let nTex = textureSampleBias(tNormal, sLinear, uv, uFrame.fine.y).xyz * 2.0 - 1.0;
+        let nDims = vec2<f32>(textureDimensions(tNormal, 0));
+        let uvFoot = max(length(dpdx(uv * nDims)), length(dpdy(uv * nDims))) * uFrame.fine.x;
+        if (uMat.maps.z > 0.0) {
+            let brushFilter = 1.0 / (1.0 + 0.55 * uvFoot);
+            let anisoSoft = select(1.0, 0.65, uMat.brush.w > 0.0);
+            let tn = normalize(vec3<f32>(nTex.xy * (uMat.maps.z * brushFilter * anisoSoft), nTex.z));
+            surfN = normalize(tbn * tn);
+        }
     }
 
     // 30 um mineral-filled epoxy mold grain on matte dark IC packages

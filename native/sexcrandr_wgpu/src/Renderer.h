@@ -227,6 +227,7 @@ class DeferredRenderer {
         WGPUBindGroup bindGroup = nullptr;
         MeshRole role = MeshRole::Component;
         bool transparent = false;
+        int surface = 1; // gbuffer.wgsl, SURFACE
     };
 
     void createPipelines(const WgpuContext& ctx, const std::filesystem::path& shadersDir,
@@ -415,7 +416,7 @@ class DeferredRenderer {
 
     // Pipelines
     WGPURenderPipeline mShadowPipe = nullptr;
-    WGPURenderPipeline mGBufPipe = nullptr;
+    WGPURenderPipeline mGBufPipe[4]{}; // by what it draws: gbuffer.wgsl, SURFACE
     WGPURenderPipeline mCutPipe = nullptr; // made for the first cut
     WGPUBindGroup mCutBG = nullptr;        // of the targets as they are now
     void drawCutDepth(const WgpuContext& ctx, WGPUCommandEncoder enc);

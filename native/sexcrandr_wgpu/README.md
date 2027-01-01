@@ -167,6 +167,10 @@ A film's picture that is larger than what is drawn or traced for it is finished 
 
 With `--serve` a picture is drawn while the one before goes through the pipe (`src/Outlet.h`), and none is drawn while one still waits to leave. A view that moves gets two samples a picture where the card has the time and one where it has not, joined with the pictures before it (`shaders/past.wgsl`): each point is looked up where it stood, and what was hidden or is lit otherwise now starts anew. What its metal and its solder mask mirror is looked for in the picture, and what the picture does not show in the heights of the assembly from above (`mAbove`). The final picture's denoiser is dropped at once when the view moves. The tracer's shader and the BVH are made on threads that give way. After each movement stdout says `pace PICTURES SECONDS LONGEST_MS DRAW_MS SAMPLES W H COMMANDS SEND_MS`; the longest is from a command to the picture that answers it, the commands are how many moves arrived, and the last is the mean time a picture took to leave.
 
+## Relief from near
+
+From near, where a pixel is under 30 um of the board, its faces are seen with the height their normals are made of (`reliefSeen` in `shaders/gbuffer.wgsl`, parallax occlusion mapping): what stands out hides what is behind it, and has a side. Further off nothing is looked for. The heights are those of `src/Pictures.cpp`: **a change to one is made in both**. It is a way of looking, not a shape: it casts no shadow, and a mirror image of the board is flat. `SEXCRANDR_RELIEF=0` draws without it, to compare.
+
 ## What a ray meets
 
 `traceScene` in `pathtrace.wgsl` asks `meet`, which there are two of. `tree.wgsl` walks the tree of `src/Bvh.cpp` and works on every card. `rays.wgsl` asks the card's ray tracing cores, and is used when the library was built for it (`WGPU_RAYS=1`, `rays/`), the card has them and the graphics API is Vulkan: the first line then ends in `, ray tracing cores`. The picture is the same. `SEXCRANDR_RAYS=0` goes back to the tree, and `SEXCRANDR_RAYS=1` uses the processor's own version of the cores, which is no quicker and is there for tests.
