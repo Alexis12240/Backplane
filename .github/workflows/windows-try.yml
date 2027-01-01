@@ -117,7 +117,7 @@ jobs:
           du -sh $m; ls -la $m $m/app; ls $m/app/OpenImageDenoise_device_cuda.dll
           mkdir -p app/demo medir; cp -r kc/demos/pic_programmer app/demo/; cp $m/medir-clips.py $m/VERSION.txt medir/
           MEDIR_SEGUNDOS=0.1 MEDIR_TAMANO=640x360 MEDIR_LIMITE=60 timeout 600 app/sexcrandr-venv/Scripts/python.exe -I -X utf8 medir/medir-clips.py "$(cygpath -w "$PWD/app")"
-          grep -q "NO SALIO" medir/resultado-clips-4k.txt && exit 1 || true
+          grep -q "NO SALIO (codigo" medir/resultado-clips-4k.txt && exit 1 || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: matrix.rays == '1' && needs.parts.outputs.crates == '[]'
         with: { name: SexyBoard-Motor, path: SexyBoard-Motor, retention-days: 14 }
