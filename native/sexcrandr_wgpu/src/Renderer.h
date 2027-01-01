@@ -171,8 +171,8 @@ class DeferredRenderer {
 
     // Offscreen target for a streamed session (`--serve`), sized by resize().
     WGPUTextureView offscreenView() const { return mHeadlessOut.view; }
-    std::vector<uint8_t> readOffscreen(const WgpuContext& ctx, bool screen = false) const {
-        return ctx.readTextureRGBA8(mHeadlessOut.texture, mWidth, mHeight, screen);
+    std::vector<uint8_t> readOffscreen(const WgpuContext& ctx, std::vector<uint8_t> memory = {}) const {
+        return ctx.readTextureRGBA8(mHeadlessOut.texture, mWidth, mHeight, std::move(memory));
     }
 
     // Memory for the next such picture: taking as much anew for each costs more than filling it.

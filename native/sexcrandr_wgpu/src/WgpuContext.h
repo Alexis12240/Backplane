@@ -73,7 +73,7 @@ class WgpuContext {
 
     // Synchronous GPU readback helpers (for headless PNG export & OIDN denoising)
     // `screen`: opaque and in a window's order of bytes, BGRA.
-    std::vector<uint8_t> readTextureRGBA8(WGPUTexture tex, uint32_t w, uint32_t h, bool screen = false) const;
+    std::vector<uint8_t> readTextureRGBA8(WGPUTexture tex, uint32_t w, uint32_t h, std::vector<uint8_t> memory = {}) const; // in `memory`, where that is given
     std::vector<float> readTextureRGBA32F(WGPUTexture tex, uint32_t w, uint32_t h) const;
 
     // Optional Intel OIDN denoise on linear RGB32F beauty (+ optional albedo & normal AOVs).

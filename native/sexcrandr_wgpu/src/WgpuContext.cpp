@@ -170,13 +170,22 @@ bool WgpuContext::init(SDL_Window* window, int width, int height, bool headless)
         extras.dxcMaxShaderModel = WGPUDxcMaxShaderModel_V6_5;
         instDesc.nextInChain = &extras.chain;
     }
+    // Direct3D 12 and OpenGL take their time to wake each card up too, and a card with Vulkan is used through it: they are asked when there is none.
+    extras.chain.sType = static_cast<WGPUSType>(WGPUSType_InstanceExtras);
+    extras.backends = WGPUInstanceBackend_Vulkan;
+    instDesc.nextInChain = &extras.chain;
 #endif
-    instance = wgpuCreateInstance(&instDesc);
-    if (!instance) return false;
-
-    if (!headless && window) {
-        surface = createSurfaceFromSDL(instance, window);
-    }
+    const auto begin = [&] {
+        if (surface) wgpuSurfaceRelease(surface);
+        if (instance) wgpuInstanceRelease(instance);
+        surface = nullptr;
+        instance = wgpuCreateInstance(&instDesc);
+        if (instance && !headless && window) surface = createSurfaceFromSDL(instance, window);
+        return instance != nullptr;
+    };
+    sayStep("begun");
+    if (!begin()) return false;
+    sayStep("instance");
 
     struct AdapterWait {
         WGPUAdapter adapter = nullptr;
@@ -286,20 +295,50 @@ bool WgpuContext::init(SDL_Window* window, int width, int height, bool headless)
     std::vector<Try> tries;
     if (!wantSoftware) { tries.push_back({first, false}); tries.push_back({second, false}); }
     tries.push_back({first, true});
-    for (const Try& t : tries) {
-        adapter = requestAdapter(t.power, t.software);
-        if (!adapter) continue;
-        device = requestDevice(adapter);
-        if (!device && rays) { // as it was before the cores were used
-            tree = true;
-            device = requestDevice(adapter);
-            tree = false;
+#ifdef _WIN32
+    // Only the card that would be taken anyway: a dedicated one, or the one of the processor where that is what was asked for.
+    if (!wantSoftware) {
+        adapter = requestAdapter(first, false);
+        WGPUAdapterInfo found{};
+        bool right = false;
+        if (adapter && wgpuAdapterGetInfo(adapter, &found) == WGPUStatus_Success) {
+            right = found.adapterType == (low ? WGPUAdapterType_IntegratedGPU : WGPUAdapterType_DiscreteGPU);
+            wgpuAdapterInfoFreeMembers(found);
         }
-        if (device) break;
-        wgpuAdapterRelease(adapter);
+        if (adapter) wgpuAdapterRelease(adapter);
         adapter = nullptr;
+        if (!right) extras.backends = WGPUInstanceBackend_All;
+    } else {
+        extras.backends = WGPUInstanceBackend_All;
     }
-    if (!device) return false;
+    if (extras.backends == WGPUInstanceBackend_All && !begin()) return false;
+    sayStep("cards");
+#endif
+    const auto take = [&] {
+        for (const Try& t : tries) {
+            adapter = requestAdapter(t.power, t.software);
+            if (!adapter) continue;
+            device = requestDevice(adapter);
+            if (!device && rays) { // as it was before the cores were used
+                tree = true;
+                device = requestDevice(adapter);
+                tree = false;
+            }
+            if (device) return true;
+            wgpuAdapterRelease(adapter);
+            adapter = nullptr;
+        }
+        return false;
+    };
+    bool taken = take();
+#ifdef _WIN32
+    if (!taken && extras.backends != WGPUInstanceBackend_All) { // its Vulkan gives no device: perhaps another way in does
+        extras.backends = WGPUInstanceBackend_All;
+        taken = begin() && take();
+    }
+#endif
+    if (!taken) return false;
+    sayStep("device");
 
     WGPUAdapterInfo info{};
     if (wgpuAdapterGetInfo(adapter, &info) == WGPUStatus_Success) {
@@ -683,7 +722,7 @@ void Fetched::forget() {
     }
 }
 
-std::vector<uint8_t> WgpuContext::readTextureRGBA8(WGPUTexture tex, uint32_t w, uint32_t h, bool screen) const {
+std::vector<uint8_t> WgpuContext::readTextureRGBA8(WGPUTexture tex, uint32_t w, uint32_t h, std::vector<uint8_t> out) const {
     const uint32_t bytesPerRow = ((w * 4) + 255u) & ~255u;
     const size_t totalBytes = static_cast<size_t>(bytesPerRow) * h;
 
@@ -719,23 +758,11 @@ std::vector<uint8_t> WgpuContext::readTextureRGBA8(WGPUTexture tex, uint32_t w, 
     wgpuBufferMapAsync(staging, WGPUMapMode_Read, 0, totalBytes, mcb);
     while (!mw.done) wgpuDevicePoll(device, true, nullptr);
 
-    std::vector<uint8_t> out(static_cast<size_t>(w) * h * 4);
+    out.resize(static_cast<size_t>(w) * h * 4);
     if (mw.status == WGPUMapAsyncStatus_Success) {
         const auto* mapped = static_cast<const uint8_t*>(wgpuBufferGetConstMappedRange(staging, 0, totalBytes));
-        for (uint32_t y = 0; y < h; ++y) {
-            uint8_t* to = &out[static_cast<size_t>(y) * w * 4];
-            const uint8_t* from = &mapped[static_cast<size_t>(y) * bytesPerRow];
-            if (!screen) {
-                std::memcpy(to, from, w * 4);
-                continue;
-            }
-            for (uint32_t x = 0; x < w; ++x) {
-                uint32_t p;
-                std::memcpy(&p, from + x * 4, 4);
-                p = 0xff000000u | (p & 0x0000ff00u) | ((p & 0xffu) << 16) | ((p >> 16) & 0xffu);
-                std::memcpy(to + x * 4, &p, 4);
-            }
-        }
+        for (uint32_t y = 0; y < h; ++y)
+            std::memcpy(&out[static_cast<size_t>(y) * w * 4], &mapped[static_cast<size_t>(y) * bytesPerRow], w * 4);
         wgpuBufferUnmap(staging);
     }
     return out;

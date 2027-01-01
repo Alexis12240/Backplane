@@ -850,8 +850,14 @@ void showFrame(Outlet& out, std::vector<uint8_t> pixels, uint32_t w, uint32_t h,
                const CameraState& cam, const std::string& shot, bool raw) {
     out.show([pixels = std::move(pixels), w, h, samples, ortho = cam.ortho, shot, raw]() mutable {
         std::vector<uint8_t> bytes;
-        if (raw) {
+        if (raw) { // in a screen's order of colours, made on this thread: the other one has the next picture to draw
             bytes = std::move(pixels);
+            for (size_t i = 0; i + 3 < bytes.size(); i += 4) {
+                uint32_t p;
+                std::memcpy(&p, &bytes[i], 4);
+                p = 0xff000000u | (p & 0x0000ff00u) | ((p & 0xffu) << 16) | ((p >> 16) & 0xffu);
+                std::memcpy(&bytes[i], &p, 4);
+            }
         } else {
             bytes.reserve(w * h / 4);
             stbi_write_jpg_to_func([](void* to, void* from, int len) {
@@ -1153,7 +1159,6 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
         if (filming.on()) {
             const bool more = filming.step(ctx, renderer);
             auto picture = filming.shown(w, h);
-            if (raw) for (size_t i = 0; i + 3 < picture.size(); i += 4) std::swap(picture[i], picture[i + 2]);
             if (out.room(std::chrono::milliseconds(0)))
                 showFrame(out, std::move(picture), w, h, filming.samples(), cam, shot, raw);
             if (!more) back();
@@ -1185,7 +1190,7 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
             for (uint32_t i = 1; i <= samples; ++i)
                 renderer.renderSample(ctx, cam, rs, renderer.offscreenView(), i == samples);
             sayStep("picture asked");
-            auto picture = renderer.readOffscreen(ctx, raw); // waits for the GPU, so the time is its own
+            auto picture = renderer.readOffscreen(ctx, out.spare()); // waits for the GPU, so the time is its own
             sayStep("picture here");
             if (moved) {
                 moving.took(Pace::ms(Clock::now() - began));
@@ -1204,7 +1209,7 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
         if (relit) { // the picture is done: only the outline changes
             relit = false;
             renderer.presentAccumulated(ctx, renderer.offscreenView());
-            showFrame(out, renderer.readOffscreen(ctx, raw), w, h, tracing ? renderer.sampleCount() : 0, cam, shot, raw);
+            showFrame(out, renderer.readOffscreen(ctx, out.spare()), w, h, tracing ? renderer.sampleCount() : 0, cam, shot, raw);
         }
         if (denoising) { // away from here, and dropped when the view moves
             const auto clean = renderer.denoiseDone(ctx);
@@ -1215,7 +1220,7 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
             if (*clean) renderer.presentAccumulated(ctx, renderer.offscreenView());
             denoising = false;
             done = true;
-            showFrame(out, renderer.readOffscreen(ctx, raw), w, h, renderer.sampleCount(), cam, shot, raw);
+            showFrame(out, renderer.readOffscreen(ctx, out.spare()), w, h, renderer.sampleCount(), cam, shot, raw);
             continue;
         }
         if (done && !software && stir.due(lastInput)) {
@@ -1241,11 +1246,11 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
             denoising = renderer.beginDenoise(ctx);
             if (!denoising) {
                 done = true;
-                showFrame(out, renderer.readOffscreen(ctx, raw), w, h, n, cam, shot, raw);
+                showFrame(out, renderer.readOffscreen(ctx, out.spare()), w, h, n, cam, shot, raw);
             }
         } else if (sieveNow(n, kSamples, Pace::ms(Clock::now() - traceBegan)) && out.room(std::chrono::milliseconds(0))) {
             renderer.presentSieved(ctx, renderer.offscreenView());
-            showFrame(out, renderer.readOffscreen(ctx, raw), w, h, n, cam, shot, raw);
+            showFrame(out, renderer.readOffscreen(ctx, out.spare()), w, h, n, cam, shot, raw);
         }
     }
     filming.end(renderer, "stopped");

@@ -64,6 +64,12 @@ class Outlet : std::streambuf {
         return std::exchange(mSpent, 0.0) / std::max(1, std::exchange(mSent, 0));
     }
 
+    // The memory of a picture that has been sent, for the next one to use. Empty when there is none.
+    std::vector<uint8_t> spare() {
+        std::lock_guard lock(mMutex);
+        return std::exchange(mSpare, {});
+    }
+
   private:
     struct Item { std::string text; Picture picture; };
 
@@ -99,6 +105,7 @@ class Outlet : std::streambuf {
             if (!bytes.empty()) std::fwrite(bytes.data(), 1, bytes.size(), stdout);
             std::fflush(stdout);
             lock.lock();
+            if (!bytes.empty()) mSpare = std::move(bytes);
             if (item.picture) {
                 mSpent += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
                 ++mSent;
@@ -110,6 +117,7 @@ class Outlet : std::streambuf {
     std::condition_variable mWake, mTaken;
     std::deque<Item> mItems;
     std::string mLine;
+    std::vector<uint8_t> mSpare;
     bool mEnd = false;
     double mSpent = 0.0;
     int mSent = 0;
