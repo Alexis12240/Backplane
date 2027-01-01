@@ -90,6 +90,8 @@ class Finish(unittest.TestCase):
     def test_denoised_from_picture_to_picture(self):  # Steady.h, with what scripts/build-oidn3.sh made
         if not (Path(BUNDLE) / "sexcrandr-lib/libOpenImageDenoise3.so").exists():
             self.skipTest("the bundle was built without it")
+        if b"bpSharedCreate" not in (Path(BUNDLE) / "sexcrandr-lib/libwgpu_native.so").read_bytes():
+            self.skipTest("the bundle was built without WGPU_RAYS=1, which shares the card's memory with it")
         films = {}
         for steady in "10":
             with unittest.mock.patch.dict(os.environ, {"SEXCRANDR_STEADY": steady}):
