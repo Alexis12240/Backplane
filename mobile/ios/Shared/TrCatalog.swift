@@ -7324,6 +7324,7 @@ sexcrandr.saved	Saved	保存しました	Guardado
 sexcrandr.studio	Studio	スタジオ	Estudio
 sexcrandr.starting	Starting SexyRendr scene preparation...	SexyRendr のシーンの準備を開始しています…	Iniciando la preparación de la escena de SexyRendr…
 sexcrandr.failed	Could not start SexyRendr	SexyRendr を起動できませんでした	No se pudo iniciar SexyRendr
+sexcrandr.newer	Saved with KiCad {board}; KiCad {kicad} here cannot read it	KiCad {board} で保存されたため、ここの KiCad {kicad} では読めません	Se guardó con KiCad {board} y el KiCad {kicad} de aquí no puede leerla
 sexcrandr.ready	Studio window ready	スタジオウィンドウの準備ができました	Ventana del estudio lista
 sexcrandr.step	Step {step} of {total} · {seconds}s	ステップ {step}/{total} · {seconds} 秒	Paso {step} de {total} · {seconds} s
 sexcrandr.open	Open board in SexyRendr photoreal 3D studio	SexyRendr のフォトリアル 3D スタジオで基板を開く	Abrir la placa en el estudio 3D fotorrealista de SexyRendr
@@ -12098,6 +12099,9 @@ gpui.appupdate.progress	{percent}% · {done} of {total} MB	{percent}% · {done} 
 
     /// sexcrandr.movie.sec = about {n} s left
     static func sexcrandr_movie_sec(n: String) -> String { f("sexcrandr.movie.sec", ["n": n]) }
+
+    /// sexcrandr.newer = Saved with KiCad {board}; KiCad {kicad} here cannot read it
+    static func sexcrandr_newer(board: String, kicad: String) -> String { f("sexcrandr.newer", ["board": board, "kicad": kicad]) }
 
     /// sexcrandr.step = Step {step} of {total} · {seconds}s
     static func sexcrandr_step(step: String, total: String, seconds: String) -> String { f("sexcrandr.step", ["step": step, "total": total, "seconds": seconds]) }

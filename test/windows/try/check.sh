@@ -11,7 +11,9 @@ fail() { echo "::error::$*"; shot fallo; cp datos/hub.log "$shots/" 2>/dev/null;
 kc=$(ls -d "/c/Program Files/KiCad"/*/bin/kicad-cli.exe | tail -1); echo "KiCad $("$kc" version)"
 prepare() { app/sexcrandr-venv/Scripts/python.exe -I app/sexcrandr-py/cli.py prepare --pcb "$(cygpath -w "$1")" --kicad-cli "$(cygpath -w "$kc")" --force; }
 mkdir -p nuevas; cp -r app/demo/{pic_programmer,destellador,boton} nuevas/
-for b in pic_programmer destellador boton; do prepare "$PWD/nuevas/$b/$b.kicad_pcb" > nuevas/$b.txt 2> nuevas/$b-err.txt & done; wait
+one_new() { prepare "$PWD/nuevas/$1/$1.kicad_pcb" > nuevas/$1.txt 2> nuevas/$1-err.txt; }
+one_new destellador   # alone: the first makes KiCad's settings
+one_new pic_programmer & one_new boton & wait
 for b in pic_programmer destellador boton; do grep -q '"scene_json"' nuevas/$b.txt && echo "prepared from nothing: $b" || { tail -20 nuevas/$b-err.txt; echo "::error::$b is not prepared by this KiCad"; exit 1; }; done
 # a computer with old model variables that lead nowhere, as an earlier KiCad leaves them
 mkdir -p viejo; for n in 6 7 8 9 10; do export KICAD${n}_3DMODEL_DIR="$(cygpath -m "$PWD/viejo")"; done
