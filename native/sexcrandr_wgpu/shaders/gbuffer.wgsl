@@ -506,9 +506,7 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
         }
 
         // Suppress sub-2-LSB normal map quantization while keeping trace bevels, via dimples & raised silk
-        // The baked board normal is authored in a bottom-origin UV frame.
-        // GLB texture coordinates run down the image, so reverse the V slope.
-        nTan.y = -nTan.y;
+        // The map's slopes go down the picture, as its texture coordinates and the bitangent of both faces do (glb.py): nothing to turn.
         let rawSlope = length(nTan.xy);
         nTan = vec3<f32>(nTan.xy * smoothstep(0.016, 0.036, rawSlope) * uFrame.boardParams2.x, nTan.z);
 
