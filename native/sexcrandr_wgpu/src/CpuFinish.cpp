@@ -130,6 +130,8 @@ void CpuFinish::join(const Light& in, const View& view, const Way& way, uint32_t
         for (auto* v : {&mSplit, &mMean, &mWide, &mMove, &mLens}) v->assign(size_t(w) * h * 4, 0.0f);
         mDepth.assign(size_t(w) * h, 0.0f);
         mSpread.assign(size_t(w) * h, 0.0f);
+        mFocus.assign(size_t(w) * h, 0.0f);
+        mNearest.assign(size_t(w) * h, 0);
         mKnown = false;
     }
     const bool known = mKnown && view.displays <= 4;
@@ -142,7 +144,7 @@ void CpuFinish::join(const Light& in, const View& view, const Way& way, uint32_t
         }
         std::memcpy(&mDepth[size_t(y) * w], in.depth + y * in.depthPitch, size_t(w) * 4);
     });
-    // What is round each point drawn, and where the nearest of that was in the picture before.
+    // What is round each point drawn and which of that is nearest, and where the point was in the picture before.
     bands(uint32_t(h), [&](uint32_t y) {
         const float *s[3], *d[3];
         int rows[3];
@@ -169,7 +171,8 @@ void CpuFinish::join(const Light& in, const View& view, const Way& way, uint32_t
             float nearest = 2.0f;
             int nx = x, ny = int(y);
             for (int k = 0; k < 3; ++k) for (int i = std::max(0, x - 1); i <= std::min(w - 1, x + 1); ++i) if (d[k][i] < nearest) { nearest = d[k][i]; nx = i; ny = rows[k]; }
-            const Four point = times(view.fromNow, (float(nx) + 0.5f) / float(w) * 2.0f - 1.0f, 1.0f - 2.0f * (float(ny) + 0.5f) / float(h), std::min(nearest, 0.99999f), 1.0f);
+            mNearest[size_t(y) * w + x] = uint32_t(size_t(ny) * w + nx);
+            const Four point = times(view.fromNow, (float(x) + 0.5f) / float(w) * 2.0f - 1.0f, 1.0f - 2.0f * (float(y) + 0.5f) / float(h), std::min(d[1][x], 0.99999f), 1.0f);
             const float a = point.x / point.w, b = point.y / point.w, c = point.z / point.w;
             const Four now = times(view.now, a, b, c, 1.0f), past = times(mPast, a, b, c, 1.0f);
             float* move = &mMove[p];
@@ -194,7 +197,28 @@ void CpuFinish::join(const Light& in, const View& view, const Way& way, uint32_t
     const Four behind = times(view.fromNow, 0.0f, 0.0f, 0.5f, 1.0f), middle = times(view.now, behind.x, behind.y, behind.z, behind.w);
     const Side across(width, in.width, larger, (screenX(middle) - 0.5f) * float(w)), down(height, in.height, larger, (screenY(middle) - 0.5f) * float(h));
     const uint16_t *before = mLight[mAt].data(), *beforeFar = mFar[mAt].data();
-    const int W = int(width), H = int(height);
+    const int W = int(width), H = int(height), reach = int(std::ceil(float(W) / float(w)));
+    // past.wgsl, foundWith: from how many samples a point is that moved so, 0 where it was not seen then.
+    const auto found = [&](const float* move, float ax, float ay) {
+        if (!(move[3] > 0.0f && ax >= 0.0f && ay >= 0.0f && ax <= float(W) && ay <= float(H))) return 0.0f;
+        // One of the four around it must be as far away as it was, or one a little farther out.
+        const int ix = int(std::floor(ax - 0.5f)), iy = int(std::floor(ay - 0.5f));
+        float off = move[3], seen = 0.0f;
+        for (const int out : {0, reach}) {
+            const int x0 = std::clamp(ix - out, 0, W - 1), x1 = std::clamp(ix + 1 + out, 0, W - 1), y0 = std::clamp(iy - out, 0, H - 1), y1 = std::clamp(iy + 1 + out, 0, H - 1);
+            uint32_t raw[4];
+            const uint16_t *r0 = beforeFar + size_t(y0) * W * 2, *r1 = beforeFar + size_t(y1) * W * 2;
+            std::memcpy(raw, r0 + x0 * 2, 4); std::memcpy(raw + 1, r0 + x1 * 2, 4); std::memcpy(raw + 2, r1 + x0 * 2, 4); std::memcpy(raw + 3, r1 + x1 * 2, 4);
+            alignas(32) float was[8];
+            _mm256_store_ps(was, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(raw))));
+            for (int i = 0; i < 4 && (out == 0 || off > 0.008f * move[3]); ++i) {
+                const float o = std::fabs(was[i * 2] - move[3]);
+                if (o < off) { off = o; seen = was[i * 2 + 1]; }
+            }
+            if (off <= 0.008f * move[3]) return seen;
+        }
+        return 0.0f;
+    };
     bands(height, [&](uint32_t y) {
         uint16_t *light = &mLight[1 - mAt][size_t(y) * W * 4], *far = &mFar[1 - mAt][size_t(y) * W * 2];
         const int py = down.at[y];
@@ -218,62 +242,54 @@ void CpuFinish::join(const Light& in, const View& view, const Way& way, uint32_t
             const __m128 here = _mm_fmadd_ps(_mm_set1_ps(wx[0]), col[0], _mm_fmadd_ps(_mm_set1_ps(wx[1]), col[1], _mm_mul_ps(_mm_set1_ps(wx[2]), col[2])));
             const float worth = view.samples * across.worth[x] * down.worth[y];
             const size_t p = (size_t(py) * w + px) * 4;
-            const float* move = &mMove[p];
+            const float own = mMove[p + 2];
+            const float* move = &mMove[size_t(mNearest[p / 4]) * 4];
             __m128 shown = here;
             float from = worth;
-            const float ax = float(x) + 0.5f + move[0], ay = float(y) + 0.5f + move[1];
-            if (move[3] > 0.0f && ax >= 0.0f && ay >= 0.0f && ax <= float(W) && ay <= float(H)) {
-                // Was this point seen then? One of the four around it must be as far away as it was.
+            float ax = float(x) + 0.5f + move[0], ay = float(y) + 0.5f + move[1], seen = found(move, ax, ay);
+            if (seen == 0.0f && move != &mMove[p]) { // what it moves with was not seen then: it may still be what it was behind that
+                move = &mMove[p];
+                ax = float(x) + 0.5f + move[0]; ay = float(y) + 0.5f + move[1];
+                seen = found(move, ax, ay);
+            }
+            if (seen > 0.0f) {
                 const float cx = std::floor(ax - 0.5f), cy = std::floor(ay - 0.5f);
                 const int ix = int(cx), iy = int(cy);
-                const int x0 = std::clamp(ix, 0, W - 1), x1 = std::clamp(ix + 1, 0, W - 1), y0 = std::clamp(iy, 0, H - 1), y1 = std::clamp(iy + 1, 0, H - 1);
-                uint32_t raw[4];
-                const uint16_t *r0 = beforeFar + size_t(y0) * W * 2, *r1 = beforeFar + size_t(y1) * W * 2;
-                std::memcpy(raw, r0 + x0 * 2, 4); std::memcpy(raw + 1, r0 + x1 * 2, 4); std::memcpy(raw + 2, r1 + x0 * 2, 4); std::memcpy(raw + 3, r1 + x1 * 2, 4);
-                alignas(32) float was[8];
-                _mm256_store_ps(was, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(raw))));
-                float off = move[3], seen = 0.0f;
-                for (int i = 0; i < 4; ++i) {
-                    const float o = std::fabs(was[i * 2] - move[3]);
-                    if (o < off) { off = o; seen = was[i * 2 + 1]; }
-                }
-                if (off <= 0.008f * move[3] && seen > 0.0f) {
-                    float cw[4], ch[4];
-                    cubic(ax - 0.5f - cx, cw);
-                    cubic(ay - 0.5f - cy, ch);
-                    __m128 sum;
-                    if (ix >= 1 && iy >= 1 && ix + 2 < W && iy + 2 < H) {
-                        const uint16_t* at = before + (size_t(iy - 1) * W + ix - 1) * 4;
-                        const size_t line = size_t(W) * 4;
-                        const auto middleTwo = [&](const uint16_t* q) { return _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(q))); };
-                        const __m256 mid = _mm256_set_m128(_mm_set1_ps(cw[2]), _mm_set1_ps(cw[1])), ends = _mm256_set_m128(_mm_set1_ps(cw[3]), _mm_set1_ps(cw[0]));
-                        __m256 two = _mm256_mul_ps(all(ch[0]), middleTwo(at + 4));
-                        two = _mm256_fmadd_ps(all(ch[1]), middleTwo(at + line + 4), two);
-                        two = _mm256_fmadd_ps(all(ch[2]), middleTwo(at + 2 * line + 4), two);
-                        two = _mm256_fmadd_ps(all(ch[3]), middleTwo(at + 3 * line + 4), two);
-                        const __m256 out1 = _mm256_set_m128(halves(at + line + 12), halves(at + line)), out2 = _mm256_set_m128(halves(at + 2 * line + 12), halves(at + 2 * line));
-                        two = _mm256_fmadd_ps(mid, two, _mm256_mul_ps(ends, _mm256_fmadd_ps(all(ch[1]), out1, _mm256_mul_ps(all(ch[2]), out2))));
-                        sum = _mm_add_ps(_mm256_castps256_ps128(two), _mm256_extractf128_ps(two, 1));
-                    } else {
-                        sum = _mm_setzero_ps();
-                        for (int j = 0; j < 4; ++j) for (int i = 0; i < 4; ++i) {
-                            if ((i == 0 || i == 3) && (j == 0 || j == 3)) continue;
-                            const size_t q = size_t(std::clamp(iy + j - 1, 0, H - 1)) * W + std::clamp(ix + i - 1, 0, W - 1);
-                            sum = _mm_fmadd_ps(_mm_set1_ps(cw[i] * ch[j]), halves(before + q * 4), sum);
-                        }
+                float cw[4], ch[4];
+                cubic(ax - 0.5f - cx, cw);
+                cubic(ay - 0.5f - cy, ch);
+                __m128 sum;
+                if (ix >= 1 && iy >= 1 && ix + 2 < W && iy + 2 < H) {
+                    const uint16_t* at = before + (size_t(iy - 1) * W + ix - 1) * 4;
+                    const size_t line = size_t(W) * 4;
+                    const auto middleTwo = [&](const uint16_t* q) { return _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(q))); };
+                    const __m256 mid = _mm256_set_m128(_mm_set1_ps(cw[2]), _mm_set1_ps(cw[1])), ends = _mm256_set_m128(_mm_set1_ps(cw[3]), _mm_set1_ps(cw[0]));
+                    __m256 two = _mm256_mul_ps(all(ch[0]), middleTwo(at + 4));
+                    two = _mm256_fmadd_ps(all(ch[1]), middleTwo(at + line + 4), two);
+                    two = _mm256_fmadd_ps(all(ch[2]), middleTwo(at + 2 * line + 4), two);
+                    two = _mm256_fmadd_ps(all(ch[3]), middleTwo(at + 3 * line + 4), two);
+                    const __m256 out1 = _mm256_set_m128(halves(at + line + 12), halves(at + line)), out2 = _mm256_set_m128(halves(at + 2 * line + 12), halves(at + 2 * line));
+                    two = _mm256_fmadd_ps(mid, two, _mm256_mul_ps(ends, _mm256_fmadd_ps(all(ch[1]), out1, _mm256_mul_ps(all(ch[2]), out2))));
+                    sum = _mm_add_ps(_mm256_castps256_ps128(two), _mm256_extractf128_ps(two, 1));
+                } else {
+                    sum = _mm_setzero_ps();
+                    for (int j = 0; j < 4; ++j) for (int i = 0; i < 4; ++i) {
+                        if ((i == 0 || i == 3) && (j == 0 || j == 3)) continue;
+                        const size_t q = size_t(std::clamp(iy + j - 1, 0, H - 1)) * W + std::clamp(ix + i - 1, 0, W - 1);
+                        sum = _mm_fmadd_ps(_mm_set1_ps(cw[i] * ch[j]), halves(before + q * 4), sum);
                     }
-                    const float total = 1.0f - (cw[0] + cw[3]) * (ch[0] + ch[3]);
-                    const __m128 old = split(dim(none(_mm_mul_ps(sum, _mm_set1_ps(1.0f / total)))));
-                    const __m128 mean = _mm_loadu_ps(&mMean[p]), way2 = _mm_sub_ps(old, mean);
-                    const float too = most3(_mm_div_ps(_mm_andnot_ps(_mm_set1_ps(-0.0f), way2), _mm_loadu_ps(&mWide[p])));
-                    const __m128 kept = _mm_fmadd_ps(way2, _mm_set1_ps(1.0f / std::max(too, 1.0f)), mean);
-                    const float much = std::min(seen, way.most * view.samples);
-                    shown = lane(_mm_fmadd_ps(_mm_sub_ps(here, kept), _mm_set1_ps(worth / (much + worth)), kept), here);
-                    from = much + worth;
                 }
+                const float total = 1.0f - (cw[0] + cw[3]) * (ch[0] + ch[3]);
+                const __m128 old = split(dim(none(_mm_mul_ps(sum, _mm_set1_ps(1.0f / total)))));
+                const __m128 mean = _mm_loadu_ps(&mMean[p]), way2 = _mm_sub_ps(old, mean);
+                const float too = most3(_mm_div_ps(_mm_andnot_ps(_mm_set1_ps(-0.0f), way2), _mm_loadu_ps(&mWide[p])));
+                const __m128 kept = _mm_fmadd_ps(way2, _mm_set1_ps(1.0f / std::max(too, 1.0f)), mean);
+                const float much = std::min(seen, way.most * view.samples);
+                shown = lane(_mm_fmadd_ps(_mm_sub_ps(here, kept), _mm_set1_ps(worth / (much + worth)), kept), here);
+                from = much + worth;
             }
             keep(light + x * 4, undim(none(joined(shown))));
-            const __m128i f = _mm_cvtps_ph(_mm_setr_ps(move[2], from, 0, 0), _MM_FROUND_TO_NEAREST_INT);
+            const __m128i f = _mm_cvtps_ph(_mm_setr_ps(own, from, 0, 0), _MM_FROUND_TO_NEAREST_INT);
             const int both = _mm_cvtsi128_si32(f);
             std::memcpy(far + x * 2, &both, 4);
         }
@@ -324,77 +340,98 @@ namespace {
 // lensBlur of accum_tonemap.wgsl. Which way each look goes is the same for every point.
 struct Lens {
     const uint16_t* light;
-    const float *depth, *spread; // of what was drawn: how deep, and how wide it is blurred
+    const float *depth, *focus, *spread; // of what was drawn: how deep, how wide it is blurred (less than 0 behind what is sharp), and that as it is used
     const int *atX, *atY;        // which of the points drawn a point of the picture is
     int W, H, w;
     float most;
-    alignas(32) float ways[33][2][32]; // of 8 to 32 looks: where each lies on a disk as wide as 1
-    int ringX[12], ringY[12];
-    float ring[12];
+    alignas(32) float ways[49][2][48]; // of 8 to 48 looks: where each lies on a disk as wide as 1
     Lens() {
-        float a[2] = {1.0f, 0.0f}, axis[32][2];
+        float a[2] = {1.0f, 0.0f}, axis[48][2];
         for (auto& v : axis) {
             v[0] = a[0]; v[1] = a[1];
             const float x = -0.737369f * a[0] - 0.675490f * a[1];
             a[1] = 0.675490f * a[0] - 0.737369f * a[1];
             a[0] = x;
         }
-        for (int n = 8; n <= 32; ++n) for (int i = 0; i < 32; ++i) {
+        for (int n = 8; n <= 48; ++n) for (int i = 0; i < 48; ++i) {
             const float r = i < n ? std::sqrt((float(i) + 0.5f) / float(n)) : 0.0f;
             ways[n][0][i] = axis[i][0] * r;
             ways[n][1][i] = axis[i][1] * r;
         }
     }
-    void size(float widest) {
-        most = widest;
-        for (int i = 0; i < 12; ++i) {
-            ring[i] = most * std::sqrt((float(i) + 0.5f) / 12.0f);
-            ringX[i] = int(std::nearbyint(ways[32][0][i] / std::sqrt((float(i) + 0.5f) / 32.0f) * ring[i]));
-            ringY[i] = int(std::nearbyint(ways[32][1][i] / std::sqrt((float(i) + 0.5f) / 32.0f) * ring[i]));
+    static __m256 step(__m256 from, __m256 over, __m256 v) { // smoothstep, `over` 1 by its width
+        const __m256 t = _mm256_min_ps(all(1.0f), least0(_mm256_mul_ps(_mm256_sub_ps(v, from), over)));
+        return _mm256_mul_ps(_mm256_mul_ps(t, t), _mm256_fnmadd_ps(all(2.0f), t, all(3.0f)));
+    }
+    // The looks `i` to `i` + 7 of `count` on a disk: which of the points drawn each is, where in the picture, and how far off.
+    struct Looks { __m256i at, x, y; __m256 away; };
+    Looks looks(int x, int y, float radius, int count, int i) const {
+        const __m256 r = all(radius), ox = _mm256_mul_ps(r, _mm256_load_ps(&ways[count][0][i])), oy = _mm256_mul_ps(r, _mm256_load_ps(&ways[count][1][i]));
+        const __m256i zero = _mm256_setzero_si256();
+        const __m256i qx = _mm256_max_epi32(zero, _mm256_min_epi32(_mm256_set1_epi32(W - 1), _mm256_add_epi32(_mm256_set1_epi32(x), _mm256_cvtps_epi32(ox))));
+        const __m256i qy = _mm256_max_epi32(zero, _mm256_min_epi32(_mm256_set1_epi32(H - 1), _mm256_add_epi32(_mm256_set1_epi32(y), _mm256_cvtps_epi32(oy))));
+        return {_mm256_add_epi32(_mm256_mullo_epi32(_mm256_i32gather_epi32(atY, qy, 4), _mm256_set1_epi32(w)), _mm256_i32gather_epi32(atX, qx, 4)), qx, qy,
+                _mm256_sqrt_ps(_mm256_fmadd_ps(ox, ox, _mm256_mul_ps(oy, oy)))};
+    }
+    // Adds what of the light each look gives. `clear`: a point seen through gives less.
+    void take(const Looks& l, __m256 share, int n, bool clear, __m128& sum) const {
+        if (_mm256_movemask_ps(_mm256_cmp_ps(share, _mm256_setzero_ps(), _CMP_GT_OQ)) == 0) return;
+        alignas(32) int px[8], py[8];
+        alignas(32) float s[8];
+        _mm256_store_si256(reinterpret_cast<__m256i*>(px), l.x);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(py), l.y);
+        _mm256_store_ps(s, share);
+        for (int k = 0; k < std::min(8, n); ++k) {
+            if (s[k] <= 0.0f) continue;
+            const __m128 tap = halves(light + (size_t(py[k]) * W + px[k]) * 4);
+            __m128 much = _mm_set1_ps(s[k]);
+            if (clear) much = _mm_mul_ps(_mm_shuffle_ps(tap, tap, 0xff), much);
+            sum = _mm_fmadd_ps(_mm_blend_ps(tap, _mm_set1_ps(1.0f), 8), much, sum);
         }
     }
-    float wide(int x, int y, float z, float own) const {
-        float radius = own;
-        for (int i = 0; i < 12; ++i) {
-            const size_t q = size_t(atY[std::clamp(y + ringY[i], 0, H - 1)]) * w + atX[std::clamp(x + ringX[i], 0, W - 1)];
-            if (spread[q] > radius && depth[q] < z && spread[q] > ring[i] - 2.0f) radius = spread[q];
+    // The last number is how wide it is spread there.
+    __m128 blur(int x, int y, __m128 center, float ahead) const {
+        const size_t here = size_t(atY[y]) * w + atX[x];
+        const float z = depth[here], off = focus[here], own = spread[here];
+        const __m256 one = all(1.0f);
+        __m128 blurred = center;
+        float wide = own;
+        if (own >= 0.5f) {
+            const int count = std::clamp(int(own * own * 1.5f), 8, 32);
+            const float first = 1.0f / std::max(1.0f, own * own);
+            __m128 sum = _mm_blend_ps(_mm_mul_ps(center, _mm_set1_ps(first)), _mm_set1_ps(first), 8);
+            for (int i = 0; i < count; i += 8) {
+                const Looks l = looks(x, y, own, count, i);
+                // Past the edge of a body out of focus the lens sees what is behind it, however sharp that is.
+                const __m256 tr = _mm256_blendv_ps(_mm256_i32gather_ps(spread, l.at, 4), all(own), _mm256_cmp_ps(_mm256_i32gather_ps(depth, l.at, 4), all(z), _CMP_GT_OQ));
+                const __m256 share = step(_mm256_sub_ps(l.away, one), all(1.0f / 1.5f), tr);
+                take(l, _mm256_div_ps(share, _mm256_max_ps(one, _mm256_mul_ps(tr, tr))), count - i, true, sum);
+            }
+            blurred = _mm_div_ps(sum, _mm_shuffle_ps(sum, sum, 0xff));
         }
-        return radius;
-    }
-    __m128 blur(int x, int y, __m128 center, float z, float own, float radius) const {
-        const int count = std::clamp(int(radius * radius * 1.5f), 8, 32);
-        const __m256 r = all(radius), zs = all(z), owns = all(own), one = all(1.0f);
-        const float first = 1.0f / std::max(1.0f, own * own);
-        __m128 sum = _mm_blend_ps(_mm_mul_ps(center, _mm_set1_ps(first)), _mm_set1_ps(first), 8);
-        const __m256i cx = _mm256_set1_epi32(x), cy = _mm256_set1_epi32(y), hx = _mm256_set1_epi32(W - 1), hy = _mm256_set1_epi32(H - 1), zero = _mm256_setzero_si256();
-        for (int i = 0; i < count; i += 8) {
-            const __m256 ox = _mm256_mul_ps(r, _mm256_load_ps(&ways[count][0][i])), oy = _mm256_mul_ps(r, _mm256_load_ps(&ways[count][1][i]));
-            const __m256i qx = _mm256_max_epi32(zero, _mm256_min_epi32(hx, _mm256_add_epi32(cx, _mm256_cvtps_epi32(ox))));
-            const __m256i qy = _mm256_max_epi32(zero, _mm256_min_epi32(hy, _mm256_add_epi32(cy, _mm256_cvtps_epi32(oy))));
-            const __m256i q = _mm256_add_epi32(_mm256_mullo_epi32(_mm256_i32gather_epi32(atY, qy, 4), _mm256_set1_epi32(w)), _mm256_i32gather_epi32(atX, qx, 4));
-            const __m256 tz = _mm256_i32gather_ps(depth, q, 4);
-            __m256 tr = _mm256_i32gather_ps(spread, q, 4);
-            tr = _mm256_blendv_ps(tr, _mm256_min_ps(tr, owns), _mm256_cmp_ps(tz, zs, _CMP_GT_OQ));
-            const __m256 away = _mm256_sqrt_ps(_mm256_fmadd_ps(ox, ox, _mm256_mul_ps(oy, oy)));
-            const __m256 t = _mm256_min_ps(one, least0(_mm256_mul_ps(_mm256_add_ps(_mm256_sub_ps(tr, away), one), all(1.0f / 1.5f))));
-            __m256 share = _mm256_mul_ps(_mm256_mul_ps(t, t), _mm256_fnmadd_ps(all(2.0f), t, all(3.0f)));
-            share = _mm256_div_ps(share, _mm256_max_ps(one, _mm256_mul_ps(tr, tr)));
-            alignas(32) int px[8], py[8];
-            alignas(32) float s[8];
-            _mm256_store_si256(reinterpret_cast<__m256i*>(px), qx);
-            _mm256_store_si256(reinterpret_cast<__m256i*>(py), qy);
-            _mm256_store_ps(s, share);
-            for (int k = 0; k < std::min(8, count - i); ++k) {
-                if (s[k] <= 0.0f) continue;
-                const __m128 tap = halves(light + (size_t(py[k]) * W + px[k]) * 4);
-                const __m128 much = _mm_mul_ps(_mm_shuffle_ps(tap, tap, 0xff), _mm_set1_ps(s[k]));
-                sum = _mm_fmadd_ps(_mm_blend_ps(tap, _mm_set1_ps(1.0f), 8), much, sum);
+        if (ahead > std::max(0.75f, 1.2f * std::max(off, 0.0f))) {
+            const int count = std::clamp(int(ahead * ahead * 1.5f), 8, 48);
+            const __m256 part = all(ahead * ahead / float(count));
+            __m128 over = _mm_setzero_ps();
+            for (int i = 0; i < count; i += 8) {
+                const Looks l = looks(x, y, ahead, count, i);
+                const __m256 tr = _mm256_min_ps(all(most), _mm256_i32gather_ps(focus, l.at, 4));
+                const __m256 front = _mm256_and_ps(step(all(0.15f), all(4.0f), _mm256_div_ps(_mm256_sub_ps(tr, all(off)), _mm256_max_ps(tr, all(2.0f)))),
+                                                   _mm256_cmp_ps(tr, _mm256_setzero_ps(), _CMP_GT_OQ));
+                const __m256 share = _mm256_mul_ps(_mm256_mul_ps(front, part), step(_mm256_sub_ps(l.away, one), all(1.0f / 1.5f), tr));
+                take(l, _mm256_div_ps(share, _mm256_max_ps(one, _mm256_mul_ps(tr, tr))), count - i, false, over);
+            }
+            const float covers = _mm_cvtss_f32(_mm_shuffle_ps(over, over, 0xff));
+            if (covers > 0.0f) {
+                blurred = _mm_fmadd_ps(_mm_sub_ps(_mm_div_ps(over, _mm_set1_ps(covers)), blurred), _mm_set1_ps(std::min(covers, 1.0f)), blurred);
+                wide = std::max(wide, ahead);
             }
         }
-        return _mm_div_ps(sum, _mm_shuffle_ps(sum, sum, 0xff));
+        return _mm_blend_ps(blurred, _mm_set1_ps(wide), 8);
     }
 };
 constexpr float kLensWide = 2.0f; // LENS_WIDE
+constexpr int kNearTile = 16;     // NEAR_TILE
 } // namespace
 
 void CpuFinish::develop(const Tone& tone, const uint8_t* glow, size_t glowPitch, uint32_t glowWidth, uint32_t glowHeight, std::vector<uint8_t>& to) {
@@ -404,25 +441,49 @@ void CpuFinish::develop(const Tone& tone, const uint8_t* glow, size_t glowPitch,
     const bool blurs = tone.coc[0] != 0.0f;
     static Lens lens;
     std::vector<int> atX(W), atY(H);
-    for (int x = 0; x < W; ++x) atX[x] = int(int64_t(x) * w / W);
-    for (int y = 0; y < H; ++y) atY[y] = int(int64_t(y) * h / H);
+    for (int x = 0; x < W; ++x) atX[x] = std::clamp(int(std::floor((float(x) + 0.5f) * float(w) / float(W) - tone.shift[0])), 0, w - 1);
+    for (int y = 0; y < H; ++y) atY[y] = std::clamp(int(std::floor((float(y) + 0.5f) * float(h) / float(H) - tone.shift[1])), 0, h - 1);
     if (blurs) {
-        lens.light = light; lens.depth = mDepth.data(); lens.spread = mSpread.data(); lens.atX = atX.data(); lens.atY = atY.data();
+        lens.light = light; lens.depth = mDepth.data(); lens.focus = mFocus.data(); lens.spread = mSpread.data(); lens.atX = atX.data(); lens.atY = atY.data();
         lens.W = W; lens.H = H; lens.w = w;
-        lens.size(float(H) / 40.0f);
+        lens.most = float(H) / 40.0f;
         bands(uint32_t(h), [&](uint32_t y) {
-            for (size_t p = size_t(y) * w; p < size_t(y + 1) * w; ++p) mSpread[p] = std::min(lens.most, std::fabs(mDepth[p] * tone.coc[0] + tone.coc[1]));
+            for (size_t p = size_t(y) * w; p < size_t(y + 1) * w; ++p) {
+                mFocus[p] = mDepth[p] * tone.coc[0] + tone.coc[1];
+                mSpread[p] = std::min(lens.most, std::fabs(mFocus[p]));
+            }
+        });
+        // fs_near
+        const int tilesX = (w + kNearTile - 1) / kNearTile, tilesY = (h + kNearTile - 1) / kNearTile;
+        const float larger = float(W) / float(w);
+        const int reach = int(std::ceil(lens.most / larger)), step = reach > 40 ? 4 : 2;
+        mNear.assign(size_t(tilesX) * tilesY, 0.0f);
+        bands(uint32_t(tilesY), [&](uint32_t ty) {
+            for (int tx = 0; tx < tilesX; ++tx) {
+                float widest = 0.0f;
+                for (int y = -reach; y < kNearTile + reach; y += step) {
+                    const int qy = int(ty) * kNearTile + y;
+                    if (qy < 0 || qy >= h) continue;
+                    const float oy = float(std::max({-y, y - kNearTile + 1, 0}));
+                    for (int x = -reach; x < kNearTile + reach; x += step) {
+                        const int qx = tx * kNearTile + x;
+                        if (qx < 0 || qx >= w) continue;
+                        const float c = std::min(lens.most, mFocus[size_t(qy) * w + qx]);
+                        if (c <= widest) continue;
+                        const float ox = float(std::max({-x, x - kNearTile + 1, 0})), room = (c + float(step)) / larger;
+                        if (room * room > ox * ox + oy * oy) widest = c;
+                    }
+                }
+                mNear[size_t(ty) * tilesX + tx] = widest;
+            }
         });
         bands(uint32_t(h), [&](uint32_t y) {
             const int py = int((float(y) + 0.5f) / float(h) * float(H) + 0.05f); // as fs_lens
             for (int x = 0; x < w; ++x) {
                 const int px = int((float(x) + 0.5f) / float(w) * float(W) + 0.05f);
-                const size_t q = size_t(atY[py]) * w + atX[px];
                 const __m128 center = halves(light + (size_t(py) * W + px) * 4);
-                const float z = mDepth[q], own = mSpread[q], radius = lens.wide(px, py, z, own);
-                // Where it is narrow each point of the picture is blurred by itself, below.
-                const __m128 c = radius < kLensWide * 0.5f ? center : lens.blur(px, py, center, z, own, radius);
-                _mm_storeu_ps(&mLens[(size_t(y) * w + x) * 4], _mm_blend_ps(c, _mm_set1_ps(radius), 8));
+                const float ahead = mNear[size_t(int64_t(py) * h / H / kNearTile) * tilesX + size_t(int64_t(px) * w / W / kNearTile)];
+                _mm_storeu_ps(&mLens[(size_t(y) * w + x) * 4], lens.blur(px, py, center, ahead));
             }
         });
     }
@@ -442,7 +503,6 @@ void CpuFinish::develop(const Tone& tone, const uint8_t* glow, size_t glowPitch,
         alignas(32) float line[4][8];
         const float v = (float(y) + 0.5f) / float(H), lf = lensY[y].f;
         const int ly[2] = {lensY[y].a, lensY[y].b};
-        const int lensRow = std::min(int(v * float(h)), h - 1);
         thread_local std::vector<float> shine; // the glow along this row
         if (glow) {
             shine.resize(size_t(glowWidth) * 4);
@@ -464,23 +524,20 @@ void CpuFinish::develop(const Tone& tone, const uint8_t* glow, size_t glowPitch,
                 __m128 c = center;
                 const float alpha = _mm_cvtss_f32(_mm_shuffle_ps(center, center, 0xff));
                 if (blurs && alpha > 0.99f) {
-                    const size_t q = size_t(atY[y]) * w + atX[x];
-                    const float here = mLens[(size_t(lensRow) * w + std::min(int(u * float(w)), w - 1)) * 4 + 3];
-                    if (here >= 0.5f) {
-                        if (here < kLensWide + 1.0f) c = lens.blur(x, int(y), center, mDepth[q], mSpread[q], std::max(here, mSpread[q]));
-                        if (here >= kLensWide) {
-                            const int lx[2] = {lensX[x].a, lensX[x].b};
-                            const float f = lensX[x].f;
-                            __m128 sum = _mm_setzero_ps();
-                            for (int i = 0; i < 4; ++i) {
-                                const float* tap = &mLens[(size_t(ly[i >> 1]) * w + lx[i & 1]) * 4];
-                                const float s = ((i & 1) ? f : 1.0f - f) * ((i >> 1) ? lf : 1.0f - lf) * (tap[3] > 0.6f * here ? 1.0f : 0.001f);
-                                sum = _mm_fmadd_ps(_mm_blend_ps(_mm_loadu_ps(tap), _mm_set1_ps(1.0f), 8), _mm_set1_ps(s), sum);
-                            }
-                            const __m128 far = _mm_div_ps(sum, _mm_shuffle_ps(sum, sum, 0xff));
-                            c = _mm_fmadd_ps(_mm_sub_ps(far, c), _mm_set1_ps(std::min(here - kLensWide, 1.0f)), c);
-                        }
+                    // lensAt: on the edge between what is sharp and what is not, as much of each as lies on its side.
+                    const int lx[2] = {lensX[x].a, lensX[x].b};
+                    const float f = lensX[x].f;
+                    __m128 wide = _mm_setzero_ps();
+                    float narrow = 0.0f;
+                    for (int i = 0; i < 4; ++i) {
+                        const float* tap = &mLens[(size_t(ly[i >> 1]) * w + lx[i & 1]) * 4];
+                        const float s = ((i & 1) ? f : 1.0f - f) * ((i >> 1) ? lf : 1.0f - lf) * std::clamp(tap[3] - kLensWide, 0.0f, 1.0f);
+                        wide = _mm_fmadd_ps(_mm_blend_ps(_mm_loadu_ps(tap), _mm_set1_ps(1.0f), 8), _mm_set1_ps(s), wide);
+                        if (tap[3] < kLensWide + 1.0f) narrow = std::max(narrow, tap[3]);
                     }
+                    const float much = _mm_cvtss_f32(_mm_shuffle_ps(wide, wide, 0xff));
+                    if (much < 0.999f && narrow >= 0.5f) c = lens.blur(x, int(y), center, narrow);
+                    c = _mm_fmadd_ps(c, _mm_set1_ps(1.0f - much), wide);
                 }
                 c = _mm_mul_ps(c, bright);
                 if (glow) {

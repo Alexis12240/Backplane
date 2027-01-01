@@ -23,7 +23,7 @@ class CpuFinish {
         size_t displays;
     };
     struct Way { float room, shimmer, most; }; // as fs_traced and fs_larger give them
-    struct Tone { float exposure, bloom, vignette, coc[2]; };
+    struct Tone { float exposure, bloom, vignette, coc[2], shift[2]; }; // shift: of the depth, in its points
 
     // Joins the light with the pictures before, as `width` x `height`.
     void join(const Light& in, const View& view, const Way& way, uint32_t width, uint32_t height);
@@ -41,6 +41,7 @@ class CpuFinish {
     bool mKnown = false;
     float mPast[16];
     std::vector<uint16_t> mLight[2], mFar[2];
-    std::vector<float> mSplit, mMean, mWide, mMove, mDepth, mSpread, mLens;
+    std::vector<float> mSplit, mMean, mWide, mMove, mDepth, mFocus, mSpread, mNear, mLens;
+    std::vector<uint32_t> mNearest; // which of the nine round each point drawn is
 };
 }

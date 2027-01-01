@@ -116,6 +116,7 @@ struct alignas(16) PostUboData {
     float height;
     float filterMode;
     float coc[4]; // pixel radius = abs(depth * coc.x + coc.y)
+    float shift[4];
 };
 
 } // namespace
@@ -535,6 +536,7 @@ void DeferredRenderer::createPipelines(const WgpuContext& ctx, const std::filesy
         accum.get();
         tone.get();
         mLensPipe = makePostPipe("fs_lens", WGPUTextureFormat_RGBA16Float, "lens_pipe");
+        mNearPipe = makePostPipe("fs_near", WGPUTextureFormat_RGBA16Float, "near_pipe");
         wgpuShaderModuleRelease(mod);
         wgpuPipelineLayoutRelease(pl);
     }
@@ -1153,6 +1155,7 @@ void DeferredRenderer::createTargets(const WgpuContext& ctx, uint32_t w, uint32_
     }
     mLarger.release();
     mLens.release();
+    mNear.release();
     mHeadlessOut.release();
     mHeadlessOut = ctx.createRenderTarget(mWidth, mHeight, WGPUTextureFormat_RGBA8Unorm,
                                           WGPUTextureUsage_CopySrc, "headless_out");
@@ -1478,8 +1481,8 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     Vec3 target = cam.targetOffset;
     // A moving view goes on from its pictures before (Past.h), so its samples do not begin again with each.
     const bool joining = rs.realtime && !rs.pathtrace && !rs.rtIndirect;
-    // A film larger than what is drawn for it is joined, blurred by the lens and developed at its own size (showLarger).
-    const bool grows = joining && rs.larger > 1.0f;
+    // A film is joined, blurred by the lens and developed at its own size, which may be larger than what is drawn for it (showLarger).
+    const bool grows = joining && (rs.film || rs.larger > 1.0f);
     mPastNow = grows ? &mPastLarger : &mPast;
     // So does a traced film, or its grain would stand still.
     const bool onward = rs.onward && rs.pathtrace;
@@ -1807,6 +1810,10 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     pu.coc[2] = joining && mPastNow->last() ? 1.0f : 0.0f;
     pu.coc[3] = onward || grows ? 1.0f : 0.0f;
     if (grows) pu.filterMode = 0.0f;
+    if (joining || onward) {
+        pu.shift[0] = jx * float(mWidth) * 0.5f;
+        pu.shift[1] = -jy * float(mHeight) * 0.5f;
+    }
     wgpuQueueWriteBuffer(ctx.queue, mPostUbo, 0, &pu, sizeof(pu));
     if ((onward || grows) && runTonemap && rs.larger > 1.0f) { // a film larger than what is traced for it is developed at its own size
         pu.width = float(grown(mWidth, rs.larger));
@@ -2052,10 +2059,10 @@ void DeferredRenderer::presentAccumulated(const WgpuContext& ctx, WGPUTextureVie
     if (mCleanShown || (mJoined && mPast.last())) {
         WGPUTextureView light = mCleanShown ? mLargerShown->last() : mPast.last();
         const bool lens = mCleanShown && targetView == mLarger.view && mLens.view;
-        if (lens) {
-            WGPUBindGroup group = postGroup(ctx, light);
+        const auto over = [&](WGPURenderPipeline pipe, WGPUTextureView to, WGPUTextureView with) {
+            WGPUBindGroup group = postGroup(ctx, light, with);
             WGPURenderPassColorAttachment ca{};
-            ca.view = mLens.view;
+            ca.view = to;
             ca.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
             ca.loadOp = WGPULoadOp_Clear;
             ca.storeOp = WGPUStoreOp_Store;
@@ -2063,15 +2070,22 @@ void DeferredRenderer::presentAccumulated(const WgpuContext& ctx, WGPUTextureVie
             rpd.colorAttachmentCount = 1;
             rpd.colorAttachments = &ca;
             WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
-            wgpuRenderPassEncoderSetPipeline(pass, mLensPipe);
+            wgpuRenderPassEncoderSetPipeline(pass, pipe);
             wgpuRenderPassEncoderSetBindGroup(pass, 0, group, 0, nullptr);
             wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
             wgpuRenderPassEncoderEnd(pass);
             wgpuRenderPassEncoderRelease(pass);
             wgpuBindGroupRelease(group);
+        };
+        if (mCleanShown) {
+            if (!mNear.view) mNear = ctx.createRenderTarget((mWidth + 15) / 16, (mHeight + 15) / 16, WGPUTextureFormat_RGBA16Float, 0, "near");
+            over(mNearPipe, mNear.view, nullptr);
+        }
+        if (lens) {
+            over(mLensPipe, mLens.view, mNear.view);
             timed(ctx, enc, "lens");
         }
-        WGPUBindGroup shown = postGroup(ctx, light, lens ? mLens.view : nullptr);
+        WGPUBindGroup shown = postGroup(ctx, light, lens ? mLens.view : mCleanShown ? mNear.view : nullptr);
         if (mGlares) mGlare.spread(ctx, enc, mShaderDir, light, mGlareExposure, targetView == mLarger.view ? mShownLarger : 1.0f);
         timed(ctx, enc, "spread");
         develop(ctx, enc, targetView, shown, part);
@@ -2324,7 +2338,7 @@ bool DeferredRenderer::finishByHand(const WgpuContext& ctx, const GpuTexture& li
         mPastLarger.know(ctx, before, mWidth, mHeight, mTracedView.now);
     }
     lap("join");
-    const CpuFinish::Tone tone{pu.exposure, pu.bloomAmount, pu.vignette, {pu.coc[0], pu.coc[1]}};
+    const CpuFinish::Tone tone{pu.exposure, pu.bloomAmount, pu.vignette, {pu.coc[0], pu.coc[1]}, {pu.shift[0], pu.shift[1]}};
     struct Glow { std::vector<uint8_t> light; size_t pitch = 0; uint32_t w = 1, h = 1; } glow;
     if (mGlares && mGlare.first()) {
         const GpuTexture& first = *mGlare.first();
@@ -2555,6 +2569,7 @@ void DeferredRenderer::shutdown() {
     mAovNormalAccum[0].release(); mAovNormalAccum[1].release();
     mLarger.release();
     mLens.release();
+    mNear.release();
     mHeadlessOut.release();
     mKept.release();
     mHeat.release();
@@ -2580,6 +2595,7 @@ void DeferredRenderer::shutdown() {
 
     auto relBGL = [](WGPUBindGroupLayout& l) { if (l) { wgpuBindGroupLayoutRelease(l); l = nullptr; } };
     if (mLensPipe) { wgpuRenderPipelineRelease(mLensPipe); mLensPipe = nullptr; }
+    if (mNearPipe) { wgpuRenderPipelineRelease(mNearPipe); mNearPipe = nullptr; }
     relBGL(mShadowBGL); relBGL(mFrameBGL); relBGL(mMatBGL); relBGL(mLightBGL); relBGL(mPostBGL);
     relBGL(mPtBGL0); relBGL(mPtBGL1);
 

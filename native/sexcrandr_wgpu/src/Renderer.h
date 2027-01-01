@@ -76,6 +76,7 @@ struct RenderSettings {
     bool rtIndirect = false;   // Stage 2 interactive RT bounce/reflections
     bool useOidn = false;      // Stage 2 OIDN final export denoise
     bool onward = false;       // a traced picture that goes on from the ones before it: only by renderTraced
+    bool film = false;         // a realtime picture that is written, not shown: the whole lens is made of it (lensBlur), and not a sketch
     float larger = 1.0f;       // and how many times wider and higher than what is traced for it, 1 to 3: for renderTraced and a realtime picture
     int looks = 4;             // of such a picture: the samples of a pixel that shows a clear body, for each of the others
 
@@ -358,8 +359,9 @@ class DeferredRenderer {
     GpuTexture mAovNormalAccum[2]; // RGBA32Float (Stage 2 OIDN normal AOV running average)
     GpuTexture mRtIndirect;        // RGBA16Float (placeholder)
     GpuTexture mLarger;            // the same for a traced film larger than the rest
+    GpuTexture mNear;              // how far what is out of focus in front reaches, one number for 16 by 16 pixels (fs_near)
     GpuTexture mLens;              // its blur (fs_lens)
-    WGPURenderPipeline mLensPipe = nullptr;
+    WGPURenderPipeline mLensPipe = nullptr, mNearPipe = nullptr;
     std::vector<uint8_t> mPostLarger;
     GpuTexture mHeadlessOut;       // RGBA8Unorm (for headless PNG readback)
 

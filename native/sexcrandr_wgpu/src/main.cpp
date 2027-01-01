@@ -681,7 +681,8 @@ class Playing {
         if (mAt >= mShots->seconds()) return false;
         Building built;
         cam.ortho = false;
-        if (mShots->moment(mAt, before, aspect, cam, rs.flipBack, built)) renderer.forgetPast();
+        mCut = mShots->moment(mAt, before, aspect, cam, rs.flipBack, built) || before == 0.0f;
+        if (mCut) renderer.forgetPast();
         mFlip = rs.flipBack;
         renderer.build(ctx, built);
         for (const auto& said : mLive.at(mShots->live(mAt))) handCommand(ctx, renderer, said);
@@ -708,6 +709,7 @@ class Playing {
         const auto width = uint32_t(std::lround(float(mWidth) / rs.larger)), height = uint32_t(std::lround(float(mHeight) / rs.larger));
         rs.larger = float(mHeight) / float(height);
         if (grown(width, rs.larger) != mWidth) rs.larger = 1.0f; // no such whole size
+        rs.film = true;
         const bool half = rs.larger > 1.0f;
         const uint32_t samples = !bySoftware() ? kFinest : half ? 1 : 2;
         if (half) renderer.lend(mMovie->spent());
@@ -715,7 +717,13 @@ class Playing {
         if (traced) {
             static const bool alone = std::getenv("SEXCRANDR_ALONE") != nullptr; // to compare: nothing from the pictures before
             if (!renderer.renderTraced(ctx, cam, rs, mTrace, alone || !bySoftware(), alone)) return end(ctx, renderer, "failed picture");
-        } else for (uint32_t i = 1; i <= samples; ++i) renderer.renderSample(ctx, cam, rs, renderer.offscreenView(), i == samples);
+        } else {
+            // What the mirrors show and the fine detail come from the pictures before: the first after a cut is made a few times over.
+            for (int k = mCut ? kFirst : 1; k > 0; --k) {
+                renderer.resetAccumulation();
+                for (uint32_t i = 1; i <= samples; ++i) renderer.renderSample(ctx, cam, rs, renderer.offscreenView(), i == samples);
+            }
+        }
         if (!(half ? mMovie->add(renderer.readLarger(ctx)) : mMovie->add(renderer.readOffscreen(ctx)))) return end(ctx, renderer, "failed encoder");
         ++mShot;
         if (mShot % kFps == 0) std::cout << "play " << int(100.0f * share()) << std::endl;
@@ -747,7 +755,8 @@ class Playing {
     uint32_t mWidth = Filming::kWidth, mHeight = Filming::kHeight;
     float mAt = 0.0f;
     int mShot = 0;
-    bool mFirst = true, mFlip = false;
+    bool mFirst = true, mFlip = false, mCut = false;
+    static constexpr int kFirst = 6;
 };
 
 // While there is no board to show, a small picture of a made-up one is drawn twice and thrown away:
