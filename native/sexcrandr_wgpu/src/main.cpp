@@ -746,8 +746,8 @@ class Playing {
             }
             // The one that was traced ahead is made like the ones that lead to it, and so is no other to the eye.
             if (!(mNext >= mShot && renderer.renderBetween(ctx, cam, rs, float(mShot - mKey) / float(mNext - mKey)))) {
-                const int far = still ? reach(mShot, cam, rs, float(mWidth) / float(mHeight)) : -1;
-                samplesMore = far < 0 ? 1 : mCut ? 4 : many(far - mShot); // the first has none before it
+                const int reached = still ? reach(mShot, cam, rs, float(mWidth) / float(mHeight)) : -1;
+                samplesMore = reached < 0 ? 1 : mCut ? 4 : many(reached - mShot); // the first has none before it
                 if (!trace()) return end(ctx, renderer, "failed picture");
                 mKey = mShot;
                 mNext = -1;
@@ -791,7 +791,7 @@ class Playing {
         CameraState from = cam, c = cam;
         at(key, from);
         std::vector<std::vector<std::string>> circuit{mLive.at(mShots->live(float(key) / float(kFps)))};
-        int far = -1;
+        int reached = -1;
         for (int k = key + 1; k <= key + 1 + most; ++k) {
             if (!at(k, c)) break;
             circuit.push_back(mLive.at(mShots->live(float(k) / float(kFps))));
@@ -800,9 +800,9 @@ class Playing {
             if (!even) break;
             const Vec3 moved = eye(c) - eye(from);
             if (std::sqrt(dot(moved, moved)) > kTurn * std::min(c.distanceM, from.distanceM)) break;
-            far = k;
+            reached = k;
         }
-        return far > key + 1 ? far : -1;
+        return reached > key + 1 ? reached : -1;
     }
 
     // Whether the film is made the finest way or the sparing one. A card is asked for its first picture the finest way, and then for it again,
