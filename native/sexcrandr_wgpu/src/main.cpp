@@ -682,7 +682,7 @@ class Playing {
         if (mAt >= mShots->seconds()) return false;
         Building built;
         cam.ortho = false;
-        mCut = mShots->moment(mAt, before, aspect, cam, rs.flipBack, built) || before == 0.0f;
+        mCut = mShots->moment(mAt, before, aspect, cam, rs.flipBack, built) || mAt == 0.0f;
         if (mCut) renderer.forgetPast();
         mFlip = rs.flipBack;
         renderer.build(ctx, built);
