@@ -119,7 +119,7 @@ impl ChildPane {
         };
         let _ = self.commands.send(format!("{cmd}\n"));
     }
-    /// The pointer is over a view that has been at rest: a movement may be next, and a graphics card asleep takes a while to come up to speed.
+    /// The pointer is over a view that has been at rest, or a button goes down there: a movement may be next, and a graphics card asleep takes a while to come up to speed.
     fn wake(&mut self) {
         if self.moved.elapsed() > WAKE && self.stream.woke.is_none_or(|at| at.elapsed() > WAKE) {
             self.stream.woke = Some(Instant::now());
@@ -314,6 +314,7 @@ impl ChildPane {
                         {
                             let (scheme, mods) = (mousecfg::solid(), mousecfg::mods(&e.modifiers));
                             let menu = e.button == MouseButton::Right && !e.modifiers.modified();
+                            p.wake();
                             p.stream.press = (menu || scheme.selects(b, mods)).then_some((e.position, menu));
                             p.stream.drag = Some((scheme.drag(b, mods), e.position));
                             if works && let Some((x, y)) = p.within(e.position) {
