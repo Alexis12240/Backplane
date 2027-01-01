@@ -775,8 +775,10 @@ class Playing {
     // How far the next traced picture can be from `key`, so that those between are made out of the two (Between.h), or -1.
     // Nothing but the camera may move, and that by little: what a mirror shows moves with it.
     int reach(int key, const CameraState& cam, const RenderSettings& rs, float aspect) const {
-        static const char* asked = std::getenv("SEXCRANDR_BETWEEN"); // 0: each is traced; or the most that are not, one after the other
-        const int most = asked ? std::atoi(asked) : 15;
+        // The most that are not traced, one after the other. None unless asked for: what passes behind a lit lens is left with its colour beside it.
+        static const char* asked = std::getenv("SEXCRANDR_BETWEEN");
+        const int most = asked ? std::atoi(asked) : 0;
+        if (most <= 0) return -1;
         constexpr float kTurn = 0.027f; // of the distance
         const auto at = [&](int shot, CameraState& c) {
             Building built;
