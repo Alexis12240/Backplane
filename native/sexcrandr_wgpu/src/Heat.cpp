@@ -547,6 +547,14 @@ float HeatLayer::Told::level(const std::string& ref) const {
     return std::clamp(l->second[i] + (l->second[next] - l->second[i]) * f, 0.0f, 1.0f);
 }
 
+std::map<std::string, float> HeatLayer::lit() const {
+    std::map<std::string, float> out;
+    const auto add = [&](const auto& lights) { for (const auto& lamp : lights) out[lamp.first] = mNow.level(lamp.first); };
+    if (mNow.warms) add(mNow.film.lights);
+    else add(mNow.copper.lights);
+    return out;
+}
+
 void HeatLayer::writeLamps(const WgpuContext& ctx, const Mat4& assembly, float over) {
     std::vector<LampGpu> lit;
     if (active()) for (const auto& [ref, lens] : mLenses) {
