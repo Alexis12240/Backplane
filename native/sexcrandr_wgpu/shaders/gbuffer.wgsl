@@ -490,7 +490,6 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
         var s = textureSampleGrad(tSurface, sLinear, stuff, du * sharper, dv * sharper);
         var nTan = textureSampleGrad(tNormal, sLinear, uv, du * sharper, dv * sharper).xyz * 2.0 - 1.0;
         var base = textureSampleGrad(tBaseColor, sLinear, stuff, du * sharper, dv * sharper).rgb;
-        let baseLod5 = textureSampleLevel(tBaseColor, sLinear, uv, 5.0).rgb;
         let layerDims = textureDimensions(tLayers, 0);
         var layer = textureSampleGrad(tLayers, sLinear, stuff, du * sharper, dv * sharper);
         // A board still being made: the bare laminate, then its copper, then the mask over it, then the print.
@@ -526,7 +525,7 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
             visibility = layer.a;
             let hidden = layer.b - ink;
             if (hidden > 0.0) {
-                base = mix(base, baseLod5, hidden);
+                base = mix(base, textureSampleLevel(tBaseColor, sLinear, uv, 5.0).rgb, hidden);
                 s = mix(s, vec4<f32>(0.21, 0.0, 0.65, 0.09), hidden);
             }
             if (uFrame.maskTint.w > 0.5) {
@@ -614,12 +613,11 @@ fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut 
             base *= baseTex.rgb;
         }
         let mrTex = textureSampleBias(tSurface, sLinear, uv, uFrame.fine.y);
-        let meanR = textureSampleLevel(tSurface, sLinear, uv, 10.0).g;
         if (uMat.maps.y > 0.5) {
             metallic *= mrTex.b;
             var r = mrTex.g;
             if (metallic > 0.6 && uMat.brush.w > 0.0) {
-                r = mix(meanR, r, uMat.brush.w);
+                r = mix(textureSampleLevel(tSurface, sLinear, uv, 10.0).g, r, uMat.brush.w);
             }
             rough *= r;
         }
