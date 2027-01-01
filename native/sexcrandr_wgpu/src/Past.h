@@ -35,9 +35,6 @@ class Past {
     const GpuTexture& picture() const { return mLight[mAt]; }
     // The last joined picture, when it was made elsewhere (CpuFinish.h): four half floats a point.
     void know(const WgpuContext& ctx, const std::vector<uint16_t>& light, uint32_t width, uint32_t height, const Mat4& view);
-    // The same, for one that is made in the card: where to put it, and that it is there.
-    const GpuTexture& next(const WgpuContext& ctx, uint32_t width, uint32_t height) { size(ctx, width, height); return mLight[1 - mAt]; }
-    void took(const Mat4& view) { mAt = 1 - mAt; mView = view; mKnown = true; }
     void forget() { mKnown = false; }
     std::map<std::string, float> lit; // how bright each lamp was in the last joined picture
     void release();

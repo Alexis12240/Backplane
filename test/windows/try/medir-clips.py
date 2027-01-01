@@ -123,7 +123,7 @@ def turn(width, height, seconds=4.0):
 def film(name, file, seconds, traced, **settings):
     """Saves one. Says its seconds a picture, from the times that the renderer says `play`, and how busy the card was meanwhile."""
     script, movie = out / "guion.json", out / (file + ".mp4")
-    script.write_text(json.dumps({"shots": [{"seconds": seconds, "path": [{"look": "board", "yaw": -30, "pitch": 36}, {"yaw": -12, "pitch": 30}]}]}), encoding="utf-8")
+    script.write_text(json.dumps({"shots": [{"seconds": seconds, "path": [{"look": "board", "yaw": -30, "pitch": 36}, {"yaw": -30 + 9 * seconds, "pitch": 36 - 3 * seconds}]}]}), encoding="utf-8")
     movie.unlink(missing_ok=True)
     env = {**{k: v for k, v in os.environ.items() if not k.startswith("SEXCRANDR_")}, "SEXCRANDR_ASSETS_DIR": str(app / "sexcrandr-assets"), "BACKPLANE_STUDIO_TIMING": "1", **settings}
     print(f"{name}...", flush=True)
@@ -209,10 +209,9 @@ for n, (name, file, seconds, traced, how) in enumerate((
     ("2. Trazado", "2-trazado", SECONDS, True, {}),
     ("3. Trazado a mitad de resolucion y armado en 4K", "3-trazado-a-la-mitad", SECONDS, True, {"SEXCRANDR_LARGER": "2"}),
     ("4. Trazado, todos los cuadros", "4-trazado-todos", SECONDS, True, {"SEXCRANDR_BETWEEN": "0"}),
-    ("5. Trazado a la mitad, con el limpiador de antes", "5-mitad-como-antes", SECONDS, True, {"SEXCRANDR_LARGER": "2", "SEXCRANDR_STEADY": "0"}),
-    ("6. Por etapas: dibujado (mas lento, cada etapa se espera)", "6-etapas-dibujado", 0.2, False, {"SEXCRANDR_PROFILE": "1"}),
-    ("7. Por etapas: trazado", "7-etapas-trazado", 0.2, True, {"SEXCRANDR_PROFILE": "1"}),
-    ("8. Por etapas: trazado a la mitad", "8-etapas-mitad", 0.2, True, {"SEXCRANDR_PROFILE": "1", "SEXCRANDR_LARGER": "2"}),
+    ("5. Por etapas: dibujado (mas lento, cada etapa se espera)", "5-etapas-dibujado", 0.2, False, {"SEXCRANDR_PROFILE": "1"}),
+    ("6. Por etapas: trazado", "6-etapas-trazado", 0.2, True, {"SEXCRANDR_PROFILE": "1"}),
+    ("7. Por etapas: trazado a la mitad", "7-etapas-mitad", 0.2, True, {"SEXCRANDR_PROFILE": "1", "SEXCRANDR_LARGER": "2"}),
 )):
     time.sleep(REST if n else 0)
     film(name, file, seconds, traced, **how)

@@ -1506,8 +1506,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     mShowLarger = runTonemap && targetView;
     mUnseen = rs.unseen;
     const uint32_t place = onward ? 1 + mTraced++ % 4096 : sampleIdx;
-    if (onward && sampleIdx == 1) ++mLooked;
-    const uint32_t offset = joining ? 1 + mMoving++ % 16 : onward && rs.together ? 1 + mLooked % 64 : place;
+    const uint32_t offset = joining ? 1 + mMoving++ % 16 : place;
     if (offset > 1) {
         jx = static_cast<float>((halton(static_cast<int>(offset), 2) - 0.5) * (2.0 / mWidth));
         jy = static_cast<float>((halton(static_cast<int>(offset), 3) - 0.5) * (2.0 / mHeight));
@@ -2063,7 +2062,6 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
         mTaken[0] += 0.5f * (back.m[8] * 0.5f + back.m[12]) / over;
         mTaken[1] -= 0.5f * (back.m[9] * 0.5f + back.m[13]) / over;
     }
-    for (int i = 0; i < 3; ++i) mTracedEye[i] = (&baseEye.x)[i];
     if ((onward || grows) && runTonemap) {
         // A traced one is cleaned first, and joined with the ones before then (renderTraced).
         mTracedView = {invVp, steady * Mat4::lookAt(baseEye, cam.targetOffset, up), sampleIdx, {}, inverseMat4(model), mHeat.newPictures()};
@@ -2454,7 +2452,7 @@ bool DeferredRenderer::finishByHand(const WgpuContext& ctx, const GpuTexture& li
 void DeferredRenderer::showLarger(const WgpuContext& ctx, Past& past, const GpuTexture& light, const char* way, float larger) {
     mByHand = {};
     mShownLarger = larger;
-    if (way) {
+    {
         // What is joined lags behind by as many pictures as it goes on from: while a lamp changes, by no more than a 25th of its light.
         constexpr float kLate = 0.04f;
         auto lit = mHeat.lit();
@@ -2470,11 +2468,11 @@ void DeferredRenderer::showLarger(const WgpuContext& ctx, Past& past, const GpuT
     if (larger > 1.0f && !mLarger.view) mLarger = ctx.createRenderTarget(grown(mWidth, larger), grown(mHeight, larger), WGPUTextureFormat_RGBA8Unorm,
                                                                          WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst, "larger");
 #ifdef SEXCRANDR_CPU_FINISH
-    if (way && finishByHand(ctx, light, &past == &mPastTraced, larger)) return;
+    if (finishByHand(ctx, light, &past == &mPastTraced, larger)) return;
 #endif
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
     timed(ctx, enc, nullptr);
-    if (way) past.join(ctx, enc, mShaderDir, mLinearSampler, light.view, mGBufDepth.view, mTracedView, grown(mWidth, larger), grown(mHeight, larger), way);
+    past.join(ctx, enc, mShaderDir, mLinearSampler, light.view, mGBufDepth.view, mTracedView, grown(mWidth, larger), grown(mHeight, larger), way);
     timed(ctx, enc, "join");
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
     wgpuQueueSubmit(ctx.queue, 1, &cb);
@@ -2503,22 +2501,7 @@ bool DeferredRenderer::renderTraced(const WgpuContext& ctx, const CameraState& c
         mClean.height = mHeight;
     }
     resetAccumulation();
-    rs.together = mSteady.may(ctx, rs.larger > 1.0f);
     for (uint32_t i = 1; i <= samples; ++i) renderSample(ctx, cam, rs, mHeadlessOut.view, i == samples);
-    if (rs.together) {
-        const auto began = std::chrono::steady_clock::now();
-        const GpuTexture& next = mPastTraced.next(ctx, grown(mWidth, rs.larger), grown(mHeight, rs.larger));
-        const bool known = mPastTraced.last() != nullptr;
-        if (mSteady.clean(ctx, mShaderDir, {&mAccum[1 - mAccumIndex], {&mGBufRT[0], &mGBufRT[1], &mGBufRT[2], &mGBufRT[3], &mGBufRT[4]}, &mGBufDepth,
-                                            &mTracedView, mPastTraced.lastView(), known, {mTracedEye[0], mTracedEye[1], mTracedEye[2]}}, next)) {
-            mPastTraced.took(mTracedView.now);
-            static const bool timed = std::getenv("SEXCRANDR_PROFILE") != nullptr;
-            if (timed) std::cout << "pass clean " << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count() << std::endl;
-            showLarger(ctx, mPastTraced, mClean, nullptr, rs.larger);
-            return true;
-        }
-        mPastTraced.forget(); // half done the one way and half the other it would jump
-    }
     const auto began = std::chrono::steady_clock::now();
     const int last = 1 - mAccumIndex;
     if (!ctx.denoiseInto({mAccum[last].texture, mAovAlbedoAccum[last].texture, mAovNormalAccum[last].texture}, mClean.texture,
@@ -2669,7 +2652,6 @@ void DeferredRenderer::shutdown() {
     mShadowDepth.release();
     mPastLarger.release();
     mPastTraced.release();
-    mSteady.release();
     mBetween.release();
     mPastShown.release();
     mSum.release();

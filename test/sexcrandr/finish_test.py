@@ -99,21 +99,6 @@ class Finish(unittest.TestCase):
             self.skipTest("this computer has one")
         np.testing.assert_array_equal(alone, self.film(True, 1920, 1200, None))
 
-    def test_denoised_from_picture_to_picture(self):  # Steady.h, with what scripts/build-oidn3.sh made
-        if not (Path(BUNDLE) / "sexcrandr-lib/libOpenImageDenoise3.so").exists():
-            self.skipTest("the bundle was built without it")
-        if b"bpSharedCreate" not in (Path(BUNDLE) / "sexcrandr-lib/libwgpu_native.so").read_bytes():
-            self.skipTest("the bundle was built without WGPU_RAYS=1, which shares the card's memory with it")
-        films = {}
-        for steady in "10":
-            with unittest.mock.patch.dict(os.environ, {"SEXCRANDR_STEADY": steady}):
-                films[steady] = self.film(False, 640, 360, 2, "--pathtrace")
-            self.assertEqual("Denoising from picture to picture" in self.said, steady == "1")
-        many = self.film(False, 640, 360, 1, "--pathtrace", "--samples", "24")
-        off = {k: np.sqrt(((v[-1] - many[-1])[..., :3] ** 2).mean()) for k, v in films.items()}
-        self.assertLess(off["1"], off["0"])
-        self.assertEqual(films["1"][..., 3].min(), 255)
-
 
 if __name__ == "__main__":
     unittest.main()

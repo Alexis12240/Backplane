@@ -7,7 +7,6 @@
 #include "Lit.h"
 #include "Glare.h"
 #include "Past.h"
-#include "Steady.h"
 #include "Between.h"
 #include "Sieve.h"
 #include "VecMath.h"
@@ -77,7 +76,6 @@ struct RenderSettings {
     bool pathtrace = false;    // Stage 2 progressive multi-bounce path tracer
     bool rtIndirect = false;   // Stage 2 interactive RT bounce/reflections
     bool useOidn = false;      // Stage 2 OIDN final export denoise
-    bool together = false;     // its samples look the same way, for a denoiser that puts pictures together by where each looked (Steady.h)
     bool surfaces = false;     // only its surfaces are drawn: by renderBetween
     bool onward = false;       // a traced picture that goes on from the ones before it: only by renderTraced
     bool film = false;         // a realtime picture that is written, not shown: the whole lens is made of it (lensBlur), and not a sketch
@@ -289,12 +287,9 @@ class DeferredRenderer {
     float mShownLarger = 1.0f; // how many times larger than what is drawn mLarger is
     bool mCleanShown = false;
     Past::View mTracedView;
-    float mTracedEye[3]{};
-    Steady mSteady;
     Between mBetween;
     Past mPastShown;       // its pictures, joined one with the next as the traced ones are
     GpuTexture mSum;       // where the one that is made is added up
-    uint32_t mLooked = 0;  // pictures of a traced film so far
     float mTaken[2]{}; // the sum of its samples' offsets
     uint32_t mTraced = 0;  // samples of it so far
     bool mJoined = false;  // whether the picture on show is joined with them
