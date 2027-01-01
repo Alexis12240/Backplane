@@ -899,6 +899,49 @@ struct Pace {
     }
 };
 
+// A card left alone for some three seconds sleeps, and draws the first half second of the next movement at half its speed. So for a while after a
+// movement it is given a little to do now and then, and when the pointer comes back later, or a button goes down, enough to come up to speed.
+// What is drawn is the picture that is there already, and none of it is sent. For the log: `woke FIRST_MS LAST_MS`, one drawing at each end.
+struct Stir {
+    using Clock = std::chrono::steady_clock;
+    static constexpr auto kAfter = std::chrono::seconds(10);          // a movement is often followed by another
+    static constexpr auto kEvery = std::chrono::milliseconds(1000);   // well before it sleeps
+    static constexpr auto kTouch = std::chrono::milliseconds(50);
+    static constexpr auto kWake = std::chrono::milliseconds(600);
+    Clock::time_point until{}, last{};
+    bool woken = false;
+    double first = 0, now = 0;
+    void wake() {
+        if (Clock::now() < until) return;
+        until = Clock::now() + kWake;
+        woken = true;
+        first = 0;
+    }
+    // Whether the card is to work now. `input`: the last movement.
+    bool due(Clock::time_point input) {
+        const auto at = Clock::now();
+        if (at < until) return true;
+        if (woken) std::cout << "woke " << first << ' ' << now << std::endl;
+        woken = false;
+        if (at - input > kAfter || at - std::max(last, input) < kEvery) return false;
+        until = at + kTouch;
+        return true;
+    }
+    // A few milliseconds of it, so that a command never waits for more.
+    template <class Draw, class Wait> void work(Draw draw, Wait wait) {
+        const auto began = Clock::now();
+        int n = 0;
+        for (int batch = 1; Clock::now() - began < std::chrono::milliseconds(4); batch = std::min(batch * 2, 16)) {
+            for (int i = 0; i < batch; ++i) draw();
+            wait();
+            n += batch;
+        }
+        last = Clock::now();
+        now = std::chrono::duration<double, std::milli>(last - began).count() / n;
+        if (first == 0) first = now;
+    }
+};
+
 // What the graphics card holds for this program, for a look at whether it grows.
 void sayHeld(const WgpuContext& ctx) {
     if (!std::getenv("BACKPLANE_STUDIO_TIMING")) return;
@@ -938,6 +981,7 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
     MovingSamples moving;
     Clock::time_point faded{}; // the last picture: a change of simulation goes on from there
     Pace pace;
+    Stir stir;
     auto lastInput = Clock::now(), asked = lastInput, lastBegan = lastInput - kSoonest;
     std::string lastOp;
     Filming filming;
@@ -984,10 +1028,8 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
                       << cam.targetOffset.x << ' ' << cam.targetOffset.y << ' ' << cam.targetOffset.z << std::endl;
             return;
         }
-        if (op == "wake") { // the pointer is over a view at rest: a card that slept is slow in the first pictures of a movement
-            if (!done || Clock::now() - lastBegan < std::chrono::seconds(2)) return;
-            lastBegan = Clock::now();
-            for (int i = 0; i < 4; ++i) renderer.presentAccumulated(ctx, renderer.offscreenView());
+        if (op == "wake") { // the pointer is over a view at rest: a movement may be next
+            if (done && !software) stir.wake();
             return;
         }
         if (op == "lit") {
@@ -1156,6 +1198,10 @@ int serve(WgpuContext& ctx, DeferredRenderer& renderer, SceneManifest manifest, 
             denoising = false;
             done = true;
             showFrame(out, renderer.readOffscreen(ctx, raw), w, h, renderer.sampleCount(), cam, shot, raw);
+            continue;
+        }
+        if (done && !software && stir.due(lastInput)) {
+            stir.work([&] { renderer.presentAccumulated(ctx, renderer.offscreenView()); }, [&] { wgpuDevicePoll(ctx.device, true, nullptr); });
             continue;
         }
         if (done || !still || !renderer.pollBvh(ctx, s.value("flip", false))) {

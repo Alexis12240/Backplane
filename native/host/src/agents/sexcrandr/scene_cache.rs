@@ -97,13 +97,10 @@ impl Key {
                 entry
             }
         };
-        if entry
-            .files
-            .iter()
-            .all(|(path, expected)| file_stamp(path).ok() == Some(*expected))
-        {
-            return Some(entry.summary.clone());
-        }
+        let changed = entry.files.iter().find(|(path, expected)| file_stamp(path).ok() != Some(*expected));
+        let Some((path, _)) = changed else { return Some(entry.summary.clone()) };
+        // which one, for the log: a scene takes seconds to make again
+        eprintln!("SexyRendr: {} has changed since its scene was made", path.file_name().unwrap_or_default().to_string_lossy());
         None
     }
 
