@@ -14,6 +14,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <iostream>
+#include <string_view>
 #include <future>
 #ifdef _MSC_VER
 #include <intrin.h>
@@ -1686,8 +1687,8 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     fu.deskColor[3] = boardDiag;
     std::copy_n(mWipe, 4, fu.wipe);
     fu.fine[0] = 1.0f / rs.larger;
-    static const bool relief = std::getenv("SEXCRANDR_RELIEF") != nullptr;
-    fu.fine[2] = relief ? 1.0f : 0.0f;
+    static const char* relief = std::getenv("SEXCRANDR_RELIEF"); // 0: flat, to compare
+    fu.fine[2] = relief && std::string_view(relief) == "0" ? 0.0f : 1.0f;
     fu.fine[1] = -std::log2(rs.larger);
     wgpuQueueWriteBuffer(ctx.queue, mFrameUbo, 0, &fu, sizeof(fu));
 
