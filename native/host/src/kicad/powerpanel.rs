@@ -265,6 +265,20 @@ fn answers(pcb: &str, asks: &[Value], had: &Made) -> Option<Made> {
     }));
     Some(made)
 }
+/// Requests that wait for the panel's numbers now.
+static WANTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Holds the panel's work back while a board is being prepared for the 3D view, for a minute at most, unless a request waits for it. Opening a
+/// project works its whole panel out, looked at or not, on the processors that view needs.
+fn give_way() {
+    static SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let busy = || crate::agents::sexcrandr::runtime::preparing() && WANTED.load(std::sync::atomic::Ordering::Relaxed) == 0;
+    while held(&mut SINCE.lock().unwrap_or_else(|e| e.into_inner()), busy(), Duration::from_secs(60)) { std::thread::sleep(Duration::from_millis(40)) }
+}
+/// Whether the work still waits. `since`: when this wait began, for all the work that waits, so that a preparation that hangs costs `most` once.
+fn held(since: &mut Option<std::time::Instant>, busy: bool, most: Duration) -> bool {
+    if !busy { *since = None; return false }
+    since.get_or_insert_with(std::time::Instant::now).elapsed() < most
+}
 /// `f` of each, a few at a time: a plane's mesh takes a core and some hundred megabytes.
 const AT_ONCE: usize = 3;
 fn side_by_side<T: Sync, R: Send>(of: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
@@ -272,7 +286,7 @@ fn side_by_side<T: Sync, R: Send>(of: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R
     let mut out: Vec<(usize, R)> = std::thread::scope(|s| {
         let on: Vec<_> = (0..AT_ONCE.min(of.len())).map(|_| s.spawn(|| {
             let mut mine = vec![];
-            loop { let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed); let Some(x) = of.get(i) else { return mine }; mine.push((i, f(x))) }
+            loop { let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed); let Some(x) = of.get(i) else { return mine }; give_way(); mine.push((i, f(x))) }
         })).collect();
         on.into_iter().flat_map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
     });
@@ -289,6 +303,7 @@ fn temperatures(pcb: &str, parts: &[Value], nets: &Made, sizes: HashMap<String, 
     keys.sort();
     let of = json!([parts.iter().map(|q| json!([q["ref"], q["watts"], q["ambient_c"], q["limit_c"]])).collect::<Vec<_>>(), keys, told(&sizes)]).to_string();
     if had.of == of { return Some((rows, had)) }
+    give_way();
     let mut ask = thermal::Ask { ambient_c: parts.iter().filter_map(|q| q["ambient_c"].as_f64()).reduce(f64::max), sizes, ..Default::default() };
     for q in parts {
         let name = q["ref"].as_str().unwrap_or("").to_string();
@@ -313,7 +328,7 @@ fn case_rows(pcb: &str, kept: &[Value], sch: &str, had: &Cases) -> Option<(Vec<V
     if !new.is_empty() {
         // each meshes the ground plane anew
         let b = extract::pcb(&std::fs::read(pcb).ok()?)?;
-        made.extend(side_by_side(&new, |c| (c.0.clone(), Arc::new(cases::solve(&b, c.1)))));
+        made.extend(side_by_side(&new, |c| (c.0.clone(), Arc::new(cases::solve_with(&b, c.1, &Default::default(), give_way)))));
     }
     let base = kept.iter().find(|c| c["fault"].as_array().is_none_or(|f| f.is_empty()));
     Some((kept.iter().map(|c| cases::row(c, &made[&case_key(c)], base, c["sch"] != sch)).collect(), made))
@@ -322,6 +337,7 @@ fn case_rows(pcb: &str, kept: &[Value], sch: &str, had: &Cases) -> Option<(Vec<V
 /// What to do about what the panel shows (advice.rs). The heat is that of the circuit as it should be when a case has it, else of the watts asked
 /// about. None: the file is not a finished board.
 fn advised(pcb: &str, nets: &[Value], rows: &[Value], warm: &Warm, kept: &[Value], made: &Cases) -> Option<Value> {
+    give_way();
     let bytes = std::fs::read(pcb).ok()?;
     let b = extract::pcb(&bytes)?;
     let base = kept.iter().find(|c| c["fault"].as_array().is_none_or(|f| f.is_empty())).filter(|c| rows.iter().any(|r| r["case"] == c["case"] && r["stale"] != true));
@@ -513,6 +529,10 @@ async fn publish(hub: &Arc<Hub>, pro: &str) {
 /// Has the panel worked out as far as a request needs: the nets, the temperature and the cases as they are asked for now. Not the advice, which
 /// takes longer than all of them: the panel gets it when it is done.
 async fn answered(hub: &Arc<Hub>, pro: &str) {
+    struct Waits;
+    impl Drop for Waits { fn drop(&mut self) { WANTED.fetch_sub(1, std::sync::atomic::Ordering::Relaxed); } }
+    WANTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let _waits = Waits;
     show(pro);
     let (home, p, cli) = (hub.cfg.home.clone(), pro.to_string(), super::ipc::runtime(hub).await.cli);
     let Ok(now) = reach::apart(super::canonical::folder_of(pro), move || async move { asked(home, p, cli).await.now }).await else { return };

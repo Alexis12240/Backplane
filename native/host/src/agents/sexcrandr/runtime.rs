@@ -277,6 +277,9 @@ pub(crate) fn stage_of(pcb: &Path) -> Option<(u32, u32)> {
     STAGES.lock().unwrap_or_else(|e| e.into_inner()).get(pcb).copied()
 }
 
+/// Whether any board is being prepared.
+pub(crate) fn preparing() -> bool { !STAGES.lock().unwrap_or_else(|e| e.into_inner()).is_empty() }
+
 /// One board's row in `STAGES`, taken away when its preparation ends in any way.
 struct AtWork<'a>(&'a Path);
 impl AtWork<'_> {
@@ -294,6 +297,7 @@ impl Drop for AtWork<'_> {
 pub(crate) fn at_work_for_test(pcb: &Path, meanwhile: impl FnOnce()) {
     let work = AtWork(pcb);
     work.at(3, 5);
+    assert!(preparing());
     meanwhile();
 }
 
