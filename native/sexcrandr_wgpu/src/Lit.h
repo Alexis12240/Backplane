@@ -17,6 +17,7 @@ class LitPart {
     // "" for none. A unit of a part (U1A) is the part. True when that changes what is drawn.
     bool choose(const LoadedScene& scene, const std::string& ref);
     void sceneChanged(const LoadedScene& scene) { mShown.clear(); choose(scene, mRef); }
+    bool any() const { return !mShown.empty(); }
     void from(const Mat4& clip) { mClip = clip; }
     void over(const WgpuContext& ctx, WGPUCommandEncoder enc, WGPUTextureView target, WGPUTextureFormat format,
               WGPUBuffer vertices, WGPUBuffer indices, uint32_t width, uint32_t height, bool tinted);

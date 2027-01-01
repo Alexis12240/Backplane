@@ -712,6 +712,7 @@ class Playing {
         rs.film = true;
         const bool half = rs.larger > 1.0f;
         const uint32_t samples = !bySoftware() ? kFinest : half ? 1 : 2;
+        if (half) renderer.lend(mMovie->spent());
         renderer.resize(ctx, half ? width : mWidth, half ? height : mHeight);
         if (traced) {
             static const bool alone = std::getenv("SEXCRANDR_ALONE") != nullptr; // to compare: nothing from the pictures before
@@ -723,7 +724,7 @@ class Playing {
                 for (uint32_t i = 1; i <= samples; ++i) renderer.renderSample(ctx, cam, rs, renderer.offscreenView(), i == samples);
             }
         }
-        if (!mMovie->add(half ? renderer.readLarger(ctx) : renderer.readOffscreen(ctx))) return end(ctx, renderer, "failed encoder");
+        if (!(half ? mMovie->add(renderer.readLarger(ctx)) : mMovie->add(renderer.readOffscreen(ctx)))) return end(ctx, renderer, "failed encoder");
         ++mShot;
         if (mShot % kFps == 0) std::cout << "play " << int(100.0f * share()) << std::endl;
         return true;

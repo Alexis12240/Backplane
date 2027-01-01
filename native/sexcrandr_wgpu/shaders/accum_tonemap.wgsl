@@ -159,7 +159,8 @@ fn aheadAt(px : vec2<i32>) -> f32 {
 // For a picture larger than its depth: the blur at each point of the depth. Where it is wide nothing finer is to be seen.
 @fragment
 fn fs_lens(in : VsOut) -> @location(0) vec4<f32> {
-    let px = vec2<i32>(in.uv * vec2<f32>(uPost.width, uPost.height));
+    // A point of the depth has its middle where two of the picture meet: a little more, or rounding takes now one, now the other.
+    let px = vec2<i32>(in.uv * vec2<f32>(uPost.width, uPost.height) + 0.05);
     return lensBlur(px, textureLoad(tCurrent, px, 0).rgb, aheadAt(px));
 }
 

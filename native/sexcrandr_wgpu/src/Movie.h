@@ -2,6 +2,7 @@
 
 #include <condition_variable>
 #include <deque>
+#include <future>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -41,6 +42,9 @@ class MovieQueue {
     ~MovieQueue();
     // False once a picture before could not be written.
     bool add(std::vector<uint8_t> rgba);
+    bool add(std::future<std::vector<uint8_t>> rgba); // one that is still being made
+    // The memory of a picture that has been written, for the next one; empty when there is none.
+    std::vector<uint8_t> spent();
     // Waits for the last picture. Whether the file is whole.
     bool close();
 
@@ -49,7 +53,8 @@ class MovieQueue {
     size_t mBytes;
     std::mutex mLock;
     std::condition_variable mTurn;
-    std::deque<std::vector<uint8_t>> mWaiting;
+    std::deque<std::future<std::vector<uint8_t>>> mWaiting;
+    std::vector<uint8_t> mSpent;
     bool mEnd = false, mFailed = false, mDrop = false;
     std::thread mWriter;
 };

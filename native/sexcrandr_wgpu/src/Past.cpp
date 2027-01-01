@@ -15,6 +15,35 @@ struct alignas(16) Ubo {
 };
 } // namespace
 
+void Past::size(const WgpuContext& ctx, uint32_t width, uint32_t height) {
+    if (width != mWidth || height != mHeight || !mLight[0].view) {
+        for (int i = 0; i < 2; ++i) {
+            mLight[i].release();
+            mFar[i].release();
+            mLight[i] = ctx.createRenderTarget(width, height, WGPUTextureFormat_RGBA16Float, WGPUTextureUsage_CopyDst, "past_light");
+            mFar[i] = ctx.createRenderTarget(width, height, WGPUTextureFormat_RG16Float, 0, "past_far");
+        }
+        mWidth = width;
+        mHeight = height;
+        mKnown = false;
+    }
+}
+
+void Past::know(const WgpuContext& ctx, const std::vector<uint16_t>& light, uint32_t width, uint32_t height, const Mat4& view) {
+    size(ctx, width, height);
+    mAt = 1 - mAt;
+    WGPUTexelCopyTextureInfo to{};
+    to.texture = mLight[mAt].texture;
+    to.aspect = WGPUTextureAspect_All;
+    WGPUTexelCopyBufferLayout layout{};
+    layout.bytesPerRow = width * 8;
+    layout.rowsPerImage = height;
+    const WGPUExtent3D ext{width, height, 1};
+    wgpuQueueWriteTexture(ctx.queue, &to, light.data(), light.size() * 2, &layout, &ext);
+    mView = view;
+    mKnown = true;
+}
+
 WGPUTextureView Past::join(const WgpuContext& ctx, WGPUCommandEncoder enc, const std::filesystem::path& shaders, WGPUSampler smooth,
                            WGPUTextureView now, WGPUTextureView depth, const View& view, uint32_t width, uint32_t height,
                            const char* way) {
@@ -63,17 +92,7 @@ WGPUTextureView Past::join(const WgpuContext& ctx, WGPUCommandEncoder enc, const
         wgpuShaderModuleRelease(module);
         mUbo = ctx.createBuffer(nullptr, sizeof(Ubo), WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "past");
     }
-    if (width != mWidth || height != mHeight || !mLight[0].view) {
-        for (int i = 0; i < 2; ++i) {
-            mLight[i].release();
-            mFar[i].release();
-            mLight[i] = ctx.createRenderTarget(width, height, WGPUTextureFormat_RGBA16Float, 0, "past_light");
-            mFar[i] = ctx.createRenderTarget(width, height, WGPUTextureFormat_RG16Float, 0, "past_far");
-        }
-        mWidth = width;
-        mHeight = height;
-        mKnown = false;
-    }
+    size(ctx, width, height);
     Ubo u{};
     std::memcpy(u.fromNow, view.fromNow.m, sizeof(u.fromNow));
     std::memcpy(u.now, view.now.m, sizeof(u.now));

@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <atomic>
 #include <string>
+#include <functional>
 #include <vector>
 
 struct SDL_Window;
@@ -84,6 +85,9 @@ class WgpuContext {
     // RGBA16Float: nothing is turned into another format on the way. `finest` takes four times as long as without.
     bool denoiseInto(const std::array<WGPUTexture, 3>& from, WGPUTexture to, uint32_t w, uint32_t h, bool finest) const;
 
+    // Shows `see` the bytes of these textures and how many a row of each has, without another copy. False when they could not be read.
+    bool look(const std::vector<const GpuTexture*>& at, const std::function<void(const uint8_t* const*, const size_t*)>& see) const;
+
     WGPUInstance instance = nullptr;
     WGPUAdapter adapter = nullptr;
     WGPUDevice device = nullptr;
@@ -101,6 +105,8 @@ class WgpuContext {
     mutable size_t mReadbackBytes = 0;
     mutable WGPUBuffer mGrainy = nullptr; // the same of denoiseInto
     mutable size_t mGrainyBytes = 0;
+    mutable WGPUBuffer mLooked = nullptr; // and of look
+    mutable size_t mLookedBytes = 0;
 };
 
 #ifdef __APPLE__

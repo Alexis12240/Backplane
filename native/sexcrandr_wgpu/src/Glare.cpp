@@ -27,8 +27,8 @@ WGPUTextureView Glare::resize(const WgpuContext& ctx, uint32_t width, uint32_t h
     mHeight = height;
     uint32_t w = (width + mBlock - 1) / mBlock, h = (height + mBlock - 1) / mBlock;
     do {
-        mDown.push_back(ctx.createRenderTarget(w, h, WGPUTextureFormat_RGBA16Float, 0, "glare_down"));
-        mUp.push_back(ctx.createRenderTarget(w, h, WGPUTextureFormat_RGBA16Float, 0, "glare_up"));
+        mDown.push_back(ctx.createRenderTarget(w, h, WGPUTextureFormat_RGBA16Float, WGPUTextureUsage_CopyDst, "glare_down"));
+        mUp.push_back(ctx.createRenderTarget(w, h, WGPUTextureFormat_RGBA16Float, WGPUTextureUsage_CopySrc, "glare_up"));
         w = (w + 1) / 2;
         h = (h + 1) / 2;
     } while (std::min(w, h) >= 6);
@@ -131,7 +131,7 @@ void Glare::spread(const WgpuContext& ctx, WGPUCommandEncoder enc, const std::fi
         const Ubo u{std::exp2(exposure), std::min(0.2f, spreadTo(degrees)), float(mBlock) * larger, i + 1 < levels ? 1.0f : 0.0f};
         wgpuQueueWriteBuffer(ctx.queue, mUbo[i], 0, &u, sizeof(u));
     }
-    draw(mFirst, mLightBGL, 0, light, mNone.view, mDown[0].view);
+    if (light) draw(mFirst, mLightBGL, 0, light, mNone.view, mDown[0].view);
     for (size_t i = 1; i < levels; ++i) draw(mHalf, mBGL, i, mDown[i - 1].view, mNone.view, mDown[i].view);
     for (size_t i = levels; i-- > 0;) draw(mAdd, mBGL, i, mDown[i].view, i + 1 < levels ? mUp[i + 1].view : mNone.view, mUp[i].view);
 }
