@@ -88,11 +88,11 @@ def view(name):
         bad.append(name)
 
 
-def film(name, larger):
+def film(name, larger, size=("640", "360"), **more):
     out, script, t = shots / f"{name}-film.mp4", shots / "film.json", time.monotonic()
     script.write_text(json.dumps({"shots": [{"seconds": 0.1, "path": [{"look": "board", "yaw": -24, "pitch": 34}, {"yaw": -20, "pitch": 36}]}]}))
-    p = subprocess.Popen([exe, "--scene", scene, "--play", script, "--save", out, "--pathtrace", "--studio", "dark", "--width", "640", "--height", "360"],
-                         env={**env, "SEXCRANDR_LARGER": "2" if larger else "1"}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    p = subprocess.Popen([exe, "--scene", scene, "--play", script, "--save", out, "--pathtrace", "--studio", "dark", "--width", size[0], "--height", size[1]],
+                         env={**env, "SEXCRANDR_LARGER": "2" if larger else "1", **more}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     stop = threading.Timer(330, p.kill)
     stop.start()
     said = []
@@ -103,13 +103,13 @@ def film(name, larger):
     stop.cancel()
     p.kill()
     p.wait()
-    size = out.stat().st_size if out.exists() else 0
-    print(f"{name}, film{' from smaller pictures' if larger else ''}: {size} bytes, {time.monotonic() - t:.0f} s", flush=True)
+    large = out.stat().st_size if out.exists() else 0
+    print(f"{name}, film{' from smaller pictures' if larger else ''}: {large} bytes, {time.monotonic() - t:.0f} s", flush=True)
     print("  " + " | ".join(said[-12:]), flush=True)
     refused(name + " film", said)
-    if not size or not said or not said[-1].startswith("play ok"):
+    if not large or not said or not said[-1].startswith("play ok"):
         bad.append(name + " film")
-    elif size < 3_000_000:
+    elif large < 3_000_000 and size[1] == "360":
         print("FILM\n" + base64.encodebytes(out.read_bytes()).decode() + "FILMEND")
 
 
@@ -122,6 +122,9 @@ for compiler in ("DXC", "FXC"):
     try:
         view(compiler)
         film(compiler, larger=compiler == "DXC")
+        if compiler == "DXC":  # what the processor does by itself, and without it
+            film("4K", True, ("3840", "2160"))
+            film("4K without SEXCRANDR_CPU", True, ("3840", "2160"), SEXCRANDR_CPU="0")
     finally:
         if off.exists():
             off.rename(dll)
