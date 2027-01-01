@@ -2384,7 +2384,7 @@ bool DeferredRenderer::finishByHand(const WgpuContext& ctx, const GpuTexture& li
     if (!ctx.look({&light, &mGBufDepth}, [&](const uint8_t* const* at, const size_t* pitch) {
             lap("read");
             mFinish.join({at[0], pitch[0], light.format == WGPUTextureFormat_RGBA16Float, at[1], pitch[1], mWidth, mHeight}, view,
-                         traced ? CpuFinish::Way{1.5f, 0.15f, 15.0f} : CpuFinish::Way{1.25f, 0.0f, 28.0f}, w, h); // past.wgsl's
+                         traced ? CpuFinish::Way{1.5f, 0.15f, mTracedView.most} : CpuFinish::Way{1.25f, 0.0f, 28.0f}, w, h); // past.wgsl's
         })) return false;
     if (!traced) {
         std::vector<uint16_t> before;
@@ -2454,6 +2454,19 @@ bool DeferredRenderer::finishByHand(const WgpuContext& ctx, const GpuTexture& li
 void DeferredRenderer::showLarger(const WgpuContext& ctx, Past& past, const GpuTexture& light, const char* way, float larger) {
     mByHand = {};
     mShownLarger = larger;
+    if (way) {
+        // What is joined lags behind by as many pictures as it goes on from: while a lamp changes, by no more than a 25th of its light.
+        constexpr float kLate = 0.04f;
+        auto lit = mHeat.lit();
+        float change = 0.0f;
+        for (const auto& [ref, level] : lit) {
+            const auto was = past.lit.find(ref);
+            const float before = was == past.lit.end() ? level : was->second;
+            change = std::max(change, std::fabs(level - before) / std::max({level, before, 0.05f}));
+        }
+        mTracedView.most = std::min(Past::kHeld, kLate / std::max(change, 1e-6f));
+        past.lit = std::move(lit);
+    }
     if (larger > 1.0f && !mLarger.view) mLarger = ctx.createRenderTarget(grown(mWidth, larger), grown(mHeight, larger), WGPUTextureFormat_RGBA8Unorm,
                                                                          WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst, "larger");
 #ifdef SEXCRANDR_CPU_FINISH

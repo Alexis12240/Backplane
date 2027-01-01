@@ -10,7 +10,7 @@ struct Uniforms {
     samples : f32,          // in this picture
     known   : f32,          // whether there is a picture before
     onBoard : mat4x4<f32>,  // the world to the board, m
-    taken   : vec4<f32>,    // xy: how far off the samples of this picture looked on average, as a part of it
+    taken   : vec4<f32>,    // xy: how far off the samples of this picture looked on average, as a part of it; z: the most pictures a traced film goes on from
     begun   : array<array<vec4<f32>, 2>, 4>, // displays that show another picture: corner and one side, mm; the other side, and whether there is one
 };
 
@@ -169,7 +169,7 @@ fn fs_main(@builtin(position) at : vec4<f32>) -> Out {
 // The film may be larger than what is traced for it. Each picture is taken a part of a pixel off the last, so a point of the film is
 // met now by one, now by another, and takes from each as much as it lies near one of its pixels' middles.
 @fragment
-fn fs_traced(@builtin(position) at : vec4<f32>) -> Out { return larger(at, TRACED_ROOM, TRACED_SHIMMER, TRACED_HELD); }
+fn fs_traced(@builtin(position) at : vec4<f32>) -> Out { return larger(at, TRACED_ROOM, TRACED_SHIMMER, u.taken.z); }
 // And for a drawn one larger than what is drawn for it.
 @fragment
 fn fs_larger(@builtin(position) at : vec4<f32>) -> Out { return larger(at, 1.25, 0.0, 28.0); }
@@ -224,4 +224,3 @@ fn larger(at : vec4<f32>, room : f32, shimmer : f32, most : f32) -> Out {
 const TRACED_REACH : f32 = 4.0;    // how fast a pixel counts for less with its distance, in pixels squared
 const TRACED_ROOM : f32 = 1.5;     // in standard deviations
 const TRACED_SHIMMER : f32 = 0.15; // of the light there
-const TRACED_HELD : f32 = 15.0;    // pictures

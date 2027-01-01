@@ -103,6 +103,7 @@ WGPUTextureView Past::join(const WgpuContext& ctx, WGPUCommandEncoder enc, const
     u.samples = float(view.samples);
     u.taken[0] = view.taken[0];
     u.taken[1] = view.taken[1];
+    u.taken[2] = view.most;
     u.known = mKnown && view.begun.size() <= kDisplays ? 1.0f : 0.0f;
     std::memcpy(u.onBoard, view.onBoard.m, sizeof(u.onBoard));
     for (size_t i = 0; i < std::min(view.begun.size(), kDisplays); ++i) {

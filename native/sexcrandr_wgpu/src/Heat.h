@@ -100,6 +100,7 @@ class HeatLayer {
     struct Views { WGPUTextureView depth; };
 
     bool active() const { return mNow.any() || mWas.any(); }
+    std::map<std::string, float> lit() const; // how bright each lamp is now, 0 to 1
     void show(HeatFilm film) { hide(); mNow.film = std::move(film); mNow.warms = true; }
     void show(CopperMap map) { hide(); mNow.copper = std::move(map); }
     // What was shown goes, at once or as slowly as `setFade` said.
