@@ -554,6 +554,10 @@ impl ChildPane {
                             times(&event);
                             return true;
                         }
+                        if event.starts_with("woke ") {
+                            times(&event);
+                            return true;
+                        }
                         if super::gpuuse::studio_says(&event) {
                             times(&format!("{event}; the 3D renderer setting is {}", RendererMode::current().name())); // i18n-ok: log
                             let _ = super::gpuuse::cards(); // looked for from here, away from this thread
@@ -1254,7 +1258,7 @@ impl Studio {
             self.starts.insert(tag, self.thread.clone());
         }
         if action == "scene" {
-            times("3D asks for the scene"); // i18n-ok: log
+            times(["3D asks for the scene", "3D asks for the scene again, by hand"][usize::from(self.force)]); // i18n-ok: log
             self.force = false;
         }
         self.request = tag;
@@ -1308,7 +1312,10 @@ impl Studio {
     fn watch_answer(&mut self, tx: &tokio::sync::mpsc::Sender<Command>, phase: &str) -> bool {
         self.checking = 0;
         match phase {
-            "changed" => self.start(tx),
+            "changed" => {
+                times("a file the scene was made from has changed"); // i18n-ok: log
+                self.start(tx)
+            }
             "board" if !self.missing => {
                 if !self.job.is_empty() {
                     self.ask(tx, "cancel");
