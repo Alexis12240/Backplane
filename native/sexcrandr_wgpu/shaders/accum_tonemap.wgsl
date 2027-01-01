@@ -168,22 +168,23 @@ const LENS_WIDE : f32 = 2.0;
 fn lensAt(px : vec2<i32>, uv : vec2<f32>, center : vec3<f32>) -> vec3<f32> {
     let size = vec2<f32>(textureDimensions(tLens));
     let hi = vec2<i32>(size) - 1;
-    let here = textureLoad(tLens, min(vec2<i32>(uv * size), hi), 0).a;
-    if (here < 0.5) { return center; }
-    var own = center;
-    if (here < LENS_WIDE + 1.0) { own = lensBlur(px, center, here).rgb; }
-    if (here < LENS_WIDE) { return own; }
     let at = uv * size - 0.5;
     let c = vec2<i32>(floor(at));
     let f = at - floor(at);
-    var sum = vec4<f32>(0.0);
+    // On the edge between what is sharp and what is not, as much of each as lies on its side: one or the other would change with each picture.
+    var wide = vec4<f32>(0.0);
+    var narrow = 0.0;
     for (var i = 0; i < 4; i++) {
         let o = vec2<i32>(i & 1, i >> 1u);
         let tap = textureLoad(tLens, clamp(c + o, vec2<i32>(0), hi), 0);
-        let share = mix(1.0 - f, f, vec2<f32>(o));
-        sum += vec4<f32>(tap.rgb, 1.0) * (share.x * share.y * select(0.001, 1.0, tap.a > 0.6 * here));
+        let side = mix(1.0 - f, f, vec2<f32>(o));
+        let blurred = clamp(tap.a - LENS_WIDE, 0.0, 1.0);
+        wide += vec4<f32>(tap.rgb, 1.0) * (side.x * side.y * blurred);
+        narrow = max(narrow, select(0.0, tap.a, tap.a < LENS_WIDE + 1.0));
     }
-    return mix(own, sum.rgb / sum.a, clamp(here - LENS_WIDE, 0.0, 1.0));
+    var own = center;
+    if (wide.a < 0.999 && narrow >= 0.5) { own = lensBlur(px, center, narrow).rgb; }
+    return own * (1.0 - wide.a) + wide.rgb;
 }
 
 // Pass A: Running HDR average (writes RGBA32Float accumulation target)
