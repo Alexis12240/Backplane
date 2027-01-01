@@ -55,6 +55,13 @@ fn solved(load: f64) -> Value {
     let live = starts(&json!({"cases": {"rows": [], "working": 2}}), &[hand("Short", json!(["C1"])), hand("Fine", json!([]))])[0].clone();
     assert_eq!((&live["state"], &live["case"], &live["acts"][0]["ref"]), (&json!("ready"), &json!("Fine"), &json!("SW1")));
 }
+#[test] fn power_the_work_waits_for_its_turn_but_not_for_ever() {
+    let (mut since, most) = (None, Duration::from_secs(60));
+    assert!(held(&mut since, true, most) && held(&mut since, true, most), "while a board is being prepared");
+    since = std::time::Instant::now().checked_sub(most);
+    if since.is_some() { assert!(!held(&mut since, true, most) && !held(&mut since, true, most), "a preparation that hangs costs it once") }
+    assert!(!held(&mut since, false, most) && since.is_none(), "and the next one is waited for again");
+}
 #[test] fn power_the_published_value_is_bounded() {
     let mut big = solved(0.5);
     big["warnings"] = json!(vec!["w".repeat(400); 9]);

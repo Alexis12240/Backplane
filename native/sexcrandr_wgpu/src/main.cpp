@@ -510,9 +510,10 @@ Hand handCommand(const WgpuContext& ctx, DeferredRenderer& renderer, const std::
 }
 
 // Without a graphics card, a picture is denoised from fewer samples, or a film would take hours.
+bool gNoCard = false; // as the context found it
 bool bySoftware() {
     const char* said = std::getenv("SEXCRANDR_SOFTWARE");
-    return said && *said && std::string_view(said) != "0";
+    return said && *said ? std::string_view(said) != "0" : gNoCard;
 }
 
 // `film SECONDS FILE`: once around the board from where the view stands, each picture as finished as a saved one, and a
@@ -702,21 +703,22 @@ class Playing {
             return end(ctx, renderer, whole && !failed ? "ok" : "failed encoder");
         }
         const bool traced = mTrace && !mShots->builds();
-        // On the processor a large film is put together from pictures of half its width and height, or as many times smaller as asked
+        if (!mShot) choose(ctx, renderer, cam, rs, traced);
+        // On the processor, and on a card that is slow at it, a large film is put together from pictures of half its width and height, or as many times smaller as asked
         // (past.wgsl).
         static const char* asked = std::getenv("SEXCRANDR_LARGER");
-        rs.larger = std::clamp(asked ? float(std::atof(asked)) : bySoftware() && mHeight > 1080 ? 2.0f : 1.0f, 1.0f, 3.0f);
+        rs.larger = std::clamp(asked ? float(std::atof(asked)) : mSparing && mHeight > 1080 ? 2.0f : 1.0f, 1.0f, 3.0f);
         const auto width = uint32_t(std::lround(float(mWidth) / rs.larger)), height = uint32_t(std::lround(float(mHeight) / rs.larger));
         rs.larger = float(mHeight) / float(height);
         if (grown(width, rs.larger) != mWidth) rs.larger = 1.0f; // no such whole size
         rs.film = true;
         const bool half = rs.larger > 1.0f;
-        const uint32_t samples = !bySoftware() ? kFinest : half ? 1 : 2;
+        const uint32_t samples = !mSparing ? kFinest : half ? 1 : 2;
         if (half) renderer.lend(mMovie->spent());
         renderer.resize(ctx, half ? width : mWidth, half ? height : mHeight);
         if (traced) {
             static const bool alone = std::getenv("SEXCRANDR_ALONE") != nullptr; // to compare: nothing from the pictures before
-            if (!renderer.renderTraced(ctx, cam, rs, mTrace, alone || !bySoftware(), alone)) return end(ctx, renderer, "failed picture");
+            if (!renderer.renderTraced(ctx, cam, rs, mTrace, alone || !mSparing, alone)) return end(ctx, renderer, "failed picture");
         } else {
             // What the mirrors show and the fine detail come from the pictures before: the first after a cut is made a few times over.
             for (int k = mCut ? kFirst : 1; k > 0; --k) {
@@ -729,6 +731,28 @@ class Playing {
         ++mShot;
         if (mShot % kFps == 0) std::cout << "play " << int(100.0f * share()) << std::endl;
         return true;
+    }
+
+    // Whether the film is made the finest way or the sparing one. A card is asked for its first picture the finest way, and then for it again,
+    // with its shaders ready: where that takes longer than a minute of film in half an hour has for one, the sparing way it is, to the end.
+    void choose(const WgpuContext& ctx, DeferredRenderer& renderer, const CameraState& cam, RenderSettings rs, bool traced) {
+        mSparing = bySoftware();
+        if (mSparing) return;
+        constexpr double kMost = 1.0; // s
+        rs.film = true;
+        renderer.resize(ctx, mWidth, mHeight);
+        double took = 0.0;
+        for (int k = 0; k < 2; ++k) {
+            const auto began = std::chrono::steady_clock::now();
+            renderer.resetAccumulation();
+            if (traced) renderer.renderTraced(ctx, cam, rs, mTrace, true, false);
+            else for (uint32_t i = 1; i <= kFinest; ++i) renderer.renderSample(ctx, cam, rs, renderer.offscreenView(), i == kFinest);
+            renderer.readOffscreen(ctx);
+            took = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+        }
+        renderer.forgetPast();
+        mSparing = took > kMost;
+        std::cerr << "[sexcrandr_wgpu] Film: " << took << " s a picture the finest way" << (mSparing ? ", so the sparing one" : "") << std::endl;
     }
 
     // Leaves the board whole.
@@ -756,7 +780,7 @@ class Playing {
     uint32_t mWidth = Filming::kWidth, mHeight = Filming::kHeight;
     float mAt = 0.0f;
     int mShot = 0;
-    bool mFirst = true, mFlip = false, mCut = false;
+    bool mFirst = true, mFlip = false, mCut = false, mSparing = false;
     static constexpr int kFirst = 6;
 };
 
@@ -1288,7 +1312,9 @@ int main(int argc, char** argv) {
             WgpuContext ctx;
             DeferredRenderer renderer;
             if (!flagWait) renderer.prefetchScene(manifest);
-            if (!ctx.init(nullptr, cli.width, cli.height, true)) {
+            const bool made = ctx.init(nullptr, cli.width, cli.height, true);
+            gNoCard = ctx.software;
+            if (!made) {
                 std::cerr << "[sexcrandr_wgpu] Failed to initialize headless WebGPU device\n";
                 return 2;
             }
@@ -1421,7 +1447,9 @@ int main(int argc, char** argv) {
         WgpuContext ctx;
         DeferredRenderer renderer;
         if (!flagWait) renderer.prefetchScene(manifest);
-        if (!ctx.init(window, fbW, fbH, false)) {
+        const bool made = ctx.init(window, fbW, fbH, false);
+        gNoCard = ctx.software;
+        if (!made) {
             std::cerr << "[sexcrandr_wgpu] WebGPU init failed\n";
             SDL_DestroyWindow(window);
             SDL_Quit();

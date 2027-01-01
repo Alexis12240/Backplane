@@ -370,7 +370,8 @@ fn screenSpaceContactShadow(worldPos : vec3<f32>, lightDir : vec3<f32>, noise : 
 // --- Screen-Space Horizon GTAO (8-tap jittered, accumulates cleanly across samples) ---
 fn computeGTAO(uv : vec2<f32>, worldPos : vec3<f32>, N : vec3<f32>, noise : f32) -> f32 {
     let res = uLight.screenParams.xy;
-    let radiusPx = clamp(res.y * 0.022, 8.0, 26.0);
+    // a share of the picture, with no most: held to 26 pixels, a 4K picture had half the shade of the same one at 1080 rows
+    let radiusPx = max(res.y * 0.022, 8.0);
     let maxDistM = 0.012; // 12 mm cavity AO radius
     var occ = 0.0;
     for (var i = 0; i < 8; i = i + 1) {
