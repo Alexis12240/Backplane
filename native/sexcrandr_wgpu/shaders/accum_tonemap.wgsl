@@ -18,7 +18,7 @@ struct AccumUniforms {
 @group(0) @binding(3) var tHistory : texture_2d<f32>; // fs_tonemap: the glow (glare.wgsl)
 
 @group(0) @binding(4) var tDepth : texture_depth_2d;
-@group(0) @binding(5) var tLens : texture_2d<f32>; // fs_tonemap: what fs_lens made, for a picture larger than its depth
+@group(0) @binding(5) var tLens : texture_2d<f32>; // what fs_near made; fs_tonemap, for a picture larger than its depth: what fs_lens made
 
 struct VsOut {
     @builtin(position) pos : vec4<f32>,
@@ -69,50 +69,95 @@ fn previewBlur(px : vec2<i32>, axis : vec2<i32>, center : vec3<f32>) -> vec3<f32
     return sum / total;
 }
 
+// How wide a body in front of what is sharp is spread, in pixels of the picture, at most of those whose disk comes into a square of 16 by 16
+// of the depth: 0 where there is none.
+const NEAR_TILE : i32 = 16;
+@fragment
+fn fs_near(in : VsOut) -> @location(0) vec4<f32> {
+    let hi = vec2<i32>(textureDimensions(tDepth)) - 1;
+    let times = uPost.width / f32(hi.x + 1);
+    let most = uPost.height / 40.0;
+    let from0 = vec2<i32>(in.pos.xy) * NEAR_TILE;
+    let reach = i32(ceil(most / times));
+    let step = select(2, 4, reach > 40);
+    var widest = 0.0;
+    for (var y = -reach; y < NEAR_TILE + reach; y += step) {
+        for (var x = -reach; x < NEAR_TILE + reach; x += step) {
+            let q = from0 + vec2<i32>(x, y);
+            if (any(q < vec2<i32>(0)) || any(q > hi)) { continue; }
+            let c = min(most, textureLoad(tDepth, q, 0) * uPost.coc.x + uPost.coc.y);
+            let off = vec2<f32>(max(max(-vec2<i32>(x, y), vec2<i32>(x, y) - NEAR_TILE + 1), vec2<i32>(0)));
+            if (c > widest && c + f32(step) > length(off) * times) { widest = c; }
+        }
+    }
+    return vec4<f32>(widest);
+}
+
 // What the whole lens makes of a picture taken through its middle: a point is spread over a disk of the radius its depth gives it, so a
-// pixel takes from each point round it whose disk reaches here. What lies behind it reaches no wider than it is blurred itself.
+// pixel takes from each point round it whose disk reaches here. A body in front covers as much of what is behind it as of the lens is
+// behind the body: the two are blurred apart, and one laid over the other. `ahead` is how wide such a body is spread here (fs_near).
 // The last number is how wide it is spread there, in pixels.
-fn lensBlur(px : vec2<i32>, center : vec3<f32>) -> vec4<f32> {
+fn lensBlur(px : vec2<i32>, center : vec3<f32>, ahead : f32) -> vec4<f32> {
     let hi = vec2<i32>(vec2<f32>(uPost.width, uPost.height)) - 1;
     let most = uPost.height / 40.0;
     let z = depthAt(px);
-    let own = min(most, abs(z * uPost.coc.x + uPost.coc.y));
-    // A body in front that is out of focus spreads over a sharp one: look for one round about.
-    var radius = own;
+    let focus = z * uPost.coc.x + uPost.coc.y;
+    let own = min(most, abs(focus));
+    var blurred = center;
+    var wide = own;
     var axis = vec2<f32>(1.0, 0.0);
-    for (var i = 0; i < 12; i++) {
-        let away = most * sqrt((f32(i) + 0.5) / 12.0);
-        let q = clamp(px + vec2<i32>(round(axis * away)), vec2<i32>(0), hi);
-        let tz = depthAt(q);
-        let tr = min(most, abs(tz * uPost.coc.x + uPost.coc.y));
-        if (tz < z && tr > away - 2.0) { radius = max(radius, tr); }
-        axis = vec2<f32>(-0.737369 * axis.x - 0.675490 * axis.y, 0.675490 * axis.x - 0.737369 * axis.y);
+    if (own >= 0.5) {
+        let count = clamp(i32(own * own * 1.5), 8, 32);
+        var total = 1.0 / max(1.0, own * own);
+        var sum = center * total;
+        for (var i = 0; i < count; i++) {
+            let away = own * sqrt((f32(i) + 0.5) / f32(count));
+            let q = clamp(px + vec2<i32>(round(axis * away)), vec2<i32>(0), hi);
+            axis = vec2<f32>(-0.737369 * axis.x - 0.675490 * axis.y, 0.675490 * axis.x - 0.737369 * axis.y);
+            let tz = depthAt(q);
+            // Past the edge of a body out of focus the lens sees what is behind it, however sharp that is.
+            let tr = select(min(most, abs(tz * uPost.coc.x + uPost.coc.y)), own, tz > z);
+            let tap = textureLoad(tCurrent, q, 0);
+            let w = tap.a * smoothstep(away - 1.0, away + 0.5, tr) / max(1.0, tr * tr);
+            sum += tap.rgb * w;
+            total += w;
+        }
+        blurred = sum / total;
     }
-    if (radius < 0.5) { return vec4<f32>(center, radius); }
-    let count = clamp(i32(radius * radius * 1.5), 8, 32);
-    var total = 1.0 / max(1.0, own * own);
-    var sum = center * total;
-    axis = vec2<f32>(1.0, 0.0);
-    for (var i = 0; i < count; i++) {
-        let away = radius * sqrt((f32(i) + 0.5) / f32(count));
-        let q = clamp(px + vec2<i32>(round(axis * away)), vec2<i32>(0), hi);
-        let tz = depthAt(q);
-        var tr = min(most, abs(tz * uPost.coc.x + uPost.coc.y));
-        if (tz > z) { tr = min(tr, own); }
-        let tap = textureLoad(tCurrent, q, 0);
-        let w = tap.a * smoothstep(away - 1.0, away + 0.5, tr) / max(1.0, tr * tr);
-        sum += tap.rgb * w;
-        total += w;
-        axis = vec2<f32>(-0.737369 * axis.x - 0.675490 * axis.y, 0.675490 * axis.x - 0.737369 * axis.y);
+    if (ahead > max(0.75, 1.2 * max(focus, 0.0))) {
+        let count = clamp(i32(ahead * ahead * 1.5), 8, 48);
+        let share = ahead * ahead / f32(count); // of the disk, a point's part, where a disk one pixel wide is 1
+        var over = vec3<f32>(0.0);
+        var covers = 0.0;
+        axis = vec2<f32>(1.0, 0.0);
+        for (var i = 0; i < count; i++) {
+            let away = ahead * sqrt((f32(i) + 0.5) / f32(count));
+            let q = clamp(px + vec2<i32>(round(axis * away)), vec2<i32>(0), hi);
+            axis = vec2<f32>(-0.737369 * axis.x - 0.675490 * axis.y, 0.675490 * axis.x - 0.737369 * axis.y);
+            let tr = min(most, depthAt(q) * uPost.coc.x + uPost.coc.y);
+            let front = smoothstep(0.15, 0.4, (tr - focus) / max(tr, 2.0));
+            if (front <= 0.0 || tr <= 0.0) { continue; }
+            let w = front * share * smoothstep(away - 1.0, away + 0.5, tr) / max(1.0, tr * tr);
+            over += textureLoad(tCurrent, q, 0).rgb * w;
+            covers += w;
+        }
+        if (covers > 0.0) {
+            blurred = mix(blurred, over / covers, min(covers, 1.0));
+            wide = max(wide, ahead);
+        }
     }
-    return vec4<f32>(sum / total, radius);
+    return vec4<f32>(blurred, wide);
 }
-
+// The widest body in front at a pixel of the picture.
+fn aheadAt(px : vec2<i32>) -> f32 {
+    let q = px * vec2<i32>(textureDimensions(tDepth)) / vec2<i32>(vec2<f32>(uPost.width, uPost.height)) / NEAR_TILE;
+    return textureLoad(tLens, min(q, vec2<i32>(textureDimensions(tLens)) - 1), 0).r;
+}
 // For a picture larger than its depth: the blur at each point of the depth. Where it is wide nothing finer is to be seen.
 @fragment
 fn fs_lens(in : VsOut) -> @location(0) vec4<f32> {
     let px = vec2<i32>(in.uv * vec2<f32>(uPost.width, uPost.height));
-    return lensBlur(px, textureLoad(tCurrent, px, 0).rgb);
+    return lensBlur(px, textureLoad(tCurrent, px, 0).rgb, aheadAt(px));
 }
 
 // That at a pixel of the picture, and where it is narrow the blur of the pixel itself.
@@ -123,7 +168,7 @@ fn lensAt(px : vec2<i32>, uv : vec2<f32>, center : vec3<f32>) -> vec3<f32> {
     let here = textureLoad(tLens, min(vec2<i32>(uv * size), hi), 0).a;
     if (here < 0.5) { return center; }
     var own = center;
-    if (here < LENS_WIDE + 1.0) { own = lensBlur(px, center).rgb; }
+    if (here < LENS_WIDE + 1.0) { own = lensBlur(px, center, here).rgb; }
     if (here < LENS_WIDE) { return own; }
     let at = uv * size - 0.5;
     let c = vec2<i32>(floor(at));
@@ -235,7 +280,7 @@ fn fs_tonemap(in : VsOut) -> @location(0) vec4<f32> {
 
     if (uPost.coc.w > 0.5 && uPost.coc.x != 0.0 && hdrSample.a > 0.99) {
         if (uPost.coc.w > 1.5) { hdr = lensAt(px, in.uv, hdrSample.rgb) * expMult; }
-        else { hdr = lensBlur(px, hdrSample.rgb).rgb * expMult; }
+        else { hdr = lensBlur(px, hdrSample.rgb, aheadAt(px)).rgb * expMult; }
     }
 
     // Compact reconstruction filter for the raster box samples. Accumulate

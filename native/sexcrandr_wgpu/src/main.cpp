@@ -708,6 +708,7 @@ class Playing {
         const auto width = uint32_t(std::lround(float(mWidth) / rs.larger)), height = uint32_t(std::lround(float(mHeight) / rs.larger));
         rs.larger = float(mHeight) / float(height);
         if (grown(width, rs.larger) != mWidth) rs.larger = 1.0f; // no such whole size
+        rs.film = true;
         const bool half = rs.larger > 1.0f;
         const uint32_t samples = !bySoftware() ? kFinest : half ? 1 : 2;
         renderer.resize(ctx, half ? width : mWidth, half ? height : mHeight);
