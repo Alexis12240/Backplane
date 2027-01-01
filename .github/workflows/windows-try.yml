@@ -18,7 +18,7 @@ defaults:
   run: { shell: bash }
 jobs:
   # `parts-from`: `run ID`, a run whose built programs are used again, the window's built anew over them (`run ID host`: the hub's); `new` builds all, with the day to make a push of it;
-  # `renderer`: the renderer alone, tried without a window, as published and with the ray tracing cores' library
+  # `renderer`: the renderer alone, tried without a window, as published and with the ray tracing cores' library (`new DAY LETTER rays`: the folder with that)
   parts:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -28,9 +28,9 @@ jobs:
         with: { persist-credentials: false }
       - id: r
         run: |
-          read -r how id crate _ < test/windows/try/parts-from
+          read -r how id crate cores < test/windows/try/parts-from
           if [ "$how" = run ]; then crates="[\"$([ "$crate" = host ] && echo host || echo gpui)\"]"; else id=; crates='["host","gpui"]'; fi
-          rays='["0"]'; if [ "$how" = renderer ]; then rays='["0","1"]' crates='[]'; fi
+          rays='["0"]'; if [ "$how" = renderer ]; then rays='["0","1"]' crates='[]'; fi; if [ "$cores" = rays ]; then rays='["1"]'; fi
           { echo "run=$id"; echo "crates=$crates"; echo "rays=$rays"; } >> "$GITHUB_OUTPUT"
   renderer:
     needs: parts
@@ -90,7 +90,7 @@ jobs:
           choco install kicad -y --no-progress | tail -2
           cp -r out app; scripts/windows-redist.sh app; cp app/msvcp140.dll app/sexcrandr-venv/Scripts/; rm -rf app/sexcrandr-py; cp -r deploy/sexcrandr app/sexcrandr-py
           git clone -q --depth 1 --branch 10.0.0 --filter=blob:none --sparse https://gitlab.com/kicad/code/kicad.git kc; git -C kc sparse-checkout set demos/pic_programmer
-          app/sexcrandr-venv/Scripts/python.exe -I -X utf8 test/windows/models/start.py app kc/demos/pic_programmer/pic_programmer.kicad_pcb "$(ls "/c/Program Files/KiCad"/*/bin/kicad-cli.exe | tail -1)"
+          [ "${{ needs.parts.outputs.crates }}" = '[]' ] || app/sexcrandr-venv/Scripts/python.exe -I -X utf8 test/windows/models/start.py app kc/demos/pic_programmer/pic_programmer.kicad_pcb "$(ls "/c/Program Files/KiCad"/*/bin/kicad-cli.exe | tail -1)"
       - name: lit LEDs, moving, traced and in a film, with each shader compiler
         id: lights
         if: ${{ !cancelled() }}
@@ -102,8 +102,20 @@ jobs:
           $py -I -X utf8 test/windows/models/lights.py app "$scene" test/windows/models/leds/map.json lights && r=0 || r=$?
           for f in lights/*.jpg; do echo "PIC ${{ matrix.rays }}-$(basename "$f" .jpg)"; base64 "$f"; echo PICEND; done
           exit $r
+      - name: the renderer by itself, to lay over a folder that a person has, and its films timed, small
+        if: matrix.rays == '1' && needs.parts.outputs.crates == '[]'
+        run: |
+          m=SexyBoard-Motor; mkdir -p $m/app; for f in out/*; do [ "$(basename "$f")" = sexcrandr-venv ] || cp -r "$f" $m/app/; done
+          cp test/windows/try/medir-clips.py $m/; sed 's/$/\r/' "test/windows/try/Medir clips 4K.cmd" > "$m/Medir clips 4K.cmd"; git rev-parse HEAD > $m/VERSION.txt
+          du -sh $m; ls -la $m $m/app; ls $m/app/OpenImageDenoise_device_cuda.dll
+          mkdir -p app/demo medir; cp -r kc/demos/pic_programmer app/demo/; cp $m/medir-clips.py $m/VERSION.txt medir/
+          MEDIR_SEGUNDOS=0.1 MEDIR_TAMANO=640x360 MEDIR_LIMITE=60 timeout 600 app/sexcrandr-venv/Scripts/python.exe -I -X utf8 medir/medir-clips.py "$(cygpath -w "$PWD/app")"
+          grep -q "NO SALIO" medir/resultado-clips-4k.txt && exit 1 || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with: { name: "${{ matrix.rays == '1' && 'renderer-rays' || 'part-renderer' }}", path: out, retention-days: 3 }
+        if: matrix.rays == '1' && needs.parts.outputs.crates == '[]'
+        with: { name: SexyBoard-Motor, path: SexyBoard-Motor, retention-days: 14 }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: "${{ matrix.rays == '1' && needs.parts.outputs.crates == '[]' && 'renderer-rays' || 'part-renderer' }}", path: out, retention-days: 3 }
   programs:
     needs: parts
     if: needs.parts.outputs.crates != '[]'
@@ -157,14 +169,16 @@ jobs:
           # KiCad's own demo board, at its release tag
           git clone -q --depth 1 --branch 10.0.0 --filter=blob:none --sparse https://gitlab.com/kicad/code/kicad.git kc; git -C kc sparse-checkout set demos/pic_programmer
           mkdir -p $d/demo; cp -r kc/demos/pic_programmer $d/demo/; cp -r test/windows/try/{seed.py,power.json,destellador,destellador.json,boton,boton.json} $d/demo/
-          for f in "Probar Backplane.cmd" LEEME.txt; do sed 's/$/\r/' "test/windows/try/$f" > "SexyBoard-Windows/$f"; done   # Windows' line ends
+          cp test/windows/try/medir-clips.py SexyBoard-Windows/
+          for f in "Probar Backplane.cmd" "Medir clips 4K.cmd" LEEME.txt; do sed 's/$/\r/' "test/windows/try/$f" > "SexyBoard-Windows/$f"; done   # Windows' line ends
+          if [ "${{ contains(needs.parts.outputs.rays, '1') }}" = true ]; then   # another way in, should a card draw wrong with its ray tracing cores
+            sed 's/^start /set "SEXCRANDR_RAYS=0"\n&/; s/^rem .*/rem Igual que "Probar Backplane", pero SexyRendr no usa los nucleos de trazado de la tarjeta RTX. Es para cuando el 3D se ve raro o se cierra./' "test/windows/try/Probar Backplane.cmd" | sed 's/$/\r/' > "SexyBoard-Windows/Probar sin nucleos RTX.cmd"
+          fi
           git rev-parse HEAD > SexyBoard-Windows/VERSION.txt
           du -sh SexyBoard-Windows; ls -la $d
       - name: KiCad, as the person has it
         run: |
           choco install kicad -y --no-progress | tail -3; ls "/c/Program Files/KiCad"
-          from=$(grep -oE 'const FROM: &str = "[^"]+"' native/host/src/kicad/install.rs | cut -d'"' -f2); cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 -o k.zip "https://$from/releases/download/backplane-kicad-v10.99.0-bp.10/backplane-kicad-windows-x86_64-10.99.0-bp.10.zip" && 7z x -y -obp10 k.zip > /dev/null; rm -f k.zip; ls bp10/*; find bp10 -iname "*ngspice*" | head
       - name: it opens
         id: opens
         run: |

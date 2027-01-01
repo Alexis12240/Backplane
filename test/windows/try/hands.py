@@ -6,12 +6,12 @@ import sys
 import time
 from pathlib import Path
 
-from PIL import ImageGrab
+from PIL import ImageChops, ImageGrab, ImageStat
 
 log, shots = Path(sys.argv[1]), Path(sys.argv[2])
 user = ctypes.windll.user32
 user.SetProcessDPIAware()
-SLOW = 9  # s the renderer may take to answer without a graphics card
+SLOW = 25  # s the renderer may take to answer without a graphics card
 
 
 def said():
@@ -50,6 +50,16 @@ def wait(ok, limit=SLOW):
     return False
 
 
+def settle(limit=60, still=12):
+    """Waits for the picture to be drawn in full: nothing in it changes for `still` seconds."""
+    was, since, end = None, time.monotonic(), time.monotonic() + limit
+    while time.monotonic() < end and time.monotonic() - since < still:
+        now = ImageGrab.grab().convert("L").crop((840, 140, 1430, 880))
+        if was is None or max(ImageStat.Stat(ImageChops.difference(now, was)).extrema[0]) > 12:
+            was, since = now, time.monotonic()
+        time.sleep(1)
+
+
 def press(n, x, y):
     """The button down on part `n`, looked for about (x, y). Where it was found, still held."""
     for dx, dy in ((0, 0), (0, 10), (0, -10), (12, 0), (-12, 0), (0, 22), (0, -22)):
@@ -68,7 +78,7 @@ def press(n, x, y):
 print("starts:", [x for x in said() if x["event"] == "power_live"][-1:], flush=True)
 button = press(0, 915, 422)
 if button:
-    time.sleep(3)
+    settle()
     shot("5h-1-boton-oprimido")
     up()
     print("let go:", wait(lambda: sets()[-1] == (0, 0.0)), flush=True)
@@ -78,9 +88,10 @@ if button:
     print("a quick click:", sets()[was:], flush=True)
 # the dial answers only when it is moved
 was = len(sets())
-to(1087, 390), down(), time.sleep(2)
+to(1087, 390), down(), time.sleep(12)
 for i in range(1, 11):
     to(1087 - 8 * i, 390)
+    time.sleep(0.5)
 wait(lambda: len(sets()) > was)
 time.sleep(1)
 shot("5h-2-potenciometro")
@@ -91,7 +102,7 @@ plug = press(2, 926, 508)
 up()
 time.sleep(4)
 if plug and button:
-    to(*button), down(), time.sleep(4)
+    to(*button), down(), settle()
     shot("5h-3-sin-conector")
     up()
     time.sleep(1)

@@ -7520,6 +7520,7 @@ sexcrandr.saved = 保存しました
 sexcrandr.studio = スタジオ
 sexcrandr.starting = SexyRendr のシーンの準備を開始しています…
 sexcrandr.failed = SexyRendr を起動できませんでした
+sexcrandr.newer = KiCad {board} で保存されたため、ここの KiCad {kicad} では読めません
 sexcrandr.ready = スタジオウィンドウの準備ができました
 sexcrandr.step = ステップ {step}/{total} · {seconds} 秒
 sexcrandr.open = SexyRendr のフォトリアル 3D スタジオで基板を開く

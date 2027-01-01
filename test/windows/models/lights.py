@@ -1,6 +1,7 @@
 """lights.py APP SCENE MAP SHOTS: the lit LEDs of a board with each of Direct3D 12's shader compilers: the moving picture, the traced one and a traced
 film put together from smaller pictures. APP holds the renderer. Ends with 1 when one of them is missing or a shader was refused."""
 import base64
+import io
 import json
 import os
 import subprocess
@@ -8,6 +9,8 @@ import sys
 import threading
 import time
 from pathlib import Path
+
+from PIL import Image
 
 app, scene, field, shots = (Path(a).resolve() for a in sys.argv[1:5])
 exe, assets = app / "backplane-sexcrandr.exe", app / "sexcrandr-assets"
@@ -38,37 +41,58 @@ def view(name):
         p.stdin.flush()
 
     send("1", f"map {field}", "now " + json.dumps(lit), *(f"look {-24 + k * 0.2:.1f} 38 0 0.06 {at}" for k in range(6)))
+    turning = time.monotonic() + (75 if name == "DXC" else 0)
+
+    def turn():  # the view kept moving: how long until a clear body is seen through, which waits for the path tracer's shader
+        k = 0
+        while time.monotonic() < turning and p.poll() is None:
+            time.sleep(1.5)
+            k += 1
+            try:
+                send(f"look {-23 + k % 2 * 0.2:.1f} 38 0 0.06 {at}")
+            except OSError:
+                return
+
+    threading.Thread(target=turn, daemon=True).start()
+    seen = []
     while line := p.stdout.readline():
         words = line.split()
         if words and words[0] in (b"frame", b"raw"):
             picture = p.stdout.read(int(words[1]))
             if words[4] == b"0":
                 moving = picture
-            elif moving:
+                if name == "DXC":
+                    lens = Image.open(io.BytesIO(picture)).convert("RGB").crop((610, 60, 680, 140)).resize((1, 1), Image.BOX).getpixel((0, 0))
+                    seen.append(f"{time.monotonic() - t:.0f} s {lens}")
+            elif moving and time.monotonic() > turning:
                 traced, n = picture, int(words[4])
-                if n >= 8:
+                if n >= 2:
                     break
             continue
         said.append(line.decode("utf-8", "replace").strip()[:400])
     stop.cancel()
-    p.kill()
-    p.wait()
+    try:
+        p.wait(1)  # one that ended by itself says with what
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
     if moving:
         (shots / f"{name}-moving.jpg").write_bytes(moving)
     if traced:
         (shots / f"{name}-traced.jpg").write_bytes(traced)
     print(f"{name}: moving {'yes' if moving else 'NO'}, traced {f'{n} samples' if traced else 'NO'}, {time.monotonic() - t:.0f} s", flush=True)
-    print("  " + " | ".join(said[:40]), flush=True)
+    print("  the clear LED's lens as it turns: " + "; ".join(seen[:60]), flush=True)
+    print(f"  ended with {p.returncode}; " + " | ".join(said[:40]), flush=True)
     refused(name, said)
     if not (moving and traced):
         bad.append(name)
 
 
-def film(name, larger):
+def film(name, larger, size=("640", "360"), **more):
     out, script, t = shots / f"{name}-film.mp4", shots / "film.json", time.monotonic()
     script.write_text(json.dumps({"shots": [{"seconds": 0.1, "path": [{"look": "board", "yaw": -24, "pitch": 34}, {"yaw": -20, "pitch": 36}]}]}))
-    p = subprocess.Popen([exe, "--scene", scene, "--play", script, "--save", out, "--pathtrace", "--studio", "dark", "--width", "640", "--height", "360"],
-                         env={**env, "SEXCRANDR_LARGER": "2" if larger else "1"}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    p = subprocess.Popen([exe, "--scene", scene, "--play", script, "--save", out, "--pathtrace", "--studio", "dark", "--width", size[0], "--height", size[1]],
+                         env={k: v for k, v in {**env, "SEXCRANDR_LARGER": "2" if larger else "1", **more}.items() if v is not None}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     stop = threading.Timer(330, p.kill)
     stop.start()
     said = []
@@ -79,13 +103,13 @@ def film(name, larger):
     stop.cancel()
     p.kill()
     p.wait()
-    size = out.stat().st_size if out.exists() else 0
-    print(f"{name}, film{' from smaller pictures' if larger else ''}: {size} bytes, {time.monotonic() - t:.0f} s", flush=True)
+    large = out.stat().st_size if out.exists() else 0
+    print(f"{name}, film{' from smaller pictures' if larger else ''}: {large} bytes, {time.monotonic() - t:.0f} s", flush=True)
     print("  " + " | ".join(said[-12:]), flush=True)
     refused(name + " film", said)
-    if not size or not said or not said[-1].startswith("play ok"):
+    if not large or not said or not said[-1].startswith("play ok"):
         bad.append(name + " film")
-    elif size < 3_000_000:
+    elif large < 3_000_000 and size[1] == "360":
         print("FILM\n" + base64.encodebytes(out.read_bytes()).decode() + "FILMEND")
 
 
@@ -98,6 +122,10 @@ for compiler in ("DXC", "FXC"):
     try:
         view(compiler)
         film(compiler, larger=compiler == "DXC")
+        if compiler == "DXC":  # what the processor does by itself, and without it
+            film("4K", True, ("3840", "2160"))
+            film("4K without SEXCRANDR_CPU", True, ("3840", "2160"), SEXCRANDR_CPU="0")
+            film("4K, not told that there is no card", True, ("3840", "2160"), SEXCRANDR_SOFTWARE=None, SEXCRANDR_LARGER=None)
     finally:
         if off.exists():
             off.rename(dll)

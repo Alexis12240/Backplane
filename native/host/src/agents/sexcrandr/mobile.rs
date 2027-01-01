@@ -201,7 +201,7 @@ pub(crate) async fn call(hub: &Arc<Hub>, client: u64, p: &Value) -> Result<Value
                 }
                 Err(e) => {
                     eprintln!("SexyRendr capture failed: {e:#}");
-                    json!({"phase":"failed"})
+                    json!({"phase":"failed","why":super::runtime::Newer::said(&e)})
                 }
             };
             *job.state.lock().unwrap() = state;

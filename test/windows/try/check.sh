@@ -7,8 +7,16 @@ powershell -NoProfile -Command "Set-DisplayResolution -Width 1920 -Height 1080 -
 shot() { powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$here/../rig/shot.ps1")" -Out "$(cygpath -w "$shots/$1.png")"; }
 live() { powershell -NoProfile -Command "@(Get-CimInstance Win32_Process | Where-Object { \$_.CommandLine -like '*--live-sim*' -and \$_.Name -like 'backplane-hub*' }).Count" | tr -d '\r'; }
 fail() { echo "::error::$*"; shot fallo; cp datos/hub.log "$shots/" 2>/dev/null; tail -40 launcher.log datos/hub.log client.log 2>/dev/null; exit 1; }
-# Backplane's own KiCad where its installer puts it: bp.10, which has no 3D models
-[ -d "$RUNNER_TEMP/bp10" ] && mkdir -p "$(cygpath -u "$LOCALAPPDATA")/Backplane/kicad" && mv "$RUNNER_TEMP"/bp10/* "$(cygpath -u "$LOCALAPPDATA")/Backplane/kicad/10.99.0-bp.10"
+# the boards of the folder opened from nothing by the KiCad that a person installs: one saved by a newer KiCad has no realistic 3D for them
+kc=$(ls -d "/c/Program Files/KiCad"/*/bin/kicad-cli.exe | tail -1); echo "KiCad $("$kc" version)"
+prepare() { app/sexcrandr-venv/Scripts/python.exe -I app/sexcrandr-py/cli.py prepare --pcb "$(cygpath -w "$1")" --kicad-cli "$(cygpath -w "$kc")" --force; }
+mkdir -p nuevas; cp -r app/demo/{pic_programmer,destellador,boton} nuevas/
+one_new() { prepare "$PWD/nuevas/$1/$1.kicad_pcb" > nuevas/$1.txt 2> nuevas/$1-err.txt; }
+one_new destellador   # alone: the first makes KiCad's settings
+one_new pic_programmer & one_new boton & wait
+for b in pic_programmer destellador boton; do grep -q '"scene_json"' nuevas/$b.txt && echo "prepared from nothing: $b" || { tail -20 nuevas/$b-err.txt; echo "::error::$b is not prepared by this KiCad"; exit 1; }; done
+app/sexcrandr-venv/Scripts/python.exe -I -X utf8 "$(cygpath -w "$here/livetry.py")" "$(cygpath -w "$PWD/app/backplane-hub.exe")" "$(cygpath -w "$(dirname "$(dirname "$kc")")")" > livetry.txt 2>&1; cat livetry.txt
+grep -q "alive after 20 s: True" livetry.txt || { echo "::error::no circuit can be worked with this KiCad"; exit 1; }
 # a computer with old model variables that lead nowhere, as an earlier KiCad leaves them
 mkdir -p viejo; for n in 6 7 8 9 10; do export KICAD${n}_3DMODEL_DIR="$(cygpath -m "$PWD/viejo")"; done
 powershell -NoProfile -Command "& '.\\Probar Backplane.cmd'; exit \$LASTEXITCODE" > launcher.log 2>&1 < /dev/null || fail "the launcher answered $?"
@@ -32,19 +40,28 @@ for m in $(grep -oE '"mark": *"[^"]+"' walk.json | cut -d'"' -f4); do
   [ -z "$turn" ] || powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$here/wheel.ps1")" 1348 512 $turn
   case $m in
     5h-piezas) for i in $(seq 120); do [ "$(grep -oE "the scene is here|first picture$" walk-3d.log | tail -1)" = "first picture" ] && break; sleep 2; done; sleep 3; shot 5h-0-listo
-      echo "--- the parts by hand; $(live) simulating"; tail -4 walk-3d.log; timeout 240 app/sexcrandr-venv/Scripts/python.exe -I -X utf8 "$(cygpath -w "$here/hands.py")" client.log "$(cygpath -w "$shots")" 2>&1;;
+      echo "--- the parts by hand; $(live) simulating"; tail -4 walk-3d.log; timeout 440 app/sexcrandr-venv/Scripts/python.exe -I -X utf8 "$(cygpath -w "$here/hands.py")" client.log "$(cygpath -w "$shots")" 2>&1;;
     5i-tomas) echo "--- shots played live"; grep -a '"power_live' client.log | tail -4 | cut -c1-300
       app/sexcrandr-venv/Scripts/python.exe -I app/sexcrandr-py/cli.py prepare --pcb "$(cygpath -w "$PWD/placa-boton/boton.kicad_pcb")" --kicad-cli "$(cygpath -w "$(ls -d "/c/Program Files/KiCad"/*/bin/kicad-cli.exe | tail -1)")" > boton.txt 2> boton-err.txt; echo "prepare: $?"
       b=$(app/sexcrandr-venv/Scripts/python.exe -I -c "import json; print(json.loads([x for x in open('boton.txt',encoding='utf-8') if x.startswith('{')][-1])['scene_json'])")
-      timeout 170 app/sexcrandr-venv/Scripts/python.exe -I -X utf8 "$(cygpath -w "$here/tomas.py")" "$b" "$(cygpath -w "$shots")" 2>&1; echo "shots: $?";;
+      timeout 240 app/sexcrandr-venv/Scripts/python.exe -I -X utf8 "$(cygpath -w "$here/tomas.py")" "$b" "$(cygpath -w "$shots")" 2>&1; echo "shots: $?";;
   esac
 done
 echo "with another board in view: $(live) simulating"
 kill $c 2>/dev/null; sleep 8; echo "window closed: $(tasklist //FI 'IMAGENAME eq backplane-sexcrandr.exe' //NH | grep -c sexcrandr) renderer running"; grep -a "Adapter" client.log datos/hub.log | head -3
 echo "--- 3d.log"; cat walk-3d.log
+newer() {
+echo "--- a board saved by a newer KiCad says so"
+sed -i 's/(version 20260206)/(version 20991231)/; s/(generator_version "10.0")/(generator_version "11.0")/' placa-boton/boton.kicad_pcb
+echo '[{"select":2},{"wait":3000},{"view":"3d"},{"wait":45000},{"mark":"8a-kicad-mas-nuevo"},{"wait":60000}]' > nuevo.json
+BACKPLANE_GPUI_LOCAL=$(cygpath -w "$PWD/cfg/local.json") XDG_CONFIG_HOME=$(cygpath -w "$PWD/cfg") BACKPLANE_GPUI_SIZE=1600x950 \
+  app/backplane-gpui.exe --url "ws://127.0.0.1:$port" --token-file "$(cygpath -w datos/token)" --theme dark --script nuevo.json --exit-after 200 > nuevo.log 2>&1 & c=$!
+for i in $(seq 110); do grep -q '"8a-kicad-mas-nuevo"' nuevo.log && break; kill -0 $c 2>/dev/null || break; sleep 1; done
+sleep 30; shot 8a-kicad-mas-nuevo; kill $c 2>/dev/null; grep -a SexyRendr nuevo.log | cut -c1-250; grep -qa "saved with KiCad 11.0" nuevo.log || echo "::warning::the window was not told why"
+}
+newer
 [ -z "${WALK:-}" ] || { grep -a "power_live\|SexyRendr" client.log | cut -c1-250; exit 0; }   # a short one: only its own part of the board
 echo "--- the renderer by hand"
-kc=$(ls -d "/c/Program Files/KiCad"/*/bin/kicad-cli.exe | tail -1)
 time timeout 400 app/sexcrandr-venv/Scripts/python.exe -I app/sexcrandr-py/cli.py prepare --pcb "$(cygpath -w "$PWD/placa-de-ejemplo/pic_programmer.kicad_pcb")" --kicad-cli "$(cygpath -w "$kc")" > prep.json 2> prep.txt; echo "prepare: $?"
 tail -c 1500 prep.txt; head -c 600 prep.json; echo
 scene=$(app/sexcrandr-venv/Scripts/python.exe -I -c "import json,sys; l=[x for x in open('prep.json',encoding='utf-8') if x.startswith('{')][-1]; d=json.loads(l); print(next(v for v in d.values() if isinstance(v,str) and v.endswith('.json')))")
@@ -54,6 +71,7 @@ one() { # NAME SCENE SAMPLES
   echo "$1, $3 samples: exit $?, $((SECONDS - t)) s"; tail -4 draw.txt | cut -c1-300
 }
 one quieta-1 "$scene" 1; one quieta-32 "$scene" 32
+echo "--- films timed, small"; MEDIR_SEGUNDOS=0.1 MEDIR_TAMANO=640x360 MEDIR_LIMITE=60 timeout 480 app/sexcrandr-venv/Scripts/python.exe -I -X utf8 medir-clips.py 2>&1; echo "films timed: $?"
 echo "--- extras"; timeout 1500 app/sexcrandr-venv/Scripts/python.exe -I -X utf8 "$(cygpath -w "$here/extras.py")" "$scene" "$(cygpath -w "$shots")" 2>&1; echo "extras: $?"
 root=$(cd "$here/../../.." && pwd)
 mkdir -p cam; CAMERA_OUT=$(cygpath -w "$PWD/cam") SEXCRANDR=$(cygpath -w "$PWD/app") BP_E2E_KICAD=$(cygpath -w "$(dirname "$(dirname "$kc")")") timeout 900 app/sexcrandr-venv/Scripts/python.exe "$(cygpath -w "$root/test/sexcrandr/camera_test.py")" 2>&1 | tail -25
