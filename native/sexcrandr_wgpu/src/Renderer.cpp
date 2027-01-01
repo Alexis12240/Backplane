@@ -1512,6 +1512,11 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
         jx = static_cast<float>((halton(static_cast<int>(offset), 2) - 0.5) * (2.0 / mWidth));
         jy = static_cast<float>((halton(static_cast<int>(offset), 3) - 0.5) * (2.0 / mHeight));
     }
+    if (rs.surfaces) { // the same in each picture, or its outlines would shimmer: a square turned, its middle in the pixel's
+        constexpr float kAt[4][2] = {{-0.125f, -0.375f}, {0.375f, -0.125f}, {-0.375f, 0.125f}, {0.125f, 0.375f}};
+        jx = kAt[(sampleIdx - 1) % 4][0] * 2.0f / float(mWidth);
+        jy = kAt[(sampleIdx - 1) % 4][1] * 2.0f / float(mHeight);
+    }
     const float focusDist = std::max(0.01f, (cam.autoFocus
         ? computeAutofocusDistance(cam, rs, mWidth, mHeight) : cam.focusDistanceM) + cam.focusOffsetMm * 0.001f);
     const float lensRadiusM = lensRadius(cam, focalMm, focusDist);
@@ -1955,6 +1960,16 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
     mCutMax = rs.clipMax;
     if (cut) drawCutDepth(ctx, enc);
     lap("surfaces");
+    if (rs.surfaces) {
+        WGPUCommandBuffer part = wgpuCommandEncoderFinish(enc, nullptr);
+        wgpuQueueSubmit(ctx.queue, 1, &part);
+        wgpuCommandBufferRelease(part);
+        wgpuCommandEncoderRelease(enc);
+        mTracedView = {invVp, steady * Mat4::lookAt(baseEye, cam.targetOffset, up), sampleIdx, {}, inverseMat4(model), {}};
+        mGlares = rs.bloomAmount > 0.001f;
+        mGlareExposure = rs.exposure;
+        return;
+    }
 
     // --- Pass 3: Stage 2 GPU Compute Path Tracer / RT GI OR Stage 1 Deferred Lighting ---
     bool byHand = false;
@@ -2475,7 +2490,7 @@ bool DeferredRenderer::renderTraced(const WgpuContext& ctx, const CameraState& c
         mClean.height = mHeight;
     }
     resetAccumulation();
-    rs.together = mSteady.may(ctx);
+    rs.together = mSteady.may(ctx, rs.larger > 1.0f);
     for (uint32_t i = 1; i <= samples; ++i) renderSample(ctx, cam, rs, mHeadlessOut.view, i == samples);
     if (rs.together) {
         const auto began = std::chrono::steady_clock::now();
@@ -2498,6 +2513,35 @@ bool DeferredRenderer::renderTraced(const WgpuContext& ctx, const CameraState& c
     static const bool timed = std::getenv("SEXCRANDR_PROFILE") != nullptr;
     if (timed) std::cout << "pass clean " << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count() << std::endl;
     showLarger(ctx, mPastTraced, mClean, "fs_traced", rs.larger);
+    return true;
+}
+
+void DeferredRenderer::keepKey(const WgpuContext& ctx) {
+    mBetween.keep(ctx, mPastTraced.picture(), mGBufDepth, mTracedView);
+}
+
+bool DeferredRenderer::renderBetween(const WgpuContext& ctx, const CameraState& cam, RenderSettings rs, float along) {
+    constexpr int kTimes = 4; // for outlines without steps
+    if (!mBetween.ready()) return false;
+    rs.pathtrace = rs.useOidn = rs.onward = rs.surfaces = true;
+    rs.realtime = rs.rtIndirect = false;
+    resetAccumulation();
+    if (mSum.width != mWidth || mSum.height != mHeight || !mSum.view) {
+        mSum.release();
+        mSum = ctx.createRenderTarget(mWidth, mHeight, WGPUTextureFormat_RGBA16Float, 0, "between");
+    }
+    static const bool timed_ = std::getenv("SEXCRANDR_PROFILE") != nullptr;
+    auto began = std::chrono::steady_clock::now();
+    for (int i = 0; i < kTimes; ++i) {
+        renderSample(ctx, cam, rs, mHeadlessOut.view, i == kTimes - 1);
+        if (timed_) began = std::chrono::steady_clock::now();
+        mBetween.add(ctx, mShaderDir, mClampSampler, mGBufDepth, mGBufRT[0], mTracedView, along, i == 0, 1.0f / float(kTimes), mSum);
+        if (timed_) {
+            wgpuDevicePoll(ctx.device, true, nullptr);
+            std::cout << "pass between " << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count() << std::endl;
+        }
+    }
+    showLarger(ctx, mPastShown, mSum, "fs_traced", 1.0f);
     return true;
 }
 
@@ -2613,6 +2657,9 @@ void DeferredRenderer::shutdown() {
     mPastLarger.release();
     mPastTraced.release();
     mSteady.release();
+    mBetween.release();
+    mPastShown.release();
+    mSum.release();
     mClean.release();
     mAbove.release();
     if (mAboveUbo) { wgpuBufferRelease(mAboveUbo); mAboveUbo = nullptr; }

@@ -28,7 +28,7 @@ class Steady {
     // Whether it is done: the clean picture is in `to`, RGBA16Float and up to three times as wide and high.
     bool clean(const WgpuContext& ctx, const std::filesystem::path& shaders, const Given& given, const GpuTexture& to);
     // Whether it may be: only a first picture tells for certain.
-    bool may(const WgpuContext& ctx);
+    bool may(const WgpuContext& ctx, bool larger); // `larger`: for a picture of more points than are traced. One of as many version 2 still does better
     void release();
 
   private:

@@ -53,7 +53,7 @@ struct Library {
     bool there = false;
 
     Library() {
-        const char* asked = std::getenv("SEXCRANDR_STEADY"); // 0: without; 1: also where there is no card
+        const char* asked = std::getenv("SEXCRANDR_STEADY"); // 0: without; 1: also where there is no card, and for a picture of the film's own size
         if (asked && *asked == '0') return;
         char* base = SDL_GetBasePath();
         if (!base) return;
@@ -278,13 +278,13 @@ struct Steady::Made {
     }
 };
 
-bool Steady::may(const WgpuContext& ctx) {
+bool Steady::may(const WgpuContext& ctx, bool larger) {
     static const char* asked = std::getenv("SEXCRANDR_STEADY");
-    return !mNot && (!ctx.software || (asked && *asked == '1')) && library().there;
+    return !mNot && ((larger && !ctx.software) || (asked && *asked == '1')) && library().there;
 }
 
 bool Steady::clean(const WgpuContext& ctx, const std::filesystem::path& shaders, const Given& g, const GpuTexture& to) {
-    if (!may(ctx)) return false;
+    if (!may(ctx, to.width > g.light->width)) return false;
     if (!mMade) mMade = std::make_unique<Made>();
     Made& m = *mMade;
     const Library& lib = library();
@@ -360,7 +360,7 @@ bool Steady::clean(const WgpuContext& ctx, const std::filesystem::path& shaders,
 }
 #else
 struct Steady::Made {};
-bool Steady::may(const WgpuContext&) { return false; }
+bool Steady::may(const WgpuContext&, bool) { return false; }
 bool Steady::clean(const WgpuContext&, const std::filesystem::path&, const Given&, const GpuTexture&) { return false; }
 #endif
 
