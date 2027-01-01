@@ -633,7 +633,8 @@ class Playing {
     bool flip() const { return mFlip; } // whether the last picture showed the back
     bool saving() const { return mMovie != nullptr; }
     float share() const { return mShots ? std::min(1.0f, mAt / mShots->seconds()) : 1.0f; }
-    static constexpr uint32_t kFinest = 4; // samples of a saved picture, which goes on from the ones before: twice as many look the same
+    // Samples of a saved picture, which goes on from the ones before: twice as many look the same. A larger one needs fewer, for its pixels are finer.
+    uint32_t finest() const { return mHeight > 1080 ? 2 : 4; }
     // A saved film is traced like a finished picture instead of drawn, `samples` new ones a picture (0: as many as suits the computer),
     // unless its script builds the board, for the tracer has it only whole.
     void live(Live&& circuit) { mLive = std::move(circuit); }
@@ -715,7 +716,7 @@ class Playing {
         if (grown(width, rs.larger) != mWidth) rs.larger = 1.0f; // no such whole size
         rs.film = true;
         const bool half = rs.larger > 1.0f;
-        const uint32_t samples = !mSparing ? kFinest : half ? 1 : 2;
+        const uint32_t samples = !mSparing ? finest() : half ? 1 : 2;
         if (half) renderer.lend(mMovie->spent());
         renderer.resize(ctx, half ? width : mWidth, half ? height : mHeight);
         if (traced) {
@@ -754,7 +755,7 @@ class Playing {
             const auto began = std::chrono::steady_clock::now();
             renderer.resetAccumulation();
             if (traced) renderer.renderTraced(ctx, cam, rs, mTrace, true, false);
-            else for (uint32_t i = 1; i <= kFinest; ++i) renderer.renderSample(ctx, cam, rs, renderer.offscreenView(), i == kFinest);
+            else for (uint32_t i = 1; i <= finest(); ++i) renderer.renderSample(ctx, cam, rs, renderer.offscreenView(), i == finest());
             renderer.readOffscreen(ctx);
             took = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
         }
