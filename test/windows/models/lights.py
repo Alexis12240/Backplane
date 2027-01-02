@@ -106,6 +106,11 @@ def film(name, larger, size=("640", "360"), traced=True, seconds=0.1, shown=Fals
         if said[-1].split()[:2] in (["play", "ok"], ["play", "failed"], ["play", "stopped"]):
             break
     stop.cancel()
+    if not said or not said[-1].startswith("play "):  # it ended by itself
+        try:
+            print(f"{name}: ended with {p.wait(5):#x}", flush=True)
+        except subprocess.TimeoutExpired:
+            pass
     p.kill()
     p.wait()
     large = out.stat().st_size if out.exists() else 0
