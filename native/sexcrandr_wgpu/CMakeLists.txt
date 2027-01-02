@@ -99,7 +99,12 @@ file(GLOB WGSL_SHADERS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.wgsl")
 foreach(SHD ${WGSL_SHADERS})
     get_filename_component(SHD_FILE "${SHD}" NAME)
     configure_file("${SHD}" "${ASSETS_DIR}/shaders/${SHD_FILE}" COPYONLY)
+    file(SHA256 "${SHD}" SHD_MARK)
+    string(APPEND SHADERS_ARE "${SHD_FILE} ${SHD_MARK} ")
 endforeach()
+# The program says so when the shaders beside it came with another one.
+string(SHA256 SHADERS_ARE "${SHADERS_ARE}")
+file(WRITE "${ASSETS_DIR}/shaders/made-with" "${SHADERS_ARE}")
 
 set(PLATFORM_SOURCES)
 if(APPLE)
@@ -232,6 +237,7 @@ target_include_directories(sexcrandr_wgpu PRIVATE
 
 target_compile_definitions(sexcrandr_wgpu PRIVATE
     SEXCRANDR_ASSETS_DIR="${ASSETS_DIR}"
+    SEXCRANDR_SHADERS_ARE="${SHADERS_ARE}"
     SEXCRANDR_SHADERS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders"
 )
 

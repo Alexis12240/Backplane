@@ -95,8 +95,8 @@ fn readTriangle(index: u32) -> BvhTri {
 @group(2) @binding(2) var<storage, read> lamps : Lamps;
 
 @group(1) @binding(0) var outHdr    : texture_storage_2d<rgba32float, write>;
-@group(1) @binding(1) var outAlbedo : texture_storage_2d<rgba32float, write>;
-@group(1) @binding(2) var outNormal : texture_storage_2d<rgba32float, write>;
+@group(1) @binding(1) var outAlbedo : texture_storage_2d<rgba16float, write>;
+@group(1) @binding(2) var outNormal : texture_storage_2d<rgba16float, write>;
 
 const PI     : f32 = 3.14159265359;
 const INV_PI : f32 = 0.31830988618;
@@ -1329,5 +1329,5 @@ fn cs_clear(@builtin(global_invocation_id) at : vec3<u32>) {
         }
     }
     if (!done) { cloud = min(1.0, cloud + clearSoFar * 0.5); }
-    textureStore(outHdr, px, vec4<f32>(clamp(light, vec3<f32>(0.0), vec3<f32>(40.0)), clamp(cloud, 0.001, 1.0)));
+    textureStore(outAlbedo, px, vec4<f32>(clamp(light, vec3<f32>(0.0), vec3<f32>(40.0)), clamp(cloud, 0.001, 1.0)));
 }

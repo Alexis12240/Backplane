@@ -14,6 +14,7 @@ public:
     static bool able();
     CpuTrace();
     ~CpuTrace();
+    void release();
     // What was read of the scene's own pictures is out of date.
     void forget();
     // Reads what the surfaces pass left (`enc` has been submitted), traces, and writes `out`: light, albedo and normal.

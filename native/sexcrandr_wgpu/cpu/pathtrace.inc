@@ -1,4 +1,4 @@
-// 14021727e7c7a1973b37750ff3aa6a944afddfb1fbb3c3815781d68e9f519821 61ff66d5393f9f3ed5591aad427094f52e1e911b099b49f9b0def2cd9d452a50 8ec260235a81d941db2b158463ee9a551b1f524d542499f1c08d0b69cad2b82d 6ef0f8cdaa94157753a74e1c760368bb62b7afda085b33c4a0191a1a234f942f
+// 14021727e7c7a1973b37750ff3aa6a944afddfb1fbb3c3815781d68e9f519821 61ff66d5393f9f3ed5591aad427094f52e1e911b099b49f9b0def2cd9d452a50 8ec260235a81d941db2b158463ee9a551b1f524d542499f1c08d0b69cad2b82d 3ec7701d5b3d1bbde720a611bbcf8d8991372d86fc26104235228be7c842bb13
 // Made by translate.py; do not change it here.
 namespace pt {
 // language: metal2.4
@@ -143,7 +143,7 @@ struct BsdfEval {
     metal::packed_float3 f;
     float pdf;
 };
-struct type_25 {
+struct type_26 {
     float inner[16];
 };
 struct Passage {
@@ -1927,7 +1927,7 @@ static metal::float3 lampNEE(
     constant _mslBufferSizes& _buffer_sizes
 ) {
     float all_1 = 0.0f;
-    type_25 share = {};
+    type_26 share = {};
     uint i_6 = 0u;
     float left_1 = {};
     uint k_3 = 0u;
@@ -3476,7 +3476,7 @@ static void cs_clear(
 , metal::texture2d<float, metal::access::sample> tBoardTopSurface 
 , metal::texture2d<float, metal::access::sample> tBoardBotSurface 
 , device Lamps const& lamps 
-, metal::texture2d<float, metal::access::write> outHdr 
+, metal::texture2d<float, metal::access::write> outAlbedo 
 , constant _mslBufferSizes& _buffer_sizes 
 ) {
     metal::float3 shadowTint = {};
@@ -3735,7 +3735,7 @@ static void cs_clear(
     }
     metal::float3 _e399 = light;
     float _e405 = cloud;
-    outHdr.write(metal::mk_float4(metal::clamp(_e399, metal::mk_float3(0.0f), metal::mk_float3(40.0f)), metal::clamp(_e405, 0.001f, 1.0f)), metal::mk_uint2(px_1));
+    outAlbedo.write(metal::mk_float4(metal::clamp(_e399, metal::mk_float3(0.0f), metal::mk_float3(40.0f)), metal::clamp(_e405, 0.001f, 1.0f)), metal::mk_uint2(px_1));
     return;
 }
 

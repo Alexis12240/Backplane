@@ -22,6 +22,7 @@ class CpuFinish {
         float taken[2];
         const float (*begun)[6];
         size_t displays;
+        bool sure = false;
     };
     struct Way { float room, shimmer, most; }; // as fs_traced and fs_larger give them
     struct Tone { float exposure, bloom, vignette, coc[2], shift[2]; }; // shift: of the depth, in its points

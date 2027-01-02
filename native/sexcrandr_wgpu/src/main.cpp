@@ -787,6 +787,8 @@ class Playing {
         const int most = asked ? std::atoi(asked) : 15;
         if (most <= 0) return -1;
         constexpr float kTurn = 0.027f; // of the distance
+        constexpr float kLook = 10.0f;  // degrees that it looks another way from where it stands: both keys have the same light then, but not the same edges
+        constexpr float kCloser = 1.1f; // times as near by the lens: a key has no more points than it was traced with
         const auto at = [&](int shot, CameraState& c) {
             Building built;
             bool flip = rs.flipBack;
@@ -809,6 +811,9 @@ class Playing {
             if (!even) break;
             const Vec3 moved = eye(c) - eye(from);
             if (std::sqrt(dot(moved, moved)) > kTurn * std::min(c.distanceM, from.distanceM)) break;
+            const Vec3 was = normalize(from.targetOffset - eye(from)), is = normalize(c.targetOffset - eye(c));
+            if (dot(was, is) < std::cos(kLook * kDeg2Rad) || std::fabs(c.rollDeg - from.rollDeg) > kLook || c.ortho != from.ortho ||
+                std::max(c.focalLengthMm, from.focalLengthMm) > kCloser * std::min(c.focalLengthMm, from.focalLengthMm)) break;
             reached = k;
         }
         return reached > key + 1 ? reached : -1;
@@ -1417,6 +1422,12 @@ int main(int argc, char** argv) {
             : (std::filesystem::is_directory(assetsDir / "shaders")
                    ? (assetsDir / "shaders")
                    : std::filesystem::path(SEXCRANDR_SHADERS_DIR));
+        if (std::ifstream mark(shadersDir / "made-with"); mark) {
+            std::string with;
+            mark >> with;
+            if (with != SEXCRANDR_SHADERS_ARE)
+                std::cerr << "[sexcrandr_wgpu] The shaders in " << shadersDir.string() << " came with another build of this program: copy its whole folder." << std::endl;
+        }
 
         SceneManifest manifest;
         if (!flagWait) manifest = loadManifest(cli.sceneJsonPath);
@@ -2217,7 +2228,7 @@ int main(int argc, char** argv) {
                     // A late picture had more samples than there was time for.
                     if (dt > 0.024f && ++playLate == 4) playSamples = 1;
                     for (uint32_t i = 1; i <= playSamples; ++i)
-                        renderer.renderSample(ctx, cam, rs, renderer.keptView(), i == playSamples);
+                        renderer.renderSample(ctx, cam, rs, renderer.keptView(ctx), i == playSamples);
                     renderer.showKept(ctx, backView, 1.0f);
                     shown();
                     continue;
@@ -2284,12 +2295,12 @@ int main(int argc, char** argv) {
                     const uint32_t samples = rs.rtIndirect ? 1 : movingSamples;
                     renderer.resetAccumulation();
                     for (uint32_t i = 1; i <= samples; ++i)
-                        renderer.renderSample(ctx, preview, rs, renderer.keptView(), i == samples);
+                        renderer.renderSample(ctx, preview, rs, renderer.keptView(ctx), i == samples);
                     wasMoving = true;
                 } else {
                     // At rest: smoother with each sample. Two or three alone would lose the single one's own filter.
                     if (renderer.sampleCount() < kRestingSamples)
-                        renderer.renderSample(ctx, preview, rs, renderer.keptView(),
+                        renderer.renderSample(ctx, preview, rs, renderer.keptView(ctx),
                                               renderer.sampleCount() + 1 >= kMovingSamples);
                     wasMoving = false;
                 }
@@ -2323,7 +2334,7 @@ int main(int argc, char** argv) {
                     if (n == 1) traceBegan = std::chrono::steady_clock::now();
                     if (sieveNow(n, targetSamples, std::chrono::duration<double, std::milli>(
                                      std::chrono::steady_clock::now() - traceBegan).count()))
-                        renderer.presentSieved(ctx, renderer.keptView());
+                        renderer.presentSieved(ctx, renderer.keptView(ctx));
                     renderer.showKept(ctx, backView, 1.0f);
                 } else {
                     // Converged (+ OIDN denoised): re-present accumulated HDR without burning GPU

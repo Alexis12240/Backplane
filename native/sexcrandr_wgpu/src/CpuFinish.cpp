@@ -184,11 +184,12 @@ void CpuFinish::join(const Light& in, const View& view, const Way& way, uint32_t
         column(0, sum[1], square[1]);
         sum[0] = sum[1]; square[0] = square[1];
         const __m128 ninth = _mm_set1_ps(1.0f / 9.0f), room = _mm_set1_ps(way.room);
+        const __m128 told = view.sure ? _mm_setr_ps(0.25f, 0.1f, 0.1f, 1.0f) : _mm_set1_ps(1.0f); // past.wgsl's TRACED_SURE
         for (int x = 0; x < w; ++x) {
             column(std::min(x + 1, w - 1), sum[2], square[2]);
             const __m128 mean = _mm_mul_ps(ninth, _mm_add_ps(sum[0], _mm_add_ps(sum[1], sum[2])));
             const __m128 sq = _mm_mul_ps(ninth, _mm_add_ps(square[0], _mm_add_ps(square[1], square[2])));
-            const __m128 wide = _mm_fmadd_ps(room, _mm_sqrt_ps(none(_mm_fnmadd_ps(mean, mean, sq))), _mm_set1_ps(way.shimmer * _mm_cvtss_f32(mean) + 0.002f));
+            const __m128 wide = _mm_fmadd_ps(room, _mm_sqrt_ps(none(_mm_fnmadd_ps(mean, mean, sq))), _mm_mul_ps(told, _mm_set1_ps(way.shimmer * _mm_cvtss_f32(mean) + 0.002f)));
             const size_t p = (size_t(y) * w + x) * 4;
             _mm_storeu_ps(&mMean[p], mean);
             _mm_storeu_ps(&mWide[p], wide);
