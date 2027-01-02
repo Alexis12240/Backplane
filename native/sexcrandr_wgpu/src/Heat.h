@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <filesystem>
 #include <map>
 #include <string>
@@ -116,6 +117,7 @@ class HeatLayer {
     float way() const { return mNow.way; }
     void setWay(float way) { mNow.way = std::min(1.0f, std::max(0.0f, way)); mFresh = false; }
     // The parts a hand works in what is shown, and what their circuit does now.
+    void setSeconds(double s) { if (warms() && !mNow.film.at.empty()) setWay(float(std::sqrt(std::max(0.0, s) / std::max(1e-6, mNow.film.at.back())))); } // as HeatFilm::seconds has it
     bool works() const { return !mNow.copper.acts.empty(); }
     bool worked(const std::string& ref) const { const auto& a = mNow.copper.acts; return std::find(a.begin(), a.end(), ref) != a.end(); }
     bool now(const Json& said) { if (!mNow.copper.now(said)) return false; mFresh = false; return true; }
