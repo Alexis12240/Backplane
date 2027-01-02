@@ -1793,6 +1793,10 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
         ptu.studio[1] = envRot;
         ptu.studio[2] = float(onward ? std::max(1, rs.looks) : 1);
         ptu.studio[3] = clear ? float(clearAt[0] + clearAt[1] * 4096u) : rs.pathtrace ? 4.0f : 2.0f;
+        if (!clear) {
+            mLooks = uint32_t(ptu.studio[2]);
+            mBounces = uint32_t(ptu.studio[3]);
+        }
         ptu.lightParams[0] = rs.keyIntensity;
         ptu.lightParams[1] = rs.envIntensity;
         ptu.lightParams[2] = isLight ? 1.0f : 0.0f;
@@ -2007,8 +2011,6 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
 #endif
     if (!byHand && useRayTracing && !clear && mWaves.ready()) {
         const WGPUBindGroup groups[3] = {mPtBG0, mPtBG1, mHeat.mapGroup(ctx)};
-        mLooks = uint32_t(ptu.studio[2]);
-        mBounces = uint32_t(ptu.studio[3]);
         mWaves.trace(ctx, enc, groups, mWidth, mHeight, mLooks, mBounces);
     } else if (!byHand && (useRayTracing || clear)) {
         WGPUComputePassEncoder cpass = wgpuCommandEncoderBeginComputePass(enc, nullptr);
