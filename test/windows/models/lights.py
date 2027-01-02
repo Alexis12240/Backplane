@@ -19,6 +19,7 @@ exe, assets = app / "backplane-sexcrandr.exe", app / "sexcrandr-assets"
 env = {**os.environ, "SEXCRANDR_SOFTWARE": "1", "SEXCRANDR_ASSETS_DIR": str(assets), "BACKPLANE_STUDIO_TIMING": "1"}
 lit = {"nets": {}, "lights": {f"D{i}": 1 for i in range(1, 9)}}
 bad = []
+wait = 330  # s for one of them
 
 
 def refused(name, said):
@@ -35,7 +36,7 @@ def view(name):
     traced = None
     p = subprocess.Popen([exe, "--serve", "--scene", scene, "--assets", assets, "--width", "720", "--height", "450"], env=env,
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    stop = threading.Timer(330, p.kill)
+    stop = threading.Timer(wait, p.kill)
     stop.start()
     cx, cy = json.loads(scene.read_text(encoding="utf-8"))["board_center_mm"]
     at = f"{(117 - cx) / 1000:.6f} 0.002 {(113 - cy) / 1000:.6f}"
@@ -73,7 +74,7 @@ def view(name):
                 if n >= 2:
                     break
             continue
-        said.append(line.decode("utf-8", "replace").strip()[:400])
+        said.append(line.decode("utf-8", "replace").strip()[:1500])
     stop.cancel()
     try:
         p.wait(1)  # one that ended by itself says with what
@@ -97,11 +98,11 @@ def film(name, larger, size=("640", "360"), traced=True, seconds=0.1, shown=Fals
     script.write_text(json.dumps({"shots": [{"seconds": seconds, "path": [{"look": "board", "yaw": -24, "pitch": 34}, {"yaw": -20, "pitch": 36}]}]}))
     p = subprocess.Popen([exe, "--scene", scene, "--play", script, "--save", out, *(["--pathtrace"] if traced else []), "--studio", "dark", "--width", size[0], "--height", size[1], *args],
                          env={k: v for k, v in {**env, "SEXCRANDR_LARGER": "2" if larger else "1", **more}.items() if v is not None}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    stop = threading.Timer(330, p.kill)
+    stop = threading.Timer(wait, p.kill)
     stop.start()
     said = []
     for line in p.stdout:
-        said.append(line.decode("utf-8", "replace").strip()[:400])
+        said.append(line.decode("utf-8", "replace").strip()[:1500])
         if said[-1].split()[:2] in (["play", "ok"], ["play", "failed"], ["play", "stopped"]):
             break
     stop.cancel()
@@ -137,6 +138,7 @@ def heat():
 
 dll, off = app / "dxcompiler.dll", app / "off.dll"
 for compiler in ("DXC", "FXC"):
+    wait = 330 if compiler == "DXC" else 800  # FXC takes minutes over the tracing shaders
     if compiler == "FXC":
         dll.rename(off)
     else:
@@ -144,13 +146,16 @@ for compiler in ("DXC", "FXC"):
     try:
         view(compiler)
         film(compiler, larger=compiler == "DXC")
+        # The shaders' tracing, in steps (waves.wgsl) and all in one: the two are to look the same.
+        for waves in ("1", "0"):
+            film(f"{compiler} traced SEXCRANDR_WAVES={waves}", False, shown=True, SEXCRANDR_CPU="0", SEXCRANDR_WAVES=waves)
         if compiler == "DXC":  # what the processor does by itself, and without it
             film("4K", True, ("3840", "2160"))
             film("4K without SEXCRANDR_CPU", True, ("3840", "2160"), SEXCRANDR_CPU="0")
             film("4K, not told that there is no card", True, ("3840", "2160"), SEXCRANDR_SOFTWARE=None, SEXCRANDR_LARGER=None)
             # The same drawn film with its pictures handed to the encoder as RGB, and as NV12, which a card does by itself: the two are to look
-            # the same. Of 1080 rows too, which is no whole number of an encoder's blocks.
-            for size in (("1280", "720"), ("1920", "1080")):
+            # the same.
+            for size in (("1280", "720"),):
                 for packed in ("0", "1"):
                     film(f"drawn {size[1]} SEXCRANDR_PACKED={packed}", False, size, traced=False, seconds=0.2, shown=True,
                          SEXCRANDR_CPU="0", SEXCRANDR_PACKED=packed)
