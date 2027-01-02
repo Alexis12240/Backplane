@@ -90,10 +90,10 @@ def view(name):
         bad.append(name)
 
 
-def film(name, larger, size=("640", "360"), **more):
+def film(name, larger, size=("640", "360"), traced=True, seconds=0.1, shown=False, **more):
     out, script, t = shots / f"{name}-film.mp4", shots / "film.json", time.monotonic()
-    script.write_text(json.dumps({"shots": [{"seconds": 0.1, "path": [{"look": "board", "yaw": -24, "pitch": 34}, {"yaw": -20, "pitch": 36}]}]}))
-    p = subprocess.Popen([exe, "--scene", scene, "--play", script, "--save", out, "--pathtrace", "--studio", "dark", "--width", size[0], "--height", size[1]],
+    script.write_text(json.dumps({"shots": [{"seconds": seconds, "path": [{"look": "board", "yaw": -24, "pitch": 34}, {"yaw": -20, "pitch": 36}]}]}))
+    p = subprocess.Popen([exe, "--scene", scene, "--play", script, "--save", out, *(["--pathtrace"] if traced else []), "--studio", "dark", "--width", size[0], "--height", size[1]],
                          env={k: v for k, v in {**env, "SEXCRANDR_LARGER": "2" if larger else "1", **more}.items() if v is not None}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     stop = threading.Timer(330, p.kill)
     stop.start()
@@ -111,7 +111,7 @@ def film(name, larger, size=("640", "360"), **more):
     refused(name + " film", said)
     if not large or not said or not said[-1].startswith("play ok"):
         bad.append(name + " film")
-    elif large < 3_000_000 and size[1] == "360":
+    elif large < 3_000_000 and (shown or size[1] == "360"):
         print("FILM\n" + base64.encodebytes(out.read_bytes()).decode() + "FILMEND")
 
 
@@ -128,6 +128,12 @@ for compiler in ("DXC", "FXC"):
             film("4K", True, ("3840", "2160"))
             film("4K without SEXCRANDR_CPU", True, ("3840", "2160"), SEXCRANDR_CPU="0")
             film("4K, not told that there is no card", True, ("3840", "2160"), SEXCRANDR_SOFTWARE=None, SEXCRANDR_LARGER=None)
+            # The same drawn film with its pictures handed to the encoder as RGB, and as NV12, which a card does by itself: the two are to look
+            # the same. Of 1080 rows too, which is no whole number of an encoder's blocks.
+            for size in (("1280", "720"), ("1920", "1080")):
+                for packed in ("0", "1"):
+                    film(f"drawn {size[1]} SEXCRANDR_PACKED={packed}", False, size, traced=False, seconds=0.2, shown=True,
+                         SEXCRANDR_CPU="0", SEXCRANDR_PACKED=packed)
     finally:
         if off.exists():
             off.rename(dll)
