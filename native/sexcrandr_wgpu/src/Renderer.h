@@ -149,7 +149,7 @@ class DeferredRenderer {
 
     // The last clean picture, in the display's format. It stays up while the path tracer's
     // grain settles out of sight; `showKept` lays it over `targetView`, `much` of it (0..1).
-    WGPUTextureView keptView() const { return mKept.view; }
+    WGPUTextureView keptView(const WgpuContext& ctx);
     void showKept(const WgpuContext& ctx, WGPUTextureView targetView, float much);
 
     // Run OIDN v2.5.1 in-place on the settled accumulated HDR buffer using accumulated Albedo & Normal AOVs.
@@ -178,6 +178,7 @@ class DeferredRenderer {
         return ctx.readTextureRGBA8(mHeadlessOut.texture, mWidth, mHeight, std::move(memory));
     }
 
+    void sayLimits(const WgpuContext& ctx);
     // Keeps the last picture of renderTraced, so that ones between it and the one kept before can be made.
     void keepKey(const WgpuContext& ctx);
     void forgetKeys() { mBetween.forget(); mPastShown.forget(); }
@@ -282,16 +283,17 @@ class DeferredRenderer {
         mFinish.forget();
 #endif
     }
+    void makeClean(const WgpuContext& ctx);
+    void createSurfacePipes(const WgpuContext& ctx, WGPURenderPipeline (&pipes)[4], const char* entry, size_t targetCount);
     static void timed(const WgpuContext& ctx, WGPUCommandEncoder& enc, const char* pass); // with SEXCRANDR_PROFILE: how long since the last
     void showLarger(const WgpuContext& ctx, Past& past, const GpuTexture& light, const char* way, float larger);
-    GpuTexture mClean;     // its last picture, without its grain
+    GpuTexture mClean;     // its last picture, without its grain; and where one made of two is added up
     Past* mLargerShown = nullptr;
     float mShownLarger = 1.0f; // how many times larger than what is drawn mLarger is
     bool mCleanShown = false;
     Past::View mTracedView;
     Between mBetween;
     Past mPastShown;       // its pictures, joined one with the next as the traced ones are
-    GpuTexture mSum;       // where the one that is made is added up
     float mTaken[2]{}; // the sum of its samples' offsets
     uint32_t mTraced = 0;  // samples of it so far
     bool mJoined = false;  // whether the picture on show is joined with them
@@ -373,10 +375,10 @@ class DeferredRenderer {
     GpuTexture mGBufDepth; // Depth32Float
     GpuTexture mHdrCurrent;        // RGBA32Float (single sample lighting / path-trace output)
     GpuTexture mAccum[2];          // RGBA32Float (running HDR average ping-pong)
-    GpuTexture mAovAlbedoCur;      // RGBA32Float (Stage 2 OIDN albedo AOV current sample)
-    GpuTexture mAovNormalCur;      // RGBA32Float (Stage 2 OIDN normal AOV current sample)
-    GpuTexture mAovAlbedoAccum[2]; // RGBA32Float (Stage 2 OIDN albedo AOV running average)
-    GpuTexture mAovNormalAccum[2]; // RGBA32Float (Stage 2 OIDN normal AOV running average)
+    GpuTexture mAovAlbedoCur;      // RGBA16Float (Stage 2 OIDN albedo AOV current sample)
+    GpuTexture mAovNormalCur;      // RGBA16Float (Stage 2 OIDN normal AOV current sample)
+    GpuTexture mAovAlbedoAccum;    // RGBA16Float (Stage 2 OIDN albedo AOV running average)
+    GpuTexture mAovNormalAccum;    // RGBA16Float (Stage 2 OIDN normal AOV running average)
     GpuTexture mRtIndirect;        // RGBA16Float (placeholder)
     GpuTexture mLarger;            // the same for a traced film larger than the rest
     GpuTexture mWidest;            // and what of that is of those pixels themselves (fs_widest)
@@ -411,10 +413,8 @@ class DeferredRenderer {
 #endif
     WGPUBindGroup mPtBG0 = nullptr;
     WGPUBindGroup mPtBG1 = nullptr;
-    WGPUBindGroup mClearBG1 = nullptr;
     WGPUBindGroup mAccumBG[2] = {nullptr, nullptr};
-    WGPUBindGroup mAovAlbedoAccumBG[2] = {nullptr, nullptr};
-    WGPUBindGroup mAovNormalAccumBG[2] = {nullptr, nullptr};
+    WGPUBindGroup mGuidesBG = nullptr;
     Glare mGlare;
     float mGlareExposure = 0.0f; // of the picture last drawn
     bool mGlares = true;
@@ -426,6 +426,7 @@ class DeferredRenderer {
     // Pipelines
     WGPURenderPipeline mShadowPipe = nullptr;
     WGPURenderPipeline mGBufPipe[4]{}; // by what it draws: gbuffer.wgsl, SURFACE
+    WGPURenderPipeline mColourPipe[4]{}; // the same with nothing but its colour and depth, made for the first picture between two
     WGPURenderPipeline mCutPipe = nullptr; // made for the first cut
     WGPUBindGroup mCutBG = nullptr;        // of the targets as they are now
     void drawCutDepth(const WgpuContext& ctx, WGPUCommandEncoder enc);
@@ -440,6 +441,7 @@ class DeferredRenderer {
     WGPUComputePipeline mClearPipe = nullptr; // what is seen through clear bodies in the picture that is drawn
     bool mHasClear = false;
     WGPURenderPipeline mAccumPipe = nullptr;
+    WGPURenderPipeline mGuidesPipe = nullptr;
     WGPURenderPipeline mTonemapDisplayPipe = nullptr;
     WGPURenderPipeline mTonemapRgba8Pipe = nullptr;
 };

@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -128,10 +129,12 @@ void appendGlbFile(const std::filesystem::path& path, MeshRole defaultRole, Load
     if (cgltf_parse_file(&options, path.string().c_str(), &data) != cgltf_result_success) {
         throw std::runtime_error("cgltf_parse_file failed: " + path.string());
     }
+    const std::unique_ptr<cgltf_data, void (*)(cgltf_data*)> kept(data, cgltf_free);
     if (cgltf_load_buffers(&options, data, path.string().c_str()) != cgltf_result_success) {
-        cgltf_free(data);
         throw std::runtime_error("cgltf_load_buffers failed: " + path.string());
     }
+    // From here on what the file says of itself is believed: that its numbers lie within it, its corners exist and no piece hangs from itself.
+    if (cgltf_validate(data) != cgltf_result_success) throw std::runtime_error("damaged or cut short: " + path.string());
 
     std::unordered_map<const cgltf_image*, int> imgCache;
     std::unordered_map<const cgltf_material*, int> matMap;
@@ -249,6 +252,7 @@ void appendGlbFile(const std::filesystem::path& path, MeshRole defaultRole, Load
                 if (accTan) cgltf_accessor_read_float(accTan, vi, t, 4);
                 if (accUv) cgltf_accessor_read_float(accUv, vi, uv, 2);
 
+                for (float& v : p) if (!std::isfinite(v)) v = 0.0f; // one alone would leave the whole scene without a size
                 Vec3 wp = world.transformPoint({p[0], p[1], p[2]});
                 Vec3 wn = normalize(world.transformDir({n[0], n[1], n[2]}));
                 Vec3 wt = normalize(world.transformDir({t[0], t[1], t[2]}));
@@ -337,7 +341,6 @@ void appendGlbFile(const std::filesystem::path& path, MeshRole defaultRole, Load
         }
     }
 
-    cgltf_free(data);
 }
 
 } // namespace

@@ -267,8 +267,14 @@ fn reliefSeen(p : vec3<f32>, uv : vec2<f32>, N : vec3<f32>, across : vec3<f32>, 
     return vec4<f32>(at, mix(at, inner, side));
 }
 
+// For a picture made of two others (between.wgsl): the rest is not worked out.
 @fragment
-fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut {
+fn fs_colour(in : VsOut, @builtin(front_facing) frontFacing : bool) -> @location(0) vec4<f32> { return surfaceOf(in, frontFacing).rt0; }
+
+@fragment
+fn fs_main(in : VsOut, @builtin(front_facing) frontFacing : bool) -> GBufferOut { return surfaceOf(in, frontFacing); }
+
+fn surfaceOf(in : VsOut, frontFacing : bool) -> GBufferOut {
     let p = in.worldPos;
     let mn = uFrame.clipMin.xyz;
     let mx = uFrame.clipMax.xyz;

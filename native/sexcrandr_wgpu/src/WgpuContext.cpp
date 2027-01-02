@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -73,7 +74,7 @@ void onUncapturedError(WGPUDevice const*, WGPUErrorType type, WGPUStringView mes
               << std::string_view(message.data ? message.data : "", message.length) << "\n";
 }
 
-bool gClosing = false; // the device is being given back by this program itself
+std::atomic<bool> gClosing{false}; // the device is being given back by this program itself
 
 void onDeviceLost(WGPUDevice const*, WGPUDeviceLostReason reason, WGPUStringView message, void*, void*) {
     if (reason != WGPUDeviceLostReason_Destroyed) {
@@ -418,6 +419,7 @@ static std::vector<std::function<void()>> gKept;
 
 void WgpuContext::shutdown() {
     gClosing = true;
+    if (device) wgpuDevicePoll(device, true, nullptr); // the card may still be writing to what the denoisers let go
     {
         std::lock_guard<std::mutex> lock(gKeptLock);
         for (const auto& letGo : gKept) letGo(); // what comes after finds them empty, and begins again
@@ -789,8 +791,16 @@ std::vector<uint8_t> WgpuContext::readTextureRGBA8(WGPUTexture tex, uint32_t w, 
     return out;
 }
 
+static float fromHalf(uint16_t h) {
+    const int e = h >> 10 & 31;
+    const float m = float(h & 1023);
+    const float v = e ? std::ldexp(m + 1024.0f, e - 25) : std::ldexp(m, -24); // none here is endless
+    return h & 0x8000 ? -v : v;
+}
+
 std::vector<float> WgpuContext::readTextureRGBA32F(WGPUTexture tex, uint32_t w, uint32_t h) const {
-    const uint32_t bytesPerRow = ((w * 16) + 255u) & ~255u;
+    const bool half = wgpuTextureGetFormat(tex) == WGPUTextureFormat_RGBA16Float;
+    const uint32_t bytesPerRow = ((w * (half ? 8 : 16)) + 255u) & ~255u;
     const size_t totalBytes = static_cast<size_t>(bytesPerRow) * h;
 
     WGPUBufferDescriptor bd{};
@@ -825,7 +835,10 @@ std::vector<float> WgpuContext::readTextureRGBA32F(WGPUTexture tex, uint32_t w, 
         out.resize(static_cast<size_t>(w) * h * 4);
         const auto* mapped = static_cast<const uint8_t*>(wgpuBufferGetConstMappedRange(staging, 0, totalBytes));
         for (uint32_t y = 0; y < h; ++y) {
-            std::memcpy(&out[static_cast<size_t>(y) * w * 4], &mapped[static_cast<size_t>(y) * bytesPerRow], w * 16);
+            float* to = &out[static_cast<size_t>(y) * w * 4];
+            const uint8_t* row = &mapped[static_cast<size_t>(y) * bytesPerRow];
+            if (half) for (size_t i = 0; i < size_t(w) * 4; ++i) to[i] = fromHalf(reinterpret_cast<const uint16_t*>(row)[i]);
+            else std::memcpy(to, row, size_t(w) * 16);
         }
         wgpuBufferUnmap(staging);
     }
@@ -960,6 +973,23 @@ bool WgpuContext::look(const std::vector<const GpuTexture*>& at, const std::func
 #if defined(SEXCRANDR_HAS_OIDN) && defined(SEXCRANDR_RAYS) && !defined(__APPLE__)
 namespace {
 
+// Where the denoiser has the light, the albedo and the normal, one after the other: the first in whole numbers, those that guide it in halves.
+struct Grainy {
+    uint32_t row[3];
+    size_t at[3], all;
+    Grainy(uint32_t w, uint32_t h) : all(0) {
+        for (int i = 0; i < 3; ++i) {
+            row[i] = (w * (i ? 8 : 16) + 255u) & ~255u;
+            at[i] = all;
+            all += size_t(row[i]) * h;
+        }
+    }
+    void tell(oidn::FilterRef& filter, const oidn::BufferRef& in, uint32_t w, uint32_t h) const {
+        const char* names[] = {"color", "albedo", "normal"};
+        for (int i = 0; i < 3; ++i) filter.setImage(names[i], in, i ? oidn::Format::Half3 : oidn::Format::Float3, w, h, at[i], i ? 8 : 16, row[i]);
+    }
+};
+
 // The denoiser at work in the card's own memory: where the library that draws and the one that cleans are on the same card, the pictures need not
 // cross to the processor's memory and back, which for one of 4K is 900 MB.
 class OnCard {
@@ -1054,8 +1084,9 @@ class OnCard {
         const bool test = asked && *asked == '1';
         if (asked && *asked == '0') return "as SEXCRANDR_SHARED says";
         if (ctx.software && !test) return "there is no card";
-        const uint32_t row = (w * 16 + 255u) & ~255u, rowOut = (w * 8 + 255u) & ~255u;
-        const size_t one = size_t(row) * h, all = one * from.size(), clean = size_t(rowOut) * h;
+        const Grainy in(w, h);
+        const uint32_t rowOut = (w * 8 + 255u) & ~255u;
+        const size_t all = in.all, clean = size_t(rowOut) * h;
         if (w != mWidth || h != mHeight) {
             forget();
             wgpuDevicePoll(ctx.device, true, nullptr);
@@ -1107,8 +1138,7 @@ class OnCard {
         }
         if (!mFilter || quality != mQuality) {
             mFilter = mDev.newFilter("RT");
-            const char* names[] = {"color", "albedo", "normal"};
-            for (size_t i = 0; i < from.size(); ++i) mFilter.setImage(names[i], mSame, oidn::Format::Float3, w, h, one * i, 16, row);
+            in.tell(mFilter, mSame, w, h);
             mFilter.setImage("output", mSame, oidn::Format::Half3, w, h, all, 8, rowOut);
             mFilter.set("hdr", true);
             mFilter.set("cleanAux", true);
@@ -1133,7 +1163,7 @@ class OnCard {
         WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
         for (size_t i = 0; i < from.size(); ++i) {
             const auto src = picture(from[i]);
-            const auto dst = place(one * i, row);
+            const auto dst = place(in.at[i], in.row[i]);
             wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &ext);
         }
         send(ctx, enc);
@@ -1168,8 +1198,9 @@ bool WgpuContext::denoiseInto(const std::array<WGPUTexture, 3>& from, WGPUTextur
     [[maybe_unused]] static const bool seen = letGoAtTheEnd([] { onCard.forget(); });
     if (onCard.clean(*this, from, to, w, h, quality)) return true;
 #endif
-    const uint32_t row = (w * 16 + 255u) & ~255u, rowOut = (w * 8 + 255u) & ~255u;
-    const size_t one = static_cast<size_t>(row) * h, all = one * from.size(), clean = static_cast<size_t>(rowOut) * h;
+    const Grainy in(w, h);
+    const uint32_t rowOut = (w * 8 + 255u) & ~255u;
+    const size_t all = in.all, clean = static_cast<size_t>(rowOut) * h;
     if (mGrainyBytes != all) {
         if (mGrainy) wgpuBufferRelease(mGrainy);
         WGPUBufferDescriptor bd{};
@@ -1186,7 +1217,7 @@ bool WgpuContext::denoiseInto(const std::array<WGPUTexture, 3>& from, WGPUTextur
         src.aspect = WGPUTextureAspect_All;
         WGPUTexelCopyBufferInfo dst{};
         dst.buffer = mGrainy;
-        dst.layout = {one * i, row, h};
+        dst.layout = {in.at[i], in.row[i], h};
         wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &ext);
     }
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
@@ -1228,8 +1259,7 @@ bool WgpuContext::denoiseInto(const std::array<WGPUTexture, 3>& from, WGPUTextur
             for (size_t i = 6; i < clean; i += 8) k.clean[i + 1] = 0x3c; // opaque: the denoiser leaves the fourth number as it is
             k.out.write(0, clean, k.clean.data());
             k.filter = k.dev.newFilter("RT");
-            const char* names[] = {"color", "albedo", "normal"};
-            for (size_t i = 0; i < 3; ++i) k.filter.setImage(names[i], k.in, oidn::Format::Float3, w, h, one * i, 16, row);
+            in.tell(k.filter, k.in, w, h);
             k.filter.setImage("output", k.out, oidn::Format::Half3, w, h, 0, 8, rowOut);
             k.filter.set("hdr", true);
             k.filter.set("cleanAux", true);

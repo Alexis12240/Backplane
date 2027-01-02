@@ -283,10 +283,16 @@ mod shared {
             mapped_at_creation: false,
         };
         let (id, failed) = context.create_buffer_from_hal::<hal::vulkan::Api>(buffer, device.id, &desc, None);
-        *handle = out;
         if let Some(why) = failed {
             eprintln!("[shared] {why:?}");
+            context.buffer_drop(id);
+            #[cfg(windows)]
+            drop(<std::os::windows::io::OwnedHandle as std::os::windows::io::FromRawHandle>::from_raw_handle(out as _));
+            #[cfg(not(windows))]
+            drop(<std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(out as i32));
+            return std::ptr::null();
         }
+        *handle = out;
         Arc::into_raw(Arc::new(WGPUBufferImpl {
             context: context.clone(),
             id,

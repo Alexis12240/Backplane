@@ -38,7 +38,12 @@ static void fillTables() {
         metal::kSrgb[i] = v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
     }
 }
-CpuTrace::~CpuTrace() { if (mPart->moving) wgpuBufferRelease(mPart->moving); }
+CpuTrace::~CpuTrace() { release(); }
+void CpuTrace::release() {
+    if (mPart->moving) wgpuBufferRelease(mPart->moving);
+    mPart->moving = nullptr;
+    mPart->movingBytes = 0;
+}
 void CpuTrace::forget() { mPart->tree.of = nullptr; mPart->pictures.clear(); mPart->held.clear(); }
 
 static const uint8_t* mapped(const WgpuContext& ctx, WGPUBuffer buffer, size_t bytes) {
@@ -162,9 +167,17 @@ bool CpuTrace::trace(const WgpuContext& ctx, const std::vector<Buffer>& buffers,
         WGPUTexelCopyTextureInfo to{};
         to.texture = out[i]->texture; to.aspect = WGPUTextureAspect_All;
         WGPUTexelCopyBufferLayout layout{};
-        layout.bytesPerRow = width * 16; layout.rowsPerImage = height;
+        size_t bytes = p.out[i].size();
+        if (out[i]->format == WGPUTextureFormat_RGBA16Float) { // in its own place: what is written is behind what is read
+            bytes /= 2;
+            const auto* whole = reinterpret_cast<const float*>(p.out[i].data());
+            auto* half = reinterpret_cast<__m128i*>(p.out[i].data());
+            for (size_t at = 0; at < size_t(width) * height; ++at) _mm_storel_epi64(
+                reinterpret_cast<__m128i*>(reinterpret_cast<uint8_t*>(half) + at * 8), _mm_cvtps_ph(_mm_loadu_ps(whole + at * 4), 0));
+        }
+        layout.bytesPerRow = uint32_t(bytes / height); layout.rowsPerImage = height;
         WGPUExtent3D size{width, height, 1};
-        wgpuQueueWriteTexture(ctx.queue, &to, p.out[i].data(), p.out[i].size(), &layout, &size);
+        wgpuQueueWriteTexture(ctx.queue, &to, p.out[i].data(), bytes, &layout, &size);
     }
     const auto t3 = std::chrono::steady_clock::now();
     if (std::getenv("SEXCRANDR_PROFILE")) {

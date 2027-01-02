@@ -59,7 +59,9 @@ fn lightAt(tex : texture_2d<f32>, at : vec2<f32>) -> vec3<f32> {
     return max(sum / (w12.x * w12.y + w12.x * (w0.y + w3.y) + w12.y * (w0.x + w3.x)), vec3<f32>(0.0));
 }
 
-struct Plane { at : vec3<f32>, up : vec3<f32>, pixel : f32, far : bool };
+struct Plane { at : vec3<f32>, up : vec3<f32>, pixel : f32, far : bool, alone : bool };
+
+fn on(p : Plane, v : vec3<f32>) -> bool { return abs(dot(v, p.up)) < 1.5 * p.pixel && dot(v, v) < 400.0 * p.pixel * p.pixel; }
 
 // The flat piece that a pixel shows, by the depths round about it: of each two that face each other the one that is less far off.
 fn planeOf(px : vec2<i32>) -> Plane {
@@ -75,12 +77,14 @@ fn planeOf(px : vec2<i32>) -> Plane {
     let y = select(t, b, dot(b, b) < dot(t, t));
     let n = cross(x, y);
     p.up = n / max(length(n), 1e-20);
+    p.alone = !p.far && on(p, l) && on(p, r) && on(p, t) && on(p, b); // with the four next to it
     return p;
 }
 
-struct Seen { light : vec3<f32>, much : f32, whole : bool };
+struct Seen { light : vec3<f32>, much : f32 };
 
-// What a key shows of a place. Whole: nothing else is near it there, whose light would have run into it.
+// (One way out at its end: with others before the second loop, Mesa's own renderer never comes to it.)
+// What a key shows of a place: for much where nothing else is near it there, whose light would have run into it.
 fn seenIn(k : i32, light : texture_2d<f32>, depth : texture_depth_2d, p : Plane) -> Seen {
     var s : Seen;
     let clip = u.keys[k].now * vec4<f32>(p.at, 1.0);
@@ -89,31 +93,49 @@ fn seenIn(k : i32, light : texture_2d<f32>, depth : texture_depth_2d, p : Plane)
     if (any(at < vec2<f32>(0.0)) || any(at > u.size)) { return s; }
     // Its light is kept at the pixels' middles, and what they show by the depth that is nearest to there.
     let mid = vec2<i32>(floor(at));
-    var all_ = true;
+    let first = vec2<i32>(floor(vec2<f32>(mid) + 0.5 + u.keys[k].off)) - mid;
+    // From one pixel to the next the way back to the world differs by a column.
+    let step = vec2<f32>(2.0, -2.0) / u.size;
+    let right = u.keys[k].back[0] * step.x;
+    let down = u.keys[k].back[1] * step.y;
+    let corner = u.keys[k].back * vec4<f32>((vec2<f32>(mid + first) + 0.5) * step + vec2<f32>(-1.0, 1.0), 0.0, 1.0);
+    var which = 0u; // those that show it, a bit for each
+    var none = 0u;  // and those out of the picture
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
+            let bit = 1u << u32(3 * y + x + 4);
             let l = mid + vec2<i32>(x, y);
-            let middle = vec2<f32>(l) + 0.5;
-            let q = vec2<i32>(floor(middle + u.keys[k].off));
-            if (any(min(l, q) < vec2<i32>(0)) || any(max(l, q) > hi())) { continue; }
-            let d = textureLoad(depth, q, 0);
-            var same = (d >= 0.99999) == p.far;
-            if (same && !p.far) {
-                let v = place(u.keys[k].back, vec2<f32>(q) + 0.5, d) - p.at;
-                same = abs(dot(v, p.up)) < 1.5 * p.pixel && dot(v, v) < 400.0 * p.pixel * p.pixel;
+            let q = l + first;
+            if (any(min(l, q) < vec2<i32>(0)) || any(max(l, q) > hi())) {
+                none |= bit;
+            } else {
+                let d = textureLoad(depth, q, 0);
+                var same = (d >= 0.99999) == p.far;
+                if (same && !p.far) {
+                    let v = corner + right * f32(x) + down * f32(y) + u.keys[k].back[2] * d;
+                    same = on(p, v.xyz / v.w - p.at);
+                }
+                if (same) { which |= bit; }
             }
-            if (!same) { all_ = false; continue; }
-            // One at a time, where not all will do.
-            let w = exp(-2.0 * dot(middle - at, middle - at));
-            s.light += textureLoad(light, l, 0).rgb * w;
-            s.much += w;
         }
     }
-    if (s.much <= 0.0) { return s; }
-    s.light /= s.much;
-    s.whole = all_;
-    if (all_) { s.light = lightAt(light, at); }
-    s.much = select(0.02 * min(s.much, 1.0), 1.0, all_) * u.keys[k].much;
+    if (which != 0u && (which | none) == 511u) {
+        s.light = lightAt(light, at);
+        s.much = u.keys[k].much;
+    } else if (which != 0u) {
+        // One at a time, where not all will do.
+        for (var i = 0; i < 9; i++) {
+            if ((which & (1u << u32(i))) != 0u) {
+                let l = mid + vec2<i32>(i % 3, i / 3) - 1;
+                let away = vec2<f32>(l) + 0.5 - at;
+                let w = exp(-2.0 * dot(away, away));
+                s.light += textureLoad(light, l, 0).rgb * w;
+                s.much += w;
+            }
+        }
+        s.light /= s.much;
+        s.much = 0.02 * min(s.much, 1.0) * u.keys[k].much;
+    }
     return s;
 }
 
@@ -128,17 +150,16 @@ fn fs_main(@builtin(position) at : vec4<f32>) -> @location(0) vec4<f32> {
     let px = vec2<i32>(at.xy);
     var p = planeOf(px);
     // Away from its edges a surface is looked up at the pixel's own middle: what is printed on it stays as sharp as it was.
-    var alone = !p.far;
-    for (var i = 0; i < 9 && alone; i++) {
-        let v = here(px + vec2<i32>(i % 3, i / 3) - 1) - p.at;
-        alone = abs(dot(v, p.up)) < 1.5 * p.pixel && dot(v, v) < 400.0 * p.pixel * p.pixel;
-    }
+    var alone = p.alone;
+    for (var i = 0; i < 4 && alone; i++) { alone = on(p, here(px + vec2<i32>(i % 2, i / 2) * 2 - 1) - p.at); }
     if (alone) {
         let eye_ = place(u.steady, at.xy, 0.0);
         let to = place(u.steady, at.xy, 0.9) - eye_;
-        let on = dot(to, p.up);
-        let moved = eye_ + to * (dot(p.at - eye_, p.up) / on) - p.at;
-        if (abs(on) > 0.02 * length(to) && dot(moved, moved) < 400.0 * p.pixel * p.pixel) { p.at += moved; }
+        let down = dot(to, p.up);
+        if (abs(down) > 0.02 * length(to)) {
+            let moved = eye_ + to * (dot(p.at - eye_, p.up) / down) - p.at;
+            if (dot(moved, moved) < 400.0 * p.pixel * p.pixel) { p.at += moved; }
+        }
     }
     var light = both(p);
     if (light.w < 1e-4) {

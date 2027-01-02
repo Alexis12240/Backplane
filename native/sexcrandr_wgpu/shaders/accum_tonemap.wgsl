@@ -202,6 +202,14 @@ fn lensAt(px : vec2<i32>, uv : vec2<f32>, center : vec3<f32>) -> vec3<f32> {
     return own * (1.0 - wide.a) + wide.rgb;
 }
 
+// What the denoiser is told of the surfaces: the average is the blending's.
+struct Guides { @location(0) albedo : vec4<f32>, @location(1) normal : vec4<f32> };
+@fragment
+fn fs_guides(@builtin(position) at : vec4<f32>) -> Guides {
+    let px = vec2<i32>(at.xy);
+    return Guides(textureLoad(tCurrent, px, 0), textureLoad(tHistory, px, 0));
+}
+
 // Pass A: Running HDR average (writes RGBA32Float accumulation target)
 @fragment
 fn fs_accum(in : VsOut) -> @location(0) vec4<f32> {
