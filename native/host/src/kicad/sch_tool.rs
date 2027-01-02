@@ -4,6 +4,7 @@
 //! (KiCad's netlist against what is expected) and `render` (the sheet and each block as PNGs). `plan_apply` is expanded here into
 //! ordinary ops (clear, add, set, ipc) that run in the call's one commit, refused while the plan has findings.
 use super::sch_audit as au;
+use super::sch_auto;
 use super::sch_plan::{self as sp, Plan};
 use super::sch_sym::{self as ss, Libs, U};
 use crate::hub::Hub;
@@ -42,7 +43,7 @@ pub fn load_expect(v: &Value) -> Result<Option<Vec<(String, Vec<String>)>>, Stri
 }
 
 /// What `plan_check` and `plan_apply` take besides the plan.
-const CHECK_ARGS: &[&str] = &["plan", "expect", "partial", "max", "layout", "nets"];
+const CHECK_ARGS: &[&str] = &["plan", "expect", "partial", "max", "layout", "nets", "drawn"];
 const APPLY_ARGS: &[&str] = &["plan", "expect", "force", "clear"];
 /// The plan of a `plan_check` / `plan_apply` op: `plan` (inline, or its file), or the op itself without the op's own keys. A key the op
 /// does not take is refused by name, never dropped.
@@ -55,6 +56,13 @@ fn plan_of(v: &Value, verb: &str, args: &[&str]) -> Result<Value, String> {
     load_plan(&v["plan"])
 }
 
+/// A plan whose blocks leave the drawing to the hub (sch_auto.rs), drawn: the plan, its netlist, and the pins on no net. Any other plan
+/// comes back as it is.
+fn drawn(data: Value, expect: Option<Vec<(String, Vec<String>)>>, libs: &Libs) -> Result<(Value, Option<Vec<(String, Vec<String>)>>, Value), Vec<String>> {
+    if !sch_auto::wants(&data) { return Ok((data, expect, Value::Null)) }
+    sch_auto::complete(&data, expect.as_deref(), libs).map(|(d, e, free)| (d, Some(e), free))
+}
+
 /// The plan's findings, in the plan's own units (block-local where the blocks carry their content).
 fn plan_report(plan: &Plan, f: &[au::Finding], max: usize) -> Value {
     let f: Vec<au::Finding> = f.iter().map(|x| au::Finding { message: sp::to_units(&x.message, plan), ..x.clone() }).collect();
@@ -65,6 +73,7 @@ fn plan_report(plan: &Plan, f: &[au::Finding], max: usize) -> Value {
 pub fn plan_check(libs: &Libs, v: &Value) -> Result<Value, String> {
     let data = plan_of(v, "plan_check", CHECK_ARGS)?;
     let expect = load_expect(&v["expect"])?; let partial = v["partial"].as_bool() == Some(true);
+    let (data, expect, free) = match drawn(data, expect, libs) { Ok(x) => x, Err(e) => return Ok(json!({"clean": false, "errors": e, "summary": format!("{} to put right in the parts or the netlist: nothing was drawn", e.len())})) };
     let mut plan = Plan::new(&data, libs, false);
     let (f, nets) = sp::findings(&mut plan, expect.as_deref(), partial);
     let hard = f.iter().filter(|x| !x.advice).count();
@@ -74,6 +83,8 @@ pub fn plan_check(libs: &Libs, v: &Value) -> Result<Value, String> {
     out["stats"] = json!({"parts": parts, "power_symbols": plan.powers.len(), "wire_segments": plan.m.wires.len(), "labels": plan.m.labels.len(), "no_connects": plan.m.noconn.len(), "blocks": plan.blocks.len(), "junctions": plan.m.junctions.len(),
         "paper": plan.paper, "sheet_units": [(plan.m.page.0 / U).round(), (plan.m.page.1 / U).round()]});
     if !plan.rows.is_null() { out["rows"] = plan.rows.clone() }
+    if free.as_object().is_some_and(|o| !o.is_empty()) { out["unconnected"] = free }
+    if v["drawn"].as_bool() == Some(true) { out["plan"] = data.clone() }
     if v["layout"].as_bool() == Some(true) { let u = |v: f64| (v / U).round() as i64; out["blocks"] = json!(plan.local.iter().map(|(b, _, _, t)| json!({"title": t, "box": [u(b.x0), u(b.y0), u(b.x1), u(b.y1)], "size": [u(b.x1 - b.x0), u(b.y1 - b.y0)]})).collect::<Vec<_>>()) }
     if v["nets"].as_bool() == Some(true) { out["nets"] = json!(nets.iter().filter(|(n, ps)| ps.len() > 1 || !au::auto_name(n)).map(|(n, ps)| format!("{n}: {}", ps.join(" "))).collect::<Vec<_>>()) }
     out["summary"] = json!(if hard > 0 { format!("{hard} finding(s){}: fix the plan and check again", if f.len() > hard { format!(" and {} advice", f.len() - hard) } else { String::new() }) }
@@ -85,9 +96,10 @@ pub fn plan_check(libs: &Libs, v: &Value) -> Result<Value, String> {
 /// `plan_apply` turned into the ops that draw the plan: the old drawing cleared first (`clear`, default true, when the sheet has
 /// anything on it), page and title block set when the file is not being created (`create` then carries them). Refused, with the
 /// findings, while the plan has any (`force: true` draws it anyway). Answers the ops and the settings a `create: true` takes.
-pub fn plan_apply(libs: &Libs, v: &Value, existing: Option<&[u8]>) -> Result<(Vec<Value>, Value), Value> {
+pub fn plan_apply(libs: &Libs, v: &Value, existing: Option<&[u8]>) -> Result<(Vec<Value>, Value, Value), Value> {
     let data = plan_of(v, "plan_apply", APPLY_ARGS).map_err(|e| json!({"error": e}))?;
     let expect = load_expect(&v["expect"]).map_err(|e| json!({"error": e}))?;
+    let (data, expect, free) = drawn(data, expect, libs).map_err(|e| json!({"error": format!("NOT APPLIED, nothing was changed. {} to put right in the parts or the netlist, then send it again", e.len()), "errors": e}))?;
     let mut plan = Plan::new(&data, libs, false);
     let (f, _) = sp::findings(&mut plan, expect.as_deref(), false);
     let hard: Vec<au::Finding> = f.into_iter().filter(|x| !x.advice).collect();
@@ -108,7 +120,7 @@ pub fn plan_apply(libs: &Libs, v: &Value, existing: Option<&[u8]>) -> Result<(Ve
         ops.push(json!({"title_block": tb}));
     }
     ops.extend(sp::ops(&plan));
-    Ok((ops, settings))
+    Ok((ops, settings, free))
 }
 fn today() -> String {
     let d = (crate::hub::now_ms() / 86_400_000) as i64;
@@ -251,6 +263,8 @@ fn on_sheet(mut op: Value, sheet: &str) -> Value {
     op
 }
 
+/// Where `expand` leaves the pins a drawn plan connects to nothing, for the answer.
+pub const UNCONNECTED: &str = "plan_unconnected";
 /// The call's arguments with each `plan_apply` replaced by its ops, every one of them on `sheet` (`target_sheet` of the call's path:
 /// the sheet `existing`, the text of that path, was read from); a `create: true` takes the plan's paper and title block.
 pub fn expand(a: &Value, libs: &Libs, existing: Option<&[u8]>, sheet: &str) -> Result<Value, Value> {
@@ -260,7 +274,8 @@ pub fn expand(a: &Value, libs: &Libs, existing: Option<&[u8]>, sheet: &str) -> R
         if let Some(k) = op.as_object().unwrap().keys().find(|k| *k != "plan_apply") {
             return Err(json!({"error":format!("Unexpected key `{k}` beside plan_apply. The call path selects the sheet.")}))
         }
-        let (ops, settings) = plan_apply(libs, v, existing)?;
+        let (ops, settings, free) = plan_apply(libs, v, existing)?;
+        if free.as_object().is_some_and(|o| !o.is_empty()) { out[UNCONNECTED] = free }
         if a["create"] == json!(true) { out["create"] = settings }
         new_ops.extend(ops.into_iter().map(|o| on_sheet(o, sheet)));
     }

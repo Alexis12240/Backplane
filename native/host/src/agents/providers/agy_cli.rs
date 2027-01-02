@@ -21,7 +21,8 @@ use std::path::{Path, PathBuf};
 pub const MCP_NAME: &str = "backplane";
 /// The stdio command agy starts for the `backplane` server: the hub's bridge when a Backplane turn started it, nothing otherwise.
 pub const MCP_SH: &str = "[ -n \"$BACKPLANE_MCP_URL\" ] && [ -x \"$BACKPLANE_HUB_EXE\" ] && exec \"$BACKPLANE_HUB_EXE\" --mcp-stdio; exit 0";
-pub fn mcp_entry() -> Value { json!({"command": "sh", "args": ["-c", MCP_SH]}) }
+/// `timeoutSeconds`: agy gives up on a call after 180 s by default, which a whole board's routing on a slow machine reaches.
+pub fn mcp_entry() -> Value { json!({"command": "sh", "args": ["-c", MCP_SH], "timeoutSeconds": 900}) }
 pub const PCBPARTS_NAME: &str = "pcbparts";
 /// The `pcbparts` entry Backplane keeps: a remote server, in the form `agy mcp add pcbparts <url>` writes.
 pub fn pcbparts_entry() -> Value { json!({"serverUrl": crate::mcpx::gen::PCBPARTS}) }
@@ -348,8 +349,18 @@ fn tool_row(id: &str, info: &Value, name: &str) -> Value { ev("item.completed", 
 /// The rows of the steps agy holds back (agy_live.rs), as `line` makes them.
 pub fn beat(s: &mut St, quiet: std::time::Duration) -> Vec<Value> { s.live.beat(&s.session, !s.open_tools.is_empty(), quiet).iter().map(|x| tool_row(&tool_id(s, x.idx), &x.info, &x.name)).collect() }
 
+/// `BACKPLANE_AGY_LOG=<file>`, for measuring: agy's own lines are kept there, one JSON value each. They carry the tokens of every step, where
+/// the event log has the turn's sum.
+fn log(o: &Value) {
+    use std::io::Write;
+    static TO: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+    let Some(p) = TO.get_or_init(|| std::env::var_os("BACKPLANE_AGY_LOG").filter(|p| !p.is_empty())) else { return };
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) { let _ = writeln!(f, "{o}"); }
+}
+
 /// One stdout line from agy, as Codex shapes.
 pub fn line(s: &mut St, o: &Value) -> Vec<Value> {
+    log(o);
     let mut out = vec![];
     if let Value::String(l) = o { let l = l.trim(); if l.starts_with("error:") { s.last_err = l.trim_start_matches("error:").trim().to_string() } return out }
     match gs(o, "event") {

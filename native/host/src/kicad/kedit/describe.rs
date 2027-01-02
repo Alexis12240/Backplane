@@ -130,7 +130,7 @@ pub const OPS: &[OpDoc] = &[
         .notes(&["What commands and fields exist: kicad_ipc {describe: \"\"} (the index), {describe: \"GetItems\"} (a command's fields and enum values). Never read the binaries for this."]),
     OpDoc::new("place_board", "layout", On::Board, Mode::Commit, "Default whole-board placement with model-guided Rust bp-placement. Keeps sides, locked parts and fixed anchors.", "guidance object")
         .top(&[k("dry_run", "true returns proposed moves without editing or saving")], true)
-        .arg(&[k("at", "anchors this call puts in place: map ref to [x, y] or [x, y, degrees], e.g. connectors and key ICs"),
+        .arg(&[k("at", "anchors this call puts in place: map ref to \"left\" | \"right\" | \"top\" | \"bottom\" (at that board edge, a connector's mouth or an antenna facing out; [\"left\", 12] for 12 mm along it), [x, y] or [x, y, degrees]"),
             k("fixed", "refs that already stand where they belong. Give at, fixed or both"),
             k("decaps", "map capacitor pad to supply pin on its net, e.g. C1.1 to U1.4 (2 mm target)"),
             k("near", "list of [pad, pad, target mm, weight] on the same net"),
@@ -138,8 +138,8 @@ pub const OPS: &[OpDoc] = &[
             k("power", "list of power component refs"), k("nets", "map net name to [width mm, weight]"),
             k("clearance", "extra courtyard gap in mm"), k("keepouts", "list of [[x0,y0],[x1,y1]] rectangles in board mm on both sides"),
             k("clusters", "map group name to {parts: [refs], zone?: [[x0,y0],[x1,y1]], hard_zone?: bool}")], true)
-        .ex(&[r#"{"place_board":{"at":{"J1":[103,110,270],"U1":[120,112]},"decaps":{"C1.1":"U1.4"},"near":[["L1.1","U1.2",2,3]]}}"#])
-        .notes(&["Use layout-placement to plan functional groups and pin access. Send every anchor, link and keepout in one call, alone, on an unrouted board before pours. Not happy with it: send it again with other anchors or links, not part by part.",
+        .ex(&[r#"{"place_board":{"at":{"J1":"left","U1":[120,112]},"decaps":{"C1.1":"U1.4"},"near":[["L1.1","U1.2",2,3]]}}"#])
+        .notes(&["Use layout-placement to plan functional groups and pin access. Send every anchor, link and keepout in one op, on an unrouted board before pours; it may follow create and import_netlist in one call (the board is saved between them). Not happy with it: send it again with other anchors or links, not part by part.",
             "Provide the anchors and at least one electrical link or functional cluster. Use REF.PAD for every pin. The answer gives decap_mm (each capacitor to its pin) and past_target (links longer than asked)."]),
     OpDoc::new("netclass", "board_setup", On::Both, Mode::Immediate, "Add or change a net class (merged) and the net patterns assigned to it.", "{name, ...}")
         .arg(&[req("name", "the class"), k("priority", "integer priority (preserved from existing class when omitted)"), k("clearance", "mm"), k("track_width", "mm"), k("diff_pair_width", "mm"), k("diff_pair_gap", "mm"), k("diff_pair_via_gap", "mm"), k("via_diameter", "mm (with via_drill)"), k("via_drill", "mm (with via_diameter)"), k("patterns", "[\"/USB_D*\", ...] net name patterns put in the class")], true)
@@ -203,14 +203,14 @@ pub const OPS: &[OpDoc] = &[
 
 /// Ops answered by the schematic-capture tool (`sch_tool.rs`) before the dispatcher: documented here, run there.
 pub const CAPTURE: &[OpDoc] = &[
-    OpDoc::new("pins", "schematic", On::Schematic, Mode::Offline, "Each library symbol's pins per unit: number, name, type, side, offset from the symbol's `at`.", "\"Lib:Sym\", [...], or {symbols, rot?, mirror?, unit?, at?, mm?}")
-        .arg(&[req("symbols", "\"Lib:Sym\" or a list"), k("rot", "degrees"), en("mirror", "", &["x", "y"]), k("unit", "number"), k("at", "the symbol's place, for sheet places"), k("mm", "true: millimetres, not plan units (1.27 mm)")], false)
+    OpDoc::new("pins", "schematic", On::Schematic, Mode::Offline, "Each library symbol's pins per unit: number, name, type, side, offset from the symbol's `at`.", "\"Lib:Sym\", [...], or {symbols, brief?, rot?, mirror?, unit?, at?, mm?}")
+        .arg(&[req("symbols", "\"Lib:Sym\" or a list"), k("brief", "true: one line per symbol (pins by number and name, its footprint), and a name without its library is looked up"), k("rot", "degrees"), en("mirror", "", &["x", "y"]), k("unit", "number"), k("at", "the symbol's place, for sheet places"), k("mm", "true: millimetres, not plan units (1.27 mm)")], false)
         .ex(&[r#"{"pins": "Regulator_Linear:AMS1117-3.3"}"#]),
     OpDoc::new("localsym", "library", On::Schematic, Mode::Offline, "A project copy of a library symbol with pins retyped, entered in the project's sym-lib-table.", "{symbol, pins, nick?}")
         .arg(&[req("symbol", "\"Lib:Sym\""), req("pins", "{\"5\": \"input\"} or [\"5=input\"]"), k("nick", "the project library's name (the project folder's when left out)")], false)
         .ex(&[r#"{"localsym": {"symbol": "MCU_ST_STM32F1:STM32F103C8Tx", "pins": {"44": "input"}}}"#]),
-    OpDoc::new("plan_check", "schematic", On::Schematic, Mode::Offline, "A schematic plan laid out and checked (ERC matrix, overlaps, netlist diff) without KiCad.", "{plan, expect?, partial?, layout?, nets?, max?}")
-        .arg(&[req("plan", "the plan inline, or the absolute path of its .json (the kicad-schematic-capture skill's plan-format.md)"), k("expect", "the netlist expected: text `NAME: REF.PIN ...`, its file, or {name: [pins]}"), k("partial", "true: compare only the parts drawn"), k("layout", "bool"), k("nets", "bool"), k("max", "findings at most")], false)
+    OpDoc::new("plan_check", "schematic", On::Schematic, Mode::Offline, "A schematic plan laid out and checked (ERC matrix, overlaps, netlist diff) without KiCad.", "{plan, expect?, partial?, layout?, nets?, drawn?, max?}")
+        .arg(&[req("plan", "the plan inline, or the absolute path of its .json: {title, rev, blocks: [{title, color, parts: [{ref, lib, value, fp, mpn}]}]}. A block whose parts have no `at` is drawn for you from expect; the kicad-schematic-capture skill's plan-format.md says how to draw one yourself"), k("expect", "the netlist: text `NAME: REF.PIN ...` (pins by number or name), its file, or {name: [pins]}. Needed when the plan is drawn for you"), k("drawn", "true: answer the plan as drawn, to change by hand"), k("partial", "true: compare only the parts drawn"), k("layout", "bool"), k("nets", "bool"), k("max", "findings at most")], false)
         .ex(&[r#"{"plan_check": {"plan": "/abs/project/plan.json", "expect": "/abs/project/nets.txt"}}"#]),
     OpDoc::new("plan_apply", "schematic", On::Schematic, Mode::Commit, "Draw a checked plan on the sheet in this call (refused while plan_check finds anything).", "{plan, expect?, force?, clear?}")
         .arg(&[req("plan", "as plan_check"), k("expect", "as plan_check"), k("force", "true: draw despite findings"), k("clear", "false: keep the sheet's old drawing")], true)

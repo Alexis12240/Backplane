@@ -9,7 +9,95 @@ const GRID: f64 = 0.1;
 
 type Anchors = BTreeMap<String, Vec<f64>>;
 
-pub(super) fn guidance(op: &Value) -> Result<(Spec, Anchors), String> {
+/// A part put at a board edge by name: the edge, and how far along it (mm from its left or top end; None: shared out evenly).
+type Edges = BTreeMap<String, (usize, Option<f64>)>;
+const EDGES: [&str; 4] = ["left", "right", "top", "bottom"];
+
+/// `at`'s entries: poses as they are, and the parts that name an edge ("left", or ["left", 12]).
+fn anchors(at: &Value) -> Result<(Anchors, Edges), String> {
+    let bad = || "at is {REF: [x, y] or [x, y, degrees]} in mm on the board, or {REF: \"left\" | \"right\" | \"top\" | \"bottom\"} or {REF: [\"left\", mm along it]} for a part at an edge".to_string();
+    let (mut poses, mut edges) = (Anchors::new(), Edges::new());
+    for (name, v) in at.as_object().ok_or_else(bad)? {
+        let edge = |v: &Value| EDGES.iter().position(|e| v == e);
+        if let Some(e) = edge(v) {
+            edges.insert(name.clone(), (e, None));
+        } else if let Some(e) = edge(&v[0]) {
+            if v.as_array().map_or(0, Vec::len) != 2 || !v[1].is_number() { return Err(bad()) }
+            edges.insert(name.clone(), (e, v[1].as_f64()));
+        } else {
+            poses.insert(name.clone(), serde_json::from_value(v.clone()).map_err(|_| bad())?);
+        }
+    }
+    Ok((poses, edges))
+}
+
+/// Space kept between the edge and a part that does not open toward it, and between parts on one edge, in mm.
+const INSET: f64 = 1.5;
+
+/// Poses for the parts that name an edge. A part whose body reaches well past its pads on one side (a receptacle's mouth, a module's
+/// antenna) turns that side to the edge and stands flush with it; any other lies along the edge, a little inside.
+fn at_edges(bytes: &[u8], edges: &Edges, (a, b): (P, P)) -> Result<Anchors, String> {
+    use super::super::sexpr;
+    type Box4 = [f64; 4];
+    let grow = |bx: &mut Option<Box4>, x: f64, y: f64| { let o = bx.get_or_insert([x, y, x, y]); *o = [o[0].min(x), o[1].min(y), o[2].max(x), o[3].max(y)] };
+    let mut found: BTreeMap<String, (Box4, Box4)> = BTreeMap::new();
+    for form in sexpr::forms(bytes).ok_or("incomplete file")? {
+        if !form.starts_with(b"(footprint") { continue }
+        let x = sexpr::parse(form);
+        let Some(name) = x.all("property").find(|p| p.arg(0) == "Reference").map(|p| p.arg(1).to_string()).filter(|n| edges.contains_key(n)) else { continue };
+        let num = |s: &sexpr::Sx, i: usize| s.arg(i).parse::<f64>().unwrap_or(0.);
+        let (mut pads, mut body, mut yard) = (None, None, None);
+        for p in x.all("pad") {
+            let (at, size) = (p.get("at"), p.get("size")); let turned = (num(at, 2) - num(x.get("at"), 2)).rem_euclid(180.);
+            let (mut w, mut h) = (num(size, 0) / 2., num(size, 1) / 2.); if (45. ..135.).contains(&turned) { std::mem::swap(&mut w, &mut h) }
+            grow(&mut pads, num(at, 0) - w, num(at, 1) - h); grow(&mut pads, num(at, 0) + w, num(at, 1) + h);
+        }
+        for kind in ["fp_line", "fp_rect", "fp_poly", "fp_arc", "fp_circle"] { for g in x.all(kind) {
+            let to = match g.attr("layer") { "F.Fab" | "B.Fab" => &mut body, "F.CrtYd" | "B.CrtYd" => &mut yard, _ => continue };
+            if kind == "fp_circle" { let (c, e) = (g.get("center"), g.get("end")); let r = (num(e, 0) - num(c, 0)).hypot(num(e, 1) - num(c, 1)); grow(to, num(c, 0) - r, num(c, 1) - r); grow(to, num(c, 0) + r, num(c, 1) + r); continue }
+            for k in ["start", "mid", "end"] { let q = g.get(k); if q.name() == k { grow(to, num(q, 0), num(q, 1)) } }
+            for q in g.get("pts").all("xy") { grow(to, num(q, 0), num(q, 1)) }
+        } }
+        let body: Box4 = body.or(yard).or(pads).ok_or_else(|| format!("{name} has no body to put at an edge: give its [x, y, degrees]"))?;
+        found.insert(name, (body, pads.unwrap_or(body)));
+    }
+    let mut out = Anchors::new();
+    for edge in 0..4 {
+        let mut row = vec![];
+        for (name, (_, along)) in edges.iter().filter(|(_, e)| e.0 == edge) {
+            let (body, pads) = found.get(name).ok_or_else(|| format!("no footprint {name} on the board"))?;
+            // how far the body reaches past the pads on each side, and whether one side stands out
+            let past = [pads[0] - body[0], body[2] - pads[2], pads[1] - body[1], body[3] - pads[3]];
+            let mouth = (0..4).max_by(|i, j| past[*i].total_cmp(&past[*j])).unwrap();
+            let opens = past[mouth] - past[mouth ^ 1] > 1.2;
+            let (w, h) = (body[2] - body[0], body[3] - body[1]);
+            let face = if opens { mouth } else if w >= h { 2 } else { 0 };
+            // the turn that brings a side at the bottom to each edge (KiCad turns counter-clockwise, y down)
+            let dir: [f64; 4] = [270., 90., 180., 0.]; let turn = (dir[edge] - dir[face]).rem_euclid(360.);
+            let (sin, cos) = turn.to_radians().sin_cos(); let (sin, cos) = (sin.round(), cos.round());
+            let at = |x: f64, y: f64| (x * cos + y * sin, -x * sin + y * cos);
+            let (p, q) = (at(body[0], body[1]), at(body[2], body[3]));
+            let bx = [p.0.min(q.0), p.1.min(q.1), p.0.max(q.0), p.1.max(q.1)];
+            let inset = if opens { 0. } else { INSET };
+            row.push((name, *along, bx, inset, turn));
+        }
+        let upright = edge < 2; let (from, to) = if upright { (a.1, b.1) } else { (a.0, b.0) };
+        let span = |bx: &Box4| if upright { bx[3] - bx[1] } else { bx[2] - bx[0] };
+        // those given no place share what is left between them evenly, in the order of their names
+        let free = (to - from) - row.iter().filter(|r| r.1.is_none()).map(|r| span(&r.2)).sum::<f64>();
+        let gap = free / (row.iter().filter(|r| r.1.is_none()).count() + 1) as f64; let mut next = from + gap;
+        for (name, along, bx, inset, turn) in row {
+            let mid = match along { Some(m) => from + m, None => { let m = next + span(&bx) / 2.; next += span(&bx) + gap; m } };
+            let (x, y) = match edge { 0 => (a.0 + inset - bx[0], mid - (bx[1] + bx[3]) / 2.), 1 => (b.0 - inset - bx[2], mid - (bx[1] + bx[3]) / 2.),
+                2 => (mid - (bx[0] + bx[2]) / 2., a.1 + inset - bx[1]), _ => (mid - (bx[0] + bx[2]) / 2., b.1 - inset - bx[3]) };
+            let g = |v: f64| (v * 100.).round() / 100.;
+            out.insert(name.clone(), vec![g(x), g(y), turn]);
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn guidance(op: &Value) -> Result<(Spec, Anchors, Edges), String> {
     let doc = op_doc("place_board").unwrap();
     for k in op.as_object().ok_or("expected a place_board op")?.keys() {
         if k != doc.name && k != "dry_run" {
@@ -32,13 +120,12 @@ pub(super) fn guidance(op: &Value) -> Result<(Spec, Anchors), String> {
         }
     }
     let mut arg = arg.clone();
-    let anchors: Anchors = match arg.as_object_mut().and_then(|o| o.remove("at")) {
-        Some(at) => serde_json::from_value(at)
-            .map_err(|_| "at is {REF: [x, y] or [x, y, degrees]}, in mm on the board")?,
-        None => Anchors::new(),
+    let (anchors, edges) = match arg.as_object_mut().and_then(|o| o.remove("at")) {
+        Some(at) => anchors(&at)?,
+        None => Default::default(),
     };
     let mut s: Spec = serde_json::from_value(arg).map_err(|e| e.to_string())?;
-    s.fixed.extend(anchors.keys().cloned());
+    s.fixed.extend(anchors.keys().chain(edges.keys()).cloned());
     s.fixed.sort();
     s.fixed.dedup();
     if s.fixed.is_empty() {
@@ -54,7 +141,7 @@ pub(super) fn guidance(op: &Value) -> Result<(Spec, Anchors), String> {
                 .into(),
         );
     }
-    Ok((s, anchors))
+    Ok((s, anchors, edges))
 }
 
 struct Deadline(Instant);
@@ -81,9 +168,13 @@ struct Proposal {
 
 fn solve(
     bytes: &[u8],
-    (spec, anchors): (Spec, Anchors),
+    (spec, mut anchors, edges): (Spec, Anchors, Edges),
     deadline: Instant,
 ) -> Result<Proposal, String> {
+    if !edges.is_empty() {
+        let bounds = bp_placement::read(bytes, Spec::default())?.bounds();
+        anchors.extend(at_edges(bytes, &edges, bounds)?);
+    }
     let board = bp_placement::read_at(bytes, spec, &anchors)?;
     let was = |b: &Board| b.footprints().map(|f| (f.xy, f.angle)).collect::<Vec<_>>();
     let was = if anchors.is_empty() {
@@ -124,6 +215,12 @@ fn solve(
         "overlaps": score["overlaps"], "boundary": score["boundary"],
         "clearance_or_keepout": score["clearance_or_keepout"]
     });
+    if !edges.is_empty() {
+        // a mouth or an antenna at the edge it was put at is where it belongs
+        if let Some(out) = report["boundary"].as_array_mut() { out.retain(|n| n.as_str().is_none_or(|n| !edges.contains_key(n))) }
+        report["strict_geometry_pass"] = json!(["boundary", "overlaps", "clearance_or_keepout"].iter().all(|k| report[*k].as_array().is_some_and(Vec::is_empty)));
+        report["at"] = json!(edges.keys().map(|n| (n.clone(), json!(anchors[n]))).collect::<serde_json::Map<_, _>>());
+    }
     // Each capacitor's distance to its pin, and the links past their target, so
     // nothing has to be measured again to judge the result.
     if let Some(caps) = score["decaps"].as_object().filter(|c| !c.is_empty()) {
@@ -377,11 +474,29 @@ mod tests {
         }
     }
 
+    /// A receptacle turns its mouth to the edge it names and stands flush with it; a plain part lies along the edge, a little inside.
+    #[test]
+    fn a_part_named_to_an_edge_faces_it() {
+        let fp = |r: &str, body: &str| format!(r#"(footprint "x"(uuid "{r}")(at 60 60 90)(layer "F.Cu")(property "Reference" "{r}")
+            (fp_rect {body} (layer "F.Fab"))(pad "1" smd rect (at -1 0 90)(size 1 1)(net "V"))(pad "2" smd rect (at 1 0 90)(size 1 1)(net "V")))"#);
+        let board = format!(r#"(kicad_pcb (gr_rect (start 100 100)(end 140 130)(layer "Edge.Cuts")) {} {} {})"#,
+            fp("J1", "(start -3 -1) (end 3 5)"), fp("J2", "(start -3 -1) (end 3 1)"), fp("U1", "(start -3 -6) (end 3 1)"));
+        let at = |v: Value| { let (_, e) = anchors(&v).unwrap(); at_edges(board.as_bytes(), &e, (P(100., 100.), P(140., 130.))).unwrap() };
+        assert_eq!(at(json!({"J1": "left"}))["J1"], [105., 115., 270.]);
+        assert_eq!(at(json!({"J1": "bottom"}))["J1"], [120., 125., 0.]);
+        assert_eq!(at(json!({"U1": "right"}))["U1"], [134., 115., 270.]);
+        assert_eq!(at(json!({"J2": ["top", 10]}))["J2"], [110., 102.5, 0.]);
+        assert_eq!(at(json!({"J2": "left"}))["J2"], [102.5, 115., 90.]);
+        let two = at(json!({"J1": "left", "J2": "left"}));
+        assert!(two["J1"][1] < two["J2"][1] && two["J1"][1] > 103. && two["J2"][1] < 127., "{two:?}");
+    }
+
     /// The anchors go in with the rest: J1 moves and turns, C1 follows it.
     #[test]
     fn guided_placement_puts_the_anchors_in_place_too() {
         let a = json!({"place_board":{"at":{"J1":[5,4,90]},"fixed":["U1"],"decaps":{"C1.1":"J1.1"}}});
-        assert!(guidance(&json!({"place_board":{"at":{"J1":"left"},"decaps":{"C1.1":"J1.1"}}})).is_err());
+        assert!(guidance(&json!({"place_board":{"at":{"J1":"west"},"decaps":{"C1.1":"J1.1"}}})).is_err());
+        assert!(guidance(&json!({"place_board":{"at":{"J1":["left"]},"decaps":{"C1.1":"J1.1"}}})).is_err());
         let editor = Editor::default();
         let out = editor.run_op(a, false);
         // (the stand-in confirms two moves; three are asked for)

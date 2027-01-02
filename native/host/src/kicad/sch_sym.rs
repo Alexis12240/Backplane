@@ -179,6 +179,38 @@ impl Libs {
         let mut scored: Vec<(usize, String)> = all.into_iter().map(|n| (distance(&n.to_lowercase(), &low), n)).filter(|(d, n)| *d <= n.len().max(name.len()) / 2).collect();
         scored.sort(); scored.into_iter().take(6).map(|(_, n)| n).collect()
     }
+    /// Installed and project symbols whose name holds every word of `words`, as Library:Name: the closest first. A library before a colon
+    /// narrows it when it is there.
+    pub fn find(&self, words: &str, max: usize) -> Vec<String> {
+        let (lib, name) = words.split_once(':').unwrap_or(("", words)); let want = name.to_lowercase();
+        let toks: Vec<&str> = want.split(|c: char| !c.is_alphanumeric() && c != '.').filter(|t| !t.is_empty()).collect(); if toks.is_empty() { return vec![] }
+        let mut all: Vec<(String, String)> = vec![];
+        let file = |p: &Path, lib: String, all: &mut Vec<(String, String)>| { if let Ok(b) = std::fs::read_to_string(p) { for l in b.lines() { if let Some(n) = l.strip_prefix("\t(symbol \"").or_else(|| l.strip_prefix("  (symbol \"")).and_then(|r| r.split('"').next()) { all.push((lib.clone(), n.to_string())) } } } };
+        for (n, p) in &self.tables { if p.is_file() { file(p, n.clone(), &mut all) } }
+        for d in &self.dirs { for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            let f = e.file_name().to_string_lossy().into_owned();
+            if let Some(l) = f.strip_suffix(".kicad_sym") { file(&e.path(), l.to_string(), &mut all) }
+            else if let Some(l) = f.strip_suffix(".kicad_symdir") { all.extend(std::fs::read_dir(e.path()).into_iter().flatten().flatten().filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".kicad_sym").map(|n| (l.to_string(), n.to_string())))) }
+        } }
+        let rate = |l: &str, n: &str| -> Option<(usize, usize)> { let low = n.to_lowercase(); if !toks.iter().all(|t| low.contains(t)) { return None } Some((usize::from(low != want) + 2 * usize::from(!lib.is_empty() && !l.eq_ignore_ascii_case(lib)), n.len())) };
+        let mut hits: Vec<((usize, usize), String)> = all.iter().filter_map(|(l, n)| Some((rate(l, n)?, format!("{l}:{n}")))).collect();
+        // a part's maker writes more of the name than the library does ("SHT31-DIS-B2.5KS"): the longest name it starts with
+        if hits.is_empty() { hits = all.iter().filter(|(_, n)| n.len() > 3 && want.starts_with(&n.to_lowercase())).map(|(l, n)| ((9, 99 - n.len().min(99)), format!("{l}:{n}"))).collect() }
+        hits.sort(); hits.dedup(); hits.into_iter().take(max).map(|h| h.1).collect()
+    }
+    /// Whether the footprint `id` (Library:Name) is in the project or installed; None when its library is one this does not read (a
+    /// plugin's, or a table's). With names near it when it is not.
+    pub fn footprint(&self, id: &str) -> Option<Result<(), Vec<String>>> {
+        let (lib, name) = id.split_once(':')?; let mut names: Vec<String> = vec![]; let mut read = false;
+        let roots = self.project.iter().cloned().chain(self.dirs.iter().filter_map(|d| d.parent().map(|p| p.join("footprints"))));
+        for r in roots { let d = r.join(format!("{lib}.pretty")); if !d.is_dir() { continue } read = true;
+            if d.join(format!("{name}.kicad_mod")).is_file() { return Some(Ok(())) }
+            names.extend(std::fs::read_dir(&d).into_iter().flatten().flatten().filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".kicad_mod").map(str::to_string))) }
+        if !read { return None }
+        let low = name.to_lowercase(); let same = |n: &str| n.to_lowercase().bytes().zip(low.bytes()).take_while(|(a, b)| a == b).count();
+        let mut v: Vec<(usize, usize, String)> = names.into_iter().map(|n| (999 - same(&n).min(999), distance(&n.to_lowercase(), &low), n)).collect(); v.sort();
+        Some(Err(v.into_iter().take(5).map(|x| format!("{lib}:{}", x.2)).collect()))
+    }
 }
 
 fn distance(a: &str, b: &str) -> usize {
@@ -236,6 +268,7 @@ pub fn pins_op(libs: &Libs, v: &Value) -> Result<Value, String> {
     let only = v["unit"].as_u64().map(|u| u as u32);
     let r = |x: f64| { let q = x * k; let q = (q * 1e4).round() / 1e4; json!(if q == q.trunc() && q.abs() < 1e12 { json!(q as i64) } else { json!(q) }) };
     let mut out = vec![];
+    if v["brief"].as_bool() == Some(true) { return Ok(json!({"pins": names.iter().map(|n| brief(libs, n)).collect::<Vec<_>>()})) }
     for full in &names {
         let Some((lib, name)) = full.split_once(':') else { out.push(json!({"symbol": full, "error": "give Library:Symbol"})); continue };
         let Some(s) = libs.load(lib, name) else {
@@ -262,6 +295,24 @@ pub fn pins_op(libs: &Libs, v: &Value) -> Result<Value, String> {
     }
     Ok(json!({"pins": out, "units": if in_mm { "mm" } else { "units of 1.27 mm (50 mil)" }, "rot": rot,
         "about": if v["at"].is_array() { "sheet places" } else { "offsets from the symbol's `at`; x right, y DOWN; a hidden pin is stacked on the visible pin of the same name" }}))
+}
+
+/// A symbol in one line, as the netlist of an undrawn plan needs it: its pins by number and name, and the footprint it names. A name
+/// without its library is looked up.
+fn brief(libs: &Libs, full: &str) -> Value {
+    let get = |id: &str| id.split_once(':').and_then(|(l, n)| libs.load(l, n));
+    let near = if get(full).is_some() { vec![] } else { libs.find(full, 6) };
+    let id = if near.is_empty() { full.to_string() } else { near[0].clone() };
+    let Some(s) = get(&id) else { return json!({"symbol": full, "error": "no symbol of that name: try fewer words of it, or a generic one (Connector_Generic:Conn_01x04)"}) };
+    let mut rows: Vec<String> = vec![]; let units = s.units();
+    for u in &units { let g = s.geom(*u, 1); let mut at: Vec<(P, Vec<&LibPin>)> = vec![];
+        for p in &g.pins { match at.iter_mut().find(|a| same(a.0, p.at) && a.1[0].name == p.name) { Some(a) => a.1.push(p), None => at.push((p.at, vec![p])) } }
+        rows.extend(at.iter().map(|(_, ps)| { let n = ps.iter().map(|p| p.number.as_str()).collect::<Vec<_>>().join("/"); let p = ps[0]; let mut t = if p.name.is_empty() || p.name == "~" || p.name == n { n } else { format!("{n} {}", p.name) };
+            if let Some(k) = match p.ty.as_str() { "power_in" => Some("supply"), "power_out" => Some("supply out"), "no_connect" => Some("nc"), _ => None } { t += &format!(" ({k})") } if units.len() > 1 { t += &format!(" [{}]", (b'A' + (*u as u8).saturating_sub(1)) as char) } t })) }
+    let mut o = json!({"symbol": id, "pins": rows.join(", ")});
+    if let Some(f) = s.prop("Footprint").filter(|p| !p.value.is_empty()) { o["footprint"] = json!(f.value) }
+    if near.len() > 1 && !id.ends_with(&format!(":{}", full.rsplit(':').next().unwrap_or(full))) { o["others"] = json!(near[1..].join(", ")) }
+    o
 }
 
 /// End (exclusive) of the parenthesised form starting at `text[i]`, strings respected.
