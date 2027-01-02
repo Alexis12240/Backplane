@@ -184,7 +184,7 @@ def film(name, file, seconds, traced, **settings):
         if w[:1] == ["pass"] and len(w) == 3:
             passes.setdefault(w[1], []).append(float(w[2]))
     if passes:
-        names = {"clean": "limpiar", "trace": "trazar", "between": "armar un cuadro intermedio (4 veces)", "fetch": "traer la imagen", "write": "codificar el video"}
+        names = {"clean": "limpiar", "trace": "trazar", "between": "armar un cuadro intermedio (4 veces)", "fetch": "traer la imagen", "write": "codificar el video", "picture": "desenfoque y color"}
         say("  por etapa, en ms: " + ", ".join(f"{names.get(k, k)} {sorted(v)[len(v) // 2]:.1f}" for k, v in passes.items()))
     for which in ("Film written by", "temporal denoiser", "Denoising from picture"):
         if line := next((s for s in said if which in s), None):

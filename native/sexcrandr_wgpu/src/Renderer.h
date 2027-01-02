@@ -162,7 +162,7 @@ class DeferredRenderer {
 
     // One picture of a film, traced in a few samples that are joined with those of the pictures before it, and cleaned of its grain: into the
     // offscreen target. `alone`: without the ones before.
-    bool renderTraced(const WgpuContext& ctx, const CameraState& cam, RenderSettings rs, uint32_t samples, bool finest, bool alone = false);
+    bool renderTraced(const WgpuContext& ctx, const CameraState& cam, RenderSettings rs, uint32_t samples, bool alone = false);
 
     // One finished picture of `w` x `h`, without the outline of what was picked: RGBA, from the top row down.
     bool renderStill(const WgpuContext& ctx, const CameraState& cam, const RenderSettings& rs, uint32_t w, uint32_t h,
@@ -379,9 +379,10 @@ class DeferredRenderer {
     GpuTexture mAovNormalAccum[2]; // RGBA32Float (Stage 2 OIDN normal AOV running average)
     GpuTexture mRtIndirect;        // RGBA16Float (placeholder)
     GpuTexture mLarger;            // the same for a traced film larger than the rest
+    GpuTexture mWidest;            // and what of that is of those pixels themselves (fs_widest)
     GpuTexture mNear;              // how far what is out of focus in front reaches, one number for 16 by 16 pixels (fs_near)
     GpuTexture mLens;              // its blur (fs_lens)
-    WGPURenderPipeline mLensPipe = nullptr, mNearPipe = nullptr;
+    WGPURenderPipeline mLensPipe = nullptr, mNearPipe = nullptr, mWidestPipe = nullptr;
     std::vector<uint8_t> mPostLarger;
     GpuTexture mHeadlessOut;       // RGBA8Unorm (for headless PNG readback)
 

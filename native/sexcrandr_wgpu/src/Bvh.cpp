@@ -216,7 +216,8 @@ void SceneBvh::build(const LoadedScene& scene, const Mat4& assembly, const std::
         };
         // GPU traversal stores at most one pending sibling per level.
         // Stop splitting pathological trees instead of silently dropping hits.
-        if (count <= 1 || depth == 32) return leaf();
+        // A card with ray tracing cores makes a tree of its own, and of this one only the focus and the hand ask, a ray at a time: lots will do.
+        if (count <= (split ? 1u : 64u) || depth == 32) return leaf();
 
         Best object, space;
         for (int axis = 0; axis < 3; ++axis) {

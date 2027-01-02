@@ -82,8 +82,8 @@ class WgpuContext {
                             const std::atomic<bool>* stop = nullptr);
 
     // The same for a picture of a film, from textures of RGBA32Float (its light, the surfaces' colours, their normals) into one of
-    // RGBA16Float: nothing is turned into another format on the way. `finest` takes four times as long as without.
-    bool denoiseInto(const std::array<WGPUTexture, 3>& from, WGPUTexture to, uint32_t w, uint32_t h, bool finest) const;
+    // RGBA16Float: nothing is turned into another format on the way.
+    bool denoiseInto(const std::array<WGPUTexture, 3>& from, WGPUTexture to, uint32_t w, uint32_t h) const;
 
     // Shows `see` the bytes of these textures and how many a row of each has, without another copy. False when they could not be read.
     bool look(const std::vector<const GpuTexture*>& at, const std::function<void(const uint8_t* const*, const size_t*)>& see) const;

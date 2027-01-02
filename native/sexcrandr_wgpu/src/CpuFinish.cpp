@@ -504,26 +504,29 @@ void CpuFinish::develop(const Tone& tone, const uint8_t* glow, size_t glowPitch,
                 mSpread[p] = std::min(lens.most, std::fabs(mFocus[p]));
             }
         });
-        // fs_near
+        // fs_widest, fs_near
         const int tilesX = (w + kNearTile - 1) / kNearTile, tilesY = (h + kNearTile - 1) / kNearTile;
         const float larger = float(W) / float(w);
-        const int reach = int(std::ceil(lens.most / larger)), step = reach > 40 ? 4 : 2;
+        const int step = lens.most / larger > 40.0f ? 4 : 2, reach = int(std::ceil(lens.most / larger / float(kNearTile)));
+        std::vector<float> widests(size_t(tilesX) * tilesY, 0.0f);
+        bands(uint32_t(tilesY), [&](uint32_t ty) {
+            for (int tx = 0; tx < tilesX; ++tx) {
+                float& widest = widests[size_t(ty) * tilesX + tx];
+                for (int y = int(ty) * kNearTile + step / 2; y < std::min(h, int(ty + 1) * kNearTile); y += step)
+                    for (int x = tx * kNearTile + step / 2; x < std::min(w, (tx + 1) * kNearTile); x += step)
+                        widest = std::max(widest, std::min(lens.most, mFocus[size_t(y) * w + x]));
+            }
+        });
         mNear.assign(size_t(tilesX) * tilesY, 0.0f);
         bands(uint32_t(tilesY), [&](uint32_t ty) {
             for (int tx = 0; tx < tilesX; ++tx) {
                 float widest = 0.0f;
-                for (int y = -reach; y < kNearTile + reach; y += step) {
-                    const int qy = int(ty) * kNearTile + y;
-                    if (qy < 0 || qy >= h) continue;
-                    const float oy = float(std::max({-y, y - kNearTile + 1, 0}));
-                    for (int x = -reach; x < kNearTile + reach; x += step) {
-                        const int qx = tx * kNearTile + x;
-                        if (qx < 0 || qx >= w) continue;
-                        const float c = std::min(lens.most, mFocus[size_t(qy) * w + qx]);
-                        if (c <= widest) continue;
-                        const float ox = float(std::max({-x, x - kNearTile + 1, 0})), room = (c + float(step)) / larger;
-                        if (room * room > ox * ox + oy * oy) widest = c;
-                    }
+                for (int y = -reach; y <= reach; ++y) for (int x = -reach; x <= reach; ++x) {
+                    const int qx = tx + x, qy = int(ty) + y;
+                    if (qx < 0 || qy < 0 || qx >= tilesX || qy >= tilesY) continue;
+                    const float c = widests[size_t(qy) * tilesX + qx];
+                    const float ox = float(std::max((std::abs(x) - 1) * kNearTile, 0)), oy = float(std::max((std::abs(y) - 1) * kNearTile, 0)), room = (c + 4.0f) / larger;
+                    if (c > widest && room * room > ox * ox + oy * oy) widest = c;
                 }
                 mNear[size_t(ty) * tilesX + tx] = widest;
             }

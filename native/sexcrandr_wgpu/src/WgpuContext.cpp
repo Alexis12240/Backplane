@@ -1156,13 +1156,13 @@ class OnCard {
 } // namespace
 #endif
 
-bool WgpuContext::denoiseInto(const std::array<WGPUTexture, 3>& from, WGPUTexture to, uint32_t w, uint32_t h, bool finest) const {
+bool WgpuContext::denoiseInto(const std::array<WGPUTexture, 3>& from, WGPUTexture to, uint32_t w, uint32_t h) const {
 #ifdef SEXCRANDR_HAS_OIDN
 #ifndef _WIN32
     setenv("HWLOC_HIDE_ERRORS", "2", 0);
 #endif
-    // The highest takes over twice as long as the one in between, for a picture of a film that differs by less than its own grain.
-    const auto quality = finest ? oidn::Quality::Balanced : oidn::Quality::Fast;
+    // The higher ones take twice as long and longer, for a picture of a film that is no nearer to one traced for long.
+    const auto quality = oidn::Quality::Fast;
 #if defined(SEXCRANDR_RAYS) && !defined(__APPLE__)
     static OnCard onCard;
     [[maybe_unused]] static const bool seen = letGoAtTheEnd([] { onCard.forget(); });
@@ -1213,7 +1213,6 @@ bool WgpuContext::denoiseInto(const std::array<WGPUTexture, 3>& from, WGPUTextur
             oidn::FilterRef filter;
             oidn::BufferRef in, out;
             uint32_t w = 0, h = 0;
-            bool finest = false;
             std::vector<uint8_t> clean;
         };
         static Kept k;
@@ -1222,7 +1221,7 @@ bool WgpuContext::denoiseInto(const std::array<WGPUTexture, 3>& from, WGPUTextur
             k.dev = oidn::newDevice(oidn::DeviceType::Default);
             k.dev.commit();
         }
-        if (!k.filter || k.w != w || k.h != h || k.finest != finest) {
+        if (!k.filter || k.w != w || k.h != h) {
             k.in = k.dev.newBuffer(all);
             k.out = k.dev.newBuffer(clean);
             k.clean.assign(clean, 0);
@@ -1237,7 +1236,6 @@ bool WgpuContext::denoiseInto(const std::array<WGPUTexture, 3>& from, WGPUTextur
             k.filter.set("quality", quality);
             k.filter.commit();
             k.w = w; k.h = h;
-            k.finest = finest;
         }
         k.in.write(0, all, mapped);
         k.filter.execute();
@@ -1258,7 +1256,7 @@ bool WgpuContext::denoiseInto(const std::array<WGPUTexture, 3>& from, WGPUTextur
         return false;
     }
 #else
-    (void)from; (void)to; (void)w; (void)h; (void)finest;
+    (void)from; (void)to; (void)w; (void)h;
     return false;
 #endif
 }
