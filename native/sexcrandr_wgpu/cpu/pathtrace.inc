@@ -1,4 +1,4 @@
-// f153bef79952442c63a8edbea318d3c5809b615d17a7ede59fade16f9e641650 61ff66d5393f9f3ed5591aad427094f52e1e911b099b49f9b0def2cd9d452a50 4639d6f735fcf158841acde0fc7581037377af0b8d1e2ae43bff2227c848b37d d32333ba22248f4647a2f4c39ab02be3fda8b6fe511aaeab1e5cc92819da5378
+// f153bef79952442c63a8edbea318d3c5809b615d17a7ede59fade16f9e641650 61ff66d5393f9f3ed5591aad427094f52e1e911b099b49f9b0def2cd9d452a50 a1decbbf7b2ab818ff169ad085fe47d82d5dd7873e85f05ee88344251f0e4a86 d32333ba22248f4647a2f4c39ab02be3fda8b6fe511aaeab1e5cc92819da5378
 // Made by translate.py; do not change it here.
 namespace pt {
 // language: metal2.4
@@ -1046,19 +1046,26 @@ static metal::float4 mapped(
     return metal::mk_float4(metal::mix(_e13.xyz * _e13.w, _e5.xyz * _e5.w, t_3) / metal::mk_float3(metal::max(a_5, 0.000001f)), a_5);
 }
 
+static float cloudedGoes(
+    float c_2
+) {
+    return 0.83f + (c_2 * (0.6f + (0.5f * c_2)));
+}
+
 static metal::float3 lampIntensity(
     Lamp l,
     metal::float3 away
 ) {
-    float c_3 = metal::max(0.0f, metal::dot(away, l.up.xyz));
-    return l.light.xyz * metal::mix(metal::pow(c_3, l.up.w), l.reach.y / 12.566371f, l.light.w);
+    float c_4 = metal::max(0.0f, metal::dot(away, l.up.xyz));
+    float _e19 = cloudedGoes(metal::dot(away, l.up.xyz));
+    return l.light.xyz * metal::mix(metal::pow(c_4, l.up.w), (l.reach.y / 12.566371f) * _e19, l.light.w);
 }
 
 static metal::float3 chipIntensity(
     Lamp l_1,
     metal::float3 away_1
 ) {
-    return l_1.light.xyz * ((l_1.reach.y / LAMP_PI) * ((0.8f * metal::max(0.0f, metal::dot(away_1, l_1.up.xyz))) + 0.05f));
+    return l_1.light.xyz * (((l_1.reach.z * l_1.reach.y) / LAMP_PI) * ((0.8f * metal::max(0.0f, metal::dot(away_1, l_1.up.xyz))) + 0.05f));
 }
 
 static metal::float3 resinLeaves(
@@ -1069,9 +1076,9 @@ static metal::float3 resinLeaves(
 }
 
 static float goesOn(
-    float c_2
+    float c_3
 ) {
-    float b_4 = 1.49f - (1.4f * c_2);
+    float b_4 = 1.49f - (1.4f * c_3);
     return 0.51f / ((12.566371f * b_4) * metal::sqrt(b_4));
 }
 
@@ -1111,7 +1118,7 @@ static metal::float3 lampGlow(
     float s_11 = 1000.0f / l_4.resin.w;
     metal::float3 stays = metal::pow(l_4.resin.xyz, metal::mk_float3((t_5 + r_1) / 0.004f)) * metal::exp((-0.3f * s_11) * t_5);
     metal::float3 _e49 = lampHaze(l_4, eye_1, dir_3, far_1, u_4);
-    return _e49 + ((l_4.light.xyz * stays) * ((((((MIST * l_4.reach.y) * s_11) * s_11) * (b_6 - a_7)) * r_1) / (((off_3 * 16.0f) * LAMP_PI) * LAMP_PI)));
+    return _e49 + ((l_4.light.xyz * stays) * (((((((MIST * l_4.reach.z) * l_4.reach.y) * s_11) * s_11) * (b_6 - a_7)) * r_1) / (((off_3 * 16.0f) * LAMP_PI) * LAMP_PI)));
 }
 
 static metal::float3 lampChip(
@@ -1206,9 +1213,9 @@ static metal::float3 rotStudioY(
     metal::float3 v_3,
     float angle
 ) {
-    float c_4 = metal::cos(angle);
+    float c_5 = metal::cos(angle);
     float s_12 = metal::sin(angle);
-    return metal::mk_float3((c_4 * v_3.x) - (s_12 * v_3.z), v_3.y, (s_12 * v_3.x) + (c_4 * v_3.z));
+    return metal::mk_float3((c_5 * v_3.x) - (s_12 * v_3.z), v_3.y, (s_12 * v_3.x) + (c_5 * v_3.z));
 }
 
 static metal::float3x3 buildONB(
@@ -2579,9 +2586,9 @@ static Passage travel(
                 if (_e170) {
                     if (!(see)) {
                         metal::float3 _e172 = color_1;
-                        metal::float3 c_5 = metal::clamp(_e172, metal::mk_float3(0.0f), metal::mk_float3(0.98f));
+                        metal::float3 c_6 = metal::clamp(_e172, metal::mk_float3(0.0f), metal::mk_float3(0.98f));
                         metal::float3 _e179 = out_2.weight;
-                        out_2.weight = _e179 * (metal::mk_float3(1.0f) - metal::exp(c_5 * (metal::mk_float3(-5.09406f) + (c_5 * (metal::mk_float3(2.61188f) - (4.31805f * c_5))))));
+                        out_2.weight = _e179 * (metal::mk_float3(1.0f) - metal::exp(c_6 * (metal::mk_float3(-5.09406f) + (c_6 * (metal::mk_float3(2.61188f) - (4.31805f * c_6))))));
                     }
                     float _e197 = out_2.weight[0];
                     float _e200 = out_2.weight[1];
@@ -2631,11 +2638,11 @@ static Passage travel(
                             dir_10 = metal::normalize(((_e285[0] * (r_7 * metal::cos(phi_3))) + (_e285[1] * (r_7 * metal::sin(phi_3)))) + (_e295 * _e296));
                         }
                         metal::float3 _e300 = dir_10;
-                        float c_6 = metal::dot(_e300, chip);
+                        float c_7 = metal::dot(_e300, chip);
                         metal::float3 _e302 = dir_10;
                         float _e304 = goesOn(metal::dot(before, _e302));
                         metal::float3 _e306 = out_2.weight;
-                        out_2.weight = _e306 * (_e304 / ((0.8f * _e304) + (0.1f / (9.869605f * metal::sqrt(metal::max(0.00000001f, 1.0f - (c_6 * c_6)))))));
+                        out_2.weight = _e306 * (_e304 / ((0.8f * _e304) + (0.1f / (9.869605f * metal::sqrt(metal::max(0.00000001f, 1.0f - (c_7 * c_7)))))));
                     } else {
                         if (see) {
                             metal::float3 _e322 = dir_10;
@@ -3474,9 +3481,9 @@ static metal::float3 plainLight(
                 metal::float3 q_12 = sb_3.center.xyz - s_9.pos;
                 float d2_1 = metal::dot(q_12, q_12);
                 metal::float3 l_12 = q_12 * metal::rsqrt(d2_1);
-                float c_7 = metal::max(0.0f, -(metal::dot(l_12, sb_3.normal.xyz)));
+                float c_8 = metal::max(0.0f, -(metal::dot(l_12, sb_3.normal.xyz)));
                 float footprint = ((sb_3.right.w * sb_3.right.w) + (sb_3.up.w * sb_3.up.w)) / d2_1;
-                float spread = metal::max(0.0f, c_7 - (sb_3.center.w * metal::sqrt(metal::max(0.0f, 1.0f - (c_7 * c_7)) + (0.19f * footprint))));
+                float spread = metal::max(0.0f, c_8 - (sb_3.center.w * metal::sqrt(metal::max(0.0f, 1.0f - (c_8 * c_8)) + (0.19f * footprint))));
                 e = sb_3.radiance.xyz * ((((0.468f * spread) * sb_3.normal.w) * INV_PI) / d2_1);
                 int _e93 = i_10;
                 if (_e93 == 0) {

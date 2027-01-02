@@ -2,7 +2,7 @@
 // scene's own light, whose measure is in Heat.cpp (kStudioLux). pathtrace.wgsl and deferred_lighting.wgsl are compiled with this in front.
 //
 // The light a lamp throws follows its data sheet: the intensity along its axis and the angle at which half of it is left, as the power of a
-// cosine, and the share the resin clouds goes everywhere alike. What is seen of the body is the light of the chip that the resin scatters
+// cosine, and the share the resin clouds goes to all sides, most of it still the way it went. What is seen of the body is the light of the chip that the resin scatters
 // toward the eye on the way (single scattering from a point: Kulla and Fajardo, Importance Sampling Techniques for Path Tracing in
 // Participating Media, EGSR 2012), dimmed by the resin's own colour (Beer and Lambert).
 struct Lamp {
@@ -11,7 +11,7 @@ struct Lamp {
     up    : vec4<f32>, // where it shines; the power of the cosine
     light : vec4<f32>, // along its axis, candela in the scene's light; the share that is clouded
     resin : vec4<f32>, // what 4 mm of the resin leave of each colour; mm between two scatters
-    reach : vec4<f32>, // the radius of a sphere round the lens; all the light it gives, in units of `light`
+    reach : vec4<f32>, // the radius of a sphere round the lens; all the light it gives, in units of `light`; what the chip gives for that, as it is seen from without
 };
 struct Lamps { count : u32, a : u32, b : u32, c : u32, lamp : array<Lamp> };
 
@@ -19,13 +19,17 @@ struct Lamps { count : u32, a : u32, b : u32, c : u32, lamp : array<Lamp> };
 const MOST_LAMPS : u32 = 256u;
 const LAMP_PI : f32 = 3.14159265359;
 
+// Where the light that the resin has scattered leaves it, 1 for the same on all sides: test/sexcrandr/resin_test.py follows it through a bullet of
+// 5 and of 3 mm and through a flat body, and this lies between them.
+fn cloudedGoes(c : f32) -> f32 { return 0.83 + c * (0.6 + 0.5 * c); }
+
 fn lampIntensity(l : Lamp, away : vec3<f32>) -> vec3<f32> {
     let c = max(0.0, dot(away, l.up.xyz));
-    return l.light.rgb * mix(pow(c, l.up.w), l.reach.y / (4.0 * LAMP_PI), l.light.w);
+    return l.light.rgb * mix(pow(c, l.up.w), l.reach.y / (4.0 * LAMP_PI) * cloudedGoes(dot(away, l.up.xyz)), l.light.w);
 }
-// The same inside the resin, before its surface bends it: a chip on a flat base, and a little to the side.
+// The same inside the resin, before its surface bends it, by what is seen of it from without: a chip on a flat base, and a little to the side.
 fn chipIntensity(l : Lamp, away : vec3<f32>) -> vec3<f32> {
-    return l.light.rgb * (l.reach.y / LAMP_PI * (0.8 * max(0.0, dot(away, l.up.xyz)) + 0.05));
+    return l.light.rgb * (l.reach.z * l.reach.y / LAMP_PI * (0.8 * max(0.0, dot(away, l.up.xyz)) + 0.05));
 }
 // What a way of so many metres through the resin leaves.
 fn resinLeaves(l : Lamp, way : f32) -> vec3<f32> { return pow(l.resin.rgb, vec3<f32>(way / 0.004)) * exp(-way * 1000.0 / l.resin.w); }
@@ -64,7 +68,7 @@ fn lampGlow(l : Lamp, eye : vec3<f32>, dir : vec3<f32>, far : f32, u : f32) -> v
     let r = length(vec2<f32>(t - along, off));
     let s = 1000.0 / l.resin.w;
     let stays = pow(l.resin.rgb, vec3<f32>((t + r) / 0.004)) * exp(-(1.0 - ONWARD) * s * t);
-    return lampHaze(l, eye, dir, far, u) + l.light.rgb * stays * (MIST * l.reach.y * s * s * (b - a) * r / (off * 16.0 * LAMP_PI * LAMP_PI));
+    return lampHaze(l, eye, dir, far, u) + l.light.rgb * stays * (MIST * l.reach.z * l.reach.y * s * s * (b - a) * r / (off * 16.0 * LAMP_PI * LAMP_PI));
 }
 // The chip itself, where the way runs through it.
 fn lampChip(l : Lamp, eye : vec3<f32>, dir : vec3<f32>, far : f32) -> vec3<f32> {
