@@ -590,6 +590,10 @@ void HeatLayer::writeLamps(const WgpuContext& ctx, const Mat4& assembly, float o
         l.resin[3] = lens.scatter;
         l.reach[0] = 0.5f * length(size);
         l.reach[1] = flux;
+        // The data sheet is of what leaves the resin. In it the light goes about 1.25 times as far as from the chip to the tip (test/sexcrandr/resin_test.py).
+        // And out of a body of index n light spreads over n squared as much of the directions: what is seen of it is as much weaker (Veach 1997, 5.2).
+        constexpr float kIndex = 1.5f; // IOR in pathtrace.wgsl
+        l.reach[2] = std::pow(l.resin[0], -1.25f * deep / 0.004f) / (kIndex * kIndex);
         lit.push_back(l);
     }
     if (lit.empty() && !mLampsLit) return;
