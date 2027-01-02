@@ -639,6 +639,9 @@ class Playing {
     // A saved film is traced like a finished picture instead of drawn, `samples` new ones a picture (0: as many as suits the computer),
     // unless its script builds the board, for the tracer has it only whole.
     void live(Live&& circuit) { mLive = std::move(circuit); }
+    // A heat film warms up while the shots play, and is hot for the last sixth, as in Filming; false leaves it where it stands.
+    // `rate` simulated seconds go by in each of the film's instead, and at its end it stands still.
+    void warm(bool on, float rate = 0.0f) { mWarm = on; mRate = rate; }
     void trace(int samples) { mTrace = samples > 0 ? uint32_t(samples) : bySoftware() ? 2u : 4u; }
 
     // Says `play began SECONDS` or `play failed WHY`.
@@ -696,6 +699,10 @@ class Playing {
         mFlip = rs.flipBack;
         renderer.build(ctx, built);
         for (const auto& said : mLive.at(mShots->live(mAt))) handCommand(ctx, renderer, said);
+        if (mWarm && renderer.heat().warms()) {
+            if (mRate > 0.0f) renderer.heat().setSeconds(double(mRate) * mAt);
+            else renderer.heat().setWay(std::min(1.0f, 1.2f * share()));
+        }
         rs.bakedAO *= built.placed;
         rs.realtime = rs.waits = true;
         rs.pathtrace = rs.useOidn = rs.rtIndirect = false;
@@ -893,6 +900,8 @@ class Playing {
     Live mLive;
     std::unique_ptr<MovieQueue> mMovie;
     std::filesystem::path mFile, mPart;
+    bool mWarm = true;
+    float mRate = 0.0f;
     uint32_t mTrace = 0;
     uint32_t mWidth = Filming::kWidth, mHeight = Filming::kHeight;
     float mAt = 0.0f;
@@ -1366,7 +1375,8 @@ int main(int argc, char** argv) {
         bool flagRtIndirect = false;
         bool flagOidn = false;
         bool flagServe = false, flagRaw = false, flagWait = false;
-        std::string heatFile, mapFile, liveFile, heatWay = "1";
+        std::string heatFile, mapFile, liveFile, heatWay;
+        float heatRate = 0.0f;
         bool heatSmoke = true, fullscreen = false;
         std::filesystem::path playFile, saveFile;
         std::string customAssetsDir;
@@ -1385,6 +1395,7 @@ int main(int argc, char** argv) {
             if (a == "--map" && i + 1 < argc) { mapFile = argv[++i]; continue; }
             if (a == "--live" && i + 1 < argc) { liveFile = argv[++i]; continue; }
             if (a == "--heat-way" && i + 1 < argc) { heatWay = argv[++i]; continue; }
+            if (a == "--heat-rate" && i + 1 < argc) { heatRate = float(std::atof(argv[++i])); continue; }
             if (a == "--no-smoke") { heatSmoke = false; continue; }
             if (a == "--play" && i + 1 < argc) { playFile = std::filesystem::u8path(argv[++i]); continue; }
             if (a == "--save" && i + 1 < argc) { saveFile = std::filesystem::u8path(argv[++i]); continue; }
@@ -1517,7 +1528,7 @@ int main(int argc, char** argv) {
             if (!mapFile.empty()) renderer.heat().show(CopperMap::read(mapFile));
             if (!heatFile.empty()) {
                 renderer.heat().show(HeatFilm::read(heatFile));
-                heatCommand(renderer, "way " + heatWay);
+                heatCommand(renderer, "way " + (heatWay.empty() ? "1" : heatWay));
                 renderer.heat().setSmoke(heatSmoke);
             }
             if (flagServe) return serve(ctx, renderer, std::move(manifest), schema, std::move(s), assetsDir, cli, flagRaw,
@@ -1531,6 +1542,7 @@ int main(int argc, char** argv) {
                 cam.fstop = s.value("aperture", 18.0f);
                 cam.dofEnabled = cli.dof;
                 Playing playing;
+                playing.warm(heatWay.empty(), heatRate);
                 if (!liveFile.empty()) playing.live(Live::read(std::filesystem::u8path(liveFile)));
                 if (flagPathtrace) playing.trace(cli.samples);
                 if (!playing.begin(renderer, manifest, playFile, saveFile, uint32_t(cli.width), uint32_t(cli.height))) return 6;

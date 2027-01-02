@@ -603,48 +603,58 @@ fn evalSoftboxNEE(s : Surface, V : vec3<f32>, sbIdx : i32, u1 : f32, u2 : f32,
     return light * shadowTint * share;
 }
 
-// How likely lampNEE looks this way if it looks at this lamp.
-fn lampPdf(l : Lamp, p : vec3<f32>) -> f32 {
-    let q = l.body.w / distance(p, l.body.xyz);
-    if (q > 0.98) { return 0.0; }
-    return 1.0 / (2.0 * PI * (1.0 - sqrt(1.0 - q * q)));
+// The part of the sphere of directions over 2 pi that a lamp's lens takes up, seen from p. Nowhere does it take up more than half of what is
+// round a point: there, and within it, its light comes from all that side.
+fn lampCap(l : Lamp, p : vec3<f32>) -> f32 {
+    let q = l.body.w / max(distance(p, l.body.xyz), l.body.w);
+    return q * q / (1.0 + sqrt(1.0 - q * q));
+}
+
+// How much of a lamp's light comes to a surface, about: what lampNEE chooses among them by.
+fn lampShare(l : Lamp, s : Surface) -> f32 {
+    let q = l.body.xyz - s.pos;
+    let d2 = max(dot(q, q), l.body.w * l.body.w);
+    let w = q * inverseSqrt(max(dot(q, q), 1e-12));
+    return dot(lampIntensity(l, -w), vec3<f32>(0.2126, 0.7152, 0.0722)) / d2 * max(0.02, dot(s.N, w) + l.body.w * inverseSqrt(d2));
+}
+
+// How likely lampNEE looks one way, for a steradian, where that way meets the lamp `met`.
+fn lampPdf(s : Surface, met : u32) -> f32 {
+    var all = 0.0;
+    for (var i = 0u; i < min(lamps.count, MOST_LAMPS); i++) { all += lampShare(lamps.lamp[i], s); }
+    return lampShare(lamps.lamp[met], s) / max(all, 1e-20) / (2.0 * PI * lampCap(lamps.lamp[met], s.pos));
 }
 
 // Light straight from one of the board's own lamps, the likelier the more of it comes here.
 fn lampNEE(s : Surface, V : vec3<f32>, pick : f32, u : vec2<f32>, through : vec3<f32>) -> vec3<f32> {
-    if (lamps.count == 0u) { return vec3<f32>(0.0); }
-    let some = min(lamps.count, 16u);
-    let first = select(0u, u32(pick * 7919.0) % lamps.count, lamps.count > some);
+    // One of them all in one pass: each takes the place of the one chosen before it as often as its share of what there is so far
+    // (Chao, A general purpose unequal probability sampling plan, Biometrika 1982). What is left of `left` is as random as it was.
     var all = 0.0;
-    var share : array<f32, 16>;
-    for (var i = 0u; i < some; i++) {
-        let l = lamps.lamp[(first + i) % lamps.count];
-        let q = l.body.xyz - s.pos;
-        let d2 = max(dot(q, q), l.body.w * l.body.w);
-        let w = q * inverseSqrt(max(dot(q, q), 1e-12));
-        share[i] = dot(lampIntensity(l, -w), vec3<f32>(0.2126, 0.7152, 0.0722)) / d2 * max(0.02, dot(s.N, w) + l.body.w * inverseSqrt(d2));
-        all += share[i];
+    var share = 0.0;
+    var k = 0u;
+    var left = pick;
+    for (var i = 0u; i < min(lamps.count, MOST_LAMPS); i++) {
+        let more = lampShare(lamps.lamp[i], s);
+        if (more <= 0.0) { continue; }
+        all += more;
+        let chance = more / all;
+        if (left < chance) { k = i; share = more; left /= chance; } else { left = (left - chance) / (1.0 - chance); }
     }
     if (all <= 1e-7) { return vec3<f32>(0.0); }
-    var left = fract(pick * 7919.0) * all;
-    var k = 0u;
-    for (; k + 1u < some; k++) { if (left < share[k]) { break; } left -= share[k]; }
-    let l = lamps.lamp[(first + k) % lamps.count];
+    let l = lamps.lamp[k];
+    let chosen = share / all;
     let q = l.body.xyz - s.pos;
     let d = length(q);
     let w = q / max(d, 1e-9);
-    let pdf = lampPdf(l, s.pos);
-    var L = w;
-    if (pdf > 0.0) {
-        let c = 1.0 - u.x / (2.0 * PI * pdf);
-        let r = sqrt(max(0.0, 1.0 - c * c));
-        let onb = buildONB(w);
-        L = onb[0] * (r * cos(2.0 * PI * u.y)) + onb[1] * (r * sin(2.0 * PI * u.y)) + w * c;
-    }
+    let cap = lampCap(l, s.pos);
+    let down = u.x * cap; // 1 - cosine
+    let r = sqrt(down * (2.0 - down));
+    let onb = buildONB(w);
+    let L = onb[0] * (r * cos(2.0 * PI * u.y)) + onb[1] * (r * sin(2.0 * PI * u.y)) + w * (1.0 - down);
     if (dot(s.N, L) <= 1e-4) { return vec3<f32>(0.0); }
     let bsdf = evalBsdf(s, V, L);
     let much = lampIntensity(l, -w) / max(d * d, l.body.w * l.body.w);
-    let light = bsdf.f * much * (select(1.0, powerHeuristic(pdf, bsdf.pdf), pdf > 0.0) * all / max(share[k], 1e-9) * f32(lamps.count) / f32(some));
+    let light = bsdf.f * much * (powerHeuristic(chosen / (2.0 * PI * cap), bsdf.pdf) / chosen);
     let worth = worthALook(light * through);
     if (worth == 0.0) { return vec3<f32>(0.0); }
     shadowTint = vec3<f32>(1.0);
@@ -775,6 +785,7 @@ struct Passage {
     weight  : vec3<f32>,
     turned  : bool, // no lamp was sampled for this direction
     glow    : vec3<f32>, // the light of the lamps whose bodies it went through
+    met     : i32, // the first of those, if nothing had turned the way before it: lampNEE looks for that one's light as well; or -1
 };
 
 var<private> walkSeed : u32;
@@ -819,13 +830,13 @@ fn lampRound(p : vec3<f32>) -> i32 {
     return best;
 }
 
-// `chip`: whether the chip of a lamp is seen sharply this way, or only what its resin scatters.
 // Follow a ray through clear bodies, and inside the one it starts in when medium > 0, to the next opaque surface, the
 // point where scattered light comes out, or the open.
-fn travel(orig0 : vec3<f32>, dir0 : vec3<f32>, medium0 : f32, color0 : vec3<f32>, includeFloor : bool, chip : bool) -> Passage {
+fn travel(orig0 : vec3<f32>, dir0 : vec3<f32>, medium0 : f32, color0 : vec3<f32>, includeFloor : bool) -> Passage {
     var out : Passage;
     out.weight = vec3<f32>(1.0);
     out.turned = medium0 > 0.0;
+    out.met = -1;
     var orig = orig0;
     var dir = dir0;
     var medium = medium0;
@@ -838,27 +849,55 @@ fn travel(orig0 : vec3<f32>, dir0 : vec3<f32>, medium0 : f32, color0 : vec3<f32>
         if (inLamp >= 0 && medium >= 2.0) {
             let l = lamps.lamp[inLamp];
             let far = select(0.0, hit.t, hit.hit);
-            var seen = lampHaze(l, orig, dir, far, walkRandom());
-            if (!scattered && chip) { seen += lampChip(l, orig, dir, far); }
+            // Looking along one way again costs little beside finding the next.
+            let begin = walkRandom();
+            var seen = vec3<f32>(0.0);
+            for (var k = 0; k < 4; k++) { seen += lampHaze(l, orig, dir, far, (f32(k) + begin) * 0.25) * 0.25; }
+            if (out.met < 0 && !out.turned) { out.met = inLamp; }
+            if (!scattered) { seen += lampChip(l, orig, dir, far); }
             out.glow += out.weight * seen;
         }
         if (medium > 0.0) {
             let see = medium >= 2.0;
             let free = -log(max(1e-6, 1.0 - walkRandom())) * (medium - select(1.0, 2.0, see)) * 0.001;
-            let length = min(free, select(0.0, hit.t, hit.hit));
+            let way = min(free, select(0.0, hit.t, hit.hit));
             // A clear body's own colour is the one 4 mm of it leaves.
-            if (see) { out.weight *= pow(max(color, vec3<f32>(0.004)), vec3<f32>(length / 0.004)); }
+            if (see) { out.weight *= pow(max(color, vec3<f32>(0.004)), vec3<f32>(way / 0.004)); }
             if (hit.hit && free < hit.t) {
-                // Single scattering albedo for a wanted diffuse one: Chiang, Kutz and Burley, SIGGRAPH 2016.
-                let c = clamp(color, vec3<f32>(0.0), vec3<f32>(0.98));
-                let once = vec3<f32>(1.0) - exp(c * (vec3<f32>(-5.09406) + c * (vec3<f32>(2.61188) - 4.31805 * c)));
-                out.weight *= select(once, sqrt(once), see);
+                // The grains that cloud a clear resin, silica, chalk or titania, take no light: the dye did, on the way to them.
+                if (!see) {
+                    // Single scattering albedo for a wanted diffuse one: Chiang, Kutz and Burley, SIGGRAPH 2016.
+                    let c = clamp(color, vec3<f32>(0.0), vec3<f32>(0.98));
+                    out.weight *= vec3<f32>(1.0) - exp(c * (vec3<f32>(-5.09406) + c * (vec3<f32>(2.61188) - 4.31805 * c)));
+                }
                 if (max(out.weight.r, max(out.weight.g, out.weight.b)) < 0.004) { break; }
                 orig += dir * free;
-                let z = 1.0 - 2.0 * walkRandom();
+                var z = 1.0 - 2.0 * walkRandom();
+                if (see) { // mostly onward in a clear resin
+                    let q = (1.0 - ONWARD * ONWARD) / (1.0 + ONWARD * z);
+                    z = clamp((1.0 + ONWARD * ONWARD - q * q) / (2.0 * ONWARD), -1.0, 1.0);
+                }
                 let phi = 6.28318530718 * walkRandom();
                 let r = sqrt(max(0.0, 1.0 - z * z));
-                dir = vec3<f32>(r * cos(phi), z, r * sin(phi));
+                if (see && inLamp >= 0) {
+                    // What a way then meets of the chip's light is as one over the sine of its angle with the chip. A fifth of them are
+                    // drawn as that is, evenly by the angle, the rest as the resin scatters, and each is weighed by the two (Veach 1997).
+                    let chip = normalize(lamps.lamp[inLamp].chip.xyz - orig);
+                    let before = dir;
+                    if (walkRandom() < 0.2) {
+                        let a = PI * walkRandom();
+                        let on = buildONB(chip);
+                        dir = normalize(on[0] * (sin(a) * cos(phi)) + on[1] * (sin(a) * sin(phi)) + chip * cos(a));
+                    } else {
+                        let on = buildONB(dir);
+                        dir = normalize(on[0] * (r * cos(phi)) + on[1] * (r * sin(phi)) + dir * z);
+                    }
+                    let c = dot(dir, chip);
+                    let goes = goesOn(dot(before, dir));
+                    out.weight *= goes / (0.8 * goes + 0.1 / (PI * PI * sqrt(max(1e-8, 1.0 - c * c))));
+                }
+                else if (see) { let on = buildONB(dir); dir = normalize(on[0] * (r * cos(phi)) + on[1] * (r * sin(phi)) + dir * z); }
+                else { dir = vec3<f32>(r * cos(phi), z, r * sin(phi)); }
                 scattered = true;
                 continue;
             }
@@ -892,7 +931,7 @@ fn travel(orig0 : vec3<f32>, dir0 : vec3<f32>, medium0 : f32, color0 : vec3<f32>
             orig = p + dir * 0.000003;
             continue;
         }
-        if ((scattered || (medium > 0.0 && medium < 2.0)) && leaving && clouds > 1.0) {
+        if (medium > 0.0 && medium < 2.0 && leaving && clouds > 1.0) {
             out.surface = true;
             out.dir = dir;
             out.s = mattSkin(p, N);
@@ -911,6 +950,12 @@ fn travel(orig0 : vec3<f32>, dir0 : vec3<f32>, medium0 : f32, color0 : vec3<f32>
             dir = reflect(dir, n);
             out.turned = true;
             orig = p + n * 0.000005;
+        } else if (scattered && leaving) {
+            // What the skin lets out has lost its way: it goes to all sides, and the lights are looked for from there.
+            out.surface = true;
+            out.dir = dir;
+            out.s = mattSkin(p, N);
+            return out;
         } else {
             dir = normalize(refract(dir, n, eta));
             orig = p - n * 0.000005;
@@ -982,11 +1027,11 @@ fn seenFrom(first : Surface, toEye : vec3<f32>, clear : f32, pixel : u32, sample
             radiance += contrib * select(1.0, 8.0 / lum, bounce > 0 && lum > 8.0);
         }
 
-        // and from the board's own lamps, which count apart from the clamps: they are found on purpose
+        // and from the board's own lamps. What is seen of them at once, or in one mirror, is as bright as it is: the glare round a lamp is made of it.
         let pick = vec3<f32>(walkRandom(), walkRandom(), walkRandom());
         var ownLight = vec3<f32>(0.0);
         if (falls.x + falls.y + falls.z > 0.0) { ownLight = falls * lampNEE(surf, V, pick.x, pick.yz, throughput); }
-        radiance += ownLight * min(1.0, select(40.0, 8.0, bounce > 0) / max(dot(ownLight, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-6));
+        radiance += ownLight * select(1.0, min(1.0, 8.0 / max(dot(ownLight, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-6)), bounce > 0);
 
         // 2. Importance-sample next BSDF bounce direction
         let nv = max(1e-4, dot(surf.N, V));
@@ -996,11 +1041,13 @@ fn seenFrom(first : Surface, toEye : vec3<f32>, clear : f32, pixel : u32, sample
         var enters = 0.0;
         var lamp = vec3<f32>(1.0);
         if (medium > 0.0) {
-            // Most of the light goes in; the skin's own highlight keeps the rest of the samples.
+            // Most of the light goes in, but where the skin is a mirror. Its highlight keeps a fifth of the samples at least.
+            let mirrors = fresnelDielectric(nv, 1.0 / IOR);
+            let skin = clamp(mirrors, 0.2, 0.9);
             enters = medium;
             medium = 0.0;
-            if (walkRandom() < 0.8) {
-                throughput *= (1.0 - fresnelDielectric(nv, 1.0 / IOR)) / 0.8;
+            if (walkRandom() >= skin) {
+                throughput *= (1.0 - mirrors) / (1.0 - skin);
                 if (enters >= 2.0) {
                     nextDir = normalize(refract(-V, surf.N, 1.0 / IOR));
                 } else {
@@ -1009,7 +1056,7 @@ fn seenFrom(first : Surface, toEye : vec3<f32>, clear : f32, pixel : u32, sample
                 }
                 rayOrig = surf.pos - surf.N * 0.000005;
             } else {
-                throughput /= 0.2;
+                throughput /= skin;
                 enters = 0.0;
             }
         }
@@ -1060,20 +1107,12 @@ fn seenFrom(first : Surface, toEye : vec3<f32>, clear : f32, pixel : u32, sample
         }
 
         // 3. Trace bounce ray through GPU SAH BVH2 (+ floor plane)
-        let next = travel(rayOrig, nextDir, enters, body, surf.role != 5, pdf > 400.0);
+        let next = travel(rayOrig, nextDir, enters, body, surf.role != 5);
         if (any(next.glow > vec3<f32>(0.0))) {
-            // A lamp met by a look about was looked for by lampNEE as well.
             var own = throughput * next.glow;
-            if (enters == 0.0) {
-                var toward = 0.0;
-                for (var i = 0u; i < min(lamps.count, 16u); i++) {
-                    let l = lamps.lamp[i];
-                    let q = l.body.xyz - surf.pos;
-                    if (length(cross(q, nextDir)) < l.reach.x && dot(q, nextDir) > 0.0) { toward = max(toward, lampPdf(l, surf.pos)); }
-                }
-                own *= powerHeuristic(pdf, toward);
-            }
-            radiance += own * min(1.0, select(60.0, 8.0, bounce > 0) / max(dot(own, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-6));
+            // All the light of a lamp that is met so is shared with lampNEE, though its lens is not quite the sphere that one looks at.
+            if (next.met >= 0) { own *= powerHeuristic(pdf, lampPdf(surf, u32(next.met))); }
+            radiance += own * select(1.0, min(1.0, 8.0 / max(dot(own, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-6)), bounce > 0);
         }
         throughput *= next.weight;
         if (!next.surface) {
@@ -1099,9 +1138,9 @@ fn seenFrom(first : Surface, toEye : vec3<f32>, clear : f32, pixel : u32, sample
         V = select(-next.dir, surf.N, dot(surf.N, next.dir) > 0.0); // scattered light comes from within
 
     }
-    // Bound exceptional radiance before accumulation
+    // Not a number, or more than a picture of halves holds.
     if (any(radiance != radiance)) { return vec3<f32>(0.0); }
-    return clamp(radiance, vec3<f32>(0.0), vec3<f32>(80.0));
+    return clamp(radiance, vec3<f32>(0.0), vec3<f32>(60000.0));
 }
 
 // ======================== Main Compute Path Tracer Entry ========================
@@ -1284,8 +1323,7 @@ fn cs_clear(@builtin(global_invocation_id) at : vec3<u32>) {
             if (lit >= 0) {
                 let l = lamps.lamp[lit];
                 var seen = lampChip(l, orig, dir, way);
-                // (a quarter each, and what is scattered more than once: a share, set by comparing with travel())
-                for (var k = 0; k < 4; k++) { seen += 0.35 * lampHaze(l, orig, dir, way, (f32(k) + jitter) * 0.25); }
+                for (var k = 0; k < 4; k++) { seen += 0.25 * lampGlow(l, orig, dir, way, (f32(k) + jitter) * 0.25); }
                 light += weight * seen;
             }
             let through = exp(-way * 1000.0 / max(medium - 2.0, 0.01));
