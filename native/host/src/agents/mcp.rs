@@ -546,7 +546,7 @@ impl Mcp {
         }
         tools.extend(crate::settings::order::listed(ag, thread).await);
         for s in ag.tool_sets() { tools.extend(s.list(thread)) }
-        let (cwd, tier, is_bot, th_hw, th_title, compact, claude) = {
+        let (cwd, tier, is_bot, th_hw, th_title, compact, brief) = {
             let w = ag.world().await;
             let cwd = w.cwd(thread);
             let t = w.threads.get(thread);
@@ -556,7 +556,7 @@ impl Mcp {
             let model = crate::settings::models::sanitize_model_now(&prov, &raw_model);
             let tier = super::tier::ModelTier::classify(&prov, &model, &w.setting(super::tier::SETTING_TIER), &w.setting(super::tier::SETTING_FRONTIER_MODELS));
             let is_bot = !w.bot(thread).is_empty();
-            (cwd, tier, is_bot, th_hw, th_title, super::discovery::compact(&prov), prov == "claude")
+            (cwd, tier, is_bot, th_hw, th_title, super::discovery::compact(&prov), matches!(prov.as_str(), "claude" | "antigravity"))
         };
         // the folder is never looked at here: this runs before every tool, and most of them need nothing of it
         let folder = if cwd.is_empty() { Folder::default() } else { let d = cwd.clone(); crate::files::reach::known("tools", &cwd, most, move || Folder::look(&d)).await.unwrap_or(Folder::UNSEEN) };
@@ -595,7 +595,8 @@ impl Mcp {
         tools.extend(super::sexcrandr::tools());
         // Frontier tier: progressive disclosure (`harness_guide`), omit dead CAD tools on pure software projects, keep full hardware tools on CAD/greenfield/hardware-intent threads
         if tier.is_frontier() { super::harness_guide::compact_tools_for_frontier(&mut tools, kicad_active, has_alt, has_mech || hardware_active, alt_inst); }
-        if claude && kicad_active { super::harness_guide::brief_for_claude(&mut tools); }
+        // agy reads a tool's whole definition into the conversation and sends it again with every step: it gets the short one too
+        if brief && kicad_active { super::harness_guide::brief_for_claude(&mut tools); }
         if pilot::enabled(ag).await { tools.push(pilot::definition()); }
         if kicad_code::enabled(ag).await && tools.iter().any(|t| t["name"] == "kicad_edit") {
             tools.push(kicad_code::definition());

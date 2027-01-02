@@ -8,6 +8,7 @@ use std::sync::Arc;
 pub const TOOL_NAME: &str = "harness_guide";
 
 pub const TOPICS: &[&str] = &[
+    "new_board",
     "kicad",
     "cad",
     "ordering",
@@ -15,6 +16,9 @@ pub const TOPICS: &[&str] = &[
     "plan",
     "skills",
 ];
+
+/// A simple new board in few calls, with the KiStack rules it needs: every guide read is read again at each later step of the turn.
+pub const NEW_BOARD: &str = include_str!("new_board_guide.md");
 
 pub fn tool_def() -> Value {
     json!({
@@ -26,7 +30,7 @@ pub fn tool_def() -> Value {
                 "topic": {
                     "type": "string",
                     "enum": TOPICS,
-                    "description": "Topic to load: kicad (KiCad workflow + full kicad_edit ops grammar), cad (SolidCraft/FreeCAD/Altium paths & skills), ordering (fab.json/Buy it/layout/manufacturing-review), browser_tasks (saved bot browser task execution/pause protocol), plan (full corridor/plane/stackup routing floorplan rules), skills (full skill index including omitted CAD/ordering skills)."
+                    "description": "Topic to load: new_board (a new one-sheet board of up to about 60 parts from request to finished copper, in few calls: replaces reading the KiStack skills for it), kicad (KiCad workflow + full kicad_edit ops grammar), cad (SolidCraft/FreeCAD/Altium paths & skills), ordering (fab.json/Buy it/layout/manufacturing-review), browser_tasks (saved bot browser task execution/pause protocol), plan (full corridor/plane/stackup routing floorplan rules), skills (full skill index including omitted CAD/ordering skills)."
                 }
             },
             "required": ["topic"]
@@ -124,6 +128,7 @@ pub async fn call(ag: &Arc<Agents>, thread: &str, args: &Value) -> (bool, Value)
     };
 
     let guide = match topic.as_str() {
+        "new_board" => NEW_BOARD.trim_end().to_string(),
         "kicad" => {
             let kicad = ag.resolved_kicad().await;
             let runtime_line = match (kicad.status.as_str(), ipc_on) {
