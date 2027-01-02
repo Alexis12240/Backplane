@@ -30,6 +30,14 @@ fn chipIntensity(l : Lamp, away : vec3<f32>) -> vec3<f32> {
 // What a way of so many metres through the resin leaves.
 fn resinLeaves(l : Lamp, way : f32) -> vec3<f32> { return pow(l.resin.rgb, vec3<f32>(way / 0.004)) * exp(-way * 1000.0 / l.resin.w); }
 
+// How much of what a grain in the resin scatters goes on at an angle of that cosine, for a steradian (Henyey and Greenstein, 1941).
+// Mie's theory gives 0.88 to 0.96 for silica or chalk of 0.5 to 1 um in epoxy, and 0.5 to 0.7 for most sizes of titania: between them.
+const ONWARD : f32 = 0.7;
+fn goesOn(c : f32) -> f32 {
+    let b = 1.0 + ONWARD * ONWARD - 2.0 * ONWARD * c;
+    return (1.0 - ONWARD * ONWARD) / (4.0 * LAMP_PI * b * sqrt(b));
+}
+
 // The chip's light scattered to `eye` along the first `far` metres of a way through the resin, looked for at one place, u of the angle the
 // way is seen under from the chip.
 fn lampHaze(l : Lamp, eye : vec3<f32>, dir : vec3<f32>, far : f32, u : f32) -> vec3<f32> {
@@ -41,7 +49,7 @@ fn lampHaze(l : Lamp, eye : vec3<f32>, dir : vec3<f32>, far : f32, u : f32) -> v
     let to = eye + dir * t - l.chip.xyz;
     let r = max(length(to), l.chip.w * 0.5);
     // one over the distance squared and the density of u cancel but for the angle
-    return chipIntensity(l, to / r) * resinLeaves(l, t + r) * ((b - a) / off * 1000.0 / l.resin.w / (4.0 * LAMP_PI));
+    return chipIntensity(l, to / r) * resinLeaves(l, t + r) * ((b - a) / off * 1000.0 / l.resin.w * goesOn(-dot(to, dir) / r));
 }
 // The chip itself, where the way runs through it.
 fn lampChip(l : Lamp, eye : vec3<f32>, dir : vec3<f32>, far : f32) -> vec3<f32> {

@@ -855,10 +855,15 @@ fn travel(orig0 : vec3<f32>, dir0 : vec3<f32>, medium0 : f32, color0 : vec3<f32>
                 out.weight *= select(once, sqrt(once), see);
                 if (max(out.weight.r, max(out.weight.g, out.weight.b)) < 0.004) { break; }
                 orig += dir * free;
-                let z = 1.0 - 2.0 * walkRandom();
+                var z = 1.0 - 2.0 * walkRandom();
+                if (see) { // mostly onward in a clear resin
+                    let q = (1.0 - ONWARD * ONWARD) / (1.0 + ONWARD * z);
+                    z = clamp((1.0 + ONWARD * ONWARD - q * q) / (2.0 * ONWARD), -1.0, 1.0);
+                }
                 let phi = 6.28318530718 * walkRandom();
                 let r = sqrt(max(0.0, 1.0 - z * z));
-                dir = vec3<f32>(r * cos(phi), z, r * sin(phi));
+                if (see) { let on = buildONB(dir); dir = normalize(on[0] * (r * cos(phi)) + on[1] * (r * sin(phi)) + dir * z); }
+                else { dir = vec3<f32>(r * cos(phi), z, r * sin(phi)); }
                 scattered = true;
                 continue;
             }
