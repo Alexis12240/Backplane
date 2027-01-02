@@ -567,6 +567,19 @@ void DeferredRenderer::createSurfacePipes(const WgpuContext& ctx, WGPURenderPipe
     wgpuPipelineLayoutRelease(pl);
 }
 
+// The thread this is called on works on what a view at rest will need, while the view may be moving: the picture goes first. Not without a card:
+// the drawing has every core then, and what gives way to it never comes to an end. Clear bodies would stay solid for as long as the view moves.
+static void givesWay(const WgpuContext& ctx) {
+    if (ctx.software) return;
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+#elif defined(__linux__)
+    setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
+#elif defined(__APPLE__)
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#endif
+}
+
 // Only needed once the BVH is ready. Keep compilation off the initial raster path.
 void DeferredRenderer::createTracePipeline(const WgpuContext& ctx) {
     const auto& shadersDir = mShaderDir;
@@ -624,35 +637,27 @@ void DeferredRenderer::createTracePipeline(const WgpuContext& ctx) {
         WGPUShaderModule mod =
             ctx.loadShaderFile(shadersDir / "pathtrace.wgsl", {shadersDir / (ctx.rays ? "rays.wgsl" : "tree.wgsl"), shadersDir / "field.wgsl", shadersDir / "lamps.wgsl"});
 
-        WGPUComputePipelineDescriptor cpd{};
-        cpd.label = wgpuStr("pathtrace_pipe");
-        cpd.layout = pl;
-        cpd.compute.module = mod;
-        cpd.compute.entryPoint = wgpuStr("cs_main");
-        mPtPipe = wgpuDeviceCreateComputePipeline(ctx.device, &cpd);
-        cpd.label = wgpuStr("clear_pipe");
-        cpd.compute.entryPoint = wgpuStr("cs_clear");
-        mClearPipe = wgpuDeviceCreateComputePipeline(ctx.device, &cpd);
+        const auto one = [&](const char* label, const char* entry) {
+            WGPUComputePipelineDescriptor cpd{};
+            cpd.label = wgpuStr(label);
+            cpd.layout = pl;
+            cpd.compute.module = mod;
+            cpd.compute.entryPoint = wgpuStr(entry);
+            return wgpuDeviceCreateComputePipeline(ctx.device, &cpd);
+        };
+        // Each keeps the driver on one core for long: side by side.
+        auto clear = std::async(std::launch::async, [&] { givesWay(ctx); return one("clear_pipe", "cs_clear"); });
+        mPtPipe = one("pathtrace_pipe", "cs_main");
+        mClearPipe = clear.get();
         wgpuShaderModuleRelease(mod);
         wgpuPipelineLayoutRelease(pl);
     }
 }
 
-// The thread this is called on works on what a view at rest will need, while the view may be moving: the picture goes first.
-static void givesWay() {
-#ifdef _WIN32
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
-#elif defined(__linux__)
-    setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);
-#elif defined(__APPLE__)
-    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
-#endif
-}
-
 // The largest shader: compiled out of the way, or the view would stop at its first rest.
 void DeferredRenderer::prefetchTrace(const WgpuContext& ctx) {
     if (!mTracing.valid() && !mPtPipe)
-        mTracing = std::async(std::launch::async, [this, &ctx] { givesWay(); createTracePipeline(ctx); });
+        mTracing = std::async(std::launch::async, [this, &ctx] { givesWay(ctx); createTracePipeline(ctx); });
 }
 
 void DeferredRenderer::buildFloorShadowMap(const WgpuContext& ctx, bool flipBack) {
@@ -1019,8 +1024,8 @@ bool DeferredRenderer::pollBvh(const WgpuContext& ctx, bool flipBack) {
     }
     mPendingFlip = int(flipBack);
     mPendingPosed = mPosed;
-    mPending = std::async(std::launch::async, [this, matrix = assemblyMatrix(flipBack), moved = mMoved, split = !ctx.rays] {
-        givesWay();
+    mPending = std::async(std::launch::async, [this, &ctx, matrix = assemblyMatrix(flipBack), moved = mMoved, split = !ctx.rays] {
+        givesWay(ctx);
         SceneBvh result;
         result.build(mScene, matrix, moved, split);
         return result;
