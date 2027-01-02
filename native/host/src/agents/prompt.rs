@@ -493,7 +493,8 @@ never write `.kicad_pcb`/`.kicad_sch`/`.kicad_pro`/`.kicad_mod`/`.kicad_dru` dir
 one writer per document; ask before touching items/areas the person selected or edited in the last 2m (`person` field).".into(),
             );
             cad_lines.push(
-                "KiCad workflow: read and follow the matching pinned KiStack `SKILL.md` in `<kistack_skills>` before creating/editing schematics, symbols, footprints, or boards (never older copies under `~/.agents/skills`); \
+                "A new board of one sheet and up to about 60 parts, with no RF matching or large switching regulator: call `harness_guide(new_board)` and follow it; it has the KiStack rules for one, so read no skill first. \
+Any other KiCad work: read and follow the matching pinned KiStack `SKILL.md` in `<kistack_skills>` before creating/editing schematics, symbols, footprints, or boards (never older copies under `~/.agents/skills`); \
 use `pcbparts` MCP tools (`jlc_search`, `jlc_stock_check`, `jlc_get_part`, `cse_search`, `cse_get_kicad`) for parts, footprints, stock, and MPNs; \
 Backplane opens unopened docs automatically (never ask the person to open an editor/tab); check `GetNotices` for `ISC_DEFERRED`/`IDS_DEFERRED` merges; \
 save milestones and inspect visually with `viewer_render`/`viewer_show`.".into(),
@@ -599,7 +600,7 @@ Background jobs: `work_run`/`work_watch` with optional named locks (`lock_acquir
         if let Some(k) = e.kistack.as_ref().filter(|k| !k.skills.is_empty()) {
             let list = if e.kistack_listed { LISTED.to_string() } else { k.skills.iter().map(|(n, _, p)| format!("- {n}: `{p}`")).collect::<Vec<_>>().join("\n") };
             blocks.push(format!(
-                "<kistack_skills root=\"{}\">\nRead and follow the matching pinned SKILL.md before creating or editing any KiCad schematic, symbol, footprint, or PCB (use this pinned copy, never older copies under `~/.agents/skills`):\n{list}\n</kistack_skills>",
+                "<kistack_skills root=\"{}\">\nExcept for a simple new board (`harness_guide(new_board)`), read and follow the matching pinned SKILL.md before creating or editing any KiCad schematic, symbol, footprint, or PCB (use this pinned copy, never older copies under `~/.agents/skills`):\n{list}\n</kistack_skills>",
                 k.dir
             ));
         }
