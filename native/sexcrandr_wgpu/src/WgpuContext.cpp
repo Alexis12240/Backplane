@@ -237,7 +237,7 @@ bool WgpuContext::init(SDL_Window* window, int width, int height, bool headless)
         WGPULimits reqLimits = supportedLimits;
         // Request generous limits supported by this GPU (5+ MRT G-buffer, large BVH storage buffers)
         reqLimits.maxColorAttachments = std::min<uint32_t>(supportedLimits.maxColorAttachments, 8);
-        reqLimits.maxStorageBuffersPerShaderStage = std::min<uint32_t>(supportedLimits.maxStorageBuffersPerShaderStage, 8);
+        reqLimits.maxStorageBuffersPerShaderStage = std::min<uint32_t>(supportedLimits.maxStorageBuffersPerShaderStage, 16);
         reqLimits.maxSampledTexturesPerShaderStage = std::min<uint32_t>(supportedLimits.maxSampledTexturesPerShaderStage, 16);
 
         // Optional native features (e.g., Float32Filterable if supported)

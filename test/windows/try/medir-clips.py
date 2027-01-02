@@ -187,7 +187,9 @@ def film(name, file, seconds, traced, **settings):
         names = {"clean": "limpiar", "trace": "trazar", "between": "armar un cuadro intermedio (4 veces)", "fetch": "traer la imagen", "write": "codificar el video", "picture": "desenfoque y color"}
         say("  por etapa, en ms: " + ", ".join(f"{names.get(k, k)} {sorted(v)[len(v) // 2]:.1f}" for k, v in passes.items()))
     if limits := [s.split() for s in said if s.startswith("limit ") and len(s.split()) == 4]:
-        names = {"straight": "rayos desde el ojo", "scattered": "rayos en cualquier direccion", "shadows": "rayos de sombra", "surfaces": "rayos con el material de lo que tocan", "each": "rayos que pide cada punto de la imagen", "traced": "rayos en la imagen real", "sums": "calculo", "memory": "memoria"}
+        names = {"straight": "rayos desde el ojo", "scattered": "rayos en cualquier direccion", "shadows": "rayos de sombra", "surfaces": "rayos con el material de lo que tocan", "each": "rayos que pide cada punto de la imagen", "traced": "rayos en la imagen real", "sums": "calculo", "memory": "memoria",
+                 "whole": "una muestra con todo en un solo programa", "waves": "la misma por etapas", "wave_first": "luz directa", "wave_begin": "primer rebote", "wave_again": "mas miradas a las piezas claras",
+                 "wave_onSurfaces": "rebotes", "wave_inside": "dentro de las piezas claras", "wave_last": "guardar"}
         say("  limites de esta tarjeta: " + ", ".join(f"{names.get(n, n)} {float(v):.1f} {unit}" for _, n, v, unit in limits))
     for which in ("Film written by", "temporal denoiser", "Denoising from picture"):
         if line := next((s for s in said if which in s), None):

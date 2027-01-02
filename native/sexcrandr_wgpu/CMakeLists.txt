@@ -143,6 +143,7 @@ add_executable(sexcrandr_wgpu
     src/Between.cpp
     src/Packed.cpp
     src/Limits.cpp
+    src/Waves.cpp
     src/Pictures.cpp
     src/Glare.cpp
     src/Shots.cpp

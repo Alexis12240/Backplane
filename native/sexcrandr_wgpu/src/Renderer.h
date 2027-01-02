@@ -9,6 +9,7 @@
 #include "Past.h"
 #include "Between.h"
 #include "Sieve.h"
+#include "Waves.h"
 #include "VecMath.h"
 #include "SceneConfig.h"
 #include "CpuFinish.h"
@@ -306,7 +307,7 @@ class DeferredRenderer {
                  const std::array<uint32_t, 4>* part = nullptr);
     bool mStill = false; // a picture to keep: without the outline of what was picked
     std::future<SceneBvh> mPending;
-    std::future<void> mTracing; // writes mPtPipe and its layouts until it is joined
+    std::future<void> mTracing; // writes what traces and its layouts until it is joined
     int mPendingFlip = -1;
     int mBvhFlipState = -1;
 
@@ -437,7 +438,10 @@ class DeferredRenderer {
     WGPURenderPipeline mLightPipe = nullptr;
     std::filesystem::path mShaderDir;
     void createTracePipeline(const WgpuContext& ctx);
-    WGPUComputePipeline mPtPipe = nullptr;
+    Waves mWaves;
+    uint32_t mLooks = 1, mBounces = 1; // of the last traced picture
+    WGPUComputePipeline mPtPipe = nullptr; // where those do not fit
+    bool traces() const { return mWaves.ready() || mPtPipe; }
     WGPUComputePipeline mClearPipe = nullptr; // what is seen through clear bodies in the picture that is drawn
     bool mHasClear = false;
     WGPURenderPipeline mAccumPipe = nullptr;
