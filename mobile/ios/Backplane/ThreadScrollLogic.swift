@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// Pure scroll-stick, anchor-preservation, and directional swipe-gesture decisions for iOS conversation feeds.
@@ -56,11 +57,22 @@ enum ThreadScrollLogic {
     struct LatestJump: Equatable {
         private(set) var pending = false
 
-        /// Begin a Latest request. Returns whether the caller may try an immediate offset move right now
-        /// (false while a finger is on the scroll view).
-        mutating func begin(touching: Bool) -> Bool {
-            pending = true
-            return !touching
+        private var newTouch = false
+
+        mutating func begin() { pending = true; newTouch = false }
+
+        // A quick flick may have ended before SwiftUI reports its phases.
+        // Only touchesBegan counts, never the cancelled drag's touchesEnded.
+        mutating func touchBegan() { if pending { newTouch = true } }
+        func ignoreDragPhase(dragging: Bool) -> Bool { pending && !newTouch && !dragging }
+
+        /// An explicit tap takes the list even from a drag still in progress.
+        /// Stop first, then measure and move in the same event. Keep pending
+        /// until layout (including removal of the dock) has settled.
+        static func interrupt(touching: Bool, cancelPan: () -> Void, stop: () -> Void, move: () -> Bool?) -> Bool {
+            if touching { cancelPan() }
+            stop()
+            return move() == true
         }
 
         /// Cancel a pending Latest request (new drag, fingerless upward scroll, fold/find/ask navigation, disappear, or detached settle).
@@ -242,10 +254,30 @@ enum ThreadScrollLogic {
         }
     }
 
+    /// A long reply can span several screens. Keep the fraction read within that reply
+    /// when lines wrap again, but preserve the actual gap if its top is below the inset.
+    struct ReadingAnchor {
+        let id: String
+        let width: Double
+        let row: CGRect
+        let visibleTop: Double
+
+        func offset(after newRow: CGRect, width newWidth: Double, topInset: Double, end: Double) -> Double? {
+            guard width > 0, newWidth > 0, abs(newWidth - width) >= 0.5,
+                  row.height > 0, newRow.height > 0 else { return nil }
+            let depth = visibleTop - row.minY
+            let adjusted = depth > 0 ? depth / row.height * newRow.height : depth
+            return min(end, max(-topInset, newRow.minY + adjusted - topInset))
+        }
+    }
+
     /// Where a list is: `visible` is what is left of the screen between its insets.
     struct Place: Equatable {
         var offset, height, viewport, visible: Double
-        func sameRoom(_ o: Place) -> Bool { abs(viewport - o.viewport) < 0.5 && abs(visible - o.visible) < 0.5 }
+        var width: Double = 0
+        func sameRoom(_ o: Place) -> Bool {
+            abs(width - o.width) < 0.5 && abs(viewport - o.viewport) < 0.5 && abs(visible - o.visible) < 0.5
+        }
     }
     /// Whether the list went up by itself, as with a scroll of VoiceOver's or a keyboard's: up, with all else as it was. A page landing changes the
     /// content; the bars and the composer settling as a thread opens change the room; and a list that fits on the screen has nowhere to go.

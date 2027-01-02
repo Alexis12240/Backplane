@@ -16,7 +16,7 @@ pub fn sandbox_for(runtime: &str, resume: bool) -> Vec<String> {
         (_, true) => vec!["-c".into(), "sandbox_mode=workspace-write".into()],
     }
 }
-pub struct ArgsIn<'a> { pub model: &'a str, pub session: &'a str, pub runtime: &'a str, pub effort: &'a str, pub think: bool, pub images: &'a [String], pub mcp_url: &'a str, pub pcbparts: &'a str, pub prompt: &'a str, /** the list's servers (mcpx gen::codex) */ pub extra: &'a [String] }
+pub struct ArgsIn<'a> { pub model: &'a str, pub session: &'a str, /** go on in a copy of `session`, which takes this turn's speed (providers/codex_tier.rs) */ pub fork: bool, pub runtime: &'a str, pub effort: &'a str, pub think: bool, pub images: &'a [String], pub mcp_url: &'a str, pub pcbparts: &'a str, pub prompt: &'a str, /** the list's servers (mcpx gen::codex) */ pub extra: &'a [String], pub denied: super::providers::Denied }
 /// The env var the Codex process carries the thread's MCP key in.
 pub const BEARER_VAR: &str = "BACKPLANE_MCP_BEARER_TOKEN";
 /// `url?k=KEY` as (`url`, `KEY`); no key: (url, "").
@@ -63,6 +63,11 @@ pub fn effort_ok(e: &str) -> bool {
 /// 128 KiB a single argument may hold: E2BIG).
 pub fn profile_toml(a: &ArgsIn) -> String {
     let mut lines: Vec<String> = vec![];
+    // what a company's policy takes away. No writes is Codex's read-only sandbox (`args_with_profile`), and `never`: it cannot ask to leave it, nor can a reviewer
+    // of the person's own config let it. One tool of Codex's both searches the web and opens pages, so either rule takes it.
+    if a.denied.write { lines.push("approval_policy = \"never\"".into()); }
+    if a.denied.search || a.denied.fetch { lines.push("web_search = \"disabled\"".into()); }
+    if a.denied.shell { lines.push("features.shell_tool = false".into()); }
     if effort_ok(a.effort) { lines.push(format!("model_reasoning_effort = {}", Value::String(a.effort.into()))); }
     if a.think { lines.push("model_reasoning_summary = \"detailed\"".into()); }
     // Never load Codex's built-in ChatGPT Apps/Connectors (`codex_apps`: Gmail, Calendar, etc.):
@@ -91,14 +96,14 @@ pub fn profile_toml(a: &ArgsIn) -> String {
     if !a.prompt.is_empty() { lines.push(format!("developer_instructions = {}", Value::String(a.prompt.into()))); }
     lines.join("\n") + "\n"
 }
-/// Codex.args: head (fresh or resume), sandbox, model, images, with a profile file (`-p <profile>`, [`profile_toml`]) and the prompt on
+/// Codex.args: head (fresh, resume or fork), sandbox, model, images, with a profile file (`-p <profile>`, [`profile_toml`]) and the prompt on
 /// stdin (`-`): instructions, MCP configs, and the prompt/handoff stay completely off argv. Any non-`-c` extra flags stay on argv.
 pub fn args_with_profile(a: &ArgsIn, profile: &str) -> Vec<String> {
     let mut v: Vec<String> = vec!["exec".into()];
     if !profile.is_empty() { v.push("-p".into()); v.push(profile.into()); }
     if a.session.is_empty() { v.extend(["--json".into(), "--skip-git-repo-check".into()]); }
-    else { v.extend(["resume".into(), a.session.into(), "--json".into(), "--skip-git-repo-check".into()]); }
-    v.extend(sandbox_for(a.runtime, !a.session.is_empty()));
+    else { v.extend([if a.fork { "fork" } else { "resume" }.into(), a.session.into(), "--json".into(), "--skip-git-repo-check".into()]); }
+    v.extend(sandbox_for(if a.denied.write { "approval-required" } else { a.runtime }, !a.session.is_empty()));
     if !a.model.is_empty() { v.push("-m".into()); v.push(a.model.into()) }
     for i in a.images { v.push("--image".into()); v.push(i.clone()) }
     let mut i = 0;
@@ -523,15 +528,21 @@ impl Cx {
         let th = self.thread.clone(); let mut fx = Fx::default(); let out = &mut fx.events;
         match s(o, "type") {
             "thread.started" => {
+                self.commands.clear(); // another process: it counts its items from 0 again
                 let sid = s(o, "thread_id"); let same = self.session == sid;
                 if !same { out.push(json!({"$":"SessionSet","id":th,"session":sid,"at":at})); self.session = sid.to_string(); } // Claude.init.k only; Codex adds no c:0 basis or speed reset
-                if !same { let b = format!("x:{sid}:0/0/0/0/0"); self.tok_basis = b.clone(); out.push(setting(format!("tok.basis.{th}"), b, at)) }
+                // where this process's running totals start: a fork's at its source's (counted from 0, the whole conversation would be this turn's usage), a resumed
+                // one's where the last turn left them. Not counted here (another account's conversation was, since): what its rollout says (providers/codex_tier.rs),
+                // and where that is not known this turn is the baseline
+                let (from, totals) = (s(o, "forked_from"), s(o, "totals")); let was = self.tok_basis.strip_prefix(&format!("x:{}:", if from.is_empty() { sid } else { from }));
+                let start = match was { Some(_) if same => None, Some(w) => Some(w), None if !totals.is_empty() => Some(totals), None if same || !from.is_empty() => None, None => Some("0/0/0/0/0") };
+                if let Some(b) = start.map(|w| format!("x:{sid}:{w}")) { self.tok_basis = b.clone(); out.push(setting(format!("tok.basis.{th}"), b, at)) }
             }
             "item.completed" => {
                 let it = o.get("item").unwrap_or(&Value::Null); self.seq += 1; let seq = self.seq; let id = s(it, "id");
                 match s(it, "type") {
                     "agent_message" => { out.push(json!({"$":"MessagePosted","thread":th,"msg":if id.is_empty() { hub_id("c", at, seq) } else { format!("{id}-{at}-{seq}") },"role":"assistant","text":s(it, "text"),"at":at})); fx.delta_end = true }
-                    "command_execution" => out.push(json!({"$":"ActivityLogged","thread":th,"act":if id.is_empty() { hub_id("x", at, seq) } else { format!("{id}-{at}-{seq}") },"tone":"tool","kind":"shell","summary":super::providers::acp::extract_command(it, true).unwrap_or_else(|| s(it, "command").to_string()),"at":at})),
+                    "command_execution" => match self.commands.remove(id) { Some(act) => fx.ended = Some(act), None => out.push(command_row(&th, it, at, seq)) },
                     "file_change" => out.push(json!({"$":"ActivityLogged","thread":th,"act":hub_id("f", at, seq),"tone":"tool","kind":"edit","summary":it.get("changes").map(|c| c.to_string()).unwrap_or_else(|| "null".into()),"at":at})),
                     "mcp_tool_call" => {
                         let kind = mcp_kind(it);
@@ -548,13 +559,18 @@ impl Cx {
                     _ => {}
                 }
             }
+            // a command has its row from its start, as Claude's and Antigravity's have: it can run for minutes
+            "item.started" if o["item"]["type"] == "command_execution" => {
+                let it = &o["item"]; let id = s(it, "id");
+                if !id.is_empty() && !self.commands.contains_key(id) { self.seq += 1; let row = command_row(&th, it, at, self.seq); if !s(&row, "summary").is_empty() { self.commands.insert(id.into(), s(&row, "act").into()); out.push(row) } }
+            }
             "item.started" | "item.updated" => { let it = o.get("item").unwrap_or(&Value::Null); if s(it, "type") == "todo_list" { out.push(json!({"$":"TodosChanged","thread":th,"who":"agent","data":todo_data(it),"at":at})) } }
             "turn.completed" => { out.push(json!({"$":"TurnChanged","thread":th,"state":"completed","at":at})); self.codex_usage(o, provider, model, at, out); fx.delta_end = true }
             "turn.failed" => {
                 let m = o.get("error").and_then(|e| e.get("message")).and_then(Value::as_str).or_else(|| o.get("message").and_then(Value::as_str)).unwrap_or("turn failed");
                 self.seq += 1;
                 out.push(json!({"$":"ActivityLogged","thread":th,"act":hub_id("e", at, self.seq),"tone":"error","kind":provider,"summary":m,"at":at}));
-                out.push(json!({"$":"TurnChanged","thread":th,"state":"failed","at":at})); fx.delta_end = true;
+                out.push(json!({"$":"TurnChanged","thread":th,"state":"failed","at":at})); self.codex_usage(o, provider, model, at, out); fx.delta_end = true;
             }
             "item.delta" => { let t = s(o, "text"); if !t.is_empty() { fx.deltas.push(t.to_string()) } }
             "notice" => { self.seq += 1; out.push(json!({"$":"ActivityLogged","thread":th,"act":hub_id("n", at, self.seq),"tone":"info","kind":"session","summary":s(o, "message"),"at":at})) }
@@ -566,6 +582,10 @@ impl Cx {
     }
 }
 
+fn command_row(th: &str, it: &Value, at: u64, seq: u64) -> Value {
+    let id = s(it, "id");
+    json!({"$":"ActivityLogged","thread":th,"act":if id.is_empty() { hub_id("x", at, seq) } else { format!("{id}-{at}-{seq}") },"tone":"tool","kind":"shell","summary":super::providers::acp::extract_command(it, true).unwrap_or_else(|| s(it, "command").to_string()),"at":at})
+}
 fn lines_nusd(v: Option<&Value>) -> u64 { match v { Some(Value::Number(x)) => super::lines::nusd(&x.to_string()), Some(Value::String(x)) => super::lines::nusd(x), _ => 0 } }
 
 /// Codex.error.text: a bounded public notice, never the raw transport text.
@@ -704,14 +724,14 @@ mod tests {
     fn ev(l: &str) -> Value { serde_json::from_str(l).unwrap() }
     #[test] fn codex_argv_has_no_mcp_key_but_its_env_does() {
         let canary = "CANARY0123456789abcdef"; let url = format!("http://127.0.0.1:9/mcp/t1.2?k={canary}");
-        let a = ArgsIn { model: "m", session: "", runtime: "auto", effort: "", think: false, images: &[], mcp_url: &url, pcbparts: "https://p", prompt: "P", extra: &[] };
+        let a = ArgsIn { model: "m", session: "", fork: false, runtime: "auto", effort: "", think: false, images: &[], mcp_url: &url, pcbparts: "https://p", prompt: "P", extra: &[], denied: Default::default() };
         let v = args_with_profile(&a, "bp-1"); assert!(!v.iter().any(|x| x.contains(canary) || x.contains("?k=")), "{v:?}");
         let toml = profile_toml(&a); assert!(!toml.contains(canary) && !toml.contains("?k="), "{toml}");
         assert!(toml.contains("mcp_servers.backplane.url = \"http://127.0.0.1:9/mcp/t1.2\"") && toml.contains(&format!("mcp_servers.backplane.bearer_token_env_var = \"{BEARER_VAR}\"")), "{toml}");
         assert_eq!(bearer_env(&url), vec![(BEARER_VAR.to_string(), canary.to_string())]); assert!(bearer_env("http://u").is_empty());
     }
     #[test] fn resume_never_passes_short_sandbox_flag_and_preserves_sandbox_mode() {
-        let base = ArgsIn { model: "m", session: "S", runtime: "auto-accept-edits", effort: "high", think: false, images: &[], mcp_url: "http://u", pcbparts: "", prompt: "P", extra: &[] };
+        let base = ArgsIn { model: "m", session: "S", fork: false, runtime: "auto-accept-edits", effort: "high", think: false, images: &[], mcp_url: "http://u", pcbparts: "", prompt: "P", extra: &[], denied: Default::default() };
         let cases: &[(&str, &[&str], &[&str])] = &[
             ("auto-accept-edits", &["-s", "workspace-write"], &["-c", "sandbox_mode=workspace-write"]),
             ("auto", &["-s", "workspace-write"], &["-c", "sandbox_mode=workspace-write"]),
@@ -734,6 +754,13 @@ mod tests {
                     assert!(!v.iter().any(|x| x.contains('"')), "profile argv must stay quote-free for Windows sh launchers: {v:?}");
                 }
             }
+        }
+    }
+    #[test] fn failed_turn_counts_only_reported_usage() {
+        for (line, count) in [(r#"{"type":"turn.failed","usage":{"turn":true,"output_tokens":17}}"#, 1), (r#"{"type":"turn.failed"}"#, 0)] {
+            let mut c = Cx::new("t"); c.running = true;
+            let fx = c.codex_line(&ev(line), "grok", "model", 10);
+            assert_eq!(fx.events.iter().filter(|e| e["$"] == "TurnUsage").count(), count);
         }
     }
     #[test] fn antigravity_cli_cumulative_usage_emits_true_per_turn_deltas_and_handles_resets() {
@@ -763,6 +790,17 @@ mod tests {
         let s2 = u(&sep.codex_line(&ev(r#"{"type":"turn.completed","usage":{"input_tokens":7500,"cached_input_tokens":150000,"output_tokens":500,"model":"gemini-4-neon"}}"#), "antigravity", "gemini-4-neon", 32));
         assert_eq!((s2["input"].as_u64(), s2["cread"].as_u64()), (Some(2_500), Some(70_000)));
     }
+    #[test] fn a_forks_usage_goes_on_from_its_sources_totals() {
+        let run = |c: &mut Cx, start: &str, total: u64| { c.codex_line(&ev(start), "codex", "m", 1); let fx = c.codex_line(&ev(&format!(r#"{{"type":"turn.completed","usage":{{"input_tokens":{total},"cached_input_tokens":0,"output_tokens":0}}}}"#)), "codex", "m", 2);
+            fx.events.iter().find(|e| e["$"] == "TurnUsage").unwrap()["input"].as_u64().unwrap() };
+        let mut c = Cx::new("t"); c.running = true;
+        assert_eq!(run(&mut c, r#"{"type":"thread.started","thread_id":"a"}"#, 100), 100);
+        assert_eq!(run(&mut c, r#"{"type":"thread.started","thread_id":"b","forked_from":"a","totals":"90/0/0/0/0"}"#, 300), 200, "counted here: from there, with what a stopped turn used since");
+        // another account's conversation was counted in between: the rollout's totals, for a resume and for a fork; neither known: the baseline, never the whole conversation
+        for (start, want) in [(r#"{"type":"thread.started","thread_id":"old","totals":"5000/0/0/0/0"}"#, 70), (r#"{"type":"thread.started","thread_id":"new","forked_from":"old","totals":"5000/0/0/0/0"}"#, 70), (r#"{"type":"thread.started","thread_id":"new","forked_from":"old"}"#, 0), (r#"{"type":"thread.started","thread_id":"old"}"#, 0)] {
+            let mut c = Cx::new("t"); c.running = true; c.session = "old".into(); c.tok_basis = "x:other:9/0/0/0/0".into(); assert_eq!(run(&mut c, start, 5070), want, "{start}");
+        }
+    }
     #[test] fn resolve_codex_home_matches_spawn_env_on_every_os() {
         use std::path::Path;
         // Named account: uses the account's own CODEX_HOME (restored by proc::spawn_with after STORE_ENV scrub)
@@ -789,6 +827,18 @@ mod tests {
         assert_eq!(fx1.events[0]["summary"], "cargo test --offline");
         let fx2 = cx.codex_line(&json!({"type":"item.completed","item":{"id":"c2","type":"command_execution","command":["/bin/bash","-lc","git status"]}}), "codex", "gpt", 11);
         assert_eq!(fx2.events[0]["summary"], "git status");
+    }
+    /// The lines of a real Codex 0.179.0 for one command.
+    #[test] fn a_command_has_its_row_from_its_start_and_only_one() {
+        let mut cx = Cx::new("t1"); let line = |ty: &str, id: &str, st: &str| json!({"type":ty,"item":{"id":id,"type":"command_execution","command":"/usr/bin/zsh -lc 'sleep 4; echo hi'","aggregated_output":"","exit_code":null,"status":st}});
+        let mut run = |v: Value, at| cx.codex_line(&v, "codex", "gpt", at); let whole = run(line("item.completed", "item_9", "completed"), 5).events; // one whose start was not said: as before
+        let a = run(line("item.started", "item_1", "in_progress"), 10); assert_eq!((a.events.len(), &a.ended), (1, &None)); assert_eq!(a.events[0]["act"], "item_1-10-2");
+        for k in ["$", "thread", "tone", "kind", "summary"] { assert_eq!(a.events[0][k], whole[0][k], "{k}") }
+        assert!(run(line("item.started", "item_1", "in_progress"), 11).events.is_empty()); let b = run(line("item.started", "item_2", "in_progress"), 11); // two at once
+        let z = run(line("item.completed", "item_1", "failed"), 250); assert!(z.events.is_empty()); assert_eq!(z.ended.as_deref(), Some("item_1-10-2"));
+        // stopped with item_2 open: the next process has an item_2 of its own
+        run(json!({"type":"thread.started","thread_id":"s"}), 260); let c = run(line("item.started", "item_2", "in_progress"), 261); assert_eq!(c.events.len(), 1); assert_ne!(c.events[0]["act"], b.events[0]["act"]);
+        assert!(run(json!({"type":"item.started","item":{"id":"item_3","type":"tool_call","tool":"exec"}}), 262).events.is_empty()); assert!(run(json!({"type":"item.started","item":{"id":"item_4","type":"command_execution","command":""}}), 262).events.is_empty());
     }
     #[test] fn mcp_tool_call_logs_tool_activity_and_failed_calls_as_errors() {
         let mut cx = Cx::new("t1");

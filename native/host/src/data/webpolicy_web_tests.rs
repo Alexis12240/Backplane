@@ -11,7 +11,6 @@ const REFUSED: &[(&str, &str)] = &[
     ("dev.profile.web", "developer builds of the client only (docs/DEV-PROFILE.md)"),
     ("notify.page.act", "Settings, Notifications: the sound and its volume; the page says why under the rows"),
     ("onboard.act", "the first-run setup, which a browser never gets"),
-    ("onboard.check", "as onboard.act"),
     ("onboard.view", "asked at every page open, the refusal dropped"),
 ];
 
@@ -20,12 +19,24 @@ const REFUSED_WORDS: &[&str] = &["/secret"];
 
 /// Every path of this hub the client names: (as it stands in the source up to a parameter, method, a request for it).
 const PATHS: &[(&str, &str, &str)] = &[
+    ("/assets/addproject.js", "GET", "/assets/addproject.js"),
+    ("/assets/cat-lounge.js", "GET", "/assets/cat-lounge.js"),
+    ("/assets/editor.js", "GET", "/assets/editor.js"),
     ("/assets/favicon-light.svg", "GET", "/assets/favicon-light.svg"),
     ("/assets/favicon.svg", "GET", "/assets/favicon.svg"),
+    ("/assets/favorite-models-menu.js", "GET", "/assets/favorite-models-menu.js"),
     ("/assets/mesh-worker.js", "GET", "/assets/mesh-worker.js"),
+    ("/assets/mgmt.js", "GET", "/assets/mgmt.js"),
     ("/assets/notify.mp3", "GET", "/assets/notify.mp3"),
+    ("/assets/onboard.js", "GET", "/assets/onboard.js"),
+    ("/assets/settings.js", "GET", "/assets/settings.js"),
+    ("/assets/swarm.js", "GET", "/assets/swarm.js"),
     ("/assets/terminal.js", "GET", "/assets/terminal.js"),
     ("/assets/tool-", "GET", "/assets/tool-kicad.svg"),
+    ("/assets/usage-chart.js", "GET", "/assets/usage-chart.js"),
+    ("/assets/usage-popover.js", "GET", "/assets/usage-popover.js"),
+    ("/assets/viewer-pane.js", "GET", "/assets/viewer-pane.js"),
+    ("/assets/viewer-pane.css", "GET", "/assets/viewer-pane.css"),
     ("/assets/xterm.css", "GET", "/assets/xterm.css"),
     ("/attach", "POST", "/attach?thread=t1&key=k&name=a.png"),
     ("/auth/web/info", "GET", "/auth/web/info"),
@@ -176,7 +187,12 @@ async fn the_browser_listener_serves_the_paths_the_web_client_names() {
     use crate::hub::{Cfg, Hub};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let words: BTreeSet<&str> = crate::session::slash_args::OWN.iter().map(|s| s.word).chain(NOT_PATHS.iter().copied()).collect();
-    let named: BTreeSet<String> = quoted(&sources(), |s| s.strip_prefix('/').is_some_and(|r| r.starts_with(|c: char| c.is_ascii_lowercase()))).into_iter().filter(|p| !words.contains(p.as_str())).collect();
+    let text = sources();
+    // `assetUrl("terminal.js")` names a file beside the running script: /assets/~<hash>/terminal.js, which is served as /assets/terminal.js is
+    let beside = text.split("assetUrl(\"").skip(1).filter_map(|r| r.split_once('"')).map(|(name, _)| format!("/assets/{name}"));
+    // and so does `chunk<What>("onboard.js")` (lazy-chunk.ts), which asks for the file when it is first needed
+    let lazy = text.split("chunk<").skip(1).filter_map(|r| r.lines().next()?.split_once(">(\"")?.1.split_once('"')).map(|(name, _)| format!("/assets/{name}"));
+    let named: BTreeSet<String> = quoted(&text, |s| s.strip_prefix('/').is_some_and(|r| r.starts_with(|c: char| c.is_ascii_lowercase()))).into_iter().filter(|p| !words.contains(p.as_str())).chain(beside).chain(lazy).collect();
     assert_eq!(named, PATHS.iter().map(|(p, ..)| p.to_string()).collect::<BTreeSet<_>>(), "the paths in web/src (left) and PATHS (right)");
 
     let dir = crate::plat::tmp::dir("web-paths");

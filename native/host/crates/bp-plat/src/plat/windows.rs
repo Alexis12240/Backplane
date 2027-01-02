@@ -32,17 +32,72 @@ pub mod fs {
     }
     /// Number of directory entries (hard links) pointing to a path without following symlinks (`BY_HANDLE_FILE_INFORMATION.nNumberOfLinks`).
     pub fn file_nlink(p: &Path) -> io::Result<u64> {
-        use std::os::windows::{fs::OpenOptionsExt as W, io::AsRawHandle};
-        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT};
+        use std::os::windows::fs::OpenOptionsExt as W;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT};
         let mut o = fs::OpenOptions::new();
         W::access_mode(&mut o, 0);
         W::custom_flags(&mut o, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
         let f = o.open(p)?;
+        Ok(u64::from(handle_info(&f)?.nNumberOfLinks))
+    }
+    /// Query the file already open, even if its name has since been reused.
+    pub fn handle_info(f: &fs::File) -> io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
         if unsafe { GetFileInformationByHandle(f.as_raw_handle() as _, &mut info) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(u64::from(info.nNumberOfLinks))
+        Ok(info)
+    }
+    /// Open an existing entry without following a final link. Callers that
+    /// replace contents must truncate only after this returns.
+    pub fn open_no_link(p: &Path, options: &fs::OpenOptions) -> io::Result<fs::File> {
+        use std::os::windows::{fs::OpenOptionsExt as W, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandleEx, FileAttributeTagInfo,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_OPEN_REPARSE_POINT};
+        let first = W::custom_flags(&mut options.clone(), FILE_FLAG_OPEN_REPARSE_POINT).open(p)?;
+        let mut tag: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandleEx(first.as_raw_handle() as _, FileAttributeTagInfo,
+            (&mut tag as *mut FILE_ATTRIBUTE_TAG_INFO).cast(), std::mem::size_of_val(&tag) as u32) } == 0 {
+            return Err(io::Error::last_os_error())
+        }
+        if tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 { return Ok(first) }
+        // Cloud and compressed data need the normal filesystem filter.
+        // Never create a replacement if the entry vanishes during reopen.
+        reopen_tagged(first, tag.ReparseTag, || options.clone().create(false).open(p))
+    }
+
+    fn reopen_tagged(first: fs::File, tag: u32, reopen: impl FnOnce() -> io::Result<fs::File>) -> io::Result<fs::File> {
+        // IsReparseTagNameSurrogate: symbolic links and junctions.
+        if tag & 0x2000_0000 != 0 { return Err(io::Error::from_raw_os_error(super::errno::ELOOP)) }
+        let second = reopen()?;
+        let id = |i: windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION|
+            (i.dwVolumeSerialNumber, i.nFileIndexHigh, i.nFileIndexLow);
+        let original = id(handle_info(&first)?);
+        if (original.1, original.2) == (0, 0) || original != id(handle_info(&second)?) {
+            return Err(io::Error::other("file changed while opening"))
+        }
+        Ok(second)
+    }
+
+    #[test]
+    fn tagged_files_reopen_only_the_same_entry() {
+        use std::io::Read;
+        let d = crate::plat::tmp::dir("tagged");
+        let p = d.join("file");
+        fs::write(&p, b"whole file").unwrap();
+        fs::write(d.join("other"), b"other").unwrap();
+        let first = || fs::File::open(&p).unwrap();
+        for tag in [0xa000_000c, 0xa000_0003] {
+            assert!(reopen_tagged(first(), tag, || panic!("followed a link")).is_err());
+        }
+        for tag in [0x9000_001a, 0x9000_f01a, 0x8000_0017] {
+            let mut s = String::new();
+            reopen_tagged(first(), tag, || fs::File::open(&p)).unwrap().read_to_string(&mut s).unwrap();
+            assert_eq!(s, "whole file");
+            assert!(reopen_tagged(first(), tag, || fs::File::open(d.join("other"))).is_err());
+        }
     }
     pub fn canonicalize<P: AsRef<Path>>(p: P) -> io::Result<std::path::PathBuf> {
         let c = fs::canonicalize(p)?; let s = c.to_string_lossy();
@@ -538,18 +593,32 @@ pub mod net {
     pub fn v4_interfaces() -> Vec<(String, String)> { non_loopback_v4().into_iter().map(|ip| (String::new(), ip)).collect() }
     /// The machine's IPv4 addresses that are not loopback, of adapters that are up.
     pub fn non_loopback_v4() -> Vec<String> {
-        use windows_sys::Win32::{NetworkManagement::{IpHelper::*, Ndis::IfOperStatusUp}, Networking::WinSock::{AF_INET, SOCKADDR_IN}};
+        interface_ips().into_iter().filter(|(_, ip)| ip.is_ipv4()).map(|(_, ip)| ip.to_string()).collect()
+    }
+    pub fn interface_ips() -> Vec<(String, std::net::IpAddr)> {
+        use windows_sys::Win32::{NetworkManagement::{IpHelper::*, Ndis::IfOperStatusUp}, Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6}};
         let mut out = vec![]; let mut size: u32 = 16 << 10;
         for _ in 0..3 {
             let mut buf = vec![0u64; size as usize / 8 + 1]; let first = buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH;
-            let r = unsafe { GetAdaptersAddresses(AF_INET as u32, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, std::ptr::null(), first, &mut size) };
+            let r = unsafe { GetAdaptersAddresses(AF_UNSPEC as u32, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, std::ptr::null(), first, &mut size) };
             if r == 111 { continue } // ERROR_BUFFER_OVERFLOW: size now says how much
             if r != 0 { return out }
             let mut a = first;
             while !a.is_null() { unsafe {
                 if (*a).IfType != IF_TYPE_SOFTWARE_LOOPBACK && (*a).OperStatus == IfOperStatusUp {
                     let mut u = (*a).FirstUnicastAddress;
-                    while !u.is_null() { let sa = (*u).Address.lpSockaddr; if !sa.is_null() && (*sa).sa_family == AF_INET { let sin = &*(sa as *const SOCKADDR_IN); out.push(std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.S_un.S_addr)).to_string()); } u = (*u).Next; }
+                    while !u.is_null() {
+                        let sa = (*u).Address.lpSockaddr;
+                        if !sa.is_null() {
+                            let ip = match (*sa).sa_family {
+                                AF_INET => Some(std::net::IpAddr::from((*(sa as *const SOCKADDR_IN)).sin_addr.S_un.S_addr.to_ne_bytes())),
+                                AF_INET6 => Some(std::net::IpAddr::from((*(sa as *const SOCKADDR_IN6)).sin6_addr.u.Byte)),
+                                _ => None,
+                            };
+                            if let Some(ip) = ip { out.push((String::new(), ip)); }
+                        }
+                        u = (*u).Next;
+                    }
                 }
                 a = (*a).Next;
             } }

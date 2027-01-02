@@ -188,7 +188,7 @@ fn sx_skip_string(b: &[u8], i: usize) -> Option<usize> {
 /// Skip the remainder of a parenthesized list starting right after `(` (depth = 1).
 #[inline]
 fn sx_skip_list(b: &[u8], mut i: usize) -> Option<usize> {
-    let mut depth = 1u32;
+    let mut depth = 1usize;
     let n = b.len();
     while i < n {
         let c = b[i];
@@ -651,7 +651,7 @@ struct ProjectNamesEntry {
     pcb: String,
     sch: String,
     stamps: Vec<(PathBuf, Option<FileStamp>)>,
-    value: Value,
+    value: Arc<Value>,
 }
 
 struct FilesOfEntry {
@@ -663,15 +663,15 @@ struct FilesOfEntry {
 const FILE_NAMES_CAP: usize = 512;
 const PROJECT_NAMES_CAP: usize = 64;
 const FILES_OF_CAP: usize = 128;
-const FILES_OF_NEG_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+const FILES_OF_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+const FILES_OF_NEG_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 static FILE_NAMES: OnceLock<Mutex<HashMap<FileCacheKey, Arc<ParsedFile>>>> = OnceLock::new();
 static NAMES: OnceLock<Mutex<HashMap<String, ProjectNamesEntry>>> = OnceLock::new();
 static FILES_OF: OnceLock<Mutex<HashMap<String, FilesOfEntry>>> = OnceLock::new();
 #[cfg(test)]
-static XPROBE_PARSE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-#[cfg(test)]
 thread_local! {
-    // files_of walks synchronously. Other tests can look up unrelated projects in parallel.
+    // names_answer parses and files_of walks synchronously. Other tests can read unrelated projects in parallel.
+    static XPROBE_PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static XPROBE_FILES_WALK_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -690,9 +690,9 @@ fn cached_parse_file(path: &Path, is_board: bool) -> (Option<FileStamp>, Option<
             return (Some(stamp), Some(Arc::clone(hit)));
         }
     }
-    let Ok(b) = std::fs::read(path) else { return (Some(stamp), None) };
+    let Ok(b) = crate::plat::read_file(path) else { return (Some(stamp), None) };
     #[cfg(test)]
-    XPROBE_PARSE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    XPROBE_PARSE_COUNT.set(XPROBE_PARSE_COUNT.get() + 1);
     let (mut refs, mut nets) = (BTreeSet::new(), BTreeSet::new());
     let subs = if is_board {
         board_names(&b, &mut refs, &mut nets);
@@ -720,18 +720,18 @@ fn cached_parse_file(path: &Path, is_board: bool) -> (Option<FileStamp>, Option<
 /// When one file changes, unchanged files reuse the per-file parse cache instead of re-parsing the whole project.
 pub fn names_answer(files: &project::Files) -> Value {
     let cache = NAMES.get_or_init(Default::default);
-    if let Some(cached) = {
+    if let Some((stamps, val_arc)) = {
         let g = cache.lock().unwrap_or_else(|e| e.into_inner());
         g.get(&files.pro).and_then(|e| {
             if e.pcb == files.pcb && e.sch == files.sch {
-                Some((e.stamps.clone(), e.value.clone()))
+                Some((e.stamps.clone(), Arc::clone(&e.value)))
             } else {
                 None
             }
         })
     } {
-        if cached.0.iter().all(|(p, st)| file_stamp(p) == *st) {
-            return cached.1;
+        if stamps.iter().all(|(p, st)| file_stamp(p) == *st) {
+            return (*val_arc).clone();
         }
     }
     let (mut refs, mut nets) = (BTreeSet::new(), BTreeSet::new());
@@ -765,6 +765,7 @@ pub fn names_answer(files: &project::Files) -> Value {
     refs.sort_by(|a, b| super::bom::cmp_ref(a, b));
     let nets: Vec<String> = nets.into_iter().collect();
     let v = json!({"pro": files.pro, "pcb": files.pcb, "sch": files.sch, "references": refs, "nets": nets});
+    let v_arc = Arc::new(v);
     {
         let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
         if g.len() >= PROJECT_NAMES_CAP && !g.contains_key(&files.pro) {
@@ -774,10 +775,10 @@ pub fn names_answer(files: &project::Files) -> Value {
             pcb: files.pcb.clone(),
             sch: files.sch.clone(),
             stamps,
-            value: v.clone(),
+            value: Arc::clone(&v_arc),
         });
     }
-    v
+    Arc::try_unwrap(v_arc).unwrap_or_else(|a| (*a).clone())
 }
 
 // Hub side ------------------------------------------------------------------------------------------------------------------------
@@ -848,31 +849,52 @@ fn files_of_watch_stamps(raw: &str, files: &project::Files) -> (Vec<(PathBuf, Op
     (stamps, exists)
 }
 
-fn files_of_neg_watch_stamps(raw: &str) -> Vec<(PathBuf, Option<FileStamp>)> {
-    let mut paths: Vec<PathBuf> = Vec::with_capacity(8);
-    let mut push_unique = |p: PathBuf| {
-        if !p.as_os_str().is_empty() && !paths.contains(&p) {
-            paths.push(p);
-        }
-    };
-    let raw_p = PathBuf::from(raw);
-    push_unique(raw_p.clone());
-    if raw_p.is_dir() {
-        push_unique(raw_p.join(".backplane.json"));
-        for sub in ["boards", "hw", "pcb", "kicad"] {
-            push_unique(raw_p.join(sub));
-        }
-    } else if let Some(parent) = raw_p.parent() {
-        push_unique(parent.to_path_buf());
-        push_unique(parent.join(".backplane.json"));
+// A late project file changes its own folder's stamp, not its grandparent's.
+// Bound the extra stats on hits. A wide or unreadable listing gets a short retry.
+fn miss_children(dir: &Path, children: &mut Vec<PathBuf>) -> std::io::Result<bool> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() || project::skip_walk_dir(&entry.file_name().to_string_lossy())
+            || crate::plat::tcc_protected_dir(&entry.path()) { continue }
+        if children.len() == 32 { return Ok(false) }
+        children.push(entry.path());
     }
-    paths.into_iter().map(|p| { let st = file_stamp(&p); (p, st) }).collect()
+    Ok(true)
+}
+
+fn files_of_miss(raw: &str) -> FilesOfEntry {
+    let root = Path::new(raw);
+    let mut paths = vec![root.to_path_buf()];
+    let mut ttl = FILES_OF_NEG_TTL;
+    if root.is_dir() {
+        paths.push(root.join(".backplane.json"));
+        let mut children = Vec::new();
+        let mut complete = miss_children(root, &mut children).unwrap_or(false);
+        let design = ["boards", "hw", "pcb", "kicad"].map(|sub| root.join(sub));
+        for dir in &design {
+            if children.contains(dir) {
+                // A project can also appear deeper than the watched children.
+                ttl = FILES_OF_RETRY;
+                complete = complete && miss_children(dir, &mut children).unwrap_or(false);
+            }
+        }
+        if complete {
+            paths.extend(children.into_iter().filter(|p| !design.contains(p)));
+        } else {
+            ttl = FILES_OF_RETRY;
+        }
+        paths.extend(design);
+    } else if let Some(parent) = root.parent() {
+        paths.push(parent.to_path_buf());
+        paths.push(parent.join(".backplane.json"));
+    }
+    let watch_stamps = paths.into_iter().map(|p| { let st = file_stamp(&p); (p, st) }).collect();
+    FilesOfEntry { files: None, watch_stamps, watch_exists: Vec::new(), expires_at: Some(std::time::Instant::now() + ttl) }
 }
 
 /// The KiCad project's files, from any path in it (main's canonical copy).
-/// Mtime-validated cache avoids walking the project directory on every periodic `kicad.names` call
-/// (including negative results for non-KiCad repos, validated by root/boards dir mtimes + short TTL)
-/// while immediately detecting added/removed/edited `.kicad_pro`/`.kicad_pcb`/`.kicad_sch` or `.backplane.json`.
+/// Validate by stamp between walks. Cache ordinary misses for a minute, but retry
+/// after five seconds under design folders or when the watch list would be large.
 pub fn files_of(path: &str) -> Option<project::Files> {
     let cache = FILES_OF.get_or_init(Default::default);
     if let Some((watch_stamps, watch_exists, files, expires_at)) = {
@@ -889,41 +911,59 @@ pub fn files_of(path: &str) -> Option<project::Files> {
     }
     #[cfg(test)]
     XPROBE_FILES_WALK_COUNT.set(XPROBE_FILES_WALK_COUNT.get() + 1);
-    let pro = ipc::pro_of(path);
-    if pro.is_empty() {
-        let watch_stamps = files_of_neg_watch_stamps(path);
+    let remember = |entry| {
         let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
         if g.len() >= FILES_OF_CAP && !g.contains_key(path) {
             g.clear();
         }
-        g.insert(path.to_string(), FilesOfEntry {
-            files: None,
-            watch_stamps,
-            watch_exists: Vec::new(),
-            expires_at: Some(std::time::Instant::now() + FILES_OF_NEG_TTL),
-        });
-        return None;
-    }
+        g.insert(path.to_string(), entry);
+    };
     let norm = |s: &str| {
         let mut n = s.replace('\\', "/");
         if n.len() >= 2 && n.as_bytes()[0].is_ascii_alphabetic() && n.as_bytes()[1] == b':' { n.make_ascii_lowercase(); }
         n
     };
-    let dir = Path::new(&pro).parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
-    let mut f = project::read(&dir);
-    if f.pro.is_empty() || norm(&f.pro) != norm(&pro) {
-        let p = Path::new(&pro);
-        let (pcb, sch) = (p.with_extension("kicad_pcb"), p.with_extension("kicad_sch"));
-        f = project::Files { pro: pro.clone(), pcb: if pcb.is_file() { pcb.to_string_lossy().into() } else { String::new() }, sch: if sch.is_file() { sch.to_string_lossy().into() } else { String::new() }, all: vec![] };
-    }
-    let (watch_stamps, watch_exists) = files_of_watch_stamps(path, &f);
-    {
-        let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if g.len() >= FILES_OF_CAP && !g.contains_key(path) {
-            g.clear();
+    // Single-walk fast path for directory inputs: read the canonical design root once instead of
+    // walking the directory tree twice (`ipc::pro_of` -> `project::read` + a second `project::read`).
+    let routed = if crate::plat::fs::is_abs(path) {
+        #[cfg(test)] crate::files::reach::tests::held_in(path);
+        super::canonical::route(path)
+    } else {
+        String::new()
+    };
+    let mut f = if !routed.is_empty() && Path::new(&routed).is_dir() && !super::gerber::is_set_path(Path::new(&routed)) {
+        let droot = super::canonical::design_root(&routed);
+        let rf = project::read(&droot);
+        if rf.pro.is_empty() {
+            remember(files_of_miss(path));
+            return None;
         }
-        g.insert(path.to_string(), FilesOfEntry { files: Some(f.clone()), watch_stamps, watch_exists, expires_at: None });
-    }
+        let pro_dir = Path::new(&rf.pro).parent();
+        if let Some(pd) = pro_dir.filter(|pd| *pd != Path::new(&droot) && pd.join(".backplane.json").is_file()) {
+            let rf2 = project::read(&pd.to_string_lossy());
+            if !rf2.pro.is_empty() && norm(&rf2.pro) == norm(&rf.pro) { rf2 } else { rf }
+        } else {
+            rf
+        }
+    } else {
+        let pro = ipc::pro_of(path);
+        if pro.is_empty() {
+            remember(files_of_miss(path));
+            return None;
+        }
+        let dir = Path::new(&pro).parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
+        let rf = project::read(&dir);
+        if rf.pro.is_empty() || norm(&rf.pro) != norm(&pro) {
+            let p = Path::new(&pro);
+            let (pcb, sch) = (p.with_extension("kicad_pcb"), p.with_extension("kicad_sch"));
+            project::Files { pro: pro.clone(), pcb: if pcb.is_file() { pcb.to_string_lossy().into() } else { String::new() }, sch: if sch.is_file() { sch.to_string_lossy().into() } else { String::new() }, all: vec![] }
+        } else {
+            rf
+        }
+    };
+    let _ = &mut f;
+    let (watch_stamps, watch_exists) = files_of_watch_stamps(path, &f);
+    remember(FilesOfEntry { files: Some(f.clone()), watch_stamps, watch_exists, expires_at: None });
     Some(f)
 }
 
@@ -1051,7 +1091,7 @@ pub(super) fn sheet_uses(root: &Path, texts: &mut HashMap<PathBuf, Vec<u8>>) -> 
     fn walk(file: PathBuf, ids: String, names: String, above: &mut Vec<PathBuf>, texts: &mut HashMap<PathBuf, Vec<u8>>, kids: &mut HashMap<PathBuf, (String, Vec<[String; 3]>)>, out: &mut Vec<SheetUse>) {
         if above.contains(&file) || above.len() > 32 || out.len() >= 4096 { return }
         if !texts.contains_key(&file) {
-            let Ok(b) = std::fs::read(&file) else { return };
+            let Ok(b) = crate::plat::read_file(&file) else { return };
             let mut own = (String::new(), vec![]);
             for f in sexpr::forms(&b).unwrap_or_default() {
                 if f.starts_with(b"(uuid") { own.0 = sexpr::parse(f).arg(0).to_string() }
@@ -1344,15 +1384,61 @@ impl RpcHandler for XprobeRpc {
                     let raw = named_path(hub, p).await;
                     if raw.is_empty() { return reply(Ok(json!({"references": [], "nets": [], "pro": "", "thread": p["thread"]}))) }
                     if !crate::plat::fs::is_abs(&raw) { return reply(Err("project must be an absolute path".into())) }
+                    // Fetch cached full roots (~100ns) or O(|projects| + |active_worktrees|) active hint
+                    // so `kicad.names` never scans 15k+ `m.threads.values()` on active projects/worktrees,
+                    // while keeping `files_of` + root check + `names_answer` in ONE `spawn_blocking` call.
+                    let hint = super::kicad_roots_hint(hub).await;
+                    let home = hub.cfg.home.clone();
                     let raw_fs = raw.clone();
-                    let Some(files) = tokio::task::spawn_blocking(move || files_of(&raw_fs)).await.ok().flatten() else {
-                        return reply(Ok(json!({"references": [], "nets": [], "pro": ""})))
+                    enum NamesCheck {
+                        Empty,
+                        Answer(Value),
+                        NeedFull(project::Files, String),
+                    }
+                    let res = tokio::task::spawn_blocking(move || -> Result<NamesCheck, String> {
+                        let Some(files) = files_of(&raw_fs) else {
+                            return Ok(NamesCheck::Empty);
+                        };
+                        let root = Path::new(&files.pro).parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
+                        let root_ok = super::clean_path_for_under(&root).is_some_and(|rt| {
+                            super::far_kicad_mirror_root(&home, &root)
+                                .as_deref()
+                                .is_some_and(|r| super::is_under_clean(rt, r))
+                                || hint.matches_clean(rt)
+                        });
+                        if root_ok {
+                            return Ok(NamesCheck::Answer(names_answer(&files)));
+                        }
+                        if !hint.is_full() {
+                            return Ok(NamesCheck::NeedFull(files, root));
+                        }
+                        Err(format!("{} is not in a project this hub knows", files.pro))
+                    }).await.unwrap_or_else(|_| Ok(NamesCheck::Answer(json!({}))));
+                    let res = match res {
+                        Ok(NamesCheck::NeedFull(files, root)) => {
+                            let roots = super::kicad_roots(hub).await;
+                            let root_ok = super::clean_path_for_under(&root)
+                                .is_some_and(|rt| roots.iter().any(|r| super::is_under_clean(rt, r)));
+                            if !root_ok {
+                                Err(format!("{} is not in a project this hub knows", files.pro))
+                            } else {
+                                tokio::task::spawn_blocking(move || Ok(Some(names_answer(&files))))
+                                    .await
+                                    .unwrap_or_else(|_| Ok(Some(json!({}))))
+                            }
+                        }
+                        Ok(NamesCheck::Empty) => Ok(None),
+                        Ok(NamesCheck::Answer(v)) => Ok(Some(v)),
+                        Err(e) => Err(e),
                     };
-                    let root = Path::new(&files.pro).parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
-                    if !super::known_root(hub, &root, "").await { return reply(Err(format!("{} is not in a project this hub knows", files.pro))) }
-                    let mut v = tokio::task::spawn_blocking(move || names_answer(&files)).await.unwrap_or_else(|_| json!({}));
-                    v["project"] = json!(raw); v["thread"] = p["thread"].clone();
-                    reply(Ok(v))
+                    match res {
+                        Err(e) => reply(Err(e)),
+                        Ok(None) => reply(Ok(json!({"references": [], "nets": [], "pro": ""}))),
+                        Ok(Some(mut v)) => {
+                            v["project"] = json!(raw); v["thread"] = p["thread"].clone();
+                            reply(Ok(v))
+                        }
+                    }
                 }
                 _ => reply(Err("unknown method".into())),
             }
@@ -1618,23 +1704,23 @@ mod tests {
         };
 
         // 1. Cold call parses all 4 files (pcb + root sch + sub_a + sub_b)
-        let c0 = XPROBE_PARSE_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        let c0 = XPROBE_PARSE_COUNT.get();
         let v1 = names_answer(&files);
-        let c1 = XPROBE_PARSE_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        let c1 = XPROBE_PARSE_COUNT.get();
         assert_eq!(c1 - c0, 4, "cold call should parse all 4 files");
         assert_eq!(v1["references"], json!(["C1", "L1", "R1", "U1"]));
         assert_eq!(v1["nets"], json!(["GND", "NET_A", "NET_B", "SDA"]));
 
         // 2. Warm call parses 0 files
         let v2 = names_answer(&files);
-        let c2 = XPROBE_PARSE_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        let c2 = XPROBE_PARSE_COUNT.get();
         assert_eq!(c2 - c1, 0, "warm call should parse 0 files");
         assert_eq!(v2, v1);
 
         // 3. Edit ONLY sub_a (root sch and pcb unchanged!): must detect edit and re-parse ONLY 1 file
         std::fs::write(&sub_a, r#"(kicad_sch (symbol (property "Reference" "C1")) (symbol (property "Reference" "R99")) (hierarchical_label "NET_A") (hierarchical_label "NET_NEW"))"#).unwrap();
         let v3 = names_answer(&files);
-        let c3 = XPROBE_PARSE_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        let c3 = XPROBE_PARSE_COUNT.get();
         assert_eq!(c3 - c2, 1, "sub-sheet edit should re-parse ONLY the 1 changed sub-sheet");
         assert_eq!(v3["references"], json!(["C1", "L1", "R1", "R99", "U1"]));
         assert_eq!(v3["nets"], json!(["GND", "NET_A", "NET_B", "NET_NEW", "SDA"]));
@@ -1642,7 +1728,7 @@ mod tests {
         // 4. Edit ONLY pcb: must re-parse ONLY 1 file
         std::fs::write(&pcb, r#"(kicad_pcb (net 1 "GND") (footprint "R_0603" (property "Reference" "R1")) (footprint "C_0402" (property "Reference" "C77")))"#).unwrap();
         let v4 = names_answer(&files);
-        let c4 = XPROBE_PARSE_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        let c4 = XPROBE_PARSE_COUNT.get();
         assert_eq!(c4 - c3, 1, "pcb edit should re-parse ONLY the pcb");
         assert_eq!(v4["references"], json!(["C1", "C77", "L1", "R1", "R99", "U1"]));
 
@@ -1651,7 +1737,7 @@ mod tests {
   (sheet (property "Sheetfile" "sub_a.kicad_sch"))
   (sheet (property "Sheetfile" "sub_b.kicad_sch")))"#).unwrap();
         let v5 = names_answer(&files);
-        let c5 = XPROBE_PARSE_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        let c5 = XPROBE_PARSE_COUNT.get();
         assert_eq!(c5 - c4, 1, "root sheet edit should re-parse ONLY the root sheet");
         assert_eq!(v5["references"], json!(["C1", "C77", "L1", "R1", "R99", "U1", "U55"]));
 
@@ -1747,6 +1833,7 @@ mod tests {
 
         // Truncated / unbalanced files must discard partial results (exact parity with sexpr::forms == None).
         for bad in [
+            &b"(kicad_pcb (net 1 GND)))("[..],
             &b"(kicad_pcb (net 1 \"GND\") (footprint \"R\" (property \"Reference\" \"R1\"))"[..],
             &b"(kicad_pcb (net 1 \"GND\") (footprint \"R\" (property \"Reference\" \"R1\")) \"unclosed)"[..],
             &b"(kicad_pcb (net 1 \"GND\")))"[..],
@@ -1756,6 +1843,42 @@ mod tests {
             assert!(r1.is_empty() && n1.is_empty(), "unbalanced board must yield empty");
             let s1 = sheet_names(bad, &mut r1, &mut n1);
             assert!(r1.is_empty() && n1.is_empty() && s1.is_empty(), "unbalanced sheet must yield empty");
+        }
+    }
+
+    #[test]
+    fn files_of_miss_watches_existing_folders_and_bounds_retries() {
+        use std::time::{Duration, Instant};
+        for (child, wide, seconds) in [("foo", false, 60), ("boards/foo", false, 5),
+                                      ("boards/0/demo", false, 5), ("boards/0", true, 5)] {
+            let d = crate::plat::tmp::dir("xprobe-miss");
+            std::fs::create_dir_all(d.join(child)).unwrap();
+            if wide {
+                for n in 1..200 { std::fs::create_dir(d.join(format!("boards/{n}"))).unwrap(); }
+            }
+            let raw = d.to_str().unwrap();
+            let walks = XPROBE_FILES_WALK_COUNT.get();
+            let start = Instant::now();
+            assert!(files_of(raw).is_none());
+            for _ in 0..12 { assert!(files_of(raw).is_none()); }
+            assert_eq!(XPROBE_FILES_WALK_COUNT.get() - walks, 1);
+            {
+                let mut cache = FILES_OF.get().unwrap().lock().unwrap();
+                let miss = cache.get_mut(raw).unwrap();
+                let ttl = Duration::from_secs(seconds);
+                let expiry = miss.expires_at.unwrap();
+                assert!((start + ttl..=Instant::now() + ttl).contains(&expiry), "{child}");
+                if wide {
+                    assert_eq!(miss.watch_stamps.len(), 6);
+                } else {
+                    let watched = d.join(if child == "boards/0/demo" { "boards/0" } else { child });
+                    assert!(miss.watch_stamps.iter().any(|(p, stamp)| *p == watched && stamp.is_some()));
+                }
+                // Advance the entry to its retry without sleeping in the suite.
+                miss.expires_at = Some(expiry - ttl);
+            }
+            assert!(files_of(raw).is_none());
+            assert_eq!(XPROBE_FILES_WALK_COUNT.get() - walks, 2);
         }
     }
 
@@ -1811,6 +1934,45 @@ mod tests {
         assert_eq!(w5 - w4, 1, "re-creating .kicad_pcb must invalidate FILES_OF");
         assert_eq!(f4.pcb, pcb_s);
 
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn files_of_single_walk_and_names_answer_cache_parity_and_bench() {
+        let d = crate::plat::tmp::dir("xprobe-single-walk-bench");
+        let bdir = d.join("boards").join("amp");
+        std::fs::create_dir_all(&bdir).unwrap();
+        let pro = bdir.join("amp.kicad_pro");
+        let pcb = bdir.join("amp.kicad_pcb");
+        let sch = bdir.join("amp.kicad_sch");
+        std::fs::write(&pro, "{}").unwrap();
+        let mut pcb_txt = String::from("(kicad_pcb (version 20240108)\n");
+        for i in 1..=200 {
+            pcb_txt.push_str(&format!("  (net {i} \"NET_{i}\")\n  (footprint \"R\" (property \"Reference\" \"R{i}\"))\n"));
+        }
+        pcb_txt.push(')');
+        std::fs::write(&pcb, &pcb_txt).unwrap();
+        std::fs::write(&sch, "(kicad_sch (version 20231120) (label \"VCC_3V3\"))").unwrap();
+
+        let dir_s = d.to_string_lossy().to_string();
+        let f = files_of(&dir_s).unwrap();
+        assert_eq!(f.pro, pro.to_string_lossy());
+        assert_eq!(f.pcb, pcb.to_string_lossy());
+        assert_eq!(f.sch, sch.to_string_lossy());
+
+        let v_cold = names_answer(&f);
+        assert_eq!(v_cold["references"].as_array().unwrap().len(), 200);
+        assert_eq!(v_cold["nets"].as_array().unwrap().len(), 201);
+
+        let iters = 200usize;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            let f2 = files_of(&dir_s).unwrap();
+            let v2 = names_answer(&f2);
+            assert_eq!(v2["references"].as_array().unwrap().len(), 200);
+        }
+        let warm_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        eprintln!("BENCH kicad.names warm files_of+names_answer (200 refs, 201 nets): {warm_us:.1}us/call");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

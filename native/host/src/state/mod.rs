@@ -39,6 +39,8 @@ impl Hasher for Fnv1aHasher {
 pub type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<Fnv1aHasher>>;
 pub type FastSet<K> = HashSet<K, BuildHasherDefault<Fnv1aHasher>>;
 
+/// where a bot's own threads live
+pub mod botplace;
 pub mod pebble;
 // the digest-skipped families (UberOp, wakes, locks, TurnUsage, deploys, todos by tools/person/agent, Reminded): the state lane's
 pub mod fam;
@@ -126,6 +128,8 @@ impl RoomNav {
     pub fn swarm(&self) -> bool { self.kind == "swarm" }
     /// a swarm the sidebar lists (active or paused; one over leaves it, as a settled thread does)
     pub fn swarm_live(&self) -> bool { self.swarm() && self.state != "stopped" && self.state != "done" }
+    /// a plain room the lists show, under `id`: no bots' exchange, swarm or direct line
+    pub fn listed(&self, id: &str) -> bool { !self.ephemeral && !self.swarm() && !id.split_once('~').map_or(id, |(_, own)| own).starts_with("dm:") }
 }
 /// Per-thread bitfield synced with `PebbleIndex`, `queue` (`fallback:held:`), `swarm_of`, `runs`, and `snooze_until`
 /// for zero-hash-lookup status & sidebar classification on the ~99.5% of idle/completed threads.
@@ -214,6 +218,8 @@ pub struct State {
     pub rooms_nav: HashMap<String, RoomNav>,
     /// a swarm's member thread -> its room (the sidebar shows the swarm once, not its threads)
     #[serde(default)] pub swarm_of: HashMap<String, String>,
+    /// PushSent/PushCleared: the badge the phones were last told (open asks and notifications not read yet). Unread offers Mark all as read while it is not 0
+    #[serde(default)] pub push_badge: u64,
     /// ThreadSnoozed: the time a thread's snooze ends (Nav.until); 0 / absent: never snoozed
     pub snooze_until: HashMap<String, u64>,
     /// ModesSet: a thread's permission mode when it is not the default ("approval-required", "auto-accept-edits", "auto"); absent: full access
@@ -268,7 +274,8 @@ pub struct State {
     /// (`@bot`, `>thread`, `%project`, `#room`, `$skill`, `summary.*`) change.
     #[serde(skip)]
     pub ref_rev: u64,
-    /// Fine-grained monotonic counter bumped only when `rooms_nav` changes (`RoomSet` / `RoomDeleted`).
+    /// Fine-grained monotonic counter bumped only when `rooms_nav` changes (`RoomSet` / `RoomDeleted`) or a listed room's
+    /// project may have (`room_project`: a member thread moved, came or went, or the projects did).
     #[serde(skip)]
     pub rooms_rev: u64,
     /// Fine-grained monotonic counter bumped when Quick Chats (`project == "chats"`) or the project list
@@ -378,7 +385,6 @@ pub(crate) fn setting_affects_tick(k: &str) -> bool {
         || k.starts_with("wake.")
         || k.starts_with("wakes.")
         || k.starts_with("project.dormant.")
-        || k.starts_with("told.")
 }
 
 #[inline]
@@ -494,7 +500,7 @@ fn n(e: &Value, k: &str) -> Option<u64> { Some(fam::json::gnat(e, k, 0)) }
 
 /// Setting.blank_gone: an empty value removes these keys
 fn blank_gone(k: &str) -> bool {
-    ["told.", "rule.", "board.", "launch.input.", "fallback.input.", "voice.e.", "voice.l.", "turn.live.", "suggest."].iter().any(|p| k.starts_with(p))
+    ["told.", "rule.", "board.", "thread.moving.", "launch.input.", "fallback.input.", "voice.e.", "voice.l.", "turn.live.", "suggest."].iter().any(|p| k.starts_with(p))
 }
 
 /// Whether a thread id (local or mirrored `<link>~<id>`) has the id shape of an internal mailroom run (`run<digit>...`, `run-...`) or private coordination lane (`mailcoord-...`).
@@ -608,6 +614,7 @@ pub(crate) fn setting_affects_sidebar(k: &str) -> bool {
         "turn.last.",
         "turn.speed.",
         "turn.tier.",
+        "prompt.pick.",
         "turn.models.",
         "turn.dur.",
         "usage.",
@@ -842,7 +849,7 @@ fn liveness_sidebar_fields(raw: &str) -> (bool, std::borrow::Cow<'_, str>) {
 /// Skips `scratch`, `chats`, and `is_mail_run_id` threads which `merged_projects_core` always excludes.
 #[inline]
 fn is_hidden_join_project(proj: &str) -> bool {
-    proj == "scratch" || proj == "chats" || proj.ends_with("~chats") || proj.ends_with("~scratch")
+    proj == "scratch" || proj == "chats" || crate::state::botplace::owned(proj) || proj.ends_with("~chats") || proj.ends_with("~scratch")
 }
 
 #[inline]
@@ -1510,15 +1517,16 @@ impl State {
             changed
         };
         if !changed { return }
-        let affects_tick = if let Some(tid) = k.strip_prefix("autosettle.quiet.") {
-            self.pebble.has_settle_cand(tid)
+        if k.starts_with("told.") {
+            self.told_rev = self.told_rev.wrapping_add(1);
         } else {
-            setting_affects_tick(k)
-        };
-        if affects_tick {
-            self.tick_rev = self.tick_rev.wrapping_add(1);
-            if k.starts_with("told.") {
-                self.told_rev = self.told_rev.wrapping_add(1);
+            let affects_tick = if let Some(tid) = k.strip_prefix("autosettle.quiet.") {
+                self.pebble.has_settle_cand(tid)
+            } else {
+                setting_affects_tick(k)
+            };
+            if affects_tick {
+                self.tick_rev = self.tick_rev.wrapping_add(1);
             }
         }
         let old_thread_parent = k.strip_prefix("thread.parent.").and_then(|cid| self.pebble.thread_parent(cid).map(str::to_string));
@@ -1685,6 +1693,7 @@ impl State {
                     .or_else(|| k.strip_prefix("sidebar.pagehost."))
                     .or_else(|| k.strip_prefix("sidebar.hide."))
                     .or_else(|| k.strip_prefix("thread.tree."))
+                    .or_else(|| k.strip_prefix("thread.moving."))
                     .or_else(|| k.strip_prefix("sidebar.folder.of."))
                 {
                     self.bump_proj_sidebar_for_thread_opaque(tid);
@@ -1721,12 +1730,15 @@ impl State {
                     if !v.is_empty() {
                         self.bump_proj_sidebar_for_thread(v);
                     }
+                } else if let Some(key) = k.strip_prefix("sidebar.fold.") {
+                    // Merged keys (origin, machine/id, linked group) need not be local ids.
+                    // The row cache checks the fold bit by merged key. No thread facts changed.
+                    if self.projects.contains_key(key) { self.bump_proj_sidebar(key); }
                 } else if let Some(pid) = k.strip_prefix("project.pick.")
                     .or_else(|| k.strip_prefix("project.icon."))
                     .or_else(|| k.strip_prefix("project.color."))
                     .or_else(|| k.strip_prefix("sidebar.visit."))
                     .or_else(|| k.strip_prefix("sidebar.pin."))
-                    .or_else(|| k.strip_prefix("sidebar.fold."))
                     .or_else(|| k.strip_prefix("sidebar.wait."))
                     .or_else(|| k.strip_prefix("sidebar.archived."))
                     .or_else(|| k.strip_prefix("sidebar.group."))
@@ -1851,6 +1863,11 @@ impl State {
             }
         }
     }
+    /// A thread that left swarm `room`: a row of its own again, unless another swarm has it since.
+    fn leave_swarm(&mut self, thread: &str, room: &str) {
+        if self.swarm_of.get(thread).map(String::as_str) != Some(room) { return }
+        self.swarm_of.remove(thread); self.set_thread_bit(thread, PB_SWARM_MEMBER | PB_LIVE_SWARM_MEMBER, false);
+    }
     fn get(&self, k: &str, d: &str) -> String { self.settings.get(k).cloned().unwrap_or_else(|| d.to_string()) }
     /// Settings entries whose key starts with `prefix`, in sorted key order (O(log N + K), zero allocation).
     pub fn settings_prefix<'a, 'b>(&'a self, prefix: &'b str) -> impl Iterator<Item = (&'a String, &'a String)> + 'b
@@ -1937,7 +1954,7 @@ impl State {
         if t.deleted {
             return false;
         }
-        if t.project == "chats" {
+        if t.project == "chats" || crate::state::botplace::owned(&t.project) {
             return !t.archived && (t.pebble_bits & PB_SWARM_MEMBER) == 0;
         }
         if t.project.is_empty()
@@ -1947,6 +1964,22 @@ impl State {
             return false;
         }
         !t.archived || (t.pebble_bits & PB_WANTS_PERSON) != 0
+    }
+
+    /// The one project a plain room belongs to, whose sidebar row lists it: the one it names, else the one all its member threads are in. None for
+    /// a room of bots alone, one whose threads are of several projects or of one this hub does not know, and one of a project that is gone: those
+    /// stay in the Crew list, so every room is in exactly one place.
+    pub fn room_project<'a>(&'a self, r: &'a RoomNav) -> Option<&'a str> {
+        let mut own = (!r.project.is_empty()).then_some(r.project.as_str());
+        if own.is_none() {
+            for t in &r.threads {
+                let t = self.threads.get(t)?;
+                if t.deleted { continue }
+                if own.is_some_and(|p| p != t.project) { return None }
+                own = Some(t.project.as_str());
+            }
+        }
+        own.filter(|p| !is_hidden_join_project(p) && self.projects.get(*p).is_some_and(|x| !x.removed))
     }
 
     /// One event line. Returns false when decoder would refuse it (it then counts nowhere).
@@ -2069,7 +2102,10 @@ impl State {
                         }
                     }
                 }
-                if matches!(kind, "RoomSet" | "RoomDeleted") {
+                if matches!(kind, "RoomSet" | "RoomDeleted" | "ProjectCreated" | "ProjectRemoved")
+                    || matches!(kind, "ThreadCreated" | "ThreadDeleted" | "ThreadProjectSet")
+                        && s(e, "id").or_else(|| s(e, "thread")).is_some_and(|t| self.rooms_nav.values().any(|r| !r.swarm() && r.threads.iter().any(|x| x == t)))
+                {
                     self.rooms_rev = self.rooms_rev.wrapping_add(1);
                 }
                 let touches_tree = match kind {
@@ -2136,7 +2172,7 @@ impl State {
                                     .filter(|t| !t.is_empty())
                                     .or_else(|| e.get("id").and_then(Value::as_str))
                                     .unwrap_or("");
-                                if matches!(kind, "ThreadCreated" | "ThreadDeleted" | "ThreadOrdered" | "ThreadParentSet" | "ThreadMerged" | "RunSet" | "ThreadSnoozed" | "ThreadUnsnoozed") {
+                                if matches!(kind, "ThreadCreated" | "ThreadArchived" | "ThreadDeleted" | "ThreadOrdered" | "ThreadParentSet" | "ThreadMerged" | "RunSet" | "ThreadSnoozed" | "ThreadUnsnoozed") {
                                     self.bump_proj_sidebar_for_thread_opaque(tid);
                                 } else {
                                     self.bump_proj_sidebar_for_thread(tid);
@@ -2177,7 +2213,7 @@ impl State {
                                     self.bump_proj_sidebar_global();
                                 } else {
                                     if !parent.is_empty() { self.bump_proj_sidebar_for_thread(parent); }
-                                    if !child.is_empty() { self.bump_proj_sidebar_for_thread(child); }
+                                    if !child.is_empty() { self.bump_proj_sidebar_for_thread_opaque(child); }
                                 }
                             }
                             "TaskStateSet" => {
@@ -2676,6 +2712,7 @@ impl State {
                 if self.run_hidden(id) && !self.pebble.is_bot_thread(id) && !self.swarm_of.contains_key(id) { sidebar_skip = true; }
                 let t = self.thread_mut(id); t.override_ = Override::None;
                 if !(t.unsettled_at >= t.settled_at) { t.unsettled_at = t.settled_at.max(at); }
+                self.sync_pebble_thread(id);
                 self.sync_settle_cand(id);
             }
             // Archive is Settle now (the person, 2026-11-15: "just have it settle, it's a thread"): an archive in the log, old or new, is read as a
@@ -2783,17 +2820,21 @@ impl State {
             "RoomSet" => { let id = s(e,"id")?; let old = self.rooms_nav.get(id).cloned(); let was = old.as_ref().map_or((false,false),|r|(r.ephemeral,r.closed)); let (ephemeral,closed) = room_life(e,was);
                 let keep = |k: &str, o: Option<&String>| e.get(k).and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| o.cloned().unwrap_or_default());
                 let o = old.as_ref(); let ms: Vec<&str> = s(e,"members")?.split('\n').filter(|s|!s.is_empty()).collect();
-                for t in o.map(|r| r.threads.clone()).unwrap_or_default() { self.swarm_of.remove(&t); self.set_thread_bit(&t, PB_SWARM_MEMBER | PB_LIVE_SWARM_MEMBER, false); }
+                for t in o.map(|r| r.threads.clone()).unwrap_or_default() { self.leave_swarm(&t, id); }
                 let kind = keep("kind", o.map(|r| &r.kind)); let threads: Vec<String> = ms.iter().filter_map(|m| m.strip_prefix("thread:")).map(str::to_string).collect();
                 let state_s = keep("state", o.map(|r| &r.state));
                 let swarm_live = kind == "swarm" && state_s != "stopped" && state_s != "done";
-                if kind == "swarm" { for t in &threads { self.swarm_of.insert(t.clone(), id.to_string()); self.set_thread_bit(t, PB_SWARM_MEMBER, true); self.set_thread_bit(t, PB_LIVE_SWARM_MEMBER, swarm_live); } }
+                // (a thread is in one swarm that lives: one that is over never takes it from there. An existing thread that joined one, bots/adopt.rs, is back in
+                // its project's list when that swarm is over; one started for a swarm stays with it)
+                if kind == "swarm" { for t in &threads {
+                    if !swarm_live && (self.swarm_of.contains_key(t) || visible::adopted_at(&self.get(&format!("room.member.{id}.thread:{t}"), "")) > 0) { continue }
+                    self.swarm_of.insert(t.clone(), id.to_string()); self.set_thread_bit(t, PB_SWARM_MEMBER, true); self.set_thread_bit(t, PB_LIVE_SWARM_MEMBER, swarm_live); } }
                 let at = e["at"].as_u64().unwrap_or(0);
                 let rnav = RoomNav { name:s(e,"name")?.into(), members:ms.len(), ephemeral, closed, kind, project: keep("project", o.map(|r| &r.project)), state: state_s, reason: keep("reason", o.map(|r| &r.reason)),
                     threads, created: o.map_or(at, |r| r.created), last: o.map_or(at, |r| r.last.max(at)) };
                 self.pebble.upsert_room(id, &rnav);
                 self.rooms_nav.insert(id.into(), rnav); }
-            "RoomDeleted" => { let id = s(e,"id")?; if let Some(r) = self.rooms_nav.remove(id) { for t in r.threads { self.swarm_of.remove(&t); self.set_thread_bit(&t, PB_SWARM_MEMBER | PB_LIVE_SWARM_MEMBER, false); } } self.pebble.remove_room(id); }
+            "RoomDeleted" => { let id = s(e,"id")?; if let Some(r) = self.rooms_nav.remove(id) { for t in r.threads { self.leave_swarm(&t, id); } } self.pebble.remove_room(id); }
             "RoomPosted" => {
                 let room_id = s(e, "room")?;
                 let at = e["at"].as_u64().unwrap_or(0);
@@ -2835,7 +2876,8 @@ impl State {
                 }
                 let before = fam::ext::task_before(self, task);
                 self.tasks.insert(task.into(), (parent.into(), child.into(), false, TaskSt::Queued));
-                let old = self.pebble.on_task(task, parent, child, false);
+                let delivered = self.ext.delivered.contains(task);
+                let old = self.pebble.on_task(task, parent, child, false, delivered);
                 if let Some((old_p, old_c)) = old {
                     if !old_p.is_empty() && old_p != parent {
                         let on = self.pebble.has_active_task(&old_p);
@@ -2875,7 +2917,8 @@ impl State {
                 {
                     sidebar_skip = true;
                 }
-                let old = self.pebble.on_task(task, &p, &c, term);
+                let delivered = self.ext.delivered.contains(task);
+                let old = self.pebble.on_task(task, &p, &c, term, delivered);
                 if let Some((old_p, old_c)) = old {
                     if !old_p.is_empty() && old_p != p { let on = self.pebble.has_active_task(&old_p); self.set_thread_bit(&old_p, PB_ACTIVE_TASK, on); }
                     if !old_c.is_empty() && old_c != c { let on = self.pebble.is_task_child(&old_c); self.set_thread_bit(&old_c, PB_TASK_CHILD, on); let nb = on && self.pebble.has_non_bot_task_parent(&old_c, self); self.set_thread_bit(&old_c, PB_NON_BOT_TASK_CHILD, nb); self.sync_settle_cand(&old_c); }
@@ -2883,6 +2926,12 @@ impl State {
                 if !p.is_empty() { let on = self.pebble.has_active_task(&p); self.set_thread_bit(&p, PB_ACTIVE_TASK, on); }
                 if !c.is_empty() { let on = self.pebble.is_task_child(&c); self.set_thread_bit(&c, PB_TASK_CHILD, on); let nb = on && self.pebble.has_non_bot_task_parent(&c, self); self.set_thread_bit(&c, PB_NON_BOT_TASK_CHILD, nb); self.sync_settle_cand(&c); }
                 fam::ext::task_index(self, task, before); }
+            // (a test push says the badge as it is)
+            "PushSent" | "PushCleared" => { let n = e.get("badge").and_then(Value::as_u64).unwrap_or(0);
+                if n != self.push_badge {
+                    self.push_badge = n;
+                    self.sidebar_rev = self.sidebar_rev.wrapping_add(1); self.non_swarm_sidebar_rev = self.non_swarm_sidebar_rev.wrapping_add(1);
+                } }
             "AskOpened" => { let (id, th) = (s(e, "id")?, s(e, "thread")?); self.asks.insert(id.into(), (th.into(), true));
                 if let Some(old_th) = self.pebble.on_ask_opened(id, th) {
                     let on = self.pebble.has_open_ask(&old_th); self.set_thread_bit(&old_th, PB_OPEN_ASK, on);
@@ -3280,6 +3329,28 @@ mod tests {
         assert_eq!(s.jump_rev, jr, "autosettle.output/read and sidebar.wait must not bump jump_rev");
         s.apply(&serde_json::json!({"$":"MessagePosted","thread":"tj","msg":"usr1","role":"user","text":"hello","at":1014}));
         assert_ne!(s.jump_rev, jr, "user MessagePosted updates activity and must bump jump_rev");
+    }
+
+    /// docs/SWARM.md, "Existing threads": such a thread is a row of its project again once it is out of a live swarm; one started for a swarm stays with it.
+    #[test]
+    fn an_existing_thread_is_back_in_its_projects_list_when_its_swarm_is_over() {
+        use serde_json::json;
+        let mut s = State::new();
+        s.apply(&json!({"$":"ProjectCreated","id":"p1","title":"P","root":"/r","at":1}));
+        for t in ["t1", "t2", "t3"] { s.apply(&json!({"$":"ThreadCreated","id":t,"project":"p1","title":t,"env":"local","branch":"","worktree":"","provider":"claude","model":"","at":2})); }
+        let room = |id: &str, ms: &str, state: &str, at: u64| json!({"$":"RoomSet","id":id,"name":id,"members":ms,"kind":"swarm","project":"p1","state":state,"at":at});
+        let joins = |id: &str, t: &str, at: u64| json!({"$":"SettingSet","key":format!("room.member.{id}.thread:{t}"),"value":json!({"name":t,"adopted":at}).to_string(),"at":at});
+        let of = |s: &State, t: &str| s.swarm_of.get(t).cloned().unwrap_or_default();
+        s.apply(&room("r1", "thread:t1\nthread:t2", "", 10)); s.apply(&joins("r1", "t1", 10));
+        assert_eq!((of(&s, "t1"), of(&s, "t2")), ("r1".into(), "r1".into())); assert_eq!((visible::joined_at(&s, "t1"), visible::joined_at(&s, "t2"), visible::joined_at(&s, "t3")), (10, 0, 0));
+        s.apply(&room("r1", "thread:t1\nthread:t2", "paused", 11)); assert_eq!(of(&s, "t1"), "r1", "a paused swarm is live");
+        let sr = s.sidebar_rev; s.apply(&room("r1", "thread:t1\nthread:t2", "done", 12));
+        assert_eq!((of(&s, "t1"), of(&s, "t2")), (String::new(), "r1".into())); assert_ne!(s.sidebar_rev, sr); assert_eq!(visible::joined_at(&s, "t1"), 0);
+        // in another swarm since: a later word on the old one takes nothing from it
+        s.apply(&room("r2", "thread:t1\nthread:t3", "", 13)); s.apply(&joins("r2", "t1", 13)); s.apply(&joins("r2", "t3", 13));
+        s.apply(&room("r1", "thread:t1\nthread:t2", "stopped", 14)); assert_eq!(of(&s, "t1"), "r2"); s.apply(&json!({"$":"RoomDeleted","id":"r1","at":15})); assert_eq!((of(&s, "t1"), of(&s, "t2")), ("r2".into(), String::new()));
+        // removed from a live one
+        s.apply(&room("r2", "thread:t1", "", 16)); assert_eq!((of(&s, "t1"), of(&s, "t3")), ("r2".into(), String::new()));
     }
 
     #[test]

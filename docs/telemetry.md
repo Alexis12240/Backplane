@@ -17,6 +17,9 @@ Nothing else is ever put in a request.
   `nightly`), OS (`linux`, `darwin`, `windows`), architecture (`x64`,
   `arm64`), UTC date, and the id's proof of work.
 - **update**: the same, plus the previous version.
+- **heartbeat**: the same identity and platform fields. It records that a
+  hub is running on that UTC day, at most once per id per UTC day (even with
+  zero UI actions). Used to count running hubs separately from UI activity.
 - **active**: the same identity and platform fields. It counts the UTC day of
   a successful authenticated allowlisted UI action, at most once per id per
   day. The allowlist is `turn.start`, `thread.create`, `bots.say`,
@@ -51,7 +54,7 @@ Each event's keys are exactly `e`, `day`, `id`, `share` (always `true`),
 Telemetry is **opt-out**, but nothing leaves the hub before the person could
 have seen what is sent.
 
-- **New installs.** Setup's first step has a telemetry row that says exactly
+- **New installs.** Setup's first step has a **More options → Share anonymous usage** row that says exactly
   what is sent, with **On** preselected. Pressing **Off** there turns all
   telemetry off. Finishing setup with it on (Done, End setup or Open the
   uberbot) counts as the choice: the hub records `telemetry.notice = setup`
@@ -70,7 +73,7 @@ have seen what is sent.
   and setup. That covers `telemetry.share = off`, the expanded answer
   `telemetry.usage.asked = 0`, and an earlier setup decline
   `onboard.usage = off`. Only the person's own later **On** changes it, in
-  Settings, Privacy or setup's row, through the token-bound
+  Settings → About → Privacy or setup's row, through the token-bound
   `telemetry.choice`. An existing install with an Off never sees the notice
   and sends nothing.
 - **A 0.14 Off comes across.** The 0.14 import brings 0.14's choice
@@ -89,7 +92,7 @@ have seen what is sent.
   old id's queue, acknowledgements and counters are dropped and the new id
   registers again. It never enables telemetry or changes the choice.
 
-Settings, Privacy on every client has **Share anonymous usage** with these
+Settings → About → Privacy on every client has **Share anonymous usage** with these
 controls:
 
 - On and Off.
@@ -120,16 +123,21 @@ One pass runs at a time. Each pass does this:
 1. Reads the choice. If sending is not allowed, it deletes the telemetry
    files and stops.
 2. Plans: a new id if there is none or the reset marker moved, an update if
-   the version changed, and an active event for a day with a UI action.
+   the version changed, a heartbeat event for the current UTC day while the
+   hub is running, and an active event for a day with a UI action.
 3. Solves the install's 18-bit SHA-256 proof of work (`bp-pow1:<id>:<hex>`)
    off the async runtime.
 4. Saves the outbox.
 5. Asks the hub again right before each HTTP request whether sending is still
    allowed and the id is still current. An Off or a reset made meanwhile wins.
-6. Sends up to 50 ready events in at most 16 KiB.
-7. Sends the usage snapshots, separately and only once the install is
+6. Sends up to 50 ready core events (`install`, `update`, `active`) in at
+   most 16 KiB.
+7. Sends up to 50 ready `heartbeat` events in a separate request, only once
+   the install is registered. An older receiver's rejection of `heartbeat`
+   then never costs `install`, `update`, or `active` events.
+8. Sends the usage snapshots, separately and only once the install is
    registered. An older receiver's rejection of usage then never costs the
-   install, update and activity events.
+   events above.
 
 The worker serializes senders per home and saves a second private copy in
 `state.backup.json` before sending. Missing or corrupt primary state recovers
@@ -142,15 +150,20 @@ install id are discarded.
 retry time, and survives restarts, so offline events are sent when the network
 comes back. The field names are the 0.14 state file's, so an old file still
 reads; anonymous or unanswered entries from earlier versions are dropped,
-never released.
+never released. A missing, empty or zero legacy reset marker matches the
+default only when there is no reset or consent generation. An explicit
+reset still rotates the id.
 
 The queue is de-duplicated: one install per id, one update per version, one
-active per day. It expires after seven days and caps at 200 events, dropping
-the oldest activity first. Only HTTP 202 or a permanent 400/401/403/409/413
-consumes a batch. Anything else, including no answer, keeps it and waits at
-least an hour, or longer if a numeric `Retry-After` says so. The receiver also
-de-duplicates installs, updates and actives by id, so a resend after a crash
-counts once.
+heartbeat per day, one active per day. It expires after seven days and caps
+at 200 events, dropping the oldest daily events first. Only HTTP 202 or a
+permanent 400/401/403/409/413 consumes a batch. The sender signs at dispatch
+and retries a 400 with the receiver's timestamp error after clock skew.
+It checks actual UTC dates before batching and verifies saved proofs again.
+A retryable error or no answer keeps the batch and waits at least an hour,
+or longer if a numeric `Retry-After` says so. The receiver also de-duplicates
+installs, updates,
+heartbeats and actives by id, so a resend after a crash counts once.
 
 **HTTP.** The hub runs `curl --disable` with a private config and body file
 in the telemetry directory, removed after each attempt. Nothing is on its
@@ -172,12 +185,19 @@ endpoint and the key in, on tag pushes and nightlies, using `option_env!`:
 
 Missing or malformed credentials fail every stable, prerelease and nightly
 build. This includes manually started nightlies and Linux-only nightlies.
-Each target runs its packaged hub to check the compiled configuration and
-version channel, then sends a signed install to a loopback receiver with
-disposable credentials. The publish job independently checks the compiled
-marker in every native archive and verifies the copies inside the legacy
-bundles against the signed manifest. A missing target or marker stops
-publication. See [the release playbook](release-playbook.md).
+Each target runs the archived hub offline to check its endpoint, version,
+channel and exact key id and key against the release inputs. The probe then
+starts a temporary home with disposable dev credentials and a loopback
+receiver. It verifies a fresh install, changes only the saved version,
+restarts and verifies the update and a successful authenticated project
+action. All three events must share the verified id. The receiver checks
+the schema, target, timestamp, nonce, HMAC and 18-bit install proof.
+
+The macOS runner repeats the checks on the separately signed disk image hub.
+Each runner records its results with the package digests. Before publication
+the workflow requires matching results for every signed archive, checks its
+compiled marker and verifies the copies inside the legacy bundles. The
+results stay in CI. See [the release playbook](release-playbook.md).
 
 Only a direct dry run of `release.yml` (`workflow_dispatch` without
 `inputs.nightly`) skips these checks. The build clears inherited telemetry
@@ -268,12 +288,15 @@ before the acknowledgement is saved only causes an idempotent resend.
 - `settings::telemetry` covers the choice, the gate and the notice.
 - `settings::telemetry_send` covers the wire fields and order, the envelope,
   the HMAC, the proof of work, the validators and the planner. The planner
-  tests check at most one active per day, the reset rotating only the id, the
-  backoff and consumed statuses, expiry and the cap, batch limits and reading
-  a 0.14 state file.
+  tests check at most one heartbeat and one active per day, day rollover, the
+  reset rotating only the id, the backoff and consumed statuses, expiry and
+  the cap, batch limits and reading a 0.14 state file.
 - Its end-to-end tests start a hub on a temporary home and a loopback
   receiver that checks the signature as the real one does. They cover each
-  consent path:
+  consent path, daily running-hub heartbeats (including zero UI actions,
+  deduplication, rollover, and backward-compatible rejection by an older
+  receiver without costing install/update/active), and that `active` only
+  fires on the 7 allowlisted UI actions:
   - a new install that keeps it on;
   - a new install that turns it off in setup;
   - an existing install upgraded with no answer (the notice shows, then it

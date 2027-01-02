@@ -45,6 +45,7 @@ async fn kicad(argv: &[String]) -> Ran { kicad_with(argv, false).await }
 async fn kicad_with(argv: &[String], ro: bool) -> Ran {
     let Some((c, rest)) = argv.split_first() else { return Ran::of(127, MISSING) };
     if c.is_empty() { return Ran::of(127, MISSING) }
+    if let Some(why) = super::kicad::deeplayers::args_refused(c, rest) { return Ran::of(2, &why) }
     let a = rest.iter().map(String::as_str).collect::<Vec<_>>();
     let models = super::kicad::blood::model_env(c);
     let env = models.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>();
@@ -114,8 +115,11 @@ fn parts_of(root: &str) -> Vec<bom::Part> {
         let p = todo.remove(0);
         let bs = plotread::version_env(&p, &git::GIT_ENV);
         let kd = plotread::kids(&p, &bs);
-        known.push(p.clone());
-        for (_, f) in kd.sheets { if !known.contains(&f) && !todo.contains(&f) { todo.push(f) } }
+        known.push(plotread::sheet_key(&p));
+        for (_, f) in kd.sheets {
+            let fk = plotread::sheet_key(&f);
+            if !known.contains(&fk) && !todo.iter().any(|t| plotread::sheet_key(t) == fk) { todo.push(f) }
+        }
         shs.push(bom::Sheet { path: p, text: bs });
     }
     bom::parts("", &shs)
@@ -151,8 +155,13 @@ async fn bound_load(root: &str, sch: &str) -> String {
         if r.code != 0 { return bj::trim(&r.out).to_string() }
         let q = p.clone();
         let kd = tokio::task::spawn_blocking(move || plotread::kids(&q, &plotread::version_env(&q, &git::GIT_ENV))).await;
-        known.push(p);
-        if let Ok(kd) = kd { for (_, f) in kd.sheets { if !known.contains(&f) && !todo.contains(&f) { todo.push(f) } } }
+        known.push(plotread::sheet_key(&p));
+        if let Ok(kd) = kd {
+            for (_, f) in kd.sheets {
+                let fk = plotread::sheet_key(&f);
+                if !known.contains(&fk) && !todo.iter().any(|t| plotread::sheet_key(t) == fk) { todo.push(f) }
+            }
+        }
     }
     if todo.is_empty() { String::new() } else { "release schematic hierarchy exceeds 64 files".into() }
 }
@@ -270,12 +279,12 @@ fn checks_report(thread: &str, o: &J) -> Value {
 
 // Checklist
 /// RvJob.tick: a box ticked or cleared in the project's .backplane/checklist.md (made from the default list the first time); the boxes as they are now
-fn tick(cwd: &str, index: u64) -> Option<String> {
+fn tick(cwd: &str, index: u64, done: Option<bool>) -> Option<String> {
     let (dir, path) = (format!("{cwd}/.backplane"), format!("{cwd}/.backplane/checklist.md"));
     let link = |p: &str| std::fs::symlink_metadata(p).map(|m| m.file_type().is_symlink()).unwrap_or(false);
     if link(&dir) || link(&path) { return None }
-    let old = text_of(&path);
-    let text = checks::toggle(or(&old, checks::DEFAULT), index);
+    let old = crate::kept::read(std::path::Path::new(&path)).ok()?.map(|b| super::kicad::sexpr::decode(&b)).unwrap_or_default(); // not to be read: nothing is written
+    let text = checks::set_done(or(&old, checks::DEFAULT), index, done);
     std::fs::create_dir_all(&dir).ok()?;
     std::fs::write(&path, &text).ok()?;
     Some(text)
@@ -302,7 +311,7 @@ async fn drawing_step(stage: &str, pcb: &str, tag: &str, commit: &str) -> Result
     if pcb.is_empty() { return Ok(vec![]) }
     let (stage, pcb, tag, commit) = (stage.to_string(), pcb.to_string(), tag.to_string(), commit.to_string());
     tokio::task::spawn_blocking(move || {
-        let board = std::fs::read(&pcb).map_err(|e| format!("drawings: the board could not be read: {e}"))?;
+        let board = crate::plat::read_file(&pcb).map_err(|e| format!("drawings: the board could not be read: {e}"))?;
         let (f, name) = (drawings::facts(&board), release::stem(&pcb));
         let m = drawings::Meta { name: &name, tag: &tag, commit: &commit };
         for (kind, bytes) in [("fabrication", drawings::fabrication(&f, &m)), ("drill", drawings::drill(&f, &m))] {
@@ -522,7 +531,8 @@ impl RpcHandler for Rv {
             let thread = p.get("thread").and_then(Value::as_str).unwrap_or("");
             let Some(cwd) = super::root_of(hub, thread).await.filter(|_| method != "review.comment") else { return Rv::answer(hub, who, id, method, p).await };
             let (h, w, i, m, q) = (hub.clone(), Caller { gen: who.gen.clone(), client: who.client }, id.clone(), method.to_string(), p.clone());
-            super::reach::apart(&cwd.to_string_lossy(), move || async move { Rv::answer(&h, &w, &i, &m, &q).await }).await.unwrap_or_else(|s| vec![s.reply(id, thread)])
+            let work = crate::wire::beside::same(async move { Rv::answer(&h, &w, &i, &m, &q).await }); // a review that is sent stands in its thread's queue from there
+            super::reach::apart(&cwd.to_string_lossy(), move || work).await.unwrap_or_else(|s| vec![s.reply(id, thread)])
         })
     }
 }
@@ -541,7 +551,7 @@ impl Rv {
                 // on a task of its own (as files/mod.rs `code_page_apart` is, and for its reason: this is reached many futures deep from a browser or
                 // a phone, and reading the lines' diff and starting the agent's turn go deeper than an unoptimised hub's worker stack)
                 let (hub, who, of, p) = (hub.clone(), Caller { gen: _who.gen.clone(), client: _who.client }, id.clone(), p.clone());
-                return tokio::spawn(async move { code_comment(&hub, &who, &of, &p).await }).await
+                return tokio::spawn(crate::wire::beside::same(async move { code_comment(&hub, &who, &of, &p).await })).await
                     .unwrap_or_else(|e| vec![json!({"t":"reply","id":id,"ok":false,"error":e.to_string()})]);
             }
             if method == "review.comment" { // Rv.comment.k: the request is judged before anything is looked up
@@ -570,10 +580,15 @@ impl Rv {
                 }
                 "review.tick" => {
                     let index = bj::nat(j.raw("index", "0")).unwrap_or(0);
+                    let done = p.get("done").and_then(Value::as_bool);
                     if crate::copy::on() { return reply(false, json!({"error":"a hub on a copied log writes no checklist"})) }
                     let (c, i) = (cwd.clone(), index);
-                    match tokio::task::spawn_blocking(move || tick(&c, i)).await.ok().flatten() {
-                        Some(text) => reply(true, json!({"ticked":{"thread":thread,"tasks":tasks_json(&checks::parse(&text)).value()}})),
+                    match tokio::task::spawn_blocking(move || tick(&c, i, done)).await.ok().flatten() {
+                        Some(text) => {
+                            let tasks = tasks_json(&checks::parse(&text)).value();
+                            hub.push_all(&json!({"t":"d","k":"review","thread":thread,"tasks":tasks}));
+                            reply(true, json!({"ticked":{"thread":thread,"tasks":tasks}}))
+                        }
                         None => reply(false, json!({"error":"the checklist could not be written"})),
                     }
                 }
@@ -596,6 +611,24 @@ mod tests {
         assert!(!checks_answer(&h, "other:1", "Run them")); assert!(checks_answer(&h, &format!("checks:{hash}:9"), "Not now")); assert!(!std::path::Path::new(&format!("{h}/checks.trusted")).exists());
         assert!(checks_answer(&h, &format!("checks:{hash}:9"), " Run them ")); assert_eq!(std::fs::read_to_string(format!("{h}/checks.trusted")).unwrap(), format!("{hash}\n"));
         assert!(checks_answer(&h, "checks:../../x:9", "Run them")); assert_eq!(std::fs::read_to_string(format!("{h}/checks.trusted")).unwrap(), format!("{hash}\n"));
+    }
+    #[cfg(unix)] #[test] fn a_checklist_that_cannot_be_read_is_not_replaced_by_the_default_one() {
+        use std::os::unix::fs::PermissionsExt; let d = tmp("tick"); assert!(tick(&d, 0, None).unwrap().contains("[x]"), "no checklist yet: the default one");
+        let f = format!("{d}/.backplane/checklist.md"); std::fs::write(&f, "- [ ] our own\n").unwrap(); let mode = |m| std::fs::set_permissions(&f, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o200); if std::fs::read(&f).is_ok() { return } // root reads everything
+        let r = tick(&d, 0, None); mode(0o600); assert_eq!(r, None); assert_eq!(std::fs::read_to_string(&f).unwrap(), "- [ ] our own\n"); assert_eq!(tick(&d, 0, None).unwrap(), "- [x] our own\n");
+    }
+    #[test] fn tick_with_explicit_done_is_idempotent_while_omitted_done_keeps_toggling() {
+        let d = tmp("tick-done");
+        let f = format!("{d}/.backplane/checklist.md");
+        std::fs::create_dir_all(format!("{d}/.backplane")).unwrap();
+        std::fs::write(&f, "- [ ] Check power rails\n- [ ] Check silkscreen\n").unwrap();
+        assert_eq!(tick(&d, 0, Some(true)).unwrap(), "- [x] Check power rails\n- [ ] Check silkscreen\n");
+        // Stale second client also sends done=true: must stay checked, not flip back to unchecked.
+        assert_eq!(tick(&d, 0, Some(true)).unwrap(), "- [x] Check power rails\n- [ ] Check silkscreen\n");
+        assert_eq!(tick(&d, 0, Some(false)).unwrap(), "- [ ] Check power rails\n- [ ] Check silkscreen\n");
+        // Legacy client omitting done still toggles.
+        assert_eq!(tick(&d, 0, None).unwrap(), "- [x] Check power rails\n- [ ] Check silkscreen\n");
     }
     #[tokio::test] async fn own_checks_wait_for_their_hash_and_then_run() {
         let d = tmp("own"); let home = tmp("own-home"); std::fs::create_dir_all(format!("{d}/.backplane")).unwrap();
@@ -632,9 +665,12 @@ mod tests {
         g(vec!["add", "."], d.to_string()).await; g(vec!["commit", "-qm", "i"], d.to_string()).await;
         let c = g(vec!["rev-parse", "HEAD"], d.to_string()).await.out.trim().to_string();
         let o = check_run("", &d, &c, &home, "manual").await; assert!(o.get_str("err", "").contains("release input"), "{o:?}");
-        crate::plat::fs::symlink("/etc/passwd", format!("{d}/l")).unwrap(); g(vec!["add", "."], d.to_string()).await; g(vec!["commit", "-qm", "l"], d.to_string()).await;
+        crate::plat::fs::symlink("a.kicad_pro", format!("{d}/l")).unwrap(); g(vec!["add", "."], d.to_string()).await; g(vec!["commit", "-qm", "l"], d.to_string()).await;
         let c = g(vec!["rev-parse", "HEAD"], d.to_string()).await.out.trim().to_string();
         let o = check_run("", &d, &c, &home, "manual").await; assert!(o.get_str("err", "").contains("snapshot contains symlinks"), "{o:?}");
+        assert_eq!(g(vec!["tag", "linked"], d.to_string()).await.code, 0);
+        let release = release_child("", &d, "linked", &c).await;
+        assert!(release.get_str("err", "").contains("snapshot contains symlinks"), "{release:?}");
         assert_eq!(check_run("", &d, "nosuchcommit", &home, "manual").await.get("gate"), None);
     }
     /// a stand-in kicad-cli: every export writes what -o names, ERC and DRC write empty reports

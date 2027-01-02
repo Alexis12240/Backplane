@@ -274,7 +274,7 @@ fn flags(ctx: u64) -> Vec<String> {
 fn seq(r: git::Ran) -> Result<String, String> { if r.code == 0 { Ok(r.out.trim().to_string()) } else { Err(format!("error: {}", r.out.trim())) } }
 /// The private index a scope's diff is read through (never the thread's snapshot index: a snapshot may be running), held until the diff is read.
 async fn scope_index(cwd: &str, thread: &str) -> Result<git::OwnIndex, String> {
-    let gd = seq(git::run(cwd, &["rev-parse", "--absolute-git-dir"]).await)?;
+    let gd = git::own_git_dir(cwd).await?;
     super::syncsafe::keep_out_of_git(&gd);
     let own = git::free_index(format!("{gd}/backplane-{}.rv.index", git::b64url(thread))).await; // a killed hub's lock would fail the add
     git::seed_in(cwd, &gd, &own.idx).await?;
@@ -376,8 +376,11 @@ pub async fn scope_counts(cwd: &str) -> (usize, usize) {
 }
 
 /// `git apply` of a patch the hub built: checked first, so a patch that does not fit changes nothing. `cached`: the index only; else the
-/// files only.
+/// files only. From the top of the repository: in a folder below it git leaves out every file outside that folder, and says nothing.
 pub async fn apply(cwd: &str, patch: &[u8], cached: bool, reverse: bool) -> Result<(), String> {
+    let top = super::snapshot::top_of(cwd).await?;
+    let _stays = (!cached).then(|| Stays::new(cwd, top.as_deref().unwrap_or(cwd)));
+    let cwd = top.as_deref().unwrap_or(cwd);
     let mut a = vec!["apply", "--whitespace=nowarn"];
     if cached { a.push("--cached") }
     if reverse { a.push("-R") }
@@ -391,6 +394,19 @@ pub async fn apply(cwd: &str, patch: &[u8], cached: bool, reverse: bool) -> Resu
         Ok(())
     }).await
 }
+/// The project's folder stays while git works from the repository's top: git takes away a folder whose last file went, and spares only the one it
+/// was started in. An empty folder in it, which git does not see, keeps it (made again instead, it would be another folder than the one the
+/// agent and the terminal stand in).
+pub struct Stays(Option<std::path::PathBuf>);
+impl Stays {
+    pub fn new(folder: impl AsRef<std::path::Path>, top: impl AsRef<std::path::Path>) -> Stays {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if folder.as_ref() == top.as_ref() { return Stays(None) }
+        let keep = folder.as_ref().join(format!(".backplane-stays-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        Stays(std::fs::create_dir(&keep).is_ok().then_some(keep))
+    }
+}
+impl Drop for Stays { fn drop(&mut self) { if let Some(k) = &self.0 { let _ = std::fs::remove_dir(k); } } }
 fn stale(out: &str) -> String {
     let why = out.lines().map(str::trim).find(|l| l.starts_with("error: ")).map(|l| l[7..].to_string()).unwrap_or_else(|| out.trim().to_string());
     if out.contains("refused") && out.contains("copy") { return out.trim().to_string() }
@@ -440,7 +456,7 @@ pub async fn act(cwd: &str, thread: &str, scope: Scope, action: &str, ctx: u64, 
 async fn act_alone(cwd: &str, thread: &str, scope: Scope, action: &str, ctx: u64, t: &Target<'_>) -> Result<String, String> {
     if action == "undo" { return undo(cwd, thread).await }
     let Some((cached, reverse)) = plan(scope, action) else { return Err(format!("There is nothing to {action} in the {} changes.", scope.name())) };
-    if t.path.is_empty() || t.path.starts_with('-') || t.path.split('/').any(|p| p == "..") || t.path.starts_with('/') { return Err("That is not a file of this diff.".into()) }
+    if t.path.is_empty() || t.path.split('/').any(|p| p == "..") || t.path.starts_with('/') { return Err("That is not a file of this diff.".into()) }
     let verb = match action { "stage" => "Staged", "unstage" => "Unstaged", _ => "Discarded" };
     // a whole file's Stage and Unstage are git's own (a binary file, a mode change and a rename go with them)
     if t.hunk.is_empty() && cached {
@@ -579,6 +595,19 @@ mod tests {
         assert!(act(&d, thread, Scope::Staged, "discard", 3, &t("f.txt", &sids[0], None)).await.is_err());
         assert!(act(&d, thread, Scope::Unstaged, "stage", 3, &t("../x", "", None)).await.is_err());
     }
+    /// Every git call here names a file as `:(top,literal)…` after `--`, so a dash in front is a letter like another.
+    #[tokio::test] async fn a_file_with_a_dash_in_front_is_staged_unstaged_and_discarded() {
+        let d = repo("dash").await; let thread = test_thread(&d);
+        put(&d, "-rf", "a\nb\n"); g(&d, &["add", "--", "-rf"]).await; g(&d, &["commit", "-q", "-m", "dash"]).await;
+        put(&d, "-rf", "a\nB\n"); let others = || (get(&d, "f.txt"), get(&d, "keep.txt")); let was = others();
+        act(&d, thread, Scope::Unstaged, "stage", 3, &t("-rf", "", None)).await.unwrap(); assert_eq!(idx(&d, "-rf").await, "a\nB\n");
+        act(&d, thread, Scope::Staged, "unstage", 3, &t("-rf", "", None)).await.unwrap(); assert_eq!(idx(&d, "-rf").await, "a\nb\n");
+        let (_, ids) = hunks_of(&d, Scope::Unstaged, "-rf").await;
+        act(&d, thread, Scope::Unstaged, "discard", 3, &t("-rf", &ids[0], None)).await.unwrap(); assert_eq!(get(&d, "-rf"), "a\nb\n");
+        act(&d, thread, Scope::Unstaged, "undo", 3, &t("", "", None)).await.unwrap(); assert_eq!(get(&d, "-rf"), "a\nB\n");
+        act(&d, thread, Scope::Unstaged, "discard", 3, &t("-rf", "", None)).await.unwrap(); assert_eq!(get(&d, "-rf"), "a\nb\n");
+        assert_eq!(others(), was, "no other file is touched");
+    }
     #[tokio::test] async fn new_deleted_crlf_and_oddly_named_files() {
         let d = repo("edge").await;
         let thread = test_thread(&d);
@@ -622,6 +651,20 @@ mod tests {
             assert_eq!(lock.exists(), !old, "a held one stays, an old one goes"); let _ = std::fs::remove_file(&lock);
             let left: Vec<String> = std::fs::read_dir(&gd).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(&name)).collect(); assert_eq!(left, [name.clone()], "the view's one index, as before");
         }
+    }
+    /// A project that is a folder of a repository: the page shows the whole repository, and so do its buttons reach all of it.
+    #[tokio::test] async fn a_file_outside_the_projects_folder_is_discarded_staged_and_put_back_too() {
+        let d = repo("subfolder").await; let sub = format!("{}/app [x]", &*d); std::fs::create_dir(&sub).unwrap(); put(&d, "app [x]/in.txt", "in\n");
+        let thread = test_thread(&d); let (was, new) = (get(&d, "f.txt"), get(&d, "new.txt"));
+        for (scope, path, then) in [(Scope::Unstaged, "f.txt", lines(30)), (Scope::Thread, "f.txt", lines(30)), (Scope::Unstaged, "new.txt", "<gone>".into()), (Scope::Unstaged, "app [x]/in.txt", "<gone>".into())] {
+            act(&sub, thread, scope, "discard", 3, &t(path, "", None)).await.unwrap(); assert_eq!(get(&d, path), then, "{path} {scope:?}");
+            assert!(std::fs::read_dir(&sub).unwrap().flatten().all(|e| e.file_name() == "in.txt"), "the project's folder stays, with nothing of ours in it");
+            act(&sub, thread, scope, "undo", 3, &t("", "", None)).await.unwrap();
+        }
+        assert_eq!((get(&d, "f.txt"), get(&d, "new.txt"), get(&d, "app [x]/in.txt")), (was, new, "in\n".into()));
+        let (_, ids) = hunks_of(&sub, Scope::Unstaged, "f.txt").await;
+        act(&sub, thread, Scope::Unstaged, "discard", 3, &t("f.txt", &ids[1], None)).await.unwrap(); assert!(!get(&d, "f.txt").contains("27b") && get(&d, "f.txt").contains("line three"));
+        act(&sub, thread, Scope::Unstaged, "stage", 3, &t("f.txt", &ids[0], None)).await.unwrap(); assert!(idx(&d, "f.txt").await.contains("line three"));
     }
     #[tokio::test] async fn a_file_that_moved_on_is_refused_whole() {
         let d = repo("stale").await;

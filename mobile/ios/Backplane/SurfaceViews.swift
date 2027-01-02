@@ -10,7 +10,13 @@ struct NeedsBar: View {
     @State private var center = SurfaceCenter.shared
     @State private var typing = false
     @State private var sheet = false
-    private var asks: [Overview.AskAt] { center.overview.asks.filter { thread.isEmpty || $0.ask.thread != thread || $0.hub != DataClient.shared.usingKey } }
+    @Environment(DuoDeck.self) private var deck: DuoDeck?
+    private var asks: [Overview.AskAt] {
+        // beside the sidebar one of the two bars is enough: the sidebar's, without what the open thread already asks in its own page
+        if !thread.isEmpty, deck?.sidebarShown == true { return [] }
+        let open = thread.isEmpty && deck?.sidebarShown == true ? deck?.selected ?? "" : thread
+        return center.overview.asks.filter { open.isEmpty || $0.ask.thread != open || $0.hub != DataClient.shared.usingKey }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -38,7 +44,7 @@ private struct NeedsStrip: View {
             AskText(a: a, lines: 2)
             AskButtons(a: a)
             if more > 0 {
-                Button(action: all) { HStack(spacing: 4) { Text(Tr.surface_more(n: more)); Image(systemName: "chevron.up").font(.caption2) }.dui(13, weight: .medium).foregroundStyle(BackplaneDesign.accentText).frame(minHeight: 32) }.buttonStyle(.plain).accessibilityIdentifier("surface.needs.all")
+                Button(action: all) { HStack(spacing: 4) { Text(Tr.surface_more(n: more)); Image(systemName: "chevron.up").font(.caption2) }.dui(13, weight: .medium).foregroundStyle(BackplaneDesign.accentText).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle()) }.buttonStyle(.plain).accessibilityIdentifier("surface.needs.all")
             }
         }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
             .background(BackplaneDesign.background, in: RoundedRectangle(cornerRadius: DRadius.card)).overlay(RoundedRectangle(cornerRadius: DRadius.card).strokeBorder(BackplaneDesign.warn.opacity(0.6), lineWidth: 1))
@@ -194,7 +200,7 @@ struct ToastCard: View {
     let t: SurfaceToast
     @State private var center = SurfaceCenter.shared
     @State private var reply = ""
-    @State private var writing = false
+    @State private var sending = false
     private var hub: String { center.key(of: t.hub) }
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -204,32 +210,40 @@ struct ToastCard: View {
                     Text(verbatim: t.title).dui(14, weight: .semibold).foregroundStyle(BackplaneDesign.text).lineLimit(1)
                     Text(verbatim: t.quick.isEmpty ? t.body : t.quick).dui(13).foregroundStyle(BackplaneDesign.secondaryText).lineLimit(3)
                 }.frame(maxWidth: .infinity, alignment: .leading)
-                Button { gone() } label: { Image(systemName: "xmark").dui(12, weight: .semibold).foregroundStyle(BackplaneDesign.dim).frame(width: 36, height: 36) }.buttonStyle(.plain).accessibilityLabel(Tr.t("Close"))
+                Button { gone() } label: { Image(systemName: "xmark").dui(12, weight: .semibold).foregroundStyle(BackplaneDesign.dim).frame(width: 44, height: 44).contentShape(Rectangle()) }.buttonStyle(.plain).padding(.top, -10).padding(.trailing, -10).accessibilityLabel(Tr.t("Close"))
             }.accessibilityElement(children: .contain)
-            if writing {
+            if t.reply.writing {
                 HStack(spacing: 8) {
-                    TextField(Tr.t("Message"), text: $reply).dui(15).padding(.horizontal, 10).frame(minHeight: 44).dbox().onSubmit(send)
-                    Button(Tr.t("Send"), action: send).buttonStyle(DButton(primary: true)).disabled(reply.trimmingCharacters(in: .whitespaces).isEmpty)
+                    TextField(Tr.t("Message"), text: $reply).dui(15).padding(.horizontal, 10).frame(minHeight: 44).dbox().disabled(sending).onSubmit(send)
+                    Button(Tr.t("Send"), action: send).buttonStyle(DButton(primary: true)).disabled(sending || reply.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             } else {
                 FlowRow(spacing: 8) {
-                    if t.category.hasPrefix("THREAD") { Button(Tr.t("Reply")) { writing = true }.buttonStyle(DButton()) }
+                    if t.category.hasPrefix("THREAD") { Button(Tr.t("Reply")) { if center.toast?.id == t.id { center.toast?.reply.writing = true } }.buttonStyle(DButton()) }
                     Button(Tr.k("surface.open.thread")) { gone(); DataClient.shared.openPush(t.target) }.buttonStyle(DButton(primary: true))
                 }
             }
             if let p = center.problem["toast"] ?? failed { Label(p, systemImage: "exclamationmark.triangle.fill").dui(12).foregroundStyle(BackplaneDesign.bad) }
         }
-        .padding(12).background(.regularMaterial, in: RoundedRectangle(cornerRadius: DRadius.sheet)).overlay(RoundedRectangle(cornerRadius: DRadius.sheet).strokeBorder(BackplaneDesign.line, lineWidth: 1))
+        .padding(12).frame(maxWidth: 480) // a card, not a banner across both panes of an unfolded phone
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: DRadius.sheet)).overlay(RoundedRectangle(cornerRadius: DRadius.sheet).strokeBorder(BackplaneDesign.line, lineWidth: 1))
         .shadow(color: .black.opacity(0.2), radius: 12, y: 4).padding(.horizontal, 12).padding(.top, 4)
         .transition(.move(edge: .top).combined(with: .opacity))
         .gesture(DragGesture(minimumDistance: 12).onEnded { if $0.translation.height < -20 { gone() } })
         .accessibilityIdentifier("surface.toast")
     }
     @State private var failed: String?
-    private func gone() { withAnimation { center.toast = nil } }
+    private func gone() { center.dismissToast(t.id, explicit: true) }
     private func send() {
         let words = reply.trimmingCharacters(in: .whitespacesAndNewlines); guard !words.isEmpty else { return }
-        Task { do { try await SurfaceHubs.send(hub, thread: t.thread, words); gone() } catch { failed = SurfaceError.text(error) } }
+        guard !sending else { return }
+        sending = true
+        let destination = hub
+        Task {
+            defer { sending = false }
+            do { try await SurfaceHubs.send(destination, thread: t.thread, words); gone() }
+            catch { failed = SurfaceError.text(error) }
+        }
     }
 }
 

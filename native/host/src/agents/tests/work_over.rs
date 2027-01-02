@@ -23,7 +23,7 @@ fn tale(ev: &[Value], sd: &Path) -> String { let mut s: String = ev.iter().rev()
 async fn open_rows(ag: &Arc<Agents>) -> usize { ag.tool_work_list(T1).await.1["work"].as_array().unwrap().len() }
 async fn quiet(ag: &Arc<Agents>) { let end = Instant::now() + Duration::from_secs(30); while (open_rows(ag).await > 0 || ag.world().await.running(T1)) && Instant::now() < end { tokio::time::sleep(Duration::from_millis(50)).await } assert_eq!(open_rows(ag).await, 0) }
 /// A job as a hub before this one left it: alive, with its own exit file; and what reaps it, as init does.
-#[cfg(unix)] fn left(home: &Path, id: &str, cmd: &str, lock: Option<&std::fs::File>) -> (String, std::thread::JoinHandle<()>) {
+#[cfg(unix)] pub(super) fn left(home: &Path, id: &str, cmd: &str, lock: Option<&std::fs::File>) -> (String, std::thread::JoinHandle<()>) {
     let d = home.join("work").join(id); std::fs::create_dir_all(&d).unwrap(); let out = std::fs::File::create(d.join("out")).unwrap();
     let mut c = std::process::Command::new("sh"); c.args(["-c", work::PLAIN_WORK_WRAPPER]).env(work::WORK_CMD_ENV, cmd).env(work::WORK_EXIT_ENV, d.join("exit")).env(work::WORK_ID_ENV, id).stdout(out).stderr(std::process::Stdio::null());
     crate::plat::proc::own_group(&mut c);
@@ -34,13 +34,15 @@ async fn quiet(ag: &Arc<Agents>) { let end = Instant::now() + Duration::from_sec
 #[tokio::test(flavor = "multi_thread")] async fn what_ended_while_no_hub_ran_is_told_by_its_own_file_and_never_by_a_guess() {
     let dead = "4000000:1"; let ended = |w: &str| format!("{}{w}", bg::ENDED); let r = |id: &str, state: &str, ident: &str| work::row(id, state, &format!("job {id}"), "run", "make", ident, 1700000030);
     let log = rows(&[r("w-ok", "watching", dead), r("w-bad", "watching", dead), r("w-none", "watching", dead), r("w-other", "watching", dead), r("w-torn", "watching", dead), r("w-late", &ended("unknown"), dead),
-        r("w-known", &ended("exit 5"), dead), r("w-stop", "cancelling", dead), r("w-new", "launching", "-")]);
+        r("w-known", &ended("exit 5"), dead), r("w-stop", "cancelling", dead), r("w-new", "launching", "-"), r("w-may", "launching", "-"), r("w-never", "launching", "-")]);
     let jobs = [("w-ok", "w-ok 0\n", "all built\n"), ("w-bad", "w-bad 3\n", "it broke\n"), ("w-none", "", "half way\n"), ("w-other", "w-ok 0\n", ""), ("w-torn", "w-torn 0", ""), ("w-late", "w-late 4\n", "slow\n"),
-        ("w-known", "", "five\n"), ("w-stop", "w-stop 0\n", ""), ("w-new", "w-new 6\n", "quick\n")];
+        ("w-known", "", "five\n"), ("w-stop", "w-stop 0\n", ""), ("w-new", "w-new 6\n", "quick\n"), ("w-may", "", "")];
     let (hub, ag, _sd, home) = on("wo-dead", &log, &jobs).await; quiet(&ag).await; let ev = log_from(&hub, 0).await;
     let unknown = "it ended, outcome unknown (not known to have succeeded)\nit was not running when Backplane started again";
     for (id, want) in [("w-ok", "exit 0\nall built".to_string()), ("w-bad", "exit 3\nit broke".into()), ("w-none", format!("{unknown}\nhalf way")), ("w-other", unknown.into()), ("w-torn", unknown.into()), ("w-late", "exit 4\nslow".into()),
-        ("w-known", "exit 5\nfive".into()), ("w-stop", "cancelled".into()), ("w-new", "exit 6\nquick".into())] {
+        ("w-known", "exit 5\nfive".into()), ("w-stop", "cancelled".into()), ("w-new", "exit 6\nquick".into()),
+        ("w-may", "it ended, outcome unknown (not known to have succeeded)\nBackplane ended as this was being started: it may never have begun".into()),
+        ("w-never", "it was not started\nBackplane ended before it could start this. Run it again if it is still wanted.".into())] {
         assert_eq!(said(&ev, &format!("job {id}")), [want], "{id}"); assert!(!home.join("work").join(id).join("exit").exists() , "{id}: told, so its file is gone");
     }
     assert!(hub.setting(&format!("{LAST}{T1}")).await.unwrap_or_default().is_empty(), "their turn is over"); ag.shutdown();
@@ -159,19 +161,22 @@ fn turn_is_running(e: &Value) -> bool { is(e, "TurnChanged") && e["state"] == "r
     let bin = dir("sm-bin"); script(&bin, "claude", "#!/bin/sh\ncat > /dev/null\n"); let gone = dir("sm-gone"); let x = gone.to_string_lossy().into_owned();
     std::fs::write(gone.join("b.kicad_pro"), "{}").unwrap(); std::fs::write(gone.join("b.kicad_pcb"), "(kicad_pcb)").unwrap();
     for a in [&["init", "-q", "-b", "main"][..], &["add", "."], &["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "1"]] { assert!(std::process::Command::new("git").args(a).current_dir(&*gone).status().unwrap().success()) }
+    let known = String::from_utf8(std::process::Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&*gone).output().unwrap().stdout).unwrap();
     let away: Vec<String> = (0..4).map(|i| format!("t170000999{i}-9")).collect(); let fresh = "t1700009998-9"; let tree = "t1700009997-9"; let none = format!("{x}-none");
     let mut more = format!("{}\n{}\n", json!({"$":"ProjectCreated","id":"p2","title":"away","root":x,"at":1700000000}), json!({"$":"ProjectCreated","id":"p3","title":"none","root":none,"at":1700000000}));
     for th in away.iter().map(String::as_str).chain([fresh]) { more += &format!("{}\n{}\n", json!({"$":"ThreadCreated","id":th,"project":"p2","title":"Away","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":1700000009}), json!({"$":"SettingSet","key":format!("kicad.main.{th}"),"value":"on","at":1700000009})) }
     more += &format!("{}\n", json!({"$":"ThreadCreated","id":tree,"project":"p2","title":"Tree","env":"worktree","branch":"own","worktree":"","provider":"claude","model":"","at":1700000009}));
     // (a hub whose workers are all held runs no timer either: the folder is let go from outside then, and the times say it)
     let quiet = Arc::new(std::sync::Mutex::new(Some(silence(&x)))); let (over, late) = std::sync::mpsc::channel::<()>();
-    { let quiet = quiet.clone(); std::thread::spawn(move || if late.recv_timeout(Duration::from_secs(40)).is_err() { quiet.lock().unwrap().take(); }); }
+    { let quiet = quiet.clone(); std::thread::spawn(move || if late.recv_timeout(WAIT * 10).is_err() { quiet.lock().unwrap().take(); }); }
     let (hub, ag, _home, _work) = start("sm", |w| base_log(w, 1, &more), |_| Cli::standin(&bin)).await;
     assert!(silent(&x), "the hub started only once the folder was back"); assert_eq!(hub.setting("projects.missing").await.unwrap_or_default(), " p3 ", "the folder that is not there, and not the silent one");
+    hub.commit(&crate::files::history_guard::setting("git.history.p2", known.trim())).await.unwrap();
     let send = |th: &str, n: usize| { let (ag, th) = (ag.clone(), th.to_string()); tokio::spawn(async move { let _ = ag.deliver_person(&th, &format!("m{n}-{th}"), "hello", vec![]).await; }); };
     let posted = |ev: &[Value]| ev.iter().filter(|e| is(e, "MessagePosted") && e["text"] == "hello").count();
     let from = len(&hub).await; let t = Instant::now(); for th in away.iter().map(String::as_str).chain([T1]) { send(th, 1) }
     let ev = until(&hub, from, 10, |ev| posted(ev) == 5).await; let took = t.elapsed(); assert!(posted(&ev) == 5 && silent(&x) && took < WAIT, "{} of 5 after {took:?}", posted(&ev));
+    assert!(!crate::files::git::started(&x).iter().any(|a| a.iter().any(|v| v=="cat-file")));
     let t = Instant::now(); crate::commands::worktree::again(&hub, fresh, &x, "", ""); assert!(t.elapsed() < WAIT / 2, "{:?}", t.elapsed());
     // a thread that has to have a worktree is refused with the reason: it must not start in the project's own folder should the drive be back a moment later
     let e = ag.deliver_person(tree, "m-tree", "own tree", vec![]).await.unwrap_err(); assert!(e.contains("does not answer") && silent(&x), "{e}");

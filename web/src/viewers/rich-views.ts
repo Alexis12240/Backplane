@@ -1,4 +1,6 @@
+import { copyText } from "../copy-text";
 import { mediaCopyButton } from "../media-copy";
+import { isImeEvent } from "../dom";
 // The Files viewers that read a file's bytes or shape (files-explorer.ts mounts them): the hex inspector, the archive inspector
 // (zip, tar, tar.gz, gz), the JSON tree, the font specimen. Bytes come by range from the hub (`/files/get?raw=1`), so a large
 // file costs only what is on show. Parsing is archive-model.ts; here is only DOM. All dynamic text is textContent.
@@ -195,7 +197,7 @@ export function mountHexView(host: HTMLElement, src: ByteSource, hooks: RichHook
     paint(true);
   };
   go.addEventListener("keydown", (e) => {
-    if (e.key !== "Enter") return;
+    if (isImeEvent(e) || e.key !== "Enter") return;
     const s = go.value.trim().toLowerCase().replace(/_/g, "");
     const off = /^0d\d+$/.test(s) ? parseInt(s.slice(2), 10) : /^(0x)?[0-9a-f]+$/.test(s) ? parseInt(s.replace(/^0x/, ""), 16) : NaN;
     if (!Number.isFinite(off) || off >= size) { hooks.note(`No such offset in this file (it has ${size.toLocaleString()} bytes)`, true); return; }
@@ -437,7 +439,7 @@ export function mountJsonView(host: HTMLElement, text: string, name: string, hoo
   tree.setAttribute("role", "tree");
   host.append(wrap);
 
-  const copy = (s: string, what: string) => { void navigator.clipboard?.writeText(s).then(() => hooks.note(`Copied ${what}`), () => hooks.note("Could not copy", true)); };
+  const copy = (s: string, what: string) => { void copyText(s).then(() => hooks.note(`Copied ${what}`), () => {}); };
   let q = "";
   const matches = (k: string, v: unknown): boolean => {
     if (!q) return true;
@@ -593,7 +595,7 @@ export function mountFontView(host: HTMLElement, src: ByteSource, hooks: RichHoo
         c.style.fontFamily = `"${family}"`;
         g.append(c, el("span", "bp-fx-glyphu", `U+${(ch.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, "0")}`));
         g.title = "Copy this character";
-        g.addEventListener("click", () => void navigator.clipboard?.writeText(ch).then(() => hooks.note(`Copied ${ch}`)));
+        g.addEventListener("click", () => void copyText(ch).then(() => hooks.note(`Copied ${ch}`), () => {}));
         grid.append(g);
       }
       scroll.append(grid);

@@ -1,5 +1,6 @@
 import { mediaCopyButton } from "../media-copy";
-import { editorButton, openEditor } from "../editor";
+import { isImeEvent, shortcutKey } from "../dom";
+import { editorButton, openEditor, opensProgram } from "../editor";
 // The Files page: a side explorer (tree, git badges, fuzzy filter, keys, context menu, drag-out) beside the file it opened, in the
 // viewer that suits it: code and text in CodeMirror (lazy /assets/editor.js) with Save, Find/Replace and a git Diff; Markdown rendered;
 // CSV/TSV as a sortable virtualized table; pictures with zoom and pan; PDFs and videos in place; boards, schematics and CAD handed to
@@ -7,18 +8,20 @@ import { editorButton, openEditor } from "../editor";
 // Reveal / Open with the default app through `files.reveal` on the machine the files are on. All dynamic text is textContent.
 
 import type { ViewerHostApi } from "../app";
-import { trs } from "../i18n";
+import { t, trs } from "../i18n";
+import { assetUrl } from "../asset-url";
 import { renderMarkdown } from "../md";
 import type { PaneHandle } from "./panes";
 import type { CodeEditorHandle, CodeEditorOptions } from "./editor";
 import {
   badgeOf, baseName, dragPayload, ext, formatSize, fuzzyFilter, handoffOf, iconOf, joinPath, languageOf, menuFor, nameProblem, parentOf,
-  cellValue, isTextKind, loadIfChanged, parseCsv, scopeLabel, sepOf, sortedOrder, viewModes, viewerOf, withHits, type DiffMode, type Loaded, type MenuItem, type ViewerKind,
+  cellValue, isTextKind, loadIfChanged, pageAsset, parseCsv, scopeLabel, sepOf, sortedOrder, viewModes, viewerOf, withHits, type DiffMode, type Loaded, type MenuItem, type ViewerKind,
 } from "./files-model";
 import { mountMediaPlayer, type MediaPlayerHandle } from "./media-player";
 import { mountArchiveView, mountFontView, mountHexView, mountHtmlView, mountJsonView, rangeSource, type RichView } from "./rich-views";
 
-interface Entry { dir: boolean; size: number; name: string }
+/** `why`: the hub lists it, and says why it cannot be opened. */
+interface Entry { dir: boolean; size: number; name: string; why?: string }
 interface Doc {
   path: string;
   kind: ViewerKind;
@@ -34,10 +37,13 @@ interface Doc {
   binary: boolean;
   truncated: boolean;
   loaded: boolean;
-  conflict: string;
+  conflict: string | null; // null = no conflict, "" = file absent, otherwise the current disk hash
   line: number;
   /** The bytes instead of the file's own viewer (the head's Hex switch). */
   hex: boolean;
+  saving: boolean;
+  saveAgain: { overwrite: boolean } | null;
+  reloadGen: number;
 }
 type EditorModule = { mountCodeEditor(host: HTMLElement, o: CodeEditorOptions): CodeEditorHandle };
 
@@ -68,7 +74,7 @@ const MOD = isMac ? "⌘" : "Ctrl+";
 let editorModule: Promise<EditorModule> | null = null;
 function loadEditor(): Promise<EditorModule> {
   if (!editorModule) {
-    const url = ["", "assets", "editor.js"].join("/"); // a runtime string: the chunk is fetched, never bundled into app.js
+    const url = assetUrl("editor.js"); // a runtime string: the chunk is fetched, never bundled into app.js
     editorModule = import(/* @vite-ignore */ url) as Promise<EditorModule>;
     editorModule.catch(() => { editorModule = null; });
   }
@@ -82,6 +88,7 @@ export function mountFilesExplorer(
   onOpenViewer: (kind: string, relPath: string) => void,
   initial?: { path?: string; line?: number },
   onScope?: (label: string) => void,
+  editorLoader: () => Promise<EditorModule> = loadEditor,
 ): PaneHandle {
   let alive = true;
   const far = threadId.includes("~");
@@ -93,16 +100,19 @@ export function mountFilesExplorer(
   let sel = "";
   let filter = "";
   let allPaths: string[] | null = null;
+  let listing: Promise<{ files?: string[]; more?: boolean }> | null = null;
+  function invalidatePaths(): void { allPaths = null; listing = null; }
   /** The project has more files than `allPaths`: the hub searches those, and `farther` are its matches for the text last typed. */
   let more = false;
   let farther: string[] = [];
   const docs: Doc[] = [];
   let active = -1;
   let editor: CodeEditorHandle | null = null;
+  let editorDoc: Doc | null = null;
   /** The byte or media viewer on show (hex, archive, JSON tree, font, player): torn down before the next draw. */
   let rich: RichView | MediaPlayerHandle | null = null;
   let editing: { kind: "rename" | "new-file" | "new-folder"; path: string; dir: string } | null = null;
-  let flat: { path: string; dir: boolean; depth: number; size: number; hits?: number[] }[] = [];
+  let flat: { path: string; dir: boolean; depth: number; size: number; hits?: number[]; why?: string }[] = [];
   let sideW = Math.max(200, Math.min(520, Number(localStorage.getItem("bp.fx.side") || 270)));
   let bodyGen = 0;
 
@@ -177,10 +187,12 @@ export function mountFilesExplorer(
   async function loadDir(dir: string): Promise<boolean> {
     try {
       const e = await list(dir);
+      if (!alive) return false;
       const before = JSON.stringify(listings.get(dir) ?? null);
       listings.set(dir, e);
       return before !== JSON.stringify(e);
     } catch (err) {
+      if (!alive) return false;
       if (!listings.has(dir)) listings.set(dir, []);
       if (dir === "") note(err instanceof Error ? err.message : String(err), true);
       return false;
@@ -189,7 +201,8 @@ export function mountFilesExplorer(
   async function loadGit(): Promise<boolean> {
     try {
       const r = await rpc<{ badges?: Record<string, string>; branch?: string; root?: string; scope?: { label?: string; literal?: boolean } }>("files.git", {});
-      if (alive && r?.scope) onScope?.(scopeLabel(r.scope, trs));
+      if (!alive) return false;
+      if (r?.scope) onScope?.(scopeLabel(r.scope, trs));
       const before = JSON.stringify(badges);
       badges = r?.badges ?? {};
       branch = r?.branch ?? "";
@@ -203,7 +216,7 @@ export function mountFilesExplorer(
     const dirs = [...expanded].filter((d) => d === "" || listings.has(d));
     const changed = await Promise.all([...dirs.map(loadDir), loadGit()]);
     if (!alive) return;
-    if (force) allPaths = null;
+    if (force) invalidatePaths();
     if (force || changed.some(Boolean)) drawTree();
   }
 
@@ -218,7 +231,7 @@ export function mountFilesExplorer(
     const walk = (dir: string, depth: number) => {
       for (const e of listings.get(dir) ?? []) {
         const p = joinPath(dir, e.name);
-        flat.push({ path: p, dir: e.dir, depth, size: e.size });
+        flat.push({ path: p, dir: e.dir, depth, size: e.size, why: e.why });
         if (e.dir && expanded.has(p)) {
           if (editing && editing.kind !== "rename" && editing.dir === p) flat.push({ path: "\0new", dir: editing.kind === "new-folder", depth: depth + 1, size: 0 });
           walk(p, depth + 1);
@@ -247,7 +260,7 @@ export function mountFilesExplorer(
     sideFoot.textContent = far ? `${n} · on a linked machine` : n;
   }
 
-  function drawRow(row: { path: string; dir: boolean; depth: number; size: number; hits?: number[] }): HTMLElement {
+  function drawRow(row: { path: string; dir: boolean; depth: number; size: number; hits?: number[]; why?: string }): HTMLElement {
     if (row.path === "\0new" && editing) return nameInput(row.depth, row.dir, "", (name) => commitNew(name));
     const r = el("div", "bp-fx-row" + (row.dir ? " is-dir" : "") + (row.path === sel ? " is-sel" : "") + (docs[active]?.path === row.path ? " is-open" : ""));
     r.setAttribute("role", "treeitem");
@@ -265,15 +278,21 @@ export function mountFilesExplorer(
       const hit = new Set(row.hits);
       const part = (from: number, to: number, cls: string) => {
         const span = el("span", cls);
-        for (let i = from; i < to; i++) span.append(hit.has(i) ? el("mark", "bp-fx-hit", row.path[i]) : document.createTextNode(row.path[i]));
+        // letters beside each other in one piece: one of two characters (an emoji, a letter and its mark) is not drawn in halves
+        for (let i = from, j; i < to; i = j) {
+          for (j = i + 1; j < to && hit.has(j) === hit.has(i); j++);
+          const s = row.path.slice(i, j);
+          span.append(hit.has(i) ? el("mark", "bp-fx-hit", s) : document.createTextNode(s));
+        }
         return span;
       };
       label.append(part(nameAt, row.path.length, "bp-fx-n"));
       if (nameAt > 0) label.append(part(0, nameAt - 1, "bp-fx-dirpart"));
     } else label.textContent = name;
-    r.title = row.path + (row.size > 0 ? ` · ${formatSize(row.size)}` : "");
+    if (row.why) label.append(el("span", "bp-fx-dirpart", row.why));
+    r.title = row.path + (row.why ? ` · ${row.why}` : "") + (row.size > 0 ? ` · ${formatSize(row.size)}` : "");
     r.append(icon, label);
-    if (!far) r.append(editorButton(() => void openEditor(api.hub, threadId, row.path, 1), true));
+    if (!far && !row.why) r.append(editorButton(() => void openEditor(api.hub, threadId, row.path, 1), true));
     const doc = docs.find((d) => d.path === row.path);
     if (doc?.dirty) r.append(el("span", "bp-fx-dot", "●"));
     const b = badgeOf(badges, row.path);
@@ -292,7 +311,7 @@ export function mountFilesExplorer(
       note(`Drop anywhere outside Backplane to save “${name}${row.dir ? ".zip" : ""}”`);
     });
     r.addEventListener("dragend", () => r.classList.remove("is-dragging"));
-    r.addEventListener("click", (e) => { select(row.path); if (row.dir) toggle(row.path); else void open(row.path, 0, e.altKey); });
+    r.addEventListener("click", (e) => { select(row.path); if (row.why) return; if (row.dir) toggle(row.path); else void open(row.path, 0, e.altKey); });
     r.addEventListener("dblclick", (e) => { if (!row.dir && viewerOf(row.path) === "markdown") { e.preventDefault(); void open(row.path, 0, true); } });
     r.addEventListener("contextmenu", (e) => { e.preventDefault(); select(row.path); showMenu(row.path, row.dir, e.clientX, e.clientY); });
     return r;
@@ -311,6 +330,7 @@ export function mountFilesExplorer(
     inp.addEventListener("input", check);
     inp.addEventListener("keydown", (e) => {
       e.stopPropagation();
+      if (isImeEvent(e)) return;
       if (e.key === "Enter") { if (!check()) commit(inp.value.trim()); }
       else if (e.key === "Escape") { editing = null; drawTree(); tree.focus(); }
     });
@@ -348,7 +368,7 @@ export function mountFilesExplorer(
 
   // ---------------------------------------------------------------- keys
   tree.addEventListener("keydown", (e) => {
-    if (editing) return;
+    if (editing || isImeEvent(e)) return;
     const i = flat.findIndex((f) => f.path === sel);
     const row = flat[i];
     const go = (j: number) => { const r = flat[Math.max(0, Math.min(flat.length - 1, j))]; if (r) select(r.path); };
@@ -379,7 +399,19 @@ export function mountFilesExplorer(
     clearTimeout(filterT);
     filterT = window.setTimeout(async () => {
       if (filter.trim() && allPaths === null && !far) {
-        try { const r = await rpc<{ files?: string[]; more?: boolean }>("files.find", {}); allPaths = Array.isArray(r?.files) ? r.files : []; more = r?.more === true; farther = []; } catch { allPaths = null; }
+        // The first callback uses the latest text when the list arrives. A refresh
+        // may have invalidated this request and started another one meanwhile.
+        if (listing) return;
+        const request = listing = rpc<{ files?: string[]; more?: boolean }>("files.find", {});
+        const r = await request.catch(() => null);
+        if (!alive || listing !== request) return;
+        listing = null;
+        if (r) {
+          clearTimeout(filterT);
+          allPaths = Array.isArray(r.files) ? r.files : [];
+          more = r.more === true;
+          farther = [];
+        }
       }
       if (alive) { drawTree(); if (flat[0]) select(flat[0].path); }
       // the matcher here ignores spaces, the hub's does not
@@ -396,6 +428,7 @@ export function mountFilesExplorer(
     }, 60);
   });
   filterIn.addEventListener("keydown", (e) => {
+    if (isImeEvent(e)) return;
     if (e.key === "Escape") { filterIn.value = ""; filter = ""; drawTree(); tree.focus(); }
     else if (e.key === "ArrowDown") { e.preventDefault(); tree.focus(); if (flat[0]) select(flat[0].path); }
     else if (e.key === "Enter") { e.preventDefault(); const r = flat.find((f) => f.path === sel) ?? flat[0]; if (r && !r.dir) void open(r.path, 0, false).then(() => { if (r.path && filter) void reveal(r.path); }); }
@@ -428,6 +461,7 @@ export function mountFilesExplorer(
     menu.style.top = `${Math.max(4, Math.min(y - box.top, box.height - mh - 6))}px`;
     buttons.find((b) => !b.disabled)?.focus();
     menu.onkeydown = (e) => {
+      if (isImeEvent(e)) return;
       const live = buttons.filter((b) => !b.disabled);
       const k = live.indexOf(document.activeElement as HTMLButtonElement);
       if (e.key === "ArrowDown") { live[(k + 1) % live.length]?.focus(); e.preventDefault(); }
@@ -456,8 +490,13 @@ export function mountFilesExplorer(
       case "new-folder": return startNew("new-folder", dir ? path : parentOf(path));
       case "rename": return startRename(path, dir);
       case "duplicate": {
-        try { const r = await rpc<{ path?: string }>("files.act", { op: "duplicate", path }); await loadDir(parentOf(path)); drawTree(); if (r?.path) select(r.path); note(`Duplicated as “${baseName(r?.path ?? "")}”`); }
-        catch (e) { note(e instanceof Error ? e.message : String(e), true); }
+        try {
+          const r = await rpc<{ path?: string }>("files.act", { op: "duplicate", path });
+          if (!alive) return;
+          await loadDir(parentOf(path));
+          if (!alive) return;
+          drawTree(); if (r?.path) select(r.path); note(`Duplicated as “${baseName(r?.path ?? "")}”`);
+        } catch (e) { reportActError(path, e); }
         return;
       }
       case "trash": return askTrash(path, dir);
@@ -478,6 +517,11 @@ export function mountFilesExplorer(
     if (dir) expanded.add(dir);
     drawTree();
   }
+  function reportActError(path: string, err: unknown): void {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (alive) { note(msg, true); }
+    else { const name = baseName(path) || path; api.onError?.(name ? `${name}: ${msg}` : msg); }
+  }
   function startRename(path: string, dir: boolean): void { editing = { kind: "rename", path, dir: parentOf(path) }; void dir; drawTree(); }
   async function commitNew(name: string): Promise<void> {
     if (!editing) return;
@@ -485,11 +529,13 @@ export function mountFilesExplorer(
     const path = joinPath(e.dir, name);
     try {
       await rpc("files.act", { op: e.kind === "new-folder" ? "mkdir" : "newfile", path });
+      if (!alive) return;
       await loadDir(e.dir); await loadGit();
+      if (!alive) return;
       if (e.kind === "new-folder") { expanded.add(path); listings.set(path, []); }
       drawTree(); select(path);
       if (e.kind === "new-file") void open(path, 0, true);
-    } catch (err) { note(err instanceof Error ? err.message : String(err), true); drawTree(); }
+    } catch (err) { reportActError(path, err); if (alive) drawTree(); }
   }
   async function commitRename(name: string): Promise<void> {
     if (!editing) return;
@@ -499,13 +545,15 @@ export function mountFilesExplorer(
     if (d?.dirty) { note("Save or discard the open edits before renaming", true); drawTree(); return; }
     try {
       const r = await rpc<{ path?: string }>("files.act", { op: "rename", path: from, to: name });
+      if (!alive) return;
       const to = r?.path ?? joinPath(parentOf(from), name);
       if (d) { d.path = to; d.kind = viewerOf(to); }
       if (expanded.delete(from)) expanded.add(to);
       await loadDir(parentOf(from)); await loadGit();
+      if (!alive) return;
       drawTree(); select(to); drawTabs(); if (d && docs[active] === d) drawDoc();
       note(`Renamed to “${name}”`);
-    } catch (err) { note(err instanceof Error ? err.message : String(err), true); drawTree(); }
+    } catch (err) { reportActError(from, err); if (alive) drawTree(); }
   }
   function askTrash(path: string, dir: boolean): void {
     confirmBox.replaceChildren();
@@ -515,17 +563,20 @@ export function mountFilesExplorer(
       confirmBox.hidden = true;
       try {
         await rpc("files.act", { op: "trash", path });
+        if (!alive) return;
         const i = docs.findIndex((d) => d.path === path || d.path.startsWith(path + "/"));
         if (i >= 0) closeDoc(i, true);
-        await loadDir(parentOf(path)); await loadGit(); drawTree(); note(`Moved “${baseName(path)}” to the Trash`);
-      } catch (e) { note(e instanceof Error ? e.message : String(e), true); }
-      tree.focus();
+        await loadDir(parentOf(path)); await loadGit();
+        if (!alive) return;
+        drawTree(); note(`Moved “${baseName(path)}” to the Trash`);
+      } catch (e) { reportActError(path, e); }
+      if (alive) tree.focus();
     });
     const no = btn("bp-v-btn", "Cancel", undefined, () => { confirmBox.hidden = true; tree.focus(); });
     const row = el("div", "bp-fx-cacts"); row.append(no, yes);
     confirmBox.append(msg, row);
     confirmBox.hidden = false;
-    confirmBox.onkeydown = (e) => { if (e.key === "Escape") no.click(); };
+    confirmBox.onkeydown = (e) => { if (!isImeEvent(e) && e.key === "Escape") no.click(); };
     yes.focus();
   }
 
@@ -543,7 +594,7 @@ export function mountFilesExplorer(
     let i = docs.findIndex((d) => d.path === path);
     if (i < 0) {
       const kind = viewerOf(path);
-      const doc: Doc = { path, kind, mode: asText || kind === "code" ? "edit" : "view", diff: "off", head: null, sha: "", saved: "", text: "", dirty: false, size: 0, binary: false, truncated: false, loaded: false, conflict: "", line, hex: false };
+      const doc: Doc = { path, kind, mode: asText || kind === "code" ? "edit" : "view", diff: "off", head: null, sha: "", saved: "", text: "", dirty: false, size: 0, binary: false, truncated: false, loaded: false, conflict: null, line, hex: false, saving: false, saveAgain: null, reloadGen: 0 };
       // one preview tab: an unedited one is replaced, as an editor's preview tab is
       const prev = docs.findIndex((d, k) => k === active && !d.dirty && d.mode === "view");
       if (prev >= 0 && docs.length >= 6) { docs.splice(prev, 1, doc); i = prev; } else { docs.push(doc); i = docs.length - 1; }
@@ -560,11 +611,14 @@ export function mountFilesExplorer(
   }
   function keepEditorText(): void {
     const d = docs[active];
-    if (d && editor) d.text = editor.text();
+    if (d && editor && editorDoc === d) {
+      d.text = editor.text();
+      d.dirty = d.text !== d.saved;
+    }
   }
   async function loadDoc(d: Doc): Promise<void> {
     const r = await rpc<Loaded>("files.load", { path: d.path });
-    d.sha = r.sha; d.saved = r.text; d.text = r.text; d.size = r.size; d.binary = r.binary; d.truncated = r.truncated; d.loaded = true; d.dirty = false; d.conflict = "";
+    d.sha = r.sha; d.saved = r.text; d.text = r.text; d.size = r.size; d.binary = r.binary; d.truncated = r.truncated; d.loaded = true; d.dirty = false; d.conflict = null;
   }
   function closeDoc(i: number, force = false): void {
     const d = docs[i];
@@ -684,34 +738,91 @@ export function mountFilesExplorer(
       } catch (e) { note(e instanceof Error ? e.message : String(e), true); return; }
     }
     d.diff = m;
-    drawHead(d);
-    editor?.diff(m, d.head);
+    if (docs[active] === d) {
+      drawHead(d);
+      if (editorDoc === d) editor?.diff(m, d.head);
+    }
   }
 
   async function saveDoc(d: Doc, overwrite = false): Promise<void> {
-    if (!editor || d.truncated) return;
-    const text = editor.text();
+    if (d.truncated) return;
+    if (d.saving) {
+      d.saveAgain = { overwrite: overwrite || Boolean(d.saveAgain?.overwrite) };
+      return;
+    }
+    const isShown = () => docs[active] === d && editorDoc === d && editor !== null;
+    if (!isShown() && !d.loaded) return;
+    d.saving = true;
+    let nextOverwrite = overwrite;
     try {
-      const r = await rpc<{ sha?: string; conflict?: boolean }>("files.act", { op: "save", path: d.path, text, base: overwrite ? d.conflict : d.sha });
-      if (r?.conflict) { d.conflict = r.sha ?? ""; drawConflict(d); return; }
-      d.sha = r?.sha ?? d.sha; d.saved = text; d.text = text; d.dirty = false; d.conflict = ""; d.size = new TextEncoder().encode(text).length;
-      editor.saved(text);
-      conflictBar.hidden = true;
-      drawTabs(); drawHead(d); drawStatus(d); drawTreeSoon();
-      note(`Saved ${baseName(d.path)}`);
-      void loadGit().then((ch) => { if (ch) drawTree(); });
-    } catch (e) { note(e instanceof Error ? e.message : String(e), true); }
+      while (alive) {
+        const genAtStart = d.reloadGen;
+        const text = isShown() ? editor!.text() : d.text;
+        const r = await rpc<{ sha?: string; conflict?: boolean }>("files.act", { op: "save", path: d.path, text, base: nextOverwrite && d.conflict !== null ? d.conflict : d.sha });
+        if (!alive || d.reloadGen !== genAtStart) { d.saveAgain = null; return; }
+        if (r?.conflict) {
+          d.conflict = r.sha ?? "";
+          d.saveAgain = null;
+          if (docs[active] === d) drawConflict(d);
+          return;
+        }
+        d.sha = r?.sha ?? d.sha;
+        d.saved = text;
+        d.conflict = null;
+        d.size = new TextEncoder().encode(text).length;
+        if (isShown()) {
+          d.text = editor!.text();
+          editor!.saved(text);
+        }
+        d.dirty = d.text !== d.saved;
+        drawTabs();
+        drawTreeSoon();
+        if (docs[active] === d) {
+          conflictBar.hidden = true;
+          drawHead(d);
+          drawStatus(d);
+        }
+        note(`Saved ${baseName(d.path)}`);
+        void loadGit().then((ch) => { if (ch && alive) drawTree(); });
+        const queued = d.saveAgain;
+        d.saveAgain = null;
+        if (!queued) break;
+        nextOverwrite = queued.overwrite;
+      }
+    } catch (e) {
+      d.saveAgain = null;
+      note(e instanceof Error ? e.message : String(e), true);
+    } finally {
+      d.saving = false;
+    }
   }
   function drawConflict(d: Doc): void {
     conflictBar.replaceChildren();
-    conflictBar.hidden = !d.conflict;
-    if (!d.conflict) return;
+    conflictBar.hidden = d.conflict === null;
+    if (d.conflict === null) return;
+    if (d.conflict === "") {
+      conflictBar.append(
+        el("span", "bp-fx-cfmsg", t("viewer.file.missing", "The file is no longer in the folder: {name}", { name: d.path })),
+        btn("bp-v-btn", t("common.save", "Save"), undefined, () => void saveDoc(d, true)),
+      );
+      return;
+    }
     conflictBar.append(
       el("span", "bp-fx-cfmsg", `“${baseName(d.path)}” changed on disk since you opened it.`),
       btn("bp-v-btn", "Compare", "Your text beside the file on disk", async () => {
-        try { const r = await rpc<Loaded>("files.load", { path: d.path }); d.head = r.text; d.diff = "split"; drawHead(d); editor?.diff("split", r.text); } catch (e) { note(String(e), true); }
+        try {
+          const r = await rpc<Loaded>("files.load", { path: d.path });
+          d.head = r.text; d.diff = "split";
+          if (docs[active] === d) { drawHead(d); if (editorDoc === d) editor?.diff("split", r.text); }
+        } catch (e) { note(String(e), true); }
       }),
-      btn("bp-v-btn", "Reload", "Drop your edits and load the file from disk", async () => { await loadDoc(d); editor?.replace(d.text); editor?.saved(d.text); conflictBar.hidden = true; drawTabs(); drawHead(d); drawStatus(d); }),
+      btn("bp-v-btn", "Reload", "Drop your edits and load the file from disk", async () => {
+        d.reloadGen++;
+        d.saveAgain = null;
+        try { await loadDoc(d); } catch (err) { reportActError(d.path, err); return; }
+        if (docs[active] === d && editorDoc === d && editor) { editor.replace(d.text); editor.saved(d.text); }
+        if (docs[active] === d) { conflictBar.hidden = true; drawTabs(); drawHead(d); drawStatus(d); }
+      }),
       btn("bp-v-btn is-danger", "Overwrite", "Save your text over the file on disk", () => void saveDoc(d, true)),
     );
   }
@@ -720,7 +831,7 @@ export function mountFilesExplorer(
 
   async function drawDoc(): Promise<void> {
     const gen = ++bodyGen;
-    if (editor) { editor.destroy(); editor = null; }
+    if (editor) { editor.destroy(); editor = null; editorDoc = null; }
     if (rich) { rich.destroy(); rich = null; }
     body.replaceChildren();
     body.className = "bp-fx-body";
@@ -748,8 +859,14 @@ export function mountFilesExplorer(
       return;
     }
     const textual = isTextKind(d.kind) || d.mode === "edit";
+    const wantsEditor = d.mode === "edit" || d.kind === "code";
+    let editorP: Promise<EditorModule> | null = null;
     if (textual && !d.loaded) {
       body.append(el("div", "bp-fx-empty", "Loading…"));
+      if (wantsEditor) {
+        editorP = editorLoader();
+        editorP.catch(() => { /* handled below if this file still needs the editor */ });
+      }
       try { await loadDoc(d); } catch (e) { if (gen === bodyGen) { body.replaceChildren(el("div", "bp-fx-empty is-bad", e instanceof Error ? e.message : String(e))); } return; }
       if (gen !== bodyGen) return;
       body.replaceChildren();
@@ -761,16 +878,17 @@ export function mountFilesExplorer(
       rich = mountHexView(body, bytes(), hooks);
       return;
     }
-    if (d.mode === "edit" || d.kind === "code") {
+    if (wantsEditor) {
       body.classList.add("is-editor");
       const host = el("div", "bp-fx-cm");
       body.append(host);
       let mod: EditorModule;
-      try { mod = await loadEditor(); } catch { if (gen === bodyGen) host.replaceChildren(el("div", "bp-fx-empty is-bad", "The editor could not load")); return; }
+      try { mod = await (editorP ?? editorLoader()); } catch { if (gen === bodyGen) host.replaceChildren(el("div", "bp-fx-empty is-bad", "The editor could not load")); return; }
       if (gen !== bodyGen) return;
+      editorDoc = d;
       editor = mod.mountCodeEditor(host, {
         path: d.path, text: d.text, readOnly: d.truncated,
-        onDirty: (dirty) => { d.dirty = dirty; drawTabs(); drawHead(d); drawStatus(d); drawTreeSoon(); },
+        onDirty: (dirty) => { d.dirty = dirty; drawTabs(); if (docs[active] === d) { drawHead(d); drawStatus(d); } drawTreeSoon(); },
         onSave: () => void saveDoc(d),
         onCursor: (l, c, s) => { curText = `Ln ${l}, Col ${c}${s ? ` (${s} selected)` : ""}`; curEl.textContent = curText; if (!curEl.isConnected) status.prepend(curEl); },
       });
@@ -779,7 +897,7 @@ export function mountFilesExplorer(
       if (d.line) { editor.goto(d.line); d.line = 0; }
       curText = "Ln 1, Col 1";
       drawStatus(d);
-      if (d.conflict) drawConflict(d);
+      if (d.conflict !== null) drawConflict(d);
       return;
     }
     drawStatus(d);
@@ -801,7 +919,7 @@ export function mountFilesExplorer(
           if (gen !== bodyGen) return;
         }
         rich = mountHtmlView(body, d.text, {
-          resolve: (src) => `/files/get?thread=${encodeURIComponent(threadId)}&path=${encodeURIComponent(normalizeRel(joinPath(parentOf(d.path), src.split(/[?#]/)[0])))}&inline=1`,
+          resolve: (src) => `/files/get?thread=${encodeURIComponent(threadId)}&path=${encodeURIComponent(normalizeRel(pageAsset(d.path, src)))}&inline=1`,
           openLink: api.openLink ? (href) => api.openLink?.(href) : undefined,
         });
         drawStatus(d, d.truncated ? "Showing the first part" : "");
@@ -1033,13 +1151,14 @@ export function mountFilesExplorer(
     if (e.target instanceof Element && e.target.closest(".cm-editor, input, textarea, [contenteditable=true]")) {
       e.stopPropagation();
     }
-    if (e.defaultPrevented || e.isComposing || e.shiftKey || e.altKey) return;
+    if (e.defaultPrevented || isImeEvent(e) || e.shiftKey || e.altKey) return;
     const mod = isMac ? e.metaKey : e.ctrlKey;
-    if (mod && e.key.toLowerCase() === "s") { e.preventDefault(); const d = docs[active]; if (d && editor) void saveDoc(d); }
-    if (mod && e.key.toLowerCase() === "w" && docs[active]) { e.preventDefault(); closeDoc(active); }
+    const k = shortcutKey(e);
+    if (mod && k === "s") { e.preventDefault(); const d = docs[active]; if (d && editor) void saveDoc(d); }
+    if (mod && k === "w" && docs[active]) { e.preventDefault(); closeDoc(active); }
   };
   root.addEventListener("keydown", onKey);
-  const beforeUnload = (e: BeforeUnloadEvent) => { if (docs.some((d) => d.dirty)) { e.preventDefault(); e.returnValue = ""; } };
+  const beforeUnload = (e: BeforeUnloadEvent) => { if (docs.some((d) => d.dirty) && !opensProgram()) { e.preventDefault(); e.returnValue = ""; } };
   window.addEventListener("beforeunload", beforeUnload);
 
   // a watch by polling: the expanded folders, git's badges, and the open file (reloaded when unedited, a conflict bar when edited)
@@ -1051,14 +1170,15 @@ export function mountFilesExplorer(
     const changed = (await Promise.all(dirs.map(loadDir))).some(Boolean);
     const gitChanged = ticks % 2 === 0 ? await loadGit() : false;
     if (!alive) return;
-    if ((changed || gitChanged) && !editing && menu.hidden) { if (changed) allPaths = null; drawTree(); }
+    if ((changed || gitChanged) && !editing && menu.hidden) { if (changed) invalidatePaths(); drawTree(); }
     const d = docs[active];
-    if (d && d.loaded && !d.conflict && (isTextKind(d.kind) || d.mode === "edit")) {
+    if (d && d.loaded && d.conflict === null && !d.saving && (isTextKind(d.kind) || d.mode === "edit")) {
       try {
         const r = await loadIfChanged((p) => rpc("files.load", p), d.path, d.sha);
-        if (r && r.sha !== d.sha && docs[active] === d) {
-          if (d.dirty) { d.conflict = r.sha; drawConflict(d); }
-          else { d.sha = r.sha; d.saved = r.text; d.text = r.text; d.size = r.size; if (editor) { editor.replace(r.text); editor.saved(r.text); } else void drawDoc(); note(`${baseName(d.path)} changed on disk: reloaded`); }
+        if (r && r.sha !== d.sha && docs[active] === d && !d.saving) {
+          const hasUnsaved = d.dirty || (editorDoc === d && editor ? editor.dirty() : d.text !== d.saved);
+          if (hasUnsaved) { d.conflict = r.sha; drawConflict(d); }
+          else { d.sha = r.sha; d.saved = r.text; d.text = r.text; d.size = r.size; if (editorDoc === d && editor) { editor.replace(r.text); editor.saved(r.text); } else void drawDoc(); note(`${baseName(d.path)} changed on disk: reloaded`); }
         }
       } catch { /* gone: the tree shows it */ }
     }

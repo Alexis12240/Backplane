@@ -10,6 +10,57 @@ use std::sync::Arc;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Chosen { pub provider: String, pub id: String, pub epoch: u64, pub label: String }
 
+/// Model ID to evaluate holds and model-scoped allowance windows for `row_provider`:
+/// uses explicit `asked_model` when given (canonicalized against `models_info` so case-sensitive hold keys match,
+/// and scoped to matching provider(s) if `want_provider` is empty and `asked_model` is listed under specific
+/// provider(s) in `models_info`), else `thread_model` only when `row_provider == thread_provider` so a Claude
+/// thread never evaluates Codex accounts against a Claude model ID.
+pub fn effective_model_for_provider(
+    asked_model: &str,
+    want_provider: &str,
+    thread_provider: &str,
+    thread_model: &str,
+    row_provider: &str,
+    models_info: Option<&Value>,
+) -> String {
+    let asked = asked_model.trim();
+    let canonical_for = |provider: &str| -> Option<String> {
+        models_info
+            .and_then(Value::as_object)
+            .and_then(|map| map.get(provider))
+            .and_then(Value::as_array)
+            .and_then(|ids| {
+                ids.iter()
+                    .filter_map(Value::as_str)
+                    .find(|id| id.eq_ignore_ascii_case(asked))
+                    .map(str::to_string)
+            })
+    };
+    if !asked.is_empty() {
+        if !want_provider.is_empty() {
+            return if row_provider == want_provider {
+                canonical_for(row_provider).unwrap_or_else(|| asked.to_string())
+            } else {
+                String::new()
+            };
+        }
+        if let Some(map) = models_info.and_then(Value::as_object) {
+            let known_somewhere = map.values().any(|v| {
+                v.as_array()
+                    .is_some_and(|a| a.iter().filter_map(Value::as_str).any(|id| id.eq_ignore_ascii_case(asked)))
+            });
+            if known_somewhere {
+                return canonical_for(row_provider).unwrap_or_default();
+            }
+        }
+        asked.to_string()
+    } else if row_provider == thread_provider {
+        thread_model.to_string()
+    } else {
+        String::new()
+    }
+}
+
 /// What `account_list` says of one login. `get` reads a setting. No credential or store path: label, email, plan, state and the provider's own windows.
 /// `all`: every profile (a login's holds count for the others of its identity, `fb::same_logins`).
 pub fn account_json(p: &Value, all: &[Value], get: &dyn Fn(&str) -> String, now: u64, model: &str, current: Option<(&str, u64)>, default: bool) -> Value {
@@ -96,7 +147,7 @@ impl Agents {
         let r = h.call(&self.hub, &crate::api::Caller { gen: "agents".into(), client: 0 }, &json!(0), "accounts.choose", &json!({"thread":target,"profile":c.id,"epoch":c.epoch,"by":by,"who":who,"asked":asked})).await.into_iter().next().unwrap_or(Value::Null);
         if r["ok"] == true { (true, json!({"threadId":target,"account":c.label,"provider":c.provider,"by":by})) } else { fail(r["error"].as_str().unwrap_or("the account could not be selected")) }
     }
-    /// The tool account_list {provider?, threadId?}: every login with what it has left, and which of them `threadId` (default: this thread) is on.
+    /// The tool account_list {provider?, threadId?, model?}: every login with what it has left, and which of them `threadId` (default: this thread) is on.
     pub async fn tool_accounts(self: &Arc<Self>, thread: &str, a: &Value) -> (bool, Value) {
         let target = if s(a, "threadId").is_empty() { thread } else { s(a, "threadId") };
         let (tprov, model) = { let w = self.world().await; w.threads.get(target).map(|t| (t.provider.clone(), t.model.clone())).unwrap_or_default() };
@@ -106,7 +157,8 @@ impl Agents {
         let settings = self.hub.settings_batch(&["account.limit."], &["account.default.claude", "account.default.codex"]).await;
         let get = |k: &str| settings.get(k).cloned().unwrap_or_default();
         let default_for = |p: &str| serde_json::from_str::<Value>(&get(&format!("account.default.{p}"))).unwrap_or_default();
-        let want = s(a, "provider"); let now = now_s();
+        let want = s(a, "provider"); let asked_model = s(a, "model"); let now = now_s();
+        let models_info = (!asked_model.trim().is_empty()).then(crate::settings::models::info_value);
         let mut out = vec![]; let (all, logins, live_claude, live_codex) = self.accounts_snapshot().await;
         for prov in ["claude", "codex"] { // the CLI's own login first, as the menus list it
             if !want.is_empty() && want != prov { continue }
@@ -119,7 +171,8 @@ impl Agents {
             let who = &logins[prov];
             let state = if who["state"] == "signed-out" { "disconnected" } else { "connected" };
             let own = json!({"id":"","epoch":0,"provider":prov,"label":"Default account","state":state,"allowance":al,"identity":{"email":who["email"],"plan":who["plan"]}});
-            let mut row = account_json(&own, &all, &get, now, &model, (prov == tprov).then_some(("", 0)).filter(|_| current.0.is_empty()), s(&default_for(prov), "id").is_empty());
+            let eff_model = effective_model_for_provider(asked_model, want, &tprov, &model, prov, models_info.as_deref());
+            let mut row = account_json(&own, &all, &get, now, &eff_model, (prov == tprov).then_some(("", 0)).filter(|_| current.0.is_empty()), s(&default_for(prov), "id").is_empty());
             if who["state"] != "known" { row["whoUnknown"] = json!(who["reason"].as_str().unwrap_or(if who["state"] == "signed-out" { "the CLI is signed out" } else { "not checked yet" })) }
             out.push(row);
         }
@@ -127,7 +180,8 @@ impl Agents {
         let others = crate::settings::provider_usage::others_of(&self.hub, now).await;
         for o in others.as_array().into_iter().flatten() {
             let prov = o["provider"].as_str().unwrap_or(""); if !want.is_empty() && want != prov { continue }
-            out.push(crate::settings::provider_usage::account_row(o, if prov == tprov { &model } else { "" }, prov == tprov, now));
+            let eff_model = effective_model_for_provider(asked_model, want, &tprov, &model, prov, models_info.as_deref());
+            out.push(crate::settings::provider_usage::account_row(o, &eff_model, prov == tprov, now));
         }
         for p in all.iter() {
             let prov = p["provider"].as_str().unwrap_or(""); if !want.is_empty() && want != prov { continue }
@@ -135,11 +189,36 @@ impl Agents {
             let d = default_for(prov);
             let named = d["id"] == p["id"];
             let default = named && d["epoch"] == p["epoch"];
-            let mut row = account_json(p, &all, &get, now, &model, on, default);
+            let eff_model = effective_model_for_provider(asked_model, want, &tprov, &model, prov, models_info.as_deref());
+            let mut row = account_json(p, &all, &get, now, &eff_model, on, default);
             if named && !default { row["defaultStale"] = json!(true) }
             out.push(row);
         }
         (true, json!({"accounts":out,"threadId":target,"pinnedByPerson":chosen["by"] == "person"}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_model_for_provider_prevents_cross_provider_leak() {
+        let info = json!({
+            "claude": ["claude-opus-5-6", "claude-sonnet-5-6"],
+            "codex": ["gpt-6.3-astra"],
+        });
+        // Without explicit model: caller thread model only applies to its own provider
+        assert_eq!(effective_model_for_provider("", "", "claude", "claude-opus-5-6", "claude", Some(&info)), "claude-opus-5-6");
+        assert_eq!(effective_model_for_provider("", "", "claude", "claude-opus-5-6", "codex", Some(&info)), "");
+        // Explicit provider + model applies to the queried provider and canonicalizes known IDs
+        assert_eq!(effective_model_for_provider("gpt-6.3-astra", "codex", "claude", "claude-opus-5-6", "codex", Some(&info)), "gpt-6.3-astra");
+        assert_eq!(effective_model_for_provider("  GPT-6.3-ASTRA  ", "codex", "claude", "claude-opus-5-6", "codex", Some(&info)), "gpt-6.3-astra");
+        // Explicit known model without provider filter only applies to the owning provider (canonicalized)
+        assert_eq!(effective_model_for_provider("GPT-6.3-ASTRA", "", "claude", "claude-opus-5-6", "codex", Some(&info)), "gpt-6.3-astra");
+        assert_eq!(effective_model_for_provider("GPT-6.3-ASTRA", "", "claude", "claude-opus-5-6", "claude", Some(&info)), "");
+        // Unknown/custom model without provider filter passes through
+        assert_eq!(effective_model_for_provider("custom-model", "", "claude", "claude-opus-5-6", "codex", Some(&info)), "custom-model");
     }
 }
 

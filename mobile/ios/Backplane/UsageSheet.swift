@@ -287,6 +287,7 @@ struct DUsageFlowLayout: Layout {
 struct DUsageSheet: View {
     let client: DataClient
     let thread: String
+    var memory: DMemory?
     var onSwitchModel: () -> Void = {}
     var onCompact: () -> Void = {}
 
@@ -305,6 +306,7 @@ struct DUsageSheet: View {
                     DUsageContentView(
                         usage: payload,
                         combo: combo,
+                        memory: memory,
                         onAction: { id in
                             if id == "model" { onSwitchModel() }
                             else if id == "compact" { onCompact() }
@@ -342,8 +344,13 @@ struct DUsageSheet: View {
                 }
             }
             .safeAreaInset(edge: .top, spacing: 0) {
-                if !refused.isEmpty {
-                    Text(streamed(refused)).dui(13).foregroundStyle(BackplaneDesign.bad).frame(maxWidth: .infinity, alignment: .leading)
+                // (with the figures it has its card among them)
+                if let memory, payload == nil { MemoryBar(m: memory).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 10) }
+            }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                let banner = UsageNotice.banner(hasFigures: payload != nil, read: problem, action: refused)
+                if !banner.isEmpty {
+                    Text(streamed(banner)).dui(13).foregroundStyle(BackplaneDesign.bad).frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 14).padding(.vertical, 8).background(BackplaneDesign.panel).accessibilityIdentifier("usage.refused")
                 }
             }
@@ -386,6 +393,7 @@ struct DUsageSheet: View {
 struct DUsageContentView: View {
     let usage: DUsagePayload
     var combo: DUsageCombo? = nil
+    var memory: DMemory? = nil
     var initialSelectedSpark: Int? = nil
     var initialExpandedModel: Int? = nil
     var onAction: (String) -> Void = { _ in }
@@ -397,6 +405,7 @@ struct DUsageContentView: View {
     init(
         usage: DUsagePayload,
         combo: DUsageCombo? = nil,
+        memory: DMemory? = nil,
         initialSelectedSpark: Int? = nil,
         initialExpandedModel: Int? = nil,
         onAction: @escaping (String) -> Void = { _ in },
@@ -404,6 +413,7 @@ struct DUsageContentView: View {
     ) {
         self.usage = usage
         self.combo = combo
+        self.memory = memory
         self.initialSelectedSpark = initialSelectedSpark
         self.initialExpandedModel = initialExpandedModel
         self.onAction = onAction
@@ -423,6 +433,7 @@ struct DUsageContentView: View {
     var sectionsBody: some View {
         VStack(alignment: .leading, spacing: 12) {
             contextCard
+            if let memory { sectionCard { MemoryBar(m: memory) } }
             if let feeds = usage.feeds, !feeds.isEmpty || !(usage.session ?? []).isEmpty {
                 feedsCard(feeds: feeds, session: usage.session ?? [])
             }

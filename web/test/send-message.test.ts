@@ -1,14 +1,60 @@
 import { describe, expect, mock, test } from "bun:test";
 import type { EntryItem } from "../src/chat";
 import type { PendingAttachment } from "../src/composer";
-import { discard, Outgoing, sendAgain, sendMessage, takeBack, type ReplyTarget, type SendMessageContext, type WirePicture } from "../src/send-message";
+import { discard, Outgoing, sendAgain, sendMessage, takeBack, withFiles, type ReplyTarget, type SendMessageContext, type WirePicture } from "../src/send-message";
 import { HubRpcError } from "../src/ws";
 import { claimLeft, SentOnce, withoutLeft } from "../src/sent-once";
+import { BoxUndo } from "../src/box-undo";
 
 mock.module("virtual:i18n", () => ({ CATALOGS: {} }));
 mock.module("virtual:provider-marks", () => ({ PROVIDER_MARKS: {} }));
 const { Suggestion } = await import("../src/suggest");
 const { ComposerView } = await import("../src/composer");
+
+test("late intent edits leave newer words and attachments alone", () => {
+  const { composer } = createHarness();
+  composer.setDraft("next");
+  composer.applyIntentEdit("/intent old");
+  expect(composer.getDraft()).toBe("next");
+  composer.setDraft("");
+  composer.setAttachments([{ name: "next.png" }]);
+  composer.applyIntentEdit("/intent old");
+  expect(composer.getDraft()).toBe("");
+  expect(composer.getAttachments()).toHaveLength(1);
+  composer.setAttachments([]);
+  composer.applyIntentEdit("/intent old");
+  expect(composer.getDraft()).toBe("/intent old");
+});
+
+describe("files the box does not take", () => {
+  const box = (filesStay: boolean) => {
+    const { composer } = createHarness(), said: string[] = [];
+    Object.assign(composer, { showError: (m: string) => said.push(m) });
+    Object.assign((composer as unknown as { cb: object }).cb, { filesStay: () => filesStay });
+    composer.setDraft("see this");
+    const add = (...files: File[]) => (composer as unknown as { addFiles: (f: File[]) => void }).addFiles(files);
+    return { composer, said, add };
+  };
+  const pdf = (body = "x", name = "a.pdf") => new File([body], name, { type: "application/pdf" });
+  const png = (body = "x") => new File([body], "a.png", { type: "image/png" });
+
+  test("a linked machine's thread refuses them at once, and the words stay", () => {
+    const b = box(true);
+    b.add(png());
+    b.add(pdf(), png());
+    expect(b.said).toEqual(["Images go to threads on this machine only.", "Files go to threads on this machine only."]);
+    expect(b.composer.getAttachments()).toEqual([]);
+    expect(b.composer.getDraft()).toBe("see this");
+  });
+
+  test("an empty one is named, the others are attached", () => {
+    const b = box(false);
+    b.add(pdf(""), pdf("x", "b.pdf"), png(""));
+    expect(b.said).toEqual(["a.pdf, a.png: this file is empty"]);
+    expect(b.composer.getAttachments().map((a) => a.name)).toEqual(["b.pdf"]);
+    expect(b.composer.getDraft()).toBe("see this");
+  });
+});
 
 interface Deferred<T> {
   promise: Promise<T>;
@@ -44,7 +90,7 @@ function createHarness() {
   const refreshedQueues: string[] = [];
   const revokedUrls: string[] = [];
   const rpcCalls: Array<{ method: string; params: Record<string, unknown>; defer: Deferred<{ entry?: EntryItem }> }> = [];
-  const uploadCalls: Array<{ threadId: string; file: File; name?: string; defer: Deferred<{ name: string; path: string }> }> = [];
+  const uploadCalls: Array<{ threadId: string; file: File; name?: string; signal?: AbortSignal; moved?: (n: number) => void; defer: Deferred<{ name: string; path: string }> }> = [];
   const pendingSends: Promise<void>[] = [];
 
   const textarea = {
@@ -56,7 +102,7 @@ function createHarness() {
     focus() {},
   };
 
-  const composer = Object.assign(Object.create(ComposerView.prototype), {
+  const composer = Object.assign(Object.create(ComposerView.prototype), { undo: new BoxUndo(),
     enabled: true,
     suggestion: new Suggestion(),
     textarea,
@@ -95,9 +141,9 @@ function createHarness() {
             queuePlainText: () => {},
             upsertEntry: (entry) => upserted.push(entry),
             removeEntry: (id) => removed.push(id),
-            uploadAttachedFile: (threadId, file, name) => {
+            uploadAttachedFile: (threadId, file, name, signal, moved) => {
               const d = deferred<{ name: string; path: string }>();
-              uploadCalls.push({ threadId, file, name, defer: d });
+              uploadCalls.push({ threadId, file, name, signal, moved, defer: d });
               return d.promise;
             },
             rpc: <T>(method: string, params: Record<string, unknown>) => {
@@ -432,6 +478,25 @@ describe("sendMessage + ComposerView.submit draft preservation (issue #2566)", (
     await Promise.all(h.pendingSends);
     expect(h.errors).toHaveLength(0);
   });
+});
+
+test("a message with files: how much of each is on its way, and taken back it goes nowhere", async () => {
+  const h = createHarness(), two = [10, 30].map((n, i) => new File([new Uint8Array(n)], `${i}.pdf`, { type: "application/pdf" }));
+  (h.composer as unknown as { addFiles: (f: File[]) => void }).addFiles(two);
+  h.composer.setDraft("Both");
+  h.submit();
+  const m = h.outgoing.get("cid-1")!;
+  h.uploadCalls[0].moved!(4);
+  expect(m.went).toEqual([4, 0]);
+  h.uploadCalls[0].defer.resolve({ name: "0.pdf", path: "/a/0.pdf" });
+  await new Promise((r) => setTimeout(r, 0));
+  h.uploadCalls[1].moved!(90); // the browser counts what goes around the file too
+  expect(m.went).toEqual([10, 30]);
+  expect(takeBack(h.ctx, m)).toBe(true);
+  expect(h.uploadCalls[1].signal!.aborted).toBe(true);
+  h.uploadCalls[1].defer.reject(new Error("upload: stopped"));
+  await Promise.all(h.pendingSends);
+  expect([h.rpcCalls.length, h.errors.length, h.composer.getDraft(), h.composer.getAttachments().map((x) => x.file)]).toEqual([0, 0, "Both", two]);
 });
 
 describe("a message is never posted twice", () => {
@@ -769,4 +834,100 @@ describe("two tabs, one storage", () => {
     expect(withoutLeft(`newer\n\n${m.text} more`, s)).toBeNull();
     expect(withoutLeft(`newer\n\n${m.text}`, { ...s, parts: ["key"] })).toBeNull();
   });
+});
+
+test("a refusal follows newer words and files in the source thread, even after a switch", async () => {
+  const { DraftStore } = await import("../src/drafts");
+  for (const here of [true, false]) {
+    const drafts = new DraftStore(null);
+    const { composer } = createHarness();
+    const picture = { name: "new.png" }, held = [{ name: "first.png" }, { name: "a.pdf", file: {} }];
+    composer.setDraft(here ? "next [Image 1]" : "elsewhere");
+    composer.setAttachments(here ? [picture] : []);
+    if (!here) {
+      drafts.set("A", "next [Image 1]");
+      drafts.setAttachments("A", [picture]);
+    }
+    composer.restoreCommand("A", here, drafts, "/spawn missing opus [Image 1]", held);
+    expect(here ? composer.getDraft() : drafts.get("A")).toBe("next [Image 1]\n\n/spawn missing opus [Image 2]");
+    expect(here ? composer.getAttachments() : drafts.getAttachments("A")).toEqual([picture, ...held]);
+    if (!here) expect(composer.getDraft()).toBe("elsewhere");
+  }
+});
+
+test("what was typed or attached before the page's first thread is open stays, under the draft of that thread", async () => {
+  const { DraftStore } = await import("../src/drafts");
+  const open = (typed: string, draft: string, held: PendingAttachment[] = [], stored: PendingAttachment[] = []) => {
+    const { composer, draftChanges, textarea } = createHarness(), drafts = new DraftStore<PendingAttachment>(null);
+    let focused = 0;
+    textarea.focus = () => { focused++; };
+    drafts.setAttachments("A", stored);
+    textarea.value = typed;
+    composer.setAttachments(held);
+    composer.openFirst("A", drafts, draft);
+    return { text: composer.getDraft(), files: composer.getAttachments(), stored: draftChanges.at(-1), focused };
+  };
+  const [one, two] = [{ name: "one.png" }, { name: "two.png" }] as PendingAttachment[];
+  expect(open("please check", "")).toEqual({ text: "please check", files: [], stored: "please check", focused: 0 });
+  expect(open("please check", "older words")).toEqual({ text: "older words\n\nplease check", files: [], stored: "older words\n\nplease check", focused: 0 });
+  expect(open("", "older words", [], [one])).toEqual({ text: "older words", files: [one], stored: undefined, focused: 0 });
+  // a browser that fills the field again after a reload: not twice
+  expect(open("older words", "older words").text).toBe("older words");
+  expect(open("see [Image 1]", "older [Image 1]", [two], [one])).toMatchObject({ text: "older [Image 1]\n\nsee [Image 2]", files: [one, two] });
+});
+
+test("a message with files is carried by the page until it is sent, has failed or is taken back; words alone are not", async () => {
+  const pdf = () => [new File(["x"], "a.pdf", { type: "application/pdf" })], settle = () => new Promise((r) => setTimeout(r, 0));
+  const send = (h: ReturnType<typeof createHarness>, files: File[]) => {
+    (h.composer as unknown as { addFiles: (f: File[]) => void }).addFiles(files);
+    h.composer.setDraft("Words");
+    h.submit();
+  };
+  const words = createHarness();
+  send(words, []);
+  expect(words.outgoing.carries()).toBe(false);
+
+  const h = createHarness();
+  send(h, pdf());
+  expect(h.outgoing.carries()).toBe(true);
+  h.uploadCalls[0].defer.resolve({ name: "a.pdf", path: "/a/a.pdf" });
+  await settle();
+  expect([h.outgoing.get("cid-1")!.entry.localState, h.outgoing.carries()]).toEqual(["sending", true]);
+  h.rpcCalls[0].defer.resolve({});
+  await Promise.all(h.pendingSends);
+  expect(h.outgoing.carries()).toBe(false);
+
+  const back = createHarness();
+  send(back, pdf());
+  takeBack(back.ctx, back.outgoing.get("cid-1")!);
+  expect(back.outgoing.carries()).toBe(false);
+
+  const failed = createHarness();
+  send(failed, pdf());
+  failed.composer.setDraft("newer");
+  failed.uploadCalls[0].defer.reject(new Error("too large"));
+  await Promise.all(failed.pendingSends);
+  expect([failed.outgoing.get("cid-1")!.entry.localState, failed.outgoing.carries()]).toEqual(["failed", false]);
+});
+
+test("a message is the same one with other spaces around it: once at the hub, and its draft goes when it turns up", () => {
+  const sent = new SentOnce();
+  let n = 0;
+  const start = (text: string) => sent.start({ thread: "t", text, reply: "", parts: [] }, () => `c${++n}`);
+  expect(start("    go()\n")).toBe("c1");
+  sent.failed("c1");
+  expect(start("go()")).toBe("c1");
+  sent.failed("c1");
+  // the words that went out last are the ones a late arrival is compared with
+  expect(sent.arrived("t", [{ id: "c1" }]).map((s) => s.text)).toEqual(["go()"]);
+  expect(start("    go()\n")).toBe("c2");
+  const { composer } = createHarness();
+  composer.setDraft("    go()\n");
+  const holds = (text: string) => ComposerView.prototype.holds.call({ textarea: { value: composer.getDraft() }, attachments: [] } as never, text, []);
+  expect([holds("    go()\n"), holds("go()"), holds("go(1)")]).toEqual([true, true, false]);
+});
+
+test("a file under pasted code leaves the code as it is", () => {
+  expect(withFiles("    go()\n", [{ path: "/a.pdf" }])).toBe("    go()\n\n\n[attachment: /a.pdf]");
+  expect(withFiles("  \n", [{ path: "/a.pdf" }])).toBe("[attachment: /a.pdf]");
 });

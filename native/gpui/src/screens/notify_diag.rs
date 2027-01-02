@@ -322,6 +322,7 @@ pub fn ensure_loaded(tx: &tokio::sync::mpsc::Sender<Command>) {
 }
 
 pub fn send_act(tx: &tokio::sync::mpsc::Sender<Command>, action: &str, value: &str) {
+    crate::approval_cards_view::clear_refusal(&format!("push:{action}"));
     let _ = tx.try_send(Command::Rpc(
         "notify.page.act".into(),
         Secret(json!({"action": action, "value": value, "fields": {}})),
@@ -329,13 +330,24 @@ pub fn send_act(tx: &tokio::sync::mpsc::Sender<Command>, action: &str, value: &s
     ));
 }
 
-pub fn send_test(tx: &tokio::sync::mpsc::Sender<Command>, force: bool) {
-    {
-        let mut s = STATE.lock().unwrap();
-        s.test_busy = true;
-        s.test_error.clear();
+impl DiagState {
+    fn start_test(&mut self, tx: &tokio::sync::mpsc::Sender<Command>, force: bool) {
+        if self.test_busy { return }
+        self.test_result = None;
+        self.test_error.clear();
+        self.test_busy = tx.try_send(Command::Rpc("push.test".into(), Secret(json!({"force": force})), "push-test")).is_ok();
+        if !self.test_busy { self.test_error = t("gpui.hub.view.notready"); }
     }
-    let _ = tx.try_send(Command::Rpc("push.test".into(), Secret(json!({"force": force})), "push-test"));
+
+    fn interrupted(&mut self) {
+        if std::mem::take(&mut self.test_busy) { self.test_error = t("gpui.disconnected"); }
+    }
+}
+
+pub fn interrupted() { STATE.lock().unwrap().interrupted(); }
+
+pub fn send_test(tx: &tokio::sync::mpsc::Sender<Command>, force: bool) {
+    STATE.lock().unwrap().start_test(tx, force);
 }
 
 pub fn on_status(v: &Value) {
@@ -490,6 +502,7 @@ pub fn render_page(cx: &mut Context<Backplane>, light: bool, avail: f32) -> Vec<
         );
     }
 
+    out.extend(crate::approval_cards_view::refusal_line(light, "push:setting").map(|d| d.pb(px(8.)).into_any_element()));
     let empty_map = HashMap::new();
     let smap = settings.unwrap_or(&empty_map);
     let two = avail >= super::settings::PAIR_MIN * crate::scale::s();
@@ -702,6 +715,7 @@ pub fn render_page(cx: &mut Context<Backplane>, light: bool, avail: f32) -> Vec<
                 .into_any_element(),
         );
     } else {
+        out.extend(crate::approval_cards_view::refusal_line(light, "push:notify-mute").map(|d| d.pb(px(8.)).into_any_element()));
         for dev in devices {
             let has_err = dev.last_status == "error" || dev.last_status == "dead" || !dev.last_raw_code.is_empty();
             let display_name = display_device_name(&dev.name);
@@ -904,6 +918,21 @@ pub fn render_page(cx: &mut Context<Backplane>, light: bool, avail: f32) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_test_can_be_tried_again_after_losing_the_line_or_filling_the_queue() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let mut s = DiagState { test_result: Some(PushTestResult::default()), ..Default::default() };
+        s.start_test(&tx, true);
+        assert!(s.test_busy && s.test_result.is_none());
+        s.interrupted();
+        assert!(!s.test_busy && !s.test_error.is_empty());
+        s.start_test(&tx, false);
+        assert!(!s.test_busy && !s.test_error.is_empty());
+        assert!(rx.try_recv().is_ok());
+        s.start_test(&tx, false);
+        assert!(s.test_busy && s.test_error.is_empty());
+    }
 
     #[test]
     fn category_defaults_and_all_off_match_contract() {

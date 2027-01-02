@@ -1,6 +1,6 @@
 //! `link.resolve {url, thread?, project?, basePath?}` (feature "links"): what a link or path in a message opens, decided here so clients hold no rule.
 //! → `{kind: "thread", thread}` | `{kind: "project", project}` | `{kind: "room", room, swarm, name}` (`swarm`: the room is a swarm, its board opens) | `{kind: "share", route, name, size}`
-//!   | `{kind: "file", thread, project?, path, absPath?, line}` | `{kind: "download", path, name, size, project?}` | `{kind: "none", note}`.
+//!   | `{kind: "file", thread, project?, path, absPath?, line, endLine?}` | `{kind: "download", path, name, size, project?}` | `{kind: "none", note}`.
 //! `url` may be a `backplane://` link (including `backplane://file/<scope>/<path>`), a share route `/s/<48-hex>/<name>`, a bare id (`t...`, `lab~t9`),
 //! a `file://` or `sandbox:/` URL, or a relative/absolute path (`src/x.rs:12`, `src/x.rs#L12`, bare filenames or partial subpaths inside the project).
 //! Cross-project paths resolve against the owning project (preferring `project` hint, active thread/worktree, or falling back to `project-home-<pid>`).
@@ -58,6 +58,7 @@ fn parse_file_or_sandbox_url(url: &str) -> Option<Result<(String, u64), &'static
     };
     let before_query = before_frag.split('?').next().unwrap_or(before_frag);
     let decoded = crate::present::filelink::url_path(before_query);
+    if decoded.is_empty() { return Some(Err("That file is not in this project.")) }
     if is_sandbox && !decoded.starts_with('/') && !decoded.starts_with("~/") && !crate::plat::fs::is_abs(&decoded) {
         return Some(Err("That file is not in this project."));
     }
@@ -219,6 +220,82 @@ enum ResolveTarget {
 }
 
 pub(crate) async fn resolve(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> {
+    let mut result = resolve_target(hub, p).await?;
+    if result["kind"] == "file" {
+        if let Some(end) = range_end(s(p, "url").trim(), result["line"].as_u64().unwrap_or(0)) {
+            result["endLine"] = json!(end);
+        }
+    }
+    Ok(result)
+}
+
+fn range_end(url: &str, start: u64) -> Option<u64> {
+    let (_, frag) = url.rsplit_once("#L")?;
+    let (a, b) = frag.split_once("-L")?;
+    if start == 0 || a.parse::<u64>().ok()? != start || !b.bytes().all(|c| c.is_ascii_digit()) { return None }
+    b.parse::<u64>().ok().filter(|end| *end >= start)
+}
+
+async fn resolve_target(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> {
+    let url = s(p, "url").trim();
+    let th = s(p, "thread");
+    if url.len() > 4096 || th.len() > 1024 || s(p, "basePath").len() > 4096 { return none("That link is empty.") }
+    let (base, line) = if url.starts_with("backplane://file/") { split_line(url) } else { (url, 0) };
+    let mut dst = crate::present::linkopen::destination(base);
+    let scope = dst.as_ref().filter(|r| r.kind == "file").and_then(|r| r.rest.first()).cloned().unwrap_or_default();
+    let is_path = dst.as_ref().is_none_or(|r| r.kind == "file") && crate::files::share::share_route_parts(url).is_none();
+    let project = s(p, "project");
+    let target = if scope.contains('~') { scope.as_str() }
+        else if !th.contains('~') && project.contains('~') { project } else { th };
+    if is_path && target.contains('~') {
+        // Route before interpreting drives, separators, or even the existence of a
+        // local file. A missing/older peer must never cause a local fallback.
+        let mirrors = hub.mirrors();
+        let thread = mirrors.shown(|far| {
+            crate::mirror::thread_ref(target, "", &|_| false, far).or_else(|| {
+                far.iter().find_map(|(_, st)| st.threads.iter()
+                    .filter(|(_, t)| !t.deleted && t.project == target)
+                    .map(|(id, _)| id.clone()).min())
+            })
+        }).unwrap_or_else(|| target.to_string());
+        let Some((link, local)) = thread.split_once('~') else { return none("That file is not in this project.") };
+        if !safe_id(link) || !safe_id(local) { return none("That file is not in this project.") }
+        let owner_url = if let Some(r) = &mut dst {
+            if scope.contains('~') { r.rest[0] = crate::net::far::local(&scope) }
+            let uri = crate::md::refs::uri(r);
+            if line > 0 { format!("{uri}#L{line}") } else { uri }
+        } else { url.to_string() };
+        let q = json!({"thread":thread, "url":owner_url, "basePath":s(p, "basePath")});
+        let Some(reply) = hub.far_ask(0, "files.resolve", &q).await else { return none("That machine is away.") };
+        let result = &reply["result"];
+        let rel = s(result, "path");
+        let project = s(result, "project");
+        if reply["ok"] != true || result["kind"] != "file" || result["thread"] != thread || !safe_id(project)
+            || rel.is_empty() || !crate::files::fm::files_safe(rel) || rel.chars().any(char::is_control)
+            || rel.split('/').any(|v| v.is_empty() || v == ".") {
+            return none("That file is not in this project.")
+        }
+        return Ok(json!({"kind":"file", "thread":thread, "project":crate::net::far::id(link, project),
+            "path":rel, "line":result["line"].as_u64().unwrap_or(0)}))
+    }
+    resolve_local(hub, p).await
+}
+
+/// Signed peer requests terminate here. Only return files readable by the
+/// peer file endpoint under this exact thread, never an absolute host path.
+pub(crate) async fn peer_file(hub: &Arc<Hub>, p: &Value) -> Option<Value> {
+    let th = s(p, "thread");
+    let url = s(p, "url");
+    if !safe_id(th) || url.len() > 4096 || s(p, "basePath").len() > 4096
+        || crate::files::share::share_route_parts(url).is_some()
+        || crate::present::linkopen::destination(url).is_some_and(|r| r.kind != "file") { return None }
+    let q = json!({"thread":th,"url":url,"basePath":s(p, "basePath")});
+    let v = resolve_local(hub, &q).await.ok()?;
+    if v["kind"] != "file" || v["thread"] != th { return None }
+    Some(json!({"kind":"file","thread":th,"project":v["project"],"path":v["path"],"line":v["line"]}))
+}
+
+async fn resolve_local(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> {
     let url = s(p, "url").trim(); let th = s(p, "thread"); let target_proj = s(p, "project").trim(); let base_path = s(p, "basePath").trim();
     if url.is_empty() || url.len() > 4096 { return none("That link is empty.") }
 
@@ -242,11 +319,12 @@ pub(crate) async fn resolve(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> {
         let home = hub.cfg.home.clone();
         let roots = { let g = hub.model().await; crate::files::share::roots_of(&g, &home, &extra) };
         let share_path = sh.path.clone();
+        let bot = crate::files::share::share_bot(hub, &sh.thread).await;
         let ok = tokio::task::spawn_blocking(move || {
-            crate::files::share::check(&roots, &home, &share_path)
+            crate::files::share::open_share(crate::files::share::Who::Native, &roots, &home, &share_path, bot.as_deref())
                 .ok()
-                .filter(|(real, _)| real == Path::new(&share_path))
-                .map(|(_, md)| md.len())
+                .filter(|o| o.real == Path::new(&share_path))
+                .map(|o| o.md.len())
         }).await.ok().flatten();
         return match ok {
             Some(size) => Ok(json!({"kind": "share", "route": route, "name": sh.name, "size": size})),
@@ -310,7 +388,9 @@ pub(crate) async fn resolve(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> {
                     }
                     else if id.contains('~') { none("That thread is on a machine this hub does not mirror (yet).") } else { none("That thread is not on this hub.") }
                 }
-                "project" => if g.projects.get(&id).map_or(false, |p| !p.removed) { Ok(json!({"kind":"project","project":id})) } else if id.contains('~') { none("That project is on another machine.") } else { none("That project is not on this hub.") },
+                "project" => if g.projects.get(&id).map_or(false, |p| !p.removed) { Ok(json!({"kind":"project","project":id})) } else if id.contains('~') && hub.mirrors().shown(|far| far.iter().any(|(_, st)| st.projects.get(&id).is_some_and(|p| !p.removed))) {
+                    Ok(json!({"kind":"project","project":id}))
+                } else if id.contains('~') { none("That project is on another machine.") } else { none("That project is not on this hub.") },
                 "room" | "conv" | "bot" => {
                     drop(g);
                     // a conversation id: `room:<id>`, `bot:<id>`, `pair:bot:<id>|person` (the bot's own chat)
@@ -346,6 +426,7 @@ pub(crate) async fn resolve(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> {
         let no_query = no_frag.split('?').next().unwrap_or(no_frag);
         (target_proj.to_string(), no_query.to_string(), line)
     };
+    if !crate::present::filelink::local_spelling(&abs_input) { return none("That file is not in this project.") }
     let extra = hub.setting("files.share.roots").await.unwrap_or_default();
     let home = hub.cfg.home.clone();
     let home_dir = crate::plat::dirs::home_or_empty();
@@ -366,7 +447,7 @@ pub(crate) async fn resolve(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> {
             let unbound = g.threads.get(th).map_or(true, |t| {
                 t.deleted
                     || t.project.is_empty()
-                    || t.project == crate::sidebar::CHATS
+                    || t.project == crate::sidebar::CHATS || crate::bots::own::owned(&t.project)
                     || t.project == crate::sidebar::SCRATCH
                     || g.projects.get(&t.project).map_or(true, |p| p.removed || p.root.is_empty())
             }) || crate::data::bot_chat(th);
@@ -573,6 +654,13 @@ pub(crate) async fn resolve(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ranges_follow_the_resolved_start() {
+        assert_eq!(range_end("src/main.rs#L3-L10", 3), Some(10));
+        for bad in ["a#L4-L10", "a#L3-L1", "a#L3-L10x", "a#L3", "a:3:10"] {
+            assert_eq!(range_end(bad, 3), None);
+        }
+    }
     #[test] fn inside_only_files_of_the_project() {
         let base = crate::plat::tmp::dir("link");
         let d = base.join("proj"); let out = base.join("out");

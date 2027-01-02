@@ -221,15 +221,14 @@ pub fn read(d: &std::path::Path) -> Vec<File> {
     std::fs::read_dir(d).map(|r| r.flatten().filter_map(|e| {
         let n = e.file_name().to_string_lossy().into_owned();
         if ["gbrjob", "csv", "pdf", "zip", "step"].iter().any(|x| n.to_ascii_lowercase().ends_with(&format!(".{x}"))) || !e.path().is_file() { return None }
-        let t = String::from_utf8_lossy(&std::fs::read(e.path()).ok()?).into_owned();
+        let t = String::from_utf8_lossy(&crate::plat::read_file(e.path()).ok()?).into_owned();
         (is_drill(&n) || layer(&n, &t).is_some()).then_some((n, t))
     }).collect()).unwrap_or_default()
 }
 /// The layers a folder's Gerbers are, by what each says at its start: for files whose names do not tell.
 pub fn layers_in(d: &std::path::Path) -> Vec<String> {
-    use std::io::Read;
     std::fs::read_dir(d).map(|r| r.flatten().filter_map(|e| {
-        let mut b = vec![]; std::fs::File::open(e.path()).ok()?.take(4096).read_to_end(&mut b).ok()?;
+        let b = crate::plat::read_head(e.path(), 4096).ok()?;
         layer(&e.file_name().to_string_lossy(), &String::from_utf8_lossy(&b))
     }).collect()).unwrap_or_default()
 }

@@ -42,6 +42,8 @@ pub trait Inbox: Send + Sync {
             out
         })
     }
+    /// Whether `by` may write to `thread` (thread_send's rule): the threads it may put in a swarm (bots/adopt.rs)
+    fn reaches<'a>(&'a self, _by: &'a str, _thread: &'a str) -> Fut<'a, bool> { Box::pin(async { true }) }
     /// thread_launch as `by` ("" for the person): the new thread's id
     fn launch<'a>(&'a self, _by: &'a str, _args: Value) -> Fut<'a, Result<String, Value>> { Box::pin(async { Err(json!({"error":"no threads here"})) }) }
     /// a claim's locks: one per file (a KiCad document's own design lock, else `file-<hash>`), taken as `thread`: (lock, file, held, holder)
@@ -83,7 +85,7 @@ impl Inbox for Arc<Agents> {
         let asks = w.asks.values().any(|a| a.thread == thread);
         // what it still owns between turns: background work, watched work (work_run), and the wakes it set (wake_on, the state lane's index)
         let busy = (w.work(thread).0 + wakes) as u64;
-        Some(super::swarm::ThreadInfo { busy, provider: t.provider.clone(), model: t.model.clone(), title: t.title.clone(), turn: t.turn.clone(), asking: asks, gone: t.archived || t.deleted, project: t.project.clone(), root: w.roots.get(&t.project).cloned().unwrap_or_default(), why: t.why.clone() })
+        Some(super::swarm::ThreadInfo { busy, provider: t.provider.clone(), model: t.model.clone(), title: t.title.clone(), turn: t.turn.clone(), asking: asks, gone: t.archived || t.deleted, settled: t.settled, project: t.project.clone(), root: w.roots.get(&t.project).cloned().unwrap_or_default(), why: t.why.clone() })
     }) }
     fn info_many<'a>(&'a self, threads: &'a [String]) -> Fut<'a, std::collections::HashMap<String, super::swarm::ThreadInfo>> { Box::pin(async move {
         if threads.is_empty() { return std::collections::HashMap::new() }
@@ -110,6 +112,7 @@ impl Inbox for Arc<Agents> {
                 turn: t.turn.clone(),
                 asking: asks,
                 gone: t.archived || t.deleted,
+                settled: t.settled,
                 project: t.project.clone(),
                 root: w.roots.get(&t.project).cloned().unwrap_or_default(),
                 why: t.why.clone(),
@@ -117,6 +120,7 @@ impl Inbox for Arc<Agents> {
         }
         out
     }) }
+    fn reaches<'a>(&'a self, by: &'a str, thread: &'a str) -> Fut<'a, bool> { Box::pin(async move { self.same_project(by, thread).await }) }
     fn launch<'a>(&'a self, by: &'a str, args: Value) -> Fut<'a, Result<String, Value>> { Box::pin(async move {
         let (ok, r) = self.tool_launch(by, &args).await;
         if ok { Ok(r["threadId"].as_str().unwrap_or("").to_string()) } else { Err(r) }
@@ -162,7 +166,7 @@ impl<G: std::ops::DerefMut<Target = World>> std::ops::DerefMut for WorldGuard<'_
     fn deref_mut(&mut self) -> &mut World { &mut self.guard }
 }
 
-pub struct Bots { pub hub: Arc<Hub>, tx: Mutex<()>, pub(super) xs: super::xswarm::XState, world: RwLock<World>, world_seen: std::sync::atomic::AtomicUsize, preloading: std::sync::atomic::AtomicBool, preload_done: tokio::sync::Notify, ckpt_in_flight: std::sync::atomic::AtomicBool, inflight: std::sync::Mutex<std::collections::HashSet<(String, String)>>, #[cfg(test)] pub(crate) preload_calls: std::sync::atomic::AtomicUsize, pub(super) inbox: Arc<dyn Inbox>, pub(crate) router: std::sync::OnceLock<Arc<dyn super::mail::file::Router>>, last_id: std::sync::Mutex<(u64, u64)>, pub(crate) owner_link: std::sync::OnceLock<Arc<dyn super::mail::owner::OwnerLink>>, pub(crate) owner_busy: std::sync::atomic::AtomicBool, pub(crate) done_timer_at: std::sync::atomic::AtomicU64, star: std::sync::OnceLock<Arc<StarPrompt>>, threads: std::sync::RwLock<std::collections::HashMap<String, String>>, pub(crate) mail_lists: std::sync::RwLock<std::collections::HashMap<String, Vec<&'static str>>>, pub(super) far: super::far::FarState, pub(super) swarm: super::swarm::Give,
+pub struct Bots { pub hub: Arc<Hub>, tx: Mutex<()>, pub(super) waking_up: super::routines::WakingUp, pub(super) xs: super::xswarm::XState, world: RwLock<World>, world_seen: std::sync::atomic::AtomicUsize, preloading: std::sync::atomic::AtomicBool, preload_done: tokio::sync::Notify, ckpt_in_flight: std::sync::atomic::AtomicBool, inflight: std::sync::Mutex<std::collections::HashSet<(String, String)>>, #[cfg(test)] pub(crate) preload_calls: std::sync::atomic::AtomicUsize, pub(super) inbox: Arc<dyn Inbox>, pub(crate) router: std::sync::OnceLock<Arc<dyn super::mail::file::Router>>, last_id: std::sync::Mutex<(u64, u64)>, pub(crate) owner_link: std::sync::OnceLock<Arc<dyn super::mail::owner::OwnerLink>>, pub(crate) owner_busy: std::sync::atomic::AtomicBool, pub(crate) done_timer_at: std::sync::atomic::AtomicU64, star: std::sync::OnceLock<Arc<StarPrompt>>, threads: std::sync::RwLock<std::collections::HashMap<String, String>>, pub(crate) mail_lists: std::sync::RwLock<std::collections::HashMap<String, Vec<&'static str>>>, pub(super) far: super::far::FarState, pub(super) swarm: super::swarm::Give,
     /// the threads that run with infinite context (recall::on_threads), as last folded, and the memory tree's engine (Bots::start installs it)
     pub(crate) recall_on: std::sync::RwLock<std::collections::HashSet<String>>, pub(crate) recall: std::sync::OnceLock<Arc<super::recall::Recall>>,
     pub(crate) view_meta_cache: std::sync::Mutex<Option<super::api::ViewMetaCached>>,
@@ -196,6 +200,8 @@ pub fn name_ok(n: &str) -> bool { let l = n.chars().count(); (1..=24).contains(&
 pub fn mem_kind(k: &str) -> String { let l = k.to_lowercase(); if ["user", "pref", "fact", "howto", "note"].contains(&l.as_str()) { l } else { "fact".into() } }
 /// Mem.key.norm: trimmed, anything but a letter, digit, '.' or '_' becomes '-', lower case, at most 64
 pub fn mem_key(k: &str) -> String { k.trim().chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' { c.to_ascii_lowercase() } else { '-' }).take(64).collect() }
+/// `bot.deleting.<bot>`: the threads of a bot the person deleted, until its agents are stopped and its folder is gone
+const DELETING: &str = "bot.deleting.";
 /// The threads a bot owns, which go with it: its chat and the threads of its mail runs (deduplicated, in that order)
 pub fn owned_threads(w: &World, bot: &str) -> Vec<String> {
     let mut v: Vec<String> = w.bot(bot).map(|b| b.thread.clone()).into_iter().collect();
@@ -297,7 +303,7 @@ pub(crate) fn cold_checkpoint_off_lock(store: &crate::store::Store, target: usiz
 impl Bots {
     /// Folds the log once, off the runtime's workers, then registers the `bots.*` requests.
     pub async fn start(hub: Arc<Hub>, agents: Arc<Agents>) -> Arc<Bots> {
-        let b = Bots::start_with(hub.clone(), Arc::new(agents.clone())).await; b.start_ticker();
+        let b = Bots::start_with(hub.clone(), Arc::new(agents.clone())).await; b.homes_left().await; b.start_ticker();
         super::ubsync::start(&hub);
         agents.add_tools(Arc::new(super::tools::BotToolSet(b.clone()))); // the bots' own MCP tools join Backplane's in a bot's thread
         agents.add_tools(Arc::new(super::focus_tools::FocusTools(Arc::downgrade(&b)))); // Executive Focus tools (Uberbot only, opt-in)
@@ -307,8 +313,10 @@ impl Bots {
         // the memory tree (bots/recall): every bot's thread runs with infinite context unless its Settings turn it off; the compactor writes the lines in the background
         let rc = super::recall::Recall::new(&b, Arc::new(super::recall::AgentsWriter(Arc::downgrade(&agents))));
         agents.set_recall(Arc::new(super::recall::Seam(rc.clone()))); agents.add_tools(Arc::new(super::recall::Tools(rc.clone()))); rc.start();
-        let cut = agents.cut_at_start(); b.run_recover(&cut).await; b.owner_legacy().await;
-        b.wake_missed(); // now that the agents have their tools
+        let cut = agents.cut_at_start(); { let b = b.clone(); tokio::spawn(async move { b.left_deletes().await }); } b.run_recover(&cut).await; b.owner_legacy().await;
+        b.file_owed().await; b.launch_owed().await; agents.first_words().await; // what the last run owed, now that the agents have their tools
+        { let b = b.clone(); tokio::spawn(async move { b.marks_left().await }); }
+        b.wake_missed();
         b
     }
     pub async fn start_with(hub: Arc<Hub>, inbox: Arc<dyn Inbox>) -> Arc<Bots> {
@@ -324,7 +332,7 @@ impl Bots {
         }).await.unwrap_or_default();
         let mut w = w; w.steps.clear(); w.clear_threads_dirty(); // what the start folded was answered when it happened
         let init_seen = w.lines_seen();
-        let b = Arc::new(Bots { hub: hub.clone(), tx: Mutex::new(()), xs: Default::default(), world: RwLock::new(w), world_seen: std::sync::atomic::AtomicUsize::new(init_seen), preloading: Default::default(), preload_done: tokio::sync::Notify::new(), ckpt_in_flight: Default::default(), inflight: Default::default(), #[cfg(test)] preload_calls: Default::default(), inbox, router: Default::default(), last_id: Default::default(), owner_link: Default::default(), owner_busy: Default::default(), done_timer_at: Default::default(), star: Default::default(), threads: Default::default(), mail_lists: Default::default(), far: Default::default(), swarm: Default::default(), recall_on: Default::default(), recall: Default::default(), view_meta_cache: Default::default(), room_news_cache: Default::default(), waking: Default::default(), missed: Default::default(), context_cache: Default::default(), told_cache: Default::default(), board_cache: Default::default(), intents: Default::default(), #[cfg(test)] quiet: Default::default(), #[cfg(test)] world_acquires: Default::default() });
+        let b = Arc::new(Bots { hub: hub.clone(), tx: Mutex::new(()), waking_up: Default::default(), xs: Default::default(), world: RwLock::new(w), world_seen: std::sync::atomic::AtomicUsize::new(init_seen), preloading: Default::default(), preload_done: tokio::sync::Notify::new(), ckpt_in_flight: Default::default(), inflight: Default::default(), #[cfg(test)] preload_calls: Default::default(), inbox, router: Default::default(), last_id: Default::default(), owner_link: Default::default(), owner_busy: Default::default(), done_timer_at: Default::default(), star: Default::default(), threads: Default::default(), mail_lists: Default::default(), far: Default::default(), swarm: Default::default(), recall_on: Default::default(), recall: Default::default(), view_meta_cache: Default::default(), room_news_cache: Default::default(), waking: Default::default(), missed: Default::default(), context_cache: Default::default(), told_cache: Default::default(), board_cache: Default::default(), intents: Default::default(), #[cfg(test)] quiet: Default::default(), #[cfg(test)] world_acquires: Default::default() });
         super::projindex::register_hub(&hub, &b);
         { let mut g = b.world.write().await; g.ensure_recall_threads_seeded(); g.ensure_private_owners_seeded(); b.refresh_threads(&g, super::world::DIRTY_ALL); }
         { let me = b.clone(); crate::ckpt::register(move |store| {
@@ -450,6 +458,9 @@ impl Bots {
                 .is_ok()
             {
                 let _claim = PreloadClaim { flag: &self.preloading, notify: &self.preload_done };
+                const BOTS_WORLD_FOLD_CHUNK_LINES: usize = 256;
+                const BOTS_PREPARSE_OFFLOAD_LINES: usize = 64;
+                const BOTS_PREPARSE_OFFLOAD_BYTES: usize = 64 * 1024;
                 loop {
                     let cur = self.world_seen.load(std::sync::atomic::Ordering::Acquire);
                     let total = self.hub.store.len();
@@ -459,21 +470,58 @@ impl Bots {
                     let end = (cur + 4096).min(total);
                     let Some(lines) = self.preload_range(cur, end).await else { break };
                     if lines.is_empty() { break; }
-                    let mut g = prof_lock!("bots.world", self.world.write().await);
-                    if g.lines_seen() >= cur && g.lines_seen() < cur + lines.len() {
-                        prof!("bots.world.sync");
-                        g.apply_preloaded(&self.hub.store, cur, &lines);
-                        let mask = g.take_dirty_mask();
-                        if mask != 0 {
-                            if mask & super::world::DIRTY_RECALL != 0 { g.ensure_recall_threads_seeded(); }
-                            self.refresh_threads(&g, mask);
-                        }
-                        self.world_seen.store(g.lines_seen(), std::sync::atomic::Ordering::Release);
+                    let known_bot_threads: std::collections::HashSet<String> =
+                        self.threads.read().unwrap().keys().cloned().collect();
+                    let known_swarm_members: std::collections::HashSet<String> =
+                        self.swarm.members.read().unwrap().clone();
+                    let parseable_bytes: usize = lines
+                        .iter()
+                        .filter(|l| World::may_parse_line(l, &known_bot_threads, &known_swarm_members))
+                        .map(String::len)
+                        .sum();
+                    let items = if lines.len() > BOTS_PREPARSE_OFFLOAD_LINES || parseable_bytes > BOTS_PREPARSE_OFFLOAD_BYTES {
+                        let Ok(parsed) = tokio::task::spawn_blocking(move || {
+                            World::preparse_lines(lines, &known_bot_threads, &known_swarm_members)
+                        })
+                        .await else { break };
+                        parsed
                     } else {
-                        self.world_seen.store(g.lines_seen(), std::sync::atomic::Ordering::Release);
-                        if g.lines_seen() >= total {
+                        World::preparse_lines(lines, &known_bot_threads, &known_swarm_members)
+                    };
+                    let mut off = 0usize;
+                    let mut caught_up = false;
+                    while off < items.len() {
+                        let next = (off + BOTS_WORLD_FOLD_CHUNK_LINES).min(items.len());
+                        let chunk_from = cur + off;
+                        let chunk = &items[off..next];
+                        {
+                            let mut g = prof_lock!("bots.world", self.world.write().await);
+                            if g.lines_seen() >= chunk_from && g.lines_seen() < chunk_from + chunk.len() {
+                                prof!("bots.world.sync");
+                                g.apply_preparsed(&self.hub.store, chunk_from, chunk);
+                                let mask = g.take_dirty_mask();
+                                if mask != 0 {
+                                    if mask & super::world::DIRTY_RECALL != 0 { g.ensure_recall_threads_seeded(); }
+                                    self.refresh_threads(&g, mask);
+                                }
+                                self.world_seen.store(g.lines_seen(), std::sync::atomic::Ordering::Release);
+                            } else {
+                                self.world_seen.store(g.lines_seen(), std::sync::atomic::Ordering::Release);
+                                if g.lines_seen() >= total {
+                                    caught_up = true;
+                                }
+                            }
+                        }
+                        if caught_up {
                             break;
                         }
+                        off = next;
+                        if off < items.len() {
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                    if caught_up {
+                        break;
                     }
                 }
                 return;
@@ -498,7 +546,7 @@ impl Bots {
                     return g;
                 }
             }
-            self.catch_up_off_lock().await;
+            Box::pin(self.catch_up_off_lock()).await;
         }
     }
     /// Drain pending `World::steps` for `after_steps()`.
@@ -533,7 +581,7 @@ impl Bots {
                     return WorldGuard { guard: g, _tx };
                 }
             }
-            self.catch_up_off_lock().await;
+            Box::pin(self.catch_up_off_lock()).await;
         }
     }
     /// B.Hub.id(prefix, now, seq): seq is the log's length; one request at a time makes it unique within a prefix
@@ -599,10 +647,31 @@ impl Bots {
         let ran = tokio::task::spawn_blocking(move || {
             if !home.exists() { return false }
             let _ = std::fs::create_dir_all(&p2);
-            let _ = crate::proc::std_cmd(crate::proc::Kind::Local, "git").args(["init", "-q"]).current_dir(&p2).output();
+            if let Err(e) = super::own::repo(&p2) { eprintln!("bots: {e}") }
             true
         }).await.unwrap_or(false);
         if ran { let _ = self.hub.commit(&json!({"$":"WorktreeSet","id":thread,"branch":"","worktree":path.to_string_lossy(),"at":now_s()})).await; }
+    }
+
+    /// At start: a bot whose folder has no repository (the hub ended while it was being made) gets it now; its files are kept as they are.
+    /// And each repository leaves the folders of the bot's threads alone (own.rs `repo`), before anything in the bot's chat can be pressed.
+    /// (One with no threads yet gets that line with its first: each is a file written to the disk, and the hub waits for this.)
+    pub(super) async fn homes_left(&self) {
+        let dirs = self.homes_here().await;
+        let _ = tokio::task::spawn_blocking(move || for d in dirs {
+            if !d.join(".git").exists() || d.join("threads").exists() { if let Err(e) = super::own::repo(&d) { eprintln!("bots: {e}") } }
+        }).await;
+    }
+    /// At start, while the hub serves already (a file written for each bot, once): the move's marker leaves the bots' Changes (own.rs `leave_marker`).
+    pub(super) async fn marks_left(&self) {
+        let dirs = self.homes_here().await;
+        let _ = tokio::task::spawn_blocking(move || for d in dirs { super::own::leave_marker(&d) }).await;
+    }
+    /// The folders of the bots that live on this machine, those that are there.
+    async fn homes_here(&self) -> Vec<std::path::PathBuf> {
+        if crate::copy::on() || !self.hub.setting("home.at").await.unwrap_or_default().is_empty() { return vec![] } // (the bots are on another machine)
+        let root = super::relocate::root(&self.hub.cfg.home);
+        let w = self.world_read().await; w.bots.iter().filter(|(id, b)| !b.deleted && safe_id(id)).map(|(id, _)| root.join(id)).filter(|d| d.is_dir()).collect()
     }
 
     async fn edit(&self, id: &Value, p: &Value) -> Vec<Value> {
@@ -613,6 +682,11 @@ impl Bots {
             if !w.live(bot) { return vec![err(id, "no such bot")] }
             let b = w.bot(bot).cloned().unwrap();
             let now = now_s();
+            // who does its long work (bots/own.rs): "coordinator" hands it to threads of its own, "worker" does it in its chat
+            if let Some(m) = p.get("mode").and_then(Value::as_str) {
+                if !matches!(m, "coordinator" | "worker") { return vec![err(id, "a bot is a coordinator or a worker")] }
+                return self.commit_reply(id, vec![json!({"$":"SettingSet","key":super::own::mode_key(bot),"value":m,"at":now})]).await
+            }
             // Settings' infinite-context switch: the bot's own setting, nothing else changes
             if let Some(r) = p.get("recall").and_then(Value::as_str) {
                 let v = if r == "off" { "off" } else { "on" };
@@ -643,30 +717,46 @@ impl Bots {
     async fn delete(&self, id: &Value, p: &Value) -> Vec<Value> {
         let bot = gs(p, "bot");
         let _tx = self.tx_lock().await;
+        // its own work goes with it (bots/own.rs): the threads whose place is the bot
+        let place = super::own::place(bot);
+        let mut work: Vec<String> = self.hub.model().await.threads.iter().filter(|(_, t)| !t.deleted && t.project == place).map(|(i, _)| i.clone()).collect(); work.sort();
         let (threads, evs) = {
             let w = self.world_read().await;
             if !w.live(bot) { return vec![err(id, "no such bot")] }
             if w.uber_is(bot) { return vec![err(id, "the uberbot cannot be deleted")] }
-            let threads = owned_threads(&w, bot);
+            let mut threads = owned_threads(&w, bot); threads.extend(work);
             let now = now_s();
             let mut evs = vec![json!({"$":"BotDeleted","id":bot,"at":now})];
             let mut rs: Vec<&String> = w.routines.values().filter(|r| r.bot == bot && !r.deleted).map(|r| &r.id).collect(); rs.sort();
             evs.extend(rs.into_iter().map(|r| json!({"$":"RoutineDeleted","id":r,"at":now})));
+            // its threads go in the same commit, so a hub that ends now starts none of them again; the mark is there until the rest is done (`left_deletes`)
+            evs.extend(threads.iter().map(|t| json!({"$":"ThreadDeleted","id":t,"at":now})));
+            evs.push(json!({"$":"SettingSet","key":format!("{DELETING}{bot}"),"value":json!(threads).to_string(),"at":now}));
             (threads, evs)
         };
         let r = self.commit_reply(id, evs).await;
         drop(_tx);
         if r[0]["ok"] != true { return r }
+        self.delete_rest(bot, &threads).await; r
+    }
+    /// Deletions a hub that ended in between left half done. Only the person's own: a bot that moved to another machine is deleted here too, and its files are not this one's to remove.
+    pub(super) async fn left_deletes(&self) {
+        if crate::copy::on() || crate::guard::safe() { return }
+        let left: Vec<(String, Vec<String>)> = { let w = self.world_read().await; w.settings.entries_with_prefix(DELETING).into_iter().filter_map(|(k, v)| {
+            let bot = k.strip_prefix(DELETING)?.to_string(); if v.is_empty() || w.live(&bot) { return None } Some((bot, serde_json::from_str(&v).unwrap_or_default())) }).collect() };
+        for (bot, threads) in left { self.delete_rest(&bot, &threads).await }
+    }
+    async fn delete_rest(&self, bot: &str, threads: &[String]) {
         // B.AgentStop only after the commit; BotFx gone (the browser page) is the term lane's: PARITY
-        for th in &threads { self.inbox.stop(th).await }
+        for th in threads { self.inbox.stop(th).await }
         if let Some(h) = self.hub.rpc_for("thread.delete") {
-            for th in &threads { let _ = h.call(&self.hub, &Caller { gen: "bots".into(), client: 0 }, &json!(0), "thread.delete", &json!({"thread": th})).await; }
+            for th in threads { let _ = h.call(&self.hub, &Caller { gen: "bots".into(), client: 0 }, &json!(0), "thread.delete", &json!({"thread": th})).await; }
         }
-        if safe_id(bot) {
+        let gone = !safe_id(bot) || {
             let dir = super::relocate::root(&self.hub.cfg.home).join(bot);
-            let _ = tokio::task::spawn_blocking(move || if dir.is_dir() { if let Err(e) = std::fs::remove_dir_all(&dir) { eprintln!("bots: delete: {}: {e}", dir.display()) } }).await;
-        }
-        r
+            tokio::task::spawn_blocking(move || !dir.is_dir() || std::fs::remove_dir_all(&dir).map_err(|e| eprintln!("bots: delete: {}: {e}", dir.display())).is_ok()).await.unwrap_or(false)
+        };
+        if gone { let _ = self.hub.commit(&json!({"$":"SettingSet","key":format!("{DELETING}{bot}"),"value":"","at":now_s()})).await; }
     }
 
     /// The text of a message filed in a bot's thread, read from the log
@@ -876,7 +966,7 @@ impl RpcHandler for Rpc {
     fn hears<'a>(&'a self, room: &'a str, thread: &'a str) -> Fut<'a, bool> {
         Box::pin(async move { let w = self.0.world_read().await; w.room(room).is_some_and(|r| r.members.iter().any(|m| m.strip_prefix(super::world::THREAD) == Some(thread) || w.bot(m).is_some_and(|b| b.thread == thread))) })
     }
-    fn methods(&self) -> &'static [&'static str] { &["bots.create", "bots.edit", "bots.delete", "bots.say", "bots.room", "bots.room_keep", "bots.room_delete", "bots.post", "bots.remember", "bots.forget", "bots.space", "bots.uber", "bots.routine", "bots.routine_delete", "bots.routine_run", "bots.hook", "bots.hook_token", "bots.hook_revoke", "bots.pin", "bots.uber_home", "bots.uber_join", "bots.projects", "bots.project_state", "rules.set", "rules.drop", "board.set", "board.drop"] }
+    fn methods(&self) -> &'static [&'static str] { &["bots.create", "bots.edit", "bots.delete", "bots.say", "bots.room", "bots.room_keep", "bots.room_delete", "bots.post", "bots.remember", "bots.forget", "bots.space", "bots.uber", "bots.routine", "bots.routine_delete", "bots.routine_run", "bots.routine_again", "bots.hook", "bots.hook_token", "bots.hook_revoke", "bots.pin", "bots.uber_home", "bots.uber_join", "bots.projects", "bots.project_state", "rules.set", "rules.drop", "board.set", "board.drop"] }
     fn call<'a>(&'a self, _hub: &'a Arc<Hub>, who: &'a Caller, id: &'a Value, method: &'a str, p: &'a Value) -> Fut<'a, Vec<Value>> {
         Box::pin(async move {
             let b = &self.0;
@@ -913,7 +1003,8 @@ impl RpcHandler for Rpc {
                 "bots.hook" => b.hook_new(id, p).await,
                 "bots.hook_token" => b.hook_token(id, p).await,
                 "bots.hook_revoke" => { let _tx = b.tx_lock().await; let hid = gs(p, "hook"); if !b.world_read().await.hooks.contains_key(hid) { return vec![err(id, "no such webhook")] } let now = now_s(); let r = b.commit_reply(id, vec![json!({"$":"HookSet","id":hid,"bot":"","name":"","revoked":true,"at":now})]).await; super::hooks::forget(&b.hub.cfg.home, hid); r }
-                "bots.routine_run" => b.routine_run(id, gs(p, "routine")).await,
+                "bots.routine_run" => b.routine_run(id, gs(p, "routine"), None).await,
+                "bots.routine_again" if human(who,p).is_some() && p["last"].is_u64() => b.routine_run(id, gs(p,"routine"), p["last"].as_u64()).await,
                 "bots.pin" => b.pin(id, p).await,
                 "bots.uber_home" => b.uber_home(id).await,
                 "bots.uber_join" => b.uber_join(id, gs(p, "uid")).await,

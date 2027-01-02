@@ -45,6 +45,11 @@ fn parent_turn() -> std::sync::MutexGuard<'static, ()> { test_parent(false) }
     assert_eq!(dest_state(&home.join("same"), &r.origin, h), Dest::Same);
     std::fs::create_dir_all(home.join("same/docs")).unwrap(); std::fs::write(home.join("same/docs/x.md"), "x").unwrap();
     assert!(matches!(dest_state(&home.join("same/docs"), &r.origin, h), Dest::Busy(_)), "a folder inside that clone is not the clone");
+    // a repository on this machine is known by its address, and only by the whole of it
+    let (local, other) = (parse("file:///srv/git/kit.git").unwrap(), parse("file:///srv/other/kit.git").unwrap()); std::fs::create_dir_all(home.join("kit")).unwrap();
+    git(&home.join("kit"), &["init", "-q"]); git(&home.join("kit"), &["remote", "add", "origin", &local.urls[0]]);
+    assert_eq!(dest_state(&home.join("kit"), &local.origin, h), Dest::Same); assert!(matches!(dest_state(&home.join("kit"), &other.origin, h), Dest::Busy(_)));
+    std::fs::create_dir_all(home.join("kit/docs")).unwrap(); std::fs::write(home.join("kit/docs/x"), "x").unwrap(); assert!(matches!(dest_state(&home.join("kit/docs"), &local.origin, h), Dest::Busy(_)));
     assert_eq!(resolve("~/x", h).unwrap(), home.join("x")); assert!(resolve("rel/x", h).is_err() && resolve("/a/../b", h).is_err());
     let s = Start { repo: "o/Board".into(), parent: format!("{h}/empty"), name: "Mine".into(), ..Default::default() };
     assert_eq!(dest_of(&s, &r, h).unwrap(), home.join("empty/Mine"), "a folder name of the person's own");
@@ -132,6 +137,23 @@ async fn clone_of(h: &Arc<Hub>, repo: String, dest: &Path) -> Value {
 fn no_stage(dest: &Path) -> bool { !std::fs::read_dir(dest.parent().unwrap()).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".bp-clone-")) }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_clone_cut_short_left_goes_at_the_next_start_and_nothing_else() {
+    let _turn = parent_turn(); let h = hub("stages").await; let fx = crate::plat::tmp::dir("clone-stages");
+    let made = |n: &str| { let d = fx.join(n); std::fs::create_dir_all(d.join("sub")).unwrap(); std::fs::write(d.join("sub/f"), "x").unwrap(); d };
+    let (left, other, mine, target) = (made(".bp-clone-c1-1"), made(".bp-clone-c9-9"), made("project"), made("target"));
+    stage_set(&h, "c1-1", &left.to_string_lossy()).await; stage_set(&h, "c2-1", &mine.to_string_lossy()).await; stage_set(&h, "c3-1", &fx.join(".bp-clone-c3-1").to_string_lossy()).await;
+    #[cfg(unix)] { std::os::unix::fs::symlink(&target, fx.join(".bp-clone-c4-1")).unwrap(); stage_set(&h, "c4-1", &fx.join(".bp-clone-c4-1").to_string_lossy()).await; }
+    stages_left(&h).await;
+    assert!(!left.exists(), "written down and left over"); assert!(other.join("sub/f").exists(), "not written down here"); assert!(mine.join("sub/f").exists(), "not a clone's own name"); assert!(target.join("sub/f").exists(), "behind a link");
+    let open: Vec<String> = h.settings_with_prefix("clone.stage.").await.into_iter().filter(|(_, v)| !v.is_empty()).map(|(k, _)| k).collect();
+    assert_eq!(open, if cfg!(unix) { vec!["clone.stage.c4-1".to_string()] } else { vec![] });
+    // one that runs to its end is written down only for as long as it runs
+    let (port, _) = web(&fx).await; repo(&fx, "plain", &[]); let j = clone_of(&h, format!("http://127.0.0.1:{port}/o/plain.git"), &fx.join("out")).await; assert_eq!(j["state"], "done", "{j}");
+    let key = stage_key(j["id"].as_str().unwrap()); for _ in 0..100 { if h.setting(&key).await.unwrap_or_default().is_empty() { break } tokio::time::sleep(std::time::Duration::from_millis(20)).await; }
+    assert_eq!(h.setting(&key).await.unwrap_or_default(), ""); assert!(fx.join("out/part.txt").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_submodule_that_cannot_be_fetched_is_named_and_every_other_one_is_there() {
     let _turn = parent_turn(); let h = hub("subs").await; let fx = crate::plat::tmp::dir("clone-subs"); let (port, asked) = web(&fx).await;
     let at = |p: &str| format!("http://127.0.0.1:{port}/o/{p}.git");
@@ -188,6 +210,18 @@ async fn a_submodule_server_that_never_answers_ends_by_itself_and_cancel_there_l
     let dest = fx.join("waited"); let j = clone_of(&h, main, &dest).await;
     assert_eq!(j["state"], "done", "{j}"); assert!(dest.join("b/part.txt").is_file());
     assert!(j["notes"].to_string().contains("a (no connection to 127.0.0.1); c (no connection to 127.0.0.1)"), "{j}");
+}
+
+#[tokio::test]
+async fn test_clones_reset_inherited_credential_helpers() {
+    let d = crate::plat::tmp::dir("clone-helper");
+    let config = d.join("global");
+    std::fs::write(&config, "[credential]\n\thelper = inherited\n").unwrap();
+    let out = git_cmd("http://127.0.0.1/example.git").current_dir(&d)
+        .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", config)
+        .args(["config", "-z", "--get-all", "credential.helper"]).output().await.unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"inherited\0\0", "the empty last entry resets the helper list");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

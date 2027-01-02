@@ -16,10 +16,18 @@ pub struct Batch {
     pub draft: String,
     pub paths: Receipts,
     pub going: Arc<Mutex<Vec<Going>>>,
+    /// One of its files did not get to the hub.
+    pub lost: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Batch {
+    /// Ordinary sends keep their existing wait for the worker and picture tokens.
     pub fn active(&self) -> bool {
+        Arc::strong_count(&self.paths) > 1 || self.paths.lock().unwrap().iter().any(|p| super::attach::is_image(p))
+    }
+
+    /// /spawn builds its own file list from the view, so every path must have arrived.
+    pub fn pending(&self) -> bool {
         Arc::strong_count(&self.paths) > 1 || !self.paths.lock().unwrap().is_empty()
     }
 
@@ -73,7 +81,7 @@ pub fn received(batches: &mut Vec<Batch>, thread: &str, pictures: &[String], ed:
         ed.set_selection(shift(anchor)..shift(head));
         for b in batches.iter_mut().filter(|b| b.thread == thread) { b.at = shift(b.at); b.draft = ed.text().to_owned(); }
     }
-    batches.retain(Batch::active);
+    batches.retain(Batch::pending);
 }
 
 pub fn lost(before: &str, after: &str, count: usize) -> Vec<usize> {
@@ -117,7 +125,7 @@ mod tests {
         let mut batches = vec![];
         for (at, path) in [(4, "first"), (draft.len(), "second")] {
             batches.push(Batch { thread: "t".into(), at, draft: draft.into(),
-                going: Default::default(), paths: Arc::new(Mutex::new(vec![path.to_owned()])) });
+                going: Default::default(), lost: Default::default(), paths: Arc::new(Mutex::new(vec![path.to_owned()])) });
         }
         let thread = serde_json::json!({"attaching":[{"path":"note.pdf","image":false},
             {"path":"second","image":true},{"path":"first","image":true}]});

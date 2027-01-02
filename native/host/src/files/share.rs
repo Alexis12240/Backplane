@@ -237,12 +237,16 @@ pub fn open_checked(who: Who, roots: &[PathBuf], home: &Path, p: &str) -> Result
 }
 /// `real` already canonical: opened without following a last link and without blocking on a FIFO, then checked by its handle.
 pub fn open_real(who: Who, roots: &[PathBuf], home: &Path, real: &Path) -> Result<Opened, &'static str> {
+    let opened = open_handle(real)?;
+    rule(who, roots, home, &opened.real)?;
+    Ok(opened)
+}
+fn open_handle(real: &Path) -> Result<Opened, &'static str> {
     use crate::plat::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new().read(true).custom_flags(crate::plat::fs::O_NOFOLLOW | crate::plat::fs::O_NONBLOCK).open(real).map_err(|_| "no such file")?;
     let md = file.metadata().map_err(|_| "no such file")?;
     if !md.is_file() { return Err("not a file") }
     let real = crate::plat::fs::path_of(&file).map_err(|_| "no such file")?;
-    rule(who, roots, home, &real)?;
     Ok(Opened { file, real, md })
 }
 /// The rule on a real path (every link already resolved).
@@ -251,6 +255,8 @@ pub fn open_real(who: Who, roots: &[PathBuf], home: &Path, real: &Path) -> Resul
 fn rule(who: Who, roots: &[PathBuf], home: &Path, real: &Path) -> Result<(), &'static str> {
     let real = real.to_path_buf();
     let home = crate::plat::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    // A broad project root must not expose the shared bots directory.
+    if real.starts_with(crate::bots::relocate::root(&home)) { return Err("that file is not shared") }
     let own: Vec<PathBuf> = if who == Who::Browser {
         vec![home.join("attachments"), home.join("cache").join("viewer-render")]
     } else {
@@ -265,6 +271,8 @@ fn rule(who: Who, roots: &[PathBuf], home: &Path, real: &Path) -> Result<(), &'s
     if dirs.iter().any(|d| closed_dir(d)) || secret_name(name) { return Err("that file is not shared") }
     // a dotfile at any depth (`.git`, `.ssh` contents are already refused as a folder on the way)
     if name.starts_with('.') && !matches!(name.as_str(), ".backplane.json" | ".gitignore") { return Err("that file is not shared") }
+    // The bots' folder may be reached through a link, and `real` has none. Asked last: only a file that would pass costs this look.
+    if crate::plat::fs::canonicalize(&crate::bots::relocate::root(&home)).is_ok_and(|b| real.starts_with(b)) { return Err("that file is not shared") }
     Ok(())
 }
 
@@ -505,7 +513,12 @@ fn push_candidate(raw: &str, out: &mut Vec<String>) {
         let rest = rest.split('#').next().unwrap_or(rest);
         decoded = crate::present::filelink::url_path(rest);
         decoded.as_str()
-    } else { w };
+    } else {
+        // Removing punctuation and line numbers can only shorten the end.
+        // file:// is decoded above because it can introduce an absolute path.
+        if !crate::plat::fs::is_abs(w) && !w.starts_with("~/") { return }
+        w
+    };
     let w = w.trim_end_matches(['.', ':', '!', '?']);
     let w = w.split_once(":L").map_or(w, |(a, b)| if b.chars().next().map_or(false, |c| c.is_ascii_digit()) { a } else { w });
     let (w, _) = crate::data::link::split_line(w);
@@ -813,13 +826,25 @@ fn name_of(p: &str) -> String { p.trim_end_matches(['/', '\\']).rsplit(['/', '\\
 /// The owning side of `file.piece {thread, path, at, len}` → `{b64, size, etag}`: the path must pass `check` and be inside that thread's folder.
 struct Piece;
 impl RpcHandler for Piece {
-    fn methods(&self) -> &'static [&'static str] { &["file.piece"] }
-    fn call<'a>(&'a self, hub: &'a Arc<Hub>, _who: &'a Caller, id: &'a Value, _m: &'a str, p: &'a Value) -> Fut<'a, Vec<Value>> {
+    fn methods(&self) -> &'static [&'static str] { &["file.piece", "files.resolve", "files.messageImage"] }
+    fn call<'a>(&'a self, hub: &'a Arc<Hub>, _who: &'a Caller, id: &'a Value, method: &'a str, p: &'a Value) -> Fut<'a, Vec<Value>> {
         Box::pin(async move {
             let fail = |e: &str| vec![json!({"t":"reply","id":id,"ok":false,"error":e})];
             let th = p["thread"].as_str().unwrap_or("");
+            if method == "files.messageImage" {
+                return match super::imgroutes::image_piece(hub, p).await {
+                    Some(result) => vec![json!({"t":"reply","id":id,"ok":true,"result":result})],
+                    None => fail("Image unavailable"),
+                }
+            }
             let Some(root) = crate::files::root_of(hub, th).await else { return fail("This thread has no project folder.") };
             if let Err(s) = super::reach::ask(&root.to_string_lossy()).await { return fail(&s.to_string()) }
+            if method == "files.resolve" {
+                return match crate::data::link::peer_file(hub, p).await {
+                    Some(result) => vec![json!({"t":"reply","id":id,"ok":true,"result":result})],
+                    None => fail("not a file of the project"),
+                }
+            }
             if !known(&hub.cfg.home) { refresh(hub).await }
             let asked = p["path"].as_str().unwrap_or("").to_string();
             // a path from the thread's folder (the Files tab's) or an absolute one (a message's)
@@ -1172,13 +1197,55 @@ pub fn share_route(token: &str, name: &str) -> String {
     format!("/s/{token}/{n}")
 }
 
+// Only an explicit share gets workspace access. Never add bots to the project
+// roots used by /file, browser links or symlinked message images.
+pub(crate) async fn share_bot(hub: &Arc<Hub>, thread: &str) -> Option<String> {
+    if thread.is_empty() { return None }
+    let bots = crate::bots::api::of(hub)?;
+    let world = bots.world_read().await;
+    world.run_bot(thread).map(|b| b.id.clone())
+}
+
+pub(crate) fn open_share(who: Who, roots: &[PathBuf], home: &Path, p: &str, bot: Option<&str>) -> Result<Opened, &'static str> {
+    let full = local_path(p).ok_or("not a path on this machine")?;
+    let bots = crate::bots::relocate::root(home);
+    let real = crate::plat::fs::canonicalize(&full).map_err(|_| "no such file")?;
+    let physical = super::mimg::physical_bot_path(home, &bots).unwrap_or_else(|| bots.clone());
+    if !full.starts_with(&bots) && !full.starts_with(&physical) && !real.starts_with(&physical) {
+        rule(who, roots, home, &real)?;
+        return open_real(who, roots, home, &real)
+    }
+    let denied = "that file is not shared";
+    let id = bot.filter(|id| crate::bots::rpc::safe_id(id)).ok_or(denied)?;
+    let rel = real.strip_prefix(physical.join(id)).map_err(|_| denied)?;
+    // Creation can name the configured path. Saved shares name the physical one.
+    if full != real && full != bots.join(id).join(rel) { return Err(denied) }
+    if !crate::plat::fs::no_link_on(&real).unwrap_or(false) { return Err(denied) }
+    // Only generated documents and media. Bot journals, runs, databases and
+    // configuration stay private, even when a project contains the bots folder.
+    let ext = rel.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "pdf" | "csv" | "txt" | "md" | "mp4" | "mov" | "webm" | "xlsx" | "docx" | "pptx") { return Err(denied) }
+    for part in rel.iter() {
+        let n = part.to_str().ok_or(denied)?.to_ascii_lowercase();
+        if n.starts_with('.') || closed_dir(&n) || secret_name(&n)
+            || ["secret", "token", "credential", "password", "private", "auth", "key", "state", "session", "memory", "vault"].iter().any(|word| n.contains(word))
+            || matches!(n.as_str(), "tasks" | "runs" | "logs" | "mail" | "agents.md" | "claude.md") { return Err(denied) }
+    }
+    let opened = open_handle(&real)?;
+    if opened.real != real { return Err(denied) }
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&opened.md) != 1 { return Err(denied) }
+    Ok(opened)
+}
+
 /// The MCP tool `file_share {path, expires?, tailnet?}`.
 pub async fn create(hub: &Arc<Hub>, thread: &str, a: &Value) -> Result<Value, String> {
     let path = a["path"].as_str().unwrap_or("").to_string();
     let life = life(&a["expires"])?;
     if !known(&hub.cfg.home) { refresh(hub).await }
     let (home, roots, p2) = (hub.cfg.home.clone(), roots_at(&hub.cfg.home), path.clone());
-    let (real, md) = tokio::task::spawn_blocking(move || check(&roots, &home, &p2)).await.map_err(|_| "failed".to_string())?.map_err(str::to_string)?;
+    let bot = share_bot(hub, thread).await;
+    let Opened { real, md, .. } = tokio::task::spawn_blocking(move || open_share(Who::Native, &roots, &home, &p2, bot.as_deref())).await.map_err(|_| "failed".to_string())?.map_err(str::to_string)?;
     let name = name_of(&path);
     let token = random_hex(24);
     let now = now_s();
@@ -1232,6 +1299,10 @@ fn drop_shares(home: &Path, revoke: Option<&str>) -> Result<(Vec<Share>, bool), 
     })?
 }
 
+/// For tests: the share's time is over.
+#[cfg(test)]
+pub(crate) fn end_for_test(home: &Path, id: &str) { mutate(home, |all| for s in all.iter_mut().filter(|s| s.id == id) { s.expires = now_s().saturating_sub(1) }).unwrap() }
+
 /// Settings → Devices (the presenter, synchronous): the live shares, and Revoke.
 pub fn listed_now() -> Vec<Value> { let h = HOME.read().unwrap().clone(); if h.as_os_str().is_empty() { return vec![] } let now = now_s(); listed(&load(&h).into_iter().filter(|s| s.expires > now).collect::<Vec<_>>()) }
 /// Ok once the share is gone from disk; Err with the words Settings shows.
@@ -1255,7 +1326,8 @@ pub async fn serve_share<W: AsyncWrite + Unpin>(hub: &Arc<Hub>, w: &mut W, who: 
     if !known(&hub.cfg.home) { refresh(hub).await }
     let (home, roots, p) = (hub.cfg.home.clone(), roots_for(who, &hub.cfg.home), sh.path.clone());
     // the share names its real file: opened by that path, checked by its handle, and it must still be that same file
-    match tokio::task::spawn_blocking(move || open_checked(who, &roots, &home, &p).and_then(|o| if o.real == Path::new(&p) { Ok(o) } else { Err("that file is not shared") })).await {
+    let bot = share_bot(hub, &sh.thread).await;
+    match tokio::task::spawn_blocking(move || open_share(who, &roots, &home, &p, bot.as_deref()).and_then(|o| if o.real == Path::new(&p) { Ok(o) } else { Err("that file is not shared") })).await {
         Ok(Ok(o)) => stream(w, if who == Who::Browser { Who::Browser } else { Who::Share }, req, o, &sh.name).await,
         Ok(Err(why)) => w.write_all(&refusal(status_of(why), why)).await,
         Err(_) => w.write_all(&refusal("500 Internal Server Error", "cannot read file")).await,
@@ -1304,7 +1376,7 @@ impl Ticker for Sweep {
 
 /// The MCP tool.
 pub struct Tool(pub Arc<Hub>);
-pub(crate) fn defs() -> Vec<Value> { vec![json!({"name":"file_share","description":"Share a file of the person's projects so they can open or download it from any of their devices, including a phone, the web app or another machine (a plain path only opens where the hub runs). Answers `link` (write it in your message; Backplane's clients open it) and, with tailnet true, `url`: an https address on the person's tailnet for opening in another app. Shares expire (default 1 day, at most 30 days); the person lists and revokes them in Settings. Secret files (keys, .env, credentials) and files outside the projects are refused.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"absolute path of the file"},"expires":{"type":"string","description":"how long it works: seconds, or like 30m, 12h, 7d (default 1d, at most 30d)"},"tailnet":{"type":"boolean","description":"also give an https url on the tailnet, for other apps"}},"required":["path"]}})] }
+pub(crate) fn defs() -> Vec<Value> { vec![json!({"name":"file_share","description":"Share a project file or a report or media file from your own bot workspace so they can open or download it from any of their devices, including a phone, the web app or another machine (a plain path only opens where the hub runs). Answers `link` (write it in your message; Backplane's clients open it) and, with tailnet true, `url`: an https address on the person's tailnet for opening in another app. Shares expire (default 1 day, at most 30 days); the person lists and revokes them in Settings. Secret files (keys, .env, credentials) and internal bot files are refused.","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"absolute path of the file"},"expires":{"type":"string","description":"how long it works: seconds, or like 30m, 12h, 7d (default 1d, at most 30d)"},"tailnet":{"type":"boolean","description":"also give an https url on the tailnet, for other apps"}},"required":["path"]}})] }
 impl crate::agents::mcp::ToolSet for Tool {
     fn list(&self, _thread: &str) -> Vec<Value> { defs() }
     fn owns(&self, name: &str) -> bool { name == "file_share" }

@@ -1,6 +1,8 @@
 // Standalone browser pairing page (served at / when unpaired).
 // Strict CSP: zero inline scripts, zero credentials in URL or client storage.
+import { copyText } from "./copy-text";
 import { t } from "./i18n";
+import { pairInfo, shouldResume, STUCK_MS } from "./pair-resume";
 import { renderQrSvg } from "./qr";
 
 interface PairRequestResponse {
@@ -164,7 +166,7 @@ function mount(): void {
     const copyLbl = t("common.copy", "Copy");
     copyAddr.textContent = copyLbl;
     copyAddr.addEventListener("click", () => {
-      navigator.clipboard?.writeText(fullUrl).then(() => {
+      copyText(fullUrl).then(() => {
         copyAddr.textContent = t("web.clone.copied", "Copied");
         window.setTimeout(() => { copyAddr.textContent = copyLbl; }, 1200);
       }).catch(() => {});
@@ -185,13 +187,16 @@ function mount(): void {
     addrBox.classList.remove("bp-hidden");
   };
 
-  void fetch("/auth/web/info", { credentials: "same-origin" })
-    .then(async (res) => {
-      if (!res.ok) return;
-      const data = (await res.json()) as { address?: string };
-      if (typeof data.address === "string") renderHubAddress(data.address);
-    })
-    .catch(() => {});
+  // the form waits for the hub's word: a browser that is paired already goes on to the app instead of pairing again (pair-resume.ts)
+  form.classList.add("bp-hidden");
+  void pairInfo().then((info) => {
+    const showPairing = () => form.classList.remove("bp-hidden");
+    if (shouldResume(info, () => sessionStorage)) {
+      window.setTimeout(showPairing, STUCK_MS);
+      window.location.replace("/");
+    } else showPairing();
+    if (typeof info?.address === "string") renderHubAddress(info.address);
+  });
 
   card.append(brand, subtitle, form, pendingBox, statusEl, addrBox);
   root.appendChild(card);

@@ -7,6 +7,7 @@
 //! The answer is the script's, line for line: the step's commit, the one before (or nothing), the git dir and the top, then
 //! `git diff-tree -r -z --no-commit-id --name-status --root`; "" when nothing changed or there is nothing to step.
 use super::{exclusive, git::{self, Ran}};
+use crate::agents::proc::file_work;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -110,15 +111,26 @@ fn local_lock(idx: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
 /// The turn of a thread's steps in this hub, taken here or by the script (`git::step_capture`).
 pub fn turn(name: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> { local_lock(&format!("thread {name}")) }
 /// step.sh's lock file (`<git dir>/backplane-<name>.steps.lock`), removed when dropped. Taken over when its owner is gone, never while it
-/// runs, however slow; ten minutes count where that cannot be told (`exclusive::dead`). Given up after a minute, as the script does (the step
-/// is then left out).
+/// runs, however slow; ten minutes count where that cannot be told (`exclusive::dead`). Given up after a minute, as the script does, and at once
+/// where none can be made (the step is then left out). Its file work runs on the blocking pool: a busy disk takes seconds for a new file, and a hub worker would wait them out.
 struct StepLock(PathBuf);
+impl StepLock {
+    /// Let go, and the file is gone when this returns: the thread's next step would find it, and wait a turn of `step_lock`'s for nothing.
+    async fn free(self) { let _ = file_work(move || drop(self)).await; }
+}
+/// (`free` was not reached: the step was given up on, or the hub is stopping)
 impl Drop for StepLock { fn drop(&mut self) { exclusive::release(&self.0) } }
-async fn step_lock(p: PathBuf) -> Option<StepLock> {
+/// `stale`: a file a killed git left, removed with the lock held.
+async fn step_lock(p: PathBuf, stale: PathBuf) -> Option<StepLock> {
+    enum Look { Mine(StepLock), Cleared, Held, Never }
     for _ in 0..600 {
-        if exclusive::take(&p) { return Some(StepLock(p)) }
-        if exclusive::clear(&p, || exclusive::dead(&p, std::time::Duration::from_secs(600)), || {}) { continue }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let (p, stale) = (p.clone(), stale.clone());
+        // (the lock is made inside the job: nobody left to take it, and it is let go there)
+        let look = file_work(move || {
+            match exclusive::try_take(&p) { Ok(true) => { let l = StepLock(p); let _ = std::fs::remove_file(&stale); return Look::Mine(l) } Ok(false) => {} Err(_) => return Look::Never }
+            if exclusive::clear(&p, || exclusive::dead(&p, std::time::Duration::from_secs(600)), || {}) { Look::Cleared } else { Look::Held }
+        }).await.ok()?;
+        match look { Look::Mine(l) => return Some(l), Look::Cleared => {} Look::Never => return None, Look::Held => tokio::time::sleep(std::time::Duration::from_millis(100)).await }
     }
     None
 }
@@ -151,6 +163,7 @@ pub async fn capture(cwd: &str, name: &str) -> Option<String> {
         git::proc_ro("git", &fer, cwd, &[]),
         git::run_stdout_bytes_ro(cwd, &ls),
     );
+    let mut tip = tip; if tip.out.trim().is_empty() || tip.code != 0 { if super::mend::one(cwd, &reference).await { tip = git::proc_ro("git", &fer, cwd, &[]).await } } // broken by a crash
     let (prev, prev_tree) = match ok(&tip) { Some(t) => { let mut w = t.split_whitespace(); (w.next().unwrap_or("").to_string(), w.next().unwrap_or("").to_string()) } None => return None };
     let listed = listed.ok()?;
     let (mut cached, mut others, mut seen): (Vec<String>, Vec<String>, HashSet<String>) = (vec![], vec![], HashSet::new());
@@ -166,8 +179,14 @@ pub async fn capture(cwd: &str, name: &str) -> Option<String> {
     let specs = specs_of(cached.iter().chain(others.iter()).map(String::as_str));
     if specs.is_empty() { return Some(String::new()) }
     let held = local_lock(&idx); let _held = held.lock().await;
-    let Some(_lock) = step_lock(PathBuf::from(format!("{pd}/backplane-{name}.steps.lock"))).await else { return Some(String::new()) };
-    let _ = std::fs::remove_file(format!("{idx}.lock"));
+    let Some(lock) = step_lock(PathBuf::from(format!("{pd}/backplane-{name}.steps.lock")), PathBuf::from(format!("{idx}.lock"))).await else { return Some(String::new()) };
+    let step = step_held(cwd, &d.top, gd, reference, idx, safe, specs, cached, prev, prev_tree).await;
+    lock.free().await;
+    step
+}
+/// `capture` with the thread's lock held: what is on disk goes into the private index, and becomes a commit when it differs from the last step.
+#[allow(clippy::too_many_arguments)]
+async fn step_held(cwd: &str, top: &str, gd: String, reference: String, idx: String, safe: Vec<(String, String)>, specs: Vec<&'static str>, cached: Vec<String>, prev: String, prev_tree: String) -> Option<String> {
     let env: Vec<(&str, &str)> = safe.iter().map(|(k, v)| (k.as_str(), v.as_str())).chain([("GIT_INDEX_FILE", idx.as_str())]).collect();
     // the tracked design files, ignored or not, into the step's index (`git ls-files | xargs git add -f`); not again while it holds them
     // a tracked file missing from the disk is out of the index after `add -A`, and must be forced in again once it is back: while one is
@@ -184,7 +203,9 @@ pub async fn capture(cwd: &str, name: &str) -> Option<String> {
     }
     let mut add: Vec<&str> = vec!["add", "-A", "--"]; add.extend(&specs); add.extend(EXCLUDE);
     let _ = git::proc("git", &add, cwd, &env).await;
-    let tree = git::id_line(&ok(&git::proc("git", &["write-tree"], cwd, &env).await)?); // the id without the warning git may print below it
+    // an index a crash emptied, or one that names a file it lost, is refused for good: it goes, and the script makes it again
+    let Some(tree) = ok(&git::proc("git", &["write-tree"], cwd, &env).await) else { let _ = std::fs::remove_file(&idx); return None };
+    let tree = git::id_line(&tree); // the id without the warning git may print below it
     // kept only when every tracked file went in: one that could not be read is forced again next time
     if !forced { FORCED.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(|m| m.remove(&idx)); }
     else if let Some(st) = stamp(&idx) { FORCED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(idx.clone(), (h, st)); }
@@ -195,7 +216,7 @@ pub async fn capture(cwd: &str, name: &str) -> Option<String> {
     ok(&git::proc("git", &["update-ref", &reference, &c, if prev.is_empty() { &zero } else { &prev }], cwd, &[]).await)?;
     let mut dt: Vec<&str> = vec!["diff-tree", "-r", "-z", "--no-commit-id", "--name-status", "--root"]; if !prev.is_empty() { dt.push(&prev) } dt.push(&c);
     let files = git::run_stdout_bytes_ro(cwd, &dt).await.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-    Some(format!("{c}\n{prev}\n{gd}\n{}\n{files}", d.top))
+    Some(format!("{c}\n{prev}\n{gd}\n{top}\n{files}"))
 }
 /// The empty tree of the hash `like` is spelled in (`git hash-object -t tree /dev/null`).
 fn empty_tree(like: &str) -> &'static str { if like.len() == 64 { "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321" } else { "4b825dc642cb6eb9a060e54bf8d69288fbee4904" } }
@@ -216,6 +237,44 @@ mod tests {
             let out = if script { String::from_utf8(std::process::Command::new("sh").args(["-c", STEP, "sh", &top, "th", ""]).output().unwrap().stdout).unwrap() } else { capture(&top, "th").await.unwrap() };
             assert!(out.contains("b.kicad_pcb"), "script {script}, folder {folder}, pid {pid:?}: {out}"); assert!(!lock.exists());
         } } }
+    }
+    /// A read-only project (or a full disk): each step waited a minute for a lock that can never be made, and the next turn with it.
+    #[cfg(unix)] #[tokio::test] async fn a_project_that_cannot_be_written_to_holds_no_step_up() {
+        use std::os::unix::fs::PermissionsExt; const STEP: &str = include_str!("scripts/step.sh");
+        let (_d, top) = crate::files::snapshot::tests::a_repo_git_warns_in("read-only", &["b.kicad_pcb"]).await; let mode = |m| std::fs::set_permissions(format!("{top}/.git"), std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o555); if std::fs::write(format!("{top}/.git/x"), "").is_ok() { return } // (root)
+        let began = std::time::Instant::now(); let here = capture(&top, "th").await; let t = top.clone();
+        let there = tokio::task::spawn_blocking(move || std::process::Command::new("sh").args(["-c", STEP, "sh", &t, "th", ""]).output().unwrap()).await.unwrap(); let took = began.elapsed(); mode(0o755);
+        assert_eq!((here.as_deref(), there.stdout.len()), (Some(""), 0)); assert!(took.as_secs() < 30, "{took:?}");
+    }
+    /// The whole test runs on this one thread: a lock it made or removed itself is one a hub worker waited for.
+    #[cfg(unix)] #[tokio::test] async fn steps_take_and_leave_their_lock_off_the_runtimes_workers() {
+        let (_d, top) = crate::files::snapshot::tests::a_repo_git_warns_in("pool-lock", &["b.kicad_pcb"]).await;
+        let lock = PathBuf::from(format!("{top}/.git/backplane-th.steps.lock"));
+        for n in 1..=5 {
+            std::fs::write(format!("{top}/b.kicad_pcb"), format!("{n}")).unwrap(); let out = capture(&top, "th").await.unwrap();
+            assert!(out.contains("b.kicad_pcb"), "{n}: {out}"); assert!(!lock.exists(), "{n}: the next step would find it");
+        }
+        let (took, left, here) = crate::agents::proc::tests::touched(&lock);
+        assert_eq!((took, left), (5, 5), "one try a step: none waited for the lock of the one before");
+        assert_eq!(here, 0, "{here} of {} held a hub worker", took + left);
+    }
+    /// However a step ends early, its lock goes, also when the pool has no thread to spare.
+    #[test] fn a_step_given_up_on_leaves_no_lock() {
+        let d = crate::plat::tmp::dir("step-drop"); let at = |n: &str| (d.join(format!("{n}.lock")), d.join(format!("{n}.index.lock")));
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).max_blocking_threads(1).enable_all().build().unwrap();
+        let taken = || { let (go, held) = std::sync::mpsc::channel::<()>(); let (up, busy) = std::sync::mpsc::channel::<()>(); rt.spawn_blocking(move || { up.send(()).unwrap(); let _ = held.recv(); }); busy.recv().unwrap(); go };
+        let take = |n: &str| { let (p, stale) = at(n); std::fs::write(&stale, "").unwrap(); let l = rt.block_on(step_lock(p.clone(), stale.clone())).unwrap(); assert!(p.exists() && !stale.exists()); (l, p) };
+        let ((a, pa), (c, pc)) = (take("held"), take("stopping"));
+        let go = taken(); drop(a); assert!(!pa.exists(), "given up on with the lock held");
+        // given up on while the job that makes the lock is still in line
+        let (pb, stale) = at("asked"); let mut f = Box::pin(step_lock(pb.clone(), stale));
+        rt.block_on(std::future::poll_fn(|cx| { assert!(std::future::Future::poll(f.as_mut(), cx).is_pending()); std::task::Poll::Ready(()) })); drop(f); go.send(()).unwrap();
+        rt.block_on(rt.spawn_blocking(|| {})).unwrap(); // (one thread: the job before this one is over)
+        assert_eq!(crate::agents::proc::tests::touched(&pb).0, 1, "it was made after all"); assert!(!pb.exists());
+        // the hub stops while the lock is on its way out
+        let go = taken(); rt.spawn(c.free()); std::thread::sleep(std::time::Duration::from_millis(50));
+        let end = std::thread::spawn(move || drop(rt)); std::thread::sleep(std::time::Duration::from_millis(50)); go.send(()).unwrap(); end.join().unwrap(); assert!(!pc.exists());
     }
     /// None hands the step to the script, a second way of the same work.
     #[cfg(unix)] #[tokio::test] async fn a_warning_does_not_hand_a_step_to_the_script() {

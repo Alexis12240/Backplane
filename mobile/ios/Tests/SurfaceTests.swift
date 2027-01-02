@@ -7,6 +7,10 @@ func check(_ ok: Bool, _ name: String, _ got: Any = "") { if ok { passed += 1 } 
 func json<T: Decodable>(_ s: String, _: T.Type = T.self) -> T { try! JSONDecoder().decode(T.self, from: Data(s.utf8)) }
 Tr.lang = "en"
 
+let stopNote = SurfaceNote(hub: "A", widget: "stop", text: "again", bad: true, at: .now, stop: "t1")
+check(stopNote.matches("stop", hub: "A") && stopNote.stop == "t1", "a widget named stop can confirm")
+check(!stopNote.matches("stop", hub: "B") && !stopNote.matches("other", hub: "A"), "confirmation belongs to one widget on one hub")
+
 // MARK: the hub's picture
 let g: Glance = json(#"""
 {"at":1000,"running":2,"pending":2,"streamer":false,"bub":{"bot":"b1","thread":"tb","name":"Bub"},"later":{"new":1},
@@ -22,6 +26,11 @@ check(!g.asks[0].oneTap && g.asks[1].oneTap, "only a low-risk request with its w
 let bare: Glance = json(#"{"asks":[{"id":"x","thread":"t","quick":"Bash: x"}]}"#)
 check(bare.asks[0].risk == "high" && !bare.asks[0].oneTap, "a request whose risk is not said is risky", bare.asks[0].risk)
 check(bare.threads.isEmpty && bare.pending == 0, "missing lists are empty")
+
+let mirrored = Overview(hubs: ["A", "B"].map { HubGlance(key: $0, name: $0, glance: g, live: true) })
+let mirroredRows = mirrored.threads.filter { $0.row.thread == "t1" }
+check(mirroredRows.map(\.destination) == ["A", "B"].map { SurfaceRoute.thread($0, "t1") }, "same thread id routes to its own hub")
+check(Set(mirrored.asks.filter { $0.ask.id == "a2" }.map(\.hub)) == ["A", "B"], "both request owners survive")
 
 let away = HubGlance(key: "h2", name: "Laptop", glance: g, live: false)
 let o = Overview(hubs: [HubGlance(key: "h1", name: "Studio", glance: g, live: true), away])
@@ -140,7 +149,36 @@ check(HomeActions.dynamic(home, last: lastOne, hidden: true).allSatisfy { $0.sub
 check(HomeActions.route("talk") == .talk(hub: "", thread: "") && HomeActions.route("needs") == .needs && HomeActions.route("new") == .compose, "the fixed ones")
 check(HomeActions.route("resume", menu[1].info) == .project(hub: "h1", id: "p2", title: "Firmware") && HomeActions.route("resume") == nil && HomeActions.route("x") == nil, "resume needs a project")
 
+do {
+    _ = try await SurfaceHubs.widgetThread("") { "" }
+    check(false, "missing maker and Bub must refuse refresh")
+} catch let refusal as HubWire.Refused {
+    check(refusal.message == Tr.k("surface.talk.nobody"), "explain why refresh was not sent")
+}
+
+let directWidget = try await SurfaceHubs.widgetThread("maker") { fatalError("explicit widget thread fetched glance") }
+let defaultWidget = try await SurfaceHubs.widgetThread("") { "bub" }
+check(directWidget == "maker" && defaultWidget == "bub", "only untargeted widget actions need Bub")
+
+let composing = ToastReply(writing: true)
+check(!composing.allowsDismissal(explicit: false, current: "a", original: "a"), "six seconds cannot dismiss a reply")
+check(composing.allowsDismissal(explicit: true, current: "a", original: "a"), "send or close dismisses the card")
+check(!composing.allowsDismissal(explicit: true, current: "b", original: "a"), "late send cannot dismiss a newer alert")
+check(ToastReply().allowsDismissal(explicit: false, current: "a", original: "a"), "ordinary cards still expire")
+
+let optionA = ShareModelOption(provider: "A", value: "same", label: "A")
+let optionB = ShareModelOption(provider: "B", value: "same", label: "B")
+let chosenModel = ShareModelOption.selection(optionA.id, busy: false, current: [:])
+check(optionA.id != optionB.id && chosenModel["provider"] == "A", "model identity includes provider")
+check(ShareModelOption.selection(optionB.id, busy: true, current: chosenModel) == chosenModel, "upload keeps submitted model")
+check(ShareModelOption.selection("", busy: false, current: chosenModel).isEmpty, "model editable after refusal")
+
 // MARK: share
+let switchedProject = ShareTarget(kind: .project, hub: "h1", hubName: "Studio", ref: "p2", title: "Second")
+check(switchedProject.acceptsModels(from: "h1") && !switchedProject.acceptsModels(from: "h2"), "same hub can finish listing models across projects")
+check(!ShareTarget(kind: .thread, hub: "h1", hubName: "Studio", ref: "t", title: "Chat").acceptsModels(from: "h1"), "existing threads need no picker")
+let creatingWidget = WidgetRequest(words: "show work")
+check(creatingWidget.remaining("show work") == "" && creatingWidget.remaining("show more") == "show more", "widget creation clears only submitted words")
 let groups = ShareTarget.groups(o)
 check(groups.count == 3 && groups[0].rows.map(\.ref) == ["tb"] && groups.flatMap(\.rows).allSatisfy { $0.hub == "h1" && $0.hubName == "Studio" }, "Bub, threads, projects; only of a hub that answers, each with its computer", groups.map(\.rows.count))
 var hush = g; hush.streamer = true
@@ -151,6 +189,9 @@ check(HubFiles.url(URL(string: "ws://h:3787/ws?token=k&x=1")!, thread: "t 1", ke
 check((try? HubFiles.path(Data(#"{"attached":"/a/b.pdf"}"#.utf8))) == "/a/b.pdf", "the file's path on the hub")
 do { _ = try HubFiles.path(Data(#"{"uiError":"upload.cap","uiDetail":"512"}"#.utf8)); check(false, "over the limit is a failure") } catch { check((error as? HubWire.Refused)?.message.contains("512") == true, "over the limit says the limit", error) }
 check(ShareJob.lost([ShareItem(kind: .text, text: "a"), nil, nil]) == 2 && ShareJob.lost([]) == 0 && Tr.surface_share_lost(n: 1).hasPrefix("1 item could not be read"), "what could not be read is counted and said")
+var widgetEdit = WidgetEditDraft(text: "show both", busy: true)
+check(!widgetEdit.finish("offline") && widgetEdit.text == "show both" && !widgetEdit.busy && widgetEdit.error == "offline", "widget edit stays open after refusal")
+check(widgetEdit.finish(nil) && widgetEdit.error.isEmpty, "accepted retry dismisses widget edit")
 let pdf = ShareItem(id: "f1", kind: .file, name: "a.pdf", bytes: 3 << 20), link = ShareItem(id: "l1", kind: .link, text: "https://x.y")
 check(ShareJob.tooBig([pdf], maxMb: 2)?.id == "f1" && ShareJob.tooBig([pdf], maxMb: 3) == nil && ShareJob.tooBig([pdf], maxMb: 0) == nil, "too large is known before sending")
 
@@ -172,10 +213,13 @@ let fake = FakeHub(), job = ShareJob(fake.wire)
 let into = ShareTarget(kind: .project, hub: "h1", hubName: "Studio", ref: "p1", title: "Watch"), to2 = ShareTarget(kind: .thread, hub: "h1", hubName: "Studio", ref: "t2", title: "Bootloader")
 fake.failUploads = 1; fake.failSends = 1
 for (i, ok) in [false, false, true].enumerated() {
-    do { let t = try await job.send(into, words: "Check this", items: [pdf, link], model: ["model": "opus"]); check(ok && t == "new1", "sent on try \(i + 1)") } catch { if i == 1 { check(!job.differs(into, words: "Check this") && job.differs(into, words: "Other"), "a send with no answer: the same again is safe, other words are a second message") }; check(!ok, "try \(i + 1) fails", error) }
+    do { let t = try await job.send(into, words: "Check this", items: [pdf, link], model: ["model": "opus"]); check(ok && t == "new1", "sent on try \(i + 1)") } catch { if i == 1 {
+        check(job.differs(into, words: "Check this", model: ["model": "another"]) && job.differs(into, words: "Check this"), "changing or clearing the model starts another thread")
+        check(!job.differs(into, words: "Check this", model: ["model": "opus"]) && job.differs(into, words: "Other", model: ["model": "opus"]), "a send with no answer: the same again is safe, other words are a second message") }; check(!ok, "try \(i + 1) fails", error) }
 }
 check(!job.differs(into, words: "Check this") && !job.differs(into, words: "Other"), "once it is there, nothing is in doubt")
 check(fake.sent("thread.create").count == 1 && fake.sent("thread.create")[0]["model"] as? String == "opus", "one new thread for all tries")
+check(Set(fake.sent("thread.create")[0].keys) == ["project", "clientId", "model"], "what the sheet does not ask about is the hub's default, as on the desktop", fake.sent("thread.create")[0])
 check(fake.uploads == 2, "a file the hub has is not uploaded again", fake.uploads)
 let sends = fake.sent("message.send")
 check(sends.count == 2 && Set(sends.map { $0["clientId"] as! String }).count == 1, "a retry is the same message")

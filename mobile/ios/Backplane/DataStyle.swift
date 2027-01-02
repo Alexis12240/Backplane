@@ -43,8 +43,17 @@ extension View {
         background(fill).clipShape(RoundedRectangle(cornerRadius: radius)).overlay(RoundedRectangle(cornerRadius: radius).strokeBorder(line, lineWidth: 1))
     }
 
-    /// A sheet: on the panel colour, its corners rounded.
-    func dataSheet() -> some View { presentationBackground(BackplaneDesign.panel).presentationCornerRadius(DRadius.sheet) }
+    /// A sheet: on the panel colour, its corners rounded, and form-sized on unfolded/regular-width screens.
+    @ViewBuilder func dataSheet() -> some View {
+        if #available(iOS 18, *) {
+            presentationBackground(BackplaneDesign.panel)
+                .presentationCornerRadius(DRadius.sheet)
+                .presentationSizing(.form)
+        } else {
+            presentationBackground(BackplaneDesign.panel)
+                .presentationCornerRadius(DRadius.sheet)
+        }
+    }
 
     /// A row of a flat list: no insets, no separator, its own background.
     func dataRow(_ fill: Color = BackplaneDesign.panel) -> some View { listRowInsets(EdgeInsets()).listRowSeparator(.hidden).listRowBackground(fill) }
@@ -60,8 +69,11 @@ private struct DBar: ViewModifier {
     var onSubtitleTap: (() -> Void)? = nil
     var subtitleId: String = ""
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.barEdge) private var barEdge
+    @Environment(\.duoClose) private var close
+    @Environment(DuoDeck.self) private var deck: DuoDeck?
     func body(content: Content) -> some View {
-        content.navigationBarTitleDisplayMode(.inline).navigationBarBackButtonHidden(back)
+        content.navigationBarTitleDisplayMode(.inline).navigationBarBackButtonHidden(back && (barEdge == nil || close != nil || BarLeading.first(deck)))
             .toolbarBackground(BackplaneDesign.panel, for: .navigationBar).toolbarBackground(.visible, for: .navigationBar)
             .toolbar {
                 if DataClient.shared.streamer {
@@ -71,9 +83,12 @@ private struct DBar: ViewModifier {
                         StreamerBadge(compact: width > 100)
                     }.dflat()
                 }
-                if back {
+                if back, barEdge != nil {
+                    // a bar at the side takes items with a word and a symbol; its Back is the system's own
+                    if let close { BarClose(act: close) } else { BarLeading(deck: deck) }
+                } else if back {
                     ToolbarItem(placement: .topBarLeading) {
-                        Button { dismiss() } label: { Image(systemName: "chevron.left").foregroundStyle(BackplaneDesign.dim) }.accessibilityLabel(Tr.t("Back")).accessibilityIdentifier("data.back")
+                        DuoLeading { dismiss() }
                     }.dflat()
                 }
                 ToolbarItem(placement: .principal) {
@@ -82,10 +97,13 @@ private struct DBar: ViewModifier {
                             Text(title).dui(15, weight: .semibold).foregroundStyle(BackplaneDesign.text).lineLimit(1).truncationMode(.tail)
                             if let tap = onSubtitleTap {
                                 Button(action: tap) {
-                                    HStack(spacing: 2) {
+                                    HStack(spacing: 3) {
                                         Text(sub).dui(11, weight: .medium).foregroundStyle(BackplaneDesign.accent).lineLimit(1).truncationMode(.tail)
                                         Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold)).foregroundStyle(BackplaneDesign.accent.opacity(0.75))
                                     }
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel(streamed(Tr.t("Open project home") + ": " + sub))
@@ -94,8 +112,9 @@ private struct DBar: ViewModifier {
                                 Text(sub).dui(11).foregroundStyle(BackplaneDesign.dim).lineLimit(1).truncationMode(.tail)
                             }
                         }
+                        .dChromeCap()
                     } else {
-                        Text(title).dui(16, weight: .semibold).foregroundStyle(BackplaneDesign.text).lineLimit(1)
+                        Text(title).dui(16, weight: .semibold).foregroundStyle(BackplaneDesign.text).lineLimit(1).truncationMode(.tail).dChromeCap()
                     }
                 }.dflat()
             }
@@ -176,15 +195,18 @@ struct DButton: ButtonStyle {
     /// smaller: a row drawn inside a card
     var compact = false
     var lines = 1
+    /// lower than a press area, which then goes past it at the top and bottom (as dTapArea)
+    var height: CGFloat?
     @Environment(\.isEnabled) private var enabled
     func makeBody(configuration: Configuration) -> some View {
         let solid = primary && enabled
         configuration.label.dui(compact ? 12 : 14, weight: .semibold).lineLimit(lines)
             .foregroundStyle(solid ? BackplaneDesign.onAccent : !enabled ? BackplaneDesign.faint : danger ? BackplaneDesign.bad : BackplaneDesign.text)
-            .padding(.horizontal, compact ? 10 : 14).padding(.vertical, lines > 1 ? 6 : 0).frame(minHeight: compact ? 30 : 44)
+            .padding(.horizontal, compact ? 12 : 14).padding(.vertical, lines > 1 ? 6 : 0).frame(minHeight: height ?? (compact ? 36 : 44))
             .background(solid ? BackplaneDesign.accent : BackplaneDesign.raised, in: RoundedRectangle(cornerRadius: DRadius.control))
             .overlay(RoundedRectangle(cornerRadius: DRadius.control).strokeBorder(solid ? BackplaneDesign.accent : BackplaneDesign.line, lineWidth: 1))
-            .opacity(configuration.isPressed ? 0.7 : 1).contentShape(RoundedRectangle(cornerRadius: DRadius.control))
+            .opacity(configuration.isPressed ? 0.7 : 1).frame(minHeight: height == nil ? nil : 44).contentShape(RoundedRectangle(cornerRadius: DRadius.control))
+            .padding(.vertical, height.map { -max(0, 44 - $0) / 2 } ?? 0)
     }
 }
 

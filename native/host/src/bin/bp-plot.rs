@@ -1,7 +1,6 @@
-//! bp-plot KIND FILE [INFOS]: the Rust plot reader as a command, printing what `backplane --plot KIND FILE INFOS` prints, for comparing
-//! it with child and for timing it; exits 2 while the file is half written, 3 with a message when it cannot be read.
-//! bp-plot --tree FILE and bp-plot --info FILE SIG IDX answer as `--plot-tree` and `--plot-info` do. Kinds 2, 3 and 4 read 3D models (kicad-cli from
-//! BACKPLANE_KICAD_CLI, the mesher as the hub picks it, BACKPLANE_HOME for its managed FreeCAD); bp-plot --render MODEL... is `backplane --render`.
+//! bp-plot KIND FILE [INFOS] prints a plot. It exits 2 while the file is half written and 3 when it cannot be read.
+//! bp-plot --tree FILE prints the sheet tree and --info FILE SIG IDX looks up a piece. Kinds 2, 3 and 4 read 3D models (kicad-cli from
+//! BACKPLANE_KICAD_CLI, the mesher as the hub picks it, BACKPLANE_HOME for its managed FreeCAD); bp-plot --render MODEL... is `backplane-hub --render`.
 //! bp-plot --frame MODEL.glb OUT writes the model as the client's solid frame ({key, n, mesh}), past the hub's size limit: what `backplane-gpui --solid-demo FILE` measures.
 #![allow(dead_code)]
 // the process gate (proc, copy) and pure KiCad core come from workspace crates
@@ -26,6 +25,11 @@ mod altium_hook {
 /// The hub's `blood` module as `solidread` asks for it: here Blood gets the variables this command was started with, nothing more.
 mod blood {
     pub fn model_env(_cli: &str) -> Vec<(String, String)> { vec![] }
+}
+/// The hub's `deeplayers` module as `solidread` asks for it. It asks a package what it can do, which this command does not read: it runs the
+/// kicad-cli it is given on any board.
+mod deeplayers {
+    pub fn args_refused(_cli: &str, _args: &[&str]) -> Option<String> { None }
 }
 use std::io::Write;
 fn main() {

@@ -12,7 +12,7 @@
 //! A driver is a small state machine for ONE turn: it names the command line, writes its handshake, and turns the process's own protocol
 //! (ACP / MSP / RPC JSON lines) into shapes and replies. It is built fresh per turn (`driver()`), so it keeps whatever it needs in itself.
 use serde_json::Value;
-pub mod acp; pub mod agy; pub mod agy_cli; pub mod codex; pub mod deepseek; pub mod dialog; pub mod grok; pub mod msp; pub mod muse; pub mod omp; pub mod opencode; pub mod pi;
+pub mod acp; pub mod agy; pub mod agy_cli; pub mod agy_live; pub mod codex; mod codex_tier; pub mod deepseek; pub mod dialog; pub mod grok; pub mod msp; pub mod muse; pub mod omp; pub mod opencode; pub mod pi;
 
 /// Everything about the turn a driver may read. `text` is the message with `$skill` mentions made real; `images` its image attachments' paths;
 /// `prompt` the runtime prompt (Hub.prompt ++ skills); `mcp_url` this process's Backplane MCP endpoint; `home` the hub's home;
@@ -33,6 +33,24 @@ pub struct TurnIn {
     pub speed: String, pub speed_args: Vec<String>,
     /// Codex's active CODEX_HOME directory (account's own, `~/.codex`, or a private run dir in tests) for per-turn profile files.
     pub codex_home: String,
+    /// Codex: this run does not ask the desktop's password store (agents/hungstart.rs).
+    pub no_store: bool,
+    /// what the company's policy takes away from this turn (nothing without one)
+    pub denied: Denied,
+}
+/// The agent's own abilities a company's policy takes away. Each driver passes them the way its program takes them; docs/providers.md says which cannot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Denied { pub shell: bool, pub write: bool, pub search: bool, pub fetch: bool }
+impl Denied {
+    pub fn by(pol: &crate::enterprise::policy::PolicyState) -> Denied {
+        use crate::enterprise::policy::Capability::*;
+        if !pol.is_enforced() { return Denied::default() }
+        let no = |cap| pol.check_capability(cap).is_err();
+        Denied { shell: no(ToolsShellExec), write: no(ToolsFilesWrite), search: no(ToolsWebSearch), fetch: no(ToolsWebFetch) }
+    }
+    /// What either takes away.
+    pub fn and(self, o: Denied) -> Denied { Denied { shell: self.shell || o.shell, write: self.write || o.write, search: self.search || o.search, fetch: self.fetch || o.fetch } }
+    pub fn any(&self) -> bool { *self != Denied::default() }
 }
 /// The settings the actor copies into `TurnIn.settings` (add a key here when a driver needs one).
 pub const SETTINGS: &[&str] = &["agy.auth", "agy.account", "agy.gcp.project", "agy.gcp.location", "agy.oauth.optin"];
@@ -81,6 +99,8 @@ pub trait Driver: Send {
     /// The process reads nothing after its start lines: its stdin is closed once they are written. Codex: `codex exec` (0.167) reads a piped
     /// stdin to its end as more prompt ("Reading additional input from stdin..."), so an open pipe kept every Codex turn waiting forever.
     fn closes_stdin(&self) -> bool { false }
+    /// Its first line comes before it asks a model anything: a start with none has done nothing yet, and may be made again (agents/hungstart.rs). Codex: `thread.started`.
+    fn speaks_first(&self) -> bool { false }
     /// Private per-turn files the process reads at startup (e.g. Codex's Windows profile TOML), handed to `proc::spawn_holding`
     /// so they are removed as soon as the process exits.
     fn take_files(&mut self) -> Vec<crate::agents::proc::RunFile> { vec![] }
@@ -89,6 +109,8 @@ pub trait Driver: Send {
     fn persistent(&self) -> bool { false }
     /// Reset per-turn state and return stdin line(s) for a follow-up turn on an already-live persistent process.
     fn next_turn(&mut self, _a: &TurnIn) -> Vec<String> { vec![] }
+    /// Once a second while the turn runs, `quiet` after the process's last line: rows the driver knows of from elsewhere (agy_live.rs). They are no line of the process.
+    fn beat(&mut self, _quiet: std::time::Duration) -> Vec<Value> { vec![] }
 }
 
 /// A driver and the CLI it runs (resolved through `Cli`: in test mode only the stand-in folder).

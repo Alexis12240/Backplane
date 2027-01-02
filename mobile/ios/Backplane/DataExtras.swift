@@ -42,8 +42,8 @@ struct DataThreadDialogs: ViewModifier {
             }
             .onChange(of: renaming?.id) { _, _ in title = client.streamer ? "" : (renaming?.title ?? "") }
             .onChange(of: client.streamer) { _, on in if on { title = ""; renaming = nil; deleting = nil } }
-            .confirmationDialog(Tr.ios_thread_delete_ask(title: streamed(deleting?.title ?? "")), isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), titleVisibility: .visible) {
-                Button(Tr.t("Delete thread"), role: .destructive) { if let t = deleting { Task { await client.threadAct(t.id, "delete"); deleted() } } }
+            .confirmationDialog(Tr.ios_thread_delete_ask(title: streamed(deleting?.title ?? "")) + (client.deleteClosesTerms ? " " + Tr.t("Terminals open in it are closed too.") : ""), isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), titleVisibility: .visible) {
+                Button(Tr.t("Delete thread"), role: .destructive) { if let t = deleting { Task { await client.threadAct(t.id, "delete", deleted: deleted) } } }
                 Button(Tr.t("Keep it"), role: .cancel) {}
             }
     }
@@ -83,10 +83,11 @@ struct DataSearchResults: View {
     let open: (String) -> Void
     var openAt: (DThreadAt) -> Void = { _ in }
     @State private var result: DSearch?
+    @State private var answeredQuery: String?
     var body: some View {
         List {
             if let r = result {
-                if r.threads.isEmpty && r.projects.isEmpty && r.messages.isEmpty { Text(Tr.ios_search_none(query: query)).dmono(12).foregroundStyle(BackplaneDesign.dim).padding(12).dataRow() }
+                if answeredQuery == query, r.threads.isEmpty && r.projects.isEmpty && r.messages.isEmpty { Text(Tr.ios_search_none(query: query)).dmono(12).foregroundStyle(BackplaneDesign.dim).padding(12).dataRow() }
                 ForEach(r.projects) { p in Label { Text(p.title).dmono(13) } icon: { Image(systemName: "folder").foregroundStyle(BackplaneDesign.ok) }.padding(.horizontal, 12).frame(minHeight: 40).dataRow().accessibilityIdentifier("data.search.project." + p.id) }
                 ForEach(r.threads.filter { !$0.history }) { t in Button { open(t.id) } label: { DataThreadRow(thread: t) }.buttonStyle(.plain).dataRow().accessibilityIdentifier("data.search.thread." + t.id) }
                 // the old Scratch chats the search found, under their group's name (feature history)
@@ -104,7 +105,11 @@ struct DataSearchResults: View {
         .task(id: query) {
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled else { return }
-            result = await client.search(query)
+            let requested = query
+            let page = await client.search(requested)
+            guard ConnectLifecycle.acceptsSearch(requested, current: query, cancelled: Task.isCancelled) else { return }
+            answeredQuery = requested
+            result = page
         }
     }
 }
@@ -146,6 +151,15 @@ struct DataPickerSheet: View {
             if let thread { do { try await client.pick(thread, action: s.action, value: c.value) } catch { self.error = error.localizedDescription; return } }
             else { choice.set(s.action, c.value) }
             await load()
+        }
+    }
+    /// The agent whose models are listed, and the star beside one of them: the hub's own favorites, the ones the desktop shows and a hold on the composer's model lists.
+    private var provider: String { picker?.sections.first { $0.action == "provider" }?.choices.first { $0.on }?.value ?? "" }
+    private func star(_ c: DChoice) -> DStar? {
+        guard let stars = picker?.favorites, !provider.isEmpty, !c.value.isEmpty else { return nil }
+        let p = provider, on = stars.contains { $0.provider == p && $0.model == c.value }
+        return DStar(on: on, id: p + "/" + c.value) {
+            Task { do { try await client.star(provider: p, model: c.value, on: !on) } catch { self.error = error.localizedDescription; return }; await load() }
         }
     }
     var body: some View {
@@ -198,6 +212,7 @@ struct DataPickerSheet: View {
                                 return baseLabel
                             }()
                             let modelId = s.action == "model" ? (split.count > 1 ? split[1] : (c.value != baseLabel ? c.value : "")) : ""
+                            HStack(spacing: 0) {
                             Button { press(s, c) } label: {
                                 HStack(spacing: 10) {
                                     if s.action == "provider" { ProviderMark(provider: c.value, size: 18) }
@@ -213,6 +228,8 @@ struct DataPickerSheet: View {
                                 }.padding(.horizontal, 16).padding(.vertical, 8).frame(minHeight: 48).contentShape(Rectangle())
                             }
                             .buttonStyle(.plain).disabled(!c.ok).accessibilityAddTraits(c.on ? .isSelected : []).accessibilityIdentifier("data.pick." + s.action + "." + c.value)
+                            if s.action == "model" { star(c) }
+                            }
                         }
                     }
                 }.padding(.bottom, 16)
@@ -221,6 +238,20 @@ struct DataPickerSheet: View {
         .background(BackplaneDesign.panel)
         .presentationDetents([.large]).presentationDragIndicator(.visible).dataSheet()
         .task { await load() }
+    }
+}
+
+/// A model row's star: one of the favorites, or not.
+private struct DStar: View {
+    let on: Bool
+    let id: String
+    let press: () -> Void
+    var body: some View {
+        Button(action: press) {
+            Image(systemName: on ? "star.fill" : "star").font(.system(size: 15)).foregroundStyle(on ? BackplaneDesign.accent : BackplaneDesign.faint)
+                .frame(width: 48, height: 48).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).accessibilityLabel(Tr.k(on ? "gpui.picker.favorite.remove" : "gpui.picker.favorite.add")).accessibilityIdentifier("data.star." + id)
     }
 }
 
@@ -383,7 +414,9 @@ struct DataRoomView: View {
     let room: DRoom
     @Environment(\.scenePhase) private var phase
     @State private var posts: [DPost] = []
+    @State private var selecting: String?   // Select text, pressed on this post
     @State private var deleting: DPost?   // Delete post (feature `delete`), pressed: its confirm is up
+    private func selects(_ id: String) -> Binding<Bool> { Binding(get: { selecting == id }, set: { if $0 { selecting = id } else if selecting == id { selecting = nil } }) }
     private var refresh: RoomRefresh? {
         RoomRefresh.token(
             room: room.id,
@@ -403,7 +436,7 @@ struct DataRoomView: View {
                                 HStack {
                                     Spacer(minLength: 32)
                                     VStack(alignment: .trailing, spacing: 3) {
-                                        DataMarkdown(text: p.text, entry: p.id, images: p.images, copy: Copyable.list(p.copy, hubHasCopy: client.has("copy")), allowRelativePaths: false, fillWidth: false)
+                                        DataMarkdown(text: p.text, entry: p.id, images: p.images, copy: Copyable.list(p.copy, hubHasCopy: client.has("copy")), allowRelativePaths: false, fillWidth: false, links: p.links, selecting: selects(p.id))
                                             .padding(.horizontal, 10).padding(.vertical, 8)
                                             .dbox(fill: BackplaneDesign.raised, radius: DRadius.card)
                                         if p.at > 0 { Text(dAgo(Swarm.ms(p.at))).dmono(10).foregroundStyle(BackplaneDesign.faint).dChromeCap() }
@@ -416,22 +449,22 @@ struct DataRoomView: View {
                                         Spacer(minLength: 0)
                                         if p.at > 0 { Text(dAgo(Swarm.ms(p.at))).dmono(10).foregroundStyle(BackplaneDesign.faint) }
                                     }
-                                    DataMarkdown(text: p.text, entry: p.id, images: p.images, copy: Copyable.list(p.copy, hubHasCopy: client.has("copy")), allowRelativePaths: false)
+                                    DataMarkdown(text: p.text, entry: p.id, images: p.images, copy: Copyable.list(p.copy, hubHasCopy: client.has("copy")), allowRelativePaths: false, links: p.links, selecting: selects(p.id))
                                 }.frame(maxWidth: .infinity, alignment: .leading)
                             }
                         }.contentShape(Rectangle())
-                        // long-press: Copy, and Delete on the person's and the bots' posts of this hub's rooms
-                        .contextMenu {
-                            if !p.text.isEmpty { Button(Tr.t("Copy"), systemImage: "doc.on.doc") { UIPasteboard.general.string = p.text } }
+                        // long-press: Copy, Select text, and Delete on the person's and the bots' posts of this hub's rooms
+                        .contextMenu { if selecting != p.id {
+                            if !p.text.isEmpty { Button(Tr.t("Copy"), systemImage: "doc.on.doc") { UIPasteboard.general.string = p.text }; DSelectButton(on: selects(p.id)) }
                             if client.has("delete"), MessageDelete.post(room: room.id, id: p.id, from: p.from) { Button(Tr.t("Delete"), systemImage: "trash", role: .destructive) { deleting = p }.accessibilityIdentifier("data.room.post.delete") }
-                        }
+                        } }
                         .accessibilityElement(children: .contain).accessibilityIdentifier("data.room.post")
                     }
                 }.padding()
             }.id(room.id)
             DLine()
-            RoomComposer(client: client, room: room.id, hint: Tr.ios_room_post_to(room: room.name), tag: "room") { text, images in
-                try await client.roomPost(room.id, text, images: images)
+            RoomComposer(client: client, room: room.id, hint: Tr.ios_room_post_to(room: room.name), tag: "room") { post in
+                try await client.roomPost(room.id, post)
             }.id(room.id)
         }
         .background(BackplaneDesign.background)
@@ -447,6 +480,7 @@ struct DataRoomView: View {
                 let outcome = await client.roomPosts(refresh.room)
                 guard !Task.isCancelled, refresh == self.refresh else { return }
                 posts = RoomRefresh.apply(existing: posts, outcome: outcome, started: refresh, current: self.refresh)
+                if case .posts(let page) = outcome { client.roomPosting(refresh.room).seen(page.map(\.id)) }
                 if case .deleted = outcome { return }
                 try? await Task.sleep(for: .seconds(2.5))
             }
@@ -523,6 +557,7 @@ struct DataFindInThread: View {
     let go: (String) -> Void
     @State private var q = ""
     @State private var hits: [DHit]?
+    @State private var answeredQuery: String?
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         NavigationStack {
@@ -530,7 +565,7 @@ struct DataFindInThread: View {
                 TextField(Tr.t("Words said in this thread"), text: $q).dmono(13).textInputAutocapitalization(.never).autocorrectionDisabled()
                     .padding(.horizontal, 10).frame(height: 40).dbox().padding(12).accessibilityIdentifier("data.find.field")
                 if let h = hits {
-                    if h.isEmpty { Text(Tr.ios_find_none(query: q.trimmingCharacters(in: .whitespaces))).dmono(12).foregroundStyle(BackplaneDesign.dim).padding(14) }
+                    if answeredQuery == q, h.isEmpty { Text(Tr.ios_find_none(query: q.trimmingCharacters(in: .whitespaces))).dmono(12).foregroundStyle(BackplaneDesign.dim).padding(14) }
                     List(h) { x in
                         Button { go(x.msg) } label: {
                             VStack(alignment: .leading, spacing: 4) {
@@ -546,10 +581,13 @@ struct DataFindInThread: View {
             .navigationTitle(Tr.t("Search in thread")).navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button(Tr.t("Done")) { dismiss() } } }
             .task(id: q) {
-                let w = q.trimmingCharacters(in: .whitespaces)
+                let requested = q, w = q.trimmingCharacters(in: .whitespaces)
                 if w.isEmpty { hits = nil; return }
                 try? await Task.sleep(for: .milliseconds(250)); if Task.isCancelled { return }
-                hits = await client.searchIn(thread, w)
+                let page = await client.searchIn(thread, w)
+                guard ConnectLifecycle.acceptsSearch(requested, current: q, cancelled: Task.isCancelled) else { return }
+                answeredQuery = requested
+                hits = page
             }
         }
     }

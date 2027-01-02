@@ -3,13 +3,20 @@
 // Shares the hub's live `term.*` session state with the right-side Terminal pane and supports
 // one-click handoff ("Side pane") to dock the same session on the right.
 
+import { copyText } from "../copy-text";
+import { restCaret } from "./terminal-caret";
+import { ReadPlace } from "./terminal-place";
+import { termKeys } from "./terminal-keys";
 import { Terminal } from "../../vendor/xterm/xterm.js";
 import { FitAddon } from "../../vendor/xterm/addon-fit.js";
 import type { HubClient } from "../ws";
+import { NO_LINE, SHELL_ENDED, TerminalNotice } from "./terminal-line";
 import {
+  HeldOutput,
   formatTermState,
   inlineTermRows,
   isTermLive,
+  shellOver,
   TERM_FOCUS_EVENT,
   termStateTone,
   type PendingTermFocus,
@@ -281,6 +288,11 @@ export function mountInlineTerminalCard(
   const fitAddon = new FitAddon();
   term.loadAddon(fitAddon);
   term.open(host);
+  const stopCaret = restCaret(host);
+  const place = new ReadPlace(term);
+  const notice = new TerminalNotice(host, term);
+  const keys = termKeys(card, host, term);
+  card.append(keys.el);
   Object.assign(host, { bpWrappedRow: (row: number) => !!term.buffer.active.getLine(term.buffer.active.viewportY + row)?.isWrapped });
 
   // Shift+Esc returns focus to composer, matching GPUI `term.rs`.
@@ -307,6 +319,7 @@ export function mountInlineTerminalCard(
 
   function syncFit(): void {
     if (!alive) return;
+    place.hold();
     try {
       fitAddon.fit();
     } catch {
@@ -335,15 +348,17 @@ export function mountInlineTerminalCard(
 
   const dataDisp = term.onData((data: string) => {
     if (!alive || !ready || !data || !isTermLive(stateStr)) return;
-    void opts.hub.rpc("term.write", { key: opts.key, b: encodeBase64Utf8(data) }).catch(() => {});
+    place.drop();
+    void opts.hub.rpc("term.write", { key: opts.key, b: encodeBase64Utf8(keys.typed(data)) }).catch(() => {});
   });
 
+  const held = new HeldOutput();
   const unsub = opts.hub.onFrame((f) => {
     if (!alive || !ready || f.t !== "d" || f.k !== "term") return;
     if (f.key !== opts.key) return;
-    if (f.reset) term.reset();
+    if (f.reset) { place.hold(); term.reset(); }
     if (typeof f.b === "string" && f.b.length > 0) {
-      term.write(decodeBase64Bytes(f.b));
+      term.write(held.fresh(f, decodeBase64Bytes(f.b)), f.reset ? () => place.back() : undefined);
     }
     if (typeof f.state === "string" && f.state) {
       applyState(f.state);
@@ -353,7 +368,7 @@ export function mountInlineTerminalCard(
   copyBtn.addEventListener("click", () => {
     const text = term.hasSelection?.() ? (term.getSelection?.() ?? "") : readBufferText(term);
     if (!text) return;
-    void navigator.clipboard?.writeText(text).then(
+    void copyText(text).then(
       () => {
         if (!alive) return;
         copyBtn.textContent = "Copied";
@@ -389,16 +404,25 @@ export function mountInlineTerminalCard(
     opts.onPopOut?.(opts.key, opts.title || opts.key);
   });
 
-  // Watch the session and replay its snapshot.
-  void opts.hub
-    .rpc<{ b?: string; state?: string }>("term.watch", { key: opts.key })
+  // Watch the session and replay its snapshot; again after the page was without a connection, as the hub then no longer sends to it.
+  // `refused`: the first watch failed for another reason than that the shell is over; the next connection tries again.
+  let watching = 0, away = false, refused = false, shown = false;
+  const watch = (): void => {
+    const nth = ++watching, again = nth > 1;
+    void opts.hub
+    .rpc<{ b?: string; g?: unknown; o?: unknown; state?: string }>("term.watch", { key: opts.key })
     .then((snap) => {
-      if (!alive) return;
+      if (!alive || nth !== watching) return;
       ready = true;
+      if (refused) { refused = false; applyState("running"); }
+      if (shown && shellOver(snap)) notice.show(SHELL_ENDED);
+      else notice.hide();
+      shown = true;
       term.reset();
       if (typeof snap?.b === "string" && snap.b.length > 0) {
         term.write(decodeBase64Bytes(snap.b));
       }
+      held.snapshot(snap ?? {});
       if (typeof snap?.state === "string" && snap.state) {
         applyState(snap.state);
       }
@@ -407,10 +431,36 @@ export function mountInlineTerminalCard(
       scheduleFit();
     })
     .catch((err) => {
-      if (!alive) return;
+      if (!alive || nth !== watching) return;
       const msg = err instanceof Error ? err.message : String(err);
-      if (msg) applyState(msg);
+      const over = err instanceof Error && shellOver(err);
+      if (over && shown) {
+        applyState("ended");
+        notice.show(SHELL_ENDED);
+      } else if (again && !over) window.setTimeout(() => { if (alive && nth === watching) watch(); }, 2_000);
+      else {
+        refused = !over;
+        notice.hide();
+        if (msg) applyState(msg);
+      }
     });
+  };
+  const lineLost = (): void => {
+    away = true;
+    ready = false;
+    watching++;
+    notice.show(NO_LINE);
+  };
+  if (isTermLive(stateStr) && opts.hub.getState() !== "connected") lineLost();
+  else watch();
+  const stateOff = opts.hub.onState((state) => {
+    if (!alive || !(isTermLive(stateStr) || refused)) return;
+    if (state === "connected") {
+      if (away) { away = false; watch(); }
+      return;
+    }
+    if (!away) lineLost();
+  });
 
   return {
     setTheme(light: boolean) {
@@ -430,7 +480,10 @@ export function mountInlineTerminalCard(
       if (copyTimer) window.clearTimeout(copyTimer);
       resizeObs.disconnect();
       dataDisp.dispose();
+      keys.destroy();
       unsub();
+      stateOff();
+      stopCaret();
       term.dispose();
       if (!handedOff) {
         void opts.hub.rpc("term.unwatch", { key: opts.key }).catch(() => {});

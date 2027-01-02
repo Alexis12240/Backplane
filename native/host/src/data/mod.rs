@@ -15,20 +15,24 @@ pub mod webpolicy;
 pub mod layout;
 pub mod machines;
 mod previews;
+mod previewtext;
+pub(crate) mod previewfile;
 pub(crate) use asks::AskIndex;
+pub(crate) use previewtext::{reply_body, shown_text};
+use previewtext::{clip, message_preview};
 use crate::hub::{Conn, Hub, Out};
 use crate::wire;
 use anyhow::Result;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::{borrow::Cow, collections::{HashMap, HashSet, VecDeque}, sync::{Arc, Mutex}, time::Duration};
+use std::{collections::{HashMap, HashSet, VecDeque}, sync::{Arc, Mutex}, time::Duration};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message};
 
 pub const PROTO: &str = "data/1";
 /// What this hub does beyond the base of data/1; a hub from before an addition does not list it (the app can warn instead of sending what would be dropped).
-pub const FEATURES: &[&str] = &["images", "actions", "search", "models", "mentions", "bots", "notify", "viewers", "files", "browser", "browserTabs", "diff", "review", "codereview", "fold", "picker", "voice", "order", "layers", "onboard", "push", "settled", "commands", "work", "star", "accounts", "accounts.usage", "machines", "history", "terms", "links", "devices", "queue", "buy", "status", "subview", "find", "notifysettings", "ring", "hubOffer", "swarm", "sections", "telemetryNotice", "mcpsettings", "skillsettings", "fabprofile", "plan", "mgmt", "replyImages", "cats", "projectcard", "termChat", "copy", "reviewmode", "rail", "gerbers", "follow", "browserstart", "restarting", "fileLinks", "layout", "clone", "reply", "deflate", "open", "shell", "home", "fork", "blobs", "keptChunks", "threadContext", "noProvider", "projecthome", "ringnotes", "chats", "solidcraftWeb", "delete", "rail.project", "skillrefs", "look", "presence", "fleet", "tasks", "approvalcards", "memconflicts", "secondmachine", "seqDelta", "machineTerminal", "orderCancel", "voiceAttachments", "streamer", "sandbox", "glance", "widgets", "paras", "attachPictures", "startOnce"];
+pub const FEATURES: &[&str] = &["images", "actions", "search", "models", "mentions", "bots", "notify", "viewers", "files", "browser", "browserTabs", "diff", "review", "codereview", "fold", "picker", "voice", "order", "layers", "onboard", "push", "settled", "commands", "work", "star", "accounts", "accounts.usage", "machines", "history", "terms", "links", "devices", "queue", "buy", "status", "subview", "find", "notifysettings", "ring", "hubOffer", "swarm", "sections", "telemetryNotice", "mcpsettings", "skillsettings", "fabprofile", "plan", "mgmt", "replyImages", "cats", "projectcard", "termChat", "copy", "reviewmode", "rail", "gerbers", "follow", "browserstart", "restarting", "fileLinks", "layout", "clone", "reply", "deflate", "open", "shell", "home", "fork", "blobs", "keptChunks", "threadContext", "noProvider", "projecthome", "ringnotes", "chats", "solidcraftWeb", "delete", "rail.project", "skillrefs", "look", "presence", "fleet", "tasks", "approvalcards", "memconflicts", "secondmachine", "seqDelta", "machineTerminal", "orderCancel", "voiceAttachments", "streamer", "sandbox", "glance", "widgets", "paras", "attachPictures", "startOnce", "spawnAttachments", "deleteTerms", "boxSelect", "agentActivity", "textMarks"];
 /// The second-machine prompt as a client draws it (the object the desktop view carries as `shown.secondMachinePrompt`), null when there is
 /// none: no bot, or no machine waiting for the person's yes or not-now.
 async fn second_machine_prompt(hub: &Arc<Hub>) -> Value {
@@ -64,13 +68,11 @@ fn memory_conflicts_snapshot(
     });
     json!({"memoryConflictUid": uid, "memoryConflicts": cards})
 }
-const PREVIEW: usize = 140;
 const ASK_SCAN: usize = 4000;
 
 fn now_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64) }
 /// Event times are seconds (older logs) or milliseconds.
 pub(super) fn ms(at: u64) -> u64 { if at < 100_000_000_000 { at * 1000 } else { at } }
-fn clip(s: &str, n: usize) -> String { let t: String = s.chars().take(n).collect(); t.replace('\n', " ") }
 fn s<'a>(v: &'a Value, k: &str) -> &'a str { v.get(k).and_then(Value::as_str).unwrap_or("") }
 fn changed_fleet_update(info: &Value, sent: &mut String) -> Option<Value> {
     let raw = s(info, "fleet.update");
@@ -85,7 +87,9 @@ pub(crate) fn no_provider_err(why: &str) -> Value {
     json!({"message": why, "errorCode": crate::settings::provider_notice::SEND_GUARD_CODE})
 }
 pub(crate) fn err_from_rpc(r: &Value) -> Value {
-    let msg = r["error"].as_str().map(str::to_string).unwrap_or_else(|| r["error"].to_string());
+    // (the apps show it as it is: never "null", an object's JSON or an empty banner)
+    let e = &r["error"];
+    let msg = e.as_str().or_else(|| e["message"].as_str()).map(str::trim).filter(|m| !m.is_empty()).unwrap_or("That did not work, and no reason was given.");
     if r.get("errorCode").is_some() || r.get("machine").is_some() || r.get("thread").is_some() {
         let mut obj = json!({"message": msg});
         if let Some(c) = r.get("errorCode") { obj["errorCode"] = c.clone(); }
@@ -270,22 +274,61 @@ impl ThreadSnap {
         let preview_snap = if preview.is_none() { Some(m.preview_snap(id)) } else { None };
         Some(Self { meta: t.clone(), tip, preview, preview_snap })
     }
-    pub(super) fn capture_many<'a>(store_path: &std::path::Path, m: &crate::model::Model, ids: impl IntoIterator<Item = &'a str>) -> HashMap<String, Self> {
+    /// Snapshots cached `(tip, preview)` entries for `ids` under a single `PREVIEWS` lock
+    /// BEFORE acquiring `model.read`, reusing one `(PathBuf, String)` lookup key.
+    pub(super) fn snapshot_previews<'a>(
+        store_path: &std::path::Path,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<String, ((usize, u32, usize, u32), String)> {
         let mut out = HashMap::new();
+        let mut key = (store_path.to_path_buf(), String::new());
+        let kept = PREVIEWS.lock().unwrap();
+        if kept.is_empty() {
+            return out;
+        }
         for id in ids {
-            if !out.contains_key(id) {
-                if let Some(s) = Self::capture(store_path, m, id) {
-                    out.insert(id.to_string(), s);
-                }
+            if out.contains_key(id) { continue }
+            key.1.clear();
+            key.1.push_str(id);
+            if let Some(entry) = kept.get(&key) {
+                out.insert(id.to_string(), entry.clone());
             }
         }
         out
     }
-}
-/// Search also returns thread rows. A reply there previews its own body.
-fn message_preview(r: &crate::model::Row) -> String {
-    let body = reply_body(r.role == "user", &r.text).unwrap_or(&r.text);
-    clip(&shown_text(body), PREVIEW)
+    /// Captures thread snapshots under `model.read` into `out` using pre-snapshotted `cached_previews`
+    /// with ZERO `PREVIEWS` locking and ZERO `PathBuf` allocations.
+    pub(super) fn capture_many_with_previews_into<'a>(
+        m: &crate::model::Model,
+        ids: impl IntoIterator<Item = &'a str>,
+        cached_previews: &HashMap<String, ((usize, u32, usize, u32), String)>,
+        out: &mut HashMap<String, Self>,
+    ) {
+        for id in ids {
+            if out.contains_key(id) { continue }
+            let Some(t) = m.threads.get(id).filter(|t| !t.deleted) else { continue };
+            let tip = m.tip(id);
+            let preview = cached_previews.get(id).filter(|(t0, _)| *t0 == tip).map(|(_, p)| p.clone());
+            let preview_snap = if preview.is_none() { Some(m.preview_snap(id)) } else { None };
+            out.insert(id.to_string(), Self { meta: t.clone(), tip, preview, preview_snap });
+        }
+    }
+    /// Captures thread snapshots under `model.read` using pre-snapshotted `cached_previews`
+    /// with ZERO `PREVIEWS` locking and ZERO `PathBuf` allocations.
+    pub(super) fn capture_many_with_previews<'a>(
+        m: &crate::model::Model,
+        ids: impl IntoIterator<Item = &'a str>,
+        cached_previews: &HashMap<String, ((usize, u32, usize, u32), String)>,
+    ) -> HashMap<String, Self> {
+        let mut out = HashMap::new();
+        Self::capture_many_with_previews_into(m, ids, cached_previews, &mut out);
+        out
+    }
+    pub(super) fn capture_many<'a>(store_path: &std::path::Path, m: &crate::model::Model, ids: impl IntoIterator<Item = &'a str>) -> HashMap<String, Self> {
+        let id_list: Vec<&'a str> = ids.into_iter().collect();
+        let cached = Self::snapshot_previews(store_path, id_list.iter().copied());
+        Self::capture_many_with_previews(m, id_list, &cached)
+    }
 }
 fn preview_from_snap(hub: &Hub, id: &str, snap: &ThreadSnap) -> String {
     if let Some(p) = &snap.preview { return p.clone() }
@@ -344,43 +387,68 @@ pub(super) struct ThreadRowBatch {
 }
 
 impl ThreadRowBatch {
-    /// Reads per-thread policy/signal/combo state for all local `ids` under one state lock pass.
+    /// Reads per-thread policy/signal/combo state for all local `ids` in bounded `state.read` chunks
+    /// (at most 256 IDs per lock hold so large `shell.sync` / `threads.list` batches never starve `state.write`).
     pub(super) fn build(hub: &Hub, ids: &[String]) -> Self {
+        Self::build_chunks(hub, ids.len(), ids.chunks(256))
+    }
+
+    fn build_chunks<'a>(hub: &Hub, count: usize, chunks: impl Iterator<Item = &'a [String]>) -> Self {
         let models_info = Some(crate::settings::models::info_value());
-        if ids.is_empty() {
+        if count == 0 {
             return Self { rows: HashMap::new(), models_info };
         }
-        let now_s = crate::hub::now_ms() / 1000;
-        let build_st = |st: &crate::state::State| {
-            let mut combo = crate::present::keys::ComboCache::new(st, now_s);
-            let mut rows = HashMap::with_capacity(ids.len());
-            for id in ids {
-                if rows.contains_key(id) { continue }
-                let t_opt = st.threads.get(id);
-                let (pinned, settled, settled_at) = t_opt.map(shelf_flags).unwrap_or((false, false, 0));
-                let model = t_opt.map_or(String::new(), |t| t.model.clone());
-                let effort = st.settings.get(&format!("effort.{id}")).cloned().unwrap_or_default();
-                let runtime = st.runtime.get(id).cloned().unwrap_or_default();
-                let plan_mode = crate::present::keys::plan_mode(st, id);
-                let combo_v = combo.combo_for(st, id);
-                let chip_reset_at = combo_v["resets_at"].as_u64();
-                let combo_short = combo_v["short"].as_str().unwrap_or("").to_string();
-                let status = t_opt.map_or("", |t| crate::signal::display_name_of_thread(st, crate::signal::of_thread_ref(st, id, t), id, t)).to_string();
-                let pin_order = if pinned { crate::sidebar::pin_place(st, id) } else { 0 };
-                let swarm = st.swarm_of.get(id).cloned().unwrap_or_default();
-                let speed = st.settings.get(&format!("speed.{id}")).cloned().unwrap_or_default();
-                let parent = st.settings.get(&format!("thread.parent.{id}")).cloned().unwrap_or_default();
-                let fork_of = st.settings.get(&format!("fork.{id}")).cloned().unwrap_or_default();
-                let usage = st.settings.get(&format!("usage.{id}")).cloned().unwrap_or_default();
-                let suggest = crate::present::suggest::shown(st, id).unwrap_or("").to_string();
-                let run_hidden = crate::state::is_mail_run_id(id) || st.run_hidden(id);
-                rows.insert(id.clone(), ThreadRowState { pinned, settled, settled_at, model, effort, runtime, plan_mode, combo_short, chip_reset_at, status, pin_order, swarm, speed, parent, fork_of, usage, suggest, run_hidden });
-            }
-            rows
+        let Some(policy) = crate::statehost::policy_for(hub) else {
+            return Self { rows: HashMap::new(), models_info };
         };
-        let rows = crate::statehost::policy_for(hub)
-            .and_then(|p| p.with_state(build_st))
-            .unwrap_or_default();
+        let now_s = crate::hub::now_ms() / 1000;
+        let mut rows = HashMap::with_capacity(count);
+        let mut kbuf = String::with_capacity(64);
+        let (mut saw_on, mut saw_off) = (false, false);
+        for chunk in chunks {
+            let filled = policy.with_state(|st| {
+                let mut combo = crate::present::keys::ComboCache::new(st, now_s);
+                let suggest_enabled = crate::present::suggest::on(
+                    st.settings.get(crate::present::suggest::ON).map(String::as_str).unwrap_or(""),
+                );
+                if suggest_enabled { saw_on = true } else { saw_off = true }
+                let get_prefixed = |prefix: &str, id: &str, kbuf: &mut String| -> String {
+                    kbuf.clear();
+                    kbuf.push_str(prefix);
+                    kbuf.push_str(id);
+                    st.settings.get(kbuf.as_str()).cloned().unwrap_or_default()
+                };
+                for id in chunk {
+                    if rows.contains_key(id) { continue }
+                    let t_opt = st.threads.get(id);
+                    let (pinned, settled, settled_at) = t_opt.map(shelf_flags).unwrap_or((false, false, 0));
+                    let model = t_opt.map_or(String::new(), |t| t.model.clone());
+                    let effort = get_prefixed("effort.", id, &mut kbuf);
+                    let runtime = st.runtime.get(id).cloned().unwrap_or_default();
+                    let plan_mode = crate::present::keys::plan_mode_with_buf(st, id, &mut kbuf);
+                    let (combo_short, chip_reset_at) = combo.short_and_reset_for(st, id, &mut kbuf);
+                    let status = t_opt.map_or("", |t| crate::signal::display_name_of_thread(st, crate::signal::of_thread_ref(st, id, t), id, t)).to_string();
+                    let pin_order = if pinned { crate::sidebar::pin_place(st, id) } else { 0 };
+                    let swarm = st.swarm_of.get(id).cloned().unwrap_or_default();
+                    let speed = get_prefixed("speed.", id, &mut kbuf);
+                    let parent = get_prefixed("thread.parent.", id, &mut kbuf);
+                    let fork_of = get_prefixed("fork.", id, &mut kbuf);
+                    let usage = get_prefixed("usage.", id, &mut kbuf);
+                    let suggest = crate::present::suggest::shown_with_buf(st, id, suggest_enabled, &mut kbuf).unwrap_or("").to_string();
+                    let run_hidden = crate::state::is_mail_run_id(id) || st.run_hidden(id);
+                    rows.insert(id.clone(), ThreadRowState { pinned, settled, settled_at, model, effort, runtime, plan_mode, combo_short, chip_reset_at, status, pin_order, swarm, speed, parent, fork_of, usage, suggest, run_hidden });
+                }
+            });
+            if filled.is_none() {
+                rows.clear();
+                break;
+            }
+        }
+        // The switch applies to the whole reply. If it changed during the read,
+        // omit suggestions until the next list, without extending the state lock.
+        if saw_on && saw_off {
+            for row in rows.values_mut() { row.suggest.clear() }
+        }
         Self { rows, models_info }
     }
 
@@ -402,7 +470,7 @@ pub(super) fn thread_json_batched_from_snap(hub: &Hub, id: &str, snap: &ThreadSn
     let runtime = st.map_or("", |s| s.runtime.as_str());
     let chip = st.map(|s| s.combo_short.as_str()).filter(|c| !c.is_empty()).map(str::to_string).unwrap_or_else(|| ext::chip(&t.provider, &model, effort));
     let mut row = json!({"id":id,"project":t.project,"title":t.title,"state":state,"updatedAt":ms(t.activity.max(t.created)),"pinned":pinned,"pinOrder":st.map_or(0, |s| s.pin_order),"settled":settled,"settledAt":settled_at,"archived":t.archived,
-        "provider":t.provider,"model":model,"effort":effort,"speed":st.map_or("", |s| s.speed.as_str()),"runtime":runtime,"chip":chip,"preview":preview,"waiting":waiting,"status":st.map_or("", |s| s.status.as_str()),"parent":st.map_or("", |s| s.parent.as_str()),"history":t.project == crate::sidebar::SCRATCH,"chat":t.project == crate::sidebar::CHATS,"swarm":st.map_or("", |s| s.swarm.as_str()),
+        "provider":t.provider,"model":model,"effort":effort,"speed":st.map_or("", |s| s.speed.as_str()),"runtime":runtime,"chip":chip,"preview":preview,"waiting":waiting,"status":st.map_or("", |s| s.status.as_str()),"parent":st.map_or("", |s| s.parent.as_str()),"history":t.project == crate::sidebar::SCRATCH,"bot":crate::bots::own::owner(&t.project).unwrap_or_default(),"chat":t.project == crate::sidebar::CHATS,"swarm":st.map_or("", |s| s.swarm.as_str()),
         "memory":crate::bots::recall::progress::shown(&hub.cfg.home, id).unwrap_or(Value::Null)});
     if let Some(at) = st.and_then(|s| s.chip_reset_at) { row["chipResetAt"] = json!(at) }
     if let Some(pm) = st.map(|s| &s.plan_mode) {
@@ -455,7 +523,7 @@ pub(super) fn thread_json_from_snap(hub: &Hub, id: &str, snap: &ThreadSnap, asks
     // the picker's title says it all)
     let chip = if !s.combo_short.is_empty() { s.combo_short } else { ext::chip(&t.provider, &model, &s.effort) };
     let mut row = json!({"id":id,"project":t.project,"title":t.title,"state":state,"updatedAt":ms(t.activity.max(t.created)),"pinned":s.pinned,"pinOrder":s.pin_order,"settled":s.settled,"settledAt":s.settled_at,"archived":t.archived,
-        "provider":t.provider,"model":model,"effort":s.effort,"speed":s.speed,"runtime":s.runtime,"chip":chip,"preview":preview,"waiting":waiting,"status":s.status,"parent":s.parent,"history":t.project == crate::sidebar::SCRATCH,"chat":t.project == crate::sidebar::CHATS,"swarm":s.swarm,
+        "provider":t.provider,"model":model,"effort":s.effort,"speed":s.speed,"runtime":s.runtime,"chip":chip,"preview":preview,"waiting":waiting,"status":s.status,"parent":s.parent,"history":t.project == crate::sidebar::SCRATCH,"bot":crate::bots::own::owner(&t.project).unwrap_or_default(),"chat":t.project == crate::sidebar::CHATS,"swarm":s.swarm,
         // infinite context (bots/recall/progress.rs): how far its memory is written, the composer's bar; null for a thread without it
         "memory":crate::bots::recall::progress::shown(&hub.cfg.home, id).unwrap_or(Value::Null)});
     if let Some(at) = s.chip_reset_at { row["chipResetAt"] = json!(at) }
@@ -793,21 +861,8 @@ const LOCAL_PROJ_ROWS_CACHE_CAP: usize = 16;
 static LOCAL_PROJ_ROWS_CACHE: std::sync::LazyLock<Mutex<HashMap<LocalProjRowsKey, (std::time::Instant, Arc<Vec<(String, Value)>>)>>> =
     std::sync::LazyLock::new(Default::default);
 #[cfg(test)]
-static LOCAL_PROJ_ROWS_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-#[cfg(test)]
-static LOCAL_PROJ_ROWS_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-#[cfg(test)]
 pub(crate) fn local_proj_rows_cache_clear() {
     LOCAL_PROJ_ROWS_CACHE.lock().unwrap().clear();
-    LOCAL_PROJ_ROWS_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
-    LOCAL_PROJ_ROWS_MISSES.store(0, std::sync::atomic::Ordering::Relaxed);
-}
-#[cfg(test)]
-pub(crate) fn local_proj_rows_cache_counts() -> (u64, u64) {
-    (
-        LOCAL_PROJ_ROWS_HITS.load(std::sync::atomic::Ordering::Relaxed),
-        LOCAL_PROJ_ROWS_MISSES.load(std::sync::atomic::Ordering::Relaxed),
-    )
 }
 
 /// Cached `build_local_project_rows_with(hub, ..., true)` keyed by `(store_path, local_projects_signature,
@@ -831,14 +886,10 @@ async fn local_project_rows_cached(hub: &Hub, precomputed_local_sig: Option<u64>
         let cache = LOCAL_PROJ_ROWS_CACHE.lock().unwrap();
         if let Some((built_at, rows)) = cache.get(&key) {
             if built_at.elapsed() < FOLDER_GONE_TTL {
-                #[cfg(test)]
-                LOCAL_PROJ_ROWS_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return Arc::clone(rows);
             }
         }
     }
-    #[cfg(test)]
-    LOCAL_PROJ_ROWS_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let projs = { let g = hub.model().await; capture_projects(&g) };
     let asks = open_ask_counts(hub);
     let rows = Arc::new(build_local_project_rows_with(hub, &projs, &asks, true));
@@ -1090,6 +1141,8 @@ fn ask_entry(e: &Value, answered: Option<&str>) -> Value {
                 .unwrap_or_else(|| "Browser".into())
         }
         else if kind == "approval" && tool == "order_quote" { format!("Send these files for a quote?\n{detail}") }
+        // the proposal says itself what it is (settings/proposal.rs `detail`): a client without its card shows these words
+        else if kind == "approval" && tool == crate::settings::proposal::TOOL && !detail.is_empty() { detail.to_string() }
         else if kind == "approval" { if detail.is_empty() { tool.to_string() } else { format!("{tool}: {detail}") } } else { detail.to_string() };
     let oauth_server = tool.strip_prefix("mcp_oauth:");
     let head = if oauth_server.is_some() {
@@ -1134,13 +1187,9 @@ async fn ask_entry_for(hub: &Hub, e: &Value, answered: Option<&str>) -> Value {
         let th = s(e, "thread");
         let from = { hub.model().await.threads.get(th).map(|t| t.title.clone()).unwrap_or_default() };
         let opts = s(e, "options");
-        let keys: Vec<String> = serde_json::from_str::<Value>(opts).ok()
-            .and_then(|v| v["items"].as_array().cloned())
-            .map(|xs| xs.into_iter().filter_map(|i| i["key"].as_str().map(str::to_string)).collect())
-            .unwrap_or_else(|| vec!["fallback.on".into(), "fallback.chain".into()]);
-        let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
-        let stored = hub.settings_batch(&[], &key_refs).await;
-        if let Some(p) = crate::settings::proposal::card_of(opts, &from, &|k| stored.get(k).cloned()) {
+        let named = crate::settings::proposal::Proposal::of_options(opts);
+        let now = crate::settings::proposal::Snapshot::log(hub, &named.keys()).await;
+        if let Some(p) = crate::settings::proposal::card_of(opts, &from, &|k| now.now(k)) {
             entry["ask"]["proposal"] = p;
             entry["ask"]["head"] = json!("Suggested settings");
         }
@@ -1177,7 +1226,7 @@ fn entries_response(thread: Value, out: Vec<Value>, next: Value) -> Value {
     Value::Object(page)
 }
 
-fn far_entries(f: &Arc<dyn crate::api::FarView>, th: &str, p: &Value, bot: bool) -> Result<Value, Value> {
+fn far_entries(hub: &Hub, f: &Arc<dyn crate::api::FarView>, th: &str, p: &Value, bot: bool) -> Result<Value, Value> {
     let before: u64 = s(p, "before").parse().unwrap_or(0);
     // The mirror caches display pages for the desktop, which may include
     // extra drawer children. The raw data/1 cursor still counts each entry.
@@ -1186,21 +1235,32 @@ fn far_entries(f: &Arc<dyn crate::api::FarView>, th: &str, p: &Value, bot: bool)
     let ids: HashSet<u64> = page.ids.iter().take(limit).copied().collect();
     let mut rows: Vec<&crate::model::Row> = page.rows.iter().filter(|r| ids.contains(&r.ord) && r.thread == th).collect();
     rows.sort_by_key(|r| r.ord);
-    let backend = if bot { let o = oldest_ord(&page.rows); backend_of(th, &page.rows, if o > 1 { f.page(th, o, 32).map(|p| p.rows).unwrap_or_default() } else { vec![] }) } else { HashSet::new() };
+    let backend = if bot { backend_of(th, &page.rows, far_older(f, th, &page.rows)) } else { HashSet::new() };
     let mut noise = crate::present::thread::Noise::default();
     let models_cat = std::cell::OnceCell::new();
-    let out: Vec<Value> = rows.iter().filter(|r| noise.shown(r.kind == "msg", &r.role, &r.akind, &r.text)).filter_map(|r| row_entry_hid_with(r, bot, &backend, &models_cat)).collect();
+    let mut out: Vec<Value> = rows.iter().filter(|r| noise.shown(r.kind == "msg", &r.role, &r.akind, &r.text)).filter_map(|r| row_entry_hid_with(r, bot, &backend, &models_cat)).collect();
+    enrich_launched_far(hub, th, &mut out);
     let more = page.below > 0 || page.rows.iter().map(|r| r.ord).collect::<HashSet<_>>().len() > ids.len();
-    let next = if more { rows.first().map(|r| json!(r.ord.to_string())).unwrap_or(Value::Null) } else { Value::Null };
+    // (the oldest the page read, shown or not: what this thread sent into another takes a place on it too)
+    let next = if more { ids.iter().min().map(|o| json!(o.to_string())).unwrap_or(Value::Null) } else { Value::Null };
     let title = rows.iter().find(|r| r.kind == "msg" && r.role == "user").map(|r| clip(&shown_text(&r.text), 60)).unwrap_or_default();
     let thread = json!({"id":th,"project":"","title":title,"state":"idle","updatedAt":rows.last().map_or(0, |r| ms(r.at)),"pinned":false,"settled":false,"settledAt":0,"archived":false,"provider":"","model":"","effort":"","runtime":"","chip":"","preview":"","waiting":0,"parent":"","history":false});
     Ok(entries_response(thread, out, next))
 }
+/// The rows of a mirrored bot's conversation before a page, back to the input its turn began with
+fn far_older(f: &Arc<dyn crate::api::FarView>, th: &str, page: &[crate::model::Row]) -> Vec<crate::model::Row> {
+    let Some(from) = oldest_ent(page).filter(|e| e.ord > 1) else { return vec![] };
+    crate::present::thread::back_to_input(th, from, |e| f.page(th, e.ord as u64, 32).map(|p| p.rows).unwrap_or_default())
+}
+fn oldest_ent(rows: &[crate::model::Row]) -> Option<crate::model::Ent> { rows.iter().min_by_key(|r| r.ord).map(|r| crate::model::Ent { seq: r.seq as u32, ord: r.ord as u32 }) }
 /// Bot.backend over a page: its rows oldest first, and `older` (the rows before it, any order) for the turn the first one was written in.
 fn backend_of(thread: &str, rows: &[crate::model::Row], older: Vec<crate::model::Row>) -> HashSet<String> {
-    let mut old = older; old.retain(|r| r.thread == thread); old.sort_by(|a, b| b.seq.cmp(&a.seq)); let before = crate::present::thread::last_input_backend(&old);
+    let mut old = older; old.retain(|r| r.thread == thread); old.sort_by(|a, b| b.seq.cmp(&a.seq));
+    backend_from(thread, rows, crate::present::thread::turn_of(&old))
+}
+fn backend_from(thread: &str, rows: &[crate::model::Row], before: crate::present::thread::Turnk) -> HashSet<String> {
     let mut rs: Vec<&crate::model::Row> = rows.iter().filter(|r| r.thread == thread).collect(); rs.sort_by_key(|r| r.seq);
-    crate::present::thread::backend_replies(rs.into_iter().map(|r| (r.id.as_str(), r.kind == "msg", r.role.as_str(), r.text.as_str())), before)
+    crate::present::thread::backend_replies(rs.into_iter().map(crate::present::thread::turn_row), before)
 }
 /// The backend replies on the newest page of a local thread (what its chat leaves out: `present::thread::backend_replies`)
 #[cfg(test)]
@@ -1213,9 +1273,8 @@ pub async fn backend_now(hub: &Hub, th: &str) -> HashSet<String> {
     let older = older_picks.and_then(|op| crate::model::Model::hydrate_page(&hub.store, op).ok()).map(|p| p.rows).unwrap_or_default();
     backend_of(th, &page.rows, older)
 }
-fn oldest_ord(rows: &[crate::model::Row]) -> u64 { rows.iter().map(|r| r.ord).min().unwrap_or(0) }
 /// Whether `thread` is a bot's conversation (the uberbot's chat among them), from the hub's state; false before the state is up
-pub fn bot_chat(thread: &str) -> bool { crate::statehost::policies().and_then(|p| p.with_state(|st| st.bot_threads_has(thread))).unwrap_or(false) }
+pub fn bot_chat(thread: &str) -> bool { #[cfg(test)] if tests::BOTS.lock().unwrap().contains(thread) { return true } crate::statehost::policies().and_then(|p| p.with_state(|st| st.bot_threads_has(thread))).unwrap_or(false) }
 /// a linked machine's thread is a bot's conversation there (its mirror's state says)
 pub(crate) fn far_bot(hub: &Hub, th: &str) -> bool { hub.mirrors().shown(|far| machines::holder(far, th).map_or(false, |(_, st)| st.bot_threads_has(th))) }
 /// A person's message on a page, in a push and in the send result. Split one whole leading block
@@ -1256,8 +1315,9 @@ fn row_entry_hid_with(r: &crate::model::Row, bot: bool, backend: &HashSet<String
             with_attached(&mut en, &r.text);
         }
         if crate::present::thread::hidden(bot, &r.id, &r.role, &r.text) || (bot && backend.contains(&r.id)) { en["agentOnly"] = json!(true) }
+        crate::present::reflabel::with_links(&mut en, &r.thread, &mut Default::default());
         if kind == "assistant" {
-            with_images(&mut en, &r.text); with_files(&mut en, &r.text); with_copy(&mut en);
+            with_images(&mut en, &r.text, &r.thread); with_files(&mut en, &r.text, &r.thread); with_copy(&mut en);
             if let Some(mut p) = crate::present::mailpush::card(&r.id, &r.akind, &r.text, r.at) {
                 let acked = crate::statehost::policies().and_then(|pol| pol.with_state(|st| {
                     let all_at: u64 = st.settings.get(&crate::present::mailpush::ack_all_key(&r.thread)).and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -1270,7 +1330,7 @@ fn row_entry_hid_with(r: &crate::model::Row, bot: bool, backend: &HashSet<String
         }
         return Some(en);
     }
-    act_entry(&r.thread, &r.id, &r.role, &r.akind, &r.text, at)
+    act_entry(&r.thread, &r.id, &r.role, &r.akind, if bot { crate::present::thread::steer_said(&r.role, &r.akind, &r.text) } else { &r.text }, at)
 }
 /// An activity as the phones see it, in the desktop's words (present/thread.rs): a tool call by its shown name, a design step by what changed, anything else a note
 /// with its name and tone. A phone folds a run of `tool` and `step` entries (docs/PHONE-DATA.md); the design as it was before an edit is no entry at all.
@@ -1359,7 +1419,6 @@ pub(crate) fn with_copy(en: &mut Value) {
 }
 /// The paths of attached images are told to the agent in the message's text (`[attachment: <path>]` lines, the ones agents/inputs.rs reads as image
 /// blocks; messages from before said `[Attached image: <path>]`, which the agent got as words only); the phone shows the pictures instead.
-fn is_attachment_line(l: &str) -> bool { (l.starts_with("[attachment: ") || l.starts_with("[Attached image: ")) && l.ends_with(']') }
 /// File chips in display order. Search needs just the names, without constructing the wire objects.
 pub(crate) fn file_chips(t: &str) -> impl Iterator<Item = (&str, &str)> {
     let text = if t.contains("[attachment: ") { t } else { "" };
@@ -1379,16 +1438,6 @@ pub(crate) fn attached_files(t: &str) -> Vec<Value> {
     file_chips(t).map(|(name, path)| json!({"name":name,"path":path})).collect()
 }
 fn with_attached(en: &mut Value, raw: &str) { let a = attached_files(raw); if !a.is_empty() { en["attached"] = json!(a) } }
-pub(crate) fn shown_text(t: &str) -> Cow<'_, str> {
-    if !t.contains("[attachment: ") && !t.contains("[Attached image: ") { return Cow::Borrowed(t) }
-    Cow::Owned(t.lines().filter(|l| !is_attachment_line(l.trim())).collect::<Vec<_>>().join("\n").trim_end().to_string())
-}
-/// Only a person's whole leading reply block is transport. Split it before hiding attachment lines, as in user_entry.
-pub(crate) fn reply_body(user: bool, text: &str) -> Option<&str> {
-    if !user { return None }
-    crate::bots::reply::parts(text).map(|(_, _, body)| body)
-}
-
 /// Pages and live updates share the same per-item lookup as desktop.
 fn push_projects(hub: &Hub, entries: &mut [Value]) {
     if !entries.iter().any(|e| e.get("push").is_some()) { return }
@@ -1405,11 +1454,30 @@ fn push_projects(hub: &Hub, entries: &mut [Value]) {
     });
 }
 
+/// Pages one answer holds at most when it reads back to a message.
+const PAGES_BACK: usize = 32;
+/// `thread.entries {before, until}`: the pages before the cursor up to the one that holds the message `until`, as one, so a client that goes to a message
+/// far back does not ask once for every 32 rows. Not there after `PAGES_BACK` pages: these, and the client goes on from `next`.
+async fn entries_back(hub: &Hub, p: &Value) -> Result<Value, Value> {
+    let mut page = entries(hub, p).await?;
+    let until = s(p, "until");
+    if until.is_empty() || s(p, "before").is_empty() { return Ok(page) }
+    let rows = |page: &mut Value| page["entries"].as_array_mut().map(std::mem::take).unwrap_or_default();
+    let mut read = vec![rows(&mut page)];
+    while read.len() < PAGES_BACK && !read[read.len() - 1].iter().any(|e| e["id"] == until) {
+        let Some(next) = page["next"].as_str() else { break };
+        let mut q = p.clone(); q["before"] = json!(next);
+        page = entries(hub, &q).await?;
+        read.push(rows(&mut page));
+    }
+    page["entries"] = json!(read.into_iter().rev().flatten().collect::<Vec<_>>());
+    Ok(page)
+}
 async fn entries(hub: &Hub, p: &Value) -> Result<Value, Value> {
     let th = s(p, "thread");
     // a thread of a linked machine, as this hub mirrors it: its page from the mirror (no asks or live text here)
     if th.contains('~') && !hub.model().await.threads.contains_key(th) { if let Some(f) = hub.far().filter(|f| f.has(th)) {
-        let mut r = far_entries(&f, th, p, far_bot(hub, th))?; let join = with_far(hub, "", |_, un, _| un.far.clone());
+        let mut r = far_entries(hub, &f, th, p, far_bot(hub, th))?; let join = with_far(hub, "", |_, un, _| un.far.clone());
         if let Some(es) = r["entries"].as_array_mut() { push_projects(hub, es); }
         if let Some(t) = thread_row_from_snap(hub, None, th, &HashMap::new(), &join) { r["thread"] = t } // (the mirror knows its title, project and machine)
         if live::asked(p) && s(p, "before").is_empty() { r["paras"] = json!([]) }
@@ -1436,8 +1504,12 @@ async fn entries(hub: &Hub, p: &Value) -> Result<Value, Value> {
     let mut rows: Vec<&crate::model::Row> = page.rows.iter().filter(|r| ids.contains(&r.ord) && r.thread == th).collect();
     rows.sort_by_key(|r| r.ord);
     let backend = if bot {
-        let older_rows = older_picks.and_then(|op| crate::model::Model::hydrate_page(&hub.store, op).ok()).map(|p| p.rows).unwrap_or_default();
-        backend_of(th, &page.rows, older_rows)
+        let mut older_rows = older_picks.and_then(|op| crate::model::Model::hydrate_page(&hub.store, op).ok()).map(|p| p.rows).unwrap_or_default();
+        older_rows.retain(|r| r.thread == th);
+        match oldest_ent(&page.rows).filter(|e| e.seq > 1 && !crate::present::thread::names_turn(&older_rows)) {
+            Some(e) => backend_from(th, &page.rows, bot_turn_before(hub, th, e.seq as usize - 1).await),
+            None => backend_of(th, &page.rows, older_rows),
+        }
     } else { HashSet::new() };
     // routine bookkeeping and a warning said again are no entries; the person's message carries its turn's snapshot (`present::thread::Noise`, `restore_points`)
     let mut all: Vec<&crate::model::Row> = page.rows.iter().filter(|r| r.thread == th).collect(); all.sort_by_key(|r| r.ord);
@@ -1454,10 +1526,12 @@ async fn entries(hub: &Hub, p: &Value) -> Result<Value, Value> {
         Some(e) }).collect();
     // older entries exist when the page read more ordinals than it returns (its lookahead) or has rows below it
     let more = page.below > 0 || page.rows.iter().map(|r| r.ord).collect::<HashSet<_>>().len() > ids.len();
-    let next = if more { rows.first().map(|r| json!(r.ord.to_string())).unwrap_or(Value::Null) } else { Value::Null };
+    // (the oldest the page read, shown or not: what this thread sent into another takes a place on it too)
+    let next = if more { ids.iter().min().map(|o| json!(o.to_string())).unwrap_or(Value::Null) } else { Value::Null };
     if before == 0 {
         out.extend(open_asks_for(hub, th).await);
     }
+    enrich_launched(hub, th, &mut out).await;
     push_projects(hub, &mut out);
     let mut resp = entries_response(thread, out, next);
     if let Some((rows, turn)) = paras { resp["paras"] = live::wire(&live::said_in(hub, th, bot, rows).await); resp["turn"] = json!(turn) }
@@ -1522,6 +1596,140 @@ async fn restore_push(hub: &Hub, th: &str, act: &str) -> Option<Value> {
     let mut en = row_entry_hid(r, bot_chat(th), &HashSet::new())?;
     if let Some(a) = attachments_of(hub, r) { en["attachments"] = a }
     en["restore"] = points[&r.id].clone();
+    enrich_launched(hub, th, std::slice::from_mut(&mut en)).await;
+    Some(en)
+}
+
+/// Attach `launched` thread pills onto user/assistant entries of a local thread from `launched.msg.<th_id>/*`.
+async fn enrich_launched(hub: &Hub, th: &str, entries: &mut [Value]) {
+    let keys: Vec<_> = entries.iter()
+        .filter(|e| matches!(e["kind"].as_str(), Some("user" | "assistant")))
+        .filter_map(|e| e["id"].as_str().filter(|id| !id.is_empty()))
+        .map(|id| crate::present::launched::key(th, id))
+        .collect();
+    if keys.is_empty() { return }
+    let exact: Vec<_> = keys.iter().map(String::as_str).collect();
+    let map = hub.settings_batch(&[], &exact).await;
+    if map.is_empty() {
+        return;
+    }
+    let tids = map.values().flat_map(|raw| crate::present::launched::parse_records(raw))
+        .map(|r| r.thread_id).collect();
+    let live = live_launched_names(hub, &tids).await;
+    for en in entries.iter_mut() {
+        if !matches!(en["kind"].as_str(), Some("user" | "assistant")) {
+            continue;
+        }
+        let id = en["id"].as_str().unwrap_or("");
+        if id.is_empty() {
+            continue;
+        }
+        let k = crate::present::launched::key(th, id);
+        let Some(raw) = map.get(&k) else { continue };
+        let text = en["text"].as_str().unwrap_or("");
+        let push_urls = crate::present::launched::push_urls(en.get("push"));
+        let items = crate::present::launched::for_entry(raw, text, &push_urls, |tid| live.get(tid).cloned());
+        if !items.is_empty() {
+            en["launched"] = Value::Array(items);
+        }
+    }
+}
+
+/// Attach `launched` thread pills onto entries of a mirrored far thread from its mirror state.
+fn enrich_launched_far(hub: &Hub, th: &str, entries: &mut [Value]) {
+    if entries.is_empty() || !entries.iter().any(|e| matches!(e["kind"].as_str(), Some("user" | "assistant"))) {
+        return;
+    }
+    hub.mirrors().shown(|far| {
+        let Some((_, st)) = machines::holder(far, th) else { return };
+        for en in entries.iter_mut() {
+            if !matches!(en["kind"].as_str(), Some("user" | "assistant")) {
+                continue;
+            }
+            let id = en["id"].as_str().unwrap_or("");
+            if id.is_empty() {
+                continue;
+            }
+            let k = crate::present::launched::key(th, id);
+            let Some(raw) = st.settings.get(&k) else { continue };
+            let text = en["text"].as_str().unwrap_or("");
+            let push_urls = crate::present::launched::push_urls(en.get("push"));
+            let items = crate::present::launched::for_entry(raw, text, &push_urls, |tid| crate::present::launched::live(st, tid));
+            if !items.is_empty() {
+                en["launched"] = Value::Array(items);
+            }
+        }
+    });
+}
+
+async fn live_launched_names(hub: &Hub, tids: &HashSet<String>) -> HashMap<String, crate::present::launched::Live> {
+    if tids.is_empty() { return HashMap::new() }
+    if let Some(names) = crate::statehost::with_state_of(hub, |st| {
+        tids.iter().filter_map(|id| crate::present::launched::live(st, id).map(|v| (id.clone(), v))).collect()
+    }) {
+        return names;
+    }
+    let m = hub.model().await;
+    tids.iter().filter_map(|id| {
+        let t = m.threads.get(id).filter(|t| !t.deleted)?;
+        let name = m.projects.get(&t.project).map(|p| p.title.clone()).unwrap_or_default();
+        Some((id.clone(), crate::present::launched::Live { title: t.title.clone(), project: t.project.clone(), name }))
+    }).collect()
+}
+
+/// Live entry update when `launched.msg.<th_id>/<msg_id>` is written: re-send the full target entry
+/// with its updated `launched` pills so connected Web/iOS/Android clients update it in place.
+async fn launched_push(hub: &Hub, th: &str, msg_id: &str, raw_val: &str) -> Option<Value> {
+    let bot = bot_chat(th);
+    let mut rows = {
+        let (u_seqs, a_seqs) = {
+            let m = hub.model().await;
+            (m.recent_user_seqs(th), m.recent_assistant_seqs(th))
+        };
+        let mut seqs = Vec::with_capacity(u_seqs.len() + a_seqs.len());
+        seqs.extend(u_seqs);
+        seqs.extend(a_seqs);
+        if !seqs.is_empty() {
+            seqs.sort_unstable();
+            seqs.dedup();
+            let ents: Vec<crate::model::Ent> = seqs
+                .into_iter()
+                .map(|seq| crate::model::Ent { seq, ord: seq })
+                .collect();
+            crate::model::hydrate_rows(&hub.store, &ents, false).unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    };
+    if !rows.iter().any(|r| r.thread == th && r.kind == "msg" && r.id == msg_id) {
+        rows = tail_of(hub, th).await;
+    }
+    let r = rows.iter().rev().find(|r| r.thread == th && r.kind == "msg" && r.id == msg_id)?;
+    let backend = if bot && r.role == "assistant" && !crate::present::thread::told_row(&r.id) && bot_turn_before(hub, th, r.seq as usize - 1).await.backend {
+        HashSet::from([r.id.clone()])
+    } else {
+        HashSet::new()
+    };
+    let mut en = row_entry_hid(r, bot, &backend)?;
+    if en["kind"] == "user" {
+        if let Some(a) = attachments_of(hub, r) {
+            en["attachments"] = a;
+        }
+        let tail = tail_of(hub, th).await;
+        let points = crate::present::thread::restore_points(noise_rows(&tail));
+        if let Some(p) = points.get(&r.id) {
+            en["restore"] = p.clone();
+        }
+    }
+    let recs = crate::present::launched::parse_records(raw_val);
+    let tids = recs.into_iter().map(|r| r.thread_id).collect();
+    let live = live_launched_names(hub, &tids).await;
+    let text = en["text"].as_str().unwrap_or("");
+    let push_urls = crate::present::launched::push_urls(en.get("push"));
+    let items = crate::present::launched::for_entry(raw_val, text, &push_urls, |tid| live.get(tid).cloned());
+    if !items.is_empty() {
+        en["launched"] = Value::Array(items);
+    }
     Some(en)
 }
 /// Desktop uploads use trailing paths instead of a MessageAttached event.
@@ -1598,7 +1806,17 @@ async fn side_act(hub: &Arc<Hub>, c: &mut Conn, a: &str, v: &str, no: &str) -> R
     let Some(pol) = crate::statehost::policy_for(hub) else { return Err(err("state is starting")) };
     let now = crate::hub::now_ms() / 1000;
     let m = hub.mirrors();
-    let sets = m.shown(|far| pol.with_state(|st| crate::present::merged::merged_of(st, far, m, |rows| crate::present::sections::act(st, &rows, a, v, &json!({}), now).map(|x| x.sets)))).flatten().ok_or_else(|| err(no))?;
+    let sets = m.shown(|far| pol.with_state(|st| {
+        if a == "project-fold" {
+            // Match sidebar.sections even if a root is offline or its metadata is still warming.
+            let _roots = crate::mirror::NonblockingRootsGuard::enter();
+            let reg = crate::net::registry::cached_arc();
+            let (_, cm, _) = crate::present::screen::shared_join_and_merged(st, far, m, &reg);
+            crate::present::sections::cached_project_fold(st, &cm, v, now)
+        } else {
+            crate::present::merged::merged_of(st, far, m, |rows| crate::present::sections::act(st, &rows, a, v, &json!({}), now))
+        }
+    })).flatten().ok_or_else(|| err(no))?.sets;
     for (k, val) in sets { rpc(hub, c, "setting.set", json!({"key":k,"value":val})).await?; }
     Ok(())
 }
@@ -1621,6 +1839,12 @@ fn recalled(hub: &Hub, thread: &str, id: &str) -> Option<Value> {
 
 /// What a restart does to `SENT`, for this hub alone.
 #[cfg(test)] fn forget_sent(hub: &Hub) { if let Some((m, _)) = SENT.lock().unwrap().as_mut() { m.retain(|k, _| k.0 != hub.store.path()) } }
+/// Two clients can answer the same question before either sees it close.
+/// Use the send guard in a separate namespace (a thread id contains no NUL).
+pub(crate) async fn answering(hub: &Hub, ask: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    alone(sent_key(hub, "\0ask", ask)).await
+}
+
 /// One send of an id at a time: the same message asked again while the first is still on its way (a new line, an impatient retry) waits here and finds it posted.
 async fn alone(key: SentKey) -> tokio::sync::OwnedMutexGuard<()> {
     static AT_WORK: Mutex<Option<HashMap<SentKey, std::sync::Weak<tokio::sync::Mutex<()>>>>> = Mutex::new(None);
@@ -1653,20 +1877,30 @@ const MAX_ATTACH: usize = 8;
 pub(crate) const MAX_ATTACH_BYTES: usize = 8 << 20;
 pub(crate) fn mime_ok(m: &str) -> bool { matches!(m, "image/jpeg" | "image/png" | "image/webp" | "image/gif" | "image/heic" | "image/heif" | "video/mp4" | "video/quicktime" | "video/webm" | "video/x-m4v" | "video/3gpp") }
 pub(crate) fn mime_of(name: &str) -> &'static str { match name.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() { "jpg" | "jpeg" => "image/jpeg", "png" => "image/png", "webp" => "image/webp", "gif" => "image/gif", "heic" => "image/heic", "heif" => "image/heif", "mp4" => "video/mp4", "mov" => "video/quicktime", "webm" => "video/webm", "m4v" => "video/x-m4v", "3gp" => "video/3gpp", _ => "application/octet-stream" } }
+/// What can be said of a message's images before any is stored: how many, how large, their kinds, and that those named by `key` are all here for `thread`.
+fn attachments_ok(hub: &Hub, thread: &str, xs: &[Value]) -> Result<(), Value> {
+    if xs.len() > MAX_ATTACH { return Err(err(format!("at most {MAX_ATTACH} images in a message"))) }
+    if xs.iter().map(|x| s(x, "data").len()).sum::<usize>() > 36 << 20 { return Err(err("attachments too large for one message")) }
+    if xs.iter().any(|x| x["key"].is_string() && crate::files::waiting::whole(&hub.cfg.home, thread, x).is_none()) { return Err(json!({"message":"a picture has to go up again","errorCode":"attachment.gone"})) }
+    if xs.iter().any(|x| !mime_ok(s(x, "mime"))) { return Err(err("images and videos only: jpeg, png, webp, gif, heic, mp4, mov, webm, m4v")) }
+    Ok(())
+}
+/// What the agent is told of a message with images: its text, then a line for each.
+fn with_image_lines(text: &str, paths: &[String]) -> String {
+    if paths.is_empty() { return String::new() }
+    format!("{}{}{}", text, if text.is_empty() { "" } else { "\n\n" }, paths.iter().map(|p| format!("[attachment: {p}]")).collect::<Vec<_>>().join("\n"))
+}
 /// Stores a message's images under `<home>/attachments/<thread>/` (safe names, 0600) and returns their metadata and paths, and the names of those moved here that
 /// went up before the message did (`{key, name, mime, bytes}` for `data`; files/waiting.rs). One of those that is not all here: `errorCode` attachment.gone, nothing stored.
 fn store_attachments(hub: &Hub, thread: &str, list: &Value) -> Result<(Vec<Value>, Vec<String>, Vec<String>), Value> {
     use base64::Engine; use crate::plat::fs::{DirBuilderExt, OpenOptionsExt}; use std::io::Write;
     let Some(xs) = list.as_array() else { return Ok((vec![], vec![], vec![])) };
-    if xs.len() > MAX_ATTACH { return Err(err(format!("at most {MAX_ATTACH} images in a message"))) }
-    if xs.iter().map(|x| s(x, "data").len()).sum::<usize>() > 36 << 20 { return Err(err("attachments too large for one message")) }
+    attachments_ok(hub, thread, xs)?;
     let dir = crate::files::attach::dir(&hub.cfg.home, thread);
     let up = |x: &Value| x["key"].is_string();
-    if xs.iter().any(|x| up(x) && crate::files::waiting::whole(&hub.cfg.home, thread, x).is_none()) { return Err(json!({"message":"a picture has to go up again","errorCode":"attachment.gone"})) }
     let (mut meta, mut paths, mut taken) = (vec![], vec![], vec![]);
     for x in xs {
         let (name, mime) = (s(x, "name"), s(x, "mime"));
-        if !mime_ok(mime) { return Err(err("images and videos only: jpeg, png, webp, gif, heic, mp4, mov, webm, m4v")) }
         if let Some(stored) = up(x).then(|| crate::files::waiting::whole(&hub.cfg.home, thread, x)).flatten() {
             let (path, moved) = crate::files::waiting::take(&hub.cfg.home, thread, &stored).map_err(|_| err("cannot store the image"))?;
             meta.push(json!({"id":format!("{}~{}",crate::files::attach::safe(thread),stored),"name":name,"mime":mime,"bytes":x["bytes"]}));
@@ -1701,12 +1935,12 @@ async fn send_message(hub: &Arc<Hub>, c: &mut Conn, thread: &str, text: &str, cl
     let _alone = if client_id.is_empty() { None } else { Some(alone(sent_key(hub, thread, client_id)).await) };
     if !client_id.is_empty() { if let Some(e) = recalled(hub, thread, client_id) { return Ok(e) } }
     let far = machines::is_far(thread);
-    if far { if !hub.far().map_or(false, |f| f.has(thread)) { return Err(err("unknown thread")) } if has { return Err(err("Images go to threads on this machine only.")) } }
+    if far { if !hub.far().map_or(false, |f| f.has(thread)) { return Err(err("unknown thread")) } if has { return Err(err(crate::files::attach::IMAGES_HERE)) } }
     else if !hub.model().await.threads.get(thread).map_or(false, |t| !t.deleted) { return Err(err("unknown thread")) }
     if !far && !client_id.is_empty() { if let Some(e) = stored_entry(hub, thread, client_id).await { remember(hub, thread, client_id, &e); return Ok(e) } }
     let (meta, paths, taken) = store_attachments(hub, thread, attachments)?;
     let body = text; let wrapped = wrapped_reply(reply, body); let text = wrapped.as_deref().unwrap_or(body);
-    let agent_text = if paths.is_empty() { String::new() } else { format!("{}{}{}", text, if text.is_empty() { "" } else { "\n\n" }, paths.iter().map(|p| format!("[attachment: {p}]")).collect::<Vec<_>>().join("\n")) };
+    let agent_text = with_image_lines(text, &paths);
     let msg = if client_id.is_empty() { format!("m{}-{}", now_ms(), hub.fresh_client()) } else { client_id.to_string() };
     let mut p = json!({"thread":thread,"text":text,"msg":msg});
     if !meta.is_empty() { p["attachments"] = json!(meta); p["agentText"] = json!(agent_text) }
@@ -1731,14 +1965,19 @@ async fn send_message(hub: &Arc<Hub>, c: &mut Conn, thread: &str, text: &str, cl
 }
 /// Feature `replyImages`: the images a reply names (a path on a line, in backticks, a list, bold, `~/`, `![alt](path)`, a folder then its files),
 /// the desktop's own list (`files::mimg::paths`, in the message's spelling), as `images`; the phone draws each and reads it with `message.image`.
-fn with_images(en: &mut Value, text: &str) {
+fn with_images(en: &mut Value, text: &str, thread: &str) {
     if !crate::files::mimg::may(text) { return }
-    let p = crate::files::mimg::paths(text);
+    // a linked machine's message: its paths are that machine's, and the picture is asked for through its thread (`<link>~<thread>|<entry>`)
+    let far = thread.contains('~');
+    let p = if far { crate::files::mimg::peer_paths(text) } else { crate::files::mimg::paths(text) };
+    if far && !p.is_empty() { en["imageEntry"] = json!(format!("{thread}|{}", s(en, "id"))) }
     if !p.is_empty() { en["images"] = json!(p) }
 }
 /// Feature `fileLinks`: the files a reply names that this hub serves (`files::share::linkable`: under a project, no secret), as
 /// `files: [{path, name, size, open}]`; a client draws each `path` in the text as a link and reads it from `/file?path=` (ranged).
-fn with_files(en: &mut Value, text: &str) {
+/// A mirrored thread's paths are another machine's, so a file of the same name here says nothing about them.
+fn with_files(en: &mut Value, text: &str, thread: &str) {
+    if thread.contains('~') { return }
     let f = crate::files::share::linkable(text);
     if !f.is_empty() { en["files"] = json!(f) }
 }
@@ -1747,7 +1986,11 @@ fn with_files(en: &mut Value, text: &str) {
 async fn message_image(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> {
     use base64::Engine;
     let (entry, path) = (s(p, "entry"), s(p, "path"));
-    let snap = crate::files::imgroutes::find_snapshot(hub, None, entry, path).await.ok_or_else(|| err("image unavailable"))?;
+    let snap = match crate::files::imgroutes::snapshot_state(hub, None, entry, path).await {
+        Some(Ok(snap)) => snap,
+        Some(Err(_)) => return Err(json!({"pending":true, "message":"image pending"})),
+        None => return Err(err("image unavailable")),
+    };
     let file = snap.path.clone();
     let bytes = tokio::task::spawn_blocking(move || std::fs::read(&file)).await.map_err(|_| err("image unavailable"))?.map_err(|_| err("image unavailable"))?;
     if bytes.len() > MAX_ATTACH_BYTES { return Err(err("image too large for the phone")) }
@@ -1763,7 +2006,7 @@ fn attachment_get(hub: &Hub, p: &Value) -> Result<Value, Value> {
     let id = s(p, "id");
     let Some((th, file)) = id.split_once('~') else { return Err(err("unknown attachment")) };
     let clean = |x: &str| !x.is_empty() && x.len() <= 220 && x.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) && !x.starts_with('.');
-    if !clean(th) || !clean(file) { return Err(err("unknown attachment")) }
+    if !clean(th) || !crate::files::attach::stored_ok(file) { return Err(err("unknown attachment")) }
     let path = hub.cfg.home.join("attachments").join(th).join(file);
     let meta = std::fs::metadata(&path).map_err(|_| err("unknown attachment"))?;
     if !meta.is_file() || meta.len() as usize > MAX_ATTACH_BYTES { return Err(err("unknown attachment")) }
@@ -1821,7 +2064,7 @@ impl CachedSidebarSections {
             cbor_bytes: std::sync::OnceLock::new(),
         }
     }
-    pub(super) fn json(&self) -> &str {
+    pub(super) fn json(&self) -> &Arc<str> {
         self.json_bytes.get_or_init(|| Arc::from(self.value.to_string().into_boxed_str()))
     }
     pub(super) fn cbor(&self) -> &[u8] {
@@ -1833,19 +2076,29 @@ impl CachedSidebarSections {
     }
 }
 
+/// The lists, beside `sidebar.sections`, that a client reads again and again and may name (`have`), to be sent what changed in them
+/// (docs/PHONE-DATA.md, Byte patches). They are answered in the socket's own loop; each keeps up to two replies for the connection.
+fn patched(method: &str) -> Option<&'static str> {
+    match method { "swarm.list" => Some("swarm.list"), "focus.get" => Some("focus.get"), _ => None }
+}
+
+/// A JSON reply around a result that is text already.
+fn reply_text(id: &Value, result: &str) -> Message {
+    let id = id.to_string();
+    let mut s = String::with_capacity(38 + id.len() + result.len());
+    s.push_str("{\"t\":\"reply\",\"id\":");
+    s.push_str(&id);
+    s.push_str(",\"ok\":true,\"result\":");
+    s.push_str(result);
+    s.push('}');
+    Message::Text(s.into())
+}
+
 /// Pack a `sidebar.sections` reply directly from a cached entry without cloning `Value`
 /// or re-serializing the cached payload on hits. Wire-identical to `pack(&rpc_reply(id, Ok(v)), json_mode)`.
 pub(super) fn pack_reply_cached(id: &Value, entry: &CachedSidebarSections, json_mode: bool) -> Message {
     if json_mode {
-        let id_s = id.to_string();
-        let res_s = entry.json();
-        let mut s = String::with_capacity(38 + id_s.len() + res_s.len());
-        s.push_str("{\"t\":\"reply\",\"id\":");
-        s.push_str(&id_s);
-        s.push_str(",\"ok\":true,\"result\":");
-        s.push_str(res_s);
-        s.push('}');
-        Message::Text(s.into())
+        reply_text(id, entry.json())
     } else {
         let res_b = entry.cbor();
         let mut o = Vec::with_capacity(32 + res_b.len());
@@ -2361,6 +2614,14 @@ pub(super) fn sidebar_sections_cached_at(hub: &Arc<Hub>, p: &Value, now: u64) ->
     Ok(arc_v)
 }
 
+/// The approval level of a new thread whose request from a phone or a browser names none. "": none is set, so it keeps what the hub's own `thread.create`
+/// leaves every thread, the desktop's too (no ModesSet: full access). Approvals stay on for someone whose organization does not let them run a shell or
+/// change files on this hub.
+fn new_thread_runtime(hub: &Hub) -> &'static str {
+    use crate::enterprise::policy::{state_for, Capability::*};
+    let org = state_for(&hub.cfg.home);
+    if [ToolsShellExec, ToolsFilesWrite, ToolsFilesDelete].into_iter().any(|c| org.check_capability(c).is_err()) { "approval-required" } else { "" }
+}
 async fn call_core(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: bool) -> Result<Value, Value> {
     match m {
         "projects.list" => {
@@ -2386,6 +2647,8 @@ async fn call_core(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser:
                 rpc(hub, c, "thread.snooze", json!({"thread":th,"for":span})).await?;
                 return Ok(json!({}))
             }
+            // Unread's Mark all as read
+            if a == crate::present::sections::MARK_ALL_READ { return rpc(hub, c, "push.mark_all_read", json!({})).await.map(|r| r["result"].clone()) }
             if a == "row-move-project" {
                 let (raw_th, proj) = v.split_once('\u{1f}').unwrap_or(("", ""));
                 let th = raw_th.rsplit('|').next().unwrap_or(raw_th);
@@ -2495,7 +2758,8 @@ async fn call_core(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser:
             let more = select_top_k_threads(&mut keyed, lim);
             // only the page's threads are built in full (the preview reads the log outside the model lock)
             let page_ids: Vec<String> = keyed.iter().map(|(_, i)| i.clone()).collect();
-            let mut snaps = { let g = hub.model().await; ThreadSnap::capture_many(hub.store.path(), &g, page_ids.iter().map(String::as_str)) };
+            let cached_previews = ThreadSnap::snapshot_previews(hub.store.path(), page_ids.iter().map(String::as_str));
+            let mut snaps = { let g = hub.model().await; ThreadSnap::capture_many_with_previews(&g, page_ids.iter().map(String::as_str), &cached_previews) };
             previews::fill(hub, &mut snaps).await;
             let asks = open_ask_counts(hub);
             let mut built = thread_rows_batch_from_snaps(hub, &snaps, &page_ids, &asks, &join);
@@ -2503,7 +2767,7 @@ async fn call_core(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser:
             for (at, i) in &keyed { if let Some(v) = built.remove(i) { items.push((*at, i.clone(), v)) } }
             let next = if more { keyed.last().map(|x| json!(format!("{}:{}", x.0, x.1))).unwrap_or(Value::Null) } else { Value::Null };
             Ok(json!({"threads":items.into_iter().map(|x| x.2).collect::<Vec<_>>(),"next":next,"machines":chips})) }
-        "thread.entries" => entries(hub, p).await,
+        "thread.entries" => entries_back(hub, p).await,
         "link.resolve" => link::resolve(hub, p).await,
         // a buy thread's Order card (present/thread.rs `order_json`, what the desktop draws), null for any other thread; the app asks again on each push for the thread
         "thread.order" => { let th = s(p, "thread"); if th.is_empty() { return Err(err("thread")) }
@@ -2518,6 +2782,12 @@ async fn call_core(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser:
         "dirs.list" => dirs(p),
         // Clone from git (commands/clone): the clone runs on this hub's machine; its progress comes as `{"t":"d","k":"clone"}`
         m if m.starts_with("clone.") => crate::commands::clone::call(hub, m, p).await.map_err(err),
+        "project.move" => {
+            let project = s(p, "project");
+            if matches!(project, "" | "scratch" | "chats") || project.contains('~') { return Err(err("Choose an existing project.")) }
+            let r = rpc(hub, c, "project.move", json!({"project":project, "path":s(p, "path")})).await?;
+            Ok(r.get("result").cloned().unwrap_or_else(|| json!({})))
+        }
         "project.add" => {
             let path = s(p, "path"); if path.is_empty() { return Err(err("path")) }
             let clean = crate::commands::fs::win_path(path);
@@ -2544,17 +2814,20 @@ async fn call_core(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser:
             let atts = p.get("attachments").filter(|a| a.as_array().map_or(false, |x| !x.is_empty())).cloned().unwrap_or(Value::Null);
             let has_text = !s(p, "text").trim().is_empty() || !atts.is_null();
             let far_proj = machines::is_far(project);
-            if far_proj && !atts.is_null() { return Err(err("Images go to threads on this machine only.")) }
+            if far_proj && !atts.is_null() { return Err(err(crate::files::attach::IMAGES_HERE)) }
             if has_text && !far_proj {
                 if let Some(why) = crate::settings::provider_notice::send_guard(hub).await {
                     return Err(no_provider_err(why));
                 }
             }
+            // before there is a thread: a word `thread.modes` does not know would be full access
+            if !matches!(s(p, "runtime"), "" | "approval-required" | "auto-accept-edits" | "auto" | "full-access") { return Err(err("runtime: approval-required, auto-accept-edits, auto or full-access")) }
             // like the desktop's +: the env follows the thread.env setting (auto: a worktree in a git project) unless the phone names one
             let mut q = json!({"project":project});
             if has_text && far_proj { q["preflightSend"] = json!(true); }
             if !s(p, "env").is_empty() { if !matches!(s(p, "env"), "auto" | "worktree" | "local") { return Err(err("env: auto, worktree or local")) } q["env"] = p["env"].clone() }
-            for k in ["title", "provider", "model"] { if !s(p, k).is_empty() { q[k] = p[k].clone() } }
+            for k in ["title", "provider"] { if !s(p, k).is_empty() { q[k] = p[k].clone() } }
+            if p["model"].is_string() { q["model"] = p["model"].clone() } // "" is the picker's own "default", not the model set in Settings
             if project == crate::sidebar::CHATS && s(p, "title").is_empty() { q["title"] = json!("New chat"); }
             // the same clientId again (the answer was lost and Start pressed once more) is the thread already made, whatever else changed; its first
             // message has that id too. One at a time, as a message's is.
@@ -2569,7 +2842,9 @@ async fn call_core(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser:
             let r = rpc(hub, c, "thread.create", q).await?;
             let id = r["thread"].as_str().unwrap_or("").to_string(); if id.is_empty() { return Err(err("no thread was made")) }
             let far = machines::is_far(&id);
-            let runtime = if !s(p, "runtime").is_empty() { s(p, "runtime") } else if s(p, "permission") == "auto" { "full-access" } else { "approval-required" };
+            // the approval level: the one named (`runtime`), else `new_thread_runtime`. `permission` chooses nothing: every phone app before Jan 2027 sent
+            // "ask", whatever its person wanted
+            let runtime = if s(p, "runtime").is_empty() { new_thread_runtime(hub) } else { s(p, "runtime") };
             // known: the answer says the text its first message has (`text`), so the phone can keep words changed since. Of a thread on another machine
             // that is not known here: nothing is sent and `text` is empty, so the words stay with the person.
             let again = r["again"] == true;
@@ -2577,10 +2852,15 @@ async fn call_core(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser:
             // it began already: what was chosen since stands
             let began = first.is_some() || (again && far);
             let mut stands = again.then(|| first.as_ref().map_or("", |e| s(e, "text")).to_string());
+            // what fails from here on names the thread, which is there; its first message was not sent
+            let made = |mut e: Value| {
+                if !e.is_object() { e = json!({"message": e.as_str().map(str::to_string).unwrap_or_else(|| e.to_string())}); }
+                e["thread"] = json!(id); e
+            };
             if !began {
-                rpc(hub, c, "thread.modes", json!({"thread":id,"runtime":runtime})).await?;
-                if !s(p, "effort").is_empty() { rpc(hub, c, "thread.effort", json!({"thread":id,"effort":s(p, "effort")})).await?; }
-                if !s(p, "speed").is_empty() { rpc(hub, c, "thread.speed", json!({"thread":id,"speed":s(p, "speed")})).await?; }
+                if !runtime.is_empty() { rpc(hub, c, "thread.modes", json!({"thread":id,"runtime":runtime})).await.map_err(made)?; }
+                if !s(p, "effort").is_empty() { rpc(hub, c, "thread.effort", json!({"thread":id,"effort":s(p, "effort")})).await.map_err(made)?; }
+                if !s(p, "speed").is_empty() { rpc(hub, c, "thread.speed", json!({"thread":id,"speed":s(p, "speed")})).await.map_err(made)?; }
             }
             // (a thread just made on a linked machine is not in the mirror yet: its first message goes straight there)
             if has_text && !began {
@@ -2590,14 +2870,7 @@ async fn call_core(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser:
                 } else {
                     send_message(hub, c, &id, s(p, "text"), client_id, &atts, &Value::Null, &Value::Null).await.map(|_| ())
                 };
-                if let Err(mut e) = sent {
-                    if !e.is_object() {
-                        let msg = e.as_str().map(str::to_string).unwrap_or_else(|| e.to_string());
-                        e = json!({"message": msg});
-                    }
-                    e["thread"] = json!(id);
-                    return Err(e);
-                }
+                if let Err(e) = sent { return Err(made(e)) }
                 if again { stands = Some(s(p, "text").to_string()) } // (made by an earlier try that ended before its message: this one sent it)
             }
             let answer = |thread: Value| { let mut a = json!({"thread":thread}); if let Some(t) = &stands { a["text"] = json!(t) } a };
@@ -2857,17 +3130,27 @@ async fn post_before(hub: &Hub, th: &str, id: &str, start: usize) -> Option<Valu
 
 /// A bot reply belongs to the turn at the subscriber's cursor. Later entries
 /// can fill the entire tail while this socket is catching up.
-async fn bot_turn_before(hub: &Hub, th: &str, start: usize) -> crate::present::thread::Turnk {
-    let snap = {
-        let model = hub.model().await;
-        let ahead = (model.lines as usize).saturating_sub(start);
-        model.tail_ents_snap(th, ahead.saturating_add(48))
-    };
-    let ents = snap.resolve(); // newest first, one-based seq
-    let first = ents.partition_point(|e| e.seq as usize > start);
-    let before = &ents[first..];
-    let rows = crate::model::Model::hydrate_tail(&hub.store, &before[..before.len().min(48)]);
-    crate::present::thread::turn_of(&rows)
+pub(crate) async fn bot_turn_before(hub: &Hub, th: &str, start: usize) -> crate::present::thread::Turnk {
+    let known = { hub.turns.lock().unwrap().get(th).copied() }.filter(|k| k.0 <= start);
+    let mut n = 48;
+    loop {
+        let (snap, lines) = {
+            let model = hub.model().await;
+            let ahead = (model.lines as usize).saturating_sub(start);
+            (model.tail_ents_snap(th, ahead.saturating_add(n)), model.lines as usize)
+        };
+        let ents = snap.resolve(); // newest first, one-based seq
+        let first = ents.partition_point(|e| e.seq as usize > start);
+        let since = first + ents[first..].partition_point(|e| known.is_none_or(|k| e.seq as usize > k.0));
+        let whole = since < ents.len() || ents.len() < n.saturating_add(lines.saturating_sub(start)); // back to what is known, or to the thread's beginning
+        let rows = crate::model::Model::hydrate_tail(&hub.store, &ents[first..since.min(first + n)]);
+        let whole = whole && since <= first + n;
+        if !whole && !crate::present::thread::names_turn(&rows) { n = n.saturating_mul(8); continue }
+        let turn = match known.filter(|_| whole) { Some(k) => crate::present::thread::turn_from(k.1, &rows), None => crate::present::thread::turn_of(&rows) };
+        let mut kept = hub.turns.lock().unwrap(); let at = start.min(lines);
+        if kept.get(th).is_none_or(|k| k.0 <= at) { kept.insert(th.into(), (at, turn)); }
+        return turn;
+    }
 }
 
 // A connection-wide privacy change must precede content in the same batch,
@@ -2886,14 +3169,23 @@ async fn deltas(hub: &Hub, start: usize, lines: &[String], subs: &mut Subs) -> V
     // Bot.backend: per bot conversation, whether the turn now being written is the person's (the lines before this batch come from the model)
     let mut last_in: HashMap<String, crate::present::thread::Turnk> = HashMap::new();
     let mut viewed: Vec<(u64, String, String)> = vec![];
+    let mut rowed: HashSet<String> = HashSet::new();
     let mut allowances = HashSet::new();
     for (l, seq) in lines.iter().zip(start + 1..) {
         let Ok(e) = serde_json::from_str::<Value>(l) else { continue };
         let opened = if s(&e, "$") == "AskClosed" { ask_opened(hub, s(&e, "id")) } else { None };
         let th = if matches!(s(&e, "$"), "ThreadCreated" | "ThreadRenamed" | "ThreadSettled" | "ThreadUnsettled" | "ThreadWoke" | "ThreadMerged" | "ThreadArchived" | "ThreadPinned" | "ThreadForked" | "ThreadProjectSet" | "ProviderSet" | "ModesSet" | "SessionSet" | "ThreadDeleted") { s(&e, "id") } else if let Some(o) = &opened { s(o, "thread") } else { s(&e, "thread") }.to_string();
         let mut entry: Option<Value> = None;
+        if matches!(s(&e, "$"), "ThreadCreated" | "ThreadRenamed" | "ThreadSettled" | "ThreadUnsettled" | "ThreadWoke" | "ThreadSnoozed" | "ThreadArchived" | "ThreadPinned" | "ThreadDeleted" | "ThreadProjectSet" | "TurnChanged" | "PendingChanged" | "AskOpened" | "AskClosed") { rowed.insert(if th.is_empty() { s(&e, "id").to_string() } else { th.clone() }); }
         // a subagent's view moves with its own log line, and with its thread's background rows and turn
         if s(&e, "$") == "ActivityLogged" { if let Some(of) = th.strip_prefix("@sub:") { for (sub, k) in subs.sub_views(of, Some(s(&e, "tone"))) { if !viewed.contains(&(sub, of.to_string(), k.clone())) { viewed.push((sub, of.to_string(), k)) } } } }
+        // what waited began a turn of its own: whose it is stands on that row, which no client shows
+        if let Some(person) = e["personTurn"].as_bool().filter(|_| s(&e, "$") == "ActivityLogged" && subs.watches(&th)) { last_in.insert(th.clone(), crate::present::thread::Turnk { backend: !person, ..Default::default() }); }
+        else if s(&e, "$") == "ActivityLogged" && (last_in.contains_key(&th) || (s(&e, "kind") == "steer" && subs.watches(&th) && bot_chat(&th))) {
+            // (a steer's row ahead of the batch's first message belongs to an input of the batch before)
+            if !last_in.contains_key(&th) { let t = bot_turn_before(hub, &th, start).await; last_in.insert(th.clone(), t); }
+            if let Some(t) = last_in.get_mut(&th) { t.step("", false, s(&e, "tone"), s(&e, "kind"), ""); }
+        }
         if matches!(s(&e, "$"), "WorkSet" | "TurnChanged") { for (sub, k) in subs.sub_views(&th, None) { if !viewed.contains(&(sub, th.clone(), k.clone())) { viewed.push((sub, th.clone(), k)) } } }
         match s(&e, "$") {
             "ThreadDeleted" => gone.push(th.clone()),
@@ -2901,6 +3193,7 @@ async fn deltas(hub: &Hub, start: usize, lines: &[String], subs: &mut Subs) -> V
             "LockChanged" => locks_moved = true,
             // the bots, the uberbot or where the home is changed (a home move): the phones read bots.list again, and an open chat of the uberbot follows it
             "BotSet" | "BotDeleted" | "UberSet" => bots_moved = true,
+            "SettingSet" if s(&e, "key").strip_prefix("sidebar.fold.").is_some_and(crate::bots::own::owned) || s(&e, "key").starts_with("bot.mode.") => bots_moved = true,
             "SettingSet" if matches!(s(&e, "key"), "home.moving" | "home.at" | crate::present::sections::SIDE_TABS | crate::present::sections::PANE_SHUT | crate::present::sections::PANE_SIZE) => bots_moved = true,
             // Usage polls have no thread id. Refresh only open composers, including an idle
             // thread whose provider just reported a new window after the previous one expired.
@@ -2957,12 +3250,12 @@ async fn deltas(hub: &Hub, start: usize, lines: &[String], subs: &mut Subs) -> V
                 let bot = bot_chat(&th);
                 let backend = bot && {
                     use std::collections::hash_map::Entry;
-                    let text = s(&e, "text");
+                    let (text, kind) = (s(&e, "text"), match e["personTurn"].as_bool() { Some(true) => "turn:person", Some(false) => "turn:backend", None => "" });
                     let backend = match last_in.entry(th.clone()) {
-                        Entry::Occupied(t) => t.into_mut().step(id, role, text),
+                        Entry::Occupied(t) => t.into_mut().step(id, true, role, kind, text),
                         Entry::Vacant(t) => {
                             let history = bot_turn_before(hub, &th, start);
-                            let turn = crate::present::thread::Turnk::first_step(id, role, text, history).await;
+                            let turn = crate::present::thread::Turnk::first_step(id, role, kind, text, history).await;
                             t.insert(turn).backend
                         }
                     };
@@ -2974,11 +3267,12 @@ async fn deltas(hub: &Hub, start: usize, lines: &[String], subs: &mut Subs) -> V
                     if let Some(a) = desktop_images(&hub.cfg.home, &th, &said) { en["attachments"] = a }
                 }
                 if kind == "assistant" {
-                    with_images(&mut en, s(&e, "text")); with_files(&mut en, s(&e, "text")); with_copy(&mut en);
+                    with_images(&mut en, s(&e, "text"), &th); with_files(&mut en, s(&e, "text"), &th); with_copy(&mut en);
                     let push_raw = e.get("push").filter(|v| v.is_object()).map(|v| format!("push{v}")).unwrap_or_default();
                     if let Some(p) = crate::present::mailpush::card(id, &push_raw, s(&e, "text"), e["at"].as_u64().unwrap_or(0)) { en["push"] = p }
                 }
                 if kind == "user" { with_refs(&mut en); with_skill_refs(&mut en, &th); if let Some(x) = recalled(hub, &th, id) { if let Some(c) = x.get("clientId") { en["clientId"] = c.clone() } } }
+                crate::present::reflabel::with_links(&mut en, &th, &mut Default::default());
                 if kind != "assistant" || !s(&e, "text").trim().is_empty() { entry = Some(en) }
             }
             "MessageAttached" if subs.watches(&th) => {
@@ -2995,12 +3289,12 @@ async fn deltas(hub: &Hub, start: usize, lines: &[String], subs: &mut Subs) -> V
                 let (tone, kind, sum) = (s(&e, "tone"), s(&e, "kind"), s(&e, "summary"));
                 if crate::present::thread::snap_line(sum).is_some() { restore_push(hub, &th, s(&e, "act")).await } // the turn's snapshot: no row; its message gains Restore to before this
                 else if tone == "warn" && !noise_shows(hub, &th, s(&e, "act")).await { None } // the same warning again
-                else { act_entry(&th, s(&e, "act"), tone, kind, sum, ms(e["at"].as_u64().unwrap_or(0))) }
+                else { act_entry(&th, s(&e, "act"), tone, kind, if bot_chat(&th) { crate::present::thread::steer_said(tone, kind, sum) } else { sum }, ms(e["at"].as_u64().unwrap_or(0))) }
             },
             "AskOpened" if subs.watches(&th) => entry = Some(ask_entry_for(hub, &e, None).await),
             // the only alert a phone hears on its socket: what the uberbot's gate let through (push), and its clear
             "PushSent" => { for &sub in &lists { out.push(d(sub, "notify", ext::notify_of(&e))) } }
-            "PushCleared" => { for &sub in &lists { out.push(d(sub, "clear", json!({"keys":e["keys"],"badge":e["badge"]}))) } }
+            "PushCleared" => { for &sub in &lists { out.push(d(sub, "clear", ext::clear_of(&e))) } }
             // the whole ask again, answered (an AskClosed names only the ask: its thread and question come from its AskOpened)
             "AskClosed" if subs.watches(&th) => { let id = s(&e, "id"); entry = Some(match &opened { Some(o) => ask_entry(o, Some(s(&e, "answer"))), None => json!({"id":format!("ask:{id}"),"kind":"ask","text":"","at":ms(e["at"].as_u64().unwrap_or(0)),"ask":{"id":id,"state":"answered","question":"","options":[],"answered":s(&e,"answer")}}) }); }
             // an agent asked for a secret, or the ask ended: the phone reads the list again (`secret.asks`). Only a name and a thread: no value ever passes here
@@ -3009,12 +3303,30 @@ async fn deltas(hub: &Hub, start: usize, lines: &[String], subs: &mut Subs) -> V
                 let open: Vec<(u64, String)> = subs.subs.iter().filter_map(|(i, t)| match t { Topic::Thread(x) if at.is_empty() || *x == at => Some((*i, x.clone())), _ => None }).collect(); // (an ended ask names no thread: each open thread looks again)
                 for (sub, x) in open { out.push(d(sub, "secret", json!({"thread":x}))) }
             }
+            "SettingSet" if s(&e, "key").starts_with(crate::present::launched::PREFIX) => {
+                if let Some((lth, lmsg)) = crate::present::launched::parse_key(s(&e, "key")) {
+                    if subs.watches(lth) {
+                        if let Some(mut en) = launched_push(hub, lth, lmsg, s(&e, "value")).await {
+                            push_projects(hub, std::slice::from_mut(&mut en));
+                            for sub in subs.threads(lth) {
+                                out.push(d(sub, "entry", json!({"thread": lth, "entry": en})));
+                            }
+                        }
+                    }
+                }
+            }
             // a message or a room's post was deleted (session/msgdel.rs): an open thread drops the entry; every list hears of the room's (a room has no subscription of its own)
             "MessageDeleted" => { for sub in subs.threads(&th) { out.push(d(sub, "entry.removed", json!({"thread":th,"id":s(&e, "msg")}))) } }
             "RoomPostDeleted" => { for &sub in &lists { out.push(d(sub, "room.post.removed", json!({"room":s(&e, "room"),"id":s(&e, "id")}))) } }
             "TurnChanged" => { for sub in subs.threads(&th) { out.push(d(sub, "turn", json!({"thread":th,"state":turn_word(s(&e, "state"))}))) }
                 if let Some(r) = swarm_of(&th) { if !swarms.contains(&r) { swarms.push(r) } } },
+            "TurnQueued" | "QueueEdited" | "QueueRemoved" | "QueueMoved" | "QueueTaken" | "QueueTakenOne" => {
+                for sub in subs.threads(&th) { out.push(d(sub, "queue", json!({"thread":th}))) }
+            }
             // a swarm's board or members moved (docs/SWARM.md): the phone reads `swarm.get {since}` again
+            // a plain room made, changed or deleted: the lists read bots.list again (its row is under its project or in the Crew list)
+            "RoomDeleted" => bots_moved = true,
+            "RoomSet" if !is_swarm(s(&e, "id")) => bots_moved = true,
             "RoomSet" | "RoomPosted" => { let r = if s(&e, "$") == "RoomSet" { s(&e, "id") } else { s(&e, "room") }.to_string(); if is_swarm(&r) && !swarms.contains(&r) { swarms.push(r) } },
             _ => {}
         }
@@ -3040,6 +3352,8 @@ async fn deltas(hub: &Hub, start: usize, lines: &[String], subs: &mut Subs) -> V
         let subs_now = ext::work_now(hub, th).await;
         for sub in targets { out.push(d(sub, "work", json!({"thread":th,"subs":subs_now}))) }
     }
+    // a bot's own thread began, moved on, asked or left: the bot's row lists it (present/botwork.rs)
+    if !bots_moved && !lists.is_empty() && !rowed.is_empty() { let g = hub.model().await; bots_moved = rowed.iter().any(|t| g.threads.get(t).is_some_and(|x| crate::bots::own::owned(&x.project))) }
     if bots_moved { for &sub in &lists { out.push(d(sub, "bots", json!({}))) } }
     if locks_moved && !lists.is_empty() { let l = ext::locks_now(hub).await; for &sub in &lists { out.push(d(sub, "locks", json!({"locks":l}))) } }
     for r in &swarms { for &sub in &lists { out.push(d(sub, "swarm", json!({"room":r}))) } }
@@ -3337,11 +3651,10 @@ async fn far_pushes(hub: &Hub, subs: &mut Subs) -> Vec<Value> {
             if !known.0.insert(r.id.clone()) || !shows { continue }
             let hidden = backend.get_or_init(|| {
                 if !bot { return HashSet::new() }
-                let o = oldest_ord(&page.rows);
-                let older = if o > 1 { f.page(&th, o, 32).map(|p| p.rows).unwrap_or_default() } else { vec![] };
-                backend_of(&th, &page.rows, older)
+                backend_of(&th, &page.rows, far_older(&f, &th, &page.rows))
             });
             if let Some(mut en) = row_entry_hid(r, bot, hidden) {
+                enrich_launched_far(hub, &th, std::slice::from_mut(&mut en));
                 push_projects(hub, std::slice::from_mut(&mut en));
                 for sub in &targets { out.push(d(*sub, "entry", json!({"thread":th,"entry":en}))) }
             }
@@ -3382,9 +3695,10 @@ async fn memory_pushes(hub: &Hub, th: &str, subs: &Subs) -> Vec<Value> {
 /// Refresh just those rows on the existing list subscription, without opening
 /// the conversations or advancing the subscription's event cursor.
 async fn crew_rows(hub: &Arc<Hub>, ids: &[String]) -> (Vec<Value>, Vec<String>) {
+    let cached_previews = ThreadSnap::snapshot_previews(hub.store.path(), ids.iter().map(String::as_str));
     let (mut snaps, mut deleted) = {
         let g = hub.model().await;
-        let snaps = ThreadSnap::capture_many(hub.store.path(), &g, ids.iter().map(String::as_str));
+        let snaps = ThreadSnap::capture_many_with_previews(&g, ids.iter().map(String::as_str), &cached_previews);
         let deleted: Vec<String> = ids.iter()
             .filter(|id| g.threads.get(id.as_str()).is_some_and(|t| t.deleted))
             .cloned()
@@ -3433,6 +3747,12 @@ async fn crew_pushes(hub: &Arc<Hub>, subs: &mut Subs, ids: &[String]) -> Vec<Val
     out
 }
 /// Out-of-band UI updates. Raw agent deltas belong to the log protocol only.
+fn viewer_activity(f: &Value, viewer: &str, subscribed: bool) -> Option<Value> {
+    let thread = s(f, "thread");
+    if thread.is_empty() || !(subscribed || viewer == thread) { return None }
+    Some(json!({"t":"d","k":"viewer.agent_activity","thread":thread,"activity":f["activity"]}))
+}
+
 fn live_pushes(f: &Value, subs: &Subs) -> Vec<Value> {
     let th = s(f, "thread"); let mut out = vec![];
     match s(f, "t") {
@@ -3519,21 +3839,98 @@ fn waits_far(v: &Value) -> bool {
     if matches!(m, "mgmt.models.set" | "mgmt.models.fill" | "mgmt.models.turn" | "mgmt.models.back") { return true } // KiCad opens the board and saves it (kicad/modelpanel.rs)
     if m == "mgmt.power.film" || m == "mgmt.power.run" || m == "mgmt.power.live" { return true } // worked out for seconds (kicad/thermal.rs); a page that hears nothing meanwhile connects anew and loses it
     if m == "clone.repos" || m == "clone.signin" { return true } // gh may take seconds: answered later, the socket keeps answering meanwhile
-    machines::is_far(s(p, "thread")) || machines::is_far(s(p, "project")) || matches!(m, "viewer.info" | "viewer.probe")
+    machines::is_far(s(p, "thread")) || machines::is_far(s(p, "project")) || matches!(m, "viewer.info" | "viewer.probe" | "viewer.box_select" | "viewer.mech_select")
 }
 /// A press on Settings' Notifications or Voice page is answered when it is on the disk, and a busy disk takes seconds: it runs beside the socket's loop, so a thread
 /// opened meanwhile does not wait for it. The presses of one connection run one after the other in the order they came (two quick ones on a switch: the last one
 /// stands; the key's Save and its Remove too), and the queued ones run to their end when the phone leaves, as they did in the loop.
-fn is_press(m: &str) -> bool { matches!(m, "notify.page.act" | "voice.page.act" | "voice.key") }
+/// Mark all as read is one too, on its own or as Unread's press.
+fn is_press(m: &str, p: &Value) -> bool { matches!(m, "notify.page.act" | "voice.page.act" | "voice.key" | "push.mark_all_read") || m == "sidebar.act" && s(p, "action") == crate::present::sections::MARK_ALL_READ }
+/// Review's Checks page runs KiCad's checks, and the project's own, each time it is opened: seconds. It runs beside the loop as well, one after the other on a
+/// connection, so another thread opens meanwhile; those still queued when the phone leaves are dropped. (Another machine's: `waits_far`.)
+/// A box ticked meanwhile (`is_tick`) goes behind the checks of its thread, beside the loop too: a run that has read the checklist would show the tick gone.
+fn is_checks(m: &str, p: &Value) -> bool { m == "review.page" && s(p, "page") == "checks" && !machines::is_far(s(p, "thread")) }
+fn is_tick(m: &str, p: &Value) -> bool { m == "review.tick" && !machines::is_far(s(p, "thread")) }
+/// A post to a room is answered when every member has been woken: seconds. It runs beside the loop, so a thread opened behind it does not wait; the posts of one
+/// connection go one after the other in the order they came, and those still queued when the phone or page leaves are posted.
+fn is_post(m: &str) -> bool { matches!(m, "swarm.post" | "room.post") }
+/// What must not overtake a post, as for the window (wire/beside.rs `of_rooms`): a stop, a room or a post that goes, words to a bot. The loop waits for the posts first.
+fn behind_posts(m: &str) -> bool { matches!(m, "swarm.act" | "swarm.create" | "room.keep" | "room.delete" | "room.post.delete" | "bot.say" | "bot.create" | "bot.delete") }
+/// The Diff page and a turn's diff are git's reading of the thread's folder: a second and more in a large one. They run beside the loop, one after the other in the order
+/// they came, so the message sent or thread opened behind one does not wait; those still queued when the phone or page leaves are dropped. (Another machine's: `waits_far`.)
+fn is_diff(m: &str, p: &Value) -> bool { matches!(m, "viewer.diff" | "viewer.review") && !machines::is_far(s(p, "thread")) }
+/// What writes the repository or what the Diff page shows: git may hold the index while it reads (a commit beside it would fail), and two threads may share one
+/// folder. The loop waits for every unfinished diff first, as it did when they ran in it (wire/beside.rs `Repo` and `Write`). A new request that writes a project's
+/// files belongs here. Not keys in a terminal nor a message: they never wait for git, as for the window; and not another machine's, whose files are there.
+fn behind_diffs(m: &str, p: &Value) -> bool {
+    use crate::session::composer::{word_of, Word};
+    !machines::is_far(s(p, "thread")) && match m {
+        "viewer.hunk" | "viewer.git" | "review.code" | "review.tick" | "files.act" | "thread.restore" => true,
+        "viewer.optimize" | "kicad.blood.edit" | "mgmt.bom.edit" | "plan.approve" | "plan.update" | "plan.seed" | "plan.stop" => true, // the design's files and the routing plan beside the board
+        "fab.profile" => !matches!(s(p, "action"), "" | "get"),
+        "composer.run" => matches!(word_of(s(p, "text")), Some(Word::Intent(b)) if !b.is_empty()),
+        _ => false,
+    }
+}
+/// The unfinished posts that request `m` goes behind; words to a thread wait for the posts it hears: it reads them in the order they were sent.
+async fn posts_before(hub: &Arc<Hub>, posts: &mut Reviews, m: &str, thread: &str) -> After {
+    posts.0.retain(|(_, e)| e.has_changed().is_ok());
+    let words = matches!(m, "message.send" | "queue.act") && !thread.is_empty();
+    let mut before = vec![];
+    if !posts.0.is_empty() && (words || behind_posts(m)) {
+        let bots = hub.rpc_for("bots.post");
+        for (room, e) in &posts.0 {
+            if behind_posts(m) || match &bots { Some(b) => b.hears(room, thread).await, None => false } { before.push(e.clone()) }
+        }
+    }
+    After { before, _end: None }
+}
+/// The checks and ticks (or the posts, by room, or the diffs) of a connection that are not finished, each with its thread; one ends when its `watch::Sender` is dropped, however that happens.
+#[derive(Default)] struct Reviews(Vec<(String, tokio::sync::watch::Receiver<()>)>);
+impl Reviews {
+    /// What a request about `thread` asked now waits for, and what to drop when it has ended.
+    fn next(&mut self, thread: &str) -> After {
+        self.0.retain(|(_, e)| e.has_changed().is_ok());
+        let before = self.0.iter().filter(|(t, _)| t == thread).map(|(_, e)| e.clone()).collect();
+        let (end, e) = tokio::sync::watch::channel(()); self.0.push((thread.to_string(), e));
+        After { before, _end: Some(end) }
+    }
+    /// Every one that is not finished.
+    fn all(&self) -> After { After { before: self.0.iter().map(|(_, e)| e.clone()).collect(), _end: None } }
+}
+#[derive(Default)] struct After { before: Vec<tokio::sync::watch::Receiver<()>>, _end: Option<tokio::sync::watch::Sender<()>> }
+impl After { async fn turn(&mut self) { for mut e in std::mem::take(&mut self.before) { while e.changed().await.is_ok() {} } } }
 /// The most presses of a connection that wait; past it the loop waits for a place, as it waited for every press before. None is dropped.
 const PRESSES: usize = 32;
-/// (id, method, params)
-type Press = (Value, String, Value);
+/// (id, method, params, what it goes behind)
+type Press = (Value, String, Value, After);
 async fn ordered_calls(hub: Arc<Hub>, mut c: Conn, is_browser: bool, mut rx: tokio::sync::mpsc::Receiver<Press>, late: tokio::sync::mpsc::UnboundedSender<Value>) {
-    while let Some((id, m, p)) = rx.recv().await {
-        if m.starts_with("viewer.") && late.is_closed() { break }
+    while let Some((id, m, p, mut after)) = rx.recv().await {
+        after.turn().await;
+        if (m.starts_with("viewer.") || is_checks(&m, &p)) && late.is_closed() { break }
         // (`answered`: one that panics is answered too, and the next ones run)
         for r in wire::beside::answered(id.clone(), async { vec![rpc_reply(id, call(&hub, &mut c, &m, &p, is_browser).await)] }).await { let _ = late.send(r); }
+    }
+}
+/// The new sizes of terminals on other machines, for each terminal one on the way at a time: an older one that came last would stand. One that is not the newest
+/// any more when its turn comes is answered and not sent. A terminal is forgotten when none of its sizes waits.
+#[derive(Default)] struct Sizes(HashMap<String, Arc<(std::sync::atomic::AtomicU64, tokio::sync::Mutex<()>)>>);
+struct Size { of: Arc<(std::sync::atomic::AtomicU64, tokio::sync::Mutex<()>)>, no: u64, full: bool }
+impl Sizes {
+    fn next(&mut self, key: &str) -> Size {
+        self.0.retain(|_, t| Arc::strong_count(t) > 1);
+        let of = self.0.entry(key.to_string()).or_default().clone();
+        // (the map holds one, this another)
+        let full = Arc::strong_count(&of) - 2 >= PRESSES;
+        Size { no: if full { 0 } else { of.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 }, of, full }
+    }
+}
+impl Size {
+    async fn set(&self, send: impl std::future::Future<Output = Result<Value, Value>>) -> Result<Value, Value> {
+        if self.full { return Err(json!("too many requests to that machine are waiting")) }
+        let _turn = self.of.1.lock().await;
+        if self.of.0.load(std::sync::atomic::Ordering::Relaxed) != self.no { return Ok(json!({})) }
+        send.await
     }
 }
 /// Who owns a `data/1` WebSocket connection.
@@ -3640,6 +4037,11 @@ async fn socket_with_reg<S: AsyncRead + AsyncWrite + Unpin + Send>(
     let (mut changes, mut frames) = (hub.changed.subscribe(), hub.frames.subscribe());
     let mut seen = hub.store.len();
     let mut wants_sheets = false;
+    let mut viewer_thread = String::new();
+    // Send the first step immediately, then at most one per thread per
+    // 80 ms. Fast batches keep their latest target. No timer when idle.
+    let mut activity_due = tokio::time::Instant::now();
+    let mut pending_activity = HashMap::<String,Value>::new();
     let mut catching_up = false;
     let (hub_offer, notice, migrating) = if browser.is_some() {
         (String::new(), Value::Null, Value::Null)
@@ -3679,6 +4081,8 @@ async fn socket_with_reg<S: AsyncRead + AsyncWrite + Unpin + Send>(
     }
     let offer=json_mode && z==Some("deflate");
     let mut requests=wire::json_patch::History::default();
+    let mut sections_sent = wire::bytepatch::Sent::default();
+    let mut lists_sent: HashMap<&'static str, wire::bytepatch::Sent> = HashMap::new();
     if offer{hello["jsonPatch"]=json!(1)}
     tx.send(pack(&hello, json_mode)).await?;
     tx.arm(); // the hello went as it is: what follows is compressed (when a codec was chosen)
@@ -3693,6 +4097,11 @@ async fn socket_with_reg<S: AsyncRead + AsyncWrite + Unpin + Send>(
     // parallel lets a slow earlier sheet (or stop) overwrite a later tab.
     let mut watch_tx: Option<tokio::sync::mpsc::Sender<Press>> = None;
     let mut press_tx: Option<tokio::sync::mpsc::Sender<Press>> = None;
+    let mut checks_tx: Option<tokio::sync::mpsc::Sender<Press>> = None;
+    let mut post_tx: Option<tokio::sync::mpsc::Sender<Press>> = None;
+    let mut diff_tx: Option<tokio::sync::mpsc::Sender<Press>> = None;
+    let (mut reviews, mut posts, mut diffs) = (Reviews::default(), Reviews::default(), Reviews::default());
+    let mut sizes = Sizes::default();
     let mut subs = Subs::default(); subs.live.seen = seen;
     let mut grew = hub.paras.grew.subscribe();
     let mut beat = tokio::time::interval(Duration::from_millis(15000)); beat.tick().await;
@@ -3759,36 +4168,75 @@ async fn socket_with_reg<S: AsyncRead + AsyncWrite + Unpin + Send>(
                     continue
                 }
                 // Opt in per watch. Clients predating this field keep their old frame set.
-                if method == "viewer.watch" { wants_sheets = params["sheets"] == true }
+                if method == "viewer.watch" {
+                    wants_sheets = params["sheets"] == true;
+                    viewer_thread = if s(params,"kind").is_empty() { String::new() } else { s(params,"thread").to_owned() };
+                }
                 let watch = matches!(method, "viewer.watch" | "viewer.resync" | "viewer.compare");
-                if watch || is_press(method) {
-                    let lane = if watch { &mut watch_tx } else { &mut press_tx };
+                let checks = is_checks(method, params);
+                let (post, diff) = (is_post(method), is_diff(method, params));
+                if watch || checks || post || diff || is_press(method, params) {
+                    let lane = if watch { &mut watch_tx } else if checks { &mut checks_tx } else if post { &mut post_tx } else if diff { &mut diff_tx } else { &mut press_tx };
                     let q = lane.get_or_insert_with(|| {
                         let (q, rx) = tokio::sync::mpsc::channel(PRESSES);
                         tokio::spawn(ordered_calls(hub.clone(), conn.asker(), browser.is_some(), rx, late_tx.clone())); q
                     });
-                    if q.send((v["id"].clone(), method.to_string(), params.clone())).await.is_ok() { continue }
+                    let after = if checks { reviews.next(s(params, "thread")) } else if post { posts.next(s(params, "room")) } else if diff { diffs.next(s(params, "thread")) } else { After::default() };
+                    if q.send((v["id"].clone(), method.to_string(), params.clone(), after)).await.is_ok() { continue }
+                }
+                posts_before(&hub, &mut posts, method, s(params, "thread")).await.turn().await;
+                if behind_diffs(method, params) { diffs.all().turn().await }
+                if is_tick(method, params) {
+                    let after = reviews.next(s(params, "thread"));
+                    if !after.before.is_empty() {
+                        // a lane for this one; it is ticked also when the phone has left
+                        let (q, rx) = tokio::sync::mpsc::channel(1); let _ = q.try_send((v["id"].clone(), method.to_string(), params.clone(), after));
+                        tokio::spawn(ordered_calls(hub.clone(), conn.asker(), browser.is_some(), rx, late_tx.clone())); continue
+                    }
                 }
                 if waits_far(&v) {
                     let is_browser = browser.is_some();
                     let (hub, late, id, m, p) = (hub.clone(), late_tx.clone(), v["id"].clone(), v["m"].as_str().unwrap_or("").to_string(), v.get("p").cloned().unwrap_or(Value::Null));
                     let mut c2 = Conn { local_view_socket: false, sent: vec![], client: conn.client, gen: conn.gen.clone(), view_id: String::new(), target: Value::Null, cbor: false, lastrev: 0 };
-                    tokio::spawn(async move {
-                        let res = match term::far_wait(&m, &p) { true => term::far_call(&hub, c2.client, &m, &p).await, false => call(&hub, &mut c2, &m, &p, is_browser).await };
-                        let _ = late.send(rpc_reply(id, res));
+                    let (typing, size) = (m == "term.write", (m == "term.resize").then(|| sizes.next(s(&p, "key"))));
+                    let mut run = Box::pin(async move {
+                        let out = wire::beside::answered(id.clone(), async {
+                            let res = match (term::far_wait(&m, &p), &size) {
+                                (true, Some(size)) => size.set(term::far_call(&hub, c2.client, &m, &p)).await,
+                                (true, None) => term::far_call(&hub, c2.client, &m, &p).await,
+                                _ => call(&hub, &mut c2, &m, &p, is_browser).await };
+                            vec![rpc_reply(id, res)]
+                        }).await;
+                        for r in out { let _ = late.send(r); }
                     });
+                    // Keys take their place in the terminal's text when this first runs (net/rpc.rs `type_in`), before it waits for anything. That is done here, in
+                    // the order they came: tasks start in any order, and "echo" arrived as "ecoh".
+                    if typing && std::future::poll_fn(|cx| std::task::Poll::Ready(std::future::Future::poll(run.as_mut(), cx).is_ready())).await { continue }
+                    tokio::spawn(run);
                     continue
                 }
                 if method == "sidebar.sections" {
                     let msg = match sidebar_sections_cached_at(&hub, params, crate::hub::now_ms() / 1000) {
-                        Ok(entry) => pack_reply_cached(&v["id"], &entry, json_mode),
+                        // a phone that names the reply it holds (`have`, "" for none) gets what changed in it, where this connection was sent that one
+                        Ok(entry) => match params["have"].as_str().filter(|_| json_mode).and_then(|have| sections_sent.patch(have, entry.json().clone())) {
+                            Some(patch) => reply_text(&v["id"], &patch),
+                            None => pack_reply_cached(&v["id"], &entry, json_mode),
+                        },
                         Err(e) => pack(&err_reply(v["id"].clone(), e), json_mode),
                     };
                     if !send_frame(&mut tx, &hub, browser.as_ref(), conn.client, msg).await? { return Ok(()) }
                     continue
                 }
                 let r = handle_for_boxed(&hub, &mut conn, &mut subs, &v, browser.is_some()).await;
-                if !send_frame(&mut tx, &hub, browser.as_ref(), conn.client, pack(&r, json_mode)).await? { return Ok(()) }
+                let msg = match patched(method).zip(params["have"].as_str()).filter(|_| json_mode && r["ok"] == true) {
+                    Some((list, have)) => {
+                        let text: Arc<str> = r["result"].to_string().into();
+                        let patch = lists_sent.entry(list).or_default().patch(have, text.clone());
+                        reply_text(&v["id"], patch.as_deref().unwrap_or(&text))
+                    }
+                    None => pack(&r, json_mode),
+                };
+                if !send_frame(&mut tx, &hub, browser.as_ref(), conn.client, msg).await? { return Ok(()) }
                 if method == "bots.list" && r["ok"] == true {
                     let mut seen = HashSet::new();
                     subs.pending_crew = r["result"]["bots"].as_array().into_iter().flatten()
@@ -3861,12 +4309,25 @@ async fn socket_with_reg<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 }
                 catching_up = len > seen;
             }
+            _ = tokio::time::sleep_until(activity_due), if !pending_activity.is_empty() => {
+                activity_due = tokio::time::Instant::now() + Duration::from_millis(80);
+                for (th, f) in std::mem::take(&mut pending_activity) {
+                    if let Some(p) = viewer_activity(&f, &viewer_thread, subs.watches(&th)) {
+                        if !send_frame(&mut tx, &hub, browser.as_ref(), conn.client, pack(&p, json_mode)).await? { return Ok(()) }
+                    }
+                }
+            }
             f = frames.recv() => {
                 if let Ok(f) = f {
                     // a thread's memory progress moved (bots/recall/progress.rs), with no line in the log: its row again, with `memory`
                     if f["t"] == "memory" { for p in memory_pushes(&hub, s(&f, "thread"), &subs).await {
                         if !send_frame(&mut tx, &hub, browser.as_ref(), conn.client, pack(&p, json_mode)).await? { return Ok(()) }
                     } }
+                    if f["t"] == "viewer.agent_activity" {
+                        let th = s(&f, "thread");
+                        if viewer_thread == th || subs.watches(th) { pending_activity.insert(th.to_owned(), f); }
+                        continue
+                    }
                     for p in live_pushes(&f, &subs) {
                         if !send_frame(&mut tx, &hub, browser.as_ref(), conn.client, pack(&p, json_mode)).await? { return Ok(()) }
                     }
@@ -3918,7 +4379,7 @@ async fn socket_with_reg<S: AsyncRead + AsyncWrite + Unpin + Send>(
                     },
                     Out::Value(v) => if ext::wants_value(&v, wants_sheets) {
                         // a plot's "none" is binary like the plots (one decoder in the app); a browser frame's announcement is JSON
-                        let frame = if v["t"] == "plot" { let mut b = Vec::new(); cbor_plain(&v, &mut b); Message::Binary(b.into()) } else { pack(&v, json_mode) };
+                        let frame = if v["t"] == "plot" { Message::Binary(ext::plot_none(&v, browser.is_some()).into()) } else { pack(&v, json_mode) };
                         if !send_frame(&mut tx, &hub, browser.as_ref(), conn.client, frame).await? { return Ok(()) }
                     } } }
             _ = far_beat.tick() => { if !subs.lists().is_empty() {
@@ -3965,4 +4426,6 @@ async fn socket_with_reg<S: AsyncRead + AsyncWrite + Unpin + Send>(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::{bot_said, bot_streams, test_bot};
 

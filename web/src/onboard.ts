@@ -1,7 +1,9 @@
 // Hub-driven Onboarding Overlay for Backplane Web UI.
 // 1:1 visual, copy, and state parity with native/gpui/src/screens/onboard.rs.
 // Driven exclusively by the hub presenter (`onboard.view` / `onboard.act` with `{ web: true }`).
+import { copyText } from "./copy-text";
 import type { Family } from "./methods";
+import { isImeEvent, trapDialog } from "./dom";
 import { catPicker } from "./cat-picker";
 import { renderCloudCostCard, type CloudVmCostCardView } from "./cloud-cost-card";
 import { getLocale, t, trs } from "./i18n";
@@ -11,7 +13,7 @@ import {
   isSafeAuthUrl,
   type CloudProgressInput,
   type CloudProgressView,
-} from "./settings-model";
+} from "./prefs-model";
 
 export interface OnboardStepRail {
   id: string;
@@ -201,7 +203,7 @@ export interface OnboardTour {
   /** Inline KiCad path picker opened by "Use a KiCad I already have", shown directly under Tools. */
   kicad_locate?: OnboardRow | null;
   agents?: OnboardAgent[];
-  /** Rows behind "More options". Step 1: usage, data folder, Git, the 0.14 import, Enterprise. Step 3: where the assistant lives, Pair a phone. */
+  /** Rows behind "More options". Step 1: usage, data folder, the 0.14 import, Enterprise. Step 3: where the assistant lives, Pair a phone. */
   extras?: OnboardRow[];
   project?: OnboardProject | null;
   bots?: OnboardBotCard[];
@@ -242,7 +244,7 @@ export interface OnboardCallbacks {
   onFieldChange: (name: string, text: string) => void;
   onOpenUrl?: (url: string) => void;
   onOpenAccounts?: () => void;
-  mountConnectPanel?: (host: HTMLElement, provider: string) => void;
+  mountConnectPanel?: (host: HTMLElement, provider: string, pressed?: boolean) => void;
 }
 
 // Keep all shared onboarding + rail i18n keys in the Web bundle so dynamic hub `trs(...)` strings translate 100% in es/ja.
@@ -524,7 +526,7 @@ function renderStandardRow(
       inp.autocomplete = "off";
       inp.addEventListener("input", () => cb.onFieldChange(f.name, inp.value));
       inp.addEventListener("keydown", (ev) => {
-        if (ev.key !== "Enter") return;
+        if (isImeEvent(ev) || ev.key !== "Enter") return;
         ev.preventDefault();
         // the last step's own boxes launch (the assistant's name too, while it is not inside the cat control, whose Enter is its own)
         if ((f.name === "obproject" || f.name === "obfirst" || f.name === "obubername") && tourId === "start") {
@@ -732,7 +734,7 @@ function labelledField(f: OnboardField & { label: string }, cb: OnboardCallbacks
   inp.spellcheck = false;
   inp.addEventListener("input", () => cb.onFieldChange(f.name, inp.value));
   inp.addEventListener("keydown", (ev) => {
-    if (ev.key !== "Enter") return;
+    if (isImeEvent(ev) || ev.key !== "Enter") return;
     ev.preventDefault();
     cb.onAction("ob-next", "");
   });
@@ -888,7 +890,7 @@ export function renderOnboardTour(
     } else if (action === "ob-open-accounts" && cb.onOpenAccounts) {
       cb.onOpenAccounts();
     } else if (action === "copy") {
-      navigator.clipboard?.writeText(value).catch(() => {});
+      copyText(value).catch(() => {});
     } else {
       cb.onAction(action, value);
     }
@@ -1005,6 +1007,7 @@ export function renderOnboardTour(
         tokInp.autocomplete = "off";
         tokInp.addEventListener("input", () => cb.onFieldChange("obcloudtoken", tokInp.value));
         tokInp.addEventListener("keydown", (ev) => {
+          if (isImeEvent(ev)) return;
           if (ev.key === "Enter") {
             ev.preventDefault();
             cb.onAction("ob-cloud-token", "");
@@ -1172,15 +1175,27 @@ export function renderOnboardTour(
   host.append(root);
 }
 
+export interface OnboardOptions {
+  rpc: (method: Family<"onboard">, params: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  onOpen?: () => void;
+  onClose: (land: OnboardLandTarget | null) => void;
+  onOpenAccounts: () => void;
+  onResumeChange?: (resume: OnboardResumeBanner | null) => void;
+  mountConnectPanel?: (host: HTMLElement, provider: string, pressed?: boolean) => void;
+}
+
 /**
- * Live controller mounted inside Backplane Web UI (`app.ts`).
+ * Live controller mounted inside Backplane Web UI (`app.ts`, through `onboard-lazy.ts`).
  */
 export class OnboardOverlay {
   private host: HTMLElement;
+  private releaseTrap: (() => void) | null = null;
   private drafts: Record<string, string> = {};
   private tour: OnboardTour | null = null;
   private resumeBanner: OnboardResumeBanner | null = null;
   private wantOpen = false;
+  /** An agent's Sign in was pressed: the accounts box that is drawn next starts it. */
+  private wantSignIn = false;
   /** Presses so far: an answer to a view asked before the last one is old, and is dropped. */
   private presses = 0;
   private drawn = "";
@@ -1189,20 +1204,16 @@ export class OnboardOverlay {
   private poll: ReturnType<typeof setInterval> | undefined;
   private typing: ReturnType<typeof setTimeout> | undefined;
   private rpc: (method: Family<"onboard">, params: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  private onOpen?: () => void;
   private onClose: (land: OnboardLandTarget | null) => void;
   private onOpenAccounts: () => void;
   private onResumeChange?: (resume: OnboardResumeBanner | null) => void;
-  private mountConnectPanel?: (host: HTMLElement, provider: string) => void;
+  private mountConnectPanel?: (host: HTMLElement, provider: string, pressed?: boolean) => void;
   private keyHandler: (ev: KeyboardEvent) => void;
 
-  constructor(opts: {
-    rpc: (method: Family<"onboard">, params: Record<string, unknown>) => Promise<Record<string, unknown>>;
-    onClose: (land: OnboardLandTarget | null) => void;
-    onOpenAccounts: () => void;
-    onResumeChange?: (resume: OnboardResumeBanner | null) => void;
-    mountConnectPanel?: (host: HTMLElement, provider: string) => void;
-  }) {
+  constructor(opts: OnboardOptions) {
     this.rpc = opts.rpc;
+    this.onOpen = opts.onOpen;
     this.onClose = opts.onClose;
     this.onOpenAccounts = opts.onOpenAccounts;
     this.onResumeChange = opts.onResumeChange;
@@ -1215,8 +1226,13 @@ export class OnboardOverlay {
     window.addEventListener("keydown", this.keyHandler);
     // back in this tab while setup shows its agents: one installed or signed in somewhere else (a terminal, another tab) is found now
     window.addEventListener("focus", () => {
-      if (recheckOnReturn(this.tour)) void this.rpc("onboard.check", {}).catch(() => {});
+      this.recheck();
     });
+  }
+
+  /** The hub looks at the agents and tools again. The same press as Check again, but its answer is dropped: what is being typed stays, and the next poll draws what was found. */
+  public recheck(): void {
+    if (recheckOnReturn(this.tour)) void this.rpc("onboard.act", { web: true, action: "ob-check", value: "", drafts: {} }).catch(() => {});
   }
 
   public isOpen(): boolean {
@@ -1229,6 +1245,12 @@ export class OnboardOverlay {
 
   public async open(mode: "start" | "resume" = "resume"): Promise<void> {
     await this.act("ob-open", mode);
+  }
+
+  /** Draws what the hub answered while this chunk was still on its way. */
+  public show(tour: OnboardTour, resume: OnboardResumeBanner | null): void {
+    this.setResume(resume);
+    this.applyTour(tour);
   }
 
   public async refresh(force = false): Promise<void> {
@@ -1251,6 +1273,8 @@ export class OnboardOverlay {
     this.composing = false;
     clearInterval(this.poll);
     this.poll = undefined;
+    this.releaseTrap?.();
+    this.releaseTrap = null;
     this.host.classList.add("bp-hidden");
     this.host.innerHTML = "";
   }
@@ -1261,7 +1285,7 @@ export class OnboardOverlay {
   }
 
   private onKeyDown(ev: KeyboardEvent): void {
-    if (!this.tour) return;
+    if (!this.tour || this.composing || isImeEvent(ev)) return;
     if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
     const tag = (ev.target as HTMLElement | null)?.tagName || "";
     // a focused button or link keeps Enter for itself: a star or Install pressed by keyboard must not also leave the step
@@ -1290,9 +1314,14 @@ export class OnboardOverlay {
       clearInterval(this.poll);
       this.poll = undefined;
       this.drawn = "";
+      this.releaseTrap?.();
+      this.releaseTrap = null;
       this.host.classList.add("bp-hidden");
       this.host.innerHTML = "";
       return;
+    }
+    if (!prev && !this.releaseTrap) {
+      this.releaseTrap = trapDialog(this.host, { label: trs("Setup") });
     }
     // Enterprise's form is on step 1: its page opens once the hub has the address, and never from a later step
     if (this.wantOpen && tour.id === "setup" && tour.open_url && isOpenableUrl(tour.open_url)) {
@@ -1307,6 +1336,7 @@ export class OnboardOverlay {
     if (drawn === this.drawn) return;
     this.drawn = drawn;
     this.host.classList.remove("bp-hidden");
+    if (!prev) this.onOpen?.();
     const keep = prev?.id === tour.id ? this.place() : null;
     renderOnboardTour(this.host, tour, {
       onAction: (action, value) => { void this.act(action, value); },
@@ -1314,9 +1344,9 @@ export class OnboardOverlay {
         this.drafts[`@f.${name}`] = text;
         // a new name: what the last one was refused for is no longer kept
         if (name === "obubername") delete this.drafts["@ob.uber.err"];
-        // the project's folder follows its name until a folder is typed: the hub says it, so ask once the typing pauses
+        // the project's folder follows its name until a folder is typed, and its name a typed folder: the hub says it, so ask once the typing pauses
         // and an example stops being the chosen one once its prompt is edited
-        if (name === "obname" || name === "obprompt") {
+        if (name === "obname" || name === "obproject" || name === "obprompt") {
           clearTimeout(this.typing);
           this.typing = setTimeout(() => { if (this.tour) void this.refresh(); }, 200);
         }
@@ -1325,7 +1355,11 @@ export class OnboardOverlay {
         this.close();
         this.onOpenAccounts();
       },
-      mountConnectPanel: this.mountConnectPanel,
+      mountConnectPanel: this.mountConnectPanel && ((host, provider) => {
+        const pressed = this.wantSignIn;
+        this.wantSignIn = false;
+        this.mountConnectPanel!(host, provider, pressed);
+      }),
     });
     if (keep) this.putBack(keep);
   }
@@ -1360,6 +1394,8 @@ export class OnboardOverlay {
   private async act(action: string, value: string): Promise<void> {
     this.presses++;
     if (action === "ob-cloud-signin") this.wantOpen = true;
+    // drawn again even where nothing changed: a second press brings the sign-in back into view
+    if (action === "ob-connect") { this.wantSignIn = true; this.drawn = ""; }
     if (action === "ob-cloud-cancel" || action === "ob-cloud-local") this.wantOpen = false;
     try {
       const res = await this.rpc("onboard.act", {

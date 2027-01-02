@@ -1,4 +1,5 @@
 //! `backplane hub ...`: one command to look after a hub, the same on Windows, Linux and macOS.
+#[macro_use] #[path = "../../logline.rs"] mod logline;
 #[path = "../../build_version.rs"] mod build_version;
 #[allow(dead_code)] mod appkeep; // shared with the desktop app (native/gpui), which uses all of it
 mod cloud; mod http; mod keep; mod pair; mod plan; mod run; mod store; mod sys;
@@ -57,6 +58,7 @@ fn run_opts(a: &[String]) -> run::Opts {
             "--log" => o.log = Some(value(a, &mut i).into()), "--pidfile" => o.pidfile = Some(value(a, &mut i).into()), "--mem" => o.mem = value(a, &mut i),
             "--safe" => o.safe = true, "--default" => o.default_home = true,
             "--" => { o.hub_args = a[i + 1..].to_vec(); break }
+            "-h" | "--help" => { print!("{USAGE}"); std::process::exit(0) }
             _ => { eprint!("{USAGE}"); std::process::exit(2) }
         }
         i += 1;
@@ -69,6 +71,15 @@ fn home_of(c: &Cli) -> Option<PathBuf> {
     c.home.clone().or_else(|| std::env::var_os("BACKPLANE_HOME").map(PathBuf::from)).or_else(|| store::pointer().and_then(|p| fs::read_to_string(p).ok()).map(|s| PathBuf::from(s.trim())))
 }
 fn guard_up(d: &Dir) -> bool { File::open(d.path("lock")).map_or(false, |f| match f.try_lock() { Ok(()) => { let _ = f.unlock(); false } Err(_) => true }) }
+
+/// Whether a saved `launch.json` env entry should be applied when restarting a stopped guard.
+/// `BACKPLANE_PREFIX` acts as a fallback only when the caller did not supply a non-empty override.
+fn should_apply_saved_env(key: &str, caller_has_nonempty: impl Fn(&str) -> bool) -> bool {
+    if key.eq_ignore_ascii_case("BACKPLANE_PREFIX") {
+        return !caller_has_nonempty(key);
+    }
+    true
+}
 
 /// `backplane hub restart` when no guard runs: start one again from what the last one left, away from this terminal.
 fn start_guard(d: &Dir, safe: bool) -> Result<(), String> {
@@ -89,8 +100,14 @@ fn start_guard(d: &Dir, safe: bool) -> Result<(), String> {
         let mut c = Command::new(scopeprobe::program()); c.args(["--user", "--scope", "-q"]); if s.no_expand { c.arg("--expand-environment=no"); } c.arg("--").arg(&me); c
     } else { Command::new(&me) };
     c.args(&args).env_remove("BACKPLANE_AGENT_OWNER").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    for (k, v) in l["env"].as_object().into_iter().flatten() { if let Some(v) = v.as_str() { c.env(k, v); } }
     sys::detach(&mut c);
+    for (k, v) in l["env"].as_object().into_iter().flatten() {
+        if let Some(v) = v.as_str() {
+            if should_apply_saved_env(k, |name| std::env::var_os(name).is_some_and(|cur| !cur.is_empty())) {
+                c.env(k, v);
+            }
+        }
+    }
     c.spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
@@ -110,7 +127,7 @@ fn local_action(c: &Cli, action: &str, build: &str) -> i32 {
     let d = Dir::of(&home);
     if !guard_up(&d) {
         if action == "stop" { println!("no guard runs for {}", home.display()); return 0 }
-        return match start_guard(&d, action == "safe") { Ok(()) => { println!("no guard was running: started one"); wait_up(&d) } Err(e) => { eprintln!("{e}"); 1 } };
+        return match start_guard(&d, action == "safe") { Ok(()) => { println!("no guard was running: started one"); wait_up(&d, build, None) } Err(e) => { eprintln!("{e}"); 1 } };
     }
     let st = d.json("status.json");
     if !c.now && matches!(action, "restart" | "normal" | "safe" | "rollback" | "use" | "update") {
@@ -119,24 +136,43 @@ fn local_action(c: &Cli, action: &str, build: &str) -> i32 {
             if bg > 0 { eprintln!("{bg} thread(s) wait on background work (a shell or a subagent) that a restart would stop (their agents are told after it, unless restart.continue is off). Again with --now to go ahead."); return 4 }
         }
     }
+    let previous = st["hubPid"].as_u64().filter(|&pid| pid != 0);
     let id = format!("c{}-{}", now(), std::process::id());
     if let Err(e) = d.ask(action, build, "local", &id) { eprintln!("cannot reach the guard: {e}"); return 1 }
     for _ in 0..100 {
         let lr = d.json("status.json")["lastRequest"].clone();
-        if lr["id"] == id.as_str() { println!("{}", lr["text"].as_str().unwrap_or("")); if lr["ok"] != true { return 1 } return if action == "stop" { 0 } else { wait_up(&d) } }
+        if lr["id"] == id.as_str() { println!("{}", lr["text"].as_str().unwrap_or("")); if lr["ok"] != true { return 1 } return if action == "stop" { 0 } else { wait_up(&d, build, previous) } }
         std::thread::sleep(Duration::from_millis(100));
     }
     eprintln!("the guard did not answer: is it stuck? `backplane hub status`"); 1
 }
 
+// The request changes the build name before the previous hub stops.
+fn still_stopping(s: &Value, previous: Option<u64>) -> bool {
+    matches!(s["state"].as_str(), Some("running" | "safe")) && previous.is_some_and(|old| {
+        let pid = s["hubPid"].as_u64().unwrap_or(0);
+        pid == 0 || pid == old
+    })
+}
+
 /// Say how it came out: the guard's own word, once it settles.
-fn wait_up(d: &Dir) -> i32 {
+fn wait_up(d: &Dir, requested: &str, previous: Option<u64>) -> i32 {
     let (t0, mut last) = (now(), String::new());
     std::thread::sleep(Duration::from_millis(1500));
     while now() - t0 < 180 {
         let s = d.json("status.json"); let t = s["text"].as_str().unwrap_or("").to_string();
+        if still_stopping(&s, previous) {
+            std::thread::sleep(Duration::from_millis(300));
+            continue
+        }
         if t != last { println!("{t}"); last = t; }
-        if matches!(s["state"].as_str(), Some("running" | "safe")) { return 0 }
+        if matches!(s["state"].as_str(), Some("running" | "safe")) {
+            if !requested.is_empty() && s["build"] != requested {
+                eprintln!("The hub is running {}, but {requested} was requested.", s["build"].as_str().unwrap_or("an unknown build"));
+                return 1
+            }
+            return 0
+        }
         if s["state"] == "rescue" { return 1 }
         std::thread::sleep(Duration::from_millis(300));
     }
@@ -266,6 +302,7 @@ fn headless(a: &[String]) -> i32 {
     let mut i = 0;
     while i < a.len() {
         match a[i].as_str() {
+            "-h" | "--help" => { print!("{USAGE}"); return 0 }
             "--headless" => {}, "--foreground" => fg = true,
             "--home" => home = Some(value(a, &mut i).into()), "--port" => port = value(a, &mut i).parse().unwrap_or(0),
             _ => { eprint!("{USAGE}"); return 2 }
@@ -293,7 +330,7 @@ fn headless(a: &[String]) -> i32 {
     if let Err(e) = started { eprintln!("{e}"); return 1 }
     // the guard writes its status once it has started the hub
     for _ in 0..100 { if guard_up(&d) { break } std::thread::sleep(Duration::from_millis(100)); }
-    let code = wait_up(&d);
+    let code = wait_up(&d, "", None);
     if code == 0 { println!("Backplane's hub runs in the background for {} (port {}). Pair a phone: backplane pair. Stop it: backplane hub stop.", home.display(), d.json("status.json")["port"]); }
     code
 }
@@ -308,9 +345,43 @@ fn main() {
         Some("pair") => pair::run(&a[1..]),
         Some("cloud") => cloud::run(&a[1..]),
         Some("builds") => keep::keep(&a[1..]),
+        Some("-h" | "--help") => { print!("{USAGE}"); 0 }
         Some("--version") => { println!("backplane {}", crate::build_version::VERSION); 0 }
         None => open_app(None),
         _ => { eprint!("{USAGE}"); 2 }
     };
     std::process::exit(code)
+}
+
+#[cfg(test)]
+mod main_tests {
+    use super::*;
+
+    #[test]
+    fn the_new_name_on_the_old_process_is_not_a_start() {
+        for state in ["running", "safe"] {
+            let status = json!({"state":state, "build":"v2", "hubPid":42});
+            assert!(still_stopping(&status, Some(42)));
+            assert!(!still_stopping(&status, Some(41)));
+            assert!(!still_stopping(&status, None));
+        }
+    }
+
+    #[test]
+    fn a_different_running_build_does_not_confirm_an_update() {
+        let home = crate::tmp::dir("wrong-version");
+        let d = Dir::of(&home);
+        std::fs::create_dir_all(&d.0).unwrap();
+        d.put("status.json", r#"{"state":"running","build":"v1"}"#).unwrap();
+        assert_eq!(wait_up(&d, "v2", None), 1);
+        assert_eq!(wait_up(&d, "v1", None), 0);
+    }
+
+    #[test]
+    fn saved_prefix_acts_only_as_fallback_on_guard_restart() {
+        assert!(should_apply_saved_env("BACKPLANE_PREFIX", |_| false));
+        assert!(!should_apply_saved_env("BACKPLANE_PREFIX", |k| k.eq_ignore_ascii_case("BACKPLANE_PREFIX")));
+        assert!(!should_apply_saved_env("backplane_prefix", |k| k.eq_ignore_ascii_case("BACKPLANE_PREFIX")));
+        assert!(should_apply_saved_env("BACKPLANE_NO_UPDATE", |_| true));
+    }
 }

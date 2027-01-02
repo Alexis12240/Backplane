@@ -212,6 +212,7 @@ fun ViewerScreen(thread: DThread, file: String = "", line: Int = 0, back: () -> 
                 gerbersSupported = DataClient.has("gerbers"),
                 currentTab = tab,
                 hasFileLink = file.isNotEmpty(),
+                openedTab = target?.tab.orEmpty(),
             )
             if (out.refetch) {
                 railRefreshTick++
@@ -336,7 +337,7 @@ fun ViewerScreen(thread: DThread, file: String = "", line: Int = 0, back: () -> 
                     .background(splitBg)
                     .semantics {
                         selected = splitToggle.active
-                        stateDescription = Msg.android_viewer_split
+                        contentDescription = Msg.android_viewer_split
                     }
                     .clickable {
                         val out = railState.toggleSplit(tab, lastDesignTab)
@@ -425,6 +426,8 @@ fun ViewerScreen(thread: DThread, file: String = "", line: Int = 0, back: () -> 
             val f = files ?: return@remember emptyList()
             resolveActiveSheets(DataClient.sheetHierarchy, f.root, topSch, rawTargetSch, standaloneRoot)
         }
+        // Hand this down as a lambda, never as `::openSheet`: two references to one local function are equal whatever they captured, so Compose keeps the
+        // first one, made before the hub's sheets came, and a tap then looks its row up in an empty list (issue #3948; LocalFunctionReferenceTest).
         fun openSheet(idOrPath: String, nameHint: String = "") {
             if (idOrPath.isEmpty()) {
                 if (standaloneRoot.isNotEmpty()) {
@@ -457,7 +460,8 @@ fun ViewerScreen(thread: DThread, file: String = "", line: Int = 0, back: () -> 
                 sheetInstance = matched.id
                 sheetNameHint = matched.name
             } else {
-                sheetPick = resolveProjectSheetPath(idOrPath, "", root) ?: normalizeWatchPath(idOrPath, root)
+                val file = sheetFileOf(idOrPath)
+                sheetPick = resolveProjectSheetPath(file, "", root) ?: normalizeWatchPath(file, root)
                 sheetInstance = ""
                 sheetNameHint = nameHint
             }
@@ -471,7 +475,8 @@ fun ViewerScreen(thread: DThread, file: String = "", line: Int = 0, back: () -> 
                     var hasPanels by remember(root) { mutableStateOf(false) }
                     var mgmtOpen by remember(root) { mutableStateOf("") }
                     var mgmtH by remember { mutableIntStateOf(0) }
-                    val gap = with(androidx.compose.ui.platform.LocalDensity.current) { 44.dp.roundToPx() }
+                    val density = androidx.compose.ui.platform.LocalDensity.current
+                    var gap by remember { mutableIntStateOf(with(density) { 50.dp.roundToPx() }) } // the closed strip's own height
                     Box(Modifier.fillMaxSize()) {
                         Column(Modifier.fillMaxSize()) {
                             Box(Modifier.weight(1f)) {
@@ -479,9 +484,9 @@ fun ViewerScreen(thread: DThread, file: String = "", line: Int = 0, back: () -> 
                                 PlotTab(thread, "board", target?.path?.takeIf { target?.tab == "Board" } ?: board?.pcb.orEmpty(), files == null || files?.pcb.orEmpty().isNotEmpty() || board != null || target != null, Msg.android_viewer_noboard,
                                     cover = if (hasPanels && mgmtOpen.isNotEmpty() && mgmtOpen != "plan") (mgmtH - gap).coerceAtLeast(0) else 0, power = mgmtOpen == "power")
                             }
-                            if (hasPanels && mgmtOpen != "plan") Spacer(Modifier.height(44.dp))
+                            if (hasPanels && mgmtOpen != "plan") Spacer(Modifier.height(with(density) { gap.toDp() }))
                         }
-                        MgmtHost(panelsOf, root, Modifier.align(Alignment.BottomCenter).onSizeChanged { mgmtH = it.height }) { has, op ->
+                        MgmtHost(panelsOf, root, Modifier.align(Alignment.BottomCenter).onSizeChanged { mgmtH = it.height; if (mgmtOpen.isEmpty() && it.height > 0) gap = it.height }) { has, op ->
                             hasPanels = has
                             mgmtOpen = op
                         }
@@ -519,7 +524,8 @@ fun ViewerScreen(thread: DThread, file: String = "", line: Int = 0, back: () -> 
                     var hasPanels by remember(root) { mutableStateOf(false) }
                     var mgmtOpen by remember(root) { mutableStateOf("") }
                     var mgmtH by remember { mutableIntStateOf(0) }
-                    val gap = with(androidx.compose.ui.platform.LocalDensity.current) { 44.dp.roundToPx() }
+                    val density = androidx.compose.ui.platform.LocalDensity.current
+                    var gap by remember { mutableIntStateOf(with(density) { 50.dp.roundToPx() }) } // the closed strip's own height
                     Box(Modifier.weight(1f).fillMaxWidth()) {
                         Column(Modifier.fillMaxSize()) {
                             Box(Modifier.weight(1f)) {
@@ -535,14 +541,14 @@ fun ViewerScreen(thread: DThread, file: String = "", line: Int = 0, back: () -> 
                                     sheetInstance = sheetInstance,
                                     sheetNameHint = sheetNameHint,
                                     root = root,
-                                    onSheet = ::openSheet,
+                                    onSheet = { id, hint -> openSheet(id, hint) },
                                     cover = if (hasPanels && mgmtOpen.isNotEmpty() && mgmtOpen != "plan") (mgmtH - gap).coerceAtLeast(0) else 0,
                                     power = mgmtOpen == "power",
                                 )
                             }
-                            if (hasPanels && mgmtOpen != "plan") Spacer(Modifier.height(44.dp))
+                            if (hasPanels && mgmtOpen != "plan") Spacer(Modifier.height(with(density) { gap.toDp() }))
                         }
-                        MgmtHost(panelsOf, root, Modifier.align(Alignment.BottomCenter).onSizeChanged { mgmtH = it.height }) { has, op ->
+                        MgmtHost(panelsOf, root, Modifier.align(Alignment.BottomCenter).onSizeChanged { mgmtH = it.height; if (mgmtOpen.isEmpty() && it.height > 0) gap = it.height }) { has, op ->
                             hasPanels = has
                             mgmtOpen = op
                         }
@@ -550,11 +556,11 @@ fun ViewerScreen(thread: DThread, file: String = "", line: Int = 0, back: () -> 
                 }
                 "3D" -> PlotTab(thread, "3d", board?.pcb.orEmpty(), files == null || files?.pcb.orEmpty().isNotEmpty() || board != null, Msg.android_viewer_noboard)
                 "Gerbers" -> PlotTab(thread, "gerbers", "", true, Msg.gpui_panestate_empty_gerbers)
-                "Split" -> SplitTab(thread, files, board, sheetPick, sheetInstance, sheetNameHint, standaloneRoot, activeSheets, ::openSheet)
+                "Split" -> SplitTab(thread, files, board, sheetPick, sheetInstance, sheetNameHint, standaloneRoot, activeSheets, { id, hint -> openSheet(id, hint) })
                 "Diff" -> DiffTab(thread)
                 "Review" -> ReviewTab(thread)
                 "Mech" -> MechTab(thread, target?.path?.takeIf { target?.tab == "Mech" })
-                "System" -> SystemTab(files?.systems) { rel ->
+                "System" -> SystemTab(files?.systems, { rel -> target = Target("Mech", rel); tab = "Mech"; railState = railState.onLocalSelect() }) { rel ->
                     target = Target("Board", rel)
                     files?.let { selectBoard(rel, it) }
                     tab = "Board"
@@ -584,13 +590,12 @@ fun ViewerScreen(thread: DThread, file: String = "", line: Int = 0, back: () -> 
     }
 }
 
-/** The project's multi-board systems as a list: the schematic and the 3D assembly are drawn by the desktop app. A press opens a board. */
+/** The project's multi-board systems as a list. A press opens a board, or the 3D assembly on the Mech tab. */
 @Composable
-private fun SystemTab(systems: List<BoardSystem>?, open: (String) -> Unit) {
+private fun SystemTab(systems: List<BoardSystem>?, openAssembly: (String) -> Unit, open: (String) -> Unit) {
     if (systems == null) { CircularProgressIndicator(Modifier.padding(24.dp)); return }
     if (systems.isEmpty()) { DText(Msg.hub_view_system_none, dcs.onSurfaceVariant, 14, Modifier.padding(24.dp).testTag("system.none"), lines = 4); return }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).testTag("system.list")) {
-        DText(Msg.gpui_c_system_desktop, dcs.onSurfaceVariant, 13, Modifier.padding(horizontal = 12.dp, vertical = 10.dp), lines = 4)
         systems.forEachIndexed { i, s ->
             DLine()
             Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp)) {
@@ -599,6 +604,10 @@ private fun SystemTab(systems: List<BoardSystem>?, open: (String) -> Unit) {
                 ViewerSystem.troubles(s).forEach { DText(it, dwarn, 13, Modifier.padding(top = 6.dp), lines = 6) }
                 if (s.boards.isEmpty() && s.unread.isEmpty()) DText(Msg.gpui_c_system_no_boards, dcs.onSurfaceVariant, 13, Modifier.padding(top = 6.dp), lines = 2)
             }
+            if (s.asmRel.isNotEmpty()) Row(
+                Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { openAssembly(s.asmRel) }.padding(horizontal = 12.dp, vertical = 8.dp).testTag("system.$i.assembly"),
+                verticalAlignment = Alignment.CenterVertically,
+            ) { DText(Msg.gpui_c_system_assembly, dcs.primary, 14, bold = true, lines = 1) }
             s.boards.forEach { b ->
                 val note = ViewerSystem.note(b)
                 Row(
@@ -886,6 +895,10 @@ internal fun resolveProjectSheetPath(rawFile: String, currentFile: String, root:
     return cleaned
 }
 
+/** The file of a sheet row's id (`file|ordinal`), a plain path as it is: an id whose row is gone from the tree still opens its file. */
+internal fun sheetFileOf(idOrPath: String): String =
+    idOrPath.substringBeforeLast('|').takeIf { it.endsWith(".kicad_sch") && idOrPath.drop(it.length + 1).toIntOrNull() != null } ?: idOrPath
+
 internal fun sheetFileMatches(sheetFile: String, path: String, root: String = ""): Boolean {
     if (path.isEmpty() || sheetFile.isEmpty()) return false
     val normSheet = sheetFile.replace('\\', '/')
@@ -1129,17 +1142,19 @@ private fun PlotTab(
     root: String = "",
     onSheet: (String, String) -> Unit = { _, _ -> },
 ) {
-    val scope = rememberCoroutineScope()
+    // Menu and layer replies belong to the drawing that requested them.
+    val scope = key(thread.id, kind, path) { rememberCoroutineScope() }
     val three = kind == "3d"
     val head = if (three) "2|" else if (kind == "schematic") "1|" else "0|"
-    var error by remember { mutableStateOf("") }
-    var info by remember { mutableStateOf("") }
-    var picked by remember { mutableStateOf("") }
-    var lit by remember { mutableStateOf(emptyList<String>()) } // the tapped piece's part and net, lit (the cross-probe)
-    var layers by remember { mutableStateOf<DataClient.Layers?>(null) }
-    var refs by remember { mutableStateOf<List<DataClient.Ref>?>(null) }
-    var comparing by remember { mutableStateOf("") }
-    var menu by remember { mutableStateOf(false) }
+    var error by remember(thread.id, kind, path) { mutableStateOf("") }
+    var info by remember(thread.id, kind, path) { mutableStateOf("") }
+    var picked by remember(thread.id, kind, path) { mutableStateOf("") }
+    var lit by remember(thread.id, kind, path) { mutableStateOf(emptyList<String>()) } // the tapped piece's part and net, lit (the cross-probe)
+    var layers by remember(thread.id, kind, path) { mutableStateOf<DataClient.Layers?>(null) }
+    var refs by remember(thread.id, kind, path) { mutableStateOf<List<DataClient.Ref>?>(null) }
+    var comparing by remember(thread.id, kind, path) { mutableStateOf("") }
+    var menu by remember(thread.id, kind, path) { mutableStateOf(false) }
+    var boxed by remember(thread.id, kind, path) { mutableStateOf<Boxed?>(null) }
     LaunchedEffect(thread.id, kind, path, has, DataClient.conn == DataClient.Conn.ONLINE) {
         if (!has) return@LaunchedEffect
         error = ""; layers = null; refs = null; comparing = ""; info = ""; picked = ""; lit = emptyList()
@@ -1161,7 +1176,7 @@ private fun PlotTab(
         if (moved && comparing.isNotEmpty()) runCatching { DataClient.compare(thread.id, layerKind, comparing, r.bits, path) }
         Unit
     }; Unit }
-    LaunchedEffect(kind, path, bits) { if (!three && bits != 0 && DataClient.has("layers")) act("", "") }
+    LaunchedEffect(thread.id, kind, path, bits) { if (!three && bits != 0 && DataClient.has("layers")) act("", "") }
     // a management row (a BOM line, a finding) lights its parts here, through the hub's probe of the plot on show
     val asked = DataClient.lightRefs; val nets = DataClient.lightNets
     var goTo by remember { mutableStateOf(DataClient.goToRefs to emptyList<String>()) }   // a BOM row's tap (its count) and its parts: the view centres on them
@@ -1190,14 +1205,30 @@ private fun PlotTab(
     var hiddenBodies by remember(thread.id, kind, path) { mutableStateOf(emptySet<Int>()) }
     var hudCollapsed by remember(thread.id, kind, path) { mutableStateOf(false) }
     var drawnFam by remember(thread.id, kind, path) { mutableStateOf<String?>(null) }
+    if (BuildConfig.DEBUG) LaunchedEffect(drawnFam) { drawnFam?.let { android.util.Log.i("bpview", "$kind drew: $it") } }
     val sheetHits = remember(kind, sheets, currentFile, sheetInstance, sheetNameHint, root, frame?.key, frame?.none) {
         if (kind == "schematic" && frame != null && frame.none.isEmpty()) sheetHitsFor(sheets, currentFile, sheetInstance, root, sheetNameHint) else emptyList()
     }
     val onSheetNow by rememberUpdatedState(onSheet)
-    Box(Modifier.fillMaxSize().background(dcs.background)) {
+    // the modes: what one finger does, and the marks for the thread (MarkLayer.kt)
+    val markable = comparing.isEmpty() && canMark(thread)
+    val markKey = if (!markable) "" else if (three) mesh?.takeIf { it.mesh != null }?.key.orEmpty() else frame?.takeIf { it.none.isEmpty() }?.key.orEmpty()
+    val hand = rememberHand(thread.id, markKey, kind + path)
+    hand.surface = surfaceRef
+    hand.boxes = markable && (kind == "board" || kind == "schematic") && DataClient.has("boxSelect")
+    hand.covered = boxed != null || info.isNotEmpty() || menu || refs != null
+    hand.onBox = { r -> scope.launch { boxPlot(hand, r, kind, markKey, shownFile(path, kind, root), layers)?.let { b -> boxed = b; lit = b.lit; info = ""; picked = "" } } }
+    LaunchedEffect(hand.mode) { if (hand.mode.tool != null) { menu = false; refs = null; info = ""; picked = ""; lit = emptyList() }; if (hand.mode != ViewerMode.SELECT) { boxed = null; hand.marquee = null } }
+    val send: suspend (MarkDraft) -> Unit = { d ->
+        if (kind == "board" || kind == "schematic") sendMarks(hand, d, markKey, thread.id, layers, aeLight)
+        else sendMarkedPicture(hand, d, thread.id, if (three) "3D view" else "Gerber files", path)
+    }
+    val gone = coversLastDrawing(three, frame)
+    LaunchedEffect(gone) { if (gone) { info = ""; picked = ""; lit = emptyList(); boxed = null; hand.marquee = null } } // its card would open a sheet of a drawing that is not there
+    ViewerFrame(hand, if (has && (frame != null || mesh != null)) ViewerMode.main(markable, markKey.isNotEmpty()) else emptyList(), three, send, Modifier.background(dcs.background)) {
         AndroidView(factory = { PlotSurface(it).also { s -> s.defaultBg(bg); surfaceRef = s } }, modifier = Modifier.fillMaxSize().testTag("viewer.surface"), onRelease = { it.releaseGl(); if (surfaceRef === it) surfaceRef = null }, update = { s ->
             surfaceRef = s
-            s.defaultBg(bg)
+            s.defaultBg(bg); s.hand = hand
             s.onDrawn = { fam -> drawnFam = fam }
             s.bindSource(thread.id + "\u0000" + kind + "\u0000" + path)
             s.setThree(three)
@@ -1218,7 +1249,7 @@ private fun PlotTab(
             }
             // The canvas has already resolved overlapping pieces. A miss deselects.
             s.onPick = { p ->
-                if (p == null || frame == null) { info = ""; picked = ""; lit = emptyList(); s.mark("") }
+                if (p == null || frame == null || frame.none.isNotEmpty()) { info = ""; picked = ""; lit = emptyList(); s.mark("") }
                 else {
                     val (at, idx) = p
                     val f = frame
@@ -1251,8 +1282,8 @@ private fun PlotTab(
             NetMapLegend(netMap, aeLight, Modifier.align(Alignment.TopEnd).padding(8.dp).onSizeChanged { legend = it })
         }
         val waitingDraw = waitingForFirstDraw(three, frame, drawnFam)
-        if ((!three && (frame == null || waitingDraw)) || (three && mesh?.mesh == null && frame == null)) {
-            Box(Modifier.fillMaxSize().background(dcs.background))
+        if ((!three && (frame == null || waitingDraw)) || gone || (three && mesh?.mesh == null && frame == null)) {
+            DrawingCover()
         }
         val say = when {
             !has -> none
@@ -1263,7 +1294,7 @@ private fun PlotTab(
         }
         if (frame?.badReference == true) PlotRetry(frame, Modifier.align(Alignment.Center))
         else if (say.isNotEmpty() && three && mesh?.mesh != null) DMono(Tr.t(say), dcs.onSurfaceVariant, 11, Modifier.align(Alignment.TopStart).padding(8.dp).background(dcs.surfaceVariant.copy(alpha = 0.85f)).padding(8.dp).testTag("viewer.note"))
-        else if (say.isNotEmpty()) DMono(Tr.t(say), dcs.onSurfaceVariant, 12, Modifier.align(Alignment.Center).padding(24.dp))
+        else if (say.isNotEmpty()) DMono(Tr.t(say), dcs.onSurfaceVariant, 12, Modifier.align(Alignment.Center).padding(24.dp), lines = 4)
         else if (three && (mesh?.mesh == null || mesh.decoding)) Loading(Msg.android_viewer_loading3d, Modifier.align(Alignment.Center))
         else if (!three && (frame == null || waitingDraw)) CircularProgressIndicator(Modifier.align(Alignment.Center))
         val progress = parts?.label.orEmpty()
@@ -1280,7 +1311,9 @@ private fun PlotTab(
             if (menu) LayerMenu(l, layersPresent, act, Modifier.align(Alignment.TopStart).padding(top = 44.dp, start = 8.dp))
             refs?.let { rows -> RefMenu(rows, { c -> refs = null; scope.launch { runCatching { DataClient.compare(thread.id, kind, c, l.bits, path); comparing = c }.onFailure { error = it.message ?: "" } } }, Modifier.align(Alignment.TopStart).padding(top = 44.dp, start = 8.dp)) }
         }
-        if (info.isNotEmpty()) {
+        val typing = (hand.draft?.writing ?: -1) >= 0
+        boxed?.takeIf { !typing }?.let { b -> BoxedCard(b, thread.id, Modifier.align(Alignment.BottomCenter)) { boxed = null; lit = emptyList(); hand.marquee = null } }
+        if (info.isNotEmpty() && !typing) {
             val openTarget = if (kind == "schematic") Probe.sheetTarget(info, sheets, currentFile, sheetInstance, root, sheetNameHint) else null
             ProbeCard(
                 info = info,
@@ -1386,17 +1419,19 @@ private fun MechTab(thread: DThread, open: String?) {
         }
     }
     val m = mech
+    // a file asked for that the project's list does not name (a multi-board assembly) comes first in it
+    val parts = m?.let { if (open.isNullOrEmpty() || open in it.parts) it.parts else listOf(open) + it.parts }
     Column(Modifier.fillMaxSize()) {
         when {
-            m == null -> CircularProgressIndicator(Modifier.padding(24.dp))
-            m.parts.isEmpty() -> DMono(Msg.android_mech_none, dcs.onSurfaceVariant, 12, Modifier.padding(24.dp))
+            parts == null -> CircularProgressIndicator(Modifier.padding(24.dp))
+            parts.isEmpty() -> DMono(Msg.android_mech_none, dcs.onSurfaceVariant, 12, Modifier.padding(24.dp))
             else -> {
                 Row(
                     Modifier.fillMaxWidth().background(dcs.surfaceVariant).horizontalScroll(rememberScrollState()).padding(8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    m.parts.forEach { p ->
+                    parts.forEach { p ->
                         DMono(
                             p.substringAfterLast('/'),
                             if (p == part) dcs.onPrimary else dcs.onSurface,
@@ -1445,7 +1480,7 @@ private fun MechTab(thread: DThread, open: String?) {
                 if (errMsg.isNotEmpty()) {
                     DMono(errMsg, dcs.error, 11, Modifier.fillMaxWidth().background(dcs.surfaceVariant).padding(horizontal = 12.dp, vertical = 4.dp))
                 }
-                if (part == null) LaunchedEffect(m) { part = m.parts.first() }
+                if (part == null) LaunchedEffect(m) { part = parts.first() }
                 part?.let { MechSolid(thread, it) }
             }
         }
@@ -1461,6 +1496,7 @@ private fun MechTab(thread: DThread, open: String?) {
 }
 
 private class SolidCraftBridge(
+    private val onBootFailure: () -> Unit,
     private val onReady: () -> Unit,
     private val onSaving: () -> Unit,
     private val onSaved: (String) -> Unit,
@@ -1473,7 +1509,10 @@ private class SolidCraftBridge(
             "bp:solidcraft:ready" -> onReady()
             "bp:solidcraft:saving" -> onSaving()
             "bp:solidcraft:saved" -> onSaved(obj.optString("path"))
-            "bp:solidcraft:error" -> onError(obj.optString("error"))
+            "bp:solidcraft:error" -> {
+                if (obj.optString("op") == "boot") onBootFailure()
+                onError(obj.optString("error"))
+            }
         }
     }
 }
@@ -1548,8 +1587,10 @@ private fun SolidCraftWebModal(title: String, launch: Triple<String, String, Str
                             settings.loadWithOverviewMode = true
                             settings.allowFileAccess = false
                             settings.allowContentAccess = false
+                            val served = java.util.concurrent.atomic.AtomicReference<SolidEngine.Engine>()
                             addJavascriptInterface(
                                 SolidCraftBridge(
+                                    onBootFailure = { served.getAndSet(null)?.bootFailed() },
                                     onReady = { mainHandler.post { loading = false } },
                                     onSaving = { mainHandler.post { saving = true; statusIsError = false } },
                                     onSaved = { p ->
@@ -1571,6 +1612,18 @@ private fun SolidCraftWebModal(title: String, launch: Triple<String, String, Str
                                 "BackplaneBridge",
                             )
                             webViewClient = object : android.webkit.WebViewClient() {
+                                override fun shouldInterceptRequest(
+                                    view: android.webkit.WebView?, request: android.webkit.WebResourceRequest?,
+                                ): android.webkit.WebResourceResponse? {
+                                    if (request == null || request.method != "GET" || request.isForMainFrame ||
+                                        request.requestHeaders.keys.any { it.equals("Range", ignoreCase = true) }) return null
+                                    val engine = SolidEngine.open(ctx.cacheDir, expectedOrigin, request.url.toString(), token)
+                                        ?: return null
+                                    served.set(engine)
+                                    val headers = mapOf("X-Uncompressed-Length" to engine.length.toString(), "Content-Length" to engine.length.toString())
+                                    return android.webkit.WebResourceResponse("application/wasm", null, 200, "OK", headers, engine.stream)
+                                }
+
                                 override fun shouldOverrideUrlLoading(view: android.webkit.WebView?, request: android.webkit.WebResourceRequest?): Boolean {
                                     val u = request?.url ?: return true
                                     val o = "${u.scheme}://${u.authority}"
@@ -1647,10 +1700,18 @@ private fun MechSolid(thread: DThread, path: String) {
     var hiddenBodies by remember(thread.id, path) { mutableStateOf(emptySet<Int>()) }
     var hudCollapsed by remember(thread.id, path) { mutableStateOf(false) }
     val mechBg = dcs.background.toArgb() and 0xFFFFFF
-    Box(Modifier.fillMaxSize().background(dcs.background)) {
+    val markKey = if (canMark(thread)) mesh?.takeIf { it.mesh != null }?.key.orEmpty() else ""
+    val hand = rememberHand(thread.id, markKey, path); val scope = rememberCoroutineScope()
+    var boxed by remember(thread.id, path) { mutableStateOf<Boxed?>(null) }
+    hand.surface = surfaceRef
+    hand.boxes = markKey.isNotEmpty() && DataClient.has("boxSelect")
+    hand.covered = boxed != null
+    hand.onBox = { r -> scope.launch { boxed = boxModel(hand, r, markKey, path) } }
+    LaunchedEffect(hand.mode) { if (hand.mode != ViewerMode.SELECT) { boxed = null; hand.marquee = null } }
+    ViewerFrame(hand, ViewerMode.main(hand.boxes, markKey.isNotEmpty()), true, { d -> sendMarkedPicture(hand, d, thread.id, "model", path) }, Modifier.background(dcs.background)) {
         AndroidView(factory = { PlotSurface(it).also { s -> s.defaultBg(mechBg); surfaceRef = s } }, modifier = Modifier.fillMaxSize().testTag("mech.surface"), onRelease = { it.releaseGl(); if (surfaceRef === it) surfaceRef = null }, update = { s ->
             surfaceRef = s
-            s.defaultBg(mechBg)
+            s.defaultBg(mechBg); s.hand = hand
             s.bindSource(thread.id + "\u0000mech\u0000" + path); s.setThree(true)
             s.backdrop(vbg)
             s.onOrbitBasisChanged = { o -> orbitHolder.value = o }
@@ -1683,6 +1744,7 @@ private fun MechSolid(thread: DThread, path: String) {
                 onToggleHud = { hudCollapsed = !hudCollapsed },
             )
         }
+        boxed?.let { b -> BoxedCard(b, thread.id, Modifier.align(Alignment.BottomCenter).padding(bottom = 58.dp)) { boxed = null; hand.marquee = null } } // (over the row of views)
     }
 }
 
@@ -2387,15 +2449,35 @@ private fun QuickEdit(thread: DThread, path: String, b: ByteArray, saved: (ByteA
     var note by remember(path) { mutableStateOf("") }
     var conflict by remember(path) { mutableStateOf<String?>(null) }
     var busy by remember(path) { mutableStateOf(false) }
-    LaunchedEffect(path) { loaded = DataClient.fileLoad(thread.id, path); loaded?.let { if (!it.binary) text = TextFieldValue(it.text) } }
+    var loading by remember(path) { mutableStateOf(true) }
+    suspend fun load() {
+        loading = true
+        val next = DataClient.fileLoad(thread.id, path)
+        if (next == null || next.binary || next.truncated) {
+            note = Msg.android_file_bad
+        } else {
+            loaded = next
+            text = TextFieldValue(next.text)
+            conflict = null
+            note = ""
+        }
+        loading = false
+    }
+    LaunchedEffect(path) { load() }
     val base = loaded?.text ?: String(b, Charsets.UTF_8)
     val dirty = text.text != base
-    val canSave = dirty && loaded != null && loaded?.truncated != true && !busy
+    val canSave = dirty && loaded != null && loaded?.truncated != true && !busy && !loading
     fun save(over: Boolean) {
-        val l = loaded ?: return; busy = true
+        if (busy) return
+        val l = loaded ?: return
+        val sent = text.text
+        val sha = if (over) conflict ?: return else l.sha
+        busy = true
         scope.launch {
-            when (val r = DataClient.fileSave(thread.id, path, text.text, if (over) conflict ?: "" else l.sha)) {
-                is DataClient.Saved.Ok -> { loaded = l.copy(text = text.text, sha = r.sha); conflict = null; note = Msg.android_files_saved; saved(text.text.toByteArray()) }
+            when (val r = DataClient.fileSave(thread.id, path, sent, sha)) {
+                is DataClient.Saved.Ok -> { loaded = l.copy(text = sent, sha = r.sha); conflict = null
+                    note = if (text.text == sent) Msg.android_files_saved else ""
+                    saved(sent.toByteArray()) }
                 is DataClient.Saved.Conflict -> { conflict = r.sha; note = Msg.android_files_conflict }
                 is DataClient.Saved.Failed -> note = r.why
             }
@@ -2406,21 +2488,23 @@ private fun QuickEdit(thread: DThread, path: String, b: ByteArray, saved: (ByteA
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             ViewChip(Msg.android_files_read, !editing, "edit.read") { editing = false }
             Spacer(Modifier.width(6.dp))
-            ViewChip(Msg.android_files_edit, editing, "edit.edit") { editing = true }
+            ViewChip(Msg.android_files_edit, editing, "edit.edit") {
+                if (loaded != null) editing = true else if (!loading) scope.launch { load() }
+            }
             Spacer(Modifier.weight(1f))
             if (dirty) DMono("● " + Msg.android_files_unsaved, dcs.tertiary, 12, Modifier.padding(end = 8.dp).testTag("edit.dirty"))
             DBtn(Msg.android_files_save, true, enabled = canSave, busy = busy, modifier = Modifier.testTag("edit.save")) { save(false) }
         }
         if (conflict != null) Row(Modifier.fillMaxWidth().background(dcs.errorContainer).padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             DMono(Msg.android_files_conflict, dcs.onErrorContainer, 12, Modifier.weight(1f))
-            DBtn(Msg.android_files_reload, false, small = true) { scope.launch { loaded = DataClient.fileLoad(thread.id, path); loaded?.let { text = TextFieldValue(it.text) }; conflict = null } }
+            DBtn(Msg.android_files_reload, false, !busy && !loading, small = true) { scope.launch { load() } }
             Spacer(Modifier.width(6.dp))
-            DBtn(Msg.android_files_overwrite, false, small = true, danger = true) { save(true) }
+            DBtn(Msg.android_files_overwrite, false, !busy && !loading, small = true, danger = true) { save(true) }
         }
-        if (note.isNotEmpty() && conflict == null) DMono(note, dcs.onSurfaceVariant, 11, Modifier.padding(horizontal = 12.dp).testTag("edit.note"))
+        if (note.isNotEmpty() && (conflict == null || note == Msg.android_file_bad)) DMono(note, dcs.onSurfaceVariant, 11, Modifier.padding(horizontal = 12.dp).testTag("edit.note"))
         DLine()
         if (editing) {
-            BasicTextField(text, { text = it }, Modifier.fillMaxSize().padding(12.dp).testTag("edit.field"),
+            BasicTextField(text, { text = it }, Modifier.fillMaxSize().padding(12.dp).testTag("edit.field"), readOnly = loading,
                 textStyle = androidx.compose.ui.text.TextStyle(color = dcs.onSurface, fontFamily = BpMono, fontSize = 13.sp),
                 cursorBrush = androidx.compose.ui.graphics.SolidColor(dcs.primary))
         } else {
@@ -2434,18 +2518,85 @@ private fun QuickEdit(thread: DThread, path: String, b: ByteArray, saved: (ByteA
 @Composable
 private fun PdfPreview(b: ByteArray) {
     val ctx = androidx.compose.ui.platform.LocalContext.current
-    var page by remember(b) { mutableIntStateOf(0) }
+    val scope = rememberCoroutineScope()
+    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
     val file = remember(b) { java.io.File(ctx.cacheDir, "preview.pdf").also { it.writeBytes(b) } }
-    val r = remember(b) { runCatching { android.graphics.pdf.PdfRenderer(android.os.ParcelFileDescriptor.open(file, android.os.ParcelFileDescriptor.MODE_READ_ONLY)) }.getOrNull() }
-    DisposableEffect(b) { onDispose { runCatching { r?.close() } } }
-    if (r == null) { DMono(Msg.android_pdf_bad, dcs.error, 12, Modifier.padding(16.dp)); return }
-    val bmp = remember(b, page) { r.openPage(page).use { p -> val w = 1080; val h = (w * p.height.toFloat() / p.width).toInt()
-        android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888).also { it.eraseColor(android.graphics.Color.WHITE); p.render(it, null, null, android.graphics.pdf.PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY) } }.asImageBitmap() }
+    val pfd = remember(b) { runCatching { android.os.ParcelFileDescriptor.open(file, android.os.ParcelFileDescriptor.MODE_READ_ONLY) }.getOrNull() }
+    val renderer = remember(b) { pfd?.let { runCatching { android.graphics.pdf.PdfRenderer(it) }.getOrNull() } }
+    val renderLock = remember(b) { Any() }
+    val cache = remember(b) { android.util.LruCache<Int, androidx.compose.ui.graphics.ImageBitmap>(12) }
+    val aspects = remember(b) { mutableStateMapOf<Int, Float>() }
+    var closed by remember(b) { mutableStateOf(false) }
+    DisposableEffect(b) {
+        onDispose {
+            closed = true
+            synchronized(renderLock) {
+                runCatching { renderer?.close() }
+                runCatching { pfd?.close() }
+            }
+        }
+    }
+    if (renderer == null) { DMono(Msg.android_pdf_bad, dcs.error, 12, Modifier.padding(16.dp)); return }
+    val count = renderer.pageCount
+    val currentPage by remember { derivedStateOf { (listState.firstVisibleItemIndex + 1).coerceIn(1, count.coerceAtLeast(1)) } }
     Column(Modifier.fillMaxSize().testTag("preview.pdf")) {
         Row(Modifier.fillMaxWidth().padding(8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            DBtn("‹", false, page > 0) { page-- }; DMono(Msg.android_pdf_page(page + 1, r.pageCount), dcs.onSurface, 12); DBtn("›", false, page + 1 < r.pageCount) { page++ }
+            DBtn("‹", false, currentPage > 1) { scope.launch { listState.animateScrollToItem((currentPage - 2).coerceAtLeast(0)) } }
+            DMono(Msg.android_pdf_page(currentPage, count), dcs.onSurface, 12)
+            DBtn("›", false, currentPage < count) { scope.launch { listState.animateScrollToItem(currentPage.coerceAtMost(count - 1)) } }
         }
-        Image(bmp, null, Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), contentScale = ContentScale.FillWidth)
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            items(count, key = { it }) { idx ->
+                var bmp by remember(b, idx) { mutableStateOf(cache.get(idx)) }
+                LaunchedEffect(b, idx) {
+                    if (bmp == null) {
+                        val rendered = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            synchronized(renderLock) {
+                                if (closed) return@synchronized null
+                                runCatching {
+                                    renderer.openPage(idx).use { p ->
+                                        val ratio = (p.width.toFloat() / p.height.coerceAtLeast(1)).coerceIn(0.3f, 3.0f)
+                                        aspects[idx] = ratio
+                                        val w = 1080
+                                        val h = (w / ratio).toInt().coerceIn(64, 4096)
+                                        android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888).also {
+                                            it.eraseColor(android.graphics.Color.WHITE)
+                                            p.render(it, null, null, android.graphics.pdf.PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                        }.asImageBitmap()
+                                    }
+                                }.getOrNull()
+                            }
+                        }
+                        if (rendered != null) {
+                            cache.put(idx, rendered)
+                            bmp = rendered
+                        }
+                    }
+                }
+                val ratio = aspects[idx] ?: (595f / 842f)
+                val img = bmp
+                if (img != null) {
+                    Image(
+                        img,
+                        null,
+                        Modifier.fillMaxWidth().border(1.dp, dcs.outlineVariant),
+                        contentScale = ContentScale.FillWidth,
+                    )
+                } else {
+                    Box(
+                        Modifier.fillMaxWidth().aspectRatio(ratio).background(Color.White).border(1.dp, dcs.outlineVariant),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        DMono("${idx + 1}", dcs.onSurfaceVariant, 12)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2503,6 +2654,8 @@ private fun SplitTab(
         }
     }
     val clear = { pickSeq++; info = ""; lit = emptyMap() }
+    val schGone = coversLastDrawing(three = false, frame = sch)
+    LaunchedEffect(schGone) { if (schGone) clear() }
     val openSheetFromSplit: (String, String) -> Unit = { id, name -> clear(); onSheet(id, name) }
     val showFallbackBar = sheets.size <= 1 && sheetPick.isNotEmpty() &&
         (standaloneRoot.isEmpty() || !sheetFileMatches(sheetPick, standaloneRoot, root))
@@ -2562,6 +2715,15 @@ private fun SplitTab(
         }
     }
 }
+
+/** Over a surface whose drawing is not to be seen: it takes the touches too, or a tap would pick a part or open a sheet under it. */
+@Composable
+private fun DrawingCover() {
+    Box(Modifier.fillMaxSize().background(dcs.background).pointerInput(Unit) {
+        awaitPointerEventScope { while (true) awaitPointerEvent().changes.forEach { it.consume() } }
+    })
+}
+
 @Composable
 private fun PlotRetry(frame: PlotFrame, modifier: Modifier) {
     Column(modifier.padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -2588,14 +2750,15 @@ private fun SplitPane(label: String, source: String, frame: PlotFrame?, mesh: Me
             s.onSheet = { id -> onSheetNow(id) }
             s.onPick = { p ->
                 val f = frameNow
-                if (p == null || f == null) untapNow() else tapNow(f.key, p.first, p.second)
+                if (p == null || f == null || f.none.isNotEmpty()) untapNow() else tapNow(f.key, p.first, p.second)
             }
             s.markAll(lit)
         })
+        if (coversLastDrawing(three, frame)) DrawingCover()
         DMono(tabLabel(label).uppercase(), dcs.onSurfaceVariant, 10, Modifier.align(Alignment.TopStart).padding(6.dp))
         val say = if (none.isNotEmpty()) none else frame?.none.orEmpty()
         if (frame?.badReference == true) PlotRetry(frame, Modifier.align(Alignment.Center))
-        else if (say.isNotEmpty()) DMono(Tr.t(say), dcs.onSurfaceVariant, 11, Modifier.align(Alignment.Center).padding(12.dp))
+        else if (say.isNotEmpty()) DMono(Tr.t(say), dcs.onSurfaceVariant, 11, Modifier.align(Alignment.Center).padding(12.dp), lines = 4)
         else if (frame == null && (!three || mesh == null)) CircularProgressIndicator(Modifier.align(Alignment.Center).size(24.dp))
         pick?.invoke(Modifier.align(Alignment.TopEnd))
     }
@@ -2777,10 +2940,12 @@ private fun ReportPage(thread: DThread, kind: String, ticks: Boolean) {
     }
 }
 @Composable
-private fun CommentsPage(thread: DThread) {
+private fun CommentsPage(thread: DThread) = key(DataClient.usingKey, thread.id) {
     val scope = rememberCoroutineScope()
     var list by remember { mutableStateOf<List<DataClient.Comment>?>(null) }
-    var draft by remember { mutableStateOf("") }
+    val box = remember { DataClient.box("review-comment/${thread.id}") }
+    var draft by remember { mutableStateOf(DataClient.draft(box)) }
+    var adding by remember { mutableStateOf(false) }
     var err by remember { mutableStateOf("") }
     suspend fun load() { runCatching { DataClient.comments(thread.id) }.onSuccess { list = it }.onFailure { err = it.message ?: "" } }
     LaunchedEffect(thread.id) { load() }
@@ -2800,9 +2965,22 @@ private fun CommentsPage(thread: DThread) {
         }
         DLine()
         Row(Modifier.fillMaxWidth().background(dcs.surfaceVariant).padding(8.dp), verticalAlignment = Alignment.Bottom) {
-            Box(Modifier.weight(1f)) { DField(draft, { draft = it }, Msg.android_comment_hint, Modifier.testTag("review.composer"), 4) }
+            Box(Modifier.weight(1f)) { DField(draft, { draft = it; DataClient.setDraft(box, it) }, Msg.android_comment_hint, Modifier.testTag("review.composer"), 4) }
             Spacer(Modifier.width(8.dp))
-            DBtn(Msg.common_add, true, draft.isNotBlank(), Modifier.testTag("review.add")) { val t = draft; draft = ""; scope.launch { runCatching { DataClient.comment(thread.id, "add") { put("text", t) } }.onFailure { err = it.message ?: "" }; load() } }
+            DBtn(Msg.common_add, true, !adding && draft.isNotBlank(), Modifier.testTag("review.add")) {
+                val sent = draft
+                adding = true
+                err = ""
+                scope.launch {
+                    try {
+                        DataClient.comment(thread.id, "add") { put("text", sent) }
+                        DataClient.boxSent(box, sent)
+                        if (draft == sent) draft = ""
+                        load()
+                    } catch (e: Exception) { err = e.message ?: Msg.android_failed_generic }
+                    finally { adding = false }
+                }
+            }
         }
     }
 }

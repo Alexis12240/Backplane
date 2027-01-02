@@ -20,7 +20,6 @@ import { cutOutline } from "./outline";
 import { PhoneStill } from "./phone_still.ts";
 import { decodePng } from "./png.ts";
 import { RECORDER_SCRIPT } from "./recorder.ts";
-import { resumePaused } from "./resume.ts";
 import { ShotFiles } from "./shotfile.ts";
 
 type Json = Record<string, any>;
@@ -1193,7 +1192,10 @@ function handedOver(a: Json, o: Owner, p: Page): string {
   const at = o.active && !o.active.isClosed() ? o.active : null;
   if (at && externalPages.has(at)) return "";
   if (a.start !== true && a.again !== true) return "";
-  const left = o.going?.url ?? (at && !blankPage(at.url()) ? at.url() : a.again !== true && typeof a.homeUrl === "string" ? a.homeUrl : "");
+  const live = o.going?.url ?? (at && !blankPage(at.url()) ? at.url() : "");
+  // a tab that opened blank and shows a page by now: the person went there while this helper was on its way, and the start page stays away
+  if (!live && a.start === true && blankPage(String(a.seed ?? "")) && !notLoaded(p)) return "";
+  const left = live || (a.again !== true && typeof a.homeUrl === "string" ? a.homeUrl : "");
   if (at && left && !blankPage(at.url()) && notLoaded(p)) return left;
   return (left === a.seed && a.again !== true) || left === p.url() ? "" : left;
 }
@@ -1211,12 +1213,10 @@ async function attachOnce(a: Json, name: string): Promise<Json> {
   if (keepLive()) return { attached: false, live: tabsEvent(o) };
   let b = external.get(ep);
   if (!b || !b.isConnected()) {
-    useBunWs(); process.env.PW_CHROMIUM_ATTACH_TO_OTHER = "1";
+    useBunWs(true); // a window the page opens is attached once it is a page (bunws.ts LateAttach)
     b = await chromium.connectOverCDP(ep, { timeout: 15000 });
     external.set(ep, b);
-    // a window the page opens is created paused for a debugger, and Playwright's own attach to it waits on it: resume it (see resume.ts)
-    const rs = await fetch(`${ep.replace(/\/$/, "")}/json/version`).then((r) => r.json()).then((j: any) => resumePaused(String(j.webSocketDebuggerUrl))).catch(() => null);
-    b.on("disconnected", () => { try { rs?.close(); } catch {} external.delete(ep); for (const o of owners.values()) { o.tabs = o.tabs.filter((t) => !externalPages.has(t) || !t.isClosed()); } });
+    b.on("disconnected", () => { external.delete(ep); for (const o of owners.values()) { o.tabs = o.tabs.filter((t) => !externalPages.has(t) || !t.isClosed()); } });
   }
   const urls: string[] = Array.isArray(a.urls) ? a.urls.map(String) : [];
   const want = urls[Number(a.active) | 0] ?? "", target = typeof a.target === "string" ? a.target : undefined;

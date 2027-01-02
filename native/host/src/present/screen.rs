@@ -2159,6 +2159,7 @@ impl Recent {
     }
     fn draw(&self, params: &Value, defer_snap: bool) -> Option<crate::presenter::Presented> {
         prof!("present.recent");
+        prof_phase!(let phase); prof_phase!(phase, "present.recent.setup");
         let plain = |v: Value| crate::presenter::Presented { value: v, snap: None, snap_bots_in_body: false, picker_agents: None, thread_entries: None, viewer_mech: None, project_page: None, usage: None };
         if params["target"]["kind"]=="bot" && params["nativeSidebar"]==json!(1) && !params["botPage"].is_object() && !text(&params["target"],"id").contains('~') { return Some(plain(json!({"stale":true}))) } // an unknown bot: STALE_VIEW
         if params["target"]["kind"]=="room" && params["nativeSidebar"]==json!(1) && !params["roomPage"].is_object() { return Some(plain(json!({"stale":true}))) } // an unknown room: STALE_VIEW
@@ -2190,7 +2191,8 @@ impl Recent {
             }
             owned_info = info;
             Some(&owned_info)
-        } else if shows_thread(params) || shows_swarm_models(params) || !text(&params["session"]["drafts"], "@ppage").is_empty() || text(&params["target"], "kind") == "room" {
+        } else if shows_thread(params) || shows_swarm_models(params) || !text(&params["session"]["drafts"], "@ppage").is_empty() || text(&params["target"], "kind") == "room"
+            || matches!(text(params,"action"),"row-delete"|"delete") || !text(&params["session"]["drafts"], "@del").is_empty() { // Delete asks with the terminals open in the thread
             shared_info = _hub.info_arc();
             Some(shared_info.as_ref())
         } else {
@@ -2242,7 +2244,9 @@ impl Recent {
         // on a concurrent `Mirrors::fold` write lock never extends `lock.hold.state.read` (and never stalls
         // `commit.transforms` on `state.write`). Also prepare `reg`, `here`, `reg_fp`, `marks`, and
         // `FAR_ORIGINS` outside `state.read`.
+        prof_phase!(phase, "present.recent.mirrors");
         let lock_res = m.shown(|far| {
+            prof_phase!(phase, "present.recent.marks");
             let reg = crate::net::registry::cached_arc();
             let here = m.here();
             let reg_fp = crate::net::registry::remote_fingerprint(&here);
@@ -2252,6 +2256,7 @@ impl Recent {
             SECTION_HUB.with(|h| *h.borrow_mut() = Arc::downgrade(&_hub));
             let marks: HashMap<String, Value> = far.iter().map(|(n, _)| n).chain([&here]).map(|n| (n.clone(), m.mark(n))).collect();
             policies.with_state(|st| {
+                prof_phase!(phase, "present.recent.scan");
                 let roots_key = (st.state_id.0, st.join_rev, st.projects.len());
                 let need_missing_scan = roots_due || hw_due
                     || self.cache.lock().ok().map_or(true, |c| c.warmed_roots_key != Some(roots_key));
@@ -2288,6 +2293,7 @@ impl Recent {
                     });
                 let warm_plan = (missing_roots, missing_hw, all_roots, missing_skill_cwd, missing_viewer_root);
                 let world_key = WorldKey::of(st, far, m, reg_fp);
+                prof_phase!(phase);
                 let (j_arc, cached_merged_arc, pre_merged_opt) = shared_join_and_merged(st, far, m, &reg);
                 let cached_merged_arc = Some(cached_merged_arc);
                 let env = ViewEnv {
@@ -2302,12 +2308,14 @@ impl Recent {
                     ..env
                 };
                 let res = recent_unified_with_merged_env_presented_inner(st, far, &Unified { far: &j_arc.far, marks: &marks, here: &here, rows: &j_arc.rows }, pre_merged_opt.as_deref(), params, env);
+                prof_phase!(phase, "present.recent.release");
                 drop(pre_merged_opt);
                 (res, warm_plan, (j_arc, cached_merged_arc, reg))
             })
         });
         match lock_res {
             Some((presented_opt, (missing_roots, missing_hw, all_roots, missing_skill_cwd, missing_viewer_root), (j_arc, cached_merged_arc, reg))) => {
+                prof_phase!(phase, "present.recent.warm");
                 if let Some(root) = missing_viewer_root {
                     super::viewer::warm_root_scan_async_then(root, bump_on_warm.clone());
                 }
@@ -2330,9 +2338,11 @@ impl Recent {
                         super::sections::warm_hardware_cache_async_then(all_roots, bump_on_warm.clone());
                     }
                 }
+                prof_phase!(phase, "present.recent.drop");
                 drop_arc_off_thread(Some(j_arc));
                 drop_arc_off_thread(cached_merged_arc);
                 drop_arc_off_thread(Some(reg));
+                prof_phase!(phase);
                 match presented_opt {
                     Some((mut pr, pack_plan)) => {
                         if let Some(plan) = pack_plan {
@@ -2392,7 +2402,7 @@ pub fn shows_thread(p: &Value) -> bool { matches!(text(&p["target"],"kind"),"thr
 pub fn shows_swarm_models(p: &Value) -> bool { (text(&p["target"],"kind")=="room" && p["roomPage"]["swarm"].is_object()) || !text(&p["session"]["drafts"],"@snew").is_empty() || text(p,"action")=="swarm-new" }
 /// The uberbot a state names, when it is one of its bots ("" for none)
 /// A room the person may rename or delete from its row: this machine's, listed in the sidebar (no bots' exchange, swarm or direct line)
-fn room_mine(st: &State, id: &str) -> bool { !id.is_empty() && !id.contains('~') && !id.starts_with("dm:") && st.rooms_nav.get(id).map_or(false,|r|!r.ephemeral && !r.swarm()) }
+fn room_mine(st: &State, id: &str) -> bool { !id.is_empty() && !id.contains('~') && !id.starts_with("dm:") && st.rooms_nav.get(id).map_or(false,|r|r.listed(id)) }
 fn uber_in(st: &State) -> String { let u=setting(st,"uber.bot"); if !u.is_empty() && st.bots_nav.contains_key(u) { u.to_string() } else { String::new() } }
 /// The uberbot's row while its home machine does not answer, `(mood, note)`: asleep on a computer (most likely asleep or off), unreachable on a cloud machine: the presence line's word for each (net/presence.rs).
 pub fn away_word(cloud: bool) -> (&'static str, &'static str) { if cloud { ("away", "unreachable") } else { ("sleep", "asleep") } }
@@ -2403,10 +2413,11 @@ pub fn home_is_cloud(home_at: &str, boat: &str) -> bool {
 }
 /// The sidebar's bots: this hub's, then each shown linked machine's (`<link>~<id>`, with its machine's `mark`). The uberbot leads: this hub's own, or with
 /// none a linked machine's (`bots::api::uber_shown`, the rule `bots.list` follows), drawn in Bub's place.
-fn bots(st: &State, far: &[(String,&State)], un: &Unified, hub: &str, now: u64) -> Vec<Value> {
+fn bots(st: &State, far: &[(String,&State)], un: &Unified, c: &super::sections::Ctx) -> Vec<Value> {
+    let (hub,now)=(c.hub,c.now);
     let uber=crate::bots::api::uber_shown(&uber_in(st),&far.iter().map(|(_,f)|uber_in(f)).collect::<Vec<_>>());
-    let mut rows=bot_rows(st,hub,now,&uber,&Value::Null);
-    for (m,f) in far { rows.extend(bot_rows(f,hub,now,&uber,&un.mark(m))); }
+    let mut rows=bot_rows(st,st,c,&uber,&Value::Null);
+    for (m,f) in far { rows.extend(bot_rows(st,f,c,&uber,&un.mark(m))); }
     rows.sort_by_key(|r| !r["uber"].as_bool().unwrap_or(false)); // (stable: each machine's own order kept)
     // a home move (net/homemove.rs, the setting `home.moving`): the uberbot's own row says where it is going while it goes, and once that it did not
     // while it moves the row says working; a move that did not happen leaves the row as it was (the bot is well and where it was: the presence line
@@ -2421,7 +2432,9 @@ fn bots(st: &State, far: &[(String,&State)], un: &Unified, hub: &str, now: u64) 
     rows
 }
 /// One state's bots as sidebar rows (its own only: a mirror's bots are `<link>~<id>`, never re-listed by this hub's state)
-fn bot_rows(st: &State, hub: &str, now: u64, uber: &str, mark: &Value) -> Vec<Value> {
+/// `work`: the bot's own threads, listed under it (botwork.rs; `here` keeps the folds).
+fn bot_rows(here: &State, st: &State, c: &super::sections::Ctx, uber: &str, mark: &Value) -> Vec<Value> {
+    let (hub,now)=(c.hub,c.now);
     let far=!mark.is_null();
     let mut bots: Vec<_>=st.bots_nav.iter().filter(|(id,_)|id.contains('~')==far).collect();
     bots.sort_by(|(ia,a),(ib,b)| (**ib==uber).cmp(&(**ia==uber)).then(a.created.cmp(&b.created)).then(ia.cmp(ib))); // the uberbot leads
@@ -2437,7 +2450,7 @@ fn bot_rows(st: &State, hub: &str, now: u64, uber: &str, mark: &Value) -> Vec<Va
             else if now>t.map_or(0,|t|t.activity).saturating_add(900) { ("sleep","resting") }else{("idle","ready")};
         json!({"id":format!("{hub}|{id}"),"name":name,"title":name,"act":if b.thread.is_empty(){"remote"}else{"bot"},
             "look":b.look,"color":b.color,"mood":mood,"note":note,"about":b.about,"uber":!uber.is_empty()&&**id==uber,"sel":false,"remote":false,"peer":"","cat":format!("{}:{mood}",b.look),"key":id,"link":"",
-            "nav":if b.thread.is_empty(){format!("@remote:{id}")}else{format!("{hub}|{}",b.thread)},"mark":mark,"menu":bot_menu(id,&b.name,!far && **id!=uber)})
+            "nav":if b.thread.is_empty(){format!("@remote:{id}")}else{format!("{hub}|{}",b.thread)},"mark":mark,"menu":bot_menu(id,&b.name,!far && **id!=uber),"work":super::botwork::work(here,st,c,id,&name,mark)})
     }).collect()
 }
 /// The sidebar's rooms (permanent ones only: a bots' exchange, `RoomNav.ephemeral`, is never listed): this hub's, then each shown linked machine's (with its `mark`); a room kept on both machines (a room shared across them) is listed once, as this hub's.
@@ -2446,15 +2459,17 @@ fn rooms(st: &State, far: &[(String,&State)], un: &Unified, hub: &str) -> Vec<Va
     for (m,f) in far { rows.extend(room_rows(f,hub,&un.mark(m),&|id| st.rooms_nav.contains_key(&crate::net::far::local(id)))); }
     rows
 }
+/// A room's name in a list; `dup`: another there has it, so its id tells them apart
+pub(super) fn room_name(id: &str, r: &crate::state::RoomNav, dup: bool) -> String { if dup { format!("{} · {}",r.name,crate::net::far::local(id)) } else { r.name.clone() } }
+/// `project`: the one project a room belongs to (`State::room_project`): its row lists it (present/sections.rs), so the clients' Crew list leaves it out; "" for the rest.
 fn room_rows(st: &State, hub: &str, mark: &Value, here: &dyn Fn(&str)->bool) -> Vec<Value> {
     let far=!mark.is_null();
-    let mut rooms: Vec<_>=st.rooms_nav.iter().filter(|(id,r)|!r.ephemeral && !r.swarm() && !crate::net::far::local(id).starts_with("dm:") && id.contains('~')==far && !here(id)).collect(); rooms.sort_by_key(|(id,_)|*id);
+    let mut rooms: Vec<_>=st.rooms_nav.iter().filter(|(id,r)|r.listed(id) && id.contains('~')==far && !here(id)).collect(); rooms.sort_by_key(|(id,_)|*id);
     let mut name_counts: HashMap<String, usize> = HashMap::with_capacity(rooms.len());
     let lowers: Vec<String> = rooms.iter().map(|(_, r)| { let l = r.name.to_ascii_lowercase(); *name_counts.entry(l.clone()).or_insert(0) += 1; l }).collect();
     rooms.iter().zip(&lowers).map(|((id,r), low)| {
         let dup = name_counts.get(low).copied().unwrap_or(0) > 1;
-        let name=if dup { format!("{} · {}",r.name,crate::net::far::local(id)) }else{r.name.clone()};
-        json!({"id":format!("{hub}|{id}"),"name":name,"members":r.members,"sel":false,"nav":format!("@room:{id}"),"mark":mark,"menu":room_menu(id,!far)})
+        json!({"id":format!("{hub}|{id}"),"name":room_name(id,r,dup),"members":r.members,"project":st.room_project(r).unwrap_or(""),"sel":false,"nav":format!("@room:{id}"),"mark":mark,"menu":room_menu(id,!far)})
     }).collect()
 }
 /// A bot row's right-click menu (the clients draw it as it is): Delete bot for this machine's bots but the uberbot (`side-bot-delete`, asked
@@ -2464,7 +2479,7 @@ fn bot_menu(id: &str, name: &str, mine: bool) -> Value {
     json!([{"id":"delete","label":"Delete bot","action":"side-bot-delete","value":id,"confirm":true,"note":crate::bots::api::delete_ask(name)["body"]}])
 }
 /// A room row's right-click menu: this machine's rooms can be renamed and deleted (`room-rename`, `room-delete`, asked twice); a linked machine's room is that machine's.
-fn room_menu(id: &str, mine: bool) -> Value {
+pub(super) fn room_menu(id: &str, mine: bool) -> Value {
     if !mine { return json!([]) }
     json!([{"id":"rename","label":"Rename","action":"room-rename","value":id},{"id":"delete","label":"Delete room","action":"room-delete","value":id,"confirm":true}])
 }
@@ -2697,7 +2712,7 @@ fn header_mark(far: &[(String,&State)],tst: &State,un: &Unified) -> Option<Value
 /// What `link-file` does to the session, before it is presented: the thread it opens (and the thread on show), the session with that
 /// thread's viewer on the file, and the commands (its watch); or a note, or a path for the system (a file of no design in no project).
 enum LinkFile { Open { thread: String, shown: String, session: Value, cmds: Vec<Value> }, Note(&'static str), Os(String) }
-fn link_file_of(st: &State,p: &Value,href: &str) -> LinkFile {
+fn link_file_of(st: &State,far: &[(String,&State)],p: &Value,href: &str) -> LinkFile {
     use super::filelink::{plan, Plan};
     let hub=text(p,"hub").to_string();
     let mut session=p.get("session").filter(|s|s.is_object()).cloned().unwrap_or(json!({}));
@@ -2712,6 +2727,27 @@ fn link_file_of(st: &State,p: &Value,href: &str) -> LinkFile {
         _ => String::new(),
     };
     let shown=shown.rsplit_once('|').map_or(shown.as_str(),|(_,r)|r).to_string();
+    let reference = crate::md::refs::parse(crate::data::link::split_line(href).0).filter(|r| r.kind=="file");
+    let scope = reference.as_ref().and_then(|r| r.rest.first()).map_or("", String::as_str);
+    let target = if scope.contains('~') { scope } else { &shown };
+    if target.contains('~') {
+        let Some((peer, thread)) = far.iter().find_map(|(_, peer)| {
+            if peer.threads.get(target).is_some_and(|t| !t.deleted) { return Some((*peer, target.to_string())) }
+            super::filelink::thread_for(peer, target, &shown).map(|thread| (*peer, thread))
+        }) else { return LinkFile::Note("That file is not on this hub.") };
+        let root = super::viewer::root_of(peer, &thread);
+        let raw = if let Some(mut r) = reference {
+            if !r.rest[0].contains('~') { r.rest[0] = crate::net::far::id(&crate::net::far::link(&thread), &r.rest[0]); }
+            let Some(path) = super::filelink::file_ref(peer, &r.rest) else { return LinkFile::Note("That file is not on this hub.") };
+            path
+        } else { href.to_string() };
+        let Some(rel) = super::filelink::peer_relative(&root, &raw) else { return LinkFile::Note("That file is not in this project.") };
+        session["sel"] = json!(thread);
+        let Some(o) = super::viewer::files_action(peer, &hub, &session, "fm-open", &rel) else { return LinkFile::Note("That file does not open here.") };
+        crate::session::patch::merge(&mut session, &o.patch);
+        session["drafts"]["@ppage"]=json!("");
+        return LinkFile::Open { thread, shown, session, cmds:o.before }
+    }
     let home=crate::plat::dirs::home_or_empty();
     // a design file named alone (`main.kicad_sch`) that is not at the thread's root: the one of that name below it
     let base=super::filelink::root_of(st,&shown);
@@ -2740,7 +2776,7 @@ fn link_file(st: &State,far: &[(String,&State)],un: &Unified,p: &Value,href: &st
     if !mine(p) { return refused("target.or-native-sidebar") }
     let hub=text(p,"hub").to_string();
     let mut c=p.clone(); c["action"]=json!(""); c["value"]=json!("");
-    match link_file_of(st,p,href) {
+    match link_file_of(st,far,p,href) {
         LinkFile::Note(n) => { c["action"]=json!("link-note"); c["value"]=json!(n); recent_unified(st,far,un,&c) }
         LinkFile::Os(path) => {
             let mut v=recent_unified(st,far,un,&c)?; let rid=v["session"]["rid"].as_u64().unwrap_or(0);
@@ -2825,7 +2861,10 @@ fn recent_unified_with_merged_env_presented_inner<'a>(st: &'a State,far: &[(Stri
     // a file clicked in a message or a note (present/filelink.rs): its project's thread and the viewer tab that draws it, never the system's app;
     // a `backplane://file/<scope>/<path>` link is the same
     if text(p,"action")=="link-file" { let href=text(p,"value").to_string(); return link_file(st,far,un,p,&href).map(plain) }
-    if text(p,"action")=="link-open" { if let Some(r)=crate::md::refs::parse(text(p,"value").trim()).filter(|r|r.kind=="file") {
+    if text(p,"action")=="link-open" { if let Some(r)=crate::md::refs::parse(crate::data::link::split_line(text(p,"value").trim()).0).filter(|r|r.kind=="file") {
+        if text(&p["target"],"id").contains('~') || r.rest.first().is_some_and(|s| s.contains('~')) {
+            return link_file(st,far,un,p,text(p,"value")).map(plain)
+        }
         let Some(path)=super::filelink::file_ref(st,&r.rest) else { let mut c=p.clone(); c["action"]=json!("link-note"); c["value"]=json!("That file is not on this hub."); return recent_unified(st,far,un,&c).map(plain) };
         return link_file(st,far,un,p,&path).map(plain) } }
     // `backplane://settings/<page>` (an agent's "Open Settings, CAD" when KiCad or FreeCAD is missing): Settings on that page, as its own button
@@ -2903,8 +2942,9 @@ fn recent_unified_with_merged_env_presented_inner<'a>(st: &'a State,far: &[(Stri
     // Skip all action dispatchers (including `onboard::act`, `swarmform::act`, `botforms::act`, `settings::act`)
     // on idle `view.update` calls (`action.is_empty()`).
     if !action.is_empty() {
-    let store_opt=SECTION_HUB.with(|h|h.borrow().upgrade().map(|hub|hub.store.clone()));
-    let dispatched=crate::session::dispatch::dispatch_with_session(&crate::session::dispatch::StoreStateFacts(st,store_opt.as_ref()),p,&session);
+    let (store_opt,far_view)=SECTION_HUB.with(|h|h.borrow().upgrade().map_or((None,None),|hub|(Some(hub.store.clone()),hub.far())));
+    let far_at=far_view.and_then(|v|far.iter().find(|(_,f)|f.threads.contains_key(thread)).map(|(_,f)|(&**f,v)));
+    let dispatched=crate::session::dispatch::dispatch_with_session(&crate::session::dispatch::StoreStateFacts{st,store:store_opt.as_ref(),far:far_at},p,&session);
     if let Some(out)=dispatched {
         session=out.session; cmds=[read_cmds.clone(),out.cmds].concat();
         if action=="select" && session["drafts"].is_object() { session["drafts"]["@ppage"]=json!(""); } // a thread opened: the project page it came from shuts
@@ -2968,18 +3008,24 @@ fn recent_unified_with_merged_env_presented_inner<'a>(st: &'a State,far: &[(Stri
         "side-machine" => { session["drafts"]["@machine"]=json!(value); },
         // the sidebar's sections (present/sections.rs): a fold, a project's page, a project pin, a group's name, a project moved to a group, task folders
         "side-section" | "project-page" | "project-pin" | "project-fold" | "thread-hide" | "swarm-settle" | "group-rename" | "group-rename-start" | "group-move" | "group-new-start" | "project-archive" | "project-wait" | "projects-settle" | "projects-unsettle" | "recent-read-all" | "tabs-order" | "pane-fold" | "pane-size" | "folder-new" | "folder-new-start" | "folder-rename" | "folder-rename-start" | "folder-delete" | "folder-fold" | "thread-file" => {
-            let owned_rows;
-            let rows=match pre_merged {
-                Some(r)=>r,
-                None=>{
-                    owned_rows=match (env.mirrors, env.reg_keep) {
-                        (Some(m), Some(reg)) => merged_list_with_reg(st, far, m, reg),
-                        _ => merged_here(st, far, un),
-                    };
-                    &owned_rows
-                }
+            let now = p["now"].as_u64().unwrap_or(0) / 1000;
+            let act = if let ("project-fold", Some(cm)) = (action, env.cached_merged) {
+                super::sections::cached_project_fold(st, cm, value, now)
+            } else {
+                let owned_rows;
+                let rows = match pre_merged {
+                    Some(r) => r,
+                    None => {
+                        owned_rows = match (env.mirrors, env.reg_keep) {
+                            (Some(m), Some(reg)) => merged_list_with_reg(st, far, m, reg),
+                            _ => merged_here(st, far, un),
+                        };
+                        &owned_rows
+                    }
+                };
+                super::sections::act(st, rows, action, value, &session["drafts"], now)
             };
-            let Some(a)=super::sections::act(st,rows,action,value,&session["drafts"],p["now"].as_u64().unwrap_or(0)/1000) else { return refused("action.sidebar-section") };
+            let Some(a) = act else { return refused("action.sidebar-section") };
             if let Some(k)=a.open_toggle { if !session["open"].is_object() { session["open"]=json!({}); } let was=flag(&session,&k); session["open"][k]=json!(!was); }
             for k in a.clear { session["drafts"][k]=json!(""); }
             for (k,v) in a.drafts { session["drafts"][k]=json!(v); }
@@ -3174,14 +3220,20 @@ fn recent_unified_with_merged_env_presented_inner<'a>(st: &'a State,far: &[(Stri
             cmds.push(json!({"type":"send","hub":hub,"text":json!({"id":rid,"m":"bots.task","p":q}).to_string()}));
             session["rid"]=json!(rid+1);
         },
-        "mem-forget"|"recall-toggle"|"routine-toggle"|"routine-run"|"routine-delete" if bot_page.is_object() => {
+        "mem-forget"|"recall-toggle"|"bot-mode"|"routine-toggle"|"routine-run"|"routine-again"|"routine-delete" if bot_page.is_object() => {
             let bot=text(&p["target"],"id"); let rid=session["rid"].as_u64().unwrap_or(0);
             let row=bot_page["routines"].as_array().and_then(|rs|rs.iter().find(|r|text(r,"id")==value));
             let (m,q)=match (action,row) {
                 ("mem-forget",_)=>("bots.forget",json!({"bot":bot,"key":value})),
                 // Settings' infinite context switch (bots/recall): "on" or "off"
+                // Settings' Long work: "coordinator" (threads of its own) or "worker" (its chat), bots/own.rs
+                ("bot-mode",_)=>("bots.edit",json!({"bot":bot,"mode":if value=="worker" {"worker"} else {"coordinator"}})),
                 ("recall-toggle",_)=>("bots.edit",json!({"bot":bot,"recall":if value=="off" {"off"} else {"on"}})),
                 ("routine-toggle",Some(r))=>("bots.routine",json!({"bot":bot,"routine":value,"name":text(r,"name"),"prompt":text(r,"prompt"),"on":r["on"]!=json!(true),"keep":true})),
+                ("routine-again",_) if bot_page["routines"].as_array().is_some_and(|rs|rs.iter().any(|r|r["again"]==value))=>{
+                    let Some((last,routine))=value.split_once(':') else { return refused("action.routine-unknown") };
+                    ("bots.routine_again",json!({"routine":routine,"last":last.parse::<u64>().ok()}))
+                },
                 ("routine-run",_)=>("bots.routine_run",json!({"routine":value})),
                 ("routine-delete",_)=>("bots.routine_delete",json!({"routine":value})),
                 _=>return refused("action.routine-unknown"),
@@ -3198,6 +3250,12 @@ fn recent_unified_with_merged_env_presented_inner<'a>(st: &'a State,far: &[(Stri
                 rid+=1;
             }
             session["rid"]=json!(rid);
+        },
+        // Unread's Mark all as read (present/sections.rs): one method, one commit
+        super::sections::MARK_ALL_READ => {
+            let rid=session["rid"].as_u64().unwrap_or(0);
+            cmds.push(json!({"type":"send","hub":hub,"text":json!({"id":rid,"m":"push.mark_all_read","p":{}}).to_string()}));
+            session["rid"]=json!(rid+1);
         },
         "push-ack-all" if !value.is_empty() => {
             let rid=session["rid"].as_u64().unwrap_or(0);
@@ -3349,7 +3407,7 @@ fn recent_unified_with_merged_env_presented_inner<'a>(st: &'a State,far: &[(Stri
             crate::session::pages::dv_sync(&crate::session::dispatch::StateFacts(tst), hub, &mut session, &mut cmds);
         }
         // Fab.sync & Gerbers sync for non-chat threads
-        let is_chat = st.threads.get(thread).is_some_and(|t| t.project == sidebar::CHATS);
+        let is_chat = st.threads.get(thread).is_some_and(|t| t.project == sidebar::CHATS || crate::bots::own::owned(&t.project));
         if !is_chat {
             crate::session::dispatch::fab_tail(&crate::session::dispatch::StateFacts(st), hub, &mut session, &mut cmds);
             super::viewer::sync_gerbers(tst, hub, &mut session, &mut cmds);
@@ -3407,6 +3465,13 @@ fn recent_unified_with_merged_env_presented_inner<'a>(st: &'a State,far: &[(Stri
         if p["client"]["kind"] == "desktop" && !thread.contains('~') && !thread.is_empty() {
             shown_thread["dragRoot"] = json!(super::viewer::root_of(tst, thread));
         }
+        if !thread.contains('~') {
+            let pid = text(&shown_thread["project"], "id");
+            if !matches!(pid, "" | "scratch" | "chats") && !crate::copy::on()
+                && st.projects.get(pid).is_some_and(|p| !p.removed && crate::data::folder_gone_cached(&p.root, true)) {
+                shown_thread["project"]["gone"] = json!(true);
+            }
+        }
         if let Some(m)=header_mark(far,tst,un) { shown_thread["mark"]=m; }
         // the switch in Settings is this machine's: a linked one's mirror has none
         if !super::suggest::on(setting(st,super::suggest::ON)) { if let Some(o)=shown_thread.as_object_mut() { o.remove("suggest"); } }
@@ -3427,7 +3492,9 @@ fn recent_unified_with_merged_env_presented_inner<'a>(st: &'a State,far: &[(Stri
     // New group… / New folder… ask the new name in the same bar
     let renaming=if ren.is_empty() || text(&session["drafts"],"@ren.inline")=="1" { Value::Null }else{json!({"id":format!("{hub}|{ren}"),"kind":ren_kind,"title":match ren_kind { "project"=>"Rename project", "group"=>"Rename group", "group-new"=>"New group", "folder"=>"Rename folder", "folder-new"=>"New folder", "room"=>"Rename room", _=>"Rename thread" },"text":text(&session["drafts"],"@f.title"),"yes":if matches!(ren_kind,"group-new"|"folder-new") { "Create" } else { "Rename" },"no":"Cancel"})};
     let del=text(&session["drafts"],"@del");
-    let deleting=if del.is_empty() { Value::Null }else{json!({"id":if del.contains('|'){del.to_string()}else{format!("{hub}|{del}")},"title":"Delete thread","body":st.threads.get(del.strip_prefix(&format!("{hub}|" )).unwrap_or(del)).map(|t|t.title.as_str()).unwrap_or(""),"yes":"Delete","no":"Cancel"})};
+    let mut deleting=if del.is_empty() { Value::Null }else{json!({"id":if del.contains('|'){del.to_string()}else{format!("{hub}|{del}")},"title":"Delete thread","body":st.threads.get(del.strip_prefix(&format!("{hub}|" )).unwrap_or(del)).map(|t|t.title.as_str()).unwrap_or(""),"yes":"Delete","no":"Cancel"})};
+    // the terminals open in it are closed with it, and the question says how many
+    let n=if del.is_empty() { 0 }else{crate::term::open_in(hub_info,del.strip_prefix(&format!("{hub}|")).unwrap_or(del))}; if n>0 { deleting["terms"]=json!(n); }
 
     // Tier 3 (SidebarSnapCache): when world state, sidebar inputs (including `@ppage`, `@look`, `@runon.*`),
     // and `now_s` are identical and no `native-sidebar-page` action is active, reuse the entire
@@ -3903,7 +3970,7 @@ fn recent_unified_with_merged_env_presented_inner<'a>(st: &'a State,far: &[(Stri
                 }
             }
         }
-        let incr_base: Option<(crate::retained::Packed, IncrBaseHot, ProjectsIncrementalMeta)> = if query.is_empty() && mpick.is_empty() {
+        let incr_base: Option<(crate::retained::Packed, IncrBaseHot, ProjectsIncrementalMeta)> = if mpick.is_empty() {
             proj_cache_key.as_ref().and_then(|pk| {
                 let cm = env.cache?;
                 let (packed, meta) = {
@@ -3952,7 +4019,7 @@ fn recent_unified_with_merged_env_presented_inner<'a>(st: &'a State,far: &[(Stri
         let mut proj_base_vu = snooze_vu;
         let mut proj_swarm_vu = u64::MAX;
         let mut kbuf = String::with_capacity(48);
-        let record_meta = track_proj_vu && query.is_empty() && mpick.is_empty();
+        let record_meta = track_proj_vu && mpick.is_empty();
         let mut new_selected_owners: Vec<String> = if record_meta { Vec::with_capacity(selected.len()) } else { Vec::new() };
         let mut new_owner_is_local: Vec<bool> = if record_meta { Vec::with_capacity(selected.len()) } else { Vec::new() };
         let mut new_owner_proj_revs: Vec<u64> = if record_meta { Vec::with_capacity(selected.len()) } else { Vec::new() };
@@ -4196,7 +4263,22 @@ fn recent_unified_with_merged_env_presented_inner<'a>(st: &'a State,far: &[(Stri
         };
 
         // Tier 2 (InvariantCache): reuse `rooms`, `groupsTo`, and `jump` when WorldKey + hub match and `now_s < jump_valid_until`.
-        // When `defer_snap && query.is_empty() && snap_eligible`, share `Arc<InvValues>` directly into `SnapFields` with zero JSON clones.
+        // When `defer_snap && snap_eligible`, share `Arc<InvValues>` directly into `SnapFields` with zero JSON clones for `groupsTo` and `jump`
+        // (and for `rooms` when `query.is_empty()`; when `!query.is_empty()`, filter directly from `rooms_arc` so only matching rooms are cloned).
+        let filter_rooms_by_query = |rooms_val: &Value, q: &str| -> Value {
+            let ql = q.to_lowercase();
+            Value::Array(
+                rooms_val
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter(|r| r["name"].as_str().unwrap_or("").to_lowercase().contains(&ql))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            )
+        };
         let (inv_key, zero_clone_inv, jump_cache_key, reused_jump_packed, rooms_shown, rooms_arc, cached_groups_to, cached_jump, mut inv_id, mut shared_inv): (
             Option<InvariantKey>, bool, Option<JumpCacheKey>, Option<(crate::retained::Packed, u64)>,
             Value, Option<Arc<Value>>, Option<Value>, Option<Value>, u64, Option<Arc<InvValues>>,
@@ -4208,7 +4290,7 @@ fn recent_unified_with_merged_env_presented_inner<'a>(st: &'a State,far: &[(Stri
                 c.invariant.as_ref().filter(|e| e.key == *ik).map(Arc::clone)
             }))
         });
-        let zero_clone_inv = defer_snap && query.is_empty() && snap_key.is_some();
+        let zero_clone_inv = defer_snap && snap_key.is_some();
         let jump_cache_key = match (env.mirrors, env.reg_keep) {
             (Some(m), Some(_)) => Some(JumpCacheKey::of(st, far, m, hub)),
             _ => None,
@@ -4217,16 +4299,23 @@ fn recent_unified_with_merged_env_presented_inner<'a>(st: &'a State,far: &[(Stri
         let (rooms_shown, rooms_arc, cached_groups_to, mut cached_jump, inv_id, shared_inv): (Value, Option<Arc<Value>>, Option<Value>, Option<Value>, u64, Option<Arc<InvValues>>) = match cached_inv_arc {
             Some(e) => {
                 let jump_ok = now_s < e.jump_valid_until;
+                let rooms_val = if !query.is_empty() {
+                    filter_rooms_by_query(&e.values.rooms, &query)
+                } else if zero_clone_inv {
+                    Value::Null
+                } else {
+                    (*e.values.rooms).clone()
+                };
                 if zero_clone_inv && jump_ok {
-                    (Value::Null, Some(Arc::clone(&e.values.rooms)), Some(Value::Null), Some(Value::Null), e.id, Some(Arc::clone(&e.values)))
+                    (rooms_val, Some(Arc::clone(&e.values.rooms)), Some(Value::Null), Some(Value::Null), e.id, Some(Arc::clone(&e.values)))
                 } else {
                     (
-                        if zero_clone_inv { Value::Null } else { (*e.values.rooms).clone() },
+                        rooms_val,
                         Some(Arc::clone(&e.values.rooms)),
                         Some((*e.values.groups_to).clone()),
                         if jump_ok { Some(e.values.jump.get().into_owned()) } else { None },
                         if jump_ok { e.id } else { 0 },
-                        if jump_ok && query.is_empty() { Some(Arc::clone(&e.values)) } else { None },
+                        if jump_ok { Some(Arc::clone(&e.values)) } else { None },
                     )
                 }
             }
@@ -4248,7 +4337,13 @@ fn recent_unified_with_merged_env_presented_inner<'a>(st: &'a State,far: &[(Stri
                         }
                         v
                     });
-                let rooms_val = if zero_clone_inv { Value::Null } else { (*rooms_arc).clone() };
+                let rooms_val = if !query.is_empty() {
+                    filter_rooms_by_query(&rooms_arc, &query)
+                } else if zero_clone_inv {
+                    Value::Null
+                } else {
+                    (*rooms_arc).clone()
+                };
                 (rooms_val, Some(rooms_arc), None, None, 0, None)
             }
         };
@@ -4352,7 +4447,7 @@ fn recent_unified_with_merged_env_presented_inner<'a>(st: &'a State,far: &[(Stri
             sm.insert("legacy".into(), Value::Array(vec![]));
             sm.insert("thread".into(), shown_thread);
             sm.insert("rooms".into(), rooms_shown);
-            sm.insert("bots".into(), Value::Array({ prof!("present.unified.bots"); bots(st, far, un, hub, opts.now) }));
+            sm.insert("bots".into(), Value::Array({ prof!("present.unified.bots"); { let open=super::sections::opened(&session); bots(st, far, un, &super::sections::Ctx{ hub,now:opts.now,query:&query,open:&open,selected:side_sel }) } }));
             sm.insert("theme".into(), Value::String(setting(st, "ui.theme").into()));
             sm.insert("notifySound".into(), Value::Bool(crate::push::sound_on(st.settings.get(crate::push::SOUND).map(String::as_str))));
         sm.insert("notifySoundVolume".into(), Value::from(crate::push::sound_volume(st.settings.get(crate::push::SOUND_VOLUME).map(String::as_str))));
@@ -4378,7 +4473,7 @@ fn recent_unified_with_merged_env_presented_inner<'a>(st: &'a State,far: &[(Stri
         // the sections (docs/ALWAYS-ON.md section 8): Bub, Needs you, Pinned, Active, groups, Quiet; the project page; Ctrl+K's list
         { let mut owned_rows: Vec<super::merged::MergedProject<'_>> = Vec::new();
           let mut lazy_deferred: Option<(&super::merged::CachedMerged, Vec<Option<usize>>)> = None;
-          let use_lazy = pre_merged.is_none() && mpick.is_empty() && query.is_empty() && env.cached_merged.is_some();
+          let use_lazy = pre_merged.is_none() && mpick.is_empty() && env.cached_merged.is_some();
           if pre_merged.is_none() {
               prof!("present.unified.hydrate");
               if use_lazy {
@@ -4400,18 +4495,10 @@ fn recent_unified_with_merged_env_presented_inner<'a>(st: &'a State,far: &[(Stri
           let c=super::sections::Ctx{ hub,now:opts.now,query:&query,open:&open,selected:side_sel };
           let bub=shown["bots"].as_array().and_then(|b|b.iter().find(|r|r["uber"]==json!(true))).cloned().unwrap_or(Value::Null);
           let need_inv_store = cached_groups_to.is_none() || cached_jump.is_none() || reused_jump_packed.is_some();
-          let rooms_for_cache = if need_inv_store && !zero_clone_inv {
-              Some(shown["rooms"].clone())
-          } else {
-              None
-          };
           if !query.is_empty() {
               let ql = query.to_lowercase();
               if let Some(arr) = shown["bots"].as_array_mut() {
-                  arr.retain(|r| r["name"].as_str().unwrap_or("").to_lowercase().contains(&ql) || r["note"].as_str().unwrap_or("").to_lowercase().contains(&ql));
-              }
-              if let Some(arr) = shown["rooms"].as_array_mut() {
-                  arr.retain(|r| r["name"].as_str().unwrap_or("").to_lowercase().contains(&ql));
+                  arr.retain(|r| !r["work"].is_null() || r["name"].as_str().unwrap_or("").to_lowercase().contains(&ql) || r["note"].as_str().unwrap_or("").to_lowercase().contains(&ql));
               }
           }
           let chats_key = if query.is_empty() && env.cache.is_some() {
@@ -4547,7 +4634,7 @@ fn recent_unified_with_merged_env_presented_inner<'a>(st: &'a State,far: &[(Stri
                           .unwrap_or((None, None));
                       let prev_groups_to = prev_inv_vals.as_ref().map(|e| Arc::clone(&e.groups_to));
                       let new_id = next_cache_id();
-                      let rooms_shared = rooms_arc.unwrap_or_else(|| Arc::new(rooms_for_cache.unwrap_or(Value::Null)));
+                      let rooms_shared = rooms_arc.unwrap_or_else(|| Arc::new(Value::Array(vec![])));
                       let groups_shared = match prev_groups_to {
                           Some(prev) if crate::delta::value_eq_ordered(prev.as_ref(), &groups_to_val) => prev,
                           _ => Arc::new(groups_to_val.clone()),
@@ -4572,7 +4659,7 @@ fn recent_unified_with_merged_env_presented_inner<'a>(st: &'a State,far: &[(Stri
                       });
                       let _old_inv = cm.lock().ok().and_then(|mut guard| guard.invariant.replace(entry));
                       drop_arc_off_thread(_old_inv);
-                      if query.is_empty() { shared_inv = Some(inv_vals); }
+                      shared_inv = Some(inv_vals);
                       inv_id = new_id;
                       shown["jump"] = jump_opt.take().unwrap();
                       shown["groupsTo"] = groups_to_val;
@@ -4721,7 +4808,7 @@ fn recent_unified_with_merged_env_presented_inner<'a>(st: &'a State,far: &[(Stri
             if defer_snap {
                 if let Some(sm) = shown.as_object_mut() {
                     for &k in SNAP_SHOWN_KEYS {
-                        if has_shared_inv && INV_SHOWN_KEYS.contains(&k) {
+                        if has_shared_inv && INV_SHOWN_KEYS.contains(&k) && !(k == "rooms" && !query.is_empty()) {
                             continue;
                         }
                         if has_core_entries && CORE_SHOWN_KEYS.contains(&k) {
@@ -4747,7 +4834,7 @@ fn recent_unified_with_merged_env_presented_inner<'a>(st: &'a State,far: &[(Stri
                 }
             } else if let Some(sm) = shown.as_object() {
                 for &k in SNAP_SHOWN_KEYS {
-                    if has_shared_inv && INV_SHOWN_KEYS.contains(&k) {
+                    if has_shared_inv && INV_SHOWN_KEYS.contains(&k) && !(k == "rooms" && !query.is_empty()) {
                         continue;
                     }
                     if has_core_entries && CORE_SHOWN_KEYS.contains(&k) {
@@ -4977,6 +5064,26 @@ mod state_tests {
     /// machine; a linked project of another repository keeps its own row; the Active view names this hub's project for both.
     /// A KiCad file clicked in a message opens inside Backplane: the target moves to its project's thread with the Schematic tab on that file,
     /// and its watch is sent; in the thread on show it stays there; nothing goes to the system's app (`file.open`).
+    #[test] fn mirrored_file_links_never_open_a_local_file() {
+        let mut peer = State::new();
+        peer.lean = true;
+        event(&mut peer, json!({"$":"ProjectCreated","id":"peer~p1","title":"Amp","root":"C:/Work/Amp","at":1}));
+        event(&mut peer, json!({"$":"ThreadCreated","id":"peer~t1","project":"peer~p1","title":"A","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":2}));
+        let local = State::new();
+        let far = [("desktop".into(), &peer)];
+        let mut q = params();
+        q["target"] = json!({"kind":"thread","id":"peer~t1"});
+        q["session"] = json!({"open":{},"drafts":{}});
+        for href in [r"C:\Work\Amp\main.kicad_pcb", "file:///C:/Work/Amp/main.kicad_pcb", "backplane://file/peer~t1/main.kicad_pcb"] {
+            let LinkFile::Open { thread, session, cmds, .. } = link_file_of(&local, &far, &q, href) else { panic!("{href}") };
+            assert_eq!(thread, "peer~t1");
+            assert_eq!(session["drafts"]["@view:peer~t1"], "board");
+            assert!(cmds.iter().any(|c| serde_json::from_str::<Value>(text(c,"text")).is_ok_and(|v| v["m"]=="kicad.watch" && v["p"]["on"]=="peer")));
+        }
+        for href in ["/etc/hostname", "../escape.png", "file://server/a", "backplane://file/peer~t1/%2e%2e/x"] {
+            assert!(matches!(link_file_of(&local,&far,&q,href), LinkFile::Note(_)), "{href}");
+        }
+    }
     #[test] fn a_kicad_file_link_opens_its_projects_thread_on_the_viewer_tab() {
         // the folder by its real path: the file a link names is opened by its real path (macOS: /private/var; Windows: RUNNER~1 is runneradmin)
         let d=crate::plat::tmp::canonical("filelink"); use crate::plat::tmp::sl;
@@ -5000,11 +5107,11 @@ mod state_tests {
         let w=sends(&v); assert!(w.iter().any(|c|c["m"]=="kicad.watch" && c["p"]["kind"]=="schematic"),"{w:?}"); assert!(!w.iter().any(|c|c["m"]=="file.open"),"never the system's app");
         // in the thread on show (a path from its folder): no move, the Board tab on the board
         let mut q=params(); q["target"]=json!({"kind":"thread","id":"ta"});
-        let LinkFile::Open { thread, shown, session, cmds }=link_file_of(&st,&q,"boards/main/main.kicad_pcb") else { panic!("opens") };
+        let LinkFile::Open { thread, shown, session, cmds }=link_file_of(&st,&[],&q,"boards/main/main.kicad_pcb") else { panic!("opens") };
         assert_eq!((thread.as_str(),shown.as_str(),session["drafts"]["@view:ta"].as_str()),("ta","ta",Some("board")));
         assert!(sends(&json!({"cmds":cmds})).iter().any(|c|c["m"]=="kicad.watch" && c["p"]["kind"]=="board"));
         // a file the viewer does not draw, in no project: the system's, as a click on a path always did
-        assert!(matches!(link_file_of(&st,&q,"/etc/hostname"),LinkFile::Os(p) if p=="/etc/hostname"));
+        assert!(matches!(link_file_of(&st,&[],&q,"/etc/hostname"),LinkFile::Os(p) if p=="/etc/hostname"));
         // a backplane://file link is the same as its path
         let mut q=params(); q["target"]=json!({"kind":"thread","id":"to"}); q["action"]=json!("link-open"); q["value"]=json!("backplane://file/pa/boards/main/main.kicad_pcb");
         let v=recent_unified(&st,&[],&un,&q).unwrap(); assert_eq!(v["nextTarget"]["id"],"ta"); assert_eq!(v["session"]["drafts"]["@view:ta"],"board");
@@ -5025,7 +5132,7 @@ mod state_tests {
         q_rel["target"]=json!({"kind":"bot","id":"b1"});
         q_rel["botPage"]=json!({"chat":"tb"});
         q_rel["session"]=json!({"sel":"ta","open":{},"drafts":{}});
-        assert!(matches!(link_file_of(&st,&q_rel,"boards/main/main.kicad_pcb"),LinkFile::Note("That link does not open here.")));
+        assert!(matches!(link_file_of(&st,&[],&q_rel,"boards/main/main.kicad_pcb"),LinkFile::Note("That link does not open here.")));
         let _=std::fs::remove_dir_all(&d);
     }
     /// A press names the thread its button was drawn for (`of`). Pressed on A and read once the view is on B, it changes nothing in either and
@@ -5245,7 +5352,7 @@ mod thread_binding_tests {
                 let viewer = t["viewer"].as_object_mut().unwrap();
                 assert_eq!(viewer.remove("kicadHubPid"), Some(json!(std::process::id())));
                 assert_eq!(viewer.remove("kicadEngine").unwrap(), "auto");
-                assert!(t["viewer"].get("tiled").is_none()); t["viewer"].as_object_mut().unwrap().remove("runtime"); assert_eq!(t["viewer"].as_object_mut().unwrap().remove("mode").unwrap()["want"], "viewer"); assert!(t["viewer"].as_object_mut().unwrap().remove("rail").unwrap().is_array()); assert!(t["viewer"].as_object_mut().unwrap().remove("has").unwrap().is_object()); assert!(t["viewer"].as_object_mut().unwrap().remove("layout").unwrap().is_object()); assert!(t["viewer"].as_object_mut().unwrap().remove("tiles").unwrap().is_object()); assert_eq!(t["viewer"].as_object_mut().unwrap().remove("showToken").unwrap(), true); for k in ["allowance","combo","pickerAgents","secretBox","commands","project","subView","planOnce","planMode","review","unanswered","budget","quota","mechView"] { t.as_object_mut().unwrap().remove(k); } t["picker"]=crate::present::keys::as_helper(&t["picker"]); t };
+                assert!(t["viewer"].get("tiled").is_none()); t["viewer"].as_object_mut().unwrap().remove("runtime"); assert_eq!(t["viewer"].as_object_mut().unwrap().remove("mode").unwrap()["want"], "viewer"); assert!(t["viewer"].as_object_mut().unwrap().remove("rail").unwrap().is_array()); assert!(t["viewer"].as_object_mut().unwrap().remove("has").unwrap().is_object()); assert!(t["viewer"].as_object_mut().unwrap().remove("layout").unwrap().is_object()); assert!(t["viewer"].as_object_mut().unwrap().remove("tiles").unwrap().is_object()); assert_eq!(t["viewer"].as_object_mut().unwrap().remove("showToken").unwrap(), true); for k in ["allowance","combo","pickerAgents","secretBox","commands","project","subView","planOnce","planMode","review","unanswered","budget","quota","mechView"] { t.as_object_mut().unwrap().remove(k); } t["picker"]=crate::present::keys::as_helper(&t["picker"]); crate::present::reflabel::as_recorded(&mut t); t };
             assert_eq!(bare(out["shown"]["thread"].clone()),expected); assert_eq!(bare(out["overlay"]["j"]["thread"].clone()),expected);
             assert_eq!(out["session"]["sel"],p["target"]["id"]); assert_eq!(out["window"],p["window"]);
             assert_eq!(out["shown"]["nativeSidebar"],1);
@@ -5461,7 +5568,7 @@ mod selected_thread_tests {
                     projs_v1.push(v);
                 }
             }
-            let bots_v = Value::Array(bots(&st, &far_vec, &un, "h1", now_s));
+            let bots_v = Value::Array(bots(&st, &far_vec, &un, &sc));
             let side_tabs_v = super::super::sections::tabs_for(&st, &sec0, 0);
             let older_v = json!({"count": plan.older_count(), "open": false});
             let pages_v = json!([{"version":1,"hub":"h1","projects":{"offset":0,"total":106},"active":null,"legacy":null}]);
@@ -5886,6 +5993,7 @@ mod selected_thread_tests {
     #[test]
     #[ignore]
     fn bench_live_scale_sections_projects_hydrate_jump() {
+        let _guard = super::super::sections::proj_row_cache_test_lock();
         use std::time::Instant;
         let now_s: u64 = 1_780_000_000;
         let mut st = State::new();
@@ -6258,6 +6366,7 @@ mod selected_thread_tests {
     #[test]
     #[ignore]
     fn bench_sidebar_sections_jump_projects_far_scale() {
+        let _guard = super::super::sections::proj_row_cache_test_lock();
         use std::time::Instant;
         let now_s: u64 = 1_780_000_000;
         let mut st = State::new();
@@ -8883,6 +8992,362 @@ mod selected_thread_tests {
             full_ms / inc_big_ms.max(0.0001),
         );
         shared_join_cache_clear();
+    }
+
+    #[test]
+    fn query_inv_projects_deferred_parity_and_delta() {
+        let _lock = super::super::sections::proj_row_cache_test_lock();
+        super::super::sections::clear_proj_row_cache();
+        crate::sidebar::clear_plan_caches();
+
+        let now_s = 1_750_000_000u64;
+        let mut st = State::new();
+        st.lean = true;
+        assert!(st.apply(&json!({"$":"SettingSet","key":"sidebar.attention","value":"off","at":now_s - 10_000})));
+
+        for pi in 0..12usize {
+            let pid = format!("p{pi:02}");
+            let title = if pi < 3 { format!("AlphaProj{pi:02}") } else if pi < 6 { format!("BetaProj{pi:02}") } else { format!("GammaProj{pi:02}") };
+            assert!(st.apply(&json!({"$":"ProjectCreated","id":pid,"title":title,"root":format!("/home/user/ws/{pid}"),"at":now_s - 2_000_000})));
+            for ti in 0..3usize {
+                let tid = format!("t_{pi:02}_{ti:02}");
+                assert!(st.apply(&json!({"$":"ThreadCreated","id":tid,"project":pid,"title":format!("Work {pi}-{ti}"),"at":now_s - 1000 - (pi as u64 * 60 + ti as u64 * 10)})));
+            }
+        }
+        // Bots and rooms: some match "alpha", some match "beta", most match neither.
+        assert!(st.apply(&json!({"$":"BotSet","id":"b_alpha","name":"AlphaBot","thread":"t_00_00","persona":"Alpha helper","color":"#ff0000","at":now_s - 5000})));
+        assert!(st.apply(&json!({"$":"BotSet","id":"b_gamma","name":"GammaBot","thread":"t_06_00","persona":"Other","color":"#00ff00","at":now_s - 5000})));
+        for ri in 0..20usize {
+            let rid = format!("r_{ri:02}");
+            let rname = if ri < 2 { format!("Alpha Room {ri}") } else if ri < 4 { format!("Beta Room {ri}") } else { format!("General Room {ri}") };
+            assert!(st.apply(&json!({"$":"RoomSet","id":rid,"name":rname,"kind":"room","members":"bot:b_alpha","at":now_s - 4000})));
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let cache = std::sync::Mutex::new(RecentCache::default());
+        let reg_keep: Arc<Vec<super::super::merged::RegProject>> = Arc::new(vec![]);
+        let mirrors = crate::mirror::Mirrors::default();
+        let empty_far: HashMap<String, String> = HashMap::new();
+        let empty_marks: HashMap<String, Value> = HashMap::new();
+        let empty_rows: HashMap<String, Value> = HashMap::new();
+        let un = Unified { far: &empty_far, marks: &empty_marks, rows: &empty_rows, here: "desk" };
+
+        let make_req = |ts: u64, pq: &str| {
+            json!({
+                "action": "",
+                "value": "",
+                "hub": "h1",
+                "now": ts * 1000,
+                "generation": "1",
+                "epoch": "1",
+                "nativeSidebar": 1,
+                "nativeKey": "00112233445566778899aabbccddeeff",
+                "noOverlay": true,
+                "target": {"kind": "thread", "id": "t_00_00"},
+                "session": {"sel": "t_00_00", "open": {}, "drafts": {"@f.pq": pq}, "rid": 1},
+                "local": {"local.native.sidebar.key": "00112233445566778899aabbccddeeff", "local.native.sidebar.context": "{\"viewId\":\"v1\"}", "local.native.sidebar.pages": "{}"},
+                "page": {"thread": "t_00_00", "rows": [], "before": 0, "hasMore": false},
+                "hubInfo": {"models": "[]", "modelsProbedHere": true},
+                "window": {"contextMessages":[],"messageIds":[],"historyUnits":[],"partial":[],"ids":[],"anchor":{"id":"","offset":0},"older":"","olderNext":"","hasMore":false,"remaining":0,"newer":0,"total":0}
+            })
+        };
+
+        let materialize_full = |out: &crate::presenter::Presented| -> Value {
+            let mut full = out.value.clone();
+            if let (Some(snap), Some(sm)) = (out.snap.as_ref(), full["shown"].as_object_mut()) {
+                for &k in SNAP_SHOWN_KEYS {
+                    if let Some(slot) = sm.get_mut(k) {
+                        if slot.is_null() {
+                            if let Some(v) = snap.get(k) {
+                                *slot = v.into_owned();
+                            }
+                        }
+                    }
+                }
+                if let Some(slot) = sm.get_mut("settingsPages") {
+                    if slot.is_null() {
+                        *slot = palette_pages_cached();
+                    }
+                }
+            }
+            if let Some(te) = out.thread_entries.as_ref() {
+                if let Some(th) = full["shown"]["thread"].as_object_mut() {
+                    if th.get("entries").is_some_and(Value::is_null) {
+                        th.insert("entries".into(), te.materialize());
+                    }
+                }
+            }
+            full
+        };
+
+        let run_step = |label: &str, st: &State, ts: u64, pq: &str, prev: Option<(&crate::presenter::Presented, &Value)>| -> (crate::presenter::Presented, Value) {
+            let merged = super::super::merged::merged_projects(st, &[], &|_| false, &|_| String::new(), "desk", &[]);
+            let cm = super::super::merged::CachedMerged::from_merged(&merged, st, &[]);
+            let wk = WorldKey::of(st, &[], &mirrors, 0);
+            let req = make_req(ts, pq);
+
+            let out = rt.block_on(async {
+                recent_unified_with_merged_env_presented(st, &[], &un, None, &req, ViewEnv {
+                    cache: Some(&cache),
+                    world_key: Some(&wk),
+                    cached_merged: Some(&cm),
+                    mirrors: Some(&mirrors),
+                    reg_keep: Some(&reg_keep),
+                    defer_snap: true,
+                    ..ViewEnv::default()
+                }).unwrap()
+            });
+            let cold = rt.block_on(async {
+                recent_unified_with_merged_env_presented(st, &[], &un, None, &req, ViewEnv {
+                    cache: None,
+                    world_key: None,
+                    cached_merged: Some(&cm),
+                    mirrors: Some(&mirrors),
+                    reg_keep: Some(&reg_keep),
+                    defer_snap: false,
+                    ..ViewEnv::default()
+                }).unwrap()
+            });
+            let full = materialize_full(&out);
+            for &k in SNAP_SHOWN_KEYS {
+                assert_eq!(
+                    serde_json::to_string(&full["shown"][k]).unwrap(),
+                    serde_json::to_string(&cold.value["shown"][k]).unwrap(),
+                    "defer_snap=true vs defer_snap=false mismatch on shown.{k} at {label} (pq={pq:?})"
+                );
+            }
+            let snap = out.snap.as_ref().expect("snap must be present");
+            assert!(snap.inv.is_some(), "shared_inv must stay populated at {label} (pq={pq:?})");
+            assert_ne!(snap.inv_id, 0, "inv_id must be non-zero at {label} (pq={pq:?})");
+            if !pq.is_empty() {
+                assert!(snap.fields.contains_key("rooms"), "filtered rooms must live in snap.fields at {label}");
+            } else {
+                assert!(!snap.fields.contains_key("rooms"), "unfiltered rooms must stay in shared_inv at {label}");
+            }
+            if let Some((prev_out, prev_full)) = prev {
+                let skip_inv = prev_out.snap.as_ref().is_some_and(|os| os.inv_id != 0 && os.inv_id == snap.inv_id);
+                let sc = crate::delta::SnapDiffCtx {
+                    old_snap: prev_out.snap.as_deref(),
+                    new_snap: Some(snap.as_ref()),
+                    old_thread_entries: prev_out.thread_entries.as_ref(),
+                    new_thread_entries: out.thread_entries.as_ref(),
+                    skip_inv,
+                    ..Default::default()
+                };
+                let ops = crate::delta::diff_with_snaps(&prev_out.value, &out.value, &sc)
+                    .expect("delta diff must succeed");
+                let ops_full = crate::delta::diff(prev_full, &full).expect("full diff must succeed");
+                assert_eq!(ops, ops_full, "delta::diff_with_snaps vs full diff mismatch at {label} (pq={pq:?}, skip_inv={skip_inv})");
+                let patched = crate::delta::apply(&ops, prev_full);
+                assert_eq!(patched, full, "delta apply mismatch at {label} (pq={pq:?}, skip_inv={skip_inv})");
+            }
+            (out, full)
+        };
+
+        // 1. Empty query -> warms InvariantCache
+        let (o0, f0) = run_step("empty", &st, now_s, "", None);
+        assert_eq!(f0["shown"]["rooms"].as_array().unwrap().len(), 20);
+        let inv0 = Arc::clone(o0.snap.as_ref().unwrap().inv.as_ref().unwrap());
+
+        // 2. Non-empty query "alpha": shared_inv reused by Arc::ptr_eq, rooms filtered to 2, sideTabs crew weight matches cold
+        let (o1, f1) = run_step("query-alpha-1", &st, now_s, "alpha", Some((&o0, &f0)));
+        assert_eq!(f1["shown"]["rooms"].as_array().unwrap().len(), 2);
+        let inv1 = o1.snap.as_ref().unwrap().inv.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&inv0.rooms, &inv1.rooms), "unfiltered rooms Arc must be shared across query");
+        assert!(Arc::ptr_eq(&inv0.groups_to, &inv1.groups_to), "groupsTo Arc must be shared across query");
+
+        // 3. Unrelated project thread update while searching "alpha": incremental ProjectsCache + shared_inv + delta parity
+        assert!(st.apply(&json!({"$":"ThreadRenamed","id":"t_07_00","title":"Gamma renamed","at":now_s + 1})));
+        let (o2, f2) = run_step("query-alpha-after-unrelated-update", &st, now_s + 1, "alpha", Some((&o1, &f1)));
+        assert_eq!(f2["shown"]["rooms"].as_array().unwrap().len(), 2);
+
+        // 4. Switch query to "beta", then back to ""
+        let (o3, f3) = run_step("query-beta", &st, now_s + 1, "beta", Some((&o2, &f2)));
+        assert_eq!(f3["shown"]["rooms"].as_array().unwrap().len(), 2);
+        let (_o4, f4) = run_step("query-cleared", &st, now_s + 1, "", Some((&o3, &f3)));
+        assert_eq!(f4["shown"]["rooms"].as_array().unwrap().len(), 20);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_query_inv_projects_and_delta() {
+        let _lock = super::super::sections::proj_row_cache_test_lock();
+        super::super::sections::clear_proj_row_cache();
+        crate::sidebar::clear_plan_caches();
+
+        let now_s = 1_750_000_000u64;
+        let mut st = State::new();
+        st.lean = true;
+        assert!(st.apply(&json!({"$":"SettingSet","key":"sidebar.attention","value":"off","at":now_s - 10_000})));
+        for pi in 0..80usize {
+            let pid = format!("p{pi:03}");
+            let title = format!("Project {pi:03}");
+            assert!(st.apply(&json!({"$":"ProjectCreated","id":pid,"title":title,"root":format!("/home/user/ws/{pid}"),"at":now_s - 2_000_000})));
+            for ti in 0..25usize {
+                let tid = format!("t_{pi:03}_{ti:02}");
+                assert!(st.apply(&json!({"$":"ThreadCreated","id":tid,"project":pid,"title":format!("Thread {pi}-{ti}"),"at":now_s - 1000 - (pi as u64 * 60 + ti as u64 * 2)})));
+            }
+        }
+        assert!(st.apply(&json!({"$":"BotSet","id":"b1","name":"Bub","thread":"t_000_00","persona":"Helper","color":"#ff0000","at":now_s - 5000})));
+        for ri in 0..390usize {
+            let rid = format!("r_{ri:03}");
+            let rname = if ri < 3 { format!("Proj0 Room {ri}") } else { format!("Room {ri:03}") };
+            assert!(st.apply(&json!({"$":"RoomSet","id":rid,"name":rname,"kind":"room","members":"bot:b1","at":now_s - 4000})));
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let cache = std::sync::Mutex::new(RecentCache::default());
+        let reg_keep: Arc<Vec<super::super::merged::RegProject>> = Arc::new(vec![]);
+        let mirrors = crate::mirror::Mirrors::default();
+        let empty_far: HashMap<String, String> = HashMap::new();
+        let empty_marks: HashMap<String, Value> = HashMap::new();
+        let empty_rows: HashMap<String, Value> = HashMap::new();
+        let un = Unified { far: &empty_far, marks: &empty_marks, rows: &empty_rows, here: "desk" };
+
+        let make_req = |ts: u64, pq: &str| {
+            json!({
+                "action": "",
+                "value": "",
+                "hub": "h1",
+                "now": ts * 1000,
+                "generation": "1",
+                "epoch": "1",
+                "nativeSidebar": 1,
+                "nativeKey": "00112233445566778899aabbccddeeff",
+                "noOverlay": true,
+                "target": {"kind": "thread", "id": "t_000_00"},
+                "session": {"sel": "t_000_00", "open": {}, "drafts": {"@f.pq": pq}, "rid": 1},
+                "local": {"local.native.sidebar.key": "00112233445566778899aabbccddeeff", "local.native.sidebar.context": "{\"viewId\":\"v1\"}", "local.native.sidebar.pages": "{}"},
+                "page": {"thread": "t_000_00", "rows": [], "before": 0, "hasMore": false},
+                "hubInfo": {"models": "[]", "modelsProbedHere": true},
+                "window": {"contextMessages":[],"messageIds":[],"historyUnits":[],"partial":[],"ids":[],"anchor":{"id":"","offset":0},"older":"","olderNext":"","hasMore":false,"remaining":0,"newer":0,"total":0}
+            })
+        };
+
+        let merged = super::super::merged::merged_projects(&st, &[], &|_| false, &|_| String::new(), "desk", &[]);
+        let cm = super::super::merged::CachedMerged::from_merged(&merged, &st, &[]);
+        let wk = WorldKey::of(&st, &[], &mirrors, 0);
+        let req_q = make_req(now_s, "proj0");
+
+        // Warm caches
+        let warm = rt.block_on(async {
+            recent_unified_with_merged_env_presented(&st, &[], &un, None, &req_q, ViewEnv {
+                cache: Some(&cache),
+                world_key: Some(&wk),
+                cached_merged: Some(&cm),
+                mirrors: Some(&mirrors),
+                reg_keep: Some(&reg_keep),
+                defer_snap: true,
+                ..ViewEnv::default()
+            }).unwrap()
+        });
+        let warm_cold = rt.block_on(async {
+            recent_unified_with_merged_env_presented(&st, &[], &un, None, &req_q, ViewEnv {
+                cache: None,
+                world_key: None,
+                cached_merged: Some(&cm),
+                mirrors: Some(&mirrors),
+                reg_keep: Some(&reg_keep),
+                defer_snap: false,
+                ..ViewEnv::default()
+            }).unwrap()
+        });
+
+        let iters = 30usize;
+        // Apples-to-apples workload: active sidebar search (`@f.pq = "proj0"`) while `side_sel`
+        // alternates between two threads (so SidebarSnap misses, InvariantCache hits, and view.delta runs).
+        let make_sel_req = |sel: &str, pq: &str| {
+            json!({
+                "action": "",
+                "value": "",
+                "hub": "h1",
+                "now": now_s * 1000,
+                "generation": "1",
+                "epoch": "1",
+                "nativeSidebar": 1,
+                "nativeKey": "00112233445566778899aabbccddeeff",
+                "noOverlay": true,
+                "target": {"kind": "thread", "id": sel},
+                "session": {"sel": sel, "open": {}, "drafts": {"@f.pq": pq}, "rid": 1},
+                "local": {"local.native.sidebar.key": "00112233445566778899aabbccddeeff", "local.native.sidebar.context": "{\"viewId\":\"v1\"}", "local.native.sidebar.pages": "{}"},
+                "page": {"thread": sel, "rows": [], "before": 0, "hasMore": false},
+                "hubInfo": {"models": "[]", "modelsProbedHere": true},
+                "window": {"contextMessages":[],"messageIds":[],"historyUnits":[],"partial":[],"ids":[],"anchor":{"id":"","offset":0},"older":"","olderNext":"","hasMore":false,"remaining":0,"newer":0,"total":0}
+            })
+        };
+
+        // BEFORE: old `!query.is_empty()` behavior (no zero_clone_inv / no shared_inv -> deep clone + deep diff of rooms, groupsTo, jump)
+        let mut before_present_ns = 0u128;
+        let mut before_delta_ns = 0u128;
+        let mut prev_cold = warm_cold;
+        for i in 0..iters {
+            let sel = if i % 2 == 0 { "t_000_00" } else { "t_000_01" };
+            let r = make_sel_req(sel, "proj0");
+            let t0 = std::time::Instant::now();
+            let cur = rt.block_on(async {
+                recent_unified_with_merged_env_presented(&st, &[], &un, None, &r, ViewEnv {
+                    cache: None,
+                    world_key: None,
+                    cached_merged: Some(&cm),
+                    mirrors: Some(&mirrors),
+                    reg_keep: Some(&reg_keep),
+                    defer_snap: false,
+                    ..ViewEnv::default()
+                }).unwrap()
+            });
+            before_present_ns += t0.elapsed().as_nanos();
+            let t1 = std::time::Instant::now();
+            std::hint::black_box(crate::delta::diff(&prev_cold.value, &cur.value));
+            before_delta_ns += t1.elapsed().as_nanos();
+            prev_cold = cur;
+        }
+
+        // AFTER: defer_snap=true with zero_clone_inv + shared_inv + incremental ProjectsCache on !query.is_empty()
+        // Clear `sidebar` entries each iter to force the miss path (InvariantCache + ProjectsCache + delta) while keeping InvariantCache/ProjectsCache warm.
+        let mut after_present_ns = 0u128;
+        let mut after_delta_ns = 0u128;
+        let mut prev_warm = warm;
+        for i in 0..iters {
+            cache.lock().unwrap().sidebar.clear();
+            let sel = if i % 2 == 0 { "t_000_00" } else { "t_000_01" };
+            let r = make_sel_req(sel, "proj0");
+            let t0 = std::time::Instant::now();
+            let cur = rt.block_on(async {
+                recent_unified_with_merged_env_presented(&st, &[], &un, None, &r, ViewEnv {
+                    cache: Some(&cache),
+                    world_key: Some(&wk),
+                    cached_merged: Some(&cm),
+                    mirrors: Some(&mirrors),
+                    reg_keep: Some(&reg_keep),
+                    defer_snap: true,
+                    ..ViewEnv::default()
+                }).unwrap()
+            });
+            after_present_ns += t0.elapsed().as_nanos();
+            let skip_inv = prev_warm.snap.as_ref().zip(cur.snap.as_ref()).is_some_and(|(o, n)| o.inv_id != 0 && o.inv_id == n.inv_id);
+            let sc = crate::delta::SnapDiffCtx {
+                old_snap: prev_warm.snap.as_deref(),
+                new_snap: cur.snap.as_deref(),
+                old_thread_entries: prev_warm.thread_entries.as_ref(),
+                new_thread_entries: cur.thread_entries.as_ref(),
+                skip_inv,
+                ..Default::default()
+            };
+            let t1 = std::time::Instant::now();
+            std::hint::black_box(crate::delta::diff_with_snaps(&prev_warm.value, &cur.value, &sc));
+            after_delta_ns += t1.elapsed().as_nanos();
+            prev_warm = cur;
+        }
+
+        let bp = before_present_ns as f64 / 1e6 / iters as f64;
+        let ap = after_present_ns as f64 / 1e6 / iters as f64;
+        let bd = before_delta_ns as f64 / 1e6 / iters as f64;
+        let ad = after_delta_ns as f64 / 1e6 / iters as f64;
+        eprintln!(
+            "BENCH Target1 (!query.is_empty(), 80p/2000t/390r): present before={bp:.3}ms after={ap:.3}ms ({:.1}x) | view.delta before={bd:.3}ms after={ad:.3}ms ({:.1}x)",
+            bp / ap.max(0.0001),
+            bd / ad.max(0.0001),
+        );
     }
 
 }

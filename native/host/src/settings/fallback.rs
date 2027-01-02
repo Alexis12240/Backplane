@@ -142,7 +142,7 @@ pub fn parse_go_duration_ms(s: &str) -> u64 {
 /// unix seconds; 0 when there is none or its zone is not known here (no zone is guessed). A date-less time is the next one to come; a date earlier than now is next year's.
 pub fn reset_words(text: &str, now: u64, zone: &dyn Fn(&str) -> Option<crate::bots::clock::TzRule>) -> u64 {
     use crate::bots::clock::days;
-    let low = text.to_lowercase();
+    let low = text.to_ascii_lowercase();
     let Some(i) = low.rfind("resets ") else { return 0 };
     let rest = &low[i + 7..];
     let (z_name, body) = match (rest.find('('), rest.find(')')) { (Some(a), Some(b)) if b > a => (&text[i + 7 + a + 1..i + 7 + b], rest[..a].trim()), _ => return 0 };
@@ -161,7 +161,14 @@ pub fn reset_words(text: &str, now: u64, zone: &dyn Fn(&str) -> Option<crate::bo
             let mut it = d.split_whitespace(); let (Some(mo), Some(day)) = (it.next(), it.next()) else { return 0 };
             let Some(mi) = MON.iter().position(|x| mo.starts_with(x)) else { return 0 };
             let Ok(day) = day.parse::<u64>() else { return 0 };
-            let t = at(days(y, mi as u64 + 1, day)); if t + 86400 < now { at(days(y + 1, mi as u64 + 1, day)) } else { t }
+            let t = at(days(y, mi as u64 + 1, day));
+            if t + 86400 < now {
+                at(days(y + 1, mi as u64 + 1, day))
+            } else if t > now + 180 * 86400 {
+                at(days(y.saturating_sub(1), mi as u64 + 1, day))
+            } else {
+                t
+            }
         }
         None => { let today = wall_now / 86400; let t = at(today); if t > now { t } else { at(today + 1) } }
     }
@@ -338,6 +345,19 @@ fn usage_score_live(profile: &Value, now: u64, model: &str) -> Option<u32> {
     }
     used.map(|u| 100_000u32.saturating_sub(u))
 }
+/// How old a reading may be for the choice between accounts: the inventory keeps one that does not change for [`KEEP_S`](super::provider_usage::KEEP_S), and the next look
+/// comes up to five minutes and a little later.
+const CHOICE_S: u64 = super::provider_usage::KEEP_S + 360;
+/// Usage.rank: what the choice between accounts goes by: the score, and for a reading a few minutes old what it said. An account nobody uses reports the same numbers again
+/// and again, so its reading is the one that is old: it is not to come after one that is nearly out.
+fn rank(profile: &Value, now: u64, model: &str) -> u32 {
+    usage_score(profile, now, model).or_else(|| {
+        let at = profile["allowance"]["at"].as_u64().unwrap_or(0);
+        if at == 0 || at > now || now - at > CHOICE_S || !matches!(profile["allowance"]["state"].as_str(), Some("ok" | "stale")) { return None }
+        let mut p = profile.clone(); p["allowance"]["state"] = json!("ok"); p["allowance"]["at"] = json!(now);
+        usage_score(&p, now, model)
+    }).unwrap_or(0)
+}
 /// The other logins of the same identity as this one (`id` "" is the CLI's own login): an added account the inventory marks `sameAsDefault` (accounts_io `same_login`) is the
 /// CLI's own login under another name, so the two are one account to failover: out on one is out on the other, and a request that ran out on one never moves to the other.
 /// Nov 13: the default login and an added account were both person@example.com, and the menu showed them as two accounts.
@@ -364,8 +384,8 @@ pub fn pick_account(profiles: &[Value], get: &dyn Fn(&str) -> String, now: u64, 
 /// Pick.account among the profiles `ok` lets through; every profile still counts for the holds of the ones of the same identity (`login_held`).
 fn pick_where(profiles: &[Value], get: &dyn Fn(&str) -> String, now: u64, provider: &str, model: &str, ok: &dyn Fn(&Value) -> bool) -> Option<Value> {
     let xs: Vec<&Value> = profiles.iter().filter(|p| ok(p) && eligible(get, now, provider, model, p) && !login_held(get, profiles, provider, p["id"].as_str().unwrap_or(""), p["epoch"].as_u64().unwrap_or(0), model, now)).collect();
-    let mut best = *xs.first()?; let mut score = usage_score(best, now, model).unwrap_or(0);
-    for p in xs.iter().skip(1) { let v = usage_score(p, now, model).unwrap_or(0); if v > score { best = p; score = v } }
+    let mut best = *xs.first()?; let mut score = rank(best, now, model);
+    for p in xs.iter().skip(1) { let v = rank(p, now, model); if v > score { best = p; score = v } }
     Some(best.clone())
 }
 /// Pick.account without the accounts this request already ran out on: a request never goes back to one, whatever its hold says now. A profile of the same identity as one it
@@ -458,6 +478,17 @@ mod outage_tests {
         assert_eq!(reset_words("You've hit your limit · resets Jan 2, 12am (America/New_York)", now, &ny), 1798866000, "a date already past is next year's");
         for t in ["You've hit your limit", "resets soon (America/New_York)", "resets 3am (Mars/Base)", "resets 13pm (America/New_York)", "resets 3am"] { assert_eq!(reset_words(t, now, &ny), 0, "{t}: no guess") }
     }
+    #[test] fn reset_words_handles_both_directions_across_the_year_seam() {
+        let ny_rule = ny("America/New_York").unwrap();
+        let dec31_2300 = ny_rule.at(crate::bots::clock::days(2026, 12, 31) * 86400 + 23 * 3600);
+        let dec31_2330 = ny_rule.at(crate::bots::clock::days(2026, 12, 31) * 86400 + 23 * 3600 + 1800);
+        let jan01_0030 = ny_rule.at(crate::bots::clock::days(2027, 1, 1) * 86400 + 1800);
+        let jan01_0300 = ny_rule.at(crate::bots::clock::days(2027, 1, 1) * 86400 + 3 * 3600);
+        // On 31 Dec 2026 23:30 EST (already 2027 in UTC), "Jan 1, 3am" is 3.5 hours ahead (2027), not 364 days ago.
+        assert_eq!(reset_words("You've hit your limit · resets Jan 1, 3am (America/New_York)", dec31_2330, &ny), jan01_0300);
+        // On 1 Jan 2027 00:30 EST, "Dec 31, 11pm" is 90 minutes in the past (2026), not 365 days ahead (2027).
+        assert_eq!(reset_words("You've hit your limit · resets Dec 31, 11pm (America/New_York)", jan01_0030, &ny), dec31_2300);
+    }
     #[test] fn a_reading_with_allowance_or_a_completed_turn_ends_a_hold_on_any_login_the_default_too() {
         let now = 100_000;
         let ok = |used: f64| json!({"provider":"claude","state":"ok","at":now - 10,"windows":[{"scope":"five_hour","used_percent":used},{"scope":"seven_day","used_percent":40.0}]});
@@ -547,6 +578,19 @@ mod outage_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test] fn only_antigravity_refusal_signals_quota_among_acp_stops() {
+        use crate::agents::providers::{acp, agy};
+        let out = agy::line(&mut agy::Acp::default(), &agy::AgyTurn::default(),
+            &serde_json::json!({"id":3,"result":{"stopReason":"refusal","usage":{"outputTokens":7}}}));
+        assert!(super::classify("antigravity", "model", &out.emit[0]).is_some());
+        assert_eq!(out.emit[0]["usage"]["output_tokens"], 7);
+        for reason in ["refusal", "cancelled", "max_turn_requests", "max_tokens"] {
+            let rows = acp::finished_with(&mut acp::Acp::default(), &serde_json::json!({"stopReason":reason}));
+            let msg = rows[0]["message"].as_str().unwrap();
+            let failure = serde_json::json!({"type":"turn.failed","message":msg});
+            assert!(super::classify("antigravity", "model", &failure).is_none(), "{msg}");
+        }
+    }
     #[test] fn a_full_window_is_out_until_its_reset_however_old_the_reading() {
         let p = |at: u64| serde_json::json!({"provider":"claude","allowance":{"state":"ok","at":at,"provider":"claude","windows":[{"scope":"seven_day","used_percent":100.0,"resets_at":5000}]}});
         assert_eq!(usage_score(&p(100), 1000, "opus"), Some(0), "a reading 900 s old"); assert_eq!(exhausted(&p(100), 1000, ""), Some(("seven_day".into(), 5000)));
@@ -555,6 +599,14 @@ mod tests {
 
     use super::*; 
 
+    #[test] fn an_idle_account_is_chosen_before_one_that_is_nearly_out_although_its_reading_is_older() {
+        let p = |id: &str, used: f64, at: u64, state: &str| serde_json::json!({"id":id,"provider":"claude","epoch":1,"state":"connected","catalog":[],"allowance":{"state":state,"at":at,"windows":[{"scope":"five_hour","used_percent":used,"resets_at":99_000}]}});
+        let none = |_: &str| String::new(); let pick = |ps: &[Value]| super::pick_account(ps, &none, 10_000, "claude", "").unwrap()["id"].as_str().unwrap().to_string();
+        for (age, state) in [(301, "ok"), (330, "ok"), (361, "stale"), (1800, "ok"), (2160, "ok")] { assert_eq!(pick(&[p("low", 97.0, 9_990, "ok"), p("idle", 2.0, 10_000 - age, state)]), "idle", "read {age} s ago") }
+        assert_eq!(pick(&[p("low", 97.0, 9_990, "ok"), p("old", 2.0, 10_000 - 2161, "ok")]), "low", "a reading this old says nothing");
+        assert_eq!(pick(&[p("low", 97.0, 9_990, "ok"), p("failed", 2.0, 9_990, "unavailable")]), "low");
+        assert!(super::usage_score(&p("idle", 2.0, 9_600, "ok"), 10_000, "").is_none(), "what is shown of it, and what ends a hold, still wants a new reading");
+    }
     #[test] fn a_gateway_account_is_never_another_accounts_stand_in() {
         let ok = serde_json::json!({"state":"ok","at":1000,"windows":[{"scope":"five_hour","used_percent":10.0}]});
         let p = |id: &str, kind: &str| serde_json::json!({"id":id,"provider":"claude","kind":kind,"epoch":1,"state":"connected","catalog":[],"allowance":ok.clone()});
@@ -563,5 +615,13 @@ mod tests {
         let ps = vec![p("g", "gateway"), p("w", "")];
         assert_eq!(super::pick_account(&ps, &none, 1000, "claude", "").unwrap()["id"], "w", "the claude.ai account, never the gateway");
         assert!(super::pick_account(&ps[..1], &none, 1000, "claude", "").is_none());
+    }
+
+    #[test] fn reset_words_handles_length_changing_unicode_without_panic() {
+        let utc = |z: &str| (z == "UTC").then(|| crate::bots::clock::TzRule::parse("UTC0").unwrap());
+        let now = 1_760_000_000u64;
+        // İ (U+0130, 2B -> 3B under Unicode to_lowercase) and K (U+212A, 3B -> 1B) before "resets "
+        assert!(super::reset_words("İ limit · resets Nov 12, 3am (UTC)", now, &utc) > now);
+        assert!(super::reset_words("K limit · resets Nov 12, 3am (UTC)", now, &utc) > now);
     }
 }

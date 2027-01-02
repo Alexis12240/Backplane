@@ -1,8 +1,9 @@
 //! backplane-hub: the Backplane hub for native clients (GPUI, SwiftUI, Compose).
 //! HTTP + authenticated WebSocket; renderer `mobile`; the picture comes from the presenter.
+#[macro_use] #[path = "../../logline.rs"] mod logline;
 #[path = "../../build_version.rs"] mod build_version;
 #[path = "../../json_budget.rs"] mod json_budget;
-mod retained;
+mod retained; mod kept;
 #[macro_use] mod devprof_macros; #[cfg(feature = "dev-profile")] mod devprof; #[cfg(test)] mod devprof_gate_tests;
 mod agents; mod memscope; #[cfg(target_os = "linux")] mod memwatch; mod scopeprobe; mod api; mod enterprise; mod fab; mod plan; mod review; mod google; mod import014; mod auth; mod bots; mod cbor; mod commands; mod data; use bp_plat::copy; mod delta; mod files; mod guard; mod hub; use bp_md as md; mod mcpx; mod skillx; mod machine_label; mod lockorder; mod mirror; mod model; #[allow(dead_code)] mod mouse; mod net; mod paras; use bp_plat::plat; mod present;
 mod presenter; use bp_plat::proc; mod restarting; mod push; mod session; mod settings; mod shelf; mod sidebar; mod signal; mod solidcraft; mod stamp; mod state; #[path = "state/host.rs"] mod statehost; mod status_api; mod ckpt; mod ckptrun; mod prefold; #[cfg(test)] mod fold_inputs; #[cfg(test)] mod fold_golden; /* the build scripts it runs are the Linux and macOS build machines' (dev-build.sh), not the Windows hub's */ #[cfg(all(test, unix))] mod oneshot_script_tests; #[cfg(all(test, unix))] mod codex_apikey_tests; mod startup; mod store; mod stuck; mod term; mod tray; mod update; mod voice; mod wire; mod window;
@@ -13,6 +14,9 @@ mod presenter; use bp_plat::proc; mod restarting; mod push; mod session; mod set
 #[cfg(all(test, unix))] #[used]
 #[cfg_attr(target_os = "macos", link_section = "__DATA,__mod_init_func")] #[cfg_attr(not(target_os = "macos"), link_section = ".init_array")]
 static TESTS_RAISE_NOFILE: extern "C" fn() = { extern "C" fn raise() { plat::hub::raise_nofile(); proc::enable_test_mode(); } raise };
+#[cfg(all(test, windows))] #[used]
+#[link_section = ".CRT$XCU"]
+static TESTS_ENABLE_TEST_MODE: extern "C" fn() = { extern "C" fn enable() { proc::enable_test_mode(); } enable };
 
 use anyhow::{Context, Result};
 #[cfg(test)] use auth::Req;
@@ -80,18 +84,21 @@ fn parse() -> std::result::Result<Args, i32> {
     match (home, port) { (Some(home), Some(port)) => Ok(Args { window, home, port, host, version, commit, tailscale: tailnet_flags(no_tailscale, https, copy::on()).0, https: tailnet_flags(no_tailscale, https, copy::on()).1 }), _ => { eprint!("{USAGE}"); Err(2) } }
 }
 
-/// One hub per home: an exclusive flock on <home>/hub.lock, which says "<pid> <port> flock".
+/// One hub per home: an exclusive flock on <home>/hub.lock, which says "<pid> <port> flock". The lock is what counts: a disk that is full or read-only keeps the words out, never the hub.
 fn take_lock(home: &std::path::Path, port: u16) -> Result<std::fs::File> {
     let path = home.join("hub.lock");
-    let f = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&path)?;
+    let f = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&path)
+        .or_else(|e| if e.raw_os_error() == Some(plat::errno::EROFS) { std::fs::File::open(&path) } else { Err(e) })?;
     if !plat::hub::lock(&f) {
         let said = std::fs::read_to_string(&path).unwrap_or_default();
         let mut it = said.split_whitespace();
         eprintln!("a hub already serves {} (pid {}, port {})", home.display(), it.next().unwrap_or("?"), it.next().unwrap_or("?"));
         std::process::exit(guard::EXIT_MACHINE);
     }
-    f.set_len(0)?;
-    use std::io::Write; (&f).write_all(format!("{} {} flock\n", std::process::id(), port).as_bytes())?;
+    use std::io::Write;
+    let says = format!("{} {} flock\n", std::process::id(), port);
+    // over the old words, then the length: cut first, the block would be anybody's on a full disk
+    if let Err(e) = (&f).write_all(says.as_bytes()).and_then(|_| f.set_len(says.len() as u64)) { eprintln!("backplane-hub: {} does not name this hub: {e}", path.display()); }
     Ok(f)
 }
 
@@ -139,6 +146,17 @@ fn main() {
         use settings::telemetry_send::{cfg, package_config_ok};
         if !cfg().is_some_and(|c| package_config_ok(c, build_version::VERSION)) {
             std::process::exit(1);
+        }
+        // Offline only. Match the actual compiled credentials against this run's
+        // release secrets, even if a build cache restored a different valid key.
+        if std::env::args().nth(2).as_deref() == Some("--match-release-env") {
+            let c = cfg().unwrap();
+            if std::env::var("TM_KID").as_deref() != Ok(c.kid.as_str())
+                || std::env::var("TM_KEY").as_deref() != Ok(c.key.as_str()) {
+                std::process::exit(1);
+            }
+            println!("{} matched {}", env!("BP_TELEMETRY_MARKER"), build_version::VERSION);
+            return;
         }
         println!("{}", env!("BP_TELEMETRY_MARKER"));
         return;
@@ -229,6 +247,8 @@ async fn hub_main(inherited: Option<String>) {
 
 /// A start that cannot go on: the machine's fault (nothing a build can do: the disk, the port) or not. The guard blames a build only for the second.
 fn exit_code(e: &anyhow::Error) -> i32 {
+    // Rolling back to a build that mistakes an unreadable marker, or an unreadable journal, for absence can lose history. (Lines that cannot be written back stop no start: journal.rs `Debt`.)
+    if (e.is::<store::ArchiveAccess>() || e.is::<store::journal::JournalAccess>()) && e.is::<std::io::Error>() { return guard::EXIT_MACHINE }
     let machine = e.chain().any(|c| c.downcast_ref::<std::io::Error>().map_or(false, |io| matches!(io.raw_os_error(), Some(plat::errno::ENOSPC | plat::errno::EDQUOT | plat::errno::EROFS | plat::errno::EACCES | plat::errno::EADDRINUSE | plat::errno::EADDRNOTAVAIL | plat::errno::EMFILE | plat::errno::ENFILE | plat::errno::EIO))));
     if machine { guard::EXIT_MACHINE } else { 1 }
 }
@@ -245,7 +265,18 @@ fn ensure_hub_home_dir(home: &std::path::Path) -> std::io::Result<()> {
         }
         match std::fs::DirBuilder::new().mode(0o700).create(home) {
             Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && home.is_dir() => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && home.is_dir() => {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                // Only prepare a still-empty directory owned by this account.
+                // Set permissions through the open handle, never a replacement path.
+                let dir = std::fs::File::open(home)?;
+                let meta = dir.metadata()?;
+                if meta.uid() == crate::plat::effective_uid() && meta.mode() & 0o777 != 0o700
+                    && std::fs::read_dir(home)?.next().is_none() {
+                    dir.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+                }
+                Ok(())
+            },
             Err(e) => Err(e),
         }
     }
@@ -262,6 +293,8 @@ async fn run(a: Args) -> Result<()> {
     if let Err(why) = copy::side_by_side_gate(copy::on(), copy::side_by_side_requested()) { eprintln!("{why}"); std::process::exit(guard::EXIT_REFUSED); }
     if copy::on() { eprintln!("{}", copy::NOTE); }
     ensure_hub_home_dir(&a.home)?;
+    #[cfg(unix)]
+    if let Some(warning) = settings::diagnostics::home_warning(&a.home) { eprintln!("backplane-hub: {warning}"); }
     plat::set_hub_home(&a.home);
     guard::begin(&a.home);
     eprintln!("backplane-hub: {}", handoff_line(handoff_wanted()));
@@ -315,8 +348,10 @@ async fn run(a: Args) -> Result<()> {
     status_api::start(&hub);
     session::start(&hub);
     present::fleet::install_rpcs(&hub);
+    present::sections::begin_unread(&hub).await; // before the next line's mark
     present::fleet::prompts::grandfather_existing_pairs(&hub).await;
     startup::mark("session started");
+    let starting = hub.start_gate.close(); // linked machines reach this hub from the next step on; opened when `starting` goes, however the start ends
     // pairing and the /auth routes, before the listener accepts (net lane)
     let _routes = net::start::start_full(&hub, &a.host, a.port, a.tailscale, a.https);
     startup::mark("net started");
@@ -357,6 +392,7 @@ async fn run(a: Args) -> Result<()> {
     // the policies (autosettle, alerts, told, summaries, liveness, star nudge...): keep the Arc, the view lane reads it. Safe mode runs them passive
     let passive = if guard::safe() { Some(true) } else { copy::passive_from(copy::person_turn_allowed()) };
     let _policies = statehost::start_with(hub.clone(), passive);
+    present::reflabel::start(&hub);
     if let Some(b) = &bots { let p = _policies.clone(); b.set_star(std::sync::Arc::new(move |msg: &str, now: u64| p.star_prompt(msg, now))); } // the star nudge counts a person's bots.say / bots.post
     let (events, torn) = (hub.store.len(), hub.store.torn_bytes);
     eprintln!("presenter: {}; events: {}; torn tail bytes: {}", hub.presenter.name(), events, torn);
@@ -364,6 +400,7 @@ async fn run(a: Args) -> Result<()> {
     if let Some(l) = late {
         let (h, p) = (hub.clone(), _policies.clone());
         l.end(move |r| async move {
+            let _starting = starting; // (until the agents and the bots are there)
             let ag = match r { Ok(a) => a, Err(e) => { guard::degraded("agents", &format!("{e:#}")); return false } };
             agents_up(&h, &ag);
             settings::with_agents(&h, &ag);
@@ -373,7 +410,7 @@ async fn run(a: Args) -> Result<()> {
             }
             true
         });
-    }
+    } else { drop(starting) }
     let _ = serving.set(hub.clone());
     tray::start(hub.clone());
     #[cfg(all(test, unix))]
@@ -406,6 +443,8 @@ fn agents_up(hub: &std::sync::Arc<Hub>, ag: &std::sync::Arc<agents::Agents>) {
     settings::order::resume(ag.clone()); // Od.resume: follow every order not yet delivered (a copy follows none)
     files::tools::register(hub, ag);
     files::share::register(hub, ag);
+    files::openlink::register(hub, ag); // link_open: one link for the person, now
+    solidcraft::mechtab::register(ag); // mech_tab: what the Mechanical tab lists and shows
     // SolidCraft's MCP tools for agents, through the harness (agents/solidcad.rs): the managed program, bridged to the pane's SolidCraft when one runs
     agents::solidcad::register(hub, ag, agents::solidcad::Seam { cli: Box::new(solidcraft::runtime::cli_path), control: Box::new(|root| solidcraft::embed::control(root).map(|c| (c.port, c.token))) });
     fab::tools(hub, ag); // the agents' fab_profile
@@ -791,3 +830,42 @@ mod alloc;
 mod memory_meter;
 #[cfg(all(test, feature = "memory-bench", target_os = "linux"))]
 mod memory_bench;
+
+#[cfg(unix)]
+#[test]
+fn r152_only_private_empty_homes_are_prepared() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = crate::plat::tmp::dir("fresh-home");
+    let mode = || std::fs::metadata(d.path()).unwrap().permissions().mode() & 0o777;
+    std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    ensure_hub_home_dir(d.path()).unwrap();
+    assert_eq!(mode(), 0o700);
+    std::fs::write(d.join("existing"), "keep").unwrap();
+    std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    ensure_hub_home_dir(d.path()).unwrap();
+    assert_eq!(mode(), 0o755);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn r152_history_and_uploaded_file_are_private_even_in_an_existing_home() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = crate::plat::tmp::dir("home-modes");
+    let d = home.path();
+    std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let log = d.join("events.jsonl");
+    let _store = crate::store::Store::open(&log).unwrap();
+    ensure_hub_home_dir(d).unwrap();
+    assert!(settings::diagnostics::home_warning(d).unwrap().contains("chmod 700"));
+    let mut bytes = &b"demo"[..];
+    let (code, _) = files::attach::receive(d, "t1", "x", "sample", 4, "", 1024, &mut bytes).await;
+    assert_eq!(code, "200 OK");
+    let mode = |p: &std::path::Path| p.metadata().unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(d), 0o755);
+    assert_eq!(mode(&log), 0o600);
+    assert_eq!(mode(&d.join("attachments")), 0o700);
+    assert_eq!(mode(&d.join("attachments/t1")), 0o700);
+    assert_eq!(mode(&d.join("attachments/t1/x-sample")), 0o600);
+    let (_, _, tmp) = crate::store::archive::create_hot_tmp(&log).unwrap();
+    assert_eq!(mode(&tmp), 0o600);
+}

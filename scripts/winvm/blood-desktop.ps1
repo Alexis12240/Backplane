@@ -2,7 +2,7 @@
 param([Parameter(Mandatory)][string]$Board, [ValidateSet('pcb','sch','studio')][string]$Document = 'pcb')
 $ErrorActionPreference = 'Stop'
 # Require discovery from the cut, without a test or developer runtime override.
-foreach ($key in 'BACKPLANE_KICAD_BLOOD','BACKPLANE_KICAD_CLI','BACKPLANE_KICAD_ENGINE','KICAD_CLI','KICAD_BLOOD_LIB','KICAD_API_DESCRIPTOR','BLOOD_KICAD_BRIDGE','BACKPLANE_STEP2GLB') {
+foreach ($key in 'BACKPLANE_PREFIX','BACKPLANE_BUILDS','BACKPLANE_KICAD_BLOOD','BACKPLANE_KICAD_CLI','BACKPLANE_KICAD_ENGINE','KICAD_CLI','KICAD_BLOOD_LIB','KICAD_API_DESCRIPTOR','BLOOD_KICAD_BRIDGE','BACKPLANE_STEP2GLB') {
     Remove-Item "Env:$key" -ErrorAction SilentlyContinue
 }
 $root = (Resolve-Path -LiteralPath (Split-Path -Parent $Board)).Path
@@ -37,6 +37,9 @@ if ($Document -eq 'studio') {
     # Studio creates the pointer targets only when rectangle probes are enabled.
     $env:BACKPLANE_GPUI_RECTS = '1'
     $env:BACKPLANE_STUDIO_TIMING = '1'
+    # The regular 3D view is the default.
+    $env:BACKPLANE_GPUI_LOCAL = "$dir\local.json"
+    '{"board_3d":"sexyrendr"}' | Set-Content -Encoding Ascii $env:BACKPLANE_GPUI_LOCAL
     $env:BACKPLANE_SEXCRANDR_PYTHON = "$PSScriptRoot\python\python.exe"
     if (Test-Path "$PSScriptRoot\models") { $env:KICAD10_3DMODEL_DIR = "$PSScriptRoot\models" }
     if (Test-Path "$PSScriptRoot\vk_swiftshader_icd.json") {

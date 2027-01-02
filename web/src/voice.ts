@@ -16,7 +16,7 @@ export interface VoiceCallbacks {
   getThreadId: () => string;
   getDraft: () => string;
   getCaret: () => number;
-  setDraft: (text: string) => void;
+  setDraft: (text: string, caret: number) => void;
   setRecording: (active: boolean) => void;
   setLevel: (level: number) => void;
   showError: (msg: string) => void;
@@ -235,14 +235,21 @@ export class VoiceController {
     }
   }
 
+  /** The page lost its connection: the hub hears nothing any more, and the person may still be speaking. */
+  public lineLost(): void {
+    if (!this.isRecording()) return;
+    this.cancel();
+    this.cb.showError(t("web.voice.tail", "The end of what you said did not reach the hub."));
+  }
+
   public handleFrame(frame: Record<string, unknown>): void {
     const ev = String(frame.ev ?? "");
     const tid = String(frame.thread ?? "");
     if (tid && this.cb.getThreadId() && tid !== this.cb.getThreadId()) return;
 
     if (ev === "draft" && typeof frame.text === "string") {
-      this.cb.setDraft(frame.text);
       this.mark = frame.text.length;
+      this.cb.setDraft(frame.text, this.mark);
     } else if (ev === "edit") {
       const cur = this.cb.getDraft();
       const del = Number(frame.del ?? 0);
@@ -251,7 +258,7 @@ export class VoiceController {
       const start = Math.max(0, pos - del);
       const next = cur.slice(0, start) + ins + cur.slice(pos);
       this.mark = start + ins.length;
-      this.cb.setDraft(next);
+      this.cb.setDraft(next, this.mark);
     } else if (ev === "level") {
       this.cb.setLevel(Math.max(0, Math.min(100, Number(frame.v ?? 0))));
     } else if (ev === "view") {

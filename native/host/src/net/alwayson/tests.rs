@@ -185,6 +185,48 @@ async fn a_hub_nobody_can_reach_gets_its_calls_over_its_own_poll_within_seconds(
     assert!(tunnel::ends().call("pnobody0123456789", "GET", "/x", "", "").await.is_none());
 }
 
+/// What a polling hub says it has in hand: nothing at first, a call it took for as long as that runs here, and nothing again once its answer is delivered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_poll_names_the_calls_that_are_in_hand() {
+    use crate::api::{HttpHandler, HttpReply};
+    let hub_of = |tag: &'static str| async move {
+        let home = dir(tag); std::fs::write(home.join("token"), format!("token-{tag}-0123456789")).unwrap();
+        let cfg = Cfg { home: home.to_path_buf(), version: "0.15.0".into(), commit: "c".into(), listen: "127.0.0.1:0".into(), os: "linux".into(), arch: "x64".into() };
+        (Hub::start(cfg, Arc::new(Canned { reply: json!({}) })).await.unwrap(), home)
+    };
+    let ((a, _ha), (b, _hb)) = (hub_of("got-a").await, hub_of("got-b").await);
+    // B only writes down what comes, and gives the first poll a call
+    #[derive(Default)] struct Book(std::sync::Mutex<Vec<Value>>);
+    struct End(Arc<Book>);
+    impl HttpHandler for End {
+        fn routes(&self) -> &'static [&'static str] { &["/far/tunnel"] }
+        fn own_auth(&self) -> bool { true }
+        fn call<'a>(&'a self, _h: &'a Arc<Hub>, r: &'a crate::auth::Req) -> Fut<'a, HttpReply> { Box::pin(async move {
+            let p: Value = serde_json::from_slice(&r.body).unwrap(); let first = { let mut g = self.0.0.lock().unwrap(); g.push(p.clone()); g.len() == 1 };
+            if !first { tokio::time::sleep(std::time::Duration::from_millis(100)).await }
+            let requests = if first { json!([{"id": 7, "method": "POST", "path": "/slow", "headers": [], "body": ""}]) } else { json!([]) };
+            HttpReply { status: "200 OK", ctype: "application/json".into(), extra: String::new(), body: json!({"requests": requests}).to_string().into_bytes() }
+        }) }
+    }
+    // A runs it until it is let go
+    struct Slow(Arc<tokio::sync::Semaphore>);
+    impl HttpHandler for Slow {
+        fn routes(&self) -> &'static [&'static str] { &["/slow"] }
+        fn own_auth(&self) -> bool { true }
+        fn call<'a>(&'a self, _h: &'a Arc<Hub>, _r: &'a crate::auth::Req) -> Fut<'a, HttpReply> { Box::pin(async move { let _ = self.0.acquire().await.unwrap(); HttpReply::text("200 OK", "done") }) }
+    }
+    let (book, go) = (Arc::new(Book::default()), Arc::new(tokio::sync::Semaphore::new(0)));
+    b.register_http(Arc::new(End(book.clone()))); a.register_http(Arc::new(Slow(go.clone())));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(); let door = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+    tokio::spawn(public::accept(b.clone(), l));
+    tunnel::start(&a, Arc::new(move || vec![("pgot0123456789abc".to_string(), door.clone(), "ab".repeat(32))]), Arc::new(|| Box::pin(async { "http://127.0.0.1:9".to_string() })));
+    let polls = || book.0.lock().unwrap().iter().filter(|p| p["wait"] == true).map(|p| p["got"].clone()).collect::<Vec<_>>();
+    assert!(until(|| polls().len() >= 3).await); let p = polls(); assert_eq!(p[0], json!([]), "a new hub has nothing in hand"); assert!(p[1..].iter().all(|g| *g == json!([7])), "{p:?}");
+    go.add_permits(1);
+    assert!(until(|| polls().last() == Some(&json!([]))).await, "answered: no longer in hand");
+    assert_eq!(book.0.lock().unwrap().iter().filter(|p| p["replies"][0]["id"] == 7 && p["replies"][0]["code"] == 200).count(), 1, "and it ran once");
+}
+
 /// One-way linking: hub A is reachable only on its own loopback (no tailnet, no BACKPLANE_URL), hub B only on its public door. A pairs with
 /// B's code through the door: it announces "reach me over my reverse link" (peering::TUNNEL_URL) instead of a loopback address B could never
 /// use, the pairing is approved on B, A joins, and A's poll carries B's calls to A from then on.
@@ -218,11 +260,12 @@ async fn a_loopback_only_hub_links_to_a_public_door_and_is_reached_over_its_own_
         p.routes.machines(json!({"self": {"name": "me", "url": format!("http://{host}:{port}"), "domain": ""}, "peers": []}), vec![]);
         p
     }
-    // B: the always-on hub, its door on its loopback; it names itself by an address that is not loopback (0.0.0.0 reaches the door here)
+    // B advertises a test name for the local door. Windows cannot connect to the wildcard address.
+    let door_host = if cfg!(windows) { "localhost." } else { "0.0.0.0" };
     let (b, _hb) = hub_of("ow-b").await;
     let lb = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(); let door = lb.local_addr().unwrap().port();
     tokio::spawn(public::accept(b.clone(), lb));
-    let pb = wire(&b, "0.0.0.0", door).await;
+    let pb = wire(&b, door_host, door).await;
     // A: this computer's hub, on its loopback only
     let (a, _ha) = hub_of("ow-a").await;
     let la = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(); let pa_port = la.local_addr().unwrap().port();
@@ -237,7 +280,7 @@ async fn a_loopback_only_hub_links_to_a_public_door_and_is_reached_over_its_own_
     a.register_http(Arc::new(Echo));
     // B makes a code; A pairs through B's door; B approves A's request (its check code matches)
     let code = pb.make_code().await.unwrap()["code"].as_str().unwrap().to_string();
-    let (attempt, check) = pa.pair_with(&a, &format!("http://0.0.0.0:{door}"), &code).await.expect("a loopback-only hub pairs with a hub that takes the reverse link");
+    let (attempt, check) = pa.pair_with(&a, &format!("http://{door_host}:{door}"), &code).await.expect("a loopback-only hub pairs with a hub that takes the reverse link");
     let asked = || pb.page_data()["requests"].as_array().and_then(|rs| rs.iter().find(|r| r["check"] == check.as_str()).and_then(|r| r["id"].as_str().map(str::to_string)));
     assert!(until(|| asked().is_some()).await, "B sees A's request"); let req = asked().unwrap();
     pb.approve(&b, &req).await.unwrap();
@@ -246,7 +289,7 @@ async fn a_loopback_only_hub_links_to_a_public_door_and_is_reached_over_its_own_
     // B keeps A as "over its reverse link", never a loopback address
     let link = pb.table.with(|t| t.live().into_iter().next().map(|x| (x.id, x.url))).expect("B holds the link");
     assert_eq!(link.1, TUNNEL_URL);
-    assert!(pa.table.with(|t| t.live().iter().any(|x| x.url == format!("http://0.0.0.0:{door}"))), "A holds B by its door");
+    assert!(pa.table.with(|t| t.live().iter().any(|x| x.url == format!("http://{door_host}:{door}"))), "A holds B by its door");
     // A polls B; B's signed call to A goes over it
     assert!(until(|| tunnel::ends().live(&link.0)).await, "A polls B over the link it just made");
     let secret = crate::net::botnet::peer_secret(&b.cfg.home, &link.0);
@@ -270,3 +313,64 @@ async fn a_loopback_only_hub_links_to_a_public_door_and_is_reached_over_its_own_
     assert!(e.contains("loopback"), "{e}");
 }
 
+
+#[test]
+fn retrying_the_same_create_reuses_its_request_key() {
+    let sh = Shared::default();
+    let mut o = Opts::default();
+    let first = sh.create_key(&o);
+    assert_eq!(sh.create_key(&o), first);
+    o.size = "larger".into();
+    let next = sh.create_key(&o);
+    assert_ne!(first, next);
+    sh.st.lock().unwrap().creating = None;
+    assert_ne!(sh.create_key(&o), next);
+}
+
+#[test]
+fn only_uncertain_creates_keep_the_request_key() {
+    let sh = Shared::default();
+    let o = Opts::default();
+    for code in ["000", "500", "503", "408", "409", "402", "422", "429"] {
+        let key = sh.create_key(&o);
+        assert!(sh.created(boat::Resp { code: code.into(), ..Default::default() }).is_err());
+        assert_eq!(key == sh.create_key(&o), !matches!(code, "402" | "422" | "429"), "{code}");
+    }
+}
+
+#[test]
+fn repeated_uncertain_create_checks_for_the_machine_before_rotating() {
+    let sh = Shared::default();
+    let o = Opts::default();
+    let key = sh.create_key(&o);
+    for expected in [false, true] {
+        assert!(sh.created(boat::Resp { code: "503".into(), ..Default::default() }).is_err());
+        assert_eq!(sh.check_create(), expected);
+    }
+    let mut list = json!({"ok":true,"type":"sandbox.list","sandboxes":[],"pageInfo":{"nextCursor":"more"}});
+    for bad in [Value::Null, json!({"ok":false}), list.clone()] {
+        assert!(sh.recover_create(&key, &o.name, &bad).is_none());
+        assert_eq!(sh.create_key(&o), key);
+    }
+    list["pageInfo"] = json!({"nextCursor":null});
+    list["sandboxes"] = json!([{"name":o.name,"id":"vm1","labels":{"bp_request":"other"}}]);
+    assert!(sh.recover_create(&key, &o.name, &list).is_none());
+    assert_eq!(sh.create_key(&o), key);
+    list["sandboxes"][0]["labels"]["bp_request"] = json!(key);
+    assert_eq!(sh.recover_create(&key, &o.name, &list).unwrap()["id"], "vm1");
+    list["sandboxes"] = json!([]);
+    assert!(sh.recover_create(&key, &o.name, &list).is_none());
+    assert_ne!(sh.create_key(&o), key);
+    assert!(!sh.check_create());
+}
+
+#[test]
+fn choosing_an_always_on_machine_says_that_the_assistant_stays() {
+    let linked = json!([{"id": "p1", "name": "box", "url": "http://x:1", "state": "paired"}]);
+    let notes = |picked: Value| rows::other_rows(&picked, &linked, &|k| k.to_string(), &|_| String::new()).iter().map(|r| r["note"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>().join("\n");
+    let says = "Uberbot stays where it runs until you move it.";
+    assert!(notes(json!({"link": "p1", "name": "box", "server": true})).contains(says) && !notes(Value::Null).contains(says));
+    assert!(rows::stays_on_row(true, false)["note"].as_str().unwrap().contains(says));
+    let account = rows::account_rows(&json!({"account": {"email": "w@example.com"}}));
+    assert!(account[0]["note"].as_str().unwrap().contains("a Cloud VM keeps running and costing"), "{account:?}");
+}

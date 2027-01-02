@@ -300,7 +300,7 @@ async fn http_auth_consistency_across_hub_endpoints_for_root_and_paired_devices(
         0, 0, 0, 13, b'I', b'H', b'D', b'R',
         0, 0, 0, 4, 0, 0, 0, 4, 8, 6, 0, 0, 0,
     ];
-    png.extend([0u8; 16]);
+    png.extend([0u8; 16]); png.extend_from_slice(b"\0\0\0\0IEND\xaeB`\x82");
     let img_path = proj.join("render.png");
     std::fs::write(&img_path, &png).unwrap();
     let img_s = img_path.to_string_lossy().into_owned();
@@ -498,7 +498,7 @@ pub(super) static BEATS: std::sync::Mutex<std::collections::BTreeMap<std::path::
 /// waits (not `test.quick`).
 struct Waits { go: tokio::sync::Notify, ended: std::sync::atomic::AtomicBool }
 impl crate::api::RpcHandler for Waits {
-    fn methods(&self) -> &'static [&'static str] { &["editor.kicad.attach", "editor.solidcraft.attach", "test.waits", "test.quick"] }
+    fn methods(&self) -> &'static [&'static str] { &["editor.kicad.attach", "editor.solidcraft.attach", "test.waits", "view.waits", "test.quick"] }
     fn call<'a>(&'a self, hub: &'a Arc<Hub>, who: &'a crate::api::Caller, id: &'a Value, m: &'a str, _: &'a Value) -> crate::api::Fut<'a, Vec<Value>> {
         Box::pin(async move {
             hub.push(who.client, json!({"t":"said","m":m}));
@@ -544,6 +544,25 @@ async fn a_long_request_does_not_silence_its_connection() {
     panic!("the request was dropped with its connection");
 }
 
+/// A window takes a long silence for a dead line: during a long request this hub is heard after a second and every three from then on, not each fifteen.
+/// The window's own page (`view.*`, which hears no words of its own) is such a request like any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_hub_is_heard_every_three_seconds() {
+    let (hub, port) = test_hub("busy-hub", FIXTURE).await;
+    let w = Arc::new(Waits { go: Default::default(), ended: Default::default() }); hub.register_rpc(w.clone());
+    for m in ["test.waits", "view.waits"] {
+        let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{port}/ws?view=1&mobile=1&enc=cbor&token=tok")).await.unwrap();
+        let asked = std::time::Instant::now(); let mut beats = vec![];
+        ws.send(Message::Binary(cbor::encode(&json!({"id":1,"m":m,"p":{}})).into())).await.unwrap();
+        while beats.len() < 2 {
+            let Message::Binary(b) = tokio::time::timeout(Duration::from_secs(9), ws.next()).await.expect("silent").unwrap().unwrap() else { continue };
+            let v = cbor::decode(&b).unwrap(); if v["t"] == "view" { assert_eq!(v["busy"], 1) } if v["t"] == "hb" { beats.push(asked.elapsed()) }
+        }
+        assert!(beats[0] >= SLOW && beats[1] - beats[0] >= Duration::from_secs(2) && beats[1] < Duration::from_secs(9), "{m}: {beats:?}");
+        w.go.notify_one();
+    }
+}
+
 /// Asks its folder first, as every handler about a project does.
 struct Asks(String);
 impl crate::api::RpcHandler for Asks {
@@ -580,4 +599,47 @@ async fn a_press_that_waits_for_a_silent_folder_is_told_so_before_its_answer() {
         } else { assert!(waits.is_empty(), "{frames:?}") }
         drop(quiet); while reach::ask(&d).await.is_err() { tokio::time::sleep(Duration::from_millis(5)).await }
     } }
+}
+
+#[test]
+fn hello_active_turns_parity_and_bench_15k_threads() {
+    let mut m = crate::model::Model::default();
+    for i in 0..15_000u32 {
+        let id = format!("th-{i:05}");
+        let mut th = crate::model::ThreadMeta::default();
+        th.turn = if i < 7 {
+            "running".into()
+        } else if i < 15 {
+            "failed".into()
+        } else {
+            "completed".into()
+        };
+        if i == 6 {
+            th.deleted = true;
+        }
+        if !th.deleted && (th.turn == "running" || th.turn == "failed") {
+            m.active_turns.insert(id.clone());
+        }
+        m.threads.insert(id, th);
+    }
+    let oracle_live = m.threads.values().filter(|t| !t.deleted && t.turn == "running").count();
+    let indexed = m.active_turns.iter().filter(|id| m.threads.get(*id).is_some_and(|t| t.turn == "running")).count();
+    assert_eq!(indexed, oracle_live);
+    assert_eq!(indexed, 6);
+
+    let iters = 1000usize;
+    let t0 = std::time::Instant::now();
+    for _ in 0..iters {
+        std::hint::black_box(m.threads.values().filter(|t| t.turn == "running").count());
+    }
+    let full_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+    let t1 = std::time::Instant::now();
+    for _ in 0..iters {
+        std::hint::black_box(m.active_turns.iter().filter(|id| m.threads.get(*id).is_some_and(|t| t.turn == "running")).count());
+    }
+    let fast_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+    eprintln!(
+        "BENCH Target #3 wire::/hello busy count (15,000 threads, {iters} iters): full_scan={full_us:.1}us active_turns={fast_us:.2}us speedup={:.1}x",
+        full_us / fast_us.max(0.001)
+    );
 }

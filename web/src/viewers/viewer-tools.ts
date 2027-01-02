@@ -197,3 +197,18 @@ export function resolveWebViewerFullscreen(
   if (activeKind !== "mech") return false;
   return want ?? !current;
 }
+
+// A plain KiCad 3D watch also subscribes to the 2D board. Only offer
+// pieces the decoder still holds. The 3D mesh has its own token.
+export function plotOffer(page: string, pcb: boolean, force: boolean, supported: boolean, cache: ReadonlyMap<string, unknown>): string[] | undefined {
+  if (force || !supported) return undefined;
+  if (page === "board" || page === "schematic" || page === "gerbers" || (page === "3d" && pcb)) {
+    return Array.from(cache.keys());
+  }
+  return undefined;
+}
+
+/** A phone: a narrow page, or a touch screen that is not a large one. */
+export function phoneHand(): boolean {
+  return typeof window.matchMedia === "function" && window.matchMedia("(max-width: 700px), (pointer: coarse) and (max-width: 1000px)").matches;
+}

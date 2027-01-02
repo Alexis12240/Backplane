@@ -24,6 +24,8 @@ impl Tap {
         Tap(v)
     }
     pub(crate) fn take(&self) -> Vec<Value> { std::mem::take(&mut *self.0.lock().unwrap()) }
+    /// Until everything pushed to `client` before this has come here: its thread may be behind on a busy machine.
+    async fn caught_up(&self, hub: &Arc<Hub>, client: u64) { hub.push(client, json!({"t":"mark"})); assert!(wait(20, || self.0.lock().unwrap().iter().any(|v| v["t"] == "mark")).await) }
 }
 fn drain(rx: &Tap, key: &str, acc: &mut Vec<u8>, resets: &mut Vec<Value>) {
     for v in rx.take() { if v["t"] == "term" && v["thread"] == key { acc.extend(frame::output(&v)); if v.get("reset").is_some() { resets.push(v["reset"].clone()) } } }
@@ -228,6 +230,89 @@ async fn collect_pty(mut sp: pty::Spawned) -> (String, i32) {
     }
     assert_eq!(t.shell_count().await, 1, "nothing was started for them");
     // TERMS retains this hub after the test runtime stops. Reap its login shell first.
+    t.kill("t1").await;
+    assert!(wait(5, || t.inner.try_lock().is_ok_and(|g| g.shells.is_empty())).await, "chat shell did not exit");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn term_new_with_watch_subscribes_in_one_call_and_preserves_output_across_200_runs() {
+    use base64::Engine;
+    let (hub, _home, _work) = hub_in("one-ask").await;
+    let t = get(&hub).unwrap();
+
+    // 1. Older page (no watch: true) does not subscribe on term.new and gets no watched: true
+    let mut old_watch = std::collections::HashSet::new();
+    let r_old = crate::data::term::call(&hub, 0, &mut old_watch, "term.new", &json!({"chat":"t1","cols":80,"rows":24}))
+        .await.unwrap().unwrap();
+    assert_eq!(r_old["key"], "t1");
+    assert!(r_old.get("watched").is_none(), "older callers must not see watched: {r_old}");
+    assert!(!old_watch.contains("t1"));
+
+    // 2. New page (watch: true) subscribes in one call and never loses or doubles bytes across 200 immediate-print runs
+    let mut rx = hub.attach(1);
+    let mut watch = std::collections::HashSet::new();
+    for i in 0..200u32 {
+        watch.clear();
+        while rx.try_recv().is_ok() {}
+        let (head, tail) = (format!("ONEASK_MARK_{i:03}"), "_END");
+        let marker = format!("{head}{tail}");
+        // Split the marker in the command so the PTY echo never contains `marker`; only the printed output line does.
+        assert!(t.input("t1", format!("printf '\\n%s%s\\n' '{head}' '{tail}'\n").into_bytes()).await);
+        let r = crate::data::term::call(&hub, 0, &mut watch, "term.new", &json!({"chat":"t1","cols":80,"rows":24,"watch":true}))
+            .await.unwrap().unwrap();
+        assert_eq!(r["watched"], true, "run {i}: {r}");
+        assert!(watch.contains("t1"), "run {i}: watch must include t1");
+
+        let mut held_g = r["g"].as_u64().unwrap_or(0);
+        let mut held_o = r["o"].as_u64().unwrap_or(0);
+        let mut buf = base64::engine::general_purpose::STANDARD.decode(r["b"].as_str().unwrap_or("")).unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !String::from_utf8_lossy(&buf).lines().any(|l| l.trim() == marker) {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!left.is_zero(), "run {i}: marker {marker} lost (got {:?})", String::from_utf8_lossy(&buf));
+            if let Ok(Some(crate::hub::Out::Value(v))) = tokio::time::timeout(left, rx.recv()).await {
+                if let Some(p) = crate::data::term::push_of(&watch, &v) {
+                    let bytes = base64::engine::general_purpose::STANDARD.decode(p["b"].as_str().unwrap_or("")).unwrap();
+                    let g = p["g"].as_u64().unwrap_or(held_g);
+                    let o = p["o"].as_u64().unwrap_or(held_o);
+                    let fresh = if g == held_g && o < held_o {
+                        let skip = (held_o - o) as usize;
+                        if skip >= bytes.len() { &[][..] } else { &bytes[skip..] }
+                    } else {
+                        &bytes[..]
+                    };
+                    buf.extend_from_slice(fresh);
+                    if g != held_g { held_g = g; held_o = o + bytes.len() as u64; }
+                    else { held_o = held_o.max(o + bytes.len() as u64); }
+                }
+            }
+        }
+        // Drain any immediately queued frames so we catch any doubled emission
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        while let Ok(crate::hub::Out::Value(v)) = rx.try_recv() {
+            if let Some(p) = crate::data::term::push_of(&watch, &v) {
+                let bytes = base64::engine::general_purpose::STANDARD.decode(p["b"].as_str().unwrap_or("")).unwrap();
+                let g = p["g"].as_u64().unwrap_or(held_g);
+                let o = p["o"].as_u64().unwrap_or(held_o);
+                let fresh = if g == held_g && o < held_o {
+                    let skip = (held_o - o) as usize;
+                    if skip >= bytes.len() { &[][..] } else { &bytes[skip..] }
+                } else {
+                    &bytes[..]
+                };
+                buf.extend_from_slice(fresh);
+                if g != held_g { held_g = g; held_o = o + bytes.len() as u64; }
+                else { held_o = held_o.max(o + bytes.len() as u64); }
+            }
+        }
+        let text = String::from_utf8_lossy(&buf);
+        // Count the printed output line (ignore echoed command `printf '%s\n' '...'`)
+        let printed_lines = text.lines().filter(|l| l.trim() == marker).count();
+        assert_eq!(printed_lines, 1, "run {i}: expected exactly 1 printed line for {marker}, got {printed_lines}");
+    }
+
     t.kill("t1").await;
     assert!(wait(5, || t.inner.try_lock().is_ok_and(|g| g.shells.is_empty())).await, "chat shell did not exit");
 }
@@ -650,7 +735,9 @@ async fn a_kept_terminal_waits_for_its_link_and_then_ends() {
     let (tap, bystander) = (Tap::new(&hub, later), Tap::new(&hub, other));
     let read = json!({"thread":key}); let closed = machine_owner(&hub, other, "machine.term.read", &json!({"thread":"rterm:1"})).await.unwrap_err();
     t.take_over(other, "p2", &key).await; assert_eq!(machine_owner(&hub, other, "machine.term.read", &read).await.unwrap_err(), closed, "another link hears nothing of it");
-    t.take_over(later, "p1", &key).await; let r = machine_owner(&hub, later, "machine.term.read", &read).await.unwrap();
+    t.take_over(later, "p1", &key).await;
+    t.kill_if(&key, true).await; // a pending expiry from before takeover
+    let r = machine_owner(&hub, later, "machine.term.read", &read).await.unwrap();
     assert_eq!((r["state"].as_str(), r["reset"].clone()), (Some("running"), json!([80,20])));
     t.take_over(other, "p1", &key).await; assert!(machine_owner(&hub, other, "machine.term.read", &read).await.is_err(), "it has a window");
     machine_owner(&hub, later, "machine.term.write", &json!({"thread":key,"text":"echo is $((n+1))\n"})).await.unwrap();
@@ -672,4 +759,197 @@ async fn a_kept_terminal_makes_room_the_longest_lost_first() {
     { let g = t.inner.lock().await; assert!(!g.shells.contains_key(&old) && g.shells.contains_key(&young) && g.shells.len() == MAX_SHELLS); }
     t.new_machine_shell(d, 80, 20).await.unwrap(); assert!(t.new_machine_shell(d, 80, 20).await.is_err());
     t.close_machine_shells(d).await;
+}
+
+#[tokio::test]
+async fn a_saved_screen_cannot_accept_input() {
+    let (hub, home, _work) = hub_in("closed-input").await;
+    let key = emb::key("t1", "old");
+    std::fs::write(home.join("terms").join(&*crate::plat::fs::file_name(&key)), b"80x24\tstopped\nhello").unwrap();
+    assert!(get(&hub).unwrap().read_known(&key).await);
+    let (ok, reply) = tools::call(&hub, "t1", "terminal_send", &json!({"id":"old","text":"x"})).await.unwrap();
+    assert!(!ok && reply["error"].is_string() && reply.get("sent").is_none());
+    assert_eq!(rpc(&hub, "term.input", json!({"thread":key,"b":[120]})).await["ok"], false);
+}
+
+/// Delete closes the terminals open in the thread, its panel's shell and its chat terminals, once it is saved; its confirm has counted them. Another thread's go on, and a Delete that was not saved closes nothing.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")] async fn deleting_a_thread_closes_its_terminals_and_no_others_and_only_once_it_is_saved() {
+    let (hub, _home, _work) = hub_in("delete").await; crate::commands::start(hub.clone()); let t = get(&hub).unwrap();
+    hub.commit(&json!({"$":"ThreadCreated","id":"t2","project":"p1","title":"U","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":1700000001})).await.unwrap();
+    for th in ["t1", "t2"] { rpc(&hub, "term.open", json!({"thread":th,"cols":80,"rows":20})).await; tools::call(&hub, th, "terminal_open", &json!({"command":"sleep 120","title":"K","cols":50,"rows":8})).await.unwrap(); }
+    async fn pids(t: &Terms, th: &str) -> Vec<i32> { let g = t.inner.lock().await; of_threads(&g).filter(|(x, _)| *x == th).map(|(_, k)| g.shells[k].pid).collect() } let alive = |p: &i32| unsafe { libc::kill(*p, 0) == 0 };
+    let (one, two) = (pids(&t, "t1").await, pids(&t, "t2").await); assert_eq!((one.len(), two.len()), (2, 2));
+    let mut info = json!({}); for _ in 0..200 { info = hub.info_frame()["info"].clone(); if open_in(&info, "t2") == 2 { break } tokio::time::sleep(Duration::from_millis(25)).await } assert_eq!((open_in(&info, "t1"), open_in(&info, "t2"), open_in(&info, "t3")), (2, 2, 0));
+    hub.fail_writes.store(true, std::sync::atomic::Ordering::Relaxed); assert_eq!(rpc(&hub, "thread.delete", json!({"thread":"t1"})).await["ok"], false); hub.fail_writes.store(false, std::sync::atomic::Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(500)).await; assert!(one.iter().all(alive), "not deleted, not closed"); assert_eq!(t.shell_count().await, 4);
+    assert_eq!(rpc(&hub, "thread.delete", json!({"thread":"t1"})).await["ok"], true);
+    assert!(wait(20, || !one.iter().any(alive)).await, "they ended"); assert!(two.iter().all(alive), "another thread's go on"); assert!(wait(5, || t.inner.try_lock().map_or(false, |g| g.shells.len() == 2)).await);
+    for _ in 0..200 { info = hub.info_frame()["info"].clone(); if open_in(&info, "t1") == 0 { break } tokio::time::sleep(Duration::from_millis(25)).await } assert_eq!((open_in(&info, "t1"), open_in(&info, "t2")), (0, 2));
+    assert_eq!(serde_json::from_str::<Value>(info["rail.term"].as_str().unwrap()).unwrap(), json!({"t2":"run"}));
+    t.close_thread("t2").await; assert!(wait(20, || !two.iter().any(alive)).await);
+    assert!(wait(5, || {
+        let info = hub.info_frame();
+        info["info"]["term.open"].is_null() && info["info"]["rail.term"].is_null()
+    }).await, "the rail and counts clear together after the last thread closes");
+}
+
+// ---- a new size keeps the older lines ----
+/// Every row a client can reach, oldest first: what scrolled away and the screen, the empty rows at the end left out.
+fn reach(v: &Vt) -> Vec<String> {
+    let text = |l: &vt::VLine| l.runs.iter().map(|r| r.text.as_str()).collect::<String>().trim_end().to_string();
+    let mut o: Vec<String> = (1..=v.history()).rev().map(|n| text(&v.lines(n)[0])).chain(v.lines(0).iter().map(text)).collect();
+    while o.last().is_some_and(|l| l.is_empty()) { o.pop(); } o
+}
+/// A window: its own emulator, and the bytes of each snapshot it was sent.
+struct Window { hub: Arc<Hub>, client: u64, rx: Tap, vt: Vt, snaps: Vec<usize>,
+    /// the same on an iPhone, which keeps its older lines when a snapshot comes
+    phone: Vt }
+impl Window {
+    fn new(hub: &Arc<Hub>, client: u64) -> Window { Window { hub: hub.clone(), client, rx: Tap::new(hub, client), vt: Vt::new(80, 24), snaps: vec![], phone: Vt::new(80, 24) } }
+    async fn read(&mut self) { self.rx.caught_up(&self.hub, self.client).await; for v in self.rx.take() { if v["t"] != "term" || v["thread"] != "t1" { continue } let b = frame::output(&v);
+        if let Some(r) = v["reset"].as_array() { let (c, r) = (r[0].as_u64().unwrap() as usize, r[1].as_u64().unwrap() as usize); self.vt = Vt::new(c, r); self.phone = Vt::keeping(&self.phone, c, r); self.snaps.push(b.len()) }
+        self.vt.feed(&b); self.phone.feed(&b) } }
+}
+async fn screen_of(t: &Terms, cols: usize, rows: usize, out: &str) { t.inner.lock().await.screens.insert("t1".into(), Screen::new("", Vt::new(cols, rows), true, "running", 0, "")); t.fed("t1", 0, out.as_bytes()).await }
+fn sixty() -> (String, Vec<String>) { let l: Vec<String> = (1..=60).map(|i| format!("line {i}")).collect(); (l.join("\r\n") + "\r\n$ ", l.into_iter().chain(["$".to_string()]).collect()) }
+/// Longer than a size rests before its older lines go out, and on a busy machine until they have: `whole`'s own time begins only when its task first runs.
+/// Under a full-screen program they wait for its end.
+async fn rest(t: &Terms) {
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(wait(20, || t.inner.try_lock().is_ok_and(|g| g.screens.get("t1").is_none_or(|sc| !sc.owes || sc.vt.alt()))).await, "the older lines never went out");
+}
+
+#[tokio::test] async fn older_lines_outlive_every_new_size_once_and_in_order() {
+    let (hub, _home, _work) = hub_in("sizes").await; let t = get(&hub).unwrap(); let mut w = Window::new(&hub, 1); let (out, want) = sixty();
+    screen_of(&t, 47, 33, &out).await;
+    // turned, back, a keyboard, back, both at once
+    for (c, r) in [(36, 33), (47, 33), (47, 16), (47, 33), (100, 12), (47, 40), (47, 90)] {
+        t.resize("t1", c, r).await; rest(&t).await; w.read().await;
+        assert_eq!(reach(&w.vt), want, "{c}x{r}"); assert_eq!(reach(&w.phone), want, "an iPhone at {c}x{r}");
+        assert_eq!(reach(&t.inner.lock().await.screens["t1"].vt), want, "the hub's own at {c}x{r}");
+        // the prompt is on the last row again, not halfway up with nothing below it
+        if !cfg!(windows) && r < 61 { assert_eq!(w.vt.cursor().y + 1, r as usize, "{c}x{r}"); }
+        tokio::time::sleep(CALM).await;
+    }
+    // who opens it later has them too
+    t.snap(1, "t1").await; rest(&t).await; w.read().await; assert_eq!(reach(&w.vt), want, "opened again"); assert_eq!(reach(&w.phone), want, "opened again on an iPhone");
+}
+/// An agent's own screen: a box at the end with the cursor in it, and rows below the cursor. None of them is cut, and the box is at the bottom again.
+#[cfg(not(windows))]
+#[test] fn rows_below_the_cursor_keep_their_place_at_the_end() {
+    let (out, mut want) = sixty(); let mut v = Vt::new(47, 33); v.feed(format!("{}+--+\r\n|ask|\r\n+--+\r\nstate\x1b[2A", out.trim_end_matches("$ ")).as_bytes());
+    want.pop(); want.extend(["+--+", "|ask|", "+--+", "state"].map(String::from));
+    for (c, r) in [(47, 16), (47, 33), (36, 12), (47, 40), (47, 16), (47, 33)] { v.resize(c, r); assert_eq!(reach(&v), want, "{c}x{r}"); assert_eq!(v.cursor().y + 3, r, "{c}x{r}"); assert_eq!(v.lines(0)[r - 1].runs[0].text, "state") }
+    // lower than what is below the cursor: the cursor's row stays
+    v.resize(47, 2); assert_eq!(v.cursor().y, 0); assert_eq!(v.lines(0)[0].runs[0].text, "|ask|");
+}
+#[tokio::test] async fn a_full_screen_program_gets_no_older_lines_and_they_are_back_after_it() {
+    let (hub, _home, _work) = hub_in("alt").await; let t = get(&hub).unwrap(); let mut w = Window::new(&hub, 1); let (out, want) = sixty();
+    screen_of(&t, 47, 33, &out).await; t.fed("t1", 0, b"\x1b[?1049h\x1b[H\x1b[2Jvim").await;
+    for (c, r) in [(47, 16), (60, 20)] { t.resize("t1", c, r).await; rest(&t).await; }
+    t.snap(1, "t1").await; rest(&t).await; w.read().await;
+    assert!(w.vt.alt()); assert_eq!(w.vt.history(), 0); assert_eq!(reach(&w.vt), ["vim"]);
+    assert_eq!(w.snaps.len(), 3, "one for each size and one asked for"); assert!(w.snaps.iter().all(|n| *n < 400), "{:?}", w.snaps);
+    t.fed("t1", 0, b"\x1b[?1049l").await; rest(&t).await; w.read().await;
+    assert!(!w.vt.alt()); assert_eq!(reach(&w.vt), want); assert_eq!(reach(&w.phone), want); assert_eq!(w.snaps.len(), 4);
+    // a program that ends with no new size in between costs nothing
+    t.fed("t1", 0, b"\x1b[?1049hless\x1b[?1049l").await; rest(&t).await; w.read().await; assert_eq!(w.snaps.len(), 4);
+}
+#[tokio::test] async fn older_lines_are_bounded_in_rows_and_bytes() {
+    let (hub, _home, _work) = hub_in("bound").await; let t = get(&hub).unwrap(); let mut w = Window::new(&hub, 1);
+    let plain: String = (1..=1900).map(|i| format!("line {i}\r\n")).collect(); screen_of(&t, 80, 24, &plain).await;
+    t.snap(1, "t1").await; rest(&t).await; w.read().await; assert_eq!(w.vt.history(), emb::PAST_ROWS); assert_eq!(reach(&w.vt).last().unwrap(), "line 1900");
+    let loud: String = (1..=1900).map(|i| (0..70).map(|c| format!("\x1b[38;2;{};{c};1mx", i % 250)).collect::<String>() + "\r\n").collect(); screen_of(&t, 80, 24, &loud).await;
+    t.snap(1, "t1").await; rest(&t).await; w.read().await; let n = *w.snaps.last().unwrap();
+    assert!(w.vt.history() > 20 && w.vt.history() < 200, "{}", w.vt.history());
+    let screen = emb::live(&t.inner.lock().await.screens["t1"].vt).len(); assert!(n - screen <= emb::PAST_BYTES + 40, "{n} bytes, {screen} of them the screen");
+}
+/// A window's edge dragged for a second, and two windows that each want their own size: the older lines go out once, not with every step.
+#[tokio::test] async fn a_drag_and_two_windows_of_two_sizes_do_not_send_the_older_lines_again_and_again() {
+    let (hub, _home, _work) = hub_in("two").await; let t = get(&hub).unwrap(); let (mut a, mut b) = (Window::new(&hub, 1), Window::new(&hub, 2));
+    let long: String = (1..=1500).map(|i| format!("a line with some words in it {i}\r\n")).collect(); screen_of(&t, 80, 24, &long).await;
+    let big = |w: &Window| (w.snaps.len(), w.snaps.iter().filter(|n| **n > 20_000).count());
+    // (a step that took longer than a size rests, on a busy machine, may send them as well)
+    let mut late = 0; for i in 0..10 { t.resize("t1", 81 + i, 24).await; let from = std::time::Instant::now(); tokio::time::sleep(Duration::from_millis(100)).await; if from.elapsed() >= REST { late += 1 } }
+    rest(&t).await; a.read().await; b.read().await; let ((all, lines), other) = (big(&a), big(&b)); assert_eq!((all, lines), other); assert!(all == 10 + lines && (1..=1 + late).contains(&lines), "ten steps, then the lines once: {lines} of {all}, {late} late");
+    println!("snapshots for ten sizes in a second: {} bytes in {}", a.snaps.iter().sum::<usize>(), a.snaps.len());
+    // a slow line: each window takes its own size back 200 ms after the other took its own
+    tokio::time::sleep(CALM).await; a.snaps.clear();
+    let mut late = 0; for i in 0..40 { t.resize("t1", if i % 2 == 0 { 50 } else { 90 }, 24).await; let from = std::time::Instant::now(); tokio::time::sleep(Duration::from_millis(200)).await; if from.elapsed() >= 2 * REST { late += 1 } }
+    a.read().await; let (all, lines) = big(&a); assert!(lines <= 2 + late, "{lines} of {all}, {late} late");
+    tokio::time::sleep(CALM).await; rest(&t).await; a.read().await; assert!(big(&a).1 <= 3 + late && a.vt.history() == emb::PAST_ROWS, "and they are there once it is quiet");
+}
+
+// ---- the same on every client ----
+/// The snapshots and output this hub really sends, and what must stand on a client's screen and above it after them: test/mobile/term_snapshot_cases.json.
+/// The iPhone's (VtTests.swift), Android's (VtTest.kt), the window's (screens/term.rs) and the web's (terminal-snapshots.test.ts) emulators are fed the same file.
+struct Golden { hub: Arc<Hub>, t: Arc<Terms>, rx: Tap, vt: Vt, phone: Vt, steps: Vec<Value>, cases: Vec<Value> }
+impl Golden {
+    async fn start(&mut self, cols: usize, rows: usize, out: &[u8]) {
+        rest(&self.t).await; self.rx.caught_up(&self.hub, 1).await; self.rx.take(); self.phone = Vt::new(cols, rows);
+        self.t.inner.lock().await.screens.insert("t1".into(), Screen::new("", Vt::new(cols, rows), true, "running", 0, "")); self.t.fed("t1", 0, out).await; rest(&self.t).await; self.rx.caught_up(&self.hub, 1).await; self.rx.take();
+        self.t.snap(1, "t1").await; self.step("opened").await;
+    }
+    async fn size(&mut self, cols: u32, rows: u32) { self.t.resize("t1", cols as _, rows as _).await; self.step(&format!("{cols}x{rows}")).await; tokio::time::sleep(CALM).await }
+    async fn print(&mut self, what: &str, out: &[u8]) { self.t.fed("t1", 0, out).await; self.step(what).await }
+    /// What came since the last step, and what a client shows then. Output that came in pieces is one piece: how it is cut is not the hub's to promise.
+    async fn step(&mut self, what: &str) {
+        use base64::Engine as _;
+        rest(&self.t).await; self.rx.caught_up(&self.hub, 1).await; let mut frames: Vec<(Option<(usize, usize)>, Vec<u8>)> = vec![];
+        for v in self.rx.take() { if v["t"] != "term" || v["thread"] != "t1" { continue } let b = frame::output(&v);
+            match v["reset"].as_array() { Some(r) => frames.push((Some((r[0].as_u64().unwrap() as usize, r[1].as_u64().unwrap() as usize)), b)),
+                None if b.is_empty() => {} None => match frames.last_mut() { Some((_, a)) => a.extend(b), None => frames.push((None, b)) } } }
+        for (size, b) in &frames { if let Some((c, r)) = *size { self.vt = Vt::new(c, r); self.phone = Vt::keeping(&self.phone, c, r) } self.vt.feed(b); self.phone.feed(b) }
+        let v = &self.vt; let whole = |ls: Vec<String>| ls.concat().replace(' ', "");
+        // the hub's own screen, and its newest older lines
+        let hub = self.t.inner.lock().await; let own = &hub.screens["t1"].vt; assert_eq!(sees(v), sees(own), "{what}");
+        assert!(v.alt() || whole(reach(own)).ends_with(&whole(reach(v))), "{what}: the older lines are not the hub's");
+        assert!(v.alt() || reach(&self.phone) == reach(v), "{what}: an iPhone has other lines");
+        let look = |l: &vt::VLine| l.runs.iter().map(|r| json!([r.text, r.fg, r.bg, r.bold as u8 + 2 * r.underline as u8])).collect::<Vec<_>>();
+        let older: Vec<vt::VLine> = (1..=v.history()).rev().map(|n| v.lines(n).remove(0)).collect(); let c = v.cursor();
+        let mut want = json!({"alt": v.alt(), "size": [v.cols(), v.rows()], "screen": v.lines(0).iter().map(look).collect::<Vec<_>>(), "cursor": [c.x, c.y, c.visible as u8],
+            "older": older.iter().map(|l| l.runs.iter().map(|r| r.text.as_str()).collect::<String>()).collect::<Vec<_>>()});
+        if older.len() < 100 { want["olderLook"] = older.iter().map(look).collect::<Vec<_>>().into() }
+        self.steps.push(json!({"after": what, "want": want, "frames": frames.iter().map(|(size, b)| { let mut f = json!({"b": base64::engine::general_purpose::STANDARD.encode(b)}); if let Some((c, r)) = size { f["reset"] = json!([c, r]) } f }).collect::<Vec<_>>()}));
+    }
+    fn end(&mut self, name: &str) { let s = std::mem::take(&mut self.steps); self.cases.push(json!({"name": name, "steps": s})) }
+}
+#[cfg(not(windows))]
+#[tokio::test] async fn the_snapshots_every_client_is_tested_with_are_this_hubs() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../test/mobile/term_snapshot_cases.json");
+    let (hub, _home, _work) = hub_in("golden").await; let t = get(&hub).unwrap();
+    let mut g = Golden { rx: Tap::new(&hub, 1), t: t.clone(), hub, vt: Vt::new(80, 24), phone: Vt::new(80, 24), steps: vec![], cases: vec![] };
+    let (out, lines) = sixty();
+    g.start(47, 33, out.as_bytes()).await; assert_eq!(reach(&g.vt), lines);
+    for (c, r) in [(36, 33), (47, 16), (47, 40)] { g.size(c, r).await; assert_eq!(reach(&g.vt), lines, "{c}x{r}") }
+    g.print("more output", b"echo\r\necho\r\n$ ").await; g.end("sixty lines through a narrower, a lower and a higher size");
+
+    let ask = "\x1b[2m+--------------------+\x1b[0m\r\n| > ask me           |\r\n\x1b[2m+--------------------+\x1b[0m\r\n\x1b[36m  tick 1\x1b[0m\x1b[2A\x1b[12G";
+    g.start(47, 33, out.replace("$ ", ask).as_bytes()).await; let all = reach(&g.vt); assert_eq!(all.len(), 64);
+    for (c, r) in [(36, 33), (47, 16), (47, 40)] { g.size(c, r).await; assert_eq!(reach(&g.vt), all, "{c}x{r}"); assert_eq!(g.vt.cursor().y + 3, r as usize) }
+    g.end("an agent's box with rows below the cursor");
+
+    let row = |i: usize| format!("\x1b[3{}mcolour {i}\x1b[0m \x1b[1;4;38;5;{}m\u{6f22}\u{5b57}\x1b[0m \x1b[7mturned\x1b[0m \x1b[48;2;9;{i};99mcaf\u{e9} \u{1f600}\x1b[0m \u{2502} the end of row {i}", i % 8, 20 + i);
+    g.start(60, 12, ((1..=30).map(|i| row(i) + "\r\n").collect::<String>() + "$ ").as_bytes()).await;
+    for (c, r) in [(31, 12), (60, 20)] { g.size(c, r).await } g.end("colours and wide characters");
+
+    let plain: String = (1..=1900).map(|i| format!("line {i}\r\n")).collect(); g.start(80, 24, plain.as_bytes()).await;
+    assert_eq!(g.vt.history(), emb::PAST_ROWS); g.end("the newest thousand rows");
+    let loud: String = (1..=300).map(|i| (0..70).map(|c| format!("\x1b[38;2;{};{c};1mx", i % 250)).collect::<String>() + &format!("\x1b[0m{i}\r\n")).chain((1..=30).map(|i| format!("quiet {i}\r\n"))).collect();
+    g.start(80, 24, loud.as_bytes()).await; assert!((60..250).contains(&g.vt.history()), "{}", g.vt.history()); g.end("the newest 128 KB");
+
+    g.start(47, 33, out.as_bytes()).await; g.print("a full-screen program begins", b"\x1b[?1049h\x1b[H\x1b[2J\x1b[7mvim\x1b[0m").await;
+    g.size(36, 16).await; assert_eq!(g.vt.history(), 0); g.t.snap(1, "t1").await; g.step("opened again").await; assert_eq!(g.vt.history(), 0);
+    g.print("the program ends", b"\x1b[?1049l").await; assert_eq!(reach(&g.vt), lines); g.print("more output", b"echo\r\n$ ").await; g.end("a full-screen program begun and ended");
+
+    // without the hidden string nobody ends: this hub ends it at the prompt, xterm.js does not
+    let said = CUT.replace("\x1b^C\r\n$ \x1b^x", "\r\n$ "); assert_ne!(said, CUT); let at = |s: &str, n: usize| said.find(s).unwrap() + n;
+    for (name, cut) in [("a colour", at("\x1b[38;2;95", 8)), ("a title", at("\x1b]2;another", 7)), ("a picture", at("\x1bPq#1", 4)), ("a hidden string", at("\x1b_Ga=T", 5)), ("a character of three bytes", at("\u{6f22}", 1)), ("a character of four bytes", at("\u{1f600}", 2)), ("an escape", at("\x1b[?2004h", 1))] {
+        let all = [out.as_bytes(), b"\r\n", said.as_bytes()].concat(); let cut = cut + out.len() + 2;
+        g.start(80, 12, &all[..cut]).await; g.print("the rest", &all[cut..]).await; g.end(&format!("in the middle of {name}"));
+    }
+    let _keep = &g.hub; let want = format!("[\n{}\n]\n", g.cases.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(",\n"));
+    if std::env::var_os("BLESS").is_some() { std::fs::write(path, &want).unwrap() }
+    assert!(std::fs::read_to_string(path).is_ok_and(|s| s == want), "the hub sends or shows something else than test/mobile/term_snapshot_cases.json says: BLESS=1 writes it again, then run the clients' tests");
 }

@@ -165,6 +165,9 @@ object DataClient {
     private var gen = 0
     private var nextId = 1
     private val calls = ConcurrentHashMap<Int, CompletableDeferred<JSONObject>>()
+    /** The calls whose reply is wanted as its text too ([callText]), and that text once it is here */
+    private val texts = ConcurrentHashMap<Int, String>()
+    private val heldSections = HeldReply()
     private var backoff = 250L
     private var listSub = 0; private var threadSub = 0
     private var open: String? = null
@@ -226,12 +229,15 @@ object DataClient {
         deferredPostFrame?.invoke()
         deferredPostFrame = null
         if (link != null && conn == Conn.OFFLINE) connect()
-        scope.launch(Dispatchers.IO) {
-            try { val f = outboxFile()
-            if (f.exists()) {
-                val decoded = Outbox.decode(runCatching { f.readText() }.getOrNull())
-                if (decoded != Outbox()) withContext(Dispatchers.Main.immediate) { outbox = decoded }
-            } } finally { outboxRead.complete(Unit) }
+        scope.launch {
+            var copied: Boolean? = null
+            val disk = withContext(Dispatchers.IO) { Outbox.readFile(outboxFile()) { copied = it } }
+            outboxWritable = disk != null && copied != false
+            outbox = outbox.restored(disk ?: Outbox(), forgottenBeforeRead)
+            forgottenBeforeRead.clear()
+            if (copied == true || outbox != disk) writeOutbox()
+            outboxRead.complete(Unit)
+            if (conn == Conn.ONLINE) flushOutbox(gen)
         }
         // while threads work the process stays (LiveService): their alerts reach this phone with the app off screen
         scope.launch { androidx.compose.runtime.snapshotFlow { threads.filter { it.state == "working" && !it.archived && !it.history }.map { if (streamer) "•••" else it.title } to foreground }.collect { (w, front) -> LiveService.sync(app, w, front) } }
@@ -311,6 +317,7 @@ object DataClient {
         cacheFile(key).delete(); forgetBoxes(key)
         if (this::snapCache.isInitialized) snapCache.deleteHub(key)
         save(HubList.forget(links, key) { Pairing.key(it) })
+        if (!outboxRead.isCompleted) forgottenBeforeRead.add(key)
         uploads.forget(key); sentPhotos.forget(key); keepOutbox(outbox.forget(key))
         if (key == homeKey) { setHome(""); if (onHome) { leaveHome(); close(); reset(); loadCache(); connect() } }
         if (!current) return
@@ -321,6 +328,7 @@ object DataClient {
     var pairEpoch by mutableStateOf(0); private set
     // forgets the hub and everything a pairing attempt left: a revoked mark, the last message, a pending question
     fun unpair() {
+        if (!outboxRead.isCompleted) links.mapNotNullTo(forgottenBeforeRead) { Pairing.key(it) }
         for (l in links) { Pairing.key(l)?.let { cacheFile(it).delete(); forgetBoxes(it); if (this::snapCache.isInitialized) snapCache.deleteHub(it) } }
         legacyCacheFile().delete()
         if (this::snapCache.isInitialized) snapCache.clearAll()
@@ -399,7 +407,7 @@ object DataClient {
         watchdog?.cancel(); reconnect?.cancel()
         ws?.cancel(); ws = null; DataVoice.down()
         inflater?.end(); inflater = null
-        calls.values.forEach { it.completeExceptionally(Exception(Msg.android_offline_cap)) }; calls.clear()
+        calls.values.forEach { it.completeExceptionally(Exception(Msg.android_offline_cap)) }; calls.clear(); texts.clear()
         listSub = 0; threadSub = 0
         live.clear(); showParas()
     }
@@ -545,6 +553,7 @@ object DataClient {
                 scope.launch { synchronise(g) }
                 scope.launch { Clones.reconcile() }   // a clone followed across the reconnect: its pushes meanwhile were missed
                 heardOffer(o.optString("hubOffer"))
+                heardFavorites(o.optJSONArray("favoriteModels"))
                 noProvider = DNoProvider.of(o.opt("noProvider"))
                 heardStreamer(o.opt("streamer") as? Boolean)
                 if (o.has("notifySound")) notifySoundEnabled = o.optBoolean("notifySound", true)
@@ -552,7 +561,8 @@ object DataClient {
                 needsSoundTracker.reset()
             }
             "reply" -> {
-                val d = calls.remove(o.optInt("id", -1)) ?: return
+                val id = o.optInt("id", -1); val d = calls.remove(id) ?: return
+                if (texts.containsKey(id)) texts[id] = text
                 if (o.optBoolean("ok")) d.complete(o.optJSONObject("result") ?: JSONObject())
                 else { val e = o.opt("error"); d.completeExceptionally(Refused(if (e is JSONObject) e.optString("message", e.optString("code")) else e?.toString() ?: Msg.android_hub_refused, o.optString("errorCode"))) }
             }
@@ -655,12 +665,14 @@ object DataClient {
     private fun failover() {
         if (onHome || probing || downSince == 0L) return
         val home = homeLink ?: return; val main = links.firstOrNull()?.let { Pairing.key(it) } ?: return
-        val down = System.currentTimeMillis() - downSince
+        val outage = downSince
+        val down = System.currentTimeMillis() - outage
         if (!HubList.onHome(main, homeKey, false, down, true, false)) return
         probing = true
         scope.launch {
             try {
                 val up = answers(home)
+                if (downSince != outage || homeLink != home || links.firstOrNull()?.let { Pairing.key(it) } != main) return@launch
                 if (onHome || !HubList.onHome(main, homeKey, false, down, up, false)) return@launch
                 log("home", homeKey)
                 close(); onHome = true; reset(); loadCache(); connect()
@@ -669,7 +681,9 @@ object DataClient {
                         delay(10_000)
                         if (!onHome) return@launch
                         val m = links.firstOrNull() ?: return@launch
-                        if (!HubList.onHome(Pairing.key(m) ?: "", homeKey, true, 0, true, answers(m))) { log("back", Pairing.key(m) ?: ""); close(); leaveHome(); reset(); loadCache(); connect(); return@launch }
+                        val recovered = answers(m)
+                        if (!isActive || !onHome || homeLink != home || links.firstOrNull() != m) return@launch
+                        if (!HubList.onHome(Pairing.key(m) ?: "", homeKey, true, 0, true, recovered)) { log("back", Pairing.key(m) ?: ""); close(); leaveHome(); reset(); loadCache(); connect(); return@launch }
                     }
                 }
             } finally { probing = false }
@@ -684,14 +698,22 @@ object DataClient {
 
     /** the hub answered ok:false: it said no (any other failure of a call is the socket's) */
     class Refused(message: String, val code: String = "") : Exception(message)
-    suspend fun call(m: String, p: JSONObject = JSONObject(), wait: Long = 25_000): JSONObject {
+    /** `wait`: how long an answer that takes its time may take; else what [ComeBack.callWaitMs] says. */
+    suspend fun call(m: String, p: JSONObject = JSONObject(), wait: Long? = null): JSONObject = call(nextId++, m, p, wait)
+    private suspend fun call(id: Int, m: String, p: JSONObject, wait: Long? = null): JSONObject {
         val w = ws
         if (conn == Conn.OFFLINE || w == null) throw Exception(Msg.android_offline_cap)
-        val id = nextId++
         val d = CompletableDeferred<JSONObject>(); calls[id] = d
         w.send(JSONObject().put("id", id).put("m", m).put("p", p).toString())
-        return try { withTimeout(wait) { d.await() } } catch (e: TimeoutCancellationException) { calls.remove(id); throw Exception(Msg.android_hub_noanswer) }
+        return try { withTimeout(wait ?: ComeBack.callWaitMs(m, p.optString("page"))) { d.await() } } catch (e: TimeoutCancellationException) { calls.remove(id); throw Exception(Msg.android_hub_noanswer) }
     }
+    /** [call], and the result's own text as the hub wrote it (null when the frame has another form). */
+    private suspend fun callText(m: String, p: JSONObject): Pair<JSONObject, String?> {
+        val id = nextId++; texts[id] = ""
+        try { val r = call(id, m, p); return r to texts[id]?.let { BytePatch.result(it, id) } } finally { texts.remove(id) }
+    }
+    /** [call] for an answer read again and again: the hub may send what changed in the one [held] has. Main thread. */
+    suspend fun callHeld(held: HeldReply, m: String, p: JSONObject): JSONObject = held.read { have -> callText(m, p.put("have", have)) }
 
     // ---- sync
     private fun handleDeletedActiveThread(id: String) {
@@ -936,7 +958,8 @@ object DataClient {
         if (!has("sections")) return
         if (sectionsOpen.isEmpty()) sectionsOpen = prefs().getStringSet("sections.open", emptySet())?.toSet() ?: emptySet()
         val asked = machine
-        val r = runCatching { call("sidebar.sections", machineQ(JSONObject().put("open", openArr()))) }.getOrNull() ?: return
+        // (on this thread to the end, as the whole reply always was: an older answer never overtakes a newer one)
+        val r = runCatching { callHeld(heldSections, "sidebar.sections", machineQ(JSONObject().put("open", openArr()))) }.getOrNull() ?: return
         if (asked != machine) return // another machine was picked meanwhile: its own read is on the way
         chipsOf(r)
         sectionsJson = r.optJSONArray("sections"); groupsToJson = r.optJSONArray("groupsTo")
@@ -953,7 +976,7 @@ object DataClient {
     private fun why(e: Exception) = if (conn == Conn.ONLINE) e.message ?: "" else Msg.android_link_offline
     /** [sidebarAct] for a press in a row's menu, on its buttons or by a swipe: a refusal is shown. */
     fun rowAct(action: String, value: String) { scope.launch {
-        try { call("sidebar.act", JSONObject().put("action", action).put("value", value)) }
+        try { call("sidebar.act", JSONObject().put("action", action).put("value", value)); if (action == "mark-all-read") syncPush() }
         catch (e: Exception) { refused(e) }
         loadSections()
     } }
@@ -968,8 +991,11 @@ object DataClient {
         val open = openArr(); if (older) open.put("page-older")
         val r = runCatching { call("sidebar.sections", JSONObject().put("open", open).put("page", key).put("pageDone", done)) }.getOrNull() ?: return null
         DProjectUsage.of(r.optJSONObject("page")?.optJSONObject("project")?.optJSONObject("usage"))?.let { pageUsage[key] = it } ?: pageUsage.remove(key)
+        pageRooms[key] = Room.list(r.optJSONObject("page")?.optJSONArray("rooms"))
         return DSection.list(r.optJSONObject("page")?.optJSONArray("sections"))
     }
+    /** Each project page's plain rooms as its last read said them, by the page's key. */
+    val pageRooms = androidx.compose.runtime.mutableStateMapOf<String, List<Room>>()
     /** Each project page's spend as its last read said it (the page head's `usage`, host present/tokstats.rs `project`), by the page's key. */
     val pageUsage = androidx.compose.runtime.mutableStateMapOf<String, DProjectUsage>()
     private var sectionsDue = false
@@ -1491,12 +1517,18 @@ object DataClient {
                 val tid = o.optString("thread"); val eid = o.optString("entry"); val add = o.optString("append")
                 if (entries[tid] != null) queueTextDelta(tid, eid, add)
             }
+            "favorites" -> heardFavorites(o.optJSONArray("favorites"))
             "notifySound" -> {
                 if (o.has("notifySound")) notifySoundEnabled = o.optBoolean("notifySound", true)
                 if (o.has("notifySoundVolume")) notifySoundVolume = o.optInt("notifySoundVolume", 100).coerceIn(0, 100)
             }
-            "notify" -> notify(o)
-            "clear" -> cleared(o.optJSONArray("keys")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList())
+            "notify" -> { notify(o); sectionsMoved() }
+            "clear" -> {
+                cleared(o.optJSONArray("keys")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList())
+                // Mark all as read: what the hub still counts is asked for, so everything else leaves this phone, named or not
+                if (o.optBoolean("all")) scope.launch { syncPush() }
+                sectionsMoved()
+            }
             "turn" -> { flushTextDeltas(); val tid = o.optString("thread"); val s = o.optString("state"); threads = threads.map { if (it.id == tid) it.copy(state = s) else it } }
         }
     }
@@ -1526,12 +1558,12 @@ object DataClient {
         val words = text.trim(); val t = DAttachedFile.join(words, files); if (t.isEmpty() && images.isEmpty()) return ""
         val cid = UUID.randomUUID().toString()
         val rp = reply?.takeIf { has("reply") && t.isNotEmpty() }?.let(ReplyDraft::param)
-        sendError = sendError - tid; replying = replying - tid
+        sendError = sendError - tid
         // no socket (or older ones still waiting): into the outbox, in order behind them; a turn running is no reason to wait (the hub takes it at once)
         val hub = hubKey()
         // (behind a message whose pictures still go up too: that may take minutes, and on disk it outlives the app)
-        if (images.isEmpty() && hub != null && (conn != Conn.ONLINE || outbox.next(hub, going = going) != null || tid in lanes.busy)) {
-            keepOutbox(outbox.push(hub, tid, t, cid, rp, voice?.toString())); setDraft(tid, ""); fields[tid] = TextFieldValue("")
+        if (images.isEmpty() && hub != null && (!outboxRead.isCompleted || conn != Conn.ONLINE || outbox.next(hub, going = going) != null || tid in lanes.busy)) {
+            keepOutbox(outbox.push(hub, tid, t, cid, rp, voice?.toString()))
             if (conn == Conn.ONLINE) { val g = gen; scope.launch { flushOutbox(g) } }
             return cid
         }
@@ -1542,7 +1574,6 @@ object DataClient {
             replyTo = if (rp != null) reply?.let(ReplyDraft::chip) else null, replyParam = rp,
             refs = pillRefs(tid).let { known -> SkillPills.pillTokens(words).mapNotNull { known[it.word] }.distinct() })
         entries = entries + (tid to (entries[tid] ?: emptyList()) + local)
-        setDraft(tid, ""); fields[tid] = TextFieldValue("")
         if (images.isEmpty()) scope.launch { deliver(tid, t, cid, images, voice, rp) }
         else photoLane(tid, cid, up) { if (hub != null) sendOlder(hub, older, up != null); deliver(tid, t, cid, images, voice, rp, up, hub) }
         return cid
@@ -1663,7 +1694,7 @@ object DataClient {
         for (id in ids) { val again = SendAgain(); while (true) {
             if (!at(hub)) { if (!wait) return; delay(1_000); if (links.none { Pairing.key(it) == hub }) return; continue }
             val it = outbox.item(id) ?: break
-            if (id in going) { delay(50); continue } // on its way by itself
+            if (id in going || id in replaying) { delay(50); continue } // on its way by itself
             if (sendKept(it)) break
             if (at(hub)) delay(again.next() ?: break)
         } }
@@ -1689,7 +1720,7 @@ object DataClient {
             val p = JSONObject().put("thread", tid).put("text", text).put("clientId", cid)
             if (voice != null) p.put("voice", voice)
             if (reply != null) p.put("replyTo", JSONObject(reply))
-            if (keys != null) p.put("attachments", JSONArray(keys.map { JSONObject().put("key", it.key).put("name", it.name).put("mime", it.mime).put("bytes", it.bytes.size) }))
+            if (keys != null) p.put("attachments", keysJson(keys))
             else if (images.isNotEmpty()) p.put("attachments", attachmentsJson(images))
             val r = call("message.send", p)
             if (images.isNotEmpty()) sentPhotos.drop(cid) else { keepOutbox(outbox.sent(cid)); going = going - cid }
@@ -1706,10 +1737,14 @@ object DataClient {
             entries = entries + (tid to (entries[tid] ?: emptyList()).filter { it.clientId != cid || !it.sending })
         } else if (e is Refused) {
             if (images.isNotEmpty()) sentPhotos.drop(cid)
-            val taken = ofText && outbox.item(cid) == null; keepOutbox(outbox.remove(cid))
+            val taken = if (images.isNotEmpty()) cid !in inLane else ofText && outbox.item(cid) == null
+            keepOutbox(outbox.remove(cid))
             // the hub said no: the words come back to the draft, with why
             entries = entries + (tid to (entries[tid] ?: emptyList()).filter { it.clientId != cid || !it.sending })
-            if (!taken) refused(tid, text, e.message ?: Msg.android_hub_refused, reply) // (taken back meanwhile: its words are in the draft already)
+            if (!taken) {
+                restorePendingAttachments(tid, images, emptyList())
+                refused(tid, text, e.message ?: Msg.android_hub_refused, reply)
+            }
         } else {
             notSent[cid] = tid; sentPhotos.notSent(cid, true)
             entries = entries + (tid to (entries[tid] ?: emptyList()).map { if (it.clientId == cid && it.sending) it.copy(sending = false, failed = true) else it })
@@ -1721,32 +1756,49 @@ object DataClient {
     var sendError by mutableStateOf<Map<String, String>>(emptyMap()); private set
     /** texts of the outbox whose first send is on its way: client ids */
     private var going by mutableStateOf<Set<String>>(emptySet())
+    private var replaying by mutableStateOf<Set<String>>(emptySet())
     private var flushing = false
     private fun hubKey() = link?.let { Pairing.key(it) }
     private fun outboxFile() = java.io.File(app.filesDir, "outbox-v1.json")
+    private val forgottenBeforeRead = hashSetOf<String>()
+    private var outboxWritable = false
     private fun keepOutbox(o: Outbox) {
         if (o == outbox) return
         outbox = o
+        if (outboxRead.isCompleted) writeOutbox()
+    }
+    private fun writeOutbox() {
+        if (!outboxWritable) return
+        val o = outbox
         runCatching { val f = outboxFile(); val tmp = java.io.File(f.path + ".tmp"); tmp.writeText(o.encode()); tmp.renameTo(f) }
     }
-    fun outboxRows(tid: String): List<QRow> = hubKey()?.let { outbox.rows(it, tid, going) } ?: emptyList()
-    /** Edit or Remove on an Unsent row of this phone's: out of the outbox; Edit answers the text for the draft. */
-    fun outboxAct(b: QButton): String {
-        val it = outbox.item(b.value) ?: return ""
+    fun outboxRows(tid: String): List<QRow> = hubKey()?.let { outbox.rows(it, tid, going + replaying) } ?: emptyList()
+    /** Edit or Remove on an Unsent row of this phone's: out of the outbox; Edit puts the text into the draft. */
+    private fun outboxAct(tid: String, b: QButton) {
+        val it = outbox.item(b.value) ?: return
+        if (it.hub != hubKey() || it.thread != tid || b.value in going || b.value in replaying) return
         keepOutbox(outbox.remove(b.value))
-        return if (b.action == Outbox.EDIT) it.text else ""
+        if (b.action == Outbox.EDIT) backToDraft(tid, it.text)
     }
     private fun refused(tid: String, text: String, why: String, reply: Map<String, String>? = null) {
         sendError = sendError + (tid to why)
         // what it answered comes back over the draft too
         val id = reply?.get("id"); val rt = reply?.get("text")
         if (id != null && rt != null && tid !in replying) replying = replying + (tid to DReplyRef(id, rt, (entries[tid] ?: emptyList()).firstOrNull { it.id == id }?.kind ?: "assistant"))
-        val d = field(tid).text
-        val t = if (d.isBlank()) text else d.trimEnd() + "\n\n" + text
+        backToDraft(tid, text)
+    }
+    /** Words come back into this thread's draft, whatever is on show. */
+    internal fun backToDraft(tid: String, text: String) {
+        val t = Outbox.draft(field(tid).text, text)
         setField(tid, TextFieldValue(t, androidx.compose.ui.text.TextRange(t.length)), typed = false)
     }
     /** One of the outbox to the hub. False: no answer, it stays. */
     private suspend fun sendKept(it: OItem): Boolean {
+        if (it.clientId in replaying) return false
+        replaying = replaying + it.clientId
+        return try { replay(it) } finally { replaying = replaying - it.clientId }
+    }
+    private suspend fun replay(it: OItem): Boolean {
         if (entries[it.thread]?.any { e -> e.id == it.clientId } == true) { keepOutbox(outbox.sent(it.clientId)); return true } // the hub has it
         try {
             val r = call("message.send", it.request())
@@ -1760,7 +1812,7 @@ object DataClient {
         return true
     }
     private suspend fun flushOutbox(g: Int) {
-        if (flushing) return
+        if (!outboxRead.isCompleted || flushing) return
         flushing = true
         try {
             while (g == gen && conn == Conn.ONLINE) {
@@ -1833,7 +1885,7 @@ object DataClient {
     /** `images`: the pictures of the first message (New thread's Attach and Draw), sent with it as a reply's are (`attachments`). */
     suspend fun createThread(project: String, text: String, choice: DNewThreadChoice = DNewThreadChoice(), images: List<ByteArray> = emptyList(), box: String = ""): DThread {
         val (id, samePics) = if (box.isEmpty()) UUID.randomUUID().toString() to true else BoxDraft.start(box, images.map { it.size }, ::draft, ::setDraft) { UUID.randomUUID().toString() }
-        val p = choice.into(JSONObject().put("project", project).put("clientId", id).put("permission", "ask"), skipEmpty = true)
+        val p = choice.into(JSONObject().put("project", project).put("clientId", id), skipEmpty = true)
         if (text.isNotBlank()) p.put("text", text.trim())
         if (images.isNotEmpty()) p.put("attachments", attachmentsJson(images))
         if (box.isNotEmpty()) starting = starting + box
@@ -1939,12 +1991,32 @@ object DataClient {
         return commands.firstOrNull { w -> lead.startsWith(w.word) && lead.substring(w.word.length).let { r -> r.isEmpty() || r[0].isWhitespace() } }
     }
     /** Runs it; throws the hub's plain words when it cannot. The answer's `kind` is what became of it. */
-    suspend fun runCommand(tid: String, text: String): JSONObject {
+    suspend fun runCommand(tid: String, text: String, images: List<ByteArray> = emptyList(), files: List<DAttachedFile> = emptyList()): JSONObject {
         // `exists`: this app offers Add existing on a folder /project found not empty (the answer's kind "exists")
-        val r = call("composer.run", JSONObject().put("thread", tid).put("text", text).put("exists", true))
+        val p = JSONObject().put("thread", tid).put("text", DAttachedFile.join(text, files)).put("exists", true)
+        val r = if (images.isEmpty()) call("composer.run", p) else runWithPictures(tid, p, images)
         if (r.optString("kind") == "btw") btw = btw + (tid to Btw(r.optString("q"), r.optString("a").ifEmpty { Msg.android_thinking }))
         return r
     }
+    /** Delete also closes the terminals open in the thread (feature `deleteTerms`); an older computer leaves them running. */
+    fun deleteClosesTerms() = has("deleteTerms")
+    /** Whether this command takes what is attached along: `/spawn`, on a hub that knows it. */
+    fun takesFiles(word: Word?) = word?.word == "/spawn" && has("spawnAttachments")
+    /** The draft's pictures by the keys they went up under, else inside the request. Refused, they are the draft's again. */
+    private suspend fun runWithPictures(tid: String, p: JSONObject, images: List<ByteArray>): JSONObject {
+        val up = if (conn == Conn.ONLINE) takeUploads(tid, images) else null
+        var again = false
+        try {
+            while (true) {
+                up?.forEach { it.settled() }
+                val keyed = up?.takeIf { us -> us.all { it.state == PictureUpload.State.THERE } }
+                p.put("attachments", keyed?.let(::keysJson) ?: attachmentsJson(images))
+                try { return call("composer.run", p).also { up?.let(uploads::release) } }
+                catch (e: Refused) { if (e.code != "attachment.gone" || again || keyed == null) throw e; again = true; keyed.forEach(uploads::again) }
+            }
+        } catch (e: Exception) { up?.let(uploads::giveBack); throw e }
+    }
+    private fun keysJson(keys: List<PictureUpload>) = JSONArray(keys.map { JSONObject().put("key", it.key).put("name", it.name).put("mime", it.mime).put("bytes", it.bytes.size) })
     fun closeBtw(tid: String) { btw = btw - tid }
     suspend fun saveSecret(tid: String, name: String, value: String, purpose: String) { call("secret.set", JSONObject().put("name", name).put("value", value).put("purpose", purpose).put("thread", tid)); refreshSecretAsks(tid) }
     suspend fun dismissSecret(tid: String, name: String) { call("secret.dismiss", JSONObject().put("name", name)); refreshSecretAsks(tid) }
@@ -2070,17 +2142,27 @@ object DataClient {
     private fun updateQueue(tid: String, rows: List<QRow>) {
         queues = if (rows.isEmpty()) queues - tid else queues + (tid to rows)
     }
-    /** A queue row's button; q-edit and o-edit answer the message's text (it left the queue, or the far outbox) for the draft. */
-    suspend fun queueAct(tid: String, b: QButton): String {
+    /** why a queue row's button did nothing, shown under the strip until the next press */
+    var queueError by mutableStateOf<Map<String, String>>(emptyMap()); private set
+    /** A queue row's button. In the client's own scope: the hub takes the message out before it answers, and the person may have left the thread by then. */
+    fun queuePress(tid: String, b: QButton) {
+        queueError = queueError - tid
+        if (Outbox.isOwn(b.action)) return outboxAct(tid, b)
+        scope.launch { try { queueAct(tid, b) } catch (e: Exception) { queueError = queueError + (tid to (e.message ?: "")) } }
+    }
+    /** q-edit and o-edit answer the message's text (it left the queue, or the far outbox): into this thread's draft at once, before anything else is asked. */
+    private suspend fun queueAct(tid: String, b: QButton) {
         val row = queues[tid]?.firstOrNull { b in it.buttons }
         val r = call("queue.act", JSONObject().put("thread", tid).put("action", b.action).put("value", b.value))
+        // (a null `text` is a message that was no longer there)
+        val words = if (r.isNull("text")) "" else r.optString("text")
+        if (b.action.endsWith("-edit") && words.isNotEmpty()) backToDraft(tid, words)
         if (row != null && (b.action == "o-remove" || b.action == "o-edit")) {
             entries = entries + (tid to entries[tid].orEmpty().filterNot { it.id == row.msg || it.clientId == row.msg })
             updateQueue(tid, queues[tid].orEmpty().filterNot { it.msg == row.msg })
             save()
         }
         runCatching { loadQueue(tid) }
-        return r.optString("text")
     }
     // a buy thread's Order card (feature order): the hub's, drawn as it says; null for any other thread
     data class OrderStep(val label: String, val mark: String)
@@ -2150,6 +2232,22 @@ object DataClient {
         return parsePicker(call("thread.picker", p).getJSONObject("picker"))
     }
     suspend fun pick(tid: String, action: String, value: String) { call("thread.pick", JSONObject().put("thread", tid).put("action", action).put("value", value)).optJSONObject("thread")?.let { upsert(parseThread(it)) } }
+    /** A model and its agent in one request: the same agent takes the model for its next turn, another one is a switch between turns (the hub refuses it
+     *  while a turn runs, and its words are the error). Effort and account stay the hub's to settle, as with the full picker's presses. */
+    suspend fun switchModel(tid: String, provider: String, model: String) { call("thread.model", JSONObject().put("thread", tid).put("provider", provider).put("model", model)).optJSONObject("thread")?.let { upsert(parseThread(it)) } }
+    // the starred models as last listed, by whose models a thread runs on: this hub's, or the linked machine's it lives on (`<link>~<id>`)
+    private val favorites = HashMap<String, List<DFavorite>>()
+    private fun modelsPlace(tid: String) = usingKey + "|" + if ('~' in tid) tid.substringBefore('~') else ""
+    /** The favorites for a thread as last listed, the model it is on now marked; null before the hub has listed any. */
+    fun favoriteRows(tid: String): List<FavoriteRow>? {
+        val t = threads.firstOrNull { it.id == tid }
+        return favorites[modelsPlace(tid)]?.let { FavoriteRow.list(it, t?.provider ?: "", t?.model ?: "") }
+    }
+    suspend fun loadFavorites(tid: String) { val place = modelsPlace(tid); favorites[place] = picker(tid).favorites ?: emptyList() }
+    /** Starred or not, on every machine and client (`models.favorites`). */
+    suspend fun star(provider: String, model: String, on: Boolean) { call("models.favorite", JSONObject().put("provider", provider).put("model", model).put("on", on)) }
+    /** The stars changed, here or on another client: a list with others is asked for again at the next hold. */
+    private fun heardFavorites(a: org.json.JSONArray?) { if (a == null) return; val keys = (0 until a.length()).map { a.optString(it) }; favorites.values.removeAll { l -> l.map { it.key } != keys } }
     suspend fun setPlanMode(tid: String, target: PlanModeTarget) {
         val cur = threads.firstOrNull { it.id == tid }?.planMode
         when (target) {
@@ -2215,7 +2313,17 @@ object DataClient {
     /** `mark`: the short name of the linked machine a bot or room is on ("" for this hub's own) */
     /** `delete`: the hub offers Delete bot for it (a bot of this hub that is not the uberbot). */
     /** `look` (0..72) and `color` ("#rrggbb", "" the coat's own): its cat (feature cats). */
-    data class Bot(val id: String, val name: String, val thread: String, val uber: Boolean, val mark: String = "", val note: String = "", val delete: Boolean = false, val look: Int = 0, val color: String = "", val ask: Ask = Ask())
+    data class Bot(val id: String, val name: String, val thread: String, val uber: Boolean, val mark: String = "", val note: String = "", val delete: Boolean = false, val look: Int = 0, val color: String = "", val ask: Ask = Ask(), val work: Work = Work(),
+        /** who does its long work: "coordinator" hands it to threads of its own, "worker" does it in its chat; "" for a linked machine's bot or an older hub */
+        val mode: String = "")
+    /** The threads a bot owns, as the hub lists them under it (`bots.list` `work`, docs/BOT-THREADS.md): `few` show, `more` on a press; `key` is what its fold is kept by. */
+    data class Work(val rows: List<DSecRow> = emptyList(), val few: Int = 0, val more: Int = 0, val key: String = "", val folded: Boolean = false, val running: Int = 0, val needs: Int = 0, val failed: Int = 0) {
+        /** the rows to draw; `all`: "n more" was pressed */
+        fun shown(all: Boolean) = if (all) rows else rows.take(few)
+        companion object {
+            fun of(o: JSONObject?) = if (o == null) Work() else Work(DSecRow.list(o.optJSONArray("rows")), o.optInt("few"), o.optInt("more"), o.optString("key"), o.optBoolean("folded"), o.optInt("running"), o.optInt("needs"), o.optInt("failed"))
+        }
+    }
     /** Delete bot's confirm as the hub words it (`ask`: the bot by name and what goes with it); empty from an older hub. */
     data class Ask(val title: String = "", val body: String = "", val yes: String = "")
     /** The open chat `open` after a home move: the same bot's thread on its new home (`<link>~<id>` there, or the plain id back here); null when it did not move. */
@@ -2227,7 +2335,17 @@ object DataClient {
         return now.firstOrNull { local(it.id) == local(b.id) && local(it.thread) == local(open) }?.thread
     }
     /** `delete`: the hub offers Delete room for it (a room of this hub). */
-    data class Room(val id: String, val name: String, val mark: String = "", val delete: Boolean = false)
+    data class Room(val id: String, val name: String, val mark: String = "", val delete: Boolean = false,
+        /** the one project it belongs to, whose row lists it; "" for a room of no one project (an older hub sends none) */
+        val project: String = "") {
+        companion object {
+            /** A row of `bots.list`, or of a project's `rooms` in the sections (its id there is `<hub>|<room>`). */
+            fun of(o: JSONObject) = Room(o.optString("id").substringAfterLast('|'), o.optString("name"), o.optJSONObject("mark")?.optString("short") ?: "", o.optBoolean("delete"), o.optString("project"))
+            fun list(a: JSONArray?): List<Room> = (0 until (a?.length() ?: 0)).mapNotNull { a!!.optJSONObject(it) }.map(::of)
+            /** The Crew list's rooms: those of no one project. A project's are under its row ([DSecRow.shownRooms]). */
+            fun crew(rooms: List<Room>): List<Room> = rooms.filter { it.project.isEmpty() }
+        }
+    }
     /** Just paired: once the hub's bots are in, its uberbot's chat opens (phones have no setup; docs/ALWAYS-ON.md, D9). */
     private var uberAfterPair = false
     var bots by mutableStateOf<List<Bot>>(emptyList()); private set
@@ -2235,7 +2353,7 @@ object DataClient {
     suspend fun loadBots() {
         val r = call("bots.list")
         open?.let { o -> bots.firstOrNull { it.thread == o }?.let { b -> openBot = b } }
-        val nextBots = r.optJSONArray("bots")?.let { a -> (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map { Bot(it.optString("id"), it.optString("name"), it.optString("thread"), it.optBoolean("uber"), it.optJSONObject("mark")?.optString("short") ?: "", it.optString("note"), it.optBoolean("delete"), it.optInt("look"), it.optString("color"), it.optJSONObject("ask")?.let { a -> Ask(a.optString("title"), a.optString("body"), a.optString("yes")) } ?: Ask()) } } ?: emptyList()
+        val nextBots = r.optJSONArray("bots")?.let { a -> (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map { Bot(it.optString("id"), it.optString("name"), it.optString("thread"), it.optBoolean("uber"), it.optJSONObject("mark")?.optString("short") ?: "", it.optString("note"), it.optBoolean("delete"), it.optInt("look"), it.optString("color"), it.optJSONObject("ask")?.let { a -> Ask(a.optString("title"), a.optString("body"), a.optString("yes")) } ?: Ask(), Work.of(it.optJSONObject("work")), it.optString("mode")) } } ?: emptyList()
         var changed = false
         if (nextBots != bots) { bots = nextBots; changed = true }
         // the uberbot's chat follows a home move: the same row, the same thread, now drawn from the machine that holds it
@@ -2245,19 +2363,21 @@ object DataClient {
             if (here != null) openBot = here
             else followed(o, openBot, bots)?.let { openBot = null; linkTarget = LinkTarget(LinkTarget.Kind.THREAD, it) }
         }
-        val nextRooms = r.optJSONArray("rooms")?.let { a -> (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map { Room(it.optString("id"), it.optString("name"), it.optJSONObject("mark")?.optString("short") ?: "", it.optBoolean("delete")) } } ?: emptyList()
+        val nextRooms = Room.list(r.optJSONArray("rooms"))
         if (nextRooms != rooms) { rooms = nextRooms; changed = true }
         if (uberAfterPair) bots.firstOrNull { it.uber && it.thread.isNotEmpty() }?.let { uberAfterPair = false; linkTarget = LinkTarget(LinkTarget.Kind.THREAD, it.thread) }
         if (changed) save()
     }
-    data class Post(val from: String, val text: String, val at: Long, val copy: List<CopyPiece>? = null, val id: String = "", val images: List<String> = emptyList())
-    suspend fun roomPosts(room: String): List<Post> = call("room.posts", JSONObject().put("room", room).put("limit", 60)).optJSONArray("posts")?.let { a -> (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map { Post(it.optString("from"), it.optString("text"), it.optLong("at"), parseCopy(it.optJSONArray("copy")), it.optString("id"), SwarmParse.images(it)) } } ?: emptyList()
+    data class Post(val from: String, val text: String, val at: Long, val copy: List<CopyPiece>? = null, val id: String = "", val images: List<String> = emptyList(), val links: List<DNamedLink> = emptyList())
+    suspend fun roomPosts(room: String): List<Post> = call("room.posts", JSONObject().put("room", room).put("limit", 60)).optJSONArray("posts")?.let { a -> (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map { Post(it.optString("from"), it.optString("text"), it.optLong("at"), parseCopy(it.optJSONArray("copy")), it.optString("id"), SwarmParse.images(it), parseNamedLinks(it.optJSONArray("links"))) } } ?: emptyList()
     suspend fun roomPost(room: String, text: String, images: List<ByteArray> = emptyList(), swarm: Boolean = false) {
         val p = JSONObject().put("room", room).put("text", text).put("clientId", UUID.randomUUID().toString())
         if (images.isNotEmpty()) p.put("attachments", withContext(Dispatchers.Default) { attachmentsJson(images) })
         call(if (swarm) "swarm.post" else "room.post", p)
     }
     /** Delete bot (`bot.delete`; the row asked first): the hub stops its chat, and the list is read again. */
+    /** Who does its long work (`bot.mode`), and the list is read again. */
+    suspend fun botMode(bot: String, own: Boolean) { call("bot.mode", JSONObject().put("bot", bot).put("mode", if (own) "coordinator" else "worker")); loadBots() }
     suspend fun botDelete(bot: String) { call("bot.delete", JSONObject().put("bot", bot)); loadBots() }
     /** Delete room (`room.delete`; the row asked first), and the list is read again. */
     suspend fun roomDelete(room: String) { call("room.delete", JSONObject().put("room", room)); loadBots() }
@@ -2516,9 +2636,10 @@ object DataClient {
             if (path.isNotEmpty()) put("path", path)
             if (board.isNotEmpty()) put("board", board)
             if (tree.isNotEmpty()) put("tree", tree)
+            if (kind.isNotEmpty()) put("patch", true) // a changed 3D model comes as a patch of the one held (BytePatch.kt)
         }
         withContext(Dispatchers.Main.immediate) {
-            if (plots.current(serial) && PlotStore.shows2D(kind, path)) {
+            if (plots.current(serial) && kind.isNotEmpty()) {
                 val full = JSONObject(params.toString()).put("force", true)
                 plots.watchWhole = { key ->
                     scope.launch {
@@ -2533,7 +2654,7 @@ object DataClient {
                         }
                     }
                 }
-                if (has("keptChunks")) params.put("keptChunks", JSONArray(plots.keptChunkHashes(pages)))
+                if (has("keptChunks") && PlotStore.shows2D(kind, path)) params.put("keptChunks", JSONArray(plots.keptChunkHashes(pages)))
             }
         }
         if (kept.isNotEmpty()) params.put("kept", kept)
@@ -2733,6 +2854,8 @@ object DataClient {
             ?: return null
         pictures.put(id, b); return b
     }
+    /** The hub's answer for a picture whose file is not finished: not a failure, ask again (docs/message-images.md). */
+    class PicturePending : Exception("image pending")
     data class ReplyPicture(val bytes: ByteArray, val live: Boolean = false)
 
     // The hub cannot snapshot very large drawings. Only the very same reply's
@@ -2756,6 +2879,7 @@ object DataClient {
         val r = try {
             call("message.image", params)
         } catch (e: Refused) {
+            if (owner == link && e.message == "image pending") throw PicturePending()
             if (owner != link || thread == null || !has("fileLinks") ||
                 e.message !in setOf("image unavailable", "image too large for the phone")) return null
             return livePicture(owner, thread, entry, path)
@@ -2899,7 +3023,7 @@ object DataClient {
                 }
             }
             c.optJSONArray("rooms")?.let { a ->
-                rooms = (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map { Room(it.optString("id"), it.optString("name"), it.optString("markShort"), it.optBoolean("delete")) }
+                rooms = (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map { Room(it.optString("id"), it.optString("name"), it.optString("markShort"), it.optBoolean("delete"), it.optString("project")) }
             }
             c.optJSONArray("swarms")?.let { Swarms.restore(it) }
             c.optJSONObject("shellHashes")?.let { h ->
@@ -3098,29 +3222,26 @@ internal fun coalesceTextDeltas(list: List<DEntry>, deltas: Map<String, String>)
 internal class PendingAttachmentStore {
     private val pendingImagesMap = HashMap<String, androidx.compose.runtime.snapshots.SnapshotStateList<ByteArray>>()
     private val pendingFilesMap = HashMap<String, androidx.compose.runtime.snapshots.SnapshotStateList<DAttachedFile>>()
-    private val uploadJobs = HashMap<String, MutableList<Job>>()
+    private val uploadJobs = mutableStateMapOf<String, List<Job>>()
     fun pendingImages(tid: String): androidx.compose.runtime.snapshots.SnapshotStateList<ByteArray> =
         pendingImagesMap.getOrPut(tid) { androidx.compose.runtime.mutableStateListOf() }
     fun pendingFiles(tid: String): androidx.compose.runtime.snapshots.SnapshotStateList<DAttachedFile> =
         pendingFilesMap.getOrPut(tid) { androidx.compose.runtime.mutableStateListOf() }
-    fun hasActiveUploads(tid: String): Boolean = synchronized(uploadJobs) {
-        val list = uploadJobs[tid] ?: return false
-        list.removeAll { !it.isActive }
-        list.isNotEmpty()
-    }
+    fun hasActiveUploads(tid: String): Boolean = uploadJobs[tid].orEmpty().any { it.isActive }
     fun hasPendingAttachments(tid: String): Boolean =
         pendingImagesMap[tid]?.isNotEmpty() == true || pendingFilesMap[tid]?.isNotEmpty() == true || hasActiveUploads(tid)
     fun trackUpload(tid: String, job: Job) {
-        synchronized(uploadJobs) { uploadJobs.getOrPut(tid) { mutableListOf() }.add(job) }
-        job.invokeOnCompletion { synchronized(uploadJobs) { uploadJobs[tid]?.remove(job) } }
+        synchronized(uploadJobs) { uploadJobs[tid] = uploadJobs[tid].orEmpty() + job }
+        job.invokeOnCompletion {
+            synchronized(uploadJobs) {
+                val rest = uploadJobs[tid].orEmpty() - job
+                if (rest.isEmpty()) uploadJobs.remove(tid) else uploadJobs[tid] = rest
+            }
+        }
     }
     suspend fun awaitUploads(tid: String) {
         while (true) {
-            val active = synchronized(uploadJobs) {
-                val list = uploadJobs[tid] ?: return@synchronized emptyList()
-                list.removeAll { !it.isActive }
-                list.toList()
-            }
+            val active = uploadJobs[tid].orEmpty().filter { it.isActive }
             if (active.isEmpty()) break
             active.joinAll()
         }

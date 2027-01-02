@@ -4,13 +4,13 @@ import Foundation
 // so a hub that grows a field never breaks an older phone; everything here is also what the disk cache stores.
 
 extension KeyedDecodingContainer {
-    func str(_ k: Key) -> String { (try? decode(String.self, forKey: k)) ?? "" }
+    func str(_ k: Key) -> String { (try? decodeIfPresent(String.self, forKey: k)) ?? "" }
     func int(_ k: Key) -> Int {
-        if let v = try? decode(Int.self, forKey: k) { return v }
-        if let d = try? decode(Double.self, forKey: k), d.isFinite { return Int(d) }
+        if let v = try? decodeIfPresent(Int.self, forKey: k) { return v }
+        if let d = try? decodeIfPresent(Double.self, forKey: k), d.isFinite { return Int(d) }
         return 0
     }
-    func bool(_ k: Key) -> Bool { (try? decode(Bool.self, forKey: k)) ?? false }
+    func bool(_ k: Key) -> Bool { (try? decodeIfPresent(Bool.self, forKey: k)) ?? false }
 }
 
 struct DOption: Codable, Equatable, Identifiable {
@@ -145,6 +145,7 @@ struct DEntry: Codable, Equatable, Identifiable {
     var term: DTermInfo?   // a chat terminal (feature `terms`, kind "term")
     var handoff: DHandoff?   // a `/give` received (kind "handoff"): its card
     var push: DPush?         // mailroom push notification card (data/1 `push`)
+    var launched: [DLaunchedThread] = []   // threads kicked off by `thread_launch` in this turn (data/1 `launched`)
     var attachments: [DAttachment] = []
     var images: [String] = []   // the images a reply names (feature replyImages): drawn where they are named, read with message.image
     var replyTo: DReplyTo?   // the person's reply to a message (data/1 `replyTo`): the chip over the bubble
@@ -155,13 +156,15 @@ struct DEntry: Codable, Equatable, Identifiable {
     var queued = false        // queued for an away home machine (docs/PHONE-DATA.md, The home)
     var files: [DFileLink] = []   // the files a reply names that the hub serves (feature fileLinks): a tap on one downloads it (FileFetch.swift, DataDownloads.swift)
     var refs: [DWordRef] = []         // the person's message: its resolved words (data/1 `refs`), each drawn as a pill in the word's place (feature skillrefs)
+    var links: [DNamedLink] = []      // what the hub calls the Backplane references of the text (data/1 `links`): shown in the id's place (RefLinks.swift)
+    var imageEntry = ""               // what `message.image` is asked with for a message of a linked machine; "": its id
     // phone-only, never on the wire: a message sent and not yet confirmed, or one the hub refused
     var sending = false
     var failed = false
     var localImages: [Data] = []   // the pictures of a message this phone is sending (JPEG), shown before the hub has them
     var attached: [DAttachedFile] = []   // the files (not pictures) a person's message carries (data/1 `attached`): chips in the bubble
     var replyParam: [String: String]?   // the `replyTo {id, text}` a message this phone is sending carries (feature `reply`), for Retry
-    enum CodingKeys: String, CodingKey { case id, kind, text, at, label, tone, card, folds, clientId, replaces, live, agentOnly, tool, ask, term, handoff, push, attachments, images, replyTo, voice, copy, restore, h, queued, files, attached, refs }
+    enum CodingKeys: String, CodingKey { case id, kind, text, at, label, tone, card, folds, clientId, replaces, live, agentOnly, tool, ask, term, handoff, push, launched, attachments, images, replyTo, voice, copy, restore, h, queued, files, attached, refs, links, imageEntry }
     init(id: String, kind: String, text: String, at: Int, clientId: String? = nil, live: Bool = false) {
         self.id = id; self.kind = kind; self.text = text; self.at = at; self.clientId = clientId; self.live = live
     }
@@ -177,6 +180,7 @@ struct DEntry: Codable, Equatable, Identifiable {
         term = try? c.decode(DTermInfo.self, forKey: .term)
         handoff = try? c.decode(DHandoff.self, forKey: .handoff)
         push = try? c.decode(DPush.self, forKey: .push)
+        launched = DLaunchedThread.dedupe((try? c.decode([DLaunchedThread].self, forKey: .launched)) ?? [])
         attachments = (try? c.decode([DAttachment].self, forKey: .attachments)) ?? []
         attached = (try? c.decode([DAttachedFile].self, forKey: .attached)) ?? []
         images = (try? c.decode([String].self, forKey: .images)) ?? []
@@ -188,9 +192,61 @@ struct DEntry: Codable, Equatable, Identifiable {
         queued = c.bool(.queued)
         files = ((try? c.decode([DFileLink].self, forKey: .files)) ?? []).filter { !$0.path.isEmpty }
         refs = ((try? c.decode([DWordRef].self, forKey: .refs)) ?? []).filter { !$0.word.isEmpty }
+        links = ((try? c.decode([DNamedLink].self, forKey: .links)) ?? []).filter { !$0.ref.isEmpty && !$0.text.isEmpty }
+        imageEntry = c.str(.imageEntry)
     }
     /// The message's reference words of every kind by the word as written (docs/PHONE-DATA.md, Pills).
     var pills: [String: DWordRef] { refs.isEmpty ? [:] : Dictionary(refs.map { ($0.word, $0) }, uniquingKeysWith: { a, _ in a }) }
+}
+
+/// A thread kicked off by `thread_launch` during a turn (data/1 `launched`), shown as a compact clickable pill.
+struct DLaunchedThread: Codable, Equatable, Hashable, Identifiable {
+    var threadId: String
+    var title: String = ""
+    var projectId: String = ""
+    var projectName: String = ""
+    var machine: String = ""
+    var label: String = ""
+    var url: String = ""
+    var replyTo: String = ""
+    var at: Int = 0
+    var id: String { threadId }
+    enum CodingKeys: String, CodingKey { case threadId, title, projectId, projectName, machine, label, url, replyTo, at }
+    init(threadId: String, title: String = "", projectId: String = "", projectName: String = "", machine: String = "", label: String = "", url: String = "", replyTo: String = "", at: Int = 0) {
+        self.threadId = threadId; self.title = title; self.projectId = projectId; self.projectName = projectName
+        self.machine = machine; self.label = label; self.url = url; self.replyTo = replyTo; self.at = at
+    }
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        threadId = c.str(.threadId); title = c.str(.title); projectId = c.str(.projectId); projectName = c.str(.projectName)
+        machine = c.str(.machine); label = c.str(.label); url = c.str(.url); replyTo = c.str(.replyTo); at = c.int(.at)
+    }
+    var displayLabel: String {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        let p = projectName.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "%"))
+        let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tid = threadId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base: String = (!p.isEmpty && !t.isEmpty) ? "%\(p) · \(t)" : (!t.isEmpty ? t : (!p.isEmpty ? "%\(p) · \(tid)" : tid))
+        let m = machine.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "~"))
+        return m.isEmpty ? base : "\(base) · ~\(m)"
+    }
+    var openUrl: String {
+        let u = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        return u.isEmpty ? "backplane://thread/\(threadId.trimmingCharacters(in: .whitespacesAndNewlines))" : u
+    }
+    static func dedupe(_ items: [DLaunchedThread]) -> [DLaunchedThread] {
+        var seen: Set<String> = []
+        var out: [DLaunchedThread] = []
+        for item in items {
+            let tid = item.threadId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !tid.isEmpty, seen.insert(tid).inserted else { continue }
+            var clean = item
+            clean.threadId = tid
+            out.append(clean)
+        }
+        return out
+    }
 }
 
 /// A resolved word of a message or a draft (data/1 `refs`, `mentions.resolve`; docs/PHONE-DATA.md, Pills): `word` is the word as written with its
@@ -439,9 +495,10 @@ struct DThread: Codable, Equatable, Identifiable, NestedThread {
     var memory: DMemory? // infinite context: how far its memory is written (the hub's bots/recall/progress.rs); nil for a thread without it
     var planMode: DPlanMode? = nil
     var forkOf = ""      // a fork: the thread it forked from (data/1 `forkOf`); its actions offer Back to the original
+    var bot = ""         // the bot whose own thread it is (docs/BOT-THREADS.md); "" for a project's, a chat or a bot's chat
     var ctxPct: Int? = nil   // how full its context is, 0...100 (data/1 `ctxPct`, the desktop composer's "ctx N%"); nil while not known
     var suggest = ""     // the next prompt its agent predicted (data/1 `suggest`), for the empty message box; "" for none
-    enum CodingKeys: String, CodingKey { case id, project, title, state, updatedAt, pinned, pinOrder, settled, settledAt, archived, provider, model, effort, runtime, chip, chipResetAt, preview, waiting, parent, history, status, mark, swarm, memory, planMode, forkOf, ctxPct, suggest }
+    enum CodingKeys: String, CodingKey { case id, project, title, state, updatedAt, pinned, pinOrder, settled, settledAt, archived, provider, model, effort, runtime, chip, chipResetAt, preview, waiting, parent, history, status, mark, swarm, memory, planMode, forkOf, bot, ctxPct, suggest }
     init(id: String, project: String = "", title: String = "", state: String = "idle", updatedAt: Int = 0, pinned: Bool = false, pinOrder: Int = 0, settled: Bool = false, settledAt: Int = 0, archived: Bool = false, provider: String = "", model: String = "", effort: String = "", runtime: String = "", chip: String = "", preview: String = "", waiting: Int = 0, parent: String = "", history: Bool = false, status: String = "", mark: DMark? = nil, swarm: String = "", memory: DMemory? = nil, planMode: DPlanMode? = nil) {
         self.id = id; self.project = project; self.title = title; self.state = state; self.updatedAt = updatedAt
         self.pinned = pinned; self.pinOrder = pinOrder; self.settled = settled; self.settledAt = settledAt; self.archived = archived
@@ -457,7 +514,7 @@ struct DThread: Codable, Equatable, Identifiable, NestedThread {
         provider = c.str(.provider); model = c.str(.model); effort = c.str(.effort); runtime = c.str(.runtime); chip = c.str(.chip); preview = c.str(.preview); waiting = c.int(.waiting); parent = c.str(.parent); history = c.bool(.history); status = c.str(.status); mark = try? c.decode(DMark.self, forKey: .mark); swarm = c.str(.swarm)
         memory = try? c.decode(DMemory.self, forKey: .memory)
         planMode = try? c.decode(DPlanMode.self, forKey: .planMode)
-        forkOf = c.str(.forkOf)
+        forkOf = c.str(.forkOf); bot = c.str(.bot)
         chipResetAt = try? c.decode(Int.self, forKey: .chipResetAt)
         ctxPct = try? c.decode(Int.self, forKey: .ctxPct)
         suggest = c.str(.suggest)
@@ -551,6 +608,14 @@ struct DBotAsk: Codable, Equatable {
                 a.map { $0.body.isEmpty ? "" : Tr.t($0.body) } ?? "", a.map { $0.yes.isEmpty ? nil : Tr.t($0.yes) }.flatMap { $0 } ?? Tr.t("Delete bot"))
     }
 }
+/// The threads a bot owns, as the hub lists them under it (`bots.list` `work`, docs/BOT-THREADS.md): `few` show, `more` on a press; `key` is what its fold is kept by.
+struct DBotWork: Codable, Equatable {
+    var rows: [DSecRow]; var few: Int; var more: Int; var key: String; var folded: Bool; var running: Int; var needs: Int; var failed: Int
+    enum CodingKeys: String, CodingKey { case rows, few, more, key, folded, running, needs, failed }
+    init(from d: Decoder) throws { let c = try d.container(keyedBy: CodingKeys.self); rows = (try? c.decode([DSecRow].self, forKey: .rows)) ?? []; few = c.int(.few); more = c.int(.more); key = c.str(.key); folded = c.bool(.folded); running = c.int(.running); needs = c.int(.needs); failed = c.int(.failed) }
+    /// The rows to draw; `all`: "n more" was pressed.
+    func shown(all: Bool) -> [DSecRow] { all ? rows : Array(rows.prefix(few)) }
+}
 struct DBot: Codable, Equatable, Identifiable {
     var id: String; var name: String; var thread: String; var uber: Bool
     var mark: DMark?     // a bot of a linked machine: where it is; nil for this hub's own
@@ -558,9 +623,11 @@ struct DBot: Codable, Equatable, Identifiable {
     var delete: Bool = false // the hub offers Delete bot for it (a bot of this hub that is not the uberbot)
     var look: Int = 0     // its cat (feature cats): the look, 0..72
     var color: String = "" // and its fur, "#rrggbb" or "" for the coat's own
+    var work: DBotWork? // the threads it owns; nil when it has none (or an older hub)
     var ask: DBotAsk? // Delete bot's confirm as the hub words it (the bot by name, what goes with it); nil from an older hub
-    enum CodingKeys: String, CodingKey { case id, name, thread, uber, mark, note, delete, look, color, ask }
-    init(from d: Decoder) throws { let c = try d.container(keyedBy: CodingKeys.self); id = c.str(.id); name = c.str(.name); thread = c.str(.thread); uber = c.bool(.uber); mark = try? c.decode(DMark.self, forKey: .mark); note = c.str(.note); delete = c.bool(.delete); look = c.int(.look); color = c.str(.color); ask = try? c.decode(DBotAsk.self, forKey: .ask) }
+    var mode: String = "" // who does its long work: "coordinator" hands it to threads of its own; "" for a linked machine's bot or an older hub
+    enum CodingKeys: String, CodingKey { case id, name, thread, uber, mark, note, delete, look, color, ask, work, mode }
+    init(from d: Decoder) throws { let c = try d.container(keyedBy: CodingKeys.self); id = c.str(.id); name = c.str(.name); thread = c.str(.thread); uber = c.bool(.uber); mark = try? c.decode(DMark.self, forKey: .mark); note = c.str(.note); delete = c.bool(.delete); look = c.int(.look); color = c.str(.color); ask = try? c.decode(DBotAsk.self, forKey: .ask); work = try? c.decode(DBotWork.self, forKey: .work); mode = c.str(.mode) }
     /// The open chat `open` after a home move: the same bot's thread on its new home (`<link>~<id>` there, or the plain id back here); nil when it did not move.
     /// `known`: the bot that chat was last seen to be (a move lists it gone for a moment between the old home letting go and the new one showing it).
     static func followed(_ open: String, _ known: DBot?, _ now: [DBot]) -> String? {
@@ -573,8 +640,12 @@ struct DRoom: Codable, Equatable, Hashable, Identifiable {
     var id: String; var name: String
     var mark: DMark?     // a room of a linked machine: where it is
     var delete: Bool = false // the hub offers Delete room for it (a room of this hub)
-    enum CodingKeys: String, CodingKey { case id, name, mark, delete }
-    init(from d: Decoder) throws { let c = try d.container(keyedBy: CodingKeys.self); id = c.str(.id); name = c.str(.name); mark = try? c.decode(DMark.self, forKey: .mark); delete = c.bool(.delete) }
+    var project: String = "" // the one project it belongs to, whose row lists it; "" for a room of no one project (an older hub sends none)
+    enum CodingKeys: String, CodingKey { case id, name, mark, delete, project }
+    // (a sections row's id is "<hub>|<room>": the room's own id is what its page opens with)
+    init(from d: Decoder) throws { let c = try d.container(keyedBy: CodingKeys.self); id = c.str(.id).split(separator: "|").last.map(String.init) ?? ""; name = c.str(.name); mark = try? c.decode(DMark.self, forKey: .mark); delete = c.bool(.delete); project = c.str(.project) }
+    /// The Crew list's rooms: those of no one project. A project's are under its row (`DSecRow.shownRooms`).
+    static func crew(_ rooms: [DRoom]) -> [DRoom] { rooms.filter(\.project.isEmpty) }
 }
 struct DDirectory: Decodable { var bots: [DBot]; var rooms: [DRoom]
     enum CodingKeys: String, CodingKey { case bots, rooms }
@@ -583,8 +654,9 @@ struct DPost: Decodable, Identifiable {
     var id: String; var from: String; var text: String; var at: Int
     var copy: [DCopyPiece]?   // its code to copy, as the hub lists it; nil: the phone's own rules (Copyable.spans)
     var images: [String]
-    enum CodingKeys: String, CodingKey { case id, from, text, at, copy, images }
-    init(from d: Decoder) throws { let c = try d.container(keyedBy: CodingKeys.self); id = c.str(.id); from = c.str(.from); text = c.str(.text); at = c.int(.at); images = (try? c.decode([String].self, forKey: .images)) ?? []; copy = try? c.decode([DCopyPiece].self, forKey: .copy) }
+    var links: [DNamedLink]   // what the hub calls the Backplane references of the text (RefLinks.swift)
+    enum CodingKeys: String, CodingKey { case id, from, text, at, copy, images, links }
+    init(from d: Decoder) throws { let c = try d.container(keyedBy: CodingKeys.self); id = c.str(.id); from = c.str(.from); text = c.str(.text); at = c.int(.at); images = (try? c.decode([String].self, forKey: .images)) ?? []; links = (try? c.decode([DNamedLink].self, forKey: .links)) ?? []; copy = try? c.decode([DCopyPiece].self, forKey: .copy) }
 }
 struct DPosts: Decodable { let posts: [DPost] }
 struct DThreadOpt: Decodable { var thread: DThread?
@@ -613,8 +685,11 @@ struct DPickerSection: Decodable, Identifiable {
     init(from d: Decoder) throws { let c = try d.container(keyedBy: CodingKeys.self); title = c.str(.title); action = c.str(.action); choices = (try? c.decode([DChoice].self, forKey: .choices)) ?? []; dial = c.bool(.dial) }
 }
 struct DPicker: Decodable { var chip: String; var sections: [DPickerSection]
-    enum CodingKeys: String, CodingKey { case chip, sections }
-    init(from d: Decoder) throws { let c = try d.container(keyedBy: CodingKeys.self); chip = c.str(.chip); sections = (try? c.decode([DPickerSection].self, forKey: .sections)) ?? [] } }
+    /// The approval level in force, in the hub's words ("Full access"); "" when the hub lists none.
+    var approval: String { sections.first { $0.action == "runtime" }?.choices.first { $0.on }?.label ?? "" }
+    var favorites: [DFavorite]? // the starred models (`models.favorites`, the same on every machine and client); nil from a hub that keeps none
+    enum CodingKeys: String, CodingKey { case chip, sections, favorites }
+    init(from d: Decoder) throws { let c = try d.container(keyedBy: CodingKeys.self); chip = c.str(.chip); sections = (try? c.decode([DPickerSection].self, forKey: .sections)) ?? []; favorites = try? c.decode([DFavorite].self, forKey: .favorites) } }
 struct DPickerReply: Decodable { var picker: DPicker }
 /// Buy it (feature buy, `thread.buy`): the desktop header's button for a thread, in the hub's words; `order.buy` answers the buy thread made.
 struct DBuy: Decodable, Equatable { var label = ""; var tip = ""
@@ -705,6 +780,8 @@ struct DReviewReply: Decodable { var review: DReviewBar? }
 struct DNewThreadChoice: Equatable {
     var provider: String?; var model: String?; var effort: String?; var runtime: String?; var speed: String?
     var params: [String: Any] { var p: [String: Any] = [:]; if let provider { p["provider"] = provider }; if let model { p["model"] = model }; if let effort { p["effort"] = effort }; if let runtime { p["runtime"] = runtime }; if let speed { p["speed"] = speed }; return p }
+    /// What `thread.create` is told: what was picked, and nothing for the rest, which is then the hub's default as on the desktop. An empty model is a pick too: the picker's "default".
+    var sent: [String: Any] { params.filter { $0.key == "model" || ($0.value as? String)?.isEmpty == false } }
     init() {}
     init(kept p: [String: String]) { provider = p["provider"]; model = p["model"]; effort = p["effort"]; runtime = p["runtime"]; speed = p["speed"] }
     mutating func set(_ action: String, _ value: String) {

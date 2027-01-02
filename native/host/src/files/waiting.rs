@@ -94,12 +94,22 @@ pub fn put_back(home: &Path, thread: &str, file: &str) {
     if let Some(d) = to.parent() { let _ = folder(d); }
     let _ = std::fs::rename(attach::dir(home, thread).join(file), to);
 }
+/// The picture `whole` found for `from` goes with the first message of `to`: it waits there now.
+pub fn rehome(home: &Path, from: &str, to: &str, file: &str) -> std::io::Result<()> {
+    let (src, dst) = (waits(home, from, file), waits(home, to, file));
+    if let Some(d) = dst.parent() { folder(d)? }
+    if size(&src).is_some() { std::fs::rename(src, dst) } else { std::fs::copy(attach::dir(home, from).join(file), dst).map(|_| ()) }
+}
 /// Removes what has waited longer than `keep` since its last piece, and folders left empty.
 pub fn sweep(home: &Path, keep: Duration) -> usize {
     let mut gone = 0;
+    if !std::fs::symlink_metadata(root(home)).is_ok_and(|m| m.is_dir()) { return 0 }
     for d in std::fs::read_dir(root(home)).into_iter().flatten().flatten() {
+        if !d.file_type().is_ok_and(|t| t.is_dir()) { continue }
         for f in std::fs::read_dir(d.path()).into_iter().flatten().flatten() {
-            let old = f.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e >= keep);
+            if !f.file_type().is_ok_and(|t| t.is_file()) { continue }
+            let _one = APPEND.lock().unwrap_or_else(|e| e.into_inner());
+            let old = std::fs::symlink_metadata(f.path()).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e >= keep);
             if old && std::fs::remove_file(f.path()).is_ok() { gone += 1 }
         }
         let _ = std::fs::remove_dir(d.path()); // only when empty
@@ -110,6 +120,17 @@ pub fn sweep(home: &Path, keep: Duration) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test] fn r120_waiting_sweep_stays_inside_real_folders() {
+        let home = crate::plat::tmp::dir("waiting-link");
+        let other = home.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("original"), b"keep").unwrap();
+        std::fs::create_dir_all(root(&home)).unwrap();
+        std::os::unix::fs::symlink(&other, root(&home).join("t1")).unwrap();
+        assert_eq!(sweep(&home, Duration::ZERO), 0);
+        assert_eq!(std::fs::read(other.join("original")).unwrap(), b"keep");
+    }
     const K: &str = "0123456789abcdef";
     async fn post(home: &Path, extra: &[(&str, &str)], body: &[u8], len: u64) -> (&'static str, Value) {
         let get = |k: &str| extra.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string()).unwrap_or_else(|| match k { "thread" => "t1", "key" => K, "name" => "a b", "mime" => "image/png", _ => "" }.into());
@@ -127,7 +148,7 @@ mod tests {
         assert_eq!(post(&home, &[("of", "5000"), ("at", "0")], &[], 0).await.1["have"], 3000);
         // the answer was lost: the same piece again is not a second copy
         for _ in 0..2 { assert_eq!(post(&home, &[("of", "5000"), ("at", "3000")], &pic[3000..], 2000).await.1["have"], 5000); }
-        let file = whole(&home, "t1", &x).unwrap(); assert_eq!(file, format!("{K}-a_b.png"));
+        let file = whole(&home, "t1", &x).unwrap(); assert_eq!(file, format!("{K}-a b.png"));
         assert_eq!(whole(&home, "t2", &x), None, "its own thread only");
         let (to, moved) = take(&home, "t1", &file).unwrap(); assert!(moved); assert_eq!(std::fs::read(&to).unwrap(), pic); assert_eq!(to, attach::dir(&home, "t1").join(&file));
         assert_eq!((whole(&home, "t1", &x), take(&home, "t1", &file).unwrap()), (Some(file.clone()), (to.clone(), false)), "the same send again moves nothing");

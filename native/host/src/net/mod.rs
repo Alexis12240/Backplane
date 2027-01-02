@@ -63,13 +63,14 @@ mod wire_budget;
 pub mod peerhttp;
 pub mod peering;
 pub mod peers;
+pub(crate) mod proxy;
 pub mod qr;
 pub mod routes;
 pub mod rpc;
 pub mod settings_backup;
 pub mod settings_sync;
 pub mod sign;
-pub mod start;
+pub mod start; pub mod startgate;
 pub mod tailnet;
 
 /// Monotonic generation bumped whenever net/peering/outbox/draining/home-move/log-level state
@@ -135,6 +136,7 @@ pub fn farhttp_start(hub: std::sync::Arc<crate::hub::Hub>, peering: std::sync::A
         }
         loop {
             // a link revoked since (an invite revoked in Settings → Devices, another machine's unlink): its mirror goes too
+            farsend::unlinked_all(&hub, &peering.table).await;
             for l in farsync::gone_links(&sync.store, &peering) { farsync::forget_link(&hub, &l, "").await; }
             let links: Vec<String> = peering.table.with(|p| p.live().into_iter().map(|x| x.id).collect());
             for l in links { sync.pull(&hub, &l).await; }

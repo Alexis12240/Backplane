@@ -13,6 +13,19 @@ struct ShareItem: Identifiable, Equatable {
     var text = ""
     var bytes: Int64 = 0
 }
+struct ShareModelOption: Identifiable {
+    let provider: String
+    let value: String
+    let label: String
+    var id: String { provider + "|" + value }
+
+    static func selection(_ id: String, busy: Bool, current: [String: String]) -> [String: String] {
+        guard !busy else { return current }
+        let pair = id.split(separator: "|", maxSplits: 1).map(String.init)
+        return pair.count == 2 ? ["provider": pair[0], "model": pair[1]] : [:]
+    }
+}
+
 struct ShareTarget: Identifiable, Hashable {
     enum Kind: String { case bub, thread, project }
     var kind: Kind
@@ -23,6 +36,9 @@ struct ShareTarget: Identifiable, Hashable {
     var title: String
     var detail = ""
     var id: String { hub + "|" + kind.rawValue + "|" + ref }
+
+    // models.list belongs to a hub. Switching projects on it starts no new request.
+    func acceptsModels(from hub: String) -> Bool { kind == .project && self.hub == hub }
 
     struct Group: Identifiable { var title: String; var rows: [ShareTarget]; var id: String { title } }
     /// Bub of every hub, then threads that run or ran last, then projects. Only of hubs that answer: nothing can be sent to one that does not.
@@ -60,10 +76,13 @@ final class ShareJob {
     private var starts: [String: String] = [:] // the id each new thread was asked for with: a try whose answer was lost is the same thread
     private var paths: [String: String] = [:]
     private var last = ""
-    /// The hub did not say whether it has the last message: sending the same again is safe, sending other words is a second message.
-    private(set) var unsure = ""
+    /// The hub did not say whether it has the last message: changing words or the destination (including a new thread’s model) can send a second message.
+    private var unsure: (target: String, words: String, model: [String: String])?
     /// Whether pressing Send now would send something else than what may already have arrived.
-    func differs(_ to: ShareTarget, words: String) -> Bool { !unsure.isEmpty && unsure != to.id + "|" + words }
+    func differs(_ to: ShareTarget, words: String, model: [String: String] = [:]) -> Bool {
+        guard let unsure else { return false }
+        return unsure.target != to.id || unsure.words != words || (to.kind == .project && unsure.model != model)
+    }
     let wire: Wire
     init(_ w: Wire) { wire = w }
 
@@ -82,7 +101,7 @@ final class ShareJob {
             let k = to.id + "|" + model.sorted { $0.key < $1.key }.map { $0.key + "=" + $0.value }.joined(separator: "&")
             if let t = threads[k] { thread = t } else {
                 let id = starts[k] ?? UUID().uuidString; starts[k] = id
-                let d = try await wire.call(to.hub, "thread.create", model.merging(["project": to.ref, "permission": "ask", "clientId": id]) { _, b in b })
+                let d = try await wire.call(to.hub, "thread.create", model.merging(["project": to.ref, "clientId": id]) { _, b in b })
                 thread = try JSONDecoder().decode(Made.self, from: d).thread.id
                 threads[k] = thread
             }
@@ -104,10 +123,10 @@ final class ShareJob {
         let this = to.hub + "|" + thread + "|" + text
         if !last.isEmpty, last != this { clientId = UUID().uuidString }
         last = this
-        unsure = to.id + "|" + words
+        unsure = (to.id, words, model)
         do { _ = try await wire.call(to.hub, "message.send", ["thread": thread, "text": text, "clientId": clientId]) }
-        catch let e as HubWire.Refused { unsure = ""; throw e } // it said no: nothing arrived
-        unsure = ""
+        catch let e as HubWire.Refused { unsure = nil; throw e } // it said no: nothing arrived
+        unsure = nil
         return thread
     }
 }

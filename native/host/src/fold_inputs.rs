@@ -5,7 +5,7 @@
 //! Nobody has to remember this: add a helper to a fold and the test says so.
 #![allow(dead_code)]
 
-const STATE: &[&str] = &["state/mod.rs", "state/autosettle.rs", "state/ext.rs", "state/fam.rs", "state/host.rs", "state/json.rs", "state/liveness.rs", "state/pebble.rs", "state/policy.rs", "state/star.rs",
+const STATE: &[&str] = &["state/mod.rs", "state/autosettle.rs", "state/botplace.rs", "state/ext.rs", "state/fam.rs", "state/host.rs", "state/json.rs", "state/liveness.rs", "state/pebble.rs", "state/policy.rs", "state/star.rs",
     "state/summary.rs", "state/todo.rs", "state/turnend.rs", "state/uber.rs", "state/visible.rs", "state/watchdog.rs", "shelf.rs", "signal.rs", "bots/cat.rs"];
 
 /// Checkpoint name, then the files (from `src/`) its fold reads. `extra` lists are joined with `STATE` by `inputs`.
@@ -13,13 +13,15 @@ pub const FOLDS: &[(&str, &[&str], bool)] = &[
     ("MODEL", &["model.rs"], false),
     ("STATE", &[], true),
     ("COMMANDS", &["commands/fold.rs", "session/event_type.rs"], false),
-    ("AGENTS", &["agents/world.rs", "agents/lines.rs", "agents/bg.rs", "session/event_type.rs"], false),
+    ("AGENTS", &["agents/world.rs", "agents/lines.rs", "agents/bg.rs", "session/event_type.rs", "state/botplace.rs"], false),
     ("BOTS", &["bots/world.rs", "bots/catrig.rs", "bots/cat.rs", "bots/focus.rs", "bots/projstate.rs", "bots/recall/kept.rs", "bots/recall/tree.rs", "bots/gate.rs", "bots/mail/mod.rs", "bots/mail/mailbox.rs", "session/event_type.rs"], true),
     ("WAKES", &["agents/wake.rs", "session/event_type.rs"], false),
     ("FEED", &["net/feed.rs", "net/far.rs"], false),
     ("PEERS", &["net/peers.rs", "net/machines.rs"], false),
     ("TERM_TASKS", &["term/tasks_fold.rs"], false),
     ("ASKS", &["data/asks.rs"], false),
+    // no fold: texts read from the log, saved with the entry count and line (`Model::tip`) they are good for
+    ("PREVIEWS", &["data/previews.rs", "data/previewtext.rs", "data/previewfile.rs", "model.rs", "bots/reply.rs", "voice/mark.rs"], false),
 ];
 pub fn inputs(name: &str) -> Vec<&'static str> {
     let (_, files, state) = FOLDS.iter().find(|f| f.0 == name).expect("a fold");
@@ -39,9 +41,12 @@ pub const NOT_INPUT: &[(&str, &str, &str)] = &[
     ("bots/catrig.rs", "include", "the rigs a phone draws, answered when asked for; the fold's of_event() reads none of them"),
     ("model.rs", "file::voice/mark.rs", "shows a spoken message's words when a row is read (parse_row); the fold keeps line numbers, never a row"),
     ("model.rs", "crate::plat::fs", "FileExt::read_exact_at for disk-backed model.bin reads; no fold logic"),
+    ("model.rs", "crate::state::is_mail_run_id", "maintains in-memory non_deleted_non_mail_project_count secondary index (rebuilt on Model::load); nothing from it is saved in the checkpoint"),
     ("commands/fold.rs", "crate::settings::fallback::hold_key", "the key prefix a query (holds_of) reads by, when asked; the fold stores each logged key as it came"),
     ("state/policy.rs", "crate::lockorder", "which locks this thread holds, judged in debug and test builds; it hands the guard on as it is"),
+    ("state/policy.rs", "crate::settings::proposal", "which open settings proposals a batch makes out of date, judged before the batch is logged (stale_proposals); the fold reads the AskClosed lines as they were logged"),
     ("state/host.rs", "crate::guard", "guard::Folding marks a fold in progress for /healthz; it reads nothing and decides nothing"),
+    ("agents/world.rs", "super::first::key", "the key prefix a query (tasks_owed) reads by, when the repair at start asks it of the finished fold; the fold stores each logged key as it came"),
     ("agents/wake.rs", "crate::guard::carry_wait", "how long a start waits before it tells an owed end (Wakes::start); Book::apply reads only the log line"),
     ("agents/wake.rs", "super::wait_key", "whether a thread is in line to carry on, as an owed end is told (Wakes::owed_now); Book::apply reads only the log line"),
     ("agents/wake.rs", "crate::guard::safe", "safe mode holds a wake back as it fires (Book::fire); Book::apply reads only the log line"),
@@ -65,6 +70,9 @@ pub const NOT_INPUT: &[(&str, &str, &str)] = &[
     ("bots/world.rs", "super::ident", "holder_me() and lease_guard_for() read the folded lease register at query time; World::apply reads only the log line"),
     ("bots/world.rs", "super::lease", "holder_me() and lease_guard_for() check CLOCK_BOOTTIME fencing at query time; World::apply reads only the log line"),
     ("bots/world.rs", "super::lease::boot_time_ms", "reads CLOCK_BOOTTIME at query time in holder_me(); nothing from it is folded or saved"),
+    ("data/previews.rs", "super::*", "the list that asks and the table; the words come from data/previewtext.rs and the entries from model.rs, both inputs"),
+    ("data/previewfile.rs", "super::*", "the table that is saved; the words come from data/previewtext.rs, an input"),
+    ("data/previewfile.rs", "crate::settings::mask", "which previews are left out of the file, asked of the secrets there at each save; it changes no text"),
     ("net/feed.rs", "crate::hub", "the host and the push after a fold; Index::fold takes the event and far.rs"),
     ("net/feed.rs", "super::farstore", "a request's epoch; Index::fold takes the event and far.rs"),
     ("net/feed.rs", "super::outbox", "the push queue's type; Index::fold takes the event and far.rs"),

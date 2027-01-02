@@ -14,6 +14,11 @@ func run(_ n: Int, _ from: Int = 1) -> [R.Row] { (0..<n).map { ctx(from + $0, fr
 let LINES: [R.Row] = [head("h1"), ctx(1, 1, 0), del(2, 1), del(3, 2), add(2, 3), ctx(4, 3, 4), head("h2", ["unstage"]), ctx(20, 19, 0), add(20, 1), add(21, 2),
                       R.Row(k: 3, t: "\\ No newline at end of file", i: 3)]
 
+let picked = R.Pick(file: "a", a: 1, b: 1)
+let originalRows = [R.File(name: "a", lines: [head("one"), add(10, 0)])]
+check(picked.survives(originalRows, originalRows), "same rows keep selection")
+check(!picked.survives(originalRows, [R.File(name: "a", lines: [head("two"), add(20, 0)])]), "same row index in a new hunk")
+check(!picked.survives(originalRows, []), "file removed")
 // two columns from the hub's rows: context on both sides, a removal beside the addition that replaced it, the rest alone
 do {
     let s = R.splitRows(LINES)
@@ -180,5 +185,11 @@ do {
     check((try JSONDecoder().decode(R.CodeAnswer.self, from: Data("{}".utf8))).sent.isEmpty, "an empty answer")
 } catch { check(false, "decoding threw \(error)") }
 
+var commentSave = R.CommentSave()
+check(commentSave.begin(), "start comment")
+check(!commentSave.begin(), "double tap while saving")
+check(!commentSave.finish(error: "offline") && commentSave.refusal == "offline", "keep refused draft open")
+check(commentSave.begin() && commentSave.refusal == nil, "explicit retry")
+check(commentSave.finish(error: nil), "accepted comment dismisses")
 if failed > 0 { print("\(failed) failed"); exit(1) }
 print("review model ok")

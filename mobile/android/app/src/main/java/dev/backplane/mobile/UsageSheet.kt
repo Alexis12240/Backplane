@@ -387,6 +387,7 @@ internal fun parseUsageModelBreakdown(mr: UsageModelRoleData): List<UsageBreakdo
 @Composable
 internal fun UsageSheetDialog(
     thread: String,
+    memory: DMemory? = null,
     close: () -> Unit,
     onSwitchModel: () -> Unit = {},
     onCompact: () -> Unit = {},
@@ -412,7 +413,7 @@ internal fun UsageSheetDialog(
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
-            error = e.message.orEmpty()
+            error = e.message.orEmpty().ifBlank { Msg.android_failed_generic }
         } finally {
             busy = false
         }
@@ -462,10 +463,14 @@ internal fun UsageSheetDialog(
                     fontSize = 13.sp,
                 )
             }
+            if (payload != null && error.isNotEmpty()) {
+                Text(streamed(error), Modifier.padding(14.dp), color = dcs.error, fontSize = 13.sp)
+            }
             when {
                 payload != null -> UsageSheetContent(
                     usage = payload!!,
                     combo = combo,
+                    memory = memory,
                     dark = dark,
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                     onAction = { id ->
@@ -511,6 +516,7 @@ internal fun UsageSheetDialog(
 internal fun UsageSheetContent(
     usage: UsagePayloadData,
     combo: UsageComboData? = null,
+    memory: DMemory? = null,
     dark: Boolean = appDark(),
     initialSelectedSpark: Int? = null,
     initialExpandedModel: Int? = null,
@@ -583,6 +589,8 @@ internal fun UsageSheetContent(
                 }
             }
         }
+
+        if (memory != null) item { UsageCard { MemoryBar(memory) } }
 
         // 2. Bot Feeds & Session
         if (usage.feeds.isNotEmpty() || usage.session.isNotEmpty()) {

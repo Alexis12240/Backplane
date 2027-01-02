@@ -4,13 +4,12 @@
 # starts it (ensure) for every new tip of main; nothing runs on GitHub (the signing identity and the App Store Connect key stay on the Mac).
 #   scripts/ios-testflight-auto.sh ensure    start `run` detached unless one is already running (what main-build.sh calls)
 #   scripts/ios-testflight-auto.sh run       in the foreground: upload if main's iOS sources changed since the last upload, until there is nothing left to do
-#   scripts/ios-testflight-auto.sh now       upload the tip of main now, changed or not, without the quiet wait (still one at a time)
+#   scripts/ios-testflight-auto.sh now       upload the tip of main now, changed or not (still one at a time)
 #   scripts/ios-testflight-auto.sh seed      take the tip of main as uploaded, without uploading (a first start does this by itself: it has nothing to compare with)
 #   scripts/ios-testflight-auto.sh status    running or not, main's tip, the commit uploaded last and its build, a tip that failed
 # What counts as a change: a difference under TESTFLIGHT_PATHS (default "mobile/ios i18n") between the commit uploaded last and main's tip. A tip that
 # changes nothing there moves nothing: the comparison stays against the commit that was uploaded.
-# One upload per burst of merges: main must stand still for TESTFLIGHT_QUIET s (default 600) before its tip is taken, but never longer than
-# TESTFLIGHT_MAX_WAIT s (3600) after the change was first seen; merges that land while an upload runs are taken together by the next round. Only one
+# A change is uploaded as soon as it is seen; merges that land while an upload runs are taken together by the next round. Only one
 # run exists at a time (flock on $DEV/.testflight.lock), and the upload itself waits its turn on the Mac (the Backplane lock mac-heavy, then the Mac's lockf).
 # The build number is chosen on the Mac and is always above every build App Store Connect holds (scripts/ios-archive.sh).
 # A tip whose archive or upload failed is not tried again (TestFlight would only fail the same way): the next tip of main is, changed again or not,
@@ -18,13 +17,13 @@
 # It builds in a checkout of its own (default <repo>/.backplane/worktrees/testflight, detached at the tip), with the tip's own ios-archive.sh.
 # State in $DEV (GPUI_DEV_DIR, default ~/.backplane-gpui-dev): .testflight-uploaded (the commit), .testflight-bad, testflight-last.json (commit, version,
 # build, Apple's state), testflight.log. Env: MAIN_BRANCH (main), MAIN_REMOTE (origin), TESTFLIGHT_WT, TESTFLIGHT_PROCESS_WAIT (s to wait for Apple, 1800),
-# TESTFLIGHT_ARCHIVE (the upload command, for tests: gets `upload` and `builds --build N --wait S`), TESTFLIGHT_AUTO=0 (ensure does nothing), TESTFLIGHT_LOCK (mac-heavy).
+# TESTFLIGHT_AUTO=0 (ensure does nothing), TESTFLIGHT_LOCK (mac-heavy).
 set -u
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_QUARANTINE_PATH
 if [ -n "${BACKPLANE_AGENT_OWNER:-}" ]; then exec env -u BACKPLANE_AGENT_OWNER "$0" "$@"; fi   # the hub reaps marked processes (see main-build.sh)
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(git -C "$HERE" worktree list --porcelain | awk 'NR==1{print substr($0,10)}')
 BR=${MAIN_BRANCH:-main}; RM=${MAIN_REMOTE:-origin}; DEV=${GPUI_DEV_DIR:-$HOME/.backplane-gpui-dev}; WT=${TESTFLIGHT_WT:-$REPO/.backplane/worktrees/testflight}
-PATHS=${TESTFLIGHT_PATHS:-mobile/ios i18n}; QUIET=${TESTFLIGHT_QUIET:-600}; MAXW=${TESTFLIGHT_MAX_WAIT:-3600}; PWAIT=${TESTFLIGHT_PROCESS_WAIT:-1800}
+PATHS=${TESTFLIGHT_PATHS:-mobile/ios i18n}; PWAIT=${TESTFLIGHT_PROCESS_WAIT:-1800}
 UP=$DEV/.testflight-uploaded; BAD=$DEV/.testflight-bad; LAST=$DEV/testflight-last.json; LOG=$DEV/testflight.log; LOCK=$DEV/.testflight.lock
 MODE=${1:-run}
 say() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
@@ -59,7 +58,8 @@ upload() {
   local t=$1 out rc ver n arch line state
   [ -e "$WT/.git" ] || { git -C "$REPO" worktree prune 2>/dev/null; git -C "$REPO" worktree add --detach "$WT" "$t" > /dev/null 2>&1; } || { say "cannot make the checkout $WT"; return 1; }
   git -C "$WT" checkout -q --detach "$t" && git -C "$WT" clean -qfd || { say "cannot check out $(short "$t")"; return 1; }
-  arch=${TESTFLIGHT_ARCHIVE:-$WT/scripts/ios-archive.sh}
+  # Use only the upload path of this tip. build.sh archive runs ios-ship-gate.sh before signing.
+  arch=$WT/scripts/ios-archive.sh
   say "uploading $(short "$t") (waiting for mac-heavy)"
   out=$(mktemp "${TMPDIR:-/tmp}/testflight.XXXXXX")
   "$HERE/bp-lock.sh" "${TESTFLIGHT_LOCK:-mac-heavy}" -- "$arch" upload > "$out" 2>&1 < /dev/null 9>&-; rc=$?
@@ -86,19 +86,13 @@ if [ "$MODE" = now ]; then fetch; t=$(tip); [ -n "$t" ] || { echo "no $RM/$BR" >
   export IOS_ARCHIVE_FORCE=1   # changed or not, and whether or not these sources went up before (scripts/ios-archive.sh)
   upload "$t"; rc=$?; [ "$rc" = 0 ] || printf '%s\n' "$t" > "$BAD"; exit "$rc"; fi
 
+result=0
 while :; do
   fetch; t=$(tip); u=$(cat "$UP" 2>/dev/null); bad=$(cat "$BAD" 2>/dev/null)
   [ -n "$t" ] || { say "no $RM/$BR"; exit 1; }
   if [ -z "$u" ]; then printf '%s\n' "$t" > "$UP"; say "first start: seeded at $(short "$t"), nothing uploaded"; exit 0; fi
-  [ "$t" != "$u" ] && [ "$t" != "$bad" ] && changed "$u" "$t" || exit 0
-  # main stands still for QUIET s, or MAXW s have passed since the change was seen
-  say "$BR $(short "$t") changes the iOS app since $(short "$u"): waiting for $BR to stand still for ${QUIET}s"
-  seen=$(date +%s); still=$seen
-  while now=$(date +%s); [ $((now - still)) -lt "$QUIET" ] && [ $((now - seen)) -lt "$MAXW" ]; do
-    sleep $(( QUIET < 30 ? (QUIET > 0 ? QUIET : 1) : 30 )); fetch; n=$(tip)
-    if [ -n "$n" ] && [ "$n" != "$t" ]; then t=$n; still=$(date +%s); fi
-  done
-  # the tip that stood still may have undone the change (a revert)
-  [ "$t" != "$bad" ] && changed "$u" "$t" || continue
-  upload "$t" || printf '%s\n' "$t" > "$BAD"
+  [ "$t" != "$u" ] && [ "$t" != "$bad" ] && changed "$u" "$t" || exit "$result"
+  say "$BR $(short "$t") changes the iOS app since $(short "$u")"
+  # Another tip may have arrived while ensure saw the lock held, even when this tip failed.
+  upload "$t" || { printf '%s\n' "$t" > "$BAD" || exit 1; result=1; }
 done

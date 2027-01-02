@@ -74,8 +74,8 @@ fn past_the_wrapper(args: &[&str], env: &[(&str, &str)]) -> bool {
 
 /// P.Proc.run: `cmd args` in `cwd`, stdin closed (or fed `stdin`), what it said as `Ran` has it, code 127 when it cannot start.
 async fn spawn(cmd: &str, args: &[&str], cwd: &str, env: &[(&str, &str)], kill: bool, write: bool) -> Ran { spawn_in(cmd, args, cwd, env, kill, write, None).await }
-tokio::task_local! { /** the commands this task starts get the lowest priority */ static LOW: (); }
-async fn spawn_in(cmd: &str, args: &[&str], cwd: &str, env: &[(&str, &str)], kill: bool, write: bool, stdin: Option<&[u8]>) -> Ran {
+tokio::task_local! { /** the commands this task starts get the lowest priority */ pub(super) static LOW: (); }
+pub(super) async fn spawn_in(cmd: &str, args: &[&str], cwd: &str, env: &[(&str, &str)], kill: bool, write: bool, stdin: Option<&[u8]>) -> Ran {
     // default-deny on a copy (BACKPLANE_COPY=1): only a call that says it is a read (`read`, `proc_ro`, `run_ro`, `sh_ro`) runs; `proc`, `run`, `run_idx`, `sh` are writes or unknown
     if let Some(why) = write_refused(crate::copy::on(), write, cmd) { return Ran::of(126, why) }
     // Proc.run.folder: an empty working folder is refused, never the hub's own directory
@@ -481,8 +481,18 @@ fn checkpoint_prev(thread: &str, n: u64) -> String { if n == 0 { "refs/backplane
 
 /// Inside a git work tree: the folders `dirs_of` keeps (no git once known), else `git rev-parse --is-inside-work-tree`.
 pub async fn is_repo(cwd: &str) -> Result<bool, Silent> {
-    if super::threadpath::absolute(cwd) { if !reach::ask(cwd).await? { return Ok(false) } if kept(cwd).await.is_some() { return Ok(true) } }
-    let r = run_ro(cwd, &["rev-parse", "--is-inside-work-tree"]).await; Ok(r.code == 0 && r.out.trim() == "true")
+    Ok(repo_probe(cwd).await?.0)
+}
+/// Keep Git's own instructions for a refused checkout. An ownership refusal
+/// must not offer to initialize the folder or imply there is nothing to review.
+pub(super) async fn repo_probe(cwd: &str) -> Result<(bool, Option<String>), Silent> {
+    if super::threadpath::absolute(cwd) {
+        if !reach::ask(cwd).await? { return Ok((false, None)) }
+        if kept(cwd).await.is_some() { return Ok((true, None)) }
+    }
+    let r = run_ro(cwd, &["rev-parse", "--is-inside-work-tree"]).await;
+    let refused = (r.code != 0 && r.err.contains("safe.directory")).then(|| r.err.trim().to_owned());
+    Ok((r.code == 0 && r.out.trim() == "true", refused))
 }
 /// Git.status: `git status --porcelain=v1 --branch -uall` text, or "error: ...".
 pub async fn status(cwd: &str) -> String { flat(seq(run_ro(cwd, &["-c", "core.quotepath=false", "status", "--porcelain=v1", "--branch", "-uall"]).await, true)) }
@@ -669,7 +679,8 @@ async fn seed_known(cwd: &str, gd: &str, idx: &str, clock: idxmemo::Clock) -> Op
 /// This checkout's own git dir (`dirs_of`, no git once known), else `git rev-parse --absolute-git-dir`.
 pub(crate) async fn own_git_dir(cwd: &str) -> Result<String, String> {
     if let Some(d) = dirs_of(cwd).await? { return Ok(d.git_dir) }
-    seq(run(cwd, &["rev-parse", "--absolute-git-dir"]).await, false)
+    // (only the line's end: a worktree's name in git may end in a space of another kind, and without it is another worktree's)
+    seq(run(cwd, &["rev-parse", "--absolute-git-dir"]).await, true).map(|d| d.trim_end_matches(['\n', '\r']).to_string())
 }
 /// `src` (a real index) copied to `idx` with its own modification time: git takes an entry whose file changed in the second the index was
 /// written for racily clean only by comparing with the index file's time, and a copy dated now hid such an edit (a file rewritten at
@@ -712,7 +723,7 @@ pub fn index_copyable(b: &[u8]) -> Option<bool> {
 }
 /// Whether this git dir's index may be split (`core.splitIndex`: a `sharedindex.*` beside it). A split index is not copied: it names a
 /// shared file git may drop.
-fn split_index_in(gd: &str) -> bool {
+pub(super) fn split_index_in(gd: &str) -> bool {
     let shared = |d: &Path| std::fs::read_dir(d).map(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with("sharedindex."))).unwrap_or(true);
     let p = Path::new(gd);
     // a linked worktree's git dir is <common>/worktrees/<name>
@@ -734,7 +745,8 @@ pub(crate) async fn seed_in(cwd: &str, gd: &str, idx: &str) -> Result<(), String
     if !listing.is_empty() {
         seq(run_idx_in(cwd, idx, &["-c", "core.ignorestat=false", "update-index", "-z", "--index-info"], &listing).await, false)?;
     }
-    if !skip.is_empty() { seq(run_idx_in(cwd, idx, &SKIP_WORKTREE, &nul_list(&skip)).await, false)?; }
+    // (the names are from the top of the repository, and here git takes them from the folder it runs in)
+    if !skip.is_empty() { let d = dirs_of(cwd).await?; let top = d.as_ref().map_or(cwd, |d| d.top.as_str()); seq(run_idx_in(top, idx, &SKIP_WORKTREE, &nul_list(&skip)).await, false)?; }
     Ok(())
 }
 /// Marks the paths on its input (`nul_list`) skip-worktree: one git and one index write however many there are (it was one per 200 paths), and
@@ -763,7 +775,7 @@ async fn capture_on(cwd: &str, thread: &str, n: u64, prev: Option<String>) -> Re
         a.extend(parents.iter().map(String::as_str));
         let env = [("GIT_AUTHOR_NAME", "Backplane"), ("GIT_AUTHOR_EMAIL", "backplane@localhost"), ("GIT_COMMITTER_NAME", "Backplane"), ("GIT_COMMITTER_EMAIL", "backplane@localhost")];
         let sha = seq(proc("git", &a, cwd, &env).await, false)?;
-        seq(run(cwd, &["update-ref", &checkpoint_ref(thread, n), &sha]).await, false)?;
+        let r = checkpoint_ref(thread, n); let a = ["update-ref", r.as_str(), sha.as_str()]; seq(super::mend::again(cwd, &r, || run(cwd, &a)).await, false)?;
         Ok(sha)
     }).await
 }
@@ -801,13 +813,12 @@ async fn capped(cwd: &str, args: &[&str], env: &[(&str, &str)], safe: bool) -> R
     git_in(&mut c, cwd); c.args(args).envs(GIT_ENV.iter().copied()).envs(extra.iter().map(|(k, v)| (k.as_str(), v.as_str()))).envs(env.iter().copied()).kill_on_drop(false);
     if crate::copy::on() { c.env("GIT_OPTIONAL_LOCKS", "0"); }
     // git's stdout read a line at a time through the cap, as the script's pipe into awk did: a huge diff is never held whole
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+    use tokio::io::AsyncReadExt;
     c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     let mut child = match c.spawn() { Ok(ch) => ch, Err(e) => return Ran::of(127, e.to_string()) };
     let (o, e) = (child.stdout.take(), child.stderr.take());
     let mut k = Cap::default();
-    let read_o = async { if let Some(o) = o { let mut r = tokio::io::BufReader::new(o); let mut l = Vec::new();
-        loop { l.clear(); match r.read_until(b'\n', &mut l).await { Ok(0) | Err(_) => break, Ok(_) => { if l.last() == Some(&b'\n') { l.pop(); } k.line(&l) } } } } };
+    let read_o = async { if let Some(o) = o { k.read(tokio::io::BufReader::new(o), &mut Vec::new()).await } };
     let mut err = Vec::new();
     let read_e = async { if let Some(mut e) = e { let _ = e.read_to_end(&mut err).await; } };
     tokio::join!(read_o, read_e);
@@ -819,6 +830,30 @@ async fn capped(cwd: &str, args: &[&str], env: &[(&str, &str)], safe: bool) -> R
 struct Cap { out: Vec<u8>, infile: bool, inbody: bool, big: bool, head: Vec<u8>, body: Vec<u8>, adds: u64, dels: u64, size: usize, total: usize, files: usize, extra: usize, skip: bool }
 impl Cap {
     const PER: usize = 65536; const MAX: usize = 131072; const MAXFILES: usize = 150;
+    async fn read(&mut self, mut r: impl tokio::io::AsyncBufRead + Unpin, line: &mut Vec<u8>) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+        loop {
+            line.clear();
+            // PER bytes of hunk text already overflow the budget with the newline.
+            // Count that line once and drain its tail without growing the buffer.
+            let mut part = (&mut r).take(Self::PER as u64);
+            let Ok(n) = part.read_until(b'\n', line).await else { break };
+            if n == 0 { break }
+            if n == Self::PER && !line.ends_with(b"\n") {
+                if self.skip || (self.inbody && !line.starts_with(b"diff --git ")) {
+                    while let Ok(bytes) = r.fill_buf().await {
+                        if bytes.is_empty() { break }
+                        let end = bytes.iter().position(|&b| b == b'\n');
+                        let used = end.map_or(bytes.len(), |i| i + 1);
+                        r.consume(used);
+                        if end.is_some() { break }
+                    }
+                } else if r.read_until(b'\n', line).await.is_err() { break }
+            }
+            if line.ends_with(b"\n") { line.pop(); }
+            self.line(line);
+        }
+    }
     fn flush(&mut self) {
         if !self.infile { return }
         if self.big { self.out.extend_from_slice(&self.head); self.out.extend_from_slice(format!("@@ -0,0 +0,0 @@\n\\ Too big to show here: +{} -{} lines\n", self.adds, self.dels).as_bytes()) }
@@ -881,16 +916,25 @@ pub async fn diff(cwd: &str, thread: &str, a: &str, b: &str) -> String {
         if r.code == 1 { String::new() } else { checkpoint_diff_worktree(cwd, thread, an).await }
     } else { checkpoint_diff(cwd, thread, an, b.parse().unwrap_or(0)).await }
 }
-/// Git.checkpoint.revert: the work tree exactly as checkpoint n had it; HEAD, the branch and the real index do not move. "" when done.
+/// Git.checkpoint.revert: the work tree exactly as checkpoint n had it; HEAD, the branch and the real index do not move. When done: "", or what it
+/// kept first because it was in no commit (snapshot.rs `keep`) and what it left.
 /// Whole or not at all, by the same steps as `/restore` (snapshot.rs `put_back`), but only what differs is written. A file the checkout leaves out
 /// (skip-worktree) that differs is written or removed too, unless it was changed on disk: that is in no checkpoint, so nothing is done then.
-pub async fn checkpoint_revert(cwd: &str, thread: &str, n: u64) -> String {
+pub async fn checkpoint_revert(cwd: &str, thread: &str, n: u64) -> String { checkpoint_revert_kept(cwd, thread, n).await.0 }
+/// `checkpoint_revert`, and the number of the state it kept (`/restore revert-<number>`), when it kept one.
+pub async fn checkpoint_revert_kept(cwd: &str, thread: &str, n: u64) -> (String, Option<u64>) {
+    let number = std::sync::Mutex::new(None); let said = revert_to(cwd, thread, n, &number).await; let number = number.into_inner().unwrap_or(None); (said, number)
+}
+async fn revert_to(cwd: &str, thread: &str, n: u64, number: &std::sync::Mutex<Option<u64>>) -> String {
     let dirs = match dirs_of(cwd).await { Ok(Some(d)) => d, Ok(None) => return "error: not a git repository".into(), Err(s) => return format!("error: {s}") };
+    if let Err(e) = check_operation(cwd, &dirs.git_dir, false).await { return format!("error: {e}") }
     if let Err(e) = super::snapshot::put_cut_back(&dirs.top).await { return format!("error: {e}. No file was changed.") }
     let _l = super::snapshot::repo_lock(&dirs.top).await; let safe = safe_env(cwd).await;
     let go: std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + '_>> = Box::pin(async {
         let (top, gd) = (dirs.top.as_str(), dirs.git_dir.as_str());
         let to = seq(run(top, &["rev-parse", "--verify", &format!("{}^{{commit}}", checkpoint_ref(thread, n))]).await, false)?;
+        // before the look at the files, or another restore's work would be missing in it, and stay beside this one's
+        let one = super::snapshot::alone(top, gd).await.map_err(|e| format!("error: {e}"))?;
         super::syncsafe::keep_out_of_git(gd);
         let own = own_index(gd, thread).await; let idx = &own.idx;
         seed_in(top, gd, idx).await?;
@@ -915,8 +959,9 @@ pub async fn checkpoint_revert(cwd: &str, thread: &str, n: u64) -> String {
                 if !leave.is_empty() { seq(run_idx_in(top, idx, &["update-index", "--force-remove", "-z", "--stdin"], &nul_list(&leave)).await, false)?; now = seq(run_idx(top, idx, &["write-tree"]).await, false)?; }
             }
         }
-        super::snapshot::put_back(super::snapshot::PutBack { top, gd, thread, idx, now: &now, to: &to, safe: &safe, skipped: &[], big: u64::MAX, changed_only: true, held_by: "They" }).await.map_err(|e| format!("error: {e}"))?;
-        Ok(String::new())
+        let (_, _, left, kept) = super::snapshot::put_back(super::snapshot::PutBack { top, gd, thread, idx, alone: &one, now: &now, to: &to, safe: &safe, skipped: &[], big: u64::MAX, changed_only: true, keep: true, exact: false, held_by: "They" }).await.map_err(|e| format!("error: {e}"))?;
+        *number.lock().unwrap() = kept.as_ref().map(|k| k.n);
+        Ok([kept.map_or(String::new(), |k| k.note()), super::snapshot::unsaved_note(&left)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" "))
     });
     flat(with_safe_env(&dirs.top, safe.clone(), go).await)
 }
@@ -1019,9 +1064,20 @@ pub async fn dirs_of(cwd: &str) -> Result<Option<Dirs>, Silent> {
 }
 fn dirs_read(cwd: &str, out: &str) -> Option<Dirs> {
     let mut lines = out.lines();
-    let (raw_top, cdup, gd, own, fmt) = (lines.next().unwrap_or(""), lines.next().unwrap_or("").trim(), lines.next().unwrap_or(""), lines.next().unwrap_or(""), lines.next().unwrap_or("").trim());
+    let raw_top = lines.next()?;
+    let cdup = lines.next()?.trim();
+    let mut gd = lines.next()?;
+    // Older Git echoes unknown switches. Its common directory may be
+    // relative to cwd. The next answer is still the absolute per-worktree dir.
+    let legacy = gd == "--path-format=absolute";
+    if legacy { gd = lines.next()?; }
+    let own = lines.next()?;
+    let fmt = match lines.next().unwrap_or("").trim() { "--show-object-format" => "sha1", f => f };
     if raw_top.is_empty() || gd.is_empty() || own.is_empty() { return None }
-    let d = Dirs { common: gd.to_string(), top: logical_top(cwd, cdup, raw_top), real_top: raw_top.to_string(), git_dir: own.to_string(), object_format: fmt.to_string() };
+    let common = if legacy && Path::new(gd).is_relative() {
+        std::fs::canonicalize(Path::new(cwd).join(gd)).ok()?.to_str()?.to_owned()
+    } else { gd.to_string() };
+    let d = Dirs { common, top: logical_top(cwd, cdup, raw_top), real_top: raw_top.to_string(), git_dir: own.to_string(), object_format: fmt.to_string() };
     dirs_keep(cwd, &d, cdup);
     Some(d)
 }
@@ -1265,13 +1321,52 @@ pub fn no_identity(out: &str) -> Option<&'static str> {
     ["Please tell me who you are", "empty ident name", "unable to auto-detect email address", "auto-detection is disabled"].iter().any(|m| out.contains(m))
         .then_some("git does not know your name and email on this machine yet, so nothing was committed. Set them once (git config --global user.name \"Your Name\" and git config --global user.email you@example.com), then press it again.")
 }
+/// Check the worktree's own Git directory before changing its index or files.
+/// The one operation Commit can finish is a merge whose conflicts are resolved.
+pub(super) async fn check_operation(cwd: &str, gd: &str, commit: bool) -> Result<bool, String> {
+    let present = |name: &str| Path::new(gd).join(name).try_exists().map_err(|e| format!("cannot check Git's {name}: {e}"));
+    for (name, what) in [
+        ("rebase-merge", "rebase"), ("rebase-apply", "rebase"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert"),
+    ] {
+        if present(name)? {
+            return Err(format!("A Git {what} is in progress. Finish it (git {what} --continue) or give it up (git {what} --abort), then try again."))
+        }
+    }
+    if present("BISECT_START")? {
+        return Err("A Git bisect is in progress. End it with git bisect reset, then try again.".into())
+    }
+    if !present("MERGE_HEAD")? { return Ok(false) }
+    let merge = |why: &str| format!("A Git merge is in progress. {why}Finish it (git merge --continue) or give it up (git merge --abort), then try again.");
+    let unmerged = run_ro(cwd, &["ls-files", "--unmerged", "--", ":/"]).await;
+    if unmerged.code != 0 { return Err(merge("Git could not check the unmerged files. ")) }
+    if !unmerged.out.is_empty() { return Err(merge("Resolve the conflicts and stage the resolved files. ")) }
+    // Staging the markers clears the unmerged entries. Exit 2 also covers
+    // whitespace warnings configured by .gitattributes, which are not conflicts.
+    let check = run_ro_env(cwd, &["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--check", "HEAD", "--", ":/"], &[("LC_ALL", "C")]).await;
+    if !matches!(check.code, 0 | 2) { return Err(merge("Git could not check for conflict markers. ")) }
+    let mut files = Vec::new();
+    for line in check.out.lines() {
+        let Some((file, number)) = line.strip_suffix(": leftover conflict marker").and_then(|s| s.rsplit_once(':')) else { continue };
+        if number.parse::<usize>().is_ok() && !files.contains(&file) { files.push(file); }
+        if files.len() == 5 { break }
+    }
+    if !files.is_empty() {
+        return Err(merge(&format!("Remove conflict markers and stage the resolved files, including {}. ", files.join(", "))))
+    }
+    if !commit { return Err(merge("")) }
+    Ok(true)
+}
+
 async fn step_commit(cwd: &str, msg: &str) -> Result<String, String> {
     let msg = if msg.trim().is_empty() { "Update from Backplane" } else { msg };
     label("commit", with_safe_if_needed(cwd, async {
-        super::syncsafe::keep_out_of_git(&own_git_dir(cwd).await?);
+        let gd = own_git_dir(cwd).await?;
+        let merging = check_operation(cwd, &gd, true).await?;
+        super::syncsafe::keep_out_of_git(&gd);
         seq(run(cwd, &["add", "-A"]).await, false)?;
         let q = run(cwd, &["diff", "--no-ext-diff", "--no-textconv", "--cached", "--quiet"]).await;
-        if q.code == 0 { return Ok("commit: nothing to commit".into()) }
+        if !merging && q.code == 0 { return Ok("commit: nothing to commit".into()) }
         seq(run(cwd, &["commit", "-m", msg]).await, false).map_err(|e| no_identity(&e).map_or(e, |plain| format!("error: {plain}")))?;
         Ok(format!("commit: {}", seq(run(cwd, &["log", "-1", "--format=%h %s"]).await, false)?))
     }).await)
@@ -1299,9 +1394,16 @@ async fn step_pr(cwd: &str, title: &str, body: &str) -> Result<String, String> {
         drop(push_lock(cwd).await?); // behind the pushes before it; `gh` has no time limit, and no push waits for it
         let b = branch(cwd).await?;
         let args: Vec<&str> = if title.trim().is_empty() { vec!["pr", "create", "--fill", "--head", &b] } else { vec!["pr", "create", "--title", title, "--body", body, "--head", &b] };
-        let out = seq(plain(cwd, "gh", &args).await, false)?;
+        let r = plain(cwd, "gh", &args).await;
+        if r.code != 0 { if let Some(url) = open_already(&r.out) { return Ok(format!("pr: it was open already, with the title and text it has\npr: {url}")) } }
+        let out = seq(r, false)?;
         Ok(format!("pr: {}", last_line(&out)))
     }.await)
+}
+/// `gh pr create` for a branch that has its pull request: its address. An earlier press opened it, and its answer was lost with the hub.
+fn open_already(out: &str) -> Option<&str> {
+    let (_, after) = out.split_once("a pull request for branch ")?.1.split_once("already exists:")?;
+    after.split_whitespace().next().filter(|u| u.starts_with("https://") && u.contains("/pull/"))
 }
 async fn step_init(cwd: &str) -> Result<String, String> {
     let out = seq(proc("sh", &["-c", INIT], cwd, &[]).await, false)?;
@@ -1409,12 +1511,12 @@ mod tests {
         std::fs::write(format!("{d}/a.txt"), "one\n").unwrap(); g(d, &["add", "."]).await; g(d, &["commit", "-qm", "i"]).await;
         let gd = own_git_dir(d).await.unwrap(); let idx = format!("{gd}/backplane-{}.index", b64url("th")); let lock = format!("{idx}.lock");
         checkpoint_capture(d, "th", 0).await.unwrap();
-        let ours = || { let mut v: Vec<String> = std::fs::read_dir(&gd).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("backplane-")).collect(); v.sort(); v };
+        let ours = || { let mut v: Vec<String> = std::fs::read_dir(&gd).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("backplane-") && n != "backplane-undo-lock").collect(); v.sort(); v }; // (that one stays: removed, two hubs could each hold one)
         let plain = |n: &'static str| async move { let i = format!("{d}/.git/{n}"); std::fs::copy(format!("{d}/.git/index"), &i).unwrap(); run_idx(d, &i, &["add", "-A"]).await; run_idx(d, &i, &["write-tree"]).await.out.trim().to_string() };
         // held: its owner may still be at work, so it stays, and the snapshot and the revert are made beside it
         std::fs::write(&lock, "half").unwrap(); std::fs::write(format!("{d}/a.txt"), "two!\n").unwrap(); std::fs::write(format!("{d}/new"), "n").unwrap();
         assert_eq!(snapshot(d, "th").await.unwrap(), plain("p1").await);
-        assert_eq!(checkpoint_revert(d, "th", 0).await, ""); assert_eq!(std::fs::read_to_string(format!("{d}/a.txt")).unwrap(), "one\n"); assert!(!Path::new(&format!("{d}/new")).exists());
+        assert_eq!(crate::files::snapshot::plain(checkpoint_revert(d, "th", 0).await), ""); assert_eq!(std::fs::read_to_string(format!("{d}/a.txt")).unwrap(), "one\n"); assert!(!Path::new(&format!("{d}/new")).exists());
         assert_eq!(std::fs::read_to_string(&lock).unwrap(), "half", "left to its owner"); assert_eq!(ours().len(), 2, "nothing stays beside it: {:?}", ours());
         // old: it goes, with what killed hubs left beside it; another thread's and a name that is not ours stay
         let old = || std::fs::OpenOptions::new().write(true).open(&lock).unwrap().set_modified(std::time::SystemTime::now() - LOCK_LEFT - std::time::Duration::from_secs(5)).unwrap();
@@ -1422,9 +1524,20 @@ mod tests {
         for f in [format!("{idx}.77-1"), format!("{idx}.77-1.lock"), other.clone(), odd.clone()] { std::fs::write(f, "x").unwrap() } old();
         std::fs::write(format!("{d}/a.txt"), "three\n").unwrap(); assert_eq!(snapshot(d, "th").await.unwrap(), plain("p2").await);
         for f in [&other, &odd] { std::fs::remove_file(f).expect("not ours to remove") } assert_eq!(ours(), vec![format!("backplane-{}.index", b64url("th"))]);
-        std::fs::write(&lock, "half").unwrap(); old(); assert_eq!(checkpoint_revert(d, "th", 0).await, ""); assert_eq!(std::fs::read_to_string(format!("{d}/a.txt")).unwrap(), "one\n"); assert!(!Path::new(&lock).exists());
+        std::fs::write(&lock, "half").unwrap(); old(); assert_eq!(crate::files::snapshot::plain(checkpoint_revert(d, "th", 0).await), ""); assert_eq!(std::fs::read_to_string(format!("{d}/a.txt")).unwrap(), "one\n"); assert!(!Path::new(&lock).exists());
         // many at once of one thread: each gets its tree, none fails on another's lock
         let want = plain("p3").await; for r in futures_util::future::join_all((0..8).map(|_| snapshot(d, "th"))).await { assert_eq!(r.unwrap(), want) }
+    }
+    /// A split index is read name by name. A project in a folder of the repository: the file left out of the checkout at the top (`z`) was marked as the
+    /// folder's own of that name, so the checkpoint had no edit of that one, and the one at the top was taken for deleted.
+    #[tokio::test] async fn a_project_in_a_folder_keeps_its_edit_beside_a_file_left_out_at_the_top() {
+        let d = tmp("sub-skip"); let d: &str = &d; g(d, &["init", "-q", "-b", "main"]).await; g(d, &["config", "core.autocrlf", "false"]).await; std::fs::create_dir(format!("{d}/s")).unwrap();
+        for f in ["z", "s/z"] { std::fs::write(format!("{d}/{f}"), "one\n").unwrap() } g(d, &["add", "."]).await; g(d, &["commit", "-qm", "i"]).await;
+        for a in [&["update-index", "--skip-worktree", "z"][..], &["update-index", "--split-index"]] { assert_eq!(g(d, a).await.code, 0) } assert!(split_index_in(&own_git_dir(d).await.unwrap()));
+        std::fs::remove_file(format!("{d}/z")).unwrap(); std::fs::write(format!("{d}/s/z"), "edited\n").unwrap(); let sub = format!("{d}/s");
+        let at = checkpoint_capture(&sub, "th", 0).await.unwrap(); let has = |f: &'static str| { let at = at.trim().to_string(); async move { g(d, &["show", &format!("{at}:{f}")]).await.out } };
+        assert_eq!((has("s/z").await.as_str(), has("z").await.as_str()), ("edited\n", "one\n"));
+        std::fs::write(format!("{d}/s/z"), "later\n").unwrap(); assert_eq!(crate::files::snapshot::plain(checkpoint_revert(&sub, "th", 0).await), ""); assert_eq!(std::fs::read_to_string(format!("{d}/s/z")).unwrap(), "edited\n"); assert!(!Path::new(&format!("{d}/z")).exists());
     }
     #[tokio::test] async fn the_private_index_is_seeded_from_the_real_one_without_touching_it() {
         let d = tmp("seed"); g(&d, &["init", "-q"]).await; g(&d, &["config", "core.autocrlf", "false"]).await;
@@ -1463,7 +1576,7 @@ mod tests {
         let d01 = diff(&d, "th", "0", "1").await; assert!(d01.contains("+two"), "{d01}"); assert_eq!(diff(&d, "th", "1", "-1").await, "");
         assert!(status(&d).await.contains("## ")); // the real index was never touched: new.txt is untracked, a.txt unstaged
         assert!(status(&d).await.contains("?? new.txt") && status(&d).await.contains(" M a.txt"));
-        assert_eq!(checkpoint_revert(&d, "th", 0).await, ""); assert_eq!(std::fs::read_to_string(format!("{d}/a.txt")).unwrap(), "one\n"); assert!(!Path::new(&format!("{d}/new.txt")).exists());
+        assert_eq!(crate::files::snapshot::plain(checkpoint_revert(&d, "th", 0).await), ""); assert_eq!(std::fs::read_to_string(format!("{d}/a.txt")).unwrap(), "one\n"); assert!(!Path::new(&format!("{d}/new.txt")).exists());
         assert!(status(&d).await.lines().count() == 1, "HEAD and index unmoved: {}", status(&d).await);
         // a missing checkpoint is an empty diff; outside a repository git's error
         assert_eq!(diff(&d, "other", "0", "-1").await, "");
@@ -1583,7 +1696,7 @@ mod tests {
         let d01 = diff(&w, "th2", "0", "1").await; assert!(!d01.contains("deleted file") && !d01.contains("a.kicad_pcb"), "{d01}");
         assert!(g(&w, &["ls-files", "-t"]).await.out.contains("S a.kicad_pcb"), "the real index keeps its bit");
         // Revert thread in the worktree: the code goes back, the design file is not written into the worktree (it lives in the main checkout)
-        assert_eq!(checkpoint_revert(&w, "th", 0).await, "");
+        assert_eq!(crate::files::snapshot::plain(checkpoint_revert(&w, "th", 0).await), "");
         assert_eq!(std::fs::read_to_string(format!("{w}/code.py")).unwrap(), "one\n");
         assert!(!Path::new(&format!("{w}/a.kicad_pcb")).exists(), "no design file appears in the code worktree");
     }
@@ -1953,6 +2066,10 @@ mod tests {
             ("ssh: connect to host example.com port 22: Connection timed out\nfatal: Could not read from remote repository.", "could not be reached")] { assert!(no_answer(out).is_some_and(|s| s.contains(plain)), "{out}") }
         for out in ["! [rejected] main -> main (fetch first)", "remote: error: hook timed out", "git@example.com: Permission denied (publickey).", ""] { assert_eq!(no_answer(out), None, "{out}") }
     }
+    #[test] fn a_pull_request_that_is_open_already_is_the_answer_and_no_failure() {
+        assert_eq!(open_already("a pull request for branch \"fix/a\" into branch \"main\" already exists:\nhttps://example.invalid/o/r/pull/7\n"), Some("https://example.invalid/o/r/pull/7"));
+        for no in ["", "pull request create failed: GraphQL: No commits between main and fix/a (createPullRequest)", "a pull request for branch \"x\" into branch \"main\" already exists:", "error: label already exists: https://example.invalid/o/r/pull/7"] { assert_eq!(open_already(no), None, "{no}") }
+    }
     #[tokio::test] async fn stacked_actions_pr_probe() {
         let Ok(d) = std::env::var("BP_STACKED_PR_DIR") else { return };
         assert_eq!(act(&d, "create_pr", "", "", "").await, "pr: https://example.invalid/pr/7");
@@ -2067,14 +2184,14 @@ mod tests {
         let body = format!(
             "#!/bin/sh\n\
              echo x >> \"{cf}\"\n\
-             exec sleep 5\n",
+             exec sleep 30\n",
             cf = count_file.display()
         );
         crate::plat::tmp::exe(&script_path, body);
 
         let res = probe_git_cmd(
             &script_path.to_string_lossy(),
-            std::time::Duration::from_millis(500),
+            std::time::Duration::from_secs(3), // a busy Mac takes more than half a second to start a program it has not seen before
             true,
             true,
         ).await;
@@ -2098,7 +2215,7 @@ mod tests {
         let t = snapshot(&wt, "t2").await.unwrap(); assert!(!run_git(&r, &["ls-tree", "-r", "--name-only", &t]).contains(".x.kicad_mod"), "in a worktree");
         // going back to a checkpoint leaves the files of the write alone
         checkpoint_capture(&d, "t1", 0).await.unwrap(); std::fs::write(format!("{d}/a.txt"), "three").unwrap();
-        assert_eq!(checkpoint_revert(&d, "t1", 0).await, ""); assert_eq!(std::fs::read_to_string(format!("{d}/a.txt")).unwrap(), "two two"); assert_eq!(std::fs::read_to_string(format!("{d}/lib.pretty/.x.kicad_mod.bp-tmp-12-3")).unwrap(), "half");
+        assert_eq!(crate::files::snapshot::plain(checkpoint_revert(&d, "t1", 0).await), ""); assert_eq!(std::fs::read_to_string(format!("{d}/a.txt")).unwrap(), "two two"); assert_eq!(std::fs::read_to_string(format!("{d}/lib.pretty/.x.kicad_mod.bp-tmp-12-3")).unwrap(), "half");
     }
     #[tokio::test] async fn a_temp_file_of_a_write_under_way_is_in_no_commit_of_the_person() {
         use super::super::syncsafe::tests::{a_write_under_way, git as run_git, holds_no_temps, EVERYWHERE};
@@ -2148,5 +2265,37 @@ mod tests {
         let d = crate::plat::tmp::dir("git-temps-init"); for f in ["a.txt", ".a.txt.bp-tmp-12-3", "notes.bp-tmp-x"] { std::fs::write(d.join(f), "x").unwrap() }
         let o = std::process::Command::new("sh").args(["-c", INIT]).current_dir(&*d).envs([("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@t"), ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@t")]).output().unwrap(); assert!(o.status.success(), "{o:?}");
         assert_eq!(super::super::syncsafe::tests::git(&d, &["ls-tree", "--name-only", "HEAD"]), "a.txt\nnotes.bp-tmp-x\n");
+    }
+}
+
+#[tokio::test]
+async fn r113_large_diff_lines_use_only_the_existing_display_budget() {
+    for size in [1, Cap::PER - 12, Cap::PER - 1, Cap::PER, Cap::PER + 1, 30_000_000] {
+        let mut raw = b"diff --git a/one b/one\n@@ -1 +1 @@\n+".to_vec();
+        raw.resize(raw.len() + size, b'x');
+        raw.extend_from_slice(b"\n-old\ndiff --git a/two b/two\n@@ -1 +1 @@\n-a\n+b");
+        let mut expected = Cap::default();
+        for line in raw.split(|b| *b == b'\n') { expected.line(line); }
+        let mut got = Cap::default();
+        let mut buf = Vec::new();
+        got.read(tokio::io::BufReader::with_capacity(4093, raw.as_slice()), &mut buf).await;
+        assert_eq!(got.end(), expected.end());
+        assert!(buf.capacity() <= 2 * Cap::PER, "line buffer grew to {}", buf.capacity());
+    }
+}
+
+#[test]
+fn r126_discovery_old_git_echoes_unrecognized_options() {
+    let root = crate::plat::tmp::dir("legacy-git");
+    let sub = root.join("sub");
+    let own = root.join(".git");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::create_dir(&own).unwrap();
+    for format in ["sha1", "--show-object-format"] {
+        let reply = format!("{}\n../\n--path-format=absolute\n../.git\n{}\n{format}\n", root.display(), own.display());
+        let dirs = dirs_read(sub.to_str().unwrap(), &reply).unwrap();
+        assert_eq!(Path::new(&dirs.git_dir), own);
+        assert_eq!(std::fs::canonicalize(dirs.common).unwrap(), std::fs::canonicalize(&own).unwrap());
+        assert_eq!(dirs.object_format, "sha1");
     }
 }

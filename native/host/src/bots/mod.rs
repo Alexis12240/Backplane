@@ -3,6 +3,7 @@
 //! changes and outs; here a request commits the same events through `Hub::commit_many`, then performs the outs.
 //! A message into a bot's thread goes through `Inbox` (the agents module's `deliver`).
 pub mod action;
+pub mod adopt;
 pub mod api;
 #[cfg(test)] pub mod authz;
 pub mod cat;
@@ -26,6 +27,7 @@ pub mod gate;
 pub mod swarm;
 pub mod mesh;
 pub mod ledger;
+pub mod own;
 pub mod plane;
 mod memory;
 mod missed;
@@ -43,7 +45,7 @@ pub(crate) mod ubsync;
 mod waking;
 pub mod world;
 pub mod xswarm;
-pub use api::{bot_view_from, room_page, view_meta as view_bots_meta};
+pub use api::{bot_view_from, room_page, room_page_deferred, view_meta as view_bots_meta, DeferredRoomPosts};
 #[cfg(test)]
 pub use api::{page as bot_page, page_from as bot_page_from};
 pub use rpc::Bots;
@@ -56,4 +58,4 @@ use std::sync::Arc;
 
 /// Start the lane: registers the `bots.*` requests. Called once after `Agents::start` (main.rs seam, asked of core).
 pub async fn start(hub: Arc<Hub>, agents: Arc<Agents>) -> Arc<Bots> { Bots::start(hub, agents).await }
-#[cfg(test)] pub(crate) use tests::start_recording;
+#[cfg(test)] pub(crate) use tests::{start_recording, start_shut};

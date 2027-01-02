@@ -698,6 +698,10 @@ fn catalog(overrides: &Map) -> Vec<Value> {
                 "Detach viewer",
                 "Move the design into a separate window or dock it",
             ),
+            "editor-window" => (
+                "Editor window",
+                "Open the schematic or the board in its own window, or dock it",
+            ),
             "perf" => (
                 "Performance overlay",
                 "Inspect render times and recent activity",
@@ -1096,6 +1100,10 @@ async fn request(hub: &Arc<Hub>, write: bool, p: &Value) -> Result<Value> {
         }
         if !changed && edits.is_empty() && reset.is_none() {
             return Err("Shortcut unavailable".into());
+        }
+        // whether it could be written, and nothing more (a settings proposal, before the person sees it)
+        if p["check"] == true {
+            return Ok(json!({"checked":true}));
         }
         for a in &adapters {
             if let Some(next) = edits.get(a.name()) {

@@ -1,6 +1,7 @@
 import type { EntryItem } from "./chat";
 import type { PendingAttachment } from "./composer";
 import type { SentOnce } from "./sent-once";
+import { PermissionChangeFailedError } from "./model-picker-model";
 import { HubRpcError } from "./ws";
 
 export interface SendVideoAttachment {
@@ -29,6 +30,10 @@ export interface OutgoingMessage {
   readonly videos: SendVideoAttachment[];
   /** Its bubble; `localState` says how far it is: "uploading" can be taken back, "sending" is with the hub, "failed" waits for the person. */
   readonly entry: EntryItem;
+  /** Bytes on their way or there, for each of `videos`. */
+  went?: number[];
+  /** The share its bubble shows, in percent: what has to go again does not count down. */
+  shown?: number;
   stop: AbortController;
   /** Settles when it is sent, has failed or is taken back: the next message with pictures of its thread goes after it. */
   over: Promise<void>;
@@ -58,6 +63,8 @@ export class Outgoing {
       return entry ? [{ m, entry }] : [];
     });
   }
+  /** Whether a message with files is on its way. They are in this page only until it is sent. */
+  carries(): boolean { return this.items.some((m) => m.entry.localState !== "failed" && m.attachments.length + m.videos.length > 0); }
   /** The messages these pictures belong to. */
   with(a: PendingAttachment): OutgoingMessage[] { return this.items.filter((m) => m.attachments.includes(a)); }
 }
@@ -86,7 +93,10 @@ export interface SendMessageContext {
   }): void;
   upsertEntry(entry: EntryItem): void;
   removeEntry(id: string): void;
-  uploadAttachedFile(threadId: string, file: File, name?: string, signal?: AbortSignal): Promise<{ name: string; path: string }>;
+  /** With `signal` a broken line is tried again until that is aborted. */
+  uploadAttachedFile(threadId: string, file: File, name?: string, signal?: AbortSignal, moved?: (bytes: number) => void): Promise<{ name: string; path: string }>;
+  /** More of the message's files is on its way: its bubble says how far. */
+  progress?(m: OutgoingMessage): void;
   /** The pictures of a message, once they are ready to be named or carried. `gone`: the hub said it does not have them. */
   pictures(m: OutgoingMessage, gone: boolean): WirePicture[] | Promise<WirePicture[]>;
   /** Waits until there is a connection to try again on. False: this hub is not asked twice, the error is the person's. */
@@ -108,8 +118,14 @@ function partIds(pictures: PendingAttachment[], files: SendVideoAttachment[]): A
 }
 
 /** What the box held: its pictures, then its files. */
-function parts(m: OutgoingMessage): PendingAttachment[] {
+export function parts(m: Pick<OutgoingMessage, "attachments" | "videos">): PendingAttachment[] {
   return [...m.attachments, ...m.videos.map((v) => ({ ...v, data: "" }))];
+}
+
+/** The words, then a line for each file that went up. */
+export function withFiles(text: string, files: ReadonlyArray<{ path: string }>): string {
+  if (!files.length) return text;
+  return `${text.trim() ? `${text}\n\n` : ""}${files.map((u) => `[attachment: ${u.path}]`).join("\n")}`;
 }
 
 function revoke(ctx: SendMessageContext, m: OutgoingMessage): void {
@@ -171,21 +187,21 @@ function show(ctx: SendMessageContext, m: OutgoingMessage, state: EntryItem["loc
 
 async function deliver(ctx: SendMessageContext, m: OutgoingMessage, before?: Promise<void>): Promise<void> {
   const gen = ctx.getThreadGen(), { signal } = m.stop;
+  const went = m.went = m.videos.map(() => 0);
+  m.shown = 0;
   const ready = !m.videos.length && !before ? ctx.pictures(m, false) : null;
   show(ctx, m, Array.isArray(ready) ? "sending" : "uploading");
   try {
     if (before) await before;
     const uploaded: Array<{ name: string; path: string }> = [];
-    for (const v of m.videos) {
+    for (const [i, v] of m.videos.entries()) {
       if (signal.aborted) return;
-      uploaded.push(await ctx.uploadAttachedFile(m.thread, v.file, v.name, signal));
+      uploaded.push(await ctx.uploadAttachedFile(m.thread, v.file, v.name, signal, (n) => { went[i] = Math.min(n, v.file.size); ctx.progress?.(m); }));
+      went[i] = v.file.size;
     }
-    const trimmed = m.text.trimEnd();
     const params: Record<string, unknown> = {
       thread: m.thread,
-      text: uploaded.length > 0
-        ? `${trimmed}${trimmed ? "\n\n" : ""}${uploaded.map((u) => `[attachment: ${u.path}]`).join("\n")}`
-        : m.text,
+      text: withFiles(m.text, uploaded),
       clientId: m.clientId,
     };
     if (m.reply) params.replyTo = { id: m.reply.id, text: m.reply.text };
@@ -199,6 +215,7 @@ async function deliver(ctx: SendMessageContext, m: OutgoingMessage, before?: Pro
         res = await ctx.rpc<{ entry?: EntryItem }>("message.send", params);
       } catch (e) {
         if (ctx.sent.stands(m.clientId)) break;
+        if (e instanceof PermissionChangeFailedError) throw e;
         // the pictures waited longer than the hub keeps them: once more, a few times at most
         if (e instanceof HubRpcError ? e.code !== "attachment.gone" || ++gone > 3 : false) throw e;
         show(ctx, m, "uploading");

@@ -34,7 +34,11 @@
 
 ## Instalación
 
-### macOS (Apple silicon) y Linux
+### macOS (Apple silicon)
+
+Descarga [`backplane-v<version>-darwin-arm64.dmg`](https://github.com/BackplaneWorks/Backplane/releases/latest), ábrelo y arrastra **Backplane** a **Aplicaciones**. Expulsa la imagen de disco y abre **Backplane** desde Aplicaciones.
+
+### Linux e instalación opcional por terminal en macOS
 
 ```sh
 { curl -fsSL https://github.com/BackplaneWorks/Backplane/releases/latest/download/install.sh 2>/dev/null || wget -qO- https://github.com/BackplaneWorks/Backplane/releases/latest/download/install.sh; } | sh
@@ -49,20 +53,20 @@ Después, inicia Backplane:
 | Plataforma | Requisitos | Instalación |
 | --- | --- | --- |
 | **Linux** (`x64`, `arm64`) | Linux con glibc | Comando de arriba, o descomprime [`backplane-v*-linux-<arch>-native.tar.gz`](https://github.com/BackplaneWorks/Backplane/releases/latest) tal cual |
-| **macOS** (`arm64`) | Apple silicon (M1+), macOS 13+ (KiCad: 15+) | Comando de arriba, o [`backplane-v*-darwin-arm64-native.tar.gz`](https://github.com/BackplaneWorks/Backplane/releases/latest) |
-| **Windows** (`x64`, experimental) | Windows 10/11 + Git for Windows | Extrae [`backplane-v*-windows-x64-native.zip`](https://github.com/BackplaneWorks/Backplane/releases/latest) completo y ejecuta `backplane-gpui.exe` |
+| **macOS** (`arm64`) | Apple silicon (M1+), macOS 13+ (KiCad: 15+) | [`backplane-v<version>-darwin-arm64.dmg`](https://github.com/BackplaneWorks/Backplane/releases/latest) |
+| **Windows** (`x64`, experimental) | Windows 10/11 + Git for Windows | Descarga [`Backplane-Setup.exe`](https://github.com/BackplaneWorks/Backplane/releases/latest) y ábrelo (0.17.5 y anteriores: extrae `backplane-v*-windows-x64-native.zip` completo y ejecuta `backplane-gpui.exe`) |
 | **Android** | Dispositivo Android | Instala [`backplane-v*-android.apk`](https://github.com/BackplaneWorks/Backplane/releases/latest) y vincula desde **Ajustes → Dispositivos** |
 | **iOS** | Xcode (compilación desde fuente) | Compila desde el código fuente ([guía de iOS](docs/ios-build.md)); TestFlight público pendiente de revisión en App Store |
 
-**Primera ejecución:** El asistente inicial detecta las CLIs de agentes instaladas (o te permite instalar/conectar una), descarga automáticamente **Backplane KiCad** y ofrece instalación en un clic para **SolidCraft** (`v0.77.0`) y **FreeCAD** (también disponibles en **Ajustes → CAD**). Al arrancar por primera vez muestra un aviso claro sobre conteos de uso anónimos; vienen activados por defecto y pueden desactivarse en **Ajustes** ([telemetría](docs/telemetry.md)).
+**Primera ejecución:** El asistente inicial detecta las CLIs de agentes instaladas (o te permite instalar/conectar una), descarga automáticamente **Backplane KiCad** y ofrece instalación en un clic para **SolidCraft** (`v0.79.0`) y **FreeCAD** (también disponibles en **Ajustes → Editores**). Si la opción está disponible, se comparten recuentos de uso anónimos de forma predeterminada. Para desactivarla durante la configuración, elige **Más opciones → Compartir uso anónimo → Desactivado**. Después, ve a **Ajustes → Acerca de → Privacidad** ([telemetría](docs/telemetry.md)).
 
 <details>
 <summary>Notas por plataforma: Gatekeeper y permisos en macOS, instalación en Windows, servidor sin escritorio, desinstalación</summary>
 
 - **macOS (solo Apple silicon — los Mac con Intel no son compatibles):**
-  - Las compilaciones tienen firma ad hoc (aún sin notarización). Instalar con el comando de una línea abre directamente sin cuarentena. Si descargaste un archivo desde el navegador y macOS lo bloquea, haz clic derecho → **Abrir** → **Abrir** (o en macOS 15+, **Configuración del Sistema → Privacidad y seguridad → Abrir de todos modos**).
+  - Mientras Apple revisa la inscripción de la organización para Developer ID, las compilaciones llevan firma ad hoc y aún no están notarizadas. Si Gatekeeper bloquea una descarga de confianza, intenta abrir Backplane una vez y ve a **Configuración del Sistema → Privacidad y seguridad → Abrir de todos modos**.
   - La primera vez que accede a Documentos, Escritorio o Descargas, macOS pide permiso para **Backplane**. Si lo rechazaste, vuelve a activarlo en **Configuración del Sistema → Privacidad y seguridad → Archivos y carpetas**.
-- **Windows:** Ejecutar `backplane-gpui.exe` (`backplane.exe` es el guardián del hub) ofrece en el primer arranque instalarlo en `%LOCALAPPDATA%\Backplane` con acceso en el menú Inicio y actualizaciones automáticas. Windows SmartScreen puede mostrar una advertencia la primera vez porque las compilaciones aún no llevan firma Authenticode.
+- **Windows:** `Backplane-Setup.exe` instala para tu usuario (sin administrador) en `%LOCALAPPDATA%\Backplane`, con acceso en el menú Inicio y actualizaciones automáticas, y abre Backplane. Windows SmartScreen puede mostrar una advertencia la primera vez porque las compilaciones aún no llevan firma Authenticode: **Más información → Ejecutar de todas formas**. Se desinstala desde **Configuración → Aplicaciones** de Windows.
 - **Instalación sin escritorio / servidor (Linux y macOS):** Ejecuta el instalador con `BACKPLANE_NO_DESKTOP_APP=1` para instalar e iniciar solo el hub bajo el guardián.
 - **Vincular teléfonos o navegadores remotos:** Abre **Ajustes → Dispositivos → Añadir un dispositivo** para obtener un enlace de vinculación, código QR o código corto.
 - **Guía completa y desinstalación:** Consulta [docs/install.es.md](docs/install.es.md) (incluye [macOS](docs/install.es.md#macos-apple-silicon), [Windows](docs/install.es.md#windows-x64-experimental) y compilaciones nocturnas).
@@ -85,8 +89,8 @@ Después, inicia Backplane:
 Los visores se actualizan en vivo a medida que tu agente edita el diseño.
 
 - **Board, Schematic y 3D.** Esquemáticos jerárquicos, orden y nombres de capas de KiCad, *cross-probing* en vista dividida y rastreo de redes por color a lo largo del historial.
-- **KiCad Blood.** Backplane KiCad es la opción predeterminada. Para probar el editor integrado experimental, elige **Ajustes → Laboratorio → KiCad Blood → Instalar** y confirma. Se instala junto a la versión normal. Para volver a ella, elige **Volver a** en la misma sección.
-- **Mech (SolidCraft y FreeCAD).** **SolidCraft** embebido en escritorio para CAD paramétrico (instalación en un clic de `v0.77.0` en el asistente o en **Ajustes → CAD**) y visualización STEP/GLB en escritorio, web y teléfonos con `backplane-step2glb`. Los agentes crean y editan piezas `.sc`/`.solidcraft` mediante herramientas MCP `solidcraft_*` (o scripts de FreeCAD para `.FCStd`). Las carpetas solo mecánicas no necesitan proyecto de KiCad — consulta la [guía rápida mecánica](docs/mechanical.es.md).
+- **Backplane-eCAD.** Backplane KiCad es la opción predeterminada. Para probar el editor integrado experimental (nacido como un port del motor de placas y esquemáticos de KiCad a Blood, compatible con archivos de KiCad), elige **Ajustes → Laboratorio → Backplane-eCAD → Instalar** y confirma. Se instala junto a la versión normal. Para volver a ella, elige **Volver a** en la misma sección.
+- **Mech (SolidCraft y FreeCAD).** **SolidCraft** embebido en escritorio para CAD paramétrico (instalación en un clic de `v0.79.0` en el asistente o en **Ajustes → Editores**) y visualización STEP/GLB en escritorio, web y teléfonos con `backplane-step2glb`. Los agentes crean y editan piezas `.sc`/`.solidcraft` mediante herramientas MCP `solidcraft_*` (o scripts de FreeCAD para `.FCStd`). Las carpetas solo mecánicas no necesitan proyecto de KiCad — consulta la [guía rápida mecánica](docs/mechanical.es.md).
 - **Historial y revisión.** Compara revisiones por hoja y capa, fija comentarios en placa o esquemático, ejecuta comprobaciones de BOM/ERC/DRC y verifica Gerbers contra la netlist desde la pestaña **Review**.
 - **Skills.** Incluye las skills de KiCad de [KiStack](https://github.com/BackplaneWorks/kistack) para esquemáticos, layout, huellas (*footprints*), BOM y exportaciones de fabricación.
 - **Pedidos.** Cuando un diseño tiene archivo fab, **Buy it** abre un hilo que comprueba stock y preparación para fabricación y obtiene una cotización. Consulta [pedidos](docs/order.md).
@@ -186,11 +190,11 @@ Se agradecen *issues* y *pull requests*.
 - **Requisitos:** **Rust** (`native/host`, `native/gpui`, `native/guard`, `native/voice`), **Bun** (cliente web `web/` y `tools/browser`), y opcionalmente **C++ / OpenCascade** (`native/step2glb`) o **Xcode / Android SDK** (`mobile/`).
 - **Por dónde empezar:** Consulta [`AGENTS.md`](AGENTS.md) para el mapa del repositorio, los comandos de compilación/pruebas y las convenciones. Mira [desarrollo en paralelo](docs/SIDE-BY-SIDE.md), [recarga de desarrollo](docs/DEV-RELOAD.md) y la [guía móvil](mobile/README.md) para los flujos locales.
 
-- **KiCad Blood**, el editor experimental de KiCad, es una dependencia de Cargo alojada en [Git](https://github.com/BackplaneWorks/kicad-blood). Sin acceso al repositorio, compila el cliente desde `native/gpui` con `../../scripts/cargo-q build --locked --no-default-features --config no-blood/config.toml`.
+- **Backplane-eCAD**, el editor integrado compatible con KiCad, es una dependencia de Cargo alojada en [Git](https://github.com/BackplaneWorks/Backplane-eCAD). Sin acceso al repositorio, compila el cliente desde `native/gpui` con `../../scripts/cargo-q build --locked --no-default-features --config no-blood/config.toml`.
 
 ## Licencia
 
-MIT. Consulta [LICENSE](LICENSE). El [fork de KiCad](https://github.com/BackplaneWorks/Backplane_KiCad) conserva la licencia de KiCad. KiCad Blood se distribuye bajo [GPL-3.0-or-later](deploy/licenses/kicad-blood/LICENSE). El conversor STEP (`native/step2glb`) enlaza Open CASCADE Technology (LGPL-2.1 con la excepción de Open CASCADE); consulta las [licencias de terceros](deploy/licenses/step2glb/NOTICE.md).
+MIT. Consulta [LICENSE](LICENSE). El [fork de KiCad](https://github.com/BackplaneWorks/Backplane_KiCad) conserva la licencia de KiCad. Backplane-eCAD se distribuye bajo [GPL-3.0-or-later](deploy/licenses/kicad-blood/LICENSE). El conversor STEP (`native/step2glb`) enlaza Open CASCADE Technology (LGPL-2.1 con la excepción de Open CASCADE); consulta las [licencias de terceros](deploy/licenses/step2glb/NOTICE.md).
 
 <p align="center">
   <img src="docs/media/readme/cad/cats-footer-200.png" alt="Tres gatos de Backplane" width="216" height="72">

@@ -1,6 +1,6 @@
 //! The few places where the window hands control to the screens: all of Backplane's screen-specific
 //! methods live here so main.rs keeps one call at each seam.
-use super::{asks, attach::{self, DEFAULT_CAP}, composer::ComposerEvent, history, place, timeline};
+use super::{attach::{self, DEFAULT_CAP}, composer::ComposerEvent, history, place, timeline};
 use crate::{hub::Command, Backplane};
 use gpui::*;
 use serde_json::Value;
@@ -39,6 +39,13 @@ pub fn effective_popup_skills<'a>(
         return thread["skills"].as_array().map(Vec::as_slice);
     }
     None
+}
+
+/// The last `composer.popup` answer, kept on screen while the one for the text now in the box is on its way (`asked`: the newest request): a command's
+/// rows and its parameter hint change in place instead of going away and coming back at each key. It is drawn only: nothing is picked from it.
+pub fn held_popup<'a>(fast: Option<&'a super::PopupFast>, box_th: &str, text: &str, caret: usize, asked: u64) -> Option<&'a super::PopupFast> {
+    let slash = |t: &str| t.trim_start().starts_with('/');
+    fast.filter(|f| f.seq < asked && f.thread == box_th && slash(text) && slash(&f.draft) && !(f.draft == text && f.caret == caret))
 }
 
 /// Apply a hub edit only to the draft it was computed for. The replacement
@@ -88,12 +95,30 @@ impl Backplane {
             cx.notify();
             return
         }
-        let cap = self.data["thread"]["cap"].as_u64().unwrap_or(DEFAULT_CAP);
+        if self.hold_file(event) { return }
         let to = box_thread(&self.selected, self.project_page.is_some()).to_string();
+        self.attach_to(&to, event, cx);
+    }
+    pub(super) fn attach_to(&mut self, to: &str, event: &ComposerEvent, cx: &mut Context<Self>) {
+        let cap = self.data["thread"]["cap"].as_u64().unwrap_or(DEFAULT_CAP);
         // on a page, its own line by the box says why (it goes with the page), not the window's error line, which stayed after it
         let editor = self.input.read(cx).editor();
-        if let Err(e) = self.screens.attacher.event(&self.tx, &self.screens.images, &to, cap, event, editor.text(), editor.head()) { if self.project_page.is_some() { self.screens.projects.refused = e; } else { self.error = e; } }
+        if let Err(e) = self.screens.attacher.event(&self.tx, &self.screens.images, to, cap, event, editor.text(), editor.head()) { if self.project_page.is_some() { self.screens.projects.refused = e; } else { self.error = e; } }
         cx.notify();
+    }
+    /// Which files did not get to the thread or room on show, and why, on the error line. False: there is nothing to say.
+    pub(crate) fn say_lost(&mut self) -> bool {
+        let on = match attach::room_target(&self.data["bot"]) {
+            Some(room) => room,
+            None if self.project_page.is_some() || self.selected.is_empty() => return false,
+            None => attach::raw_id(&self.selected).to_string(),
+        };
+        let a = &mut self.screens.attacher;
+        let Some(line) = a.take_lost(&on) else { return false };
+        self.error = if !a.said.is_empty() && self.error == a.said { format!("{} \u{b7} {line}", self.error) } else { line }; // i18n-ok: a join
+        a.said = self.error.clone();
+        self.ui_epoch += 1;
+        true
     }
     pub(super) fn remove_images(&mut self, numbers: &[usize], cx: &mut Context<Self>) {
         if attach::room_target(&self.data["bot"]).is_some() {
@@ -197,7 +222,15 @@ impl Backplane {
         }
         removing.retain(|p| listed.contains(p));
     }
+    /// The thread on show is on a linked machine and takes no files: said before a file is looked for or a drawing made.
+    pub(crate) fn files_stay(&mut self, pictures: bool, cx: &mut Context<Self>) -> bool {
+        if self.project_page.is_some() || attach::room_target(&self.data["bot"]).is_some() { return false }
+        let Some(why) = attach::elsewhere(&self.selected, pictures) else { return false };
+        self.error = why; self.ui_epoch += 1; cx.notify();
+        true
+    }
     pub(crate) fn pick_files(&mut self, cx: &mut Context<Self>) {
+        if self.files_stay(false, cx) { return }
         // test hook: BACKPLANE_GPUI_PICK_FILES=<path>:<path> stands in for the system file dialog (a private display has no portal)
         if let Some(v) = std::env::var_os("BACKPLANE_GPUI_PICK_FILES") { let paths: Vec<std::path::PathBuf> = std::env::split_paths(&v).filter(|p| !p.as_os_str().is_empty()).collect(); self.attach_event(&ComposerEvent::Files(paths), cx); return; }
         let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: None });
@@ -284,7 +317,7 @@ impl Backplane {
             self.screens.popup_seq = self.screens.popup_seq.wrapping_add(1);
             let seq = self.screens.popup_seq;
             let to = box_thread(&self.selected, self.project_page.is_some()).to_string();
-            let _ = self.tx.try_send(Command::Rpc(
+            if self.tx.try_send(Command::Rpc(
                 "composer.popup".into(),
                 super::settings::Secret(serde_json::json!({
                     "thread": to,
@@ -293,7 +326,10 @@ impl Backplane {
                     "seq": seq,
                 })),
                 "composer-popup",
-            ));
+            )).is_err() {
+                // No answer will replace the held rows. Let the regular draft view take over.
+                self.screens.popup_fast = None;
+            }
             self.screens.pending_draft = Some((text, caret));
             if !self.screens.draft_timer {
                 self.screens.draft_timer = true;
@@ -330,7 +366,7 @@ impl Backplane {
         if !self.input.read(cx).content.trim().is_empty() { return }
         let Some(words) = self.drafts.remove(super::drafts::LIST) else { return };
         self.leave_refused_list(cx); // the box is not the refused thread's any more
-        self.screens.drafts.set(super::drafts::LIST, "");
+        self.screens.drafts.list_taken(&words);
         self.screens.drafts.kick();
         self.screens.last_caret = words.len();
         self.input.update(cx, |i, cx| i.set(words, cx));
@@ -343,10 +379,38 @@ impl Backplane {
         let sent = super::projects::take_back(&mut self.screens.projects.first_send);
         if sent.is_some() { self.arm_new = None; }
         for words in [sent.filter(|t| *t != text), Some(text)].into_iter().flatten() {
-            let Some(all) = super::drafts::list_words(&self.drafts, &words) else { continue };
-            self.screens.drafts.set(super::drafts::LIST, &all);
-            self.drafts.insert(super::drafts::LIST.into(), all);
+            self.list_words_wait(&words);
         }
+    }
+    /// The person goes from the list to a thread or a project's page: the words in the box have no thread and wait for the list. Not a refused thread's (they
+    /// are under it), and not those of a Send whose chat is still being made: they go to that chat.
+    pub(crate) fn leave_list(&mut self, cx: &App) {
+        if self.leave_refused_list(cx).is_some() || !self.selected.is_empty() { return }
+        let words = self.input.read(cx).content.to_string();
+        if self.screens.projects.first_send.as_ref().is_none_or(|(_, sent, _)| *sent != words) { self.list_words_wait(&words); }
+    }
+    /// Words of the list, kept under its name until it is on show again.
+    pub(crate) fn list_words_wait(&mut self, words: &str) {
+        let Some(all) = super::drafts::list_words(&self.drafts, words) else { return };
+        self.screens.drafts.list_put(words);
+        self.drafts.insert(super::drafts::LIST.into(), all);
+    }
+    /// Every text not sent yet, written before this program ends: the threads' drafts, the rooms', and the words typed on the list, which are nowhere
+    /// but in the box (an update restarts the window by itself, and they were gone).
+    pub(crate) fn texts_put_away(&mut self, cx: &App) {
+        self.list_words_stay(cx); // (put away already: not a second time)
+        self.keep_list_words(cx);
+        super::asks::save_boxes(self, cx);
+        self.screens.drafts.flush();
+        self.screens.unsent.flush(); self.screens.unsent_rooms.flush();
+    }
+    /// The program did not end after all: the list's words are still in the box, so they are saved no more and do not come a second time.
+    pub(crate) fn list_words_stay(&mut self, cx: &App) {
+        let words = self.input.read(cx).content.to_string();
+        if self.drafts.get(super::drafts::LIST) != Some(&words) { return }
+        self.drafts.remove(super::drafts::LIST);
+        self.screens.drafts.list_taken(&words);
+        self.screens.drafts.kick();
     }
     /// The uploads the hub lists above the box of the room on screen are over, and its box can post again. False: no room is shown.
     fn room_pictures(&mut self) -> bool {
@@ -354,12 +418,13 @@ impl Backplane {
         let paths = attach::pictures(&self.data["bot"]);
         self.screens.attacher.show(&room);
         self.screens.attacher.previews.reconcile(&room, &paths);
+        self.say_lost();
         for b in self.screens.attacher.batches.iter().filter(|b| b.thread == room) {
             b.paths.lock().unwrap().retain(|p| !paths.contains(p));
         }
         true
     }
-    /// A picture arrived: startup restores its saved draft, and a hub-driven thread/bot switch swaps the composer's draft; open asks get their boxes.
+    /// A picture arrived: startup restores its saved draft, and a hub-driven thread/bot switch swaps the composer's draft.
     pub(crate) fn picture_arrived(&mut self, selected: &str, cx: &mut Context<Self>) {
         // every picture names the thread on screen, so an upload that ends later is reported only if it is still the one shown (a bot's chat is opened by its row, which never goes through thread_switch)
         if !self.room_pictures() && !selected.is_empty() { self.screens.attacher.show(selected); }
@@ -384,6 +449,11 @@ impl Backplane {
             self.screens.popup_fast = None;
             self.input.update(cx, |i, cx| i.set(next, cx));
         }
+        // Pictures are acknowledged below, at the point their tokens are inserted.
+        for b in self.screens.attacher.batches.iter().filter(|b| b.thread == attach::raw_id(selected)) {
+            b.paths.lock().unwrap().retain(|p| attach::is_image(p) || !self.data["thread"]["attaching"]
+                .as_array().into_iter().flatten().any(|a| a["path"] == p.as_str()));
+        }
         self.sync_removed();
         if self.project_page.is_none() {
             let paths = attach::pictures(&self.data["thread"]);
@@ -394,7 +464,7 @@ impl Backplane {
         }
         self.place_restore(selected);
         super::viewer::sync_shelf(self);
-        asks::sync(self, cx);
+        super::viewer::sync_asked(self, selected, cx);
         super::order::sync(self, cx);
         self.apply_pending_notify_target(selected, cx);
     }
@@ -424,6 +494,9 @@ impl Backplane {
     }
     /// The rows on screen are another thread's: the list starts over, at the end or at the place this thread was left.
     pub(crate) fn timeline_show(&mut self, raw: &str) {
+        self.timeline_start(raw, self.screens.offsets.get(raw).cloned());
+    }
+    fn timeline_start(&mut self, raw: &str, place: Option<place::RowPlace>) {
         let tid = crate::string(&self.data["thread"], "id");
         let thread_key = if tid.is_empty() { raw } else { tid.as_str() };
         if self.data["thread"]["loading"] != true {
@@ -436,7 +509,7 @@ impl Backplane {
         self.screens.paging_cursor = None;
         self.screens.paging_error = None;
         self.screens.paging_slow_armed = false;
-        self.screens.seeking = history::begin_return(&mut self.screens.pages_read, self.screens.offsets.get(raw));
+        self.screens.seeking = history::begin_return(&mut self.screens.pages_read, place.as_ref());
         // another thread on show: the find bar of the last one shuts with its mark (a find opening this one keeps its own)
         if raw != self.screens.find.thread { let f = &mut self.screens.find; f.open = false; f.mark.clear(); f.going = None; }
         self.find_landed();
@@ -451,13 +524,25 @@ impl Backplane {
             self.screens.seeking = None;
         }
     }
-    /// The words of the popup rows the hub offers now (none while it offers none).
+    /// `held_popup` for this window; none while the hub is away, when no answer is coming.
+    pub(crate) fn popup_held(&self, box_th: &str, text: &str, caret: usize) -> Option<&super::PopupFast> {
+        held_popup(self.screens.popup_fast.as_ref(), box_th, text, caret, self.screens.popup_seq).filter(|_| self.status == "Connected")
+    }
+    /// The rows on screen are the last text's (`popup_held`): not to be picked from.
+    pub(crate) fn popup_waits(&self, cx: &App) -> bool {
+        let input = self.input.read(cx);
+        self.popup_held(box_thread(&self.selected, self.project_page.is_some()), input.content.as_ref(), input.editor().head()).is_some()
+    }
+    /// The words of the popup rows on screen (none while it offers none).
     pub(crate) fn popup_rows(&self, cx: &App) -> Vec<String> {
         if self.screens.popup_shut { return vec![]; }
         let box_th = box_thread(&self.selected, self.project_page.is_some());
         let input = self.input.read(cx);
-        let rows = effective_popup_skills(&self.data["thread"], self.screens.popup_fast.as_ref(),
-            box_th, input.content.as_ref(), input.editor().head()).unwrap_or_default();
+        let (text, caret) = (input.content.as_ref(), input.editor().head());
+        let rows = match self.popup_held(box_th, text, caret) {
+            Some(f) => f.rows.as_slice(),
+            None => effective_popup_skills(&self.data["thread"], self.screens.popup_fast.as_ref(), box_th, text, caret).unwrap_or_default(),
+        };
         rows.iter().map(|s| s.get("word").or_else(|| s.get("name")).and_then(Value::as_str).unwrap_or("").to_string()).filter(|w| !w.is_empty()).collect()
     }
     /// Choose the highlighted row: the hub puts its word where the one being typed is.
@@ -485,6 +570,7 @@ impl Backplane {
         true
     }
     pub(crate) fn pick_word(&mut self, word:String, cx:&mut Context<Self>) {
+        if self.popup_waits(cx) { return }
         self.screens.popup_off = None;
         let input = self.input.read(cx);
         let text = input.content.as_ref();
@@ -499,8 +585,7 @@ impl Backplane {
                 f.rows.iter().find(|r|r["word"]==word).and_then(|r| positional_edit(text,&f.position,r))
             } else {None};
             if let Some((next,at)) = edit {
-                self.screens.popup_fast = None;
-                self.screens.pending_draft = None;
+                self.screens.pending_draft = None; // popup_fast stays: held on screen until the next parameter's rows are here
                 self.input.update(cx, |i,cx|i.set_with_caret(next,at,cx));
                 cx.notify();
                 return
@@ -593,7 +678,9 @@ impl Backplane {
         if raw.is_empty() { self.timeline.reset(0); return; }
         // The hub's display count excludes drawer children even when expanded.
         self.data["thread"]["historyTotal"] = window["total"].clone();
-        let older = history::next_older("", window["older"].as_str().unwrap_or(""), window["hasMore"] == true, 0, &self.screens.pages_read);
+        // Used only when restarting the list. A page read before the reset
+        // is no longer held and must remain available to the new seek.
+        let older = history::next_older("", window["older"].as_str().unwrap_or(""), window["hasMore"] == true, 0, &Default::default());
         let mut fresh = match self.data["thread"]["entries"].take() { Value::Array(a) => a, _ => vec![] };
         fresh.retain(history::visible_row);
         // Reconcile outbox items whose `msg` id has already landed in the hub's picture (e.g. committed just before a restart).
@@ -635,7 +722,24 @@ impl Backplane {
                     let top = history::older_after_picture(i, &crate::string(&prev, "historyOlder"), window["older"].as_str().unwrap_or(""), window["hasMore"] == true, &self.screens.pages_read);
                     (rows, top)
                 }
-                Err(fresh) => { self.data["thread"]["entries"] = Value::Array(fresh); self.data["thread"]["historyOlder"] = Value::String(older); self.timeline_show(&raw); return; }
+                Err(fresh) => {
+                    // A new window of this thread can have no overlap after a reconnect.
+                    // The saved place belongs to the previous visit. Keep the live row
+                    // (or a return already in progress), including None for Latest.
+                    let place = if anchor.was_following {
+                        self.screens.seeking.clone()
+                    } else {
+                        // A cut fold changes ID on another page. Prefer a stable
+                        // neighbour, without carrying the vanished row's offset.
+                        anchor.anchors.iter().find(|(id, _)| !id.starts_with("fold:") && !id.starts_with('@'))
+                            .or_else(|| anchor.anchors.first())
+                            .map(|(id, delta)| (id.clone(), if *delta == 0 { anchor.offset_in_item } else { 0. }))
+                    };
+                    self.data["thread"]["entries"] = Value::Array(fresh);
+                    self.data["thread"]["historyOlder"] = Value::String(older);
+                    self.timeline_start(&raw, place);
+                    return;
+                }
             }
         } else {
             self.data["thread"]["entries"] = Value::Array(fresh); self.data["thread"]["historyOlder"] = Value::String(older); self.timeline_show(&raw); return;
@@ -713,6 +817,12 @@ impl Backplane {
                 if this.screens.paging.is_some() { cx.notify(); }
             });
         }).detach();
+    }
+    /// Another connection: a page on its way was asked for on the last one and does not come. It is asked for again when the reader is near it; the rows
+    /// held and the pages read stay.
+    pub(crate) fn history_lost(&mut self) {
+        self.screens.paging = None;
+        self.screens.paging_cursor = None;
     }
     /// Retry a failed older-history fetch (invoked by the non-intrusive top retry chip).
     pub(crate) fn retry_older(&mut self, cx: &mut Context<Self>) {
@@ -805,7 +915,9 @@ impl Backplane {
         super::settings::sync(self, cx);
         self.post_box_follows(cx);
         super::onboard::sync(self, cx);
+        super::accounts::poll(self, cx); super::google::poll(self, cx); // (Accounts or setup is back on screen)
         super::projects::sync(self, cx);
+        super::bots::reveal_follows(&self.data);
         super::plotview::report_state(self);
         super::follow::tick(self);
         super::histbar::follow_focus(self);
@@ -831,30 +943,17 @@ impl Backplane {
         }
     }
 
+    pub(super) fn sync_mech_view(&mut self, cx: &mut Context<Self>) {
+        self.sync_solid_slot();
+        self.sync_tile_solids(cx);
+    }
+
     fn sync_tile_solids(&mut self, cx: &mut Context<Self>) {
-        let mech_tiles: std::collections::HashSet<String> = self.data["thread"]["viewer"]["tiles"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter(|(_, row)| row["kind"] == "mech")
-            .map(|(id, _)| id.clone())
-            .collect();
-        // Backplane's own viewer for Mech (viewer::mech_native): its tiles take a 3D page as the 3D tiles do; else SolidCraft has them
-        let mech_tiles = if super::viewer::mech_native(&self.data["thread"]) { std::collections::HashSet::new() } else { mech_tiles };
+        let thread = &self.data["thread"];
         let screens = &mut self.screens;
-        let wanted: std::collections::HashMap<_, _> = screens.plots.tiles.iter().filter_map(|(id, tile)| {
-            if mech_tiles.contains(id) { return None; }
-            let key = tile.keys.iter().find(|k| crate::viewers::solid::is_solid_key(k))?;
-            Some((tile.slot, key.clone()))
-        }).collect();
-        screens.tile_pages.retain(|slot, (key, page)| {
-            if wanted.get(slot) == Some(key) { return true; }
-            screens.retired_solids.push(page.clone());
-            false
-        });
-        for (slot, key) in wanted {
-            if self.screens.tile_pages.contains_key(&slot) { continue; }
-            let Some(source) = self.screens.solids.get(&key).cloned() else { continue };
+        let missing = solid_pages_to_bind(&thread["viewer"], super::viewer::mech_native(thread),
+            &screens.plots.tiles, &screens.solids, &mut screens.tile_pages, &mut screens.retired_solids);
+        for (slot, (key, source)) in missing {
             let back = self.local.viewer_backdrop(self.light());
             let page = cx.new(|cx| {
                 let mut page = crate::viewers::solid::SolidPage::for_source(&source, cx);
@@ -1090,6 +1189,15 @@ mod tests {
         assert!(positional_edit("/cmd a",&p,&row).is_none());
         assert!(!popup_matches_pair("/cmd @a",7,"/cmd @ab",8));
     }
+    #[test] fn a_commands_popup_is_held_only_while_its_next_answer_is_on_the_way() {
+        let f = crate::screens::PopupFast { thread: "t1".into(), draft: "/spawn o".into(), caret: 8, seq: 5, position: Value::Null, rows: vec![] };
+        let held = |th: &str, text: &str, asked| held_popup(Some(&f), th, text, text.len(), asked).is_some();
+        assert!(held("t1", "/spawn op", 6), "the next key's answer is not here yet");
+        assert!(held("t1", "/spawn \"Open 3D Scanner\" ", 6), "nor the next parameter's after a pick");
+        assert!(!held("t1", "/spawn o", 6), "the answer for this very text is no held one");
+        assert!(!held("t1", "/spawn op", 5), "nothing was asked: nothing replaces it");
+        assert!(!held("t2", "/spawn op", 6) && !held("t1", "spawn", 6) && !held("t1", "", 6));
+    }
     #[test] fn a_project_pages_box_belongs_to_no_thread() {
         assert_eq!(super::box_thread("h|t1", false), "h|t1");
         assert_eq!(super::box_thread("h|t1", true), "", "over a project's page: no draft of, no picture for, the thread under it");
@@ -1257,3 +1365,68 @@ pub(crate) fn kept_plot_key(viewer: &Value, diff_on: bool) -> Option<&str> {
     viewer["key"].as_str().filter(|k| !k.is_empty())
 }
 
+
+// Keep each tile's camera when its source is unchanged. A missing source will bind
+// on its first frame, using this same reconciliation as a viewer switch.
+fn solid_pages_to_bind<P: Clone>(
+    viewer: &Value, native: bool, tiles: &std::collections::HashMap<String, super::TileSlot>,
+    sources: &std::collections::HashMap<String, P>, pages: &mut std::collections::HashMap<usize, (String, P)>, retired: &mut Vec<P>,
+) -> Vec<(usize, (String, P))> {
+    let mut wanted: std::collections::HashMap<_, _> = tiles.iter().filter_map(|(id, tile)| {
+        if !native && viewer["tiles"][id]["kind"] == "mech" { return None; }
+        let key = tile.keys.iter().find(|k| crate::viewers::solid::is_solid_key(k))?;
+        Some((tile.slot, key.clone()))
+    }).collect();
+    pages.retain(|slot, (key, page)| {
+        if wanted.get(slot) == Some(key) { wanted.remove(slot); return true; }
+        retired.push(page.clone());
+        false
+    });
+    wanted.into_iter().filter_map(|(slot, key)| {
+        let source = sources.get(&key)?.clone();
+        Some((slot, (key, source)))
+    }).collect()
+}
+
+#[cfg(test)]
+mod mech_switch_tests {
+    use super::solid_pages_to_bind;
+    use super::super::TileSlot;
+    use std::collections::HashMap;
+
+    #[test]
+    fn mech_switch_binds_before_or_after_the_first_frame_and_preserves_other_cameras() {
+        let viewer = serde_json::json!({"tiles":{"a":{"kind":"mech"},"b":{"kind":"mech"},"pcb":{"kind":"3d"}}});
+        let tile = |slot, key: &str| TileSlot {
+            slot, source: serde_json::Value::Null, keys: vec![key.to_owned()], pending: vec![],
+        };
+        let tiles = HashMap::from([
+            ("a".into(), tile(3, "2|p|a.step")), ("b".into(), tile(4, "2|p|b.step")),
+            ("pcb".into(), tile(5, "2|p|pcb")),
+        ]);
+        // Frame handling and the click run serially on the window thread. Cover both orders.
+        for held in [false, true] {
+            let mut sources = HashMap::from([("2|p|b.step".into(), 20), ("2|p|pcb".into(), 30)]);
+            let mut pages = HashMap::from([(5, ("2|p|pcb".into(), 99))]);
+            let mut retired = Vec::new();
+            if held { sources.insert("2|p|a.step".into(), 10); }
+            assert!(solid_pages_to_bind(&viewer, false, &tiles, &sources, &mut pages, &mut retired).is_empty());
+            let bind = solid_pages_to_bind(&viewer, true, &tiles, &sources, &mut pages, &mut retired);
+            pages.extend(bind);
+            assert_eq!(pages.contains_key(&3), held);
+            assert_eq!(pages[&4].1, 20);
+            pages.get_mut(&4).unwrap().1 = 21; // moved camera
+            sources.insert("2|p|a.step".into(), 10);
+            let bind = solid_pages_to_bind(&viewer, true, &tiles, &sources, &mut pages, &mut retired);
+            assert_eq!(bind.len(), usize::from(!held));
+            pages.extend(bind);
+            assert_eq!((pages[&3].1, pages[&4].1), (10, 21));
+            assert!(solid_pages_to_bind(&viewer, false, &tiles, &sources, &mut pages, &mut retired).is_empty());
+            assert_eq!(retired.len(), 2);
+            let again = solid_pages_to_bind(&viewer, true, &tiles, &sources, &mut pages, &mut retired);
+            assert_eq!(again.len(), 2);
+            pages.extend(again);
+            assert_eq!((pages[&3].1, pages[&4].1, pages[&5].1), (10, 20, 99));
+        }
+    }
+}

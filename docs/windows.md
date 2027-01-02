@@ -1,11 +1,12 @@
 # Windows
 
-The hub (`native/host`, `backplane-hub.exe`) and the GPUI client (`native/gpui`, `backplane-gpui.exe`) build and run on Windows x64. They are proven on GitHub's hosted `windows-latest` runners, not yet on a machine of our own. What has run there is in `docs/e2e/MATRIX.md` (Windows).
+The hub (`native/host`, `backplane-hub.exe`) and the GPUI client (`native/gpui`, `backplane-gpui.exe`) build and run on Windows x64. CI runs them on our own Windows machine (`docs/ci.md`). What has run there is in `docs/e2e/MATRIX.md` (Windows).
 
 ## What runs where
 
-- CI (`.github/workflows/ci.yml`), blocking: `hub windows-latest 1/2` and `2/2` (the hub's tests, less the named skips in `scripts/ci-hub-windows-filter.sh`), `window windows-latest` (the client's tests), `guard windows-latest`, and `windows smoke` (`test/windows/smoke.sh`: a hub on a temp home, the client connected to it on the runner's desktop over WARP, the hub's data drawn, both end cleanly).
+- CI (`.github/workflows/ci.yml`), blocking: `hub windows` (the hub's tests, less the named skips in `scripts/ci-hub-windows-filter.sh`), `window windows` (the client's tests), `guard windows`, and `windows smoke` (`test/windows/smoke.sh`: a hub on a temp home, the client connected to it on the runner's desktop over WARP, the hub's data drawn, both end cleanly).
 - Release (`.github/workflows/release.yml`): `windows-x64` builds on `windows-latest` and ships `backplane-<tag>-windows-x64.zip` (the hub, the client, the guard `backplane.exe`, `bp-sh.exe`, `assets/`, `COMMIT`). Its sha256 is in the signed `manifest.json` with the other archives. The client is a release build: gpui's HLSL shaders are compiled there by the Windows SDK's `fxc.exe`, its manifest by `rc.exe`.
+- `Backplane-Setup.exe` (`deploy/windows/setup.nsi`, NSIS, built by `scripts/windows-setup.sh PKG VERSION OUT` on Windows or Linux) carries the same files as the zip and runs `backplane-gpui.exe --install`, so both installs are the same afterwards. It is in `SHA256SUMS`, not in the signed manifest: the updater takes the zip. The release build installs and uninstalls it on GitHub's runner (`test/windows/setup-smoke.ps1`).
 - `windows-debug` (by hand): chosen hub or client tests on a Windows runner with their output.
 
 ## Needs on the Windows machine
@@ -26,8 +27,8 @@ All of it is in `native/host/crates/bp-plat/src/plat/` (`unix.rs` is the calls t
 - The vault's master key is kept in the Credential Manager (`backplane-vault/<id>`).
 - Paths: `\\?\` is dropped from resolved paths, a path is absolute as `C:\`, `C:/`, `\\host` or `/`, a relative one may not climb through `\` or name a drive, agent paths are recognised as `C:\x`, `C:/x` or `/c/x`.
 - Ctrl+C, Ctrl+Break, closing the console, logoff and shutdown end the hub (exit 130).
-- The person's folders (`plat/dirs.rs`): HOME is usually unset, so the home is `%USERPROFILE%`; a POSIX value (Git's shell's `HOME=/c/...` or `/tmp`) is ignored, because the hub reads `/tmp` as `C:\tmp` and Git's shell as `%TEMP%` (issue 1102). Converted 3D models are cached in `%LOCALAPPDATA%\Backplane\cache\models` (`XDG_CACHE_HOME` still wins when it is a Windows path), and KiCad's model variables are read from its own profile, `%APPDATA%\kicad\<version>\kicad_common.json` (the running KiCad's version first). Converters run directly, never through `sh`, so they write where the hub looks.
-- The client keeps its settings in `%APPDATA%\backplane-gpui`, its default hub home is `%APPDATA%\Backplane\hub`, its home is `%USERPROFILE%` when `HOME` is not set.
+- The person's folders (`plat/dirs.rs`): HOME is usually unset, so the home is `%USERPROFILE%`; a POSIX value (Git's shell's `HOME=/c/...` or `/tmp`) is ignored, because the hub reads `/tmp` as `C:\tmp` and Git's shell as `%TEMP%` (issue 1102). The install and managed-runtime root defaults to `%LOCALAPPDATA%\Backplane` and can be relocated with `BACKPLANE_PREFIX` (an absolute Windows path such as `D:\Backplane`), or by installing with `backplane-gpui.exe --install <DIR>` and launching `<DIR>\backplane.exe`; app builds, `app-update`, managed KiCad, SolidCraft (native + web), tscircuit, managed tools/downloads, Altium runs, converted 3D models (`<root>\cache\models`, unless `XDG_CACHE_HOME` is set to a Windows path), and the CEF profile (`<root>\cef-gpui-profile`, unless `BACKPLANE_CEF_PROFILE` or `XDG_CACHE_HOME` is set) all live under that root. KiCad's model variables are read from its own profile, `%APPDATA%\kicad\<version>\kicad_common.json` (the running KiCad's version first). Converters run directly, never through `sh`, so they write where the hub looks.
+- The client keeps its settings in `%APPDATA%\backplane-gpui`, its default hub home is `%APPDATA%\Backplane\hub` (configurable separately via `BACKPLANE_HOME`), its home is `%USERPROFILE%` when `HOME` is not set.
 
 ## Building on Linux for a Windows machine
 

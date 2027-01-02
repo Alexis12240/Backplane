@@ -1,3 +1,4 @@
+import { copyText } from "./copy-text";
 import { pathIcon } from "./dom";
 import { editorButton } from "./editor";
 // Safe, zero-dependency Markdown -> DOM renderer (never assigns untrusted innerHTML).
@@ -6,6 +7,8 @@ import { editorButton } from "./editor";
 // inline images, safe http(s) links, /s/ shares, file:// and project file links.
 import { t } from "./i18n";
 import { blockIsCommand, inlineKind } from "./copy-kind";
+import { fileName } from "./picture-state";
+import { appendAddresses, linkPill, outsideLink, pillKind, trimAddress, type MessageLink } from "./ref-links";
 
 export interface MarkdownFileLink {
   path: string;
@@ -23,6 +26,10 @@ export interface RenderMarkdownOptions {
   onEditor?: (path: string) => void;
   onOpenLink?: (href: string, project?: string) => void;
   files?: MarkdownFileLink[];
+  /** What the hub calls the Backplane references of the text (an entry's `links`). */
+  links?: MessageLink[];
+  /** Source of a chat message. Empty for this machine, absent outside chat. */
+  linkMachine?: string;
   /** Whether bare relative paths (e.g. `mech/case_top.stl`) are auto-linkified. False in bot / unbound conversations. */
   allowRelativePaths?: boolean;
   /** Run in terminal: the chat's terminal opens with the command typed in, not run. Default: the `bp-run-in-terminal` window event. */
@@ -73,9 +80,7 @@ export function exactCopyText(text: string): string {
 
 function triggerInlineCopy(wrap: HTMLElement, btn: HTMLButtonElement, rawText: string): void {
   const exact = exactCopyText(rawText);
-  const clip = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
-  if (!clip?.writeText) return;
-  clip.writeText(exact).then(() => {
+  copyText(exact).then(() => {
     wrap.classList.add("is-copied");
     btn.classList.add("is-copied");
     btn.replaceChildren(makeTinySvg(CHECK_PATHS));
@@ -116,6 +121,9 @@ function makeInlineCopyButton(wrap: HTMLElement, rawText: string): HTMLButtonEle
 
 const SHARE_ROUTE_RE = /^\/s\/[0-9a-fA-F]{48}\/(?:[A-Za-z0-9._~-]|%[0-9a-fA-F]{2})+$/;
 const BACKPLANE_ID_RE = /^(?:[A-Za-z0-9._-]+~)?([tr])(\d{10,})-(\d+)$/;
+
+/** A mail address and at most a subject, a text and copies: nothing that attaches a file. */
+export const MAILTO_RE = /^mailto:[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z0-9-]+(?:\?(?:subject|body|cc|bcc)=[^&\s]*(?:&(?:subject|body|cc|bcc)=[^&\s]*)*)?$/i;
 
 export function parseBackplaneId(raw: string): string | null {
   const m = BACKPLANE_ID_RE.exec(raw);
@@ -168,15 +176,16 @@ export function isAbsoluteOrSelfRootedPath(raw: string): boolean {
   return /^[A-Za-z]:[/\\]/.test(t) || t.startsWith("\\\\");
 }
 
-export function isHubPath(raw: string): boolean {
-  const t = raw.trim();
+/** `spaces`: the link stood in `<…>`, where a space belongs to the name. */
+export function isHubPath(raw: string, spaces = false): boolean {
+  const t = spaces ? raw.trim().replace(/ /g, "_") : raw.trim();
   if (!t || t.includes("://")) return false;
   if (parseShareRoute(t) !== null) return true;
   if ((t.startsWith("/") && !t.startsWith("//")) || t.startsWith("~/") || t.startsWith("./") || t.startsWith("../")) {
     return !t.includes("\0") && !/\s/.test(t);
   }
-  return /^[A-Za-z0-9_@+-][A-Za-z0-9_.@+-]*(?:\/[A-Za-z0-9_.@+-]+)+(?::\d{1,6}){0,2}(?:#L\d{1,6}(?:-L?\d{1,6})?)?$/.test(t)
-    || /^[A-Za-z0-9_@+-][A-Za-z0-9_.@+-]*\.(?:md|markdown|txt|pdf|json|yaml|yml|toml|rs|ts|tsx|js|jsx|py|c|h|cc|cpp|hpp|swift|kt|java|go|sh|css|html|xml|csv|svg|png|jpg|jpeg|webp|kicad_pcb|kicad_sch|kicad_pro|kicad_dru|kicad_sym|kicad_mod|pcbdoc|schdoc|prjpcb|step|stp|sc|solidcraft|iges|igs|stl|3mf|obj|glb|gbr|gbrjob|drl|xln)(?::\d{1,6}){0,2}(?:#L\d{1,6}(?:-L?\d{1,6})?)?$/i.test(t);
+  return /^[\p{L}\p{M}\p{N}_@+%-][\p{L}\p{M}\p{N}_.@+%-]*(?:\/[\p{L}\p{M}\p{N}_.@+%-]+)+(?::\d{1,6}){0,2}(?:#L\d{1,6}(?:-L?\d{1,6})?)?$/u.test(t)
+    || /^[\p{L}\p{M}\p{N}_@+%-][\p{L}\p{M}\p{N}_.@+%-]*\.(?:md|markdown|txt|pdf|json|yaml|yml|toml|rs|ts|tsx|js|jsx|py|c|h|cc|cpp|hpp|swift|kt|java|go|sh|css|html|xml|csv|svg|png|jpg|jpeg|webp|kicad_pcb|kicad_sch|kicad_pro|kicad_dru|kicad_sym|kicad_mod|pcbdoc|schdoc|prjpcb|step|stp|sc|solidcraft|iges|igs|stl|3mf|obj|glb|gbr|gbrjob|drl|xln)(?::\d{1,6}){0,2}(?:#L\d{1,6}(?:-L?\d{1,6})?)?$/iu.test(t);
 }
 
 function normalizeLinkDest(raw: string): string {
@@ -233,7 +242,11 @@ function matchFileLink(target: string, files?: MarkdownFileLink[]): MarkdownFile
 }
 
 function appendPlainWithPaths(parent: HTMLElement, text: string, opts?: RenderMarkdownOptions): void {
-  const pathRe = /(^|[\s(\["'<])((?:file:\/\/\/?[^\s<>)"']+|\/s\/[0-9a-fA-F]{48}\/(?:[A-Za-z0-9._~-]|%[0-9a-fA-F]{2})+(?:[?#][^\s<>)"']*)?|(?:\.\.?\/|~\/|\/(?=[A-Za-z0-9._-]))[A-Za-z0-9._~+/-]+|[A-Za-z_][A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+\.[A-Za-z][A-Za-z0-9]{0,9}|(?:[A-Za-z0-9._-]+~)?[tr]\d{10,}-\d+(?=$|[\s.,;:!?)\]"'>])))/g;
+  appendAddresses(parent, text, (to, part) => appendPaths(to as HTMLElement, part, opts));
+}
+
+function appendPaths(parent: HTMLElement, text: string, opts?: RenderMarkdownOptions): void {
+  const pathRe = /(^|[\s(\["'<])((?:backplane:\/\/[a-z]+[/?][^\s<>)"']+|file:\/\/\/?[^\s<>)"']+|\/s\/[0-9a-fA-F]{48}\/(?:[A-Za-z0-9._~-]|%[0-9a-fA-F]{2})+(?:[?#][^\s<>)"']*)?|(?:\.\.?\/|~\/|\/(?=[A-Za-z0-9._-]))[A-Za-z0-9._~+/-]+|[A-Za-z_][A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+\.[A-Za-z][A-Za-z0-9]{0,9}|(?:[A-Za-z0-9._-]+~)?[tr]\d{10,}-\d+(?=$|[\s.,;:!?)\]"'>])))/g;
   let last = 0;
   let m: RegExpExecArray | null;
   while ((m = pathRe.exec(text)) !== null) {
@@ -243,24 +256,19 @@ function appendPlainWithPaths(parent: HTMLElement, text: string, opts?: RenderMa
     if (start > last) {
       parent.appendChild(document.createTextNode(text.slice(last, start)));
     }
+    if (lead === "<" && text[start + raw.length] === ">" && /^\/[A-Za-z][A-Za-z0-9-]*$/.test(raw)) {
+      // the end of a tag (`</details>`), not a file at the top of the disk
+      parent.appendChild(document.createTextNode(raw));
+      last = start + raw.length;
+      continue;
+    }
     let path = raw;
     while (path.length > 0 && /[.,;:!?)\]]/.test(path[path.length - 1])) {
       path = path.slice(0, -1);
     }
-    const bpRef = parseBackplaneId(path);
+    const bpRef = parseBackplaneId(path) ?? (pillKind(path) ? path : null);
     if (bpRef) {
-      const a = document.createElement("a");
-      a.className = "bp-md-link bp-md-ref";
-      a.href = "#";
-      a.setAttribute("data-bp-link", bpRef);
-      a.title = bpRef;
-      a.textContent = path;
-      a.addEventListener("click", (ev) => {
-        ev.preventDefault();
-        if (typeof window !== "undefined" && window.getSelection()?.toString()) return;
-        opts?.onOpenLink?.(bpRef);
-      });
-      parent.appendChild(a);
+      parent.appendChild(linkPill(bpRef, "", opts?.links, opts?.onOpenLink, opts?.linkMachine));
       if (path.length < raw.length) {
         parent.appendChild(document.createTextNode(raw.slice(path.length)));
       }
@@ -290,7 +298,7 @@ function appendPlainWithPaths(parent: HTMLElement, text: string, opts?: RenderMa
       continue;
     }
     const fileUrlTarget = parseFileUrl(path);
-    if (!path || !/[A-Za-z0-9]/.test(path) || (path.includes("://") && !fileUrlTarget)) {
+    if (!path || !/[A-Za-z0-9]/.test(path) || (path.includes("://") && !fileUrlTarget && !path.startsWith("backplane://file/"))) {
       parent.appendChild(document.createTextNode(raw));
       last = start + raw.length;
       continue;
@@ -392,6 +400,9 @@ function matchBracketLink(text: string, idx: number): { isImg: boolean; label: s
   if (close < 0 || close + 1 >= text.length || text[close + 1] !== "(") return null;
   let pd = 0;
   let k = close + 1;
+  // in `<…>` a bracket belongs to the name
+  const angle = /^\(\s*<[^<>\n]*>(?=\s*[)"'])/.exec(text.slice(k));
+  if (angle) { pd = 1; k += angle[0].length; }
   let end = -1;
   while (k < text.length) {
     if (text[k] === "\\") { k += 2; continue; }
@@ -499,6 +510,15 @@ function appendInline(parent: HTMLElement, text: string, opts?: RenderMarkdownOp
   while (i < text.length) {
     const c = text[i];
     if (c === "\\") { i += 2; continue; }
+    // a web address is read whole: a `_` or `*` in it is no emphasis
+    if (c === "h" && !inLink && /^https?:\/\//.test(text.slice(i, i + 8)) && !/[A-Za-z0-9]/.test(text[i - 1] ?? "")) {
+      const word = trimAddress(/^[^\s<>"'`\0]+/.exec(text.slice(i))![0]);
+      flushPlain(i);
+      appendAddresses(parent, word, (to, part) => to.appendChild(document.createTextNode(part)));
+      i += word.length;
+      last = i;
+      continue;
+    }
     // a bold run with a code span or a link inside it (`**build (\`123\`)**`): the runs below would split it at the code span and leave both `**`
     // as text, so it is read whole here; a bold run of plain words stays with appendStyledText
     if (c === "*" && text[i + 1] === "*" && i + 2 < text.length && text[i + 2] !== "*" && !/\s/.test(text[i + 2])) {
@@ -527,6 +547,12 @@ function appendInline(parent: HTMLElement, text: string, opts?: RenderMarkdownOp
         const bpRef = !inLink
           ? (parseBackplaneId(codeText) ?? (/^backplane:\/\/[^\s<>"'`\0]+$/.test(codeText) ? codeText : null))
           : null;
+        if (bpRef && pillKind(bpRef)) {
+          parent.appendChild(linkPill(bpRef, "", opts?.links, opts?.onOpenLink, opts?.linkMachine));
+          i = e + 1;
+          last = i;
+          continue;
+        }
         if (bpRef) {
           const a = document.createElement("a");
           a.className = "bp-md-link bp-md-ref";
@@ -632,6 +658,17 @@ function appendInline(parent: HTMLElement, text: string, opts?: RenderMarkdownOp
               }
             }
             parent.appendChild(img);
+          } else if (!opts?.document && opts?.onOpenLink && !inLink && (parseFileUrl(src) ?? (isAbsoluteOrSelfRootedPath(src) && !/^(?:\/(?:s|blob)\/|backplane:)/.test(src) ? src : null))) {
+            // the picture itself is drawn under the message (`images`), or its card while it is made; here its words open it
+            const target = parseFileUrl(src) ?? src;
+            const a = document.createElement("a");
+            a.className = "bp-md-link bp-md-file";
+            a.href = "#";
+            a.title = target;
+            a.setAttribute("data-bp-link", target);
+            a.textContent = m.label.replace(/^pending(?::\s*|$)/i, "") || fileName(target);
+            a.addEventListener("click", (ev) => { ev.preventDefault(); opts.onOpenLink?.(target); });
+            parent.appendChild(a);
           } else {
             const span = document.createElement("code");
             span.className = "bp-code-inline";
@@ -646,14 +683,10 @@ function appendInline(parent: HTMLElement, text: string, opts?: RenderMarkdownOp
           const fileUrl = parseFileUrl(dest);
           const isBp = dest.startsWith("backplane://");
           const local = opts?.document && !isHttp && !shareRoute && !fileUrl && !isBp ? documentPath(opts.document.path, dest) : null;
-          const hubPath = !isHttp && !shareRoute && (fileUrl !== null || isBp || (opts?.document ? !!local : isHubPath(dest)));
-          if (httpHref) {
-            const a = document.createElement("a");
-            a.href = httpHref;
-            a.target = "_blank";
-            a.rel = "noopener noreferrer";
-            appendInline(a, m.label, opts, true);
-            parent.appendChild(a);
+          const hubPath = !isHttp && !shareRoute && (fileUrl !== null || isBp || (opts?.document ? !!local : isHubPath(dest, !html && m.rawDest.trim().startsWith("<"))));
+          const outside = httpHref ?? (MAILTO_RE.test(dest) ? dest : null);
+          if (outside) {
+            appendInline(outsideLink(parent, outside, ""), m.label, opts, true);
           } else if (shareRoute) {
             const a = document.createElement("a");
             a.className = "bp-md-link bp-md-share";
@@ -669,6 +702,8 @@ function appendInline(parent: HTMLElement, text: string, opts?: RenderMarkdownOp
             }
             appendInline(a, m.label || shareRoute, opts, true);
             parent.appendChild(a);
+          } else if (isBp && pillKind(dest)) {
+            parent.appendChild(linkPill(dest, m.label, opts?.links, opts?.onOpenLink, opts?.linkMachine));
           } else if (hubPath) {
             const target = local ? withLineAnchor(local, dest) : fileUrl ?? normalizeHubTarget(dest);
             const matched = matchFileLink(target, opts?.files);
@@ -827,7 +862,7 @@ export function renderMarkdown(
       const copyLabel = t("common.copy", "Copy");
       copyBtn.textContent = copyLabel;
       copyBtn.addEventListener("click", () => {
-        navigator.clipboard?.writeText(exactCopyText(codeText)).then(() => {
+        copyText(exactCopyText(codeText)).then(() => {
           copyBtn.textContent = "✓";
           window.setTimeout(() => { copyBtn.textContent = copyLabel; }, 1200);
         }).catch(() => {});

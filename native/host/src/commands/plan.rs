@@ -75,9 +75,12 @@ fn retire(f: &Fold, th: &str, at: u64, first: Value, wake: bool) -> Vec<Value> {
     if wake && snoozed(f.nav(th).until, at) { ev.push(json!({"$":"ThreadSnoozed","id":th,"until":0,"at":at})) }
     for (aid, a) in &f.asks { if a.thread == th && a.kind != "plan" && !a.tool.starts_with("order_ask") { ev.push(json!({"$":"AskClosed","id":aid,"answer":"","at":at})) } }
     if !f.setting(&format!("bg.{th}")).is_empty() { ev.push(json!({"$":"WorkSet","thread":th,"kind":"bg","rows":"","at":at})) }
-    ev.push(json!({"$":"WorkSet","thread":th,"kind":"watch","rows":"","at":at}));
+    // a command still at work keeps its row until it has ended (agents/settle.rs ends it next): the row is all a next start of the hub would find it by
+    if !crate::agents::bg::lines(&f.setting(&format!("watch.{th}"))).iter().any(|l| crate::agents::bg::alive(l)) { ev.push(json!({"$":"WorkSet","thread":th,"kind":"watch","rows":"","at":at})) }
     ev
 }
+/// What a button on a queued message's row says when the message is not there any more: it was sent, or removed on another device. The apps show it as it is.
+pub const NOT_WAITING: &str = "That message is no longer waiting in the queue.";
 fn running(f: &Fold, th: &str) -> bool { f.threads.get(th).map_or(false, |t| t.turn == "running") }
 
 /// Tree.alive: a thread the log knows that is not deleted.
@@ -157,7 +160,10 @@ fn plan_inner(f: &Fold, at: u64, id: &Value, method: &str, p: &Value, cx: &Ctx) 
             if !f.threads.get(&th).map_or(false, |t| t.pinned) && !f.nav(&th).pinned.is_empty() { ev.push(json!({"$":"ThreadOrdered","id":th,"section":"pinned","key":"","at":at})) }
             done(ev, id) }
         "thread.unpin" => done(vec![json!({"$":"ThreadPinned","id":th,"pinned":false,"at":at})], id),
-        "thread.unarchive" => done(vec![json!({"$":"ThreadArchived","id":th,"archived":false,"at":at})], id),
+        // (Archive settles: what brings the thread back undoes that too)
+        "thread.unarchive" => { let mut ev = vec![json!({"$":"ThreadArchived","id":th,"archived":false,"at":at})];
+            if f.threads.get(&th).is_some_and(|t| t.forced == 1 || t.settled_at > t.unsettled_at) { ev.push(json!({"$":"ThreadUnsettled","id":th,"at":at})) }
+            done(ev, id) }
         // a rename: the title trimmed; a blank one changes nothing (Rename.changes)
         "thread.rename" => { let t = s(p, "title", ""); let t = t.trim(); done(if t.is_empty() || th.is_empty() { vec![] } else { vec![json!({"$":"ThreadRenamed","id":th,"title":t,"at":at}), json!({"$":"SettingSet","key":format!("title.person.{th}"),"value":"1","at":at})] }, id) } // the person's own title: no titler replaces it
         "thread.delete" => {
@@ -217,10 +223,12 @@ fn plan_inner(f: &Fold, at: u64, id: &Value, method: &str, p: &Value, cx: &Ctx) 
         "todos.edit" => {
             if th.is_empty() || !f.threads.contains_key(&th) { return Some(Plan { events: vec![], reply: err(id, "No such thread."), stop: None, wt: None, scratch: None, chat: None, act: None }) }
             let op = s(p, "op", ""); if !["add", "delete", "move", "set"].contains(&op.as_str()) { return Some(Plan { events: vec![], reply: err(id, "Unknown to-do edit."), stop: None, wt: None, scratch: None, chat: None, act: None }) }
-            let tid = if op == "add" && s(p, "id", "").is_empty() { format!("u{at}-{}", f.threads.len()) } else { s(p, "id", "") };
+            let tid = if op == "add" && s(p, "id", "").is_empty() { format!("u{at}-{}", f.n()) } else { s(p, "id", "") };
             let data = json!({"op": op, "id": tid, "text": s(p, "text", ""), "status": s(p, "status", ""), "to": nat(p, "to")}).to_string();
             done(vec![json!({"$":"TodosChanged","thread":th,"who":"person","data":data,"at":at})], id)
         }
+        // (a message that left the queue since the row was drawn: Edit would put words that were sent back into the draft)
+        "queue.edit" | "queue.remove" | "queue.move" if !f.queue(&th).iter().any(|(i, _)| *i == s(p, "msg", "")) => Some(Plan { events: vec![], reply: err(id, NOT_WAITING), stop: None, wt: None, scratch: None, chat: None, act: None }),
         "queue.edit" => done(vec![json!({"$":"QueueEdited","thread":th,"msg":s(p, "msg", ""),"text":s(p, "text", ""),"at":at})], id),
         "queue.remove" => done(vec![json!({"$":"QueueRemoved","thread":th,"msg":s(p, "msg", ""),"at":at})], id),
         "queue.move" => done(vec![json!({"$":"QueueMoved","thread":th,"msg":s(p, "msg", ""),"to":nat(p, "to"),"at":at})], id),
@@ -243,7 +251,7 @@ fn plan_inner(f: &Fold, at: u64, id: &Value, method: &str, p: &Value, cx: &Ctx) 
         // Queue.steer: a queued message sent now (into the running turn, or as a turn of its own); the agents module runs it
         "queue.steer" => {
             let m = s(p, "msg", "");
-            let Some((_, text)) = f.queue(&th).iter().find(|(i, _)| *i == m).cloned() else { return Some(Plan { events: vec![], reply: err(id, "no such queued message"), stop: None, wt: None, scratch: None, chat: None, act: None }) };
+            let Some((_, text)) = f.queue(&th).iter().find(|(i, _)| *i == m).cloned() else { return Some(Plan { events: vec![], reply: err(id, NOT_WAITING), stop: None, wt: None, scratch: None, chat: None, act: None }) };
             Some(Plan { events: vec![json!({"$":"QueueTakenOne","thread":th,"msg":m,"at":at})], reply: ok(id), stop: None, wt: None, scratch: None, chat: None, act: Some((if running(f, &th) { "steer" } else { "start_one" }, th.clone(), text)) })
         }
         // Hub.resume: the held queue of an idle thread (kept across a restart, or after a stop) starts now
@@ -285,8 +293,8 @@ fn plan_inner(f: &Fold, at: u64, id: &Value, method: &str, p: &Value, cx: &Ctx) 
     }
 }
 
-/// Hub.thread_create: a thread of a project, as the person asked; a retry with the same creationKey is the same thread, and so is a phone's with the
-/// same `clientKey` (data/mod.rs `client_key`): the thread's id is made of it, so the log itself says whether it is there (`again` in the reply), whatever else the request says now.
+/// Hub.thread_create: a thread of a project, as the person asked; a retry with the same creationKey is the same thread, and so is a phone's or a linked
+/// machine's with the same `clientKey` (data/mod.rs `client_key`, net/rpc.rs), a subthread too: the thread's id is made of it, so the log itself says whether it is there (`again` in the reply), whatever else the request says now.
 fn create(f: &Fold, at: u64, id: &Value, p: &Value, new_root: Option<(&str, usize)>, forced_id: Option<&str>) -> Option<Plan> {
     let project = s(p, "project", ""); let parent = s(p, "parent", ""); let key = s(p, "creationKey", "");
     let refuse = |m: &str| Some(Plan { events: vec![], reply: err(id, m), stop: None, wt: None, scratch: None, chat: None, act: None });
@@ -304,17 +312,19 @@ fn create(f: &Fold, at: u64, id: &Value, p: &Value, new_root: Option<(&str, usiz
             return Some(if alive(f, &th) && tree_project(f, &th) == project { Plan { events: vec![], reply: made(id, &th), stop: None, wt: None, scratch: None, chat: None, act: None } }
                 else { Plan { events: vec![], reply: err(id, "This request belongs to a different or removed conversation. Open that conversation before retrying."), stop: None, wt: None, scratch: None, chat: None, act: None } });
         }
-    } else if parent.is_empty() && p["clientKey"].as_str().is_some_and(|k| k.len() == 32 && k.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))) {
-        // one the person deleted since stays deleted: Start pressed again makes the next
-        let key = s(p, "clientKey", ""); th = format!("tp-{key}"); let mut n = 1;
-        while f.threads.contains_key(&th) && !alive(f, &th) { n += 1; th = format!("tp-{key}-{n}") }
-        if f.threads.contains_key(&th) {
-            let mut reply = made(id, &th); reply["again"] = json!(true);
-            return Some(Plan { events: vec![], reply, stop: None, wt: None, scratch: None, chat: None, act: None });
+    } else {
+        if p["clientKey"].as_str().is_some_and(|k| k.len() == 32 && k.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))) {
+            // one the person deleted since stays deleted: Start pressed again makes the next
+            let key = s(p, "clientKey", ""); th = format!("tp-{key}"); let mut n = 1;
+            while f.threads.contains_key(&th) && !alive(f, &th) { n += 1; th = format!("tp-{key}-{n}") }
+            if f.threads.contains_key(&th) {
+                let mut reply = made(id, &th); reply["again"] = json!(true);
+                return Some(Plan { events: vec![], reply, stop: None, wt: None, scratch: None, chat: None, act: None });
+            }
         }
-    } else if !parent.is_empty()
-        && !(alive(f, &parent) && tree_project(f, &parent) == project && chain(f, 63, tree_raw(f, &parent), &parent)) {
-        return refuse("Subthread parent must be an existing conversation in the same project (maximum depth 64).");
+        if !parent.is_empty() && !(alive(f, &parent) && tree_project(f, &parent) == project && chain(f, 63, tree_raw(f, &parent), &parent)) {
+            return refuse("Subthread parent must be an existing conversation in the same project (maximum depth 64).");
+        }
     }
     // J.Json.get_str: the default when the field is missing or not a string; M.Setting.get keeps a stored ""
     let gs = |k: &str, d: &str| p.get(k).and_then(Value::as_str).unwrap_or(d).to_string();
@@ -409,8 +419,20 @@ fn modes(f: &Fold, at: u64, id: &Value, p: &Value) -> Option<Plan> {
     let mut ev = vec![json!({"$":"ModesSet","id":th,"runtime":runtime_of(&s(p, "runtime", &rt)),"interaction":if s(p, "interaction", &im) == "plan" { "plan" } else { "default" },"model":model,"at":at})];
     if p.get("interaction").is_some() && !f.setting(&format!("plan.once.{th}")).is_empty() { ev.push(json!({"$":"SettingSet","key":format!("plan.once.{th}"),"value":"","at":at})) }
     if p.get("model").is_some() { ev.extend(hold(f, &th, at)) }
+    // a turn keeps the mode it was started with: tightened while one runs, the thread says so. Loosened, nothing the person fears happens meanwhile
+    let to = ev[0].clone(); let tighter = freedom(to["runtime"].as_str().unwrap_or("")) < freedom(&rt) || (to["interaction"] == "plan" && im != "plan");
+    if tighter && t.turn == "running" { ev.push(mode_note(&th, at, f.n(), NEXT_TURN)) }
     done(ev, id)
 }
+/// What a mode tightened during a turn does: said in the thread, where every client shows it.
+pub const NEXT_TURN: &str = "Applies from the next turn. Stop this turn to apply it now.";
+/// Claude took it into the running turn.
+pub const NOW: &str = "Applies now.";
+/// The same for a turn started with Full access: that process cannot ask, so what would need an approval is refused.
+pub const NOW_REFUSED: &str = "Applies now. Until this turn ends, what needs your approval is refused; from the next turn on the agent asks.";
+pub fn mode_note(th: &str, at: u64, n: usize, text: &str) -> Value { json!({"$":"ActivityLogged","thread":th,"act":hub_id("md", at, n),"tone":"info","kind":"mode","summary":text,"at":at}) }
+/// How much a mode lets an agent do without asking.
+pub fn freedom(runtime: &str) -> u8 { match runtime { "approval-required" => 0, "auto-accept-edits" => 1, "auto" => 2, _ => 3 } }
 
 // ---- handing a conversation over --------------------------------------------------------------------
 
@@ -420,8 +442,8 @@ pub(crate) fn hand_line(l: &Line) -> String {
     if l.msg { format!("{}: {}", match l.role.as_str() { "user" => "User", "assistant" => "Assistant", _ => "Note" }, cut(&l.text, 4000)) }
     else { format!("Tool {}{}: {}", l.kind, if l.role == "error" { " (failed)" } else { "" }, cut(&l.text, 300)) }
 }
-/// A row Backplane writes when a thread changes agent or account ("Now on codex", the fallback order's line): nothing an agent did.
-fn switch_note(l: &Line) -> bool { !l.msg && matches!(l.kind.as_str(), "provider" | "fallback" | "account") }
+/// A row Backplane writes when a thread changes agent, account or mode ("Now on codex", the fallback order's line): nothing an agent did.
+fn switch_note(l: &Line) -> bool { !l.msg && matches!(l.kind.as_str(), "provider" | "fallback" | "account" | "mode") }
 /// Hand.text: why it is here, the newest entries that fit the budget (oldest first), how many older ones were left out, and where it ends.
 /// `es` newest first.
 pub fn hand_text(why: &str, es: &[Line], th: &str) -> String {
@@ -524,12 +546,13 @@ fn cancel_buy(f: &Fold, at: u64, id: &Value, th: &str, p: &Value, cb: &CancelBuy
 fn fork(f: &Fold, at: u64, id: &Value, src: &str, cx: &Ctx) -> Option<Plan> {
     let Some(t) = f.threads.get(src) else { return Some(Plan { events: vec![], reply: err(id, "no such thread"), stop: None, wt: None, scratch: None, chat: None, act: None }) };
     let n = f.n(); let th = hub_id("t", at, n);
-    let scratch = t.project == "scratch"; let chat = t.project == crate::sidebar::CHATS; let root = f.projects.get(&t.project).map(|x| x.root.clone()).unwrap_or_default();
-    let env = if scratch || chat || t.worktree.is_empty() { "local" } else { "worktree" };
+    let scratch = t.project == "scratch"; let chat = t.project == crate::sidebar::CHATS; let owned = crate::bots::own::owned(&t.project) && !t.worktree.is_empty(); let root = f.projects.get(&t.project).map(|x| x.root.clone()).unwrap_or_default();
+    let env = if scratch || chat || owned || t.worktree.is_empty() { "local" } else { "worktree" };
     let why = format!("This thread is a fork of \"{}\" ({src}). You continue its work from where it stands; its conversation so far, oldest first:", t.title);
     let model = crate::settings::models::sanitize_model_now(&t.provider, &t.model);
     let wt_dir = if scratch { format!("{root}/{th}") }
         else if chat { if f.chats_root.is_empty() { format!("chats/{th}") } else { format!("{}/{th}", f.chats_root) } }
+        else if owned { std::path::Path::new(&t.worktree).with_file_name(&th).to_string_lossy().into_owned() } // a folder of its own beside it (bots/own.rs)
         else { String::new() };
     let mut ev = vec![
         json!({"$":"ThreadCreated","id":th,"project":t.project,"title":format!("Fork: {}", t.title),"env":env,"branch":"","worktree":wt_dir,"provider":t.provider,"model":model,"at":at})];
@@ -545,7 +568,7 @@ fn fork(f: &Fold, at: u64, id: &Value, src: &str, cx: &Ctx) -> Option<Plan> {
     if !scratch && !chat && t.worktree.is_empty() {
         ev.push(json!({"$":"ActivityLogged","thread":th,"act":hub_id("g", at, n),"tone":"info","kind":"git","summary":format!("working in the project folder with \"{}\" (no worktree of its own): its edits change the same files", t.title),"at":at}));
     }
-    let wt = (!scratch && !chat && !t.worktree.is_empty()).then(|| (th.clone(), root, "fork".to_string(), src.to_string(), Default::default()));
+    let wt = (!scratch && !chat && !owned && !t.worktree.is_empty()).then(|| (th.clone(), root, "fork".to_string(), src.to_string(), Default::default()));
     Some(Plan { events: ev, reply: made(id, &th), stop: None, wt, scratch: scratch.then(|| th.clone()), chat: chat.then(|| th.clone()), act: None })
 }
 
@@ -626,7 +649,7 @@ fn switch(f: &Fold, at: u64, id: &Value, p: &Value, cx: &Ctx, auto: bool) -> Opt
     }
     let waiting = !auto && waits(f, &th); // Switch.go: AgentStop unless Config.waits, on the state before the hold
     if !auto { ev.extend(hold(f, &th, at)) }
-    if auto { ev.push(json!({"$":"ActivityLogged","thread":th,"act":hub_id("p", at, n),"tone":"info","kind":"fallback","summary":s(p, "say", ""),"at":at})) }
+    if auto { let say = s(p, "say", ""); if !say.is_empty() { ev.push(json!({"$":"ActivityLogged","thread":th,"act":hub_id("p", at, n),"tone":"info","kind":"fallback","summary":say,"at":at})) } } // no words: a thread at rest (driver.rs `back_unsaid`)
     else if count > 0 { ev.push(json!({"$":"ActivityLogged","thread":th,"act":hub_id("p", at, n),"tone":"info","kind":"provider","summary":format!("Now on {to}{}", if missed == 0 { "" } else { "; it gets what it missed with the next message" }),"at":at})) }
     Some(Plan { events: ev, reply: ok(id), stop: if waiting { None } else { Some(th.clone()) }, wt: None, scratch: None, chat: None, act: None })
 }

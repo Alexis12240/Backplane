@@ -144,6 +144,8 @@ class SnapshotCache(private val rootDir: File) {
                     }))
                 }
                 if (o.images.isNotEmpty()) put("images", JSONArray(o.images))
+                if (o.imageEntry.isNotEmpty()) put("imageEntry", o.imageEntry)
+                if (o.links.isNotEmpty()) put("links", namedLinksJson(o.links))
                 if (o.refs.isNotEmpty()) {
                     put("refs", JSONArray(o.refs.map { r ->
                         JSONObject().put("word", r.word).put("kind", r.kind).put("id", r.id)
@@ -160,6 +162,14 @@ class SnapshotCache(private val rootDir: File) {
                 o.copy?.let { put("copy", copyJson(it)) }
                 o.handoff?.let { put("handoff", handoffJson(it)) }
                 o.push?.let { put("push", pushJson(it)) }
+                if (o.launched.isNotEmpty()) {
+                    put("launched", JSONArray(o.launched.map { l ->
+                        JSONObject().put("threadId", l.threadId).put("title", l.title)
+                            .put("projectId", l.projectId).put("projectName", l.projectName)
+                            .put("machine", l.machine).put("label", l.label)
+                            .put("url", l.url).put("replyTo", l.replyTo).put("at", l.at)
+                    }))
+                }
                 o.term?.let { t ->
                     put("term", JSONObject().put("key", t.key).put("id", t.id).put("title", t.title)
                         .put("cols", t.cols).put("rows", t.rows).put("cmd", t.cmd))
@@ -223,6 +233,7 @@ class SnapshotCache(private val rootDir: File) {
             .put("mark", markJson(t.mark))
             .put("swarm", t.swarm)
             .put("forkOf", t.forkOf)
+            .put("bot", t.bot)
             .put("ctxPct", t.ctxPct)
             .put("suggest", t.suggest)
             .apply {
@@ -408,7 +419,7 @@ class SnapshotCache(private val rootDir: File) {
         } ?: emptyList()
         val rooms = j.optJSONArray("rooms")?.let { a ->
             (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map {
-                DataClient.Room(it.optString("id"), it.optString("name"), it.optString("markShort"), it.optBoolean("delete"))
+                DataClient.Room(it.optString("id"), it.optString("name"), it.optString("markShort"), it.optBoolean("delete"), it.optString("project"))
             }
         } ?: emptyList()
         val shellHashes = HashMap<String, String>()
@@ -475,7 +486,7 @@ class SnapshotCache(private val rootDir: File) {
                     .put("ask", JSONObject().put("title", it.ask.title).put("body", it.ask.body).put("yes", it.ask.yes))
             }))
             .put("rooms", JSONArray(s.rooms.map {
-                JSONObject().put("id", it.id).put("name", it.name).put("markShort", it.mark).put("delete", it.delete)
+                JSONObject().put("id", it.id).put("name", it.name).put("markShort", it.mark).put("delete", it.delete).put("project", it.project)
             }))
             .put("shellHashes", JSONObject().also { o -> s.shellHashes.forEach { (k, v) -> o.put(k, v) } })
             .put("activeRoute", JSONObject().put("kind", s.activeRoute.kind).put("threadId", s.activeRoute.threadId).put("homeTab", s.activeRoute.homeTab))

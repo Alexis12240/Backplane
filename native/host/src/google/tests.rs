@@ -15,7 +15,7 @@ const EVENT: &str = include_str!("../../../../test/google/event.json");
 const REFRESH: &str = "1//test-refresh-not-a-real-token";
 
 #[derive(Default)]
-struct Mock { seen: StdMutex<Vec<(String, String, String)>>, dead: StdMutex<bool>, draft_mid: StdMutex<String> }
+struct Mock { token_reply: StdMutex<Option<(String, usize)>>, seen: StdMutex<Vec<(String, String, String)>>, dead: StdMutex<bool>, draft_mid: StdMutex<String> }
 fn idt(email: &str) -> String { use base64::Engine; format!("h.{}.s", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!("{{\"email\":\"{email}\"}}"))) }
 impl Mock {
     fn answer(&self, method: &str, path: &str, body: &str) -> (u16, String) {
@@ -60,8 +60,9 @@ async fn serve(m: Arc<Mock>) -> String {
         let body = String::from_utf8_lossy(&buf[head_end..]).to_string();
         let auth = head.lines().find(|l| l.to_lowercase().starts_with("authorization:")).unwrap_or("").to_string();
         let (code, out) = if !path.starts_with("/token") && !path.starts_with("/revoke") && !auth.contains("ya29.test-access") { (401, r#"{"error":{"code":401,"message":"Request had invalid authentication credentials."}}"#.to_string()) } else { m.answer(&method, &path, &body) };
+        let (out, missing) = if path == "/token" { m.token_reply.lock().unwrap().take() } else { None }.unwrap_or((out, 0));
         m.seen.lock().unwrap().push((method, path, body));
-        let _ = s.write_all(format!("HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len()).as_bytes()).await;
+        let _ = s.write_all(format!("HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len() + missing).as_bytes()).await;
     }); } });
     base
 }
@@ -211,8 +212,13 @@ async fn a_refresh_google_refuses_is_a_sign_in_expired_and_remove_revokes() {
     // a phone toggles the bot off, then removes the account: revoked at Google, forgotten, the grant gone
     r.g.phone_act(&json!({"profile":format!("google:{id}"),"action":format!("bot:{}", r.bot)})).await.unwrap(); assert!(!r.g.listed(&r.thread));
     r.g.grant(&r.bot, &id, true).await.unwrap();
+    let before = store::get(&id).unwrap();
     assert!(r.g.phone_act(&json!({"profile":format!("google:{id}"),"action":"remove"})).await.unwrap().is_none());
     assert!(r.mock.saw("POST", "/revoke")[0].2.contains("token=1%2F%2Ftest-refresh")); assert!(store::get(&id).is_none()); assert!(r.g.grants(&r.bot).await.is_empty()); assert!(!r.g.listed(&r.thread));
+    // A late refusal for the old snapshot used to put it back as expired.
+    *r.mock.dead.lock().unwrap() = true;
+    assert!(r.g.token(&before).await.is_err());
+    assert!(store::get(&id).is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -281,4 +287,76 @@ async fn external_calendar_invites_always_require_explicit_click_even_with_focus
         .collect();
     assert!(audits.iter().any(|s| s.contains("calendar_create declined") && s.contains("guest@example.com")), "{audits:?}");
     assert!(audits.iter().any(|s| s.contains("calendar_update approved & applied") && s.contains("4kq2v7e1sd0m8b3o1jq5rbl1ag")), "{audits:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn phone_cancel_stays_with_the_selected_profile() {
+    let r = rig("phone-cancel").await;
+    let id = sign_in(&r).await;
+    let add = r.g.begin("", "").await.unwrap();
+    let again = r.g.begin("", &id).await.unwrap();
+    assert_eq!(r.g.phone_view(phone::NEW).await.unwrap()["signin"]["attempt"], add.id);
+    r.g.phone_act(&json!({"profile":phone::NEW,"action":"cancel"})).await.unwrap();
+    assert_eq!(r.g.phone_view(phone::NEW).await.unwrap()["signin"]["state"], "failed");
+    assert_eq!(r.g.newest().unwrap().id, again.id);
+    assert_eq!(r.g.newest().unwrap().status, "waiting");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_during_google_exchange_prevents_a_late_save() {
+    let r = rig("late-sign-in").await;
+    let a = r.g.begin("", "").await.unwrap();
+    r.g.set(&a.id, |x| x.status = "trading".into());
+    r.g.phone_act(&json!({"profile":phone::NEW,"action":"cancel"})).await.unwrap();
+    assert!(r.g.trade(&a, "4/0-test-code").await.unwrap_err().contains("cancelled"));
+    assert!(store::get(&store::id_of("bub@example.org")).is_none());
+    assert_eq!(r.g.newest().unwrap().error, "cancelled");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_sign_in_never_quotes_the_token_reply() {
+    let r = rig("cut-signin").await;
+    for missing in [40, 0] {
+        let a = r.g.begin("", "").await.unwrap();
+        *r.mock.token_reply.lock().unwrap() = Some((r#"{"access_token":"fixture-access","refresh_token":"fixture-refresh","#.into(), missing));
+        let error = r.g.finish("4/0-test-code", &a.id).await.unwrap_err();
+        assert!(error.contains(if missing > 0 { "interrupted" } else { "unreadable" }));
+        assert!(!error.contains("fixture-") && !error.contains("access_token"));
+        assert!(!r.g.view().await.to_string().contains("fixture-"));
+        assert!(store::accounts().is_empty());
+    }
+    sign_in(&r).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_refresh_discards_even_parseable_short_replies() {
+    let r = rig("cut-refresh").await;
+    let id = sign_in(&r).await;
+    let a = store::get(&id).unwrap();
+    r.g.forget_access(&id);
+    for body in [r#"{"access_token":"fixture-new","refresh_token":"fixture-other"}"#, r#"{"access_token":"fixture-new","#] {
+        *r.mock.token_reply.lock().unwrap() = Some((body.into(), 40));
+        let result = r.g.token(&a).await;
+        assert!(result.is_err());
+        assert!(!result.unwrap_err().contains("fixture-"));
+        assert!(store::get(&id).as_ref() == Some(&a));
+    }
+    assert_eq!(r.g.token(&a).await.unwrap(), "ya29.test-access-2");
+}
+
+#[test]
+fn token_refusals_keep_only_a_short_oauth_code() {
+    let refusal = |code: &str| net::Resp {
+        code: "400".into(),
+        body: json!({"error":code, "error_description":"private detail", "access_token":"private value"}).to_string().into_bytes(),
+        err: String::new(),
+    }.token_error();
+    for code in ["invalid_client", "redirect_uri_mismatch", "unauthorized_client", &"a".repeat(40)] {
+        let message = refusal(code);
+        assert!(message.contains(&format!("[{code}]")));
+        assert!(!message.contains("private"));
+    }
+    for code in ["", "bad-code", "BAD", "a1", "bad code", "bad\ncode", "é", &"a".repeat(41)] {
+        assert_eq!(refusal(code), "Google could not complete sign-in. Try again. (HTTP 400)");
+    }
 }

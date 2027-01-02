@@ -254,6 +254,7 @@ pub fn opening_file(info: &Value, want: &str) -> Option<String> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaneStatus {
     PoppedOut,
+    External(String),
     Ready,
     NotInstalled,
     Installing { done: u64, total: u64 },
@@ -265,6 +266,9 @@ pub enum PaneStatus {
 
 /// The header's Full screen / Pop out / Bring back: only with a SolidCraft window, in the pane or popped out.
 pub fn window_tools(st: &PaneStatus) -> bool { matches!(st, PaneStatus::Ready | PaneStatus::PoppedOut) }
+
+// AppKit does not adopt SolidCraft frames. Its native event queue is for KiCad.
+const SEPARATE_WINDOW: bool = cfg!(target_os = "macos");
 
 pub fn pane_status(info: &Value, has_child: bool, popped: bool) -> PaneStatus {
     if popped {
@@ -278,6 +282,8 @@ pub fn pane_status(info: &Value, has_child: bool, popped: bool) -> PaneStatus {
         Some("ready") => {
             if has_child {
                 PaneStatus::Ready
+            } else if SEPARATE_WINDOW {
+                PaneStatus::External(trs("SolidCraft is open in its own window."))
             } else {
                 PaneStatus::Starting(trs("Waiting for SolidCraft window…"))
             }
@@ -397,13 +403,17 @@ pub fn plan_placement(prev: Option<nc::R>, next: Option<nc::R>, over: &[nc::R]) 
 }
 
 /// What the not-installed screen says it would install: the hub's offer (info `solidcraft.runtime`), its version and its size in the words and
-/// the number Settings, CAD and setup use ("about 218 MB": MiB, rounded); with no size known, no number.
+/// the number Settings, CAD and setup use (rounded MiB). Omit the number when the size is unknown.
 pub fn install_words(runtime: &Value) -> String {
     let offer = &runtime["offer"];
     match offer["size"].as_u64().filter(|b| *b > 0) {
         Some(b) => crate::i18n::tf("gpui.c.solidcraft.install.desc", &[("version", offer["version"].as_str().unwrap_or("").into()), ("mb", ((b + (1 << 19)) >> 20).to_string().into())]),
         None => crate::i18n::t("gpui.c.solidcraft.install.desc.nosize"),
     }
+}
+/// Why the SolidCraft on this computer cannot be used (a Flatpak too old, or without a program), in the hub's words; None when there is none.
+fn problem_words(runtime: &Value) -> Option<String> {
+    runtime["flatpak"]["problem"].as_str().filter(|p| !p.is_empty()).map(|p| /* i18n-ok: hub words */ format!("{p}."))
 }
 /// Result of deciding how to reclaim focus from the embedded SolidCraft child window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -785,6 +795,8 @@ pub struct SolidCraftPane {
     pub light: bool,
     at_px: Option<Bounds<Pixels>>,
     ticking: bool,
+    #[cfg(target_os = "linux")]
+    desktop: nc::DesktopWatch,
     create_on_attach: bool,
     awaiting_created: bool,
 }
@@ -850,6 +862,8 @@ impl SolidCraftPane {
             light: false,
             at_px: None,
             ticking: false,
+            #[cfg(target_os = "linux")]
+            desktop: Default::default(),
             create_on_attach: false,
             awaiting_created: false,
         }
@@ -906,7 +920,7 @@ impl SolidCraftPane {
 
     pub fn settled(&self) -> Option<&'static str> {
         match self.status() {
-            PaneStatus::Ready | PaneStatus::PoppedOut => Some("ready"),
+            PaneStatus::Ready | PaneStatus::PoppedOut | PaneStatus::External(_) => Some("ready"),
             PaneStatus::Failed(_) => Some("error"),
             PaneStatus::NotInstalled | PaneStatus::Stopped => Some("empty"),
             PaneStatus::Installing { .. } | PaneStatus::Starting(_) | PaneStatus::Unresponsive(_) => {
@@ -1116,6 +1130,7 @@ impl SolidCraftPane {
             return;
         }
         self.file = resolved;
+        self.awaiting_created = false; // (another design was chosen since: the next file is not the new part's)
         if matches!(self.info["state"].as_str(), Some("stopped" | "failed")) {
             self.reattach();
         } else {
@@ -1133,6 +1148,7 @@ impl SolidCraftPane {
         }
         let same = norm_path(&resolved) == norm_path(&self.file);
         self.file = resolved;
+        self.awaiting_created &= same;
         if matches!(self.info["state"].as_str(), Some("stopped" | "failed")) {
             self.reattach();
         } else if same {
@@ -1179,6 +1195,7 @@ impl SolidCraftPane {
 
     pub fn reload_remote(&mut self, cx: &mut Context<Self>) {
         let Some(ref r) = self.remote else { return };
+        if !crate::screens::confirm::accept(cx, format!("reload:{r}")) { return }
         self.rpc("solidcraft.remote.reload", json!({"remote": r, "force": true}));
         cx.notify();
     }
@@ -1340,7 +1357,7 @@ impl SolidCraftPane {
     }
 
     fn ensure_tick(&mut self, cx: &mut Context<Self>) {
-        if self.ticking {
+        if SEPARATE_WINDOW || self.ticking {
             return;
         }
         self.ticking = true;
@@ -1370,24 +1387,46 @@ impl SolidCraftPane {
         let Some(c) = self.container else {
             return;
         };
-        if let Some(pid) = self.info["pid"].as_u64().filter(|p| *p > 0) {
-            if !nc::adopt_window(pid as u32, c, self.toplevel).is_empty() {
+        let pid = self.info["pid"].as_u64().unwrap_or(0) as u32;
+        // Query once. A drag in another pane also keeps this pane's periodic
+        // desktop sweep off the X server while the pointer is moving.
+        #[cfg(target_os = "linux")]
+        let previous = self.child_window();
+        #[cfg(target_os = "linux")]
+        let button = previous.and_then(|w| nc::button_over(self.toplevel, c, w));
+        #[cfg(target_os = "linux")]
+        let (discover, refresh) = if pid == 0 {
+            (false, true)
+        } else {
+            self.desktop.poll(pid, c, self.toplevel, previous.is_some(), button.is_some())
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (discover, refresh) = (pid != 0, true);
+        if discover {
+            if !nc::adopt_window(pid, c, self.toplevel).is_empty() {
                 self.placed = None;
                 cx.notify();
             }
-            nc::dialogs(pid as u32, c, self.toplevel);
+            // X11 adoption already handles transient dialogs in the same pass.
+            #[cfg(not(target_os = "linux"))]
+            nc::dialogs(pid, c, self.toplevel);
         }
-        let f = nc::frames(c);
-        if f != self.frames {
-            self.frames = f;
-            self.placed = None;
-            cx.notify();
+        if refresh {
+            let f = nc::frames(c);
+            if f != self.frames {
+                self.frames = f;
+                self.placed = None;
+                cx.notify();
+            }
         }
         if let Some((Some(at), Some(show), _)) = &self.placed {
             nc::sync_root(c, *at, *show, &mut self.last_root);
         }
         let child = self.child_window();
         let has_child = child.is_some();
+        #[cfg(target_os = "linux")]
+        let (has_focus, in_dialog) = child.map_or((false, false), |w| nc::pane_focus(c, w, pid));
+        #[cfg(not(target_os = "linux"))]
         let has_focus = has_child && nc::has_focus(c);
         if !self.in_page {
             nc::discard_events_for(c);
@@ -1398,8 +1437,8 @@ impl SolidCraftPane {
             }
             return;
         }
-        let pid = self.info["pid"].as_u64().unwrap_or(0) as u32;
-        let in_dialog = has_child && pid != 0 && nc::focus_in_pid(pid) && !has_focus;
+        #[cfg(not(target_os = "linux"))]
+        let in_dialog = has_child && !has_focus && pid != 0 && nc::focus_in_pid(pid);
         if cfg!(windows) && self.in_page && !self.keys && !has_focus && !in_dialog && self.toplevel != 0 {
             nc::keep_focus(self.toplevel);
         }
@@ -1430,7 +1469,14 @@ impl SolidCraftPane {
                 }
             }
         }
+        #[cfg(not(target_os = "linux"))]
         let button_over = child.and_then(|w| nc::button_over(self.toplevel, c, w));
+        #[cfg(target_os = "linux")]
+        let button_over = if child == previous {
+            button
+        } else {
+            child.and_then(|w| nc::button_over(self.toplevel, c, w))
+        };
         let pointer_elsewhere =
             child.is_some_and(|w| button_over.is_some() && nc::pointer_on_other_window(w));
         let d = decide_tick_focus(
@@ -1805,7 +1851,7 @@ impl Render for SolidCraftPane {
                     .child(
                         div()
                             .text_color(c("text"))
-                            .child(trs("SolidCraft is not installed.")),
+                            .child(problem_words(&self.info["runtime"]).unwrap_or_else(|| trs("SolidCraft is not installed."))),
                     )
                     .child(
                         div()
@@ -1922,7 +1968,7 @@ impl Render for SolidCraftPane {
                         .into_any_element(),
                 )
             }
-            PaneStatus::Starting(msg) => Some(
+            PaneStatus::Starting(msg) | PaneStatus::External(msg) => Some(
                 div()
                     .w_full()
                     .flex_grow()
@@ -2230,22 +2276,6 @@ impl Render for SolidCraftPane {
                                 .gap_2()
                                 .child(
                                     crate::ui::with_rect(
-                                        div().id("solidcraft-conflict-reload"),
-                                        || "solidcraft:conflict_reload".to_string(),
-                                    )
-                                    .px_2()
-                                    .py(px(2.))
-                                    .border_1()
-                                    .border_color(c("bad"))
-                                    .bg(c("raise"))
-                                    .text_color(c("bad"))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(c("panel")))
-                                    .child("Discard & Reload") // i18n-ok: solidcraft remote conflict action
-                                    .on_click(cx.listener(|this, _, _, cx| this.reload_remote(cx))),
-                                )
-                                .child(
-                                    crate::ui::with_rect(
                                         div().id("solidcraft-conflict-copy"),
                                         || "solidcraft:conflict_copy".to_string(),
                                     )
@@ -2259,6 +2289,22 @@ impl Render for SolidCraftPane {
                                     .hover(|s| s.bg(c("panel")))
                                     .child(t("gpui.c.kicad.keep.yours"))
                                     .on_click(cx.listener(|this, _, _, cx| this.save_remote_copy(cx))),
+                                )
+                                .child(
+                                    crate::ui::with_rect(
+                                        div().id("solidcraft-conflict-reload"),
+                                        || "solidcraft:conflict_reload".to_string(),
+                                    )
+                                    .px_2()
+                                    .py(px(2.))
+                                    .border_1()
+                                    .border_color(c("bad"))
+                                    .bg(c("raise"))
+                                    .text_color(c("bad"))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(c("panel")))
+                                    .child(crate::screens::confirm::label(cx, &format!("reload:{}", self.remote.as_deref().unwrap_or_default()), t("gpui.c.kicad.reload.lose.your.edits")))
+                                    .on_click(cx.listener(|this, _, _, cx| this.reload_remote(cx))),
                                 ),
                         )
                         .into_any_element(),
@@ -2798,7 +2844,7 @@ impl Backplane {
             SolidCraftEvent::ViewNative(always) => {
                 // the default from now on: the hub's setting (Settings › CAD › Mech tab); this window switches at once either way
                 if *always { let _ = this.tx.try_send(Command::Action("setting".into(), "viewer.mech=backplane".into())); }
-                crate::screens::viewer::set_mech_native(this, true);
+                crate::screens::viewer::set_mech_native(this, true, cx);
                 cx.notify();
             }
         })
@@ -2977,6 +3023,28 @@ impl Backplane {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn install_uses_offered_release_and_rounded_archive_size() {
+        let runtime = json!({"version":"older", "offer":{"version":"0.79.0", "size":261_771_341}});
+        let words = install_words(&runtime);
+        assert!(words.contains("0.79.0") && words.contains("250"), "{words}");
+        assert!(!words.contains("older"));
+    }
+
+    #[test]
+    fn ready_without_an_adopted_frame() {
+        let ready = json!({"state":"ready"});
+        let status = pane_status(&ready, false, false);
+        if cfg!(target_os = "macos") {
+            assert!(matches!(status, PaneStatus::External(_)));
+        } else {
+            assert!(matches!(status, PaneStatus::Starting(_)));
+        }
+        assert!(!window_tools(&status));
+        assert_eq!(pane_status(&ready, true, false), PaneStatus::Ready);
+        assert_eq!(pane_status(&ready, false, true), PaneStatus::PoppedOut);
+    }
 
     #[test]
     fn packed_step_and_osd_open_in_mech() {

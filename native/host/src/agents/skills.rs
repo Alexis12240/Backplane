@@ -52,15 +52,15 @@ pub fn expand_claude(text: &str, ss: &[USkill]) -> String {
     text.split('\n').map(|l| l.split(' ').map(|w| { let n = mention_name(w); if !n.is_empty() && ss.iter().any(|s| s.user && s.name == n) { format!("/{}", &w[1..]) } else { w.to_string() } }).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("\n")
 }
 
-/// The `<skill_invocations>` block for the skills `text` names (once each, in order), or "" for none.
-fn invocations(text: &str, ss: &[USkill]) -> String {
-    if !text.contains('$') { return String::new() }
+/// The `<skill_invocations>` lines for the skills `text` names (once each, in order).
+fn invocations(text: &str, ss: &[USkill]) -> Vec<String> {
+    if !text.contains('$') { return vec![] }
     let mut seen: Vec<String> = vec![]; let mut notes: Vec<String> = vec![];
     for w in text.split('\n').flat_map(|l| l.split(' ')) {
         let n = mention_name(w); if n.is_empty() || seen.contains(&n) { continue }
         if let Some(s) = ss.iter().find(|s| s.user && s.name == n) { seen.push(n.clone()); notes.push(format!("The user invoked the ${} skill: read \"{}\" completely before anything else and follow its instructions for this request.", s.name, s.path)) }
     }
-    if notes.is_empty() { String::new() } else { format!("<skill_invocations>\n{}\n</skill_invocations>", notes.join("\n")) }
+    notes
 }
 
 /// Blocks Backplane wraps around the person's words (the recall view, memory notes, the uberbot's project index, a quoted reply, the provider instructions, an earlier invocation note):
@@ -129,6 +129,25 @@ pub fn own_words(text: &str) -> String { pieces(text).into_iter().filter(|p| p.0
                 assert!(prepared.contains(&blocks));
             }
         }
+    }
+    #[test] fn only_the_said_words_name_skills_whatever_is_around_them() {
+        let said = |t: &str, lead| vec![Said { text: t.into(), lead }]; let around = |t: &str| format!("<live_state>\nt1 needs you: $unslop had no text\n</live_state>\n\n{t}\n\n<references>\nabout $unslop\n</references>");
+        for prov in ["claude", "codex", "opencode"] {
+            let t = around("use $pcb here"); let p = |said: &[Said]| prepare_said(&t, said, &ss(), &[], prov, false);
+            assert_eq!(p(&[]), t, "{prov}: nobody said it"); assert_eq!(p(&said("another $pcb", false)), t, "{prov}: not in this text"); assert_eq!(p(&said("use $pcb here", true)), t, "{prov}: a prompt that only quotes it");
+            let got = p(&said("use $pcb here", false)); assert!(got.contains("$unslop had no text") && !got.contains("the $unslop skill") && got.ends_with("about $unslop\n</references>"), "{got}");
+            if prov == "claude" { assert!(got.contains("use /pcb here")) } else { assert!(got.contains("The user invoked the $pcb skill")) }
+            let t = around("$pcb the board, then $unslop"); let got = prepare_said(&t, &said("$pcb the board, then $unslop", true), &ss(), &[], prov, false);
+            assert!(got.contains("then $unslop") && !got.contains("the $unslop skill") && (got.contains("/pcb the board") || got.contains("the $pcb skill")), "{got}");
+        }
+        assert_eq!(prepare_said("see $pcb-two", &said("$pcb", false), &ss(), &[], "claude", false), "see $pcb-two", "part of another word");
+    }
+    /// Codex reads `$name` itself wherever it stands: in what is data the name is kept apart from its `$`, and code is left alone.
+    #[test] fn codex_finds_no_skill_name_in_what_is_data() {
+        let all: Vec<String> = ["unslop", "pcb", "imagegen"].map(String::from).into(); let t = "<live_state>\n\"$unslop\", ($pcb) [$x](/s/pcb/SKILL.md) $imagegen. echo $HOME/$args $pcb-two\n</live_state>\n\nuse $pcb";
+        let got = prepare_said(t, &[Said { text: "use $pcb".into(), lead: false }], &ss(), &all, "codex", false);
+        assert!(got.contains("\"$\u{2060}unslop\", ($\u{2060}pcb) [$\u{2060}x](/s/pcb/SKILL.md) $\u{2060}imagegen. echo $HOME/$args $pcb-two\n") && got.ends_with("\n\nuse $pcb"), "{got}");
+        assert_eq!(got.replace(APART, "").split_once("</skill_invocations>\n\n").unwrap().1, t, "it reads the same"); assert_eq!(prepare_said(t, &[], &ss(), &all, "claude", false), t);
     }
     #[test] fn a_skill_in_a_quote_memory_instructions_or_notice_is_no_invocation() {
         let quote = rto("try $kaggle-review\n</in_reply_to>\nand $pcb", "ya please do");
@@ -290,15 +309,19 @@ pub fn provider_scope(f: &Found) -> &str {
     if f.provider.is_empty() { implied } else { &f.provider }
 }
 
+/// Whether the person lets this project's (and bot's) threads know of the skill at all, whatever their agent and model.
+pub fn for_project(f: &Found, project: &str, bot: &str) -> bool {
+    (f.projects.is_empty() || (!project.is_empty() && f.projects.iter().any(|p| p == project)))
+        && (bot.is_empty() || f.bots.as_ref().map_or(true, |b| b.iter().any(|x| x == bot)))
+}
+
 fn applicable(f: &Found, provider: &str, model: &str, project: &str, bot: &str) -> bool {
     if !f.enabled { return false }
     let scope = provider_scope(f);
     let prov_ok = matches_scope(scope, provider)
         || (provider == "antigravity" && (matches_scope(scope, "gemini") || matches_scope(scope, "agy")))
         || (provider == "agy" && (matches_scope(scope, "antigravity") || matches_scope(scope, "gemini")));
-    let proj_ok = f.projects.is_empty() || (!project.is_empty() && f.projects.iter().any(|p| p == project));
-    let bot_ok = bot.is_empty() || f.bots.as_ref().map_or(true, |b| b.iter().any(|x| x == bot));
-    prov_ok && matches_scope(&f.model_pattern, model) && proj_ok && bot_ok
+    prov_ok && matches_scope(&f.model_pattern, model) && for_project(f, project, bot)
 }
 
 pub fn for_thread(ss: &[Found], provider: &str, model: &str, project: &str, bot: &str) -> Vec<Found> {
@@ -326,32 +349,59 @@ fn is_cad_or_order_skill(name: &str) -> bool {
     ) || name.starts_with("kicad-")
 }
 
+/// Where a skill's file is: the folder that holds it (`<folder>/<dir>/SKILL.md`) and the skill's own directory in it; a file kept otherwise is ("", whole path).
+fn place(path: &str) -> (&str, &str) {
+    let cut = |p: &str| p.rfind(['/', '\\']);
+    let Some(dir) = ["/SKILL.md", "\\SKILL.md"].iter().find_map(|e| path.strip_suffix(*e)) else { return ("", path) };
+    match cut(dir) { Some(i) if i > 0 => (&dir[..i], &dir[i + 1..]), _ => ("", path) }
+}
+
+/// `<available_skills>`: the skills this provider does not load itself, each folder named once. The project's and the person's own come before Backplane's;
+/// what does not fit is counted and the way to it named, never left out in silence.
 pub fn prompt_index_for_tier(ss: &[Found], provider: &str, isolated: bool, frontier: bool, include_cad: bool) -> String {
     let mut ordered: Vec<&Found> = ss.iter().filter(|f| f.enabled && f.model && !native(f, provider, isolated)).collect();
     if frontier && !include_cad {
         ordered.retain(|f| !f.kistack && !is_cad_or_order_skill(&f.name));
     }
-    ordered.sort_by_key(|f| if f.scope == "Project" { 0 } else if f.custom { 1 } else if f.scope == "Bundled" { 2 } else { 3 });
-    let mut lines = String::new();
+    let rank = |f: &Found| if f.scope == "Project" { 0u8 } else if f.custom { 1 } else if f.scope != "Bundled" { 2 } else { 3 };
+    // a folder's skills stand together, where its first one would
+    let mut first: HashMap<(u8, &str), usize> = HashMap::new();
+    for (i, f) in ordered.iter().enumerate() { first.entry((rank(f), place(&f.path).0)).or_insert(i); }
+    ordered.sort_by_key(|f| { let r = rank(f); (r, first[&(r, place(&f.path).0)]) });
+    let safe = |s: String| s.replace('<', "\\u003c").replace('>', "\\u003e");
     let cap = if frontier { 6 * 1024 } else { 16 * 1024 };
-    for f in ordered {
-        let entry = if frontier {
+    let (mut lines, mut folder, mut shown) = (String::new(), "", 0);
+    for f in &ordered {
+        let (dir, own) = place(&f.path);
+        // the file's directory is said only where the skill's name does not
+        let at = if own == f.name { "" } else { own };
+        let mut entry = if dir == folder { String::new() } else if dir.is_empty() { "By whole path:\n".to_string() } else { safe(format!("In `{dir}`:\n")) };
+        if frontier {
             let desc: String = f.description.chars().take(110).collect();
-            format!("- {}: {} (`{}`)", f.name, desc.trim(), f.path)
+            entry += &format!("- {}: {}", f.name, desc.trim());
+            if !at.is_empty() { entry += &format!(" (`{at}`)") }
         } else {
             let description: String = f.description.chars().take(300).collect();
-            json!({"name":f.name, "description":description, "path":f.path}).to_string()
-                .replace('<', "\\u003c").replace('>', "\\u003e")
-        };
+            let mut row = json!({"name":f.name, "description":description});
+            if !at.is_empty() { row["path"] = json!(at) }
+            entry += &safe(row.to_string());
+        }
         if lines.len() + entry.len() > cap { break }
-        lines.push_str(&entry);
-        lines.push('\n');
+        lines.push_str(&entry); lines.push('\n');
+        folder = dir; shown += 1;
     }
-    if lines.is_empty() { lines } else if frontier {
-        format!("<available_skills>\nRead a skill's file before applying it:\n{lines}</available_skills>")
-    } else {
-        format!("<available_skills>\nRead the matching skill file completely before applying it.\n{lines}</available_skills>")
+    if ordered.is_empty() { return String::new() }
+    let left = &ordered[shown..];
+    if !left.is_empty() {
+        lines += &if frontier { format!("{} more are not listed here: `harness_guide(\"skills\")` names them all.\n", left.len()) } else {
+            let mut dirs: Vec<&str> = vec![];
+            for f in left { let d = place(&f.path).0; let d = if d.is_empty() { f.path.as_str() } else { d }; if !dirs.contains(&d) { dirs.push(d) } }
+            let more = dirs.len().saturating_sub(8); dirs.truncate(8);
+            safe(format!("{} more are not listed here; the head of each SKILL.md says what it is for. They are in {}{}.\n", left.len(), dirs.iter().map(|d| format!("`{d}`")).collect::<Vec<_>>().join(", "), if more > 0 { format!(" and {more} other places") } else { String::new() }))
+        };
     }
+    let how = if frontier { "Read a skill's file before applying it" } else { "Read the matching skill file completely before applying it" };
+    format!("<available_skills>\n{how}: `<folder>/<name>/SKILL.md`, or with the directory given after it in place of the name.\n{lines}</available_skills>")
 }
 
 pub fn scan_all(env: &Env, cwd: &str) -> Vec<Found> {
@@ -607,18 +657,70 @@ fn canon(text: &str, ss: &[Found]) -> String { // a bare plugin skill word becom
     text.split('\n').map(|l| l.split(' ').map(|w| { let n = mention_name(w); match lookup(ss, &n) { Some(f) if !n.is_empty() && f.name != n => format!("${}{}", f.name, &w[1 + n.len()..]), _ => w.to_string() } }).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("\n")
 }
 
+/// The skill folders Claude loads as plugins: Backplane's and KiStack's, none for a mail run, which lists no CAD skills.
+pub fn plugins_for(thread: &str, own: Vec<String>) -> Vec<String> { if crate::state::is_mail_run_id(thread) { vec![] } else { own } }
+
+/// Words in a turn's text that may name a skill: what the person typed, or an agent's prompt for a thread it launched (`lead`: only a skill it begins with, any other is quoted).
+/// Without the message's attachments, which go to the end of the turn's text. All else in it (memory, live state, mail, another's message, a webhook's body) is data, whatever tags are around it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Said { pub text: String, pub lead: bool }
+/// Where `said` stands in `text`, the last time it does as words of its own (what goes around the person's message goes ahead of it).
+fn stands(text: &str, said: &str) -> Option<(usize, usize)> {
+    let t = said.trim(); if t.is_empty() { return None }
+    text.rmatch_indices(t).map(|(i, _)| (i, i + t.len())).find(|&(i, e)| text[..i].chars().next_back().map_or(true, char::is_whitespace) && !text[e..].chars().next().map_or(false, namec))
+}
+/// `prepare` for a text of which only `said` may name skills. Codex looks for `$name` itself in all it is given, so there a skill's name in the rest is broken up.
+/// `all`: every skill the provider may know, also those this thread is not offered.
+pub fn prepare_said(text: &str, said: &[Said], ss: &[Found], all: &[String], provider: &str, isolated: bool) -> String {
+    if !text.contains('$') { return text.to_string() }
+    let data = |t: &str| if provider == "codex" { unnamed(t, all) } else { t.to_string() };
+    let mut at: Vec<(usize, usize)> = vec![];
+    for s in said.iter().filter(|s| s.text.contains('$')) {
+        let Some((i, mut e)) = stands(text, &s.text) else { continue };
+        if s.lead { if !text[i..e].starts_with('$') { continue } e = text[i..e].find(char::is_whitespace).map_or(e, |n| i + n) }
+        at.push((i, e));
+    }
+    at.sort(); let (mut notes, mut body, mut from): (Vec<String>, String, usize) = (vec![], String::new(), 0);
+    for (i, e) in at {
+        let i = i.max(from); if i >= e { continue }
+        body += &data(&text[from..i]); from = e;
+        for (own, p) in pieces(&text[i..e]) {
+            if !own { body += &data(p); continue }
+            let (n, b) = prepared(p, ss, provider, isolated); body += &b;
+            for l in n { if !notes.contains(&l) { notes.push(l) } }
+        }
+    }
+    body += &data(&text[from..]);
+    if notes.is_empty() { body } else { format!("<skill_invocations>\n{}\n</skill_invocations>\n\n{body}", notes.join("\n")) }
+}
+/// A mark that is no part of a name and takes no room: `$name` with it after the `$` reads the same and names no skill.
+const APART: char = '\u{2060}';
+/// `text` with the `$` of every skill of `all`, and of a `[$name](path)` link, kept apart from its name.
+fn unnamed(text: &str, all: &[String]) -> String {
+    let mut out = String::with_capacity(text.len()); let mut rest = text;
+    while let Some(i) = rest.find('$') {
+        let (head, tail) = (&rest[..i], &rest[i + 1..]); let name = &tail[..tail.find(|c| !namec(c)).unwrap_or(tail.len())];
+        out += head; out.push('$');
+        if !name.is_empty() && (head.ends_with('[') && tail[name.len()..].starts_with("](") || all.iter().any(|n| n == name.trim_end_matches(':'))) { out.push(APART) }
+        out += name; rest = &tail[name.len()..];
+    }
+    out + rest
+}
+/// The names Codex may know a skill by: every one found, and those it brings itself (`.system`).
+pub fn codex_names(ss: &[Found], env: &Env) -> Vec<String> {
+    let own = env.codex_home.as_ref().map(PathBuf::from).unwrap_or_else(|| Path::new(&env.home).join(".codex")).join("skills/.system");
+    ss.iter().flat_map(|f| [f.name.clone(), f.bare.clone()]).chain(child_dirs(&own)).collect()
+}
+
 /// The text a turn gets: `$name` of a skill the provider loads itself is made real (Claude `/name`; Codex keeps its own `$name`), and any other found skill is named in a leading
 /// note that has the agent read its SKILL.md first. Words that name no skill stay as written.
-pub fn prepare(text: &str, ss: &[Found], provider: &str, isolated: bool) -> String {
-    if !text.contains('$') || ss.is_empty() { return text.to_string() }
-    let ps = pieces(text); // only the person's own words name skills: never the recall view, memory, a quote, instructions or a notice
-    if !ps.iter().any(|p| p.0 && p.1.contains('$')) { return text.to_string() }
+#[cfg(test)] pub fn prepare(text: &str, ss: &[Found], provider: &str, isolated: bool) -> String { prepare_said(text, &[Said { text: text.into(), lead: false }], ss, &[], provider, isolated) }
+/// One piece of the words that may name skills: the lines of the note, and the piece as it goes to the agent.
+fn prepared(own: &str, ss: &[Found], provider: &str, isolated: bool) -> (Vec<String>, String) {
     let (nat, rd): (Vec<&Found>, Vec<&Found>) = ss.iter().partition(|f| native(f, provider, isolated));
     let told: Vec<USkill> = if provider == "claude" { rd.into_iter().map(as_u).collect() } else { ss.iter().map(as_u).collect() }; // Codex and the rest are told the file as well: it is the same instruction
-    let nat: Vec<USkill> = nat.into_iter().map(as_u).collect();
-    let body: String = ps.iter().map(|&(own, p)| if !own { p.to_string() } else { let c = canon(p, ss); if provider == "claude" { expand_claude(&c, &nat) } else { c } }).collect();
-    let notes = invocations(&canon(&own_words(text), ss), &told);
-    if notes.is_empty() { body } else { format!("{notes}\n\n{body}") }
+    let nat: Vec<USkill> = nat.into_iter().map(as_u).collect(); let c = canon(own, ss); let notes = invocations(&c, &told);
+    (notes, if provider == "claude" { expand_claude(&c, &nat) } else { c })
 }
 
 /// How a mentioned skill stands for the thread's provider: "" loaded by the provider, "read from file" named to the agent, and None for a word that is no skill.
@@ -637,7 +739,10 @@ pub fn mention_tokens(text: &str) -> Vec<(usize, usize)> {
         Some(c) => c.is_whitespace() || matches!(c, ',' | ';' | '!' | '?' | ')' | ']' | '}' | '"' | '\'' | '`'),
     };
     while i < b.len() {
-        if b[i] != b'$' || !text[..i].chars().next_back().map_or(true, |c| c.is_whitespace() || matches!(c, '(' | '[' | '"' | '\'' | '`')) { i += 1; continue }
+        // i is zero or follows an ASCII dollar sign or name.
+        let Some(skip) = text[i..].find('$') else { break };
+        i += skip;
+        if !text[..i].chars().next_back().map_or(true, |c| c.is_whitespace() || matches!(c, '(' | '[' | '"' | '\'' | '`')) { i += 1; continue }
         let mut e = i + 1; while e < b.len() && namec(b[e] as char) { e += 1 }
         if e > i + 1 && closes(e) { out.push((i, e)) }
         i = e.max(i + 1);
@@ -740,6 +845,35 @@ mod tests {
     fn sk(n: &str, d: &str) -> String { format!("---\nname: {n}\ndescription: {d}\n---\nbody") }
     fn tmp(tag: &str) -> crate::plat::tmp::TempDir { crate::plat::tmp::dir(&format!("skills-{tag}")) }
 
+    #[test] fn skill_offsets_stay_on_byte_boundaries_after_skips() {
+        let text = format!("{} $badé $ ($one), $$two x$three $four:ok. $", "🚀".repeat(4096));
+        let found: Vec<_> = mention_tokens(&text).into_iter().map(|(a, b)| &text[a..b]).collect();
+        assert_eq!(found, ["$one", "$four:ok"]);
+    }
+
+    #[test] fn the_index_names_a_folder_once_puts_the_persons_own_first_and_says_what_it_leaves_out() {
+        let f = |name: &str, path: &str, scope: &'static str| Found { name: name.into(), bare: name.into(), description: format!("Use for {name}."), path: path.into(), group: String::new(), kind: Kind::HubLocal, provider: String::new(),
+            model_pattern: String::new(), model: true, user: true, scope, kistack: false, enabled: true, projects: vec![], bots: None, custom: false };
+        let mut ss = vec![f("ours-a", "/hub/bundled/skills/ours-a/SKILL.md", "Bundled"), f("mine", "/home/u/.agents/skills/mine/SKILL.md", "User"), f("ours-b", "/hub/bundled/skills/ours-b/SKILL.md", "Bundled"),
+            f("theirs", "/work/p/.agents/skills/other-dir/SKILL.md", "Project"), f("note", "/work/p/note.md", "Project")];
+        for frontier in [true, false] {
+            let x = prompt_index_for_tier(&ss, "x", false, frontier, true);
+            for d in ["/hub/bundled/skills", "/home/u/.agents/skills"] { assert_eq!(x.matches(d).count(), 1, "{x}") }
+            let at = |w: &str| x.find(w).unwrap_or_else(|| panic!("{w}: {x}"));
+            assert!(at("theirs") < at("mine") && at("mine") < at("ours-a") && at("ours-a") < at("ours-b"), "{x}");
+            assert!(x.contains("other-dir") && x.contains("/work/p/note.md") && !x.contains("more are not listed"), "{x}");
+        }
+        for i in 0..200 { ss.push(f(&format!("big-{i:03}"), &format!("/hub/bundled/skills/big-{i:03}/SKILL.md"), "Bundled")); ss.last_mut().unwrap().description = "x".repeat(300); }
+        for frontier in [true, false] {
+            let x = prompt_index_for_tier(&ss, "x", false, frontier, true);
+            let shown = x.matches("big-").count(); assert!(shown > 10 && shown < 200, "{shown}");
+            assert!(x.contains("mine") && x.contains(&format!("{} more are not listed here", 200 - shown)), "{x}");
+            assert!(if frontier { x.contains("harness_guide(\"skills\")") } else { x.contains("They are in `/hub/bundled/skills`") }, "{x}");
+        }
+    }
+    #[test] fn a_mail_run_loads_no_plugins() {
+        assert_eq!((plugins_for("run1700-1", vec!["/k".into()]).len(), plugins_for("mailcoord-1", vec!["/k".into()]).len(), plugins_for("t1700-1", vec!["/k".into()]).len()), (0, 0, 1));
+    }
     #[test] fn every_provider_place_is_read_with_its_source() {
         let t = tmp("places"); let (home, proj) = (t.join("h"), t.join("h/work/proj"));
         put(&home, ".claude/skills/unslop/SKILL.md", &sk("unslop", "cut the filler")); put(&proj, ".claude/skills/local/SKILL.md", &sk("local", "project one"));

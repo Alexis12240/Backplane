@@ -30,7 +30,7 @@ impl Waits {
 /// Whether the hub may start a turn of this thread by itself after such a kill, whatever became of the turn.
 fn may(w: &World, th: &str) -> bool {
     !crate::copy::on() && !crate::guard::safe() && !crate::state::is_mail_run_id(th) && w.setting(KEY) == "on"
-        && w.setting(&format!("provider.resume.{th}")).is_empty() && w.threads.get(th).is_some_and(|t| world::carry_may(t, &w.setting("restart.continue")))
+        && w.setting(&format!("provider.resume.{th}")).is_empty() && w.threads.get(th).is_some_and(|t| !t.off && world::carry_may(t, &w.setting("restart.continue")))
 }
 /// The wait to write as the kill ends the turn, None for today's card alone: not allowed, resumed less than EVERY_S ago, or a delegated task (its
 /// parent is told it failed and may start another; a second worker on the same task helps nobody).
@@ -116,15 +116,16 @@ impl Actor {
             let id = halt::resume_id(&halt::waits_for(&raw));
             let mut with = vec![set(key.clone(), json!({"done": now}).to_string(), now), set(halt::key(&th, &halt::waits_for(&raw)), halt::took(&card, "auto"), now)];
             if !last.is_empty() { with.push(set(format!("failed.{last}"), String::new(), now)) }
-            if let Err(e) = self.user(false, id, halt::RESUME_TEXT.into(), "user".into(), Some(("backplane".into(), "halt".into(), String::new())), with, Value::Null).await { eprintln!("agents: {th}: not resumed after a memory stop: {e}") }
+            if let Err(e) = self.user(None, false, id, halt::RESUME_TEXT.into(), "user".into(), Some(("backplane".into(), "halt".into(), String::new())), with, Value::Null).await { eprintln!("agents: {th}: not resumed after a memory stop: {e}") }
         }
         // still there: it did not stand, or the turn was refused (a budget). One try: the card is the person's again
-        self.halt_drop().await
+        self.halt_drop().await;
     }
     /// The wait is over without a resume (a Stop too): the card keeps its buttons.
-    pub(super) async fn halt_drop(&mut self) {
+    /// false: the log did not take it.
+    pub(super) async fn halt_drop(&mut self) -> bool {
         let key = halt::wait_key(&self.th); let waits = { let w = self.ag.world().await; !halt::waits_for(&w.setting(&key)).is_empty() };
         self.ag.halt_wait.forget(&self.th);
-        if waits { self.commit(vec![set(key, String::new(), now_s())]).await }
+        !waits || self.commit(vec![set(key, String::new(), now_s())]).await
     }
 }

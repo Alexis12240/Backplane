@@ -38,3 +38,34 @@ so a CLI installed by hand in a terminal shows up without restarting Backplane.
 The default agent (Settings › Agents › Provider) when it is installed. Otherwise, the first installed agent with a connected account (the same
 "connected" that Settings › Accounts shows), else the first installed one. A thread no agent has answered yet that is on an agent that is not
 installed moves to that agent once the check finds it. A thread with a conversation keeps its agent: its picker says the agent is missing.
+
+## Changing the speed in a Codex conversation
+
+`codex exec resume` keeps the service tier a conversation was started with and has no way to change it (checked with 0.167.0 and 0.180.0; asked upstream in
+openai/codex#71970). `codex exec fork` has one. So when the speed chosen in Backplane is not the one Codex saved in the conversation, the next turn goes on in
+a fork: the thread and its whole history stay, the Codex session id under it is a new one, and its token totals count on. The fork has a prompt cache key of
+its own, so the first turn after a change may find less of the conversation in the cache. Turns at an unchanged speed resume as before
+(`native/host/src/agents/providers/codex_tier.rs`).
+
+Normal means Normal: a `service_tier` of fast or ultrafast in Codex's own config (its `/fast` writes one there) does not apply to a model whose speed Backplane
+offers. Another tier there, such as flex, does.
+
+## What a company's policy takes from each agent
+
+A Backplane Enterprise policy can take away the shell, file writes, web search and web fetch. Backplane passes that to each agent by the agent's
+own switch, at every start and in every permission mode. Without a policy every agent starts as it always did.
+
+| Agent | Shell | File writes | Web search | Web fetch |
+|---|---|---|---|---|
+| Claude Code | yes | its own edit tools | yes | yes |
+| Codex | yes | yes, its read-only sandbox (shell commands cannot write either) | yes | yes (one tool does both, so either rule takes it) |
+| Grok | yes | its own edit tools | yes, but not its search of X posts | yes |
+| Antigravity (`agy`) | yes | its own edit tools | **not enforced** | yes |
+| OpenCode | yes | its own edit tools | yes | yes |
+| Pi | yes | its own edit tools | has none | has none |
+| Antigravity (Backplane's pinned agent), Muse Code, Oh My Pi, DeepSeek Harness | **not enforced** | **not enforced** | **not enforced** | **not enforced** |
+
+- "Its own edit tools": a shell command can still write a file, and can still reach the web. To rule that out, take the shell away as well.
+- Backplane's own tools and MCP servers follow their own rules of the policy, with every agent.
+- An agent the policy should not allow at all is taken away with the provider rules.
+- OpenCode: a permission the person set for one of OpenCode's own agents (`agent.<name>.permission`) can win over this.

@@ -72,6 +72,7 @@ data class DEntry(
     val term: DTermRef? = null, // a chat terminal (feature `terms`, kind "term"): its card
     val handoff: DHandoff? = null, // a `/give` received (kind "handoff"): its card
     val push: DPush? = null, // mailroom push notification card (data/1 `push`)
+    val launched: List<DLaunchedThread> = emptyList(), // threads kicked off by `thread_launch` in this turn (data/1 `launched`)
     val replyTo: DReplyTo? = null, // the person's reply to a message (data/1 `replyTo`): the chip over the bubble
     val voice: DVoiceMark? = null, // spoken (data/1 `voice`): the mic on the bubble, the engine and its confidence
     val copy: List<CopyPiece>? = null, // what of a reply or a notice is to copy (feature `copy`, data/1 `copy`); null: the hub said nothing
@@ -82,6 +83,63 @@ data class DEntry(
     val images: List<String> = emptyList(), // the images a reply names (feature `replyImages`): drawn inline, fetched via `message.image`
     val replyParam: Map<String, String>? = null, // phone-only: the `replyTo {id, text}` a message this phone is sending carries (feature `reply`), for Retry
     val refs: List<DPillRef> = emptyList(), // the person's message: its reference words as the hub resolved them (data/1 `refs`): each a pill in the word's place
+    val links: List<DNamedLink> = emptyList(), // what the hub calls the Backplane references of the text (data/1 `links`): shown in the id's place (RefLinks.kt)
+    val imageEntry: String = "", // what `message.image` is asked with for a message of a linked machine; "": its id
+)
+/** A thread kicked off by `thread_launch` during a turn (data/1 `launched`), shown as a compact clickable pill. */
+data class DLaunchedThread(
+    val threadId: String,
+    val title: String = "",
+    val projectId: String = "",
+    val projectName: String = "",
+    val machine: String = "",
+    val label: String = "",
+    val url: String = "",
+    val replyTo: String = "",
+    val at: Long = 0L,
+) {
+    fun displayLabel(): String {
+        val trimmed = label.trim()
+        if (trimmed.isNotEmpty()) return trimmed
+        val p = projectName.trim().trimStart('%')
+        val t = title.trim()
+        val tid = threadId.trim()
+        val base = when {
+            p.isNotEmpty() && t.isNotEmpty() -> "%$p · $t"
+            t.isNotEmpty() -> t
+            p.isNotEmpty() -> "%$p · $tid"
+            else -> tid
+        }
+        val m = machine.trim().trimStart('~')
+        return if (m.isEmpty()) base else "$base · ~$m"
+    }
+    fun openUrl(): String = url.trim().ifEmpty { "backplane://thread/${threadId.trim()}" }
+}
+fun dedupeLaunchedThreads(items: List<DLaunchedThread>): List<DLaunchedThread> {
+    if (items.isEmpty()) return emptyList()
+    val seen = HashSet<String>()
+    val out = ArrayList<DLaunchedThread>(items.size)
+    for (item in items) {
+        val tid = item.threadId.trim()
+        if (tid.isEmpty() || !seen.add(tid)) continue
+        out.add(if (tid == item.threadId) item else item.copy(threadId = tid))
+    }
+    return out
+}
+fun parseLaunchedThreads(a: JSONArray?): List<DLaunchedThread> = dedupeLaunchedThreads(
+    a.list {
+        DLaunchedThread(
+            threadId = it.str("threadId"),
+            title = it.str("title"),
+            projectId = it.str("projectId"),
+            projectName = it.str("projectName"),
+            machine = it.str("machine"),
+            label = it.str("label"),
+            url = it.str("url"),
+            replyTo = it.str("replyTo"),
+            at = it.lng("at"),
+        )
+    },
 )
 /**
  * A reference word of a message or a draft (data/1 `refs`; docs/PHONE-DATA.md, Pills): the word as written with its sigil, what kind of thing
@@ -209,6 +267,7 @@ data class DThread(
     val forkOf: String = "", // a fork: the thread it forked from (data/1 `forkOf`); its menu offers Back to the original
     val chipResetAt: Long = 0, // epoch seconds for the percentage in chip
     val ctxPct: Int = -1, // how full its context is, 0..100 (data/1 `ctxPct`, the desktop composer's "ctx N%"); -1 not known
+    val bot: String = "", // the bot whose own thread it is (docs/BOT-THREADS.md); "" for a project's, a chat or a bot's chat
     val suggest: String = "", // the next prompt its agent predicted (data/1 `suggest`), for the empty message box; "" for none
 )
 /** The predicted prompts this phone no longer offers: `by` thread those put away with × or by a message sent (while the hub still says those very words), and
@@ -245,13 +304,18 @@ fun parseMemory(o: JSONObject?) = o?.takeIf { it.has("total") }?.let { DMemory(i
 // the picker under the composer (`thread.picker`): sections the hub lists, drawn in order; a press is `thread.pick`
 data class DChoice(val label: String, val value: String, val on: Boolean, val ok: Boolean, val why: String, val cost: String = "", val note: String = "") // cost: a speed detent's against Normal; note: CLI description (e.g. Codex effort note)
 data class DPickerSection(val title: String, val action: String, val choices: List<DChoice>, val dial: Boolean = false) // dial: the speed dial (issue #1166)
-data class DPicker(val chip: String, val sections: List<DPickerSection>)
+/** favorites: the starred models (`models.favorites`, the same on every machine and client); null from a hub that keeps none */
+data class DPicker(val chip: String, val sections: List<DPickerSection>, val favorites: List<DFavorite>? = null) {
+    /** The approval level in force, in the hub's words ("Full access"); "" when the hub lists none. */
+    val approval: String get() = sections.firstOrNull { it.action == "runtime" }?.choices?.firstOrNull { it.on }?.label ?: ""
+}
 /** What a new thread will run with, chosen before it exists. */
 data class DNewThreadChoice(val provider: String? = null, val model: String? = null, val effort: String? = null, val runtime: String? = null, val speed: String? = null) {
     fun set(action: String, value: String) = when (action) { "provider" -> copy(provider = value, model = "", effort = "", speed = ""); "model" -> copy(model = value); "effort" -> copy(effort = value); "speed" -> copy(speed = value); else -> copy(runtime = value) }
-    fun into(p: JSONObject, skipEmpty: Boolean = false): JSONObject { listOf("provider" to provider, "model" to model, "effort" to effort, "runtime" to runtime, "speed" to speed).forEach { (k, v) -> if (v != null && (v.isNotEmpty() || !skipEmpty)) p.put(k, v) }; return p }
+    /** `skipEmpty` (`thread.create`): what was not picked is not sent and is then the hub's default, as on the desktop. An empty model is a pick too: the picker's "default". */
+    fun into(p: JSONObject, skipEmpty: Boolean = false): JSONObject { listOf("provider" to provider, "model" to model, "effort" to effort, "runtime" to runtime, "speed" to speed).forEach { (k, v) -> if (v != null && (v.isNotEmpty() || !skipEmpty || k == "model")) p.put(k, v) }; return p }
 }
-fun parsePicker(o: JSONObject) = DPicker(o.str("chip"), o.optJSONArray("sections").list { s -> DPickerSection(s.str("title"), s.str("action"), s.optJSONArray("choices").list { c -> DChoice(c.str("label").ifEmpty { c.str("value") }, c.str("value"), c.optBoolean("on"), c.optBoolean("ok", true), c.str("why"), c.str("cost"), c.str("note")) }, s.optBoolean("dial")) })
+fun parsePicker(o: JSONObject) = DPicker(o.str("chip"), o.optJSONArray("sections").list { s -> DPickerSection(s.str("title"), s.str("action"), s.optJSONArray("choices").list { c -> DChoice(c.str("label").ifEmpty { c.str("value") }, c.str("value"), c.optBoolean("on"), c.optBoolean("ok", true), c.str("why"), c.str("cost"), c.str("note")) }, s.optBoolean("dial")) }, o.optJSONArray("favorites")?.let { a -> (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map(::parseFavorite) })
 /** Multi-word case-insensitive filter shared by composer and swarm model pickers (never truncates; normalizes version hyphens and dots with digit boundaries). */
 object ModelFilter {
     private fun isAsciiDigit(c: Char): Boolean = c in '0'..'9'
@@ -331,6 +395,7 @@ fun parseEntry(o: JSONObject) = DEntry(
     term = o.optJSONObject("term")?.let { DTermRef(it.str("key"), it.str("id"), it.str("title"), it.optInt("cols", 80), it.optInt("rows", 24), it.str("cmd")) },
     handoff = o.optJSONObject("handoff")?.let(::parseHandoff),
     push = o.optJSONObject("push")?.let(::parsePush),
+    launched = parseLaunchedThreads(o.optJSONArray("launched")),
     replyTo = o.optJSONObject("replyTo")?.takeIf { it.str("id").isNotEmpty() }?.let { DReplyTo(it.str("id"), it.str("quote")) },
     voice = o.optJSONObject("voice")?.let(::parseVoiceMark),
     copy = parseCopy(o.optJSONArray("copy")),
@@ -339,6 +404,8 @@ fun parseEntry(o: JSONObject) = DEntry(
     h = o.str("h"),
     queued = o.optBoolean("queued", false),
     refs = parsePillRefs(o.optJSONArray("refs")),
+    links = parseNamedLinks(o.optJSONArray("links")),
+    imageEntry = o.optString("imageEntry"),
     files = parseFileLinks(o.optJSONArray("files")),
     images = o.optJSONArray("images")?.let { a -> (0 until a.length()).mapNotNull { a.optString(it).takeIf(String::isNotEmpty) } } ?: emptyList(),
 )
@@ -349,7 +416,7 @@ fun parseProject(o: JSONObject) = DProject(o.str("id"), o.str("title"), o.str("r
     parseMark(o.optJSONObject("mark")), o.str("also"), o.optJSONArray("newOn").list { DNewOn(it.str("value"), it.str("label"), it.optBoolean("away")) }, o.str("runsOn"), o.str("key"), o.optBoolean("gone"))
 fun parseThread(o: JSONObject) = DThread(
     o.str("id"), o.str("project"), o.str("title"), o.str("state"), o.lng("updatedAt"), o.optBoolean("pinned"), o.optBoolean("settled"), o.optBoolean("archived"),
-    o.str("provider"), o.str("model"), o.str("preview"), o.optInt("waiting", 0), o.str("parent"), o.str("effort"), o.str("runtime"), o.str("chip"), o.lng("settledAt"), o.optBoolean("history"), parseMark(o.optJSONObject("mark")), o.optInt("pinOrder", 0), o.str("status"), o.str("swarm"), parseMemory(o.optJSONObject("memory")), parsePlanMode(o.optJSONObject("planMode")), forkOf = o.str("forkOf"), chipResetAt = o.lng("chipResetAt"), ctxPct = o.optInt("ctxPct", -1), suggest = o.str("suggest"),
+    o.str("provider"), o.str("model"), o.str("preview"), o.optInt("waiting", 0), o.str("parent"), o.str("effort"), o.str("runtime"), o.str("chip"), o.lng("settledAt"), o.optBoolean("history"), parseMark(o.optJSONObject("mark")), o.optInt("pinOrder", 0), o.str("status"), o.str("swarm"), parseMemory(o.optJSONObject("memory")), parsePlanMode(o.optJSONObject("planMode")), forkOf = o.str("forkOf"), chipResetAt = o.lng("chipResetAt"), ctxPct = o.optInt("ctxPct", -1), suggest = o.str("suggest"), bot = o.str("bot"),
 )
 fun parseProjects(a: JSONArray?) = a.list(::parseProject)
 fun parseThreads(a: JSONArray?) = a.list(::parseThread)
@@ -554,6 +621,44 @@ object HubSays {
     /** `as: "datetime"`: a moment that may be days away (a grant's end): the day and the time, as [locale] writes them. */
     fun dateTime(ms: Long, locale: java.util.Locale = this.locale, zone: java.util.TimeZone = java.util.TimeZone.getDefault()): String =
         java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT, locale).also { it.timeZone = zone }.format(java.util.Date(ms))
+
+    private val stampCals = ThreadLocal.withInitial { HashMap<String, java.util.Calendar>() }
+    private val stampFmts = ThreadLocal.withInitial { HashMap<String, java.text.SimpleDateFormat>() }
+
+    /** A message's time: `HH:mm` today, day + clock on another day of the same year, and with the year when it differs from [nowMs] in [zone]. */
+    fun stamp(ms: Long, lang: String = Tr.lang, zone: java.util.TimeZone = java.util.TimeZone.getDefault(), nowMs: Long = System.currentTimeMillis()): String {
+        if (ms <= 0L) return ""
+        val zid = zone.id
+        val cals = stampCals.get()!!
+        val cal = cals.getOrPut(zid) { java.util.Calendar.getInstance(zone) }
+        cal.timeInMillis = nowMs
+        val nowYear = cal.get(java.util.Calendar.YEAR)
+        val nowDoy = cal.get(java.util.Calendar.DAY_OF_YEAR)
+        cal.timeInMillis = ms
+        val sameYear = cal.get(java.util.Calendar.YEAR) == nowYear
+        val sameDay = sameYear && cal.get(java.util.Calendar.DAY_OF_YEAR) == nowDoy
+        val form = when {
+            sameDay -> "hm"
+            lang == "ja" -> if (sameYear) "ja" else "jay"
+            lang == "es" -> if (sameYear) "es" else "esy"
+            else -> if (sameYear) "en" else "eny"
+        }
+        val key = "$form|$zid"
+        val fmt = stampFmts.get()!!.getOrPut(key) {
+            val f = when (form) {
+                "hm" -> java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
+                "ja" -> java.text.SimpleDateFormat("M月d日(E) HH:mm", java.util.Locale.JAPANESE)
+                "jay" -> java.text.SimpleDateFormat("yyyy年M月d日(E) HH:mm", java.util.Locale.JAPANESE)
+                "es" -> java.text.SimpleDateFormat("EEE d MMM HH:mm", java.util.Locale("es", "ES"))
+                "esy" -> java.text.SimpleDateFormat("EEE d MMM yyyy HH:mm", java.util.Locale("es", "ES"))
+                "en" -> java.text.SimpleDateFormat("EEE d MMM HH:mm", java.util.Locale.ENGLISH)
+                else -> java.text.SimpleDateFormat("EEE d MMM yyyy HH:mm", java.util.Locale.ENGLISH)
+            }
+            f.timeZone = zone
+            f
+        }
+        return fmt.format(java.util.Date(ms))
+    }
 
     /** One value as the catalog takes it; null when it cannot be said (its place stays unfilled, so its line draws nothing). */
     fun arg(a: JSONObject, locale: java.util.Locale = this.locale, zone: java.util.TimeZone = java.util.TimeZone.getDefault()): Any? {

@@ -27,6 +27,11 @@ struct Kept { files: u64, lane: Lane, /** the mains it was found not to be in */
 pub struct Quiet { kept: std::sync::Mutex<HashMap<(String, String, String), Kept>>, young: Duration }
 impl Default for Quiet { fn default() -> Self { Quiet { kept: Default::default(), young: YOUNG } } }
 
+// Move tests use a fixed observation time (2100-01-01 UTC) after all fixture writes.
+// Even with no minimum age a fresh Windows timestamp can be ahead of the wall clock.
+#[cfg(test)]
+fn fixture_now() -> SystemTime { UNIX_EPOCH + Duration::from_secs(4_102_444_800) }
+
 impl Quiet {
     #[cfg(test)] pub(super) fn at_once() -> Quiet { Quiet { young: Duration::ZERO, ..Default::default() } }
     /// `merge::lane`, and whether the answer is a kept one.
@@ -59,7 +64,11 @@ impl Quiet {
 
 fn files(root: &str, branch: &str, wt: &str, young: Duration) -> Option<u64> {
     if crate::files::git::git_env_set() { return None }
-    let mut s = Files { h: DefaultHasher::new(), old: SystemTime::now().checked_sub(young)? };
+    #[cfg(not(test))]
+    let now = SystemTime::now();
+    #[cfg(test)]
+    let now = if young.is_zero() { fixture_now() } else { SystemTime::now() };
+    let mut s = Files { h: DefaultHasher::new(), old: now.checked_sub(young)? };
     let (own, common) = s.checkout(Path::new(root))?;
     s.config(&own.join("config.worktree"))?;
     s.repository(&common)?;
@@ -68,11 +77,17 @@ fn files(root: &str, branch: &str, wt: &str, young: Duration) -> Option<u64> {
     if there {
         let (own, theirs) = s.checkout(Path::new(wt))?;
         s.config(&own.join("config.worktree"))?;
-        if theirs != common { s.repository(&theirs)?; }
+        // A linked checkout's commondir is canonical (on Windows it can have the verbatim prefix).
+        let shared = theirs == common || std::fs::canonicalize(&common).is_ok_and(|p| p == theirs);
+        if !shared { s.repository(&theirs)?; }
         let head = s.small(&own.join("HEAD"))??;
         match head.trim_end().strip_prefix("ref: ") {
             // its reflog too: git shows that one for a HEAD that has none of its own
-            Some(r) => { let b = r.strip_prefix("refs/heads/")?; s.branch(&theirs, b)?; s.lines(&theirs.join("logs/refs/heads").join(b))? }
+            Some(r) => {
+                let b = r.strip_prefix("refs/heads/")?;
+                // The assigned branch and its reflog were read above. A switch makes both branches matter.
+                if !shared || b != branch { s.branch(&theirs, b)?; s.lines(&theirs.join("logs/refs/heads").join(b))? }
+            }
             None => oid(&head)?,
         }
         s.lines(&own.join("logs/HEAD"))?;
@@ -94,6 +109,7 @@ impl Files {
     fn settled(&self, t: SystemTime) -> Option<()> { (t <= self.old).then_some(()) }
     /// The file's times, size and number; false when it is not there. None: too young, not a file, or an error.
     fn stat(&mut self, p: &Path) -> Option<bool> {
+        #[cfg(test)] tests::LOOKS.with(|v| { if let Some(paths) = v.borrow_mut().as_mut() { paths.push(p.to_owned()); } });
         use std::io::ErrorKind::{NotADirectory, NotFound};
         let gone = |e: &std::io::Error| matches!(e.kind(), NotFound | NotADirectory);
         let m = match std::fs::metadata(p) {
@@ -170,6 +186,23 @@ mod tests {
         let d = crate::plat::tmp::dir(&format!("quiet-{name}"));
         sh(&d, &["init", "-q", "-b", "main"]); commit(&d, "f", "a");
         let wt = format!("{}/.backplane/worktrees/w1", d.display()); sh(&d, &["worktree", "add", "-q", "-b", "w1", &wt]); commit(Path::new(&wt), "b", "b"); (d, wt)
+    }
+    thread_local! { pub(super) static LOOKS: std::cell::RefCell<Option<Vec<PathBuf>>> = const { std::cell::RefCell::new(None) }; }
+    #[test]
+    fn one_look_per_branch_and_reflog() {
+        let (d, wt) = repo("once");
+        for switched in [false, true] {
+            if switched { sh(Path::new(&wt), &["switch", "-c", "other"]) }
+            LOOKS.set(Some(vec![]));
+            let got = files(d.to_str().unwrap(), "w1", &wt, Duration::ZERO);
+            let paths = LOOKS.take().unwrap();
+            assert!(got.is_some());
+            for dir in [".git/refs/heads", ".git/logs/refs/heads"] {
+                let count = |b: &str| paths.iter().filter(|p| p.ends_with(Path::new(dir).join(b))).count();
+                assert_eq!(count("w1"), 1, "{dir}");
+                assert_eq!(count("other"), usize::from(switched), "{dir}");
+            }
+        }
     }
     fn at_once() -> Quiet { Quiet::at_once() }
     fn programs(r: &str, wt: &str) -> usize { git::started(r).len() + git::started(wt).len() }
@@ -250,10 +283,13 @@ mod tests {
         let (d, wt) = repo("young"); let l = Lanes { q: Quiet { young: Duration::from_secs(3600), ..Default::default() }, n: NotIn::default(), r: d.to_str().unwrap().into(), wt };
         for _ in 0..4 { assert!(!l.ask().await.1) }
         assert!(l.q.kept.lock().unwrap().is_empty());
-        // one dated in the future is never known
-        let l = Lanes { q: at_once(), ..l }; l.settle("old enough").await;
+        // Tomorrow is old enough for the fixture clock, but never known against the real one.
+        let mut l = Lanes { q: at_once(), ..l }; l.settle("old enough").await;
         std::fs::File::options().append(true).open(d.join(".git/config")).unwrap().set_modified(SystemTime::now() + Duration::from_secs(86400)).unwrap();
+        l.settle("ahead of the wall clock").await;
+        l.q.young = Duration::from_nanos(1); // real clock, even with the smallest positive age
         for _ in 0..4 { assert!(!l.ask().await.1) }
+        assert!(l.q.kept.lock().unwrap().is_empty());
     }
     #[tokio::test] async fn one_no_is_not_enough_and_an_hour_is() {
         let (d, wt) = repo("twice"); let mut l = Lanes { q: at_once(), n: NotIn::default(), r: d.to_str().unwrap().into(), wt }; let k = (l.r.clone(), "w1".to_string(), l.wt.clone());

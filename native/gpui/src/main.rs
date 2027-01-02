@@ -2,6 +2,7 @@
 // Windows: a window program, not a console one, so starting it (Explorer, the Start menu, the guard) opens no console window beside it.
 // What it prints still reaches a file or pipe it is given (the tests, `--exit-after` runs).
 #![cfg_attr(windows, windows_subsystem = "windows")]
+#[macro_use] #[path = "../../logline.rs"] mod logline;
 #[macro_use] mod devprof_macros; #[cfg(feature = "dev-profile")] mod devprof;
 #[path = "../../build_version.rs"] mod build_version;
 mod art;
@@ -11,6 +12,8 @@ mod delta;
 mod json_budget;
 mod hub;
 mod reconnect;
+mod silence;
+mod second;
 mod presses;
 mod i18n;
 #[cfg(test)]
@@ -31,6 +34,7 @@ mod mouse;
 mod mousecfg;
 mod keys;
 mod plat;
+mod keepfile;
 mod launch;
 mod install;
 mod local;
@@ -74,7 +78,7 @@ use script::{Pending,Step};
 use hub::{Command,Event};
 actions!(backplane,[Send,ClosePopup,CopySelection,SelectAllKey,ToggleSidebarKey,FocusSearchKey,OpenPaletteKey,FindInThreadKey]);
 pub struct Backplane { pub pair:Option<screens::pair::Ui>, pub paired:bool, /** the hubs this device knows (the first is in use) */ pub hubs:Vec<hubs::Hub>, /** the sidebar picker's menu is open */ pub hub_menu:bool, /** this window has a hub to go back to from the pairing form */ pub has_hub:bool,
-    pub input:Entity<screens::composer::Composer>, data:Value, status:String, /** when a connection that was up was lost, until it is back: drawn once it lasts (reconnect.rs `quiet`) */ lost:Option<Instant>, error:String, note:String,
+    pub input:Entity<screens::composer::Composer>, data:Value, status:String, /** when a connection that was up was lost, until it is back: drawn once it lasts (reconnect.rs `quiet`) */ lost:Option<Instant>, /** the connection is open and the hub has not said a word for so many seconds after it was asked something (silence.rs) */ silent:Option<u64>, error:String, note:String,
     tx:tokio::sync::mpsc::Sender<Command>, selected:String,
     /// Set on the list after a refusal, while what is typed there still belongs to the thread left.
     refused_list:Option<screens::drafts::RefusedList>,
@@ -99,7 +103,8 @@ impl Backplane {
     pub(crate) fn kicad_bring(&mut self,thread:&str,frame:&str,cx:&mut Context<Self>){
         if frame.is_empty()||!(self.selected==thread||self.selected.ends_with(&format!("|{thread}"))) {return}
         let Some(p)=self.screens.kicad.clone() else {return};
-        if !p.read(cx).in_page||p.read(cx).tab()==frame {return}
+        // an editor in a window of its own is on show there
+        if !p.read(cx).in_page||p.read(cx).tab()==frame||p.read(cx).is_apart(frame) {return}
         eprintln!("GPUI_LOG {}",serde_json::json!({"kicad_bring":frame,"from":p.read(cx).tab()}));
         let f=frame.to_string(); p.update(cx,|p,cx|p.show_kind_as(&f,"an agent's viewer_show (issue 1355)",crate::viewers::kicad_pane::ShowBy::Automatic,cx)); cx.notify(); // i18n-ok: a debug log cause
     }
@@ -159,7 +164,7 @@ impl Backplane {
             if changed || (caret_moved && text.contains(['@', '>', '%', '#', '&', '~', '$', '/'])) { this.send_draft_at(text, caret, cx); }
         }).detach();
         cx.subscribe(&input,|this,_,event:&screens::composer::ComposerEvent,cx|this.attach_event(event,cx)).detach();
-        cx.on_app_quit(|this,_|{let told=this.remote_leave();this.studio_close();crate::viewers::kicad_pane::release_all();crate::viewers::solidcraft_pane::release_all();this.screens.drafts.flush();this.screens.unsent_rooms.flush();crate::screens::waiting_files::close();told();async{}}).detach();
+        cx.on_app_quit(|this,cx|{let told=this.remote_leave();this.studio_close();crate::viewers::kicad_pane::release_all();crate::viewers::solidcraft_pane::release_all();this.texts_put_away(cx);this.screens.imp.settle();crate::screens::small_files::flush();crate::screens::waiting_files::close();told();async{}}).detach();
         // Closing the window ends the program at once (the window manager's close, Alt+F4): what must not be lost is put away first (the drafts
         // on disk, a screen recording stopped), then the process exits without gpui's teardown, which drew nothing and took a second or two
         // (the renderer's destroy before the window went, every entity's drop). The hub runs on; it sees the socket close.
@@ -168,8 +173,8 @@ impl Backplane {
         if std::env::current_exe().ok().and_then(|me|launch::guarded_install(&me)).is_some(){cx.spawn(async move|this,cx|loop{cx.background_executor().timer(Duration::from_secs(20)).await;if this.update(cx,|this,cx|this.to_moved_build(cx)).is_err(){break}}).detach();}
         // keep focused desk.look fresh without waking any UI repaint while an agent thinks silently past WINDOW_S
         {let tx_beat=tx.clone();let bg=cx.background_executor().clone();cx.background_executor().spawn(async move{loop{bg.timer(Duration::from_secs(screens::desk::BEAT_S)).await;if tx_beat.is_closed(){break}screens::desk::heartbeat(&tx_beat);}}).detach();}
-        {closing::asks_in(window);let weak=cx.entity().downgrade();window.on_window_should_close(cx,move|_,cx|{if weak.update(cx,|this,cx|this.close_window(cx)).is_err(){std::process::exit(0)}false});}
-        Self{pair,paired,hubs:hubs::load(),hub_menu:false,has_hub,input,data:Value::Null,status:"Connecting…".into(),lost:None,note:String::new(),error:art::assets_missing().unwrap_or_default(),tx,selected:String::new(),refused_list:None,drafts:saved.clone(),sent_wait:None,started,usable:false,first_frame:false,script_done:false,timeline:ListState::new(0,ListAlignment::Bottom,px(screens::timeline::LIST_OVERDRAW)),cats:art::Cats::new(),links_sent:false,links_last:String::new(),sidebar_open:local.sidebar_open,models_pending:false,local,project_page:None,arm_new:None,echo_seq:0,thread_cache:ThreadCache::default(),thread_source:"hub",confirm:None,ack_pending:None,recording:None,ui_epoch:0,controls:Vec::new(),ctl_last:String::new(),probes_last:String::new(),last_layout:String::new(),win_op:None,wake_at:None,reconnected:false,had_hello:false,hub_update_timer:false,app_update_timer:false,hub_upd_ready:false,click_info:None,timing:None,applied_at:None,apply_ms:0.0,render_us:0,swatches,gallery,fonts,theme_override:theme.as_deref().map(|t|t=="light"),script_window:window.window_handle(),steps,pending:None,seq:0,want_focus:false,script_total,screens:{let mut s=screens::Screens::new(cx,target,drafts_path,saved);s.elsewhere=elsewhere;s}}
+        {closing::asks_in(window,cx.entity().downgrade());let weak=cx.entity().downgrade();window.on_window_should_close(cx,move|_,cx|{if weak.update(cx,|this,cx|this.close_window(cx)).is_err(){std::process::exit(0)}false});}
+        Self{pair,paired,hubs:hubs::load(),hub_menu:false,has_hub,input,data:Value::Null,status:"Connecting…".into(),lost:None,silent:None,note:String::new(),error:art::assets_missing().unwrap_or_default(),tx,selected:String::new(),refused_list:None,drafts:saved,sent_wait:None,started,usable:false,first_frame:false,script_done:false,timeline:ListState::new(0,ListAlignment::Bottom,px(screens::timeline::LIST_OVERDRAW)),cats:art::Cats::new(),links_sent:false,links_last:String::new(),sidebar_open:local.sidebar_open,models_pending:false,local,project_page:None,arm_new:None,echo_seq:0,thread_cache:ThreadCache::default(),thread_source:"hub",confirm:None,ack_pending:None,recording:None,ui_epoch:0,controls:Vec::new(),ctl_last:String::new(),probes_last:String::new(),last_layout:String::new(),win_op:None,wake_at:None,reconnected:false,had_hello:false,hub_update_timer:false,app_update_timer:false,hub_upd_ready:false,click_info:None,timing:None,applied_at:None,apply_ms:0.0,render_us:0,swatches,gallery,fonts,theme_override:theme.as_deref().map(|t|t=="light"),script_window:window.window_handle(),steps,pending:None,seq:0,want_focus:false,script_total,screens:{let mut s=screens::Screens::new(cx,target,drafts_path);s.elsewhere=elsewhere;s}}
     }
     /// What the window's close keeps before the process exits: the drafts written (bounded, normally a few ms) and a screen recording ended.
     /// (KiCad's holders first: out of every container before the process ends, kicad_pane::release_all)
@@ -177,7 +182,7 @@ impl Backplane {
     /// Unsaved KiCad work is asked about first (closing.rs): the window then stays until the answer.
     pub fn close_window(&mut self,cx:&mut Context<Self>) {
         let me=cx.entity().downgrade();if !closing::free(cx,move|cx|{let _=me.update(cx,|this,cx|this.close_window(cx));}){return}
-        let t=Instant::now();self.before_exit();
+        let t=Instant::now();self.before_exit(cx);
         script::metric(self.started,"close",serde_json::json!({"put_away_ms":(t.elapsed().as_secs_f64()*1e6).round()/1e3}));std::process::exit(0)}
     /// The hub answered (at start, and after each restart): when an update moved the install to another build (launch::moved_build), this window is
     /// the old build's program, so it puts its drafts away and starts the new one with the same arguments, as closing and opening it would.
@@ -187,18 +192,19 @@ impl Backplane {
         let Some(app)=std::env::current_exe().ok().and_then(|me|launch::moved_build(&me)) else {return false};
         if closing::asking()||!closing::unsaved(cx).is_empty(){return false}
         /* i18n-ok: a log line */ eprintln!("GPUI_LOG {}",serde_json::json!({"moved_build":app.display().to_string()}));
-        self.put_away();
+        self.put_away(cx);
         let args:Vec<String>=std::env::args().skip(1).collect();
         /* i18n-ok: an env name */ let mut c=std::process::Command::new(&app);c.args(crate::hubs::relaunch_with(&args,&crate::hubs::load())).env_remove("BACKPLANE_GPUI_SCRIPT");
-        match c.spawn(){Ok(_)=>{self.remote_leave()();std::process::exit(0)}Err(e)=>{screens::waiting_files::stay();self.status=crate::i18n::tf("gpui.could.not.restart",&[("why",e.to_string().into())]);false}}
+        match c.spawn(){Ok(_)=>{self.remote_leave()();std::process::exit(0)}Err(e)=>{screens::waiting_files::stay();self.list_words_stay(cx);self.status=crate::i18n::tf("gpui.could.not.restart",&[("why",e.to_string().into())]);false}}
     }
-    fn before_exit(&mut self) {let told=self.remote_leave();self.put_away();told();}
+    fn before_exit(&mut self,cx:&App) {let told=self.remote_leave();self.put_away(cx);told();}
     /// `before_exit` without the word to another machine: for a restart, which may fail and leave this window as it is.
-    fn put_away(&mut self) {self.studio_close();prof_only!{let _=bp_prof::flush_now();}screens::desk::stop_instance_server();if self.screens.detach.window.is_some(){self.local.save();}crate::viewers::kicad_pane::release_all();crate::viewers::solidcraft_pane::release_all();self.screens.drafts.flush();self.screens.unsent_rooms.flush();crate::screens::waiting_files::close();/* after the drafts: it may wait for a slow desktop */#[cfg(target_os="linux")]screens::waiters::stop();drop(self.screens.imp.take_recording());}
+    fn put_away(&mut self,cx:&App) {self.studio_close();prof_only!{let _=bp_prof::flush_now();}screens::desk::stop_instance_server();if self.screens.detach.window.is_some(){self.local.save();}crate::viewers::kicad_pane::release_all();crate::viewers::solidcraft_pane::release_all();self.texts_put_away(cx);self.screens.imp.settle();crate::screens::small_files::flush();crate::screens::waiting_files::close();/* after the drafts: it may wait for a slow desktop */#[cfg(target_os="linux")]screens::waiters::stop();drop(self.screens.imp.take_recording());}
     fn connection_status(&mut self, s: String) {
         if s!="Connected" {self.screens.projects.launching=None;}
         if s == "Hub is opening its log…" { self.screens.hubbar.snapshot = false; } // i18n-ok: protocol status
         if s != "Connected" {
+            screens::notify_diag::interrupted();
             self.remote_disconnected();
             screens::accounts::gateway_lost(self);
             // the uploads' ends are told to the next connection (attach_ends.rs), so their batches stay
@@ -228,10 +234,11 @@ impl Backplane {
         // told to every window up to 30 times a second while any page moves: it only wakes the fetcher, and the picture that comes draws its own pane
         let quiet=matches!(event,Event::BrowserShot(..));
         let timed=perf::hooked().then(||(event.name(),Instant::now()));
-        if matches!(&event,Event::Error(_))||matches!(&event,Event::Status(s) if s!="Connected"){self.voice_mic_down(cx);self.screens.folder_waits.lost();} // i18n-ok: protocol status
+        if matches!(&event,Event::Error(_))||matches!(&event,Event::Status(s) if s!="Connected"){self.voice_mic_down(cx);if let Some(k)=self.screens.kcomment.as_mut(){k.posting=None;}self.screens.folder_waits.lost();self.screens.popup_fast=None;self.screens.mgmt.plan_ui.note_pending = None;screens::codeedit::cut(self);self.screens.plots.mounted().for_each(|p|p.markup.cut());self.first_cut();} // i18n-ok: protocol status
+        if matches!(&event,Event::Status(_)|Event::Error(_)) {self.silent=None;}
         if let Some(s)=hub::status_for(&event){
             if self.status=="Connected" { // i18n-ok: protocol status
-                self.lost=Some(Instant::now());
+                self.lost=Some(Instant::now());self.studio_lost();
                 cx.spawn(async move |weak,cx|{cx.background_executor().timer(reconnect::QUIET).await;let _=weak.update(cx,|this,cx|if this.lost.is_some(){cx.notify();});}).detach();
             }
             self.status=s.into();
@@ -246,6 +253,7 @@ impl Backplane {
             Event::NetWake=>{self.wake_at=Some(Instant::now());self.m("net",serde_json::json!({"event":"hub_reachable_again"}));},
             Event::Picture(r,timing)=>{
                 self.screens.hubbar.snapshot = r["shown"].is_object();
+                self.screens.parts.project_fold.picture(&mut self.data, &r["shown"]);
                 let t_apply=Instant::now();self.ui_epoch+=1;
                 if let Some(w)=self.wake_at.take(){self.reconnected=true;self.m("net",serde_json::json!({"event":"reconnected","ms":(w.elapsed().as_secs_f64()*1e6).round()/1e3}));}
                 let mut r=r;let prev=self.data["thread"].take();let prev_bot=self.data["bot"].take();self.data=r["shown"].take();self.sync_room_posts();{use screens::attach_ends::keep;let open:Vec<&str>=r["attachAgain"].as_array().into_iter().flatten().filter_map(|p|p.as_str()).collect();keep(&prev,&mut self.data["thread"],&open);keep(&prev_bot,&mut self.data["bot"],&open);}screens::sound::on_data(&self.data);if self.screens.streamer.why.is_some(){self.streamer_apply(cx);}mousecfg::apply(&self.data["mouse"]);crate::viewers::kicad_pane::test_hold_key(&mut self.data);screens::picker::reconcile_fav_pending(&self.data["thread"],&mut self.screens.pick.fav_pending);self.screens.settings_ui.in_flight.reconcile(&self.data["settings"]);self.picker_migrate_local_favs();self.picture_applied(cx);self.kicad_warm();screens::histbar::picture(self);
@@ -257,7 +265,7 @@ impl Backplane {
                 }
                 self.timeline_picture(prev,&r["window"]);
                 if self.data["deleting"].is_object(){eprintln!("GPUI_LOG {{\"deleting\":{}}}",self.data["deleting"]["id"]);}let selected=string(&self.data["thread"],"id");
-                screens::accounts::thread_changed(self,&selected);if !selected.is_empty() {let selected=screens::attach::raw_id(&selected).to_string();self.picture_arrived(&selected,cx);self.selected=selected;let open:Vec<String>=r["attachAgain"].as_array().into_iter().flatten().filter_map(|p|p.as_str().map(str::to_string)).collect();self.look_for_files(&open,cx);} else {self.room_arrived(cx);}
+                screens::accounts::thread_changed(self,&selected);if !selected.is_empty() {let selected=screens::attach::raw_id(&selected).to_string();self.picture_arrived(&selected,cx);self.selected=selected;self.say_lost();screens::asks::sync(self,cx);let open:Vec<String>=r["attachAgain"].as_array().into_iter().flatten().filter_map(|p|p.as_str().map(str::to_string)).collect();self.look_for_files(&open,cx);} else {self.room_arrived(cx);}
                 self.thread_source="hub";
                 if let Some((label,t0))=self.confirm.take(){self.m("input",serde_json::json!({"step":label,"ok":true,"latency_ms":(t0.elapsed().as_secs_f64()*1e6).round()/1e3,"source":"hub"}));}
                 self.apply_ms=t_apply.elapsed().as_secs_f64()*1000.0;self.timing=Some(timing);self.applied_at=Some(Instant::now());self.adopt_new(cx);self.edit_due(cx);self.edit_pending_due(cx);crate::viewers::boards::edit_due(self,cx);
@@ -295,10 +303,10 @@ impl Backplane {
             Event::KicadReply(m,reply)=>self.kicad_reply(m,reply,cx),
             Event::SolidCraftReply(m,reply)=>self.solidcraft_reply(m,reply,cx),
             Event::KicadComment(text)=>self.kicad_comment(&text,cx),
-            Event::KicadProgress(text)=>{if let Some(p)=self.screens.kicad.clone(){let v:serde_json::Value=serde_json::from_str(&text).unwrap_or_default();p.update(cx,|p,cx|p.set_progress(v,cx));}},
+            Event::KicadProgress(text)=>{let v:serde_json::Value=serde_json::from_str(&text).unwrap_or_default();for p in self.kicad_panes(){p.update(cx,|p,cx|p.set_progress(v.clone(),cx));}},
             Event::Mgmt(key,text)=>{{let viewer=&self.data["thread"]["viewer"];let open=if viewer["open"]=="review" {viewer["review"]["tabs"].as_array().is_some_and(|tabs|tabs.iter().any(|t|t["page"]=="checks" && t["on"]==true))}else{screens::mgmt::shows(viewer["open"].as_str().unwrap_or("")) && self.screens.mgmt.peek()["open"]=="checks"};if !key.starts_with("review.clicked.") || key.strip_prefix("review.clicked.")==Some(self.screens.mgmt.digest.as_str()){screens::mgmt_checks::seen(&self.screens.mgmt.checks,&key,&text,open);}}if self.screens.mgmt.info(&key,&text){self.ui_epoch+=1;cx.notify();}},
-            Event::KicadReload(text)=>{if let Some(p)=self.screens.kicad.clone(){let v:serde_json::Value=serde_json::from_str(&text).unwrap_or_default();p.update(cx,|p,cx|p.set_reload(v,cx));}},
-            Event::KicadCoedit(text)=>{if let Some(p)=self.screens.kicad.clone(){let v:serde_json::Value=serde_json::from_str(&text).unwrap_or_default();p.update(cx,|p,cx|p.set_coedit(v,cx));}},
+            Event::KicadReload(text)=>{let v:serde_json::Value=serde_json::from_str(&text).unwrap_or_default();for p in self.kicad_panes(){p.update(cx,|p,cx|p.set_reload(v.clone(),cx));}},
+            Event::KicadCoedit(text)=>{let v:serde_json::Value=serde_json::from_str(&text).unwrap_or_default();for p in self.kicad_panes(){p.update(cx,|p,cx|p.set_coedit(v.clone(),cx));}},
             Event::Moved(home,ws,token_file,paired)=>{self.studio_close();
                 self.screens.attacher.batches.clear();self.screens.attacher.removing.clear();
                 eprintln!("GPUI_LOG {}",serde_json::json!({"hub":"using","text":home.clone().unwrap_or_default()}));
@@ -308,8 +316,17 @@ impl Backplane {
                 self.screens.attacher.batches.clear();self.screens.attacher.removing.clear();
                 self.screens.files.pdf.disconnect();
                 eprintln!("GPUI_LOG {}",serde_json::json!({"hub":"using","text":home.clone().unwrap_or_default()}));self.hub_upd_ready=false;selfupdate::set_using(home.as_deref());self.screens.offers.on_home=home;cx.notify();},
+            Event::Answer(id,reply) if id >> 48 == 0x6b63 => {
+                if self.screens.kcomment.as_ref().and_then(|k| k.posting.as_ref()).is_some_and(|p| p.0 == id) {
+                    self.kcomment_reply("kicad.comment.post", reply, cx);
+                }
+            }
+            Event::Answer(id,reply) if screens::asks::answered(self,id,&reply,cx)=>{},
             Event::Answer(id,reply) if self.studio_answer(id,&reply,cx)=>{},
             Event::Answer(id,reply) if self.remote_answer(id,&reply,cx)=>{},
+            Event::Answer(id,reply) if screens::codeedit::answered(self,id,&reply,cx)=>{},
+            Event::Answer(id,reply) if screens::queue::answered(self,id,&reply,cx)=>{},
+            Event::Answer(id,reply) if screens::settings::todo_answered(self,id,&reply,cx)=>{},
             Event::Answer(id,reply) if screens::order::answered(self,id,&reply,cx)=>{},
             Event::Answer(id,reply) if screens::hubpick::answered(self,id,&reply,cx)=>{},
             Event::Answer(id,reply) if screens::mgmt::answered(self,id,&reply,cx)=>{},
@@ -322,28 +339,31 @@ impl Backplane {
             // the hub twice did not take an upload's end: the box is free again, and the person is told
             Event::Data(tag,files) if tag=="files" => { self.screens.attacher.waiting=files;self.files_while_loading(cx); }
             Event::Data(tag,path) if tag=="attach-lost" => { self.screens.attacher.give_up(path.as_str().unwrap_or(""));self.error=crate::i18n::t("upload.failed");self.ui_epoch+=1;cx.notify(); }
+            Event::Data(tag,_) if tag=="attach-failed" => { if self.say_lost() { cx.notify(); } }
             // a page's Send whose thread the hub would not make (its machine away...): the text goes back in the box, the error is shown (Refused, next)
             // a message the hub has put together (with files, or an answer to another): from here on it goes like plain text, under its one id
             Event::Data(tag,v) if tag=="unsent" => { if let Ok(item)=serde_json::from_value::<screens::unsent::Item>(v) {
                 if let Some((_,_,echo))=self.sent_wait.take() {if let Some(id)=echo {self.drop_row(&id,cx);}}
                 else if self.input.read(cx).content.trim()==item.text {self.empty_box(cx);} // a command kept its text in the box until now
                 self.screens.unsent.adopt(item);self.send_unsent();self.sync_unsent_bubbles();self.timeline_to_end();cx.notify(); } }
+            // no thread was made (a refused fork, New thread, Buy it...): the window waits for none, so another one that appears does not take it there
+            Event::Data("make-refused",_) => { self.arm_new=None; self.end_new_words(cx); }
             Event::Data(tag,why) if tag=="create-refused" => { if let Some(text)=screens::projects::take_back(&mut self.screens.projects.first_send) { self.arm_new=None; self.screens.projects.refused=crate::i18n::tf("gpui.hub.refused.it", &[("why", crate::i18n::trs(why.as_str().unwrap_or("")).into())]);
                 let now=self.input.read(cx).content.to_string(); if let Some(t)=screens::projects::give_back(text,&now,&mut self.screens.projects.restore) { self.input.update(cx,|i,cx|i.set(t,cx)); } } cx.notify(); }
             // the hub made the thread a New thread asked for (here or on a linked machine): it is opened by the id the reply carries, not looked for in the lists
             // the hub made the thread a New thread asked for (its id in the reply). A page's Send: its text goes to that thread at once, by id (on a linked
             // machine the thread shows here once that machine sends it, which the message makes it do); the window opens it as soon as its lists hold it
-            Event::Data(tag,v) if tag=="created" => { eprintln!("GPUI_LOG {}",serde_json::json!({"created":v,"armed":self.arm_new.is_some(),"first":self.screens.projects.first_send.is_some()})); if let (Some((at,_)),Some(id))=(self.arm_new.clone(),v.as_str().filter(|s|!s.is_empty())) {
-                if let Some(text)=screens::projects::take_back(&mut self.screens.projects.first_send) { self.screens.projects.sending=Some(text.clone()); let _=self.tx.try_send(screens::projects::first_message(id,&text));
+            Event::Data(tag,v) if tag=="created" => { eprintln!("GPUI_LOG {}",serde_json::json!({"created":v,"armed":self.arm_new.is_some(),"first":self.screens.projects.first_send.is_some()})); if let (Some(_),Some(id))=(self.arm_new.clone(),v.as_str().filter(|s|!s.is_empty())) {
+                if let Some(text)=screens::projects::take_back(&mut self.screens.projects.first_send) { let first=screens::projects::first_item(id,&text);let _=self.tx.try_send(screens::projects::first_message(&first)); self.screens.projects.sending.push(first);
                     // made: the text has gone as its first message, so the box empties now (unless the person has typed on since)
                     if self.input.read(cx).content.to_string()==text { self.input.update(cx,|i,cx|i.set(String::new(),cx)); } }
                 self.error.clear();
                 if id.contains('~') { self.note=crate::i18n::trs("Sent. The thread opens here as soon as that machine has it."); }
-                self.screens.projects.made=Some((id.to_string(),at)); self.adopt_new(cx); } cx.notify(); }
+                self.screens.projects.made=Some((id.to_string(),None)); self.adopt_new(cx); } cx.notify(); }
             // /project: the hub made the project (its thread is opened as a New thread's is, `created` next); the command leaves the box. A folder that
             // holds something: the Add project dialog opens on it, where Add takes it as it is
             Event::Data(tag,v) if tag=="project-made" => { let now=self.input.read(cx).content.to_string(); if screens::sidebox::makes_project(&now) { self.input.update(cx,|i,cx|i.set(String::new(),cx)); self.drafts.remove(&self.selected); self.screens.drafts.set(&self.selected,""); let _=self.tx.try_send(Command::Draft(String::new())); } if let Some(n)=v.as_str().filter(|n|!n.is_empty()) { self.note=crate::i18n::trs(n); } cx.notify(); }
-            Event::Data(tag,v) if tag=="project-exists" => { self.arm_new=None; if let Some(d)=v.as_str() { let _=self.tx.try_send(Command::Action("proj-exists".into(),d.to_string())); } cx.notify(); }
+            Event::Data(tag,v) if tag=="project-exists" => { self.arm_new=None; self.end_new_words(cx); if let Some(d)=v.as_str() { let _=self.tx.try_send(Command::Action("proj-exists".into(),d.to_string())); } cx.notify(); }
             Event::Data("keybinds-changed",_)=>screens::settings::keybinds::fetch(self),
             Event::Data("keybinds", v)=>screens::settings::keybinds::receive(self,v,cx),
             Event::Data("pdf-session", v) => screens::filesui::pdf_session(self, &v),
@@ -368,7 +388,12 @@ impl Backplane {
                     if v["ok"]!=true {
                         self.error=screens::settings::reply_error(&v);
                     } else if let Some(id)=v["result"]["thread"].as_str() {
-                        if source==self.selected && page==self.project_page && self.input.read(cx).content.as_ref()==sent {
+                        let here = page == self.project_page && (page.is_some() || source == self.selected);
+                        if !here && page.is_none() && self.drafts.get(&source) == Some(&sent) {
+                            self.drafts.remove(&source);
+                            self.screens.drafts.set(&source,"");
+                        }
+                        if here && self.input.read(cx).content.as_ref()==sent {
                             self.screens.pending_draft=None;
                             self.screens.popup_fast=None;
                             self.input.update(cx,|i,cx|i.set(String::new(),cx));
@@ -382,10 +407,15 @@ impl Backplane {
                             self.screens.drafts.set(id,prompt);
                             self.drafts.insert(id.to_owned(),prompt.to_owned());
                             self.error=string(&v["result"],"note");
+                            for path in v["result"]["files"].as_array().into_iter().flatten() {
+                                let _=self.tx.try_send(Command::Action("attach-end".into(),serde_json::json!({"attached":path,"thread":id}).to_string()));
+                            }
                         }
-                        self.screens.projects.made=Some((id.to_string(),Instant::now()));
-                        if id.contains('~') && v["result"]["unsent"].is_null() {self.note=crate::i18n::trs("Sent. The thread opens here as soon as that machine has it.");}
-                        self.adopt_new(cx);
+                        if here {
+                            self.screens.projects.made=Some((id.to_string(),Some((source,page))));
+                            if id.contains('~') && v["result"]["unsent"].is_null() {self.note=crate::i18n::trs("Sent. The thread opens here as soon as that machine has it.");}
+                            self.adopt_new(cx);
+                        }
                     }
                     cx.notify();
                 }
@@ -415,41 +445,48 @@ impl Backplane {
             Event::Data("thread-context", v) => screens::thread_context::got(self, v, cx),
             Event::Data("approval-grants" | "approval-grant-revoke", v) => { approval_cards_view::set_grants_data(&v); cx.notify(); }
             Event::Data("push-status", v) => { screens::notify_diag::on_status(&v); cx.notify(); }
-            Event::Data("push-act", _) => { screens::notify_diag::request_status(&self.tx); cx.notify(); }
+            Event::Data("push-act", v) => { approval_cards_view::keep_refusal("push", "action", &v); screens::notify_diag::request_status(&self.tx); cx.notify(); }
             Event::Data("push-test", v) => { screens::notify_diag::on_test(&v); screens::notify_diag::request_status(&self.tx); cx.notify(); }
             Event::Data("bot-tasks", v) => { bot_tasks_view::set_tasks_data(&v); cx.notify(); }
             Event::Data("bot-task-act", v) => { bot_tasks_view::apply_task_act_reply(&v); cx.notify(); }
             Event::Data("focus-get" | "focus-act", v) => { screens::focus::apply_reply(self, v, cx); }
             Event::Data("browser-clip", v) => { if let Some(t) = v["text"].as_str().filter(|s| !s.is_empty()) { cx.write_to_clipboard(ClipboardItem::new_string(t.to_string())); } }
             Event::Data("approval-cards", v) => { approval_cards_view::set_cards_data(&v); cx.notify(); }
-            Event::Data("approval-decide", v) => { approval_cards_view::apply_decide_reply(&v); cx.notify(); }
+            Event::Data("approval-decide", v) => { if approval_cards_view::apply_decide_reply(&v) { screens::asks::not_granted(); } cx.notify(); }
             Event::Data("layout-refusal", v) => screens::tile_menu::refused(self, &v, cx),
-            Event::Data(tag,v)=>if tag=="enterprise-changed" {screens::enterprise::changed(self)} else if tag=="enterprise" {screens::enterprise::got(self,v,cx)} else if tag=="google-changed" {screens::google::changed(self)} else if tag=="google" {screens::google::got(self,v,cx)} else if tag=="acct-moveall" {screens::accounts::moved(self,&v)} else if tag==screens::accounts::GATEWAY_TAG {screens::accounts::gateway_got(self,v,cx)} else if tag==screens::usage_chart::TAG {screens::usage_chart::got(self,v,cx)} else {screens::accounts::got(self,v,cx)},
+            Event::Data(tag,v)=>if tag=="enterprise-changed" {screens::enterprise::changed(self)} else if tag=="enterprise" {screens::enterprise::got(self,v,cx)} else if tag=="google-changed" {screens::google::changed(self)} else if tag=="link-open" {self.agent_link(v["url"].as_str().unwrap_or(""),cx)} else if tag=="google" {screens::google::got(self,v,cx)} else if tag=="acct-moveall" {screens::accounts::moved(self,&v)} else if tag==screens::accounts::GATEWAY_TAG {screens::accounts::gateway_got(self,v,cx)} else if tag==screens::usage_chart::TAG {screens::usage_chart::got(self,v,cx)} else {screens::accounts::got(self,v,cx)},
             Event::Voice(f)=>self.voice_frame(f,cx),
             Event::Rpc("voice",ok,why)=>{if !ok{self.error=why;}},
-            // the first message of a thread a page's Send made: refused, the text comes back (never merged) and the error shows; taken, it is done
-            Event::Rpc("first-message",ok,why)=>{ let text=self.screens.projects.sending.take(); if !ok { self.screens.projects.refused=why; if let Some(t)=text { let now=self.input.read(cx).content.to_string(); if let Some(t)=screens::projects::give_back(t,&now,&mut self.screens.projects.restore) { self.input.update(cx,|i,cx|i.set(t,cx)); } } } cx.notify(); },
+            // the first message of a thread a page's Send made: refused, the text goes back to that thread and the error shows; taken, it is done.
+            // While that thread is not open yet (a linked machine's may never be) the text is in the empty box too, which is no thread's
+            Event::Rpc("first-message",ok,why)=>{ if let Some((thread,text,why))=screens::projects::first_answered(&mut self.screens.projects.sending,&why).filter(|_|!ok) {
+                    let page=self.project_page.is_some();
+                    let waits=self.screens.projects.made.as_ref().is_some_and(|m|m.0==thread)&&(page||self.selected.is_empty());
+                    if waits&&self.input.read(cx).content.trim().is_empty() {self.input.update(cx,|i,cx|i.set(text.clone(),cx));}
+                    screens::queue::words_back(self,thread,&text,cx);
+                    if page {self.screens.projects.refused=why;} else {self.error=why;} } cx.notify(); },
             Event::Term(key,pid,b,reset,state)=>self.term_frame(&key,pid,&b,reset,state,cx),
-            Event::Hello=>{if self.to_moved_build(cx){return}self.screens.plot.reset_sheet_gens();screens::desk::reset();self.hub_upd_ready=true;self.ask_hub_update(cx);self.streamer_hello(cx);screens::enterprise::refresh_status(self);let was=std::mem::replace(&mut self.had_hello,true);self.term_rejoin(cx);if was{self.kicad_rejoin(cx);self.solidcraft_rejoin(cx);/* the viewer's state again on the new connection (whose page holds KiCad: Follow agent, kicad/follow.rs) */self.screens.last_state.clear();screens::plotview::report_state(self);}{let key=self.screens.offers.on_home.clone().or_else(||self.hubs.first().map(|h|h.key.clone())).unwrap_or_default();let others=hubs::others(&self.hubs,&key);self.screens.unsent_rooms.others=others.clone();self.screens.unsent.others=others;}self.screens.unsent.live=true;self.send_unsent();self.sync_unsent_bubbles();self.screens.unsent_rooms.live=true;self.room_posts_changed(cx);},
+            Event::Hello=>{if self.to_moved_build(cx){return}self.history_lost();screens::projects::reconnected(&mut self.screens.projects);self.screens.plot.reset_sheet_gens();screens::desk::reset();self.hub_upd_ready=true;self.ask_hub_update(cx);self.streamer_hello(cx);screens::enterprise::refresh_status(self);let was=std::mem::replace(&mut self.had_hello,true);self.term_rejoin(cx);if was{self.kicad_rejoin(cx);self.solidcraft_rejoin(cx);/* the viewer's state again on the new connection (whose page holds KiCad: Follow agent, kicad/follow.rs) */self.screens.last_state.clear();screens::plotview::report_state(self);}{let key=self.screens.offers.on_home.clone().or_else(||self.hubs.first().map(|h|h.key.clone())).unwrap_or_default();let others=hubs::others(&self.hubs,&key);self.screens.unsent_rooms.others=others.clone();self.screens.unsent.others=others;}self.screens.unsent.live=true;self.send_unsent();self.sync_unsent_bubbles();self.screens.unsent_rooms.live=true;self.room_posts_changed(cx);},
             Event::Star(v)=>self.star_offer(&v,cx),
             Event::TmNotice(v)=>self.tm_notice(&v,cx),
             Event::GpNotice(v)=>self.gp_notice(&v,cx),
             Event::Rpc("hubchk",_,_)=>{cx.spawn(async move|this,cx|{for secs in [3,17] {cx.background_executor().timer(Duration::from_secs(secs)).await;if this.update(cx,|this,cx|this.ask_hub_update(cx)).is_err(){break}}}).detach();},
             // Delete message (screens/msgdel.rs): the hub's refusal is shown; what it deleted leaves with the view's next picture
-            Event::Rpc("msg-delete",ok,why)=>{screens::msgdel::replied(&mut self.screens.delete_ask,&mut self.error,ok,&why);
-                if let Some(screens::msgdel::Target::Message{thread,id})=self.screens.delete_sent.take() {if ok&&thread==self.selected {self.drop_row(&id,cx);}}
+            Event::Rpc("msg-delete",ok,why)=>{
+                if let Some(id)=screens::msgdel::replied(&mut self.error,&self.selected,ok,&why) {self.drop_row(&id,cx);}
                 cx.notify();},
             Event::Rpc("browser-teach",ok,why)=>if !ok {
                 if let Some((_,page))=&self.screens.browser { page.read(cx).tools.clone().update(cx,|t,cx|t.error(why,cx)); }
             },
-            Event::Rpc("ctx-rpc",ok,why)=>{if !ok {self.error=why;cx.notify();}},
+            Event::Rpc("ctx-rpc"|"planmode",ok,why)=>{if !ok {self.error=why;cx.notify();}},
             Event::Rpc("mgmt",ok,why)=>{self.screens.mgmt.error=if ok{String::new()}else{why};cx.notify();},
             Event::Rpc("models-fav",ok,why)=>self.picker_fav_replied(ok,&why,cx),
             Event::Rpc("models-fav-migrate",ok,why)=>self.picker_fav_migrate_replied(ok,&why,cx),
             Event::Rpc(tag,ok,why)=>if tag=="term"{if !ok{self.error=format!("Terminal: {why}");}}else if tag=="enterprise"{screens::enterprise::done(self,ok,&why)}else if tag=="google"{screens::google::done(self,ok,&why)}else if tag.starts_with("acct"){screens::accounts::done(self,tag,ok,&why,cx)}else if tag=="fileopen" {if !ok {self.error=why;}} else if tag=="plan" {screens::mgmt_plan::answered(self,ok,&why,cx)} else if tag.starts_with("files") {screens::filesui::rpc_done(self,tag,ok,&why,cx)} else {screens::settings::rpc_done(self,tag,ok,&why,cx)},
             Event::PlotTooBig(n)=>self.screens.plot.too_big(n),
-            Event::Refs(r)=>{ if r.get("resolved").is_some() { screens::histbar::resolved(self,&r,cx); } else { let hist=&mut self.screens.plots[0].hist; hist.refs_why=screens::histbar::refs_why(&r); hist.refs=if hist.refs_why.is_empty() {screens::plot::refs_of(&r)} else {None}; } cx.notify(); }
-            Event::Steps(r)=>{ self.screens.plots[0].hist.steps=screens::histbar::steps_of(&r); screens::histbar::arrived(self); cx.notify(); }
+            Event::Refs(a,_)|Event::Steps(a,_) if !screens::histbar::ours(&self.selected,&self.screens.plots[0].hist.asked,&a)=>{},
+            Event::Refs(_,r)=>{ if r.get("resolved").is_some() { screens::histbar::resolved(self,&r,cx); } else { let hist=&mut self.screens.plots[0].hist; hist.refs_why=screens::histbar::refs_why(&r); hist.refs=if hist.refs_why.is_empty() {screens::plot::refs_of(&r)} else {None}; } cx.notify(); }
+            Event::Steps(_,r)=>{ self.screens.plots[0].hist.steps=screens::histbar::steps_of(&r); screens::histbar::arrived(self); cx.notify(); }
             Event::Sheets(sf)=>{ self.screens.plot.receive_sheets(sf.root, sf.slot, sf.seq, &sf.rows, &sf.boxes, &sf.refs); cx.notify(); }
             Event::BrowserDownload(event)=>{
                 if let Some((_,page))=self.screens.browser.iter().chain(&self.screens.browser_kept).find(|(o,_)| event["bot"]==*o) {
@@ -501,24 +538,25 @@ impl Backplane {
                 self.close_window(cx);
                 closing::if_they_stay(move||say(false));
             },
-            Event::ViewShow(thread,kind,path,frame,token)=>{self.view_show(&thread,&kind,&path,&token,cx);self.kicad_bring(&thread,&frame,cx);self.solidcraft_follow(&thread,&path,cx);},
+            Event::ViewShow(thread,kind,path,frame,token,asked)=>{if asked&&!thread.is_empty()&&!screens::viewer::on_screen(&self.selected,&thread)&&screens::viewer::shows_model(&kind,&path){self.screens.asked_shows.insert(thread.clone(),(kind.clone(),path.clone()));}self.view_show(&thread,&kind,&path,&token,cx);self.kicad_bring(&thread,&frame,cx);self.solidcraft_follow(&thread,&path,cx);},
             Event::Pick(reply)=>{ let cur_key = screens::plotview::slot_key(self, reply.slot).unwrap_or_default(); let matched = screens::plotview::pick_reply_matches(self.screens.pick_slot, &cur_key, self.screens.pv(reply.slot).picked.as_ref(), reply.slot, &reply.key, reply.chunk, reply.info); if !matched { return; } let slot = reply.slot; let card = screens::plot::card(&reply.text); let dbl_target = { let pv = self.screens.pv(slot); pv.card = card.clone(); pv.pending_dbl_sheet.take().filter(|(k, ch, inf)| *k == reply.key && *ch == reply.chunk && *inf == reply.info).map(|(k, _, _)| (k, pv.sheet_ordinal)) }; if let Some(c) = card { if let Some((fkey, ord)) = dbl_target { let nav = { let (sheets, _) = screens::sheets::for_slot(self, slot, &fkey); let here = screens::sheets::active(sheets, &fkey, ord); screens::sheets::card_target(&c, sheets, here, &fkey).map(|(idx, file, _)| (idx, file)) }; if let Some((idx, file)) = nav { screens::sheets::open_sheet(self, slot, idx, file, &fkey, cx); return; } } screens::plotview::cross_probe(self, slot, &c); } screens::plotview::flush_pending_ctx(self, slot, cx); screens::plotview::report_state(self); cx.notify(); }
             Event::Probe(slot,m) if slot>=3=>{ screens::plotview::frame_on(self,slot-3,&m); cx.notify(); }
             Event::Probe(slot,m)=>{ eprintln!("GPUI_LOG {}",serde_json::json!({"event":"probe_lit","slot":slot,"n":m.len()})); let pv=self.screens.pv(slot); if (pv.picked.is_some() || screens::plotview::probing(&pv.probe_at)) && pv.lit.len()<20000 { pv.lit.extend(m); } cx.notify(); }
             Event::Status(s)=>self.connection_status(s),
+            Event::Silent(secs)=>self.silent=secs,
             Event::Accepted if self.sent_wait.take().is_some()=>{self.voice_sent(cx);self.timeline_to_end();},
             Event::Accepted=>{self.empty_box(cx);self.voice_sent(cx);self.timeline_to_end();}, // (the file too: the box's own change comes after the map entry is gone, and would not clear it)
             Event::Older(cursor,page)=>self.older_landed(cursor,page,cx),
             // a hub that said it is restarting: the strip says so, calmly, in place of the red disconnect line, and any in-flight send queues for reconnect
-            Event::Restarting(t)=>{eprintln!("GPUI_LOG {}",serde_json::json!({"restarting":t}));screens::hubbar::restarting(&mut self.screens.hubbar,&t);self.screens.unsent.lost();self.screens.unsent_rooms.lost();self.room_posts_changed(cx);self.sync_unsent_bubbles();},
-            Event::Error(e)=>{if self.workspace() == screens::hubbar::Workspace::Loaded{self.error=e;}self.screens.unsent.lost();self.screens.settings_ui.in_flight.clear();screens::accounts::gateway_lost(self);self.sent_back(cx);self.screens.unsent_rooms.lost();self.room_posts_changed(cx);self.sync_unsent_bubbles();},
+            Event::Restarting(t)=>{eprintln!("GPUI_LOG {}",serde_json::json!({"restarting":t}));screens::hubbar::restarting(&mut self.screens.hubbar,&t);self.first_cut();self.screens.unsent.lost();self.screens.unsent_rooms.lost();self.room_posts_changed(cx);self.sync_unsent_bubbles();},
+            Event::Error(e)=>{screens::asks::may_send_again();if self.workspace() == screens::hubbar::Workspace::Loaded{self.error=e;}self.screens.unsent.lost();self.screens.settings_ui.in_flight.clear();screens::accounts::gateway_lost(self);self.sent_back(cx);self.screens.unsent_rooms.lost();self.room_posts_changed(cx);self.sync_unsent_bubbles();},
             Event::Unpaired=>screens::pair::revoked(self,cx),
             // a refused view leaves no page to wait for: the pressed tab gives way at once, and the window says why
             // while Settings is open the refusal is a press of its own (a Pair, a Save): said there, not left on the thread's line for after it shuts
-            Event::Refused(e)=>{self.screens.nav.refused();let of_page=self.screens.page_refused.take().is_some_and(|p|p.is_empty());eprintln!("GPUI_LOG {}",serde_json::json!({"refused":e.chars().take(160).collect::<String>()}));if self.screens.proposals.refuse(&e){}else if screens::settings::is_open(self){self.screens.settings_ui.refused=Some(e);self.screens.settings_ui.in_flight.on_refused();}else{self.screens.page_refused=of_page.then(||e.clone());self.error=e;}self.sent_back(cx);screens::viewer::forget_press();self.screens.rail_pending=None;self.screens.rail_at=None;self.ui_epoch+=1;cx.notify();}, // drawn now: a composer command's refusal (/project, /btw) came with no picture to repaint it
+            Event::Refused(e)=>{self.screens.nav.refused();screens::asks::may_send_again();let of_page=self.screens.page_refused.take().is_some_and(|p|p.is_empty());eprintln!("GPUI_LOG {}",serde_json::json!({"refused":e.chars().take(160).collect::<String>()}));if self.screens.proposals.refuse(&e){}else if screens::settings::is_open(self){self.screens.settings_ui.refused=Some(e);self.screens.settings_ui.in_flight.on_refused();}else{self.screens.page_refused=of_page.then(||e.clone());self.error=e;}self.sent_back(cx);screens::viewer::forget_press();self.screens.rail_pending=None;self.screens.rail_at=None;self.ui_epoch+=1;cx.notify();}, // drawn now: a composer command's refusal (/project, /btw) came with no picture to repaint it
             Event::Note(n)=>{eprintln!("GPUI_LOG {}",serde_json::json!({"note":n}));self.note=n;self.ui_epoch+=1;cx.notify();},
             // the hub moved the composer on: a command left it, or the conversation's draft came back after an intent was saved. Another thread's is kept for when it opens
-            Event::Compose(th,text)=>{if th==self.selected {self.input.update(cx,|input,cx|input.set(text.clone(),cx));}if text.is_empty(){self.drafts.remove(&th);}else{self.drafts.insert(th.clone(),text.clone());}self.screens.drafts.set(&th,&text);},
+            Event::Compose(th,text)=>{let (text,own)=screens::projects::intent_text(&mut self.screens.projects.intent_edit,&th,text);if own&&th==self.selected {let _=self.tx.try_send(Command::Draft(text.clone()));}if th==self.selected {self.input.update(cx,|input,cx|input.set_while_composing(&text,cx));}if text.is_empty(){self.drafts.remove(&th);}else{self.drafts.insert(th.clone(),text.clone());}self.screens.drafts.set(&th,&text);},
         }
         // the board page's refusal goes from the thread's line as soon as the page gives the same reason itself; a press's refusal never does
         if let Some(e)=self.screens.page_refused.as_ref().filter(|e|!e.is_empty()) {
@@ -545,8 +583,8 @@ impl Backplane {
                 return;
             }
             let me=cx.entity().downgrade();if !closing::free(cx,move|cx|{let _=me.update(cx,|this,cx|this.local_press("app-restart","",cx));}){return}
-            self.put_away();
-            let end=selfupdate::restart(||self.remote_leave()());if end.is_err(){screens::waiting_files::stay();}
+            self.put_away(cx);
+            let end=selfupdate::restart(||self.remote_leave()());if end.is_err(){screens::waiting_files::stay();self.list_words_stay(cx);}
             match end{
                 Ok(())=>std::process::exit(0),
                 Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>{self.note=crate::i18n::trs("Close other Backplane windows first to update.");cx.notify();}
@@ -648,7 +686,7 @@ impl Backplane {
         // shut: the page it was on is kept, and the gear opens it again (`settings::reopen`; the first time, Appearance)
         if !opening{let left=screens::settings::current(self);self.screens.settings_ui.left=left;}
         let ui=&mut self.screens.settings_ui; ui.refused=None;
-        if !opening{ui.open_local=false;ui.keys=false;ui.hubs=false;ui.accounts=false;} else {let (page,keys,hubs,accounts)=screens::settings::reopen(&ui.left);ui.open_local=true;ui.keys=keys;ui.hubs=hubs;ui.accounts=accounts;ui.page=page;self.screens.focus_settings=true;if accounts{screens::accounts::open_page(self,cx);}}
+        if !opening{self.want_focus=true;ui.open_local=false;ui.keys=false;ui.hubs=false;ui.accounts=false;} else {let (page,keys,hubs,accounts)=screens::settings::reopen(&ui.left);ui.open_local=true;ui.keys=keys;ui.hubs=hubs;ui.accounts=accounts;ui.page=page;self.screens.focus_settings=true;if accounts{screens::accounts::open_page(self,cx);}}
         if opening{self.solidcraft_lend(cx);}
         let _=self.tx.try_send(Command::Action("flag".into(),"settings".into()));cx.notify();
     }
@@ -776,7 +814,7 @@ impl Backplane {
         if !key.is_empty(){self.go("project-page",key,cx);}
         let follow=screens::viewer::is_open(&self.data["thread"]).then(||screens::viewer::active_kind(&self.data["thread"]["viewer"],None)).and_then(|k|screens::projects::page_view(&self.data,Some(&pid),&self.selected,&k));
         // the page's box is its own: empty when the page opens over a thread (that thread's draft stays saved and comes back with it)
-        self.leave_refused_list(cx);let prev=self.project_page.replace(pid.clone());if prev.is_none(){self.input.update(cx,|i,cx|i.set(String::new(),cx));}
+        if self.project_page.is_none() {self.leave_list(cx);} else {self.leave_refused_list(cx);}let prev=self.project_page.replace(pid.clone());if prev.is_none(){self.input.update(cx,|i,cx|i.set(String::new(),cx));}
         if prev.as_deref()!=Some(pid.as_str()){self.screens.projects.refused.clear();self.clear_transient_error();} // another page: the last one's refusal is not this one's
         // the page's box has the keys, as a thread's does on open (its blue border said so; typed letters went to the window's keys: "b" opened Board)
         self.want_focus=true;self.ui_epoch+=1;cx.notify();
@@ -811,7 +849,9 @@ impl Backplane {
         }
         cx.notify();}
     /// An action for the hub from a click or key; one that goes somewhere (projects::leaves_page) closes the project's page first.
-    pub fn go(&mut self,action:&str,value:String,cx:&mut Context<Self>){if action=="open-thread" {if !value.is_empty() {self.select_id(value,cx);} return} if action=="room" {self.clear_transient_error();} if screens::projects::leaves_page(action)&&self.project_page.take().is_some(){self.ui_epoch+=1;let restored=self.drafts.get(&self.selected).cloned().unwrap_or_default();self.screens.last_caret=restored.len();self.input.update(cx,|i,cx|i.set(restored,cx));}let _=self.tx.try_send(whose::now(action,&value));cx.notify();}
+    pub fn go(&mut self,action:&str,value:String,cx:&mut Context<Self>){
+        if action == "project-fold" { self.press_project_fold(value, cx); return }
+        if action=="open-thread" {if !value.is_empty() {self.select_id(value,cx);} return} if action=="room" {self.clear_transient_error();} if screens::projects::leaves_page(action)&&self.project_page.take().is_some(){self.ui_epoch+=1;let restored=self.drafts.get(&self.selected).cloned().unwrap_or_default();self.screens.last_caret=restored.len();self.input.update(cx,|i,cx|i.set(restored,cx));}let _=self.tx.try_send(whose::now(action,&value));cx.notify();}
     /// Clear a thread- or project-scoped refusal/error banner on navigation, keeping connection loss
     /// and tracked project-push refusal notices visible (the dismiss button can still clear them).
     fn clear_transient_error(&mut self) {
@@ -823,10 +863,10 @@ impl Backplane {
             self.screens.page_refused = None;
         }
     }
-    pub(crate) fn select_id(&mut self,id:String,cx:&mut Context<Self>) {let page_open=self.project_page.take().is_some();self.ui_epoch+=1;self.screens.panels.sub_view=None;
+    pub(crate) fn select_id(&mut self,id:String,cx:&mut Context<Self>) {self.end_new_words(cx);let page_open=self.project_page.take().is_some();self.ui_epoch+=1;self.screens.panels.sub_view=None;
         let raw=id.rsplit_once('|').map_or(id.as_str(),|(_,id)|id).to_string();
         if raw!=self.selected || page_open {self.clear_transient_error();}
-        self.leave_refused_list(cx);
+        if !page_open&&!raw.is_empty() {self.leave_list(cx);} else {self.leave_refused_list(cx);}
         // over a project's page the box held the page's text, not the thread's draft: the thread keeps its own
         let current=screens::drafts::leaving(&self.drafts,&self.selected,&self.input.read(cx).content,page_open);
         let text=screens::drafts::switch(&mut self.drafts,&self.selected,&raw,&current);
@@ -840,7 +880,7 @@ impl Backplane {
         // replaces it; one never seen shows its title (from the sidebar row) and "Loading…". Bounded at THREAD_CACHE_CAP threads.
         let cur=string(&self.data["thread"],"id");let cur=cur.rsplit_once('|').map_or(cur.as_str(),|(_,i)|i).to_string();
         if !cur.is_empty()&&self.data["thread"]["loading"]!=true {self.thread_cache.keep(cur,self.data["thread"].take());}
-        if let Some(t)=self.thread_cache.take(&raw) {self.data["thread"]=t;self.thread_source="cache";}
+        if let Some(t)=self.thread_cache.take(&raw) {self.data["thread"]=t;self.thread_source="cache";screens::filesui::doc_follows(self,cx);}
         else {let title=self.thread_title(&raw);self.data["thread"]=serde_json::json!({"id":raw,"title":title,"entries":[],"loading":true});self.thread_source="placeholder";self.files_while_loading(cx);}
         let count = screens::attach::pictures(&self.data["thread"]).len();
         self.input.update(cx, |i,cx| i.set_images(count, cx));
@@ -890,16 +930,21 @@ impl Backplane {
         let text=self.input.read(cx).content.to_string();
         // more than one request can carry: said, and the text stays where it is
         if text.len()>wire::TEXT_MAX {self.error=crate::i18n::t("gpui.hub.text.long");cx.notify();return;}
+        // a file of this message did not get to the hub, and the person has not read it yet: the message stays
+        if self.say_lost() {cx.notify();return;}
+        // New thread was pressed and the hub is still making it: this text is that thread's, not the one's on show
+        if self.hold_for_new(&text) {cx.notify();return;}
         if let Some(method) = screens::sidebox::registry::lookup(&text).and_then(|s|s.launch) {
             if self.status!="Connected" {
                 self.error=crate::i18n::trs("Not connected");
             } else if self.screens.projects.launching.is_some() {
                 self.note=crate::i18n::trs("Sending…");
-            } else if self.project_page.is_none() && (self.data["thread"]["attaching"].as_array().is_some_and(|a| !a.is_empty())
-                || self.screens.attacher.batches.iter().any(|b| b.thread == screens::attach::raw_id(&self.selected) && b.active())) {
-                self.error=crate::i18n::trs("Remove attachments before running a command.");
+            } else if self.project_page.is_none() && self.screens.attacher.batches.iter().any(|b| b.thread == screens::attach::raw_id(&self.selected) && b.pending()) {
+                // a file still going up: as with a message, Send waits for it
             } else {
-                let request=Command::Rpc(method.into(),screens::settings::Secret(serde_json::json!({"text":text})),"composer-launch");
+                // the files above the box go with the new thread's first message
+                let files=if self.project_page.is_none() {screens::attach::paths(&self.data["thread"])} else {vec![]};
+                let request=Command::Rpc(method.into(),screens::settings::Secret(serde_json::json!({"thread":screens::attach::raw_id(&self.selected),"text":screens::attach::with_files(&text,&files)})),"composer-launch");
                 if self.tx.try_send(request).is_ok() {
                     self.screens.projects.launching=Some((self.selected.clone(),self.project_page.clone(),text));
                     self.error.clear();
@@ -919,13 +964,13 @@ impl Backplane {
             let (cmd,text)=match screens::projects::page_send(&self.data,&pid,&text,picked.as_deref()) { None=>return, Some(Ok(x))=>x, Some(Err(why))=>{ self.screens.projects.refused=why; cx.notify(); return } };
             // (the text stays in the box until the hub has made the thread: a refusal leaves it where it is, never emptied and put back)
             self.screens.projects.first_send=Some((self.selected.rsplit('|').next().unwrap_or("").to_string(),text,Instant::now()));
-            self.error.clear(); self.screens.projects.refused.clear(); self.arm_new();let _=self.tx.try_send(cmd);cx.notify();return;
+            self.error.clear(); self.screens.projects.refused.clear(); self.arm_new(cx);let _=self.tx.try_send(cmd);cx.notify();return;
         }
         // no thread open and no page: the text starts a chat with it (as New chat and Send would), the page's way: the box keeps it until the hub made the chat
         if let Some(cmd)=screens::projects::no_thread_send(&self.selected,self.project_page.is_some(),&text) {
             if self.status!="Connected"||self.screens.projects.first_send.is_some() {return;}
             self.screens.projects.first_send=Some((String::new(),text,Instant::now()));
-            self.error.clear(); self.arm_new();let _=self.tx.try_send(cmd);cx.notify();return;
+            self.error.clear(); self.arm_new(cx);let _=self.tx.try_send(cmd);cx.notify();return;
         }
         // Do not send a text-only draft ahead of a pending upload or accepted attachment.
         if self.screens.attacher.batches.iter().any(|b| b.thread == screens::attach::raw_id(&self.selected) && b.active()) { return; }
@@ -954,7 +999,7 @@ impl Backplane {
             self.error.clear();self.note.clear();
             cx.notify();return;
         }
-        if (!text.trim().is_empty()||has_att)&&self.status=="Connected" {self.voice_cut(true);let echo_id=if !text.trim().is_empty()&&!command{self.echo_sent(&text)}else{None}; if command&&screens::sidebox::makes_project(&text) {self.arm_new();}
+        if (!text.trim().is_empty()||has_att)&&self.status=="Connected" {self.voice_cut(true);let echo_id=if !text.trim().is_empty()&&!command{self.echo_sent(&text)}else{None}; if command&&screens::sidebox::makes_project(&text) {self.arm_new(cx);}
             // a message leaves the box at the press (the hub can take a while to answer, and a box still holding it was sent again); a command keeps the
             // hub's own handling (it may leave text in the box). Clear the local draft state BEFORE emptying the input so the input observer does not fire
             // a redundant `view.action("draft", "")` right after `Command::Send`. The hub's yes then leaves the box alone: the person may be typing the next one.
@@ -977,6 +1022,8 @@ impl Backplane {
         self.sync_unsent_bubbles();cx.notify();}}
     /// Dismiss an unsent or refused outbox message permanently.
     pub fn dismiss_unsent(&mut self,msg:&str,cx:&mut Context<Self>){if self.screens.unsent.remove(msg).is_some(){self.sync_unsent_bubbles();cx.notify();}else if self.screens.unsent_rooms.take(msg).is_some(){self.room_posts_changed(cx);}}
+    /// The line dropped: first messages with no answer yet go to the outbox.
+    pub(crate) fn first_cut(&mut self){screens::projects::first_cut(&mut self.screens.projects.sending,&mut self.screens.unsent);}
     /// The window's unsent messages go, one at a time, while it is connected (each answer sends the next).
     fn send_unsent(&mut self){if !self.screens.unsent.live{return;}if let Some(i)=self.screens.unsent.next(){let method=screens::unsent::Unsent::method(&i);if self.tx.try_send(hub::Command::Ask(method.into(),screens::unsent::Unsent::request(&i),screens::unsent::TAG)).is_err(){self.screens.unsent.lost();}}}
     /// A message sent via `Command::Send` that the hub did not take (refused, or the connection dropped before its answer): drop its optimistic echo
@@ -999,18 +1046,22 @@ impl Backplane {
         self.timeline_to_end();
         Some(eid)
     }
-    /// A thread (or a project with its first thread) is being made on the person's say: the first new thread row to appear is opened.
-    pub fn arm_new(&mut self){self.arm_new=Some((Instant::now(),self.thread_ids().into_iter().collect()));}
     fn adopt_new(&mut self,cx:&mut Context<Self>){
         // A thread of this hub opens at once by that id: the sidebar lists a project's pins and one other thread (the one that runs, if any), so a new
         // idle thread beside a running one is never in the lists and waiting for it there left the window where it was. One on a linked machine waits
         // until that machine has sent it.
-        if let Some((id,_))=self.screens.projects.made.clone() { if let Some(q)=screens::projects::open_made(&id,&self.thread_ids()) { self.screens.projects.made=None;self.arm_new=None;self.note.clear();self.select_id(q,cx);self.want_focus=true;return } }
+        if let Some((_,Some((source,page)))) = &self.screens.projects.made {
+            if page != &self.project_page || (page.is_none() && source != &self.selected) {
+                self.screens.projects.made = None;
+            }
+        }
+        if let Some((id,_))=self.screens.projects.made.clone() { if let Some(q)=screens::projects::open_made(&id,&self.thread_ids()) { self.screens.projects.made=None;self.note.clear();self.open_new(q,cx);self.want_focus=true;return } }
         let Some((at,known))=self.arm_new.as_ref() else {return};
         // (a thread made on a linked machine shows once that machine has pushed it: a few seconds, more while it sets up a worktree)
-        if at.elapsed()>Duration::from_secs(30){self.arm_new=None;return;}
+        if at.elapsed()>Duration::from_secs(30){self.arm_new=None;self.end_new_words(cx);return;}
+        if self.new_words_sent() {return;}
         let fresh=self.thread_ids().into_iter().find(|t|!known.contains(t));
-        if let Some(id)=fresh{self.arm_new=None;self.select_id(id,cx);self.want_focus=true;}
+        if let Some(id)=fresh{self.open_new(id,cx);self.want_focus=true;}
     }
     fn thread_ids(&self)->Vec<String> {
         let mut ids=Vec::new();
@@ -1023,7 +1074,7 @@ impl Backplane {
     /// Ctrl/Cmd-C with no text field focused (a click in the timeline leaves none): copy what is selected there.
     fn copy_selection(&mut self,_:&CopySelection,_:&mut Window,cx:&mut Context<Self>){self.timeline_copy(cx);}
     fn select_all_keyed(&mut self,_:&SelectAllKey,window:&mut Window,cx:&mut Context<Self>){self.select_all_key(Some(window),cx);}
-    fn close_popup(&mut self,_:&ClosePopup,window:&mut Window,cx:&mut Context<Self>){if self.screens.dock.cancel_drag(){cx.notify();return;}if screens::export10::visible(self){screens::export10::on_key(self,"escape",cx);return;}if screens::migrate::is_up(&self.data){return;}if self.kcomment_escape(cx){return;}if screens::asks::escape_revise(self,cx)||screens::asks::escape_box(self,window,cx){return;}if self.screens.plots[0].part_search.is_some() && self.screens.plots[0].part_search.take().is_some(){cx.notify();return;}if viewers::boards::escape(self,cx){return;}if screens::sheets::escape(self,cx){return;}if viewers::layers::escape(self,cx){return;}if self.pad_escape(window,cx){return;}if self.ctx_close(cx){return;}if screens::machines::escape(self,cx){return;}if screens::thread_context::close(self,cx){return;}if self.screens.acct.menu{self.combo_account(window,cx);return;}if self.picker_keys(){self.picker_close(cx);return;}if screens::filesui::escape(self,window,cx){return;}if self.palette_close(cx){return;}if self.keysheet_close(cx){return;}if self.find_close(cx){return;}if screens::histbar::escape(self){cx.notify();return;}if self.lightbox_close(window,cx){return;}if self.screens.picker_open{self.picker_close(cx);return;}if screens::dropdown::escape(self,cx){return;}if screens::settings::escape_search(self,cx){return;}if screens::settings::is_open(self){screens::settings::close(self,cx);return;}if self.data["tour"].is_object(){screens::settings::flush_fields(self);/* Esc backs out of Enterprise sign-in form, otherwise Finish later (keeps current step) */let a=if self.data["tour"]["enterprise_form"]["mode"]=="idle"{"ob-back"}else{"ob-skip"};let _=self.tx.try_send(Command::Action(a.into(),String::new()));cx.notify();return;}if screens::improvements::escape(self,cx){return;}if screens::catlounge::escape(self,cx){return;}if screens::focus::escape(self,cx){return;}if screens::projects::search_escape(self,window,cx){return;}if self.term_hide(cx){return;}if self.screens.panels.sub_view.is_some(){self.sub_back(cx);return;}if let Some(a)=screens::projects::close_on_escape(&self.data){let _=self.tx.try_send(a);cx.notify();return;}if let Some(a)=screens::tools::close_question(&self.data) {let _=self.tx.try_send(a);}else if self.data["settings"].is_object() {let _=self.tx.try_send(Command::Action("flag".into(),"settings".into()));}else if let Some(a)=screens::bots::close_form(&self.data) {let _=self.tx.try_send(a);}else if self.input.read(cx).popup_open {let (draft, caret) = { let r = self.input.read(cx); (r.content.to_string(), r.editor().head()) }; self.screens.popup_off=Some((draft, caret));}else if self.suggest_away(cx) {}else if self.screens.ctx_open || !self.selection_escape(cx) {if !self.escape_rest(window,cx)&&keys::escape_is_the_pages(window){cx.propagate();return;}}cx.notify();}
+    fn close_popup(&mut self,_:&ClosePopup,window:&mut Window,cx:&mut Context<Self>){if self.screens.dock.cancel_drag(){cx.notify();return;}if screens::export10::visible(self){screens::export10::on_key(self,"escape",cx);return;}if screens::migrate::is_up(&self.data){return;}if self.kcomment_escape(cx){return;}if screens::asks::escape_revise(self,cx)||screens::asks::escape_box(self,window,cx){return;}if self.screens.plots[0].part_search.is_some() && self.screens.plots[0].part_search.take().is_some(){cx.notify();return;}if viewers::boards::escape(self,cx){return;}if screens::sheets::escape(self,cx){return;}if viewers::layers::escape(self,cx){return;}if self.pad_escape(window,cx){return;}if self.ctx_close(cx){return;}if screens::machines::escape(self,cx){return;}if screens::thread_context::close(self,cx){return;}if self.screens.acct.menu{self.combo_account(window,cx);return;}if self.picker_keys(){self.picker_close(cx);return;}if screens::filesui::escape(self,window,cx){return;}if self.palette_close(cx){return;}if self.keysheet_close(cx){return;}if self.find_close(cx){return;}if screens::histbar::escape(self){cx.notify();return;}if self.lightbox_close(window,cx){return;}if self.screens.picker_open{self.picker_close(cx);return;}if screens::dropdown::escape(self,cx){return;}if screens::settings::escape_search(self,cx){return;}if screens::settings::is_open(self){screens::settings::close(self,cx);return;}if self.data["tour"].is_object(){screens::settings::flush_fields(self);/* Esc backs out of Enterprise sign-in form, otherwise Finish later (keeps current step) */let a=if self.data["tour"]["enterprise_form"]["mode"]=="idle"{"ob-back"}else{"ob-skip"};let _=self.tx.try_send(Command::Action(a.into(),String::new()));cx.notify();return;}if screens::improvements::escape(self,cx){return;}if screens::catlounge::escape(self,cx){return;}if screens::focus::escape(self,cx){return;}if screens::projects::search_escape(self,window,cx){return;}if screens::term::esc_hides(&self.data)&&self.term_hide(cx){return;}if self.screens.panels.sub_view.is_some(){self.sub_back(cx);return;}if let Some(a)=screens::projects::close_on_escape(&self.data){let _=self.tx.try_send(a);cx.notify();return;}if let Some(a)=screens::tools::close_question(&self.data) {let _=self.tx.try_send(a);}else if self.data["settings"].is_object() {let _=self.tx.try_send(Command::Action("flag".into(),"settings".into()));}else if let Some(a)=screens::bots::close_form(&self.data) {let _=self.tx.try_send(a);}else if self.input.read(cx).popup_open {let (draft, caret) = { let r = self.input.read(cx); (r.content.to_string(), r.editor().head()) }; self.screens.popup_off=Some((draft, caret));}else if self.suggest_away(cx) {}else if self.screens.ctx_open || !self.selection_escape(cx) {if !self.escape_rest(window,cx)&&keys::escape_is_the_pages(window){cx.propagate();return;}}cx.notify();}
 }
 /// Every key binding, from the defaults and this device's shortcut choices (called again when one changes).
 static OPENED:std::sync::LazyLock<(async_channel::Sender<String>,async_channel::Receiver<String>)>=std::sync::LazyLock::new(||async_channel::bounded(8));

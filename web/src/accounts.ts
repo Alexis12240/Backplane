@@ -1,6 +1,9 @@
 // Settings → AI providers → Accounts in the browser: sign the connected hub in to Claude, Codex and Google with one press each.
 // The hub runs the sign-in and keeps the credential (accounts-model.ts says what each answer means); this draws it.
+import { copyText } from "./copy-text";
 import { t, trs } from "./i18n";
+import { isImeEvent } from "./dom";
+import { assetUrl } from "./asset-url";
 import {
   POLL_MS,
   actRequest,
@@ -58,11 +61,15 @@ export class AccountsPanel {
   private managedElsewhere = false;
   private loading = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private visListener: (() => void) | null = null;
+  private viewGen = 0;
   private copied = false;
   private chart: UsageChart | null = null;
   private readonly chartPlace = el("div");
   /** the page is on screen: from `load` to `dispose` */
   private up = false;
+  /** `begin` was pressed and its sign-in is not on show yet */
+  private reveal = false;
   /** what stands over the chart and under it: the chart itself is never moved, so a redraw takes nothing from under the pointer or the keyboard */
   private readonly above = el("div");
   private readonly below = el("div");
@@ -77,7 +84,7 @@ export class AccountsPanel {
   private async charts(): Promise<void> {
     const usage = this.cb.usage; if (!usage || !this.root.isConnected) return;
     if (!this.chart) {
-      const url = ["", "assets", "usage-chart.js"].join("/"); // a runtime string: the chunk is fetched, never bundled into app.js
+      const url = assetUrl("usage-chart.js"); // a runtime string: the chunk is fetched, never bundled into app.js
       const mod = await (import(/* @vite-ignore */ url) as Promise<typeof import("./usage-chart")>).catch(() => null);
       if (!mod || !this.up || !this.root.isConnected) return; // (another page of Settings was opened meanwhile: this one loads again when it is back)
       if (!this.chart) { this.chart = mod.make({ t, trs, makeProviderMarkSvg, providerBadge }, usage, () => { if (this.page && !this.openId) this.draw(); }); this.chartPlace.append(this.chart.root); }
@@ -102,6 +109,7 @@ export class AccountsPanel {
       this.loading = false;
     }
     this.draw();
+    if (this.up) this.schedule();
     if (this.page && this.up) void this.charts();
   }
 
@@ -111,9 +119,38 @@ export class AccountsPanel {
     this.root.querySelector(`[data-testid="account-open-${CSS.escape(id)}"]`)?.scrollIntoView({ block: "center" });
   }
 
+  /** Setup's Sign in for `provider`, one press: the account that is waiting for it opens and its sign-in starts, or a new one's does. */
+  async begin(provider: string): Promise<void> {
+    this.reveal = true;
+    if (!this.page) await this.load(); // (drawn with the list, or with why there is none)
+    const group = this.page?.providers.find((g) => g.provider === provider);
+    if (!this.up || !group) return this.reveals();
+    const open = this.account;
+    if (!open || open.provider !== provider || !stepOf(open.signin).poll) {
+      const waits = group.accounts.find((a) => a.open && a.state !== "connected");
+      if (waits) {
+        if (this.openId !== waits.id || !this.account) { this.openId = ""; await this.open(waits.id); }
+        const a = this.account as AccountView | null;
+        if (a && a.id === this.openId && !stepOf(a.signin).poll && a.actions.some((x) => x.action === "signin")) await this.press(actRequest(a, "signin"));
+      } else if (group.add) await this.press(addRequest(provider));
+    }
+    this.reveals();
+  }
+
+  /** What `begin` opened comes into view, and its first button has the keyboard: once, when there is something to press. */
+  private reveals(): void {
+    if (!this.reveal || !this.up) return;
+    this.root.scrollIntoView({ block: "center" });
+    const at = this.root.querySelector<HTMLElement>('[data-testid="account-open-link"]');
+    if (!at) return; // the provider's page is not known yet: the next answer draws it
+    this.reveal = false;
+    at.focus({ preventScroll: true });
+  }
+
   /** Stop asking the hub (Settings closed). */
   dispose(): void {
     this.up = false;
+    this.viewGen++;
     this.chart?.dispose();
     this.rest();
   }
@@ -122,37 +159,70 @@ export class AccountsPanel {
   private rest(): void {
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
+    if (this.visListener) {
+      document.removeEventListener("visibilitychange", this.visListener);
+      this.visListener = null;
+    }
   }
 
   private schedule(): void {
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
-    if (!stepOf(this.account?.signin ?? null).poll) return;
+    if (!this.up || !stepOf(this.account?.signin ?? null).poll) {
+      this.rest();
+      return;
+    }
+    if (!this.visListener) {
+      this.visListener = () => {
+        if (!this.up || !stepOf(this.account?.signin ?? null).poll) {
+          this.rest();
+          return;
+        }
+        if (document.hidden) {
+          if (this.timer) clearTimeout(this.timer);
+          this.timer = null;
+        } else {
+          void this.refresh(false).then(() => this.schedule());
+        }
+      };
+      document.addEventListener("visibilitychange", this.visListener);
+    }
+    if (document.hidden) return;
     this.timer = setTimeout(() => {
       this.timer = null;
-      // a panel no longer on the page asks nothing more
-      if (!this.root.isConnected) return;
+      // a panel no longer on screen asks nothing more
+      if (!this.up || !this.root.isConnected || document.hidden) return;
       void this.refresh(false).then(() => this.schedule());
     }, POLL_MS);
   }
 
   private async refresh(quiet: boolean): Promise<void> {
-    if (!this.openId) return;
+    const id = this.openId;
+    if (!id) return;
+    const gen = this.viewGen;
     const before = this.account;
     try {
-      this.take(parseAccount(await this.cb.view(this.openId)));
+      const next = parseAccount(await this.cb.view(id));
+      if (!this.up || gen !== this.viewGen || this.openId !== id) return;
+      this.take(next);
     } catch (e) {
+      if (!this.up || gen !== this.viewGen || this.openId !== id) return;
       // google:new is gone once it is signed in or cancelled: the list says the rest
       this.openId = ""; this.account = null;
       if (!quiet) this.failure = "";
       void e;
     }
     if (ended(before, this.account) || (before && !this.account)) {
-      try { this.page = parseAccountsPage(await this.cb.page()); } catch { /* the next load says */ }
+      try {
+        const page = parseAccountsPage(await this.cb.page());
+        if (!this.up) return;
+        this.page = page;
+      } catch { /* the next load says */ }
+      if (!this.up) return;
       this.draw();
       return;
     }
-    if (!sameView(before, this.account)) this.draw();
+    if (!sameView(before, this.account)) { this.draw(); this.reveals(); }
   }
 
   private take(a: AccountView | null): void {
@@ -163,23 +233,30 @@ export class AccountsPanel {
     if (b) b.disabled = true;
     this.failure = "";
     this.copied = false;
+    const gen = ++this.viewGen;
     const before = this.account;
     try {
       const raw = await this.cb.act(params);
       const a = parseAccount(raw);
-      if (a) { this.openId = a.id; this.account = a; }
-      if (ended(before, this.account) || !a) this.page = parseAccountsPage(await this.cb.page());
+      if (this.up && gen === this.viewGen && a) { this.openId = a.id; this.account = a; }
+      if (this.up && (ended(before, a) || !a)) {
+        const page = parseAccountsPage(await this.cb.page());
+        if (this.up) this.page = page;
+      }
     } catch (e) {
       this.failure = e instanceof Error ? e.message : String(e);
     }
+    if (!this.up) return;
     this.draw();
     this.schedule();
   }
 
   private async open(id: string): Promise<void> {
+    this.viewGen++;
     if (this.openId === id) { this.openId = ""; this.account = null; this.rest(); this.draw(); return; }
     this.openId = id; this.account = null; this.failure = ""; this.copied = false;
     await this.refresh(false);
+    if (!this.up || this.openId !== id) return;
     this.draw();
     this.schedule();
   }
@@ -189,9 +266,11 @@ export class AccountsPanel {
     window.open(url, "_blank", "noopener,noreferrer");
   }
 
-  private copy(text: string): void {
-    if (this.cb.copy) return this.cb.copy(text);
-    void navigator.clipboard?.writeText(text).catch(() => {});
+  /** `code`: the button for it says "Copied" once it is. */
+  private copy(text: string, code = false): void {
+    const done = () => { if (code && this.up) { this.copied = true; this.draw(); } };
+    if (this.cb.copy) { this.cb.copy(text); done(); }
+    else copyText(text).then(done, () => {});
   }
 
   private draw(): void {
@@ -297,11 +376,10 @@ export class AccountsPanel {
         // one press: the code is on the clipboard and the provider's page opens beside this one
         const label = s.code ? t("signin.opencopy", "Open & copy code") : t("web.accounts.open", "Open sign-in page");
         btns.appendChild(button(label, "account-open-link", "bp-chip active", () => {
-          if (s.code) { this.copy(s.code); this.copied = true; }
+          if (s.code) this.copy(s.code, true);
           this.openUrl(s.url);
-          if (s.code) this.draw();
         }));
-        if (s.code) btns.appendChild(button(this.copied ? t("web.accounts.copied", "Copied") : t("web.accounts.copycode", "Copy code"), "account-copy-code", "bp-chip", () => { this.copy(s.code); this.copied = true; this.draw(); }));
+        if (s.code) btns.appendChild(button(this.copied ? t("web.accounts.copied", "Copied") : t("web.accounts.copycode", "Copy code"), "account-copy-code", "bp-chip", () => this.copy(s.code, true)));
         btns.appendChild(button(t("web.accounts.copylink", "Copy link"), "account-copy-link", "bp-chip", () => this.copy(s.url)));
       }
       step.appendChild(btns);
@@ -333,7 +411,7 @@ export class AccountsPanel {
       input.value = "";
       if (req) void this.press(req, b);
     });
-    input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); send.click(); } });
+    input.addEventListener("keydown", (e) => { if (!isImeEvent(e) && e.key === "Enter") { e.preventDefault(); send.click(); } });
     rowEl.append(input, send);
     return rowEl;
   }

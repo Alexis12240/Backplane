@@ -22,6 +22,8 @@ pub struct Setup {
     /// More options is open on the step on screen.
     pub more: bool,
     pub scroll: ScrollHandle,
+    /// Sign in was pressed: its box, drawn under the agents, is moved into view once (`into_view`).
+    pub show_signin: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 /// The fields of the step on screen, kept with the other forms' (settings::sync).
@@ -79,7 +81,7 @@ fn go_on(this: &mut Backplane, cx: &mut Context<Backplane>) -> bool {
     let tour = &this.data["tour"];
     if super::onboard_steps::gate_open(tour) && !string(tour, "next").is_empty() {
         // the project's first thread is made here, and setup ends inside it: its reply opens it under setup
-        if tour["id"] == "project" { this.arm_new(); }
+        if tour["id"] == "project" { this.arm_new(cx); }
         let _ = this.tx.try_send(Command::Action("ob-next".into(), String::new()));
     }
     cx.notify();
@@ -170,8 +172,16 @@ pub fn accounts_changed(this: &mut Backplane) {
 fn other_home(cx: &mut gpui::App) {
     if !crate::closing::free(cx, other_home) { return }
     crate::launch::forget();
+    super::small_files::flush(); // the new program reads them
     if let Ok(me) = std::env::current_exe() { let _ = std::process::Command::new(me).args(std::env::args().skip(1)).spawn(); }
     cx.quit();
+}
+
+/// How far down a page scrolled by `offset` must stand so that a box at `top`..`bottom` is seen in `view` (`from`, `to`), None when it is. What grows
+/// (the code to type, once the provider gave one) grows downwards, so the box goes near the top.
+pub fn into_view(view: (f32, f32), offset: f32, top: f32, bottom: f32) -> Option<f32> {
+    if top >= view.0 && bottom <= view.1 { return None }
+    Some((offset + view.0 + 24. - top).min(0.))
 }
 
 /// The presses the client answers itself, before or beside the hub. True when nothing more is to be sent.
@@ -180,7 +190,7 @@ pub fn press(this: &mut Backplane, b: &settings::Btn, cx: &mut Context<Backplane
     match (b.action.as_str(), b.value.as_str()) {
         ("copy", v) => { cx.write_to_clipboard(ClipboardItem::new_string(v.to_string())); true }
         ("ob-home", _) => { other_home(cx); true }
-        ("ob-connect", v @ ("claude" | "codex")) => { super::accounts::connect(this, v); false }
+        ("ob-connect", v @ ("claude" | "codex")) => { this.screens.setup.show_signin.set(true); super::accounts::connect(this, v); false }
         ("ob-more", _) => { this.screens.setup.more = !this.screens.setup.more; true }
         ("ob-open-accounts", _) => { this.open_accounts(cx); true }
         ("ob-cloud-signin", _) => { this.screens.setup.want_open = true; false }
@@ -314,7 +324,7 @@ fn error_banner(light: bool, title: &str, detail: &str) -> AnyElement {
         .into_any_element()
 }
 
-pub fn view(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String, FieldSlot>, tour: &Value, acct: &super::accounts::Accounts, term: &super::term::Term, focus: &FocusHandle, scroll: &ScrollHandle, more: bool, w: f32, refused: &str) -> Option<AnyElement> {
+pub fn view(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String, FieldSlot>, tour: &Value, acct: &super::accounts::Accounts, term: &super::term::Term, focus: &FocusHandle, scroll: &ScrollHandle, show_signin: &std::rc::Rc<std::cell::Cell<bool>>, more: bool, w: f32, refused: &str) -> Option<AnyElement> {
     if !tour.is_object() { return None }
     let c = |n: &str| theme::color(light, n);
     let ef = &tour["enterprise_form"];
@@ -458,7 +468,7 @@ pub fn view(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String, F
         body = match tour["id"].as_str().unwrap_or("") {
             "project" => super::onboard_steps::project(cx, light, fields, tour, w),
             "bots" => super::onboard_steps::bots(cx, light, fields, tour, w),
-            _ => super::onboard_steps::setup(cx, light, fields, tour, acct, term, w),
+            _ => super::onboard_steps::setup(cx, light, fields, tour, acct, term, (show_signin.clone(), scroll.clone()), w),
         };
         body = body.children(super::onboard_steps::extras(cx, light, fields, tour, term, more, w));
     }
@@ -590,6 +600,12 @@ pub fn empty_timeline(cx: &mut Context<Backplane>, light: bool, has_thread: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn a_sign_in_below_the_window_is_scrolled_near_its_top_and_one_on_screen_stays() {
+        assert_eq!(into_view((60., 700.), -100., 300., 600.), None);
+        assert_eq!(into_view((60., 700.), -100., 900., 1100.), Some(-916.), "it stands 24 under the top then");
+        assert_eq!(into_view((60., 700.), -900., -200., 100.), Some(-616.), "above");
+        assert_eq!(into_view((60., 700.), 0., 20., 800.), Some(0.), "never past the page's top");
+    }
     #[test] fn the_sign_in_page_opens_only_on_the_first_step_and_only_a_web_address() {
         assert_eq!(open_once("setup", "https://cloud.example.com/start?x=1").as_deref(), Some("https://cloud.example.com/start?x=1"));
         assert_eq!(open_once("setup", "http://127.0.0.1:8787/start").as_deref(), Some("http://127.0.0.1:8787/start"));

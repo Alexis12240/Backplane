@@ -180,14 +180,13 @@ fn diff_arc_arrays<'a>(
                 *fuel -= 1;
                 continue;
             }
-            let elem_ops = ops.len();
-            at.push(StepRef::At(i));
-            if !diff_plain(x.as_ref(), y.as_ref(), at, ops, fuel) { return false }
-            at.pop();
-            if ops.len() != elem_ops && ident_ref(x.as_ref()) != ident_ref(y.as_ref()) {
+            if ident_ref(x.as_ref()) != ident_ref(y.as_ref()) {
                 same_idents = false;
                 break;
             }
+            at.push(StepRef::At(i));
+            if !diff_plain(x.as_ref(), y.as_ref(), at, ops, fuel) { return false }
+            at.pop();
         }
         if same_idents {
             return true;
@@ -357,6 +356,8 @@ pub struct SnapDiffCtx<'a> {
     pub new_thread_parts: Option<&'a crate::present::thread::DeferredThreadParts>,
     pub old_enrich: Option<&'a crate::session::EnrichPayload>,
     pub new_enrich: Option<&'a crate::session::EnrichPayload>,
+    pub old_room_posts: Option<&'a crate::bots::DeferredRoomPosts>,
+    pub new_room_posts: Option<&'a crate::bots::DeferredRoomPosts>,
 }
 
 impl<'a> SnapDiffCtx<'a> {
@@ -561,6 +562,7 @@ fn hydrate_shown_clone(
     usage: Option<(u64, &Value)>,
     thread_parts: Option<&crate::present::thread::DeferredThreadParts>,
     enrich: Option<&crate::session::EnrichPayload>,
+    room_posts: Option<&crate::bots::DeferredRoomPosts>,
 ) -> Value {
     let mut out = serde_json::Map::with_capacity(m.len());
     let has_thread_defer = picker_agents.is_some()
@@ -572,6 +574,14 @@ fn hydrate_shown_clone(
             if let Some(tm) = v.as_object() {
                 out.insert(k.clone(), hydrate_thread_clone(tm, picker_agents, thread_entries, viewer_mech, thread_parts));
                 continue;
+            }
+        }
+        if k == "bot" {
+            if let Some(rp) = room_posts {
+                if let Some(bm) = v.as_object() {
+                    out.insert(k.clone(), rp.hydrate_bot_clone(bm));
+                    continue;
+                }
             }
         }
         if k == "projectPage" {
@@ -600,7 +610,7 @@ fn hydrate_new_at(at: &[StepRef<'_>], n: &Value, snap_ctx: Option<&SnapDiffCtx<'
     let Some(sc) = snap_ctx else { return n.clone() };
     let Some(b) = n.as_object() else { return n.clone() };
     match at {
-        [] if sc.new_window.is_some() || sc.new_snap.is_some() || sc.has_new_thread_defer() || sc.new_project_page.is_some() || sc.new_usage.is_some() || sc.new_enrich.is_some() => {
+        [] if sc.new_window.is_some() || sc.new_snap.is_some() || sc.has_new_thread_defer() || sc.new_project_page.is_some() || sc.new_usage.is_some() || sc.new_enrich.is_some() || sc.new_room_posts.is_some() => {
             let mut out = serde_json::Map::with_capacity(b.len());
             for (k, v) in b {
                 if k == "window" {
@@ -610,8 +620,8 @@ fn hydrate_new_at(at: &[StepRef<'_>], n: &Value, snap_ctx: Option<&SnapDiffCtx<'
                     }
                 } else if k == "shown" {
                     if let Some(sm) = v.as_object() {
-                        if sc.new_snap.is_some() || sc.has_new_thread_defer() || sc.new_project_page.is_some() || sc.new_usage.is_some() || sc.new_enrich.is_some() {
-                            out.insert(k.clone(), hydrate_shown_clone(sm, sc.new_snap, sc.new_bots_in_body, sc.new_picker_agents, sc.new_thread_entries, sc.new_viewer_mech, sc.new_project_page, sc.new_usage, sc.new_thread_parts, sc.new_enrich));
+                        if sc.new_snap.is_some() || sc.has_new_thread_defer() || sc.new_project_page.is_some() || sc.new_usage.is_some() || sc.new_enrich.is_some() || sc.new_room_posts.is_some() {
+                            out.insert(k.clone(), hydrate_shown_clone(sm, sc.new_snap, sc.new_bots_in_body, sc.new_picker_agents, sc.new_thread_entries, sc.new_viewer_mech, sc.new_project_page, sc.new_usage, sc.new_thread_parts, sc.new_enrich, sc.new_room_posts));
                             continue;
                         }
                     }
@@ -623,8 +633,14 @@ fn hydrate_new_at(at: &[StepRef<'_>], n: &Value, snap_ctx: Option<&SnapDiffCtx<'
         [StepRef::Key("window")] => {
             if let Some(w) = sc.new_window { w.clone() } else { n.clone() }
         }
-        [StepRef::Key("shown")] if sc.new_snap.is_some() || sc.has_new_thread_defer() || sc.new_project_page.is_some() || sc.new_usage.is_some() || sc.new_enrich.is_some() => {
-            hydrate_shown_clone(b, sc.new_snap, sc.new_bots_in_body, sc.new_picker_agents, sc.new_thread_entries, sc.new_viewer_mech, sc.new_project_page, sc.new_usage, sc.new_thread_parts, sc.new_enrich)
+        [StepRef::Key("shown")] if sc.new_snap.is_some() || sc.has_new_thread_defer() || sc.new_project_page.is_some() || sc.new_usage.is_some() || sc.new_enrich.is_some() || sc.new_room_posts.is_some() => {
+            hydrate_shown_clone(b, sc.new_snap, sc.new_bots_in_body, sc.new_picker_agents, sc.new_thread_entries, sc.new_viewer_mech, sc.new_project_page, sc.new_usage, sc.new_thread_parts, sc.new_enrich, sc.new_room_posts)
+        }
+        [StepRef::Key("shown"), StepRef::Key("bot")] => {
+            if let Some(rp) = sc.new_room_posts { rp.hydrate_bot_clone(b) } else { n.clone() }
+        }
+        [StepRef::Key("shown"), StepRef::Key("bot"), StepRef::Key("swarm")] => {
+            if let Some(rp) = sc.new_room_posts.filter(|rp| rp.is_swarm) { rp.hydrate_swarm_clone(b) } else { n.clone() }
         }
         [StepRef::Key("shown"), StepRef::Key("thread")] if sc.has_new_thread_defer() => {
             hydrate_thread_clone(b, sc.new_picker_agents, sc.new_thread_entries, sc.new_viewer_mech, sc.new_thread_parts)
@@ -817,15 +833,14 @@ fn diff_plain<'a>(
                         (Value::Object(u), Value::Object(v)) if u.is_empty() && v.is_empty() => continue,
                         _ => {}
                     }
-                    let elem_ops = ops.len();
+                    if ident_ref(x) != ident_ref(y) {
+                        same_idents = false;
+                        break;
+                    }
                     *fuel += 1;
                     at.push(StepRef::At(i));
                     if !diff_plain(x, y, at, ops, fuel) { return false }
                     at.pop();
-                    if ops.len() != elem_ops && ident_ref(x) != ident_ref(y) {
-                        same_idents = false;
-                        break;
-                    }
                 }
                 if same_idents {
                     return true;
@@ -895,6 +910,8 @@ fn diff_node<'a>(
         }
         (Value::Object(a), Value::Object(b)) => {
             let in_shown = matches!(at.as_slice(), [StepRef::Key("shown")]);
+            let in_bot = matches!(at.as_slice(), [StepRef::Key("shown"), StepRef::Key("bot")]);
+            let in_swarm = matches!(at.as_slice(), [StepRef::Key("shown"), StepRef::Key("bot"), StepRef::Key("swarm")]);
             let in_thread = matches!(at.as_slice(), [StepRef::Key("shown"), StepRef::Key("thread")]);
             let in_viewer = matches!(at.as_slice(), [StepRef::Key("shown"), StepRef::Key("thread"), StepRef::Key("viewer")]);
             let in_tiles = matches!(at.as_slice(), [StepRef::Key("shown"), StepRef::Key("thread"), StepRef::Key("viewer"), StepRef::Key("tiles")]);
@@ -950,7 +967,11 @@ fn diff_node<'a>(
                             {
                                 continue;
                             }
-                            if skip_inv && crate::present::screen::INV_SHOWN_KEYS.contains(&kstr) {
+                            if skip_inv
+                                && crate::present::screen::INV_SHOWN_KEYS.contains(&kstr)
+                                && !sc.old_snap.is_some_and(|s| s.fields.contains_key(kstr))
+                                && !sc.new_snap.is_some_and(|s| s.fields.contains_key(kstr))
+                            {
                                 continue;
                             }
                             if same_core
@@ -1057,6 +1078,12 @@ fn diff_node<'a>(
                                 }
                                 at.push(StepRef::Key(kstr));
                                 if !diff_plain(rx, ry, at, ops, fuel) { return false }
+                                at.pop();
+                                continue;
+                            }
+                            if kstr == "bot" && (sc.old_room_posts.is_some() || sc.new_room_posts.is_some()) {
+                                at.push(StepRef::Key(kstr));
+                                if !diff_node(x, y, at, ops, fuel, &[], Some(sc)) { return false }
                                 at.pop();
                                 continue;
                             }
@@ -1225,10 +1252,43 @@ fn diff_node<'a>(
                                     if !diff_deferred_entries(Some(oe), Some(ne), x, y, at, ka.as_str(), ops, fuel) { return false }
                                     continue;
                                 }
-                                (Some(oe), Some(ne)) if oe.tail.is_empty() && ne.tail.is_empty()
-                                    && oe.base.disjoint(&ne.base) => {
+                                (Some(oe), Some(ne)) if oe.base.disjoint(&ne.base) && {
+                                    // Fast disjoint check even when either thread has streaming tail entries:
+                                    // verify all tail entries have unique keys disjoint from the other side
+                                    // without decoding `oe.base`.
+                                    let mut ok = true;
+                                    let mut new_tail_ids: Vec<(u8, &str)> = Vec::with_capacity(ne.tail.len());
+                                    for v in &ne.tail {
+                                        let Some(id) = ident_ref(v) else { ok = false; break; };
+                                        let h = ident_hash(id);
+                                        if new_tail_ids.contains(&id)
+                                            || ne.base.contains_key_hash(h) != Some(false)
+                                            || oe.base.contains_key_hash(h) != Some(false)
+                                        {
+                                            ok = false;
+                                            break;
+                                        }
+                                        new_tail_ids.push(id);
+                                    }
+                                    if ok {
+                                        for v in &oe.tail {
+                                            if let Some(id) = ident_ref(v) {
+                                                let h = ident_hash(id);
+                                                if new_tail_ids.contains(&id)
+                                                    || ne.base.contains_key_hash(h) != Some(false)
+                                                {
+                                                    ok = false;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    // Ensure non-empty mismatch when both are empty would be a no-op (not Rebuild).
+                                    ok && (oe.base.array_len().unwrap_or(0) + oe.tail.len() > 0
+                                        || ne.base.array_len().unwrap_or(0) + ne.tail.len() > 0)
+                                } => {
                                     // The ordinary keyed diff emits only New specs.
-                                    // Move the decoded rows straight into those specs.
+                                    // Move the decoded rows straight into those specs without decoding `oe.base`.
                                     if *fuel == 0 { return false }
                                     *fuel -= 1;
                                     let Value::Array(rows) = ne.materialize() else { unreachable!() };
@@ -1242,6 +1302,47 @@ fn diff_node<'a>(
                                     continue;
                                 }
                                 _ => {}
+                            }
+                        }
+                    } else if in_bot && ka == "posts" {
+                        if let Some(sc) = snap_ctx {
+                            let old_rp = sc.old_room_posts.filter(|rp| !rp.is_swarm);
+                            let new_rp = sc.new_room_posts.filter(|rp| !rp.is_swarm);
+                            if old_rp.is_some() || new_rp.is_some() {
+                                if matches!((old_rp, new_rp), (Some(o), Some(n)) if (o.id != 0 && o.id == n.id) || std::sync::Arc::ptr_eq(&o.posts, &n.posts)) {
+                                    continue;
+                                }
+                                let rx = old_rp.map(|rp| rp.posts.as_ref()).unwrap_or(x);
+                                let ry = new_rp.map(|rp| rp.posts.as_ref()).unwrap_or(y);
+                                at.push(StepRef::Key(ka.as_str()));
+                                if !diff_plain(rx, ry, at, ops, fuel) { return false }
+                                at.pop();
+                                continue;
+                            }
+                        }
+                    } else if in_bot && ka == "swarm" {
+                        if let Some(sc) = snap_ctx {
+                            if sc.old_room_posts.is_some_and(|rp| rp.is_swarm) || sc.new_room_posts.is_some_and(|rp| rp.is_swarm) {
+                                at.push(StepRef::Key(ka.as_str()));
+                                if !diff_node(x, y, at, ops, fuel, &[], Some(sc)) { return false }
+                                at.pop();
+                                continue;
+                            }
+                        }
+                    } else if in_swarm && ka == "posts" {
+                        if let Some(sc) = snap_ctx {
+                            let old_rp = sc.old_room_posts.filter(|rp| rp.is_swarm);
+                            let new_rp = sc.new_room_posts.filter(|rp| rp.is_swarm);
+                            if old_rp.is_some() || new_rp.is_some() {
+                                if matches!((old_rp, new_rp), (Some(o), Some(n)) if (o.id != 0 && o.id == n.id) || std::sync::Arc::ptr_eq(&o.posts, &n.posts)) {
+                                    continue;
+                                }
+                                let rx = old_rp.map(|rp| rp.posts.as_ref()).unwrap_or(x);
+                                let ry = new_rp.map(|rp| rp.posts.as_ref()).unwrap_or(y);
+                                at.push(StepRef::Key(ka.as_str()));
+                                if !diff_plain(rx, ry, at, ops, fuel) { return false }
+                                at.pop();
+                                continue;
                             }
                         }
                     } else if in_thread && ka == "viewer" {
@@ -2104,5 +2205,87 @@ mod tests {
         }
         let after_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
         eprintln!("BENCH view.enrich+delta (clone+diff vs Arc ptr_eq): before={before_us:.2}us after={after_us:.2}us speedup={:.1}x", before_us / after_us.max(0.001));
+    }
+
+    #[test]
+    fn disjoint_tail_entries_and_shifted_array_parity_and_bench() {
+        use std::sync::Arc;
+        let mk_entry = |prefix: &str, i: usize| -> Value {
+            json!({
+                "id": format!("{prefix}-{i:04}"),
+                "kind": "message",
+                "role": "assistant",
+                "text": format!("Body for {prefix} entry {i} {}", "payload ".repeat(24)),
+                "meta": {"a": i, "b": i * 2, "c": format!("tag-{i}")}
+            })
+        };
+        // 1. Disjoint thread switch where BOTH old and new threads have streaming `tail` entries.
+        let old_base_arr: Vec<Value> = (0..60).map(|i| mk_entry("thA", i)).collect();
+        let new_base_arr: Vec<Value> = (0..60).map(|i| mk_entry("thB", i)).collect();
+        let old_tail: Vec<Arc<Value>> = (60..64).map(|i| Arc::new(mk_entry("thA", i))).collect();
+        let new_tail: Vec<Arc<Value>> = (60..64).map(|i| Arc::new(mk_entry("thB", i))).collect();
+
+        let oe = crate::presenter::DeferredEntries {
+            base_id: 101,
+            base: Arc::new(crate::retained::Packed::timeline(old_base_arr.clone())),
+            tail: old_tail.clone(),
+        };
+        let ne = crate::presenter::DeferredEntries {
+            base_id: 202,
+            base: Arc::new(crate::retained::Packed::timeline(new_base_arr.clone())),
+            tail: new_tail.clone(),
+        };
+        let old_full = json!({"shown":{"thread":{"id":"thA","entries": oe.materialize()}}});
+        let new_full = json!({"shown":{"thread":{"id":"thB","entries": ne.materialize()}}});
+        let old_def = json!({"shown":{"thread":{"id":"thA","entries": Value::Null}}});
+        let new_def = json!({"shown":{"thread":{"id":"thB","entries": Value::Null}}});
+
+        let ctx = SnapDiffCtx { old_thread_entries: Some(&oe), new_thread_entries: Some(&ne), ..Default::default() };
+        let ops_fast = diff_with_snaps(&old_def, &new_def, &ctx).unwrap();
+        let ops_ref = diff(&old_full, &new_full).unwrap();
+        assert_eq!(ops_fast, ops_ref);
+        assert_eq!(apply(&ops_fast, &old_full), new_full);
+
+        // Edge case: overlapping tail ID between old and new must fall back cleanly to keyed diff.
+        let mut overlap_tail = new_tail.clone();
+        overlap_tail.push(Arc::new(mk_entry("thA", 61)));
+        let ne_overlap = crate::presenter::DeferredEntries {
+            base_id: 203,
+            base: Arc::new(crate::retained::Packed::timeline(new_base_arr.clone())),
+            tail: overlap_tail,
+        };
+        let new_overlap_full = json!({"shown":{"thread":{"id":"thB","entries": ne_overlap.materialize()}}});
+        let ctx_ov = SnapDiffCtx { old_thread_entries: Some(&oe), new_thread_entries: Some(&ne_overlap), ..Default::default() };
+        let ops_ov = diff_with_snaps(&old_def, &new_def, &ctx_ov).unwrap();
+        assert_eq!(ops_ov, diff(&old_full, &new_overlap_full).unwrap());
+        assert_eq!(apply(&ops_ov, &old_full), new_overlap_full);
+
+        // 2. Shifted same-length array (120 heavy elements shifted by 1): early ident_ref mismatch avoids wasted deep diff.
+        let arr_a: Vec<Value> = (0..120).map(|i| mk_entry("row", i)).collect();
+        let arr_b: Vec<Value> = (1..121).map(|i| mk_entry("row", i)).collect();
+        let body_a = json!({"shown":{"rows": arr_a}});
+        let body_b = json!({"shown":{"rows": arr_b}});
+        let ops_shift = diff(&body_a, &body_b).unwrap();
+        assert_eq!(apply(&ops_shift, &body_a), body_b);
+
+        let iters = 200usize;
+        // Benchmark realistic thread switch: `oe` is cold CBOR (previous thread), `ne` is in HOT_PACKED (new thread).
+        let _warm_ne = ne.base_hot();
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(diff_with_snaps(&old_def, &new_def, &ctx).unwrap());
+        }
+        let fast_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        // Pre-fix fallback: `diff_deferred_entries` (decodes `oe.base` + `diff_virtual_arrays` + `FastMap`)
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            let mut ops = Vec::new();
+            let mut fuel = FUEL;
+            let at = [StepRef::Key("shown"), StepRef::Key("thread")];
+            assert!(diff_deferred_entries(Some(&oe), Some(&ne), &Value::Null, &Value::Null, &at, "entries", &mut ops, &mut fuel));
+            std::hint::black_box(ops);
+        }
+        let slow_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        eprintln!("BENCH view.delta disjoint-tail thread switch (64 entries, cold old -> hot new): before={slow_us:.1}us -> after={fast_us:.1}us ({:.1}x)", slow_us / fast_us.max(0.001));
     }
 }

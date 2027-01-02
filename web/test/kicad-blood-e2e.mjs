@@ -1,4 +1,4 @@
-// End-to-end headless browser verification for KiCad Blood Web 2D Editor, SVG EDA icons,
+// End-to-end headless browser verification for Backplane-eCAD Web 2D Editor, SVG EDA icons,
 // interactive editing, and SexyRendr 3D viewer on disposable copies of real KiCad boards.
 //
 // Usage:
@@ -113,7 +113,7 @@ for (const b of boards) {
     $: 'ThreadCreated',
     id: `t-${b.id}`,
     project: `p-${b.id}`,
-    title: `${b.name} KiCad Blood E2E`,
+    title: `${b.name} Backplane-eCAD E2E`,
     env: 'local',
     branch: '',
     worktree: '',
@@ -282,12 +282,12 @@ try {
           const tid = (id) => page.getByTestId(id);
 
           await tid('pair-card').waitFor();
-          await tid('pair-name').fill('KiCad Blood E2E');
+          await tid('pair-name').fill('Backplane-eCAD E2E');
           await tid('pair-request-btn').click();
           await tid('pair-code').waitFor();
           const devPage = await rpc('devices.page', {});
           const row = devPage.result.rows.find(
-            (r) => r.label === 'KiCad Blood E2E' && r.buttons?.some((b) => b.action === 'device-web-approve')
+            (r) => r.label === 'Backplane-eCAD E2E' && r.buttons?.some((b) => b.action === 'device-web-approve')
           );
           await rpc('devices.page.act', row.buttons.find((b) => b.action === 'device-web-approve'));
           await tid('sidebar-list').waitFor();
@@ -480,6 +480,8 @@ try {
               await rail3d.click();
               let rendered3d = false;
               if (hasSexcrandrRuntime) {
+                // the regular view is what opens; SexyRendr is chosen (and then kept for the next board)
+                await page.getByTestId('board3d-sexyrendr').click({ timeout: 45000 });
                 await pane.locator('.bp-studio').first().waitFor({ timeout: 10000 });
                 await page.waitForFunction(
                   () => {
@@ -506,7 +508,7 @@ try {
               if (!hasSexcrandrRuntime) {
                 // Published packages carry no renderer: the tab must end on the plain 3D board, not on a note
                 await pane.locator('canvas.bp-viewer-canvas').first().waitFor({ timeout: 45000 });
-                assert.equal(await pane.locator('.bp-studio, .bp-studio-none').count(), 0, `${b.name}: expected the plain 3D board without SexyRendr`);
+                assert.equal(await pane.locator('.bp-studio, .bp-board3d-choice:not([hidden])').count(), 0, `${b.name}: expected the plain 3D board without SexyRendr`);
                 // and draw something: a blank canvas has one colour
                 await page.waitForFunction(() => {
                   const c = document.querySelector('[data-testid="viewer-pane"] canvas.bp-viewer-canvas');

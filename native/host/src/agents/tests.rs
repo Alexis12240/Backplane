@@ -90,12 +90,12 @@ fn norm(v: &Value) -> String {
     }
     Value::Object(o).to_string()
 }
-/// The agent-core events of a thread: not the time-driven policies (liveness, autosettle, alert, told, summary), which are M4's, and not `turn.live.` (the running turn's tokens after each model call: the JS hub never had it, so its recorded streams do not), nor `ride.given.` (given.rs, the same).
+/// The agent-core events of a thread: not the time-driven policies (liveness, autosettle, alert, told, summary), which are M4's, and not `turn.live.` (the running turn's tokens after each model call: the JS hub never had it, so its recorded streams do not), nor `ride.given.` (given.rs, the same), nor `prompt.pick.` (pick.rs, the same).
 fn core(ev: &[Value], th: &str) -> Vec<Value> {
     ev.iter().filter(|e| {
         let s = e.to_string();
         let key = e["key"].as_str().unwrap_or("");
-        let policy = ["liveness.", "autosettle.", "alert.", "told.", "summary.at.", "star.nudge", "turn.live.", "ride.given."].iter().any(|p| key.starts_with(p));
+        let policy = ["liveness.", "autosettle.", "alert.", "told.", "summary.at.", "star.nudge", "turn.live.", "ride.given.", "prompt.pick."].iter().any(|p| key.starts_with(p));
         let empty_retry_clear = e["$"] == "SettingSet" && e["value"].as_str() == Some("") && (key.starts_with("restart.retry.") || key.starts_with("provider.resume."));
         !policy && !empty_retry_clear && !super::snapguard::is_guard_event(e) && (s.contains(th) || key.starts_with("stopped.") || key.starts_with("failed.") || key == "tok.epoch" || key == "tok.recount")
     }).cloned().collect()
@@ -242,7 +242,7 @@ const DEAF: &str = "#!/bin/sh\nsleep 600\n";
 }
 #[tokio::test(flavor = "multi_thread")] async fn shutdown_leaves_no_process_behind() {
     // the stand-in writes each pid whole and renames it in: a pid file that exists is complete
-    let sd = dir("s-bin"); script(&sd, "claude", "#!/bin/sh\nsleep 600 &\necho $! > \"$0.kid.tmp\" && mv \"$0.kid.tmp\" \"$0.kid\"\necho $$ > \"$0.pid.tmp\" && mv \"$0.pid.tmp\" \"$0.pid\"\nwait\n");
+    let sd = dir("s-bin"); script(&sd, "claude", "#!/bin/sh\nsleep 600 &\n{ if [ -r /proc/$!/winpid ]; then cat /proc/$!/winpid; else echo $!; fi; } > \"$0.kid.tmp\" && mv \"$0.kid.tmp\" \"$0.kid\"\n{ if [ -r /proc/$$/winpid ]; then cat /proc/$$/winpid; else echo $$; fi; } > \"$0.pid.tmp\" && mv \"$0.pid.tmp\" \"$0.pid\"\nwait\n");
     let (hub, ag, _h, _w) = start("s", |w| base_log(w, 1, ""), |_| Cli::standin(&sd)).await;
     rpc(&hub, "turn.start", json!({"thread":T1,"text":"go"})).await;
     // polled until both pids parse, bounded (a fixed wait loses to a loaded machine)
@@ -251,6 +251,19 @@ const DEAF: &str = "#!/bin/sh\nsleep 600\n";
     ag.shutdown();
     for _ in 0..80 { if !proc::alive(pid) && !proc::alive(kid) { break } tokio::time::sleep(Duration::from_millis(100)).await }
     assert!(!proc::alive(pid), "the agent outlived shutdown"); assert!(!proc::alive(kid), "the agent's child outlived shutdown");
+}
+
+/// A message from another machine that a hub had in its log when it ended without an answer comes again after the restart: it is there once, and no agent gets it
+/// again for that. One that was not in the log is posted. (data/posted.rs notes the number before the message is posted, on the disk.)
+#[tokio::test(flavor = "multi_thread")] async fn a_message_sent_again_after_the_hub_ended_is_in_the_log_once() {
+    let sd = dir("again-bin"); script(&sd, "claude", "#!/bin/sh\ncat >> \"$0.in\"\n");
+    let (hub, ag, _h, _w) = start("again", |w| base_log(w, 1, ""), |_| Cli::standin(&sd)).await;
+    crate::data::posted::note(&hub, T1, "far-in").await; // the hub ends right after this message is in its log: no `done`
+    hub.commit(&json!({"$":"MessagePosted","thread":T1,"msg":"far-in","role":"user","text":"zq in","at":5})).await.unwrap();
+    crate::data::posted::note(&hub, T1, "far-out").await; // and this one never got there
+    ag.shutdown(); assert!(hub.start_gate.ending());
+    crate::data::posted::forget(&hub); // the next hub reads the numbers from the disk
+    assert!(crate::data::posted::find(&hub, T1, "far-in").await.is_some(), "known after the restart"); assert!(crate::data::posted::find(&hub, T1, "far-out").await.is_none(), "not in the log: it is posted");
 }
 
 // Claude Code's own prediction (`prompt_suggestion`, after the result) is kept for the thread's empty box until the next turn; it starts no turn, and none is kept with the setting off
@@ -449,6 +462,31 @@ fn waiting(ev: &[Value]) -> Vec<String> { let mut m = std::collections::BTreeMap
     for k in BURST..N { assert!(c[k].1 + 1 >= c[k - 1].1 + CARRY_GAP_S, "a gap before {}: {c:?}", c[k].0); }
     assert_eq!(waiting(&ev), Vec::<String>::new(), "nothing left in line"); assert_eq!(ag.stats.procs_spawned.load(Relaxed) as usize, N); ag.shutdown();
 }
+/// With room for all of them the line does not wait for the clock, and keeps its order; when the room goes, the rest go on at the pace again.
+#[tokio::test(flavor = "multi_thread")] async fn with_room_the_line_goes_on_at_once_and_without_it_at_its_pace() {
+    const N: usize = BURST + 8;
+    let sd = dir("cr-bin"); fast_standin(&sd, 1);
+    let (hub, ag, _h, _w) = start("cr", |w| cut_log(w, N), |_| Cli::standin(&sd)).await; ag.carry_early.store(true, Relaxed);
+    let ev = until(&hub, 0, 90, |ev| carried(ev).len() >= N - 2).await; ag.carry_early.store(false, Relaxed); let quick = carried(&ev).len();
+    assert!(quick >= N - 2, "the line stopped at {quick}");
+    let ev = until(&hub, 0, 90, |ev| carried(ev).len() == N && ev.iter().filter(|e| turn_is(e, "completed")).count() == N).await; let c = carried(&ev);
+    assert_eq!(c.iter().map(|x| x.0.clone()).collect::<Vec<_>>(), (0..N).rev().map(tid).collect::<Vec<_>>(), "the longest running first, every one of them, once");
+    let gaps: Vec<u64> = c.windows(2).map(|w| w[1].1 - w[0].1).collect();
+    // whole seconds, and a loaded machine stretches a start: a gap of the pace is never under 2 in the log, so any shorter one did not wait for the clock
+    assert!(gaps[BURST - 1..N - 3].iter().filter(|g| **g < CARRY_GAP_S - 1).count() >= 3, "with room: {gaps:?}");
+    if quick < N { assert!(gaps[N - 2] + 1 >= CARRY_GAP_S, "without: {gaps:?}") }
+    assert_eq!(waiting(&ev), Vec::<String>::new(), "nothing left in line"); ag.shutdown();
+}
+/// A shutdown ends the line also while it goes on early: those not reached keep their place for the next start.
+#[tokio::test(flavor = "multi_thread")] async fn a_shutdown_ends_a_quick_line() {
+    const N: usize = BURST + 30;
+    let sd = dir("cs-bin"); fast_standin(&sd, 1);
+    let (hub, ag, _h, _w) = start("cs", |w| cut_log(w, N), |_| Cli::standin(&sd)).await; ag.carry_early.store(true, Relaxed);
+    until(&hub, 0, 90, |ev| carried(ev).len() > BURST).await; ag.carry_hold();
+    let end = Instant::now() + Duration::from_secs(30); while ag.carrying() > 0 && Instant::now() < end { tokio::time::sleep(Duration::from_millis(20)).await }
+    let n = carried(&log_from(&hub, 0).await).len(); tokio::time::sleep(Duration::from_millis(1500)).await; let ev = log_from(&hub, 0).await;
+    assert!(n > BURST && n < N, "{n}"); assert_eq!(carried(&ev).len(), n, "nobody after the hold"); assert_eq!(waiting(&ev).len(), N - n, "the rest keep their place"); ag.shutdown();
+}
 fn codex_carry_args_ok(argv: &[&str], stdin: &str, windows: bool) -> bool {
     if windows {
         argv.len() >= 6
@@ -607,7 +645,14 @@ fn tool_text(r: &Value) -> Value { serde_json::from_str(r["result"]["content"][0
     assert_eq!(spec.choices.len(), 2);
     assert_eq!((spec.choices[0].label.as_str(), spec.choices[0].description.as_str()), ("USB-C", "reversible"));
     assert_eq!(spec.choices[1].label.as_str(), "Micro");
-    rpc(&hub, "ask.answer", json!({"id":ask["id"],"answer":"USB-C"})).await;
+    // The window can lose the line before it hears whether its answer arrived.
+    let p = json!({"id":ask["id"],"answer":"USB-C","receipt":true});
+    let (first, retry) = tokio::join!(rpc(&hub, "ask.answer", p.clone()), rpc(&hub, "ask.answer", p));
+    assert!(first["ok"] == true && retry["ok"] == true);
+    assert_ne!(first["result"]["alreadyClosed"] == true, retry["result"]["alreadyClosed"] == true);
+    assert_eq!(log_from(&hub, from).await.iter().filter(|e| is(e, "AskClosed") && e["id"] == ask["id"]).count(), 1);
+    let other = rpc(&hub, "ask.answer", json!({"id":ask["id"],"answer":"Micro","receipt":true})).await;
+    assert_eq!(other["result"]["alreadyClosed"], true);
     let v: Value = serde_json::from_str(&h.await.unwrap().1).unwrap(); assert_eq!(serde_json::from_str::<Value>(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap()["updatedInput"]["answers"]["Which port?"], "USB-C");
     assert!(log_from(&hub, from).await.iter().any(|e| is(e, "ActivityLogged") && e["summary"] == "Which port? → USB-C"));
     // ExitPlanMode: denied at once with the note, the plan is an ask the person answers
@@ -1036,7 +1081,7 @@ async fn codex_start(name: &str) -> (Arc<Hub>, Arc<Agents>, crate::plat::tmp::Te
     let Ok(d) = std::env::var("BP_SIGKILL_DIR") else { return };
     let d = PathBuf::from(d); proc::set_owner(&d.to_string_lossy());
     // each pid written whole and renamed in: a pid file that exists is complete
-    let sh = d.join("agent"); script(&d, "agent", "#!/bin/sh\nsleep 300 &\nd=$(dirname \"$0\")\necho $! > \"$d/grandchild.tmp\" && mv \"$d/grandchild.tmp\" \"$d/grandchild\"\necho $$ > \"$d/child.tmp\" && mv \"$d/child.tmp\" \"$d/child\"\nsleep 300\n");
+    let sh = d.join("agent"); script(&d, "agent", "#!/bin/sh\nsleep 300 &\nd=$(dirname \"$0\")\n{ if [ -r /proc/$!/winpid ]; then cat /proc/$!/winpid; else echo $!; fi; } > \"$d/grandchild.tmp\" && mv \"$d/grandchild.tmp\" \"$d/grandchild\"\n{ if [ -r /proc/$$/winpid ]; then cat /proc/$$/winpid; else echo $$; fi; } > \"$d/child.tmp\" && mv \"$d/child.tmp\" \"$d/child\"\nsleep 300\n");
     let p = proc::spawn(&sh, &[], &d, None, &[]).unwrap(); let _keep = p;
     std::fs::write(d.join("ready"), "1").unwrap(); tokio::time::sleep(Duration::from_secs(600)).await;
 }
@@ -1211,6 +1256,44 @@ const TESTCLI: &str = "#!/bin/sh\nread hello\necho '{\"q\":1}'\nread ans\necho \
     let (_, x) = ag.tool_launch(T1, &b).await; let (_, y) = ag.tool_launch(T1, &b).await; assert_ne!(x["threadId"], y["threadId"]);
     ag.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread")] async fn tool_launch_records_launched_link_on_interim_say_and_originating_user_message() {
+    let (hub, ag, _sd) = codex_start("tllink").await;
+    // 1. User message with no interim assistant reply yet -> launch attaches directly to user message `u1`.
+    hub.commit(&json!({"$":"MessagePosted","thread":T1,"msg":"u1","role":"user","text":"Start first task","at":1700000100})).await.unwrap();
+    let (ok, r1) = ag.tool_launch(T1, &json!({"prompt":"first task","title":"First Task","provider":"codex"})).await;
+    assert!(ok, "{r1}");
+    let c1 = r1["threadId"].as_str().unwrap().to_string();
+    let raw_u1 = hub.setting(&crate::present::launched::key(T1, "u1")).await.expect("u1 setting persisted");
+    let recs_u1 = crate::present::launched::parse_records(&raw_u1);
+    assert_eq!(recs_u1.len(), 1);
+    assert_eq!(recs_u1[0].thread_id, c1);
+    assert_eq!(recs_u1[0].title, "First Task");
+    assert_eq!(recs_u1[0].project_id, "p1");
+    assert_eq!(recs_u1[0].reply_to, "u1");
+
+    // 2. Interim `thread_reply` (`say...`) posted in the same turn -> subsequent launches attach to `say...` and accumulate cleanly.
+    let (ok_say, r_say) = ag.tool_reply(T1, &json!({"text":"On it — kicking off two workers."})).await;
+    assert!(ok_say, "{r_say}");
+    let say_id = r_say["posted"].as_str().unwrap().to_string();
+    assert!(say_id.starts_with("say"), "{say_id}");
+
+    let (ok2, r2) = ag.tool_launch(T1, &json!({"prompt":"worker two","title":"Worker Two","provider":"codex"})).await;
+    assert!(ok2, "{r2}");
+    let c2 = r2["threadId"].as_str().unwrap().to_string();
+    let (ok3, r3) = ag.tool_launch(T1, &json!({"prompt":"worker three","title":"Worker Three","provider":"codex"})).await;
+    assert!(ok3, "{r3}");
+    let c3 = r3["threadId"].as_str().unwrap().to_string();
+
+    let raw_say = hub.setting(&crate::present::launched::key(T1, &say_id)).await.expect("say setting persisted");
+    let recs_say = crate::present::launched::parse_records(&raw_say);
+    assert_eq!(recs_say.len(), 2);
+    assert_eq!(recs_say[0].thread_id, c2);
+    assert_eq!(recs_say[0].reply_to, "u1");
+    assert_eq!(recs_say[1].thread_id, c3);
+    assert_eq!(recs_say[1].reply_to, "u1");
+    ag.shutdown();
+}
 #[tokio::test(flavor = "multi_thread")] async fn a_restart_finishes_a_torn_delivery_and_wakes_the_idle_parent() { // task_repair_activates_idle, end to end
     let sd = dir("rp-bin"); script(&sd, "codex", CODEX_STANDIN); let child = "t1700001001-1";
     let extra = format!("{{\"$\":\"TaskDelegated\",\"task\":\"k1\",\"parent\":\"{T1}\",\"child\":\"{child}\",\"depth\":1,\"provider\":\"codex\",\"model\":\"\",\"at\":1700000010}}\n{{\"$\":\"TaskStateSet\",\"task\":\"k1\",\"state\":\"done\",\"summary\":\"done it\",\"at\":1700000011}}\n{{\"$\":\"MessagePosted\",\"thread\":\"{T1}\",\"msg\":\"t:{child}:td-k1\",\"role\":\"system\",\"text\":\"note\",\"at\":1700000012}}\n");
@@ -1248,6 +1331,22 @@ const TESTCLI: &str = "#!/bin/sh\nread hello\necho '{\"q\":1}'\nread ans\necho \
     tx.send((None, HistJob::Step("/w".into(), "t1".into()))).await.unwrap(); tx.send((None, HistJob::End("/w".into()))).await.unwrap(); tx.send((None, HistJob::Start("/w".into(), "m2".into()))).await.unwrap();
     drop(tx); w.await.unwrap();
     assert_eq!(*done.lock().unwrap(), vec![r#"Step("/w", "t1")"#, r#"End("/w")"#, r#"Start("/w", "m2")"#], "captures finish in the order asked");
+}
+
+/// A turn of many quick calls: the next turn waits for its end capture, and that for no more than the step that runs and one for all the others that wait.
+#[tokio::test] async fn an_end_capture_waits_for_one_step_however_many_calls_ended() {
+    let (tx, rx) = mpsc::channel::<(Option<JobGuard>, HistJob)>(256); let done = Arc::new(StdMutex::new(Vec::<HistJob>::new())); let d2 = done.clone();
+    let (began, mut at_work) = mpsc::channel::<()>(64); let go = Arc::new(tokio::sync::Semaphore::new(0)); let g2 = go.clone();
+    let w = tokio::spawn(hist_worker(rx, Duration::from_secs(60), Duration::from_secs(60), move |j| { let (d, b, g) = (d2.clone(), began.clone(), g2.clone()); async move {
+        b.send(()).await.unwrap(); g.acquire().await.unwrap().forget(); d.lock().unwrap().push(j); } }));
+    let step = |c: &str, n: usize| HistJob::Step(c.into(), format!("c{n}"));
+    tx.send((None, HistJob::Start("/w".into(), "m1".into()))).await.unwrap(); at_work.recv().await.unwrap();       // the first capture is slow, and 120 calls end meanwhile
+    for n in 0..120 { tx.send((None, step("/w", n))).await.unwrap(); }
+    tx.send((None, step("/other", 0))).await.unwrap(); tx.send((None, HistJob::End("/w".into()))).await.unwrap(); tx.send((None, HistJob::Start("/w".into(), "m2".into()))).await.unwrap();
+    go.add_permits(1); at_work.recv().await.unwrap();                                                             // c0 runs: a call that ends from here on is not in it
+    for n in 200..203 { tx.send((None, step("/w", n))).await.unwrap(); }
+    drop(tx); go.add_permits(200); w.await.unwrap();
+    assert_eq!(*done.lock().unwrap(), vec![HistJob::Start("/w".into(), "m1".into()), step("/w", 0), step("/other", 0), HistJob::End("/w".into()), HistJob::Start("/w".into(), "m2".into()), step("/w", 200)]);
 }
 
 // ---- a hub on a copy of a log runs no git that writes and resumes no turn (BACKPLANE_COPY=1; the flag is read once per process, so the probe runs in a child) ----
@@ -1302,7 +1401,7 @@ fn tree(d: &Path) -> Vec<(String, u64)> {
     // a routine that is due (a one-time one, at a past instant)
     let past = 1_000_000u64;
     for e in [json!({"$":"RoutineSet","id":"o1","bot":bot,"name":"once","cron":"","prompt":"do the routine thing","on":true,"at":past}), json!({"$":"RoutinePlan","id":"o1","once":past + 10,"tz":"person","kind":"","at":past})] { hub.commit(&e).await.unwrap(); }
-    let fired = bots.tick_at(now_s()).await;
+    bots.tick_at(now_s()).await;
     // the starts no person pressed, each as the hub makes it: failover's carry-on (resume_with), a queued start (Wt.start), a wake, a usage-limit resume / mail / bot / far message (deliver)
     let _ = ag.resume_with(T2, "[Backplane] carry on after the switch").await;
     let _ = ag.start_queued(T2, "queued text").await;
@@ -1311,6 +1410,8 @@ fn tree(d: &Path) -> Vec<(String, u64)> {
     tokio::time::sleep(Duration::from_millis(3000)).await;
     let ev = log_from(&hub, 0).await; let spawned = ag.stats.procs_spawned.load(Relaxed); let called = std::fs::read_to_string(&calls).unwrap_or_default().lines().count();
     let carried = ev.iter().any(|e| is(e, "MessageFrom") && e["kind"] == "carry");
+    // read from the log: the hub's own ticker wakes when a routine is saved, so it or the tick above fires it, never both
+    let fired = ev.iter().filter(|e| is(e, "RoutineFired") && e["id"] == "o1").count();
     if copy {
         assert_eq!(fired, 0, "no routine fires on a copy");
         assert_eq!(spawned, 0, "no agent process"); assert_eq!(called, 0, "the agent on PATH was never started");
@@ -1376,6 +1477,19 @@ fn copy_turns_child(copy: bool) -> String {
     assert!(!ag.tool_work_run(T1, &json!({"command":"true","lock":"no/such"})).await.0, "a bad lock name is refused, not ignored"); assert!(!ag.tool_work_run(T1, &json!({"command":" "})).await.0);
     ag.shutdown();
 }
+/// The whole hub runs on this test's one thread, so a file this thread made or removed is one a hub worker waited for.
+#[tokio::test] async fn a_jobs_files_are_made_and_removed_off_the_runtimes_workers() {
+    let (hub, ag, _sd) = codex_start("wk-files").await; let home = hub.cfg.home.join("work");
+    let told = |ev: &[Value]| ev.iter().find(|e| is(e, "MessagePosted") && e["role"] == "system").map(|e| e["text"].as_str().unwrap().to_string());
+    let from = len(&hub).await; assert!(ag.tool_work_run(T1, &json!({"command":"echo built; exit 3","note":"j"})).await.0);
+    let ev = until(&hub, from, 20, |ev| told(ev).is_some()).await; assert_eq!(told(&ev).unwrap(), "[Backplane] Watched work \"j\" ended: exit 3\nbuilt");
+    let gone = || async { let end = Instant::now() + Duration::from_secs(10); while !ag.tool_work_list(T1).await.1["work"].as_array().unwrap().is_empty() { assert!(Instant::now() < end, "the row is dropped once told"); tokio::time::sleep(Duration::from_millis(20)).await } };
+    gone().await; assert_eq!(proc::tests::touched(&home), (1, 2, 0), "made once, `clean` and `exit` removed, none of it here");
+    // no output file: said as ever
+    std::fs::remove_dir_all(&home).unwrap(); std::fs::write(&home, "").unwrap(); let from = len(&hub).await;
+    assert!(ag.tool_work_run(T1, &json!({"command":"true","note":"n"})).await.0); let ev = until(&hub, from, 20, |ev| told(ev).is_some()).await;
+    let t = told(&ev).unwrap(); assert!(t.contains("could not open the output file: "), "{t}"); gone().await; ag.shutdown();
+}
 #[tokio::test(flavor = "multi_thread")] async fn work_run_preserves_shell_vars_pid_specifiers_quotes_and_newlines() {
     let (hub, ag, _sd) = codex_start("wk-expand").await; let from = len(&hub).await;
     let cmd = "X=hello; echo \"brace=${X}\"\nD=/safe/dir; echo \"path=${D}/y\"\necho \"pid=$$\"\nprintf 'spec=%s\\n' '%u/%h/%t/%n/%%'\nA='single \"q\"'\nB=\"double 'q' ${A}\"\nprintf 'q1=%s\\nq2=%s\\n' \"$A\" \"$B\"\nprintf 'env=%s\\n' \"${BACKPLANE_WORK_CMD-UNSET}\"\nE=7; exit \"${E}\"";
@@ -1409,6 +1523,8 @@ fn copy_turns_child(copy: bool) -> String {
 mod first_worktree;
 mod lock_list;
 mod silent_tools;
+mod adopt;
+mod settings_proposal;
 mod thread_list;
 // ---- named locks (docs/locks.md) ----
 const T2: &str = "t1700001001-1"; const T3: &str = "t1700001002-2";
@@ -1470,7 +1586,7 @@ async fn locks_up(name: &str, extra: impl FnOnce(&Path) -> String) -> (Arc<Hub>,
 /// The locks of a mirrored project (kicad/remote.rs): all or none, a record for each at the first take and none at a renewal, which counts all the same.
 #[tokio::test(flavor = "multi_thread")] async fn many_locks_are_taken_together_and_a_renewal_writes_nothing() {
     let (hub, ag, _h, _w) = locks_up("lkm", |_| String::new()).await; let names: Vec<String> = (0..60).map(|i| format!("doc-{i}")).collect(); let (a, b) = ("pid:remote-a", "pid:remote-b");
-    let held = |ag: Arc<Agents>| async move { ag.tool_lock_list(&json!({})).await.1["total"].as_u64().unwrap() };
+    let held = |ag: Arc<Agents>| async move { ag.tool_lock_list(T1, &json!({})).await.1["total"].as_u64().unwrap() };
     // an agent has the last one: nothing is taken, no place in line is left behind, and the agent is named
     assert!(ag.tool_lock_acquire(T1, &json!({"name":"doc-59"})).await.0); let n = len(&hub).await;
     assert_eq!(ag.locks_take(a, &names, "").await, json!({"held":false,"holder":T1,"lock":"doc-59"}));
@@ -1496,16 +1612,16 @@ async fn locks_up(name: &str, extra: impl FnOnce(&Path) -> String) -> (Arc<Hub>,
 /// The hub's own message (role system), never the stand-in agent's echo of one.
 fn hub_says(e: &Value, what: &str) -> bool { is(e, "MessagePosted") && e["role"] == "system" && e["text"].as_str().map_or(false, |t| t.contains(what)) }
 fn said(ev: &[Value], th: &str, what: &str) -> bool { ev.iter().any(|e| e["thread"] == th && hub_says(e, what)) }
-async fn lock_now(ag: &Arc<Agents>, name: &str) -> Value { ag.tool_lock_list(&json!({"name":name})).await.1["locks"].as_array().unwrap().iter().find(|l| l["name"] == name).cloned().unwrap_or(Value::Null) }
+async fn lock_now(ag: &Arc<Agents>, name: &str) -> Value { ag.tool_lock_list(T1, &json!({"name":name})).await.1["locks"].as_array().unwrap().iter().find(|l| l["name"] == name).cloned().unwrap_or(Value::Null) }
 /// What an agent asks for is the locks in use; the record keeps every name there ever was (2,900 of them made 633 KB).
 #[tokio::test(flavor = "multi_thread")] async fn lock_list_shows_the_locks_in_use_and_finds_free_ones_by_name() {
     let (_hub, ag, _h, _w) = locks_up("lkl", |_| String::new()).await;
     for n in ["build", "file-1"] { assert!(ag.tool_lock_acquire(T1, &json!({"name":n})).await.0); }
     assert!(ag.tool_lock_release(T1, &json!({"name":"file-1"})).await.0);
     let names = |r: &Value| r["locks"].as_array().unwrap().iter().map(|l| l["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
-    let (_, r) = ag.tool_lock_list(&json!({})).await; assert_eq!((names(&r), r["total"].as_u64()), (vec!["build".to_string()], Some(1)), "{r}");
-    let (_, r) = ag.tool_lock_list(&json!({"query":"FILE"})).await; assert_eq!(names(&r), ["file-1"], "{r}");
-    let (_, r) = ag.tool_lock_list(&json!({"query":"i"})).await; assert_eq!(names(&r), ["build", "file-1"], "the ones in use come first: {r}");
+    let (_, r) = ag.tool_lock_list(T1, &json!({})).await; assert_eq!((names(&r), r["total"].as_u64()), (vec!["build".to_string()], Some(1)), "{r}");
+    let (_, r) = ag.tool_lock_list(T1, &json!({"query":"FILE"})).await; assert_eq!(names(&r), ["file-1"], "{r}");
+    let (_, r) = ag.tool_lock_list(T1, &json!({"query":"i"})).await; assert_eq!(names(&r), ["build", "file-1"], "the ones in use come first: {r}");
     let (ok, r) = ag.tool_lock_acquire(T1, &json!({"name":"feat/pane edit"})).await; assert!(!ok && r["error"].as_str().unwrap().ends_with("try `feat-pane-edit`"), "{r}");
     ag.shutdown();
 }
@@ -1750,7 +1866,7 @@ async fn lock_now(ag: &Arc<Agents>, name: &str) -> Value { ag.tool_lock_list(&js
     tokio::time::sleep(Duration::from_millis(1500)).await; ag.locks_tick().await; assert_eq!(len(&hub).await, n, "nothing is pruned, granted or launched on a copy");
     for (ok, r) in [ag.tool_lock_acquire(T1, &json!({"name":"x"})).await, ag.tool_lock_release(T3, &json!({"name":"b"})).await, ag.tool_lock_cancel(T1, &json!({"name":"a"})).await, ag.tool_work_cancel(T1, &json!({"id":"w-q"})).await] { assert!(!ok, "{r}"); assert!(r["error"].as_str().unwrap().contains("off on a copy"), "{r}"); }
     assert_eq!(rpc(&hub, "lock.release", json!({"thread":T3,"name":"b"})).await["ok"], false);
-    assert_eq!(len(&hub).await, n); assert_eq!(ag.tool_lock_list(&json!({})).await.1["locks"].as_array().unwrap().len(), 2, "the record can be read");
+    assert_eq!(len(&hub).await, n); assert_eq!(ag.tool_lock_list(T1, &json!({})).await.1["locks"].as_array().unwrap().len(), 2, "the record can be read");
     assert!(!h.join("bp-b.lock").exists() && ag.guards.lock().unwrap().is_empty(), "no flock is taken"); ag.shutdown();
 }
 #[test] fn a_hub_on_a_copy_keeps_its_hands_off_the_locks() {
@@ -1974,6 +2090,8 @@ fn watch_log(work: &Path, rows: &[String], extra: &str) -> String { base_log(wor
 #[cfg(all(target_os="linux", any(target_arch="x86_64", target_arch="aarch64")))] mod code_mode;
 #[cfg(test)] mod checkpoint;
 #[cfg(test)] mod snapguard;
+#[cfg(test)] mod viewer_alone;
+#[cfg(test)] mod mech_tab;
 
 // ---- Settle: the thread's turn and everything it owns stop, and nothing starts it again ----
 async fn tool_of(ag: &Arc<Agents>, name: &str) -> Arc<dyn mcp::ToolSet> { ag.tool_sets().into_iter().find(|s| s.owns(name)).expect("tool set") }
@@ -1998,7 +2116,7 @@ async fn tool_of(ag: &Arc<Agents>, name: &str) -> Arc<dyn mcp::ToolSet> { ag.too
     tokio::time::sleep(Duration::from_millis(500)).await;
     let end = Instant::now() + Duration::from_secs(10); while !ag.tool_work_list(T1).await.1["work"].as_array().unwrap().is_empty() { assert!(Instant::now() < end, "no work row is left"); tokio::time::sleep(Duration::from_millis(50)).await }
     assert!(!ag.works.lock().unwrap().contains_key(&wid));
-    assert!(ag.tool_lock_list(&json!({})).await.1["locks"].as_array().unwrap().iter().all(|l| l["holder"].is_null() || l["holder"]["id"] != T1), "no lock is held: {:?}", ag.tool_lock_list(&json!({})).await.1);
+    assert!(ag.tool_lock_list(T1, &json!({})).await.1["locks"].as_array().unwrap().iter().all(|l| l["holder"].is_null() || l["holder"]["id"] != T1), "no lock is held: {:?}", ag.tool_lock_list(T1, &json!({})).await.1);
     assert_eq!(wakes.call(T1, "wake_list", &json!({})).await.1["wakes"].as_array().unwrap().len(), 0, "no wake is left");
     assert!(!ag.world().await.running(&child), "the launched thread was stopped");
     // the report of the cancelled work was filed, and the settled thread did not start a turn for it
@@ -2395,6 +2513,17 @@ static HOME_MOVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     assert!(ev2.iter().any(|e| is(e, "ActivityLogged") && e["kind"] == "budget" && e["tone"] == "warn"), "budget warning logged");
     let paused = ag.world().await.setting(&budget::paused_key(T1)).to_string();
     assert!(!paused.is_empty(), "pause state recorded for non-destructive prompt");
+    // stopped by the same pause after a later turn: still paused as of that turn (a restart reads it so), and nothing is said again
+    let mut old: Value = serde_json::from_str(&paused).unwrap(); old["at"] = json!(1); let began = now_s();
+    hub.commit_many(&[set(budget::paused_key(T1), old.to_string(), 1), json!({"$":"TurnChanged","thread":T1,"state":"running","at":began}), json!({"$":"TurnChanged","thread":T1,"state":"interrupted","at":began})]).await.unwrap();
+    let from2b = len(&hub).await; ag.wake_ride(T1, "w-again", "auto wake, paused again").await.unwrap();
+    let ev2b = log_from(&hub, from2b).await; assert!(!ev2b.iter().any(|e| is(e, "ActivityLogged") && e["kind"] == "budget"), "{ev2b:?}");
+    let rec: Value = serde_json::from_str(&ag.world().await.setting(&budget::paused_key(T1))).unwrap(); assert!(rec["at"].as_u64().unwrap() >= began && rec["limit_nano"] == old["limit_nano"], "{rec}");
+    // what a worker of this thread ended with is not lost to the pause: it waits for the next turn (it counts as delivered, so nothing would send it again)
+    for (kind, text) in [("task", "a task's result"), ("launch", "a launched thread's report")] {
+        ag.inbound("system", T1, &format!("t:t9:{kind}-1"), text, ("t9".into(), kind.into(), String::new()), vec![]).await.unwrap();
+        assert!(ag.world().await.setting(&format!("ride.{T1}")).contains(text), "{kind}");
+    }
 
     // 3. Raise budget to $10 via thread.budget RPC: clears pause and lets autonomous turns run again.
     assert_eq!(rpc(&hub, "thread.budget", json!({"thread":T1,"action":"raise","value":"10"})).await["ok"], true);
@@ -2489,6 +2618,28 @@ static HOME_MOVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     // 5. Stop action stops running turn and clears pause state.
     assert_eq!(rpc(&hub, "thread.quota", json!({"thread":T1,"action":"stop"})).await["ok"], true);
     assert_eq!(ag.world().await.setting(&quota::paused_key(T1)), "");
+    ag.shutdown();
+}
+
+/// A queued message sent by itself while a limit holds the thread: nothing starts, and the answer says why (the caller puts the message back in the queue).
+/// The hub's own starts (Task.repair, a worktree that is ready) get an Ok, as they did, and do not try again.
+#[tokio::test(flavor = "multi_thread")] async fn a_paused_thread_says_why_it_does_not_take_one_queued_message() {
+    let sd = dir("paused-one-bin"); script(&sd, "claude", RECORDS);
+    let (hub, ag, _h, _w) = start("paused-one", |w| base_log(w, 2, ""), |_| Cli::standin(&sd)).await;
+    let set_to = |k: &str, v: &str| json!({"$":"SettingSet","key":k,"value":v,"at":20});
+    hub.commit(&json!({"$":"TurnUsage","thread":T1,"provider":"claude","model":"opus","key":"u1","input":1000,"cread":0,"cwrite":0,"output":500,"reasoning":0,"cost":5_500_000_000u64,"known":"co","basis":"c:1","at":10})).await.unwrap();
+    hub.commit(&json!({"$":"SettingSet","key":"allowance.claude","value":json!({"provider":"claude","state":"ok","at":now_s(),"windows":[{"scope":"five_hour","used_percent":95.0,"resets_at":now_s() + 7200}]}).to_string(),"at":10})).await.unwrap();
+    for (on, off, why) in [(set_to(budget::DEFAULT_KEY, "5"), set_to(budget::DEFAULT_KEY, ""), BUDGET_PAUSE), (set_to(quota::FIVE_HOUR_KEY, "50"), set_to(quota::FIVE_HOUR_KEY, ""), QUOTA_PAUSE)] {
+        hub.commit(&on).await.unwrap(); let from = len(&hub).await;
+        assert_eq!(ag.start_one(T1, "the queued words", vec![]).await, Err(why.to_string()));
+        assert_eq!(ag.resume_with(T1, "a task's result").await, Ok(()));
+        assert_eq!(ag.start_queued(T1, "all that waited").await, Ok(()));
+        let ev = log_from(&hub, from).await; assert!(!ev.iter().any(|e| turn_is(e, "running") || is(e, "QueueTaken")), "{ev:?}");
+        hub.commit(&off).await.unwrap();
+    }
+    // no limit: it runs
+    let from = len(&hub).await; assert_eq!(ag.start_one(T1, "the queued words", vec![]).await, Ok(()));
+    let ev = until(&hub, from, 10, |ev| ev.iter().any(|e| turn_is(e, "running"))).await; assert!(ev.iter().any(|e| turn_is(e, "running")));
     ag.shutdown();
 }
 
@@ -2746,11 +2897,26 @@ async fn ride_duplicate_id_commits_no_redundant_setting_set() {
 mod halt_wait;
 mod human_waits;
 mod work_over;
+#[cfg(unix)] mod owned_ends;
+#[cfg(unix)] mod mode_now; mod first;
 mod given_over;
+#[cfg(unix)] mod picked;
+#[cfg(unix)] mod skill_words;
 mod tool_wait;
+mod bot_answer;
 mod wake_gap;
 mod parts;
 mod retry;
+mod compacting;
+mod hung_start;
+mod codex_speed;
+mod agy_held;
+mod not_stored;
+mod stopping;
+#[cfg(unix)] mod policy_next;
+#[cfg(unix)] mod policy_agents;
+mod project_limit;
+mod timed_approval;
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires BACKPLANE_KICAD_BLOOD and BLOOD_TEST_BOARD in an isolated folder"]
@@ -2801,3 +2967,64 @@ async fn review_view_mcp_png_and_browser_focus() {
     hub.detach(caller().client);
     ag.shutdown();
 }
+
+/// One question, several clients at once: answered once, and a lasting permission is there only when the answer that gives it came first.
+#[tokio::test(flavor = "multi_thread")]
+async fn several_answers_at_once_decide_once_and_leave_no_grant_after_a_deny() {
+    use crate::present::bot_tasks::{apply_approval, approval_grants_now, ApplyApprovalOutcome, ApprovalScopeKind};
+    let sd = dir("one-answer-bin");
+    perf_standin(&sd, 1);
+    let (hub, ag, _h, _w) = start("one-answer", |w| base_log(w, 1, ""), |_| Cli::standin(&sd)).await;
+    for (ask, kind, tool, answer, posted) in [("plan-race", "plan", "ExitPlanMode", "implement", "Implement the proposed plan."), ("order-race", "input", "order_ask", "10 boards", "10 boards")] {
+        let from = len(&hub).await;
+        hub.commit(&json!({"$":"AskOpened","id":ask,"thread":T1,"kind":kind,"tool":tool,"detail":"1. ship","options":"","at":10})).await.unwrap();
+        let all: Vec<_> = (0..8).map(|_| { let hub = hub.clone(); tokio::spawn(async move { rpc(&hub, "ask.answer", json!({"id":ask,"answer":answer,"receipt":true})).await }) }).collect();
+        let mut first = 0;
+        for t in all { let r = t.await.unwrap(); assert_eq!(r["ok"], true, "{ask}: {r}"); first += (r["result"]["alreadyClosed"] != true) as usize; }
+        assert_eq!(first, 1, "{ask}: one of them closed it");
+        let ev = log_from(&hub, from).await;
+        assert_eq!(ev.iter().filter(|e| is(e, "AskClosed") && e["id"] == ask).count(), 1, "{ask}");
+        assert_eq!(ev.iter().filter(|e| is(e, "MessagePosted") && e["role"] == "user" && e["text"] == posted).count(), 1, "{ask}: said once");
+    }
+    for i in 0..8 {
+        let aid = format!("appr-race-{i}");
+        hub.commit(&json!({"$":"AskOpened","id":aid,"thread":T1,"kind":"approval","tool":"Bash","detail":"make","options":"","at":12 + i})).await.unwrap();
+        let now = 1_700_000_000_000;
+        let (until, deny) = (apply_approval(&hub, &aid, ApprovalScopeKind::UntilTime, Some(10_000_000_000_000), false, "Alex", now), apply_approval(&hub, &aid, ApprovalScopeKind::Once, None, true, "Sam", now));
+        let (until, deny) = if i % 2 == 0 { tokio::join!(until, deny) } else { let (d, u) = tokio::join!(deny, until); (u, d) };
+        let won = |o: &ApplyApprovalOutcome| matches!(o, ApplyApprovalOutcome::Decided { .. });
+        let (until, deny) = (until.unwrap(), deny.unwrap());
+        assert_ne!(won(&until), won(&deny), "{aid}: one decided, the other is told it is too late: {until:?} {deny:?}");
+        let kept = approval_grants_now(&hub, now).await.iter().any(|g| g.id == format!("pgr-{aid}"));
+        assert_eq!(kept, won(&until), "{aid}: a permission stays only if it was given");
+    }
+    // the log takes nothing: the person hears so, and neither a permission nor an answer is there
+    hub.commit(&json!({"$":"AskOpened","id":"appr-full","thread":T1,"kind":"approval","tool":"Bash","detail":"make","options":"","at":30})).await.unwrap();
+    hub.fail_writes.store(true, std::sync::atomic::Ordering::Relaxed);
+    let r = apply_approval(&hub, "appr-full", ApprovalScopeKind::ThisProject, None, false, "Alex", 1_700_000_000_000).await;
+    hub.fail_writes.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert!(r.is_err(), "{r:?}");
+    assert!(!approval_grants_now(&hub, 1_700_000_000_000).await.iter().any(|g| g.id == "pgr-appr-full"));
+    ag.shutdown();
+}
+#[tokio::test(flavor="multi_thread", worker_threads=2)]
+async fn r152_foreign_first_snapshot_does_not_block_the_project() {
+    let bin = dir("foreign-bin");
+    script(&bin, "claude", "#!/bin/sh\ncat > /dev/null\n");
+    let other = dir("foreign");
+    std::fs::write(other.join("bot"), "only here").unwrap();
+    let cwd = other.to_string_lossy();
+    let extra = format!("{}\n", json!({"$":"WorktreeSet","id":T1,"worktree":cwd,"branch":"","at":1700000003}));
+    let (hub, ag, _home, work) = start("foreign", |w| base_log(w, 2, &extra), |_| Cli::standin(&bin)).await;
+    ag.take_snapshot(T1, &cwd).await.unwrap();
+    let second = "t1700001001-1";
+    ag.deliver_person(second, "second", "hello", vec![]).await.unwrap();
+    let recorded = |ev: &[Value]| ev.iter().filter(|e| e["key"] == "git.history.p1").count();
+    let ev = until(&hub, 0, 10, |ev| recorded(ev) > 0).await;
+    assert_eq!(recorded(&ev), 1);
+    std::fs::write(work.join("edit"), "next").unwrap();
+    ag.take_snapshot(second, &work.to_string_lossy()).await.unwrap();
+    assert_eq!(recorded(&log_from(&hub, 0).await), 1);
+    ag.shutdown();
+}
+mod shared_checkout;

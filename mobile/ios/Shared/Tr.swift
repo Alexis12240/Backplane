@@ -39,14 +39,14 @@ enum Tr {
 
     /// A message without arguments; the key itself when the catalog has no such key.
     static func k(_ key: String) -> String {
-        guard let e = table.byKey[key] else { return key }
-        return render(e.nodes(for: lang), [:], lang)
+        guard let m = table.nodes(key, lang) else { return key }
+        return render(m, [:], lang)
     }
 
     /// A message with arguments (numbers as their decimal text).
     static func f(_ key: String, _ args: [String: String]) -> String {
-        guard let e = table.byKey[key] else { return key }
-        return render(e.nodes(for: lang), args, lang)
+        guard let m = table.nodes(key, lang) else { return key }
+        return render(m, args, lang)
     }
 
     /// English text in the language on show (see the top of this file).
@@ -66,9 +66,13 @@ enum Tr {
 
     /// match, and the names of the text holes it filled (not numbers, not a choice's branch).
     static func fitting(_ text: String) -> (key: String, args: [String: String], holes: [String])? {
-        if let key = table.exact[text] { return (key, [:], []) }
+        if let key = messages.exact[text] { return (key, [:], []) }
+        let may = messages.candidates(text)
+        if may.isEmpty { return nil }
         let t = Array(text.unicodeScalars)
-        for tpl in table.templates where tpl.anchor.isEmpty || text.contains(tpl.anchor) {
+        for i in may {
+            let tpl = messages.templates[i]
+            guard tpl.anchor.isEmpty || text.contains(tpl.anchor) else { continue }
             var caps = tpl.fixed
             // a hole takes no " · " unless the message joins pieces itself: "3 tool calls · Read · 2 design changes" is three pieces, not one long {count}
             let joins = tpl.parts.contains { if case .lit(let s) = $0 { s.contains(" · ") } else { false } }
@@ -84,11 +88,11 @@ enum Tr {
     /// knows, the rest as it is; nil when nothing in it is the catalog's.
     static func translate(_ text: String, to tag: String) -> String? {
         if text.count > 600 { return nil }
-        if let (key, args, holes) = fitting(text), let e = table.byKey[key] {
+        if let (key, args, holes) = fitting(text), let m = table.nodes(key, tag) {
             // a hole that is itself one of the catalog's plain messages (a state word, a reason) is put in the language too
             var a = args
-            for h in holes { if let v = a[h], let k = table.exact[v], let m = table.byKey[k] { a[h] = render(m.nodes(for: tag), [:], tag) } }
-            return render(e.nodes(for: tag), a, tag)
+            for h in holes { if let v = a[h], let k = messages.exact[v], let word = table.nodes(k, tag) { a[h] = render(word, [:], tag) } }
+            return render(m, a, tag)
         }
         guard text.contains(" · ") else { return nil }
         let pieces = text.components(separatedBy: " · ")
@@ -99,50 +103,167 @@ enum Tr {
 
     // MARK: the catalog
 
-    struct Entry {
-        let en: [TrNode]; let ja: [TrNode]; let es: [TrNode]
-        func nodes(for tag: String) -> [TrNode] { tag == "ja" ? ja : tag == "es" ? es : en }
-    }
-    struct Template { let key: String; let parts: [TrPart]; let fixed: [String: String]; let anchor: String; let weight: Int }
-    struct Table {
-        var byKey: [String: Entry] = [:]
-        var exact: [String: String] = [:]
-        var templates: [Template] = []
-    }
+    /// Where each message is in the catalog's text. A message is parsed when it is first said, in the language asked for alone, and kept: reading
+    /// all of them took a start of the app, a widget and the share window some 70 ms and 9 MB. Any thread may ask.
+    final class Table: @unchecked Sendable {
+        /// Where each row starts, and the rows by a hash of their key (a row's number + 1; 0 is free).
+        private var starts: [Int32] = []
+        private var slots: [Int32] = []
+        private var parsed: [Int: [TrNode]] = [:]
+        private let lock = NSLock()
 
-    static let table: Table = {
-        var t = Table()
-        for line in catalog.split(separator: "\n", omittingEmptySubsequences: true) {
-            let f = line.split(separator: "\t", omittingEmptySubsequences: false)
-            guard f.count == 4 else { continue }
-            let key = String(f[0]), en = TrParse.message(String(f[1])), ja = TrParse.message(String(f[2])), es = TrParse.message(String(f[3]))
-            t.byKey[key] = Entry(en: en, ja: ja, es: es)
-            if en.allSatisfy({ if case .lit = $0 { true } else { false } }) {
-                let s = en.map { if case .lit(let s) = $0 { s } else { "" } }.joined()
-                if t.exact[s] == nil { t.exact[s] = key }
-                continue
+        init() {
+            Table.bytes { b in
+                guard let base = b.baseAddress else { return }
+                func find(_ c: UInt8, _ from: Int, _ to: Int) -> Int? { memchr(base + from, Int32(c), to - from).map { UnsafeRawPointer($0) - UnsafeRawPointer(base) } }
+                var at = 0
+                while at < b.count {
+                    let end = find(10, at, b.count) ?? b.count
+                    // key, English, Japanese, Spanish; a row of another form is not read
+                    if let x = find(9, at, end), let y = find(9, x + 1, end), let z = find(9, y + 1, end), find(9, z + 1, end) == nil { starts.append(Int32(at)) }
+                    at = end + 1
+                }
+                var size = 16
+                while size < starts.count * 2 { size *= 2 }
+                slots = [Int32](repeating: 0, count: size)
+                for (i, s) in starts.enumerated() {
+                    let from = Int(s), key = UnsafeBufferPointer(rebasing: b[from ..< find(9, from, b.count)!])
+                    slots[slot(key, b)] = Int32(i + 1) // (the later of two rows with one key)
+                }
             }
+        }
+        /// The catalog's text as it is in the program, not copied.
+        private static func bytes<R>(_ body: (UnsafeBufferPointer<UInt8>) -> R) -> R {
+            if let r = catalog.utf8.withContiguousStorageIfAvailable(body) { return r }
+            var c = catalog
+            return c.withUTF8(body)
+        }
+        /// The slot of the row with this key, or the free one where it would be.
+        private func slot(_ key: UnsafeBufferPointer<UInt8>, _ b: UnsafeBufferPointer<UInt8>) -> Int {
+            var h: UInt32 = 0x811c9dc5
+            for x in key { h = (h ^ UInt32(x)) &* 0x01000193 }
+            var k = Int(h) & (slots.count - 1)
+            while slots[k] != 0 {
+                let s = Int(starts[Int(slots[k]) - 1])
+                if s + key.count < b.count, b[s + key.count] == 9, memcmp(b.baseAddress! + s, key.baseAddress!, key.count) == 0 { break }
+                k = (k + 1) & (slots.count - 1)
+            }
+            return k
+        }
+
+        var count: Int { starts.count }
+        func row(_ key: String) -> Int? {
+            var key = key
+            if key.isEmpty { return nil }
+            let r = key.withUTF8 { k in Table.bytes { b in Int(slots[slot(k, b)]) } }
+            return r == 0 ? nil : r - 1
+        }
+        /// A row's column as the catalog has it: 0 the key, 1 English, 2 Japanese, 3 Spanish.
+        func text(_ row: Int, _ column: Int) -> String {
+            Table.bytes { b in
+                var from = Int(starts[row]), left = column
+                while left > 0 { if b[from] == 9 { left -= 1 }; from += 1 }
+                var to = from
+                while to < b.count, b[to] != 9, b[to] != 10 { to += 1 }
+                return String(decoding: b[from ..< to], as: UTF8.self)
+            }
+        }
+        /// The message of a key in a language; nil when the catalog has no such key.
+        func nodes(_ key: String, _ tag: String) -> [TrNode]? {
+            guard let row = row(key) else { return nil }
+            let column = tag == "ja" ? 2 : tag == "es" ? 3 : 1, id = row * 4 + column
+            lock.lock()
+            let had = parsed[id]
+            lock.unlock()
+            if let had { return had }
+            let m = TrParse.message(text(row, column))
+            lock.lock(); parsed[id] = m; lock.unlock()
+            return m
+        }
+
+        /// Every message, all parsed: for the tests, which look at each.
+        var byKey: [String: Entry] {
+            Dictionary((0 ..< count).map { i in (text(i, 0), Entry(en: TrParse.message(text(i, 1)), ja: TrParse.message(text(i, 2)), es: TrParse.message(text(i, 3)))) }, uniquingKeysWith: { $1 })
+        }
+    }
+    struct Entry { let en: [TrNode]; let ja: [TrNode]; let es: [TrNode] }
+    static let table = Table()
+
+    struct Template { let key: String; let parts: [TrPart]; let fixed: [String: String]; let anchor: String; let weight: Int }
+    /// The English messages, to know a text by: made when Tr.t (not in English), match or fitting first asks.
+    struct Messages {
+        /// The key of a message without arguments (the first with these words).
+        private(set) var exact: [String: String] = [:]
+        /// The others in every way they come out, the most specific first: more words of its own; equal ones in the catalog's order.
+        private(set) var templates: [Template] = []
+        /// Each template under four bytes in a row that every text it fits holds, those few others have where it has a choice; `short`: those with
+        /// no four such bytes, looked at for every text.
+        private var by4: [UInt32: [Int]] = [:]
+        private var short: [Int] = []
+
+        init(_ table: Table) {
+            for row in 0 ..< table.count {
+                let raw = table.text(row, 1)
+                // (most are plain words, which are what the parser makes of them)
+                let plain = !raw.utf8.contains { $0 == UInt8(ascii: "{") || $0 == UInt8(ascii: "'") || $0 == UInt8(ascii: "\\") }
+                let en = plain ? [.lit(raw)] : TrParse.message(raw)
+                if en.allSatisfy({ if case .lit = $0 { true } else { false } }) {
+                    let s = en.map { if case .lit(let s) = $0 { s } else { "" } }.joined()
+                    if exact[s] == nil { exact[s] = table.text(row, 0) }
+                    continue
+                }
+                add(table.text(row, 0), en)
+            }
+            // (sort alone promises no order for equal weights)
+            templates = templates.enumerated().sorted { ($0.element.weight, $1.offset) > ($1.element.weight, $0.offset) }.map(\.element)
+            index()
+        }
+        private mutating func add(_ key: String, _ en: [TrNode]) {
             for v in TrParse.variants(en, fixed: [:], hashArg: nil) {
                 let parts = TrParse.merge(v.parts)
                 let lits = parts.compactMap { if case .lit(let s) = $0 { s } else { nil } }
-                let letters = lits.joined().unicodeScalars.filter { CharacterSet.letters.contains($0) }.count
+                let words = lits.joined()
                 let caps = parts.filter { if case .cap = $0 { true } else { false } }
-                let textCaps = parts.filter { if case .cap(_, false) = $0 { true } else { false } }.count
                 if caps.isEmpty {
-                    let s = lits.joined()
-                    t.templates.append(Template(key: key, parts: parts, fixed: v.fixed, anchor: s, weight: Int.max))
+                    templates.append(Template(key: key, parts: parts, fixed: v.fixed, anchor: words, weight: Int.max))
                     continue
                 }
+                let letters = words.unicodeScalars.filter { $0.isASCII ? ("a"..."z").contains($0) || ("A"..."Z").contains($0) : CharacterSet.letters.contains($0) }.count
+                let textCaps = parts.filter { if case .cap(_, false) = $0 { true } else { false } }.count
                 // a template that is mostly a hole would take people's text for a message: it needs words of its own
-                let marks = lits.joined().unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) }.count
+                let marks = words.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) }.count
                 if letters < 3 && !(textCaps == 0 && letters >= 1) && !(letters >= 1 && marks >= 4) { continue }
-                t.templates.append(Template(key: key, parts: parts, fixed: v.fixed, anchor: lits.max(by: { $0.count < $1.count }) ?? "", weight: lits.joined().count))
+                templates.append(Template(key: key, parts: parts, fixed: v.fixed, anchor: lits.max(by: { $0.count < $1.count }) ?? "", weight: words.count))
             }
         }
-        // the most specific first: more words of its own
-        t.templates.sort { $0.weight > $1.weight }
-        return t
-    }()
+        private mutating func index() {
+            let grams = templates.map { t in t.parts.flatMap { p -> [UInt32] in if case .lit(let s) = p { return Messages.fours(s) }; return [] } }
+            var often: [UInt32: Int] = [:]
+            for g in grams { for x in g { often[x, default: 0] += 1 } }
+            for (i, g) in grams.enumerated() {
+                if let rare = g.min(by: { often[$0]! < often[$1]! }) { by4[rare, default: []].append(i) } else { short.append(i) }
+            }
+        }
+        private static func fours(_ s: String) -> [UInt32] {
+            var s = s
+            return s.withUTF8 { b in
+                guard b.count >= 4 else { return [] }
+                var x = UInt32(b[0]) << 16 | UInt32(b[1]) << 8 | UInt32(b[2])
+                return (3 ..< b.count).map { x = x << 8 | UInt32(b[$0]); return x }
+            }
+        }
+        /// The templates this text may fit, in their order: every other one has words the text has not.
+        func candidates(_ text: String) -> [Int] {
+            var found = short
+            for x in Messages.fours(text) { if let l = by4[x] { found += l } }
+            if found.count == short.count { return found }
+            found.sort()
+            var out: [Int] = []
+            for i in found where out.last != i { out.append(i) }
+            return out
+        }
+    }
+    static let messages = Messages(table)
 
     // MARK: rendering
 
@@ -197,17 +318,17 @@ enum Tr {
         return f.string(from: NSNumber(value: major)) ?? ""
     }
 
-    /// A moment that may be days away (unix ms): the day and the time, as `locale` writes them ("Dec 7, 3:04 PM", "12月7日 15:04").
-    static func dateTime(ms: Double, locale: Locale = Tr.locale, timeZone: TimeZone = .current) -> String {
-        let f = DateFormatter()
-        f.locale = locale; f.timeZone = timeZone; f.setLocalizedDateFormatFromTemplate("MMMdjmm")
-        return f.string(from: Date(timeIntervalSince1970: ms / 1000.0))
+    /// A moment that may be days away (unix ms): the day and the time, as `locale` writes them ("Dec 7, 3:04 PM", "12月7日 15:04"),
+    /// adding the year only when it differs from `now` in `timeZone`.
+    static func dateTime(ms: Double, locale: Locale = Tr.locale, timeZone: TimeZone = .current, now: Date = Date()) -> String {
+        let d = Date(timeIntervalSince1970: ms / 1000.0)
+        return StampFormatCache.formatDateTime(d, locale: locale, timeZone: timeZone, now: now)
     }
 
     /// A line the hub names by key, with its values: nil for a key this build has no words for and for a line left with an unfilled
     /// `{name}`, so that neither a key nor a brace is ever drawn.
     static func said(_ key: String, _ args: [String: String] = [:]) -> String? {
-        guard !key.isEmpty, table.byKey[key] != nil else { return nil }
+        guard !key.isEmpty, table.row(key) != nil else { return nil }
         let text = f(key, args)
         return text.isEmpty || text.contains("{") ? nil : text
     }
@@ -462,4 +583,112 @@ struct DPresenceArg: Codable, Hashable {
     static func vars(_ args: [DPresenceArg]) -> [String: String] {
         Dictionary(args.compactMap { a in a.written.map { (a.k, $0) } }, uniquingKeysWith: { a, _ in a })
     }
+}
+
+/// Cached `DateFormatter` and `Calendar` store keyed by `(language/locale, form, timeZone.identifier)` so scrolling 2,000 rows
+/// never allocates a `DateFormatter` per row. Cleared on locale (12/24-hour clock, region) and system time zone changes.
+enum StampFormatCache {
+    private static let lock = NSLock()
+    private static var calendars: [String: Calendar] = [:]
+    private static var formatters: [String: DateFormatter] = [:]
+    private static func clear() {
+        lock.lock()
+        formatters.removeAll()
+        calendars.removeAll()
+        lock.unlock()
+    }
+
+    private static let observers: [NSObjectProtocol] = {
+        let nc = NotificationCenter.default
+        return [
+            nc.addObserver(forName: NSLocale.currentLocaleDidChangeNotification, object: nil, queue: nil) { _ in clear() },
+            nc.addObserver(forName: .NSSystemTimeZoneDidChange, object: nil, queue: nil) { _ in clear() },
+        ]
+    }()
+
+    static var cachedFormatterCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return formatters.count
+    }
+
+    static var cachedCalendarCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return calendars.count
+    }
+
+    private static func calendar(for timeZone: TimeZone) -> Calendar {
+        let id = timeZone.identifier
+        if let c = calendars[id] { return c }
+        var c = Calendar(identifier: .gregorian)
+        c.timeZone = timeZone
+        calendars[id] = c
+        return c
+    }
+
+    static func formatDateTime(_ d: Date, locale: Locale, timeZone: TimeZone, now: Date) -> String {
+        _ = observers
+        lock.lock(); defer { lock.unlock() }
+        let cal = calendar(for: timeZone)
+        let otherYear = cal.component(.year, from: d) != cal.component(.year, from: now)
+        let template = otherYear ? "yMMMdjmm" : "MMMdjmm"
+        let key = "dt|\(locale.identifier)|\(template)|\(timeZone.identifier)"
+        let f: DateFormatter
+        if let existing = formatters[key] {
+            f = existing
+        } else {
+            let made = DateFormatter()
+            made.locale = locale
+            made.timeZone = timeZone
+            made.setLocalizedDateFormatFromTemplate(template)
+            formatters[key] = made
+            f = made
+        }
+        return f.string(from: d)
+    }
+
+    static func formatStamp(_ d: Date, lang: String, timeZone: TimeZone, now: Date) -> String {
+        _ = observers
+        lock.lock(); defer { lock.unlock() }
+        let cal = calendar(for: timeZone)
+        let form: String
+        let localeId: String
+        let pattern: String
+        if cal.isDate(d, inSameDayAs: now) {
+            form = "hm"; localeId = ""; pattern = "HH:mm"
+        } else {
+            let otherYear = cal.component(.year, from: d) != cal.component(.year, from: now)
+            if lang == "ja" {
+                form = otherYear ? "jay" : "ja"
+                localeId = "ja_JP"
+                pattern = otherYear ? "yyyy年M月d日(EEE) HH:mm" : "M月d日(EEE) HH:mm"
+            } else if lang == "es" {
+                form = otherYear ? "esy" : "es"
+                localeId = "es_ES"
+                pattern = otherYear ? "EEE d MMM yyyy HH:mm" : "EEE d MMM HH:mm"
+            } else {
+                form = otherYear ? "eny" : "en"
+                localeId = "en_US_POSIX"
+                pattern = otherYear ? "EEE d MMM yyyy HH:mm" : "EEE d MMM HH:mm"
+            }
+        }
+        let key = "st|\(form)|\(timeZone.identifier)"
+        let f: DateFormatter
+        if let existing = formatters[key] {
+            f = existing
+        } else {
+            let made = DateFormatter()
+            if !localeId.isEmpty { made.locale = Locale(identifier: localeId) }
+            made.timeZone = timeZone
+            made.dateFormat = pattern
+            formatters[key] = made
+            f = made
+        }
+        return f.string(from: d)
+    }
+}
+
+/// A message's time: the clock today, the day too on another day of the same year, and the year when it differs from `now` in `timeZone`.
+func dStampFormat(ms: Int, lang: String = Tr.lang, timeZone: TimeZone = .current, now: Date = Date()) -> String {
+    guard ms > 0 else { return "" }
+    return StampFormatCache.formatStamp(Date(timeIntervalSince1970: Double(ms) / 1000), lang: lang, timeZone: timeZone, now: now)
 }

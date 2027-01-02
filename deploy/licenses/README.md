@@ -9,12 +9,13 @@ notices for everything else in this archive, one folder per component.
 |---|---|---|---|
 | `rust/` | The Rust crates compiled into each program: `hub.txt` (backplane-hub, bp-sh), `client.txt` (backplane-gpui), `guard.txt` (backplane), `voice.txt` (backplane-voice). Made at release time by cargo-about for this platform | the programs | MIT, Apache-2.0, BSD and others, each text in full |
 | `altiumsharp/` | AltiumSharp's pad record template and footprint record layouts, ported into the hub's Altium writer (`NOTICE.md`) | backplane-hub | Apache-2.0 |
-| `kicad-blood/` | KiCad Blood, the KiCad editor, checks and exports (`LICENSE`, `LICENSE.README` for the work it builds on, `REVISION` for the commit of its source). Boards and schematics made with it are not covered by its licence | kicad-blood/, and its editor compiled into backplane-gpui | GPL-3.0-or-later |
+| `kicad-blood/` | Backplane-eCAD, the built-in KiCad-compatible editor, checks and exports (`LICENSE`, `LICENSE.README` for the work it builds on, `REVISION` for the commit of its source). Boards and schematics made with it are not covered by its licence | kicad-blood/, and its editor compiled into backplane-gpui | GPL-3.0-or-later |
 | in `kicad-blood/share/kicad/` | KiCad's stock symbols, footprints and templates, with their licences, KiCad's exception for designs made with them, and their source commits beside them | kicad-blood/share/kicad | CC-BY-SA-4.0 with KiCad's exception |
 | `gpui/` | gpui 0.2.2 by Zed Industries, vendored with the changes in `PATCH.md` | backplane-gpui | Apache-2.0 |
 | `bun/` | The Bun runtime, with JavaScriptCore/WebKit and tinycc, in the program built with `bun build --compile` | backplane-browser | MIT; LGPL-2 and LGPL-2.1 (see `NOTICE.md`) |
 | `playwright-core/` | Playwright's core library, bundled into the Browser tab's helper | backplane-browser | Apache-2.0 |
 | `step2glb/` | Open CASCADE Technology 7.9.2, linked statically into the STEP mesher (`NOTICE.md`: its source and how to relink) | backplane-step2glb | LGPL-2.1 with Open CASCADE's exception |
+| `sexcrandr/` | SexyRendr's runtime and libraries: wgpu-native 29.0.1.1, Intel Open Image Denoise 2.5.1 + oneTBB (x64 & macOS arm64), SDL2 2.32.10, Dear ImGui, nlohmann/json, cgltf, stb, Roboto/Roboto Mono fonts, Poly Haven CC0 HDRIs | backplane-sexcrandr, sexcrandr-lib/ (or adjacent DLLs on Windows), sexcrandr-assets/ | Apache-2.0, MIT, zlib, OFL-1.1, CC0-1.0 |
 | `jemalloc/` | jemalloc 5.3.0, the memory allocator, compiled in through the tikv-jemalloc-sys crate. Linux x64 only | backplane-hub | BSD-2-Clause |
 | `cef/` | Chromium Embedded Framework (`LICENSE.txt`) and Chromium's own credits for every library it carries (`CREDITS.html`). Linux only | libcef.so and its files | BSD-3-Clause; Chromium's are listed in `CREDITS.html` |
 | `silero-vad/` | Silero VAD, the model dictation finds speech with | silero_vad.onnx | MIT |

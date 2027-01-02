@@ -22,8 +22,8 @@ const RETRY_UNKNOWN: Duration = Duration::from_secs(10 * 60);
 const CALLS: usize = 64;
 const CALLS_THREAD: usize = 16;
 const PINS: usize = 1024;
-const OFF: &str = "Parts search is turned off (Settings > MCP servers).";
-const NO_NET: &str = "Parts search is not available: this thread's network is turned off (Settings > Sandbox).";
+const OFF: &str = "Parts search is turned off (Settings > Agents > MCP servers).";
+const NO_NET: &str = "Parts search is not available: this thread's network is turned off (Settings > Agents > Sandbox).";
 
 /// The list as the service gave it.
 #[derive(Debug)]
@@ -70,7 +70,8 @@ pub fn address(on: bool, direct: bool, own: &str) -> String {
     if !on { return String::new() }
     local(own).filter(|_| !direct).unwrap_or_else(|| super::gen::PCBPARTS.into())
 }
-/// Set where programs reach the web by a proxy or trust a certificate of their own: they know how, the hub's client does not, so they keep the direct address.
+/// Keep the agent's own HTTP route available with proxy or Node CA settings.
+/// The hub can use CONNECT for its own requests, but the proxy may refuse it.
 const OWN_WAY: [&str; 5] = ["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "NODE_EXTRA_CA_CERTS"];
 pub fn own_way(env: &dyn Fn(&str) -> Option<String>) -> bool { OWN_WAY.iter().any(|k| env(k).is_some_and(|v| !v.trim().is_empty())) }
 

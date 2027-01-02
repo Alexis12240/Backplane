@@ -142,7 +142,7 @@ private func find(_ s: [Character], _ tok: [Character], from: Int) -> Int? {
 
 private func inl(_ s: [Character], _ f: Fmt, _ size: CGFloat, _ out: inout AttributedString, _ depth: Int, _ textColor: Color) {
     func put(_ t: String, _ f: Fmt, code: Bool = false) {
-        var a = AttributedString(t)
+        var a = dLinkSpan(t, url: f.link)
         let sz = code ? size - 0.5 : size
         if f.ui && !code {
             let base = Font.system(size: sz, weight: f.bold ? .bold : .regular)
@@ -153,10 +153,13 @@ private func inl(_ s: [Character], _ f: Fmt, _ size: CGFloat, _ out: inout Attri
             a.font = Font(UIFont(descriptor: ui.fontDescriptor.withMatrix(CGAffineTransform(a: 1, b: 0, c: 0.21, d: 1, tx: 0, ty: 0)), size: sz))
         } else { a.font = Font.mono(size: sz, weight: f.bold ? .bold : .regular) }
         if f.strike { a.strikethroughStyle = .single }
+        var run: DRunStyle = []   // the same again for Select text (SelectText.swift)
+        if f.bold { run.insert(.bold) }; if f.italic { run.insert(.italic) }; if code { run.insert(.code) }; if f.strike { run.insert(.strike) }; if f.link != nil, f.showLink { run.insert(.link) }
+        a[DRunStyleKey.self] = run
         if code { a.backgroundColor = BackplaneDesign.raised }
         if let u = f.link {
-            a.link = u
-            if f.showLink { a.foregroundColor = BackplaneDesign.accent; a.underlineStyle = .single }
+            if f.showLink, !dRefKind(u.absoluteString).isEmpty { a.foregroundColor = BackplaneDesign.accent; a.backgroundColor = BackplaneDesign.accent.opacity(0.14) } // a thread, project, room or bot is a pill
+            else if f.showLink { a.foregroundColor = BackplaneDesign.accent; a.underlineStyle = .single }
             else { a.foregroundColor = textColor }
         }
         out.append(a)
@@ -207,7 +210,7 @@ private func inl(_ s: [Character], _ f: Fmt, _ size: CGFloat, _ out: inout Attri
                 }
             }
         }
-        if let (e, u) = dWebLink(s, i) { flush(); var g = f; g.link = u; g.showLink = true; put(String(s[i..<e]), g); i = e; continue }
+        if f.link == nil, let (e, u) = dWebLink(s, i) { flush(); var g = f; g.link = u; g.showLink = true; put(String(s[i..<e]), g); i = e; continue }
         if c == "*" || c == "_", i + 2 < s.count, s[i + 1] == c, !s[i + 2].isWhitespace, c == "*" || i == 0 || !(s[i - 1].isLetter || s[i - 1].isNumber) {
             let tok = [c, c]; var e = find(s, tok, from: i + 2)
             while let x = e, x > 0, s[x - 1].isWhitespace { e = find(s, tok, from: x + 2) }
@@ -231,7 +234,7 @@ private func inl(_ s: [Character], _ f: Fmt, _ size: CGFloat, _ out: inout Attri
             if e > i + 1 { flush(); var g = f; g.italic = true; inl(Array(s[(i + 1)..<e]), g, size, &out, depth + 1, textColor); i = e + 1; continue }
         }
         // emails, phone numbers and file paths in running text
-        if let (e, u) = dAutoLink(s, i, allowRelativePaths: f.allowRelativePaths) { flush(); var g = f; g.link = u; g.showLink = true; put(String(s[i..<e]), g); i = e; continue }
+        if f.link == nil, let (e, u) = dAutoLink(s, i, allowRelativePaths: f.allowRelativePaths) { flush(); var g = f; g.link = u; g.showLink = true; put(String(s[i..<e]), g); i = e; continue }
         plain.append(c); i += 1
     }
     flush()
@@ -286,6 +289,20 @@ final class DMdPics {
     }
 }
 
+/// The app's own words for a reference the hub has no name for.
+func dRefWords(_ kind: String, _ missing: Bool, _ away: Bool) -> String {
+    switch (kind, missing) {
+    case ("project", false): return Tr.k("pill.kind.project")
+    case ("room", false): return Tr.k("pill.kind.room")
+    case ("bot", false): return Tr.k("pill.kind.bot")
+    case (_, false): return Tr.k("pill.kind.thread")
+    case ("project", true): return Tr.k("ref.project.unknown")
+    case ("room", true): return Tr.k("ref.room.unknown")
+    case ("bot", true): return Tr.k("ref.bot.unknown")
+    default: return Tr.k(away ? "ref.thread.away" : "ref.thread.unknown")
+    }
+}
+
 // MARK: views
 
 struct DataMarkdown: View {
@@ -311,16 +328,28 @@ struct DataMarkdown: View {
     var project = ""
     /// optional project-relative path of the Markdown file being viewed, so document-relative links resolve against its directory
     var basePath = ""
+    /// what the hub calls the Backplane references of the text (data/1 `links`): shown in the id's place
+    var links: [DNamedLink] = []
+    /// Select text (SelectText.swift): while true the words stand as one selectable text
+    var selecting: Binding<Bool> = .constant(false)
+    @ScaledMetric(relativeTo: .footnote) private var body13: CGFloat = 13
     @State private var viewer: DReplyOpen?
     @Environment(\.runInTerminal) private var runInTerminal
     var body: some View {
         let layout = dMdLayout(streamed(text), images: images)
-        let blocks = dMdBlocks(layout.text)
+        // a file of the project (basePath) keeps its bytes; a message names what it links
+        let blocks = dMdBlocks(basePath.isEmpty ? dNameLinks(layout.text, links: links, images: layout.loose, projects: layout.text.contains("%") ? DataClient.shared.projectLinks : DProjectLinks(), words: dRefWords) : layout.text)
         let (entry, all) = (entry, images)
         let show: (String) -> Void = { viewer = DReplyOpen(entry: entry, all: all, start: ReplyImages.start($0, in: all)) }
         let pics = images.isEmpty ? nil : DMdPicPlan(blocks: blocks, entry: entry, layout: layout, open: show)
         let resolvedThread = thread.isEmpty && !project.isEmpty ? "project-home-\(project)" : thread
-        DMdBlocks(blocks: blocks, pics: pics, copy: copy, textColor: textColor, toneKey: toneKey, baseSize: baseSize, mono: mono, allowRelativePaths: allowRelativePaths, fillWidth: fillWidth)
+        Group {
+            if selecting.wrappedValue {
+                DSelectText(text: DSelectable.markdown(blocks, slots: layout.slots.count, size: body13 * baseSize / 13 + (mono ? 0 : 1), color: textColor, mono: mono, paths: allowRelativePaths), on: selecting, fill: fillWidth)
+            } else {
+                DMdBlocks(blocks: blocks, pics: pics, copy: copy, textColor: textColor, toneKey: toneKey, baseSize: baseSize, mono: mono, allowRelativePaths: allowRelativePaths, fillWidth: fillWidth)
+            }
+        }
             .environment(\.openURL, OpenURLAction { url in
                 if let copyText = Copyable.copyFrom(url) {
                     UIPasteboard.general.string = Copyable.exact(copyText)
@@ -558,7 +587,17 @@ struct DMdPreview: View {
         return out
     }
     var body: some View {
-        ScrollView { DataMarkdown(text: String(full.prefix(stream ? n : full.count)), entry: "preview", images: pics).padding(14) }
+        ScrollView {
+            // BACKPLANE_MDPREVIEW_ROWS=1: as a conversation's rows, the person's message (its first line) over the reply
+            if ProcessInfo.processInfo.environment["BACKPLANE_MDPREVIEW_ROWS"] == "1" {
+                VStack(alignment: .leading, spacing: 8) {
+                    DataEntryRow(client: DataClient.shared, thread: "preview", entry: DEntry(id: "u1", kind: "user", text: full.components(separatedBy: "\n").first ?? "", at: 0))
+                    DataEntryRow(client: DataClient.shared, thread: "preview", entry: DEntry(id: "a1", kind: "assistant", text: full.components(separatedBy: "\n").dropFirst().joined(separator: "\n"), at: 0))
+                }.padding(14)
+            } else {
+                DataMarkdown(text: String(full.prefix(stream ? n : full.count)), entry: "preview", images: pics).padding(14)
+            }
+        }
             .background(BackplaneDesign.view)
             .task { while stream, n < full.count { try? await Task.sleep(nanoseconds: 60_000_000); n += 7 } }
     }

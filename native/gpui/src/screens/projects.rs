@@ -16,12 +16,14 @@ pub struct Projects {
     /// Set when a box wants the keys on the next frame: "search" or "folder".
     pub focus: Option<&'static str>, folder_open: bool, /// What the folder field held before its last change, whoever made it (`back`).
     prev_f: String,
+    /// Enter was pressed before the hub's rows for this text came (the text, and which tab): done once when they do (`early`).
+    pub early: Option<(String, String)>,
     /// The picker's row under the arrow keys (an index into the hub's rows; none: the field, where Enter is Add or Create), and its list's scroll.
     pub folder_ix: Option<usize>, pub folder_scroll: ScrollHandle,
     /// The project page's own reads: `project.home` (the folder's goal and notes, board and files) and `fab.look {project}` (the parts its fab files name).
     pub home: Home,
-    /// The page's Edit: (the thread it opened, the text for its composer), put there once that thread is on show.
-    pub intent_edit: Option<(String, String)>,
+    /// The page's Edit: (the thread it opened, the text for its composer, the hub was asked), put there once that thread is on show.
+    pub intent_edit: Option<(String, String, bool)>,
     /// A board row of the page: (the thread it opened, the board, when), shown there (`view-board`) once that thread's Board page lists it.
     pub board_edit: Option<(String, String, std::time::Instant)>,
     /// The page's viewer buttons: (the thread it opened, the view kind), sent as `view-kind` once that thread is on show.
@@ -41,15 +43,19 @@ pub struct Projects {
     /// Text a page's Send could not deliver, while the box holds something else: shown over the box with Restore (never merged into it)
     pub restore: Option<String>,
     /// The thread a New thread's reply named (raw id, `<link>~<id>` for a linked machine's), opened once the lists hold it
-    pub made: Option<(String, std::time::Instant)>,
-    /// A first message on its way to the thread just made (kept until its answer, so a refusal gives it back)
-    pub sending: Option<String>,
+    /// A slash launch also remembers which thread or project page asked.
+    pub made: Option<(String, Option<(String, Option<String>)>)>,
+    /// First messages on their way, each with the thread made for it and the id it went out with (kept until its answer: a refusal gives it back to
+    /// that thread, a cut line hands it to the outbox)
+    pub sending: Vec<super::unsent::Item>,
     /// What the hub said when it would not make a page's New thread (its machine away, not linked...): drawn by the box until the next Send
     /// (kept apart from the window's `error`, which a view that says Connected clears)
     pub refused: String,
     /// Pushes on their way: (the request's tag, the project). Not among `Home`'s reads, whose oldest are let go: a push of a drive that does not
     /// answer waits for 15 s while pages open
     pushes: Vec<(u64, String)>,
+    moves: Vec<(u64, String, String)>,
+    move_error: Option<(String, String)>,
     /// The refused push the window's `error` tells of: (the project, the words). Gone as soon as the line says something else (`Backplane::receive`)
     pub push_refused: Option<(String, String)>,
     /// What the person picked on each project's runs-on line here (`run-on`): project id -> the target project id (`<link>~<id>` for a linked
@@ -61,6 +67,26 @@ pub struct Projects {
 
 /// What Edit puts in the composer: `/intent` and the goal and notes (the hub's `intent_edit`; its Send saves them), the template for none.
 /* i18n-ok: the intent file's headings, sent to the hub */ pub fn intent_draft(intent: &str) -> String { format!("/intent\n{}", if intent.trim().is_empty() { "# Goal\n\n# Parts\n\n# Notes\n" } else { intent }) }
+
+/// The longest draft the hub keeps while the goal is edited (its session/actor.rs).
+const ASIDE_MAX: usize = 128 << 10;
+#[derive(Debug, PartialEq)]
+pub enum IntentStep { /** its thread is not here yet, or the hub's answer is not */ Wait, /** the person went elsewhere, or is editing the goal in that box already */ Drop, /** the hub keeps no draft this long, so it stays */ TooLong, Ask }
+/// The page's Edit, at each picture: `here`: its thread is the one selected, no page over it; `shown`: the hub's picture of it is there; `held`: what its box holds.
+pub fn intent_step(here: bool, shown: bool, asked: bool, held: &str) -> IntentStep {
+    if asked { return IntentStep::Wait }
+    if !here { return IntentStep::Drop }
+    if !shown { return IntentStep::Wait }
+    if held.trim_start().starts_with("/intent\n") { return IntentStep::Drop }
+    if held.len() > ASIDE_MAX { IntentStep::TooLong } else { IntentStep::Ask }
+}
+/// What the hub puts in the box of `th` for the page's Edit. It has not always read the goal by then, and its empty template saved would wipe the goal: then
+/// the page's own text goes in, and the hub is to be told of it (true).
+pub fn intent_text(edit: &mut Option<(String, String, bool)>, th: &str, text: String) -> (String, bool) {
+    if !text.starts_with("/intent\n") || !edit.as_ref().is_some_and(|e| e.2 && e.0 == super::attach::raw_id(th)) { return (text, false) }
+    let own = edit.take().map(|e| e.1).unwrap_or_default();
+    if text == intent_draft("") && own != text { (own, true) } else { (text, false) }
+}
 
 /// What the hub said of the project on show (asked when its page opens; an answer for another project is dropped).
 #[derive(Default)]
@@ -80,6 +106,13 @@ pub fn ask_home(this: &mut Backplane, pid: &str) {
         let _ = this.tx.try_send(Command::Ask(m.to_string(), p, tag));
     }
 }
+/// A change of the project's Mechanical shelf (the hub keeps it: `mech.tab`); the page is read again once it is made.
+fn ask_tab(this: &mut Backplane, pid: &str, mut p: Value) {
+    p["project"] = pid.rsplit('|').next().unwrap_or(pid).into();
+    let h = &mut this.screens.projects.home; h.seq += 1; let tag = TAG + h.seq;
+    h.asks.push((tag, "mech.tab", pid.to_string())); if h.asks.len() > 16 { h.asks.remove(0); }
+    let _ = this.tx.try_send(Command::Ask("mech.tab".into(), p, tag));
+}
 /// The page's Push: asked by a number of its own, as another project's push can be on its way too and answers come in any order.
 fn push(this: &mut Backplane, pid: &str) {
     let p = &mut this.screens.projects; p.home.seq += 1; let tag = TAG + p.home.seq;
@@ -97,19 +130,97 @@ fn pushed(this: &mut Backplane, pid: String, reply: &Value) {
     }
     let shown = this.screens.projects.home.pid.clone(); if !shown.is_empty() { ask_home(this, &shown); }
 }
-/// An answer to one of the page's reads, or to its Push (false: not the page's).
+/// The previous connection can no longer answer. Allow an explicit retry, never replay a move.
+pub fn reconnected(p: &mut Projects) {
+    p.moves.clear();
+    p.move_error = None;
+}
+
+/// An answer to one of the page's reads, Push or folder move.
 pub fn answered(this: &mut Backplane, tag: u64, reply: &Value, cx: &mut Context<Backplane>) -> bool {
     if tag >= super::palette::TAG { return super::palette::answered(this, tag, reply, cx) } // the palette's searches
     if tag < TAG { return false }
     if let Some(i) = this.screens.projects.pushes.iter().position(|p| p.0 == tag) { let (_, pid) = this.screens.projects.pushes.remove(i); pushed(this, pid, reply); cx.notify(); return true }
+    // The read queue evicts old pages. Keep moves separately so a slow repair still reports its warning.
+    if let Some(i) = this.screens.projects.moves.iter().position(|a| a.0 == tag) {
+        let (_, pid, choice) = this.screens.projects.moves.remove(i);
+        // A reply must not close another picker or put its warning under a different path.
+        let same = folders(&this.data).is_some_and(|f| {
+            this.screens.projects.folder.as_ref().is_none_or(|i| i.read(cx).content.as_ref() == f.text)
+                && f.items.iter().any(|i| i.action == "proj-relocate" && i.value == choice)
+        });
+        if reply["ok"] != true {
+            let why = super::settings::reply_error(reply);
+            if same { this.screens.projects.move_error = Some((choice, why)); }
+            else { this.error = why; }
+        } else {
+            if same { let _ = this.tx.try_send(close_cmd()); }
+            this.error = string(&reply["result"], "warning");
+            this.screens.projects.home.asks.retain(|(_, _, owner)| owner != &pid);
+            if this.project_page.as_deref() == Some(pid.as_str()) { ask_home(this, &pid); }
+            let t = &this.data["thread"];
+            if t["project"]["id"] == pid && !this.selected.contains('~') {
+                if t["diff"].is_object() {
+                    let scope = t["diff"]["scope"].as_str().unwrap_or("thread");
+                    let _ = this.tx.try_send(Command::Action("diff-scope".into(), scope.into()));
+                } else if t["viewer"]["open"] == "files" {
+                    let _ = this.tx.try_send(Command::Action("fm-cd".into(), this.screens.files.dir.clone()));
+                }
+            }
+        }
+        cx.notify();
+        return true
+    }
     let h = &mut this.screens.projects.home;
     let Some(i) = h.asks.iter().position(|a| a.0 == tag) else { return true };
     let (_, m, pid) = h.asks.remove(i);
+    if m == "mech.tab" {
+        if reply["ok"] != true { this.error = super::settings::reply_error(reply); }
+        if this.screens.projects.home.pid == pid { ask_home(this, &pid); }
+        cx.notify(); return true
+    }
     if pid != h.pid || reply["ok"] != true { return true }
     let r = reply["result"].clone();
-    if m == "project.home" { if r.get("artifacts").is_some() { h.readme = readme_untitled(r["readme"].as_array().map(|n| super::md::parse(n)).unwrap_or_default(), r["root"].as_str().unwrap_or("")); h.snap = r; } } else { h.card = r; }
+    if m == "project.home" {
+        if r.get("artifacts").is_some() {
+            let readme = readme_untitled(r["readme"].as_array().map(|n| super::md::parse(n)).unwrap_or_default(), r["root"].as_str().unwrap_or(""));
+            if this.screens.home_list_key == pid && this.screens.home_list.item_count() == items(h.readme.len()) {
+                update_readme(&this.screens.home_list, &h.readme, &readme);
+            }
+            h.readme = readme;
+            h.snap = r;
+            if this.screens.projects.home.snap["mechTab"] == true {
+                if let Some(owner) = find(&this.data, &pid).map(|p| string(p, "id")).filter(|o| this.local.mech_shelf.contains_key(o)) {
+                    if let Some(p) = super::viewer::carried(this, &owner) { ask_tab(this, &pid, p); }
+                }
+            }
+        }
+    } else { h.card = r; }
     cx.notify(); true
 }
+fn update_readme(list: &ListState, old: &[super::md::Block], new: &[super::md::Block]) {
+    // Item zero is the project header. Keep the measurements and positions
+    // of the unchanged blocks on both sides of the edit.
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    if prefix == old.len() && prefix == new.len() { return }
+    let suffix = old[prefix..].iter().rev().zip(new[prefix..].iter().rev()).take_while(|(a, b)| a == b).count();
+    let changed = 1 + prefix..1 + old.len() - suffix;
+    let top = list.logical_scroll_top();
+    list.splice(changed.clone(), new.len() - prefix - suffix);
+    if changed.contains(&top.item_ix) && !new.is_empty() {
+        // Multiple edits can straddle the reader. Prefer the closest copy of
+        // the same block, then the nearest remaining position if it vanished.
+        let index = top.item_ix - 1;
+        let same = new[prefix..new.len() - suffix].iter().enumerate()
+            .filter(|(_, block)| **block == old[index])
+            .map(|(i, _)| prefix + i).min_by_key(|i| i.abs_diff(index));
+        list.scroll_to(ListOffset {
+            item_ix: 1 + same.unwrap_or_else(|| index.min(new.len() - 1)),
+            offset_in_item: if same.is_some() { top.offset_in_item } else { px(0.) },
+        });
+    }
+}
+
 /// The goal and notes as the person wrote them (`.backplane/intent.md`), a line each: (kind, text): "h" a heading, "li" a list item, "p" text.
 pub fn intent_lines(text: &str) -> Vec<(&'static str, String)> {
     text.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).take(60).map(|l| {
@@ -204,6 +315,34 @@ pub fn nomatch(light: bool, data: &Value) -> Option<AnyElement> {
 }
 pub fn search_cmd(text: &str) -> Command { Command::Action("proj-find-q".into(), text.to_string()) }
 pub fn go_cmd() -> Command { Command::Action("proj-go".into(), String::new()) }
+pub(super) fn movable(pid: &str) -> bool {
+    !matches!(pid, "" | "scratch" | "chats") && !pid.contains(['~', '|'])
+}
+
+pub fn locate(this: &Backplane, light: bool, cx: &mut Context<Backplane>) -> Option<AnyElement> {
+    let thread = &this.data["thread"];
+    let pid = if let Some(pid) = this.project_page.as_deref() {
+        let page = &this.data["projectPage"]["project"];
+        let h = &this.screens.projects.home;
+        let gone = page["id"].as_str().and_then(|id| id.rsplit('|').next()) == Some(pid) && page["gone"].as_str().is_some_and(|s| !s.is_empty());
+        if !gone && !(h.pid == pid && h.snap["error"].is_string()) { return None }
+        pid
+    } else {
+        let files = &thread["viewer"]["files"];
+        if this.selected.contains('~') || !(thread["project"]["gone"] == true
+            || files["error"].as_str().is_some_and(|s| !s.is_empty())
+            || thread["diff"]["summary"] == "Project folder is unavailable." /* i18n-ok: hub error discriminator */) { return None }
+        thread["project"]["id"].as_str()?
+    };
+    if !movable(pid) { return None }
+    let id = pid.to_owned();
+    Some(div().id("locate-project").px_4().py_1().cursor_pointer().text_color(theme::color(light, "accent"))
+        .child(crate::i18n::trs("Change folder")).on_click(cx.listener(move |this, _, _, cx| {
+            let _ = this.tx.try_send(Command::Action("picker-move".into(), id.clone()));
+            cx.notify();
+        })).into_any_element())
+}
+
 pub fn open_cmd() -> Command { Command::Action("picker-open".into(), String::new()) }
 pub fn type_cmd(text: &str) -> Command { Command::Action("picker-type".into(), text.to_string()) }
 /// Enter in the path field: the Add or Create row of the hub's rows, when they were made from the text the field holds (else none: a row for an
@@ -243,9 +382,22 @@ pub fn no_thread_send(selected: &str, page_open: bool, text: &str) -> Option<Com
 pub fn take_back(first_send: &mut Option<(String, String, std::time::Instant)>) -> Option<String> { first_send.take().map(|(_, text, _)| text) }
 /// A page's Send, once the hub has made its thread (`id` from the reply, `<link>~<id>` on a linked machine): the typed text as that thread's first
 /// message, sent by id (never to whatever thread is open).
-pub fn first_message(id: &str, text: &str) -> Command {
+pub fn first_item(id: &str, text: &str) -> super::unsent::Item {
     let msg = format!("m{}-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis()), id.len());
-    Command::Rpc("turn.start".into(), crate::screens::settings::Secret(serde_json::json!({"thread": id, "text": text, "msg": msg})), "first-message")
+    super::unsent::Item { thread: id.into(), text: text.into(), msg, ..Default::default() }
+}
+pub fn first_message(i: &super::unsent::Item) -> Command {
+    Command::Rpc("turn.start".into(), crate::screens::settings::Secret(serde_json::json!({"thread": i.thread, "text": i.text, "msg": i.msg})), "first-message")
+}
+/// The line dropped with first messages unanswered: they go to the outbox, which sends each again under its id (the hub posts one id once).
+pub fn first_cut(sending: &mut Vec<super::unsent::Item>, unsent: &mut super::unsent::Unsent) { for i in sending.drain(..) { unsent.adopt(i) } }
+/// The answer to a `first_message` (`hub::answer_text`): its thread, its text, and the hub's words. One that never reached the hub has plain
+/// words and names no thread: it is the last one sent.
+pub fn first_answered(sending: &mut Vec<super::unsent::Item>, answer: &str) -> Option<(String, String, String)> {
+    let v: Value = serde_json::from_str(answer).unwrap_or(Value::Null);
+    let i = match v["asked"]["thread"].as_str() { Some(t) => sending.iter().position(|s| s.thread == t)?, None => sending.len().checked_sub(1)? };
+    let i = sending.remove(i);
+    Some((i.thread, i.text, v["error"].as_str().unwrap_or(answer).to_string()))
 }
 /// Where text that came back goes: into the box when it is empty, else held to restore (`restore`), so it is never merged with what is there.
 pub fn give_back(text: String, box_now: &str, restore: &mut Option<String>) -> Option<String> {
@@ -344,6 +496,18 @@ pub fn enter(data: &Value, typed: &str, ix: Option<usize>) -> Option<Key> {
     if let Some(i) = marked_now(&f, typed, ix) { return Some(take(i)) }
     match submit_cmd(data, typed) { Some(Command::Action(a, v)) => Some(Key::Run(a, v)), _ => None }
 }
+/// Enter pressed while the rows are still for an older text: what to keep, so the press is done when the rows for this text come.
+/// Nothing where Enter does nothing anyway (`enter_off`).
+fn too_early(data: &Value, typed: &str) -> Option<(String, String)> {
+    let f = folders(data)?; (f.text != typed && !enter_off(typed)).then(|| (typed.to_string(), f.mode))
+}
+/// The kept Enter against the hub's rows of now: (it goes on waiting, what it does). Gone without a word when the field, the tab or the
+/// rows' own answer (a note, no Add row) no longer fit it.
+fn early(data: &Value, typed: &str, kept: &(String, String)) -> (bool, Option<Key>) {
+    let Some(f) = folders(data) else { return (false, None) };
+    if typed != kept.0 || f.mode != kept.1 { return (false, None) }
+    if f.text != typed { (true, None) } else { (false, enter(data, typed, None)) }
+}
 /// Tab: the marked folder (gone into, a project's too), else the first folder that matches the name being typed (none while no name is typed, or while the rows are for an older text).
 pub fn complete(data: &Value, typed: &str, ix: Option<usize>) -> Option<String> {
     let f = folders(data)?;
@@ -371,15 +535,29 @@ fn cd(this: &mut Backplane, path: String, cx: &mut Context<Backplane>) {
     cx.notify();
 }
 fn key(this: &mut Backplane, k: Option<Key>, cx: &mut Context<Backplane>) {
+    this.screens.projects.early = None;
     match k { Some(Key::Cd(p)) => cd(this, p, cx), Some(Key::Open(pid)) => { let _ = this.tx.try_send(close_cmd()); this.open_project(pid, cx); }
+        Some(Key::Run(a, v)) if a == "proj-relocate" => {
+            let Ok(params) = serde_json::from_str::<Value>(&v) else { return };
+            let pid = string(&params, "project");
+            if !movable(&pid) || this.screens.projects.moves.iter().any(|m| m.1 == pid) { return }
+            this.screens.projects.move_error = None;
+            let h = &mut this.screens.projects.home;
+            h.seq += 1;
+            let tag = TAG + h.seq;
+            if this.tx.try_send(Command::Ask("project.move".into(), params, tag)).is_ok() {
+                this.screens.projects.moves.push((tag, pid, v));
+            } else { this.screens.projects.move_error = Some((v, crate::hub::disconnected_text().to_string())); }
+            cx.notify();
+        }
         Some(Key::Run(a, v)) if a == "proj-clone-open" => open_clone(this, &v, cx),
-        Some(Key::Run(a, v)) => { if a == "proj-clone-go" || a.starts_with("proj-mode") || a == "proj-clone" || a == "proj-clone-back" { this.screens.projects.folder_ix = None; } if a == "proj-add" || a == "proj-new" { this.arm_new(); } let _ = this.tx.try_send(Command::Action(a, v)); cx.notify(); } None => {} }
+        Some(Key::Run(a, v)) => { if a == "proj-clone-go" || a.starts_with("proj-mode") || a == "proj-clone" || a == "proj-clone-back" { this.screens.projects.folder_ix = None; } if a == "proj-add" || a == "proj-new" { this.arm_new(cx); } let _ = this.tx.try_send(Command::Action(a, v)); cx.notify(); } None => {} }
 }
 /// A clone that is done (`<thread>\u{1f}<project>`, the hub's): the dialog shuts and the window goes to its first thread, else its project's page.
 fn open_clone(this: &mut Backplane, v: &str, cx: &mut Context<Backplane>) {
     let (th, pid) = v.split_once('\u{1f}').unwrap_or((v, ""));
     let _ = this.tx.try_send(close_cmd());
-    if !th.is_empty() { this.screens.projects.made = Some((th.to_string(), std::time::Instant::now())); this.adopt_new(cx); } else if !pid.is_empty() { this.open_project(pid.to_string(), cx); }
+    if !th.is_empty() { this.screens.projects.made = Some((th.to_string(), None)); this.adopt_new(cx); } else if !pid.is_empty() { this.open_project(pid.to_string(), cx); }
     cx.notify();
 }
 fn auto_open_job(job: &Value, done: &mut String) -> Option<String> {
@@ -417,13 +595,19 @@ pub fn sync(this: &mut Backplane, cx: &mut Context<Backplane>) {
             if let Some(t) = give_back(text, &now, &mut this.screens.projects.restore) { this.input.update(cx, |i, cx| i.set(t, cx)); }
         }
     }
-    // the page's Edit opened its thread: once that thread is on show, the goal and notes go in its composer
-    if let Some((th, text)) = this.screens.projects.intent_edit.clone() {
-        let shown = string(&this.data["thread"], "id"); let shown = shown.rsplit('|').next().unwrap_or("").to_string();
-        if shown == th && this.selected.rsplit('|').next() == Some(th.as_str()) {
-            this.screens.projects.intent_edit = None;
-            this.input.update(cx, |i, cx| i.set(text.clone(), cx));
-            let _ = this.tx.try_send(Command::Draft(text));
+    // the page's Edit opened its thread: once that thread is on show, the hub puts what its box holds aside (the Save gives it back) and the goal and notes in
+    if let Some((th, _, asked)) = this.screens.projects.intent_edit.clone() {
+        let here = this.project_page.is_none() && super::attach::raw_id(&this.selected) == th;
+        let shown = super::attach::raw_id(this.data["thread"]["id"].as_str().unwrap_or("")) == th && this.data["thread"]["loading"] != true;
+        let held = this.input.read(cx).content.to_string();
+        match intent_step(here, shown, asked, &held) {
+            IntentStep::Wait => {}
+            IntentStep::Drop => this.screens.projects.intent_edit = None,
+            IntentStep::TooLong => { this.screens.projects.intent_edit = None; this.error = crate::i18n::t("gpui.hub.text.long"); }
+            // (the draft first: the hub was not told of one that came back with the window)
+            IntentStep::Ask => if this.tx.try_send(Command::Draft(held)).is_ok() && this.tx.try_send(Command::Action("fab-edit".into(), String::new())).is_ok() {
+                if let Some(e) = &mut this.screens.projects.intent_edit { e.2 = true; }
+            }
         }
     }
     if let Some((th, rel, at)) = this.screens.projects.board_edit.clone() {
@@ -466,7 +650,7 @@ pub fn sync(this: &mut Backplane, cx: &mut Context<Backplane>) {
         let shown = string(&this.data["thread"], "id"); let shown = shown.rsplit('|').next().unwrap_or("").to_string();
         if shown == th && this.selected.rsplit('|').next() == Some(th.as_str()) && this.data["thread"]["loading"] != true {
             // (as the header's Buy it: the hub makes the buy thread and this window goes to it)
-            this.screens.projects.buy_edit = None; this.arm_new();
+            this.screens.projects.buy_edit = None; this.arm_new(cx);
             let _ = this.tx.try_send(Command::Action("fab-buy".into(), String::new()));
         }
     }
@@ -507,7 +691,8 @@ pub fn sync(this: &mut Backplane, cx: &mut Context<Backplane>) {
         }
     }
     if !this.data["folders"].is_object() {
-        this.screens.projects.folder_open = false; this.screens.projects.sent_f.clear(); this.screens.projects.folder_ix = None;
+        this.screens.projects.move_error = None;
+        this.screens.projects.folder_open = false; this.screens.projects.sent_f.clear(); this.screens.projects.folder_ix = None; this.screens.projects.early = None;
     } else {
         if let Some(v) = auto_open_job(&this.data["folders"]["job"], &mut this.screens.projects.clone_opened) { open_clone(this, &v, cx); return; }
         if this.screens.projects.folder.is_none() {
@@ -518,17 +703,19 @@ pub fn sync(this: &mut Backplane, cx: &mut Context<Backplane>) {
                 let text = input.read(cx).content.to_string(); let p = &mut this.screens.projects;
                 // `prev`: what the field held before this change, typed here or put by the hub (a notify with the same text is no change)
                 let prev = std::mem::replace(&mut p.prev_f, text.clone()); if prev == text { return; }
+                p.move_error = None;
+                p.early = None;
                 if p.echo_f.as_deref() == Some(text.as_str()) { p.echo_f = None; return; }
                 if p.sent_f.last() == Some(&text) { return; }
                 p.folder_ix = None;
                 if let Some(up) = back(&prev, &text) { input.update(cx, |i, cx| i.set(up, cx)); return; }
                 remember(&mut p.sent_f, &text); let _ = this.tx.try_send(type_cmd(&text));
             }).detach();
-            // Enter: the marked folder, else the picker's Add or Create row, as a click on it would (only once the hub's rows are for what the field holds)
+            // Enter: the marked folder, else the picker's Add or Create row, as a click on it would (once the hub's rows are for what the field holds: pressed before, it waits for them)
             cx.subscribe(&input, |this, input, ev: &ComposerEvent, cx| {
                 let typed = input.read(cx).content.to_string(); let ix = this.screens.projects.folder_ix;
                 match ev {
-                    ComposerEvent::Submit => { let k = enter(&this.data, &typed, ix); key(this, k, cx); }
+                    ComposerEvent::Submit => { let k = enter(&this.data, &typed, ix); let wait = too_early(&this.data, &typed); key(this, k, cx); this.screens.projects.early = wait; }
                     ComposerEvent::PopupPick => { let k = complete(&this.data, &typed, ix).map(Key::Cd); key(this, k, cx); }
                     ComposerEvent::PopupMove(d) => if let Some((to, row)) = walk(&this.data, &typed, ix, *d) {
                         let p = &mut this.screens.projects;
@@ -552,6 +739,11 @@ pub fn sync(this: &mut Backplane, cx: &mut Context<Backplane>) {
                 let f_text = f_text.to_string();
                 this.screens.projects.echo_f = Some(f_text.clone());
                 input.update(cx, |i, cx| i.set(f_text, cx));
+            }
+            if let Some(kept) = this.screens.projects.early.clone() {
+                let typed = input.read(cx).content.to_string();
+                let (wait, k) = early(&this.data, &typed, &kept);
+                if !wait { key(this, k, cx); }
             }
         }
     }
@@ -583,7 +775,10 @@ pub fn search_box(cx: &mut Context<Backplane>, light: bool, p: &Projects, data: 
 /// or "git". Rows the hub made for an older text are narrowed or drawn faint until it answers (`fresh`); the footer names only the keys that do something now.
 pub fn view(cx: &mut Context<Backplane>, light: bool, p: &Projects, data: &Value) -> Option<AnyElement> {
     prof!("ui.projects.page");
-    let f = folders(data)?;
+    let mut f = folders(data)?;
+    if let Some((choice, why)) = &p.move_error {
+        if f.items.iter().any(|i| i.action == "proj-relocate" && i.value == *choice) { f.error.clone_from(why); }
+    }
     let c = |n: &str| theme::color(light, n);
     let typed = p.folder.as_ref().map(|i| i.read(cx).content.to_string()).unwrap_or_else(|| f.text.clone());
     let now = fresh(&f.text, &typed);
@@ -644,7 +839,7 @@ pub fn view(cx: &mut Context<Backplane>, light: bool, p: &Projects, data: &Value
     let keys: Vec<_> = hints(&f, &typed, p.folder_ix).into_iter().map(|(k, w)| div().flex().gap_1().child(div().text_color(c("dim")).child(k)).child(crate::i18n::trs(w))).collect();
     Some(div().id("folders-q").absolute().inset_0().occlude().bg(c("bg")).flex().flex_col().items_center().px_6().pt(px(56.)).pb_4()
         .child(div().flex().flex_col().w_full().max_w(px(680.)).flex_1().min_h_0().gap_2()
-            .child(div().flex().flex_none().items_center().justify_between().pb_1().child(div().text_size(crate::scale::tpx(15.)).font_weight(FontWeight::SEMIBOLD).child(crate::i18n::trs("New project"))).child(cancel))
+            .child(div().flex().flex_none().items_center().justify_between().pb_1().child(div().text_size(crate::scale::tpx(15.)).font_weight(FontWeight::SEMIBOLD).child(if f.mode == "move" { crate::i18n::trs("Change folder") } else { crate::i18n::trs("New project") })).child(cancel))
             .when(!f.tabs.is_empty(), |d| d.child(tabs_row(cx, light, &f.tabs)))
             .children(f.repo.clone().map(|r| repo_row(cx, light, &r)))
             .when(!f.job.is_object(), |d| d.children(p.folder.clone().map(|i| div().flex().flex_none().items_center().gap_2().w_full().h(crate::scale::tpx(36.)).px(px(10.)).border_1().border_color(c(if f.error.is_empty() { "line" } else { "bad" })).bg(c("view")).text_size(crate::scale::tpx(14.))
@@ -1009,7 +1204,7 @@ pub fn page(cx: &mut Context<Backplane>, light: bool, data: &Value, home: &Home,
         { let pid2 = pid.to_string();
           /* i18n-ok: ctl labels and ui: ids are what drivers press */ ctl.push(CtlEntry { id: "page-new-thread".into(), label: "New thread".into(), ctl: Ctl::Node("new-thread".into(), pid.to_string()) });
           bar = bar.child(crate::ui::with_rect(action_button(light, "page-new-thread", "plus", crate::i18n::trs("New thread"), true), || "page-new-thread".to_string())
-            .on_click(cx.listener(move |this, _, _, cx| { this.arm_new(); let _ = this.tx.try_send(Command::Action("new-thread".into(), pid2.clone())); cx.notify(); }))); }
+            .on_click(cx.listener(move |this, _, _, cx| { this.arm_new(cx); let _ = this.tx.try_send(Command::Action("new-thread".into(), pid2.clone())); cx.notify(); }))); }
         { let project = format!("project-home-{}",pid.rsplit('|').next().unwrap_or(pid));
           bar = bar.child(action_button(light, "page-editor", "external-link", crate::i18n::trs("Open in Editor"), false)
             .on_click(cx.listener(move |this, _, _, _| {
@@ -1092,7 +1287,7 @@ pub fn page(cx: &mut Context<Backplane>, light: bool, data: &Value, home: &Home,
             let text = intent_draft(intent);
             /* i18n-ok: ctl labels and ui: ids are what drivers press */ ctl.push(CtlEntry { id: "home-intent-edit".into(), label: "Edit goal & notes".into(), ctl: Ctl::Select(top.clone()) });
             /* i18n-ok: ctl labels and ui: ids are what drivers press */ crate::ui::with_rect(div().id("home-intent-edit"), || "ui:Edit goal & notes".to_string()).px_2().py_px().border_1().border_color(c("line")).bg(c("raise")).text_size(crate::scale::tpx(11.)).cursor_pointer().hover(|s| s.bg(c("panel"))).child(crate::i18n::trs("Edit goal & notes"))
-                .on_click(cx.listener(move |this, _, window, cx| { let raw = top.rsplit('|').next().unwrap_or("").to_string(); this.screens.projects.intent_edit = Some((raw, text.clone())); this.select(top.clone(), window, cx); })).into_any_element()
+                .on_click(cx.listener(move |this, _, window, cx| { let raw = top.rsplit('|').next().unwrap_or("").to_string(); this.screens.projects.intent_edit = Some((raw, text.clone(), false)); this.select(top.clone(), window, cx); })).into_any_element()
         });
         out.push(section(light, crate::i18n::trs("GOAL & NOTES"), edit));
         if intent.trim().is_empty() { out.push(div().py_2().text_color(c("dim")).child(crate::i18n::trs("No goal yet. Edit to say what this project is for.")).into_any_element()); }
@@ -1112,10 +1307,12 @@ pub fn page(cx: &mut Context<Backplane>, light: bool, data: &Value, home: &Home,
     if !models.is_empty() {
         let featured: std::collections::HashSet<&str> = snap["artifacts"].as_array().into_iter().flatten().filter(|a|a["onShelf"] == true)
             .filter_map(|a| a["path"].as_str()).collect();
-        let pins = local.mech_shelf.get(&owner);
+        let ours = snap["mechTab"] != true;
+        let pins = local.mech_shelf.get(&owner).filter(|_| ours);
+        let hidden: std::collections::HashSet<&str> = snap["mechHide"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         let mech: Vec<_> = models.iter().filter_map(|(path, name, size)| {
             let rel = mech_relative(path, &root);
-            let default = if featured.is_empty() { models[0].0 == *path } else { featured.contains(path.as_str()) };
+            let default = if featured.is_empty() { models[0].0 == *path && !hidden.contains(rel.as_str()) } else { featured.contains(path.as_str()) };
             let visible = pins.and_then(|m| m.get(&rel)).copied().unwrap_or(default);
             (home.all_models || visible).then_some((path, name, *size, rel, visible))
         }).collect();
@@ -1154,6 +1351,11 @@ pub fn page(cx: &mut Context<Backplane>, light: bool, data: &Value, home: &Home,
                     .on_click(cx.listener(move |app,_,_,cx| {
                         cx.stop_propagation();
                         if app.project_page.as_deref().and_then(|pid|find(&app.data,pid)).is_none_or(|p|p["id"] != owner) { return }
+                        if app.screens.projects.home.snap["mechTab"] == true {
+                            let pid = app.screens.projects.home.pid.clone();
+                            ask_tab(app, &pid, serde_json::json!({"op": if visible {"hide"} else {"show"}, "path": at}));
+                            return
+                        }
                         app.local.mech_shelf.entry(owner.clone()).or_default().insert(at.clone(),!visible);
                         if app.screens.plots[0].shelf_owner == owner { app.screens.plots[0].shelf.insert(at.clone(),!visible); }
                         app.local.save();
@@ -1252,6 +1454,36 @@ mod tests {
 
     use super::*; use core::prelude::v1::test;
     fn j(s: &str) -> Value { serde_json::from_str(s).unwrap() }
+    #[test] fn scroll_stays_on_the_readme_block_when_a_refresh_adds_blocks() {
+        use crate::screens::md::Block;
+        let old: Vec<_> = (0..80).map(|i| Block::Code(i.to_string(), vec![], false)).collect();
+        let list = ListState::new(items(old.len()), ListAlignment::Top, px(100.));
+        list.scroll_to(ListOffset { item_ix: 50, offset_in_item: px(23.) });
+        let mut new = old.clone();
+        new.insert(2, Block::Rule);
+        update_readme(&list, &old, &new);
+        let top = list.logical_scroll_top();
+        assert_eq!((top.item_ix, top.offset_in_item), (51, px(23.)));
+        let mut changed = new.clone();
+        changed.drain(3..8);
+        changed[70] = Block::Rule;
+        update_readme(&list, &new, &changed);
+        let top = list.logical_scroll_top();
+        assert_eq!((top.item_ix, top.offset_in_item), (46, px(23.)));
+    }
+    #[test] fn the_pages_edit_puts_the_draft_aside_and_never_an_empty_goal_in_its_place() {
+        use IntentStep::*;
+        assert_eq!(intent_step(true, false, false, ""), Wait); assert_eq!(intent_step(true, true, false, "half a thought"), Ask);
+        assert_eq!(intent_step(false, false, false, ""), Drop, "gone elsewhere before the thread was here"); assert_eq!(intent_step(false, true, true, ""), Wait, "the hub's answer comes, and is taken");
+        assert_eq!(intent_step(true, true, false, "/intent\n# Goal\nhalf written"), Drop, "that edit goes on"); assert_eq!(intent_step(true, true, false, &"x".repeat(ASIDE_MAX + 1)), TooLong);
+        let own = intent_draft("# Goal\na lamp"); let armed = |asked| Some(("t1".to_string(), own.clone(), asked));
+        let mut e = armed(true); assert_eq!(intent_text(&mut e, "t1", intent_draft("")), (own.clone(), true)); assert!(e.is_none());
+        let newer = intent_draft("# Goal\na lamp, dimmed"); assert_eq!(intent_text(&mut armed(true), "h:1|t1", newer.clone()), (newer, false), "the hub read it: its text counts");
+        for (th, asked, text) in [("t2", true, intent_draft("")), ("t1", false, intent_draft("")), ("t1", true, "words given back".into())] {
+            let mut e = armed(asked); assert_eq!(intent_text(&mut e, th, text.clone()), (text, false)); assert!(e.is_some());
+        }
+        assert_eq!(intent_text(&mut Some(("t1".into(), intent_draft(""), true)), "t1", intent_draft("")), (intent_draft(""), false), "a project with no goal gets the template");
+    }
     #[test] fn a_click_is_judged_against_the_field_when_it_lands_and_a_project_row_opens_its_page() {
         let d = j(r#"{"folders":{"text":"~/","items":[{"label":"Add ~","action":"proj-add","value":"/h","kind":"add"},{"label":"..","action":"proj-cd","value":"/","field":"/","kind":"up"},
             {"label":"alpha/","action":"proj-cd","value":"/h/alpha/","field":"~/alpha/","kind":"dir"},{"label":"mine/","action":"proj-cd","value":"/h/mine/","field":"~/mine/","kind":"dir","tag":"project","project":"p9"},
@@ -1267,6 +1499,21 @@ mod tests {
         assert_eq!(enter(&d, "~/alpha/", Some(3)), None); assert_eq!(complete(&d, "~/alpha/", Some(3)), None);
         assert_eq!(walk(&d, "~/", None, 1), Some((Some(1), 0))); assert_eq!(walk(&d, "~/", Some(2), 1), Some((Some(3), 2)), "the mark and its place in the list (the Add row is above it)"); assert_eq!(walk(&d, "~/alpha/", None, 1), None, "the arrows wait for the hub's rows");
         let f = folders(&d).unwrap(); assert_eq!(hints(&f, "~/", Some(3))[1], ("Enter", "open project")); assert_eq!(hints(&f, "~/", Some(2))[1], ("Enter", "go into"));
+    }
+    #[test] fn an_enter_before_the_hubs_rows_is_done_once_they_come() {
+        let rows = |text: &str, mode: &str, add: &str| serde_json::json!({"folders": {"text": text, "mode": mode, "items": [{"label": "Create", "action": add, "value": "/h/new", "kind": "add"}]}});
+        let old = rows("~/ne", "folder", "proj-new");
+        assert_eq!(enter(&old, "~/new", None), None);
+        let kept = too_early(&old, "~/new").expect("kept");
+        assert_eq!(early(&old, "~/new", &kept), (true, None), "the rows are still the older text's");
+        assert_eq!(early(&rows("~/new", "folder", "proj-new"), "~/new", &kept), (false, Some(Key::Run("proj-new".into(), "/h/new".into()))));
+        // what no longer fits it ends it: more typed, the other tab, no Create row, the page closed
+        assert_eq!(early(&rows("~/new", "folder", "proj-new"), "~/newer", &kept), (false, None));
+        assert_eq!(early(&rows("~/new", "clone", "proj-clone"), "~/new", &kept), (false, None));
+        assert_eq!(early(&rows("~/new", "folder", ""), "~/new", &kept), (false, None));
+        assert_eq!(early(&serde_json::json!({}), "~/new", &kept), (false, None));
+        // not kept: the rows are there already, or Enter does nothing there (the home folder)
+        assert!(too_early(&rows("~/new", "folder", "proj-new"), "~/new").is_none()); assert!(too_early(&old, "~/").is_none());
     }
     #[test] fn names_that_are_not_ascii_are_cut_narrowed_and_gone_up_from_without_a_panic() {
         assert_eq!(fit("Add ~/基板/日本語のとても長いフォルダ名/プロジェクト", 15), "Add …ルダ名/プロジェクト"); assert_eq!(fit("基板基板基板基板基板基板", 8), "…板基板基板基板"); assert_eq!(fit("éééé", 3), "éééé", "too narrow to cut: as it is");
@@ -1325,7 +1572,22 @@ mod home_tests {
         assert_eq!(take_back(&mut fs).as_deref(), Some("a thread sent to boat-hub")); assert!(fs.is_none());
         // given back: into an empty box exactly; a box with new text keeps it, and the old text waits to be restored (never merged)
         match no_thread_send("", false, "what is a pull-up resistor for") { Some(Command::Action(a, v)) => assert_eq!((a.as_str(), v.as_str()), ("new-thread", crate::keys::CHATS)), other => panic!("{other:?}") }
-        match first_message("L~t9", "a thread sent to boat-hub") { Command::Rpc(m, p, _) => { assert_eq!(m, "turn.start"); assert_eq!((p.0["thread"].as_str(), p.0["text"].as_str()), (Some("L~t9"), Some("a thread sent to boat-hub"))) } other => panic!("{other:?}") }
+        match first_message(&first_item("L~t9", "a thread sent to boat-hub")) { Command::Rpc(m, p, _) => { assert_eq!(m, "turn.start"); assert_eq!((p.0["thread"].as_str(), p.0["text"].as_str()), (Some("L~t9"), Some("a thread sent to boat-hub"))) } other => panic!("{other:?}") }
+        // two on their way: each refusal gives back its own words, to its own thread
+        let mut on_way = vec![first_item("t1", "one"), first_item("t2", "two")];
+        let no = |m: &str, p: serde_json::Value| crate::hub::answer_text(&serde_json::json!({"ok": false, "error": "away", "asked": crate::hub::asked_for(m, &p)}));
+        assert_eq!(first_answered(&mut on_way, &no("turn.start", serde_json::json!({"thread": "t1", "text": "one"}))), Some(("t1".into(), "one".into(), "away".into())));
+        assert_eq!(first_answered(&mut on_way, "Not sent"), Some(("t2".into(), "two".into(), "Not sent".into())));
+        assert_eq!(first_answered(&mut on_way, "Not sent"), None);
+        // the line drops first: sent again word for word, under the id it went out with, and once
+        let (mut on_way, mut unsent) = (vec![first_item("L~t9", "one")], crate::screens::unsent::Unsent::default());
+        let Command::Rpc(_, went, _) = first_message(&on_way[0]) else { panic!() };
+        first_cut(&mut on_way, &mut unsent); first_cut(&mut on_way, &mut unsent);
+        let again = crate::screens::unsent::Unsent::request(&unsent.next().unwrap());
+        for k in ["thread", "text", "msg"] { assert_eq!(again[k], went.0[k], "{k}"); }
+        assert!(on_way.is_empty() && unsent.items.len() == 1);
+        assert_eq!(crate::screens::queue::joined("typed since", "one"), "typed since\n\none", "newer words stay, and stay first");
+        assert_eq!(crate::screens::queue::joined(" ", "one"), "one");
         let mut r = None;
         assert_eq!(give_back("old".into(), "", &mut r).as_deref(), Some("old")); assert!(r.is_none());
         assert_eq!(give_back("old".into(), "new words", &mut r), None); assert_eq!(r.as_deref(), Some("old"));
@@ -1373,3 +1635,25 @@ mod no_thread_tests {
         assert!(no_thread_send("", false, "/projects are fun").is_some());
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+crate::screens::text_bounds::isolated_window!(r153_repeat_move, |a, cx, rx| {
+    use serde_json::json;
+    let params = json!({"project":"p1","path":"/new"});
+    a.data = json!({"folders":{"mode":"move","text":"/new","items":[{"kind":"add","action":"proj-relocate","value":params.to_string()}]}});
+    let why = "Choose this folder again within five minutes to confirm the move.";
+    for ok in [false, true] {
+        let k = enter(&a.data, "/new", None);
+        key(a, k, cx);
+        let Command::Ask(m, p, tag) = rx.try_recv().unwrap() else { panic!() };
+        assert_eq!(m, "project.move");
+        assert_eq!(p, params);
+        assert!(rx.try_recv().is_err(), "closed before the answer");
+        answered(a, tag, &json!({"ok":ok,"error":why}), cx);
+        if !ok {
+            assert!(rx.try_recv().is_err());
+            assert_eq!(a.screens.projects.move_error.as_ref().unwrap().1, why);
+        }
+    }
+    assert!(matches!(rx.try_recv(), Ok(Command::Action(m, _)) if m == "proj-close"));
+});

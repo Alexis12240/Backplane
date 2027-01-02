@@ -95,7 +95,9 @@ struct DSwarmPost: Decodable, Equatable, Identifiable {
     var machine = ""
     /// made on a copy while the swarm's home is away: it waits to be sent, and says for which machine
     var pending = false, pendingSay = ""
-    enum CodingKeys: String, CodingKey { case id, from, thread, color, text, tags, reply, mentions, files, images, guardPost = "guard", held, at, copy, machine, pending, pendingSay }
+    enum CodingKeys: String, CodingKey { case id, from, thread, color, text, tags, reply, mentions, files, images, guardPost = "guard", held, at, copy, machine, pending, pendingSay, links }
+    /// what the hub calls the Backplane references of the text (RefLinks.swift)
+    var links: [DNamedLink] = []
     init(id: String, from: String = "", text: String = "", tags: [String] = [], files: [String] = [], images: [String] = [], guardPost: Bool = false, held: String = "", machine: String = "", pending: Bool = false) {
         self.id = id; self.from = from; self.text = text; self.tags = tags; self.files = files; self.images = images; self.guardPost = guardPost; self.held = held; self.machine = machine; self.pending = pending
     }
@@ -105,6 +107,7 @@ struct DSwarmPost: Decodable, Equatable, Identifiable {
         tags = c.list(.tags); mentions = c.list(.mentions); files = c.list(.files); images = c.list(.images); guardPost = c.b(.guardPost); at = c.n(.at)
         copy = try? c.decode([DCopyPiece].self, forKey: .copy)
         machine = c.s(.machine); pending = c.b(.pending); pendingSay = c.s(.pendingSay)
+        links = (try? c.decode([DNamedLink].self, forKey: .links)) ?? []
     }
 }
 struct DSwarmClaim: Decodable, Equatable {
@@ -126,6 +129,17 @@ struct DSwarmBoard: Decodable, Equatable {
         posts = (try? c.decode([DSwarmPost].self, forKey: .posts)) ?? []; claims = (try? c.decode([DSwarmClaim].self, forKey: .claims)) ?? []
     }
 }
+/// Independent of an action refusal, which a later board read must not clear.
+struct SwarmFirstRead {
+    private(set) var loaded = false
+    private(set) var problem = ""
+
+    mutating func received() { loaded = true; problem = "" }
+    mutating func failed(_ reason: String) {
+        if !loaded { problem = reason }
+    }
+}
+
 struct DSwarmCreated: Decodable { var room: String
     enum CodingKeys: String, CodingKey { case room }
     init(from d: Decoder) throws { let c = try d.container(keyedBy: CodingKeys.self); room = c.s(.room) } }
@@ -168,6 +182,7 @@ enum Swarm {
     /// A re-read after `since` added to what is shown: new posts at the end, a post already shown replaced in place (a held mark may come later).
     static func merge(_ old: [DSwarmPost], _ new: [DSwarmPost]) -> [DSwarmPost] {
         // a post that waited for the swarm's home is listed again while it waits, and under its board id once it was sent
+        if new.isEmpty && !old.contains(where: { $0.pending }) { return old }
         let kept = old.filter { !$0.pending }
         var out = kept; var at = Dictionary(kept.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { a, _ in a })
         for p in new { if let i = at[p.id] { out[i] = p } else { at[p.id] = out.count; out.append(p) } }
@@ -292,7 +307,17 @@ enum Swarm {
         rows.filter { matchesModelQuery(query, fields: [$0.value, $0.label]) }
     }
     /// A new member row: the first provider, its default model.
-    static func draft(_ models: [String: [DModelRow]]) -> DSwarmMemberDraft { DSwarmMemberDraft(provider: providers(models).first ?? "") }
+    static func draft(_ models: [String: [DModelRow]], keeping member: DSwarmMemberDraft = DSwarmMemberDraft()) -> DSwarmMemberDraft {
+        var row = member
+        if row.provider.isEmpty { row.provider = providers(models).first ?? "" }
+        return row
+    }
+    static func drafts(_ models: [String: [DModelRow]], keeping members: [DSwarmMemberDraft]) -> [DSwarmMemberDraft] {
+        var rows = members.map { draft(models, keeping: $0) }
+        while rows.count < minMembers { rows.append(draft(models)) }
+        return rows
+    }
+
     /// The sheet can send: a topic and from 2 to 128 members, each with a provider.
     static func canCreate(topic: String, members: [DSwarmMemberDraft]) -> Bool {
         !topic.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (minMembers...maxMembers).contains(members.count) && members.allSatisfy { !$0.provider.isEmpty }

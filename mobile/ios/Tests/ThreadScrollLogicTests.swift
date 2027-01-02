@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 var passed = 0
@@ -96,7 +97,7 @@ do {
     var offsetY = 1400.0
 
     // Tap during upward fling (finger lifted, decelerating): tries immediate move, blocks passive updates.
-    check(jump.begin(touching: false) == true, "fling tap may attempt immediate move")
+    jump.begin()
     check(jump.pending && jump.blocksPassiveUpdates, "pending jump blocks passive atEnd/anchor writes")
     check(!jump.allowsWantReschedule, "streaming wantEnd does not postpone pending settle")
     check(!jump.allowsPrependCapture, "in-flight prepend does not capture during pending jump")
@@ -137,7 +138,7 @@ do {
     let atEnd = false
     let unread = 2
     var anchorRefreshed = false
-    _ = jump.begin(touching: false)
+    jump.begin()
     let failed = jump.resolve(canSettle: true, contentHeight: 3000, viewportHeight: 600, topInset: 0, bottomInset: 0) { _ in 1300 }
     check(failed == .failed && !jump.pending, "shortfall at rest returns .failed and clears pending")
     if failed == .failed { anchorRefreshed = true }
@@ -147,7 +148,7 @@ do {
 // Detached fallback abandonment clears pending so Latest never gets stuck.
 do {
     var jump = ThreadScrollLogic.LatestJump()
-    _ = jump.begin(touching: false)
+    jump.begin()
     check(jump.pending, "fallback tap starts pending")
     jump.cancel()
     check(!jump.pending && jump.allowsWantReschedule && !jump.blocksPassiveUpdates,
@@ -156,19 +157,57 @@ do {
           "cancelled jump does not resolve later")
 }
 
-// Multi-touch tap while finger is down defers immediate move; a new drag supersedes it.
+// One tap takes over a held pan or fling in either direction. No idle tick is needed.
+for touching in [true, false] {
+    for velocity in [-35.0, 35.0] {
+        var jump = ThreadScrollLogic.LatestJump()
+        var held = touching, speed = velocity, y = 900.0
+        jump.begin()
+        let arrived = ThreadScrollLogic.LatestJump.interrupt(touching: touching, cancelPan: {
+            check(held, "cancel only an active pan")
+            held = false
+        }, stop: {
+            check(!held, "pan cannot restart deceleration")
+            speed = 0
+        }, move: {
+            ThreadScrollLogic.jumpToLatest(contentHeight: 3000, viewportHeight: 600, topInset: 0, bottomInset: 0) {
+                check(speed == 0, "stop before moving")
+                y = $0
+                return y
+            }
+        })
+        check(arrived && y == 2400, "first tap reaches the end synchronously")
+        if jump.allowsTakenCancel { jump.cancel() }
+        y += speed
+        check(jump.pending && y == 2400, "old motion cannot pull back")
+        let result = jump.resolve(canSettle: true, contentHeight: 3100, viewportHeight: 644, topInset: 0, bottomInset: 0) {
+            y = $0
+            return y
+        }
+        check(result == .arrived && y == 2456, "follow through dock resize and new content")
+        jump.begin()
+        jump.cancel()
+        check(!jump.pending, "new drag supersedes tap")
+    }
+}
+
+// UIKit may have finished a new flick before its SwiftUI phase is delivered.
 do {
     var jump = ThreadScrollLogic.LatestJump()
-    check(jump.begin(touching: true) == false, "finger on scroll view defers immediate move")
-    check(jump.pending, "deferred tap stays pending until finger lifts or drags")
-    jump.cancel() // .tracking -> .interacting or iOS 17 motion(true)
-    check(!jump.pending, "new drag supersedes deferred tap")
+    jump.begin()
+    check(jump.ignoreDragPhase(dragging: false), "discard a late phase from the cancelled pan")
+    jump.touchBegan()
+    check(!jump.ignoreDragPhase(dragging: false), "a fresh flick takes over even after finger lift")
+    jump.cancel()
+    jump.begin()
+    check(jump.ignoreDragPhase(dragging: false), "a second tap supersedes the previous flick")
+    check(!jump.ignoreDragPhase(dragging: true), "an active indirect pan also takes over")
 }
 
 // Newer fingerless/system upward scroll cancels pending jump; residual fling samples and keyboard settles do not.
 do {
     var jump = ThreadScrollLogic.LatestJump()
-    _ = jump.begin(touching: false)
+    jump.begin()
     let p2400 = ThreadScrollLogic.Place(offset: 2400, height: 3000, viewport: 600, visible: 600)
     let p2200 = ThreadScrollLogic.Place(offset: 2200, height: 3000, viewport: 600, visible: 600)
     let p1300 = ThreadScrollLogic.Place(offset: 1300, height: 3000, viewport: 600, visible: 600)
@@ -366,6 +405,23 @@ do {
 // 11. A scroll with no finger on the list is one over the same content, upwards.
 func place(_ offset: Double, _ height: Double = 3000, viewport: Double = 800, visible: Double = 700) -> ThreadScrollLogic.Place {
     .init(offset: offset, height: height, viewport: viewport, visible: visible)
+}
+do {
+    var cover = place(500)
+    cover.width = 360
+    var pane = place(400)
+    pane.width = 560
+    check(!cover.sameRoom(pane), "opening a pane can change only the width")
+    check(!ThreadScrollLogic.movedUp(pane, from: cover), "width reflow is not a reader scroll")
+    let row = CGRect(x: 0, y: 300, width: 360, height: 800)
+    let wrapped = CGRect(x: 0, y: 200, width: 560, height: 400)
+    let mid = ThreadScrollLogic.ReadingAnchor(id: "reply", width: 360, row: row, visibleTop: 500)
+    check(mid.offset(after: wrapped, width: 560, topInset: 50, end: 900) == 250, "same quarter of reply after unfolding")
+    check(mid.offset(after: wrapped, width: 560, topInset: 50, end: 150) == 150, "clamp to new bottom")
+    check(mid.offset(after: wrapped, width: 360.1, topInset: 50, end: 900) == nil, "ignore subpixel changes")
+    check(mid.offset(after: wrapped, width: 0, topInset: 50, end: 900) == nil, "ignore transient zero width")
+    let gap = ThreadScrollLogic.ReadingAnchor(id: "next", width: 360, row: row, visibleTop: 292)
+    check(gap.offset(after: wrapped, width: 560, topInset: 20, end: 900) == 172, "spacing stays in points")
 }
 check(ThreadScrollLogic.movedUp(place(400), from: place(500)), "a keyboard's scroll up")
 check(!ThreadScrollLogic.movedUp(place(600), from: place(500)), "down is no reason to read on")

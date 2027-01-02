@@ -30,6 +30,9 @@ async fn two(tag: &str, speed: u64) -> Two {
     let dir = crate::plat::tmp::canonical(&format!("{tag}-proj"));
     b.hub.commit(&json!({"$":"ProjectCreated","id":"p1","title":"P","root":dir.to_string_lossy(),"at":1})).await.unwrap();
     b.hub.commit(&json!({"$":"ThreadCreated","id":"t1","project":"p1","title":"T","env":"","branch":"","worktree":"","provider":"claude","model":"","at":2})).await.unwrap();
+    // node_extra starts a bare hub. Binary file.piece calls dispatch directly,
+    // but metadata and message-image requests use the owning hub's RPC table.
+    b.hub.register_rpc(Arc::new(Piece));
     refresh(&b.hub).await;
     // (what `b` shares: without it every request is "not ready")
     let feed = crate::net::feed::Feed::new(); feed.start(&b.hub).await; let _ = sb.feed.set(feed);
@@ -356,4 +359,53 @@ async fn two_large_files_opened_at_once_do_not_mark_a_line_that_is_quick_enough(
     let (x, y, _) = tokio::join!(t.get("a.bin"), t.get("b.bin"), t.go_when_asked(2));
     assert_eq!(later(&t.asked().0), [(4 * MB, MB); 2], "a line that is quick enough is asked for large pieces");
     assert!(x == a && y == b, "the bytes of the files");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resolve_and_fetch_a_link_on_the_owning_machine() {
+    let t = two("far-links", 0).await;
+    let want = t.file("readme.md", 512);
+    t.file(".env", 32);
+    let thread = format!("{}~t1", t.link);
+    let resolve = async |url: &str| {
+        crate::data::link::resolve(&t.a.hub, &json!({"thread":thread,"url":url})).await.unwrap()
+    };
+    for url in [
+        format!("file://{}/readme.md#L4-L8", t.dir.to_string_lossy()),
+        "readme.md:4".into(),
+        format!("backplane://file/{thread}/readme.md#L4"),
+    ] {
+        let result = resolve(&url).await;
+        let mut expected = json!({"kind":"file","thread":thread,"project":"far-links~p1","path":"readme.md","line":4});
+        if url.ends_with("-L8") { expected["endLine"] = json!(8); }
+        assert_eq!(result, expected, "{url}");
+        assert_eq!(t.get(result["path"].as_str().unwrap()).await, want);
+    }
+    for url in ["%2e%2e/readme.md", "file://server/readme.md", ".env", "backplane://file/far-links~t1/%2e%2e/readme.md"] {
+        assert_eq!(resolve(url).await["kind"], "none", "{url}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_render_is_pending_then_served_only_in_the_named_thread() {
+    use crate::files::{imgroutes::snapshot_state, mimg::peer_paths};
+    let t = two("far-render", 0).await;
+    let file = t.dir.join("frame.png");
+    let src = file.to_string_lossy();
+    let text = format!("![pending]({src})");
+    assert_eq!(peer_paths(&text), [src.as_ref()]);
+    assert_eq!(peer_paths(r"![pending](C:\Work\frame.png)"), [r"C:\Work\frame.png"]);
+    t.b.hub.commit(&json!({"$":"ThreadCreated","id":"t2","project":"p1","title":"Other","env":"","branch":"","worktree":"","provider":"claude","model":"","at":3})).await.unwrap();
+    t.b.hub.commit(&json!({"$":"MessagePosted","thread":"t1","msg":"m1","role":"assistant","text":text,"at":crate::hub::now_ms()/1000})).await.unwrap();
+    let fetch = async |entry: &str| snapshot_state(&t.a.hub, None, entry, &src).await;
+    assert!(matches!(fetch("far-render~t1|m1").await, Some(Err(_))));
+    assert!(fetch("far-render~t2|m1").await.is_none());
+    let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01".to_vec();
+    bytes.resize(1_100_000, 0);
+    bytes.extend_from_slice(b"\0\0\0\0IEND\xaeB`\x82");
+    std::fs::write(&file, &bytes).unwrap();
+    let Some(Ok(snap)) = fetch("far-render~t1|m1").await else { panic!("peer render missing") };
+    assert_eq!(snap.thread.as_deref(), Some("far-render~t1"));
+    assert!(std::fs::read(snap.path).unwrap() == bytes);
+    assert!(fetch("far-render~t2|m1").await.is_none());
 }

@@ -433,7 +433,7 @@ impl Session {
 pub fn mac_refusal(macos: bool, mode: &str, desc: &str) -> Option<String> {
     if !macos { return None }
     if mode == "fork" && !desc.is_empty() && proto::load(desc).has_own("kiapi.backplane.embed.SetHostGeometry") { return None }
-    Some(if mode == "fork" { "this Backplane KiCad cannot be shown in the pane on macOS: Update KiCad in Settings, CAD (it needs embed-macos)" } else { "only Backplane KiCad can be shown in the pane on macOS" }.into())
+    Some(if mode == "fork" { "this Backplane KiCad cannot be shown in the pane on macOS: Update KiCad in Settings, Editors (it needs embed-macos)" } else { "only Backplane KiCad can be shown in the pane on macOS" }.into())
 }
 /// `mac_refusal`'s words when this hub's pin would cure it: the update row above the pane offers it (info kicad.update), so the pane
 /// points there, not to Settings. `to`: the pin's version when it can be shown in the pane on macOS.
@@ -651,7 +651,8 @@ const EM_SIM_FRAME: &str = "em-sim-frame";
 /// The solver APIs can be available even when their windows cannot be embedded.
 pub fn frame_refused(kind: &str, caps: &[String]) -> Option<&'static str> {
     match canon_frame(kind) {
-        "SIMULATOR" if !caps.iter().any(|c| c == SIM_FRAME) => Some("this KiCad has no simulation; needs Backplane KiCad bp.13.2"),
+        "SIMULATOR" if !ks::safe_sim(caps) => Some(ks::SIM_REQUIREMENT),
+        "SIMULATOR" if !caps.iter().any(|c| c == SIM_FRAME) => Some("this runtime supports safe SPICE runs but cannot embed the Simulator window (missing sim-frame)"),
         "EM_SIMULATOR" if !caps.iter().any(|c| c == EM_SIM_FRAME) => Some("this KiCad cannot embed the openEMS simulator"),
         "OTHER" => Some("KiCad cannot show an unidentified frame"),
         _ => None,
@@ -666,7 +667,7 @@ static SIM_FRAME_CAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// The selected runtime's capabilities as last read (each attach, warm and restart reads its manifest): what the presenter gates the
 /// rail's Simulation entry on. True when they changed (the views are drawn again).
 pub fn note_runtime(env: &Env) -> bool {
-    SIM_FRAME_CAP.store(env.caps.iter().any(|c| c == SIM_FRAME), std::sync::atomic::Ordering::Relaxed);
+    SIM_FRAME_CAP.store(frame_refused("SIMULATOR", &env.caps).is_none(), std::sync::atomic::Ordering::Relaxed);
     note_runtime_in(runtime_caps_cell(), env)
 }
 /// `note_runtime` on `cell`: the process's one (`runtime_caps_cell`, a hub's) or a test's own. Tests share the process, and every one that
@@ -1169,6 +1170,17 @@ pub fn is_session_live(pro: &str) -> bool {
         .and_then(|e| e.session.as_ref())
         .is_some_and(|s| matches!(s.session, "live" | "starting"))
 }
+pub(crate) fn any_unsaved() -> bool {
+    // An edit notification can arrive before the next frame snapshot.
+    let live = {
+        let r = rt().lock().unwrap();
+        if r.unsaved.values().any(|docs| !docs.is_empty()) { return true }
+        r.unsaved.keys().cloned().collect::<Vec<_>>()
+    };
+    let edits = unsaved().lock().unwrap();
+    live.iter().any(|k| edits.get(k).is_some_and(|u| u.modified))
+}
+
 /// Documents with unsaved in-memory edits in a live embedded KiCad session (plus agent-unsaved docs).
 pub fn unsaved_docs_for(pro: &str) -> Vec<String> {
     let k = norm_pro_key(pro);
@@ -1711,6 +1723,14 @@ pub fn gui_route(pro: &str) -> Option<GuiRoute> {
     })
 }
 
+/// Why an agent may not write `pro`'s files although no editor of it is known: one may be open that cannot be asked about unsaved edits.
+pub fn cannot_ask(pro: &str) -> Option<String> {
+    if pro.is_empty() || gui_route(pro).is_some() { None } else { super::blood::cannot_ask(pro) }
+}
+
+#[cfg(all(test, unix))]
+pub fn editor_socket_for_test(pro: &str) -> Option<PathBuf> { super::blood::socket_for_test(pro) }
+
 /// If the project's GUI KiCad process has already exited before the actor recorded it, notify the embed actor at once.
 pub fn check_exited(pro: &str) {
     if let Some(r) = gui_route(pro) {
@@ -1824,7 +1844,7 @@ pub(crate) async fn save_continue_open_docs(gui: &GuiRoute) -> Result<Vec<String
         }
         let docs = open["message"]["documents"].as_array().cloned().unwrap_or_default();
         for doc in &docs {
-            // KiCad Blood's save of the root writes its changed sheets too
+            // Backplane-eCAD's save of the root writes its changed sheets too
             let is_mod = blood || super::savegate::modified_result(gui, doc).await
                 .map_err(|e| format!("GetDocumentModifiedState ({kind}) failed (fail-closed): {e}"))?;
             if is_mod {
@@ -2180,7 +2200,18 @@ async fn send_gui_raw(route: &GuiRoute, ty: &str, msg: Value, client: &str, time
         Err(_) => json!({"ok":false,"error":format!("KiCad did not answer in {} s", timeout_ms as f64 / 1000.0),"why":"timeout"}),
     }
 }
+/// `libguard::place_refused` for the open editor. The route of a Backplane-eCAD does not carry what its server can do, so the server is asked
+/// before such a command is refused; no answer refuses it.
+pub(super) async fn place_refused(route: &GuiRoute, ty: &str, msg: &Value) -> Option<String> {
+    super::libguard::place_refused(route.mode == "blood", &route.caps, ty, msg)?;
+    let got = send_gui_raw(route, "kiapi.backplane.GetCapabilities", json!({}), "", 10_000).await;
+    let caps: Vec<String> = got["message"]["capabilities"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(String::from)).collect();
+    super::libguard::place_refused(true, &caps, ty, msg)
+}
 async fn gui_call_in(route: &GuiRoute, ty: &str, msg: Value, client: &str, patient: Option<Duration>) -> Value {
+    // (a caller that knows the file has asked already, ipc.rs; here the message alone says whether it is the board)
+    if let Some(why) = super::deeplayers::ipc_refused(route.mode == "blood", &route.caps, &route.pro, "", ty, &msg) { return json!({"ok": false, "error": why}) }
+    if let Some(why) = place_refused(route, ty, &msg).await { return json!({"ok": false, "error": why}) }
     // every request but the checks' own is counted, so an in-editor check never starts while another client waits (kicad/checkrun.rs)
     // a named client's (an agent, the person's edit from a panel or a phone) also holds checks a moment after it ends; the hub's own
     // unnamed reads (the live BOM's poll, every second) only while in flight
@@ -2475,7 +2506,7 @@ fn short_sock_dir(home: &Path, digest: &str, gen: u64) -> PathBuf {
 }
 
 fn kicad_gui_bin(cli: &str) -> Result<PathBuf, String> {
-    if cli.is_empty() { return Err("KiCad was not found: set its path in Settings > CAD".into()) }
+    if cli.is_empty() { return Err("KiCad was not found: set its path in Settings > Editors".into()) }
     if let Some(b) = open::program(cli, "kicad") { return Ok(b) }
     // the pane knows this one by its first words (kicad_pane.rs `no_windows`)
     if super::blood::is_cli(cli) { return Err("KiCad has no windows of its own in the installed package".into()) }
@@ -3915,8 +3946,14 @@ impl Actor {
                 }
                 let Some(s) = self.sessions.get_mut(&pro) else { return };
                 // A rejected ShowFrame would leave the pane waiting on a hidden window.
-                if let Some(why) = frame_refused(&kind, &s.caps).or_else(|| show_not_followed(by_actor, &actor, editor, canon_frame(&kind) != s.active, shows_held(&pro))) {
+                let ignored = show_not_followed(by_actor, &actor, editor, canon_frame(&kind) != s.active, shows_held(&pro));
+                if let Some(why) = frame_refused(&kind, &s.caps).or(ignored) {
                     eprintln!("kicad embed: {pro}: KiCad asked to show {kind} ({why}, actor {actor:?}): not followed");
+                    if ignored.is_none() && canon_frame(&kind) == "SIMULATOR" {
+                        *s = s.clone().notice(json!({"kind":"simulation_unavailable", "frame":"SIMULATOR", "error":true, "title":why}));
+                        let snap = s.clone();
+                        self.publish(&snap, None);
+                    }
                     let _ = self.me.send(Msg::ForkSync { pro, gen });
                     return;
                 }
@@ -4210,7 +4247,7 @@ impl Actor {
     }
 }
 
-/// One request to an editor's socket that has no session here: KiCad Blood's, in a Desktop (blood_events.rs).
+/// One request to an editor's socket that has no session here: Backplane-eCAD's, in a Desktop (blood_events.rs).
 pub(super) async fn ask_socket(sock: &str, desc: &str, ty: &str, msg: Value, timeout: u64) -> Value {
     let Some(me) = ACTOR_TX.get().and_then(|t| t.lock().ok()?.clone()) else { return json!({"ok": false, "error": "embed actor stopped"}) };
     raw_on(&me, sock, desc, ty, msg, timeout).await
@@ -4388,6 +4425,27 @@ pub fn first_show_outcome(active: &str, ms: u64, r: &Result<Option<Vec<Frame>>, 
 /// (a frame shown only by the client's ShowWindowAsync kept its canvas unpainted, so the hub's ShowFrame switches it there) and so does
 /// macOS (not local-map: KiCad places its own frames). Pure.
 pub fn hides_others(local_map: bool, windows: bool, macos: bool) -> bool { !(local_map && !windows && !macos) }
+/// The editors of each project that the client has in windows of their own (`editor.kicad.apart`), beside the one in its pane.
+fn aparts() -> &'static std::sync::Mutex<HashMap<String, Vec<String>>> {
+    static A: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Vec<String>>>> = std::sync::OnceLock::new();
+    A.get_or_init(Default::default)
+}
+fn set_apart(pro: &str, frames: &Value) {
+    let kinds: Vec<String> = frames.as_array().into_iter().flatten().filter_map(|f| f.as_str()).map(canon_frame).map(String::from).collect();
+    let mut all = aparts().lock().unwrap();
+    if kinds.is_empty() { all.remove(pro); } else { all.insert(pro.to_string(), kinds); }
+}
+fn apart_of(sock: &str) -> Vec<String> {
+    let all = aparts().lock().unwrap().clone();
+    all.into_iter().find(|(pro, _)| gui_route(pro).is_some_and(|g| g.sock == sock)).map(|(_, kinds)| kinds).unwrap_or_default()
+}
+/// The frames to hide as `target` is shown: the others of the client's pane. An editor in a window of its own stays on screen, and its own
+/// show hides nothing. Pure.
+pub fn to_hide(frames: &[Frame], target_win: Option<u64>, target_kind: &str, apart: &[String]) -> Vec<u64> {
+    let out = |kind: &str| apart.iter().any(|a| a == kind);
+    if out(target_kind) { return Vec::new() }
+    frames.iter().filter(|f| f.shown && f.xid > 0 && !out(&f.kind) && match target_win { Some(w) => f.xid != w, None => f.kind != target_kind }).map(|f| f.xid).collect()
+}
 pub fn inline_switch_frames(msg: &Value, need_hide: bool) -> Option<Vec<Frame>> {
     if need_hide { return None }
     let frames = parse_frames_array(&msg["frames"]);
@@ -4430,10 +4488,7 @@ async fn switch_fork_frame_n(
     let gf = raw_on(me, sock, desc, "kiapi.backplane.embed.GetFrames", json!({}), 10000).await;
     if !gf["ok"].as_bool().unwrap_or(false) { return Ok(None) }
     let (mut holder, mut events_sock, mut frames) = parse_get_frames(&gf["message"]);
-    let others: Vec<u64> = if !need_hide { Vec::new() } else { frames.iter()
-        .filter(|f| f.shown && f.xid > 0 && match target_win { Some(w) => f.xid != w, None => f.kind != target_kind })
-        .map(|f| f.xid)
-        .collect() };
+    let others: Vec<u64> = if need_hide { to_hide(&frames, target_win, target_kind, &apart_of(sock)) } else { Vec::new() };
     if !others.is_empty() {
         for win in others {
             let hr = raw_gated(me, sock, desc, "kiapi.backplane.embed.HideFrame", json!({ "window": win }), 5000, "", seq).await;
@@ -5236,6 +5291,7 @@ const METHODS: &[&str] = &[
     "editor.kicad.show",
     "editor.kicad.detach",
     "editor.kicad.leave",
+    "editor.kicad.apart",
     "editor.kicad.close",
     "editor.kicad.restart",
     "editor.kicad.frames",
@@ -5455,6 +5511,11 @@ impl RpcHandler for EmbedRpc {
                 let _ = actor_tx.send(Msg::LockAnswer { pro: resolved.pro, open });
                 return ok_reply(id, json!({}))
             }
+            if method == "editor.kicad.apart" {
+                set_apart(&resolved.pro, &p["frames"]);
+                return ok_reply(id, json!({}))
+            }
+            if method == "editor.kicad.attach" { set_apart(&resolved.pro, &p["apart"]); }
             if method == "editor.kicad.chose" {
                 let Some(frame) = p["frame"].as_str().filter(|f| !f.is_empty()) else { return err_reply(id, "frame is the frame the person chose") };
                 let _ = actor_tx.send(Msg::PersonChose { pro: resolved.pro, frame: frame.to_string() });
@@ -5601,6 +5662,41 @@ pub fn register_stand_in_route(pro: &str) -> (StandInRouteGuard, mpsc::Unbounded
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn simulator_refusal_is_visible_for_a_persons_request_only() {
+        let (mut a, home) = test_actor().await;
+        let pro = home.join("circuit.kicad_pro").to_string_lossy().into_owned();
+        let mut s = Session::new(&pro, "", "fork", "SCH", 1, 0).ready("", "", 0);
+        s.caps = vec!["sim-frame".into(), "sim-run".into(), "embed-request-actor".into()];
+        a.sessions.insert(pro.clone(), s);
+        let show = |actor: &str| Msg::ForkShowRequested { pro: pro.clone(), gen: 1, kind: "SIMULATOR".into(),
+            item: String::new(), editor: false, actor: actor.into() };
+        a.handle(show("agent"));
+        assert!(a.sessions[&pro].notices.is_empty());
+        a.handle(show(""));
+        assert_eq!(a.sessions[&pro].notices[0]["title"], ks::SIM_REQUIREMENT);
+        assert_eq!(a.sessions[&pro].active, "SCH");
+    }
+
+    #[test] fn simulator_frame_requires_safe_simulation_and_an_embeddable_window() {
+        let old = ["sim-frame".into(), "sim-run".into()];
+        assert_eq!(frame_refused("FK_SIMULATOR", &old), Some(ks::SIM_REQUIREMENT));
+        assert_eq!(frame_refused("SCH", &old), None);
+        let mut safe = vec!["sim-run".into(), "sim-safe-deck".into()];
+        assert!(frame_refused("SIMULATOR", &safe).unwrap().contains("sim-frame"));
+        safe.push("sim-frame".into());
+        assert_eq!(frame_refused("SIMULATOR", &safe), None);
+    }
+    #[test] fn an_editor_in_its_own_window_is_never_hidden() {
+        let fr = |kind: &str, xid: u64, shown: bool| super::Frame { kind: kind.into(), doc: String::new(), title: String::new(), modified: false, shown, realized: true, xid, min_w: 0, min_h: 0 };
+        let all = [fr("SCH", 1, true), fr("PCB", 2, true), fr("3D", 3, true), fr("CVPCB", 4, false)];
+        let out = |kinds: &[&str]| kinds.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        assert_eq!(super::to_hide(&all, Some(2), "PCB", &[]), [1, 3]);
+        assert_eq!(super::to_hide(&all, None, "PCB", &[]), [1, 3], "a frame with no window yet goes by its kind");
+        assert_eq!(super::to_hide(&all, Some(2), "PCB", &out(&["SCH"])), [3], "the schematic stays in its own window");
+        assert!(super::to_hide(&all, Some(1), "SCH", &out(&["SCH"])).is_empty(), "and its show hides nothing in the project's pane");
+        assert!(super::to_hide(&all, Some(2), "PCB", &out(&["SCH", "PCB"])).is_empty());
+    }
     #[cfg(unix)]
     #[test] fn a_restart_sweep_removes_only_this_hosts_unheld_locks() {
         use std::os::unix::io::AsRawFd;
@@ -6624,6 +6720,15 @@ mod unsaved_tests {
         // a co-editing KiCad's attributed edit of the person's counts on its own
         assert!(!a.person_edited().refuse_save("d").is_empty() && clean.person_edited().modified);
     }
+    #[test] fn update_sees_an_edit_before_the_next_frame_snapshot() {
+        let pro = "/p/update-edit.kicad_pro";
+        let key = super::norm_pro_key(pro);
+        super::rt().lock().unwrap().unsaved.insert(key.clone(), vec![]);
+        super::note_person_edited(pro);
+        assert!(super::any_unsaved());
+        super::clear_unsaved(pro);
+        super::rt().lock().unwrap().unsaved.remove(&key);
+    }
     #[test] fn stale_frame_snapshot_after_person_edit_preserves_unsaved_and_refuses_file_edit() {
         let pro = "/p/race-guard.kicad_pro";
         let pcb = "/p/race-guard.kicad_pcb";
@@ -6720,6 +6825,30 @@ mod geom_guard_tests {
         assert_eq!(sanitize_host_geometry_params(&json!({"y": 50, "width": 1200, "height": 800, "visible": true, "raise": true})), (0, 0, 0, 0, false, false, true));
         assert_eq!(sanitize_host_geometry_params(&json!({"x": 100, "y": 50, "width": 1200, "height": 800, "visible": "yes", "raise": true})), (0, 0, 0, 0, false, false, true));
         assert_eq!(sanitize_host_geometry_params(&json!({"x": 100, "y": 50, "width": 1200, "height": 800, "visible": true, "raise": "yes"})), (0, 0, 0, 0, false, false, true));
+    }
+
+    /// The open Backplane-eCAD is asked what it can do before a part is refused; another KiCad is asked nothing.
+    #[tokio::test]
+    async fn the_open_editor_places_parts_once_its_server_says_it_can() {
+        use super::{gui_call, mock_gui_route_for_test};
+        use serde_json::Value;
+        use std::sync::Mutex;
+        let sent = |mode: &'static str, answer: Value| async move {
+            let asked = std::sync::Arc::new(Mutex::new(vec![])); let log = asked.clone();
+            let mut route = mock_gui_route_for_test("/p/a.kicad_pro", move |ty, _, reply| {
+                let caps = ty.ends_with("GetCapabilities"); log.lock().unwrap().push(ty);
+                let _ = reply.send(if caps { answer.clone() } else { json!({"ok": true, "message": {}}) });
+            });
+            route.mode = mode.into();
+            let o = gui_call(&route, "kiapi.board.commands.PlaceFootprintFromLibrary", json!({})).await;
+            let names: Vec<String> = asked.lock().unwrap().iter().map(|t| t.rsplit('.').next().unwrap().to_string()).collect();
+            (o["ok"] == true, names.join(" "))
+        };
+        let lists = |c: &str| json!({"ok": true, "message": {"capabilities": ["library-authoring", c]}});
+        assert_eq!(sent("blood", lists("footprint-place-from-library")).await, (true, "GetCapabilities PlaceFootprintFromLibrary".into()));
+        assert_eq!(sent("blood", lists("other")).await, (false, "GetCapabilities".into()));
+        assert_eq!(sent("blood", json!({"ok": false, "error": "busy"})).await, (false, "GetCapabilities".into()));
+        assert_eq!(sent("fork", json!(null)).await, (true, "PlaceFootprintFromLibrary".into()));
     }
 
     #[test]

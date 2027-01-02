@@ -1,15 +1,18 @@
 //! events.jsonl, format unchanged: one JSON change per line. Whole lines only; a torn tail
 //! (bytes after the last newline) is never a line and is closed off with a newline before the
 //! next write, as hub does (evlog.js "tail's fix"). A write is fsync'd before it is
-//! acknowledged. Older prefixes may be rotated into seekable multi-frame zstd segments under
+//! acknowledged: the log itself, or, where the hub was asked to, its bytes in the journal beside it (`journal.rs`). Older prefixes may be rotated into seekable multi-frame zstd segments under
 //! `events-archive/` (`archive.rs`) while keeping global 0-based line indices invariant.
 #[path = "archive.rs"]
 pub mod archive;
+#[path = "journal.rs"]
+pub mod journal;
 
 pub use archive::{ArchiveStats, CompactConfig, CompactReport};
 
 use anyhow::{Context, Result};
 use serde::de::IgnoredAny;
+use crate::plat::fs::{OpenOptionsExt, DirBuilderExt};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use crate::plat::fs::FileExt;
@@ -54,18 +57,17 @@ fn note_bad(log: &Path, at: u64, body: &[u8]) {
     let Some(q) = quarantine_dir(log) else { return };
     let f = q.join("bad-lines.jsonl");
     if std::fs::read_to_string(&f).unwrap_or_default().contains(&format!("\"offset\":{at},")) { return }
-    let _ = std::fs::create_dir_all(&q);
+    let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&q);
     let head: String = String::from_utf8_lossy(&body[..body.len().min(4096)]).into_owned();
-    if let Ok(mut w) = OpenOptions::new().create(true).append(true).open(&f) { let _ = writeln!(w, "{}", serde_json::json!({"offset": at, "len": body.len(), "head": head})); }
+    if let Ok(mut w) = OpenOptions::new().mode(0o600).create(true).append(true).open(&f) { let _ = writeln!(w, "{}", serde_json::json!({"offset": at, "len": body.len(), "head": head})); }
     eprintln!("store: a line at byte {at} of the log is not JSON: skipped, noted in quarantine/bad-lines.jsonl");
 }
 
 /// The whole lines of the hot log from byte `size` on (`bad` were found before it), and the bytes after its last newline. `note`: write a line that is not JSON down.
 struct Scan { tail: Vec<Span>, size: u64, torn: usize, bad: usize }
-fn scan(path: &Path, mut f: File, mut size: u64, mut bad: usize, note: bool) -> Result<Scan> {
+fn scan(path: &Path, hot: &journal::Hot, mut size: u64, mut bad: usize, note: bool) -> Result<Scan> {
     let (mut tail, mut torn) = (Vec::new(), 0usize);
-    { use std::io::Seek; f.seek(std::io::SeekFrom::Start(size))?; }
-    let mut r = BufReader::with_capacity(1 << 20, f);
+    let mut r = BufReader::with_capacity(1 << 20, hot.from(size)?);
     let mut buf = Vec::new();
     loop {
         buf.clear();
@@ -127,12 +129,107 @@ impl Span {
 }
 const _: () = assert!(std::mem::size_of::<Span>() == 12);
 
+const TAIL_CHUNK: usize = 4096;
+
+/// Chunked append-only storage for hot-log `Span`s so `Store::append_many` never triggers a
+/// large power-of-2 `Vec` reallocation + memcpy under `store.idx.write`.
+/// Invariant: every chunk before the last has exact length `TAIL_CHUNK` (48 KiB), so random
+/// access is O(1) via `chunks[i / TAIL_CHUNK][i % TAIL_CHUNK]`.
+#[derive(Clone, Default)]
+struct TailSpans {
+    chunks: Vec<Vec<Span>>,
+    len: usize,
+}
+
+impl TailSpans {
+    #[inline]
+    fn len(&self) -> usize { self.len }
+    #[inline]
+    #[allow(dead_code)]
+    fn is_empty(&self) -> bool { self.len == 0 }
+    #[inline]
+    fn get(&self, i: usize) -> Option<Span> {
+        if i >= self.len { return None; }
+        Some(self.chunks[i / TAIL_CHUNK][i % TAIL_CHUNK])
+    }
+    #[inline]
+    fn push(&mut self, s: Span) {
+        if self.chunks.last().map_or(true, |c| c.len() == TAIL_CHUNK) {
+            self.chunks.push(Vec::with_capacity(TAIL_CHUNK));
+        }
+        self.chunks.last_mut().unwrap().push(s);
+        self.len += 1;
+    }
+    fn extend_from_iter(&mut self, iter: impl IntoIterator<Item = Span>) {
+        for s in iter {
+            self.push(s);
+        }
+    }
+    fn clear(&mut self) {
+        self.chunks.clear();
+        self.len = 0;
+    }
+    fn push_range(&self, a: usize, b: usize, out: &mut Vec<(u64, u32)>) {
+        let b = b.min(self.len);
+        if a >= b { return; }
+        out.reserve(b - a);
+        let mut cur = a;
+        while cur < b {
+            let ci = cur / TAIL_CHUNK;
+            let off = cur % TAIL_CHUNK;
+            let chunk = &self.chunks[ci];
+            let take = (b - cur).min(chunk.len() - off);
+            out.extend(chunk[off..off + take].iter().copied().map(Span::pair));
+            cur += take;
+        }
+    }
+    fn iter(&self) -> impl Iterator<Item = Span> + '_ {
+        self.chunks.iter().flat_map(|c| c.iter().copied())
+    }
+    /// Drop the first `n` spans (used by `save_index` after promoting a prefix to `DiskIdx`).
+    fn drain_prefix(&mut self, n: usize) {
+        let consumed = n.min(self.len);
+        if consumed == 0 { return; }
+        if consumed == self.len {
+            self.clear();
+            return;
+        }
+        let mut next = TailSpans::default();
+        let mut cur = consumed;
+        while cur < self.len {
+            let ci = cur / TAIL_CHUNK;
+            let off = cur % TAIL_CHUNK;
+            let chunk = &self.chunks[ci];
+            let take = (self.len - cur).min(chunk.len() - off);
+            for &s in &chunk[off..off + take] {
+                next.push(s);
+            }
+            cur += take;
+        }
+        *self = next;
+    }
+}
+
+impl FromIterator<Span> for TailSpans {
+    fn from_iter<T: IntoIterator<Item = Span>>(iter: T) -> Self {
+        let mut out = Self::default();
+        out.extend_from_iter(iter);
+        out
+    }
+}
+
+impl From<Vec<Span>> for TailSpans {
+    fn from(v: Vec<Span>) -> Self {
+        v.into_iter().collect()
+    }
+}
+
 struct IdxStore {
     gen: u64,
     archive: Arc<archive::Archive>,
-    hot_read: Option<Arc<File>>,
+    hot_read: Option<Arc<journal::Hot>>,
     disk: Option<Arc<DiskIdx>>,
-    tail: Vec<Span>,
+    tail: TailSpans,
     // Readers following commits repeatedly ask for the same few lines. Keep a
     // contiguous suffix by global line number, independent of hot-log rotation.
     recent: std::collections::VecDeque<Arc<str>>,
@@ -145,7 +242,7 @@ impl IdxStore {
     fn len(&self) -> usize { self.archived_lines() + self.hot_len() }
     fn hot_get(&self, i: usize) -> Option<(u64, u32)> {
         let dlines = self.disk.as_ref().map_or(0, |d| d.lines);
-        if i < dlines { self.disk.as_ref()?.get(i).ok() } else { self.tail.get(i - dlines).copied().map(Span::pair) }
+        if i < dlines { self.disk.as_ref()?.get(i).ok() } else { self.tail.get(i - dlines).map(Span::pair) }
     }
     fn hot_range(&self, a: usize, b: usize) -> Option<Vec<(u64, u32)>> {
         let total = self.hot_len();
@@ -157,7 +254,7 @@ impl IdxStore {
             self.disk.as_ref()?.get_range(a, b.min(dlines), &mut out).ok()?;
         }
         if b > dlines {
-            out.extend(self.tail[a.saturating_sub(dlines)..b - dlines].iter().copied().map(Span::pair));
+            self.tail.push_range(a.saturating_sub(dlines), b - dlines, &mut out);
         }
         Some(out)
     }
@@ -173,6 +270,13 @@ struct Inner {
     held: std::sync::RwLock<std::collections::HashSet<usize>>,
     /// Opened by `open_read_only`: nothing here writes, and this says whether what was read still stands.
     only: Option<Seen>,
+    flush: journal::Flush,
+    bell: Arc<Bell>,
+    /// That there is no journal was said.
+    said: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    faults: Arc<Faults>,
+    opened: std::time::Instant,
     rows: std::sync::Mutex<RowCache>,
     att: std::sync::Mutex<AttachCache>,
     #[cfg(test)]
@@ -180,6 +284,146 @@ struct Inner {
     /// lines `range` was asked for (clamped)
     #[cfg(test)]
     range_lines: std::sync::atomic::AtomicUsize,
+}
+
+impl Inner {
+    /// The log on the disk through its last acknowledged line.
+    fn flush_log(&self, w: &mut W) -> std::io::Result<()> {
+        // closed only inside a cutover, which synced the log it swapped in
+        let Some(file) = &w.file else { return Ok(()) };
+        let r = self.flush.to(file, self.flush.gen(), w.size, false, #[cfg(test)] &self.faults);
+        if r.is_err() { self.owe(w); }
+        r
+    }
+    /// After a sync of the log that failed: the kernel may have dropped what it could not write. Those lines are read from memory from here on and written again before anything else is (`pay`).
+    fn owe(&self, w: &mut W) {
+        if !self.flush.lost() || !matches!(w.journal, Jrn::Live(_) | Jrn::Retire(_)) { return }
+        let (Jrn::Live(j) | Jrn::Retire(j)) = std::mem::replace(&mut w.journal, Jrn::Off) else { return };
+        let blocks = j.blocks();
+        match j.owe(self.flush.synced().min(w.size), w.size) {
+            Ok(d) => {
+                self.show(d.over());
+                w.journal = Jrn::Owes(d); w.debts += 1;
+                w.want = Some((blocks, journal::WARM)); // a new one once this is over
+            }
+            Err((j, e)) => { eprintln!("store: the log could not be synced, nor its journal read, and no commit is taken until both can be: {e}"); w.journal = Jrn::Retire(j); }
+        }
+    }
+    /// What the disk owes: on it, and the journal gone. Until that succeeds nothing is written to the log.
+    fn pay(&self, w: &mut W) -> Result<()> {
+        self.owe(w);
+        if !matches!(w.journal, Jrn::Owes(_)) { return Ok(()) }
+        if w.rollback { w.cut_back()?; w.rollback = false; }
+        if let Jrn::Owes(d) = &w.journal { d.pay(&self.path)?; }
+        w.journal = Jrn::Off; self.flush.moved(w.size); self.show(None);
+        Ok(())
+    }
+    /// What readers see over the log's file from now on.
+    fn show(&self, over: Option<Arc<journal::Over>>) {
+        let mut idx = prof_lock!("store.idx.write", self.idx.write().unwrap_or_else(|e| e.into_inner()));
+        if let Some(h) = &mut idx.hot_read { *h = Arc::new(h.with(over)); }
+    }
+    /// The blocks are written beside the commits; only the change over holds them up.
+    fn start_journal(&self) {
+        let (blocks, log, size, cuts) = {
+            let w = self.w.lock().unwrap_or_else(|e| e.into_inner());
+            let (Some((blocks, 0)), Jrn::Off, Some(Ok(log))) = (w.want, &w.journal, w.file.as_ref().map(File::try_clone)) else { return };
+            (blocks, log, w.size, w.cuts)
+        };
+        let made = journal::reserve(&log, size, journal::reach(blocks)).and_then(|_| journal::Journal::create(&self.path, blocks));
+        let mut w = self.w.lock().unwrap_or_else(|e| e.into_inner());
+        let wanted = w.want.take().is_some();
+        let r = made.and_then(|j| {
+            #[cfg(test)]
+            let j = { let mut j = j; j.fail = self.faults.clone(); j };
+            // It starts from a log that is on the disk whole, its name included.
+            let ready = match &w.file { Some(f) if wanted && w.resume.is_none() && !w.rollback => f.sync_all().and_then(|_| journal::sync_home(&self.path)), _ => Err(std::io::Error::other("the log is closed or cannot be written")) };
+            if let Err(e) = ready { j.remove(&self.path)?; return Err(e) }
+            self.flush.moved(w.size); w.journal = Jrn::Live(j);
+            if w.cuts == cuts { w.reserved = size + journal::reach(blocks); }
+            Ok(())
+        });
+        if let (Err(e), true) = (r, wanted) {
+            if !self.said.swap(true, std::sync::atomic::Ordering::Relaxed) { eprintln!("store: no journal beside the log ({e}): each commit syncs the log itself"); }
+            w.want = Some((blocks, journal::WARM)); // and asked again later: a disk does not stay full
+        }
+    }
+    /// From the thread behind the commits: they wait only while the handle is taken, not for the sync.
+    fn flush_behind(&self) -> Result<()> {
+        { let mut w = prof_lock!("store.write", self.w.lock().unwrap_or_else(|e| e.into_inner())); self.pay(&mut w)?; }
+        self.start_journal();
+        let (file, gen, size, more, cuts) = {
+            let w = prof_lock!("store.write", self.w.lock().unwrap_or_else(|e| e.into_inner()));
+            let (Jrn::Live(j), Some(file)) = (&w.journal, &w.file) else { return Ok(()) };
+            let reach = journal::reach(j.blocks());
+            (file.try_clone()?, self.flush.gen(), w.size, (w.reserved < w.size + reach / 2).then_some(reach), w.cuts)
+        };
+        // Without room for them past its end, commits sync the log itself (`make_durable`).
+        let more = more.filter(|n| match journal::reserve(&file, size, *n) {
+            Ok(()) => true,
+            Err(e) => { if !self.said.swap(true, std::sync::atomic::Ordering::Relaxed) { eprintln!("store: no room kept for the log ({e}): each commit syncs the log itself until there is"); } false }
+        });
+        let r = self.flush.to(&file, gen, size, more.is_some(), #[cfg(test)] &self.faults);
+        let mut w = prof_lock!("store.write", self.w.lock().unwrap_or_else(|e| e.into_inner()));
+        if r.is_err() { self.owe(&mut w); }
+        r?;
+        if let (Some(n), true) = (more, w.cuts == cuts) { w.reserved = size + n; }
+        Ok(())
+    }
+    /// No journal from here on: the log synced whole, then the file gone. Until that succeeds it stays, and nothing is written to the log.
+    fn retire(&self, w: &mut W) -> Result<()> {
+        if matches!(w.journal, Jrn::Off) { return Ok(()) }
+        if matches!(w.journal, Jrn::Owes(_)) { return self.pay(w) }
+        self.flush_log(w)?;
+        if let Jrn::Live(j) | Jrn::Retire(j) = std::mem::replace(&mut w.journal, Jrn::Off) {
+            if let Err(e) = j.remove(&self.path) { w.journal = Jrn::Retire(j); return Err(e.into()) }
+        }
+        Ok(())
+    }
+    /// Before the log's offsets change: nothing in the journal may speak of the old ones.
+    fn empty_journal(&self, w: &mut W) -> Result<()> {
+        if let Jrn::Live(_) = &w.journal {
+            self.flush_log(w)?;
+            if let Jrn::Live(j) = &mut w.journal { if j.reset().is_ok() { return Ok(()) } }
+        }
+        self.retire(w)
+    }
+    /// `buf`, just written to the end of the log, durable.
+    fn make_durable(&self, w: &mut W, buf: &[u8]) -> std::io::Result<()> {
+        let W { journal, file, size, want, reserved, .. } = w;
+        let file = file.as_ref().ok_or_else(|| std::io::Error::other("store write handle closed"))?;
+        let Jrn::Live(j) = journal else {
+            file.sync_data()?;
+            if let Some((_, left @ 1..)) = want { *left -= 1; if *left == 0 { self.bell.ring(true); } }
+            return Ok(());
+        };
+        let end = *size + buf.len() as u64;
+        // The journal alone may have it only when the log has the blocks for it: then it can be put back whatever else fills the disk.
+        let put = if end <= *reserved && !self.flush.lost() { j.put(file, *size, buf, self.flush.synced()) } else { self.bell.ring(false); Ok(false) };
+        let broken = match put {
+            Ok(true) => { self.bell.ring(j.half_full()); return Ok(()) }
+            Ok(false) => None, // no room, or too big for it
+            Err(e) => Some(e),
+        };
+        self.flush.to(file, self.flush.gen(), end, false, #[cfg(test)] &self.faults)?;
+        if let Some(e) = broken {
+            eprintln!("store: the log's journal failed ({e}): from now on each commit syncs the log itself");
+            if let Jrn::Live(j) = std::mem::replace(journal, Jrn::Off) { *journal = Jrn::Retire(j); }
+        }
+        Ok(())
+    }
+    /// The blocks past the log's end given back.
+    fn unreserve(&self, w: &mut W) {
+        let Some(f) = &w.file else { return };
+        if w.reserved > 0 && !w.rollback && f.metadata().is_ok_and(|m| m.len() == w.size) { let _ = truncate_append(f, w.size); w.reserved = 0; w.cuts += 1; }
+    }
+}
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.bell.stop();
+        let Ok(mut w) = self.w.lock().map(|mut w| std::mem::replace(&mut *w, W::new(None, 0))) else { return };
+        if self.retire(&mut w).is_ok() { self.unreserve(&mut w); }
+    }
 }
 
 /// Two-generation bounded cache of parsed `model::Row`s keyed by `(1-based seq, cut)`.
@@ -217,13 +461,106 @@ pub fn progress(part: Option<&str>) -> u64 {
 }
 /// (`BACKPLANE_FAULT=panic-line:<text>`, for test/guard/faults.sh: a fold panics on a line holding the text.)
 fn fault_line() -> Option<&'static str> { static F: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new(); F.get_or_init(|| std::env::var("BACKPLANE_FAULT").ok().and_then(|v| v.strip_prefix("panic-line:").map(str::to_string))).as_deref() }
-struct W { file: Option<File>, size: u64, torn: bool, hot_bad: usize }
+#[derive(Debug)]
+pub struct ArchiveAccess;
+impl std::fmt::Display for ArchiveAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("opening history archive") }
+}
+
+// After the hot swap the old offsets can never be used with a newly opened file.
+enum Resume { Manifest, Marker, Handles }
+struct W { resume: Option<Resume>, file: Option<File>, size: u64, torn: bool, rollback: bool, hot_bad: usize, journal: Jrn, want: Option<(u64, u64)>, reserved: u64, cuts: u64, debts: u64 }
+/// `W::want`: the size of the journal to make and the commits still to come before that; none when there will be none.
+/// `W::reserved`: through here the log has its blocks on the disk, whatever its length. `cuts`: how often they were given back (a cut, another file). `debts`: how often a sync of the log failed.
+/// `Retire`: its file may hold a record that was not acknowledged, so it must be gone before the next write to the log.
+/// `Owes`: the log lacks lines only this has, and the disk does not take them yet. They are read from memory, no commit is taken, and it is tried again by the thread behind, and before a commit.
+enum Jrn { Off, Live(journal::Journal), Retire(journal::Journal), Owes(journal::Debt) }
+
+/// Wakes the thread that syncs the log behind the journal.
+#[derive(Default)]
+struct Bell { m: std::sync::Mutex<Rung>, cv: std::sync::Condvar }
+#[derive(Default)]
+struct Rung { work: bool, now: bool, stop: bool }
+impl Bell {
+    fn ring(&self, now: bool) {
+        let mut r = self.m.lock().unwrap_or_else(|e| e.into_inner());
+        if !r.work || now && !r.now { r.work = true; r.now |= now; self.cv.notify_all(); }
+    }
+    fn stop(&self) { self.m.lock().unwrap_or_else(|e| e.into_inner()).stop = true; self.cv.notify_all(); }
+    /// A commit waits for its sync of the log `FLUSH_AFTER` at most, less when the journal fills. False: the store is gone.
+    fn wait(&self) -> bool {
+        let r = self.m.lock().unwrap_or_else(|e| e.into_inner());
+        let r = self.cv.wait_while(r, |r| !r.work && !r.stop).unwrap_or_else(|e| e.into_inner());
+        let (mut r, _) = self.cv.wait_timeout_while(r, journal::FLUSH_AFTER, |r| !r.now && !r.stop).unwrap_or_else(|e| e.into_inner());
+        (r.work, r.now) = (false, false);
+        !r.stop
+    }
+}
+
+/// Disk errors on demand: each bit fails that step until it is cleared.
+#[cfg(test)]
+#[derive(Default)]
+struct Faults(std::sync::atomic::AtomicU8);
+#[cfg(test)]
+impl Faults {
+    const JOURNAL: u8 = 1;
+    const LOG: u8 = 2;
+    const REMOVE: u8 = 4;
+    fn set(&self, bits: u8) { self.0.store(bits, std::sync::atomic::Ordering::SeqCst) }
+    fn hit(&self, bit: u8) -> std::io::Result<()> { if self.0.load(std::sync::atomic::Ordering::SeqCst) & bit != 0 { Err(std::io::Error::other("injected disk error")) } else { Ok(()) } }
+}
+impl W {
+    fn new(file: Option<File>, size: u64) -> W { W { resume: None, file, size, torn: false, rollback: false, hot_bad: 0, journal: Jrn::Off, want: None, reserved: 0, cuts: 0, debts: 0 } }
+    // size includes a possible torn tail found at startup, but never bytes of
+    // a failed live append. Only the latter must be removed before writing.
+    fn cut_back(&mut self) -> std::io::Result<()> {
+        // (ext4 gives the blocks past the end back too, even when the length stays)
+        self.reserved = 0; self.cuts += 1;
+        let file = self.file.as_ref().ok_or_else(|| std::io::Error::other("store write handle closed"))?;
+        truncate_append(file, self.size)
+    }
+}
+
+fn truncate_append(file: &File, size: u64) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let file = {
+        // An append handle lacks FILE_WRITE_DATA. Reopen the same file,
+        // even if its name has since been given to another file.
+        use std::os::windows::io::{AsRawHandle, FromRawHandle};
+        use windows_sys::Win32::{Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE}, Storage::FileSystem::*};
+        // SAFETY: the original file stays open, the new handle is owned by File.
+        let h = unsafe { ReOpenFile(file.as_raw_handle(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0) };
+        if h == INVALID_HANDLE_VALUE { return Err(std::io::Error::last_os_error()) }
+        unsafe { File::from_raw_handle(h) }
+    };
+    file.set_len(size)
+}
+
+/// Small one-record journals. The caller serializes writers to its journal.
+/// Even if rollback failed last time, a fragment cannot swallow the next record.
+pub(crate) fn append_record(p: &Path, record: &impl serde::Serialize) -> std::io::Result<()> {
+    let mut line = serde_json::to_vec(record)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    line.push(b'\n');
+    let mut f = OpenOptions::new().mode(0o600).create(true).read(true).append(true).open(p)?;
+    let size = f.metadata()?.len();
+    if size > 0 {
+        let mut last = [0];
+        f.read_exact_at(&mut last, size - 1)?;
+        if last != [b'\n'] { line.insert(0, b'\n'); }
+    }
+    if let Err(e) = f.write_all(&line) {
+        let _ = truncate_append(&f, size);
+        return Err(e)
+    }
+    f.sync_data()
+}
 
 /// What a read-only store saw at the end of the hot log when it was opened.
-struct Seen { hot: Arc<File>, from: u64, len: usize, sum: u64, held: usize }
+struct Seen { hot: Arc<journal::Hot>, from: u64, len: usize, sum: u64, held: usize }
 const SEEN_TAIL: u64 = 1 << 20;
 impl Seen {
-    fn sum(hot: &File, from: u64, len: usize) -> std::io::Result<u64> { let mut b = vec![0u8; len]; hot.read_exact_at(&mut b, from)?; Ok(crate::ckpt::fnv(&b)) }
+    fn sum(hot: &journal::Hot, from: u64, len: usize) -> std::io::Result<u64> { let mut b = vec![0u8; len]; hot.read_exact_at(&mut b, from)?; Ok(crate::ckpt::fnv(&b)) }
 }
 
 impl Store {
@@ -242,18 +579,20 @@ impl Store {
     /// None: the archive and the hot log did not belong together.
     fn open_once(path: &Path, index: &Path) -> Result<Option<Store>> {
         let (archive, manifest) = archive::Archive::open_read_only(path)?; // before the hot log: see `Archive::settled`
-        let hot = Arc::new(File::open(path).with_context(|| format!("open {}", path.display()))?);
-        let (disk, start, bad) = match Self::load_index_from(path, &index.join("index.bin"), archive.archived_lines()) { Some((d, sc, b)) => (Some(Arc::new(d)), sc, b), None => (None, 0, 0) };
-        let scan = scan(path, hot.try_clone()?, start, bad, false)?;
-        if !archive::Archive::settled(path, manifest.as_deref(), &hot)? { return Ok(None) }
-        let _ = hot.sync_data(); // what was read here is on the disk before a checkpoint of it can be (changes no byte; not every system allows it on a file opened for reading)
+        let hot = File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let over = journal::over(path, &hot)?;
+        let hot = Arc::new(journal::Hot::new(hot, over));
+        let (disk, start, bad) = match Self::load_index_from(&hot, &index.join("index.bin"), archive.archived_lines()) { Some((d, sc, b)) => (Some(Arc::new(d)), sc, b), None => (None, 0, 0) };
+        let scan = scan(path, &hot, start, bad, false)?;
+        if !archive::Archive::settled(path, manifest.as_deref(), hot.file())? { return Ok(None) }
+        let _ = hot.file().sync_data(); // what was read here is on the disk before a checkpoint of it can be (changes no byte; not every system allows it on a file opened for reading)
         let end = scan.size - scan.torn as u64;
         let len = end.min(SEEN_TAIL) as usize;
         let held = held_lines(path);
         let seen = Seen { from: end - len as u64, len, sum: Seen::sum(&hot, end - len as u64, len)?, held: held.len(), hot: hot.clone() };
         let bad = archive.archived_bad() + scan.bad;
-        let idx = IdxStore { gen: 0, archive: Arc::new(archive), hot_read: Some(hot), disk, tail: scan.tail, recent: Default::default() };
-        Ok(Some(Self::of(path, W { file: None, size: scan.size, torn: scan.torn > 0, hot_bad: scan.bad }, idx, held, scan.torn, bad, Some(seen))))
+        let idx = IdxStore { gen: 0, archive: Arc::new(archive), hot_read: Some(hot), disk, tail: TailSpans::from(scan.tail), recent: Default::default() };
+        Ok(Some(Self::of(path, W { torn: scan.torn > 0, hot_bad: scan.bad, ..W::new(None, scan.size) }, idx, held, scan.torn, bad, Some(seen))))
     }
     /// A read-only store ends here from now on, never past the line it was opened at.
     pub fn end_at(&self, lines: usize) { if self.inner.only.is_some() { let n = self.inner.idx.read().unwrap().len(); self.inner.len.store(lines.min(n), std::sync::atomic::Ordering::Release) } }
@@ -263,13 +602,20 @@ impl Store {
         let Some(s) = &self.inner.only else { return true };
         self.quarantine_count() == s.held && held_lines(&self.inner.path).len() == s.held && Seen::sum(&s.hot, s.from, s.len).ok() == Some(s.sum)
     }
-    pub fn open(path: &Path) -> Result<Store> {
+    pub fn open(path: &Path) -> Result<Store> { Self::open_as(path, |_| None) }
+    /// As `open`, with a journal when asked for (`journal::wanted`): for the log every commit waits for. Call `settle` at a clean stop.
+    pub fn open_journaled(path: &Path) -> Result<Store> { Self::open_as(path, |f| journal::wanted(path, f)) }
+    fn open_as(path: &Path, wanted: impl FnOnce(&File) -> Option<(u64, u64)>) -> Result<Store> {
+        // First of all: the archive's recovery goes by the log's length.
+        let (free, debt) = match journal::recover(path).context(journal::JournalAccess)? { journal::Recovered::Free => (true, None), journal::Recovered::Busy => (false, None), journal::Recovered::Owes(d) => (true, Some(d)) };
+        let over = debt.as_ref().and_then(|d| d.over());
         // Recover any interrupted compaction and open committed zstd archive segments first.
-        let archive = Arc::new(archive::Archive::recover_and_open(path)?);
+        let archive = Arc::new(archive::Archive::recover_and_open(path).context(ArchiveAccess)?);
         let arch_lines = archive.archived_lines();
         let arch_bad = archive.archived_bad();
         // the saved index (ckpt/index.bin) covers the first part of the active hot log; only the bytes past it are scanned
-        let (disk, mut size, mut hot_bad) = match Self::load_index(path, arch_lines) {
+        let index = File::open(path).ok().and_then(|f| Self::load_index_from(&journal::Hot::new(f, over.clone()), &Self::index_path(path), arch_lines));
+        let (disk, mut size, mut hot_bad) = match index {
             Some((d, sc, b)) => { crate::ckpt::saved("index", arch_lines + d.lines); (Some(Arc::new(d)), sc, b) }
             None => (None, 0u64, 0usize),
         };
@@ -277,30 +623,60 @@ impl Store {
         let mut torn_bytes = 0usize;
         if path.exists() {
             let f = File::open(path).with_context(|| format!("open {}", path.display()))?;
-            let s = scan(path, f, size, hot_bad, true)?;
+            let s = scan(path, &journal::Hot::new(f, over.clone()), size, hot_bad, true)?;
             (tail, size, torn_bytes, hot_bad) = (s.tail, s.size, s.torn, s.bad);
         }
-        let file = OpenOptions::new().create(true).read(true).append(true).open(path).with_context(|| format!("append {}", path.display()))?;
-        let hot_read = Arc::new(File::open(path)?);
+        let file = match OpenOptions::new().mode(0o600).create(true).read(true).append(true).open(path) {
+            Ok(f) => Some(f),
+            Err(_) if debt.is_some() => None, // opened when the disk takes writes again (`finish_cutover`)
+            Err(e) => return Err(e).with_context(|| format!("append {}", path.display())),
+        };
+        let hot_read = Arc::new(journal::Hot::new(File::open(path)?, over));
         let held = held_lines(path);
         if !held.is_empty() { eprintln!("store: {} log line(s) are quarantined (see quarantine/ in the home)", held.len()); }
         let bad = arch_bad + hot_bad;
-        let idx_store = IdxStore { gen: 0, archive, hot_read: Some(hot_read), disk, tail, recent: Default::default() };
-        Ok(Self::of(path, W { file: Some(file), size, torn: torn_bytes > 0, hot_bad }, idx_store, held, torn_bytes, bad, None))
+        let idx_store = IdxStore { gen: 0, archive, hot_read: Some(hot_read), disk, tail: TailSpans::from(tail), recent: Default::default() };
+        let want = match &file { Some(f) if free => wanted(f), _ => None };
+        let owes = debt.is_some();
+        let w = W { resume: file.is_none().then_some(Resume::Handles), torn: torn_bytes > 0, hot_bad, journal: debt.map_or(Jrn::Off, Jrn::Owes), want, ..W::new(file, size) };
+        let s = Self::of(path, w, idx_store, held, torn_bytes, bad, None);
+        if want.is_some() || owes {
+            if owes { s.inner.bell.ring(false); } else if want.is_some_and(|w| w.1 == 0) { s.inner.start_journal(); }
+            let (weak, bell) = (Arc::downgrade(&s.inner), s.inner.bell.clone());
+            let spawned = std::thread::Builder::new().name("log-flush".into()).spawn(move || {
+                let mut said = false;
+                while bell.wait() {
+                    let Some(inner) = weak.upgrade() else { return };
+                    let r = inner.flush_behind();
+                    if let Err(e) = &r { if !said { eprintln!("store: the log could not be synced behind its journal, tried again every second: {e:#}"); } bell.ring(false); }
+                    said = r.is_err();
+                }
+            });
+            if let Err(e) = spawned { eprintln!("store: no thread to sync the log behind its journal: {e}"); let _ = s.settle(); }
+        }
+        Ok(s)
     }
     fn of(path: &Path, w: W, idx_store: IdxStore, held: std::collections::HashSet<usize>, torn_bytes: usize, bad: usize, only: Option<Seen>) -> Store {
         let init_len = idx_store.len();
+        #[cfg(test)]
+        let faults: Arc<Faults> = Default::default();
         static NEXT_STORE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Store {
             inner: Arc::new(Inner {
                 id: NEXT_STORE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 path: path.to_path_buf(),
+                flush: journal::Flush::new(w.size),
+                bell: Default::default(),
+                said: Default::default(),
+                #[cfg(test)]
+                faults,
                 w: std::sync::Mutex::new(w),
                 compact_lock: std::sync::Mutex::new(()),
                 idx: std::sync::RwLock::new(idx_store),
                 len: std::sync::atomic::AtomicUsize::new(init_len),
                 held: std::sync::RwLock::new(held),
                 only,
+                opened: std::time::Instant::now(),
                 rows: Default::default(),
                 att: Default::default(),
                 #[cfg(test)]
@@ -327,8 +703,8 @@ impl Store {
         if self.inner.only.is_some() { eprintln!("store: line {} of the log broke a fold", at + 1); return } // the hub that owns the log finds it and writes it down
         eprintln!("store: line {} of the log broke a fold: quarantined, the fold goes on", at + 1);
         let Some(q) = quarantine_dir(&self.inner.path) else { return };
-        let _ = std::fs::create_dir_all(&q);
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(q.join("lines.jsonl")) { let _ = writeln!(f, "{}", serde_json::json!({"line": at + 1, "text": line})); }
+        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&q);
+        if let Ok(mut f) = OpenOptions::new().mode(0o600).create(true).append(true).open(q.join("lines.jsonl")) { let _ = writeln!(f, "{}", serde_json::json!({"line": at + 1, "text": line})); }
         if let Some(f) = ON_QUARANTINE.get() { f(at + 1) }
     }
     /// The model may have quarantined a record after reading this batch.
@@ -352,8 +728,9 @@ impl Store {
     /// its head and the bytes it ended on hash as they did, and the log is not shorter.
     /// File: one JSON header line, then the offsets (u64 LE) and the lengths (u32 LE) of every hot line.
     /// Streamed and kept on disk via `pread` so millions of entries occupy ~0 MB of heap RAM.
-    fn load_index(log: &Path, expected_archived_lines: usize) -> Option<(DiskIdx, u64, usize)> { Self::load_index_from(log, &Self::index_path(log), expected_archived_lines) }
-    fn load_index_from(log: &Path, index: &Path, expected_archived_lines: usize) -> Option<(DiskIdx, u64, usize)> {
+    #[cfg(test)]
+    fn load_index(log: &Path, expected_archived_lines: usize) -> Option<(DiskIdx, u64, usize)> { Self::load_index_from(&journal::Hot::new(File::open(log).ok()?, None), &Self::index_path(log), expected_archived_lines) }
+    fn load_index_from(f: &journal::Hot, index: &Path, expected_archived_lines: usize) -> Option<(DiskIdx, u64, usize)> {
         let idx_file = File::open(index).ok()?;
         let flen = idx_file.metadata().ok()?.len();
         let head_n = flen.min(4096) as usize;
@@ -382,8 +759,7 @@ impl Store {
             }
             if hash != sum { return None }
         }
-        let f = File::open(log).ok()?;
-        if f.metadata().ok()?.len() < scanned { return None }
+        if f.size().ok()? < scanned { return None }
         let take = |at: u64, n: usize| -> Option<Vec<u8>> { let mut b = vec![0u8; n]; f.read_exact_at(&mut b, at).ok()?; Some(b) };
         let k = scanned.min(4096) as usize;
         if crate::ckpt::fnv(&take(0, k)?) != h["head"].as_u64()? || crate::ckpt::fnv(&take(scanned - k as u64, k)?) != h["tail"].as_u64()? { return None }
@@ -413,7 +789,7 @@ impl Store {
         if self.inner.only.is_some() { return Ok(0) }
         let (snap_gen, arch_lines, disk_lines, tail_snap, size, hot_bad, hot_read, old_offs_off, old_lens_off) = {
             let w = self.inner.w.lock().unwrap();
-            if w.torn { return Ok(0) }
+            if w.torn || w.rollback || w.resume.is_some() { return Ok(0) }
             let idx = prof_lock!("store.idx.read", self.inner.idx.read().unwrap());
             let Some(hr) = idx.hot_read.clone() else { return Ok(0) };
             let (dl, oo, lo) = idx.disk.as_ref().map_or((0, 0, 0), |d| (d.lines, d.offs_off, d.lens_off));
@@ -430,7 +806,7 @@ impl Store {
             for &b in bytes { sum ^= b as u64; sum = sum.wrapping_mul(0x100000001b3); }
         };
         let path = Self::index_path(&self.inner.path);
-        if let Some(d) = path.parent() { std::fs::create_dir_all(d)?; }
+        if let Some(d) = path.parent() { std::fs::DirBuilder::new().recursive(true).mode(0o700).create(d)?; }
         let old_disk = if disk_lines > 0 { Some(File::open(&path)?) } else { None };
         let mut buf = vec![0u8; 256 * 1024];
         // Pass 1: checksum
@@ -439,13 +815,13 @@ impl Store {
             let mut pos = old_offs_off;
             while rem > 0 { let n = (rem as usize).min(buf.len()); f.read_exact_at(&mut buf[..n], pos)?; fnv_feed(&buf[..n]); pos += n as u64; rem -= n as u64; }
         }
-        for &Span(o, _) in &tail_snap { fnv_feed(&o.to_le_bytes()); }
+        for Span(o, _) in tail_snap.iter() { fnv_feed(&o.to_le_bytes()); }
         if let Some(ref f) = old_disk {
             let mut rem = (disk_lines as u64) * 4;
             let mut pos = old_lens_off;
             while rem > 0 { let n = (rem as usize).min(buf.len()); f.read_exact_at(&mut buf[..n], pos)?; fnv_feed(&buf[..n]); pos += n as u64; rem -= n as u64; }
         }
-        for &Span(_, l) in &tail_snap { fnv_feed(&l.to_le_bytes()); }
+        for Span(_, l) in tail_snap.iter() { fnv_feed(&l.to_le_bytes()); }
 
         let header = format!(
             "{{\"v\":{},\"archived_lines\":{},\"lines\":{},\"scanned\":{},\"bad\":{},\"head\":{},\"tail\":{},\"sum\":{}}}\n",
@@ -453,20 +829,20 @@ impl Store {
         );
         let tmp = path.with_extension(format!("tmp{}", std::process::id()));
         let write_res = (|| -> std::io::Result<()> {
-            let mut out = std::io::BufWriter::with_capacity(256 * 1024, File::create(&tmp)?);
+            let mut out = std::io::BufWriter::with_capacity(256 * 1024, OpenOptions::new().write(true).truncate(true).create(true).mode(0o600).open(&tmp)?);
             out.write_all(header.as_bytes())?;
             if let Some(ref f) = old_disk {
                 let mut rem = (disk_lines as u64) * 8;
                 let mut pos = old_offs_off;
                 while rem > 0 { let n = (rem as usize).min(buf.len()); f.read_exact_at(&mut buf[..n], pos)?; out.write_all(&buf[..n])?; pos += n as u64; rem -= n as u64; }
             }
-            for &Span(o, _) in &tail_snap { out.write_all(&o.to_le_bytes())?; }
+            for Span(o, _) in tail_snap.iter() { out.write_all(&o.to_le_bytes())?; }
             if let Some(ref f) = old_disk {
                 let mut rem = (disk_lines as u64) * 4;
                 let mut pos = old_lens_off;
                 while rem > 0 { let n = (rem as usize).min(buf.len()); f.read_exact_at(&mut buf[..n], pos)?; out.write_all(&buf[..n])?; pos += n as u64; rem -= n as u64; }
             }
-            for &Span(_, l) in &tail_snap { out.write_all(&l.to_le_bytes())?; }
+            for Span(_, l) in tail_snap.iter() { out.write_all(&l.to_le_bytes())?; }
             out.flush()?;
             out.into_inner()?.sync_all()
         })();
@@ -495,9 +871,7 @@ impl Store {
             let offs_off = header.len() as u64;
             let lens_off = offs_off + (total as u64) * 8;
             idx.disk = Some(Arc::new(DiskIdx { file: new_file, lines: total, offs_off, lens_off }));
-            let consumed = tail_snap.len().min(idx.tail.len());
-            idx.tail.drain(..consumed);
-            idx.tail.shrink_to_fit();
+            idx.tail.drain_prefix(tail_snap.len());
         }
         Ok(arch_lines + total)
     }
@@ -527,8 +901,8 @@ impl Store {
         enum Loc {
             Recent(Arc<str>),
             Archived(Arc<archive::Archive>),
-            Hot(Arc<File>, u64, u32),
-            HotDisk(Arc<File>, Arc<DiskIdx>, usize),
+            Hot(Arc<journal::Hot>, u64, u32),
+            HotDisk(Arc<journal::Hot>, Arc<DiskIdx>, usize),
         }
         let loc = {
             let idx = prof_lock!("store.idx.read", self.inner.idx.read().unwrap());
@@ -548,7 +922,7 @@ impl Store {
                         let disk = idx.disk.clone().ok_or_else(|| anyhow::anyhow!("no line {i}"))?;
                         Loc::HotDisk(read, disk, hot_i)
                     } else {
-                        let Span(off, len) = *idx.tail.get(hot_i - dlines).ok_or_else(|| anyhow::anyhow!("no line {i}"))?;
+                        let Span(off, len) = idx.tail.get(hot_i - dlines).ok_or_else(|| anyhow::anyhow!("no line {i}"))?;
                         Loc::Hot(read, off, len)
                     }
                 }
@@ -616,7 +990,7 @@ impl Store {
                     if hot_i < dlines {
                         disk_reqs.push((hot_i, pos));
                     } else {
-                        let Span(o, l) = *idx.tail.get(hot_i - dlines)
+                        let Span(o, l) = idx.tail.get(hot_i - dlines)
                             .ok_or_else(|| anyhow::anyhow!("no line {i}"))?;
                         hot_spans.push((pos, o, l));
                     }
@@ -775,11 +1149,10 @@ impl Store {
                 } else {
                     None
                 };
-                let tail_spans: Vec<(u64, u32)> = if hb > dlines {
-                    idx.tail[ha.saturating_sub(dlines)..hb - dlines].iter().copied().map(Span::pair).collect()
-                } else {
-                    Vec::new()
-                };
+                let mut tail_spans: Vec<(u64, u32)> = Vec::new();
+                if hb > dlines {
+                    idx.tail.push_range(ha.saturating_sub(dlines), hb - dlines, &mut tail_spans);
+                }
                 let read = idx.hot_read.clone().ok_or_else(|| anyhow::anyhow!("hot read handle closed"))?;
                 Some((read, disk_part, tail_spans))
             } else {
@@ -874,24 +1247,55 @@ impl Store {
     /// Durable before it returns; blocking (an fsync): call it from a blocking thread. Returns the index of the
     /// first line appended. One writer at a time; readers are not held up.
     pub fn append_many(&self, lines: &[&str]) -> Result<usize> {
+        self.append_checked(lines, || Ok(()))
+    }
+
+    /// Only for the mirror's private logs, under its writer lock. Sync items
+    /// before the derived events as usual, but keep the old item length until
+    /// both succeed. A crash between them still uses the ordinary rebuild.
+    pub(crate) fn append_mirror_batch(&self, items: &[&str], events: &Store, rows: &[&str]) -> Result<usize> {
+        anyhow::ensure!(!Arc::ptr_eq(&self.inner, &events.inner), "mirror logs must be distinct");
+        let mut first = 0;
+        self.append_checked(items, || {
+            if !rows.is_empty() { first = events.append_many(rows)?; }
+            Ok(())
+        })?;
+        Ok(first)
+    }
+
+    fn append_checked(&self, lines: &[&str], after_sync: impl FnOnce() -> Result<()>) -> Result<usize> {
         prof!("store.append");
         let mut w = prof_lock!("store.write", self.inner.w.lock().unwrap());
+        self.inner.pay(&mut w)?;
+        self.retry_cutover(&mut w)?;
+        if w.rollback {
+            w.cut_back()?;
+            w.rollback = false;
+        }
+        if matches!(w.journal, Jrn::Retire(_)) { self.inner.retire(&mut w)?; }
         let mut buf = Vec::with_capacity(lines.iter().map(|l| l.len() + 1).sum::<usize>() + 1);
         if w.torn { buf.push(b'\n'); }
         let mut at = w.size + buf.len() as u64;
         let mut spans = Vec::with_capacity(lines.len());
         for l in lines { debug_assert!(!l.contains('\n')); spans.push((at, l.len() as u32)); buf.extend(l.as_bytes()); buf.push(b'\n'); at += l.len() as u64 + 1; }
         // A write that fails part way (ENOSPC, EFBIG, EIO) leaves a fragment: cut the file back to the last whole line before answering, or the
-        // next append would glue onto the fragment and lose an acknowledged write. If even the cut fails, the next append starts with a newline.
-        let size = w.size;
+        // next append would glue onto the fragment and lose an acknowledged write. If the cut also fails, retry it before accepting any more lines.
         let wrote = {
             let file = w.file.as_mut().ok_or_else(|| anyhow::anyhow!("store write handle closed"))?;
-            file.write_all(&buf).and_then(|_| file.sync_data())
+            file.write_all(&buf)
         };
-        if let Err(e) = wrote {
-            let cut_err = w.file.as_mut().map_or(true, |f| f.set_len(size).is_err());
-            if cut_err { w.torn = true; }
-            return Err(e.into());
+        let in_log = wrote.is_ok();
+        let wrote = wrote.and_then(|_| self.inner.make_durable(&mut w, &buf));
+        if let Err(e) = wrote.map_err(anyhow::Error::from).and_then(|_| after_sync()) {
+            w.rollback = w.cut_back().is_err();
+            // The journal may have the refused lines: it goes, at once or before the next write.
+            if in_log && matches!(w.journal, Jrn::Live(_)) {
+                self.inner.flush.cap(w.size);
+                if let Jrn::Live(j) = std::mem::replace(&mut w.journal, Jrn::Off) { w.journal = Jrn::Retire(j); }
+                if !w.rollback { let _ = self.inner.retire(&mut w); }
+            }
+            self.inner.owe(&mut w);
+            return Err(e);
         }
         w.size += buf.len() as u64; w.torn = false;
         // Only publish after successful sync_data. An oversized line breaks
@@ -900,7 +1304,7 @@ impl Store {
             .take_while(|l| l.len() <= RECENT_LINE_BYTES).map(|l| Arc::from(*l)).collect();
         let mut idx = prof_lock!("store.idx.write", self.inner.idx.write().unwrap());
         let first = idx.len();
-        idx.tail.extend(spans.into_iter().map(|(o,l)| Span(o,l)));
+        idx.tail.extend_from_iter(spans.into_iter().map(|(o,l)| Span(o,l)));
         let keep = if suffix.len() == lines.len() { RECENT_LINES - suffix.len() } else { 0 };
         let discard = idx.recent.len().saturating_sub(keep);
         idx.recent.drain(..discard);
@@ -908,12 +1312,71 @@ impl Store {
         self.inner.len.store(idx.len(), std::sync::atomic::Ordering::Release);
         Ok(first)
     }
+    /// At a clean stop: the log on the disk whole and no journal beside it, as any older build expects. Later appends sync the log themselves.
+    pub fn settle(&self) -> Result<()> {
+        if self.inner.only.is_some() { return Ok(()) }
+        let mut w = self.inner.w.lock().unwrap_or_else(|e| e.into_inner());
+        let r = self.inner.retire(&mut w);
+        w.want = None;
+        if r.is_ok() { self.inner.unreserve(&mut w); }
+        r
+    }
     pub fn append(&self, line: &str) -> Result<()> { self.append_many(&[line]).map(|_| ()) }
 
+    // A second compaction must not overwrite manifest.next while the first still needs it.
+    fn retry_cutover(&self, w: &mut W) -> Result<()> {
+        if w.resume.is_none() { return Ok(()) }
+        self.finish_cutover(w, &mut self.inner.idx.write().unwrap(), #[cfg(test)] None)
+    }
+
+    fn finish_cutover(&self, w: &mut W, idx: &mut IdxStore, #[cfg(test)] crash: Option<archive::CrashPoint>) -> Result<()> {
+        if matches!(w.resume, Some(Resume::Manifest | Resume::Marker)) {
+            let dir = archive::archive_dir(&self.inner.path);
+            if matches!(w.resume, Some(Resume::Manifest)) {
+                #[cfg(test)]
+                if crash == Some(archive::CrashPoint::AfterHotSwapBeforeManifestSwap) {
+                    anyhow::bail!("injected crash: AfterHotSwapBeforeManifestSwap");
+                }
+                // Step B: atomic manifest swap.
+                crate::plat::fs::rename(dir.join(archive::MANIFEST_NEXT), dir.join(archive::MANIFEST_FILE))?;
+                archive::sync_dir_best_effort(&dir);
+                w.resume = Some(Resume::Marker);
+            }
+            #[cfg(test)]
+            if crash == Some(archive::CrashPoint::AfterManifestSwapBeforePendingRemove) {
+                anyhow::bail!("injected crash: AfterManifestSwapBeforePendingRemove");
+            }
+            // Step C or rollback. Do not reuse staged names while recovery can still install them.
+            archive::clear_pending(&dir)?;
+            w.resume = Some(Resume::Handles);
+        }
+        // Reopen the existing file only. Neither handle may be used with the old layout.
+        let writer = OpenOptions::new().read(true).append(true).open(&self.inner.path)?;
+        #[cfg(test)]
+        if crash == Some(archive::CrashPoint::FailReopen) {
+            anyhow::bail!("injected failure reopening the hot read handle");
+        }
+        if idx.hot_read.is_none() { idx.hot_read = Some(Arc::new(journal::Hot::new(File::open(&self.inner.path)?, None))); }
+        w.file = Some(writer);
+        w.resume = None;
+        Ok(())
+    }
+
     /// Compact the oldest prefix of active `events.jsonl` into seekable multi-frame zstd segments
-    /// under `<home>/events-archive/` using the default environment-aware policy.
+    /// under `<home>/events-archive/` using the default environment-aware policy. A home without an archive waits for its first one (`archive::first_waits`),
+    /// whatever its size, so a home that is small now has waited long before it is big; and it never gets it in a hub's first minutes (`archive::FIRST_UP`).
     pub fn compact_default(&self) -> Result<CompactReport> {
-        self.compact(&CompactConfig::from_env())
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        self.compact_due(&CompactConfig::from_env(), now, self.inner.opened.elapsed())
+    }
+    /// `now`: the clock, in seconds. `up`: how long this store has been open, which no clock changes.
+    fn compact_due(&self, cfg: &CompactConfig, now: u64, up: std::time::Duration) -> Result<CompactReport> {
+        if self.inner.only.is_some() { return Ok(CompactReport::default()) }
+        let none = self.inner.idx.read().unwrap().archive.segment_count() == 0;
+        if none && (archive::first_waits(&self.inner.path, now, cfg.first_wait_secs).context("the wait for the first archive")? || cfg.first_wait_secs > 0 && up < archive::FIRST_UP) {
+            return Ok(CompactReport::default());
+        }
+        self.compact(cfg)
     }
 
     /// Compact active `events.jsonl` when it exceeds `cfg.trigger_bytes`, keeping the newest
@@ -926,7 +1389,7 @@ impl Store {
     /// - Phase 2 (brief write lock): copy any concurrent appends `[pre_size..w.size)` into `hot_tmp`
     ///   + `sync_all`, write synced `manifest.next` and atomic `commit.pending`, then atomically
     ///   rename `hot_tmp -> events.jsonl` (Step A), `manifest.next -> manifest.json` (Step B),
-    ///   and remove `commit.pending` (Step C), updating in-memory handles & shifted hot spans.
+    ///   and remove `commit.pending` (Step C). The new offsets apply from Step A, even if Step B needs a retry.
     pub fn compact(&self, cfg: &CompactConfig) -> Result<CompactReport> {
         #[cfg(test)]
         { self.compact_impl(cfg, None) }
@@ -950,9 +1413,11 @@ impl Store {
         let arch_dir = archive::archive_dir(&self.inner.path);
 
         // Phase 1a: decide cut point under brief lock.
-        let (hot_bytes_before, cut_hot_line, cut_byte_offset, start_seg_id, start_global_line, prev_manifest) = {
-            let w = self.inner.w.lock().unwrap();
-            if w.torn || w.size <= cfg.trigger_bytes {
+        let (hot_bytes_before, cut_hot_line, cut_byte_offset, start_seg_id, start_global_line, prev_manifest, debts) = {
+            let mut w = self.inner.w.lock().unwrap();
+            self.inner.pay(&mut w)?; // what follows reads the log's file
+            self.retry_cutover(&mut w)?;
+            if w.torn || w.rollback || w.size <= cfg.trigger_bytes {
                 return Ok(CompactReport {
                     compacted: false,
                     hot_bytes_before: w.size,
@@ -1000,6 +1465,7 @@ impl Store {
                 idx.archive.next_segment_id(),
                 idx.archived_lines(),
                 idx.archive.manifest().clone(),
+                w.debts,
             )
         };
 
@@ -1041,10 +1507,13 @@ impl Store {
             return Err(e.into());
         }
 
+        // Most of what the journal still covers goes to the log before the write lock is taken.
+        let _ = self.inner.flush_behind();
+
         // Phase 2 (brief write lock): finish delta copy, write manifest.next + commit.pending, swap.
         let new_hot_size = {
             let mut w = self.inner.w.lock().unwrap();
-            if w.torn {
+            if w.torn || w.rollback {
                 drop(hot_tmp);
                 let _ = std::fs::remove_file(&hot_tmp_path);
                 return Ok(CompactReport {
@@ -1054,9 +1523,29 @@ impl Store {
                     ..Default::default()
                 });
             }
+            if let Err(e) = self.inner.empty_journal(&mut w) {
+                drop(hot_tmp);
+                let _ = std::fs::remove_file(&hot_tmp_path);
+                return Err(e);
+            }
+            // A sync of the log failed meanwhile: what was copied out of it may not be what it says.
+            if w.debts != debts {
+                drop(hot_tmp);
+                let _ = std::fs::remove_file(&hot_tmp_path);
+                return Err(anyhow::anyhow!("the log could not be synced while it was being archived"));
+            }
             if w.size > pre_size {
                 let src = File::open(&self.inner.path)?;
                 archive::copy_range(&src, &mut hot_tmp, pre_size, w.size)?;
+            }
+            #[cfg(unix)]
+            let mode = archive::history_mode(&self.inner.path)?;
+            // Replacement of a shared log must not lock out its existing readers.
+            // Keep the temporary file private until the complete tail is written.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                hot_tmp.set_permissions(std::fs::Permissions::from_mode(mode))?;
             }
             hot_tmp.sync_all()?;
             let new_hot_size = w.size - cut_byte_offset;
@@ -1067,10 +1556,14 @@ impl Store {
             let manifest_bytes = serde_json::to_vec(&new_manifest)?;
             let manifest_fnv = crate::ckpt::fnv(&manifest_bytes);
             let manifest_next = arch_dir.join(archive::MANIFEST_NEXT);
-            let manifest_path = arch_dir.join(archive::MANIFEST_FILE);
             let pending_path = arch_dir.join(archive::COMMIT_PENDING);
 
             archive::write_synced_file(&manifest_next, &manifest_bytes)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&manifest_next, std::fs::Permissions::from_mode(mode))?;
+            }
             // Persist directory entries for hot_tmp and manifest.next before writing commit.pending.
             archive::sync_dir_best_effort(home);
             archive::sync_dir_best_effort(&arch_dir);
@@ -1087,6 +1580,17 @@ impl Store {
                 new_manifest_fnv: manifest_fnv,
             };
             let pending_bytes = serde_json::to_vec(&pending)?;
+            // Finish fallible index reads before a pending marker could commit this snapshot.
+            let idx = self.inner.idx.read().unwrap();
+            let old_hot_len = idx.hot_len();
+            let mut shifted_tail = idx
+                .hot_range(cut_hot_line, old_hot_len)
+                .ok_or_else(|| anyhow::anyhow!("failed to read remaining hot spans during compaction"))?;
+            drop(idx);
+            for (o, _) in &mut shifted_tail {
+                *o -= cut_byte_offset;
+            }
+
             archive::write_synced_atomic(&pending_path, &pending_bytes)?;
 
             #[cfg(test)]
@@ -1094,27 +1598,27 @@ impl Store {
                 return Err(anyhow::anyhow!("injected crash: AfterPendingBeforeHotSwap"));
             }
 
-            // Capture shifted remaining hot spans before swapping events.jsonl.
             let mut idx = self.inner.idx.write().unwrap();
-            let old_hot_len = idx.hot_len();
-            let mut shifted_tail = idx
-                .hot_range(cut_hot_line, old_hot_len)
-                .ok_or_else(|| anyhow::anyhow!("failed to read remaining hot spans during compaction"))?;
-            for (o, _) in &mut shifted_tail {
-                *o -= cut_byte_offset;
-            }
-
             // Close open handles on events.jsonl before rename (Windows safety); keep idx.disk
-            // open until Step A succeeds so a failed rename leaves the Store completely intact.
+            // open until Step A succeeds so a failed rename can still use the original offsets.
             w.file = None;
             #[cfg(windows)]
             {
                 idx.hot_read = None;
             }
 
-            // Step A: atomic hot-tail swap (with full rollback if rename fails).
+            #[cfg(all(test, unix))]
+            if matches!(crash, Some(archive::CrashPoint::DenyBoth | archive::CrashPoint::DenyArchive)) {
+                use std::os::unix::fs::PermissionsExt;
+                idx.hot_read = None; // Exercise the Windows close-before-rename path here too.
+                std::fs::set_permissions(&arch_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+                if crash == Some(archive::CrashPoint::DenyBoth) {
+                    std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o555)).unwrap();
+                }
+            }
+            // Step A: atomic hot-tail swap. A refused rollback retries before the next write.
             #[cfg(test)]
-            let step_a: std::io::Result<()> = if crash == Some(archive::CrashPoint::FailStepARename) {
+            let step_a: std::io::Result<()> = if matches!(crash, Some(archive::CrashPoint::FailStepARename | archive::CrashPoint::DenyArchive)) {
                 Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "injected Step A rename failure"))
             } else {
                 crate::plat::fs::rename(&hot_tmp_path, &self.inner.path)
@@ -1123,56 +1627,40 @@ impl Store {
             let step_a: std::io::Result<()> = crate::plat::fs::rename(&hot_tmp_path, &self.inner.path);
 
             if let Err(e) = step_a {
-                let _ = std::fs::remove_file(&pending_path);
+                // Keep both staged files until the marker is gone. Removing only the
+                // temporary log would tell recovery that the hot swap succeeded.
+                w.resume = Some(Resume::Marker);
+                if let Err(err) = self.finish_cutover(&mut w, &mut idx, #[cfg(test)] None) {
+                    if idx.hot_read.is_none() { idx.hot_read = File::open(&self.inner.path).ok().map(|f| Arc::new(journal::Hot::new(f, None))); }
+                    return Err(err)
+                }
                 let _ = std::fs::remove_file(&manifest_next);
                 let _ = std::fs::remove_file(&hot_tmp_path);
-                archive::sync_dir_best_effort(&arch_dir);
                 archive::sync_dir_best_effort(home);
-                w.file = OpenOptions::new().create(true).read(true).append(true).open(&self.inner.path).ok();
-                if idx.hot_read.is_none() {
-                    idx.hot_read = File::open(&self.inner.path).ok().map(Arc::new);
-                }
                 return Err(e.into());
             }
             archive::sync_dir_best_effort(home);
 
-            #[cfg(test)]
-            if crash == Some(archive::CrashPoint::AfterHotSwapBeforeManifestSwap) {
-                return Err(anyhow::anyhow!("injected crash: AfterHotSwapBeforeManifestSwap"));
-            }
-
-            // Step B: atomic manifest swap.
-            crate::plat::fs::rename(&manifest_next, &manifest_path)?;
-            archive::sync_dir_best_effort(&arch_dir);
-
-            #[cfg(test)]
-            if crash == Some(archive::CrashPoint::AfterManifestSwapBeforePendingRemove) {
-                return Err(anyhow::anyhow!("injected crash: AfterManifestSwapBeforePendingRemove"));
-            }
-
-            // Step C: remove commit.pending.
-            let _ = std::fs::remove_file(&pending_path);
-            archive::sync_dir_best_effort(&arch_dir);
-
-            // Reopen handles and atomically switch in-memory state in O(1) (preserving warm FrameCache).
-            let new_w_file = OpenOptions::new()
-                .create(true)
-                .read(true)
-                .append(true)
-                .open(&self.inner.path)?;
-            let new_hot_read = Arc::new(File::open(&self.inner.path)?);
+            // Step A committed the new layout. Publish it even on a later error,
+            // under both locks, so a retry only has to finish the disk operations.
             let new_archive = idx.archive.with_appended(new_manifest, new_readers);
 
-            w.file = Some(new_w_file);
-            w.size = new_hot_size;
+            w.resume = Some(Resume::Manifest);
+            w.size = new_hot_size; w.reserved = 0; w.cuts += 1;
+            self.inner.flush.moved(new_hot_size);
+            self.inner.bell.ring(false);
             w.hot_bad = w.hot_bad.saturating_sub(bad_archived);
 
             idx.gen = idx.gen.wrapping_add(1);
             idx.disk = None;
             idx.archive = new_archive;
-            idx.hot_read = Some(new_hot_read);
+            idx.hot_read = None;
             idx.tail = shifted_tail.into_iter().map(|(o,l)| Span(o,l)).collect();
             self.inner.len.store(idx.len(), std::sync::atomic::Ordering::Release);
+            if let Err(e) = self.finish_cutover(&mut w, &mut idx, #[cfg(test)] crash) {
+                idx.hot_read = File::open(&self.inner.path).ok().map(|f| Arc::new(journal::Hot::new(f, None)));
+                return Err(e)
+            }
             new_hot_size
         };
 
@@ -1191,10 +1679,69 @@ impl Store {
     }
 }
 
+/// A real short write in a private test process. File size limits apply to every
+/// thread, so never change them in the test runner.
+#[cfg(all(test, unix))]
+pub(crate) mod short_write {
+    pub fn child() -> bool {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap();
+        if std::env::var("BP_SHORT_WRITE_TEST").as_deref() == Ok(name) { return true }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--nocapture"]).env("BP_SHORT_WRITE_TEST", name).output().unwrap();
+        eprint!("{}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        false
+    }
+
+    pub fn limit(bytes: u64) -> impl Drop {
+        struct Restore(libc::rlimit);
+        impl Drop for Restore {
+            fn drop(&mut self) { assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &self.0) }, 0); }
+        }
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let mut old = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut old), 0);
+            let cap = libc::rlimit { rlim_cur: bytes as _, rlim_max: old.rlim_max };
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &cap), 0);
+            Restore(old)
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[path = "journal_tests.rs"]
+mod journal_tests;
+#[cfg(all(test, unix))]
+#[path = "journal_full_tests.rs"]
+mod journal_full_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
     fn tmp(name: &str) -> crate::plat::tmp::TempFile { crate::plat::tmp::file("store", name) }
+    #[test]
+    fn short_write_and_failed_rollback_do_not_shift_the_next_record() {
+        let p = tmp("rollback");
+        let log = Store::open(&p).unwrap();
+        log.append(r#"{"first":1}"#).unwrap();
+        // Model a write interrupted after a fragment, then a handle on which
+        // neither the rest of the write nor the immediate truncate can succeed.
+        let open = || OpenOptions::new().read(true).append(true).open(&p).unwrap();
+        open().write_all(br#"{"broken":"#).unwrap();
+        log.inner.w.lock().unwrap().file = Some(File::open(&p).unwrap());
+        assert!(log.append("2}").is_err());
+        log.inner.w.lock().unwrap().file = Some(open());
+        let big = format!(r#"{{"text":"{}"}}"#, "x".repeat(RECENT_LINE_BYTES + 1));
+        log.append(&big).unwrap();
+        assert_eq!(log.len(), 2);
+        assert!(log.get(1).unwrap() == big, "the index must point to the acknowledged bytes");
+        let again = Store::open(&p).unwrap();
+        assert_eq!((again.len(), again.bad, again.torn_bytes), (2, 0, 0));
+        assert!(again.get(1).unwrap() == big);
+    }
+
     #[test] fn reads_whole_lines_and_ignores_a_torn_tail() {
         let p = tmp("torn"); std::fs::write(&p, "{\"$\":\"A\",\"at\":1}\n{\"$\":\"B\",\"at\":2}\n{\"$\":\"C\",\"a").unwrap();
         let s = Store::open(&p).unwrap(); assert_eq!(s.len(), 2); assert!(s.torn_bytes > 0);
@@ -1211,7 +1758,7 @@ mod tests {
         let p = tmp("corrupt"); std::fs::write(&p, "{\"$\":\"A\",\"at\":1}\n{\"x\":\"\\é \\u0041\"}\n\0\0\0\0\n{\"$\":\"B\",\"at\":2}\n").unwrap();
         let s = Store::open(&p).unwrap(); assert_eq!(s.len(), 2, "the good lines"); assert_eq!(s.bad, 2);
     }
-    fn small_cut() -> CompactConfig { CompactConfig { trigger_bytes: 1, hot_target_bytes: 2000, segment_bytes: 4096, frame_bytes: 1024, min_archive_bytes: 1 } }
+    fn small_cut() -> CompactConfig { CompactConfig { trigger_bytes: 1, hot_target_bytes: 2000, segment_bytes: 4096, frame_bytes: 1024, min_archive_bytes: 1, first_wait_secs: 0 } }
     fn tree(d: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
         let mut out = std::collections::BTreeMap::new(); let mut todo = vec![d.to_path_buf()];
         while let Some(d) = todo.pop() { for e in std::fs::read_dir(d).unwrap().flatten() { if e.path().is_dir() { todo.push(e.path()) } else { out.insert(e.path(), std::fs::read(e.path()).unwrap()); } } }
@@ -1413,6 +1960,83 @@ mod tests {
             segment_bytes: 6 * 1024,
             frame_bytes: 2 * 1024,
             min_archive_bytes: 2 * 1024,
+            first_wait_secs: 0,
+        }
+    }
+
+    const DAY: u64 = 86400;
+    const UP: std::time::Duration = archive::FIRST_UP;
+    /// `small_cfg` with the wait a home without an archive has.
+    fn waiting_cfg() -> CompactConfig { CompactConfig { first_wait_secs: archive::DEFAULT_FIRST_WAIT_SECS, ..small_cfg() } }
+
+    #[test]
+    fn a_home_from_before_archives_keeps_its_whole_log_for_a_week() {
+        let d = tmp_dir("first-wait"); let p = d.join("events.jsonl"); let now = 1_800_000_000;
+        let orig = synth_log_bytes(250); std::fs::write(&p, &orig).unwrap();
+        // the update: no archive, at the first round, at every later one and after a restart; the wait goes on through a thrown-away `ckpt/`
+        let s = Store::open(&p).unwrap(); let whole = s.all(); s.save_index().unwrap();
+        for at in [now, now + 120, now + 3 * DAY] { assert!(!s.compact_due(&waiting_cfg(), at, UP).unwrap().compacted); }
+        s.append("{\"$\":\"X\",\"at\":9}").unwrap(); drop(s);
+        std::fs::remove_dir_all(crate::ckpt::dir(&p)).unwrap();
+        let s = Store::open(&p).unwrap(); assert!(!s.compact_due(&waiting_cfg(), now + 7 * DAY - 1, UP).unwrap().compacted); drop(s);
+        // going back: a hub that reads `events.jsonl` alone finds every line it wrote, and what was added since
+        assert!(!archive::archive_dir(&p).exists()); assert!(std::fs::read(&p).unwrap().starts_with(&orig));
+        std::fs::OpenOptions::new().append(true).open(&p).unwrap().write_all(b"{\"$\":\"Old\",\"at\":10}\n").unwrap();
+        // and forward again, a week gone by: archived, with every line of both
+        let s = Store::open(&p).unwrap(); assert!(s.compact_due(&waiting_cfg(), now + 8 * DAY, UP).unwrap().compacted);
+        let now_has = s.all(); assert_eq!(now_has.len(), whole.len() + 2); assert!(now_has.starts_with(&whole)); assert!(now_has.last().unwrap().contains("Old"));
+    }
+    #[test]
+    fn a_home_with_an_archive_does_not_wait() {
+        let d = tmp_dir("first-had"); let p = d.join("events.jsonl"); std::fs::write(&p, synth_log_bytes(250)).unwrap();
+        let s = Store::open(&p).unwrap(); assert!(s.compact(&small_cfg()).unwrap().compacted);
+        for i in 0..200 { s.append(&format!("{{\"$\":\"X\",\"text\":\"{}\",\"at\":{i}}}", "y".repeat(80))).unwrap(); }
+        let s = { drop(s); Store::open(&p).unwrap() };
+        assert!(s.compact_due(&waiting_cfg(), 1_800_000_000, std::time::Duration::from_secs(10)).unwrap().compacted); assert!(!d.join(archive::SINCE_FILE).exists(), "nothing to note");
+    }
+    #[test]
+    fn a_first_archive_is_never_made_in_a_hubs_first_minutes() {
+        let sec = std::time::Duration::from_secs; let now = 1_800_000_000;
+        let d = tmp_dir("first-up"); let p = d.join("events.jsonl"); let orig = synth_log_bytes(250); std::fs::write(&p, &orig).unwrap();
+        // updated and gone back more than a week ago; now the second update
+        for note in ["over".to_string(), (now - 8 * DAY).to_string()] {
+            std::fs::write(d.join(archive::SINCE_FILE), &note).unwrap();
+            let s = Store::open(&p).unwrap();
+            for up in [10, 30, 599] { assert!(!s.compact_due(&waiting_cfg(), now, sec(up)).unwrap().compacted, "{note}, {up} s"); }
+            drop(s); assert!(!archive::archive_dir(&p).exists()); assert_eq!(std::fs::read(&p).unwrap(), orig, "{note}: going back shows everything");
+        }
+        let s = Store::open(&p).unwrap(); assert!(s.compact_due(&waiting_cfg(), now, UP).unwrap().compacted, "ten minutes on");
+        // a home with an archive has no such wait
+        for i in 0..200 { s.append(&format!("{{\"$\":\"X\",\"text\":\"{}\",\"at\":{i}}}", "y".repeat(80))).unwrap(); }
+        let s = { drop(s); Store::open(&p).unwrap() }; assert!(s.compact_due(&waiting_cfg(), now, sec(10)).unwrap().compacted);
+    }
+    #[test]
+    fn a_small_new_home_has_waited_by_the_time_it_is_big() {
+        let d = tmp_dir("first-new"); let p = d.join("events.jsonl"); let s = Store::open(&p).unwrap(); let now = 1_800_000_000;
+        s.append("{\"$\":\"X\",\"at\":1}").unwrap();
+        for day in 0..=8 { assert!(!s.compact_due(&waiting_cfg(), now + day * DAY, UP).unwrap().compacted, "too small"); }
+        for i in 0..200 { s.append(&format!("{{\"$\":\"X\",\"text\":\"{}\",\"at\":{i}}}", "y".repeat(80))).unwrap(); }
+        assert!(s.compact_due(&waiting_cfg(), now + 400 * DAY, UP).unwrap().compacted, "the first round that finds it big");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r152_compaction_preserves_the_existing_log_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        for mode in [0o600, 0o640, 0o644] {
+            let d = tmp_dir("compact-mode");
+            let p = d.join("events.jsonl");
+            std::fs::write(&p, synth_log_bytes(250)).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+            let store = Store::open(&p).unwrap();
+            assert!(store.compact(&small_cfg()).unwrap().compacted);
+            assert_eq!(p.metadata().unwrap().permissions().mode() & 0o777, mode);
+            let dir = archive::archive_dir(&p);
+            let read = mode & 0o044;
+            assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700 | read | (read >> 2));
+            for name in [archive::MANIFEST_FILE.to_owned(), archive::seg_filename(1), archive::idx_filename(1)] {
+                assert_eq!(dir.join(&name).metadata().unwrap().permissions().mode() & 0o777, mode, "{name}");
+            }
         }
     }
 
@@ -1514,6 +2138,269 @@ mod tests {
         assert_eq!(reopened2.all(), expected_after);
     }
 
+    #[cfg(unix)]
+    fn unreadable_at_start(name: &str, lookup: bool) {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        if !lookup && unsafe { libc::geteuid() } == 0 { return } // root can read mode 000
+        let d = tmp_dir("compact-access");
+        let p = d.join("events.jsonl");
+        std::fs::write(&p, synth_log_bytes(180)).unwrap();
+        let s = Store::open(&p).unwrap();
+        let expected = s.all();
+        let dir = archive::archive_dir(&p);
+        if name == archive::MANIFEST_FILE {
+            assert!(s.compact(&small_cfg()).unwrap().compacted);
+        } else {
+            assert!(s.compact_with_fault(&small_cfg(), Some(archive::CrashPoint::AfterHotSwapBeforeManifestSwap)).is_err());
+        }
+        drop(s);
+        let target = if name == archive::ARCHIVE_DIR { dir.clone() } else { dir.join(name) };
+        let before = tree(&d);
+        let saved = d.join("saved");
+        if lookup {
+            std::fs::rename(&target, &saved).unwrap();
+            symlink(&target, &target).unwrap();
+        } else {
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0)).unwrap();
+            assert_eq!(std::fs::read(&target).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        }
+        let attempt = Store::open(&p);
+        eprintln!("C111 {name} lookup={lookup} opened={:?} exit={:?}", attempt.as_ref().ok().map(Store::len), attempt.as_ref().err().map(crate::exit_code));
+        if lookup {
+            let _ = std::fs::remove_file(&target);
+            std::fs::rename(&saved, &target).unwrap();
+        } else if target.exists() {
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let err = attempt.err().expect("startup must refuse an unreadable archive");
+        assert!(format!("{err:#}").contains(name), "{err:#}");
+        assert_eq!(crate::exit_code(&err), crate::guard::EXIT_MACHINE);
+        assert_eq!(tree(&d), before, "recovery must leave the files intact");
+        for _ in 0..2 { assert_eq!(Store::open(&p).unwrap().all(), expected); }
+    }
+
+    #[cfg(unix)]
+    #[test] fn pending111_unreadable_marker() { unreadable_at_start(archive::COMMIT_PENDING, false) }
+    #[cfg(unix)]
+    #[test] fn pending111_unreadable_next() { unreadable_at_start(archive::MANIFEST_NEXT, false) }
+    #[cfg(unix)]
+    #[test] fn pending111_unreadable_manifest() { unreadable_at_start(archive::MANIFEST_FILE, false) }
+    #[cfg(unix)]
+    #[test] fn pending111_lookup() {
+        for name in [archive::MANIFEST_FILE, archive::COMMIT_PENDING, archive::MANIFEST_NEXT, archive::ARCHIVE_DIR] {
+            unreadable_at_start(name, true);
+        }
+    }
+
+    #[cfg(unix)]
+    fn cleanup_denied(point: archive::CrashPoint, retry_live: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 { return } // needs real permission denials
+        let d = tmp_dir("compact-denied");
+        let p = d.join("events.jsonl");
+        std::fs::write(&p, synth_log_bytes(180)).unwrap();
+        let s = Store::open(&p).unwrap();
+        let mut expected = s.all();
+        let dir = archive::archive_dir(&p);
+        let mut cfg = small_cfg();
+        if point == archive::CrashPoint::DenyArchive { cfg.hot_target_bytes = 0; }
+        let result = s.compact_with_fault(&cfg, Some(point));
+        assert_eq!(s.all(), expected, "read while cleanup is still denied");
+        let extra = r#"{"$":"X","at":1000}"#;
+        let append = s.append(extra);
+        let staged = std::fs::read(dir.join(archive::MANIFEST_NEXT)).unwrap();
+        let temp = p.with_file_name(format!("events.jsonl.compact.tmp.{}", std::process::id()));
+        let preserved = temp.exists() && dir.join(archive::COMMIT_PENDING).exists();
+        let refused = !retry_live || s.compact(&small_cfg()).is_err();
+        assert_eq!(s.all(), expected, "read after a refused retry");
+        for folder in [p.parent().unwrap(), dir.as_path()] {
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert!(result.is_err());
+        assert!(append.is_err(), "cannot save until the pending marker is disarmed");
+        assert_eq!(s.all(), expected);
+        if retry_live {
+            assert!(refused);
+            assert_eq!(std::fs::read(dir.join(archive::MANIFEST_NEXT)).unwrap(), staged);
+            assert!(s.compact(&small_cfg()).unwrap().compacted);
+            s.append(extra).unwrap();
+            expected.push(extra.into());
+        }
+        drop(s);
+        for _ in 0..2 {
+            let again = Store::open(&p).unwrap();
+            eprintln!("C111 {point:?} retry={retry_live} kept={preserved} append={append:?} expected={} got={}", expected.len(), again.len());
+            assert_eq!(again.len(), expected.len());
+            assert_eq!(again.all(), expected);
+        }
+        assert!(preserved);
+    }
+
+    #[cfg(unix)]
+    #[test] fn pending111_both_directories_denied() { cleanup_denied(archive::CrashPoint::DenyBoth, false); }
+    #[cfg(unix)]
+    #[test] fn pending111_only_archive_denied() { cleanup_denied(archive::CrashPoint::DenyArchive, false); }
+    #[cfg(unix)]
+    #[test] fn pending111_repeat_compaction() { cleanup_denied(archive::CrashPoint::DenyArchive, true); }
+
+    #[test]
+    fn pending111_short_original_uses_only_a_verified_staged_pair() {
+        for intact in [true, false] {
+            let d = tmp_dir("compact-short");
+            let p = d.join("events.jsonl");
+            let original = synth_log_bytes(180);
+            std::fs::write(&p, &original).unwrap();
+            let s = Store::open(&p).unwrap();
+            let mut expected = s.all();
+            assert_eq!(expected.len(), 180);
+            assert!(s.compact_with_fault(&small_cfg(), Some(archive::CrashPoint::AfterPendingBeforeHotSwap)).is_err());
+            drop(s);
+            let short = &original[..original.len() - 37];
+            OpenOptions::new().write(true).open(&p).unwrap().set_len(short.len() as u64).unwrap();
+            if !intact {
+                std::fs::write(archive::archive_dir(&p).join(archive::MANIFEST_NEXT), b"broken").unwrap();
+                expected.pop(); // the last message in the original is incomplete
+            }
+            for _ in 0..2 {
+                let again = Store::open(&p).unwrap();
+                assert_eq!(again.archived_lines() > 0, intact);
+                assert_eq!(again.all(), expected);
+                if !intact { assert_eq!(std::fs::read(&p).unwrap(), short); }
+            }
+        }
+    }
+
+    #[test]
+    fn pending111_older_writer_appended_after_abandoned_swap() {
+        let d = tmp_dir("compact-newer");
+        let p = d.join("events.jsonl");
+        std::fs::write(&p, synth_log_bytes(180)).unwrap();
+        let s = Store::open(&p).unwrap();
+        let mut expected = s.all();
+        assert!(s.compact_with_fault(&small_cfg(), Some(archive::CrashPoint::AfterPendingBeforeHotSwap)).is_err());
+        let extra = r#"{"$":"X","at":1000}"#;
+        s.append(extra).unwrap();
+        expected.push(extra.into());
+        drop(s);
+        for _ in 0..2 {
+            let again = Store::open(&p).unwrap();
+            assert_eq!(again.len(), expected.len());
+            assert_eq!(again.all(), expected);
+        }
+    }
+
+    #[test]
+    fn pending111_post_swap_growth_keeps_the_new_archive() {
+        let d = tmp_dir("compact-postswap");
+        let p = d.join("events.jsonl");
+        let original = synth_log_bytes(180);
+        std::fs::write(&p, &original).unwrap();
+        let s = Store::open(&p).unwrap();
+        let mut expected = s.all();
+        assert!(s.compact_with_fault(&small_cfg(), Some(archive::CrashPoint::AfterHotSwapBeforeManifestSwap)).is_err());
+        drop(s);
+        let extra = format!(r#"{{"$":"X","text":"{}"}}"#, "x".repeat(original.len()));
+        writeln!(OpenOptions::new().append(true).open(&p).unwrap(), "{extra}").unwrap();
+        expected.push(extra);
+        for _ in 0..2 { assert_eq!(Store::open(&p).unwrap().all(), expected); }
+    }
+
+    #[test]
+    fn pending111_existing_reader_and_index_across_b_retry() {
+        let d = tmp_dir("compact-held-reader");
+        let p = d.join("events.jsonl");
+        std::fs::write(&p, synth_log_bytes(500)).unwrap();
+        let s = Store::open(&p).unwrap();
+        let mut expected = s.all();
+        s.save_index().unwrap();
+        let old = beside(&p).unwrap();
+        let mut cfg = small_cfg();
+        cfg.hot_target_bytes = 0;
+        assert!(s.compact_with_fault(&cfg,Some(archive::CrashPoint::AfterHotSwapBeforeManifestSwap)).is_err());
+        assert_eq!(s.archived_lines(),expected.len());
+        assert_eq!(s.save_index().unwrap(),0);
+        assert_eq!(s.all(),expected);
+        assert!(beside(&p).is_err());
+        let extra = r#"{"$":"X","at":1000}"#;
+        s.append(extra).unwrap();
+        assert_eq!(old.all(),expected);
+        expected.push(extra.to_string());
+        assert_eq!(s.all(),expected);
+        s.save_index().unwrap();
+        drop(s);
+        for _ in 0..2 { assert_eq!(Store::open(&p).unwrap().all(),expected); }
+    }
+
+    #[test]
+    fn compact_keeps_serving_after_a_cutover_error() {
+        use archive::CrashPoint::*;
+        let mut failed = vec![];
+        for point in [FailStepARename, AfterHotSwapBeforeManifestSwap, AfterManifestSwapBeforePendingRemove, FailReopen] {
+            let d = tmp_dir("compact-live");
+            let p = d.join("events.jsonl");
+            std::fs::write(&p, synth_log_bytes(180)).unwrap();
+            let s = Store::open(&p).unwrap();
+            let mut expected = s.all();
+            let old_bytes = std::fs::metadata(&p).unwrap().len();
+            assert!(s.compact_with_fault(&small_cfg(), Some(point)).is_err());
+            let swapped = std::fs::metadata(&p).unwrap().len() < old_bytes;
+            assert_eq!(swapped, point != FailStepARename);
+            let live = s.range(0, expected.len()).is_ok_and(|rows| rows == expected);
+            let mut accepted = 0;
+            for i in 0..2 {
+                let extra = format!(r#"{{"$":"X","at":{},"text":"{}"}}"#, 900+i, "x".repeat(5000));
+                match s.append_many(&[&extra]) {
+                    Ok(start) => { assert_eq!(start, expected.len()); expected.push(extra); accepted += 1; }
+                    Err(e) => eprintln!("C46 {point:?} append {i} failed: {e}"),
+                }
+            }
+            let seam = s.range(0, expected.len()).is_ok_and(|rows| rows == expected);
+            if accepted == 2 {
+                assert!(s.compact(&small_cfg()).unwrap().compacted);
+                assert_eq!(s.all(), expected);
+            }
+            drop(s);
+            let again = Store::open(&p).unwrap();
+            let restart = again.all() == expected;
+            eprintln!("C46 {point:?} swapped={swapped} live={live} accepted={accepted} seam={seam} restart={restart} lines={}", again.len());
+            assert!(restart);
+            if !live || accepted != 2 || !seam { failed.push(point); }
+        }
+        assert!(failed.is_empty(), "live store failed after {failed:?}");
+    }
+
+    #[test]
+    fn compact_retries_the_same_manifest_before_another_compaction() {
+        let d = tmp_dir("compact-busy");
+        let p = d.join("events.jsonl");
+        std::fs::write(&p, synth_log_bytes(180)).unwrap();
+        let s = Store::open(&p).unwrap();
+        let mut expected = s.all();
+        let dir = archive::archive_dir(&p);
+        let obstacle = dir.join(archive::MANIFEST_FILE);
+        // A real rename failure, still there at the next append and the next compaction.
+        std::fs::create_dir_all(&obstacle).unwrap();
+        assert!(s.compact(&small_cfg()).is_err());
+        let staged = || std::fs::read(dir.join(archive::MANIFEST_NEXT)).unwrap();
+        let first = staged();
+        let cut = s.archived_lines();
+        assert!(cut > 0 && cut < expected.len());
+        assert_eq!(s.range(cut - 1, cut + 1).unwrap(), expected[cut - 1..cut + 1]);
+        let extra = r#"{"$":"X","at":900}"#;
+        assert!(s.append(extra).is_err());
+        assert!(s.compact(&small_cut()).is_err());
+        assert_eq!(staged(), first);
+        assert_eq!(s.all(), expected);
+        std::fs::remove_dir(&obstacle).unwrap();
+        assert!(s.compact(&small_cut()).unwrap().compacted);
+        assert!(s.archived_lines() > cut);
+        s.append(extra).unwrap();
+        expected.push(extra.into());
+        assert_eq!(s.all(), expected);
+        drop(s);
+        assert_eq!(Store::open(&p).unwrap().all(), expected);
+    }
+
     #[test]
     fn compact_crash_recovery_at_every_point() {
         let crashes = [
@@ -1521,6 +2408,7 @@ mod tests {
             archive::CrashPoint::AfterPendingBeforeHotSwap,
             archive::CrashPoint::AfterHotSwapBeforeManifestSwap,
             archive::CrashPoint::AfterManifestSwapBeforePendingRemove,
+            archive::CrashPoint::FailReopen,
         ];
         for (k, cp) in crashes.iter().enumerate() {
             let d = tmp_dir(&format!("compact-crash-{k}"));
@@ -1769,6 +2657,110 @@ mod tests {
         // Out-of-bounds must still return `no line {i}` error.
         let err = s.get_many(&[0, 3600, 1]).unwrap_err();
         assert!(err.to_string().contains("no line 3600"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn tail_spans_chunk_boundaries_ranges_and_drain() {
+        let mut ts = TailSpans::default();
+        assert!(ts.is_empty());
+        assert_eq!(ts.len(), 0);
+        assert!(ts.get(0).is_none());
+
+        let n = TAIL_CHUNK * 3 + 17;
+        ts.extend_from_iter((0..n).map(|i| Span(i as u64 * 100, i as u32 + 1)));
+        assert_eq!(ts.len(), n);
+        assert!(!ts.is_empty());
+        assert!(ts.get(n).is_none());
+
+        // Check every boundary index + random spots
+        for i in [0, 1, TAIL_CHUNK - 1, TAIL_CHUNK, TAIL_CHUNK + 1, TAIL_CHUNK * 2 - 1, TAIL_CHUNK * 2, n - 1] {
+            let Span(o, l) = ts.get(i).unwrap();
+            assert_eq!((o, l), (i as u64 * 100, i as u32 + 1));
+        }
+
+        // Check push_range across empty, single, intra-chunk, exact-boundary, and multi-chunk spans
+        for (a, b) in [
+            (0, 0),
+            (5, 5),
+            (0, 1),
+            (TAIL_CHUNK - 1, TAIL_CHUNK + 1),
+            (TAIL_CHUNK, TAIL_CHUNK * 2),
+            (TAIL_CHUNK - 3, TAIL_CHUNK * 2 + 5),
+            (0, n),
+            (n - 5, n + 100),
+        ] {
+            let mut out = Vec::new();
+            ts.push_range(a, b, &mut out);
+            let exp: Vec<(u64, u32)> = (a..b.min(n)).map(|i| (i as u64 * 100, i as u32 + 1)).collect();
+            assert_eq!(out, exp, "range {a}..{b}");
+        }
+
+        // Check drain_prefix: 0, partial within chunk, across chunk boundary, all
+        ts.drain_prefix(0);
+        assert_eq!(ts.len(), n);
+        ts.drain_prefix(10);
+        assert_eq!(ts.len(), n - 10);
+        assert_eq!(ts.get(0).unwrap().pair(), (1000, 11));
+        ts.drain_prefix(TAIL_CHUNK + 5);
+        assert_eq!(ts.len(), n - 10 - (TAIL_CHUNK + 5));
+        let base = 10 + TAIL_CHUNK + 5;
+        assert_eq!(ts.get(0).unwrap().pair(), (base as u64 * 100, base as u32 + 1));
+        ts.drain_prefix(ts.len());
+        assert!(ts.is_empty());
+
+        // Clear
+        ts.push(Span(42, 7));
+        assert_eq!(ts.len(), 1);
+        ts.clear();
+        assert!(ts.is_empty());
+    }
+
+    #[test]
+    #[ignore = "production-scale microbenchmark"]
+    fn bench_tail_spans_append_500k() {
+        let total = 524_290usize; // crosses 2^19 = 524,288 boundary
+        let batch = 4usize;
+
+        let mut flat: Vec<Span> = Vec::new();
+        let mut flat_max_ns = 0u128;
+        let t0 = std::time::Instant::now();
+        let mut i = 0usize;
+        while i < total {
+            let end = (i + batch).min(total);
+            let s = std::time::Instant::now();
+            flat.extend((i..end).map(|k| Span(k as u64 * 64, 60)));
+            let dt = s.elapsed().as_nanos();
+            if dt > flat_max_ns { flat_max_ns = dt; }
+            i = end;
+        }
+        let d_flat = t0.elapsed();
+
+        let mut chunked = TailSpans::default();
+        let mut chunked_max_ns = 0u128;
+        let t1 = std::time::Instant::now();
+        let mut j = 0usize;
+        while j < total {
+            let end = (j + batch).min(total);
+            let s = std::time::Instant::now();
+            chunked.extend_from_iter((j..end).map(|k| Span(k as u64 * 64, 60)));
+            let dt = s.elapsed().as_nanos();
+            if dt > chunked_max_ns { chunked_max_ns = dt; }
+            j = end;
+        }
+        let d_chunked = t1.elapsed();
+
+        assert_eq!(flat.len(), total);
+        assert_eq!(chunked.len(), total);
+        assert_eq!(flat[total - 1].pair(), chunked.get(total - 1).unwrap().pair());
+
+        eprintln!(
+            "BENCH TailSpans append (524k spans, batch=4): flat max_spike={:.2}us (total {:.2}ms) | chunked max_spike={:.2}us (total {:.2}ms) | max_spike_speedup={:.1}x",
+            flat_max_ns as f64 / 1e3,
+            d_flat.as_secs_f64() * 1e3,
+            chunked_max_ns as f64 / 1e3,
+            d_chunked.as_secs_f64() * 1e3,
+            flat_max_ns as f64 / chunked_max_ns.max(1) as f64,
+        );
     }
 
 }

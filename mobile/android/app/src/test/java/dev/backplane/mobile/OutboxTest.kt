@@ -106,6 +106,18 @@ class OutboxTest {
         assertEquals("The hub did not answer", BoxDraft.still("The hub did not answer", "Offline", true)) // still true with a line
     }
 
+    // ---- what a new thread is asked for with
+    @Test fun aNewThreadIsAskedForWithThePicksAlone() {
+        fun sent(c: DNewThreadChoice) = c.into(org.json.JSONObject(), skipEmpty = true).let { o -> o.keys().asSequence().associateWith { o.getString(it) } }
+        assertEquals(emptyMap<String, String>(), sent(DNewThreadChoice())) // the rest is the hub's default, as on the desktop
+        assertEquals(mapOf("provider" to "claude", "model" to "", "runtime" to "approval-required"), sent(DNewThreadChoice().set("provider", "claude").set("runtime", "approval-required"))) // the default model is a pick too
+    }
+    @Test fun theNewThreadScreenSaysTheApprovalLevelTheHubSays() {
+        fun of(s: String) = parsePicker(org.json.JSONObject(s)).approval
+        assertEquals("Full access", of("""{"chip":"claude / opus / auto","sections":[{"title":"Permissions","action":"runtime","choices":[{"label":"Approval required","value":"approval-required","on":false},{"label":"Full access","value":"full-access","on":true}]}]}"""))
+        assertEquals("", of("""{"chip":"x","sections":[]}"""))
+    }
+
     // a pressed Start that waits for the line
     private val pressed = StartWait(1_000_000, "aa", "p1", DNewThreadChoice(provider = "claude", model = ""), listOf(10, 20), left = false)
     private fun StartWait.at(now: Long, mark: String = "aa", pics: List<Int> = listOf(10, 20), once: Boolean = true) = goes(now, mark, pics, once)
@@ -126,5 +138,22 @@ class OutboxTest {
         val box = BoxDraft.key("desk:3797", "new/p1"); val keys = listOf(box, BoxDraft.idKey(box), BoxDraft.waitKey(box), "t1", BoxDraft.waitKey(BoxDraft.key("other:1", "new/p1")))
         assertEquals(listOf(box), BoxDraft.waiting("desk:3797", keys))
         assertEquals(keys.take(3), BoxDraft.of("desk:3797", keys)) // forgotten with its computer
+    }
+
+    // ---- Edit on a waiting message
+    @Test fun wordsTakenBackGoUnderWhatTheDraftHolds() {
+        assertEquals("waited", Outbox.draft("", "waited")); assertEquals("waited", Outbox.draft(" \n", "waited")); assertEquals("typed\n\nwaited", Outbox.draft("typed \n", "waited"))
+    }
+    /** The hub takes the message out, then answers. A page's own scope is cancelled when it is left, and the words went with it. DataClient and a page need Android, so who asks, and what comes first after the answer, is read in the source. */
+    @Test fun aWaitingMessageTakenBackDoesNotNeedItsPage() {
+        fun src(name: String) = java.io.File("src/main/java/dev/backplane/mobile/$name").readText()
+        fun part(s: String, from: String, to: String): String { val at = s.indexOf(from); assertTrue("no $from", at >= 0); return s.substring(at, s.indexOf(to, at + from.length).let { if (it < 0) s.length else it }) }
+        val strip = part(src("DataExtras.kt"), "fun QueueStrip(", "\n}\n")
+        assertFalse("the strip asks in its page's scope", "rememberCoroutineScope" in strip || "scope.launch" in strip)
+        val client = src("DataClient.kt")
+        assertTrue("scope.launch { try { queueAct(tid, b)" in part(client, "fun queuePress(", "\n    }\n"))
+        val act = part(client, "suspend fun queueAct(", "\n    }\n"); val back = act.indexOf("backToDraft(tid, words)")
+        assertTrue("the words wait for another answer", back > act.indexOf("call(\"queue.act\"") && back < act.indexOf("loadQueue(tid)"))
+        assertTrue("backToDraft(tid, it.text)" in part(client, "fun outboxAct(", "\n    }\n"))
     }
 }

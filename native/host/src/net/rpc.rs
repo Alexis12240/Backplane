@@ -44,6 +44,7 @@ pub(super) async fn post_once(sync: &FarSync, hub: &Arc<Hub>, link: &str, body: 
 async fn told(hub: &Arc<Hub>, link: &str, r: super::botnet::Resp) -> (u16, String) {
     // the link's own answer says whether that machine is up, at once (the sidebar's "desktop is off"; mirror.rs also asks each minute),
     // unless the peer announced a planned restart (`peer_draining`) whose grace window has not yet expired.
+    if !unavailable(r.code) { hub.mirrors().set_unlisted(link, r.code == 401 && r.body.trim() == super::peering::UNLISTED) }
     let away = unavailable(r.code) && !super::peerws::is_draining(&hub.cfg.home, link);
     hub.mirrors().set_away(link, away); hub.mirrors().publish(hub).await;
     (r.code, r.body)
@@ -109,9 +110,16 @@ fn pull_loop(sync: Arc<FarSync>, hub: Arc<Hub>, watching: Watching, pulling: Arc
                 break;
             }
             let (code, text) = post(&sync, &hub, &link, &body).await;
-            if code != 200 { failed += 1; if failed > 4 || code == 403 || code == 404 { break } tokio::time::sleep(std::time::Duration::from_secs(2)).await; continue }
+            // A sign-in page can also be a 200. Only a real pull, even
+            // one with no frames this time, clears the failure count.
+            let reply = if code == 200 { serde_json::from_str::<Value>(&text).ok() } else { None };
+            let Some(v) = reply.filter(|v| v["frames"].is_array()) else {
+                failed += 1;
+                if failed > 4 || code == 403 || code == 404 { break }
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                continue;
+            };
             failed = 0;
-            let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
             for f in super::farview::frames_of(&v) { match f { crate::hub::Out::Value(j) => { hub.push(client, term_here(j, &link)); } crate::hub::Out::Raw(b) => { hub.push_raw(client, b); } crate::hub::Out::Close => {} } }
             if v["gone"] == true { break }
         }
@@ -136,6 +144,8 @@ impl Router {
     /// there, where it cuts into the running turn, and the thread's queue strip shows it while it has not arrived. None for anything else.
     /// A person's post in a room there (`bots.post`) is held the same way, under the room: the owner logs it once by its id (`msg`), however often it is posted.
     async fn hold(&self, hub: &Arc<Hub>, id: &Value, m: &str, p: &Value) -> Option<Value> {
+        // what is attached stays on this machine: refused here, or the message would arrive without it
+        if m == "turn.start" && p["attachments"].as_array().is_some_and(|a| !a.is_empty()) && !far::params_link(p).is_empty() { return err(id, crate::files::attach::IMAGES_HERE).pop() }
         if !held_method(m) || self.copy { return None }
         let l = far::params_link(p); if l.is_empty() || !self.sync.mine(&l) { return None }
         let mut local = far::params_local(p, &l); if let Some(o) = local.as_object_mut() { o.remove("on"); }
@@ -155,7 +165,8 @@ impl Router {
                 _ => return err(id, "empty or invalid post").pop(),
             }
         }
-        self.out.hold_m(&th, &l, m, &msg, local, farsend::now_ms()); self.work(hub);
+        if let Err(e) = self.out.hold_m(&th, &l, m, &msg, local, farsend::now_ms()) { return err(id, e).pop() }
+        self.work(hub);
         Some(json!({"t":"reply","id":id,"ok":true,"result":{"held":true,"state":"queued"}}))
     }
     /// Typed text for a terminal of another machine: its place in the text is taken here, in the order asked. None for any other request.
@@ -229,6 +240,9 @@ impl Parts {
                 spawn_drop(sync.clone(), hub.clone(), old_link.clone(), client);
             }
         }
+        // A new thread there is named here, once for every time it is asked for (commands/plan.rs `create`): the owner that made it, lost the answer and
+        // restarted finds it by that name. One that came with a name keeps it (the window's New thread, a phone's).
+        if m == "thread.create" && ["clientKey", "creationKey"].iter().all(|k| local[*k].as_str().unwrap_or("").is_empty()) { local["clientKey"] = json!(hex::encode(super::pairing::urandom(16))); }
         let body = if viewer { json!({"id": 0, "m": "viewer.call", "p": {"sub": client, "m": m, "p": local}}).to_string() } else { json!({"id": 0, "m": m, "p": local}).to_string() };
         if m == "machine.term.read" { self.kept.left(l, local["thread"].as_str().unwrap_or("")).await }
         let body = nonced(&body);
@@ -555,16 +569,15 @@ async fn rejoin(at: &Parts, hub: &Arc<Hub>, client: u64, link: &str, key: &str) 
 /// The worker of the held messages: each thread's oldest goes to its machine (several machines at once), the owner's answer decides (farsend::outcome), and when
 /// what the strip shows changes the views are told (the window asks again) and the phones get a `queue` push for the thread.
 async fn send_held(sync: Arc<FarSync>, hub: std::sync::Weak<Hub>, out: Arc<Outbox>) {
-    let busy: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
     let mut shown = vec![];
     loop {
         let Some(h) = hub.upgrade() else { return };
         let now = farsend::now_ms();
-        let b = busy.lock().unwrap().clone();
-        for item in farsend::due(&out.items(), now, &b) {
-            busy.lock().unwrap().push(item.msg.clone());
-            let (sync, hub2, out2, busy2) = (sync.clone(), h.clone(), out.clone(), busy.clone());
+        for trip in out.take_due(now) {
+            let (sync, hub2, out2) = (sync.clone(), h.clone(), out.clone());
             tokio::spawn(async move {
+                let item = &trip.item;
+                if !super::threadmove::wanted(&hub2, item).await { out2.forget(&item.msg); return }
                 let body = item.body().to_string();
                 let images = if item.m == "bots.post" && item.p["attachments"].is_array() {
                     match crate::bots::api::of(&hub2) {
@@ -586,8 +599,6 @@ async fn send_held(sync: Arc<FarSync>, hub: std::sync::Weak<Hub>, out: Arc<Outbo
                     text
                 };
                 out2.answered(&item.msg, code, &text, farsend::now_ms());
-                busy2.lock().unwrap().retain(|m| *m != item.msg);
-                out2.kick.notify_one();
             });
         }
         let now_shown = out.shown(farsend::now_ms());
@@ -683,6 +694,11 @@ pub(crate) async fn serve_authenticated(copy: bool, sync: &Arc<FarSync>, hub: &A
     let Ok(o) = serde_json::from_slice::<Value>(body) else { return HttpReply::text("400 Bad Request", "not JSON") };
     sync.once.run(&link, &o, body, Box::pin(serve_own(sync, hub, link.clone(), &o))).await
 }
+/// What a request that needs the agents or the bots is told while this hub starts or ends: nothing was done, ask again. The sender takes it for a machine that is off.
+fn not_ready() -> HttpReply { HttpReply { status: "503 Service Unavailable", ctype: "text/plain".into(), extra: NOT_READY.into(), body: b"not ready: this machine is starting or ending".to_vec() } }
+#[cfg(test)] pub(super) fn not_ready_for_tests() -> HttpReply { not_ready() }
+const NOT_READY: &str = "Retry-After: 2\r\n";
+pub(super) fn is_not_ready(r: &HttpReply) -> bool { r.status.starts_with("503") && r.extra == NOT_READY }
 /// The request `o` of the owner's own machine `link`, run here.
 async fn serve_own(sync: &Arc<FarSync>, hub: &Arc<Hub>, link: String, o: &Value) -> HttpReply {
     let m = o["m"].as_str().unwrap_or("");
@@ -705,9 +721,11 @@ async fn serve_own(sync: &Arc<FarSync>, hub: &Arc<Hub>, link: String, o: &Value)
         // an agent here showed a drawing: the windows of the owner's other machines show it too (their thread is this one through the link)
         "viewer.show" => {
             let g = |k: &str| o["p"][k].as_str().unwrap_or("").to_string();
-            if !g("thread").is_empty() && !g("kind").is_empty() { hub.push_all(&json!({"t":"view","thread": far::id(&link, &g("thread")),"path": g("path"),"kind": g("kind")})); }
+            if !g("thread").is_empty() && !g("kind").is_empty() { hub.push_all(&json!({"t":"view","thread": far::id(&link, &g("thread")),"path": g("path"),"kind": g("kind"),"asked": o["p"]["asked"] == true})); }
             return json_reply(&json!({"t":"reply","ok":true}))
         }
+        // an agent there opened a link: the window here that shows its thread opens it (files/openlink.rs)
+        "link.open" => return json_reply(&crate::files::openlink::far(hub, &link, &o["p"]).await),
         // a paired machine viewing a thread's browser here: newest JPEG frame + tabs metadata
         "browser.screen" => return json_reply(&crate::term::driver::far_screen(hub, &link, p["bot"].as_str().unwrap_or("")).await),
         // a paired machine's browser tabs changed: mirror under `browser.tabs.<link>~<bot>` so rail badges and tab strips stay live
@@ -736,6 +754,8 @@ async fn serve_own(sync: &Arc<FarSync>, hub: &Arc<Hub>, link: String, o: &Value)
     }
     if m == "bots.mesh_code" { return super::mesh::serve_code(sync, hub, &o.get("p").cloned().unwrap_or(Value::Null)).await }
     if m == "ring.front" { return json_reply(&crate::bots::front::serve(hub, &link, &p).await) }
+    // (whether that machine is there may be asked at any time, and a thread moves without them; everything else of the home needs the bots)
+    if m.starts_with("home.") && !matches!(m, "home.ping" | "home.ring" | "home.thread_adopt" | "home.thread_pull") || m == "bot.stage.delta" { if !hub.start_gate.passed().await { return not_ready() } }
     if m.starts_with("home.") || m == "bot.stage.delta" { return json_reply(&super::homemove::serve(hub, &link, m, &p).await) }
     // the owner's sync accounts (settings/accounts_sync.rs): only ever between the owner's own machines (checked above)
     if m == "accounts.sync" || m == "accounts.drop" { return json_reply(&crate::settings::accounts_sync::serve(hub, &link, m, &p).await) }
@@ -773,16 +793,23 @@ async fn serve_own(sync: &Arc<FarSync>, hub: &Arc<Hub>, link: String, o: &Value)
     // as a local client's request (Far.client), here and never onward: the reply frame is the answer
     let msg = if m == "turn.start" { p["msg"].as_str().unwrap_or("").to_string() } else { String::new() };
     if taken_before(&link, &msg) { return json_reply(&json!({"t":"reply","id":0,"ok":true})) }
+    // (a person's message: the sender keeps it and sends it to the next hub here)
+    if m == "turn.start" && hub.start_gate.ending() { return not_ready() }
+    // (no part of this hub answers `m` yet: it would be "unknown", and a message would be taken by the hub itself, with nobody to start its turn)
+    if hub.rpc_for(m).is_none() && !hub.start_gate.passed().await { return not_ready() }
     let mut c = Conn { local_view_socket: false, sent: vec![], client: hub.fresh_client(), gen: "far".into(), view_id: String::new(), target: Value::Null, cbor: false, lastrev: 0 };
     let t0 = std::time::Instant::now();
     let out = hub.request_here(&mut c, &json!({"id": 0, "m": m, "p": p})).await;
     if t0.elapsed() > std::time::Duration::from_secs(3) { eprintln!("far: {m} from {link} took {} ms here", t0.elapsed().as_millis()); }
-    match out.into_iter().find(|v| v["t"] == "reply") { Some(v) => { if v["ok"] == true { taken(&link, &msg) } json_reply(&v) } None => HttpReply::text("500 Internal Server Error", "no answer") }
+    match out.into_iter().find(|v| v["t"] == "reply") { Some(v) => {
+        // the agents were closed under it. Its number is noted on the disk (data/posted.rs): sent again to the next hub, it is not posted twice if it is in the log already
+        if m == "turn.start" && v["ok"] != true && hub.start_gate.ending() && matches!(v["error"].as_str(), Some(crate::agents::NO_ACTOR | crate::agents::UNSURE)) { return not_ready() }
+        if v["ok"] == true { taken(&link, &msg) } json_reply(&v) } None => HttpReply::text("500 Internal Server Error", "no answer") }
 }
 /// The bots lane's requests between machines: a room's members, a post in it
 const FAR_BOTS: &[&str] = &["bots.room_sync", "bots.room_post", "bots.list", "bots.room_join", "bots.room_leave", "bots.hello",
     // a swarm across machines (bots/xswarm.rs)
-    "bots.swarm_join", "bots.swarm_image", "bots.room_image_get", "bots.swarm_sync", "bots.swarm_post", "bots.swarm_state", "bots.swarm_act", "bots.swarm_tell"];
+    "bots.swarm_join", "bots.swarm_adopt", "bots.swarm_image", "bots.room_image_get", "bots.swarm_sync", "bots.swarm_post", "bots.swarm_state", "bots.swarm_act", "bots.swarm_tell"];
 /// `Fm.names` the owner's machines may call here (Fm.remote)
 const MCP_REMOTE: &[&str] = &["thread_send", "thread_wait_now", "thread_interrupt", "thread_update", "thread_list", "thread_launch", "machine_list", "thread_read", "thread_handoff", "plane_read", "launch_report", "thread_settle", "lock_acquire", "lock_release"];
 fn status(code: u16) -> &'static str { match code { 200 => "200 OK", 400 => "400 Bad Request", 403 => "403 Forbidden", 409 => "409 Conflict", 503 => "503 Service Unavailable", _ => "500 Internal Server Error" } }

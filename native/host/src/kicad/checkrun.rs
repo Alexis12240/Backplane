@@ -20,7 +20,7 @@
 //! so a restart shows the last result at once, fresh or stale. When this machine cannot take a run (memory) or is busy, and the setting
 //! `checks.remote` names another machine of the person's with the same KiCad build, the run goes there (`Remote`); never to a Boat.
 use super::{cad, embed, findings::{self as fd, Counts, Do, Finding, Sched}, ipc, kserve as ks, project};
-use crate::{api::{Caller, Fut, RpcHandler}, hub::{now_ms, Hub}};
+use crate::{agents::proc::file_work, api::{Caller, Fut, RpcHandler}, hub::{now_ms, Hub}};
 use serde_json::{json, Value};
 use std::{collections::{BTreeMap, HashMap}, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock, Weak}, time::Duration};
 
@@ -334,6 +334,7 @@ impl Proj {
                 let going = x.sched.running_since > 0 && !x.sched.running_editor && x.sched.running_rev == x.sched.disk_rev;
                 if saved && (going || (state_word(x) == "fresh" && !(x.in_editor && x.unsaved))) { continue }
                 x.sched.demand = true;
+                x.deferred.clear(); // why an earlier run waits says nothing of this one: the loop looks at the machine again
                 x.full_next = full;
                 x.saved_next |= saved;
             }
@@ -379,7 +380,7 @@ fn marker_clicked(pro: &str, ev: &Value) {
     let hub = ag.hub.clone();
     tokio::spawn(async move {
         let (p2, e2) = (pro.clone(), ev.clone());
-        let Some((kind, id, title)) = tokio::task::spawn_blocking(move || clicked_row(&p2, &e2, &|f| std::fs::read_to_string(f).ok())).await.ok().flatten() else { eprintln!("checks: KiCad's marker clicked: no row of it in {pro}"); return };
+        let Some((kind, id, title)) = tokio::task::spawn_blocking(move || clicked_row(&p2, &e2, &|f| crate::plat::read_text(f).ok())).await.ok().flatten() else { eprintln!("checks: KiCad's marker clicked: no row of it in {pro}"); return };
         // the row only, not the panel: opening it beside the editor narrowed KiCad and slid the canvas under the person's pointer (their
         // next press, meant for the board, landed on the panel: Hubble, real_use). The client selects it in an open Checks panel, else
         // shows its title on the strip's checks chip, and the panel opens on it when the chip (or its tab) is pressed.
@@ -484,6 +485,16 @@ pub async fn watch_now(hub: &Arc<Hub>, pro: &str) -> Result<Value, String> {
 
 // Cache --------------------------------------------------------------------------------------------------------------------------
 
+/// `cache_dir`, there, made on the blocking pool: every check of an edit asks for it, and a runtime worker would wait out a busy disk.
+async fn made_cache_dir(hub: &Hub) -> PathBuf {
+    let dir = cache_dir(hub); let d = dir.clone();
+    let _ = file_work(move || { #[cfg(test)] crate::agents::proc::tests::note(&d, "write"); let _ = std::fs::create_dir_all(&d); }).await;
+    dir
+}
+/// A file kicad-cli wrote for one answer, read and removed on the blocking pool; None when it wrote none. Returns when it is gone.
+async fn taken(file: PathBuf) -> Option<String> {
+    file_work(move || { #[cfg(test)] crate::agents::proc::tests::note(&file, "remove"); let text = std::fs::read_to_string(&file).ok(); let _ = std::fs::remove_file(&file); text }).await.ok().flatten()
+}
 fn cache_dir(hub: &Hub) -> PathBuf { hub.cfg.home.join("cache").join("checks") }
 fn cache_file(hub: &Hub, pro: &str) -> PathBuf { cache_dir(hub).join(format!("{}.json", ks::digest(pro))) }
 fn save(hub: &Hub, pro: &str, p: &Proj) {
@@ -561,7 +572,7 @@ async fn publish(hub: &Arc<Hub>, pro: &str) {
     if let Some((rev, pcb)) = look {
         let rt = ipc::runtime(hub).await;
         let guarded = crate::review::stockdrc::guarded(&rt.caps, &rt.version);
-        let fills = guarded || tokio::task::spawn_blocking(move || std::fs::read_to_string(&pcb).map(|t| crate::review::stockdrc::has_fills(&t)).unwrap_or(false)).await.unwrap_or(false);
+        let fills = guarded || tokio::task::spawn_blocking(move || crate::plat::read_text(&pcb).map(|t| crate::review::stockdrc::has_fills(&t)).unwrap_or(false)).await.unwrap_or(false);
         if let Some(p) = state().lock().unwrap().get_mut(pro) { p.guard = Guard { rev, unguarded: !guarded && fills } }
         if !guarded && fills { use crate::review::stockdrc as sd; register_source(sd::SOURCE, sd::LABEL) }
     }
@@ -749,7 +760,9 @@ async fn run(hub: &Arc<Hub>, pro: &str, f: &project::Files, s: &'static str, rev
     if waited { publish(hub, pro).await }
     let t0 = now_ms();
     let mut editor = None;
+    let deep = if s == "drc" { refused(hub, &f.pcb).await } else { None };
     let (o, peak) = match &host {
+        _ if deep.is_some() => (deep.map(Err), 0),
         Some(r) => (run_remote(hub, r, pro, f, s, &cancel, full).await, 0),
         None if in_editor => match run_editor(hub, pro, f, s, &cancel, full).await {
             Some((o, unsaved)) => { editor = Some(unsaved); (o, 0) }
@@ -805,13 +818,18 @@ async fn run_cli(hub: &Arc<Hub>, pro: &str, f: &project::Files, s: &str, cancel:
     let rt = ipc::runtime(hub).await;
     if rt.cli.is_empty() { return (Some(Err("KiCad is not installed on this machine (no kicad-cli)".into())), 0) }
     let dir = cache_dir(hub).join(ks::digest(pro));
-    let _ = std::fs::create_dir_all(&dir);
     let Some(c) = cad::CHECKS.iter().find(|c| c.id == s) else { return (None, 0) };
     let argv = cad::fill(c.argv, &[("cli", &rt.cli), ("pcb", &f.pcb), ("sch", &f.sch), ("out", &dir.to_string_lossy())]);
     let report = dir.join(c.report);
-    let _ = std::fs::remove_file(&report);
+    let (h, old, version) = (hub.clone(), report.clone(), rt.version.clone());
+    let Ok(config) = file_work(move || {
+        #[cfg(test)] { crate::agents::proc::tests::note(&dir, "write"); crate::agents::proc::tests::note(&old, "remove"); }
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::remove_file(&old); // before the run: what is there after it is this run's
+        (!full).then(|| lib_free_config(&h, &version))
+    }).await else { return (None, 0) };
     let mut cmd = low_priority(&argv);
-    if !full { cmd.env("KICAD_CONFIG_HOME", lib_free_config(hub, &rt.version)); }
+    if let Some(d) = config { cmd.env("KICAD_CONFIG_HOME", d); }
     cmd.kill_on_drop(true).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     let child = match cmd.spawn() { Ok(c) => c, Err(e) => return (Some(Err(format!("could not start kicad-cli: {e}"))), 0) };
     let pid = child.id().unwrap_or(0);
@@ -851,18 +869,24 @@ async fn run_cli(hub: &Arc<Hub>, pro: &str, f: &project::Files, s: &str, cancel:
 #[cfg(unix)] fn killed(st: &std::process::ExitStatus) -> bool { use std::os::unix::process::ExitStatusExt; st.signal() == Some(9) }
 #[cfg(not(unix))] fn killed(_: &std::process::ExitStatus) -> bool { false }
 
+/// Why the KiCad here does not check the board at `path` (a board with more copper layers than it knows); None for any other document.
+pub async fn refused(hub: &Arc<Hub>, path: &str) -> Option<String> {
+    if !super::deeplayers::is_board(path) { return None }
+    let (cli, path) = (ipc::runtime(hub).await.cli.clone(), PathBuf::from(path));
+    tokio::task::spawn_blocking(move || super::deeplayers::board_refused(&cli, &path)).await.ok().flatten()
+}
 /// KiCad's check of one saved document as kicad-cli reports it (JSON): DRC of a board, ERC of a schematic. For `kicad_edit`, which says
 /// what an edit added to it (kedit::check_delta). None: no kicad-cli, or no report within 90 s.
 pub async fn report_of(hub: &Arc<Hub>, path: &str) -> Option<Value> {
-    let rt = ipc::runtime(hub).await; if rt.cli.is_empty() { return None }
-    let board = path.ends_with(".kicad_pcb"); let dir = cache_dir(hub); let _ = std::fs::create_dir_all(&dir);
+    let rt = ipc::runtime(hub).await; if rt.cli.is_empty() || refused(hub, path).await.is_some() { return None }
+    let board = path.ends_with(".kicad_pcb"); let dir = made_cache_dir(hub).await;
     let out = dir.join(format!("edit-{}-{}.json", std::process::id(), ks::digest(&format!("{path}{:?}", std::time::Instant::now()))));
     let target = if board { path.to_string() } else { root_sch(path) };
     let argv: Vec<String> = [rt.cli.as_str(), if board { "pcb" } else { "sch" }, if board { "drc" } else { "erc" }, "--format", "json", "--units", "mm", "-o", &out.to_string_lossy(), &target].iter().map(|s| s.to_string()).chain(board.then(|| "--schematic-parity".to_string())).collect();
     let mut cmd = low_priority(&argv);
     cmd.kill_on_drop(true).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     let done = tokio::time::timeout(Duration::from_secs(90), async { cmd.spawn().ok()?.wait().await.ok() }).await;
-    let text = std::fs::read_to_string(&out).ok(); let _ = std::fs::remove_file(&out);
+    let text = taken(out).await;
     done.ok().flatten()?; serde_json::from_str(&text?).ok()
 }
 /// The last checks `kicad_edit` ran after its saves: (document, the revision of everything they read, when, the report). An edit that
@@ -881,7 +905,7 @@ fn check_rev(path: &str, cli: &str, root: &str, version: &str, config: Option<&P
     let mut files = vec![]; sheet_files(dir, 3, &mut files); if files.len() > 256 { return None }
     for f in files.clone() { files.push(PathBuf::from(format!("{}.backplane.json", f.to_string_lossy()))) }
     for e in std::fs::read_dir(dir).ok()?.flatten() { let n = e.file_name().to_string_lossy().into_owned(); if !n.starts_with('~') && (n.contains(".kicad_") || n.ends_with("-lib-table")) { files.push(e.path()) } }
-    let settings: Value = serde_json::from_slice(&std::fs::read(&pro).ok()?).ok()?;
+    let settings: Value = serde_json::from_slice(&crate::plat::read_file(&pro).ok()?).ok()?;
     for part in ["pcbnew", "schematic"] { match settings[part]["page_layout_descr_file"].as_str().unwrap_or("") { "" => {} s if s.contains(['/', '\\', '$']) => return None, s => files.push(PathBuf::from(s)) } } // KiCad looks in its own folder first, then in the project's
     files.extend([PathBuf::from(path), PathBuf::from(cli)]);
     files.extend(super::klib::LibIndex::check_inputs(dir, root, version, config)?);
@@ -919,6 +943,34 @@ pub async fn report_after(hub: &Arc<Hub>, path: &str) -> Option<Value> {
         if tokio::task::spawn_blocking(move || followed(&p)).await.unwrap_or(false) { keep(path, rev, report.clone()) }
     } }
     Some(report)
+}
+/// The `audit` op's ERC: the kept report of these very files (an edit's own check after its save, or the last audit), else a new one, kept.
+/// Never the background check's, which may have run without the library checks.
+pub async fn report_kept(hub: &Arc<Hub>, path: &str) -> Option<Value> {
+    if KEPT.lock().unwrap().iter().any(|(p, ..)| p == path) { if let Some(v) = rev_of(hub, path).await.and_then(|r| kept(path, &r)) { return Some(v) } }
+    report_after(hub, path).await
+}
+/// The netlists the `nets` op exported last, as `KEPT` keeps reports and by the same revision: the export opens no file that ERC does not
+/// (traced). What is kept is what the op answers from, the parts and each net's pins, a small part of the file.
+static KEPT_NETS: Mutex<Vec<(String, String, std::time::Instant, Arc<Nets>)>> = Mutex::new(vec![]);
+/// The parts of a netlist, and the pins on each of its nets.
+pub type Nets = (Vec<String>, std::collections::BTreeMap<String, Vec<String>>);
+/// The largest netlist file whose nets are kept.
+const NETLIST_MOST: usize = 32 << 20;
+/// `export_netlist` read, or what was kept of it when no file it reads changed. A failed or incomplete export is never kept.
+pub async fn netlist_kept(hub: &Arc<Hub>, path: &str) -> Result<Arc<Nets>, String> {
+    let rev = rev_of(hub, path).await;
+    if let Some(rev) = &rev { if let Some(b) = KEPT_NETS.lock().unwrap().iter().find(|(p, r, at, _)| p == path && r == rev && at.elapsed() < KEPT_FOR).map(|(.., b)| b.clone()) { return Ok(b) } }
+    let file = export_netlist(hub, path).await?;
+    let (bytes, nets) = tokio::task::spawn_blocking(move || { let b = std::fs::read(&file).unwrap_or_default(); let _ = std::fs::remove_file(&file); (b.len(), Arc::new(super::sch_audit::read_netlist(&b))) }).await.map_err(|e| e.to_string())?;
+    if let Some(rev) = rev.filter(|_| bytes > 0 && bytes <= NETLIST_MOST) { if rev_of(hub, path).await.as_ref() == Some(&rev) {
+        let p = path.to_string();
+        if tokio::task::spawn_blocking(move || followed(&p)).await.unwrap_or(false) {
+            let mut k = KEPT_NETS.lock().unwrap(); k.retain(|(p, ..)| p != path); if k.len() >= KEPT_MOST { k.remove(0); }
+            k.push((path.into(), rev, std::time::Instant::now(), nets.clone()));
+        }
+    } }
+    Ok(nets)
 }
 /// KiCad's check of one saved document, reusing the background check's finished report when its revision matches the files on disk
 /// right now (`cached_report`), else the last edit's own check of these files (`report_after`), otherwise running kicad-cli
@@ -1065,13 +1117,13 @@ fn cached_report(path: &str) -> Option<Value> {
 /// The saved schematic's netlist as {reference: {pin: net}}, from kicad-cli's export (for `kicad_edit`: the nets of the parts an edit added).
 pub async fn netlist_of(hub: &Arc<Hub>, path: &str) -> Option<Value> {
     let rt = ipc::runtime(hub).await; if rt.cli.is_empty() { return None }
-    let dir = cache_dir(hub); let _ = std::fs::create_dir_all(&dir);
+    let dir = made_cache_dir(hub).await;
     let out = dir.join(format!("edit-{}-{}.xml", std::process::id(), ks::digest(&format!("{path}{:?}", std::time::Instant::now()))));
     let argv: Vec<String> = [rt.cli.as_str(), "sch", "export", "netlist", "--format", "kicadxml", "-o", &cli_path(&out.to_string_lossy()), &cli_path(&root_sch(path))].iter().map(|s| s.to_string()).collect();
     let mut cmd = low_priority(&argv);
     cmd.kill_on_drop(true).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     let done = tokio::time::timeout(Duration::from_secs(90), async { cmd.spawn().ok()?.wait().await.ok() }).await;
-    let text = std::fs::read_to_string(&out).ok(); let _ = std::fs::remove_file(&out);
+    let text = taken(out).await;
     done.ok().flatten()?; Some(netlist_pins(&text?))
 }
 /// Export a schematic to a temporary KiCad S-expression `.net` file for `kicad_edit`'s `import_netlist`.
@@ -1083,8 +1135,7 @@ pub async fn export_netlist(hub: &Arc<Hub>, sch_path: &str) -> Result<String, St
     if !Path::new(&src).is_file() { return Err(format!("schematic not found: {src}")) }
     let root = src.clone();
     let want = tokio::task::spawn_blocking(move || drawn(&root)).await.map_err(|e| e.to_string())??;
-    let dir = cache_dir(hub);
-    let _ = std::fs::create_dir_all(&dir);
+    let dir = made_cache_dir(hub).await;
     let out = dir.join(format!("import-{}-{}.net", std::process::id(), ks::digest(&format!("{src}{:?}", std::time::Instant::now()))));
     let argv: Vec<String> = [rt.cli.as_str(), "sch", "export", "netlist", "--format", "kicadsexpr", "-o", &cli_path(&out.to_string_lossy()), &src].iter().map(|s| s.to_string()).collect();
     let mut cmd = low_priority(&argv);
@@ -1093,14 +1144,14 @@ pub async fn export_netlist(hub: &Arc<Hub>, sch_path: &str) -> Result<String, St
         .map_err(|_| "kicad-cli sch export netlist timed out".to_string())?
         .map_err(|e| format!("kicad-cli sch export netlist failed to start: {e}"))?;
     if !output.status.success() {
-        let _ = std::fs::remove_file(&out);
+        taken(out).await;
         let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(format!("kicad-cli sch export netlist failed: {}", if err.is_empty() { output.status.to_string() } else { err }));
     }
     let made = out.clone();
     let lacks = tokio::task::spawn_blocking(move || std::fs::read(&made).map_or_else(|e| Some(format!("it cannot be read ({e})")), |b| netlist_lacks(&b, &want))).await.unwrap_or_else(|e| Some(e.to_string()));
     if let Some(why) = lacks {
-        let _ = std::fs::remove_file(&out);
+        taken(out).await;
         return Err(format!("the netlist kicad-cli exported from {src} is incomplete, so it was not used: {why}"));
     }
     Ok(out.to_string_lossy().into_owned())
@@ -1432,7 +1483,7 @@ pub async fn request(hub: &Arc<Hub>, method: &str, p: &Value) -> Result<Value, S
                 // the sheets' names only when the editor has not given the sheet's path already (a big schematic is slow to read)
                 let need = f.anchors.first().is_some_and(|a| a.doc == "sch" && super::edchecks::seen_path(&a.sheet).is_none());
                 let sch = with(&pro, |p| p.files.sch.clone()).unwrap_or_default();
-                let sheets = if need { tokio::task::spawn_blocking(move || super::edchecks::sheets(&sch, &|p| std::fs::read_to_string(p).ok())).await.unwrap_or_default() } else { HashMap::new() };
+                let sheets = if need { tokio::task::spawn_blocking(move || super::edchecks::sheets(&sch, &|p| crate::plat::read_text(p).ok())).await.unwrap_or_default() } else { HashMap::new() };
                 if let Some(m) = super::edchecks::select_items(&f, &sheets) {
                     mark("sheets");
                     let frame = if m["kind"] == "FK_SCH" { "SCH" } else { "PCB" };
@@ -1705,7 +1756,7 @@ mod tests {
         let (cli, log) = (d.join("kicad/bin/kicad-cli"), d.join("runs.log")); std::fs::create_dir_all(d.join("kicad/bin")).unwrap();
         // A synthetic version so rev_of never reads the host user's live ~/.config/kicad/10.99 tables against this stub runtime.
         std::fs::write(d.join("kicad/manifest.json"), "{\"version\":\"99.99.0-test\"}").unwrap();
-        let script = |mark: &str| format!("#!/bin/sh\n# {mark}\n[ \"$1\" = --version ] && {{ echo 10.0.9; exit 0; }}\nn=$(($(wc -l < '{log}') + 1)); echo \"$2\" >> '{log}'\nwhile [ $# -gt 0 ]; do [ \"$1\" = -o ] && echo \"{{\\\"n\\\": $n}}\" > \"$2\"; shift; done\n", log = log.display());
+        let script = |mark: &str| format!("#!/bin/sh\n# {mark}\n[ \"$1\" = --version ] && {{ echo 10.0.9; exit 0; }}\nkind=$3; n=$(($(wc -l < '{log}') + 1)); echo \"$2\" >> '{log}'\n[ \"$kind\" = netlist ] && [ -e '{fail}' ] && exit 3\nwhile [ $# -gt 0 ]; do [ \"$1\" = -o ] && {{ if [ \"$kind\" = netlist ]; then echo \"(export (design (sheet) (sheet) (sheet)) (nets (net (name N$n))))\"; else echo \"{{\\\"n\\\": $n}}\"; fi > \"$2\"; }}; shift; done\n", log = log.display(), fail = d.join("fail").display());
         std::fs::write(&log, "").unwrap(); crate::plat::tmp::exe(&cli, script("a"));
         let cfg = crate::hub::Cfg { home, version: "0.0.0".into(), commit: "c".into(), listen: "127.0.0.1:0".into(), os: "linux".into(), arch: "x64".into() };
         let hub = Hub::start(cfg, Arc::new(crate::presenter::Canned { reply: json!({}) })).await.unwrap();
@@ -1730,6 +1781,24 @@ mod tests {
             std::fs::write(p.join(f), t).unwrap();
             report_of_cached(&hub, &doc).await.unwrap(); assert_eq!(runs(), n + 1, "{f} changed");
         }
+        // `audit` and `nets` of the schematic: one run each until a file it reads changes, whichever; an edit's own check serves the next audit
+        let sch = p.join("a.kicad_sch"); let sch = sch.to_string_lossy();
+        for (f, t) in [("a.kicad_sch", "(kicad_sch (y))"), ("sheets/io.kicad_sch", "(kicad_sch (y))"), ("new2.kicad_sch", "(kicad_sch)"), ("a.kicad_pro", "{\"y\":1}"), ("page.kicad_wks", "(kicad_wks (y))"), ("a.kicad_prl", "{\"y\":1}"),
+            ("a.kicad_sch.backplane.json", "{\"y\":1}"), ("own.kicad_sym", "(kicad_symbol_lib (y))"), ("own.pretty/R.kicad_mod", "(footprint (y))"), ("sym-lib-table", "(sym_lib_table (version 8))"), ("fp-lib-table", "(fp_lib_table (version 8))"), ("../kicad/bin/kicad-cli", &script("c"))] {
+            report_after(&hub, &sch).await.unwrap(); let first = netlist_kept(&hub, &sch).await.unwrap(); let n = runs();
+            for _ in 0..3 { report_kept(&hub, &sch).await.unwrap(); assert_eq!(netlist_kept(&hub, &sch).await.unwrap(), first); }
+            assert_eq!(runs(), n, "nothing changed: no program is started");
+            std::fs::write(p.join(f), t).unwrap();
+            assert_eq!(report_kept(&hub, &sch).await.unwrap()["n"], n + 1, "{f} changed");
+            assert_ne!(netlist_kept(&hub, &sch).await.unwrap(), first, "{f} changed"); assert_eq!(runs(), n + 2);
+        }
+        // a run that failed is not kept, and what cannot be followed is run each time
+        std::fs::write(d.join("fail"), "").unwrap(); std::fs::write(&*sch, "(kicad_sch (z))").unwrap(); assert!(netlist_kept(&hub, &sch).await.is_err()); std::fs::remove_file(d.join("fail")).unwrap(); netlist_kept(&hub, &sch).await.unwrap();
+        for t in ["(kicad_sch (property \"Sim.Library\" \"m.lib\"))", "(kicad_sch (text \"${CURRENT_DATE}\"))", "(kicad_sch (font (face \"Arial\")))"] {
+            std::fs::write(&*sch, t).unwrap(); let n = runs();
+            for _ in 0..2 { report_kept(&hub, &sch).await.unwrap(); netlist_kept(&hub, &sch).await.unwrap(); } assert_eq!(runs(), n + 4, "{t}");
+        }
+        std::fs::write(&*sch, "(kicad_sch)").unwrap();
         // KiCad's own settings files, each made and then changed
         let (cfg, at) = (d.join("cfg"), |cfg: &Path| check_rev(&doc, &cli.to_string_lossy(), "", "10.0.9", Some(cfg)).unwrap()); std::fs::create_dir_all(cfg.join("10.0")).unwrap();
         for f in ["kicad_common.json", "pcbnew.json", "eeschema.json", "kicad_advanced", "fp-lib-table", "sym-lib-table"] { for t in ["", "(x)"] { let old = at(&cfg); std::fs::write(cfg.join("10.0").join(f), t).unwrap(); assert_ne!(at(&cfg), old, "{f}"); } }
@@ -1749,5 +1818,33 @@ mod tests {
         std::fs::remove_file(p.join("a.kicad_sch")).unwrap(); at(&cfg); std::fs::write(p.join("a.sch"), "").unwrap();
         assert!(check_rev(&doc, &cli.to_string_lossy(), "", "10.0.9", Some(&cfg)).is_none());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The files of an edit's checks, of a netlist and of the background check are made and removed on the blocking pool, and are gone with the answer.
+    #[cfg(unix)] #[tokio::test] async fn a_checks_files_are_never_touched_on_a_hub_worker() {
+        let d = crate::plat::tmp::dir("checkrun-pool"); let (p, home) = (d.join("p"), d.join("hub"));
+        std::fs::create_dir_all(&p).unwrap(); std::fs::create_dir_all(&home).unwrap(); std::fs::create_dir_all(d.join("kicad/bin")).unwrap();
+        for (f, t) in [("a.kicad_pro", "{}"), ("a.kicad_pcb", "(kicad_pcb)"), ("a.kicad_sch", "(kicad_sch)")] { std::fs::write(p.join(f), t).unwrap() }
+        std::fs::write(d.join("kicad/manifest.json"), "{\"version\":\"99.99.0-test\"}").unwrap();
+        let cli = d.join("kicad/bin/kicad-cli"); let fail = d.join("fail");
+        crate::plat::tmp::exe(&cli, format!("#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 10.0.9; exit 0; }}\nkind=$3\nwhile [ $# -gt 0 ]; do [ \"$1\" = -o ] && {{ if [ \"$kind\" = netlist ]; then echo '(export (design (sheet)) (nets))'; else echo '{{\"violations\": [], \"unconnected_items\": [], \"schematic_parity\": []}}'; fi > \"$2\"; }}; shift; done\n[ -e '{}' ] && exit 3\nexit 0\n", fail.display()));
+        let cfg = crate::hub::Cfg { home: home.clone(), version: "0.0.0".into(), commit: "c".into(), listen: "127.0.0.1:0".into(), os: "linux".into(), arch: "x64".into() };
+        let hub = Hub::start(cfg, Arc::new(crate::presenter::Canned { reply: json!({}) })).await.unwrap();
+        hub.commit(&json!({"$":"SettingSet","key":"kicad.path","value":cli.to_string_lossy(),"at":1})).await.unwrap();
+        let (pcb, sch, pro) = (p.join("a.kicad_pcb").to_string_lossy().into_owned(), p.join("a.kicad_sch").to_string_lossy().into_owned(), p.join("a.kicad_pro").to_string_lossy().into_owned());
+        let left = || std::fs::read_dir(home.join("cache/checks")).unwrap().flatten().filter(|e| { let n = e.file_name().to_string_lossy().into_owned(); n.starts_with("edit-") || n.starts_with("import-") }).count();
+        let touched = || crate::agents::proc::tests::touched(&home.join("cache/checks"));
+        assert!(report_of(&hub, &pcb).await.unwrap()["violations"].is_array()); assert_eq!((touched(), left()), ((1, 1, 0), 0), "an edit's check");
+        assert!(netlist_of(&hub, &sch).await.is_some()); assert_eq!((touched(), left()), ((2, 2, 0), 0), "the nets of an edit's parts");
+        std::fs::write(&fail, "").unwrap(); assert!(export_netlist(&hub, &sch).await.unwrap_err().contains("failed")); std::fs::remove_file(&fail).unwrap();
+        assert_eq!((touched(), left()), ((3, 3, 0), 0), "an export that failed leaves nothing");
+        let made = export_netlist(&hub, &sch).await.unwrap(); assert!(Path::new(&made).is_file()); assert_eq!((touched(), left()), ((4, 3, 0), 1), "the caller's to remove");
+        // the background check: an old report is never taken for this run's
+        let f = project::Files { pro: pro.clone(), pcb: pcb.clone(), sch: sch.clone(), ..Default::default() }; let dir = home.join("cache/checks").join(ks::digest(&pro));
+        assert!(matches!(run_cli(&hub, &pro, &f, "drc", &tokio::sync::Notify::new(), false).await.0, Some(Ok(v)) if v.is_empty()));
+        assert_eq!(touched(), (5, 4, 0), "the background check");
+        assert!(dir.join(cad::CHECKS.iter().find(|c| c.id == "drc").unwrap().report).is_file() && home.join("cache/checks/kicad-config/10.0/fp-lib-table").is_file());
+        crate::plat::tmp::exe(&cli, "#!/bin/sh\n[ \"$1\" = --version ] && { echo 10.0.9; exit 0; }\nexit 3\n");
+        assert!(matches!(run_cli(&hub, &pro, &f, "drc", &tokio::sync::Notify::new(), false).await.0, Some(Err(_))), "the last run's report was read");
     }
 }

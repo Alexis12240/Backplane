@@ -1,12 +1,16 @@
-// Interactive KiCad Blood Web Editor chrome & controller.
+// Interactive Backplane-eCAD Web Editor chrome & controller.
 // Provides EDA tool palette, top action bar, co-edit lease / human takeover bar,
 // dockable Layers / Inspector / Checks (DRC/ERC) / Sheets panel, keyboard shortcuts,
 // and pointer tool state machine speaking `kicad.blood.scene` and `kicad.blood.edit`.
 
 import { bloodLayerIndexAndColor, decodeBloodFfiSceneFrame } from "./cbor";
+import { isImeEvent, shortcutKey } from "../dom";
 export { decodeBloodFfiSceneFrame };
-export { studio } from "./sexcrandr";
-import { t } from "../i18n";
+export { board3d, chooseSexy } from "./board3d";
+import { addWords, t } from "../i18n";
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore virtual module injected by web/build.ts: the words of this chunk, in the app's language
+import { CATALOGS } from "virtual:i18n";
 import type { HubClient } from "../ws";
 import { kicadIcon, type KicadIconName } from "./kicad-icons";
 import {
@@ -27,6 +31,8 @@ import {
 } from "./plot2d";
 import css from "./kicad-editor.css" with { type: "text" };
 import { drawReviewCallouts, resolveReviewFocus, type ResolvedReviewFocus, type ReviewFocusSpec } from "./review-focus";
+
+addWords(CATALOGS);
 
 export type KicadDocKind = "pcb" | "schematic";
 
@@ -152,6 +158,10 @@ export interface KicadEditorCallbacks {
   onOpen3D?: () => void;
   onFixViolation?: (v: KicadEditorViolation) => void;
   onSceneReloaded?: (scene: BloodSceneSnapshot, rawFfi?: unknown) => void;
+  /** There is no scene to edit (no Backplane-eCAD on the hub, or it cannot read the file). */
+  onSceneFailed?: (why: string) => void;
+  /** A phone: the side panel (layers, inspector, checks) waits for its button. */
+  narrow?: boolean;
 }
 
 export const GRID_STEPS_MM: ReadonlyArray<number> = [0.05, 0.1, 0.25, 0.5, 1.0, 1.27, 2.54];
@@ -638,14 +648,14 @@ export type ShortcutAction =
   | { type: "cancel" };
 
 export function shortcutToAction(
-  ev: { key: string; ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean; altKey?: boolean },
+  ev: { key: string; code?: string; ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean; altKey?: boolean },
   kind: KicadDocKind
 ): ShortcutAction | null {
   const mod = Boolean(ev.ctrlKey || ev.metaKey);
-  const k = ev.key.toLowerCase();
-  if (mod && k === "z") return ev.shiftKey ? { type: "redo" } : { type: "undo" };
-  if (mod && k === "y") return { type: "redo" };
-  if (mod && k === "s") return { type: "save" };
+  const k = shortcutKey(ev);
+  if (mod && !ev.altKey && k === "z") return ev.shiftKey ? { type: "redo" } : { type: "undo" };
+  if (mod && !ev.altKey && k === "y") return { type: "redo" };
+  if (mod && !ev.altKey && k === "s") return { type: "save" };
   if (mod || ev.altKey) return null;
 
   if (k === "escape") return { type: "cancel" };
@@ -746,7 +756,9 @@ export class KicadWebEditor {
   private leases: KicadCoeditLease[] = [];
   private reviewSpec: ReviewFocusSpec | null = null;
   private reviewResolved: ResolvedReviewFocus = resolveReviewFocus(null, []);
-  private reviewHydratedPath = "";
+  private reviewHydrated: { root: string; path: string } | null = null;
+  private destroyed = false;
+  private loadSeq = 0;
   private draftPoints: Array<[number, number]> = [];
   private measureStart: [number, number] | null = null;
   private dirty = false;
@@ -762,6 +774,7 @@ export class KicadWebEditor {
   constructor(cb: KicadEditorCallbacks) {
     adoptStyles();
     this.cb = cb;
+    if (cb.narrow) this.activePanel = null;
 
     this.root = document.createElement("div");
     this.root.className = "bp-ke-shell";
@@ -825,6 +838,7 @@ export class KicadWebEditor {
   }
 
   public destroy(): void {
+    this.destroyed = true;
     window.removeEventListener("keydown", this.onKeyDownBound);
     window.removeEventListener("backplane:review-focus", this.onReviewFocusBound);
     this.unsubHubFrame?.();
@@ -875,16 +889,23 @@ export class KicadWebEditor {
     this.renderAll();
   }
 
-  private async hydrateReviewFocus(root: string, path: string): Promise<void> {
+  private current(root: string, path: string, seq = this.loadSeq): boolean {
+    return !this.destroyed && seq === this.loadSeq && root === this.cb.getRoot() && path === this.cb.getPath();
+  }
+
+  private async hydrateReviewFocus(root: string, path: string, seq: number): Promise<void> {
     try {
       const res = await this.cb.hub.rpc<Record<string, unknown> | null>("kicad.blood.review_focus", { root, path });
       if (!res || typeof res !== "object") return;
-      if (this.cb.getPath() !== path || !matchesReviewFocusPath(res.path, path)) return;
+      if (!this.current(root, path, seq) || !matchesReviewFocusPath(res.path, path)) return;
       if (res.active === true) {
         this.setReviewFocus(res as ReviewFocusSpec);
       }
     } catch {
       // Hub without review_focus RPC: ignore quietly.
+    } finally {
+      // A superseded request must leave the next scene free to fetch its focus.
+      if (this.current(root, path, seq)) this.reviewHydrated = { root, path };
     }
   }
 
@@ -1017,29 +1038,33 @@ export class KicadWebEditor {
   }
 
   public async loadScene(): Promise<BloodSceneSnapshot | null> {
+    const seq = ++this.loadSeq;
     const root = this.cb.getRoot();
     const path = this.cb.getPath();
-    if (!root || !path) return null;
+    if (this.destroyed || !root || !path) return null;
     try {
       const res = await this.cb.hub.rpc<unknown>("kicad.blood.scene", { root, path });
+      if (!this.current(root, path, seq)) return null;
       if (res && typeof res === "object") {
         const normalized = normalizeBloodSceneReply(res, this.cb.getDocKind());
         this.setScene(normalized);
         this.cb.onSceneReloaded?.(normalized, res);
-        if (this.reviewHydratedPath !== path) {
-          this.reviewHydratedPath = path;
-          void this.hydrateReviewFocus(root, path);
+        if (this.reviewHydrated?.root !== root || this.reviewHydrated.path !== path) {
+          void this.hydrateReviewFocus(root, path, seq);
         }
         return normalized;
       }
       throw new Error("Missing Blood scene");
     } catch (err) {
+      if (!this.current(root, path, seq)) return null;
       this.sceneFailed = true;
       // Without a live scene there is nothing safe to act on.
       this.scene = null;
       this.selectedItem = null;
       this.renderPanel();
-      this.setStatus(err instanceof Error ? err.message : "Failed to load Blood scene", "warn");
+      const why = err instanceof Error ? err.message : "Failed to load Blood scene";
+      this.setStatus(why, "warn");
+      this.cb.onSceneFailed?.(why);
     }
     return null;
   }
@@ -1047,28 +1072,31 @@ export class KicadWebEditor {
   public async dispatchEdit(ops: Array<Record<string, unknown>>, message: string): Promise<unknown> {
     const root = this.cb.getRoot();
     const path = this.cb.getPath();
-    if (!root || !path || ops.length === 0) return null;
+    if (this.destroyed || !root || !path || ops.length === 0) return null;
     this.busy = true;
     this.setStatus(`${message}…`, "normal");
     this.renderTopBar();
     try {
       const res = await this.cb.hub.rpc("kicad.blood.edit", { root, path, ops, message });
+      if (!this.current(root, path)) return null;
       const why = unsavedReason(res);
       const verb = Object.keys(ops[0])[0];
       if (verb !== "check") {
         // An edit is saved with its own call; undo and redo change only the open document.
         this.dirty = Boolean(why) || verb === "undo" || verb === "redo";
         await this.loadScene();
+        if (!this.current(root, path)) return null;
       }
       this.setStatus(why || message, why ? "warn" : "ok");
       return res;
     } catch (err) {
+      if (!this.current(root, path)) return null;
       const msg = err instanceof Error ? err.message : String(err);
       this.setStatus(msg, "bad");
       return null;
     } finally {
       this.busy = false;
-      this.renderTopBar();
+      if (this.current(root, path)) this.renderTopBar();
     }
   }
 
@@ -1206,10 +1234,13 @@ export class KicadWebEditor {
   }
 
   private async runChecks(): Promise<void> {
+    const root = this.cb.getRoot();
+    const path = this.cb.getPath();
     const kind = this.cb.getDocKind();
     const label = kind === "schematic" ? "ERC" : "DRC";
     this.setStatus(`Running ${label}…`, "normal");
     const res = await this.dispatchEdit([{ check: true }], `Run ${label}`);
+    if (!this.current(root, path)) return;
     this.checked = isCheckReport(res);
     if (!this.checked) {
       // dispatchEdit has shown the reason when the call itself failed.
@@ -1239,9 +1270,11 @@ export class KicadWebEditor {
         actor: lease?.actor ?? "",
         token: lease?.id ?? "",
       });
+      if (!this.current(root, path)) return;
       this.setStatus("Human takeover active — agent paused", "ok");
       await this.loadScene();
     } catch (err) {
+      if (!this.current(root, path)) return;
       this.setStatus(`Take over failed: ${err instanceof Error ? err.message : String(err)}`, "bad");
       await this.loadScene();
     }
@@ -1317,6 +1350,7 @@ export class KicadWebEditor {
     ok.addEventListener("click", commit);
     cancel.addEventListener("click", () => this.hideLabelPopover());
     input.addEventListener("keydown", (e) => {
+      if (isImeEvent(e)) return;
       if (e.key === "Enter") { e.preventDefault(); commit(); }
       else if (e.key === "Escape") { e.preventDefault(); this.hideLabelPopover(); }
     });
@@ -1626,6 +1660,8 @@ export class KicadWebEditor {
       eye.type = "button";
       eye.className = "bp-ke-eye";
       eye.title = isOff ? `Show ${l.name}` : `Hide ${l.name}`;
+      eye.setAttribute("aria-label", eye.title);
+      eye.setAttribute("aria-pressed", String(!isOff));
       eye.appendChild(kicadIcon(isOff ? "hidden" : "visible", undefined, 13));
       eye.addEventListener("click", (e) => {
         e.stopPropagation();

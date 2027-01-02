@@ -82,7 +82,8 @@ impl Backplane {
         let Some(old) = st.child.as_ref().filter(|p| p.ready() && !p.waiting) else {
             return false;
         };
-        let Some(mut pane) = ChildPane::start_on(Some(&old.scene.clone()), card, beat.is_some(), cx) else {
+        let home = st.home();
+        let Some(mut pane) = ChildPane::start_on(Some(&old.scene.clone()), home.as_deref(), card, beat.is_some(), cx) else {
             return false;
         };
         let st = &mut self.screens.studio;
@@ -91,6 +92,7 @@ impl Backplane {
         pane.back = old.back.clone();
         pane.aiming = false;
         pane.arrived = old.arrived;
+        pane.board = old.board.clone();
         st.next = Some(Next { pane, beat, step: Step::Opening, since: Instant::now(), card: String::new(), on: card });
         self.studio_tick(cx);
         true
@@ -140,7 +142,7 @@ impl Backplane {
         if event.starts_with("gpu ") {
             n.card = event.to_owned();
         }
-        n.pane.loaded |= event == "loaded";
+        n.pane.drawn |= event == "loaded";
         if let Some(pace) = gpuuse::pace(event)
             && n.step == Step::Weighing(0)
             && let Some(beat) = n.beat

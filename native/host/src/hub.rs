@@ -56,6 +56,7 @@ pub struct Hub {
     pub(crate) reviews: std::sync::Mutex<crate::files::kicad::review_focus::Reviews>,
     pub cfg: Cfg, pub auth: Auth, pub epoch: String, pub presenter: Arc<dyn Presenter>,
     pub(crate) ask_index: std::sync::Mutex<crate::data::AskIndex>,
+    pub(crate) previews_kept: std::sync::Mutex<crate::data::previewfile::Kept>,
     pub store: Store, pub model: RwLock<Model>, gen: AtomicU64, pub changed: broadcast::Sender<u64>, pub frames: broadcast::Sender<Value>, pub native_key: String,
     commits: tokio::sync::mpsc::UnboundedSender<Commit>,
     rpc: std::sync::RwLock<std::collections::HashMap<&'static str, Arc<dyn RpcHandler>>>, http: std::sync::RwLock<Vec<(&'static str, Arc<dyn HttpHandler>)>>,
@@ -64,9 +65,14 @@ pub struct Hub {
     live: std::sync::Mutex<std::collections::HashMap<String, String>>,
     /// The finished paragraphs of the replies being written, for the views and subscriptions that ask (paras.rs).
     pub(crate) paras: crate::paras::Paras,
+    /// Whose turn each bot's conversation is in, as far as it was read (data/mod.rs `bot_turn_before`): only what came since is read again.
+    pub(crate) turns: std::sync::Mutex<std::collections::HashMap<String, (usize, crate::present::thread::Turnk)>>,
     /// The person's messages on their way into a thread (agents/mod.rs `deliver_k`): taken by the hub, not yet logged by the thread's agent, which
     /// logs a message only when it takes it (after an account check, behind a turn). Shown at the end of the thread meanwhile (present/thread.rs).
     incoming: std::sync::Mutex<std::collections::HashMap<String, Vec<(String, String, u64)>>>,
+    /// The threads whose agent compacts its conversation now: their "Working" row says so. Memory only, and never past the turn or the process.
+    compacts: std::sync::Mutex<std::collections::HashSet<String>>,
+    pub(crate) schedule_changed: Arc<crate::bots::routines::ScheduleChanged>,
     pub window_bin: std::sync::OnceLock<PathBuf>,
     /// The hub's one account manager (settings/accounts_hub.rs `manager`): opened by whichever needs it first, the agents' recovery or settings::start, so neither waits on the other.
     pub voice_service: std::sync::OnceLock<Arc<crate::voice::session::Voice>>,
@@ -79,6 +85,8 @@ pub struct Hub {
     pub desks: Arc<crate::settings::alerts::Desks>,
     /// Per-hub home-move runtime state (transfer state, warnings, held messages, import dedup, preflight cache, ownership mutex).
     pub home_move: crate::net::homemove::MoveRuntime,
+    /// Closed while the program starts: what linked machines ask of agents and bots waits for it (net/startgate.rs).
+    pub start_gate: crate::net::startgate::Gate,
     me: std::sync::OnceLock<std::sync::Weak<Hub>>,
     outboxes: std::sync::Mutex<std::collections::HashMap<u64, Slot>>, outbox_max: std::sync::atomic::AtomicUsize, signal_seq: AtomicU64,
     /// What a window that shows a room hears while bots are woken (wire/gather.rs).
@@ -217,7 +225,7 @@ impl Outbox {
 /// SignalRevision.affects: only activity lines and assistant/system messages leave the signal inputs alone; every other event,
 /// including one this hub does not know, counts.
 /// Setting.wire_blank: what clients get blank on the wire.
-pub fn wire_blank(key: &str) -> bool { key == crate::push::BOOK || key.starts_with("launch.input.") || key.starts_with("fallback.input.") || key.starts_with("ride.") }
+pub fn wire_blank(key: &str) -> bool { key == crate::push::BOOK || key.starts_with("launch.input.") || key.starts_with("fallback.input.") || key.starts_with("ride.") || key.starts_with(crate::agents::first::PREFIX) }
 
 pub fn signal_affects(e: &Value) -> bool {
     match e["$"].as_str() { Some("ActivityLogged") => false, Some("MessagePosted") => !matches!(e["role"].as_str(), Some("assistant") | Some("system")), _ => true }
@@ -280,6 +288,8 @@ static NEXT_CLIENT: AtomicU64 = AtomicU64::new(if cfg!(test) { 1 << 20 } else { 
 /// are `Value::Null` placeholders whose actual immutable values live in `snap` without per-request deep clones.
 pub struct SentBody {
     pub token: String,
+    /// What the picture shows (`session::target_key`): the window offers the last picture of the place it goes to.
+    pub target: u64,
     pub picture: Picture,
 }
 
@@ -303,6 +313,7 @@ pub struct SentPicture {
     pub window: Option<Arc<Value>>,
     pub thread_parts: Option<crate::present::thread::DeferredThreadParts>,
     pub enrich: Option<Arc<crate::session::EnrichPayload>>,
+    pub room_posts: Option<crate::bots::DeferredRoomPosts>,
 }
 
 pub struct Conn { pub local_view_socket: bool, pub sent: Vec<SentBody>, pub client: u64, pub gen: String, pub view_id: String, pub target: Value, pub cbor: bool, pub lastrev: u64 }
@@ -321,7 +332,7 @@ impl Hub {
     pub async fn start(cfg: Cfg, presenter: Arc<dyn Presenter>) -> Result<Arc<Hub>> {
         #[cfg(test)]
         crate::proc::enable_test_mode();
-        let store = Store::open(&cfg.home.join("events.jsonl"))?;
+        let store = Store::open_journaled(&cfg.home.join("events.jsonl"))?;
         let found = Found::of(&store); // before this start writes anything of its own
         crate::startup::mark("store indexed");
         crate::prefold::take(&store);
@@ -346,10 +357,11 @@ impl Hub {
             crate::mirror::warm_project_roots_async(warm_roots.clone());
             crate::present::sections::warm_hardware_cache_async(warm_roots);
         }
-        let hub = Arc::new(Hub { found, cfg, auth, epoch, presenter, ask_index: Default::default(), store: store.clone(), commits: ctx, model: RwLock::new(model), gen: AtomicU64::new(1), changed: tx, frames: ftx, native_key: { let mut b = [0u8; 16]; let _ = crate::plat::fs::random(&mut b); hex::encode(b) },
+        let hub = Arc::new(Hub { found, cfg, auth, epoch, presenter, ask_index: Default::default(), previews_kept: Default::default(), store: store.clone(), commits: ctx, model: RwLock::new(model), gen: AtomicU64::new(1), changed: tx, frames: ftx, native_key: { let mut b = [0u8; 16]; let _ = crate::plat::fs::random(&mut b); hex::encode(b) },
             write_us: AtomicU64::new(0), posted: crate::data::posted::Posted::new(store.len()), #[cfg(test)] fail_writes: Default::default(),
-            paras: Default::default(), news: Default::default(),
-            quiet: Default::default(), agents: Default::default(), rpc: Default::default(), mirrors: Default::default(), http: Default::default(), observers: Default::default(), transforms: Default::default(), far: Default::default(), far_router: Default::default(), far_mcp: Default::default(), mirror_feed: Default::default(), mirror_gate: Default::default(), rebuild_run: Default::default(), rebuild_again: Default::default(), pairing: Default::default(), auth_route: Default::default(), outbox_max: std::sync::atomic::AtomicUsize::new(OUTBOX_MAX), signal_seq: AtomicU64::new(store.len() as u64), id_alloc: AtomicU64::new(0), view_bump: AtomicU64::new(0), need_resync: Default::default(), tailnet: Default::default(), extra_info: Default::default(), info_gen: AtomicU64::new(0), enrich_info_gen: AtomicU64::new(0), info_cache: Default::default(), enrich_info_cache: Default::default(), setting_cache: Default::default(), returns_memo: Default::default(), claude_stream_allowance: Default::default(), live: Default::default(), incoming: Default::default(), window_bin: Default::default(), accounts: Default::default(), usage_history: Default::default(), voice_service: Default::default(), desks: crate::settings::alerts::Desks::new(), home_move: Default::default(), me: Default::default(), outboxes: Default::default(), reviews: Default::default() });
+            paras: Default::default(), turns: Default::default(), news: Default::default(),
+            compacts: Default::default(), schedule_changed: Default::default(),
+            start_gate: Default::default(), quiet: Default::default(), agents: Default::default(), rpc: Default::default(), mirrors: Default::default(), http: Default::default(), observers: Default::default(), transforms: Default::default(), far: Default::default(), far_router: Default::default(), far_mcp: Default::default(), mirror_feed: Default::default(), mirror_gate: Default::default(), rebuild_run: Default::default(), rebuild_again: Default::default(), pairing: Default::default(), auth_route: Default::default(), outbox_max: std::sync::atomic::AtomicUsize::new(OUTBOX_MAX), signal_seq: AtomicU64::new(store.len() as u64), id_alloc: AtomicU64::new(0), view_bump: AtomicU64::new(0), need_resync: Default::default(), tailnet: Default::default(), extra_info: Default::default(), info_gen: AtomicU64::new(0), enrich_info_gen: AtomicU64::new(0), info_cache: Default::default(), enrich_info_cache: Default::default(), setting_cache: Default::default(), returns_memo: Default::default(), claude_stream_allowance: Default::default(), live: Default::default(), incoming: Default::default(), window_bin: Default::default(), accounts: Default::default(), usage_history: Default::default(), voice_service: Default::default(), desks: crate::settings::alerts::Desks::new(), home_move: Default::default(), me: Default::default(), outboxes: Default::default(), reviews: Default::default() });
         let _ = hub.me.set(Arc::downgrade(&hub)); crate::data::posted::Posted::open(&hub);
         // housekeeping that cannot be written (a full disk) must not stop a hub that can still serve what it has
         if let Err(e) = hub.bootstrap() { crate::guard::degraded("log writes", &format!("{e:#}")); }
@@ -435,7 +447,7 @@ impl Hub {
     pub fn set_tailnet(&self, on: bool) { self.tailnet.store(on, Relaxed); }
 
     /// Keys of `extra_info` read by `enrich_shown` (`home`, `presence`, `machinespage`, `signin_there`).
-    const ENRICH_INFO_KEYS: [&'static str; 9] = [
+    const ENRICH_INFO_KEYS: [&'static str; 10] = [
         "alwayson",
         "enterprise",
         "signin.summary",
@@ -443,6 +455,7 @@ impl Hub {
         "home.move",
         "home.preflight",
         "home.reclaim",
+        "home.switch",
         "home.reclaim.confirm",
         "fleet.update",
     ];
@@ -722,7 +735,7 @@ impl Hub {
             }).await;
             match wrote {
                 Ok((lines, Ok(first_idx))) => {
-                    { let mut m = prof_lock!("model.write", hub.model.write().await); prof!("commit.model_apply"); for (i, l) in lines.iter().enumerate() { m.apply_line((first_idx + i + 1) as u32, l); } m.settle(&hub.store); let mut seq = first_idx as u64 + 1; for c in &batch { hub.paras.committed(seq, &c.events); seq += c.events.len() as u64 } }
+                    { let mut m = prof_lock!("model.write", hub.model.write().await); prof!("commit.model_apply"); for (i, l) in lines.iter().enumerate() { m.apply_line((first_idx + i + 1) as u32, l); } m.settle(&hub.store); let mut seq = first_idx as u64 + 1; for c in &batch { hub.paras.committed(seq, &c.events); seq += c.events.len() as u64; hub.compacts_committed(&c.events) } }
                     let mut all: Vec<Value> = Vec::with_capacity(total_events);
                     let mut waiters: Vec<(usize, tokio::sync::oneshot::Sender<Result<u64>>)> = Vec::with_capacity(batch.len());
                     for c in batch {
@@ -1207,6 +1220,17 @@ impl Hub {
         drop(m); self.bump_views();
     }
     pub fn incoming(&self, thread: &str) -> Vec<(String, String, u64)> { lock_or_recover(&self.incoming).get(thread).cloned().unwrap_or_default() }
+    /// `thread`'s agent began or ended a compaction.
+    pub fn compacting(&self, thread: &str, on: bool) {
+        let changed = { let mut g = lock_or_recover(&self.compacts); if on { g.insert(thread.to_string()) } else { g.remove(thread) } };
+        if changed { self.bump_views() }
+    }
+    pub fn is_compacting(&self, thread: &str) -> bool { lock_or_recover(&self.compacts).contains(thread) }
+    /// A turn that is over compacts nothing. Its own line wakes the views.
+    fn compacts_committed(&self, events: &[Value]) {
+        let mut g = lock_or_recover(&self.compacts); if g.is_empty() { return }
+        for e in events { if e["$"] == "TurnChanged" && e["state"] != "running" { g.remove(e["thread"].as_str().unwrap_or("")); } }
+    }
     pub fn live_snapshot(&self) -> Vec<(String, String)> { lock_or_recover(&self.live).iter().map(|(a, b)| (a.clone(), b.clone())).collect() }
     /// The `live` frame a joining client gets: every streaming thread's text so far.
     pub fn live_frame(&self) -> Value {
@@ -1284,7 +1308,9 @@ impl Hub {
         // Without this the Diff panel never opened and Review sat on "Working…".
         // (git.act and git.revert too: a Diff on show is asked again after a commit or a revert; `method` names what the reply answers, for the Rust presenter)
         if matches!(method, "git.diff" | "git.status" | "git.act" | "git.revert" | "git.review" | "git.hunk" | "review.code" | "review.bom" | "review.checks" | "review.tick" | "review.release" | "review.released" | "bots.routine" | "bots.create" | "bots.room" | "swarm.create") && !c.view_id.is_empty() {
-            if let Some(r) = out.first().filter(|r| r["t"] == "reply") { crate::session::record_reply_bound_m(c.client, "history.refs", method, r, &c.view_id, &c.target); }
+            // a check's late report names its thread: the window may show another one by then, and a report dropped for that leaves the page "Reading the design…" for good
+            let any = late && matches!(method, "review.checks" | "review.tick" | "review.release");
+            if let Some(r) = out.first().filter(|r| r["t"] == "reply") { if any { crate::session::record_answer_m(c.client, "history.refs", method, r) } else { crate::session::record_reply_bound_m(c.client, "history.refs", method, r, &c.view_id, &c.target) } }
         }
         // the Settings pages' status reads (secret box, API keys/voice): the policy applies the hub's own answer to the view's Ui (settings::read_of)
         if !c.view_id.is_empty() && !method.is_empty() { if let (Some(id), Some(f)) = (msg.get("id").and_then(Value::as_u64), out.first()) { if let Some((kind, ok, body)) = crate::settings::read_of(method, f) { crate::session::record_read(c.client, &c.view_id, kind, id, ok, body); } } }
@@ -1464,7 +1490,7 @@ mod tests {
         assert!(!w.to_string().contains(TOKEN));
     }
     #[test] fn input_wire_blank() {
-        for k in ["launch.input.t1", "fallback.input.t1"] {
+        for k in ["launch.input.t1", "fallback.input.t1", "words.t1.m1", "words.mail.m1"] {
             let w = Hub::wire_item(&format!("{{\"$\":\"SettingSet\",\"key\":\"{k}\",\"value\":\"a long prompt\",\"at\":5}}")).unwrap();
             assert_eq!(w, json!({"$":"SettingSet","key":k,"value":"","at":5}));
         }

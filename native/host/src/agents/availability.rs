@@ -157,10 +157,16 @@ impl Agents {
         let a = Availability::read(self).await;
         let d = a.record(&format!("account.default.{provider}"));
         let (id, epoch) = chosen.map(|c| (c.id.as_str(), c.epoch)).unwrap_or((s(&d, "id"), d["epoch"].as_u64().unwrap_or(0)));
+        // The manager may have verified a new login before the inventory writer
+        // advances the default. Check holds against its current epoch in that gap.
+        let epoch = if chosen.is_none() && !id.is_empty() {
+            let p = a.profile(provider, id);
+            if accounts::matches_epoch(&p, &d["epoch"]) { p["epoch"].as_u64().unwrap_or(epoch) } else { epoch }
+        } else { epoch };
         let mut block = a.blocked(provider, model, id, epoch)?;
         // A thread-local pick cannot fix the default, and the launcher may use another provider.
         if chosen.is_none() && block.0 == accounts::SIGN_IN_CHANGED {
-            block.0 = "The default account's sign-in changed. In desktop Settings → Accounts, click Use for new threads on the intended account.".into();
+            block.0 = "The default account's sign-in changed. Check the account and organization. In desktop Settings → Accounts, click Use for new threads on the intended account.".into();
         }
         Some(a.refusal(provider, model, id, block))
     }
@@ -212,8 +218,9 @@ impl Agents {
         true
     }
 
-    /// This replaces the ordinary end report for a provider failure. A wait or switch is
-    /// progress information only. The task still owes its eventual result.
+    /// This replaces the ordinary end report for a provider failure. A wait or a
+    /// pause is progress information only: the task still owes its eventual result. A switch
+    /// that works is not reported at all (#3928).
     pub(crate) async fn provider_notice(self: &Arc<Self>, child: &str, failure: &Value, status: &str, terminal: bool) {
         let (by, task) = {
             let w = self.world().await;

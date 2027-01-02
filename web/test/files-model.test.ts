@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { isImportOnlyStep, badgeOf, cellValue, compareCells, dragPayload, fuzzyFilter, handoffOf, loadIfChanged, nameProblem, parseCsv, sepOf, sortedOrder, viewerOf, withHits } from "../src/viewers/files-model";
+import { isImportOnlyStep, badgeOf, cellValue, compareCells, dragPayload, fuzzyFilter, handoffOf, loadIfChanged, nameProblem, pageAsset, parseCsv, sepOf, sortedOrder, viewerOf, withHits } from "../src/viewers/files-model";
 
 describe("files-model: which viewer a file opens in", () => {
   test("packed and XML STEP sources cannot be overwritten by a plain export", () => {
@@ -64,6 +64,53 @@ describe("files-model: CSV", () => {
       expect(cellValue(s)).toBeNull();
     }
   });
+  test("sortedOrder matches compareCells index for index across edge cases and parses each row once", () => {
+    const rows: string[][] = [
+      ["R10", "10k"],
+      ["R2", ""],
+      ["C1", "4.7uF"],
+      ["R1", "10 k\u2126"],
+      ["R3", "-10k"],
+      ["R4", "-0"],
+      ["R5", "0"],
+      ["C2", "4.7\u00b5F"],
+      ["U1", "DNP"],
+      ["U2", "dnp"],
+      ["R6", "100nF"],
+      ["R7", "-1.0e-3"],
+      ["R8", "1M"],
+      ["R9", "22pF"],
+      ["SHORT"], // missing column 1
+      ["EMPTY", ""],
+      ["EQ1", "100"],
+      ["EQ2", "100"],
+    ];
+    const refSort = (rs: string[][], col: number, desc: boolean) =>
+      rs.map((_, i) => i).sort((i, j) => {
+        const c = compareCells(rs[i][col] ?? "", rs[j][col] ?? "");
+        return (desc ? -c : c) || i - j;
+      });
+    for (const col of [0, 1]) {
+      for (const desc of [false, true]) {
+        expect(sortedOrder(rows, col, desc)).toEqual(refSort(rows, col, desc));
+      }
+    }
+    // Count cell reads: must read each row's column exactly once (O(N)), not O(N log N)
+    const units = ["10k", "4.7uF", "100nF", "1M", "22pF", "-330", "0", "", "DNP", "R2"];
+    let reads = 0;
+    const tracked: string[][] = Array.from({ length: 1000 }, (_, i) => {
+      const val = units[i % units.length];
+      return new Proxy([`R${i}`, val], {
+        get(target, prop) {
+          if (prop === "1") reads++;
+          return target[prop as unknown as number];
+        },
+      });
+    });
+    const out = sortedOrder(tracked, 1, false);
+    expect(out.length).toBe(1000);
+    expect(reads).toBe(1000);
+  });
 });
 
 describe("files-model: explorer actions", () => {
@@ -84,6 +131,31 @@ describe("files-model: explorer actions", () => {
     expect(badgeOf({ "a.rs": "?" }, "a.rs")?.title).toBe("Untracked");
     expect(badgeOf({ src: "•" }, "src")?.letter).toBe("•");
     expect(badgeOf({}, "x")).toBeNull();
+  });
+});
+
+describe("files-model: a page's pictures", () => {
+  test("an address is read as the file it names, once", () => {
+    expect(pageAsset("doc/index.html", "a%20b%C3%A4.png?v=1#x")).toBe("doc/a bä.png");
+    expect(pageAsset("index.html", "img/a%2520b.png")).toBe("img/a%20b.png");
+    expect(pageAsset("index.html", "100%.png")).toBe("100%.png");
+  });
+});
+
+describe("files-model: names in another spelling", () => {
+  test("a name is found in either spelling, given as it is, with the marks on its own letters", () => {
+    for (const nfc of ["d/Größe.txt", "d/한글.md", "d/é.md"]) {
+      const nfd = nfc.normalize("NFD");
+      const first = nfc[2];
+      for (const path of [nfc, nfd]) for (const q of [first, first.normalize("NFD")]) {
+        const got = fuzzyFilter(q, ["x.rs", path]);
+        expect(got.map((m) => m.path)).toEqual([path]);
+        expect(got[0].hits.map((i) => path[i]).join("").normalize("NFC")).toBe(first);
+      }
+    }
+    const nfd = "Größe.txt".normalize("NFD");
+    expect(fuzzyFilter("öße", [nfd])[0].hits.map((i) => nfd[i]).join("").normalize("NFC")).toBe("öße");
+    expect(fuzzyFilter("🔧", ["a🔧.md"])[0].hits).toEqual([1, 2]);
   });
 });
 

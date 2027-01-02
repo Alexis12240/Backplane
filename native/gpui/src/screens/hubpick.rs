@@ -101,6 +101,11 @@ pub fn moved(this: &mut Backplane, home: Option<String>, ws: String, token_file:
 /// addresses of uploads and pictures. One step for the person's own switch and for the failover, so neither can forget a part.
 fn use_hub(this: &mut Backplane, prev: &str, new_key: &str, ws: &str, token_file: &std::path::Path, paired: bool, cx: &mut Context<Backplane>) {
     // before the drafts change files: the refused thread is this hub's, and so are the words left from it
+    super::asks::save_boxes(this, cx);
+    this.screens.ask_inputs.clear();
+    this.screens.ask_owner.clear();
+    super::asks::may_send_again();
+    this.end_new_words(cx);
     this.leave_refused_list_on_hub_change(cx);
     if !prev.is_empty() && this.data.is_object() {
         let mut previous = this.data.take();
@@ -111,6 +116,10 @@ fn use_hub(this: &mut Backplane, prev: &str, new_key: &str, ws: &str, token_file
         }
         this.screens.offers.hub_cache.keep_snapshot(prev.to_string(), previous, 2 << 20);
     }
+    // (its line is gone, and a save is never sent to the other hub)
+    super::codeedit::cut(this); super::codeedit::put_away(this, cx);
+    this.first_cut(); // into the outbox of the hub left
+    this.screens.queue_backs.clear(); // the drafts are the other hub's from here on
     this.thread_cache = Default::default();
     // what the box holds right now, also when its last letter is not in the drafts yet
     if this.project_page.is_none() && !this.selected.is_empty() {
@@ -119,7 +128,8 @@ fn use_hub(this: &mut Backplane, prev: &str, new_key: &str, ws: &str, token_file
     }
     this.keep_list_words(cx);
     this.screens.drafts.flush();
-    this.screens.unsent_rooms.flush();
+    this.screens.unsent.flush(); this.screens.unsent_rooms.flush();
+    super::small_files::flush();
     // Retarget every per-hub HTTP target, credential-beside file, and watcher so attachments,
     // images, improvements, drafts, place and hubbar all follow the new hub (no leak to the old hub).
     let new_target = crate::screens::attach::Target::from(ws, token_file);
@@ -134,7 +144,7 @@ fn use_hub(this: &mut Backplane, prev: &str, new_key: &str, ws: &str, token_file
     this.screens.browser_tabs.clear();
     this.screens.browser_reveal = Default::default();
     crate::screens::place::retarget(token_file);
-    this.screens.drafts.retarget(drafts_path.clone(), saved_drafts.clone());
+    this.screens.drafts.retarget(drafts_path.clone());
     this.drafts = saved_drafts;
     this.screens.imp.retarget(&drafts_path, new_target.clone());
     this.screens.unsent = crate::screens::unsent::Unsent::open(crate::screens::unsent::beside(&drafts_path, crate::screens::unsent::FILES[0]));
@@ -152,6 +162,7 @@ fn use_hub(this: &mut Backplane, prev: &str, new_key: &str, ws: &str, token_file
         this.data = cached;
         this.selected = super::attach::raw_id(this.data["thread"]["id"].as_str().unwrap_or("")).to_string();
         this.ui_epoch += 1;
+        super::filesui::doc_follows(this, cx);
     } else {
         this.data = serde_json::Value::Null;
         this.selected.clear();
@@ -168,6 +179,7 @@ fn use_hub(this: &mut Backplane, prev: &str, new_key: &str, ws: &str, token_file
 /// Switch to the first hub in `this.hubs` in-process (zero OS relaunch) with 0 ms cached paint when
 /// returning to a previously visited hub; falls back to `restart` only when a local hub must be launched.
 fn switch_hub(this: &mut Backplane, prev_key: &str, cx: &mut Context<Backplane>) {
+    super::confirm::clear(cx);
     if this.pair.is_none() {
         if let Some((ws, token_file, paired)) = resolve_target(&this.hubs) {
             // asked of the hub that is left, before the switch: a terminal on another machine is reached only through it
@@ -197,14 +209,14 @@ fn restart(this: &mut Backplane, cx: &mut Context<Backplane>) {
     let me = cx.entity().downgrade();
     if !crate::closing::free(cx, move |cx| { let _ = me.update(cx, |this, cx| restart(this, cx)); }) { this.status = crate::i18n::trs("Restart Backplane to use the other hub."); cx.notify(); return }
     note("restart", this.hubs.first().map_or("", |h| h.key.as_str()));
-    this.screens.drafts.flush(); this.screens.unsent_rooms.flush(); // exec: no quit hook runs
+    this.screens.drafts.flush(); this.screens.unsent.flush(); this.screens.unsent_rooms.flush(); this.screens.imp.settle(); super::small_files::flush(); // exec: no quit hook runs
     this.remote_leave()();
     let e = crate::pairing::relaunch();
     this.status = crate::i18n::tf("gpui.could.not.restart", &[("why", e.to_string().into())]); cx.notify();
 }
 pub fn act(this: &mut Backplane, a: Act, cx: &mut Context<Backplane>) {
     match a {
-        Act::Menu => { this.hub_menu = !this.hub_menu; this.screens.offers.forget_arm = None; cx.notify(); }
+        Act::Menu => { this.hub_menu = !this.hub_menu; super::confirm::clear(cx); cx.notify(); }
         Act::Add => crate::screens::pair::add(this, cx),
         Act::Use(k) => {
             this.hub_menu = false;
@@ -221,6 +233,8 @@ pub fn act(this: &mut Backplane, a: Act, cx: &mut Context<Backplane>) {
             cx.notify();
         }
         Act::Forget(k) => {
+            if !super::confirm::accept(cx, format!("hub:forget:{k}")) { return }
+            this.hub_menu = false;
             this.screens.offers.hub_cache.take(&k);
             match hubs::forget_saved(&k) {
                 Ok(Some((list, moved))) => { this.hubs = list; note("forget", &k); if moved { switch_hub(this, "", cx) } else { cx.notify() } }
@@ -247,8 +261,6 @@ pub struct Offers {
     pub done: Vec<String>,
     /// the home hub's key while the connection failed over to it
     pub on_home: Option<String>,
-    /// the picker's Forget pressed once on this hub: a second press forgets it
-    pub forget_arm: Option<String>,
     /// last rendered picture per hub key, so switching back to a hub paints at 0 ms while reconnecting
     hub_cache: crate::ThreadCache,
 }
@@ -410,7 +422,7 @@ mod tests {
                     if a.draft_changed(words) { a.send_draft_at(words.into(), words.len(), cx); }
                     list(a, cx); assert_eq!(field(a, cx), words);
                 }
-                fn holds(a: &Backplane, file: &Path, words: &str) -> bool { a.screens.drafts.flush(); drafts::load(file).values().any(|d| d.contains(words)) }
+                fn holds(a: &Backplane, file: &Path, words: &str) -> bool { a.screens.drafts.flush_and_wait(); drafts::load(file).values().any(|d| d.contains(words)) }
                 // the picker, and what the worker says after it; the worker's own move to the home hub, and back
                 let pick = |a: &mut Backplane, to: &str, cx: Win| { act(a, Act::Use(to.into()), cx); a.receive(Event::Using(None), cx); };
                 let over = |a: &mut Backplane, cx: Win| a.receive(Event::Moved(Some(key.clone()), crate::pairing::ws_of(remote), away.clone(), true), cx);
@@ -442,6 +454,41 @@ mod tests {
                 if !returned(a, on_home, &there, cx) { wrong.push("return lost"); } // i18n-ok: test
                 a.input.update(cx, |i, cx| i.set(String::new(), cx));
                 back(a, cx);
+
+                // The window restarts by itself (an update moved to another build): the words are in the next window's box.
+                let words = "typed before the restart"; // i18n-ok: test
+                typed(a, words, cx); a.texts_put_away(cx); a.screens.drafts.flush_and_wait();
+                if !drafts::load(&here).values().any(|d| d == words) { wrong.push("restart lost"); } // i18n-ok: test
+                // It could not restart: still in the box, once.
+                a.list_words_stay(cx);
+                if field(a, cx) != words || holds(a, &here, words) { wrong.push("no restart: twice"); } // i18n-ok: test
+                a.texts_put_away(cx); a.screens.drafts.flush_and_wait();
+                a.drafts = drafts::load(&here); a.input.update(cx, |i, cx| i.set(String::new(), cx));
+                if !returned(a, words, &here, cx) { wrong.push("next window lost"); } // i18n-ok: test
+                a.input.update(cx, |i, cx| i.set(String::new(), cx));
+
+                // A second window on this hub put its list's words away meanwhile: both are there, and this one takes only its own out again.
+                let (other, words) = ("typed in another window", "typed in this window"); // i18n-ok: test
+                drafts::save(&here, &[(drafts::LIST.to_string(), other.to_string())].into()); typed(a, words, cx); a.texts_put_away(cx);
+                if !(holds(a, &here, words) && holds(a, &here, other)) { wrong.push("another window's lost"); } // i18n-ok: test
+                a.list_words_stay(cx); if holds(a, &here, words) || !holds(a, &here, other) { wrong.push("another window's taken out"); } // i18n-ok: test
+                drafts::save(&here, &Default::default()); a.input.update(cx, |i, cx| i.set(String::new(), cx));
+
+                // The person opens a thread from the list: its own draft is in the box, and the list's words are there on the way back.
+                let words = "typed before a press on a thread"; // i18n-ok: test
+                typed(a, words, cx); a.drafts.insert("t8".into(), "its own".into()); a.select_id("t8".into(), cx); assert_eq!(field(a, cx), "its own"); // i18n-ok: test
+                if !holds(a, &here, words) { wrong.push("pressed thread lost"); } // i18n-ok: test
+                a.selected.clear(); a.input.update(cx, |i, cx| i.set(String::new(), cx));
+                if !returned(a, words, &here, cx) { wrong.push("back from a thread lost"); } // i18n-ok: test
+                let words = "typed before a project's page"; // i18n-ok: test
+                typed(a, words, cx); a.open_project("p1".into(), cx); assert_eq!(field(a, cx), "");
+                if !holds(a, &here, words) { wrong.push("project page lost"); } // i18n-ok: test
+                a.project_page = None; if !returned(a, words, &here, cx) { wrong.push("back from a page lost"); } // i18n-ok: test
+                // sent, and the chat is not made yet: the words go to it, not to the list as well
+                typed(a, words, cx); a.do_send(cx); assert!(a.screens.projects.first_send.is_some()); a.select_id("t8".into(), cx);
+                if holds(a, &here, words) { wrong.push("sent words kept"); } // i18n-ok: test
+                (a.screens.projects.first_send, a.arm_new) = (None, None); a.selected.clear();
+                a.input.update(cx, |i, cx| i.set(String::new(), cx));
 
                 // The hub opens a thread: its own draft, and the list's words wait for the list.
                 let words = "typed before a thread"; // i18n-ok: test

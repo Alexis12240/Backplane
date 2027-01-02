@@ -16,7 +16,7 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// Pinned `solidcraft-web` release asset from `tangency-labs/solidcraft` v0.77.0.
+/// Pinned `solidcraft-web` release asset from `tangency-labs/solidcraft` v0.79.0.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebPin {
     pub version: &'static str,
@@ -28,16 +28,16 @@ pub struct WebPin {
 
 pub const WEB_PIN: WebPin = WebPin {
     version: runtime::VERSION,
-    asset: "solidcraft-web-0.77.0.zip",
-    root: "solidcraft-web-0.77.0",
-    sha256: "bfdeb292588865a5a891cd47f78f671348bb898adc7dd85f29d7921e8f43ab4e",
-    size: 129_357_843,
+    asset: "solidcraft-web-0.79.0.zip",
+    root: "solidcraft-web-0.79.0",
+    sha256: "e66d268889e622cb31a46729126896ffba6f836fb4fec822ede4c6675b401500",
+    size: 120_225_818,
 };
 
-/// Unpacked bundle cap (the 0.77.0 bundle unpacks well under 768 MiB).
+/// Unpacked bundle cap (the 0.79.0 bundle unpacks well under 768 MiB).
 pub const WEB_UNZIP_CAP: u64 = 768 << 20;
 
-/// Where managed web bundles live: `<home>/solidcraft/web` (or `%LOCALAPPDATA%\Backplane\solidcraft\web` on Windows).
+/// Where managed web bundles live: `<home>/solidcraft/web` (or `<BACKPLANE_PREFIX>\solidcraft\web`, falling back to `%LOCALAPPDATA%\Backplane\solidcraft\web`, on Windows).
 pub fn web_parent(home: &Path) -> PathBuf {
     runtime::parent(home).join("web")
 }
@@ -568,6 +568,8 @@ fn html_escape(s: &str) -> String {
 
 /// Self-hosted HTML shell for `solidcraft-web`: zero `solidcraft.io` calls, no upstream `sw.js`, no inline script. The app (0.64+)
 /// finds its own glue and wasm through the `modulepreload` and `preload` links to hand them to its Form CAD worker (`compute-worker.js`).
+/// Keep the worker's link metadata, but suppress automatic fetch. The boot
+/// script starts the download when it can't borrow an existing module.
 pub fn render_index_html(b: &WebBundle) -> String {
     let css_link = if b.css.is_empty() {
         String::new()
@@ -601,7 +603,7 @@ pub fn render_index_html(b: &WebBundle) -> String {
     #solidcraft_canvas {{ width: 100%; height: 100%; display: block; touch-action: none; }}\n\
   </style>\n\
   <link rel=\"modulepreload\" href=\"./{js_esc}\">\n\
-  <link rel=\"preload\" href=\"./{wasm_esc}\" as=\"fetch\" type=\"application/wasm\" crossorigin=\"anonymous\">\n\
+  <link rel=\"preload\" media=\"not all\" href=\"./{wasm_esc}\" as=\"fetch\" type=\"application/wasm\" crossorigin=\"anonymous\">\n\
 {worker_meta}\
 </head>\n\
 <body>\n\
@@ -1074,8 +1076,8 @@ async function saveCurrent() {{
     }});
     let payload = null;
     try {{ payload = await resp.json(); }} catch {{}}
-    if (!resp.ok || (payload && payload.ok === false)) {{
-      throw new Error(payload?.error || `Save failed (HTTP ${{resp.status}})`);
+    if (!resp.ok || payload?.ok !== true || payload.path !== currentPath || payload.size !== bytes.byteLength) {{
+      throw new Error(payload?.error || `Could not confirm the save (HTTP ${{resp.status}})`);
     }}
     if (DESIGN_EXTS.has(ext) && typeof rev === "number") {{
       await api.request("document.saved", {{ revision: rev }}).catch(() => {{}});
@@ -1146,7 +1148,36 @@ window.addEventListener("keydown", (ev) => {{
   }}
 }}, true);
 
+// Only the immutable engine belongs here. Never keep a document or an authenticated URL.
 async function fetchWasmWithProgress() {{
+  const size = 8 * 1024 * 1024;
+  const part = i => WASM_ENTRY + "?part=" + i;
+  let cache;
+  try {{
+    if (/\/solidcraft-web-[a-f0-9]+_bg\.wasm$/.test(WASM_ENTRY) && window.caches) {{
+      cache = await caches.open("bp-solidcraft-engine");
+      const hit = await cache.match(WASM_ENTRY);
+      if (hit) {{
+        const length = Number(await hit.text());
+        if (Number.isSafeInteger(length) && length > 0 && length <= 1024 ** 3) {{
+          const chunks = [];
+          for (let i = 0; i * size < length; i++) {{
+            const body = await cache.match(part(i));
+            if (!body) break;
+            const chunk = await body.blob();
+            if (chunk.size !== Math.min(size, length - i * size)) break;
+            chunks.push(chunk);
+          }}
+          const blob = new Blob(chunks, {{ type: "application/wasm" }});
+          if (blob.size === length) {{
+            reportStage("wasm", "", length, length);
+            return new Response(blob);
+          }}
+        }}
+        await cache.delete(WASM_ENTRY);
+      }}
+    }}
+  }} catch {{ cache = null; }}
   const resp = await fetch(WASM_ENTRY, {{ credentials: "same-origin" }});
   if (!resp.ok) {{
     throw new Error(`Could not load SolidCraft WASM (HTTP ${{resp.status}})`);
@@ -1155,13 +1186,43 @@ async function fetchWasmWithProgress() {{
   if (!resp.body || typeof ReadableStream !== "function" || typeof Response !== "function") {{
     return resp;
   }}
+  // Feed the compiler and storage together. A cloned fetch can buffer the
+  // whole decoded module when either consumer falls behind.
+  const length = Number(resp.headers.get("X-Uncompressed-Length"));
+  if (resp.status !== 200 || resp.redirected || !Number.isSafeInteger(length) || length <= 0 || length > 1024 ** 3) cache = null;
+  const pending = [];
+  // Sample the first 8 MiB. On loopback, persisting a decoded engine
+  // costs more than downloading it. Avoid penalizing these opens.
+  let sampling = length >= size;
+  let chunks = [], bytes = 0, index = 0;
+  function flush() {{
+    try {{
+      const key = part(index++);
+      const response = new Response(new Blob(chunks));
+      pending.push(cache.put(key, response).catch(() => {{ cache = null; }}));
+    }} catch {{ cache = null; }}
+    chunks = [];
+    bytes = 0;
+  }}
+  // The length is the commit marker. Every part must exist with the
+  // expected size before a later open can use any of them.
+  async function publish() {{
+    if (bytes) flush();
+    await Promise.all(pending);
+    if (!cache) return;
+    await cache.put(WASM_ENTRY, new Response(String(length)));
+    const key = new URL(WASM_ENTRY, location.href);
+    for (const req of await cache.keys()) if (new URL(req.url).pathname !== key.pathname) await cache.delete(req);
+  }}
   const reader = resp.body.getReader();
+  const started = performance.now();
   let done = 0;
   let lastReport = 0;
   const stream = new ReadableStream({{
     async pull(controller) {{
       const {{ value, done: eof }} = await reader.read();
       if (eof) {{
+        if (cache && done === length) publish().catch(() => {{}});
         reportStage("wasm", "", done, totalHeader || done);
         controller.close();
         return;
@@ -1172,6 +1233,26 @@ async function fetchWasmWithProgress() {{
         lastReport = now;
         reportStage("wasm", "", done, totalHeader);
       }}
+      if (done > length) cache = null;
+      if (cache && sampling && done >= size) {{
+        sampling = false;
+        if (now - started < 100) {{
+          chunks = [];
+          cache = null;
+        }}
+      }}
+      let rest = value;
+      while (cache && rest.length) {{
+        const n = Math.min(size - bytes, rest.length);
+        chunks.push(rest.subarray(0, n));
+        rest = rest.subarray(n);
+        bytes += n;
+        if (bytes === size) {{
+          flush();
+          // At most four 8 MiB writes in flight.
+          if (pending.length >= 4) await pending.shift();
+        }}
+      }}
       controller.enqueue(value);
     }},
     cancel(reason) {{
@@ -1179,6 +1260,51 @@ async function fetchWasmWithProgress() {{
     }}
   }});
   return new Response(stream, {{ status: resp.status, headers: {{ "Content-Type": "application/wasm" }} }});
+}}
+
+// The compiled code is immutable. Each frame still runs its own glue,
+// WebAssembly.Instance, memory, workers, document, canvas and save bridge.
+// Only live siblings may supply code. Nothing on the parent pins a closed
+// frame (or its linear memory). Never share an unhashed development build.
+async function engineInput() {{
+  if (window === window.parent || !/\/solidcraft-web-[a-f0-9]+_bg\.wasm$/.test(WASM_ENTRY) ||
+      typeof WebAssembly.compileStreaming !== "function" || typeof structuredClone !== "function") {{
+    return fetchWasmWithProgress();
+  }}
+  const key = new URL(WASM_ENTRY, location.href).href;
+  for (let i = 0; i < parent.frames.length; i++) {{
+    const other = parent.frames[i];
+    if (other === window) continue;
+    try {{
+      if (other.location.pathname !== location.pathname) continue;
+      const entry = other.__bpSolidCraftModule;
+      if (entry?.key !== key) continue;
+      // Clone into this realm, without keeping the sibling's promise alive.
+      // A removed iframe can stop running JS without rejecting its promises.
+      // Bound the wait from the consumer's own realm.
+      let timer;
+      let module;
+      try {{
+        const timeout = new Promise((resolve) => {{ timer = setTimeout(resolve, 10000); }});
+        module = structuredClone(await Promise.race([entry.compiled, timeout]));
+      }} finally {{
+        clearTimeout(timer);
+      }}
+      if (!(module instanceof WebAssembly.Module)) continue;
+      window.__bpSolidCraftModule = {{ key, compiled: Promise.resolve(module) }};
+      return module;
+    }} catch {{
+      // Cross-origin sibling, failed download, navigation or no module cloning.
+    }}
+  }}
+  const compiled = WebAssembly.compileStreaming(fetchWasmWithProgress());
+  window.__bpSolidCraftModule = {{ key, compiled }};
+  try {{
+    return await compiled;
+  }} catch (error) {{
+    delete window.__bpSolidCraftModule;
+    throw error;
+  }}
 }}
 
 function sliceView(view) {{
@@ -1238,6 +1364,10 @@ if (typeof FileSystemFileHandle === "function" && typeof FileSystemFileHandle.pr
       hasWorker: typeof Worker === "function",
     }};
     notifyHost({{ type: "bp:solidcraft:diag", level: "caps", message: JSON.stringify(caps) }});
+    // Start the engine download alongside staging, as the former preload did.
+    // Observe failures immediately, then surface them at the usual init stage.
+    const engine = Promise.all([import(JS_ENTRY), engineInput()]);
+    engine.catch(() => {{}});
     seedPrefs(initialTheme);
     await clearBridgeFiles();
 
@@ -1263,10 +1393,9 @@ if (typeof FileSystemFileHandle === "function" && typeof FileSystemFileHandle.pr
     }}
 
     reportStage("engine");
-    const mod = await import(JS_ENTRY);
-    const wasmResp = await fetchWasmWithProgress();
+    const [mod, input] = await engine;
     reportStage("init");
-    const wasm = await mod.default({{ module_or_path: wasmResp }});
+    const wasm = await mod.default({{ module_or_path: input }});
     window.wasmBindings = mod;
     window.dispatchEvent(new CustomEvent("TrunkApplicationStarted", {{ detail: {{ wasm }} }}));
     let api;
@@ -1295,6 +1424,8 @@ if (typeof FileSystemFileHandle === "function" && typeof FileSystemFileHandle.pr
       loadMs: Math.round(performance.now() - t0),
     }});
   }} catch (err) {{
+    // A damaged engine can have the right length. Give the next open a fresh download.
+    try {{ window.caches?.delete("bp-solidcraft-engine").catch(() => {{}}); }} catch {{}}
     notifyHost({{
       type: "bp:solidcraft:error",
       op: "boot",
@@ -1951,6 +2082,8 @@ mod tests {
         assert!(index.starts_with("HTTP/1.1 200 OK") && index.contains("solidcraft-web-abc123.js") && index.contains("bp-boot.js") && !index.contains("solidcraft.io"));
         let boot = String::from_utf8_lossy(&ask("/solidcraft-web/bp-boot.js".into(), vec![], String::new()).await).into_owned();
         assert!(boot.starts_with("HTTP/1.1 200 OK") && boot.contains("solidcraft-web-abc123_bg.wasm") && boot.contains("waitForExportedBytes"));
+
+        assert!(boot.contains("payload?.ok !== true || payload.path !== currentPath || payload.size !== bytes.byteLength"));
 
         let wasm_raw = ask("/solidcraft-web/solidcraft-web-abc123_bg.wasm".into(), vec![], String::new()).await;
         let split = wasm_raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();

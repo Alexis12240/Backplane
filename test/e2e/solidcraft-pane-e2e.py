@@ -6,7 +6,9 @@ stand-in agents (BACKPLANE_AGENTS), and a separate GPUI desktop client inside a 
 window manager. Never touches ~/.backplane-gpui-fresh or live user data.
 
 Usage:
-  solidcraft-pane-e2e.py CLIENT_BIN HUB_BIN ASSETS_DIR OUT [--step PATH] [--port PORT] [--display N]
+  solidcraft-pane-e2e.py CLIENT_BIN HUB_BIN ASSETS_DIR OUT [--step PATH] [--port PORT] [--display N] [--flatpak]
+
+--flatpak: no SolidCraft but the Flatpak installed for this user (or system-wide), which the hub must find by itself.
 
 Outputs:
   OUT/video.mp4        30 fps x11grab capture of the isolated Xvfb display
@@ -75,6 +77,7 @@ def main():
     ap.add_argument("--step", default="")
     ap.add_argument("--port", type=int, default=3896)
     ap.add_argument("--display", type=int, default=89)
+    ap.add_argument("--flatpak", action="store_true")
     args = ap.parse_args()
 
     CLIENT = os.path.abspath(args.client_bin)
@@ -88,9 +91,12 @@ def main():
         sys.exit(f"display {DISP} is already in use")
 
     XV, XLIB = find_xvfb()
-    SC_DIR = find_solidcraft_bin_dir()
+    SC_DIR = "" if args.flatpak else find_solidcraft_bin_dir()
+    # (the test's own HOME and XDG_DATA_HOME would hide the user's installation from flatpak)
+    FLATPAK = {"FLATPAK_USER_DIR": os.environ.get("FLATPAK_USER_DIR") or os.path.expanduser("~/.local/share/flatpak")} if args.flatpak else {}
+    SC = args.flatpak or SC_DIR
 
-    if not SC_DIR:
+    if not SC:
         sys.exit("Set SOLIDCRAFT_BIN_DIR to a SolidCraft installation with both programs")
     if os.path.exists(OUT) and os.listdir(OUT):
         sys.exit(f"Use a fresh output directory: {OUT}")
@@ -119,8 +125,8 @@ def main():
     with open(P("proj/docs/notes.txt"), "w") as fh:
         fh.write("SolidCraft E2E test notes\n")
 
-    if SC_DIR:
-        cli = os.path.join(SC_DIR, "solidcraft-cli")
+    if SC:
+        cli = ["flatpak", "run", f"--filesystem={OUT}", "--command=solidcraft-cli", "io.tangencylabs.solidcraft"] if args.flatpak else [os.path.join(SC_DIR, "solidcraft-cli")]
         script_path = P("make_box.json")
         with open(script_path, "w") as fh:
             json.dump(
@@ -135,8 +141,8 @@ def main():
             )
         box_env = dict(os.environ, HOME=P("fakehome"), XDG_CONFIG_HOME=P("fakehome/.config"),
                        XDG_DATA_HOME=P("fakehome/.local/share"), SOLIDCRAFT_SETTINGS_DIR=P("fakehome/.config/solidcraft"),
-                       SOLIDCRAFT_NO_TELEMETRY="1", SOLIDCRAFT_UPDATE_CHECK="0")
-        box_res = subprocess.run([cli, "run", script_path, "--save", P("proj/mech/box.sc"), "--out", P("proj/mech/box.stl")], env=box_env, check=False, capture_output=True, text=True)
+                       SOLIDCRAFT_NO_TELEMETRY="1", SOLIDCRAFT_UPDATE_CHECK="0", **FLATPAK)
+        box_res = subprocess.run([*cli, "run", script_path, "--save", P("proj/mech/box.sc"), "--out", P("proj/mech/box.stl")], env=box_env, check=False, capture_output=True, text=True)
         if box_res.returncode != 0 or not os.path.isfile(P("proj/mech/box.sc")):
             sys.exit(f"failed to build box.sc fixture (rc={box_res.returncode}): {box_res.stderr or box_res.stdout}")
 
@@ -159,7 +165,7 @@ def main():
         {"name": "solidcraft_summary", "arguments": {}},
         {"name": "solidcraft_run_script", "arguments": {
             "source": "console.log('pane-read'); inspect.measure({}).body_count",
-            "dry_run": True, "timeout_ms": 30000}},
+            "dry_run": True, "steps": False, "timeout_ms": 30000}},
         {"name": "solidcraft_find_commands", "arguments": {"query": "solid.box", "fields": ["id"], "limit": 1}},
         {"name": "solidcraft_session_checkpoint", "arguments": {"name": "before_width"}},
         {"name": "solidcraft_call", "arguments": {"tool": "set_parameter", "arguments": {"name": "w", "expression": "90 mm"}}},
@@ -172,10 +178,10 @@ def main():
         {"name": "files_read", "arguments": {"path": "mech/box.sc"}},
         {"name": "files_show", "arguments": {"path": "mech"}},
         {"name": "viewer_render", "arguments": {"path": "mech/case.step", "view": "iso"}},
-        {"name": "viewer_show", "arguments": {"kind": "mech", "path": "mech/case.step"}},
+        {"name": "viewer_show", "arguments": {"kind": "mech", "path": "mech/case.step", "asked": True}},
     ]
     with open(P("mcp_calls.json"), "w") as fh:
-        json.dump(mcp_batch_1 if SC_DIR else mcp_batch_2, fh)
+        json.dump(mcp_batch_1 if SC else mcp_batch_2, fh)
 
     procs = []
     checks = []
@@ -209,7 +215,10 @@ def main():
         XDG_DATA_HOME=P("fakehome/.local/share"),
         SOLIDCRAFT_SETTINGS_DIR=P("fakehome/.config/solidcraft"),
         PATH=":".join(path_parts),
+        **FLATPAK,
     )
+    if args.flatpak:
+        env.pop("BACKPLANE_SOLIDCRAFT", None)
 
     def spawn(cmd, log_name, e=None, cwd=None):
         p = subprocess.Popen(cmd, env=e or env, cwd=cwd, stdout=open(P(log_name), "ab"), stderr=subprocess.STDOUT, start_new_session=True)
@@ -258,7 +267,7 @@ def main():
             {"solidcraft": {"report": True, "tag": "while_starting"}},
             # Follow through the viewer so its selected file agrees with the embedded tab on the next sync.
             {"viewshow": ["mech", P("proj/mech/box.sc")]},
-            {"solidcraft": {"wait_ready": 45000, "min_painted": 5, "tag": "ready_after_race"}},
+            {"solidcraft": {"wait_ready": 45000, "min_painted": 5, "wait_file": P("proj/mech/box.sc"), "tag": "ready_after_race"}},
             {"wait": 1500},
             {"solidcraft": {"report": True, "tag": "post_race_file"}},
             {"wait": 300000},
@@ -288,14 +297,14 @@ def main():
         ev_start = next((m for m in sc_events if m.get("event") == "solidcraft" and m.get("tag") == "while_starting"), {})
         ev_ready = next((m for m in sc_events if m.get("event") == "solidcraft" and m.get("tag") == "ready_after_race"), {})
         ev_post = next((m for m in sc_events if m.get("event") == "solidcraft" and m.get("tag") == "post_race_file"), {})
-        final_file = ev_post.get("hub_file") or ev_post.get("file") or ""
+        final_file = ev_post.get("hub_file") or ""
         same_proc = (
             ev_post.get("state") == "ready"
             and ev_start.get("pid", 0) > 0
             and ev_post.get("gen", 0) > 0
             and ev_start.get("pid") == ev_post.get("pid")
             and ev_start.get("gen") == ev_post.get("gen")
-            and final_file.endswith("box.sc")
+            and ev_ready.get("hub_file") == final_file == P("proj/mech/box.sc")
         )
         log("open_while_starting_no_respawn", same_proc, f"start={ev_start.get('pid')}/{ev_start.get('gen')} ready={ev_ready.get('state')} post={ev_post.get('pid')}/{ev_post.get('gen')} file={final_file}")
 
@@ -378,7 +387,7 @@ def main():
                 time.sleep(0.5)
             return open(P("fake.log"), errors="replace").read() if os.path.isfile(P("fake.log")) else ""
 
-        if SC_DIR:
+        if SC:
             time.sleep(2.0)
             shot_before = key_shot("key_mcp_before")
             wins_before = [w["wid"] for w in x11_solidcraft_windows() if w["viewable"]]
@@ -391,7 +400,7 @@ def main():
             sc_lines = [l for l in fake_log.splitlines() if "CALL solidcraft_" in l]
             status_line = next((l for l in sc_lines if "CALL solidcraft_status ok" in l), "")
             summary_line = next((l for l in sc_lines if "CALL solidcraft_summary ok" in l), "")
-            log("script_dry_run", any("CALL solidcraft_run_script ok" in line and "pane-read" in line for line in sc_lines), "read-only script with timeout_ms")
+            log("script_dry_run", any("CALL solidcraft_run_script ok" in line and "pane-read" in line for line in sc_lines), "read-only script with steps:false and timeout_ms")
             log("filtered_commands", any("CALL solidcraft_find_commands ok" in line and '"id":"solid.box"' in line and '"label":' not in line for line in sc_lines), "find_commands returns only requested fields")
             log("session_checkpoint", any("CALL solidcraft_session_checkpoint ok" in line and '"name":"before_width"' in line for line in sc_lines), "named engine checkpoint")
             mcp_live_ok = (

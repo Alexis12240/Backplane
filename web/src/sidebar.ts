@@ -5,7 +5,8 @@
 // - Projects tab: Pinned, Recent, Groups, All projects (All/Boards/Code filter), Quiet, Chats
 // - Crew tab: Uberbot (Bub), full Bots list with status words, Rooms list with `+` in each small head
 // - Foot Crew dock: 1-row Bub cat + name + status word + named/worded crew summary above Connected footer
-import { t } from "./i18n";
+import { t, trs } from "./i18n";
+import { isImeEvent } from "./dom";
 import { MachineSwitch } from "./machine-switch";
 import { needPress, parseNeed, type NeedAction } from "./swarm-need";
 import type { FleetInfo, HomeInfo, PresenceArg, PresenceInfo } from "./ws";
@@ -121,11 +122,14 @@ export interface ThreadItem {
   archived?: boolean;
   provider?: string;
   model?: string;
+  runtime?: string;
   chip?: string;
   chipResetAt?: number;
   preview?: string;
   waiting?: number;
   parent?: string;
+  /** The bot whose own thread it is ("" for a project's or a chat). */
+  bot?: string;
   swarm?: string;
   memory?: import("./composer").MemoryProgress | null;
   planMode?: PlanModeInfo | null;
@@ -133,6 +137,20 @@ export interface ThreadItem {
   suggest?: string;
   /** The machine it is on when that is another one: the hub's mark. */
   mark?: MachineMark | null;
+}
+
+/** A bot's own threads, as the hub lists them under it (the hub's present/botwork.rs): rows like any thread's, no cats. */
+export interface BotWork {
+  rows: SectionThreadRow[];
+  /** how many of the rows show before "n more" */
+  few: number;
+  more: number;
+  /** the fold's key (`project-fold`), kept by the hub */
+  key: string;
+  folded: boolean;
+  running: number;
+  needs: number;
+  failed?: number;
 }
 
 export interface BotItem {
@@ -150,6 +168,9 @@ export interface BotItem {
   ask?: string;
   /** The machine a bot lives on when it is not this one (the hub's mark: its short name for a chip, its full name, whether it answers). */
   mark?: MachineMark | null;
+  work?: BotWork | null;
+  /** who does its long work: "coordinator" hands it to threads of its own (this hub's bots) */
+  mode?: string;
 }
 
 export interface RoomItem {
@@ -158,6 +179,8 @@ export interface RoomItem {
   members?: number;
   delete?: boolean;
   ask?: string;
+  /** The one project it belongs to, whose row lists it (the hub's `State::room_project`); "" or none: the Crew list has it. */
+  project?: string;
 }
 
 export interface SnoozeOption {
@@ -247,6 +270,8 @@ export interface SectionThreadRow {
   waitOver?: boolean;
   /** A chat that belongs to no project (hub `chat` field): it can move to a project. */
   chat?: boolean;
+  /** a bot's own thread, listed under it */
+  owned?: boolean;
   /** Thread id for 1-click settle when eligible (hub `settle` field). */
   settle?: string;
   /** Snooze duration choices when eligible (hub `snooze` field; send `row-snooze` with `value`). */
@@ -326,6 +351,8 @@ export interface SectionProjectRow {
   doneOpen?: boolean;
   doneToggle?: string;
   swarms?: SectionThreadRow[];
+  /** Its plain rooms (none while folded). Ids carry the hub's prefix, as threads' do. */
+  rooms?: RoomItem[];
   more?: number;
   running?: number;
   needsCount?: number;
@@ -550,6 +577,16 @@ export function botMoodWord(mood?: string, note?: string): { word: string; tone:
   return { word: t("bots.mood.sleep", "resting"), tone: "dim" };
 }
 
+/** A bot row's words. With its threads folded away it counts what they do, as a folded project does; the bot's own ask or turn comes first. */
+export function botRowWord(bot: Pick<BotItem, "note" | "work">, mood?: string): { word: string; tone: "bad" | "run" | "dim" } {
+  const own = botMoodWord(mood, bot.note);
+  if (own.tone !== "dim" || !bot.work?.folded) return own;
+  if (bot.work.needs > 0) return { word: t("sidebar.needs", "Needs you"), tone: "bad" };
+  if (bot.work.failed) return { word: t("notify.failed", "Failed"), tone: "bad" };
+  if (bot.work.running > 0) return { word: `${bot.work.running} ${t("sidebar.running.lower", "running")}`, tone: "run" };
+  return own;
+}
+
 /** Worded summary for the non-uber bots on the 1-row foot Crew dock (no cryptic unnamed icons). */
 export function crewDockSummary(bots: BotItem[]): { text: string; tone: "bad" | "run" | "dim" } | null {
   const others = bots.filter((b) => !b.uber);
@@ -600,7 +637,7 @@ export interface SidebarCallbacks {
   /** Snooze or wake a thread row (`row-snooze` action with hub-provided value). */
   onSnoozeRow?: (value: string) => void;
   onToggleSection?: (toggle: string) => void;
-  onToggleProjectFold?: (projectKey: string) => void;
+  onToggleProjectFold?: (projectKey: string) => Promise<boolean>;
   /** Sidebar search input changed: refresh hub-filtered sections for parity with GPUI. */
   onFilterChange?: (query: string) => void;
   /** Task folder actions (`folder-new`, `folder-rename`, `folder-delete`, `folder-fold`, `thread-file`). */
@@ -733,15 +770,14 @@ export function homeBannerState(home: HomeInfo | null): HomeBannerState | null {
   return null;
 }
 
-/** Whether a swarm row under a project should be shown in the sidebar. */
+/** Whether a swarm row under a project should be shown in the sidebar: it folds with its project, whose own row keeps the count of what runs or asks. */
 export function isSwarmVisibleUnderProject(sw: SectionThreadRow, folded: boolean): boolean {
-  if (sw.settled) return false;
-  if (sw.state === "done" || sw.state === "stopped") return false;
-  if (!folded) return true;
-  const working = sw.working ?? 0;
-  const monitoring = Boolean(sw.monitoring);
-  const needs = Boolean(parseNeed(sw.need)) || sw.word === "needs";
-  return ((working > 0 || monitoring) && sw.state !== "paused") || needs;
+  return !folded && !sw.settled && sw.state !== "done" && sw.state !== "stopped";
+}
+
+/** The Crew list's rooms: those of no one project (a room of a project is under that project's row). */
+export function crewRooms(rooms: RoomItem[]): RoomItem[] {
+  return rooms.filter((r) => !r.project);
 }
 
 export interface StatusPill {
@@ -1130,6 +1166,36 @@ type Drawn = { rest: string; rows: { row: SectionThreadRow; said: string }[] };
 
 const isProjectRow = (r: SectionProjectRow | SectionThreadRow | SectionAgendaRow): boolean => (r as SectionProjectRow).kind === "project" || Boolean((r as SectionProjectRow).key);
 
+const titleGroups = ".bp-proj-group, .bp-side-inbox";
+const titles = ".bp-thread-title[role=button], .bp-agenda-title[role=button]";
+
+// One Tab stop per list, even for a project with hundreds of threads.
+function startTitles(group: Element): void {
+  const first = group.querySelector<HTMLElement>(titles);
+  if (first) first.tabIndex = 0;
+}
+
+// Only the title is a button. Links and actions in the same row stay independent.
+function titleButton(title: HTMLElement): void {
+  title.tabIndex = -1;
+  // A pointer click must not leave hover actions covering the timestamp.
+  title.addEventListener("click", (e) => { if (e.detail) title.blur(); });
+  title.setAttribute("role", "button");
+  title.addEventListener("keydown", (e) => {
+    if (isImeEvent(e)) return;
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      if (!e.repeat) title.click();
+    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      const group = title.closest(titleGroups);
+      if (!group) return;
+      e.preventDefault();
+      const items = Array.from(group.querySelectorAll<HTMLElement>(titles));
+      items[items.indexOf(title) + (e.key === "ArrowDown" ? 1 : -1)]?.focus();
+    }
+  });
+}
+
 export class SidebarView {
   private el: HTMLElement;
   /** Which machines' work the list shows (machine-switch.ts); the one control that does. */
@@ -1150,6 +1216,8 @@ export class SidebarView {
   private paneOpenLocal = new Map<string, boolean>();
   private paneSizeLocal = new Map<string, number>();
   private paneScrollTop = new Map<string, number>();
+  private paneObserver?: ResizeObserver;
+  private pendingScroll = new Map<HTMLElement, string>();
   private focusObserver: MutationObserver | null = null;
   private allFilter: "all" | "hw" | "sw" = "all";
   private snoozeMenuRowId = "";
@@ -1172,6 +1240,8 @@ export class SidebarView {
   private needBusy = new Set<string>();
   /** What the list shows now; null: not known, so the next `draw` draws it all. */
   private drawn: Drawn | null = null;
+  // One expanded group can stay mounted behind its chevron through a fold acknowledgement.
+  private foldedGroup?: { row: SectionProjectRow; acknowledged: boolean };
   private rowEls = new Map<SectionThreadRow, { el: HTMLElement; how: RowPlace }>();
   private execFocusEnabled = false;
   private execFocusPending = 0;
@@ -1254,7 +1324,7 @@ export class SidebarView {
       if (this.crewOpen && !this.crewEl.contains(e.target as Node)) { this.crewOpen = false; this.renderCrewTop(); }
     });
     window.addEventListener("keydown", (e) => {
-      if (this.crewOpen && e.key === "Escape") { this.crewOpen = false; this.renderCrewTop(); }
+      if (this.crewOpen && !isImeEvent(e) && e.key === "Escape") { this.crewOpen = false; this.renderCrewTop(); }
     });
 
     const footer = document.createElement("div");
@@ -1380,6 +1450,13 @@ export class SidebarView {
   }
 
   public setSections(sections: SidebarSection[] | null, bots: BotItem[], rooms: RoomItem[], tabs?: SideTab[] | null, query = ""): void {
+    const kept = this.foldedGroup;
+    if (kept) {
+      const row = sections?.filter((s) => s.kind === "projects")
+        .flatMap((s) => s.rows as SectionProjectRow[]).find((p) => p.id === kept.row.id && p.nav === kept.row.nav);
+      if (row?.folded) kept.acknowledged = true;
+      else if (kept.acknowledged) this.drawn = null; // reopened on another client
+    }
     this.sections = sections;
     this.sectionsQuery = query.trim().toLowerCase();
     this.bots = bots;
@@ -1411,8 +1488,10 @@ export class SidebarView {
       this.paneOpenLocal.set(tab, true);
       this.cb.onSidebarAct?.("pane-fold", tab);
     }
-    this.paneScrollTop.set(tab, 0);
     this.render();
+    this.paneScrollTop.set(tab, 0);
+    const body = this.listEl.querySelector<HTMLElement>(`[data-testid="sidebar-pane-body-${tab}"]`);
+    if (body) body.scrollTop = 0;
     this.listEl.scrollTop = 0;
   }
 
@@ -1433,17 +1512,32 @@ export class SidebarView {
   }
 
   /** The chevron beside a project's name: it folds and unfolds the project's threads. */
+  /** The quiet "n more" under a list cut short. */
+  private moreButton(text: string, testid: string, press: () => void): HTMLButtonElement {
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "bp-recent-more";
+    more.textContent = text;
+    more.setAttribute("data-testid", testid);
+    more.addEventListener("click", press);
+    return more;
+  }
+
   private makeFoldChevron(folded: boolean, projectId: string): HTMLButtonElement {
     const chev = document.createElement("button");
     chev.type = "button";
+    this.setFoldChevron(chev, folded);
+    chev.setAttribute("data-testid", `project-fold-${projectId}`);
+    return chev;
+  }
+
+  private setFoldChevron(chev: HTMLButtonElement, folded: boolean): void {
     chev.className = "bp-proj-chev" + (folded ? " folded" : "");
     chev.textContent = folded ? "▸" : "▾";
     const label = folded ? t("web.home.unfold", "Show threads") : t("web.home.fold", "Hide threads");
     chev.title = label;
     chev.setAttribute("aria-label", label);
     chev.setAttribute("aria-expanded", folded ? "false" : "true");
-    chev.setAttribute("data-testid", `project-fold-${projectId}`);
-    return chev;
   }
 
   public focusFilter(): void {
@@ -1693,9 +1787,10 @@ export class SidebarView {
   /** Full Crew tab body: Uberbot (Bub), Bots list with real 20px cats + status words + `+ New bot`, Rooms list + `+ New room`. */
   private renderCrewTab(frag: DocumentFragment, q: string): void {
     const uber = this.bots.find((b) => b.uber);
-    const otherBots = this.bots.filter((b) => !b.uber && (!q || b.name.toLowerCase().includes(q) || (b.note ?? "").toLowerCase().includes(q)));
-    const rooms = this.rooms.filter((r) => !q || r.name.toLowerCase().includes(q));
-    const showUber = Boolean(uber && (!q || uber.name.toLowerCase().includes(q) || (uber.note ?? "").toLowerCase().includes(q)));
+    const hit = (b: BotItem) => !q || [b.name, b.note ?? "", ...(b.work?.rows ?? []).map((r) => r.title)].some((w) => w.toLowerCase().includes(q));
+    const otherBots = this.bots.filter((b) => !b.uber && hit(b));
+    const rooms = (this.sections === null ? this.rooms : crewRooms(this.rooms)).filter((r) => !q || r.name.toLowerCase().includes(q));
+    const showUber = Boolean(uber && hit(uber));
 
     if (showUber && uber) {
       const sec = document.createElement("section");
@@ -1717,7 +1812,7 @@ export class SidebarView {
       const name = document.createElement("span");
       name.className = "bp-crew-row-name";
       name.textContent = uber.name;
-      const mood = botMoodWord(effMood, uber.note);
+      const mood = botRowWord(uber, effMood);
       const st = document.createElement("span");
       st.className = `bp-crew-row-status bp-mood-tone-${mood.tone}`;
       st.textContent = mood.word;
@@ -1736,7 +1831,7 @@ export class SidebarView {
         row.appendChild(chip);
       }
       row.addEventListener("click", () => this.cb.onSelectBot(uber));
-      sec.appendChild(row);
+      this.appendBotRow(sec, uber, row, q);
       frag.appendChild(sec);
     }
 
@@ -1785,7 +1880,7 @@ export class SidebarView {
         name.className = "bp-crew-row-name";
         name.textContent = bot.name;
 
-        const mood = botMoodWord(effMood, bot.note);
+        const mood = botRowWord(bot, effMood);
         const st = document.createElement("span");
         st.className = `bp-crew-row-status bp-mood-tone-${mood.tone}`;
         st.textContent = mood.word;
@@ -1806,7 +1901,7 @@ export class SidebarView {
             );
           });
         }
-        sec.appendChild(row);
+        this.appendBotRow(sec, bot, row, q);
       }
       frag.appendChild(sec);
     }
@@ -1835,43 +1930,81 @@ export class SidebarView {
       }
       sec.appendChild(head);
 
-      for (const room of rooms) {
-        const row = document.createElement("button");
-        row.type = "button";
-        row.className = "bp-crew-row bp-crew-room-row";
-        row.setAttribute("data-testid", `crew-room-${room.id}`);
-        const hash = document.createElement("span");
-        hash.className = "bp-crew-room-hash";
-        hash.textContent = "#";
-        const name = document.createElement("span");
-        name.className = "bp-crew-row-name";
-        name.textContent = room.name;
-        row.append(hash, name);
-        if (room.members !== undefined && room.members > 0) {
-          const cnt = document.createElement("span");
-          cnt.className = "bp-crew-row-status bp-mood-tone-dim";
-          cnt.textContent = `${room.members} ${room.members === 1 ? "member" : "members"}`;
-          row.appendChild(cnt);
-        }
-        row.title = room.members ? `#${room.name} (${room.members})` : `#${room.name}`;
-        row.addEventListener("click", () => this.cb.onSelectRoom?.(room));
-        if (room.delete && this.cb.onDeleteRoom) {
-          row.addEventListener("contextmenu", (ev) => {
-            ev.preventDefault();
-            const ask = room.ask || t("native.bot.delete.ask", "Delete {name}?").replace("{name}", `#${room.name}`);
-            this.openCrewDeleteMenu(
-              row,
-              t("rooms.delete", "Delete room"),
-              ask,
-              `crew-room-delete-${room.id}`,
-              () => this.cb.onDeleteRoom?.(room),
-            );
-          });
-        }
-        sec.appendChild(row);
-      }
+      for (const room of rooms) sec.appendChild(this.renderRoomRow(room));
       frag.appendChild(sec);
     }
+  }
+
+  /** The bots whose threads are all listed (past "n more"). */
+  private readonly workAll = new Set<string>();
+
+  /** A bot's row, and its own threads under it as a project's are: the chevron in the gutter folds them (the hub keeps the fold), a few rows,
+   *  then "n more". A bot with none is its row alone. */
+  private appendBotRow(sec: HTMLElement, bot: BotItem, row: HTMLElement, q: string): void {
+    const work = bot.work;
+    if (!work) { sec.appendChild(row); return; }
+    const folded = work.folded && !q;
+    const head = document.createElement("div");
+    head.className = "bp-bot-head";
+    const chev = this.makeFoldChevron(folded, bot.id);
+    chev.classList.add("bp-bot-chev");
+    const flip = () => { work.folded = !work.folded; this.render(); };
+    chev.addEventListener("click", () => { flip(); void this.cb.onToggleProjectFold?.(work.key).catch(flip); });
+    head.append(row, chev);
+    sec.appendChild(head);
+    if (folded) return;
+    // a search that names the bot lists all its threads, any other those it names
+    const has = (w: string) => w.toLowerCase().includes(q);
+    const all = q !== "" || this.workAll.has(bot.id);
+    const rows = has(bot.name) ? work.rows : work.rows.filter((r) => has(r.title));
+    // the open thread shows wherever it is among them
+    const shown = all ? rows : rows.filter((r, i) => i < work.few || rawThreadId(r.id) === rawThreadId(this.selectedThreadId));
+    for (const r of shown) sec.appendChild(this.renderSectionThreadRow(r, true));
+    const left = all ? work.more : work.more - Math.max(0, shown.length - work.few);
+    if (q || left <= 0) return;
+    const more = this.moreButton(all ? t("todos.fewer", "Show fewer") : t("web.bots.more", "{n} more", { n: left }), `bot-more-${bot.id}`, () => {
+      if (!this.workAll.delete(bot.id)) this.workAll.add(bot.id);
+      this.render();
+    });
+    more.classList.add("bp-bot-more");
+    sec.appendChild(more);
+  }
+
+  /** A room's row: in the Crew list, or (`under`) in its project's tree, one step in as its threads are. */
+  private renderRoomRow(room: RoomItem, under = false): HTMLElement {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "bp-crew-row bp-crew-room-row" + (under ? " bp-room-under" : "");
+    row.setAttribute("data-testid", `${under ? "project" : "crew"}-room-${room.id}`);
+    const hash = document.createElement("span");
+    hash.className = "bp-crew-room-hash";
+    hash.textContent = "#";
+    const name = document.createElement("span");
+    name.className = "bp-crew-row-name";
+    name.textContent = room.name;
+    row.append(hash, name);
+    if (room.members !== undefined && room.members > 0) {
+      const cnt = document.createElement("span");
+      cnt.className = "bp-crew-row-status bp-mood-tone-dim";
+      cnt.textContent = `${room.members} ${room.members === 1 ? "member" : "members"}`;
+      row.appendChild(cnt);
+    }
+    row.title = room.members ? `#${room.name} (${room.members})` : `#${room.name}`;
+    row.addEventListener("click", () => this.cb.onSelectRoom?.(room));
+    if (room.delete && this.cb.onDeleteRoom) {
+      row.addEventListener("contextmenu", (ev) => {
+        ev.preventDefault();
+        const ask = room.ask || t("native.bot.delete.ask", "Delete {name}?").replace("{name}", `#${room.name}`);
+        this.openCrewDeleteMenu(
+          row,
+          t("rooms.delete", "Delete room"),
+          ask,
+          `crew-room-delete-${room.id}`,
+          () => this.cb.onDeleteRoom?.(room),
+        );
+      });
+    }
+    return row;
   }
 
   private crewMenuEl: HTMLElement | null = null;
@@ -1983,7 +2116,7 @@ export class SidebarView {
       if (!pop.contains(ev.target as Node)) this.closeCrewMenu();
     };
     const onKey = (ev: KeyboardEvent): void => {
-      if (ev.key === "Escape") this.closeCrewMenu();
+      if (!isImeEvent(ev) && ev.key === "Escape") this.closeCrewMenu();
     };
     window.addEventListener("mousedown", onDown, true);
     window.addEventListener("keydown", onKey, true);
@@ -2025,8 +2158,8 @@ export class SidebarView {
       const actBtn = document.createElement("button");
       actBtn.type = "button";
       actBtn.className = "bp-side-head-act";
-      actBtn.textContent = headAction.label;
-      if (headAction.hint) actBtn.title = headAction.hint;
+      actBtn.textContent = trs(headAction.label);
+      if (headAction.hint) actBtn.title = trs(headAction.hint);
       actBtn.setAttribute("data-testid", `section-head-act-${headAction.action}`);
       actBtn.addEventListener("click", (e) => {
         e.stopPropagation();
@@ -2096,8 +2229,8 @@ export class SidebarView {
         const actBtn = document.createElement("button");
         actBtn.type = "button";
         actBtn.className = "bp-side-head-act" + (sec.headAction.icon === "undo" ? " bp-side-head-undo" : "");
-        actBtn.textContent = sec.headAction.icon === "undo" ? sec.headAction.label : `✓ ${sec.headAction.label}`;
-        const tipParts = [sec.headAction.hint, sec.headAction.names].filter(Boolean);
+        actBtn.textContent = sec.headAction.icon === "undo" ? trs(sec.headAction.label) : `✓ ${trs(sec.headAction.label)}`;
+        const tipParts = [trs(sec.headAction.hint ?? ""), sec.headAction.names].filter(Boolean);
         if (tipParts.length > 0) actBtn.title = tipParts.join(" — ");
         actBtn.setAttribute("data-testid", `section-head-act-${sec.id}`);
         actBtn.addEventListener("click", (e) => {
@@ -2132,7 +2265,10 @@ export class SidebarView {
     row.setAttribute("data-project-id", proj.id);
     if (proj.nav || proj.key) row.setAttribute("data-project-key", proj.nav || proj.key || "");
     row.setAttribute("data-testid", `waiting-project-${proj.id}`);
-    if (this.selectedProjectId && rawThreadId(proj.id) === this.selectedProjectId) row.classList.add("active");
+    if (this.selectedProjectId && rawThreadId(proj.id) === this.selectedProjectId) {
+      row.classList.add("active");
+      row.setAttribute("aria-current", "page");
+    }
 
     const dot = document.createElement("span");
     dot.className = "bp-inline-dot bp-dot-tone-wait";
@@ -2195,6 +2331,9 @@ export class SidebarView {
   /** Context menu for a project row's hub-supplied `menu` (Waiting on ›, Resume, Check back in ›, Make quiet, etc.). */
   private openProjectMenu(proj: SectionProjectRow, x: number, y: number): void {
     const items = (proj.menu ?? []).filter((m) => m.label && (m.action === "project-wait" || m.action === "project-archive" || m.id === "wait" || m.id === "wait-more" || m.id === "resume" || m.id === "quiet"));
+    const local = proj.menu?.find(m => m.action === "proj-remove")?.value;
+    if (local && local !== "scratch" && local !== "chats" && !local.includes("~"))
+      items.push({id: "locate", label: t("web.clone.change.folder", "Change folder"), action: "picker-move", value: local});
     if (items.length === 0) return;
     this.closeCrewMenu();
     const pop = document.createElement("div");
@@ -2391,11 +2530,10 @@ export class SidebarView {
 
     el.append(icon, main);
 
-    if (target) {
+    if (target && (!isRoomNav || this.cb.hasRoomView && this.cb.onSelectSwarm)) {
+      titleButton(title);
       if (isRoomNav) {
-        if (this.cb.hasRoomView) {
-          el.addEventListener("click", () => this.cb.onSelectSwarm?.(rawThreadId(target.slice(6))));
-        }
+        el.addEventListener("click", () => this.cb.onSelectSwarm?.(rawThreadId(target.slice(6))));
       } else {
         el.addEventListener("click", () => this.cb.onSelectThread(rawThreadId(target)));
       }
@@ -2439,6 +2577,7 @@ export class SidebarView {
     const pill = statusPillOf(row);
     const acts = this.renderRowActions(row);
 
+    let title: HTMLElement;
     if (isWaitDue) {
       // Compact 2-line due-wait row (zero borders, aligned on 12px gutter):
       // Line 1: project name · right-aligned age
@@ -2447,7 +2586,7 @@ export class SidebarView {
       main.className = "bp-inbox-main";
       const line1 = document.createElement("div");
       line1.className = "bp-wait-due-top";
-      const title = document.createElement("span");
+      title = document.createElement("span");
       title.className = "bp-thread-title";
       title.textContent = row.title || "Untitled";
       line1.appendChild(title);
@@ -2520,7 +2659,7 @@ export class SidebarView {
         dot.setAttribute("aria-hidden", "true");
         line.appendChild(dot);
       }
-      const title = document.createElement("span");
+      title = document.createElement("span");
       title.className = "bp-thread-title";
       title.textContent = row.title || "Untitled thread";
       title.title = row.detail ? `${row.title} — ${row.detail}` : (row.title || "");
@@ -2577,7 +2716,7 @@ export class SidebarView {
         dot.setAttribute("aria-hidden", "true");
         line1.appendChild(dot);
       }
-      const title = document.createElement("div");
+      title = document.createElement("div");
       title.className = "bp-thread-title";
       title.textContent = row.title || "Untitled thread";
       line1.appendChild(title);
@@ -2684,12 +2823,15 @@ export class SidebarView {
       dot.setAttribute("aria-hidden", "true");
       el.appendChild(dot);
 
-      const title = document.createElement("div");
+      title = document.createElement("div");
       title.className = "bp-thread-title";
       title.textContent = row.title || "Untitled thread";
       el.appendChild(title);
 
-      if (pill && pill.tone !== "dim") {
+      // a bot's finished thread: its green dot is enough, the title takes the word's and the age's place
+      const atRest = row.owned && pill?.tone === "ok";
+      if (atRest) dot.title = pill!.label;
+      if (pill && pill.tone !== "dim" && !atRest) {
         const st = document.createElement("span");
         st.className = `bp-nested-status bp-status-tone-${pill.tone}`;
         st.textContent = pill.label;
@@ -2700,7 +2842,7 @@ export class SidebarView {
       if (on) el.appendChild(on);
       if (acts) el.appendChild(acts);
 
-      if (row.ago) {
+      if (row.ago && !atRest) {
         const age = document.createElement("span");
         age.className = "bp-thread-age";
         age.textContent = row.ago;
@@ -2727,15 +2869,27 @@ export class SidebarView {
     }
     if (row.tip) el.title = row.tip;
 
+    if (isSelected) title.setAttribute("aria-current", "page");
+    const statusDesc = [
+      row.unread ? t("native.plane.unread", "Unread") : "",
+      pill ? trs(pill.label) : (sectionId === "running" ? t("phone.working", "Working") : ""),
+      row.say,
+      isCompactRun ? row.detail : "",
+    ].filter(Boolean).join(" — ");
+    if (statusDesc) title.setAttribute("aria-description", statusDesc);
+
     if (!row.off) {
       if (isWaitDue && row.page) {
+        if (this.cb.onOpenProject) titleButton(title);
         el.addEventListener("click", () => this.cb.onOpenProject?.(row.page!));
       } else if (target) {
         if (isRoomNav) {
-          if (this.cb.hasRoomView) {
+          if (this.cb.hasRoomView && this.cb.onSelectSwarm) {
+            titleButton(title);
             el.addEventListener("click", () => this.cb.onSelectSwarm?.(rawThreadId(target.slice(6))));
           }
         } else {
+          titleButton(title);
           el.addEventListener("click", () => this.cb.onSelectThread(rawThreadId(target)));
         }
       }
@@ -2880,8 +3034,8 @@ export class SidebarView {
       const actBtn = document.createElement("button");
       actBtn.type = "button";
       actBtn.className = "bp-side-head-act" + (sec.headAction.icon === "undo" ? " bp-side-head-undo" : "");
-      actBtn.textContent = sec.headAction.icon === "undo" ? sec.headAction.label : `✓ ${sec.headAction.label}`;
-      const tipParts = [sec.headAction.hint, sec.headAction.names].filter(Boolean);
+      actBtn.textContent = sec.headAction.icon === "undo" ? trs(sec.headAction.label) : `✓ ${trs(sec.headAction.label)}`;
+      const tipParts = [trs(sec.headAction.hint ?? ""), sec.headAction.names].filter(Boolean);
       if (tipParts.length > 0) actBtn.title = tipParts.join(" — ");
       actBtn.setAttribute("data-testid", `section-head-act-${sec.id}`);
       actBtn.addEventListener("click", (e) => {
@@ -2997,13 +3151,7 @@ export class SidebarView {
           }
           const moreCount = typeof sec.more === "number" ? sec.more : Math.max(0, (sec.count ?? rows.length) - visible.length);
           if (compactFolded && moreCount > 0 && sec.toggle) {
-            const more = document.createElement("button");
-            more.type = "button";
-            more.className = "bp-recent-more";
-            more.textContent = `${moreCount} more`;
-            more.setAttribute("data-testid", "recent-unread-more");
-            more.addEventListener("click", () => this.cb.onToggleSection?.(sec.toggle!));
-            secWrap.appendChild(more);
+            secWrap.appendChild(this.moreButton(`${moreCount} more`, "recent-unread-more", () => this.cb.onToggleSection?.(sec.toggle!)));
           }
         }
         frag.appendChild(secWrap);
@@ -3094,6 +3242,7 @@ export class SidebarView {
           if ((p.title || p.id).toLowerCase().includes(q)) return true;
           if ((p.threads ?? []).some((th) => th.title.toLowerCase().includes(q))) return true;
           if ((p.swarms ?? []).some((sw) => sw.title.toLowerCase().includes(q))) return true;
+          if ((p.rooms ?? []).some((r) => r.name.toLowerCase().includes(q))) return true;
           return false;
         });
         if (q && sec.id === "all" && this.projects.length > 0) {
@@ -3197,7 +3346,22 @@ export class SidebarView {
             nameSpan.textContent = proj.title || proj.id;
             toggle.append(icon, nameSpan);
             const canFold = proj.fold === "project-fold" && Boolean(proj.nav);
-            const fold = (): void => { if (canFold) this.cb.onToggleProjectFold?.(proj.nav!); };
+            let foldSeq = 0;
+            const fold = (): void => {
+              if (!canFold || !this.cb.onToggleProjectFold) return;
+              const seq = ++foldSeq;
+              const before = chev.getAttribute("aria-expanded") === "false";
+              const show = (closed: boolean): void => {
+                this.setFoldChevron(chev, closed);
+                group.classList.toggle("bp-folded", closed && !q);
+                if (closed && !proj.folded && !q) this.foldedGroup = { row: proj, acknowledged: false };
+                else if (this.foldedGroup?.row === proj) this.foldedGroup = undefined;
+              };
+              show(!before);
+              void this.cb.onToggleProjectFold(proj.nav!).catch(() => false).then((ok) => {
+                if (!ok && seq === foldSeq && this.listEl.contains(group)) show(before);
+              });
+            };
             // the name opens the project's home; the chevron beside it folds its threads (an older hub has no home: the name folds)
             if (!proj.off && this.cb.canOpenProject?.()) toggle.title = t("web.home.open", "Open project home");
             toggle.setAttribute("data-testid", `project-open-${proj.id}`);
@@ -3333,6 +3497,7 @@ export class SidebarView {
             addBtn.type = "button";
             addBtn.className = "icon bp-proj-add";
             addBtn.title = t("thread.new", "New thread");
+            addBtn.setAttribute("aria-label", t("android.thread.new.in", "New thread in {project}", { project: proj.title || proj.id }));
             addBtn.textContent = "+";
             addBtn.setAttribute("data-testid", `new-thread-${proj.id}`);
             if (proj.off) addBtn.disabled = true;
@@ -3351,6 +3516,10 @@ export class SidebarView {
               if (!isSwarmVisibleUnderProject(sw, isProjFolded)) continue;
               if (q && !projNameMatches && !sw.title.toLowerCase().includes(q)) continue;
               group.appendChild(this.renderSectionThreadRow(sw, true));
+            }
+            for (const room of isProjFolded ? [] : proj.rooms ?? []) {
+              if (q && !projNameMatches && !room.name.toLowerCase().includes(q)) continue;
+              group.appendChild(this.renderRoomRow({ ...room, id: rawThreadId(room.id) }, true));
             }
             if (!isProjFolded) {
               for (const th of proj.threads ?? []) {
@@ -3393,6 +3562,7 @@ export class SidebarView {
                     else this.render();
                   };
                   inp.addEventListener("keydown", (ev) => {
+                    if (isImeEvent(ev)) return;
                     if (ev.key === "Enter") { ev.preventDefault(); finish(true); }
                     else if (ev.key === "Escape") { ev.preventDefault(); finish(false); }
                   });
@@ -3423,6 +3593,7 @@ export class SidebarView {
                       else this.render();
                     };
                     inp.addEventListener("keydown", (ev) => {
+                      if (isImeEvent(ev)) return;
                       if (ev.key === "Enter") { ev.preventDefault(); finish(true); }
                       else if (ev.key === "Escape") { ev.preventDefault(); finish(false); }
                     });
@@ -3464,6 +3635,7 @@ export class SidebarView {
                     renBtn.type = "button";
                     renBtn.className = "bp-folder-act";
                     renBtn.title = t("gpui.sections.folder.rename", "Rename folder");
+                    renBtn.setAttribute("aria-label", renBtn.title);
                     renBtn.textContent = "✎";
                     renBtn.addEventListener("click", (e) => {
                       e.stopPropagation();
@@ -3475,6 +3647,7 @@ export class SidebarView {
                     delBtn.type = "button";
                     delBtn.className = "bp-folder-act";
                     delBtn.title = t("gpui.sections.folder.delete.tip", "Threads move back to the project");
+                    delBtn.setAttribute("aria-label", t("common.delete", "Delete"));
                     delBtn.textContent = "×";
                     delBtn.addEventListener("click", (e) => {
                       e.stopPropagation();
@@ -3680,7 +3853,7 @@ export class SidebarView {
       };
       head.addEventListener("click", () => toggleFold());
       head.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggleFold(); }
+        if (!isImeEvent(e) && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); toggleFold(); }
       });
 
       // Vertical drag-and-drop reordering of the 3 stacked pane headers
@@ -3733,8 +3906,10 @@ export class SidebarView {
         }
         body.appendChild(bodyFrag);
         const savedScroll = this.paneScrollTop.get(tb.id) ?? 0;
-        if (savedScroll > 0) queueMicrotask(() => { body.scrollTop = savedScroll; });
-        body.addEventListener("scroll", () => { this.paneScrollTop.set(tb.id, body.scrollTop); }, { passive: true });
+        if (savedScroll > 0) this.pendingScroll.set(body, tb.id);
+        body.addEventListener("scroll", () => {
+          if (body.clientHeight && !this.pendingScroll.has(body) && this.listEl.contains(body)) this.paneScrollTop.set(tb.id, body.scrollTop);
+        }, { passive: true });
         pane.appendChild(body);
         if (q) {
           const countSel = tb.id === "projects"
@@ -3820,8 +3995,17 @@ export class SidebarView {
       if (sec.kind === "waiting") return { ...sec, rows: sec.rows.map((r) => isProjectRow(r) ? r : apart([r as SectionThreadRow])) };
       if (sec.kind !== "projects") return sec;
       return { ...sec, rows: (sec.rows as SectionProjectRow[]).map((p) => {
+        // The hub omits hidden children. Compare the still-mounted rows until another
+        // structural change redraws the list. Changes to project counts still redraw the header.
+        const kept = this.foldedGroup?.row;
+        if (kept && p.folded && p.nav === kept.nav && p.id === kept.id && !q) {
+          p = { ...p, folded: kept.folded, swarms: kept.swarms, rooms: kept.rooms, threads: kept.threads, folders: kept.folders,
+            done: kept.done, doneOpen: kept.doneOpen, doneCount: kept.doneCount,
+            doneToggle: kept.doneToggle, more: kept.more };
+        }
         for (const th of [...(p.threads ?? []), ...(p.done ?? [])]) listed.add(th.id).add(rawThreadId(th.id));
-        return { ...p, threads: apart(p.threads), done: apart(p.done), folders: p.folders?.map((f) => ({ ...f, threads: apart(f.threads) })) };
+        const { threads, done, folders, swarms, rooms, doneOpen, doneCount, doneToggle, more, ...head } = p;
+        return { ...head, swarms, rooms, doneOpen, doneCount, doneToggle, more, threads: apart(threads), done: apart(done), folders: folders?.map((f) => ({ ...f, threads: apart(f.threads) })) };
       }) };
     });
     const open = this.selectedThreadId ? this.threads.find((x) => x.id === this.selectedThreadId) : undefined;
@@ -3852,13 +4036,32 @@ export class SidebarView {
       if (!shown) continue;
       const el = this.renderSectionThreadRow(now.rows[i].row, ...shown.how);
       for (const c of ["bp-thread-in-folder", "bp-thread-settled"]) if (shown.el.classList.contains(c)) el.classList.add(c);
+      const focused = document.activeElement?.classList.contains("bp-thread-title") && shown.el.contains(document.activeElement);
+      const prior = shown.el.querySelector<HTMLElement>(titles);
       shown.el.replaceWith(el);
+      // The first available title can change as a machine comes or goes.
+      if (prior?.tabIndex !== -1) {
+        const group = el.closest?.(titleGroups);
+        if (group && !group.querySelector('[role="button"][tabindex="0"]')) startTitles(group);
+      }
+      if (focused) el.querySelector<HTMLElement>(titles)?.focus({ preventScroll: true });
     }
   }
 
   public render(): void {
     this.rowEls.clear();
+    this.foldedGroup = undefined;
     this.drawn = this.picture();
+    this.paneObserver?.disconnect();
+    // A newly visible pane can still be waiting for its first resize callback.
+    // Its initial zero must not overwrite the last position the reader saw.
+    this.listEl.querySelectorAll<HTMLElement>(".bp-side-pane").forEach((p) => {
+      const id = p.getAttribute("data-pane-id");
+      const b = p.querySelector<HTMLElement>(".bp-pane-body");
+      if (id && b?.clientHeight && !this.pendingScroll.has(b)) this.paneScrollTop.set(id, b.scrollTop);
+    });
+    this.pendingScroll.clear();
+
     if (this.workspaceStatus) {
       const el = document.createElement("div");
       el.className = "bp-side-empty";
@@ -3868,13 +4071,6 @@ export class SidebarView {
       return;
     }
     const q = this.filterText;
-
-    // Save existing pane scroll positions before replacing children
-    this.listEl.querySelectorAll<HTMLElement>(".bp-side-pane").forEach((p) => {
-      const id = p.getAttribute("data-pane-id");
-      const b = p.querySelector<HTMLElement>(".bp-pane-body");
-      if (id && b) this.paneScrollTop.set(id, b.scrollTop);
-    });
 
     this.renderCrewTop();
 
@@ -3946,6 +4142,7 @@ export class SidebarView {
         addBtn.type = "button";
         addBtn.className = "icon bp-proj-add";
         addBtn.title = t("thread.new", "New thread");
+        addBtn.setAttribute("aria-label", t("android.thread.new.in", "New thread in {project}", { project: proj.title || proj.id }));
         addBtn.textContent = "+";
         addBtn.setAttribute("data-testid", `new-thread-${proj.id}`);
         addBtn.addEventListener("click", (e) => {
@@ -3974,7 +4171,35 @@ export class SidebarView {
       }
     }
 
+    // A selection also redraws the sidebar. Keep the next Tab in the same pane.
+    const active = document.activeElement;
+    const row = active?.matches?.(".bp-thread-title:focus-visible, .bp-agenda-title:focus-visible") && this.listEl.contains(active)
+      ? active.closest<HTMLElement>("[data-thread-id], [data-agenda-id]") : null;
     this.listEl.replaceChildren(frag);
+    this.listEl.querySelectorAll(titleGroups).forEach(startTitles);
+    if (row) {
+      const pane = row.closest<HTMLElement>("[data-pane-id]")?.dataset.paneId;
+      const within = pane ? `[data-pane-id="${CSS.escape(pane)}"] ` : "";
+      const id = row.dataset.threadId ? `data-thread-id="${CSS.escape(row.dataset.threadId)}"` : `data-agenda-id="${CSS.escape(row.dataset.agendaId!)}"`;
+      this.listEl.querySelector(`${within}[${id}]`)?.querySelector<HTMLElement>(titles)?.focus({ preventScroll: true });
+    }
     this.mountCards();
+    // Restore once connected, before another synchronous push can save the new panes at zero.
+    this.restorePaneScroll();
+    // display:none has no scroll range. Wait for the remaining panes to reopen.
+    if (this.pendingScroll.size && typeof ResizeObserver !== "undefined") {
+      this.paneObserver ??= new ResizeObserver(() => this.restorePaneScroll());
+      for (const body of this.pendingScroll.keys()) this.paneObserver.observe(body);
+    }
+  }
+
+  private restorePaneScroll(): void {
+    for (const [body, id] of this.pendingScroll) {
+      if (body.clientHeight) {
+        this.pendingScroll.delete(body);
+        this.paneObserver?.unobserve(body);
+        body.scrollTop = this.paneScrollTop.get(id) ?? 0;
+      }
+    }
   }
 }

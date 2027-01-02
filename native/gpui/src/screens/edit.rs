@@ -38,6 +38,12 @@ impl Editor {
 
     /// Replace everything (a thread switch, a restored draft, a sent message). History is dropped.
     pub fn set(&mut self, text: &str) { *self = Self::new(text); }
+    /// `set`, but a word the input method is composing stays after `text`, still open: thrown away, it would be typed a second time or not at all.
+    pub fn set_while_composing(&mut self, text: &str) {
+        let word = self.marked.clone().map(|r| self.text[self.clamp(r.start)..self.clamp(r.end).max(self.clamp(r.start))].to_string());
+        self.set(text);
+        if let Some(w) = word.filter(|w| !w.is_empty()) { self.ime(None, &w, true, None); self.undo.clear(); }
+    }
 
     fn snap(&self) -> Snap { Snap { text: self.text.clone(), anchor: self.anchor, head: self.head } }
     fn record(&mut self, kind: Kind) {
@@ -66,6 +72,8 @@ impl Editor {
         self.text.replace_range(range.clone(), with);
         self.head = range.start + with.len(); self.anchor = self.head;
     }
+    /// The draft with a picked row's word in it: one undo step, as if it had been typed.
+    pub fn pick(&mut self, text: &str, caret: usize) { self.replace(0..self.text.len(), text, Kind::Other); let c = self.clamp(caret); self.anchor = c; self.head = c; }
     /// Words from dictation at a range: one undo step, the caret where the hub says.
     pub fn dictate(&mut self, range: Range<usize>, with: &str, caret: usize) { let r = self.clamp(range.start)..self.clamp(range.end); self.replace(r, with, Kind::Other); let c = self.clamp(caret); self.anchor = c; self.head = c; }
     /// Typing and paste. Line endings are normalised to \n.
@@ -184,7 +192,10 @@ impl Editor {
     /// marked while composing. `sel` is relative to the replaced text's start.
     pub fn ime(&mut self, range: Option<Range<usize>>, text: &str, mark: bool, sel: Option<Range<usize>>) {
         let r = range.or_else(|| self.marked.clone()).map(|r| { let (a, b) = (self.clamp(r.start), self.clamp(r.end)); a.min(b)..a.max(b) }).unwrap_or_else(|| self.selection());
-        self.record(Kind::Other);
+        // real keys come in here too, one letter at a time: they go back word by word; a composition and the word chosen for it are one step
+        let kind = if !mark && self.marked.is_none() && r.is_empty() && r.start == self.head && text.len() <= 4 && !text.contains('\n') { Kind::Type } else { Kind::Other };
+        if kind == Kind::Type && !text.starts_with(char::is_whitespace) && self.text[..r.start].ends_with(char::is_whitespace) { self.last = Kind::Other; }
+        if self.marked.is_none() { self.record(kind); } else { self.redo.clear(); self.last = kind; }
         self.text.replace_range(r.clone(), text);
         self.marked = if mark && !text.is_empty() { Some(r.start..r.start + text.len()) } else { None };
         let (a, h) = match sel { Some(s) => (r.start + s.start.min(text.len()), r.start + s.end.min(text.len())), None => (r.start + text.len(), r.start + text.len()) };
@@ -238,6 +249,26 @@ mod tests {
         let mut e = typed("x"); e.insert("に"); e.marked = Some(1..1 + "に".len());
         e.insert("日本"); assert_eq!(e.text(), "x日本"); assert!(e.marked.is_none());
     }
+    #[test] fn keys_from_the_window_go_back_word_by_word() {
+        let keys = |e: &mut Editor, s: &str| for c in s.chars() { e.ime(None, &c.to_string(), false, None) };
+        let back = |e: &mut Editor| { assert!(e.undo()); e.text().to_string() };
+        let mut e = Editor::default(); keys(&mut e, "hello wide  world"); e.newline(); keys(&mut e, "ab");
+        assert_eq!([(); 5].map(|_| back(&mut e)), ["hello wide  world\n", "hello wide  world", "hello wide  ", "hello ", ""]); assert!(!e.undo());
+        for want in ["hello ", "hello wide  ", "hello wide  world"] { assert!(e.redo()); assert_eq!(e.text(), want); }
+        // the caret moved, a selection typed over, a deletion: steps of their own
+        e.place(0, false); keys(&mut e, "x"); e.set_selection(0..6); keys(&mut e, "J"); e.backspace(false);
+        assert_eq!([(); 3].map(|_| back(&mut e)), ["J wide  world", "xhello wide  world", "hello wide  world"]);
+        // more than the history's 200 letters come back
+        let mut e = Editor::new("start "); keys(&mut e, &"word ".repeat(150)); for _ in 0..150 { e.undo(); } assert_eq!(e.text(), "start ");
+        // a composition: every update and the word chosen are one step, given up it leaves nothing
+        let mut e = Editor::default(); keys(&mut e, "a "); for w in ["n", "ni", "に"] { e.ime(None, w, true, None); } e.ime(None, "日本", false, None); keys(&mut e, "b");
+        assert_eq!(e.text(), "a 日本b"); assert_eq!([(); 3].map(|_| back(&mut e)), ["a 日本", "a ", ""]);
+    }
+    #[test] fn a_picked_row_is_one_undo_step() {
+        let mut e = typed("ask >be"); e.pick("ask >beta ", 10); assert_eq!((e.text(), e.head()), ("ask >beta ", 10));
+        e.insert("now"); assert!(e.undo()); assert_eq!(e.text(), "ask >beta "); assert!(e.undo()); assert_eq!((e.text(), e.head()), ("ask >be", 7)); assert!(e.undo()); assert_eq!(e.text(), "");
+        assert!(e.redo() && e.redo()); assert_eq!((e.text(), e.head()), ("ask >beta ", 10));
+    }
     #[test] fn editing_during_composition_clears_the_mark_and_a_stale_range_is_clamped() {
         let mut e = typed("ab"); e.ime(None, "ni", true, None); assert!(e.marked.is_some());
         e.backspace(false); assert!(e.marked.is_none()); assert_eq!(e.text(), "abn");
@@ -245,5 +276,15 @@ mod tests {
         e.ime(None, "q", false, None); assert_eq!(e.text(), "abq");
         let mut f = typed("abc"); f.ime(None, "d", true, None); f.select_all(); f.cut(); assert!(f.marked.is_none());
         f.ime(Some(5..9), "!", false, None); assert_eq!(f.text(), "!");
+    }
+    #[test] fn a_draft_from_the_hub_leaves_the_word_being_composed() {
+        for (hub, now, done) in [("", "に", "日本"), ("back again ", "back again に", "back again 日本")] {
+            let mut e = typed("/goal x"); e.ime(None, "に", true, None);
+            e.set_while_composing(hub);
+            assert_eq!((e.text(), e.marked.clone()), (now, Some(hub.len()..now.len())));
+            e.ime(None, "日本", false, None); // the input method's word, chosen
+            assert_eq!((e.text(), e.head(), e.marked.is_none()), (done, done.len(), true));
+        }
+        let mut e = typed("old"); e.set_while_composing("new"); assert_eq!((e.text(), e.marked.is_none()), ("new", true));
     }
 }

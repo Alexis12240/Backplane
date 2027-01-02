@@ -94,6 +94,7 @@ struct State {
     vm_grants: HashMap<String, Vec<VmGrantSummary>>,
     selected_vm: Option<String>,
     login: Option<PendingLogin>,
+    login_gen: u64,
     /// Multiplexed Enterprise relay bridges, keyed by `vm_id` so multiple remote hubs stay connected concurrently.
     bridges: HashMap<String, BridgeProcess>,
     next_bridge_gen: u64,
@@ -122,6 +123,33 @@ static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
 
 pub fn shared() -> Arc<Shared> {
     SHARED.get_or_init(|| Arc::new(Shared::default())).clone()
+}
+
+impl State {
+    fn finish_refresh(&mut self, generation: u64, result: Result<(), String>) -> Result<bool, String> {
+        if self.login_gen != generation { return Ok(false) }
+        if let Err(e) = result {
+            self.err = e.clone();
+            return Err(e)
+        }
+        Ok(true)
+    }
+
+    fn replace_login(&mut self) -> u64 {
+        self.login_gen += 1;
+        if let Some(tx) = self.login.take().and_then(|l| l.cancel_tx) { let _ = tx.send(()); }
+        self.login_gen
+    }
+
+    // Cancel, replacement and the local save all take the same state lock.
+    fn finish_login(&mut self, attempt: u64, save: impl FnOnce() -> Result<(), String>) -> bool {
+        if self.login_gen != attempt { return false }
+        self.login = None;
+        match save() {
+            Ok(()) => { self.err.clear(); true }
+            Err(e) => { self.err = e; false }
+        }
+    }
 }
 
 impl Shared {
@@ -386,6 +414,7 @@ pub(crate) async fn sync_after_signin_with(hub: &Arc<Hub>, sh: &Arc<Shared>) {
         let pol = crate::enterprise::policy::state_for(&hub.cfg.home);
         {
             let mut g = sh.st.lock().unwrap();
+            g.replace_login();
             g.signed_in = true;
             g.url = url;
             g.policy = pol.summary_json();
@@ -407,14 +436,11 @@ pub(crate) async fn sync_after_signin_with(hub: &Arc<Hub>, sh: &Arc<Shared>) {
 
 
 pub(crate) async fn sync_before_signout_with(hub: &Arc<Hub>, sh: &Arc<Shared>) {
+    sh.st.lock().unwrap().replace_login();
     stop_all_bridges(sh).await;
     super::enterprise_autolink::unlink_and_stop(hub, sh, false).await;
     {
         let mut g = sh.st.lock().unwrap();
-        let cancel_tx = g.login.take().and_then(|mut l| l.cancel_tx.take());
-        if let Some(tx) = cancel_tx {
-            let _ = tx.send(());
-        }
         g.signed_in = false;
         g.email.clear();
         g.tenant_name.clear();
@@ -512,11 +538,7 @@ fn read_credentials(home: &Path) -> Result<Option<(String, String)>, String> {
 }
 
 pub fn clear_credentials(home: &Path) -> Result<(), String> {
-    match std::fs::remove_file(secret_path(home)) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("remove Enterprise credentials: {e}")),
-    }
+    crate::enterprise::remove_secrets(home)
 }
 
 fn check_header_safe(s: &str, what: &str) -> Result<(), String> {
@@ -847,13 +869,19 @@ async fn refresh_account_with(
     sh: &Arc<Shared>,
 ) -> Result<(), String> {
     use crate::enterprise::policy;
+    let generation = sh.st.lock().unwrap().login_gen;
+    let current = || {
+        let g = sh.st.lock().unwrap();
+        if g.login_gen == generation { Ok(g) } else { Err("The sign-in changed.".to_string()) }
+    };
 
     let (me_status, me_body) = api_call("GET", &format!("{url}/v1/me"), Some(token), None).await?;
+    drop(current()?);
     if me_status == 401 || me_status == 403 {
         let msg = api_error_msg(me_status, &me_body);
         policy::set_revoked(home, msg.clone());
         stop_all_bridges(sh).await;
-        let mut g = sh.st.lock().unwrap();
+        let mut g = current()?;
         g.policy = policy::state_for(home).summary_json();
         g.seat_tier.clear();
         g.err = msg.clone();
@@ -868,7 +896,7 @@ async fn refresh_account_with(
         Err(e) => {
             policy::set_invalid(home, e.clone());
             stop_all_bridges(sh).await;
-            sh.st.lock().unwrap().policy = policy::state_for(home).summary_json();
+            current()?.policy = policy::state_for(home).summary_json();
             return Err(e);
         }
     };
@@ -879,7 +907,9 @@ async fn refresh_account_with(
     let may_create = super::enterprise_create::may_create(&me);
 
     // Sync `/v1/policy` right after `/v1/me` (backward-compatible on 404/501; fail-closed on 401/403 or corrupt JSON).
-    match api_call("GET", &format!("{url}/v1/policy"), Some(token), None).await {
+    let policy_reply = api_call("GET", &format!("{url}/v1/policy"), Some(token), None).await;
+    drop(current()?);
+    match policy_reply {
         Ok((200, pol_body)) => match policy::parse_policy_response(&pol_body) {
             Ok(resp) => {
                 let resolved = policy::resolve_policy(Some(&me_hints), Some(&resp), now_ms());
@@ -897,7 +927,7 @@ async fn refresh_account_with(
             let msg = api_error_msg(401, &pol_body);
             policy::set_revoked(home, msg.clone());
             stop_all_bridges(sh).await;
-            let mut g = sh.st.lock().unwrap();
+            let mut g = current()?;
             g.policy = policy::state_for(home).summary_json();
             g.seat_tier.clear();
             g.err = msg.clone();
@@ -925,6 +955,7 @@ async fn refresh_account_with(
     let vms: Vec<VmSummary> = if can_vm {
         let (vms_status, vms_body) =
             api_call("GET", &format!("{url}/v1/vms"), Some(token), None).await?;
+        drop(current()?);
         if vms_status == 401 {
             let msg = api_error_msg(vms_status, &vms_body);
             policy::set_revoked(home, msg.clone());
@@ -961,7 +992,7 @@ async fn refresh_account_with(
     };
 
     let selected = {
-        let mut g = sh.st.lock().unwrap();
+        let mut g = current()?;
         g.signed_in = true;
         g.url = url.to_string();
         g.email = email;
@@ -1008,12 +1039,10 @@ async fn refresh_account(hub: &Arc<Hub>, sh: &Arc<Shared>) -> Result<(), String>
         crate::enterprise::policy::publish_to_hub(hub).await;
         return Ok(());
     };
+    let generation = sh.st.lock().unwrap().login_gen;
     let res = refresh_account_with(&hub.cfg.home, &url, &token, sh).await;
     crate::enterprise::policy::publish_to_hub(hub).await;
-    if let Err(e) = res {
-        sh.st.lock().unwrap().err = e.clone();
-        return Err(e);
-    }
+    if !sh.st.lock().unwrap().finish_refresh(generation, res)? { return Ok(()) }
     let h = hub.clone();
     let s = sh.clone();
     tokio::spawn(async move { push_to_bridges(&h, &s).await; });
@@ -1252,6 +1281,19 @@ async fn pick_login_url(url: &str, org: &str, provider: &str, redirect: &str, ch
     }
 }
 
+// A browser can connect before it has a redirect to send. Keep both Cancel and
+// the overall deadline active until an actual request line arrives.
+async fn callback_line(listener: &TcpListener, idle: Duration) -> std::io::Result<(tokio::net::TcpStream, String)> {
+    loop {
+        let (mut stream, _) = listener.accept().await?;
+        let mut line = String::new();
+        let mut reader = BufReader::new(&mut stream);
+        if let Ok(Ok(n)) = tokio::time::timeout(idle, reader.read_line(&mut line)).await {
+            if n > 0 && line.ends_with('\n') { return Ok((stream, line)) }
+        }
+    }
+}
+
 async fn finish_pkce_callback(
     listener: TcpListener,
     mut cancel_rx: oneshot::Receiver<()>,
@@ -1260,24 +1302,27 @@ async fn finish_pkce_callback(
     url: String,
     org: String,
     verifier: String,
+    attempt: u64,
 ) {
     let accept_res = tokio::select! {
         _ = &mut cancel_rx => { return; }
         _ = tokio::time::sleep(LOGIN_TIMEOUT) => {
             {
                 let mut g = sh.st.lock().unwrap();
+                if g.login_gen != attempt { return }
                 g.login = None;
                 g.err = "Enterprise sign-in timed out".into();
             }
             sh.publish(&hub).await;
             return;
         }
-        res = listener.accept() => res,
+        res = callback_line(&listener, Duration::from_secs(5)) => res,
     };
 
-    let Ok((mut stream, _)) = accept_res else {
+    let Ok((mut stream, req_line)) = accept_res else {
         {
             let mut g = sh.st.lock().unwrap();
+            if g.login_gen != attempt { return }
             g.login = None;
             g.err = "Enterprise sign-in callback listener closed".into();
         }
@@ -1285,9 +1330,6 @@ async fn finish_pkce_callback(
         return;
     };
 
-    let mut req_line = String::new();
-    let mut reader = BufReader::new(&mut stream);
-    let _ = reader.read_line(&mut req_line).await;
     let target = req_line.split_whitespace().nth(1).unwrap_or("");
     let query = target.split_once('?').map_or("", |(_, q)| q);
     let mut code = None;
@@ -1306,12 +1348,8 @@ async fn finish_pkce_callback(
         }
     }
 
-    let reply_html = if code.is_some() {
-        "<!doctype html><html><body><h2>Signed in to Backplane Enterprise</h2><p>You may close this tab and return to Backplane.</p></body></html>"
-    } else {
-        "<!doctype html><html><body><h2>Sign-in did not complete</h2><p>Return to Backplane to retry.</p></body></html>"
-    };
-    let status_line = if code.is_some() { "200 OK" } else { "400 Bad Request" };
+    let code = code.filter(|c| !c.trim().is_empty());
+    let (status_line, reply_html) = callback_page(code.is_some());
     let http_resp = format!(
         "HTTP/1.1 {status_line}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply_html}",
         reply_html.len()
@@ -1319,9 +1357,10 @@ async fn finish_pkce_callback(
     let _ = stream.write_all(http_resp.as_bytes()).await;
     let _ = stream.shutdown().await;
 
-    let Some(auth_code) = code.filter(|c| !c.trim().is_empty()) else {
+    let Some(auth_code) = code else {
         {
             let mut g = sh.st.lock().unwrap();
+            if g.login_gen != attempt { return }
             g.login = None;
             g.err = oauth_err.unwrap_or_else(|| "Sign-in callback did not receive a code".into());
         }
@@ -1343,31 +1382,20 @@ async fn finish_pkce_callback(
                 .ok()
                 .and_then(|v| v["token"].as_str().map(str::to_string))
                 .unwrap_or_default();
-            if tok.is_empty() {
-                {
-                    let mut g = sh.st.lock().unwrap();
-                    g.login = None;
-                    g.err = "Enterprise token exchange returned no token".into();
-                }
-                sh.publish(&hub).await;
-                return;
-            }
-            if let Err(e) = write_credentials(&hub.cfg.home, &url, &tok) {
-                {
-                    let mut g = sh.st.lock().unwrap();
-                    g.login = None;
-                    g.err = e;
-                }
-                sh.publish(&hub).await;
-                return;
-            }
-            {
+            let saved = {
                 let mut g = sh.st.lock().unwrap();
-                g.login = None;
-                g.org = org;
-                g.note = "Signed in to Backplane Enterprise.".into();
-                g.err.clear();
-            }
+                if g.login_gen != attempt { return }
+                let ok = g.finish_login(attempt, || {
+                    if tok.is_empty() { return Err("Enterprise token exchange returned no token".into()) }
+                    write_credentials(&hub.cfg.home, &url, &tok)
+                });
+                if ok {
+                    g.org = org;
+                    g.note = "Signed in to Backplane Enterprise.".into();
+                }
+                ok
+            };
+            if !saved { sh.publish(&hub).await; return }
             let _ = refresh_account_with(&hub.cfg.home, &url, &tok, &sh).await;
             crate::enterprise::policy::publish_to_hub(&hub).await;
             let _ = settings_backup::sync(&hub).await;
@@ -1385,11 +1413,13 @@ async fn finish_pkce_callback(
         }
         Ok((st, body)) => {
             let mut g = sh.st.lock().unwrap();
+            if g.login_gen != attempt { return }
             g.login = None;
             g.err = api_error_msg(st, &body);
         }
         Err(e) => {
             let mut g = sh.st.lock().unwrap();
+            if g.login_gen != attempt { return }
             g.login = None;
             g.err = e;
         }
@@ -1857,23 +1887,12 @@ pub async fn act(
                 .map_err(|e| format!("read callback port: {e}"))?
                 .port();
             let redirect = format!("http://127.0.0.1:{port}/callback");
+            let attempt = sh.st.lock().unwrap().replace_login();
             let start_url = pick_login_url(&url, &org, value.trim(), &redirect, &challenge).await?;
-
-            // Cancel any in-flight login attempt before starting a new one.
-            let prev_cancel = sh
-                .st
-                .lock()
-                .unwrap()
-                .login
-                .take()
-                .and_then(|mut l| l.cancel_tx.take());
-            if let Some(tx) = prev_cancel {
-                let _ = tx.send(());
-            }
-
             let (cancel_tx, cancel_rx) = oneshot::channel();
             {
                 let mut g = sh.st.lock().unwrap();
+                if g.login_gen != attempt { return Ok(json!({})) }
                 g.url = url.clone();
                 g.org = org.clone();
                 g.err.clear();
@@ -1886,22 +1905,14 @@ pub async fn act(
             let h = hub.clone();
             let s = sh.clone();
             tokio::spawn(async move {
-                finish_pkce_callback(listener, cancel_rx, h, s, url, org, verifier).await;
+                finish_pkce_callback(listener, cancel_rx, h, s, url, org, verifier, attempt).await;
             });
             Ok(json!({"url": start_url}))
         }
         "enterprise-login-cancel" => {
-            let cancel_tx = sh
-                .st
-                .lock()
-                .unwrap()
-                .login
-                .take()
-                .and_then(|mut l| l.cancel_tx.take());
-            if let Some(tx) = cancel_tx {
-                let _ = tx.send(());
-            }
-            sh.st.lock().unwrap().err.clear();
+            let mut g = sh.st.lock().unwrap();
+            g.replace_login();
+            g.err.clear();
             Ok(json!({}))
         }
         "enterprise-token" => {
@@ -1915,13 +1926,17 @@ pub async fn act(
                 sh.st.lock().unwrap().err = msg.clone();
                 return Err(msg);
             }
-            refresh_account_with(&hub.cfg.home, &url, tok, sh).await.map_err(|e| {
-                sh.st.lock().unwrap().err = e.clone();
-                e
-            })?;
-            write_credentials(&hub.cfg.home, &url, tok)?;
+            let attempt = sh.st.lock().unwrap().replace_login();
+            let checked = refresh_account_with(&hub.cfg.home, &url, tok, sh).await;
+            {
+                let mut g = sh.st.lock().unwrap();
+                if g.login_gen != attempt { return Err("Sign-in was cancelled or replaced.".into()) }
+                if !g.finish_login(attempt, || checked.and_then(|_| write_credentials(&hub.cfg.home, &url, tok))) {
+                    return Err(g.err.clone())
+                }
+                g.note = "Connected to Backplane Enterprise.".into();
+            }
             crate::enterprise::policy::publish_to_hub(hub).await;
-            sh.st.lock().unwrap().note = "Connected to Backplane Enterprise.".into();
             let _ = settings_backup::sync(hub).await;
             if crate::enterprise::policy::check_capability(
                 &hub.cfg.home,
@@ -1945,6 +1960,7 @@ pub async fn act(
             Ok(json!({}))
         }
         "enterprise-logout" => {
+            sh.st.lock().unwrap().replace_login();
             stop_all_bridges(sh).await;
             super::enterprise_autolink::unlink_and_stop(hub, sh, false).await;
             if let Ok(Some((url, token))) = read_credentials(&hub.cfg.home) {
@@ -1957,10 +1973,6 @@ pub async fn act(
             crate::enterprise::policy::publish_to_hub(hub).await;
             {
                 let mut g = sh.st.lock().unwrap();
-                let cancel_tx = g.login.take().and_then(|mut l| l.cancel_tx.take());
-                if let Some(tx) = cancel_tx {
-                    let _ = tx.send(());
-                }
                 g.signed_in = false;
                 g.email.clear();
                 g.tenant_name.clear();
@@ -2701,6 +2713,22 @@ pub fn rows(info: &Value, draft: &dyn Fn(&str) -> String) -> Vec<Value> {
     r
 }
 
+fn callback_page(received: bool) -> (&'static str, &'static str) {
+    if received {
+        ("200 OK", "<!doctype html><html><body><h2>Return to Backplane</h2><p>Backplane is checking your sign-in. You may close this tab.</p></body></html>")
+    } else {
+        ("400 Bad Request", "<!doctype html><html><body><h2>Sign-in did not complete</h2><p>Return to Backplane to retry.</p></body></html>")
+    }
+}
+
+#[test]
+fn callback_does_not_promise_sign_in_before_exchange() {
+    let (status, page) = callback_page(true);
+    assert_eq!(status, "200 OK");
+    assert!(page.contains("checking your sign-in") && !page.contains("Signed in"));
+    assert_eq!(callback_page(false).0, "400 Bad Request");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2709,6 +2737,18 @@ mod tests {
     #[cfg(unix)]
     use crate::plat::fs::PermissionsExt;
     use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn a_silent_browser_connection_does_not_take_the_callback() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _idle = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut browser = tokio::net::TcpStream::connect(addr).await.unwrap();
+        browser.write_all(b"GET /callback HTTP/1.1\r\n").await.unwrap();
+        let (_, line) = tokio::time::timeout(Duration::from_secs(2),
+            callback_line(&listener, Duration::from_millis(50))).await.unwrap().unwrap();
+        assert_eq!(line, "GET /callback HTTP/1.1\r\n");
+    }
 
     fn rand_uuid() -> String {
         let bytes: [u8; 16] = urandom(16).try_into().expect("16 random bytes");
@@ -2808,6 +2848,32 @@ mod tests {
         assert!(normalize_enterprise_url("http://[::1]evil.example").is_err(), "junk after IPv6 host");
         assert!(normalize_enterprise_url("http://[::1]@evil.example").is_err());
         assert_eq!(normalize_enterprise_url("http://[::1]:8080").unwrap(), "http://[::1]:8080");
+    }
+
+    #[test]
+    fn stale_regular_refresh_stays_quiet() {
+        let mut g = State::default();
+        let previous = g.login_gen;
+        let new = g.replace_login();
+        g.err = "new message".into();
+        assert_eq!(g.finish_refresh(previous, Err("The sign-in changed.".into())), Ok(false));
+        assert_eq!(g.err, "new message");
+        assert_eq!(g.finish_refresh(new, Err("offline".into())), Err("offline".into()));
+        assert_eq!(g.err, "offline");
+    }
+
+    #[test]
+    fn late_enterprise_login_cannot_save_or_clear_its_replacement() {
+        let mut g = State::default();
+        let first = g.replace_login();
+        g.replace_login(); // Cancel
+        assert!(!g.finish_login(first, || panic!("cancelled write")));
+        let next = g.replace_login();
+        g.err = "new attempt".into();
+        assert!(!g.finish_login(first, || Err("late error".into())));
+        assert_eq!(g.err, "new attempt");
+        assert!(g.finish_login(next, || Ok(())));
+        assert!(g.err.is_empty());
     }
 
     #[tokio::test]

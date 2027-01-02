@@ -5,6 +5,13 @@ import Foundation
 var failed = 0, passed = 0
 func check(_ ok: Bool, _ name: String, _ got: Any = "") { if ok { passed += 1 } else { failed += 1; print("FAIL \(name): got \(got)") } }
 
+var firstRead = SwarmFirstRead()
+firstRead.failed("offline")
+check(firstRead.problem == "offline" && !firstRead.loaded, "first failure offers retry")
+firstRead.received()
+firstRead.failed("late")
+check(firstRead.loaded && firstRead.problem.isEmpty, "reconnect clears first failure and a late failure stays hidden")
+
 check(Swarm.canPost("", images: 1) && Swarm.canPost("caption", images: 1) && !Swarm.canPost(" ", images: 0), "image-only and captioned posts")
 let picture = try JSONDecoder().decode(DSwarmPost.self, from: Data(#"{"id":"p","from":"you","text":"","images":["photo.png"]}"#.utf8))
 check(Swarm.isUserBubble(picture) && picture.images == ["photo.png"], "human image-only bubble")
@@ -17,6 +24,11 @@ struct T { var id: String; var swarm: String }
 check(Swarm.members([T(id: "a", swarm: ""), T(id: "b", swarm: "r1"), T(id: "c", swarm: "r3")], swarm: \.swarm, id: \.id) == ["b", "c"], "members: threads with a swarm are left out")
 
 // the hub's swarm.get, decoded forgivingly
+let unchanged = (0..<100).map { DSwarmPost(id: String($0)) }
+let samePosts = Swarm.merge(unchanged, [])
+check(unchanged.withUnsafeBufferPointer { a in samePosts.withUnsafeBufferPointer { b in a.baseAddress == b.baseAddress } }, "status-only update shares post storage")
+check(Swarm.merge(unchanged + [DSwarmPost(id: "waiting", pending: true)], []) == unchanged, "missing pending post still disappears")
+
 let json = #"""
 {"room":{"id":"r1","name":"debounce","kind":"swarm","project":"p","goal":"pick a debounce","state":"paused","reason":"circular","by":"","budget":{"posts":300},"used":{"posts":4}},
  "members":[{"member":"thread:t1","thread":"t1","name":"opus","color":"#3b82f6","role":"","provider":"claude","model":"opus","state":"working","title":"debounce · opus"},
@@ -83,6 +95,12 @@ check(Swarm.canEditMembers("active", count: 3) == (true, true) && Swarm.canEditM
 let models = try! JSONDecoder().decode(DModelsList.self, from: Data(#"{"models":{"codex":[],"claude":[{"value":"opus","label":"Opus 5.5","ok":true,"why":""}],"grok":[{"value":"g4","label":"g4","ok":false,"why":"no CLI"}],"antigravity":[{"value":"gemini","ok":true}]}}"#.utf8)).models
 check(Swarm.providers(models) == ["antigravity", "claude"], "providers: only runnable ones, by name", Swarm.providers(models))
 check(models["antigravity"]?[0].label == "gemini", "a model with no label shows its id")
+var pendingMember = DSwarmMemberDraft(role: "check routing", machine: "desk")
+let filledMember = Swarm.draft(models, keeping: pendingMember)
+pendingMember.provider = "antigravity"
+check(filledMember == pendingMember, "late models preserve the role, machine and row identity")
+pendingMember.provider = "claude"
+check(Swarm.draft(models, keeping: pendingMember) == pendingMember, "chosen provider survives a refresh")
 check(Swarm.draft(models).provider == "antigravity" && Swarm.draft([:]).provider == "", "a new row takes the first provider")
 let two = [DSwarmMemberDraft(provider: "claude", model: "opus", role: " critic "), DSwarmMemberDraft(provider: "antigravity")]
 check(Swarm.canCreate(topic: "debounce", members: two), "a topic and two members")
@@ -156,6 +174,12 @@ check(!Swarm.matchesModelQuery("haiku 5-2", fields: ["haiku", "Haiku 4.5 · clau
 check(!Swarm.matchesModelQuery("opus 5.6", fields: ["opus", "Opus 15.6 · claude-opus-15-6", ""]), "matchesModelQuery enforces left digit boundary")
 check(!Swarm.matchesModelQuery("opus 5.6", fields: ["opus", "Opus 5.60 · claude-opus-5-60", ""]), "matchesModelQuery enforces right digit boundary")
 check(!Swarm.matchesModelQuery("gpt 8.07", fields: ["gpt-5-2025-08-07", "GPT-5", ""]), "matchesModelQuery does not turn ISO date into version")
+
+let waitingMember = DSwarmMemberDraft(role: "review", machine: "far")
+let afterRetry = Swarm.drafts(["p": [DModelRow(value: "model")]], keeping: [waitingMember])
+check(afterRetry.count == Swarm.minMembers && afterRetry.allSatisfy { $0.provider == "p" }, "retry fills blank providers")
+check(afterRetry[0].id == waitingMember.id && afterRetry[0].role == "review" && afterRetry[0].machine == "far", "retry keeps typed roles and machines")
+check(Swarm.providers(["p": [DModelRow(value: "off", ok: false)]]).isEmpty, "disabled models cannot start a swarm")
 
 print("swarm-model: \(passed) passed, \(failed) failed")
 exit(failed == 0 ? 0 : 1)

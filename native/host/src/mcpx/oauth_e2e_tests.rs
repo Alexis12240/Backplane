@@ -8,6 +8,7 @@ use super::{
     oauth::{self, CallbackMode, OAuthConfig, OAuthManager, TokenError},
 };
 use crate::{google::oauth as goauth, hub::Hub, settings::vault};
+use futures_util::FutureExt;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -309,16 +310,29 @@ async fn e2e_full_oauth_lifecycle_http_sse_refresh_rotation_and_revoke() {
     // 4. Simulate browser returning to the real loopback listener
     let (redirect_uri, cb_query) = srv.approve_auth_url(&auth_url);
     assert!(redirect_uri.starts_with("http://127.0.0.1:") && redirect_uri.ends_with("/callback"));
-    let cb_url = format!("{redirect_uri}?{cb_query}");
-    let cb_resp = crate::google::net::send_in(&mgr.home, "mcp-oauth", crate::google::net::Req {
-        method: "GET",
-        url: cb_url,
-        headers: vec![],
-        body: None,
-        secs: 10,
-    }).await;
-    assert_eq!(cb_resp.code, "200", "loopback callback failed: {}", cb_resp.text());
-    assert!(cb_resp.text().contains("Connected to Espressif Docs"));
+    let addr = redirect_uri.strip_prefix("http://").unwrap().strip_suffix("/callback").unwrap();
+    let _spare = tokio::net::TcpStream::connect(addr).await.unwrap();
+    // The bare address has no answer for this attempt. It should not wait for the idle socket.
+    let bare = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client.write_all(b"GET /callback HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+        let mut page = String::new();
+        client.read_to_string(&mut page).await.unwrap();
+        page
+    }).await.expect("spare browser connection blocked the listener");
+    assert!(bare.starts_with("HTTP/1.1 400"));
+
+    // The request line arrives first. The browser is still sending the rest of the head.
+    let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    client.write_all(format!("GET /callback?{cb_query} HTTP/1.1\r\n").as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    client.write_all(b"Host: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+    let mut page = String::new();
+    tokio::time::timeout(Duration::from_secs(10), client.read_to_string(&mut page)).await.unwrap().unwrap();
+    let (head, body) = page.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"));
+    assert!(head.lines().any(|h| h == format!("Content-Length: {}", body.len())));
+    assert!(body.contains("Connected to Espressif Docs"));
 
     // 5. Verify vault-sealed tokens & zero plaintext token leakage in status_json
     let st_json = mgr.status_json("espressif", &srv.mcp_url(), None, OAuthManager::now_s());
@@ -430,14 +444,16 @@ async fn e2e_negative_paths_static_client_fallback_discovery_and_wait_retry() {
 
     // 5. Blocked request waits on wait_for_auth, then wakes up with fresh token as soon as OAuth finishes!
     let (_aid3, auth_url3) = mgr.start_auth("nordic", "Nordic", &srv.mcp_url(), Some(&static_cfg), CallbackMode::Hub { origin: "http://127.0.0.1:3790".into() }).await.unwrap();
-    let mgr_wait = mgr.clone();
     let waiter_url = srv.mcp_url();
-    let waiter = tokio::spawn(async move { mgr_wait.wait_for_auth("nordic", &waiter_url).await });
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    let mut waiter = Box::pin(mgr.wait_for_auth("nordic", &waiter_url));
+    assert!(waiter.as_mut().now_or_never().is_none(), "wait_for_auth must park while sign-in is pending");
     let (_r3, q3) = srv.approve_auth_url(&auth_url3);
     let ok_reply = mgr.handle_callback_query(&q3).await;
     assert_eq!(ok_reply.status, "200 OK");
-    let resumed_tok = waiter.await.unwrap().expect("wait_for_auth must resume with fresh token");
+    let resumed_tok = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("wait_for_auth must wake up after callback")
+        .expect("wait_for_auth must resume with fresh token");
     assert!(resumed_tok.starts_with("at_secret_tok_"));
 
     // 6. Dead refresh grant (400 invalid_grant) transitions cleanly to AuthRequired / Session expired
@@ -494,13 +510,14 @@ async fn e2e_security_hardening_cancel_dcr_reuse_and_wrapper_401_retry() {
 
     // 5. Immediate wait_for_auth exit on cancel() (must NOT hang for timeout!)
     mgr.disconnect("esp3").await;
-    let mgr_cancel = mgr.clone();
-    let t0 = std::time::Instant::now();
     let cancel_url = srv.mcp_url();
-    let waiter = tokio::spawn(async move { mgr_cancel.wait_for_auth("esp3", &cancel_url).await });
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    let mut waiter = Box::pin(mgr.wait_for_auth("esp3", &cancel_url));
+    assert!(waiter.as_mut().now_or_never().is_none(), "wait_for_auth must park while signed out");
+    let t0 = std::time::Instant::now();
     mgr.cancel("esp3");
-    let res = waiter.await.unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("wait_for_auth must exit immediately on cancel");
     assert!(res.is_err(), "wait_for_auth must return Err on cancel");
     assert!(t0.elapsed() < Duration::from_secs(2), "wait_for_auth must exit immediately on cancel, took {:?}", t0.elapsed());
 
@@ -573,6 +590,7 @@ async fn wrapper_hub(m: Arc<super::svc::Mcpx>, live: bool) -> String {
                     Some("backplane/mcp_auth_refresh") => tokio::time::timeout(
                         Duration::from_secs(10), m.auth_for_call(&thread, &rpc["params"], live),
                     ).await.unwrap().unwrap(),
+                    Some("backplane/mcp_may") => m.may(&thread, rpc["params"]["id"].as_str().unwrap(), rpc["params"]["tool"].as_str().unwrap_or("")).await,
                     Some("backplane/mcp_used") => json!({}),
                     _ => panic!("unexpected RPC: {}", rpc["method"]),
                 };
@@ -604,7 +622,6 @@ fn wrapper(url: String, endpoint: String, method: &'static str) -> tokio::task::
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mcp_oauth_discovery_is_silent_and_concurrent_calls_share_one_sign_in() {
-    use futures_util::FutureExt;
     let _lock = vault::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let srv = MockOAuthMcpServer::start(true).await;
     let (home, hub, _) = test_hub_and_oauth("mcp-oauth-quiet").await;
@@ -854,4 +871,101 @@ async fn f019_oauth_tokens_are_origin_bound_and_cleared_on_url_change_remove_and
 
     // 9. `start_auth` rejects URLs that `url_origin` rejects so sign-in cannot create an unusable token
     assert!(m.oauth.start_auth("bad", "Bad", "https://bad_host.example/mcp", None, CallbackMode::Hub { origin: srv.base() }).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oauth_tokens_are_masked_in_output_but_delivered_unmasked_across_refresh_and_restart() {
+    let _lock = vault::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("BACKPLANE_VAULT_KEYRING", "file");
+    crate::settings::mask::forget_retired();
+    let home = vault::test_home("mcpx-oauth-mask-e2e");
+    vault::open(&home);
+
+    let srv = MockOAuthMcpServer::start(true).await;
+    let mk_cfg = || crate::hub::Cfg {
+        home: home.to_path_buf(),
+        version: "0.1.0-dev".into(),
+        commit: "test".into(),
+        listen: "127.0.0.1:3799".into(),
+        os: "linux".into(),
+        arch: "x64".into(),
+    };
+    let hub = Hub::start(mk_cfg(), Arc::new(crate::presenter::Canned { reply: json!({}) })).await.unwrap();
+    let m = super::svc::service(&hub, Default::default(), home.to_path_buf());
+    m.change(|l| {
+        l.servers.push(super::model::Server {
+            id: "o1".into(),
+            transport: "http".into(),
+            url: srv.mcp_url(),
+            enabled: true,
+            ..Default::default()
+        });
+        Ok(())
+    }).await.unwrap();
+
+    // 1. Complete OAuth sign-in
+    let (_, auth_url) = m.start_oauth("o1", CallbackMode::Hub { origin: srv.base() }).await.unwrap();
+    let (_, query) = srv.approve_auth_url(&auth_url);
+    assert_eq!(m.oauth.handle_callback_query(&query).await.status, "200 OK");
+
+    let st1 = oauth::load_stored("o1").expect("stored oauth after sign-in");
+    assert!(!st1.access_token.is_empty() && !st1.refresh_token.is_empty());
+    let masked1 = crate::settings::mask::mask(&format!("at={} rt={}", st1.access_token, st1.refresh_token));
+    assert!(!masked1.contains(&st1.access_token), "access_token must be masked: {masked1}");
+    assert!(!masked1.contains(&st1.refresh_token), "refresh_token must be masked: {masked1}");
+
+    // Helper: run a real tools/list call through run_http_io using resolved headers from Mcpx
+    let call_with_headers = |hdrs: Vec<(String, String)>| {
+        let mcp_url = srv.mcp_url();
+        async move {
+            let out_buf: Arc<Mutex<Vec<u8>>> = Default::default();
+            let out_clone = out_buf.clone();
+            tokio::task::spawn_blocking(move || {
+                let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n";
+                crate::mcpx::run::run_http_io(
+                    std::io::Cursor::new(input.as_bytes()),
+                    BufWriter(out_clone),
+                    "http://127.0.0.1:1/mcp/t1",
+                    "o1",
+                    &mcp_url,
+                    &hdrs,
+                    &[],
+                )
+            }).await.unwrap();
+            let text = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
+            text
+        }
+    };
+
+    // Real call immediately after sign-in must deliver the unmasked Bearer token
+    let s = m.list().get("o1").unwrap().clone();
+    let r1 = m.resolve_with_oauth(&s).await.unwrap();
+    let reply1 = call_with_headers(r1.headers).await;
+    assert!(reply1.contains("search_docs"), "initial call must succeed with real token, got: {reply1}");
+
+    // 2. Force token refresh -> old tokens must stay masked (retired), new tokens must be masked, and call must succeed
+    let tok2 = m.oauth.ensure_fresh_token("o1", &srv.mcp_url(), true).await.unwrap().expect("refreshed token");
+    assert_ne!(tok2, st1.access_token, "refresh must rotate access_token");
+    let st2 = oauth::load_stored("o1").expect("stored oauth after refresh");
+    let masked2 = crate::settings::mask::mask(&format!(
+        "old={} {} new={} {}",
+        st1.access_token, st1.refresh_token, st2.access_token, st2.refresh_token
+    ));
+    assert!(!masked2.contains(&st1.access_token) && !masked2.contains(&st1.refresh_token), "old tokens must stay retired/masked: {masked2}");
+    assert!(!masked2.contains(&st2.access_token) && !masked2.contains(&st2.refresh_token), "new tokens must be masked: {masked2}");
+
+    let r2 = m.resolve_with_oauth(&s).await.unwrap();
+    let reply2 = call_with_headers(r2.headers).await;
+    assert!(reply2.contains("search_docs"), "post-refresh call must succeed with new real token, got: {reply2}");
+
+    // 3. Simulated hub restart: reopen vault & service from disk -> tokens remain masked AND call still succeeds
+    vault::open(&home);
+    let hub2 = Hub::start(mk_cfg(), Arc::new(crate::presenter::Canned { reply: json!({}) })).await.unwrap();
+    let m2 = super::svc::service(&hub2, Default::default(), home.to_path_buf());
+    let masked3 = crate::settings::mask::mask(&format!("at={} rt={}", st2.access_token, st2.refresh_token));
+    assert!(!masked3.contains(&st2.access_token) && !masked3.contains(&st2.refresh_token), "tokens must stay masked after restart: {masked3}");
+    let s2 = m2.list().get("o1").unwrap().clone();
+    let r3 = m2.resolve_with_oauth(&s2).await.unwrap();
+    let reply3 = call_with_headers(r3.headers).await;
+    assert!(reply3.contains("search_docs"), "post-restart call must succeed with real token, got: {reply3}");
 }

@@ -16,17 +16,26 @@ struct DPage: Hashable { var name: String }
 private struct ComposerModelLabel: View {
     let label: String
     let resetAt: Int
+    var short = false
     @State private var now = Int(Date().timeIntervalSince1970)
+
+    private func name(_ model: Substring, _ use: String) -> some View {
+        HStack(spacing: 5) {
+            Text(String(model)).dui(13, weight: .medium)
+            Text(use).dmono(11).foregroundStyle(BackplaneDesign.dim).layoutPriority(1)
+        }
+    }
 
     var body: some View {
         Group {
             if let reset = DThread.chipResetTime(at: resetAt, now: now),
                let separator = label.range(of: " · ", options: .backwards) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(String(label[..<separator.lowerBound])).dui(12, weight: .medium)
-                    Text("\(label[separator.upperBound...]) · \(reset)").dmono(11).minimumScaleFactor(0.8)
+                // one line: the name and what is used, and when that starts again where there is room to say it
+                ViewThatFits(in: .horizontal) {
+                    if !short { name(label[..<separator.lowerBound], "\(label[separator.upperBound...]) · \(reset)") }
+                    name(label[..<separator.lowerBound], String(label[separator.upperBound...]))
                 }
-                .accessibilityElement(children: .combine)
+                .accessibilityElement(children: .ignore)
                 .accessibilityLabel(streamed(Tr.ios_model_label(model: "\(label) · \(Tr.gpui_combo_resets(when: reset))")))
             } else {
                 Text(label).dui(13, weight: .medium).accessibilityLabel(streamed(Tr.ios_model_label(model: label)))
@@ -48,9 +57,15 @@ struct DataRoot: View {
     @Bindable var client: DataClient
     @Bindable private var settings = AppSettings.shared
     @Environment(\.scenePhase) private var phase
+    @Environment(\.isSceneCaptured) private var captured
     @State private var path: NavigationPath
     @State private var demoMode = false
     @State private var enterprise = false
+    @State private var deck = DuoDeck()
+    /// What the sidebar opens takes the place of what is open beside it.
+    private var sidePath: Binding<NavigationPath> {
+        Binding(get: { NavigationPath() }, set: { p in guard !p.isEmpty else { return }; path = p; deck.closeDrawer() })
+    }
 
     init(client: DataClient) {
         self.client = client
@@ -66,8 +81,8 @@ struct DataRoot: View {
         _path = State(initialValue: initialPath)
     }
 
-    var body: some View {
-        Group {
+    private var rootContent: AnyView {
+        AnyView(Group {
             if demoMode && (client.links.isEmpty || client.needsRepair) {
                 DemoWorkspaceView { demoMode = false }
             } else if client.links.isEmpty || client.needsRepair {
@@ -88,7 +103,14 @@ struct DataRoot: View {
                         }
                 }
             } else {
-                NavigationStack(path: $path) { DataThreadsView(client: client, path: $path) }
+                DuoWorkspace(client: client, deck: deck) {
+                    NavigationStack(path: sidePath) { DataThreadsView(client: client, path: sidePath, role: .sidebar) }
+                } main: {
+                    NavigationStack(path: $path) { DataThreadsView(client: client, path: $path, role: deck.wide ? .detail : .stack) }
+                } rail: {
+                    NavigationStack(path: sidePath) { DataThreadsView(client: client, path: sidePath, role: .rail) }
+                }
+                    .onChange(of: path.count, initial: true) { _, n in deck.depth = n }
                     .sheet(isPresented: $client.adding) {
                         NavigationStack {
                             PairView(link: "", status: client.pairingError, adding: true, onEnterprise: { enterprise = true }) { client.pair($0) }
@@ -107,6 +129,17 @@ struct DataRoot: View {
         .environment(\.locale, Tr.locale)
         .environment(\.backplaneLanguage, Tr.lang)
         .task {
+            #if targetEnvironment(simulator)
+            if ProcessInfo.processInfo.environment["BP_STACK_CHECK"] == "1" {
+                Task { @MainActor in
+                    while !Task.isCancelled {
+                        try? await Task.sleep(for: .milliseconds(500))
+                        guard UIApplication.shared.applicationState == .active else { continue }
+                        NSLog("BP stack ready %@", client.links.isEmpty ? "fresh" : "paired")
+                    }
+                }
+            }
+            #endif
             if !client.links.isEmpty, client.conn == .offline { client.connect() }
             #if DEBUG
             // a check without hands: BACKPLANE_SELECT opens a thread, or a page by @name
@@ -135,10 +168,9 @@ struct DataRoot: View {
             client.restoreStreamerNames()
             await client.loadStreamerNames()
         }
-        .onReceive(NotificationCenter.default.publisher(for: UIScreen.capturedDidChangeNotification)) { _ in
-            if UIScreen.main.isCaptured && !client.streamer { client.setStreamer(true) }
+        .onChange(of: captured, initial: true) { _, active in
+            if active && !client.streamer { client.setStreamer(true) }
         }
-        .onAppear { if UIScreen.main.isCaptured && !client.streamer { client.setStreamer(true) } }
         .overlay {
             if client.streamer && phase != .active {
                 Color(uiColor: .systemBackground).ignoresSafeArea()
@@ -146,14 +178,23 @@ struct DataRoot: View {
             }
         }
         .onChange(of: phase) { _, p in
+            #if targetEnvironment(simulator)
+            if p == .background, ProcessInfo.processInfo.environment["BP_STACK_CHECK"] == "1" {
+                NSLog("BP stack background")
+            }
+            #endif
             if p == .background { client.setForeground(false); client.backgroundFlush(); client.terms.pause(); client.voice.background(true) }
             if p == .inactive { client.setForeground(false); client.backgroundFlush() }
             if p == .active { client.setForeground(true); client.terms.resume(); client.foreground(); client.voice.background(false) }
         }
         .fullScreenCover(item: Binding(get: { client.terms.fullscreen }, set: { client.terms.fullscreen = $0 })) { route in TermFullView(client: client, route: route).id(route.key) }
+        )
+    }
+
+    var body: some View {
+        rootContent
         .onChange(of: client.pendingThread, initial: true) { _, id in if let id { path.append(id); client.pendingThread = nil } }
         .onChange(of: client.linkTarget) { _, t in if let t { follow(t); client.linkTarget = nil } }
-        .overlay(alignment: .bottom) { if !client.streamer { DDownloadStrip() } }
         .safeAreaInset(edge: .top, spacing: 0) { if !client.streamer { DLinkNote(client: client) } }
         .modifier(DFolderAskAlert(client: client))
         .onOpenURL { route($0) }
@@ -218,13 +259,16 @@ struct DataRoot: View {
     private func follow(_ t: DLinkTarget) {
         switch t.kind {
         case .thread: path.append(t.id)
-        case .file: path.append(DViewerRoute(id: t.id, file: t.path, line: t.line))
+        case .file:
+            let route = DViewerRoute(id: t.id, file: t.path, line: t.line)
+            // beside the thread the link is in, where there is room for both
+            if deck.wide, deck.selected == t.id { deck.show(route) } else { path.append(route) }
         case .project:
             // the project's page in the place of what is open, in one change of the path: emptied here and pushed onto by the list after it (two
             // changes in a row), the page came up empty when a thread was open (Open on a `%project` pill's card)
             var p = NavigationPath()
-            if !path.isEmpty, client.has("sections"), let r = client.sections.flatMap(\.rows).first(where: { $0.isProject && $0.id == t.id }) {
-                p.append(DProjectRoute(key: r.key, title: r.title)); client.focusProjectPaged = true
+            if !path.isEmpty || deck.wide, let route = client.projectRoute(t.id) {
+                p.append(route); client.focusProjectPaged = true
             }
             path = p; client.focusProject = t.id
         case .settings:
@@ -323,6 +367,15 @@ struct DataRoot: View {
 struct DataThreadsView: View {
     @Bindable var client: DataClient
     @Binding var path: NavigationPath
+    /// The whole list on one column; the list beside an open page; the sidebar's slim form, icons alone; or the page column itself, which opens its
+    /// pages and shows a welcome until then.
+    @Environment(\.barEdge) private var barEdge
+    enum Role { case stack, sidebar, rail, detail }
+    var role = Role.stack
+    @Environment(DuoDeck.self) private var deck: DuoDeck?
+    private var selected: String { deck?.selected ?? "" }
+    /// A row's ground: lit in the sidebar while its page is the one open beside it.
+    private func openRow(_ page: String, _ fill: Color) -> DuoOpenRow { DuoOpenRow(open: role == .sidebar && !page.isEmpty && page == selected, fill: fill) }
     @State private var addingProject = false
     @State private var newThread: String?       // a project id
     @State private var pickNew: DProject?       // a project on more than one machine: where the new thread starts
@@ -339,6 +392,7 @@ struct DataThreadsView: View {
     @State private var renamingGroup: String?
     @State private var newGroupFor: String?     // a project key: New group… asks the group's name
     @State private var groupTitle = ""
+    @State private var workAll: Set<String> = [] // the bots whose "n more" was pressed
     @State private var treeOpen = Set(UserDefaults.standard.stringArray(forKey: "data.tree.open") ?? []) // parents whose subthreads show
     @State private var flash = ""   // the project a link just opened
 
@@ -351,6 +405,11 @@ struct DataThreadsView: View {
     @State private var crewAfter: (() -> Void)?
     @State private var searching = false
     @FocusState private var searchFocus: Bool
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.duoDense) private var duoDense
+    private var dense: Bool { duoDense && !typeSize.isAccessibilitySize }
+    /// Where a project's threads begin, under its name.
+    private var threadIndent: CGFloat { dense ? 30 : 66 }
     @State private var execFocusEnabled = false
     @State private var execFocusPending = 0
     private var sectioned: Bool { client.has("sections") && !client.sections.isEmpty }
@@ -425,23 +484,46 @@ struct DataThreadsView: View {
         UserDefaults.standard.set(Array(shut), forKey: "data.projects.shut")
     }
 
-    private var homeContent: some View {
-        VStack(spacing: 0) {
+    @ViewBuilder private var homeContent: some View {
+        if role == .detail {
+            DuoWelcome(client: client, bub: bub, openBub: { if let b = bub { path.append(b.thread) } }, newThread: { newThread = client.projects.first { $0.id != Home.chats }?.id ?? Home.chats })
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbarBackground(BackplaneDesign.panel, for: .navigationBar).toolbarBackground(.visible, for: .navigationBar)
+        } else if role == .rail {
+            DuoRail(client: client, bub: sectioned ? bub : nil, bubAsks: bub.map(botNeeds) ?? false, focusTitle: sectioned ? focusTabTitle : "", focusBadge: focusBadge, selected: selected,
+                    expand: { deck?.openSidebar(nil) }, openBub: { if let b = bub { path.append(b.thread) } },
+                    search: { deck?.openSidebar("search") }, openFocus: { deck?.openSidebar("focus") },
+                    openThread: { path.append($0) }, openSettings: { path.append(DPage(name: "settings")) }) { newMenu }
+                .toolbar(.hidden, for: .navigationBar)
+        } else {
+            listContent
+                .onChange(of: deck?.sideAsk, initial: true) { _, ask in
+                    guard role == .sidebar, let ask else { return }
+                    deck?.sideAsk = nil
+                    if ask == "search" { searching = true; searchFocus = true } else if ask == "focus" { searching = false; jumpToPane("focus") }
+                }
+        }
+    }
+    // (AnyView at every stage, here and in DataThreadView: see threadContent)
+    private var listContent: AnyView {
+        AnyView(VStack(spacing: 0) {
+            homeHead
             DataHubBanner(client: client)
             DataMigrationBanner(client: client)
             DataTelemetryBanner(client: client)
             DataNoProviderBanner(client: client)
             if showBanner && !client.hasCachedSidebar { DataConnectionBanner(client: client) }
-            // the tabs keep the list's whole height: Search is a button of the bar, its field here only while it is used; Add project is on the Bench
+            // the sidebar's main actions, each a labelled button of its own; Search puts its field in their place while it is used
+            if !searching { if role == .sidebar { sidebarActions } else if !dense && !barAtSide { actionBar } } // (dense: in the head's own row)
             if searching || (!sectioned && client.has("search") && (client.conn == .online || !client.projects.isEmpty)) {
                 HStack(spacing: 8) {
                     if client.has("search") {
                         TextField(Tr.t("Search projects and threads"), text: $query).dui(15).textInputAutocapitalization(.never).autocorrectionDisabled()
-                            .focused($searchFocus).padding(.horizontal, 10).frame(height: 40).dbox().accessibilityIdentifier("data.search")
+                            .focused($searchFocus).padding(.horizontal, 12).frame(minHeight: 44).dbox().accessibilityIdentifier("data.search")
                     } else { Spacer() }
                     if sectioned || searching {
-                        Button { query = ""; searching = false; searchFocus = false } label: { Image(systemName: "xmark").frame(width: 44, height: 40).foregroundStyle(BackplaneDesign.dim) }
-                            .accessibilityLabel(Tr.t("Cancel")).accessibilityIdentifier("data.search.cancel")
+                        Button { query = ""; searching = false; searchFocus = false } label: { Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(Rectangle()).foregroundStyle(BackplaneDesign.dim) }
+                            .buttonStyle(.plain).accessibilityLabel(Tr.t("Cancel")).accessibilityIdentifier("data.search.cancel")
                     }
                 }.padding(.horizontal, 10).padding(.vertical, 8)
             }
@@ -453,94 +535,178 @@ struct DataThreadsView: View {
                 DLoading(text: Tr.t(client.conn == .online ? "Loading…" : "Connecting to the hub…"))
             } else if sectioned { tabs } else { list }
             if !searching { NeedsBar() }
+            if role == .sidebar { DuoSidebarFoot(selected: selected) { path.append(DPage(name: "settings")) } }
         }
         .background(BackplaneDesign.background)
         .onAppear { client.markFirstPaint("sidebar") }
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(BackplaneDesign.panel, for: .navigationBar).toolbarBackground(.visible, for: .navigationBar)
+        .toolbar(barAtSide ? .visible : .hidden, for: .navigationBar) // (homeHead is the bar where the system's would take a row)
+        .toolbar { if barAtSide { sideItems } })
     }
 
-    private var homeNavigation: some View {
-        homeContent
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                HStack(spacing: 4) {
-                    Menu {
-                        DataMachineItems(client: client)
-                        if client.links.count > 1 {
-                            Section(Tr.t("Connect to")) {
-                                ForEach(client.links.dropFirst().compactMap { Pairing.key($0) }, id: \.self) { k in
-                                    Button(streamed(k)) { client.useHub(k) }.accessibilityIdentifier("data.hub.use.\(k)")
-                                }
-                            }
-                        }
-                        if client.has("terms") { Button(Tr.t("Terminals")) { path.append(DTermsRoute(project: "")) }.accessibilityIdentifier("data.hub.terms") }
-                        if sectioned {
-                            Menu(Tr.t("Tabs")) {
-                                Button(streamed(crewTabTitle)) { Task { await client.sidebarAct("tabs-order", "crew,focus,projects") } }
-                                Button(streamed(focusTabTitle)) { Task { await client.sidebarAct("tabs-order", "focus,projects,crew") } }
-                                Button(streamed(projectsTabTitle)) { Task { await client.sidebarAct("tabs-order", "projects,focus,crew") } }
-                            }
-                        }
-                        Button(Tr.t("Add a hub…")) { client.pairingError = ""; client.adding = true }.accessibilityIdentifier("data.hub.add")
-                    } label: {
-                        HStack(spacing: 6) {
-                            BrandMark(size: 20, conn: client.conn == .online)
-                            if !client.streamer {
-                                Text(client.shownMachine).dui(15, weight: .semibold).foregroundStyle(BackplaneDesign.text).lineLimit(1).truncationMode(.tail)
-                            }
-                            Image(systemName: "chevron.down").font(.system(size: 9)).foregroundStyle(BackplaneDesign.dim)
-                        }.frame(width: client.streamer ? 44 : 136, height: 44, alignment: .leading)
-                    }.accessibilityLabel(streamed(client.shownMachine)).accessibilityIdentifier("data.hub")
-                    if client.streamer { StreamerBadge(compact: true) }
-                }
-            }.dflat()
-            ToolbarItem(placement: .topBarTrailing) {
-                HStack(spacing: 0) {
-                    sidebarConnStatus
-                    // the crew in the bar, from every tab: Bub one press away, and the switcher beside it (one view, so it never pushes the others into "…")
-                    if sectioned { crewPill }
-                    Button { searching = true; searchFocus = true } label: { Image(systemName: "magnifyingglass").foregroundStyle(client.has("search") ? BackplaneDesign.dim : BackplaneDesign.faint).frame(width: 44, height: 44) }
-                        .disabled(!client.has("search"))
-                        .accessibilityLabel(Tr.t("Search")).accessibilityIdentifier("data.home.search")
-                    // the one create control, from every tab
-                    Menu {
-                        if let p = client.projects.first(where: { $0.id != Home.chats }) {
-                            Button { newThread = p.id } label: { Label(Tr.t("New thread"), systemImage: "text.badge.plus") }.accessibilityIdentifier("data.new.thread")
-                        }
-                        Button { addingProject = true } label: { Label(Tr.t("New project…"), systemImage: "folder.badge.plus") }.accessibilityIdentifier("data.project.add")
-                        Button { newThread = Home.chats } label: { Label(Tr.t("New chat (no project)"), systemImage: "square.and.pencil") }.accessibilityIdentifier("data.home.chat.new")
-                    } label: { Image(systemName: "plus").foregroundStyle(BackplaneDesign.accent).frame(width: 44, height: 44) }
-                        .accessibilityLabel(Tr.t("New")).accessibilityIdentifier("data.new")
-                    Button { path.append(DPage(name: "settings")) } label: { Image(systemName: "gearshape").foregroundStyle(BackplaneDesign.dim).frame(width: 44, height: 44) }
-                        .accessibilityLabel(Tr.t("Settings")).accessibilityIdentifier("data.settings")
-                }.buttonStyle(.plain)
-            }.dflat()
+    @ViewBuilder private var newMenu: some View {
+        if let p = client.projects.first(where: { $0.id != Home.chats }) {
+            Button { newThread = p.id } label: { Label(Tr.t("New thread"), systemImage: "text.badge.plus") }.accessibilityIdentifier("data.new.thread")
         }
+        Button { addingProject = true } label: { Label(Tr.t("New project…"), systemImage: "folder.badge.plus") }.accessibilityIdentifier("data.project.add")
+        Button { newThread = Home.chats } label: { Label(Tr.t("New chat (no project)"), systemImage: "square.and.pencil") }.accessibilityIdentifier("data.home.chat.new")
+    }
+    private var sidebarActions: some View {
+        let asks = bub.map(botNeeds) ?? false, info = bub.map(botStatusInfo)
+        return DuoSidebarActions(client: client, bub: sectioned ? bub : nil, bubAsks: asks, bubStatus: info.map { Tr.t($0.word) } ?? "", bubStatusColor: info.map { botToneColor($0.tone) } ?? BackplaneDesign.dim,
+                                 focusTitle: focusTabTitle, focusBadge: focusBadge, selected: selected,
+                                 openBub: { if let b = bub { path.append(b.thread) } }, search: { searching = true; searchFocus = true }, openFocus: sectioned ? { jumpToPane("focus") } : nil) { newMenu }
     }
 
-    private var homeDestinations: some View {
-        homeNavigation
-        .navigationDestination(for: String.self) { DataThreadView(client: client, id: $0, onOpenProject: { path.append($0) }).id($0).environment(\.dataSubThread, client.has("subview") ? $0 : "") }
-        .navigationDestination(for: DSubRoute.self) { DataSubView(client: client, route: $0) }
-        .navigationDestination(for: DThreadAt.self) { DataThreadView(client: client, id: $0.id, at: $0.msg, onOpenProject: { path.append($0) }).id($0.id).environment(\.dataSubThread, client.has("subview") ? $0.id : "") }
-        .navigationDestination(for: DRoom.self) { DataRoomView(client: client, room: $0).id($0.id) }
-        .navigationDestination(for: DSwarmRoute.self) { DataSwarmView(client: client, route: $0, onOpenProject: { path.append($0) }) }
-        .navigationDestination(for: DViewerRoute.self) { r in
-            if let t = client.threads.first(where: { $0.id == r.id }) { DataViewerView(client: client, thread: t, openFile: r.file, line: r.line, tab: r.tab) }
-            // a project's own viewer (the project page's Board / Schematic / 3D / Files): no thread, the project's folder (`project-home-<id>`)
-            else if r.id.hasPrefix("project-home-") && r.id.count > "project-home-".count {
-                let pid = String(r.id.dropFirst("project-home-".count))
-                DataViewerView(client: client, thread: DThread.stub(id: r.id, project: pid, title: client.projects.first { $0.id == pid }?.title ?? r.id), openFile: r.file, line: r.line, tab: r.tab)
+    /// Bub, New, Search and Settings under the title bar: icon over label, equal widths, two by two at the accessibility text sizes. The title
+    /// bar keeps only the machine and the crew switcher, so nothing there is squeezed on a narrow phone.
+    private var actionBar: some View {
+        let columns = typeSize.isAccessibilitySize ? 2 : (sectioned && bub != nil ? 4 : 3)
+        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 0), spacing: 8), count: columns), spacing: 8) {
+            if sectioned, let b = bub {
+                let asks = botNeeds(b)
+                Button { path.append(b.thread) } label: {
+                    actionTile(b.name, line: asks ? BackplaneDesign.bad : BackplaneDesign.line) {
+                        if client.has("cats") { DBouncingBotCat(client: client, look: b.look, color: b.color, size: 26, bouncing: asks) }
+                        else { Text(verbatim: "@").dmono(16, bold: true).foregroundStyle(BackplaneDesign.accent) }
+                    }
+                }.accessibilityLabel(streamed(b.name)).accessibilityValue(Tr.t(botStatusInfo(b).word)).accessibilityIdentifier("data.home.bub")
             }
-            else if !r.file.isEmpty { DataViewerView(client: client, thread: DThread.stub(id: r.id, title: (r.file as NSString).lastPathComponent), openFile: r.file, line: r.line) }
-            else { DLoading(text: Tr.t(client.conn == .online ? "Loading the thread…" : "Connecting to the hub…")) } // never a blank page while the thread list comes
+            // the one create control
+            Menu {
+                newMenu
+            } label: { actionTile(Tr.t("New")) { actionIcon("plus", BackplaneDesign.accent) } }
+                .accessibilityLabel(Tr.t("New")).accessibilityIdentifier("data.new")
+            Button { searching = true; searchFocus = true } label: { actionTile(Tr.t("Search")) { actionIcon("magnifyingglass", BackplaneDesign.dim) } }
+                .disabled(!client.has("search")).opacity(client.has("search") ? 1 : 0.5)
+                .accessibilityLabel(Tr.t("Search")).accessibilityIdentifier("data.home.search")
+            Button { path.append(DPage(name: "settings")) } label: { actionTile(Tr.t("Settings")) { actionIcon("gearshape", BackplaneDesign.dim) } }
+                .accessibilityLabel(Tr.t("Settings")).accessibilityIdentifier("data.settings")
         }
-        .navigationDestination(for: DPage.self) { p in if p.name == "settings" { DataSettingsView(client: client) } else if p.name == "surfaces" { SurfaceSettingsPage(client: client) } else if p.name == "widgets" { WidgetStudio(client: client) } else if p.name == "focus" { DataFocusView(client: client) } else if let dest = DSettingsDestination.parse(p.name) { DataSettingsPageView(client: client, section: dest.section, highlightRow: dest.highlightRow) } else if p.name == "hub" { DataHubView(client: client) } else if p.name == "accounts" { DataAccountsView(client: client) } else if p.name == "mcp" { DataMcpView(client: client) } else { DataImprovementsView(client: client) } }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(BackplaneDesign.panel)
+    }
+    /// A dense head: the same four actions as icons beside the machine, in the one row.
+    private var headActions: some View {
+        HStack(spacing: 0) {
+            if sectioned, let b = bub {
+                let asks = botNeeds(b)
+                Button { path.append(b.thread) } label: {
+                    Group {
+                        if client.has("cats") { DBouncingBotCat(client: client, look: b.look, color: b.color, size: 26, bouncing: asks) }
+                        else { Text(verbatim: "@").dmono(17, bold: true).foregroundStyle(BackplaneDesign.accent) }
+                    }
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+                    .overlay(alignment: .topTrailing) { if asks { Circle().fill(BackplaneDesign.bad).frame(width: 7, height: 7).padding(7) } }
+                }.accessibilityLabel(streamed(b.name)).accessibilityValue(Tr.t(botStatusInfo(b).word)).accessibilityIdentifier("data.home.bub")
+            }
+            Menu { newMenu } label: { DuoBarIcon(name: "plus", color: BackplaneDesign.accent) }
+                .accessibilityLabel(Tr.t("New")).accessibilityIdentifier("data.new")
+            Button { searching = true; searchFocus = true } label: { DuoBarIcon(name: "magnifyingglass") }
+                .disabled(!client.has("search")).opacity(client.has("search") ? 1 : 0.5)
+                .accessibilityLabel(Tr.t("Search")).accessibilityIdentifier("data.home.search")
+            Button { path.append(DPage(name: "settings")) } label: { DuoBarIcon(name: "gearshape") }
+                .accessibilityLabel(Tr.t("Settings")).accessibilityIdentifier("data.settings")
+        }
+    }
+    /// The cover of a Duo: the four actions in the system's bar at the side, and the machine alone at the head of the list.
+    private var barAtSide: Bool { barEdge != nil && role == .stack }
+    @ToolbarContentBuilder private var sideItems: some ToolbarContent {
+        ToolbarItem(placement: .finishing) { Menu { newMenu } label: { Label(Tr.t("New"), systemImage: "plus") }.accessibilityIdentifier("data.new") }
+        if client.has("search") {
+            ToolbarItem(placement: .topBarTrailing) { Button { searching = true; searchFocus = true } label: { Label(Tr.t("Search"), systemImage: "magnifyingglass") }.accessibilityIdentifier("data.home.search") }
+        }
+        if sectioned, let b = bub {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { path.append(b.thread) } label: { Label(streamed(b.name), systemImage: botNeeds(b) ? "exclamationmark.bubble" : "bubble.left.and.bubble.right") }
+                    .accessibilityValue(Tr.t(botStatusInfo(b).word)).accessibilityIdentifier("data.home.bub")
+            }
+        }
+        ToolbarItem(placement: .topBarTrailing) { Button { path.append(DPage(name: "settings")) } label: { Label(Tr.t("Settings"), systemImage: "gearshape") }.accessibilityIdentifier("data.settings") }
+    }
+    private func actionIcon(_ name: String, _ color: Color) -> some View {
+        Image(systemName: name).font(.system(size: 18, weight: .medium)).foregroundStyle(color)
+    }
+    /// The icon's box is taller than a cat, so a hopping one stays inside its button and off the label.
+    private func actionTile<Icon: View>(_ title: String, line: Color = BackplaneDesign.line, @ViewBuilder icon: () -> Icon) -> some View {
+        VStack(spacing: 3) {
+            icon().frame(height: 32)
+            Text(title).dui(12, weight: .medium).foregroundStyle(BackplaneDesign.text).lineLimit(1).minimumScaleFactor(0.8).dChromeCap()
+        }
+        .padding(.horizontal, 4).padding(.vertical, 6).frame(maxWidth: .infinity, minHeight: 60)
+        .dbox(line, fill: BackplaneDesign.raised).contentShape(RoundedRectangle(cornerRadius: DRadius.control))
+    }
+
+    /// The machine and what is done with it.
+    private var machineMenu: some View {
+        Menu {
+            DataMachineItems(client: client)
+            if client.links.count > 1 {
+                Section(Tr.t("Connect to")) {
+                    ForEach(client.links.dropFirst().compactMap { Pairing.key($0) }, id: \.self) { k in
+                        Button(streamed(k)) { client.useHub(k) }.accessibilityIdentifier("data.hub.use.\(k)")
+                    }
+                }
+            }
+            if client.has("terms") { Button(Tr.t("Terminals")) { path.append(DTermsRoute(project: "")) }.accessibilityIdentifier("data.hub.terms") }
+            if sectioned {
+                Menu(Tr.t("Tabs")) {
+                    Button(streamed(crewTabTitle)) { Task { await client.sidebarAct("tabs-order", "crew,focus,projects") } }
+                    Button(streamed(focusTabTitle)) { Task { await client.sidebarAct("tabs-order", "focus,projects,crew") } }
+                    Button(streamed(projectsTabTitle)) { Task { await client.sidebarAct("tabs-order", "projects,focus,crew") } }
+                }
+            }
+            Button(Tr.t("Add a hub…")) { client.pairingError = ""; client.adding = true }.accessibilityIdentifier("data.hub.add")
+        } label: {
+            HStack(spacing: 6) {
+                BrandMark(size: 20, conn: client.conn == .online)
+                if !client.streamer {
+                    Text(client.shownMachine).dui(15, weight: .semibold).foregroundStyle(BackplaneDesign.text).lineLimit(1).truncationMode(.tail)
+                }
+                Image(systemName: "chevron.down").font(.system(size: 9)).foregroundStyle(BackplaneDesign.dim)
+            }.frame(minWidth: 44, minHeight: 44, alignment: .leading).contentShape(Rectangle()).dynamicTypeSize(...DynamicTypeSize.xxLarge)
+        }.accessibilityLabel(streamed(client.shownMachine)).accessibilityIdentifier("data.hub")
+    }
+    /// The list's title row: the machine, the connection, the crew. Not the system's bar: on a sidebar or half a screen that one folds the machine
+    /// and the crew away into a "…"; here a long machine name gives way instead.
+    private var homeHead: some View {
+        HStack(spacing: 8) {
+            machineMenu
+            Spacer(minLength: 0)
+            Group {
+                if client.streamer { StreamerBadge(compact: true) }
+                sidebarConnStatus.frame(minHeight: 44)
+                // (beside an open page Bub's row and the Crew section are always on show)
+                if role == .sidebar { DuoSidebarToggle() } else {
+                    if dense && !barAtSide { headActions }
+                    if sectioned, !dense || barAtSide || (deck?.layout.size.width ?? 0) >= DuoDensity.headWithCrew { crewPill }
+                }
+            }.fixedSize()
+        }
+        .buttonStyle(.plain).padding(.leading, dense ? 12 : 16).padding(.trailing, dense ? 10 : 16).frame(minHeight: dense ? 44 : 54)
+        .background(BackplaneDesign.panel.ignoresSafeArea(edges: [.top, .horizontal]))
+    }
+
+    private var homeNavigation: AnyView {
+        AnyView(homeContent
+        .toolbar { if role == .detail, deck?.sidebarShown != true, deck?.railShown != true { ToolbarItem(placement: .topBarLeading) { DuoSidebarToggle() }.dflat() } })
+    }
+
+    private var homeDestinations: AnyView {
+        AnyView(homeNavigation
+        .navigationDestination(for: String.self) { DataThreadView(client: client, id: $0, onOpenProject: { path.append($0) }).duoPage($0, thread: true).id($0).environment(\.dataSubThread, client.has("subview") ? $0 : "") }
+        .navigationDestination(for: DSubRoute.self) { DataSubView(client: client, route: $0) }
+        .navigationDestination(for: DThreadAt.self) { DataThreadView(client: client, id: $0.id, at: $0.msg, onOpenProject: { path.append($0) }).duoPage($0.id, thread: true).id($0.id).environment(\.dataSubThread, client.has("subview") ? $0.id : "") }
+        .navigationDestination(for: DRoom.self) { DataRoomView(client: client, room: $0).duoPage($0.id).id($0.id) }
+        .navigationDestination(for: DSwarmRoute.self) { DataSwarmView(client: client, route: $0, onOpenProject: { path.append($0) }).duoPage($0.id) }
+        .navigationDestination(for: DViewerRoute.self) { DViewerPage(client: client, route: $0).duoPage("@viewer") }
+        .navigationDestination(for: DPage.self) { p in Group { if p.name == "settings" { DataSettingsView(client: client) } else if p.name == "surfaces" { SurfaceSettingsPage(client: client) } else if p.name == "widgets" { WidgetStudio(client: client) } else if p.name == "focus" { DataFocusView(client: client) } else if let dest = DSettingsDestination.parse(p.name) { DataSettingsPageView(client: client, section: dest.section, highlightRow: dest.highlightRow) } else if p.name == "hub" { DataHubView(client: client) } else if p.name == "accounts" { DataAccountsView(client: client) } else if p.name == "mcp" { DataMcpView(client: client) } else { DataImprovementsView(client: client) } }.duoPage("@" + p.name) }
         .navigationDestination(for: DAccountRoute.self) { DataAccountView(client: client, route: $0) }
         .navigationDestination(for: DTermsRoute.self) { DataTermsView(client: client, project: $0.project) }
         .modifier(DataThreadDialogs(client: client, renaming: $renaming, deleting: $deleting))
-        .navigationDestination(for: DProjectRoute.self) { DataProjectPageView(client: client, route: $0, path: $path, onNew: { id in newThread = id }) }
+        .navigationDestination(for: DProjectRoute.self) { DataProjectPageView(client: client, route: $0, path: $path, onNew: { id in newThread = id }).duoPage("@project:" + $0.key) })
     }
 
     var body: some View {
@@ -574,7 +740,8 @@ struct DataThreadsView: View {
         }
         .sheet(isPresented: $addingProject) { DataNewProjectSheet(client: client) }
         .sheet(isPresented: $crewSheet, onDismiss: { let go = crewAfter; crewAfter = nil; go?() }) { crewSwitcher }
-        .onChange(of: client.openAddProject) { _, v in if v { client.openAddProject = false; addingProject = true } }
+        .onChange(of: client.openAddProject) { _, v in if v, role != .sidebar, role != .rail { // (the page column is always there, the sidebar is not)
+            client.openAddProject = false; addingProject = true } }
         .sheet(item: Binding(get: { newSwarm.map { Wrapped(id: $0) } }, set: { newSwarm = $0?.id })) { w in
             DataNewSwarmSheet(client: client, project: w.id) { path.append($0) }
         }
@@ -593,7 +760,7 @@ struct DataThreadsView: View {
             .padding(.horizontal, 10).padding(.vertical, 5)
             .background(BackplaneDesign.raised, in: Capsule())
             .overlay(Capsule().strokeBorder(BackplaneDesign.line, lineWidth: 1))
-            .padding(.bottom, 14)
+            .padding(.vertical, 6).frame(maxWidth: .infinity).background(BackplaneDesign.background)
             .allowsHitTesting(false)
             .accessibilityIdentifier("data.connection.reconnecting")
         }
@@ -620,7 +787,7 @@ struct DataThreadsView: View {
                 }
             }
         }
-        .overlay(alignment: .bottom) { reconnectingPill }
+        .safeAreaInset(edge: .bottom, spacing: 0) { reconnectingPill }
     }
     private var listBody: some View {
         List {
@@ -640,12 +807,12 @@ struct DataThreadsView: View {
                         let open = client.settledOpen.contains(p.id)
                         Button { client.setSettled(open: !open, p.id) } label: {
                             HStack(spacing: 6) { Image(systemName: open ? "chevron.down" : "chevron.right").font(.system(size: 10)); Text(Tr.t(ThreadGroups.title(n))).dmono(11); Spacer() }
-                                .foregroundStyle(BackplaneDesign.faint).padding(.leading, 30).frame(height: 32).contentShape(Rectangle())
+                                .foregroundStyle(BackplaneDesign.faint).padding(.leading, 30).frame(minHeight: 44).contentShape(Rectangle())
                         }.buttonStyle(.plain).dataRow().accessibilityIdentifier("data.settled." + p.id)
                         if open {
                             ForEach(ThreadGroups.tree(g.settled, all: g.all, open: treeOpen), id: \.t.id) { treeRow($0) }
                             if client.settledMore[p.id] != nil {
-                                Button { Task { await client.loadSettled(p.id, more: true) } } label: { Text(Tr.t("More")).dmono(11).foregroundStyle(BackplaneDesign.faint).padding(.leading, 34).frame(height: 32) }
+                                Button { Task { await client.loadSettled(p.id, more: true) } } label: { Text(Tr.t("More")).dmono(12).foregroundStyle(BackplaneDesign.dim).padding(.leading, 34).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle()) }
                                     .buttonStyle(.plain).dataRow().accessibilityIdentifier("data.settled.more." + p.id)
                             }
                         }
@@ -656,7 +823,7 @@ struct DataThreadsView: View {
             crewRows
         }
         .listStyle(.plain).scrollContentBackground(.hidden).environment(\.defaultMinListRowHeight, 1)
-        .background(BackplaneDesign.background)
+        .background(BackplaneDesign.panel)
         .refreshable { await client.refresh() }
     }
 
@@ -715,22 +882,26 @@ struct DataThreadsView: View {
         let info = paneCount(id)
         Button { togglePane(id) } label: {
             HStack(spacing: 8) {
-                Image(systemName: open ? "chevron.down" : "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(BackplaneDesign.dim)
-                    .frame(width: 12, alignment: .leading)
-                Text(paneTitle(id).uppercased())
-                    .dmono(12, bold: true)
+                Text(paneTitle(id))
+                    .dui(dense ? 14 : 17, weight: .semibold)
                     .foregroundStyle(BackplaneDesign.text)
+                    .lineLimit(1)
                 if info.count > 0 {
                     Text("\(info.count)")
-                        .dmono(11, bold: info.tone == "bad")
+                        .dmono(12, bold: true)
                         .foregroundStyle(paneBadgeColor(info.tone))
+                        .padding(.horizontal, 7).padding(.vertical, 2)
+                        .background(paneBadgeColor(info.tone).opacity(0.14), in: Capsule())
+                        .dChromeCap()
                 }
-                Spacer(minLength: 0)
+                Spacer(minLength: 8)
+                Image(systemName: open ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(BackplaneDesign.dim)
+                    .frame(width: 20)
             }
-            .padding(.horizontal, 14)
-            .frame(minHeight: 40)
+            .padding(.horizontal, dense ? 12 : 16).padding(.vertical, dense ? 0 : 6)
+            .frame(minHeight: dense ? 44 : 50)
             .background(BackplaneDesign.panel)
             .overlay(alignment: .top) { DLine() }
             .overlay(alignment: .bottom) { DLine() }
@@ -756,7 +927,7 @@ struct DataThreadsView: View {
             List {
                 // At most one promo/permission banner at a time: alerts first, star promo only after alerts is resolved.
                 if client.alertsAsk && client.conn == .online {
-                    DataAlertsBanner(client: client).dataRow(BackplaneDesign.background)
+                    DataAlertsBanner(client: client).environment(\.duoDense, dense || role == .sidebar).dataRow(BackplaneDesign.background)
                 } else {
                     DataStarBanner(client: client).dataRow(BackplaneDesign.background)
                 }
@@ -775,7 +946,7 @@ struct DataThreadsView: View {
             .listStyle(.plain).scrollContentBackground(.hidden).environment(\.defaultMinListRowHeight, 1)
             .background(BackplaneDesign.background).refreshable { await client.refresh() }
             .accessibilityIdentifier("data.home.panes")
-            .overlay(alignment: .bottom) { reconnectingPill }
+            .safeAreaInset(edge: .bottom, spacing: 0) { reconnectingPill }
             .onChange(of: client.sideTabs) { _, _ in paneOpenLocal = [:] }
             .onChange(of: scrollToPane) { _, id in
                 guard !id.isEmpty else { return }
@@ -809,7 +980,7 @@ struct DataThreadsView: View {
             client.focusProject = ""; jumpToPane("projects")
             // (a link followed from an open thread has put the page on the path already; else it is pushed here)
             let paged = client.focusProjectPaged; client.focusProjectPaged = false
-            if !paged, let r = client.sections.flatMap(\.rows).first(where: { $0.isProject && $0.id == id }) { path.append(DProjectRoute(key: r.key, title: r.title)) }
+            if !paged, let route = client.projectRoute(id) { path.append(route) }
         }
     }
     /// Focus pane rows: Needs you, Running, Unread, Agenda, Waiting and Snoozed as the hub lists them.
@@ -844,7 +1015,7 @@ struct DataThreadsView: View {
                         }.dataRow(BackplaneDesign.background)
                     } else if s.kind == "waiting" && (r.kind == "project" || !r.key.isEmpty) {
                         Button { path.append(DProjectRoute(key: r.key, title: r.title)) } label: { DataWaitingProjectRow(r: r) }
-                            .buttonStyle(.plain).dataRow(BackplaneDesign.background).accessibilityIdentifier("data.section.waiting." + r.key)
+                            .buttonStyle(.plain).modifier(openRow("@project:" + r.key, BackplaneDesign.background)).accessibilityIdentifier("data.section.waiting." + r.key)
                             .contextMenu { if !r.menu.isEmpty { sectionMenu(r) } }
                             .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                                 if !r.wake.isEmpty { Button { Task { await client.rowAct("project-wait", r.wake) } } label: { Label(Tr.t("Resume"), systemImage: "play") }.tint(BackplaneDesign.accent) }
@@ -856,7 +1027,7 @@ struct DataThreadsView: View {
                 if s.more > 0 && !s.toggle.isEmpty {
                     Button { client.toggleSection(s.toggle) } label: {
                         Text(Tr.gpui_mgmt_checks_more(n: s.more)).dmono(11).foregroundStyle(BackplaneDesign.dim)
-                            .padding(.leading, 14).padding(.vertical, 6).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                            .padding(.leading, 14).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
                     }.buttonStyle(.plain).dataRow(BackplaneDesign.background)
                 }
             }
@@ -866,16 +1037,24 @@ struct DataThreadsView: View {
         let faded = sectionId == "recent" && !r.unread
         let openProj: (() -> Void)? = !r.projectKey.isEmpty ? { path.append(DProjectRoute(key: r.projectKey, title: r.project)) } : nil
         // a swarm that waits on the person opens the swarm's page
-        if let room = r.swarmRoom, let n = r.need { DataSwarmNeedRow(client: client, r: r, need: n, room: room, openRoom: { path.append(DSwarmRoute(id: room, name: r.title)) }, openThread: { path.append($0) }).dataRow(BackplaneDesign.background) }
-        else if let room = r.swarmRoom { DataSectionThread(r: r, showProject: true, faded: faded, sectionId: sectionId, onOpenProject: openProj) { _ in path.append(DSwarmRoute(id: room, name: r.title)) }.dataRow(BackplaneDesign.background) }
+        if let room = r.swarmRoom, let n = r.need { DataSwarmNeedRow(client: client, r: r, need: n, room: room, openRoom: { path.append(DSwarmRoute(id: room, name: r.title)) }, openThread: { path.append($0) }).modifier(openRow(room, BackplaneDesign.background)) }
+        else if let room = r.swarmRoom { DataSectionThread(r: r, showProject: true, faded: faded, sectionId: sectionId, onOpenProject: openProj) { _ in path.append(DSwarmRoute(id: room, name: r.title)) }.modifier(openRow(room, BackplaneDesign.background)) }
         else if r.kind == "wait" {
             DataSectionThread(r: r, showProject: true, sectionId: sectionId, onAct: { act, val in Task { await client.rowAct(act, val) } }) { _ in
                 if !r.projectKey.isEmpty { path.append(DProjectRoute(key: r.projectKey, title: r.title)) }
             }.dataRow(BackplaneDesign.background)
         }
-        else { DataSectionThread(r: r, showProject: true, faded: faded, sectionId: sectionId, onOpenProject: openProj) { path.append($0) }.farHide(r, client).rowSwipes(r, client).dataRow(BackplaneDesign.background) }
+        else { DataSectionThread(r: r, showProject: true, faded: faded, sectionId: sectionId, onOpenProject: openProj) { path.append($0) }.farHide(r, client).rowSwipes(r, client).modifier(openRow(r.nav, BackplaneDesign.background)) }
     }
     @ViewBuilder private var allClear: some View {
+        if dense || (role == .sidebar && !typeSize.isAccessibilitySize) {
+            // (the projects it would lead to are right under it, Bub is in the head)
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark").font(.system(size: 12, weight: .bold)).foregroundStyle(BackplaneDesign.ok)
+                Text(Tr.t("All clear")).dui(14, weight: .medium).foregroundStyle(BackplaneDesign.dim)
+            }.padding(.horizontal, 12).frame(maxWidth: .infinity, minHeight: 40, alignment: .leading).dataRow(BackplaneDesign.background)
+                .accessibilityElement(children: .combine).accessibilityIdentifier("data.inbox.clear")
+        } else {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Image(systemName: "checkmark").font(.system(size: 14, weight: .bold)).foregroundStyle(BackplaneDesign.ok)
@@ -887,6 +1066,7 @@ struct DataThreadsView: View {
                 Button(Tr.t("Open Projects")) { jumpToPane("projects") }.buttonStyle(DButton()).accessibilityIdentifier("data.inbox.bench")
             }.padding(.top, 4)
         }.padding(.horizontal, 14).padding(.vertical, 14).frame(maxWidth: .infinity, alignment: .leading).dataRow(BackplaneDesign.background).accessibilityIdentifier("data.inbox.clear")
+        }
     }
     /// Crew pane rows: Bub, the bots and the rooms, then old chats with no project.
     @ViewBuilder private var crewPaneRows: some View {
@@ -903,7 +1083,7 @@ struct DataThreadsView: View {
             .dataRow(BackplaneDesign.background)
             .accessibilityIdentifier("crew.empty")
         } else {
-            bubRows
+            if !(role == .sidebar && sidebarHasBub) { bubRows }
             crewRows
             historyRows
         }
@@ -917,8 +1097,13 @@ struct DataThreadsView: View {
             ForEach(s.rows) { r in
                 projectRow(r, faded: s.id == "quiet" || s.id == "archived", tall: s.id == "pinned" || s.id == "active")
                 // its live swarms (the client's own rows, feature swarm), above its threads; their members have no rows
-                if client.has("swarm") && !r.folded { ForEach(Swarm.listed(client.swarms, project: r.id).filter { x in !(client.sections.first { $0.id == "needs" }?.rows.contains { $0.swarmRoom == x.id } ?? false) }) { x in DataSwarmRow(row: x) { path.append(DSwarmRoute(id: x.id, name: x.name)) }.dataRow(BackplaneDesign.background) } }
-                ForEach(r.threads) { t in DataSectionThread(r: t, indent: 36) { path.append($0) }.farHide(t, client).rowSwipes(t, client).dataRow(BackplaneDesign.background) }
+                if client.has("swarm") && !r.folded { ForEach(Swarm.listed(client.swarms, project: r.id).filter { x in !(client.sections.first { $0.id == "needs" }?.rows.contains { $0.swarmRoom == x.id } ?? false) }) { x in DataSwarmRow(row: x) { path.append(DSwarmRoute(id: x.id, name: x.name)) }.modifier(openRow(x.id, BackplaneDesign.background)) } }
+                // its plain rooms, as its swarms: gone while it is folded
+                ForEach(r.shownRooms) { x in
+                    DataRoomRow(room: x, indent: threadIndent) { path.append(x) }.modifier(openRow(x.id, BackplaneDesign.background))
+                        .contextMenu { if x.delete { Button(Tr.t("Delete room"), systemImage: "trash", role: .destructive) { roomDelete = x } } }
+                }
+                ForEach(r.threads) { t in DataSectionThread(r: t, indent: threadIndent) { path.append($0) }.farHide(t, client).rowSwipes(t, client).modifier(openRow(t.nav, BackplaneDesign.background)) }
                 folderRows(r)
                 if !r.folded && (r.doneCount > 0 || r.doneOpen) && !r.doneToggle.isEmpty {
                     Button { client.toggleSection(r.doneToggle) } label: {
@@ -926,10 +1111,10 @@ struct DataThreadsView: View {
                             Image(systemName: r.doneOpen ? "chevron.down" : "chevron.right").font(.system(size: 10)).foregroundStyle(BackplaneDesign.faint)
                             Text(Tr.gpui_sections_done(n: r.doneCount)).dmono(11).foregroundStyle(BackplaneDesign.faint)
                             Spacer(minLength: 0)
-                        }.padding(.leading, 36).padding(.trailing, 12).frame(minHeight: 30).contentShape(Rectangle())
+                        }.padding(.leading, threadIndent).padding(.trailing, 12).frame(minHeight: 44).contentShape(Rectangle())
                     }.buttonStyle(.plain).dataRow(BackplaneDesign.background).accessibilityIdentifier("data.section.done." + r.key)
                     if r.doneOpen {
-                        ForEach(r.done) { t in DataSectionThread(r: t, indent: 36) { path.append($0) }.farHide(t, client).rowSwipes(t, client).dataRow(BackplaneDesign.background) }
+                        ForEach(r.done) { t in DataSectionThread(r: t, indent: threadIndent) { path.append($0) }.farHide(t, client).rowSwipes(t, client).modifier(openRow(t.nav, BackplaneDesign.background)) }
                     }
                 }
             }
@@ -946,15 +1131,15 @@ struct DataThreadsView: View {
                     Text(streamed(f.title)).dui(13).foregroundStyle(BackplaneDesign.dim).lineLimit(1)
                     if f.count > 0 { Text(verbatim: "\(f.count)").dmono(11).foregroundStyle(BackplaneDesign.faint) }
                     Spacer(minLength: 0)
-                }.padding(.leading, 36).padding(.trailing, 12).frame(minHeight: 36).contentShape(Rectangle())
+                }.padding(.leading, threadIndent).padding(.trailing, 12).frame(minHeight: 44).contentShape(Rectangle())
             }.buttonStyle(.plain).dataRow(BackplaneDesign.background).accessibilityIdentifier("data.section.folder." + f.id)
-            ForEach(f.threads) { t in DataSectionThread(r: t, indent: 48, faded: t.faded) { path.append($0) }.farHide(t, client).rowSwipes(t, client).dataRow(BackplaneDesign.background) }
+            ForEach(f.threads) { t in DataSectionThread(r: t, indent: threadIndent + 12, faded: t.faded) { path.append($0) }.farHide(t, client).rowSwipes(t, client).modifier(openRow(t.nav, BackplaneDesign.background)) }
         }
     }
     /// A project row of the Bench (and of the Inbox's Jump back in): a press opens its page, a long press its menu.
     private func projectRow(_ r: DSecRow, faded: Bool = false, tall: Bool = false) -> some View {
         Button { path.append(DProjectRoute(key: r.key, title: r.title)) } label: { DataSectionProject(r: r, faded: faded, tall: tall) { Task { await client.rowAct(r.fold, r.key) } } }
-            .buttonStyle(.plain).dataRow(BackplaneDesign.background).accessibilityIdentifier("data.section.project." + r.key)
+            .buttonStyle(.plain).modifier(openRow("@project:" + r.key, BackplaneDesign.background)).accessibilityIdentifier("data.section.project." + r.key)
             .swipeActions(edge: .leading, allowsFullSwipe: true) {
                 if r.settleReady && !r.settle.isEmpty {
                     Button { Task { await client.rowAct(r.settleAction.isEmpty ? "project-archive" : r.settleAction, r.settle) } } label: { Label(Tr.t("Make quiet"), systemImage: "checkmark") }.tint(BackplaneDesign.ok)
@@ -979,17 +1164,19 @@ struct DataThreadsView: View {
             }.padding(14).dataRow(BackplaneDesign.background)
         }
     }
+    /// Bub is a row of the sidebar's actions already; with nobody else in the crew he keeps his place there too, so the section is not empty.
+    private var sidebarHasBub: Bool { sectioned && bub != nil && (!client.rooms.isEmpty || client.bots.contains { !$0.uber && !$0.thread.isEmpty }) }
     @ViewBuilder private var bubRows: some View { ForEach(client.bots.filter { $0.uber && !$0.thread.isEmpty }) { b in botRow(b) } }
     @ViewBuilder private var awayRow: some View {
         if let away = client.presence != nil ? client.presence?.line() : client.home?.awayLine() {
             let prog = client.presence?.moveProgress ?? client.home?.moving?.progress
             // one contained row: the line, whole, and its × when the hub offers to put it away (a move that did not happen)
             VStack(alignment: .leading, spacing: 5) {
-                HStack(alignment: .top, spacing: 8) {
+                HStack(alignment: .center, spacing: 8) {
                     Text(away.text).dmono(11).foregroundStyle(away.isError ? BackplaneDesign.bad : BackplaneDesign.dim)
                         .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
                     if client.presence?.offers("dismiss") == true {
-                        Button { Task { await client.presenceAct("dismiss") } } label: { Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(BackplaneDesign.dim).frame(width: 28, height: 28) }
+                        Button { Task { await client.presenceAct("dismiss") } } label: { Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(BackplaneDesign.dim).frame(width: 44, height: 44).contentShape(Rectangle()) }
                             .buttonStyle(.plain).accessibilityLabel(Tr.k("presence.act.dismiss")).accessibilityIdentifier("data.home.away.dismiss")
                     }
                 }
@@ -1019,22 +1206,26 @@ struct DataThreadsView: View {
                 HStack(spacing: 8) {
                     Image(systemName: open ? "chevron.down" : "chevron.right").font(.system(size: 11)).foregroundStyle(BackplaneDesign.dim).frame(width: 14)
                     Text(Tr.t(ThreadGroups.historyTitle(client.history.count)).uppercased()).dmono(12).foregroundStyle(BackplaneDesign.dim).lineLimit(1); Spacer(minLength: 0)
-                }.padding(.leading, 10).frame(height: 44).contentShape(Rectangle())
+                }.padding(.leading, 10).frame(minHeight: 44).contentShape(Rectangle())
             }.buttonStyle(.plain).dataRow().accessibilityIdentifier("data.history")
             ForEach(ThreadGroups.history(live: client.history.live, rows: client.history.threads, open: open)) { threadRow($0) }
             if open && client.history.next != nil {
-                Button { Task { await client.loadHistory(more: true) } } label: { Text(Tr.t("More")).dmono(11).foregroundStyle(BackplaneDesign.faint).padding(.leading, 34).frame(height: 32) }
+                Button { Task { await client.loadHistory(more: true) } } label: { Text(Tr.t("More")).dmono(12).foregroundStyle(BackplaneDesign.dim).padding(.leading, 34).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle()) }
                     .buttonStyle(.plain).dataRow().accessibilityIdentifier("data.history.more")
             }
         }
     }
     @ViewBuilder private var crewRows: some View {
         let bots = client.bots.filter { !$0.uber && !$0.thread.isEmpty }
-        if !bots.isEmpty { DHeading(text: Tr.t("Bots")).padding(.leading, 12).padding(.top, 12).padding(.bottom, 4).dataRow(); ForEach(bots) { botRow($0) } }
-        if !client.rooms.isEmpty {
-            DHeading(text: Tr.t("Rooms")).padding(.leading, 12).padding(.top, 12).padding(.bottom, 4).dataRow()
-            ForEach(client.rooms) { r in
-                Button { path.append(r) } label: { sideRow("#", r.name, "", r.mark) }.buttonStyle(.plain).dataRow().accessibilityIdentifier("data.room." + r.id)
+        if !bots.isEmpty { DHeading(text: Tr.t("Bots")).padding(.leading, dense ? 12 : 16).padding(.top, dense ? 6 : 12).padding(.bottom, dense ? 2 : 4).dataRow(); ForEach(bots) { botRow($0) } }
+        let rooms = DRoom.crew(client.rooms)
+        if !rooms.isEmpty {
+            DHeading(text: Tr.t("Rooms")).padding(.leading, dense ? 12 : 16).padding(.top, dense ? 6 : 12).padding(.bottom, dense ? 2 : 4).dataRow()
+            ForEach(rooms) { r in
+                Button { path.append(r) } label: {
+                    // a room of a linked machine names its machine, as its threads do
+                    crewLine(name: r.name, status: "", machine: r.mark.map { dAway($0.short, $0.away) } ?? "") { Text(verbatim: "#").dmono(17, bold: true).foregroundStyle(BackplaneDesign.accent) }
+                }.buttonStyle(.plain).modifier(openRow(r.id, BackplaneDesign.panel)).accessibilityIdentifier("data.room." + r.id)
                     // Delete room (a long press on a room the hub offers it for): asked first, then `room.delete`
                     .contextMenu { if r.delete { Button(Tr.t("Delete room"), systemImage: "trash", role: .destructive) { roomDelete = r } } }
             }
@@ -1079,79 +1270,51 @@ struct DataThreadsView: View {
     }
     /// A bot's mood as the pill ranks it (Home.crewTopPlan): asks, works or neither.
     private func crewMood(_ b: DBot) -> String { botNeeds(b) ? "wait" : (botStatusInfo(b).tone == "run" ? "work" : "idle") }
-    /// The top bar's crew pill (matches the desktop's and the web's): Bub's cat, which hops while Bub needs the person (a press opens Bub), and
-    /// the switcher: the other bot that most wants looking at (whoever asks, then whoever works), "+n" for the rest and a chevron; a press
-    /// slides up every bot with its cat, name and status, New bot and the Crew tab.
+    /// The title bar's crew switcher: the word, how many bots there are, a red dot while one other than Bub asks, and a chevron; a press slides up
+    /// every bot with its cat, name and status. No faces here: Bub's is in the action bar, the others' in the sheet and the Crew pane.
     @ViewBuilder private var crewPill: some View {
         let bots = crewBots
         if !bots.isEmpty {
-            let uber = bots.first { $0.uber }
-            let others = bots.filter { !$0.uber }
-            let plan = Home.crewTopPlan(moods: others.map(crewMood), max: 1)
-            // a phone's pill: the other bot's face only while it asks (it hops), else how many others there are
-            let asking = plan.faces.filter { botNeeds(others[$0]) }
-            let count = others.count - asking.count
-            HStack(spacing: 0) {
-                // two presses in one view, not two Buttons: iOS 26 gives each toolbar Button a slot of its own and pushes the rest into "…"
-                if let b = uber {
-                    Group {
-                        if client.has("cats") { DBouncingBotCat(client: client, look: b.look, color: b.color, size: 28, bouncing: botNeeds(b)) } else { Text(verbatim: "@").dmono(16, bold: true).foregroundStyle(BackplaneDesign.accent) }
-                    }
-                    .padding(.horizontal, 4).frame(minHeight: 36).contentShape(Rectangle()).onTapGesture { path.append(b.thread) }
-                    .accessibilityElement(children: .ignore).accessibilityAddTraits(.isButton).accessibilityLabel(streamed(b.name)).accessibilityIdentifier("data.home.bub")
-                    .accessibilityAction { path.append(b.thread) }
+            let asks = Home.crewTopPlan(moods: bots.filter { !$0.uber }.map(crewMood), max: 0).hiddenAsks
+            Button { crewSheet = true } label: {
+                HStack(spacing: 5) {
+                    Text(Tr.t("Crew")).dui(14, weight: .medium).foregroundStyle(BackplaneDesign.text)
+                    Text(verbatim: "\(bots.count)").dmono(12, bold: true).foregroundStyle(BackplaneDesign.dim)
+                    if asks { Circle().fill(BackplaneDesign.bad).frame(width: 7, height: 7) }
+                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(BackplaneDesign.dim)
                 }
-                Group {
-                    HStack(spacing: 2) {
-                        ForEach(asking, id: \.self) { i in
-                            if client.has("cats") { DBouncingBotCat(client: client, look: others[i].look, color: others[i].color, size: 20, bouncing: true) }
-                        }
-                        if count > 0 { Text(verbatim: streamed(asking.isEmpty ? "\(count)" : "+\(count)")).dmono(11).foregroundStyle(plan.hiddenAsks ? BackplaneDesign.bad : BackplaneDesign.dim) }
-                        Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)).foregroundStyle(BackplaneDesign.dim)
-                    }.padding(.horizontal, 4).frame(minHeight: 36).contentShape(Rectangle())
-                }
-                .onTapGesture { crewSheet = true }
-                .accessibilityElement(children: .ignore).accessibilityAddTraits(.isButton).accessibilityLabel(Tr.t("Expand crew")).accessibilityIdentifier("data.crew.switch")
-                .accessibilityAction { crewSheet = true }
+                .lineLimit(1).fixedSize().dynamicTypeSize(...DynamicTypeSize.xxLarge)
+                .padding(.leading, 8).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
             }
+            .accessibilityLabel(Tr.t("Expand crew")).accessibilityValue(asks ? Tr.t("Needs you") : "").accessibilityIdentifier("data.crew.switch")
         }
     }
-    /// The crew switcher: every bot on a line of its own with its cat (hopping while it needs the person), its name and its status; New bot
-    /// and the Crew tab at its head.
+    /// The crew switcher: every bot on a line of its own, as in the Crew pane; New bot and the Crew pane at its head.
     private var crewSwitcher: some View {
         let bots = crewBots
         return VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Text("\(Tr.t("Crew").uppercased()) \(bots.count)").dmono(11, bold: true).foregroundStyle(BackplaneDesign.faint)
-                Spacer()
-                Button { crewAfter = { newThread = Home.chats }; crewSheet = false } label: {
-                    Label(Tr.t("New bot"), systemImage: "plus").dmono(12).foregroundStyle(BackplaneDesign.dim)
-                }.buttonStyle(.plain).accessibilityIdentifier("data.crew.switch.new")
-                Button { jumpToPane("crew"); crewSheet = false } label: {
-                    HStack(spacing: 3) { Text(Tr.t("Crew")).dmono(12); Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)) }.foregroundStyle(BackplaneDesign.dim)
-                }.buttonStyle(.plain).accessibilityIdentifier("data.crew.switch.tab")
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Text(Tr.t("Crew")).dui(20, weight: .semibold).foregroundStyle(BackplaneDesign.text)
+                    Text(verbatim: "\(bots.count)").dmono(13, bold: true).foregroundStyle(BackplaneDesign.dim)
+                }
+                HStack(spacing: 8) {
+                    Button { crewAfter = { newThread = Home.chats }; crewSheet = false } label: {
+                        Label(Tr.t("New bot"), systemImage: "plus").minimumScaleFactor(0.8).frame(maxWidth: .infinity)
+                    }.buttonStyle(DButton(primary: true)).accessibilityIdentifier("data.crew.switch.new")
+                    Button { jumpToPane("crew"); crewSheet = false } label: {
+                        Label(Tr.t("Crew"), systemImage: "list.bullet").minimumScaleFactor(0.8).frame(maxWidth: .infinity)
+                    }.buttonStyle(DButton()).accessibilityIdentifier("data.crew.switch.tab")
+                }
             }
-            .padding(.horizontal, 16).frame(height: 44)
-            Rectangle().fill(BackplaneDesign.line).frame(height: 1)
+            .padding(.horizontal, 16).padding(.top, 24).padding(.bottom, 12).frame(maxWidth: .infinity, alignment: .leading)
+            DLine()
             ScrollView {
                 VStack(spacing: 0) {
                     ForEach(bots) { b in
-                        let st = botStatusInfo(b)
-                        Button { crewAfter = { path.append(b.thread) }; crewSheet = false } label: {
-                            HStack(spacing: 10) {
-                                if client.has("cats") {
-                                    DBouncingBotCat(client: client, look: b.look, color: b.color, size: b.uber ? 30 : 26, bouncing: botNeeds(b))
-                                } else {
-                                    Text(verbatim: "@").dmono(14, bold: true).foregroundStyle(BackplaneDesign.accent)
-                                }
-                                Text(b.name).dui(15, weight: b.uber ? .semibold : .regular).foregroundStyle(BackplaneDesign.text).lineLimit(1)
-                                Spacer()
-                                Text(Tr.t(st.word)).dmono(12).foregroundStyle(botToneColor(st.tone)).lineLimit(1)
-                            }
-                            .padding(.horizontal, 16).frame(height: b.uber ? 50 : 44).contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("data.crew.switch.bot." + b.id)
+                        Button { crewAfter = { path.append(b.thread) }; crewSheet = false } label: { catRow(b) }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("data.crew.switch.bot." + b.id)
                     }
                 }
                 .padding(.vertical, 4)
@@ -1162,35 +1325,81 @@ struct DataThreadsView: View {
         .presentationDragIndicator(.visible)
     }
 
-    /// `mark`: a bot or room of a linked machine names its machine, as its threads do
-    private func catRow(_ b: DBot) -> some View {
+    /// A bot's row: its cat in a column every bot shares (Bub's is larger, the names still line up), the name on a line of its own and, under it,
+    /// the status and the machine. A long name or note never pushes the other off the row.
+    /// (a tap gesture, not a button: the row it sits in is one)
+    private func workFold(_ w: DBotWork) -> some View {
+        Image(systemName: w.folded ? "chevron.right" : "chevron.down").font(.system(size: 12, weight: .semibold)).foregroundStyle(BackplaneDesign.faint)
+            .frame(width: 44, height: 44).contentShape(Rectangle()).padding(.trailing, -16)
+            .highPriorityGesture(TapGesture().onEnded { Task { await client.rowAct("project-fold", w.key) } })
+            .accessibilityElement().accessibilityLabel(streamed(Tr.t(w.folded ? "Show" : "Hide"))).accessibilityAddTraits(.isButton).accessibilityIdentifier("data.bot.fold." + w.key)
+    }
+    /// `fold`: with the chevron over the threads it owns. Folded away, they still say that one asks, failed or works.
+    private func catRow(_ b: DBot, fold: Bool = false) -> some View {
         let st = botStatusInfo(b)
-        return HStack(spacing: 10) {
-            DBouncingBotCat(client: client, look: b.look, color: b.color, size: b.uber ? 36 : 26, bouncing: botNeeds(b))
-            Text(b.name).dui(15, weight: b.uber ? .semibold : .medium).foregroundStyle(BackplaneDesign.text).lineLimit(1); Spacer()
-            // a bot whose machine does not answer: the hub's word for it (asleep, unreachable) stands alone, with no second "away" beside the machine
-            if let m = b.mark { Text(dAway(m.short, m.away && b.note.isEmpty)).dmono(11).foregroundStyle(BackplaneDesign.faint) }
-            Text(Tr.t(st.word)).dui(12).foregroundStyle(botToneColor(st.tone))
-        }.padding(.horizontal, 14).padding(.vertical, 6).frame(minHeight: 46).contentShape(Rectangle())
+        let away = fold && b.work?.folded == true ? b.work : nil
+        let word = (away?.needs ?? 0) > 0 ? Tr.t("Needs you") : (away?.failed ?? 0) > 0 ? Tr.t("Failed") : (away?.running ?? 0) > 0 ? Tr.ios_sections_running(n: away?.running ?? 0) : Tr.t(st.word)
+        let color = (away?.needs ?? 0) + (away?.failed ?? 0) > 0 ? BackplaneDesign.bad : (away?.running ?? 0) > 0 ? BackplaneDesign.accent : st.tone == "dim" ? BackplaneDesign.dim : botToneColor(st.tone)
+        return crewLine(name: b.name, strong: b.uber, status: word, color: color, work: fold ? b.work : nil,
+                        // a bot whose machine does not answer: the hub's word for it (asleep, unreachable) stands alone, with no second "away" beside the machine
+                        machine: b.mark.map { dAway($0.short, $0.away && b.note.isEmpty) } ?? "") {
+            if client.has("cats") { DBouncingBotCat(client: client, look: b.look, color: b.color, size: b.uber ? 40 : 32, bouncing: botNeeds(b)) }
+            else { Text(verbatim: "@").dmono(17, bold: true).foregroundStyle(BackplaneDesign.accent) }
+        }
     }
-    private func sideRow(_ sigil: String, _ name: String, _ detail: String, _ mark: DMark? = nil) -> some View {
-        HStack(spacing: 10) {
-            Text(sigil).dmono(14, bold: true).foregroundStyle(BackplaneDesign.accent).frame(width: 26)
-            Text(name).dui(15, weight: .medium).foregroundStyle(BackplaneDesign.text).lineLimit(1); Spacer()
-            if let m = mark { Text(dAway(m.short, m.away && detail.isEmpty)).dmono(11).foregroundStyle(BackplaneDesign.faint) }
-            if !detail.isEmpty { Text(Tr.t(detail)).dui(12).foregroundStyle(BackplaneDesign.dim) }
-        }.padding(.horizontal, 14).frame(minHeight: 46).contentShape(Rectangle())
+    @ViewBuilder private func crewLine<Icon: View>(name: String, strong: Bool = false, status: String, color: Color = BackplaneDesign.dim, work: DBotWork? = nil, machine: String, @ViewBuilder icon: () -> Icon) -> some View {
+        if dense {
+            // one line: the name, then what it does. In the narrow sidebar a bot at rest has its name alone, for the eye
+            let rest = [status, machine].filter { !$0.isEmpty }.joined(separator: " · ")
+            HStack(spacing: 8) {
+                icon().scaleEffect(0.8).frame(width: 32, height: 40)
+                Text(name).dui(15, weight: strong ? .semibold : .medium).foregroundStyle(BackplaneDesign.text).lineLimit(1).truncationMode(.tail)
+                Spacer(minLength: 4)
+                if !rest.isEmpty, role != .sidebar || color != BackplaneDesign.dim {
+                    Text(rest).dui(12).foregroundStyle(color).lineLimit(1).truncationMode(.tail).layoutPriority(role == .sidebar ? 0 : 1)
+                }
+                if let work { workFold(work) }
+            }.padding(.horizontal, 12).frame(minHeight: 44).contentShape(Rectangle())
+                .accessibilityElement(children: .ignore).accessibilityLabel(streamed(name)).accessibilityValue(streamed(rest))
+        } else { HStack(spacing: 12) {
+            icon().frame(width: 44, height: 44)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name).dui(16, weight: strong ? .semibold : .medium).foregroundStyle(BackplaneDesign.text).lineLimit(typeSize.isAccessibilitySize ? 3 : 2).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                if !status.isEmpty || !machine.isEmpty {
+                    HStack(spacing: 6) {
+                        if !status.isEmpty { Text(status).dui(13).foregroundStyle(color).lineLimit(1).layoutPriority(1) }
+                        if !status.isEmpty && !machine.isEmpty { Text(verbatim: "·").dui(13).foregroundStyle(BackplaneDesign.faint) }
+                        if !machine.isEmpty { Text(machine).dmono(12).foregroundStyle(BackplaneDesign.dim).lineLimit(1) }
+                    }
+                }
+            }
+            Spacer(minLength: 0)
+            if let work { workFold(work) } else { Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold)).foregroundStyle(BackplaneDesign.faint) }
+        }.padding(.horizontal, 16).padding(.vertical, 6).frame(minHeight: 58).contentShape(Rectangle()) }
     }
-    private func botRow(_ b: DBot) -> some View {
+    /// A bot's row and, under it, the threads it owns: a project's thread rows, folded by the chevron at its end (the hub keeps the fold, as a project's).
+    @ViewBuilder private func botRow(_ b: DBot) -> some View {
+        botLine(b)
+        if let w = b.work {
+            let all = workAll.contains(b.id)
+            ForEach(w.shown(all: all)) { t in DataSectionThread(r: t, indent: dense ? 16 : 44, owned: true) { path.append($0) }.farHide(t, client).rowSwipes(t, client).modifier(openRow(t.nav, BackplaneDesign.background)) }
+            if w.more > 0 {
+                Button { if all { workAll.remove(b.id) } else { workAll.insert(b.id) } } label: {
+                    Text(all ? Tr.t("Show fewer") : Tr.web_bots_more(n: String(w.more))).dmono(11).foregroundStyle(BackplaneDesign.faint)
+                        .padding(.leading, dense ? 44 : 72).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+                }.buttonStyle(.plain).dataRow(BackplaneDesign.background).accessibilityIdentifier("data.bot.more." + b.id)
+            }
+        }
+    }
+    private func botLine(_ b: DBot) -> some View {
         Button { path.append(b.thread) } label: {
-            // feature cats: the bot's cat in place of its @ (the uberbot's larger, as the desktop's sidebar has it)
-            if client.has("cats") { catRow(b) } else { sideRow("@", b.name, !b.note.isEmpty ? b.note : Tr.k("bots.mood.sleep"), b.mark) }
-        }.buttonStyle(.plain).dataRow().accessibilityIdentifier("data.bot." + b.id)
+            catRow(b, fold: true)
+        }.buttonStyle(.plain).modifier(openRow(b.thread, BackplaneDesign.panel)).accessibilityIdentifier("data.bot." + b.id)
             // Delete bot (a long press on a bot the hub offers it for): asked first, then `bot.delete`
             .contextMenu { if b.delete { Button(Tr.t("Delete bot"), systemImage: "trash", role: .destructive) { botDelete = b } } }
     }
     private func projectHeader(_ p: DProject) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 0) {
             Button { toggle(p) } label: {
                 HStack(spacing: 8) {
                     Image(systemName: shut.contains(p.id) ? "chevron.right" : "chevron.down").font(.system(size: 11)).foregroundStyle(BackplaneDesign.dim).frame(width: 14)
@@ -1202,17 +1411,17 @@ struct DataThreadsView: View {
                     if !where_.isEmpty { Text(where_).dmono(11).foregroundStyle(BackplaneDesign.faint).lineLimit(1).accessibilityIdentifier("data.project.where." + p.id) }
                     if p.waiting > 0 { Text("\(p.waiting)").dmono(11, bold: true).foregroundStyle(BackplaneDesign.bad) }
                     Spacer(minLength: 0)
-                }.frame(height: 40).contentShape(Rectangle())
+                }.frame(minHeight: 44).contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityIdentifier("data.project." + p.id)
             if client.has("terms") {
-                Button { path.append(DTermsRoute(project: p.id)) } label: { Image(systemName: "terminal").font(.system(size: 13)).foregroundStyle(BackplaneDesign.dim).frame(width: 36, height: 40).contentShape(Rectangle()) }
+                Button { path.append(DTermsRoute(project: p.id)) } label: { Image(systemName: "terminal").font(.system(size: 13)).foregroundStyle(BackplaneDesign.dim).frame(width: 44, height: 44).contentShape(Rectangle()) }
                     .buttonStyle(.plain).accessibilityLabel(streamed(Tr.ios_project_terms(project: p.title))).accessibilityIdentifier("data.terms." + p.id)
             }
             if client.has("swarm") && p.mark == nil {
-                Button { newSwarm = p.id } label: { Image(systemName: "circle.hexagongrid").font(.system(size: 13)).foregroundStyle(BackplaneDesign.dim).frame(width: 36, height: 40).contentShape(Rectangle()) }
+                Button { newSwarm = p.id } label: { Image(systemName: "circle.hexagongrid").font(.system(size: 13)).foregroundStyle(BackplaneDesign.dim).frame(width: 44, height: 44).contentShape(Rectangle()) }
                     .buttonStyle(.plain).accessibilityLabel(streamed(Tr.ios_swarm_new_in(project: p.title))).accessibilityIdentifier("data.swarm.new." + p.id)
             }
-            Button { if p.newOn.count > 1 { pickNew = p } else { newThread = p.id } } label: { Image(systemName: "plus").font(.system(size: 14)).foregroundStyle(BackplaneDesign.dim).frame(width: 40, height: 40).contentShape(Rectangle()) }
+            Button { if p.newOn.count > 1 { pickNew = p } else { newThread = p.id } } label: { Image(systemName: "plus").font(.system(size: 14)).foregroundStyle(BackplaneDesign.dim).frame(width: 44, height: 44).contentShape(Rectangle()) }
                 .buttonStyle(.plain).accessibilityLabel(streamed(Tr.ios_project_newthread(project: p.title))).accessibilityIdentifier("data.thread.new." + p.id)
         }
         .padding(.leading, 10).padding(.trailing, 2).background(flash == p.id ? BackplaneDesign.accent.opacity(0.18) : Color.clear).id("project." + p.id).dataRow()
@@ -1227,7 +1436,7 @@ struct DataThreadsView: View {
             if on { treeOpen.remove(t.id) } else { treeOpen.insert(t.id) }
             UserDefaults.standard.set(Array(treeOpen), forKey: "data.tree.open")
         } }
-            .buttonStyle(.plain).dataRow()
+            .buttonStyle(.plain).modifier(openRow(t.id, BackplaneDesign.panel))
             .contextMenu { if client.has("actions") { DataThreadActions(client: client, thread: t, renaming: $renaming, deleting: $deleting) } }
             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                 if client.has("actions") {
@@ -1316,7 +1525,7 @@ struct DataThreadRow: View {
                 Group {
                     if kids > 0 {
                         Image(systemName: open ? "chevron.down" : "chevron.right").font(.system(size: 10)).foregroundStyle(BackplaneDesign.faint)
-                            .frame(width: 22, height: 22).contentShape(Rectangle()).highPriorityGesture(TapGesture().onEnded { toggle() })
+                            .frame(width: 22, height: 22).contentShape(Rectangle().inset(by: -11)).highPriorityGesture(TapGesture().onEnded { toggle() })
                             .accessibilityLabel(streamed(open ? Tr.ios_kids_hide(n: kids) : Tr.ios_kids_show(n: kids))).accessibilityAddTraits(.isButton).accessibilityIdentifier("data.thread.kids." + thread.id)
                     } else { Color.clear.frame(width: 22, height: 22) }
                 }.padding(.top, -2)
@@ -1326,9 +1535,9 @@ struct DataThreadRow: View {
                 HStack(spacing: 6) {
                     if thread.pinned { Image(systemName: "pin.fill").font(.system(size: 9)).foregroundStyle(BackplaneDesign.accent) }
                     if !thread.provider.isEmpty { ProviderMark(provider: thread.provider, size: 12) }
-                    Text(thread.title.isEmpty ? Tr.t("New thread") : thread.title).dmono(13).foregroundStyle(BackplaneDesign.text).lineLimit(1)
+                    Text(thread.title.isEmpty ? Tr.t("New thread") : thread.title).dui(15, weight: .medium).foregroundStyle(BackplaneDesign.text).lineLimit(2).multilineTextAlignment(.leading)
                 }
-                if !thread.preview.isEmpty { Text(thread.preview.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")).dmono(11).foregroundStyle(BackplaneDesign.faint).lineLimit(1) }
+                if !thread.preview.isEmpty { Text(thread.preview.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")).dui(13).foregroundStyle(BackplaneDesign.dim).lineLimit(1) }
             }
             Spacer(minLength: 0)
             if kids > 0 && !open { Text("\(kids)").dmono(11).foregroundStyle(BackplaneDesign.faint) }
@@ -1337,7 +1546,7 @@ struct DataThreadRow: View {
             if let m = thread.mark { Text(dAway(m.short, m.away)).dmono(11).foregroundStyle(BackplaneDesign.faint).accessibilityIdentifier("data.thread.mark." + thread.id) }
             Text(dAgo(thread.updatedAt)).dmono(11).foregroundStyle(BackplaneDesign.faint)
         }
-        .padding(.leading, 4 + 16 * CGFloat(min(depth, 4))).padding(.trailing, 12).padding(.vertical, 8).opacity(thread.mark?.away == true ? 0.5 : thread.settled ? 0.55 : 1).contentShape(Rectangle())
+        .padding(.leading, 4 + 16 * CGFloat(min(depth, 4))).padding(.trailing, 12).padding(.vertical, 8).frame(minHeight: 44).opacity(thread.mark?.away == true ? 0.5 : thread.settled ? 0.55 : 1).contentShape(Rectangle())
     }
 }
 
@@ -1346,6 +1555,7 @@ struct DataThreadRow: View {
 struct DataNewProjectSheet: View {
     let client: DataClient
     @Environment(\.dismiss) private var dismiss
+    @State private var folderRead = FolderRead()
     @State private var dirs: DDirs?
     @State private var path = ""
     @State private var error = ""
@@ -1373,7 +1583,7 @@ struct DataNewProjectSheet: View {
                     }
                 }.dflat()
             }
-            .task { await go(nil) }
+            .task { if dirs == nil && path.isEmpty { await go(nil) } }
             // `/project <address>`: open on Clone from git with that repository and the message after it
             .onAppear { if let c = client.pendingClone { client.pendingClone = nil; cloning = true; clone.repoText = c.repo; clone.text = c.text } }
         }.dataSheet()
@@ -1389,7 +1599,7 @@ struct DataNewProjectSheet: View {
     }
     private var folder: some View {
         VStack(alignment: .leading, spacing: 0) {
-            TextField(Tr.t("Folder on the hub's computer"), text: $path).dmono(13).textInputAutocapitalization(.never).autocorrectionDisabled()
+            TextField(Tr.t("Folder on the hub's computer"), text: Binding(get: { path }, set: { path = $0; folderRead.edited = true })).dmono(13).textInputAutocapitalization(.never).autocorrectionDisabled()
                 .padding(.horizontal, 10).frame(height: 40).dbox().padding(12).accessibilityIdentifier("data.project.path")
             if !error.isEmpty { Text(Tr.t(error)).dmono(12).foregroundStyle(BackplaneDesign.bad).padding(.horizontal, 12).padding(.bottom, 8) }
             DLine()
@@ -1402,7 +1612,16 @@ struct DataNewProjectSheet: View {
         }
     }
     private func go(_ p: String?) async {
-        do { let d = try await client.dirs(p); dirs = d; path = d.path; error = "" } catch { self.error = error.localizedDescription }
+        let request = folderRead.begin()
+        do {
+            let d = try await client.dirs(p)
+            guard !Task.isCancelled, folderRead.accepts(request) else { return }
+            dirs = d; error = ""
+            if folderRead.fillsPath(request) { path = d.path }
+        } catch {
+            guard !Task.isCancelled, folderRead.accepts(request) else { return }
+            self.error = error.localizedDescription
+        }
     }
     private func add() async {
         busy = true; defer { busy = false }
@@ -1422,6 +1641,7 @@ struct DataNewThreadSheet: View {
     @State private var busy = false
     @State private var choice = DNewThreadChoice()
     @State private var chip = ""
+    @State private var approval = "" // the approval level it starts with, the hub's word
     @State private var picking = false
     // a thread can start with pictures or videos, as a reply carries them: Attach (a photo/video, or one taken now) and Draw, sent with the first message
     @State private var pending: [Data] = []
@@ -1519,6 +1739,10 @@ struct DataNewThreadSheet: View {
                 .disabled(!client.canSendImages || pending.count >= 4).accessibilityLabel(Tr.t("Draw")).accessibilityIdentifier("data.thread.new.draw")
                 startButton
             }
+            if !approval.isEmpty {
+                Button { picking = true } label: { Text(Tr.native_thread_permissions_current(mode: Tr.t(approval))).dmono(11).foregroundStyle(BackplaneDesign.faint).lineLimit(1) }
+                    .buttonStyle(.plain).accessibilityIdentifier("data.thread.new.approval")
+            }
             Spacer(minLength: 0)
         }
         .padding(14).background(BackplaneDesign.panel)
@@ -1544,7 +1768,7 @@ struct DataNewThreadSheet: View {
                 if !raw.isEmpty { add(raw) }
             }
         }
-        .task(id: choice) { if client.has("picker") { chip = (try? await client.picker(thread: nil, choice))?.chip ?? chip } }
+        .task(id: choice) { if client.has("picker"), let p = try? await client.picker(thread: nil, choice) { chip = p.chip; approval = p.approval } }
         .onChange(of: client.conn) { _, c in error = BoxDraft.still(error, online: c == .online) }
     }
     private var waitLine: some View {
@@ -1570,17 +1794,19 @@ struct DataNewThreadSheet: View {
     }
     private func start() async {
         error = ""
+        guard !starting else { return }
         if pendingVideos.isEmpty { return client.start(box, project: runTo, choice: choice, images: pending) }
         // videos go up from this sheet, so this one does not wait
         client.takeBack(box); busy = true; defer { busy = false }
-        let text = text
+        let text = text, hub = client.usingKey, movies = pendingVideos
         do {
             let t = try await client.createThread(project: runTo, text: "", choice: choice, images: [], box: box)
-            var uploaded: [DAttachedFile] = []
-            for u in pendingVideos {
-                defer { try? FileManager.default.removeItem(at: u) }
-                uploaded.append(try await client.attachFile(t.id, url: u))
-            }
+            let uploaded = try await BoxDraft.uploadVideos(movies) { u in
+                guard hub == client.usingKey, movies == pendingVideos else { throw DError(code: "upload", message: Tr.k("upload.failed")) }
+                let file = try await client.attachFile(t.id, url: u)
+                guard hub == client.usingKey, movies == pendingVideos else { throw DError(code: "upload", message: Tr.k("upload.failed")) }
+                return file
+            } remove: { try? FileManager.default.removeItem(at: $0) }
             pendingVideos = []
             client.send(t.id, text, images: pending, files: uploaded)
             client.boxSent(box, text)
@@ -1608,6 +1834,11 @@ struct DataNewThreadSheet: View {
     func capture() { guard latest.allowsPrependCapture else { return }; probe?.capture() }
     /// The end is where the list is going (ThreadScrollLogic.settled): set with each scroll of ours to it, dropped when the reader or we go elsewhere.
     var endWanted = true
+    private var reading: ThreadScrollLogic.ReadingAnchor?
+    var reflowing: Bool {
+        guard let reading, let s = probe?.scroller else { return false }
+        return abs(reading.width - s.readableWidth) >= 0.5
+    }
     /// Sent with each scroll of ours to the end. It may move nothing (a word more on the last line), and then only this has the list settle.
     let wants = PassthroughSubject<Void, Never>()
     func wantEnd() {
@@ -1620,20 +1851,34 @@ struct DataNewThreadSheet: View {
     private(set) var latest = ThreadScrollLogic.LatestJump()
     var latestPending: Bool { latest.pending }
     var isDecelerating: Bool { probe?.scroller?.isDecelerating ?? false }
-    func jumpToLatest(fallback: () -> Void) {
+    func jumpToLatest(fallback: () -> Void) -> Bool {
+        reading = nil
         probe?.cancelCapture()
+        latest.begin()
+        endWanted = true
+        defer { wants.send() }
         if let s = probe?.scroller {
-            if latest.begin(touching: s.isTracking || s.isDragging) {
+            #if DEBUG && targetEnvironment(simulator)
+            let flinging = s.isDecelerating
+            defer {
+                if flinging && !s.isDecelerating && abs(s.contentOffset.y + s.bounds.height - s.adjustedContentInset.bottom - s.contentSize.height) <= 1 {
+                    DataClient.shared.gateInterrupted = true
+                }
+            }
+            #endif
+            return ThreadScrollLogic.LatestJump.interrupt(touching: s.isTracking || s.isDragging, cancelPan: {
+                // Stop the current recognizer, including its eventual fling.
+                // Re-enable immediately so the very next drag can take over.
+                let pan = s.panGestureRecognizer
+                if pan.isEnabled { pan.isEnabled = false; pan.isEnabled = true }
+            }, stop: {
                 if #available(iOS 17.4, *) { s.stopScrollingAndZooming() }
                 else { s.setContentOffset(s.contentOffset, animated: false) }
-                _ = moveToLatest(s)
-            }
-        } else {
-            _ = latest.begin(touching: false)
-            var tx = Transaction(); tx.disablesAnimations = true
-            withTransaction(tx) { fallback() }
+            }, move: { moveToLatest(s) })
         }
-        wants.send()
+        var tx = Transaction(); tx.disablesAnimations = true
+        withTransaction(tx) { fallback() }
+        return false
     }
     private func moveToLatest(_ s: UIScrollView) -> Bool? {
         ThreadScrollLogic.jumpToLatest(contentHeight: s.contentSize.height, viewportHeight: s.bounds.height,
@@ -1647,14 +1892,18 @@ struct DataNewThreadSheet: View {
     /// A finger touched a row, or a run was opened or shut (VoiceOver does so without one): what they look at is what that opened, and if it leaves the
     /// end below, so do they, before a reply's next words.
     private(set) var touchedAt: TimeInterval = 0
-    func touched() { touchedAt = ProcessInfo.processInfo.systemUptime; opening = false }
+    func touched(began: Bool = false) {
+        if began { latest.touchBegan() }
+        touchedAt = ProcessInfo.processInfo.systemUptime
+        opening = false
+    }
     /// A thread is being opened at its end. The list goes to its end before the title bar and the home bar are known; when they come it is moved off it
     /// by their height, and would show so until the rest of what the phone has of the thread is in the list, a frame or a few later (the hub and the
     /// line have no part in it). That ends this, and so does any scroll that is not ours to the end, and a second in any case.
     var opening = false { didSet { if opening { openedAt = ProcessInfo.processInfo.systemUptime } } }
     private var openedAt: TimeInterval = 0
     /// The list goes elsewhere than to its end, by its reader's doing or ours.
-    func leaveEnd() { latest.cancel(); endWanted = false; opening = false }
+    func leaveEnd() { reading = nil; latest.cancel(); endWanted = false; opening = false }
     /// In the layout pass that brings the bars, before anything is drawn.
     func holdEnd() {
         guard opening else { return }
@@ -1668,6 +1917,18 @@ struct DataNewThreadSheet: View {
         guard #available(iOS 17.4, *) else { return false }
         return probe?.scroller?.isScrollAnimating ?? false
     }
+    /// Only measure once the reader stops. DRowMark already tracks thread rows for history loads.
+    private func rememberRow(in s: UIScrollView) {
+        let top = s.bounds.minY + s.adjustedContentInset.top
+        let bottom = s.bounds.maxY - s.adjustedContentInset.bottom
+        reading = nil
+        for case let (id as NSString, view as UIView) in marks.dictionaryRepresentation() where view.window != nil {
+            let row = view.convert(view.bounds, to: s)
+            guard row.maxY > top, row.minY < bottom, row.minY < (reading?.row.minY ?? .infinity) else { continue }
+            reading = .init(id: id as String, width: s.readableWidth, row: row, visibleTop: top)
+        }
+    }
+
     /// Puts the list where it belongs, and answers whether its reader is at the end; nil while a finger or a fling has it.
     func settle(atEnd: Bool) -> (atEnd: Bool, latestFailed: Bool)? {
         guard let s = probe?.scroller else { return nil }
@@ -1692,11 +1953,21 @@ struct DataNewThreadSheet: View {
                 return (false, true)
             }
         }
-        guard ready else { return nil }
+        guard ready, s.readableWidth > 0, s.bounds.height > 0 else { return nil }
+        if !atEnd, let reading, let view = marks.object(forKey: reading.id as NSString), view.window != nil {
+            let inset = s.adjustedContentInset
+            let end = ThreadScrollLogic.maxOffset(contentHeight: s.contentSize.height, viewportHeight: s.bounds.height,
+                                                   topInset: inset.top, bottomInset: inset.bottom)
+            if let y = reading.offset(after: view.convert(view.bounds, to: s), width: s.readableWidth,
+                                      topInset: inset.top, end: end), abs(y - s.bounds.minY) > 0.5 {
+                s.bounds.origin.y = y
+            }
+        }
         let to = ThreadScrollLogic.settled(offset: s.contentOffset.y, contentHeight: s.contentSize.height, viewportHeight: s.bounds.height,
                                            topInset: s.adjustedContentInset.top, bottomInset: s.adjustedContentInset.bottom, atEnd: atEnd, wanted: endWanted)
         endWanted = false
         if let y = to.offset { s.bounds.origin.y = y }
+        if to.atEnd { reading = nil } else { rememberRow(in: s) }
         return (to.atEnd, false)
     }
     /// iOS 17 only: SwiftUI reports no scroll geometry there, so the probe reads it from the scroll view.
@@ -1705,11 +1976,15 @@ struct DataNewThreadSheet: View {
     let motion = PassthroughSubject<Bool, Never>()
 }
 
+private extension UIScrollView {
+    var readableWidth: CGFloat { bounds.width - adjustedContentInset.left - adjustedContentInset.right }
+}
+
 struct DScrollSample {
-    let offsetY, topInset, contentHeight, viewportHeight, visibleMaxY: Double
+    let offsetY, topInset, contentHeight, viewportHeight, viewportWidth, visibleMaxY: Double
     @MainActor init(_ s: UIScrollView) {
         offsetY = s.contentOffset.y; topInset = s.adjustedContentInset.top; contentHeight = s.contentSize.height
-        viewportHeight = s.bounds.height; visibleMaxY = s.contentOffset.y + s.bounds.height - s.adjustedContentInset.bottom
+        viewportWidth = s.readableWidth; viewportHeight = s.bounds.height; visibleMaxY = s.contentOffset.y + s.bounds.height - s.adjustedContentInset.bottom
     }
 }
 
@@ -1741,11 +2016,11 @@ enum DScrollCompat {
 
 /// Notes each touch on the list and takes no part in it: it recognizes nothing, and neither stops nor waits for another.
 private final class DTouchNote: UIGestureRecognizer {
-    var note: () -> Void = {}
+    var note: (Bool) -> Void = { _ in }
     override func canPrevent(_: UIGestureRecognizer) -> Bool { false }
     override func canBePrevented(by _: UIGestureRecognizer) -> Bool { false }
-    override func touchesBegan(_: Set<UITouch>, with _: UIEvent) { note() }
-    override func touchesEnded(_: Set<UITouch>, with _: UIEvent) { note(); state = .failed }
+    override func touchesBegan(_: Set<UITouch>, with _: UIEvent) { note(true) }
+    override func touchesEnded(_: Set<UITouch>, with _: UIEvent) { note(false); state = .failed }
     override func touchesCancelled(_: Set<UITouch>, with _: UIEvent) { state = .failed }
 }
 
@@ -1776,7 +2051,7 @@ struct DPrependProbe: UIViewRepresentable {
         }
         private lazy var touches: DTouchNote = {
             let t = DTouchNote(); t.cancelsTouchesInView = false; t.delaysTouchesEnded = false
-            t.note = { [weak self] in self?.position?.touched() }
+            t.note = { [weak self] began in self?.position?.touched(began: began) }
             return t
         }()
         // iOS 17: one sample a run loop, after layout, never from inside it
@@ -1954,6 +2229,8 @@ struct DStick: ViewModifier {
     private func moved(end: Bool) {
         guard !suppressAtEndUpdates, position?.latest.blocksPassiveUpdates != true, end != atEnd else { return }
         if let position {
+            // A shorter layout can temporarily clamp the old offset to the bottom.
+            if end && position.reflowing { return }
             let now = ProcessInfo.processInfo.systemUptime
             guard end ? now - movedAt > 0.1 : userScrolling || now - position.touchedAt < 0.5 else { return } // (at the end, but on the way up from it)
         }
@@ -1964,7 +2241,7 @@ struct DStick: ViewModifier {
         geom.visibleMinY = s.offsetY + s.topInset; geom.visibleMaxY = s.visibleMaxY
     }
     private func place(_ s: DScrollSample) -> ThreadScrollLogic.Place {
-        .init(offset: s.offsetY, height: s.contentHeight, viewport: s.viewportHeight, visible: s.visibleMaxY - s.offsetY - s.topInset)
+        .init(offset: s.offsetY, height: s.contentHeight, viewport: s.viewportHeight, visible: s.visibleMaxY - s.offsetY - s.topInset, width: s.viewportWidth)
     }
     private var legacyAtEnd: Bool {
         ThreadScrollLogic.isAtEnd(contentHeight: geom.contentHeight, visibleMaxY: geom.visibleMaxY, visibleHeight: geom.visibleHeight,
@@ -1992,6 +2269,9 @@ struct DStick: ViewModifier {
             content
                 .defaultScrollAnchor(initialAnchorBottom ? .bottom : .top)
                 .onScrollPhaseChange { oldPhase, newPhase in
+                    // SwiftUI can deliver a phase from the cancelled pan after the tap.
+                    if newPhase == .tracking || newPhase == .interacting, let position,
+                       position.latest.ignoreDragPhase(dragging: position.probe?.scroller?.isDragging == true) { return }
                     let active = newPhase == .tracking || newPhase == .interacting || newPhase == .decelerating
                     if userScrolling != active { userScrolling = active }
                     if newPhase == .tracking || newPhase == .interacting {
@@ -2036,7 +2316,8 @@ struct DStick: ViewModifier {
                 .onScrollGeometryChange(for: ThreadScrollLogic.Place?.self) { g in
                     guard !userScrolling, position != nil || DScrollCompat.fingerless else { return nil }
                     return .init(offset: g.contentOffset.y, height: g.contentSize.height, viewport: g.containerSize.height,
-                                 visible: g.containerSize.height - g.contentInsets.top - g.contentInsets.bottom)
+                                 visible: g.containerSize.height - g.contentInsets.top - g.contentInsets.bottom,
+                                 width: g.containerSize.width - g.contentInsets.leading - g.contentInsets.trailing)
                 } action: { _, now in
                     if let now { atRest(now) } else if userScrolling { taken() }
                 }
@@ -2058,7 +2339,7 @@ struct DStick: ViewModifier {
                     }
                 }
                 // the keyboard and the composer change the room and may leave both the offset and the rows as they are
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { _ in
+                .onGeometryChange(for: CGSize.self) { $0.size } action: { _ in
                     guard let position else { return }
                     DispatchQueue.main.async { if let s = position.sample() { position.samples.send(s) } }
                 }
@@ -2095,6 +2376,19 @@ private struct DataBtwCard: View {
     }
 }
 
+/// The × in a card's corner that puts it away for good. Its touch area is larger than the space it takes in the head's line.
+private struct DDismissX: View {
+    let label: String
+    let drop: () -> Void
+    var body: some View {
+        Button(action: drop) {
+            Image(systemName: "xmark").font(.system(size: 13, weight: .semibold)).foregroundStyle(BackplaneDesign.dim)
+                .frame(width: 44, height: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).padding(.vertical, -14).padding(.trailing, -14).accessibilityLabel(label)
+    }
+}
+
 /// The masked box of a chat: `/secret`, or an agent's request. The value is held here and leaves once, as `secret.set`; it is never a draft.
 private struct DataSecretBox: View {
     @Bindable var client: DataClient
@@ -2107,7 +2401,15 @@ private struct DataSecretBox: View {
     @State private var err = ""
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(name0.isEmpty ? Tr.t("A secret for this chat. Agents use it by name and never see the value.") : Tr.ios_secret_named(name: name0)).font(.footnote)
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(name0.isEmpty ? Tr.t("A secret for this chat. Agents use it by name and never see the value.") : Tr.ios_secret_named(name: name0)).font(.footnote)
+                Spacer(minLength: 4)
+                // an agent's request: × says no to it (its agent goes on without), Cancel only shuts the box
+                if let a = asked {
+                    DDismissX(label: Tr.t("Not needed")) { Task { await client.dismissSecret(thread, name: a.name); value = ""; shut() } }
+                        .accessibilityIdentifier("thread.secret.dismiss")
+                }
+            }
             if let p = asked?.purpose, !p.isEmpty { Text(p).font(.caption).foregroundStyle(.secondary) }
             if name0.isEmpty { TextField(Tr.t("Name"), text: $name).textFieldStyle(.roundedBorder).autocorrectionDisabled().textInputAutocapitalization(.never).accessibilityIdentifier("thread.secret.name") }
             SecureField(Tr.t("Paste the value"), text: $value).textFieldStyle(.roundedBorder).accessibilityIdentifier("thread.secret.value")
@@ -2118,7 +2420,6 @@ private struct DataSecretBox: View {
                         catch { err = (error as? DError)?.message ?? "The hub refused the secret" } }
                 }.disabled((name0.isEmpty && name.isEmpty) || value.isEmpty).accessibilityIdentifier("thread.secret.save")
                 Button(Tr.t("Cancel")) { value = ""; shut() }.accessibilityIdentifier("thread.secret.cancel")
-                if let a = asked { Button(Tr.t("Not needed")) { Task { await client.dismissSecret(thread, name: a.name); value = ""; shut() } } }
             }
         }
         .padding(12).background(BackplaneDesign.panel).accessibilityElement(children: .contain).accessibilityIdentifier("thread.secret")
@@ -2140,6 +2441,8 @@ struct DataThreadView: View {
     }
     @State private var choosingFile = false
     @State private var uploading = ""
+    @State private var photoPress: PhotoBatch.Press?
+    private var photos: PhotoBatch { client.photoBatches[id] ?? PhotoBatch() }
     @State private var picked: [PhotosPickerItem] = []
     @State private var photoLibrary = false
     @State private var camera = false
@@ -2148,7 +2451,7 @@ struct DataThreadView: View {
     // the masked box: a name ("" for a new one) while open; the value stays in the box until Save
     @State private var box: String?
     // /project's folder that holds something: Add existing adds it as it is
-    @State private var existing: String?
+    @State private var existing: (dir: String, command: String)?
     @State private var renaming: DThread?
     @State private var deleting: DThread?
     @State private var modelSheet = false
@@ -2182,7 +2485,25 @@ struct DataThreadView: View {
     @State private var findAt: Int?        // the current match in findRes.matches (ThreadFind)
     @FocusState private var findFocus: Bool
     @State private var openViewer = false
-    @State private var designSession = DesignSession()
+    @State private var ownSession = DesignSession()
+    @State private var viewerMoves = false
+    @Environment(DuoDeck.self) private var deck: DuoDeck?
+    @Environment(\.duoDense) private var duoDense
+    @Environment(\.dynamicTypeSize) private var denseType
+    private var dense: Bool { duoDense && !denseType.isAccessibilitySize }
+    @State private var room = ComposerShape.Room.medium
+    /// The software keyboard is up, whichever field has it.
+    @State private var typing = false
+    @Environment(\.barEdge) private var barEdge
+    private var shape: ComposerShape { ComposerShape(room: room, typing: typing, dense: dense) }
+    /// The system's bar stands at the side, where it costs no height: Back, the viewer and the thread's menu are in it, and only the title is on the page.
+    private var barAtSide: Bool { barEdge != nil }
+    /// The page draws its own head: none while typing on a screen held on its side, where the keyboard leaves about 300 pt to read in.
+    private var ownBar: Bool { dense && !barAtSide && !(typing && deck?.landscape == true) }
+    private var ownTitle: Bool { barAtSide && !(typing && deck?.landscape == true) }
+    private var designSession: DesignSession { deck?.session(id) ?? ownSession }
+    /// The viewer: beside the conversation where there is room for both, else over it.
+    private func viewerPressed() { if let deck, deck.wide { deck.togglePane(id) } else { openViewer = true } }
     private let at: String?                // opened at this message (a search hit)
     private let onOpenProject: ((DProjectRoute) -> Void)?
     @State private var hintsDismissed = false
@@ -2194,12 +2515,10 @@ struct DataThreadView: View {
         guard !hintsDismissed, text.drop(while: { $0.isWhitespace }).first == "/", (mentionSelection?.length ?? 0) == 0 else { return "" }
         return "\(id)|\(mentionSelection?.location ?? text.utf16.count)|\(text)"
     }
-    private var currentMenu: CommandMenu? {
-        guard let completion, completion.0 == commandKey else { return nil }
-        return completion.1
-    }
+    /// The last answer stays up, not picked from, until the one for this text replaces it: the menu never goes away and comes back at each key.
+    private var currentMenu: CommandMenu? { commandKey.isEmpty ? nil : completion?.1 }
     private func pickCommand(_ index: Int) {
-        guard let (next, at) = currentMenu?.pick(text, index) else { return }
+        guard completion?.0 == commandKey, let (next, at) = currentMenu?.pick(text, index) else { return }
         text = next
         client.setDraft(id, next)
         mentionSelection = NSRange(location: at, length: 0)
@@ -2248,10 +2567,15 @@ struct DataThreadView: View {
     private var thread: DThread? { client.threads.first { $0.id == id } }
     private var projectRoute: DProjectRoute? {
         guard let t = thread else { return nil }
-        let projs = client.projects.map { ProjectBreadcrumbRef(id: $0.id, key: $0.key, title: $0.title) }
-        let secs = client.sections.filter { $0.kind == "projects" }.flatMap(\.rows).map { ProjectBreadcrumbRef(id: $0.id, key: $0.key.isEmpty ? $0.nav : $0.key, title: $0.title) }
-        guard let target = Home.projectBreadcrumb(projectId: t.project, history: t.history, projects: projs, sectionProjects: secs, hasSections: client.has("sections")) else { return nil }
-        return DProjectRoute(key: target.key, title: target.title)
+        return client.projectRoute(t.project, history: t.history)
+    }
+    /// What the line under the title leads up to: the bot whose own thread this is (its chat), else the project's page.
+    private var upTo: (title: String, label: String, open: () -> Void)? {
+        if let o = thread?.bot, !o.isEmpty, let b = client.bots.first(where: { $0.id == o && !$0.thread.isEmpty }) {
+            return (b.name, b.name, { client.linkTarget = DLinkTarget(kind: .thread, id: b.thread) })
+        }
+        guard let route = projectRoute, let openProj = onOpenProject else { return nil }
+        return (route.title, Tr.t("Open project home") + ": " + route.title, { openProj(route) })
     }
     /// Buy it: the hub makes the buy thread, which opens (as a link to it would)
     private func startBuy() {
@@ -2322,7 +2646,7 @@ struct DataThreadView: View {
             // (the main thread at 100% in LazySubviewPlacements, no view of ours re-run, the screen frozen). A page is 40 entries with
             // tool runs folded, so the rows are few; older pages come as the reader nears the top (DTopLoadObserver), never by a row appearing:
             // in a VStack every row appears at once, so an onAppear would pull the whole history.
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: dense ? 4 : 8) {
                 ForEach(rows) { r in
                     switch r {
                     case .entry(let e): DataEntryRow(client: client, thread: id, entry: e, goTo: { mark = $0; findGo = $0 }, reply: { client.startReply(id, $0) })
@@ -2335,7 +2659,7 @@ struct DataThreadView: View {
                 }
                 DThreadTail(client: client, thread: id, empty: list.isEmpty, working: thread?.state == "working", follow: follow)
             }
-            .padding(.horizontal, 14).padding(.top, 10)
+            .padding(.horizontal, dense ? 12 : 14).padding(.top, dense ? 6 : 10)
             .background(DPrependProbe(position: prependPosition))
         }
         // Stay ahead of a reader even if the next page adds only a folded row.
@@ -2473,21 +2797,30 @@ struct DataThreadView: View {
                 .onChange(of: openRuns) { _, now in splitRuns.formUnion(now); prependPosition.leaveEnd(); prependPosition.touched() }
                 // over the rows, not one of them: it comes and goes without moving what is being read
                 .overlay(alignment: .top) { DOlderNotice(client: client, thread: id, retry: { readEarlier(retry: true) }) }
-                .modifier(ChatDock(atEnd: atEnd, items: list, tag: "thread") {
+                .modifier(ChatDock(atEnd: atEnd, items: list, tag: "thread", floats: dense || typing) {
                     restoreTask?.cancel()
                     restoringAnchor = false
                     expandingInitialWindow = false
                     anchorEntryId = nil
                     findGo = nil
-                    prependPosition.jumpToLatest { proxy.scrollTo("end", anchor: .bottom) }
+                    if prependPosition.jumpToLatest(fallback: { proxy.scrollTo("end", anchor: .bottom) }) { atEnd = true }
                 })
         }
     }
 
-    private var threadContent: some View {
-        VStack(spacing: 0) {
+    // The screen in stages, each an AnyView on purpose: `some View` hands the whole screen's value, copied at every modifier, up through all of
+    // them. That took 0.9 MB of an iPhone's 1 MB main stack, and the app died as it opened a thread (the simulator gives 8 MB and hid it).
+    // Simulator builds get the phone's 1 MB too (OTHER_LDFLAGS), and scripts/mobile/ios-stack-check.sh opens a thread at launch on it.
+    private var threadContent: AnyView {
+        AnyView(VStack(spacing: 0) {
+            if ownBar { DuoBar(back: { dismiss() }) { threadTitle } tools: { threadTools } }
+            else if ownTitle {
+                HStack(spacing: 8) { threadTitle.frame(maxWidth: .infinity, alignment: .leading); DataSandboxBadge(client: client, thread: id, state: thread?.state ?? ""); if client.streamer { StreamerBadge(compact: true) } }
+                    .padding(.horizontal, 12).frame(minHeight: 44).background(BackplaneDesign.panel.ignoresSafeArea(edges: .top)).overlay(alignment: .bottom) { DLine() }
+            }
             if let m = thread?.mark { Text(dAway(Tr.ios_machine_on(machine: m.name), m.away)).dmono(11).foregroundStyle(BackplaneDesign.faint).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 3).accessibilityIdentifier("data.thread.machine") }
             if findOpen { findBar }
+            liveBanner
             if let thread, client.has("browser") {
                 BrowserEntry(client: client, thread: thread).id(thread.id + client.usingKey)
             }
@@ -2527,23 +2860,43 @@ struct DataThreadView: View {
             composer
                 .fixedSize(horizontal: false, vertical: true)
                 .layoutPriority(1)
-        }
+        })
     }
 
-    private var threadWithDraft: some View {
-        threadContent
+    /// Its agent edits a design and the viewer is not beside it: what it does, and a press that shows it at work
+    private var liveBanner: AnyView {
+        guard deck?.isOpen(id) != true, let step = client.agentLive.steps.first(where: { $0.thread == id && !$0.tab.isEmpty }) else { return AnyView(EmptyView()) }
+        return AnyView(AgentLiveBanner(step: step) { designSession.live = step; viewerPressed() })
+    }
+
+    private var threadWithDraft: AnyView {
+        AnyView(threadContent
         // Edit in the strip, or a refusal: the text is back in the draft
         // (the caret goes to its end; negative revs, so they never meet dictation's)
         .task(id: commandKey) {
             let key = commandKey
             guard !key.isEmpty else { completion = nil; return }
             let params: [String: Any] = ["thread": id, "text": text, "caret": mentionSelection?.location ?? text.utf16.count]
-            if let menu: CommandMenu = try? await client.call("composer.complete", params), !Task.isCancelled {
-                commandIndex = 0
-                completion = (key, menu)
-            }
+            let menu: CommandMenu? = try? await client.call("composer.complete", params)
+            guard !Task.isCancelled else { return }
+            if menu?.items != completion?.1.items { commandIndex = 0 }
+            completion = menu.map { (key, $0) }
         }
-        .onChange(of: text) { _, _ in hintsDismissed = false }
+        .onChange(of: text) { _, value in
+            hintsDismissed = false
+            if photoPress?.draft != value { photoPress = nil }
+        }
+        .onChange(of: photos) { finishPhotoPress() }
+        .task(id: photoPress) {
+            guard let press = photoPress else { return }
+            finishPhotoPress()
+            guard photoPress == press else { return }
+            try? await Task.sleep(for: .seconds(30))
+            guard !Task.isCancelled, photoPress == press else { return }
+            if !photos.busy { finishPhotoPress(); return }
+            if press.hub == client.usingKey && press.thread == id { client.expirePhotos(id) }
+            photoPress = nil
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in hintsDismissed = true }
         .onChange(of: mentionSelection) { _, _ in hintsDismissed = false }
         .onChange(of: client.draftBack) { _, b in if b.thread == id { text = client.drafts[id] ?? ""; caret = (text.utf16.count, -b.rev) } }
@@ -2571,15 +2924,16 @@ struct DataThreadView: View {
             for w in ask.split(separator: " ").map(String.init) { if !refs.contains(where: { $0.word == w }) { refKnown[w] = nil }; refAsked.insert(w) }
         }
         // what a hub said before it went away is asked again; the pills stay as they are until it answers
-        .onChange(of: client.conn) { _, c in if c == .online { refAsked = [] } }
+        .onChange(of: client.conn) { _, c in if c == .online { refAsked = [] } })
     }
 
-    private var threadWithUpdates: some View {
-        threadWithDraft
+    private var threadWithUpdates: AnyView {
+        AnyView(threadWithDraft
         .onChange(of: id) { oldId, newId in
             if oldId != newId {
                 openViewer = false
-                designSession = DesignSession()
+                ownSession = DesignSession(); deck?.resetSession(id)
+                photoPress = nil
                 client.closeThread(oldId)
                 text = client.drafts[newId] ?? ""
                 notice = ""
@@ -2601,47 +2955,63 @@ struct DataThreadView: View {
             DUsageSheet(
                 client: client,
                 thread: id,
+                memory: thread?.memory,
                 onSwitchModel: { usageOpen = false; modelSheet = true },
                 onCompact: { usageOpen = false; client.send(id, "/compact") }
             )
-        }
+        })
     }
 
     private var threadTitle: some View {
-        VStack(spacing: 1) {
+        VStack(alignment: dense || barAtSide ? .leading : .center, spacing: 1) {
             Text(thread?.title.isEmpty == false ? thread!.title : Tr.t("Thread"))
                 .dui(15, weight: .semibold).foregroundStyle(BackplaneDesign.text).lineLimit(1).minimumScaleFactor(client.streamer ? 0.85 : 1).allowsTightening(true).truncationMode(.tail)
             if let t = thread {
-                HStack(spacing: 5) {
-                    if let route = projectRoute, let openProj = onOpenProject {
-                        Button { openProj(route) } label: {
-                            HStack(spacing: 2) {
-                                Text(route.title).dui(11, weight: .medium).foregroundStyle(BackplaneDesign.accent).lineLimit(1).truncationMode(.tail)
-                                Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold)).foregroundStyle(BackplaneDesign.accent.opacity(0.75))
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(streamed(Tr.t("Open project home") + ": " + route.title))
-                        .accessibilityIdentifier("data.thread.project")
-                        Text("·").dui(11).foregroundStyle(BackplaneDesign.faint)
-                    }
-                    DStatusDot(thread: t, size: 6)
-                    Text(Tr.t(dStatusWord(t))).dui(11).foregroundStyle(BackplaneDesign.dim).lineLimit(1)
-                        .accessibilityIdentifier("data.thread.state")
-                    threadConnStatus
-                    if let pm = DPlanMode.effective(for: t), pm.isActive {
-                        Text("· " + planPhaseLabel(pm)).dui(11, weight: .medium).foregroundStyle(planModeTint(pm)).lineLimit(1)
-                            .accessibilityIdentifier("data.thread.planmode")
-                    }
+                // the whole line; else a shorter project name; else the state alone: half a screen never cuts every word to "…"
+                ViewThatFits(in: .horizontal) {
+                    if dense, room > .narrow { threadStatusLine(t, project: .infinity, model: true) }
+                    threadStatusLine(t, project: .infinity)
+                    threadStatusLine(t, project: 64)
+                    threadStatusLine(t, project: 0)
                 }
+            }
+        }
+    }
+    /// Under the title: the project (at least `project` wide, 0 without it), the state, the connection and the plan.
+    private func threadStatusLine(_ t: DThread, project: CGFloat, model: Bool = false) -> some View {
+        HStack(spacing: 5) {
+            if project > 0, let up = upTo {
+                Button(action: up.open) {
+                    HStack(spacing: 2) {
+                        Text(up.title).dui(11, weight: .medium).foregroundStyle(BackplaneDesign.accent).lineLimit(1).truncationMode(.tail)
+                            .frame(idealWidth: project.isFinite ? project : nil)
+                        Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold)).foregroundStyle(BackplaneDesign.accent.opacity(0.75))
+                    }.dTapArea(height: 14)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(streamed(up.label))
+                .accessibilityIdentifier("data.thread.project")
+                Text("·").dui(11).foregroundStyle(BackplaneDesign.faint)
+            }
+            DStatusDot(thread: t, size: 6)
+            Text(Tr.t(dStatusWord(t))).dui(11).foregroundStyle(BackplaneDesign.dim).lineLimit(1).layoutPriority(1)
+                .accessibilityIdentifier("data.thread.state")
+            threadConnStatus.layoutPriority(1)
+            if model, !chip.isEmpty { Text("· " + DThread.modelChip(chip)).dui(11).foregroundStyle(BackplaneDesign.dim).lineLimit(1) }
+            if let pm = DPlanMode.effective(for: t), pm.isActive {
+                Text("· " + planPhaseLabel(pm)).dui(11, weight: .medium).foregroundStyle(planModeTint(pm)).lineLimit(1)
+                    .accessibilityIdentifier("data.thread.planmode")
             }
         }
     }
 
     private var threadMenu: some View {
-        Menu {
+        Menu { threadMenuItems } label: { Image(systemName: "ellipsis").foregroundStyle(BackplaneDesign.dim).frame(width: 40, height: 44).contentShape(Rectangle()) }
+            .accessibilityLabel(Tr.t("Thread actions")).accessibilityIdentifier("data.thread.more")
+    }
+    @ViewBuilder private var threadMenuItems: some View {
             if client.has("viewers") {
-                Button(Tr.t("Viewer"), systemImage: "square.grid.2x2") { openViewer = true }.accessibilityIdentifier("data.thread.viewer")
+                Button(Tr.t("Viewer"), systemImage: "square.grid.2x2") { viewerPressed() }.accessibilityIdentifier("data.thread.viewer")
             }
             if client.has("termChat") {
                 let chatKey = ChatTerm.key(thread: id)
@@ -2662,61 +3032,91 @@ struct DataThreadView: View {
             if let t = thread, client.has("actions") {
                 DataThreadActions(client: client, thread: t, renaming: $renaming, deleting: $deleting)
             }
-        } label: { Image(systemName: "ellipsis").foregroundStyle(BackplaneDesign.dim) }
-            .accessibilityLabel(Tr.t("Thread actions")).accessibilityIdentifier("data.thread.more")
     }
 
-    private var threadNavigation: some View {
-        threadWithUpdates
+    /// Beside the conversation the button stays lit while the viewer is open: the same press puts it away.
+    private var viewerIcon: some View {
+        let on = deck?.isOpen(id) == true
+        let split = deck?.layout.fold == .horizontal ? "rectangle.split.1x2" : "rectangle.split.2x1"
+        return Image(systemName: deck?.wide == true ? split : "square.grid.2x2").font(.system(size: 16, weight: on ? .semibold : .regular))
+            .foregroundStyle(on ? BackplaneDesign.onAccent : BackplaneDesign.accent)
+            .frame(width: 36, height: 32).background(on ? BackplaneDesign.accent : .clear, in: RoundedRectangle(cornerRadius: DRadius.pill))
+            .frame(width: 40, height: 44).contentShape(Rectangle())
+    }
+
+    private var threadTools: some View {
+        HStack(spacing: 0) {
+            DataSandboxBadge(client: client, thread: id, state: thread?.state ?? "")
+            if let b = buy {
+                Button { startBuy() } label: {
+                    Image(systemName: "cart").font(.system(size: 16)).foregroundStyle(BackplaneDesign.accent).frame(width: 40, height: 44).contentShape(Rectangle())
+                }.disabled(buying).accessibilityLabel(streamed(Tr.t(b.label))).accessibilityIdentifier("data.thread.buy")
+            }
+            if client.has("viewers") && !client.streamer {
+                Button { viewerPressed() } label: { viewerIcon }.accessibilityLabel(Tr.t("Viewer")).accessibilityAddTraits(deck?.isOpen(id) == true ? .isSelected : []).accessibilityIdentifier("data.thread.design")
+            }
+            if client.streamer { StreamerBadge(compact: true) }
+            threadMenu
+        }.buttonStyle(.plain)
+    }
+
+    private var threadNavigation: AnyView {
+        AnyView(threadWithUpdates
         .background(BackplaneDesign.background)
-        .navigationBarTitleDisplayMode(.inline).navigationBarBackButtonHidden(true)
+        .navigationBarTitleDisplayMode(.inline).navigationBarBackButtonHidden(!barAtSide || BarLeading.first(deck))
         .toolbarBackground(BackplaneDesign.panel, for: .navigationBar).toolbarBackground(.visible, for: .navigationBar)
+        .toolbar(dense && !barAtSide ? .hidden : .visible, for: .navigationBar) // (dense: DuoBar at the head of threadContent)
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { n in
+            guard let frame = n.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
+            let up = ComposerShape.typing(keyboard: frame, screen: (n.object as? UIScreen ?? .main).bounds)
+            if typing != up { typing = up }
+        }
         // Run in terminal in this chat (a project's thread, a bot's chat, the uberbot's): its own shell (term.new {chat})
         .environment(\.runInTerminal, dRunIn(client, chat: ChatTerm.key(thread: id), title: thread?.title ?? ""))
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                Button { dismiss() } label: { Image(systemName: "chevron.left").foregroundStyle(BackplaneDesign.dim) }
-                    .accessibilityLabel(Tr.t("Back")).accessibilityIdentifier("data.back")
-            }.dflat()
-            ToolbarItem(placement: .principal) {
-                threadTitle
-            }.dflat()
+        .toolbar { if barAtSide { sideItems } else { topItems } }
+        .barOverflow(barAtSide) { threadMenuItems })
+    }
+
+    @ToolbarContentBuilder private var topItems: some ToolbarContent {
+        ToolbarItem(placement: .topBarLeading) {
+            DuoLeading { dismiss() }
+        }.dflat()
+        ToolbarItem(placement: .principal) {
+            threadTitle
+        }.dflat()
+        // one item, not one each: the bar puts a gap around every item, and four of them left a compact phone's title a few letters
+        ToolbarItem(placement: .topBarTrailing) { threadTools }.dflat()
+    }
+    /// The bar at the side: an item each, as the system stacks them, with the thread's other actions in the system's own menu.
+    @ToolbarContentBuilder private var sideItems: some ToolbarContent {
+        BarLeading(deck: deck)
+        if client.has("viewers") && !client.streamer {
             ToolbarItem(placement: .topBarTrailing) {
-                DataSandboxBadge(client: client, thread: id, state: thread?.state ?? "")
-            }.dflat()
-            if let b = buy {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button { startBuy() } label: {
-                        Image(systemName: "cart").foregroundStyle(BackplaneDesign.accent).frame(width: 44, height: 44)
-                    }.disabled(buying).accessibilityLabel(streamed(Tr.t(b.label))).accessibilityIdentifier("data.thread.buy")
-                }.dflat()
-            }
-            // Keep the viewer beside the menu even when the hub's Buy action arrives later.
-            if client.has("viewers") && !client.streamer {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button { openViewer = true } label: {
-                        Image(systemName: "square.grid.2x2").frame(width: 44, height: 44)
-                    }.accessibilityLabel(Tr.t("Viewer")).accessibilityIdentifier("data.thread.design")
-                }.dflat()
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                HStack(spacing: 0) {
-                    if client.streamer { StreamerBadge(compact: true) }
-                    threadMenu.frame(minWidth: 44, minHeight: 44)
-                }
-            }.dflat()
+                Toggle(isOn: Binding(get: { deck?.isOpen(id) == true }, set: { _ in viewerPressed() })) { Label(Tr.t("Viewer"), systemImage: deck?.wide == true ? "rectangle.split.2x1" : "square.grid.2x2") }
+                    .tint(BackplaneDesign.accent).accessibilityIdentifier("data.thread.design")
+            }.keptInBar()
+        }
+        if running {
+            ToolbarItem(placement: .topBarTrailing) { Button { Task { await client.interrupt(id) } } label: { Label(Tr.t("Stop"), systemImage: "stop.fill") }.accessibilityIdentifier("data.thread.stop.bar") }
+        }
+        if let b = buy {
+            ToolbarItem(placement: .topBarTrailing) { Button { startBuy() } label: { Label(streamed(Tr.t(b.label)), systemImage: "cart") }.disabled(buying).accessibilityIdentifier("data.thread.buy") }
         }
     }
 
-    private var threadDestinations: some View {
-        threadNavigation
+    private var threadDestinations: AnyView {
+        AnyView(threadNavigation
         .navigationDestination(isPresented: $openViewer) {
-            if let t = thread { DataViewerView(client: client, thread: t, session: designSession) }
-            else { DLoading(text: Tr.t("Loading…")) }
+            Group {
+                if let t = thread { DataViewerView(client: client, thread: t, session: designSession) }
+                else { DLoading(text: Tr.t("Loading…")) }
+            }
+            // moving beside the thread: only once this one is gone, with its tab and notes saved and its file watch let go, may the next one start
+            .onDisappear { if viewerMoves { viewerMoves = false; DispatchQueue.main.async { deck?.show(DViewerRoute(id: id)) } } }
         }
         .sheet(isPresented: $finding) { DataFindInThread(client: client, thread: id) { m in finding = false; findGo = m } }
         .modifier(DataThreadDialogs(client: client, renaming: $renaming, deleting: $deleting, deleted: { dismiss() }))
-        .sheet(isPresented: $modelSheet) { DataPickerSheet(client: client, thread: id, choice: $noChoice) }
+        .sheet(isPresented: $modelSheet) { DataPickerSheet(client: client, thread: id, choice: $noChoice) })
     }
 
     var body: some View {
@@ -2732,7 +3132,9 @@ struct DataThreadView: View {
         .onAppear {
             threadAppeared()
         }
-        .onDisappear { restoreTask?.cancel(); restoreTask = nil; client.closeThread(id); client.voice.open("") }
+        // unfolded with the viewer over the conversation: it moves beside it
+        .onChange(of: deck?.wide == true, initial: true) { _, wide in if wide, openViewer { viewerMoves = true; openViewer = false } }
+        .onDisappear { photoPress = nil; restoreTask?.cancel(); restoreTask = nil; client.closeThread(id); client.voice.close(id) }
         .task(id: at) { if let at { try? await Task.sleep(for: .milliseconds(300)); findGo = at } }
         // the find bar: the hub's `find` a moment after typing stops, the newest match first
         .task(id: findOpen ? findQ : "") {
@@ -2745,6 +3147,12 @@ struct DataThreadView: View {
     }
 
     private func threadAppeared() {
+        #if DEBUG
+        #if targetEnvironment(simulator)
+        if ProcessInfo.processInfo.environment["BP_GATE_SCENE"] == "scroll" { client.gatePosition = prependPosition }
+        #endif
+        client.agentLive.act(thread: id)
+        #endif
         let had = !(client.entries[id] ?? []).isEmpty
         client.markFirstPaint("thread")
         text = client.drafts[id] ?? ""; client.openThread(id); client.voice.open(id)
@@ -2774,12 +3182,12 @@ struct DataThreadView: View {
             HStack(spacing: 4) {
                 TextField(Tr.k("ios.find.bar"), text: $findQ).dmono(13).textInputAutocapitalization(.never).autocorrectionDisabled().focused($findFocus).submitLabel(.search)
                     .onSubmit { findStep(-1) }
-                    .padding(.horizontal, 8).frame(height: 32).dbox().accessibilityIdentifier("data.find.bar")
+                    .padding(.horizontal, 10).frame(minHeight: 40).dbox().accessibilityIdentifier("data.find.bar")
                 Text(Tr.t(ThreadFind.label(findAt, total: findRes?.total, more: findRes?.more ?? false))).dmono(11).foregroundStyle(BackplaneDesign.dim).fixedSize().accessibilityIdentifier("data.find.count")
                 let none = (findRes?.matches.isEmpty ?? true)
-                Button { findStep(-1) } label: { Image(systemName: "chevron.up").frame(width: 32, height: 32) }.disabled(none).accessibilityLabel(Tr.k("ios.find.prev")).accessibilityIdentifier("data.find.prev")
-                Button { findStep(1) } label: { Image(systemName: "chevron.down").frame(width: 32, height: 32) }.disabled(none).accessibilityLabel(Tr.k("ios.find.next")).accessibilityIdentifier("data.find.next")
-                Button { findClose() } label: { Image(systemName: "xmark").frame(width: 32, height: 32) }.accessibilityLabel(Tr.k("ios.find.close")).accessibilityIdentifier("data.find.close")
+                Button { findStep(-1) } label: { Image(systemName: "chevron.up").frame(width: 40, height: 44).contentShape(Rectangle()) }.disabled(none).accessibilityLabel(Tr.k("ios.find.prev")).accessibilityIdentifier("data.find.prev")
+                Button { findStep(1) } label: { Image(systemName: "chevron.down").frame(width: 40, height: 44).contentShape(Rectangle()) }.disabled(none).accessibilityLabel(Tr.k("ios.find.next")).accessibilityIdentifier("data.find.next")
+                Button { findClose() } label: { Image(systemName: "xmark").frame(width: 40, height: 44).contentShape(Rectangle()) }.accessibilityLabel(Tr.k("ios.find.close")).accessibilityIdentifier("data.find.close")
             }.foregroundStyle(BackplaneDesign.dim).padding(.horizontal, 10).padding(.vertical, 4).background(BackplaneDesign.panel)
             DLine()
         }
@@ -2817,12 +3225,12 @@ struct DataThreadView: View {
     private func planModeBanner(_ pm: DPlanMode) -> some View {
         let ptint = planModeTint(pm)
         return VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Rectangle().fill(ptint).frame(width: 2, height: 14)
+            HStack(spacing: 8) {
+                Rectangle().fill(ptint).frame(width: 2, height: 16)
                 Text(planBannerText(pm))
-                    .dmono(10.5)
+                    .dui(12, weight: .medium)
                     .foregroundStyle(ptint)
-                    .lineLimit(2)
+                    .lineLimit(3).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
                 if pm.phase == "armed" || pm.phase == "planning" {
                     let isOnce = pm.scope == "once"
@@ -2830,45 +3238,63 @@ struct DataThreadView: View {
                         Task { try? await client.setPlanMode(id, target: isOnce ? .always : .once) }
                     } label: {
                         Text(Tr.k(isOnce ? "gpui.planmode.scope.always" : "gpui.planmode.scope.once"))
-                            .dmono(10, bold: true)
+                            .dui(12, weight: .semibold).lineLimit(1).fixedSize()
                             .foregroundStyle(ptint)
-                            .padding(.horizontal, 6).frame(minHeight: 22)
+                            .padding(.horizontal, 10).frame(minHeight: 32)
                             .overlay(RoundedRectangle(cornerRadius: DRadius.control).strokeBorder(ptint.opacity(0.6), lineWidth: 1))
+                            .dTapArea(height: 32)
                     }.buttonStyle(.plain)
                     Button {
                         Task { try? await client.setPlanMode(id, target: .off) }
                     } label: {
                         Text(Tr.k("settings.lang.off"))
-                            .dmono(10)
+                            .dui(12, weight: .medium).lineLimit(1).fixedSize()
                             .foregroundStyle(BackplaneDesign.dim)
-                            .padding(.horizontal, 6).frame(minHeight: 22)
+                            .padding(.horizontal, 10).frame(minHeight: 32)
                             .overlay(RoundedRectangle(cornerRadius: DRadius.control).strokeBorder(BackplaneDesign.line, lineWidth: 1))
+                            .dTapArea(height: 32)
                     }.buttonStyle(.plain)
                 }
             }
             .padding(.horizontal, 12).padding(.vertical, 6)
             .background(BackplaneDesign.panel)
             DLine()
-        }
+        }.dChromeCap()
     }
 
     // the desktop's composer: the box in accent, under it the model chip, attach and Send
-    private var composer: some View {
+    private var composer: AnyView {
         let pm = DPlanMode.effective(for: thread)
         let planActive = pm?.isActive == true
         let borderColor = planModeTint(pm)
         let planPrimary = pm.map { ["armed", "planning", "pending"].contains($0.phase) } ?? false
-        return VStack(spacing: 0) {
-            DLine()
-            if let pm, pm.isActive {
+        return AnyView(VStack(spacing: 0) {
+            DLine().overlay(alignment: .leading) {
+                // no meter has a row: the context fills the top line, the words are in the + menu and its Usage & Models
+                if shape.meter, let pct = thread?.ctxPct {
+                    Rectangle().fill(pct >= 85 ? BackplaneDesign.bad : pct >= 60 || thread?.memory?.state == "held" ? BackplaneDesign.warn : BackplaneDesign.accent).frame(height: 2)
+                        .scaleEffect(x: CGFloat(min(max(pct, 0), 100)) / 100, anchor: .leading).accessibilityHidden(true)
+                }
+            }
+            if let pm, pm.isActive, !typing { // (typing: the field's border and the + have its colour, the + menu its choices)
                 planModeBanner(pm)
             }
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: shape.row ? ComposerShape.gap : 6) {
+                if photos.failed {
+                    Text(Tr.k("ios.image.loadfail")).dmono(12).foregroundStyle(BackplaneDesign.warn)
+                }
+                if photoPress != nil {
+                    ProgressView(Tr.k("image.loading")).controlSize(.small)
+                }
                 if !notice.isEmpty { Text(Tr.t(notice)).dmono(12).foregroundStyle(BackplaneDesign.warn).accessibilityIdentifier("data.images.notice") }
-                if let dir = existing {
-                    Button(Tr.t("Add existing")) { Task { do { _ = try await client.addProject(path: dir); existing = nil; notice = ""; text = ""; client.setDraft(id, "") } catch { notice = (error as? DError)?.message ?? "That could not be done." } } }
+                if let offer = existing, text == offer.command {
+                    Button(Tr.t("Add existing")) { Task { do { _ = try await client.addProject(path: offer.dir)
+                        if existing?.command == offer.command { existing = nil; notice = "" }
+                        if ConnectLifecycle.ownsDraft(offer.command, visible: text, saved: client.drafts[id]) { text = ""; client.setDraft(id, "") }
+                     } catch { notice = (error as? DError)?.message ?? "That could not be done." } } }
                         .buttonStyle(DButton()).accessibilityIdentifier("data.project.existing")
                 }
+                SelectionChips(client: client, thread: id)
                 DataPendingPics(pending: pendingBinding)
                 if !pendingFiles.isEmpty || !uploading.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -2889,76 +3315,96 @@ struct DataThreadView: View {
                     }.accessibilityIdentifier("data.pending.files")
                 }
                 if let r = client.replying[id] { replyStrip(r) }
-                suggestStrip()
+                if !(typing && dense) { suggestStrip() }
+                // one place in the tree in every shape: folding gives the field another size, never another keyboard or draft
+                let line = shape.row ? AnyLayout(HStackLayout(alignment: .bottom, spacing: ComposerShape.gap)) : AnyLayout(VStackLayout(alignment: .leading, spacing: ComposerShape.gap))
+                line {
+                if shape.row {
+                    plusMenu(pm, planActive: planActive, borderColor: borderColor)
+                    if shape.model == .chip { modelButton.dChromeCap().layoutPriority(1) } else if shape.model == .mark { modelIcon }
+                }
                 UIKitField(text: text, placeholder: Tr.t("Message"), editable: true,
                            onChange: { text = $0; client.setDraft(id, $0) },
-                           onSend: { send() }, onPasteImages: { imgs in add(imgs.compactMap { $0.pngData() ?? $0.jpegData(compressionQuality: 0.95) }) },
+                           onSend: { send() }, onPasteImages: { imgs in preparePhotos(imgs.count) { imgs.compactMap { $0.pngData() ?? $0.jpegData(compressionQuality: 0.95) } } },
                            font: UIFont.preferredFont(forTextStyle: .body), caret: caret, refs: client.has("skillrefs") ? refKnown : [:], dismissHints: {
                                if currentMenu == nil, !suggestion.isEmpty { client.suggestAway.put(id, thread?.suggest ?? ""); return true }
                                guard !hintsDismissed, currentMenu != nil || mentionSelection.flatMap({ MentionToken.at(text, $0) }) != nil else { return false }
                                hintsDismissed = true
                                return true
                            }, onSelection: { mentionSelection = $0 }, commandKeyPress: commandKeyPress, onTab: { takeSuggestion() })
-                    .padding(.horizontal, 8).padding(.vertical, 9)
-                    .frame(minHeight: 44, alignment: .topLeading)
+                    .frame(minWidth: shape.row && room == .wide ? 200 : 0, maxWidth: .infinity) // (asked for its least and most width it says the one it has: a row would never widen it)
+                    .padding(.horizontal, 8).padding(.vertical, 7)
+                    .frame(minHeight: ComposerShape.item, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
                     .dbox(borderColor)
                     .accessibilityLabel(Tr.t("Message"))
-                if let m = thread?.memory { MemoryBar(m: m) }
-                // the context & usage meter over the composer: tapping opens the Usage & Models sheet
-                if let pct = thread?.ctxPct {
-                    Button { usageOpen = true } label: {
-                        HStack(spacing: 8) {
-                            ZStack(alignment: .leading) {
-                                RoundedRectangle(cornerRadius: 2).fill(BackplaneDesign.line).frame(width: 48, height: 4)
-                                RoundedRectangle(cornerRadius: 2).fill(pct >= 85 ? BackplaneDesign.bad : pct >= 60 ? BackplaneDesign.warn : BackplaneDesign.accent).frame(width: 48 * CGFloat(min(max(pct, 0), 100)) / 100, height: 4)
-                            }
-                            Text(Tr.android_ctx_pct(pct: String(pct))).dmono(11).monospacedDigit().foregroundStyle(pct >= 85 ? BackplaneDesign.bad : pct >= 60 ? BackplaneDesign.warn : BackplaneDesign.dim)
-                            Spacer(minLength: 0)
-                            Text(Tr.t("Usage")).dui(11, weight: .medium).foregroundStyle(BackplaneDesign.dim)
-                            Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(BackplaneDesign.dim)
-                        }.contentShape(Rectangle())
-                    }.buttonStyle(.plain).accessibilityIdentifier("data.thread.ctx")
+                if shape.row { composerButtons(planPrimary: planPrimary) }
+                else { composerActions(pm, planActive: planActive, borderColor: borderColor, planPrimary: planPrimary) }
                 }
-                composerActions(pm, planActive: planActive, borderColor: borderColor, planPrimary: planPrimary)
+                alwaysOnRow
             }
-            .padding(.horizontal, 12).padding(.vertical, 8)
+            .padding(.horizontal, shape.row ? 8 : 12).padding(.vertical, shape.row ? ComposerShape.pad : ComposerShape.gap)
+            .onChange(of: [thread?.suggest ?? "", turnRuns ? "1" : ""], initial: true) { _, now in client.suggestAway.heard(id, now[0], running: now[1] == "1") } // (here, not on the strip: that is not drawn while one is put away)
         }
-        .chatSurface(BackplaneDesign.background)
+        .onGeometryChange(for: ComposerShape.Room.self) { ComposerShape.room($0.size.width) } action: { room = $0 }
+        #if DEBUG && targetEnvironment(simulator)
+        .accessibilityElement(children: .contain).accessibilityIdentifier("gate.composer")
+        #endif
+        .chatSurface(BackplaneDesign.background))
     }
     // Extracted from composer so SwiftUI Debug builds keep DataThreadView.composer's stack frame small (#2412)
-    private func composerActions(_ pm: DPlanMode?, planActive: Bool, borderColor: Color, planPrimary: Bool) -> AnyView {
-        AnyView(
-            HStack(spacing: 8) {
-                if client.has("picker") || thread?.chip.isEmpty == false {
-                    let pv = (thread?.provider).flatMap { $0.isEmpty ? nil : $0 } ?? ProviderMarks.providerOfChip(chip)
-                    let modelLabel = DThread.modelChip(chip)
-                    Button { modelSheet = true } label: {
-                        HStack(spacing: 6) {
-                            if !pv.isEmpty { ProviderMark(provider: pv, size: 14) }
-                            ComposerModelLabel(label: modelLabel, resetAt: thread?.chipResetAt ?? 0)
-                        }
-                        .padding(.horizontal, 10).frame(minHeight: 40).dbox(fill: BackplaneDesign.panel)
-                    }
-                        .buttonStyle(.plain).accessibilityIdentifier("data.thread.model")
-                }
-                Spacer(minLength: 4)
-                if client.has("voice"), client.voice.always || client.voice.alwaysWanted {
-                    // always on: one tap stops it, the same to listen again
-                    let (what, stops) = client.voice.always ? (client.voice.alwaysPaused.isEmpty && !client.voice.alwaysWaits ? "Listening" : "Paused", true) : ("Always on", false)
-                    Button { client.voice.alwaysToggle() } label: {
-                        HStack(spacing: 4) {
-                            Rectangle().fill(stops ? (client.voice.alwaysPaused.isEmpty ? BackplaneDesign.bad : BackplaneDesign.dim) : BackplaneDesign.faint).frame(width: 8, height: 8)
-                            Text(Tr.t(what)).dui(12).foregroundStyle(BackplaneDesign.dim)
-                            Text(Tr.t(stops ? "Stop" : "Listen")).dui(12, weight: .semibold).foregroundStyle(stops ? BackplaneDesign.bad : BackplaneDesign.accent)
-                        }.padding(.horizontal, 8).frame(minHeight: 40).dbox(fill: BackplaneDesign.panel)
-                    }.buttonStyle(.plain).accessibilityIdentifier("voice.always")
-                }
-                if client.has("voice") {
-                    let on = client.voice.listening(id)
+    /// Always on: its state and the one tap that stops it, or starts it again. A line of its own: beside the model, the mic, + and Send it left the model's name no room.
+    @ViewBuilder private var alwaysOnRow: some View {
+        if client.has("voice"), client.voice.always || client.voice.alwaysWanted {
+            let (what, stops) = client.voice.always ? (client.voice.alwaysPaused.isEmpty && !client.voice.alwaysWaits ? "Listening" : "Paused", true) : ("Always on", false)
+            Button { client.voice.alwaysToggle() } label: {
+                HStack(spacing: 8) {
+                    Rectangle().fill(stops ? (client.voice.alwaysPaused.isEmpty ? BackplaneDesign.bad : BackplaneDesign.dim) : BackplaneDesign.faint).frame(width: 8, height: 8)
+                    Text(Tr.t(what)).dui(13).foregroundStyle(BackplaneDesign.dim)
+                    Spacer(minLength: 8)
+                    Text(Tr.t(stops ? "Stop" : "Listen")).dui(13, weight: .semibold).foregroundStyle(stops ? BackplaneDesign.bad : BackplaneDesign.accent)
+                }.padding(.horizontal, 12).frame(minHeight: 44).dbox(fill: BackplaneDesign.panel).contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityIdentifier("voice.always")
+        }
+    }
+    /// The model in a row with no room for its name: its maker's mark. The name is in the + menu, and under the title of a short screen.
+    @ViewBuilder private var modelIcon: some View {
+        if client.has("picker") || thread?.chip.isEmpty == false {
+            let pv = (thread?.provider).flatMap { $0.isEmpty ? nil : $0 } ?? ProviderMarks.providerOfChip(chip)
+            modelChip(AnyView(Group { if pv.isEmpty { Image(systemName: "sparkles").font(.system(size: 15)).foregroundStyle(BackplaneDesign.dim) } else { ProviderMark(provider: pv, size: 18) } }
+                .frame(width: ComposerShape.item, height: ComposerShape.item).dbox(fill: BackplaneDesign.panel)
+                .accessibilityElement(children: .ignore).accessibilityLabel(streamed(Tr.ios_model_label(model: DThread.modelChip(chip))))), square: true)
+        }
+    }
+    @ViewBuilder private var modelButton: some View {
+        if client.has("picker") || thread?.chip.isEmpty == false {
+            let pv = (thread?.provider).flatMap { $0.isEmpty ? nil : $0 } ?? ProviderMarks.providerOfChip(chip)
+            let modelLabel = DThread.modelChip(chip)
+            modelChip(AnyView(HStack(spacing: 6) {
+                if !pv.isEmpty { ProviderMark(provider: pv, size: 14) }
+                ComposerModelLabel(label: modelLabel, resetAt: thread?.chipResetAt ?? 0, short: shape.row)
+            }
+            .padding(.horizontal, 10).frame(minHeight: ComposerShape.item).dbox(fill: BackplaneDesign.panel)))
+        }
+    }
+    /// A tap opens the full picker; held, the favorites come up under the same finger (FavoriteModelsMenu.swift).
+    private func modelChip(_ drawn: AnyView, square: Bool = false) -> FavoriteModelsChip {
+        FavoriteModelsChip(client: client, thread: id, drawn: drawn, square: square, full: { modelSheet = true }, said: { notice = $0 })
+    }
+    private var draftBlank: Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && pending.isEmpty && pendingFiles.isEmpty && !photos.busy && !hasSelection }
+    /// The mic and Send (Stop while a turn runs and there is nothing to send), as icons; a command's or the plan's Send has its word.
+    private func composerButtons(planPrimary: Bool) -> AnyView {
+        let blank = draftBlank, voice = client.has("voice")
+        let on = voice && client.voice.listening(id)
+        // (one that is on, or held down, stays: it is what stops it)
+        let mic = voice && (!shape.swaps || blank || on || client.voice.holding == id)
+        let send = !shape.swaps || !blank || running || !voice
+        return AnyView(
+            HStack(spacing: ComposerShape.gap) {
+                if mic {
                     // a tap starts or stops; held (0.4 s) it is hold-to-talk: letting go stops, and the message goes once its last words are in
-                    Image(systemName: on ? "mic.fill" : "mic").font(.system(size: 16)).foregroundStyle(on ? BackplaneDesign.bad : BackplaneDesign.dim).frame(width: 40, height: 40).dbox(fill: BackplaneDesign.panel)
-                        .contentShape(Rectangle())
+                    Image(systemName: on ? "mic.fill" : "mic").font(.system(size: 16)).foregroundStyle(on ? BackplaneDesign.bad : BackplaneDesign.dim)
+                        .frame(width: ComposerShape.item, height: ComposerShape.item).dbox(fill: BackplaneDesign.panel).dTapSquare(ComposerShape.item)
                         .onTapGesture { micPress() }
                         .onLongPressGesture(minimumDuration: 0.4, perform: { if !on, micPress() { client.voice.holding = id } }, onPressingChanged: { pressing in
                             if pressing { client.voice.holding = nil } // one whose view went away was never let go
@@ -2966,37 +3412,69 @@ struct DataThreadView: View {
                         })
                         .accessibilityAddTraits(.isButton).accessibilityLabel(streamed(Tr.t(on ? "Stop dictation" : "Dictate"))).accessibilityIdentifier("data.mic")
                 }
-                // "+" menu: Attach photo/camera/file, Draw, and Plan mode
-                Menu {
-                    if client.canSendImages && pending.count < 4 {
-                        Button(Tr.t("Choose a photo"), systemImage: "photo") { photoLibrary = true }
-                        if UIImagePickerController.isSourceTypeAvailable(.camera) { Button(Tr.t("Take a photo"), systemImage: "camera") { camera = true } }
-                        Button(Tr.t("Choose a file"), systemImage: "doc") { choosingFile = true }.accessibilityIdentifier("data.attach.file")
-                        Button(Tr.t("Draw"), systemImage: "pencil.tip") { drawing = true }.accessibilityIdentifier("data.draw")
-                    }
-                    if client.has("plan"), let pm {
-                        Menu {
-                            Button(Tr.k("settings.lang.off")) { Task { try? await client.setPlanMode(id, target: .off) } }
-                            Button(Tr.k("gpui.planmode.scope.once")) { Task { try? await client.setPlanMode(id, target: .once) } }
-                            Button(Tr.k("gpui.planmode.scope.always")) { Task { try? await client.setPlanMode(id, target: .always) } }
-                        } label: {
-                            Label(streamed(planActive ? planPhaseLabel(pm) : Tr.k("gpui.mgmt.plan.tab")), systemImage: planActive ? "list.bullet.rectangle.fill" : "list.bullet.rectangle")
-                        }.accessibilityIdentifier("data.composer.plan")
-                    }
-                } label: {
-                    Image(systemName: "plus").font(.system(size: 16, weight: .medium)).foregroundStyle(planActive ? borderColor : BackplaneDesign.dim).frame(width: 40, height: 40).dbox(planActive ? borderColor : BackplaneDesign.line, fill: BackplaneDesign.panel)
-                }
-                .accessibilityLabel(Tr.t("Attach pictures")).accessibilityIdentifier("data.attach")
-                let blank = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && pending.isEmpty && pendingFiles.isEmpty
                 if running && blank {
-                    Button(Tr.t("Stop")) { Task { await client.interrupt(id) } }.buttonStyle(DButton(danger: true)).accessibilityLabel(Tr.t("Stop")).accessibilityIdentifier("thread.send")
-                } else {
-                    let sendLbl = client.commandOf(text)?.label ?? (planPrimary ? Tr.k("gpui.mgmt.plan.tab") : Tr.t("Send"))
-                    Button(streamed(client.commandOf(text) != nil ? Tr.t(sendLbl) : sendLbl)) { send() }.buttonStyle(DButton(primary: true)).disabled(blank || !uploading.isEmpty).accessibilityIdentifier("thread.send")
+                    Button { Task { await client.interrupt(id) } } label: { Image(systemName: "stop.fill").frame(width: 16) }
+                        .buttonStyle(DButton(danger: true, height: ComposerShape.item)).accessibilityLabel(Tr.t("Stop")).accessibilityIdentifier("thread.send")
+                } else if send {
+                    let command = client.commandOf(text)
+                    let word = command.map { Tr.t($0.label) } ?? (planPrimary ? Tr.k("gpui.mgmt.plan.tab") : Tr.t("Send"))
+                    Button { self.send() } label: { if command == nil, !planPrimary { Image(systemName: "arrow.up").frame(width: 16) } else { Text(streamed(word)) } }
+                        .buttonStyle(DButton(primary: true, height: ComposerShape.item)).disabled(blank || !uploading.isEmpty || photoPress != nil)
+                        .accessibilityLabel(streamed(word)).accessibilityIdentifier("thread.send")
                 }
-            }.dChromeCap()
-                .onChange(of: [thread?.suggest ?? "", turnRuns ? "1" : ""], initial: true) { _, now in client.suggestAway.heard(id, now[0], running: now[1] == "1") } // (here, not on the strip: that is not drawn while one is put away)
+            }.fixedSize().dChromeCap()
         )
+    }
+    /// The + menu: pictures, files, a drawing, plan mode; and what the composer has no row for: the model, the context and the memory.
+    private func plusMenu(_ pm: DPlanMode?, planActive: Bool, borderColor: Color) -> AnyView {
+        AnyView(
+            Menu {
+                if client.canSendImages && pending.count < 4 {
+                    Button(Tr.t("Choose a photo"), systemImage: "photo") { photoLibrary = true }
+                    if UIImagePickerController.isSourceTypeAvailable(.camera) { Button(Tr.t("Take a photo"), systemImage: "camera") { camera = true } }
+                    Button(Tr.t("Choose a file"), systemImage: "doc") { choosingFile = true }.accessibilityIdentifier("data.attach.file")
+                    Button(Tr.t("Draw"), systemImage: "pencil.tip") { drawing = true }.accessibilityIdentifier("data.draw")
+                }
+                if client.has("plan"), let pm {
+                    Menu {
+                        Button(Tr.k("settings.lang.off")) { Task { try? await client.setPlanMode(id, target: .off) } }
+                        Button(Tr.k("gpui.planmode.scope.once")) { Task { try? await client.setPlanMode(id, target: .once) } }
+                        Button(Tr.k("gpui.planmode.scope.always")) { Task { try? await client.setPlanMode(id, target: .always) } }
+                    } label: {
+                        Label(streamed(planActive ? planPhaseLabel(pm) : Tr.k("gpui.mgmt.plan.tab")), systemImage: planActive ? "list.bullet.rectangle.fill" : "list.bullet.rectangle")
+                    }.accessibilityIdentifier("data.composer.plan")
+                }
+                Section {
+                    if shape.model != .chip, client.has("picker") || thread?.chip.isEmpty == false {
+                        Button { modelSheet = true } label: {
+                            Text(streamed(DThread.modelChip(chip)))
+                            if let reset = DThread.chipResetTime(at: thread?.chipResetAt ?? 0, now: Int(Date().timeIntervalSince1970)) { Text(streamed(Tr.gpui_combo_resets(when: reset))) }
+                            Image(systemName: "sparkles")
+                        }.accessibilityIdentifier("data.composer.model")
+                    }
+                    Button { usageOpen = true } label: {
+                        Text(streamed(Tr.t("Usage & Models") + (thread?.ctxPct.map { " · " + Tr.android_ctx_pct(pct: String($0)) } ?? "")))
+                        if let m = thread?.memory { Text(streamed([Tr.t(m.line), Tr.t(m.status)].filter { !$0.isEmpty }.joined(separator: " · "))) }
+                        Image(systemName: "chart.bar")
+                    }.accessibilityIdentifier("data.thread.ctx")
+                }
+            } label: {
+                Image(systemName: "plus").font(.system(size: 16, weight: .medium)).foregroundStyle(planActive ? borderColor : BackplaneDesign.dim)
+                    .frame(width: ComposerShape.item, height: ComposerShape.item).dbox(planActive ? borderColor : BackplaneDesign.line, fill: BackplaneDesign.panel)
+                    .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+            }
+            .menuOrder(.fixed)
+            .padding(-max(0, 44 - ComposerShape.item) / 2) // (outside: a Menu takes presses in its own bounds only, so a dTapSquare in its label ends at the drawn box)
+            .accessibilityLabel(Tr.t("Attach pictures")).accessibilityIdentifier("data.attach")
+        )
+    }
+    private func composerActions(_ pm: DPlanMode?, planActive: Bool, borderColor: Color, planPrimary: Bool) -> AnyView {
+        AnyView(HStack(spacing: ComposerShape.gap) {
+            plusMenu(pm, planActive: planActive, borderColor: borderColor)
+            modelButton
+            Spacer(minLength: 4)
+            composerButtons(planPrimary: planPrimary)
+        }.dChromeCap())
     }
     private var turnRuns: Bool { thread?.state == "working" }
     // (offline, the kept row may be about a turn another device has gone past)
@@ -3041,7 +3519,7 @@ struct DataThreadView: View {
                 if mark == r.id { mark = nil }
                 if findGo == r.id { findGo = nil }
                 client.dropReply(id)
-            } label: { Image(systemName: "xmark").font(.system(size: 11, weight: .bold)).foregroundStyle(BackplaneDesign.dim).frame(width: 32, height: 32) }
+            } label: { Image(systemName: "xmark").font(.system(size: 11, weight: .bold)).foregroundStyle(BackplaneDesign.dim).frame(width: 44, height: 44).contentShape(Rectangle()) }
                 .buttonStyle(.plain).accessibilityLabel(Tr.t("Cancel reply")).accessibilityIdentifier("data.reply.drop")
         }.fixedSize(horizontal: false, vertical: true).padding(.trailing, 2).dbox(fill: BackplaneDesign.panel)
     }
@@ -3073,51 +3551,72 @@ struct DataThreadView: View {
     // a command of the composer: the hub runs it; a refusal leaves the draft and says why
     private func run(_ t: String) {
         guard !runningCommand, uploading.isEmpty else { return }
-        guard pending.isEmpty, pendingFiles.isEmpty else {
+        guard !hasSelection, (pending.isEmpty && pendingFiles.isEmpty) || client.takesFiles(t) else {
             notice = Tr.t("Remove attachments before running a command.")
             return
         }
         runningCommand = true
         notice = ""; existing = nil
+        let images = pending, files = pendingFiles
         Task {
             defer { runningCommand = false }
             do {
-                let r = try await client.runCommand(id, t.trimmingCharacters(in: .whitespacesAndNewlines))
+                let r = try await client.runCommand(id, t.trimmingCharacters(in: .whitespacesAndNewlines), images: images, files: files)
+                @MainActor func replace(_ value: String) {
+                    guard ConnectLifecycle.ownsDraft(t, visible: text, saved: client.drafts[id]) else { return }
+                    text = value
+                    client.setDraft(id, value)
+                }
                 switch r.kind {
-                case "edit": text = r.text ?? ""; client.setDraft(id, text)
-                case "secret": box = r.name ?? ""; text = ""; client.setDraft(id, "")
-                case "intent": notice = "Intent saved"; text = ""; client.setDraft(id, "")
+                case "edit": replace(r.text ?? "")
+                case "secret": box = r.name ?? ""; replace("")
+                case "intent": notice = "Intent saved"; replace("")
                 // /project: alone, the Add project sheet; made, its first thread opens; a folder that holds something, Add existing under the reason
-                case "project": text = ""; client.setDraft(id, ""); client.openAddProject = true
+                case "project": replace(""); client.openAddProject = true
                 // /project <address>: Add project opens on Clone from git with it, the rest of the line as the first thread's first message
-                case "clone": text = ""; client.setDraft(id, ""); client.pendingClone = (r.repo ?? "", r.text ?? ""); client.openAddProject = true
+                case "clone": replace(""); client.pendingClone = (r.repo ?? "", r.text ?? ""); client.openAddProject = true
                 case "made":
-                    if text == t { text = ""; client.setDraft(id, "") }
+                    replace("")
+                    client.dropPending(id, images: images, files: files)
                     notice = r.note ?? ""
                     if let th = r.thread, !th.isEmpty {
-                        if let prompt = r.unsent { client.setDraft(th, prompt) }
+                        if let prompt = r.unsent { client.setDraft(th, prompt); client.restorePendingAttachments(th, images: images, files: files) }
                         client.pendingThread = th
                     }
-                case "exists": notice = r.error ?? ""; existing = r.path
-                default: text = ""; client.setDraft(id, "")
+                case "exists": notice = r.error ?? ""; existing = r.path.map { ($0, t) }
+                default: replace("")
                 }
             } catch { notice = (error as? DError)?.message ?? "That could not be done." }
         }
     }
+    private func finishPhotoPress() {
+        guard let press = photoPress, !photos.busy else { return }
+        photoPress = nil
+        guard client.photoBatches[id] != nil, press.ready(photos, hub: client.usingKey, thread: id, text: text) else { return }
+        send()
+    }
+    /// Something boxed in the viewer waits here (AgentLive.swift)
+    private var hasSelection: Bool { !(client.pendingSelections[id] ?? []).isEmpty }
     private func send() {
+        guard photoPress == nil, uploading.isEmpty else { return }
+        if photos.busy {
+            photoPress = .init(hub: client.usingKey, thread: id, draft: text)
+            return
+        }
         let t = text
-        guard !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pending.isEmpty || !pendingFiles.isEmpty, uploading.isEmpty else { return }
+        guard !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pending.isEmpty || !pendingFiles.isEmpty || hasSelection else { return }
+        client.photoBatches[id] = nil
         if client.commandOf(t) != nil { run(t); return }
-        let (images, files) = client.takePendingAttachments(id)
+        let (images, files) = client.takePendingAttachments(id), selections = client.takeSelections(id)
         text = ""; userScrolling = false; userHasScrolled = false; atEnd = true
         // a dictated draft goes marked as spoken (the agent is told; edited when typed in)
         var refs: [DWordRef] = []
         if client.has("skillrefs") { for w in SkillPills.pillTokens(t) { if let r = refKnown[w.word], !refs.contains(where: { $0.word == r.word }) { refs.append(r) } } }
-        let hasAtt = !images.isEmpty || !files.isEmpty
+        let hasAtt = !images.isEmpty || !files.isEmpty || !selections.isEmpty
         let dictated = client.voice.dictated(id)
         let voiceMark = VoiceEdit.shouldMarkVoice(t, hasAttachments: hasAtt, hubSupportsVoiceAttachments: client.has("voiceAttachments")) ? dictated : nil
         client.suggestAway.sent(id, thread?.suggest ?? "")
-        client.send(id, t, images: images, voice: voiceMark, reply: client.replying[id], files: files, refs: refs)
+        client.send(id, t, images: images, voice: voiceMark, reply: client.replying[id], files: files, selections: selections, refs: refs)
         client.voice.sent(id, draft: "")
     }
     private func importFile(_ result: Result<URL, Error>) {
@@ -3144,26 +3643,33 @@ struct DataThreadView: View {
 
     private func addPickedMedia(_ items: [PhotosPickerItem]) {
         guard !items.isEmpty else { return }
+        picked = []
+        let pictures = items.filter { !VideoMedia.isVideoItem($0) }
+        if !pictures.isEmpty {
+            preparePhotos(pictures.count) {
+                var raw: [Data] = []
+                for item in pictures {
+                    if Task.isCancelled { break }
+                    if let data = try? await item.loadTransferable(type: Data.self) { raw.append(data) }
+                }
+                return raw
+            }
+        }
+        let movies = items.filter { VideoMedia.isVideoItem($0) }
+        guard !movies.isEmpty else { return }
         let tid = id
+        uploading = "…"; notice = ""
         client.trackUpload(tid) {
-            var raw: [Data] = []
-            for it in items {
-                if VideoMedia.isVideoItem(it) {
-                    uploading = "…"; notice = ""
-                    if let movie = try? await it.loadTransferable(type: PickedMovie.self) {
-                        uploading = movie.url.lastPathComponent
-                        await appendFile(movie.url, to: tid)
-                        try? FileManager.default.removeItem(at: movie.url)
-                    } else {
-                        notice = Tr.k("upload.failed")
-                    }
-                    uploading = ""
-                } else if let d = try? await it.loadTransferable(type: Data.self) {
-                    raw.append(d)
+            for it in movies {
+                if let movie = try? await it.loadTransferable(type: PickedMovie.self) {
+                    uploading = movie.url.lastPathComponent
+                    await appendFile(movie.url, to: tid)
+                    try? FileManager.default.removeItem(at: movie.url)
+                } else {
+                    notice = Tr.k("upload.failed")
                 }
             }
-            picked = []
-            if !raw.isEmpty { addImages(raw, to: tid) }
+            uploading = ""
         }
     }
 
@@ -3177,13 +3683,20 @@ struct DataThreadView: View {
     }
 
     // pictures chosen or pasted: shrunk off the main thread, at most four to a message
-    private func add(_ raw: [Data]) { addImages(raw, to: id) }
-    private func addImages(_ raw: [Data], to target: String) {
+    private func add(_ raw: [Data]) { preparePhotos(raw.count) { raw } }
+    private func preparePhotos(_ count: Int, read: @escaping @MainActor () async -> [Data]) {
         guard client.canSendImages else { notice = "This hub does not take pictures yet: update it, then attach again."; return }
         notice = ""
-        client.trackUpload(target) {
+        let target = id
+        let ticket = client.photoBatches[target, default: PhotoBatch()].begin()
+        client.trackUpload(target, token: ticket) {
+            let raw = await read()
+            guard !Task.isCancelled else { return }
             let small = await Task.detached { raw.compactMap { DataClient.prepared($0) } }.value
-            client.pendingImages[target] = Array(((client.pendingImages[target] ?? []) + small).prefix(4))
+            let previous = client.pendingImages[target] ?? []
+            let complete = small.count == count && previous.count + count <= 4
+            guard client.photoBatches[target]?.finish(ticket, complete: complete) == true else { return }
+            client.pendingImages[target] = Array((previous + small).prefix(4))
         }
     }
 }
@@ -3200,6 +3713,17 @@ struct DIncomingImages: ViewModifier {
     }
 }
 
+extension View {
+    /// A press area 44 pt square around an icon drawn `side` square, without taking the room for it.
+    func dTapSquare(_ side: CGFloat) -> some View {
+        frame(minWidth: 44, minHeight: 44).contentShape(Rectangle()).padding(-max(0, 44 - side) / 2)
+    }
+    /// The same for something `height` high.
+    func dTapArea(height: CGFloat) -> some View {
+        frame(minHeight: 44).contentShape(Rectangle()).padding(.vertical, -max(0, 44 - height) / 2)
+    }
+}
+
 /// What waits (the desktop's queue strip over the composer, docs/PHONE-DATA.md `thread.queue`): each row's tag and first line, and the buttons it has.
 /// The hub's rows (Queued/Held with Steer, Edit, Remove; a thread elsewhere's Sending, Unsent, Refused with Edit and Remove) and this phone's own
 /// Unsent ones (Outbox.swift) look the same; DataClient.queueAct sends each press where it belongs.
@@ -3207,7 +3731,16 @@ struct DataQueueStrip: View {
     @Bindable var client: DataClient
     let thread: String
     let rows: [DQueueRow]
+    @Environment(\.dynamicTypeSize) private var typeSize
     var body: some View {
+        Group {
+            // at the largest text two waiting messages are taller than a compact phone has: they scroll, and the conversation keeps its place
+            if typeSize.isAccessibilitySize && rows.count > 1 { ScrollView { waiting }.frame(height: 150) } else { waiting }
+        }
+        .background(BackplaneDesign.panel).overlay(alignment: .top) { DLine() }.dChromeCap()
+        .accessibilityElement(children: .contain).accessibilityIdentifier("thread.queue")
+    }
+    private var waiting: some View {
         VStack(alignment: .leading, spacing: 6) {
             ForEach(rows) { r in
                 let bot = client.bots.first { $0.thread == thread }
@@ -3215,17 +3748,26 @@ struct DataQueueStrip: View {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
                         if line == nil { Text(Tr.t(r.tag).uppercased()).dmono(10).foregroundStyle(r.tag == "Refused" ? BackplaneDesign.bad : BackplaneDesign.faint).accessibilityIdentifier("queue.tag") }
-                        Text(r.preview).dmono(12).foregroundStyle(BackplaneDesign.text).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading).accessibilityIdentifier("queue.text")
-                        ForEach(r.buttons.filter { $0.action != "q-up" }, id: \.self) { b in
-                            Button { Task { await client.queueAct(thread, b) } } label: {
-                                Text(Tr.t(b.label)).dmono(12).foregroundStyle(b.action == "q-steer" ? BackplaneDesign.accent : b.action.hasSuffix("-remove") ? BackplaneDesign.bad : BackplaneDesign.dim)
-                                    .padding(.horizontal, 10).frame(minHeight: 30).overlay(RoundedRectangle(cornerRadius: DRadius.control).strokeBorder(BackplaneDesign.line, lineWidth: 1)).contentShape(RoundedRectangle(cornerRadius: DRadius.control))
-                            }.buttonStyle(.plain).accessibilityIdentifier("queue.\(b.action)")
-                        }
+                        Text(r.preview).dui(14).foregroundStyle(BackplaneDesign.text).lineLimit(2).fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading).accessibilityIdentifier("queue.text")
                     }
                     if let line {
                         Text(line).dui(12).foregroundStyle(r.delivery?.failed == true ? BackplaneDesign.bad : BackplaneDesign.dim)
                             .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("queue.delivery")
+                    }
+                    // under the message, not beside it: Steer, Edit and Remove took two thirds of a compact phone's line
+                    let acts = r.buttons.filter { $0.action != "q-up" }
+                    if !acts.isEmpty {
+                        FlowRow(spacing: 8) {
+                            ForEach(acts, id: \.self) { b in
+                                Button { Task { await client.queueAct(thread, b) } } label: {
+                                    Text(Tr.t(b.label)).dui(13, weight: .medium).foregroundStyle(b.action == "q-steer" ? BackplaneDesign.accent : b.action.hasSuffix("-remove") ? BackplaneDesign.bad : BackplaneDesign.dim)
+                                        .lineLimit(1).padding(.horizontal, 12).frame(minWidth: 44, minHeight: 36)
+                                        .background(BackplaneDesign.raised, in: RoundedRectangle(cornerRadius: DRadius.control))
+                                        .overlay(RoundedRectangle(cornerRadius: DRadius.control).strokeBorder(BackplaneDesign.line, lineWidth: 1))
+                                        .dTapArea(height: 36)
+                                }.buttonStyle(.plain).accessibilityIdentifier("queue.\(b.action)")
+                            }
+                        }
                     }
                 }.accessibilityElement(children: .contain).accessibilityIdentifier("queue.row")
             }
@@ -3238,9 +3780,7 @@ struct DataQueueStrip: View {
                 }
             }
         }
-        .padding(.horizontal, 14).padding(.vertical, 6).frame(maxWidth: .infinity, alignment: .leading).background(BackplaneDesign.panel)
-        .overlay(alignment: .top) { DLine() }
-        .accessibilityElement(children: .contain).accessibilityIdentifier("thread.queue")
+        .padding(.horizontal, 14).padding(.vertical, 6).frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -3365,7 +3905,7 @@ struct DataWorkPanel: View {
                         Spacer()
                     }
                     if let label = r.label, !label.isEmpty {
-                        Button { if r.act == "open-thread", let u = URL(string: "backplane://thread/\(r.value ?? "")") { client.openLink(u, thread: thread) } else { client.workAct(thread, r) } } label: { Text(Tr.t(label)).dmono(12) }.accessibilityIdentifier("data.work.\(r.act ?? "").\(r.value ?? "")")
+                        Button { if r.act == "open-thread", let u = URL(string: "backplane://thread/\(r.value ?? "")") { client.openLink(u, thread: thread) } else { client.workAct(thread, r) } } label: { Text(Tr.t(label)).dui(13, weight: .medium).lineLimit(1).fixedSize().padding(.leading, 8).frame(minWidth: 44, minHeight: 44, alignment: .trailing).contentShape(Rectangle()) }.accessibilityIdentifier("data.work.\(r.act ?? "").\(r.value ?? "")")
                     }
                 }
             }
@@ -3384,7 +3924,7 @@ struct DataWorkPanel: View {
                         .foregroundStyle(BackplaneDesign.dim)
                     Spacer(minLength: 0)
                 }
-                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -3664,7 +4204,7 @@ struct DataThoughtRow: View {
             }
             .buttonStyle(.plain).accessibilityLabel(streamed(Tr.t("thinking") + ": " + DataFold.thoughtLine(entry.text))).accessibilityValue(Tr.t(open ? "open" : "shut")).accessibilityIdentifier("data.thought." + entry.id)
             if open {
-                DataMarkdown(text: entry.text, thread: thread, entry: entry.id, images: [], copy: Copyable.list(entry.copy, hubHasCopy: client.has("copy")), allowRelativePaths: dThreadAllowsRelativePaths(client, thread))
+                DataMarkdown(text: entry.text, thread: thread, entry: entry.id, images: [], copy: Copyable.list(entry.copy, hubHasCopy: client.has("copy")), allowRelativePaths: dThreadAllowsRelativePaths(client, thread), links: entry.links)
                     .opacity(0.85).padding(.leading, 10).overlay(alignment: .leading) { Rectangle().fill(BackplaneDesign.line).frame(width: 1) }.padding(.leading, 6)
                     .accessibilityIdentifier("data.thought.body")
                 if DataFold.detailLines(entry.text) >= 8 {
@@ -3710,16 +4250,8 @@ struct DataToolRow: View {
     }
 }
 
-private let dClock: DateFormatter = { let f = DateFormatter(); f.dateFormat = "HH:mm"; return f }()
-private let dDayEn: DateFormatter = { let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "EEE d MMM HH:mm"; return f }()
-private let dDayJa: DateFormatter = { let f = DateFormatter(); f.locale = Locale(identifier: "ja_JP"); f.dateFormat = "M月d日(EEE) HH:mm"; return f }()
-private let dDayEs: DateFormatter = { let f = DateFormatter(); f.locale = Locale(identifier: "es_ES"); f.dateFormat = "EEE d MMM HH:mm"; return f }()
-/// A message's time: the clock today, the day too on another (in the app's language).
-func dStamp(_ ms: Int) -> String {
-    guard ms > 0 else { return "" }
-    let d = Date(timeIntervalSince1970: Double(ms) / 1000)
-    return (Calendar.current.isDateInToday(d) ? dClock : Tr.lang == "ja" ? dDayJa : Tr.lang == "es" ? dDayEs : dDayEn).string(from: d)
-}
+/// A message's time: the clock today, the day too on another (in the app's language), adding the year when it differs from the current local year.
+func dStamp(_ ms: Int) -> String { dStampFormat(ms: ms) }
 
 struct DataEntryRow: View {
     let client: DataClient
@@ -3729,15 +4261,26 @@ struct DataEntryRow: View {
     var reply: (DReplyRef) -> Void = { _ in }   // Reply on this message (feature `reply`): the composer's strip
     @State private var restoring: DRestore?   // Restore to before this, pressed: its confirm is up
     @State private var deleting = false   // Delete message, pressed: its confirm is up
+    @State private var selecting = false   // Select text, pressed: the words stand selectable (SelectText.swift)
+    @ScaledMetric(relativeTo: .footnote) private var said: CGFloat = 15   // DLinkText's size
     @State private var noteOpen = false   // a long hub note (the worktree, uncommitted design files) opened whole by a tap
+    @Environment(\.duoDense) private var dense
+    /// A dense thread has the clock beside a sent message, not on a line of its own; a stamp with its day, and one with more to say, keep the line.
+    private var besideStamp: String? {
+        guard dense, !entry.sending, !entry.failed, entry.voice == nil else { return nil }
+        if let r = client.voice.recent, r.thread == thread { return nil }
+        let s = dStamp(entry.at)
+        return s.count <= 5 ? s : nil
+    }
     private var noteLong: Bool { entry.text.count > 90 || entry.text.contains("\n") }
 
     /// The message a Reply here answers, when the hub takes replies
     private var replyRef: DReplyRef? { client.has("reply") ? ReplyDraft.of(id: entry.id, kind: entry.kind, text: entry.text, live: entry.live) : nil }
-    // long-press: Reply and Copy (the desktop's two under a message)
-    @ViewBuilder private var replyMenu: some View {
+    // long-press: Reply, Copy and Select text; none while its words are being selected (the handles need the touch)
+    @ViewBuilder private func menu(select: Bool = true) -> some View {
         if let r = replyRef { Button(Tr.t("Reply"), systemImage: "arrowshape.turn.up.left") { reply(r) }.accessibilityIdentifier("data.entry.reply.menu") }
         if !entry.text.isEmpty { Button(Tr.t("Copy"), systemImage: "doc.on.doc") { UIPasteboard.general.string = entry.text } }
+        if select, !entry.live, !entry.text.isEmpty { DSelectButton(on: $selecting) }
         // Delete message (feature `delete`): asked first; the hub deletes it everywhere
         if canDelete { Button(Tr.t("Delete message"), systemImage: "trash", role: .destructive) { deleting = true }.accessibilityIdentifier("data.entry.delete") }
     }
@@ -3753,7 +4296,8 @@ struct DataEntryRow: View {
     @ViewBuilder private var row: some View {
         switch entry.kind {
         case "user":
-            HStack { Spacer(minLength: 32)
+            HStack(alignment: .bottom) { Spacer(minLength: 32)
+                if let s = besideStamp { Text(s).dmono(11).foregroundStyle(BackplaneDesign.faint).fixedSize().padding(.bottom, 8).dChromeCap() }
                 VStack(alignment: .trailing, spacing: 3) {
                     if let r = entry.replyTo {
                         Button { goTo(r.id) } label: { Text(Tr.gpui_b_in_reply_to(quote: r.quote)).dmono(11).foregroundStyle(BackplaneDesign.dim).lineLimit(1).truncationMode(.tail) }
@@ -3770,20 +4314,24 @@ struct DataEntryRow: View {
                                 DFileActions(file: f, thread: thread)
                             }
                         }
-                        if !entry.text.isEmpty {
+                        if selecting { DSelectText(text: DSelectable.plain(streamed(entry.text), size: said, color: BackplaneDesign.text), on: $selecting, fill: false) }
+                        else if !entry.text.isEmpty {
                             // its reference words as pills in the words' place (feature skillrefs); a message without one is drawn as before
                             let refs = client.has("skillrefs") ? entry.pills : [:]
-                            if refs.isEmpty || streamed(entry.text) != entry.text { DLinkText(text: entry.text, thread: thread).foregroundStyle(BackplaneDesign.text).lineSpacing(3) }
-                            else { DSkillText(text: entry.text, refs: refs, thread: thread, open: { client.openRef($0) }) }
+                            if refs.isEmpty || streamed(entry.text) != entry.text { DLinkText(text: entry.text, thread: thread, links: entry.links).foregroundStyle(BackplaneDesign.text).lineSpacing(3) }
+                            else { DSkillText(text: entry.text, refs: refs, links: entry.links, thread: thread, open: { client.openRef($0) }) }
                         }
-                    }.padding(.horizontal, 10).padding(.vertical, 8).dbox(fill: BackplaneDesign.raised, radius: DRadius.card)
+                    }.padding(.horizontal, 10).padding(.vertical, dense ? 6 : 8).dbox(fill: BackplaneDesign.raised, radius: DRadius.card)
                     // long-press: Reply, Copy, and Restore to before this when the hub has the snapshot before the turn this message started
-                    .contextMenu { replyMenu; if let r = entry.restore { Button(Tr.t("Restore to before this"), systemImage: "clock.arrow.circlepath") { restoring = r }.accessibilityIdentifier("data.entry.restore") } }
+                    .contextMenu { if !selecting { menu(); if let r = entry.restore { Button(Tr.t("Restore to before this"), systemImage: "clock.arrow.circlepath") { restoring = r }.accessibilityIdentifier("data.entry.restore") } } }
                     .confirmationDialog(Tr.t("Restore the project to before this message?"), isPresented: Binding(get: { restoring != nil }, set: { if !$0 { restoring = nil } }), titleVisibility: .visible, presenting: restoring) { r in
                         Button(Tr.t("Restore"), role: .destructive) { Task { await client.restore(thread, r) } }
                         Button(Tr.t("Cancel"), role: .cancel) {}
                     } message: { r in Text(r.info + "\n" + Tr.t("Restoring makes a new commit. The project as it is now is kept as a commit too.")) }
-                    HStack(spacing: 6) {
+                    if !entry.launched.isEmpty {
+                        DataLaunchedPills(client: client, thread: thread, items: entry.launched)
+                    }
+                    if besideStamp == nil { HStack(spacing: 6) {
                         // spoken: the mic, and how sure the engine was (edited when typed in); just sent by voice: Undo, for a moment
                         if let v = entry.voice {
                             Image(systemName: "mic").font(.system(size: 10)).foregroundStyle(BackplaneDesign.faint)
@@ -3800,17 +4348,17 @@ struct DataEntryRow: View {
                             Button(Tr.t("Remove")) { client.removeNotSent(thread, entry) }.dui(12, weight: .medium).foregroundStyle(BackplaneDesign.dim).padding(.leading, 10).accessibilityIdentifier("data.entry.remove")
                         }
                         else { Text(dStamp(entry.at)).dmono(12).foregroundStyle(BackplaneDesign.faint) }
-                    }.dChromeCap()
+                    }.dChromeCap() }
                 }
-            }.padding(.vertical, 4).modifier(DReplySwipe(ref: replyRef, reply: reply)).accessibilityIdentifier("data.entry.user")
+            }.padding(.vertical, dense ? 2 : 4).modifier(DReplySwipe(ref: replyRef, on: !selecting, reply: reply)).accessibilityIdentifier("data.entry.user")
         case "assistant":
             if let push = entry.push, !push.items.isEmpty {
                 DataPushCard(client: client, thread: thread, entry: entry, push: push)
-                    .contentShape(Rectangle()).contextMenu { replyMenu }.modifier(DReplySwipe(ref: replyRef, reply: reply))
+                    .contentShape(Rectangle()).contextMenu { menu(select: false) }.modifier(DReplySwipe(ref: replyRef, reply: reply))
                     .accessibilityElement(children: .contain).accessibilityIdentifier("data.entry.push")
             } else {
             VStack(alignment: .leading, spacing: 4) {
-                DataMarkdown(text: entry.text, thread: thread, entry: entry.id, images: entry.live ? [] : entry.images, copy: Copyable.list(entry.copy, hubHasCopy: client.has("copy")), allowRelativePaths: dThreadAllowsRelativePaths(client, thread))
+                DataMarkdown(text: entry.text, thread: thread, entry: entry.imageEntry.isEmpty ? entry.id : entry.imageEntry, images: entry.live ? [] : entry.images, copy: Copyable.list(entry.copy, hubHasCopy: client.has("copy")), allowRelativePaths: dThreadAllowsRelativePaths(client, thread), links: entry.links, selecting: $selecting)
                 // the pictures the reply names (the hub lists them as attachments); tap for the full size
                 ForEach(entry.attachments) { a in DataAttachmentImage(client: client, attachment: a) }
                 ForEach(entry.files.filter { $0.open == "download" || VideoMedia.isVideo(name: $0.name) }, id: \.path) { f in
@@ -3822,8 +4370,12 @@ struct DataEntryRow: View {
                         DFileActions(file: file, thread: thread)
                     }
                 }
-                if !entry.live { HStack(spacing: 8) { Text(dStamp(entry.at)).dmono(12).foregroundStyle(BackplaneDesign.faint) }.dChromeCap() }
-            }.padding(.vertical, 4).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle()).contextMenu { replyMenu }.modifier(DReplySwipe(ref: replyRef, reply: reply))
+                if !entry.launched.isEmpty {
+                    DataLaunchedPills(client: client, thread: thread, items: entry.launched)
+                }
+                if !entry.live, !dense { HStack(spacing: 8) { Text(dStamp(entry.at)).dmono(12).foregroundStyle(BackplaneDesign.faint) }.dChromeCap() }
+            // (dense: a long press says when)
+            }.padding(.vertical, dense ? 2 : 4).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle()).contextMenu { if !selecting { if dense, !dStamp(entry.at).isEmpty { Text(dStamp(entry.at)) }; menu() } }.modifier(DReplySwipe(ref: replyRef, on: !selecting, reply: reply))
             .accessibilityElement(children: .contain).accessibilityIdentifier("data.entry.assistant")
             }
         case "tool", "step":
@@ -3941,6 +4493,7 @@ private struct DReplyPanGesture: UIGestureRecognizerRepresentable {
 /// On iOS 18+, uses a velocity-gated UIKit UIPanGestureRecognizer so vertical ScrollView drags fail immediately and never fight or stall scrolling.
 struct DReplySwipe: ViewModifier {
     let ref: DReplyRef?
+    var on = true   // off while the message's words are being selected
     let reply: (DReplyRef) -> Void
     @State private var pull: CGFloat = 0
     @ViewBuilder func body(content: Content) -> some View {
@@ -3950,7 +4503,7 @@ struct DReplySwipe: ViewModifier {
             }
             if #available(iOS 18, *) {
                 base.gesture(DReplyPanGesture(
-                    hasRef: true,
+                    hasRef: on,
                     onChanged: { dx in pull = dx },
                     onEnded: { t in
                         if ReplyDraft.swipe(dx: t.width, dy: t.height) {
@@ -3965,10 +4518,10 @@ struct DReplySwipe: ViewModifier {
                 ))
             } else {
                 base.simultaneousGesture(DragGesture(minimumDistance: 30).onChanged { g in
-                    guard g.translation.width > 24, abs(g.translation.height) < g.translation.width / 2.5 else { if pull != 0 { pull = 0 }; return }
+                    guard on, g.translation.width > 24, abs(g.translation.height) < g.translation.width / 2.5 else { if pull != 0 { pull = 0 }; return }
                     pull = min(80, g.translation.width)
                 }.onEnded { g in
-                    if ReplyDraft.swipe(dx: g.translation.width, dy: g.translation.height) { UIImpactFeedbackGenerator(style: .light).impactOccurred(); reply(ref) }
+                    if on, ReplyDraft.swipe(dx: g.translation.width, dy: g.translation.height) { UIImpactFeedbackGenerator(style: .light).impactOccurred(); reply(ref) }
                     withAnimation(.easeOut(duration: 0.15)) { pull = 0 }
                 })
             }
@@ -4009,7 +4562,7 @@ struct DataPushBar: View {
                 Text(Tr.push_card_unread(n: String(count))).dmono(11).foregroundStyle(BackplaneDesign.text).lineLimit(1)
                 if needs > 0 { Text("· " + Tr.push_card_needyou(n: String(needs))).dmono(11).foregroundStyle(BackplaneDesign.warn).lineLimit(1) }
                 Spacer(minLength: 8)
-                Button { client.pushAckAll(thread, entries) } label: { Text(Tr.k("push.card.markallread")).dmono(11).foregroundStyle(BackplaneDesign.dim).lineLimit(1).frame(minHeight: 28) }
+                Button { client.pushAckAll(thread, entries) } label: { Text(Tr.k("push.card.markallread")).dmono(11).foregroundStyle(BackplaneDesign.dim).lineLimit(1).fixedSize().frame(minHeight: 44).contentShape(Rectangle()) }
                     .buttonStyle(.plain).accessibilityIdentifier("push.ackall")
             }
             .padding(.horizontal, 14).padding(.vertical, 1)
@@ -4021,6 +4574,37 @@ struct DataPushBar: View {
 
 /// A mailroom push card: one update, or a burst of them in one card. A hairline card on the panel colour, a small square and a word for what it
 /// is, the hub's Markdown drawn as a reply's is (never a raw mark), its links as pills that wrap, and one line once it was read.
+struct DataLaunchedPills: View {
+    let client: DataClient
+    let thread: String
+    let items: [DLaunchedThread]
+    var body: some View {
+        let pills = DLaunchedThread.dedupe(items)
+        if !pills.isEmpty {
+            FlowRow(spacing: 6) {
+                ForEach(pills) { item in
+                    Button {
+                        let raw = item.openUrl
+                        if let u = URL(string: raw) ?? raw.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed).flatMap(URL.init(string:)) {
+                            client.openLink(u, thread: thread)
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.triangle.branch").font(.system(size: 9, weight: .semibold)).foregroundStyle(BackplaneDesign.accent)
+                            Text(item.displayLabel).dmono(11).lineLimit(1).truncationMode(.tail)
+                            Image(systemName: "arrow.up.right").font(.system(size: 8, weight: .semibold)).opacity(0.7)
+                        }
+                        .foregroundStyle(BackplaneDesign.text)
+                        .padding(.horizontal, 9).padding(.vertical, 5)
+                        .overlay(Capsule().strokeBorder(BackplaneDesign.line, lineWidth: 1))
+                        .contentShape(Capsule())
+                    }.buttonStyle(.plain).accessibilityIdentifier("data.entry.launched")
+                }
+            }.padding(.top, 2)
+        }
+    }
+}
+
 struct DataPushCard: View {
     let client: DataClient
     let thread: String
@@ -4073,7 +4657,7 @@ struct DataPushCard: View {
             Group {
                 if isAcked { Text(Tr.k("push.card.markunread")).dmono(11).foregroundStyle(BackplaneDesign.dim) }
                 else { Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(BackplaneDesign.dim) }
-            }.frame(minWidth: 28, minHeight: 28).contentShape(Rectangle())
+            }.frame(minWidth: 44, minHeight: 28).dTapArea(height: 28)
         }.buttonStyle(.plain).accessibilityLabel(streamed(Tr.k(isAcked ? "push.card.markunread" : "push.card.markread"))).accessibilityIdentifier("push.ack")
     }
     private func pill(_ l: DPushLink, primary: Bool) -> some View {
@@ -4317,6 +4901,7 @@ struct DataAskCard: View {
                 Rectangle().fill(BackplaneDesign.accent).frame(width: 3)
             }
         }
+        .clipShape(RoundedRectangle(cornerRadius: DRadius.card)) // the bar too, or its ends stand out past the corners
         .accessibilityIdentifier("data.entry.ask")
         .onAppear {
             guard entry.ask?.isOpen == true, let words = client.drafts[box] else { return }
@@ -4413,12 +4998,8 @@ struct DataAskCard: View {
             Spacer(minLength: 4)
             // a sign-in card has its own Cancel; an approval's Deny is its way out
             if let ask, ask.isOpen, ask.kind == "input", ask.authServer.isEmpty {
-                Button { Task { await client.answer(thread, ask: ask.id, option: "") } } label: {
-                    Text(Tr.k("approval.dismiss")).dui(13).foregroundStyle(BackplaneDesign.dim)
-                        .padding(.horizontal, 8).frame(minHeight: 44).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain).padding(.vertical, -14).padding(.trailing, -8)
-                .accessibilityIdentifier("data.ask.dismiss")
+                DDismissX(label: Tr.k("approval.dismiss")) { Task { await client.answer(thread, ask: ask.id, option: "") } }
+                    .accessibilityIdentifier("data.ask.dismiss")
             }
         }
         Text(ask?.question ?? entry.text).dui(15).foregroundStyle(BackplaneDesign.text).textSelection(.enabled)
@@ -4485,21 +5066,21 @@ struct DataAskCard: View {
         } else if let a = ask?.answered { Text(a.isEmpty ? Tr.k("ask.dismissed") : Tr.ios_ask_answered(answer: Tr.t(a))).dui(13).foregroundStyle(BackplaneDesign.dim) }
     }
 
-    @ViewBuilder
-    private func planBody(ask: DAsk?) -> some View {
-        let content = ask?.question ?? entry.text
+    private func planTitle(_ ask: DAsk?) -> some View {
         HStack(spacing: 6) {
             Text(Tr.t((ask?.head.isEmpty == false ? ask!.head : "Proposed plan")))
-                .dmono(12, bold: true)
-                .foregroundStyle(BackplaneDesign.text)
+                .dui(14, weight: .semibold).foregroundStyle(BackplaneDesign.text).lineLimit(1)
             if ask?.isOpen == true {
                 Text(Tr.k("gpui.ask.plan.ready"))
-                    .dmono(10, bold: true)
+                    .dui(11, weight: .semibold).lineLimit(1).fixedSize()
                     .foregroundStyle(PhaseColor.input)
                     .padding(.horizontal, 7).padding(.vertical, 1)
                     .overlay(Capsule().strokeBorder(PhaseColor.input.opacity(0.65), lineWidth: 1))
             }
-            Spacer(minLength: 4)
+        }
+    }
+    private func planTools(_ content: String) -> some View {
+        HStack(spacing: 6) {
             Button(streamed(Tr.k(copied ? "mobile.plan.copied" : "common.copy"))) {
                 UIPasteboard.general.string = content
                 copied = true
@@ -4512,6 +5093,15 @@ struct DataAskCard: View {
             }
             .buttonStyle(DButton(compact: true))
             .accessibilityIdentifier("data.ask.expand")
+        }.fixedSize()
+    }
+
+    @ViewBuilder
+    private func planBody(ask: DAsk?) -> some View {
+        let content = ask?.question ?? entry.text
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) { planTitle(ask); Spacer(minLength: 4); planTools(content) }
+            VStack(alignment: .leading, spacing: 8) { planTitle(ask); planTools(content) }
         }
 
         Group {
@@ -4530,25 +5120,24 @@ struct DataAskCard: View {
         .dbox(fill: BackplaneDesign.background)
 
         if ask?.isOpen == true {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(ask!.options) { o in
-                        let isPrimary = o.id == "accept" || o.id == "implement"
-                        Button {
-                            Task { await client.answer(thread, ask: ask!.id, option: o.id) }
-                        } label: {
-                            Text(Tr.t(o.label))
-                        }
-                        .buttonStyle(DButton(primary: isPrimary, compact: false))
-                        .accessibilityIdentifier("data.ask." + o.id)
+            // they wrap: a row that scrolled sideways cut an answer off at larger text, with nothing to say there was more
+            McpFlow(spacing: 8) {
+                ForEach(ask!.options) { o in
+                    let isPrimary = o.id == "accept" || o.id == "implement"
+                    Button {
+                        Task { await client.answer(thread, ask: ask!.id, option: o.id) }
+                    } label: {
+                        Text(Tr.t(o.label))
                     }
-                    if ask?.revise == true {
-                        Button(Tr.k("gpui.ask.plan.revise")) {
-                            revising.toggle()
-                        }
-                        .buttonStyle(DButton(primary: revising, compact: false))
-                        .accessibilityIdentifier("data.ask.revise")
+                    .buttonStyle(DButton(primary: isPrimary, compact: false))
+                    .accessibilityIdentifier("data.ask." + o.id)
+                }
+                if ask?.revise == true {
+                    Button(Tr.k("gpui.ask.plan.revise")) {
+                        revising.toggle()
                     }
+                    .buttonStyle(DButton(primary: revising, compact: false))
+                    .accessibilityIdentifier("data.ask.revise")
                 }
             }
             if ask?.revise == true && revising {
@@ -4583,6 +5172,7 @@ struct DataImprovementsView: View {
     let client: DataClient
     @Environment(\.openURL) private var openURL
     @State private var text = ""
+    @State private var sendingIdea = false
     @State private var box = "" // kept on disk as a new thread's text is
     @State private var project = ""
     @State private var sent = ""
@@ -4612,11 +5202,22 @@ struct DataImprovementsView: View {
                         }.accessibilityIdentifier("improvements.project.\(r.id)")
                     }
                     Button(Tr.t("Send to an agent thread")) {
-                        let p = project
-                        Task { if (try? await client.createThread(project: p, text: "Improvement idea for this app:\n\n" + text)) != nil { sent = "Thread started in Threads."; text = ""; client.putDraft(box, "") } }
+                        guard !sendingIdea else { return }
+                        let p = project, idea = text
+                        sendingIdea = true
+                        Task {
+                            defer { sendingIdea = false }
+                            do {
+                                _ = try await client.createThread(project: p, text: "Improvement idea for this app:\n\n" + idea)
+                                sent = "Thread started in Threads."
+                                if ImprovementSend.canClear(idea, visible: text, stored: client.drafts[box]) {
+                                    text = ""; client.putDraft(box, "")
+                                }
+                            } catch { client.refused(error) }
+                        }
                     }
                     .buttonStyle(DButton(primary: true))
-                    .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || client.conn != .online || project.isEmpty).accessibilityIdentifier("improvements.thread")
+                    .disabled(sendingIdea || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || client.conn != .online || project.isEmpty).accessibilityIdentifier("improvements.thread")
                     if !sent.isEmpty { Text(Tr.t(sent)).dmono(12).foregroundStyle(BackplaneDesign.dim) }
                     Text(Tr.t("Starts a thread on your hub in the chosen project with this text.")).dmono(11).foregroundStyle(BackplaneDesign.dim)
                 }
@@ -4957,14 +5558,12 @@ struct DataOrderCard: View {
                     }.padding(.vertical, 5).contentShape(Rectangle())
                 }.buttonStyle(.plain).accessibilityIdentifier("thread.order.fold")
                 if !folded && canCancel && order.canCancelOrDismiss {
-                    Button(streamed(Tr.t(order.cancellable ? "Cancel" : "Dismiss"))) {
-                        if order.cancelNeedsConfirm { confirmCancel = true } else { onCancel() }
+                    Button { if order.cancelNeedsConfirm { confirmCancel = true } else { onCancel() } } label: {
+                        Text(Tr.t(order.cancellable ? "Cancel" : "Dismiss")).dui(12, weight: .medium)
+                            .foregroundStyle(cancelling ? BackplaneDesign.faint : BackplaneDesign.dim)
+                            .fixedSize().padding(.leading, 6).frame(minWidth: 44, minHeight: 28).dTapArea(height: 28)
                     }
-                    .buttonStyle(.plain)
-                    .dmono(11)
-                    .foregroundStyle(cancelling ? BackplaneDesign.faint : BackplaneDesign.dim)
-                    .disabled(cancelling)
-                    .padding(.vertical, 5)
+                    .buttonStyle(.plain).disabled(cancelling)
                     .accessibilityIdentifier("thread.order.cancel")
                 }
             }
@@ -5060,7 +5659,7 @@ struct AskPairView: View {
 /// A machine's word with " · away" when it does not answer (the hub's `away`), in the language on show.
 func dAway(_ label: String, _ away: Bool) -> String { away ? Tr.ios_machine_away(label: label) : label }
 
-/// Infinite context: the thread's memory bar over the composer's chips, in the hub's words (`thread.memory`).
+/// Infinite context: the thread's memory line in the usage sheet, in the hub's words (`thread.memory`).
 struct MemoryBar: View {
     let m: DMemory
     var body: some View {
@@ -5233,7 +5832,7 @@ struct DataFileChip: View {
         HStack(spacing: 6) {
             Image(systemName: "doc").font(.system(size: 13)).foregroundStyle(BackplaneDesign.dim)
             Text(verbatim: streamed(name)).dmono(12).foregroundStyle(BackplaneDesign.text).lineLimit(1).truncationMode(.middle).frame(maxWidth: 220, alignment: .leading)
-            if let remove { Button(action: remove) { Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(BackplaneDesign.dim).frame(width: 28, height: 28) }.buttonStyle(.plain).accessibilityLabel(Tr.t("Remove")) }
+            if let remove { Button(action: remove) { Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(BackplaneDesign.dim).frame(width: 44, height: 32).dTapArea(height: 32) }.buttonStyle(.plain).accessibilityLabel(Tr.t("Remove")) }
         }.padding(.leading, 8).padding(.trailing, remove == nil ? 10 : 2).frame(minHeight: 32)
         .background(BackplaneDesign.raised, in: RoundedRectangle(cornerRadius: DRadius.control)).overlay(RoundedRectangle(cornerRadius: DRadius.control).strokeBorder(BackplaneDesign.line, lineWidth: 1))
     }
@@ -5312,37 +5911,65 @@ struct DataPendingPics: View {
     }
 }
 
+#if DEBUG && targetEnvironment(simulator)
+/// XCTest waits for scrolling to stop before injecting its next touch. Activate the
+/// actual Latest button while its list is still decelerating, on the main actor.
+private struct FlingActivation: PrimitiveButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Button(configuration).buttonStyle(.plain)
+            .task { @MainActor in
+                guard let position = DataClient.shared.gatePosition else { return }
+                while !Task.isCancelled {
+                    if position.isDecelerating {
+                        configuration.trigger()
+                        return
+                    }
+                    try? await Task.sleep(for: .milliseconds(16))
+                }
+            }
+    }
+}
+#endif
+
 /// A sibling of the viewport, so the last row remains fully readable.
 struct ChatDock<Row: Identifiable>: ViewModifier where Row.ID == String {
     let atEnd: Bool
     let items: [Row]
     private var tail: String? { items.last?.id }
     let tag: String
+    /// Over the last rows instead of under them: a short view keeps its height for what is read.
+    var floats = false
     let jump: () -> Void
     @State private var unread = 0
 
+    private var latest: some View {
+        Button(action: jump) {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.down")
+                Text(unread > 0 ? Tr.native_thread_new(n: String(unread)) : Tr.k("native.thread.latest"))
+            }
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(unread > 0 ? BackplaneDesign.accent : BackplaneDesign.text)
+            .padding(.horizontal, 14).frame(minHeight: 34)
+            .background(BackplaneDesign.raised, in: Capsule())
+            .overlay(Capsule().strokeBorder(unread > 0 ? BackplaneDesign.accent : BackplaneDesign.line, lineWidth: 1))
+            .frame(minHeight: 44).contentShape(Rectangle())
+        }
+        #if DEBUG && targetEnvironment(simulator)
+        .buttonStyle(FlingActivation())
+        #else
+        .buttonStyle(.plain)
+        #endif
+        .accessibilityLabel(Tr.t("Jump to the end"))
+        .accessibilityValue(unread > 0 ? String(unread) : "")
+        .accessibilityIdentifier("data.\(tag).bottom")
+        .transition(.opacity)
+    }
+
     func body(content: Content) -> some View {
         VStack(spacing: 0) {
-            content
-            if !atEnd, tail != nil {
-                Button(action: jump) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "arrow.down")
-                        Text(unread > 0 ? Tr.native_thread_new(n: String(unread)) : Tr.k("native.thread.latest"))
-                    }
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(unread > 0 ? BackplaneDesign.accent : BackplaneDesign.text)
-                    .padding(.horizontal, 14).frame(minHeight: 34)
-                    .background(BackplaneDesign.raised)
-                    .border(unread > 0 ? BackplaneDesign.accent : BackplaneDesign.line)
-                    .frame(minHeight: 44).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(Tr.t("Jump to the end"))
-                .accessibilityValue(unread > 0 ? String(unread) : "")
-                .accessibilityIdentifier("data.\(tag).bottom")
-                .transition(.opacity)
-            }
+            content.overlay(alignment: .bottomTrailing) { if floats, !atEnd, tail != nil { latest.padding(.trailing, 12) } }
+            if !floats, !atEnd, tail != nil { latest }
         }
         .onChange(of: tail) { old, _ in
             unread = ThreadScrollLogic.unread(unread, old: old, rows: items, atEnd: atEnd)
@@ -5381,7 +6008,7 @@ struct ChatFeed<Row: Identifiable, Rows: View>: View where Row.ID == String {
                 }
             }
             .modifier(ChatDock(atEnd: atEnd, items: items, tag: tag) {
-                position.jumpToLatest { proxy.scrollTo("chat.end", anchor: .bottom) }
+                if position.jumpToLatest(fallback: { proxy.scrollTo("chat.end", anchor: .bottom) }) { atEnd = true }
             })
         }
     }

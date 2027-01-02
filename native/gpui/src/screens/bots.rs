@@ -58,8 +58,6 @@ pub fn form_fields(data: &Value) -> Vec<Field> {
 
 /// A task's run-form field for one of its parameters.
 pub fn task_field(slug: &str, param: &str) -> String { format!("tk.{slug}.{param}") }
-/// The task whose Delete was pressed once (a second press deletes; any other press of this page clears it): Teach's `asking`.
-static ASKING: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 fn run_task(this: &mut Backplane, slug: &str, params: &[String], cx: &mut Context<Backplane>) {
     let mut o = serde_json::Map::new();
     for p in params { let v = this.screens.fields.get(&task_field(slug, p)).map(|s| s.input.read(cx).content.to_string()).unwrap_or_default(); o.insert(p.clone(), json!(v)); }
@@ -67,16 +65,16 @@ fn run_task(this: &mut Backplane, slug: &str, params: &[String], cx: &mut Contex
     cx.notify();
 }
 fn delete_task(this: &mut Backplane, slug: &str, cx: &mut Context<Backplane>) {
-    let again = { let mut a = ASKING.lock().unwrap(); if *a == slug { a.clear(); true } else { *a = slug.to_string(); false } };
-    if again { let _ = this.tx.try_send(act("task-del", slug)); }
-    cx.notify();
+    if super::confirm::accept(cx, format!("task:{}:{slug}", string(&this.data["bot"], "id"))) {
+        let _ = this.tx.try_send(act("task-del", slug));
+    }
 }
 /// The Tasks tab (MBots.tasks.tab): a card per task with its run form, Run and Delete (which asks first), then the newest runs.
 fn tasks_page(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String, FieldSlot>, bot: &Value) -> AnyElement {
     let c = |n: &str| theme::color(light, n);
     let items: Vec<&Value> = arr(bot, "tasks").collect();
     if items.is_empty() { return div().p_3().text_color(c("dim")).child(trs("No tasks yet. Tasks this bot learns in its Browser tab are listed here.")).into_any_element(); }
-    let asking = ASKING.lock().unwrap().clone();
+    let owner = string(bot, "id");
     let mut col = div().flex().flex_col();
     for (i, t) in items.into_iter().enumerate() {
         let slug = string(t, "slug"); let names: Vec<String> = arr(t, "params").map(|p| string(p, "name")).collect();
@@ -87,7 +85,7 @@ fn tasks_page(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String,
         let (s1, s2, n2) = (slug.clone(), slug.clone(), names.clone());
         card = card.child(div().flex().gap_2()
             .child(div().id(SharedString::from(format!("task-run-{i}"))).px_2().py_1().text_size(crate::scale::tpx(12.)).cursor_pointer().border_1().bg(c("accent")).text_color(c("on-accent")).border_color(c("accent")).child(trs("Run")).on_click(cx.listener(move |this, _, _, cx| run_task(this, &s1, &n2, cx))))
-            .child(div().id(SharedString::from(format!("task-del-{i}"))).px_2().py_1().text_size(crate::scale::tpx(12.)).cursor_pointer().border_1().bg(c("raise")).border_color(c("line")).hover(|s| s.bg(c("panel"))).child(if asking == slug { trs("Delete this task?") } else { trs("Delete") }).on_click(cx.listener(move |this, _, _, cx| delete_task(this, &s2, cx)))));
+            .child(div().id(SharedString::from(format!("task-del-{i}"))).px_2().py_1().text_size(crate::scale::tpx(12.)).cursor_pointer().border_1().bg(c("raise")).border_color(c("line")).hover(|s| s.bg(c("panel"))).child(if super::confirm::since(cx, &format!("task:{owner}:{slug}")).is_some() { trs("Delete this task?") } else { trs("Delete") }).on_click(cx.listener(move |this, _, _, cx| delete_task(this, &s2, cx)))));
         col = col.child(card);
     }
     let runs: Vec<&Value> = arr(bot, "taskRuns").collect();
@@ -121,7 +119,14 @@ fn btn(cx: &mut Context<Backplane>, light: bool, id: String, label: String, on: 
     let c = |n: &str| theme::color(light, n);
     let d = div().id(SharedString::from(id)).px_2().py_1().text_size(crate::scale::tpx(12.)).cursor_pointer().border_1();
     let d = if on { d.bg(c("accent")).text_color(c("on-accent")).border_color(c("accent")) } else { d.bg(c("raise")).border_color(c("line")).hover(|s| s.bg(c("panel"))) };
-    d.child(label).on_click(cx.listener(move |this, _, _, cx| { super::settings::flush_fields(this); let _ = this.tx.try_send(cmd(&arg)); cx.notify(); })).into_any_element()
+    let key = match cmd(&arg) {
+        Command::Action(op, _) if matches!(op.as_str(), "mem-forget" | "hook-revoke" | "routine-delete") => Some(format!("{op}:{arg}")),
+        _ => None,
+    };
+    let label = if let Some(k) = &key { super::confirm::label(cx, k, label) } else { label };
+    d.child(label).on_click(cx.listener(move |this, _, _, cx| {
+        if let Some(k) = &key { if !super::confirm::accept(cx, k.clone()) { return } }
+        super::settings::flush_fields(this); let _ = this.tx.try_send(cmd(&arg)); cx.notify(); })).into_any_element()
 }
 fn tab_cmd(id: &str) -> Command { act("bot-tab", id) }
 fn memory_cmd(from: &str) -> Command { act("bot-memory", from) }
@@ -191,6 +196,8 @@ pub fn send_post(this: &mut Backplane, field: &str, action: &str, cx: &mut Conte
     let bot = &this.data["bot"];
     if !can_post(bot, &trimmed) { return; }
     if trimmed.len() > crate::wire::TEXT_MAX { this.error = crate::i18n::t("gpui.hub.text.long"); cx.notify(); return }
+    if this.say_lost() { cx.notify(); return }
+    let bot = &this.data["bot"];
     if let Some(room) = super::attach::room_target(bot) {
         if super::attach::pictures(bot).len() > super::attach::MAX_FILES {
             this.error = crate::i18n::t("upload.failed");
@@ -362,7 +369,10 @@ fn routines_page(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<Stri
                 .child(div().flex_1())
                 .child(btn(cx, light, format!("rt-on-{i}"), if r["on"] == true { trs("On") } else { trs("Off") }, r["on"] == true, routine_toggle, id.clone()))
                 .child(btn(cx, light, format!("rt-edit-{i}"), trs("Edit"), false, routine_edit, id.clone()))
-                .child(if r["running"] == true { div().id(SharedString::from(format!("rt-running-{i}"))).px_2().py_1().text_size(crate::scale::tpx(12.)).text_color(c("dim")).child(trs("Running")).into_any_element() } else { btn(cx, light, format!("rt-run-{i}"), trs("Run"), false, routine_run, id.clone()) })
+                .child(if r["running"] == true { div().id(SharedString::from(format!("rt-running-{i}"))).px_2().py_1().text_size(crate::scale::tpx(12.)).text_color(c("dim")).child(trs("Running")).into_any_element() }
+                    else if r["again"].is_string() { btn(cx, light, format!("rt-run-{i}"), trs("Run again"), false, |v| act("routine-again", v), string(r, "again")) }
+                    else if r["done"] == true { div().into_any_element() }
+                    else { btn(cx, light, format!("rt-run-{i}"), trs("Run"), false, routine_run, id.clone()) })
                 .child(btn(cx, light, format!("rt-del-{i}"), trs("Delete"), false, routine_delete, id)))
             .child(div().text_size(crate::scale::tpx(12.)).text_color(c("dim")).child(string(r, "prompt"))).into_any_element()
     }).collect::<Vec<_>>()).into_any_element()
@@ -503,13 +513,15 @@ fn settings_page(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<Stri
         .child(div().flex().flex_col().gap_1().child(div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(trs("Persona"))).children(field_box_h(light, fields, &field, 96.)))
         .child(div().flex().gap_2().child(div().id("bot-save").px_2().py_1().text_size(crate::scale::tpx(12.)).cursor_pointer().border_1().bg(c("accent")).text_color(c("on-accent")).border_color(c("accent")).child(trs("Save"))
             .on_click(cx.listener(move |this, _, _, cx| save_persona(this, &id, cx)))))
+        .children(crate::approval_cards_view::refusal_line(light, &format!("persona:{}", string(bot, "id"))))
+        .children(bot["mode"].is_string().then(|| mode_row(cx, light, bot["mode"] == "coordinator")))
         .children(bot["recall"].is_object().then(|| recall_row(cx, light, &bot["recall"]))) // only with the flag on (Settings > Agents)
         .child(row(&trs("Created"), string(bot, "created")))
         .children(delete_button(cx, light, bot))
         .child(super::catlounge::paw(cx, light, &string(bot, "id"))).into_any_element()
 }
 /// The bot whose Delete bot was clicked: its confirm is open (Delete bot or Cancel) until one is pressed or another bot's page arms its own.
-static BOT_DEL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static BOT_DEL: std::sync::Mutex<Option<(String, std::time::Instant)>> = std::sync::Mutex::new(None);
 /// Delete bot's confirm, as the hub words it (`delete.ask`: the bot by name and what goes with it; bots/api.rs `delete_ask`) and what its yes sends.
 #[derive(Debug, PartialEq)]
 pub struct DeleteAsk { pub label: String, pub title: String, pub body: String, pub yes: String, pub action: String, pub value: String }
@@ -532,10 +544,12 @@ pub fn delete_press(armed: Option<&str>, bot: &str, what: &str) -> (Option<Strin
 fn delete_button(cx: &mut Context<Backplane>, light: bool, bot: &Value) -> Option<AnyElement> {
     let c = |n: &str| theme::color(light, n);
     let ask = delete_ask(bot)?;
-    let armed = BOT_DEL.lock().map_or(false, |g| g.as_deref() == Some(ask.value.as_str()));
+    let armed = BOT_DEL.lock().map_or(false, |g| g.as_ref().is_some_and(|(v, _)| v == &ask.value));
     fn press(what: &'static str, value: String, action: String) -> impl Fn(&mut Backplane, &ClickEvent, &mut Window, &mut Context<Backplane>) + 'static {
         move |this, _, _, cx| {
-            let go = BOT_DEL.lock().map_or(false, |mut g| { let (next, go) = delete_press(g.as_deref(), &value, what); *g = next; go });
+            let go = BOT_DEL.lock().map_or(false, |mut g| { if what == "yes" && g.as_ref().is_some_and(|(_, t)| super::confirm::early(*t)) { return false }
+                let (next, go) = delete_press(g.as_ref().map(|x| x.0.as_str()), &value, what);
+                *g = next.map(|v| (v, std::time::Instant::now())); go });
             if go { let _ = this.tx.try_send(act(&action, &value)); }
             cx.notify();
         }
@@ -554,6 +568,15 @@ fn delete_button(cx: &mut Context<Backplane>, light: bool, bot: &Value) -> Optio
             /* i18n-ok: a ctl id */ .child(btn("bot-delete-no", "ui:Delete bot cancel", crate::i18n::t("common.cancel"), false).on_click(cx.listener(press("no", ask.value.clone(), ask.action.clone())))))
         .into_any_element())
 }
+/// Settings' long work (the hub's bots/own.rs): in threads of the bot's own, so its chat stays free, or in its chat.
+fn mode_row(cx: &mut Context<Backplane>, light: bool, own: bool) -> AnyElement {
+    let c = |n: &str| theme::color(light, n);
+    div().flex().flex_col().gap_1().child(div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(t("gpui.bots.mode")))
+        .child(div().flex().gap_2().items_center()
+            .child(btn(cx, light, "bot-mode-own".into(), t("gpui.bots.mode.own"), own, mode_cmd, "coordinator".to_string()))
+            .child(btn(cx, light, "bot-mode-chat".into(), t("gpui.bots.mode.chat"), !own, mode_cmd, "worker".to_string()))).into_any_element()
+}
+fn mode_cmd(v: &str) -> Command { act("bot-mode", v) }
 /// Settings' infinite context (the hub's bots/recall): the switch, and how far the memory tree is written.
 fn recall_row(cx: &mut Context<Backplane>, light: bool, r: &Value) -> AnyElement {
     let c = |n: &str| theme::color(light, n);
@@ -590,22 +613,50 @@ pub fn persona_field(bot: &str) -> String { format!("bp.{bot}") }
 pub fn save_persona(this: &mut Backplane, bot: &str, cx: &mut Context<Backplane>) {
     let Some(input) = this.screens.fields.get(&persona_field(bot)).map(|s| s.input.clone()) else { return };
     let text = input.read(cx).content.to_string();
+    crate::approval_cards_view::clear_refusal(&format!("persona:{bot}")); cx.notify();
     let _ = this.tx.try_send(Command::Rpc("bots.edit".into(), super::settings::Secret(serde_json::json!({"bot": bot, "persona": text})), "botedit"));
 }
+/// The answer to that Save (`hub::answer_text`): a refusal is kept for the page of the bot it was for. One that never reached the hub has plain words and
+/// names no bot: it is the one on show (`shown`).
+pub fn persona_answered(ok: bool, answer: &str, shown: &str) {
+    if ok { return }
+    let v: Value = serde_json::from_str(answer).unwrap_or(Value::Null);
+    let (bot, why) = (v["asked"]["bot"].as_str().unwrap_or(shown), v["error"].as_str().unwrap_or(answer));
+    crate::approval_cards_view::keep_refusal("persona", "bot", &json!({"ok": false, "error": why, "asked": {"bot": bot}}));
+}
 
-/// What the last webhook request answered, shown on the Hooks tab until the next one: a new hook's secret (once), or a token and where to post.
-static REVEAL: std::sync::Mutex<Value> = std::sync::Mutex::new(Value::Null);
+/// What the last webhook request answered: a new hook's secret (once), or a token and where to post. Shown on the Hooks tab of the bot it was asked for
+/// until the next one, or until that page is left.
+#[derive(Default)]
+struct Reveal { bot: String, what: Value, /** its page has been on show with it */ seen: bool }
+static REVEAL: std::sync::Mutex<Option<Reveal>> = std::sync::Mutex::new(None);
 /// What a webhook request answered. The hub's replies for these are flat, like the secret ones: `{t, id, ok, tokenHook, token, tokenUrl}`, no `result`. What it reveals goes to the screen only: never a log line.
+/// `asked` is the bot it was for (`hub::asked_for`).
 pub fn hook_answer(reply: &Value) -> Value {
-    if reply["result"].is_object() { return reply["result"].clone() }
-    let mut o = reply.as_object().cloned().unwrap_or_default();
+    let mut o = if reply["result"].is_object() { reply["result"].clone() } else { reply.clone() }.as_object().cloned().unwrap_or_default();
     for k in ["t", "id", "ok"] { o.remove(k); }
+    if reply["ok"] != true { o = json!({"error": super::settings::reply_error(reply)}).as_object().cloned().unwrap_or_default(); }
+    if reply["asked"].is_object() { o.insert("asked".into(), reply["asked"].clone()); }
     Value::Object(o)
+}
+/// The answer for the page of its bot. One that never reached the hub has plain words and names no bot: it is the one on show (`shown`).
+fn revealed(ok: bool, answer: &str, shown: &str) -> Reveal {
+    let mut what: Value = serde_json::from_str(answer).ok().filter(Value::is_object).unwrap_or_else(|| json!({"error": answer}));
+    let asked = what.as_object_mut().and_then(|o| o.remove("asked")).unwrap_or_default();
+    /* i18n-ok: drawn through tr */ if !ok && what["error"].as_str().is_none_or(str::is_empty) { what["error"] = json!("The hub refused it."); }
+    Reveal { bot: asked["bot"].as_str().unwrap_or(shown).to_string(), what, seen: false }
+}
+/// At each picture: what was on show goes with its page; one that came while the person was elsewhere waits for its own.
+pub fn reveal_follows(data: &Value) { follows(&mut REVEAL.lock().unwrap(), &data["bot"]) }
+fn follows(r: &mut Option<Reveal>, bot: &Value) {
+    let Some(x) = r else { return };
+    if bot["tab"] == "hooks" && bot["id"] == x.bot.as_str() { x.seen = true } else if x.seen { *r = None }
 }
 /// The answer of `bots.hook` / `bots.hook_token` (the hub hands the whole reply on for these tags).
 pub fn hook_done(this: &mut Backplane, _tag: &str, ok: bool, why: &str, cx: &mut Context<Backplane>) {
-    /* i18n-ok: drawn through tr */ *REVEAL.lock().unwrap() = if ok { serde_json::from_str(why).unwrap_or(Value::Null) } else { json!({"error": if why.is_empty() { "The hub refused it.".to_string() } else { why.to_string() }}) };
-    if ok { if let Some(input) = this.screens.fields.get("hk.name").map(|s| s.input.clone()) { input.update(cx, |i, cx| i.set(String::new(), cx)); } }
+    let r = revealed(ok, why, &string(&this.data["bot"], "id")); let here = this.data["bot"]["id"] == r.bot.as_str();
+    *REVEAL.lock().unwrap() = Some(r); reveal_follows(&this.data);
+    if ok && here { if let Some(input) = this.screens.fields.get("hk.name").map(|s| s.input.clone()) { input.update(cx, |i, cx| i.set(String::new(), cx)); } }
     let _ = this.tx.try_send(act("hook-refresh", "")); cx.notify();
 }
 fn new_hook(this: &mut Backplane, bot: &str, cx: &mut Context<Backplane>) {
@@ -613,7 +664,9 @@ fn new_hook(this: &mut Backplane, bot: &str, cx: &mut Context<Backplane>) {
     let _ = this.tx.try_send(Command::Rpc("bots.hook".into(), super::settings::Secret(json!({"bot": bot, "name": if name.is_empty() { "webhook".to_string() } else { name }})), "hook-new")); cx.notify();
 }
 fn hook_token(this: &mut Backplane, hook: &str, op: &str, cx: &mut Context<Backplane>) {
-    let _ = this.tx.try_send(Command::Rpc("bots.hook_token".into(), super::settings::Secret(json!({"hook": hook, "op": op})), "hook-token")); cx.notify();
+    if op != "show" && !super::confirm::accept(cx, format!("token:{op}:{hook}")) { return }
+    let bot = string(&this.data["bot"], "id"); // (for the answer: whose page it goes on)
+    let _ = this.tx.try_send(Command::Rpc("bots.hook_token".into(), super::settings::Secret(json!({"hook": hook, "op": op, "bot": bot})), "hook-token")); cx.notify();
 }
 fn chip(cx: &mut Context<Backplane>, light: bool, id: String, label: &str, accent: bool, f: impl Fn(&mut Backplane, &mut Context<Backplane>) + 'static) -> AnyElement {
     let c = |n: &str| theme::color(light, n);
@@ -663,7 +716,7 @@ fn hooks_page(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String,
     let mut col = div().flex().flex_col();
     col = col.child(div().flex().gap_2().items_center().px_3().py_2().border_b_1().border_color(c("line"))
         .children(field_box(light, fields, "hk.name")).child(chip(cx, light, "hook-new".into(), &trs("New webhook"), true, move |t, cx| new_hook(t, &bot_id, cx))));
-    let r = REVEAL.lock().unwrap().clone();
+    let r = REVEAL.lock().unwrap().as_ref().filter(|r| bot["id"] == r.bot.as_str()).map(|r| r.what.clone()).unwrap_or_default();
     if r.is_object() {
         let line = |k: &str, v: String| div().flex().gap_2().child(div().w(crate::scale::tpx(80.)).text_color(c("dim")).child(k.to_string())).child(div().child(v));
         let mut box_ = div().flex().flex_col().gap_1().px_3().py_2().border_b_1().border_color(c("line")).bg(c("raise")).text_size(crate::scale::tpx(12.));
@@ -680,8 +733,8 @@ fn hooks_page(cx: &mut Context<Backplane>, light: bool, fields: &HashMap<String,
             .child(div().font_weight(FontWeight::BOLD).child(string(h, "name"))).child(div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(string(h, "path")))
             .child(div().flex_1()).child(div().text_size(crate::scale::tpx(11.)).text_color(c("faint")).child(tf("gpui.bots.hook.calls", &[("n", h["count"].as_u64().unwrap_or(0).into())])))
             .child(chip(cx, light, format!("hook-tok-{i}"), &trs("Token"), false, move |t, cx| hook_token(t, &a, "show", cx)))
-            .child(chip(cx, light, format!("hook-new-tok-{i}"), &trs("New token"), false, move |t, cx| hook_token(t, &b, "new", cx)))
-            .child(chip(cx, light, format!("hook-no-tok-{i}"), &trs("No token"), false, move |t, cx| hook_token(t, &d, "off", cx)))
+            .child(chip(cx, light, format!("hook-new-tok-{i}"), &super::confirm::label(cx, &format!("token:new:{b}"), trs("New token")), false, move |t, cx| hook_token(t, &b, "new", cx)))
+            .child(chip(cx, light, format!("hook-no-tok-{i}"), &super::confirm::label(cx, &format!("token:off:{d}"), trs("No token")), false, move |t, cx| hook_token(t, &d, "off", cx)))
             .child(btn(cx, light, format!("hook-{i}"), trs("Revoke"), false, hook_revoke, string(h, "id"))).into_any_element()
     }).collect::<Vec<_>>()).into_any_element()
 }
@@ -876,6 +929,31 @@ mod hook_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test] fn a_webhooks_secret_stands_on_its_own_bots_page_and_goes_with_it() {
+        use super::{follows, hook_answer, revealed}; use crate::hub::asked_for; use serde_json::json;
+        let page = |id: &str, tab: &str| json!({"kind": "bot", "id": id, "tab": tab});
+        let mut x = json!({"t": "reply", "id": 7, "ok": true, "secret": "s1", "path": "/hook/h1"}); x["asked"] = asked_for("bots.hook", &json!({"bot": "a", "name": "n"})).unwrap();
+        // it came while another bot's page was on show: kept for its own, and gone once that was left
+        let mut r = Some(revealed(true, &hook_answer(&x).to_string(), "b")); assert_eq!(r.as_ref().unwrap().bot, "a"); assert_eq!(r.as_ref().unwrap().what, json!({"secret": "s1", "path": "/hook/h1"}));
+        follows(&mut r, &page("b", "hooks")); assert!(r.is_some()); follows(&mut r, &page("a", "hooks")); assert!(r.is_some()); follows(&mut r, &page("a", "hooks")); assert!(r.is_some());
+        for left in [page("b", "hooks"), page("a", "settings"), json!(null)] {
+            let mut r = Some(revealed(true, &hook_answer(&x).to_string(), "a")); follows(&mut r, &page("a", "hooks")); follows(&mut r, &left); assert!(r.is_none(), "{left}");
+        }
+        // a refusal: the hub's words, on the page that asked; one that never reached the hub, on the one on show
+        x = json!({"ok": false, "result": {"error": "no such webhook"}, "error": "no such webhook", "asked": {"bot": "a"}});
+        let r = revealed(false, &hook_answer(&x).to_string(), "b"); assert_eq!((r.bot.as_str(), &r.what), ("a", &json!({"error": "no such webhook"})));
+        let r = revealed(false, "the hub is away", "b"); assert_eq!((r.bot.as_str(), &r.what["error"]), ("b", &json!("the hub is away"))); // i18n-ok: test
+        assert_eq!(revealed(false, "", "b").what["error"], "The hub refused it."); // i18n-ok: test
+    }
+    #[test] fn a_refused_persona_is_said_on_the_page_of_its_bot() {
+        use crate::{approval_cards_view::{clear_refusal, refusal_at}, hub::{answer_text, asked_for}, i18n}; use serde_json::json;
+        i18n::with_lang("en", || {
+            let mut x = json!({"ok": false, "error": "no such bot"}); x["asked"] = asked_for("bots.edit", &json!({"bot": "b1", "persona": "kind"})).unwrap();
+            super::persona_answered(false, &answer_text(&x), "b2"); assert!(refusal_at("persona:b1").unwrap().ends_with("no such bot")); assert_eq!(refusal_at("persona:b2"), None);
+            super::persona_answered(false, "the hub is away", "b2"); assert!(refusal_at("persona:b2").unwrap().ends_with("the hub is away")); // i18n-ok: test
+            clear_refusal("persona:b1"); super::persona_answered(true, "{}", "b1"); assert_eq!(refusal_at("persona:b1"), None);
+        });
+    }
     #[test] fn a_rooms_row_is_found_by_its_posts_id_and_one_without_by_its_place() {
         let posts = [serde_json::json!({"id": "a"}), serde_json::json!({"text": "from an older machine"}), serde_json::json!({"id": "c"})];
         for (i, p) in posts.iter().enumerate() { assert_eq!(super::super::timeline::row_at(&posts, &super::post_key(p, i)), Some(i)); }
@@ -921,3 +999,30 @@ mod tests {
         assert_eq!(delete_press(None, "b1", "yes"), (None, false), "nothing armed: nothing deleted");
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+crate::screens::text_bounds::isolated_window!(r154_token, |a, cx, rx| {
+    hook_token(a, "hook", "new", cx);
+    assert!(rx.try_recv().is_err());
+});
+#[cfg(all(test, target_os = "linux"))]
+crate::screens::text_bounds::isolated_window!(r154_settings_task, |a, cx, rx| {
+    delete_task(a, "one", cx);
+    delete_task(a, "one", cx);
+    assert!(rx.try_recv().is_err());
+});
+
+#[cfg(all(test, target_os = "linux"))]
+crate::screens::text_bounds::isolated_window!(r154_bot_tabs, |a, cx, _| {
+    a.data = json!({"bot":{"kind":"bot","id":"b","tab":"hooks"}});
+    crate::screens::settings::sync(a, cx);
+    a.screens.fields["hk.name"].input.clone().update(cx, |i,cx| i.set("mine".into(),cx));
+    for tab in ["settings", "hooks"] {
+        a.data["bot"]["tab"] = json!(tab);
+        crate::screens::settings::sync(a, cx);
+    }
+    assert_eq!(a.screens.fields["hk.name"].input.read(cx).content.as_ref(), "mine");
+    a.data["bot"]["id"] = json!("other");
+    crate::screens::settings::sync(a, cx);
+    assert!(a.screens.fields["hk.name"].input.read(cx).content.is_empty());
+});

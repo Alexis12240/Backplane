@@ -199,7 +199,7 @@ def main():
     ap.add_argument("--port", type=int, default=3914)
     ap.add_argument("--display", type=int, default=94)
     ap.add_argument("--code-mode", action="store_true", help="Exercise desktop TypeScript input and live MCP edits only (requires xclip)")
-    ap.add_argument("--legacy-sc", action="append", help="Check clean close on a copy of each older .sc instead of the built-in format 95 fixture")
+    ap.add_argument("--legacy-sc", action="append", help="Check clean close on a copy of each older .sc instead of the built-in format 95 and 108 fixtures")
     args = ap.parse_args()
 
     CLIENT = os.path.abspath(args.client_bin)
@@ -371,13 +371,13 @@ os.execv(sys.executable, [sys.executable, {P("bin", "standin_rows.py")!r}] + a)
         # Default close is also used when the hub reaps a parked pane. Wait for
         # the actual design to be active and the process to exit before comparing.
         if not args.code_mode:
-            for index, source in enumerate(args.legacy_sc or [None]):
+            for index, source in enumerate(args.legacy_sc or [95, 108]):
                 legacy = P(f"proj/mech/legacy-{index}.sc")
-                if source:
+                if isinstance(source, str):
                     shutil.copyfile(source, legacy)
                 else:
-                    # A box saved by 0.67, without the optional caches and thumbnail.
-                    document = os.path.join(REPO, "test", "fixtures", "solidcraft", "box-95.json")
+                    # Boxes saved by 0.67 and 0.78, without the optional caches and thumbnail.
+                    document = os.path.join(REPO, "test", "fixtures", "solidcraft", f"box-{source}.json")
                     with zipfile.ZipFile(legacy, "w") as archive:
                         archive.write(document, "document.json")
                         archive.writestr("container.json", '{"format":"solidcraft-container/1"}')
@@ -584,13 +584,33 @@ os.execv(sys.executable, [sys.executable, {P("bin", "standin_rows.py")!r}] + a)
             wait_for(lambda: pane_bounds() == bounds)
             after = sha256_file(design)
             ok, result, texts = mcp_call(mcp_url, "solidcraft_run_script", {
-                "design": "mech/box.sc", "source": 'parameters.change({name:"w",expression:"45 mm"})'
+                "design": "mech/box.sc", "steps": False, "source": 'parameters.change({name:"w",expression:"45 mm"})'
             })
             assert ok and after != sha256_file(design), texts
             assert result["backplane"]["design"]["bbox"]["size"][0] == 45, result
             assert os.path.exists(f"/proc/{sc_pid}")
             shot("code-agent")
             log("code_mode", True, "Enter, Tab, paste, dry run, saved width 65, agent changed width to 45")
+
+            # Exercise the bridged BOM preview and the actual export on the same revision.
+            ok, _, texts = mcp_call(mcp_url, "solidcraft_call_command", {
+                "id": "component.from_bodies", "params": {"bodies": [summary["bodies"][0]["name"]]}
+            })
+            assert ok, texts
+            before_export = sha256_file(design)
+            folder = P("proj/mech/parts")
+            for dry in (True, False):
+                ok, _, texts = mcp_call(mcp_url, "solidcraft_call_command", {
+                    "id": "file.export_parts",
+                    "params": {"folder": "mech/parts", "name": "{component}", "dry_run": dry}
+                })
+                assert ok, texts
+                outputs = glob.glob(os.path.join(folder, "*.step"))
+                assert len(outputs) == (0 if dry else 1), (outputs, texts)
+            with open(outputs[0], "rb") as part:
+                assert part.read(13) == b"ISO-10303-21;"
+            assert before_export == sha256_file(design)
+            log("export_parts", True, "preview, one STEP, unchanged assembly")
             return
 
         # SCENARIO 1: Clean live agent edit + active editing indicator + 0px shift + camera & focus preserved

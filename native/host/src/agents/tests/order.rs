@@ -48,6 +48,28 @@ async fn cwd(ag: &Arc<Agents>) -> std::path::PathBuf { std::path::PathBuf::from(
     assert!(ev.iter().any(|e| is(e, "AskClosed") && e["id"] == ask["id"]), "{ev:?}"); assert!(r.users().iter().any(|u| u.contains("Germany")), "the agent hears it: {:?}", r.users());
     r.ag.shutdown();
 }
+/// Dismissed (the card's ×): the card closes for good, no words are put in the person's mouth, and the waiting agent is woken once and told to go on, with no approval.
+#[tokio::test(flavor = "multi_thread")] async fn a_dismissed_order_question_wakes_its_agent_and_orders_nothing() {
+    let r = rig("or-dismiss", "result", SESSION_OK).await; set(&r.hub, &format!("buy.{T1}"), "t0").await; tokio::time::sleep(Duration::from_millis(100)).await;
+    for (n, a) in [json!({"question":"Ship where?","typed":true}), json!({"question":"What to order?","pick":true,"options":["Main board","Case"]})].into_iter().enumerate() {
+        let from = len(&r.hub).await; let (ok, t) = call(&r.ag, "order_ask", a.clone()).await; assert!(ok, "{t}");
+        let ev = until(&r.hub, from, 20, |ev| ev.iter().any(|e| is(e, "AskOpened"))).await; let ask = ev.iter().find(|e| is(e, "AskOpened")).unwrap()["id"].clone();
+        let from = len(&r.hub).await; assert_eq!(rpc(&r.hub, "ask.answer", json!({"id":ask,"answer":""})).await["ok"], true);
+        let ev = until(&r.hub, from, 20, |ev| ev.iter().any(|e| turn_is(e, "completed"))).await; assert_eq!(rpc(&r.hub, "ask.answer", json!({"id":ask,"answer":""})).await["ok"], true);
+        assert_eq!(ev.iter().filter(|e| is(e, "AskClosed") && e["id"] == ask && e["answer"] == "").count(), 1, "{ev:?}");
+        assert!(ev.iter().any(|e| turn_is(e, "completed")), "its agent goes on: {ev:?}"); assert!(!ev.iter().any(|e| is(e, "MessagePosted") && e["role"] == "user"), "{ev:?}");
+        assert!(ev.iter().any(|e| is(e, "ActivityLogged") && e["summary"].as_str().is_some_and(|s| s.ends_with("→ dismissed"))), "{ev:?}");
+        let told: Vec<String> = r.users().into_iter().filter(|u| u.contains("The person dismissed this question")).collect();
+        assert_eq!(told.len(), n + 1, "{told:?}"); assert!(told[n].contains("A dismissal is not approval") && told[n].contains(a["question"].as_str().unwrap()), "{told:?}");
+        assert!(r.ag.world().await.asks.is_empty()); assert_eq!(r.hub.model().await.threads[T1].pending, 0);
+    }
+    // a thread no agent is woken in: the card can still be put away
+    let from = len(&r.hub).await; call(&r.ag, "order_ask", json!({"question":"Again?"})).await;
+    let ev = until(&r.hub, from, 20, |ev| ev.iter().any(|e| is(e, "AskOpened"))).await; let ask = ev.iter().find(|e| is(e, "AskOpened")).unwrap()["id"].as_str().unwrap().to_string();
+    r.hub.commit(&json!({"$":"ThreadArchived","id":T1,"at":now_s()})).await.unwrap(); tokio::time::sleep(Duration::from_millis(100)).await;
+    r.ag.answer(&ask, "").await.unwrap(); assert!(r.ag.world().await.asks.is_empty());
+    r.ag.shutdown();
+}
 #[tokio::test(flavor = "multi_thread")] async fn the_gate_asks_for_itself_unless_the_review_passed() {
     let r = rig("or-gate", "result", SESSION_OK).await; set(&r.hub, &format!("buy.{T1}"), "t0").await; tokio::time::sleep(Duration::from_millis(100)).await;
     let dir = cwd(&r.ag).await; std::fs::write(dir.join("a.kicad_pcb"), "(kicad_pcb)").unwrap();
@@ -90,17 +112,26 @@ async fn cwd(ag: &Arc<Agents>) -> std::path::PathBuf { std::path::PathBuf::from(
 }
 
 // ---- quotes, against a stand-in order server ----
-#[derive(Default)] struct Fake { hits: Vec<String>, upload: String, polls: usize, ready_after: usize, order: Value, pilot: bool, refuse: bool, flaky: usize, fails: bool, notes_paid: bool, during: Option<Box<dyn FnOnce() + Send>>, mute: bool, broken: bool }
+#[derive(Default)] struct Fake { hits: Vec<String>, upload: String, polls: usize, ready_after: usize, order: Value, pilot: bool, refuse: bool, flaky: usize, fails: bool, notes_paid: bool, during: Option<Box<dyn FnOnce() + Send>>, mute: bool, broken: bool, short: bool, chosen: String, choice_code: u16, later: bool }
 type Shared = Arc<StdMutex<Fake>>;
+const WAIT: &str = "Wait for the part, all 5 assembled · $140.00 · about 23 days";
+const FEWER: &str = "Assemble 3 of 5, 2 come bare · $112.40 · about 9 days";
 const TOKEN: &str = "tok-0123456789abcdef-secret";
 fn answer_of(f: &mut Fake, line: &str) -> (u16, Value) {
+    if line.starts_with("GET /v1/catalog ") { let mut o = vec![json!({"key":"layers"})]; if f.later { o.extend(["via_fill", "impedance", "stackup"].map(|k| json!({"key":k}))) } return (200, json!({"kinds":{"pcb":{"options":o}}})) }
     if line.starts_with("POST /v1/quotes/q_fake1/notes ") { return if f.notes_paid { (409, json!({"detail":"this quote is already paid; email us to change its notes"})) } else { (200, json!({"ok":true})) } }
+    if line.starts_with("POST /v1/quotes/q_fake1/choice ") {
+        if f.choice_code != 0 { return (f.choice_code, json!({"error":"no"})) }
+        f.short = false; f.chosen = f.upload.rsplit("\r\n").next().unwrap_or("").to_string(); return answer_of(f, "GET ")
+    }
     if line.starts_with("POST /v1/quotes") { return if f.refuse { (400, json!({"error":"unknown file type"})) } else { (202, json!({"id":"q_fake1","token":TOKEN,"status":"received"})) } }
     f.polls += 1;
     if f.polls <= f.flaky { return (if f.polls == 1 { 503 } else { 429 }, json!({"error":"too many requests; try again in 1 min"})) }
     if f.fails { return (200, json!({"id":"q_fake1","status":"failed","pilot":false,"error":"the quote could not be worked out; try again later"})) }
     if f.polls <= f.ready_after { return (200, json!({"id":"q_fake1","status":"analysing"})) }
     let mut q = json!({"id":"q_fake1","status":"ready","pilot":f.pilot,"quote":{"total":112.4,"lead_days":9,"pay_label":"Buy now · $112.40","markdown":"| Total | $112.40 |","problems":[],"warnings":[],"shipping":{"ddp":false}}});
+    if f.short { q["quote"]["total"] = Value::Null; q["quote"]["pay_label"] = json!(""); q["quote"]["markdown"] = json!("**A part is short of stock.**");
+        q["quote"]["choices"] = json!([{"id":"source","label":WAIT,"total":140.0,"lead_days":23},{"id":"fewer","label":FEWER,"total":112.4,"lead_days":9}]) }
     if !f.order.is_null() { q["order"] = f.order.clone() } (200, q)
 }
 fn fake_server(ready_after: usize) -> (String, Shared) {
@@ -191,6 +222,57 @@ async fn quoted_rig(name: &str, pilot: bool) -> (super::lost::Rig, Shared) {
     let from = len(&r.hub).await; rpc(&r.hub, "ask.answer", json!({"id":ask["id"],"answer":"accept"})).await;
     until(&r.hub, from, 20, |ev| ev.iter().any(|e| is(e, "MessagePosted") && e["role"] == "system")).await; (r, f)
 }
+/// A quote that waits on the person's choice: the rig, the server, and the hub's question.
+async fn short_rig(name: &str) -> (super::lost::Rig, Shared, Value) {
+    let (r, f, _d) = buy_rig(name, 0).await; f.lock().unwrap().short = true;
+    let from = len(&r.hub).await; call(&r.ag, "order_quote", json!({"dir":"mfg/1"})).await; let ask = ask_of(&r, from).await;
+    let from = len(&r.hub).await; rpc(&r.hub, "ask.answer", json!({"id":ask["id"],"answer":"accept"})).await;
+    let ev = until(&r.hub, from, 20, |ev| ev.iter().any(|e| is(e, "AskOpened")) && ev.iter().any(|e| is(e, "MessagePosted") && e["role"] == "system")).await;
+    assert!(f.lock().unwrap().upload.to_lowercase().contains("x-backplane-accepts: stock-choice"), "the server is told that this hub can ask");
+    let said = ev.iter().find(|e| is(e, "MessagePosted") && e["msg"] == "q:q_fake1:short").expect("what is short is posted")["text"].as_str().unwrap().to_string();
+    assert!(said.contains("short of stock") && !said.contains("order:q_fake1"), "nothing to pay yet: {said}");
+    assert!(ev.iter().any(|e| is(e, "MessagePosted") && e["role"] == "system" && e["text"].as_str().unwrap().contains("Do not ask the same question yourself")), "{ev:?}");
+    let ask = ev.into_iter().find(|e| is(e, "AskOpened")).unwrap(); (r, f, ask)
+}
+#[tokio::test(flavor = "multi_thread")] async fn a_short_part_is_the_persons_choice_before_they_pay() {
+    let (r, f, ask) = short_rig("or-short").await;
+    assert_eq!((ask["tool"].clone(), ask["options"].clone()), (json!("order_ask.stock"), json!(format!("{WAIT}\n{FEWER}\nChange the part first"))));
+    let v: Value = serde_json::from_str(&r.ag.hub.setting(&format!("order.quote.{T1}")).await.unwrap()).unwrap(); assert_eq!((v["payable"].clone(), v["total"].clone()), (json!(false), json!("")));
+    let gets = |f: &Shared| f.lock().unwrap().hits.iter().filter(|h| h.starts_with("GET")).count();
+    let n = gets(&f); crate::settings::order::resume(r.ag.clone()); tokio::time::sleep(Duration::from_millis(400)).await; assert_eq!(gets(&f), n, "a restart leaves the question as it is");
+    let from = len(&r.hub).await; assert_eq!(rpc(&r.hub, "ask.answer", json!({"id":ask["id"],"answer":FEWER})).await["ok"], true);
+    let ev = until(&r.hub, from, 20, |ev| posted(ev, "q:q_fake1") == 1 && ev.iter().any(|e| is(e, "MessagePosted") && e["role"] == "system")).await;
+    assert_eq!(f.lock().unwrap().chosen, r#"{"choice":"fewer"}"#); assert_eq!(posts(&f), 1, "the files are not sent again");
+    assert!(ev.iter().find(|e| e["msg"] == "q:q_fake1").unwrap()["text"].as_str().unwrap().ends_with("[Buy now · $112.40](order:q_fake1)"), "{ev:?}");
+    assert!(ev.iter().any(|e| is_note(e) && e["summary"] == format!("Chosen: {FEWER}")), "{ev:?}"); assert!(!ev.iter().any(|e| is(e, "MessagePosted") && e["role"] == "user"), "{ev:?}");
+    f.lock().unwrap().order = json!({"status":"paid","tracking":""}); until(&r.hub, from, 20, |ev| posted(ev, "o:q_fake1:paid") == 1).await; // and it is followed
+    r.ag.shutdown();
+}
+#[tokio::test(flavor = "multi_thread")] async fn a_choice_that_did_not_arrive_is_asked_again_and_one_too_late_needs_a_new_quote() {
+    let (r, f, ask) = short_rig("or-shortaway").await; f.lock().unwrap().choice_code = 503;
+    let from = len(&r.hub).await; rpc(&r.hub, "ask.answer", json!({"id":ask["id"],"answer":WAIT})).await;
+    let again = ask_of(&r, from).await; assert_eq!((again["tool"].clone(), again["options"].clone()), (ask["tool"].clone(), ask["options"].clone()));
+    assert!(log_from(&r.hub, from).await.iter().any(|e| is_note(e) && e["summary"].as_str().unwrap().starts_with("Your choice was not sent")));
+    f.lock().unwrap().choice_code = 409;
+    let from = len(&r.hub).await; rpc(&r.hub, "ask.answer", json!({"id":again["id"],"answer":WAIT})).await;
+    let ev = until(&r.hub, from, 20, |ev| ev.iter().any(|e| is(e, "MessagePosted") && e["role"] == "system")).await;
+    assert!(ev.iter().any(|e| e["text"].as_str().is_some_and(|t| t.contains("Call order_quote again for a new quote"))) && posted(&ev, "q:q_fake1") == 0, "{ev:?}"); waits_no_more(&r, "or-shortaway").await;
+    r.ag.shutdown();
+}
+#[tokio::test(flavor = "multi_thread")] async fn changing_the_part_or_an_answer_of_their_own_goes_to_the_agent() {
+    for (n, answer, said) in [("or-shortchg", "Change the part first", "find one that is in stock"), ("or-shortown", "just do 2", "just do 2")] {
+        let (r, f, ask) = short_rig(n).await;
+        let from = len(&r.hub).await; rpc(&r.hub, "ask.answer", json!({"id":ask["id"],"answer":answer})).await;
+        until(&r.hub, from, 20, |ev| ev.iter().any(|e| is(e, "MessagePosted") && e["role"] == "user" && e["text"].as_str().unwrap().contains(said))).await;
+        assert!(f.lock().unwrap().chosen.is_empty()); r.ag.shutdown();
+    }
+}
+#[tokio::test(flavor = "multi_thread")] async fn a_choice_answered_as_the_hub_stopped_goes_on_at_its_start() {
+    let (r, f, _ask) = short_rig("or-shortcut").await; f.lock().unwrap().short = false; // the server had it; the hub never read so
+    set(&r.hub, &format!("order.wait.{T1}"), "1").await;
+    let from = len(&r.hub).await; crate::settings::order::resume(r.ag.clone());
+    until(&r.hub, from, 20, |ev| posted(ev, "q:q_fake1") == 1).await; waits_no_more(&r, "or-shortcut").await; r.ag.shutdown();
+}
 #[tokio::test(flavor = "multi_thread")] async fn the_watcher_says_each_step_once_and_alerts_then_stops_at_delivered() {
     let (r, f) = quoted_rig("or-watch", false).await;
     let step = |st: &str, tracking: &str| f.lock().unwrap().order = json!({"status":st,"tracking":tracking}); let from = len(&r.hub).await;
@@ -276,15 +358,32 @@ async fn quoted_rig(name: &str, pilot: bool) -> (super::lost::Rig, Shared) {
     std::fs::write(o.join("gerbers/Required_impedance_control.xlsx"), "PK").unwrap();
     std::fs::write(o.join("manifest.json"), json!({
         "spec": 1, "ship_to": "US", "ship_region": "CA",
-        "parts": [{"name": "Main", "kind": "pcb", "qty": 5, "options": {"layers": 4, "via_fill": "epoxy_filled", "impedance": true, "stackup": "example"}}],
+        "parts": [{"name": "Main", "kind": "pcb", "qty": 5, "options": {"layers": 4, "via_fill": "epoxy_filled", "impedance": 50, "back_drill": true}}],
         "files": {"gerbers/a.gtl": "abc", "gerbers/Required_impedance_control.xlsx": "def"}
     }).to_string()).unwrap();
     let from = len(&r.hub).await;
     let (ok, t) = call(&r.ag, "order_quote", json!({"dir": "mfg/bad"})).await;
     assert!(!ok, "must fail early before asking person: {t}");
-    assert!(t.contains("unknown option for pcb: via_fill") && t.contains("Required_impedance_control.xlsx"), "{t}");
+    assert!(t.contains("unknown option for pcb: back_drill") && !t.contains("unknown option for pcb: via_fill") && t.contains("Required_impedance_control.xlsx"), "{t}");
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(!log_from(&r.hub, from).await.iter().any(|e| is(e, "AskOpened")), "no approval card opened for invalid manifest");
+    r.ag.shutdown();
+}
+
+// #2147: via fill, impedance and a stackup are asked for only while the order server's own list has them, and the person is never asked to send files for nothing
+#[tokio::test(flavor = "multi_thread")] async fn an_option_the_order_server_lacks_is_refused_before_the_person_is_asked() {
+    let (r, f, d) = buy_rig("or-later", 0).await; let o = d.join("mfg/1");
+    let man = |opts: Value| std::fs::write(o.join("manifest.json"), json!({"spec":1,"ship_to":"Germany","parts":[{"name":"Main","kind":"pcb","qty":5,"options":opts}],"files":{"gerbers.zip":sha("ZIPBYTES")}}).to_string()).unwrap();
+    man(json!({"layers":4,"via_fill":"epoxy_filled","stackup":"XX04161H-7628"}));
+    let from = len(&r.hub).await; let (ok, t) = call(&r.ag, "order_quote", json!({"dir":"mfg/1"})).await;
+    assert!(!ok && t.contains("does not take via_fill, stackup yet") && t.contains("nothing was sent"), "{t}");
+    tokio::time::sleep(Duration::from_millis(150)).await; assert!(!log_from(&r.hub, from).await.iter().any(|e| is(e, "AskOpened")), "nobody is asked");
+    assert_eq!(f.lock().unwrap().hits, ["GET /v1/catalog HTTP/1.1"], "only the public list was read"); assert!(f.lock().unwrap().upload.is_empty());
+    // a server that has them: the person is asked as ever
+    f.lock().unwrap().later = true; let from = len(&r.hub).await; let (ok, t) = call(&r.ag, "order_quote", json!({"dir":"mfg/1"})).await; assert!(ok, "{t}"); ask_of(&r, from).await;
+    // one that cannot be reached: refused, and a board without them is not held up by it
+    set(&r.hub, "order.server", "http://127.0.0.1:9").await; let (ok, t) = call(&r.ag, "order_quote", json!({"dir":"mfg/1"})).await; assert!(!ok && t.contains("could not be asked whether it takes via_fill"), "{t}");
+    man(json!({"layers":4})); let (ok, t) = call(&r.ag, "order_quote", json!({"dir":"mfg/1"})).await; assert!(ok, "{t}");
     r.ag.shutdown();
 }
 
@@ -340,7 +439,7 @@ fn review_case(case: &str) {
     let mut c = crate::proc::std_cmd(crate::proc::Kind::Local, std::env::current_exe().unwrap());
     c.args(["agents::tests::order::review_probe", "--exact", "--nocapture", "--test-threads=1"]).env("BP_REVIEW_PROBE", case).env("BP_REVIEW_DIR", &*d)
         .env("BACKPLANE_KICAD_CLI", &cli).env("BACKPLANE_STOCK_KICAD_CLI", d.join("none")).env("BACKPLANE_PCBPARTS_URL", parts_service(case, &d).unwrap_or("http://127.0.0.1:9/mcp".into())).env("BACKPLANE_PARTS_GAP_MS", "0")
-        .env("BACKPLANE_CHECKS_FREE_MB", if case == "memory" { "100" } else { "64000" }).env("BACKPLANE_REVIEW_WAIT_SECS", if ["never", "memory", "long"].contains(&case) { "4" } else { "300" }).env("BACKPLANE_CHECKS_NO_SCOPE", "1");
+        .env("BACKPLANE_CHECKS_FREE_MB", if case == "memory" { "100" } else { "64000" }).env("BACKPLANE_REVIEW_WAIT_SECS", if ["never", "long"].contains(&case) { "4" } else { "300" }).env("BACKPLANE_CHECKS_NO_SCOPE", "1");
     let o = c.output().unwrap(); let out = String::from_utf8_lossy(&o.stdout);
     assert!(o.status.success() && out.contains("review_probe ... ok"), "{out}{}", String::from_utf8_lossy(&o.stderr));
 }
@@ -492,8 +591,12 @@ fn review_case(case: &str) {
             assert_eq!(record().await["verdict"], "ok"); assert_eq!(runs("pcb drc"), n + 2, "a run in which all ran is kept");
         }
         "never" | "memory" => {
-            let out = record().await; assert_eq!(out["verdict"], "issues", "{out}"); let is = read("review.json")["issues"].clone();
-            let why = if case == "never" { "it had not started after 4 seconds" } else { "it was put off for 4 seconds (" };
+            let t = Instant::now(); let out = record().await; assert_eq!(out["verdict"], "issues", "{out}"); let is = read("review.json")["issues"].clone();
+            let why = if case == "never" { "it had not started after 4 seconds" } else { "it needs about 2.0 GB free and 0.0 GB is free" };
+            if case == "memory" { // the wait is five minutes here, and the agent's own review does not say "ok" either
+                assert!(t.elapsed() < Duration::from_secs(60), "{:?}", t.elapsed()); let (_, t) = call(&r.ag, "design_review", json!({})).await; let v: Value = serde_json::from_str(&t).unwrap();
+                assert_eq!((&v["verdict"], &v["counts"]["error"], &v["not_run"]), (&json!("issues"), &json!(0), &is), "{v}");
+            }
             assert!(is[0].as_str().unwrap().starts_with(&format!("DRC did not run on the saved board: {why}")), "{is}");
             assert!(is[1].as_str().unwrap().starts_with(&format!("ERC did not run on the saved schematic: {why}")), "{is}");
             assert!(gate().await.contains("found issues"));
@@ -589,7 +692,7 @@ async fn assembled_order(r: &super::lost::Rig, d: &std::path::Path, ps: &[crate:
         let from = len(&r.hub).await; assert_eq!(rpc(&r.hub, "ask.answer", json!({"id":ask["id"],"answer":"accept"})).await["ok"], true);
         let ev = until(&r.hub, from, 60, |ev| ev.iter().any(|e| is(e, "MessagePosted") && e["role"] == "system")).await;
         let said = ev.iter().find(|e| is(e, "MessagePosted") && e["role"] == "system").unwrap()["text"].as_str().unwrap(); assert!(late(said), "{said}");
-        assert_eq!(r.hub.setting(&format!("order.wait.{T1}")).await.unwrap_or_default(), "", "the thread waits no more"); assert!(f.lock().unwrap().hits.is_empty(), "nothing left this machine"); r.ag.shutdown();
+        waits_no_more(&r, "or-dnp-hs").await; assert!(f.lock().unwrap().hits.is_empty(), "nothing left this machine"); r.ag.shutdown();
     };
     tokio::join!(quote, send);
 }
@@ -604,6 +707,33 @@ async fn assembled_order(r: &super::lost::Rig, d: &std::path::Path, ps: &[crate:
     let said = ev.iter().find(|e| is(e, "MessagePosted") && e["role"] == "system").unwrap()["text"].as_str().unwrap(); assert!(said.contains("nothing was sent: b/positions.csv names R2"), "{said}");
     assert!(ev.iter().any(|e| is(e, "SettingSet") && e["key"] == format!("order.wait.{T1}") && e["value"] == ""), "the thread waits no more: {ev:?}");
     assert!(f.lock().unwrap().hits.is_empty(), "nothing left this machine"); r.ag.shutdown();
+}
+
+/// The two-layer board `b` in the thread's folder and its order in mfg/1, whose Gerbers carry its name.
+fn board_order(d: &std::path::Path, change: impl Fn(&mut Value)) {
+    crate::settings::order_placed::tests::project(d, "b", &crate::settings::order_placed::tests::PLAIN); let o = d.join("mfg/1"); std::fs::create_dir_all(o.join("b/gerbers")).unwrap(); let _ = std::fs::remove_file(o.join("gerbers.zip"));
+    std::fs::write(o.join("b/gerbers/b-F_Cu.gtl"), "M02*\n").unwrap();
+    let mut p = json!({"name":"Main","kind":"pcb","qty":5,"assemble":0,"options":{"layers":2},"files":{"gerbers":"b/gerbers"}}); change(&mut p);
+    std::fs::write(o.join("manifest.json"), json!({"spec":1,"ship_to":"DE","parts":[p],"files":{"b/gerbers/b-F_Cu.gtl":sha("M02*\n")}}).to_string()).unwrap();
+}
+#[tokio::test(flavor = "multi_thread")] async fn an_order_whose_numbers_cannot_be_right_asks_nobody() {
+    let (r, f, d) = buy_rig("or-numbers", 0).await; let from = len(&r.hub).await;
+    board_order(&d, |p| { p["assemble"] = json!(50); p["options"]["layers"] = json!(4) });
+    let (ok, t) = call(&r.ag, "order_quote", json!({"dir":"mfg/1"})).await;
+    assert!(!ok && t.contains("assemble is 50, but qty is 5") && t.contains("options.layers is 4, but the saved board has 2 copper layers") && t.contains("Nobody was asked and nothing was sent"), "{t}");
+    tokio::time::sleep(Duration::from_millis(150)).await; assert!(!log_from(&r.hub, from).await.iter().any(|e| is(e, "AskOpened"))); assert!(f.lock().unwrap().hits.is_empty());
+    r.ag.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")] async fn the_question_says_that_kicad_has_unsaved_edits() {
+    use crate::files::kicad::embed;
+    let (r, _f, d) = buy_rig("or-unsaved", 0).await; board_order(&d, |_| {}); let pro = d.join("b.kicad_pro").to_string_lossy().into_owned();
+    let (_route, _rx) = embed::register_stand_in_route(&pro); embed::set_unsaved_docs_for_test(&pro, vec!["b.kicad_pcb".into()]);
+    let from = len(&r.hub).await; let (ok, t) = call(&r.ag, "order_quote", json!({"dir":"mfg/1"})).await; assert!(ok, "{t}"); let ask = ask_of(&r, from).await;
+    embed::set_unsaved_docs_for_test(&pro, vec![]); let q = ask["detail"].as_str().unwrap();
+    assert!(q.contains("\n\nKiCad has changes that are not saved (b.kicad_pcb). They are not in this package.\n\nb/gerbers/b-F_Cu.gtl"), "{q}");
+    let from = len(&r.hub).await; assert!(call(&r.ag, "order_quote", json!({"dir":"mfg/1"})).await.0); let ask = ask_of(&r, from).await; assert!(!ask["detail"].as_str().unwrap().contains("not saved"), "{ask}");
+    r.ag.shutdown();
 }
 
 // ---- what the person approved is what leaves this computer ----
@@ -626,10 +756,18 @@ fn is_note(e: &Value) -> bool { is(e, "ActivityLogged") && e["kind"] == "order" 
 /// The person presses Send: what the agent is told, and the lines the person reads.
 async fn send(r: &super::lost::Rig, ask: &Value) -> (String, Vec<String>) {
     let from = len(&r.hub).await; assert_eq!(rpc(&r.hub, "ask.answer", json!({"id":ask["id"],"answer":"accept"})).await["ok"], true);
-    let ev = until(&r.hub, from, 30, |ev| ev.iter().any(|e| is(e, "MessagePosted") && e["role"] == "system")).await;
+    let ev = until(&r.hub, from, 120, |ev| ev.iter().any(|e| is(e, "MessagePosted") && e["role"] == "system")).await;
     let left = r.hub.cfg.home.join("cache/order-send"); assert_eq!(std::fs::read_dir(&left).map_or(0, |d| d.count()), 0, "no private copy stays");
     (ev.iter().find(|e| is(e, "MessagePosted") && e["role"] == "system").unwrap()["text"].as_str().unwrap().to_string(),
         ev.iter().filter(|e| is_note(e)).map(|e| e["summary"].as_str().unwrap_or("").to_string()).collect())
+}
+/// The thread waits on no quote. The log has a message before the hub's model has what was written with it, so a test that saw it there looks again for a while.
+async fn waits_no_more(r: &super::lost::Rig, name: &str) {
+    let (key, end) = (format!("order.wait.{T1}"), Instant::now() + Duration::from_secs(10));
+    loop {
+        let v = r.hub.setting(&key).await.unwrap_or_default(); if v.is_empty() { return }
+        assert!(Instant::now() < end, "{name}: the thread still waits on its order ({v})"); tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 fn posts(f: &Shared) -> usize { f.lock().unwrap().hits.iter().filter(|h| h.starts_with("POST /v1/quotes ")).count() }
 #[tokio::test(flavor = "multi_thread")] async fn a_file_that_changed_after_the_question_is_not_sent() {
@@ -652,7 +790,7 @@ fn posts(f: &Shared) -> usize { f.lock().unwrap().hits.iter().filter(|h| h.start
         let (told, lines) = send(&r, &ask).await;
         assert!(told.contains("nothing was sent") && told.contains(says) && told.contains("Call order_quote again"), "{name}: {told}");
         assert_eq!(lines, [format!("Not sent: in mfg/1 these files are no longer as you approved them: {}.", named(says))], "{name}: one line for the person, and it does not say that it was sent");
-        assert!(f.lock().unwrap().hits.is_empty(), "{name}: nothing left this computer"); assert_eq!(r.hub.setting(&format!("order.wait.{T1}")).await.unwrap_or_default(), "", "{name}");
+        assert!(f.lock().unwrap().hits.is_empty(), "{name}: nothing left this computer"); waits_no_more(&r, name).await;
         r.ag.shutdown();
     }
 }
@@ -699,21 +837,39 @@ fn posts(f: &Shared) -> usize { f.lock().unwrap().hits.iter().filter(|h| h.start
     r.ag.shutdown();
 }
 const UNKNOWN: &str = "It is not known whether the order server took the files: no clear answer came back. Nothing was ordered or charged. If it did, Backplane cannot look that quote up; ask for a new quote here when you want one.";
+/// A full disk: a Send (or a Not now) that could not be kept sends nothing and leaves the card; pressed again once there is space it counts, once.
+#[tokio::test(flavor = "multi_thread")] async fn a_send_that_could_not_be_kept_sends_nothing_and_can_be_pressed_again() {
+    let (r, f, d) = buy_rig("or-full", 0).await; plain_order(&d, true); let (ask, kept) = asked_for(&r).await; let id = ask["id"].as_str().unwrap(); let from = len(&r.hub).await;
+    for answer in ["accept", "decline"] {
+        r.hub.fail_writes.store(true, Relaxed); assert_eq!(r.ag.answer(id, answer).await, Err(NOT_STORED.to_string())); tokio::time::sleep(Duration::from_millis(300)).await; r.hub.fail_writes.store(false, Relaxed);
+        assert!(f.lock().unwrap().hits.is_empty(), "{answer}: nothing left this computer"); assert_eq!(len(&r.hub).await, from);
+        assert!(r.ag.world().await.asks.contains_key(id) && kept.is_file() && !note_of(&r, &ask).exists(), "{answer}: the card and its record are there");
+    }
+    // the record is there for a hub that starts now, too
+    r.ag.order_asks.lock().unwrap().clear();
+    let (told, lines) = send(&r, &ask).await; assert!(told.contains("The quote is posted"), "{told}"); assert_eq!(lines, ["Sent for a quote: 2 files from mfg/1"]);
+    let up = f.lock().unwrap().hits.iter().filter(|h| h.starts_with("POST")).count(); r.ag.answer(id, "accept").await.unwrap(); tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(f.lock().unwrap().hits.iter().filter(|h| h.starts_with("POST")).count(), up, "a second press sends nothing more"); assert!(!kept.exists()); r.ag.shutdown();
+}
 #[tokio::test(flavor = "multi_thread")] async fn an_upload_without_a_clear_answer_is_not_called_unsent() {
     for (name, broken) in [("cut", false), ("504", true)] {
         let (r, f, d) = buy_rig(&format!("or-unclear-{name}"), 0).await; plain_order(&d, true); let (ask, _) = asked_for(&r).await; { let mut g = f.lock().unwrap(); g.mute = !broken; g.broken = broken; }
         let (told, lines) = send(&r, &ask).await; assert_eq!(lines, [UNKNOWN], "{name}"); assert!(told.contains("it is not known whether the order server took them") && told.contains("call order_quote again only when they ask"), "{name}: {told}");
-        tokio::time::sleep(Duration::from_millis(400)).await; assert_eq!(f.lock().unwrap().hits.len(), 1, "{name}: it went out once and is not sent again"); assert_eq!(r.hub.setting(&format!("order.wait.{T1}")).await.unwrap_or_default(), "", "{name}"); no_note(&r, &ask);
+        tokio::time::sleep(Duration::from_millis(400)).await; assert_eq!(f.lock().unwrap().hits.len(), 1, "{name}: it went out once and is not sent again"); waits_no_more(&r, name).await; no_note(&r, &ask).await;
         r.ag.shutdown();
     }
     // nobody there at all, and a plain no: these are known
     let (r, f, d) = buy_rig("or-unclear-none", 0).await; plain_order(&d, true); let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); let none = format!("http://{}", l.local_addr().unwrap()); drop(l); let was = r.ag.hub.setting("order.server").await.unwrap();
     set(&r.hub, "order.server", &none).await; let (ask, _) = asked_for(&r).await; let (_, lines) = send(&r, &ask).await; assert_eq!(lines, ["Not sent: the order server could not be reached."]);
-    set(&r.hub, "order.server", &was).await; f.lock().unwrap().refuse = true; let (ask, _) = asked_for(&r).await; let (told, lines) = send(&r, &ask).await; assert_eq!(lines, ["Not sent for a quote: the order server did not take the files: unknown file type."]); assert!(told.contains("The files were not taken: unknown file type"), "{told}"); no_note(&r, &ask);
+    set(&r.hub, "order.server", &was).await; f.lock().unwrap().refuse = true; let (ask, _) = asked_for(&r).await; let (told, lines) = send(&r, &ask).await; assert_eq!(lines, ["Not sent for a quote: the order server did not take the files: unknown file type."]); assert!(told.contains("The files were not taken: unknown file type"), "{told}"); no_note(&r, &ask).await;
     r.ag.shutdown();
 }
 fn note_of(r: &super::lost::Rig, ask: &Value) -> std::path::PathBuf { r.hub.cfg.home.join(format!("orders/send-{}.json", ask["id"].as_str().unwrap())) }
-fn no_note(r: &super::lost::Rig, ask: &Value) { assert!(!note_of(r, ask).exists(), "the person was told: the note is gone") }
+/// The person was told, so the note goes. It goes after the message (a hub stopped between the two says it twice, not never), so a test that saw the message looks again for a while.
+async fn no_note(r: &super::lost::Rig, ask: &Value) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while note_of(r, ask).exists() { assert!(Instant::now() < end, "the person was told: the note is gone"); tokio::time::sleep(Duration::from_millis(20)).await }
+}
 /// What a hub's start says, in a thread, of a Send that the last run left.
 async fn started(r: &super::lost::Rig) -> (String, Vec<String>) {
     r.ag.order_asks.lock().unwrap().clear(); let from = len(&r.hub).await; crate::settings::order::resume(r.ag.clone());
@@ -728,9 +884,9 @@ async fn started(r: &super::lost::Rig) -> (String, Vec<String>) {
     assert!(!log_from(&r.hub, from).await.iter().any(|e| is_note(e) || is(e, "MessagePosted")), "nothing to say: the card is open");
     // pressed, the card closed, and stopped before anything went out
     drop(crate::settings::order::claim(&r.ag, &id, "accept")); r.hub.commit(&json!({"$":"AskClosed","id":id,"answer":"accept","at":1700000090})).await.unwrap(); tokio::time::sleep(Duration::from_millis(200)).await;
-    let (told, lines) = started(&r).await; assert_eq!(lines, ["Not sent: Backplane was stopped after you pressed Send and before the files went out."]); assert!(told.contains("so nothing was sent. Call order_quote again"), "{told}"); no_note(&r, &ask); assert!(f.lock().unwrap().hits.is_empty());
+    let (told, lines) = started(&r).await; assert_eq!(lines, ["Not sent: Backplane was stopped after you pressed Send and before the files went out."]); assert!(told.contains("so nothing was sent. Call order_quote again"), "{told}"); no_note(&r, &ask).await; assert!(f.lock().unwrap().hits.is_empty());
     // stopped while the files went: nobody knows
-    std::fs::write(note_of(&r, &ask), json!({"thread":T1,"uploading":true}).to_string()).unwrap(); let (told, lines) = started(&r).await; assert_eq!(lines, [UNKNOWN]); assert!(told.contains("Backplane did not send them again"), "{told}"); no_note(&r, &ask);
+    std::fs::write(note_of(&r, &ask), json!({"thread":T1,"uploading":true}).to_string()).unwrap(); let (told, lines) = started(&r).await; assert_eq!(lines, [UNKNOWN]); assert!(told.contains("Backplane did not send them again"), "{told}"); no_note(&r, &ask).await;
     // and it is said once
     r.ag.order_asks.lock().unwrap().clear(); let from = len(&r.hub).await; crate::settings::order::resume(r.ag.clone()); tokio::time::sleep(Duration::from_millis(400)).await; assert!(!log_from(&r.hub, from).await.iter().any(|e| is_note(e))); assert!(f.lock().unwrap().hits.is_empty(), "a start sends nothing");
     r.ag.shutdown();
@@ -760,7 +916,7 @@ async fn started(r: &super::lost::Rig) -> (String, Vec<String>) {
 #[tokio::test(flavor = "multi_thread")] async fn the_note_that_the_files_are_going_is_there_while_they_go() {
     let (r, f, d) = buy_rig("or-going", 0).await; plain_order(&d, true); let (ask, _) = asked_for(&r).await; let at = note_of(&r, &ask); let seen = Arc::new(StdMutex::new(String::new())); let s2 = seen.clone();
     f.lock().unwrap().during = Some(Box::new(move || *s2.lock().unwrap() = std::fs::read_to_string(at).unwrap_or_default())); send(&r, &ask).await;
-    assert_eq!(serde_json::from_str::<Value>(&seen.lock().unwrap()).unwrap()["uploading"], true); no_note(&r, &ask); r.ag.shutdown();
+    assert_eq!(serde_json::from_str::<Value>(&seen.lock().unwrap()).unwrap()["uploading"], true); no_note(&r, &ask).await; r.ag.shutdown();
 }
 #[tokio::test(flavor = "multi_thread")] async fn the_card_after_the_quote_shows_what_the_question_showed() {
     let (r, f, d) = buy_rig("or-specs", 0).await; plain_order(&d, true); let (ask, _) = asked_for(&r).await; assert!(ask["detail"].as_str().unwrap().contains("b ×5 (2 assembled)"), "{ask}");

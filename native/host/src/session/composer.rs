@@ -135,6 +135,7 @@ fn bound_says(marker: &str) -> String {
     format!("This draft is {} KB. A message can be at most 128 KB.", n.div_ceil(1024))
 }
 pub const BTW_EMPTY: &str = "Type your question after /btw.";
+pub const INTENT_UNREAD: &str = "The goal has not been read yet. Try again in a moment.";
 /// Intent.edit: what Edit puts in the composer: `/intent` and the text to change, the template for a project with none.
 pub fn intent_edit(intent: &str) -> String { format!("/intent\n{}", if intent.trim().is_empty() { "# Goal\n\n# Parts\n\n# Notes\n" } else { intent }) }
 
@@ -143,6 +144,8 @@ fn intent_borrow(hub: &str, session: &Value, sel: &str) -> ActOut {
     let d = &session["drafts"]; let current = draft_of(session, sel);
     let text = intent_edit(s(&session["info"], &format!("fab.intent:{sel}")));
     let mut drafts = Map::new(); drafts.insert(sel.to_string(), json!(text));
+    // which goal this edit begins from: the save names it (settings/fab.rs `write_intent`). One not read yet names none
+    drafts.insert(format!("@intent.base:{sel}"), json!(session["info"][format!("fab.intent:{sel}")].as_str().map_or(String::new(), crate::settings::fab::intent_base)));
     if !(s(d, &format!("@intent.edit:{sel}")) == "1" && command_is(current, "/intent")) {
         // a bare `/intent` typed to get here is the command, not a draft to come back to
         drafts.insert(format!("@intent.draft:{sel}"), json!(if word_of(current).is_some() { "" } else { current })); drafts.insert(format!("@intent.edit:{sel}"), json!("1"));
@@ -164,12 +167,23 @@ fn run(cx: &SendCtx, session: &Value, sel: &str, w: Word) -> ActOut {
         }
         // settles the thread (its turn, work, tasks and locks stop with it); the composer is emptied at once
         Word::Settle => { let mut drafts = Map::new(); drafts.insert(sel.to_string(), json!("")); let mut cmds = compose(cx.hub, sel, ""); cmds.push(req("thread.settle", json!({"thread": sel}))); ActOut { session_patch: json!({"rid": rid + 1, "drafts": drafts}), cmds } }
-        Word::Spawn => ActOut { session_patch: json!({"rid": rid + 1}), cmds: vec![req("composer.spawn", json!({"text": draft_of(session, sel)}))] },
+        // its files go along as the lines a message carries them in (data/positional.rs)
+        Word::Spawn => {
+            let files: String = att_paths(s(&session["drafts"], &format!("@att:{sel}"))).iter().map(|p| format!("\n[attachment: {p}]")).collect();
+            let text = if files.is_empty() { draft_of(session, sel).to_string() } else { format!("{}\n{files}", draft_of(session, sel).trim_end()) };
+            ActOut { session_patch: json!({"rid": rid + 1}), cmds: vec![req("composer.spawn", json!({"thread": sel, "text": text}))] }
+        }
         Word::Give => ActOut { session_patch: json!({"rid": rid + 1}), cmds: vec![req("bots.give", json!({"thread": sel, "text": draft_of(session, sel).trim()}))] },
         Word::Secret(name) => ActOut { session_patch: json!({"drafts": {sel: "", "@sbox": if name.is_empty() { "+" } else { name.as_str() }, "@sbox.th": sel, "@sbox.err": "", "@f.sname": name}}), cmds: compose(cx.hub, sel, "") },
         // `/intent` alone has nothing to save, and saving nothing would empty the file: it opens the intent to edit
+        // (not read yet is not empty: the template, saved, would wipe the goal. A look is asked for here too: the view's own may have failed)
+        Word::Intent(body) if body.is_empty() && session["info"][format!("fab.intent:{sel}")].is_null() =>
+            ActOut { session_patch: json!({"rid": rid + 1}), cmds: [say(INTENT_UNREAD).cmds, vec![req("fab.look", json!({"thread": sel}))]].concat() },
         Word::Intent(body) if body.is_empty() => intent_borrow(cx.hub, session, sel),
-        Word::Intent(body) => ActOut { session_patch: json!({"rid": rid + 1}), cmds: vec![req("fab.intent", json!({"thread": sel, "text": body}))] },
+        Word::Intent(body) => {
+            let mut p = json!({"thread": sel, "text": body}); let base = s(&session["drafts"], &format!("@intent.base:{sel}")); if !base.is_empty() { p["base"] = json!(base); }
+            ActOut { session_patch: json!({"rid": rid + 1}), cmds: vec![req("fab.intent", p)] }
+        }
         // `/project <repository address> [first message]`: the Add project dialog on Clone from git, at its destination step (commands/clone)
         Word::Project(rest) if clone_args(&rest).is_some() => {
             let (repo, text) = clone_args(&rest).unwrap_or_default();
@@ -244,7 +258,7 @@ pub fn send(cx: &SendCtx, session: &Value) -> Option<ActOut> {
     let mut drafts = Map::new();
     for k in [sel.to_string(), format!("@att:{sel}"), format!("@reply:{sel}"), format!("@reply.q:{sel}"), format!("@reply.full:{sel}")] { drafts.insert(k, json!("")); }
     // Draft.intent.clear: ordinary text sent over an intent edit ends it
-    if s(d, &format!("@intent.edit:{sel}")) == "1" { for k in [format!("@intent.edit:{sel}"), format!("@intent.draft:{sel}")] { drafts.insert(k, json!("")); } }
+    if s(d, &format!("@intent.edit:{sel}")) == "1" { for k in [format!("@intent.edit:{sel}"), format!("@intent.draft:{sel}"), format!("@intent.base:{sel}")] { drafts.insert(k, json!("")); } }
     let mut outbox = Map::new(); outbox.insert(rid.to_string(), json!(request));
     Some(ActOut {
         session_patch: json!({"rid": rid + 1, "drafts": drafts, "outbox": outbox}),
@@ -330,13 +344,24 @@ pub fn queue_json(queue: &[(String, String)], running: bool) -> (Value, Value) {
 pub static UNSENT: std::sync::OnceLock<fn(&str) -> Vec<Value>> = std::sync::OnceLock::new();
 pub fn unsent_rows(thread: &str) -> Vec<Value> { UNSENT.get().map(|f| f(thread)).unwrap_or_default() }
 
+/// A message of the person's to send once more (session/resend.rs finds it). `running`: a turn of its thread is at work now.
+#[derive(Debug, PartialEq)]
+pub struct Resend { pub id: String, pub text: String, /// the pictures and files it came with, as its `MessageAttached` line has them (null: none there)
+    pub attachments: Value, pub running: bool }
+const AGAIN: &str = "again-";
+/// The id of the copy. It is made from the message's own, so a second press before the first one is in the log names the same copy, and the hub posts it once.
+pub fn again_id(of: &str) -> String {
+    let (n, base) = of.strip_prefix(AGAIN).and_then(|r| r.split_once('-')).and_then(|(n, b)| Some((n.parse::<u32>().ok()?, b))).unwrap_or((0, of));
+    format!("{AGAIN}{}-{base}", n.saturating_add(1))
+}
+
 pub trait Facts { fn bot_thread(&self, thread: &str) -> bool; /// the bot whose thread this is
     fn bot_of(&self, _thread: &str) -> Option<String> { None } /// the thread's named account binding, as its setting text (Accounts.owner); None when it has none (Accounts.named)
     fn account_binding(&self, _thread: &str) -> Option<String> { None }
     /// the thread's provider ("claude" when unknown)
     fn provider_of(&self, _thread: &str) -> String { "claude".into() }
     /// the newest message the person typed in the thread, whole (Retry.last); None when there is none
-    fn last_person_text(&self, _thread: &str) -> Option<String> { None } }
+    fn last_person(&self, _thread: &str) -> Option<Resend> { None } }
 
 /// The composer's actions as the presenter's action table calls them: `params` is the object the hub builds for a view request (`session`, `action`, `value`, `cid`, `hub`,
 /// `now` in milliseconds). `draft`, `send` and `send-alt` (the other follow-up mode: Follow.mode answers "steer" for both); everything else, and every case not ported, is None.
@@ -440,10 +465,14 @@ pub fn act_with_session(params: &Value, session: &Value, facts: &dyn Facts) -> O
         // (a re-delivery, not a new prompt: the star nudge does not count it); a bot's thread is talked to as the bot, as Send does
         "retry" => {
             let sel = s(session, "sel"); if !safe(sel) { return None }
-            let Some(text) = facts.last_person_text(sel).filter(|t| !t.trim().is_empty()) else { return Some(say("There is no message of yours in this thread to send again.")) };
+            let Some(last) = facts.last_person(sel) else { return Some(say("There is no message of yours in this thread to send again.")) };
+            // pressed twice: the copy is on its way, and a second one would be a message the person did not mean to send
+            if last.running && last.id.starts_with(AGAIN) { return Some(ActOut { session_patch: json!({}), cmds: vec![] }) }
             let rid = session["rid"].as_u64().unwrap_or(0);
-            let msg = msg_id(s(params, "cid"), params["now"].as_u64().unwrap_or(0) / 1000, rid);
-            let (m, p) = match facts.bot_of(sel) { Some(b) if !b.contains('~') => ("bots.say", json!({"bot": b, "text": text, "msg": msg})), _ => ("turn.start", bind(json!({"thread": sel, "text": text, "msg": msg, "mode": "steer", "retry": true}), facts.account_binding(sel).as_deref())) };
+            let (text, msg) = (&last.text, again_id(&last.id));
+            let (m, mut p) = match facts.bot_of(sel) { Some(b) if !b.contains('~') => ("bots.say", json!({"bot": b, "text": text, "msg": msg})), _ => ("turn.start", bind(json!({"thread": sel, "text": text, "msg": msg, "mode": "steer", "retry": true}), facts.account_binding(sel).as_deref())) };
+            // (the agent reads their paths in the text; this is what the thread shows of them)
+            if m == "turn.start" && last.attachments.as_array().is_some_and(|a| !a.is_empty()) { p["attachments"] = last.attachments }
             let request = format!("{{\"id\":{rid},\"m\":\"{m}\",\"p\":{}}}", serde_json::to_string(&p).ok()?);
             let mut outbox = Map::new(); outbox.insert(rid.to_string(), json!(request));
             Some(ActOut { session_patch: json!({"rid": rid + 1, "outbox": outbox}), cmds: vec![json!({"type": "send", "hub": hub, "text": request}), json!({"type": "scroll"})] })
@@ -512,6 +541,34 @@ mod tests {    #[test] fn a_reply_is_a_counted_block_the_clients_take_apart() {
         let o = send(&SendCtx { bot_thread: true, ..cx() }, &session()).unwrap(); assert!(says(&o).contains("nothing was sent")); assert_eq!(o.session_patch, json!({}));
         let o = send(&cx(), &json!({"sel": "", "rid": 2, "drafts": {"": "hi"}})).unwrap(); assert!(!says(&o).is_empty());
     }
+    #[test] fn a_bare_intent_offers_the_template_only_when_there_is_no_goal() {
+        let boxed = |o: &ActOut| o.cmds.iter().find(|c| c["type"] == "compose").map(|c| c["text"].as_str().unwrap().to_string());
+        let mut s = with("/intent"); let o = send(&cx(), &s).unwrap();
+        assert_eq!((says(&o), boxed(&o)), (INTENT_UNREAD, None)); assert_eq!(sent_method(&o).unwrap(), ("fab.look".into(), json!({"thread": T}))); assert_eq!(o.session_patch, json!({"rid": 3}), "the draft stays");
+        // the look's answer is in: pressed again, it opens the goal, or the template of a project that has none
+        for (goal, want) in [("# Goal\na lamp", "/intent\n# Goal\na lamp"), ("", "/intent\n# Goal\n\n# Parts\n\n# Notes\n")] {
+            crate::session::patch::merge(&mut s, &crate::present::ready::keep(&json!({"thread": T, "intent": goal, "goal": ""})).unwrap());
+            let o = send(&cx(), &s).unwrap(); assert_eq!((says(&o), boxed(&o).as_deref()), ("", Some(want))); assert!(sent_method(&o).is_none());
+        }
+        let o = send(&cx(), &with("/intent # Goal")).unwrap(); assert_eq!(sent_method(&o).unwrap().0, "fab.intent", "words of the person's own are saved as before");
+    }
+    #[test] fn a_save_names_the_goal_its_edit_began_from() {
+        let base = |s: &Value| sent_method(&send(&cx(), s).unwrap()).unwrap().1["base"].clone(); let b = crate::settings::fab::intent_base;
+        let mut s = with("half a thought"); s["info"][format!("fab.intent:{T}")] = json!("# Goal\na lamp");
+        let o = intent_borrow("h", &s, T); crate::session::patch::merge(&mut s, &o.session_patch);
+        assert_eq!(base(&s), json!(b("# Goal\na lamp")));
+        // looked at again while the person types: the edit began from the older one
+        s["info"][format!("fab.intent:{T}")] = json!("# Goal\na red lamp"); s["drafts"][T] = json!("/intent\n# Goal\nmine"); assert_eq!(base(&s), json!(b("# Goal\na lamp")));
+        // refused: the box and the draft put aside stay, and the next save names the goal that is there
+        let read = |ok: bool, res: Value| vec![json!({"kind": "fab.intent", "id": 2, "ok": ok, "result": res})];
+        struct F; impl crate::session::select::Facts for F { fn thread_exists(&self, _: &str) -> bool { true } fn turn_name(&self, _: &str) -> String { "idle".into() } fn order_enabled(&self) -> bool { true } fn estimates_on(&self) -> bool { true } }
+        crate::session::pages::apply_reads(&F, "h", &mut s, &read(false, json!({"thread": T, "base": null}))); assert_eq!(base(&s), json!(b("# Goal\na lamp")), "a file that cannot be read");
+        crate::session::pages::apply_reads(&F, "h", &mut s, &read(false, json!({"thread": T, "base": b("# Goal\na red lamp")})));
+        assert_eq!(base(&s), json!(b("# Goal\na red lamp"))); assert_eq!((s["drafts"][T].as_str(), s["drafts"][format!("@intent.draft:{T}")].as_str()), (Some("/intent\n# Goal\nmine"), Some("half a thought")));
+        crate::session::pages::apply_reads(&F, "h", &mut s, &read(true, json!({"thread": T, "intent": "# Goal\nmine", "goal": "mine"})));
+        assert_eq!(s["drafts"][T], "half a thought"); s["drafts"][T] = json!("/intent # Goal"); assert_eq!(base(&s), Value::Null, "typed straight out: no base, saved as before");
+        let mut s = with(""); let o = intent_borrow("h", &s, T); crate::session::patch::merge(&mut s, &o.session_patch); s["drafts"][T] = json!("/intent x"); assert_eq!(base(&s), Value::Null, "a goal not read yet names none");
+    }
     #[test] fn give_keeps_its_text_until_the_hub_took_it() {
         let o = send(&cx(), &with("/give >x see this")).unwrap();
         let (m, p) = sent_method(&o).unwrap(); assert_eq!((m.as_str(), p["text"].as_str()), ("bots.give", Some("/give >x see this")));
@@ -543,6 +600,14 @@ mod tests {    #[test] fn a_reply_is_a_counted_block_the_clients_take_apart() {
     #[test] fn command_words_are_the_drafts_first_word_alone() {
         assert!(command_is("/btw", "/btw") && command_is("  /btw  \n", "/btw") && command_is("/btw why", "/btw") && command_is("/btw\nwhy", "/btw"));
         assert!(!command_is("/btwx", "/btw") && !command_is("hi /btw", "/btw") && command_is("/btw\twhy", "/btw") && !command_is("", "/btw"));
+    }
+    #[test] fn spawn_takes_the_files_above_the_box() {
+        let cx = SendCtx { hub: "h", cid: "c", now_s: 1, bot_thread: false, bot: None, binding: None };
+        let mut s = session(); s["drafts"]["t1700000002-3"] = json!("/spawn p opus look");
+        assert_eq!(sent_method(&send(&cx, &s).unwrap()).unwrap().1["text"], "/spawn p opus look");
+        s["drafts"]["@att:t1700000002-3"] = json!("/a/k-p.png\n/a/k-q.pdf");
+        let (m, p) = sent_method(&send(&cx, &s).unwrap()).unwrap();
+        assert_eq!((m.as_str(), &p), ("composer.spawn", &json!({"thread": "t1700000002-3", "text": "/spawn p opus look\n\n[attachment: /a/k-p.png]\n[attachment: /a/k-q.pdf]"})));
     }
     #[test] fn send_always_answers() {
         let cx = SendCtx { hub: "h", cid: "c", now_s: 1, bot_thread: false, bot: None, binding: None };

@@ -521,7 +521,7 @@ impl Bar {
     }
     fn go(&mut self) {
         let t = self.text.trim().to_string(); if t.is_empty() { return }
-        let t = if t.contains(' ') || (!t.contains('.') && !t.contains(':') && !t.starts_with("localhost")) { format!("https://www.google.com/search?q={}", t.replace(' ', "+")) } else { t };
+        let t = if t.contains(' ') || (!t.contains('.') && !t.contains(':') && !t.starts_with("localhost")) { super::chrome::search_url(&t) } else { t };
         self.toolbar("navigate", serde_json::json!({"url": t})); self.edit = false;
     }
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<BrowserPage>) {
@@ -537,7 +537,7 @@ impl Bar {
                 "backspace" => { self.text.pop(); self.edit = true; }
                 "v" if m.control || m.platform => { if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) { self.text.push_str(t.lines().next().unwrap_or("")); self.edit = true; } }
                 "a" if m.control || m.platform => { self.text.clear(); self.edit = true; }
-                _ => if let Some(c) = &k.key_char { if !m.control && !m.platform { self.text.push_str(c); self.edit = true; } },
+                _ => if let Some(c) = &k.key_char { if !m.platform && (!m.control || m.alt) { self.text.push_str(c); self.edit = true; } },
             }
             cx.stop_propagation(); return;
         }
@@ -701,7 +701,7 @@ mod tests {
                 out
             };
             let got = sent(cx, true, &["ctrl-a", "a", "b", "/", "c", "d", "enter"]);
-            assert_eq!(got.last().map(|p| p["url"].clone()), Some("https://www.google.com/search?q=ab/cd".into()), "{got:?}");
+            assert_eq!(got.last().map(|p| p["url"].clone()), Some("https://www.google.com/search?q=ab%2Fcd".into()), "{got:?}");
             let got = sent(cx, false, &["ctrl-a", "/", "home", "pagedown"]);
             let got: Vec<_> = got.iter().filter(|p| p["op"] != "takeover").map(|p| p["key"].as_str().or(p["text"].as_str()).unwrap_or("").to_string()).collect();
             assert_eq!(got, ["ControlOrMeta+a", "/", "Home", "PageDown"], "the page's own keys");

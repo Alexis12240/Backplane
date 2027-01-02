@@ -1,7 +1,9 @@
 // Add project dialog (docs/CLONE.md): "Open folder" (a folder browser over dirs.list, project.add) and "Clone from git" (clone.repos
 // suggestions, clone.dest, clone.start, its progress from the hub's {"t":"d","k":"clone"} pushes, Cancel, Try again, GitHub's sign-in).
 // The clone runs in the hub; every decision (where it goes, whether it may, its words) comes from the hub's answers.
+import { copyText } from "./copy-text";
 import { goesAtOnce, isNewer, newJobId, type CloneJob } from "./clone-model";
+import { isImeEvent } from "./dom";
 import { t, trs } from "./i18n";
 import type { DataPush, HubClient } from "./ws";
 
@@ -60,6 +62,7 @@ interface DirsReply {
 }
 
 export interface AddProjectHost {
+  onMoved?: (project: string, warning: string) => void;
   hub: HubClient;
   /** The person added a folder: the app goes to it. */
   onProjectAdded: (project: { id: string; title?: string; [k: string]: unknown }) => void;
@@ -68,6 +71,7 @@ export interface AddProjectHost {
 }
 
 export interface OpenOptions {
+  project?: string;
   mode?: "folder" | "clone";
   repo?: string;
   text?: string;
@@ -129,8 +133,10 @@ class FolderBrowser {
     this.upBtn.setAttribute("aria-label", t("web.clone.up", "Up"));
     this.pathInput = el("input", "bp-input bp-fb-path");
     this.pathInput.spellcheck = false;
+    this.pathInput.setAttribute("aria-label", t("gpui.bots.path", "Path"));
     this.pathInput.setAttribute("data-testid", "folder-path");
     this.pathInput.addEventListener("keydown", (e) => {
+      if (isImeEvent(e)) return;
       if (e.key === "Enter") {
         e.preventDefault();
         const v = this.pathInput.value.trim();
@@ -192,7 +198,10 @@ class FolderBrowser {
   }
 
   private async run(): Promise<void> {
-    if (!this.path || this.busy) return;
+    if (this.busy) return;
+    const typed = this.pathInput.value.trim();
+    if (typed !== this.path) { if (typed) await this.go(typed); return; }
+    if (!this.path) return;
     this.busy = true;
     this.updateAct();
     this.setError("");
@@ -213,7 +222,8 @@ class FolderBrowser {
 }
 
 export class AddProjectDialog {
-  private backdrop: HTMLElement | null = null;
+  private moving = "";
+  private backdrop: HTMLDialogElement | null = null;
   private bodyEl: HTMLElement | null = null;
   private tabsEl: HTMLElement | null = null;
   private mode: Mode = "folder";
@@ -226,6 +236,8 @@ export class AddProjectDialog {
   private userParent = ""; // "" = the hub's default
   private nameText = "";
   private nameTouched = false;
+  private nameComposing = false;
+  private destAfterCompose = false;
   private dest: CloneDest | null = null;
   private destGen = 0;
   private destPending = false;
@@ -260,11 +272,12 @@ export class AddProjectDialog {
   public isOpen(): boolean { return this.backdrop !== null; }
 
   public open(opts: OpenOptions = {}): void {
+    this.moving = opts.project ?? "";
     const canClone = this.host.hub.hasFeature("clone");
     // a clone still running, or done while the dialog was closed, is shown again (and asked again: pushes may have been missed)
     const keepJob = !opts.repo && Boolean(this.jobId) && (!this.job || this.job.state === "running" || this.job.state === "done");
     if (!this.backdrop) this.build();
-    if (!keepJob) {
+    if (!keepJob && !this.moving) {
       this.jobId = "";
       this.job = null;
       this.resetForm();
@@ -274,9 +287,9 @@ export class AddProjectDialog {
       this.repoValue = "";
       this.firstText = (opts.text ?? "").trim();
     }
-    this.mode = canClone && (opts.mode === "clone" || keepJob) ? "clone" : "folder";
+    this.mode = !this.moving && canClone && (opts.mode === "clone" || keepJob) ? "clone" : "folder";
     this.render();
-    if (keepJob) {
+    if (keepJob && !this.moving) {
       if (this.job) this.maybeGo(this.job);
       this.reconcile();
     } else if (this.mode === "clone" && this.repoText) this.askDest();
@@ -296,6 +309,7 @@ export class AddProjectDialog {
     if (this.destTimer !== null) window.clearTimeout(this.destTimer);
     this.reposTimer = null;
     this.destTimer = null;
+    this.backdrop?.close();
     this.backdrop?.remove();
     this.backdrop = null;
     this.bodyEl = null;
@@ -340,12 +354,17 @@ export class AddProjectDialog {
   // ---- building ----
 
   private build(): void {
-    const backdrop = el("div", "bp-modal-backdrop");
+    const backdrop = el("dialog", "bp-modal-backdrop");
+    backdrop.autofocus = true;
+    backdrop.setAttribute("aria-labelledby", "bp-add-title");
+    backdrop.addEventListener("cancel", (e) => { e.preventDefault(); this.escape(); });
+    backdrop.addEventListener("close", () => { if (this.backdrop === backdrop) this.close(); });
     backdrop.setAttribute("data-testid", "add-project");
     const modal = el("div", "bp-modal bp-ap");
     const head = el("div", "bp-modal-head");
     const h2 = el("h2", "", t("project.create", "New project"));
     const closeBtn = btn("×", "icon", () => this.close());
+    h2.id = "bp-add-title";
     closeBtn.title = t("common.close", "Close");
     closeBtn.setAttribute("aria-label", t("common.close", "Close"));
     head.append(h2, closeBtn);
@@ -356,6 +375,7 @@ export class AddProjectDialog {
     backdrop.addEventListener("mousedown", (e) => { if (e.target === backdrop) this.close(); });
     this.container.appendChild(backdrop);
     this.backdrop = backdrop;
+    backdrop.showModal();
   }
 
   private resetForm(): void {
@@ -381,7 +401,7 @@ export class AddProjectDialog {
   private render(): void {
     if (!this.bodyEl || !this.tabsEl || !this.backdrop) return;
     const h2 = this.backdrop.querySelector(".bp-modal-head h2");
-    if (h2) h2.textContent = t("project.create", "New project");
+    if (h2) h2.textContent = this.moving ? t("web.clone.change.folder", "Change folder") : t("project.create", "New project");
     this.renderTabs();
     this.repoInput = null;
     this.suggestEl = null;
@@ -397,7 +417,7 @@ export class AddProjectDialog {
 
   private renderTabs(): void {
     if (!this.tabsEl) return;
-    if (!this.host.hub.hasFeature("clone")) {
+    if (this.moving || !this.host.hub.hasFeature("clone")) {
       this.tabsEl.classList.add("bp-hidden");
       return;
     }
@@ -421,13 +441,25 @@ export class AddProjectDialog {
 
   // ---- Open folder ----
 
+  private async moveFolder(project: string, path: string): Promise<string> {
+    const reply = await this.host.hub.rpc<{warning?: string}>("project.move", {project, path}, 30_000);
+    return reply?.warning ?? "";
+  }
+
   private renderFolder(): void {
+    const project = this.moving;
     const fb = new FolderBrowser(
       this.host.hub,
-      (dir) => t("web.clone.add.dir", "Add {dir}", { dir }),
+      (dir) => project ? t("project.locate.use", "Use this folder") : t("web.clone.add.dir", "Add {dir}", { dir }),
       async (path) => {
+        if (project) {
+          const warning = await this.moveFolder(project, path);
+          if (fb.root.isConnected) this.close();
+          this.host.onMoved?.(project, warning);
+          return;
+        }
         const r = await this.host.hub.rpc<{ project?: { id: string; title?: string } }>("project.add", { path }, 30_000);
-        this.close();
+        if (fb.root.isConnected) this.close();
         if (r.project) this.host.onProjectAdded(r.project);
       },
     );
@@ -516,6 +548,7 @@ export class AddProjectDialog {
   }
 
   private repoKey(e: KeyboardEvent): void {
+    if (isImeEvent(e)) return;
     const list = this.repos?.repos ?? [];
     const open = this.showSuggest && list.length > 0;
     if (e.key === "ArrowDown" && open) {
@@ -683,13 +716,28 @@ export class AddProjectDialog {
       nameIn.spellcheck = false;
       nameIn.value = this.nameText;
       nameIn.setAttribute("data-testid", "clone-name");
+      nameIn.addEventListener("compositionstart", () => {
+        this.nameComposing = true;
+      });
+      nameIn.addEventListener("compositionend", () => {
+        this.nameComposing = false;
+        this.nameText = nameIn.value;
+        this.nameTouched = nameIn.value.trim() !== "";
+        this.startErr = "";
+        if (this.destAfterCompose) {
+          this.destAfterCompose = false;
+          this.renderDest();
+        }
+        this.askDest(250);
+      });
       nameIn.addEventListener("input", () => {
         this.nameText = nameIn.value;
         this.nameTouched = nameIn.value.trim() !== "";
         this.startErr = "";
-        this.askDest(250);
+        if (!this.nameComposing) this.askDest(250);
       });
       nameIn.addEventListener("keydown", (e) => {
+        if (isImeEvent(e)) return;
         if (e.key === "Enter" && this.canStart()) { e.preventDefault(); void this.startClone(); }
       });
       nameRow.append(nameIn);
@@ -701,6 +749,11 @@ export class AddProjectDialog {
     // keep the name field's focus and caret across a re-ask
     const active = document.activeElement as HTMLInputElement | null;
     const hadName = active && box.contains(active) && active.getAttribute("data-testid") === "clone-name";
+    if (hadName && this.nameComposing) {
+      this.destAfterCompose = true;
+      this.updateCloneBtn();
+      return;
+    }
     const caret = hadName ? active!.selectionStart : null;
     box.replaceChildren(...rows);
     box.classList.toggle("bp-hidden", rows.length === 0);
@@ -826,7 +879,7 @@ export class AddProjectDialog {
 
   /** Done with nothing to read, while the dialog is on show: go to it. */
   private maybeGo(j: CloneJob): void {
-    if (this.isOpen() && j.id === this.jobId && goesAtOnce(j)) this.goTo(j);
+    if (!this.moving && this.isOpen() && j.id === this.jobId && goesAtOnce(j)) this.goTo(j);
   }
 
   // ---- the clone's progress ----
@@ -963,7 +1016,7 @@ export class AddProjectDialog {
         const code = el("span", "bp-ap-code", s.code || "");
         code.setAttribute("data-testid", "clone-signin-code");
         const copy = btn(this.copied ? t("web.clone.copied", "Copied") : t("common.copy", "Copy"), "bp-btn-line", () => {
-          void navigator.clipboard?.writeText(s.code || "").then(() => {
+          void copyText(s.code || "").then(() => {
             this.copied = true;
             this.renderSignin();
           }).catch(() => {});

@@ -49,7 +49,8 @@ while IFS= read -r line; do
       ok "$id" "{\\\"undo\\\":$u,\\\"path\\\":$p,\\\"dirty\\\":$d,\\\"timeline\\\":[{\\\"id\\\":1,\\\"name\\\":\\\"Base\\\"}],\\\"params\\\":[]}";;
     measure) if [ -f "$S/die_once" ]; then rm "$S/die_once"; echo "kernel panic" >&2; exit 3; fi
       ok "$id" "{\\\"bodies\\\":[{\\\"name\\\":\\\"Body1\\\",\\\"closed\\\":true,\\\"bbox\\\":{\\\"min\\\":[0,0,0],\\\"max\\\":[4,2,1]},\\\"volume_mm3\\\":8}],\\\"body_count\\\":1,\\\"total\\\":{\\\"volume_mm3\\\":8}}";;
-    open) printf '%s' "$path" > "$S/path"; case "$path" in *.step) : > "$S/path";; esac; rm -f "$S/dirty" "$S/untouched_import" "$S/edited_import"; printf '%s' "$path" > "$S/doc"; ok "$id" "{}";;
+    open) if [ -f "$S/open_fail" ]; then bad "$id" "cannot read it"; continue; fi
+      printf '%s' "$path" > "$S/path"; case "$path" in *.step) : > "$S/path";; esac; rm -f "$S/dirty" "$S/untouched_import" "$S/edited_import"; printf '%s' "$path" > "$S/doc"; ok "$id" "{}";;
     save) [ -n "$path" ] && printf '%s' "$path" > "$S/path"; rm -f "$S/dirty" "$S/untouched_import" "$S/edited_import"; n=$(grep -c "call save" "$S/log"); printf 'saved %s' "$n" > "$(cat "$S/path")"; ok "$id" "{}";;
     export) [ -n "$path" ] && printf 'exported-%s' "$(grep -c "call export" "$S/log")" > "$path"; ok "$id" "{}";;
     run_script) case "$line" in
@@ -62,6 +63,12 @@ while IFS= read -r line; do
     execute) case "$cmd" in
         document.revision) n=0; [ -f "$S/rev" ] && n=$(wc -l < "$S/rev" | tr -d ' '); d=0; [ -f "$S/dirty" ] && d=$(wc -c < "$S/dirty" | tr -d ' ')
           ok "$id" "{\\\"document_id\\\":\\\"$doc\\\",\\\"revision\\\":$((n * 100 + d))}";;
+        file.export_parts)
+          folder=$(printf '%s' "$line" | sed -n 's/.*"folder":"\([^"]*\)".*/\1/p')
+          case "$line" in
+            *'"dry_run":true'*) ok "$id" "{\\\"dry_run\\\":true,\\\"files\\\":[{\\\"path\\\":\\\"$folder/a.step\\\"},{\\\"path\\\":\\\"$folder/b.step\\\"}]}";;
+            *) echo exported >> "$S/log"; ok "$id" "{}";;
+          esac;;
         file.revert_saved) rm -f "$S/dirty"; ok "$id" "{}";;
         hang) exec sleep 600;;
         slow) sleep 1; bump; : > "$S/dirty"; ok "$id" "{}";;
@@ -120,6 +127,25 @@ impl Rig {
 fn bp(v: &Value) -> Value { v["$content"].as_array().unwrap().iter().rev().find_map(|b| b["text"].as_str().and_then(|t| serde_json::from_str::<Value>(t).ok()).and_then(|j| j.get("backplane").cloned())).unwrap_or(Value::Null) }
 
 #[tokio::test]
+async fn assembly_export_guards_every_planned_output_before_writing() {
+    let r = rig();
+    r.opened().await;
+    let step = json!({"command":"file.export_parts","params":{"folder":"parts","overwrite":true}});
+    let dir = r.root.join("parts");
+    let (ok, err) = r.s.call(&r.seam, "execute", &step, &move |files| {
+        assert_eq!(files, ["a.step", "b.step"].map(|name| dir.join(name).to_string_lossy().into_owned()));
+        Box::pin(async { Err("review blocked".into()) })
+    }).await;
+    assert!(!ok && err["error"] == "review blocked", "{err}");
+    assert!(!r.log().contains("exported"));
+    let (ok, err) = r.call("batch", json!({"commands":[step]})).await;
+    assert!(!ok && err["error"].as_str().unwrap().contains("separately"), "{err}");
+    let (ok, reply) = r.call("execute", step).await;
+    assert!(ok && r.log().contains("exported"), "{reply}");
+    assert!(!r.log().contains("call save "));
+}
+
+#[tokio::test]
 async fn an_edit_is_checkpointed_saved_and_digested() {
     let r = rig(); let f = r.opened().await;
     let (ok, v) = r.call("execute", json!({"command":"solid.box","params":{"length":4}})).await;
@@ -175,7 +201,8 @@ async fn a_stalled_call_is_answered_and_the_design_comes_back() {
     assert!(v["recovery"]["design"].as_str().unwrap().contains(&f) && v["next"].as_str().unwrap().contains("solidcraft_summary"), "{v}");
     assert_eq!(r.log().matches("start mcp --headless").count(), 2, "a new server: {}", r.log());
     assert!(r.log().trim_end().ends_with(&format!("call open  {f}")), "reopened from the last save: {}", r.log());
-    let (ok, _) = r.call("measure", json!({})).await; assert!(ok, "the session works again");
+    r.s.fixed_budget = None; // it was for the stall: a machine under load takes longer than that over a call that works
+    let (ok, v) = r.call("measure", json!({})).await; assert!(ok, "the session works again: {v}");
     assert_eq!(r.s.status(&r.seam).await["restarts"], 1);
 }
 
@@ -552,6 +579,8 @@ async fn untouched_step_import_allows_bridged_open_and_edited_import_blocks_it()
     let (ok, v) = r.call("open", json!({"path": "key_switch.sc"})).await;
     assert!(ok, "switching from untouched STEP import to canonical .sc must succeed: {v}");
 
+    crate::solidcraft::embed::set_control_for_test(&root_str, port, "tok", &step_s);
+    let (ok, v) = r.call("open", json!({"path": "key_switch.step"})).await; assert!(ok, "{v}");
     // 2. Real user edit on the imported STEP (`undo: 1`): MUST trip the unsaved-edits guard!
     undo_count.store(1, Ordering::SeqCst);
     std::fs::write(r.state.join("edited_import"), "1").unwrap();
@@ -623,10 +652,22 @@ async fn a_file_that_changed_or_went_while_the_program_was_closed_is_named() {
     let (ok, v) = r.call("execute", json!({"command":"solid.box"})).await; assert!(ok && bp(&v)["saved"] == f, "{v}");
 }
 
+#[test]
+fn both_mcp_modes_require_explicit_folders() {
+    for mode in [client::Mode::Headless, client::Mode::Bridged { port: 5000, token: "test".into() }] {
+        let mut spawn = client::Spawn { program: "solidcraft-cli".into(), mode, allow: vec![], env: vec![] };
+        assert!(client::args(&spawn).contains(&"--require-allow-path".to_string()));
+        spawn.allow = vec!["project".into(), "session".into()];
+        let args = client::args(&spawn);
+        assert!(args.ends_with(&["--require-allow-path".into(), "--allow-path".into(), "project".into(), "--allow-path".into(), "session".into()]));
+        assert!(!args.iter().any(|arg| arg == "--allow-any-path"));
+    }
+}
+
 #[tokio::test]
 async fn a_program_that_does_not_end_by_itself_is_killed() {
     let r = rig(); std::fs::write(r.state.join("stay"), "").unwrap();
-    let c = client::Client::start(&client::Spawn { program: (r.seam.cli)().unwrap(), mode: client::Mode::Headless, allow: vec![], env: vec![] }, Duration::from_secs(10)).await.unwrap();
+    let c = client::Client::start(&client::Spawn { program: (r.seam.cli)().unwrap(), mode: client::Mode::Headless, allow: vec![r.root.clone()], env: vec![] }, Duration::from_secs(10)).await.unwrap();
     let t = Instant::now(); c.close(Duration::from_millis(300)).await; assert!(t.elapsed() < Duration::from_secs(5)); assert!(!c.alive() && r.log().ends_with("ended\n"));
 }
 
@@ -643,4 +684,50 @@ fn code_mode_distinguishes_no_edits_from_refused_rollback() {
     assert_eq!(failed["success"], false);
     let text = failed["output"].as_str().unwrap();
     assert!(text.contains("before") && text.contains("another edit"));
+}
+
+#[tokio::test]
+async fn opening_another_design_leaves_the_window_on_what_the_person_looks_at() {
+    let r = rig(); r.pane.store(true, Ordering::SeqCst);
+    let (root, shown) = (r.root.to_string_lossy().into_owned(), r.root.join("shown.sc").to_string_lossy().into_owned());
+    std::fs::write(&shown, "theirs").unwrap(); std::fs::write(r.root.join("other.sc"), "o").unwrap();
+    crate::solidcraft::embed::set_live_for_test(&root, false);
+    crate::solidcraft::embed::set_file_for_test(&root, &shown);
+    let word = || async { r.s.status(&r.seam).await["session"].as_str().unwrap().to_string() };
+    // on the file the window shows, the person sees the work
+    let (ok, v) = r.call("open", json!({"path":"shown.sc"})).await; assert!(ok, "{v}"); assert_eq!(word().await, "pane");
+    // a call that can only move the window is refused
+    let before = r.log();
+    for (t, a) in [("execute", json!({"command":"document.activate","params":{"document_id":"x"}})), ("run_script", json!({"source":"run(\"doc.open\", {})"}))] {
+        let (ok, v) = r.call(t, a).await; assert!(!ok && v["error"].as_str().unwrap().contains("on show"), "{v}");
+    }
+    assert_eq!(r.log(), before);
+    // one that fails to open leaves the tools where they were
+    std::fs::write(r.state.join("open_fail"), "").unwrap();
+    let (ok, _) = r.call("open", json!({"path":"other.sc"})).await; assert!(!ok); std::fs::remove_file(r.state.join("open_fail")).unwrap();
+    assert!(r.s.in_window(&r.seam));
+    // another design, or a new one, is worked on headless; the window is not told
+    let (ok, v) = r.call("open", json!({"path":"other.sc"})).await; assert!(ok, "{v}");
+    assert_eq!(bp(&v)["window"]["shows"], shown, "{v}"); assert!(!r.s.in_window(&r.seam)); assert_eq!(crate::solidcraft::embed::open_file_of(&root), shown);
+    let (ok, v) = r.call("execute", json!({"command":"solid.box"})).await; assert!(ok, "{v}"); assert!(!r.s.in_window(&r.seam));
+    // the person opens it: the tools join them there
+    crate::solidcraft::embed::set_file_for_test(&root, &r.root.join("other.sc").to_string_lossy()); assert!(r.s.in_window(&r.seam));
+    crate::solidcraft::embed::set_file_for_test(&root, &shown); assert!(!r.s.in_window(&r.seam));
+    // and going back to the file on show does too
+    let (ok, v) = r.call("open", json!({"path":"shown.sc"})).await; assert!(ok, "{v}"); assert!(r.s.in_window(&r.seam));
+    let (ok, v) = r.call("new_design", json!({})).await; assert!(ok, "{v}"); assert!(!r.s.in_window(&r.seam));
+    crate::solidcraft::embed::set_file_for_test(&root, "");
+}
+
+/// A list of checkpoints that cannot be read is left alone: nothing is added to it as if it were empty, no older copy is replaced, and the agent is told.
+#[tokio::test]
+async fn an_unreadable_list_of_checkpoints_is_never_written_over() {
+    let r = rig(); let f = r.opened().await; let edit = || r.call("execute", json!({"command":"solid.box","params":{"length":4}}));
+    assert!(edit().await.0); let cks = r.s.checkpoints(); assert_eq!(cks.len(), 1);
+    let list = r._tmp.path().join("home/checkpoints.json"); let copy = list.with_file_name(format!("{}.sc", cks[0].id)); let first = std::fs::read(&copy).unwrap(); let whole = std::fs::read(&list).unwrap();
+    std::fs::write(&list, &whole[..whole.len() / 2]).unwrap();
+    let (ok, v) = edit().await; assert!(ok, "the edit itself goes on: {v}"); assert!(v.to_string().contains("list of checkpoints"), "{v}");
+    assert_eq!(std::fs::read(&list).unwrap(), &whole[..whole.len() / 2]); assert_eq!(std::fs::read(&copy).unwrap(), first);
+    assert!(r.s.checkpoint_file(&f, "n", true).is_err());
+    std::fs::write(&list, &whole).unwrap(); assert!(r.s.checkpoint_file(&f, "n", true).unwrap().is_some()); assert_eq!(r.s.checkpoints().len(), 2);
 }

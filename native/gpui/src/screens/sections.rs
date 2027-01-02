@@ -99,7 +99,7 @@ fn project(this: &Backplane, cx: &mut Context<Backplane>, light: bool, p: &Value
     let menu = p["menu"].clone();
     let (pid2, key3, pid3) = (pid.clone(), key.clone(), pid.clone());
     // the fold (the hub keeps it per project): a chevron while something is under the row or it is folded, an empty slot otherwise
-    let (folded, under, needs_n) = (p["folded"] == true, p["under"].as_u64().unwrap_or(0), p["needsCount"].as_u64().unwrap_or(0));
+    let (folded, under, needs_n) = (this.screens.parts.project_fold.closed(p), p["under"].as_u64().unwrap_or(0), p["needsCount"].as_u64().unwrap_or(0));
     let fold_action = string(p, "fold");
     let can_fold = !fold_action.is_empty() && (folded || under > 0);
     /* i18n-ok: a ctl label */ if can_fold { ctl.push(CtlEntry { id: format!("project-fold:{pid}"), label: format!("{} {}", if folded { "Unfold" } else { "Fold" }, string(p, "title")), ctl: Ctl::Node(fold_action.clone(), key.clone()) }); }
@@ -130,7 +130,8 @@ fn project(this: &Backplane, cx: &mut Context<Backplane>, light: bool, p: &Value
         .on_click(cx.listener(move |this, _, w, cx| { w.focus(&this.screens.side_focus); this.open_project(pid2.clone(), cx); }))
         .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
             // the hub's menu (Pin, New swarm, New folder, Rename, Badge, Open folder, Move to group ›, Make quiet, Remove project); an older hub sends none
-            let hub_menu = crate::screens::ctxmenu::section_items(&menu);
+            let mut hub_menu = crate::screens::ctxmenu::section_items(&menu);
+            if running > 0 { for i in hub_menu.iter_mut().filter(|i| i.action == "proj-remove") { i.note = crate::screens::ctxmenu::RUNS.into() } }
             if !hub_menu.is_empty() { this.ctx_open(e.position, hub_menu, cx); return }
             /* i18n-ok: menu labels, drawn through trs */ let mut items = vec![crate::screens::ctxmenu::Item { label: if pinned { "Unpin project".into() } else { "Pin project".into() }, action: "project-pin".into(), value: key3.clone(), confirm: false, note: String::new() },
                 /* i18n-ok: a menu label, drawn through trs */ crate::screens::ctxmenu::Item { label: "New swarm".into(), action: "swarm-new".into(), value: pid3.clone(), confirm: false, note: String::new() }];
@@ -187,7 +188,7 @@ fn project(this: &Backplane, cx: &mut Context<Backplane>, light: bool, p: &Value
         // New thread in this project (a project also on linked machines: the + asks which machine)
         /* i18n-ok: a ctl id the drivers press */ .child(crate::ui::with_rect(div().id(SharedString::from(format!("new-{pid}"))), || "ui:New thread".to_string()).cursor_pointer().tooltip(crate::keys::tip("New thread", "", light)).on_click({ let (new_on, pidn) = (p["newOn"].clone(), pid.clone()); cx.listener(move |this, e: &ClickEvent, _, cx| { cx.stop_propagation();
             let items = crate::screens::ctxmenu::new_items(&pidn, &new_on); if items.len() > 1 { this.ctx_open(e.position(), items, cx); return }
-            this.arm_new(); let _ = this.tx.try_send(crate::hub::Command::Action("new-thread".into(), pidn.clone())); cx.notify(); }) }).child(crate::ui::ic(light, "plus", 16., "dim"))))
+            this.arm_new(cx); let _ = this.tx.try_send(crate::hub::Command::Action("new-thread".into(), pidn.clone())); cx.notify(); }) }).child(crate::ui::ic(light, "plus", 16., "dim"))))
         .into_any_element()
 }
 
@@ -306,16 +307,112 @@ pub fn project_done_fold(p: &Value) -> Option<(u64, bool, String)> {
     ((n > 0 || open) && !toggle.is_empty()).then_some((n, open, toggle))
 }
 
+/// Paint a press immediately, including while a picture from before the press is in flight.
+/// The hub still owns the fold and its contents. Keep at most the last closed row so a
+/// quick reopen can show its children without cloning them or waiting for the reply.
+#[derive(Default)]
+pub struct ProjectFold {
+    pending: Option<(String, bool, std::time::Instant)>,
+    last: Value,
+}
+
+fn row_for<'a>(data: &'a Value, key: &str) -> Option<&'a Value> {
+    data["sections"].as_array()?.iter().filter(|s| s["kind"] == "projects")
+        .flat_map(|s| s["rows"].as_array().into_iter().flatten()).find(|p| p["nav"] == key)
+}
+
+// The hub keeps the selected thread visible, including inside a collapsed folder.
+fn shows_thread(p: &Value, selected: &str) -> bool {
+    let same = |t: &Value| t["id"].as_str().and_then(|id| id.rsplit('|').next()) == Some(selected);
+    !selected.is_empty() && p["threads"].as_array().into_iter().flatten()
+        .chain(p["done"].as_array().into_iter().flatten())
+        .chain(p["folders"].as_array().into_iter().flatten()
+            .flat_map(|f| f["threads"].as_array().into_iter().flatten()))
+        .any(same)
+}
+
+impl ProjectFold {
+    fn closed(&self, p: &Value) -> bool {
+        match &self.pending {
+            Some((key, closed, _)) if p["nav"] == key.as_str() && p["fold"] == "project-fold" => *closed,
+            _ => p["folded"] == true,
+        }
+    }
+
+    fn contents<'a>(&'a self, p: &'a Value) -> &'a Value {
+        if p["folded"] == true && p["nav"] == self.last["nav"] && p["id"] == self.last["id"] { &self.last } else { p }
+    }
+
+    pub fn picture(&mut self, old: &mut Value, new: &Value) {
+        if let Some(key) = self.last["nav"].as_str() {
+            if !row_for(new, key).is_some_and(|p| p["id"] == self.last["id"] && p["folded"] == true && p["under"] == self.last["under"]) {
+                self.last = Value::Null;
+            }
+        }
+        let Some((key, closed, _)) = &self.pending else { return };
+        let Some(p) = row_for(new, key).filter(|p| p["fold"] == "project-fold") else { self.pending = None; return };
+        if p["folded"] != *closed { return }
+        if *closed {
+            if let Some(row) = old.get_mut("sections").and_then(Value::as_array_mut).into_iter().flatten()
+                .filter(|s| s["kind"] == "projects")
+                .flat_map(|s| s.get_mut("rows").and_then(Value::as_array_mut).into_iter().flatten())
+                .find(|r| r["nav"] == p["nav"] && r["id"] == p["id"] && r["folded"] == false && r["under"] == p["under"]) {
+                self.last = row.take();
+            }
+        }
+        self.pending = None;
+    }
+}
+
+/// The plain rooms a project's row lists: none while it is folded.
+pub fn rooms_under(p: &Value) -> impl Iterator<Item = &Value> { p["rooms"].as_array().filter(|_| p["folded"] != true).into_iter().flatten() }
+/// A row's id without the hub it came through.
+fn raw_id(r: &Value) -> String { let id = string(r, "id"); id.rsplit('|').next().unwrap_or(&id).to_string() }
+
 impl Backplane {
+    pub(crate) fn press_project_fold(&mut self, key: String, cx: &mut Context<Self>) {
+        if self.tx.try_send(crate::whose::now("project-fold", &key)).is_err() { return }
+        let Some(p) = row_for(&self.data, &key) else { return };
+        let closed = !self.screens.parts.project_fold.closed(p);
+        if closed && shows_thread(p, &self.selected) { return }
+        let at = std::time::Instant::now();
+        self.screens.parts.project_fold.pending = Some((key, closed, at));
+        self.screens.parts.notify(Self::sidebar_projects_part, cx);
+        // A refused press, lost connection or selected thread holding the project open
+        // must not leave the preview in place. No repeated timer once the hub answers.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+            let _ = this.update(cx, |app, cx| {
+                let parts = &mut app.screens.parts;
+                if parts.project_fold.pending.as_ref().is_some_and(|p| p.2 == at) {
+                    parts.project_fold.pending = None;
+                    parts.notify(Self::sidebar_projects_part, cx);
+                }
+            });
+        }).detach();
+    }
+
     /// Left (fold: true) or Right on the sidebar: fold or unfold the project `fold_target` names; a row already so is left alone.
     pub(crate) fn key_fold(&mut self, fold: bool, cx: &mut Context<Self>) {
         let Some((action, key, folded)) = fold_target(&self.data, self.screens.side_hover.as_deref(), self.project_page.as_deref(), &self.selected) else { return };
-        if folded != fold { self.go(&action, key, cx); }
+        let closed = row_for(&self.data, &key).map_or(folded, |p| self.screens.parts.project_fold.closed(p));
+        if closed != fold { self.go(&action, key, cx); }
     }
     /// The box a thread's title is typed in, while its row is being renamed.
     fn title_box(&self, light: bool, t: &Value) -> Option<AnyElement> {
         let id = string(t, "id");
         crate::screens::siderow::renaming(&self.data, &id, "thread").then(|| crate::screens::siderow::field(light, &self.screens.fields, &id, self.screens.ctx.is_some() || self.screens.ctx_field.is_some()))
+    }
+    // Offscreen threads cost only their height. Keep a live rename field mounted outside the viewport.
+    fn project_thread(&self, cx: &mut Context<Self>, light: bool, rows: &mut Rows, ctl: &mut Vec<CtlEntry>,
+                      t: &Value, pid: &str, faded: bool, in_folder: bool) {
+        let line = crate::scale::tpx(super::sidetabs::ROW);
+        let editing = super::siderow::renaming(&self.data, t["id"].as_str().unwrap_or(""), "thread");
+        if !rows.editable(line, editing) { return }
+        let mut row = t.clone();
+        row["under"] = Value::Bool(true);
+        if in_folder { row["inFolder"] = Value::Bool(true); }
+        rows.put(self.side_thread(cx, light, &row, pid, "", faded, ctl));
     }
     /// The sections' rows, in the hub's order (Bub is drawn above them by the window).
     pub(crate) fn section_rows(&self, cx: &mut Context<Self>, light: bool, tab: &str, searching: bool, rows: &mut Rows, ctl: &mut Vec<CtlEntry>) {
@@ -341,7 +438,7 @@ impl Backplane {
                         // (a title being typed is kept: its box has the keys)
                         let h = if running || !t["label"].is_string() { line } else { crate::scale::tpx(crate::screens::siderow::inbox_height(t)) };
                         let title_box = self.title_box(light, t);
-                        if !(if title_box.is_some() { rows.keeps(h) } else { rows.wants(h) }) { continue }
+                        if !rows.editable(h, title_box.is_some()) { continue }
                         let on_show = { let id = string(t, "id"); id.rsplit('|').next() == Some(self.selected.as_str()) && self.project_page.is_none() };
                         let t = &if running { running_row(t, on_show) } else { t.clone() };
                         if running {
@@ -378,7 +475,7 @@ impl Backplane {
                             continue
                         }
                         let title_box = self.title_box(light, r);
-                        if !(if title_box.is_some() { rows.keeps(line) } else { rows.wants(line) }) { continue }
+                        if !rows.editable(line, title_box.is_some()) { continue }
                         let sub = if r["chat"] == true { String::new() } else { let p = string(r, "project"); if p.is_empty() { p } else { crate::streamer::project_shown(&p) } };
                         // a snoozed thread: one line, its clock, and when it wakes ("in 1d")
                         let mut t = running_row(r, false); t["ago"] = serde_json::json!(wakes_in(&string(r, "ago"))); t["sideWidth"] = serde_json::json!(self.local.sidebar_px);
@@ -397,24 +494,33 @@ impl Backplane {
                     rows.add(head_height(), || head(self, cx, light, s, ctl));
                     let faded = s["id"] == "quiet";
                     for p in s["rows"].as_array().into_iter().flatten() {
-                        rows.add(line, || project(self, cx, light, p, faded, false, ctl));
+                        if rows.wants(line) { rows.put(project(self, cx, light, p, faded, false, ctl)); }
+                        if self.screens.parts.project_fold.closed(p) { continue }
+                        let p = self.screens.parts.project_fold.contents(p);
                         // its live swarms, above its threads (their members have no rows: the swarm stands for them)
-                        for r in crate::screens::swarm::project_side_rows(cx, light, p, &open_room, ctl) { rows.add(two, || r); }
-                        let qid = string(p, "id"); let pid = qid.rsplit_once('|').map_or(qid.as_str(), |(_, r)| r).to_string();
-                        for t in p["threads"].as_array().into_iter().flatten() { let mut t = t.clone(); t["under"] = serde_json::json!(true); rows.add(line, || self.side_thread(cx, light, &t, &pid, "", faded, ctl)); }
+                        for t in crate::screens::swarm::under_project(p) { if rows.keeps(two) { for r in crate::screens::swarm::side_rows(cx, light, &serde_json::json!({"swarms": [t]}), &open_room, ctl) { rows.put(r); } } }
+                        // and its plain rooms, a line each (the hub sends none while it is folded; those of no one project are in the Crew pane)
+                        for r in rooms_under(p) {
+                            ctl.push(crate::screens::sidetabs::room_ctl(r));
+                            if rows.wants(line) { rows.put(crate::screens::sidetabs::room_row(cx, light, r, raw_id(r) == open_room, 22.)); }
+                        }
+                        let pid = p["id"].as_str().unwrap_or("").rsplit('|').next().unwrap_or("");
+                        for t in p["threads"].as_array().into_iter().flatten() {
+                            self.project_thread(cx, light, rows, ctl, t, pid, faded, false);
+                        }
                         for fld in p["folders"].as_array().into_iter().flatten() {
-                            rows.add(line, || folder_row(self, cx, light, fld, faded, ctl));
+                            let editing = super::siderow::renaming(&self.data, fld["id"].as_str().unwrap_or(""), "folder");
+                            if rows.editable(line, editing) {
+                                rows.put(folder_row(self, cx, light, fld, faded, ctl));
+                            }
                             for t in fld["threads"].as_array().into_iter().flatten() {
-                                let mut t = t.clone();
-                                t["under"] = serde_json::json!(true);
-                                t["inFolder"] = serde_json::json!(true);
-                                rows.add(line, || self.side_thread(cx, light, &t, &pid, "", faded || t["faded"] == true, ctl));
+                                self.project_thread(cx, light, rows, ctl, t, pid, faded || t["faded"] == true, true);
                             }
                         }
                         if let Some((done_n, done_open, done_toggle)) = project_done_fold(p) {
                             /* i18n-ok: a ctl label */ ctl.push(CtlEntry { id: format!("project-done:{pid}"), label: format!("Done ({done_n})"), ctl: Ctl::Node("side-section".into(), done_toggle.clone()) });
                             let toggle_click = done_toggle.clone();
-                            rows.add(crate::scale::tpx(24.), || crate::ui::with_rect(div().id(SharedString::from(format!("pdone-{pid}"))), { let p = pid.clone(); move || format!("project-done:{p}") })
+                            rows.add(crate::scale::tpx(24.), || crate::ui::with_rect(div().id(SharedString::from(format!("pdone-{pid}"))), { let p = pid.to_owned(); move || format!("project-done:{p}") })
                                 .flex().items_center().gap_1().pl(px(22.)).pr_3().h(crate::scale::tpx(24.)).text_size(crate::scale::tpx(11.)).text_color(c("faint")).cursor_pointer().hover(|s| s.bg(c("raise")).text_color(c("dim")))
                                 .child(crate::ui::ic(light, if done_open { "chevron-down" } else { "chevron-right" }, 12., "dim"))
                                 .child(tf("gpui.sections.done", &[("n", done_n.into())]))
@@ -422,8 +528,7 @@ impl Backplane {
                                 .into_any_element());
                             if done_open {
                                 for t in p["done"].as_array().into_iter().flatten() {
-                                    let mut t = t.clone(); t["under"] = serde_json::json!(true);
-                                    rows.add(line, || self.side_thread(cx, light, &t, &pid, "", true, ctl));
+                                    self.project_thread(cx, light, rows, ctl, t, pid, true, false);
                                 }
                             }
                         }
@@ -551,6 +656,12 @@ pub fn page_lists(cx: &mut Context<Backplane>, light: bool, data: &Value, pid: &
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.select(id.clone(), window, cx))) }).into_any_element());
         }
     }
+    // the project's plain rooms, whatever the sidebar's row of it lists (one that waits, or is in a shut section, lists none)
+    let rooms: Vec<&Value> = pg["rooms"].as_array().into_iter().flatten().collect();
+    if !rooms.is_empty() {
+        out.push(div().pt_5().pb_1().border_b_1().border_color(c("line")).text_size(crate::scale::tpx(11.)).text_color(c("faint")).child(trs("Rooms").to_uppercase()).into_any_element());
+        for r in rooms { ctl.push(crate::screens::sidetabs::room_ctl(r)); out.push(crate::screens::sidetabs::room_row(cx, light, r, false, 0.)); }
+    }
     Some(out)
 }
 /// A fold of the page's lists as a driver presses it: `page-section:<id>` toggles; `page-section:<id>:open` is there only while it is folded
@@ -562,6 +673,46 @@ fn activates(e: &KeyDownEvent) -> bool { matches!(e.keystroke.key.as_str(), "ent
 #[cfg(test)]
 mod tests {
     use super::*;  use core::prelude::v1::test;
+    #[test]
+    fn project_fold_preview_survives_an_old_picture_and_reopens_with_the_last_rows() {
+        use serde_json::json;
+        let data = |closed: bool| json!({"sections":[{"kind":"projects","rows":[{
+            "id":"h|p","nav":"desk/p","fold":"project-fold","folded":closed,"under":2,
+            "threads":if closed {json!([])} else {json!([{"id":"h|active"}])},
+            "done":if closed {json!([])} else {json!([{"id":"h|settled"}])},
+            "rooms":if closed {json!([])} else {json!([{"id":"h|room"}])}
+        }]}]});
+        let mut state = ProjectFold::default();
+        let mut open = data(false);
+        let mut closed = data(true);
+        let key = "desk/p";
+        let row = row_for(&open, key).unwrap();
+        assert!(shows_thread(row, "active") && shows_thread(row, "settled"));
+        assert!(!shows_thread(row, "other"));
+        assert!(shows_thread(&json!({"folders":[{"threads":[{"id":"h|filed"}]}]}), "filed"));
+        state.pending = Some((key.into(), true, std::time::Instant::now()));
+        state.picture(&mut open, &data(false));
+        assert!(state.closed(row_for(&open, key).unwrap()));
+        state.picture(&mut open, &closed);
+        assert!(state.pending.is_none());
+        state.pending = Some((key.into(), false, std::time::Instant::now()));
+        let row = row_for(&closed, key).unwrap();
+        assert!(!state.closed(row));
+        assert_eq!(state.contents(row)["threads"][0]["id"], "h|active");
+        assert_eq!(state.contents(row)["done"][0]["id"], "h|settled");
+        assert_eq!(rooms_under(state.contents(row)).map(raw_id).collect::<Vec<_>>(), ["room"]);
+        state.picture(&mut closed, &data(false));
+        assert!(state.pending.is_none() && state.last.is_null());
+    }
+
+    #[test] fn a_folded_project_lists_no_swarm_and_no_room() {
+        let mut p = serde_json::json!({"folded": false, "running": 1, "swarms": [{"name": "Placement", "state": "active", "working": 2}, {"name": "Old", "state": "done"}, {"name": "Away", "state": "active", "settled": true}], "rooms": [{"id": "h|r1", "name": "amp-review"}]});
+        let under = |p: &Value| (crate::screens::swarm::under_project(p).map(|x| string(x, "name")).collect::<Vec<_>>(), rooms_under(p).map(raw_id).collect::<Vec<_>>());
+        assert_eq!(under(&p), (vec!["Placement".to_string()], vec!["r1".to_string()]));
+        p["folded"] = true.into();
+        assert_eq!(under(&p), (vec![], vec![]), "a working swarm folds away too: the project's row says it runs");
+        assert_eq!(under(&serde_json::json!({})), (vec![], vec![]), "an older hub sends no rooms");
+    }
     #[test] fn folder_drop_predicates_gate_same_project_and_unfile_targets() {
         assert!(can_drop_into_folder("k1", "", "k1", "f1"));
         assert!(can_drop_into_folder("k1", "f2", "k1", "f1"));

@@ -1,4 +1,4 @@
-kicad-blood is licensed under the GNU General Public License, version 3 or, at your option, any
+Backplane-eCAD is licensed under the GNU General Public License, version 3 or, at your option, any
 later version (GPL-3.0-or-later), the licence KiCad is distributed under. The text is in LICENSE.
 
 It is not part of KiCad and not endorsed by the KiCad project. Parts of it follow KiCad's code or
@@ -20,10 +20,18 @@ Clipper2 (Copyright Angus Johnson, Boost Software License 1.0)
 FreeType (The FreeType Project, FreeType License or GPL-2.0)
     pkg/kicad_plot/src/font_*.blood fit letters to the pixel grid as FreeType does.
 
+Picture readers in pkg/kicad_plot/src that draw a picture as these libraries do, or carry their tables:
+    libjpeg-turbo (Independent JPEG Group License and BSD 3-Clause). This software is based in part on
+    the work of the Independent JPEG Group. jpeg.blood, jpeg_arith.blood
+    libtiff (Copyright Sam Leffler and Silicon Graphics, Inc., libtiff License). picture_tiff*.blood
+    libwebp (Copyright 2010 Google Inc., BSD 3-Clause). webp*.blood
+    JBIG-KIT (Copyright Markus Kuhn, GPL-2.0-or-later). jbig.blood
+    LERC (Copyright Esri, Apache License 2.0). lerc.blood
+
 Adobe Glyph List (Copyright 2002-2019 Adobe, BSD 3-Clause)
     pkg/kicad_plot/src/font_names_data.blood. https://github.com/adobe-type-tools/agl-aglfn
 
 The desktop application's vendored crates in gpui-app/vendor keep their own licences: see the
 licence files and Cargo.toml in each folder, and ORIGIN for where they come from.
 
-Circuit boards and schematics made or edited with kicad-blood are not covered by this licence.
+Circuit boards and schematics made or edited with Backplane-eCAD are not covered by this licence.

@@ -3,9 +3,34 @@ import Foundation
 // swiftc FileFetch.swift DataLinkGrammar.swift main.swift (scripts/mobile/ios-unit-tests.sh): which link is a file to download, its address, and how a stopped download goes on
 var failed = 0
 func check(_ ok: Bool, _ what: String) { if !ok { failed += 1; print("FAIL", what) } }
+let oldPreview = Data([1]), replacement = Data([2])
+check(FileFetch.refreshed(oldPreview, with: replacement) == replacement, "new image or PDF replaces old bytes")
+check(FileFetch.refreshed(oldPreview, with: nil) == oldPreview, "failed refresh leaves the preview mounted")
+check(FileFetch.refreshed(nil, with: nil) == nil, "failed first read has no preview")
+func editableFile(_ sha: String, binary: Bool = false, truncated: Bool = false) -> Bool {
+    DFileLoaded(text: "a", sha: sha, binary: binary, truncated: truncated).editable
+}
+check(!editableFile("") && !editableFile("v", binary: true) && !editableFile("v", truncated: true), "preview alone cannot be edited")
+check(editableFile("v"), "complete version can be edited")
+var version: DFileLoaded? = DFileLoaded(text: "old", sha: "a", binary: false, truncated: false)
+var buffer = "old"
+let updated = DFileLoaded(text: "new", sha: "b", binary: false, truncated: false)
+check(version?.hasEdits(buffer) == false, "clean editor reloads")
+check(DFileLoaded.apply(updated, preview: "old", loaded: &version, text: &buffer) && buffer == "new" && version?.sha == "b", "changed version replaces clean text and SHA")
+check(!DFileLoaded.apply(nil, preview: "old", loaded: &version, text: &buffer) && buffer == "new" && version?.sha == "b", "failed reload reports failure and keeps text and SHA")
+buffer = "draft"
+check(version?.hasEdits(buffer) == true, "unsaved editor skips reload")
+for (binary, truncated) in [(true, false), (false, true), (false, false)] {
+    let file = DFileLoaded(text: "loaded", sha: "v", binary: binary, truncated: truncated)
+    check(file.display("preview") == (binary || truncated ? "preview" : "loaded"), "read-only replies keep the preview as the clean baseline")
+}
 let tok = "0123456789abcdef0123456789abcdef0123456789abcdef"
 let files = [DFileLink(path: "/home/user/p/mfg/gerbers.zip", name: "gerbers.zip", size: 123, open: "download"), DFileLink(path: "~/p/board.kicad_pcb", name: "board.kicad_pcb", size: 9, open: "view"), DFileLink(path: "/home/user/p/docs/My Doc.pdf", name: "My Doc.pdf", size: 456, open: "view")]
 func kinds(_ t: String) -> [String] { dLinkRuns(t).compactMap { run in run.url.map { u in (dPathFrom(u).map { "path:" + $0 } ?? u.absoluteString) + "|" + run.text } } }
+
+let pendingSave = FileSubmission(text: "first")
+check(!pendingSave.isCurrent("first plus more") && pendingSave.text == "first", "typing during save stays unsaved")
+check(pendingSave.isCurrent("first"), "unchanged buffer is saved")
 
 // shares
 check(FileFetch.shareRoute("/s/\(tok)/gerbers.zip") == "/s/\(tok)/gerbers.zip", "share")
@@ -56,6 +81,11 @@ let f = try! JSONDecoder().decode(DFileLink.self, from: Data(j.utf8))
 check(f == DFileLink(path: "/x/y.zip", name: "y.zip", size: 104857600, open: "download", project: "pa", absPath: "/real/x/y.zip"), "decode \(f)")
 check(FileFetch.find("/real/x/y.zip", in: [f])?.project == "pa", "find by absPath")
 
+let downloadA = DownloadSource(hub: "A"), downloadB = DownloadSource(hub: "B")
+let queryA = FileFetch.fileQuery(path: "board.pdf", thread: "t")
+check(downloadA.key("/file", queryA) != downloadB.key("/file", queryA), "separate rows and partial files on two hubs")
+check(downloadA.accepts("A") && !downloadA.accepts("B") && !downloadA.accepts(""), "retry only on the original hub")
+
 // resume planning
 check(FileFetch.ask(have: 0, etag: "\"1-2\"").isEmpty, "nothing yet")
 check(FileFetch.ask(have: 500, etag: "").isEmpty, "no tag: the start again")
@@ -77,6 +107,8 @@ let sampleHTML = Data("<!doctype html><html><HEAD><title>R</title></HEAD><body><
 check(DHTMLReportPreview.isPreviewable(path: "report.html", data: sampleHTML), "previewable html")
 check(!DHTMLReportPreview.isPreviewable(path: "report.html", data: Data([0, 1, 2])), "reject NUL bytes")
 check(!DHTMLReportPreview.isPreviewable(path: "report.html", data: Data(repeating: 65, count: DHTMLReportPreview.maxBytes + 1)), "reject >8MB html")
+check(!DHTMLReportPreview.separatePreview(path: "a.html", data: sampleHTML, line: 0, requested: true), "Preview keeps the source editor mounted")
+check(DHTMLReportPreview.separatePreview(path: "a.html", data: Data(repeating: 65, count: 200_000), line: 0, requested: true), "large HTML has a standalone preview")
 let isolated = DHTMLReportPreview.isolatedHTML(from: sampleHTML)
 check(isolated.hasPrefix("<!doctype html>\n\(DHTMLReportPreview.cspMeta)\n<html><HEAD>"), "CSP injected right after the doctype")
 let noHead = DHTMLReportPreview.isolatedHTML(from: Data("<div>hi</div>".utf8))

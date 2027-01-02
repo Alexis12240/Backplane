@@ -37,6 +37,17 @@ pub fn nobody_listens(reply: &Value) -> bool { is_dial_refused(reply) && reply["
 pub struct Env { pub cli: String, pub root: String, pub caps: Vec<String>, pub version: String, pub status: String, pub why: String }
 
 fn failed(text: &str) -> Value { json!({"ok":false,"error":text,"why":text,"fallback":true}) } // KServe.failed
+/// The same where the files are no way round: nothing says to edit them by hand.
+fn refused(text: &str) -> Value { json!({"ok":false,"error":text,"why":text}) }
+/// How `Srv::why` begins when its server never got as far as listening.
+const EARLY: &str = "ended as it started";
+/// Why a server that ended before it listened did so: its own message when it gave one.
+fn early_why(code: i32, tail: &str) -> String {
+    let own: Vec<&str> = tail.lines().filter_map(|l| l.trim().strip_prefix(super::blood::SERVER)?.trim_start_matches(".exe").strip_prefix(": ")).collect();
+    let said = if own.is_empty() { super::embed::start_error(tail).or_else(|| tail.lines().rev().map(str::trim).find(|l| !l.is_empty()).map(String::from)).unwrap_or_default() } else { own.join(" ") };
+    match said.trim_end_matches('.') { "" => format!("{EARLY} (code {code}) and did not say why"), said => format!("{EARLY}: {said}") }
+}
+fn early_text(project: &str, why: &str) -> String { format!("The headless KiCad for {} {why}. This step was not run.", ks::name(project)) }
 
 pub const REQUEST_TIMEOUT_MS: u64 = 30_000;
 pub const BEGIN_COMMIT_TIMEOUT_MS: u64 = 15_000;
@@ -342,12 +353,15 @@ impl Actor {
         let desc = if super::blood::is_cli(&env.cli) { super::blood::schema() } else { ks::desc(&env.root, &env.caps) };
         json!({"sock":sock,"type":ty,"message":msg,"desc":desc,"lib":format!("{}/lib", env.root),"timeout":timeout})
     }
-    fn fail_project(&mut self, project: &str, text: &str) { // KServe.fail.project
+    fn fail_project(&mut self, project: &str, text: &str) { self.answer_project(project, |w| failed(&ks::unavailable(text, &w.env.cli))) } // KServe.fail.project
+    /// Everything that waits for this project's server is answered.
+    fn answer_project(&mut self, project: &str, reply: impl Fn(&Wt) -> Value) {
         let (mine, rest): (Vec<Wt>, Vec<Wt>) = std::mem::take(&mut self.wait).into_iter().partition(|w| w.project == project);
         self.wait = rest;
         let launch_gen = self.launch_gen(project);
         for w in mine {
-            let _ = w.reply.send(AskOutcome { reply: failed(&ks::unavailable(text, &w.env.cli)), sock: String::new(), launch_gen, dead_invalidated: false });
+            let reply = reply(&w);
+            let _ = w.reply.send(AskOutcome { reply, sock: String::new(), launch_gen, dead_invalidated: false });
         }
     }
     fn launch(&mut self, project: &str) { // KServe.launch: helper present, then the server is started and gets 30 s to say it listens
@@ -411,6 +425,10 @@ impl Actor {
                 }
             }
             "wait" => self.wait.insert(0, w),
+            "failed" if self.srv(&w.project).why.starts_with(EARLY) => {
+                let reply = refused(&early_text(&w.project, &self.srv(&w.project).why));
+                let _ = w.reply.send(AskOutcome { reply, sock: String::new(), launch_gen: cur_gen, dead_invalidated: false });
+            }
             "failed" => { let why = format!("the headless KiCad for {} stopped: {}", ks::name(&w.project), self.srv(&w.project).why); let _ = w.reply.send(AskOutcome { reply: failed(&ks::unavailable(&why, &w.env.cli)), sock: String::new(), launch_gen: cur_gen, dead_invalidated: false }); }
             "busy" => { let _ = w.reply.send(AskOutcome { reply: failed(&ks::unavailable(ks::BUSY, &w.env.cli)), sock: String::new(), launch_gen: cur_gen, dead_invalidated: false }); }
             "start" => { let p = w.project.clone(); self.wait.insert(0, w); self.launch(&p) }
@@ -542,6 +560,23 @@ impl Actor {
                 self.emit();
             }
             return
+        }
+        // It never listened. Ended by itself (a board it cannot read): it would do so again, so it is not started again until something is asked
+        // again, by when the file may be another, and it is no crash. Crashed: once more, then what waits is told too.
+        if before.state == "starting" && old_sock.is_empty() {
+            let (why, own) = (early_why(code, &tail), (0..=127).contains(&code));
+            let fails = if own { before.fails.clone() } else { ks::fails_add(code, &before.fails, now) };
+            if own || ks::recent(&fails, now) > 1 {
+                let over = !own && ks::retry(&fails, now).is_none();
+                let mut srv = before.set(if over { "failed" } else { "stopped" }, &why);
+                srv.fails = fails;
+                self.put(srv);
+                eprintln!("kicad ipc: {project} {why}");
+                let text = early_text(&project, &why);
+                self.answer_project(&project, |_| refused(&text));
+                self.emit();
+                return
+            }
         }
         let srv = before.exited(code, now, &tail); self.put(srv.clone());
         let name = ks::name(&project);
@@ -1207,7 +1242,7 @@ pub(crate) fn publish_cad_with(
         } else {
             eprintln!("kicad: runtime {} {} at {}; update offer: {}", status, if version.is_empty() { "-" } else { &version }, if env.cli.is_empty() { "-" } else { &env.cli }, if update.is_empty() { "none" } else { &update });
         }
-        for (k, v) in [("kicad.cli", env.cli.as_str()), ("kicad.version", version.as_str()), ("kicad.package_version", pkg_ver.as_str()), ("kicad.status", status.as_str()), ("kicad.source", source), ("kicad.caps", caps.as_str()), ("kicad.library", library.as_str()), ("kicad.update", update.as_str()), ("freecad", fc.as_str())] { hub.set_info(k, v).await; }
+        for (k, v) in [("kicad.cli", env.cli.as_str()), ("kicad.version", version.as_str()), ("kicad.package_version", pkg_ver.as_str()), ("kicad.status", status.as_str()), ("kicad.source", source), ("kicad.caps", caps.as_str()), ("kicad.library", library.as_str()), ("kicad.folder", folder.as_str()), ("kicad.update", update.as_str()), ("freecad", fc.as_str())] { hub.set_info(k, v).await; }
         // info keys are not in the log: open views ask again (Settings > Labs after a switch)
         hub.bump_views();
         // the libraries the selected runtime registers by default reach the person's existing tables (libtables.rs); a copy of the log changes nothing
@@ -1333,6 +1368,15 @@ pub async fn runtime(hub: &Arc<Hub>) -> Env {
         SAID.call_once(|| eprintln!("kicad: {} is not used: no share/backplane/api.desc beside it or in an installed Backplane KiCad", n.cli));
     }
     native.filter(|_| !super::blood::schema().is_empty()).unwrap_or(installed)
+}
+/// The command that puts a multi-board assembly together: Backplane-eCAD's, also while another KiCad is the one selected. "" without it here.
+pub async fn assembly_cli(hub: &Arc<Hub>) -> String {
+    let chosen = runtime(hub).await.cli;
+    if super::blood::is_cli(&chosen) { return chosen }
+    let places = places(&hub.cfg.home, hub.setting("kicad.path").await);
+    let mut managed = vec![PathBuf::from(&places.data).join("backplane/kicad"), places.install.clone(), places.hub_home.join("kicad")];
+    managed.dedup();
+    super::blood::runtime_in(&managed).await.map(|e| e.cli).unwrap_or_default()
 }
 /// The Backplane library a runtime pins, as Settings says it: "2026.11.13 (314532f)", from its manifest's `backplaneLibrary` (`version`, the
 /// fork's bundle label, and `commit`, the pin; the short commit keeps the label from reading as a tag of the library's repository). ""
@@ -1722,6 +1766,12 @@ pub fn approval_refused(type_: &str, msg: &Value) -> Option<String> {
     let action = msg["action"].as_str().unwrap_or("");
     (short == "ApprovePlan" || (short == "RunAction" && ACTIONS.contains(&action))).then(|| format!("Approval is the person's alone: an agent cannot {}. Ask them with plan_approve and end your turn; Backplane tells you what they decided.", if short == "ApprovePlan" { "send ApprovePlan".to_string() } else { format!("run {action}") }))
 }
+fn command_reply(mut response: Value) -> Value {
+    let mut out = json!({"type":response["type"].as_str().unwrap_or("")});
+    out["message"] = response["message"].take();
+    out
+}
+
 /// KiStack cannot glob a Windows named pipe. Give local checks the endpoint
 /// that actually replied, which can differ from --socket after a restart.
 fn status_socket(mut reply: Value, windows: bool, ok: bool, sock: &str) -> Value {
@@ -1817,9 +1867,12 @@ async fn run_scoped(hub: &Arc<Hub>, thread: Option<&str>, path: &str, ty: &str, 
     if !gui_first && !beside && !pro.is_empty() && super::embed::gui_route(&pro).is_some() && !headless_active(&pro).await {
         return Err(HEADLESS_BESIDE_EDITOR.into())
     }
+    if !is_read(ty) && !is_sim(ty) { if let Some(why) = super::embed::cannot_ask(&pro) { return Err(why) } }
     if let Some(gui) = (gui_first && !pro.is_empty()).then(|| super::embed::gui_route(&pro)).flatten() {
         let plain = check_gui(ty, path, &pro, &msg, &gui.caps);
         if !plain.is_empty() { return Err(plain) }
+        if let Some(why) = super::deeplayers::ipc_refused(gui.mode == "blood", &gui.caps, &pro, path, ty, &msg) { return Err(why) }
+        if let Some(why) = super::embed::place_refused(&gui, ty, &msg).await { return Err(why) }
         if !super::known_root(hub, Path::new(&pro).parent().map(|p| p.to_str().unwrap_or("")).unwrap_or(""), "").await { return Err(format!("{path} is not in a project this hub knows")) }
         let setting = hub.setting("kicad.ipc").await.unwrap_or_else(|| "on".into());
         if setting == "off" { let why = "KiCad IPC is turned off in Settings"; log_fallback(hub, thread, why).await; return Err(ks::unavailable(why, &gui.cli)) }
@@ -1892,7 +1945,7 @@ async fn run_scoped(hub: &Arc<Hub>, thread: Option<&str>, path: &str, ty: &str, 
         }
         if !ok { return Err(if short == "SaveDocument" { super::savegate::explain_save_error(&err_of(&o), super::savegate::saves_design(&msg_doc, path)) } else { err_of(&o) }) }
         let wrote_nothing = short == "SaveDocument" && super::savegate::wrote_nothing(&o);
-        let mut o = o; let mut out = json!({"type":o["type"].as_str().unwrap_or(""),"message":o["message"].take()}); // (taken, not copied: a simulation's vectors)
+        let mut out = command_reply(o);
         // an agent's save of a board KiCad changed on load (its 3D model migration): said, so the agent reports it rather than owns it
         if wrote_nothing { out["not_saved"] = json!(super::savegate::NOTHING_CHANGED); }
         else if let Some(u) = upgrade { out["format_upgrade"] = json!(u); }
@@ -1906,6 +1959,10 @@ async fn run_scoped(hub: &Arc<Hub>, thread: Option<&str>, path: &str, ty: &str, 
     let env = runtime(hub).await;
     let plain = check(ty, path, &pro, &msg, &env.caps);
     if !plain.is_empty() { return Err(plain) }
+    // (one that runs already goes on: it opened the board before it was this deep)
+    if super::blood::is_cli(&env.cli) { if let Some(why) = super::deeplayers::start_refused(&env.caps, || package_version(&env), &pro) { if !headless_active(&pro).await { return Err(why) } } }
+    if let Some(why) = super::deeplayers::ipc_refused(super::blood::is_cli(&env.cli), &env.caps, &pro, path, ty, &msg) { return Err(why) }
+    if let Some(why) = super::libguard::place_refused(super::blood::is_cli(&env.cli), &env.caps, ty, &msg) { return Err(why) }
     // the project must lie under a folder the hub knows (a deliberate difference from the JS hub, see the header)
     if !super::known_root(hub, Path::new(&pro).parent().map(|p| p.to_str().unwrap_or("")).unwrap_or(""), "").await { return Err(format!("{path} is not in a project this hub knows")) }
     let setting = hub.setting("kicad.ipc").await.unwrap_or_else(|| "on".into());
@@ -1955,7 +2012,7 @@ async fn run_scoped(hub: &Arc<Hub>, thread: Option<&str>, path: &str, ty: &str, 
         return Ok(status_socket(json!({"server":ks::note(&lines),"servers":lines,"argv":argv,"version":env.version,"capabilities":o["message"].clone(),"detail":if ok { String::new() } else { err_of(&o) }}), cfg!(windows), ok, &orig_sock));
     }
     if !ok { return Err(err_of(&o)) }
-    let mut o = o; let mut out = json!({"type":o["type"].as_str().unwrap_or(""),"message":o["message"].take()}); // (taken, not copied: a simulation's vectors)
+    let mut out = command_reply(o);
     // a KiCad Open in KiCad started detached has this project open: it has no API server, so it does not show the agent's change, and
     // its next save would replace it. Said to the agent here and to the person in the thread (no silent overwrite trap)
     let short = ty.rsplit('.').next().unwrap_or(ty);
@@ -2062,6 +2119,15 @@ fn shown_version(manifest: &str, full: &str) -> String { if manifest.is_empty() 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn kicad_reply_keeps_only_type_and_message_without_copying_items() {
+        let input = serde_json::json!({"ok":true,"id":2,"type":"response","message":{"items":[1,2]}});
+        let items = input["message"]["items"].as_array().unwrap().as_ptr();
+        let out = super::command_reply(input);
+        assert_eq!(out, serde_json::json!({"type":"response","message":{"items":[1,2]}}));
+        assert_eq!(out["message"]["items"].as_array().unwrap().as_ptr(), items);
+    }
+
     #[test]
     fn windows_placement_uses_the_answering_pipe_only() {
         let name = r"C:\Project With Spaces\μ\api-317.sock";
@@ -2209,6 +2275,61 @@ mod tests {
         for command in ["SaveDocument", "SaveDocumentAs", "SaveCopyOfDocument"] {
             let ty = format!("kiapi.common.commands.{command}");
             assert!(!is_read(&ty) && copy_ipc_refused(true, &ty).is_some());
+        }
+    }
+    #[test]
+    fn simulation_requires_a_safe_runtime_on_both_ipc_routes() {
+        let pro = "/p/a.kicad_pro";
+        let old = ["sim-run".into()];
+        let safe = ["sim-run".into(), "sim-safe-deck".into()];
+        let show = "kiapi.backplane.embed.ShowFrame";
+        let action = "kiapi.common.commands.RunAction";
+        for (ty, msg) in [
+            (show, json!({"kind":"FK_SIMULATOR"})), (show, json!({"kind":8,"prewarm":true})),
+            (action, json!({"action":"eeschema.EditorControl.showSimulator"})),
+            (action, json!({"action":"eeschema.Simulation.runSimulation"})),
+            (action, json!({"action":"eeschema.Simulation.probe"})),
+        ] {
+            assert_eq!(check_gui(ty, pro, pro, &msg, &old), ks::SIM_REQUIREMENT);
+            assert_eq!(check_gui(ty, pro, pro, &msg, &safe), "");
+        }
+        assert_eq!(check_gui(show, pro, pro, &json!({"kind":"FK_SCH"}), &old), "");
+        assert_eq!(check_gui(action, pro, pro, &json!({"action":"common.Control.zoomFitScreen"}), &old), "");
+        for route in [check, check_gui] {
+            let refusal = |ty: &str, caps: &[String]| route(ty, "/p/a.kicad_sch", pro, &json!({"command":".op"}), caps);
+            for ty in ["RunSimulation", "kiapi.backplane.sim.RunSimulation", ".kiapi.backplane.sim.RunSimulation",
+                       "kiapi.backplane.sim.GetSimulationResult", "kiapi.backplane.sim.StopSimulation",
+                       "kiapi.backplane.sim.SetSimulationSetup", "kiapi.backplane.sim.Unknown",
+                       "kiapi.backplane.sim.GetSimulationModels", "kiapi.backplane.sim.GetSimulationNetlist",
+                       "GetSimulationModels", "GetSimulationNetlist"] {
+                assert_eq!(refusal(ty, &old), ks::SIM_REQUIREMENT, "{ty}");
+                assert_eq!(refusal(ty, &safe), "", "{ty}");
+            }
+            for name in ["AssignSimulationModel", "GetSimulationSetup"] {
+                assert_eq!(refusal(&format!("kiapi.backplane.sim.{name}"), &old), "", "{name}");
+            }
+        }
+    }
+    #[test]
+    fn simulation_export_exempts_only_known_non_spice_formats() {
+        let ty = "kiapi.schematic.jobs.RunSchematicJobExportNetlist";
+        let pro = "/p/a.kicad_pro";
+        let old = ["sim-run".into()];
+        let safe = ["sim-run".into(), "sim-safe-deck".into()];
+        for route in [check, check_gui] {
+            for format in [json!(5), json!(6), json!("SNF_SPICE"), json!("SNF_SPICE_MODEL"), json!(0),
+                           json!(9), json!("SNF_UNKNOWN"), json!(null)] {
+                let msg = json!({"format": format});
+                assert_eq!(route(ty, pro, pro, &msg, &old), ks::SIM_REQUIREMENT);
+                assert_eq!(route(ty, pro, pro, &msg, &safe), "");
+            }
+            assert_eq!(route(ty, pro, pro, &json!({}), &[]), ks::SIM_REQUIREMENT);
+            for (id, name) in [(1, "SNF_KICAD_XML"), (2, "SNF_KICAD_SEXPR"), (3, "SNF_ORCAD_PCB2"),
+                               (4, "SNF_CADSTAR"), (7, "SNF_PADS"), (8, "SNF_ALLEGRO")] {
+                for format in [json!(id), json!(name)] {
+                    assert_eq!(route(ty, pro, pro, &json!({"format":format}), &old), "");
+                }
+            }
         }
     }
     #[test] fn check_orders_like_kipc_check() {
@@ -2452,6 +2573,70 @@ mod tests {
         let spawn = loop { let m = tokio::time::timeout(Duration::from_secs(5), frx.recv()).await.expect("started again").unwrap(); if m["op"] == "spawn" { break m } if m["type"] == "kiapi.common.commands.Ping" { refuse(&tx, &m) } };
         assert!(spawn["gen"].as_u64().unwrap() > g);
     }
+    /// A project's server that is asked for, before it says anything: the waiting request and its start.
+    async fn asked(tx: &mpsc::UnboundedSender<Msg>, frx: &mut mpsc::UnboundedReceiver<Value>, project: &str) -> (oneshot::Receiver<AskOutcome>, u64) {
+        let (atx, arx) = oneshot::channel();
+        tx.send(Msg::Ask { client: String::new(), project: project.into(), env: Env { cli: "/k/blood-kicad-cli".into(), version: "10.99.0-bp.18.8".into(), ..Default::default() }, ty: "kiapi.common.commands.GetNets".into(), msg: json!({}), deadline: std::time::Instant::now() + ASK_TIMEOUT, reply: atx }).unwrap();
+        (arx, started(frx).await)
+    }
+    async fn started(frx: &mut mpsc::UnboundedReceiver<Value>) -> u64 {
+        loop { let m = tokio::time::timeout(Duration::from_secs(5), frx.recv()).await.expect("started").unwrap(); if m["op"] == "spawn" { return m["gen"].as_u64().unwrap() } }
+    }
+    fn ended(tx: &mpsc::UnboundedSender<Msg>, project: &str, gen: u64, code: i32, tail: &str) { tx.send(Msg::Line(1, json!({"event":"exit","key":project,"gen":gen,"code":code,"tail":tail}))).unwrap() }
+    async fn told(arx: oneshot::Receiver<AskOutcome>) -> String {
+        let r = tokio::time::timeout(Duration::from_millis(900), arx).await.expect("said at once").unwrap().reply;
+        assert!(r["ok"] == false && r["fallback"].is_null(), "{r}");
+        let t = r["error"].as_str().unwrap().to_string();
+        assert!(!t.contains("edit the file"), "{t}");
+        t
+    }
+    /// A server that ends before it listens says why itself: that is the answer, at once, and it is not started again by itself.
+    #[tokio::test]
+    async fn a_server_that_cannot_open_the_board_says_so_at_once() {
+        let root = crate::plat::tmp::short_dir("rearly");
+        let (ipc, mut frx, tx, _alive, _pids) = mock_actor(root.to_string_lossy().to_string());
+        let p = "/p/early.kicad_pro";
+        // (as often as it is asked: never "stopped four times", which only Retry would lift)
+        for _ in 0..6 {
+            let (arx, g) = asked(&tx, &mut frx, p).await;
+            let (atx, second) = oneshot::channel();
+            tx.send(Msg::Ask { client: String::new(), project: p.into(), env: Env::default(), ty: "kiapi.common.commands.GetItems".into(), msg: json!({}), deadline: std::time::Instant::now() + ASK_TIMEOUT, reply: atx }).unwrap();
+            ended(&tx, p, g, 2, "Gtk-WARNING: cannot open display\nkicad-blood-ipc: could not open /p/early.kicad_pcb: unsupported board with the copper layer In31.Cu");
+            for r in [arx, second] { assert_eq!(told(r).await, "The headless KiCad for early ended as it started: could not open /p/early.kicad_pcb: unsupported board with the copper layer In31.Cu. This step was not run."); }
+            assert!(info_on(&ipc).await.contains("|stopped|"));
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(1300), started(&mut frx)).await.is_err(), "nothing asks for it: it is not started");
+        // the board is repaired: the next request is served
+        let (_arx, g) = asked(&tx, &mut frx, p).await;
+        tx.send(Msg::Line(1, json!({"event":"line","key":p,"gen":g,"text":"KiCad API server listening at ipc:///nowhere/api.sock"}))).unwrap();
+        next_of(&mut frx, "kiapi.common.commands.Ping").await;
+    }
+    /// A crash before it listens is tried once more, unseen; the second is said, and the fourth is the last.
+    #[tokio::test]
+    async fn a_server_that_crashes_as_it_starts_is_tried_once_more() {
+        let root = crate::plat::tmp::short_dir("rcrash");
+        let (ipc, mut frx, tx, _alive, _pids) = mock_actor(root.to_string_lossy().to_string());
+        let p = "/p/crash.kicad_pro";
+        let (arx, g) = asked(&tx, &mut frx, p).await;
+        ended(&tx, p, g, 128, "");
+        let again = started(&mut frx).await; assert!(again > g);
+        ended(&tx, p, again, 128, "");
+        assert!(told(arx).await.contains("ended as it started (code 128) and did not say why"));
+        for state in ["|stopped|", "|failed|"] {
+            let (arx, g) = asked(&tx, &mut frx, p).await;
+            ended(&tx, p, g, -1073741819, "");
+            told(arx).await; assert!(info_on(&ipc).await.contains(state), "{state}");
+        }
+        let (atx, arx) = oneshot::channel();
+        tx.send(Msg::Ask { client: String::new(), project: p.into(), env: Env::default(), ty: "kiapi.common.commands.GetNets".into(), msg: json!({}), deadline: std::time::Instant::now() + ASK_TIMEOUT, reply: atx }).unwrap();
+        told(arx).await;
+    }
+    #[test]
+    fn why_a_server_ended_is_what_it_said() {
+        for (tail, said) in [("kicad-blood-ipc: a\nkicad-blood-ipc: b.", ": a b"), ("kicad-blood-ipc.exe: a", ": a"), ("warming up\nFailed to load board\n(kicad:1): Gtk-CRITICAL", ": Failed to load board"), ("only this\n\n", ": only this"), ("", " (code 3) and did not say why")] {
+            assert_eq!(early_why(3, tail), format!("{EARLY}{said}"));
+        }
+    }
     /// Only a refusal is asked again: a connection that is made and fails, or one not permitted, still ends the start at once.
     #[tokio::test]
     async fn other_failures_of_the_first_ping_are_not_asked_again() {
@@ -2600,7 +2785,7 @@ mod tests {
             }
             let (_id_bc, req_bc) = stand_in::read_req(&mut s1).await.unwrap();
             assert!(String::from_utf8_lossy(&req_bc).contains("BeginCommit"));
-            // Do NOT reply on s1 -> triggers timeout_override_ms (250 ms) and drops s1.
+            // Do NOT reply on s1 -> triggers timeout_override_ms and drops s1.
 
             // Case (a): Conn 2 (after timeout dropped s1): follow-up Ping SUCCEEDS (reads work while BeginCommit timed out).
             let (mut s2, _) = stand_in::accept(&l).await;
@@ -2624,7 +2809,7 @@ mod tests {
             me: tx.clone(), home: String::new(), rt, hub_pid: std::process::id(),
             helper: None, gen: 0, pend: HashMap::new(), next: 0,
             srvs: vec![], srv_gen: HashMap::new(), wait: vec![], shown: String::new(),
-            env: Env::default(), lines, timeout_override_ms: Some(250),
+            env: Env::default(), lines, timeout_override_ms: Some(1500), // also the limit of the first Ping, on a computer full of builds
         };
         tokio::spawn(async move { while let Some(m) = rx.recv().await { a.handle(m) } });
         let ipc = Ipc { tx };
@@ -2636,7 +2821,7 @@ mod tests {
             ..Default::default()
         };
 
-        // Case (a): BeginCommit times out in ~250ms, Ping succeeds -> actionable error saying reads/Ping still work, server stays ready.
+        // Case (a): BeginCommit times out, Ping succeeds -> actionable error saying reads/Ping still work, server stays ready.
         let o1 = ask_detailed(&ipc, &project, &env, "kiapi.common.commands.BeginCommit", json!({})).await;
         assert!(is_timeout_error(&o1.reply), "expected timeout error, got: {}", o1.reply);
         let msg1 = explain_begin_commit_timeout_headless(&ipc, &project, &env, &o1.reply, &o1.sock, o1.launch_gen).await;

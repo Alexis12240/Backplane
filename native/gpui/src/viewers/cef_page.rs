@@ -5,10 +5,30 @@
 //! Off screen (the fallback): one gpui image repainted from CEF's frames, with the person's mouse, wheel, keys, IME text and focus going to the page. The agent drives the same page
 //! over CDP: the engine's loopback port is handed to the hub (`bots.browser` op `attach`), and the person's first click takes the page over
 //! (`takeover`, said again while they go on; the hub gives it back once they stop), the semantics of docs/browser-native.md.
+use super::signin;
 use super::cef::{self, native, Cur, Engine, ImplFileDialogCallback as _, Tab};
 use crate::{hub::Command, screens::settings::Secret};
 use gpui::{prelude::*, *};
 use std::{ops::Range, sync::{Arc, Mutex}};
+
+// A text service can commit without a printable key-down first.
+fn commit_bar_text(bar: &mut String, fresh: &mut bool, text: &str) {
+    if std::mem::take(fresh) { bar.clear(); }
+    bar.push_str(text);
+}
+
+#[cfg(test)]
+mod address_tests {
+    #[test]
+    fn first_commit_replaces_the_address_and_the_next_continues_it() {
+        let mut bar = String::from("https://example.org/old");
+        let mut fresh = true;
+        super::commit_bar_text(&mut bar, &mut fresh, "回");
+        super::commit_bar_text(&mut bar, &mut fresh, "路");
+        assert_eq!(bar, "回路");
+        assert!(!fresh);
+    }
+}
 
 pub struct CefPage {
     popup: Option<cef::Popup>,
@@ -21,7 +41,7 @@ pub struct CefPage {
     /// windowed: the client window (None until the first render decides; Some(None): off screen), the pane's marker hitbox in the last frame,
     /// where each tab's child was put (by tab), whether something drawn later covers the pane, gpui keys from the page waiting for a window
     host: Option<Option<native::Host>>, marker: Arc<Mutex<Option<HitboxId>>>, placed: std::collections::HashMap<usize, (Option<native::R>, u64)>, covered: bool,
-    from_page: Vec<(String, cef::KeyEvent)>, lat_native: Arc<Mutex<f64>>, focus_handoff: super::cef_focus::FocusHandoff, pending_self_blur_seq: Option<u64>, dispatching: Arc<std::sync::atomic::AtomicBool>, subs: Vec<Subscription>,
+    from_page: Vec<(std::sync::Weak<Tab>, String, cef::KeyEvent)>, lat_native: Arc<Mutex<f64>>, focus_handoff: super::cef_focus::FocusHandoff, pending_self_blur_seq: Option<u64>, dispatching: Arc<std::sync::atomic::AtomicBool>, subs: Vec<Subscription>,
     /// windowed: the client windows whose frames place the page (the main window, the viewer's own window: screens/detach.rs), and whether
     /// a move between them failed on this platform (the page then says to dock the viewer back instead of drawing over the wrong window)
     watched: Vec<native::Host>, stranded: bool,
@@ -31,6 +51,8 @@ pub struct CefPage {
     again: bool,
     /// Request and tab identities for the initial, automatic attach only.
     first_pending: Option<(u64, u64)>,
+    /// a sign-in open in the person's own browser (signin.rs)
+    signing: Option<(Arc<signin::Going>, u64)>, // attempt and destination tab id
 }
 
 impl CefPage {
@@ -44,7 +66,7 @@ impl CefPage {
                 cx.background_executor().timer(std::time::Duration::from_millis(16)).await; // at most ~60 repaints a second
             }
         }).detach();
-        CefPage { popup: None, tools, header_owner: None, tabs: Vec::new(), active: 0, focus: cx.focus_handle(), bar_focus: cx.focus_handle(), bar_text: String::new(), bar_edit: false, bounds: Arc::default(), image: None, retired: Vec::new(), wake, hub, owner, port, claim: Default::default(), press_seen: 0, light: false, start: "about:blank".into(), fresh: false, sample: [0; 3], lat_probe: None, lat_ms: -1.0, buttons: 0, visible: false, composing: false, attached: Vec::new(), status: String::new(), stats: (0, 0, 0), last_mouse: (0, 0),
+        CefPage { signing: None, popup: None, tools, header_owner: None, tabs: Vec::new(), active: 0, focus: cx.focus_handle(), bar_focus: cx.focus_handle(), bar_text: String::new(), bar_edit: false, bounds: Arc::default(), image: None, retired: Vec::new(), wake, hub, owner, port, claim: Default::default(), press_seen: 0, light: false, start: "about:blank".into(), fresh: false, sample: [0; 3], lat_probe: None, lat_ms: -1.0, buttons: 0, visible: false, composing: false, attached: Vec::new(), status: String::new(), stats: (0, 0, 0), last_mouse: (0, 0),
             host: None, marker: Arc::default(), placed: Default::default(), covered: false, from_page: Vec::new(), lat_native: Arc::new(Mutex::new(-1.0)), focus_handoff: super::cef_focus::FocusHandoff::new(), pending_self_blur_seq: None, dispatching: Arc::default(), subs: Vec::new(), watched: Vec::new(), stranded: false, binding: Default::default(), own: None, again: false, first_pending: None }
     }
     pub(super) fn settled(&self) -> Option<&'static str> {
@@ -282,13 +304,14 @@ impl CefPage {
             dialogs.append(&mut st.dialogs);
             transfers.append(&mut st.transfers);
             requests.extend(st.requests.drain(..).map(|r|(t.clone(),r)));
-            self.from_page.append(&mut st.keys);
+            self.from_page.extend(st.keys.drain(..).map(|(ks, e)| (Arc::downgrade(t), ks, e)));
         }
         for item in transfers { self.tools.update(cx,|tools,cx|tools.put(item.into_transfer(),cx)); }
         for (tab,request) in requests {
             match request {
                 cef::Request::Popup(menu)=>self.popup=Some(menu),
                 cef::Request::Open(url)=>self.new_tab(&url,cx),
+                cef::Request::SignIn(url)=>if self.tab().is_some_and(|t| Arc::ptr_eq(t, &tab)) { self.sign_in(&url,cx); },
                 cef::Request::Clipboard(s)=>cx.write_to_clipboard(ClipboardItem::new_string(s)),
                 cef::Request::Image(bytes)=>cx.write_to_clipboard(ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png,bytes))),
                 cef::Request::Error(e)=>self.status=e,
@@ -316,6 +339,9 @@ impl CefPage {
         let before = self.tabs.len();
         let act = self.tabs.get(self.active).cloned();
         self.tabs.retain(|t| !t.st.lock().unwrap().closed);
+        if self.tabs.len() != before && self.signing.as_ref().is_some_and(|(_, id)| !self.tabs.iter().any(|t| t.focus_id == *id)) {
+            self.signing = None;
+        }
         if self.tabs.len() != before { self.active = act.and_then(|a| self.tabs.iter().position(|t| Arc::ptr_eq(t, &a))).unwrap_or(self.tabs.len().saturating_sub(1)); self.image = None; }
         if self.tabs.is_empty() && self.host.is_some() { self.new_tab(&self.start.clone(), cx); }
         if let Some(t) = self.tab().cloned() {
@@ -356,9 +382,94 @@ impl CefPage {
             cx.notify();
         }
     }
+    /// Signs in to the site of `url` in the person's own browser and brings the site's session back (signin.rs). Google's own sites just open there.
+    fn sign_in(&mut self, url: &str, cx: &mut Context<Self>) {
+        let Some(tab) = self.tab().cloned() else { return };
+        if self.signing.is_some() { return }
+        if signin::host(url).is_none_or(|h| signin::google(&h)) {
+            let here = tab.st.lock().unwrap().url.clone(); cx.open_url(if url.is_empty() { &here } else { url });
+            self.status = "Google's own sites stay in your browser".into(); cx.notify(); return; // i18n-ok: drawn through trs
+        }
+        let Some(b) = signin::installed() else {
+            cx.open_url(url); self.status = "To bring a sign-in back here, install Chrome, Edge, Brave or Chromium".into(); cx.notify(); return; // i18n-ok: drawn through trs
+        };
+        self.take_over();
+        // Google's page in a window of its own: the page that opened it is the one that gets the session
+        let (refused, opener) = { let st = tab.st.lock().unwrap(); (signin::refuses(&st.url), st.opener.upgrade()) };
+        let dest = opener.filter(|o| refused && self.tabs.iter().any(|t| Arc::ptr_eq(t, o))).unwrap_or_else(|| tab.clone());
+        let before = dest.st.lock().unwrap().url.clone();
+        let (going, done) = signin::start(b, url.to_string(), self.port, dest.target().unwrap_or_default());
+        let going = Arc::new(going);
+        let pending = Arc::downgrade(&going);
+        self.signing = Some((going, dest.focus_id)); self.status.clear(); cx.notify();
+        cx.spawn(async move |this, cx| {
+            let r = done.recv().await.unwrap_or(Err(signin::Failed::Engine));
+            let _ = this.update(cx, |this, cx| {
+                // Cancel or closing the destination drops this attempt. Leave any newer one alone.
+                let Some(g) = pending.upgrade() else { return };
+                this.signing = None;
+                cx.notify();
+                if dest.st.lock().unwrap().closed { return }
+                let name = g.name;
+                eprintln!("GPUI_LOG {}", serde_json::json!({"cef_signin": match &r { Ok((n, _)) => format!("{n} cookies"), Err(e) => format!("{e:?}") }}));
+                match r {
+                    Ok((n, page)) => {
+                        let current = dest.st.lock().unwrap().url.clone();
+                        let selected = this.tab().is_some_and(|t| Arc::ptr_eq(t, &tab));
+                        match signin::on_return(&before, &current, &g.base, selected) {
+                            signin::Return::Open { focus } => {
+                                dest.navigate(&page);
+                                let _ = g.opened.send(());
+                                // Leave a popup alone if the person has put it to another use.
+                                let popup = !Arc::ptr_eq(&dest, &tab) && {
+                                    let st = tab.st.lock().unwrap();
+                                    !st.closed && signin::refuses(&st.url)
+                                };
+                                if focus && (popup || Arc::ptr_eq(&dest, &tab)) {
+                                    if let Some(i) = this.tabs.iter().position(|t| Arc::ptr_eq(t, &dest)) { this.active = i; this.image = None; }
+                                }
+                                if popup { tab.close(); }
+                            }
+                            signin::Return::Stay => this.status = format!("Signed in to {}. You can open the page now.", g.base), // i18n-ok: drawn through trs
+                        }
+                        if n == 0 { this.status = format!("No sign-in came back from {name}"); } // i18n-ok: drawn through trs
+                    }
+                    Err(signin::Failed::Cancelled) => {}
+                    Err(signin::Failed::NoWindow) => this.status = format!("{name} did not open. Close any sign-in window still open and try again"), // i18n-ok: drawn through trs
+                    Err(signin::Failed::Engine) => this.status = "The sign-in could not be brought here. Try again".into(), // i18n-ok: drawn through trs
+                }
+            });
+        }).detach();
+    }
+    /// The line over the page while its sign-in belongs in the person's own browser: what to do, and the one button.
+    fn sign_in_line(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let c = |n: &str| crate::theme::color(self.light, n);
+        let cancel = self.signing.as_ref().map(|(g, _)| Arc::downgrade(g));
+        let (text, label) = if let Some((g, _)) = &self.signing {
+            (format!("Sign in to {} in the {} window, then close it", g.base, g.name), "Cancel".to_string()) // i18n-ok: drawn through trs
+        } else {
+            let st = self.tab()?.st.lock().unwrap();
+            if !signin::refuses(&st.url) { return None }
+            let own = st.site.is_empty() || signin::host(&st.site).is_some_and(|h| signin::google(&h));
+            let label = match signin::installed_once() { Some(b) if !own => format!("Sign in with {}", b.name), _ => "Open in your browser".into() }; // i18n-ok: drawn through trs
+            ("Google does not allow signing in here".to_string(), label) // i18n-ok: drawn through trs
+        };
+        Some(div().id("cef-signin").flex_none().min_w_0().h(crate::scale::tpx(30.)).px_2().gap_2().bg(c("panel")).border_b_1().border_color(c("line")).text_size(crate::scale::tpx(12.)).text_color(c("text")).flex().items_center()
+            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(crate::i18n::trs(&text)))
+            .child(div().id("cef-signin-go").flex_none().px_2().py(px(2.)).border_1().border_color(c("line")).text_color(c("accent")).cursor_pointer().hover(|s| s.bg(c("raise"))).child(crate::i18n::trs(&label))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(request) = &cancel {
+                        if request.upgrade().is_some() { this.signing = None; cx.notify(); }
+                        return;
+                    }
+                    let site = this.tab().map(|t| t.st.lock().unwrap().site.clone()).unwrap_or_default();
+                    this.sign_in(&site, cx);
+                })))
+            .into_any_element())
+    }
     fn go(&mut self, cx: &mut Context<Self>) {
         let raw = self.bar_text.trim().to_string(); if raw.is_empty() { return }
-        let url = if raw.contains("://") || raw.starts_with("about:") || raw.starts_with("file:") { raw } else if raw.contains(' ') || !raw.contains('.') && !raw.starts_with("localhost") { format!("https://www.google.com/search?q={}", raw.replace(' ', "+")) } else if raw.starts_with("localhost") || raw.starts_with("127.") { format!("http://{raw}") } else { format!("https://{raw}") };
+        let url = if raw.contains("://") || raw.starts_with("about:") || raw.starts_with("file:") { raw } else if raw.contains(' ') || !raw.contains('.') && !raw.starts_with("localhost") { super::chrome::search_url(&raw) } else if raw.starts_with("localhost") || raw.starts_with("127.") { format!("http://{raw}") } else { format!("https://{raw}") };
         self.take_over(); if let Some(t) = self.tab() { t.navigate(&url); }
         self.bar_edit = false; cx.notify();
     }
@@ -375,13 +486,13 @@ impl CefPage {
                 "backspace" => { self.bar_text.pop(); self.bar_edit = true; }
                 "v" if m.control || m.platform => { if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) { self.bar_text.push_str(t.lines().next().unwrap_or("")); self.bar_edit = true; } }
                 "a" if m.control || m.platform => { self.bar_text.clear(); self.bar_edit = true; }
-                _ => if let Some(c) = &k.key_char { if !m.control && !m.platform { self.bar_text.push_str(c); self.bar_edit = true; } },
+                _ => if let Some(c) = &k.key_char { if !m.platform && (!m.control || m.alt) { self.bar_text.push_str(c); self.bar_edit = true; } },
             }
             cx.stop_propagation(); cx.notify(); return;
         }
         let Some(t) = self.tab().cloned() else { return };
         if k.key == "f12" || ((m.control || m.platform) && m.shift && k.key == "i") { t.devtools(); cx.stop_propagation(); return }
-        if self.windowed() && (m.control || m.platform) && !m.alt && !m.shift && k.key == "l" { window.focus(&self.bar_focus); self.bar_edit = true; cx.stop_propagation(); cx.notify(); return }
+        if self.windowed() && (m.control || m.platform) && !m.alt && !m.shift && k.key == "l" { self.act(super::chrome::Act::FocusBar, window, cx); cx.stop_propagation(); return }
         // windowed: a chord the page passed to the client: the client's bindings have it (and the page gets it back when none does)
         if self.windowed() && self.dispatching.load(std::sync::atomic::Ordering::Relaxed) { return }
         // windowed with the keyboard on the client's window while the page has gpui's focus: the page takes the keyboard, with this key
@@ -389,12 +500,12 @@ impl CefPage {
         self.take_over();
         let mods = Self::mods(m, 0);
         if (m.control || m.platform) && !m.alt {
-            let cmd = match k.key.as_str() { "c" => "copy", "x" => "cut", "v" => "paste", "a" => "all", "z" if m.shift => "redo", "z" => "undo", "y" => "redo", "l" => { window.focus(&self.bar_focus); self.bar_edit = true; cx.stop_propagation(); cx.notify(); return } , _ => "" };
+            let cmd = match k.key.as_str() { "c" => "copy", "x" => "cut", "v" => "paste", "a" => "all", "z" if m.shift => "redo", "z" => "undo", "y" => "redo", "l" => { self.act(super::chrome::Act::FocusBar, window, cx); cx.stop_propagation(); return } , _ => "" };
             if !cmd.is_empty() { t.edit(cmd); cx.stop_propagation(); return }
         }
         if let Some(vk) = cef::vk(&k.key) {
             t.key(0, mods, vk, vk, vk as u16);
-            if let Some(c) = &k.key_char { if !(m.control || m.platform) { for u in c.encode_utf16() { t.key(2, mods, vk, vk, u); } } }
+            if let Some(c) = &k.key_char { if !m.platform && (!m.control || m.alt) { for u in c.encode_utf16() { t.key(2, mods, vk, vk, u); } } }
             else if k.key == "enter" { t.key(2, mods, 13, 13, 13); }
         } else if let Some(c) = &k.key_char { for u in c.encode_utf16() { t.key(2, mods, 0, 0, u); } }
         cx.stop_propagation();
@@ -410,8 +521,8 @@ impl CefPage {
             Back => { if let Some(t) = self.tab() { t.back(); } } Forward => { if let Some(t) = self.tab() { t.forward(); } }
             Reload => { if let Some(t) = self.tab() { if t.st.lock().unwrap().loading { t.stop() } else { t.reload() } } }
             NewTab => { self.new_tab(&self.start.clone(), cx); window.focus(&self.bar_focus); self.bar_edit = true; self.bar_text.clear(); }
-            Select(i) => { if let Ok(i) = i.parse::<usize>() { if i < self.tabs.len() { self.active = i; self.image = None; if let Some(t) = self.tab() { t.hidden(false); t.resize(1, 1, 1.0); } } } cx.notify(); }
-            Close(i) => { if let Some(t) = i.parse::<usize>().ok().and_then(|i| self.tabs.get(i)) { t.close(); } }
+            Select(i) => { if let Some(i) = tab_index(&self.tabs, &i) { self.active = i; self.image = None; if let Some(t) = self.tab() { t.hidden(false); t.resize(1, 1, 1.0); } } cx.notify(); }
+            Close(i) => { if let Some(t) = tab_index(&self.tabs, &i).and_then(|i| self.tabs.get(i)) { t.close(); } }
             FocusBar => { window.focus(&self.bar_focus); self.bar_edit = true; self.bar_text = self.tab().map(|t| t.st.lock().unwrap().url.clone()).unwrap_or_default(); self.fresh = true; cx.notify(); }
         }
     }
@@ -422,6 +533,28 @@ fn hwnds(t: &Tab) -> Vec<String> { #[cfg(windows)] { t.host.map(native::tree).un
 fn cursor_of(c: Cur) -> CursorStyle {
     match c { Cur::Hand => CursorStyle::PointingHand, Cur::IBeam => CursorStyle::IBeam, Cur::Cross => CursorStyle::Crosshair, Cur::Move => CursorStyle::ClosedHand, Cur::ResizeH => CursorStyle::ResizeLeftRight, Cur::ResizeV => CursorStyle::ResizeUpDown,
         Cur::ResizeNwse => CursorStyle::ResizeUpLeftDownRight, Cur::ResizeNesw => CursorStyle::ResizeUpRightDownLeft, Cur::NotAllowed => CursorStyle::OperationNotAllowed, _ => CursorStyle::Arrow }
+}
+
+// A popup can become active between Chromium handing us a chord and GPUI declining it.
+fn key_origin(origin: &std::sync::Weak<Tab>) -> Option<Arc<Tab>> {
+    origin.upgrade().filter(|t| !t.st.lock().unwrap().closed)
+}
+
+#[cfg(test)]
+mod key_tests {
+    use std::sync::Arc;
+    #[test]
+    fn unclaimed_chord_returns_to_its_live_page_only() {
+        let (wake, _) = async_channel::bounded(1);
+        let page = super::Tab::detached("", 1, 1, 1., wake.clone(), None);
+        let origin = Arc::downgrade(&page);
+        let popup = super::Tab::detached("", 1, 1, 1., wake, None);
+        assert!(!Arc::ptr_eq(&super::key_origin(&origin).unwrap(), &popup));
+        page.st.lock().unwrap().closed = true;
+        assert!(super::key_origin(&origin).is_none());
+        drop(page);
+        assert!(super::key_origin(&origin).is_none());
+    }
 }
 
 impl Render for CefPage {
@@ -492,13 +625,13 @@ impl Render for CefPage {
             self.take_over();
         }
         if !self.from_page.is_empty() {
-            let keys = std::mem::take(&mut self.from_page); let flag = self.dispatching.clone(); let tab = self.tab().cloned();
-            window.defer(cx, move |window, cx| for (ks, e) in keys {
+            let keys = std::mem::take(&mut self.from_page); let flag = self.dispatching.clone();
+            window.defer(cx, move |window, cx| for (origin, ks, e) in keys {
                 flag.store(true, std::sync::atomic::Ordering::Relaxed);
                 let done = Keystroke::parse(&ks).map_or(false, |k| window.dispatch_keystroke(k, cx));
                 flag.store(false, std::sync::atomic::Ordering::Relaxed);
                 eprintln!("GPUI_LOG {{\"cef_key\":{},\"client_took\":{done}}}", serde_json::Value::String(ks));
-                if !done { if let Some(t) = &tab { t.reinject(&e); } }
+                if !done { if let Some(t) = key_origin(&origin) { t.reinject(&e); } }
             });
         }
         let windowed = self.windowed(); let covered = self.covered; let marker = self.marker.clone();
@@ -508,7 +641,7 @@ impl Render for CefPage {
         let bar_focused = self.bar_focus.is_focused(window); let status = self.status.clone();
         let bounds = self.bounds.clone(); let tab_for_size = self.tab().cloned();
         let focus = self.focus.clone();
-        let tabs: Vec<super::chrome::TabView> = self.tabs.iter().enumerate().map(|(i, t)| { let st = t.st.lock().unwrap(); super::chrome::TabView { id: i.to_string(), title: st.title.clone(), url: st.url.clone(), active: i == self.active } }).collect();
+        let tabs: Vec<super::chrome::TabView> = self.tabs.iter().enumerate().map(|(i, t)| { let st = t.st.lock().unwrap(); super::chrome::TabView { id: t.focus_id.to_string(), title: st.title.clone(), url: st.url.clone(), active: i == self.active } }).collect();
         let cur_url = self.tab().map(|t| t.st.lock().unwrap().url.clone()).unwrap_or_default();
         let value = if bar_focused && self.bar_edit { self.bar_text.clone() } else if cur_url == "about:blank" { String::new() } else { cur_url };
         let (header, strip) = super::chrome::render(&self.tools, self.header_owner.as_ref(), &tabs, super::chrome::NavIn { light: self.light, value, focused: bar_focused, taken: self.claim.taken, have: !self.tabs.is_empty(), loading, can_back: back, can_forward: fwd, bar_focus: &self.bar_focus }, window, cx,
@@ -527,13 +660,14 @@ impl Render for CefPage {
                     .flex().items_center().justify_center().child(crate::art::icon("x", 13., c("text")))
                     .on_click(cx.listener(|this, _, _, cx| { this.status.clear(); cx.notify(); }))))
         });
-        div().id("cef-page").size_full().flex().flex_col().bg(c("bg")).child(header).child(strip).child(self.tools.clone()).children(notice)
+        let sign_in = self.sign_in_line(cx);
+        div().id("cef-page").size_full().flex().flex_col().bg(c("bg")).child(header).child(strip).child(self.tools.clone()).children(notice).children(sign_in)
             .child(div().id("cef-view").flex_1().relative().overflow_hidden().cursor(cursor_of(cursor)).track_focus(&focus)
                 .child(canvas(move |b, window, _| {
                     *bounds.lock().unwrap() = Some(b);
                     // windowed: where the pane is in this frame (after_frame puts Chromium's window there); a hitbox, so a cached replay keeps it
                     if windowed { *marker.lock().unwrap() = Some(window.insert_hitbox(b, HitboxBehavior::Normal).id); }
-                    if let Some(t) = &tab_for_size { let (w, h) = (f32::from(b.size.width) as u32, f32::from(b.size.height) as u32); if t.size() != (w.max(1), h.max(1)) { t.resize(w, h, window.scale_factor()); } }
+                    if let Some(t) = &tab_for_size { let (w, h) = (f32::from(b.size.width) as u32, f32::from(b.size.height) as u32); t.resize_if_needed(w, h, window.scale_factor()); }
                     b
                 }, move |b, _, window, cx| { window.handle_input(&focus, ElementInputHandler::new(b, me), cx); }).absolute().size_full())
                 .children(self.image.clone().map(|i| img(i).absolute().size_full().object_fit(ObjectFit::Fill)))
@@ -575,6 +709,7 @@ impl CefPage {
         let Some(t) = self.tab().cloned() else { return json!({"ok": false, "error": "no tab"}) }; // i18n-ok: an e2e answer
         if let Some(i) = v["tab"].as_u64() { if (i as usize) < self.tabs.len() { self.active = i as usize; self.image = None; if let Some(t) = self.tab() { t.hidden(false); } } cx.notify(); return json!({"ok": true, "tab": i}) }
         if let Some(u) = v["goto"].as_str() { t.navigate(u); return json!({"ok": true, "goto": u}) }
+        if let Some(u) = v["signin"].as_str() { self.sign_in(u, cx); return json!({"ok": true, "signin": self.signing.is_some()}) }
         if v["back"].as_bool() == Some(true) { t.back(); return json!({"ok": true, "back": true}) }
         if v["forward"].as_bool() == Some(true) { t.forward(); return json!({"ok": true, "forward": true}) }
         if let Some(a) = v["click"].as_array() {
@@ -637,6 +772,25 @@ impl CefPage {
         if let Some(t) = self.tab() { t.mouse_click(x, y, Self::mods(&e.modifiers, self.buttons), b, true, e.click_count as i32); }
     }
 }
+fn tab_index(tabs: &[Arc<Tab>], id: &str) -> Option<usize> {
+    let id = id.parse::<u64>().ok()?;
+    tabs.iter().position(|t| t.focus_id == id)
+}
+
+#[cfg(test)]
+mod tab_tests {
+    #[test]
+    fn a_press_follows_its_tab_when_an_earlier_one_closes() {
+        let (wake, _) = async_channel::bounded(1);
+        let mut tabs: Vec<_> = (0..3).map(|_| super::Tab::detached("", 1, 1, 1., wake.clone(), None)).collect();
+        let id = tabs[1].focus_id.to_string();
+        tabs.remove(0);
+        assert_eq!(super::tab_index(&tabs, &id), Some(0));
+        tabs.remove(0);
+        assert_eq!(super::tab_index(&tabs, &id), None);
+    }
+}
+
 /// The page going away (its thread left, the window closing) closes its browsers: CEF's client holds each `Tab`, and the `Tab` holds its browser, so
 /// nothing else would, and every renderer the page ran would stay alive until the process quits.
 impl Drop for CefPage { fn drop(&mut self) { for t in self.tabs.drain(..) { t.close(); } } }
@@ -647,7 +801,7 @@ impl EntityInputHandler for CefPage {
     fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) { if self.composing { self.composing = false; if let Some(t) = self.tab() { t.ime_cancel(); } } }
     fn replace_text_in_range(&mut self, _: Option<Range<usize>>, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.composing = false;
-        if self.bar_focus.is_focused(window) { self.bar_text.push_str(text); self.bar_edit = true; cx.notify(); return }
+        if self.bar_focus.is_focused(window) { commit_bar_text(&mut self.bar_text, &mut self.fresh, text); self.bar_edit = true; cx.notify(); return }
         if let Some(t) = self.tab() { t.ime_commit(text); }
     }
     fn replace_and_mark_text_in_range(&mut self, _: Option<Range<usize>>, text: &str, _: Option<Range<usize>>, window: &mut Window, _: &mut Context<Self>) {

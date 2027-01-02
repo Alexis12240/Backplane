@@ -73,6 +73,24 @@ let (sg, rg) = ViewerRailState(threadId: "t1").beginRequest(threadId: "t1", hasR
 let gerbOut = sg.onReply(rg, entries: gerbRemoved, has: DViewerRailHas(board: false, schematic: false, mech: false, gerbers: false), hasRail: true, gerbersSupported: true, currentTab: "Gerbers", hasFileLink: false)
 check(gerbOut.accepted && gerbOut.tab == "Files" && gerbOut.stopWatch, "reconciles away from removed Gerbers via has", gerbOut)
 
+// A board or the 3D assembly opened from the System page stays on show in a project with no board or part of its own
+let systemOnly = [
+    DViewerRailEntry(id: "board", label: "Board", group: "design", state: "on"),
+    DViewerRailEntry(id: "mech", label: "Mech", group: "design", state: "on"),
+    DViewerRailEntry(id: "system", label: "System", group: "design", state: "off"),
+    DViewerRailEntry(id: "files", label: "Files", group: "work", state: "off"),
+]
+let noDesign = DViewerRailHas(board: false, schematic: false, mech: false, gerbers: false, system: true)
+for page in ["Board", "Mech"] {
+    let (so, ro) = ViewerRailState(threadId: "t1").onLocalSelect().beginRequest(threadId: "t1", hasRail: true)
+    func reply(_ opened: String) -> ViewerRailReconcileOutcome {
+        so.onReply(ro, entries: systemOnly, has: noDesign, hasRail: true, gerbersSupported: false, currentTab: page, hasFileLink: false, openedTab: opened)
+    }
+    check(reply(page).accepted && reply(page).tab == page && !reply(page).stopWatch, "a file opened on \(page) stays on show", reply(page))
+    check(reply("").tab == "System", "\(page) with nothing opened on it gives way", reply(""))
+    check(reply("Schematic").tab == "System", "a file opened on another tab does not keep \(page)", reply("Schematic"))
+}
+
 // Drops reply carrying older localSelectionSeq and requests refetch
 let entries = [
     DViewerRailEntry(id: "board", label: "Board", group: "design", state: "disabled", why: "No board"),
@@ -85,6 +103,8 @@ let staleLocal = afterLocal.onReply(r1, entries: entries, hasRail: true, gerbers
 check(!staleLocal.accepted && staleLocal.refetch && !staleLocal.stopWatch && staleLocal.tab == "Board", "older localSelectionSeq dropped with refetch", staleLocal)
 
 let (s2, r2) = afterLocal.beginRequest(threadId: "t1", hasRail: true)
+let embedded = s2.onReply(r2, entries: entries, hasRail: true, gerbersSupported: false, currentTab: "Terminal", hasFileLink: false)
+check(embedded.accepted && embedded.tab == "Terminal", "a rail update leaves the embedded terminal open")
 let fresh = s2.onReply(r2, entries: entries, hasRail: true, gerbersSupported: false, currentTab: "Board", hasFileLink: false)
 check(fresh.accepted && !fresh.refetch && fresh.tab == "Schematic" && !fresh.stopWatch, "watch-to-watch reconcile skips stopWatch", fresh)
 
@@ -316,6 +336,10 @@ check(ViewerRail.railTarget(threadId: "project-home-link~p1", hasProjectRail: tr
 check(ViewerRail.railTarget(threadId: "t1", hasProjectRail: true) == .thread("t1"), "normal thread always routes via thread")
 let (skewState, _) = ProjectRailState().beginRequest(projectId: "p1", hasRail: false)
 check(skewState.status == .noFeature && skewState.strip(hasRail: false, gerbersSupported: false, hasBoards: true).map(\.tab) == ["Board", "Schematic", "3D", "Files"], "without rail.project, project strip falls back to card.boards + Files")
+
+let hostCheck = ProjectRailState(projectId: "p")
+check(!hostCheck.acceptsHost("", for: "p") && !hostCheck.acceptsHost("project-home-p", for: "p"), "empty and placeholder hosts cannot open an interactive tab")
+check(hostCheck.acceptsHost("thread", for: "p") && !hostCheck.acceptsHost("thread", for: "q"), "only a real host for the requested project")
 
 print("viewer-rail: \(passed) passed, \(failed) failed")
 exit(failed == 0 ? 0 : 1)

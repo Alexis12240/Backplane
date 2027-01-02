@@ -148,7 +148,11 @@ data class DSecRow(val id: String, val title: String, val word: String, val say:
     /** the project's folders, between its threads and Done */
     val folders: List<DSecFolder> = emptyList(),
     /** a settled thread in a folder: it stays there, dimmed */
-    val faded: Boolean = false) {
+    val faded: Boolean = false,
+    /** the project's plain rooms, above its threads with its swarms (an older hub sends none and lists them all in Crew) */
+    val rooms: List<DataClient.Room> = emptyList()) {
+    /** none under a folded project (the hub sends none then) */
+    val shownRooms: List<DataClient.Room> get() = if (folded) emptyList() else rooms
     /** none under a folded project (the hub sends none then) */
     val shownFolders: List<DSecFolder> get() = if (folded) emptyList() else folders
     companion object {
@@ -164,7 +168,7 @@ data class DSecRow(val id: String, val title: String, val word: String, val say:
             o.optBoolean("unread"), o.optString("page"), DSecAction.list(o.optJSONArray("actions")),
             o.optString("age"), o.optString("waitTag"), o.optString("waitWhen"), o.optBoolean("waitOver"),
             o.optBoolean("settleReady"), o.optString("settleAction"), o.optString("glyph"), o.optString("tip"), o.optString("projectKey"), o.optBoolean("chat"),
-            DSecFolder.list(o.optJSONArray("folders")), o.optBoolean("faded"))
+            DSecFolder.list(o.optJSONArray("folders")), o.optBoolean("faded"), DataClient.Room.list(o.optJSONArray("rooms")))
         fun list(a: JSONArray?): List<DSecRow> = (0 until (a?.length() ?: 0)).map { of(a!!.getJSONObject(it)) }
     }
     /** a chevron on the row: something is under it, or it is folded (an older hub sends no fold) */
@@ -573,14 +577,15 @@ fun NoteSectionRow(s: DSection) {
  *  and native Material 3 swipe actions (trailing swipe = Snooze sheet, leading swipe = Settle or Wake). */
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
-fun SectionThread(r: DSecRow, indent: Int = 12, showProject: Boolean = false, faded: Boolean = false, sectionId: String = "", openThread: (String) -> Unit = {}, onOpenProject: (() -> Unit)? = null, open: (String) -> Unit) {
+fun SectionThread(r: DSecRow, indent: Int = 12, showProject: Boolean = false, faded: Boolean = false, sectionId: String = "", owned: Boolean = false, openThread: (String) -> Unit = {}, onOpenProject: (() -> Unit)? = null, open: (String) -> Unit) {
+    val atRest = owned && r.word == "done"
     var menu by remember { mutableStateOf(false) }
     var snoozeSheet by remember { mutableStateOf(false) }
     var moveSheet by remember { mutableStateOf<DMenuItem?>(null) }
     val acts = if (r.key.isEmpty() && r.swarmRoom == null) DMenuItem.thread(r.menu) else emptyList()
     val need = r.need?.takeIf { r.kind == "swarm" }
-    val pill = remember(r.label, r.tone, r.word, r.want, r.wake, sectionId) {
-        if (r.wake.isNotEmpty()) StatusPillModel(PillKind.SNOOZED, "Snoozed", PillTone.DIM)
+    val pill = remember(r.label, r.tone, r.word, r.want, r.wake, sectionId, atRest) {
+        if (atRest) null else if (r.wake.isNotEmpty()) StatusPillModel(PillKind.SNOOZED, "Snoozed", PillTone.DIM)
         else {
             val base = statusPillOf(r)
             if (base != null && sectionId == "running") base.copy(tone = PillTone.RUN) else base
@@ -591,7 +596,7 @@ fun SectionThread(r: DSecRow, indent: Int = 12, showProject: Boolean = false, fa
     val hasMenu = r.hide.isNotEmpty() || acts.isNotEmpty() || canSwipeEnd || r.wake.isNotEmpty()
 
     val uriHandler = LocalUriHandler.current
-    val timeText = if (r.ago.isNotEmpty()) (if (r.wake.isNotEmpty()) Msg.mobile_snooze_wakes(r.ago) else r.ago) else ""
+    val timeText = if (atRest) "" else if (r.ago.isNotEmpty()) (if (r.wake.isNotEmpty()) Msg.mobile_snooze_wakes(r.ago) else r.ago) else ""
     val showProjLink = showProject && r.kind != "wait" && r.project.isNotEmpty() && onOpenProject != null
     val meta = buildList {
         if (r.kind == "wait") {
@@ -615,15 +620,15 @@ fun SectionThread(r: DSecRow, indent: Int = 12, showProject: Boolean = false, fa
                             onClick = { if (!r.off) open(if (r.kind == "wait" && r.page.isNotEmpty()) r.page else r.nav) },
                             onLongClick = if (hasMenu) ({ menu = true }) else null,
                         )
-                        .padding(start = indent.dp, end = 12.dp, top = 7.dp, bottom = if (showProjLink) 4.dp else 7.dp)
+                        .padding(start = indent.dp, end = 12.dp, top = if (owned) 10.dp else 7.dp, bottom = if (showProjLink) 4.dp else if (owned) 10.dp else 7.dp)
                         .testTag("home.section.thread.${r.id}"),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalAlignment = if (owned) Alignment.Top else Alignment.CenterVertically,
                 ) {
                     // On Focus rows, the project's larger badge (or chat icon for Chats) leads; elsewhere, the status glyph leads.
                     val hasProjBadge = r.icon.isNotEmpty() || r.css.isNotEmpty()
                     val hasChatBadge = !hasProjBadge && r.chat && showProject
                     val glyph = r.glyph.ifEmpty { if (r.wake.isNotEmpty() || r.kind == "wait") "clock" else "" }
-                    val hasLeadingMark = hasProjBadge || hasChatBadge || glyph.isNotEmpty()
+                    val hasLeadingMark = hasProjBadge || hasChatBadge || owned || glyph.isNotEmpty()
                     if (hasProjBadge) {
                         if (r.icon == "backplane") androidx.compose.foundation.Image(androidx.compose.ui.res.painterResource(if (dcs.background.luminance() > 0.5f) R.drawable.brand_light else R.drawable.brand_dark), r.project.ifEmpty { null }, Modifier.size(20.dp).testTag("home.section.badge.${r.id}"))
                         else Icon(badgeGlyph(r.icon), r.project.ifEmpty { null }, tint = runCatching { Color(android.graphics.Color.parseColor(r.css)) }.getOrDefault(dok), modifier = Modifier.size(20.dp).testTag("home.section.badge.${r.id}"))
@@ -633,8 +638,10 @@ fun SectionThread(r: DSecRow, indent: Int = 12, showProject: Boolean = false, fa
                         Spacer(Modifier.width(10.dp))
                     } else if (glyph.isNotEmpty()) {
                         val tone = if (r.kind == "wait") "wait" else if (r.wake.isNotEmpty()) "" else if (sectionId == "running") "run" else r.tone
-                        Icon(glyphIcon(glyph), r.tip.ifEmpty { null }, tint = glyphColor(tone), modifier = Modifier.size(16.dp).testTag("home.section.glyph.${r.id}"))
+                        Icon(glyphIcon(glyph), r.tip.ifEmpty { null }, tint = glyphColor(tone), modifier = Modifier.padding(top = if (owned) 3.dp else 0.dp).size(16.dp).testTag("home.section.glyph.${r.id}"))
                         Spacer(Modifier.width(10.dp))
+                    } else if (owned) {
+                        Box(Modifier.padding(top = 3.dp, end = 10.dp).size(16.dp), contentAlignment = Alignment.Center) { if (atRest) Box(Modifier.size(6.dp).background(dok, CircleShape)) }
                     }
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         // Line 1: title flush at gutter + right-aligned muted age
@@ -720,7 +727,7 @@ fun SectionThread(r: DSecRow, indent: Int = 12, showProject: Boolean = false, fa
                                 }
                             }
                         }
-                        if (r.kind != "wait" && sectionId != "running" && r.wake.isEmpty() && r.detail.isNotEmpty()) {
+                        if (!atRest && r.kind != "wait" && sectionId != "running" && r.wake.isEmpty() && r.detail.isNotEmpty()) {
                             Text(
                                 streamed(remember(r.detail) { r.detail.replace(Regex("""\[([^\]\n]+)]\(file://[^)\n]*\)?"""), "$1") }),
                                 color = if (r.word == "needs" || r.word == "failed") dcs.onSurface else dcs.onSurfaceVariant,
@@ -1146,7 +1153,7 @@ fun InboxAllClearRow(bub: DataClient.Bot?, openBub: (String) -> Unit) {
 fun benchShows(bench: List<DSection>): Boolean = bench.any { it.rows.isNotEmpty() || (it.fold && it.count > 0) }
 
 /** Bench tab items: Pinned, Recent (`active`, ≤8), Groups, All projects, Quiet. */
-fun LazyListScope.benchItems(bench: List<DSection>, open: (String) -> Unit, page: (DSecRow) -> Unit, menu: (DSecRow) -> Unit, rename: (DSection) -> Unit, openSwarm: (String) -> Unit = {}) {
+fun LazyListScope.benchItems(bench: List<DSection>, open: (String) -> Unit, page: (DSecRow) -> Unit, menu: (DSecRow) -> Unit, rename: (DSection) -> Unit, openSwarm: (String) -> Unit = {}, roomMenu: (DataClient.Room) -> Unit = {}, openRoom: (DataClient.Room) -> Unit = {}) {
     val asking = DataClient.sections.firstOrNull { it.id == "needs" }?.rows?.mapNotNull { it.swarmRoom }?.toSet() ?: emptySet()
     for (s in bench) {
         if (s.rows.isEmpty() && !(s.fold && s.count > 0)) continue
@@ -1154,6 +1161,8 @@ fun LazyListScope.benchItems(bench: List<DSection>, open: (String) -> Unit, page
         for (p in s.rows) {
             item("sp:${s.id}:${p.key}") { SectionProject(p, s.id == "quiet" || s.id == "archived" || (p.off && p.key.isNotEmpty()), { page(p) }, { menu(p) }) }
             if (Swarms.on() && !p.folded) items(SwarmUi.live(Swarms.all, p.id).filter { it.id !in asking }, key = { "ss:${s.id}:${it.id}" }) { x -> SwarmRow(x) { openSwarm(x.id) } }
+            // its plain rooms, as its swarms: gone while it is folded
+            items(p.shownRooms, key = { "sr:${s.id}:${it.id}" }) { r -> SectionRoom(r, 28, if (r.delete) ({ roomMenu(r) }) else null) { openRoom(r) } }
             items(p.threads, key = { "st:${s.id}:${it.id}" }) { t -> SectionThread(t, indent = 28, open = open) }
             for (f in p.shownFolders) {
                 // open or shut for every device, as a project's own fold
@@ -1188,6 +1197,18 @@ fun LazyListScope.benchItems(bench: List<DSection>, open: (String) -> Unit, page
                 }
             }
         }
+    }
+}
+
+/** A plain room under its project (its page has the same row): `#` and its name. It has no state of its own; its threads count on the project's row. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun SectionRoom(r: DataClient.Room, indent: Int = 12, onLong: (() -> Unit)? = null, open: () -> Unit) {
+    Row(Modifier.fillMaxWidth().combinedClickable(onClick = open, onLongClick = onLong).heightIn(min = 40.dp).padding(start = indent.dp, end = 12.dp).testTag("home.section.room.${r.id}"),
+        verticalAlignment = Alignment.CenterVertically) {
+        DMono("#", dcs.onSurfaceVariant, 13); Spacer(Modifier.width(8.dp))
+        DText(r.name, dcs.onSurface, 14, Modifier.weight(1f), lines = 1)
+        if (r.mark.isNotEmpty()) DMono(r.mark, dfaint, 11)
     }
 }
 
@@ -1261,14 +1282,23 @@ internal fun NewFolderAsk() {
 @Composable
 private fun ProjectNote(title: String, tag: String, empty: String, project: String = "", load: suspend () -> String?) {
     var open by remember { mutableStateOf(false) }
-    var text by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(open) { if (open && text == null) text = runCatching { load() }.getOrNull().orEmpty() }
+    var text by remember(project) { mutableStateOf<String?>(null) }
+    var error by remember(project) { mutableStateOf("") }
+    LaunchedEffect(project, open, DataClient.conn) {
+        if (open && text == null) {
+            error = ""
+            try { text = load().orEmpty() }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { error = e.message.orEmpty().ifBlank { Msg.android_failed_generic } }
+        }
+    }
     Column(Modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth().height(36.dp).clickable { open = !open }.padding(start = 12.dp, top = 6.dp).testTag("project.page.$tag"), verticalAlignment = Alignment.CenterVertically) {
             Icon(if (open) Icons.Default.ExpandMore else Icons.Default.ChevronRight, null, tint = dcs.onSurfaceVariant, modifier = Modifier.size(16.dp)); Spacer(Modifier.width(6.dp))
             DMono(title, dcs.onSurfaceVariant, 11)
         }
-        if (open) when (val t = text) {
+        if (open && error.isNotEmpty()) DMono(Tr.t(error), dcs.error, 12, Modifier.padding(14.dp), lines = 3)
+        else if (open) when (val t = text) {
             null -> DMono(Msg.viewer_loading, dfaint, 12, Modifier.padding(horizontal = 14.dp, vertical = 6.dp))
             else -> if (t.isBlank()) DMono(empty, dfaint, 12, Modifier.padding(horizontal = 14.dp, vertical = 6.dp), lines = 4)
                 else MdText(t, Modifier.padding(horizontal = 14.dp, vertical = 6.dp).testTag("project.page.$tag.text"), thread = if (project.isNotEmpty()) "project-home-$project" else null, project = project)
@@ -1314,7 +1344,7 @@ private val pageFolds = androidx.compose.runtime.mutableStateMapOf<String, Boole
 
 /** A project's page: running, then needs you, then recent, then Done (n) folded; every machine's threads. */
 @Composable
-fun ProjectPageScreen(p: DSecRow, open: (String) -> Unit, newThread: (String) -> Unit, openSwarm: (String) -> Unit = {}, openViewer: (String, String) -> Unit = { _, _ -> }, back: () -> Unit) {
+fun ProjectPageScreen(p: DSecRow, open: (String) -> Unit, newThread: (String) -> Unit, openSwarm: (String) -> Unit = {}, openViewer: (String, String) -> Unit = { _, _ -> }, openRoom: (DataClient.Room) -> Unit = {}, back: () -> Unit) {
     val done = pageFolds[p.key + "/done"] == true
     // a long Done list: its newest rows, the rest behind the hub's "Older (m)" (`page-older`)
     val older = pageFolds[p.key + "/older"] == true
@@ -1360,6 +1390,8 @@ fun ProjectPageScreen(p: DSecRow, open: (String) -> Unit, newThread: (String) ->
             val hasProjectRail = DataClient.has("rail") && DataClient.has("rail.project")
             val hasGerbers = DataClient.has("gerbers")
             var projectRail by remember(pr.id) { mutableStateOf(ProjectRailState(projectId = pr.id)) }
+            var hostError by remember(pr.id) { mutableStateOf("") }
+            if (hostError.isNotEmpty()) DMono(Tr.t(hostError), dcs.error, 12, Modifier.padding(12.dp), lines = 3)
             var ensuringTab by remember(pr.id) { mutableStateOf("") }
             LaunchedEffect(pr.id, DataClient.conn, hasProjectRail, DataClient.sections) {
                 val (nextState, req) = projectRail.beginRequest(pr.id, hasRail = hasProjectRail)
@@ -1394,6 +1426,7 @@ fun ProjectPageScreen(p: DSecRow, open: (String) -> Unit, newThread: (String) ->
                             .clickable(enabled = enabled) {
                                 val target = projectRail.targetForTap(item) ?: return@clickable
                                 if (target.needsEnsure) {
+                                    hostError = ""
                                     ensuringTab = target.tab
                                     scope.launch {
                                         try {
@@ -1405,11 +1438,17 @@ fun ProjectPageScreen(p: DSecRow, open: (String) -> Unit, newThread: (String) ->
                                                     prefer = projectRail.host,
                                                     ensure = true,
                                                 )
-                                            }.getOrNull()
-                                            val resolvedHost = if (!ensured?.host.isNullOrEmpty()) {
-                                                projectRail = projectRail.applyEnsuredHost(ensured!!.host)
-                                                ensured.host
-                                            } else target.threadId
+                                            }.getOrElse { e ->
+                                                if (e is kotlinx.coroutines.CancellationException) throw e
+                                                hostError = e.message.orEmpty().ifBlank { Msg.android_failed_generic }
+                                                return@launch
+                                            }
+                                            val resolvedHost = ensured.host
+                                            if (resolvedHost.isBlank() || ViewerRail.isProjectHome(resolvedHost)) {
+                                                hostError = Msg.android_failed_generic
+                                                return@launch
+                                            }
+                                            projectRail = projectRail.applyEnsuredHost(resolvedHost)
                                             DataClient.openViewerTab = target.tab
                                             openViewer(resolvedHost, "")
                                         } finally {
@@ -1455,7 +1494,12 @@ fun ProjectPageScreen(p: DSecRow, open: (String) -> Unit, newThread: (String) ->
         var readme by remember(notesOf?.id) { mutableStateOf<String?>(null) }
         LaunchedEffect(notesOf?.id, DataClient.conn) { if (notesOf != null && DataClient.conn == DataClient.Conn.ONLINE) readme = DataClient.fileBytes("project-home-" + notesOf.id, "README.md")?.toString(Charsets.UTF_8) }
         if (ls == null) { DMono(Msg.viewer_loading, dfaint, 12, Modifier.padding(16.dp)); return@Column }
+        val rooms = DataClient.pageRooms[p.key].orEmpty()
         LazyColumn(Modifier.fillMaxSize().testTag("project.page")) {
+            if (rooms.isNotEmpty()) {
+                item("pg:rooms") { DMono(Msg.plane_heading_rooms.uppercase(), dcs.onSurfaceVariant, 11, Modifier.padding(start = 12.dp, top = 12.dp, bottom = 4.dp)) }
+                items(rooms, key = { "pgr:${it.id}" }) { r -> SectionRoom(r) { openRoom(r) } }
+            }
             for (s in ls) {
                 if (s.rows.isEmpty() && !(s.fold && s.count > 0)) continue
                 item("pg:${s.id}") {

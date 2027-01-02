@@ -7,9 +7,15 @@ The person gives an agent an API key, an auth key, a token or a password without
 ## Using it
 
 - **An agent asks.** `secret_request {name, purpose}` puts a card in its thread on every client: "<thread> asks for `tailscale-bub`", the purpose, a masked field, then Save to vault or Not now. When the person saves, the thread gets a note with the handle, which wakes it. The request is impossible to miss: the person gets a needs_you alert on their phones (in the uberbot's name, naming the secret, the purpose and the thread; a tap opens that thread's masked box) and on the desk they used last; the uberbot's conversation shows a line linking to the box; `plane_read` lists the thread under Needs you as `secret`, "waiting on the person for the secret …". Asking again while it waits adds nothing. Still unanswered after an hour, the phones are reminded once (after quiet hours, unless urgent alerts pass them). Opening the thread does not clear it; saving the secret, or Not now, clears every alert of it (`push/mod.rs` `Worker::secret`, `settings/alerts.rs`).
-- **The person offers one.** `/secret [name]` in any composer opens the box in that chat, and the thread is told the handle once it's saved. Settings > API keys & secrets > Add a secret opens it outside any chat.
-- **Settings > Secrets** shows how the vault is sealed (the keychain, a key file, or Locked), the open requests (Set, Not now) and each secret with its purpose and last use (Replace, Delete, which asks twice). Values are never shown.
+- **The person offers one.** `/secret [name]` in any composer opens the box in that chat, and the thread is told the handle once it's saved.
+- **API keys on desktop.** Use **Settings → Accounts → API keys → New key**. Enter the name and key, then choose **Save**. To remove a stored key, choose **Forget**, then **Forget it**.
 - **Phones.** A request shows as a queue row above the message box. Its Set opens the box in Settings, where the value field is a native secure field.
+
+## What a secret can be
+
+A value is any text of 1 to 4096 characters: spaces, quotes, backslashes, accents and line breaks included, so a passphrase, a private key or a small JSON key file goes in as it is (`settings/secret.rs` `bad_value`). Refused: control characters other than tab and line break, and text that starts with `•` (a masked value pasted back). Spaces and line breaks around the value are dropped, and Windows line ends become `\n`. A PEM key that a one-line field flattened gets its lines back.
+
+A name is still lower case letters, digits, `-`, `_` and `.`; anything else typed becomes `-` ("Tailscale Bub" is `tailscale-bub`). An MCP server's header takes only a value of one line.
 
 ## The agent's tools
 
@@ -17,11 +23,11 @@ The person gives an agent an API key, an auth key, a token or a password without
 |---|---|
 | `secret_request {name, purpose}` | `{secret, set}`. When it isn't set yet, end the turn: a message arrives once it is. |
 | `secret_list {}` | `[{secret, set, purpose, usedAt}]` |
-| `secret_run {command, env?, files?, cwd?, timeout?}` | `{code, timedOut, stdout, stderr}`, masked. `env {VAR: name}` puts the value in the command's environment. `files {VAR: name}` writes it to a 0600 file in a 0700 folder, removed after the run, and puts the file's path in VAR (`tailscale up --auth-key=file:$TS`). |
+| `secret_run {command, env?, files?, cwd?, timeout?}` | `{code, timedOut, stdout, stderr}`, masked. `env {VAR: name}` puts the value in the command's environment. `files {VAR: name}` writes it to a 0600 file in a 0700 folder, removed after the run, and puts the file's path in VAR; a value of several lines gets a final line break there, which ssh needs (`tailscale up --auth-key=file:$TS`). |
 
 `secret_run` gets no new authority. It passes the same stale-generation, standing-rules and mail-charter gates as any tool, and the charter counts it among the shell tools. A hub on a copied log (`BACKPLANE_COPY=1`) refuses it.
 
-The command runs in its own process group. Output is captured as it streams, keeping the last 64K characters of each stream. Once the command exits, its streams get 2 s, then the group is killed. At the timeout the group gets SIGTERM, then SIGKILL 2 s later, and the run is settled 3 s after that whatever still holds a pipe. Only the child's own group is signalled; an empty, 0 or 1 PID never is. The real exit code is kept, or 124 on a timeout. The answer is masked with the values this run injected, and their JSON-escaped and percent-encoded forms, as well as every current value. So a value replaced or deleted while the run works stays masked.
+The command runs in its own process group. Output is captured as it streams, keeping the last 64K characters of each stream. Once the command exits, its streams get 2 s, then the group is killed. At the timeout the group gets SIGTERM, then SIGKILL 2 s later, and the run is settled 3 s after that whatever still holds a pipe. Only the child's own group is signalled; an empty, 0 or 1 PID never is. The real exit code is kept, or 124 on a timeout. The answer is masked with the values this run injected, their JSON-escaped and percent-encoded forms, and the longer lines of a value of several lines, as well as every current value. So a value replaced or deleted while the run works stays masked.
 
 Every prompt carries a `<secrets>` block: the names set, how to use them, and "never ask for a secret in chat; use secret_request".
 
@@ -46,7 +52,7 @@ Every prompt carries a `<secrets>` block: the names set, how to use them, and "n
 
 ## Masking (defence in depth)
 
-`Sec.mask` turns every character inside an occurrence of a stored value into `•`, keeping the length. The API keys' values (`api.env`, 8 characters or more) are masked too. Masking applies at:
+`Sec.mask` turns every character inside an occurrence of a stored value into `•`, keeping the length. The API keys' values (`api.env`, 8 characters or more) are masked too. A value of several lines is also masked line by line, for lines of 16 characters or more (not a PEM's BEGIN and END lines); a short line, or one field taken out of a JSON secret, is not. A secret that is deleted or replaced stays masked until the hub starts again (the last 64 values, in memory only): what was printed may still stand in a terminal. Masking applies at:
 
 - `Hub.tagged`: every agent output line as it's read;
 - `Hub.step.go`: every change before it is written and applied (`Secret.changes`: each change's JSON through `Sec.json`), so the log, the store, FTS, mail, the state and every client are covered;

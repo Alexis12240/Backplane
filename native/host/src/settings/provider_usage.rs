@@ -49,7 +49,9 @@ fn agy_minutes(window: &str, name: &str) -> Option<u64> {
     match w.as_str() { "weekly" | "week" => return Some(10080), "daily" | "day" => return Some(1440), "monthly" | "month" => return Some(43_200), _ => {} }
     if let Some(u) = w.chars().last().filter(|_| w.len() > 1) {
         let per = match u { 'm' => 1, 'h' => 60, 'd' => 1440, 'w' => 10080, _ => 0 };
-        if let Some(n) = w[..w.len() - 1].parse::<u64>().ok().filter(|n| per > 0 && *n > 0 && *n <= 100_000) { return Some(n * per) }
+        if per > 0 {
+            if let Some(n) = w.strip_suffix(u).and_then(|s| s.parse::<u64>().ok()).filter(|n| *n > 0 && *n <= 100_000) { return Some(n * per) }
+        }
     }
     let k = name.to_lowercase();
     if k.contains("five hour") || k.contains("5 hour") || k.contains("5-hour") { Some(300) } else if k.contains("week") { Some(10080) } else if k.contains("day") || k.contains("daily") { Some(1440) } else { None }
@@ -152,6 +154,17 @@ pub fn reading(provider: &str, source: &str, got: Result<(Vec<Value>, String), S
 }
 /// A provider whose CLI tells nothing of its limits.
 pub fn unreported(provider: &str, now: u64) -> Value { json!({"provider":provider,"state":"unreported","at":0,"attempted_at":now,"source":"none","reason":format!("usage not reported by {}", name(provider)),"windows":[]}) }
+// Keep the measurement time on failure. Only the attempted time moves.
+fn retain_reading(old: &str, new: Value) -> Value {
+    if new["state"] != "unavailable" { return new }
+    let Ok(mut kept) = serde_json::from_str::<Value>(old) else { return new };
+    if !matches!(s(&kept, "state"), "ok" | "stale") || !kept["windows"].as_array().is_some_and(|w| !w.is_empty()) { return new }
+    kept["state"] = json!("stale");
+    kept["attempted_at"] = new["attempted_at"].clone();
+    kept["reason"] = new["reason"].clone();
+    kept
+}
+
 /// Whether a new reading is written: what it says changed (the times of the look aside), or the kept one is older than [`KEEP_S`]. A failed look never replaces a good reading's
 /// windows (they stand, as a last reading, until their resets).
 pub fn worth(old: &str, new: &Value, now: u64) -> bool {
@@ -300,6 +313,7 @@ pub async fn refresh(hub: &Arc<Hub>, cli: &Cli) -> usize {
         // every reading is a point of the usage history, also one the log has no need of
         super::usage_history::of(hub).note(people(&json!([{"provider":p,"allowance":v}]), "", now), now);
         let old = hub.setting(&key(p)).await.unwrap_or_default();
+        let v = retain_reading(&old, v);
         if worth(&old, &v, now) { let _ = hub.commit(&json!({"$":"SettingSet","key":key(p),"value":v.to_string(),"at":now})).await; n += 1 }
     }
     n
@@ -332,7 +346,7 @@ pub fn observed(get: &dyn Fn(&str) -> String, provider: &str, now: u64) -> Value
     let l = if seen["at"].as_u64().unwrap_or(0) >= hold["at"].as_u64().unwrap_or(0) { seen } else { hold };
     if !s(&l, "scope").is_empty() || !s(&l, "reason").is_empty() {
         let end = super::fallback::hold_end(&l);
-        o["limit"] = json!({"reason":s(&l, "reason").chars().take(200).collect::<String>(),"at":l["at"],"until":end,"active":end == 0 || end > now});
+        o["limit"] = json!({"scope":s(&l, "scope"),"reason":s(&l, "reason").chars().take(200).collect::<String>(),"at":l["at"],"until":end,"active":end == 0 || end > now});
     }
     o
 }
@@ -385,7 +399,16 @@ pub fn remaining(al: &Value, model: &str, now: u64) -> Option<f64> {
 pub fn account_row(o: &Value, model: &str, current: bool, now: u64) -> Value {
     let (p, al, ob) = (s(o, "provider"), &o["allowance"], &o["observed"]);
     let windows: Vec<Value> = al["windows"].as_array().into_iter().flatten().map(|w| json!({"scope":w["scope"],"label":w["label"],"usedPercent":w["used_percent"],"resetsAt":w["resets_at"],"models":w["models"]})).collect();
-    let lim = &ob["limit"]; let held = lim["active"] == true;
+    let lim = &ob["limit"];
+    let lim_scope = s(lim, "scope");
+    let lim_applies = if lim_scope.is_empty() || lim_scope == p {
+        true
+    } else if let Some(scoped_model) = lim_scope.strip_prefix(&format!("{p}/")) {
+        model.is_empty() || scoped_model.eq_ignore_ascii_case(model)
+    } else {
+        true
+    };
+    let held = lim["active"] == true && lim_applies;
     let reported = s(al, "state") == "ok" && !windows.is_empty();
     let mut row = json!({"id":"","label":"Default account","provider":p,"email":null,"plan":if s(al, "plan").is_empty() { Value::Null } else { json!(s(al, "plan")) },"state":"connected",
         "remainingPercent":remaining(al, model, now),"held":held,"heldUntil":if held { lim["until"].as_u64().unwrap_or(0) } else { 0 },"windows":windows,"current":current,"default":true,"sameAsDefault":false,
@@ -475,4 +498,43 @@ mod tests {
         assert_eq!(entries[0]["logins"][0]["out"], false);
         assert!(!entries[0]["logins"][0]["note"].as_str().unwrap().contains("rate limit"), "{}", entries[0]);
     }
+
+    #[test] fn account_row_respects_model_scoped_limit() {
+        let now = 1_000u64;
+        let seen_k = seen_key("antigravity");
+        let lim = super::super::fallback::Limit {
+            scope: "antigravity/gemini-neon".into(),
+            reason: "model quota reached".into(),
+            reset: now + 600,
+            auth: false,
+            start: false,
+        }.json(now);
+        let get = |k: &str| if k == seen_k { lim.clone() } else { String::new() };
+        let ob = observed(&get, "antigravity", now);
+        assert_eq!(ob["limit"]["scope"], "antigravity/gemini-neon");
+        let entry = json!({"provider":"antigravity","allowance":{"state":"unreported"},"observed":ob});
+        assert_eq!(account_row(&entry, "gemini-neon", false, now)["held"], true);
+        assert_eq!(account_row(&entry, "gemini-carbon", false, now)["held"], false);
+        assert_eq!(account_row(&entry, "", false, now)["held"], true);
+    }
+}
+
+#[test]
+fn r96_a_reset_removes_the_bar_and_a_failed_read_marks_the_rest_old() {
+    let old = json!({"state":"ok","provider":"muse","at":10,"windows":[
+        {"label":"day","resets_at":30,"used_percent":72},{"label":"week","resets_at":90,"used_percent":42}]});
+    let snapshot = |a: &Value| people(&json!([{"provider":"muse","allowance":a}]),"UTC",30);
+    assert_eq!(snapshot(&old)[0]["logins"][0]["bars"].as_array().unwrap().len(),1);
+    let fail = reading("muse","muse-usage",Err("offline".into()),30);
+    let kept = retain_reading(&old.to_string(), fail.clone());
+    assert_eq!(kept["at"],10);
+    assert!(snapshot(&kept)[0]["logins"][0]["bars"][0]["text"].as_str().unwrap().contains("last reading"));
+    assert_eq!(retain_reading(&kept.to_string(),fail),kept);
+    assert_eq!(retain_reading(&kept.to_string(),old.clone()),old);
+}
+
+#[test]
+fn agy_minutes_does_not_panic_on_multibyte_suffix() {
+    assert_eq!(agy_minutes("5分", ""), None);
+    assert_eq!(agy_minutes("5h", ""), Some(300));
 }

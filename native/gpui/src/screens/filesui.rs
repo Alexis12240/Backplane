@@ -14,6 +14,9 @@ mod xdnd;
 pub mod video;
 pub mod inspect;
 mod picture;
+mod pdf;
+mod pdf_engine;
+pub use pdf::Pdf;
 /// The drag out of a Files row, per platform.
 mod drag {
     use gpui::{prelude::*, *};
@@ -90,27 +93,14 @@ pub enum Mode { #[default] Browse, Rename(String), NewFolder, NewFile, Delete(St
 pub enum Text { Loading, Ready(String), Failed(String) }
 
 #[derive(Default)]
-struct PdfSession {
-    hub: String,
-    generation: u64,
-    target: Option<Target>,
-}
-
-#[derive(Default)]
-pub struct Pdf {
-    pub path: String, pub page: u32, pub pages: u32, pub png: String, pub err: String, pub asked: bool,
-    session: PdfSession,
-    owner: String,
-    pending: Option<u64>,
-    cache_id: u64,
-}
-
-#[derive(Default)]
 pub struct FilesUi {
     pub filter: Option<Entity<Composer>>, pub name: Option<Entity<Composer>>, pub focus: Option<FocusHandle>,
+    /// Commands' Find file was asked for: the search box takes the keys once Files is on show (not long after: the person may be typing again).
+    find_want: Option<std::time::Instant>,
     /// The selected row, as an index into the *visible* rows (after the filter).
     pub sel: Option<usize>,
-    pub menu: Option<(usize, Point<Pixels>)>,
+    owner: String,
+    menu: Option<(String, Point<Pixels>)>,
     pub mode: Mode,
     pub status: String,
     pub editor_notice: Option<(bool, String)>,
@@ -125,6 +115,8 @@ pub struct FilesUi {
     pub preview_scroll: ScrollHandle,
     /// The text file open in the editor (screens/codeedit.rs).
     pub doc: Option<super::codeedit::Doc>,
+    /// Others with unsaved words, not on show now.
+    pub(super) kept: Vec<super::codeedit::Doc>,
     /// The thread on show is a linked machine's (its id has `~`): no Reveal, no Open with the default app, no drag-out. Set by `sync`,
     /// so drawing never reads the app back while it renders.
     pub far: bool,
@@ -190,6 +182,9 @@ pub fn listing(base: Vec<FileRow>, kids: &HashMap<String, Vec<FileRow>>, open: &
     }
     let mut out = (vec![], vec![]); add(&mut out, &base, 0, kids, open); out
 }
+
+/// Why the list is empty: words in the search field that no file matches, or a folder with nothing in it.
+fn nothing_here(q: &str) -> &'static str { if q.trim().is_empty() { "Empty folder. Drop files here to upload." } else { "Nothing matches" } } // i18n-ok: drawn through trs
 
 /// The selection after a navigation key over `len` rows: up/down move by one (down from nothing takes the first), home/end the ends,
 /// pageup/pagedown ten. Always inside the list; None for an empty one.
@@ -373,6 +368,55 @@ fn rows_now(this: &Backplane, cx: &App) -> (Vec<FileRow>, Vec<u16>, String) {
 }
 fn filter_text(this: &Backplane, cx: &App) -> String { this.screens.files.filter.as_ref().map_or(String::new(), |f| f.read(cx).content.to_string()) }
 
+impl FilesUi {
+    fn follow_owner(&mut self, owner: &str) {
+        if self.owner == owner { return }
+        self.owner = owner.to_owned();
+        self.mode = Mode::Browse;
+        self.menu = None;
+        self.sel = None;
+        self.kids.clear();
+        self.open_dirs.clear();
+        self.found = None;
+        self.hits.clear();
+        self.found_asked = false;
+        self.git_asked = 0;
+    }
+
+    fn reconcile_targets(&mut self, rows: &[FileRow]) {
+        if let Mode::Rename(p) | Mode::Delete(p) = &self.mode {
+            if !rows.iter().any(|r| &r.value == p) { self.mode = Mode::Browse; }
+        }
+        if self.menu.is_some() {
+            self.sel = self.menu_index(rows);
+            if self.sel.is_none() { self.menu = None; }
+        }
+    }
+
+    fn menu_index(&self, rows: &[FileRow]) -> Option<usize> {
+        let (value, _) = self.menu.as_ref()?;
+        rows.iter().position(|r| r.value == *value)
+    }
+}
+
+fn reconcile(this: &mut Backplane, cx: &App) {
+    this.screens.files.follow_owner(this.data["thread"]["id"].as_str().unwrap_or(""));
+    if this.screens.files.menu.is_some() || matches!(this.screens.files.mode, Mode::Rename(_) | Mode::Delete(_)) {
+        let rows = rows_now(this, cx).0;
+        this.screens.files.reconcile_targets(&rows);
+    }
+}
+
+/// The document on show is the one the thread's page names. Also at once when a thread or a hub comes from the window's own cache: the one of
+/// the thread left was drawn there until the hub's picture came.
+pub fn doc_follows(this: &mut Backplane, cx: &mut Context<Backplane>) {
+    let thread = &this.data["thread"]; let file = &thread["viewer"]["file"];
+    if thread["viewer"]["open"] != "text" { return }
+    let name = file["name"].as_str().unwrap_or("");
+    let rel = file["rel"].as_str().filter(|r| !r.is_empty()).map(str::to_string).unwrap_or_else(|| join(&cur_dir(super::tile_pages::focused_files(thread)), name));
+    if name.is_empty() { super::codeedit::put_away(this, cx) } else { super::codeedit::open(this, &rel, cx) }
+    super::codeedit::sync(this, cx);
+}
 /// Called each frame (glue.rs): make the fields once, reset on a new folder, start the fetch a preview needs.
 pub fn sync(this: &mut Backplane, cx: &mut Context<Backplane>) {
     if this.screens.files.filter.is_none() {
@@ -380,11 +424,15 @@ pub fn sync(this: &mut Backplane, cx: &mut Context<Backplane>) {
         f.update(cx, |i, _| i.set_placeholder(&trs("Search files")));
         // typed text searches the whole project: its file list is asked for at the first letter (sync runs only when the hub's data
         // comes, so asking there waited for the next update)
-        cx.observe(&f, |this, f, cx| { this.screens.files.sel = None; let q = f.read(cx).content.trim().to_string(); if !q.is_empty() { ask_found(this); ask_hits(this, q, cx); } cx.notify(); }).detach();
+        // (the box also tells of a caret that blinks or goes: the picked row stays then, else Down lost it as soon as it had gone into the list)
+        let mut was = String::new();
+        cx.observe(&f, move |this, f, cx| { let q = f.read(cx).content.trim().to_string(); if q == was { return } was = q.clone(); this.screens.files.sel = None; if !q.is_empty() { ask_found(this); ask_hits(this, q, cx); } cx.notify(); }).detach();
+        cx.subscribe(&f, |this, _, ev: &ComposerEvent, cx| if matches!(ev, ComposerEvent::Submit) { open_first(this, cx); }).detach();
         let n = cx.new(|cx| { let mut c = Composer::with_context(cx, "AskInput"); c.max_lines = 1.0; c });
         cx.subscribe(&n, |this, _, ev: &ComposerEvent, cx| if matches!(ev, ComposerEvent::Submit) { commit_name(this, cx); }).detach();
         this.screens.files.filter = Some(f); this.screens.files.name = Some(n); this.screens.files.focus = Some(cx.focus_handle());
     }
+    reconcile(this, cx);
     this.screens.files.far = thread_id_of(&this.data).contains('~');
     this.screens.files.remote = this.screens.files.far || this.screens.elsewhere.is_some();
     this.screens.files.drag_root = if !this.screens.files.remote {
@@ -412,127 +460,20 @@ pub fn sync(this: &mut Backplane, cx: &mut Context<Backplane>) {
         if dir != this.screens.files.dir { this.screens.files.dir = dir; this.screens.files.sel = None; this.screens.files.menu = None; this.screens.files.mode = Mode::Browse; this.screens.files.video = None; this.screens.files.inspect.binary = None;
             if let Some(f) = this.screens.files.filter.clone() { f.update(cx, |i, cx| i.set(String::new(), cx)); } }
     }
-    let file = viewer["file"].clone();
-    let url = file["url"].as_str().unwrap_or("").to_string();
-    if open == "text" {
-        let name = file["name"].as_str().unwrap_or("").to_string();
-        let rel = file["rel"].as_str().filter(|r| !r.is_empty()).map(str::to_string).unwrap_or_else(|| join(&cur_dir(super::tile_pages::focused_files(&this.data["thread"])), &name));
-        if !name.is_empty() { super::codeedit::open(this, &rel, cx); }
-        super::codeedit::sync(this, cx);
-    }
+    let url = viewer["file"]["url"].as_str().unwrap_or("").to_string();
+    doc_follows(this, cx);
     // the viewer closed: a big file's shaped rows are not kept for it (what was typed in it is)
     if open.is_empty() { if let Some(d) = &this.screens.files.doc { if d.ed.update(cx, |c, _| c.forget_rows()) { crate::trim_allocator(); } } }
     // a picture (or a PDF's drawn page) is asked for here, before the frame's image poll looks (ui.rs): asked only while the tile draws, it
     // came after that look, and nothing drew again when it arrived ("Loading…" for good)
-    let picture = if matches!(open.as_str(), "image" | "pdf") { url.as_str() } else { "" };
+    let picture = if open == "image" { url.as_str() } else { "" };
     this.screens.files.preview.show(&this.data["thread"], picture);
     this.screens.files.pdf.show(&this.data["thread"]);
     if open == "image" && !url.is_empty() { let _ = this.screens.images.get(this.screens.attacher.target.as_ref(), &url); }
     match open.as_str() {
         "text" if !url.is_empty() && !this.screens.files.texts.contains_key(&url) => fetch_text(this, url, cx),
-        "pdf" if !url.is_empty() => {
-            let pdf = &this.screens.files.pdf;
-            if !pdf.asked { let page = pdf.page; ask_pdf(this, page); }
-            else { pdf.prefetch(&this.screens.images); }
-        }
+        "pdf" if !url.is_empty() => pdf::sync_open(this, &url, cx),
         _ => {}
-    }
-}
-
-impl Pdf {
-    fn adjacent(&self, delta: i32) -> Option<u32> {
-        let page = self.page.checked_add_signed(delta)?;
-        // pdf.page accepts at most six digits.
-        (1..=self.pages.min(999_999)).contains(&page).then_some(page)
-    }
-
-    pub(crate) fn disconnect(&mut self) { *self = Self::default(); }
-
-    fn connect(&mut self, hub: &str, generation: u64, target: Option<Target>) {
-        let (addr, tls) = crate::pairing::host_port(hub);
-        let target = target.filter(|t| t.addr == addr && t.tls == tls);
-        // A reconnect to the same hub keeps the reader's place. Even a completed
-        // PNG belongs to the old socket, so ask again on the next picture.
-        if self.session.hub != hub { self.disconnect(); }
-        self.pending = None;
-        self.asked = false;
-        self.png.clear();
-        self.err.clear();
-        self.session = PdfSession { hub: hub.into(), generation, target };
-    }
-
-    fn show(&mut self, thread: &Value) {
-        let owner = thread["id"].as_str().unwrap_or("");
-        let viewer = &thread["viewer"];
-        let path = if viewer["open"] == "pdf" { path_of_url(viewer["file"]["url"].as_str().unwrap_or("")) } else { String::new() };
-        if self.owner != owner || (viewer["open"] == "pdf" && path != self.path) {
-            let session = std::mem::take(&mut self.session);
-            *self = Self { session, owner: owner.into(), path, page: 1, ..Default::default() };
-        } else if path.is_empty() && self.pending.take().is_some() {
-            // Keep the last sheet when returning to the same file, but retire its outstanding request.
-            self.asked = false;
-        }
-    }
-
-    fn current(&self, thread: &Value) -> bool {
-        let viewer = &thread["viewer"];
-        self.session.target.is_some() && self.owner.rsplit_once('|').is_some_and(|(hub, id)| hub == self.session.hub && !id.is_empty())
-            && thread["id"] == self.owner && viewer["open"] == "pdf" && !self.path.is_empty()
-            && path_of_url(viewer["file"]["url"].as_str().unwrap_or("")) == self.path
-    }
-
-    fn request(&mut self, page: u32) -> Command {
-        let id = crate::hub::rpc_id();
-        // Share warm sheets within this document, even on a quick reversal. A new
-        // owner or socket starts with a fresh request id, even for the same PNG path.
-        if !self.asked { self.cache_id = id; }
-        self.pending = Some(id);
-        self.asked = true;
-        self.page = page;
-        self.png.clear(); // never show the previous sheet under the new page number
-        self.err.clear();
-        Command::PdfPage {
-            id, generation: self.session.generation, hub: self.session.hub.clone(),
-            params: Secret(json!({"path": self.path, "page": page})),
-        }
-    }
-
-    fn show_navigation(&self) -> bool { self.pages > 1 }
-
-    pub(super) fn image_key(&self) -> String { format!("pdf:{}:{}", self.cache_id, self.png) }
-
-    fn image(&self, images: &super::images::Images, key: &str) -> Slot {
-        images.get_as(self.session.target.as_ref(), key, &format!("/img?path={}", super::attach::enc(&self.png)))
-    }
-
-    fn prefetch(&self, images: &super::images::Images) -> bool {
-        if self.png.is_empty() || !self.err.is_empty() { return false }
-        matches!(self.image(images, &self.image_key()), Slot::Loading)
-    }
-
-    /// None for stale events. A current reply starts the fetch before the cached viewer draws.
-    fn load_reply(&mut self, x: &Value, thread: &Value, images: &super::images::Images) -> Option<bool> {
-        if self.pending? != x["id"].as_u64()? || x["generation"] != self.session.generation
-            || x["hub"] != self.session.hub || !self.current(thread) { return None }
-        if x["ok"] != true {
-            self.err = trs(&super::settings::reply_error(x));
-        } else if !self.reply(&x["result"]) { return None }
-        self.pending = None;
-        Some(self.prefetch(images))
-    }
-
-    fn reply(&mut self, v: &Value) -> bool {
-        // The hub returns both pdfPage and pdfPages as decimal strings, even for a numeric request.
-        let number = |v: &Value| match v {
-            Value::String(s) => s.parse::<u32>().ok(),
-            _ => u32::try_from(v.as_u64()?).ok(),
-        };
-        if v["pdfPath"].as_str() != Some(self.path.as_str()) || number(&v["pdfPage"]) != Some(self.page) { return false }
-        self.png = v["pdfPng"].as_str().unwrap_or("").to_string();
-        self.err = v["pdfErr"].as_str().unwrap_or("").to_string();
-        // A failed render omits the count. Keep the controls so the reader can go back.
-        if let Some(n) = number(&v["pdfPages"]).filter(|&n| n >= self.page) { self.pages = n; }
-        true
     }
 }
 
@@ -548,18 +489,12 @@ pub fn pdf_session(this: &mut Backplane, v: &Value) {
     this.screens.files.pdf.connect(hub, generation, target);
 }
 
-fn ask_pdf(this: &mut Backplane, page: u32) {
-    let pdf = &mut this.screens.files.pdf;
-    if !pdf.current(&this.data["thread"]) { return }
-    if this.tx.try_send(pdf.request(page)).is_err() {
-        pdf.pending = None;
-        pdf.asked = false;
-        pdf.err = trs("The hub is not reachable. Try again.");
-    }
-}
-
 pub fn pdf_done(this: &mut Backplane, x: &Value, cx: &mut Context<Backplane>) {
     let Some(loading) = this.screens.files.pdf.load_reply(x, &this.data["thread"], &this.screens.images) else { return };
+    // A successful page frees a slot for one that didn't fit. Never loop on a failed page.
+    if x["result"]["pdfPng"].as_str().is_some_and(|p| !p.is_empty()) {
+        pdf::schedule_hub_fallback_pages(this);
+    }
     if loading && !this.screens.img_poll {
         // A popout can paint Loading before the main window gets a frame. Arm the shared poll on the
         // main window so docking mid-fetch cannot drop it. Both windows observe Backplane.
@@ -601,14 +536,23 @@ fn op(this: &mut Backplane, p: Value) {
     let _ = this.tx.try_send(Command::Rpc("files.op".into(), Secret(p), "files-op"));
 }
 
+/// Whether an answer (`hub::answer_text`) is to another thread's request than the one on show.
+fn elsewhere(v: &Value, here: &str) -> bool { v["asked"]["thread"].as_str().is_some_and(|t| t != here) }
+/// A refused file operation's words, and whether the page on show is the one they are for; for another thread's they name the file. (`why` is no
+/// answer of the hub's, but plain words, when the press never got there.)
+fn op_refused(v: &Value, why: &str, here: &str) -> (bool, String) {
+    let words = match v["error"].as_str().unwrap_or(why) { "" => trs("The hub refused"), w => trs(w) };
+    if !elsewhere(v, here) { return (true, words) }
+    (false, format!("{}: {words}", v["asked"]["path"].as_str().unwrap_or("").rsplit('/').next().unwrap_or(""))) // i18n-ok: a file name and translated words
+}
 /// A reply to one of our requests: `files-op` (ok: reload the folder; else say why).
 pub fn rpc_done(this: &mut Backplane, tag: &str, ok: bool, why: &str, cx: &mut Context<Backplane>) {
-    if super::codeedit::rpc_done(this, tag, ok, why, cx) { return }
     match tag {
         "files-video" => video::reply(this, ok, why, cx),
         "files-tree" => {
             let v: Value = serde_json::from_str(why).unwrap_or(Value::Null);
             if !ok { let why = tree_refused(&mut this.screens.files, &v); return say(this, why, cx) }
+            if v["thread"].as_str().is_some_and(|t| t != thread_id(this)) { return }
             let rows = viewer::file_rows(&v);
             if v["find"] == true {
                 // more matches move the rows: the selected file stays the selected one
@@ -617,11 +561,13 @@ pub fn rpc_done(this: &mut Backplane, tag: &str, ok: bool, why: &str, cx: &mut C
                 if let Some(p) = sel { this.screens.files.sel = rows_now(this, cx).0.iter().position(|r| r.value == p); }
                 let q = filter_text(this, cx).trim().to_string(); ask_hits(this, q, cx);
             } else if let Some(p) = v["path"].as_str() { this.screens.files.kids.insert(p.to_string(), rows); }
+            reconcile(this, cx);
             cx.notify();
         }
         "files-git" => {
             let v: Value = serde_json::from_str(why).unwrap_or(Value::Null);
-            this.screens.files.git = if ok { v["badges"].as_object().map(|m| m.iter().filter_map(|(k, b)| Some((k.clone(), b.as_str()?.to_string()))).collect()).unwrap_or_default() } else { HashMap::new() };
+            if elsewhere(&v, &thread_id(this)) { return }
+            this.screens.files.git = if ok { v["result"]["badges"].as_object().map(|m| m.iter().filter_map(|(k, b)| Some((k.clone(), b.as_str()?.to_string()))).collect()).unwrap_or_default() } else { HashMap::new() };
             cx.notify();
         }
         "files-editor" => {
@@ -652,15 +598,17 @@ pub fn rpc_done(this: &mut Backplane, tag: &str, ok: bool, why: &str, cx: &mut C
         "files-open" => { if !ok { say(this, trs(why), cx) } }
         "files-reveal" => { if ok { say(this, trs("Shown in the file manager"), cx) } else { say(this, trs(why), cx) } }
         "files-op" => {
-            if ok { let v: Value = serde_json::from_str(why).unwrap_or(Value::Null); let o = v["op"].as_str().unwrap_or("");
+            let (v, here): (Value, _) = (serde_json::from_str(why).unwrap_or(Value::Null), thread_id(this));
+            if ok { if elsewhere(&v, &here) { return } let o = v["result"]["op"].as_str().unwrap_or("");
                 say(this, match o { "mkdir" => trs("Folder created"), "rename" => trs("Renamed"), "delete" => trs("Deleted"), "trash" => trs("Moved to the Trash"), "duplicate" => trs("Duplicated"), _ => trs("Uploaded") }, cx); refresh(this); }
-            else { say(this, if why.is_empty() { trs("The hub refused") } else { trs(why) }, cx); }
+            else { match op_refused(&v, why, &here) { (true, w) => say(this, w, cx), (false, w) => { this.error = w; cx.notify(); } } }
         }
         _ => {}
     }
 }
 
 fn commit_name(this: &mut Backplane, cx: &mut Context<Backplane>) {
+    reconcile(this, cx);
     let Some(name) = this.screens.files.name.clone() else { return };
     let text = name.read(cx).content.trim().to_string();
     let dir = this.screens.files.dir.clone();
@@ -685,9 +633,54 @@ fn commit_name(this: &mut Backplane, cx: &mut Context<Backplane>) {
     this.screens.files.mode = Mode::Browse; cx.notify();
 }
 
+/// Enter in the search box: the best match opens. A file's page takes the list's place, so the message box has the keys then.
+fn open_first(this: &mut Backplane, cx: &mut Context<Backplane>) {
+    if filter_text(this, cx).trim().is_empty() { return }
+    let Some(folder) = rows_now(this, cx).0.first().map(|r| r.kind == "folder") else { return };
+    act(this, Do::Open(0), None, cx);
+    if !folder { this.want_focus = true; }
+}
+/// Down in the search box: into the list, on its first row. (The box has Down as its own action, so no key listener hears it.)
+fn into_list(this: &mut Backplane, window: &mut Window, cx: &mut Context<Backplane>) -> bool {
+    if !this.screens.files.filter.as_ref().is_some_and(|f| f.focus_handle(cx).is_focused(window)) { return false }
+    let Some(list) = this.screens.files.focus.clone() else { return false };
+    window.focus(&list);
+    act(this, Do::Key("down".into()), Some(window), cx);
+    true
+}
+/// Commands' Find file: Files, with the keyboard in its search box.
+pub fn find_file(this: &mut Backplane, cx: &mut Context<Backplane>) {
+    let viewer = &this.data["thread"]["viewer"];
+    if viewer["open"] != "files" {
+        // a file is open in Files: back to the list, as its own "Files" button goes (a press on the rail shuts the pane then)
+        if viewer["open"].as_str().is_some_and(|o| !o.is_empty()) && super::viewer::active_kind(viewer, None) == "files" { let _ = this.tx.try_send(Command::Action("fm".into(), String::new())); }
+        else { this.rail_press("view-kind", "files", cx); }
+    }
+    this.screens.files.video = None; this.screens.files.inspect.binary = None; // (these two are drawn in the list's place)
+    this.screens.files.find_want = Some(std::time::Instant::now());
+    cx.notify();
+}
+/// While drawing: the search box takes the keys `find_file` asked for. True when it did.
+pub fn find_focus(this: &mut Backplane, window: &mut Window, cx: &mut Context<Backplane>) -> bool {
+    let Some(at) = this.screens.files.find_want else { return false };
+    if at.elapsed() > std::time::Duration::from_secs(3) || this.screens.detach.out() { this.screens.files.find_want = None; return false }
+    if this.data["thread"]["viewer"]["open"] != "files" { return false }
+    let Some(f) = this.screens.files.filter.clone() else { return false };
+    this.screens.files.find_want = None;
+    window.focus(&f.focus_handle(cx));
+    true
+}
+
 /// Escape (the window's ClosePopup action runs before any key listener): while the Files page has the keys (its list, filter or name field focused) it clears the
 /// filter, cancels a rename or a delete, or goes up a folder, and nothing else sees the key. True when it took it.
 pub fn escape(this: &mut Backplane, window: &mut Window, cx: &mut Context<Backplane>) -> bool {
+    if this.data["thread"]["viewer"]["open"].as_str() == Some("pdf") {
+        if this.screens.files.pdf.handle_escape(window) {
+            cx.notify();
+            return true;
+        }
+        return false;
+    }
     if this.data["thread"]["viewer"]["open"].as_str() != Some("files") { return false }
     let f = &this.screens.files;
     let mine = f.focus.as_ref().map_or(false, |h| h.is_focused(window)) || f.filter.as_ref().map_or(false, |e| e.read(cx).focus_handle(cx).is_focused(window)) || f.name.as_ref().map_or(false, |e| e.read(cx).focus_handle(cx).is_focused(window));
@@ -705,6 +698,8 @@ pub fn act(this: &mut Backplane, d: Do, window: Option<&mut Window>, cx: &mut Co
     let (rows, depth, dir) = rows_now(this, cx);
     let vis: Vec<usize> = (0..rows.len()).collect();
     let row = |i: usize| vis.get(i).and_then(|&k| rows.get(k)).cloned();
+    this.screens.files.follow_owner(this.data["thread"]["id"].as_str().unwrap_or(""));
+    this.screens.files.reconcile_targets(&rows);
     this.screens.files.menu = None;
     match d {
         // a folder opens or closes in place (its rows asked for again each time it opens; a linked machine's from that machine, net/farfiles.rs)
@@ -764,7 +759,8 @@ pub fn act(this: &mut Backplane, d: Do, window: Option<&mut Window>, cx: &mut Co
             let sel = this.screens.files.sel;
             match k.as_str() {
                 "up" | "down" | "home" | "end" | "pageup" | "pagedown" => { let n = step(sel, vis.len(), &k); this.screens.files.sel = n; if let Some(i) = n { this.screens.files.scroll.scroll_to_item(i); } }
-                "enter" => if let Some(i) = sel { return act(this, Do::Open(i), window, cx) },
+                // (a file's page takes the list's place: with the keys left on the list every key was dead until a click)
+                "enter" => if let Some(i) = sel { if row(i).is_some_and(|r| r.kind != "folder") { this.want_focus = true; } return act(this, Do::Open(i), window, cx) },
                 // left closes the open folder picked (or goes to the one it is in, in the tree), else up a folder; right opens a folder in place
                 "left" => if let Some(i) = sel {
                     let r = row(i);
@@ -879,10 +875,11 @@ pub(super) fn files_body(cx: &mut Context<Backplane>, light: bool, files: &Value
     let focus = ui.focus.clone();
     let mut col = div().size_full().flex().flex_col().relative();
     if let Some(f) = focus.clone() { col = col.track_focus(&f); }
+    col = col.capture_action(cx.listener(|this, _: &super::composer::Down, w, cx| if into_list(this, w, cx) { cx.stop_propagation(); }));
     col = col.key_context("FilesPage").on_key_down(cx.listener(|this, e: &KeyDownEvent, w, cx| {
         let k = e.keystroke.key.as_str();
         let typing = |this: &Backplane| this.screens.files.filter.as_ref().map_or(false, |f| f.read(cx).focus_handle(cx).is_focused(w)) || this.screens.files.name.as_ref().map_or(false, |f| f.read(cx).focus_handle(cx).is_focused(w));
-        if typing(this) { if k == "escape" { act(this, Do::Cancel, Some(w), cx); if let Some(f) = &this.screens.files.focus { w.focus(f); } } else if k == "down" { if let Some(f) = &this.screens.files.focus { w.focus(f); } act(this, Do::Key("down".into()), Some(w), cx); } return; }
+        if typing(this) { if k == "escape" { act(this, Do::Cancel, Some(w), cx); if let Some(f) = &this.screens.files.focus { w.focus(f); } } return; }
         let m = &e.keystroke.modifiers;
         let key = if (m.control || m.platform) && k == "f" { "find".to_string() } else if m.control || m.alt || m.platform { return } else { k.to_string() };
         act(this, Do::Key(key), Some(w), cx);
@@ -890,7 +887,7 @@ pub(super) fn files_body(cx: &mut Context<Backplane>, light: bool, files: &Value
     col = col.children(bar);
     // filter + status line
     let filt = div().flex().items_center().gap_2().px_3().py_1().border_b_1().border_color(c("line")).child(crate::art::icon("search", 13., c("dim")))
-        .child(div().flex_1().min_w_0().px_2().py_1().border_1().border_color(c("line")).bg(c("panel")).text_size(crate::scale::tpx(12.)).children(ui.filter.clone()))
+        .child(div().flex_1().min_w_0().px_2().py_1().border_1().border_color(c("line")).bg(c("panel")).text_size(crate::scale::tpx(12.)).key_context("FilesSearch").children(ui.filter.clone()))
         .child(div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(if q.trim().is_empty() { tf("gpui.b.files.items", &[("n", rows.len().into())]) } else { tf("gpui.b.files.of", &[("shown", vis.len().into()), ("n", rows.len().into())]) }));
     let filt = filt.when(!q.is_empty(), |d| d.child(div().id("files-clear").flex().size(px(24.)).justify_center().items_center()
         .cursor_pointer().hover(|s|s.bg(c("raise"))).tooltip(crate::keys::tip(&t("gpui.preview.clearsearch"),"",light))
@@ -927,6 +924,7 @@ pub(super) fn files_body(cx: &mut Context<Backplane>, light: bool, files: &Value
         let (d, is_dir) = (depth.get(k).copied().unwrap_or(0) as f32, r.kind == "folder");
         let opened = is_dir && ui.open_dirs.contains(&r.value);
         let searching = !q.trim().is_empty();
+        let menu_path = r.value.clone();
         let row_el = div().id(SharedString::from(format!("file-{n}"))).flex().items_center().gap_2().pr_3().pl(px(8. + d * 16.)).py_1().cursor_pointer().hover(|s| s.bg(c("raise"))).border_l_2().border_color(if on { c("accent") } else { gpui::Rgba { a: 0., ..c("accent") } }).when(on, |d| d.bg(c("raise"))) /* every row keeps the bar's 2 px, so the picked one does not move */
             .child(div().flex_none().w(px(14.)).when(is_dir && !searching, |x| x.child(crate::art::icon(if opened { "chevron-down" } else { "chevron-right" }, 12., c("dim")))))
             .child(crate::art::icon(ic, 15., c(tok)))
@@ -950,7 +948,7 @@ pub(super) fn files_body(cx: &mut Context<Backplane>, light: bool, files: &Value
                 // a folder: one press opens or closes it in place, two enter it; a file: one press picks it, two (or a press on the picked one) open it
                 if is_dir && !searching { if e.click_count() >= 2 { act(this, Do::Open(a_open), Some(w), cx) } else { act(this, Do::Toggle(a_open), Some(w), cx) } }
                 else if e.click_count() >= 2 || this.screens.files.sel == Some(a_open) { act(this, Do::Open(a_open), Some(w), cx) } else { act(this, Do::Select(a_open), Some(w), cx) } }))
-            .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, w, cx| { this.screens.files.sel = Some(a_open); this.screens.files.menu = Some((a_open, e.position)); if let Some(f) = &this.screens.files.focus { w.focus(f); } cx.notify(); }));
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, w, cx| { this.screens.files.sel = Some(a_open); this.screens.files.menu = Some((menu_path.clone(), e.position)); if let Some(f) = &this.screens.files.focus { w.focus(f); } cx.notify(); }));
         // drag a row out to another app as the file itself (Participant #1's verified XDND source on X11, AppKit's dragging session on
         // macOS, the Shell's IDataObject/SHDoDragDrop on Windows): only a file of this machine's project (`localRoot`), never a linked one's
         let local = files["localRoot"].as_str().map(std::path::Path::new).filter(|root| !ui.remote && root.is_absolute() && !r.value.is_empty()
@@ -972,12 +970,13 @@ pub(super) fn files_body(cx: &mut Context<Backplane>, light: bool, files: &Value
         list = list.child(row_el);
     }
     if rows.len() > MAX_ROWS { list = list.child(div().px_3().py_1().text_color(c("dim")).child(tf("gpui.b.files.more", &[("n", (rows.len() - MAX_ROWS).into())]))); }
-    if vis.is_empty() { list = list.child(div().px_3().py_2().text_color(c("dim")).child(if files["ready"] == false { trs("Loading…") } else if !files["error"].as_str().unwrap_or("").is_empty() { trs(files["error"].as_str().unwrap_or("")) } else if rows.is_empty() { trs("Empty folder. Drop files here to upload.") } else { trs("Nothing matches") })); }
+    if vis.is_empty() { list = list.child(div().px_3().py_2().text_color(c("dim")).child(if files["ready"] == false { trs("Loading…") } else if !files["error"].as_str().unwrap_or("").is_empty() { trs(files["error"].as_str().unwrap_or("")) } else { trs(nothing_here(&q)) })); }
     list = list.on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| { this.m("files_drop", json!({"paths": paths.paths().iter().map(|p| p.display().to_string()).collect::<Vec<_>>()})); act(this, Do::Upload(paths.paths().to_vec()), None, cx) }));
     let list = if standalone { super::viewer::main_body(list) } else { list };
     col = col.child(div().flex_1().min_h_0().relative().flex().flex_col().child(list).child(super::scrollbar::bar("files-list", super::scrollbar::Src::Handle(ui.scroll.clone()), light)));
-    if let Some((i, pos)) = ui.menu {
-        if let Some(r) = vis.get(i).and_then(|&k| rows.get(k)) {
+    if let Some((_, pos)) = &ui.menu {
+        let pos = *pos;
+        if let Some(r) = ui.menu_index(&rows).and_then(|i| rows.get(i)) {
             let items = menu_items_on(r, ui.far);
             let menu = div().id("fm-menu").occlude().min_w(px(230.)).py_1().border_1().border_color(c("line")).bg(c("view")).shadow_md().text_size(crate::scale::tpx(12.))
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| { this.screens.files.menu = None; cx.notify(); }))
@@ -989,7 +988,9 @@ pub(super) fn files_body(cx: &mut Context<Backplane>, light: bool, files: &Value
                         .child(div().flex_1().child(trs(label))).child(div().text_size(crate::scale::tpx(11.)).text_color(c("faint")).child(hint));
                     if !on { return item.into_any_element() }
                     item.cursor_pointer().hover(|s| s.bg(c("raise")))
-                        .on_click(cx.listener(move |this, _, w, cx| { let d = match id { "open" => Do::Open(i), "download" => Do::Download(i), "rename" => Do::Rename(i), "copy" => Do::Copy(i), "copy-abs" => Do::CopyAbs(i), "editor" => Do::Editor(i), "reveal" => Do::Reveal(i, false), "open-default" => Do::Reveal(i, true), "duplicate" => Do::Duplicate(i), "new-file" => Do::NewFile, "new-folder" => Do::NewFolder, _ => Do::Delete(i) }; act(this, d, Some(w), cx) })).into_any_element()
+                        .on_click(cx.listener(move |this, _, w, cx| { reconcile(this, cx);
+                            let Some(i) = this.screens.files.menu_index(&rows_now(this, cx).0) else { return };
+                            let d = match id { "open" => Do::Open(i), "download" => Do::Download(i), "rename" => Do::Rename(i), "copy" => Do::Copy(i), "copy-abs" => Do::CopyAbs(i), "editor" => Do::Editor(i), "reveal" => Do::Reveal(i, false), "open-default" => Do::Reveal(i, true), "duplicate" => Do::Duplicate(i), "new-file" => Do::NewFile, "new-folder" => Do::NewFolder, _ => Do::Delete(i) }; act(this, d, Some(w), cx) })).into_any_element()
                 }));
             col = col.child(deferred(anchored().position(pos).snap_to_window_with_margin(px(8.)).child(menu)).with_priority(2));
         }
@@ -1066,32 +1067,19 @@ pub fn preview_page(cx: &mut Context<Backplane>, reg: &super::timeline::Reg, par
     if let Some(rel) = viewer["file"]["rel"].as_str().filter(|s|!s.is_empty()) {
         let name = rel.rsplit(['/', '\\']).next().unwrap_or(rel);
         bar = bar.child(super::media_copy::actions(cx, light, media, format!("preview-{rel}"), rel.to_owned(), name.to_owned(), true));
-        bar = bar.child(super::copyable::button(light,format!("preview-path-{rel}"),rel.to_owned(),
-            super::copyable::Opts{word:false,always:true},cx).tooltip(crate::keys::tip(&t("gpui.preview.copypath"),"",light)));
+        bar = bar.child(super::copyable::hinted_button(light,format!("preview-path-{rel}"),rel.to_owned(),t("gpui.preview.copypath"),cx));
     }
-    let pdf_key;
     let raster = match open {
         "image" if !url.is_empty() => Some((url.as_str(), images.get(target, &url))),
-        "pdf" if ui.pdf.err.is_empty() && !ui.pdf.png.is_empty() => {
-            pdf_key = ui.pdf.image_key();
-            Some((pdf_key.as_str(), ui.pdf.image(images, &pdf_key)))
-        }
         _ => None,
     };
-    if matches!(open, "image" | "pdf") {
+    if open == "image" {
         bar = bar.child(ui.preview.tools(cx, light, matches!(&raster, Some((_, Slot::Ready(_))))));
     }
-    if open == "pdf" && ui.pdf.show_navigation() {
-        let (prev, next) = (ui.pdf.adjacent(-1), ui.pdf.adjacent(1));
-        let pages = div().flex_none().flex().items_center().gap(px(2.)).whitespace_nowrap()
-            .child(viewer::tall(div().id("pdf-prev")).px(px(5.)).cursor_pointer().hover(|s| s.bg(c("raise"))).when(prev.is_none(), |d| d.opacity(0.35))
-                .child(crate::art::icon("chevron-left", 14., c("dim")))
-                .on_click(cx.listener(move |this, _, _, cx| { if let Some(page) = prev { ask_pdf(this, page); cx.notify(); } })))
-            .child(div().px_1().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(format!("{} / {}", ui.pdf.page, ui.pdf.pages)))
-            .child(viewer::tall(div().id("pdf-next")).px(px(5.)).cursor_pointer().hover(|s| s.bg(c("raise"))).when(next.is_none(), |d| d.opacity(0.35))
-                .child(crate::art::icon("chevron-right", 14., c("dim")))
-                .on_click(cx.listener(move |this, _, _, cx| { if let Some(page) = next { ask_pdf(this, page); cx.notify(); } })));
-        bar = bar.child(pages);
+    if open == "pdf" {
+        for ctrl in pdf::toolbar_controls(cx, light, &ui.pdf) {
+            bar = bar.child(ctrl);
+        }
     }
     let doc_ok = open == "text" && ui.doc.is_some();
     let rel_name = viewer["file"]["rel"].as_str().unwrap_or("");
@@ -1117,8 +1105,7 @@ pub fn preview_page(cx: &mut Context<Backplane>, reg: &super::timeline::Reg, par
                     if wanted.is_empty() {
                         if !path.is_empty() { app.go("fm-open",path.clone(),cx); }
                     } else if viewer["open"] == "pdf" {
-                        app.screens.files.pdf.asked = false;
-                        ask_pdf(app,app.screens.files.pdf.page.max(1));
+                        pdf::retry(app, cx);
                     } else if viewer["open"] == "image" {
                         app.screens.images.retry_failed(&wanted);
                         let _ = app.screens.images.get(app.screens.attacher.target.as_ref(),&wanted);
@@ -1136,6 +1123,12 @@ pub fn preview_page(cx: &mut Context<Backplane>, reg: &super::timeline::Reg, par
         if matches!(slot,Slot::Failed) { return preview.child(bar).child(failure("")).into_any_element() }
         let body = ui.preview.body(cx, light, images, key, slot);
         return preview.child(bar).child(body).into_any_element();
+    }
+    if open == "pdf" {
+        if !ui.pdf.err.is_empty() {
+            return preview.child(bar).child(failure(&ui.pdf.err)).into_any_element();
+        }
+        return preview.child(bar).child(pdf::body(cx, light, &ui.pdf, images)).into_any_element();
     }
     let body: AnyElement = match open {
         "text" if doc_ok => {
@@ -1156,8 +1149,6 @@ pub fn preview_page(cx: &mut Context<Backplane>, reg: &super::timeline::Reg, par
             });
             return preview.child(bar).child(div().flex_1().min_h_0().child(super::codeedit::body(cx, light, d, rendered))).into_any_element();
         }
-        "pdf" if !ui.pdf.err.is_empty() => failure(&ui.pdf.err),
-        "pdf" if ui.pdf.png.is_empty() => div().p_3().text_color(c("dim")).child(trs("Drawing the page…")).into_any_element(),
         _ if viewer["file"]["blocks"].as_array().map_or(false, |b| !b.is_empty()) => {
             // a Markdown note: the hub sent its nodes, drawn as the chat draws a reply
             let blocks = viewer["file"]["blocks"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -1211,7 +1202,7 @@ pub fn script(this: &mut Backplane, spec: &str, cx: &mut Context<Backplane>) -> 
         /* i18n-ok: a script step's error */ "rename" => { let (a, to) = arg.split_once(':').ok_or("rename:N:name")?; let i = idx(a, this, cx)?; act(this, Do::Rename(i), None, cx); let n = this.screens.files.name.clone().ok_or("no name field")?; n.update(cx, |x, cx| x.set(to.to_string(), cx)); commit_name(this, cx) }
         "delete" => { let i = idx(arg, this, cx)?; act(this, Do::Delete(i), None, cx) }
         "confirm_delete" => act(this, Do::ConfirmDelete, None, cx),
-        "menu" => { let i = idx(arg, this, cx)?; /* at the row, as a right-click on it would: the list starts about 120 px down the pane, rows 28 px apart */ this.screens.files.menu = Some((i, point(px(960.), px(132. + 28. * i as f32)))); this.screens.files.sel = Some(i); cx.notify() }
+        "menu" => { let i = idx(arg, this, cx)?; /* at the row, as a right-click on it would: the list starts about 120 px down the pane, rows 28 px apart */ let Some(row) = rows_now(this, cx).0.into_iter().nth(i) else { return Ok(()) }; this.screens.files.menu = Some((row.value, point(px(960.), px(132. + 28. * i as f32)))); this.screens.files.sel = Some(i); cx.notify() }
         "upload" => act(this, Do::Upload(vec![PathBuf::from(arg)]), None, cx),
         "download" => { let i = idx(arg, this, cx)?; act(this, Do::Download(i), None, cx) }
         "zip" => act(this, Do::DownloadDir, None, cx),
@@ -1250,6 +1241,29 @@ pub fn image_meta_line(dims: Option<(u32, u32)>, bytes: u64) -> String {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+    #[test]
+    fn an_answer_for_another_threads_files_changes_nothing_here_but_a_refusal_is_said() {
+        let asked = crate::hub::asked_for("files.op", &json!({"thread": "t1", "op": "rename", "path": "sub/a.txt", "to": "b.txt"}));
+        // (the hub's refusal of a thread whose folder is gone names no thread)
+        let text = crate::hub::answer_text(&json!({"ok": false, "error": "That name is taken", "asked": asked}));
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert!(elsewhere(&v, "t2") && !elsewhere(&v, "t1"));
+        assert!(op_refused(&v, &text, "t1").0, "on its own page");
+        let (here, words) = op_refused(&v, &text, "t2");
+        assert!(!here && words.starts_with("a.txt: ") && !words.contains('{'), "{words}");
+        // a press that never reached the hub has plain words, and no thread
+        assert!(op_refused(&Value::Null, "Not done: away", "t2").0);
+        let git = json!({"ok": true, "result": {"badges": {"a": "M"}}, "asked": crate::hub::asked_for("files.git", &json!({"thread": "t1"}))});
+        let git: Value = serde_json::from_str(&crate::hub::answer_text(&git)).unwrap();
+        assert!(elsewhere(&git, "t2") && git["result"]["badges"]["a"] == "M");
+    }
+    #[test]
+    fn a_search_without_a_hit_does_not_call_the_folder_empty() {
+        let rows = viewer::file_rows(&json!({"rows": [{"label": "motor.rs", "value": "a/motor.rs", "kind": "text", "action": "fm-open"}]}));
+        let shown = |q: &str| listing(rows.clone(), &HashMap::new(), &HashSet::new(), None, &[], q).0.len();
+        assert_eq!((shown("zzqq"), nothing_here("zzqq")), (0, "Nothing matches"));
+        assert_eq!((shown(" "), nothing_here(" ")), (1, "Empty folder. Drop files here to upload."), "blanks are no search");
+    }
     #[test]
     fn a_file_past_the_projects_list_is_found_through_the_hub() {
         let row = |p: &str| json!({"label": p.rsplit('/').next().unwrap(), "value": p, "kind": "text", "action": "fm-open"});
@@ -1376,7 +1390,9 @@ mod tests {
         assert_eq!(images.queued(), [(b.into(), "/img?path=%2Fnow.png".into())]);
     }
     #[test] fn pdf_late_replies_cannot_replace_the_requested_sheet() {
-        let mut pdf = Pdf { path: "/a.pdf".into(), pages: 2, ..Default::default() };
+        let mut pdf = Pdf::default();
+        pdf.path = "/a.pdf".into();
+        pdf.pages = 2;
         pdf.request(2);
         pdf.reply(&json!({"pdfPath":"/a.pdf","pdfPage":"2","pdfErr":"could not draw page 2"}));
         assert_eq!(pdf.err, "could not draw page 2");
@@ -1389,5 +1405,56 @@ mod tests {
     }
     #[test] fn downloads_never_take_a_path() {
         assert_eq!(save_name("../../etc/passwd"), "passwd"); assert_eq!(save_name(".bashrc"), "bashrc"); assert_eq!(save_name(""), "download"); assert_eq!(save_name("dir/"), "download");
+    }
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prompts_follow_the_file() {
+        let home = crate::tmp::dir("prompts_follow_the_file");
+        let out = crate::screens::size_matrix::child("screens::filesui::owner_tests::prompts_follow_the_file_window", &home).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "launched in an isolated home"]
+    fn prompts_follow_the_file_window() {
+        gpui::enable_headless_windows();
+        gpui::Application::headless().with_assets(crate::art::Assets).run(|cx| {
+            let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+            let window = cx.open_window(Default::default(), |w, cx| cx.new(|cx| {
+                crate::screens::text_bounds::test_app(w, cx, home.join("token"))
+            })).unwrap();
+            window.update(cx, |a, _, cx| {
+                let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+                a.tx = tx;
+                a.data = json!({"thread":{"id":"a","viewer":{"open":"files","files":{"rows":[{"value":"a"},{"value":"b"}]}}}});
+                sync(a, cx);
+                act(a, Do::Rename(1), None, cx);
+                a.screens.files.menu = Some(("b".into(), point(px(0.), px(0.))));
+                a.data["thread"]["viewer"]["files"]["rows"] = json!([{"value":"0"},{"value":"a"},{"value":"b"}]);
+                sync(a, cx);
+                assert_eq!(a.screens.files.menu_index(&rows_now(a,cx).0), Some(2));
+                a.data["thread"]["viewer"]["files"]["rows"] = json!([{"value":"a"}]);
+                sync(a, cx);
+                assert!(a.screens.files.menu.is_none() && a.screens.files.mode == Mode::Browse);
+                act(a, Do::Delete(0), None, cx);
+                assert!(matches!(a.screens.files.mode, Mode::Delete(_)));
+                a.data["thread"]["id"] = json!("b");
+                sync(a,cx);
+                act(a, Do::ConfirmDelete, None, cx);
+                while let Ok(cmd) = rx.try_recv() {
+                    assert!(!matches!(cmd, Command::Rpc(_, _, "files-op")));
+                }
+            }).unwrap();
+            cx.spawn(async move |cx| cx.update(|cx| cx.quit())).detach();
+        });
     }
 }

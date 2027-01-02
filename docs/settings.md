@@ -19,17 +19,12 @@ labels, notes and also words (this device's rows too, with a small table of thei
 what it found ("N found", one line a setting: its label, its note on one line, its page at the right; a page found only by its name is its
 own line), and the page list stays whole and in place: pages with nothing found dimmed, the others with their count. A press on a result
 (or Enter, on the one Up and Down highlight) opens its page, opens Advanced if the row is under it, scrolls the row into view and lights it
-for 1.5 s (Esc or another page puts the light out at once); the search text stays, and Esc or an empty box returns to the page as it was. Eight pages were folded into their
-neighbours: the ids `web`, `ring`, `import`, `developer`, `timezone`, `writing`, `git` and `network` still open Devices, Voice, Setup,
-Setup, Notifications, Agents, Threads and git, and About and updates (`canon`: a `settings-page` press, a saved session, a
-`backplane://settings/<id>` link). A test (`settings_inventory_is_all_still_reachable`) holds the list of every setting, action and field
+for 1.5 s (Esc or another page puts the light out at once); the search text stays, and Esc or an empty box returns to the page as it was. Old links still open the corresponding topic. For example, `backplane://settings/cad` opens Editors and `backplane://settings/devices` opens Machines.
+A test (`settings_inventory_is_all_still_reachable`) holds the list of every setting, action and field
 the pages had before they were regrouped, so none is lost. The desktop puts this computer's own settings on the page of their topic, under
 "This device" above the hub's rows ("Every device", left out where the hub's part opens with a heading of its own, Notifications' Notify me for):
-Language, Theme, Text size, Font, the 3D background and the layout on Appearance,
-Desktop notifications on Notifications, Streamer mode on Privacy. It adds three pages of its own: Keyboard (before Mouse and trackpad;
-Shortcuts to defaults first, the keys that cannot be changed under Advanced), Hubs (after Machines), both kept on this computer, and
-Accounts (leading Agents). A page opens at its top. The gear opens Settings on the page it was left on while the app runs (Appearance the
-first time; `settings::reopen`). Notifications puts the Time zone right after the quiet hours it governs; automatic, its note says so on a
+Language, Theme, Text size, the 3D background, layout and Streamer mode on General, and Desktop notifications on Notifications.
+The desktop adds Keybinds after General. Notifications puts the Time zone right after the quiet hours it governs; automatic, its note says so on a
 second line (no row of its own), and set by hand a row offers going back to automatic. What the hub refuses of a press in Settings (a Pair,
 a Save) is said in red on the page title's line (no row moves) until the next press, page or close, not on the thread behind; a row whose note is an error
 (quiet times, a zone name, the webhook's address) has `"tone": "bad"`. The phones keep their own pages (`devices.page`, `ring.page`, `notify.page`, ...), unchanged by
@@ -81,9 +76,9 @@ links also open Agents.
 
 Settings → General → Resume after a memory stop (`halt.resume`, off by default) lets a thread resume when shared agent memory has room again. This uses agent allowance and requires Continue after a restart.
 
-Settings → Labs offers **Install** for experimental KiCad Blood. Confirm to download it alongside regular Backplane KiCad, the default. When both are installed, **Go back to** the regular version and **Use KiCad Blood** switch between them without downloading again. The `kicad.engine` options are `auto` (use Blood when installed), `blood` and `legacy` (regular KiCad).
+Settings → Labs offers **Install** for experimental Backplane-eCAD. Confirm to download it alongside regular Backplane KiCad, the default. When both are installed, **Go back to** the regular version and **Use Backplane-eCAD** switch between them without downloading again. The `kicad.engine` options are `auto` (use Backplane-eCAD when installed), `blood` and `legacy` (regular KiCad).
 
-Blood 18.2 packages target Linux x86_64, Apple Silicon and Windows x86_64. The install prompt lists missing features, including Simulator, GerbView, routing plans and KiCad 10 export.
+Backplane-eCAD 18.8 packages target Linux x86_64, Apple Silicon and Windows x86_64 and include ngspice. The install prompt says where results can still differ from KiCad's.
 
 ## Suggest the next prompt
 
@@ -115,6 +110,17 @@ it off. The other agents have no such output:
 The prediction is the hub's setting `suggest.<thread>` (`present/suggest.rs`),
 the view's `thread.suggest` and the thread row's `suggest` (docs/PHONE-DATA.md).
 
+## What a thread's instructions are chosen by
+
+Which instructions and which tool schemas an agent starts with is chosen once,
+when its session starts, and kept as the hub's setting `prompt.pick.<thread>`
+(`agents/pick.rs`), so that every turn begins with the same bytes and the
+provider reads them from its cache. A word of hardware in
+`.backplane/intent.md` brings the KiCad and CAD text, except in a project that
+is plainly code: a manifest (`Cargo.toml`, `package.json`, ...) at its root or
+one folder down, no design file, no `firmware`, `hardware` or `boards` folder.
+The thread's own words and real design files bring it everywhere.
+
 ## Show thinking
 
 Settings → Agents → Show thinking (`agent.thinking`, off until turned on)
@@ -139,10 +145,11 @@ text with a left rule instead of another setting card. On iOS they do not
 create an empty boxed section; both phone clients dim their labels. Existing
 buttons and fields keep their normal treatment throughout Settings.
 
-Voice explains how an empty dictionary and Learned fixes become populated.
-Learned fixes are available now: choosing a suggested correction or using Fix
-after dictation adds one, and confirming the same correction twice lets it
-apply automatically. Existing fixes retain their forget controls.
+Voice shows Dictionary and Learned fixes under Advanced. Dictionary entries are
+added in Settings or via `voice_dictionary_add`. Post-dictation clarification
+prompts ("Fix…" / suggested corrections) are currently disabled in the hub
+(`dictation::CLARIFY_ASK = false`); existing learned fixes still apply
+automatically once confirmed twice and retain their forget controls.
 
 Local model setup shows starting, bytes received (and a percentage when the
 size is known), verification/unpacking, readiness, and errors with a retry.

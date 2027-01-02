@@ -12,6 +12,7 @@ final class TermScreen {
     @ObservationIgnored var held: TermHeld?
     private(set) var state = ""
     private(set) var title = ""
+    var stop = TermStop()
     private(set) var missing = false     // the hub does not know it (anymore)
     private(set) var rev = 0             // changes with every redraw
     init(key: String, cols: Int = 80, rows: Int = 24) { self.key = key; vt = Vt(cols: cols, rows: rows) }
@@ -49,11 +50,17 @@ final class TermStore {
     /// or only resizes it when it runs (`term.new {chat}`), and it opens full screen.
     @discardableResult
     func openChat(_ chat: String, title: String, cols: Int = 80, rows: Int = 24) async throws -> String {
+        let key = try await chatShell(chat, cols: cols, rows: rows)
+        open(key, title: title)
+        return key
+    }
+
+    /// The editor pane also uses this shell, without presenting a second terminal over the workspace.
+    func chatShell(_ chat: String, cols: Int = 80, rows: Int = 24) async throws -> String {
         guard let c = client else { throw DError(code: "OFFLINE", message: "Offline") }
         let r: DTermRead = try await c.call("term.new", ["chat": chat, "cols": cols, "rows": rows])
         let key = r.key.isEmpty ? chat : r.key
         take(r, screen(key))
-        open(key, title: title)
         return key
     }
     /// Run in terminal: the chat's shell opens with `cmd` typed at its prompt, not run (no Enter): bracketed paste when the shell asked for it,
@@ -234,13 +241,23 @@ final class TermStore {
     }
     /// The next time the full screen opens it tells the pty its size again.
     func forgetSize(_ key: String) { sent[key] = nil }
-    func stop(_ key: String) { guard let c = client else { return }; Task { _ = try? await c.call("term.stop", ["key": key], as: DEmpty.self) } }
+    func stop(_ key: String) {
+        guard let c = client, let screen = screens[key], screen.stop.begin() else { return }
+        let hub = c.usingKey
+        Task {
+            guard hub == c.usingKey else { screen.stop.finish(); return }
+            do {
+                _ = try await c.call("term.stop", ["key": key], as: DEmpty.self)
+                screen.stop.finish()
+            } catch { screen.stop.finish(hub == c.usingKey ? error.localizedDescription : "") }
+        }
+    }
 
     // MARK: lists
-    func list(project: String) async -> [DTermRow]? {
-        guard let c = client else { return nil }
+    func list(project: String) async throws -> [DTermRow] {
+        guard let c = client else { throw DError(code: "OFFLINE", message: "Offline") }
         var p: [String: Any] = [:]; if !project.isEmpty { p["project"] = project }
-        return (try? await c.call("term.list", p, as: DTermList.self))?.terms
+        return try await c.call("term.list", p, as: DTermList.self).terms
     }
     /// A new login shell (in the project's folder, or the hub's home); its key.
     func newShell(project: String, cols: Int, rows: Int) async throws -> String {

@@ -1,4 +1,5 @@
 import { ChatFeed } from "./chat-feed";
+import { isImeEvent } from "./dom";
 // One subagent's own view (hub feature `subview`; the desktop's and the phones' drill-down), opened from its row in the Background work
 // strip: its head as the row says it (state, how long, harness and model, where it runs), what it was asked, its steps oldest first (what it
 // said, each tool call with its state, what it reported, how it ended) and the hub's Stop while it works. `thread.sub {thread, key}` →
@@ -56,7 +57,47 @@ export class SubViewPane {
   private feed = new ChatFeed(this.body);
   private open: { thread: string; key: string } | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
+  private live = false;
+  private listening = false;
   private gen = 0;
+
+  private onVisibility = (): void => {
+    if (!this.open || !this.live) { this.stopPoll(); return; }
+    if (typeof document !== "undefined" && document.hidden) {
+      this.clearTimer();
+    } else {
+      void this.refresh();
+      this.armTimer();
+    }
+  };
+
+  private clearTimer(): void {
+    if (this.timer) { clearInterval(this.timer); this.timer = null; }
+  }
+
+  private armTimer(): void {
+    if (this.timer || (typeof document !== "undefined" && document.hidden)) return;
+    this.timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) { this.clearTimer(); return; }
+      void this.refresh();
+    }, 3000);
+  }
+
+  private startPoll(): void {
+    if (!this.listening && typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("visibilitychange", this.onVisibility);
+      this.listening = true;
+    }
+    this.armTimer();
+  }
+
+  private stopPoll(): void {
+    this.clearTimer();
+    if (this.listening && typeof document !== "undefined") {
+      document.removeEventListener?.("visibilitychange", this.onVisibility);
+      this.listening = false;
+    }
+  }
 
   constructor(container: HTMLElement, private fetch: (thread: string, key: string) => Promise<unknown>, private onAct: (a: { thread: string; act: string; value: string }) => Promise<void>) {
     this.el = document.createElement("section");
@@ -64,7 +105,7 @@ export class SubViewPane {
     this.el.setAttribute("data-testid", "sub-view");
     this.el.setAttribute("role", "dialog");
     container.appendChild(this.el);
-    this.el.addEventListener("keydown", (e) => { if (e.key === "Escape") this.close(); });
+    this.el.addEventListener("keydown", (e) => { if (!isImeEvent(e) && e.key === "Escape") this.close(); });
   }
 
   show(thread: string, key: string): void {
@@ -80,8 +121,9 @@ export class SubViewPane {
   close(): void {
     this.feed.disconnect();
     this.open = null;
+    this.live = false;
     this.gen++;
-    if (this.timer) { clearInterval(this.timer); this.timer = null; }
+    this.stopPoll();
     this.el.classList.add("bp-hidden");
     this.el.replaceChildren();
   }
@@ -98,8 +140,9 @@ export class SubViewPane {
     let v: SubView | null = null; let said = "";
     try { v = parseSubView(await this.fetch(at.thread, at.key)); } catch (e) { said = e instanceof Error && e.message ? trs(e.message) : ""; }
     if (gen !== this.gen) return;
-    if (v && v.live && !this.timer) this.timer = setInterval(() => { void this.refresh(); }, 3000);
-    if ((!v || !v.live) && this.timer) { clearInterval(this.timer); this.timer = null; }
+    this.live = Boolean(v && v.live);
+    if (this.live) this.startPoll();
+    else this.stopPoll();
     this.render(v, said);
   }
 

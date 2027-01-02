@@ -14,6 +14,7 @@ pub mod home;
 pub mod seam;
 pub mod clone;
 pub mod worktree;
+mod relocate;
 mod carry;
 pub mod fetch;
 pub mod merge;
@@ -50,17 +51,55 @@ pub fn start_with(hub: Arc<Hub>, seam: Option<Arc<dyn seam::Seam>>) {
     hub.register_ticker(Arc::new(merge::MergeTicker { fold: fold.clone(), seen: Default::default(), not_in: Default::default(), quiet: Default::default() }));
     // catch the fold up now, off the request path: the first command (a new thread) must not fold the whole log while the person waits
     { let (fold, hub) = (fold.clone(), hub.clone()); tokio::task::spawn_blocking(move || { let _ = fold.blocking_lock().sync(&hub.store); }); }
-    hub.register_rpc(Arc::new(Commands { fold, seam }));
+    hub.register_rpc(Arc::new(Commands { fold, seam, turns: Default::default(), giving: Default::default() }));
     clone::install(&hub);
 }
 
 pub fn now_s() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 
-struct Commands { fold: Arc<tokio::sync::Mutex<fold::Fold>>, seam: Option<Arc<dyn seam::Seam>> }
+struct Commands { fold: Arc<tokio::sync::Mutex<fold::Fold>>, seam: Option<Arc<dyn seam::Seam>>,
+    /// one command at a time for each thread, also while its agent is stopped and `fold` is free for all others
+    turns: std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// queued messages (thread, id) being given to their agent: still in the queue until their turn is logged, and no longer the person's to edit or send again
+    giving: std::sync::Mutex<std::collections::HashSet<(String, String)>> }
+/// One of `giving`, until this is dropped (the request may be, too).
+struct Giving<'a>(&'a Commands, (String, String));
+impl Drop for Giving<'_> { fn drop(&mut self) { self.0.giving.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1); } }
 
 impl Commands { fn agents(&self) -> Option<Arc<dyn seam::Seam>> { self.seam.clone().or_else(seam::current) } }
+impl Commands {
+    /// The turn of the thread a request names (`<provider>|<..>|<thread>` for an account's). Taken before `fold`, never while it is held.
+    async fn turn_of(&self, p: &Value) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let th = p["thread"].as_str().unwrap_or(""); let th = th.rsplit('|').next().unwrap_or(th); if th.is_empty() { return None }
+        let m = { let mut g = self.turns.lock().unwrap_or_else(|e| e.into_inner()); g.retain(|_, m| Arc::strong_count(m) > 1); g.entry(th.to_string()).or_default().clone() };
+        Some(m.lock_owned().await)
+    }
+}
+/// What a plan reads besides the log. Set anew each time `fold` is taken: another request has set its own meanwhile (two would share an id).
+fn ready(f: &mut fold::Fold, hub: &Arc<Hub>) {
+    f.default_agent = crate::settings::models::live().then(|| crate::settings::models::default_now(f.setting("agent.provider"), f.setting("accounts.inventory")));
+    f.chats_root = hub.cfg.home.join("chats").to_string_lossy().into_owned();
+    f.alloc = Some(hub.alloc_n(4) as usize); // p<at>-<n>, t<at>-<n+1>, g<at>-<n+3>: a number no other request shares
+}
 
 impl Commands {
+    /// The agent did not take what `queue.steer` (`taken`: the message) or `queue.resume` (`unheld`) gave it: the message never left the queue, and the hold is set
+    /// again. Returns what the person is told. Nothing starts a queue by itself when a turn ends, so what waits runs only when somebody asks again. When it is not
+    /// known whether the agent has the words the answer says so, and the message itself is in the timeline since it was sent.
+    async fn not_taken(&self, hub: &Arc<Hub>, th: &str, why: String, taken: Option<String>, unheld: bool) -> String {
+        if why == crate::agents::UNSURE {
+            // (it leaves the queue when its agent takes it, so while it is there no agent has it)
+            if let Some(msg) = &taken { let mut f = self.fold.lock().await; if f.sync(&hub.store).is_ok() && f.queue(th).iter().any(|x| x.0 == *msg) { return "The agent stopped before it was given this message. It still waits in the queue.".into() } }
+            return if taken.is_some() { "The agent stopped just as it was given this message, so it may or may not have it. It is not in the queue any more: look at the thread before you send it again." }
+                else { "The agent stopped just as it was given the waiting messages, so it may or may not have them. Look at the thread before you press Resume again." }.into()
+        }
+        if !unheld { return why }
+        let mut f = self.fold.lock().await; let at = now_s(); let hold = format!("thread.config.hold.{th}");
+        if f.sync(&hub.store).is_err() { return why }
+        if f.threads.get(th).map_or(true, |t| t.deleted) { return why }
+        if f.setting(&hold).is_empty() { let _ = hub.commit(&json!({"$":"SettingSet","key":hold,"value":"on","at":at})).await; }
+        why
+    }
     /// accounts.move_all {provider, profile, epoch, default?}: every thread of that agent onto one account (the person's bulk action, when an account ran out
     /// under many threads at once). Each thread goes through accounts.select as if the person picked it in its own menu: its session is kept per account, what
     /// the account missed is handed over, and the pick is the person's. A thread with a turn running is left as it is and named (select refuses it too);
@@ -226,13 +265,21 @@ impl RpcHandler for Commands {
                     let quote = get(format!("order.quote.{th}")).await;
                     Ctx { cancel_buy: plan::CancelBuy { src, last, quote }, ..Default::default() } }
                 else { Ctx::default() };
-            let mut f = self.fold.lock().await;
+            let moved;
+            let p = if method == "project.move" {
+                moved = match relocate::target(hub, p).await {
+                    Ok(m) => m,
+                    Err(error) => return vec![json!({"t":"reply","id":id,"ok":false,"error":error})],
+                };
+                &moved
+            } else { p };
+            let mine = self.turn_of(p).await;
             // thread.create with a creation key and a base (an Improvements send): the base must be a local branch of the project's repository, else the request is refused and no thread is made
             if method == "thread.create" && p["creationKey"].as_str().map_or(false, |k| !k.is_empty()) { if let Some(base) = p["base"].as_str().filter(|b| !b.is_empty()) {
-                let _ = f.sync(&hub.store);
-                let root = f.projects.get(p["project"].as_str().unwrap_or("")).filter(|x| !x.removed).map(|x| x.root.clone()).unwrap_or_default();
+                let root = { let mut f = self.fold.lock().await; let _ = f.sync(&hub.store); f.projects.get(p["project"].as_str().unwrap_or("")).filter(|x| !x.removed).map(|x| x.root.clone()).unwrap_or_default() };
                 if let Err(why) = check_base(&root, base).await { return vec![json!({"t":"reply","id":id,"ok":false,"error":why})] }
             } }
+            let mut f = self.fold.lock().await;
             if let Err(e) = f.sync(&hub.store) { return vec![json!({"t":"reply","id":id,"ok":false,"error":format!("{e:#}")})] }
             if let Some((th, to)) = entries_bounded {
                 let from = f.threads.get(th).map(|t| t.provider.as_str()).unwrap_or("");
@@ -301,23 +348,24 @@ impl RpcHandler for Commands {
                     restore_case_id = removed_id;
                 }
             }
-            f.default_agent = crate::settings::models::live().then(|| crate::settings::models::default_now(f.setting("agent.provider"), f.setting("accounts.inventory")));
-            f.chats_root = hub.cfg.home.join("chats").to_string_lossy().into_owned();
-            f.alloc = Some(hub.alloc_n(4) as usize); // p<at>-<n>, t<at>-<n+1>, g<at>-<n+3>: a number no other request shares
+            ready(&mut f, hub);
             if let Some(root) = create_in {
-                let pl = plan::project_create(&f, now_s(), id, p, &root, restore_case_id.as_deref());
+                let mut pl = plan::project_create(&f, now_s(), id, p, &root, restore_case_id.as_deref());
+                // /project's first message, and a clone's: owed from the commit that makes the thread (agents/first.rs)
+                if let (true, Some(th)) = (pl.reply["ok"] == true, pl.reply["thread"].as_str()) { let first = if method == "project.new" { json!({"_first":{"pre":"np-","text":p["text"],"person":true}}) } else if who.client == 0 { p.clone() } else { Value::Null };
+                    if let Some(e) = crate::agents::first::asked(&first, th, now_s()) { pl.events.push(e) } }
                 if !pl.events.is_empty() && hub.commit_many(&pl.events).await.is_err() { return vec![json!({"t":"reply","id":id,"ok":false,"error":"store write failed"})] }
                 if let Some((th, r, mode, src, op)) = pl.wt { let (pv, bd) = capture(&f, &th, &pl.events); worktree::spawn(hub.clone(), self.fold.clone(), th, r, mode, src, pv, bd, op) }
                 // #1163: every project is a git repository, its existing work committed before any agent can change it (files/snapshot.rs);
                 // in the background, so a big folder does not hold the reply (the first turn's guard makes sure of it too)
                 if method != "project.create" && !crate::copy::on() { let (root2, uh) = (root.clone(), crate::plat::dirs::home().map(std::path::PathBuf::from)); let off = crate::settings::offbranch::on(&hub.setting(crate::settings::offbranch::KEY).await.unwrap_or_default()); tokio::spawn(async move { if let Ok(e) = crate::files::snapshot::ensure_repo(&root2, uh.as_deref(), off).await { let l = e.line(); if !l.is_empty() { eprintln!("projects: {root2}: {l}") } } }); }
-                drop(f); // the first message goes to the agents module, which must not wait on this lock
+                drop(f); drop(mine); // the first message goes to the agents module, which must not wait on this lock
                 // /project's first message: the new project's first thread starts with it, as a page's Send does (its failure is the reply's)
                 let first = p["text"].as_str().map(str::trim).unwrap_or("");
                 if method == "project.new" && !first.is_empty() && pl.reply["ok"] == true { if let Some(th) = pl.reply["thread"].as_str() {
-                    let msg = format!("np-{}", th.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect::<String>());
+                    let msg = crate::agents::first::first_id("np-", th);
                     let r = match hub.rpc_for("turn.start") { Some(h) => h.call(hub, who, &json!(0), "turn.start", &json!({"thread": th, "text": first, "msg": msg})).await.into_iter().next().unwrap_or(Value::Null), None => json!({"ok": false, "error": "no agent module is running"}) };
-                    if r["ok"] != true {
+                    if r["ok"] != true { crate::agents::first::drop_words(hub, th, &msg).await;
                         if r["errorCode"].as_str().is_some_and(|c| c == crate::settings::provider_notice::SEND_GUARD_CODE || c == crate::settings::provider_notice::SEND_GUARD_REMOTE_CODE) {
                             let mut x = json!({"t":"reply","id":id,"ok":false,"error":r["error"].as_str().unwrap_or(crate::settings::provider_notice::SEND_GUARD_ERROR),"errorCode":r["errorCode"],"thread":th});
                             if let Some(m) = r.get("machine") { x["machine"] = m.clone(); }
@@ -328,28 +376,101 @@ impl RpcHandler for Commands {
                 } }
                 return vec![pl.reply];
             }
+            if method.starts_with("queue.") {
+                let row = (p["thread"].as_str().unwrap_or("").to_string(), p["msg"].as_str().unwrap_or("").to_string());
+                if self.giving.lock().unwrap_or_else(|e| e.into_inner()).contains(&row) { return vec![json!({"t":"reply","id":id,"ok":false,"error":plan::NOT_WAITING})] }
+            }
+            if method == "project.move" {
+                if let Err(error) = relocate::validate(&f,p) { return vec![json!({"t":"reply","id":id,"ok":false,"error":error})] }
+            }
             let Some(mut pl) = plan(&f, now_s(), id, method, p, &cx) else { return vec![json!({"t":"reply","id":id,"ok":false,"error":"unknown method"})] };
+            if method == "project.move" && pl.reply["ok"] == true && p["accepted"].is_object() {
+                pl.events.push(p["accepted"].clone());
+            }
+            if method == "thread.create" && who.client == 0 { if let Some(e) = pl.reply["thread"].as_str().filter(|_| !pl.events.is_empty()).and_then(|th| crate::agents::first::asked(p, th, now_s())) { pl.events.push(e) }
+                if let (Some(n), Some(th)) = (p["_move"].as_str(), pl.reply["thread"].as_str().filter(|_| !pl.events.is_empty())) { pl.events.push(crate::net::threadmove::made_ev(n, th, p["project"].as_str().unwrap_or(""))) } } // the hub's own (/give to a project)
             // Retire.archive: a running turn is interrupted first (the stop logged as Stop logs it), then AgentStop every time so an idle
             // process goes too; the agents module owns both (`agents.stop` when it registers one)
             if let Some(th) = pl.stop.clone() {
                 let running = f.threads.get(&th).map_or(false, |t| t.turn == "running");
                 if let Some(s) = self.agents() {
-                    if running { s.interrupt(&th).await }
-                    s.stop(&th).await;
+                    drop(f); // an agent may take long to stop: only this thread's own requests wait for it (`mine`)
+                    // `_turn`: the driver moves the thread for the turn it stopped (settings/driver.rs `apply`), and not once a message has begun another
+                    if let Some(turn) = p["_turn"].as_u64().filter(|_| who.client == 0) {
+                        if running || !s.stop_turn(&th, turn).await { return vec![json!({"t":"reply","id":id,"ok":false,"error":crate::agents::OVERTAKEN})] }
+                    } else {
+                        if running { s.interrupt(&th).await }
+                        s.stop(&th).await;
+                    }
                     // Stop also retires pending cards on an otherwise idle thread.
                     // Re-read them before planning deletion to avoid a second close.
+                    f = self.fold.lock().await;
                     if let Err(e) = f.sync(&hub.store) { return vec![json!({"t":"reply","id":id,"ok":false,"error":format!("{e:#}")})] }
+                    ready(&mut f, hub);
                     if let Some(again) = plan(&f, now_s(), id, method, p, &cx) { pl = again }
                 }
             }
+            // Remove project: its agents stop first; other requests go on meanwhile
+            if method == "project.remove" { if let Some(s) = self.agents() {
+                let pid = p["project"].as_str().unwrap_or("");
+                if f.projects.get(pid).is_some_and(|x| !x.removed) {
+                    drop(f); s.project_stop(pid).await; f = self.fold.lock().await;
+                    if let Err(e) = f.sync(&hub.store) { return vec![json!({"t":"reply","id":id,"ok":false,"error":format!("{e:#}")})] }
+                }
+            } }
+            let mut clear = Vec::new();
+            for event in &pl.events {
+                let Some(owner) = event["id"].as_str() else { continue };
+                let key = match event["$"].as_str() {
+                    Some("ThreadDeleted") => {
+                        let link = format!("git.link.{owner}");
+                        if hub.setting(&link).await.is_some_and(|s| !s.is_empty()) {
+                            clear.push(crate::files::history_guard::setting(&link, ""));
+                        }
+                        format!("git.confirm.{owner}")
+                    },
+                    Some("ProjectRemoved") => crate::files::history_guard::history(owner),
+                    _ => continue,
+                };
+                if hub.setting(&key).await.is_some_and(|s| !s.is_empty()) {
+                    clear.push(crate::files::history_guard::setting(&key, ""));
+                }
+            }
+            pl.events.extend(clear);
+            // a queued message leaves the queue in the commit in which its agent takes it: on a full disk, or when the hub ends in between, it would be in neither
+            let (mut with, mut giving) = (vec![], None);
+            if method == "queue.steer" && pl.act.is_some() {
+                with = std::mem::take(&mut pl.events); let row = (p["thread"].as_str().unwrap_or("").to_string(), p["msg"].as_str().unwrap_or("").to_string());
+                self.giving.lock().unwrap_or_else(|e| e.into_inner()).insert(row.clone()); giving = Some(Giving(self, row));
+            }
+            // a tighter mode: the running turn is told once it is saved, and the thread says what came of it (plan mode waits for the next turn)
+            let mode = if method == "thread.modes" && p["runtime"].is_string() && pl.events[0]["interaction"] != "plan" { pl.events.iter().position(|e| e["kind"] == "mode").map(|i| pl.events.remove(i)) } else { None };
+            // a looser one waits for the next turn, without a word, unless this turn was made tighter: the agent's side knows
+            let looser = method == "thread.modes" && mode.is_none() && !pl.events.iter().any(|e| e["kind"] == "mode") && p["thread"].as_str().and_then(|t| f.threads.get(t)).is_some_and(|t| t.turn == "running" && plan::freedom(pl.events[0]["runtime"].as_str().unwrap_or("")) > plan::freedom(&t.runtime));
             let tc = std::time::Instant::now();
-            if !pl.events.is_empty() && hub.commit_many(&pl.events).await.is_err() { return vec![json!({"t":"reply","id":id,"ok":false,"error":"store write failed"})] }
+            if !pl.events.is_empty() && hub.commit_many(&pl.events).await.is_err() {
+                if method == "project.remove" { drop(f); if let Some(s) = self.agents() { s.project_end(p["project"].as_str().unwrap_or("")).await } } // it is still there, and works again
+                return vec![json!({"t":"reply","id":id,"ok":false,"error":"store write failed"})]
+            }
             if tc.elapsed() > std::time::Duration::from_secs(2) { eprintln!("commands: {method}: its commit took {} ms", tc.elapsed().as_millis()); }
             // BotFx gone (thread.delete): the thread's browser page closes (the term lane's `browser.close`; no events)
+            // the message `queue.steer` gives its agent, and the hold `queue.resume` cleared: that is set again when the agent does not take them
+            let taken = (method == "queue.steer" && pl.act.is_some()).then(|| p["msg"].as_str().unwrap_or("").to_string());
+            let unheld = method == "queue.resume" && !pl.events.is_empty();
             let wtc = pl.wt.clone().map(|(th, root, mode, src, op)| { let (pv, bd) = capture(&f, &th, &pl.events); (th, root, mode, src, pv, bd, op) });
-            drop(f); // what follows may wait on an agent or a helper: the next command must not wait with it
+            drop(f); drop(mine); // what follows may wait on an agent or a helper: the next command must not wait with it
+            if method == "project.move" { relocate::repair(hub,p,&pl.events,&mut pl.reply).await; }
+            if let Some(note) = mode {
+                let told = match self.agents() { Some(s) => s.tighten(p["thread"].as_str().unwrap_or(""), pl.events[0]["runtime"].as_str().unwrap_or("")).await, None => false };
+                if !told { let _ = hub.commit(&note).await; }
+            } else if looser { if let Some(s) = self.agents() { s.tighten(p["thread"].as_str().unwrap_or(""), pl.events[0]["runtime"].as_str().unwrap_or("")).await; } }
             // Settle: the log says settled first, then whatever the thread owns stops (a report that arrives meanwhile finds it settled)
-            if method == "thread.settle" { if let Some(s) = self.agents() { s.settle_work(p["thread"].as_str().unwrap_or("")).await } }
+            // Archive is Settle under its old name. Delete the same, but the threads it launched go on
+            if let ("thread.settle" | "thread.archive" | "thread.delete", Some(s)) = (method, self.agents()) {
+                let th = p["thread"].as_str().unwrap_or(""); if method == "thread.delete" { s.delete_work(th).await } else { s.settle_work(th).await }
+            }
+            if method == "project.remove" { if let Some(s) = self.agents() { s.project_end(p["project"].as_str().unwrap_or("")).await } }
+            if method == "thread.delete" { if let Some(t) = crate::term::get(hub) { t.close_thread(p["thread"].as_str().unwrap_or("")).await } }
             // BotFx gone (thread.delete): the page closes after the reply, in a task (a slow helper must not hold anything)
             if method == "thread.delete" { if let Some(h) = hub.rpc_for("browser.close") { let (hub, th) = (hub.clone(), p["thread"].as_str().unwrap_or("").to_string()); tokio::spawn(async move { let _ = h.call(&hub, &Caller { gen: String::new(), client: 0 }, &json!(0), "browser.close", &json!({"thread": th})).await; }); } }
             // BotFx scratch (an out, so after the changes): the folder exists before the reply, and before anything runs in it
@@ -368,7 +489,9 @@ impl RpcHandler for Commands {
                     return vec![x]
                 }
             } else if let Some((kind, th, text)) = pl.act.clone() {
-                if let Some(s) = self.agents() { match kind { "steer" => s.steer(&th, &text).await, "start_one" => s.start_one(&th, &text).await, _ => s.start_queued(&th, &text).await } }
+                let r = match self.agents() { Some(s) => match kind { "steer" => s.steer(&th, &text, with).await, "start_one" => s.start_one(&th, &text, with).await, _ => s.start_queued(&th, &text).await }, None => Err("no agent module is running".into()) };
+                drop(giving);
+                if let Err(why) = r { return vec![json!({"t":"reply","id":id,"ok":false,"error":self.not_taken(hub, &th, why, taken, unheld).await})] }
             }
             vec![pl.reply]
         })

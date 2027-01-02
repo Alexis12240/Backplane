@@ -58,6 +58,7 @@ pub fn md(run: &Value, notes: &str) -> String {
     let fs: Vec<&Value> = run["findings"].as_array().into_iter().flatten().collect();
     let mut s = format!("# Design review\n\n{} · scope {} · {} must change, {} should, {} notes\n", run["verdict"].as_str().unwrap_or(""), run["scope"].as_str().unwrap_or(""), run["counts"]["error"], run["counts"]["warning"], run["counts"]["info"]);
     { let n = drc_note(run); if !n.is_empty() { s.push_str(&format!("\nDRC: {n}.\n")) } }
+    for n in run["not_run"].as_array().into_iter().flatten().filter_map(Value::as_str) { s.push_str(&format!("\n{n}.\n")) }
     { let n = parts_line(run); if !n.is_empty() { s.push_str(&format!("\n{n}\n")) } }
     if let Some(g) = run.get("gerber_iso").filter(|v| v.is_object()) {
         let verdict = g["verdict"].as_str().unwrap_or("");
@@ -96,9 +97,9 @@ pub fn md(run: &Value, notes: &str) -> String {
 
 /// Everything a run reads that is not the hub's: the project's files.
 fn read_files(root: &Path) -> (Vec<(String, String)>, String, String) {
-    let files: Vec<(String, String)> = crate::settings::fab::find_fab(root).into_iter().map(|p| { let t = std::fs::read_to_string(root.join(&p)).unwrap_or_default(); (p, t) }).collect();
+    let files: Vec<(String, String)> = crate::settings::fab::find_fab(root).into_iter().map(|p| { let t = crate::plat::read_text(root.join(&p)).unwrap_or_default(); (p, t) }).collect();
     let f = crate::files::kicad::project::read(&root.to_string_lossy());
-    (files, std::fs::read_to_string(&f.pcb).unwrap_or_default(), f.pcb)
+    (files, crate::plat::read_text(&f.pcb).unwrap_or_default(), f.pcb)
 }
 /// Findings that name a symbol by reference (the BOM's) get its KIID and sheet path from the schematic, so they show as markers on it.
 fn place_symbols(fs: &mut [Finding], root: &str) {
@@ -111,29 +112,47 @@ fn place_symbols(fs: &mut [Finding], root: &str) {
         if let Some((u, s)) = at.get(&a.reference) { a.uuid = u.clone(); if a.sheet.is_empty() { a.sheet = s.clone() } }
     }
 }
-/// The newest output set in mfg/ (a folder with Gerbers), its files and drill texts, and its placement file.
-pub fn newest_outputs(root: &Path) -> (Option<checks::Outputs>, Option<(String, String)>) {
-    let mut dirs: Vec<(std::time::SystemTime, PathBuf)> = vec![];
-    fn walk(d: &Path, depth: usize, out: &mut Vec<(std::time::SystemTime, PathBuf)>) {
-        let Ok(rd) = std::fs::read_dir(d) else { return };
-        let mut gerb = false;
-        for e in rd.flatten() { let p = e.path(); if p.is_dir() && depth < 3 { walk(&p, depth + 1, out) } else if p.extension().map_or(false, |x| { let x = x.to_string_lossy().to_ascii_lowercase(); x == "gtl" || x == "gbr" || x == "gbl" }) { gerb = true } }
-        if gerb { if let Ok(m) = std::fs::metadata(d).and_then(|m| m.modified()) { out.push((m, d.to_path_buf())) } }
+/// Select the target board’s own mfg/ outputs first, then its exports
+/// under the project mfg/. Recency only breaks ties within a location.
+fn newest_outputs_for(root: &Path, pcb: Option<&str>) -> (Option<checks::Outputs>, Option<(String, String)>) {
+    use crate::files::kicad::gerber::names::{BoardIndex, canon_in};
+    let Ok(bound) = crate::plat::fs::canonicalize(root) else { return (None, None) };
+    let target = pcb.and_then(|p| canon_in(Path::new(p), &bound));
+    if pcb.is_some() && target.is_none() { return (None, None) }
+    let mut dirs = vec![];
+    fn walk(d: &Path, bound: &Path, depth: usize, out: &mut Vec<(std::time::SystemTime, PathBuf)>) {
+        let Some(dir) = canon_in(d, bound) else { return };
+        let Ok(rd) = std::fs::read_dir(&dir) else { return };
+        let mut newest = None;
+        for e in rd.flatten() {
+            let Ok(kind) = e.file_type() else { continue };
+            if kind.is_dir() && depth > 0 { walk(&e.path(), bound, depth - 1, out) }
+            if kind.is_file() && e.path().extension().is_some_and(|x| matches!(x.to_string_lossy().to_ascii_lowercase().as_str(), "gtl" | "gbr" | "gbl")) {
+                newest = newest.max(e.metadata().and_then(|m| m.modified()).ok());
+            }
+        }
+        if let Some(t) = newest { out.push((t, dir)) }
     }
-    walk(&root.join("mfg"), 0, &mut dirs);
-    dirs.sort_by(|a, b| b.0.cmp(&a.0));
-    let Some((_, d)) = dirs.into_iter().next() else { return (None, None) };
-    let rel = |p: &Path| p.strip_prefix(root).unwrap_or(p).to_string_lossy().into_owned();
+    let local = target.as_deref().and_then(Path::parent).filter(|d| *d != bound);
+    if let Some(dir) = local { walk(&dir.join("mfg"), &bound, 3, &mut dirs); }
+    walk(&bound.join("mfg"), &bound, 3, &mut dirs);
+    let mut index = BoardIndex::default();
+    let chosen = dirs.into_iter()
+        .filter(|(_, d)| target.as_ref().is_none_or(|p| index.resolve(d, Some(&bound)).as_ref() == Some(p)))
+        .max_by_key(|(time, d)| (local.is_some_and(|dir| d.starts_with(dir)), *time, d.clone()));
+    let Some((_, d)) = chosen else { return (None, None) };
+    let rel = |p: &Path| p.strip_prefix(&bound).unwrap_or(p).to_string_lossy().replace('\\', "/");
     let names: Vec<String> = std::fs::read_dir(&d).map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
-    let drills = names.iter().filter(|n| n.ends_with(".drl") || n.ends_with(".xln")).map(|n| (n.clone(), std::fs::read_to_string(d.join(n)).unwrap_or_default())).collect();
+    let drills = names.iter().filter(|n| n.ends_with(".drl") || n.ends_with(".xln")).map(|n| (n.clone(), crate::plat::read_text(d.join(n)).unwrap_or_default())).collect();
     // the placement file: beside the Gerbers or one folder up (a CPL or -pos/-top-pos csv)
     let pos = [d.clone(), d.parent().map(Path::to_path_buf).unwrap_or_default()].iter().find_map(|dd| std::fs::read_dir(dd).ok()?.flatten().map(|e| e.path()).find(|p| { let n = p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default(); n.ends_with(".csv") && (n.contains("cpl") || n.contains("pos")) }))
-        .and_then(|p| Some((rel(&p), std::fs::read_to_string(&p).ok()?)));
+        .and_then(|p| Some((rel(&p), crate::plat::read_text(&p).ok()?)));
     (Some(checks::Outputs { dir: rel(&d), files: names, layers: fresh::layers_in(&d), drills }), pos)
 }
 
 /// The deterministic checkers that read only files (no kicad-cli): fab, bom, outputs, assembly, mech. `bom_lines` is the published BOM.
-fn run_files(home: &Path, root: &Path, bom_lines: &[Value], for_order: bool) -> (Vec<Finding>, Vec<String>) {
+/// `server`: the order server, asked only for an order that wants an option it learned later ("": there is none to ask).
+fn run_files(home: &Path, root: &Path, bom_lines: &[Value], for_order: bool, server: &str) -> (Vec<Finding>, Vec<String>) {
     let (fab_files, pcb, pcb_path) = read_files(root);
     let mut out: Vec<Finding> = vec![]; let mut skipped: Vec<String> = vec![];
     let c = fab::choice(root);
@@ -141,10 +160,24 @@ fn run_files(home: &Path, root: &Path, bom_lines: &[Value], for_order: bool) -> 
     // Check every part before export, even when there is no board or fab profile.
     // Use the same contract as order_quote, which checks the exported manifest.
     if for_order {
+        let mut offered = None;
         for (path, part) in &parsed {
             if part["order"] == false { continue }
             let kind = part["kind"].as_str().unwrap_or_default();
-            let bad = crate::settings::order::unknown_fab_options(kind, &part["options"]);
+            let mut bad = crate::settings::order::unknown_fab_options(kind, &part["options"]);
+            let later = crate::settings::order::later_options(kind, &part["options"]);
+            if !later.is_empty() {
+                match offered.get_or_insert_with(|| crate::settings::order::offered(home, server)) {
+                    Ok(has) => bad.extend(later.iter().filter(|k| !has.iter().any(|h| h == *k)).map(|k| k.to_string())),
+                    Err(why) => out.push(checks::finding(
+                        "fab", "error", "fab_order_options_unknown",
+                        format!("{path}: the order server could not be asked whether it takes these {kind} options: {}", later.join(", ")),
+                        format!("{why}."),
+                        vec![checks::file_anchor(path)],
+                        "Run the order review again once the order server answers. Keep the requirement.",
+                    )),
+                }
+            }
             if bad.is_empty() { continue }
             out.push(checks::finding(
                 "fab", "error", "fab_order_options",
@@ -162,7 +195,7 @@ fn run_files(home: &Path, root: &Path, bom_lines: &[Value], for_order: bool) -> 
             if let Some((dru, plan)) = fab::drc_plan(root, &p, &c) { let rel = dru.strip_prefix(root).unwrap_or(&dru).to_string_lossy().into_owned(); out.extend(checks::drc_section(&plan, &std::fs::read_to_string(&dru).unwrap_or_default(), &rel)) }
             match board_fab { Some((path, j)) => out.extend(checks::fab_checks(&p, &c, j, path, &u)), None => skipped.push("Fab options and board size: the board has no fab file (<name>.fab.json) to check".into()) }
             let sel = fab::model::select(&p, &c.kind, &c.opts());
-            let (o, pos) = newest_outputs(root);
+            let (o, pos) = newest_outputs_for(root, Some(&pcb_path));
             out.extend(checks::outputs(o.as_ref(), u.copper_layers, &sel));
             let assembled = c.kind == "pcb" && board_fab.map_or(false, |(_, j)| j["options"]["assemble"] != false);
             out.extend(checks::assembly(&u, pos.as_ref().map(|(n, t)| (n.as_str(), t.as_str())), assembled));
@@ -197,9 +230,13 @@ fn is_board(j: &Value) -> bool { fab::model::KINDS.contains(&j["kind"].as_str().
 /// them out of date. What could not be compared is said; before an order (`order`) it is a finding, since nobody knows then how old the
 /// files are.
 pub async fn outputs_fresh(hub: &Arc<Hub>, root: &Path, order: bool) -> (Vec<Finding>, Vec<String>) {
-    let (o, _) = { let r = root.to_path_buf(); tokio::task::spawn_blocking(move || newest_outputs(&r)).await.unwrap_or((None, None)) };
-    let Some(o) = o else { return (vec![], vec![]) };
     let pcb = crate::files::kicad::project::read(&root.to_string_lossy()).pcb;
+    let (o, _) = {
+        let r = root.to_path_buf();
+        let p = (!pcb.is_empty()).then(|| pcb.clone());
+        tokio::task::spawn_blocking(move || newest_outputs_for(&r, p.as_deref())).await.unwrap_or((None, None))
+    };
+    let Some(o) = o else { return (vec![], vec![]) };
     if pcb.is_empty() { return (vec![], vec!["Outputs against the board: no KiCad board to export from".into()]) }
     let cli = crate::files::kicad::ipc::runtime(hub).await.cli;
     let r = if cli.is_empty() { Err("there is no kicad-cli to export with".into()) } else {
@@ -223,7 +260,8 @@ fn outputs_said(dir: &str, r: Result<fresh::Found, String>, order: bool) -> (Vec
 }
 /// The set in `kept` against the board, each export made in `tmp`.
 fn against_board(cli: &str, pcb: &str, tmp: &Path, kept: &Path) -> Result<fresh::Found, String> {
-    let board = std::fs::read_to_string(pcb).map_err(|e| e.to_string())?;
+    if let Some(why) = crate::files::kicad::deeplayers::args_refused(cli, &[pcb]) { return Err(why) }
+    let board = crate::plat::read_text(pcb).map_err(|e| e.to_string())?;
     let r = fresh::compare(&board, &fresh::read(kept), |args| {
         let _ = std::fs::remove_dir_all(tmp); std::fs::create_dir_all(tmp).map_err(|e| e.to_string())?;
         // (a folder for kicad-cli's drill export ends in a separator)
@@ -327,6 +365,7 @@ fn why_not(s: &Value, waited: u64) -> String {
     let long = if waited % 60 == 0 { format!("{} minutes", waited / 60) } else { format!("{waited} seconds") };
     let reason = s["reason"].as_str().unwrap_or("").trim();
     match s["state"].as_str().unwrap_or("") {
+        "deferred" if reason.starts_with(fd::LOW_MEMORY) => reason[fd::LOW_MEMORY.len()..].trim().trim_start_matches('(').trim_end_matches(')').into(),
         "failed" => if reason.is_empty() { "it failed".into() } else { reason.into() },
         "deferred" => format!("it was put off for {long} ({reason})"),
         "running" => format!("it had not ended after {long}"),
@@ -335,6 +374,17 @@ fn why_not(s: &Value, waited: u64) -> String {
         _ => "the files were saved again before it ended".into(),
     }
 }
+/// Whether a check that is no check of the saved files yet is worth waiting for. One put off for memory is not, once it was asked for: what
+/// is free seldom changes within minutes on a computer that small. `beside`: a check of this project ran at this look or the one before; what
+/// it held may be free now, so the other is looked at again.
+fn worth_waiting(sum: &Value, beside: bool) -> bool {
+    ["drc", "erc"].iter().map(|k| &sum[*k]).any(|s| {
+        let short = s["state"] == "deferred" && s["asked"] == true && s["reason"].as_str().unwrap_or("").starts_with(fd::LOW_MEMORY);
+        !s.is_null() && !of_saved(s) && (s["asked"] == true || s["state"] == "running" || s["state"] == "deferred") && (beside || !short)
+    })
+}
+/// A run in which DRC or ERC did not run is never "ok", whatever else it found.
+fn verdict_of_unrun(v: &mut Value) { if v["not_run"].as_array().is_some_and(|a| !a.is_empty()) { v["verdict"] = json!("issues") } }
 struct Checked { findings: Vec<Finding>, skipped: Vec<String>, not_run: Vec<String>, rev: Value }
 /// The project's E-side DRC and ERC: their findings when they are of the files on disk now (`watch_now`, not the loop's last look), run by
 /// kicad-cli on the saved files when they are not, and waited for (`wait_secs`). With them each one's revision, null for what did not run,
@@ -355,14 +405,15 @@ async fn drc_erc(hub: &Arc<Hub>, pro: &str) -> Checked {
     let waited = wait_secs();
     if each(&sum, &|s| !of_saved(s)) {
         let _ = cr::request(hub, "kicad.checks.run", &json!({"project": pro, "saved": true})).await;
-        let end = std::time::Instant::now() + Duration::from_secs(waited);
+        let end = std::time::Instant::now() + Duration::from_secs(waited); let mut ran = false;
         // until each has run or failed: one asked for is waited on however long the loop takes to start it
         while std::time::Instant::now() < end {
             tokio::time::sleep(Duration::from_secs(2)).await;
             if let Ok(v) = cr::watch_now(hub, pro).await { if !v.is_null() { sum = v } }
             // a save took the place of the run asked for, and the one after it waits as a background run does: this one is asked for too
             if each(&sum, &|s| s["state"] == "deferred" && s["asked"] != true) { let _ = cr::request(hub, "kicad.checks.run", &json!({"project": pro, "saved": true})).await; }
-            if !each(&sum, &|s| !of_saved(s)) || !each(&sum, &|s| s["asked"] == true || s["state"] == "running" || s["state"] == "deferred") { break }
+            let runs = each(&sum, &|s| s["state"] == "running");
+            if !worth_waiting(&sum, runs || std::mem::replace(&mut ran, runs)) { break }
         }
     }
     for k in ["drc", "erc"] {
@@ -385,18 +436,22 @@ async fn drc_erc(hub: &Arc<Hub>, pro: &str) -> Checked {
 /// in addition to copper/polarity/drill faults); otherwise checks copper against the Gerbers' own X2 net attributes.
 pub async fn outputs_iso(hub: &Arc<Hub>, root: &Path, use_schematic: bool) -> (Vec<Finding>, Vec<String>, Option<Value>) {
     use crate::files::kicad::gerber::{self, iso_verify};
+    let proj = crate::files::kicad::project::read(&root.to_string_lossy());
     let set_dir = {
         let r = root.to_path_buf();
+        let pcb = (!proj.pcb.is_empty()).then(|| proj.pcb.clone());
         tokio::task::spawn_blocking(move || {
-            let (o, _) = newest_outputs(&r);
-            o.map(|o| r.join(o.dir)).or_else(|| gerber::default_set(&r))
+            let (o, _) = newest_outputs_for(&r, pcb.as_deref());
+            let canon_pcb = pcb.as_deref().and_then(|p| crate::plat::fs::canonicalize(Path::new(p)).ok());
+            o.map(|o| r.join(o.dir))
+                .or_else(|| gerber::default_set(&r).filter(|d| pcb.is_none() || (canon_pcb.is_some() && gerber::names::board_of_in(d, Some(&r)) == canon_pcb)))
         }).await.unwrap_or(None)
     };
     let Some(set_dir) = set_dir else { return (vec![], vec![], None) };
     let set_rel = set_dir.strip_prefix(root).unwrap_or(&set_dir).to_string_lossy().replace('\\', "/");
     let mut skipped: Vec<String> = vec![];
     let mut sch_net: Option<(iso_verify::Netlist, &'static str)> = None;
-    let sch_path = crate::files::kicad::project::read(&root.to_string_lossy()).sch;
+    let sch_path = proj.sch;
     if use_schematic && !sch_path.is_empty() {
         match crate::files::kicad::checkrun::export_netlist(hub, &sch_path).await {
             Ok(tmp_net) => {
@@ -554,10 +609,10 @@ pub async fn run(hub: &Arc<Hub>, root: &Path, scope: &str) -> Result<Value, Stri
     let v = tokio::task::spawn_blocking(move || -> Result<Value, String> {
         let mut v = run_json(crate::agents::now_s(), &scope2, if same { &fp } else { "" }, &rev, &fs, &skipped, crate::hub::now_ms() - t0);
         if let Some(iso) = iso_json { v["gerber_iso"] = iso; }
-        if let Some(n) = not_run { v["not_run"] = json!(n) }
+        if let Some(n) = not_run { v["not_run"] = json!(n); verdict_of_unrun(&mut v) }
         if let Some(p) = parts { v["parts"] = p }
         // the agent-judged section stays while the design is the one it judged
-        if let Some(old) = std::fs::read_to_string(r.join(FILE)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) { if old["judged"]["fingerprint"] == json!(fp) { v["judged"] = old["judged"].clone() } }
+        if let Some(old) = crate::plat::read_text(r.join(FILE)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) { if old["judged"]["fingerprint"] == json!(fp) { v["judged"] = old["judged"].clone() } }
         keep(&r, &v)?;
         Ok(v)
     }).await.map_err(|_| "the review failed".to_string())??;
@@ -621,6 +676,7 @@ fn with_bom(run: &Value, (bom, said): (Vec<Finding>, Vec<String>), open: Option<
     let mut skipped: Vec<String> = was[..i].to_vec(); skipped.extend(said); skipped.extend(was[i..].iter().filter(|s| !s.starts_with("BOM")).cloned());
     let new = run_json(at, "", "", &Value::Null, &fs, &skipped, 0);
     let mut v = run.clone(); for k in ["at", "counts", "by_source", "verdict", "findings", "skipped"] { v[k] = new[k].clone() }
+    verdict_of_unrun(&mut v);
     match open { Some(p) => v["parts"] = p, None => { if let Some(o) = v.as_object_mut() { o.remove("parts"); } } }
     v
 }
@@ -632,7 +688,9 @@ async fn gather(hub: &Arc<Hub>, root: &Path, pro: &str, scope: &str, from: Insta
     let files = async {
         let (lines, open) = if pro.is_empty() { (vec![], None) } else { bom_lines(hub, pro, (!save).then_some(PartsWait { from, done })).await };
         let (home, r) = (hub.cfg.home.clone(), root.to_path_buf());
-        tokio::task::spawn_blocking(move || (run_files(&home, &r, &lines, for_order), open.filter(|_| may_be_assembled(&r)))).await.map_err(|_| "the review failed".to_string())
+        let server = if !for_order || hub.setting("order.enabled").await.as_deref() == Some("off") { String::new() }
+            else { crate::settings::fab::server_of(&hub.setting("order.server").await.unwrap_or_default()) };
+        tokio::task::spawn_blocking(move || (run_files(&home, &r, &lines, for_order, &server), open.filter(|_| may_be_assembled(&r)))).await.map_err(|_| "the review failed".to_string())
     };
     if save {
         let ((mut fs, mut skipped), _) = files.await?;
@@ -694,12 +752,12 @@ pub async fn publish_checks(hub: &Arc<Hub>, pro: &str, run: &Value) {
 pub fn info_key(pro: &str) -> String { format!("review.{}", crate::files::kicad::kserve::digest(pro)) }
 /// The last run kept in the project, whatever design it was of: its summary (no findings).
 pub fn last(root: &Path) -> Value {
-    let Some(v) = std::fs::read_to_string(root.join(FILE)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return Value::Null };
-    json!({"at": v["at"], "scope": v["scope"], "verdict": v["verdict"], "counts": v["counts"], "by_source": v["by_source"], "skipped": v["skipped"], "took_ms": v["took_ms"], "parts_line": parts_line(&v)})
+    let Some(v) = crate::plat::read_text(root.join(FILE)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return Value::Null };
+    json!({"at": v["at"], "scope": v["scope"], "verdict": v["verdict"], "counts": v["counts"], "by_source": v["by_source"], "skipped": v["skipped"], "not_run": v["not_run"], "took_ms": v["took_ms"], "parts_line": parts_line(&v)})
 }
 /// Only an order review checks the quote options. A newer save or full run cannot stand in for it.
 fn kept_order(root: &Path, fingerprint: &str) -> Option<Value> {
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(root.join(FILE)).ok()?).ok()?;
+    let v: Value = serde_json::from_str(&crate::plat::read_text(root.join(FILE)).ok()?).ok()?;
     (v["scope"] == "order" && v["fingerprint"].as_str()? == fingerprint).then_some(v)
 }
 /// The kept order review, when it is of the design as it is now: by its fingerprint, and by the files its DRC and ERC ran on. A run kept
@@ -730,7 +788,7 @@ pub async fn judged_evidence(root: &Path) -> Result<Value, String> {
         let sheets = crate::files::kicad::bompanel::read_sheets(&sch);
         let texts: Vec<String> = sheets.iter().map(|s| String::from_utf8_lossy(&s.text).into_owned()).collect();
         let parts = crate::files::kicad::bom::parts(&crate::files::kicad::bompanel::project_name(&f.pro), &sheets);
-        let pcb = std::fs::read_to_string(&f.pcb).unwrap_or_default();
+        let pcb = crate::plat::read_text(&f.pcb).unwrap_or_default();
         let (ev, more) = judged::evidence(&parts, &texts, &pcb, 24);
         Ok(json!({"scope": "judged", "parts": ev, "more": more, "how": judged::HOW, "answer_with": "design_review_judged {findings: [{reference, pin?, severity, title, detail, page, confidence, fix?}], checked: [references], unchecked: [references]}"}))
     }).await.map_err(|_| "failed".to_string())?
@@ -744,7 +802,7 @@ pub async fn judged_record(hub: &Arc<Hub>, root: &Path, a: &Value) -> Result<Val
     let (r, fs2, c2, u2) = (root.to_path_buf(), fs.clone(), checked.clone(), unchecked.clone());
     let v = tokio::task::spawn_blocking(move || -> Result<Value, String> {
         let fp = crate::settings::order::fingerprint(&r);
-        let mut v = std::fs::read_to_string(r.join(FILE)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(json!({"findings": [], "skipped": [], "counts": {}, "verdict": "ok"}));
+        let mut v = crate::plat::read_text(r.join(FILE)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(json!({"findings": [], "skipped": [], "counts": {}, "verdict": "ok"}));
         v["judged"] = json!({"at": crate::agents::now_s(), "fingerprint": fp, "findings": fs2.iter().map(fd::to_json).collect::<Vec<_>>(), "checked": c2, "unchecked": u2, "counts": fd::counts(&fs2).to_json()});
         std::fs::create_dir_all(r.join(".backplane")).map_err(|e| e.to_string())?;
         std::fs::write(r.join(FILE), serde_json::to_string(&v).unwrap_or_default() + "\n").map_err(|e| e.to_string())?;
@@ -785,7 +843,7 @@ pub fn judged_def() -> Value {
             "checked": {"type": "array", "items": {"type": "string"}, "description": "the references you checked"}, "unchecked": {"type": "array", "items": {"type": "string"}, "description": "the references you could not check (no datasheet)"}}, "required": ["findings", "checked"]}})
 }
 pub fn tool_def() -> Value {
-    json!({"name": TOOL, "description": "Run Backplane's design review of this project: deterministic checks, each finding with its severity (must change, should, note), where it is (references, nets, files) and how to fix it. Sources: drc and erc (KiCad's, waited for fresh), fab (the project's fab limits DRC rules cannot say: options, board size, the narrowest track and smallest via against the free and costs-more limits, and whether the DRC rules hold the fab's section), bom (MPNs; stock and lifecycle where the BOM has them), outputs (Gerbers and drill files in mfg/: layers, outline, drill sizes, plus exact integer-nanometre Gerber-to-netlist short/open isomorphism verification), assembly (sides, fiducials, the placement file), mech (fab files' own DFM results). It writes .backplane/review.md and keeps the run; order_review record then takes its verdict and must-changes. scope: full (default) or order (also checks each ordered part’s options against the quote catalog), or save (file checks only, quick); judged hands you the parts to check against their datasheets (symbol pins, footprint pads and pitch) with how to answer (design_review_judged): run it on request and before an order.",
+    json!({"name": TOOL, "description": "Run Backplane's design review of this project: deterministic checks, each finding with its severity (must change, should, note), where it is (references, nets, files) and how to fix it. Sources: drc and erc (KiCad's, waited for fresh), fab (the project's fab limits DRC rules cannot say: options, board size, the narrowest track and smallest via against the free and costs-more limits, and whether the DRC rules hold the fab's section), bom (MPNs; stock and lifecycle where the BOM has them), outputs (Gerbers and drill files in mfg/: layers, outline, drill sizes, plus exact integer-nanometre Gerber-to-netlist short/open isomorphism verification), assembly (sides, fiducials, the placement file), mech (fab files' own DFM results). It writes .backplane/review.md and keeps the run; order_review record then takes its verdict and must-changes. The verdict is issues, too, when DRC or ERC did not run (not_run says why): the design is then not checked, not clean. scope: full (default) or order (also checks each ordered part’s options against the quote catalog), or save (file checks only, quick); judged hands you the parts to check against their datasheets (symbol pins, footprint pads and pitch) with how to answer (design_review_judged): run it on request and before an order.",
         "inputSchema": {"type": "object", "properties": {"scope": {"type": "string", "description": "full (default), order, save or judged"}, "max": {"type": "number", "description": "findings in the answer (default 60); all are in .backplane/review.md"}}, "required": []}})
 }
 impl crate::agents::mcp::ToolSet for Tools {
@@ -825,9 +883,20 @@ mod tests {
         put(root.join("b.fab.json"), r#"{"kind":"pcb","options":{"layers":4,"via_fill":"epoxy_filled","impedance":50,"impedance_tolerance_pct":10,"stackup":"example"}}"#);
         put(root.join("c.fab.json"), r#"{"kind":"hdi","options":{"via_fill":"epoxy_filled"}}"#);
         put(root.join("d.fab.json"), r#"{"kind":"pcb","order":false,"options":{"via_fill":"plugged"}}"#);
-        let (ordinary, _) = run_files(&home, &root, &[], false);
+        let (ordinary, _) = run_files(&home, &root, &[], false, "");
         assert!(ordinary.iter().all(|f| f.rule != "fab_order_options"));
-        let (fs, skipped) = run_files(&home, &root, &[], true);
+        // an order server that knows the later options has nothing against them; one that cannot be asked, or lacks them, does
+        let server = |keys: &str| {
+            let list = json!({"kinds": {"pcb": {"options": keys.split(' ').map(|k| json!({"key": k})).collect::<Vec<_>>()}}}).to_string();
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); let url = format!("http://{}", l.local_addr().unwrap());
+            std::thread::spawn(move || for mut c in l.incoming().flatten() { use std::io::{Read, Write}; let _ = c.read(&mut [0u8; 4096]);
+                let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{list}", list.len()); });
+            url
+        };
+        let rule = |s: &str| run_files(&home, &root, &[], true, s).0.iter().filter(|f| f.rule.starts_with("fab_order_options")).map(|f| f.rule.clone()).collect::<Vec<_>>();
+        assert!(rule(&server("layers finish via_fill impedance impedance_tolerance_pct stackup")).is_empty());
+        assert_eq!(rule(""), ["fab_order_options_unknown"]);
+        let (fs, skipped) = run_files(&home, &root, &[], true, &server("layers finish"));
         let run = run_json(1, "order", "fp", &Value::Null, &fs, &skipped, 0);
         let mut cached = run.clone();
         cached["fingerprint"] = json!(crate::settings::order::fingerprint(&root));
@@ -842,6 +911,23 @@ mod tests {
         for key in ["b.fab.json", "via_fill", "impedance", "impedance_tolerance_pct", "stackup"] {
             assert!(issues[0].contains(key), "{issues:?}");
         }
+    }
+    #[test] fn only_a_check_put_off_for_memory_ends_the_wait() {
+        let s = |state: &str, asked: bool, reason: &str| json!({"state": state, "asked": asked, "reason": reason});
+        let low = || s("deferred", true, "low memory (it needs about 2.0 GB free and 0.6 GB is free)"); let sum = |d: Value, e: Value| json!({"drc": d, "erc": e});
+        assert!(!worth_waiting(&sum(low(), low()), false)); assert!(!worth_waiting(&sum(low(), Value::Null), false), "no schematic");
+        assert!(!worth_waiting(&sum(low(), s("fresh", false, "")), false)); assert!(!worth_waiting(&sum(low(), s("failed", false, "x")), false));
+        assert!(worth_waiting(&sum(low(), s("fresh", false, "")), true), "the ERC that has just ended held memory: looked at once more");
+        assert!(worth_waiting(&sum(low(), s("running", false, "")), true)); assert!(worth_waiting(&sum(low(), s("none", true, "")), false), "not started yet");
+        for r in ["a DRC in KiCad is running", "another kicad-cli is running"] { assert!(worth_waiting(&sum(s("deferred", true, r), Value::Null), false), "{r}") }
+        assert!(worth_waiting(&sum(s("deferred", false, "low memory (x)"), Value::Null), false), "a background run's: this one is asked for first");
+        assert_eq!(why_not(&low(), 300), "it needs about 2.0 GB free and 0.6 GB is free"); assert_eq!(why_not(&s("deferred", true, "a DRC in KiCad is running"), 300), "it was put off for 5 minutes (a DRC in KiCad is running)");
+    }
+    #[test] fn a_run_without_drc_is_never_ok() {
+        let mut v = run_json(1, "full", "fp", &Value::Null, &[], &[], 3); v["not_run"] = json!([]); verdict_of_unrun(&mut v); assert_eq!(v["verdict"], "ok");
+        let line = "DRC did not run on the saved board: it needs about 2.0 GB free and 0.6 GB is free";
+        v["not_run"] = json!([line]); verdict_of_unrun(&mut v); assert_eq!(v["verdict"], "issues"); assert_eq!((&answer(&v, 9)["verdict"], &answer(&v, 9)["not_run"]), (&json!("issues"), &json!([line])));
+        assert!(md(&v, "").contains(&format!("\n{line}.\n"))); assert_eq!(with_bom(&v, (vec![], vec![]), None, 9)["verdict"], "issues", "new answers about parts do not make up for it");
     }
     #[test] fn parts_without_an_answer_are_said_beside_the_verdict_and_change_nothing_else() {
         let f = |src: &str, sev: &str, rule: &str| Finding { source: src.into(), severity: sev.into(), rule: rule.into(), id: format!("{src}:{rule}"), ..Default::default() };
@@ -895,7 +981,7 @@ mod tests {
     #[test] fn a_renamed_layer_is_in_the_set_by_what_its_gerber_says() {
         let t = crate::plat::tmp::dir("review-layers"); let g = |f: &str| format!("%TF.GenerationSoftware,KiCad,Pcbnew,10*%\n%TF.FileFunction,{f}*%\n");
         for (n, f) in [("Top Layer", "Copper,L1,Top"), ("L2GND", "Copper,L2,Inr"), ("Bottom Layer", "Copper,L3,Bot"), ("Edge_Cuts", "Profile,NP"), ("Top Solder", "Soldermask,Top"), ("Bottom Solder", "Soldermask,Bot")] { put(t.join(format!("mfg/a/b-{n}.gbr")), &g(f)) }
-        let missing = |n| checks::outputs(newest_outputs(&t).0.as_ref(), n, &[]).into_iter().find(|f| f.rule == "outputs_layers").map(|f| f.title);
+        let missing = |n| checks::outputs(newest_outputs_for(&t, None).0.as_ref(), n, &[]).into_iter().find(|f| f.rule == "outputs_layers").map(|f| f.title);
         assert_eq!(missing(3), None);
         std::fs::remove_file(t.join("mfg/a/b-L2GND.gbr")).unwrap(); assert!(missing(3).unwrap().contains("In1.Cu"));
     }
@@ -906,7 +992,7 @@ mod tests {
         put(r.join("b/b.fab.json"), r#"{"kind":"pcb","name":"B","qty":5,"options":{"layers":2},"features":{"width_mm":30,"height_mm":20}}"#);
         put(r.join("mech/c.fab.json"), r#"{"kind":"3dp","name":"Case"}"#);
         let lines = vec![json!({"refs": ["R1"], "qty": 1, "mpn": "", "dnp": false})];
-        let (fs, sk) = run_files(&h, r, &lines, false);
+        let (fs, sk) = run_files(&h, r, &lines, false, "");
         let src = |s: &str| fs.iter().filter(|f| f.source == s).map(|f| f.rule.as_str()).collect::<Vec<_>>();
         assert!(src("fab").contains(&"fab_rules_section") && src("fab").contains(&"fab_limit"), "{:?}", src("fab"));
         assert_eq!(src("bom"), ["bom_no_mpn"]); assert_eq!(src("outputs"), ["outputs_none"]);
@@ -927,5 +1013,49 @@ mod tests {
         let kept = parsed["findings"].as_array().unwrap().len();
         assert!(kept > 0 && kept < 300);
         assert_eq!(parsed["counts"]["error"], 300);
+    }
+
+    #[test] fn shared_stems_and_mixed_sets_do_not_override_board_identity() {
+        let t = crate::plat::tmp::dir("review-shared-stem");
+        put(t.join("main.kicad_pcb"), "(kicad_pcb)");
+        let sub = t.join("sub/main.kicad_pcb");
+        put(sub.clone(), "(kicad_pcb)");
+        put(t.join("mfg/gerbers/main-F_Cu.gbr"), "G04*");
+        assert!(newest_outputs_for(&t, Some(&sub.to_string_lossy())).0.is_none());
+        put(t.join("mfg/gerbers/other-B_Cu.gbr"), "G04*");
+        assert!(newest_outputs_for(&t, Some(&t.join("main.kicad_pcb").to_string_lossy())).0.is_none());
+    }
+
+    #[test] fn newest_outputs_for_matches_target_board_and_never_picks_wrong_board_gerbers() {
+        let t = crate::plat::tmp::dir("review-multiboard-outputs");
+        let root: &Path = &t;
+        let g = "%TF.GenerationSoftware,KiCad,Pcbnew,10*%\n%TF.FileFunction,Copper,L1,Top*%\n";
+        // Parent board at root with its own mfg/gerbers
+        put(root.join("parent.kicad_pro"), "{}");
+        let parent_pcb = root.join("parent.kicad_pcb");
+        put(parent_pcb.clone(), "(kicad_pcb)");
+        put(root.join("mfg/gerbers/parent-F_Cu.gbr"), g);
+
+        // Sub-board in a nested folder without Gerbers yet: must NOT match parent's mfg/gerbers!
+        let sub_dir = root.join("sub/prog_board");
+        put(sub_dir.join("prog_board.kicad_pro"), "{}");
+        let sub_pcb = sub_dir.join("prog_board.kicad_pcb");
+        put(sub_pcb.clone(), "(kicad_pcb)");
+        let (none_for_sub, _) = newest_outputs_for(root, Some(&sub_pcb.to_string_lossy()));
+        assert!(none_for_sub.is_none(), "sub-board with no Gerbers must not fall back to parent board's mfg/gerbers: {:?}", none_for_sub.as_ref().map(|o| o.dir.as_str()));
+
+        // Once sub-board exports to sub/prog_board/mfg/gerbers, it matches its own folder
+        // even if parent's root mfg/gerbers is touched more recently.
+        put(sub_dir.join("mfg/gerbers/prog_board-F_Cu.gbr"), g);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        put(root.join("mfg/gerbers/parent-B_Cu.gbr"), g);
+        let (sub_out, _) = newest_outputs_for(root, Some(&sub_pcb.to_string_lossy()));
+        assert_eq!(sub_out.as_ref().map(|o| o.dir.as_str()), Some("sub/prog_board/mfg/gerbers"));
+
+        // Parent board with a newer sub-board export under root/mfg/prog_out still selects parent's mfg/gerbers!
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        put(root.join("mfg/prog_out/prog_board-F_Cu.gbr"), g);
+        let (parent_out, _) = newest_outputs_for(root, Some(&parent_pcb.to_string_lossy()));
+        assert_eq!(parent_out.as_ref().map(|o| o.dir.as_str()), Some("mfg/gerbers"));
     }
 }

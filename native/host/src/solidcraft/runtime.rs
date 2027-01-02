@@ -1,7 +1,10 @@
 //! Where SolidCraft's programs are, and the install of the pinned release.
 //!
 //! Found, in order: `BACKPLANE_SOLIDCRAFT` (a folder holding the programs, or its `bin`: a rig's or a developer's), the managed installs
-//! under [`parent`] newest first, the hub's PATH, and the places the upstream packages put them. The window program (`solidcraft`) and
+//! under [`parent`] newest first, the hub's PATH, the places the upstream packages put them, and last SolidCraft's Flatpak (the person's
+//! own installation, the system's, then an administrator's others: `flatpak.rs`, which also runs it). Settings > Editors' `solidcraft.path`
+//! stands for `BACKPLANE_SOLIDCRAFT` where that is not set; both also take a Flatpak's app ID or its exported command. A Flatpak that is
+//! too old or lacks a program is not used, and [`Runtime::flatpak`] says why beside the install's offer. The window program (`solidcraft`) and
 //! the command-line one (`solidcraft-cli`: renders, measurements, the MCP server) are looked for one by one, so a machine with only the
 //! CLI (a Boat, a Mac with the CLI zip) still renders and serves the agent's tools.
 //!
@@ -10,12 +13,13 @@
 //! the archive's member names, its links and that the programs are there, and only then renames it into `<parent>/<version>`. Nothing
 //! privileged runs and nothing outside that folder is written. `solidcraft.install` (info) says how it goes; `solidcraft.runtime` what
 //! is found.
+use super::flatpak;
 use crate::{hub::Hub, files::kicad::install as ki};
 use serde_json::{json, Value};
 use std::{path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering}, Arc, OnceLock}};
 
 /// The release this Backplane is tested with.
-pub const VERSION: &str = "0.77.0";
+pub const VERSION: &str = "0.79.0";
 /// Where the releases are (said in the consent note, and the download's base).
 pub const FROM: &str = "github.com/tangency-labs/solidcraft";
 
@@ -24,12 +28,12 @@ pub const FROM: &str = "github.com/tangency-labs/solidcraft";
 #[derive(Debug, PartialEq)]
 pub struct Pin { pub platform: &'static str, pub asset: &'static str, pub root: &'static str, pub sha256: &'static str, pub format: &'static str, pub gui: &'static str, pub cli: &'static str, pub size: u64 }
 
-pub const LINUX_X64: Pin = Pin { platform: "linux-x86_64", asset: "solidcraft-0.77.0-linux-x86_64.tar.gz", root: "solidcraft-0.77.0-linux-x86_64", sha256: "ec9680eb3aa29f2c04d7d90e8b882901ba21a77b026101abf2803bf9d9477c30", format: "tar.gz", gui: "bin/solidcraft", cli: "bin/solidcraft-cli", size: 252483801 };
-pub const LINUX_ARM64: Pin = Pin { platform: "linux-arm64", asset: "solidcraft-0.77.0-linux-aarch64.tar.gz", root: "solidcraft-0.77.0-linux-aarch64", sha256: "b03f576b6d840dbf25b1f4f497077975110cf4b4a77ba78405f5eb5fe6eb6fa9", format: "tar.gz", gui: "bin/solidcraft", cli: "bin/solidcraft-cli", size: 232267519 };
-pub const WINDOWS_X64: Pin = Pin { platform: "windows-x86_64", asset: "solidcraft-0.77.0-windows-x64-portable.zip", root: "solidcraft-0.77.0-windows-x64-portable", sha256: "7f2eac4a966b5c7573c433c6129281413ff2c662fa32bc345443c6085614fa9c", format: "zip", gui: "solidcraft.exe", cli: "solidcraft-cli.exe", size: 252780134 };
-pub const WINDOWS_ARM64: Pin = Pin { platform: "windows-arm64", asset: "solidcraft-0.77.0-windows-arm64-portable.zip", root: "solidcraft-0.77.0-windows-arm64-portable", sha256: "0d9e5f41399c2407467341127def10f816e107b5e61ef9f3005a5c8c6992fe61", format: "zip", gui: "solidcraft.exe", cli: "solidcraft-cli.exe", size: 229560301 };
-pub const MAC_ARM64: Pin = Pin { platform: "darwin-arm64", asset: "solidcraft-cli-0.77.0-macos-aarch64.zip", root: "solidcraft-cli-0.77.0-macos-aarch64", sha256: "87e3f880736133bce0c5951803655e687809c9f5b19e792cc1914f8267aaa985", format: "zip", gui: "", cli: "solidcraft-cli", size: 170162928 };
-pub const MAC_X64: Pin = Pin { platform: "darwin-x86_64", asset: "solidcraft-cli-0.77.0-macos-x86_64.zip", root: "solidcraft-cli-0.77.0-macos-x86_64", sha256: "5e9e741b0b2bdb554afa381b080e99010bd91a870a3895d72c0f3cb32027ef74", format: "zip", gui: "", cli: "solidcraft-cli", size: 190402699 };
+pub const LINUX_X64: Pin = Pin { platform: "linux-x86_64", asset: "solidcraft-0.79.0-linux-x86_64.tar.gz", root: "solidcraft-0.79.0-linux-x86_64", sha256: "a08888aa481dc64e441e58652f1e8b3567e52d9bfb33948bb35da7e7e82e3731", format: "tar.gz", gui: "bin/solidcraft", cli: "bin/solidcraft-cli", size: 261771341 };
+pub const LINUX_ARM64: Pin = Pin { platform: "linux-arm64", asset: "solidcraft-0.79.0-linux-aarch64.tar.gz", root: "solidcraft-0.79.0-linux-aarch64", sha256: "756bb6929b294b6b69644253d1c0cfac51d339c710aad50c7a4b3024d8c1742b", format: "tar.gz", gui: "bin/solidcraft", cli: "bin/solidcraft-cli", size: 240856152 };
+pub const WINDOWS_X64: Pin = Pin { platform: "windows-x86_64", asset: "solidcraft-0.79.0-windows-x64-portable.zip", root: "solidcraft-0.79.0-windows-x64-portable", sha256: "30ee61dcd182dc0c7a1e9e35a00a242bc275f248f1adb5e786a5689f95238207", format: "zip", gui: "solidcraft.exe", cli: "solidcraft-cli.exe", size: 262249588 };
+pub const WINDOWS_ARM64: Pin = Pin { platform: "windows-arm64", asset: "solidcraft-0.79.0-windows-arm64-portable.zip", root: "solidcraft-0.79.0-windows-arm64-portable", sha256: "936379248df7cc67d1eb23676eb41d29892e1b6267ba4560dea0b81ac802e089", format: "zip", gui: "solidcraft.exe", cli: "solidcraft-cli.exe", size: 238149015 };
+pub const MAC_ARM64: Pin = Pin { platform: "darwin-arm64", asset: "solidcraft-cli-0.79.0-macos-aarch64.zip", root: "solidcraft-cli-0.79.0-macos-aarch64", sha256: "0819322b95c7ba921c8305ce9294bb16d8e6e1c9ba6ba274b1b7c38c2a49f0d1", format: "zip", gui: "", cli: "solidcraft-cli", size: 175942330 };
+pub const MAC_X64: Pin = Pin { platform: "darwin-x86_64", asset: "solidcraft-cli-0.79.0-macos-x86_64.zip", root: "solidcraft-cli-0.79.0-macos-x86_64", sha256: "fac5e4b6d4f52c2535ca58a4f14e69c8c36b6633e90a7c548e81bece63c30fea", format: "zip", gui: "", cli: "solidcraft-cli", size: 197128275 };
 
 /// The asset for an OS and architecture (Rust's names or uname's); None where upstream publishes none the hub can unpack.
 pub fn pick(os: &str, arch: &str) -> Option<&'static Pin> {
@@ -60,12 +64,21 @@ pub fn base_url(feed: Option<&str>) -> String {
     }
 }
 
-/// Where managed installs go: `<home>/solidcraft`; on Windows `%LOCALAPPDATA%\Backplane\solidcraft` (the home is in the roaming profile,
-/// and 700 MB of programs do not belong there). Machine-local on every system: never part of what homes share.
+/// Where managed installs go: `<home>/solidcraft`; on Windows `<BACKPLANE_PREFIX>\solidcraft` (or the active guarded install's
+/// `<builds>\solidcraft`, else `%LOCALAPPDATA%\Backplane\solidcraft`, since the home is in the roaming profile and multi-GB programs
+/// do not belong there). Machine-local on every system: never part of what homes share.
 pub fn parent(home: &Path) -> PathBuf {
-    let local = std::env::var_os("LOCALAPPDATA");
-    #[cfg(test)] let local = local.filter(|_| false); // a test never touches the machine's own folder
-    match local.filter(|d| cfg!(windows) && !d.is_empty()) { Some(d) => Path::new(&d).join("Backplane").join("solidcraft"), None => home.join("solidcraft") }
+    #[cfg(test)] { return home.join("solidcraft") } // a test never touches the machine's own folder
+    #[cfg(not(test))]
+    managed_parent_in(cfg!(windows), &crate::plat::dirs::process_env, crate::plat::dirs::process_env("BACKPLANE_BUILDS").as_deref(), home)
+}
+pub fn managed_parent_in(windows: bool, env: crate::plat::dirs::Env, builds: Option<&str>, home: &Path) -> PathBuf {
+    if windows {
+        if let Some(root) = crate::plat::dirs::win_local_root_in(env, builds) {
+            return PathBuf::from(root).join("solidcraft");
+        }
+    }
+    home.join("solidcraft")
 }
 
 /// What is found on this machine.
@@ -75,17 +88,28 @@ pub struct Runtime {
     pub gui: Option<PathBuf>,
     /// The command-line program (renders, measurements, MCP).
     pub cli: Option<PathBuf>,
-    /// "managed" (installed by Backplane), "env" (`BACKPLANE_SOLIDCRAFT`), "set" (Settings > CAD's folder), "system" (PATH or a package's
-    /// place), "" when nothing is found.
+    /// "managed" (installed by Backplane), "env" (`BACKPLANE_SOLIDCRAFT`), "set" (Settings > Editors' folder), "system" (PATH or a package's
+    /// place), "flatpak", "" when nothing is found.
     pub source: &'static str,
-    /// The managed install's version ("" for the others: no program is started to ask).
+    /// The managed install's version, or the Flatpak's ("" for the others: no program is started to ask).
     pub version: String,
+    /// The Flatpak these programs are of, or the one that was found and cannot be used (its `problem`) when nothing else was.
+    pub flatpak: Option<flatpak::App>,
 }
 impl Runtime {
     pub fn found(&self) -> bool { self.gui.is_some() || self.cli.is_some() }
+    /// Takes from a usable Flatpak what is still missing.
+    fn take_flatpak(&mut self, a: &flatpak::App, source: &'static str) {
+        flatpak::remember(a);
+        if self.source.is_empty() { self.source = source; self.version = a.version.clone(); }
+        self.gui.get_or_insert_with(|| a.gui()); self.cli.get_or_insert_with(|| a.cli());
+        self.flatpak = Some(a.clone());
+    }
+    /// Why the only SolidCraft here cannot be used.
+    pub fn problem(&self) -> Option<&str> { self.flatpak.as_ref().map(|a| a.problem.as_str()).filter(|p| !p.is_empty()) }
     pub fn to_json(&self) -> Value {
         let s = |p: &Option<PathBuf>| p.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        json!({"measure_summary": self.cli.is_some() && version_key(&self.version).is_some_and(|v| v.as_slice() >= &[0, 77, 0][..]),
+        json!({"flatpak": self.flatpak.as_ref().map(flatpak::App::to_json), "measure_summary": self.cli.is_some() && version_key(&self.version).is_some_and(|v| v.as_slice() >= &[0, 77, 0][..]),
             "code_mode": self.cli.is_some() && !version_older(&self.version, "0.67.0"), "installed": self.found(), "gui": s(&self.gui), "cli": s(&self.cli), "path": s(&self.gui.clone().or(self.cli.clone())), "source": self.source, "version": self.version})
     }
 }
@@ -94,7 +118,7 @@ fn exe(name: &str, windows: bool) -> String { if windows { format!("{name}.exe")
 fn in_dir(dir: &Path, name: &str, windows: bool) -> Option<PathBuf> {
     [dir.join("bin").join(exe(name, windows)), dir.join(exe(name, windows))].into_iter().find(|f| f.is_file())
 }
-/// Numeric version tuple for ordering ("0.77.0" > "0.56.0" > "0.50.0" > "0.9.0").
+/// Numeric version tuple for ordering ("0.79.0" > "0.56.0" > "0.50.0" > "0.9.0").
 pub fn version_key(n: &str) -> Option<Vec<u64>> {
     if n.is_empty() { return None }
     n.split(['.', '-']).map(|x| x.parse::<u64>().ok()).collect()
@@ -107,7 +131,7 @@ pub fn version_older(have: &str, want: &str) -> bool {
 pub fn needs_upgrade(found: &Runtime, target: &str) -> bool {
     found.source == "managed" && version_older(&found.version, target)
 }
-/// Version folder names, newest first ("0.77.0" over "0.50.0" over "0.9.0"; names that are not versions last, by name).
+/// Version folder names, newest first ("0.79.0" over "0.50.0" over "0.9.0"; names that are not versions last, by name).
 pub fn newest_first(mut names: Vec<String>) -> Vec<String> {
     names.sort_by(|a, b| match (version_key(a), version_key(b)) { (Some(x), Some(y)) => y.cmp(&x), (Some(_), None) => std::cmp::Ordering::Less, (None, Some(_)) => std::cmp::Ordering::Greater, _ => a.cmp(b) });
     names
@@ -142,7 +166,7 @@ pub fn find_in(over: Option<&Path>, parent: &Path, dirs: &[PathBuf], windows: bo
     r
 }
 static HOME: OnceLock<PathBuf> = OnceLock::new();
-/// Settings > CAD's folder for a SolidCraft the person has (`solidcraft.path`, a setting of this machine alone), as last read.
+/// Settings > Editors' folder for a SolidCraft the person has (`solidcraft.path`, a setting of this machine alone), as last read.
 fn path_setting() -> &'static std::sync::Mutex<String> { static P: OnceLock<std::sync::Mutex<String>> = OnceLock::new(); P.get_or_init(Default::default) }
 /// The folder a path names: itself, or a program's folder when the person gave the program.
 pub fn folder_of(set: &str) -> Option<PathBuf> {
@@ -150,6 +174,18 @@ pub fn folder_of(set: &str) -> Option<PathBuf> {
     let p = Path::new(t);
     let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
     Some(if matches!(name.as_str(), "solidcraft" | "solidcraft-cli" | "solidcraft.exe" | "solidcraft-cli.exe") && !p.is_dir() { p.parent().unwrap_or(p).to_path_buf() } else { p.to_path_buf() })
+}
+/// The Flatpaks of a test's own home (its installations and `flatpak` program): never the developer's.
+#[cfg(test)] pub(crate) fn test_flatpaks() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, (Vec<flatpak::Place>, PathBuf)>> { static O: OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, (Vec<flatpak::Place>, PathBuf)>>> = OnceLock::new(); O.get_or_init(Default::default) }
+#[cfg(not(test))]
+fn flatpaks(_home: &Path, dirs: &[PathBuf], user: Option<&Path>) -> Vec<flatpak::App> {
+    if !cfg!(target_os = "linux") { return vec![] }
+    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    flatpak::find(&flatpak::places(&env, user), dirs.iter().map(|d| d.join("flatpak")).find(|f| f.is_file()).as_deref())
+}
+#[cfg(test)]
+fn flatpaks(home: &Path, _dirs: &[PathBuf], _user: Option<&Path>) -> Vec<flatpak::App> {
+    test_flatpaks().lock().unwrap().get(home).map(|(places, program)| flatpak::find(places, Some(program))).unwrap_or_default()
 }
 #[cfg(test)] pub(crate) fn test_over() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, PathBuf>> { static O: OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, PathBuf>>> = OnceLock::new(); O.get_or_init(Default::default) }
 /// What this machine has, read now (a few folder reads; nothing is started).
@@ -167,12 +203,26 @@ pub fn find(home: &Path) -> Runtime {
     dirs.extend(system_dirs(cfg!(windows), cfg!(target_os = "macos"), user.as_deref(), std::env::var_os("ProgramFiles").map(PathBuf::from).as_deref()));
     // a test hub finds only what it is given (`BACKPLANE_SOLIDCRAFT`) or installs: never the developer's own SolidCraft
     #[cfg(test)] dirs.clear();
-    let mut r = find_in(over.as_deref(), &parent(home), &dirs, cfg!(windows));
+    let apps = flatpaks(home, &dirs, user.as_deref());
+    let mut r = with_flatpaks(over.as_deref(), &apps, || find_in(over.as_deref(), &parent(home), &dirs, cfg!(windows)));
     if from_set && r.source == "env" { r.source = "set"; }
+    r
+}
+/// The search with the Flatpaks found: the one `over` names goes first, any other after everything else (`rest`).
+fn with_flatpaks(over: Option<&Path>, apps: &[flatpak::App], rest: impl FnOnce() -> Runtime) -> Runtime {
+    let named = over.and_then(|o| flatpak::named(o, apps));
+    if let Some(a) = named.as_ref().filter(|a| a.problem.is_empty()) { let mut r = Runtime::default(); r.take_flatpak(a, "env"); return r }
+    let mut r = rest();
+    match apps.iter().find(|a| a.problem.is_empty()) {
+        Some(a) => if r.gui.is_none() || r.cli.is_none() { r.take_flatpak(a, "flatpak") },
+        None => if !r.found() { r.flatpak = named.or_else(|| apps.first().cloned()) },
+    }
     r
 }
 /// The running hub's runtime (None before `start`).
 pub fn current() -> Option<Runtime> { HOME.get().map(|h| find(h)) }
+/// Why this machine's only SolidCraft cannot be used, None when there is a usable one or none at all.
+pub fn unusable() -> Option<String> { current().and_then(|r| r.problem().map(str::to_string)) }
 /// `solidcraft-cli` on this machine: the agent's MCP server, renders and measurements.
 pub fn cli_path() -> Option<PathBuf> { current().and_then(|r| r.cli) }
 
@@ -377,10 +427,10 @@ mod tests {
     #[test]
     fn refusals() {
         let none = Runtime::default();
-        let both = Runtime { gui: Some("g".into()), cli: Some("c".into()), source: "system", version: String::new() };
-        let old_managed = Runtime { gui: Some("g".into()), cli: Some("c".into()), source: "managed", version: "0.50.0".into() };
-        let cur_managed = Runtime { gui: Some("g".into()), cli: Some("c".into()), source: "managed", version: VERSION.into() };
-        let cli = Runtime { gui: None, cli: Some("c".into()), source: "system", version: String::new() };
+        let both = Runtime { gui: Some("g".into()), cli: Some("c".into()), source: "system", ..Default::default() };
+        let old_managed = Runtime { gui: Some("g".into()), cli: Some("c".into()), source: "managed", version: "0.50.0".into(), ..Default::default() };
+        let cur_managed = Runtime { gui: Some("g".into()), cli: Some("c".into()), source: "managed", version: VERSION.into(), ..Default::default() };
+        let cli = Runtime { cli: Some("c".into()), source: "system", ..Default::default() };
         assert_eq!(cur_managed.to_json()["measure_summary"], true);
         assert_eq!(old_managed.to_json()["measure_summary"], false);
         assert_eq!(both.to_json()["measure_summary"], false);
@@ -433,5 +483,52 @@ mod tests {
         drop(gate);
         assert!(!parent.join(VERSION).exists());
         assert_eq!(find_in(None, &parent, &[], false).version, "0.9.0");
+    }
+
+    #[test]
+    fn managed_parent_honors_windows_prefix_and_builds() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| {
+            pairs.iter().find(|p| p.0 == k).map(|p| p.1.to_string()).filter(|v| !v.is_empty())
+        };
+        let home = Path::new("/h/hub");
+        let default_win = env(&[("LOCALAPPDATA", r"C:\Users\Ann\AppData\Local")]);
+        let with_pfx = env(&[("LOCALAPPDATA", r"C:\Users\Ann\AppData\Local"), ("BACKPLANE_PREFIX", r"D:\Backplane")]);
+        assert_eq!(managed_parent_in(true, &default_win, None, home), PathBuf::from(r"C:\Users\Ann\AppData\Local\Backplane").join("solidcraft"));
+        assert_eq!(managed_parent_in(true, &default_win, Some(r"E:\Guarded"), home), PathBuf::from(r"E:\Guarded").join("solidcraft"));
+        let pfx = managed_parent_in(true, &with_pfx, Some(r"E:\Guarded"), home);
+        assert_eq!(pfx, PathBuf::from(r"D:\Backplane").join("solidcraft"));
+        // solidcraft/web and tscircuit both derive from this parent
+        assert_eq!(pfx.join("web"), PathBuf::from(r"D:\Backplane").join("solidcraft").join("web"));
+        assert_eq!(pfx.with_file_name("tscircuit"), PathBuf::from(r"D:\Backplane").join("tscircuit"));
+        assert_eq!(managed_parent_in(false, &with_pfx, Some(r"E:\Guarded"), home), home.join("solidcraft"));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_flatpak_is_used_last_unless_it_is_named() {
+        let d = crate::plat::tmp::dir("sc-rt-flatpak"); let (home, fp) = (d.join("home"), d.join("flatpak")); let id = flatpak::IDS[0];
+        let place = |n: &str| flatpak::Place { dir: d.join(n), option: format!("--{n}"), name: n.into() };
+        test_flatpaks().lock().unwrap().insert(home.clone(), (vec![place("user"), place("system")], fp.clone()));
+        let over = |p: Option<PathBuf>| { let mut m = test_over().lock().unwrap(); match p { Some(p) => m.insert(home.clone(), p), None => m.remove(&home) }; };
+        assert_eq!(find(&home), Runtime::default());
+        // too old: not used, and the reason stands beside the install's offer
+        flatpak::stand_in(&d.join("user"), flatpak::IDS[1], "0.49.1", "#!/bin/sh\n", "#!/bin/sh\n");
+        let r = find(&home); let j = r.to_json();
+        assert!(!r.found() && r.problem().unwrap().contains("too old") && j["installed"] == false && j["flatpak"]["version"] == "0.49.1", "{j}");
+        assert_eq!(refusal(true, false, &r, Some(&LINUX_X64), false), None, "the managed install may start");
+        // one that can be used
+        flatpak::stand_in(&d.join("system"), id, "0.79.0", "#!/bin/sh\n", "#!/bin/sh\n");
+        let r = find(&home); let j = r.to_json(); let bin = d.join("system/app").join(id).join("current/active/files/bin");
+        assert_eq!((r.gui.clone(), r.cli.clone(), r.source, r.version.as_str(), r.problem()), (Some(bin.join("solidcraft")), Some(bin.join("solidcraft-cli")), "flatpak", "0.79.0", None));
+        assert_eq!((&j["flatpak"]["id"], &j["flatpak"]["installation"], &j["installed"], &j["measure_summary"]), (&json!(id), &json!("system"), &json!(true), &json!(true)));
+        // a managed install goes first, as before
+        let managed = parent(&home).join("0.78.0/bin"); touch(&managed.join("solidcraft")); touch(&managed.join("solidcraft-cli"));
+        let r = find(&home); assert_eq!((r.source, r.gui, r.flatpak), ("managed", Some(managed.join("solidcraft")), None));
+        // and so does whatever a setting names: a Flatpak by its ID or its exported command, or a folder
+        for p in [PathBuf::from(id), d.join("system/exports/bin").join(id)] { over(Some(p)); let r = find(&home); assert_eq!((r.source, r.cli), ("env", Some(bin.join("solidcraft-cli")))); }
+        let own = d.join("own"); touch(&own.join("solidcraft")); touch(&own.join("solidcraft-cli")); over(Some(own.clone()));
+        assert_eq!(find(&home).gui, Some(own.join("solidcraft")));
+        // the one named cannot be used: what else is here is
+        over(Some(flatpak::IDS[1].into())); assert_eq!(find(&home).source, "managed");
+        over(None); test_flatpaks().lock().unwrap().remove(&home);
     }
 }

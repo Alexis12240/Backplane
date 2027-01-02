@@ -1120,6 +1120,12 @@ pub(crate) fn signin_term_el(
 }
 fn e_id(key: &str) -> String { key.rsplit(':').next().unwrap_or("").to_string() }
 
+/// The palette and New project are drawn in the thread's column, and the open panel, a later child of the window, lay over them. While it is
+/// open they are drawn last (`lift`), but never over what covers the panel too: setup, Settings, the keys sheet and an old home's move.
+pub fn lifts(open: bool, covered: bool) -> bool { open && !covered }
+/// Whether Esc outside the panel puts it away: not while New project is open, which is drawn over it and has the Esc first.
+pub fn esc_hides(data: &serde_json::Value) -> bool { !data["folders"].is_object() }
+pub fn lift(up: bool, el: AnyElement) -> AnyElement { if up { gpui::deferred(el).into_any_element() } else { el } }
 /// The panel, while it is open.
 pub fn view(cx: &mut Context<Backplane>, window: &mut Window, light: bool, l: &crate::local::Local, title: &str, t: &Term, left: f32) -> Option<AnyElement> {
     if !t.open { return None }
@@ -1214,6 +1220,21 @@ pub fn view(cx: &mut Context<Backplane>, window: &mut Window, light: bool, l: &c
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn the_palette_is_lifted_only_over_an_open_terminal() {
+        assert!(lifts(true, false));
+        assert!(!lifts(false, false), "drawn in its place, as before");
+        assert!(!lifts(true, true), "setup, Settings and the keys sheet stay on top");
+        // both sites use it: the New project page and the palette
+        let ui = include_str!("../ui.rs");
+        for page in ["screens::projects::view(cx", "screens::palette::view(cx"] {
+            assert!(ui.lines().any(|l| l.contains(page) && l.contains("term::lift(over_term")), "{page}");
+        }
+    }
+    #[test] fn esc_closes_new_project_before_the_terminal_under_it() {
+        assert!(!esc_hides(&json!({"folders": {"text": "~/", "items": []}})));
+        assert!(esc_hides(&json!({"folders": null})) && esc_hides(&json!({})), "New project is closed: the terminal's turn");
+        assert!(include_str!("../main.rs").contains("screens::term::esc_hides(&self.data)&&self.term_hide(cx)"));
+    }
     #[test] fn streamer_preserves_wide_cells_across_colors() {
         let run = |text: &str, fg| vt::VRun { text: text.into(), fg, bg: 0, bold: false, underline: false };
         let rows = masked_runs(&[run("x=漢", 1), run("字!", 2)], "x=••!");
@@ -1305,6 +1326,27 @@ mod tests {
         t.frame("t1", None, b"\x1b[2;1Hsnap", Some((30, 6)), None); let vt = t.vt().unwrap(); assert_eq!((vt.cols(), vt.rows()), (30, 6)); assert_eq!(row_text(vt, 1), "snap");
         assert_eq!(t.frame("t1", None, b"", None, None).1, true, "a snapshot of another size is cut to the panel's");
         t.open = false; assert_eq!(t.frame("t1", Some(10), b"\x1b[6n", None, None).0, b"", "a hidden terminal leaves the replies to whoever shows it");
+    }
+    /// The hub's own snapshots (test/mobile/term_snapshot_cases.json, written by native/host/src/term/tests.rs) through the window's frames.
+    #[test] fn every_snapshot_of_the_hub_gives_its_screen_and_its_older_lines_once() {
+        use serde_json::Value;
+        let cases: Value = serde_json::from_str(include_str!("../../../../test/mobile/term_snapshot_cases.json")).unwrap(); assert!(cases.as_array().unwrap().len() >= 12);
+        for case in cases.as_array().unwrap() {
+            let mut t = Term { size: (80, 24), ..Term::new_detached() }; assert!(t.ensure("t1")); t.key = "t1".into(); t.open = true;
+            for step in case["steps"].as_array().unwrap() {
+                for f in step["frames"].as_array().unwrap() {
+                    let b = STANDARD.decode(f["b"].as_str().unwrap()).unwrap();
+                    t.frame("t1", None, &b, f["reset"].as_array().map(|r| (r[0].as_u64().unwrap() as usize, r[1].as_u64().unwrap() as usize)), None);
+                }
+                let (v, want, name) = (t.vt().unwrap(), &step["want"], format!("{} / {}", case["name"], step["after"]));
+                let look = |l: vt::VLine| Value::from(l.runs.iter().map(|r| json!([r.text, r.fg, r.bg, r.bold as u8 + 2 * r.underline as u8])).collect::<Vec<_>>());
+                let older: Vec<vt::VLine> = (1..=v.history()).rev().map(|n| v.lines(n).remove(0)).collect(); let c = v.cursor();
+                assert_eq!(json!([v.alt(), [v.cols(), v.rows()], [c.x, c.y, c.visible as u8]]), json!([want["alt"], want["size"], want["cursor"]]), "{name}");
+                assert_eq!(Value::from(v.lines(0).into_iter().map(look).collect::<Vec<_>>()), want["screen"], "{name}");
+                assert_eq!(json!(older.iter().map(|l| l.runs.iter().map(|r| r.text.as_str()).collect::<String>()).collect::<Vec<_>>()), want["older"], "{name}");
+                if want.get("olderLook").is_some() { assert_eq!(Value::from(older.into_iter().map(look).collect::<Vec<_>>()), want["olderLook"], "{name}") }
+            }
+        }
     }
     #[test] fn run_in_terminal_types_the_command_and_never_enter() {
         let plain = Vt::new(80, 24);

@@ -436,9 +436,16 @@
   margin-top: 3px;
   padding-left: 13px;
 }
+/* The row grows for its detail, which stays on one line: at 28px the two lines lay over the rows above and below */
+.bp-thread-row.bp-run-compact:hover,
+.bp-thread-row.bp-run-compact.active {
+  height: auto;
+}
 .bp-thread-row.bp-run-compact:hover .bp-run-detail,
 .bp-thread-row.bp-run-compact.active .bp-run-detail {
   display: block;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .bp-wait-clock {
@@ -643,8 +650,9 @@
   height: 28px;
   box-sizing: border-box;
 }
+/* the keyboard's focus only: a pressed chevron keeps the focus, and the folded row must still say what runs */
 .bp-proj-head:hover .bp-proj-meta,
-.bp-proj-head:focus-within .bp-proj-meta {
+.bp-proj-head:has(:focus-visible) .bp-proj-meta {
   display: none;
 }
 .bp-proj-status {
@@ -684,6 +692,13 @@
 }
 .bp-thread-row.bp-thread-nested {
   height: 26px;
+  padding: 0 10px 0 24px;
+  box-sizing: border-box;
+}
+/* a project's plain room, one step in as its threads are */
+.bp-crew-row.bp-room-under {
+  height: 26px;
+  min-height: 26px;
   padding: 0 10px 0 24px;
   box-sizing: border-box;
 }
@@ -931,6 +946,16 @@
   flex: 1 1 auto;
   gap: 1px;
 }
+/* a bot with threads of its own: its chevron stands in the gutter, so the cats stay in one column */
+.bp-bot-head { position: relative; }
+.bp-bot-chev {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 13px;
+}
+/* a finished thread's dot stands where a running one's glyph does, so the titles start in one line */
+.bp-bot-head ~ .bp-thread-nested:not(.bp-has-glyph) .bp-inline-dot { margin: 0 12px 0 4px; }
+.bp-recent-more.bp-bot-more { padding-left: 52px; }
 .bp-crew-row:hover {
   background: var(--raise);
 }

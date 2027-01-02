@@ -29,7 +29,8 @@ pub struct Frame { pub w: u32, pub h: u32, pub bgra: Vec<u8> }
 pub struct State { pub frame: Option<Frame>, pub fresh: bool, pub got_focus_seq: u64, pub click_seq: u64, pub key_seq: u64, pub keys: Vec<(String, KeyEvent)>, pub took_focus_seq: u64, pub url: String, pub title: String, pub loading: bool, pub back: bool, pub forward: bool, pub popup_tabs: Vec<Arc<Tab>>, pub dialogs: Vec<Dialog>, pub requests: Vec<Request>, pub transfers: Vec<Update>,
     destinations: Vec<(String, PathBuf, std::time::Instant)>,
     targets: std::collections::HashMap<u32, Option<PathBuf>>,
-    staging: std::collections::HashMap<u32, (PathBuf,String)>, pub closed: bool, pub load_error: String }
+    staging: std::collections::HashMap<u32, (PathBuf,String)>, pub closed: bool, pub load_error: String,
+    /** the last page that was not Google's sign-in: the site a sign-in is for (signin.rs) */ pub site: String, /** the tab whose page opened this one */ pub opener: std::sync::Weak<Tab> }
 impl State {
     // Bind a Save As request when the transfer starts. A slow download can outlive
     // the pending request timeout and two downloads of one URL can finish in reverse.
@@ -105,7 +106,7 @@ wrap_display_handler! {
     struct DisplayH { tab: Arc<Tab> }
     impl DisplayHandler {
         fn on_address_change(&self, _b: Option<&mut Browser>, frame: Option<&mut Frame_>, url: Option<&CefString>) {
-            if frame.map_or(false, |f| f.is_main() == 1) { eprintln!("GPUI_LOG {{\"cef_address\":{}}}", serde_json::Value::String(s(url))); self.tab.st.lock().unwrap().url = s(url); let _ = self.tab.wake.try_send(()); }
+            if frame.map_or(false, |f| f.is_main() == 1) { eprintln!("GPUI_LOG {{\"cef_address\":{}}}", serde_json::Value::String(s(url))); { let mut st = self.tab.st.lock().unwrap(); st.url = s(url); if super::signin::host(&st.url).is_some() && !super::signin::refuses(&st.url) { st.site = st.url.clone(); } } let _ = self.tab.wake.try_send(()); }
         }
         fn on_title_change(&self, _b: Option<&mut Browser>, title: Option<&CefString>) { self.tab.st.lock().unwrap().title = s(title); let _ = self.tab.wake.try_send(()); }
         fn on_cursor_change(&self, _b: Option<&mut Browser>, _c: CursorHandle, ty: CursorType, _i: Option<&CursorInfo>) -> ::std::os::raw::c_int {
@@ -143,6 +144,7 @@ wrap_life_span_handler! {
             let tab = Tab::detached("", w, h, scale, self.tab.wake.clone(), self.tab.host_now());
             *client = Some(client_for(&tab)); wi.runtime_style = RuntimeStyle::ALLOY;
             match tab.host { Some(h) => { child_of(wi, tab.parent(h), native::R { x: 0, y: 0, w: w as i32, h: h_ as i32 }); } None => { wi.windowless_rendering_enabled = true as _; } }
+            { let site = self.tab.st.lock().unwrap().site.clone(); let mut st = tab.st.lock().unwrap(); st.site = site; st.opener = Arc::downgrade(&self.tab); }
             self.tab.st.lock().unwrap().popup_tabs.push(tab); let _ = self.tab.wake.try_send(());
             false as _
         }
@@ -438,8 +440,8 @@ pub fn subprocess() -> Option<i32> {
 pub fn runtime_dir() -> Option<PathBuf> {
     let mut cands: Vec<PathBuf> = Vec::new();
     if let Some(p) = std::env::var_os("BACKPLANE_CEF").filter(|p| !p.is_empty()) { let p = PathBuf::from(p); cands.push(if p.is_dir() { p } else { p.parent().map(Path::to_path_buf).unwrap_or(p) }); }
-    let cache = crate::plat::cache_base();
-    if let Some(c) = cache { cands.push(c.join("backplane").join("cef-runtime").join(VERSION)); }
+    let cache = crate::plat::backplane_cache_dir();
+    if let Some(c) = cache { cands.push(c.join("cef-runtime").join(VERSION)); }
     if let Ok(me) = std::env::current_exe() { if let Some(d) = me.parent() { cands.push(d.to_path_buf()); if cfg!(target_os = "macos") { cands.push(d.join("../Frameworks")); } } }
     #[cfg(target_os = "macos")]
     /* i18n-ok: a folder name */ return cands.into_iter().find(|d| d.join(mac::FRAMEWORK).join("Resources").join("icudtl.dat").exists() && d.join(mac::FRAMEWORK).join(mac::LIB).exists());
@@ -449,11 +451,10 @@ pub fn runtime_dir() -> Option<PathBuf> {
 /// The engine's library in a runtime directory.
 #[cfg(target_os = "windows")] pub const LIB: &str = "libcef.dll";
 #[cfg(not(target_os = "windows"))] pub const LIB: &str = "libcef.so";
-/// The engine's profile (cookies, storage): `~/.cache/backplane/cef-gpui-profile` (Windows: `%LOCALAPPDATA%\backplane\cef-gpui-profile`).
-fn profile_dir() -> PathBuf {
-    if let Some(p) = std::env::var_os("BACKPLANE_CEF_PROFILE").filter(|p| !p.is_empty()) { return PathBuf::from(p) }
-    #[cfg(target_os = "windows")] { if let Some(c) = crate::plat::cache_base() { return c.join("backplane").join("cef-gpui-profile") } }
-    crate::plat::user_home().unwrap_or_default().join(".cache").join("backplane").join("cef-gpui-profile")
+/// The engine's profile (cookies, storage): `~/.cache/backplane/cef-gpui-profile` (Windows: `<BACKPLANE_PREFIX>\cef-gpui-profile`,
+/// or `<XDG_CACHE_HOME>\backplane\cef-gpui-profile`, else `%LOCALAPPDATA%\Backplane\cef-gpui-profile`).
+pub(super) fn profile_dir() -> PathBuf {
+    crate::plat::cef_profile_dir()
 }
 
 /// CEF reads icudtl.dat, the paks and the snapshot from the directory libcef.so was loaded from (RUNPATH `$ORIGIN`: the executable's directory, whatever a link there points at),
@@ -488,7 +489,7 @@ mod win {
 pub struct Engine { pub cdp_port: u16 }
 static ENGINE: OnceLock<Result<Engine, String>> = OnceLock::new();
 
-fn free_port() -> u16 { std::net::TcpListener::bind("127.0.0.1:0").ok().and_then(|l| l.local_addr().ok()).map(|a| a.port()).unwrap_or(9333) }
+pub(super) fn free_port() -> u16 { std::net::TcpListener::bind("127.0.0.1:0").ok().and_then(|l| l.local_addr().ok()).map(|a| a.port()).unwrap_or(9333) }
 
 impl Engine {
     /// Returns the initialized engine without starting it, if startup has already finished.
@@ -497,7 +498,13 @@ impl Engine {
     pub fn get() -> &'static Result<Engine, String> { ENGINE.get_or_init(Engine::start) }
     fn start() -> Result<Engine, String> {
         /* i18n-ok: a technical reason */ if std::env::var_os("BACKPLANE_CEF_OFF").is_some() { return Err("BACKPLANE_CEF_OFF is set".into()) }
-        /* i18n-ok: a technical reason */ let dir = runtime_dir().ok_or_else(|| "no CEF runtime (set BACKPLANE_CEF to the runtime directory, or put it in ~/.cache/backplane/cef-runtime/".to_string() + VERSION + ")")?;
+        let dir = runtime_dir().ok_or_else(|| {
+            if cfg!(windows) {
+                /* i18n-ok: a technical reason */ format!(r"no CEF runtime (set BACKPLANE_CEF to the runtime directory, or put it in %LOCALAPPDATA%\Backplane\cef-runtime\{VERSION} or <BACKPLANE_PREFIX>\cef-runtime\{VERSION})")
+            } else {
+                /* i18n-ok: a technical reason */ format!("no CEF runtime (set BACKPLANE_CEF to the runtime directory, or put it in ~/.cache/backplane/cef-runtime/{VERSION})")
+            }
+        })?;
         #[cfg(target_os = "linux")]
         if let Some(ed) = std::env::current_exe().ok().and_then(|e| e.canonicalize().ok()).and_then(|e| e.parent().map(Path::to_path_buf)) { ensure_beside(&dir, &ed)?; }
         let port = std::env::var("BACKPLANE_CEF_CDP_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or_else(free_port);
@@ -583,9 +590,16 @@ impl Tab {
     pub fn ready(&self) -> bool { self.browser.lock().unwrap().is_some() }
     pub fn cursor(&self) -> Cur { *self.cursor.lock().unwrap() }
     pub fn take_frame(&self) -> Option<Frame> { let mut st = self.st.lock().unwrap(); if st.fresh { st.fresh = false; st.frame.take() } else { None } }
+    pub fn resize_if_needed(&self, w: u32, h: u32, scale: f32) {
+        if self.size() != (w.max(1), h.max(1)) || self.scale_milli.load(Ordering::Relaxed) != (scale * 1000.) as u32 {
+            self.resize(w, h, scale);
+        }
+    }
     pub fn resize(&self, w: u32, h: u32, scale: f32) {
         let (w, h, sm) = (w.max(1), h.max(1), (scale * 1000.0) as u32);
-        let changed = self.w.swap(w, Ordering::Relaxed) != w || self.h.swap(h, Ordering::Relaxed) != h || self.scale_milli.swap(sm, Ordering::Relaxed) != sm;
+        // Publish all three values before notifying Chromium, even when the width changed.
+        let old = (self.w.swap(w, Ordering::Relaxed), self.h.swap(h, Ordering::Relaxed), self.scale_milli.swap(sm, Ordering::Relaxed));
+        let changed = old != (w, h, sm);
         if changed { *self.resize_at.lock().unwrap() = Some((std::time::Instant::now(), (w as f32 * scale).round() as u32)); }
         self.host(|h| { h.notify_screen_info_changed(); h.was_resized(); });
     }
@@ -705,6 +719,23 @@ impl Tab {
 }
 impl Drop for Tab { fn drop(&mut self) { let b = self.browser.get_mut().ok().and_then(|b| b.take()); if let Some(b) = b { if let Some(h) = b.0.host() { h.close_browser(true as _); } } } }
 
+/// What a DevTools server on loopback answers at `at` (`/json/list`, `/json/version`); null when it is not JSON, None when nothing listens.
+pub(super) async fn devtools_json(port: u16, at: &str) -> Option<serde_json::Value> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.ok()?;
+    let _ = c.write_all(format!("GET {at} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).await; // i18n-ok: an HTTP request to the DevTools server
+    // (the DevTools server keeps the connection open: read to the body's Content-Length, for 3 s at most)
+    let mut buf = Vec::new(); let t0 = std::time::Instant::now(); let mut chunk = [0u8; 8192];
+    while t0.elapsed().as_secs() < 3 {
+        let Ok(Ok(n)) = tokio::time::timeout(std::time::Duration::from_millis(500), c.read(&mut chunk)).await else { continue };
+        if n == 0 { break } buf.extend_from_slice(&chunk[..n]);
+        let t = String::from_utf8_lossy(&buf);
+        if let Some((h, b)) = t.split_once("\r\n\r\n") { let len = h.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())); if len.map_or(false, |l| b.len() >= l) { break } }
+    }
+    let body = String::from_utf8_lossy(&buf).into_owned();
+    Some(body.split_once("\r\n\r\n").and_then(|(_, b)| serde_json::from_str(b).ok()).unwrap_or_default())
+}
+
 /// CDP `msgs` (each {"method", "params"}) to the engine's page whose address is `url`, in order, on a thread of its own: the e2e's scripted typing on a
 /// windowed page, which goes the way an agent's does (a windowed page takes a person's keys from its own native window, not from send_key_event).
 pub fn cdp(port: u16, url: String, msgs: Vec<serde_json::Value>) {
@@ -712,20 +743,8 @@ pub fn cdp(port: u16, url: String, msgs: Vec<serde_json::Value>) {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
         rt.block_on(async move {
             use futures_util::{SinkExt, StreamExt};
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let Ok(mut c) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await else { return };
-            let _ = c.write_all(format!("GET /json/list HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).await; // i18n-ok: an HTTP request to the DevTools server
-            // (the DevTools server keeps the connection open: read to the body's Content-Length, for 3 s at most)
-            let mut buf = Vec::new(); let t0 = std::time::Instant::now(); let mut chunk = [0u8; 8192];
-            while t0.elapsed().as_secs() < 3 {
-                let Ok(Ok(n)) = tokio::time::timeout(std::time::Duration::from_millis(500), c.read(&mut chunk)).await else { continue };
-                if n == 0 { break } buf.extend_from_slice(&chunk[..n]);
-                let t = String::from_utf8_lossy(&buf);
-                if let Some((h, b)) = t.split_once("\r\n\r\n") { let len = h.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())); if len.map_or(false, |l| b.len() >= l) { break } }
-            }
-            let body = String::from_utf8_lossy(&buf).into_owned();
-            let list: serde_json::Value = body.split_once("\r\n\r\n").and_then(|(_, b)| serde_json::from_str(b).ok()).unwrap_or_default();
-            if !list.is_array() { eprintln!("GPUI_LOG {{\"cef_cdp_list\":{}}}", serde_json::Value::String(body.chars().take(200).collect())); }
+            let Some(list) = devtools_json(port, "/json/list").await else { return };
+            if !list.is_array() { eprintln!("GPUI_LOG {{\"cef_cdp_list\":{}}}", serde_json::Value::String(list.to_string().chars().take(200).collect())); }
             let Some(ws) = list.as_array().and_then(|l| l.iter().find(|t| t["type"] == "page" && t["url"] == url.as_str()).or_else(|| l.iter().find(|t| t["type"] == "page")))
                 .and_then(|t| t["webSocketDebuggerUrl"].as_str().map(String::from)) else { eprintln!("GPUI_LOG {{\"cef_cdp\":\"no page target\"}}"); return };
             let (mut sock, _) = match tokio_tungstenite::connect_async(ws).await { Ok(s) => s, Err(e) => { eprintln!("GPUI_LOG {{\"cef_cdp\":{}}}", serde_json::Value::String(e.to_string())); return } };
@@ -776,6 +795,16 @@ fn child_of(wi: &mut WindowInfo, h: native::Host, r: native::R) {
 mod tests {
     use super::*;
     use super::downloads::unique_path;
+    #[test] fn a_tab_tracks_scale_and_both_dimensions_in_one_pass() {
+        let tab = Tab::detached("", 800, 600, 1., async_channel::bounded(1).0, None);
+        let mut seen = vec![];
+        for (w, h, scale) in [(800,600,1.5), (800,600,1.5), (750,500,2.), (750,500,2.), (750,500,1.)] {
+            tab.resize_if_needed(w, h, scale);
+            let change = tab.resize_at.lock().unwrap().take().map(|(_, width)| width);
+            seen.push((tab.size(), tab.scale_milli.load(Ordering::Relaxed), change));
+        }
+        assert_eq!(seen, vec![((800,600),1500,Some(1200)), ((800,600),1500,None), ((750,500),2000,Some(1500)), ((750,500),2000,None), ((750,500),1000,Some(750))]);
+    }
     #[test] fn downloads_never_overwrite_and_names_are_plain() {
         let d = crate::tmp::dir("dl-cef");
         assert_eq!(unique_path(&d, "a.txt"), d.join("a.txt")); std::fs::write(d.join("a.txt"), b"x").unwrap();

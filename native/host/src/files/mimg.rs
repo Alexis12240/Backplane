@@ -3,7 +3,7 @@
 //! effects/message_image.js, core/images): `<home>/message-images/<sha256>.<ext>` plus a ref `<sha256(entry NUL path)>.json`
 //! naming it. The route serves only a snapshot a ref names (the message's own text granted the path); the credential must be the
 //! hub's own (Conn.allowed AND Auth.credential), not a browser's cross-site request. The snapshot code is hub's, line for line:
-//! raster signatures only (no SVG/HTML renamed to .png), 24 MiB encoded, 32 megapixels decoded, no symlink anywhere on the source path,
+//! raster signatures only (no SVG/HTML renamed to .png), 24 MiB encoded, 32 megapixels decoded, no symlink on the normalized source path,
 //! the file read once with O_NOFOLLOW and checked unchanged. Older messages that no ref names answer 404 (hub looks their text up in
 //! store.db; this hub keeps no entry-id index) - stated limitation.
 use sha2::{Digest, Sha256};
@@ -18,7 +18,7 @@ fn sep(c: char) -> bool { matches!(c, ' ' | '\n' | '\t' | '\r' | '(' | ')' | '['
 fn abs_or_home(p: &str) -> bool { crate::plat::fs::is_abs(p) || p.starts_with("~/") }
 /// Img.is_image
 pub fn is_image(p: &str) -> bool {
-    abs_or_home(p)
+    abs_or_home(p) && crate::present::spelling::local_spelling(p)
         && has_ext(p)
         && crate::md::links::share_route(p).is_none()
         && crate::md::links::blob_route(p).is_none()
@@ -75,7 +75,7 @@ fn without_code(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 fn exists(p: &str) -> bool { match source(p) { Ok(f) => std::fs::symlink_metadata(&f).map_or(false, |m| m.is_file()), Err(_) => false } }
-fn is_dir(p: &str) -> bool { let f = match p.strip_prefix("~/") { Some(r) => PathBuf::from(crate::plat::dirs::home_or_empty()).join(r), None => PathBuf::from(p) }; f.is_absolute() && std::fs::metadata(&f).map_or(false, |m| m.is_dir()) }
+fn is_dir(p: &str) -> bool { if !crate::present::spelling::local_spelling(p) { return false } let f = match p.strip_prefix("~/") { Some(r) => PathBuf::from(crate::plat::dirs::home_or_empty()).join(r), None => PathBuf::from(p) }; f.is_absolute() && std::fs::metadata(&f).map_or(false, |m| m.is_dir()) }
 #[inline]
 fn line_bare_image_name(line: &str) -> Option<&str> {
     let t = line.trim_start().trim_start_matches(|c: char| matches!(c, '-' | '*' | '+' | '>' | '`' | ' ' | '\t'));
@@ -93,7 +93,12 @@ fn paths_with_cleaned(cleaned: &str, check_folders: bool) -> Vec<String> {
     for line in cleaned.lines() {
         let mut hit = false;
         for w in line.split(sep).filter(|w| !w.is_empty() && (w.len() <= 1024 || w.chars().count() <= 1024)) {
-            let p = bare(w);
+            let name = bare(w);
+            let decoded;
+            let p = if w.trim_start_matches(['*', '~']).starts_with("file://") {
+                decoded = crate::present::spelling::url_path(name);
+                decoded.as_str()
+            } else { name };
             if is_image(p) {
                 if !out.iter().any(|x| x == p) { out.push(p.to_string()) }
                 hit = true;
@@ -126,6 +131,29 @@ pub fn paths(text: &str) -> Vec<String> {
     let cleaned = without_code(text);
     let check_folders = has_bare_image_line(&cleaned);
     paths_with_cleaned(&cleaned, check_folders)
+}
+
+/// The owner may use a different OS. Parse without checking for folders
+/// on this computer, and leave all filesystem checks to that owner.
+pub(crate) fn peer_paths(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if !may(text) { return out }
+    for word in without_code(text).split(sep).filter(|w| !w.is_empty() && w.len() <= 3072) {
+        let mut p = bare(word).to_string();
+        if word.trim_start_matches(['*', '~']).starts_with("file://") {
+            if p.get(..10).is_some_and(|v| v.eq_ignore_ascii_case("localhost/")) { p.drain(..9); }
+            p = crate::md::refs::unpct(&p);
+            if matches!(p.as_bytes(), [b'/', c, b':', b'/' | b'\\', ..] if c.is_ascii_alphabetic()) { p.remove(0); }
+        }
+        if peer_image(&p) && !out.contains(&p) { out.push(p) }
+    }
+    out
+}
+pub(super) fn peer_image(p: &str) -> bool {
+    p.len() <= 1024 && has_ext(p) && !p.chars().any(char::is_control)
+        && (p.starts_with('/') || p.starts_with("~/") || matches!(p.as_bytes(), [c, b':', b'/' | b'\\', ..] if c.is_ascii_alphabetic()))
+        && !p.starts_with("//") && !p.split(['/', '\\']).any(|s| s == "." || s == "..")
+        && crate::md::links::share_route(p).is_none() && crate::md::links::blob_route(p).is_none()
 }
 
 const MIMG_PATHS_TTL: std::time::Duration = std::time::Duration::from_secs(30);
@@ -307,7 +335,8 @@ pub fn image_type(b: &[u8]) -> Result<&'static str, &'static str> {
 }
 /// Read a verified regular-file handle once, enforcing the size cap and unchanged metadata across the read.
 fn read_opened_image(mut f: std::fs::File, st: &std::fs::Metadata) -> Result<Vec<u8>, &'static str> {
-    if !st.is_file() || st.len() == 0 || st.len() > MI_BYTES { return Err("Image unavailable") }
+    if st.is_file() && st.len() == 0 { return Err("Image pending") }
+    if !st.is_file() || st.len() > MI_BYTES { return Err("Image unavailable") }
     let mut b = Vec::with_capacity(st.len() as usize);
     f.by_ref().take(st.len() + 1).read_to_end(&mut b).map_err(|_| "Image truncated")?;
     if b.len() as u64 != st.len() { return Err("Image truncated") }
@@ -317,12 +346,17 @@ fn read_opened_image(mut f: std::fs::File, st: &std::fs::Metadata) -> Result<Vec
 }
 /// mi_regular + mi_read: a regular file (not a link), 1..=24 MiB, opened without following, unchanged while read.
 pub fn read_image(file: &Path) -> Result<Vec<u8>, &'static str> {
+    read_stamped(file).map(|(b, _)| b)
+}
+type Stamped = (Vec<u8>, std::time::SystemTime);
+fn read_stamped(file: &Path) -> Result<Stamped, &'static str> {
     let before = std::fs::symlink_metadata(file).map_err(|_| "Image unavailable")?;
-    if !before.is_file() || before.file_type().is_symlink() || before.len() == 0 || before.len() > MI_BYTES { return Err("Image unavailable") }
+    if before.is_file() && before.len() == 0 { return Err("Image pending") }
+    if !before.is_file() || before.file_type().is_symlink() || before.len() > MI_BYTES { return Err("Image unavailable") }
     let f = std::fs::OpenOptions::new().read(true).custom_flags(crate::plat::fs::O_NONBLOCK | crate::plat::fs::O_NOFOLLOW).open(file).map_err(|_| "Image unavailable")?;
     let st = f.metadata().map_err(|_| "Image unavailable")?;
     if !st.is_file() || st.dev() != before.dev() || st.ino() != before.ino() || st.len() != before.len() { return Err("Image changed") }
-    read_opened_image(f, &st)
+    Ok((read_opened_image(f, &st)?, st.modified().unwrap_or_else(|_| std::time::SystemTime::now())))
 }
 /// mi_dir: <home>/message-images, private (0700, ours).
 fn snapshot_dir(home: &Path) -> Result<PathBuf, &'static str> {
@@ -361,6 +395,14 @@ fn normalize_system_aliases_under(file: PathBuf, root: &Path, aliases: &[(&str, 
     file
 }
 
+// Resolve only the configured home prefix. The bots directory, bot ID and
+// every component below them must still pass the no-link checks unchanged.
+pub(super) fn physical_bot_path(home: &Path, file: &Path) -> Option<PathBuf> {
+    let suffix = file.strip_prefix(home).ok()?;
+    if !suffix.starts_with("bots") { return None }
+    Some(crate::plat::fs::canonicalize(home).ok()?.join(suffix))
+}
+
 fn normalize_source_path(file: PathBuf) -> PathBuf {
     #[cfg(target_os = "macos")]
     {
@@ -374,12 +416,12 @@ fn normalize_source_path(file: PathBuf) -> PathBuf {
 
 fn source_with(src: &str, normalize: impl FnOnce(PathBuf) -> PathBuf) -> Result<PathBuf, &'static str> {
     // (Windows: a backslash is a separator there, not refused)
-    if src.len() > 1024 || src.contains(['\0', '\r', '\n']) || (cfg!(unix) && src.contains('\\')) || src.split(crate::plat::fs::SEPS).any(|x| x == "." || x == "..") { return Err("Invalid image path") }
+    if src.len() > 1024 || (cfg!(windows) && (src.chars().skip(2).any(|c| c == ':') || super::fm::check_win_path(src).is_err())) || !crate::present::spelling::local_spelling(src) || src.contains(['\0', '\r', '\n']) || (cfg!(unix) && src.contains('\\')) || src.split(crate::plat::fs::SEPS).any(|x| x == "." || x == "..") { return Err("Invalid image path") }
     let file = match src.strip_prefix("~/") { Some(rest) => PathBuf::from(crate::plat::dirs::home_or_empty()).join(rest), None => PathBuf::from(src) };
     let l = file.to_string_lossy().to_lowercase();
     if !file.is_absolute() || !(l.ends_with(".png") || l.ends_with(".jpg") || l.ends_with(".jpeg") || l.ends_with(".gif") || l.ends_with(".webp") || l.ends_with(".bmp")) { return Err("Invalid image path") }
     let file = normalize(file);
-    if !crate::plat::fs::no_link_on(&file).map_err(|_| "Invalid image path")? { return Err("Image symlink") }
+    if !crate::plat::fs::no_link_on(&file).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "Image pending" } else { "Invalid image path" })? { return Err("Image symlink") }
     Ok(file)
 }
 
@@ -416,32 +458,84 @@ pub fn set_thread(home: &Path, entry: &str, src: &str, thread: &str) -> bool {
     let ok = (|| { use std::io::Write; let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?; f.write_all(j.to_string().as_bytes())?; crate::plat::fs::rename(&tmp, &rf) })();
     let _ = std::fs::remove_file(&tmp); ok.is_ok()
 }
-fn read_source_bytes(link: impl FnOnce() -> Result<std::fs::File, &'static str>, src: &str, normalize: &impl Fn(PathBuf) -> PathBuf) -> Result<Vec<u8>, &'static str> {
+fn read_source_bytes(link: impl FnOnce() -> Result<std::fs::File, &'static str>, src: &str, normalize: &impl Fn(PathBuf) -> PathBuf) -> Result<Stamped, &'static str> {
     match source_with(src, normalize) {
         Ok(file) => {
-            let b = read_image(&file)?;
+            let b = read_stamped(&file)?;
             if source_with(src, normalize)? != file { return Err("") }
             Ok(b)
         }
         Err("Image symlink") => {
             let file = link()?;
             let md = file.metadata().map_err(|_| "Image unavailable")?;
-            read_opened_image(file, &md)
+            Ok((read_opened_image(file, &md)?, md.modified().unwrap_or_else(|_| std::time::SystemTime::now())))
         }
         Err(e) => Err(e),
     }
 }
+// A renderer may pause long enough for both metadata reads to agree, even after
+// writing a valid header. Never pin that incomplete version in an immutable ref.
+fn snapshot_type(b: &[u8], modified: std::time::SystemTime) -> Result<&'static str, &'static str> {
+    for (magic, min) in [
+        (&b"\x89PNG\r\n\x1a\n"[..], 24), (b"GIF87a", 10), (b"GIF89a", 10),
+        (b"BM", 26), (b"RIFF", 30), (b"\xff\xd8", 4),
+    ] {
+        if b.len() < min && (magic.starts_with(b) || b.starts_with(magic)) { return Err("Image pending") }
+    }
+    let ext = match image_type(b) {
+        Err(_) if b.starts_with(b"\xff\xd8") && !b.ends_with(b"\xff\xd9") => return Err("Image pending"),
+        other => other?,
+    };
+    let complete = match ext {
+        "png" => b.ends_with(b"\0\0\0\0IEND\xaeB`\x82"),
+        "jpg" => b.ends_with(b"\xff\xd9"),
+        "gif" => b.ends_with(b";"),
+        "webp" => b.len() as u64 >= 8 + u32::from_le_bytes(b[4..8].try_into().unwrap()) as u64,
+        "bmp" => b.len() >= u32::from_le_bytes(b[2..6].try_into().unwrap()) as usize,
+        _ => false,
+    };
+    // Some encoders append metadata or another exposure after the end of the
+    // primary image. Avoid mistaking an embedded thumbnail for the primary
+    // JPEG while it is still being written.
+    if complete { return Ok(ext) }
+    let marker: &[u8] = match ext {
+        "png" => b"\0\0\0\0IEND\xaeB`\x82",
+        "jpg" => b"\xff\xd9",
+        "gif" => b";",
+        _ => return Err("Image pending"),
+    };
+    if modified.elapsed().is_ok_and(|d| d.as_secs() >= 10) && b.windows(marker.len()).any(|w| w == marker) {
+        Ok(ext)
+    } else { Err("Image pending") }
+}
+fn store_image(out: &Path, b: &[u8]) -> Result<(), &'static str> {
+    match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(out) {
+        Ok(mut f) => { use std::io::Write; f.write_all(b).map_err(|_| "")? }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => { if read_image(out)? != b { return Err("Image snapshot changed") } }
+        Err(_) => return Err(""),
+    }
+    Ok(())
+}
+
+/// Do not create a message ref here. A fresh owner authorization is required
+/// for every read, even when the content-addressed bytes are already local.
+pub(super) fn peer_snapshot(home: &Path, bytes: &[u8], hash: &str, thread: String) -> Option<Snap> {
+    if bytes.len() as u64 > MI_BYTES || sha_hex(bytes) != hash { return None }
+    let ext = image_type(bytes).ok()?;
+    let path = snapshot_dir(home).ok()?.join(format!("{hash}.{ext}"));
+    store_image(&path, bytes).ok()?;
+    Some(Snap { path, thread: Some(thread) })
+}
+
 fn snapshot_inner(home: &Path, link: impl FnOnce() -> Result<std::fs::File, &'static str>, entry: &str, src: &str, thread: &str, normalize: impl Fn(PathBuf) -> PathBuf) -> Result<Snap, &'static str> {
     if entry.is_empty() || entry.len() > 1024 { return Err("") }
     let dir = snapshot_dir(home)?; let rf = dir.join(ref_name(entry, src));
     if rf.exists() { return lookup(home, entry, src) }
-    let b = read_source_bytes(link, src, &normalize)?;
-    let ext = image_type(&b)?; let name = format!("{}.{ext}", sha_hex(&b)); let out = dir.join(&name);
-    match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&out) {
-        Ok(mut f) => { use std::io::Write; f.write_all(&b).map_err(|_| "")? }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => { if read_image(&out)? != b { return Err("Image snapshot changed") } }
-        Err(_) => return Err(""),
-    }
+    let (b, modified) = read_source_bytes(link, src, &normalize)?;
+    let ext = snapshot_type(&b, modified)?;
+    let name = format!("{}.{ext}", sha_hex(&b));
+    let out = dir.join(&name);
+    store_image(&out, &b)?;
     let tmp = rf.with_extension(format!("json.{}", &sha_hex(&b)[..16]));
     let body = serde_json::json!({"image": name, "thread": thread}).to_string();
     let r = (|| { use std::io::Write; let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?; f.write_all(body.as_bytes())?; crate::plat::fs::rename(&tmp, &rf) })();
@@ -459,7 +553,9 @@ pub fn snapshot(home: &Path, entry: &str, src: &str, thread: &str) -> Result<Sna
 }
 /// The hub can supply a checked file handle when the named image is a symlink.
 pub(super) fn snapshot_with_link(home: &Path, entry: &str, src: &str, thread: &str, link: impl FnOnce() -> Result<std::fs::File, &'static str>) -> Result<Snap, &'static str> {
-    snapshot_inner(home, link, entry, src, thread, normalize_source_path)
+    snapshot_inner(home, link, entry, src, thread, |file| {
+        physical_bot_path(home, &file).unwrap_or_else(|| normalize_source_path(file))
+    })
 }
 
 #[cfg(test)]
@@ -467,7 +563,25 @@ mod tests {
     use super::*;
     // canonical: `source()` refuses a path with a link anywhere on it, so a TMPDIR that is itself a link (symlinked Linux /tmp, macOS /var) must be resolved first
     fn tmp(n: &str) -> crate::plat::tmp::TempDir { crate::plat::tmp::canonical(&format!("mi-{n}")) }
-    fn png(w: u32, h: u32) -> Vec<u8> { let mut v = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R']; v.extend(w.to_be_bytes()); v.extend(h.to_be_bytes()); v.extend([8, 6, 0, 0, 0]); v.extend([0u8; 16]); v }
+    fn png(w: u32, h: u32) -> Vec<u8> { let mut v = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R']; v.extend(w.to_be_bytes()); v.extend(h.to_be_bytes()); v.extend([8, 6, 0, 0, 0]); v.extend([0u8; 16]); v.extend_from_slice(b"\0\0\0\0IEND\xaeB`\x82"); v }
+    #[test]
+    fn jpeg_metadata_after_end_does_not_hide_the_image() {
+        let jpg = b"\xff\xd8\xff\xc0\x00\x08\x08\x00\x01\x00\x01\x00\xff\xd9metadata";
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(11);
+        assert_eq!(snapshot_type(jpg, old), Ok("jpg"));
+        assert!(snapshot_type(&jpg[..12], old).is_err());
+    }
+
+    #[test]
+    fn pending_image_urls_decode_once_and_only_grant_local_paths() {
+        let text = "![pending](file:///project/output%20image.png)";
+        assert_eq!(paths(text), ["/project/output image.png"]);
+        assert!(message_allowed(text, "/project/output image.png"));
+        assert!(!message_allowed(text, "/project/output%20image.png"));
+        assert!(paths("![pending](file://server/img.png)").is_empty());
+        assert!(!message_allowed("![pending](file:///root/%2e%2e/img.png)", "/root/../img.png"));
+    }
+
     /// Windows: an image an agent names as C:\\x\\y.png (the hub's own attachments are written so) is allowed, a climb under either separator is not.
     #[cfg(windows)] #[test] fn a_windows_path_is_allowed_and_a_climb_is_not() {
         let p = r"C:\x\home\attachments\t1\a-pasted-1.png";

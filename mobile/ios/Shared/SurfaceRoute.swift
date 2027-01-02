@@ -1,5 +1,13 @@
 import Foundation
 
+/// A foreground alert with an open reply belongs to the writer until sent or dismissed.
+struct ToastReply: Equatable {
+    var writing = false
+    func allowsDismissal(explicit: Bool, current: String?, original: String) -> Bool {
+        current == original && (explicit || !writing)
+    }
+}
+
 /// Where a surface outside the app asks it to go. The app takes it when it is ready (a cold launch included).
 enum SurfaceRoute: Equatable {
     case talk(hub: String, thread: String), needs, widgets, open(String), compose, project(hub: String, id: String, title: String)
@@ -23,4 +31,8 @@ enum SurfaceRoute: Equatable {
     }
     /// The thread, at its request when `ask` is given: the app's own link for the Live Activity.
     static func thread(_ hub: String, _ thread: String, ask: String = "") -> URL { url("island", ask.isEmpty ? ["hub": hub, "thread": thread] : ["hub": hub, "thread": thread, "ask": ask]) }
+}
+
+extension Overview.RowAt {
+    var destination: URL { SurfaceRoute.thread(hub, row.thread) }
 }

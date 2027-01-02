@@ -157,9 +157,9 @@ where F: Fn(&'static str, Value) -> Fut, Fut: std::future::Future<Output = Value
     let mut root = root.clone();
     if root["sheet_path"]["path"].as_array().map_or(true, Vec::is_empty) {
         // the project's top-level sheet first (KiCad keys the hierarchy by it: Hubble_DK's differs from its file's uuid), else the file's
-        let top = root_file.and_then(|f| std::fs::read_to_string(std::path::Path::new(f).with_extension("kicad_pro")).ok())
+        let top = root_file.and_then(|f| crate::plat::read_text(std::path::Path::new(f).with_extension("kicad_pro")).ok())
             .and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v["sheets"][0][0].as_str().map(str::to_string));
-        if let Some(u) = top.or_else(|| root_file.and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| root_uuid(&t))) { root["sheet_path"]["path"] = json!([{"value": u}]); }
+        if let Some(u) = top.or_else(|| root_file.and_then(|f| crate::plat::read_text(f).ok()).and_then(|t| root_uuid(&t))) { root["sheet_path"]["path"] = json!([{"value": u}]); }
     }
     let mut docs = vec![root.clone()]; let mut i = 0;
     while i < docs.len() && docs.len() < 400 {
@@ -208,26 +208,41 @@ pub fn root_uuid(text: &str) -> Option<String> {
     }
     None
 }
+// A shared symbol has one id but a reference per sheet path. Multi-unit parts
+// have several ids for the same reference. Keep both distinctions across save.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct Target { id: String, sheet: String, reference: String }
+
+fn target(doc: &Value, it: &Value) -> Target {
+    let mut sheet = String::new();
+    for part in doc["sheet_path"]["path"].as_array().into_iter().flatten() {
+        if let Some(id) = part["value"].as_str() { sheet.push('/'); sheet.push_str(id); }
+    }
+    Target { id: it["id"]["value"].as_str().unwrap_or("").into(), sheet, reference: reference(it).into() }
+}
+
 /// What an edit does: per sheet document, the symbols to update (each symbol once: a sheet used several times has one symbol and several
 /// instances, and KiCad keeps its fields per symbol, its Reference per instance); the field's value before; the references found; the
 /// other instances' references that take the same value (`shared`).
-pub struct Plan { pub todo: Vec<(Value, Vec<Value>)>, pub was: String, pub found: Vec<String>, pub shared: Vec<String> }
+pub struct Plan { targets: Vec<Target>, pub todo: Vec<(Value, Vec<Value>)>, pub was: String, pub found: Vec<String>, pub shared: Vec<String> }
 pub fn plan_sheets(sheets: &[(Value, Vec<Value>)], refs: &[String], field: &str, value: &str) -> Plan {
     use std::collections::{BTreeSet, HashMap};
     let id = |it: &Value| it["id"]["value"].as_str().unwrap_or("").to_string();
+    let mut targets = Vec::new();
     let mut refs_of: HashMap<String, BTreeSet<String>> = HashMap::new();
     for (_, items) in sheets { for it in items { refs_of.entry(id(it)).or_default().insert(reference(it).to_string()); } }
     let (mut todo, mut done, mut found, mut shared, mut was) = (vec![], BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), String::new());
     for (doc, items) in sheets {
         let mut mine = vec![];
         for it in items.iter().filter(|it| refs.iter().any(|r| r == reference(it))) {
+            targets.push(target(doc, it));
             found.insert(reference(it).to_string());
             for r in refs_of.get(&id(it)).into_iter().flatten() { if !refs.contains(r) { shared.insert(r.clone()); } }
             if current(it, field) != value && done.insert(id(it)) { if was.is_empty() { was = current(it, field); } mine.push(set_field(it.clone(), field, value)); }
         }
         if !mine.is_empty() { todo.push((doc.clone(), mine)); }
     }
-    Plan { todo, was, found: found.into_iter().collect(), shared: shared.into_iter().collect() }
+    Plan { targets, todo, was, found: found.into_iter().collect(), shared: shared.into_iter().collect() }
 }
 /// Every sheet instance's symbols, read through `call`.
 async fn read_sheets<F, Fut>(call: &F, root: &Value, root_file: Option<&str>) -> Result<Vec<(Value, Vec<Value>)>, String>
@@ -246,28 +261,62 @@ where F: Fn(&'static str, Value) -> Fut, Fut: std::future::Future<Output = Value
     if !missing.is_empty() { return Err(format!("no symbol {} in the schematic (none of its sheets has it)", missing.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "))) }
     Ok(p)
 }
-/// After the edit, in KiCad: every reference's field reads `value`, else which do not (the edit is never said made when it is not).
-async fn read_back<F, Fut>(call: &F, root: &Value, root_file: Option<&str>, refs: &[String], field: &str, value: &str) -> Result<(), String>
-where F: Fn(&'static str, Value) -> Fut, Fut: std::future::Future<Output = Value> {
-    let sheets = read_sheets(call, root, root_file).await?;
-    let wrong: Vec<String> = refs.iter().filter(|r| !sheets.iter().any(|(_, items)| items.iter().any(|it| reference(it) == r.as_str() && current(it, field) == value))).cloned().collect();
+fn verify_live(sheets: &[(Value, Vec<Value>)], targets: &[Target], refs: &[String], field: &str, value: &str) -> Result<(), String> {
+    let mut missing: std::collections::HashSet<_> = targets.iter().collect();
+    for (doc, items) in sheets {
+        for it in items {
+            let key = target(doc, it);
+            if !key.id.is_empty() && missing.contains(&key) && current(it, field) == value { missing.remove(&key); }
+        }
+    }
+    let wrong: Vec<_> = refs.iter().filter(|r| missing.iter().any(|t| t.reference == **r)).cloned().collect();
     if wrong.is_empty() { Ok(()) } else { Err(format!("KiCad did not take the change for {}", wrong.join(", "))) }
 }
-/// The saved files: whether every reference's symbol carries `field` = `value` in the schematic's sheet files (the file read back, never
-/// the API's word alone). A symbol block is found by its instance's `(reference "R")`, or by `(property "Reference" "R" ...)` when the
-/// symbol has no `(instances ...)` block (KiCad 6 / single-sheet schematics); its field by the property's name.
-pub fn file_shows(texts: &[String], reference: &str, field: &str, value: &str) -> bool {
-    let esc_ref = reference.replace('\\', "\\\\").replace('"', "\\\"");
-    let esc = value.replace('\\', "\\\\").replace('"', "\\\"");
-    texts.iter().any(|t| symbol_blocks(t).into_iter().any(|b| block_has_ref(b, &esc_ref) && block_has(b, field, &esc, value)))
+async fn read_back<F, Fut>(call: &F, root: &Value, root_file: Option<&str>, plan: &Plan, refs: &[String], field: &str, value: &str) -> Result<(), String>
+where F: Fn(&'static str, Value) -> Fut, Fut: std::future::Future<Output = Value> {
+    verify_live(&read_sheets(call, root, root_file).await?, &plan.targets, refs, field, value)
 }
-fn block_has_ref(b: &str, esc_ref: &str) -> bool {
-    if b.contains(&format!("(reference \"{esc_ref}\")")) { return true }
-    if b.contains("(instances") { return false }
-    let pat = format!("(property \"Reference\" \"{esc_ref}\"");
-    b.match_indices(&pat).any(|(i, _)| {
-        b.as_bytes().get(i + pat.len()).is_some_and(|c| c.is_ascii_whitespace() || *c == b')')
+
+fn matches_instance(x: &super::sexpr::Sx, t: &Target, project: &str) -> bool {
+    if t.id.is_empty() || x.attr("uuid") != t.id { return false }
+    let instances = x.get("instances");
+    if instances.name().is_empty() {
+        return x.all("property").any(|p| p.arg(0) == "Reference" && p.arg(1) == t.reference)
+    }
+    // As in bom::insts, prefer the current project when present.
+    let own = instances.all("project").any(|p| p.arg(0) == project);
+    instances.all("project").filter(|p| !own || p.arg(0) == project).any(|p| {
+        p.all("path").any(|q| (t.sheet.is_empty() || q.arg(0) == t.sheet) && q.attr("reference") == t.reference)
     })
+}
+
+fn saved_shows(texts: &[String], targets: &[Target], project: &str, field: &str, value: &str) -> bool {
+    verify_blocks(texts, targets, project, field, value, symbol_blocks)
+}
+
+// Walk in file order so an early single-part hit still stops on its own sheet.
+// Only the pending ids survive across sheets, never parsed trees or file data.
+fn verify_blocks(texts: &[String], targets: &[Target], project: &str, field: &str, value: &str,
+                 cut: impl Fn(&str) -> Vec<&str>) -> bool {
+    let mut pending = std::collections::HashMap::<&str, Vec<&Target>>::new();
+    for t in targets { pending.entry(&t.id).or_default().push(t); }
+    let esc = value.replace('\\', "\\\\").replace('"', "\\\"");
+    for text in texts {
+        for b in cut(text) {
+            let x = super::sexpr::parse(b.as_bytes());
+            let id = x.attr("uuid");
+            let Some(group) = pending.get_mut(id) else { continue };
+            // Copied sheets can reuse a UUID. The first block matching the full
+            // target decides it, so a later duplicate cannot mask a bad field.
+            let before = group.len();
+            group.retain(|t| !matches_instance(&x, t, project));
+            if group.len() == before { continue }
+            if !block_has(b, field, &esc, value) { return false }
+            if group.is_empty() { pending.remove(id); }
+            if pending.is_empty() { return true }
+        }
+    }
+    false
 }
 fn block_has(b: &str, field: &str, esc: &str, value: &str) -> bool {
     match field {
@@ -304,7 +353,7 @@ fn match_close(t: &str) -> usize {
     t.len()
 }
 /// The schematic's sheet files (the root and every .kicad_sch beside it).
-fn sheet_texts(sch: &str) -> Vec<String> { super::savegate::files_of(sch).iter().filter_map(|f| std::fs::read_to_string(f).ok()).collect() }
+fn sheet_texts(sch: &str) -> Vec<String> { super::savegate::files_of(sch).iter().filter_map(|f| crate::plat::read_text(f).ok()).collect() }
 /// What the panel says when other instances take the value too.
 pub fn shared_note(refs: &[String], shared: &[String]) -> Option<String> {
     (!shared.is_empty()).then(|| format!("{} sits in a sheet used more than once, and KiCad keeps one value per symbol there: {} has it too", refs.join(", "), shared.join(", ")))
@@ -333,6 +382,37 @@ where F: Fn(&'static str, Value) -> Fut, Fut: std::future::Future<Output = Value
         n += items.len();
     }
     Ok(n)
+}
+
+async fn finish_headless<F, Fut>(call: &F, doc: &Value, sch: &str, pro: &str, sheets_clean: bool, plan: Plan, refs: &[String], field: &str, value: &str) -> Result<(usize, String, Vec<String>), String>
+where F: Fn(&'static str, Value) -> Fut, Fut: std::future::Future<Output = Value> {
+    // Omit sheet_path to ask KiCad about the entire hierarchy. Even after CMA_DROP
+    // a refused EndCommit can leave edits live, but closing would lose earlier work too.
+    let mut root = doc.clone();
+    if let Some(d) = root.as_object_mut() { d.remove("sheet_path"); }
+    let clean = !plan.todo.is_empty() && sheets_clean && ok_of(&call("kiapi.common.commands.GetDocumentModifiedState",
+        json!({"document": root})).await).is_ok_and(|m| m["state"] == "DMS_UNMODIFIED");
+    let discard = |why: String| async move {
+        if !clean { return why }
+        match ok_of(&call("kiapi.common.commands.CloseDocument", json!({"document": doc})).await) {
+            Ok(_) => why, Err(e) => format!("{why}. CloseDocument: {e}"),
+        }
+    };
+    let n = match commit(call, &plan.todo, field, refs, value).await {
+        Ok(n) => n, Err(e) => return Err(discard(e).await),
+    };
+    if n > 0 {
+        if let Err(e) = read_back(call, doc, Some(sch), &plan, refs, field, value).await { return Err(discard(e).await) }
+        ok_of(&call("kiapi.common.commands.SaveDocument", json!({"document": doc})).await).map_err(|e| format!("SaveDocument: {e}"))?;
+    }
+    // A live match alone cannot confirm even a no-op without an editor.
+    let project = std::path::Path::new(pro).file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let (file, targets, f, v) = (sch.to_owned(), plan.targets, field.to_owned(), value.to_owned());
+    if !tokio::task::spawn_blocking(move || saved_shows(&sheet_texts(&file), &targets, &project, &f, &v)).await.unwrap_or(false) {
+        if n == 0 { return Err(format!("{field} = {value} for {} is in the open copy but is not saved yet.", refs.join(", "))) }
+        return Err(format!("the schematic was saved, but the saved file does not show {field} = {value} for {}: not kept", refs.join(", ")))
+    }
+    Ok((n, plan.was, plan.shared))
 }
 
 /// `mgmt.bom.edit`: {via: "kicad"|"file", changed}.
@@ -364,8 +444,8 @@ pub async fn edit(hub: &Arc<Hub>, pro: &str, sch: &str, p: &Value) -> Result<Val
         let mut upgrade = None;
         if todo > 0 {
             for (d, items) in &plan.todo { deferred += deferred_of(&embed::commit_as(&gui, &who, d, items.clone(), &message(&field, &refs, &value)).await?); }
-            // KiCad's word for it: every reference reads the value now (a deferred edit is applied when the person finishes there)
-            if deferred == 0 { read_back(&call, &doc, Some(&root_file), &refs, &field, &value).await?; }
+            // KiCad's word for it: every planned symbol instance reads the value now (a deferred edit is applied when the person finishes there)
+            if deferred == 0 { read_back(&call, &doc, Some(&root_file), &plan, &refs, &field, &value).await?; }
             // a KiCad the person has not on screen (pre-warmed, or its view closed): nobody would save the change there, and it would go with
             // that KiCad; it is saved at once, as the headless path does
             // (co-editing runtimes only: there a save of the person's own unsaved edits too is by design; before, it is never done for them)
@@ -376,8 +456,8 @@ pub async fn edit(hub: &Arc<Hub>, pro: &str, sch: &str, p: &Value) -> Result<Val
                 saved = embed::gui_call_as(&gui, "kiapi.common.commands.SaveDocument", json!({"document": doc}), &who).await["ok"] == true;
                 if !saved { upgrade = None; }
                 // saved only when the saved files show it
-                if saved { let (t, r, f, v) = (sheet_texts(&sch), refs.clone(), field.clone(), value.clone());
-                    let ok = tokio::task::spawn_blocking(move || r.iter().all(|x| file_shows(&t, x, &f, &v))).await.unwrap_or(false);
+                if saved { let (t, targets, project, f, v) = (sheet_texts(&sch), plan.targets, std::path::Path::new(pro).file_stem().unwrap_or_default().to_string_lossy().into_owned(), field.clone(), value.clone());
+                    let ok = tokio::task::spawn_blocking(move || saved_shows(&t, &targets, &project, &f, &v)).await.unwrap_or(false);
                     if !ok { return Err(format!("KiCad saved the schematic, but the saved file does not show {} = {value} for {}: not kept", field, refs.join(", "))) } }
             }
             if !saved { embed::unsaved_update(pro, |u| u.touched()); }
@@ -416,16 +496,9 @@ pub async fn edit(hub: &Arc<Hub>, pro: &str, sch: &str, p: &Value) -> Result<Val
         if !live.reserve_cleanup() || crate::agents::design::raw_commit_open(pro) {
             return Err("A KiCad edit is in progress. Retry the BOM change when it finishes.".into())
         }
-        let n = commit(&call, &plan.todo, &field, &refs, &value).await?;
-        if n > 0 {
-            read_back(&call, &doc, Some(&doc_path), &refs, &field, &value).await?;
-            ok_of(&call("kiapi.common.commands.SaveDocument", json!({"document": doc})).await).map_err(|e| format!("SaveDocument: {e}"))?;
-            let (t, r, f, v) = (sheet_texts(&doc_path), refs.clone(), field.clone(), value.clone());
-            if !tokio::task::spawn_blocking(move || r.iter().all(|x| file_shows(&t, x, &f, &v))).await.unwrap_or(false) {
-                return Err(format!("the schematic was saved, but the saved file does not show {field} = {value} for {}: not kept", refs.join(", ")))
-            }
-        }
-        Ok::<(usize, String, Vec<String>), String>((n, plan.was, plan.shared))
+        let sheets_clean = !plan.todo.is_empty() && (!super::blood::is_cli(&ipc::runtime(hub).await.cli)
+            || super::blood::schematics_clean(pro).await);
+        finish_headless(&call, &doc, &doc_path, pro, sheets_clean, plan, &refs, &field, &value).await
     }.await;
     ag.lock_http("release", &json!({"name": name, "holder": holder})).await;
     let (n, was, shared) = r?;
@@ -493,6 +566,50 @@ mod tests {
             match ty { "kiapi.common.commands.GetItems" => json!({"ok": true, "message": {"items": [sym("R1", 1, vec![])]}}), "kiapi.common.commands.BeginCommit" => json!({"ok": true, "message": {"id": {"value": "c1"}}}), _ => json!({"ok": true, "message": {}}) }
         }) }
     }
+    #[tokio::test] async fn refused_commit_and_two_retries_never_save_or_claim_success() {
+        let doc = json!({"type": "DOCTYPE_SCHEMATIC", "sheet_path": {"path": [{"value":"root"}]}});
+        let state = std::cell::Cell::new("DMS_UNMODIFIED");
+        let closes = std::cell::Cell::new(0);
+        let refs = vec!["U1".to_string()];
+        let disk: Vec<_> = (1..=3).map(|unit| sym("U1", unit, vec![])).collect();
+        let live = std::cell::RefCell::new(disk.clone());
+        let call = |ty: &'static str, msg: Value| std::future::ready(match ty.rsplit('.').next().unwrap() {
+            "GetDocumentModifiedState" => {
+                assert_eq!(msg["document"], json!({"type": "DOCTYPE_SCHEMATIC"}));
+                json!({"ok": state.get() != "error", "message": {"state": state.get()}})
+            }
+            "BeginCommit" => json!({"ok": true, "message": {"id": {"value": "c1"}}}),
+            "UpdateItems" => { live.replace(msg["items"].as_array().unwrap().clone()); json!({"ok": true}) }
+            "EndCommit" if msg["action"] == "CMA_COMMIT" => json!({"ok": false, "error": "Duplicate connectivity source identity"}),
+            "EndCommit" => json!({"ok": true}), // CMA_DROP leaves the edits live
+            "CloseDocument" => { closes.set(closes.get() + 1); live.replace(disk.clone()); json!({"ok": true}) }
+            _ => panic!("unexpected command {ty}, especially SaveDocument"),
+        });
+        let edit = |sheets_clean| {
+            let plan = plan_sheets(&[(doc.clone(), live.borrow().clone())], &refs, "value", "22k");
+            finish_headless(&call, &doc, "/missing/root.kicad_sch", "root.kicad_pro", sheets_clean, plan, &refs, "value", "22k")
+        };
+        for _ in 0..3 {
+            assert_eq!(edit(true).await.unwrap_err(), "EndCommit: Duplicate connectivity source identity");
+            assert_eq!(*live.borrow(), disk);
+        }
+        assert_eq!(closes.get(), 3);
+        live.replace(disk.iter().cloned().map(|it| set_field(it, "value", "22k")).collect());
+        assert!(edit(true).await.unwrap_err().contains("open copy but is not saved yet"));
+        assert_eq!(closes.get(), 3);
+        for (before, sheets_clean) in [("DMS_MODIFIED", true), ("error", true), ("unknown", true), ("DMS_UNMODIFIED", false)] {
+            state.set(before);
+            let mut prior = disk.clone();
+            prior[0] = set_field(prior[0].clone(), "mpn", "agent");
+            live.replace(prior);
+            assert_eq!(edit(sheets_clean).await.unwrap_err(), "EndCommit: Duplicate connectivity source identity");
+            assert_eq!(current(&live.borrow()[0], "mpn"), "agent");
+            let unsaved = live.borrow().clone();
+            assert!(edit(sheets_clean).await.unwrap_err().contains("open copy but is not saved yet"));
+            assert_eq!(*live.borrow(), unsaved);
+            assert_eq!(closes.get(), 3);
+        }
+    }
     #[tokio::test] async fn a_commit_is_always_ended_on_the_schematic() {
         let doc = json!({"type": "DOCTYPE_SCHEMATIC", "sheet_path": {}});
         let refs = vec!["R1".to_string()];
@@ -520,5 +637,69 @@ mod tests {
         let once = plan_sheets(&sheets, &r(&["R7"]), "mpn", "X"); assert_eq!(once.todo[0].0, c, "a sheet used once: its own document"); assert!(once.shared.is_empty());
         let flat = plan_sheets(&sheets, &r(&["C103"]), "mpn", "X"); assert_eq!(flat.todo[0].0, root);
         assert!(plan_sheets(&sheets, &r(&["Q9"]), "mpn", "X").found.is_empty(), "not there: nothing found (the edit refuses, naming it)");
+    }
+    #[test]
+    fn verify_every_unit_and_sheet_instance() {
+        let doc = |id: &str| json!({"sheet_path":{"path":[{"value":id}]}});
+        let a = sym("U1", 1, vec![]);
+        let b = sym("U1", 2, vec![]);
+        let mut c = sym("U2", 1, vec![]);
+        c["id"] = a["id"].clone();
+        let mut sheets = vec![(doc("a"), vec![a,b]), (doc("b"), vec![c])];
+        let refs = vec!["U1".into(), "U2".into()];
+        let plan = plan_sheets(&sheets, &refs, "value", "new");
+        assert_eq!(plan.targets.len(), 3);
+        let check = |s: &[(Value, Vec<Value>)]| verify_live(s, &plan.targets, &refs, "value", "10k");
+        assert_eq!(check(&sheets), Ok(()));
+        sheets[0].1[1]["value_field"]["text"]["text"] = json!("old");
+        assert_eq!(check(&sheets).unwrap_err(), "KiCad did not take the change for U1");
+        sheets[0].1.pop();
+        assert_eq!(check(&sheets[..1]).unwrap_err(), "KiCad did not take the change for U1, U2");
+
+        let shared = r#"(symbol (lib_id "x") (uuid "U1-1") (property "Value" "A\\B\"C")
+          (instances (project "foreign" (path "/b" (reference "U2")))
+                     (project "here" (path "/a" (reference "U1")) (path "/b" (reference "U2")))))"#;
+        let unit = r#"(symbol (lib_id "x") (uuid "U1-2") (property "Value" "A\\B\"C") (property "Reference" "U1"))"#;
+        let saved = |first: &str, last: &str| saved_shows(&[first.into(), last.into()], &plan.targets, "here", "value", "A\\B\"C");
+        assert!(saved(shared, unit));
+        let cuts = std::cell::Cell::new(0);
+        assert!(verify_blocks(&[shared.into(), unit.into(), String::new()], &plan.targets, "here", "value", "A\\B\"C", |text| {
+            cuts.set(cuts.get() + 1);
+            symbol_blocks(text)
+        }));
+        assert_eq!(cuts.get(), 2, "each needed sheet and its library cut once");
+        assert!(!saved(shared, ""));
+        assert!(!saved(shared, &unit.replace("U1-2", "U1-3")));
+        assert!(!saved(shared, &unit.replace("A", "Z")));
+        assert!(!saved(&shared.replace("(reference \"U1\")) (path \"/b\"", "(reference \"U1\")) (path \"/c\""), unit));
+    }
+
+    #[test]
+    fn copied_sheets_share_an_id_but_verify_independently() {
+        let target = |sheet: &str, reference: &str| Target {
+            id: "X".into(), sheet: sheet.into(), reference: reference.into(),
+        };
+        let targets = [target("/a", "R1"), target("/b", "R101")];
+        let a = r#"(symbol (lib_id "R") (uuid "X") (property "Value" "new")
+            (instances (project "here" (path "/a" (reference "R1")))))"#;
+        let b = r#"(symbol (lib_id "R") (uuid "X") (property "Value" "new")
+            (instances (project "here" (path "/b" (reference "R101")))))"#;
+        let stale = b.replace("new", "old");
+        let saved = |first: &str, last: &str, wanted: &[Target]| {
+            saved_shows(&[first.into(), last.into()], wanted, "here", "value", "new")
+        };
+        for (first, last) in [(a, b), (b, a)] {
+            assert!(saved(first, last, &targets[..1]));
+            assert!(saved(first, last, &targets[1..]));
+            assert!(saved(first, last, &targets));
+        }
+        for (first, last) in [(a, stale.as_str()), (stale.as_str(), a)] {
+            assert!(saved(first, last, &targets[..1]));
+            assert!(!saved(first, last, &targets[1..]));
+            assert!(!saved(first, last, &targets));
+        }
+        assert!(!saved(a, "", &targets));
+        assert!(saved(b, &stale, &targets[1..]));
+        assert!(!saved(&stale, b, &targets[1..]));
     }
 }

@@ -1,9 +1,9 @@
-//! Install KiCad (0.14's `kicad-install` on Settings > CAD: core/kicad_install and server/kicad's `KiCad.install`). The published Backplane
+//! Install KiCad (0.14's `kicad-install` on Settings > Editors: core/kicad_install and server/kicad's `KiCad.install`). The published Backplane
 //! KiCad for this hub's OS and architecture, downloaded from its GitHub release, checked against the digest pinned here and the release's
 //! SHA256SUMS, unpacked beside the hub's data (`<home>/kicad/<version>`, where `ipc::runtime` looks) and only then moved into place.
 //! Nothing privileged ever runs: no sudo, no package manager, nothing outside that folder, so there is no password to ask for.
 //! `kicad.install {consent:true}` runs it detached (its own process group, its output into `<home>/kicad/.install.log`, so a hub
-//! restart neither kills it nor leaves it half-placed) and says how it goes in the info key `kicad.install` (Settings > CAD's row).
+//! restart neither kills it nor leaves it half-placed) and says how it goes in the info key `kicad.install` (Settings > Editors's row).
 //! It refuses without the person's consent, while one runs, on a hub with no published package, and when KiCad is already found.
 use crate::hub::Hub;
 use serde_json::json;
@@ -87,21 +87,21 @@ pub struct Package { pub platform: &'static str, pub version: &'static str, pub 
 // Keep a compatible Apple silicon runtime for Macs below the current build's deployment target.
 const MAC_15: Package = Package { platform: "darwin-arm64", version: "10.99.0-bp.13.6", release: "backplane-kicad-v10.99.0-bp.13.6", asset: "backplane-kicad-darwin-arm64-10.99.0-bp.13.6.tar.gz", sha256: "bf8ac75a6e009dbe9941397ab3188901c25b2f3c1e123f128ce1f381f3723808", format: "tar.gz", cli: "bin/kicad-cli", size: 1118273079, caps: &[], min_os: &[15, 0] };
 // scripts/kicad-pin.py updates one line per platform. The signed feed can supply a newer compatible pin.
-pub const LINUX: Package = Package { platform: "linux-x86_64", version: "10.99.0-bp.17.4", release: "backplane-kicad-v10.99.0-bp.17.4", asset: "backplane-kicad-linux-x86_64-10.99.0-bp.17.4.tar.gz", sha256: "064e8028109823405c8215430d463fbe4cf000b344c9ccda23a2c2d42c7e3901", format: "tar.gz", cli: "bin/kicad-cli", size: 1036196195, caps: &[], min_os: &[] };
+pub const LINUX: Package = Package { platform: "linux-x86_64", version: "10.99.0-bp.17.6", release: "backplane-kicad-v10.99.0-bp.17.6", asset: "backplane-kicad-linux-x86_64-10.99.0-bp.17.6.tar.gz", sha256: "8e08c2079edcc4016c0d3c16218c6b46b92a54abff7944449e8f5dfb8c97b589", format: "tar.gz", cli: "bin/kicad-cli", size: 1036201640, caps: &[], min_os: &[] };
 // linux-aarch64 (#1871): no runtime with this asset is published yet. Until scripts/kicad-pin.py writes this line from one, its fields fail
 // `check_package` and `pick` says none is published for this computer (NoPackage), as before.
 pub const LINUX_ARM: Package = Package { platform: "linux-aarch64", version: "", release: "", asset: "", sha256: "PIN-ME", format: "tar.gz", cli: "bin/kicad-cli", size: 0, caps: &[], min_os: &[] };
-pub const MAC: Package = Package { platform: "darwin-arm64", version: "10.99.0-bp.17.4", release: "backplane-kicad-v10.99.0-bp.17.4", asset: "backplane-kicad-darwin-arm64-10.99.0-bp.17.4.tar.gz", sha256: "6981db206b31fe8348c8e20546f8213d2e34e33b141f26366939cf1b0abbb7a4", format: "tar.gz", cli: "bin/kicad-cli", size: 1119674964, caps: &[], min_os: &[26, 0] };
-pub const WINDOWS: Package = Package { platform: "windows-x86_64", version: "10.99.0-bp.17.4", release: "backplane-kicad-v10.99.0-bp.17.4", asset: "backplane-kicad-windows-x86_64-10.99.0-bp.17.4.zip", sha256: "542ec19a91a8eb035a806da3dfa57723bed6bbbe36568810dd1dfb4f381b98f0", format: "zip", cli: "bin/kicad-cli.exe", size: 877410641, caps: &[], min_os: &[] };
-// KiCad Blood runtimes (10.99.0-bp.18.0+, now 18.2 from source e668ecac7a). Kept beside the regular pins so new installs can choose either line via DEFAULT_BLOOD.
-pub const LINUX_BLOOD: Package = Package { platform: "linux-x86_64", version: "10.99.0-bp.18.2", release: "backplane-kicad-v10.99.0-bp.18.2", asset: "backplane-kicad-linux-x86_64-10.99.0-bp.18.2.tar.gz", sha256: "d540884f3ef8070074270f232b164ae7897461a76fbec823b1bc3c003a0cd657", format: "tar.gz", cli: "bin/blood-kicad-cli", size: 844536781, caps: &[], min_os: &[] };
-pub const MAC_BLOOD: Package = Package { platform: "darwin-arm64", version: "10.99.0-bp.18.2", release: "backplane-kicad-v10.99.0-bp.18.2", asset: "backplane-kicad-darwin-arm64-10.99.0-bp.18.2.tar.gz", sha256: "749beb43ea382acc799f4c8272c40fc5ad49a5e3517063f0063455cd3c790efe", format: "tar.gz", cli: "bin/blood-kicad-cli", size: 757042346, caps: &[], min_os: &[15, 0] };
-pub const WINDOWS_BLOOD: Package = Package { platform: "windows-x86_64", version: "10.99.0-bp.18.2", release: "backplane-kicad-v10.99.0-bp.18.2", asset: "backplane-kicad-windows-x86_64-10.99.0-bp.18.2.zip", sha256: "4d8aea5f2739ac43d936088e3033111b8bfee31797eef8e56fa2a3787d68af57", format: "zip", cli: "bin/blood-kicad-cli.exe", size: 787740610, caps: &[], min_os: &[] };
-/// Whether Settings > Labs offers to download and install experimental KiCad Blood (18.0+) and `kicad.install` accepts it.
+pub const MAC: Package = Package { platform: "darwin-arm64", version: "10.99.0-bp.17.6", release: "backplane-kicad-v10.99.0-bp.17.6", asset: "backplane-kicad-darwin-arm64-10.99.0-bp.17.6.tar.gz", sha256: "150ff3816f9432aa939c57e1cccbe456b1889a8d1020195f1913d0d137af979f", format: "tar.gz", cli: "bin/kicad-cli", size: 1119693100, caps: &[], min_os: &[26, 0] };
+pub const WINDOWS: Package = Package { platform: "windows-x86_64", version: "10.99.0-bp.17.6", release: "backplane-kicad-v10.99.0-bp.17.6", asset: "backplane-kicad-windows-x86_64-10.99.0-bp.17.6.zip", sha256: "ae61a016a76b846bf1580984e3abff180ec024ca25bfb096e4953dfee8776e88", format: "zip", cli: "bin/kicad-cli.exe", size: 877413553, caps: &[], min_os: &[] };
+// Backplane-eCAD runtimes (10.99.0-bp.18.0+, now 18.8 from source 1e96350dc6). Kept beside the regular pins so new installs can choose either line via DEFAULT_BLOOD.
+pub const LINUX_BLOOD: Package = Package { platform: "linux-x86_64", version: "10.99.0-bp.18.8", release: "backplane-kicad-v10.99.0-bp.18.8", asset: "backplane-kicad-linux-x86_64-10.99.0-bp.18.8.tar.gz", sha256: "89fc295b7412243b457d9957e7202ee135cb4bf7253b276ee4ec551265998f46", format: "tar.gz", cli: "bin/blood-kicad-cli", size: 858370941, caps: &[], min_os: &[] };
+pub const MAC_BLOOD: Package = Package { platform: "darwin-arm64", version: "10.99.0-bp.18.8", release: "backplane-kicad-v10.99.0-bp.18.8", asset: "backplane-kicad-darwin-arm64-10.99.0-bp.18.8.tar.gz", sha256: "c6b6d3eae7b56d4c646c16c7e4e3a0851ff8e9e041087a7c360ea943325ceb90", format: "tar.gz", cli: "bin/blood-kicad-cli", size: 765404214, caps: &[], min_os: &[15, 0] };
+pub const WINDOWS_BLOOD: Package = Package { platform: "windows-x86_64", version: "10.99.0-bp.18.8", release: "backplane-kicad-v10.99.0-bp.18.8", asset: "backplane-kicad-windows-x86_64-10.99.0-bp.18.8.zip", sha256: "3a731cd02937cf01e9851ee3cad2fdb9e4bc9cc08eb19a58566262daa1e8e39d", format: "zip", cli: "bin/blood-kicad-cli.exe", size: 799241570, caps: &[], min_os: &[] };
+/// Whether Settings > Labs offers to download and install experimental Backplane-eCAD (18.0+) and `kicad.install` accepts it.
 /// False stops new downloads of it; whoever has it keeps it.
-/// "Use KiCad Blood" and "Go back" depend only on what is on disk.
+/// "Use Backplane-eCAD" and "Go back" depend only on what is on disk.
 pub const OFFER_BLOOD: bool = true;
-/// Whether a new install gets KiCad Blood (18.0+) by default; false keeps regular KiCad (17.x) for new installs while Blood stays opt-in under Settings > Labs.
+/// Whether a new install gets Backplane-eCAD (18.0+) by default; false keeps regular KiCad (17.x) for new installs while Backplane-eCAD stays opt-in under Settings > Labs.
 pub const DEFAULT_BLOOD: bool = false;
 const _: () = assert!(!DEFAULT_BLOOD || OFFER_BLOOD, "DEFAULT_BLOOD requires OFFER_BLOOD");
 /// A package's download in words: "about 1.1 GB", "about 980 MB"; "about 1 GB" while its size is not known (a placeholder pin).
@@ -111,9 +111,9 @@ pub fn size_words(p: &Package) -> String {
 }
 /// Where regular Backplane KiCad releases are (said in the consent note, and the fetch's download base).
 pub const FROM: &str = "github.com/BackplaneWorks/Backplane_KiCad";
-/// Where experimental KiCad Blood releases are (said in the Labs consent note, and the fetch's download base).
-pub const BLOOD_FROM: &str = "github.com/BackplaneWorks/kicad-blood";
-/// The release repository for `p`: `BLOOD_FROM` for KiCad Blood packages, `FROM` for regular Backplane KiCad.
+/// Where experimental Backplane-eCAD releases are (said in the Labs consent note, and the fetch's download base).
+pub const BLOOD_FROM: &str = "github.com/BackplaneWorks/Backplane-eCAD";
+/// The release repository for `p`: `BLOOD_FROM` for Backplane-eCAD packages, `FROM` for regular Backplane KiCad.
 pub fn from_for(p: &Package) -> &'static str { if is_blood_package(p) { BLOOD_FROM } else { FROM } }
 
 /// Install.pick: the package for an OS and architecture (Rust's names or uname's), None where none is published.
@@ -157,8 +157,8 @@ pub fn blood_package() -> Option<&'static Package> {
         .map(|c| super::pins::taken(c).unwrap_or(c))
         .filter(|p| too_old(p, &os_version()).is_none())
 }
-/// What KiCad Blood does not have, or needs, compared with regular Backplane KiCad.
-pub const BLOOD_LOSSES: &str = "Not included yet: design blocks, Append Board, some less used commands, and KiCad's separate windows. The simulator needs ngspice on the computer KiCad runs on.";
+/// What Backplane-eCAD does not have, or needs, compared with regular Backplane KiCad.
+pub const BLOOD_LOSSES: &str = "Rare design rule findings and some shoved tracks can still differ from KiCad's, so check fabrication files against regular KiCad.";
 /// Upfront file-format note for Backplane KiCad (10.99 dev format vs stock KiCad 10.0).
 pub const KICAD_FORMAT_NOTE: &str = "Backplane KiCad saves KiCad 10.99 files; use Export project for KiCad 10… to open a copy in stock KiCad 10.";
 /// This hub's package (the hub's own OS, never a connecting client's); None where none is published or this OS is older than the package's
@@ -196,18 +196,40 @@ pub fn none_here() -> String {
     here().and_then(|p| too_old(p, &os_version()))
         .unwrap_or_else(|| format!("No Backplane KiCad is published for this computer ({})", this_computer()))
 }
-/// Where installs go: the folder `ipc::runtime` searches newest first. Windows: %LOCALAPPDATA%\Backplane\kicad, because the hub's home is in the
-/// roaming profile and a runtime of about a gigabyte does not belong there; everywhere else `<home>/kicad`.
+/// Where installs go: the folder `ipc::runtime` searches newest first. Windows: `BACKPLANE_PREFIX\kicad` (or the active guarded install's
+/// `<builds>\kicad`, else `%LOCALAPPDATA%\Backplane\kicad`), because the hub's home is in the roaming profile and a runtime of several
+/// gigabytes does not belong there; everywhere else `<home>/kicad`.
 pub fn parent(home: &Path) -> PathBuf {
-    let local = std::env::var_os("LOCALAPPDATA");
-    // a test never reads or writes the machine's own %LOCALAPPDATA%: only one the test made (under the tests' scratch, `real_hub`) counts, else
-    // beside its temp home (Nov 19: onboard's kept-download test left a fake 3 MB download in the runner's real folder, and the next test's
-    // failed install read as a paused one; on a developer's Windows it would have been continued by a real install)
-    #[cfg(test)] let local = local.filter(|d| { let b = crate::plat::tmp::base(); let (d, b) = (crate::plat::fs::canonicalize(Path::new(d)).unwrap_or_else(|_| d.into()), crate::plat::fs::canonicalize(&b).unwrap_or(b)); d.starts_with(&b) });
-    managed_parent(cfg!(windows), local.as_deref(), home)
+    #[cfg(test)]
+    let env = |k: &str| {
+        if k == "BACKPLANE_BUILDS" { return None }
+        let val = crate::plat::dirs::process_env(k)?;
+        // a test never reads or writes the machine's own %LOCALAPPDATA% or BACKPLANE_PREFIX: only one the test made
+        // (under the tests' scratch, `real_hub`) counts, else beside its temp home (Nov 19: onboard's kept-download test
+        // left a fake 3 MB download in the runner's real folder, and the next test's failed install read as a paused one;
+        // on a developer's Windows it would have been continued by a real install)
+        let b = crate::plat::tmp::base();
+        let p = Path::new(&val);
+        if p.components().any(|c| matches!(c, std::path::Component::ParentDir)) { return None }
+        let b_canon = crate::plat::fs::canonicalize(&b).unwrap_or_else(|_| b.clone());
+        if !p.starts_with(&b) && !p.starts_with(&b_canon) { return None }
+        let mut anc = p;
+        while !anc.exists() { anc = anc.parent()?; }
+        if !crate::plat::fs::canonicalize(anc).is_ok_and(|c| c.starts_with(&b_canon)) { return None }
+        Some(val)
+    };
+    #[cfg(not(test))]
+    let env = crate::plat::dirs::process_env;
+    let builds = (!cfg!(test)).then(|| crate::plat::dirs::process_env("BACKPLANE_BUILDS")).flatten();
+    managed_parent_in(cfg!(windows), &env, builds.as_deref(), home)
 }
-pub fn managed_parent(windows: bool, local_app_data: Option<&std::ffi::OsStr>, home: &Path) -> PathBuf {
-    match local_app_data.filter(|d| windows && !d.is_empty()) { Some(d) => Path::new(d).join("Backplane").join("kicad"), None => home.join("kicad") }
+pub fn managed_parent_in(windows: bool, env: crate::plat::dirs::Env, builds: Option<&str>, home: &Path) -> PathBuf {
+    if windows {
+        if let Some(root) = crate::plat::dirs::win_local_root_in(env, builds) {
+            return PathBuf::from(root).join("kicad");
+        }
+    }
+    home.join("kicad")
 }
 /// How many times its archive a runtime takes unpacked, for the free-space check before an install (no pin says its unpacked size; the
 /// pin format is not changed for it). Measured on bp.18.0 Linux (5.18×: 807.5 MB archive -> 4.19 GB unpacked with full share/kicad + 3dmodels)
@@ -252,7 +274,7 @@ pub fn free_bytes(dir: &Path) -> Option<u64> {
     #[cfg(not(any(unix, windows)))] { let _ = at; None }
 }
 /// The install's folder as the person reads it in the offer: the home folder as `~` where there is one (Linux, macOS), the full path on
-/// Windows (%LOCALAPPDATA%\Backplane\kicad). Pure.
+/// Windows (`<BACKPLANE_PREFIX>\kicad` or `%LOCALAPPDATA%\Backplane\kicad`). Pure.
 pub fn folder_words(folder: &Path, user_home: Option<&Path>, windows: bool) -> String {
     let f = folder.to_string_lossy().to_string();
     if windows { return f }
@@ -261,7 +283,7 @@ pub fn folder_words(folder: &Path, user_home: Option<&Path>, windows: bool) -> S
 /// The offer at Edit when no KiCad is found (`status` "missing"): published in `kicad.update` as {missing, to, size, mb, folder, admin} (no `offer`: not an update)
 /// for a package this computer has, or {missing, nopackage, words} when none is published for it; None when KiCad is not missing. The
 /// client shows it only after the person's Edit press (kicad_update.rs); only its Install press installs. `admin` is false on every platform: the
-/// install goes into Backplane's own folder (`managed_parent`: %LOCALAPPDATA% on Windows, the hub's home elsewhere). Pure.
+/// install goes into Backplane's own folder (`managed_parent_in`: `BACKPLANE_PREFIX` / `%LOCALAPPDATA%\Backplane` on Windows, the hub's home elsewhere). Pure.
 pub fn missing_offer(p: Option<&Package>, status: &str, folder: &str) -> Option<serde_json::Value> {
     if status != "missing" { return None }
     Some(match p {
@@ -421,6 +443,33 @@ pub fn manifest_ok(text: &str, p: &Package) -> Result<(), String> {
     let m: serde_json::Value = serde_json::from_str(text).map_err(|_| "KiCad manifest is not JSON".to_string())?;
     if m["version"] != p.version { return Err("KiCad manifest version mismatch".into()) }
     if m["platform"] != p.platform { return Err("KiCad manifest platform mismatch".into()) }
+    Ok(())
+}
+// Older manifests predate the bundled solver. When a package advertises it,
+// check the files used by both IPC and the editor before replacing the runtime.
+fn check_spice(runtime: &Path, manifest: &str, ext: &str) -> Result<(), String> {
+    let m: serde_json::Value = serde_json::from_str(manifest).map_err(|e| e.to_string())?;
+    let Some(entry) = m.get("ngspice") else { return Ok(()) };
+    let solver = if ext.is_empty() { "bin/ngspice" } else { "bin/ngspice_con.exe" };
+    if entry.as_str() != Some(solver) { return Err("Invalid ngspice path".into()) }
+    let check = |name: &str| {
+        if !std::fs::metadata(runtime.join(name)).is_ok_and(|m| m.is_file() && m.len() > 0) {
+            return Err(format!("Backplane-eCAD is missing {name}"))
+        }
+        Ok(())
+    };
+    check(solver)?;
+    check("share/backplane/spice/spinit")?;
+    for model in ["analog", "digital", "spice2poly", "table", "tlines", "xtradev", "xtraevt"] {
+        check(&format!("lib/ngspice/{model}.cm"))?;
+    }
+    #[cfg(unix)]
+    if ext.is_empty() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::metadata(runtime.join(solver)).map_or(0, |m| m.permissions().mode()) & 0o111 == 0 {
+            return Err("The ngspice program is not executable".into())
+        }
+    }
     Ok(())
 }
 pub(crate) fn sha256_file(f: &Path) -> Result<String, String> {
@@ -603,11 +652,22 @@ fn take_lock(parent: &Path, version: &str) -> Result<Held, String> {
             Ok(()) => { let _ = std::fs::write(lock.join("pid"), std::process::id().to_string()); return Ok(Held { lock, stage: None }) }
             Err(_) => {
                 // a holder that is gone (a hub restarted mid-install, or 0.14's script) leaves its lock: take it over with its stage
-                let dead = || match std::fs::read_to_string(lock.join("pid")).ok().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0) {
+                let owner = || std::fs::read_to_string(lock.join("pid")).ok().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0);
+                let dead = || match owner() {
                     0 => crate::files::exclusive::older(&lock, std::time::Duration::from_secs(3600)),
                     pid => !crate::plat::proc::alive(pid),
                 };
-                let stages = || for e in std::fs::read_dir(parent).into_iter().flatten().flatten() { let n = e.file_name().to_string_lossy().into_owned(); if n.starts_with(".install-") && !n.ends_with(".lock") && e.path().is_dir() { let _ = std::fs::remove_dir_all(e.path()); } };
+                // Locks are per version. A second hub can be unpacking another version here.
+                let stages = || {
+                    let pid = owner();
+                    if pid == 0 || crate::plat::proc::alive(pid) { return }
+                    let prefix = format!(".install-{pid}-");
+                    for e in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+                        let name = e.file_name();
+                        if name.to_str().and_then(|n| n.strip_prefix(prefix.as_str())).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                            && e.file_type().is_ok_and(|t| t.is_dir()) { let _ = std::fs::remove_dir_all(e.path()); }
+                    }
+                };
                 if !crate::files::exclusive::clear(&lock, dead, stages) { break }
             }
         }
@@ -629,7 +689,7 @@ pub(crate) async fn fetch_with_cancel(t: &Tools, base: &str, parent: &Path, p: &
     if cancelled() { return Err(CANCELLED_ERR.into()) }
     let say = |step: &mut dyn FnMut(String), s: String| { if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) { let _ = std::io::Write::write_all(&mut f, format!("{s}\n").as_bytes()); } step(s) };
     let dir = parent.join(p.version);
-    if dir.exists() || dir.symlink_metadata().is_ok() { return Err(format!("{} already exists; the installation there is kept. Set its path in Settings, CAD, or remove it and try again", dir.display())) }
+    if dir.exists() || dir.symlink_metadata().is_ok() { return Err(format!("{} already exists; the installation there is kept. Set its path in Settings, Editors, or remove it and try again", dir.display())) }
     std::fs::create_dir_all(parent).map_err(|e| format!("Could not make {}: {e}", parent.display()))?;
     let mut held = take_lock(parent, p.version)?;
     let stage = parent.join(format!(".install-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())));
@@ -640,12 +700,17 @@ pub(crate) async fn fetch_with_cancel(t: &Tools, base: &str, parent: &Path, p: &
     let gp = match &t.get { Getter::Curl(x) | Getter::Wget(x) => x.clone() };
     let url = format!("{base}{}", p.asset);
     let have = |f: &Path| std::fs::metadata(f).map_or(0, |m| m.len());
-    let total = length_with_cancel(&t.get, &url, cancel.as_deref()).await;
+    // A complete archive left before verification needs no range request, even if HEAD is unavailable.
+    let total = if p.size > 0 { p.size } else { length_with_cancel(&t.get, &url, cancel.as_deref()).await };
     if cancelled() { cleanup_partial(&pkg); return Err(CANCELLED_ERR.into()) }
+    // Never resume past the pinned end. Only the download cache is replaceable here.
+    if p.size > 0 && have(&pkg) > p.size {
+        std::fs::remove_file(&pkg).map_err(|e| format!("Could not restart the KiCad download: {e}"))?;
+    }
     let before = have(&pkg);
     // megabytes rounded as Bytes::words rounds them (the stop said 102, the continue said 101 for the same file)
     let mb = |b: u64| (b + (1 << 19)) >> 20;
-    say(step, if total > 0 && before >= total { format!("Downloading {} (already downloaded)", p.asset) } else if before > 0 { format!("Downloading {} (continuing from {} MB)", p.asset, mb(before)) } else { format!("Downloading {}", p.asset) });
+    say(step, if total > 0 && before == total { format!("Downloading {} (already downloaded)", p.asset) } else if before > 0 { format!("Downloading {} (continuing from {} MB)", p.asset, mb(before)) } else { format!("Downloading {}", p.asset) });
     let mut meter = Meter::default();
     bytes(meter.at(std::time::Instant::now(), before, total));
     // a download already whole (an earlier try ended after it) is not asked for again: a server answers a range past the end with an error
@@ -716,6 +781,8 @@ pub(crate) async fn fetch_with_cancel(t: &Tools, base: &str, parent: &Path, p: &
     let cli = runtime.join(p.cli);
     let has = |f: &Path| std::fs::metadata(f).map_or(false, |m| m.is_file() && m.len() > 0);
     if !cli.is_file() || !has(&runtime.join("manifest.json")) || !has(&runtime.join("share/backplane/api.desc")) { return Err("KiCad archive runtime layout is incomplete".into()) }
+    let manifest = std::fs::read_to_string(runtime.join("manifest.json")).unwrap_or_default();
+    manifest_ok(&manifest, p)?;
     if super::blood::is_cli(&cli) {
         let ext = if p.platform == "windows-x86_64" { ".exe" } else { "" };
         let lib = match p.platform {
@@ -723,6 +790,7 @@ pub(crate) async fn fetch_with_cancel(t: &Tools, base: &str, parent: &Path, p: &
             "darwin-arm64" => "libkicad_blood.dylib",
             _ => "libkicad_blood.so",
         };
+        check_spice(&runtime, &manifest, ext)?;
         for sibling in [format!("kicad-blood-ipc{ext}"), format!("backplane-step2glb{ext}"), lib.to_string()] {
             if !has(&cli.with_file_name(&sibling)) { return Err("KiCad archive runtime layout is incomplete".into()) }
         }
@@ -733,7 +801,6 @@ pub(crate) async fn fetch_with_cancel(t: &Tools, base: &str, parent: &Path, p: &
     } else {
         #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; if std::fs::metadata(&cli).map_or(0, |m| m.permissions().mode()) & 0o111 == 0 { return Err("KiCad launcher is not executable".into()) } }
     }
-    manifest_ok(&std::fs::read_to_string(runtime.join("manifest.json")).unwrap_or_default(), p)?;
     if !crate::update::bundles::visible(&dir) {
         if cancelled() { cleanup_partial(&pkg); return Err(CANCELLED_ERR.into()) }
         say(step, "Testing the new KiCad CLI".into());
@@ -891,9 +958,9 @@ pub fn update_offer_os(p: Option<&Package>, status: &str, version: &str, caps: &
 pub fn refusal(found: &str, status: &str, version: &str, consent: bool, running: bool, p: Option<&Package>) -> Option<String> {
     if running { return Some("KiCad is being installed already".into()) }
     if status == "ok" && !p.map_or(false, |p| older(version, p)) { return Some(format!("Backplane KiCad is already installed: {found}")) }
-    let Some(p) = p else { return Some(format!("{}. Install KiCad from kicad.org, then set its path in Settings, CAD", none_here())) };
+    let Some(p) = p else { return Some(format!("{}. Install KiCad from kicad.org, then set its path in Settings, Editors", none_here())) };
     if !consent {
-        let where_ = if is_blood_package(p) { "Labs" } else { "CAD" };
+        let where_ = if is_blood_package(p) { "Labs" } else { "Editors" };
         return Some(format!("Installing needs your consent: it downloads Backplane KiCad {} from {}. Press Install in Settings, {where_}", p.version, from_for(p)))
     }
     None
@@ -1005,7 +1072,7 @@ pub async fn cancel(hub: &Arc<Hub>) -> bool {
     false
 }
 
-/// What Settings > CAD's row says: `{"state":"running"|"failed"|"done"|"updated"|"cancelled","version","note"}` in info `kicad.install`.
+/// What Settings > Editors's row says: `{"state":"running"|"failed"|"done"|"updated"|"cancelled","version","note"}` in info `kicad.install`.
 /// An info key is not in the log, so open views are told to ask again (`bump_views`): the row moves with each step.
 async fn say(hub: &Arc<Hub>, state: &str, version: &str, note: &str) { say_bytes(hub, state, version, note, None).await }
 /// Like `say`, marking a committed post-rename wait as non-cancellable so UIs hide Cancel.
@@ -1029,8 +1096,8 @@ pub fn partial_bytes(home: &Path, p: &Package) -> u64 { std::fs::metadata(partia
 pub fn legacy_on_disk(home: &Path) -> Option<String> {
     installed_on_disk(home, false)
 }
-/// Newest KiCad Blood version installed on disk under `parent(home)`, if any.
-/// Used by Settings > Labs to show `"Use KiCad Blood"` (switching `kicad.engine` back to `auto`) without re-downloading.
+/// Newest Backplane-eCAD version installed on disk under `parent(home)`, if any.
+/// Used by Settings > Labs to show `"Use Backplane-eCAD"` (switching `kicad.engine` back to `auto`) without re-downloading.
 pub fn blood_on_disk(home: &Path) -> Option<String> {
     installed_on_disk(home, true)
 }
@@ -1092,7 +1159,7 @@ pub fn resolve_install_target(
 pub fn is_blood_package(p: &Package) -> bool {
     p.cli.ends_with("blood-kicad-cli") || p.cli.ends_with("blood-kicad-cli.exe")
 }
-/// Whether a package or engine version string belongs to the KiCad Blood line (10.99.0-bp.18.0+ or +blood).
+/// Whether a package or engine version string belongs to the Backplane-eCAD line (10.99.0-bp.18.0+ or +blood).
 pub fn is_blood_version(v: &str) -> bool {
     if v.contains("+blood") { return true }
     let v = v.split('+').next().unwrap_or(v);
@@ -1224,7 +1291,7 @@ async fn start_install(hub: &Arc<Hub>, consent: bool, automatic: bool, requested
             eprintln!("kicad: install of Backplane KiCad {} cancelled", p.version);
             say(&h, "cancelled", p.version, CANCELLED_ERR).await;
         } else {
-            // An explicit install of KiCad Blood that succeeded leaves `legacy` so the newly installed runtime takes effect immediately.
+            // An explicit install of Backplane-eCAD that succeeded leaves `legacy` so the newly installed runtime takes effect immediately.
             // A failed install never changes the setting.
             if r.is_ok() {
                 say_noncancellable(&h, "running", p.version, "Finishing installation").await;
@@ -1269,8 +1336,25 @@ mod tests {
     #[cfg(unix)]
     fn rt() -> tokio::runtime::Runtime { tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap() }
 
+    #[test] fn bundled_spice_requires_solver_startup_and_models() {
+        let root = tmp("solver");
+        let manifest = r#"{"ngspice":"bin/ngspice_con.exe"}"#;
+        assert!(check_spice(&root, "{}", ".exe").is_ok());
+        assert!(check_spice(&root, manifest, "").is_err());
+        assert!(check_spice(&root, manifest, ".exe").is_err());
+        for name in ["bin/ngspice_con.exe", "share/backplane/spice/spinit", "lib/ngspice/analog.cm",
+                     "lib/ngspice/digital.cm", "lib/ngspice/spice2poly.cm", "lib/ngspice/table.cm",
+                     "lib/ngspice/tlines.cm", "lib/ngspice/xtradev.cm", "lib/ngspice/xtraevt.cm"] {
+            assert!(check_spice(&root, manifest, ".exe").is_err());
+            let file = root.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"fixture").unwrap();
+        }
+        assert!(check_spice(&root, manifest, ".exe").is_ok());
+    }
+
     #[test] fn blood_package_pin_and_version_comparison_work() {
-        // Regular pins stay intact and download from Backplane_KiCad; Blood pins download from kicad-blood
+        // Regular pins stay intact and download from Backplane_KiCad; Backplane-eCAD pins download from Backplane-eCAD
         for p in [&LINUX, &MAC, &WINDOWS, &MAC_15] {
             assert_eq!(check_package(p), Ok(()));
             assert!(!is_blood_package(p));
@@ -1360,6 +1444,9 @@ mod tests {
         assert!(refusal("", "missing", "", true, false, None).unwrap().starts_with("No Backplane KiCad is published for this computer"));
         for s in ["stock", "old", "broken"] { assert_eq!(refusal("/usr/bin/kicad-cli", s, "", true, false, Some(&LINUX)), None, "{s}: the fork is installed beside it"); }
         let no = refusal("", "missing", "", false, false, Some(&LINUX)).unwrap();
+        assert!(no.ends_with("Press Install in Settings, Editors"), "{no}");
+        let labs = refusal("", "missing", "", false, false, Some(&LINUX_BLOOD)).unwrap();
+        assert!(labs.ends_with("Press Install in Settings, Labs"), "{labs}");
         assert!(no.starts_with("Installing needs your consent") && no.contains(LINUX.version) && no.contains(FROM), "{no}");
         assert_eq!(refusal("", "missing", "", true, false, Some(&LINUX)), None);
     }
@@ -1575,6 +1662,27 @@ mod tests {
             assert!(e6.cli.ends_with("10.99.0-bp.17.3/bin/kicad-cli"), "step 6 (restart legacy): {}", e6.cli);
         });
     }
+    #[cfg(unix)] #[test] fn a_pinned_download_restarts_past_the_end_and_verifies_at_the_end() {
+        for oversized in [false, true] {
+            let r = tmp("rf-pinned"); let (mut p, bin) = fixture(&r, false);
+            let pkg = partial(&r.join("home/kicad"), &p);
+            std::fs::create_dir_all(pkg.parent().unwrap()).unwrap();
+            let mut bytes = std::fs::read(r.join("serve").join(p.asset)).unwrap();
+            p.size = bytes.len() as u64;
+            if oversized { bytes.push(0); }
+            std::fs::write(&pkg, bytes).unwrap();
+            // A server without HEAD or range support. Any attempt to resume a nonempty file fails.
+            exe(&bin.join("curl"), &format!(r#"#!/bin/sh
+case "$*" in *-fsSIL*) exit 22;; esac
+while [ $# -gt 1 ]; do [ "$1" = -o ] && out=$2; shift; done
+[ ! -s "$out" ] || exit 33
+cp "{}/$(basename "$1")" "$out"
+"#, r.join("serve").display()));
+            let (got, steps) = fetch_run(&r, &p, &sysdirs(&bin));
+            assert!(got.is_ok(), "{got:?}");
+            assert_eq!(steps[0].contains("already downloaded"), !oversized);
+        }
+    }
     #[cfg(unix)] #[test] fn the_rust_fetch_installs_a_checked_package_and_says_each_step() {
         let r = tmp("rf-ok"); let (p, bin) = fixture(&r, false);
         let (got, steps) = fetch_run(&r, &p, &sysdirs(&bin));
@@ -1665,9 +1773,15 @@ mod tests {
         let r = tmp("rf-lock"); let parent = r.join("k"); let lock = parent.join(".install-1.lock"); std::fs::create_dir_all(&lock).unwrap();
         std::fs::write(lock.join("pid"), std::process::id().to_string()).unwrap();
         assert!(take_lock(&parent, "1").err().unwrap().starts_with("Another KiCad installation is active"));
-        std::fs::write(lock.join("pid"), "999999999").unwrap(); std::fs::create_dir_all(parent.join(".install-old")).unwrap();
+        std::fs::write(lock.join("pid"), "999999999").unwrap(); let old = parent.join(".install-999999999-100");
+        let other = take_lock(&parent, "2").unwrap();
+        let live = parent.join(format!(".install-{}-101", std::process::id()));
+        for d in [&old, &live, &parent.join(".install-old")] { std::fs::create_dir(d).unwrap(); }
         let h = take_lock(&parent, "1").expect("a dead holder's lock is taken over");
-        assert!(!parent.join(".install-old").exists(), "its stage is gone"); drop(h); assert!(!lock.exists());
+        assert!(!old.exists(), "its stage is gone");
+        assert!(live.is_dir() && other.lock.is_dir(), "the other version can finish unpacking");
+        assert!(parent.join(".install-old").exists(), "unrecognized directory");
+        drop(h); assert!(!lock.exists());
     }
 
     /// Several at a dead lock at once: one has it, and its stage stays.
@@ -1790,6 +1904,23 @@ mod tests {
         assert!(!parent.join(p.version).exists(), "cancelled install must not move runtime into place");
         assert!(!partial(&parent, &p).exists(), "cancelled install removes partial download");
         assert!(!parent.join(format!(".install-{}.lock", p.version)).exists(), "lock removed on cancel");
+    }
+
+    #[test]
+    fn managed_parent_honors_windows_prefix_and_builds_and_keeps_default() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| {
+            pairs.iter().find(|p| p.0 == k).map(|p| p.1.to_string()).filter(|v| !v.is_empty())
+        };
+        let home = Path::new("/h/hub");
+        let default_win = env(&[("LOCALAPPDATA", r"C:\Users\Some Name\AppData\Local")]);
+        assert_eq!(managed_parent_in(true, &default_win, None, home), PathBuf::from(r"C:\Users\Some Name\AppData\Local\Backplane").join("kicad"));
+        assert_eq!(managed_parent_in(true, &default_win, Some(r"D:\InstalledBP"), home), PathBuf::from(r"D:\InstalledBP").join("kicad"));
+        let with_pfx = env(&[("LOCALAPPDATA", r"C:\Users\Some Name\AppData\Local"), ("BACKPLANE_PREFIX", r"E:\Backplane")]);
+        assert_eq!(managed_parent_in(true, &with_pfx, Some(r"D:\InstalledBP"), home), PathBuf::from(r"E:\Backplane").join("kicad"));
+        let bad_pfx = env(&[("LOCALAPPDATA", r"C:\Users\Some Name\AppData\Local"), ("BACKPLANE_PREFIX", "/e/Backplane")]);
+        assert_eq!(managed_parent_in(true, &bad_pfx, None, home), PathBuf::from(r"C:\Users\Some Name\AppData\Local\Backplane").join("kicad"));
+        assert_eq!(managed_parent_in(true, &env(&[]), None, home), home.join("kicad"));
+        assert_eq!(managed_parent_in(false, &with_pfx, Some(r"D:\InstalledBP"), home), home.join("kicad"));
     }
 
     // ---- the real thing, for CI (windows-latest) and any machine with a network: `cargo test real_ -- --ignored --nocapture --test-threads=1` ----

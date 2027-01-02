@@ -58,8 +58,14 @@ spelling, at most 32. `open` is `view` when Backplane's viewers draw the file (b
   on every file link's menu) fetches `/file?path=` with the resume rule above, saves it to the device's Downloads folder or the share sheet,
   and then offers to open it.
 For a thread of another machine (`<link>~<id>`), the request adds `thread=<that id>`.
+Such an entry carries no `files`: a file of the same name on this machine says nothing about the other one's.
+
+How an agent writes a link to a file (with a line range), and the `link_open` tool that opens one in the person's window: `docs/links.md`.
 
 ## Shares (MCP tool `file_share {path, expires?, tailnet?}`)
+A bot can also share generated documents and media in its own workspace. The hub checks the originating thread’s bot at creation,
+link resolution and download. This does not add the workspace to the roots for `/file`. Hidden files, credentials, bot state and symlinks are excluded.
+
 A share is for opening a file outside Backplane's clients (another app, a browser on any device of the tailnet). It returns `{id, link, name,
 size, expires}`. `link` is `/s/<token>/<name>`: an agent writes it in a message and every client opens it against its hub. With
 `tailnet: true` the answer also has `url`, the same path on the hub's own tailnet address: its existing `tailscale serve` https address when
@@ -68,7 +74,7 @@ the person set one up, otherwise `http://<MagicDNS name>:<port>` when the hub li
 listener. `expires` is seconds or `30m`/`12h`/`7d`, default 1 day, at most 30 days. Shares are kept in `<home>/shares-v1.json` (0600). The file
 is checked again on every request, so a share of a file that has since become a secret or left its project stops working.
 
-**Settings.** Settings → Devices lists each live share (`Shared file · <name>`, its path and expiry, and its tailnet address) with **Revoke**
+**Settings.** Settings → Machines lists each live share (`Shared file · <name>`, its path and expiry, and its tailnet address) with **Revoke**
 (`device-share-revoke`). The phones' `devices.page` draws the same rows and its Revoke goes through `devices.page.act`. The desktop's
 protocol (`/ws`, CBOR) also answers `shares.list` → `{shares}` and `shares.revoke {id}` → `{shares}`; data/1 has no such methods.
 

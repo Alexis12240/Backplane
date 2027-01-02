@@ -29,7 +29,7 @@ pub fn plans(status: &str, version: &str, caps: &[String]) -> bool {
     // the version by the one reader (ks::bp_number): a test build ("-bp.12-851cbefda6") and a describe name ("...-dirty-bp.13") alike
     status == "ok" && (caps.iter().any(|c| c == CAP) || (caps.is_empty() && crate::files::kicad::kserve::bp_number(version) >= 11))
 }
-/// The person's switch for planning before routing (Settings › CAD, the Plan panel): off unless they turn it on. Off, agents route as
+/// The person's switch for planning before routing (Settings › Editors, the Plan panel): off unless they turn it on. Off, agents route as
 /// asked and are told to use the plan_* tools only when the person asks for a routing plan; on, they plan first and route only what the
 /// person approved (`guidance`).
 pub const SETTING: &str = "plan.routing";
@@ -56,11 +56,11 @@ pub fn not_recorded(plan: &Value, layer: &str, ids: &[String]) -> Vec<String> {
 }
 /// The agents' instructions for a project with a KiCad board on Backplane KiCad (agents/prompt.rs adds it).
 pub fn guidance() -> String {
-    format!("<backplane_routing_plan>The person turned on Plan before routing (Settings › CAD, or the Plan panel beside the board). Plan before copper on a board with {LAYERS} or more copper layers or more than {NETS} nets (fewer: route as asked): before routing anything, read the stackup with the backplane tool `fab_profile` (its `stackup.layers`: each copper layer's reference planes above and below with the dielectric height and Er, and the trace widths for the project's impedances) and the plan with `plan_get`; then propose with `plan_propose`: on signal layers, one corridor per bus or net group (its nets, the parts it runs between, a path and a width, vias and escapes, the routing order), each next to a solid reference plane, impedance nets at the stackup's widths; on power layers, plane regions per net with their reference; one layer at a time is fine. `plan_get` on a board with no plan answers a `starting_floorplan` made from the board: start from it. `placements` are the component groups (parts and the bounds they go in): place a group's parts inside its bounds, and propose groups for parts that have none. Ask the person to approve with `plan_approve` and end your turn: Backplane tells you when they have decided. Their edits, locks, notes and constraints win: read `changes` from `plan_get` and never undo them. Route only what they approved, with `plan_route` (one step per call, until done), inside its corridor; nothing else, and no copper outside the plan. `plan_stop` stops; `plan_verify` checks the routed groups. The plan needs the board open in KiCad.</backplane_routing_plan>")
+    format!("<backplane_routing_plan>The person turned on Plan before routing (Settings › Editors, or the Plan panel beside the board). Plan before copper on a board with {LAYERS} or more copper layers or more than {NETS} nets (fewer: route as asked): before routing anything, read the stackup with the backplane tool `fab_profile` (its `stackup.layers`: each copper layer's reference planes above and below with the dielectric height and Er, and the trace widths for the project's impedances) and the plan with `plan_get`; then propose with `plan_propose`: on signal layers, one corridor per bus or net group (its nets, the parts it runs between, a path and a width, vias and escapes, the routing order), each next to a solid reference plane, impedance nets at the stackup's widths; on power layers, plane regions per net with their reference; one layer at a time is fine. `plan_get` on a board with no plan answers a `starting_floorplan` made from the board: start from it. `placements` are the component groups (parts and the bounds they go in): place a group's parts inside its bounds, and propose groups for parts that have none. Ask the person to approve with `plan_approve` and end your turn: Backplane tells you when they have decided. Their edits, locks, notes and constraints win: read `changes` from `plan_get` and never undo them. Route only what they approved, with `plan_route` (one step per call, until done), inside its corridor; nothing else, and no copper outside the plan. `plan_stop` stops; `plan_verify` checks the routed groups. The plan needs the board open in KiCad.</backplane_routing_plan>")
 }
 /// The agents' words while the person has Plan before routing off (the default).
 pub fn guidance_off() -> &'static str {
-    "<backplane_routing_plan>Plan before routing is off (the person's choice; Settings › CAD or the Plan panel turns it on): route a board as the person asks, without proposing a routing plan or waiting for an approval first. Use the plan_* tools only when the person asks for a routing plan.</backplane_routing_plan>"
+    "<backplane_routing_plan>Plan before routing is off (the person's choice; Settings › Editors or the Plan panel turns it on): route a board as the person asks, without proposing a routing plan or waiting for an approval first. Use the plan_* tools only when the person asks for a routing plan.</backplane_routing_plan>"
 }
 /// Model-tier-aware routing plan guidance.
 pub fn guidance_for_tier(tier: crate::agents::tier::ModelTier, on: bool) -> String {
@@ -921,14 +921,45 @@ pub async fn placements_now(pcb: &str) -> Vec<Value> {
     let p = pcb.to_string();
     tokio::task::spawn_blocking(move || placements_sync(&p)).await.unwrap_or_default()
 }
+// Under PLAN_FILE_LOCK. A failed read stops the edit. Keep damaged bytes only
+// if the edit succeeds and is about to replace them.
+fn for_edit(file: &Path, valid: impl Fn(&Value) -> bool) -> Result<(Option<Value>, Option<Vec<u8>>), String> {
+    if std::fs::symlink_metadata(file).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("refusing to edit a plan through a symlink".into())
+    }
+    let Some(bytes) = crate::kept::read(file).map_err(|e| format!("cannot read {}: {e}", file.display()))? else { return Ok((None, None)) };
+    match serde_json::from_slice::<Value>(&bytes).ok() {
+        Some(doc) if !valid(&doc) => Ok((doc.is_object().then_some(doc), Some(bytes))),
+        Some(doc) => Ok((Some(doc), None)),
+        None => Ok((None, Some(bytes))),
+    }
+}
+
+fn keep_damaged(file: &Path, damaged: Option<Vec<u8>>) -> Result<(), String> {
+    use std::io::Write;
+    let Some(bytes) = damaged else { return Ok(()) };
+    let mut name = file.as_os_str().to_owned();
+    name.push(format!(".unreadable-{}-{}", crate::hub::now_ms(), PLAN_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let kept = Path::new(&name);
+    std::fs::OpenOptions::new().write(true).create_new(true).open(kept)
+        .and_then(|mut f| { f.write_all(&bytes)?; f.sync_all() })
+        .map_err(|e| format!("cannot keep damaged {}: {e}", file.display()))?;
+    eprintln!("hub: damaged {} kept as {}", file.display(), kept.display());
+    Ok(())
+}
+
 /// Change the saved groups under the plan files' lock (starting from the board's own suggestion when none are saved) and write them.
 fn place_edit_sync<T>(pcb: &str, f: impl FnOnce(&mut Vec<Value>, &HashMap<String, [f64; 4]>) -> Result<T, String>) -> Result<T, String> {
     let _guard = PLAN_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut doc = place::read(pcb).unwrap_or_else(|| json!({"revision": 0, "placements": placements_sync(pcb)}));
-    let mut list = doc["placements"].as_array().cloned().unwrap_or_default();
+    let file = place::file(pcb);
+    let (saved, damaged) = for_edit(&file, |v| v["placements"].is_array())?;
+    let mut doc = saved.unwrap_or_else(|| json!({"revision": 0}));
+    let mut list = doc["placements"].as_array().cloned()
+        .or_else(|| seed_now(pcb).and_then(|s| s["placements"].as_array().cloned())).unwrap_or_default();
     let r = f(&mut list, &part_boxes(pcb))?;
     doc["placements"] = json!(list);
     doc["revision"] = json!(doc["revision"].as_u64().unwrap_or(0) + 1);
+    keep_damaged(&file, damaged)?;
     place::write(pcb, &doc)?;
     Ok(r)
 }
@@ -1005,9 +1036,11 @@ pub async fn seed_save(hub: &Arc<Hub>, pcb: &str, redo: bool) -> Result<Value, S
     let (rev, added) = tokio::task::spawn_blocking(move || -> Result<(Value, Vec<String>), String> {
         let f = Path::new(&p).with_extension("kicad_plan");
         let _guard = PLAN_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if std::fs::symlink_metadata(&f).is_ok_and(|md| md.file_type().is_symlink()) { return Err("refusing to access routing plan through a symlink".into()) }
-        let mut plan: Value = std::fs::read_to_string(&f).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
+        let (saved, damaged) = for_edit(&f, |v| v.is_object() && ["groups", "corridors", "planes", "layers"].iter()
+            .all(|k| v.get(*k).is_none_or(|a| a.is_null() || a.is_array())))?;
+        let mut plan = saved.unwrap_or_else(|| json!({}));
         let added = merge_seed(&mut plan, &body, redo);
+        keep_damaged(&f, damaged)?;
         write_plan_file(&p, &plan)?;
         Ok((plan["revision"].clone(), added))
     }).await.map_err(|e| e.to_string())??;
@@ -1165,6 +1198,20 @@ mod tests {
         let g = placements_now(&pcb).await.into_iter().find(|p| p["id"] == gid.as_str()).unwrap();
         assert_eq!(g["bounds"], json!([1.0, 2.0, 11.0, 12.0]));
         assert_eq!(panel::plan_shown(&hub, &pcb).await.0["corridors"].as_array().unwrap().len(), n_c);
+
+        // A damaged file must survive the next save, including non-text bytes.
+        let routing = Path::new(&pcb).with_extension("kicad_plan");
+        let groups = place::file(&pcb);
+        std::fs::write(&routing, [0xff, 0x7b]).unwrap();
+        std::fs::write(&groups, br#"{"placements":{}}"#).unwrap();
+        seed_save(&hub, &pcb, false).await.unwrap();
+        let backups: Vec<_> = std::fs::read_dir(&proj).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".unreadable-"))
+            .map(|e| std::fs::read(e.path()).unwrap()).collect();
+        assert!(backups.contains(&vec![0xff, 0x7b]));
+        assert!(backups.contains(&br#"{"placements":{}}"#.to_vec()));
+        assert!(place::read(&pcb).is_some());
+        assert!(serde_json::from_slice::<Value>(&std::fs::read(routing).unwrap()).unwrap()["corridors"].is_array());
     }
 
     #[test] fn plan_seed_merge_keeps_what_the_person_touched() {

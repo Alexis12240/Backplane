@@ -10,15 +10,13 @@ use std::collections::HashMap;
 #[derive(Clone, Debug)]
 struct E { id: String, msg: bool, role: String, kind: String, text: String, private: bool }
 
-/// T.Blocks: the text cut into blocks of at most 512 bytes (by characters); (first block, block count)
-fn blocks(s: &str) -> (String, usize) {
-    let (mut first, mut cur, mut bytes, mut n) = (String::new(), String::new(), 0usize, 0usize);
-    for c in s.chars() {
-        let sz = c.len_utf8();
-        if bytes + sz <= 512 { cur.push(c); bytes += sz } else { if n == 0 { first = cur.clone() } n += 1; cur = c.to_string(); bytes = sz }
-    }
-    if n == 0 { first = cur } n += 1;
-    (first, n)
+const PREVIEW_BYTES: usize = 512;
+// Only the first block is shown. A second block exists exactly when the
+// byte length exceeds the limit, even if a character spans the boundary.
+fn preview(text: &str) -> &str {
+    let mut end = text.len().min(PREVIEW_BYTES);
+    while !text.is_char_boundary(end) { end -= 1; }
+    &text[..end]
 }
 /// `bot`: the thread is a bot's conversation, where the hub's reports and notes to the bot draw nothing (`thread::bot_private`)
 fn entry_in(r: &Row, bot: bool) -> E { entry_hid(r, bot, &Default::default()) }
@@ -26,7 +24,7 @@ fn entry_in(r: &Row, bot: bool) -> E { entry_hid(r, bot, &Default::default()) }
 fn entry_hid(r: &Row, bot: bool, backend: &std::collections::HashSet<String>) -> E {
     let msg = r.kind == "msg";
     let private = msg && bot && (super::thread::bot_private(&r.id, &r.role, &r.text) || backend.contains(&r.id));
-    E { id: r.id.clone(), msg, role: r.role.clone(), kind: r.akind.clone(), text: if msg { crate::settings::order::pay_shown(&r.text) } else { blocks(&r.text).0 }, private }
+    E { id: r.id.clone(), msg, role: r.role.clone(), kind: r.akind.clone(), text: if msg { crate::settings::order::pay_shown(&r.text) } else { preview(&r.text).to_owned() }, private }
 }
 
 // ---- fold ----
@@ -102,12 +100,12 @@ fn units(es: &[E], rs: &[Role]) -> Vec<String> {
     out
 }
 /// Context.latest: the newest human prompt and the newest assistant text that shows, newest first in, ids in the order met
-fn latest(newest_first: &[E]) -> Vec<String> {
+fn latest<'a>(newest_first: impl IntoIterator<Item = &'a E>) -> Vec<String> {
     let (mut human, mut agent, mut out) = (false, false, Vec::new());
     for e in newest_first {
-        if human && agent { break }
         if e.msg && e.role == "user" && !e.private && !human { out.push(e.id.clone()); human = true }
         else if e.msg && e.role == "assistant" && !agent && !blank(e) { out.push(e.id.clone()); agent = true }
+        if human && agent { break }
     }
     out
 }
@@ -156,13 +154,24 @@ pub fn window_in(page: &Page, ctx: &[Row], epoch: &str, _before: u64, p: &Value,
     if p["bodyPages"].as_u64() == Some(1) { return None }
     let by: HashMap<u64, &Row> = page.rows.iter().map(|r| (r.ord, r)).collect();
     let ids = &page.ids;
-    let backend = if bot { let mut rs: Vec<&Row> = page.rows.iter().collect(); rs.sort_by_key(|r| r.seq); super::thread::backend_replies(rs.into_iter().map(|r| (r.id.as_str(), r.kind == "msg", r.role.as_str(), r.text.as_str())), p["backendBefore"] == true) } else { Default::default() };
+    let backend = if bot { 
+        // what this thread sent into another is a row of its page too, and no input of its own
+        let own = page.rows.iter().find(|r| r.src.is_empty()).map(|r| r.thread.as_str());
+        let mut rs: Vec<&Row> = page.rows.iter().filter(|r| own.is_none_or(|t| r.thread == t)).collect(); rs.sort_by_key(|r| r.seq);
+        super::thread::backend_replies(rs.into_iter().map(super::thread::turn_row), super::thread::Turnk { backend: p["backendBefore"] == true, ..Default::default() })
+     } else { Default::default() };
     let ents: Vec<(u64, E)> = ids.iter().rev().filter_map(|id| by.get(id).map(|r| (r.ord, entry_hid(r, bot, &backend)))).collect(); // oldest first
     let open = |id: &str| fold_choice(p, id);
-    let es: Vec<E> = ents.iter().map(|(_, e)| e.clone()).filter(|e| !step_base(e)).collect();
+    // Overlap by half a conversation page. Never page backward one tool at a time.
+    let mid = if page.display.is_some() {
+        ents.iter().rev().filter(|(_, e)| !tool(e)).nth(15).map(|(ord, _)| *ord)
+    } else {
+        ids.get(15).copied()
+    }.or_else(|| ids.last().copied()).unwrap_or(0);
+    let context = if ctx.is_empty() { latest(ents.iter().rev().map(|(_, e)| e)) }
+        else { latest(&ctx.iter().map(|r| entry_in(r, bot)).collect::<Vec<_>>()) };
+    let es: Vec<E> = ents.into_iter().map(|(_, e)| e).filter(|e| !step_base(e)).collect();
     let rs = context_roles(&es, spread(&es, roles(&shown(&es), page.fold_boundary(), &open)), &open);
-    let newest_first: Vec<E> = ents.iter().rev().map(|(_, e)| e.clone()).collect();
-    let context: Vec<String> = if ctx.is_empty() { latest(&newest_first) } else { latest(&ctx.iter().map(|r| entry_in(r, bot)).collect::<Vec<_>>()) };
     let messages: Vec<String> = es.iter().filter(|e| e.msg && matches!(e.role.as_str(), "user" | "assistant") && !blank(e)).map(|e| e.id.clone()).collect();
     // the counts: the rows the page holds older / newer than the window's ids, plus what the store omitted
     let (first, last) = (ids.first().copied(), ids.last().copied());
@@ -171,17 +180,11 @@ pub fn window_in(page: &Page, ctx: &[Row], epoch: &str, _before: u64, p: &Value,
     let remaining = last.map_or(0, |l| older_rows(l) + page.below);
     let newer = first.map_or(0, |f| newer_rows(f) + page.above);
     let has_older = last.map_or(false, |l| older_rows(l) > 0);
-    // Overlap by half a conversation page. Never page backward one tool at a time.
-    let mid = if page.display.is_some() {
-        ents.iter().rev().filter(|(_, e)| !tool(e)).nth(15).map(|(ord, _)| *ord)
-    } else {
-        ids.get(15).copied()
-    }.or_else(|| ids.last().copied()).unwrap_or(0);
     let target = &p["target"];
     let older = if has_older { cursor(epoch, target, "", mid) } else { String::new() };
     let a = &p["anchor"];
     let anchor = if a["id"].as_str().map_or(false, |s| s.len() <= 1024) && a["offset"].as_u64().is_some() { json!({"id": a["id"], "offset": a["offset"]}) } else { json!({"id": "", "offset": 0}) };
-    let partial: Vec<Value> = ids.iter().filter_map(|id| by.get(id).copied()).filter(|r| r.kind != "msg" && blocks(&r.text).1 > 1)
+    let partial: Vec<Value> = ids.iter().filter_map(|id| by.get(id).copied()).filter(|r| r.kind != "msg" && r.text.len() > PREVIEW_BYTES)
         .map(|r| json!({"id": r.id, "version": r.ord.to_string(), "cursor": cursor(epoch, target, &format!("message:{}", r.ord), 1), "hasMore": true, "complete": false, "reason": "byte-limit"})).collect();
     let mut w = Map::new();
     w.insert("ids".into(), Value::Array(ids.iter().map(|id| Value::String(id.to_string())).collect())); w.insert("anchor".into(), anchor); w.insert("older".into(), json!(older)); w.insert("olderNext".into(), json!(""));
@@ -200,11 +203,36 @@ pub fn window_in(page: &Page, ctx: &[Row], epoch: &str, _before: u64, p: &Value,
 mod tests {
     use super::*;
     use crate::{model::{DisplayCounts, Model}, store::Store};
+    #[test] fn activity_preview_borrows_one_complete_block() {
+        for n in 508..=513 {
+            for tail in ["", "a", "é", "行", "🚀"] {
+                let text = format!("{}{tail}", "a".repeat(n));
+                let first = preview(&text);
+                let expected = if text.len() <= 512 { text.len() } else { n.min(512) };
+                assert_eq!(first, &text[..expected]);
+                assert_eq!(first.len() < text.len(), text.len() > PREVIEW_BYTES);
+            }
+        }
+        let long = "🚀".repeat(262144);
+        let first = preview(&long);
+        assert_eq!(first.len(), 512);
+        assert_eq!(first.as_ptr(), long.as_ptr());
+    }
     #[test] fn fold_choices_respect_utf8_boundaries() {
         let mut p = json!({"action":"fold","value":"🚀行","session":{"info":{"fold:行":"1"}}});
         assert!(fold_choice(&p, "行"));
         p["value"] = json!("0行");
         assert!(!fold_choice(&p, "行"));
+    }
+    #[test] fn context_stops_after_the_latest_visible_pair() {
+        let msg = |id: &str, role: &str, private| E { id: id.into(), msg: true, role: role.into(),
+            kind: String::new(), text: "hello".into(), private };
+        let rows = [msg("older", "user", false), msg("ask", "user", false),
+            msg("internal", "user", true), msg("reply", "assistant", false)];
+        let mut visits = 0;
+        let ids = latest(rows.iter().rev().inspect(|_| visits += 1));
+        assert_eq!(ids, ["reply", "ask"]);
+        assert_eq!(visits, 3);
     }
     #[test] fn display_page_keeps_messages_and_fold_identity_across_checkpoint_and_append() {
         let p = crate::plat::tmp::file("model", "folds.jsonl");

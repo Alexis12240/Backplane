@@ -61,17 +61,25 @@ pub async fn run(hub: Arc<Hub>, sh: Arc<Shared>, b: Boat, from: String) {
 async fn create(hub: &Arc<Hub>, sh: &Arc<Shared>, b: &Boat, o: &Opts) -> Result<String, String> {
     if !sh.box_id().is_empty() {
         // made before: still there? (a Boat deleted on the dashboard is made again)
-        match b.sandbox(&sh.box_id()).await {
-            Ok(s) if !matches!(s["state"].as_str(), Some("deleted" | "deleting")) => { b.keep_on(&sh.box_id()).await.ok(); return Ok(format!("{}, {}", sh.box_id(), o.size)) }
-            _ => super::save(hub, sh, |k| { *k = json!({}); }).await,
+        match b.existing(&sh.box_id()).await? {
+            true => { b.keep_on(&sh.box_id()).await.ok(); return Ok(format!("{}, {}", sh.box_id(), o.size)) }
+            false => super::save(hub, sh, |k| { *k = json!({}); }).await,
         }
     }
-    let idem = format!("bp-{}", hex::encode(crate::net::pairing::urandom(8)));
-    let s = b.create(&o.size, &o.name, &idem).await?;
+    let idem = sh.create_key(o);
+    let recovered = if sh.check_create() {
+        b.get(&format!("/sandboxes?label=bp_request%3D{idem}")).await.ok()
+            .and_then(|list| sh.recover_create(&idem, &o.name, &list))
+    } else { None };
+    let s = match recovered {
+        Some(vm) => vm,
+        None => sh.created(b.create(&o.size, &o.name, &sh.create_key(o)).await)?,
+    };
     let id = s["id"].as_str().unwrap_or("").to_string();
     if id.is_empty() { return Err("The hosting provider made a sandbox but named no id".into()) }
     let (name, size, created) = (o.name.clone(), o.size.clone(), s["createdAt"].as_str().unwrap_or("").to_string());
     super::save(hub, sh, |k| { *k = json!({"id": id, "name": name, "size": size, "created": created, "network": "", "url": "", "made": false}); }).await;
+    sh.st.lock().unwrap().creating = None;
     Ok(format!("{}, {}", s["id"].as_str().unwrap_or(""), o.size))
 }
 
@@ -249,6 +257,8 @@ pub async fn follow(hub: &Arc<Hub>, b: &Boat, id: &str, had: &str, net: &str) ->
 
 /// The units on the Boat: the guard under systemd (restarts on any exit, starts at boot) and a health check every 2 minutes that restarts the
 /// service after 3 missed /healthz in a row, as boat-hub's. The hub's flags follow the network: the tailnet only, or loopback with the public listener.
+/// `OOMPolicy=continue`: with no user systemd to give agents scopes of their own (memscope.rs) they run in this unit, and systemd's default stops the hub and
+/// every agent when the kernel kills one of them for memory.
 /// `channel` is that of the hub that made the Boat; the Boat's hub starts on it (`BACKPLANE_UPDATE_CHANNEL`) until its own Settings say otherwise.
 pub fn units_on(net: &str, name: &str, url: &str, self_updates: bool, channel: &str) -> Vec<(&'static str, String)> {
     let (env_net, flags) = if net == "public" {
@@ -260,7 +270,7 @@ pub fn units_on(net: &str, name: &str, url: &str, self_updates: bool, channel: &
         ("bp-hub.service", format!("[Unit]\nDescription=Backplane hub (always-on)\nAfter={after}\nWants=network-online.target\n[Service]\nUser=user\nWorkingDirectory=/home/user\n\
 Environment=HOME=/home/user BACKPLANE_NO_DESKTOP_APP=1 BACKPLANE_NAME={name}{env_net}{upd}\n\
 ExecStart={R}/backplane hub run --home {R}/home --port {PORT} --host 127.0.0.1 --builds {R} --log {R}/hub.log --pidfile {R}/hub.pid -- {flags} --foreground --headless\n\
-Restart=always\nRestartSec=5\nKillMode=mixed\nTimeoutStopSec=90\n[Install]\nWantedBy=multi-user.target\n")),
+Restart=always\nRestartSec=5\nKillMode=mixed\nTimeoutStopSec=90\nOOMPolicy=continue\n[Install]\nWantedBy=multi-user.target\n")),
         ("bp-hub-health.service", format!("[Unit]\nDescription=Backplane hub health check\n[Service]\nType=oneshot\nUser=user\nExecStart=/bin/bash {R}/health.sh\n")),
         ("bp-hub-health.timer", "[Unit]\nDescription=Backplane hub health check every 2 minutes\n[Timer]\nOnBootSec=3min\nOnUnitActiveSec=2min\n[Install]\nWantedBy=timers.target\n".to_string()),
     ]
@@ -443,6 +453,11 @@ async fn voice(b: &Boat, id: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// An agent killed for memory runs in this unit where no user systemd answers: the hub and the other agents go on.
+    #[test] fn a_killed_agent_does_not_stop_the_always_on_hub() {
+        for net in ["public", "tailnet"] { let u = units_on(net, "n", "https://n.example", true, "stable"); let hub = &u.iter().find(|u| u.0 == "bp-hub.service").unwrap().1;
+            assert!(hub.split_once("[Service]\n").unwrap().1.split_once("[Install]").unwrap().0.lines().any(|l| l == "OOMPolicy=continue"), "{hub}") }
+    }
     #[test] fn the_release_is_this_hubs_version_verified_as_the_updater_verifies_it() {
         use crate::update::run::listing;
         use ed25519_compact::{KeyPair, Seed};
