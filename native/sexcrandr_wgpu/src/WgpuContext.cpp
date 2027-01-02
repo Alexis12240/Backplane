@@ -32,6 +32,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 
@@ -405,8 +406,22 @@ void WgpuContext::resizeSurface(int width, int height) {
     wgpuSurfaceConfigure(surface, &cfg);
 }
 
+// What the denoisers keep from one picture to the next. Left to the end of the program they would go after the card whose memory they have,
+// and after libraries of theirs that came later than they did.
+static std::mutex gKeptLock;
+static std::vector<std::function<void()>> gKept;
+[[maybe_unused]] static bool letGoAtTheEnd(std::function<void()> letGo) {
+    std::lock_guard<std::mutex> lock(gKeptLock);
+    gKept.push_back(std::move(letGo));
+    return true;
+}
+
 void WgpuContext::shutdown() {
     gClosing = true;
+    {
+        std::lock_guard<std::mutex> lock(gKeptLock);
+        for (const auto& letGo : gKept) letGo(); // what comes after finds them empty, and begins again
+    }
     if (surface) { wgpuSurfaceUnconfigure(surface); wgpuSurfaceRelease(surface); surface = nullptr; }
     if (mReadback) { wgpuBufferRelease(mReadback); mReadback = nullptr; mReadbackBytes = 0; }
     if (mGrainy) { wgpuBufferRelease(mGrainy); mGrainy = nullptr; mGrainyBytes = 0; }
@@ -836,6 +851,7 @@ bool WgpuContext::denoiseOidn(std::vector<float>& beautyRgb, const std::vector<f
             bool hasAlb = false, hasNrm = false;
         };
         static OidnCache cache;
+        [[maybe_unused]] static const bool known = letGoAtTheEnd([] { cache = OidnCache{}; });
         static const std::atomic<bool>* asked; // read while the filter works, one at a time
         asked = stop;
 
@@ -962,17 +978,6 @@ class OnCard {
         return !mNot;
     }
 
-  private:
-    bool mNot = false, mSure = false;
-    WGPUBuffer mBuffer = nullptr;
-    oidn::DeviceRef mDev;
-    oidn::BufferRef mSame; // mBuffer, as the denoiser has it
-    oidn::FilterRef mFilter;
-    uint32_t mWidth = 0, mHeight = 0;
-    oidn::Quality mQuality = oidn::Quality::Default;
-    void* mSeen = nullptr; // for a test without a card (SEXCRANDR_SHARED=1)
-    size_t mBytes = 0, mSeenBytes = 0;
-
     void forget() {
         mFilter = {};
         mSame = {};
@@ -986,6 +991,17 @@ class OnCard {
         mWidth = mHeight = 0;
         mSure = false;
     }
+
+  private:
+    bool mNot = false, mSure = false;
+    WGPUBuffer mBuffer = nullptr;
+    oidn::DeviceRef mDev;
+    oidn::BufferRef mSame; // mBuffer, as the denoiser has it
+    oidn::FilterRef mFilter;
+    uint32_t mWidth = 0, mHeight = 0;
+    oidn::Quality mQuality = oidn::Quality::Default;
+    void* mSeen = nullptr; // for a test without a card (SEXCRANDR_SHARED=1)
+    size_t mBytes = 0, mSeenBytes = 0;
 
     const char* failed() {
         const char* why = nullptr;
@@ -1149,6 +1165,7 @@ bool WgpuContext::denoiseInto(const std::array<WGPUTexture, 3>& from, WGPUTextur
     const auto quality = finest ? oidn::Quality::Balanced : oidn::Quality::Fast;
 #if defined(SEXCRANDR_RAYS) && !defined(__APPLE__)
     static OnCard onCard;
+    [[maybe_unused]] static const bool seen = letGoAtTheEnd([] { onCard.forget(); });
     if (onCard.clean(*this, from, to, w, h, quality)) return true;
 #endif
     const uint32_t row = (w * 16 + 255u) & ~255u, rowOut = (w * 8 + 255u) & ~255u;
@@ -1200,6 +1217,7 @@ bool WgpuContext::denoiseInto(const std::array<WGPUTexture, 3>& from, WGPUTextur
             std::vector<uint8_t> clean;
         };
         static Kept k;
+        [[maybe_unused]] static const bool known = letGoAtTheEnd([] { k = Kept{}; });
         if (!k.dev) {
             k.dev = oidn::newDevice(oidn::DeviceType::Default);
             k.dev.commit();

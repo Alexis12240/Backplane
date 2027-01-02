@@ -276,6 +276,13 @@ fn underCoat(cosTheta : f32, coat : f32) -> f32 {
     return mix(cosTheta, sqrt(1.0 - (1.0 - min(1.0, cosTheta * cosTheta)) / 2.25), clamp(coat, 0.0, 1.0));
 }
 
+// The depths here are looked up through a sampler that takes the nearest, not with textureLoad: without a card that checks each place against the
+// picture's size, and took a third as long again.
+// One step of the golden angle, 2.39996323, and an eighth of a turn. A direction turned by them again and again needs no cos and sin of its own.
+const GOLDEN = vec2<f32>(-0.73736888, 0.67549029);
+const EIGHTH = vec2<f32>(0.70710678, 0.70710678);
+fn turned(v : vec2<f32>, by : vec2<f32>) -> vec2<f32> { return vec2<f32>(v.x * by.x - v.y * by.y, v.x * by.y + v.y * by.x); }
+
 // --- Shadow map PCF (multi-sample) + true contact-hardening PCSS (1 spp realtime) ---
 fn sampleShadowMap(worldPos : vec3<f32>, N : vec3<f32>, noise : f32) -> f32 {
     let bias = uLight.keyDir.w;
@@ -290,14 +297,14 @@ fn sampleShadowMap(worldPos : vec3<f32>, N : vec3<f32>, noise : f32) -> f32 {
 
     // 1 spp Realtime preview: physical Percentage-Closer Soft Shadows (PCSS) matching the wide Key softbox
     if (uLight.past.y > 0.5 || uLight.screenParams.z <= 1.5) {
+        var way = vec2<f32>(cos(ang), sin(ang));
+        let first = way;
         let searchR = texel * 26.0;
         var blockerSum = 0.0;
         var blockerCnt = 0.0;
         for (var i = 0; i < 12; i = i + 1) {
-            let fi = f32(i);
-            let r = sqrt((fi + 0.5) / 12.0) * searchR;
-            let a = fi * 2.39996323 + ang;
-            let d = textureSampleLevel(tShadow, sClamp, clamp(suv + vec2<f32>(cos(a), sin(a)) * r, vec2<f32>(0.001), vec2<f32>(0.999)), 0);
+            let d = textureSampleLevel(tShadow, sClamp, clamp(suv + way * (sqrt((f32(i) + 0.5) / 12.0) * searchR), vec2<f32>(0.001), vec2<f32>(0.999)), 0);
+            way = turned(way, GOLDEN);
             if (d + 0.00010 < ndc.z) {
                 blockerSum += d;
                 blockerCnt += 1.0;
@@ -311,11 +318,10 @@ fn sampleShadowMap(worldPos : vec3<f32>, N : vec3<f32>, noise : f32) -> f32 {
         // Contact-hardening penumbra: tight at pad contact (~3 texels), silky wide softbox falloff on tall parts (~26 texels)
         let penumbraR = clamp(3.0 + receiverDist * 3000.0, 3.0, 26.0) * texel;
         var lit = 0.0;
+        way = first;
         for (var i = 0; i < 24; i = i + 1) {
-            let fi = f32(i);
-            let r = sqrt((fi + 0.5) / 24.0) * penumbraR;
-            let a = fi * 2.39996323 + ang;
-            let d = textureSampleLevel(tShadow, sClamp, clamp(suv + vec2<f32>(cos(a), sin(a)) * r, vec2<f32>(0.001), vec2<f32>(0.999)), 0);
+            let d = textureSampleLevel(tShadow, sClamp, clamp(suv + way * (sqrt((f32(i) + 0.5) / 24.0) * penumbraR), vec2<f32>(0.001), vec2<f32>(0.999)), 0);
+            way = turned(way, GOLDEN);
             lit += select(0.0, 1.0, ndc.z <= d + 0.00010);
         }
         return lit / 24.0;
@@ -342,17 +348,19 @@ fn screenSpaceContactShadow(worldPos : vec3<f32>, lightDir : vec3<f32>, noise : 
     let steps = 12;
     let stepLen = maxDist / f32(steps);
     let res = uLight.screenParams.xy;
+    let from_ = uLight.viewProj * vec4<f32>(worldPos, 1.0); // a straight way in the world is one before the division by w
+    let along = uLight.viewProj * vec4<f32>(lightDir, 0.0);
     var vis = 1.0;
     for (var i = 1; i <= steps; i = i + 1) {
         let d = (f32(i) - 0.5 + (noise - 0.5) * 0.7) * stepLen;
         let sampleP = worldPos + lightDir * d;
-        let clip = uLight.viewProj * vec4<f32>(sampleP, 1.0);
+        let clip = from_ + along * d;
         if (clip.w <= 0.0) { break; }
         let ndc = clip.xyz / clip.w;
         let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
         if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) { break; }
         let px = vec2<i32>(clamp(uv * res, vec2<f32>(0.0), res - vec2<f32>(1.0)));
-        let sceneZ = textureLoad(tDepth, px, 0);
+        let sceneZ = textureSampleLevel(tDepth, sClamp, uv, 0);
         if (sceneZ >= 0.99999) { continue; }
         let sceneP = reconstructWorldPos((vec2<f32>(px) + 0.5) / res, sceneZ);
         let diff = dot(sceneP - sampleP, lightDir);
@@ -373,15 +381,16 @@ fn computeGTAO(uv : vec2<f32>, worldPos : vec3<f32>, N : vec3<f32>, noise : f32)
     // a share of the picture, with no most: held to 26 pixels, a 4K picture had half the shade of the same one at 1080 rows
     let radiusPx = max(res.y * 0.022, 8.0);
     let maxDistM = 0.012; // 12 mm cavity AO radius
+    var way = vec2<f32>(cos(noise * (PI * 0.25)), sin(noise * (PI * 0.25)));
     var occ = 0.0;
     for (var i = 0; i < 8; i = i + 1) {
-        let ang = (f32(i) + noise) * (PI * 0.25);
-        let dir2 = vec2<f32>(cos(ang), sin(ang));
+        let dir2 = way;
+        way = turned(way, EIGHTH);
         let rFrac = fract(noise * 1.618 + f32(i) * 0.125) * 0.85 + 0.15;
         let tapUv = uv + dir2 * (radiusPx * rFrac / res);
         if (tapUv.x < 0.0 || tapUv.x > 1.0 || tapUv.y < 0.0 || tapUv.y > 1.0) { continue; }
         let px = vec2<i32>(clamp(tapUv * res, vec2<f32>(0.0), res - vec2<f32>(1.0)));
-        let z = textureLoad(tDepth, px, 0);
+        let z = textureSampleLevel(tDepth, sClamp, tapUv, 0);
         if (z >= 0.99999) { continue; }
         let sp = reconstructWorldPos((vec2<f32>(px) + 0.5) / res, z);
         let v = sp - worldPos;
@@ -396,14 +405,14 @@ fn computeGTAO(uv : vec2<f32>, worldPos : vec3<f32>, N : vec3<f32>, noise : f32)
 
 // --- Screen-Space Glossy Reflections (SSR) for board clearcoat & component proximity ---
 struct Seen { px : vec2<i32>, uv : vec2<f32>, z : f32, behind : bool, inside : bool };
-fn seenAt(p : vec3<f32>) -> Seen {
+fn seenAt(p : vec3<f32>) -> Seen { return seenOn(uLight.viewProj * vec4<f32>(p, 1.0)); }
+fn seenOn(clip : vec4<f32>) -> Seen {
     var s : Seen;
-    let clip = uLight.viewProj * vec4<f32>(p, 1.0);
     let ndc = clip.xyz / max(clip.w, 1e-6);
     s.uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     s.inside = clip.w > 0.0 && all(s.uv > vec2<f32>(0.0)) && all(s.uv < vec2<f32>(1.0));
     s.px = vec2<i32>(clamp(s.uv * uLight.screenParams.xy, vec2<f32>(0.0), uLight.screenParams.xy - vec2<f32>(1.0)));
-    s.z = textureLoad(tDepth, s.px, 0);
+    s.z = textureSampleLevel(tDepth, sClamp, s.uv, 0);
     s.behind = s.z < 0.99999 && ndc.z > s.z + 0.00004;
     return s;
 }
@@ -422,11 +431,13 @@ fn traceSSR(worldPos : vec3<f32>, reflDir : vec3<f32>, noise : f32) -> vec4<f32>
     let res = uLight.screenParams.xy;
     let steps = 20;
     let maxLen = 0.045; // 45 mm component reflection reach
+    let from_ = uLight.viewProj * vec4<f32>(worldPos, 1.0); // as in screenSpaceContactShadow
+    let along = uLight.viewProj * vec4<f32>(reflDir, 0.0);
     var prevT = 0.0;
     for (var i = 1; i <= steps; i = i + 1) {
         let frac = (f32(i) + (noise - 0.5) * 0.7) / f32(steps);
         let t = maxLen * frac * frac; // quadratic spacing: ultra-dense near contact!
-        var seen = seenAt(worldPos + reflDir * t);
+        var seen = seenOn(from_ + along * t);
         if (!seen.inside) { break; }
         if (seen.behind) {
             // Somewhere since the last step it went in: halve the way until the place is known.
@@ -434,7 +445,7 @@ fn traceSSR(worldPos : vec3<f32>, reflDir : vec3<f32>, noise : f32) -> vec4<f32>
             var after = t;
             for (var k = 0; k < 5; k++) {
                 let mid = 0.5 * (before + after);
-                let at = seenAt(worldPos + reflDir * mid);
+                let at = seenOn(from_ + along * mid);
                 if (at.behind) { after = mid; seen = at; } else { before = mid; }
             }
             let p = worldPos + reflDir * after;
@@ -458,14 +469,13 @@ fn barred(p : vec3<f32>, ray : vec3<f32>, noise : f32, fromBoard : bool) -> vec4
     if (uLight.above.w < 0.5) { return vec4<f32>(0.0); }
     var reach = 0.07;
     if (ray.y > 0.0) { reach = min(reach, (uLight.above.y - p.y) / max(ray.y, 1e-4)); }
-    let size = vec2<f32>(textureDimensions(tAbove));
     var free = fromBoard;
     for (var i = 0; i < 16; i++) {
         let f = (f32(i) + noise) / 16.0;
         let q = p + ray * (reach * f * (0.35 + 0.65 * f));
         let uv = vec2<f32>(0.5) + q.xz * uLight.above.x;
         if (any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) { break; }
-        let d = textureLoad(tAbove, vec2<i32>(uv * size), 0);
+        let d = textureSampleLevel(tAbove, sClamp, uv, 0);
         let inside = d < 1.0 && q.y < uLight.above.y - uLight.above.z * d - 0.00015;
         if (inside && free) { return vec4<f32>(q, 1.0); }
         free = free || !inside;
@@ -491,7 +501,6 @@ fn barredLight(p : vec3<f32>, ray : vec3<f32>) -> vec3<f32> {
 fn lampsAt(p : vec3<f32>, N : vec3<f32>, V : vec3<f32>, rough : f32, noise : f32) -> PanelResponse {
     var sum : PanelResponse;
     let nv = max(0.001, dot(N, V));
-    let size = vec2<f32>(textureDimensions(tAbove));
     for (var i = 0u; i < min(lamps.count, MOST_LAMPS); i++) {
         let l = lamps.lamp[i];
         let q = l.body.xyz - p;
@@ -510,7 +519,7 @@ fn lampsAt(p : vec3<f32>, N : vec3<f32>, V : vec3<f32>, rough : f32, noise : f32
                 let at = p + w * (0.0004 + (d - l.reach.x * 1.15) * (f32(k) + noise) / 5.0);
                 let uv = vec2<f32>(0.5) + at.xz * uLight.above.x;
                 if (any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) { break; }
-                let far = textureLoad(tAbove, vec2<i32>(uv * size), 0);
+                let far = textureSampleLevel(tAbove, sClamp, uv, 0);
                 let under = far < 1.0 && at.y < uLight.above.y - uLight.above.z * far - 0.0002;
                 if (under && free) { open = 0.0; break; }
                 free = free || !under;

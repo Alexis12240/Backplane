@@ -92,7 +92,7 @@ class MacMovie : public Movie {
 } // namespace
 
 std::unique_ptr<Movie> Movie::open(const std::filesystem::path& path, uint32_t width, uint32_t height, uint32_t fps,
-                                   std::string& why) {
+                                   std::string& why, bool) {
     auto movie = std::make_unique<MacMovie>();
     if (!movie->begin(path, width, height, fps, why)) return nullptr;
     return movie;

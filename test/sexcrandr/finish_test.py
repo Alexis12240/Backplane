@@ -46,19 +46,19 @@ class Finish(unittest.TestCase):
         (cls.dir / "bin/ffmpeg").write_text(KEEPS)
         (cls.dir / "bin/ffmpeg").chmod(0o755)
 
-    def film(self, by_hand, width, height, larger, *how, software="1"):
+    def film(self, by_hand, width, height, larger, *how, software="1", packed=False):
         raw = self.dir / "raw"
         larger = {"SEXCRANDR_LARGER": str(larger)} if larger else {}
         said = subprocess.run(
             [Path(BUNDLE) / "backplane-sexcrandr", "--headless", "--scene", self.scene, "--play", self.dir / "film.json",
              "--save", self.dir / "film.mp4", "--samples", "1", "--width", str(width), "--height", str(height), *how],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300,
-            env={**os.environ, "SEXCRANDR_SOFTWARE": software, "SEXCRANDR_CPU": str(int(by_hand)), **larger,
+            env={**os.environ, "SEXCRANDR_SOFTWARE": software, "SEXCRANDR_CPU": str(int(by_hand)), "SEXCRANDR_PACKED": str(int(packed)), **larger,
                  "RAW": str(raw), "PATH": f"{self.dir / 'bin'}:{os.environ['PATH']}"}).stdout
         self.assertIn("play ok", said)
         self.said = said
         self.no_card = "llvmpipe" in said
-        return np.fromfile(raw, np.uint8).reshape(-1, height, width, 4).astype(int)
+        return np.fromfile(raw, np.uint8).reshape(-1, *((height * 3 // 2, width) if packed else (height, width, 4))).astype(int)
 
     def same(self, rms, far, *how):
         by_hand, by_shader = self.film(True, *how), self.film(False, *how)
@@ -92,6 +92,20 @@ class Finish(unittest.TestCase):
             with self.subTest(picture=i):
                 self.assertLess(np.sqrt(((each - some)[..., :3] ** 2).mean()), 4)
                 self.assertEqual(some[..., 3].min(), 255)
+
+    def test_made_ready_for_the_encoder(self):  # Packed.h, against BT.709
+        plain, packed = (self.film(False, 640, 360, 1, packed=p) for p in (False, True))
+        self.assertEqual(len(plain), len(packed))
+        weights = np.array([0.2126, 0.7152, 0.0722])
+        for i, (picture, made) in enumerate(zip(plain[..., :3] / 255, packed)):
+            wide = np.pad(picture, ((0, 0), (1, 1), (0, 0)), "edge")
+            pair = (wide[0::2] + wide[1::2]) / 2
+            four = (pair[:, 0:-2:2] + 2 * pair[:, 1:-1:2] + pair[:, 2::2]) / 4
+            light = four @ weights
+            colour = np.stack([(four[..., 2] - light) / 1.8556, (four[..., 0] - light) / 1.5748], -1) * 224 + 128
+            with self.subTest(picture=i):
+                self.assertLess(np.abs(picture @ weights * 219 + 16 - made[:360]).max(), 0.6)
+                self.assertLess(np.abs(colour - made[360:].reshape(180, 320, 2)).max(), 0.6)
 
     def test_it_knows_by_itself_that_there_is_no_card(self):
         alone = self.film(True, 1920, 1200, None, software="")

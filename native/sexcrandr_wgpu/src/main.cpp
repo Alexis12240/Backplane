@@ -1,6 +1,7 @@
 #include "ImGuiWgpu.h"
 #include "NativeDialogs.h"
 #include "Movie.h"
+#include "Packed.h"
 #include "Outlet.h"
 #include "Live.h"
 #include "Pictures.h"
@@ -661,8 +662,12 @@ class Playing {
             mPart = save;
             mPart.replace_filename("." + save.stem().string() + ".part.mp4"); // seen under its name when it is whole
             std::string why;
-            auto movie = Movie::open(mPart, mWidth, mHeight, kFps, why);
-            if (movie) mMovie = std::make_unique<MovieQueue>(std::move(movie), size_t(mWidth) * mHeight * 4);
+            // Without a card the pictures are here already, in the colours they were made in. (1 makes them ready as a card would, to try it: not
+            // together with CpuFinish.)
+            static const char* asked = std::getenv("SEXCRANDR_PACKED");
+            mPacks = Movie::kPacks && Packed::fits(mWidth, mHeight) && (asked && *asked ? std::string_view(asked) != "0" : !gNoCard);
+            auto movie = Movie::open(mPart, mWidth, mHeight, kFps, why, mPacks);
+            if (movie) mMovie = std::make_unique<MovieQueue>(std::move(movie), mPacks ? Packed::bytes(mWidth, mHeight) : size_t(mWidth) * mHeight * 4);
             else {
                 mShots.reset();
                 std::cout << "play failed " << why << std::endl;
@@ -724,12 +729,12 @@ class Playing {
         renderer.resize(ctx, half ? width : mWidth, half ? height : mHeight);
         if (traced) {
             static const bool alone = std::getenv("SEXCRANDR_ALONE") != nullptr; // to compare: nothing from the pictures before
-            // One that others are made of is traced as often as they would have been, up to four of them: its grain would be in each.
+            // One that others are made of is traced as often as they would have been, up to three of them: its grain would be in each. (A fourth shows no more.)
             uint32_t samplesMore = 1;
-            const auto trace = [&] { return renderer.renderTraced(ctx, cam, rs, mTrace * samplesMore, alone || !mSparing, alone); };
+            const auto trace = [&] { rs.sure = samplesMore > 1; return renderer.renderTraced(ctx, cam, rs, mTrace * samplesMore, alone || !mSparing, alone); };
             if (mCut || !mShot) mKey = mNext = -1;
             const bool still = !alone && !half && !renderer.heat().warms() && !renderer.heat().fading();
-            const auto many = [](int pictures) { return uint32_t(std::clamp(pictures, 1, 4)); };
+            const auto many = [](int pictures) { return uint32_t(std::clamp(pictures, 1, 3)); };
             if (mKey >= 0 && mNext < mShot) {
                 mNext = still ? reach(mKey, cam, rs, float(mWidth) / float(mHeight)) : -1;
                 if (mNext > mShot) {
@@ -747,7 +752,7 @@ class Playing {
             // The one that was traced ahead is made like the ones that lead to it, and so is no other to the eye.
             if (!(mNext >= mShot && renderer.renderBetween(ctx, cam, rs, float(mShot - mKey) / float(mNext - mKey)))) {
                 const int reached = still ? reach(mShot, cam, rs, float(mWidth) / float(mHeight)) : -1;
-                samplesMore = reached < 0 ? 1 : mCut ? 4 : many(reached - mShot); // the first has none before it
+                samplesMore = reached < 0 ? 1 : mCut ? 3 : many(reached - mShot); // the first has none before it
                 if (!trace()) return end(ctx, renderer, "failed picture");
                 mKey = mShot;
                 mNext = -1;
@@ -765,8 +770,11 @@ class Playing {
         if (half && renderer.byHand()) {
             if (!mMovie->add(renderer.readLarger(ctx))) return end(ctx, renderer, "failed encoder");
         } else {
-            if (half) mFetched.begin(ctx, renderer.larger().texture, renderer.larger().width, renderer.larger().height);
-            else mFetched.begin(ctx, renderer.offscreen(), mWidth, mHeight);
+            const WGPUTexture picture = half ? renderer.larger().texture : renderer.offscreen();
+            if (mPacks) {
+                const GpuTexture& packed = mPacked.pack(ctx, renderer.shaders(), picture, mWidth, mHeight);
+                mFetched.begin(ctx, packed.texture, packed.width, packed.height);
+            } else mFetched.begin(ctx, picture, mWidth, mHeight);
             return shown(ctx, renderer);
         }
         return said();
@@ -777,6 +785,7 @@ class Playing {
     int reach(int key, const CameraState& cam, const RenderSettings& rs, float aspect) const {
         static const char* asked = std::getenv("SEXCRANDR_BETWEEN"); // 0: each is traced; or the most that are not, one after the other
         const int most = asked ? std::atoi(asked) : 15;
+        if (most <= 0) return -1;
         constexpr float kTurn = 0.027f; // of the distance
         const auto at = [&](int shot, CameraState& c) {
             Building built;
@@ -833,6 +842,7 @@ class Playing {
     bool end(const WgpuContext& ctx, DeferredRenderer& renderer, const char* how) {
         if (!on()) return false;
         mFetched.forget();
+        mPacked.release();
         mMovie.reset();
         std::error_code gone;
         if (!mPart.empty()) std::filesystem::remove(mPart, gone);
@@ -869,6 +879,8 @@ class Playing {
 
     std::optional<Shots> mShots;
     Fetched mFetched;
+    Packed mPacked;
+    bool mPacks = false;
     int mKey = -1, mNext = -1; // pictures: the last that was traced and is written, and one that is traced ahead
     Live mLive;
     std::unique_ptr<MovieQueue> mMovie;

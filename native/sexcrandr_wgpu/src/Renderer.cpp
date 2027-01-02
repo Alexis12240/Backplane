@@ -2508,6 +2508,7 @@ bool DeferredRenderer::renderTraced(const WgpuContext& ctx, const CameraState& c
                          mWidth, mHeight, finest)) return false;
     static const bool timed = std::getenv("SEXCRANDR_PROFILE") != nullptr;
     if (timed) std::cout << "pass clean " << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count() << std::endl;
+    mTracedView.sure = rs.sure;
     showLarger(ctx, mPastTraced, mClean, "fs_traced", rs.larger);
     return true;
 }
@@ -2537,6 +2538,7 @@ bool DeferredRenderer::renderBetween(const WgpuContext& ctx, const CameraState& 
             std::cout << "pass between " << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count() << std::endl;
         }
     }
+    mTracedView.sure = true;
     showLarger(ctx, mPastShown, mSum, "fs_traced", 1.0f);
     return true;
 }

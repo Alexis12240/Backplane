@@ -10,7 +10,7 @@ struct Uniforms {
     samples : f32,          // in this picture
     known   : f32,          // whether there is a picture before
     onBoard : mat4x4<f32>,  // the world to the board, m
-    taken   : vec4<f32>,    // xy: how far off the samples of this picture looked on average, as a part of it; z: the most pictures a traced film goes on from
+    taken   : vec4<f32>,    // xy: how far off the samples of this picture looked on average, as a part of it; z: the most pictures a traced film goes on from; w: 1 where it has hardly a grain
     begun   : array<array<vec4<f32>, 2>, 4>, // displays that show another picture: corner and one side, mm; the other side, and whether there is one
 };
 
@@ -211,7 +211,7 @@ fn larger(at : vec4<f32>, room : f32, shimmer : f32, most : f32) -> Out {
     out.light = vec4<f32>(undim(max(joined(here.rgb), vec3<f32>(0.0))), here.a);
     out.far = vec2<f32>(was.z, worth);
     if (was.w == 0.0) { return out; }
-    let wide = room * sqrt(max(square - mean * mean, vec3<f32>(0.0))) + shimmer * mean.x + 0.002;
+    let wide = room * sqrt(max(square - mean * mean, vec3<f32>(0.0))) + (shimmer * mean.x + 0.002) * mix(vec3<f32>(1.0), TRACED_SURE, u.taken.w);
     let before = split(dim(max(pastAt(tPast, was.xy), vec3<f32>(0.0))));
     let off = abs(before - mean) / wide;
     let kept = mean + (before - mean) / max(max(off.x, max(off.y, off.z)), 1.0);
@@ -224,3 +224,5 @@ fn larger(at : vec4<f32>, room : f32, shimmer : f32, most : f32) -> Out {
 const TRACED_REACH : f32 = 4.0;    // how fast a pixel counts for less with its distance, in pixels squared
 const TRACED_ROOM : f32 = 1.5;     // in standard deviations
 const TRACED_SHIMMER : f32 = 0.15; // of the light there
+// As much of that where there is hardly a grain: reflections would come late, and what comes out from behind a lamp keep some of its colour.
+const TRACED_SURE : vec3<f32> = vec3<f32>(0.25, 0.1, 0.1);
