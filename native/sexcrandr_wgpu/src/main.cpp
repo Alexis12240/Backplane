@@ -639,6 +639,9 @@ class Playing {
     // A saved film is traced like a finished picture instead of drawn, `samples` new ones a picture (0: as many as suits the computer),
     // unless its script builds the board, for the tracer has it only whole.
     void live(Live&& circuit) { mLive = std::move(circuit); }
+    // A heat film warms up while the shots play, and is hot for the last sixth, as in Filming; false leaves it where it stands.
+    // `rate` simulated seconds go by in each of the film's instead, and at its end it stands still.
+    void warm(bool on, float rate = 0.0f) { mWarm = on; mRate = rate; }
     void trace(int samples) { mTrace = samples > 0 ? uint32_t(samples) : bySoftware() ? 2u : 4u; }
 
     // Says `play began SECONDS` or `play failed WHY`.
@@ -696,6 +699,10 @@ class Playing {
         mFlip = rs.flipBack;
         renderer.build(ctx, built);
         for (const auto& said : mLive.at(mShots->live(mAt))) handCommand(ctx, renderer, said);
+        if (mWarm && renderer.heat().warms()) {
+            if (mRate > 0.0f) renderer.heat().setSeconds(double(mRate) * mAt);
+            else renderer.heat().setWay(std::min(1.0f, 1.2f * share()));
+        }
         rs.bakedAO *= built.placed;
         rs.realtime = rs.waits = true;
         rs.pathtrace = rs.useOidn = rs.rtIndirect = false;
@@ -714,10 +721,10 @@ class Playing {
             return end(ctx, renderer, whole && !failed ? "ok" : "failed encoder");
         }
         const bool traced = mTrace && !mShots->builds();
-        if (!mShot) choose(ctx, renderer, cam, rs, traced);
+        static const char* asked = std::getenv("SEXCRANDR_LARGER");
+        if (!mShot) choose(ctx, renderer, cam, rs, traced, asked ? std::clamp(float(std::atof(asked)), 1.0f, 3.0f) : 1.0f);
         // On the processor, and on a card that is slow at it, a large film is put together from pictures of half its width and height, or as many times smaller as asked
         // (past.wgsl).
-        static const char* asked = std::getenv("SEXCRANDR_LARGER");
         rs.larger = std::clamp(asked ? float(std::atof(asked)) : mSparing && mHeight > 1080 ? 2.0f : 1.0f, 1.0f, 3.0f);
         const auto width = uint32_t(std::lround(float(mWidth) / rs.larger)), height = uint32_t(std::lround(float(mHeight) / rs.larger));
         rs.larger = float(mHeight) / float(height);
@@ -731,7 +738,7 @@ class Playing {
             static const bool alone = std::getenv("SEXCRANDR_ALONE") != nullptr; // to compare: nothing from the pictures before
             // One that others are made of is traced as often as they would have been, up to three of them: its grain would be in each. (A fourth shows no more.)
             uint32_t samplesMore = 1;
-            const auto trace = [&] { rs.sure = samplesMore > 1; return renderer.renderTraced(ctx, cam, rs, mTrace * samplesMore, alone || !mSparing, alone); };
+            const auto trace = [&] { rs.sure = samplesMore > 1; return renderer.renderTraced(ctx, cam, rs, mTrace * samplesMore, alone); };
             if (mCut || !mShot) mKey = mNext = -1;
             const bool still = !alone && !half && !renderer.heat().warms() && !renderer.heat().fading();
             const auto many = [](int pictures) { return uint32_t(std::clamp(pictures, 1, 3)); };
@@ -816,17 +823,19 @@ class Playing {
 
     // Whether the film is made the finest way or the sparing one. A card is asked for its first picture the finest way, and then for it again,
     // with its shaders ready: where that takes longer than a minute of film in half an hour has for one, the sparing way it is, to the end.
-    void choose(const WgpuContext& ctx, DeferredRenderer& renderer, const CameraState& cam, RenderSettings rs, bool traced) {
+    void choose(const WgpuContext& ctx, DeferredRenderer& renderer, const CameraState& cam, RenderSettings rs, bool traced, float larger) {
         mSparing = bySoftware();
         if (mSparing) return;
         constexpr double kMost = 1.0; // s
         rs.film = true;
-        renderer.resize(ctx, mWidth, mHeight);
+        // At the size it will have: a larger one would only fill the card's memory.
+        renderer.resize(ctx, uint32_t(std::lround(float(mWidth) / larger)), uint32_t(std::lround(float(mHeight) / larger)));
+        if (traced) renderer.ensureBvhForFlip(ctx, rs.flipBack); // once for the whole film, and not what is asked here
         double took = 0.0;
         for (int k = 0; k < 2; ++k) {
             const auto began = std::chrono::steady_clock::now();
             renderer.resetAccumulation();
-            if (traced) renderer.renderTraced(ctx, cam, rs, mTrace, true, false);
+            if (traced) renderer.renderTraced(ctx, cam, rs, mTrace);
             else for (uint32_t i = 1; i <= finest(); ++i) renderer.renderSample(ctx, cam, rs, renderer.offscreenView(), i == finest());
             renderer.readOffscreen(ctx);
             took = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
@@ -885,6 +894,8 @@ class Playing {
     Live mLive;
     std::unique_ptr<MovieQueue> mMovie;
     std::filesystem::path mFile, mPart;
+    bool mWarm = true;
+    float mRate = 0.0f;
     uint32_t mTrace = 0;
     uint32_t mWidth = Filming::kWidth, mHeight = Filming::kHeight;
     float mAt = 0.0f;
@@ -1358,7 +1369,8 @@ int main(int argc, char** argv) {
         bool flagRtIndirect = false;
         bool flagOidn = false;
         bool flagServe = false, flagRaw = false, flagWait = false;
-        std::string heatFile, mapFile, liveFile, heatWay = "1";
+        std::string heatFile, mapFile, liveFile, heatWay;
+        float heatRate = 0.0f;
         bool heatSmoke = true, fullscreen = false;
         std::filesystem::path playFile, saveFile;
         std::string customAssetsDir;
@@ -1377,6 +1389,7 @@ int main(int argc, char** argv) {
             if (a == "--map" && i + 1 < argc) { mapFile = argv[++i]; continue; }
             if (a == "--live" && i + 1 < argc) { liveFile = argv[++i]; continue; }
             if (a == "--heat-way" && i + 1 < argc) { heatWay = argv[++i]; continue; }
+            if (a == "--heat-rate" && i + 1 < argc) { heatRate = float(std::atof(argv[++i])); continue; }
             if (a == "--no-smoke") { heatSmoke = false; continue; }
             if (a == "--play" && i + 1 < argc) { playFile = std::filesystem::u8path(argv[++i]); continue; }
             if (a == "--save" && i + 1 < argc) { saveFile = std::filesystem::u8path(argv[++i]); continue; }
@@ -1503,7 +1516,7 @@ int main(int argc, char** argv) {
             if (!mapFile.empty()) renderer.heat().show(CopperMap::read(mapFile));
             if (!heatFile.empty()) {
                 renderer.heat().show(HeatFilm::read(heatFile));
-                heatCommand(renderer, "way " + heatWay);
+                heatCommand(renderer, "way " + (heatWay.empty() ? "1" : heatWay));
                 renderer.heat().setSmoke(heatSmoke);
             }
             if (flagServe) return serve(ctx, renderer, std::move(manifest), schema, std::move(s), assetsDir, cli, flagRaw,
@@ -1517,6 +1530,7 @@ int main(int argc, char** argv) {
                 cam.fstop = s.value("aperture", 18.0f);
                 cam.dofEnabled = cli.dof;
                 Playing playing;
+                playing.warm(heatWay.empty(), heatRate);
                 if (!liveFile.empty()) playing.live(Live::read(std::filesystem::u8path(liveFile)));
                 if (flagPathtrace) playing.trace(cli.samples);
                 if (!playing.begin(renderer, manifest, playFile, saveFile, uint32_t(cli.width), uint32_t(cli.height))) return 6;

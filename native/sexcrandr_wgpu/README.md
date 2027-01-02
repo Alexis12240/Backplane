@@ -103,7 +103,8 @@ Headless PNG capture:
 
 A board's heat (the answer of the hub's mgmt.power.film):
   --heat <film.json>         # colour the board and its parts by their temperature
-  --heat-way <0..1>          # where along the film the picture stands (default 1, its end)
+  --heat-way <0..1>          # where along the film the picture stands (default 1, its end; while shots play without it, the film warms up as they go)
+  --heat-rate <number>       # with shots: simulated seconds in each second of film, and still once the heat film ends
   --map <map.json>           # colour the copper by its volts or its current (the answer of mgmt.power.map)
   --no-smoke                 # without the smoke over the parts past their limit
 ```
