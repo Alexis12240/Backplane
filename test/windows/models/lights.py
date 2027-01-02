@@ -24,7 +24,7 @@ bad = []
 def refused(name, said):
     # A Windows without Vulkan says this of each card asked for before Direct3D's own answers.
     said = [x for x in said if "Adapter request failed: Validation Error" not in x]
-    wrong = [x for x in said if any(w in x.lower() for w in ("error", "panick", "invalid", "not supported"))]
+    wrong = [x for x in said if any(w in x.lower() for w in ("error", "panick", "invalid", "not supported", "came with another build"))]
     if wrong:
         bad.append(name)
         print(f"{name}: SAID\n  " + "\n  ".join(wrong[:12]), flush=True)
@@ -110,6 +110,9 @@ def film(name, larger, size=("640", "360"), traced=True, seconds=0.1, shown=Fals
     large = out.stat().st_size if out.exists() else 0
     print(f"{name}, film{' from smaller pictures' if larger else ''}: {large} bytes, {time.monotonic() - t:.0f} s", flush=True)
     print("  " + " | ".join(said[-12:]), flush=True)
+    for line in said:
+        if line.startswith("limit ") or "came with another build" in line:
+            print("  " + line, flush=True)
     refused(name + " film", said)
     if not large or not said or not said[-1].startswith("play ok"):
         bad.append(name + " film")
@@ -150,6 +153,9 @@ for compiler in ("DXC", "FXC"):
                 for packed in ("0", "1"):
                     film(f"drawn {size[1]} SEXCRANDR_PACKED={packed}", False, size, traced=False, seconds=0.2, shown=True,
                          SEXCRANDR_CPU="0", SEXCRANDR_PACKED=packed)
+            # A traced film most of whose pictures are made of their neighbours, and what the "card" can do at most.
+            film("traced, in-between pictures", False, seconds=0.2, shown=True, SEXCRANDR_PROFILE="1")
+            film("traced, limits", False, shown=True, SEXCRANDR_SOFTWARE="0", SEXCRANDR_LIMITS="1")
             # Ten simulated seconds in one of film: D5 is to warm up for 0.4 s of the film, and then to stay as it is.
             for traced in (False, True):
                 film(f"heat {'traced' if traced else 'drawn'}", False, traced=traced, seconds=0.5, shown=True, args=heat())

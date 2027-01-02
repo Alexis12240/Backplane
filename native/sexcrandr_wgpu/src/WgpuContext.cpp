@@ -970,7 +970,7 @@ bool WgpuContext::look(const std::vector<const GpuTexture*>& at, const std::func
     return true;
 }
 
-#if defined(SEXCRANDR_HAS_OIDN) && defined(SEXCRANDR_RAYS) && !defined(__APPLE__)
+#ifdef SEXCRANDR_HAS_OIDN
 namespace {
 
 // Where the denoiser has the light, the albedo and the normal, one after the other: the first in whole numbers, those that guide it in halves.
@@ -989,6 +989,12 @@ struct Grainy {
         for (int i = 0; i < 3; ++i) filter.setImage(names[i], in, i ? oidn::Format::Half3 : oidn::Format::Float3, w, h, at[i], i ? 8 : 16, row[i]);
     }
 };
+
+} // namespace
+#endif
+
+#if defined(SEXCRANDR_HAS_OIDN) && defined(SEXCRANDR_RAYS) && !defined(__APPLE__)
+namespace {
 
 // The denoiser at work in the card's own memory: where the library that draws and the one that cleans are on the same card, the pictures need not
 // cross to the processor's memory and back, which for one of 4K is 900 MB.
