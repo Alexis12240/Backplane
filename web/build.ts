@@ -448,13 +448,19 @@ async function buildInto(outDir: string): Promise<void> {
   // the pairing page is built apart with its own texts (below): the app does not carry them too
   // and so is the render studio, which only the KiCad editor's chunk holds
   const apart = new Set(["pair.ts", "cat-lounge.ts", "viewers/board3d.ts", "viewers/sexcrandr.ts", "viewers/studio-live.ts"].map((n) => join(SRC_DIR, n)));
+  // the board panels (mgmt-power.ts) and the maps in the viewer (viewers/board-maps.ts) bring the words that no other source says
+  const powerFiles = ["mgmt-power.ts", "viewers/heat-film.ts", "viewers/net-map.ts"].map((n) => join(SRC_DIR, n));
+  const mapFiles = ["viewers/board-maps.ts", "viewers/heat-film.ts", "viewers/net-map.ts"].map((n) => join(SRC_DIR, n));
+  const lazyFiles = new Set([...powerFiles, ...mapFiles]);
   const i18nKeys = collectI18nKeys(tsFiles.filter((f) => !apart.has(f)));
+  const elsewhere = new Set(collectI18nKeys(tsFiles.filter((f) => !apart.has(f) && !lazyFiles.has(f))));
+  const ownWords = (files: string[]) => buildI18nBundle(literalI18nKeys(files).filter((k) => !elsewhere.has(k))).source;
   const { fingerprint: i18nSubsetSha256 } = buildI18nBundle(i18nKeys);
   // The viewer pane brings the words only it says (its browser, SolidCraft and mechanical views). Every other source must leave them alone.
   const viewerWord = (k: string) => /^(web\.browser|solidcraft\.web|gpui\.mech)\./.test(k);
   const early = literalI18nKeys(tsFiles.filter((f) => !f.startsWith(join(SRC_DIR, "viewers") + sep))).filter(viewerWord);
   if (early.length) throw new Error(`the viewer pane's words are used before it is loaded: ${early.join(", ")}`);
-  const { source: i18nSource, sidecars: i18nSidecars } = buildI18nBundle(i18nKeys.filter((k) => !viewerWord(k)), ["en"]);
+  const { source: i18nSource, sidecars: i18nSidecars } = buildI18nBundle(i18nKeys.filter((k) => elsewhere.has(k) && !viewerWord(k)), ["en"]);
 
   const i18nPlugin = (source: string): Bun.BunPlugin => ({
     name: "backplane-i18n",
@@ -493,6 +499,7 @@ async function buildInto(outDir: string): Promise<void> {
     "notify-sound", "bot-tasks", "dom", "prefs-model", "provider-mark", "sandbox",
   ].map((n) => join(SRC_DIR, n)));
   const MGMT_SHARED = new Set(["i18n", "viewers/kicad-icons"].map((n) => join(SRC_DIR, n)));
+  const MGMT_POWER_SHARED = new Set(["i18n", "rail"].map((n) => join(SRC_DIR, n)));
   const SWARM_SHARED = new Set([
     "chat-feed", "dom", "image-upload", "picture-again", "small-picture", "snapshot-cache",
     "i18n", "picture-state", "message-delete", "md", "sidebar", "model-picker-model",
@@ -579,6 +586,10 @@ async function buildInto(outDir: string): Promise<void> {
     [[join(SRC_DIR, "viewers/mark-hand.ts")], i18nSource, [sharedPlugin("backplane-hand-shared", ADDPROJECT_SHARED)]],
     [[join(SRC_DIR, "settings.ts")], i18nSource, [settingsSharedPlugin]],
     [[join(SRC_DIR, "mgmt.ts")], i18nSource, [mgmtSharedPlugin]],
+    [powerFiles.slice(0, 1), ownWords(powerFiles), [sharedPlugin("backplane-mgmt-power-shared", MGMT_POWER_SHARED)]],
+    [mapFiles.slice(0, 1), ownWords(mapFiles), [sharedPlugin("backplane-board-maps-shared", USAGE_SHARED)]],
+    // the page of a system's boards: loaded when it is first opened
+    [[join(SRC_DIR, "viewers/system-pane.ts")], i18nSource, [sharedPlugin("backplane-system-shared", USAGE_SHARED)]],
     [[join(SRC_DIR, "swarm.ts")], i18nSource, [swarmSharedPlugin]],
     [[join(SRC_DIR, "addproject.ts")], i18nSource, [addProjectSharedPlugin]],
     [[join(SRC_DIR, "onboard.ts")], i18nSource, [sharedPlugin("backplane-onboard-shared", ONBOARD_SHARED)]],
@@ -589,7 +600,7 @@ async function buildInto(outDir: string): Promise<void> {
   ];
   // the browser app draws boards with the hub page's viewers: of the messages it takes only those they say
   if (existsSync(wasmEntry)) {
-    builds.push([[wasmEntry], buildI18nBundle(literalI18nKeys([wasmEntry, join(SRC_DIR, "viewers/plot2d.ts"), join(SRC_DIR, "viewers/net-map.ts"), solid3dEntry])).source]);
+    builds.push([[wasmEntry], buildI18nBundle(literalI18nKeys([wasmEntry, join(SRC_DIR, "viewers/plot2d.ts"), solid3dEntry])).source]);
   }
   if (existsSync(termEntry)) {
     builds.push([[termEntry], buildI18nBundle(literalI18nKeys([termEntry])).source]);
@@ -640,7 +651,7 @@ async function buildInto(outDir: string): Promise<void> {
   }
   // a name a lazy chunk imports and app.js does not export would stop it from loading in the browser
   const given = new Set([...readFileSync(join(assetsDir, "app.js"), "utf8").matchAll(/export\s*\{([^}]*)\}/g)].flatMap((m) => m[1].split(",").map((x) => x.trim().split(/\s+as\s+/).pop())));
-  for (const chunk of ["viewer-pane.js", "kicad-editor.js", "mark-hand.js", "settings.js", "mgmt.js", "swarm.js", "addproject.js", "onboard.js", "usage-popover.js"]) {
+  for (const chunk of ["viewer-pane.js", "kicad-editor.js", "mark-hand.js", "settings.js", "mgmt.js", "mgmt-power.js", "board-maps.js", "system-pane.js", "swarm.js", "addproject.js", "onboard.js", "usage-popover.js"]) {
     for (const m of readFileSync(join(assetsDir, chunk), "utf8").matchAll(/import\s*\{([^}]*)\}\s*from\s*"\.\/app\.js"/g)) {
       const missing = m[1].split(",").map((x) => x.trim().split(/\s+as\s+/)[0]).filter((n) => !given.has(n));
       if (missing.length) { console.error(`${chunk} imports from app.js what it does not export: ${missing.join(", ")}`); process.exit(1); }

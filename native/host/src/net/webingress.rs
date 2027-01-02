@@ -56,7 +56,7 @@ mod tests {
     }
     #[test]
     fn terminal_lazy_assets_require_paired_session() {
-        for path in ["/assets/terminal.js", "/assets/xterm.css", "/assets/editor.js", "/assets/kicad-editor.js", "/assets/solid3d.js", "/assets/trace3d.js", "/assets/usage-chart.js", "/assets/cat-lounge.js", "/assets/viewer-pane.js", "/assets/viewer-pane.css", "/assets/mark-hand.js", "/assets/settings.js", "/assets/mgmt.js", "/assets/swarm.js", "/assets/addproject.js", "/assets/favorite-models-menu.js", "/assets/onboard.js", "/assets/usage-popover.js", "/assets/i18n-es.js", "/assets/i18n-ja.js"] {
+        for path in ["/assets/terminal.js", "/assets/xterm.css", "/assets/editor.js", "/assets/kicad-editor.js", "/assets/solid3d.js", "/assets/trace3d.js", "/assets/mgmt-power.js", "/assets/board-maps.js", "/assets/system-pane.js", "/assets/usage-chart.js", "/assets/cat-lounge.js", "/assets/viewer-pane.js", "/assets/viewer-pane.css", "/assets/mark-hand.js", "/assets/settings.js", "/assets/mgmt.js", "/assets/swarm.js", "/assets/addproject.js", "/assets/favorite-models-menu.js", "/assets/onboard.js", "/assets/usage-popover.js", "/assets/i18n-es.js", "/assets/i18n-ja.js"] {
             assert!(static_asset(path, false).is_none(), "{path} must require pairing");
             assert!(static_asset(path, true).is_some(), "{path} must be served when paired");
         }
@@ -1769,6 +1769,10 @@ fn static_asset_built(path: &str, paired: bool, immutable: bool) -> Option<Asset
         "/assets/solid3d.js" if paired => asset!("application/javascript", "assets/solid3d.js"),
         // the 3D view's traced picture, loaded when a board is first left still
         "/assets/trace3d.js" if paired => asset!("application/javascript", "assets/trace3d.js"),
+        // the 3D models and Power panels, a board's maps, and a system's page: each loaded when it is first opened
+        "/assets/mgmt-power.js" if paired => asset!("application/javascript", "assets/mgmt-power.js"),
+        "/assets/board-maps.js" if paired => asset!("application/javascript", "assets/board-maps.js"),
+        "/assets/system-pane.js" if paired => asset!("application/javascript", "assets/system-pane.js"),
         // the usage charts of Settings, Accounts, loaded when that page first opens
         "/assets/usage-chart.js" if paired => asset!("application/javascript", "assets/usage-chart.js"),
         "/assets/cat-lounge.js" if paired => asset!("application/javascript", "assets/cat-lounge.js"),

@@ -1689,17 +1689,26 @@ fn not_echoed(row: &mut Value, asked: &Value, template: &Value) {
 /// schematic's power symbols and flags, unless the selector has a key that could mean them. The second value: how many of those were left out.
 fn short_rows(kind: &str, sel: &Value, mut rows: Vec<Value>) -> (Vec<Value>, usize) {
     if !matches!(kind, "footprint" | "symbol") { return (rows, 0) }
-    let mut power = 0;
-    if kind == "symbol" && sel.as_object().is_none_or(|o| o.keys().all(|k| matches!(k.as_str(), "kind" | "fields" | "limit" | "ids" | "sheet"))) {
-        let all = rows.len(); rows.retain(|r| !r["ref"].as_str().unwrap_or("").starts_with('#')); power = all - rows.len();
-    }
-    let mut seen: std::collections::HashMap<String, usize> = Default::default(); for r in &rows { *seen.entry(r["ref"].as_str().unwrap_or("").to_string()).or_insert(0) += 1 }
-    let ids = sel["ids"].as_bool().unwrap_or(false) || !sel["id"].is_null();
-    for r in &mut rows {
-        let rf = r["ref"].as_str().unwrap_or(""); let named = !rf.is_empty() && !rf.ends_with('?') && seen[rf] == 1;
-        if let Some(o) = r.as_object_mut().filter(|_| named) { if !ids { o.remove("id"); } if o.get("unit") == Some(&json!(1)) { o.remove("unit"); } }
-    }
+    let all = rows.len(); if !lists_power(kind, sel) { rows.retain(|r| !r["ref"].as_str().unwrap_or("").starts_with('#')) }
+    let power = all - rows.len();
+    let names: Vec<String> = rows.iter().map(|r| r["ref"].as_str().unwrap_or("").to_string()).collect(); let seen = count(names.iter().map(String::as_str));
+    for (r, rf) in rows.iter_mut().zip(&names) { short_row(r, sel, seen[rf.as_str()] == 1) }
     (rows, power)
+}
+/// Whether the answer has the power symbols too: the selector has a key that could mean them.
+fn lists_power(kind: &str, sel: &Value) -> bool { kind != "symbol" || sel.as_object().is_some_and(|o| !o.keys().all(|k| matches!(k.as_str(), "kind" | "fields" | "limit" | "ids" | "sheet"))) }
+fn count<'a>(names: impl Iterator<Item = &'a str>) -> std::collections::HashMap<&'a str, usize> { let mut seen = std::collections::HashMap::new(); for n in names { *seen.entry(n).or_insert(0) += 1 } seen }
+/// One of `short_rows`' rows; `alone`: no other row has its reference.
+fn short_row(r: &mut Value, sel: &Value, alone: bool) {
+    let rf = r["ref"].as_str().unwrap_or(""); let named = alone && !rf.is_empty() && !rf.ends_with('?');
+    let ids = sel["ids"].as_bool().unwrap_or(false) || !sel["id"].is_null();
+    if let Some(o) = r.as_object_mut().filter(|_| named) { if !ids { o.remove("id"); } if o.get("unit") == Some(&json!(1)) { o.remove("unit"); } }
+}
+
+/// A find's answer that says how many power symbols it leaves out.
+fn power_noted(mut out: Value, power: usize) -> Value {
+    if power > 0 { out["power_symbols"] = json!(format!("{power} not listed: {{find: {{kind: \"symbol\", ref: \"#*\"}}}}")) }
+    out
 }
 
 /// A raw response made short: created and updated items as their ids and status, empties dropped,
@@ -2859,8 +2868,16 @@ impl Run<'_> {
                 let raw = sel["raw"].as_bool().unwrap_or(false);
                 // With only display options every item matches. The list length gives the
                 // total even when the character budget runs out before the row limit.
-                if kind != "pad" && (raw || !matches!(kind.as_str(), "footprint" | "symbol")) && sel.as_object().is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "kind" | "fields" | "raw" | "limit"))) {
+                if kind != "pad" && sel.as_object().is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "kind" | "fields" | "raw" | "limit"))) {
                     let items = self.read(&kind).await?;
+                    // a part's short row needs every part's reference, and no more of them than that
+                    if !raw && matches!(kind.as_str(), "footprint" | "symbol") {
+                        let name = |raw| part_name(&kind, raw).unwrap_or(""); let power = lists_power(&kind, &sel);
+                        let parts: Vec<&Value> = items.iter().map(|(raw, _)| raw).filter(|raw| power || !name(raw).starts_with('#')).collect();
+                        let seen = count(parts.iter().map(|raw| name(raw)));
+                        let out = find_page(parts.len(), limit, parts.iter().map(|raw| { let mut r = row(&kind, raw, wf); short_row(&mut r, &sel, seen[name(raw)] == 1); r }));
+                        return Ok(power_noted(out, items.len() - parts.len()))
+                    }
                     return Ok(find_page(items.len(), limit, items.iter().map(|(item, _)| {
                         if raw { item.clone() } else { row(&kind, item, wf) }
                     })))
@@ -2875,9 +2892,8 @@ impl Run<'_> {
                 } else if raw { self.pick(&sel).await?.into_iter().map(|(raw, _)| raw).collect() }
                 else { self.pick(&sel).await?.iter().map(|(raw, _)| row(&kind, raw, wf)).collect() };
                 let (rows, power) = if raw { (rows, 0) } else { short_rows(&kind, &sel, rows) };
-                let mut out = find_page(rows.len(), limit, rows.into_iter());
-                if power > 0 { out["power_symbols"] = json!(format!("{power} not listed: {{find: {{kind: \"symbol\", ref: \"#*\"}}}}")) }
-                Ok(out)
+                let out = find_page(rows.len(), limit, rows.into_iter());
+                Ok(power_noted(out, power))
             }
             v @ ("move" | "set" | "flip") => {
                 // P2-5: addressable schematic/footprint field placement (`set`/`move` with `field`)

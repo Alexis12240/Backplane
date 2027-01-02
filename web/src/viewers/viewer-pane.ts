@@ -16,12 +16,11 @@ import { HeldModel } from "./byte-patch";
 import { decodeCbor, decodePlot2DFrame, isPlotFrame, type BloodFfiScenePayload, type CborValue, type Plot2DFrame, type PlotChunk } from "./cbor";
 import { mountBrowserPane } from "./browser";
 import { mountDiffPane, mountFilesPane, mountReviewPane, type PaneHandle } from "./panes";
-import { mountSystemPane, type BoardSystem } from "./system-pane";
+import type { BoardSystem } from "./system-pane";
 import { Plot2DViewer, type LayerMasks } from "./plot2d";
-import { mapTicks, type NetMap } from "./net-map";
-import { filmBar, type HeatFilm } from "./heat-film";
+import type { NetMap } from "./net-map";
+import type { HeatFilm } from "./heat-film";
 import type { PartPlace } from "../mgmt-model";
-import { threeDigits } from "../units";
 import {
   SheetHierarchyState,
   activeSheetIndex,
@@ -78,6 +77,8 @@ function lazyMod<T>(name: string): Promise<T> {
 }
 const loadKicadEditorMod = () => lazyMod<typeof import("./kicad-editor")>("kicad-editor.js");
 const loadHandMod = () => lazyMod<typeof import("./mark-hand")>("mark-hand.js");
+const loadMapsMod = () => lazyMod<typeof import("./board-maps")>("board-maps.js");
+const loadSystemMod = () => lazyMod<typeof import("./system-pane")>("system-pane.js");
 const loadSolid3dMod = () => lazyMod<typeof import("./solid3d")>("solid3d.js");
 
 interface LayerRow {
@@ -272,37 +273,6 @@ function isNonPlotPane(p: string): boolean {
   return p === "files" || p === "diff" || p === "review" || p === "browser" || p === "terminal" || p === "system";
 }
 
-/** The legend: what the colours are of, and the ramp of them with its numbers, the highest at the top. */
-function netMapLegend(map: NetMap, light: boolean): HTMLElement {
-  const box = document.createElement("div");
-  box.className = "bp-v-netmap";
-  box.setAttribute("data-testid", "viewer-net-map");
-  const line = (cls: string, text: string): void => {
-    const el = document.createElement("div");
-    el.className = cls;
-    el.textContent = text;
-    box.appendChild(el);
-  };
-  line("bp-v-netmap-title", map.kind === "temperature" ? t("gpui.mgmt.power.map.temperature", "Estimated temperature") : map.kind === "voltage" ? (map.case ? t("gpui.mgmt.cases.at", "Volts at each point") : t("gpui.mgmt.power.map.lost", "Volts lost")) : map.unit === "A" ? t("gpui.mgmt.cases.wires", "Current in each wire") : t("gpui.mgmt.power.map.density", "Current density"));
-  line("bp-v-netmap-net", map.kind === "temperature" ? t("gpui.mgmt.thermal.air", "Air at {c} °C", { c: threeDigits(map.ambient_c ?? 0) }) : map.case ?? map.net);
-  const colors = light ? map.colors.light : map.colors.dark;
-  const scale = document.createElement("div"), ramp = document.createElement("div");
-  scale.className = "bp-v-netmap-scale";
-  ramp.className = "bp-v-netmap-ramp";
-  ramp.style.background = colors.length > 1 ? `linear-gradient(to top, ${colors.join(",")})` : colors[0];
-  if (map.opacity !== undefined) ramp.style.opacity = String(map.opacity);
-  scale.append(ramp);
-  for (const k of mapTicks(map)) {
-    const tick = document.createElement("div");
-    tick.className = "bp-v-netmap-tick";
-    tick.style.bottom = `${k.at * 100}%`;
-    tick.textContent = k.text;
-    scale.append(tick);
-  }
-  box.append(scale);
-  return box;
-}
-
 export function mountViewerPane(
   container: HTMLElement,
   api: ViewerHostApi,
@@ -405,6 +375,15 @@ export function mountViewerPane(
 
   /** The net's map asked for in the Power panel: every board drawn here shows it, with its legend. */
   let netMap: NetMap | null = null;
+  // what draws the maps and the film's bar is a chunk of its own (board-maps.ts), fetched with the first of them
+  let maps: typeof import("./board-maps") | null = null;
+  async function withMaps(wanted: () => boolean, draw: () => void): Promise<void> {
+    if (wanted() && !maps) {
+      try { maps = await loadMapsMod(); } catch { setBanner(t("viewer.reload.page", "This part of the page did not load. Reload the page to use it."), true); return; }
+      if (!wanted()) return;
+    }
+    draw();
+  }
   const legendSlot = document.createElement("div");
   /** How the board warms, asked for in the Power panel: played on the 3D board. */
   let film: HeatFilm | null = null;
@@ -415,15 +394,16 @@ export function mountViewerPane(
     filmStop = null;
     const v = solid3d;
     v?.setHeat(film);
-    if (!film || !v) { filmSlot.replaceChildren(); return; }
-    const bar = filmBar(film, (s) => v.setHeatTime(s), () => { film = null; drawFilm(); }, (by) => v.sway(by), (on) => v.setSmoke(on));
+    if (!film || !v || !maps) { filmSlot.replaceChildren(); return; }
+    const bar = maps.filmBar(film, (s) => v.setHeatTime(s), () => { film = null; drawFilm(); }, (by) => v.sway(by), (on) => v.setSmoke(on));
     filmStop = bar.stop;
     filmSlot.replaceChildren(bar.el);
   }
   function drawNetMap(): void {
-    plot2d?.setNetMap(page === "board" || page === "schematic" || page === "split" ? netMap : null);
+    if (!maps) return;
+    plot2d?.setNetMap(page === "board" || page === "schematic" || page === "split" ? netMap : null, maps);
     const on = plot2d?.netMapShown() ?? null;
-    legendSlot.replaceChildren(...(on ? [netMapLegend(on, isLight())] : []));
+    legendSlot.replaceChildren(...(on ? [maps.netMapLegend(on, isLight())] : []));
   }
 
   stageWrap.append(stage, overlayEl, layersPop, sheetsPop, infoEl, legendSlot, filmSlot);
@@ -2173,25 +2153,32 @@ export function mountViewerPane(
       } else if (page === "review") {
         activePane = mountReviewPane(stage, api, threadId);
       } else if (page === "system") {
-        // read again at each opening: the files may have changed since
-        activePane = mountSystemPane(
-          stage,
-          async () => {
-            const vf = await api.hub.rpc<ViewerFilesReply & { systems?: BoardSystem[] }>("viewer.files", { thread: threadId });
-            return vf?.systems || [];
-          },
-          (rel) => {
-            page = "board";
-            selectedPath = rel;
-            void startWatch(false);
-          },
-          (rel) => {
-            page = "mech";
-            selectedPath = rel;
-            selectedMech = rel;
-            void startWatch(false);
-          }
-        );
+        setOverlay("loading");
+        void loadSystemMod().then(({ mountSystemPane }) => {
+          if (gen !== watchGen) return;
+          setOverlay("none");
+          // read again at each opening: the files may have changed since
+          activePane = mountSystemPane(
+            stage,
+            async () => {
+              const vf = await api.hub.rpc<ViewerFilesReply & { systems?: BoardSystem[] }>("viewer.files", { thread: threadId });
+              return vf?.systems || [];
+            },
+            (rel) => {
+              page = "board";
+              selectedPath = rel;
+              void startWatch(false);
+            },
+            (rel) => {
+              page = "mech";
+              selectedPath = rel;
+              selectedMech = rel;
+              void startWatch(false);
+            }
+          );
+        }, () => {
+          if (gen === watchGen) setOverlay("error", t("viewer.reload.page", "This part of the page did not load. Reload the page to use it."), true);
+        });
       } else if (page === "browser") {
         activePane = mountBrowserPane(stage, api, threadId, header);
       } else if (page === "terminal") {
@@ -2778,13 +2765,15 @@ export function mountViewerPane(
       if (page) renderHeader();
     },
     showProbe(probe: string) { void showProbe(probe); },
-    showNetMap(map: NetMap | null) { netMap = map; drawNetMap(); },
+    showNetMap(map: NetMap | null) { netMap = map; void withMaps(() => netMap !== null, drawNetMap); },
     lookAt(part: PartPlace) { if (page === "3d" || page === "split") solid3d?.lookAt(part); },
     showHeatFilm(next: HeatFilm | null) {
       film = next;
-      if (!film || (solid3d && !choice3d && (page === "3d" || page === "split"))) { drawFilm(); return; }
-      // the 3D page offers another renderer, or has not drawn yet: it starts again on the one that can show the film
-      if (page === "3d" || page === "split") void startWatch(false);
+      void withMaps(() => film !== null, () => {
+        if (!film || (solid3d && !choice3d && (page === "3d" || page === "split"))) { drawFilm(); return; }
+        // the 3D page offers another renderer, or has not drawn yet: it starts again on the one that can show the film
+        if (page === "3d" || page === "split") void startWatch(false);
+      });
     },
     page: () => page,
     close() {

@@ -205,6 +205,8 @@ fn web_dist_is_fresh_and_meets_csp_and_size_budget() {
     //    the 3D view's traced picture (assets/trace3d.js, imported only when a board is left still)
     //    and its geometry worker (assets/mesh-worker.js, started only by the 3D view),
     //    the viewer pane (assets/viewer-pane.js, imported only when a pane is opened beside the thread),
+    //    the 3D models and Power panels (assets/mgmt-power.js, imported when one of them is opened), a board's maps
+    //    (assets/board-maps.js, imported with the first of them), a system's page (assets/system-pane.js, imported when it is opened),
     //    a phone's modes and marks over the design viewers (assets/mark-hand.js, imported when one of them opens on a phone)
     //    and the standalone Browser WASM app (assets/wasm.js + assets/wasm.css, loaded only by wasm.html) are not
     //    part of what a normal hub page loads; each has a budget of its own, so none grows unnoticed.
@@ -225,6 +227,9 @@ fn web_dist_is_fresh_and_meets_csp_and_size_budget() {
     let mark_hand = manifest["outputs"]["assets/mark-hand.js"]["gzipBytes"].as_u64().expect("the lazy phone marks chunk");
     let settings = manifest["outputs"]["assets/settings.js"]["gzipBytes"].as_u64().expect("the lazy settings chunk");
     let mgmt = manifest["outputs"]["assets/mgmt.js"]["gzipBytes"].as_u64().expect("the lazy mgmt chunk");
+    let mgmt_power = manifest["outputs"]["assets/mgmt-power.js"]["gzipBytes"].as_u64().expect("the lazy board panels chunk");
+    let board_maps = manifest["outputs"]["assets/board-maps.js"]["gzipBytes"].as_u64().expect("the lazy board maps chunk");
+    let system_pane = manifest["outputs"]["assets/system-pane.js"]["gzipBytes"].as_u64().expect("the lazy system page chunk");
     let swarm = manifest["outputs"]["assets/swarm.js"]["gzipBytes"].as_u64().expect("the lazy swarm chunk");
     let addproject = manifest["outputs"]["assets/addproject.js"]["gzipBytes"].as_u64().expect("the lazy addproject chunk");
     let onboard = manifest["outputs"]["assets/onboard.js"]["gzipBytes"].as_u64().expect("the lazy setup chunk");
@@ -233,15 +238,18 @@ fn web_dist_is_fresh_and_meets_csp_and_size_budget() {
     let i18n_es = manifest["outputs"]["assets/i18n-es.js"]["gzipBytes"].as_u64().expect("the es catalog");
     let i18n_ja = manifest["outputs"]["assets/i18n-ja.js"]["gzipBytes"].as_u64().expect("the ja catalog");
     assert!(
-        gz - editor - kicad_editor - solid3d - trace3d - mesher - wasm - charts - lounge - viewer - viewer_css - mark_hand - settings - mgmt - swarm - addproject - onboard - usage - favorites - i18n_es - i18n_ja <= 365 * 1024,
-        "web bundle exceeds the 365 KB gz budget: {} bytes (editor {editor}, kicad-editor {kicad_editor}, solid3d {solid3d}, trace3d {trace3d}, mesh-worker {mesher}, wasm {wasm}, charts {charts}, lounge {lounge}, viewer {viewer}, viewer_css {viewer_css}, mark_hand {mark_hand}, settings {settings}, mgmt {mgmt}, swarm {swarm}, addproject {addproject}, onboard {onboard}, usage {usage}, favorites {favorites}, i18n_es {i18n_es}, i18n_ja {i18n_ja})",
-        gz - editor - kicad_editor - solid3d - trace3d - mesher - wasm - charts - lounge - viewer - viewer_css - mark_hand - settings - mgmt - swarm - addproject - onboard - usage - favorites - i18n_es - i18n_ja
+        gz - editor - kicad_editor - solid3d - trace3d - mesher - wasm - charts - lounge - viewer - viewer_css - mark_hand - settings - mgmt - mgmt_power - board_maps - system_pane - swarm - addproject - onboard - usage - favorites - i18n_es - i18n_ja <= 365 * 1024,
+        "web bundle exceeds the 365 KB gz budget: {} bytes (editor {editor}, kicad-editor {kicad_editor}, solid3d {solid3d}, trace3d {trace3d}, mesh-worker {mesher}, wasm {wasm}, charts {charts}, lounge {lounge}, viewer {viewer}, viewer_css {viewer_css}, mark_hand {mark_hand}, settings {settings}, mgmt {mgmt}, mgmt_power {mgmt_power}, board_maps {board_maps}, system_pane {system_pane}, swarm {swarm}, addproject {addproject}, onboard {onboard}, usage {usage}, favorites {favorites}, i18n_es {i18n_es}, i18n_ja {i18n_ja})",
+        gz - editor - kicad_editor - solid3d - trace3d - mesher - wasm - charts - lounge - viewer - viewer_css - mark_hand - settings - mgmt - mgmt_power - board_maps - system_pane - swarm - addproject - onboard - usage - favorites - i18n_es - i18n_ja
     );
     assert!(viewer <= 84 * 1024, "the lazy viewer pane chunk exceeds its 84 KB gz budget: {viewer} bytes");
     assert!(viewer_css <= 14 * 1024, "the lazy viewer pane css exceeds its 14 KB gz budget: {viewer_css} bytes");
     assert!(mark_hand <= 12 * 1024, "the lazy phone marks chunk exceeds its 12 KB gz budget: {mark_hand} bytes");
     assert!(settings <= 52 * 1024, "the lazy settings chunk exceeds its 52 KB gz budget: {settings} bytes");
     assert!(mgmt <= 38 * 1024, "the lazy mgmt chunk exceeds its 38 KB gz budget: {mgmt} bytes");
+    assert!(mgmt_power <= 20 * 1024, "the lazy board panels chunk exceeds its 20 KB gz budget: {mgmt_power} bytes");
+    assert!(board_maps <= 8 * 1024, "the lazy board maps chunk exceeds its 8 KB gz budget: {board_maps} bytes");
+    assert!(system_pane <= 4 * 1024, "the lazy system page chunk exceeds its 4 KB gz budget: {system_pane} bytes");
     assert!(swarm <= 12 * 1024, "the lazy swarm chunk exceeds its 12 KB gz budget: {swarm} bytes");
     assert!(addproject <= 8 * 1024, "the lazy addproject chunk exceeds its 8 KB gz budget: {addproject} bytes");
     assert!(onboard <= 14 * 1024, "the lazy setup chunk exceeds its 14 KB gz budget: {onboard} bytes");

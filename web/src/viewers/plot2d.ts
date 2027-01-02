@@ -5,7 +5,7 @@ import type { MarkHand } from "./mark-hand";
 // this renderer is a pure camera + hit-tester with zero idle repaint loops.
 
 import type { Plot2DFrame, PlotChunk } from "./cbor";
-import { mapOn, mapLayers, paintNetMap, type NetMap } from "./net-map";
+import type { NetMap } from "./net-map";
 import { aeCanvasBgCss, aeChunkColor, aeProbeDimCss } from "./ae-theme";
 import { pickSheetHit, shouldEnterSheetOnClick, type SheetHit } from "./sheets-model";
 
@@ -387,6 +387,7 @@ export class Plot2DViewer {
   private masks: LayerMasks = { off: 0, dim: 0, lift: NO_LIFT };
   private highlights = new Set<string>();
   private netMap: NetMap | null = null;
+  private maps: Pick<typeof import("./net-map"), "mapLayers" | "mapOn" | "paintNetMap"> | null = null;
   private lightTheme = false;
   private sheetHits: SheetHit[] = [];
   private downKey = "";
@@ -508,8 +509,9 @@ export class Plot2DViewer {
     }
   }
 
-  /** A net's map over the board, or none. It is paint only: the camera and what is lit stay as they are. */
-  setNetMap(map: NetMap | null): void {
+  /** A net's map over the board, or none, and the code that paints it. It is paint only: the camera and what is lit stay as they are. */
+  setNetMap(map: NetMap | null, maps: NonNullable<Plot2DViewer["maps"]>): void {
+    this.maps = maps;
     if (this.netMap === map) return;
     this.netMap = map;
     this.scheduleDraw();
@@ -517,7 +519,7 @@ export class Plot2DViewer {
 
   /** What of the map the plot on show has. */
   netMapShown(): NetMap | null {
-    return this.frame ? mapOn(this.netMap, this.frame.key) : null;
+    return this.frame && this.maps ? this.maps.mapOn(this.netMap, this.frame.key) : null;
   }
 
   setToolMode(mode: PlotToolMode): void {
@@ -880,15 +882,15 @@ export class Plot2DViewer {
 
     // Cross-probe highlight pass (matches GPUI plotview.rs PROBE_DIM + lit_paths):
     // dim the rest of the plot towards the canvas ground, then redraw lit pieces at full strength + edge outline.
-    const netMap = mapOn(this.netMap, frame.key);
-    if (netMap) {
+    const netMap = this.netMapShown();
+    if (netMap && this.maps) {
       ctx.fillStyle = aeProbeDimCss(this.lightTheme, frame.key);
       ctx.globalAlpha = netMap.sheet ? 0.6 : 1; // (a schematic is there to be read under its numbers)
       ctx.fillRect(0, 0, w, h);
       ctx.globalAlpha = 1;
-      const layers = mapLayers(netMap, (l) => layerHidden(this.masks, l), lift);
+      const layers = this.maps.mapLayers(netMap, (l) => layerHidden(this.masks, l), lift);
       const alpha = (l: number): number => (opacities && l in opacities ? Math.max(0, Math.min(1, opacities[l])) : 1) * (l < 32 && ((dim >>> l) & 1) === 1 ? LAYER_DIM : 1);
-      paintNetMap(ctx, netMap, layers, alpha, { cx, cy, scale, halfW, halfH, dpr }, this.lightTheme);
+      this.maps.paintNetMap(ctx, netMap, layers, alpha, { cx, cy, scale, halfW, halfH, dpr }, this.lightTheme);
     } else if (this.highlights.size > 0) {
       ctx.fillStyle = aeProbeDimCss(this.lightTheme, frame.key);
       ctx.fillRect(0, 0, w, h);

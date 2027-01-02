@@ -151,7 +151,7 @@ export { mountMediaPlayer } from "./viewers/media-player";
 export { kicadIcon, kicadLabel } from "./viewers/kicad-icons";
 export { loadTerminalChunk } from "./viewers/viewer-lazy";
 export { canPopOut } from "./viewer-popout-model";
-export { isFilePage } from "./rail";
+export { makeIcon, isFilePage } from "./rail";
 export { keybindPage } from "./keybinds";
 export { machineToolsLine, machineToolsLines } from "./machines-tools";
 export { catPicker } from "./cat-picker";
