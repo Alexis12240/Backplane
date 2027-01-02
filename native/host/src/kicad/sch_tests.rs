@@ -217,3 +217,41 @@ fn saved(d: &std::path::Path, body: &str) -> String {
     assert_eq!(au::nets_answer(&comps, &nets, None)["nets"], json!(["SIG: R1.2 R2.1", "GND: R2.2", "Net-(R1-Pad1): R1.1"]));
 }
 
+
+/// Parts and a netlist, no places: the regulator with its capacitors, a header, and an LED the netlist names by pin names.
+fn undrawn() -> (Value, Value) {
+    (json!({"title": "t", "blocks": [
+        {"title": "Regulator", "parts": [{"ref": "U1", "lib": "T:REG", "fp": "F:REG", "mpn": "x"}, {"ref": "C1", "lib": "T:C", "value": "1uF", "fp": "0603", "mpn": "x"}, {"ref": "C2", "lib": "T:C", "value": "1uF", "fp": "F:C", "mpn": "x"}]},
+        {"title": "Header", "parts": [{"ref": "J1", "lib": "T:HDR", "value": "IO", "fp": "F:HDR", "mpn": "x"}, {"ref": "R1", "lib": "T:R", "value": "10k", "fp": "F:R", "mpn": "x"}]}]}),
+     json!("+5V: U1.VIN C1.1\n+3V3: U1.VOUT C2.1 R1.1\nGND: U1.GND C1.2 C2.2 J1.3\nMODE_SEL: U1.MODE J1.1 R1.2"))
+}
+#[test] fn a_plan_without_places_is_drawn_from_its_netlist() {
+    let d = libdir(); let l = libs(&d); let (p, e) = undrawn();
+    let r = st::plan_check(&l, &json!({"plan": p, "expect": e, "drawn": true, "nets": true})).unwrap();
+    assert_eq!(r["clean"], true, "{r}");
+    assert_eq!(r["stats"]["parts"], 5);
+    assert_eq!(r["unconnected"], json!({"J1": "P2"}));
+    // every part has its place, and what was drawn is an ordinary plan that checks clean on its own
+    assert!(r["plan"]["blocks"].as_array().unwrap().iter().flat_map(|b| b["parts"].as_array().unwrap()).all(|p| p["at"].is_array()), "{r}");
+    let again = st::plan_check(&l, &json!({"plan": r["plan"], "expect": "+5V: U1.1 C1.1\n+3V3: U1.3 C2.1 R1.1\nGND: U1.2 C1.2 C2.2 J1.3\nMODE_SEL: U1.4 J1.1 R1.2"})).unwrap();
+    assert_eq!(again["clean"], true, "{again}");
+    // drawn in one call, and the pins left free are said
+    let a = st::expand(&json!({"path": "/x.kicad_sch", "create": true, "ops": [{"plan_apply": {"plan": p, "expect": e}}]}), &l, None, "/").unwrap();
+    assert_eq!(a[st::UNCONNECTED], json!({"J1": "P2"}));
+    assert!(!a["ops"].to_string().contains("\"global"));
+}
+#[test] fn an_undrawn_plan_says_all_that_is_wrong_at_once() {
+    let d = libdir(); let l = libs(&d); let (mut p, _) = undrawn();
+    p["blocks"][1]["parts"][1]["lib"] = json!("T:RES");
+    let bad = "+5V: U1.VIN C1.1\n+3V3: U1.OUT C2.1\nGND: C1.2 C2.2 J9.3\nMODE_SEL: U1.MODE C1.1";
+    let r = st::plan_check(&l, &json!({"plan": p, "expect": bad})).unwrap(); let e = r["errors"].to_string();
+    for want in ["R1: symbol T:RES not found", "U1 has no pin OUT", "no part J9", "C1.1 is on two nets", "U1.2 (GND) is a supply pin and on no net"] { assert!(e.contains(want), "{want}: {e}") }
+    assert!(st::plan_apply(&l, &json!({"plan": p, "expect": bad}), None).unwrap_err()["error"].as_str().unwrap().starts_with("NOT APPLIED"));
+    assert!(st::plan_check(&l, &json!({"plan": p})).unwrap()["errors"][0].as_str().unwrap().contains("give `expect`"));
+}
+#[test] fn brief_pins_are_one_line_and_look_a_name_up() {
+    let d = libdir(); let l = libs(&d);
+    let r = ss::pins_op(&l, &json!({"symbols": ["reg", "T:DUAL", "nothing-like-it"], "brief": true})).unwrap();
+    assert_eq!(r["pins"][0]["symbol"], "T:REG"); assert_eq!(r["pins"][0]["pins"], "1 VIN (supply), 4 MODE, 3 VOUT (supply out), 2 GND (supply)");
+    assert!(r["pins"][1]["pins"].as_str().unwrap().contains("4 Y [B]"), "{r}"); assert!(r["pins"][2]["error"].is_string());
+}

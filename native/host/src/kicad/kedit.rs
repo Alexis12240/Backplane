@@ -707,9 +707,16 @@ pub fn check_delta(before: &Value, after: &Value, touched: &[String]) -> Value {
     if total > said { o["more"] = json!(total - said) }
     if !elsewhere.is_empty() { o["elsewhere"] = json!({"count": elsewhere.len(), "first": elsewhere.iter().take(3).collect::<Vec<_>>(), "note": "on items this edit did not work on: a refill or the file's first save moves such findings about; they are this edit's only if its copper cut a pour there"}) }
     if was_total > 0 { o["gone"] = json!(was_total) }
-    if o["new"].as_array().is_some_and(|n| n.iter().any(|f| f.as_str().is_some_and(|f| f.starts_with("starved_thermal")))) {
-        o["fix"] = json!("starved_thermal: one edit for all, not track by track: {set: {kind: \"zone\", net: ...}, pad_connection: \"pth_thermal\"} joins surface pads solidly and keeps the reliefs of through-hole pads");
+    let rows: Vec<&str> = o["new"].as_array().into_iter().flatten().filter_map(Value::as_str).collect(); let mut fix: Vec<String> = vec![];
+    if rows.iter().any(|f| f.starts_with("starved_thermal")) {
+        fix.push("starved_thermal: one edit for all, not track by track: {set: {kind: \"zone\", net: ...}, pad_connection: \"pth_thermal\"} joins surface pads solidly and keeps the reliefs of through-hole pads".into());
     }
+    // a module's own thermal vias, drilled smaller than the board's minimum: the footprint is right, and the rule is for that part alone
+    for f in rows.iter().filter(|f| f.starts_with("drill_out_of_range") && f.contains(": PTH pad ")) {
+        let (Some(r), Some(mm)) = (f.split("] of ").nth(1).and_then(|t| t.split_whitespace().next()), f.split("actual ").nth(1).and_then(|t| t.split_whitespace().next()).and_then(|t| t.parse::<f64>().ok())) else { continue };
+        fix.push(format!("drill_out_of_range: {r}'s own thermal vias, as its maker draws them. Keep them and say so to the board: {{rule: {{name: \"{r}_thermal_vias\", condition: \"A.Type == 'Pad' && A.memberOfFootprint('{r}')\", constraints: [{{type: \"hole_size\", min: {mm}}}]}}}}, and tell the person that the board has {mm} mm holes, which some fabs charge for"));
+    }
+    if !fix.is_empty() { o["fix"] = json!(fix.join(". ")) }
     let (looked, looks) = (findings(&looked), findings(&looks));
     if !looks.is_empty() && looked == looks { o["cosmetic"] = json!({"count": looks.len()}) } // as the last answer said
     else if !looks.is_empty() {
@@ -4132,7 +4139,7 @@ mod tests {
         let d = check_delta(&json!({}), &json!({"violations": all}), &[]);
         assert_eq!(d["new"], json!(["drill_out_of_range x12: PTH pad 19 [GND] of U1 (min hole 0.3000 mm; actual 0.2000 mm) @0,2.5 1,2.5 2,2.5 ...", "silk_overlap: Text of R1 @9,9"]), "{d}");
         assert_eq!((d["left"].as_u64(), d["more"].is_null()), (Some(13), true), "{d}");
-        assert!(d["fix"].is_null());
+        let fix = d["fix"].as_str().unwrap(); assert!(fix.contains("A.memberOfFootprint('U1')") && fix.contains("min: 0.2}"), "{fix}");
         let d = check_delta(&json!({}), &json!({"violations": [{"type": "starved_thermal", "severity": "error", "items": [{"description": "Zone [GND] on F.Cu"}]}]}), &[]);
         assert!(d["fix"].as_str().unwrap().contains("pth_thermal"), "{d}");
         // warnings on the print are counted apart and never looked like work left; one the project calls an error is a finding

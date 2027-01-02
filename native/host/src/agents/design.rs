@@ -56,6 +56,21 @@ pub fn structural(ty: &str) -> bool {
 
 /// The simulation runs agents started: "<project>|<run id>" -> the thread (kicad_call: StopSimulation is the starter's alone).
 fn sim_runs() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> { static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = std::sync::OnceLock::new(); M.get_or_init(Default::default) }
+/// The calls a `kicad_edit` with `place_board` among other ops is run as. One that has none, or nothing else, is one call.
+fn kicad_steps(a: &Value) -> Vec<Value> {
+    let ops = a["ops"].as_array().map(Vec::as_slice).unwrap_or(&[]); let is = |o: &Value| o.get("place_board").is_some();
+    if !a["path"].as_str().is_some_and(|p| p.ends_with(".kicad_pcb")) || !ops.iter().any(is) || (ops.len() == 1 && (a["create"].is_null() || a["create"] == json!(false))) { return vec![a.clone()] }
+    let mut groups: Vec<Vec<Value>> = vec![vec![]];
+    for o in ops { if is(o) { groups.push(vec![o.clone()]); groups.push(vec![]) } else { groups.last_mut().unwrap().push(o.clone()) } }
+    let mut out = vec![];
+    for (k, g) in groups.iter().enumerate() {
+        if g.is_empty() { continue }
+        let mut s = a.clone(); s["ops"] = json!(g); if k > 0 { if let Some(o) = s.as_object_mut() { o.remove("create"); } } else if groups.len() > 2 { s["show"] = json!(false) }
+        out.push(s);
+    }
+    out
+}
+
 impl Agents {
     /// The thread works in the main checkout for design files.
     pub async fn on_main(&self, th: &str) -> bool { self.world().await.setting(&main_key(th)) == "on" }
@@ -272,7 +287,34 @@ impl Agents {
             .ok_or_else(|| format!("OpenDocument for {path} returned a different document ({})", doc["board_filename"].as_str().unwrap_or("unnamed")))
     }
     /// The MCP tool `kicad_edit` (kicad/kedit.rs): a whole edit in one call, each of its commands through [`Self::kicad_call`].
+    ///
+    /// `place_board` works on a clean saved board, so a call that has it among other ops runs in steps, each saved before the next: what
+    /// comes before it, the placement, what comes after. A step that fails ends the call there; the steps before it stand.
     pub async fn tool_kicad_edit(self: &Arc<Self>, thread: &str, a: &Value) -> (bool, Value) {
+        let steps = kicad_steps(a);
+        if steps.len() < 2 { return self.kicad_edit_step(thread, a).await }
+        let (mut results, mut created, n) = (vec![], Value::Null, steps.len()); let (mut found, mut fix) = (vec![], vec![]);
+        for (k, step) in steps.iter().enumerate() {
+            let (ok, mut v) = self.kicad_edit_step(thread, step).await;
+            if !v["created"].is_null() { created = v["created"].take() }
+            if let Some(r) = v["results"].as_array() { results.extend(r.iter().cloned()) }
+            // what the check found in an earlier step is still this call's doing
+            if k + 1 < n { found.extend(v["check"]["new"].as_array().into_iter().flatten().filter(|f| f.as_str().is_some_and(|f| !f.starts_with("unconnected"))).cloned()); fix.extend(v["check"]["fix"].as_str().map(str::to_string)) }
+            if !ok || k + 1 == n {
+                if ok && !found.is_empty() && v["check"].is_object() {
+                    let c = &mut v["check"]; found.extend(c["new"].as_array().into_iter().flatten().cloned()); c["new"] = json!(found);
+                    fix.extend(c["fix"].as_str().map(str::to_string)); if !fix.is_empty() { c["fix"] = json!(fix.join(". ")) }
+                }
+                if !ok && k > 0 { v["done"] = json!(format!("The {} op(s) before this step are saved on the board; send only what is left, without create", steps[..k].iter().filter_map(|s| s["ops"].as_array()).map(Vec::len).sum::<usize>())) }
+                if let Some(o) = v.as_object_mut() { o.remove("created"); }
+                if !created.is_null() { v["created"] = created }
+                v["results"] = json!(results);
+                return (ok, v)
+            }
+        }
+        unreachable!()
+    }
+    async fn kicad_edit_step(self: &Arc<Self>, thread: &str, a: &Value) -> (bool, Value) {
         use crate::files::kicad::kedit;
         // `file`: the KiCad that has the project could not open the document, so this edit goes to the file through the headless KiCad
         // beside it (`started`: this edit started that KiCad, retired after)
@@ -343,6 +385,10 @@ impl Agents {
         }
         // another tool's design (JLC EDA / EasyEDA, ...) brought into a new project by KiCad's own importers (kicad/kimport.rs)
         if !a["import"].is_null() { return self.kicad_import(thread, path, a).await }
+        // libraries are read without a document: the installed ones alone when no path names a project
+        let reads = |o: &Value| crate::files::kicad::klib::is_lib_op(o) || matches!(crate::files::kicad::sch_tool::offline_verb(o), Some("pins" | "plan_check"));
+        let nowhere; let path = if path.is_empty() && a["create"].is_null() && a["ops"].as_array().is_some_and(|o| !o.is_empty() && o.iter().all(reads)) {
+            nowhere = std::path::Path::new(&self.hub.cfg.home).join("cache").join("no-project").join("no-project.kicad_sch").to_string_lossy().into_owned(); nowhere.as_str() } else { path };
         if !crate::plat::fs::is_abs(path) { return fail("path must be the absolute path of the board (.kicad_pcb) or schematic (.kicad_sch) to edit. What kicad_edit can do needs no path: {ops: [{describe: true}]}") }
         if let Err(e) = crate::files::kicad::ipc::known_pro(path).await { return fail(&e) }
         let creating = !a["create"].is_null() && a["create"] != json!(false);
@@ -354,6 +400,14 @@ impl Agents {
         if !all_ops.is_empty() && !creating && all_ops.iter().all(crate::files::kicad::klib::is_lib_op) {
             let routed = kc::route(path);
             return crate::files::kicad::klib::run_offline(&self.hub, &routed, &all_ops).await;
+        }
+        // library reads of both kinds in one call, answered in their order
+        if !creating && all_ops.iter().any(crate::files::kicad::klib::is_lib_op) && all_ops.iter().all(reads) {
+            let routed = kc::route(path); let mut results = vec![]; let mut ok = true;
+            for o in &all_ops { let one = std::slice::from_ref(o);
+                let (good, v) = if crate::files::kicad::klib::is_lib_op(o) { crate::files::kicad::klib::run_offline(&self.hub, &routed, one).await } else { sch_tool::offline(&self.hub, &routed, one).await };
+                ok &= good; results.push(v["results"][0].clone()) }
+            return (ok, json!({"results": results, "saved": false}))
         }
         let offline = all_ops.iter().filter(|o| sch_tool::offline_verb(o).is_some()).count();
         if offline > 0 {
@@ -376,7 +430,8 @@ impl Agents {
                 Ok(Ok(t)) => t, Ok(Err(e)) => return fail(&e), Err(e) => return fail(&e.to_string()),
             }
         } else { (requested.clone(), "/".to_string()) };
-        let expanded;
+        let plan_only = apply_plan && a["ops"].as_array().is_some_and(|o| o.iter().all(|o| o.get("plan_apply").is_some_and(|p| p["force"] != json!(true))));
+        let expanded; let mut unconnected = Value::Null;
         let a = if apply_plan {
             let (root, a2, doc) = (crate::files::kicad::ipc::runtime(&self.hub).await.root, a.clone(), document.clone());
             match tokio::task::spawn_blocking(move || {
@@ -384,7 +439,7 @@ impl Agents {
                 let existing = if creating { None } else { Some(std::fs::read(&requested).map_err(|e| json!({"error": format!("Cannot read sheet {requested}: {e}")}))?) };
                 sch_tool::expand(&a2, &libs, existing.as_deref(), &sheet)
             }).await {
-                Ok(Ok(v)) => { expanded = v; &expanded }
+                Ok(Ok(mut v)) => { if let Some(u) = v.as_object_mut().and_then(|o| o.remove(sch_tool::UNCONNECTED)) { unconnected = u } expanded = v; &expanded }
                 Ok(Err(e)) => return (false, e),
                 Err(e) => return fail(&e.to_string()),
             }
@@ -477,6 +532,10 @@ impl Agents {
                 if person_dirty && !filed && a["save"] == json!(true) && v["saved"].is_string() && v["save_note"].is_null() && crate::files::kicad::embed::gui_route(&pro_for_gate).is_some() { v["save_note"] = json!(SAVED_PERSONS) }
                 if filed { v["file_edit"] = json!("The KiCad that has this project could not open this document, so the edit was made in the file (and saved there); that KiCad shows it when it opens the document. Nobody needs to open anything."); }
                 if !created.is_empty() { v["created"] = json!(created) }
+                if !unconnected.is_null() { v["unconnected"] = unconnected }
+                // a plan checked clean before it was drawn: every symbol's place, pin and net is what the caller sent
+                if plan_only { let drawn = v["results"].as_array().into_iter().flatten().filter_map(|r| r["created"].as_array()).flatten().filter(|r| r["ref"].as_str().is_some_and(|r| !r.starts_with('#'))).count();
+                    v["results"] = json!([{"plan_apply": {"parts_drawn": drawn}}]); if let Some(o) = v.as_object_mut() { o.remove("nets"); o.remove("schematic_lint"); } }
                 let p = via.person.lock().unwrap().clone(); if !p.is_null() { v["person"] = p }
                 // a saved edit is shown: the person's viewer turns to the document, as `viewer_show` after the save would have it (show: false leaves it)
                 // (a thread whose person turned Follow agent on is brought to the edit's place even when `show` is false: kicad/follow.rs)

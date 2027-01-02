@@ -32,6 +32,7 @@ pub mod kedit;
 pub mod sch_sym;
 pub mod sch_audit;
 pub mod sch_plan;
+pub mod sch_auto;
 pub mod sch_tool;
 #[cfg(test)] pub(crate) mod sch_tests;
 pub mod knew;
