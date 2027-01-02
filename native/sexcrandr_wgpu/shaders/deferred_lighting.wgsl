@@ -594,7 +594,7 @@ fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
             let l = lamps.lamp[i];
             if (distance(at, l.body.xyz) > l.reach.x * 1.05) { continue; }
             let far = 2.0 * l.body.w * max(0.25, dot(normalize(rt1.xyz), -to));
-            for (var k = 0; k < 4; k++) { through += 0.35 * lampHaze(l, at, to, far, (f32(k) + 0.5) * 0.25); }
+            for (var k = 0; k < 4; k++) { through += 0.25 * lampGlow(l, at, to, far, (f32(k) + 0.5) * 0.25); }
             break;
         }
     }

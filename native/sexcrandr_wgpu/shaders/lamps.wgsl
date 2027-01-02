@@ -51,6 +51,21 @@ fn lampHaze(l : Lamp, eye : vec3<f32>, dir : vec3<f32>, far : f32, u : f32) -> v
     // one over the distance squared and the density of u cancel but for the angle
     return chipIntensity(l, to / r) * resinLeaves(l, t + r) * ((b - a) / off * 1000.0 / l.resin.w * goesOn(-dot(to, dir) / r));
 }
+// And what has scattered more than once, for the pictures that do not follow it: as far from a source its light goes as diffusion has it,
+// falling as the distance (Stam, Multiple Scattering as a Diffusion Process, 1995). In a small body much of it leaves: MIST is the share
+// that stays, set by comparing with travel() in pathtrace.wgsl.
+const MIST : f32 = 0.6;
+fn lampGlow(l : Lamp, eye : vec3<f32>, dir : vec3<f32>, far : f32, u : f32) -> vec3<f32> {
+    let along = dot(l.chip.xyz - eye, dir);
+    let off = max(length(eye + dir * along - l.chip.xyz), l.chip.w * 0.5);
+    let a = atan2(-along, off);
+    let b = atan2(far - along, off);
+    let t = clamp(along + off * tan(mix(a, b, u)), 0.0, far);
+    let r = length(vec2<f32>(t - along, off));
+    let s = 1000.0 / l.resin.w;
+    let stays = pow(l.resin.rgb, vec3<f32>((t + r) / 0.004)) * exp(-(1.0 - ONWARD) * s * t);
+    return lampHaze(l, eye, dir, far, u) + l.light.rgb * stays * (MIST * l.reach.y * s * s * (b - a) * r / (off * 16.0 * LAMP_PI * LAMP_PI));
+}
 // The chip itself, where the way runs through it.
 fn lampChip(l : Lamp, eye : vec3<f32>, dir : vec3<f32>, far : f32) -> vec3<f32> {
     let along = dot(l.chip.xyz - eye, dir);
