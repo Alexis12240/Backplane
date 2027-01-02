@@ -21,9 +21,15 @@ class Movie {
     virtual ~Movie() = default;
     // `width` and `height` are even. Nothing, and why, when there is no way to write one here.
     static std::unique_ptr<Movie> open(const std::filesystem::path& path, uint32_t width, uint32_t height, uint32_t fps,
-                                       std::string& why);
-    // The next picture: RGBA, from the top row down.
-    virtual bool add(const uint8_t* rgba) = 0;
+                                       std::string& why, bool packed = false);
+    // Whether pictures can come as Packed.h has them.
+#ifdef __APPLE__
+    static constexpr bool kPacks = false;
+#else
+    static constexpr bool kPacks = true;
+#endif
+    // The next picture: RGBA, from the top row down; or, where the film was opened as `packed`, NV12.
+    virtual bool add(const uint8_t* picture) = 0;
     // The file is whole after this, and only then.
     virtual bool close() = 0;
 

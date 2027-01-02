@@ -195,6 +195,7 @@ class DeferredRenderer {
     }
     bool byHand() const { return mByHand.valid(); } // whether it is made by the processor, and is not on the card
     const GpuTexture& larger() const { return mLarger; }
+    const std::filesystem::path& shaders() const { return mShaderDir; }
     WGPUTexture offscreen() const { return mHeadlessOut.texture; }
 
     // Build/rebuild Stage 2 BVH when board flip changes.

@@ -1,6 +1,8 @@
 // Movie.h for Windows and for Linux. The Mac's is Movie.mm.
 #include "Movie.h"
 
+#include <cstring>
+
 #ifdef _WIN32
 #include <windows.h>
 #include <mfapi.h>
@@ -38,8 +40,8 @@ class WindowsMovie : public Movie {
         if (mStarted) MFShutdown();
         if (mCom) CoUninitialize();
     }
-    HRESULT begin(const std::filesystem::path& path, uint32_t w, uint32_t h, uint32_t fps) {
-        mWidth = w; mHeight = h; mFps = fps;
+    HRESULT begin(const std::filesystem::path& path, uint32_t w, uint32_t h, uint32_t fps, bool packed) {
+        mWidth = w; mHeight = h; mFps = fps; mPacked = packed;
         mCom = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
         HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
         if (FAILED(hr)) return hr;
@@ -53,6 +55,12 @@ class WindowsMovie : public Movie {
             if (SUCCEEDED(r)) r = MFSetAttributeSize(type, MF_MT_FRAME_SIZE, w, h);
             if (SUCCEEDED(r)) r = MFSetAttributeRatio(type, MF_MT_FRAME_RATE, fps, 1);
             if (SUCCEEDED(r)) r = MFSetAttributeRatio(type, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+            if (packed) { // what its numbers mean: BT.709, from 16 to 235
+                type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+                type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+                type->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+                type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+            }
             return r;
         };
         if (FAILED(hr = MFCreateAttributes(&how, 1))) return hr;
@@ -62,9 +70,9 @@ class WindowsMovie : public Movie {
         if (FAILED(hr = MFCreateMediaType(&out)) || FAILED(hr = common(out.p, MFVideoFormat_H264))) return hr;
         if (FAILED(hr = out->SetUINT32(MF_MT_AVG_BITRATE, rate(w, h, fps)))) return hr;
         if (FAILED(hr = mWriter->AddStream(out.p, &mStream))) return hr;
-        if (FAILED(hr = MFCreateMediaType(&in)) || FAILED(hr = common(in.p, MFVideoFormat_RGB32))) return hr;
+        if (FAILED(hr = MFCreateMediaType(&in)) || FAILED(hr = common(in.p, packed ? MFVideoFormat_NV12 : MFVideoFormat_RGB32))) return hr;
         // RGB runs from the bottom row up unless its rows are said to be a positive distance apart.
-        if (FAILED(hr = in->SetUINT32(MF_MT_DEFAULT_STRIDE, w * 4))) return hr;
+        if (FAILED(hr = in->SetUINT32(MF_MT_DEFAULT_STRIDE, packed ? w : w * 4))) return hr;
         if (FAILED(hr = mWriter->SetInputMediaType(mStream, in.p, nullptr))) return hr;
         if (FAILED(hr = mWriter->BeginWriting())) return hr;
         say();
@@ -90,16 +98,17 @@ class WindowsMovie : public Movie {
             return;
         }
     }
-    bool add(const uint8_t* rgba) override {
-        const DWORD bytes = mWidth * mHeight * 4;
+    bool add(const uint8_t* picture) override {
+        const DWORD bytes = mPacked ? mWidth * mHeight * 3 / 2 : mWidth * mHeight * 4;
         Com<IMFMediaBuffer> buffer;
         Com<IMFSample> sample;
         BYTE* to = nullptr;
         if (FAILED(MFCreateMemoryBuffer(bytes, &buffer)) || FAILED(buffer->Lock(&to, nullptr, nullptr))) return false;
-        for (DWORD i = 0; i < bytes; i += 4) {
-            to[i] = rgba[i + 2];
-            to[i + 1] = rgba[i + 1];
-            to[i + 2] = rgba[i];
+        if (mPacked) std::memcpy(to, picture, bytes);
+        else for (DWORD i = 0; i < bytes; i += 4) {
+            to[i] = picture[i + 2];
+            to[i + 1] = picture[i + 1];
+            to[i + 2] = picture[i];
             to[i + 3] = 255;
         }
         buffer->Unlock();
@@ -116,7 +125,7 @@ class WindowsMovie : public Movie {
     DWORD mStream = 0;
     uint32_t mWidth = 0, mHeight = 0, mFps = 30;
     LONGLONG mCount = 0;
-    bool mCom = false, mStarted = false;
+    bool mCom = false, mStarted = false, mPacked = false;
 };
 
 #else
@@ -124,13 +133,13 @@ class WindowsMovie : public Movie {
 class PipedMovie : public Movie {
   public:
     ~PipedMovie() override { close(); }
-    bool begin(const std::filesystem::path& path, uint32_t w, uint32_t h, uint32_t fps) {
-        mBytes = size_t(w) * h * 4;
+    bool begin(const std::filesystem::path& path, uint32_t w, uint32_t h, uint32_t fps, bool packed) {
+        mBytes = packed ? size_t(w) * h * 3 / 2 : size_t(w) * h * 4;
         int ends[2];
         if (pipe2(ends, O_CLOEXEC)) return false;
         const std::string size = std::to_string(w) + "x" + std::to_string(h), pace = std::to_string(fps), file = path.string();
-        const char* args[] = {"ffmpeg", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", size.c_str(),
-                              "-r", pace.c_str(), "-i", "-", "-vf", "scale=out_color_matrix=bt709:out_range=tv", "-pix_fmt", "yuv420p",
+        const char* args[] = {"ffmpeg", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", packed ? "nv12" : "rgba", "-s", size.c_str(),
+                              "-r", pace.c_str(), "-i", "-", "-vf", packed ? "scale=in_color_matrix=bt709:in_range=tv:out_color_matrix=bt709:out_range=tv" : "scale=out_color_matrix=bt709:out_range=tv", "-pix_fmt", "yuv420p",
                               "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
                               "-preset", "superfast", "-crf", "16", "-movflags", "+faststart", file.c_str(), nullptr};
         posix_spawn_file_actions_t moves;
@@ -174,10 +183,10 @@ class PipedMovie : public Movie {
 } // namespace
 
 std::unique_ptr<Movie> Movie::open(const std::filesystem::path& path, uint32_t width, uint32_t height, uint32_t fps,
-                                   std::string& why) {
+                                   std::string& why, bool packed) {
 #ifdef _WIN32
     auto movie = std::make_unique<WindowsMovie>();
-    if (const HRESULT hr = movie->begin(path, width, height, fps); FAILED(hr)) {
+    if (const HRESULT hr = movie->begin(path, width, height, fps, packed); FAILED(hr)) {
         char code[32];
         snprintf(code, sizeof code, "encoder 0x%08lx", static_cast<unsigned long>(hr));
         why = code;
@@ -185,7 +194,7 @@ std::unique_ptr<Movie> Movie::open(const std::filesystem::path& path, uint32_t w
     }
 #else
     auto movie = std::make_unique<PipedMovie>();
-    if (!movie->begin(path, width, height, fps)) {
+    if (!movie->begin(path, width, height, fps, packed)) {
         why = "ffmpeg";
         return nullptr;
     }
