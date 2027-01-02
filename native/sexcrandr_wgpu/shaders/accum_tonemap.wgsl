@@ -73,24 +73,38 @@ fn previewBlur(px : vec2<i32>, axis : vec2<i32>, center : vec3<f32>) -> vec3<f32
 }
 
 // How wide a body in front of what is sharp is spread, in pixels of the picture, at most of those whose disk comes into a square of 16 by 16
-// of the depth: 0 where there is none.
+// of the depth: 0 where there is none. First what each square has itself, then the squares round it are asked, not each of their points.
 const NEAR_TILE : i32 = 16;
 @fragment
-fn fs_near(in : VsOut) -> @location(0) vec4<f32> {
+fn fs_widest(in : VsOut) -> @location(0) vec4<f32> {
     let hi = vec2<i32>(textureDimensions(tDepth)) - 1;
-    let times = uPost.width / f32(hi.x + 1);
     let most = uPost.height / 40.0;
     let from0 = vec2<i32>(in.pos.xy) * NEAR_TILE;
-    let reach = i32(ceil(most / times));
-    let step = select(2, 4, reach > 40);
+    let step = select(2, 4, most * f32(hi.x + 1) > 40.0 * uPost.width);
     var widest = 0.0;
-    for (var y = -reach; y < NEAR_TILE + reach; y += step) {
-        for (var x = -reach; x < NEAR_TILE + reach; x += step) {
+    for (var y = step / 2; y < NEAR_TILE; y += step) {
+        for (var x = step / 2; x < NEAR_TILE; x += step) {
             let q = from0 + vec2<i32>(x, y);
+            if (any(q > hi)) { continue; }
+            widest = max(widest, min(most, textureLoad(tDepth, q, 0) * uPost.coc.x + uPost.coc.y));
+        }
+    }
+    return vec4<f32>(widest);
+}
+@fragment
+fn fs_near(in : VsOut) -> @location(0) vec4<f32> {
+    let hi = vec2<i32>(textureDimensions(tLens)) - 1;
+    let times = uPost.width / f32(textureDimensions(tDepth).x);
+    let most = uPost.height / 40.0;
+    let reach = i32(ceil(most / times / f32(NEAR_TILE)));
+    var widest = 0.0;
+    for (var y = -reach; y <= reach; y++) {
+        for (var x = -reach; x <= reach; x++) {
+            let q = vec2<i32>(in.pos.xy) + vec2<i32>(x, y);
             if (any(q < vec2<i32>(0)) || any(q > hi)) { continue; }
-            let c = min(most, textureLoad(tDepth, q, 0) * uPost.coc.x + uPost.coc.y);
-            let off = vec2<f32>(max(max(-vec2<i32>(x, y), vec2<i32>(x, y) - NEAR_TILE + 1), vec2<i32>(0)));
-            if (c > widest && c + f32(step) > length(off) * times) { widest = c; }
+            let c = textureLoad(tLens, q, 0).r;
+            let off = vec2<f32>(max((abs(vec2<i32>(x, y)) - 1) * NEAR_TILE, vec2<i32>(0)));
+            if (c > widest && c + 4.0 > length(off) * times) { widest = c; }
         }
     }
     return vec4<f32>(widest);
