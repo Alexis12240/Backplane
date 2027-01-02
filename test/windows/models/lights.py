@@ -3,8 +3,10 @@ film put together from smaller pictures. APP holds the renderer. Ends with 1 whe
 import base64
 import io
 import json
+import math
 import os
 import subprocess
+import struct
 import sys
 import threading
 import time
@@ -90,10 +92,10 @@ def view(name):
         bad.append(name)
 
 
-def film(name, larger, size=("640", "360"), traced=True, seconds=0.1, shown=False, **more):
+def film(name, larger, size=("640", "360"), traced=True, seconds=0.1, shown=False, args=(), **more):
     out, script, t = shots / f"{name}-film.mp4", shots / "film.json", time.monotonic()
     script.write_text(json.dumps({"shots": [{"seconds": seconds, "path": [{"look": "board", "yaw": -24, "pitch": 34}, {"yaw": -20, "pitch": 36}]}]}))
-    p = subprocess.Popen([exe, "--scene", scene, "--play", script, "--save", out, *(["--pathtrace"] if traced else []), "--studio", "dark", "--width", size[0], "--height", size[1]],
+    p = subprocess.Popen([exe, "--scene", scene, "--play", script, "--save", out, *(["--pathtrace"] if traced else []), "--studio", "dark", "--width", size[0], "--height", size[1], *args],
                          env={k: v for k, v in {**env, "SEXCRANDR_LARGER": "2" if larger else "1", **more}.items() if v is not None}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     stop = threading.Timer(330, p.kill)
     stop.start()
@@ -115,6 +117,20 @@ def film(name, larger, size=("640", "360"), traced=True, seconds=0.1, shown=Fals
         print("FILM\n" + base64.encodebytes(out.read_bytes()).decode() + "FILMEND")
 
 
+def heat():
+    """A heat film, invented: 25 C at first, and in four seconds D5 at 160 C with the board under it at 90."""
+    n, nx, ny, scale, warm = 5, 38, 26, 0.005, (0, 0.5, 0.8, 0.95, 1)
+    cells = lambda rises: base64.b64encode(struct.pack(f"<{len(rises)}H", *(round(c / scale) for c in rises))).decode()
+    near = [65 * math.exp(-((x + 0.5 - 15.3) ** 2 + (y + 0.5 - 18) ** 2) / 20) for y in range(ny) for x in range(nx)]
+    body = {"back": False, "high": 8.7, "box": [114.8, 115.5, 119.8, 120.5], "reach": 0.0, "nx": 2, "ny": 2,
+            "cells": cells([135 * w for w in warm for _ in range(2 * 2 * 6)])}
+    (shots / "heat.json").write_text(json.dumps({
+        "ambient_c": 25, "high": 200, "at": list(range(n)), "x0": 102, "y0": 100, "pitch": 1.0, "nx": nx, "ny": ny, "scale": scale,
+        "colors": ["#2c1156", "#641a80", "#a1307e", "#de4968", "#fb8861", "#fec287", "#fcfdbf"],
+        "faces": cells([c * w for w in warm for _ in "fb" for c in near]), "bodies": {"D5": body}, "events": []}))
+    return ("--heat", str(shots / "heat.json"), "--heat-rate", "10", "--no-smoke")
+
+
 dll, off = app / "dxcompiler.dll", app / "off.dll"
 for compiler in ("DXC", "FXC"):
     if compiler == "FXC":
@@ -134,6 +150,9 @@ for compiler in ("DXC", "FXC"):
                 for packed in ("0", "1"):
                     film(f"drawn {size[1]} SEXCRANDR_PACKED={packed}", False, size, traced=False, seconds=0.2, shown=True,
                          SEXCRANDR_CPU="0", SEXCRANDR_PACKED=packed)
+            # Ten simulated seconds in one of film: D5 is to warm up for 0.4 s of the film, and then to stay as it is.
+            for traced in (False, True):
+                film(f"heat {'traced' if traced else 'drawn'}", False, traced=traced, seconds=0.5, shown=True, args=heat())
     finally:
         if off.exists():
             off.rename(dll)
