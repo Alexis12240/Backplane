@@ -2672,7 +2672,9 @@ void DeferredRenderer::shutdown() {
     for (auto& image : mImages) if (image.valid()) image.wait();
     const auto done = [](auto&... work) { ((work.valid() ? work.wait() : void()), ...); };
     done(mGeometry, mPending, mTracing, mDenoise, mByHand, mDeveloping);
+#ifdef SEXCRANDR_CPU_TRACE
     mCpuTrace.release(); // it has a buffer of the card's, which may go before this does
+#endif
     for (auto& mg : mMaterialsGpu) {
         if (mg.bindGroup) wgpuBindGroupRelease(mg.bindGroup);
         if (mg.uniformBuf) wgpuBufferRelease(mg.uniformBuf);
