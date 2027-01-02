@@ -1,5 +1,7 @@
 // What a ray meets first, found by walking the tree of Bvh.cpp. Goes in front of pathtrace.wgsl.
+var<private> sought : u32; // how many rays so far, for limits.wgsl
 fn meet(best : ptr<function, HitInfo>, orig : vec3<f32>, dir : vec3<f32>, tNear : f32, tFar : f32, hidden : u32, anyHit : bool) {
+    sought++;
     let invDir = safeInvDir(dir);
     // Keep the near child in a register. Only push deferred siblings.
     // The SAH builder caps the maximum number of splits at 32.

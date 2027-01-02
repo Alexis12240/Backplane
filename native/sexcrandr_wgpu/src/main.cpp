@@ -840,6 +840,7 @@ class Playing {
             sayStep(k ? "second picture" : "first picture");
             if (took <= kMost) break; // with its shaders to make, and quick all the same
         }
+        if (static const char* limits = std::getenv("SEXCRANDR_LIMITS"); limits && traced) renderer.sayLimits(ctx);
         renderer.forgetPast();
         mSparing = took > kMost;
         std::cerr << "[sexcrandr_wgpu] Film: " << took << " s a picture the finest way" << (mSparing ? ", so the sparing one" : "") << std::endl;

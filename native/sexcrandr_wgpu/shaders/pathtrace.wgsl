@@ -1106,7 +1106,9 @@ fn seenFrom(first : Surface, toEye : vec3<f32>, clear : f32, pixel : u32, sample
 
 // ======================== Main Compute Path Tracer Entry ========================
 @compute @workgroup_size(8, 8, 1)
-fn cs_main(@builtin(global_invocation_id) gid : vec3<u32>) {
+fn cs_main(@builtin(global_invocation_id) gid : vec3<u32>) { tracePoint(gid); }
+
+fn tracePoint(gid : vec3<u32>) {
     let W = u32(uPt.screenInfo.x);
     let H = u32(uPt.screenInfo.y);
     if (gid.x >= W || gid.y >= H) { return; }

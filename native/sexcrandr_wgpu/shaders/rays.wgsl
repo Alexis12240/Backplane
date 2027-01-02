@@ -3,7 +3,9 @@ enable wgpu_ray_query;
 // The triangles are in two lots (Renderer.cpp, createBvhGpuBuffers): those that stop every ray, then those `passes` has a say in.
 @group(0) @binding(21) var bodies : acceleration_structure;
 
+var<private> sought : u32; // how many rays so far, for limits.wgsl
 fn meet(best : ptr<function, HitInfo>, orig : vec3<f32>, dir : vec3<f32>, tNear : f32, tFar : f32, hidden : u32, anyHit : bool) {
+    sought++;
     let far = min((*best).t, tFar);
     if (far <= tNear) { return; }
     let solid = bvhNodes[0].leftOrFirst; // how many are in the first lot

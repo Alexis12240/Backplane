@@ -178,6 +178,7 @@ class DeferredRenderer {
         return ctx.readTextureRGBA8(mHeadlessOut.texture, mWidth, mHeight, std::move(memory));
     }
 
+    void sayLimits(const WgpuContext& ctx);
     // Keeps the last picture of renderTraced, so that ones between it and the one kept before can be made.
     void keepKey(const WgpuContext& ctx);
     void forgetKeys() { mBetween.forget(); mPastShown.forget(); }

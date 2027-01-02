@@ -1159,7 +1159,7 @@ void DeferredRenderer::createTargets(const WgpuContext& ctx, uint32_t w, uint32_
 
     mHdrCurrent.release();
     mHdrCurrent = ctx.createRenderTarget(mWidth, mHeight, WGPUTextureFormat_RGBA32Float,
-                                         WGPUTextureUsage_StorageBinding | WGPUTextureUsage_CopyDst, "hdr_cur");
+                                         WGPUTextureUsage_StorageBinding | WGPUTextureUsage_CopyDst | WGPUTextureUsage_CopySrc, "hdr_cur");
 
     mAovAlbedoCur.release();
     mAovAlbedoCur = ctx.createRenderTarget(mWidth, mHeight, WGPUTextureFormat_RGBA16Float,

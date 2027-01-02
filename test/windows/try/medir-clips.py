@@ -186,6 +186,9 @@ def film(name, file, seconds, traced, **settings):
     if passes:
         names = {"clean": "limpiar", "trace": "trazar", "between": "armar un cuadro intermedio (4 veces)", "fetch": "traer la imagen", "write": "codificar el video", "picture": "desenfoque y color"}
         say("  por etapa, en ms: " + ", ".join(f"{names.get(k, k)} {sorted(v)[len(v) // 2]:.1f}" for k, v in passes.items()))
+    if limits := [s.split() for s in said if s.startswith("limit ") and len(s.split()) == 4]:
+        names = {"straight": "rayos desde el ojo", "scattered": "rayos en cualquier direccion", "shadows": "rayos de sombra", "surfaces": "rayos con el material de lo que tocan", "each": "rayos que pide cada punto de la imagen", "traced": "rayos en la imagen real", "sums": "calculo", "memory": "memoria"}
+        say("  limites de esta tarjeta: " + ", ".join(f"{names.get(n, n)} {float(v):.1f} {unit}" for _, n, v, unit in limits))
     for which in ("Film written by", "temporal denoiser", "Denoising from picture"):
         if line := next((s for s in said if which in s), None):
             say("  " + line.replace("[sexcrandr_wgpu] ", ""))
@@ -210,7 +213,7 @@ for n, (name, file, seconds, traced, how) in enumerate((
     ("3. Trazado a mitad de resolucion y armado en 4K", "3-trazado-a-la-mitad", SECONDS, True, {"SEXCRANDR_LARGER": "2"}),
     ("4. Trazado, todos los cuadros", "4-trazado-todos", SECONDS, True, {"SEXCRANDR_BETWEEN": "0"}),
     ("5. Por etapas: dibujado (mas lento, cada etapa se espera)", "5-etapas-dibujado", 0.2, False, {"SEXCRANDR_PROFILE": "1"}),
-    ("6. Por etapas: trazado", "6-etapas-trazado", 0.2, True, {"SEXCRANDR_PROFILE": "1"}),
+    ("6. Por etapas: trazado", "6-etapas-trazado", 0.2, True, {"SEXCRANDR_PROFILE": "1", "SEXCRANDR_LIMITS": "1"}),
     ("7. Por etapas: trazado a la mitad", "7-etapas-mitad", 0.2, True, {"SEXCRANDR_PROFILE": "1", "SEXCRANDR_LARGER": "2"}),
 )):
     time.sleep(REST if n else 0)
