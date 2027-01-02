@@ -4,6 +4,7 @@
 // tools group separated by --rail-rule at bottom, layout entries (e.g. Split) omitted from the rail
 // and read by pane-header layout controls instead.
 import { trs } from "./i18n";
+import { isImeEvent } from "./dom";
 
 export type RailBadgeTone = "accent" | "bad" | "warn" | "ok" | "dim";
 
@@ -60,6 +61,18 @@ export function pickOffscreenBadge(
   return best ? { id: best.id, spec: best.spec } : null;
 }
 
+/** The pages that show a file. A project of several boards has them through its System page, without their own rail entries. */
+export function isFilePage(kind: string): boolean {
+  return kind === "board" || kind === "schematic" || kind === "3d" || kind === "mech";
+}
+
+/** Whether a press on `id` closes the pane. After a board or the assembly was opened from the System page, a press goes back to it. */
+export function railShows(pane: { page?: () => string } | null, open: string, id: string): boolean {
+  if (open !== id) return false;
+  const shown = pane?.page?.() || id;
+  return id !== "system" || shown === "system";
+}
+
 /** True when any folded sub-view with `under === ownerId` (e.g. Gerbers under Board) is active. */
 export function railOwnerActive(
   rawItems: ReadonlyArray<RailEntry>,
@@ -72,6 +85,25 @@ export function railOwnerActive(
       it.state !== "disabled" &&
       (it.state === "on" || (activeId !== "" && it.id === activeId))
   );
+}
+
+const DESIGN_PAGES: Record<string, string> = { kicad_pcb: "board", kicad_sch: "schematic" };
+
+/**
+ * Whether a design step (`EntryItem` of kind "step": its text is the step's record, `f` its files as "A\tpath") can change which pages there are: it has a
+ * board or a schematic and the list shows no such page yet, or one was removed. Every other step leaves the list as it is, so a busy turn asks once per page.
+ */
+export function stepAffectsRail(entry: { kind: string; text: string }, items: ReadonlyArray<RailEntry>): boolean {
+  if (entry.kind !== "step") return false;
+  let files: unknown;
+  try { files = (JSON.parse(entry.text) as { f?: unknown }).f; } catch { return false; }
+  if (!Array.isArray(files)) return false;
+  return files.some((line) => {
+    const [how, path = ""] = String(line).split("\t");
+    const page = DESIGN_PAGES[path.slice(path.lastIndexOf(".") + 1)];
+    if (!page) return false;
+    return how === "D" || !items.some((it) => it.id === page && it.state !== "disabled" && !it.fold);
+  });
 }
 
 /** True when a hub `info` payload updates any live rail signal (Diff, Review/Checks, Browser, Terminal). */
@@ -213,7 +245,9 @@ export class RailView {
     this.render();
   }
 
-  public setItems(items: RailEntry[]): void {
+  /** `waiting`: the buttons are still to come, and the bar keeps its place (a phone's bar has none while it is empty). */
+  public setItems(items: RailEntry[], waiting = false): void {
+    this.el.classList.toggle("bp-rail-wait", waiting);
     // Draw the hub's `viewer.rail` list, omitting legacy `commands`, `layout` actions, and `fold: true` rows.
     this.rawItems = items;
     this.items = visibleRailEntries(items);
@@ -324,10 +358,18 @@ export class RailView {
       const plus = document.createElement("span");
       plus.className = "bp-rail-split-plus";
       plus.setAttribute("role", "button");
-      plus.setAttribute("tabindex", "-1");
+      plus.tabIndex = 0;
+      btn.setAttribute("aria-label", label);
       plus.setAttribute("data-testid", `rail-split-${item.id}`);
       plus.title = `${trs("Split")} ${label}`;
+      plus.setAttribute("aria-label", plus.title);
       plus.textContent = "+";
+      plus.addEventListener("keydown", (e) => {
+        if (isImeEvent(e)) return;
+        if (e.key !== "Enter" && e.key !== " ") return;
+        e.preventDefault();
+        if (!e.repeat) plus.click();
+      });
       plus.addEventListener("click", (ev) => {
         ev.stopPropagation();
         ev.preventDefault();
@@ -340,6 +382,19 @@ export class RailView {
       btn.addEventListener("click", () => this.onPress(item.id));
     }
     return btn;
+  }
+
+  private replaceButtons(frag: DocumentFragment): void {
+    const active = document.activeElement;
+    const id = active?.matches(":focus-visible") && this.el.contains(active)
+      ? active.closest<HTMLElement>("[data-rail-id]")?.dataset.railId : null;
+    this.el.replaceChildren(frag);
+    if (!id) return;
+    const button = this.el.querySelector<HTMLElement>(`[data-rail-id="${CSS.escape(id)}"]`);
+    button?.focus({ preventScroll: true });
+    if (active?.classList.contains("bp-rail-split-plus")) {
+      button?.querySelector<HTMLElement>(".bp-rail-split-plus")?.focus({ preventScroll: true });
+    }
   }
 
   public render(): void {
@@ -483,7 +538,7 @@ export class RailView {
         frag.appendChild(toolsWrap);
       }
 
-      this.el.replaceChildren(frag);
+      this.replaceButtons(frag);
       syncFade();
       requestAnimationFrame(syncFade);
       return;
@@ -495,6 +550,6 @@ export class RailView {
       toolsWrap.appendChild(this.renderButton(item));
     }
     frag.appendChild(toolsWrap);
-    this.el.replaceChildren(frag);
+    this.replaceButtons(frag);
   }
 }

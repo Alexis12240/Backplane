@@ -3,18 +3,24 @@
 // Panel-C header: `page · file`, Layers, Fit, Follow agent, Close. No KiCad toggle, no Split pane, no compare kinds.
 // Shared empty/loading/error states honor the hub's `retryable` flag and send `force: true` on Retry.
 
-import { folderSilent, onLocaleChange, refusedLine, t, trs } from "../i18n";
+import { addWords, folderSilent, onLocaleChange, refusedLine, t, trs } from "../i18n";
+import { isImeEvent } from "../dom";
+import { assetUrl } from "../asset-url";
+import { loadTerminalChunk } from "./viewer-lazy";
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore virtual module injected by web/build.ts: the words only this chunk says
+import { CATALOGS } from "virtual:i18n";
 import type { ViewerHostApi } from "../app";
-import type { RailEntry } from "../rail";
+import { isFilePage, type RailEntry } from "../rail";
+import { HeldModel } from "./byte-patch";
 import { decodeCbor, decodePlot2DFrame, isPlotFrame, type BloodFfiScenePayload, type CborValue, type Plot2DFrame, type PlotChunk } from "./cbor";
 import { mountBrowserPane } from "./browser";
 import { mountDiffPane, mountFilesPane, mountReviewPane, type PaneHandle } from "./panes";
-import { mountSystemPane, type BoardSystem } from "./system-pane";
+import type { BoardSystem } from "./system-pane";
 import { Plot2DViewer, type LayerMasks } from "./plot2d";
-import { mapTicks, type NetMap } from "./net-map";
-import { filmBar, type HeatFilm } from "./heat-film";
+import type { NetMap } from "./net-map";
+import type { HeatFilm } from "./heat-film";
 import type { PartPlace } from "../mgmt-model";
-import { threeDigits } from "../units";
 import {
   SheetHierarchyState,
   activeSheetIndex,
@@ -31,8 +37,9 @@ import { kicadLabel } from "./kicad-icons";
 import type { KicadWebEditor } from "./kicad-editor";
 
 import { aeLayerSwatchRgb } from "./ae-theme";
-import type { studio as StudioFn } from "./sexcrandr";
+import type { board3d as Board3dFn } from "./board3d";
 import type { Solid3DViewer } from "./solid3d";
+import type { HandView } from "./mark-hand";
 
 function viewerBoard(selected?: string, project?: string): string {
   return [selected, project].find(path => path && /\.(kicad_pcb|pcbdoc)$/i.test(path)) ?? "";
@@ -49,19 +56,29 @@ import { newMechPickerState, renderMechPicker, renderMechStrip, type MechCatalog
 import {
   HistoryStripState,
   matchesCompareKey,
+  phoneHand,
+  plotOffer,
   SOLID_VIEW_PRESETS,
   type ViewerRef,
 } from "./viewer-tools";
 
+addWords(CATALOGS);
+
 // Lazy chunks: a runtime path keeps them out of app.js. A failed load is forgotten, so the next try fetches again.
 const lazyMods: Record<string, Promise<unknown> | undefined> = {};
+const lazyAttempts: Record<string, number> = {};
 function lazyMod<T>(name: string): Promise<T> {
-  return (lazyMods[name] ??= import(["", "assets", name].join("/")).catch(e => {
+  const attempt = lazyAttempts[name] ?? 0;
+  return (lazyMods[name] ??= import(/* @vite-ignore */ assetUrl(name, attempt ? String(attempt) : "")).catch(e => {
     lazyMods[name] = undefined;
+    lazyAttempts[name] = attempt + 1;
     throw e;
   })) as Promise<T>;
 }
 const loadKicadEditorMod = () => lazyMod<typeof import("./kicad-editor")>("kicad-editor.js");
+const loadHandMod = () => lazyMod<typeof import("./mark-hand")>("mark-hand.js");
+const loadMapsMod = () => lazyMod<typeof import("./board-maps")>("board-maps.js");
+const loadSystemMod = () => lazyMod<typeof import("./system-pane")>("system-pane.js");
 const loadSolid3dMod = () => lazyMod<typeof import("./solid3d")>("solid3d.js");
 
 interface LayerRow {
@@ -102,6 +119,11 @@ interface ViewerFilesReply {
   sexcrandr?: boolean;
 }
 
+/** A file the Mech page shows: a CAD file, or a multi-board assembly (the hub makes one model of its boards). */
+export function isMechFile(path: string): boolean {
+  return isSolidCraftCad(path) || path.endsWith(".kicad_mbasm");
+}
+
 export interface RailHas {
   board?: boolean;
   schematic?: boolean;
@@ -111,6 +133,7 @@ export interface RailHas {
 }
 
 export function pageHasBacking(page: string, has: RailHas): boolean {
+  if (has.system === true && isFilePage(page)) return true; // the System page opens its boards and assembly there
   switch (page) {
     case "board":
     case "3d":
@@ -250,39 +273,12 @@ function isNonPlotPane(p: string): boolean {
   return p === "files" || p === "diff" || p === "review" || p === "browser" || p === "terminal" || p === "system";
 }
 
-/** The legend: what the colours are of, and the ramp of them with its numbers, the highest at the top. */
-function netMapLegend(map: NetMap, light: boolean): HTMLElement {
-  const box = document.createElement("div");
-  box.className = "bp-v-netmap";
-  box.setAttribute("data-testid", "viewer-net-map");
-  const line = (cls: string, text: string): void => {
-    const el = document.createElement("div");
-    el.className = cls;
-    el.textContent = text;
-    box.appendChild(el);
-  };
-  line("bp-v-netmap-title", map.kind === "temperature" ? t("gpui.mgmt.power.map.temperature", "Estimated temperature") : map.kind === "voltage" ? (map.case ? t("gpui.mgmt.cases.at", "Volts at each point") : t("gpui.mgmt.power.map.lost", "Volts lost")) : map.unit === "A" ? t("gpui.mgmt.cases.wires", "Current in each wire") : t("gpui.mgmt.power.map.density", "Current density"));
-  line("bp-v-netmap-net", map.kind === "temperature" ? t("gpui.mgmt.thermal.air", "Air at {c} °C", { c: threeDigits(map.ambient_c ?? 0) }) : map.case ?? map.net);
-  const colors = light ? map.colors.light : map.colors.dark;
-  const scale = document.createElement("div"), ramp = document.createElement("div");
-  scale.className = "bp-v-netmap-scale";
-  ramp.className = "bp-v-netmap-ramp";
-  ramp.style.background = colors.length > 1 ? `linear-gradient(to top, ${colors.join(",")})` : colors[0];
-  if (map.opacity !== undefined) ramp.style.opacity = String(map.opacity);
-  scale.append(ramp);
-  for (const k of mapTicks(map)) {
-    const tick = document.createElement("div");
-    tick.className = "bp-v-netmap-tick";
-    tick.style.bottom = `${k.at * 100}%`;
-    tick.textContent = k.text;
-    scale.append(tick);
-  }
-  box.append(scale);
-  return box;
-}
-
-export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
-  open: (kind: string, threadId: string, target?: { path?: string; line?: number }) => void;
+export function mountViewerPane(
+  container: HTMLElement,
+  api: ViewerHostApi,
+  loadSolid: () => Promise<{ Solid3DViewer: typeof Solid3DViewer }> = loadSolid3dMod,
+): {
+  open: (kind: string, threadId: string, target?: { path?: string; line?: number; files?: () => Promise<ViewerFilesReply> }) => void;
   close: () => void;
   reconcileHas: (has: RailHas) => void;
   refreshHeader: () => void;
@@ -291,6 +287,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
   showHeatFilm: (film: HeatFilm | null) => void;
   /** The 3D view, when it is the page, goes to a part. */
   lookAt: (part: PartPlace) => void;
+  page: () => string;
 } {
   const header = document.createElement("div");
   header.className = "bp-vh";
@@ -378,6 +375,15 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
 
   /** The net's map asked for in the Power panel: every board drawn here shows it, with its legend. */
   let netMap: NetMap | null = null;
+  // what draws the maps and the film's bar is a chunk of its own (board-maps.ts), fetched with the first of them
+  let maps: typeof import("./board-maps") | null = null;
+  async function withMaps(wanted: () => boolean, draw: () => void): Promise<void> {
+    if (wanted() && !maps) {
+      try { maps = await loadMapsMod(); } catch { setBanner(t("viewer.reload.page", "This part of the page did not load. Reload the page to use it."), true); return; }
+      if (!wanted()) return;
+    }
+    draw();
+  }
   const legendSlot = document.createElement("div");
   /** How the board warms, asked for in the Power panel: played on the 3D board. */
   let film: HeatFilm | null = null;
@@ -388,15 +394,16 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     filmStop = null;
     const v = solid3d;
     v?.setHeat(film);
-    if (!film || !v) { filmSlot.replaceChildren(); return; }
-    const bar = filmBar(film, (s) => v.setHeatTime(s), () => { film = null; drawFilm(); }, (by) => v.sway(by), (on) => v.setSmoke(on));
+    if (!film || !v || !maps) { filmSlot.replaceChildren(); return; }
+    const bar = maps.filmBar(film, (s) => v.setHeatTime(s), () => { film = null; drawFilm(); }, (by) => v.sway(by), (on) => v.setSmoke(on));
     filmStop = bar.stop;
     filmSlot.replaceChildren(bar.el);
   }
   function drawNetMap(): void {
-    plot2d?.setNetMap(page === "board" || page === "schematic" || page === "split" ? netMap : null);
+    if (!maps) return;
+    plot2d?.setNetMap(page === "board" || page === "schematic" || page === "split" ? netMap : null, maps);
     const on = plot2d?.netMapShown() ?? null;
-    legendSlot.replaceChildren(...(on ? [netMapLegend(on, isLight())] : []));
+    legendSlot.replaceChildren(...(on ? [maps.netMapLegend(on, isLight())] : []));
   }
 
   stageWrap.append(stage, overlayEl, layersPop, sheetsPop, infoEl, legendSlot, filmSlot);
@@ -429,6 +436,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
   let pendingBytes = 0;
   const heldChunks = new Map<string, { id?: string; chunks: PlotChunk[] }>();
   const recovering = new Set<string>();
+  const heldModel = new HeldModel();
   let overflow = false;
   const chunkCache = new Map<string, PlotChunk>();
   let filesInfo: ViewerFilesReply = {};
@@ -493,8 +501,9 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
 
   // Hierarchical schematic sheet state (matching GPUI/Android/iOS)
   const sheetHierarchy = new SheetHierarchyState();
-  let sheetInstance = "";
-  let sheetNameHint = "";
+  // undefined for a plain file, null when a refresh made the choice ambiguous.
+  let sheetInstance: SheetRow | null | undefined;
+  let sheetNames: string[] = [];
   let sheetTreeRoot = "";
   let sheetsOpen = false;
   let sheetsQuery = "";
@@ -517,8 +526,19 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     return sheetHierarchy.sheetsFor(root, selectedPath, top);
   }
 
+  function rememberSheet(sheets: SheetRow[], row: SheetRow | null): void {
+    sheetInstance = row;
+    sheetNames = row ? ancestorIndices(sheets, row.ordinal).map(i => sheets[i].name) : [];
+  }
+
   function currentSheetIndex(sheets: SheetRow[]): number {
-    return activeSheetIndex(sheets, selectedPath, sheetInstance, filesInfo.root || "", sheetNameHint);
+    if (!sheets.length) return -1;
+    if (!selectedPath) return 0;
+    if (sheetInstance === null) return -1;
+    if (sheetInstance && sheets[sheetInstance.ordinal] === sheetInstance) return sheetInstance.ordinal;
+    const idx = activeSheetIndex(sheets, selectedPath, sheetInstance?.id, filesInfo.root || "", sheetNames.at(-1), sheetNames);
+    if (sheetInstance) rememberSheet(sheets, sheets[idx] ?? null);
+    return idx;
   }
 
   function syncPlotSheetHits(): void {
@@ -543,8 +563,8 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     const root = filesInfo.root || "";
     if (!idOrPath) {
       selectedPath = sheetTreeRoot && (!filesInfo.sch || !sheetFileMatches(sheetTreeRoot, filesInfo.sch, root)) ? sheetTreeRoot : "";
-      sheetInstance = sheets[0]?.id || "";
-      sheetNameHint = "";
+      sheetInstance = undefined;
+      sheetNames = [];
       sheetsOpen = false;
       sheetsPop.hidden = true;
       clearProbe();
@@ -558,12 +578,11 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     if (matched) {
       if (sheets[0] && !sheetTreeRoot) sheetTreeRoot = sheets[0].file;
       selectedPath = matched.ordinal === 0 && (!filesInfo.sch || sheetFileMatches(matched.file, filesInfo.sch, root)) ? "" : matched.file;
-      sheetInstance = matched.id;
-      sheetNameHint = matched.name;
+      rememberSheet(sheets, matched);
     } else {
       selectedPath = idOrPath;
-      sheetInstance = "";
-      sheetNameHint = nameHint;
+      sheetInstance = undefined;
+      sheetNames = [nameHint];
     }
     sheetsOpen = false;
     sheetsPop.hidden = true;
@@ -631,6 +650,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     upBtn.className = "bp-v-btn";
     upBtn.textContent = "↑";
     upBtn.title = t("gpui.mech.open.parent", `Open ${labelOf(parentIdx)}`, { name: labelOf(parentIdx) });
+    upBtn.setAttribute("aria-label", upBtn.title);
     upBtn.setAttribute("data-testid", "viewer-sheet-up");
     upBtn.addEventListener("click", () => openSheet(sheets[parentIdx].id, sheets[parentIdx].name));
 
@@ -668,11 +688,13 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
   let plot2d: Plot2DViewer | null = null;
   let kicadEditor: KicadWebEditor | null = null;
   let kicadEditMode = true;
+  let editAsked = false; // (the person tapped Edit: then it says why it cannot)
   // The drawn frame is the editor's live scene, so a pick indexes its items (a hub plot indexes its own).
   let liveFrame: Plot2DFrame | null = null;
   let sceneReload = 0;
   let activePlotKey = "";
-  let capture: ReturnType<typeof StudioFn> | null = null;
+  /** The choice of 3D renderer over a board's view (board3d.ts), where the hub has one: SexyRendr covers that view from its first picture on. */
+  let choice3d: ReturnType<typeof Board3dFn> | null = null;
   let solid3d: Solid3DViewer | null = null;
   let scWebEmbed: SolidCraftWebEmbed | null = null;
   let scWebStatus: SolidCraftWebStatus | null = null;
@@ -704,6 +726,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     }
   });
   document.addEventListener("keydown", (e) => {
+    if (isImeEvent(e)) return;
     if (e.key === "Escape") {
       if (compareMenuOpen) {
         compareMenuOpen = false;
@@ -817,84 +840,50 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
   }
 
   function renderSolidBar(): void {
-    const show = ((page === "3d" || page === "split") && !!solid3d) || (page === "mech" && scWebEmbed === null);
+    const show = ((page === "3d" || page === "split") && !!solid3d && !choice3d?.shown) || (page === "mech" && scWebEmbed === null);
     solidBarEl.hidden = !show;
     if (!show) return;
     if (solidBarEl.childElementCount > 0) return;
-    for (const preset of SOLID_VIEW_PRESETS) {
+    const add = (id: string, label: string, act: () => void, title = ""): HTMLButtonElement => {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "bp-v-btn";
-      btn.textContent = preset.label;
-      btn.setAttribute("data-testid", `solid-view-${preset.id}`);
-      btn.addEventListener("click", () => {
-        solid3d?.setView(preset.id);
-      });
+      btn.textContent = label;
+      if (title) btn.title = title;
+      btn.setAttribute("data-testid", "solid-" + id);
+      btn.addEventListener("click", act);
       solidBarEl.append(btn);
-    }
-    const wireBtn = document.createElement("button");
-    wireBtn.type = "button";
-    wireBtn.className = "bp-v-btn";
-    wireBtn.textContent = "Wire";
-    wireBtn.title = "Toggle wireframe (Off / Overlay / Wireframe only)";
-    wireBtn.setAttribute("data-testid", "solid-wire");
-    const syncWireBtn = () => {
-      const m = solid3d?.getWireframe() ?? "off";
-      wireBtn.textContent = m === "off" ? "Wire" : m === "overlay" ? "Wire+" : "Wireframe";
-      wireBtn.classList.toggle("is-active", m !== "off");
+      return btn;
     };
-    wireBtn.addEventListener("click", () => {
+    for (const preset of SOLID_VIEW_PRESETS) add("view-" + preset.id, preset.label, () => solid3d?.setView(preset.id));
+    const sync = () => {
+      const wire = solid3d?.getWireframe() ?? "off";
+      wireBtn.textContent = wire === "off" ? "Wire" : wire === "overlay" ? "Wire+" : "Wireframe";
+      wireBtn.classList.toggle("is-active", wire !== "off");
+      const shade = solid3d?.getShading() ?? "studio";
+      shadeBtn.textContent = shade === "studio" ? "Studio" : shade === "clay" ? "Clay" : "Normals";
+      shadeBtn.classList.toggle("is-active", shade !== "studio");
+    };
+    const wireBtn = add("wire", "Wire", () => {
       solid3d?.cycleWireframe();
-      syncWireBtn();
-    });
-
-    const shadeBtn = document.createElement("button");
-    shadeBtn.type = "button";
-    shadeBtn.className = "bp-v-btn";
-    shadeBtn.textContent = "Studio";
-    shadeBtn.title = "Cycle shading (Studio PBR / Clay / Normals)";
-    shadeBtn.setAttribute("data-testid", "solid-shade");
-    const syncShadeBtn = () => {
-      const m = solid3d?.getShading() ?? "studio";
-      shadeBtn.textContent = m === "studio" ? "Studio" : m === "clay" ? "Clay" : "Normals";
-      shadeBtn.classList.toggle("is-active", m !== "studio");
-    };
-    shadeBtn.addEventListener("click", () => {
+      sync();
+    }, "Toggle wireframe (Off / Overlay / Wireframe only)");
+    const shadeBtn = add("shade", "Studio", () => {
       solid3d?.cycleShading();
-      syncShadeBtn();
-    });
-
-    raysBtn = document.createElement("button");
-    raysBtn.type = "button";
-    raysBtn.className = "bp-v-btn";
-    raysBtn.title = t("viewer.rays.tip", "When the view is left still, follow its light ray by ray");
-    raysBtn.setAttribute("data-testid", "solid-rays");
-    raysBtn.addEventListener("click", () => {
+      sync();
+    }, "Cycle shading (Studio PBR / Clay / Normals)");
+    raysBtn = add("rays", "", () => {
       solid3d?.setTracing(solid3d.tracingNow() ? "off" : "on");
       syncRays(0);
-    });
+    }, t("viewer.rays.tip", "When the view is left still, follow its light ray by ray"));
     syncRays(0);
-
-    const resetBtn = document.createElement("button");
-    resetBtn.type = "button";
-    resetBtn.className = "bp-v-btn";
-    resetBtn.textContent = "Reset";
-    resetBtn.title = "Reset view, wireframe, and shading";
-    resetBtn.setAttribute("data-testid", "solid-reset");
-    resetBtn.addEventListener("click", () => {
+    add("reset", "Reset", () => {
       solid3d?.setWireframe("off");
       solid3d?.setShading("studio");
       solid3d?.fit();
-      syncWireBtn();
-      syncShadeBtn();
-    });
-
-    const snapBtn = document.createElement("button");
-    snapBtn.type = "button";
-    snapBtn.className = "bp-v-btn";
-    snapBtn.textContent = "Snap view";
-    snapBtn.setAttribute("data-testid", "solid-snap");
-    snapBtn.addEventListener("click", () => {
+      sync();
+    }, "Reset view, wireframe, and shading");
+    add("snap", "Snap view", () => {
       if (!solid3d) return;
       void solid3d.snapPng().then((blob) => {
         if (!blob) return;
@@ -907,8 +896,8 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
         setTimeout(() => URL.revokeObjectURL(url), 1000);
       });
     });
-    solidBarEl.append(wireBtn, shadeBtn, raysBtn, resetBtn, snapBtn);
   }
+
   let raysBtn: HTMLButtonElement | null = null;
   function syncRays(way: number): void {
     if (!raysBtn) return;
@@ -947,6 +936,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     forcedWatch = false;
     activeKeys.clear();
     heldChunks.clear();
+    heldModel.clear();
     clearPending();
     watchPending = true;
     compareKeyPrefix = "";
@@ -1014,6 +1004,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     prevBtn.className = "bp-v-btn";
     prevBtn.textContent = "<";
     prevBtn.title = "Older snapshot";
+    prevBtn.setAttribute("aria-label", t("gpui.older", "Older"));
     prevBtn.disabled = history.refs.length === 0 || history.index >= history.refs.length - 1;
     prevBtn.setAttribute("data-testid", "history-prev");
     prevBtn.addEventListener("click", () => {
@@ -1026,6 +1017,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     playBtn.className = "bp-v-btn" + (history.playing ? " is-on" : "");
     playBtn.textContent = history.playing ? "⏸" : "▶";
     playBtn.title = history.playing ? "Pause history" : "Play history";
+    playBtn.setAttribute("aria-label", history.playing ? t("history.pause", "Pause") : t("native.history.play", "Play"));
     playBtn.disabled = history.refs.length === 0;
     playBtn.setAttribute("data-testid", "history-play");
     playBtn.addEventListener("click", () => {
@@ -1062,6 +1054,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     nextBtn.className = "bp-v-btn";
     nextBtn.textContent = ">";
     nextBtn.title = "Newer snapshot";
+    nextBtn.setAttribute("aria-label", t("gpui.newer", "Newer"));
     nextBtn.disabled = history.isLive();
     nextBtn.setAttribute("data-testid", "history-next");
     nextBtn.addEventListener("click", () => {
@@ -1165,15 +1158,17 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     historyBarEl.replaceChildren(left, right);
   }
 
+  let refsGen = 0;
   async function loadHistoryRefs(forThread: string): Promise<void> {
     if (!forThread) return;
+    const gen = ++refsGen;
     try {
       const res = await api.hub.rpc<{ refs?: ViewerRef[] }>("viewer.refs", { thread: forThread });
-      if (forThread !== threadId) return;
+      if (gen !== refsGen || forThread !== threadId) return;
       history.setRefs(Array.isArray(res?.refs) ? res.refs : []);
       renderHistoryBar();
     } catch {
-      if (forThread !== threadId) return;
+      if (gen !== refsGen || forThread !== threadId) return;
       history.setRefs([]);
       renderHistoryBar();
     }
@@ -1196,6 +1191,10 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
 
   // big: a 3D model the hub refused for its size; a browser may not ask for it all the same (webpolicy.rs), so the card says where it can be opened
   function setOverlay(mode: "none" | "loading" | "empty" | "error", text = "", retryable = false, big = false, retry?: () => void): void {
+    if (choice3d?.shown && mode !== "none") {
+      choice3d.missed();
+      return;
+    }
     if (mode === "none") {
       overlayEl.hidden = true;
       overlayEl.replaceChildren();
@@ -1415,17 +1414,18 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
       editBtn.type = "button";
       editBtn.className = "bp-v-btn" + (kicadEditMode ? " is-on" : "");
       kicadLabel(editBtn, "select", t("viewer.edit", "Edit"));
-      editBtn.title = "Toggle KiCad Blood interactive editor";
+      editBtn.title = "Toggle Backplane-eCAD interactive editor";
       editBtn.setAttribute("aria-pressed", String(kicadEditMode));
       editBtn.setAttribute("data-testid", "viewer-kicad-edit-btn");
       editBtn.addEventListener("click", () => {
-        kicadEditMode = !kicadEditMode;
+        kicadEditMode = editAsked = !kicadEditMode;
         if (kicadEditMode) {
           mountKicadEditorIfNeeded();
         } else {
           kicadEditor?.destroy();
           kicadEditor = null;
           liveFrame = null;
+          plot2d?.hand?.setEditor(false);
           plot2d?.setToolMode("pan");
           plot2d?.setGhost(null);
           void startWatch(true);
@@ -1482,7 +1482,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
       fitBtn.addEventListener("click", () => {
         plot2d?.fit();
         solid3d?.fit();
-        capture?.fit();
+        choice3d?.fit();
         scWebEmbed?.fit();
       });
       controlsEl.append(fitBtn);
@@ -1549,7 +1549,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
       const btn = document.createElement("button");
       btn.className = "bp-v-btn";
       kicadLabel(btn, "3d", "SexyRendr");
-      btn.onclick = () => api.openStudio?.(studioBoard(selectedPath, filesInfo.pcb));
+      btn.onclick = () => void openSexy(studioBoard(selectedPath, filesInfo.pcb));
       controlsEl.append(btn);
     }
     // The browser rail omits the desktop's three-pane Split. Our two panes
@@ -1912,6 +1912,10 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     } catch { /* the panel's own answer said it */ }
   }
 
+  // The modes and marks of a phone are a chunk of their own (mark-hand.ts); this is what it asks this page.
+  let handMod: typeof import("./mark-hand") | null = null;
+  const hand = (view: HandView | Plot2DViewer) => handMod!.markHand(view, api, () => ({ page, threadId, selectedMech, selectedPath, filesInfo, activePlotKey, activeKeys, watchGen, plot2d, solid3d }), clearProbe, setBanner);
+
   function clearStage(): void {
     litBy = [];
     activePane?.destroy();
@@ -1929,8 +1933,8 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     filmStop?.();
     filmStop = null;
     filmSlot.replaceChildren();
-    capture?.destroy();
-    capture = null;
+    choice3d?.destroy();
+    choice3d = null;
     solid3d?.destroy();
     solid3d = null;
     scWebEmbed?.destroy();
@@ -1974,7 +1978,9 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
         return out;
       };
       kicadEditor?.destroy();
-      kicadEditor = new Ctor({
+      const phone = phoneHand();
+      const editor: KicadWebEditor = new Ctor({
+        narrow: phone,
         dockMarkup: bar => targetPlot.dockMarkup(bar),
         hub: api.hub,
         getRoot: () => filesInfo.root || "",
@@ -1997,29 +2003,34 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
           openSheet(resolveSheetPath(activeKicadDocPath(), sheetFile));
         },
         onOpen3D: () => {
-          const pcb = studioBoard(selectedPath, filesInfo.pcb);
-          if (api.openStudio && pcb) {
-            api.openStudio(pcb);
-          } else {
-            page = "3d";
-            void startWatch(false);
-          }
+          void openSexy(studioBoard(selectedPath, filesInfo.pcb));
+        },
+        // a phone has no room for tools that do nothing: without a scene it keeps the plain viewer, with its modes
+        onSceneFailed: (why) => {
+          if (!phone || !editor.root.hidden || kicadEditor !== editor) return;
+          editor.destroy(); kicadEditor = null; kicadEditMode = false;
+          if (editAsked) setBanner(why, true);
+          renderHeader();
         },
         onSceneReloaded: (_scene, rawFfi) => {
-          if (!plot2d || !rawFfi || typeof rawFfi !== "object") return;
+          if (gen !== watchGen || plot2d !== targetPlot || kicadEditor !== editor) return;
+          if (editor.root.hidden) { editor.root.hidden = false; targetPlot.setToolMode("select"); }
+          if (!rawFfi || typeof rawFfi !== "object") return;
           const payload = rawFfi as BloodFfiScenePayload;
           if (Array.isArray(payload.primitives) && payload.primitives.length > 0) {
             const frame = decodeBloodFfiSceneFrame(payload, `blood:${docPath}`);
             liveFrame = frame;
             plot2d.setFrame(frame);
             if (netMap) drawNetMap();
-            if (kicadEditor) kicadEditor.root.dataset.live = "1";
+            plot2d.hand?.setEditor(true);
+            editor.root.dataset.live = "1";
             setOverlay("none");
           }
         },
       });
-      stage.appendChild(kicadEditor.root);
-      plot2d.setToolMode("select");
+      kicadEditor = editor;
+      stage.appendChild(editor.root);
+      if (phone) editor.root.hidden = true; else plot2d.setToolMode("select");
       void kicadEditor.loadScene();
     }).catch(e => {
       if (gen === watchGen) setBanner(String(e), true);
@@ -2044,17 +2055,57 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     overflow = false;
   }
 
-  async function startWatch(force: boolean, legacy = false): Promise<void> {
+  /** SexyRendr asked for from another page: the choice, also for a board whose render was cancelled. */
+  async function openSexy(pcb: string): Promise<void> {
+    const gen = watchGen;
+    if (pcb) {
+      const mod = await loadKicadEditorMod().catch(e => String(e));
+      if (gen !== watchGen) return;
+      if (typeof mod === "string") return setBanner(mod, true);
+      mod.chooseSexy(threadId, pcb);
+    }
+    if (api.openStudio && pcb) api.openStudio(pcb);
+    else {
+      page = "3d";
+      void startWatch(false);
+    }
+  }
+
+  /** The choice of 3D renderer over a board's view, where the hub has one. */
+  async function offerStudio(view: HTMLElement, pcb: string, gen: number): Promise<void> {
+    const mod = await loadKicadEditorMod().catch(() => null);
+    if (!mod || gen !== watchGen) return;
+    choice3d = mod.board3d({
+      hub: api.hub, thread: threadId, pcb, view,
+      covered: on => {
+        const said = on && !overlayEl.hidden;
+        if (on) setOverlay("none");
+        renderSolidBar();
+        return said;
+      },
+      again: () => void startWatch(false),
+    });
+  }
+
+  async function startWatch(force: boolean, files?: () => Promise<ViewerFilesReply>): Promise<void> {
     if (!threadId || !page) return;
     const gen = ++watchGen;
     recovering.clear();
     forcedWatch = force;
-    const solidCtor = () => loadSolid3dMod().then(m => m.Solid3DViewer, e => {
-      if (gen === watchGen) setOverlay("error", String(e), true);
+    let solidP: Promise<{ ok: true; Ctor: typeof Solid3DViewer } | { ok: false; err: unknown }> | null = null;
+    const startSolid = () => loadSolid().then(
+      (m) => ({ ok: true as const, Ctor: m.Solid3DViewer }),
+      (err) => ({ ok: false as const, err }),
+    );
+    const solidCtor = async () => {
+      const res = await (solidP ?? startSolid());
+      if (res.ok) return res.Ctor;
+      if (gen === watchGen) setOverlay("error", String(res.err), true);
       return null;
-    });
+    };
     activeKeys.clear();
     heldChunks.clear();
+    heldModel.clear();
     watchPending = false;
     clearPending();
     clearStage();
@@ -2072,7 +2123,21 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
         filesScope = "";
         activePane = mountFilesPane(
           stage,
-          api,
+          {
+            ...api,
+            onPageChange(kind, label, file, path) {
+              if (gen !== watchGen) return;
+              // A tab switch changes the file without starting a new watch.
+              // Keep later header refreshes and reconnects on the active tab.
+              if (path !== selectedPath) {
+                selectedPath = path;
+                filesTarget = path ? { path } : undefined;
+                renderHeader();
+              } else {
+                api.onPageChange?.(kind, label, file, path);
+              }
+            },
+          },
           threadId,
           (kind, relPath) => {
             page = kind;
@@ -2088,26 +2153,38 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
       } else if (page === "review") {
         activePane = mountReviewPane(stage, api, threadId);
       } else if (page === "system") {
-        // read again at each opening: the files may have changed since
-        activePane = mountSystemPane(
-          stage,
-          async () => {
-            const vf = await api.hub.rpc<ViewerFilesReply & { systems?: BoardSystem[] }>("viewer.files", { thread: threadId });
-            return vf?.systems || [];
-          },
-          (rel) => {
-            page = "board";
-            selectedPath = rel;
-            void startWatch(false);
-          }
-        );
+        setOverlay("loading");
+        void loadSystemMod().then(({ mountSystemPane }) => {
+          if (gen !== watchGen) return;
+          setOverlay("none");
+          // read again at each opening: the files may have changed since
+          activePane = mountSystemPane(
+            stage,
+            async () => {
+              const vf = await api.hub.rpc<ViewerFilesReply & { systems?: BoardSystem[] }>("viewer.files", { thread: threadId });
+              return vf?.systems || [];
+            },
+            (rel) => {
+              page = "board";
+              selectedPath = rel;
+              void startWatch(false);
+            },
+            (rel) => {
+              page = "mech";
+              selectedPath = rel;
+              selectedMech = rel;
+              void startWatch(false);
+            }
+          );
+        }, () => {
+          if (gen === watchGen) setOverlay("error", t("viewer.reload.page", "This part of the page did not load. Reload the page to use it."), true);
+        });
       } else if (page === "browser") {
         activePane = mountBrowserPane(stage, api, threadId, header);
       } else if (page === "terminal") {
         setOverlay("loading", "Loading terminal…");
-        const termUrl = "/assets/terminal.js";
-        void import(/* @vite-ignore */ termUrl).then(
-          (mod: { mountTerminalPane?: (s: HTMLElement, a: ViewerHostApi, t: string, l: boolean) => { setTheme(l: boolean): void; destroy(): void } }) => {
+        void loadTerminalChunk().then(
+          (mod) => {
             if (gen !== watchGen) return;
             setOverlay("none");
             if (mod?.mountTerminalPane) {
@@ -2127,16 +2204,39 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
 
     setOverlay("loading", "Loading…");
 
-    // Fetch project viewer metadata once per thread
+    // Start loading solid3d.js before awaiting viewer.files so both travel together.
+    if (page === "3d" || page === "mech" || page === "split") {
+      solidP = startSolid();
+    }
+    // (without it, a phone keeps the plain view until the next opening asks again)
+    const handP = phoneHand() && page !== "split" ? loadHandMod().catch(() => null) : null;
+
+    // Fetch project viewer metadata once per thread. For board and schematic,
+    // viewer.watch does not need filesInfo before starting, so ask for both at once.
     if (!filesInfo.root) {
-      try {
-        const vf = await api.hub.rpc<ViewerFilesReply>("viewer.files", { thread: threadId });
-        if (gen !== watchGen) return;
-        filesInfo = vf || {};
-        renderHeader();
-      } catch {}
+      const reqThread = threadId;
+      if (page === "board" || page === "schematic") {
+        void (files?.() ?? api.hub.rpc<ViewerFilesReply>("viewer.files", { thread: reqThread })).then(
+          (vf) => {
+            if (gen !== watchGen || reqThread !== threadId) return;
+            filesInfo = vf || {};
+            renderHeader();
+            if (page === "schematic") renderSheetStrip();
+            if (kicadEditMode && !kicadEditor && plot2d) mountKicadEditorIfNeeded();
+          },
+          () => { /* board/schematic plot works without filesInfo */ },
+        );
+      } else {
+        try {
+          const vf = await api.hub.rpc<ViewerFilesReply>("viewer.files", { thread: reqThread });
+          if (gen !== watchGen || reqThread !== threadId) return;
+          filesInfo = vf || {};
+          renderHeader();
+        } catch {}
+      }
     }
 
+    handMod = handP && await handP;
     if (gen !== watchGen) return;
     if (page === "gerbers" && filesInfo.hasGerbers === false) {
       setOverlay("empty", "No Gerbers in this project", false);
@@ -2159,6 +2259,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
         },
         onUserMove: () => void pauseFollowOnUserMove(),
         onTraced: syncRays,
+        hand: handMod && hand,
       });
       viewer.setTheme(light);
       return viewer;
@@ -2167,7 +2268,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
       try {
         // an agent's viewer_show (selectedPath) names the file; else the one chosen here (this session, then this browser's last
         // for the thread); the hub's catalog answers with the file it shows: that one if listed, else the project's default
-        if (selectedPath && isSolidCraftCad(selectedPath)) selectedMech = selectedPath;
+        if (selectedPath && isMechFile(selectedPath)) selectedMech = selectedPath;
         const want = selectedMech || keptMech(threadId);
         const ml = await api.hub.rpc<{ parts?: string[]; primary?: string; catalog?: MechCatalog | null }>("mech.list", {
           thread: threadId,
@@ -2178,13 +2279,13 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
         if (mechCat) {
           mechParts = (mechCat.parts || []).map((p) => p.value);
           selectedMech = mechCat.rel || "";
-          if (selectedPath && isSolidCraftCad(selectedPath) && !mechParts.includes(selectedPath)) {
+          if (selectedPath && isMechFile(selectedPath) && !mechParts.includes(selectedPath)) {
             selectedMech = selectedPath;
             mechParts = [selectedPath, ...mechParts];
           }
         } else {
           mechParts = Array.isArray(ml.parts) ? ml.parts : [];
-          if (selectedPath && isSolidCraftCad(selectedPath)) {
+          if (selectedPath && isMechFile(selectedPath)) {
             selectedMech = selectedPath;
             if (!mechParts.includes(selectedPath)) mechParts = [selectedPath, ...mechParts];
           } else if (!selectedMech || !mechParts.includes(selectedMech)) {
@@ -2305,33 +2406,24 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
         drawNetMap();
       }
       const pcb = studioBoard(selectedPath, filesInfo.pcb);
-      // SexyRendr first. Published packages do not carry it, so a hub without it
-      // comes back here with `legacy` and gets the plain 3D board.
-      if (!legacy && !film && filesInfo.sexcrandr && pcb) {
-        const mod = await loadKicadEditorMod().catch(e => {
-          if (gen === watchGen) setOverlay("error", String(e), true);
-          return null;
-        });
-        if (!mod || gen !== watchGen) return;
-        setOverlay("none");
-        capture = mod.studio(model, api.hub, threadId, pcb);
-        capture.start(() => {
-          if (gen === watchGen) void startWatch(force, true);
-        });
-        if (page === "3d") {
-          void api.hub.rpc("viewer.watch", {thread: threadId, kind: ""}).catch(() => {});
-          return;
-        }
-      } else {
-        const SolidCtor = await solidCtor();
-        if (!SolidCtor || gen !== watchGen) return;
-        solid3d = createSolidViewer(SolidCtor, model);
-        renderSolidBar();
-        drawFilm();
+      // a film of how the board warms is played by the regular view
+      if (pcb && filesInfo.sexcrandr && !film) {
+        const box = document.createElement("div");
+        box.className = "bp-board3d";
+        model.append(box);
+        model = document.createElement("div");
+        box.append(model);
+        void offerStudio(model, pcb, gen);
       }
+      const SolidCtor = await solidCtor();
+      if (!SolidCtor || gen !== watchGen) return;
+      solid3d = createSolidViewer(SolidCtor, model);
+      renderSolidBar();
+      if (film) drawFilm();
     } else if (page === "board" || page === "schematic" || page === "gerbers") {
       plot2d = new Plot2DViewer(stage, {
         markupKey: () => activePlotKey,
+        hand: handMod && hand,
         onMarkup: page==="gerbers" ? undefined : payload=>api.hub.rpc("viewer.redline",{thread:threadId,...payload}),
         onPick: (hit) => {
           if (hit && liveFrame && kicadEditor?.hasScene()) {
@@ -2359,16 +2451,16 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
       return;
     }
 
-    const params: Record<string, unknown> = { thread: threadId, places: true }; // equal parts of a 3D model come once (mesh-worker.ts unfold)
+    const params: Record<string, unknown> = { thread: threadId, places: true, patch: true }; // equal parts of a 3D model come once (mesh-worker.ts unfold), a changed one as a patch (byte-patch.ts)
     if (force) params.force = true;
 
     if (page === "mech") {
       params.kind = "3d";
       params.path = selectedMech;
     } else {
-      params.kind = capture ? "board" : page;
-      if (page === "split" && viewerBoard(selectedPath) && !capture) params.board = selectedPath;
-      if (viewerBoard(selectedPath) && (page === "3d" || capture)) params.path = selectedPath;
+      params.kind = page;
+      if (page === "split" && viewerBoard(selectedPath)) params.board = selectedPath;
+      if (viewerBoard(selectedPath) && page === "3d") params.path = selectedPath;
       if (selectedPath && (page === "board" || page === "schematic")) {
         params.path = selectedPath;
       }
@@ -2380,9 +2472,9 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
         const kept = solid3d.keptToken();
         if (kept) params.kept = kept;
       }
-      if ((page === "board" || page === "schematic" || page === "gerbers") && !force && api.hub.hasFeature("keptChunks")) {
-        params.keptChunks = Array.from(chunkCache.keys());
-      }
+      const plainBoard = page === "3d" && !!studioBoard(selectedPath, filesInfo.pcb);
+      const offer = plotOffer(page, plainBoard, force, api.hub.hasFeature("keptChunks"), chunkCache);
+      if (offer) params.keptChunks = offer;
     }
 
     watchPending = true;
@@ -2428,10 +2520,11 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     setOverlay(retryable ? "error" : "empty", none || "Nothing to display", retryable);
   }
 
-  function recoverPlot(key: string, manual = false): void {
+  /** `model`: a patch that did not fit: the model on show stays while the whole one is asked for. */
+  function recoverPlot(key: string, manual = false, model = false): void {
     if (!activeKeys.has(key)) return;
     heldChunks.delete(key);
-    setOverlay("error", t("gpui.c.plot.badref", "Invalid geometry reference. Retry to reload this view."),
+    if (!model) setOverlay("error", t("gpui.c.plot.badref", "Invalid geometry reference. Retry to reload this view."),
       true, false, () => recoverPlot(key, true));
     if (!manual && recovering.has(key)) return;
     recovering.add(key);
@@ -2457,7 +2550,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     if (!isPlotFrame(bytes) && !(bytes.length > 2 && bytes[0] >= 0xa0 && bytes[0] <= 0xb9)) return;
     const decoded = decodeCbor(bytes);
     if (!decoded || typeof decoded !== "object" || Array.isArray(decoded) || decoded instanceof Uint8Array) return;
-    const map = decoded as Record<string, CborValue>;
+    let map = decoded as Record<string, CborValue>;
     if (map.t !== "plot") return;
     if (typeof map.offline === "boolean" && typeof map.link === "string") {
       if (threadId.startsWith(`${map.link}~`)) {
@@ -2497,8 +2590,13 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
       return;
     }
 
+    const frame3d = heldModel.take(bytes, map);
+    if (!frame3d) { recoverPlot(key, false, true); return; }
+    if (frame3d !== bytes) map = decodeCbor(frame3d) as Record<string, CborValue>;
     if (map.mesh instanceof Uint8Array || map.parts) {
+      if (!map.part && !map.parts) recovering.delete(key);
       solid3d?.handleFrame(map);
+      solid3d?.hand?.shown();
       return;
     }
 
@@ -2579,6 +2677,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
     if (page) renderHeader();
   });
   const onKeyDown = (ev: KeyboardEvent): void => {
+    if (isImeEvent(ev)) return;
     if (ev.key === "Escape" && page && !infoEl.hidden) {
       clearProbe();
     }
@@ -2586,7 +2685,9 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
   window.addEventListener("keydown", onKeyDown);
 
   return {
-    open(kind: string, nextThread: string, target?: { path?: string; line?: number }) {
+    open(kind: string, nextThread: string, target?: { path?: string; line?: number; files?: () => Promise<ViewerFilesReply> }) {
+      // the thread opened again, as after each reconnect: the terminal looks after its own line, and anew it would lose the chosen shell and take the focus
+      if (kind === "terminal" && page === kind && nextThread === threadId && activeTerm) return;
       if (nextThread !== threadId) {
         threadId = nextThread;
         if (remoteOffline) {
@@ -2595,8 +2696,8 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
         }
         filesInfo = {};
         sheetHierarchy.resetGenerations();
-        sheetInstance = "";
-        sheetNameHint = "";
+        sheetInstance = undefined;
+        sheetNames = [];
         sheetTreeRoot = "";
         sheetsOpen = false;
         sheetsPop.hidden = true;
@@ -2605,6 +2706,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
         selectedMech = "";
         mechCat = null;
         heldChunks.clear();
+    heldModel.clear();
         followOn = false;
         followPaused = false;
         followSeq = 0;
@@ -2632,8 +2734,8 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
         layerFocus = "";
         layerPresent = 0;
         lastLayers = null;
-        sheetInstance = "";
-        sheetNameHint = "";
+        sheetInstance = undefined;
+        sheetNames = [];
         sheetTreeRoot = "";
         sheetsOpen = false;
         sheetsPop.hidden = true;
@@ -2642,8 +2744,8 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
       // Rule (3): switching pages sends the destination page's viewer.watch directly (no separate stop first).
       const nextPath = target?.path ?? "";
       if (kind === "schematic" && nextPath !== selectedPath) {
-        sheetInstance = "";
-        sheetNameHint = "";
+        sheetInstance = undefined;
+        sheetNames = [];
         sheetTreeRoot = "";
         sheetsOpen = false;
         sheetsPop.hidden = true;
@@ -2652,7 +2754,7 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
       selectedPath = nextPath;
       filesTarget = kind === "files" && target?.path ? { path: target.path, line: target.line } : undefined;
       if (kind === "mech" && selectedPath) selectedMech = selectedPath;
-      void startWatch(false);
+      void startWatch(false, target?.files);
     },
     reconcileHas(has: RailHas) {
       if (page && !pageHasBacking(page, has)) {
@@ -2663,14 +2765,17 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
       if (page) renderHeader();
     },
     showProbe(probe: string) { void showProbe(probe); },
-    showNetMap(map: NetMap | null) { netMap = map; drawNetMap(); },
+    showNetMap(map: NetMap | null) { netMap = map; void withMaps(() => netMap !== null, drawNetMap); },
     lookAt(part: PartPlace) { if (page === "3d" || page === "split") solid3d?.lookAt(part); },
     showHeatFilm(next: HeatFilm | null) {
       film = next;
-      if (!film || (solid3d && (page === "3d" || page === "split"))) { drawFilm(); return; }
-      // the 3D page shows another renderer, or has not drawn yet: it starts again on the one that can show the film
-      if (page === "3d" || page === "split") void startWatch(false, true);
+      void withMaps(() => film !== null, () => {
+        if (!film || (solid3d && !choice3d && (page === "3d" || page === "split"))) { drawFilm(); return; }
+        // the 3D page offers another renderer, or has not drawn yet: it starts again on the one that can show the film
+        if (page === "3d" || page === "split") void startWatch(false);
+      });
     },
+    page: () => page,
     close() {
       watchGen++;
       watchPending = false;
@@ -2688,8 +2793,8 @@ export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
       sheetStripEl.hidden = true;
       sheetsOpen = false;
       sheetsPop.hidden = true;
-      sheetInstance = "";
-      sheetNameHint = "";
+      sheetInstance = undefined;
+      sheetNames = [];
       sheetTreeRoot = "";
       sheetHierarchy.resetGenerations();
       clearPending();

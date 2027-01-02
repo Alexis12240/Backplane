@@ -5,8 +5,18 @@ struct RenderHeader: View {
     let client: DataClient
     let thread, pcb: String
     let supported: Bool
+    /// A tool of the editor bar, not a row of its own; absent where it cannot render
+    var inBar = false
     @State private var open = false
-    var body: some View {
+    var body: some View { if inBar { tool } else { row } }
+    @ViewBuilder private var tool: some View {
+        if supported && !pcb.isEmpty {
+            Button { open = true } label: { DuoEditorTab(tab: "Render", label: Tr.k("sexcrandr.phone.title"), active: false) }
+                .buttonStyle(.plain).accessibilityIdentifier("viewer.sexcrandr")
+                .sheet(isPresented: $open) { RenderSheet(client: client, thread: thread, pcb: pcb) }
+        }
+    }
+    private var row: some View {
         HStack {
             if !supported || pcb.isEmpty {
                 Text(Tr.k(pcb.isEmpty ? "android.viewer.noboard" : "sexcrandr.phone.unavailable"))
@@ -71,6 +81,7 @@ private struct RenderSheet: View {
     @State private var saveFailed = false
     @State private var request = 0
     @State private var revision: String?
+    @State private var changedRevision: String?
     @State private var standins: RenderStandins?
 
     private var name: String { URL(fileURLWithPath: pcb).deletingPathExtension().lastPathComponent + "-" + shot + ".png" }
@@ -159,6 +170,7 @@ private struct RenderSheet: View {
                     state = reply
                     self.revision = ""
                 } else if reply.phase == "changed" {
+                    changedRevision = reply.revision
                     request += 1
                     return
                 }
@@ -167,7 +179,8 @@ private struct RenderSheet: View {
     }
 
     private func update() async {
-        let previous = revision
+        let previous = revision, attempted = changedRevision
+        changedRevision = nil
         revision = nil
         var job: String?
         let params = ["thread":thread, "pcb":pcb]
@@ -175,7 +188,7 @@ private struct RenderSheet: View {
             if previous != nil && !Task.isCancelled && state.phase != "done" {
                 result = nil
                 standins = nil
-                if state.phase != "unavailable" { revision = previous }
+                if let previous { revision = state.watchAfterFailure(previous: previous, attempted: attempted) }
             }
             if let job {
                 Task { _ = try? await client.call("sexcrandr.pane", ["thread": thread, "action":"cancel", "job":job], as: RenderState.self) }

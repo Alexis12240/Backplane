@@ -29,7 +29,7 @@ fn remote_task_title_key(tool: &str, args: &Value) -> (&'static str, Vec<(String
 /// The tools that take a thread, and so may name one elsewhere
 const ON_THREAD: &[&str] = &["thread_send", "thread_read", "thread_wait", "thread_interrupt", "thread_update", "thread_settle"];
 /// The tools that need the file they name on this machine
-const LOCAL_THINGS: &[&str] = &["kicad_code", "kicad_ipc", "kicad_edit", "kicad_sim", "kicad_copper", "kicad_heat", "kicad_ipc_status", "kicad_select", "kicad_bring_back", "kicad_export10", "altium_status", "altium_script", "altium_write", "viewer_show", "viewer_render"];
+const LOCAL_THINGS: &[&str] = &["kicad_code", "kicad_ipc", "kicad_edit", "kicad_sim", "kicad_copper", "kicad_heat", "kicad_ipc_status", "kicad_select", "kicad_bring_back", "kicad_export10", "altium_status", "altium_script", "altium_write", "viewer_show", "viewer_render", "mech_tab"];
 /// SolidCraft's tools (agents/solidcad.rs) work on the project's files and the SolidCraft open on this machine: local like KiCad's.
 fn local_thing(name: &str) -> bool { LOCAL_THINGS.contains(&name) || name.starts_with(super::solidcad::harness::PREFIX) }
 /// The tools that take a `machine`
@@ -83,6 +83,9 @@ impl Agents {
         if let Err(denial) = crate::enterprise::policy::check_capability(&self.hub.cfg.home, crate::enterprise::policy::Capability::MachinesRemoteFar) {
             return Some(fail(&denial.message));
         }
+        if tool == "thread_launch" && a.get("read_only").and_then(Value::as_bool) == Some(true) {
+            return Some(fail("read_only is only supported for local thread_launch and delegate_task; remote machines do not guarantee pinned review mode"));
+        }
         let args = localized(&link, a);
         if name == "thread_wait" { return Some(self.far_wait(&link, thread, &args).await) }
         // a message to a thread there: one id for every try, so a send whose answer was lost and goes again is taken once
@@ -131,7 +134,7 @@ impl Agents {
                     digest,
                     Some(crate::bots::action::ActionMachineRef {
                         mid: link.clone(),
-                        name: machine_name,
+                        name: machine_name.clone(),
                     }),
                     start_ms,
                 )
@@ -187,17 +190,61 @@ impl Agents {
             }
         }
         Some(match call_res {
-            Ok((ok, body)) => (ok, prefixed(&link, body)),
+            Ok((ok, body)) => {
+                let out = prefixed(&link, body);
+                if ok && name == "thread_launch" {
+                    let remote_tid = sv(&out, "threadId").to_string();
+                    if !remote_tid.is_empty() {
+                        let remote_title = sv(&out, "title").to_string();
+                        let raw_proj = sv(&out, "project");
+                        let remote_proj_id = if !raw_proj.is_empty() {
+                            if far::is(raw_proj) { raw_proj.to_string() } else { far::id(&link, raw_proj) }
+                        } else {
+                            let asked = sv(a, "project");
+                            if asked.is_empty() || far::is(asked) { asked.to_string() } else { far::id(&link, asked) }
+                        };
+                        let remote_proj_name = {
+                            let pn = sv(&out, "projectName");
+                            if !pn.is_empty() {
+                                pn.to_string()
+                            } else {
+                                let asked = sv(a, "project");
+                                let pid = remote_proj_id.clone();
+                                self.hub.mirrors().shown(|far| {
+                                    far.iter()
+                                        .find_map(|(_, st)| {
+                                            st.projects.get(&pid)
+                                                .or_else(|| st.projects.get(asked))
+                                                .map(|p| p.title.clone())
+                                        })
+                                        .unwrap_or_default()
+                                })
+                            }
+                        };
+                        self.record_launched_link(
+                            thread,
+                            &remote_tid,
+                            &remote_title,
+                            &remote_proj_id,
+                            &remote_proj_name,
+                            &machine_name,
+                            now_s(),
+                        )
+                        .await;
+                    }
+                }
+                (ok, out)
+            }
             // that machine cannot be reached now: the message waits here (net/farsend.rs) and goes, cutting into whatever runs there, the moment it is back
             Err(e) if name == "thread_send" && e == "that machine is away" && crate::net::farsend::global().is_some() => {
                 let out = crate::net::farsend::global().unwrap(); let id = args["_msg"].as_str().unwrap_or("").to_string();
-                out.hold_m(sv(a, "threadId"), &link, "mcp.call", &id, json!({"tool": "thread_send", "from": thread, "args": args}), crate::net::farsend::now_ms());
+                if let Err(why) = out.hold_m(sv(a, "threadId"), &link, "mcp.call", &id, json!({"tool": "thread_send", "from": thread, "args": args}), crate::net::farsend::now_ms()) { return Some(fail(why)) }
                 (true, json!({"threadId": sv(a, "threadId"), "state": "held", "note": format!("{e}: it waits here and is delivered, as an interrupt of whatever runs there, when that machine is back")}))
             }
             // a launch on a machine that is away (the desktop asleep): held the same way, started there when it is back; its reports come to the launcher as any launch's do
             Err(e) if name == "thread_launch" && e == "that machine is away" && crate::net::farsend::global().is_some() => {
                 let out = crate::net::farsend::global().unwrap(); let id = args["_launch"].as_str().unwrap_or("").to_string();
-                out.hold_m(thread, &link, "mcp.call", &id, json!({"tool": "thread_launch", "from": thread, "args": args}), crate::net::farsend::now_ms());
+                if let Err(why) = out.hold_m(thread, &link, "mcp.call", &id, json!({"tool": "thread_launch", "from": thread, "args": args}), crate::net::farsend::now_ms()) { return Some(fail(why)) }
                 (true, json!({"state": "queued", "machine": sv(a, "machine"), "note": format!("{e}: the launch waits here and starts there when that machine is back. Its reports come to you as messages then; end your turn rather than wait.")}))
             }
             Err(e) => fail(&e),
@@ -357,7 +404,7 @@ impl Agents {
                 // that machine is away: the report waits in the far outbox (net/farsend.rs) and goes when it is back, cutting into the launcher's turn there
                 Err(e) if e != "that machine is away" => eprintln!("agents: report to {to} could not be sent: {e}"),
                 Err(e) => match crate::net::farsend::global() {
-                    Some(out) => out.hold_m(&to, &link, "mcp.call", &hub_id("fr", now_s(), ag.seq_n()), json!({"tool": "launch_report", "from": thread, "args": args}), crate::net::farsend::now_ms()),
+                    Some(out) => if let Err(why) = out.hold_m(&to, &link, "mcp.call", &hub_id("fr", now_s(), ag.seq_n()), json!({"tool": "launch_report", "from": thread, "args": args}), crate::net::farsend::now_ms()) { eprintln!("agents: report to {to} could not be saved: {why}") },
                     None => eprintln!("agents: report to {to} could not be sent: {e}"),
                 },
             }

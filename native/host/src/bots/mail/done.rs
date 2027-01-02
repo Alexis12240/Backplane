@@ -5,7 +5,7 @@
 //! Workers' own subthreads (escalate.rs `worker_owned`), empty turns, threads still monitoring/asking/rate-limited, bare tallies and no-change
 //! recurring-lead chatter are suppressed deterministically.
 //! Progress (a thread's message mid-turn) and asks keep their own paths. No message text or address is logged here.
-use super::{escalate::private_told_key, route::{jshow, ref_uri, take_chars, Ctx, Step}, Body};
+use super::{brief, escalate::private_told_key, route::{jshow, ref_uri, take_chars, Ctx, Step}, Body};
 use crate::bots::rpc::{now_s, Bots};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -88,7 +88,7 @@ pub struct InstantCard {
     pub kind: &'static str,
     /// Structured ref key: `"pr:owner/repo#N"`, `"commit:owner/repo@sha"`, `"release:owner/repo@tag"`, or `"thread:<id>"`
     pub ref_key: String,
-    /// Crisp 1-3 line markdown push card text (headline, concise details, optional `Next:` line, plus any trailing report-cap warning)
+    /// The card's Markdown: a headline, the report's first whole blocks (brief.rs), where the rest is, a `Next:` line, and any report-cap warning
     pub text: String,
     /// Whether launch reports were suspended at the loop cap on this turn.
     pub report_stopped: bool,
@@ -150,7 +150,7 @@ fn extract_explicit_next(reply: &str) -> Option<(usize, String)> {
         let Some(rest) = s[n..].trim_start_matches(['*', '_']).strip_prefix(':') else { continue };
         let rest = rest.trim_start_matches(['*', '_']).trim();
         if !rest.is_empty() {
-            return Some((idx, take_chars(rest, 240)));
+            return Some((idx, brief::sentences(rest, 300).0));
         }
     }
     None
@@ -185,8 +185,9 @@ pub(super) fn extract_github_refs(reply: &str) -> (Option<String>, Option<String
     (rel, pr, commit)
 }
 
-fn substantive_lines(reply: &str, skip_line: Option<usize>) -> Vec<String> {
-    let mut out: Vec<String> = vec![];
+/// The first lines of a reply that say something, without their marks, and which lines they are
+fn substantive_lines(reply: &str, skip_line: Option<usize>) -> Vec<(usize, String)> {
+    let mut out: Vec<(usize, String)> = vec![];
     let mut fence = false;
     for (idx, raw) in reply.lines().enumerate() {
         let trimmed = raw.trim();
@@ -196,7 +197,7 @@ fn substantive_lines(reply: &str, skip_line: Option<usize>) -> Vec<String> {
         let clean = clean.trim();
         if clean.is_empty() { continue }
         if out.is_empty() && is_filler_line(clean) { continue }
-        out.push(clean.to_string());
+        out.push((idx, clean.to_string()));
         if out.len() >= 4 { break }
     }
     out
@@ -286,7 +287,7 @@ fn synthesize_inner(
         if thread_status == "limit" && !report_stopped { return None }
         let head = if title.is_empty() { format!("Thread `{thread}` failed") } else { format!("**{title}** failed") };
         let detail = if !error.trim().is_empty() { error.trim() } else { reply.trim() };
-        let body = first_lines(detail, 2, 260);
+        let body = brief::told(thread, detail, brief::SHORT);
         let mut text = if body.is_empty() { head } else { format!("{head}\n{body}") };
         if let Some(warn) = loop_warn {
             text.push_str("\n\n");
@@ -298,7 +299,7 @@ fn synthesize_inner(
     if state == "interrupted" {
         let warn = loop_warn?;
         let head = if title.is_empty() { format!("Thread `{thread}` was interrupted") } else { format!("**{title}** was interrupted") };
-        let body = first_lines(reply.trim(), 2, 260);
+        let body = brief::told(thread, reply, brief::SHORT);
         let text = if body.is_empty() { format!("{head}\n\n{warn}") } else { format!("{head}\n{body}\n\n{warn}") };
         return Some(InstantCard { kind: "needs_you", ref_key: format!("thread:{thread}"), text, report_stopped: true });
     }
@@ -344,7 +345,8 @@ fn synthesize_inner(
     } else {
         crate::present::home::next(reply)
     };
-    let lines = substantive_lines(reply, next_idx);
+    let found = substantive_lines(reply, next_idx);
+    let lines: Vec<String> = found.iter().map(|(_, l)| l.clone()).collect();
     let low = reply.to_lowercase().replace(['\u{2019}', '\u{2018}'], "'");
     let low_lead = lines.iter().take(2).cloned().collect::<Vec<_>>().join(" ").to_lowercase().replace(['\u{2019}', '\u{2018}'], "'");
     let (rel_ref, pr_ref, commit_ref) = extract_github_refs(reply);
@@ -369,20 +371,21 @@ fn synthesize_inner(
     }
 
     let next_norm = next.trim().to_ascii_lowercase();
-    let mut body_parts: Vec<String> = lines.iter().skip(1).take(2)
-        .filter(|l| next_norm.is_empty() || l.trim().to_ascii_lowercase() != next_norm)
-        .cloned()
-        .collect();
-    let mut body = body_parts.drain(..).collect::<Vec<_>>().join("\n");
-    if body.chars().count() > 260 {
-        body = format!("{}…", take_chars(&body, 259));
-    }
+    // what follows the headline, whole blocks of it: a line that leads to a list is not told without it
+    let after = found.first().map_or(0, |(i, _)| i + 1);
+    let rest: Vec<&str> = reply.lines().enumerate().skip(after)
+        .filter(|(i, l)| Some(*i) != next_idx && (next_norm.is_empty() || strip_md_prefix(l).trim().to_ascii_lowercase() != next_norm))
+        .map(|(_, l)| l).collect();
+    let b = brief::brief(&rest, brief::BODY);
+    if brief::ends_in_colon(&headline) && b.text.is_empty() { headline.push_str(" see the report."); }
+    let mut body = b.text;
+    let cut = b.cut || headline.ends_with(" see the report.");
 
     let checks = crate::present::home::checks(reply);
     let combined = format!("{headline}\n{body}");
     if !checks.is_empty() && !card_mentions_checks(&combined) {
         let tag = if checks == "passed" { "Checks passed." } else { "Checks failed." };
-        if body.is_empty() { body = tag.into(); } else { body.push('\n'); body.push_str(tag); }
+        if body.is_empty() { body = tag.into(); } else { body.push_str("\n\n"); body.push_str(tag); } // (a line of its own, not the last bullet's)
     }
 
     let mut text = headline.clone();
@@ -390,8 +393,9 @@ fn synthesize_inner(
         text.push('\n');
         text.push_str(&body);
     }
+    if cut { text.push_str("\n\n"); text.push_str(&brief::more(thread, &b.left)); }
     if !next.is_empty() && headline.trim().to_ascii_lowercase() != next_norm {
-        text.push_str("\nNext: ");
+        text.push_str(if text.contains('\n') { "\n\nNext: " } else { "\nNext: " });
         text.push_str(next.trim());
     }
     if let Some(warn) = loop_warn {
@@ -442,7 +446,7 @@ pub fn facts(reply: &str) -> String {
 pub fn fallback_text(title: &str, reply: &str, thread: &str) -> String {
     let title = if title.trim().is_empty() { thread } else { title.trim() };
     let link = ref_uri("thread", thread);
-    let preview = first_lines(reply, 4, 420);
+    let preview = brief::told(thread, reply, brief::SHORT);
     let facts = facts(reply);
     let mut out = format!("Finished: {title} ({link})");
     if !preview.is_empty() { out.push('\n'); out.push_str(&preview); }
@@ -1145,13 +1149,18 @@ impl Bots {
     pub async fn done_tick_at(self: &Arc<Self>, now: u64) {
         if crate::copy::on() { return }
         // Cheap pre-check outside `bots.world` using an O(1) `DiskMap` Arc clone so idle minutes
-        // skip `decide_at()` / `facts_from()` / `model.read()` completely.
-        let (ub, settings) = {
+        // skip `decide_at()` / `facts_from()` / `model.read()` completely, with zero DiskMap preads under `bots.world`.
+        let (live_bot_threads, settings) = {
             let w = self.world_read().await;
-            let ub = w.uber_bot();
-            if ub.is_empty() { return }
-            (ub, w.settings.clone())
+            let bots: std::collections::HashMap<String, String> = w.bots.values()
+                .filter(|b| !b.deleted)
+                .map(|b| (b.id.clone(), b.thread.clone()))
+                .collect();
+            (bots, w.settings.clone())
         };
+        let (ub, _) = super::run::resolve_uber_off_lock(&settings, &live_bot_threads);
+        if ub.is_empty() { return }
+        let ub_thread = live_bot_threads.get(&ub).cloned().unwrap_or_default();
         let done_due_at: u64 = settings.get(&due_key(&ub)).and_then(|v| v.parse().ok()).unwrap_or(0);
         let done_due = done_due_at > 0 && now >= done_due_at;
         let tell_due_at: u64 = settings.get(&super::gate::due_key(&ub)).and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -1238,9 +1247,24 @@ impl Bots {
         let expired_threads: Vec<(String, bool)> = if expired_ids.is_empty() {
             vec![]
         } else {
+            // Check private_is + triage_thread match off-lock so zero DiskMap preads happen under `bots.world`.
+            let pre_internal: Vec<(String, bool)> = expired_ids.into_iter().map(|th| {
+                let is_priv = th.strip_prefix("mailcoord-")
+                    .and_then(|r| r.strip_prefix(ub.as_str()))
+                    .is_some_and(|r| r.starts_with('-'))
+                    && settings.get(&format!("mail.private.owner.{th}")).as_deref() == Some(ub.as_str());
+                let is_triage_th = !ub_thread.is_empty() && ub_thread == th;
+                (th, is_priv || is_triage_th)
+            }).collect();
             let w = self.world_read().await;
-            expired_ids.into_iter().map(|th| {
-                let internal = w.private_is(&th) || w.mail.run_of(&th).is_some() || w.chat_is(&th);
+            let origins = w.ub.settings.get(&format!("uber.origins.{}", w.uid())).cloned().unwrap_or_default();
+            pre_internal.into_iter().map(|(th, already)| {
+                let is_far_chat = th.contains('~') && origins.split(' ').any(|m| {
+                    if m.is_empty() { return false }
+                    let (l, t) = (w.ub_link(m), w.bound_thread(m));
+                    !l.is_empty() && !t.is_empty() && format!("{l}~{t}") == th
+                });
+                let internal = already || w.mail.run_of(&th).is_some() || is_far_chat;
                 (th, internal)
             }).collect()
         };
@@ -1266,16 +1290,30 @@ impl Bots {
     /// Arm `done_timer` for the earliest pending batch, fallback, or tell deadline.
     pub(crate) async fn arm_done_timer(self: &Arc<Self>) {
         if crate::copy::on() { return }
-        let (ub, live_private, settings) = {
+        let (live_bot_threads, live_mailcoord, settings) = {
             let w = self.world_read().await;
-            let ub = w.uber_bot();
-            if ub.is_empty() { return }
-            let live_private: Vec<String> = w.mail.live_runs()
-                .filter(|r| r.bot == ub && w.private_is(&r.thread))
-                .map(|r| r.thread.clone())
+            let bots: std::collections::HashMap<String, String> = w.bots.values()
+                .filter(|b| !b.deleted)
+                .map(|b| (b.id.clone(), b.thread.clone()))
                 .collect();
-            (ub, live_private, w.settings.clone())
+            let live_mailcoord: Vec<(String, String)> = w.mail.live_runs()
+                .filter(|r| r.thread.starts_with("mailcoord-"))
+                .map(|r| (r.bot.clone(), r.thread.clone()))
+                .collect();
+            (bots, live_mailcoord, w.settings.clone())
         };
+        let (ub, _) = super::run::resolve_uber_off_lock(&settings, &live_bot_threads);
+        if ub.is_empty() { return }
+        let live_private: Vec<String> = live_mailcoord.into_iter()
+            .filter(|(bot, th)| {
+                bot == &ub
+                    && th.strip_prefix("mailcoord-")
+                        .and_then(|r| r.strip_prefix(ub.as_str()))
+                        .is_some_and(|r| r.starts_with('-'))
+                    && settings.get(&format!("mail.private.owner.{th}")).as_deref() == Some(ub.as_str())
+            })
+            .map(|(_, th)| th)
+            .collect();
         let due = next_deadline_from(&ub, &live_private, &settings);
         self.done_timer(due);
     }

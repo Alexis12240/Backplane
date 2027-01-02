@@ -156,14 +156,20 @@ pub fn mcp_config(url: &str) -> String { format!("{{\"mcpServers\":{{\"backplane
 /// Agent.key: what a process was started with; a turn asking for another restarts it.
 pub fn agent_key(model: &str, runtime: &str, interaction: &str, think: bool) -> String { format!("{model}|{runtime}|{interaction}{}", if think { "|think" } else { "" }) }
 
-use crate::plat::time::local_tm;
+use crate::settings::zone::local_tm;
 /// Rec.cut: "Backplane restarted at 06:04 during this turn." in the person's zone.
 pub fn clock(zone: &str, at: u64) -> String { let tm = local_tm(zone, at); format!("{:02}:{:02}", tm.tm_hour, tm.tm_min) }
-/// A coming time for the timeline: "15:40" today, "Nov 8 15:40" on another day.
+/// A coming or past time for the timeline: "15:40" today, "Nov 8 15:40" on another day of the same year,
+/// and "Nov 8 2027 15:40" when the year differs from `now` in `zone`.
 pub fn when(zone: &str, at: u64, now: u64) -> String {
     let (a, n) = (local_tm(zone, at), local_tm(zone, now));
     if (a.tm_year, a.tm_yday) == (n.tm_year, n.tm_yday) { return format!("{:02}:{:02}", a.tm_hour, a.tm_min) }
-    format!("{} {} {:02}:{:02}", ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][a.tm_mon.clamp(0, 11) as usize], a.tm_mday, a.tm_hour, a.tm_min)
+    let mon = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][a.tm_mon.clamp(0, 11) as usize];
+    if a.tm_year != n.tm_year {
+        format!("{mon} {} {} {:02}:{:02}", a.tm_mday, a.tm_year + 1900, a.tm_hour, a.tm_min)
+    } else {
+        format!("{mon} {} {:02}:{:02}", a.tm_mday, a.tm_hour, a.tm_min)
+    }
 }
 pub fn restart_cut(zone: &str, at: u64) -> String { format!("Backplane restarted at {} during this turn.", clock(zone, at)) }
 /// A thread at rest whose agent's background work a restart stopped (agents/mod.rs `recover`).
@@ -177,6 +183,7 @@ pub fn requests_lost(what: &[String]) -> String {
 /// Rec.quote / Rec.unanswered: what went unanswered when the hub restarted.
 pub fn rec_quote(x: &str) -> String { let l = x.split('\n').next().unwrap_or("").trim(); if l.is_empty() { String::new() } else { format!(": \u{201C}{l}\u{201D}") } }
 pub fn unanswered(kind: &str, tool: &str, detail: &str) -> String {
+    if tool == crate::settings::proposal::TOOL { return " Its suggested settings were not answered; none was applied.".into() }
     match kind { "input" => format!(" Its question was not answered{}", rec_quote(detail)), "approval" => format!(" Its request to use {tool} was not answered{}", rec_quote(detail)), "plan" => " Its plan was not answered.".into(), _ => " Its request was not answered.".into() }
 }
 /// Exit.why: a SIGKILL (137) is most likely the kernel taking the process for memory; a SIGTERM (143) is the computer shutting down or logging
@@ -415,6 +422,16 @@ mod tests {
         assert_eq!(a, vec!["-p".to_string(), "--append-system-prompt-file".into(), f.to_string_lossy().into_owned(), "--model".into(), "m".into()]);
         assert_eq!(std::fs::read_to_string(&f).unwrap(), long, "the whole prompt, newlines and all");
         let mut b: Vec<String> = vec!["-p".into()]; prompt_to_file(&mut b, &f).unwrap(); assert_eq!(b, vec!["-p".to_string()], "no prompt, nothing changes");
+    }
+    #[test] fn when_shows_year_only_when_different_in_viewers_zone() {
+        // 2026-12-31 23:30 EST == 2027-01-01 04:30 UTC
+        let now_ny_2026 = 1_798_777_800u64;
+        let dec30_2026 = 1_798_657_500u64; // 2026-12-30 14:05 EST / 19:05 UTC
+        let jan01_2027 = 1_798_781_400u64; // 2027-01-01 00:30 EST / 05:30 UTC
+        assert_eq!(when("America/New_York", dec30_2026, now_ny_2026), "Dec 30 14:05");
+        assert_eq!(when("America/New_York", jan01_2027, now_ny_2026), "Jan 1 2027 00:30");
+        assert_eq!(when("", dec30_2026, now_ny_2026), "Dec 30 2026 19:05");
+        assert_eq!(when("", jan01_2027, now_ny_2026), "05:30");
     }
 }
 

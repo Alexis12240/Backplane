@@ -16,7 +16,7 @@ pub fn fingerprint(root: &Path) -> String {
     let mut h = Sha256::new(); add_files(&mut h, root, &design_files(root));
     for p in rule_files(root) {
         if p.ends_with(b".kicad_dru") { add_files(&mut h, root, &[p]); continue }
-        let Ok(b) = std::fs::read(root.join(crate::plat::fs::name_from(&p[2..]))) else { continue };
+        let Ok(b) = crate::plat::read_file(root.join(crate::plat::fs::name_from(&p[2..]))) else { continue };
         h.update(&p); h.update(b"\n"); h.update(rules_of(&b));
     }
     format!("{REVIEW_PRINT}{}", &hex::encode(h.finalize())[..32])
@@ -28,7 +28,7 @@ fn add_files(h: &mut Sha256, root: &Path, files: &[Vec<u8>]) {
     let mut buf = vec![0u8; 1 << 16];
     for p in files {
         h.update(p); h.update(b"\n");
-        if let Ok(mut f) = std::fs::File::open(root.join(crate::plat::fs::name_from(&p[2..]))) { while let Ok(n) = f.read(&mut buf) { if n == 0 { break } h.update(&buf[..n]) } }
+        if let Ok(mut f) = crate::plat::open_file(root.join(crate::plat::fs::name_from(&p[2..]))) { while let Ok(n) = f.read(&mut buf) { if n == 0 { break } h.update(&buf[..n]) } }
     }
 }
 /// The design's files ("./name" bytes), in name order.
@@ -150,7 +150,10 @@ pub fn ask_value(choice: &str) -> &str { choice.strip_suffix(LAST_MARK).map_or(c
 // ---- what a quote says ----
 
 /// Order.payable: worked out and nothing to fix.
-pub fn payable(q: &Value) -> bool { sv(q, "status") == "ready" && q["quote"]["problems"].as_array().map_or(true, Vec::is_empty) && !unavailable(q) }
+pub fn payable(q: &Value) -> bool { sv(q, "status") == "ready" && q["quote"]["problems"].as_array().map_or(true, Vec::is_empty) && !unavailable(q) && stock_choices(q).is_empty() }
+/// What the person may choose from when the fab has too few of a part ({id, label, total, lead_days}): empty for a quote that waits on no choice.
+pub fn stock_choices(q: &Value) -> Vec<&Value> { q["quote"]["choices"].as_array().into_iter().flatten().filter(|c| !sv(c, "id").is_empty() && !sv(c, "label").trim().is_empty() && !sv(c, "label").contains('\n')).collect() }
+const CHOOSING_NOTE: &str = "The fab has too few of a part. Backplane posted what is short and asks the person how to go on (their choices are buttons in this thread, each with its price and days). Nothing can be paid yet. Do not ask the same question yourself or repeat the table: say in one line that their choice is needed and end your turn. The quote with its Buy now link is posted once they choose. If they answer in their own words instead (another number to assemble, say), change the manifest to that and call order_quote again.";
 /// Order.unavailable: parts the order server could not price right now (its distributor lookups were out of reach). Not a fault of the board: ask again later.
 pub fn unavailable(q: &Value) -> bool { q["quote"]["unavailable"].as_array().is_some_and(|a| !a.is_empty()) }
 pub const UNAVAILABLE_LINE: &str = "Can't be priced right now — ask again later";
@@ -235,7 +238,7 @@ pub fn plain(md: &str) -> String {
 pub fn said(q: &Value) -> Value {
     let failed = sv(q, "status") == "failed";
     let why = format!("The quote could not be worked out: {}. Nothing was posted with a Buy now link; say so in a line and offer to make a new quote.", sv(q, "error").trim_end_matches('.'));
-    let note = if failed { why.as_str() } else if unavailable(q) && sv(q, "status") == "ready" { "Backplane posted the quote with NO Buy now link because the order server could not price some parts right now (sourcing is unavailable). Nothing is wrong with the board or the parts: do NOT say they cannot be bought or ask for a change. Tell the person the parts can't be priced right now, to ask again later, and make a new quote when they do." } else if sv(q, "status") == "expired" { "The quote has expired (the server keeps a quote for a few days). Make a new quote if the person still wants it." } else if pending(q) { STATUS_SENT } else if payable(q) { "Backplane posted the quote with its Buy now link in this thread; do not repeat its table." }
+    let note = if failed { why.as_str() } else if unavailable(q) && sv(q, "status") == "ready" { "Backplane posted the quote with NO Buy now link because the order server could not price some parts right now (sourcing is unavailable). Nothing is wrong with the board or the parts: do NOT say they cannot be bought or ask for a change. Tell the person the parts can't be priced right now, to ask again later, and make a new quote when they do." } else if sv(q, "status") == "expired" { "The quote has expired (the server keeps a quote for a few days). Make a new quote if the person still wants it." } else if pending(q) { STATUS_SENT } else if sv(q, "status") == "ready" && !stock_choices(q).is_empty() { CHOOSING_NOTE } else if payable(q) { "Backplane posted the quote with its Buy now link in this thread; do not repeat its table." }
         else { "Backplane posted the quote in this thread with NO Buy now link: it cannot be paid until its problems are fixed. Do not say a link is there. Tell the person each problem in plain words and what fixes it (for a destination that cannot be priced, ask for another country), then make a new quote." };
     let or = |v: &Value, d: Value| if v.is_null() { d } else { v.clone() };
     json!({"status":sv(q, "status"),"total":q["quote"]["total"],"lead_days":q["quote"]["lead_days"],"problems":or(&q["quote"]["problems"], json!([])),"unavailable":or(&q["quote"]["unavailable"], json!([])),"warnings":or(&q["quote"]["warnings"], json!([])),"order":q["order"],"note":note})
@@ -389,6 +392,10 @@ pub fn specs_of(m: &Value, sides: &dyn Fn(&Value) -> String) -> Value {
         row("Surface finish", { let f = o["finish"].as_str().unwrap_or(if pcb { FINISH_DEFAULT } else { "" }); let w = finish_words(f); if w.is_empty() { f.to_string() } else { w.to_string() } });
         row("Copper weight", { let c = or("copper_oz", "1"); if c.is_empty() { c } else { format!("{c} oz") } });
         if o["panelized"].as_bool() == Some(true) { row("Delivery format", "Panelized".into()) }
+        match o["via_fill"].as_str() { Some("plugged") => row("Vias", "Plugged".into()), Some("epoxy_filled") => row("Vias", "Epoxy filled and capped".into()), _ => {} }
+        if pcb { let z = num(&o["impedance"]); if !z.is_empty() { let t = num(&o["impedance_tolerance_pct"]); row("Impedance control", format!("{z} Ω ±{}%", if t.is_empty() { "10".into() } else { t })) } }
+        // the stackup by its build, without the fab's name in front: "XX04161H-7628" is "04161H-7628"
+        if pcb { row("Stackup", o["stackup"].as_str().unwrap_or("").trim_start_matches(|c: char| c.is_ascii_alphabetic()).to_string()) }
         row("Quantity", { let q = num(&p["qty"]); if q.is_empty() { "1".into() } else { q } });
         let asm = num(&p["assemble"]); let asm = if asm.is_empty() { "0".to_string() } else { asm };
         if asm == "0" { row("Assembled", "No".into()) } else { row("Assembled", asm); row("Assembly sides", sides(p)) }

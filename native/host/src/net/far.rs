@@ -54,12 +54,12 @@ use K::*;
 /// Every variant `change` renames; the test below checks each field against codec's wire names.
 /// Requests to a thing elsewhere: only these may go to a linked machine (thread.delete is not one: law far_no_delete).
 pub const METHODS: &[&str] = &["turn.start", "turn.interrupt", "ask.answer", "queue.move", "queue.remove", "queue.resume", "queue.steer", "queue.edit",
-    "thread.settle", "thread.unsettle", "thread.back", "thread.rename", "thread.btw", "thread.modes", "thread.planonce", "thread.provider", "thread.effort", "thread.speed", "thread.context", "thread.context.mcp", "sandbox.thread", "bots.space", "bots.routine_run",
+    "thread.settle", "thread.unsettle", "thread.back", "thread.rename", "thread.btw", "thread.modes", "thread.planonce", "thread.provider", "thread.effort", "thread.speed", "thread.review", "thread.context", "thread.context.mcp", "sandbox.thread", "bots.space", "bots.routine_run",
     "thread.create", "thread.fork", "thread.archive", "thread.unarchive", "thread.pin", "thread.unpin",
     "project.add", "project.new", "project.remove", "fs.list", "fs.mkdir", "fs.find", "thread.detach", "todos.edit", "viewer.state", "boards.list",
     // never `kicad.open` (the viewer's "Open the KiCad app instead" opens a synced mirror in local KiCad via kicad/remote.rs::open_for_thread, #2378)
     // the viewers of a thread whose project is there: its Diff and its Files (listing, and a file's bytes to show here)
-    "git.diff", "files.dir", "files.get", "viewer.documents", "file.piece",
+    "git.diff", "files.dir", "files.get", "viewer.documents", "file.piece", "files.resolve", "files.messageImage",
     // its side explorer's badges and edits (load, guarded save, trash, duplicate, new file, rename): done on that machine, to its files;
     // never `files.reveal` (a file there has no window here)
     "files.op", "files.git",
@@ -131,6 +131,13 @@ fn table(variant: &str) -> Option<&'static [(&'static str, K)]> {
 /// The thread whose predicted next prompt this sets (present/suggest.rs): the person's other machines offer it in their boxes too.
 pub(super) fn suggest_thread(c: &Value) -> Option<&str> { c["value"].as_str()?; c["key"].as_str()?.strip_prefix("suggest.").filter(|t| !t.is_empty() && !is(t)) }
 
+/// The thread whose review mode (`review.ro.<thread>`) this sets: mirrored so remote review bars can be seen and toggled.
+pub(super) fn review_thread(c: &Value) -> Option<&str> {
+    let v = c["value"].as_str()?;
+    if !matches!(v, "" | "0" | "1" | "pin") { return None }
+    c["key"].as_str()?.strip_prefix("review.ro.").filter(|t| !t.is_empty() && !is(t))
+}
+
 /// The other setting a mirror needs is an ask's transient checkbox state.
 /// Accept only the index list written by sel_flip, including an empty selection.
 pub(super) fn selection_ask(c: &Value) -> Option<&str> {
@@ -141,11 +148,44 @@ pub(super) fn selection_ask(c: &Value) -> Option<&str> {
     Some(ask)
 }
 
+/// The thread whose kicked-off thread links this sets (present/launched.rs): mirrors show the same pills.
+pub(super) fn launched_msg_thread(c: &Value) -> Option<&str> {
+    c["value"].as_str()?;
+    let (th, msg) = c["key"].as_str()?.strip_prefix("launched.msg.")?.split_once('/')?;
+    (!th.is_empty() && !msg.is_empty() && !is(th)).then_some(th)
+}
+
+fn rewrite_launched_value(l: &str, raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Some(String::new());
+    }
+    let mut arr = serde_json::from_str::<Vec<Value>>(raw).ok()?;
+    for item in &mut arr {
+        let Some(o) = item.as_object_mut() else { continue };
+        if let Some(tid) = o.get("threadId").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string) {
+            o.insert("threadId".into(), Value::String(sender(l, &tid)));
+        }
+        if let Some(pid) = o.get("projectId").and_then(Value::as_str).filter(|s| !s.is_empty() && !is(s)).map(str::to_string) {
+            o.insert("projectId".into(), Value::String(opt(l, &pid)));
+        }
+        if let Some(rto) = o.get("replyTo").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string) {
+            o.insert("replyTo".into(), Value::String(sent(l, &rto)));
+        }
+    }
+    serde_json::to_string(&arr).ok()
+}
+
 /// The owning hub's change renamed into this hub's ids; None for what stays home. `origin` rewrites the thread and
 /// project references inside a message's text (ORIGIN.Origin.show), given the text and the link.
 pub fn change(l: &str, c: &Value, origin: &dyn Fn(&str, &str) -> String) -> Option<Value> {
     if c["$"] == "SettingSet" {
         if let Some(t) = suggest_thread(c) { return Some(json!({"$":"SettingSet", "key":format!("suggest.{}", id(l, t)), "value":c["value"], "at":c["at"]})) }
+        if let Some(t) = review_thread(c) { return Some(json!({"$":"SettingSet", "key":format!("review.ro.{}", id(l, t)), "value":c["value"], "at":c["at"]})) }
+        if let Some((th, msg)) = c["key"].as_str().and_then(|k| k.strip_prefix("launched.msg.")).and_then(|r| r.split_once('/')).filter(|(th, msg)| !th.is_empty() && !msg.is_empty() && !is(th)) {
+            let val = rewrite_launched_value(l, c["value"].as_str()?)?;
+            return Some(json!({"$":"SettingSet", "key":format!("launched.msg.{}/{}", id(l, th), sent(l, msg)), "value":val, "at":c["at"]}));
+        }
         let ask = selection_ask(c)?;
         return Some(json!({"$":"SettingSet", "key":format!("ask.sel.{}", id(l, ask)), "value":c["value"], "at":c["at"]}));
     }
@@ -188,6 +228,8 @@ pub fn shared(o: &dyn Owned, c: &Value) -> bool {
         "TaskDelegated" => ts("parent"),
         "TaskStateSet" | "TaskDelivered" => o.task_parent(f("task")).map_or(false, |p| thread_shared(o, &p)) || (o.task_parent(f("task")).is_none() && thread_shared(o, "")),
         "SettingSet" if suggest_thread(c).is_some() => suggest_thread(c).is_some_and(|t| thread_shared(o, t)),
+        "SettingSet" if review_thread(c).is_some() => review_thread(c).is_some_and(|t| thread_shared(o, t)),
+        "SettingSet" if launched_msg_thread(c).is_some() => launched_msg_thread(c).is_some_and(|t| thread_shared(o, t)),
         "SettingSet" => selection_ask(c).and_then(|a| o.ask_thread(a)).is_some_and(|t| thread_shared(o, &t)),
         "AskClosed" => o.ask_thread(f("id")).map_or(false, |t| thread_shared(o, &t)) || (o.ask_thread(f("id")).is_none() && thread_shared(o, "")),
         "BotSet" | "BotDeleted" | "RoutineSet" | "RoutineDeleted" | "RoutineFired" | "RoutinePlan" | "RoutineSlot" | "RoutineDone" | "Reminded"
@@ -241,6 +283,55 @@ mod tests {
             assert_eq!(change("p1", &c("t1", v), &same).unwrap(), json!({"$":"SettingSet","key":format!("suggest.{}", id("p1", "t1")),"value":v,"at":1}));
         }
         assert!(!shared(&st(), &c("gone", "x")) && !shared(&st(), &c("p9~tm", "x")) && change("p1", &c("p9~tm", "x"), &same).is_none());
+    }
+    #[test] fn review_mode_setting_goes_to_other_machines_and_toggle_is_allowed() {
+        assert!(may("thread.review"));
+        let c = |t: &str, v: &str| json!({"$":"SettingSet","key":format!("review.ro.{t}"),"value":v,"at":1});
+        for v in ["1", "pin", "0", ""] {
+            assert!(shared(&st(), &c("t1", v)), "{v}");
+            assert_eq!(change("p1", &c("t1", v), &same).unwrap(), json!({"$":"SettingSet","key":format!("review.ro.{}", id("p1", "t1")),"value":v,"at":1}));
+        }
+        assert!(!shared(&st(), &c("t1", "bogus")) && change("p1", &c("t1", "bogus"), &same).is_none());
+        assert!(!shared(&st(), &c("p9~tm", "pin")) && change("p1", &c("p9~tm", "pin"), &same).is_none());
+    }
+    #[test] fn launched_msg_links_go_to_mirrors_with_rewritten_ids() {
+        let val = serde_json::to_string(&vec![
+            crate::present::launched::Record {
+                thread_id: "t9".into(),
+                title: "Worker".into(),
+                project_id: "proj1".into(),
+                project_name: "Alpha".into(),
+                machine: String::new(),
+                reply_to: "m1".into(),
+                at: 10,
+            },
+            crate::present::launched::Record {
+                thread_id: "p1~t4".into(),
+                title: "On mirror".into(),
+                project_id: "p1~proj2".into(),
+                project_name: "Alpha".into(),
+                machine: "bench".into(),
+                reply_to: "t:t2:lr-1".into(),
+                at: 11,
+            },
+        ])
+        .unwrap();
+        let c = json!({"$":"SettingSet","key":"launched.msg.t1/say1","value":val,"at":10});
+        assert!(shared(&st(), &c));
+        let moved = change("p1", &c, &same).unwrap();
+        assert_eq!(moved["key"], "launched.msg.p1~t1/say1");
+        let recs = crate::present::launched::parse_records(moved["value"].as_str().unwrap());
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].thread_id, "p1~t9");
+        assert_eq!(recs[0].project_id, "p1~proj1");
+        assert_eq!(recs[0].reply_to, "m1");
+        assert_eq!(recs[1].thread_id, "t4");
+        assert_eq!(recs[1].project_id, "p1~proj2");
+        assert_eq!(recs[1].reply_to, "t:p1~t2:lr-1");
+        // a mirrored thread's setting is never re-exported
+        let foreign = json!({"$":"SettingSet","key":"launched.msg.p9~tm/say1","value":"[]","at":10});
+        assert!(!shared(&st(), &foreign));
+        assert!(change("p1", &foreign, &same).is_none());
     }
     #[test] fn far_only_threads_here_are_shared() {
         let s = st();

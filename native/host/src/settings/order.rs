@@ -31,11 +31,12 @@ const NOTE_OLD: &str = "Not sent: an earlier Backplane asked you, and it did not
 const NOTE_STOPPED: &str = "Not sent: Backplane was stopped after you pressed Send and before the files went out.";
 const NOTE_UNREACHED: &str = "Not sent: the order server could not be reached.";
 const NOTE_UNCLEAR: &str = "It is not known whether the order server took the files: no clear answer came back. Nothing was ordered or charged. If it did, Backplane cannot look that quote up; ask for a new quote here when you want one.";
+const NOTE_NO_CHOICE: &str = "This quote can no longer be chosen from. A new quote is needed.";
+const NOTE_CHOICE_UNSENT: &str = "Your choice was not sent: the order server could not be reached. Choose again below.";
 const DECLINED: &str = "The person chose not to send the files (Not now). Ask whether anything should change first.";
 const COPY_SENDS_NOTHING: &str = "a hub on a copied log (BACKPLANE_COPY=1) sends nothing to the order server";
 const ASKED: &str = "Asked on the person's screen. End your turn now: their answer comes as their next message, however long they take.";
 /// Order.skipped: a dismissed question, said as the person's message so its agent hears it (silence left the thread waiting).
-const SKIPPED: &str = "I skipped this question.";
 const ISSUES_KEPT: usize = 8;
 
 // ---- the tools ----
@@ -110,8 +111,8 @@ pub fn ask_choices(last: &str, options: &[String]) -> String {
     let rest = options.iter().map(|o| o.trim()).filter(|o| !o.is_empty() && *o != last).map(str::to_string);
     if last.is_empty() { rest.collect::<Vec<_>>().join("\n") } else { std::iter::once(format!("{last}{LAST_MARK}")).chain(rest).collect::<Vec<_>>().join("\n") }
 }
-/// Hub.answer.order: what the person's answer to an order question posts in its thread, as their message.
-pub fn answer_text(answer: &str) -> &str { let t = answer.trim(); if t.is_empty() { SKIPPED } else { ask_value(t) } }
+/// Hub.answer.order: what the person's answer to an order question posts in its thread, as their message (a dismissed one posts none: agents/tools.rs `put_away`).
+pub fn answer_text(answer: &str) -> &str { ask_value(answer.trim()) }
 
 async fn open_ask(ag: &Arc<Agents>, thread: &str, tool: &str, detail: &str, options: &str, first: Vec<Value>) {
     let now = now_s(); let id = hub_id("q", now, ag.seq_n());
@@ -127,6 +128,65 @@ async fn question(ag: &Arc<Agents>, thread: &str, a: &Value) -> (bool, Value) {
     }
     open_ask(ag, thread, ask_tool_name(a["typed"].as_bool().unwrap_or(false)), sv(a, "question"), &ask_choices(sv(a, "last"), &options), vec![]).await;
     (true, json!(ASKED))
+}
+
+// ---- a part the fab has too few of ----
+
+/// Sent with an upload: this hub can ask the person how to go on when parts are short. Without it the order server answers as it always did.
+const STOCK_ACCEPTS: &str = "stock-choice";
+/// The question the hub itself asks when a quote waits on that choice. Its options are the server's labels, and `STOCK_CHANGE`.
+pub const STOCK_TOOL: &str = "order_ask.stock";
+pub const STOCK_CHANGE: &str = "Change the part first";
+const STOCK_Q: &str = "Part of this order is short of stock. How should it go on?";
+const STOCK_CHANGE_SAID: &str = "Change the part first: find one that is in stock, tell me what would change and ask before you change the design. Then get a new quote.";
+/// The record's state while its quote waits on the choice: nothing is followed yet.
+const CHOOSING: &str = "choosing";
+async fn ask_stock(ag: &Arc<Agents>, thread: &str, q: &Value) {
+    let options: Vec<&str> = stock_choices(q).into_iter().map(|c| sv(c, "label")).chain([STOCK_CHANGE]).collect();
+    open_ask(ag, thread, STOCK_TOOL, STOCK_Q, &options.join("\n"), vec![]).await
+}
+/// The person answered it (the card is closed). One of the quote's own choices goes to the order server, and the quote it makes is posted.
+/// Anything else is their message to the agent.
+pub async fn stock_answered(ag: &Arc<Agents>, thread: &str, options: &str, answer: &str) -> Result<(), String> {
+    let answer = answer.trim();
+    if answer == STOCK_CHANGE || !options.lines().any(|l| l.trim() == answer) {
+        return ag.deliver(thread, &hub_id("m", now_s(), ag.seq_n()), if answer == STOCK_CHANGE { STOCK_CHANGE_SAID } else { answer }, None, vec![]).await
+    }
+    let (ag, thread, answer) = (ag.clone(), thread.to_string(), answer.to_string());
+    tokio::spawn(async move { stock_chosen(&ag, &thread, &answer).await }); Ok(())
+}
+async fn stock_chosen(ag: &Arc<Agents>, thread: &str, label: &str) {
+    if crate::copy::on() { return say(ag, thread, "warn", COPY_SENDS_NOTHING).await }
+    let home = ag.hub.cfg.home.clone(); let now = now_s();
+    let id = serde_json::from_str::<Value>(&ag.hub.setting(&format!("order.quote.{thread}")).await.unwrap_or_default()).map(|v| sv(&v, "id").to_string()).unwrap_or_default();
+    let (h2, th) = (home.clone(), thread.to_string());
+    let rec = tokio::task::spawn_blocking(move || records(&h2).into_iter().map(|(r, _)| r).find(|r| r.thread == th && r.id == id)).await.ok().flatten();
+    let Some(r) = rec else { return tell(ag, thread, NOTE_NO_CHOICE, "The person chose how to go on with the short part, but this thread no longer has that quote. Call order_quote again for a new one.").await };
+    // the thread waits on the quote again until it is posted
+    ag.commit_events(vec![json!({"$":"SettingSet","key":format!("order.wait.{thread}"),"value":now.to_string(),"at":now})]).await;
+    let q = get(&home, &r).await; let ready = sv(&q, "status") == "ready";
+    if ready && stock_choices(&q).is_empty() { return quoted(ag, r, q).await } // chosen before, and the answer was lost
+    let choice = stock_choices(&q).into_iter().find(|c| sv(c, "label") == label).map(|c| sv(c, "id").to_string());
+    let (code, body) = match choice {
+        Some(c) if ready => post(&home, &r, "choice", &json!({"choice":c})).await,
+        _ if crate::settings::fab::transient(&q) => ("000".into(), String::new()),
+        _ => ("409".into(), String::new()),
+    };
+    if code.starts_with('2') {
+        say(ag, thread, "info", &format!("Chosen: {label}")).await;
+        return quoted(ag, r, serde_json::from_str(&body).unwrap_or(Value::Null)).await
+    }
+    if matches!(code.as_bytes(), [b'4', _, _]) && code != "429" {
+        return tell(ag, thread, NOTE_NO_CHOICE, "The order server no longer takes the person's choice for this quote (it expired, or a choice was made before). Nothing was ordered or paid. Call order_quote again for a new quote.").await
+    }
+    // away, busy or restarting: the choice is not lost, the person is asked again
+    say(ag, thread, "warn", NOTE_CHOICE_UNSENT).await;
+    ag.commit_events(vec![json!({"$":"SettingSet","key":format!("order.wait.{thread}"),"value":"","at":now_s()})]).await;
+    open_ask(ag, thread, STOCK_TOOL, STOCK_Q, &ask_stock_again(&q, label), vec![]).await
+}
+/// The same question once more: the server's choices when it answered, else the one the person pressed.
+fn ask_stock_again(q: &Value, label: &str) -> String {
+    let mut o: Vec<&str> = stock_choices(q).into_iter().map(|c| sv(c, "label")).collect(); if o.is_empty() { o.push(label) } o.push(STOCK_CHANGE); o.join("\n")
 }
 
 // ---- the review ----
@@ -145,7 +205,7 @@ pub fn review_said(fp: &str, rec: &Value) -> Value {
 fn verdict(v: &str) -> &'static str { if v.trim() == "ok" { "ok" } else { "issues" } }
 /// Order.review.rec.with: what record keeps.
 pub fn review_rec(fp: &str, a: &Value, at: u64) -> Value { json!({"fingerprint":fp,"verdict":verdict(sv(a, "verdict")),"summary":sv(a, "summary").trim(),"issues":review_lines(&a["issues"]),"at":at}) }
-fn review_read(cwd: &Path) -> Value { std::fs::read_to_string(cwd.join(".backplane/review.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null) }
+fn review_read(cwd: &Path) -> Value { crate::plat::read_text(cwd.join(".backplane/review.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null) }
 fn review_write(cwd: &Path, rec: &Value) -> std::io::Result<()> {
     let d = cwd.join(".backplane"); std::fs::create_dir_all(&d)?; let f = d.join("review.json");
     std::fs::write(&f, format!("{rec}\n"))?; std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644))
@@ -267,7 +327,7 @@ struct Rec { id: String, token: String, thread: String, server: String, boards: 
 /// Returns `None` for an unrecognized kind so callers do not false-positive on future kinds.
 pub fn allowed_fab_options(kind: &str) -> Option<&'static [&'static str]> {
     Some(match kind {
-        "pcb" => &["layers", "thickness_mm", "color", "finish", "copper_oz", "castellated", "gold_fingers", "panelized"],
+        "pcb" => &["layers", "thickness_mm", "color", "finish", "copper_oz", "castellated", "gold_fingers", "panelized", "via_fill", "impedance", "impedance_tolerance_pct", "stackup"],
         "flex" => &["layers", "thickness_mm", "coverlay", "stiffener", "emi_shield", "gold_uin", "gold_fingers"],
         "hdi" => &["layers", "thickness_mm", "steps", "laminate", "color", "finish", "via_fill", "castellated", "gold_fingers", "edge_plating"],
         "aluminum" => &["thickness_mm", "color", "finish"],
@@ -288,6 +348,36 @@ pub fn unknown_fab_options(kind: &str, options: &Value) -> Vec<String> {
     let mut bad: Vec<String> = obj.keys().filter(|k| !allowed.contains(&k.as_str())).cloned().collect();
     bad.sort();
     bad
+}
+
+/// Rigid-board options the order server learned after the others (#2147). One that does not know them yet refuses the whole order, and only once the
+/// person has approved the files: so they are ordered only while the server's own list has them (`offered`).
+const LATER_PCB: &[&str] = &["via_fill", "impedance", "impedance_tolerance_pct", "stackup"];
+/// Which of those a part asks for. Nearly always none, and the server is then not asked.
+pub fn later_options(kind: &str, options: &Value) -> Vec<&'static str> {
+    if kind != "pcb" { return vec![] }
+    LATER_PCB.iter().copied().filter(|k| !options[*k].is_null()).collect()
+}
+/// The option keys of a rigid board the order server takes now, from its public list (`GET /v1/catalog`). Nothing of the order is sent. Blocking.
+pub fn offered(home: &Path, server: &str) -> Result<Vec<String>, String> {
+    if crate::settings::fab::server_host(server).is_none() { return Err("there is no order server to ask".into()) }
+    let (code, body) = crate::settings::fab::curl(home, &format!("{server}/v1/catalog"), &["Accept: application/json".into(), crate::settings::fab::version_header()], None);
+    let got = crate::settings::fab::est_got(&code, &body);
+    if let Some(e) = got["error"].as_str() { return Err(e.to_string()) }
+    let list = got["kinds"]["pcb"]["options"].as_array().ok_or("its list of options could not be read")?;
+    Ok(list.iter().filter_map(|o| o["key"].as_str().map(str::to_string)).collect())
+}
+/// What of the manifest's parts the order server does not take yet, as problems. Blocking.
+fn not_offered(home: &Path, server: &str, m: &Value) -> Vec<String> {
+    let asks: Vec<(&str, Vec<&str>)> = m["parts"].as_array().into_iter().flatten().map(|p| (sv(p, "name"), later_options(sv(p, "kind"), &p["options"]))).filter(|(_, k)| !k.is_empty()).collect();
+    if asks.is_empty() { return vec![] }
+    match offered(home, server) {
+        Err(why) => vec![format!("the order server could not be asked whether it takes {} ({why}): nothing was sent. Try again later", asks[0].1.join(", "))],
+        Ok(has) => asks.into_iter().filter_map(|(name, keys)| {
+            let no: Vec<&str> = keys.into_iter().filter(|k| !has.iter().any(|h| h == k)).collect();
+            (!no.is_empty()).then(|| format!("{name}: the order server does not take {} yet, so nothing was sent. Keep the requirement and contact the fab directly", no.join(", ")))
+        }).collect(),
+    }
 }
 
 /// Whether the order server takes a file of this name. It is the server's own list, kept the same here so the answer comes before the person is asked
@@ -371,7 +461,7 @@ pub fn validate_manifest_files(abs: &Path, m: &Value, files: &[String]) -> Vec<S
         let bom_rel = p["files"]["bom"].as_str().unwrap_or("");
         if bom_rel.is_empty() || !safe(bom_rel) { continue }
         let name = p["name"].as_str().filter(|s| !s.is_empty()).unwrap_or("Board");
-        match std::fs::read_to_string(abs.join(bom_rel)) {
+        match crate::plat::read_text(abs.join(bom_rel)) {
             Ok(bom_csv) => problems.extend(validate_assembly_bom(name, &bom_csv)),
             Err(e) => problems.push(format!("{name}: could not read {bom_rel}: {e}")),
         }
@@ -389,12 +479,7 @@ pub fn validate_manifest(m: &Value, files: &[String]) -> Vec<String> {
         if !bad.is_empty() {
             let allowed = allowed_fab_options(kind).unwrap_or(&[]).join(", ");
             let list = bad.iter().map(|k| format!("unknown option for {kind}: {k}")).collect::<Vec<_>>().join("; ");
-            let hint = if kind == "pcb" && bad.iter().any(|k| matches!(k.as_str(), "via_fill" | "impedance" | "impedance_tolerance_pct" | "stackup")) {
-                "  Keep required specifications and contact the fab directly if the order cannot express them."
-            } else {
-                ""
-            };
-            problems.push(format!("{list} (allowed for {kind}: {allowed}).{hint}"));
+            problems.push(format!("{list} (allowed for {kind}: {allowed})."));
         }
     }
     for f in files {
@@ -441,18 +526,20 @@ pub(super) fn linked(cwd: &Path, dir: &str) -> bool {
 }
 fn sha(b: &[u8]) -> String { hex::encode(Sha256::digest(b)) }
 /// Order.ask.detail: what the person approves before anything is sent: how many files, from where, to where they ship, and each file (the first 40).
-pub fn ask_detail(dir: &str, m: &Value, ps: &[String], server: &str) -> String {
+/// `says`: what the person should know of this package first, a line each.
+pub fn ask_detail(dir: &str, m: &Value, ps: &[String], server: &str, says: &[String]) -> String {
     let parts: Vec<String> = m["parts"].as_array().into_iter().flatten().map(|p| {
         let qty = match &p["qty"] { Value::Null => "1".to_string(), Value::String(s) => s.clone(), v => v.to_string() };
         let name = p["name"].as_str().unwrap_or("?"); let asm = match &p["assemble"] { Value::Null => String::new(), Value::String(s) => s.clone(), v => v.to_string() };
         if asm.is_empty() || asm == "0" { format!("{name} ×{qty}") } else { format!("{name} ×{qty} ({asm} assembled)") } }).collect();
     let n = ps.len(); let mut list: String = ps.iter().take(40).map(|p| format!("\n{p}")).collect(); if n > 40 { list.push_str("\n…") }
     let to = match (m["ship_to"].as_str().unwrap_or("?"), m["ship_region"].as_str().map(str::trim).filter(|r| !r.is_empty())) { (c, Some(r)) => format!("{c} ({r})"), (c, None) => c.to_string() };
-    format!("Send {n} {} from {dir} to Backplane's quote service ({})? They are kept only to make what you order.\nShips to {to} · {}\n{list}", if n == 1 { "file" } else { "files" }, crate::settings::fab::server_label(server), parts.join(", "))
+    let says: String = says.iter().map(|l| format!("\n{l}\n")).collect();
+    format!("Send {n} {} from {dir} to Backplane's quote service ({})? They are kept only to make what you order.\nShips to {to} · {}\n{says}{list}", if n == 1 { "file" } else { "files" }, crate::settings::fab::server_label(server), parts.join(", "))
 }
 /// The manifest's files (`"files": {path: sha256}`), when the folder may be sent.
 fn sendable(cwd: &Path, dir: &str) -> Option<(Value, Vec<String>, String)> {
-    let abs = cwd.join(dir); let bytes = std::fs::read(abs.join("manifest.json")).ok()?; let m: Value = serde_json::from_slice(&bytes).ok()?;
+    let abs = cwd.join(dir); let bytes = crate::plat::read_file(abs.join("manifest.json")).ok()?; let m: Value = serde_json::from_slice(&bytes).ok()?;
     let ps: Vec<String> = m["files"].as_object()?.keys().cloned().collect();
     (safe(dir) && !ps.is_empty() && ps.iter().all(|p| safe(p) && abs.join(p).is_file()) && !linked(cwd, dir)).then(|| (m, ps, sha(&bytes)))
 }
@@ -477,7 +564,7 @@ pub fn fill_finish(cwd: &Path, dir: &str) {
 }
 /// The boards' specs for the card (Order.specs) from the manifest that was sent, each assembled board's sides from its positions file.
 pub fn specs(abs: &Path, m: &Value) -> Value {
-    specs_of(m, &|p: &Value| p["files"]["positions"].as_str().filter(|x| safe(x)).and_then(|x| std::fs::read_to_string(abs.join(x)).ok()).map_or(String::new(), |t| sides_in_csv(&t).to_string()))
+    specs_of(m, &|p: &Value| p["files"]["positions"].as_str().filter(|x| safe(x)).and_then(|x| crate::plat::read_text(abs.join(x)).ok()).map_or(String::new(), |t| sides_in_csv(&t).to_string()))
 }
 /// What the person is deciding on: the folder, the files as listed, the manifest they saw, each file's hash (`sums`, None from an earlier
 /// Backplane), and the design fingerprint when quoted.
@@ -515,14 +602,20 @@ pub fn claim(ag: &Agents, ask: &str, answer: &str) -> Option<Option<Asked>> {
     let home = &ag.hub.cfg.home; let mut all = ag.order_asks.lock().unwrap(); // held over the file too: two answers at once must not find one record each
     let mem = match all.insert(ask.to_string(), None) { Some(None) => return None, Some(q) => q, None => None };
     let disk = asked_read(home, ask);
-    if let Some(f) = asked_path(home, ask) {
-        let kept = matches!(answer, "accept" | "session") && sending_path(home, ask).is_some_and(|to| crate::plat::fs::rename(&f, &to).is_ok());
-        if !kept { let _ = std::fs::remove_file(&f); }
+    if let Some(f) = asked_path(home, ask).filter(|_| answer == "accept") { // (any other answer's file goes once that answer is kept, `answered`)
+        if !sending_path(home, ask).is_some_and(|to| crate::plat::fs::rename(&f, &to).is_ok()) { let _ = std::fs::remove_file(&f); }
     }
     Some(mem.or(disk))
 }
+/// The answer that took the record (`claim`) could not be kept: its card stays open, so the record is there again for the next one.
+pub fn unclaim(ag: &Agents, ask: &str, got: Option<Asked>) {
+    let home = &ag.hub.cfg.home; let mut all = ag.order_asks.lock().unwrap();
+    if let (Some(from), Some(to)) = (sending_path(home, ask), asked_path(home, ask)) { if from.exists() { let _ = crate::plat::fs::rename(&from, &to); } }
+    match got { Some(q) => { all.insert(ask.to_string(), Some(q)); } None => { all.remove(ask); } }
+}
+fn asked_off(home: &Path, ask: &str) { if let Some(f) = asked_path(home, ask) { let _ = std::fs::remove_file(f); } }
 /// The question went without an answer (its order was cancelled, its agent retired): nothing of it is kept.
-pub fn dropped(ag: &Agents, ask: &str) { let _ = claim(ag, ask, ""); }
+pub fn dropped(ag: &Agents, ask: &str) { let _ = claim(ag, ask, ""); asked_off(&ag.hub.cfg.home, ask); }
 /// At the hub's start: a Send that an earlier run did not finish. Its card is closed, so the person is told; one whose card is still open was
 /// stopped before the answer was kept, and can be pressed again.
 async fn cut_off(ag: &Arc<Agents>) {
@@ -546,13 +639,13 @@ async fn quote(ag: &Arc<Agents>, thread: &str, cwd: &str, a: &Value) -> (bool, V
     if crate::copy::on() { return fail(COPY_SENDS_NOTHING) }
     let dir = sv(a, "dir").trim().to_string(); let root = PathBuf::from(cwd);
     let (d2, r2) = (dir.clone(), root.clone());
-    let design = PathBuf::from(crate::files::kicad::canonical::design_root(cwd));
+    let design = PathBuf::from(crate::files::kicad::canonical::design_root(cwd)); let d3 = design.clone();
     let got = tokio::task::spawn_blocking(move || {
         sendable(&r2, &d2)?; fill_finish(&r2, &d2);
         let (m, ps, h) = sendable(&r2, &d2)?;
         // noted before anything else looks at the files: what is checked and shown from here on is what these hashes say, or it is not sent
         let sums = super::order_files::sums(&r2.join(&d2), &m, &ps);
-        let fp = if design.is_dir() { let fp = design_print(&design); seed_fingerprint(&design, &fp); fp } else { String::new() };
+        let fp = if d3.is_dir() { let fp = design_print(&d3); seed_fingerprint(&d3, &fp); fp } else { String::new() };
         Some((m, ps, h, sums, fp))
     }).await.ok().flatten();
     let Some((m, files, manifest, sums, fp)) = got else { return fail(&format!("no manifest.json with files to send in {dir} (paths must stay inside the folder, plain characters only, and the folder must hold plain files, no links)")) };
@@ -561,15 +654,32 @@ async fn quote(ag: &Arc<Agents>, thread: &str, cwd: &str, a: &Value) -> (bool, V
     if !problems.is_empty() { return fail(&problems.join(" | ")) }
     let server = crate::settings::fab::server_of(&ag.hub.setting("order.server").await.unwrap_or_default());
     if server.is_empty() { return fail("the order server setting is not a usable address (https, or http to this machine only): nothing was sent") }
+    let (d2, o2, m2) = (design.clone(), root.join(&dir), m.clone());
+    let wrong = tokio::task::spawn_blocking(move || super::order_package::numbers(&d2, &o2, &m2)).await.unwrap_or_default();
+    if !wrong.is_empty() { return fail(&format!("{}. Nobody was asked and nothing was sent. Correct manifest.json and call order_quote again", wrong.join(" | "))) }
+    let (h2, s2, m2) = (ag.hub.cfg.home.clone(), server.clone(), m.clone());
+    let lacks = tokio::task::spawn_blocking(move || not_offered(&h2, &s2, &m2)).await.unwrap_or_else(|_| vec!["the board options could not be checked: nothing was sent".into()]);
+    if !lacks.is_empty() { return fail(&lacks.join(" | ")) }
     let placed = placed(ag, &root, &root.join(&dir), &m).await;
     if !placed.stops.is_empty() { return fail(&placed.stops.join(" | ")) }
-    let now = now_s(); let ask = hub_id("q", now, ag.seq_n()); let detail = ask_detail(&dir, &m, &files, &server);
+    let says: Vec<String> = [unsaved(ag, &design, &root.join(&dir), &m).await].into_iter().filter(|l| !l.is_empty()).collect();
+    let now = now_s(); let ask = hub_id("q", now, ag.seq_n()); let detail = ask_detail(&dir, &m, &files, &server, &says);
     let open: Vec<String> = ag.world().await.asks.keys().cloned().collect();
     let asked = Asked { thread: thread.into(), cwd: root, dir, files, manifest, sums, server, fingerprint: fp }; let _ = asked_keep(&ag.hub.cfg.home, &ask, &asked);
     { let mut q = ag.order_asks.lock().unwrap(); q.retain(|k, v| v.is_none() || open.contains(k)); /* (a taken one stays marked for this run) */ q.insert(ask.clone(), Some(asked)); }
     let pend = ag.pending_ev(thread, 1, "", now).await;
     ag.commit_events(vec![json!({"$":"AskOpened","id":ask,"thread":thread,"kind":"approval","tool":"order_quote","detail":detail,"options":"","at":now}), pend]).await;
     (true, if placed.notes.is_empty() { json!(QUOTE_ASKED) } else { json!(format!("{QUOTE_ASKED} Tell the person in a line: {}.", placed.notes.join("; "))) })
+}
+/// The question's line about edits that KiCad holds and has not saved, of the projects this order is made from.
+async fn unsaved(ag: &Arc<Agents>, design: &Path, order: &Path, m: &Value) -> String {
+    let (d, o, m) = (design.to_path_buf(), order.to_path_buf(), m.clone()); let mut docs = vec![];
+    for pro in tokio::task::spawn_blocking(move || super::order_package::projects(&d, &o, &m)).await.unwrap_or_default() {
+        let pro = pro.to_string_lossy().into_owned();
+        // (a KiCad that does not answer is named by its project, as one that says it has edits)
+        docs.extend(tokio::time::timeout(Duration::from_secs(5), crate::files::export10::unsaved(&ag.hub, &pro)).await.unwrap_or_else(|_| vec![Path::new(&pro).file_name().map_or(pro.clone(), |n| n.to_string_lossy().into_owned())]));
+    }
+    super::order_package::unsaved_line(&docs)
 }
 /// The placement files and parts lists of the order in `order` against the design's do-not-populate parts (settings/order_placed.rs).
 async fn placed(ag: &Arc<Agents>, cwd: &Path, order: &Path, m: &Value) -> super::order_placed::Said {
@@ -582,18 +692,19 @@ async fn placed(ag: &Arc<Agents>, cwd: &Path, order: &Path, m: &Value) -> super:
 }
 /// Od.wait: the person answered the files' approval, and this answer has its record (`claim`). Send uploads; Not now tells the agent.
 pub fn answered(ag: &Arc<Agents>, ask: &str, thread: &str, answer: &str, got: Option<Asked>) {
+    if answer != "accept" { asked_off(&ag.hub.cfg.home, ask); }
     let Some(q) = got else {
         // an approval from before a restart whose list was not kept (an older hub's): the person's Send is not lost on the agent
-        if matches!(answer, "accept" | "session") && !thread.is_empty() { let (ag, th) = (ag.clone(), thread.to_string()); tokio::spawn(async move { tell(&ag, &th, NOTE_LOST, LOST).await }); }
+        if answer == "accept" && !thread.is_empty() { let (ag, th) = (ag.clone(), thread.to_string()); tokio::spawn(async move { tell(&ag, &th, NOTE_LOST, LOST).await }); }
         return
     };
     let (ag, ask, answer) = (ag.clone(), ask.to_string(), answer.to_string());
-    tokio::spawn(async move { match answer.as_str() { "accept" | "session" => go(&ag, &ask, q).await, "decline" | "deny" => wake(&ag, &q.thread, DECLINED).await, _ => {} } });
+    tokio::spawn(async move { match answer.as_str() { "accept" => go(&ag, &ask, q).await, "decline" | "deny" | "session" => wake(&ag, &q.thread, DECLINED).await, _ => {} } });
 }
 
 // ---- sending and following ----
 
-fn heads(install: &str) -> Vec<String> { vec![format!("X-Backplane-Install: {install}"), crate::settings::fab::version_header(), "Accept: application/json".into()] }
+fn heads(install: &str) -> Vec<String> { vec![format!("X-Backplane-Install: {install}"), crate::settings::fab::version_header(), "Accept: application/json".into(), format!("X-Backplane-Accepts: {STOCK_ACCEPTS}")] }
 /// Od.upload: one multipart request from the folder of the private copies, by the checked relative paths; its URL and headers in a 0600 config, never on the command line.
 fn upload(home: &Path, server: &str, install: &str, dir: &Path, ps: &[String]) -> Went {
     let q = crate::settings::webhook::q; let sec = home.join("secrets");
@@ -626,6 +737,14 @@ async fn get(home: &Path, r: &Rec) -> Value {
     let (home, r) = (home.to_path_buf(), r.clone());
     tokio::task::spawn_blocking(move || { let hs = [format!("Authorization: Bearer {}", r.token), format!("X-Backplane-Install: {}", crate::settings::fab::install_id(&home)), crate::settings::fab::version_header()];
         let (c, b) = crate::settings::fab::curl(&home, &format!("{}/v1/quotes/{}", r.server, r.id), &hs, None); crate::settings::fab::est_got(&c, &b) }).await.unwrap_or(Value::Null)
+}
+/// One JSON request about a quote, by its token: curl's code and the answer.
+async fn post(home: &Path, r: &Rec, what: &str, body: &Value) -> (String, String) {
+    let (home, r, url, body) = (home.to_path_buf(), r.clone(), format!("{}/v1/quotes/{}/{what}", r.server, r.id), body.to_string());
+    tokio::task::spawn_blocking(move || {
+        let hs = [format!("Authorization: Bearer {}", r.token), format!("X-Backplane-Install: {}", crate::settings::fab::install_id(&home)), crate::settings::fab::version_header(), "Content-Type: application/json".into(), "Accept: application/json".into()];
+        crate::settings::fab::curl(&home, &url, &hs, Some(&body))
+    }).await.unwrap_or(("000".into(), String::new()))
 }
 /// Hub.order.wake: the agent hears what came of it as a system note (the conversation hides it), and a quote on its way no longer is.
 async fn wake(ag: &Arc<Agents>, thread: &str, text: &str) {
@@ -693,10 +812,12 @@ async fn watch(ag: Arc<Agents>, r: Rec, mut last: String) {
 async fn quoted(ag: &Arc<Agents>, r: Rec, q: Value) {
     if !buy_active(ag, &r.thread).await { return }
     if sv(&q, "status").is_empty() { return wake(ag, &r.thread, &format!("The quote could not be worked out: {}.", q["error"].as_str().unwrap_or("no answer from the order server"))).await }
-    let md = quote_md(&q);
-    if !md.trim().is_empty() { ag.commit_events(vec![json!({"$":"MessagePosted","thread":r.thread,"msg":format!("q:{}", r.id),"role":"assistant","text":md,"at":now_s()})]).await }
+    let md = quote_md(&q); let choosing = !stock_choices(&q).is_empty();
+    // what is short is its own message: the quote the choice makes comes after it
+    if !md.trim().is_empty() { ag.commit_events(vec![json!({"$":"MessagePosted","thread":r.thread,"msg":format!("q:{}{}", r.id, if choosing { ":short" } else { "" }),"role":"assistant","text":md,"at":now_s()})]).await }
     card_set(ag, &r.thread, &sum_for(&q, &r), &r.id, true).await;
-    let _ = keep(&ag.hub.cfg.home, &r, "quoted");
+    let _ = keep(&ag.hub.cfg.home, &r, if choosing { CHOOSING } else { "quoted" });
+    if choosing { ask_stock(ag, &r.thread, &q).await; return wake(ag, &r.thread, &format!("{}", said(&q))).await }
     // a quote the server could not work out has nothing posted: the agent hears why, and the card says it (state "failed")
     wake(ag, &r.thread, &if sv(&q, "status") == "failed" { format!("The quote could not be worked out. {}", said(&q)) } else { format!("The quote is posted in this thread. {}", said(&q)) }).await;
     tokio::spawn(watch(ag.clone(), r, "quoted".into()));
@@ -835,6 +956,10 @@ pub fn resume(ag: Arc<Agents>) {
         for (r, st) in records(&home) {
             PAY.write().unwrap().insert(r.id.clone(), pay_of(&r.server, &r.id, &r.token));
             if done(&st) { continue }
+            if st == CHOOSING { // its question is still open and it is followed once answered; one answered as the hub stopped (the thread still waits) goes on
+                if ag.hub.setting(&format!("order.wait.{}", r.thread)).await.unwrap_or_default().is_empty() { continue }
+                tokio::spawn(poll(ag.clone(), r)); continue
+            }
             if st == "quoting" { let now = now_s(); ag.commit_events(vec![json!({"$":"SettingSet","key":format!("order.wait.{}", r.thread),"value":now.to_string(),"at":now})]).await; tokio::spawn(poll(ag.clone(), r)); continue }
             // its card is filled from a first look whatever its state (one missed stays on Details while its reply has Buy now), and a step it took
             // while the hub was away is said now, not a watch's pause later (paid, placed or shipped could otherwise wait ten minutes for its message)
@@ -878,11 +1003,7 @@ async fn notes(hub: &Arc<crate::hub::Hub>, p: &Value) -> Result<Value, String> {
     let Some(r) = rec.filter(|_| !thread.is_empty() && id_ok(&qid)) else { return Err("This thread has no quote to pay.".into()) };
     let link = pay_of(&r.server, &r.id, &r.token);
     if text.is_empty() { return Ok(json!({"pay": link, "notes": false})) }
-    let body = json!({"notes": text}).to_string();
-    let (code, out) = tokio::task::spawn_blocking(move || {
-        let hs = [format!("Authorization: Bearer {}", r.token), format!("X-Backplane-Install: {}", crate::settings::fab::install_id(&home)), crate::settings::fab::version_header(), "Content-Type: application/json".into(), "Accept: application/json".into()];
-        crate::settings::fab::curl(&home, &format!("{}/v1/quotes/{}/notes", r.server, r.id), &hs, Some(&body))
-    }).await.unwrap_or(("000".into(), String::new()));
+    let (code, out) = post(&home, &r, "notes", &json!({"notes": text})).await;
     if code.starts_with('2') { Ok(json!({"pay": link, "notes": true})) } else { Err(notes_refused(&code, &out)) }
 }
 pub struct OrderRpc;
@@ -920,6 +1041,14 @@ mod tests {
         assert_eq!(std::fs::read_to_string(d.join("mfg/1/manifest.json")).unwrap(), before, "a chosen finish wins and nothing is rewritten");
         let d = tmp("fin-agent"); man(&d, json!([{"name":"Main","kind":"pcb","qty":5,"options":{"finish":"hasl"},"files":{"gerbers":"a/gerbers"}}])); put(d.join("mfg/1/a/gerbers/a-job.gbrjob"), JOB);
         fill_finish(&d, "mfg/1"); assert_eq!(finish_of(&d, 0), "hasl_lead_free", "an agent's plain hasl is lead-free unless KiCad says leaded");
+    }
+    // #2147: via fill, impedance control and the stackup are shown before paying; the standard build shows none of them
+    #[test] fn a_rigid_boards_vias_impedance_and_stackup_are_on_the_card() {
+        let rows = |o: Value| { let sp = specs_of(&json!({"parts":[{"name":"RF","kind":"pcb","qty":5,"options":o}]}), &|_| String::new());
+            sp[0]["rows"].as_array().unwrap().iter().map(|r| format!("{}={}", r["label"].as_str().unwrap(), r["value"].as_str().unwrap())).collect::<Vec<_>>().join("; ") };
+        let rf = rows(json!({"layers":4,"via_fill":"epoxy_filled","impedance":50,"stackup":"XX04161H-7628"}));
+        assert!(rf.contains("Vias=Epoxy filled and capped") && rf.contains("Impedance control=50 Ω ±10%") && rf.contains("Stackup=04161H-7628"), "{rf}");
+        let plain = rows(json!({"layers":4})); assert!(!plain.contains("Vias") && !plain.contains("Impedance") && !plain.contains("Stackup"), "{plain}");
     }
     #[test] fn a_paid_board_order_counts_once_and_nothing_else_does() {
         assert!(counts_order("quoted", "paid", true) && counts_order("quoted", "shipped", true), "first seen paid, or later when polling missed paid");
@@ -1056,8 +1185,8 @@ mod tests {
         for p in ["", "/etc/passwd", "../x", "a/../../b", "a\"b", "a\\b", "a;b", "a\nb", "a\u{7f}"] { assert!(!safe(p), "{p:?}") }
         let r = tmp("send"); let f = "mfg/1/a.zip"; put(r.join(f), "z"); let m = json!({"ship_to":"Germany","parts":[{"name":"Main","qty":5,"assemble":2}],"files":{"a.zip":"h"}}); put(r.join("mfg/1/manifest.json"), &m.to_string());
         let (_, ps, h) = sendable(&r, "mfg/1").unwrap(); assert_eq!(ps, ["a.zip"]); assert_eq!(h.len(), 64);
-        assert_eq!(ask_detail("mfg/1", &m, &ps, crate::settings::fab::DEFAULT_SERVER), "Send 1 file from mfg/1 to Backplane's quote service (2.29.106.88)? They are kept only to make what you order.\nShips to Germany · Main ×5 (2 assembled)\n\na.zip");
-        let us = json!({"ship_to":"US","ship_region":"GA","parts":[{"name":"Main","qty":5}],"files":{"a.zip":"h"}}); assert!(ask_detail("mfg/1", &us, &ps, "https://evil.example").contains("(evil.example, NOT Backplane's built-in"), "the real host is named and flagged"); assert!(ask_detail("mfg/1", &us, &ps, "https://evil.example").contains("\nShips to US (GA) · Main ×5\n"), "the state it ships to is shown with the country");
+        assert_eq!(ask_detail("mfg/1", &m, &ps, crate::settings::fab::DEFAULT_SERVER, &[]), "Send 1 file from mfg/1 to Backplane's quote service (2.29.106.88)? They are kept only to make what you order.\nShips to Germany · Main ×5 (2 assembled)\n\na.zip");
+        let us = json!({"ship_to":"US","ship_region":"GA","parts":[{"name":"Main","qty":5}],"files":{"a.zip":"h"}}); assert!(ask_detail("mfg/1", &us, &ps, "https://evil.example", &[]).contains("(evil.example, NOT Backplane's built-in"), "the real host is named and flagged"); assert!(ask_detail("mfg/1", &us, &ps, "https://evil.example", &[]).contains("\nShips to US (GA) · Main ×5\n"), "the state it ships to is shown with the country");
         assert!(sendable(&r, "mfg/../mfg/1").is_none()); assert!(sendable(&r, "mfg/2").is_none(), "no manifest");
         crate::plat::fs::symlink("/etc/passwd", r.join("mfg/1/b.zip")).unwrap(); assert!(sendable(&r, "mfg/1").is_none(), "a folder holding a link is refused, listed or not"); std::fs::remove_file(r.join("mfg/1/b.zip")).unwrap();
         let o = tmp("elsewhere"); put(o.join("3/manifest.json"), &m.to_string()); put(o.join("3/a.zip"), "z"); crate::plat::fs::symlink(&o, r.join("linked")).unwrap(); assert!(sendable(&r, "linked/3").is_none(), "nor a link on the way there");
@@ -1079,8 +1208,8 @@ mod tests {
         assert!(unknown_fab_options("pcb", &json!({"layers": 4, "thickness_mm": 1.6, "finish": "enig", "castellated": true, "panelized": true})).is_empty());
         assert!(unknown_fab_options("hdi", &json!({"layers": 6, "via_fill": "epoxy_filled", "steps": 2})).is_empty());
         assert_eq!(
-            unknown_fab_options("pcb", &json!({"layers": 4, "via_fill": "epoxy_filled", "impedance": true, "impedance_tolerance_pct": 10, "stackup": "example"})),
-            vec!["impedance", "impedance_tolerance_pct", "stackup", "via_fill"]
+            unknown_fab_options("pcb", &json!({"layers": 4, "via_fill": "epoxy_filled", "impedance": 50, "impedance_tolerance_pct": 10, "stackup": "example", "back_drill": true, "blind_vias": true})),
+            vec!["back_drill", "blind_vias"]
         );
         assert!(is_accepted_order_file("main/gerbers/board-F_Cu.gtl"));
         assert!(is_accepted_order_file("main/gerbers/board-In1_Cu.g1"));
@@ -1095,10 +1224,13 @@ mod tests {
             "b.drl", "b.xln", "b.exc", "drill.txt", "b.nc", "b.cnc", "g.zip", "bom.csv", "p.step", "p.STP", "p.dxf", "overprint-print-review.json", "README.md", "a.b/c.gtl"] { assert!(is_accepted_order_file(&format!("main/{ok}")), "{ok}") }
         for bad in ["p.stl", "p.3mf", "p.obj", "p.iges", "p.igs", "b.pos", "b.bom", "b.cpl", "b.xy", "b.mnt", "b.mnb", "f.xlsx", "n.pdf", "run.sh", "b.g", "b.gabcd", "b.g-1", "b.gé", "noext", ".gbr", "a.gtl/noext", "b.fcbo", "b.fcts"] { assert!(!is_accepted_order_file(&format!("main/{bad}")), "{bad}") }
 
-        let bad = json!({"parts": [{"name": "Main", "kind": "pcb", "options": {"layers": 4, "via_fill": "epoxy_filled", "stackup": "example"}}]});
+        // #2147: a rigid board carries via fill, impedance control and a stackup; an option the server doesn't know still fails early
+        let ok = json!({"parts": [{"name": "Main", "kind": "pcb", "options": {"layers": 4, "via_fill": "epoxy_filled", "impedance": 50, "impedance_tolerance_pct": 10, "stackup": "example"}}]});
+        assert!(validate_manifest(&ok, &["main/gerbers/board-F_Cu.gtl".into()]).is_empty());
+        let bad = json!({"parts": [{"name": "Main", "kind": "pcb", "options": {"layers": 4, "via_fill": "epoxy_filled", "back_drill": true}}]});
         let probs = validate_manifest(&bad, &["main/gerbers/board-F_Cu.gtl".into(), "main/gerbers/Required_impedance_control.xlsx".into()]);
         assert_eq!(probs.len(), 2, "{probs:?}");
-        assert!(probs[0].contains("unknown option for pcb: stackup") && probs[0].contains("unknown option for pcb: via_fill"), "{}", probs[0]);
+        assert!(probs[0].contains("unknown option for pcb: back_drill") && !probs[0].contains("unknown option for pcb: via_fill"), "{}", probs[0]);
         assert!(probs[1].contains("file type not accepted") && probs[1].contains("Required_impedance_control.xlsx"), "{}", probs[1]);
     }
 

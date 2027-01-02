@@ -15,6 +15,8 @@ pub mod cef_focus;
 pub mod cef;
 #[cfg(feature = "cef")]
 pub mod cef_page;
+#[cfg(feature = "cef")]
+pub mod signin;
 pub mod demo;
 pub mod downloads;
 pub mod heatfilm;
@@ -24,6 +26,7 @@ pub mod native_child;
 pub mod studio;
 pub mod kicad_lifecycle;
 pub mod kicad_pane;
+pub mod kicad_parts;
 #[cfg(feature = "kicad-blood")]
 pub mod kicad_blood_embed;
 #[cfg(feature = "kicad-blood")]

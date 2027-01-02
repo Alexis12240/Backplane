@@ -189,9 +189,20 @@ pub fn installer_failed(p: &WinInstaller, code: Option<i32>) -> String {
     }
 }
 /// Where a pinned installer is downloaded and kept until it has run: it survives a failure and a hub restart, and the next try continues it.
-/// Windows: %LOCALAPPDATA%\Backplane\downloads (the hub's home roams, and half a gigabyte does not belong there); elsewhere `<home>/downloads`.
-pub fn download_dir(windows: bool, local_app_data: Option<&std::ffi::OsStr>, home: &Path) -> PathBuf {
-    match local_app_data.filter(|d| windows && !d.is_empty()) { Some(d) => Path::new(d).join("Backplane").join("downloads"), None => home.join("downloads") }
+/// Windows: `<BACKPLANE_PREFIX>\downloads` (or `<builds>\downloads`, else `%LOCALAPPDATA%\Backplane\downloads`, because the hub's home roams);
+/// elsewhere `<home>/downloads`.
+pub fn download_dir_in(windows: bool, env: crate::plat::dirs::Env, builds: Option<&str>, home: &Path) -> PathBuf {
+    if windows {
+        if let Some(root) = crate::plat::dirs::win_local_root_in(env, builds) {
+            return PathBuf::from(root).join("downloads");
+        }
+    }
+    home.join("downloads")
+}
+pub fn download_dir(home: &Path) -> PathBuf {
+    #[cfg(test)] { return home.join("downloads") }
+    #[cfg(not(test))]
+    download_dir_in(cfg!(windows), &crate::plat::dirs::process_env, crate::plat::dirs::process_env("BACKPLANE_BUILDS").as_deref(), home)
 }
 
 pub const CLAUDE_SH: &str = "https://claude.ai/install.sh";
@@ -430,7 +441,7 @@ $tmp = Join-Path ([IO.Path]::GetTempPath()) ('bp-codex-' + [guid]::NewGuid().ToS
 $stage = Join-Path $tmp 'stage'
 $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
 $hasCurl = Test-Path -LiteralPath $curl
-$names = @(); $why = ''
+$names = @(); $placed = @(); $keepBackups = @(); $why = ''
 try {
   New-Item -ItemType Directory -Force -Path $stage | Out-Null
   for ($i = 0; $i -lt $args.Count; $i += 5) {
@@ -473,8 +484,6 @@ try {
   }
   New-Item -ItemType Directory -Force -Path $dest | Out-Null
   $first = ''
-  $placed = @()
-  $keepBackups = @()
   foreach ($name in $names) {
     $target = Join-Path $dest $name
     if (Test-Path -LiteralPath $target -PathType Container) { throw ($target + ' is a directory') }
@@ -527,8 +536,9 @@ try {
 }
 Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 if ($dest -and (Test-Path -LiteralPath $dest -PathType Container)) {
-  Get-ChildItem -LiteralPath $dest -Filter ('.codex-stage.' + $PID + '.*') -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
-  Get-ChildItem -LiteralPath $dest -Filter ('.codex-old.' + $PID + '.*') -ErrorAction SilentlyContinue | Where-Object { $keepBackups -notcontains $_.FullName } | Remove-Item -Force -ErrorAction SilentlyContinue
+  Get-ChildItem -LiteralPath $dest -File -Force -Filter ('.codex-stage.' + $PID + '.*') -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+  $keepNames = @($keepBackups | ForEach-Object { [IO.Path]::GetFileName($_) })
+  Get-ChildItem -LiteralPath $dest -File -Force -Filter ('.codex-old.' + $PID + '.*') -ErrorAction SilentlyContinue | Where-Object { $keepNames -notcontains $_.Name } | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
 }
 if ($why) { [Console]::Error.WriteLine($why); exit 1 }
 "#;
@@ -668,17 +678,40 @@ pub fn install_notice(tool: &str, os: &str) -> String {
     }
 }
 
-/// The folder the hub puts on the PATH of its agents, for what setup installs itself: Windows `%LOCALAPPDATA%\Backplane\tools\bin`, else
-/// `$XDG_DATA_HOME/backplane/tools/bin` or `~/.local/share/backplane/tools/bin`.
-pub fn tools_dir_in(windows: bool, local_app_data: Option<&str>, xdg: Option<&str>, home: &str) -> PathBuf {
-    match (windows, local_app_data.filter(|d| !d.is_empty())) {
-        (true, Some(d)) => Path::new(d).join("Backplane").join("tools").join("bin"),
-        _ => Path::new(xdg.filter(|d| !d.is_empty()).map(String::from).unwrap_or_else(|| format!("{home}/.local/share")).as_str()).join("backplane/tools/bin"),
+/// The folder the hub puts on the PATH of its agents, for what setup installs itself: Windows `<BACKPLANE_PREFIX>\tools\bin`
+/// (or `<builds>\tools\bin`, else `%LOCALAPPDATA%\Backplane\tools\bin`), else `$XDG_DATA_HOME/backplane/tools/bin` or `~/.local/share/backplane/tools/bin`.
+pub fn tools_dir_in(windows: bool, env: crate::plat::dirs::Env, builds: Option<&str>, home: &str) -> PathBuf {
+    if windows {
+        if let Some(root) = crate::plat::dirs::win_local_root_in(env, builds) {
+            return PathBuf::from(root).join("tools").join("bin");
+        }
     }
+    let xdg = env("XDG_DATA_HOME");
+    Path::new(xdg.as_deref().unwrap_or(&format!("{home}/.local/share"))).join("backplane/tools/bin")
 }
 pub fn tools_dir() -> PathBuf {
     let home = crate::plat::dirs::home_or_empty();
-    tools_dir_in(cfg!(windows), std::env::var("LOCALAPPDATA").ok().as_deref(), std::env::var("XDG_DATA_HOME").ok().as_deref(), &home)
+    #[cfg(test)]
+    let env = |k: &str| {
+        if k == "BACKPLANE_BUILDS" { return None }
+        let val = crate::plat::dirs::process_env(k)?;
+        if matches!(k, "BACKPLANE_PREFIX" | "LOCALAPPDATA") {
+            let b = crate::plat::tmp::base();
+            let p = Path::new(&val);
+            if p.components().any(|c| matches!(c, std::path::Component::ParentDir)) { return None }
+            let b_canon = crate::plat::fs::canonicalize(&b).unwrap_or_else(|_| b.clone());
+            if !p.starts_with(&b) && !p.starts_with(&b_canon) { return None }
+            let mut anc = p;
+            while !anc.exists() { anc = anc.parent()?; }
+            if !crate::plat::fs::canonicalize(anc).is_ok_and(|c| c.starts_with(&b_canon)) { return None }
+            return Some(val);
+        }
+        Some(val)
+    };
+    #[cfg(not(test))]
+    let env = crate::plat::dirs::process_env;
+    let builds = (!cfg!(test)).then(|| crate::plat::dirs::process_env("BACKPLANE_BUILDS")).flatten();
+    tools_dir_in(cfg!(windows), &env, builds.as_deref(), &home)
 }
 
 /// What a press does for `tool` on this system, or None when the tool has no button (its guide is the way). `winget`/`node`: whether the checks found them.
@@ -840,9 +873,18 @@ fn snapshot() -> String {
     let m = STATE.lock().unwrap();
     Value::Object(m.iter().map(|(k, (s, n, b))| { let mut v = json!({"state": s, "note": n}); if let Some(b) = b { v["progress"] = json!(b); } (k.clone(), v) }).collect()).to_string()
 }
+static MOVED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// Waits for the end of the install of `tool` that runs now: whether it failed (false when none runs).
+pub async fn failed(tool: &str) -> bool {
+    loop {
+        let moved = MOVED.notified(); tokio::pin!(moved); moved.as_mut().enable();
+        match STATE.lock().unwrap().get(tool).map(|x| x.0.clone()).as_deref() { Some("running") => {} s => return s == Some("failed") }
+        moved.await
+    }
+}
 async fn say(hub: &Arc<Hub>, tool: &str, state: &str, note: &str) { say_bar(hub, tool, state, note, None).await }
 async fn say_bar(hub: &Arc<Hub>, tool: &str, state: &str, note: &str, bar: Option<f64>) {
-    STATE.lock().unwrap().insert(tool.into(), (state.into(), note.into(), bar));
+    STATE.lock().unwrap().insert(tool.into(), (state.into(), note.into(), bar)); MOVED.notify_waiters();
     hub.set_info("onboard.installs", &snapshot()).await; hub.bump_views();
 }
 /// The last line a program wrote ("" for none).
@@ -989,7 +1031,7 @@ pub async fn start(hub: &Arc<Hub>, tool: &str, winget: bool, node: bool, after: 
         say(hub, &tool, "running", "Starting.").await;
         let h = hub.clone();
         let log = hub.cfg.home.join("installs"); let _ = std::fs::create_dir_all(&log); let log = log.join(format!("{}.log", tool.replace(':', "-")));
-        let dir = download_dir(cfg!(windows), std::env::var_os("LOCALAPPDATA").as_deref(), &hub.cfg.home);
+        let dir = download_dir(&hub.cfg.home);
         tokio::spawn(async move {
             match direct(&h, &tool, pin, &dir, &log).await { Ok(()) => say(&h, &tool, "done", "Installed.").await, Err(why) => say(&h, &tool, "failed", &why).await }
             after(h).await;
@@ -1136,6 +1178,16 @@ async fn run(hub: &Arc<Hub>, tool: &str, prog: &str, args: &[String], cli_path: 
 
 #[cfg(test)]
 mod tests {
+    /// What brings the thread's Install Git button back: the end of the install that runs, and whether it failed.
+    #[tokio::test] async fn a_failed_install_is_told_to_who_waits_for_it() {
+        let set = |s: &str| { super::STATE.lock().unwrap().insert("r168-tool".into(), (s.into(), String::new(), None)); super::MOVED.notify_waiters(); };
+        assert!(!super::failed("r168-none").await, "nothing runs");
+        for (end, want) in [("failed", true), ("done", false)] {
+            set("running"); let w = tokio::spawn(super::failed("r168-tool"));
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await; set("running"); tokio::time::sleep(std::time::Duration::from_millis(30)).await; assert!(!w.is_finished());
+            set(end); assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(5), w).await.unwrap().unwrap(), want);
+        }
+    }
     use super::*;
 
     #[cfg(unix)] fn exe(p: &Path, body: &str) { crate::plat::tmp::exe(p, body) }
@@ -1418,7 +1470,7 @@ mod tests {
                         let _ = sock.flush();
                         let _ = sock.shutdown(std::net::Shutdown::Write);
                         let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(200)));
-                        let _ = sock.read(&mut chunk);
+                        while matches!(sock.read(&mut chunk), Ok(n) if n > 0) {}
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(10)),
                     Err(_) => break,
@@ -1482,8 +1534,9 @@ mod tests {
         let leftovers: Vec<_> = std::fs::read_dir(&d_lock).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(leftovers.len(), 2, "no stage/backup leftovers after rollback: {leftovers:?}");
 
-        // 5. Failed restoration during rollback preserves the .codex-old backup and reports its recovery path
-        let d_keep = root.join("rollback-keep");
+        // 5. Failed restoration during rollback preserves the .codex-old backup and reports its recovery path,
+        // even when $dest is non-canonical (e.g. contains 8.3 short names or "." segments) and differs from Get-ChildItem's FullName.
+        let d_keep = root.join(".").join("rollback-keep");
         std::fs::create_dir_all(&d_keep).unwrap();
         std::fs::write(d_keep.join("codex.exe"), b"MZ-old-codex-v1").unwrap();
         std::fs::write(d_keep.join("codex-code-mode-host.exe"), b"MZ-old-host-v1").unwrap();
@@ -1698,5 +1751,23 @@ mod tests {
         assert!(err.contains("network unreachable"), "{err}");
         assert!(!tools_no.join("codex").exists(), "unrelated failure must not silently install managed codex");
         let _ = std::fs::remove_dir_all(&r);
+    }
+    #[test] fn windows_tools_and_download_dirs_honor_prefix_and_builds() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| {
+            pairs.iter().find(|p| p.0 == k).map(|p| p.1.to_string()).filter(|v| !v.is_empty())
+        };
+        let home = Path::new("/h/hub");
+        let default_win = env(&[("LOCALAPPDATA", r"C:\Users\Ann\AppData\Local")]);
+        let with_pfx = env(&[("LOCALAPPDATA", r"C:\Users\Ann\AppData\Local"), ("BACKPLANE_PREFIX", r"D:\Backplane")]);
+        assert_eq!(download_dir_in(true, &default_win, None, home), PathBuf::from(r"C:\Users\Ann\AppData\Local\Backplane").join("downloads"));
+        assert_eq!(download_dir_in(true, &default_win, Some(r"E:\BP"), home), PathBuf::from(r"E:\BP").join("downloads"));
+        assert_eq!(download_dir_in(true, &with_pfx, Some(r"E:\BP"), home), PathBuf::from(r"D:\Backplane").join("downloads"));
+        assert_eq!(download_dir_in(false, &with_pfx, Some(r"E:\BP"), home), home.join("downloads"));
+
+        assert_eq!(tools_dir_in(true, &default_win, None, "/home/ann"), PathBuf::from(r"C:\Users\Ann\AppData\Local\Backplane").join("tools").join("bin"));
+        assert_eq!(tools_dir_in(true, &default_win, Some(r"E:\BP"), "/home/ann"), PathBuf::from(r"E:\BP").join("tools").join("bin"));
+        assert_eq!(tools_dir_in(true, &with_pfx, Some(r"E:\BP"), "/home/ann"), PathBuf::from(r"D:\Backplane").join("tools").join("bin"));
+        assert_eq!(tools_dir_in(false, &with_pfx, None, "/home/ann"), PathBuf::from("/home/ann/.local/share/backplane/tools/bin"));
+        assert_eq!(tools_dir_in(false, &env(&[("XDG_DATA_HOME", "/xdg/data")]), None, "/home/ann"), PathBuf::from("/xdg/data/backplane/tools/bin"));
     }
 }

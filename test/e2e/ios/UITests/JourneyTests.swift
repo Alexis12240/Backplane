@@ -6,12 +6,10 @@ final class Journeys: XCTestCase {
     var d: Driver!
     override func setUp() { continueAfterFailure = false }
 
-    // the fixture's threads are titled "e2e thread N" (N from 0); a row is the button with identifier thread.row.<hub>|<id>
-    // (the thread.tree.* button next to it only unfolds subthreads)
+    // Unread rows include the relative time after the title.
     private func openThread(_ n: Int, timeout: TimeInterval = 15) -> Bool {
         let want = "e2e thread \(n)"
-        let row = d.app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'thread.row.'"))
-            .containing(NSPredicate(format: "label == %@", want)).firstMatch
+        let row = d.threadRows.matching(NSPredicate(format: "label == %@ OR label BEGINSWITH %@", want, want + ",")).firstMatch
         return d.step("open \(want)", timeout: timeout, act: {
             // the list keeps its scroll position after a back: look above first, then page down
             if !row.exists { for _ in 0..<3 { d.app.swipeDown(velocity: .fast) } }
@@ -32,7 +30,7 @@ final class Journeys: XCTestCase {
         let addr = d.el("pair.address")
         guard d.step("pairing screen", act: {}, expect: { addr.exists }) else { return }
         d.step("type the pairing link", act: { d.tap(addr); d.type(addr, d.inviteLink ?? d.link) }, expect: { d.el("pair.connect").isEnabled })
-        d.step("connect", timeout: 30, act: { d.tap(d.el("pair.connect")) }, expect: { d.app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'thread.row.' OR identifier BEGINSWITH 'project.header.'")).firstMatch.exists || d.app.buttons["Skip"].exists })
+        d.step("connect", timeout: 30, act: { d.tap(d.el("pair.connect")) }, expect: { d.threadRows.firstMatch.exists || d.app.buttons["data.home.search"].exists || d.app.buttons["Skip"].exists })
         for _ in 0..<4 { d.skipTour() }
         d.shot("paired")
     }
@@ -41,7 +39,7 @@ final class Journeys: XCTestCase {
         d = Driver("projects-threads"); defer { d.finish() }
         d.launch()
         tab("Threads")
-        guard d.step("project list", act: {}, expect: { d.app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'project.header.'")).firstMatch.exists }) else { return }
+        guard d.step("project list", act: {}, expect: { d.app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'data.project.' AND NOT (identifier BEGINSWITH 'data.project.add')")).firstMatch.exists }) else { return }
         guard openThread(0) else { return }
         d.step("scroll 3 screens", act: { for _ in 0..<3 { d.app.swipeUp(velocity: .fast) } }, expect: { true })
         back()
@@ -227,6 +225,41 @@ final class Journeys: XCTestCase {
         let painted = rows.firstMatch.waitForExistence(timeout: 10)
         d.steps.append(["do": "relaunch: the saved threads show", "tap_epoch_ms": (Date().timeIntervalSince1970 * 1000).rounded(), "tap_ms": 0, "result_ms": d.ms(t0), "ok": painted])
         d.shot("relaunch")
+    }
+
+    // A new thread starts as the desktop's does (scripts/mobile/data-hub.sh, project "demo"): the sheet says the approval level before Start, one thread goes
+    // as it is and one with a level picked by hand. What each was made with is read back from the hub by whoever runs this.
+    func test_new_thread_defaults() {
+        d = Driver("new-thread-defaults"); defer { d.finish() }
+        d.launch()
+        func sheet() -> Bool {
+            let plus = d.app.buttons["data.new"]; _ = plus.waitForExistence(timeout: 20)
+            let later = d.app.buttons["alerts.later"]; if later.exists { later.tap() }
+            let b = d.app.buttons["data.new.thread"]
+            for _ in 0..<10 where !b.exists { if plus.isHittable { plus.tap() }; _ = b.waitForExistence(timeout: 2) }
+            return d.step("new thread sheet", act: { b.tap() }, expect: { d.el("data.thread.new.text").exists })
+        }
+        func says(_ level: String) -> Bool { d.step("it says \(level)", act: {}, expect: { d.el("data.thread.new.approval").label.contains(level) }) }
+        func start(_ words: String) {
+            d.type(d.el("data.thread.new.text"), words)
+            // the system keyboard's own tip, once per fresh simulator
+            let tip = d.app.buttons["Continue"]; if tip.exists { tip.tap(); sleep(1) }
+            d.shot(words.replacingOccurrences(of: " ", with: "-"))
+            d.step("start \(words)", timeout: 30, act: { d.tap(d.el("data.thread.new.start")) }, expect: { d.el("thread.composer").exists && !d.el("data.thread.new.text").exists })
+        }
+        guard sheet(), says("Full access") else { return }
+        start("defaults as they are")
+        // (a launch would open this thread again)
+        d.step("back to the list", act: { d.tap(d.app.buttons["data.back"]) }, expect: { d.app.buttons["data.new"].exists })
+        guard sheet(), says("Full access") else { return }
+        d.tap(d.el("data.thread.new.approval"))
+        let pick = d.el("data.pick.runtime.approval-required")
+        for _ in 0..<12 where !(pick.exists && pick.isHittable) { d.app.swipeUp() }
+        d.step("pick Approval required", act: { d.tap(pick) }, expect: { pick.isSelected })
+        d.shot("picked")
+        d.tap(d.el("data.picker.done"))
+        guard says("Approval required") else { return }
+        start("picked by hand")
     }
 
     // The composer's own commands on a Rust hub seeded by the lane rig (project "demo": t1 "Fix the ecc83 board", t2 "BOM review"; stand-in agents):
@@ -567,6 +600,288 @@ final class Journeys: XCTestCase {
         Thread.sleep(forTimeInterval: 1.5); d.shot("05-share-sheet")
     }
 
+    /// The System tab (DataViewer.swift DataSystemTab) against scripts/mobile/ios-system-journey.sh's hub: a project's two-board system is listed, a
+    /// press opens a board on the Board tab, and "Open the 3D assembly" opens both boards on the Mech tab.
+    func test_system() {
+        d = Driver("system"); defer { d.finish() }
+        d.app.terminate()
+        // No BACKPLANE_VTAB: it picks its tab again whenever the files are read, which a press here causes.
+        d.app.launchEnvironment = ["BACKPLANE_LINK": d.link, "BACKPLANE_SELECT": "viewer:t1", "BACKPLANE_PERFORMANCE": "1"]
+        d.app.launch(); d.skipTour()
+        let sb = XCUIApplication(bundleIdentifier: "com.apple.springboard"); if sb.buttons["Allow"].waitForExistence(timeout: 4) { sb.buttons["Allow"].tap() }
+        let page = d.el("data.vtab.System"), list = d.el("data.system.list"), assembly = d.el("data.system.0.assembly")
+        // What was opened must stay: a page that falls back to the list is a failure.
+        func stays(_ what: String, _ shot: String, _ there: () -> Bool) {
+            Thread.sleep(forTimeInterval: 10)
+            d.step(what, timeout: 90, act: {}, expect: { !list.exists && there() })
+            d.shot(shot)
+        }
+        guard d.step("the viewer has a System tab", timeout: 60, act: {}, expect: { page.exists }),
+              d.step("it lists the system and its assembly", timeout: 60, act: { d.tap(page) }, expect: { d.label("Two-Board Mezzanine Sample").exists && assembly.exists }) else { d.shot("00-stuck"); return }
+        let boards = d.app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'data.system.0.board.'"))
+        d.step("both boards are listed and can be opened", act: {}, expect: { boards.count == 2 && boards.element(boundBy: 0).isEnabled && boards.element(boundBy: 1).isEnabled })
+        d.shot("01-system")
+        d.step("a board leaves the list", timeout: 30, act: { d.tap(boards.element(boundBy: 1)) }, expect: { !list.exists })
+        stays("the board is drawn and stays", "02-board") { self.d.el("data.viewer.surface").exists }
+        guard d.step("the System tab is back", timeout: 60, act: { d.tap(page) }, expect: { assembly.exists }) else { d.shot("02-stuck"); return }
+        d.step("the assembly leaves the list", timeout: 30, act: { d.tap(assembly) }, expect: { !list.exists })
+        stays("the 3D assembly is drawn and stays", "03-assembly") { (self.d.el("data.mech.surface").value as? String ?? "").contains("system.kicad_mbasm") }
+    }
+
+    /// Box select and an agent at work (AgentLive.swift, BoxSelect.swift) against scripts/mobile/ios-duo-journey.sh's hub. A phone has the prompt bar over the
+    /// viewer and the banner over the thread; a wide screen has the viewer beside the thread, and the chip in its composer.
+    private func duo(_ page: String, _ more: [String: String] = [:]) {
+        d.app.terminate()
+        let wide = d.env["DUO_WIDE"] == "1"
+        d.app.launchEnvironment = ["BACKPLANE_LINK": d.link, "BACKPLANE_SELECT": wide || page.isEmpty ? "t1" : "viewer:t1", "BACKPLANE_VTAB": page, "BACKPLANE_PERFORMANCE": "1"]
+            .merging(wide ? ["BACKPLANE_DUO": "pane,nosidebar"] : [:]) { a, _ in a }.merging(more) { _, b in b }
+        d.app.launch(); d.skipTour()
+        let sb = XCUIApplication(bundleIdentifier: "com.apple.springboard"); if sb.buttons["Allow"].waitForExistence(timeout: 2) { sb.buttons["Allow"].tap() }
+    }
+    private func drag(_ e: XCUIElement, _ a: CGVector, _ b: CGVector) {
+        e.coordinate(withNormalizedOffset: a).press(forDuration: 0.05, thenDragTo: e.coordinate(withNormalizedOffset: b), withVelocity: .slow, thenHoldForDuration: 0.1)
+    }
+    /// Run on the wide simulator. Measure the grip's displacement so the test also checks the actual layout after each gesture.
+    func test_duo_split() {
+        d = Driver("duo-split"); defer { d.finish() }
+        duo("Files", ["BACKPLANE_DUO_FRAME": "626x890", "BACKPLANE_DUO": "pane,nosidebar", "BACKPLANE_SELECT": "t1"])
+        let grip = d.el("duo.split")
+        guard d.step("the upright divider is reachable", timeout: 60, act: {}, expect: { grip.isHittable }) else { return }
+        let middle = grip.frame.midY
+        func move(_ dy: CGFloat) {
+            let start = grip.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            start.press(forDuration: 0.1, thenDragTo: start.withOffset(CGVector(dx: 0, dy: dy)), withVelocity: .slow, thenHoldForDuration: 0.1)
+        }
+        guard d.step("drag up to a 312 point viewer", act: { move(-134) },
+                     expect: { grip.exists && abs(grip.frame.midY - middle + 133) < 2 }) else { return }
+        d.shot("low")
+        guard d.step("drag down to leave 300 points for the thread", act: { move(278) },
+                     expect: { grip.exists && abs(grip.frame.midY - middle - 145) < 2 }) else { return }
+        d.shot("high")
+        d.step("double tap restores the crease", act: { grip.doubleTap() },
+               expect: { grip.exists && abs(grip.frame.midY - middle) < 2 })
+        d.shot("reset")
+    }
+
+    /// The composer's model held: one touch brings the favorites up, slides onto one and lets go (FavoriteModelsMenu.swift), in both of the iPhone Duo's
+    /// sizes, without and with the keyboard. data-hub.sh's hub with FAVORITES=1 (opencode is not installed there).
+    /// FAVORITES=1 JOURNEYS=favorites scripts/mobile/ios-duo-journey.sh duo wide (the Duo simulator is a folded one; wide stands in for the open one).
+    func test_favorites() {
+        d = Driver("favorites"); defer { d.finish() }
+        let chip = d.el("data.thread.model"), menu = d.el("data.favorites")
+        func row(_ key: String) -> XCUIElement { d.el("data.fav." + key) }
+        func middle(_ e: XCUIElement) -> XCUICoordinate { e.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)) }
+        func slide(to p: XCUICoordinate) { middle(chip).press(forDuration: 0.7, thenDragTo: p, withVelocity: .slow, thenHoldForDuration: 1.5) }
+        func at(_ p: CGPoint) -> XCUICoordinate { d.app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: p.x, dy: p.y)) }
+        for frame in [d.env["DUO_WIDE"] == "1" ? "626x890" : "own"] {
+            duo("", frame == "own" ? ["BACKPLANE_DUO": "", "BACKPLANE_SELECT": "t1"] : ["BACKPLANE_DUO_FRAME": frame, "BACKPLANE_DUO": "", "BACKPLANE_SELECT": "t1"])
+            guard d.step("\(frame): the thread is open", timeout: 60, act: {}, expect: { chip.exists && chip.isHittable }) else { return }
+            for keys in [false, true] {
+                let name = frame + (keys ? "-keyboard" : "")
+                if keys { d.step("\(name): the keyboard is up", act: { d.tap(d.el("thread.composer")) }, expect: { d.app.keyboards.firstMatch.exists }); Thread.sleep(forTimeInterval: 1) }
+                guard chip.exists else { d.note("\(name): no chip while typing (the model is in the + menu)"); continue }
+                // held and let go where it is: it stays, clear of the chip and whole on the screen; its rows say where to slide
+                guard d.step("\(name): held, it stays open", act: { middle(chip).press(forDuration: 0.8) }, expect: { menu.exists && row("claude/sonnet").exists }) else { return }
+                Thread.sleep(forTimeInterval: 0.4)
+                d.shot(name + "-open")
+                let opus = row("claude/opus").frame, sonnet = row("claude/sonnet").frame, off = row("opencode/glm-5").frame, c = chip.frame
+                d.step("\(name): beside the chip, 44 pt rows, the unavailable one off", act: {}, expect: {
+                    opus.height >= 44 && !opus.intersects(c) && (sonnet.maxY <= opus.minY + 1) && off.minY > 0 && !row("opencode/glm-5").isEnabled && row("claude/sonnet").isEnabled })
+                d.step("\(name): a touch beside it puts it away", act: { at(CGPoint(x: sonnet.maxX + 40, y: off.minY - 30)).tap() }, expect: { !menu.exists })
+                d.step("\(name): the keyboard is as it was", act: {}, expect: { d.app.keyboards.firstMatch.exists == keys })
+                // one touch each from here
+                func on(_ key: String) -> Bool { middle(chip).press(forDuration: 0.8); let yes = row(key).waitForExistence(timeout: 3) && row(key).isSelected; at(CGPoint(x: sonnet.maxX + 40, y: off.minY - 30)).tap(); return yes }
+                d.step("\(name): slide onto sonnet and let go", act: { slide(to: at(CGPoint(x: sonnet.midX, y: sonnet.midY))) }, expect: { !menu.exists })
+                d.step("\(name): the thread is on sonnet", timeout: 20, act: {}, expect: { on("claude/sonnet") })
+                d.step("\(name): let go outside", act: { slide(to: at(CGPoint(x: sonnet.maxX + 40, y: off.minY - 30))) }, expect: { !menu.exists })
+                d.step("\(name): let go on the unavailable one", act: { slide(to: at(CGPoint(x: off.midX, y: off.midY))) }, expect: { !menu.exists })
+                d.step("\(name): still on sonnet", timeout: 20, act: {}, expect: { on("claude/sonnet") })
+                d.step("\(name): left open, a tap picks opus", act: { middle(chip).press(forDuration: 0.8); d.tap(row("claude/opus")) }, expect: { !menu.exists })
+                d.step("\(name): the thread is on opus", timeout: 20, act: {}, expect: { on("claude/opus") })
+                d.step("\(name): the keyboard is still as it was", act: {}, expect: { d.app.keyboards.firstMatch.exists == keys })
+            }
+            let star = d.el("data.star.claude/haiku")
+            d.step("\(frame): a quick drag from it is no press of it", act: { middle(chip).press(forDuration: 0.02, thenDragTo: middle(chip).withOffset(CGVector(dx: 0, dy: -160)), withVelocity: .fast, thenHoldForDuration: 0.6) },
+                   expect: { !menu.exists && !star.exists })
+            d.step("\(frame): a tap opens the full picker", act: { d.tap(chip) }, expect: { !menu.exists && star.exists })
+            d.shot(frame + "-picker")
+        }
+    }
+
+    func test_duo_box() {
+        d = Driver("duo-box"); defer { d.finish() }
+        let wide = d.env["DUO_WIDE"] == "1"
+        for page in ["Board", "Schematic"] {
+            duo(page)
+            guard d.step("\(page) offers the box", timeout: 60, act: {}, expect: { d.el("viewer.mode.select").exists }) else { return }
+            Thread.sleep(forTimeInterval: 2)
+            d.tap(d.el("viewer.mode.select"))
+            d.step("a drag on the \(page) puts a chip in the composer", timeout: 25, act: { drag(d.el("data.viewer.surface"), CGVector(dx: 0.25, dy: 0.35), CGVector(dx: 0.75, dy: 0.62)) },
+                   expect: { d.el("composer.selection").exists })
+            d.shot(page + "-boxed")
+            if !wide { d.step("the prompt bar is there without a composer", act: {}, expect: { d.el("viewer.box.prompt").exists }) }
+            if page == "Board", !wide {
+                d.type(d.el("viewer.box.prompt"), "Move these left")
+                d.shot("prompt")
+                d.step("Send takes the selection away", act: { d.tap(d.el("viewer.box.send")) }, expect: { !d.el("composer.selection").exists })
+            } else {
+                d.step("x takes the selection and its box away", act: { d.tap(d.el("composer.selection.drop")) }, expect: { !d.el("composer.selection").exists })
+                Thread.sleep(forTimeInterval: 1); d.shot(page + "-dropped")
+            }
+        }
+        duo("Mech")
+        guard d.step("the model offers the box", timeout: 90, act: {}, expect: { d.el("viewer.mode.select").exists }) else { return }
+        Thread.sleep(forTimeInterval: 2)
+        d.tap(d.el("viewer.mode.select"))
+        d.step("a drag on the model puts a chip in the composer", timeout: 25, act: { drag(d.el("data.mech.surface"), CGVector(dx: 0.25, dy: 0.35), CGVector(dx: 0.75, dy: 0.65)) },
+               expect: { d.el("composer.selection").exists })
+        d.shot("Mech-boxed")
+    }
+    /// A mark's whole life under a thumb: placed by a tap, moved, resized, typed and typed again, deleted and back; two fingers zoom with a tool in hand; sent.
+    func test_viewer_marks() {
+        d = Driver("viewer-marks"); defer { d.finish() }
+        let wide = d.env["DUO_WIDE"] == "1"
+        func at(_ e: XCUIElement, _ x: CGFloat, _ y: CGFloat) -> XCUICoordinate { e.coordinate(withNormalizedOffset: CGVector(dx: x, dy: y)) }
+        func pull(_ from: CGPoint, _ dx: CGFloat, _ dy: CGFloat) {
+            let o = d.app.coordinate(withNormalizedOffset: .zero)
+            let a = o.withOffset(CGVector(dx: from.x, dy: from.y))
+            a.press(forDuration: 0.05, thenDragTo: a.withOffset(CGVector(dx: dx, dy: dy)), withVelocity: .slow, thenHoldForDuration: 0.1)
+        }
+        func near(_ a: CGFloat, _ b: CGFloat, _ by: CGFloat = 8) -> Bool { abs(a - b) <= by }
+        for page in ["Board", "Schematic"] {
+            duo(page)
+            let face = d.el("data.viewer.surface"), mark = d.el("design.mark.0")
+            guard d.step("\(page) has its modes", timeout: 60, act: {}, expect: { ["move", "select", "text", "box", "arrow"].allSatisfy { d.el("viewer.mode." + $0).exists } }) else { return }
+            Thread.sleep(forTimeInterval: 2)
+            d.tap(d.el("viewer.mode.box"))
+            guard d.step("a tap places a box", act: { at(face, 0.45, 0.4).tap() }, expect: { mark.exists }) else { return }
+            var was = mark.frame
+            d.step("a corner resizes it", act: { pull(CGPoint(x: was.maxX, y: was.maxY), 40, 30) }, expect: { near(mark.frame.width, was.width + 40) && near(mark.frame.height, was.height + 30) && near(mark.frame.minX, was.minX) })
+            was = mark.frame
+            d.step("a drag in it moves it", act: { pull(CGPoint(x: was.midX, y: was.midY), -30, 25) }, expect: { near(mark.frame.minX, was.minX - 30) && near(mark.frame.minY, was.minY + 25) && near(mark.frame.width, was.width) })
+            was = mark.frame
+            d.step("two fingers zoom with Box in hand", act: { face.pinch(withScale: 1.6, velocity: 1) }, expect: { mark.frame.width > was.width * 1.25 && !d.el("design.mark.1").exists })
+            d.shot(page + "-box")
+            d.step("Delete takes it away", act: { if !d.el("design.mark.delete").exists { mark.tap() }; d.tap(d.el("design.mark.delete")) }, expect: { !mark.exists })
+            d.step("Undo brings it back", act: { d.tap(d.el("design.undo")) }, expect: { mark.exists })
+            was = mark.frame
+            d.tap(d.el("viewer.mode.text"))
+            d.step("a tap opens a text box", act: { at(face, wide ? 0.1 : 0.3, 0.72).tap() }, expect: { d.el("design.mark.words").exists })
+            let still = was
+            d.type(d.el("design.mark.words"), "Move this")
+            d.shot(page + "-typing")
+            d.step("Done leaves the words on the \(page)", act: { d.tap(d.el("design.mark.done")) }, expect: { d.el("design.mark.1").label.hasSuffix("Move this") })
+            d.step("and the view is back where it was", act: {}, expect: { near(mark.frame.minY, still.minY, 3) && near(mark.frame.width, still.width, 3) })
+            d.step("Edit text types on", act: { d.tap(d.el("design.mark.edit")); d.type(d.el("design.mark.words"), " left"); d.tap(d.el("design.mark.done")) }, expect: { d.el("design.mark.1").label.hasSuffix("Move this left") })
+            d.tap(d.el("viewer.mode.arrow"))
+            d.step("a drag draws an arrow", act: { at(face, 0.75, 0.3).press(forDuration: 0.05, thenDragTo: at(face, 0.6, 0.45)) }, expect: { d.el("design.mark.2").exists })
+            d.shot(page + "-marks")
+            d.tap(d.el("viewer.mode.move"))
+            was = mark.frame
+            d.step("in Move one finger moves the \(page) and its marks", act: { at(face, 0.08, 0.9).press(forDuration: 0.05, thenDragTo: at(face, 0.3, 0.9)) }, expect: { mark.frame.minX > was.minX + 30 })
+            d.step("pulled to the right again and again, the \(page) stays", act: {
+                for x in [0.08, 0.3, 0.5, 0.08, 0.3, 0.5] { at(face, x, 0.9).press(forDuration: 0, thenDragTo: at(face, x + 0.25, 0.9), withVelocity: .fast, thenHoldForDuration: 0) }
+            }, expect: { mark.exists && d.el("viewer.mode.move").exists })
+            d.step("Send takes them to the thread", timeout: 25, act: { d.tap(d.el("design.review")); d.tap(d.el("design.send")) }, expect: { !mark.exists && !d.el("design.send").exists })
+        }
+        duo("Mech")
+        guard d.step("the model has the modes", timeout: 90, act: {}, expect: { d.el("viewer.mode.arrow").exists }) else { return }
+        Thread.sleep(forTimeInterval: 3)
+        let face = d.el("data.mech.surface"), mark = d.el("design.mark.0")
+        d.tap(d.el("viewer.mode.arrow"))
+        d.step("a tap points an arrow at the model", act: { at(face, 0.5, 0.45).tap() }, expect: { mark.exists })
+        d.shot("Mech-arrow")
+        d.tap(d.el("viewer.mode.move"))
+        let was = mark.frame
+        d.step("the arrow stays on its spot while the model turns", act: { at(face, 0.3, 0.3).press(forDuration: 0.05, thenDragTo: at(face, 0.6, 0.35)) }, expect: { mark.exists && (!near(mark.frame.minX, was.minX, 2) || !near(mark.frame.minY, was.minY, 2)) })
+        d.shot("Mech-turned")
+        if !wide { d.step("Back leaves the viewer", act: { d.back() }, expect: { !d.el("viewer.mode.arrow").exists }) }
+    }
+    /// The phone on its side: every mode in reach, the words above the keyboard, and the view back where it was after them.
+    func test_viewer_side() {
+        d = Driver("viewer-side"); defer { XCUIDevice.shared.orientation = .portrait; d.finish() }
+        XCUIDevice.shared.orientation = .landscapeLeft
+        duo("Board", ["BACKPLANE_VIEWER_SIDE": "1"])
+        guard d.step("the modes are there", timeout: 60, act: {}, expect: { d.el("viewer.mode.text").exists }) else { return }
+        Thread.sleep(forTimeInterval: 2)
+        d.note("window \(d.app.frame.size)")
+        d.step("the phone lies on its side", act: {}, expect: { d.app.frame.width > d.app.frame.height })
+        let face = d.el("data.viewer.surface"), words = d.el("design.mark.words"), done = d.el("design.mark.done"), mark = d.el("design.mark.0")
+        d.shot("side")
+        d.step("on its side every mode can be tapped", act: {}, expect: { ["move", "select", "text", "box", "arrow"].allSatisfy { d.el("viewer.mode." + $0).isHittable } })
+        d.tap(d.el("viewer.mode.box"))
+        d.step("a tap places a box", act: { face.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45)).tap() }, expect: { mark.exists })
+        d.shot("box")
+        let was = mark.frame
+        d.tap(d.el("viewer.mode.text"))
+        d.step("a tap opens a text box", act: { face.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.85)).tap() }, expect: { words.exists })
+        guard words.exists else { return }
+        d.type(words, "Move this"); d.shot("typing")
+        d.step("its words stand above the keyboard", act: {}, expect: { words.isHittable && done.isHittable && words.frame.maxY <= d.app.keyboards.firstMatch.frame.minY + 1 })
+        d.step("Done puts the view back", act: { d.tap(done) }, expect: { !words.exists && abs(mark.frame.minY - was.minY) < 3 })
+        d.shot("done")
+    }
+    /// Fast typing in a mark's field loses nothing.
+    func test_marks_typing() {
+        d = Driver("marks-typing"); defer { d.finish() }
+        duo("Board")
+        let face = d.el("data.viewer.surface"), words = d.el("design.mark.words"), all = "one two three four five six seven eight nine ten"
+        guard d.step("the modes are there", timeout: 60, act: {}, expect: { d.el("viewer.mode.text").exists }) else { return }
+        Thread.sleep(forTimeInterval: 2)
+        d.tap(d.el("viewer.mode.text"))
+        for n in 1...5 {
+            d.step("text box \(n) opens", act: { face.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.72)).tap() }, expect: { words.exists })
+            guard words.exists else { return }
+            d.type(words, all); d.note("field: \(words.value as? String ?? "")")
+            d.step("text box \(n) has all its words", act: { d.tap(d.el("design.mark.done")) }, expect: { d.el("design.mark.0").label.hasSuffix(all) })
+            d.tap(d.el("design.mark.delete"))
+        }
+    }
+    func test_duo_solidcraft() {
+        d = Driver("duo-solidcraft"); defer { d.finish() }
+        duo("Mech")
+        guard d.step("SolidCraft Web opens", timeout: 60, act: { let step = d.app.buttons["bracket.step"].firstMatch; if step.waitForExistence(timeout: 50) { step.tap() }; d.tap(d.el("data.mech.solidcraft")) }, expect: { d.el("data.solidcraft.close").exists }) else { return }
+        guard d.step("it is ready and offers the box", timeout: 150, act: {}, expect: { d.el("data.solidcraft.box").exists }) else { return }
+        Thread.sleep(forTimeInterval: 4); d.shot("ready")
+        d.tap(d.el("data.solidcraft.box"))
+        let web = d.app.webViews.firstMatch
+        d.step("a drag over the page selects in SolidCraft", timeout: 30, act: { drag(web, CGVector(dx: 0.3, dy: 0.3), CGVector(dx: 0.75, dy: 0.7)) }, expect: { d.el("composer.selection").exists })
+        d.shot("boxed")
+        d.step("x", act: { d.tap(d.el("composer.selection.drop")) }, expect: { !d.el("composer.selection").exists })
+        d.step("Attach selection takes what is selected", timeout: 20, act: { d.tap(d.el("data.solidcraft.attach")) }, expect: { d.el("composer.selection").exists })
+        d.shot("attached")
+    }
+    func test_duo_live() {
+        d = Driver("duo-live"); defer { d.finish() }
+        let wide = d.env["DUO_WIDE"] == "1"
+        func acts(_ kind: String, _ path: String, _ steps: [(String, String, [String], [String], [Double])]) -> String {
+            let all = steps.map { s in ["kind": kind, "path": path, "phase": s.0, "summary": s.1, "target_refs": s.2, "target_nets": s.3, "focus_bbox_mm": s.4, "ttl_ms": 6000] as [String: Any] }
+            return String(data: try! JSONSerialization.data(withJSONObject: all), encoding: .utf8)!
+        }
+        let board = acts("board", "ecc83.kicad_pcb", [("move", "Moving U1 (149.23, 113.66 mm)", ["U1"], [], [149.225, 113.665, 149.225, 113.665]), ("route", "Routing GND", [], ["GND"], []), ("edit", "Editing R1", ["R1", "C1"], [], [])])
+        duo("Board", ["BACKPLANE_LIVE": board])
+        guard d.step("the pill says what the agent does", timeout: 60, act: {}, expect: { d.el("viewer.live.pill").exists }) else { return }
+        for i in 0..<3 { Thread.sleep(forTimeInterval: 3); d.shot("board-\(i)") }
+        d.step("a finger on the board pauses following", act: { drag(d.el("data.viewer.surface"), CGVector(dx: 0.6, dy: 0.7), CGVector(dx: 0.3, dy: 0.5)) }, expect: { d.el("viewer.live.recenter").exists })
+        d.shot("paused")
+        d.step("Re-center follows again", act: { d.tap(d.el("viewer.live.recenter")) }, expect: { d.el("viewer.live.follow").exists && !d.el("viewer.live.recenter").exists })
+        Thread.sleep(forTimeInterval: 1); d.shot("recentered")
+        duo("Mech", ["BACKPLANE_LIVE": acts("mech", d.env["DUO_MODEL"].flatMap { $0.isEmpty ? nil : $0 } ?? "mech/bracket.step", [("edit", "Filleting F12", [], [], [])])])
+        _ = d.el("viewer.mode.select").waitForExistence(timeout: 90)
+        d.step("the model says it too", timeout: 60, act: {}, expect: { d.el("viewer.live.pill").exists && d.el("viewer.live.follow").exists })
+        Thread.sleep(forTimeInterval: 1); d.shot("mech")
+        duo("Schematic", ["BACKPLANE_LIVE": board])
+        d.step("a step on another page opens it", timeout: 60, act: { _ = d.el("viewer.live.pill").waitForExistence(timeout: 50); d.tap(d.el("viewer.live.pill")) }, expect: { d.el("viewer.live.follow").exists })
+        d.shot("jumped")
+        if !wide {
+            duo("", ["BACKPLANE_LIVE": board])
+            guard d.step("the thread shows the banner", timeout: 60, act: {}, expect: { d.el("thread.live").exists }) else { return }
+            d.shot("banner")
+            d.step("one press opens the viewer at work", timeout: 40, act: { d.tap(d.el("thread.live")) }, expect: { d.el("viewer.live.follow").exists })
+            Thread.sleep(forTimeInterval: 2); d.shot("banner-opened")
+        }
+    }
+
     /// The BOM and Checks panels under the schematic (DataMgmt.swift; Android: scripts/mobile/android-mgmt.sh) against scripts/mobile/ios-mgmt-journey.sh's
     /// hub: the tabs of the strip, the BOM's rows with stock in words, a line's MPN written into the saved schematic and put back, the findings by rule.
     func test_mgmt() {
@@ -683,7 +998,7 @@ final class Journeys: XCTestCase {
         guard d.step("A's model is drawn", timeout: 60, act: {}, expect: { shown().contains("2|\(rootA)|") }) else { return }
         let rows = d.app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'data.thread.row.'"))
         func go(_ t: String, _ tab: String) {
-            d.tap(d.el("data.back")); d.tap(d.el("data.back"))
+            d.back(); d.back()
             let row = d.app.buttons["data.thread.row." + t]
             if !row.waitForExistence(timeout: 8) { _ = rows.firstMatch.waitForExistence(timeout: 2) }
             d.tap(row); d.tap(d.el("data.thread.viewer")); d.tap(d.el("data.vtab." + tab))
@@ -1266,6 +1581,7 @@ extension Journeys {
         }
         func shot(_ name: String) { sleep(1); d.shot(name) }
         func tap(_ id: String) { d.tap(d.el(id)) }
+        func more(_ tool: String) { tap("viewer.mode.more"); tap("viewer.mode." + tool) }
         guard see("data.thread.design") else { return }
         shot("thread")
         d.app.buttons["data.thread.design"].firstMatch.tap()
@@ -1311,7 +1627,7 @@ extension Journeys {
         shot("finding")
         if d.el("mgmt.close").exists { tap("mgmt.close") }
         tap("data.vtab.Schematic")
-        guard see("data.viewer.sheets"), see("design.markup") else { return }
+        guard see("data.viewer.sheets"), see("viewer.mode.box") else { return }
         sleep(2)
         shot("schematic")
         if d.el("data.viewer.sheets").exists {
@@ -1321,8 +1637,7 @@ extension Journeys {
             guard d.step("Child sheet", act: {}, expect: { child.exists }) else { return }
             child.tap(); sleep(2); shot("subsheet")
         }
-        tap("design.markup")
-        tap("design.tool.Pin")
+        more("pin")
         d.app.coordinate(withNormalizedOffset: CGVector(dx: 0.42, dy: 0.59)).tap()
         shot("sheet-markup")
         tap("design.review")
@@ -1349,17 +1664,16 @@ extension Journeys {
         d.app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'data.review.resolve.'")).firstMatch.tap()
         shot("resolved")
         d.app.buttons["Done"].firstMatch.tap()
-        tap("design.markup")
-        guard see("design.review") else { return }
         func location(_ x: CGFloat, _ y: CGFloat) -> XCUICoordinate {
             d.app.coordinate(withNormalizedOffset: CGVector(dx: x, dy: y))
         }
+        more("pen")
         location(0.3, 0.55).press(forDuration: 0.2, thenDragTo: location(0.5, 0.46))
-        tap("design.tool.Arrow")
+        tap("viewer.mode.arrow")
         location(0.7, 0.65).press(forDuration: 0.2, thenDragTo: location(0.53, 0.56))
-        tap("design.tool.Pin")
+        more("pin")
         location(0.5, 0.52).tap()
-        tap("design.tool.Polygon")
+        more("polygon")
         location(0.24, 0.59).press(forDuration: 0.2, thenDragTo: location(0.4, 0.65))
         shot("markup")
         tap("design.review")
@@ -1535,5 +1849,51 @@ extension Journeys {
         d.step("nothing of it stays", timeout: 15, act: { _ = d.ctl("/kill") }, expect: { !sees("Reply six.") && !d.el("data.para").exists })
         d.step("the hub is back: the next reply shows as it is written", timeout: 60, act: { _ = d.ctl("/start"); sleep(6); write("seven", 900, 150) }, expect: { texts("Reply seven.").count == 1 && writing("seven") })
         _ = posted("seven")
+    }
+}
+
+/// Select text on a message, as in Messages (mobile/ios/Backplane/SelectText.swift). No hub: the app draws SELECT_MD as a conversation's two rows.
+/// env (TEST_RUNNER_*): SELECT_MD=<a Markdown file>, OUT=<folder for the pictures>.
+final class SelectText: XCTestCase {
+    func testSelectText() throws {
+        continueAfterFailure = false
+        let env = ProcessInfo.processInfo.environment
+        guard let md = env["SELECT_MD"], let out = env["OUT"] else { throw XCTSkip("SELECT_MD and OUT are not set") }
+        let app = XCUIApplication(bundleIdentifier: env["APP_ID"] ?? "dev.backplane.gpui")
+        app.launchEnvironment = ["BACKPLANE_MDPREVIEW": md, "BACKPLANE_MDPREVIEW_ROWS": "1"]
+        app.launch()
+        func shot(_ n: String) { try? XCUIScreen.main.screenshot().pngRepresentation.write(to: URL(fileURLWithPath: "\(out)/select-\(n).png")) }
+        let words = app.textViews.firstMatch   // the only one on this screen (the row's own identifier covers the view's)
+        func select(_ text: String) {
+            let t = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
+            XCTAssertTrue(t.waitForExistence(timeout: 15), "the message shows")
+            t.press(forDuration: 1.0)
+            let b = app.buttons["data.entry.select"]
+            XCTAssertTrue(b.waitForExistence(timeout: 5), "the menu has Select text"); shot("menu")
+            b.tap(); sleep(1); shot("pressed")
+            XCTAssertTrue(words.waitForExistence(timeout: 5), "its words stand selectable")
+        }
+        func menu(_ name: String) -> XCUIElement { app.descendants(matching: .any).matching(NSPredicate(format: "label == %@ AND (elementType == %d OR elementType == %d)", name, XCUIElement.ElementType.menuItem.rawValue, XCUIElement.ElementType.button.rawValue)).firstMatch }
+
+        // the reply: every block's words, in one selection, without the Markdown's marks
+        select("each rail"); shot("reply")
+        XCTAssertTrue(menu("Copy").waitForExistence(timeout: 5), "the system's menu comes with the selection")
+        let all = words.value as? String ?? ""
+        for w in ["The divider", "R1", "10k", "kicad-cli", "Check the"] { XCTAssertTrue(all.contains(w), "\(w) in \(all)") }
+        for w in ["**", "```", "|", "## "] { XCTAssertFalse(all.contains(w), "\(w) in \(all)") }
+        // one word of it: a double tap, then Copy; the message is back after it
+        words.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 30, dy: 22)).doubleTap(); sleep(1); shot("word")
+        XCTAssertTrue(words.exists, "a double tap selects a word and stays")
+        // drag the end handle to the end of the line: the selection grows to "The divider" (run with SELECT_MD's heading; the caller reads the pasteboard)
+        let at = words.frame, zero = app.coordinate(withNormalizedOffset: .zero)
+        zero.withOffset(CGVector(dx: at.minX + 40.5, dy: at.minY + 37)).press(forDuration: 0.2, thenDragTo: zero.withOffset(CGVector(dx: at.minX + 110, dy: at.minY + 30))); sleep(1); shot("drag")
+        XCTAssertTrue(menu("Copy").waitForExistence(timeout: 5), "the system's Copy")
+        menu("Copy").tap()
+        XCTAssertTrue(words.waitForNonExistence(timeout: 5), "Copy ends it"); shot("after-copy")
+
+        // the person's message; a tap elsewhere puts it back
+        select("Which"); sleep(1); shot("user")
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.93)).tap()
+        XCTAssertTrue(words.waitForNonExistence(timeout: 5), "a tap outside ends it"); shot("after-tap")
     }
 }

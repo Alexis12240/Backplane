@@ -65,6 +65,20 @@ fn unless_held(mut v: serde_json::Value, have: &str) -> serde_json::Value {
 pub enum SaveErr { Conflict(String), Other(String) }
 impl SaveErr { pub fn text(&self) -> String { match self { SaveErr::Conflict(_) => "the file changed on disk since it was opened".into(), SaveErr::Other(e) => e.clone() } } }
 
+fn save_error(e: std::io::Error) -> SaveErr {
+    use std::io::ErrorKind::*;
+    let hint = match e.kind() {
+        StorageFull => "Free some disk space, then press Save again.",
+        PermissionDenied | ReadOnlyFilesystem => "Check write access to the file and its folder, then press Save again.",
+        #[cfg(windows)]
+        _ if e.raw_os_error() == Some(32) => "Close the file in the other program, then press Save again.",
+        _ => return SaveErr::Other(e.to_string()),
+    };
+    SaveErr::Other(format!("Could not save. {hint} ({e})"))
+}
+
+/// The last look at the file and the rename, for the files whose paths fall on the same one.
+static LAST_STEP: [std::sync::Mutex<()>; 16] = [const { std::sync::Mutex::new(()) }; 16];
 /// `save`: replace `rel` with `bytes` when the file on disk still hashes to `base` (`""` for a file that must not exist
 /// yet). Ok(new sha). The new bytes go to a sibling temporary file first and are renamed over the old (atomic on one
 /// filesystem); the old file's permissions are kept.
@@ -77,22 +91,30 @@ pub fn save(root: &Path, rel: &str, bytes: &[u8], base: &str) -> Result<String, 
     let now = match std::fs::symlink_metadata(&p) {
         Ok(m) if m.file_type().is_symlink() => return Err(SaveErr::Other("a link is not written here".into())),
         Ok(m) if !m.is_file() => return Err(SaveErr::Other("not a regular file".into())),
-        Ok(_) => Some(std::fs::read(&p).map_err(|e| SaveErr::Other(e.to_string()))?),
+        Ok(_) => Some(std::fs::read(&p).map_err(save_error)?),
         Err(_) => None,
     };
     let cur = now.as_deref().map(sha).unwrap_or_default();
     if cur != base { return Err(SaveErr::Conflict(cur)) }
     let dir = p.parent().ok_or_else(|| SaveErr::Other("no folder".into()))?;
-    let tmp = dir.join(format!(".{}.bp-save-{}", fm::last(rel), std::process::id()));
-    let res = (|| {
+    // a name of its own for every save: two saves of one file at a time must not write into each other's
+    let tmp = dir.join(format!(".{}.bp-save-{}", fm::last(rel), hex::encode(crate::net::pairing::urandom(8))));
+    let res = (|| -> std::io::Result<Option<String>> {
         use std::io::Write;
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(bytes)?; f.sync_all()?;
         if let Ok(m) = std::fs::metadata(&p) { let _ = std::fs::set_permissions(&tmp, m.permissions()); }
-        crate::plat::fs::rename(&tmp, &p)
+        // another save may have ended while this one wrote: look again, one save at a time from here (files that share a lock wait for a rename, no more)
+        let _one = LAST_STEP[p.as_os_str().as_encoded_bytes().iter().fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(*b as usize)) % LAST_STEP.len()].lock().unwrap_or_else(|e| e.into_inner());
+        let cur = crate::kept::read(&p)?.as_deref().map(sha).unwrap_or_default();
+        if cur != base { return Ok(Some(cur)) }
+        crate::plat::fs::rename(&tmp, &p).map(|_| None)
     })();
-    if let Err(e) = res { let _ = std::fs::remove_file(&tmp); return Err(SaveErr::Other(e.to_string())) }
-    Ok(sha(bytes))
+    match res {
+        Ok(None) => Ok(sha(bytes)),
+        Ok(Some(cur)) => { let _ = std::fs::remove_file(&tmp); Err(SaveErr::Conflict(cur)) }
+        Err(e) => { let _ = std::fs::remove_file(&tmp); Err(save_error(e)) }
+    }
 }
 
 /// `trash`: to the platform's Trash, recoverable. The project's root is never a target (`target` refuses "").
@@ -208,6 +230,31 @@ mod tests {
     use super::*;
     fn tmp(n: &str) -> crate::plat::tmp::TempDir { crate::plat::tmp::dir(&format!("explore-{n}")) }
 
+    #[test]
+    fn a_full_disk_is_not_a_permission_error() {
+        let e = save_error(std::io::ErrorKind::StorageFull.into());
+        assert!(e.text().contains("Free some disk space"));
+        #[cfg(windows)]
+        assert!(save_error(std::io::Error::from_raw_os_error(32)).text().contains("other program"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_folder_explains_the_failed_save() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmp("read-only");
+        let p = root.join("note.txt");
+        std::fs::write(&p, "old").unwrap();
+        let original = std::fs::metadata(&root).unwrap().permissions();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = save(&root, "note.txt", b"new", &sha(b"old"));
+        std::fs::set_permissions(&root, original).unwrap();
+        if result.is_ok() { return } // a privileged test process can still write
+        let msg = result.unwrap_err().text();
+        assert!(msg.contains("write access") && msg.contains("Save"), "{msg}");
+        assert_eq!(std::fs::read_to_string(p).unwrap(), "old");
+    }
+
     #[test] fn a_load_that_names_the_held_version_answers_no_text_until_the_file_changes() {
         let r = tmp("have"); let text = "0123456789abcdef\n".repeat(6400); std::fs::write(r.join("a.rs"), &text).unwrap();
         let ask = |have: Option<&str>| {
@@ -244,6 +291,19 @@ mod tests {
         assert!(save(&r, "n.md", b"# hi", "").is_ok()); assert!(matches!(save(&r, "n.md", b"x", ""), Err(SaveErr::Conflict(_))));
         // no temporary file left behind
         assert!(std::fs::read_dir(&*r).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains("bp-save")));
+    }
+    /// Saves of one version of a file at the same moment: one of them is it, whole, and each of the others is told that the file changed.
+    #[test] fn of_saves_at_the_same_moment_one_wins_and_the_others_are_told() {
+        let r = tmp("save-race"); let mut base = String::new();
+        for round in 0..12 {
+            let go = std::sync::Barrier::new(6);
+            let got: Vec<_> = std::thread::scope(|s| { let hs: Vec<_> = (0..6u8).map(|i| { let (go, base, r) = (&go, &base, &r);
+                s.spawn(move || { let text = vec![b'a' + i; 40_000 + round * 100 + i as usize]; go.wait(); (save(r, "a.txt", &text, base), text) }) }).collect(); hs.into_iter().map(|h| h.join().unwrap()).collect() });
+            let won: Vec<_> = got.iter().filter(|g| g.0.is_ok()).collect(); assert_eq!(won.len(), 1, "round {round}: {:?}", got.iter().map(|g| &g.0).collect::<Vec<_>>());
+            base = won[0].0.as_ref().unwrap().clone(); assert_eq!(std::fs::read(r.join("a.txt")).unwrap(), won[0].1); assert_eq!(base, sha(&won[0].1));
+            assert!(got.iter().filter(|g| g.0.is_err()).all(|g| g.0 == Err(SaveErr::Conflict(base.clone()))));
+        }
+        assert_eq!(std::fs::read_dir(&*r).unwrap().count(), 1, "no temporary file left behind");
     }
     #[test] fn save_and_load_keep_the_project_boundary() {
         let b = tmp("bound"); let r = b.join("r"); std::fs::create_dir_all(r.join(".git")).unwrap();

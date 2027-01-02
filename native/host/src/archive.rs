@@ -20,6 +20,7 @@ use crate::store::clean;
 use anyhow::{anyhow, Context, Result};
 use rayon::prelude::*;
 use serde::{de::IgnoredAny, Deserialize, Serialize};
+use crate::plat::fs::{OpenOptionsExt, DirBuilderExt};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -39,6 +40,16 @@ pub const DEFAULT_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_FRAME_BYTES: usize = 256 * 1024;
 pub const DEFAULT_MIN_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024;
 
+/// `<home>/events-archive.since`: when a hub that knows archives first ran on a home that has none (`first_waits`), or `over` once the wait is.
+pub const SINCE_FILE: &str = "events-archive.since";
+/// How long that home's log stays whole. Hubs up to 0.16.5 read `events.jsonl` alone: gone back to after the first archive, they show no project, thread or bot.
+pub const DEFAULT_FIRST_WAIT_SECS: u64 = 7 * 86400;
+/// And never this early in a hub's life, however long ago the note is: whoever went back and updates again after more than a week can have to go back once more,
+/// and an update that fails does so in its first minutes.
+pub const FIRST_UP: std::time::Duration = std::time::Duration::from_secs(600);
+/// A wait that seems to have lasted this much longer than it has to is a clock that was set, not time that passed.
+const FIRST_WAIT_CLOCK: u64 = 60 * 86400;
+
 #[derive(Clone, Debug)]
 pub struct CompactConfig {
     /// Compact when active `events.jsonl` exceeds this size in bytes.
@@ -51,6 +62,8 @@ pub struct CompactConfig {
     pub frame_bytes: usize,
     /// Minimum prefix bytes required before creating a new archive segment.
     pub min_archive_bytes: u64,
+    /// How long after the first start a home without an archive waits for its first one (`first_waits`); 0: no wait at all, `FIRST_UP` neither.
+    pub first_wait_secs: u64,
 }
 
 impl Default for CompactConfig {
@@ -61,6 +74,7 @@ impl Default for CompactConfig {
             segment_bytes: DEFAULT_SEGMENT_BYTES,
             frame_bytes: DEFAULT_FRAME_BYTES,
             min_archive_bytes: DEFAULT_MIN_ARCHIVE_BYTES,
+            first_wait_secs: DEFAULT_FIRST_WAIT_SECS,
         }
     }
 }
@@ -76,6 +90,9 @@ impl CompactConfig {
         }
         if let Some(mb) = env_u64("BACKPLANE_COMPACT_SEGMENT_MB") {
             cfg.segment_bytes = mb.max(1).saturating_mul(1024 * 1024);
+        }
+        if let Some(secs) = env_u64("BACKPLANE_COMPACT_FIRST_WAIT_SECS") {
+            cfg.first_wait_secs = secs;
         }
         if cfg.hot_target_bytes > cfg.trigger_bytes {
             cfg.hot_target_bytes = cfg.trigger_bytes / 2;
@@ -176,10 +193,35 @@ pub enum CrashPoint {
     FailStepARename,
     AfterHotSwapBeforeManifestSwap,
     AfterManifestSwapBeforePendingRemove,
+    FailReopen,
+    DenyBoth,
+    DenyArchive,
 }
 
 pub fn archive_dir(log: &Path) -> PathBuf {
     log.parent().unwrap_or(Path::new(".")).join(ARCHIVE_DIR)
+}
+
+/// Whether a home that has no archive yet still waits for its first one, `now` in seconds. The first call writes the time down, in a file beside the log: the
+/// archive's own folder is cleaned at every start, a checkpoint can be thrown away, and a hub from before archives leaves a file it does not know alone.
+/// The wait's end is written down too, so a log that grows past the trigger much later moves at once.
+/// The clock may have been wrong then or be wrong now: a time ahead of now by more than the wait, or one far longer ago than the wait takes, counts as now.
+pub fn first_waits(log: &Path, now: u64, wait: u64) -> std::io::Result<bool> {
+    const OVER: &str = "over";
+    if wait == 0 { return Ok(false) }
+    let path = log.with_file_name(SINCE_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData) => String::new(),
+        Err(e) => return Err(e),
+    };
+    if text.trim() == OVER { return Ok(false) }
+    let since = text.trim().parse::<u64>().ok().filter(|s| *s <= now.saturating_add(wait) && now.saturating_sub(*s) <= wait.saturating_add(FIRST_WAIT_CLOCK));
+    match since {
+        Some(s) if now.saturating_sub(s) < wait => Ok(true),
+        Some(_) => write_synced_atomic(&path, OVER.as_bytes()).map(|()| false),
+        None => write_synced_atomic(&path, now.to_string().as_bytes()).map(|()| true),
+    }
 }
 
 pub fn seg_filename(id: u64) -> String {
@@ -208,11 +250,11 @@ pub fn sync_dir_best_effort(dir: &Path) {
 
 pub fn write_synced_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d)?;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(d)?;
     }
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     let r = (|| -> std::io::Result<()> {
-        let mut f = File::create(&tmp)?;
+        let mut f = OpenOptions::new().write(true).truncate(true).create(true).mode(0o600).open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
@@ -230,9 +272,9 @@ pub fn write_synced_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 pub fn write_synced_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d)?;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(d)?;
     }
-    let mut f = File::create(path)?;
+    let mut f = OpenOptions::new().write(true).truncate(true).create(true).mode(0o600).open(path)?;
     f.write_all(bytes)?;
     f.sync_all()?;
     Ok(())
@@ -543,12 +585,15 @@ impl Archive {
     /// Recover any interrupted compaction and open all committed archive segments.
     pub fn recover_and_open(log_path: &Path) -> Result<Self> {
         let dir = archive_dir(log_path);
-        if !dir.exists() {
+        if !present(&dir)? {
             return Ok(Self::empty());
         }
-        recover_pending(log_path, &dir)?;
+        let pending = dir.join(COMMIT_PENDING);
+        let recovering = present(&pending)?;
+        if recovering { recover_pending(log_path, &dir, &pending)?; }
         let manifest_path = dir.join(MANIFEST_FILE);
-        if !manifest_path.exists() {
+        if !present(&manifest_path)? {
+            if recovering { clear_pending(&dir)?; }
             cleanup_orphans(log_path, &dir, &Manifest::default());
             return Ok(Self::empty());
         }
@@ -559,6 +604,8 @@ impl Archive {
         if manifest.v != MANIFEST_VERSION {
             return Err(anyhow!("unsupported archive manifest version {}", manifest.v));
         }
+        // Only now can cleanup remove the staged files without changing what a retry sees.
+        if recovering { clear_pending(&dir)?; }
         cleanup_orphans(log_path, &dir, &manifest);
         Self::of_manifest(&dir, manifest, false)
     }
@@ -567,7 +614,7 @@ impl Archive {
     /// once the hot log is open as well, which says whether the two belong together.
     pub fn open_read_only(log_path: &Path) -> Result<(Self, Option<Vec<u8>>)> {
         let dir = archive_dir(log_path);
-        if !dir.exists() {
+        if !present(&dir)? {
             return Ok((Self::empty(), None));
         }
         let raw = match std::fs::read(dir.join(MANIFEST_FILE)) {
@@ -587,7 +634,7 @@ impl Archive {
     /// The order of the two reads below matters.
     pub fn settled(log_path: &Path, raw: Option<&[u8]>, hot: &File) -> Result<bool> {
         let dir = archive_dir(log_path);
-        if dir.join(COMMIT_PENDING).exists() {
+        if present(&dir.join(COMMIT_PENDING))? {
             return Ok(false);
         }
         let now = match std::fs::read(dir.join(MANIFEST_FILE)) {
@@ -927,127 +974,62 @@ impl Archive {
     }
 }
 
-/// Verify `manifest.next` bytes match `cp` and every referenced segment `.jsonl.zst` exists.
-fn verify_manifest_next(dir: &Path, manifest_next: &Path, cp: &CommitPending) -> bool {
-    let Ok(bytes) = std::fs::read(manifest_next) else {
-        return false;
-    };
-    if crate::ckpt::fnv(&bytes) != cp.new_manifest_fnv {
-        return false;
+fn present(p: &Path) -> Result<bool> { p.try_exists().with_context(|| format!("check {}", p.display())) }
+
+pub(super) fn clear_pending(dir: &Path) -> Result<()> {
+    let marker = dir.join(COMMIT_PENDING);
+    if let Err(e) = std::fs::remove_file(&marker) {
+        if e.kind() != std::io::ErrorKind::NotFound { return Err(e).with_context(|| format!("remove {}", marker.display())) }
     }
-    let Ok(m) = serde_json::from_slice::<Manifest>(&bytes) else {
-        return false;
-    };
-    if m.v != MANIFEST_VERSION || m.archived_lines != cp.new_archived_lines {
-        return false;
-    }
+    sync_dir_best_effort(dir);
+    Ok(())
+}
+
+/// A bad staged copy can be discarded before A. An I/O error says nothing about its contents.
+fn verify_manifest_next(dir: &Path, manifest_next: &Path, cp: &CommitPending) -> Result<bool> {
+    let bytes = std::fs::read(manifest_next).with_context(|| format!("read {}", manifest_next.display()))?;
+    if crate::ckpt::fnv(&bytes) != cp.new_manifest_fnv { return Ok(false) }
+    let Ok(m) = serde_json::from_slice::<Manifest>(&bytes) else { return Ok(false) };
+    if m.v != MANIFEST_VERSION || m.archived_lines != cp.new_archived_lines { return Ok(false) }
     for s in &m.segments {
-        if !dir.join(&s.file).exists() {
-            return false;
-        }
+        if !present(&dir.join(&s.file))? { return Ok(false) }
     }
-    true
+    Ok(true)
 }
 
 /// Verify a hot-tail file's size (exact if `exact`, else `>=`) and head fingerprint match `cp`.
-fn verify_hot_file(path: &Path, cp: &CommitPending, exact: bool) -> bool {
-    let Ok(f) = File::open(path) else {
-        return false;
-    };
-    let Ok(meta) = f.metadata() else {
-        return false;
-    };
-    let sz = meta.len();
-    if exact {
-        if sz != cp.new_hot_size {
-            return false;
-        }
-    } else if sz < cp.new_hot_size {
-        return false;
-    }
-    let Ok((h_fnv, h_len)) = head_fingerprint(&f, sz.min(cp.new_hot_size)) else {
-        return false;
-    };
-    h_fnv == cp.new_hot_head_fnv && h_len == cp.new_hot_head_len
+fn verify_hot_file(path: &Path, cp: &CommitPending, exact: bool) -> Result<bool> {
+    let f = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let sz = f.metadata().with_context(|| format!("check {}", path.display()))?.len();
+    if sz < cp.new_hot_size || (exact && sz != cp.new_hot_size) { return Ok(false) }
+    let head = head_fingerprint(&f, cp.new_hot_size).with_context(|| format!("read {}", path.display()))?;
+    Ok(head == (cp.new_hot_head_fnv, cp.new_hot_head_len))
 }
 
-/// Recover an interrupted compaction cutover using `events-archive/commit.pending`.
-fn recover_pending(log_path: &Path, dir: &Path) -> Result<()> {
-    let pending_path = dir.join(COMMIT_PENDING);
-    if !pending_path.exists() {
-        return Ok(());
-    }
+/// Finish A and B if needed. Leave marker and scratch cleanup to recover_and_open.
+fn recover_pending(log_path: &Path, dir: &Path, pending: &Path) -> Result<()> {
+    let raw = std::fs::read(pending).with_context(|| format!("read {}", pending.display()))?;
+    // A torn marker precedes A. Only a successful read can establish that.
+    let Ok(cp) = serde_json::from_slice::<CommitPending>(&raw) else { return Ok(()) };
+    let next = dir.join(MANIFEST_NEXT);
+    if !present(&next)? { return Ok(()) } // already committed or rolled back
     let home = log_path.parent().unwrap_or(Path::new("."));
-    let manifest_path = dir.join(MANIFEST_FILE);
-    let manifest_next = dir.join(MANIFEST_NEXT);
-
-    let raw = match std::fs::read(&pending_path) {
-        Ok(b) => b,
-        Err(_) => {
-            let _ = std::fs::remove_file(&pending_path);
+    let tmp = home.join(&cp.hot_tmp);
+    if present(&tmp)? {
+        // An older writer could resume appending to the original log after A failed.
+        // Prefer those extra bytes. A shorter log can still recover from a verified pair.
+        let original = cp.cut_byte_offset.checked_add(cp.new_hot_size).context("invalid pending log size")?;
+        let len = log_path.metadata().with_context(|| format!("check {}", log_path.display()))?.len();
+        if len > original || !verify_manifest_next(dir, &next, &cp)? || !verify_hot_file(&tmp, &cp, true)? {
             return Ok(());
         }
-    };
-    let cp: CommitPending = match serde_json::from_slice(&raw) {
-        Ok(c) => c,
-        Err(_) => {
-            // Torn commit.pending means Step A (events.jsonl rename) never ran.
-            let _ = std::fs::remove_file(&manifest_next);
-            let _ = std::fs::remove_file(&pending_path);
-            sync_dir_best_effort(dir);
-            return Ok(());
-        }
-    };
-    let hot_tmp = home.join(&cp.hot_tmp);
-    match (hot_tmp.exists(), manifest_next.exists()) {
-        (true, true) => {
-            // Crashed before Step A: verify staged files before rolling forward A -> B -> C;
-            // if either staged file is damaged, roll back cleanly (original events.jsonl is intact).
-            if verify_manifest_next(dir, &manifest_next, &cp) && verify_hot_file(&hot_tmp, &cp, true)
-            {
-                crate::plat::fs::rename(&hot_tmp, log_path)?;
-                sync_dir_best_effort(home);
-                crate::plat::fs::rename(&manifest_next, &manifest_path)?;
-                sync_dir_best_effort(dir);
-            } else {
-                let _ = std::fs::remove_file(&hot_tmp);
-                let _ = std::fs::remove_file(&manifest_next);
-                sync_dir_best_effort(home);
-            }
-            let _ = std::fs::remove_file(&pending_path);
-            sync_dir_best_effort(dir);
-        }
-        (false, true) => {
-            // Crashed after Step A (events.jsonl already swapped) and before Step B:
-            // verify manifest.next and swapped events.jsonl before rolling forward B -> C.
-            if verify_manifest_next(dir, &manifest_next, &cp)
-                && verify_hot_file(log_path, &cp, false)
-            {
-                crate::plat::fs::rename(&manifest_next, &manifest_path)?;
-                sync_dir_best_effort(dir);
-            } else {
-                return Err(anyhow!(
-                    "compaction recovery failed: manifest.next or swapped events.jsonl failed verification"
-                ));
-            }
-            let _ = std::fs::remove_file(&pending_path);
-            sync_dir_best_effort(dir);
-        }
-        (false, false) => {
-            // Crashed after Step B and before Step C: just remove commit.pending.
-            let _ = std::fs::remove_file(&pending_path);
-            sync_dir_best_effort(dir);
-        }
-        (true, false) => {
-            // `manifest.next` is absent (already moved or cleaned up while `hot_tmp` remained
-            // from an interrupted rollback/crash); original or committed log is intact, so
-            // discard the stale temp file and pending marker.
-            let _ = std::fs::remove_file(&hot_tmp);
-            let _ = std::fs::remove_file(&pending_path);
-            sync_dir_best_effort(home);
-            sync_dir_best_effort(dir);
-        }
+        crate::plat::fs::rename(&tmp, log_path)?;
+        sync_dir_best_effort(home);
+    } else if !verify_manifest_next(dir, &next, &cp)? || !verify_hot_file(log_path, &cp, false)? {
+        return Err(anyhow!("compaction recovery failed: manifest.next or swapped events.jsonl failed verification"));
     }
+    crate::plat::fs::rename(&next, dir.join(MANIFEST_FILE))?;
+    sync_dir_best_effort(dir);
     Ok(())
 }
 
@@ -1101,7 +1083,22 @@ pub fn write_segments_for_prefix(
     cfg: &CompactConfig,
 ) -> Result<Vec<SegmentMeta>> {
     let dir = archive_dir(log_path);
-    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    let mode = history_mode(log_path)?;
+    // A new archive must be traversable by the log's existing readers even
+    // under a private umask. Leave an existing directory's policy alone.
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let read = mode & 0o044;
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700 | read | (read >> 2)))?;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+        Err(e) => return Err(e.into()),
+    }
 
     let f = File::open(log_path).with_context(|| format!("open {}", log_path.display()))?;
     let mut reader = BufReader::with_capacity(1 << 20, f.take(cut_byte_offset));
@@ -1118,7 +1115,7 @@ pub fn write_segments_for_prefix(
         let zst_tmp = dir.join(format!("{zst_name}.tmp.{}", std::process::id()));
         let idx_tmp = dir.join(format!("{idx_name}.tmp.{}", std::process::id()));
 
-        let mut zst_out = BufWriter::with_capacity(256 * 1024, File::create(&zst_tmp)?);
+        let mut zst_out = BufWriter::with_capacity(256 * 1024, OpenOptions::new().write(true).truncate(true).create(true).mode(0o600).open(&zst_tmp)?);
         let mut frames_meta: Vec<FrameEntry> = Vec::new();
         let mut all_spans: Vec<(u32, u32)> = Vec::new();
         let mut zst_pos = 0u64;
@@ -1247,6 +1244,13 @@ pub fn write_segments_for_prefix(
 
         write_idx_file(&idx_tmp, seg_lines as u64, seg_bad as u64, &frames_meta, &all_spans)?;
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for file in [&idx_tmp, &zst_tmp] {
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode))?;
+            }
+        }
         let zst_final = dir.join(&zst_name);
         let idx_final = dir.join(&idx_name);
         crate::plat::fs::rename(&zst_tmp, &zst_final)?;
@@ -1279,7 +1283,7 @@ fn write_idx_file(
     frames: &[FrameEntry],
     spans: &[(u32, u32)],
 ) -> Result<()> {
-    let mut out = BufWriter::with_capacity(256 * 1024, File::create(path)?);
+    let mut out = BufWriter::with_capacity(256 * 1024, OpenOptions::new().write(true).truncate(true).create(true).mode(0o600).open(path)?);
     let mut h = fnv_init();
     let mut write_hashed = |bytes: &[u8]| -> std::io::Result<()> {
         h = fnv_update(h, bytes);
@@ -1384,6 +1388,11 @@ fn rebuild_idx_from_zst(zst_path: &Path, idx_path: &Path, meta: &SegmentMeta) ->
     }
     let tmp = idx_path.with_extension(format!("tmp.{}", std::process::id()));
     write_idx_file(&tmp, seg_lines as u64, seg_bad as u64, &frames, &spans)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(history_mode(zst_path)?))?;
+    }
     crate::plat::fs::rename(&tmp, idx_path)?;
     if let Some(d) = idx_path.parent() {
         sync_dir_best_effort(d);
@@ -1446,6 +1455,7 @@ pub fn create_hot_tmp(log_path: &Path) -> std::io::Result<(File, String, PathBuf
     let name = format!("{base}.compact.tmp.{}", std::process::id());
     let path = log_path.parent().unwrap_or(Path::new(".")).join(&name);
     let file = OpenOptions::new()
+        .mode(0o600)
         .create(true)
         .truncate(true)
         .read(true)
@@ -1484,6 +1494,34 @@ mod batch_tests {
         let result = read();
         assert_eq!(READS.take().unwrap(), expected);
         result
+    }
+
+    #[test]
+    fn the_first_wait_and_a_wrong_clock() {
+        const DAY: u64 = 86400;
+        let (now, week) = (1_800_000_000, DEFAULT_FIRST_WAIT_SECS);
+        let d = crate::plat::tmp::dir("first-wait-clock"); let p = d.join("events.jsonl"); let note = d.join(SINCE_FILE);
+        let waits = |at: u64| first_waits(&p, at, week).unwrap();
+        let noted = || std::fs::read_to_string(&note).unwrap();
+        assert!(!first_waits(&p, now, 0).unwrap()); assert!(!note.exists(), "no wait, no note");
+        assert!(waits(now)); assert_eq!(noted(), now.to_string());
+        // set back by less than the wait: the note stays
+        assert!(waits(now - 3 * DAY)); assert_eq!(noted(), now.to_string());
+        // set back a month: counted from there, neither at once nor for a month and a week
+        let back = now - 30 * DAY;
+        assert!(waits(back)); assert_eq!(noted(), back.to_string());
+        assert!(waits(back + week - 1)); assert!(!waits(back + week)); assert_eq!(noted(), "over");
+        // over stays over, whatever the clock says
+        for at in [0, now - 900 * DAY, now, now + 900 * DAY] { assert!(!waits(at)); }
+        // set far ahead after the note: not over at once, and once it is right again not blocked
+        std::fs::write(&note, now.to_string()).unwrap();
+        assert!(waits(now + 900 * DAY)); assert!(waits(now + DAY)); assert_eq!(noted(), (now + DAY).to_string());
+        assert!(!waits(now + DAY + week));
+        // a first start with a clock at zero or years ahead, and a note that is none
+        for bad in [&b"0"[..], b"4000000000", b"", b"18x", &[0xff, 0xfe]] {
+            std::fs::write(&note, bad).unwrap();
+            assert!(waits(now), "{bad:?}"); assert_eq!(noted(), now.to_string()); assert!(!waits(now + week));
+        }
     }
 
     #[test]
@@ -1638,4 +1676,11 @@ mod batch_tests {
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
+}
+
+
+#[cfg(unix)]
+pub fn history_mode(file: &Path) -> std::io::Result<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    Ok(std::fs::metadata(file)?.permissions().mode() & 0o777)
 }

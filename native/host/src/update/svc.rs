@@ -8,6 +8,14 @@ use serde_json::{json, Value};
 use std::{fs, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering::SeqCst}, Arc, Mutex}};
 
 const EVERY: u64 = 3600;
+const GRACE: u64 = 72 * 3600;
+
+// EXPECT is written on staging, never on a repeat verification. Its age survives restarts.
+fn within_grace(expect: &Path, now: u64) -> bool {
+    let staged = fs::metadata(expect).and_then(|m| m.modified()).ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+    staged.is_none_or(|at| now.saturating_sub(at) < GRACE)
+}
 
 /// A test hub never reads BACKPLANE_BUILDS: an agent's shell inherits the person's (the dev hub sets it), and a test hub would then take their builds folder for its
 /// own (update.check said "off", not "package", and the hourly check would look at the real builds). A test that wants one sets BACKPLANE_TEST_BUILDS.
@@ -19,7 +27,7 @@ pub(super) fn off() -> bool { crate::copy::on() || std::env::var(if cfg!(test) {
 pub(crate) fn feed() -> String { std::env::var("BACKPLANE_UPDATE_FEED").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| run::FEED.to_string()) }
 
 /// What every client shows. `state`: package, off, idle, checking, available (its download was cancelled), downloading, verifying (the sum, unpacking), waiting (for
-/// turns to end), ready (staged, installed when the person says so), installing, failed. `done` of `total` bytes, `speed` bytes a second: while downloading or verifying.
+/// work to finish or changes to be saved), ready (staged, installed when the person says so), installing, failed. `done` of `total` bytes, `speed` bytes a second: while downloading or verifying.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Status { pub state: String, pub current: String, pub available: String, pub channel: String, pub note: String, pub checked: u64, pub done: u64, pub total: u64, pub speed: u64,
     /** ready: the person has said Later already */ pub held: bool }
@@ -45,12 +53,6 @@ fn hold_path(hub: &Hub) -> PathBuf { hub.cfg.home.join("update").join("hold") }
 fn hold(hub: &Hub) -> Option<(No, String)> {
     let l = lines_of(&hold_path(hub)).into_iter().next()?; let (k, tag) = l.split_once(' ')?;
     Some((match k { "cancel" => No::Download, "later" => No::Install, _ => return None }, tag.to_string()))
-}
-fn set_hold(hub: &Hub, to: Option<(No, &str)>) {
-    let p = hold_path(hub);
-    let Some((k, tag)) = to else { let _ = fs::remove_file(p); return };
-    let _ = fs::create_dir_all(hub.cfg.home.join("update"));
-    if let Err(e) = fs::write(p, format!("{} {tag}\n", if k == No::Download { "cancel" } else { "later" })) { eprintln!("update: could not keep the choice for {tag}: {e}") }
 }
 
 /// Whether a turn is running anywhere. Queued work counts through its running turn; between turns an update may go.
@@ -152,11 +154,28 @@ fn prune(home: &Path, b: &Path) {
 pub struct Updates { bundles: super::bundles::Schedule, st: Mutex<Status>, working: AtomicBool, wanted: AtomicBool, forced: AtomicBool,
     /// The person cancelled the download that runs.
     cancel: AtomicBool, last: Mutex<u64>,
+    /// Honor this choice even while writing it, or if the write fails.
+    local_hold: Mutex<Option<(No, String)>>,
     /// A download that stopped goes on at this time, not before (0: none).
     next: Mutex<u64>,
     /// The staged build that was given its fold (`fold.rs`): one for each, however it ended. `no_fold`: switched off.
-    folded: Mutex<String>, no_fold: bool }
+    folded: Mutex<String>, no_fold: bool,
+    /// One fold at a time: held by the one that runs. `since`: the first tick of this hub's clock.
+    folding: tokio::sync::Mutex<()>, since: std::sync::OnceLock<std::time::Instant> }
 impl Updates {
+    fn hold(&self, hub: &Hub) -> Option<(No, String)> {
+        let pending = self.local_hold.lock().unwrap().clone();
+        pending.or_else(|| hold(hub))
+    }
+    fn set_hold(&self, hub: &Hub, to: Option<(No, &str)>) {
+        let p = hold_path(hub);
+        *self.local_hold.lock().unwrap() = to.map(|(k, tag)| (k, tag.to_owned()));
+        let Some((k, tag)) = to else { let _ = fs::remove_file(p); return };
+        let _ = fs::create_dir_all(hub.cfg.home.join("update"));
+        if let Err(e) = fs::write(p, format!("{} {tag}\n", if k == No::Download { "cancel" } else { "later" })) {
+            eprintln!("update: could not keep the choice for {tag} across a restart: {e}")
+        }
+    }
     fn pending_path(hub: &Hub) -> PathBuf { hub.cfg.home.join("update").join("pending") }
     async fn tell(&self, hub: &Arc<Hub>, f: impl FnOnce(&mut Status)) {
         let (line, moved) = { let mut s = self.st.lock().unwrap(); let was = serde_json::to_string(&*s).unwrap_or_default(); f(&mut s); if !matches!(s.state.as_str(), "downloading" | "verifying") { (s.done, s.total, s.speed) = (0, 0, 0) } if s.state != "ready" { s.held = false } let now = serde_json::to_string(&*s).unwrap_or_default(); let moved = now != was; (now, moved) };
@@ -174,10 +193,11 @@ impl Updates {
     /// Nobody wants the build of a pass begun on `channel` any more: another channel was chosen, or updates were switched off (`silent`: they were on then)
     /// and no person asked for this one.
     async fn unwanted(&self, hub: &Hub, channel: &str, silent: bool) -> bool { Self::channel(hub).await != channel || (silent && !self.wanted.load(SeqCst) && !Self::silent(hub).await) }
-    /// A pass that failed. One that brought a piece of the archive goes on soon; where a piece is kept, "Update now" stays wanted, for the next hour.
+    /// Retry a partial download as before. Permission to interrupt a turn lasts only for the current attempt.
     fn failed(&self, now: u64, before: u64, held: u64) {
+        self.forced.store(false, SeqCst);
         let gained = held >= before + part::GAIN;
-        if gained { *self.next.lock().unwrap() = now + part::SOON } else if held > 0 && self.wanted.load(SeqCst) { *self.next.lock().unwrap() = now + EVERY } else { self.wanted.store(false, SeqCst); self.forced.store(false, SeqCst) }
+        if gained { *self.next.lock().unwrap() = now + part::SOON } else if held > 0 && self.wanted.load(SeqCst) { *self.next.lock().unwrap() = now + EVERY } else { self.wanted.store(false, SeqCst) }
     }
     async fn turns_run(hub: &Arc<Hub>) -> bool { let g = hub.model().await; busy(g.threads.values().map(|t| t.turn.as_str())) }
     async fn dialogs_open(_hub: &Arc<Hub>) -> bool { crate::statehost::policies().and_then(|p| p.with_state(|st| st.asks.values().any(|(_, open)| *open))).unwrap_or(false) }
@@ -199,11 +219,11 @@ impl Updates {
             }
         }
         // what the person put off before the restart is still there to take up
-        if state == "idle" { match hold(hub) {
+        if state == "idle" { match self.hold(hub) {
             Some((k, tag)) if rel::tag_ok(&tag) && rel::Ver::parse(&tag).newer(&rel::Ver::parse(&current)) => {
                 state = if k == No::Install && b.join("builds").join(&tag).is_dir() { "ready" } else { "available" }.into(); available = tag;
             }
-            Some(_) => set_hold(hub, None),
+            Some(_) => self.set_hold(hub, None),
             None => {}
         } }
         self.tell(hub, |s| { s.state = state; s.current = current; s.channel = channel; s.note = note; s.available = available; s.held = s.state == "ready"; }).await;
@@ -233,12 +253,12 @@ impl Updates {
         let at = now;
         let found = match found {
             Err(e) => { self.failed(now, before, before); self.tell(hub, |s| { s.state = "failed".into(); s.note = e; s.checked = at; }).await; self.working.store(false, SeqCst); return } // the person presses again, or the next hour comes: no retry every minute
-            Ok(None) => { self.wanted.store(false, SeqCst); self.tell(hub, |s| { s.state = "idle".into(); s.available.clear(); s.checked = at; }).await; self.working.store(false, SeqCst); return }
+            Ok(None) => { self.forced.store(false, SeqCst); self.wanted.store(false, SeqCst); self.tell(hub, |s| { s.state = "idle".into(); s.available.clear(); s.checked = at; }).await; self.working.store(false, SeqCst); return }
             Ok(Some(f)) => f,
         };
         let tag = found.tag.clone();
-        match hold(hub) {
-            Some((_, t)) if t != tag => set_hold(hub, None),
+        match self.hold(hub) {
+            Some((_, t)) if t != tag => self.set_hold(hub, None),
             // cancelled, and nobody has asked for it since
             Some((No::Download, _)) if !self.wanted.load(SeqCst) => { self.tell(hub, |s| { s.state = "available".into(); s.available = tag; s.checked = at; }).await; self.working.store(false, SeqCst); return }
             _ => {}
@@ -279,30 +299,31 @@ impl Updates {
     /// The person cancelled the download: nothing fetches this build again until they ask. What is here of it stays, so it goes on from there then.
     async fn cancelled(&self, hub: &Arc<Hub>, tag: String) {
         self.wanted.store(false, SeqCst); self.forced.store(false, SeqCst); *self.next.lock().unwrap() = 0;
-        set_hold(hub, Some((No::Download, &tag)));
+        self.set_hold(hub, Some((No::Download, &tag)));
         self.tell(hub, |s| { s.state = "available".into(); s.available = tag; s.note.clear(); }).await;
         self.working.store(false, SeqCst);
     }
     /// Whether the staged build waits for the person's word: they said Later, or updates by themselves are off and they have only had it looked for.
     async fn rests(&self, hub: &Hub, tag: &str) -> bool {
         if self.forced.load(SeqCst) { return false }
-        hold(hub).is_some_and(|(k, t)| k == No::Install && t == tag) || (!self.wanted.load(SeqCst) && !Self::silent(hub).await)
+        self.hold(hub).is_some_and(|(k, t)| k == No::Install && t == tag) || (!self.wanted.load(SeqCst) && !Self::silent(hub).await)
     }
     async fn rest(&self, hub: &Arc<Hub>, tag: String, at: u64) {
-        self.wanted.store(false, SeqCst); let held = hold(hub).is_some_and(|h| h.1 == tag);
+        self.wanted.store(false, SeqCst); let held = self.hold(hub).is_some_and(|h| h.1 == tag);
         self.tell(hub, |s| { s.state = "ready".into(); s.available = tag; s.note.clear(); s.checked = at; s.held = held; }).await;
         self.working.store(false, SeqCst);
     }
     /// The person asked for the update (whatever they said of this one before): it goes on, and installs once it may.
-    pub(super) fn asked(&self, hub: &Hub) { set_hold(hub, None); self.wanted.store(true, SeqCst); }
+    pub(super) fn asked(&self, hub: &Hub) { self.set_hold(hub, None); self.wanted.store(true, SeqCst); }
     /// Later: a build that waits to install waits for the person from now on.
     async fn later(&self, hub: &Arc<Hub>) {
         let tag = { let s = self.st.lock().unwrap(); if !matches!(s.state.as_str(), "waiting" | "ready") { return } s.available.clone() };
-        set_hold(hub, Some((No::Install, &tag))); self.wanted.store(false, SeqCst); self.forced.store(false, SeqCst);
+        self.set_hold(hub, Some((No::Install, &tag))); self.wanted.store(false, SeqCst); self.forced.store(false, SeqCst);
         self.tell(hub, |s| { s.state = "ready".into(); s.note.clear(); s.held = true; }).await;
     }
     /// Nobody wants this pass's build any more.
     async fn let_go(&self, hub: &Arc<Hub>, b: &Path) {
+        self.forced.store(false, SeqCst);
         // off: nothing is kept for it. Another channel: the next tick looks there
         if Self::silent(hub).await || self.wanted.load(SeqCst) { *self.next.lock().unwrap() = Self::now_s() } else { let b = b.to_path_buf(); let _ = tokio::task::spawn_blocking(move || part::forget(&b)).await; }
         self.tell(hub, |s| { s.state = "idle".into(); s.available.clear(); }).await;
@@ -311,9 +332,25 @@ impl Updates {
     /// The staged build folds the log for its start, once, while this hub serves. "Update now" does without, and ends one that runs; so does a build no longer wanted.
     /// Nothing here can fail an update: whatever happens, the pass goes on.
     async fn fold(&self, hub: &Arc<Hub>, b: &Path, tag: &str, channel: &str, silent: bool, cap: std::time::Duration) {
-        if self.no_fold || self.forced.load(SeqCst) || std::mem::replace(&mut *self.folded.lock().unwrap(), tag.to_string()) == tag { return }
+        if self.no_fold || self.forced.load(SeqCst) { return }
+        let _one = self.folding.lock().await; // (`early` ends at once when the build is no longer "ready", and lets go)
+        if std::mem::replace(&mut *self.folded.lock().unwrap(), tag.to_string()) == tag { return }
         // "waiting": the state in which the clients offer Update now
         self.tell(hub, |s| { s.state = "waiting".into(); s.available = tag.to_string(); s.note = format!("Downloaded {tag} — getting ready to install."); }).await;
+        self.folds(hub, b, tag, cap, || self.unwanted(hub, channel, silent)).await;
+    }
+    /// A build that waits for the person's word folds as well, so that "Update now" finds it done: once for each, when this hub has been up for a while and no fold or check of ours runs or is
+    /// still to come. The state stays "ready". It ends when the build is no longer that; what is saved stays, and whichever fold comes next goes on from there.
+    async fn early(&self, hub: &Arc<Hub>, b: &Path, up: std::time::Duration, cap: std::time::Duration) {
+        let ready = || { let s = self.st.lock().unwrap(); (s.state == "ready").then(|| s.available.clone()) };
+        let Some(tag) = ready() else { return };
+        if self.no_fold || up < fold::SETTLED || self.forced.load(SeqCst) || *self.folded.lock().unwrap() == tag || crate::prefold::busy(&hub.cfg.home) { return }
+        let Ok(_one) = self.folding.try_lock() else { return };
+        *self.folded.lock().unwrap() = tag.clone();
+        if self.folds(hub, b, &tag, cap, || std::future::ready(ready().as_ref() != Some(&tag))).await { self.folded.lock().unwrap().clear() }
+    }
+    /// Starts the fold and waits for its end. True: it was ended before its own, by "Update now" or because `over` said so (asked once a second).
+    async fn folds<F: std::future::Future<Output = bool>>(&self, hub: &Arc<Hub>, b: &Path, tag: &str, cap: std::time::Duration, over: impl Fn() -> F) -> bool {
         let stop = Arc::new(AtomicBool::new(false));
         let mut end = fold::start(&b.join("builds").join(tag).join(format!("backplane-hub{}", std::env::consts::EXE_SUFFIX)), &hub.cfg.home, cap, stop.clone());
         let mut looks = 0u32;
@@ -321,26 +358,51 @@ impl Updates {
             r = &mut end => break r.unwrap_or_else(|_| "did not start: no thread".into()),
             _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
                 looks += 1;
-                if !self.forced.load(SeqCst) && (looks % 10 != 0 || !self.unwanted(hub, channel, silent).await) { continue }
+                if !self.forced.load(SeqCst) && (looks % 10 != 0 || !over().await) { continue }
                 stop.store(true, SeqCst); // killed within 50 ms; one the kernel is slow to end is not waited for
                 break tokio::time::timeout(std::time::Duration::from_secs(1), &mut end).await.ok().and_then(Result::ok).unwrap_or_else(|| "ended for the update".into())
             }
         } };
         eprintln!("update: {tag} folding the log before the switch: {how}");
+        stop.load(SeqCst)
+    }
+    // Only the automatic handoff waits for these. Never hold a lock across editor IPC.
+    async fn wait_for(&self, hub: &Arc<Hub>, tag: &str, now: u64) -> Option<&'static str> {
+        if self.wanted.load(SeqCst) || self.forced.load(SeqCst) { return None }
+        if builds().is_some_and(|b| !within_grace(&b.join("builds").join(tag).join("EXPECT"), now)) { return None }
+        if hub.rpc_for("editor.kicad.attach").is_some() && crate::files::kicad::embed::any_unsaved() { return Some("KiCad changes are saved or discarded") }
+        if hub.rpc_for("editor.solidcraft.attach").is_some() &&
+            tokio::time::timeout(std::time::Duration::from_secs(4), crate::solidcraft::embed::may_lose_edits()).await.unwrap_or(true) {
+            return Some("SolidCraft changes are saved or discarded")
+        }
+        if let Some(a) = crate::agents::handle().filter(|a| Arc::ptr_eq(&a.hub, hub)) {
+            if !a.world().await.bg_waiting().is_empty() { return Some("the agent’s background work finishes") }
+        }
+        #[cfg(unix)]
+        if let Some(t) = crate::term::get(hub) {
+            if t.foreground_job().await { return Some("the foreground terminal program finishes") }
+        }
+        None
     }
     /// The build is staged: the guard is asked for it, once no turn runs.
     async fn hand_over(&self, hub: &Arc<Hub>, tag: String, now: u64) {
         let (at, current) = (now, hub.cfg.version.clone());
         if self.rests(hub, &tag).await { return self.rest(hub, tag, now).await } // said meanwhile
         // Check idle AFTER staging so downloads happen quietly in the background and a turn starting mid-download is never cut.
-        if !self.forced.swap(false, SeqCst) && (Self::turns_run(hub).await || Self::dialogs_open(hub).await) {
+        let extra = self.wait_for(hub, &tag, now).await;
+        if self.rests(hub, &tag).await { return self.rest(hub, tag, now).await }
+        let wait = if Self::turns_run(hub).await { Some("running turns finish") }
+            else if Self::dialogs_open(hub).await { Some("open dialog closes") }
+            else { extra.filter(|_| !self.wanted.load(SeqCst)) };
+        let forced = self.forced.swap(false, SeqCst);
+        if let Some(why) = wait.filter(|_| !forced) {
             let t = tag.clone();
-            let reason = if Self::turns_run(hub).await { format!("Downloaded {tag} — installs when running turns finish.") } else { format!("Downloaded {tag} — installs when open dialog closes.") };
+            let reason = format!("Downloaded {tag} — installs when {why}.");
             self.tell(hub, |s| { s.state = "waiting".into(); s.available = t; s.note = reason.clone(); s.checked = at; }).await;
             if let Some(f) = super::fleet::of(hub) {
                 f.record_silent_event(hub, None, Some(at), reason.trim_end_matches('.').into()).await;
             }
-            self.wanted.store(true, SeqCst); self.working.store(false, SeqCst); return
+            self.working.store(false, SeqCst); return
         }
         let r = fs::write(Self::pending_path(hub), format!("{tag}\n")).map_err(|e| e.to_string()).and_then(|_| run::request(&hub.cfg.home, &format!("update-{now}"), &tag, now));
         match r {
@@ -382,7 +444,7 @@ impl RpcHandler for Rpc {
             else if method == "update.later" { self.0.later(hub).await; }
             else if method != "update.status" && builds().is_some() && !off() {
                 if method != "update.check" { self.0.asked(hub); } else {
-                    if hold(hub).is_some_and(|h| h.0 == No::Download) { set_hold(hub, None); }
+                    if self.0.hold(hub).is_some_and(|h| h.0 == No::Download) { self.0.set_hold(hub, None); }
                     // `install`: what it finds is installed too, for a client that has no button for that (the phones). Later still holds
                     if p["install"] == true { self.0.wanted.store(true, SeqCst); }
                 }
@@ -401,6 +463,7 @@ impl Ticker for Hourly {
     fn tick<'a>(&'a self, hub: &'a Arc<Hub>, now_s: u64) -> Fut<'a, Vec<Value>> {
         Box::pin(async move {
             self.0.bundles.check(hub, now_s);
+            let up = self.0.since.get_or_init(std::time::Instant::now).elapsed();
             // a wish waits for the turns and open dialogs to end here, not by asking the feed each minute: GitHub allows 60 unsigned calls an hour
             let last = *self.0.last.lock().unwrap();
             let silent_on = Updates::silent(hub).await;
@@ -410,8 +473,29 @@ impl Ticker for Hourly {
             let wanted = self.0.wanted.load(SeqCst);
             // switched off, and the person has not asked for an hour: nothing is kept for it
             if !silent_on && !wanted && due(now_s, last) && !off() { if let Some(b) = builds() { let _ = tokio::task::spawn_blocking(move || part::forget(&b)).await; } }
+            // Waiting for local work is not a manual request. Check it each minute without
+            // polling the release feed, then verify the build again before the switch.
+            let waiting = silent_on && idle && !wanted && self.0.st.lock().unwrap().state == "waiting";
             let go = (silent_on && (due(now_s, last) || next != 0)) || (wanted && idle);
+            if waiting && !go && !self.0.working.load(SeqCst) {
+                let (u, h) = (self.0.clone(), hub.clone());
+                tokio::spawn(async move {
+                    let tag = { let s = u.st.lock().unwrap(); if s.state != "waiting" { return } s.available.clone() };
+                    if let Some(why) = u.wait_for(&h, &tag, now_s).await {
+                        let note = format!("Downloaded {tag} — installs when {why}.");
+                        if u.st.lock().unwrap().note != note {
+                            u.tell(&h, |s| if s.state == "waiting" && s.available == tag { s.note = note }).await;
+                        }
+                    } else if u.st.lock().unwrap().state == "waiting" {
+                        u.pass(&h, now_s).await;
+                    }
+                });
+                return vec![]
+            }
             if go { let (u, h) = (self.0.clone(), hub.clone()); tokio::spawn(async move { u.pass(&h, now_s).await; }); }
+            else if !off() { if let Some(b) = builds() {
+                let (u, h) = (self.0.clone(), hub.clone()); tokio::spawn(async move { u.early(&h, &b, up, fold::CAP).await; });
+            } }
             vec![]
         })
     }
@@ -419,6 +503,45 @@ impl Ticker for Hourly {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn automatic_wait_ends_three_days_after_staging_even_after_restart() {
+        let home = crate::plat::tmp::dir("upd-grace");
+        let expect = home.join("EXPECT");
+        fs::File::create(&expect).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000)).unwrap();
+        assert!(within_grace(&expect, 1_000_000 + 72 * 3600 - 1));
+        assert!(!within_grace(&expect, 1_000_000 + 72 * 3600));
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn automatic_handoff_waits_for_the_foreground_program() {
+        use crate::{hub::Cfg, presenter::Canned};
+        let home = crate::plat::tmp::dir("upd-terminal");
+        let hub = Hub::start(Cfg { home: home.to_path_buf(), version: "0.1.0-dev".into(), commit: "c".into(), listen: "x".into(), os: "linux".into(), arch: "x64".into() }, Arc::new(Canned { reply: json!({}) })).await.unwrap();
+        fs::create_dir_all(home.join("update")).unwrap();
+        fs::create_dir_all(home.join("guard")).unwrap();
+        hub.commit(&json!({"$":"ProjectCreated","id":"p","title":"P","root":home.to_string_lossy(),"at":1})).await.unwrap();
+        hub.commit(&json!({"$":"ThreadCreated","id":"t","project":"p","title":"T","at":2})).await.unwrap();
+        crate::term::start(hub.clone());
+        let terms = crate::term::get(&hub).unwrap();
+        terms.open_shell("t", 80, 24).await;
+        assert!(!terms.foreground_job().await);
+        let ready = home.join("running");
+        assert!(terms.input("t", format!("sh -c 'touch \"{}\"; exec sleep 30'\n", ready.display()).into_bytes()).await);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !ready.exists() { tokio::time::sleep(std::time::Duration::from_millis(25)).await; }
+        }).await.unwrap();
+        let u = Updates::default();
+        u.hand_over(&hub, "v2".into(), 100).await;
+        let state = u.st.lock().unwrap().state.clone();
+        assert_eq!(state, "waiting");
+        let info = serde_json::to_string(&*u.st.lock().unwrap()).unwrap();
+        assert!(crate::present::settings::update_look(&info).line.contains("terminal"));
+        assert!(!home.join("guard/request").exists());
+        u.asked(&hub);
+        u.hand_over(&hub, "v2".into(), 101).await;
+        terms.kill("t").await;
+        assert!(home.join("guard/request").exists());
+    }
     use super::*;
     #[tokio::test] async fn a_package_install_answers_and_changes_nothing() {
         use crate::{hub::Cfg, presenter::Canned};
@@ -461,6 +584,19 @@ mod tests {
         u.hand_over(&hub, "v0.2.0".into(), 1).await; assert_eq!(state(), "ready"); assert!(!Updates::pending_path(&hub).exists());
         assert!(!u.rests(&hub, "v0.3.0").await, "a newer one goes its own way");
         u.asked(&hub); u.hand_over(&hub, "v0.2.0".into(), 2).await; assert_eq!(state(), "installing"); assert!(Updates::pending_path(&hub).exists());
+        // A directory in place of the file makes the write fail even for a privileged test.
+        fs::create_dir(hold_path(&hub)).unwrap();
+        let blocked = Updates::default();
+        blocked.tell(&hub, |s| { s.state = "waiting".into(); s.available = "v0.3.0".into(); }).await;
+        blocked.later(&hub).await;
+        assert!(blocked.rests(&hub, "v0.3.0").await);
+        assert!(!blocked.rests(&hub, "v0.4.0").await);
+        blocked.asked(&hub);
+        assert!(!blocked.rests(&hub, "v0.3.0").await);
+        blocked.cancelled(&hub, "v0.3.0".into()).await;
+        assert_eq!(blocked.hold(&hub), Some((No::Download, "v0.3.0".into())));
+        blocked.asked(&hub);
+        assert_eq!(blocked.hold(&hub), None);
         // automatic updates off, and only looked for: it waits for the word too
         hub.commit(&json!({"$":"SettingSet","key":super::super::fleet::SETTING_SILENT_APP,"value":"off","at":1})).await.unwrap();
         let u = Updates::default(); assert!(u.rests(&hub, "v0.2.0").await); u.wanted.store(true, SeqCst); assert!(!u.rests(&hub, "v0.2.0").await);
@@ -482,9 +618,16 @@ mod tests {
         set(super::super::fleet::SETTING_SILENT_APP, "off").await; assert!(u.unwanted(&hub, "beta", true).await, "switched off meanwhile");
         assert!(!u.unwanted(&hub, "beta", false).await, "off before: a check the person asked for");
         u.wanted.store(true, SeqCst); assert!(!u.unwanted(&hub, "beta", true).await, "Update now is wanted all the same");
+        u.forced.store(true, SeqCst);
+        u.let_go(&hub, &home).await;
+        assert!(!u.forced.load(SeqCst), "the other channel cannot interrupt a running turn");
         let next = || *u.next.lock().unwrap();
+        u.forced.store(true, SeqCst);
         u.failed(1000, 5, 5 + part::GAIN); assert_eq!((next(), u.wanted.load(SeqCst)), (1000 + part::SOON, true), "it brought something");
+        assert!(!u.forced.load(SeqCst), "a retry is wanted but waits for idle");
+        u.forced.store(true, SeqCst);
         u.failed(2000, 5, 6); assert_eq!((next(), u.wanted.load(SeqCst)), (2000 + EVERY, true), "it brought nothing: the hour, and it stays wanted");
+        assert!(!u.forced.load(SeqCst), "an hourly retry cannot interrupt a running turn");
         *u.next.lock().unwrap() = 0; u.failed(3000, 0, 0); assert_eq!((next(), u.wanted.load(SeqCst)), (0, false), "nothing is here: as ever");
     }
     /// The fold before the switch, counted with stand-ins for the staged hub: each writes a line when it starts.
@@ -532,6 +675,35 @@ mod tests {
         let (n, u) = (starts().len(), Updates { no_fold: true, ..Default::default() }); u.fold(&hub, &b, "v1", "beta", true, cap).await; assert_eq!(starts().len(), n);
         assert!(fold::off(Some("1".into())) && !fold::off(Some("".into())) && !fold::off(None));
     }
+    /// A build that waits for the person's word is folded beforehand: once, not in a hub's first minutes, not beside another fold or before a check, and "Update now" ends it.
+    #[cfg(unix)] #[tokio::test] async fn a_build_that_waits_for_the_person_folds_too() {
+        use crate::{hub::Cfg, presenter::Canned}; use std::{os::unix::fs::PermissionsExt, time::{Duration, Instant}};
+        let d = crate::plat::tmp::dir("upd-early"); let (home, b, ran) = (d.join("home"), d.join("b"), d.join("ran")); fs::create_dir_all(&home).unwrap();
+        let hub = Hub::start(Cfg { home: home.clone(), version: "0.1.0-dev".into(), commit: "c".into(), listen: "x".into(), os: "linux".into(), arch: "x64".into() }, Arc::new(Canned { reply: json!({}) })).await.unwrap();
+        let spare = home.join(crate::prefold::DIR); fs::create_dir_all(&spare).unwrap(); // (a start without checkpoints takes it away)
+        let build = |tag: &str, does: &str| { let p = b.join("builds").join(tag); fs::create_dir_all(&p).unwrap(); let p = p.join("backplane-hub");
+            fs::write(&p, format!("#!/bin/sh\necho \"$$ $*\" >> '{}'\n{does}\n", ran.display())).unwrap(); fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap(); };
+        let starts = || lines_of(&ran); let gone = |line: &str| !crate::plat::proc::alive(line.split(' ').next().unwrap().parse().unwrap());
+        let (cap, up) = (Duration::from_secs(30), fold::SETTLED); let u = Updates::default(); let state = || u.st.lock().unwrap().state.clone();
+        let is = |state: &'static str, tag: &'static str| u.tell(&hub, move |s| { s.state = state.into(); s.available = tag.into(); });
+        for tag in ["v1", "v2"] { build(tag, "exit 0") }
+        for other in ["idle", "available", "downloading", "waiting", "installing"] { is(other, "v1").await; u.early(&hub, &b, up, cap).await; } assert!(starts().is_empty(), "only a build that is here and waits");
+        is("ready", "v1").await; u.early(&hub, &b, up - Duration::from_secs(1), cap).await; assert!(starts().is_empty(), "the hub has just started");
+        fs::write(spare.join("agents.json.taken"), "").unwrap(); u.early(&hub, &b, up, cap).await; assert!(starts().is_empty(), "a file this start took is checked first"); fs::remove_file(spare.join("agents.json.taken")).unwrap();
+        { let f = fs::File::create(spare.join("lock")).unwrap(); assert!(crate::plat::hub::lock(&f)); u.early(&hub, &b, up, cap).await; assert!(starts().is_empty(), "another fold runs"); }
+        for _ in 0..3 { u.early(&hub, &b, up, cap).await; } assert_eq!(starts().len(), 1, "once"); assert!(starts()[0].contains(" --prefold ")); assert_eq!(state(), "ready", "the person sees what they saw");
+        // the automatic update of the same build finds it done; a newer one is folded for itself
+        u.fold(&hub, &b, "v1", "stable", true, cap).await; assert_eq!(starts().len(), 1); is("ready", "v2").await; u.early(&hub, &b, up, cap).await; assert_eq!(starts().len(), 2);
+        // Update now ends it at once
+        build("v3", "exec sleep 60"); is("ready", "v3").await;
+        let begun = |n: usize| async move { while starts().len() < n { tokio::time::sleep(Duration::from_millis(20)).await } };
+        let press = async { begun(3).await; u.forced.store(true, SeqCst); Instant::now() };
+        let (_, t) = tokio::join!(u.early(&hub, &b, up, cap), press); assert!(t.elapsed() < Duration::from_secs(2) && gone(starts().last().unwrap()));
+        u.early(&hub, &b, up, cap).await; assert_eq!(starts().len(), 3, "and none is started then"); u.forced.store(false, SeqCst);
+        // an automatic update that comes meanwhile waits for it to let go, and goes on with it
+        is("ready", "v3").await; let auto = async { begun(4).await; build("v3", "exit 0"); is("verifying", "v3").await; u.fold(&hub, &b, "v3", "stable", true, cap).await; };
+        tokio::join!(u.early(&hub, &b, up, cap), auto); assert_eq!(starts().len(), 5); assert!(gone(&starts()[3]));
+    }
     /// A turn that began during the fold holds the switch, as one that began during the download does.
     #[tokio::test] async fn a_turn_begun_during_the_fold_still_decides() {
         use crate::{hub::Cfg, presenter::Canned};
@@ -540,7 +712,7 @@ mod tests {
         for e in [json!({"$":"ProjectCreated","id":"p","title":"P","cwd":"/tmp","at":1}), json!({"$":"ThreadCreated","id":"t","project":"p","title":"T","at":2}), json!({"$":"TurnChanged","thread":"t","state":"running","at":3})] { hub.commit(&e).await.unwrap(); }
         assert!(Updates::turns_run(&hub).await);
         let u = Updates::default(); u.hand_over(&hub, "v1".into(), 4).await;
-        assert!(!Updates::pending_path(&hub).exists() && u.wanted.load(SeqCst), "held, and wanted once the turn ends"); assert_eq!(u.st.lock().unwrap().state, "waiting");
+        assert!(!Updates::pending_path(&hub).exists() && !u.wanted.load(SeqCst), "waiting for a turn must not turn an automatic switch into a manual request"); assert_eq!(u.st.lock().unwrap().state, "waiting");
         hub.commit(&json!({"$":"TurnChanged","thread":"t","state":"completed","at":5})).await.unwrap(); fs::create_dir_all(home.join("update")).unwrap(); fs::create_dir_all(home.join("guard")).unwrap();
         u.hand_over(&hub, "v1".into(), 6).await; assert_eq!(lines_of(&Updates::pending_path(&hub)), ["v1"]);
     }

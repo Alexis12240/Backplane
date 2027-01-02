@@ -19,13 +19,13 @@ fn task_json(id: &str, k: &super::world::Tk) -> Value {
 
 impl Agents {
     /// The tool delegate_task {prompt, provider, model, title}: a child thread in the caller's project and folder, its first message the prompt.
-    /// (Bots, which name a project of their own, are not in the Rust hub yet.)
+    /// A bot's child is in the project it names, or the bot's own.
     pub async fn tool_delegate(self: &Arc<Self>, thread: &str, a: &Value) -> (bool, Value) {
         let prompt = s(a, "prompt").to_string();
-        let (t, depth, default_task_effort) = {
+        let (t, depth, default_task_effort, parent_pinned) = {
             let w = self.world().await;
             let Some(t) = w.threads.get(thread).cloned() else { return fail("unknown thread") };
-            (t, w.depth(thread), w.setting(super::quota::TASK_EFFORT_KEY).to_string())
+            (t, w.depth(thread), w.setting(super::quota::TASK_EFFORT_KEY).to_string(), super::review_mode::is_pinned(&w.setting(&super::review_mode::review_key(thread))))
         };
         if depth >= MAX_DEPTH { return fail("delegation depth limit reached: finish this task yourself") }
         if prompt.trim().is_empty() { return fail("prompt is required") }
@@ -50,12 +50,20 @@ impl Agents {
         let model = crate::settings::models::sanitize_model_now(&provider, &raw_model);
         if let Some(error) = self.launch_check(&provider, &model, chosen.as_ref()).await { return (false, error) }
         let speed = match super::speed::arg(&crate::settings::models::info_value(), &provider, &model, s(a, "speed")) { Ok(m) => m, Err(e) => return fail(&e) };
+        let read_only = parent_pinned || a.get("read_only").and_then(Value::as_bool).unwrap_or(false);
         let (now, seq) = (now_s(), self.seq_n());
         let (task, child, depth1) = (hub_id("k", now, seq), hub_id("t", now, seq + 1), depth + 1);
+        // a bot has no project to share with its child: the one it names, else the child is the bot's own thread, in a folder of its own (bots/own.rs)
+        // (a run of its routines or mail has no project either, and is the bot's as much as its chat is)
+        let is_bot = !self.world().await.bot(thread).is_empty() || t.project.is_empty() && self.bot_for(thread).await.is_some();
+        let (project, env, branch, worktree) = if !is_bot { (t.project.clone(), t.env.clone(), t.branch.clone(), t.worktree.clone()) }
+            else if let Some((bot, _)) = self.own_place(thread, s(a, "project")).await { let d = match self.own_folder(&bot, &child).await { Ok(d) => d, Err(e) => return fail(&e) }; (crate::bots::own::place(&bot), "local".into(), String::new(), d) }
+            else if let Some(p) = self.world().await.project_find(s(a, "project")) { (p, "local".into(), String::new(), String::new()) }
+            else { return fail("name an existing project (project_list shows them), or leave it out for a thread of your own") };
         let title = if s(a, "title").is_empty() { rules::title_of(&prompt) } else { s(a, "title").to_string() };
-        let acct = self.thread_account(thread, &child, &provider, chosen.as_ref(), now).await;
+        let acct = self.thread_account(thread, &child, &provider, chosen.as_ref(), now).await; let mid = hub_id("m", now, seq + 2);
         let ev = vec![
-            json!({"$":"ThreadCreated","id":child,"project":t.project,"title":title,"env":t.env,"branch":t.branch,"worktree":t.worktree,"provider":provider,"model":model,"at":now})].into_iter().chain(acct).chain([
+            json!({"$":"ThreadCreated","id":child,"project":project,"title":title,"env":env,"branch":branch,"worktree":worktree,"provider":provider,"model":model,"at":now})].into_iter().chain(acct).chain([
             json!({"$":"ModesSet","id":child,"runtime":t.runtime,"interaction":t.interaction,"model":model,"at":now}), // the parent's modes
             json!({"$":"TaskDelegated","task":task,"parent":thread,"child":child,"depth":depth1,"provider":provider,"model":model,"at":now}),
             json!({"$":"TaskStateSet","task":task,"state":"running","summary":"","at":now}),
@@ -63,14 +71,16 @@ impl Agents {
             json!({"$":"ThreadParentSet","id":child,"parent":thread,"at":now}),
             json!({"$":"SettingSet","key":format!("thread.tree.{thread}"),"value":"1","at":now}),
         ]).chain((!effort.is_empty()).then(|| json!({"$":"SettingSet","key":format!("effort.{child}"),"value":effort,"at":now})))
-            .chain((!speed.is_empty()).then(|| json!({"$":"SettingSet","key":format!("speed.{child}"),"value":speed,"at":now}))).collect::<Vec<Value>>();
+            .chain((!speed.is_empty()).then(|| json!({"$":"SettingSet","key":format!("speed.{child}"),"value":speed,"at":now})))
+            .chain(read_only.then(|| json!({"$":"SettingSet","key":super::review_mode::review_key(&child),"value":super::review_mode::PINNED,"at":now})))
+            .chain([super::first::Words::opening(&prompt).ev(&child, &mid, now)]).collect::<Vec<Value>>(); // (its words are owed from here on: agents/first.rs)
         self.commit_events(ev).await;
-        if let Err(e) = self.deliver_as("user", &child, &hub_id("m", now, seq + 2), &prompt, None, vec![]).await {
+        if let Err(e) = self.deliver_as("user", &child, &mid, &prompt, None, vec![]).await {
             self.commit_events(vec![json!({"$":"TaskStateSet","task":task,"state":"failed","summary":format!("could not start the child: {e}"),"at":now_s()})]).await; // never left running with no turn
             return fail(&format!("could not start the child: {e}"))
         }
         { let mut v = json!({"taskId":task,"childThreadId":child,"state":"running","provider":provider,"model":model,"account":chosen.map(|c| c.label),"depth":depth1,
-            "note":"The result will arrive in this thread as a message when the child finishes. End your turn instead of polling."}); if !effort.is_empty() { v["effort"] = json!(effort) } if !speed.is_empty() { v["speed"] = json!(speed) } (true, v) }
+            "note":"The result will arrive in this thread as a message when the child finishes. End your turn instead of polling."}); if !effort.is_empty() { v["effort"] = json!(effort) } if !speed.is_empty() { v["speed"] = json!(speed) } if read_only { v["readOnly"] = json!(true) } (true, v) }
     }
     /// The tool task_status {taskId}: only a task this thread delegated.
     pub async fn tool_task_status(self: &Arc<Self>, thread: &str, a: &Value) -> (bool, Value) {
@@ -201,9 +211,12 @@ pub fn ended_last(events: &[Value], thread: &str) -> Option<&'static str> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Repair { pub id: String, pub parent: String, pub child: String, pub state_set: Option<(String, String)>, pub text: String, pub has: bool, pub wake: bool }
 fn word_of(state: &str) -> &'static str { if state == "done" { "finished" } else { "failed" } }
+/// What became of a delegated task whose agent never got it.
+pub const NEVER: &str = "Backplane ended before the task reached its agent. Nothing was done; delegate it again if it is still wanted.";
 /// Task.repair over the state the hub started from: a finished task not delivered is delivered (the parent that already holds the message only gets TaskDelivered, and, idle with it newest,
 /// its turn starts); a task torn before its TaskStateSet is finished when its child's turn ended and its work is done. A child the restart cut short is the restart's business.
-pub fn repair_plan(w: &super::world::World) -> Vec<Repair> {
+pub fn repair_plan(w: &super::world::World) -> Vec<Repair> { repair_plan_at(w, now_s()) }
+fn repair_plan_at(w: &super::world::World, now: u64) -> Vec<Repair> {
     let mut ids: Vec<&String> = w.tasks.keys().collect(); ids.sort();
     let mut out = vec![];
     for id in ids {
@@ -213,14 +226,26 @@ pub fn repair_plan(w: &super::world::World) -> Vec<Repair> {
             (None, note(id, &k.provider, &k.model, word_of(&k.state), &if k.summary.is_empty() { last } else { k.summary.clone() }))
         } else {
             let turn = w.threads.get(&k.child).map(|t| t.turn.as_str()).unwrap_or("");
+            // its last turn stopped to wait for a reset, or for a pause to be lifted: the task is as open as it was before the restart
+            let waits = w.threads.get(&k.child).is_some_and(|t| {
+                let rec = |key: String| serde_json::from_str::<Value>(&w.setting(&key)).unwrap_or_default();
+                let wait = rec(format!("provider.resume.{}", k.child));
+                wait["reset"].as_u64().is_some_and(|r| r > 0) && wait["target"] == format!("{}/{}", t.provider, t.model)
+                    || [super::budget::paused_key(&k.child), super::quota::paused_key(&k.child)].into_iter().any(|key| rec(key)["at"].as_u64().is_some_and(|at| at >= t.running_at))
+            });
+            if turn == "interrupted" && waits && w.threads.get(&k.child).is_some_and(|t| t.goes_on) { continue }
             match (turn, w.ready(&k.child)) {
                 ("completed", true) => (Some(("done".to_string(), last.clone())), note(id, &k.provider, &k.model, "finished", &last)),
+                // its first message never came (a hub older than agents/first.rs ended in between): it would say "running" for ever
+                ("" | "idle", _) if !w.tasks_owed(&k.child) => (Some(("failed".to_string(), NEVER.to_string())), note(id, &k.provider, &k.model, "failed", NEVER)),
                 ("failed", _) | ("interrupted", _) => (Some(("failed".to_string(), last.clone())), note(id, &k.provider, &k.model, "failed", &last)),
                 _ => continue,
             }
         };
         let m = msg(&k.child, id); let p = w.threads.get(&k.parent);
-        let has = w.td_msgs.contains(&m);
+        // (one from days ago ends without a word to its parent, which has long gone on)
+        let old = text.contains(NEVER) && id.trim_start_matches('k').split('-').next().and_then(|t| t.parse::<u64>().ok()).is_some_and(|t| t + 86_400 < now);
+        let has = old || w.td_msgs.contains(&m);
         let wake = p.map_or(false, |p| p.turn != "running" && p.newest == m) && !w.queue_waiting(&k.parent);
         out.push(Repair { id: id.clone(), parent: k.parent.clone(), child: k.child.clone(), state_set, text, has, wake });
     }
@@ -284,8 +309,27 @@ mod laws {
     #[test] fn task_delivered_once() { let w = world(&[DONE, "{\"$\":\"TaskDelivered\",\"task\":\"k1\",\"at\":4}", &tc("t1", "completed")]); assert!(finish_plan(&w, "t1", "completed").unwrap().deliver.is_none()); assert!(repair_plan(&w).is_empty()) }
     #[test] fn task_waits_for_child_work() { assert!(finish_plan(&world(&[busy(), &tc("t1", "completed")]), "t1", "completed").is_none(), "the child delegated work of its own that still runs") }
     #[test] fn task_repair_delivers() { let p = repair_plan(&demo(0)); assert_eq!(p.len(), 1); assert!(!p[0].has && p[0].state_set.is_none() && p[0].text.contains("finished:\n\ndone it")) }
-    #[test] fn task_repair_leaves_working_child() { assert!(repair_plan(&world(&[&tc("t1", "running")])).is_empty()); assert!(repair_plan(&world(&[])).is_empty()) }
+    #[test] fn task_repair_leaves_working_child() { assert!(repair_plan(&world(&[&tc("t1", "running")])).is_empty()); assert!(repair_plan(&world(&[])).is_empty(), "it has said something: not one that never got its task"); }
+    #[test] fn a_task_whose_agent_never_got_it_is_failed_at_start() {
+        // the child is made and listed, and nothing was ever said to it
+        let bare = |id: &str, extra: &[String]| { let mut w = World::default(); for l in [json!({"$":"ProjectCreated","id":"p1","title":"p","root":"/p","at":1}), json!({"$":"ThreadCreated","id":"t0","project":"p1","title":"x","provider":"codex","model":"","at":1}), json!({"$":"ThreadCreated","id":"t1","project":"p1","title":"y","provider":"codex","model":"","at":1}),
+            json!({"$":"TaskDelegated","task":id,"parent":"t0","child":"t1","depth":1,"provider":"codex","model":"","at":1}), json!({"$":"TaskStateSet","task":id,"state":"running","summary":"","at":1})] { w.apply(&l.to_string()) } for l in extra { w.apply(l) } w };
+        let p = repair_plan_at(&bare("k1000-1", &[]), 1010); assert_eq!((p.len(), p[0].state_set.as_ref().unwrap().0.as_str(), p[0].has), (1, "failed", false)); assert!(p[0].text.contains(NEVER));
+        let owed = super::super::first::Words::opening("go").ev("t1", "m1", 1).to_string(); assert!(repair_plan_at(&bare("k1000-1", &[owed]), 1010).is_empty(), "its words are still owed");
+        let queued = json!({"$":"TurnQueued","thread":"t1","msg":"m1","text":"go","at":1}).to_string(); assert!(repair_plan_at(&bare("k1000-1", &[queued]), 1010).is_empty(), "it waits in the queue");
+        let p = repair_plan_at(&bare("k1000-1", &[]), 1000 + 90_000); assert!(p[0].has && !p[0].wake, "days ago: ended without a word");
+    }
 
+    #[test] fn a_restart_does_not_fail_a_task_whose_agent_waits_for_a_reset_or_is_paused() {
+        let set = |k: &str, v: &str| json!({"$":"SettingSet","key":k,"value":v,"at":9}).to_string(); let go = tc("t1", "running");
+        let cut = json!({"$":"TurnChanged","thread":"t1","state":"interrupted","failover":true,"at":9}).to_string();
+        let owed = |k: &str, v: &str| repair_plan(&world(&[&go, &cut, &set(k, v)])).len();
+        for (k, v) in [("provider.resume.t1", r#"{"target":"codex/","reset":99}"#), ("task.budget.paused.t1", r#"{"at":9}"#), ("quota.stop.paused.t1", r#"{"at":9}"#)] { assert_eq!(owed(k, v), 0, "{k}") }
+        // nothing starts it again: no reset is known, the wait was another model's, the pause was before its last turn
+        for (k, v) in [("provider.resume.t1", r#"{"target":"codex/","reset":0}"#), ("provider.resume.t1", r#"{"target":"claude/opus","reset":99}"#), ("quota.stop.paused.t1", r#"{"at":8}"#), ("task.budget.paused.t1", "")] { assert_eq!(owed(k, v), 1, "{k} {v}") }
+        // the budget ran out in a turn that was then stopped for good
+        assert_eq!(repair_plan(&world(&[&go, &set("task.budget.paused.t1", r#"{"at":9}"#), &tc("t1", "interrupted")])).len(), 1);
+    }
     #[test] fn a_cancelled_task_is_not_reported_by_its_interrupted_turn() { let w = world(&["{\"$\":\"TaskStateSet\",\"task\":\"k1\",\"state\":\"cancelled\",\"summary\":\"cancelled by the parent\",\"at\":3}", &tc("t1", "interrupted")]); assert!(finish_plan(&w, "t1", "interrupted").is_none()) }
     #[test] fn the_end_is_judged_against_the_child_as_it_is_now() {
         assert!(finish_plan(&world(&[&tc("t1", "running")]), "t1", "completed").is_none(), "the child goes on");

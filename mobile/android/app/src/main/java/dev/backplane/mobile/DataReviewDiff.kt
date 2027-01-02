@@ -119,6 +119,7 @@ internal fun ReviewDiff(thread: DThread, tick: Int, tools: List<DiffTool>, onCha
     var busy by remember(thread.id) { mutableStateOf(false) }
     var said by remember(thread.id) { mutableStateOf("") }
     var saidBad by remember(thread.id) { mutableStateOf(false) }
+    // Row indices belong to this rendering of the diff, including its context lines.
     var sel by remember(thread.id) { mutableStateOf<ReviewModel.Sel?>(null) }
     var writing by remember(thread.id) { mutableStateOf<Writing?>(null) }
     var asking by remember(thread.id) { mutableStateOf<DiscardAsk?>(null) }
@@ -128,13 +129,17 @@ internal fun ReviewDiff(thread: DThread, tick: Int, tools: List<DiffTool>, onCha
     val gone by rememberUpdatedState(onGone); val changes by rememberUpdatedState(onChanges)
 
     fun tell(text: String, bad: Boolean = false) { said = text; saidBad = bad }
-    suspend fun again() { runCatching { DataClient.review(thread.id, scope, context) }.getOrNull()?.let { page = it } }
+    fun showPage(next: ReviewModel.Page) {
+        sel = sel?.takeIf { it.survives(page?.files.orEmpty(), next.files) }
+        page = next
+    }
+    suspend fun again() { runCatching { DataClient.review(thread.id, scope, context) }.getOrNull()?.let(::showPage) }
     LaunchedEffect(thread.id, tick, scope, context) {
         loading = true
         try {
             val p = DataClient.review(thread.id, scope, context)
             if (p == null) { if (page == null) gone() }
-            else { page = p; scope = p.scope; context = p.context }
+            else { showPage(p); scope = p.scope; context = p.context }
         } catch (e: CancellationException) { throw e
         } catch (e: Exception) { if (page == null) gone() else tell(e.message ?: Msg.android_failed_generic, true) }
         loading = false
@@ -149,7 +154,7 @@ internal fun ReviewDiff(thread: DThread, tick: Int, tools: List<DiffTool>, onCha
         run.launch {
             try {
                 val r = DataClient.hunk(thread.id, scope, context, action, file, id, lines)
-                if (r.review != null) page = r.review else again()
+                if (r.review != null) showPage(r.review) else again()
                 sel = null; tell(r.text)
             } catch (e: CancellationException) { throw e
             } catch (e: Exception) { tell(e.message ?: Msg.android_failed_generic, true); again() }   // refused: the hub's reason, and the page as it is now
@@ -171,7 +176,7 @@ internal fun ReviewDiff(thread: DThread, tick: Int, tools: List<DiffTool>, onCha
     }
     fun submit(w: Writing, typed: String, send: Boolean) {
         val text = typed.trim(); if (text.isEmpty()) return
-        val done = { writing = null; sel = null }
+        val done = { if (writing === w) { writing = null; sel = null } }
         when {
             w.edit.isNotEmpty() -> code("edit", after = done) { put("id", w.edit); put("text", text) }
             w.reply.isNotEmpty() -> code("add", after = done) { put("parent", w.reply); put("text", text) }
@@ -271,7 +276,7 @@ internal fun ReviewDiff(thread: DThread, tick: Int, tools: List<DiffTool>, onCha
             // gutter digits per file: 4, more when a file's numbers are longer
             val gutters = remember(p, density) { p.files.map { f -> with(density) { (maxOf(4, f.lines.maxOfOrNull { maxOf(it.o.length, it.n.length) } ?: 0) * 6 + 4).sp.toDp() } } }
             val t = tones()
-            fun tap(f: ReviewModel.File, ri: Int) { sel = ReviewModel.pick(sel, f.name, ri) }
+            fun tap(f: ReviewModel.File, ri: Int) { if (p.scope == scope && p.context == context) sel = ReviewModel.pick(sel, f.name, ri) }
             fun act(c: ReviewModel.Comment, what: String) {
                 when (what) {
                     "show" -> shown = if (c.id in shown) shown - c.id else shown + c.id
@@ -320,7 +325,7 @@ internal fun ReviewDiff(thread: DThread, tick: Int, tools: List<DiffTool>, onCha
             }
 
             // ---- the picked lines: what may be done with them
-            val s = sel; val f = s?.let { x -> p.files.firstOrNull { it.name == x.file } }
+            val s = sel?.takeIf { p.scope == scope && p.context == context }; val f = s?.let { x -> p.files.firstOrNull { it.name == x.file } }
             if (s != null && f != null) {
                 val at = ReviewModel.commentAnchor(f.lines, s.a, s.b)
                 val target = ReviewModel.lineTarget(f.lines, s.a, s.b)
@@ -521,7 +526,7 @@ private fun WriteSheet(w: Writing, busy: Boolean, close: () -> Unit, submit: (St
         Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp).testTag("diff.write"), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             DMono((if (w.edit.isNotEmpty()) Msg.gpui_c_dv_edit_comment else if (w.reply.isNotEmpty()) Msg.review_reply else Msg.native_review_comment).uppercase(), dfaint, 11)
             if (w.place.isNotEmpty()) DMono(w.place, dcs.primary, 12, Modifier.testTag("diff.write.place"), lines = 3)
-            OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth().heightIn(min = 120.dp).testTag("diff.write.text"), textStyle = TextStyle(color = dcs.onSurface, fontFamily = BpUi, fontSize = 15.sp),
+            OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth().heightIn(min = 120.dp).testTag("diff.write.text"), readOnly = busy, textStyle = TextStyle(color = dcs.onSurface, fontFamily = BpUi, fontSize = 15.sp),
                 placeholder = { Text(Msg.gpui_c_dv_placeholder, color = dfaint, fontFamily = BpUi, fontSize = 15.sp) }, minLines = 4, maxLines = 12, shape = dShape)
             if (plain) DText(Msg.gpui_c_dv_write_hint, dfaint, 12)
             Row(Modifier.fillMaxWidth().padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End), verticalAlignment = Alignment.CenterVertically) {

@@ -29,7 +29,7 @@ pub fn interfaces() -> Vec<(String, String)> { crate::plat::net::v4_interfaces()
 
 impl Lan {
     pub fn new(home: &std::path::Path, host: &str, port: u16, hub: Weak<Hub>) -> Lan {
-        let saved = std::fs::read_to_string(home.join("lan-v1.json")).map(|b| parse_saved(&b)).unwrap_or_default();
+        let saved = crate::kept::or_aside(&home.join("lan-v1.json"), |b| std::str::from_utf8(b).ok().filter(|t| serde_json::from_str::<Value>(t).is_ok()).map(parse_saved)).unwrap_or_default();
         Lan { home: home.to_path_buf(), host: host.to_string(), port, hub, saved: Mutex::new(saved), open: Mutex::new(HashMap::new()) }
     }
     /// Whether the main listener already answers on `ip`.
@@ -149,11 +149,20 @@ mod tests {
         assert_eq!(n, 0);
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(tokio::net::TcpStream::connect((ip.as_str(), port)).await.is_err(), "the listener is closed");
-        // kept across a restart
-        assert_eq!(lan.on(&ip)["ok"], true); lan.close(&ip);
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let again = Lan::new(&dir, "127.0.0.1", port, Arc::downgrade(&hub));
-        assert_eq!(again.boot(), 1); assert_eq!(again.bound(), [ip.clone()]);
+        // kept across a restart; a port let go here may be another test's by the next bind, as above, so a few fresh ones are tried
+        let mut again = None;
+        for _ in 0..8 {
+            let port = std::net::TcpListener::bind((ip.as_str(), 0)).unwrap().local_addr().unwrap().port();
+            let before = Lan::new(&dir, "127.0.0.1", port, Arc::downgrade(&hub));
+            if before.on(&ip)["ok"] != true { continue }
+            before.close(&ip);
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let after = Lan::new(&dir, "127.0.0.1", port, Arc::downgrade(&hub));
+            assert_eq!(after.list()[0]["ip"], ip.as_str(), "the choice is kept");
+            if after.boot() == 1 { again = Some(after); break }
+        }
+        let again = again.expect("a kept address is listened on again after a restart");
+        assert_eq!(again.bound(), [ip.clone()]);
         again.off(&ip);
     }
 }

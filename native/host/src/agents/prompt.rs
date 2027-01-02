@@ -30,10 +30,14 @@ pub struct PromptEnv {
     pub greenfield: bool,
     /// Whether the user's prompt, thread title, or `.backplane/intent.md` indicates hardware/PCB/CAD work.
     pub hardware_intent: bool,
+    /// A private run of the mailroom or a coordination lane (`state::is_mail_run_id`): it answers, decides and hands work on, so it gets no CAD text.
+    pub mail: bool,
+    /// The provider loads KiStack's folder itself and lists its skills with their files (Pi's `--skill`): the block keeps the rule and leaves the list out.
+    pub kistack_listed: bool,
 }
 impl Default for PromptEnv {
     fn default() -> Self { PromptEnv { fc: String::new(), render: String::new(), kicad: Kicad { status: "missing".into(), ..Default::default() }, kicad_ipc: true, models: String::new(), may_delegate: true, orders_on: true, routing_plan: false,
-        root: String::new(), pro: String::new(), pcb: String::new(), sch: String::new(), all: String::new(), altium_projects: vec![], altium_installed: false, design: String::new(), keys: String::new(), machines: String::new(), buy: false, lang: String::new(), kistack: None, solidcraft: "", tier: super::tier::ModelTier::Standard, has_mech: false, is_bot: false, greenfield: false, hardware_intent: false } }
+        root: String::new(), pro: String::new(), pcb: String::new(), sch: String::new(), all: String::new(), altium_projects: vec![], altium_installed: false, design: String::new(), keys: String::new(), machines: String::new(), buy: false, lang: String::new(), kistack: None, solidcraft: "", tier: super::tier::ModelTier::Standard, has_mech: false, is_bot: false, greenfield: false, hardware_intent: false, mail: false, kistack_listed: false } }
 }
 
 /// Detect whether `root` contains mechanical CAD artifacts (`mech/` directory or `.sc`/`.FCStd`/`.step`/`.stp` files).
@@ -103,13 +107,13 @@ pub use super::world::has_hardware_intent;
 pub fn intent_md_has_hardware_intent(root: &str) -> bool {
     if root.is_empty() { return false }
     let path = std::path::Path::new(root).join(".backplane/intent.md");
-    let Ok(f) = std::fs::File::open(path) else { return false };
-    use std::io::Read;
-    let mut buf = Vec::new();
-    if f.take(8192).read_to_end(&mut buf).is_err() { return false }
+    let Ok(buf) = crate::plat::read_head(path, 8192) else { return false };
     let text = String::from_utf8_lossy(&buf);
     has_hardware_intent(&text)
 }
+
+/// The one KiCad rule every thread keeps, also where the `<cad>` text is left out.
+const NO_TEXT_KICAD: &str = "Never write a KiCad file (`.kicad_pcb`, `.kicad_sch`, `.kicad_pro`, `.kicad_mod`) as text or by script.";
 
 /// Prompt.runtime
 pub fn runtime(harness: &str) -> String { let r = T::PROMPT_RUNTIME; format!("{}{}{}{}{}", r[0], harness, r[1], r[2], r[3]).trim_end().to_string() }
@@ -121,18 +125,18 @@ pub fn mech_gui(fc: &str) -> String {
     if fc.ends_with("/Resources/bin/freecadcmd") { cut(25, "/MacOS/FreeCAD") } else if fc.ends_with("freecadcmd") { cut(10, "freecad") } else if fc.ends_with("FreeCADCmd") { cut(10, "FreeCAD") } else { fc.to_string() }
 }
 /// What an agent is told of SolidCraft when its program is here (agents/solidcad.rs serves the tools).
-pub const SOLIDCRAFT: &str = "<backplane_solidcraft>\nKeep the Mech picker focused on top-level assemblies. Update an existing entry when the assembly changes. Only when asked to show another existing model, add its project-relative catalog path to the mechShow array in .backplane.json, preserving all other settings, then use viewer_show (kind mech). Never create, move or delete CAD files just to curate Mech.\nSolidCraft is this machine's parametric CAD editor and the desktop's 3D pane: `.sc` designs and STEP, IGES, STL, 3MF, OBJ and GLB files open in it (`viewer_show`).\nModel and edit parts with the backplane tools `solidcraft_*` (SolidCraft's own MCP tools, run and supervised by Backplane) and follow the bundled `solidcraft-cad` skill: read it before the first call. When SolidCraft is open in the person's pane, `solidcraft_*` tools act live on the design in that window.\n- Edit the canonical `mech/<part>.sc` file in place. Prefer working in the canonical `.sc` file directly (and export `mech/<part>.step` via `solidcraft_export`, then show it with `viewer_show`). Never create revision-suffixed copies (`*_B.sc`, `*_C.sc`, `*_D.sc`, `*_v2.sc`) to preserve prior versions — git and `solidcraft_checkpoint` already preserve history. Only create a separate named file if the person explicitly asks for an alternate variant or experiment.\n- Always use the `solidcraft_*` MCP tools, never shell `solidcraft-cli` runs, to create and edit designs so edits land live in the person's open SolidCraft pane. Never write `.sc` files behind SolidCraft's back with `solidcraft-cli` or scripts while SolidCraft is open.\nNever `pip install cadquery` or write ad-hoc OpenSCAD/trimesh scripts for enclosures or mechanical parts unless explicitly requested. Use FreeCAD only for what needs it (an existing `.FCStd` or FreeCAD script). For design judgment (process rules, fasteners, fits, review), the bundled `mechanical-cad` skill is worth a read.\n</backplane_solidcraft>";
+pub const SOLIDCRAFT: &str = "<backplane_solidcraft>\nThe Mechanical tab lists the project's top-level assemblies and what `mech_tab` adds, kept with the project. When the person asks to see a model, or says what the tab should hold, call `mech_tab` with `asked: true` (`set` for exactly these models, `main` for the one it opens on). Their view is theirs: a model you finished on your own does not take it (`viewer_show` without `asked` then answers `opened: false`), so tell them the file is ready. Never edit .backplane.json, or create, move or delete CAD files, to curate the tab.\nSolidCraft is this machine's parametric CAD editor and the desktop's 3D pane: `.sc` designs and STEP, IGES, STL, 3MF, OBJ and GLB files open in it (`viewer_show`).\nModel and edit parts with the backplane tools `solidcraft_*` (SolidCraft's own MCP tools, run and supervised by Backplane) and follow the bundled `solidcraft-cad` skill: read it before the first call. When the person's pane shows the design you work on, `solidcraft_*` tools act live in that window. Another design you open is worked on apart from it, and they go on seeing theirs.\n- Edit the canonical `mech/<part>.sc` file in place. Prefer working in the canonical `.sc` file directly (and export `mech/<part>.step` via `solidcraft_export`). Never create revision-suffixed copies (`*_B.sc`, `*_C.sc`, `*_D.sc`, `*_v2.sc`) to preserve prior versions — git and `solidcraft_checkpoint` already preserve history. Only create a separate named file if the person explicitly asks for an alternate variant or experiment.\n- Always use the `solidcraft_*` MCP tools, never shell `solidcraft-cli` runs, to create and edit designs so edits land live in the person's open SolidCraft pane. Never write `.sc` files behind SolidCraft's back with `solidcraft-cli` or scripts while SolidCraft is open.\nNever `pip install cadquery` or write ad-hoc OpenSCAD/trimesh scripts for enclosures or mechanical parts unless explicitly requested. Use FreeCAD only for what needs it (an existing `.FCStd` or FreeCAD script). For design judgment (process rules, fasteners, fits, review), the bundled `mechanical-cad` skill is worth a read.\n</backplane_solidcraft>";
 /// SolidCraft is not installed here: where the person installs it (one click, Backplane's own pinned copy).
-pub const SOLIDCRAFT_MISSING: &str = "<backplane_solidcraft>\nSolidCraft, Backplane's CAD editor and desktop 3D pane (`.sc`, STEP, STL, 3MF), is not installed on this machine, so the `solidcraft_*` modelling tools answer with an error. For a task that needs it, tell the person and offer this link on its own line:\n[Open Settings › CAD](backplane://settings/cad)\nOpening a CAD file in the viewer offers the same install.\n</backplane_solidcraft>";
+pub const SOLIDCRAFT_MISSING: &str = "<backplane_solidcraft>\nSolidCraft, Backplane's CAD editor and desktop 3D pane (`.sc`, STEP, STL, 3MF), is not installed on this machine, so the `solidcraft_*` modelling tools answer with an error. For a task that needs it, tell the person and offer this link on its own line:\n[Open Settings › Editors](backplane://settings/cad)\nOpening a CAD file in the viewer offers the same install.\n</backplane_solidcraft>";
 /// Prompt.mech
 pub fn mech(fc: &str, render: &str) -> String {
     let setup = if fc.is_empty() {
-        "For tasks that require FreeCAD, tell the person it is missing and offer this link on its own line:\n[Open Settings › CAD](backplane://settings/cad)".to_string()
+        "For tasks that require FreeCAD, tell the person it is missing and offer this link on its own line:\n[Open Settings › Editors](backplane://settings/cad)".to_string()
     } else {
         format!("FreeCAD GUI: `{}`. Console: `{fc}`.", mech_gui(fc))
     };
     let renderer = if render.is_empty() { String::new() } else { format!(" Optional renderer: `{render}` with `--render`.") };
-    format!("<backplane_mechanical>\nKeep the Mech picker focused on top-level assemblies. Update an existing entry when the assembly changes. Only when asked to show another existing model, add its project-relative catalog path to the mechShow array in .backplane.json, preserving all other settings, then use viewer_show (kind mech). Never create, move or delete CAD files just to curate Mech.\nFor mechanical work, use FreeCAD in `mech/` and follow the bundled `freecad` skill.\nShow the saved STEP with `viewer_show` (kind `mech`), or render PNG views for your own inspection with `viewer_render`.{renderer}\n{setup}\n</backplane_mechanical>")
+    format!("<backplane_mechanical>\nThe Mechanical tab lists the project's top-level assemblies and what `mech_tab` adds, kept with the project. When the person asks to see a model, or says what the tab should hold, call `mech_tab` with `asked: true` (`set` for exactly these models, `main` for the one it opens on). Their view is theirs: a model you finished on your own does not take it (`viewer_show` without `asked` then answers `opened: false`), so tell them the file is ready. Never edit .backplane.json, or create, move or delete CAD files, to curate the tab.\nFor mechanical work, use FreeCAD in `mech/` and follow the bundled `freecad` skill.\nRender PNG views of the saved STEP for your own inspection with `viewer_render`.{renderer}\n{setup}\n</backplane_mechanical>")
 }
 
 /// #2410: a run called "Done" on a clean board that was not the board asked for (another MCU, twice the fan headers, no USB-C, regulator or
@@ -146,6 +150,17 @@ Answer a short question in one to three sentences: no table, no tour of what els
 Finish what was asked, in this turn: what you could do yourself is not a next step, an offer or a \"before you ship\" list. Do what was asked and not more. After changing a value, name or behaviour, search the whole project for lines that still state the old one (docs, comments, tests; `grep -rn` for the value and the name), and correct each or name it in your reply.\n\
 Name files by absolute path. Say something is shown, sent or saved only when the tool said so.\n\
 </answers>";
+/// How to link to anything, and to show a picture before it is made (docs/links.md, docs/message-images.md). The clients draw a thread, project, room
+/// or bot link by its name (present/reflabel.rs), so an id in a reply says nothing the person can read.
+pub const LINKS: &str = "<links>\n\
+Link what you name, as `[words](target)`; every client opens it. Never write a bare id (`t1700000000-1`, `<machine>~t…`) as prose.\n\
+- Thread `backplane://thread/<id>` (another machine: `<machine>~<id>`, as the tools give it), a message in it `#<message id>` after that; project `backplane://project/<id>`; room or swarm `backplane://room/<id>`; Settings `backplane://settings/<page>`. Empty words, `[](backplane://thread/<id>)`, show as `%Project · Title`.\n\
+- File: its absolute path, with `:12` or `#L12-L20` for lines; in another project or machine `backplane://file/<project or thread id>/<path from its root>#L12`.\n\
+- Commit, pull request, issue: the https address on its forge (`https://github.com/<owner>/<repo>/commit/<sha>`, `/pull/<n>`, `/issues/<n>`). `#123` and `owner/repo#123` link by themselves.\n\
+- Web: https. Mail: `mailto:` with an address; a Gmail message `https://mail.google.com/mail/u/0/#all/<message id>`.\n\
+- A picture still being made: `![pending: what it shows](/absolute/path.png)`. A calm card holds its place and the picture loads there once the file is whole. Write to that exact path.\n\
+- `link_open` opens one link in the person's window now. Use it when they ask to open or see something, not for every link.\n\
+</links>";
 /// #2410: a bot's (the assistant's) folder is its own workspace; a design asked for in a project belongs in that project.
 pub const BOT_WORKSPACE: &str = "This folder is your bot's own workspace, not one of the person's projects. A design they ask for in a project (a `%project` reference, or a project they name) is built in that project: launch a thread there (`thread_launch` with its `project`), which commits its design files, instead of writing them from here. Build here only when they ask for it here, and name the folder used in your reply.";
 pub fn min_version() -> &'static str { "10.99.0-bp.4" }
@@ -217,12 +232,13 @@ pub fn lang_line(setting: &str) -> &'static str { match setting { "ja" => T::PRO
 /// Prompt.lang for Spanish (prompt_text.rs is generated and has ja and en only).
 const PROMPT_LANG_ES: &str = "Reply in Spanish (español) unless the person writes in another language or asks otherwise. Keep code, commands, paths and identifiers as they are.";
 
+const LISTED: &str = "Its skills and their files are the ones from this folder in your own list of skills.";
 /// The kistack_skills block: KiStack's copy, each skill and its SKILL.md, and that it is the one to use. Every provider gets it;
-/// Claude (`--plugin-dir`, as `kistack:<name>`) and Pi (`--skill`) also load the same folder as skills of their own.
-pub fn kistack_skills(c: &crate::agents::kistack::Copy) -> String {
+/// Claude (`--plugin-dir`, as `kistack:<name>`) and Pi (`--skill`) also load the same folder as skills of their own. `listed`: without the list of them.
+pub fn kistack_skills(c: &crate::agents::kistack::Copy, listed: bool) -> String {
     let l = T::PROMPT_SKILL_LINE;
     let which = if c.pinned { format!("pinned with this Backplane (KiStack commit {})", &c.rev[..12.min(c.rev.len())]) } else { format!("from BACKPLANE_KISTACK (KiStack {})", if c.rev.is_empty() { "of no recorded commit" } else { &c.rev }) };
-    let list = c.skills.iter().map(|(n, d, p)| format!("{}{n}{}{d}{}{p}{}", l[0], l[1], l[2], l[3])).collect::<Vec<_>>().join("\n");
+    let list = if listed { LISTED.to_string() } else { c.skills.iter().map(|(n, d, p)| format!("{}{n}{}{d}{}{p}{}", l[0], l[1], l[2], l[3])).collect::<Vec<_>>().join("\n") };
     format!("<kistack_skills>MANDATORY: Use KiStack as the default skill set for KiCad work and apply its CAD design rules in Altium. Before creating or editing any KiCad schematic, symbol, footprint, or PCB layout (including in a new project with no KiCad files yet), load and follow the matching KiStack skill — in Claude via the Skill loader (`kistack:<name>`, e.g. `kistack:kicad-schematic`, `kistack:kicad-symbol`, `kistack:kicad-footprint`, `kistack:kicad-layout`, `kistack:kicad-pcb`, `kistack:kicad-bom`, `kistack:kicad-export`), or by reading its pinned SKILL.md below. Do not bypass KiStack skills with ad-hoc scripts or wall-of-labels bulk pin dumps, and use this pinned copy rather than any older personal copy (such as under `~/.agents/skills`). This copy is {which} at `{}`.\n{list}</kistack_skills>", c.dir)
 }
 /// Where a hardware thread's work goes. `code`: its code worktree and branch when it works in the
@@ -252,6 +268,8 @@ pub struct CadProjects {
     pub canonical: crate::files::kicad::project::Files,
     pub kicad: Vec<String>,
     pub altium: Vec<String>,
+    /// plainly a code project (pick.rs `is_code`)
+    pub code: bool,
 }
 
 impl CadProjects {
@@ -301,7 +319,8 @@ pub fn read_cad(root: &str) -> CadProjects {
     } else {
         project::altium_found(std::path::Path::new(root))
     };
-    let cad = CadProjects { canonical, kicad, altium };
+    let code = canonical.pro.is_empty() && canonical.all.is_empty() && super::pick::is_code(std::path::Path::new(root));
+    let cad = CadProjects { canonical, kicad, altium, code };
     let mut g = cache.lock().unwrap();
     if g.len() > 64 { g.clear(); }
     g.insert(root.to_string(), (now, stamp, cad.clone()));
@@ -327,6 +346,12 @@ pub(super) fn placement(windows: bool) -> String {
 
 /// Hub.prompt.base then Prompt.lang.add
 pub fn build(e: &PromptEnv) -> String {
+    let lean;
+    let e = if e.mail {
+        lean = PromptEnv { pro: String::new(), pcb: String::new(), sch: String::new(), all: String::new(), altium_projects: vec![], altium_installed: false, design: String::new(), kistack: None, solidcraft: "", has_mech: false,
+            greenfield: false, hardware_intent: false, ..e.clone() };
+        &lean
+    } else { e };
     if e.tier.is_frontier() {
         return build_frontier(e);
     }
@@ -337,11 +362,11 @@ pub fn build(e: &PromptEnv) -> String {
     let has_kicad_files = !e.all.is_empty() || e.pro.ends_with(".kicad_pro") || kicad_board || kicad_schematic;
     let alt = has_altium_files || (!has_kicad_files && e.altium_installed);
     let canonical_tscircuit = crate::files::kicad::tscircuit::is_source(&e.pro);
-    let has_kicad = (!canonical_tscircuit && (!has_altium_files || has_kicad_files)) || has_kicad_files;
+    let has_kicad = !e.mail && (!canonical_tscircuit && (!has_altium_files || has_kicad_files) || has_kicad_files);
 
     let mut blocks = vec![runtime("Backplane"), T::PROMPT_USER_INPUT.into()];
     if has_kicad { blocks.push(T::PROMPT_BOARD[0].into()); }
-    blocks.push(mech(&e.fc, &e.render));
+    if e.mail { blocks.push(format!("<project>Project root: `{}`. {NO_TEXT_KICAD}</project>", e.root)) } else { blocks.push(mech(&e.fc, &e.render)) }
     match e.solidcraft { "ok" => blocks.push(SOLIDCRAFT.into()), "missing" => blocks.push(SOLIDCRAFT_MISSING.into()), _ => {} }
     if has_kicad { blocks.push(kicad(&e.kicad, e.kicad_ipc)); }
     if alt {
@@ -368,11 +393,12 @@ pub fn build(e: &PromptEnv) -> String {
     if e.is_bot { blocks.push(format!("<backplane_bot_workspace>{BOT_WORKSPACE}</backplane_bot_workspace>")); }
     blocks.push(format!("<backplane_done>{DONE_CHECK}</backplane_done>"));
     blocks.push(ANSWERS.into());
+    blocks.push(LINKS.into());
     blocks.extend([orchestration(e.may_delegate, &e.models), background().into(), order_project(e.orders_on)]);
     let mac_note = macos_privacy(cfg!(target_os = "macos"));
     if !mac_note.is_empty() { blocks.push(mac_note.into()); }
     let mut s = blocks.join("\n\n");
-    if let Some(k) = e.kistack.as_ref().filter(|k| !k.skills.is_empty()) { s += "\n\n"; s += &kistack_skills(k) }
+    if let Some(k) = e.kistack.as_ref().filter(|k| !k.skills.is_empty()) { s += "\n\n"; s += &kistack_skills(k, e.kistack_listed) }
     if !e.keys.is_empty() { s += "\n\n"; s += &e.keys }
     if !e.machines.is_empty() { s += "\n\n"; s += &e.machines }
     if has_kicad && e.kicad.status == "ok" && e.kicad_ipc {
@@ -383,7 +409,7 @@ pub fn build(e: &PromptEnv) -> String {
             s += "\n\n";
             s += &if e.routing_plan { crate::plan::guidance() } else { crate::plan::guidance_off().to_string() };
         }
-        if kicad_schematic && runtime.caps.iter().any(|c| c == crate::files::kicad::ksim::CAP) {
+        if kicad_schematic && crate::files::kicad::ksim::safe_sim(&runtime.caps) {
             s += "\n\n";
             s += T::PROMPT_SIM;
         }
@@ -489,13 +515,13 @@ save milestones and inspect visually with `viewer_render`/`viewer_show`.".into()
             match e.solidcraft {
                 "ok" => {
                     let fc = if e.fc.is_empty() { String::new() } else { format!(" FreeCAD (`{}`) only for existing `.FCStd`/scripts.", e.fc) };
-                    cad_lines.push(format!("Mechanical CAD: use SolidCraft (`solidcraft_*` MCP tools after reading `solidcraft-cad` skill — never shell `solidcraft-cli` or scripts behind SolidCraft's back while it is open). Edit the canonical `mech/<part>.sc` in place (never create revision-suffixed copies like `*_B.sc`, `*_C.sc`, `*_v2.sc` — git and `solidcraft_checkpoint` preserve history; only create a separate file if explicitly asked for a variant), export `mech/<part>.step` via `solidcraft_export`, and verify with `viewer_render`/`viewer_show`. Never `pip install cadquery` or use ad-hoc OpenSCAD/trimesh scripts unless explicitly requested.{fc}"));
+                    cad_lines.push(format!("Mechanical CAD: use SolidCraft (`solidcraft_*` MCP tools after reading `solidcraft-cad` skill — never shell `solidcraft-cli` or scripts behind SolidCraft's back while it is open). Edit the canonical `mech/<part>.sc` in place (never create revision-suffixed copies like `*_B.sc`, `*_C.sc`, `*_v2.sc` — git and `solidcraft_checkpoint` preserve history; only create a separate file if explicitly asked for a variant), export `mech/<part>.step` via `solidcraft_export`, and verify with `viewer_render`. What the person asks to see in the Mechanical tab goes there with `mech_tab` (`asked: true`), never by editing `.backplane.json`; do not take their view otherwise. Never `pip install cadquery` or use ad-hoc OpenSCAD/trimesh scripts unless explicitly requested.{fc}"));
                 }
                 "missing" => {
-                    cad_lines.push("Mechanical CAD: SolidCraft not installed ([Open Settings › CAD](backplane://settings/cad)); FreeCAD fallback in `mech/` (`freecad` skill).".into());
+                    cad_lines.push("Mechanical CAD: SolidCraft not installed ([Open Settings › Editors](backplane://settings/cad)); FreeCAD fallback in `mech/` (`freecad` skill).".into());
                 }
                 _ if e.has_mech => {
-                    let fc = if e.fc.is_empty() { "FreeCAD missing ([Open Settings › CAD](backplane://settings/cad)).".into() } else { format!("FreeCAD console: `{}` (`freecad` skill).", e.fc) };
+                    let fc = if e.fc.is_empty() { "FreeCAD missing ([Open Settings › Editors](backplane://settings/cad)).".into() } else { format!("FreeCAD console: `{}` (`freecad` skill).", e.fc) };
                     cad_lines.push(format!("Mechanical CAD: `mech/` — {fc}"));
                 }
                 _ => {}
@@ -514,7 +540,7 @@ only pay or work a fab site when explicitly asked (and within the person's state
 Use `jlc_search`/`jlc_stock_check`/`jlc_get_part`/`cse_search`/`cse_get_kicad` for parts, set `MPN` on BOM lines, maintain `<name>.fab.json` (`fab-spec` skill), and refer to the manufacturer as \"the fab\" / \"the fab's stock\" (never by brand name).".into(),
             );
         } else {
-            cad_lines.push("Ordering is off (Settings → Ordering).".into());
+            cad_lines.push("Ordering is off (Settings → Accounts → Hardware ordering → Ordering).".into());
         }
         blocks.push(format!("<cad>\n{}\n</cad>", cad_lines.join("\n")));
     } else if !e.is_bot {
@@ -533,6 +559,7 @@ Use `jlc_search`/`jlc_stock_check`/`jlc_get_part`/`cse_search`/`cse_get_kicad` f
         format!(
             "<orchestration>Delegate via `thread_launch` (continuing) or `delegate_task` (bounded); never spawn provider-native subagents. \
 Use `model_list` to resolve loose model names. Remote machines (`machine_list`): pass `machine` to `thread_list`/`thread_launch`; remote thread IDs have form `<link>~<id>`.{models} \
+Swarms (`swarm_create`, `swarm_control` add) take existing threads too: `{{thread: <id>}}` joins with its context. \
 Background jobs: `work_run`/`work_watch` with optional named locks (`lock_acquire`/`lock_release`).</orchestration>"
         )
     } else {
@@ -562,7 +589,7 @@ Background jobs: `work_run`/`work_watch` with optional named locks (`lock_acquir
         if kicad_board && crate::plan::plans(&e.kicad.status, &e.kicad.version, &runtime.caps) {
             blocks.push(crate::plan::guidance_for_tier(e.tier, e.routing_plan));
         }
-        if kicad_schematic && runtime.caps.iter().any(|c| c == crate::files::kicad::ksim::CAP) {
+        if kicad_schematic && crate::files::kicad::ksim::safe_sim(&runtime.caps) {
             blocks.push(T::PROMPT_SIM.into());
         }
     }
@@ -570,7 +597,7 @@ Background jobs: `work_run`/`work_watch` with optional named locks (`lock_acquir
     // 8. KiStack skills (on KiCad/Altium, greenfield, and hardware-intent threads; pinned paths beat stale user copies)
     if include_kicad || has_altium_files {
         if let Some(k) = e.kistack.as_ref().filter(|k| !k.skills.is_empty()) {
-            let list = k.skills.iter().map(|(n, _, p)| format!("- {n}: `{p}`")).collect::<Vec<_>>().join("\n");
+            let list = if e.kistack_listed { LISTED.to_string() } else { k.skills.iter().map(|(n, _, p)| format!("- {n}: `{p}`")).collect::<Vec<_>>().join("\n") };
             blocks.push(format!(
                 "<kistack_skills root=\"{}\">\nRead and follow the matching pinned SKILL.md before creating or editing any KiCad schematic, symbol, footprint, or PCB (use this pinned copy, never older copies under `~/.agents/skills`):\n{list}\n</kistack_skills>",
                 k.dir
@@ -588,9 +615,9 @@ Background jobs: `work_run`/`work_watch` with optional named locks (`lock_acquir
             blocks.push("<on_demand>Call `harness_guide(topic)` if you need: `ordering` (fab-spec/manufacturing-review details), `skills` (full skill index).</on_demand>".into());
         }
     } else if e.is_bot {
-        blocks.push("<on_demand>Call `harness_guide(topic)` when needed — required before any KiCad, PCB/schematic, mechanical CAD, or ordering work (never bypass Backplane tools with ad-hoc scripts): `browser_tasks` (saved browser task protocol), `kicad` (KiCad workflow, KiStack skills, `kicad_edit` op ref), `cad` (SolidCraft/FreeCAD/Altium), `ordering` (fab.json/Buy it), `skills` (omitted CAD/ordering skills).</on_demand>".into());
+        blocks.push(format!("<on_demand>Call `harness_guide(topic)` when needed — required before any KiCad, PCB/schematic, mechanical CAD, or ordering work (never bypass Backplane tools with ad-hoc scripts). {NO_TEXT_KICAD} Topics: `browser_tasks` (saved browser task protocol), `kicad` (KiCad workflow, KiStack skills, `kicad_edit` op ref), `cad` (SolidCraft/FreeCAD/Altium), `ordering` (fab.json/Buy it), `skills` (omitted CAD/ordering skills).</on_demand>"));
     } else {
-        blocks.push("<on_demand>If the task involves KiCad, PCB/schematic design, mechanical CAD/enclosures, or fabrication/ordering, calling `harness_guide(topic)` first and using Backplane's native tools (`kicad_edit`, `solidcraft_*`, `pcbparts`, `viewer_render`/`viewer_show`) is required — never bypass them with ad-hoc scripts. Topics: `kicad` (KiCad workflow, pinned KiStack skills, `kicad_edit` op ref), `cad` (SolidCraft/FreeCAD/Altium), `ordering` (fab.json/Buy it/layout), `skills` (omitted CAD/ordering skills).</on_demand>".into());
+        blocks.push(format!("<on_demand>If the task involves KiCad, PCB/schematic design, mechanical CAD/enclosures, or fabrication/ordering, calling `harness_guide(topic)` first and using Backplane's native tools (`kicad_edit`, `solidcraft_*`, `pcbparts`, `viewer_render`/`viewer_show`) is required — never bypass them with ad-hoc scripts. {NO_TEXT_KICAD} Topics: `kicad` (KiCad workflow, pinned KiStack skills, `kicad_edit` op ref), `cad` (SolidCraft/FreeCAD/Altium), `ordering` (fab.json/Buy it/layout), `skills` (omitted CAD/ordering skills).</on_demand>"));
     }
 
     // 11. Buy thread workflow
@@ -599,6 +626,7 @@ Background jobs: `work_run`/`work_watch` with optional named locks (`lock_acquir
     }
 
     blocks.push(ANSWERS.into());
+    blocks.push(LINKS.into());
     let s = blocks.join("\n\n");
     let l = lang_line(&e.lang);
     if l.is_empty() { s } else { format!("{s}\n{l}") }
@@ -743,13 +771,35 @@ pub(crate) mod tests {
         assert!(!cs.contains("<cad>") && !cs.contains("<kistack_skills"), "{cs}");
         assert!(cs.contains("harness_guide(topic)") && cs.contains("is required"), "{cs}");
         assert!(cs.contains("kicad_edit") && cs.contains("solidcraft_*") && cs.contains("pcbparts"), "{cs}");
+        assert!(cs.contains("Never write a KiCad file"), "{cs}");
 
         // 4. Bot on greenfield dir without hardware intent stays lean
         let mut bot = base_env();
         bot.is_bot = true;
         bot.greenfield = true;
         let bs = build(&bot);
-        assert!(!bs.contains("<cad>") && !bs.contains("<kistack_skills"), "{bs}");
+        assert!(!bs.contains("<cad>") && !bs.contains("<kistack_skills") && bs.contains("Never write a KiCad file"), "{bs}");
+    }
+    #[test] fn a_provider_that_lists_kistacks_skills_is_not_given_the_list_again() {
+        use crate::agents::tier::ModelTier;
+        for tier in [ModelTier::Standard, ModelTier::Frontier] {
+            let kistack = Some(crate::agents::kistack::Copy { dir: "/k".into(), rev: "c42eda61158c".into(), pinned: true, skills: vec![("kicad-pcb".into(), "Boards.".into(), "/k/skills/pcb/SKILL.md".into())] });
+            let e = PromptEnv { tier, hardware_intent: true, kistack, ..gold_env() }; let (all, own) = (build(&e), build(&PromptEnv { kistack_listed: true, ..e.clone() }));
+            assert!(all.contains("/k/skills/pcb/SKILL.md") && !own.contains("/k/skills/pcb/SKILL.md"), "{own}");
+            for x in ["<kistack_skills", "</kistack_skills>", "Before creating or editing any KiCad", "`/k`", LISTED] { assert!(own.replace("before creating or editing any KiCad", "Before creating or editing any KiCad").replace("root=\"/k\"", "`/k`").contains(x), "{tier:?} {x}: {own}") }
+        }
+    }
+    #[test] fn a_mail_run_gets_no_cad_text_and_keeps_its_rules() {
+        use crate::agents::tier::ModelTier;
+        for tier in [ModelTier::Standard, ModelTier::Frontier] {
+            let kistack = Some(crate::agents::kistack::Copy { dir: "/k".into(), rev: "c42eda61158c".into(), pinned: true, skills: vec![("kicad-pcb".into(), "Boards.".into(), "/k/skills/pcb/SKILL.md".into())] });
+            let full = PromptEnv { tier, is_bot: true, hardware_intent: true, has_mech: true, pcb: "/p/b.kicad_pcb".into(), pro: "/p/b.kicad_pro".into(), all: "b.kicad_pro".into(), solidcraft: "ok", kistack, ..gold_env() };
+            let run = PromptEnv { mail: true, ..full.clone() };
+            let (f, r) = (build(&full), build(&run));
+            for x in ["kicad-cli", "<kistack_skills", "<cad>", "<backplane_solidcraft>", "<backplane_mechanical>", "<backplane_kicad_board_editing>", "b.kicad_pcb"] { assert!(!r.contains(x), "{tier:?} {x}: {r}") }
+            assert!(f.contains("kicad-cli") && f.contains("<kistack_skills") && r.len() + 2500 < f.len(), "{tier:?}: {} of {}", r.len(), f.len());
+            for x in ["Never write a KiCad file", "Project root:", BOT_WORKSPACE, DONE_CHECK, "thread_launch", "ask_user", "work_run"] { assert!(r.contains(x), "{tier:?} lacks {x}: {r}") }
+        }
     }
     /// #2410: an assistant thread built an Arduino board with six fan headers where an RP2040 board with three, USB-C, a 3.3 V regulator and a
     /// temperature sensor was asked for, in its own worktree, and called it done because ERC/DRC were clean.

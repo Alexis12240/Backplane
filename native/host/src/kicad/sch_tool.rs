@@ -287,12 +287,11 @@ pub async fn offline(hub: &Arc<Hub>, path: &str, ops: &[Value]) -> (bool, Value)
                         _ => ss::localsym_op(&libs, Path::new(&p).parent().unwrap_or(Path::new("/")), &v) } }).await.unwrap_or_else(|e| Err(e.to_string())) }
             "audit" => {
                 if !Path::new(&root).is_file() { Err(format!("{root} is not there: audit reads the saved schematic")) } else {
-                    let erc = if v["erc"].as_bool() == Some(false) { None } else { Some(super::checkrun::report_of(hub, path).await.ok_or_else(|| if rt.cli.is_empty() { "KiCad is not installed on this machine (no kicad-cli)".to_string() } else { "kicad-cli sch erc gave no report".to_string() })) };
+                    let erc = if v["erc"].as_bool() == Some(false) { None } else { Some(super::checkrun::report_kept(hub, path).await.ok_or_else(|| if rt.cli.is_empty() { "KiCad is not installed on this machine (no kicad-cli)".to_string() } else { "kicad-cli sch erc gave no report".to_string() })) };
                     let (r, max) = (root.clone(), v["max"].as_u64().unwrap_or(0) as usize);
                     tokio::task::spawn_blocking(move || au::audit_answer(&r, erc, max)).await.map_err(|e| e.to_string()) } }
-            "nets" => match load_expect(&v["expect"]) { Err(e) => Err(e), Ok(expect) => match super::checkrun::export_netlist(hub, path).await {
-                Err(e) => Err(e), Ok(tmp) => { let b = std::fs::read(&tmp).unwrap_or_default(); let _ = std::fs::remove_file(&tmp);
-                    let (comps, nets) = au::read_netlist(&b); Ok(au::nets_answer(&comps, &nets, expect.as_deref())) } } },
+            "nets" => match load_expect(&v["expect"]) { Err(e) => Err(e), Ok(expect) => match super::checkrun::netlist_kept(hub, path).await {
+                Err(e) => Err(e), Ok(n) => Ok(au::nets_answer(&n.0, &n.1, expect.as_deref())) } },
             "render" => render(hub, &root, &v, &export).await.map(|(r, p)| { pictures.extend(p); r }),
             _ => Err("not an offline op".into()),
         };
@@ -324,8 +323,9 @@ async fn render(hub: &Arc<Hub>, root: &str, v: &Value, export: &super::vrender::
         asks.push((format!("box-{}", i + 1), json!({"kind": "schematic", "inline": false, "margin_mm": 0, "focus": {"x_mm": n(0), "y_mm": n(1), "w_mm": n(2).max(1.0), "h_mm": n(3).max(1.0)}})));
     }
     let (mut rows, mut all) = (vec![], vec![]);
-    for (name, a) in asks {
-        match super::vrender::render_with(hub, root, &a, Some(export)).await {
+    let (names, asks): (Vec<String>, Vec<Value>) = asks.into_iter().unzip();
+    for (name, drawn) in names.into_iter().zip(super::vrender::render_together(hub, root, &asks, export).await) {
+        match drawn {
             Ok((meta, _)) => { let paths: Vec<String> = meta["paths"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(str::to_string)).collect(); all.extend(paths.clone()); rows.push(json!({"name": name, "paths": paths})) }
             Err(e) => rows.push(json!({"name": name, "error": e})),
         }

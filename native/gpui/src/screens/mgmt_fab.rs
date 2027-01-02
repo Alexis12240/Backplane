@@ -220,6 +220,8 @@ pub fn body(app: &mut Backplane, d: &Value, light: bool, cx: &mut Context<Backpl
     if !running || !rv["at"].is_null() || !s(rv, "judge").is_empty() {
         list = list.child(row);
     }
+    // a DRC or ERC that did not run, with why: without it a run that found nothing reads as a clean one
+    if !running { for x in rv["not_run"].as_array().into_iter().flatten().filter_map(Value::as_str) { list = list.child(div().flex_shrink_0().px_2().py_1().border_b_1().border_color(c("line")).text_color(c("warn")).child(trs(x))) } }
     // the BOM lines the parts service left open: under the verdict and never cut short, and no colour of a fault
     if !running { list = list.children(parts_row(s(rv, "parts_line"), light, "mgmt:fab:parts")) }
     // the stackup: the one picked, or the one proposed with Use

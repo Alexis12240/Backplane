@@ -77,9 +77,11 @@ pub fn has_hardware_intent(text: &str) -> bool {
 /// Tools that must NEVER be auto-approved by a session grant, timebox grant, mailroom charter,
 /// or `focus.enabled == off`: every invocation requires an explicit per-message human click.
 pub fn never_auto_approve(tool: &str) -> bool {
-    matches!(tool, "gmail_send")
+    matches!(tool, "settings_proposal" | "gmail_send" | "order_quote" | "order_ask" | "order_ask.typed" | "order_ask.pick" | "order_ask.stock")
         || tool.ends_with("__gmail_send")
         || tool.ends_with("gmail_send_email")
+        || tool.ends_with("__order_quote")
+        || tool.ends_with("__order_ask")
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -95,8 +97,15 @@ pub struct T {
     #[serde(default)] pub why: String,
     /// when the running turn began (the turn that is running now): a restart carries on the oldest first. 0 from a checkpoint older than this field: they go by id
     #[serde(default)] pub running_at: u64,
+    /// its newest turn was stopped to go on (`failover`: another account, a reconnect, a wait for a reset), not ended
+    #[serde(default)] pub goes_on: bool,
     /// settled and not woken since: nothing the hub does by itself (a report, a wake, a restart) starts it again
     #[serde(default)] pub settled: bool,
+    /// Only a manual settle (including Archive) orders the thread's commands and delegated tasks to stop.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub manual_settle: bool,
+    /// its project was removed while it was there (ProjectRemoved): nothing the hub does by itself starts it, until the person writes to it or a button of theirs starts a turn (`USED`), the project is added again or
+    /// it moves to another. Never a bot's own thread, nor one made after the removal
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub off: bool,
     /// its worktree job found no repository to branch (WorktreeSkipped): it runs in the project folder, an improvement thread too
     #[serde(default)] pub wt_skipped: bool,
     /// the thread it is a fork of (ThreadForked), "" for none
@@ -116,6 +125,41 @@ impl Tk { pub fn terminal(&self) -> bool { matches!(self.state.as_str(), "done" 
 pub struct Ask { pub thread: String, pub kind: String, pub tool: String, pub detail: String, pub options: String,
     /** its agent ended its turn on "awaiting person": the answer is a message that wakes the thread, so the card needs nothing in memory and outlives a restart */ #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub wake: bool }
 
+/// Lazily populated `Arc<HashSet<String>>` snapshot of all active project threads (`project == None`)
+/// so concurrent `agents.world.read()` callers hit the cache in O(1) with a single `Arc::clone`
+/// instead of cloning thousands of thread IDs under lock.
+#[derive(Default)]
+struct ActivePageCache(std::sync::Mutex<Option<std::sync::Arc<std::collections::HashSet<String>>>>);
+impl Clone for ActivePageCache {
+    fn clone(&self) -> Self {
+        let v = self.0.lock().ok().and_then(|g| g.clone());
+        Self(std::sync::Mutex::new(v))
+    }
+}
+impl ActivePageCache {
+    #[inline]
+    fn invalidate(&mut self) {
+        if let Ok(slot) = self.0.get_mut() {
+            *slot = None;
+        }
+    }
+    fn get_or_build(
+        &self,
+        build: impl FnOnce() -> std::collections::HashSet<String>,
+    ) -> std::sync::Arc<std::collections::HashSet<String>> {
+        if let Ok(g) = self.0.lock() {
+            if let Some(ref arc) = *g {
+                return std::sync::Arc::clone(arc);
+            }
+        }
+        let built = std::sync::Arc::new(build());
+        if let Ok(mut g) = self.0.lock() {
+            *g = Some(std::sync::Arc::clone(&built));
+        }
+        built
+    }
+}
+
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct World { /** a thread's queued hand-overs (`handoff:*`), (msg, text): the conversation a switch or a fork owes the agent, which goes with its next turn */ #[serde(default)] pub handoffs: HashMap<String, Vec<(String, String)>>, pub home: String, pub bots: HashMap<String, (String, String, bool)>, pub rooms: HashMap<String, (String, bool)>, /** the bots' exchange rooms (bots/life.rs): a `#word` never names one */ #[serde(default)] pub eph_rooms: std::collections::HashSet<String>, pub bot_of: HashMap<String, String>, pub said_to: HashMap<String, std::collections::HashSet<String>>, pub reviews: HashMap<String, Vec<(String, String, u64)>>, pub queued: HashMap<String, Vec<String>>, pub parents: HashMap<String, String>, pub td_msgs: std::collections::HashSet<String>, pub launched: HashMap<String, (String, bool)>, pub projects: HashMap<String, (String, bool)>, pub tasks: HashMap<String, Tk>, pub deadlines: std::collections::HashSet<String>, pub asks: HashMap<String, Ask>, pub sessions: std::collections::HashSet<(String, String)>, pub threads: HashMap<String, T>, pub roots: HashMap<String, String>, pub st: crate::ckpt::DiskMap, /** each agent's own token basis on a thread ("<thread>|<provider>": `tok.basis.` as that agent last left it): a thread switched Claude → Codex → Claude takes up Claude's running cost where it was, not Codex's totals */ #[serde(default)] pub bases: HashMap<String, String>, /** secondary index of threads with non-empty `bg_live(bg.<th >)` so `bg_waiting()` is O(live) instead of scanning every thread's DiskMap entry under `agents.world` */ #[serde(skip)] pub(crate) bg_live_threads: std::collections::HashSet<String>, /** secondary index of non-empty `bg.<th >` raw strings so `threads_json` never scans `DiskMap` under `agents.world` */ #[serde(skip)] pub(crate) bg_nonempty: HashMap<String, String>, /** secondary index of non-empty `watch.<th >` raw strings so `threads_json` never scans `DiskMap` under `agents.world` */ #[serde(skip)] pub(crate) watch_nonempty: HashMap<String, String>, /** secondary index of all `thread.parent.<th >` overrides (including empty `""` which detaches from `parents`) */ #[serde(skip)] pub(crate) parent_overrides: HashMap<String, String>, /** secondary index of non-idle named locks so `locks_tick`/`locks_extend`/`lock_of` are O(active) instead of scanning every historical lock in `locks.names` */ #[serde(skip)] pub(crate) active_locks: std::collections::HashSet<String>, /** secondary index of threads whose `turn == "running"` so `GET /dev/turns` is O(running) instead of scanning all threads twice */ #[serde(skip)] pub(crate) running_threads: std::collections::HashSet<String>, /** secondary index of live (non-archived, non-deleted) threads whose `turn == "failed"` so `account_retry_failed` is O(failed) instead of scanning all threads */ #[serde(skip)] pub(crate) failed_threads: std::collections::HashSet<String>, /** secondary index of `limit.claude.*` settings so `World::cx` never scans `DiskMap` under `agents.world` */ #[serde(skip)] pub(crate) claude_limits: HashMap<String, String>,     /** secondary index of `rule.*` settings so turn start and `rule_refusal` never scan `DiskMap` under `agents.world` */ #[serde(skip)] pub(crate) rules: HashMap<String, String>,
     /** secondary O(1) slug -> thread_ids index for live non-archived project threads (`refs::find`) */ #[serde(skip)] pub(crate) thread_slug_ready: bool,
@@ -123,11 +167,17 @@ pub struct World { /** a thread's queued hand-overs (`handoff:*`), (msg, text): 
     #[serde(skip)] thread_slug_of: HashMap<String, String>,
     /** secondary O(non_resting_project) index for `Agents::thread_page` (`want_settled == false`) */ #[serde(skip)] pub(crate) non_resting_project_ready: bool,
     #[serde(skip)] pub(crate) non_resting_project_threads: std::collections::HashSet<String>,
+    #[serde(skip)] pub(crate) non_resting_by_project: HashMap<String, std::collections::HashSet<String>>,
+    #[serde(skip)] non_resting_project_of: HashMap<String, String>,
     #[serde(skip)] pub(crate) resting_project_count: usize,
+    #[serde(skip)] active_all_cache: ActivePageCache,
     seen: usize }
 
-const KEYS: &[&str] = &["sandbox.", "halt.", "limits.", "task.budget.", "quota.stop.", "accounts.inventory", "account.thread.", "account.default.", "account.fallback.", "memory.agent.max", "far.launched.", "text.provider", "text.model", "lock.warning.", "locks.lease.minutes", "carry.wait.", "summary.", "rule.", "watch.", "thread.parent.", "bg.", "wait.", "work.timeout.seconds", "allowance.", "effort.", "speed.", "turn.tier.", "buy.", "kicad.ipc", "order.enabled", "agent.lang", "tz.machine", "agent.thinking", "restart.continue", "restart.retry.", "provider.resume.", "tok.epoch", "tok.recount", "tok.basis.", "turn.speed.", "turn.models.", "limit.claude.", "ride.", "agy.", "session.", "launch.n.", "uber.bot", "kicad.main.", "kicad.offer.", "review.ro.", "restore.ask.", "order.pick.", "ask.sel.", "ask.last.", "work.last.", "plan.once.", "plan.ask.once."];
+const KEYS: &[&str] = &["words.", "sandbox.", "halt.", "limits.", "task.budget.", "quota.stop.", "accounts.inventory", "account.thread.", "account.default.", "account.fallback.", "memory.agent.max", "far.launched.", "text.provider", "text.model", "lock.warning.", "locks.lease.minutes", "carry.wait.", "summary.", "rule.", "watch.", "thread.parent.", "bg.", "wait.", "work.timeout.seconds", "allowance.", "effort.", "speed.", "turn.tier.", "prompt.pick.", "buy.", "kicad.ipc", "order.enabled", "agent.lang", "tz.machine", "agent.thinking", "restart.continue", "restart.retry.", "provider.resume.", "tok.epoch", "tok.recount", "tok.basis.", "turn.speed.", "turn.models.", "limit.claude.", "ride.", "agy.", "session.", "launch.n.", "uber.bot", "bot.mode.", "kicad.main.", "kicad.offer.", "review.ro.", "restore.ask.", "order.pick.", "ask.sel.", "ask.last.", "work.last.", "plan.once.", "plan.ask.once."];
 fn tracked(k: &str) -> bool { KEYS.iter().any(|p| k == *p || (p.ends_with('.') && k.starts_with(p))) || k.starts_with("usage.") || k.starts_with("tok.key.") || k.starts_with("harness.") }
+
+/// `thread.used.<th>`: a turn began in a thread that rested since its project was removed (`T.off`), with no new message of the person's: a button started it (`Actor::commit`).
+pub const USED: &str = "thread.used.";
 
 pub const CARRY_TEXT: &str = "Backplane restarted while you were working. Continue where you left off.";
 
@@ -170,22 +220,29 @@ impl World {
         }
     }
     fn update_bg_nonempty(&mut self, th: &str, val: &str) {
-        if !val.trim().is_empty() {
-            self.bg_nonempty.insert(th.to_string(), val.to_string());
+        let changed = if !val.trim().is_empty() {
+            self.bg_nonempty.insert(th.to_string(), val.to_string()).is_none()
         } else {
-            self.bg_nonempty.remove(th);
+            self.bg_nonempty.remove(th).is_some()
+        };
+        if changed {
+            self.active_all_cache.invalidate();
         }
     }
     fn update_watch_nonempty(&mut self, th: &str, val: &str) {
-        if !val.trim().is_empty() {
-            self.watch_nonempty.insert(th.to_string(), val.to_string());
+        let changed = if !val.trim().is_empty() {
+            self.watch_nonempty.insert(th.to_string(), val.to_string()).is_none()
         } else {
-            self.watch_nonempty.remove(th);
+            self.watch_nonempty.remove(th).is_some()
+        };
+        if changed {
+            self.active_all_cache.invalidate();
         }
     }
     fn rebuild_bg_live(&mut self) {
         self.bg_live_threads.clear();
         self.bg_nonempty.clear();
+        self.active_all_cache.invalidate();
         for (k, v) in self.st.entries_with_prefix("bg.") {
             if let Some(th) = k.strip_prefix("bg.") {
                 if !bg_live(&v).is_empty() {
@@ -318,11 +375,19 @@ impl World {
     }
     pub(crate) fn rebuild_non_resting_project_index(&mut self) {
         self.non_resting_project_threads.clear();
+        self.non_resting_by_project.clear();
+        self.non_resting_project_of.clear();
         self.resting_project_count = 0;
+        self.active_all_cache.invalidate();
         for (id, t) in &self.threads {
             if t.deleted || t.project.is_empty() { continue }
             if !t.settled && !t.archived {
                 self.non_resting_project_threads.insert(id.clone());
+                self.non_resting_by_project
+                    .entry(t.project.clone())
+                    .or_default()
+                    .insert(id.clone());
+                self.non_resting_project_of.insert(id.clone(), t.project.clone());
             } else {
                 self.resting_project_count += 1;
             }
@@ -331,14 +396,37 @@ impl World {
     }
     fn sync_project_resting(&mut self, id: &str, was_resting: bool) {
         if !self.non_resting_project_ready { return }
-        let (now_non_resting, now_resting) = match self.threads.get(id) {
-            Some(t) => (Self::is_non_resting_project(t), Self::is_resting_project(t)),
-            None => (false, false),
+        let (new_proj, now_resting) = match self.threads.get(id) {
+            Some(t) => (
+                Self::is_non_resting_project(t).then_some(t.project.as_str()),
+                Self::is_resting_project(t),
+            ),
+            None => (None, false),
         };
-        if now_non_resting {
-            self.non_resting_project_threads.insert(id.to_string());
-        } else {
-            self.non_resting_project_threads.remove(id);
+        let old_proj = self.non_resting_project_of.get(id).map(String::as_str);
+        if old_proj != new_proj {
+            if let Some(old_p) = self.non_resting_project_of.remove(id) {
+                if let Some(set) = self.non_resting_by_project.get_mut(&old_p) {
+                    set.remove(id);
+                    if set.is_empty() {
+                        self.non_resting_by_project.remove(&old_p);
+                    }
+                }
+            }
+            if let Some(p) = new_proj {
+                self.non_resting_project_threads.insert(id.to_string());
+                self.non_resting_by_project
+                    .entry(p.to_string())
+                    .or_default()
+                    .insert(id.to_string());
+                self.non_resting_project_of.insert(id.to_string(), p.to_string());
+            } else {
+                self.non_resting_project_threads.remove(id);
+            }
+            self.active_all_cache.invalidate();
+        } else if self.bg_nonempty.contains_key(id) || self.watch_nonempty.contains_key(id) {
+            // A settled/archived/deleted thread with bg/watch rows may have changed `deleted` or `project`.
+            self.active_all_cache.invalidate();
         }
         if was_resting != now_resting {
             if now_resting {
@@ -348,45 +436,60 @@ impl World {
             }
         }
     }
-    /// O(non_resting_project + bg/watch) snapshot of non-resting threads for `Agents::thread_page`
-    /// when `want_settled == false`, avoiding scanning 10k+ empty-project mail runs and settled threads.
+    /// O(1) cached (for `project == None`) or O(|active in project| + |bg/watch|) snapshot of
+    /// non-resting threads for `Agents::thread_page` when `want_settled == false`, avoiding
+    /// scanning 10k+ threads or cloning thousands of thread IDs under `agents.world.read()`.
     pub(crate) fn active_ids_for_page(
         &self,
         project: Option<&str>,
-        skip_id: impl Fn(&str) -> bool,
-    ) -> (bool, std::collections::HashSet<String>) {
+    ) -> (bool, std::sync::Arc<std::collections::HashSet<String>>) {
+        static EMPTY: std::sync::OnceLock<std::sync::Arc<std::collections::HashSet<String>>> =
+            std::sync::OnceLock::new();
+        let empty = || std::sync::Arc::clone(EMPTY.get_or_init(|| std::sync::Arc::new(std::collections::HashSet::new())));
+
         if self.non_resting_project_ready && project != Some("") {
             if self.resting_project_count == 0 {
-                return (false, std::collections::HashSet::new());
+                return (false, empty());
             }
-            let mut active = std::collections::HashSet::with_capacity(
-                if project.is_none() { self.non_resting_project_threads.len() } else { 32 }
-                    + self.bg_nonempty.len()
-                    + self.watch_nonempty.len(),
-            );
-            for id in &self.non_resting_project_threads {
-                if skip_id(id) { continue }
-                if let Some(p) = project {
-                    if !self.threads.get(id).is_some_and(|t| t.project == p) { continue }
+            if let Some(p) = project {
+                let proj_set = self.non_resting_by_project.get(p);
+                let mut active = std::collections::HashSet::with_capacity(
+                    proj_set.map_or(0, std::collections::HashSet::len)
+                        + self.bg_nonempty.len()
+                        + self.watch_nonempty.len(),
+                );
+                if let Some(set) = proj_set {
+                    active.extend(set.iter().cloned());
                 }
-                active.insert(id.clone());
+                for id in self.bg_nonempty.keys().chain(self.watch_nonempty.keys()) {
+                    let Some(t) = self.threads.get(id) else { continue };
+                    if !t.deleted && t.project == p {
+                        active.insert(id.clone());
+                    }
+                }
+                return (true, std::sync::Arc::new(active));
             }
-            for id in self.bg_nonempty.keys().chain(self.watch_nonempty.keys()) {
-                if skip_id(id) { continue }
-                let Some(t) = self.threads.get(id) else { continue };
-                if t.deleted { continue }
-                if !project.map_or(!t.project.is_empty(), |p| t.project == p) { continue }
-                active.insert(id.clone());
-            }
-            return (true, active);
+            let cached = self.active_all_cache.get_or_build(|| {
+                let mut active = std::collections::HashSet::with_capacity(
+                    self.non_resting_project_threads.len()
+                        + self.bg_nonempty.len()
+                        + self.watch_nonempty.len(),
+                );
+                active.extend(self.non_resting_project_threads.iter().cloned());
+                for id in self.bg_nonempty.keys().chain(self.watch_nonempty.keys()) {
+                    let Some(t) = self.threads.get(id) else { continue };
+                    if !t.deleted && !t.project.is_empty() {
+                        active.insert(id.clone());
+                    }
+                }
+                active
+            });
+            return (true, cached);
         }
         let mut any_resting = false;
         let mut active = std::collections::HashSet::new();
         for (id, t) in &self.threads {
             if t.deleted || !project.map_or(!t.project.is_empty(), |p| t.project == p) {
-                continue;
-            }
-            if skip_id(id) {
                 continue;
             }
             if (!t.settled && !t.archived)
@@ -398,7 +501,7 @@ impl World {
                 any_resting = true;
             }
         }
-        (any_resting, active)
+        (any_resting, std::sync::Arc::new(active))
     }
     pub fn running_count(&self) -> usize { self.running_threads.len() }
     pub fn running_thread_ids(&self) -> impl Iterator<Item = &str> {
@@ -410,6 +513,20 @@ impl World {
     pub fn seen(&self) -> usize { self.seen }
     /// The bot a thread belongs to ("" for a thread that is no bot's).
     pub fn bot(&self, th: &str) -> &str { self.bot_of.get(th).map(String::as_str).unwrap_or("") }
+    /// Whether `th` is the chat of a bot that coordinates (bots/own.rs): its own conversation, never a run or a thread it launched.
+    pub fn coordinates(&self, th: &str) -> bool {
+        let bot = self.bot(th); if bot.is_empty() || !self.bots.get(bot).is_some_and(|b| b.1 == th) { return false }
+        crate::state::botplace::coordinates(&self.setting(&crate::state::botplace::mode_key(bot)), *self.setting("uber.bot") == *bot)
+    }
+    /// The bot a thread is owned by, when its place is a bot and no project: (id, name).
+    pub fn place_bot(&self, th: &str) -> Option<(String, String)> {
+        let id = crate::state::botplace::owner(&self.threads.get(th)?.project)?;
+        let name = self.bots.get(&id).map(|b| b.0.clone()).unwrap_or_default(); Some((id, name))
+    }
+    /// Whether a delegated child has had, or will have, its task: a message, one waiting in its queue, or words still owed (agents/first.rs)
+    pub fn tasks_owed(&self, child: &str) -> bool {
+        self.threads.get(child).is_some_and(|t| !t.last_user.is_empty() || !t.newest.is_empty()) || self.queue_waiting(child) || self.st.entries_with_prefix(&super::first::key(child, "")).iter().any(|(_, v)| !v.is_empty())
+    }
     pub fn setting(&self, k: &str) -> std::borrow::Cow<'_, str> { self.st.get(k).unwrap_or(std::borrow::Cow::Borrowed("")) }
 
     /// Catch up with the store (whole lines past what was seen). A cheap substring test skips lines no rule reads.
@@ -453,6 +570,93 @@ impl World {
         w.save(store);
         true
     }
+}
+
+/// A log line pre-parsed strictly off-lock so `agents.world.write()` never runs `serde_json::from_str`.
+pub struct PreparsedLine {
+    pub raw: String,
+    pub parsed: Option<(&'static str, Value)>,
+}
+
+impl World {
+    /// Returns the static event name if `agents::World` folds this event type.
+    #[inline]
+    pub fn world_event_name(t: &str) -> Option<&'static str> {
+        Some(match t {
+            "WorktreeSkipped" => "WorktreeSkipped",
+            "ThreadSettled" => "ThreadSettled",
+            "ThreadUnsettled" => "ThreadUnsettled",
+            "ThreadWoke" => "ThreadWoke",
+            "LockChanged" => "LockChanged",
+            "BotSet" => "BotSet",
+            "BotDeleted" => "BotDeleted",
+            "UberSet" => "UberSet",
+            "RoomSet" => "RoomSet",
+            "RoomDeleted" => "RoomDeleted",
+            "TurnQueued" => "TurnQueued",
+            "QueueTaken" => "QueueTaken",
+            "QueueRemoved" => "QueueRemoved",
+            "QueueTakenOne" => "QueueTakenOne",
+            "ThreadParentSet" => "ThreadParentSet",
+            "ProjectRemoved" => "ProjectRemoved",
+            "ThreadLaunched" => "ThreadLaunched",
+            "TaskDelegated" => "TaskDelegated",
+            "TaskStateSet" => "TaskStateSet",
+            "TaskDelivered" => "TaskDelivered",
+            "WorkSet" => "WorkSet",
+            "AskOpened" => "AskOpened",
+            "AskClosed" => "AskClosed",
+            "ThreadRenamed" => "ThreadRenamed",
+            "ThreadProjectSet" => "ThreadProjectSet",
+            "ProjectCreated" => "ProjectCreated",
+            "ThreadCreated" => "ThreadCreated",
+            "WorktreeSet" => "WorktreeSet",
+            "ProviderSet" => "ProviderSet",
+            "ModesSet" => "ModesSet",
+            "SessionSet" => "SessionSet",
+            "TurnChanged" => "TurnChanged",
+            "MessagePosted" => "MessagePosted",
+            "ActivityLogged" => "ActivityLogged",
+            "UsageSet" => "UsageSet",
+            "SettingSet" => "SettingSet",
+            "TurnUsage" => "TurnUsage",
+            "ThreadArchived" => "ThreadArchived",
+            "ThreadDeleted" => "ThreadDeleted",
+            "ThreadForked" => "ThreadForked",
+            _ => return None,
+        })
+    }
+
+    /// Pre-parse relevant log lines strictly OFF-LOCK before acquiring `agents.world.write()`.
+    pub fn preparse_lines(lines: Vec<String>) -> Vec<PreparsedLine> {
+        let mut out = Vec::with_capacity(lines.len());
+        for raw in lines {
+            let parsed = crate::session::event_type(&raw)
+                .and_then(Self::world_event_name)
+                .and_then(|t| serde_json::from_str::<Value>(&raw).ok().map(|v| (t, v)));
+            out.push(PreparsedLine { raw, parsed });
+        }
+        out
+    }
+
+    /// Fold pre-parsed lines starting at 0-based `from` under `agents.world.write()` without JSON parsing.
+    pub fn apply_preparsed(&mut self, store: &Store, from: usize, items: &[PreparsedLine]) {
+        let end = from + items.len();
+        if self.seen < from || self.seen >= end { return }
+        let skip = self.seen - from;
+        for (i, item) in items[skip..].iter().enumerate() {
+            let parsed = item.parsed.as_ref();
+            store.fold(self.seen + i, &item.raw, |_| {
+                if let Some((t, v)) = parsed {
+                    self.apply_parsed(t, v);
+                }
+            });
+        }
+        self.seen = end;
+    }
+}
+
+impl World {
     pub fn sync(&mut self, store: &Store) -> Result<()> { self.sync_to(store, store.len()) }
     /// Fold lines pre-read outside `agents.world` starting at 0-based `from`.
     pub fn apply_preloaded(&mut self, store: &Store, from: usize, lines: &[String]) {
@@ -474,52 +678,12 @@ impl World {
     }
 
     pub fn apply(&mut self, line: &str) {
-        let Some(t) = crate::session::event_type(line) else { return };
-        if !matches!(
-            t,
-            "WorktreeSkipped"
-                | "ThreadSettled"
-                | "ThreadUnsettled"
-                | "ThreadWoke"
-                | "LockChanged"
-                | "BotSet"
-                | "BotDeleted"
-                | "RoomSet"
-                | "RoomDeleted"
-                | "TurnQueued"
-                | "QueueTaken"
-                | "QueueRemoved"
-                | "QueueTakenOne"
-                | "ThreadParentSet"
-                | "ProjectRemoved"
-                | "ThreadLaunched"
-                | "TaskDelegated"
-                | "TaskStateSet"
-                | "TaskDelivered"
-                | "WorkSet"
-                | "AskOpened"
-                | "AskClosed"
-                | "ThreadRenamed"
-                | "ThreadProjectSet"
-                | "ProjectCreated"
-                | "ThreadCreated"
-                | "WorktreeSet"
-                | "ProviderSet"
-                | "ModesSet"
-                | "SessionSet"
-                | "TurnChanged"
-                | "MessagePosted"
-                | "ActivityLogged"
-                | "UsageSet"
-                | "SettingSet"
-                | "TurnUsage"
-                | "ThreadArchived"
-                | "ThreadDeleted"
-                | "ThreadForked"
-        ) {
-            return;
-        }
+        let Some(t) = crate::session::event_type(line).and_then(Self::world_event_name) else { return };
         let Ok(v) = serde_json::from_str::<Value>(line) else { return };
+        self.apply_parsed(t, &v);
+    }
+
+    pub fn apply_parsed(&mut self, t: &str, v: &Value) {
         let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("");
         if let Some(th) = v.get("thread").and_then(Value::as_str).filter(|th| !th.is_empty()) {
             if let Some(x) = self.threads.get_mut(th) {
@@ -527,14 +691,16 @@ impl World {
             }
         }
         match t {
-            "ProjectCreated" => { let id = s("id").to_string(); self.roots.insert(id.clone(), s("root").to_string()); self.projects.insert(id, (s("title").to_string(), false)); }
+            "ProjectCreated" => { let id = s("id").to_string(); if self.projects.get(&id).is_some_and(|p| p.1) { for t in self.threads.values_mut() { if t.project == id { t.off = false } } } self.roots.insert(id.clone(), s("root").to_string()); self.projects.insert(id, (s("title").to_string(), false)); }
             "TurnQueued" => { let th = s("thread").to_string(); let m = s("msg").to_string(); if m.starts_with("handoff:") { self.handoffs.entry(th.clone()).or_default().push((m.clone(), s("text").to_string())) } self.queued.entry(th).or_default().push(m) }
             "QueueTaken" => { let th = s("thread"); self.queued.remove(th); self.handoffs.remove(th); }
             "QueueRemoved" | "QueueTakenOne" => { let th = s("thread"); let m = s("msg"); if let Some(q) = self.queued.get_mut(th) { q.retain(|x| x != m) } if let Some(q) = self.handoffs.get_mut(th) { q.retain(|x| x.0 != m) } }
             "ThreadParentSet" => { let id = s("id").to_string(); let parent = s("parent").to_string(); self.parents.insert(id.clone(), parent.clone()); self.parent_overrides.insert(id.clone(), parent.clone()); self.st.insert(format!("thread.parent.{id}"), parent); } // the newest move wins over an older thread.parent setting (Tree.raw reads the setting first)
-            "ProjectRemoved" => if let Some(p) = self.projects.get_mut(s("id")) { p.1 = true },
+            "ProjectRemoved" => { let id = s("id"); if let Some(p) = self.projects.get_mut(id) { p.1 = true } let bots = &self.bot_of; for (th, t) in self.threads.iter_mut() { if t.project == id && !bots.contains_key(th) { t.off = true } } }
             "BotSet" => { let id = s("id").to_string(); let th = s("thread"); let nm = s("name"); if !th.is_empty() { self.bot_of.insert(th.to_string(), id.clone()); } let old = self.bots.get(&id).cloned(); let (name, thread, _) = old.unwrap_or_default(); self.bots.insert(id, (if nm.is_empty() { name } else { nm.to_string() }, if th.is_empty() { thread } else { th.to_string() }, false)); }
             "BotDeleted" => { let e = self.bots.entry(s("id").to_string()).or_default(); e.2 = true; }
+            // which bot is the uberbot: it coordinates (`coordinates`), and its threads are carried on first (`Agents::priority`)
+            "UberSet" => { self.st.insert("uber.bot".to_string(), s("bot").to_string()); }
             "RoomSet" => { let id = s("id").to_string(); let nm = s("name"); let gone = self.rooms.get(&id).map_or(true, |r| r.1); let e = self.rooms.entry(id.clone()).or_default(); if !nm.is_empty() { e.0 = nm.to_string() } e.1 = false;
                 match v.get("ephemeral").and_then(Value::as_bool) { Some(true) => { self.eph_rooms.insert(id); } Some(false) => { self.eph_rooms.remove(&id); } None => if gone { self.eph_rooms.remove(&id); } } }
             "RoomDeleted" => { let e = self.rooms.entry(s("id").to_string()).or_default(); e.1 = true; }
@@ -558,15 +724,15 @@ impl World {
             "ModesSet" => if let Some(x) = self.threads.get_mut(s("id")) { x.runtime = s("runtime").to_string(); x.interaction = s("interaction").to_string(); x.model = s("model").to_string() },
             "SessionSet" => if let Some(x) = self.threads.get_mut(s("id")) { x.session = s("session").to_string() },
             "ThreadRenamed" => { let id = s("id"); if let Some(x) = self.threads.get_mut(id) { let title = s("title"); if has_hardware_intent(title) { x.hardware_intent = true; } x.title = title.to_string(); self.sync_thread_slug(id); } },
-            "ThreadProjectSet" => { let id = s("id"); if let Some(x) = self.threads.get_mut(id) { let was_resting = Self::is_resting_project(x); x.project = s("project").to_string(); x.env = "local".into(); x.branch.clear(); x.worktree.clear(); x.wt_skipped = false; x.session.clear(); self.sync_thread_slug(id); self.sync_project_resting(id, was_resting); } },
+            "ThreadProjectSet" => { let id = s("id"); if let Some(x) = self.threads.get_mut(id) { x.off = false; let was_resting = Self::is_resting_project(x); x.project = s("project").to_string(); x.env = "local".into(); x.branch.clear(); x.worktree.clear(); x.wt_skipped = false; x.session.clear(); self.sync_thread_slug(id); self.sync_project_resting(id, was_resting); } },
             "AskOpened" => { self.asks.insert(s("id").to_string(), Ask { thread: s("thread").to_string(), kind: s("kind").to_string(), tool: s("tool").to_string(), detail: s("detail").to_string(), options: s("options").to_string(), wake: v["wake"] == true }); }
             "AskClosed" => if let Some(a) = self.asks.remove(s("id")) { if a.kind == "approval" && s("answer") == "session" && !never_auto_approve(&a.tool) { self.sessions.insert((a.thread, a.tool)); } },
             // an archive is read as a manual settle (state/mod.rs says why); what the thread held goes as before, until it is brought back
             "ThreadArchived" => { let id = s("id"); if let Some(x) = self.threads.get_mut(id) { let was_resting = Self::is_resting_project(x); x.archived = v.get("archived").and_then(Value::as_bool).unwrap_or(false); if x.archived { x.settled = true; x.last_assistant = String::new(); self.failed_threads.remove(id); } else if x.turn == "failed" && !x.deleted { self.failed_threads.insert(id.to_string()); } self.sync_thread_slug(id); self.sync_project_resting(id, was_resting); } },
             "ThreadDeleted" => { let id = s("id"); if let Some(x) = self.threads.get_mut(id) { let was_resting = Self::is_resting_project(x); x.deleted = true; x.last_assistant = String::new(); self.failed_threads.remove(id); self.sync_thread_slug(id); self.sync_project_resting(id, was_resting); } },
-            "ThreadSettled" => { let id = s("id"); if let Some(x) = self.threads.get_mut(id) { let was_resting = Self::is_resting_project(x); x.settled = true; x.last_assistant = String::new(); self.sync_project_resting(id, was_resting); } },
-            "ThreadUnsettled" | "ThreadWoke" => { let id = s("id"); if let Some(x) = self.threads.get_mut(id) { let was_resting = Self::is_resting_project(x); x.settled = false; x.archived = false; if x.turn == "failed" && !x.deleted { self.failed_threads.insert(id.to_string()); } self.sync_project_resting(id, was_resting); } },
-            "TurnChanged" => { let th = s("thread"); if let Some(x) = self.threads.get_mut(th) { let st = s("state"); if st == "running" && x.turn != "running" { x.running_at = v.get("at").and_then(Value::as_u64).unwrap_or(0); x.why.clear() } if st == "running" { self.running_threads.insert(th.to_string()); } else { self.running_threads.remove(th); } if st == "failed" && !x.archived && !x.deleted { self.failed_threads.insert(th.to_string()); } else { self.failed_threads.remove(th); } x.turn = st.to_string() } },
+            "ThreadSettled" => { let id = s("id"); if let Some(x) = self.threads.get_mut(id) { let was_resting = Self::is_resting_project(x); x.settled = true; x.manual_settle = v["manual"] == true; x.last_assistant = String::new(); self.sync_project_resting(id, was_resting); } },
+            "ThreadUnsettled" | "ThreadWoke" => { let id = s("id"); if let Some(x) = self.threads.get_mut(id) { let was_resting = Self::is_resting_project(x); x.settled = false; x.manual_settle = false; x.archived = false; if x.turn == "failed" && !x.deleted { self.failed_threads.insert(id.to_string()); } self.sync_project_resting(id, was_resting); } },
+            "TurnChanged" => { let th = s("thread"); if let Some(x) = self.threads.get_mut(th) { let st = s("state"); if st == "running" && x.turn != "running" { x.manual_settle = false; x.running_at = v.get("at").and_then(Value::as_u64).unwrap_or(0); x.why.clear() } if st == "running" { self.running_threads.insert(th.to_string()); } else { self.running_threads.remove(th); } if st == "failed" && !x.archived && !x.deleted { self.failed_threads.insert(th.to_string()); } else { self.failed_threads.remove(th); } x.goes_on = st == "interrupted" && v.get("failover").and_then(Value::as_bool).unwrap_or(false); x.turn = st.to_string() } },
             "MessagePosted" => { let th = s("thread"); if let Some(x) = self.threads.get_mut(th) {
                 let msg = s("msg");
                 let role = s("role");
@@ -582,6 +748,7 @@ impl World {
                 x.carry_text_last = role == "user" && text.starts_with(CARRY_TEXT);
                 if role == "user" {
                     x.last_user = msg.to_string();
+                    if !msg.starts_with("t:") && !x.carry_text_last { x.off = false } // the person's own: it is in use again
                     if !x.hardware_intent && has_hardware_intent(text) {
                         x.hardware_intent = true;
                     }
@@ -624,6 +791,7 @@ impl World {
             } },
             "SettingSet" => {
                 let k = s("key");
+                if let Some(t) = k.strip_prefix(USED).and_then(|th| self.threads.get_mut(th)) { t.off = false }
                 if tracked(k) {
                     let val = s("value");
                     if let Some(th) = k.strip_prefix("bg.") {
@@ -641,7 +809,8 @@ impl World {
                         // a new session's basis (lines.rs `init`, codex.rs thread.started) is the agent's that runs the thread now
                         if let Some(t) = self.threads.get(th) { self.bases.insert(format!("{th}|{}", t.provider), val.to_string()); }
                     }
-                    self.st.insert(k.to_string(), val.to_string());
+                    // (words that are said, agents/first.rs: nobody asks for them again)
+                    if val.is_empty() && k.starts_with("words.") { self.st.remove(k) } else { self.st.insert(k.to_string(), val.to_string()); }
                 } else if k.starts_with("work.deadline.") {
                     if s("value").is_empty() { self.deadlines.remove(k); } else { self.deadlines.insert(k.to_string()); }
                 }
@@ -705,7 +874,7 @@ impl World {
             models: self.setting(&format!("turn.models.{th}")).into(), tok_epoch_set: !self.setting("tok.epoch").is_empty(), tok_recount_set: !self.setting("tok.recount").is_empty(),
             bg: super::bg::lines(&self.setting(&format!("bg.{th}"))), bg_text: self.setting(&format!("bg.{th}")).to_string(),
             deadlines: self.deadlines.iter().filter(|k| k.starts_with(&format!("work.deadline.{th}."))).cloned().collect(), timeout_setting: self.setting("work.timeout.seconds").to_string(), allowance: self.setting("allowance.claude").to_string(), default_account: true,
-            limits: self.claude_limits.clone(), seq: 0, fg_subs: Default::default(), live: vec![], live_v: String::new(), tier: self.setting(&format!("turn.tier.{th}")).into(), tier_want: String::new(), tier_why: String::new() }
+            limits: self.claude_limits.clone(), seq: 0, fg_subs: Default::default(), commands: Default::default(), live: vec![], live_v: String::new(), tier: self.setting(&format!("turn.tier.{th}")).into(), tier_want: String::new(), tier_why: String::new() }
     }
 }
 
@@ -713,6 +882,17 @@ impl World {
 mod tests {
     use super::*;
     fn th(turn: &str) -> T { T { turn: turn.into(), provider: "claude".into(), ..Default::default() } }
+    #[test] fn a_new_turn_or_wake_retires_the_manual_stop() {
+        let mut w = World::default();
+        w.threads.insert("t".into(), th("idle"));
+        for next in [r#"{"$":"ThreadWoke","id":"t"}"#, r#"{"$":"ThreadUnsettled","id":"t"}"#,
+                     r#"{"$":"TurnChanged","thread":"t","state":"running"}"#] {
+            w.apply(r#"{"$":"ThreadSettled","id":"t","manual":true}"#);
+            assert!(w.threads["t"].manual_settle);
+            w.apply(next);
+            assert!(!w.threads["t"].manual_settle);
+        }
+    }
     // the GPUI "send is dropped" report: a hand-written log (json.dumps puts a space after the colon) must fold like a compact one, as Model does
     #[test] fn a_spaced_log_line_folds_like_a_compact_one() {
         let mut w = World::default();
@@ -842,7 +1022,7 @@ mod tests {
                 .map(|(id, _)| id)
                 .collect();
             let matched = hits.len();
-            let (has_resting, active_ids) = world.active_ids_for_page(project, |id| caller.is_empty() && crate::state::is_mail_run_id(id));
+            let (has_resting, active_ids) = world.active_ids_for_page(project);
             if has_resting {
                 hits.retain(|id| active_ids.contains(*id));
             }
@@ -917,7 +1097,7 @@ mod tests {
         let t1 = std::time::Instant::now();
         let mut opt_cnt = 0usize;
         for _ in 0..iters {
-            let (_, active) = w.active_ids_for_page(None, |_| false);
+            let (_, active) = w.active_ids_for_page(None);
             opt_cnt += active.len();
         }
         let d_opt = t1.elapsed();
@@ -930,6 +1110,215 @@ mod tests {
             d_opt.as_secs_f64() * 1e6 / iters as f64,
             d_ref.as_secs_f64() / d_opt.as_secs_f64().max(1e-9),
         );
+    }
+
+    #[test]
+    fn active_ids_for_page_cache_invalidation_and_per_project() {
+        let mut w = World::default();
+        for l in [
+            r#"{"$":"ThreadCreated","id":"t1","project":"p1","title":"A","at":1}"#,
+            r#"{"$":"ThreadCreated","id":"t2","project":"p1","title":"S","at":1}"#,
+            r#"{"$":"ThreadSettled","id":"t2","at":2}"#,
+            r#"{"$":"ThreadCreated","id":"t3","project":"p2","title":"B","at":1}"#,
+            r#"{"$":"ThreadCreated","id":"t4","project":"p1","title":"S2","at":1}"#,
+            r#"{"$":"ThreadSettled","id":"t4","at":2}"#,
+        ] {
+            w.apply(l);
+        }
+        // Repeated `project == None` reads hit the cached `Arc` (same pointer).
+        let (r1, a1) = w.active_ids_for_page(None);
+        let (r2, a2) = w.active_ids_for_page(None);
+        assert!(r1 && r2);
+        assert!(std::sync::Arc::ptr_eq(&a1, &a2), "unfiltered active set must be cached as Arc");
+        assert!(a1.contains("t1") && a1.contains("t3") && !a1.contains("t2"));
+
+        // Per-project query returns only that project's active threads.
+        let (_, p1_set) = w.active_ids_for_page(Some("p1"));
+        assert!(p1_set.contains("t1") && !p1_set.contains("t2") && !p1_set.contains("t3"));
+
+        // Adding bg work on settled thread t2 invalidates cache and includes t2.
+        w.apply(r#"{"$":"WorkSet","thread":"t2","kind":"bg","rows":"j1\trunning","at":3}"#);
+        let (_, a3) = w.active_ids_for_page(None);
+        assert!(!std::sync::Arc::ptr_eq(&a1, &a3));
+        assert!(a3.contains("t2"));
+        let (_, p1_bg) = w.active_ids_for_page(Some("p1"));
+        assert!(p1_bg.contains("t2"));
+
+        // Deleting settled thread with bg work invalidates cache and removes t2.
+        w.apply(r#"{"$":"ThreadDeleted","id":"t2","at":4}"#);
+        let (_, a4) = w.active_ids_for_page(None);
+        assert!(!a4.contains("t2"));
+        let (_, p1_del) = w.active_ids_for_page(Some("p1"));
+        assert!(!p1_del.contains("t2"));
+
+        // Moving active thread t3 from p2 -> p1 updates both `non_resting_by_project` and cache.
+        w.apply(r#"{"$":"ThreadProjectSet","id":"t3","project":"p1","at":5}"#);
+        let (_, p1_moved) = w.active_ids_for_page(Some("p1"));
+        let (_, p2_moved) = w.active_ids_for_page(Some("p2"));
+        assert!(p1_moved.contains("t3") && !p2_moved.contains("t3"));
+    }
+
+    #[test]
+    #[ignore = "production-scale microbenchmark"]
+    fn bench_active_ids_for_page_4386_active_scale() {
+        let mut w = World::default();
+        // 16,197 threads: 4,386 active project threads across 20 projects, 6,000 settled, 5,811 mail runs
+        for i in 0..5811u64 {
+            w.apply(&format!(r#"{{"$":"ThreadCreated","id":"run-{i}","project":"","title":"R","at":1}}"#));
+        }
+        for i in 0..6000u64 {
+            let p = format!("p{}", i % 20);
+            w.apply(&format!(r#"{{"$":"ThreadCreated","id":"ts-{i}","project":"{p}","title":"S","at":1}}"#));
+            w.apply(&format!(r#"{{"$":"ThreadSettled","id":"ts-{i}","at":2}}"#));
+        }
+        for i in 0..4386u64 {
+            let p = format!("p{}", i % 20);
+            w.apply(&format!(r#"{{"$":"ThreadCreated","id":"ta-{i}","project":"{p}","title":"A","at":1}}"#));
+        }
+        assert_eq!(w.threads.len(), 16_197);
+        assert_eq!(w.non_resting_project_threads.len(), 4_386);
+
+        let iters = 200;
+        // 1. project == None: old (clone 4,386 strings) vs new (Arc::clone cache hit)
+        let t0 = std::time::Instant::now();
+        let mut old_all = 0usize;
+        for _ in 0..iters {
+            let mut active = std::collections::HashSet::with_capacity(w.non_resting_project_threads.len());
+            for id in &w.non_resting_project_threads { active.insert(id.clone()); }
+            old_all += active.len();
+        }
+        let d_old_all = t0.elapsed();
+
+        let _ = w.active_ids_for_page(None); // warm cache
+        let t1 = std::time::Instant::now();
+        let mut new_all = 0usize;
+        for _ in 0..iters {
+            let (_, active) = w.active_ids_for_page(None);
+            new_all += active.len();
+        }
+        let d_new_all = t1.elapsed();
+        assert_eq!(old_all, 4386 * iters);
+        assert_eq!(new_all, 4386 * iters);
+
+        // 2. project == Some("p0"): old (scan all 4,386 + probe threads) vs new (per-project index)
+        let t2 = std::time::Instant::now();
+        let mut old_p0 = 0usize;
+        for _ in 0..iters {
+            let mut active = std::collections::HashSet::with_capacity(32);
+            for id in &w.non_resting_project_threads {
+                if w.threads.get(id).is_some_and(|t| t.project == "p0") {
+                    active.insert(id.clone());
+                }
+            }
+            old_p0 += active.len();
+        }
+        let d_old_p0 = t2.elapsed();
+
+        let t3 = std::time::Instant::now();
+        let mut new_p0 = 0usize;
+        for _ in 0..iters {
+            let (_, active) = w.active_ids_for_page(Some("p0"));
+            new_p0 += active.len();
+        }
+        let d_new_p0 = t3.elapsed();
+        assert_eq!(old_p0, new_p0);
+
+        eprintln!(
+            "BENCH active_ids_for_page (16197 threads, 4386 active): None ref={:.2}us/op opt={:.3}us/op speedup={:.1}x | Some(p0) ref={:.2}us/op opt={:.2}us/op speedup={:.1}x",
+            d_old_all.as_secs_f64() * 1e6 / iters as f64,
+            d_new_all.as_secs_f64() * 1e6 / iters as f64,
+            d_old_all.as_secs_f64() / d_new_all.as_secs_f64().max(1e-9),
+            d_old_p0.as_secs_f64() * 1e6 / iters as f64,
+            d_new_p0.as_secs_f64() * 1e6 / iters as f64,
+            d_old_p0.as_secs_f64() / d_new_p0.as_secs_f64().max(1e-9),
+        );
+    }
+
+    #[test]
+    fn never_auto_approve_blocks_order_quote_and_ask_tools() {
+        for t in [
+            "gmail_send",
+            "order_quote",
+            "order_ask",
+            "order_ask.typed",
+            "order_ask.pick",
+            "order_ask.stock",
+            "mcp__backplane__order_quote",
+            "mcp__backplane__order_ask",
+        ] {
+            assert!(never_auto_approve(t), "{t} must never auto-approve");
+        }
+        for ok in ["order_review", "order_status", "order_cancel", "design_review"] {
+            assert!(!never_auto_approve(ok), "{ok} should not be in never_auto_approve");
+        }
+    }
+
+    #[test]
+    fn agents_world_preparsed_parity_and_bench() {
+        use serde_json::json;
+        use std::time::Instant;
+        let dir = crate::plat::tmp::dir("agents-world-preparse");
+        let store = Store::open(&dir.join("log.jsonl")).unwrap();
+        let big_body = "x".repeat(32 * 1024);
+        let mut raw_lines: Vec<String> = vec![
+            json!({"$":"ProjectCreated","id":"p1","title":"Demo","root":"/home/user/demo","at":1}).to_string(),
+            json!({"$":"ThreadCreated","id":"t1","project":"p1","title":"One","provider":"claude","model":"opus","at":2}).to_string(),
+            json!({"$":"BotSet","id":"b1","name":"Bot","thread":"t_bot","at":3}).to_string(),
+            json!({"$":"RoomSet","id":"r1","name":"Swarm","ephemeral":true,"at":4}).to_string(),
+            json!({"$":"TaskDelegated","task":"tk1","parent":"t1","child":"t2","depth":1,"provider":"claude","model":"sonnet","at":5}).to_string(),
+            json!({"$":"SettingSet","key":"summary.t1","value":"ok","at":6}).to_string(),
+            json!({"$":"UnrelatedEvent","foo":"bar","at":7}).to_string(),
+        ];
+        for i in 0..200usize {
+            if i % 2 == 0 {
+                raw_lines.push(json!({"$":"MessagePosted","thread":"t1","msg":format!("m{i}"),"role":"assistant","text":big_body,"at":100 + i as u64}).to_string());
+            } else {
+                raw_lines.push(json!({"$":"ActivityLogged","thread":"t1","kind":"tool","detail":big_body,"at":100 + i as u64}).to_string());
+            }
+        }
+        let refs: Vec<&str> = raw_lines.iter().map(String::as_str).collect();
+        store.append_many(&refs).unwrap();
+
+        // Parity: sync_to vs preparse_lines + chunked apply_preparsed
+        let mut w_ref = World::default();
+        w_ref.sync_to(&store, store.len()).unwrap();
+
+        let lines = store.range(0, store.len()).unwrap();
+        let items = World::preparse_lines(lines);
+        let mut w_pre = World::default();
+        for (chunk_idx, chunk) in items.chunks(64).enumerate() {
+            w_pre.apply_preparsed(&store, chunk_idx * 64, chunk);
+        }
+        assert_eq!(
+            serde_json::to_value(&w_pre).unwrap(),
+            serde_json::to_value(&w_ref).unwrap(),
+            "agents::World apply_preparsed must match sync_to exactly"
+        );
+
+        // Microbenchmark: write-lock hold time for 200 large (32 KiB) MessagePosted/ActivityLogged lines
+        let iters = 10usize;
+        let lines = store.range(0, store.len()).unwrap();
+        let t_before = Instant::now();
+        for _ in 0..iters {
+            let mut w = World::default();
+            w.apply_preloaded(&store, 0, &lines);
+            std::hint::black_box(w.seen());
+        }
+        let before_ms = t_before.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        let items = World::preparse_lines(lines);
+        let t_after = Instant::now();
+        for _ in 0..iters {
+            let mut w = World::default();
+            w.apply_preparsed(&store, 0, &items);
+            std::hint::black_box(w.seen());
+        }
+        let after_ms = t_after.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        eprintln!(
+            "BENCH agents.world.write hold (200x 32KiB MessagePosted/ActivityLogged): before={before_ms:.3}ms -> after={after_ms:.4}ms ({:.1}x)",
+            before_ms / after_ms.max(0.0001)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

@@ -292,7 +292,7 @@ async fn the_retire_watch_cuts_a_turn_running_on_the_changed_account_but_not_one
     let end = Instant::now() + Duration::from_secs(30); while b.turns().len() <= before { assert!(Instant::now() < end, "{:?} {:?}", up.mgr.runs_on(&tid(0)), lines(&up.hub, &tid(0))); tokio::time::sleep(Duration::from_millis(20)).await }
     assert_eq!(b.turns()[before]["who"], "w@x.com"); assert_eq!(up.mgr.runs_on(&tid(0)).as_deref(), Some(ps[0].0.as_str()), "and the hub knows it runs on Work");
     let store = std::fs::read_dir(home.join("providers/accounts-v1").join(&ps[0].0)).unwrap().flatten().map(|e| e.path()).find(|p| p.join("login.json").exists()).expect("Work's store");
-    std::fs::write(store.join("login.json"), json!({"email":"someone-else@x.com"}).to_string()).unwrap();
+    std::fs::write(store.join("login.json"), json!({"email":"someone-else@x.com","accountUuid":"other","orgUuid":"o1"}).to_string()).unwrap();
     let s = up.mgr.request(&json!({"op":"status","profile":ps[0].0})).await; assert_eq!(s["error"], "", "{s}");
     // two watches at once (the hub's own 1-second loop is one more): the turn is cut once, not once for each that read it as running
     { let (snap, ag) = (up.mgr.snapshot(), Some(up.ag.clone())); tokio::join!(accounts_hub::found(&up.hub, &ag, &snap), accounts_hub::found(&up.hub, &ag, &snap)); }
@@ -301,8 +301,10 @@ async fn the_retire_watch_cuts_a_turn_running_on_the_changed_account_but_not_one
     quiet(&up.mgr, &threads(1)).await; let _ = std::fs::remove_file(b.rec.join("mode.w@x.com"));
     let cuts = lines(&up.hub, &tid(0)).iter().filter(|l| cut(l)).count();
     assert_eq!(cuts, 1, "cut once: {:?}", lines(&up.hub, &tid(0)));
-    // the next start: Work is not the account the thread chose any more, so it goes to Personal, where a routine check is running: the start waits for it (launch_plan
-    // waits out a check), running and on no login, and the watch runs then
+    // A changed login cannot trigger failover. Disconnect the test profile
+    // to exercise the separate unavailable-account route during a check.
+    let gone = up.mgr.request(&json!({"op":"disconnect","profile":ps[0].0})).await;
+    assert_eq!(gone["error"], "", "{gone}");
     assert!(up.mgr.hold_check(&ps[1].0).await, "Personal comes free for the check");
     let before = b.turns().len();
     // deliver returns once the turn's events are durable (guard_turn_start answers early), so the actor continues and blocks in launch_plan on Personal's check
@@ -322,6 +324,111 @@ async fn the_retire_watch_cuts_a_turn_running_on_the_changed_account_but_not_one
     assert_eq!(b.turns()[before..].iter().map(|t| t["who"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>(), vec!["p0@x.com".to_string()], "it went on under Personal: {:#?}", b.turns());
     assert_eq!(lines(&up.hub, &tid(0)).iter().filter(|l| l.starts_with("Started on")).count(), 1, "said once: {:?}", lines(&up.hub, &tid(0)));
     up.ag.shutdown(); let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A Stop while the start still waits for its account's check: it is answered at once, nothing is started, also when the check ends later. What the turn took along waits for
+/// the next message, which runs as ever, and so does one sent through the window right behind the Stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_ends_the_wait_for_an_accounts_check() {
+    let b = bins("stop-check"); let home = fresh("stop-check-home"); let th = tid(0);
+    let ps = saved_home(&home, &b, 1, &[]).await; let id = ps[0].0.clone();
+    let up = boot(&home, &b).await; all(&up.hub, &threads(1), "completed", 60).await;
+    let mut before = b.turns().len(); let (mut c, _) = up.hub.connect(true); let _out = up.hub.attach(c.client);
+    let mut window = crate::wire::beside::Beside::of(true).expect("a window that takes late answers");
+    for (n, round) in ["stopped", "stopped and sent again at once"].iter().enumerate() {
+        for t in threads(1) { up.ag.stop(&t).await.unwrap() } quiet(&up.mgr, &threads(1)).await;
+        let end = Instant::now() + Duration::from_secs(60); while !up.mgr.hold_check(&id).await { assert!(Instant::now() < end) }
+        up.hub.commit(&json!({"$":"TurnQueued","thread":th,"msg":format!("handoff:x:{n}"),"text":format!("handed over {n}"),"at":now()})).await.unwrap();
+        up.hub.commit(&json!({"$":"SettingSet","key":format!("ride.{th}"),"value":crate::agents::codex::ride_add("", &format!("mail{n}"), &format!("mail words {n}")),"at":now()})).await.unwrap();
+        up.ag.deliver_person(&th, &format!("m-first{n}"), &format!("first words {n}"), vec![]).await.unwrap();
+        let end = Instant::now() + Duration::from_secs(30);
+        while !up.mgr.waiting_on_check(&id) { assert!(Instant::now() < end, "{round}: {:?}", lines(&up.hub, &th)); tokio::time::sleep(Duration::from_millis(20)).await }
+        let again = json!({"id":2,"m":"turn.start","p":{"thread":th,"text":format!("second words {n}"),"msg":format!("m-second{n}")}});
+        if n == 0 {
+            tokio::time::timeout(Duration::from_secs(5), up.ag.interrupt(&th)).await.expect("the Stop waits for the check").unwrap();
+            assert_eq!(turn_of(&up.hub, &th).await, "interrupted");
+            up.mgr.release_check(&id); tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!((b.turns().len(), turn_of(&up.hub, &th).await), (before, "interrupted".to_string()), "nothing is started once the check is over");
+            window.request(&up.hub, &mut c, &again).await;
+        } else {
+            window.request(&up.hub, &mut c, &json!({"id":1,"m":"turn.interrupt","p":{"thread":th}})).await;
+            let sent = window.request(&up.hub, &mut c, &again); tokio::pin!(sent); // (it waits for the account as well, once it is stored)
+            tokio::time::timeout(Duration::from_secs(10), &mut sent).await.expect("the message waits for the check"); up.mgr.release_check(&id);
+        }
+        all(&up.hub, &[th.clone()], "completed", 60).await;
+        let t = b.turns(); assert_eq!(t.len(), before + 1, "{round}: one agent turn, for the second message: {t:#?}"); before = t.len();
+        let got = t.last().unwrap()["text"].as_str().unwrap().to_string();
+        for (w, times) in [("second words", 1), ("first words", 0), ("handed over", 1), ("mail words", 1)] { assert_eq!(got.matches(&format!("{w} {n}")).count(), times, "{round}: {w} in {got}") } // (the stopped words are the person's to send again)
+        assert!(!lines(&up.hub, &th).iter().any(|l| l.contains("stopped before the agent")), "{:?}", lines(&up.hub, &th));
+    }
+    up.ag.shutdown(); let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A thread whose first message waits for its account's check, and a window on it.
+struct Held { b: Bins, home: crate::plat::tmp::TempDir, up: Up, id: String, th: String, before: usize }
+impl Held {
+    async fn new(name: &str) -> Held {
+        let b = bins(name); let home = fresh(&format!("{name}-home")); let th = tid(0); let ps = saved_home(&home, &b, 1, &[]).await; let id = ps[0].0.clone();
+        let up = boot(&home, &b).await; all(&up.hub, &threads(1), "completed", 60).await; for t in threads(1) { up.ag.stop(&t).await.unwrap() } quiet(&up.mgr, &threads(1)).await;
+        let before = b.turns().len(); Held { b, home, up, id, th, before }
+    }
+    async fn set(&self, k: &str, v: &str) { self.up.hub.commit(&json!({"$":"SettingSet","key":k,"value":v,"at":now()})).await.unwrap(); }
+    /// The first message is stored, and its agent waits for the check.
+    async fn first(&self) {
+        let end = Instant::now() + Duration::from_secs(60); while !self.up.mgr.hold_check(&self.id).await { assert!(Instant::now() < end) }
+        self.up.ag.deliver_person(&self.th, "m1", "first words", vec![]).await.unwrap();
+        while !self.up.mgr.waiting_on_check(&self.id) { assert!(Instant::now() < end, "{:?}", lines(&self.up.hub, &self.th)); tokio::time::sleep(Duration::from_millis(20)).await }
+    }
+    fn send(&self, id: u64, msg: &str, text: &str) -> Value { json!({"id":id,"m":"turn.start","p":{"thread":self.th,"text":text,"msg":msg}}) }
+    fn turns(&self) -> Vec<Value> { self.b.turns().split_off(self.before) }
+    async fn turns_are(&self, n: usize) { let end = Instant::now() + Duration::from_secs(60); while self.turns().len() < n { assert!(Instant::now() < end, "{:?}", lines(&self.up.hub, &self.th)); tokio::time::sleep(Duration::from_millis(50)).await } all(&self.up.hub, &[self.th.clone()], "completed", 60).await }
+    fn done(self) { self.up.ag.shutdown(); let _ = std::fs::remove_dir_all(&self.home); }
+}
+/// Two messages, the second still in the queue behind the start of the first, then a Stop: neither starts an agent. The person is told so, with their words. Sent on after it, the third does, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_ends_every_message_before_it_and_none_after_it() {
+    for more in [false, true] {
+        let h = Held::new(if more { "stop-three" } else { "stop-two" }).await; h.first().await;
+        let (mut c, _) = h.up.hub.connect(true); let _out = h.up.hub.attach(c.client); let mut window = crate::wire::beside::Beside::of(true).unwrap();
+        let soon = Duration::from_secs(5);
+        tokio::time::timeout(soon, window.request(&h.up.hub, &mut c, &h.send(1, "m2", "second words"))).await.expect("the window stands still behind the second message");
+        tokio::time::timeout(soon, window.request(&h.up.hub, &mut c, &json!({"id":2,"m":"turn.interrupt","p":{"thread":h.th}}))).await.expect("the window stands still behind the Stop");
+        if more { tokio::time::timeout(soon, window.request(&h.up.hub, &mut c, &h.send(3, "m3", "third words"))).await.expect("the window stands still behind the third message"); }
+        // the check does not end: only the Stop can have ended the two
+        if !more { all(&h.up.hub, &[h.th.clone()], "interrupted", 10).await; }
+        h.up.mgr.release_check(&h.id);
+        if more { h.turns_are(1).await } tokio::time::sleep(Duration::from_millis(500)).await;
+        let t = h.turns(); assert_eq!(t.len(), more as usize, "{t:#?}");
+        if more { let got = t[0]["text"].as_str().unwrap(); for (w, times) in [("first words", 0), ("second words", 0), ("third words", 1)] { assert_eq!(got.matches(w).count(), times, "{w} in {got}") } }
+        let said: Vec<String> = lines(&h.up.hub, &h.th).into_iter().filter(|l| l.starts_with("Stop cancelled")).collect();
+        assert_eq!(said, ["Stop cancelled 2 messages the agent had not read yet: \u{201C}first words\u{201D} \u{b7} \u{201C}second words\u{201D}. Send them again if you still want them."], "the person is told, once");
+        h.done();
+    }
+}
+/// A Stop that finds the thread's queue full is refused, and ends nothing: the message that waits goes out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_that_is_refused_ends_nothing() {
+    let h = Held::new("stop-full").await; h.first().await;
+    h.set(&format!("ride.{}", h.th), &crate::agents::codex::ride_add("", "mail", "mail words")).await;
+    let asks: Vec<_> = (0..crate::agents::CMD_QUEUE + 1).map(|_| { let (ag, th) = (h.up.ag.clone(), h.th.clone()); tokio::spawn(async move { ag.ride_take_gen(&th, "").await }) }).collect();
+    let end = Instant::now() + Duration::from_secs(30); while !asks.iter().any(|a| a.is_finished()) { assert!(Instant::now() < end, "the queue is never full"); tokio::time::sleep(Duration::from_millis(10)).await } // the one too many
+    assert!(tokio::time::timeout(Duration::from_secs(5), h.up.ag.interrupt(&h.th)).await.expect("it waits").is_err(), "the Stop found a place");
+    tokio::time::sleep(Duration::from_millis(300)).await; assert_eq!(turn_of(&h.up.hub, &h.th).await, "running"); assert!(h.up.mgr.waiting_on_check(&h.id), "the start was ended");
+    h.up.mgr.release_check(&h.id); h.turns_are(1).await; assert!(h.turns()[0]["text"].as_str().unwrap().contains("first words")); h.done();
+}
+/// A message goes out with the model and the effort that stood there when it was sent. What is chosen while its agent is being started is for the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_chosen_after_a_message_is_for_the_next_one() {
+    let h = Held::new("dials").await; let of = |t: &Value| (t["model"].as_str().unwrap_or("").to_string(), t["effort"].as_str().unwrap_or("").to_string());
+    let (mut c, _) = h.up.hub.connect(true); let _out = h.up.hub.attach(c.client); let mut window = crate::wire::beside::Beside::of(true).unwrap();
+    window.request(&h.up.hub, &mut c, &json!({"id":1,"m":"thread.modes","p":{"thread":h.th,"model":"opus"}})).await; h.set(&format!("effort.{}", h.th), "low").await;
+    h.first().await; h.set(&format!("effort.{}", h.th), "high").await; // the first one is answered: this does not wait any more
+    window.request(&h.up.hub, &mut c, &h.send(2, "m2", "second words")).await;
+    { let pick = json!({"id":3,"m":"thread.modes","p":{"thread":h.th,"model":"sonnet"}}); let pick = window.request(&h.up.hub, &mut c, &pick); tokio::pin!(pick);
+      assert!(tokio::time::timeout(Duration::from_millis(500), &mut pick).await.is_err(), "the model was changed under a message that waits");
+      h.up.mgr.release_check(&h.id); tokio::time::timeout(Duration::from_secs(60), pick).await.expect("it waits for ever"); }
+    h.turns_are(2).await; let t = h.turns(); assert_eq!(of(&t[0]), ("opus".into(), "low".into()), "{t:#?}"); assert_eq!(of(&t[1]).0, "opus", "{t:#?}");
+    window.request(&h.up.hub, &mut c, &h.send(4, "m3", "third words")).await; h.turns_are(3).await; assert_eq!(of(&h.turns()[2]), ("sonnet".into(), "high".into())); h.done();
 }
 
 /// The default for new threads and the threads on an account follow it through a new sign-in when the provider names the same login, and only then.
@@ -351,10 +458,10 @@ async fn an_account_signed_in_again_as_the_same_login_keeps_its_threads_and_the_
     let up = boot(&home, &b).await; all(&up.hub, &threads(1), "completed", 60).await; up.ag.stop(BUB_T).await.unwrap();
     let (dk, bk) = ("account.default.claude", ac::binding_key(&tid(0), "claude"));
     let moved = || lines(&up.hub, &tid(0)).iter().filter(|l| l.starts_with("Started on Personal")).count();
-    // the login it had did not say whose it is: nothing moves, as before
+    // Status alone supplied both IDs before the first re-login.
     let e = sign_in(&up, &b, &work, "w@x.com").await; assert_eq!(e, ps[0].1 + 1);
-    assert_eq!(up.hub.setting(dk).await.unwrap(), ac::binding_show(&work, ps[0].1), "unproven: outdated, and left");
-    assert_eq!(say(&up, &b, "m-1", "first").await["who"], "p0@x.com"); assert_eq!(moved(), 1);
+    assert_eq!(up.hub.setting(dk).await.unwrap(), ac::binding_show(&work, e), "both IDs match");
+    assert_eq!(say(&up, &b, "m-1", "first").await["who"], "w@x.com"); assert_eq!(moved(), 0);
     // the person says it is still the one, for new threads and for this one, and signs in once more: the same login
     let set = |k: &str, v: String| json!({"$":"SettingSet","key":k,"value":v,"at":now()});
     up.hub.commit_many(&[set(dk, ac::binding_show(&work, e)), set(&bk, ac::binding_show(&work, e)), set(&ac::chosen_key(&tid(0), "claude"), ac::chosen_show(&work, e, "person", "", 1))]).await.unwrap();
@@ -362,14 +469,19 @@ async fn an_account_signed_in_again_as_the_same_login_keeps_its_threads_and_the_
     assert_eq!(up.hub.setting(dk).await.unwrap(), ac::binding_show(&work, e), "the default moved with the inventory");
     let t = say(&up, &b, "m-2", "second").await;
     assert_eq!((t["who"].as_str().unwrap(), t["resume"].as_str().unwrap()), ("w@x.com", ""), "on its own account, in a new session: {t}");
-    assert!(t["text"].as_str().unwrap().contains("first"), "with the conversation: {t}"); assert_eq!(moved(), 1, "no other account took it");
+    assert!(t["text"].as_str().unwrap().contains("first"), "with the conversation: {t}"); assert_eq!(moved(), 0, "no other account took it");
     assert_eq!(up.hub.setting(&bk).await.unwrap(), ac::binding_show(&work, e)); assert_eq!(up.hub.setting(&accounts_hub::fallback_key(&tid(0))).await.unwrap_or_default(), "");
     let pin: Value = serde_json::from_str(&up.hub.setting(&ac::chosen_key(&tid(0), "claude")).await.unwrap()).unwrap(); assert_eq!((pin["epoch"].clone(), pin["by"].clone()), (json!(e), json!("person")), "still the person's pick");
-    assert_ne!(say(&up, &b, "m-3", "third").await["home"], "", "and it goes on there"); assert_eq!(moved(), 1);
+    assert_ne!(say(&up, &b, "m-3", "third").await["home"], "", "and it goes on there"); assert_eq!(moved(), 0);
     // somebody else signs in to it: the default and the thread stay on the login they were given, which is gone
     sign_in(&up, &b, &work, "z@x.com").await;
     assert_eq!(up.hub.setting(dk).await.unwrap(), ac::binding_show(&work, e), "another login: outdated, and left");
-    assert_eq!(say(&up, &b, "m-4", "fourth").await["who"], "p0@x.com"); assert_eq!(moved(), 2);
+    let before = b.turns().len();
+    up.ag.deliver_person(&tid(0), "m-4", "fourth", vec![]).await.unwrap();
+    all(&up.hub, &[tid(0)], "failed", 60).await;
+    assert!(lines(&up.hub, &tid(0)).iter().any(|l| l.contains(super::accounts_io::IDENTITY_CHANGED)));
+    assert_eq!(b.turns().len(), before, "no turn on the new identity or a fallback");
+    assert_eq!(moved(), 0);
     assert_eq!(up.hub.setting(&bk).await.unwrap(), ac::binding_show(&work, e));
     up.ag.shutdown(); let _ = std::fs::remove_dir_all(&home);
 }

@@ -34,7 +34,7 @@ const AKA: &[(&str, &[&str])] = &[
     ("voice", &["Ring", "Ring & recordings", "Pebble", "Dictation", "Microphone", "Mic", "Audio", "Speech", "Transcribe"]),
     ("machines", &["Devices", "Web UI", "Phone", "Pair a phone", "QR code", "Browser access", "Paired devices", "Shared files", "Web address", "Proxy", "LAN", "Network", "Tailscale", "Home"]),
     ("editors", &["CAD", "Hardware", "KiCad", "FreeCAD", "SolidCraft", "Mech", "3D", "Viewer", "PCB", "Schematic", "Board", "EDA"]),
-    ("labs", &["KiCad Code Mode", "KiCad Blood", "Blood", "Experimental", "Beta", "Scripts"]),
+    ("labs", &["KiCad Code Mode", "Backplane-eCAD", "eCAD", "Blood", "Experimental", "Beta", "Scripts"]),
     ("about", &["About and updates", "Updates", "Version", "Licences", "Privacy", "Telemetry", "Anonymous usage", "Setup", "Developer", "Import from 0.14", "First run", "Network", "Tailscale", "Proxy", "VPN", "Offline", "Firewall"]),
 ];
 fn aka(id: &str) -> String { AKA.iter().find(|(p, _)| *p == id).map_or(String::new(), |(_, a)| a.join("\n")) }
@@ -147,11 +147,15 @@ pub fn update_look(status: &str) -> UpdateLook {
             UpdateLook { progress: Some((done as f64 / total as f64).min(1.)), args: json!({"from": from, "to": to, "percent": pct, "done": have, "total": all, "speed": rate_words(speed)}), ..l(line, key, cancel) }
         }
         "verifying" => UpdateLook { progress: Some(1.), args: json!({"from": from, "to": to}), ..l(format!("{from} → {to} · Verifying the download."), "update.line.verifying", vec![]) },
+        "waiting" if !note.is_empty() && note != format!("Downloaded {avail} — installs when running turns finish.") =>
+            l(note, "", vec![install(), btn("Later", "update-later", "", false)]),
         "waiting" => l(format!("{avail} installs when running turns finish."), "android.hub.update.waiting", vec![install(), btn("Later", "update-later", "", false)]),
         "ready" => UpdateLook { check: true, ..l(format!("{avail} is ready. Installing it restarts Backplane."), "update.line.ready", vec![install(), if v["held"] == true { check() } else { btn("Later", "update-later", "", false) }]) },
         "installing" => l(format!("Installing {avail}. Backplane restarts once it is ready."), "android.hub.update.installing", vec![]),
         "failed" => { let (line, key) = if note.is_empty() { ("The last update failed.".to_string(), "android.hub.update.failed") } else { (note, "") };
             UpdateLook { check: true, tone: "bad", ..l(line, key, vec![btn("Retry", "update-check", "", true)]) } }
+        "idle" if note.is_empty() && v["checked"].as_u64().unwrap_or(0) == 0 =>
+            UpdateLook { check: true, ..l("No update check yet.".into(), "settings.update.unchecked", vec![check()]) },
         _ => { let (line, key) = if note.is_empty() { ("Up to date, checked hourly.".to_string(), "settings.update.current") } else { (note, "") };
             UpdateLook { check: true, ..l(line, key, vec![check()]) } }
     }
@@ -845,6 +849,14 @@ fn devices_inner(st: &State, session: &Value, info: &Value, with_headings: bool)
         }
     }
     let mut rest = vec![];
+    let err = draft(session, "@revoke.err");
+    if !err.is_empty() { rest.push(row_tone("Revoke", err, "bad")) }
+    for id in list["pendingRevokes"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        let device = list["devices"].as_array().into_iter().flatten().find(|d| d["id"] == id);
+        let label = device.map_or("Pairing link", |d| s(d, "name"));
+        let action = if device.is_some() { "device-revoke" } else { "device-uninvite" };
+        rest.push(row(label, "Blocked until restart. Save the revocation to keep it blocked.", vec![btn("Try again", action, id, false)]));
+    }
     let e = draft(session, "@lan.err");
     if !e.is_empty() { rest.push(row_tone("Local network", e, "bad")) }
     // the paired devices (a revoked one is kept in the registry, and would only bury these)
@@ -989,8 +1001,7 @@ pub fn device_act(action: &str, value: &str) -> Option<Value> {
             };
             json!({"drafts": {"@lan.err": err}})
         }
-        "device-revoke" => { crate::net::start::revoke("revoke", value); json!({}) }
-        "device-uninvite" => { crate::net::start::revoke("uninvite", value); json!({}) }
+        "device-revoke" | "device-uninvite" => json!({"drafts": {"@revoke.err": crate::net::start::revoke(action, value).err().unwrap_or("")}}),
         "device-share-revoke" => json!({"drafts": {"@share.err": crate::files::share::revoke_now(value).err().map_or(String::new(), |e| format!("Could not revoke that share: {e}."))}}),
         _ => return None,
     })
@@ -1187,7 +1198,12 @@ pub fn install_row(session: &Value, info: &Value, pkg: Option<&crate::files::kic
     if beside && pkg.is_none() { return None }
     let Some(p) = pkg else { return Some(row("Install KiCad", &format!("{}. Install KiCad from kicad.org, then set its path above.", crate::files::kicad::install::none_here()), vec![])) };
     let from = from_for(p);
-    let home = i("home"); let into = if home.is_empty() { "Backplane's own folder".to_string() } else { format!("{home}/kicad") };
+    let into = if !i("kicad.folder").is_empty() {
+        i("kicad.folder").to_string()
+    } else {
+        let home = i("home");
+        if home.is_empty() { "Backplane's own folder".to_string() } else { format!("{home}/kicad") }
+    };
     Some(match state {
         "running" => running_row(&format!("Installing Backplane KiCad {}", p.version), &st, p.version, note),
         _ if draft(session, "@kinstall") == "ask" => row("Install Backplane KiCad?", &format!("Downloads Backplane KiCad {} ({}) from {from}, checks its checksum and unpacks it into {into}. It needs no administrator password and changes nothing else on this computer.", p.version, crate::files::kicad::install::size_words(p)),
@@ -1202,10 +1218,10 @@ pub fn install_row(session: &Value, info: &Value, pkg: Option<&crate::files::kic
     })
 }
 
-/// Settings > Labs' experimental opt-in row for KiCad Blood (18.0+) beside regular Backplane KiCad (17.x):
-/// - When on KiCad Blood and a regular install is on disk: shows `"Go back to <version>"` (`kicad.engine=legacy`).
-/// - When on regular KiCad and KiCad Blood is already on disk: shows `"Use KiCad Blood"` (`kicad.engine=auto`), even when `offer_blood` is false.
-/// - When on regular KiCad and KiCad Blood is not on disk: shown only when `offer_blood` is true, labeled Experimental with caveats (`BLOOD_LOSSES`).
+/// Settings > Labs' experimental opt-in row for Backplane-eCAD (18.0+) beside regular Backplane KiCad (17.x):
+/// - When on Backplane-eCAD and a regular install is on disk: shows `"Go back to <version>"` (`kicad.engine=legacy`).
+/// - When on regular KiCad and Backplane-eCAD is already on disk: shows `"Use Backplane-eCAD"` (`kicad.engine=auto`), even when `offer_blood` is false.
+/// - When on regular KiCad and Backplane-eCAD is not on disk: shown only when `offer_blood` is true, labeled Experimental with caveats (`BLOOD_LOSSES`).
 pub fn blood_try_row(
     st: &State,
     session: &Value,
@@ -1229,20 +1245,20 @@ pub fn blood_try_row(
         if set(st, "kicad.engine", "auto") == "legacy" {
             // just pressed Go back: the regular one is about to be found. Regular KiCad gone from disk since: the way back to this one.
             if let Some(ver) = legacy_ver.filter(|v| !v.is_empty()) {
-                return Some(mark_exp(row("KiCad Blood (Experimental)", &format!("Switching to Backplane KiCad {ver}…"), vec![])));
+                return Some(mark_exp(row("Backplane-eCAD (Experimental)", &format!("Switching to Backplane KiCad {ver}…"), vec![])));
             }
-            return Some(mark_exp(row("KiCad Blood (Experimental)", &format!("Your regular KiCad is no longer on this computer. KiCad Blood {installed_ver} is, and designs open for editing again once you use it."),
-                vec![btn("Use KiCad Blood", "setting", "kicad.engine=auto", false)])));
+            return Some(mark_exp(row("Backplane-eCAD (Experimental)", &format!("Your regular KiCad is no longer on this computer. Backplane-eCAD {installed_ver} is, and designs open for editing again once you use it."),
+                vec![btn("Use Backplane-eCAD", "setting", "kicad.engine=auto", false)])));
         }
         return Some(match legacy_ver.filter(|v| !v.is_empty()) {
-            Some(ver) => mark_exp(row("KiCad Blood (Experimental)", &format!("Using experimental KiCad Blood {installed_ver}. Backplane KiCad {ver} is still on disk."),
+            Some(ver) => mark_exp(row("Backplane-eCAD (Experimental)", &format!("Using experimental Backplane-eCAD {installed_ver}. Backplane KiCad {ver} is still on disk."),
                 vec![btn(&format!("Go back to {ver}"), "setting", "kicad.engine=legacy", false)])),
-            None => mark_exp(row("KiCad Blood (Experimental)", &format!("Using experimental KiCad Blood {installed_ver}."), vec![])),
+            None => mark_exp(row("Backplane-eCAD (Experimental)", &format!("Using experimental Backplane-eCAD {installed_ver}."), vec![])),
         });
     }
     if let Some(bv) = blood_ver.filter(|v| !v.is_empty()) {
-        return Some(mark_exp(row("KiCad Blood (Experimental)", &format!("An experimental version of KiCad ({bv}), installed beside your regular one. You can switch back at any time. {BLOOD_LOSSES}"),
-            vec![btn("Use KiCad Blood", "setting", "kicad.engine=auto", false)])));
+        return Some(mark_exp(row("Backplane-eCAD (Experimental)", &format!("An experimental KiCad-compatible editor ({bv}), installed beside your regular KiCad. You can switch back at any time. {BLOOD_LOSSES}"),
+            vec![btn("Use Backplane-eCAD", "setting", "kicad.engine=auto", false)])));
     }
     if !offer_blood { return None }
     let bp = blood?;
@@ -1251,11 +1267,11 @@ pub fn blood_try_row(
     let size = install::size_words(bp);
     Some(mark_exp(match state {
         // its label says Experimental: no Beta badge beside it
-        "running" if st_ver == bp.version => return Some(running_row(&format!("Installing KiCad Blood (Experimental) {}", bp.version), &ist, bp.version, note)),
-        _ if draft(session, "@kblood") == "ask" => row("Install KiCad Blood (Experimental)?", &format!("Downloads experimental KiCad Blood {} ({size}) from {BLOOD_FROM} and puts it beside {installed_ver}, which stays. You can switch back at any time. {BLOOD_LOSSES}", bp.version),
+        "running" if st_ver == bp.version => return Some(running_row(&format!("Installing Backplane-eCAD (Experimental) {}", bp.version), &ist, bp.version, note)),
+        _ if draft(session, "@kblood") == "ask" => row("Install Backplane-eCAD (Experimental)?", &format!("Downloads experimental Backplane-eCAD {} ({size}) from {BLOOD_FROM} and puts it beside {installed_ver}, which stays. You can switch back at any time. {BLOOD_LOSSES}", bp.version),
             vec![btn("Install", "kicad-blood-install", bp.version, true), btn("Cancel", "kicad-blood-cancel", "", false)]),
-        "failed" if st_ver == bp.version => row("KiCad Blood (Experimental)", &format!("{note}."), vec![btn("Try again", "kicad-blood-ask", "", true)]),
-        _ => row("KiCad Blood (Experimental)", &format!("An experimental version of KiCad ({}, {size}), installed beside your regular one. You can switch back at any time. {BLOOD_LOSSES}", bp.version), vec![btn("Install", "kicad-blood-ask", "", false)]),
+        "failed" if st_ver == bp.version => row("Backplane-eCAD (Experimental)", &format!("{note}."), vec![btn("Try again", "kicad-blood-ask", "", true)]),
+        _ => row("Backplane-eCAD (Experimental)", &format!("An experimental KiCad-compatible editor ({}, {size}), installed beside your regular KiCad. You can switch back at any time. {BLOOD_LOSSES}", bp.version), vec![btn("Install", "kicad-blood-ask", "", false)]),
     }))
 }
 
@@ -1300,11 +1316,18 @@ pub fn solidcraft_rows(st: &State, session: &Value, info: &Value) -> Vec<Value> 
     let g = |v: &Value, k: &str| v[k].as_str().unwrap_or("").to_string();
     let (gui, cli, version, source) = (g(&rt, "gui"), g(&rt, "cli"), g(&rt, "version"), g(&rt, "source"));
     let saved = set(st, "solidcraft.path", "");
-    let by = match source.as_str() { "managed" => " · installed by Backplane", "set" => " · the folder set here", "env" => " · BACKPLANE_SOLIDCRAFT", _ => "" };
+    let by = match source.as_str() { "managed" => " · installed by Backplane", "set" if rt["flatpak"].is_object() => " · set here", "set" => " · the folder set here", "env" => " · BACKPLANE_SOLIDCRAFT", _ => "" };
+    let fp = &rt["flatpak"];
+    let (fp_id, fp_problem) = (g(fp, "id"), g(fp, "problem"));
+    // a Flatpak by its app ID: the path of its program is no command to run
+    let flat = |path: &str| if fp_id.is_empty() || !path.contains(&format!("/app/{fp_id}/")) { path.to_string() } else {
+        format!("Flatpak {fp_id} ({})", match g(fp, "installation").as_str() { "user" => "installed for you".to_string(), "system" => "installed system-wide".to_string(), n => format!("in the installation \"{n}\"") }) };
+    let (gui, cli) = (flat(&gui), flat(&cli));
     let ver = if version.is_empty() { "found".to_string() } else { format!("version {version}") };
     let status = if !gui.is_empty() { format!("{ver} · {gui}{by}") }
         else if !cli.is_empty() { format!("command line only · {cli}{by}. Agents model and render with it; the 3D pane needs its window program.") }
         else if rt.is_null() { "checking".to_string() }
+        else if !fp_problem.is_empty() { format!("{fp_problem}.") }
         else if !saved.trim().is_empty() { "SolidCraft was not found in that folder.".to_string() }
         else { "Not found. Install below or set a custom folder.".to_string() };
     let status = if !saved.trim().is_empty() && source != "set" && (!gui.is_empty() || !cli.is_empty()) { format!("{status}. Nothing runs in {}, so this one is used.", saved.trim()) } else { status };
@@ -1380,7 +1403,7 @@ fn cad_with(st: &State, session: &Value, info: &Value, pkg: Option<&crate::files
     let kicad = match (i("kicad.status"), i("kicad.version"), i("kicad.cli")) {
         ("stock", v, c) if !c.is_empty() => if v.is_empty() { "Stock KiCad".to_string() } else { format!("Stock KiCad {v}") },
         ("broken", _, c) if !c.is_empty() => format!("Found at {c}, but it could not start."),
-        (_, _, c) if !c.is_empty() && on_blood => format!("KiCad Blood {installed_ver} (Experimental){}",
+        (_, _, c) if !c.is_empty() && on_blood => format!("Backplane-eCAD {installed_ver} (Experimental){}",
             if i("kicad.library").is_empty() { String::new() } else { format!(" · library {}", i("kicad.library").split(' ').next().unwrap_or("")) }),
         (_, v, c) if !c.is_empty() => format!("{}{}", if v.is_empty() { "Found".to_string() } else { format!("Version {v}") },
             if i("kicad.library").is_empty() { String::new() } else { format!(" · library {}", i("kicad.library").split(' ').next().unwrap_or("")) }),
@@ -1404,7 +1427,7 @@ fn cad_with(st: &State, session: &Value, info: &Value, pkg: Option<&crate::files
     let fpath = if session["drafts"]["@f.fpath"].is_string() { draft(session, "@f.fpath") } else { set(st, "freecad.path", "") };
     let mut v = vec![row_f("KiCad", &kicad, vec![field("kpath", "Path to kicad-cli", path)], vec![btn("Set", "kicad-path", "", false)])];
     v.extend(install_row(session, info, pkg));
-    // Install/opt-in for experimental KiCad Blood lives under Settings > Labs; when already running Blood with a regular KiCad on disk, keep the quick rollback escape hatch here too.
+    // Install/opt-in for experimental Backplane-eCAD lives under Settings > Labs; when already running Backplane-eCAD with a regular KiCad on disk, keep the quick rollback escape hatch here too.
     if on_blood {
         let legacy_ver = Some(i("home")).filter(|h| !h.is_empty()).and_then(|h| crate::files::kicad::install::legacy_on_disk(std::path::Path::new(h)));
         if legacy_ver.is_some() {
@@ -1803,7 +1826,8 @@ fn usage_uncached(st: &State, today_day: &str) -> Vec<Value> {
 fn ring(st: &State, session: &Value, info: &Value) -> Vec<Value> {
     let parsed = |k: &str| info[k].as_str().and_then(|t| serde_json::from_str::<Value>(t).ok()).unwrap_or(Value::Null);
     let zone = super::thread::person_zone(st).unwrap_or_else(super::tz::Rule::utc);
-    crate::voice::ringpage::rows(&parsed("ring.setup"), &parsed("ring.notes"), s(info, "ring.busy"), draft(session, "@f.ringq"), &|t| super::thread::clock(t, 0, &zone), false)
+    let now_s = crate::hub::now_ms() / 1000;
+    crate::voice::ringpage::rows(&parsed("ring.setup"), &parsed("ring.notes"), s(info, "ring.busy"), draft(session, "@f.ringq"), &|t| super::thread::clock_day(t, now_s, &zone), false)
 }
 
 /// Settings > MCP (mcpx/page.rs): the hub's rows from `info["mcp"]`, the page's state in `@mcp.*` drafts and what is typed in `@f.m*`.
@@ -1994,7 +2018,7 @@ const ADV: &[(&str, &[&str])] = &[
 pub fn mark_adv(page: &str, rows: Vec<Value>) -> Vec<Value> {
     let names = ADV.iter().find(|(p, _)| *p == page).map_or(&[][..], |(_, l)| *l);
     let named = |l: &str| names.iter().any(|n| n.strip_suffix('…').map_or(*n == l, |pre| l.starts_with(pre)));
-    let machine = |r: &Value| r["machine"].is_string() || r["buttons"].as_array().map_or(false, |b| b.iter().any(|b| matches!(s(b, "action"), "machine-remove" | "machine-introduce")));
+    let machine = |r: &Value| r["machine"].is_string() || r["buttons"].as_array().map_or(false, |b| b.iter().any(|b| matches!(s(b, "action"), "machine-remove" | "machine-remove-ask" | "machine-introduce")));
     let rows = rows.into_iter().map(|r| if named(s(&r, "label")) && r["tone"].is_null() && !machine(&r) { adv(r) } else { r });
     let (mut v, last): (Vec<Value>, Vec<Value>) = rows.partition(|r| r["adv"] != true);
     v.extend(last); v
@@ -2585,6 +2609,112 @@ pub fn act(hub: &str, session: &Value, action: &str, value: &str) -> Option<Out>
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Check native/host only: the hub gate doesn't run on a guides-only or catalog-only change.
+    #[test]
+    fn settings_paths_name_visible_pages() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut bad = Vec::new();
+        for file in [
+            "agents/prompt.rs", "agents/prompt_text.rs", "agents/harness_guide.rs", "agents/solidcad/session.rs",
+            "bots/mail/prompt_text.rs", "plan/mod.rs", "kicad/install.rs", "kicad/embed.rs", "kicad/open.rs",
+            "kicad/parts.rs", "kicad/vrender.rs", "kicad/bompanel.rs", "mcpx/svc.rs", "mcpx/parts.rs",
+            "mcpx/run.rs", "mcpx/tools.rs", "voice/dictation.rs", "voice/session.rs", "voice/ringbox.rs",
+            "present/onboard.rs", "settings/telemetry.rs",
+        ] {
+            let text = std::fs::read_to_string(src.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+            for (n, line) in text.lines().enumerate() {
+                let line = line.trim_start();
+                if line.starts_with("//") || line.starts_with("/*") { continue }
+                for (i, _) in line.match_indices("Settings") {
+                    // DeepSeek Harness's own web settings.
+                    if line[..i].ends_with("dsh web, then ") { continue }
+                    let rest = line[i + "Settings".len()..].trim_start();
+                    let Some(next) = rest.strip_prefix(['→', '›', '>']).or_else(|| rest.strip_prefix(", ")) else { continue };
+                    let page = next.trim_start().split(|c: char| !c.is_ascii_alphabetic()).next().unwrap();
+                    if !page.starts_with(|c: char| c.is_ascii_uppercase()) { continue }
+                    if page == "Keybinds" || PAGES.iter().any(|(_, title)| *title == page) { continue }
+                    // These English lookups must move together with their translations.
+                    if matches!((file, page), ("settings/telemetry.rs", "Privacy") | ("kicad/bompanel.rs", "API")
+                        | ("present/onboard.rs", "Devices" | "API" | "Setup")) { continue }
+                    bad.push(format!("{file}:{} Settings → {page}", n + 1));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// What each button of the pages is, when it does not write a setting by `setting`: the registry's key it changes, or "" for an action (it opens, checks,
+    /// installs or edits a list) an assistant has no setting for. A new button that is in neither list fails below: name it here, and its setting in
+    /// settings/registry.rs.
+    const BUTTONS: &[(&str, &str)] = &[
+        ("browser-start", "browser.start"), ("task-budget", "task.budget.default_usd"), ("quota-stop-5h", "quota.stop.five_hour_pct"), ("quota-stop-weekly", "quota.stop.weekly_pct"),
+        ("notify-quiet", "notify.quiet"), ("tz-set", "person.tz"), ("tz-auto", "person.tz"), ("mcp-pcbparts", "mcp.pcbparts"), ("mcp-code-run", "harness.code_run"),
+        ("mcp-allow", "mcp.agents.p1"), ("skill-allow", "skills.agents.p1"), ("voice-phrases", "voice.cmd.send"), ("voice-always-ignore", "voice.always.ignore"), ("voice-jev-model", "voice.eot.model"),
+        ("alwayson-other-stayson", "machine.stays_on"), ("device-web-access", "web.enabled"), ("device-web-setup", "web.forwarding"), ("sandbox-add-rw", "sandbox.rw"), ("sandbox-add-ro", "sandbox.ro"), ("sandbox-rm", "sandbox.rw"),
+        ("kicad-path", "kicad.path"), ("freecad-path", "freecad.path"), ("solidcraft-path", "solidcraft.path"), ("tscircuit-path", "tscircuit.path"), ("telemetry-on", "telemetry.share"),
+        // several settings at once, each of them registered
+        ("plan-guardrail", ""),
+        // credentials: never an assistant's
+        ("secret-save", ""), ("key-del", ""), ("hook-url", ""), ("hook-secret", ""),
+        // actions and lists
+        ("notify-sound-test", ""), ("sandbox-recheck", ""), ("skill-view", ""), ("mcp-view", ""), ("rule-add", ""), ("board-add", ""), ("voice-op", ""), ("voice-term", ""), ("ring-op", ""), ("ring-search", ""),
+        ("device-invite", ""), ("machine-pair", ""), ("machine-code", ""), ("kicad-install-ask", ""), ("freecad-install-ask", ""), ("blender-check", ""), ("blender-ask", ""),
+        ("fleet-update-start", ""), ("settings-page", ""), ("open-url", ""), ("open-licenses", ""), ("ob-replay", ""), ("dev-star", ""), ("copy", ""),
+    ];
+    /// Rows whose words are not the setting's own on the card: one row there carries several settings, or its words need their heading.
+    const OTHER_WORDS: &[&str] = &["sandbox.profile", "sandbox.net", "mouse.2d", "mouse.3d", "fallback.chain", "voice.always.words", "voice.always.ms", "voice.always.pause.lock", "voice.always.pause.call", "voice.always.pause.away",
+        "voice.always.ignore", "voice.cmd.scratch", "voice.cmd.newline", "voice.cmd.cancel", "voice.eot.model", "notify.quiet", "sandbox.rw", "sandbox.ro", "telemetry.reset", "mcp.agents.p1", "skills.agents.p1"];
+    #[test] fn every_setting_the_pages_draw_is_registered_or_excluded_with_a_reason() {
+        use crate::settings::registry as reg;
+        let info = json!({"web.status": json!({"canEnable":true,"command":"tailscale serve x"}).to_string(),
+            "mcp": json!({"projects":[["p1","One"]],"code_run_supported":true,"servers":[],"allow":{},"bots":[]}).to_string(), "skills": json!({"projects":[["p1","One"]],"skills":[]}).to_string()});
+        let on = [("focus.enabled", "on"), ("voice.always", "on"), ("web.enabled", "1"), ("notify.quiet", "22:00-07:00"), ("sandbox.profile", "strict")];
+        let (mut wrong, mut seen) = (vec![], std::collections::BTreeSet::new());
+        for kv in [&[][..], &on[..]] {
+            let state = st(kv);
+            for (page, title) in PAGES {
+                for r in rows_of_inner(&state, &json!({}), &info, page, true) {
+                    let row = r["label"].as_str().unwrap_or("");
+                    // (an option of a select is what the select's action is given)
+                    let sel = r["select"]["action"].as_str().unwrap_or("setting");
+                    let mut acts: Vec<(&str, &str, bool)> = r["buttons"].as_array().into_iter().flatten().map(|b| (b["action"].as_str().unwrap_or(""), b["value"].as_str().unwrap_or(""), b["on"] == true)).collect();
+                    acts.extend(r["select"]["options"].as_array().into_iter().flatten().map(|o| (sel, o["value"].as_str().unwrap_or(""), false)));
+                    if let Some(t) = r["toggle"].as_object() { acts.push((t["action"].as_str().unwrap_or(""), t["value"].as_str().unwrap_or(""), false)) }
+                    let slid = r["slider"].is_object().then(|| format!("{}=", r["slider"]["name"].as_str().unwrap_or("")));
+                    if let Some(s) = &slid { acts.push(("setting", s, false)) }
+                    for (action, value, lit) in acts {
+                        let (key, to) = if action == "setting" { match value.split_once('=') { Some((k, v)) => (k, Some(v)), None => { wrong.push(format!("{page}/{row}: {value:?} is no setting")); continue } } }
+                            else { match BUTTONS.iter().find(|b| b.0 == action) { Some(b) => (b.1, None), None => { wrong.push(format!("{page}/{row}: button {action:?} is in no list")); continue } } };
+                        if key.is_empty() || reg::why_not(key).is_some() { continue }
+                        let Some((s, id, _)) = reg::find(key) else { wrong.push(format!("{page}/{row}: {key} is neither in the registry nor excluded")); continue };
+                        seen.insert(s.key);
+                        if s.page != *title { wrong.push(format!("{key}: on {title}, the registry says {}", s.page)) }
+                        if s.label != row && !OTHER_WORDS.contains(&key) { wrong.push(format!("{key}: Settings calls it {row:?}, the registry {:?}", s.label)) }
+                        let Some(to) = to.filter(|_| slid.is_none() && id.is_empty()) else { continue };
+                        // every value Settings offers is one the registry takes, and the one that is lit is the one an unset setting behaves as
+                        let v = reg::effective(key, Some(to));
+                        let none = json!({"claude":["opus"],"codex":["gpt"],"antigravity":["g"],"grok":["g"]});
+                        if !reg::takes(key, &v, &reg::Ctx { caps: &none, provider: "claude", text_provider: "claude" }) && !(matches!(s.kind, reg::Kind::Switch(false)) && v == "on") { wrong.push(format!("{key}: Settings offers {to:?} ({v:?}), the registry does not take it")) }
+                        if lit && kv.is_empty() && !matches!(key, "mouse.2d" | "mouse.3d" | "fallback.chain") && v != s.default { wrong.push(format!("{key}: unset it is {v:?} in Settings, {:?} in the registry", s.default)) }
+                    }
+                }
+            }
+        }
+        wrong.sort(); wrong.dedup();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert!(seen.len() > 75, "the pages were drawn: {} settings", seen.len());
+        // and none of the registry's is forgotten by Settings: the ones drawn elsewhere, or only on a machine that can, with where
+        const ELSEWHERE: &[(&str, &str)] = &[
+            ("privacy.streamer", "the apps' own Streamer mode switch (`streamer.set`)"),
+            ("notify.mailroom", "the notification settings (push/page.rs)"), ("notify.turns", "the notification settings (push/page.rs)"), ("notify.swarm", "the notification settings (push/page.rs)"),
+            ("notify.system", "the notification settings (push/page.rs)"), ("notify.desk.timeout.s", "the notification settings (push/page.rs)"),
+            ("lan.listen", "Machines, while this computer has a local network (`device-lan-on`)"), ("machine.stays_on", "Machines, Always on (net/alwayson/rows.rs)"),
+            ("blender.runtime", "Editors, when there is a Blender to choose (`blender-select`)"), ("kicad.engine", "Editors, when both KiCads are installed (kicad/install.rs)"),
+            ("labs.kicad_code", "Labs, on a machine with the sandbox for it"), ("update.silent.peers", "the fleet's update settings (update/fleet.rs)"),
+        ];
+        let lost: Vec<&str> = reg::SPECS.iter().map(|s| s.key).filter(|k| !seen.contains(k) && !ELSEWHERE.iter().any(|(e, _)| e == k)).collect();
+        assert!(lost.is_empty(), "in the registry and on no page: {lost:?}");
+    }
     fn st(kv: &[(&str, &str)]) -> State { let mut s = State::new(); for (k, v) in kv { s.settings.insert(k.to_string(), v.to_string()); } s }
     #[test] fn settings_menu_has_no_duplicate_pages_and_no_group_repeats_a_submenu_label() {
         let mut ids = std::collections::HashSet::new();
@@ -2686,6 +2816,14 @@ mod tests {
         assert_eq!(f, [("Set up hub", "127.0.0.1:1 · 1 of 2 done"), ("Set up hub", "127.0.0.1:2 · 1 of 2 done")], "two machines of one name are two folds");
         assert!(r[4..].iter().all(|x| x["adv"] == true) && r.iter().filter(|x| s(&x["buttons"][0], "action") == "machine-steps-hide").count() == 3, "every step keeps its buttons");
     }
+    #[test] fn unsaved_revocations_show_the_error_and_both_retries() {
+        let rows = devices_inner(&st(&[]), &json!({"drafts":{"@revoke.err":"save failed"}}),
+            &json!({"devices":{"pendingRevokes":["a","b"],"devices":[{"id":"a","name":"Phone","revoked":true}]}}), true);
+        assert!(rows.iter().any(|r| r["tone"] == "bad" && r["note"] == "save failed"));
+        for (action, id) in [("device-revoke","a"), ("device-uninvite","b")] {
+            assert!(rows.iter().any(|r| r["buttons"][0]["action"] == action && r["buttons"][0]["value"] == id));
+        }
+    }
     #[test] fn a_used_link_is_left_out_only_when_its_own_device_is_listed() {
         let r = devices_inner(&st(&[]), &json!({"drafts": {}}), &json!({"devices": {"devices": [{"id": "d1", "name": "Phone"}], "invitations": [
             {"id": "i1", "state": "used", "device": "d1", "deviceName": "Phone"}, {"id": "i2", "state": "used", "device": "d9", "deviceName": "Phone"}, {"id": "i3", "state": "used", "deviceName": "Phone"}, {"id": "i4", "state": "open"}]}}), true);
@@ -2735,80 +2873,88 @@ mod tests {
         assert_eq!(o.cmds[0]["text"].as_str().unwrap(), r#"{"id":4,"m":"kicad.install","p":{"consent":true}}"#); assert_eq!(o.patch["drafts"]["@kinstall"], "");
         let o = act("h", &json!({"rid": 4, "drafts": {"@kinstall": "ask"}}), "kicad-install", "10.99.0-bp.17.3").unwrap();
         assert_eq!(o.cmds[0]["text"].as_str().unwrap(), r#"{"id":4,"m":"kicad.install","p":{"consent":true,"version":"10.99.0-bp.17.3"}}"#);
-        // Experimental KiCad Blood row (Settings > Labs): hidden when OFFER_BLOOD=false and not on disk; shown when OFFER_BLOOD=true;
-        // "Go back to <version>" on 18.0; "Use KiCad Blood" when 18.0 is on disk under legacy (even when OFFER_BLOOD=false).
+        // Experimental Backplane-eCAD row (Settings > Labs): hidden when OFFER_BLOOD=false and not on disk; shown when OFFER_BLOOD=true;
+        // "Go back to <version>" on 18.0; "Use Backplane-eCAD" when 18.0 is on disk under legacy (even when OFFER_BLOOD=false).
         let s0 = st(&[]);
         let reg_ver = crate::files::kicad::install::LINUX.version;
         let info17 = json!({"kicad.status": "ok", "kicad.cli": format!("/h/kicad/{reg_ver}/bin/kicad-cli"), "kicad.version": reg_ver, "kicad.package_version": reg_ver});
         assert!(install_row(&json!({}), &info17, Some(&crate::files::kicad::install::LINUX)).is_none());
-        assert!(blood_try_row(&s0, &json!({}), &info17, Some(&crate::files::kicad::install::LINUX_BLOOD), Some("10.99.0-bp.17.3"), None, false).is_none(), "Blood row hidden when OFFER_BLOOD=false");
+        assert!(blood_try_row(&s0, &json!({}), &info17, Some(&crate::files::kicad::install::LINUX_BLOOD), Some("10.99.0-bp.17.3"), None, false).is_none(), "Backplane-eCAD row hidden when OFFER_BLOOD=false");
         let row_blood = blood_try_row(&s0, &json!({}), &info17, Some(&crate::files::kicad::install::LINUX_BLOOD), Some("10.99.0-bp.17.3"), None, true).expect("blood row on 17.3");
-        assert_eq!(row_blood["label"], "KiCad Blood (Experimental)");
+        assert_eq!(row_blood["label"], "Backplane-eCAD (Experimental)");
         assert_eq!(row_blood["beta"], true);
         assert!(row_blood["note"].as_str().unwrap().contains("experimental"));
-        assert!(row_blood["note"].as_str().unwrap().contains("needs ngspice"));
+        assert!(row_blood["note"].as_str().unwrap().contains("regular KiCad"));
         let ask_blood = blood_try_row(&s0, &json!({"drafts": {"@kblood": "ask"}}), &info17, Some(&crate::files::kicad::install::LINUX_BLOOD), Some("10.99.0-bp.17.3"), None, true).unwrap();
-        assert_eq!(ask_blood["label"], "Install KiCad Blood (Experimental)?");
+        assert_eq!(ask_blood["label"], "Install Backplane-eCAD (Experimental)?");
         assert!(ask_blood["note"].as_str().unwrap().contains(crate::files::kicad::install::BLOOD_FROM));
-        assert_eq!(ask_blood["buttons"][0]["value"], "10.99.0-bp.18.2");
-        let o = act("h", &json!({"rid": 4, "drafts": {"@kblood": "ask"}}), "kicad-blood-install", "10.99.0-bp.18.2").unwrap();
-        assert_eq!(o.cmds[0]["text"].as_str().unwrap(), r#"{"id":4,"m":"kicad.install","p":{"consent":true,"version":"10.99.0-bp.18.2"}}"#);
-        // On 17.3: Editors does NOT duplicate the Blood install row; Labs shows it when OFFER_BLOOD=true (or when 18.0 is on disk).
+        assert_eq!(ask_blood["buttons"][0]["value"], "10.99.0-bp.18.8");
+        let o = act("h", &json!({"rid": 4, "drafts": {"@kblood": "ask"}}), "kicad-blood-install", "10.99.0-bp.18.8").unwrap();
+        assert_eq!(o.cmds[0]["text"].as_str().unwrap(), r#"{"id":4,"m":"kicad.install","p":{"consent":true,"version":"10.99.0-bp.18.8"}}"#);
+        // On 17.3: Editors does NOT duplicate the Backplane-eCAD install row; Labs shows it when OFFER_BLOOD=true (or when 18.0 is on disk).
         let labs_rows = view(&s0, &json!({"drafts": {"@settings.page": "labs"}}), &info17)["rows"].as_array().unwrap().clone();
-        assert_eq!(labs_rows.iter().any(|r| r["label"] == "KiCad Blood (Experimental)"), crate::files::kicad::install::OFFER_BLOOD);
+        assert_eq!(labs_rows.iter().any(|r| r["label"] == "Backplane-eCAD (Experimental)"), crate::files::kicad::install::OFFER_BLOOD);
         let editors_rows = view(&s0, &json!({"drafts": {"@settings.page": "editors"}}), &info17)["rows"].as_array().unwrap().clone();
-        assert!(!editors_rows.iter().any(|r| r["label"] == "KiCad Blood (Experimental)"), "Editors must not duplicate Blood install row on 17.x");
-        // Blood-to-Blood update in install_row also cites BLOOD_FROM
+        assert!(!editors_rows.iter().any(|r| r["label"] == "Backplane-eCAD (Experimental)"), "Editors must not duplicate Backplane-eCAD install row on 17.x");
+        // Backplane-eCAD update in install_row also cites BLOOD_FROM
         let b18_2 = crate::files::kicad::install::LINUX_BLOOD;
         let info18 = json!({"kicad.status": "ok", "kicad.cli": "/h/kicad/10.99.0-bp.18.1/bin/blood-kicad-cli", "kicad.version": "10.99.0-bp.17.4", "kicad.package_version": "10.99.0-bp.18.1"});
         let upd18 = install_row(&json!({"drafts": {"@kinstall": "ask"}}), &info18, Some(&b18_2)).expect("18.1 -> 18.2 update");
         assert!(upd18["note"].as_str().unwrap().contains(crate::files::kicad::install::BLOOD_FROM));
-        assert!(install_row(&json!({}), &info18, Some(&crate::files::kicad::install::LINUX_BLOOD)).is_some(), "18.1 installed is offered the pinned 18.2");
+        assert!(install_row(&json!({}), &info18, Some(&crate::files::kicad::install::LINUX_BLOOD)).is_some(), "18.1 installed is offered the pinned 18.8");
         let mut info18_2 = info18.clone();
-        info18_2["kicad.cli"] = json!("/h/kicad/10.99.0-bp.18.2/bin/blood-kicad-cli");
-        info18_2["kicad.package_version"] = json!("10.99.0-bp.18.2");
-        assert!(install_row(&json!({}), &info18_2, Some(&crate::files::kicad::install::LINUX_BLOOD)).is_none(), "18.2 installed must not say 18.2 is out");
-        // On 18.1: Editors cleanly reports active KiCad Blood version as Experimental.
+        info18_2["kicad.cli"] = json!("/h/kicad/10.99.0-bp.18.8/bin/blood-kicad-cli");
+        info18_2["kicad.package_version"] = json!("10.99.0-bp.18.8");
+        assert!(install_row(&json!({}), &info18_2, Some(&crate::files::kicad::install::LINUX_BLOOD)).is_none(), "18.8 installed must not say 18.8 is out");
+        // On 18.1: Editors cleanly reports active Backplane-eCAD version as Experimental.
         let editors18 = view(&s0, &json!({"drafts": {"@settings.page": "editors"}}), &info18)["rows"].as_array().unwrap().clone();
-        assert!(editors18.iter().find(|r| r["label"] == "KiCad").unwrap()["note"].as_str().unwrap().contains("KiCad Blood 10.99.0-bp.18.1 (Experimental)"));
-        let solo_blood = blood_try_row(&s0, &json!({}), &info18, Some(&crate::files::kicad::install::LINUX_BLOOD), None, Some("10.99.0-bp.18.1"), false).expect("Labs still names active KiCad Blood even with no regular KiCad on disk");
-        assert_eq!(solo_blood["label"], "KiCad Blood (Experimental)");
+        assert!(editors18.iter().find(|r| r["label"] == "KiCad").unwrap()["note"].as_str().unwrap().contains("Backplane-eCAD 10.99.0-bp.18.1 (Experimental)"));
+        let solo_blood = blood_try_row(&s0, &json!({}), &info18, Some(&crate::files::kicad::install::LINUX_BLOOD), None, Some("10.99.0-bp.18.1"), false).expect("Labs still names active Backplane-eCAD even with no regular KiCad on disk");
+        assert_eq!(solo_blood["label"], "Backplane-eCAD (Experimental)");
         assert!(solo_blood["buttons"].as_array().unwrap().is_empty());
-        let back_row = blood_try_row(&s0, &json!({}), &info18, Some(&crate::files::kicad::install::LINUX_BLOOD), Some("10.99.0-bp.17.4"), Some("10.99.0-bp.18.1"), false).expect("go-back row on Blood even with OFFER_BLOOD=false");
-        assert_eq!(back_row["label"], "KiCad Blood (Experimental)");
+        let back_row = blood_try_row(&s0, &json!({}), &info18, Some(&crate::files::kicad::install::LINUX_BLOOD), Some("10.99.0-bp.17.4"), Some("10.99.0-bp.18.1"), false).expect("go-back row on Backplane-eCAD even with OFFER_BLOOD=false");
+        assert_eq!(back_row["label"], "Backplane-eCAD (Experimental)");
         assert_eq!(back_row["buttons"][0]["label"], "Go back to 10.99.0-bp.17.4");
         assert_eq!(back_row["buttons"][0]["action"], "setting");
         assert_eq!(back_row["buttons"][0]["value"], "kicad.engine=legacy");
         let s_leg = st(&[("kicad.engine", "legacy")]);
         let mut info_run = info17.clone(); info_run["kicad.install"] = json!(json!({"state": "running", "version": crate::files::kicad::install::LINUX_BLOOD.version}).to_string());
         let run_row = blood_try_row(&s0, &json!({}), &info_run, Some(&crate::files::kicad::install::LINUX_BLOOD), Some("10.99.0-bp.17.3"), None, true).expect("the download in Labs");
-        assert_eq!(run_row["label"], format!("Installing KiCad Blood (Experimental) {}", crate::files::kicad::install::LINUX_BLOOD.version));
+        assert_eq!(run_row["label"], format!("Installing Backplane-eCAD (Experimental) {}", crate::files::kicad::install::LINUX_BLOOD.version));
         assert!(run_row["beta"].is_null(), "said as Experimental, not Beta");
-        // After Go back: running 17.3 with 18.0 still on disk -> "Use KiCad Blood" switches engine back to auto without re-downloading, even with OFFER_BLOOD=false
+        // After Go back: running 17.3 with 18.0 still on disk -> "Use Backplane-eCAD" switches engine back to auto without re-downloading, even with OFFER_BLOOD=false
         let fwd_row = blood_try_row(&s_leg, &json!({}), &info17, Some(&crate::files::kicad::install::LINUX_BLOOD), Some("10.99.0-bp.17.3"), Some("10.99.0-bp.18.0"), false).expect("use-new row on legacy with 18.0 on disk");
-        assert_eq!(fwd_row["label"], "KiCad Blood (Experimental)");
-        assert_eq!(fwd_row["buttons"][0]["label"], "Use KiCad Blood");
+        assert_eq!(fwd_row["label"], "Backplane-eCAD (Experimental)");
+        assert_eq!(fwd_row["buttons"][0]["label"], "Use Backplane-eCAD");
         assert_eq!(fwd_row["buttons"][0]["action"], "setting");
         assert_eq!(fwd_row["buttons"][0]["value"], "kicad.engine=auto");
-        // Go back, then the regular KiCad is removed: Labs still has the way to KiCad Blood
-        let gone_row = blood_try_row(&s_leg, &json!({}), &info18, Some(&crate::files::kicad::install::LINUX_BLOOD), None, Some("10.99.0-bp.18.0"), false).expect("a way back to KiCad Blood when no regular KiCad is left");
+        // Go back, then the regular KiCad is removed: Labs still has the way to Backplane-eCAD
+        let gone_row = blood_try_row(&s_leg, &json!({}), &info18, Some(&crate::files::kicad::install::LINUX_BLOOD), None, Some("10.99.0-bp.18.0"), false).expect("a way back to Backplane-eCAD when no regular KiCad is left");
         assert_eq!(gone_row["buttons"][0]["value"], "kicad.engine=auto");
         let going = blood_try_row(&s_leg, &json!({}), &info18, Some(&crate::files::kicad::install::LINUX_BLOOD), Some("10.99.0-bp.17.4"), Some("10.99.0-bp.18.0"), false).expect("the row stays while Go back takes effect");
         assert_eq!(going["note"], "Switching to Backplane KiCad 10.99.0-bp.17.4…");
         assert!(going["buttons"].as_array().unwrap().is_empty(), "nothing to press until the regular KiCad is found");
-        // Verify the settings action itself emits setting.set for both Go back and Use KiCad Blood
+        // Verify the settings action itself emits setting.set for both Go back and Use Backplane-eCAD
         let o_back = act("h", &json!({"rid": 5, "drafts": {}}), "setting", "kicad.engine=legacy").unwrap();
         assert_eq!(o_back.cmds[0]["text"].as_str().unwrap(), r#"{"id":5,"m":"setting.set","p":{"key":"kicad.engine","value":"legacy"}}"#);
         let o_fwd = act("h", &json!({"rid": 6, "drafts": {}}), "setting", "kicad.engine=auto").unwrap();
         assert_eq!(o_fwd.cmds[0]["text"].as_str().unwrap(), r#"{"id":6,"m":"setting.set","p":{"key":"kicad.engine","value":"auto"}}"#);
-        // Legacy with 17.4 active and 18.0 on disk: no update strip in the pane under either default, no install_row, only "Use KiCad Blood"
-        let info174 = json!({"kicad.status": "ok", "kicad.cli": "/h/kicad/10.99.0-bp.17.4/bin/kicad-cli", "kicad.version": "10.99.0-bp.17.4", "kicad.package_version": "10.99.0-bp.17.4"});
-        assert!(crate::files::kicad::install::update_offer_os(Some(&crate::files::kicad::install::LINUX), "ok", "10.99.0-bp.17.4", &[], "linux").is_none());
-        assert!(crate::files::kicad::install::update_offer_os(Some(&crate::files::kicad::install::LINUX_BLOOD), "ok", "10.99.0-bp.17.4", &[], "linux").is_none());
-        assert!(install_row(&json!({}), &info174, Some(&crate::files::kicad::install::LINUX)).is_none());
-        assert!(install_row(&json!({}), &info174, Some(&crate::files::kicad::install::LINUX_BLOOD)).is_none());
-        let leg174_row = blood_try_row(&s_leg, &json!({}), &info174, Some(&crate::files::kicad::install::LINUX_BLOOD), Some("10.99.0-bp.17.4"), Some("10.99.0-bp.18.0"), false).expect("Use KiCad Blood on legacy 17.4");
-        assert_eq!(leg174_row["buttons"][0]["label"], "Use KiCad Blood");
+        // Both earlier legacy releases should see the update on each supported platform.
+        {
+            use crate::files::kicad::install::{LINUX, MAC, WINDOWS, update_offer_os};
+            for (os, package) in [("linux", &LINUX), ("macos", &MAC), ("windows", &WINDOWS)] {
+                assert_eq!(package.version, reg_ver);
+                for previous in ["10.99.0-bp.17.4", "10.99.0-bp.17.5"] {
+                    let offer = update_offer_os(Some(package), "ok", previous, &[], os).unwrap();
+                    assert_eq!(offer["to"], reg_ver);
+                }
+                assert!(update_offer_os(Some(package), "ok", reg_ver, &[], os).is_none());
+            }
+        }
+        assert!(crate::files::kicad::install::update_offer_os(Some(&crate::files::kicad::install::LINUX_BLOOD), "ok", reg_ver, &[], "linux").is_none());
+        assert!(install_row(&json!({}), &info17, Some(&crate::files::kicad::install::LINUX_BLOOD)).is_none());
+        let legacy_row = blood_try_row(&s_leg, &json!({}), &info17, Some(&crate::files::kicad::install::LINUX_BLOOD), Some(reg_ver), Some("10.99.0-bp.18.0"), false).expect("Use Backplane-eCAD on pinned legacy");
+        assert_eq!(legacy_row["buttons"][0]["label"], "Use Backplane-eCAD");
         // Running install rows expose a Cancel button that sends kicad.install.cancel.
         assert_eq!(run_row["buttons"][0], btn("Cancel", "kicad-install-stop", "", false));
         let o_stop = act("h", &json!({"rid": 7, "drafts": {"@kinstall": "ask"}}), "kicad-install-stop", "").unwrap();
@@ -2961,6 +3107,15 @@ mod tests {
         assert_eq!((lit(&[], "Always on"), lit(&[ON], "Always on"), lit(&[ON, ("voice.always", "")], "Always on")), (vec!["Off".to_string()], vec!["On".to_string()], vec!["Off".to_string()]));
         assert_eq!((lit(&[], "Auto-send dictation"), lit(&[("voice.auto_send", "off")], "Auto-send dictation"), lit(&[("voice.auto_send", "off"), ("voice.auto_send", "")], "Auto-send dictation")), (vec!["On".to_string()], vec!["Off".to_string()], vec!["On".to_string()]));
         assert_eq!((lit(&[], "Send when I'm done"), lit(&[("voice.eot", "off")], "Send when I'm done"), lit(&[("voice.eot", "off"), ("voice.eot", "")], "Send when I'm done")), (vec!["On".to_string()], vec!["Off".to_string()], vec!["On".to_string()]));
+    }
+    #[test] fn solidcrafts_flatpak_is_shown_with_its_version_or_why_it_is_not_used() {
+        let status = |rt: Value| solidcraft_rows(&State::new(), &json!({}), &json!({"solidcraft.runtime": rt.to_string()})).iter().map(|r| format!("{} | {}", s(r, "label"), s(r, "note"))).collect::<Vec<_>>().join("\n");
+        let offer = json!({"available": true, "window": true, "version": "0.79.0", "size": 1, "from": "x", "folder": "/f"});
+        let bin = "/var/lib/flatpak/app/io.tangencylabs.solidcraft/current/active/files/bin";
+        let ok = status(json!({"gui": format!("{bin}/solidcraft"), "cli": format!("{bin}/solidcraft-cli"), "version": "0.79.0", "source": "flatpak", "offer": offer, "flatpak": {"id": "io.tangencylabs.solidcraft", "installation": "system", "version": "0.79.0", "problem": ""}}));
+        assert!(ok.contains("version 0.79.0 · Flatpak io.tangencylabs.solidcraft (installed system-wide)") && !ok.contains("Install SolidCraft"), "{ok}");
+        let old = status(json!({"gui": "", "cli": "", "version": "", "source": "", "offer": offer, "flatpak": {"id": "io.tangencylabs.solidcraft", "installation": "user", "version": "0.49.1", "problem": "SolidCraft's Flatpak is too old"}}));
+        assert!(old.contains("SolidCraft's Flatpak is too old.") && old.contains("Install SolidCraft") && !old.contains("Not found"), "{old}");
     }
     #[test] fn about_and_bug_url_read_version_from_info_without_global_state() {
         let s = State::new();
@@ -3189,4 +3344,12 @@ mod tests {
             "BENCH present::settings::view: menu={menu_ms:.3} ms, notifications={notif_ms:.3} ms"
         );
     }
+}
+
+#[test]
+fn r96_update_before_first_check() {
+    let look = |checked| update_look(&json!({"state":"idle","checked":checked}).to_string());
+    assert_eq!(look(0).key,"settings.update.unchecked");
+    assert!(look(0).check);
+    assert_eq!(look(1).key,"settings.update.current");
 }

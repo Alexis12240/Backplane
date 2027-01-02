@@ -118,7 +118,10 @@ impl Cad {
     async fn learn(&self) {
         if self.defs.lock().unwrap().is_some() { return }
         let Some(program) = (self.seam.cli)() else { return };
-        let spawn = client::Spawn { program, mode: client::Mode::Headless, allow: vec![], env: self.env() };
+        // Discovery has no project. Give it a dedicated folder, never unrestricted file access.
+        let catalog = self.hub.cfg.home.join("solidcraft").join("catalog");
+        if std::fs::create_dir_all(&catalog).is_err() { return }
+        let spawn = client::Spawn { program, mode: client::Mode::Headless, allow: vec![catalog], env: self.env() };
         let Ok(c) = client::Client::start(&spawn, Duration::from_secs(30)).await else { return };
         if let Ok(tools) = c.tools(Duration::from_secs(30)).await {
             if (self.seam.cli)().as_ref() == Some(&spawn.program) { self.learned(&tools) }
@@ -178,9 +181,9 @@ impl Cad {
         let v = h::wanted(cad, mech, board, false);
         self.wanted.lock().unwrap().insert(key, (Instant::now(), v)); v
     }
-    /// tools/list for one thread: a project with nothing mechanical keeps only the two small entry tools.
-    pub async fn filter(&self, thread: &str, tools: &mut Vec<Value>, most: Duration) {
-        if self.wanted(thread, most).await { super::mcp::always_load(tools, "solidcraft_look"); return }
+    /// tools/list for one thread: a project with nothing mechanical keeps only the two small entry tools. `up_front`: `solidcraft_look` with its whole schema.
+    pub async fn filter(&self, thread: &str, tools: &mut Vec<Value>, most: Duration, up_front: bool) {
+        if self.wanted(thread, most).await { if up_front { super::mcp::always_load(tools, "solidcraft_look") } return }
         tools.retain(|t| { let n = t.get("name").and_then(Value::as_str).unwrap_or(""); !n.starts_with(h::PREFIX) || matches!(n, "solidcraft_call" | "solidcraft_status") });
     }
 
@@ -205,7 +208,14 @@ impl Cad {
         let guard = move |paths: Vec<String>| -> Fut<'static, Result<(), String>> { let (ag, th) = (ag.clone(), th.clone()); Box::pin(async move {
             let Some(ag) = ag.upgrade() else { return Ok(()) };
             let ps: Vec<&str> = paths.iter().map(String::as_str).collect(); ag.files_write_guard(&th, &ps).await }) };
-        if name == "solidcraft_checkpoint" { return s.checkpoint(&self.seam, a, &guard).await }
+        if name == "solidcraft_checkpoint" {
+            let restore = a["action"] == "restore";
+            let _presence = super::mcp::activity::begin(&self.hub, thread, name, a, "", restore).await;
+            let result = s.checkpoint(&self.seam, a, &guard).await;
+            if restore { crate::files::kicad::watch::notify_dir(&self.hub, &root); }
+            return result
+        }
+        let design = a["design"].as_str().unwrap_or("");
         // `design`: the project CAD file this call acts on. Opened first when another is open; never a silent fallback to another file
         let mut targeted = None;
         let a_owned;
@@ -221,7 +231,7 @@ impl Cad {
                 } };
                 let st = s.status_after(&self.seam).await;
                 let open_now = [crate::solidcraft::embed::open_file_of(&r), st["design"].as_str().unwrap_or("").to_string(), st["opened"].as_str().unwrap_or("").to_string()];
-                let live = (self.seam.control)(&r).is_some();
+                let live = s.in_window(&self.seam);
                 let current = if live { open_now[0].clone() } else { open_now.iter().skip(1).find(|p| !p.is_empty()).cloned().unwrap_or_default() };
                 // the tools keep to their own tab: the window showing the file does not mean they are on it
                 // (an import opened again is a second tab: only when they are surely on something else)
@@ -267,7 +277,17 @@ impl Cad {
         };
         if h::HIDDEN.contains(&tool.as_str()) { return (false, json!({"error": format!("{tool} acts on the person's SolidCraft app, not the design: it is not offered here")})) }
         if self.defs.lock().unwrap().is_none() && h::class(&tool, &args) != h::Class::Control { if let Ok(t) = s.tools(&self.seam).await { self.learned(&t) } }
-        mark(s.call(&self.seam, &tool, &args, &guard).await)
+        let editing = matches!(h::class(&tool, &args), h::Class::Edit | h::Class::Write | h::Class::Replace);
+        let current = if design.is_empty() && editing && self.hub.frames.receiver_count() > 0 {
+            s.status(&self.seam).await
+        } else { Value::Null };
+        let file = if design.is_empty() { current["design"].as_str().or_else(|| current["opened"].as_str()).unwrap_or("") } else { design };
+        let _presence = super::mcp::activity::begin(&self.hub, thread, &format!("solidcraft_{tool}"), &args, file, editing).await;
+        let result = s.call(&self.seam, &tool, &args, &guard).await;
+        // Session autosaves a successful edit before returning. An export or
+        // a batch may have touched more than the design it started on.
+        if editing { crate::files::kicad::watch::notify_dir(&self.hub, &root); }
+        mark(result)
     }
 }
 

@@ -1,5 +1,7 @@
 // The uberbot's cat with its name and its colours: setup's last step (onboard.ts) and Create Uberbot in the app draw this one control.
 // The row is the hub's (`cat_row`, native/host/src/present/onboard_uber.rs); the cat is the one the sidebar draws.
+import { closeOutside } from "./backdrop";
+import { isImeEvent, trapDialog } from "./dom";
 import { t, trs } from "./i18n";
 import type { OnboardRow } from "./onboard";
 import { makeCatSprite } from "./sidebar";
@@ -35,7 +37,7 @@ export function catPicker(r: OnboardRow, cb: CatPickerCallbacks, submit: () => v
     inp.spellcheck = false;
     inp.addEventListener("input", () => cb.onFieldChange(field.name, inp.value));
     inp.addEventListener("keydown", (ev) => {
-      if (ev.key !== "Enter" || ev.isComposing) return;
+      if (ev.key !== "Enter" || isImeEvent(ev)) return;
       ev.preventDefault();
       submit();
     });
@@ -100,7 +102,8 @@ export function openUberbotDialog(root: HTMLElement, presets: OnboardRow["preset
   const go = el("button", "bp-ob-btn is-primary", trs("Create"));
   cancel.type = go.type = "button";
   go.setAttribute("data-testid", "uberbot-create");
-  const close = (): void => back.remove();
+  let releaseTrap: (() => void) | null = null;
+  const close = (): void => { releaseTrap?.(); releaseTrap = null; back.remove(); };
   const send = (): void => {
     if (go.disabled) return;
     go.disabled = true;
@@ -123,8 +126,7 @@ export function openUberbotDialog(root: HTMLElement, presets: OnboardRow["preset
   back.append(box);
   cancel.addEventListener("click", close);
   go.addEventListener("click", send);
-  back.addEventListener("click", (ev) => { if (ev.target === back) close(); });
-  back.addEventListener("keydown", (ev) => { if (ev.key === "Escape") { ev.stopPropagation(); close(); } });
+  closeOutside(back, close);
   root.append(back);
-  pick.querySelector("input")?.focus();
+  releaseTrap = trapDialog(box, { initialFocus: pick.querySelector("input"), onEscape: close, keepTextFocus: true });
 }

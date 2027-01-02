@@ -3,6 +3,8 @@
 // All dynamic text uses textContent (never innerHTML).
 
 import type { ViewerHostApi } from "../app";
+import { isImeEvent } from "../dom";
+import { t } from "../i18n";
 
 export interface PaneHandle {
   destroy(): void;
@@ -39,6 +41,12 @@ interface ReviewTask {
 }
 
 type ReviewTab = "checks" | "bom" | "comments" | "release";
+
+/** How long the Checks page waits for its answer: KiCad's checks take over a minute on a large board. Every other request keeps ws.ts's limit. */
+export const CHECKS_WAIT = 180_000;
+/** The checks under way, by thread, over this page's one connection. The hub runs them one after the other there, so the page opened again asks
+ *  when they have ended: openings nobody looks at any more do not queue up in front of it. */
+const checksUnderWay = new Map<string, Promise<void>>();
 
 /** A release already made, as `review.page {page: "release"}` gives it: its folder from the thread's, and its manifest. */
 export interface ReleaseMade {
@@ -133,7 +141,7 @@ export function mountReviewPane(
   const list = el("div");
   list.style.display = "contents";
   input.addEventListener("keydown", (ev) => {
-    if (ev.key !== "Escape" || ev.isComposing) return;
+    if (ev.key !== "Escape" || isImeEvent(ev)) return;
     ev.stopPropagation();
     ev.preventDefault();
     input.value = "";
@@ -264,7 +272,8 @@ export function mountReviewPane(
   async function load(): Promise<void> {
     const request = ++generation;
     const target = tab === "comments" ? list : body;
-    target.replaceChildren(el("div", "bp-pane-empty", "Loading…"));
+    const checks = tab === "checks";
+    target.replaceChildren(el("div", "bp-pane-empty", checks ? t("gpui.mgmt.checks.reading", "Running the checks…") : "Loading…"));
     try {
       if (tab === "comments") {
         const res = await api.hub.rpc<{ comments?: ReviewComment[] }>("review.list", { thread: threadId });
@@ -284,7 +293,17 @@ export function mountReviewPane(
         return;
       }
 
-      const res = await api.hub.rpc<{ report?: ReviewReport }>("review.page", { thread: threadId, page: tab });
+      const before = checks ? checksUnderWay.get(threadId) : undefined;
+      if (before) {
+        await before;
+        if (!alive || request !== generation) return;
+      }
+      const asked = api.hub.rpc<{ report?: ReviewReport }>("review.page", { thread: threadId, page: tab }, checks ? CHECKS_WAIT : undefined);
+      if (checks) {
+        const over = asked.then(() => {}, () => {}).then(() => { if (checksUnderWay.get(threadId) === over) checksUnderWay.delete(threadId); });
+        checksUnderWay.set(threadId, over);
+      }
+      const res = await asked;
       if (!alive || request !== generation) return;
       const rep = res?.report || {};
       body.replaceChildren();
@@ -304,8 +323,14 @@ export function mountReviewPane(
           chk.type = "checkbox";
           chk.checked = !!(task.done ?? task.checked);
           const taskIndex = typeof task.index === "number" ? task.index : idx;
+          chk.dataset.taskIndex = String(taskIndex);
           chk.addEventListener("change", () => {
-            void api.hub.rpc("review.tick", { thread: threadId, index: taskIndex }).then(() => void load(), () => {});
+            const now = chk.checked;
+            void api.hub.rpc("review.tick", { thread: threadId, index: taskIndex, done: now }).then(() => void load(), (e) => {
+              if (chk.checked === now) chk.checked = !now; // the hub does not have it
+              list.querySelector(".bp-review-err")?.remove();
+              list.append(el("div", "bp-review-err", e instanceof Error ? e.message : String(e)));
+            });
           });
           row.append(chk, el("span", undefined, task.text || task.label || `Item ${idx + 1}`));
           list.append(row);
@@ -327,10 +352,27 @@ export function mountReviewPane(
     }
   }
 
+  const unsubReview = tab === "checks" && typeof api.hub.onFrame === "function"
+    ? api.hub.onFrame((frame) => {
+      if (!alive || frame.t !== "d" || frame.k !== "review" || frame.thread !== threadId || !Array.isArray(frame.tasks)) return;
+      const tasks = frame.tasks as Array<{ done?: boolean; checked?: boolean; index?: number }>;
+      const boxes = body.querySelectorAll<HTMLInputElement>(".bp-review-tasks input[type='checkbox']");
+      if (boxes.length === tasks.length) {
+        boxes.forEach((box, idx) => {
+          const t = tasks[idx];
+          if (t) box.checked = !!(t.done ?? t.checked);
+        });
+      } else {
+        void load();
+      }
+    })
+    : undefined;
+
   void load();
   return {
     destroy() {
       alive = false;
+      unsubReview?.();
     },
   };
 }

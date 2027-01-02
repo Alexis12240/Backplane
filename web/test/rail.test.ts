@@ -4,12 +4,14 @@ const {
   buildProjectRailParams,
   frameAffectsRail,
   infoAffectsRail,
+  stepAffectsRail,
   isToolsOnlyRail,
   pickOffscreenBadge,
   projectRailNeedsEnsure,
   railBadgeSpec,
   railLayoutEntry,
   railOwnerActive,
+  railShows,
   resolveRailTarget,
   visibleRailEntries,
 } = await import("../src/rail");
@@ -39,6 +41,20 @@ describe("web viewer rail filtering", () => {
       "terminal",
     ]);
     expect(railLayoutEntry(codeRepo)?.why).toBe("Split needs a board and a schematic");
+  });
+
+  test("a design step asks for the page list only when it can show a page that is not there", () => {
+    const step = (...f: string[]) => ({ kind: "step", text: JSON.stringify({ e: "", c: "1", p: "", f, w: "" }) });
+    const item = (id: string, state: "on" | "off" | "disabled" = "off", fold = false) => ({ id, label: id, icon: "", state, fold });
+    const none = [item("files"), item("board", "disabled"), item("schematic", "off", true)];
+    const both = [item("files"), item("board"), item("schematic", "on")];
+    expect(stepAffectsRail(step("A\tboard.kicad_pcb"), none)).toBe(true);
+    expect(stepAffectsRail(step("A\tsheets/power.kicad_sch"), none)).toBe(true);
+    expect(stepAffectsRail(step("M\tboard.kicad_pcb", "A\tpower.kicad_sch"), both)).toBe(false);
+    expect(stepAffectsRail(step("D\tboard.kicad_pcb"), both)).toBe(true);
+    expect(stepAffectsRail(step("A\tlib.kicad_sym", "M\tproject.kicad_pro"), none)).toBe(false);
+    expect(stepAffectsRail({ kind: "step", text: "not a record" }, none)).toBe(false);
+    expect(stepAffectsRail({ kind: "tool", text: step("A\tboard.kicad_pcb").text }, none)).toBe(false);
   });
 
   test("infoAffectsRail and frameAffectsRail trigger live rail refresh on kicad.checks, rail.diff, browser.tabs, and terminal lifecycle without reload", () => {
@@ -102,4 +118,19 @@ describe("web viewer rail filtering", () => {
 test("Web Split remains available for a standalone PCB", () => {
   expect(pageHasBacking("split", {board:true, schematic:false})).toBe(true);
   expect(pageHasBacking("split", {board:false, schematic:true})).toBe(false);
+});
+
+test("the files of a project of several boards stay open, and System goes back from them", () => {
+  const has = { board: false, schematic: false, mech: false, gerbers: false, system: true };
+  for (const page of ["board", "schematic", "3d", "mech"]) {
+    expect(pageHasBacking(page, has)).toBe(true);
+    expect(pageHasBacking(page, { ...has, system: false })).toBe(false);
+  }
+  expect(pageHasBacking("gerbers", has)).toBe(false);
+  const on = (page: string) => ({ page: () => page });
+  expect(railShows(on("system"), "system", "system")).toBe(true);
+  expect(railShows(on("mech"), "system", "system")).toBe(false);
+  expect(railShows(on(""), "system", "system"), "still loading").toBe(true);
+  expect(railShows(on("mech"), "mech", "mech")).toBe(true);
+  expect(railShows(on("board"), "board", "system")).toBe(false);
 });

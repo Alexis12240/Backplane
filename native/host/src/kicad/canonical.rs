@@ -128,7 +128,7 @@ pub fn is_design(rel: &str) -> bool {
         || name.ends_with(".fab.json") || name.ends_with(".backplane.json") && name != ".backplane.json"
         || dirs.iter().any(|d| *d == "mech" || *d == "mfg" || d.ends_with(".pretty") || d.ends_with(".3dshapes"))
 }
-const DESIGN_EXT: &[&str] = &[".kicad_pcb", ".kicad_sch", ".kicad_pro", ".kicad_prl", ".kicad_sym", ".kicad_mod", ".kicad_dru", ".kicad_wks", ".step", ".stp", ".stpx", ".stpz", ".stepz", ".step.gz", ".stp.gz", ".osd", ".sc", ".solidcraft", ".iges", ".igs", ".stl", ".3mf", ".obj", ".glb", ".wrl", ".fcstd",
+const DESIGN_EXT: &[&str] = &[".kicad_pcb", ".kicad_sch", ".kicad_pro", ".kicad_prl", ".kicad_sym", ".kicad_mod", ".kicad_dru", ".kicad_wks", ".kicad_mbsch", ".kicad_mbasm", ".step", ".stp", ".stpx", ".stpz", ".stepz", ".step.gz", ".stp.gz", ".osd", ".sc", ".solidcraft", ".iges", ".igs", ".stl", ".3mf", ".obj", ".glb", ".wrl", ".fcstd",
     ".prjpcb", ".pcbdoc", ".schdoc", ".schlib", ".pcblib", ".intlib", ".outjob", ".prjpcbstructure"]; // Altium's project, documents and libraries
 fn is_scratch(low: &str) -> bool { (low.starts_with("history/") || low.contains("/history/")) && (low.ends_with(".zip") || low.contains(".schdoc") || low.contains(".pcbdoc") || low.contains(".prjpcb")) || low.contains("__previews/") || low.ends_with(".schdocpreview") || low.ends_with(".pcbdocpreview") || low.contains("-backups/") || low.ends_with(".lck") || low.ends_with("fp-info-cache") || low.contains("_autosave-") || low.contains("/.backplane/") || low.starts_with(".backplane/") }
 /// The documents one writer at a time holds: boards and schematics.
@@ -528,7 +528,7 @@ pub async fn describe(top: &str, base: &str, files: &[String]) -> Described {
     if read.is_empty() || bytes > SUMMARY_MAX_BYTES { return compose(plain) }
     let mut texts = vec![];
     for (f, sch, in_base) in read {
-        let Ok(now) = std::fs::read(std::path::Path::new(top).join(&f)) else { return compose(plain) };
+        let Ok(now) = crate::plat::read_file(std::path::Path::new(top).join(&f)) else { return compose(plain) };
         let was = if in_base { match git::show(&gd, &format!("{base}:{f}")).await { Some(x) => Some(x), None => return compose(plain) } } else { None };
         let name = f.rsplit('/').next().unwrap_or(&f).to_string(); texts.push((f, name, sch, was, now));
     }
@@ -654,7 +654,22 @@ pub async fn commit_design(root: &str, body: &str, skip: &[String], push: bool, 
         if !untracked.is_empty() {
             let r = git::run_env_in(&top, &["--literal-pathspecs", "add", "-N", "--pathspec-from-file=-", "--pathspec-file-nul"], &[], &untracked_nul).await;
             if r.code != 0 {
-                if filter_existing_untracked(&top, &mut untracked, &mut files)? > 0 {
+                let mut dropped = filter_existing_untracked(&top, &mut untracked, &mut files)?;
+                // Also drop any untracked design path that now matches `.gitignore` / `.git/info/exclude`
+                // so newly ignored scratch folders never abort the entire design commit.
+                if !untracked.is_empty() {
+                    let ci = git::run_env_in(&top, &["check-ignore", "-z", "--stdin"], &[], &nul_paths(&untracked)).await;
+                    if ci.code == 0 {
+                        let ignored: std::collections::HashSet<&str> = ci.out.split('\0').filter(|p| !p.is_empty()).collect();
+                        if !ignored.is_empty() {
+                            let before = untracked.len();
+                            untracked.retain(|p| !ignored.contains(p.as_str()));
+                            files.retain(|p| !ignored.contains(p.as_str()));
+                            dropped += before - untracked.len();
+                        }
+                    }
+                }
+                if dropped > 0 {
                     if files.is_empty() { return Ok(Recorded::default()) }
                     all_nul = nul_paths(&files);
                     untracked_nul = nul_paths(&untracked);
@@ -883,6 +898,10 @@ mod tests {
         (r, main.clone(), format!("{main}/.backplane/worktrees/lane"))
     }
 
+    #[test] fn multi_board_files_stay_with_their_boards_in_the_main_checkout() {
+        for f in ["system.kicad_mbsch", "sys/stack.kicad_mbasm", "Sys/Stack.KICAD_MBASM"] { assert!(is_design(f), "{f}"); assert_eq!(crate::files::mirrorlist::rank(f), 0, "{f}") }
+        for f in ["_autosave-system.kicad_mbsch", "notes.mbsch"] { assert!(!is_design(f), "{f}") }
+    }
     #[test] fn subfolder_boards_project_is_canonical_from_the_worktree() {
         let (_r, main, wt) = fixture("sub");
         let f = for_cwd(&wt); use crate::plat::tmp::sl;

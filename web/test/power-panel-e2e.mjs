@@ -94,7 +94,7 @@ try {
       step('the hub worked the rows out', { rows: rows.map(r => ({ net: r.net, status: r.status, drop_mv: r.drop_mv, loss_w: r.loss_w, load: r.load, reason: r.reason })) });
 
       await withBrowser(tls, async (context, origin) => {
-        for (const [file, type] of [['app.js', 'application/javascript'], ['mgmt.js', 'application/javascript'], ['viewer-pane.js', 'application/javascript'], ['solid3d.js', 'application/javascript'], ['trace3d.js', 'application/javascript'], ['mesh-worker.js', 'application/javascript'], ['style.css', 'text/css']]) {
+        for (const [file, type] of [['app.js', 'application/javascript'], ['mgmt.js', 'application/javascript'], ['mgmt-power.js', 'application/javascript'], ['board-maps.js', 'application/javascript'], ['viewer-pane.js', 'application/javascript'], ['solid3d.js', 'application/javascript'], ['trace3d.js', 'application/javascript'], ['mesh-worker.js', 'application/javascript'], ['style.css', 'text/css']]) {
           const body = await fs.readFile(new URL('assets/' + file, DIST));
           await context.route(u => new URL(u).pathname === '/assets/' + file, r => r.fulfill({ status: 200, contentType: type, body }));
         }

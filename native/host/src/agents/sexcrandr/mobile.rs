@@ -16,6 +16,8 @@ struct Job {
     client: u64,
     thread: String,
     state: Mutex<Value>,
+    /// Of the scene it draws, once prepared: a viewer that cancels then has seen this save of the board.
+    revision: Mutex<String>,
     cancel: tokio::sync::Notify,
 }
 
@@ -24,7 +26,10 @@ impl Job {
         self.home == home && self.client == client && self.thread == thread
     }
     fn progress(&self, phase: &str, step: u32, total: u32) {
-        *self.state.lock().unwrap() = json!({"phase": phase, "step": step, "total": total});
+        let mut state = json!({"phase": phase, "step": step, "total": total});
+        let revision = self.revision.lock().unwrap();
+        if !revision.is_empty() { state["revision"] = json!(*revision); }
+        *self.state.lock().unwrap() = state;
     }
 }
 
@@ -108,7 +113,8 @@ pub(crate) async fn call(hub: &Arc<Hub>, client: u64, p: &Value) -> Result<Value
             .context("Unknown capture")?;
         if action == "cancel" {
             job.cancel.notify_one();
-            return Ok(json!({"phase":"cancelled"}));
+            let revision = job.revision.lock().unwrap().clone();
+            return Ok(if revision.is_empty() { json!({"phase":"cancelled"}) } else { json!({"phase":"cancelled","revision":revision}) });
         }
         let status = job.state.lock().unwrap().clone();
         return Ok(status);
@@ -121,8 +127,11 @@ pub(crate) async fn call(hub: &Arc<Hub>, client: u64, p: &Value) -> Result<Value
         return check_revision(home, &root, p["pcb"].as_str(), expected).await;
     }
     ensure!(matches!(action, "status" | "start"), "Unknown action");
-    let Some(inst) = runtime::probe(home).filter(|i| i.is_wgpu && i.prep_cli.is_some()) else {
-        return Ok(json!({"phase":"unavailable"}));
+    let found = runtime::probe(home);
+    // `absent`: the program is not part of this installation, so there is nothing to start and nothing that failed.
+    let absent = found.is_none();
+    let Some(inst) = found.filter(|i| i.is_wgpu && i.prep_cli.is_some()) else {
+        return Ok(json!({"phase":"unavailable","absent":absent}));
     };
     let root = crate::files::root_of(hub, thread)
         .await
@@ -130,6 +139,10 @@ pub(crate) async fn call(hub: &Arc<Hub>, client: u64, p: &Value) -> Result<Value
     let pcb = p["pcb"].as_str().unwrap_or("");
     if pcb.is_empty() || resolve_pcb(&root, Some(pcb)).is_err() {
         return Ok(json!({"phase":"board"}));
+    }
+    // A viewer that only offers the choice of renderer: whether there is one, without starting Python or KiCad to see if they work.
+    if action == "status" && p["quick"] == true {
+        return Ok(json!({"phase":"ready"}));
     }
     let hdris = environments(&inst);
     if action == "status" {
@@ -153,6 +166,7 @@ pub(crate) async fn call(hub: &Arc<Hub>, client: u64, p: &Value) -> Result<Value
         client,
         thread: thread.to_owned(),
         state: Mutex::new(json!({"phase":"prepare"})),
+        revision: Default::default(),
         cancel: Default::default(),
     });
     {
@@ -174,6 +188,7 @@ pub(crate) async fn call(hub: &Arc<Hub>, client: u64, p: &Value) -> Result<Value
         let capture = Capture {
             path: &path,
             progress: &update,
+            prepared: &|revision| *job.revision.lock().unwrap() = revision.to_owned(),
         };
         let result = tokio::select! {
             _ = job.cancel.notified() => None,
@@ -181,6 +196,7 @@ pub(crate) async fn call(hub: &Arc<Hub>, client: u64, p: &Value) -> Result<Value
         };
         drop(permit);
         drop(hub);
+        let made = result.is_some();
         if let Some(result) = result {
             let state = match result {
                 Ok(meta) => {
@@ -205,12 +221,16 @@ pub(crate) async fn call(hub: &Arc<Hub>, client: u64, p: &Value) -> Result<Value
                 }
             };
             *job.state.lock().unwrap() = state;
-            tokio::select! {
-                _ = job.cancel.notified() => (),
-                _ = tokio::time::sleep(Duration::from_secs(180)) => (),
-            }
+        }
+        // A picture's file outlives its job: the next render ends that, and when it is cancelled this picture is back and may be saved.
+        let kept = tokio::time::sleep(if made { Duration::from_secs(180) } else { Duration::ZERO });
+        tokio::pin!(kept);
+        tokio::select! {
+            _ = job.cancel.notified(), if made => (),
+            _ = &mut kept => (),
         }
         JOBS.lock().unwrap().remove(&id);
+        kept.await;
         let _ = tokio::fs::remove_file(path).await;
     });
     Ok(reply)
@@ -307,6 +327,7 @@ mod tests {
             thread: "t".into(),
             state: Default::default(),
             cancel: Default::default(),
+            revision: Default::default(),
         };
         assert!(j.owns(Path::new("a"), 1, "t"));
         assert!(!j.owns(Path::new("b"), 1, "t"));

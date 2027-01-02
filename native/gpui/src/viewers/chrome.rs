@@ -11,6 +11,11 @@ pub enum Act { Back, Forward, Reload, NewTab, Select(String), Close(String), Foc
 pub struct NavIn<'a> { pub light: bool, /** what the field shows: the address being typed while it has the focus, else the page's */ pub value: String,
     pub focused: bool, /** the person drives the page, not the agent */ pub taken: bool, pub have: bool, pub loading: bool, pub can_back: bool, pub can_forward: bool, pub bar_focus: &'a FocusHandle }
 
+/// Keep the whole search in one query parameter, including plus signs and fragments.
+pub fn search_url(query: &str) -> String {
+    format!("https://www.google.com/search?q={}", super::downloads::pct(query))
+}
+
 /// The label of a tab: its title, else the address without its scheme, else "New tab".
 pub fn tab_label(title: &str, url: &str) -> String {
     let t = title.trim(); if !t.is_empty() { return crate::streamer::shown(t).chars().take(24).collect() }
@@ -108,13 +113,13 @@ pub fn render<T: 'static>(tools: &Entity<super::browser_tools::BrowserTools>, ow
 pub fn tab_strip<T: 'static>(light: bool, tabs: &[TabView], cx: &mut Context<T>, on: fn(&mut T, Act, &mut Window, &mut Context<T>)) -> AnyElement {
     let c = |n: &str| theme::color(light, n);
     let mut strip = div().id("br-tab-strip").min_w_0().flex_1().overflow_x_scroll().h(crate::scale::tpx(28.)).flex().flex_row().items_end().bg(c("panel")).border_b_1().border_color(c("line")).text_size(crate::scale::tpx(12.)).px_1().gap_px();
-    for (n, t) in tabs.iter().enumerate() {
+    for t in tabs {
         let (sel, close, active) = (t.id.clone(), t.id.clone(), t.active);
         strip = strip.child(div().h(crate::scale::tpx(28.)).min_w(px(96.)).max_w(px(200.)).flex().flex_row().items_center().gap_1().pl_3().pr_1()
             .border_1().border_b_0().border_color(c(if active { "line" } else { "panel" })).bg(c(if active { "bg" } else { "panel" })).text_color(c(if active { "text" } else { "dim" }))
-            .child(div().id(("btab", n)).flex_1().h_full().flex().items_center().min_w_0().cursor_pointer().overflow_hidden().whitespace_nowrap().text_ellipsis().tooltip(crate::keys::tip(&t.title, "", light)).child(tab_label(&t.title, &t.url))
+            .child(div().id(SharedString::from(format!("btab-{}", t.id))).flex_1().h_full().flex().items_center().min_w_0().cursor_pointer().overflow_hidden().whitespace_nowrap().text_ellipsis().tooltip(crate::keys::tip(&t.title, "", light)).child(tab_label(&t.title, &t.url))
                 .on_click(cx.listener(move |this, _, w, cx| on(this, Act::Select(sel.clone()), w, cx))))
-            .child(div().id(("btabx", n)).tooltip(crate::keys::tip(&crate::i18n::trs("Close"), "", light)).w(px(20.)).h(px(20.)).flex().items_center().justify_center().cursor_pointer().hover(|s| s.bg(c("raise"))).child(art::icon("x", 12., c("dim")))
+            .child(div().id(SharedString::from(format!("btabx-{}", t.id))).tooltip(crate::keys::tip(&crate::i18n::trs("Close"), "", light)).w(px(20.)).h(px(20.)).flex().items_center().justify_center().cursor_pointer().hover(|s| s.bg(c("raise"))).child(art::icon("x", 12., c("dim")))
                 .on_click(cx.listener(move |this, _, w, cx| on(this, Act::Close(close.clone()), w, cx)))));
     }
     div().flex().items_center().flex_none().bg(c("panel")).child(strip).child(div().id("br-new").flex_none().tooltip(crate::keys::tip(&crate::i18n::trs("New tab"), "", light)).w(px(28.)).h(px(28.)).flex().items_center().justify_center().cursor_pointer().hover(|s| s.bg(c("raise"))).child(art::icon("plus", 14., c("text")))
@@ -224,6 +229,9 @@ fn address<T: 'static>(i: &NavIn, cx: &Context<T>, on: fn(&mut T, Act, &mut Wind
 
 #[cfg(test)]
 mod tests {
+    #[test] fn address_search_keeps_every_word() {
+        assert_eq!(super::search_url("C++ & C#"), "https://www.google.com/search?q=C%2B%2B%20%26%20C%23");
+    }
     
     #[test] fn address_keeps_http_and_separates_authority_from_path() {
         use super::display_address;

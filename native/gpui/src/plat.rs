@@ -29,23 +29,28 @@ pub fn local_now() -> (i32, i32, i32, i32, i32, i32) {
     let tm = unsafe { let mut tm: libc::tm = std::mem::zeroed(); libc::localtime_r(&secs, &mut tm); tm };
     (tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec)
 }
-/// Local (hour 0-23, minute 0-59) for a unix timestamp in milliseconds.
+/// Local (year, month 1-12, day 1-31, hour 0-23, minute 0-59) for a unix timestamp in milliseconds.
 #[cfg(unix)]
-pub fn local_hm(ms: i64) -> (u32, u32) {
+pub fn local_ymdhm(ms: i64) -> (i32, u32, u32, u32, u32) {
     let secs = ms.div_euclid(1000) as libc::time_t;
     // SAFETY: both pointers are to live locals; localtime_r writes only to `tm`.
     let tm = unsafe { let mut tm: libc::tm = std::mem::zeroed(); libc::localtime_r(&secs, &mut tm); tm };
-    (tm.tm_hour.clamp(0, 23) as u32, tm.tm_min.clamp(0, 59) as u32)
+    (tm.tm_year + 1900, (tm.tm_mon + 1).clamp(1, 12) as u32, tm.tm_mday.clamp(1, 31) as u32, tm.tm_hour.clamp(0, 23) as u32, tm.tm_min.clamp(0, 59) as u32)
+}
+/// Local (hour 0-23, minute 0-59) for a unix timestamp in milliseconds.
+#[cfg(unix)]
+pub fn local_hm(ms: i64) -> (u32, u32) {
+    let (_, _, _, h, m) = local_ymdhm(ms);
+    (h, m)
 }
 #[cfg(windows)]
 pub fn local_now() -> (i32, i32, i32, i32, i32, i32) {
     let t = unsafe { let mut t = std::mem::zeroed(); windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t); t };
     (t.wYear as i32, t.wMonth as i32, t.wDay as i32, t.wHour as i32, t.wMinute as i32, t.wSecond as i32)
 }
-/// Local (hour 0-23, minute 0-59) for a unix timestamp in milliseconds.
+/// Local (year, month 1-12, day 1-31, hour 0-23, minute 0-59) for a unix timestamp in milliseconds.
 #[cfg(windows)]
-pub fn local_hm(ms: i64) -> (u32, u32) {
-    // Derive the current local UTC offset from GetLocalTime vs GetSystemTime (both in Win32_System_SystemInformation).
+pub fn local_ymdhm(ms: i64) -> (i32, u32, u32, u32, u32) {
     let (lt, ut) = unsafe {
         let mut lt = std::mem::zeroed();
         let mut ut = std::mem::zeroed();
@@ -55,8 +60,26 @@ pub fn local_hm(ms: i64) -> (u32, u32) {
     };
     let mut off_min = (lt.wHour as i64 * 60 + lt.wMinute as i64) - (ut.wHour as i64 * 60 + ut.wMinute as i64);
     if off_min > 720 { off_min -= 1440; } else if off_min < -720 { off_min += 1440; }
-    let mins = (ms.div_euclid(60_000) + off_min).rem_euclid(1440);
-    ((mins / 60) as u32, (mins % 60) as u32)
+    let local_secs = ms.div_euclid(1000) + off_min * 60;
+    let days = local_secs.div_euclid(86_400);
+    let rem = local_secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = (if m <= 2 { y + 1 } else { y }) as i32;
+    (y, m, d, (rem / 3_600) as u32, ((rem % 3_600) / 60) as u32)
+}
+/// Local (hour 0-23, minute 0-59) for a unix timestamp in milliseconds.
+#[cfg(windows)]
+pub fn local_hm(ms: i64) -> (u32, u32) {
+    let (_, _, _, h, m) = local_ymdhm(ms);
+    (h, m)
 }
 
 /// A folder only this user may enter (0700). Windows: the user's profile folders are already private.
@@ -142,11 +165,104 @@ pub fn config_base() -> Option<std::path::PathBuf> {
     #[cfg(windows)] let x = x.or_else(|| std::env::var_os("APPDATA").filter(|p| !p.is_empty()).map(std::path::PathBuf::from));
     x.or_else(|| user_home().map(|h| h.join(".config")))
 }
-/// Where caches live: $XDG_CACHE_HOME, else ~/.cache (Windows: %LOCALAPPDATA%).
+/// Where caches live: `$XDG_CACHE_HOME`, else `~/.cache` (Windows: `%LOCALAPPDATA%`).
+#[cfg_attr(windows, allow(dead_code))]
 pub fn cache_base() -> Option<std::path::PathBuf> {
     let x = std::env::var_os("XDG_CACHE_HOME").map(std::path::PathBuf::from);
-    #[cfg(windows)] let x = x.or_else(|| std::env::var_os("LOCALAPPDATA").filter(|p| !p.is_empty()).map(std::path::PathBuf::from));
+    #[cfg(windows)] let x = x.filter(|p| bp_plat::plat::dirs::clean_win_dir(&p.to_string_lossy()).is_some())
+        .or_else(|| std::env::var_os("LOCALAPPDATA").filter(|p| !p.is_empty()).map(std::path::PathBuf::from));
     x.or_else(|| user_home().map(|h| h.join(".cache")))
+}
+
+/// Prefix of the active guarded install when this binary runs from `<prefix>/builds/<tag>/`, else None.
+pub(crate) fn guarded_prefix() -> Option<String> {
+    if cfg!(test) { return None }
+    std::env::current_exe()
+        .ok()
+        .and_then(|me| crate::launch::guarded_install(&me))
+        .map(|(_, p)| p.to_string_lossy().into_owned())
+}
+
+#[cfg(windows)]
+fn process_builds() -> Option<String> {
+    if cfg!(test) { return None }
+    /* i18n-ok: env name */ guarded_prefix().or_else(|| bp_plat::plat::dirs::process_env("BACKPLANE_BUILDS"))
+}
+
+/// Default Windows install prefix: `BACKPLANE_PREFIX`, else `%LOCALAPPDATA%\Backplane`.
+#[cfg(any(windows, test))]
+pub fn win_prefix_in(env: bp_plat::plat::dirs::Env) -> Option<std::path::PathBuf> {
+    bp_plat::plat::dirs::win_prefix_in(env).map(std::path::PathBuf::from)
+}
+
+/// Windows install/runtime root for this client: `BACKPLANE_PREFIX`, else the active guarded install's prefix
+/// (from `--install DIR`), else `%LOCALAPPDATA%\Backplane`.
+#[cfg(any(windows, test))]
+pub fn win_local_root_in(env: bp_plat::plat::dirs::Env, guarded: Option<&str>) -> Option<std::path::PathBuf> {
+    bp_plat::plat::dirs::win_local_root_in(env, guarded).map(std::path::PathBuf::from)
+}
+#[cfg(windows)]
+pub fn win_local_root() -> Option<std::path::PathBuf> {
+    if cfg!(test) { return None }
+    win_local_root_in(&bp_plat::plat::dirs::process_env, process_builds().as_deref())
+}
+
+/// Backplane's own cache/profile root (`<cache>/backplane` on Linux/macOS; on Windows `$XDG_CACHE_HOME\backplane`,
+/// else `BACKPLANE_PREFIX`, else active guarded install prefix, else `%LOCALAPPDATA%\Backplane`).
+#[cfg(any(windows, test))]
+pub fn backplane_cache_dir_in(
+    os: bp_plat::plat::dirs::Os,
+    env: bp_plat::plat::dirs::Env,
+    guarded: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    if os == bp_plat::plat::dirs::Os::Windows {
+        return bp_plat::plat::dirs::win_cache_root_in(env, guarded).map(std::path::PathBuf::from);
+    }
+    /* i18n-ok: env name */ env("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        /* i18n-ok: env name */ .or_else(|| env("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
+        .map(|d| d.join("backplane"))
+}
+pub fn backplane_cache_dir() -> Option<std::path::PathBuf> {
+    #[cfg(all(windows, test))] {
+        return Some(crate::tmp::base().join("backplane"));
+    }
+    #[cfg(all(windows, not(test)))] {
+        return backplane_cache_dir_in(bp_plat::plat::dirs::Os::Windows, &bp_plat::plat::dirs::process_env, process_builds().as_deref());
+    }
+    #[cfg(not(windows))] {
+        cache_base().map(|d| d.join("backplane"))
+    }
+}
+
+/// CEF profile directory (cookies, storage): `BACKPLANE_CEF_PROFILE` when set, else on Windows
+/// `<backplane_cache_dir>\cef-gpui-profile`, else `~/.cache/backplane/cef-gpui-profile`.
+#[cfg(test)]
+pub fn cef_profile_dir_in(
+    os: bp_plat::plat::dirs::Os,
+    env: bp_plat::plat::dirs::Env,
+    guarded: Option<&str>,
+) -> std::path::PathBuf {
+    /* i18n-ok: env name */ if let Some(p) = env("BACKPLANE_CEF_PROFILE") { return std::path::PathBuf::from(p) }
+    if os == bp_plat::plat::dirs::Os::Windows {
+        if let Some(c) = bp_plat::plat::dirs::win_cache_root_in(env, guarded) {
+            return std::path::PathBuf::from(c).join("cef-gpui-profile");
+        }
+    }
+    let home = if os == bp_plat::plat::dirs::Os::Windows {
+        bp_plat::plat::dirs::home_in(os, env).map(std::path::PathBuf::from).unwrap_or_default()
+    } else {
+        /* i18n-ok: env name */ env("HOME").map(std::path::PathBuf::from).unwrap_or_default()
+    };
+    home.join(".cache").join("backplane").join("cef-gpui-profile")
+}
+#[cfg(feature = "cef")]
+pub fn cef_profile_dir() -> std::path::PathBuf {
+    if let Some(p) = std::env::var_os("BACKPLANE_CEF_PROFILE").filter(|p| !p.is_empty()) { return std::path::PathBuf::from(p) }
+    #[cfg(windows)] {
+        if let Some(c) = backplane_cache_dir() { return c.join("cef-gpui-profile") }
+    }
+    user_home().unwrap_or_default().join(".cache").join("backplane").join("cef-gpui-profile")
 }
 
 /// Why this window cannot open on Linux's displays, when it cannot: it draws through X11 only (gpui's `x11` feature), so a Wayland session without Xwayland
@@ -165,6 +281,36 @@ mod display_tests {
         assert_eq!(super::display_problem(Some(":0"), Some("wayland-1")), None);
         assert!(super::display_problem(None, Some("wayland-1")).unwrap().contains("Xwayland"));
         assert!(super::display_problem(Some(""), None).unwrap().contains("No display"));
+    }
+
+    #[test] fn windows_prefix_cache_and_cef_profile_honor_backplane_prefix() {
+        use bp_plat::plat::dirs::Os;
+        use std::path::PathBuf;
+        let env = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| {
+            pairs.iter().find(|p| p.0 == k).map(|p| p.1.to_string()).filter(|v| !v.is_empty())
+        };
+        let default_win = env(&[("LOCALAPPDATA", r"C:\Users\Ann\AppData\Local"), ("USERPROFILE", r"C:\Users\Ann")]);
+        let with_pfx = env(&[("LOCALAPPDATA", r"C:\Users\Ann\AppData\Local"), ("BACKPLANE_PREFIX", r"D:\Backplane")]);
+        let with_xdg = env(&[("LOCALAPPDATA", r"C:\Users\Ann\AppData\Local"), ("BACKPLANE_PREFIX", r"D:\Backplane"), ("XDG_CACHE_HOME", r"E:\Cache")]);
+        let with_cef = env(&[("LOCALAPPDATA", r"C:\Users\Ann\AppData\Local"), ("BACKPLANE_PREFIX", r"D:\Backplane"), ("BACKPLANE_CEF_PROFILE", r"F:\CefProf")]);
+
+        assert_eq!(super::win_prefix_in(&default_win), Some(PathBuf::from(r"C:\Users\Ann\AppData\Local\Backplane")));
+        assert_eq!(super::win_prefix_in(&with_pfx), Some(PathBuf::from(r"D:\Backplane")));
+        assert_eq!(super::win_local_root_in(&default_win, Some(r"E:\Guarded")), Some(PathBuf::from(r"E:\Guarded")));
+        assert_eq!(super::win_local_root_in(&with_pfx, Some(r"E:\Guarded")), Some(PathBuf::from(r"D:\Backplane")));
+
+        assert_eq!(super::backplane_cache_dir_in(Os::Windows, &default_win, None), Some(PathBuf::from(r"C:\Users\Ann\AppData\Local\Backplane")));
+        assert_eq!(super::backplane_cache_dir_in(Os::Windows, &default_win, Some(r"E:\Guarded")), Some(PathBuf::from(r"E:\Guarded")));
+        assert_eq!(super::backplane_cache_dir_in(Os::Windows, &with_pfx, Some(r"E:\Guarded")), Some(PathBuf::from(r"D:\Backplane")));
+        assert_eq!(super::backplane_cache_dir_in(Os::Windows, &with_xdg, None), Some(PathBuf::from(r"E:\Cache\backplane")));
+        assert_eq!(super::backplane_cache_dir_in(Os::Linux, &env(&[("HOME", "/home/ann"), ("BACKPLANE_PREFIX", "/opt/bp")]), None), Some(PathBuf::from("/home/ann/.cache/backplane")));
+
+        assert_eq!(super::cef_profile_dir_in(Os::Windows, &default_win, None), PathBuf::from(r"C:\Users\Ann\AppData\Local\Backplane").join("cef-gpui-profile"));
+        assert_eq!(super::cef_profile_dir_in(Os::Windows, &default_win, Some(r"E:\Guarded")), PathBuf::from(r"E:\Guarded").join("cef-gpui-profile"));
+        assert_eq!(super::cef_profile_dir_in(Os::Windows, &with_pfx, None), PathBuf::from(r"D:\Backplane").join("cef-gpui-profile"));
+        assert_eq!(super::cef_profile_dir_in(Os::Windows, &with_xdg, None), PathBuf::from(r"E:\Cache\backplane").join("cef-gpui-profile"));
+        assert_eq!(super::cef_profile_dir_in(Os::Windows, &with_cef, None), PathBuf::from(r"F:\CefProf"));
+        assert_eq!(super::cef_profile_dir_in(Os::Linux, &env(&[("HOME", "/home/ann"), ("BACKPLANE_PREFIX", "/opt/bp")]), None), PathBuf::from("/home/ann/.cache/backplane/cef-gpui-profile"));
     }
 }
 

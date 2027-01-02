@@ -1,5 +1,37 @@
 import Foundation
 
+struct AccountErrors {
+    var action = ""
+    var read = ""
+    var message: String { action.isEmpty ? read : action }
+    mutating func refreshed(from state: String?, url: String?, to next: String, url nextURL: String?) {
+        read = ""
+        if state != next || url != nextURL { action = "" }
+    }
+}
+
+enum ImprovementSend {
+    static func canClear(_ sent: String, visible: String, stored: String?) -> Bool {
+        sent == visible && sent == stored
+    }
+}
+
+struct FocusPreferences: Decodable, Equatable {
+    var enabled: Bool
+    var soloCalendar: Bool
+    var rhythm: String
+}
+
+struct BotNameField {
+    var text = ""
+    private var previous: String?
+
+    mutating func receive(_ name: String) {
+        if previous == nil || text == previous { text = name }
+        previous = name
+    }
+}
+
 /// Canonical Settings IA shared 1:1 across GPUI, Web, iOS, and Android.
 /// Order, slugs, nav labels, and page headers are locked across all four clients.
 enum SettingsSectionId: String, CaseIterable, Identifiable, Hashable {
@@ -330,7 +362,7 @@ enum SettingsCatalog {
         }
         if cap.editors {
             list.append(SettingsSearchEntry(.labs, "kicad-code", "KiCad Code Mode", subtitle: "Sandboxed scripts for KiCad", keywords: ["labs", "beta", "experimental"]))
-            list.append(SettingsSearchEntry(.labs, "kicad-blood", "KiCad Blood (Experimental)", subtitle: "Experimental native KiCad runtime", keywords: ["labs", "experimental", "kicad blood", "blood", "kicad"]))
+            list.append(SettingsSearchEntry(.labs, "kicad-blood", "Backplane-eCAD (Experimental)", subtitle: "Experimental KiCad-compatible editor", keywords: ["labs", "experimental", "backplane-ecad", "ecad", "blood", "kicad"]))
         }
         // About
         list += [
@@ -413,7 +445,7 @@ enum BloodAction: Equatable {
     case engine(label: String, engine: String)
 }
 
-/// Pure decision for the Settings -> Labs KiCad Blood button; never installs without explicit confirmation.
+/// Pure decision for the Settings -> Labs Backplane-eCAD button; never installs without explicit confirmation.
 func bloodAction(_ offer: BloodOffer?) -> BloodAction? {
     guard let offer, !offer.running, let btn = offer.buttons.first else { return nil }
     switch btn.action {
@@ -457,7 +489,7 @@ func bloodNeedsPoll(_ offer: BloodOffer?) -> Bool {
     return offer.running || (!offer.active && offer.buttons.isEmpty)
 }
 
-/// Pure keep / wait / drop decision for the Settings -> Labs KiCad Blood row.
+/// Pure keep / wait / drop decision for the Settings -> Labs Backplane-eCAD row.
 /// `elapsedMs` is time spent in a non-running gap while waiting for `pending` to settle.
 func reconcileBloodOffer(
     previous: BloodOffer?,
@@ -613,9 +645,26 @@ struct StreamerMask {
     }
 }
 
+enum SandboxDraft {
+    static func afterAdd(_ submitted: String?, current: String?) -> String? {
+        submitted == current ? nil : current
+    }
+}
+
 /// The hub's Notifications rows the phone's page has no control of its own for: sounds, quiet hours (on or off, the two times) and urgent asks.
 enum NotifyRows {
+    static func refusal(_ error: String, from hub: String, current: String) -> String? {
+        guard !error.isEmpty, hub == current else { return nil }
+        return error
+    }
+
     static func other(_ action: String, _ value: String) -> Bool {
         action == "notify-quiet" || action == "setting" && ["notify.sound", "notify.quiet.urgent"].contains(String(value.prefix { $0 != "=" }))
+    }
+}
+
+enum DeviceOwner {
+    static func matches(_ owner: String, rows: String, current: String) -> Bool {
+        !owner.isEmpty && owner == rows && owner == current
     }
 }

@@ -14,7 +14,7 @@ pub fn copies(l: &str) -> bool {
 pub fn found(root: &Path) -> Vec<String> { found_with_tcc(root, crate::plat::tcc_protected_dir) }
 /// Heavy build/VCS/cache/venv directories skipped during recursive CAD project scans.
 #[inline]
-fn skip_walk_dir(name: &str) -> bool {
+pub(crate) fn skip_walk_dir(name: &str) -> bool {
     name.starts_with('.')
         || name.ends_with("-backups")
         || matches!(
@@ -35,8 +35,14 @@ fn found_with_tcc(root: &Path, is_tcc: impl Fn(&Path) -> bool + Copy) -> Vec<Str
         }
     }
     let mut v = vec![]; walk(root, "", 1, &mut v, &is_tcc);
-    let key = |p: &String| { let parts: Vec<&str> = p.split('/').collect(); let c = parts[..parts.len() - 1].iter().any(|d| copies(&d.to_lowercase())); (c as u8, parts.len(), p.clone()) };
+    let second: std::collections::HashSet<String> = { let ns = v.iter().map(String::as_str).collect(); v.iter().filter(|p| is_second(&ns, p, ".kicad_pro")).cloned().collect() };
+    let key = |p: &String| { let parts: Vec<&str> = p.split('/').collect(); let c = parts[..parts.len() - 1].iter().any(|d| copies(&d.to_lowercase())); (c as u8, parts.len(), second.contains(p), p.clone()) };
     v.sort_by_key(key); v.truncate(50); v
+}
+/// Whether `n` is named as a copy of another of `ns`: a cloud folder that got two versions of `a.kicad_pcb` keeps one as `a 2.kicad_pcb` or
+/// `a (somebody's conflicted copy).kicad_pcb`, and either comes before `a.kicad_pcb` in the order of bytes.
+fn is_second(ns: &std::collections::HashSet<&str>, n: &str, ext: &str) -> bool {
+    n.strip_suffix(ext).is_some_and(|stem| { let from = stem.rfind('/').map_or(0, |i| i + 1); stem[from..].match_indices(' ').any(|(i, _)| i > 0 && ns.contains(format!("{}{ext}", &stem[..from + i]).as_str())) })
 }
 fn names(dir: &Path) -> Vec<String> { let mut v: Vec<String> = std::fs::read_dir(dir).map(|r| r.flatten().filter_map(|e| e.file_name().to_str().map(str::to_string)).collect()).unwrap_or_default(); v.sort(); v }
 fn dir_of(p: &str) -> &str { p.rsplit_once('/').map(|(d, _)| d).unwrap_or("") }
@@ -50,7 +56,10 @@ fn abs(root: &str, rel: &str) -> String {
         format!("{root}/{rel}")
     }
 }
-fn pick(ns: &[String], ext: &str) -> String { ns.iter().find(|n| n.ends_with(ext)).cloned().unwrap_or_default() }
+fn pick(ns: &[String], ext: &str) -> String {
+    let all: std::collections::HashSet<&str> = ns.iter().map(String::as_str).filter(|n| n.ends_with(ext)).collect();
+    ns.iter().filter(|n| n.ends_with(ext)).min_by_key(|n| is_second(&all, n, ext)).cloned().unwrap_or_default()
+}
 fn named(ns: &[String], stem: &str, ext: &str) -> String { let w = format!("{stem}{ext}"); if ns.contains(&w) { w } else { pick(ns, ext) } }
 fn in_dir(dir: &str, name: &str) -> String { if dir.is_empty() || name.is_empty() { name.into() } else { format!("{dir}/{name}") } }
 
@@ -73,7 +82,7 @@ fn altium_found_with_tcc(root: &Path, is_tcc: impl Fn(&Path) -> bool + Copy) -> 
 /// Files.altium: an Altium project's board (its first .PcbDoc) and top sheet (the .SchDoc no other sheet of it places)
 fn altium(root: &str, pro: &str, pcb: &str, sch: &str) -> Files {
     use crate::files::altium::{prj, Kind};
-    let text = std::fs::read(abs(root, pro)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let text = crate::plat::read_file(abs(root, pro)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
     let d = dir_of(pro);
     let pcb = if pcb.is_empty() { prj::of_kind(&text, Kind::Board).first().map(|f| in_dir(d, f)).unwrap_or_default() } else { pcb.to_string() };
     let sch = if !sch.is_empty() { sch.to_string() } else {
@@ -171,7 +180,7 @@ pub fn bunx_path() -> Option<std::path::PathBuf> {
 }
 
 fn read_tsci_pkg_version(pkg: &Path) -> Option<String> {
-    let bytes = std::fs::read(pkg).ok()?;
+    let bytes = crate::plat::read_file(pkg).ok()?;
     let package: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     matches!(package["name"].as_str(), Some("tscircuit" | "@tscircuit/cli"))
         .then(|| package["version"].as_str().map(str::to_owned))
@@ -222,7 +231,7 @@ pub fn circuit_entry(root: &Path) -> Option<String> {
     }
     let config = files.iter().any(|name| name.starts_with("tscircuit.config.") && root.join(name).is_file());
     let depends = || -> Option<bool> {
-        let package: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("package.json")).ok()?).ok()?; // one read: from_reader on a bare File asks the system for each byte
+        let package: serde_json::Value = serde_json::from_slice(&crate::plat::read_file(root.join("package.json")).ok()?).ok()?; // one read: from_reader on a bare File asks the system for each byte
         Some(["dependencies", "devDependencies", "peerDependencies"].iter().filter_map(|key| package[key].as_object())
             .any(|deps| deps.keys().any(|name| name == "tscircuit" || name.starts_with("@tscircuit/"))))
     };
@@ -353,7 +362,7 @@ pub fn read_with(root: &str, backend: &str) -> Files {
 }
 
 fn read_with_tcc(root: &str, backend: &str, is_tcc: impl Fn(&Path) -> bool + Copy) -> Files {
-    let cfg: serde_json::Value = std::fs::read_to_string(format!("{root}/.backplane.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(serde_json::Value::Null);
+    let cfg: serde_json::Value = crate::plat::read_text(format!("{root}/.backplane.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(serde_json::Value::Null);
     let cad = read_cad_files_with_tcc(root, &cfg, is_tcc);
     let circuit = read_circuit_files(root);
     let has_cad = has_any(&cad);
@@ -369,7 +378,7 @@ fn read_with_tcc(root: &str, backend: &str, is_tcc: impl Fn(&Path) -> bool + Cop
 
 pub fn backends(root: &str) -> Backends {
     if root.is_empty() { return Backends::default() }
-    let cfg: serde_json::Value = std::fs::read_to_string(format!("{root}/.backplane.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(serde_json::Value::Null);
+    let cfg: serde_json::Value = crate::plat::read_text(format!("{root}/.backplane.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(serde_json::Value::Null);
     let cad = read_cad_files(root, &cfg);
     let circuit = read_circuit_files(root);
     let has_cad = has_any(&cad);
@@ -395,6 +404,22 @@ mod tests {
     use super::*;
     fn tmp(n: &str) -> crate::plat::tmp::TempDir { crate::plat::tmp::dir(&format!("kp-{n}")) }
     fn touch(p: std::path::PathBuf) { std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, "").unwrap() }
+    /// What a cloned repository's link to a device or a pipe did: every look at the project's boards waited for ever or filled the memory.
+    #[cfg(unix)] #[test] fn a_settings_file_that_is_a_pipe_holds_up_no_look_at_the_project() {
+        for name in [".backplane.json", "package.json", "x.PrjPcb"] {
+            let d = tmp("pipe"); assert!(std::process::Command::new("mkfifo").arg(d.join(name)).status().unwrap().success());
+            for f in ["a/a.kicad_pro", "a/a.kicad_sch", "a/a.kicad_pcb", "s.SchDoc"] { touch(d.join(f)) }
+            let (root, sheet) = (d.to_string_lossy().into_owned(), d.join("s.SchDoc").to_string_lossy().into_owned()); let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || { let f = read_with(&root, "auto"); let _ = backends(&root); let _ = crate::files::altium::prj::find_for(&sheet); let _ = tx.send(f); });
+            let f = rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap_or_else(|_| panic!("{name}: the look never ended"));
+            assert!(f.pcb.ends_with("a.kicad_pcb") || name == "x.PrjPcb", "{name}: {}", f.pcb);
+        }
+    }
+    #[cfg(unix)] #[test] fn a_board_that_is_a_pipe_holds_up_no_look_at_the_fab() {
+        let d = tmp("pipe-board"); touch(d.join("a.kicad_pro")); assert!(std::process::Command::new("mkfifo").arg(d.join("a.kicad_pcb")).status().unwrap().success());
+        let (tx, rx) = std::sync::mpsc::channel(); let root = d.to_path_buf(); std::thread::spawn(move || { let _ = crate::fab::choice(&root); let _ = tx.send(()); });
+        rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the look never ended");
+    }
     #[test] fn either_backend_never_blocks_single_backend_projects_and_switches_dual() {
         let k_only = tmp("kicad-only");
         let kr = k_only.to_str().unwrap();
@@ -476,5 +501,14 @@ mod tests {
         let p = tmp("tcc-proj");
         touch(p.join("library/sub.kicad_pro"));
         assert_eq!(found(&p), vec!["library/sub.kicad_pro"], "must keep legitimate project library/");
+    }
+    #[test] fn a_cloud_folders_second_copy_is_not_the_projects_board() {
+        for folder in ["", "board/"] {
+            let d = tmp("conflict"); for n in ["amp", "amp 2", "amp (somebody's conflicted copy 2026-12-31)"] { for e in ["kicad_pro", "kicad_pcb", "kicad_sch"] { touch(d.join(format!("{folder}{n}.{e}"))) } }
+            let f = read(&d.to_string_lossy()); for (p, e) in [(&f.pro, "pro"), (&f.pcb, "pcb"), (&f.sch, "sch")] { assert!(p.replace('\\', "/").ends_with(&format!("/{folder}amp.kicad_{e}")), "{p}") }
+            assert_eq!(f.all.len(), 3, "they are listed all the same");
+        }
+        // a name with a space alone is a name
+        let d = tmp("spaces"); for n in ["my amp", "psu"] { touch(d.join(format!("{n}.kicad_pro"))) } assert!(read(&d.to_string_lossy()).pro.ends_with("my amp.kicad_pro"));
     }
 }

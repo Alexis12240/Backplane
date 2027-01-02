@@ -1,10 +1,14 @@
+import { closeOutside } from "./backdrop";
+import { isImeEvent, trapDialog } from "./dom";
 import { editorTarget } from "./editor";
-import { SandboxSettings, type SandboxAct, type SandboxPage } from "./sandbox";
-import {keybindPage} from "./keybinds";
+import { SandboxSettings } from "./sandbox-settings";
+import type { SandboxAct, SandboxPage } from "./sandbox";
+import {keybindPage, shortcutKey} from "./keybinds";
 // Grouped, searchable Web Settings modal:
 // General (Appearance: Theme & Language), Agents and tools (AI providers),
 // Connect (Devices & browser, Machines).
 import { getLocale, t, trs } from "./i18n";
+import { assetUrl } from "./asset-url";
 import { hubUpdatePoll, renderHubUpdate, type HubUpdate, type HubUpdateAct } from "./hub-update";
 import { machineToolsLine, machineToolsLines } from "./machines-tools";
 import { renderCloudCostCard, type CloudVmCostCardView } from "./cloud-cost-card";
@@ -50,6 +54,7 @@ import {
 import { fleetLineText, fleetMachineLines } from "./sidebar";
 import type { FleetInfo, HomeInfo } from "./ws";
 import { AccountsPanel } from "./accounts";
+export { AccountsPanel };
 import type { ActParams } from "./accounts-model";
 import { renderPermissionsGrants, type PersonalApprovalGrantView } from "./permissions-grants";
 import {
@@ -401,6 +406,9 @@ function pageTitle(id: SettingsPageId, fallback: string): string {
 export class SettingsModal {
   private accountsPanel: AccountsPanel | null = null;
   private approvalGrants: PersonalApprovalGrantView[] = [];
+  private approvalGrantsError = "";
+  private approvalGrantsBusyId: string | null = null;
+  private approvalGrantsGen = 0;
   private focusSettings: { enabled: boolean; soloCalendar: boolean; rhythm: string } = {
     enabled: false,
     soloCalendar: false,
@@ -484,6 +492,8 @@ export class SettingsModal {
   private mcpError = "";
   private mcpGen = 0;
   private mcpPollTimer: number | null = null;
+  private mcpVisListener: (() => void) | null = null;
+  private mcpRenderKey = "";
 
   private limitsLoaded = false;
   private limitsLoading = false;
@@ -497,6 +507,8 @@ export class SettingsModal {
   private q5hError = "";
   private qwkDraft: string | null = null;
   private qwkError = "";
+  private panelEl: HTMLElement;
+  private releaseTrap: (() => void) | null = null;
 
   constructor(root: HTMLElement, cb: SettingsCallbacks) {
     this.cb = cb;
@@ -505,6 +517,7 @@ export class SettingsModal {
     this.backdrop.setAttribute("data-testid", "settings-modal");
 
     const panel = mkEl("div", "bp-modal bp-settings-modal");
+    this.panelEl = panel;
     panel.setAttribute("role", "dialog");
     panel.setAttribute("aria-modal", "true");
     panel.setAttribute("aria-labelledby", "bp-settings-title");
@@ -561,9 +574,7 @@ export class SettingsModal {
     panel.append(head, body);
     this.backdrop.append(panel);
 
-    this.backdrop.addEventListener("click", (e) => {
-      if (e.target === this.backdrop) this.close();
-    });
+    closeOutside(this.backdrop, () => this.close());
 
     this.searchInput.addEventListener("input", () => {
       this.query = this.searchInput.value;
@@ -574,6 +585,7 @@ export class SettingsModal {
     });
 
     this.searchInput.addEventListener("keydown", (e) => {
+      if (isImeEvent(e)) return;
       const hits = this.query.trim() ? rankSearchItems(this.buildSearchItems(), this.query) : [];
       if (e.key === "ArrowDown" && hits.length > 0 && this.searchBrowseAll) {
         e.preventDefault();
@@ -606,7 +618,7 @@ export class SettingsModal {
 
     window.addEventListener("keydown", (e) => {
       if (!this.openState) return;
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && shortcutKey(e) === "f") {
         e.preventDefault();
         e.stopPropagation();
         this.searchInput.focus();
@@ -643,6 +655,8 @@ export class SettingsModal {
 
   public async open(page?: SettingsPageId | string, row?: string): Promise<void> {
     this.openState = true;
+    this.releaseTrap?.();
+    this.releaseTrap = trapDialog(this.panelEl, { initialFocus: this.searchInput, keepTextFocus: true });
     this.cb.onOpenChange?.(true);
     if (page) this.activePage = canonSettingsPage(page);
     if (row) this.pendingScrollRow = row;
@@ -685,7 +699,10 @@ export class SettingsModal {
   public close(): void {
     this.closeLounge();
     this.openState = false;
+    this.releaseTrap?.();
+    this.releaseTrap = null;
     this.stopBloodRefresh();
+    this.stopMcpPoll();
     this.resetMachineSetup();
     this.cb.onOpenChange?.(false);
     this.accountsPanel?.dispose();
@@ -887,7 +904,7 @@ export class SettingsModal {
     const si = (pageId: SettingsPageId, pageTitle: string, groupLabel: string, rowTitle: string, rowDetail: string, rowId: string, kw: string): SettingsSearchItem =>
       ({ pageId, pageTitle, groupLabel, rowTitle, rowDetail, rowId, keywords: kw.split(",") });
     const items: SettingsSearchItem[] = [
-      si("labs", pageTitle("labs", "Labs"), systemLbl, t("settings.kicad.blood.label", "KiCad Blood (Experimental)"), t("settings.kicad.blood.losses"), "kicad-blood", "kicad,blood,experimental,labs"),
+      si("labs", pageTitle("labs", "Labs"), systemLbl, t("settings.kicad.blood.label", "Backplane-eCAD (Experimental)"), t("settings.kicad.blood.losses"), "kicad-blood", "backplane-ecad,ecad,kicad,blood,experimental,labs"),
       si("general", generalTitle, generalLbl, t("settings.theme", "Theme"), "Auto, Dark, or Light for this browser.", "general-theme", "theme,dark,light,dark mode,light mode,auto,appearance,colors,colours"),
       si("general", generalTitle, generalLbl, t("settings.lang", "Language"), "", "general-language", "locale,english,espanol,japanese,language,font size,scale"),
       si("general", generalTitle, generalLbl, t("settings.streamer", "Streamer mode"), "Hides accounts, projects, paths and keys. Drawings stay visible." + (/Mac/.test(navigator.platform) ? " · ⌘⌥⇧S" : " · Ctrl+Alt+Shift+S"), "general-streamer", "streamer,privacy,mask,hide,redact,screen share,recording,obs"),
@@ -1214,7 +1231,7 @@ export class SettingsModal {
   private async openLounge(): Promise<void> {
     if (this.lounge || this.loungeLoading) return;
     this.loungeLoading = true;
-    const url = ["", "assets", "cat-lounge.js"].join("/"); // a runtime string: the chunk is fetched, never bundled into app.js
+    const url = assetUrl("cat-lounge.js"); // a runtime string: the chunk is fetched, never bundled into app.js
     const mod = await (import(/* @vite-ignore */ url) as Promise<typeof import("./cat-lounge")>).catch(() => null);
     this.loungeLoading = false;
     const cats = this.cb.onGetCats?.(), rig = this.cb.onGetRig;
@@ -1958,7 +1975,7 @@ export class SettingsModal {
     const row = mkEl("div", "bp-settings-row");
     this.applyRowHighlight(row, "kicad-blood");
     const view = this.hubLimits.blood;
-    const title = t("settings.kicad.blood.label", "KiCad Blood (Experimental)");
+    const title = t("settings.kicad.blood.label", "Backplane-eCAD (Experimental)");
     const detail = (text: string) => text.replace(
       /Not yet included: .+$/, trs,
     );
@@ -2245,6 +2262,7 @@ export class SettingsModal {
     input.setAttribute("data-testid", `${opts.testIdPrefix}-input`);
     input.addEventListener("input", () => opts.onDraft(input.value));
     input.addEventListener("keydown", (e) => {
+      if (isImeEvent(e)) return;
       if (e.key === "Enter") {
         e.preventDefault();
         opts.onApply(input.value);
@@ -2352,11 +2370,18 @@ export class SettingsModal {
 
   private async loadApprovalGrants(): Promise<void> {
     if (!this.cb.onGetApprovalGrants) return;
+    const gen = ++this.approvalGrantsGen;
     try {
-      this.approvalGrants = await this.cb.onGetApprovalGrants();
+      const grants = await this.cb.onGetApprovalGrants();
+      if (gen !== this.approvalGrantsGen) return;
+      this.approvalGrants = grants;
+      this.approvalGrantsError = "";
       if (this.openState && this.activePage === "agents") this.renderPane();
-    } catch {
-      // keep existing grants on transient error
+    } catch (e) {
+      if (gen !== this.approvalGrantsGen) return;
+      // keep existing grants on transient error, and say why loading failed
+      this.approvalGrantsError = e instanceof Error && e.message ? e.message : "Could not load saved permissions.";
+      if (this.openState && this.activePage === "agents") this.renderPane();
     }
   }
 
@@ -2531,15 +2556,32 @@ export class SettingsModal {
 
   private renderPermissionsPage(frag: DocumentFragment): void {
     const sec = mkEl("div", "bp-settings-section", undefined, "settings-permissions-grants");
-    sec.append(
-      renderPermissionsGrants(this.approvalGrants, {
-        onRevoke: async (id) => {
-          if (!this.cb.onRevokeApprovalGrant) return;
-          this.approvalGrants = await this.cb.onRevokeApprovalGrant(id);
-          if (this.openState && this.activePage === "agents") this.renderPane();
-        },
-      }),
-    );
+    if (this.approvalGrantsError) {
+      sec.append(mkEl("div", "bp-notify-banner bad", this.approvalGrantsError, "settings-permissions-error"));
+    }
+    if (this.approvalGrants.length > 0 || !this.approvalGrantsError) {
+      sec.append(
+        renderPermissionsGrants(this.approvalGrants, {
+          busyId: this.approvalGrantsBusyId,
+          onRevoke: async (id) => {
+            if (!this.cb.onRevokeApprovalGrant || this.approvalGrantsBusyId === id) return;
+            this.approvalGrantsBusyId = id;
+            this.approvalGrantsError = "";
+            if (this.openState && this.activePage === "agents") this.renderPane();
+            try {
+              const grants = await this.cb.onRevokeApprovalGrant(id);
+              this.approvalGrantsGen++;
+              this.approvalGrants = grants;
+            } catch (e) {
+              this.approvalGrantsError = e instanceof Error && e.message ? e.message : "Could not revoke permission.";
+            } finally {
+              if (this.approvalGrantsBusyId === id) this.approvalGrantsBusyId = null;
+              if (this.openState && this.activePage === "agents") this.renderPane();
+            }
+          },
+        }),
+      );
+    }
     frag.append(sec);
   }
 
@@ -2876,16 +2918,41 @@ export class SettingsModal {
 
   private syncMcpPoll(): void {
     const needsPoll = this.openState && this.activePage === "agents" && this.mcpRows.some((r) => r.pill?.tone === "busy");
-    if (needsPoll && this.mcpPollTimer === null) {
+    if (!needsPoll) {
+      this.stopMcpPoll();
+      return;
+    }
+    if (!this.mcpVisListener) {
+      this.mcpVisListener = () => {
+        if (!this.openState || this.activePage !== "agents") {
+          this.stopMcpPoll();
+          return;
+        }
+        if (document.hidden) {
+          if (this.mcpPollTimer !== null) {
+            window.clearInterval(this.mcpPollTimer);
+            this.mcpPollTimer = null;
+          }
+        } else {
+          void this.loadMcp();
+          this.syncMcpPoll();
+        }
+      };
+      document.addEventListener("visibilitychange", this.mcpVisListener);
+    }
+    if (!document.hidden && this.mcpPollTimer === null) {
       this.mcpPollTimer = window.setInterval(() => {
         if (!this.openState || this.activePage !== "agents") {
           this.stopMcpPoll();
           return;
         }
+        if (document.hidden) {
+          window.clearInterval(this.mcpPollTimer!);
+          this.mcpPollTimer = null;
+          return;
+        }
         void this.loadMcp();
       }, 1000);
-    } else if (!needsPoll) {
-      this.stopMcpPoll();
     }
   }
 
@@ -2894,13 +2961,20 @@ export class SettingsModal {
       window.clearInterval(this.mcpPollTimer);
       this.mcpPollTimer = null;
     }
+    if (this.mcpVisListener) {
+      document.removeEventListener("visibilitychange", this.mcpVisListener);
+      this.mcpVisListener = null;
+    }
   }
 
   private async loadMcp(): Promise<void> {
     if (!this.cb.onMcpPage || !(this.cb.hasMcp?.() ?? true)) return;
     const gen = ++this.mcpGen;
-    this.mcpLoading = !this.mcpLoaded;
+    const prevKey = this.mcpRenderKey;
+    const wasLoading = !this.mcpLoaded;
+    this.mcpLoading = wasLoading;
     if (this.mcpLoading && this.openState && this.activePage === "agents") this.renderPane();
+    let changed = wasLoading;
     try {
       const reply = await this.cb.onMcpPage(this.mcpUi, this.mcpFields);
       if (gen !== this.mcpGen) return;
@@ -2908,14 +2982,20 @@ export class SettingsModal {
       this.mcpUi = reply.ui ?? {};
       this.mcpError = "";
       this.mcpLoaded = true;
+      const nextKey = JSON.stringify([this.mcpRows, this.mcpUi, this.mcpError, this.mcpLoaded]);
+      changed = wasLoading || nextKey !== prevKey;
+      this.mcpRenderKey = nextKey;
       this.syncMcpPoll();
     } catch (e) {
       if (gen !== this.mcpGen) return;
       this.mcpError = e instanceof Error ? e.message : "Could not load MCP servers";
+      const nextKey = JSON.stringify([this.mcpRows, this.mcpUi, this.mcpError, this.mcpLoaded]);
+      changed = wasLoading || nextKey !== prevKey;
+      this.mcpRenderKey = nextKey;
     } finally {
       if (gen === this.mcpGen) {
         this.mcpLoading = false;
-        if (this.openState && this.activePage === "agents") this.renderPane();
+        if (changed && this.openState && this.activePage === "agents") this.renderPane();
       }
     }
   }
@@ -2938,6 +3018,7 @@ export class SettingsModal {
       this.mcpRows = Array.isArray(reply.rows) ? reply.rows : [];
       this.mcpUi = reply.ui ?? {};
       this.mcpError = "";
+      this.mcpRenderKey = JSON.stringify([this.mcpRows, this.mcpUi, this.mcpError, this.mcpLoaded]);
       if (reply.open_url && /^https?:\/\//i.test(reply.open_url)) {
         window.open(reply.open_url, "_blank", "noopener,noreferrer");
       }

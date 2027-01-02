@@ -14,7 +14,8 @@ the tool's answer: "must change", "should", "note".
 
 - `drc`, `erc`: E's runs (kicad/checkrun.rs). A full or order review asks for them fresh and waits (5 minutes at most). They are of the
   saved files: a check KiCad ran on unsaved edits does not count, and the review's own run is always kicad-cli's (the open document is not
-  touched). What did not run is listed as not checked, with why, and in `not_run`. Fresh is asked of the files themselves (`checkrun::watch_now`): the check loop sees a save seconds
+  touched). What did not run is listed as not checked, with why, and in `not_run`,
+  and the verdict is then "issues", never "ok". A check put off for lack of memory ends the wait at once ("it needs about 2.0 GB free and 0.6 GB is free"). Fresh is asked of the files themselves (`checkrun::watch_now`): the check loop sees a save seconds
   later, and until then its last result is of the design before it.
 - `fab`: the DRC rules' fab section missing or stale (fix: `fab_profile {action: "drc"}`); the person's rules that allow less than the
   fab (a conflict) or only what costs more (a note); board setup minimums under the fab's (notes: the person applies them from the Fab
@@ -35,7 +36,9 @@ the tool's answer: "must change", "should", "note".
   tool's answer (`parts_not_checked`), and once in a buy thread when its gate passes. Rigid boards only, not one whose fab file says it comes
   bare, and nothing when the person turned the parts search off. It is no finding: verdict, counts, `not_run` and the order stay as they are.
   A kept order review with such lines is recorded again by asking for the parts alone; DRC, ERC and the rest of it stand.
-- `outputs`: the newest Gerber set in `mfg/`: every copper layer of the board, the outline, both masks, the drill files, and their smallest
+- `outputs` checks the newest matching Gerber set in the board’s own `mfg/`, then the project’s `mfg/`.
+  Job metadata or matching layer filenames identify the board. A custom prefix still works for a single board.
+  The checks cover every copper layer of the board, the outline, both masks, the drill files, and their smallest
   tools against the fab's smallest hole (laser files against the microvia minimum). A full or order review also exports the saved board
   again and compares it with the set (review/fresh.rs): copper, masks and outline layer by layer (dates left out; a layer is known by its
   Gerber's own words, so a renamed one counts too), and the holes by place, size and plating, whatever the drill files' units and however

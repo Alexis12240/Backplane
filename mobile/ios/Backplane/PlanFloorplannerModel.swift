@@ -4,6 +4,24 @@ import CoreGraphics
 // Pure PCB Floorplanner models & geometry/layout logic shared between the UI Canvas and standalone swiftc tests.
 // Matches web/src/mgmt-model.ts and native/gpui/src/screens/mgmt_plan_canvas.rs.
 
+struct PlanNoteDraft {
+    var text = ""
+    var busy = false
+    var problem = ""
+
+    static func afterSuccess(pageError: String, noteError: String) -> String {
+        pageError == noteError ? "" : pageError
+    }
+
+    mutating func finish(error: String?) -> Bool {
+        busy = false
+        problem = error ?? ""
+        guard error == nil else { return false }
+        text = ""
+        return true
+    }
+}
+
 struct PlanCopperLayer: Codable, Equatable {
     var layer: String = ""
     var index: Int = 0
@@ -635,6 +653,12 @@ private struct PlanBadgeEnvelope: Decodable {
 }
 
 enum PlanFloorplannerLogic {
+    @MainActor
+    static func actionFailure(_ send: @MainActor () async throws -> Void) async -> String? {
+        do { try await send(); return nil }
+        catch { return error.localizedDescription }
+    }
+
     private static let railAmber: UInt32 = 0xF59E0B
     private static let railViolet: UInt32 = 0xC084FC
     private static let railCoral: UInt32 = 0xFB7185
@@ -1153,11 +1177,13 @@ enum PlanFloorplannerLogic {
             ))
         }
         cands.sort { $0.score > $1.score }
-        var placed = blocked
+        var placed: [CGRect] = []
         var out: [PlanPlacedLabel] = []
         for c in cands {
             let rect = CGRect(x: c.cx - c.bw * 0.5, y: c.cy - c.bh * 0.5, width: c.bw, height: c.bh)
-            if !placed.contains(where: { $0.intersects(rect) }) {
+            // Only labels have a fixed height of 11 points. Allow a point of slack at the edge.
+            if !blocked.contains(where: { $0.intersects(rect) }) &&
+                !placed.contains(where: { abs($0.origin.y - rect.origin.y) <= 12 && $0.intersects(rect) }) {
                 placed.append(rect)
                 out.append(PlanPlacedLabel(text: c.text, cx: c.cx, cy: c.cy))
             }
@@ -1301,5 +1327,19 @@ enum PlanFloorplannerLogic {
                          headline: "All routes rejected",
                          detail: "Re-approve individual routes below or regenerate a fresh floorplan.",
                          primaryAction: "redo", primaryLabel: "Regenerate floorplan")
+    }
+}
+
+/// A pan changes the camera, but usually leaves the published panel byte-for-byte identical.
+final class PlanPanelMemo {
+    private var last: Data?
+    private var panel: PlanPanel?
+
+    func read(_ data: Data) -> PlanPanel? {
+        if data != last {
+            panel = PlanFloorplannerLogic.unwrapPanel(from: data)
+            last = data
+        }
+        return panel
     }
 }

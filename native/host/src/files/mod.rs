@@ -1,6 +1,8 @@
 //! M6 files stream: the Files tab (`files.dir`), `/img`, and what follows (plots, git, KiCad IPC).
 //! Registers its handlers with the hub through api.rs; the one line in main.rs is `files::start`.
 pub mod dir;
+pub(crate) mod history_guard;
+pub(crate) mod others;
 pub mod explore;
 pub mod export10;
 pub mod attach;
@@ -15,12 +17,16 @@ mod editor;
 pub mod imgroutes;
 pub mod mimg;
 pub mod ops;
+pub mod openlink;
 pub mod watch_dir;
 pub mod tools;
 pub mod git;
 pub mod reach;
 mod idxmemo;
+pub mod newindex;
 mod oldindex;
+#[cfg(test)] mod mend_tests;
+mod mend;
 mod swap;
 
 pub(crate) mod exclusive;
@@ -50,11 +56,14 @@ pub mod altium;
 
 use crate::{api::{Caller, Fut, HttpHandler, HttpReply, RpcHandler}, auth::Req, hub::Hub};
 use serde_json::{json, Value};
-use std::{path::PathBuf, sync::Arc};
+use std::{path::{Path, PathBuf}, sync::Arc};
 
+/// The file and git requests alone, on a test's hub (wire/beside_tests.rs).
+#[cfg(test)] pub fn register_for_test(hub: &Hub) { hub.register_rpc(Arc::new(Files)); hub.register_rpc(Arc::new(GitRpc)); hub.register_rpc(Arc::new(misc::Misc)); }
 pub fn start(hub: Arc<Hub>) {
     watch_dir::start(hub.clone());
     oldindex::start(&hub);
+    mend::start(&hub);
     hub.register_http(Arc::new(Img));
     hub.register_http(Arc::new(webimg::WebImg));
     hub.register_http(Arc::new(blob::BlobHttp));
@@ -77,6 +86,32 @@ pub async fn root_of(hub: &Arc<Hub>, id: &str) -> Option<PathBuf> {
         |i| m.threads.get(i).map(|t| threadpath::T { project: &t.project, worktree: &t.worktree, deleted: t.deleted }),
         |i| m.projects.get(i).map(|p| threadpath::P { root: &p.root, removed: p.removed })).map(PathBuf::from)
 }
+/// Whether `d` is the thread's own worktree and `top`, where git found a repository for it, is another folder's: with its `.git` gone git goes on upwards, to the
+/// main checkout most of the time, and would write there. Then what to say. It goes by the worktree the hub has for the thread: a project may well be a
+/// folder of its repository, and its worktrees are then the same folder of theirs.
+pub async fn strayed(hub: &Arc<Hub>, th: &str, d: &str, top: &str) -> Option<String> {
+    let (wt, root) = { let m = hub.model().await; let t = m.threads.get(th)?; if t.project.is_empty() || t.project == crate::sidebar::CHATS { return None } (t.worktree.clone(), m.projects.get(&t.project).map(|p| p.root.clone()).unwrap_or_default()) };
+    if wt.is_empty() || root.is_empty() || !same_folder(d, Path::new(&wt)) || same_folder(d, Path::new(&root)) { return None }
+    let under = match snapshot::top_of(&root).await { Ok(Some(t)) => match (std::fs::canonicalize(&root), std::fs::canonicalize(&t)) { (Ok(r), Ok(t)) => r.strip_prefix(&t).map(|p| p.to_path_buf()).unwrap_or_default(), _ => Default::default() }, _ => Default::default() };
+    if same_folder(d, Path::new(top)) || same_folder(d, &Path::new(top).join(under)) { return None }
+    Some(lost(d, top, &root))
+}
+/// The command is one to copy: it works from any folder, whatever the project's is called.
+fn lost(d: &str, top: &str, root: &str) -> String {
+    let root = if cfg!(windows) { format!("\"{root}\"") } else { kicad::checkrun::shell_quote(root) };
+    format!("this thread's worktree {d} has lost its own .git, and git takes it for a part of {top}. No file was changed. To mend it: `git -C {root} worktree repair`")
+}
+#[cfg(all(test, unix))] #[test] fn the_command_that_mends_a_worktree_works_as_it_is_printed() {
+    let d = crate::plat::tmp::dir("lost-names"); let git = |at: &Path, a: &[&str]| { let o = crate::proc::std_cmd(crate::proc::Kind::Local, "git").arg("-C").arg(at).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(a).output().unwrap(); assert!(o.status.success(), "{a:?}: {}", String::from_utf8_lossy(&o.stderr)); String::from_utf8(o.stdout).unwrap() };
+    for name in ["plain", "with a space", "größe 板", "it's $HOME"] {
+        let root = d.join(name); std::fs::create_dir(&root).unwrap(); git(&root, &["init", "-q", "-b", "main"]); git(&root, &["commit", "-q", "--allow-empty", "-m", "i"]); let w = root.join("w t"); git(&root, &["worktree", "add", "-q", "--detach", "w t"]);
+        std::fs::remove_file(w.join(".git")).unwrap(); let said = lost(&w.to_string_lossy(), &root.to_string_lossy(), &root.to_string_lossy()); let run = said.split('`').nth(1).unwrap();
+        let o = crate::proc::std_cmd(crate::proc::Kind::Local, "sh").args(["-c", run]).current_dir("/").output().unwrap(); assert!(o.status.success(), "{run}: {}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(std::fs::canonicalize(git(&w, &["rev-parse", "--show-toplevel"]).trim_end()).unwrap(), std::fs::canonicalize(&w).unwrap(), "{run}");
+    }
+}
+/// Whether two paths name one folder, links and letter case aside.
+pub fn same_folder(a: &str, b: &Path) -> bool { match (std::fs::canonicalize(a), b.canonicalize()) { (Ok(a), Ok(b)) => a == b, _ => false } }
 /// The folder the Files tab shows and acts on: the thread's folder, or for a hardware project's thread the main checkout its design is
 /// shown from (kicad/canonical.rs `design_root`, as the viewer's Files page lists it). The thread's code worktree holds none of the design
 /// files, so a folder opened in place, a rename or a download read there missed what the tab lists (`mech/` showed no rows).
@@ -238,7 +273,12 @@ impl RpcHandler for GitRpc {
             let Some(cwd_p) = root_of(hub, &thread).await else { return vec![threadpath::refusal(id)] };
             let cwd = cwd_p.to_string_lossy().into_owned();
             // a folder that does not answer is said so, before anything asks it: never "not a repository", never nothing
-            if let Err(s) = reach::ask(&cwd).await { let mut r = s.reply(id, &thread); if method == "git.diff" { r["result"]["diff"] = json!(format!("error: {s}")); } return vec![r] }
+            let available = match reach::ask(&cwd).await { Ok(found) => found, Err(s) => { let mut r = s.reply(id, &thread); if method == "git.diff" { r["result"]["diff"] = json!(format!("error: {s}")); } return vec![r] } };
+            if method == "git.review" && !available {
+                let mut page = no_repo_page(&cwd);
+                page["summary"] = json!("Project folder is unavailable.");
+                return vec![reply(true,json!({"review":page,"thread":thread,"nogit":cwd}))];
+            }
             if method == "history.refs" {
                 let (c, t) = (cwd.clone(), thread.clone());
                 let out = match reach::apart(&cwd, move || async move { let dcwd = kicad::canonical::design_root(&c); git::refs(&dcwd, &t).await }).await.and_then(|r| r) { Ok(o) => o, Err(s) => return vec![s.reply(id, &thread)] };
@@ -246,8 +286,27 @@ impl RpcHandler for GitRpc {
                 let f = kicad::canonical::for_cwd(&cwd); // history names main's canonical board, never the worktree twin
                 return vec![reply(true, json!({"thread":thread,"git":at(0),"top":at(1),"refs":ls.iter().skip(2).copied().collect::<Vec<_>>().join("\n"),"pcb":f.pcb,"sch":f.sch}))];
             }
+            if matches!(method, "git.act" | "git.revert" | "git.hunk") {
+                if let Err(why) = history_guard::check(hub, &thread, None).await {
+                    note(hub, &thread, "error", &why).await;
+                    return vec![reply(false, json!({"text":why,"thread":thread}))];
+                }
+                // every one of these writes where git finds the repository
+                let top = match snapshot::top_of(&cwd).await { Ok(t) => t, Err(s) => return vec![s.reply(id, &thread)] };
+                if let Some(why) = match &top { Some(t) => strayed(hub, &thread, &cwd, t).await, None => None } {
+                    note(hub, &thread, "error", &format!("Not done: {why}")).await;
+                    return vec![reply(false, json!({"text":why,"thread":thread}))];
+                }
+            }
             let init = method == "git.act" && s("action") == "init";
-            let repo = if init { true } else { match git::is_repo(&cwd).await { Ok(r) => r, Err(s) => return vec![s.reply(id, &thread)] } };
+            let repo = if init { true } else { match git::repo_probe(&cwd).await {
+                Ok((_, Some(e))) => {
+                    let mut result = json!({"thread":thread,"text":e});
+                    if method == "git.diff" { result["diff"] = json!(format!("error: {e}")); }
+                    return vec![json!({"t":"reply","id":id,"ok":false,"error":e,"result":result})]
+                }
+                Ok((r, None)) => r, Err(s) => return vec![s.reply(id, &thread)],
+            } };
             if !repo {
                 return vec![if method == "git.diff" { reply(true, json!({"diff":"","thread":thread,"nogit":cwd})) }
                     else if method == "git.review" { reply(true, json!({"review":no_repo_page(&cwd),"thread":thread,"nogit":cwd})) } else { reply(false, json!({"text":format!("not a git repository: {cwd}")})) }];
@@ -270,9 +329,10 @@ impl RpcHandler for GitRpc {
                     let action = if p.get("action").is_some() { s("action") } else { "commit".into() };
                     let title = { let m = hub.model().await; m.threads.get(&thread).map(|t| t.title.clone()).unwrap_or_default() };
                     let message = match p.get("message").and_then(Value::as_str) { Some(m) if !m.is_empty() => m.to_string(), _ => if action == "init" { "start".into() } else if title.is_empty() { "Backplane: changes from this thread".into() } else { title } };
+                    let warning = others::unfinished(hub, &thread, &cwd, &action).await;
                     let (c, a) = (cwd.clone(), action.clone());
                     let r = reach::apart(&cwd, move || async move { git::act(&c, &a, &message, "", "").await }).await.unwrap_or_else(|s| format!("error: {s}"));
-                    note(hub, &thread, if git::failed(&r) { "error" } else { "info" }, &format!("{action}{}", if r.is_empty() { String::new() } else { format!(": {}", r.trim()) })).await;
+                    note(hub, &thread, if git::failed(&r) { "error" } else { "info" }, &format!("{action}{}{}", if r.is_empty() { String::new() } else { format!(": {}", r.trim()) }, if r.starts_with("commit: ") && !r.starts_with("commit: nothing to commit") { &warning } else { "" })).await;
                     // GitJob.text.pr: a pull request just opened gets its parts change, after the answer's note
                     if !git::failed(&r) && git::last_line(&r).starts_with("pr: http") {
                         let w = rv::pr_note(&cwd, git::last_line(&r)[4..].trim()).await;
@@ -282,10 +342,18 @@ impl RpcHandler for GitRpc {
                 }
                 _ => { // git.revert
                     let n: u64 = raw("turn", "0").parse().unwrap_or(0);
+                    if let Err(why) = others::before(hub, &thread, &cwd, others::Back::Revert(n), _who.client > 0).await { return vec![reply(false, json!({"text":why,"thread":thread}))] }
                     let (c, t) = (cwd.clone(), thread.clone());
-                    let r = reach::apart(&cwd, move || async move { git::checkpoint_revert(&c, &t, n).await }).await.unwrap_or_else(|s| format!("error: {s}"));
-                    let what = format!("reverted to turn {n}");
-                    note(hub, &thread, if git::failed(&r) { "error" } else { "info" }, &format!("{what}{}", if r.is_empty() { String::new() } else { format!(": {}", r.trim()) })).await;
+                    let (r, kept) = reach::apart(&cwd, move || async move { git::checkpoint_revert_kept(&c, &t, n).await }).await.unwrap_or_else(|s| (format!("error: {s}"), None));
+                    if git::failed(&r) {
+                        let why = r.trim().strip_prefix("error: ").unwrap_or(&r);
+                        let hint = if why == "fatal: Needed a single revision" { " The checkpoint could not be read. Choose another turn." } else { "" };
+                        note(hub, &thread, "error", &format!("Could not revert to turn {n}.{hint} {why}")).await;
+                    } else {
+                        others::after(hub, &thread, &cwd, others::Back::Revert(n), None, kept);
+                        let detail = if r.is_empty() { String::new() } else { format!(": {}", r.trim()) };
+                        note(hub, &thread, "info", &format!("reverted to turn {n}{detail}")).await;
+                    }
                     vec![reply(!git::failed(&r), json!({"text":r,"thread":thread}))]
                 }
             }
@@ -369,6 +437,24 @@ mod boundary_tests {
 
     use super::*;
     use crate::{hub::Cfg, presenter::Canned};
+    #[tokio::test]
+    async fn a_refused_revert_never_claims_success() {
+        let (hub, root) = world().await;
+        assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&root).status().unwrap().success());
+        for rebase in [false, true] {
+            if rebase { std::fs::create_dir(root.join(".git/rebase-merge")).unwrap() }
+            let reply = hub.hub.rpc_for("git.revert").unwrap().call(&hub.hub, &Caller { gen: "g".into(), client: 1 },
+                &json!(5), "git.revert", &json!({"thread":"ok","turn":94})).await.remove(0);
+            assert_eq!(reply["ok"], false);
+            let store = &hub.hub.store;
+            let row: Value = serde_json::from_str(&store.get(store.len() - 1).unwrap()).unwrap();
+            let text = row["summary"].as_str().unwrap();
+            assert_eq!(row["tone"], "error");
+            assert!(text.starts_with("Could not revert to turn 94"), "{text}");
+            assert!(text.contains(if rebase { "git rebase --continue" } else { "checkpoint" }), "{text}");
+        }
+    }
+
     /// A folder that does not answer is said so by every request about it, with the words and the code, and none calls it "not a repository" or empty.
     #[tokio::test] async fn a_silent_folder_is_an_answer_of_its_own() {
         let (hub, proj) = world().await; let root = proj.to_string_lossy().into_owned();
@@ -445,6 +531,87 @@ mod boundary_tests {
             json!({"$":"ThreadDeleted","id":"gone","at":3}), json!({"$":"ProjectRemoved","id":"p2","at":3})]).await.unwrap();
         (crate::hub::TestHub { hub, _tmp: home }, proj)
     }
+    #[tokio::test]
+    async fn r152_commit_leaves_replacement_unstaged() {
+        let (hub, proj) = world().await;
+        let git = |args: &[&str]| {
+            let r = std::process::Command::new("git").current_dir(proj.path())
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgSign=false"]).args(args).output().unwrap();
+            assert!(r.status.success());
+            String::from_utf8(r.stdout).unwrap()
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "--allow-empty", "-qm", "replacement"]);
+        let oid = "1".repeat(40);
+        hub.commit(&json!({"$":"SettingSet","key":"git.history.p1","value":format!("{oid} {oid}"),"at":5})).await.unwrap();
+        let who = Caller { gen: "g".into(), client: 1 };
+        let r = hub.rpc_for("git.act").unwrap().call(&hub, &who, &json!(7), "git.act",
+            &json!({"thread":"ok","action":"commit","message":"wrong folder"})).await.remove(0);
+        assert!(r["ok"] == false && r.to_string().contains("different Git history"), "{r}");
+        assert_eq!(git(&["log","-1","--format=%s"]).trim(), "replacement");
+        assert!(git(&["diff","--cached","--name-only"]).is_empty());
+    }
+    #[tokio::test]
+    async fn r152_known_base_and_confirmation_bound_to_notice() {
+        use super::history_guard::{check, notice, setting};
+        let (hub, proj) = world().await;
+        let git = |args: &[&str]| {
+            let r = std::process::Command::new("git").current_dir(proj.path())
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgSign=false"]).args(args).output().unwrap();
+            assert!(r.status.success());
+            String::from_utf8(r.stdout).unwrap().trim().to_string()
+        };
+        check(&hub, "ok", None).await.unwrap();
+        let other = "1".repeat(40);
+        hub.commit(&setting("git.history.p1", &other)).await.unwrap();
+        assert!(check(&hub, "ok", None).await.unwrap_err().contains("drive connected"));
+        assert!(!proj.join(".git").exists());
+        let empty = notice(&hub, "ok").await.unwrap();
+        git(&["init", "-q"]);
+        git(&["commit", "--allow-empty", "-qm", "replacement"]);
+        assert!(check(&hub, "ok", Some(&empty)).await.is_err());
+        let first = notice(&hub, "ok").await.unwrap();
+        assert!(check(&hub, "badwt", None).await.is_err());
+        // A routine cannot confirm, nor can a send after yet another change.
+        assert!(check(&hub, "ok", None).await.is_err());
+        git(&["commit", "--allow-empty", "-qm", "changed"]);
+        assert!(check(&hub, "ok", Some(&first)).await.is_err());
+        let current = notice(&hub, "ok").await.unwrap();
+        check(&hub, "ok", Some(&current)).await.unwrap();
+        check(&hub, "ok", None).await.unwrap();
+        assert!(notice(&hub, "ok").await.is_none());
+        check(&hub, "badwt", None).await.unwrap();
+        assert!(notice(&hub, "badwt").await.is_none());
+        let head = git(&["rev-parse","HEAD"]);
+        for known in [super::history_guard::remember(&format!("{other} {other}"), &head), format!("{other} {head}"), format!("{head} {other}")] {
+            hub.commit(&setting("git.history.p1", &known)).await.unwrap();
+            check(&hub, "ok", None).await.unwrap();
+        }
+    }
+    #[tokio::test]
+    async fn r126_discovery_reports_gits_ownership_refusal() {
+        // Keep Git's test switch out of the other parallel tests.
+        if std::env::var_os("GIT_TEST_ASSUME_DIFFERENT_OWNER").is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["files::boundary_tests::r126_discovery_reports_gits_ownership_refusal", "--exact", "--nocapture"])
+                .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1").env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", crate::plat::tmp::dir("empty-config").join("missing")).output().unwrap();
+            assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stderr));
+            assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+            return
+        }
+        let (hub, root) = world().await;
+        assert!(std::process::Command::new("git").env_remove("GIT_TEST_ASSUME_DIFFERENT_OWNER")
+            .args(["init", "-q"]).current_dir(&*root).status().unwrap().success());
+        for m in ["git.status", "git.review", "git.diff", "git.act", "files.git"] {
+            let result = hub.hub.rpc_for(m).unwrap().call(&hub.hub, &Caller { gen: "g".into(), client: 1 },
+                &json!(5), m, &json!({"thread":"ok","action":"commit"})).await.remove(0);
+            assert_eq!(result["ok"], false, "{m}: {result}");
+            assert!(result["result"]["text"].as_str().unwrap_or("").contains("git config --global --add safe.directory"), "{m}: {result}");
+        }
+        assert!(!root.join(".git/index").exists());
+    }
+
     const ROUTES: &[&str] = &["files.dir", "files.op", "files.read", "files.list", "git.status", "git.diff", "git.act", "git.revert", "git.review", "git.hunk", "history.refs", "history.resolve", "kicad.components", "boards.list", "mech.list", "mech.render",
         "review.bom", "review.checks", "review.tick", "review.comment", "review.code", "review.release", "review.released", "kicad.export10", "pdf.page", "file.open"];
     #[tokio::test] async fn every_folder_route_refuses_what_does_not_resolve() {
@@ -644,7 +811,10 @@ async fn files_git_now(hub: &Arc<Hub>, id: &Value, p: &Value) -> Value {
     // what the folder is called (the GPUI trail's first crumb, present/viewer.rs files_root_crumb): the web's header says the same
     let title = hub.model().await.threads.get(thread).map(|t| t.title.clone()).unwrap_or_default();
     let scope = crate::present::viewer::files_root_crumb(&cwd, &title);
-    let repo = match git::is_repo(&cwd).await { Ok(r) => r, Err(s) => return s.reply(id, thread) };
+    let repo = match git::repo_probe(&cwd).await {
+        Ok((_, Some(e))) => return json!({"t":"reply","id":id,"ok":false,"error":e,"result":{"text":e,"thread":thread}}),
+        Ok((r, None)) => r, Err(s) => return s.reply(id, thread),
+    };
     if !repo { return json!({"t":"reply","id":id,"ok":true,"result":{"badges":{},"repo":false,"root":cwd,"head":null,"thread":thread,"scope":scope}}) }
     let r = git::run_ro_env(&cwd, &["-c", "core.quotepath=false", "status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=normal"], &[("GIT_OPTIONAL_LOCKS", "0")]).await;
     if r.code != 0 { return json!({"t":"reply","id":id,"ok":false,"error":r.out.trim(),"result":{"text":r.out.trim(),"thread":thread}}) }

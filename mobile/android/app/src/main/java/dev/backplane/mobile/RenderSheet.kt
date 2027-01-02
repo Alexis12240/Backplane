@@ -15,6 +15,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import org.json.JSONObject
 
 internal fun renderBoard(tab: String, target: String?, selected: String?, fallback: String?): String? {
@@ -115,6 +116,7 @@ private fun JSONObject.choices(key: String): List<String> {
     var hdri by remember { mutableStateOf("") }
     var high by remember { mutableStateOf(true) }
     var result by remember { mutableStateOf<ByteArray?>(null) }
+    var changedRevision by remember { mutableStateOf<String?>(null) }
     var revision by remember { mutableStateOf<String?>(null) }
     var standinsNote by remember { mutableStateOf<String?>(null) }
     var request by remember { mutableIntStateOf(0) }
@@ -123,8 +125,10 @@ private fun JSONObject.choices(key: String): List<String> {
     val scope = rememberCoroutineScope()
     val shares = LocalShares.current
     var saveFailed by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf<ByteArray?>(null) }
     val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/png")) { uri ->
-        val bytes = result
+        val bytes = saving
+        saving = null
         if (uri != null && bytes != null) scope.launch {
             saveFailed = withContext(Dispatchers.IO) {
                 runCatching { requireNotNull(context.contentResolver.openOutputStream(uri)).use { it.write(bytes) } }.isFailure
@@ -138,14 +142,16 @@ private fun JSONObject.choices(key: String): List<String> {
         val expected = revision ?: return@LaunchedEffect
         while (isActive) {
             delay(900)
+            snapshotFlow { DataClient.foreground && DataClient.conn == DataClient.Conn.ONLINE }.first { it }
             val reply = runCatching {
                 DataClient.call("sexcrandr.pane", JSONObject().put("thread", thread)
                     .put("pcb", pcb).put("action", "revision").put("revision", expected))
             }.getOrNull() ?: continue
             ensureActive()
+            if (!DataClient.foreground) continue
             when (reply.optString("phase")) {
                 "board" -> { result = null; standinsNote = null; phase = "board"; revision = "" }
-                "changed" -> { request++; break }
+                "changed" -> { changedRevision = reply.optString("revision").takeIf { it.isNotBlank() }; request++; break }
                 "unavailable" -> break
             }
         }
@@ -153,6 +159,8 @@ private fun JSONObject.choices(key: String): List<String> {
 
     LaunchedEffect(request) {
         val previous = revision
+        val attempted = changedRevision
+        changedRevision = null
         revision = null
         var job = ""
         suspend fun call(action: String): JSONObject {
@@ -192,7 +200,7 @@ private fun JSONObject.choices(key: String): List<String> {
             } else if (previous != null && phase in listOf("busy", "failed", "board")) {
                 result = null
                 standinsNote = null
-                revision = previous
+                revision = if (phase == "failed") attempted ?: previous else previous
             }
         } catch (e: CancellationException) {
             throw e
@@ -200,7 +208,7 @@ private fun JSONObject.choices(key: String): List<String> {
             phase = "failed"
             result = null
             standinsNote = null
-            revision = previous
+            revision = attempted ?: previous
         } finally {
             if (job.isNotBlank()) withContext(NonCancellable) { runCatching { call("cancel") } }
         }
@@ -223,7 +231,7 @@ private fun JSONObject.choices(key: String): List<String> {
                         if (!DataClient.streamer) {
                             @OptIn(ExperimentalLayoutApi::class)
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                DBtn(Msg.common_save, true) { save.launch(name) }
+                                DBtn(Msg.common_save, true) { saving = bytes; save.launch(name) }
                                 // Android shares image bytes through a readable content URI.
                                 FileCopyButton(bytes, imageType = "image/png") {
                                     clipboardSnapshot(it, "render.png", bytes)

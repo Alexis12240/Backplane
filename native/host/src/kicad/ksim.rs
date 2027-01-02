@@ -1,6 +1,6 @@
 //! `kicad_sim`: a simulation step in one tool call (docs/kicad-sim.md), beside `kicad_edit` and in its style. An agent names parts by
 //! reference and signals as the Simulator does (`V(out)`, `I(R1)`); the hub opens the schematic, sends the fork's simulation commands
-//! (`kiapi.backplane.sim`, the runtime's capability `sim-run`), waits for ngspice, and answers numbers: operating-point values, measures
+//! (`kiapi.backplane.sim`, requires `sim-run` and `sim-safe-deck`), waits for ngspice, and answers numbers: operating-point values, measures
 //! (ksim_wave.rs), a table for a sweep, the value a tune found. Vectors stay in the hub unless asked for, and then come as a few points.
 //!
 //! [`run`] drives the ops over the same `Call` `kicad_edit` uses (the document's one-writer lock, the co-editing actor name, the save's
@@ -10,15 +10,9 @@ use super::{acts, kedit::{self, Call}, ksim_parts as kp, ksim_wave::{self as kw,
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
-/// The runtime's capability for the simulation commands, and the first Backplane KiCad that has it.
-pub const CAP: &str = "sim-run";
-pub const NEEDS: &str = "bp.13.2";
+pub use super::kserve::{safe_sim, SIM_REQUIREMENT};
 const C: &str = "kiapi.common.commands.";
 const P: &str = "kiapi.backplane.sim.";
-/// What an older KiCad is answered.
-pub fn no_sim(version: &str) -> String {
-    format!("this KiCad has no simulation{}: kicad_sim needs Backplane KiCad {NEEDS} or newer (Settings, KiCad)", if version.is_empty() { String::new() } else { format!(" (it is {version})") })
-}
 
 /// The ops: (name, whether it changes the design, its shape, what it does).
 pub const OPS: &[(&str, bool, &str, &str)] = &[
@@ -32,7 +26,7 @@ pub const OPS: &[(&str, bool, &str, &str)] = &[
     ("probe", true, "{probe: signals | {pin: \"R1.2\", name}}", "name what to read: signals join the saved analysis' traces and this call's runs; a pin gets a net label first"),
     ("analysis", true, "{analysis: \".ac dec 20 1 1meg\", signals?, tab?} | {analysis: true}", "save the analysis with the design (what the person's Simulator opens with); true reads what is saved"),
     ("run", false, "{run: \".tran 1u 10m\" | true, set?: {R1: \"2k\", \"V1.dc\": 3.3}, signals?, measures?, waves?, directives?, options?, tstart?, max_points?, max_run_points?, retry?, netlist?, log?, timeout?, show?}",
-        "run an analysis (true: the saved one) and answer operating-point values, measures and a line per signal; `set` values are for this run only; `waves: true` (or a point count) adds each signal as a few points; `directives` are netlist lines for this run (.options, .ic, .include, .model), `options` KiCad's netlist options ({save_all_currents: false}); a transient that does not converge is tried again with gear, looser tolerances, then a smaller step (`needed` says which; `retry: false` leaves it); a long transient: `tstart: \"8m\"` keeps only the data from then on (measure the end of a run this way), `timeout` is its limit in seconds (120; the run is stopped there and the answer says how far it was), 200000 points of each signal are read (`thinned` says so; `max_points` for more)"),
+        "run an analysis (true: the saved one) and answer operating-point values, measures and a line per signal; `set` values are for this run only; `waves: true` (or a point count) adds each signal as a few points; `directives` are single data lines for this run (.options, .ic, .model, .param, .include). `options` sets KiCad's netlist options ({save_all_currents: false}); a transient that does not converge is tried again with gear, looser tolerances, then a smaller step (`needed` says which; `retry: false` leaves it); a long transient: `tstart: \"8m\"` keeps only the data from then on (measure the end of a run this way), `timeout` is its limit in seconds (120; the run is stopped there and the answer says how far it was), 200000 points of each signal are read (`thinned` says so; `max_points` for more)"),
     ("loopgain", false, "{loopgain: \"U1.2\", run?: \".ac dec 50 1 100meg\", set?, directives?, waves?}", "a feedback loop's gain, broken at a pin (reference.pin number) in the netlist only: crossover frequency, phase margin, gain margin and DC loop gain (Tian's method: voltage and current injection combined, the operating point kept); `waves` adds the curve"),
     ("case", false, "{case: name, directives?, set?, at?: {device: [pad, pad]}, fault?: refs, limits?: [{part, amps | watts, source} | {pad, to?, volts: [least, most], source}], run?: \".tran 1m 2\", tstart?, lamps?: [{part, amps, mcd?, deg?, nm?, source}], programs?: {part: file.hex}, note?}",
         "put the circuit's operating point on the board: an .op with the current into every pin that has a model, kept in the Power panel beside the design, which paints each net's volts and the current's way over the copper and names what is past its limit. First the circuit as it should be (no `fault`), then one case a fault, the fault in `directives` or `set` as for a run and the faulted parts in `fault`. `at` says which pads each device of the directives touches, its first node first (a supply V: [the pad at +, the pad at -]). A limit needs the `source` it was read in (datasheet, revision, line); `note` says where the models come from and what is assumed. With `run`, a transient in place of the steady state, the board is seen at work: volts and current change along the tracks and the LEDs light by their current. Choose a stretch the eye can follow, a few of what it does (some blinks, one power-up), as 48 instants are kept of it; a supply that comes up needs a source with a ramp or a pulse. Buttons, switches, potentiometers and the connector a supply comes in by are worked by hand on the 3D page while the circuit runs: they need no model, so exclude them from simulation and the case puts them in by their symbol or footprint, and give the supply its connector in `at`. Firmware is not run here: give the pins of a programmable part as sources in `directives`, with `at`, and say so in `note`. `programs` names the compiled program of an ATmega328P (model MCU_ATMEGA328P), which runs when a person works the parts in the 3D. `lamps`: the current an LED's datasheet gives its light at (20 mA is assumed otherwise), and from the same place its luminous intensity `mcd`, full angle at half of it `deg` and dominant wavelength `nm`: the 3D shines by them. The schematic and its board must have the same nets"),
@@ -202,18 +196,59 @@ pub fn parse_measures(v: &Value) -> Result<Vec<(String, Meas)>, String> {
 }
 /// The measures of a finished run: {name: number}, a measure that could not be taken as "failed: why".
 pub fn measures_of(resp: &Value, meas: &[(String, Meas)]) -> Value {
-    let mut out = Map::new();
-    for (name, m) in meas {
+    measures_with(resp, meas, |of| sig_of(resp, of))
+}
+
+// Group exact expressions only within this response. Keep one decoded signal at a
+// time, even for interleaved measures, and assemble the answer in request order.
+fn measures_with(resp: &Value, meas: &[(String, Meas)], mut decode: impl FnMut(&str) -> Result<Sig, String>) -> Value {
+    let mut groups = std::collections::HashMap::<&str, Vec<_>>::new();
+    let mut answers = vec![Value::Null; meas.len()];
+    for (i, (name, m)) in meas.iter().enumerate() {
         let v = match m {
-            Meas::Hub { measure, of, params } => sig_of(resp, of).and_then(|sig| kw::measure(measure, params, &sig)).map(|v| round_all(&v)),
+            Meas::Hub { measure, of, params } => {
+                groups.entry(of).or_default().push((i, measure, params));
+                continue
+            }
             Meas::Raw(_) => match resp["measures"].as_array().into_iter().flatten().find(|x| s(x, "name").eq_ignore_ascii_case(name)) {
                 Some(x) if x["failed"] != true => Ok(r6(x["value"].as_f64().unwrap_or(f64::NAN))),
                 Some(x) => Err(if s(x, "error").is_empty() { "ngspice gave no value (the condition never happened in the data)".to_string() } else { s(x, "error").chars().take(160).collect() }),
                 None => Err("ngspice answered no such measure".into()) },
         };
-        out.insert(name.clone(), v.unwrap_or_else(|e| json!(format!("failed: {e}"))));
+        answers[i] = v.unwrap_or_else(|e| json!(format!("failed: {e}")));
     }
-    Value::Object(out)
+    for (of, group) in groups {
+        let sig = decode(of);
+        for (i, measure, params) in group {
+            answers[i] = sig.as_ref().map_err(Clone::clone)
+                .and_then(|s| kw::measure(measure, params, s))
+                .map(|v| round_all(&v))
+                .unwrap_or_else(|e| json!(format!("failed: {e}")));
+        }
+    }
+    Value::Object(meas.iter().map(|(name, _)| name.clone()).zip(answers).collect())
+}
+
+#[cfg(test)]
+#[test]
+fn repeated_measures_decode_once_per_response() {
+    let hub = |of: &str, x: f64| Meas::Hub { of: of.into(), measure: "at".into(), params: json!({"x": x}) };
+    let ms = vec![
+        ("first".into(), hub("a", 0.0)), ("bad".into(), hub("missing", 1.0)),
+        ("raw".into(), Meas::Raw("raw".into())), ("other".into(), hub("b", 0.5)),
+        ("last".into(), hub("a", 1.0)), ("bad2".into(), hub("missing", 0.0)),
+    ];
+    for end in [3.0, 5.0] {
+        let mut calls = vec![];
+        let answer = measures_with(&json!({"measures":[{"name":"raw","value":7.0}]}), &ms, |of| {
+            calls.push(of.to_string());
+            if of == "missing" { return Err("absent".into()) }
+            Ok(Sig::real(vec![0.0, 1.0], if of == "a" { vec![1.0, end] } else { vec![2.0, 4.0] }))
+        });
+        calls.sort();
+        assert_eq!(calls, ["a", "b", "missing"]);
+        assert_eq!(answer.to_string(), json!({"first":1.0,"bad":"failed: absent","raw":7.0,"other":3.0,"last":end,"bad2":"failed: absent"}).to_string());
+    }
 }
 /// A run's problems as lines: the fork's, else what ngspice's console says, else the status in words. Errors first, eight at most.
 pub fn problem_lines(resp: &Value) -> Vec<String> {
@@ -283,12 +318,99 @@ pub fn smaller_step(command: &str) -> String {
     for l in lines { out.push('\n'); out.push_str(l) }
     out
 }
+// Validate the final IPC request, including generated sweep and retry inputs. Only the
+// runtime sees the complete circuit, so file directives need its recursive validation.
+fn sim_field(t: &str) -> Result<(), String> {
+    if t.chars().any(|c| (c.is_control() && c != '\t') || matches!(c, '`' | ';' | '\\')) {
+        return Err("expected one SPICE data line without command syntax".into())
+    }
+    Ok(())
+}
+
+// A model selects an implementation in the solver. Accept literal types for
+// built-in devices and self-contained code models only. Keep in sync with
+// the Backplane-eCAD runtime's data_card policy.
+fn check_model(card: &str) -> Result<(), String> {
+    const TYPES: &[&str] = &[
+        "r", "res", "c", "cap", "l", "ind", "d", "npn", "pnp",
+        "njf", "pjf", "nmf", "pmf", "nhfet", "phfet", "nmos", "pmos", "vdmos",
+        "sw", "csw", "vswitch", "iswitch", "urc", "ltra", "cpl", "txl", "gain",
+        "summer", "mult", "divide", "pwl", "aswitch", "pswitch", "zener", "limiter", "climit",
+        "ilimit", "hyst", "int", "d_dt", "delay", "slew", "sine", "square", "triangle",
+        "oneshot", "s_xfer", "potentiometer", "capacitor", "inductor", "diode", "memristor", "cmeter", "lmeter",
+        "spice2poly", "adc_bridge", "dac_bridge", "bidir_bridge", "d_osc", "d_pwm", "d_buffer", "d_inverter", "d_and",
+        "d_nand", "d_or", "d_nor", "d_xor", "d_xnor", "d_tristate", "d_pullup", "d_pulldown", "d_dff",
+        "d_jkff", "d_tff", "d_srff", "d_dlatch", "d_srlatch", "d_lut", "d_genlut", "d_ram", "d_fdiv",
+        "d_to_real", "real_delay", "real_gain", "real_to_v"
+    ];
+    let mut fields = card.split_ascii_whitespace();
+    let directive = fields.next().unwrap_or("");
+    let name = fields.next().unwrap_or("");
+    let kind = fields.next().unwrap_or("").split('(').next().unwrap_or("").to_ascii_lowercase();
+    if !directive.eq_ignore_ascii_case(".model") || name.is_empty()
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:+-".contains(&b))
+        || !TYPES.contains(&kind.as_str())
+    {
+        return Err("expected a literal .model name and a supported, self-contained model type".into());
+    }
+    Ok(())
+}
+
+fn simulation_input(msg: &Value, allow_files: bool) -> Result<(), String> {
+    for d in msg["directives"].as_array().into_iter().flatten() {
+        let line = d.as_str().ok_or("expected a SPICE directive as text")?;
+        sim_field(line)?;
+        let word = line.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+        match word.as_str() {
+            ".option" | ".options" | ".ic" | ".nodeset" | ".param" | ".temp" |
+            ".save" | ".probe" | ".meas" | ".measure" | ".func" | ".global" => (),
+            ".model" => check_model(line)?,
+            ".inc" | ".include" | ".lib" => if !allow_files {
+                return Err("file directives are not supported in saved probe settings".into())
+            },
+            _ => return Err(format!("unsupported SPICE run directive `{word}`")),
+        }
+    }
+    for field in ["signals", "measures"] {
+        for x in msg[field].as_array().into_iter().flatten() {
+            let text = x.as_str().ok_or("expected SPICE signal or measure text")?;
+            sim_field(text)?;
+            if field == "measures" && text.contains(['$', '&', '|', '<', '>']) {
+                return Err("unsupported command syntax in SPICE measure".into())
+            }
+        }
+    }
+    for saved in msg["measurements"].as_array().into_iter().flatten() {
+        let expr = s(saved, "expr");
+        sim_field(expr)?;
+        sim_field(s(saved, "format"))?;
+        if expr.contains(['$', '&', '|', '<', '>']) {
+            return Err("unsupported command syntax in saved SPICE measurement".into())
+        }
+    }
+    for item in msg["overrides"].as_array().into_iter().flatten() {
+        for field in ["reference", "field", "value"] { sim_field(s(item, field))? }
+    }
+    let cmd = s(msg, "command");
+    if !cmd.is_empty() { command_of(cmd)?; }
+    Ok(())
+}
+
 /// An analysis line as ngspice takes it: its leading dot added, its first word one of ngspice's analyses.
 pub fn command_of(text: &str) -> Result<String, String> {
     let t = text.trim(); if t.is_empty() { return Err("an analysis is a line such as \".tran 1u 10m\", \".ac dec 20 1 1meg\", \".op\", \".dc V1 0 5 0.1\"".into()) }
     let t = if t.starts_with('.') { t.to_string() } else { format!(".{t}") };
     let word = t[1..].split_whitespace().next().unwrap_or("").to_ascii_lowercase();
     if !matches!(word.as_str(), "op" | "tran" | "ac" | "dc" | "noise" | "pz" | "tf" | "sp" | "disto" | "sens") { return Err(format!("`.{word}` is not an analysis: .op, .tran, .ac, .dc, .noise, .pz, .tf, .sp (an FFT is a .tran line, then a line \"fft v(out)\")")) }
+    for (i, line) in t.lines().enumerate() {
+        sim_field(line)?;
+        if i > 0 {
+            let word = line.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+            if !matches!(word.as_str(), "fft" | ".fft" | "linearize") || line.contains(['$', '&', '|', '<', '>']) {
+                return Err("only FFT and linearize may follow a SPICE analysis".into())
+            }
+        }
+    }
     Ok(t)
 }
 /// `set: {R1: "2k", "V1.dc": 3.3}` as overrides: a part's value, or one of its parameters after a dot.
@@ -316,6 +438,10 @@ struct Sim<'a> { c: &'a dyn Call, path: &'a str, ctx: &'a Ctx, doc: Value,
 impl Sim<'_> {
     /// One command; KiCad's task gate (a check or a refill is running) is waited out as `kicad_edit` does.
     async fn call(&self, name: &str, msg: Value) -> Result<Value, String> {
+        if matches!(name, "RunSimulation" | "GetSimulationNetlist" | "SetSimulationSetup") {
+            if !safe_sim(&self.c.caps()) { return Err(SIM_REQUIREMENT.into()) }
+            simulation_input(&msg, true)?;
+        }
         let ty = if name.contains('.') { name.to_string() } else { format!("{P}{name}") }; let until = std::time::Instant::now() + kedit::BUSY_WAIT;
         loop { match self.c.call(&ty, msg.clone()).await { Err(e) if kedit::task_busy(&e) && std::time::Instant::now() < until => tokio::time::sleep(kedit::BUSY_STEP).await, r => return r } }
     }
@@ -692,14 +818,18 @@ impl Sim<'_> {
                 }
                 Ok(json!({"source": out})) }
             "probe" => { let t = &op["probe"]; let mut names = refs_of(t); let mut out = json!({});
+                // Check saved setup and incoming traces before creating a persistent label.
+                let setup = self.call("GetSimulationSetup", json!({"document": self.doc})).await?;
+                let saved = setup["setup"]["tabs"].as_array().and_then(|t| t.first());
+                if let Some(tab) = saved { simulation_input(tab, false)? }
+                for trace in &names { sim_field(trace)? }
                 if let Some(pin) = t["pin"].as_str() { let name = t["name"].as_str().ok_or("a probe on a pin needs a name for its net: {pin: \"R1.2\", name: \"MID\"}")?;
+                    sim_field(name)?;
                     self.edit(json!([{"add": [{"label": {"text": name, "at": pin}}]}]), &format!("kicad_sim: probe {name}")).await?;
                     names.push(format!("V({name})")); out["label"] = json!({"text": name, "at": pin}) }
                 if names.is_empty() { return Err("probe names signals (\"V(out)\", [\"V(out)\", \"I(R1)\"]) or a pin to label: {pin: \"R1.2\", name: \"MID\"}".into()) }
                 for n in &names { if !self.probes.iter().any(|p| key(p) == key(n)) { self.probes.push(n.clone()) } }
-                // they join the saved analysis' traces, when one is saved
-                let setup = self.call("GetSimulationSetup", json!({"document": self.doc})).await?;
-                match setup["setup"]["tabs"].as_array().and_then(|t| t.first()) {
+                match saved {
                     Some(tab) => { let mut sigs: Vec<String> = tab["signals"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
                         for n in &names { if !sigs.iter().any(|x| key(x) == key(n)) { sigs.push(n.clone()) } }
                         let r = self.call("SetSimulationSetup", json!({"document": self.doc, "command": s(tab, "command"), "options": tab["options"], "signals": sigs, "measurements": tab["measurements"], "tab": 0})).await?;
@@ -848,7 +978,7 @@ pub async fn run(c: &dyn Call, path: &str, a: &Value, ctx: &Ctx) -> (Result<Valu
     let ops = match &a["ops"] { Value::Array(o) if !o.is_empty() => o.clone(), _ => return (Err(format!("ops is a list of simulation steps: {OP_NAMES}")), vec![]) };
     if let Some((i, _)) = ops.iter().enumerate().find(|(_, o)| verb(o).is_empty()) { return (Err(format!("op {}: an op is one of {OP_NAMES}", i + 1)), vec![]) }
     if !path.ends_with(".kicad_sch") { return (Err("path is the schematic (.kicad_sch) to simulate".into()), vec![]) }
-    if !c.caps().iter().any(|x| x == CAP) { return (Err(no_sim("")), vec![]) }
+    if !safe_sim(&c.caps()) { return (Err(SIM_REQUIREMENT.into()), vec![]) }
     let doc = match open(c, path).await { Ok(d) => d, Err(e) => return (Err(e), vec![]) };
     let mut sim = Sim { c, path, ctx, doc, wrote: false, saved: None, models_changed: false, probes: vec![], log: vec![], runs: vec![], lookups: vec![], breaks: vec![], retries: vec![], rung: None, scanned: None };
     let (mut results, mut failure, mut skipped) = (vec![], None, 0);
@@ -941,7 +1071,7 @@ mod tests {
     fn fake() -> Fake {
         let parts = [part("R1", "10k", "Device:R", "R"), part("C1", "10n", "Device:C", "C"), part("R2", "10k", "Device:R", "R"), part("R3", "10k", "Device:R", "R"), part("V1", "1", "Simulation_SPICE:VDC", "V"),
             part("U1", "LM358", "Amplifier_Operational:LM358", ""), part("J1", "Conn_01x02", "Connector_Generic:Conn_01x02", ""), part("TP1", "TestPoint", "Connector:TestPoint", ""), part("H1", "MountingHole", "Mechanical:MountingHole", "")];
-        Fake { made: Mutex::new(vec![]), log: Mutex::new(vec![]), caps: vec![CAP.into()], parts: Mutex::new(parts.into_iter().map(|p| (s(&p, "reference").to_string(), p)).collect()), setup: Mutex::new(vec![]), mode: "", polls: Mutex::new(0), save: json!({}) }
+        Fake { made: Mutex::new(vec![]), log: Mutex::new(vec![]), caps: vec!["sim-run".into(), "sim-safe-deck".into()], parts: Mutex::new(parts.into_iter().map(|p| (s(&p, "reference").to_string(), p)).collect()), setup: Mutex::new(vec![]), mode: "", polls: Mutex::new(0), save: json!({}) }
     }
     impl Fake {
         fn value(&self, r: &str, overrides: &Value) -> f64 {
@@ -1059,6 +1189,60 @@ mod tests {
     }
     fn go(f: &Fake, ops: Value) -> Value { go_in(f, Path::new("/nonexistent-ksim"), ops).0.unwrap_or_else(|e| panic!("{e}")) }
     fn sent(f: &Fake, ty: &str) -> Vec<Value> { f.log.lock().unwrap().iter().filter(|(t, _)| t == ty).map(|(_, m)| m.clone()).collect() }
+    #[test]
+    fn plain_op_requires_both_capabilities_before_opening_the_schematic() {
+        for caps in [vec![], vec!["sim-run"], vec!["sim-safe-deck"], vec!["sim-run", "sim-safe-deck-old"]] {
+            let mut f = fake();
+            f.caps = caps.into_iter().map(String::from).collect();
+            for op in [json!({"run":".op"}), json!({"run":true}), json!({"run":".op","directives":[".include model.lib"]})] {
+                let (result, log) = go_in(&f, Path::new("/x"), json!([op]));
+                assert_eq!(result.unwrap_err(), SIM_REQUIREMENT);
+                assert!(log.is_empty() && f.log.lock().unwrap().is_empty());
+            }
+        }
+        let f = fake();
+        go(&f, json!([{"run":".op"}, {"run":".op","directives":[".include model.lib"]}]));
+        let runs = sent(&f, "RunSimulation");
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0]["command"], ".op");
+        assert_eq!(runs[1]["directives"], json!([".include model.lib"]));
+    }
+    #[test]
+    fn simulation_rejects_commands_before_ipc() {
+        for op in [json!({"run":".op", "directives":[" .CoNtRoL"]}),
+                   json!({"run":".op", "directives":[".include model.lib\n.endc"]}),
+                   json!({"run":".op", "directives":[".param a=1\n.endc"]}),
+                   json!({"run":".op", "set":{"R1":"10k\r.endc"}}),
+                   json!({"run":".op\n.control"}), json!({"analysis":".op\n.endc"})] {
+            let f = fake();
+            let _ = go_in(&f, Path::new("/x"), json!([op]));
+            assert!(sent(&f, "RunSimulation").is_empty() && sent(&f, "SetSimulationSetup").is_empty(), "{op}");
+        }
+        assert!(simulation_input(&json!({"directives":[".inc x.lib", ".options method=gear"]}), true).is_ok());
+        assert!(command_of(".tran 1u 1m\nfft v(out)").is_ok());
+    }
+    #[test]
+    fn invalid_saved_analysis_leaves_probe_label_unmodified() {
+        let f = fake();
+        f.setup.lock().unwrap().push(json!({"command":".op\n.control", "signals":[]}));
+        let _ = go_in(&f, Path::new("/x"), json!([{"probe":{"pin":"R1.2","name":"MID"}}]));
+        assert_eq!(sent(&f, "GetSimulationSetup").len(), 1);
+        assert!(sent(&f, "CreateItems").is_empty() && sent(&f, "SetSimulationSetup").is_empty());
+    }
+    #[test]
+    fn model_types_and_saved_measurements_are_checked_before_ipc() {
+        for kind in ["d_process", "D_CoSim", "d_source", "d_state", "filesource", "table2d", "table3d", "{type}", "unknown"] {
+            let msg = json!({"directives": [format!(".MODEL test {kind}()")]});
+            for allow_files in [false, true] { assert!(simulation_input(&msg, allow_files).is_err()); }
+        }
+        assert!(simulation_input(&json!({"directives":[".model 1N4148 D(Is=1n)", ".model gate d_and"]}), false).is_ok());
+        assert!(simulation_input(&json!({"measurements":[{"expr":"max v(out)", "format":"3V"}]}), false).is_ok());
+        for field in ["expr","format"] {
+            let mut msg = json!({"measurements":[{}]});
+            msg["measurements"][0][field] = json!("value\n.endc");
+            for allow_files in [false, true] { assert!(simulation_input(&msg, allow_files).is_err()); }
+        }
+    }
     fn near(got: &Value, want: f64, rel: f64) -> bool { got.as_f64().is_some_and(|g| (g - want).abs() <= rel * want.abs()) }
     const FC: f64 = 1591.549430918953; // 1 / (2 pi 10k 10n)
 

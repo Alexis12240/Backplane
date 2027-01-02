@@ -6,7 +6,7 @@
 //! `bots.list` → `{bots:[{id,name,thread,uber}], rooms:[{id,name,members}]}` · `bot.say {bot, text, clientId?}` → `{}` · `room.posts {room, limit?}` → `{posts}` · `room.post {room, text, clientId?}` → `{}`.
 //! Viewers (feature "viewers", "files", "browser"; the hub's own kicad.watch, files, mech and bots.browser requests, run for the thread's folder):
 //! `viewer.files {thread}` → `{root, pro, pcb, sch}` (the project's canonical KiCad files) · `viewer.watch {thread, kind: board|schematic|3d|3d-bare|3d-full|split|"" (stop), path?, tree?}` → `{root}`:
-//! the plot frames then arrive on this socket as binary CBOR (`{t:"plot", key, fam, cs, box, edge, thick}`, a 3D model `{key, box3, n, mesh}`: kicad/plot.rs), `{t:"plot", key, none}` as JSON ·
+//! the plot frames then arrive on this socket as binary CBOR (`{t:"plot", key, fam, cs, box, edge, thick}`, a 3D model `{key, box3, n, mesh}`: kicad/plot.rs), `{t:"plot", key, none}` the same way ·
 //! `viewer.layers {kind, present, off, focus, action?, value?}` → the menu and masks (present/viewer.rs `layer_reply`) · `viewer.refs {thread}` → `{refs:[{kind,label,commit}]}` · `viewer.compare {thread, kind, commit, bits?, path?}` → `{root}` ·
 //! `viewer.probe {key,name,value}` → `{matches}`, `viewer.info {key,at,idx}` → `{info}` · `files.entries {thread, path?}` → `{dir, entries:[{dir,size,name}]}` ·
 //! `mech.list {thread}` → the hub's listing · bytes of a file: GET /files/get?thread=&path=&token= · `browser {thread, op, ...}` → `{}` (bots.browser for the thread's page: takeover, handback, click {x,y 0..1000},
@@ -86,7 +86,7 @@ async fn picker(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> {
     let now = if th.is_empty() { Value::Null } else { thread_now(hub, th).await? };
     let far_link = far_link_of(p);
     let is_far = !far_link.is_empty();
-    // a new thread: what the phone has chosen so far, else the hub's default agent, and approvals on (the phones' default)
+    // a new thread: what the phone has chosen so far, else what `thread.create` gives one that names nothing: the hub's default agent and model, and `new_thread_runtime`
     let setting = |k: &str| crate::statehost::policies().and_then(|x| x.with_state(|st| st.settings.get(k).cloned())).flatten().unwrap_or_default();
     let pick = |k: &str, dflt: String| if p.get(k).is_some() { s(p, k).to_string() } else if th.is_empty() { dflt } else { s(&now, k).to_string() };
     let info = models_info_for(hub, &far_link);
@@ -103,7 +103,7 @@ async fn picker(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> {
     let info = if !is_far && !th.is_empty() && p.get("provider").is_none() { crate::statehost::policies().and_then(|x| x.with_state(|st| crate::present::keys::info_for_thread(st, th, &info))).unwrap_or(info) } else { info };
     let model = crate::settings::models::sanitize_model(&provider, &raw_model, info.is_object().then_some(&info));
     let models = crate::settings::models::all_value_of(&info);
-    let mut out = picker_sections_of(&info, &models, &provider, &model, &pick("effort", String::new()), &pick("speed", String::new()), &pick("runtime", "approval-required".into()));
+    let mut out = picker_sections_of(&info, &models, &provider, &model, &pick("effort", String::new()), &pick("speed", String::new()), &pick("runtime", new_thread_runtime(hub).into()));
     let ent_pol = crate::enterprise::policy::state_for(&hub.cfg.home);
     if ent_pol.is_enforced() {
         if let Some(sections) = out["sections"].as_array_mut() {
@@ -154,6 +154,12 @@ pub fn queue_now(thread: &str) -> Value {
         let (rows, more) = crate::session::composer::queue_json(st.queue.get(thread).map(Vec::as_slice).unwrap_or(&[]), running);
         json!({"rows":rows,"more":more})
     })).map(|mut q| { with_unsent(&mut q, thread); q }).unwrap_or_else(|| { let mut q = json!({"rows":[],"more":""}); with_unsent(&mut q, thread); q })
+}
+/// Authoritative text of a queued message from policy state (so `q-edit` never returns stale caller text).
+fn queued_text(hub: &Hub, thread: &str, msg: &str) -> Option<String> {
+    crate::statehost::policy_of(hub)
+        .and_then(|p| p.with_state(|st| st.queue.get(thread).and_then(|q| q.iter().find(|(m, _)| m == msg).map(|(_, t)| t.clone()))).flatten())
+        .or_else(|| crate::statehost::policies().and_then(|p| p.with_state(|st| st.queue.get(thread).and_then(|q| q.iter().find(|(m, _)| m == msg).map(|(_, t)| t.clone()))).flatten()))
 }
 /// A thread elsewhere's messages that have not reached its machine go first (net/farsend.rs rows: Sending, Unsent, Refused; Edit and Remove are o-edit, o-remove).
 fn with_unsent(q: &mut Value, thread: &str) {
@@ -356,7 +362,7 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
         }
         "chats.list" => Box::pin(chats(hub, p)).await,
         "device.register" | "device.drop" | "device.prefs" | "push.seen" | "push.clear" | "desk.look" => rpc(hub, c, m, p.clone()).await.map(|_| json!({})),
-        "push.state" | "push.status" | "push.test" => rpc(hub, c, m, p.clone()).await.map(|r| r["result"].clone()),
+        "push.state" | "push.status" | "push.test" | "push.mark_all_read" => rpc(hub, c, m, p.clone()).await.map(|r| r["result"].clone()),
         "push.prefs" => {
             for k in [crate::push::QUIET, crate::push::QUIET_URGENT, crate::push::DESK_TIMEOUT] { if let Some(v) = p[k].as_str() { if let Err(e) = rpc(hub, c, "setting.set", json!({"key":k,"value":v})).await { return Some(Err(e)) } } }
             Ok(json!({}))
@@ -479,7 +485,7 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
             let mut refs = if mn::has_ref_word(&text) { crate::statehost::with_state_of(hub, |st| mn::refs_plain(st, &text)).unwrap_or_default() } else { vec![] };
             if mn::has_skill_word(&text) { refs.extend(tokio::task::spawn_blocking(move || super::skill_scope_of(&th).map(|sc| mn::skill_refs(&sc, &text)).unwrap_or_default()).await.unwrap_or_default()); }
             Ok(json!({"refs": refs})) }
-        "viewer.redline" | "viewer.optimize" | "viewer.files" | "viewer.eda" | "viewer.watch" | "viewer.probe" | "viewer.resync" | "viewer.info" | "viewer.layers" | "viewer.refs" | "viewer.compare" | "viewer.rail" | "viewer.follow" | "viewer.layout" | "viewer.layout.act" | "files.entries" | "mech.list" | "browser" => Box::pin(viewers(hub, c, m, p, is_browser)).await?,
+        "viewer.redline" | "viewer.optimize" | "viewer.files" | "viewer.eda" | "viewer.watch" | "viewer.probe" | "viewer.resync" | "viewer.box_select" | "viewer.mech_select" | "viewer.info" | "viewer.layers" | "viewer.refs" | "viewer.compare" | "viewer.rail" | "viewer.follow" | "viewer.layout" | "viewer.layout.act" | "files.entries" | "mech.list" | "browser" => Box::pin(viewers(hub, c, m, p, is_browser)).await?,
         // the side explorer and the editor (files/explore.rs): a file loaded with its hash, the guarded save, trash, duplicate, new file and
         // the other `files.op`s (`files.act {thread, op, path, to?, text?, base?}`), git's badges, and the OS's reveal / open on this machine
         "files.load" => rpc(hub, c, "files.op", json!({"thread":s(p, "thread"),"op":"load","path":s(p, "path"),"have":s(p, "have")})).await.map(result),
@@ -514,7 +520,7 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
         "kicad.blood.install" => {
             let version = s(p, "version");
             if p["consent"] != true || !crate::files::kicad::install::blood_package().is_some_and(|bp| bp.version == version && crate::files::kicad::install::is_blood_package(bp)) {
-                Err(err("Choose a KiCad Blood version and confirm the installation."))
+                Err(err("Choose a Backplane-eCAD version and confirm the installation."))
             } else {
                 crate::files::kicad::install::install_version(hub, true, Some(version)).await.map(|_| json!({"started":true})).map_err(|e| err(e))
             }
@@ -540,7 +546,7 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
                     let mut view = row(json!({}))?;
                     // Editors shows the active runtime and optional rollback only.
                     let cli = std::path::Path::new(s(&info, "kicad.cli")).file_name().and_then(|n| n.to_str());
-                    // Regular KiCad chosen: Go back is taking effect, or it is gone from disk and the row offers KiCad Blood again.
+                    // Regular KiCad chosen: Go back is taking effect, or it is gone from disk and the row offers Backplane-eCAD again.
                     let active = (matches!(cli, Some("blood-kicad-cli" | "blood-kicad-cli.exe"))
                         || install::is_blood_version(s(&info, "kicad.package_version")))
                         && st.settings.get("kicad.engine").map(String::as_str) != Some("legacy");
@@ -589,7 +595,12 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
         "limits.set" => {
             let (key, val) = (s(p, "key"), s(p, "value"));
             match limits_set_request(key, val) {
-                Ok((method, params, stored)) => rpc(hub, c, method, params).await.map(|_| json!({"key": key, "value": stored})),
+                Ok((method, params, stored)) => rpc(hub, c, method, params).await.map(|_| {
+                    if key == crate::voice::AUTO_SEND {
+                        if let Some(voice) = hub.voice_service.get() { voice.auto_send_changed(); }
+                    }
+                    json!({"key": key, "value": stored})
+                }),
                 Err(e) => Err(err(e)),
             }
         }
@@ -614,7 +625,10 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
         "queue.act" => { let (th, v) = (s(p, "thread"), s(p, "value")); let (msg, rest) = v.split_once('\u{1f}').unwrap_or((v, "")); match s(p, "action") {
             "q-steer" => rpc(hub, c, "queue.steer", json!({"thread":th,"msg":msg})).await.map(|_| json!({})),
             "q-remove" => rpc(hub, c, "queue.remove", json!({"thread":th,"msg":msg})).await.map(|_| json!({})),
-            "q-edit" => rpc(hub, c, "queue.remove", json!({"thread":th,"msg":msg})).await.map(|_| json!({"text":rest})),
+            "q-edit" => {
+                let text = queued_text(hub, th, msg).unwrap_or_else(|| rest.to_string());
+                rpc(hub, c, "queue.remove", json!({"thread":th,"msg":msg})).await.map(|_| json!({"text":text}))
+            }
             "q-up" => match rest.parse::<u64>() { Ok(to) => rpc(hub, c, "queue.move", json!({"thread":th,"msg":msg,"to":to})).await.map(|_| json!({})), Err(_) => Err(err("q-up: <msg>\u{1f}<place>")) },
             "q-resume" => rpc(hub, c, "queue.resume", json!({"thread":th})).await.map(|_| json!({})),
             // a message that has not reached the thread's machine: out of the hub's outbox (o-edit answers its text for the draft)
@@ -639,8 +653,12 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
                 let root = { let m = hub.model().await; m.projects.get(pr).filter(|x| !x.removed).map(|x| x.root.clone()).unwrap_or_default() };
                 if root.is_empty() { return Some(Err(err("Choose an existing project."))) }
                 // the files only: the page draws no git rows, so no `git log` or `gh pr list` runs for it
-                // (a folder that cannot be read answers an empty page, as the desktop's does: the error is inside the snapshot)
+                // (an unreadable folder puts its error inside the snapshot)
                 crate::commands::home::read_plain(&root, &json!({"project":pr})).await };
+            // Phones read only the goal and board list. Preserve their empty page when the folder is gone.
+            if is_browser {
+                if let Some(why) = snap["error"].as_str().filter(|s| !s.is_empty()) { return Some(Err(err(why))) }
+            }
             let card = rpc(hub, c, "fab.look", json!({"project":pr})).await.map(|r| r["result"].clone()).unwrap_or(Value::Null);
             Ok(project_home(pr, &snap, &card)) }
         "thread.buy" if s(p, "thread").is_empty() && !s(p, "project").is_empty() => {
@@ -750,6 +768,9 @@ pub async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: 
             let mut q = json!({"bot":bot,"text":text}); if safe_id(s(p, "clientId")) && !s(p, "clientId").is_empty() { q["msg"] = p["clientId"].clone() }
             rpc(hub, c, "bots.say", q).await.map(|_| json!({}))
         }
+        // who does a bot's long work (a `bots.list` row with `mode`): "coordinator" hands it to threads of its own, "worker" does it in its chat
+        "bot.mode" => { let bot = s(p, "bot"); if bot.is_empty() || bot.contains('~') { return Some(Err(err("bot (one of this hub)"))) }
+            rpc(hub, c, "bots.edit", json!({"bot":bot,"mode":s(p, "mode")})).await.map(|_| json!({})) }
         // Delete bot (a `bots.list` row with `delete`: a bot of this hub that is not the uberbot); the app asks first. Its chat stops (`bots.delete`)
         "bot.delete" => { let bot = s(p, "bot"); if bot.is_empty() || bot.contains('~') { return Some(Err(err("bot (one of this hub)"))) }
             rpc(hub, c, "bots.delete", json!({"bot":bot})).await.map(|_| json!({})) }
@@ -844,11 +865,15 @@ async fn search(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> {
     let q = s(p, "q").trim().to_lowercase(); let lim = limit_of(p, 30, 100); let arch = p["archived"] == true;
     if q.is_empty() { return Ok(json!({"threads":[],"projects":[]})) }
     let asks = open_ask_counts(hub);
+    let words = crate::session::search::words(&q);
     // Fast path: query PebbleIndex in policy State (zero 7,500-thread scan under hub.model().await)
     // Rank threads identically to GPUI's `present::sections::jump` (needs/running first, then newest activity).
     let indexed = crate::statehost::policies().and_then(|pol| pol.with_state(|st| {
+        // the words as they stand together, then the titles that have every one of them somewhere, as the desktop's search does
+        let mut held = std::collections::HashSet::new();
+        let apart = if words.iter().any(|w| *w != q) { st.pebble.search_titles(&words, arch, usize::MAX) } else { vec![] };
         let mut ranked: Vec<(u8, u8, u64, String)> = st.pebble.search_threads_with_project(&q, arch, usize::MAX)
-            .into_iter()
+            .into_iter().chain(apart).filter(|t| held.insert(t.id.as_str()))
             .filter_map(|t| {
                 let id = t.id.as_str();
                 if crate::state::visible::swarm_member(st, id) || st.pebble.is_bot_thread(id) { return None }
@@ -871,7 +896,7 @@ async fn search(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> {
             Some((tids, pids)) => (tids, pids),
             None => {
                 let mut ts: Vec<(u64, String)> = g.threads.iter()
-                    .filter(|(i, t)| !t.deleted && !crate::state::is_mail_run_id(i) && (arch || !t.archived) && (contains(&t.title, &q) || (t.project != crate::sidebar::SCRATCH && !crate::sidebar::is_chats(&t.project) && g.projects.get(&t.project).map_or(false, |x| contains(&x.title, &q)))))
+                    .filter(|(i, t)| !t.deleted && !crate::state::is_mail_run_id(i) && (arch || !t.archived) && (contains(&t.title, &q) || { let l = t.title.to_lowercase(); words.iter().all(|w| l.contains(w.as_str())) } || (t.project != crate::sidebar::SCRATCH && !crate::sidebar::is_chats(&t.project) && g.projects.get(&t.project).map_or(false, |x| contains(&x.title, &q)))))
                     .map(|(i, t)| (ms(t.activity.max(t.created)), i.clone())).collect();
                 ts.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
                 let tids: Vec<String> = ts.into_iter().map(|(_, i)| i).collect();
@@ -1116,6 +1141,13 @@ pub(super) async fn mentions(hub: &Arc<Hub>, p: &Value) -> Result<Value, Value> 
     Ok(json!({"items":items}))
 }
 
+/// What a `lists` subscription hears when notifications were dealt with: their keys and the badge now. `all`: Mark all as read, so everything this hub
+/// put on the device goes, the keys it no longer knows too.
+pub fn clear_of(e: &Value) -> Value {
+    let mut out = json!({"keys":e["keys"],"badge":e["badge"]});
+    if e["all"] == true { out["all"] = json!(true); }
+    out
+}
 /// Notifications for a `lists` subscription: an ask opened, a turn that ended (done or failed).
 pub fn notify_of(e: &Value) -> Value {
     let thread = e["thread"].as_str().unwrap_or("");
@@ -1180,10 +1212,13 @@ pub(crate) async fn design_of(hub: &Arc<Hub>, thread: &str) -> Result<String, Va
 /// A reply's `result`, or its error.
 // File contents and diffs can be large. Transfer the owned payload out of its envelope.
 fn result(mut r: Value) -> Value { r.get_mut("result").map(Value::take).unwrap_or_else(|| json!({})) }
-fn entries_of(text: &str) -> Vec<Value> {
+fn entries_of(text: &str, dir: &str) -> Vec<Value> {
     // the hub's listing: one line per entry, `d` or `f`, a tab, the size, a tab, the name
     text.lines().filter_map(|l| { let mut it = l.splitn(3, '\t'); let (k, size, name) = (it.next()?, it.next()?, it.next()?);
-        Some(json!({"dir":k.starts_with('d'),"size":size.parse::<u64>().unwrap_or(0),"name":name})) }).collect()
+        let mut e = json!({"dir":k.starts_with('d'),"size":size.parse::<u64>().unwrap_or(0),"name":name});
+        // listed, but not to be opened: the word why
+        let why = crate::files::dir::unopenable(&crate::files::fm::join(dir, name)); if !why.is_empty() { e["why"] = json!(why) }
+        Some(e) }).collect()
 }
 async fn viewer_files(hub: &Hub, thread: &str, root: &str) -> Value {
     use crate::files::kicad::{boards, gerber, histsteps, project, system};
@@ -1250,8 +1285,8 @@ async fn viewers(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: b
                 let res = result(r);
                 let mut parts = Vec::new();
                 let mut renders = Vec::new();
-                for e in entries_of(machines::listing_of(&res)) {
-                    if e["dir"] == true { continue }
+                for e in entries_of(machines::listing_of(&res), "mech") {
+                    if e["dir"] == true || e["why"].is_string() { continue }
                     let name = s(&e, "name");
                     if name.is_empty() { continue }
                     let full = format!("{}/mech/{name}", root.trim_end_matches('/'));
@@ -1301,6 +1336,8 @@ async fn viewers(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: b
                 if p.get("keptChunks").is_some_and(Value::is_array) { q["keptChunks"] = p["keptChunks"].clone() }
                 if p["force"] == true { q["force"] = json!(true) }
                 if p["places"] == true { q["places"] = json!(true) }
+                // (another machine's model comes whole: its frames pass through this hub, which keeps none of them)
+                if p["patch"] == true && !machines::is_far(th) { q["patch"] = json!(true) }
                 if leaving { q["leave"] = json!(true) }
                 // Split of a board picked in the viewer (`viewer.files` → `boards`, a row's `pcb`): its file and the schematic beside it are the panes' sources
                 let board = s(p, "board");
@@ -1438,10 +1475,12 @@ async fn viewers(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: b
             "viewer.redline" => rpc(hub, c, "kicad.redline", p.clone()).await.map(result),
             "viewer.optimize" => rpc(hub, c, "kicad.optimize", json!({"key":s(p, "key"),"kind":s(p, "kind"),"net":s(p, "net"),"layer":s(p, "layer"),"at":p["at"],"scope":s(p, "scope"),"thread":th})).await.map(result),
             "viewer.resync" => rpc(hub, c, "kicad.resync", json!({"key":s(p, "key")})).await.map(result),
+            "viewer.box_select" => rpc(hub, c, "kicad.box_select", p.clone()).await.map(result),
+            "viewer.mech_select" => rpc(hub, c, "kicad.mech_select", p.clone()).await.map(result),
             "viewer.info" => rpc(hub, c, "kicad.info", json!({"key":s(p, "key"),"at":p["at"],"idx":p["idx"]})).await.map(result),
             "files.entries" => {
                 let r = rpc(hub, c, "files.dir", json!({"thread":th,"path":s(p, "path"),"dir":s(p, "path")})).await?; let res = result(r);
-                Ok(json!({"dir":s(p, "path"),"entries":entries_of(machines::listing_of(&res))}))
+                Ok(json!({"dir":s(p, "path"),"entries":entries_of(machines::listing_of(&res), s(p, "path"))}))
             }
             "mech.list" => {
                 // the hub's listing is `cksum` lines (`<crc> <size> <path>`): CAD models and pictures, as paths
@@ -1484,14 +1523,36 @@ pub(crate) fn browser_requests(th: &str, p: &Value) -> Result<Vec<Value>, String
     input["op"] = json!(cmd);
     Ok(vec![json!({"bot":th,"op":"takeover"}), input])
 }
-/// Frames the hub pushes to this connection that a phone's viewer reads: a plot (binary CBOR, or JSON for "none") and a browser frame's announcement.
+/// Frames the hub pushes to this connection that a phone's viewer reads: a plot (binary CBOR, its "none" too: `plot_none`) and a browser frame's announcement.
 pub fn wants_raw(b: &[u8]) -> bool { b.len() > 7 && (0xA0..=0xB7).contains(&b[0]) && b[1] == 1 && b[2..7] == [0x64, b'p', b'l', b'o', b't'] }
+/// A JSON plot frame (why a view has nothing to draw) for this connection. The two codes the desktop has words for go as the catalog's English, which the
+/// clients translate. A phone app tells a plot by the head `wants_raw` names and threw one with text keys alone away, so a file that was not there loaded
+/// forever (issue #3948); iOS's decoder also stops at a boolean, so its flags go as 0 and 1. A browser reads the plain form.
+pub fn plot_none(v: &Value, browser: bool) -> Vec<u8> {
+    let (mut v, mut b) = (v.clone(), Vec::new());
+    let words = match v["none"].as_str().map(|w| (w, w.strip_prefix("@bp.file-missing:"))) {
+        Some((_, Some(name))) => Some(format!("The file is no longer in the folder: {name}")),
+        Some(("@bp.file-unread", _)) => Some("This version of the file cannot be read.".to_string()),
+        _ => None,
+    };
+    if let Some(w) = words { v["none"] = json!(w) }
+    let rest: Vec<_> = v.as_object().into_iter().flatten().filter(|(k, _)| *k != "t").collect();
+    // (a machine gone offline is told as a `plot` too, with no `none`: the apps would take that for an empty picture)
+    if browser || !v["none"].is_string() || rest.len() > 22 { super::cbor_plain(&v, &mut b); return b }
+    b.extend([0xA0 | (rest.len() as u8 + 1), 1]);
+    super::cbor_plain(&v["t"], &mut b);
+    for (k, x) in rest {
+        super::cbor_plain(&json!(k), &mut b);
+        super::cbor_plain(&x.as_bool().map_or_else(|| x.clone(), |y| json!(y as u8)), &mut b);
+    }
+    b
+}
 pub fn wants_value(v: &Value, sheets: bool) -> bool {
     if s(v, "t") == "sheets" { return sheets }
-    matches!(s(v, "t"), "plot" | "shot" | "voice" | "star" | "migrating" | "hub.restarting" | "layout") || (s(v, "t") == "d" && matches!(s(v, "k"), "btw" | "kicad.review.focus"))
+    matches!(s(v, "t"), "plot" | "shot" | "voice" | "star" | "migrating" | "hub.restarting" | "layout" | "link.open") || (s(v, "t") == "d" && matches!(s(v, "k"), "btw" | "kicad.review.focus" | "review"))
 }
 
-/// `composer.run {thread, text}`: the draft is one of `hello.commands`, run the way the desktop runs it (session/composer.rs). The answer's `kind` says what became of it: `btw` (a side
+/// `composer.run {thread, text, attachments?}` (`attachments`: /spawn's pictures, positional.rs): the draft is one of `hello.commands`, run the way the desktop runs it (session/composer.rs). The answer's `kind` says what became of it: `btw` (a side
 /// question, its answer comes as a push `{t:"d",k:"btw",thread,q,a}` to this socket only), `give`, `secret` (the app opens its masked box for `name`; `secret.set` saves), `intent`, or
 /// `edit` (the composer takes `text`). A refusal is `error`, in plain words: the app keeps the draft and shows them.
 async fn composer_run(hub: &Arc<Hub>, c: &mut Conn, p: &Value) -> Result<Value, Value> {
@@ -1529,7 +1590,7 @@ async fn composer_run(hub: &Arc<Hub>, c: &mut Conn, p: &Value) -> Result<Value, 
             });
             Ok(json!({"kind":"btw","q":q}))
         }
-        Some(Word::Spawn) => super::positional::run(hub, c, text, Some("approval-required")).await,
+        Some(Word::Spawn) => super::positional::run(hub, c, p).await,
         Some(Word::Give) => rpc(hub, c, "bots.give", json!({"thread":th,"text":text.trim()})).await.map(|_| json!({"kind":"give"})),
         Some(Word::Secret(name)) => Ok(json!({"kind":"secret","name":name})),
         Some(Word::Settle) => rpc(hub, c, "thread.settle", json!({"thread":th})).await.map(|_| json!({"kind":"settle"})),
@@ -1624,7 +1685,11 @@ async fn review(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value) -> Option<Resu
                     _ => Err(err("page: bom or checks")),
                 }
             }
-            "review.tick" => rpc(hub, c, "review.tick", json!({"thread":th,"index":p["index"]})).await.map(result),
+            "review.tick" => {
+                let mut req = json!({"thread":th,"index":p["index"]});
+                if let Some(done) = p.get("done").and_then(Value::as_bool) { req["done"] = json!(done); }
+                rpc(hub, c, "review.tick", req).await.map(result)
+            }
             "review.comment" => {
                 let mut q = p.clone(); if let Some(o) = q.as_object_mut() { o.insert("thread".into(), json!(th)); }
                 rpc(hub, c, "review.comment", q).await.map(|_| json!({}))

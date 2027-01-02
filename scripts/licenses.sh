@@ -26,6 +26,18 @@ put bun "$src/bun/NOTICE.md" "$src/bun/LICENSE.md"
 pw=$root/tools/browser/node_modules/playwright-core
 put playwright-core "$pw/LICENSE" "$pw/NOTICE" "$pw/ThirdPartyNotices.txt"
 put step2glb "$src/step2glb/NOTICE.md" "$src/step2glb/LICENSE_LGPL_21.txt" "$src/step2glb/OCCT_LGPL_EXCEPTION.txt"   # OpenCascade, linked statically
+put sexcrandr \
+  "$src/sexcrandr/NOTICE.md" \
+  "$src/sexcrandr/SDL2-LICENSE.txt" \
+  "$src/sexcrandr/nlohmann-json-LICENSE.txt" \
+  "$src/sexcrandr/cgltf-LICENSE.txt" \
+  "$src/sexcrandr/stb-LICENSE.txt" \
+  "$src/sexcrandr/oidn-third-party-programs.txt" \
+  "$src/sexcrandr/oidn-third-party-programs-oneTBB.txt" \
+  "$src/sexcrandr/oidn-third-party-programs-DPCPP.txt" \
+  "$root/native/gpui/vendor/gpui/LICENSE-APACHE"
+cp "$root/native/sexcrandr/third_party/imgui/LICENSE.txt" "$L/sexcrandr/imgui-LICENSE.txt"
+cp "$root/assets/fonts/jetbrains-mono/OFL.txt" "$L/sexcrandr/OFL-1.1.txt"
 
 # CEF (every platform's client embeds it): CEF's licence, and Chromium's credits from the distribution the build used (the cef crate's OUT_DIR,
 # else the copy cef-dll-sys put beside the binary)
@@ -47,7 +59,7 @@ put fonts/strokefont-cjk "$root/native/host/src/kicad/strokefont_cjk.LICENSE"   
 put icons "$src/icons/lucide-LICENSE"; cp "$root/assets/providers/NOTICE.md" "$L/icons/simple-icons.md"
 put gpui "$root/native/gpui/vendor/gpui/LICENSE-APACHE" "$root/native/gpui/vendor/gpui/PATCH.md"
 put kicad-blood "$src/kicad-blood/LICENSE" "$src/kicad-blood/LICENSE.README"   # the client's KiCad editor, GPL-3.0-or-later
-. "$root/scripts/lib-blood.sh"; rev=$(blood_rev) || die "no KiCad Blood commit"; printf '%s\n' "$rev" > "$L/kicad-blood/REVISION"; printf 'source=%s\ncommit=%s\n' "$BLOOD_URL" "$rev" > "$L/kicad-blood/SOURCE"
+. "$root/scripts/lib-blood.sh"; rev=$(blood_rev) || die "no Backplane-eCAD commit"; printf '%s\n' "$rev" > "$L/kicad-blood/REVISION"; printf 'source=%s\ncommit=%s\n' "$BLOOD_URL" "$rev" > "$L/kicad-blood/SOURCE"
 put altiumsharp "$src/altiumsharp/LICENSE" "$src/altiumsharp/NOTICE.md"   # ported into the hub's Altium writer (altium/write/pcblib.rs)
 
 if [ "${LICENSES_NO_RUST:-}" = 1 ]; then echo "licenses: no Rust notices (LICENSES_NO_RUST=1)" >&2

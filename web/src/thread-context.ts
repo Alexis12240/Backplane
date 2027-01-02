@@ -1,3 +1,5 @@
+import { copyText } from "./copy-text";
+import { closeOutside } from "./backdrop";
 import { t, trs } from "./i18n";
 
 interface Instruction {
@@ -100,6 +102,8 @@ export class ThreadContextDialog {
     head.append(caption, button(t("common.refresh", "Refresh"), () => { void this.load(); }), button(t("common.close", "Close"), () => this.dialog.close()));
     this.dialog.append(head, this.tabs, this.notice, this.body);
     this.dialog.addEventListener("close", () => { this.requestId++; });
+    // in a narrow window a tap beside it closes it, as the other sheets do
+    closeOutside(this.dialog, () => { if (matchMedia("(max-width: 960px)").matches) this.dialog.close(); });
     root.append(this.dialog);
   }
 
@@ -177,9 +181,9 @@ export class ThreadContextDialog {
   private prompt(data: Context): void {
     const header = el("div", "bp-context-row");
     const copy = button(t("thread.context.copy", "Copy prompt"), () => {
-      void navigator.clipboard.writeText(data.prompt).then(() => {
+      void copyText(data.prompt).then(() => {
         this.notice.textContent = t("thread.context.copied", "Prompt copied.");
-      }).catch(error => { this.notice.textContent = String(error); });
+      }).catch(() => {});
     });
     header.append(el("p", "bp-dim", t("thread.context.native.note", "Backplane’s launch prompt. Native files are loaded by the provider.")), copy);
     this.body.append(header);

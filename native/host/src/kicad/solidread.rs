@@ -1,10 +1,9 @@
-//! server/plot's `Pv.child.solid` in Rust: a 3D source read to a plot. A .glb is its own model; a board's is exported by the
+//! A 3D source read to a plot. A .glb is its own model; a board's is exported by the
 //! runtime's kicad-cli and a STEP's meshed by a host tool (kicad/stepglb.rs), each cached by the exact revision of the source and moved
 //! into the cache only when it worked. Kinds: 2 a board with its parts, 3 bare, 4 with its outer copper too.
-//! Not kept from the child: `<glb>.<build>.plot`, the plot cached beside a GLB (a read here takes milliseconds, not seconds).
 use super::plot::Plot;
 use super::stepglb::{self, Mesher, Ran};
-use super::{glb, plotgen, solid};
+use super::{glb, plotgen, sexpr, solid};
 
 #[derive(Debug)]
 pub struct Got { pub code: i32, pub text: String, pub plot: Option<Plot> }
@@ -12,6 +11,29 @@ fn fail(text: String) -> Got { Got { code: 3, text, plot: None } }
 
 /// Pv.is_step
 pub fn is_step(p: &str) -> bool { [".step", ".stp", ".STEP", ".STP"].iter().any(|e| p.ends_with(e)) }
+/// A multi-board 3D assembly: its boards, placed by their connectors, become one STEP (the engine's `multiboard export-step`), meshed as any other.
+pub fn is_assembly(p: &str) -> bool { p.ends_with(".kicad_mbasm") }
+/// The board files an assembly places, each once, as absolute paths.
+pub fn assembly_boards(path: &str) -> Vec<std::path::PathBuf> {
+    let Ok(b) = std::fs::read(path) else { return vec![] };
+    if sexpr::forms(&b).is_none() { return vec![] }
+    let base = std::path::Path::new(path).parent().unwrap_or(std::path::Path::new(""));
+    let mut out: Vec<std::path::PathBuf> = vec![];
+    for i in sexpr::parse(&b).all("board_instance") {
+        let named = i.attr("pcb").trim();
+        if named.is_empty() { continue }
+        let named = if cfg!(windows) { named.to_owned() } else { named.replace('\\', "/") };
+        let p = base.join(named);
+        if !out.contains(&p) { out.push(p) }
+    }
+    out
+}
+/// Why an assembly is not drawn for a project in `root`: a board of it lies outside, links followed. None when all are inside, or there is no root.
+pub fn assembly_refusal(root: &str, path: &str) -> Option<String> {
+    let root = crate::plat::fs::canonicalize(std::path::Path::new(root)).ok().filter(|_| !root.is_empty())?;
+    let out = assembly_boards(path).into_iter().find(|b| crate::plat::fs::canonicalize(b).is_ok_and(|b| !b.starts_with(&root)))?;
+    Some(format!("{} is outside this project's folder, so the assembly is not shown. Move the board into the project or open the project that holds both.", out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()))
+}
 /// SolidCraft designs and non-STEP/GLB CAD/mesh files supported by the desktop SolidCraft pane.
 pub fn is_other_cad(p: &str) -> bool {
     let l = p.to_ascii_lowercase();
@@ -19,7 +41,9 @@ pub fn is_other_cad(p: &str) -> bool {
 }
 /// Hook registered by the hub (`solidcraft::start`) so `solidread` uses the hub's managed runtime + child env
 /// without forcing `bp-plot` (standalone test/plot binary) to link `crate::solidcraft`.
-pub type SolidCraftHook = Box<dyn Fn() -> Option<(std::path::PathBuf, Vec<(&'static str, std::ffi::OsString)>)> + Send + Sync>;
+/// (the program, the arguments before its own, its variables) for a file to read and a folder to write in.
+pub type SolidCraftRun = (std::path::PathBuf, Vec<std::ffi::OsString>, Vec<(&'static str, std::ffi::OsString)>);
+pub type SolidCraftHook = Box<dyn Fn(&std::path::Path, &std::path::Path) -> Option<SolidCraftRun> + Send + Sync>;
 static SOLIDCRAFT_HOOK: std::sync::OnceLock<SolidCraftHook> = std::sync::OnceLock::new();
 #[allow(dead_code)] // bp-plot builds this module without crate::solidcraft
 pub fn set_solidcraft_hook(f: SolidCraftHook) { let _ = SOLIDCRAFT_HOOK.set(f); }
@@ -30,19 +54,25 @@ pub fn parse_version(name: &str) -> Option<Vec<u32>> {
     name.split('.').map(|s| (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<u32>().ok()).flatten()).collect::<Option<Vec<u32>>>().filter(|v| !v.is_empty())
 }
 
-fn managed_parent(home: &std::path::Path) -> std::path::PathBuf {
-    let local = std::env::var_os("LOCALAPPDATA");
-    #[cfg(test)] let local = local.filter(|_| false);
-    match local.filter(|d| cfg!(windows) && !d.is_empty()) {
-        Some(d) => std::path::Path::new(&d).join("Backplane").join("solidcraft"),
-        None => home.join("solidcraft"),
+fn managed_parent_in(windows: bool, env: crate::plat::dirs::Env, builds: Option<&str>, home: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    if windows {
+        if let Some(root) = crate::plat::dirs::win_local_root_in(env, builds) {
+            return Some(std::path::PathBuf::from(root).join("solidcraft"));
+        }
     }
+    home.map(|h| h.join("solidcraft"))
+}
+
+fn managed_parent(home: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    #[cfg(test)] { return home.map(|h| h.join("solidcraft")) }
+    #[cfg(not(test))]
+    managed_parent_in(cfg!(windows), &crate::plat::dirs::process_env, crate::plat::dirs::process_env("BACKPLANE_BUILDS").as_deref(), home)
 }
 
 /// Fallback `solidcraft-cli` lookup + isolated env for `bp-plot` (the hub supplies these via `set_solidcraft_hook`).
-fn solidcraft_cli_and_env(stage: &std::path::Path) -> Option<(std::path::PathBuf, Vec<(&'static str, std::ffi::OsString)>)> {
+fn solidcraft_run(file: &std::path::Path, stage: &std::path::Path) -> Option<SolidCraftRun> {
     if let Some(hook) = SOLIDCRAFT_HOOK.get() {
-        if let Some(res) = hook() { return Some(res) }
+        if let Some(res) = hook(file, stage) { return Some(res) }
     }
     let exe = if cfg!(windows) { "solidcraft-cli.exe" } else { "solidcraft-cli" };
     let env_cli = std::env::var_os("BACKPLANE_SOLIDCRAFT").filter(|v| !v.is_empty()).and_then(|v| {
@@ -50,8 +80,7 @@ fn solidcraft_cli_and_env(stage: &std::path::Path) -> Option<(std::path::PathBuf
         [p.join(exe), p.join("bin").join(exe)].into_iter().find(|c| c.is_file())
     });
     let home = std::env::var_os("BACKPLANE_HOME").filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
-    let managed_cli = home.as_deref().and_then(|h| {
-        let parent = managed_parent(h);
+    let managed_cli = managed_parent(home.as_deref()).and_then(|parent| {
         let mut vers: Vec<(Vec<u32>, std::path::PathBuf)> = std::fs::read_dir(&parent).ok()?.flatten()
             .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
             .filter_map(|e| parse_version(&e.file_name().to_string_lossy()).map(|v| (v, e.path())))
@@ -68,7 +97,7 @@ fn solidcraft_cli_and_env(stage: &std::path::Path) -> Option<(std::path::PathBuf
         ("SOLIDCRAFT_CONTROL_DIR", data_base.join("control").into_os_string()),
         ("XDG_DATA_HOME", data_base.join("data").into_os_string()),
     ];
-    Some((cli, envs))
+    Some((cli, vec![], envs))
 }
 
 /// Convert `.sc`/`.solidcraft` and non-STEP CAD/mesh files straight to a cached GLB via bounded `solidcraft-cli run` for Mobile/Web 3D viewing.
@@ -105,13 +134,13 @@ fn cad_to_cached_glb(path: &str) -> Option<String> {
     let glb_path = in_dir(&dir, &format!("sc-{hash}.glb"));
     if stepglb::have(&glb_path) { return Some(glb_path) }
     let stage = stepglb::stage(&glb_path, "sc-").ok()?;
-    let Some((cli, sc_env)) = solidcraft_cli_and_env(&stage) else {
+    let Some((cli, before, sc_env)) = solidcraft_run(std::path::Path::new(path), &stage) else {
         let _ = std::fs::remove_dir_all(&stage);
         return None;
     };
     let tmp_glb = stage.join("model.glb");
     let mut c = crate::proc::std_cmd(crate::proc::Kind::Local, &cli);
-    c.args(["run", "--in", path, "--out"]).arg(&tmp_glb)
+    c.args(before).args(["run", "--in", path, "--out"]).arg(&tmp_glb)
         .envs(sc_env)
         .env("SOLIDCRAFT_NO_TELEMETRY", "1")
         .env("SOLIDCRAFT_UPDATE_CHECK", "0")
@@ -130,13 +159,19 @@ fn cad_to_cached_glb(path: &str) -> Option<String> {
 /// FS.revision with Pv.cache.revision: the exact revision of a file as a name ("" when it has none)
 fn revision(path: &str) -> String {
     use crate::plat::fs::MetadataExt;
-    match std::fs::metadata(path) { Ok(m) => format!("{}.{}.{}.{}.{}.{}.{}", m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()), Err(_) => String::new() }
+    let one = |p: &std::path::Path| match std::fs::metadata(p) { Ok(m) => format!("{}.{}.{}.{}.{}.{}.{}", m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()), Err(_) => String::new() };
+    let own = one(std::path::Path::new(path));
+    if own.is_empty() || !is_assembly(path) { return own }
+    // an assembly's model is as old as its boards: theirs hashed, as a name holds only so many letters
+    let boards: Vec<String> = assembly_boards(path).iter().map(|b| one(b)).collect();
+    format!("{own}.{:08x}", stepglb::fnv(&boards.join("|")))
 }
 /// `name` in the folder `dir`, with the system's separator (a Windows cache is `C:\\...\\models\\name`, one path to the hub and its tools alike)
 fn in_dir(dir: &str, name: &str) -> String { std::path::Path::new(dir).join(name).to_string_lossy().into_owned() }
 /// Pv.step.out, Pv.board.out.recipe: a model's name in the cache, with the source's exact revision unhashed
 pub fn cached(dir: &str, path: &str, rev: &str, step: bool, bare: bool, full: bool) -> String {
     let name = if step { format!("step7p-{}.{rev}.normal.glb", stepglb::fnv(path)) }
+        else if is_assembly(path) { format!("assembly-v1-{}.{rev}.glb", stepglb::fnv(path)) }
         else if full { format!("board-full-outer-v1-{}{}.{rev}.glb", if bare { "bare-" } else { "parts-" }, stepglb::fnv(path)) }
         else { format!("board-{}.{rev}.glb", stepglb::fnv(&format!("{}{path}", if bare { "bare3|" } else { "parts3|" }))) };
     in_dir(dir, &name)
@@ -220,7 +255,9 @@ pub fn stage_name(path: &str) -> String {
 }
 /// Pv.glb.staged: the export, in a folder of its own, promoted to `out` only when it worked; the folder goes either way
 fn export(step: bool, bare: bool, full: bool, path: &str, out: &str, cli: &str, tools: &[Mesher], detail: stepglb::Detail, on: Option<&mut dyn FnMut(Streamed)>) -> Ran {
+    if is_assembly(path) && cli.is_empty() { return Ran { code: 127, out: "a multi-board assembly needs Backplane-eCAD on this machine: install it in Settings, KiCad".into() } }
     if !step && cli.is_empty() { return Ran { code: 127, out: "KiCad is not installed on this machine (no kicad-cli): get it from kicad.org/download or its package manager".into() } }
+    if let Some(why) = super::deeplayers::args_refused(cli, &[path]) { return Ran { code: 2, out: why } }
     if let Some(d) = std::path::Path::new(out).parent() { let _ = std::fs::create_dir_all(d); }
     let Ok(dir) = stepglb::stage(out, "export-") else { return Ran { code: 3, out: "Unable to create model staging directory".into() } };
     let stage = dir.join(stage_name(path)); let at = stage.to_string_lossy().into_owned();
@@ -232,6 +269,13 @@ fn export(step: bool, bare: bool, full: bool, path: &str, out: &str, cli: &str, 
             stepglb::Event::Part { leaves, glb, .. } => if let Some((tris, faces, same)) = std::fs::read(&glb).ok().and_then(|b| part_tris(&b)) { f(Streamed::Part { tris, faces, same, leaves }) },
         } };
         stepglb::convert_streaming(tools, path, &at, Some(detail), true, Some(&mut each))
+    } else if is_assembly(path) {
+        let solid = dir.join("assembly.step").to_string_lossy().into_owned();
+        let made = stepglb::run_merged(&[cli, "multiboard", "export-step", "-o", &solid, path], true, &super::blood::model_env(cli));
+        if made.code != 0 { made } else {
+            let meshed = stepglb::convert_streaming(tools, &solid, &at, Some(detail), true, None);
+            if meshed.code != 0 { meshed } else { Ran { code: 0, out: made.out } } // what the export warned of is the model's note
+        }
     } else {
         let a = flags(bare, full, &at, path);
         let mut argv = vec![cli]; argv.extend(a.iter().map(String::as_str));
@@ -384,6 +428,33 @@ mod tests {
         assert_eq!(cached("/c", "/p/a.step", r, true, false, false), c(format!("step7p-{}.{r}.normal.glb", stepglb::fnv("/p/a.step"))));
         assert_eq!(glb_of(2, "/p/own.glb"), "/p/own.glb");
     }
+    fn assembly(d: &std::path::Path, boards: &[&str]) -> String {
+        let p = d.join("s.kicad_mbasm");
+        let each: String = boards.iter().enumerate().map(|(i, b)| format!("(board_instance \"b{i}\" (pcb \"{b}\"))")).collect();
+        std::fs::write(&p, format!("(kicad_mbasm (version 1) {each})")).unwrap(); p.to_string_lossy().into_owned()
+    }
+    #[test] fn an_assembly_is_made_again_when_one_of_its_boards_changes() {
+        let d = work("mbasm"); std::fs::create_dir(d.join("a")).unwrap();
+        std::fs::write(d.join("a/a.kicad_pcb"), "one").unwrap(); std::fs::write(d.join("b.kicad_pcb"), "one").unwrap();
+        let p = assembly(&d, &["a/a.kicad_pcb", "b.kicad_pcb", "a\\\\a.kicad_pcb"]);
+        assert_eq!(assembly_boards(&p).len(), 2, "a board placed twice counts once");
+        let was = glb_of(2, &p);
+        assert_eq!(was, glb_of(2, &p));
+        std::fs::write(d.join("b.kicad_pcb"), "changed").unwrap();
+        assert_ne!(was, glb_of(2, &p));
+    }
+    #[test] fn an_assembly_with_a_board_outside_the_project_is_refused_by_name() {
+        let d = work("mbasm-out"); std::fs::create_dir(d.join("p")).unwrap();
+        std::fs::write(d.join("far.kicad_pcb"), "x").unwrap(); std::fs::write(d.join("p/in.kicad_pcb"), "x").unwrap();
+        let root = d.join("p"); let r = root.to_string_lossy().into_owned();
+        assert_eq!(assembly_refusal(&r, &assembly(&root, &["in.kicad_pcb", "gone.kicad_pcb"])), None);
+        assert!(assembly_refusal(&r, &assembly(&root, &["in.kicad_pcb", "../far.kicad_pcb"])).unwrap().contains("far.kicad_pcb"));
+    }
+    #[test] fn without_the_engine_an_assembly_says_what_it_needs() {
+        let d = work("mbasm-none"); let p = assembly(&d, &["b.kicad_pcb"]);
+        let g = read_streaming(2, &p, "", &[], &d.join("i").to_string_lossy(), None, false, None);
+        assert!(g.code == 3 && g.text.contains("Backplane-eCAD"), "{g:?}");
+    }
     #[test] fn a_steps_mesh_is_found_by_its_content_from_any_copy_and_an_old_name_is_taken_over() {
         let d = crate::plat::tmp::dir("stepc");
         for w in ["a/mech", "b/mech"] { std::fs::create_dir_all(d.join(w)).unwrap(); std::fs::write(d.join(w).join("lid.step"), b"ISO-10303-21; lid").unwrap(); }
@@ -478,5 +549,18 @@ mod tests {
         } }
         let (tris, _, same) = part_tris(&step_glb(&at, true)).unwrap();
         assert_eq!((tris.len(), same.len()), (1 + 6 * 56, 0));
+    }
+    #[test] fn solidread_managed_parent_honors_windows_prefix_and_builds() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| {
+            pairs.iter().find(|p| p.0 == k).map(|p| p.1.to_string()).filter(|v| !v.is_empty())
+        };
+        let home = std::path::Path::new("/h/hub");
+        let with_pfx = env(&[("LOCALAPPDATA", r"C:\Users\Ann\AppData\Local"), ("BACKPLANE_PREFIX", r"D:\Backplane")]);
+        assert_eq!(managed_parent_in(true, &with_pfx, None, None), Some(std::path::PathBuf::from(r"D:\Backplane").join("solidcraft")));
+        let default_win = env(&[("LOCALAPPDATA", r"C:\Users\Ann\AppData\Local")]);
+        assert_eq!(managed_parent_in(true, &default_win, Some(r"E:\BP"), Some(home)), Some(std::path::PathBuf::from(r"E:\BP").join("solidcraft")));
+        assert_eq!(managed_parent_in(true, &default_win, None, Some(home)), Some(std::path::PathBuf::from(r"C:\Users\Ann\AppData\Local\Backplane").join("solidcraft")));
+        assert_eq!(managed_parent_in(false, &with_pfx, None, Some(home)), Some(home.join("solidcraft")));
+        assert_eq!(managed_parent_in(false, &with_pfx, None, None), None);
     }
 }

@@ -212,7 +212,7 @@ ios.viewerbg.note	Behind Mech parts and the 3D board, on this phone. Auto follow
 ios.hub.use	Use {hub}	{hub}を使う	Usar {hub}
 ios.thread.loading	Loading the thread…	スレッドを読み込み中…	Cargando el hilo…
 ios.hub.connecting	Connecting to the hub…	ハブに接続中…	Conectando al hub…
-ios.project.remove.ask	Remove “{title}” and its threads from the list?	「{title}」とそのスレッドを一覧から外しますか？	¿Quitar “{title}” y sus hilos de la lista?
+ios.project.remove.ask	Remove “{title}” and its threads from the list? Its agents and the commands they started will stop.	「{title}」とそのスレッドを一覧から外しますか？このプロジェクトのエージェントと、エージェントが起動したコマンドを停止します。	¿Quitar “{title}” y sus hilos de la lista? Se detendrán sus agentes y los comandos que iniciaron.
 ios.side.room	room	ルーム	sala
 ios.side.bot	bot	ボット	bot
 ios.side.uber	uberbot	メインボット	uberbot
@@ -538,7 +538,7 @@ ios.machine.also	also on {machines}	{machines}にもあります	también en {ma
 ios.voice.mic.note	A window on the hub's own machine records its default microphone. Phones and windows on other machines record their own.	ハブ本体のマシンのウィンドウは、そのマシンのデフォルトのマイクで録音します。スマートフォンや他のマシンのウィンドウは、それぞれのマイクで録音します。	Una ventana en la propia máquina del hub graba con su micrófono por defecto. Los teléfonos y ventanas en otras máquinas graban con el suyo.
 ios.voice.mic.note.device	A window on the hub's own machine records its default microphone ({device}). Phones and windows on other machines record their own.	ハブ本体のマシンのウィンドウは、そのマシンのデフォルトのマイク（{device}）で録音します。スマートフォンや他のマシンのウィンドウは、それぞれのマイクで録音します。	Una ventana en la propia máquina del hub graba con su micrófono por defecto ({device}). Los teléfonos y ventanas en otras máquinas graban con el suyo.
 ios.voice.dict.empty	No dictionary entries yet. One a line. KiCad = key cad (a term and how it sounds), jason -> JSON (a replacement), !um (a word to drop).	辞書の項目はまだありません。1行に1つ。KiCad = key cad（用語とその発音）、jason -> JSON（置き換え）、!um（削除する語）。	Sin entradas en el diccionario aún. Uno por línea. KiCad = key cad (un término y cómo suena), jason -> JSON (un reemplazo), !um (una palabra a descartar).
-ios.voice.learned.empty	No fixes learned yet. After dictating, use Fix on a misheard word or accept a suggested correction.	学習した修正はまだありません。音声入力の後、聞き間違えた語で「修正」を使うか、提案された修正を受け入れてください。	Sin correcciones aprendidas aún. Tras dictar, usa Corregir en una palabra mal oída o acepta una corrección sugerida.
+ios.voice.learned.empty	No fixes learned yet.	学習した修正はまだありません。	Sin correcciones aprendidas aún.
 ios.voice.pebble	Pebble ring	Pebbleリング	Anillo Pebble
 ios.voice.pebble.note	Set its webhook to send the recording; it is transcribed here with this dictionary.	Webhookで録音を送るように設定すると、この辞書を使ってここで文字起こしされます。	Configura su webhook para enviar la grabación; se transcribe aquí con este diccionario.
 ios.devices.add.note	Makes a link, a QR code and a short code for one new device. Each works once, for ten minutes.	新しいデバイス1台用のリンク、QRコード、短いコードを作成します。いずれも1回限り、10分間有効です。	Crea un enlace, un código QR y un código corto para un nuevo dispositivo. Cada uno funciona una vez, durante diez minutos.
@@ -1186,18 +1186,18 @@ approval.deny	Deny	拒否	Denegar
 empty.add	Add a project with + to start.	＋でプロジェクトを追加してください。	Añade un proyecto con + para empezar.
 empty.thread	Pick a thread, or start one with + next to a project.	スレッドを選ぶか、プロジェクト横の＋で作成してください。	Elige un hilo o inicia uno con + junto a un proyecto.
 settings.kicad.install	Install Backplane KiCad	Backplane KiCadを導入	Instalar Backplane KiCad
-settings.kicad.blood.try	KiCad Blood (Experimental)	KiCad Blood（実験的）	KiCad Blood (Experimental)
-settings.kicad.blood.try.ask	Install KiCad Blood (Experimental)?	KiCad Blood（実験的）を導入しますか？	¿Instalar KiCad Blood (Experimental)?
-settings.kicad.blood.label	KiCad Blood (Experimental)	KiCad Blood（実験的）	KiCad Blood (Experimental)
-settings.kicad.blood.use	Use KiCad Blood	KiCad Blood を使う	Usar KiCad Blood
-settings.kicad.blood.losses	Not included yet: design blocks, Append Board, some less used commands, and KiCad's separate windows. The simulator needs ngspice on the computer KiCad runs on.	まだ未対応: デザインブロック、ボードの追加（Append Board）、使用頻度の低い一部のコマンド、独立した KiCad ウィンドウ。シミュレータを使うには、KiCad を実行するコンピュータに ngspice が必要です。	Aún no incluido: los bloques de diseño, añadir otra placa (Append Board), algunos comandos menos usados y las ventanas independientes de KiCad. El simulador necesita ngspice en el ordenador donde se ejecuta KiCad.
+settings.kicad.blood.try	Backplane-eCAD (Experimental)	Backplane-eCAD（実験的）	Backplane-eCAD (Experimental)
+settings.kicad.blood.try.ask	Install Backplane-eCAD (Experimental)?	Backplane-eCAD（実験的）を導入しますか？	¿Instalar Backplane-eCAD (Experimental)?
+settings.kicad.blood.label	Backplane-eCAD (Experimental)	Backplane-eCAD（実験的）	Backplane-eCAD (Experimental)
+settings.kicad.blood.use	Use Backplane-eCAD	Backplane-eCAD を使う	Usar Backplane-eCAD
+settings.kicad.blood.losses	Rare design rule findings and some shoved tracks can still differ from KiCad's, so check fabrication files against regular KiCad.	まれに、デザインルールチェックの結果や押しのけた配線が KiCad と異なる場合があります。製造用ファイルは通常の KiCad と照合してください。	Algunos resultados poco frecuentes de las reglas de diseño y algunas pistas empujadas todavía pueden diferir de los de KiCad; compara los archivos de fabricación con el KiCad normal.
 settings.kicad.blood.back	Go back to {version}	{version} に戻す	Volver a {version}
 settings.kicad.blood.hub.note	Downloads and installs on the computer running Backplane, not on this device.	この端末ではなく、Backplane を実行しているコンピュータにダウンロードしてインストールされます。	Se descarga e instala en el ordenador que ejecuta Backplane, no en este dispositivo.
 settings.voice	Voice	音声	Voz
 settings.voice.key	OpenAI API key	OpenAI APIキー	Clave API de OpenAI
 settings.voice.microphone	Microphone	マイク	Micrófono
 settings.voice.dictionary	Dictionary	辞書	Diccionario
-settings.voice.dictionary.note	Names and terms to expect. Words you clarify after dictating join it.	名前や専門用語。音声入力後に修正した単語も追加されます。	Nombres y términos esperados. Las palabras que aclares tras dictar se añaden aquí.
+settings.voice.dictionary.note	Names and terms to expect.	名前や専門用語。	Nombres y términos esperados.
 settings.voice.term	Add a term	用語を追加	Añadir un término
 settings.voice.pebble	Pebble ring: set its webhook to send the recording; it is transcribed here with this dictionary.	PebbleリングのWebhookで録音を送ると、この辞書で文字起こしします。	Anillo Pebble: configura su webhook para enviar la grabación; se transcribe aquí con este diccionario.
 settings.restart	Continue after a restart	再起動後に続行	Continuar tras un reinicio
@@ -1521,6 +1521,7 @@ history.old.label	Old: {label}	旧版：{label}	Anterior: {label}
 history.new.label	New: {label}	新版：{label}	Nueva: {label}
 web.terminal.pinned	{title} · pinned at the top	{title}・先頭にピン留め	{title} · fijada arriba
 web.terminal.inactive	{title} · inactive, click to restart	{title}・停止中、クリックで再開	{title} · inactiva, clic para reiniciar
+web.popout.reconnecting	Reconnecting to the hub…	ハブに再接続しています…	Reconectando con el hub…
 subagents.heading	Subthreads · {state}	サブスレッド・{state}	Subhilos · {state}
 fold.tooltip	{open, select, yes {Hide } other {Show }}{kind, select, work {what the agent did} other {these tool calls}}	{kind, select, work {エージェントの作業} other {ツール呼び出し}}{open, select, yes {を隠す} other {を表示}}	{open, select, yes {Ocultar } other {Mostrar }}{kind, select, work {lo que hizo el agente} other {estas llamadas a herramientas}}
 composer.enter.tip	Enter or Ctrl+Enter to send	Enter または Ctrl+Enterで送信	Enter o Ctrl+Enter para enviar
@@ -1571,7 +1572,7 @@ settings.kicad.dismiss	Dismiss KiCad notice	KiCadの通知を閉じる	Descartar
 settings.key.keep	Keep this key	キーを保存	Conservar esta clave
 settings.key.forget	Forget the key	キーを削除	Olvidar la clave
 settings.voice.default.tip	The default microphone	既定のマイク	El micrófono por defecto
-web.settings.voice.dictionary.note	Names and terms to expect. Words you clarify after dictating join it. Pebble ring: set its webhook to send the recording.	認識させたい名前や用語です。音声入力後に修正した語句も追加されます。Pebbleリングでは、録音を送るWebhookを設定してください。	Nombres y términos esperados. Las palabras que aclares tras dictar se añaden aquí. Anillo Pebble: configura su webhook para enviar la grabación.
+web.settings.voice.dictionary.note	Names and terms to expect. Pebble ring: set its webhook to send the recording.	認識させたい名前や用語です。Pebbleリングでは、録音を送るWebhookを設定してください。	Nombres y términos esperados. Anillo Pebble: configura su webhook para enviar la grabación.
 settings.voice.term.add	Add it to the dictionary	辞書に追加	Añadirlo al diccionario
 settings.voice.term.remove	Take it out of the dictionary	辞書から削除	Sacarlo del diccionario
 settings.keys.forget	Forget this key	キーを削除	Olvidar esta clave
@@ -2008,6 +2009,8 @@ native.plane.waiting	Nothing waiting	対応待ちなし	Nada esperando
 native.plane.more	{count} more	他{count}件	{count} más
 native.plane.card	{name}, {counts}	{name}、{counts}	{name}, {counts}
 native.plane.unread	Unread	未読	Sin leer
+native.plane.readall	Mark all as read	すべて既読にする	Marcar todo como leído
+native.plane.readall.hint	Mark all results and notifications as read	すべての結果と通知を既読にする	Marcar todos los resultados y notificaciones como leídos
 native.settings.placeholder.name	Setting name	設定名	Nombre del ajuste
 native.settings.placeholder.hint	A line of what the setting does for this hub.	このハブでの設定の説明。	Una línea de lo que hace el ajuste para este hub.
 native.settings.placeholder.option	Option	選択肢	Opción
@@ -2124,7 +2127,7 @@ settings.voice.learned.note	Fixes you made after dictating. Each applies by itse
 voice.learned.item	{heard} → {out} · {yes}×	{heard} → {out}・{yes}回	{heard} → {out} · {yes}×
 voice.dictate.here	Dictate with this device''s microphone	この端末のマイクで音声入力	Dictar con el micrófono de este dispositivo
 native.permission.microphone	Backplane records your voice while you dictate into a thread, and sends it to your computer to turn into text.	スレッドに音声入力する間だけ声を録音し、文字にするためにコンピューターへ送ります。	Backplane graba tu voz mientras dictas en un hilo y la envía a tu ordenador para convertirla en texto.
-settings.voice.learned.empty	No fixes learned yet. After dictating, use Fix on a misheard word or accept a suggested correction. Fixes appear here; after two confirmations they apply automatically. You can forget any fix here.	まだ学習した修正はありません。音声入力の後、聞き間違えた単語を「修正」で直すか、修正候補を選ぶとここに表示されます。2回確認すると自動で適用されます。ここで削除できます。	Sin correcciones aprendidas aún. Tras dictar, usa Corregir en una palabra mal oída o acepta una sugerencia. Las correcciones aparecen aquí; tras dos confirmaciones se aplican automáticamente. Puedes olvidar cualquiera aquí.
+settings.voice.learned.empty	No fixes learned yet. Saved fixes appear here; after two confirmations they apply automatically. You can forget any fix here.	まだ学習した修正はありません。保存された修正はここに表示されます。2回確認すると自動で適用されます。ここで削除できます。	Sin correcciones aprendidas aún. Las correcciones guardadas aparecen aquí; tras dos confirmaciones se aplican automáticamente. Puedes olvidar cualquiera aquí.
 settings.voice.dictionary.empty	No dictionary entries yet. Add names or technical terms below to help dictation spell them correctly.	辞書はまだ空です。名前や専門用語を追加すると、音声入力で正しく表記しやすくなります。	Sin entradas en el diccionario aún. Añade nombres o términos técnicos abajo para ayudar al dictado a escribirlos bien.
 voice.model.checking	Checking the voice helper on this machine…	このマシンの音声ヘルパーを確認中…	Comprobando el asistente de voz en esta máquina…
 voice.model.check	Check availability	利用可能か確認	Comprobar disponibilidad
@@ -2978,6 +2981,8 @@ gpui.dl.the.hub.kept.changing.the	the hub kept changing the file	ハブ上のフ
 gpui.dl.the.hub.sent.the.file	the hub sent the file in a form this client does not read	ハブがこのクライアントの読めない形式でファイルを送りました	el hub envió el archivo en una forma que este cliente no lee
 gpui.go.back	Go back	戻る	Ir atrás
 gpui.go.forward	Go forward	進む	Ir adelante
+gpui.pdf.outline	Outline	アウトライン	Esquema
+gpui.pdf.jump.to.page	Jump to page	ページへ移動	Ir a la página
 gpui.c.commit	Commit	コミット	Commit
 gpui.c.diff.cut	… the rest of the diff is not shown	… 差分の残りは表示されていません	… el resto del diff no se muestra
 gpui.c.dv.unified	Unified	統合	Unificado
@@ -3229,7 +3234,7 @@ gpui.kicad.update.install	Install KiCad	KiCad をインストール	Instalar KiC
 gpui.kicad.update.set.path	Set a path…	パスを設定…	Indicar una ruta…
 gpui.c.kicad.missing.row	Install KiCad above to edit here, or set the path of a KiCad you have.	ここで編集するには上で KiCad をインストールするか、お持ちの KiCad のパスを設定してください。	Instala KiCad arriba para editar aquí, o indica la ruta de un KiCad que tengas.
 gpui.c.kicad.missing.edit	KiCad isn't installed. Press Edit to install it here.	KiCad がインストールされていません。編集を押すとここにインストールできます。	KiCad no está instalado. Pulsa Editar para instalarlo aquí.
-gpui.c.kicad.nowindows	The installed KiCad package works inside Backplane and has no windows of its own. To edit here, press Use KiCad Blood in Settings > Labs.	インストール済みの KiCad パッケージは Backplane の中で動作し、独自のウィンドウはありません。ここで編集するには、設定 > Labs で「KiCad Blood を使う」を押してください。	El paquete de KiCad instalado funciona dentro de Backplane y no tiene ventanas propias. Para editar aquí, pulsa Usar KiCad Blood en Ajustes > Labs.
+gpui.c.kicad.nowindows	The installed KiCad package works inside Backplane and has no windows of its own. To edit here, press Use Backplane-eCAD in Settings > Labs.	インストール済みの KiCad パッケージは Backplane の中で動作し、独自のウィンドウはありません。ここで編集するには、設定 > Labs で「Backplane-eCAD を使う」を押してください。	El paquete de KiCad instalado funciona dentro de Backplane y no tiene ventanas propias. Para editar aquí, pulsa Usar Backplane-eCAD en Ajustes > Labs.
 gpui.c.kicad.package.other	The installed KiCad package ({version}) is not the one this Backplane needs. Update KiCad above. If no update is offered, update Backplane.	インストール済みの KiCad パッケージ（{version}）は、この Backplane に必要なものではありません。上で KiCad を更新してください。更新が表示されない場合は、Backplane を更新してください。	El paquete de KiCad instalado ({version}) no es el que necesita este Backplane. Actualiza KiCad arriba. Si no se ofrece ninguna actualización, actualiza Backplane.
 gpui.c.gerbers.unread	{file} could not be read: {why}	{file} を読み込めませんでした: {why}	{file} no se pudo leer: {why}
 gpui.c.system.title	System	システム	Sistema
@@ -3247,7 +3252,7 @@ gpui.c.system.closed	it cannot be opened	開けません	no se puede abrir
 gpui.c.system.asm.missing	The 3D assembly is missing: {file}	3Dアセンブリが見つかりません: {file}	Falta el ensamblaje 3D: {file}
 gpui.c.system.board.missing	{board} is missing: {file}	{board} が見つかりません: {file}	Falta {board}: {file}
 gpui.c.system.board.unnamed	{board} names no board file	{board} には基板ファイルが指定されていません	{board} no indica ningún archivo de placa
-gpui.c.system.needs.blood	The system view needs KiCad Blood. Choose it as the KiCad engine in Settings to see and edit the schematic and the 3D assembly.	システム表示にはKiCad Bloodが必要です。回路図と3Dアセンブリを表示・編集するには、設定でKiCadエンジンとして選んでください。	La vista del sistema necesita KiCad Blood. Elígelo como motor de KiCad en Ajustes para ver y editar el esquema y el ensamblaje 3D.
+gpui.c.system.needs.blood	The system view needs Backplane-eCAD. Choose it as the KiCad engine in Settings to see and edit the schematic and the 3D assembly.	システム表示にはBackplane-eCADが必要です。回路図と3Dアセンブリを表示・編集するには、設定でKiCadエンジンとして選んでください。	La vista del sistema necesita Backplane-eCAD. Elígelo como motor de KiCad en Ajustes para ver y editar el esquema y el ensamblaje 3D.
 gpui.c.system.needs.local	The schematic and the 3D assembly open in Backplane on the computer that has this project.	回路図と3Dアセンブリは、このプロジェクトがあるコンピューターのBackplaneで開けます。	El esquema y el ensamblaje 3D se abren en Backplane en el equipo que tiene este proyecto.
 gpui.c.system.far	Open Backplane on the computer that has this project to see its system.	このシステムを見るには、プロジェクトがあるコンピューターでBackplaneを開いてください。	Abre Backplane en el equipo que tiene este proyecto para ver su sistema.
 gpui.c.system.outside.file	This file is outside the project's folder, or cannot be opened, so it is not shown here.	このファイルはプロジェクトのフォルダーの外にあるか、開けないため、ここには表示されません。	Este archivo está fuera de la carpeta del proyecto o no se puede abrir, así que no se muestra aquí.
@@ -3360,6 +3365,9 @@ gpui.hub.home	Home hub. Used when the hub in use cannot be reached.	ホームハ
 gpui.hub.home.away	Cannot be reached: the home hub is in use until it answers.	つながりません。応答するまでホームハブを使います。	No alcanzable: el hub principal está en uso hasta que responda.
 gpui.hub	Hub	ハブ	Hub
 gpui.the.hub.is.not.answering	The hub is not answering	ハブが応答しません	El hub no responde
+gpui.hubbar.far.away	This computer cannot reach {machine}. The window tries again by itself.	このコンピューターから {machine} に接続できません。ウィンドウは自動で再接続を続けます。	Este ordenador no puede conectar con {machine}. La ventana lo sigue intentando sola.
+gpui.hub.far.away.draft	This computer cannot reach {machine}. Draft kept; the window tries again by itself.	このコンピューターから {machine} に接続できません。下書きは保存済みです。ウィンドウは自動で再接続を続けます。	Este ordenador no puede conectar con {machine}. Borrador guardado; la ventana lo sigue intentando sola.
+gpui.hub.no.answer.for	No answer for {seconds} s…	{seconds} 秒間応答がありません…	Sin respuesta desde hace {seconds} s…
 gpui.restart.hub	Restart hub	ハブを再起動	Reiniciar hub
 gpui.hubbar.starting.phase	The hub is starting: {phase}	ハブを起動しています: {phase}	El hub está iniciando: {phase}
 gpui.the.hub.is.starting	The hub is starting	ハブを起動しています	El hub está iniciando
@@ -3410,6 +3418,7 @@ gpui.picker.speed.normal.only	{model} runs at Normal speed only	{model}は標準
 gpui.picker.favorites	Favorites	お気に入り	Favoritos
 gpui.picker.favorite.add	Add to favorites	お気に入りに追加	Añadir a favoritos
 gpui.picker.favorite.remove	Remove from favorites	お気に入りから外す	Quitar de favoritos
+model.favorites.none	No favorites yet: star models in the picker	お気に入りはまだありません。モデル一覧で星を付けてください	Aún no hay favoritos: marca modelos en el selector
 gpui.speed.normal	Normal	標準	Normal
 gpui.speed.fast	Fast	高速	Rápido
 gpui.speed.ultrafast	UltraFast	超高速	Ultrarrápido
@@ -3442,7 +3451,13 @@ gpui.file	FILE	ファイル	ARCHIVO
 gpui.attach.uploading	Uploading {name}…	{name} をアップロード中…	Subiendo {name}…
 gpui.timeline.more.rows	… {n, plural, one {# more row} other {# more rows}}	{n, plural, other {…ほか#行}}	… {n, plural, one {# fila más} other {# filas más}}
 gpui.timeline.loading	Loading {name}…	{name} を読み込み中…	Cargando {name}…
-gpui.timeline.could.not.load	Could not load {name}	{name} を読み込めませんでした	No se pudo cargar {name}
+image.pending	Rendering image…	画像を作成中…	Generando imagen…
+image.missing	Image not found: {name}	画像が見つかりません: {name}	No se encontró la imagen: {name}
+ref.thread.unknown	Unknown thread	不明なスレッド	Hilo desconocido
+ref.thread.away	Thread on another machine	別のマシンのスレッド	Hilo en otra máquina
+ref.project.unknown	Unknown project	不明なプロジェクト	Proyecto desconocido
+ref.room.unknown	Unknown room	不明なルーム	Sala desconocida
+ref.bot.unknown	Unknown bot	不明なボット	Bot desconocido
 gpui.md.alert.note	Note	注記	Nota
 gpui.md.alert.tip	Tip	ヒント	Consejo
 gpui.md.alert.important	Important	重要	Importante
@@ -3730,7 +3745,7 @@ hub.acct.add.a.claude.sync.token	Add a Claude sync token	Claude の同期トー�
 hub.acct.connected.sync.token	connected, sync token	接続済み（同期トークン）	conectado, token de sincronización
 hub.acct.sync.token.ended	Sync token ended	同期トークンの期限切れ	Token de sincronización caducado
 hub.acct.sync.token.ends	Sync token ends {when}	同期トークンの期限: {when}	El token de sincronización caduca {when}
-gpui.e.telemetry.notice	Backplane now sends anonymous usage counts: installs, updates, daily activity, and daily totals of threads, messages, model tokens, bot traffic, boards made and boards ordered, with a random install id, the version, the system and the day. Never your conversations, projects, files, names, paths or keys. It is on. Turn it off here or in Settings, Privacy.	Backplaneは匿名の利用集計を送るようになりました：インストール、更新、日々の利用、そしてスレッド、メッセージ、モデルのトークン、ボットの通信量、作成した基板、注文した基板の1日ごとの合計で、ランダムなインストールID、バージョン、OS、日付が付きます。会話、プロジェクト、ファイル、名前、パス、キーは送りません。現在オンです。ここか、設定 → プライバシーでオフにできます。	Backplane ahora envía conteos de uso anónimos: instalaciones, actualizaciones, actividad diaria y totales diarios de hilos, mensajes, tokens de modelo, tráfico de bots, placas creadas y placas pedidas, con un ID de instalación aleatorio, la versión, el sistema y el día. Nunca tus conversaciones, proyectos, archivos, nombres, rutas ni claves. Está activado. Desactívalo aquí o en Ajustes, Privacidad.
+gpui.e.telemetry.notice	Backplane now sends anonymous usage counts: installs, updates, daily running-hub heartbeats, daily activity, and daily totals of threads, messages, model tokens, bot traffic, boards made and boards ordered, with a random install id, the version, the system and the day. Never your conversations, projects, files, names, paths or keys. It is on. Turn it off here or in Settings, Privacy.	Backplaneは匿名の利用集計を送るようになりました：インストール、更新、稼働中ハブの日次ハートビート、日々の利用、そしてスレッド、メッセージ、モデルのトークン、ボットの通信量、作成した基板、注文した基板の1日ごとの合計で、ランダムなインストールID、バージョン、OS、日付が付きます。会話、プロジェクト、ファイル、名前、パス、キーは送りません。現在オンです。ここか、設定 → プライバシーでオフにできます。	Backplane ahora envía conteos de uso anónimos: instalaciones, actualizaciones, latidos diarios de hubs en ejecución, actividad diaria y totales diarios de hilos, mensajes, tokens de modelo, tráfico de bots, placas creadas y placas pedidas, con un ID de instalación aleatorio, la versión, el sistema y el día. Nunca tus conversaciones, proyectos, archivos, nombres, rutas ni claves. Está activado. Desactívalo aquí o en Ajustes, Privacidad.
 voice.cmd.sending	Sending by voice…	音声で送信しています…	Enviando por voz…
 voice.cmd.cleared	Draft cleared by voice	音声で下書きを消去しました	Borrador borrado por voz
 voice.cmd.sent	Sent by voice	音声で送信しました	Enviado por voz
@@ -4363,7 +4378,7 @@ android.keep	Keep it	残す	Conservarlo
 android.badge.more	Badge…	バッジ…	Insignia…
 android.project.remove.more	Remove project…	プロジェクトを削除…	Quitar proyecto…
 android.project.rename	Rename project	プロジェクト名を変更	Renombrar proyecto
-android.project.remove.ask	Remove “{title}” and its threads from the list?	「{title}」とそのスレッドを一覧から削除しますか？	¿Quitar “{title}” y sus hilos de la lista?
+android.project.remove.ask	Remove “{title}” and its threads from the list? Its agents and the commands they started will stop.	「{title}」とそのスレッドを一覧から削除しますか？このプロジェクトのエージェントと、エージェントが起動したコマンドを停止します。	¿Quitar “{title}” y sus hilos de la lista? Se detendrán sus agentes y los comandos que iniciaron.
 android.searching	searching…	検索中…	buscando…
 android.search.none	nothing matches “{q}”	「{q}」に一致するものはありません	nada coincide con “{q}”
 android.search.project	project · {title}	プロジェクト · {title}	proyecto · {title}
@@ -4428,7 +4443,7 @@ android.hub.voice.mic.note.default	A window on the hub's own machine records its
 android.hub.voice.mic.note	A window on the hub's own machine records its {device}. Phones and windows on other machines record their own.	ハブ本体のマシンのウィンドウは、そのマシンの{device}で録音します。スマートフォンや他のマシンのウィンドウは、それぞれのマイクで録音します。	Una ventana en la propia máquina del hub graba con su {device}. Los teléfonos y ventanas en otras máquinas graban con el suyo.
 android.hub.voice.engine.pending	On this machine is chosen: it works once the local model below is downloaded. Until then dictation does not start.	「このマシン」が選択されています。下のローカルモデルをダウンロードすると使えます。それまでは音声入力は開始しません。	En esta máquina está elegido: funciona una vez descargado el modelo local de abajo. Hasta entonces el dictado no inicia.
 android.hub.voice.dict.empty	No dictionary entries yet. One a line. KiCad = key cad (a term and how it sounds), jason -> JSON (a replacement), !um (a word to drop).	辞書の項目はまだありません。1行に1つ。KiCad = key cad（用語とその発音）、jason -> JSON（置き換え）、!um（削除する語）。	Sin entradas en el diccionario aún. Uno por línea. KiCad = key cad (un término y cómo suena), jason -> JSON (un reemplazo), !um (una palabra a descartar).
-android.hub.voice.learned.empty	No fixes learned yet. After dictating, use Fix on a misheard word or accept a suggested correction.	学習した修正はまだありません。音声入力の後、聞き間違えた語で「修正」を使うか、提案された修正を受け入れてください。	Sin correcciones aprendidas aún. Tras dictar, usa Corregir en una palabra mal oída o acepta una corrección sugerida.
+android.hub.voice.learned.empty	No fixes learned yet.	学習した修正はまだありません。	Sin correcciones aprendidas aún.
 android.hub.voice.pebble	Pebble ring	Pebbleリング	Anillo Pebble
 android.hub.voice.pebble.note	Set its webhook to send the recording; it is transcribed here with this dictionary.	Webhookで録音を送るように設定すると、この辞書を使ってここで文字起こしされます。	Configura su webhook para enviar la grabación; se transcribe aquí con este diccionario.
 android.hub.voice.noaudio.mic	Nothing received from the microphone yet. Is it plugged in? Pick another in Settings, Voice.	マイクからまだ何も届いていません。接続されていますか？ 設定の音声で別のマイクを選べます。	Nada recibido del micrófono aún. ¿Está conectado? Elige otro en Ajustes, Voz.
@@ -5201,7 +5216,7 @@ gpui.sections.move.to	Move to {group}	{group}へ移動	Mover a {group}
 sidebar.sections.move	Move to group	グループへ移動	Mover a grupo
 sidebar.sections.new.group	New group…	新しいグループ…	Nuevo grupo…
 sidebar.sections.new.group.title	New group	新しいグループ	Nuevo grupo
-sidebar.sections.remove.ask	Remove {project} from Backplane? Its folder and files stay.	{project}をBackplaneから外しますか？フォルダとファイルはそのまま残ります。	¿Quitar {project} de Backplane? Su carpeta y archivos se conservan.
+sidebar.sections.remove.ask	Remove {project} from Backplane? Its agents and the commands they started will stop. Its folder and files stay.	{project}をBackplaneから外しますか？このプロジェクトのエージェントと、エージェントが起動したコマンドを停止します。フォルダとファイルはそのまま残ります。	¿Quitar {project} de Backplane? Se detendrán sus agentes y los comandos que iniciaron. Su carpeta y archivos se conservan.
 sidebar.life.waiting	Waiting	待機中	En espera
 sidebar.life.background	Background	バックグラウンド	En segundo plano
 sidebar.life.limit	Limit	上限	Límite
@@ -5423,7 +5438,6 @@ hub.view.system.unnamed	That board is not in this project's system any more.	そ
 hub.view.system.missing	That board's file is missing.	その基板のファイルが見つかりません。	Falta el archivo de esa placa.
 hub.view.system.outside	That board is outside this project's folder. Open its own project to see it.	その基板はこのプロジェクトのフォルダーの外にあります。表示するには、その基板のプロジェクトを開いてください。	Esa placa está fuera de la carpeta de este proyecto. Abre su propio proyecto para verla.
 hub.view.system.far	A system's boards open on the machine that has them.	システムの基板は、それがあるマシンで開きます。	Las placas de un sistema se abren en la máquina que las tiene.
-gpui.c.system.desktop	The schematic and the 3D assembly open in the Backplane desktop app.	回路図と3Dアセンブリは、Backplaneのデスクトップアプリで開けます。	El esquema y el ensamblaje 3D se abren en la aplicación de escritorio de Backplane.
 gpui.mgmt.bom.stocknote	Stock and prices come from one distributor's catalogue. To check others, add their API keys in Settings › API keys and ask your agent.	在庫と価格は一つの販売店のカタログから取得しています。他の販売店を確認するには、設定 › API キーでその API キーを追加し、エージェントに頼んでください。	El stock y los precios vienen del catálogo de un solo distribuidor. Para consultar otros, añade sus claves API en Ajustes › Claves API y pídeselo a tu agente.
 hub.order.pick.more	More parts of the project (optional)	プロジェクトの他の部品（任意）	Más piezas del proyecto (opcional)
 hub.order.pick.phone	Answer "all", or say what to leave out and any parts to add.	「all」と答えるか、外すものと追加する部品を書いてください。	Responde «all», o di qué dejar fuera y qué piezas añadir.
@@ -5950,6 +5964,7 @@ mouse.pan.note	Two-finger scroll and wheel pan, in every viewer.	すべてのビ
 gpui.review.mark	Read-only	読み取り専用	Solo lectura
 gpui.review.mark.tip	Review mode: the design files are read-only for this thread	レビューモード：このスレッドでは設計ファイルは読み取り専用です	Modo revisión: los archivos de diseño son de solo lectura en este hilo
 gpui.review.why	Read-only: this request looked like a review, so Backplane refuses changes to the design files.	読み取り専用：この依頼はレビューと判断されたため、Backplaneは設計ファイルへの変更を拒否します。	Solo lectura: esta petición parecía una revisión, así que Backplane rechaza cambios en los archivos de diseño.
+gpui.review.why.pinned	Read-only: this thread was started read-only, so Backplane refuses changes to the design files.	読み取り専用：このスレッドは読み取り専用で開始されたため、Backplaneは設計ファイルへの変更を拒否します。	Solo lectura: este hilo se inició en solo lectura, así que Backplane rechaza cambios en los archivos de diseño.
 gpui.review.allow	Allow edits	編集を許可	Permitir cambios
 gpui.review.allow.tip	Switch review mode off: the agent may change the design files	レビューモードをオフにする：エージェントが設計ファイルを変更できます	Desactivar el modo revisión: el agente puede cambiar los archivos de diseño
 gpui.review.off	Edits allowed: you switched review mode off for this thread.	編集可：このスレッドのレビューモードをオフにしました。	Cambios permitidos: desactivaste el modo revisión en este hilo.
@@ -6220,6 +6235,9 @@ order.note.lost	Not sent: Backplane no longer has the list of files you approved
 order.note.unreached	Not sent: the order server could not be reached.	送信していません：注文サーバーに接続できませんでした。	No enviado: no se pudo contactar con el servidor de pedidos.
 order.note.refused	Not sent for a quote: the order server did not take the files: {why}.	見積もりには送信されていません。注文サーバーがファイルを受け付けませんでした：{why}。	No enviado para presupuesto: el servidor de pedidos no aceptó los archivos: {why}.
 order.note.unclear	It is not known whether the order server took the files: no clear answer came back. Nothing was ordered or charged. If it did, Backplane cannot look that quote up; ask for a new quote here when you want one.	注文サーバーがファイルを受け取ったかどうかは不明です。はっきりした応答がありませんでした。注文も請求も発生していません。受け取られていた場合でも、Backplaneからその見積もりを確認することはできません。必要なときは、ここで新しい見積もりを依頼してください。	No se sabe si el servidor de pedidos recibió los archivos: no llegó una respuesta clara. No se ha pedido ni cobrado nada. Si los recibió, Backplane no puede consultar ese presupuesto; pide uno nuevo aquí cuando lo quieras.
+order.note.chosen	Chosen: {label}	選択：{label}	Elegido: {label}
+order.note.nochoice	This quote can no longer be chosen from. A new quote is needed.	この見積もりではもう選択できません。新しい見積もりが必要です。	Ya no se puede elegir en este presupuesto. Hace falta uno nuevo.
+order.note.unchosen	Your choice was not sent: the order server could not be reached. Choose again below.	選択は送信されませんでした：注文サーバーに接続できませんでした。下でもう一度選んでください。	Tu elección no se envió: no se pudo contactar con el servidor de pedidos. Vuelve a elegir abajo.
 web.home.open	Open project home	プロジェクトホームを開く	Abrir la página del proyecto
 web.home.fold	Hide threads	スレッドを隠す	Ocultar hilos
 web.home.unfold	Show threads	スレッドを表示	Mostrar hilos
@@ -6504,6 +6522,7 @@ web.machines.hint.title	Keep assistant running while {here} sleeps	{here} のス
 web.machines.hint	Pair a computer or Cloud VM, sign in your agents, then choose where Uberbot runs.	コンピューターまたはクラウド VM をペアリングし、エージェントにサインインしてから、Uberbot を実行する場所を選んでください。	Vincula un ordenador o una VM en la nube, inicia sesión con tus agentes y elige dónde se ejecutará Uberbot.
 web.machines.footnote	This browser has read-only access to machine setup. Manage its access in Settings → Devices on the desktop or phone.	このブラウザーではマシンの設定を閲覧できます。アクセス権はデスクトップまたはスマホの「設定」→「デバイス」で管理できます。	Este navegador puede consultar la configuración de máquinas. Gestiona su acceso en Ajustes → Dispositivos desde el ordenador o el teléfono.
 web.machines.do	To manage these machines here, grant this browser Machines control in the desktop or phone app under Settings → Devices.	ここでマシンを管理するには、デスクトップまたはスマホアプリの「設定」→「デバイス」で、このブラウザーにマシン管理を許可してください。	Para gestionar estas máquinas aquí, concede a este navegador el control de máquinas en Ajustes → Dispositivos de la aplicación de escritorio o móvil.
+web.room.nopage	The web app has no page for a room yet. Open #{name} in the desktop app or on your phone.	Web アプリにはまだルームのページがありません。#{name} はデスクトップアプリかスマートフォンで開いてください。	La app web aún no tiene una página para las salas. Abre #{name} en la app de escritorio o en tu teléfono.
 web.machines.kind.here	This computer	このコンピューター	Este ordenador
 web.machines.hint.pair	1. Pair a Cloud VM	1. クラウド VM をペアリング	1. Vincula una VM en la nube
 web.machines.hint.pair.note	Its threads and projects then show in your sidebar.	そのスレッドとプロジェクトがサイドバーに表示されます。	Sus hilos y proyectos aparecen entonces en tu barra lateral.
@@ -6803,6 +6822,18 @@ gpui.detach.cmd.popout	Viewer: Pop out into its own window	ビューア: 別ウ�
 gpui.detach.key	Pop the viewer out into its own window, or dock it back	ビューアを別ウィンドウで開く／メインに戻す	Sacar el visor a su propia ventana, o volver a acoplarlo
 gpui.detach.cef.stranded	This browser cannot move between windows here. Dock the viewer back to use it.	このブラウザはここではウィンドウ間を移動できません。使うにはビューアをメインに戻してください。	Este navegador no puede moverse entre ventanas aquí. Vuelve a acoplar el visor para usarlo.
 gpui.detach.focus	Focus viewer	ビューアを前面に	Enfocar visor
+gpui.editor.sch.away	The schematic is in its own window.	回路図は別ウィンドウで開いています。	El esquema está en su propia ventana.
+gpui.editor.pcb.away	The board is in its own window.	基板は別ウィンドウで開いています。	La placa está en su propia ventana.
+gpui.editor.show	Show window	ウィンドウを表示	Mostrar ventana
+gpui.editor.sch.out	Open the schematic in its own window	回路図を別ウィンドウで開く	Abrir el esquema en su propia ventana
+gpui.editor.pcb.out	Open the board in its own window	基板を別ウィンドウで開く	Abrir la placa en su propia ventana
+gpui.editor.sch.show	Show the schematic window	回路図のウィンドウを表示	Mostrar la ventana del esquema
+gpui.editor.pcb.show	Show the board window	基板のウィンドウを表示	Mostrar la ventana de la placa
+gpui.editor.popout	{editor}: Open in its own window	{editor}：別ウィンドウで開く	{editor}: Abrir en su propia ventana
+gpui.editor.dock	{editor}: Dock back into the main window	{editor}：メインウィンドウに戻す	{editor}: Volver a acoplar en la ventana principal
+gpui.editor.key	Open the schematic or the board in its own window, or dock it back	回路図や基板を別ウィンドウで開く／メインに戻す	Abrir el esquema o la placa en su propia ventana, o volver a acoplarlo
+gpui.editor.key.name	Editor window	エディターのウィンドウ	Ventana del editor
+gpui.editor.key.about	Open the schematic or the board in its own window, or dock it	回路図や基板を別ウィンドウで開く、または戻す	Abrir el esquema o la placa en su propia ventana, o acoplarlo
 gpui.machines.provider.ready	{provider} is signed in for Uberbot. Other agents are optional.	Uberbot 用の {provider} はサインイン済みです。他のエージェントは任意です。	{provider} tiene una sesión iniciada para Uberbot. Los demás agentes son opcionales.
 gpui.machines.provider.required	Sign in {provider} for Uberbot. Other agents are optional.	Uberbot 用に {provider} にサインインしてください。他のエージェントは任意です。	Inicia sesión en {provider} para Uberbot. Los demás agentes son opcionales.
 focus.title	Executive Focus	エグゼクティブフォーカス	Enfoque ejecutivo
@@ -6876,7 +6907,7 @@ gpui.mech.allfiles	Show all models	すべてのモデルを表示	Mostrar todos 
 gpui.mech.onlyshelf	Show curated models only	選んだモデルだけを表示	Mostrar solo los modelos elegidos
 gpui.mech.ask	Ask to show an existing model	既存モデルの表示を依頼	Pedir que se muestre un modelo existente
 gpui.mech.draft	Finish or clear the current draft before asking to show a model.	モデルの表示を依頼する前に、現在の下書きを送信するか消去してください。	Termina o borra el borrador actual antes de pedir que se muestre un modelo.
-gpui.mech.request	Show this existing model in Mech. Add it to mechShow in .backplane.json and open it with viewer_show. Keep all other settings. Do not create or edit CAD files. Model or description →	この既存のモデルをメカに表示してください。.backplane.json の mechShow に追加し、viewer_show で開いてください。他の設定は保持し、CAD ファイルは作成・変更しないでください。モデル名または説明 →	Muestra este modelo existente en Mecánica. Añádelo a mechShow en .backplane.json y ábrelo con viewer_show. Conserva los demás ajustes. No crees ni edites archivos CAD. Modelo o descripción →
+gpui.mech.request	Show this existing model in Mech. Use mech_tab with asked: true. Do not create or edit CAD files. Model or description →	この既存のモデルをメカに表示してください。mech_tab を asked: true で使ってください。CAD ファイルは作成・変更しないでください。モデル名または説明 →	Muestra este modelo existente en Mecánica. Usa mech_tab con asked: true. No crees ni edites archivos CAD. Modelo o descripción →
 gpui.preview.failed	Could not display {file}. Check that the file still exists and the hub is connected, then retry.	{file} を表示できません。ファイルの存在とハブの接続を確認し、もう一度お試しください。	No se pudo mostrar {file}. Comprueba que el archivo siga existiendo y que el hub esté conectado e inténtalo de nuevo.
 gpui.preview.copypath	Copy project-relative path	プロジェクトからの相対パスをコピー	Copiar ruta relativa al proyecto
 gpui.preview.clearsearch	Clear file search	ファイル検索をクリア	Borrar búsqueda de archivos
@@ -7076,6 +7107,16 @@ gpui.browser.neednote	Enter a note or condition	メモまたは条件を入力�
 gpui.browser.needname	Enter a task name	タスク名を入力してください	Introduce un nombre de tarea
 gpui.browser.goto	Go to	移動先	Ir a
 gpui.browser.inspect	Inspect	検証	Inspeccionar
+gpui.browser.signin	Sign in with your browser…	お使いのブラウザーでサインイン…	Iniciar sesión con tu navegador…
+gpui.browser.signin.with	Sign in with {name}	{name}でサインイン	Iniciar sesión con {name}
+gpui.browser.signin.open	Open in your browser	お使いのブラウザーで開く	Abrir en tu navegador
+gpui.browser.signin.refused	Google does not allow signing in here	Googleはここでのサインインを許可していません	Google no permite iniciar sesión aquí
+gpui.browser.signin.going	Sign in to {site} in the {name} window, then close it	{name}のウィンドウで{site}にサインインし、そのウィンドウを閉じてください	Inicia sesión en {site} en la ventana de {name} y luego ciérrala
+gpui.browser.signin.google	Google's own sites stay in your browser	Googleのサイトはお使いのブラウザーで開きます	Los sitios de Google se quedan en tu navegador
+gpui.browser.signin.none	To bring a sign-in back here, install Chrome, Edge, Brave or Chromium	サインインをここに引き継ぐには、Chrome、Edge、Brave、Chromiumのいずれかをインストールしてください	Para traer aquí un inicio de sesión, instala Chrome, Edge, Brave o Chromium
+gpui.browser.signin.empty	No sign-in came back from {name}	{name}からサインインを引き継げませんでした	No volvió ningún inicio de sesión de {name}
+gpui.browser.signin.nowindow	{name} did not open. Close any sign-in window still open and try again	{name}を開けませんでした。開いているサインイン用ウィンドウを閉じて、もう一度お試しください	{name} no se abrió. Cierra cualquier ventana de inicio de sesión abierta e inténtalo de nuevo
+gpui.browser.signin.failed	The sign-in could not be brought here. Try again	サインインを引き継げませんでした。もう一度お試しください	No se pudo traer aquí el inicio de sesión. Inténtalo de nuevo
 gpui.browser.empty	No downloads yet	まだダウンロードはありません	Aún no hay descargas
 gpui.browser.hint	Note, confirmation or text to wait for	メモ、確認内容、または表示を待つテキスト	Nota, confirmación o texto que esperar
 gpui.browser.openimage	Open image in new tab	画像を新しいタブで開く	Abrir imagen en una pestaña nueva
@@ -7271,6 +7312,7 @@ cloud.onboard.setup.failed	Cloud Hub setup failed	Cloud Hubセットアップに
 cloud.onboard.setup.incomplete	Cloud Hub setup did not finish.	Cloud Hubセットアップが完了しませんでした。	La configuración de Cloud Hub no se completó.
 cloud.onboard.use.local	Use local instead	ローカルを使用	Usar local en su lugar
 cloud.onboard.move.uberbot	Move Uberbot to Cloud Hub	UberbotをCloud Hubへ移動	Mover Uberbot a Cloud Hub
+sexcrandr.regular	Regular 3D	通常の3D	3D normal
 sexcrandr.realtime	Realtime	リアルタイム	Tiempo real
 sexcrandr.trace	Path trace	パストレース	Trazado de caminos
 sexcrandr.exposure	Exposure	露出	Exposición
@@ -7500,7 +7542,7 @@ settings.row.setup.migration	Setup & migration	セットアップと移行	Confi
 settings.row.agents.adding.scripted.skills	Agents adding scripted skills	エージェントによるスクリプト付きスキルの追加	Agentes que añaden habilidades con scripts
 settings.row.skills.with.scripts.wait.for.your	Skills with scripts wait for your OK unless their project allows them.	スクリプト付きスキルは、プロジェクトが許可していない限り、あなたの承認を待ちます。	Las habilidades con scripts esperan tu aprobación salvo que su proyecto las permita.
 settings.row.auto.uses.the.local.model.else	Auto uses the local model, else OpenAI.	「自動」はローカルモデルを使い、なければOpenAIを使います。	Automático usa el modelo local y, si no, OpenAI.
-settings.row.none.yet.use.fix.on.a	None yet. Use Fix on a misheard word.	まだありません。聞き間違えた語で「修正」を使ってください。	Ninguna todavía. Usa Corregir en una palabra mal entendida.
+settings.row.none.yet.use.fix.on.a	None yet.	まだありません。	Ninguna todavía.
 settings.row.each.applies.by.itself.once.made	Each applies by itself once made twice.	同じ修正を2回すると、自動で適用されます。	Cada una se aplica sola tras hacerla dos veces.
 settings.row.keeps.this.machine.s.microphone.open	Keeps this machine''s microphone open.	このマシンのマイクを開いたままにします。	Mantiene abierto el micrófono de esta máquina.
 settings.row.the.microphone.is.closed.meanwhile	The microphone is closed meanwhile.	その間マイクは閉じます。	Mientras tanto, el micrófono está cerrado.
@@ -7536,6 +7578,25 @@ settings.row.local.handler	A local handler needs the same path on this computer.
 settings.row.managed.app	Managed in the desktop or phone app.	デスクトップまたはスマートフォンのアプリで管理します。	Se gestiona en la app de escritorio o del teléfono.
 settings.row.fleet.scope	Backplane and agent CLIs, on this computer and paired machines.	このコンピューターとペアリング済みマシンのBackplaneとエージェントCLI。	Backplane y las CLI de agentes, en este equipo y en los emparejados.
 web.media.copy.unsupported	This browser cannot copy this file type.	このブラウザではこの種類のファイルをコピーできません。	Este navegador no puede copiar este tipo de archivo.
+settings.row.no.longer.lists.this.computer	{name} no longer lists this computer. Nothing here was deleted. Remove it here too, or pair the two again.	{name}の一覧にこのコンピュータはもうありません。こちらでは何も削除されていません。こちらでも削除するか、もう一度ペアリングしてください。	{name} ya no tiene este ordenador en su lista. Aquí no se ha eliminado nada. Quítalo también aquí o vuelve a vincular los dos.
+settings.row.uberbot.holder.unlinked	Runs on {name}, which is no longer linked to this computer. Reclaim Uberbot to run it here again.	{name}で動作しています。このマシンとのリンクはもうありません。再びこちらで動かすにはUberbotを取り戻してください。	Se ejecuta en {name}, que ya no está vinculada a este ordenador. Recupera Uberbot para volver a ejecutarlo aquí.
+settings.row.uberbot.reclaim.unlinked	Uberbot will start running on this computer again from your local history. Anything Uberbot did on {name} since the move will not be brought back. {name} is no longer linked, so its old copy cannot be stopped from here: if that machine still runs, turn off its routines there, or they may run twice.	Uberbotはこのコンピュータのローカル履歴から再び動き始めます。移動後に{name}でUberbotが行ったことは戻りません。{name}とのリンクはもうないため、残っているコピーをここから止めることはできません。そのマシンがまだ動いている場合は、そちらでルーティンをオフにしてください。二重に動くことがあります。	Uberbot volverá a ejecutarse en este ordenador a partir de tu historial local. Lo que Uberbot haya hecho en {name} desde el traslado no se recuperará. {name} ya no está vinculada, así que su copia antigua no se puede detener desde aquí: si esa máquina sigue en marcha, desactiva allí sus rutinas o podrían ejecutarse dos veces.
+settings.row.uberbot.reclaimed.unlinked	Uberbot is running on this computer again. {name} is no longer linked, so its old copy cannot be stopped from here: if that machine still runs, turn off its routines there, or they may run twice.	Uberbotは再びこのコンピュータで動作しています。{name}とのリンクはもうないため、残っているコピーをここから止めることはできません。そのマシンがまだ動いている場合は、そちらでルーティンをオフにしてください。二重に動くことがあります。	Uberbot vuelve a ejecutarse en este ordenador. {name} ya no está vinculada, así que su copia antigua no se puede detener desde aquí: si esa máquina sigue en marcha, desactiva allí sus rutinas o podrían ejecutarse dos veces.
+settings.row.remove.uberbot.unreachable	Uberbot lives on {name}, which cannot be reached to move it back. Its copy there goes on by itself, and once you reclaim Uberbot here, routines may run on both machines.	Uberbotは{name}にありますが、接続できないため戻せません。そこにあるコピーは単独で動き続け、こちらでUberbotを取り戻すと、ルーティンが両方のマシンで動くことがあります。	Uberbot está en {name}, a la que no se puede acceder para traerlo de vuelta. Su copia allí sigue funcionando por su cuenta y, cuando recuperes Uberbot aquí, las rutinas podrían ejecutarse en ambas máquinas.
+settings.row.remove.uberbot.lives.there	Uberbot lives on {name}. Move it back first: if you remove {name} now, its copy there goes on by itself, and once you reclaim Uberbot here, routines may run on both machines.	Uberbotは{name}にあります。先に戻してください。今{name}を削除すると、そこにあるコピーは単独で動き続け、こちらでUberbotを取り戻すと、ルーティンが両方のマシンで動くことがあります。	Uberbot está en {name}. Tráelo de vuelta primero: si quitas {name} ahora, su copia allí sigue funcionando por su cuenta y, cuando recuperes Uberbot aquí, las rutinas podrían ejecutarse en ambas máquinas.
+settings.row.remove.anyway	Remove anyway	それでも削除	Quitar de todos modos
+settings.row.move.back	Move back	元に戻す	Traer de vuelta
+settings.row.remove.waiting.one	1 message waits for {name}. It will not be sent; you get it back on this page.	{name}宛てのメッセージが1件待機中です。送信されず、このページに戻ります。	1 mensaje espera a {name}. No se enviará; lo recuperas en esta página.
+settings.row.remove.waiting.many	{n} messages wait for {name}. They will not be sent; you get them back on this page.	{name}宛てのメッセージが{n}件待機中です。送信されず、このページに戻ります。	{n} mensajes esperan a {name}. No se enviarán; los recuperas en esta página.
+settings.row.remove.working.one	1 agent is working on {name}. It goes on there, and you cannot stop it from here any more.	{name}で1件のエージェントが作業中です。そこで作業を続け、ここからは止められなくなります。	1 agente está trabajando en {name}. Sigue allí y ya no podrás detenerlo desde aquí.
+settings.row.remove.working.many	{n} agents are working on {name}. They go on there, and you cannot stop them from here any more.	{name}で{n}件のエージェントが作業中です。そこで作業を続け、ここからは止められなくなります。	{n} agentes están trabajando en {name}. Siguen allí y ya no podrás detenerlos desde aquí.
+settings.row.unsent	Not sent to {name}	{name}に未送信	No enviado a {name}
+settings.row.uberbot.stays	Uberbot stays where it runs until you move it.	Uberbotは、移動するまで今動いている場所にとどまります。	Uberbot sigue donde se ejecuta hasta que lo traslades.
+settings.row.hosting.forget	Forget removes only the key from this computer: a Cloud VM keeps running and costing.	「削除」はこのコンピュータからキーを消すだけです。Cloud VMは動き続け、料金もかかります。	Olvidar solo quita la clave de este ordenador: una Cloud VM sigue en marcha y generando costes.
+settings.row.login.from	Claude login: {label}	Claudeのログイン: {label}	Inicio de sesión de Claude: {label}
+settings.row.login.from.note	It came from {name}, which removed this computer. It works here until you remove it.	これは{name}から共有されたものです。{name}はこのコンピュータを削除しました。削除するまでここで使えます。	Procede de {name}, que quitó este ordenador. Funciona aquí hasta que lo quites.
+settings.row.login.from.busy	An agent is using it now. Stop that agent before you remove the login.	現在エージェントが使用中です。ログインを削除する前に、そのエージェントを停止してください。	Un agente lo está usando ahora. Detén ese agente antes de quitar el inicio de sesión.
+settings.row.remove.login.kept	{name} keeps the Claude login shared from here. To end it there, end that login at the provider.	{name}には、ここから共有したClaudeのログインが残ります。そこで使えなくするには、プロバイダー側でそのログインを無効にしてください。	{name} conserva el inicio de sesión de Claude compartido desde aquí. Para que deje de valer allí, anúlalo en el proveedor.
 thread.fetch.late	Fetching {base} took more than 2 s, so this thread starts from the copy fetched {age} ago.	{base} の取得に2秒以上かかったため、このスレッドは{age}前に取得した内容から始めます。	Obtener {base} tardó más de 2 s, así que este hilo empieza con la copia obtenida hace {age}.
 thread.fetch.late.undated	Fetching {base} took more than 2 s, so this thread starts from the last fetched copy.	{base} の取得に2秒以上かかったため、このスレッドは最後に取得した内容から始めます。	Obtener {base} tardó más de 2 s, así que este hilo empieza con la última copia obtenida.
 review.parts.silent	Parts not checked: the service did not answer, {n} of {of} lines. This matters only if the fab places the parts.	部品は未確認です：部品サービスが応答しませんでした（{of}行中{n}行）。製造元が部品を実装する場合にだけ関係します。	Piezas sin comprobar: el servicio no respondió, {n} de {of} líneas. Solo importa si el fabricante monta las piezas.
@@ -7729,9 +7790,21 @@ onboard.step.fact.yes	Yes	はい	Sí
 onboard.step.fact.no	No	いいえ	No
 cat.lounge.title	Cat lounge	猫の部屋	Salón de gatos
 cat.lounge.hint	Pet a cat with your cursor.	カーソルで猫をなでてください。	Acaricia a un gato con el cursor.
+cat.lounge.hint.treat	Click anywhere to toss a treat.	クリックでおやつを投げます。	Haz clic para lanzar un premio.
+cat.lounge.hint.yarn	Click or drag the ball of yarn.	毛糸玉をクリックかドラッグで転がします。	Haz clic o arrastra el ovillo de lana.
 cat.lounge.likes	{name} likes that	{name}がよろこんでいます	A {name} le gusta
 cat.lounge.purrs	{name} is purring	{name}がゴロゴロいっています	{name} ronronea
+cat.lounge.ate.treat	{name} crunched a treat	{name}がおやつを食べました	{name} se comió un premio
+cat.lounge.ate.fish	{name} loved the fish	{name}がおさかなを気に入りました	A {name} le encantó el pez
+cat.lounge.zoomies	{name} has the zoomies	{name}が走り回っています	{name} está como loco
+cat.lounge.yarn	{name} batted the yarn	{name}が毛糸玉をころがしました	{name} golpeó el ovillo
 cat.lounge.pets	{n, plural, one {# pet} other {# pets}}	{n, plural, other {#なで}}	{n, plural, one {# caricia} other {# caricias}}
+cat.lounge.treats	{n, plural, one {# treat} other {# treats}}	{n, plural, other {#おやつ}}	{n, plural, one {# premio} other {# premios}}
+cat.lounge.tool.pet	Pet	なでる	Acariciar
+cat.lounge.tool.treat	Treat	おやつ	Premio
+cat.lounge.tool.fish	Fish	おさかな	Pez
+cat.lounge.tool.catnip	Catnip	またたび	Hierba
+cat.lounge.tool.yarn	Yarn	毛糸玉	Ovillo
 cat.lounge.call	pspsps	にゃ？	psps psps
 gpui.press.elsewhere	Nothing was changed: that button was for a thread that is no longer open here. Open it and press again.	何も変更していません。そのボタンは、ここではもう開いていないスレッドのものでした。そのスレッドを開いて、もう一度押してください。	No se cambió nada: ese botón era de un hilo que ya no está abierto aquí. Ábrelo y vuelve a pulsarlo.
 gpui.press.away	The hub was away, so something you pressed was not done. Press it again.	ハブに接続できなかったため、押した操作の一部が実行されませんでした。もう一度押してください。	El hub no estaba disponible y algo que pulsaste no se hizo. Vuelve a pulsarlo.
@@ -7745,6 +7818,61 @@ update.do.download	Download now	今すぐダウンロード	Descargar ahora
 update.do.cancel	Cancel download	ダウンロードをキャンセル	Cancelar descarga
 update.do.install	Restart & install	再起動してインストール	Reiniciar e instalar
 gpui.appupdate.progress	{percent}% · {done} of {total} MB	{percent}% · {done} / {total} MB	{percent}% · {done} de {total} MB
+gpui.browser.signin.ready	Signed in to {site}. You can open the page now.	{site} にサインインしました。ページを開けます。	Has iniciado sesión en {site}. Ya puedes abrir la página.
+menu.remove.confirm.runs	Click again to remove it and stop its agents and their commands	もう一度クリックでプロジェクトを外し、エージェントとその実行コマンドを停止	Haz clic de nuevo para quitarlo y detener a sus agentes y los comandos que iniciaron
+modes.next.turn	Applies from the next turn. Stop this turn to apply it now.	次のターンから適用されます。今すぐ適用するには、このターンを停止してください。	Se aplica desde el próximo turno. Detén este turno para aplicarlo ahora.
+modes.now	Applies now.	今すぐ適用されます。	Se aplica ahora.
+modes.now.refused	Applies now. Until this turn ends, what needs your approval is refused; from the next turn on the agent asks.	今すぐ適用されます。このターンが終わるまで、承認が必要な操作は拒否されます。次のターンからはエージェントが確認します。	Se aplica ahora. Hasta que termine este turno, se rechaza lo que necesite tu aprobación; desde el próximo turno el agente pregunta.
+gpui.ctx.delete.terms	{n, plural, one {1 terminal in it is closed too.} other {{n, number} terminals in it are closed too.}}	開いているターミナル{n, number}個も閉じます。	{n, plural, one {También se cierra 1 terminal abierta en él.} other {También se cierran {n, number} terminales abiertas en él.}}
+thread.delete.terms	Terminals open in it are closed too.	開いているターミナルも閉じます。	También se cierran las terminales abiertas en él.
+duo.sidebar.hide	Hide sidebar	サイドバーを隠す	Ocultar barra lateral
+duo.sidebar.show	Show sidebar	サイドバーを表示	Mostrar barra lateral
+duo.split	Viewer height	ビューアの高さ	Altura del visor
+duo.split.high	Large	大	Grande
+duo.split.low	Small	小	Pequeña
+duo.split.half	Half	半分	Mitad
+duo.viewer.close	Close viewer	ビューアを閉じる	Cerrar visor
+viewer.box	Box select	範囲選択	Selección por recuadro
+viewer.box.attach	Attach selection	選択を添付	Adjuntar selección
+viewer.box.attached	Added to the message	メッセージに追加しました	Añadido al mensaje
+viewer.box.drop	Remove selection	選択を外す	Quitar selección
+viewer.box.ask	What should change here?	ここをどう変更しますか？	¿Qué debe cambiar aquí?
+viewer.box.none	Nothing is selected	何も選択されていません	No hay nada seleccionado
+viewer.box.nopicture	The message has four pictures already, so this one was left out	メッセージにはすでに画像が4枚あるため、この画像は添付されませんでした	El mensaje ya tiene cuatro imágenes, así que esta quedó fuera
+viewer.mode.select	Select	選択	Seleccionar
+viewer.mode.text	Text box	テキストボックス	Cuadro de texto
+viewer.mode.more	More tools	その他のツール	Más herramientas
+viewer.mode.move.hint	One finger moves the view · two fingers zoom	1本指で移動 · 2本指で拡大・縮小	Un dedo mueve la vista · dos dedos amplían
+viewer.mode.turn.hint	One finger turns the model · two fingers move and zoom	1本指で回転 · 2本指で移動と拡大・縮小	Un dedo gira el modelo · dos dedos mueven y amplían
+viewer.mode.select.hint	Drag a box, or tap a part	ドラッグで囲むか、部品をタップ	Arrastra un recuadro o toca una pieza
+viewer.mode.tap.hint	Tap a part to see what it is	部品をタップすると内容が表示されます	Toca una pieza para ver qué es
+viewer.mode.text.hint	Tap where the text goes	テキストを置く場所をタップ	Toca donde va el texto
+viewer.mode.box.hint	Tap or drag to draw a box	タップまたはドラッグで枠を描く	Toca o arrastra para dibujar un recuadro
+viewer.mode.arrow.hint	Tap what the arrow points at, or drag	矢印で指す場所をタップ、またはドラッグ	Toca lo que señala la flecha, o arrastra
+viewer.mode.pin.hint	Tap to drop a pin	タップでピンを置く	Toca para poner un marcador
+viewer.mode.zone.hint	Trace around the area	範囲をなぞって囲む	Traza el contorno de la zona
+viewer.mark.words	Type here	ここに入力	Escribe aquí
+viewer.mark.edit	Edit text	テキストを編集	Editar texto
+viewer.mark.smaller	Smaller text	文字を小さく	Texto más pequeño
+viewer.mark.larger	Larger text	文字を大きく	Texto más grande
+viewer.mark.clear	Remove all marks	すべてのマークを削除	Quitar todas las marcas
+viewer.live.edit	Editing	編集中	Editando
+viewer.live.move	Moving	移動中	Moviendo
+viewer.live.route	Routing	配線中	Trazando
+viewer.live.inspect	Inspecting	確認中	Revisando
+viewer.live.open	Show where the agent works	エージェントの作業場所を表示	Mostrar dónde trabaja el agente
+viewer.live.recenter	Re-center	中央に戻す	Recentrar
+viewer.live.follow	Follow the agent	エージェントを追従	Seguir al agente
+viewer.live.watch	Watch	見る	Ver
+routine.zone.unknown	Unknown time zone “{zone}”. Choose a different time zone.	タイムゾーン「{zone}」が見つかりません。別のタイムゾーンを選んでください。	No se reconoce la zona horaria «{zone}». Elige otra zona horaria.
+settings.update.unchecked	No update check yet.	まだ更新を確認していません。	Aún no se han buscado actualizaciones.
+settings.restore.skipped	Some settings were invalid or unsupported. Entries skipped: {count}.	無効な設定または未対応の設定があったため、{count} 件をスキップしました。	Algunos ajustes no eran válidos o compatibles. Se omitieron {count} entradas.
+web.bots.more	{n} more	他{n}件	{n} más
+gpui.bots.mode	Browser, shell, research and CAD work	ブラウザ、シェル、調査、CADの作業	Navegador, terminal, investigación y CAD
+gpui.bots.mode.own	In threads under the bot	ボットのスレッドで	En hilos del bot
+gpui.bots.mode.chat	In this chat	このチャットで	En este chat
+bots.mode.do.own	Do long work in its own threads	長い作業は専用スレッドで行う	Hacer el trabajo largo en sus propios hilos
+bots.mode.do.chat	Do long work in this chat	長い作業はこのチャットで行う	Hacer el trabajo largo en este chat
 """#
 
     /// thread.count = {n, plural, one {# thread} other {# threads}}
@@ -9484,6 +9612,15 @@ gpui.appupdate.progress	{percent}% · {done} of {total} MB	{percent}% · {done} 
     /// gpui.install.ask = Install Backplane to {dir}?
     static func gpui_install_ask(dir: String) -> String { f("gpui.install.ask", ["dir": dir]) }
 
+    /// gpui.hubbar.far.away = This computer cannot reach {machine}. The window tries again by itself.
+    static func gpui_hubbar_far_away(machine: String) -> String { f("gpui.hubbar.far.away", ["machine": machine]) }
+
+    /// gpui.hub.far.away.draft = This computer cannot reach {machine}. Draft kept; the window tries again by itself.
+    static func gpui_hub_far_away_draft(machine: String) -> String { f("gpui.hub.far.away.draft", ["machine": machine]) }
+
+    /// gpui.hub.no.answer.for = No answer for {seconds} s…
+    static func gpui_hub_no_answer_for(seconds: String) -> String { f("gpui.hub.no.answer.for", ["seconds": seconds]) }
+
     /// gpui.hubbar.starting.phase = The hub is starting: {phase}
     static func gpui_hubbar_starting_phase(phase: String) -> String { f("gpui.hubbar.starting.phase", ["phase": phase]) }
 
@@ -9553,8 +9690,8 @@ gpui.appupdate.progress	{percent}% · {done} of {total} MB	{percent}% · {done} 
     /// gpui.timeline.loading = Loading {name}…
     static func gpui_timeline_loading(name: String) -> String { f("gpui.timeline.loading", ["name": name]) }
 
-    /// gpui.timeline.could.not.load = Could not load {name}
-    static func gpui_timeline_could_not_load(name: String) -> String { f("gpui.timeline.could.not.load", ["name": name]) }
+    /// image.missing = Image not found: {name}
+    static func image_missing(name: String) -> String { f("image.missing", ["name": name]) }
 
     /// gpui.timeline.more.images = +{n, plural, one {# more image} other {# more images}}
     static func gpui_timeline_more_images(n: Int) -> String { f("gpui.timeline.more.images", ["n": String(n)]) }
@@ -10207,7 +10344,7 @@ gpui.appupdate.progress	{percent}% · {done} of {total} MB	{percent}% · {done} 
     /// android.thread.delete.ask = Delete “{title}”? This cannot be undone.
     static func android_thread_delete_ask(title: String) -> String { f("android.thread.delete.ask", ["title": title]) }
 
-    /// android.project.remove.ask = Remove “{title}” and its threads from the list?
+    /// android.project.remove.ask = Remove “{title}” and its threads from the list? Its agents and the commands they started will stop.
     static func android_project_remove_ask(title: String) -> String { f("android.project.remove.ask", ["title": title]) }
 
     /// android.search.none = nothing matches “{q}”
@@ -10906,7 +11043,7 @@ gpui.appupdate.progress	{percent}% · {done} of {total} MB	{percent}% · {done} 
     /// ios.hub.use = Use {hub}
     static func ios_hub_use(hub: String) -> String { f("ios.hub.use", ["hub": hub]) }
 
-    /// ios.project.remove.ask = Remove “{title}” and its threads from the list?
+    /// ios.project.remove.ask = Remove “{title}” and its threads from the list? Its agents and the commands they started will stop.
     static func ios_project_remove_ask(title: String) -> String { f("ios.project.remove.ask", ["title": title]) }
 
     /// ios.project.terms = Terminals in {project}
@@ -11161,7 +11298,7 @@ gpui.appupdate.progress	{percent}% · {done} of {total} MB	{percent}% · {done} 
     /// gpui.sections.move.to = Move to {group}
     static func gpui_sections_move_to(group: String) -> String { f("gpui.sections.move.to", ["group": group]) }
 
-    /// sidebar.sections.remove.ask = Remove {project} from Backplane? Its folder and files stay.
+    /// sidebar.sections.remove.ask = Remove {project} from Backplane? Its agents and the commands they started will stop. Its folder and files stay.
     static func sidebar_sections_remove_ask(project: String) -> String { f("sidebar.sections.remove.ask", ["project": project]) }
 
     /// sidebar.life.in.d = in {n, number}d
@@ -11722,6 +11859,9 @@ gpui.appupdate.progress	{percent}% · {done} of {total} MB	{percent}% · {done} 
     /// order.note.refused = Not sent for a quote: the order server did not take the files: {why}.
     static func order_note_refused(why: String) -> String { f("order.note.refused", ["why": why]) }
 
+    /// order.note.chosen = Chosen: {label}
+    static func order_note_chosen(label: String) -> String { f("order.note.chosen", ["label": label]) }
+
     /// web.home.lead = Lead time: {n} days
     static func web_home_lead(n: String) -> String { f("web.home.lead", ["n": n]) }
 
@@ -11853,6 +11993,9 @@ gpui.appupdate.progress	{percent}% · {done} of {total} MB	{percent}% · {done} 
 
     /// web.machines.hint.title = Keep assistant running while {here} sleeps
     static func web_machines_hint_title(here: String) -> String { f("web.machines.hint.title", ["here": here]) }
+
+    /// web.room.nopage = The web app has no page for a room yet. Open #{name} in the desktop app or on your phone.
+    static func web_room_nopage(name: String) -> String { f("web.room.nopage", ["name": name]) }
 
     /// web.machines.hint.move.stays = Projects, KiCad, and hardware stay on {here}.
     static func web_machines_hint_move_stays(here: String) -> String { f("web.machines.hint.move.stays", ["here": here]) }
@@ -11986,6 +12129,12 @@ gpui.appupdate.progress	{percent}% · {done} of {total} MB	{percent}% · {done} 
     /// gpui.window.title = {what} — Backplane
     static func gpui_window_title(what: String) -> String { f("gpui.window.title", ["what": what]) }
 
+    /// gpui.editor.popout = {editor}: Open in its own window
+    static func gpui_editor_popout(editor: String) -> String { f("gpui.editor.popout", ["editor": editor]) }
+
+    /// gpui.editor.dock = {editor}: Dock back into the main window
+    static func gpui_editor_dock(editor: String) -> String { f("gpui.editor.dock", ["editor": editor]) }
+
     /// gpui.machines.provider.ready = {provider} is signed in for Uberbot. Other agents are optional.
     static func gpui_machines_provider_ready(provider: String) -> String { f("gpui.machines.provider.ready", ["provider": provider]) }
 
@@ -12069,6 +12218,18 @@ gpui.appupdate.progress	{percent}% · {done} of {total} MB	{percent}% · {done} 
 
     /// gpui.plot.ctx.optimize.net = Optimize all {net} tracks
     static func gpui_plot_ctx_optimize_net(net: String) -> String { f("gpui.plot.ctx.optimize.net", ["net": net]) }
+
+    /// gpui.browser.signin.with = Sign in with {name}
+    static func gpui_browser_signin_with(name: String) -> String { f("gpui.browser.signin.with", ["name": name]) }
+
+    /// gpui.browser.signin.going = Sign in to {site} in the {name} window, then close it
+    static func gpui_browser_signin_going(site: String, name: String) -> String { f("gpui.browser.signin.going", ["site": site, "name": name]) }
+
+    /// gpui.browser.signin.empty = No sign-in came back from {name}
+    static func gpui_browser_signin_empty(name: String) -> String { f("gpui.browser.signin.empty", ["name": name]) }
+
+    /// gpui.browser.signin.nowindow = {name} did not open. Close any sign-in window still open and try again
+    static func gpui_browser_signin_nowindow(name: String) -> String { f("gpui.browser.signin.nowindow", ["name": name]) }
 
     /// gpui.redline.drag = Drag to move {tool} · Esc cancels
     static func gpui_redline_drag(tool: String) -> String { f("gpui.redline.drag", ["tool": tool]) }
@@ -12201,6 +12362,48 @@ gpui.appupdate.progress	{percent}% · {done} of {total} MB	{percent}% · {done} 
 
     /// settings.row.last.seen = Last seen {day}
     static func settings_row_last_seen(day: String) -> String { f("settings.row.last.seen", ["day": day]) }
+
+    /// settings.row.no.longer.lists.this.computer = {name} no longer lists this computer. Nothing here was deleted. Remove it here too, or pair the two again.
+    static func settings_row_no_longer_lists_this_computer(name: String) -> String { f("settings.row.no.longer.lists.this.computer", ["name": name]) }
+
+    /// settings.row.uberbot.holder.unlinked = Runs on {name}, which is no longer linked to this computer. Reclaim Uberbot to run it here again.
+    static func settings_row_uberbot_holder_unlinked(name: String) -> String { f("settings.row.uberbot.holder.unlinked", ["name": name]) }
+
+    /// settings.row.uberbot.reclaim.unlinked = Uberbot will start running on this computer again from your local history. Anything Uberbot did on {name} since the move will not be brought back. {name} is no longer linked, so its old copy cannot be stopped from here: if that machine still runs, turn off its routines there, or they may run twice.
+    static func settings_row_uberbot_reclaim_unlinked(name: String) -> String { f("settings.row.uberbot.reclaim.unlinked", ["name": name]) }
+
+    /// settings.row.uberbot.reclaimed.unlinked = Uberbot is running on this computer again. {name} is no longer linked, so its old copy cannot be stopped from here: if that machine still runs, turn off its routines there, or they may run twice.
+    static func settings_row_uberbot_reclaimed_unlinked(name: String) -> String { f("settings.row.uberbot.reclaimed.unlinked", ["name": name]) }
+
+    /// settings.row.remove.uberbot.unreachable = Uberbot lives on {name}, which cannot be reached to move it back. Its copy there goes on by itself, and once you reclaim Uberbot here, routines may run on both machines.
+    static func settings_row_remove_uberbot_unreachable(name: String) -> String { f("settings.row.remove.uberbot.unreachable", ["name": name]) }
+
+    /// settings.row.remove.uberbot.lives.there = Uberbot lives on {name}. Move it back first: if you remove {name} now, its copy there goes on by itself, and once you reclaim Uberbot here, routines may run on both machines.
+    static func settings_row_remove_uberbot_lives_there(name: String) -> String { f("settings.row.remove.uberbot.lives.there", ["name": name]) }
+
+    /// settings.row.remove.waiting.one = 1 message waits for {name}. It will not be sent; you get it back on this page.
+    static func settings_row_remove_waiting_one(name: String) -> String { f("settings.row.remove.waiting.one", ["name": name]) }
+
+    /// settings.row.remove.waiting.many = {n} messages wait for {name}. They will not be sent; you get them back on this page.
+    static func settings_row_remove_waiting_many(n: String, name: String) -> String { f("settings.row.remove.waiting.many", ["n": n, "name": name]) }
+
+    /// settings.row.remove.working.one = 1 agent is working on {name}. It goes on there, and you cannot stop it from here any more.
+    static func settings_row_remove_working_one(name: String) -> String { f("settings.row.remove.working.one", ["name": name]) }
+
+    /// settings.row.remove.working.many = {n} agents are working on {name}. They go on there, and you cannot stop them from here any more.
+    static func settings_row_remove_working_many(n: String, name: String) -> String { f("settings.row.remove.working.many", ["n": n, "name": name]) }
+
+    /// settings.row.unsent = Not sent to {name}
+    static func settings_row_unsent(name: String) -> String { f("settings.row.unsent", ["name": name]) }
+
+    /// settings.row.login.from = Claude login: {label}
+    static func settings_row_login_from(label: String) -> String { f("settings.row.login.from", ["label": label]) }
+
+    /// settings.row.login.from.note = It came from {name}, which removed this computer. It works here until you remove it.
+    static func settings_row_login_from_note(name: String) -> String { f("settings.row.login.from.note", ["name": name]) }
+
+    /// settings.row.remove.login.kept = {name} keeps the Claude login shared from here. To end it there, end that login at the provider.
+    static func settings_row_remove_login_kept(name: String) -> String { f("settings.row.remove.login.kept", ["name": name]) }
 
     /// thread.fetch.late = Fetching {base} took more than 2 s, so this thread starts from the copy fetched {age} ago.
     static func thread_fetch_late(base: String, age: String) -> String { f("thread.fetch.late", ["base": base, "age": age]) }
@@ -12376,8 +12579,23 @@ gpui.appupdate.progress	{percent}% · {done} of {total} MB	{percent}% · {done} 
     /// cat.lounge.purrs = {name} is purring
     static func cat_lounge_purrs(name: String) -> String { f("cat.lounge.purrs", ["name": name]) }
 
+    /// cat.lounge.ate.treat = {name} crunched a treat
+    static func cat_lounge_ate_treat(name: String) -> String { f("cat.lounge.ate.treat", ["name": name]) }
+
+    /// cat.lounge.ate.fish = {name} loved the fish
+    static func cat_lounge_ate_fish(name: String) -> String { f("cat.lounge.ate.fish", ["name": name]) }
+
+    /// cat.lounge.zoomies = {name} has the zoomies
+    static func cat_lounge_zoomies(name: String) -> String { f("cat.lounge.zoomies", ["name": name]) }
+
+    /// cat.lounge.yarn = {name} batted the yarn
+    static func cat_lounge_yarn(name: String) -> String { f("cat.lounge.yarn", ["name": name]) }
+
     /// cat.lounge.pets = {n, plural, one {# pet} other {# pets}}
     static func cat_lounge_pets(n: Int) -> String { f("cat.lounge.pets", ["n": String(n)]) }
+
+    /// cat.lounge.treats = {n, plural, one {# treat} other {# treats}}
+    static func cat_lounge_treats(n: Int) -> String { f("cat.lounge.treats", ["n": String(n)]) }
 
     /// update.line.available = {version} is available. Its download was cancelled.
     static func update_line_available(version: String) -> String { f("update.line.available", ["version": version]) }
@@ -12396,4 +12614,19 @@ gpui.appupdate.progress	{percent}% · {done} of {total} MB	{percent}% · {done} 
 
     /// gpui.appupdate.progress = {percent}% · {done} of {total} MB
     static func gpui_appupdate_progress(percent: String, done: String, total: String) -> String { f("gpui.appupdate.progress", ["percent": percent, "done": done, "total": total]) }
+
+    /// gpui.browser.signin.ready = Signed in to {site}. You can open the page now.
+    static func gpui_browser_signin_ready(site: String) -> String { f("gpui.browser.signin.ready", ["site": site]) }
+
+    /// gpui.ctx.delete.terms = {n, plural, one {1 terminal in it is closed too.} other {{n, number} terminals in it are closed too.}}
+    static func gpui_ctx_delete_terms(n: Int) -> String { f("gpui.ctx.delete.terms", ["n": String(n)]) }
+
+    /// routine.zone.unknown = Unknown time zone “{zone}”. Choose a different time zone.
+    static func routine_zone_unknown(zone: String) -> String { f("routine.zone.unknown", ["zone": zone]) }
+
+    /// settings.restore.skipped = Some settings were invalid or unsupported. Entries skipped: {count}.
+    static func settings_restore_skipped(count: String) -> String { f("settings.restore.skipped", ["count": count]) }
+
+    /// web.bots.more = {n} more
+    static func web_bots_more(n: String) -> String { f("web.bots.more", ["n": n]) }
 }

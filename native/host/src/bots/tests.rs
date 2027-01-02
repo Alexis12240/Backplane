@@ -113,6 +113,13 @@ async fn bot(hub: &Arc<Hub>, name: &str) -> String {
     assert_eq!(rpc(&hub, "bots.create", json!({"name":"bo"})).await["ok"], true, "a deleted bot's name is free again");
 }
 
+#[tokio::test] async fn a_bot_whose_folder_got_no_repository_gets_it_at_the_next_start() {
+    let (hub, bots, _) = start("nogit", "").await; let (b, other) = (bot(&hub, "bo").await, bot(&hub, "keep").await); let root = super::relocate::root(&hub.cfg.home);
+    std::fs::remove_dir_all(root.join(&b).join(".git")).unwrap(); std::fs::write(root.join(&b).join("notes.md"), "x").unwrap(); std::fs::remove_dir_all(root.join(&other)).unwrap(); std::fs::create_dir_all(root.join("not-a-bot")).unwrap();
+    bots.homes_left().await;
+    assert!(root.join(&b).join(".git").exists() && root.join(&b).join("notes.md").exists()); assert!(!root.join(&other).exists() && !root.join("not-a-bot/.git").exists());
+}
+
 #[tokio::test] async fn delete_bot_removes_its_threads_routines_and_home_folder_and_refuses_the_uberbot() {
     // what the confirm says (api::delete_ask) is what goes: the bot's threads (its chat, its mail runs), its routines, its home folder; nothing else
     let (hub, bots, rec) = start("delall", "").await;
@@ -148,6 +155,24 @@ async fn bot(hub: &Arc<Hub>, name: &str) -> String {
     assert!(!home.exists(), "its home folder is removed"); assert!(root.join(&other).is_dir(), "another bot's folder stays");
     assert!(!gone.contains(&kept));
     let stopped = rec.stopped.lock().unwrap().clone(); assert!(stopped.contains(&chat) && stopped.contains(&"trun".to_string()), "{stopped:?}");
+}
+
+/// Delete bot is one commit: the bot, its routines, its threads and the mark that the rest is still to do. A hub that ended right after it does the rest at its next start. A bot that is
+/// gone because it moved to another machine has no mark: its thread and its files stay.
+#[tokio::test] async fn a_bot_deleted_by_a_hub_that_ended_is_finished_at_the_next_start() {
+    let (hub, _bots, _rec) = start("delhalf", "").await; let b = bot(&hub, "bo").await; let from = log(&hub).len();
+    assert_eq!(rpc(&hub, "bots.delete", json!({"bot":b})).await["ok"], true); let l = log(&hub)[from..].to_vec();
+    let end = l.iter().position(|e| e["$"] == "SettingSet" && e["key"] == format!("bot.deleting.{b}") && e["value"] != "").expect("the mark");
+    assert_eq!(l[..=end].iter().map(|e| e["$"].as_str().unwrap()).collect::<Vec<_>>(), ["BotDeleted", "ThreadDeleted", "SettingSet"], "in one commit");
+    assert_eq!(l.last().unwrap()["value"], "", "done: {l:?}");
+    // the log of a hub that ended after that commit, and a bot that moved away
+    let old = log(&hub)[..from + end + 1].iter().map(|e| format!("{e}\n")).collect::<String>()
+        + &[json!({"$":"ThreadCreated","id":"tmoved","project":"","title":"mo","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":2}), json!({"$":"BotSet","id":"bmoved","name":"mo","thread":"tmoved","look":1,"persona":"","at":2}), json!({"$":"BotDeleted","id":"bmoved","at":3})].iter().map(|e| format!("{e}\n")).collect::<String>();
+    let chat = l.iter().find(|e| e["$"] == "ThreadDeleted").unwrap()["id"].as_str().unwrap().to_string();
+    let (hub, bots, rec) = start("delhalf2", &old).await; let root = super::relocate::root(&hub.cfg.home); for d in [b.as_str(), "bmoved"] { std::fs::create_dir_all(root.join(d)).unwrap() }
+    for _ in 0..2 { bots.left_deletes().await }
+    assert_eq!(*rec.stopped.lock().unwrap(), [chat], "its agent, once; the moved bot's not"); assert!(!root.join(&b).exists()); assert!(root.join("bmoved").is_dir());
+    assert!(!log(&hub).iter().any(|e| e["$"] == "ThreadDeleted" && e["id"] == "tmoved"));
 }
 
 #[tokio::test] async fn bots_say_once() {
@@ -431,6 +456,27 @@ fn canon(raw: &[Value]) -> Vec<String> {
     assert_eq!(log(&hub).len(), n + 1);
     { let w = bots.world().await; assert_eq!(w.lease(), (me.clone(), 3)); assert!(w.holder_me()); }
     assert_eq!(rpc(&hub, "bots.uber_home", json!({})).await["ok"], true); assert_eq!(log(&hub).len(), n + 1, "already the holder: nothing");
+}
+
+#[tokio::test]
+async fn mail_switched_off_while_a_snooze_waits_stays_put() {
+    let (h, bots, _) = start("due-switch", "").await;
+    h.commit_many(&[
+        json!({"$":"SettingSet","key":"mail.on","value":"on","at":1}),
+        json!({"$":"MailMarked","bot":"a","conv":"c","status":"snoozed","until":10,"seen":1,"at":2}),
+    ]).await.unwrap();
+    assert_eq!(bots.world_read().await.mail.due(11).len(), 1);
+    let busy = bots.tx_lock().await;
+    let due = bots.mail_due(11);
+    tokio::pin!(due);
+    tokio::select! { biased; _ = &mut due => panic!("expected the transaction to wait"), _ = std::future::ready(()) => {} }
+    h.commit(&json!({"$":"SettingSet","key":"mail.on","value":"off","at":11})).await.unwrap();
+    drop(busy);
+    due.await;
+    assert_eq!(bots.world_read().await.mail.mark_of("a", "c").status, "snoozed");
+    h.commit(&json!({"$":"SettingSet","key":"mail.on","value":"on","at":12})).await.unwrap();
+    bots.mail_due(12).await;
+    assert_eq!(bots.world_read().await.mail.mark_of("a", "c").status, "unread");
 }
 
 const JS_MAIL1_EVENTS: &str = include_str!("../../../../test/bots/fixtures/js-mail1.jsonl");
@@ -772,9 +818,11 @@ fn unprompted_probe() {
 mod triage;
 mod push;
 mod standin;
+mod ownrepo;
 mod life;
 mod swarm;
 mod xswarm;
+mod adopt;
 mod projects;
 mod waking;
 mod missed;
@@ -829,13 +877,14 @@ async fn call_hook(hub: &Arc<Hub>, hid: &str, hs: Vec<(String, String)>, body: &
 
 // ---- bots across linked machines (bots/far.rs): two hubs, each with its Bots, wired to each other through an OwnerLink that calls the other's `far_received`
 // (the route's own gate, "only a link that is one of the owner's own", is net/rpc/tests.rs)
-struct Wire { to: std::sync::OnceLock<Arc<Bots>>, as_link: String, peer_name: String, up: std::sync::atomic::AtomicBool, seen: StdMutex<Vec<String>>, hold: Hold }
+struct Wire { to: std::sync::OnceLock<Arc<Bots>>, as_link: String, peer_name: String, up: std::sync::atomic::AtomicBool, seen: StdMutex<Vec<String>>, hold: Hold,
+    /** the machine finder has taken the other one from its list */ unlisted: std::sync::atomic::AtomicBool }
 /// `bots.hello` held while `on` (a slow machine, made exact): `waiting` counts the ones that arrived
 #[derive(Default)] struct Hold { on: std::sync::atomic::AtomicBool, waiting: std::sync::atomic::AtomicUsize }
 impl mail::owner::OwnerLink for Wire {
     fn post<'a>(&'a self, link: &'a str, body: String) -> Fut<'a, Option<(u16, String)>> {
         Box::pin(async move {
-            if link != "L1" || !self.up.load(std::sync::atomic::Ordering::SeqCst) { return None }
+            if link != "L1" || !self.up.load(std::sync::atomic::Ordering::SeqCst) || self.unlisted.load(std::sync::atomic::Ordering::SeqCst) { return None }
             let o: Value = serde_json::from_str(&body).unwrap(); let (m, p) = (o["m"].as_str().unwrap().to_string(), o["p"].clone());
             self.seen.lock().unwrap().push(m.clone());
             if m == "bots.hello" && self.hold.on.load(std::sync::atomic::Ordering::SeqCst) {
@@ -850,17 +899,17 @@ impl mail::owner::OwnerLink for Wire {
             Some(to.far_received(&self.as_link, &m, &p).await)
         })
     }
-    fn machines(&self) -> Vec<(String, String, String)> { vec![("L1".into(), self.peer_name.clone(), "http://x".into())] }
+    fn machines(&self) -> Vec<(String, String, String)> { if self.unlisted.load(std::sync::atomic::Ordering::SeqCst) { return vec![] } vec![("L1".into(), self.peer_name.clone(), "http://x".into())] }
 }
-struct Two { ba: Arc<Bots>, ra: Arc<Rec>, bb: Arc<Bots>, rb: Arc<Rec>, ada: String, bob: String, wa: Arc<Wire>, ha: crate::hub::TestHub, hb: crate::hub::TestHub }
+struct Two { ba: Arc<Bots>, ra: Arc<Rec>, bb: Arc<Bots>, rb: Arc<Rec>, ada: String, bob: String, wa: Arc<Wire>, wb: Arc<Wire>, ha: crate::hub::TestHub, hb: crate::hub::TestHub }
 async fn two(tag: &str) -> Two {
     let (ha, ba, ra) = start(&format!("far{tag}A"), "").await; let (hb, bb, rb) = start(&format!("far{tag}B"), "").await;
-    let wa = Arc::new(Wire { to: Default::default(), as_link: "L1".into(), peer_name: "deskB".into(), up: true.into(), seen: Default::default(), hold: Default::default() });
-    let wb = Arc::new(Wire { to: Default::default(), as_link: "L1".into(), peer_name: "deskA".into(), up: true.into(), seen: Default::default(), hold: Default::default() });
+    let wa = Arc::new(Wire { to: Default::default(), as_link: "L1".into(), peer_name: "deskB".into(), up: true.into(), seen: Default::default(), hold: Default::default(), unlisted: false.into() });
+    let wb = Arc::new(Wire { to: Default::default(), as_link: "L1".into(), peer_name: "deskA".into(), up: true.into(), seen: Default::default(), hold: Default::default(), unlisted: false.into() });
     wa.to.set(bb.clone()).ok(); wb.to.set(ba.clone()).ok();
-    ba.set_owner_link(wa.clone()); bb.set_owner_link(wb); ba.far_start(); bb.far_start();
+    ba.set_owner_link(wa.clone()); bb.set_owner_link(wb.clone()); ba.far_start(); bb.far_start();
     let (ada, bob) = (bot(&ha, "ada").await, bot(&hb, "bob").await);
-    Two { ha, ba, ra, hb, bb, rb, ada, bob, wa }
+    Two { ha, ba, ra, hb, bb, rb, ada, bob, wa, wb }
 }
 fn thread_of(hub: &Arc<Hub>, bot: &str) -> String { log(hub).iter().find(|e| e["$"] == "BotSet" && e["id"] == bot).unwrap()["thread"].as_str().unwrap().to_string() }
 fn posts(hub: &Arc<Hub>, room: &str) -> Vec<(String, String)> { log(hub).iter().filter(|e| e["$"] == "RoomPosted" && e["room"] == room).map(|e| (e["from"].as_str().unwrap().to_string(), e["text"].as_str().unwrap().to_string())).collect() }
@@ -913,6 +962,114 @@ async fn room_images_reach_remote_bots_in_plain_rooms() {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     panic!("remote bot did not receive image");
+}
+/// The room `lab` of ada on A and bob on B, on both; and what B has of it
+async fn lab(t: &Two) -> String {
+    assert!(t.ba.tool_call(&thread_of(&t.ha, &t.ada), "room_create", &json!({"name":"lab","members":"bob@deskB"})).await.0);
+    until(&t.hb, |l| l.iter().any(|e| e["$"] == "RoomSet")).await;
+    log(&t.ha).iter().find(|e| e["$"] == "RoomSet").unwrap()["id"].as_str().unwrap().to_string()
+}
+fn texts(hub: &Arc<Hub>, room: &str) -> Vec<String> { posts(hub, room).into_iter().map(|p| p.1).collect() }
+fn up(t: &Two, on: bool) { t.wa.up.store(on, std::sync::atomic::Ordering::SeqCst) }
+/// What A noted of posts that B misses: the notes in the log, the newest last ("" once B has all)
+fn missing(hub: &Arc<Hub>) -> Vec<String> { log(hub).iter().filter(|e| e["$"] == "SettingSet" && e["key"].as_str().unwrap().starts_with("room.xout.L1.")).map(|e| e["value"].as_str().unwrap().to_string()).collect() }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)] async fn posts_for_a_machine_that_is_away_reach_it_in_order_when_it_is_back() {
+    let t = two("kept").await; let room = lab(&t).await; let th = thread_of(&t.ha, &t.ada);
+    let say = |x: &'static str| { let (b, th) = (t.ba.clone(), th.clone()); async move { let (ok, r) = b.tool_call(&th, "room_post", &json!({"room":"lab","text":x})).await; assert!(ok, "{r}") } };
+    say("one").await; until(&t.hb, |l| l.iter().any(|e| e["text"] == "one")).await;
+    up(&t, false); say("two").await; until(&t.ha, |_| missing(&t.ha).len() == 1).await; say("three").await;
+    // still away: nothing is lost by asking
+    t.ba.far_behind_tick().await; assert_eq!(missing(&t.ha).len(), 1);
+    // back, and a newer post comes before the tick: it does not go ahead of the two
+    up(&t, true); say("four").await; tokio::time::sleep(std::time::Duration::from_millis(300)).await; assert_eq!(texts(&t.hb, &room), ["one"]);
+    t.ba.far_behind_tick().await;
+    until(&t.ha, |_| missing(&t.ha).last().is_some_and(|x| x.is_empty())).await;
+    assert_eq!(texts(&t.hb, &room), ["one", "two", "three", "four"]); assert_eq!(missing(&t.ha).len(), 2, "one note when it began, one at its end");
+    say("five").await; until(&t.hb, |l| l.iter().any(|e| e["text"] == "five")).await;
+    let th_b = thread_of(&t.hb, &t.bob);
+    for _ in 0..200 { if t.rb.got.lock().unwrap().iter().filter(|g| g.0 == th_b).count() >= 5 { break } tokio::time::sleep(std::time::Duration::from_millis(25)).await }
+    let heard: Vec<String> = t.rb.got.lock().unwrap().iter().filter(|g| g.0 == th_b).map(|g| g.2.clone()).collect(); assert_eq!(heard.len(), 5, "bob hears each once: {heard:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)] async fn a_room_made_while_the_other_machine_is_away_is_there_with_its_posts_when_it_is_back() {
+    let t = two("kept-new").await; up(&t, false);
+    let (ok, r) = t.ba.tool_call(&thread_of(&t.ha, &t.ada), "bot_send", &json!({"to":"bob@deskB","text":"build the board","topic":"board"})).await; assert!(ok, "{r}");
+    until(&t.ha, |_| missing(&t.ha).iter().any(|x| x.starts_with('+'))).await; assert!(!log(&t.hb).iter().any(|e| e["$"] == "RoomSet"));
+    up(&t, true); t.ba.far_behind_tick().await;
+    until(&t.hb, |l| l.iter().any(|e| e["$"] == "RoomPosted" && e["text"] == "build the board")).await;
+    until(&t.ha, |_| missing(&t.ha).last().is_some_and(|x| x.is_empty())).await;
+    let th_b = thread_of(&t.hb, &t.bob);
+    for _ in 0..200 { if t.rb.got.lock().unwrap().iter().any(|g| g.0 == th_b) { return } tokio::time::sleep(std::time::Duration::from_millis(25)).await }
+    panic!("bob was not woken");
+}
+
+/// A machine that is off leaves the machine finder's list at its next pass, long before most posts: they are kept all the same, with a room made then. Not
+/// for a link that is not the owner's own machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)] async fn posts_are_kept_for_a_machine_the_finder_no_longer_lists() {
+    let t = two("kept-off").await; let room = lab(&t).await; let th = thread_of(&t.ha, &t.ada); let off = |on: bool| { up(&t, !on); t.wa.unlisted.store(on, std::sync::atomic::Ordering::SeqCst) };
+    let say = |x: &'static str| { let (b, th) = (t.ba.clone(), th.clone()); async move { let (ok, r) = b.tool_call(&th, "room_post", &json!({"room":"lab","text":x})).await; assert!(ok, "{r}") } };
+    t.ha.commit(&json!({"$":"PeerSet","id":"L1","name":"deskB","url":"http://x","revoked":false,"at":1})).await.unwrap();
+    off(true); say("a stranger's link").await; tokio::time::sleep(std::time::Duration::from_millis(1100)).await; assert!(missing(&t.ha).is_empty()); // (since when is kept in whole seconds: the next one is said in another)
+    t.ha.commit(&json!({"$":"SettingSet","key":"peer.own.L1","value":"approved","at":1})).await.unwrap();
+    say("one").await; until(&t.ha, |_| missing(&t.ha).len() == 1).await; say("two").await;
+    let r = rpc(&t.ha, "bots.room", json!({"room":"new","name":"new","members":format!("{}\nbob@deskB", t.ada)})).await; assert_eq!(r["ok"], true, "{r}");
+    until(&t.ha, |_| missing(&t.ha).last().is_some_and(|x| x.starts_with('+'))).await;
+    let r = rpc(&t.ha, "bots.post", json!({"room":"new","text":"first"})).await; assert_eq!(r["ok"], true, "{r}");
+    t.ba.far_behind_tick().await; assert_eq!(missing(&t.ha).len(), 2, "nothing is given up while it is away");
+    off(false); t.ba.far_behind_tick().await;
+    until(&t.hb, |_| texts(&t.hb, &room).len() == 2 && texts(&t.hb, "new").len() == 1).await; assert_eq!(texts(&t.hb, &room), ["one", "two"]);
+    until(&t.ha, |_| missing(&t.ha).iter().filter(|x| x.is_empty()).count() == 2).await;
+}
+
+/// A hub that has just started does not know its owner's machines for some seconds and refuses the room (403): the posts wait, and are not taken for refused.
+/// One that goes on refusing means it: it is not asked every minute for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)] async fn posts_wait_for_a_machine_that_has_just_started() {
+    let t = two("kept-new-start").await; let room = lab(&t).await; let th = thread_of(&t.ha, &t.ada); let knows = |on: bool| t.wb.unlisted.store(!on, std::sync::atomic::Ordering::SeqCst);
+    let say = |x: &'static str| { let (b, th) = (t.ba.clone(), th.clone()); async move { let (ok, r) = b.tool_call(&th, "room_post", &json!({"room":"lab","text":x})).await; assert!(ok, "{r}") } };
+    knows(false); say("one").await; until(&t.ha, |_| missing(&t.ha).len() == 1).await; say("two").await;
+    let asked = || t.wa.seen.lock().unwrap().iter().filter(|m| *m == "bots.room_post").count();
+    let n = asked(); t.ba.far_behind_tick().await; for _ in 0..200 { if asked() > n { break } tokio::time::sleep(std::time::Duration::from_millis(25)).await }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await; assert_eq!((asked(), missing(&t.ha).len()), (n + 1, 1), "asked once, still noted, nothing written again");
+    knows(true); t.ba.far_behind_tick().await; until(&t.ha, |_| missing(&t.ha).last().is_some_and(|x| x.is_empty())).await;
+    assert_eq!(texts(&t.hb, &room), ["one", "two"]);
+    knows(false); say("three").await; until(&t.ha, |_| missing(&t.ha).len() == 3).await;
+    for _ in 0..10 { let n = asked(); t.ba.far_behind_tick().await; for _ in 0..200 { if asked() > n { break } tokio::time::sleep(std::time::Duration::from_millis(25)).await } tokio::time::sleep(std::time::Duration::from_millis(50)).await }
+    until(&t.ha, |_| missing(&t.ha).last().is_some_and(|x| x.is_empty())).await; let n = asked();
+    t.ba.far_behind_tick().await; tokio::time::sleep(std::time::Duration::from_millis(200)).await; assert_eq!(asked(), n, "no more after that");
+}
+
+/// Hours later the talk is over: what was said is in the room, and nobody is woken for it. Of a long absence the newest posts come, and none that is days old.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)] async fn old_posts_come_as_history_and_only_so_many() {
+    let t = two("kept-old").await; let room = lab(&t).await; let now = now_s(); up(&t, false);
+    let old = |id: String, ago: u64| json!({"$":"RoomPosted","id":id,"room":room,"from":"ada","text":id,"hop":0,"at":now - ago});
+    t.ha.commit(&old("days".into(), 4 * 86_400)).await.unwrap(); until(&t.ha, |_| missing(&t.ha).len() == 1).await;
+    for i in 0..3 { t.ha.commit(&old(format!("p{i}"), 7200)).await.unwrap(); }
+    up(&t, true); t.ba.far_behind_tick().await; until(&t.ha, |_| missing(&t.ha).last().is_some_and(|x| x.is_empty())).await;
+    assert_eq!(texts(&t.hb, &room), ["p0", "p1", "p2"]);
+    up(&t, false); t.ha.commit(&old("q0".into(), 7200)).await.unwrap(); until(&t.ha, |_| missing(&t.ha).len() == 3).await;
+    for i in 1..60 { t.ha.commit(&old(format!("q{i}"), 7200)).await.unwrap(); }
+    up(&t, true); t.ba.far_behind_tick().await; until(&t.ha, |_| missing(&t.ha).last().is_some_and(|x| x.is_empty())).await;
+    let has = texts(&t.hb, &room); assert_eq!((has.len(), has[3].as_str(), has.last().unwrap().as_str()), (53, "q10", "q59"));
+    // a machine from before this one sends them with their own hop: the time says it, and no mail is made of it either
+    t.hb.commit(&json!({"$":"SettingSet","key":"mail.on","value":"on","at":now})).await.unwrap();
+    let p = json!({"room":room,"msg":"late","from":"ada","text":"late","hop":0,"at":now - 7200});
+    for _ in 0..2 { assert_eq!(t.bb.far_received("L1", "bots.room_post", &p).await.0, 200) }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let l = log(&t.hb); assert_eq!(l.iter().filter(|e| e["$"] == "RoomPosted" && e["text"] == "late").count(), 1, "sent twice, there once");
+    assert!(l.iter().all(|e| e["$"] != "RoomPosted" || (e["held"] == "backstop" && e["wakes"].is_null()))); assert!(!l.iter().any(|e| e["$"] == "MailPosted" || e["$"] == "BotWoke"));
+    assert!(t.rb.got.lock().unwrap().is_empty(), "nobody is woken");
+}
+
+/// Two transfers of one picture at once: both are answered well, and the picture is whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)] async fn one_picture_sent_twice_at_once_arrives() {
+    use base64::{engine::general_purpose::STANDARD, Engine}; use sha2::Digest;
+    let t = two("pic-twice").await; let room = lab(&t).await;
+    let mut png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=").unwrap(); png.resize(200 << 10, 7);
+    let id = format!("{}.png", hex::encode(sha2::Sha256::digest(&png))); let half = 144 << 10;
+    let part = |n: usize| { let (from, data) = if n == 0 { (0, &png[..half]) } else { (half, &png[half..]) }; json!({"room":room,"mirror":false,"id":id,"offset":from,"last":n == 1,"data":STANDARD.encode(data)}) };
+    for (who, n) in [("first", 0), ("second", 0), ("first", 1), ("second", 1), ("a third", 0), ("a third", 1)] { let r = t.bb.far_received("L1", "bots.swarm_image", &part(n)).await; assert_eq!(r.0, 200, "{who}, part {n}: {}", r.1) }
+    assert_eq!(crate::files::room_images::read(&t.hb.cfg.home, &room, &id).unwrap(), png);
 }
 fn sorted(s: &str) -> Vec<String> { let mut v: Vec<String> = s.lines().map(str::to_string).collect(); v.sort(); v }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)] async fn bot_send_to_name_at_machine_opens_a_shared_room_and_the_plane_of_the_other_machine_reads() {
@@ -1188,6 +1345,26 @@ fn startup_bot_preload_handles_shared_batches_gaps_quarantine_and_live_tail() {
 }
 
 #[test]
+fn an_escalation_never_reports_success_if_the_writer_stopped() {
+    let runtime = || tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = runtime();
+    let (hub, bots, rec) = rt.block_on(start("mail-writer", ""));
+    rt.block_on(hub.commit_many(&[
+        json!({"$":"SettingSet","key":"mail.on","value":"on","at":1}),
+        json!({"$":"BotSet","id":"b","name":"Sam","thread":"front","at":1}),
+        json!({"$":"RunSet","thread":"run","bot":"b","conv":"c","mail":"m","at":2}),
+    ])).unwrap();
+    let args = json!({"to":"bot","text":"review"});
+    assert!(rt.block_on(bots.mail_tool("run", "escalate", &args)).0);
+    let delivered = rec.got.lock().unwrap().len();
+    assert_eq!(delivered, 1);
+    drop(rt); // The writer's receiver is now closed. Reads still see the same live run.
+    let (ok, reply) = runtime().block_on(bots.mail_tool("run", "escalate", &args));
+    assert!(!ok && reply["error"].as_str().unwrap().contains("commit"));
+    assert_eq!(rec.got.lock().unwrap().len(), delivered);
+}
+
+#[test]
 fn run_enqueue_skips_duplicate_queue_write_and_starts_when_ready() {
     use super::mail::{route::{Ctx, Facts, RouteOut}, Body, Conv, Hdr};
     let mut w = super::world::World::default();
@@ -1353,4 +1530,314 @@ async fn owner_legacy_reads_hub_store_emits_zero_commits_when_pending_restores_c
 
 pub(crate) async fn start_recording(hub: Arc<Hub>) -> Arc<Bots> {
     Bots::start_with(hub, Arc::new(Arc::new(Rec::default()))).await
+}
+/// Members that are not woken while `shut`: (thread, the message's id) of each that was.
+#[derive(Default)] pub(crate) struct Shut { pub(crate) shut: std::sync::atomic::AtomicBool, pub(crate) heard: StdMutex<Vec<(String, String)>> }
+impl Shut {
+    async fn hear(&self, th: &str, id: &str) -> Result<(), String> {
+        while self.shut.load(std::sync::atomic::Ordering::SeqCst) { tokio::time::sleep(std::time::Duration::from_millis(5)).await }
+        self.heard.lock().unwrap().push((th.into(), id.into())); Ok(())
+    }
+}
+impl Inbox for Arc<Shut> {
+    fn deliver<'a>(&'a self, th: &'a str, id: &'a str, _: &'a str, _: Option<(String, String, String)>) -> Fut<'a, Result<(), String>> { Box::pin(self.hear(th, id)) }
+    // a swarm's member threads hear a post this way, those the inbox knows
+    fn ride<'a>(&'a self, th: &'a str, id: &'a str, _: &'a str) -> Fut<'a, Result<(), String>> { Box::pin(self.hear(th, id)) }
+    fn info<'a>(&'a self, _: &'a str) -> Fut<'a, Option<crate::bots::swarm::ThreadInfo>> { Box::pin(async { Some(Default::default()) }) }
+    fn note<'a>(&'a self, _: &'a str, _: &'a str, _: &'a str) -> Fut<'a, Result<(), String>> { Box::pin(async { Ok(()) }) }
+    fn stop<'a>(&'a self, _: &'a str) -> Fut<'a, ()> { Box::pin(async {}) }
+}
+pub(crate) async fn start_shut(hub: Arc<Hub>) -> (Arc<Bots>, Arc<Shut>) {
+    let door = Arc::new(Shut::default()); door.shut.store(true, std::sync::atomic::Ordering::SeqCst);
+    (Bots::start_with(hub, Arc::new(door.clone())).await, door)
+}
+
+/// A bot that takes a routine's message only when it is let go.
+#[derive(Default)] struct SlowInbox { asked: tokio::sync::Notify, go: tokio::sync::Notify, got: StdMutex<Vec<String>> }
+impl Inbox for Arc<SlowInbox> {
+    fn deliver<'a>(&'a self, _: &'a str, _: &'a str, text: &'a str, _: Option<(String, String, String)>) -> Fut<'a, Result<(), String>> { Box::pin(async move { self.asked.notify_one(); self.go.notified().await; self.got.lock().unwrap().push(text.into()); Ok(()) }) }
+    fn stop<'a>(&'a self, _: &'a str) -> Fut<'a, ()> { Box::pin(async {}) }
+    fn ride<'a>(&'a self, _: &'a str, _: &'a str, _: &'a str) -> Fut<'a, Result<(), String>> { Box::pin(async { Ok(()) }) }
+    fn note<'a>(&'a self, _: &'a str, _: &'a str, _: &'a str) -> Fut<'a, Result<(), String>> { Box::pin(async { Ok(()) }) }
+}
+#[tokio::test]
+async fn focus_does_not_combine_old_permission_and_new_activity() {
+    let (h, bots, _) = start("focus-switch", "").await;
+    let now = 1700000000;
+    h.commit(&json!({"$":"SettingSet","key":"focus.enabled","value":"on","at":now})).await.unwrap();
+    let busy = bots.world().await;
+    assert!(busy.holder_me());
+    assert_eq!(busy.setting("focus.enabled", ""), "on");
+    let tick = bots.focus_tick(now);
+    tokio::pin!(tick);
+    tokio::select! { biased; _ = &mut tick => panic!("expected the reader to wait"), _ = std::future::ready(()) => {} }
+    // Queue a writer just behind the tick's first read and ahead of its second.
+    drop(busy);
+    let writer = bots.world();
+    tokio::pin!(writer);
+    tokio::select! { biased; _ = &mut writer => panic!("reader first"), _ = std::future::ready(()) => {} }
+    tokio::select! { biased; _ = &mut tick => panic!("expected the second read to wait"), _ = std::future::ready(()) => {} }
+    let mut w = writer.await;
+    w.settings.insert("focus.enabled".into(), "off".into());
+    w.focus.apply_event(&json!({"$":"MessagePosted","role":"user","text":"Hello","at":now}));
+    drop(w);
+    tick.await;
+    assert!(!log(&h.hub).iter().any(|e| e["$"] == "FocusBriefLogged"));
+
+    bots.world().await.settings.insert("focus.enabled".into(), "on".into());
+    bots.focus_tick(now).await;
+    assert_eq!(log(&h.hub).iter().filter(|e| e["$"] == "FocusBriefLogged").count(), 1);
+}
+
+/// While a routine's message waits for its bot, rooms and other bots go on; a second Run meanwhile sends nothing more, and routines due together are still delivered in order.
+#[tokio::test] async fn a_routine_whose_bot_is_slow_holds_up_no_room() {
+    const LONG: std::time::Duration = std::time::Duration::from_secs(20);
+    let home = crate::plat::tmp::dir("bots-slow-routine"); std::fs::write(home.join("events.jsonl"), "").unwrap();
+    let hub = Hub::start(Cfg { home: home.to_path_buf(), version: "0.1.0-dev".into(), commit: "c".into(), listen: "x".into(), os: "linux".into(), arch: "x64".into() }, Arc::new(Canned { reply: json!({}) })).await.unwrap();
+    let slow = Arc::new(SlowInbox::default()); let bots = Bots::start_with(hub.clone(), Arc::new(slow.clone())).await; let ada = bot(&hub, "ada").await; let past = 1_000_000u64;
+    for r in ["r1", "r2"] { for e in [json!({"$":"RoutineSet","id":r,"bot":ada,"name":r,"cron":"","prompt":"go","on":true,"at":past}), json!({"$":"RoutinePlan","id":r,"once":past + 10,"tz":"person","kind":"","at":past})] { hub.commit(&e).await.unwrap(); } }
+    let room = |n: &'static str| { let hub = hub.clone(); async move { tokio::time::timeout(LONG, rpc(&hub, "bots.room", json!({"name":n,"bots":[]}))).await.expect("a room does not wait for the bot") } };
+    let tick = { let b = bots.clone(); tokio::spawn(async move { b.tick_at(past + 20).await }) };
+    for n in ["one", "two"] { slow.asked.notified().await; room(n).await; slow.go.notify_one(); }
+    assert_eq!(tick.await.unwrap(), 2); assert_eq!(*slow.got.lock().unwrap(), ["[routine: r1]\ngo", "[routine: r2]\ngo"]);
+    hub.commit(&json!({"$":"RoutineSet","id":"r3","bot":ada,"name":"r3","cron":"30 9 * * *","prompt":"go","on":true,"at":past})).await.unwrap();
+    let run = || { let hub = hub.clone(); tokio::spawn(async move { rpc(&hub, "bots.routine_run", json!({"routine":"r3"})).await }) };
+    let first = run(); slow.asked.notified().await; room("three").await;
+    let again = tokio::time::timeout(LONG, run()).await.expect("the second Run is answered").unwrap(); assert_eq!(again["ok"], true, "{again}"); assert!(!first.is_finished());
+    slow.go.notify_one(); assert_eq!(first.await.unwrap()["ok"], true); assert_eq!(slow.got.lock().unwrap().len(), 3, "run once");
+}
+
+#[tokio::test]
+async fn room_page_retries_missing_lines_even_when_older_posts_fill_the_page() {
+    let (hub, bots, _r) = start("room-page-retry", "").await;
+    for kind in ["room", "swarm"] {
+        let mut events = vec![json!({"$":"RoomSet","id":kind,"name":kind,"kind":kind,"state":"stopped","members":"","at":1})];
+        for i in 0..201 {
+            events.push(json!({"$":"RoomPosted","id":format!("{kind}-{i}"),"room":kind,"from":"you","text":"hi","at":2}));
+        }
+        hub.commit_many(&events).await.unwrap();
+        let lines = bots.world_read().await.room_lines[kind].clone();
+        for count in [2, 201] {
+            let mut broken = lines[..count].to_vec();
+            broken[1] = 1_000_000; // indexed, but unreadable
+            bots.world().await.room_lines.insert(kind.into(), broken);
+            let page = || async { super::api::room_page_deferred(&hub, kind, 10).await.unwrap().1.unwrap() };
+            let first = page().await;
+            assert_eq!(first.posts.as_array().unwrap().len(), count - 1);
+            assert_ne!(first.id, page().await.id, "retry a partial or backfilled page");
+            bots.world().await.room_lines.insert(kind.into(), lines[..count].to_vec());
+            let good = page().await;
+            assert_eq!(good.posts.as_array().unwrap().len(), count.min(200));
+            assert_eq!(good.id, page().await.id, "complete page should be shared");
+        }
+    }
+}
+
+#[tokio::test]
+async fn room_page_rechecks_files_but_shares_plain_text() {
+    let (hub, _bots, _r) = start("room-page-links", "").await;
+    let dir = crate::plat::tmp::dir("room-report");
+    let file = dir.join("report.md");
+    hub.commit(&json!({"$":"ProjectCreated","id":"p","title":"Lab","root":dir.to_path_buf(),"at":1})).await.unwrap();
+    for (id, text) in [("relative", "[report](report.md)"), ("absolute", "/work/report.md"), ("plain", "ordinary words")] {
+        hub.commit_many(&[
+            json!({"$":"RoomSet","id":id,"name":id,"project":"p","members":"","kind":"swarm","state":"stopped","at":1}),
+            json!({"$":"RoomPosted","id":format!("{id}-1"),"room":id,"from":"you","text":text,"at":2}),
+        ]).await.unwrap();
+        let page = |now| super::api::room_page_deferred(&hub, id, now);
+        let first = page(10).await.unwrap().1.unwrap();
+        assert_eq!(first.id, page(19).await.unwrap().1.unwrap().id);
+        std::fs::write(&file, "ready").unwrap();
+        let second = page(20).await.unwrap().1.unwrap();
+        assert_eq!(first.id == second.id, id == "plain");
+        std::fs::remove_file(&file).unwrap();
+        let third = page(30).await.unwrap().1.unwrap();
+        if id == "relative" {
+            let linked = |v: &Value| v[0]["blocks"][0]["kids"][0]["href"] == "report.md";
+            assert!(!linked(&first.posts));
+            assert!(linked(&second.posts));
+            assert!(!linked(&third.posts));
+        }
+    }
+}
+
+#[tokio::test]
+async fn h47_removed_remote() {
+    struct Machine(StdMutex<String>);
+    impl mail::owner::OwnerLink for Machine {
+        fn post<'a>(&'a self, _: &'a str, _: String) -> Fut<'a, Option<(u16, String)>> { Box::pin(async { None }) }
+        fn machines(&self) -> Vec<(String, String, String)> { vec![("L1".into(), self.0.lock().unwrap().clone(), String::new())] }
+    }
+    let (hub, bots, _) = start("former-member", "").await;
+    let machine = Arc::new(Machine(StdMutex::new("Laptop".into())));
+    bots.set_owner_link(machine.clone());
+    hub.commit_many(&[
+        json!({"$":"RoomSet","id":"r","name":"Lab","members":"thread:a\nthread:b\nthread:L1~c","kind":"swarm","project":"p","state":"","goal":"test","at":7}),
+        json!({"$":"RoomPosted","room":"r","id":"old","thread":"L1~c","from":"Kit","text":"hello","hop":0,"at":8}),
+    ]).await.unwrap();
+    let (ok, reply) = bots.swarm_control("", &json!({"room":"r","action":"remove","thread":"L1~c"})).await;
+    assert!(ok, "{reply}");
+    let (before, old) = room_page_deferred(&hub, "r", 10).await.unwrap();
+    let old = old.unwrap();
+    assert_eq!(old.posts[0]["label"], "Kit@Laptop");
+    *machine.0.lock().unwrap() = "Studio".into();
+    let (after, new) = room_page_deferred(&hub, "r", 10).await.unwrap();
+    let new = new.unwrap();
+    // A different limit gives a cold render of the same two posts.
+    let snap = { let w = bots.world_read().await; Bots::board_snap(&w, "r").unwrap() };
+    let fresh = bots.board_from_mode("r", snap, "", 201, crate::bots::swarm::BoardMode::RoomPage { now: 10 }).await;
+    assert_eq!(fresh["posts"][0]["label"], "Kit@Studio");
+    assert_eq!(*new.posts, fresh["posts"]);
+    assert_ne!(new.id, old.id);
+    let shown = |bot: Value| json!({"shown":{"bot":bot}});
+    let ctx = crate::delta::SnapDiffCtx { old_room_posts: Some(&old), new_room_posts: Some(&new), ..Default::default() };
+    let ops = crate::delta::diff_with_snaps(&shown(before.clone()), &shown(after.clone()), &ctx).unwrap();
+    let client = shown(old.hydrate_bot_clone(before.as_object().unwrap()));
+    assert_eq!(crate::delta::apply(&ops, &client), shown(new.hydrate_bot_clone(after.as_object().unwrap())));
+}
+
+#[tokio::test]
+async fn r96_changed_plan_starts_at_edit_but_wording_keeps_the_pending_run() {
+    let (hub, bots, _) = start("routine-anchor", "").await;
+    let ada = bot(&hub, "ada").await;
+    let thread = bots.world().await.bot(&ada).unwrap().thread.clone();
+    let now = now_s();
+    for id in ["direct","tool","word","zone","enable"] {
+        for e in [
+            json!({"$":"RoutineSet","id":id,"bot":ada,"cron":"0 * * * *","on":id!="enable","at":now-86400}),
+            json!({"$":"RoutinePlan","id":id,"once":0,"tz":"UTC","at":now-86400}),
+        ] { hub.commit(&e).await.unwrap(); }
+        let p = json!({"bot":ada,"id":id,"routine":id,"prompt":"edited","on":true,
+            "schedule":if matches!(id,"direct"|"tool") {"every 1m"} else {"hourly"},
+            "tz":if id=="zone" {"Etc/UTC"} else {"UTC"}});
+        if id == "tool" { assert!(bots.tool_call_at(&thread, "routine_set", &p, now).await.0); }
+        else { assert_eq!(rpc(&hub,"bots.routine",p).await["ok"],true); }
+    }
+    let mut replica = world::World::default();
+    for e in log(&hub).iter().filter(|e| matches!(e["$"].as_str(),Some("RoutinePlan"|"RoutineSet"))) {
+        replica.apply_line(&crate::net::far::change("link",e,&|_,s|s.into()).unwrap().to_string());
+    }
+    let w = bots.world().await;
+    for (state, prefix) in [(&*w, ""), (&replica, "link~")] {
+        let z = clock::Zones { settings: &state.settings };
+        for id in ["direct","tool","word","zone","enable"] {
+            let plan = sched_text::plan_of(&state.routines[&format!("{prefix}{id}")]);
+            assert_eq!(plan.due(&z,now,0,true),id=="word","{prefix}{id}");
+            assert!(plan.due(&z,now+86400,0,true));
+        }
+    }
+}
+
+#[tokio::test]
+async fn r96_zone_distinguishes_a_typo_from_a_cold_rule() {
+    let (hub,bots,_) = start("routine-zone", "").await;
+    let ada = bot(&hub, "ada").await;
+    let thread = bots.world().await.bot(&ada).unwrap().thread.clone();
+    let bad = "America/New_Yrok";
+    let p = json!({"bot":ada,"schedule":"hourly","prompt":"go","tz":bad});
+    let reply = rpc(&hub,"bots.routine",p.clone()).await;
+    assert!(reply["error"].as_str().is_some_and(|e| e.contains(bad)));
+    let reply = bots.tool_call(&thread,"routine_set",&p).await;
+    assert!(!reply.0 && reply.1.to_string().contains(bad));
+    assert_eq!(rpc(&hub,"bots.routine",json!({"bot":ada,"schedule":"hourly","tz":"Asia/Tokyo"})).await["ok"],true);
+    for e in [json!({"$":"RoutineSet","id":"bad","bot":ada,"on":true,"cron":"0 * * * *","at":1}),
+        json!({"$":"RoutinePlan","id":"bad","tz":bad,"at":1})] { hub.commit(&e).await.unwrap(); }
+    let w = bots.world().await;
+    let z = clock::Zones { settings:&w.settings };
+    assert!(z.rule("Asia/Tokyo").is_some());
+    assert!(sched_text::row(&z,&w.routines["bad"],now_s()).when.contains(bad));
+}
+
+#[tokio::test]
+async fn r96_sleeping_ticker_notices_a_new_appointment() {
+    let (hub,bots,_) = start("routine-clock", "").await;
+    let ada = bot(&hub, "ada").await;
+    bots.start_ticker();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let now = now_s();
+    let events = [json!({"$":"RoutineSet","id":"early","bot":ada,"on":true,"at":now,"prompt":"soon"}),
+        json!({"$":"RoutinePlan","id":"early","once":now+2,"tz":"UTC","kind":"remind","at":now})];
+    hub.commit_many(&events).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5),
+        until(&hub, |l| l.iter().any(|e| e["$"]=="Reminded" && e["id"]=="early"))).await.unwrap();
+    assert_eq!(log(&hub).iter().filter(|e| e["$"]=="RoutineFired" && e["id"]=="early").count(),1);
+}
+
+#[tokio::test]
+async fn r96_only_a_local_press_repeats_a_done_task_once() {
+    let (hub, bots, rec) = start("again-once", "").await;
+    let ada = bot(&hub, "ada").await;
+    hub.commit_many(&[
+        json!({"$":"RoutineSet","id":"one","bot":ada,"name":"once","cron":"","prompt":"task","on":true,"at":10}),
+        json!({"$":"RoutinePlan","id":"one","once":20,"at":10}),
+    ]).await.unwrap();
+    assert_eq!(bots.tick_at(21).await, 1);
+    let p = json!({"routine":"one","last":21});
+    assert_ne!(rpc(&hub, "bots.routine_run", p.clone()).await["ok"], true);
+    let page = super::api::page(&hub, &ada, "routines", 100).await.unwrap();
+    assert_eq!(page["routines"][0]["again"], "21:one");
+    let m = "bots.routine_again";
+    assert!(!crate::net::far::may(m));
+    let mut internal = caller(); internal.client = 0;
+    assert_ne!(hub.rpc_for(m).unwrap().call(&hub,&internal,&json!(1),m,&p).await[0]["ok"],true);
+    let _ = tokio::join!(rpc(&hub,m,p.clone()),rpc(&hub,m,p));
+    assert_eq!(rec.got.lock().unwrap().len(), 2);
+    assert_eq!(bots.tick_at(now_s()+86400).await, 0);
+    let page = super::api::page(&hub, &ada, "routines", now_s()).await.unwrap();
+    let row = &page["routines"][0];
+    assert_eq!(row["done"], true);
+    assert_eq!(row["ran"], "ran just now");
+    assert_eq!(row["next"], "");
+    assert_ne!(row["again"], "21:one");
+}
+
+#[tokio::test]
+async fn wake_soon_runs_the_routine_and_ends_the_snooze_on_one_clock_sample() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::{Duration, Instant};
+    for (jump, minute_races) in [(8 * 3600, false), (120, false), (8 * 3600, true)] {
+        let (hub, bots, _) = start("wake-soon", "").await;
+        let ada = bot(&hub, "ada").await;
+        let before = 1_800_000_000u64; // exactly on a minute
+        let plan = |id: &str| [
+            json!({"$":"RoutineSet","id":id,"bot":ada,"on":true,"at":before,"prompt":"soon"}),
+            json!({"$":"RoutinePlan","id":id,"once":before+90,"tz":"UTC","kind":"remind","at":before}),
+        ];
+        hub.commit_many(&plan("first")).await.unwrap();
+        hub.commit_many(&[
+            json!({"$":"SettingSet","key":"mail.on","value":"on","at":before}),
+            json!({"$":"MailMarked","bot":ada,"conv":"c","status":"snoozed","until":before+90,"seen":1,"at":before}),
+        ]).await.unwrap();
+        let wall = Arc::new(AtomicU64::new(before));
+        let (send, mut reads) = tokio::sync::mpsc::unbounded_channel();
+        let clock = wall.clone();
+        bots.start_ticker_with(move || {
+            let now = clock.load(Relaxed);
+            let _ = send.send(now);
+            now
+        });
+        // Wait for the initial deadline calculation. The ticker now sleeps for a minute.
+        for _ in 0..3 { assert_eq!(reads.recv().await, Some(before)); }
+        let mut last = (before * 1000, Instant::now());
+        wall.store(before + jump, Relaxed);
+        if minute_races {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(60)).await;
+            tokio::time::resume();
+        }
+        let sample = ((before + jump) * 1000, last.1 + Duration::from_millis(500));
+        hub.schedule_changed.check_clock(&mut last, sample);
+        if minute_races { hub.commit_many(&plan("edit")).await.unwrap(); }
+        let count = |l: &[Value]| (
+            l.iter().filter(|e| e["$"] == "RoutineFired").count(),
+            l.iter().filter(|e| e["$"] == "MailMarked" && e["status"] == "unread").count(),
+        );
+        let expected = (if minute_races { 2 } else { 1 }, 1);
+        tokio::time::timeout(Duration::from_secs(5), until(&hub, |l| count(l) == expected)).await.unwrap();
+        let lines = log(&hub);
+        for id in if minute_races { vec!["first", "edit"] } else { vec!["first"] } {
+            assert_eq!(lines.iter().filter(|e| e["$"] == "RoutineFired" && e["id"] == id).count(), 1);
+        }
+        assert_eq!(count(&lines), expected);
+    }
 }

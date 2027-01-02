@@ -2,6 +2,7 @@
 // Authenticates strictly via the HttpOnly __Host-bp_web cookie (never ?token=).
 import { JsonPatch } from "./jsonPatch";
 import { RawInflater } from "./inflate";
+import { resultText, type HeldReply, type Said } from "./held-reply";
 import { DEV_PROFILE, devRecord } from "./dev-profile";
 import type { Call } from "./methods";
 import type { NoProviderNotice } from "./provider-notice";
@@ -101,25 +102,42 @@ export class HubRpcError extends Error {
   public code?: string;
   public machine?: string;
   public thread?: string;
-  constructor(message: string, opts?: { code?: string; machine?: string; thread?: string }) {
+  /** The hub says the thing is not ready yet, not that it failed (a picture still being made). */
+  public pending?: boolean;
+  constructor(message: string, opts?: { code?: string; machine?: string; thread?: string; pending?: boolean }) {
     super(message);
     this.name = "HubRpcError";
     this.code = opts?.code;
     this.machine = opts?.machine;
     this.thread = opts?.thread;
+    this.pending = opts?.pending;
   }
 }
 
 /** The shortest time a call took on this connection, in ms: about the line's round trip, and next to nothing when the hub is on this machine. */
 export let quickestAnswer = Infinity;
 
+/** So long after the line was lost the page tries again about every second; a hub that restarts is back within it. Later up to `SLOW` apart. */
+const SOON_FOR = 60_000;
+/** The longest wait between two attempts, in ms: within `SOON_FOR`, and after it. */
+const SOON = 1_000, SLOW = 8_000;
+/** Pages that lost the same hub do not all come back at once: each wait is this much shorter or longer. */
+const SPREAD = 0.2;
+/** A line that fell sooner than this after its hello never held (a hub that crashes on start): its loss does not start a new `SOON_FOR`. */
+const HELD = 10_000;
+
 interface PendingCall {
   sent: number;
   scene: boolean;
+  /** The answer is wanted with its own text (`rpcHeld`). */
+  text: boolean;
   resolve: (v: unknown) => void;
   reject: (e: Error) => void;
   timer: number;
 }
+
+/** How long a sent message waits for the hub's answer. The answer may take long (a drive that does not answer), and a refusal nobody waits for is lost: the message would stand as queued. A line that falls ends the wait at once. */
+const SEND_MS = 300_000;
 
 export class HubClient {
   /** A refusal's text as the person reads it. The app sets it (i18n.ts folderSilent): this file knows no catalog. */
@@ -129,6 +147,9 @@ export class HubClient {
   private pending = new Map<number, PendingCall>();
   private state: ConnState = "connecting";
   private reconnectDelay = 500;
+  /** When the line was lost, and when the line there is now said hello (0: not yet); wall clock, as `heard`. */
+  private lostAt = 0;
+  private upAt = 0;
   private reconnectTimer: number | null = null;
   private closed = false;
   /** When the hub was last heard (wall clock: it goes on while the computer sleeps); it sends a frame every 15 s. */
@@ -155,18 +176,25 @@ export class HubClient {
     if (this.watching) return;
     this.watching = true;
     window.setInterval(() => this.checkLine(35_000), 5_000);
-    window.addEventListener("online", () => this.checkLine(16_000));
-    document.addEventListener("visibilitychange", () => { if (!document.hidden) this.checkLine(16_000); });
+    // somebody looks at the page now: this line's own pace says how long an answer may take. Nothing answered on it yet: the usual 5 s
+    const awake = (): void => this.checkLine(3_000, Math.min(5_000, Math.max(1_500, 4 * quickestAnswer)));
+    window.addEventListener("online", awake);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) awake(); });
   }
 
-  /** A line can die without a close (sleep, another network). After `quiet` ms of silence ask the hub something; 5 s more without a frame, and the page connects anew. */
-  private checkLine(quiet: number): void {
+  /** A line can die without a close (sleep, another network). After `quiet` ms of silence ask the hub something; `more` ms without a frame, and the page connects anew. */
+  private checkLine(quiet: number, more = 5_000): void {
     const ws = this.ws, asked = Date.now();
     // a board's scene is one frame, and nothing else is heard while a slow line brings it
     if (!ws || asked - this.heard < quiet || [...this.pending.values()].some((p) => p.scene)) return;
     void this.rpc("focus.get").catch(() => { /* the frame counts, not the answer */ });
-    window.setTimeout(() => { if (this.ws === ws && this.heard < asked) { this.lost?.(); ws.close(); } }, 5_000);
+    const drop = (): void => { if (this.ws === ws && this.heard < asked) { this.lost?.(); ws.close(); } };
+    // the end of the wait begins when the page is free: one that was busy meanwhile takes the answer that lies there before it judges
+    window.setTimeout(() => window.setTimeout(drop, 250), more - 250);
   }
+
+  /** Signed out: nothing goes to the hub from this page any more. */
+  get over(): boolean { return this.closed; }
 
   public disconnect(): void {
     this.closed = true;
@@ -204,7 +232,17 @@ export class HubClient {
 
   /** Only the requests of methods.ts, which the hub's tests hold against what a browser may send. */
   public rpc<T = Record<string, unknown>>(...call: Call): Promise<T>;
-  public rpc<T = Record<string, unknown>>(method: string, params: Record<string, unknown> = {}, timeoutMs = 20_000): Promise<T> {
+  public rpc<T = Record<string, unknown>>(method: string, params: Record<string, unknown> = {}, timeoutMs = method === "message.send" ? SEND_MS : 20_000): Promise<T> {
+    return this.ask<T>(method, params, timeoutMs, false);
+  }
+
+  /** `rpc` for an answer read again and again: the hub may send what changed in the one `held` has (held-reply.ts). */
+  public rpcHeld<T = Record<string, unknown>>(held: HeldReply, ...[method, params, timeoutMs]: Call): Promise<T> {
+    return held.read((have) => this.ask<Said>(method, { ...params, have }, timeoutMs ?? 20_000, true)) as Promise<T>;
+  }
+
+  /** `text`: the answer is a `Said`, the result with its own text. */
+  private ask<T>(method: string, params: Record<string, unknown>, timeoutMs: number, text: boolean): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
         reject(new Error("Not connected to hub"));
@@ -219,12 +257,13 @@ export class HubClient {
       this.pending.set(id, {
         sent: performance.now(),
         scene: method === "kicad.blood.scene",
+        text,
         resolve: DEV_PROFILE ? (v: unknown) => { devRecord("rpc." + method, performance.now() - t0); (resolve as (v: unknown) => void)(v); } : resolve as (v: unknown) => void,
         reject,
         timer,
       });
-      const text = JSON.stringify({ id, m: method, p: params });
-      this.ws.send(this.requests?.request(text) ?? text);
+      const frame = JSON.stringify({ id, m: method, p: params });
+      this.ws.send(this.requests?.request(frame) ?? frame);
     });
   }
 
@@ -276,7 +315,7 @@ export class HubClient {
           this.requests = new JsonPatch();
           this.replies = new JsonPatch();
         }
-        this.reconnectDelay = 500;
+        this.upAt = Date.now();
         this.setState("connected");
       } else if (frame.t === "reply" && typeof frame.id === "number") {
         const call = this.pending.get(frame.id);
@@ -285,7 +324,7 @@ export class HubClient {
           quickestAnswer = Math.min(quickestAnswer, performance.now() - call.sent);
           window.clearTimeout(call.timer);
           if (frame.ok) {
-            call.resolve(frame.result ?? {});
+            call.resolve(call.text ? { result: frame.result ?? {}, text: resultText(text, frame.id) } : frame.result ?? {});
           } else {
             const errObj = frame.error;
             const msg =
@@ -297,7 +336,7 @@ export class HubClient {
             const code = typeof frame.errorCode === "string" ? frame.errorCode : undefined;
             const machine = typeof frame.machine === "string" ? frame.machine : undefined;
             const thread = typeof frame.thread === "string" ? frame.thread : undefined;
-            call.reject(new HubRpcError(this.words(msg), { code, machine, thread }));
+            call.reject(new HubRpcError(this.words(msg), { code, machine, thread, pending: (errObj as { pending?: unknown } | null | undefined)?.pending === true }));
           }
         }
         return;
@@ -344,6 +383,12 @@ export class HubClient {
       this.ws = null;
       this.rejectAllPending("Connection closed");
       if (this.closed) return;
+      const now = Date.now();
+      if (!this.lostAt || (this.upAt && now - this.upAt >= HELD)) {
+        this.lostAt = now;
+        this.reconnectDelay = 500;
+      }
+      this.upAt = 0;
 
       // Explicit unauthorized/revoked close codes return immediately to pairing page.
       if (code === 4001 || code === 4401 || code === 1008) {
@@ -384,8 +429,9 @@ export class HubClient {
       // Network hiccup: fall through to reconnect
     }
     this.setState("reconnecting");
-    const delay = this.reconnectDelay;
-    this.reconnectDelay = Math.min(8000, Math.round(this.reconnectDelay * 1.6));
+    const longest = Date.now() - this.lostAt < SOON_FOR ? SOON : SLOW;
+    const delay = Math.min(this.reconnectDelay, longest / (1 + SPREAD)) * (1 - SPREAD + 2 * SPREAD * Math.random());
+    this.reconnectDelay = Math.min(longest, this.reconnectDelay * 1.6);
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
       this.openSocket();

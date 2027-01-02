@@ -13,19 +13,23 @@ declare module "*/vendor/xterm/xterm.js" {
         readonly cursorY: number;
         readonly baseY: number;
         readonly viewportY: number;
+        readonly length: number;
         getLine(y: number): { readonly isWrapped: boolean; translateToString(trimRight?: boolean): string } | undefined;
       };
     };
     readonly modes?: {
       readonly bracketedPasteMode?: boolean;
+      readonly applicationCursorKeysMode?: boolean;
     };
     constructor(options?: Record<string, unknown>);
     loadAddon(addon: unknown): void;
     open(parent: HTMLElement): void;
     focus(): void;
     reset(): void;
-    write(data: string | Uint8Array): void;
+    write(data: string | Uint8Array, done?: () => void): void;
+    scrollToLine(y: number): void;
     paste(data: string): void;
+    input(data: string, user?: boolean): void;
     getSelection(): string;
     onData(listener: (data: string) => void): IDisposable;
     dispose(): void;

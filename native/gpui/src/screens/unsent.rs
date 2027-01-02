@@ -46,11 +46,16 @@ pub struct Item {
 pub struct Unsent {
     pub items: Vec<Item>,
     path: Option<PathBuf>,
+    /** the ids this window has seen in its file (rooms: the writer's thread has them) */
+    seen: HashSet<String>,
+    dirty: bool, // chat list that could not be saved yet
     seq: u64,
     /** the addresses of the other hubs this window knows (`hubs::others`): a message written for one of them is not sent to this one */
     pub others: Vec<String>,
     /** the connection has its hub's greeting (requests go out) */
     pub live: bool,
+    /// Answers belong to this hub's connection too. Their words live in the drafts file.
+    pub(super) answers: Vec<super::asks::Pending>,
     /** rooms: the file is written by its own thread */
     writer: Option<mpsc::Sender<Write>>,
     /** rooms: what was asked on this connection and is not answered yet: the tag and the post's id */
@@ -58,7 +63,7 @@ pub struct Unsent {
     /** rooms: posts the hub took that no picture of the room has shown yet */
     landed: Vec<(Item, Instant)>,
 }
-enum Write { File(Vec<u8>), Flush(mpsc::Sender<()>) }
+enum Write { File(Vec<Item>), Flush(mpsc::Sender<()>) }
 /// The tags of room posts: this and up, one for each try.
 pub const ROOM_TAG: u64 = 0xF2_0000_0000;
 pub fn is_room_tag(tag: u64) -> bool { (ROOM_TAG..ROOM_TAG + (1 << 32)).contains(&tag) }
@@ -156,51 +161,65 @@ pub fn to_their_hubs(folder: &Path, hubs: &[(String, PathBuf)], here: &Path) {
     }
 }
 /// Through a temp file only the person can read, so a crash never leaves half a list.
-fn write_private(path: &Path, bytes: &[u8]) {
+fn write_private(path: &Path, bytes: &[u8]) -> bool {
     use std::io::Write;
-    let tmp = path.with_extension("json.tmp");
+    let tmp = crate::keepfile::temp(path);
     let mut o = std::fs::OpenOptions::new(); o.write(true).create(true).truncate(true);
     #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; o.mode(0o600); }
-    if o.open(&tmp).and_then(|mut f| f.write_all(bytes)).is_ok() && crate::plat::make_private(&tmp).is_ok() { let _ = std::fs::rename(tmp, path); }
+    o.open(&tmp).and_then(|mut f| f.write_all(bytes)).is_ok() && crate::plat::make_private(&tmp).is_ok() && std::fs::rename(tmp, path).is_ok()
+}
+/// This window's list (`mine`) on what the file has now (None: no file). An item of the file this window never saw is another window's and stays; one it saw
+/// and has no more is done, and goes; one of its own that it saw there and the file has no more was sent or taken back in another window, and is not put back.
+fn merged(file: Option<Vec<Item>>, mine: &[Item], seen: &HashSet<String>) -> Vec<Item> {
+    let Some(file) = file else { return mine.to_vec() };
+    let of = |l: &[Item], id: &str| l.iter().find(|x| x.msg == id).cloned();
+    let new: Vec<Item> = mine.iter().filter(|m| !seen.contains(&m.msg) && of(&file, &m.msg).is_none()).cloned().collect();
+    file.iter().filter_map(|f| of(mine, &f.msg).or_else(|| (!seen.contains(&f.msg)).then(|| f.clone()))).chain(new).collect()
+}
+fn put(path: &Path, mine: &[Item], seen: &mut HashSet<String>) -> bool {
+    let _lock = crate::keepfile::locked(path);
+    let all = merged(crate::keepfile::read(path, u64::MAX), mine, seen);
+    let Ok(bytes) = serde_json::to_vec(&all) else { return false };
+    if !crate::keepfile::may_write(path) || !write_private(path, &bytes) { return false }
+    seen.extend(mine.iter().map(|i| i.msg.clone()));
+    true
 }
 
 impl Unsent {
     pub fn open(path: PathBuf) -> Self {
-        let mut items: Vec<Item> = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut items: Vec<Item> = crate::keepfile::read(&path, u64::MAX);
         for i in &mut items { i.out = false } // what was on its way when the window closed goes again (the hub posts one id once)
-        Self { items, path: Some(path), ..Self::default() }
+        Self { seen: items.iter().map(|i| i.msg.clone()).collect(), items, path: Some(path), ..Self::default() }
     }
     /// The list of room posts. Its file is written off the calling thread: Send must not wait for the disk.
     pub fn open_rooms(path: PathBuf) -> Self {
         let mut u = Self::open(path.clone());
         u.items.retain(|i| i.room.is_some());
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || while let Ok(first) = rx.recv() {
-            // only the newest list is written, and whoever flushes is answered after it
-            let (mut bytes, mut acks) = (None, Vec::new());
-            for w in std::iter::once(first).chain(rx.try_iter()) { match w { Write::File(b) => bytes = Some(b), Write::Flush(a) => acks.push(a) } }
-            if let Some(b) = bytes { write_private(&path, &b); }
-            for a in acks { let _ = a.send(()); }
+        let (tx, rx) = mpsc::channel(); let mut seen = std::mem::take(&mut u.seen);
+        std::thread::spawn(move || {
+            // Keep a failed snapshot for flush. A newer list always supersedes it.
+            let mut list = None;
+            while let Ok(first) = rx.recv() {
+                let mut acks = Vec::new();
+                for w in std::iter::once(first).chain(rx.try_iter()) {
+                    match w { Write::File(l) => list = Some(l), Write::Flush(a) => acks.push(a) }
+                }
+                if list.as_deref().is_some_and(|l| put(&path, l, &mut seen)) { list = None; }
+                for a in acks { let _ = a.send(()); }
+            }
         });
         u.writer = Some(tx);
         u
     }
-    /// Wait (up to a second) until the list is in its file: the window closes, or moves to another hub.
-    pub fn flush(&self) {
+    /// Retry a failed save on close or hub switch. Wait up to a second for the room writer.
+    pub fn flush(&mut self) {
+        if self.dirty { self.save(); }
         let (a, r) = mpsc::channel();
         if self.writer.as_ref().is_some_and(|w| w.send(Write::Flush(a)).is_ok()) { let _ = r.recv_timeout(Duration::from_secs(1)); }
     }
-    fn save(&self) {
-        if let Some(w) = &self.writer { let _ = w.send(Write::File(serde_json::to_vec(&self.items).unwrap_or_default())); return; }
-        if let Some(p) = &self.path {
-            let tmp = p.with_extension("json.tmp");
-            let bytes = serde_json::to_vec(&self.items).unwrap_or_default();
-            if std::fs::write(&tmp, &bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, p);
-            } else {
-                let _ = std::fs::write(p, &bytes);
-            }
-        }
+    fn save(&mut self) {
+        if let Some(w) = &self.writer { let _ = w.send(Write::File(self.items.clone())); return; }
+        if let Some(p) = &self.path { self.dirty = !put(p, &self.items, &mut self.seen); }
     }
     /// Keep a message for `thread`; its id is made here and kept for every try.
     pub fn push(&mut self, thread: &str, text: &str, now_ms: u64) -> String {
@@ -355,6 +374,7 @@ impl Unsent {
     /// The connection went (or the hub announced a restart): what was on its way waits and goes again on reconnect.
     pub fn lost(&mut self) {
         self.live = false;
+        for answer in &mut self.answers { answer.tag = None; }
         self.asked.clear();
         let mut changed = false;
         for i in &mut self.items {
@@ -405,6 +425,13 @@ impl Unsent {
     /// Items actively in flight while connected (`live && out && why.is_empty()`) are shown on their timeline
     /// bubble as `"Sending…"` rather than flashing the composer strip.
     pub fn rows(&self, thread: &str) -> Vec<Value> { self.rows_of(|x| thread_matches(&x.thread, thread) && !(self.live && x.out && x.why.is_empty())) }
+    /// `rows` beside a timeline that draws `entries`: a message waiting there with its own Edit and Dismiss has no second line over the box.
+    pub fn rows_beside(&self, thread: &str, entries: &Value) -> Vec<Value> {
+        let drawn: HashSet<&str> = entries.as_array().into_iter().flatten().filter_map(|e| e["id"].as_str()?.strip_prefix(LOCAL_PREFIX)).collect();
+        let mut rows = self.rows(thread);
+        rows.retain(|r| r["tag"] != "Unsent" || !r["msg"].as_str().is_some_and(|m| drawn.contains(m)));
+        rows
+    }
     /// The same for a room: what is refused, and all of them while there is no hub.
     pub fn room_rows(&self, room: &str) -> Vec<Value> { self.rows_of(|x| x.room.as_deref().is_some_and(|r| thread_matches(r, room)) && !(self.live && x.why.is_empty())) }
     fn rows_of(&self, wanted: impl Fn(&Item) -> bool) -> Vec<Value> {
@@ -458,6 +485,32 @@ impl Unsent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn short_write_retries_only_the_latest_unsent_list_at_flush() {
+        for room in [false, true] {
+            let dir = crate::tmp::dir("unsent-full");
+            let file = dir.join("out.json");
+            let tmp = crate::keepfile::temp(&file);
+            let mut u = if room { Unsent::open_rooms(file.clone()) } else { Unsent::open(file.clone()) };
+            let push = |u: &mut Unsent, words: &str| if room {
+                u.push_room("room", words, vec![], 1)
+            } else { u.push("thread", words, 1) };
+            let saved = || Unsent::open(file.clone()).items.into_iter().map(|i| i.text).collect::<Vec<_>>();
+            push(&mut u, "one");
+            u.flush();
+            std::fs::create_dir(&tmp).unwrap(); // refuse all writes to the temporary file
+            let removed = push(&mut u, "two");
+            u.flush();
+            u.remove(&removed);
+            push(&mut u, "three");
+            u.flush();
+            assert_eq!(saved(), ["one"]);
+            std::fs::remove_dir(&tmp).unwrap();
+            u.flush();
+            assert_eq!(saved(), ["one", "three"]);
+        }
+    }
+
     #[test] fn a_message_is_put_together_as_the_hub_does_it() {
         let f = |p: &[&str]| p.iter().map(|p| p.to_string()).collect::<Vec<_>>();
         assert_eq!(compose(" hi ", &f(&["/a b.png", "/c.pdf"]), None), "hi\n\n[attachment: /a b.png]\n[attachment: /c.pdf]"); // i18n-ok: test
@@ -473,6 +526,8 @@ mod tests {
         let a = u.push("h|t1", "first\nmore", 5); let b = u.push("h|t1", "second", 5); let c = u.push("t2", "other", 5);
         let r = u.rows("h|t1"); assert_eq!(r.len(), 2); assert_eq!((r[0]["tag"].as_str(), r[0]["text"].as_str()), (Some("Unsent"), Some("first")));
         assert_eq!(r[1]["buttons"], json!([{"label":"Edit","action":"u-edit","value":b},{"label":"Remove","action":"u-remove","value":b}]));
+        let bubbles = json!(u.merge_into_entries(vec![], "h|t1")); assert!(u.rows_beside("h|t1", &bubbles).is_empty(), "drawn in the talk: not a second time over the box");
+        assert_eq!(u.rows_beside("h|t1", &Value::Null), r, "a talk not drawn yet: over the box");
         assert_eq!(u.remove(&b).as_deref(), Some("second"), "Edit and Remove take it out; Edit puts this back in the draft");
         let n = u.next().unwrap(); assert_eq!(n.msg, a); assert_eq!(Unsent::method(&n), "turn.start"); assert_eq!(Unsent::request(&n), json!({"thread":"t1","text":"first\nmore","msg":a,"mode":"steer"}));
         assert!(u.next().is_none(), "one at a time");
@@ -480,6 +535,7 @@ mod tests {
         u.answered(&a, true, ""); assert_eq!(u.next().unwrap().msg, c);
         u.answered(&c, false, "unknown thread"); assert_eq!(u.rows("t2")[0]["text"], "other (unknown thread)"); assert!(u.next().is_none(), "a refused one is not sent again");
         assert_eq!(u.rows("t2")[0]["buttons"][0]["action"], "u-retry", "refused row offers Retry");
+        assert_eq!(u.rows_beside("t2", &json!(u.merge_into_entries(vec![], "t2"))), u.rows("t2"), "a refused one keeps its row");
         let again = Unsent::open(f); assert_eq!(again.items.len(), 1, "kept on disk"); assert_eq!(again.items[0].why, "unknown thread");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -533,6 +589,31 @@ mod tests {
         let of = |n: usize| Unsent::open(super::super::place::beside_credential(&b, FILES[n])).items.remove(0);
         assert_eq!((of(0).text, of(1).attachments), (whole, vec!["k3.png".to_string()]));
         let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test] fn two_windows_keep_each_others_messages_and_bring_none_back() {
+        let dir = crate::tmp::dir("unsent-two"); let f = dir.join("u.json"); let r = dir.join("r.json");
+        let on = |f: &Path| Unsent::open(f.into()).items.into_iter().map(|i| i.text).collect::<Vec<_>>();
+        Unsent::open(f.clone()).push("t1", "before", 1);
+        let (mut a, mut b) = (Unsent::open(f.clone()), Unsent::open(f.clone()));
+        a.push("t1", "first", 2); let second = b.push("t2", "second", 3); assert_eq!(on(&f), ["before", "first", "second"]);
+        // sent in one: the other still has it in its list, and does not put it back
+        let old = a.items[0].msg.clone(); a.answered(&old, true, ""); assert_eq!(on(&f), ["first", "second"]);
+        let third = b.push("t2", "third", 4); assert_eq!(b.items.len(), 3); assert_eq!(on(&f), ["first", "second", "third"]);
+        b.answered(&old, true, ""); b.answered(&second, true, ""); b.remove(&third); assert_eq!(on(&f), ["first"]);
+        // rooms: the same, by the thread that writes them
+        let (mut a, mut b) = (Unsent::open_rooms(r.clone()), Unsent::open_rooms(r.clone()));
+        let one = a.push_room("r1", "one", vec![], 5); a.flush(); b.push_room("r1", "two", vec![], 6); b.flush(); assert_eq!(on(&r), ["one", "two"]);
+        a.take(&one); a.flush(); assert_eq!(on(&r), ["two"]);
+    }
+    #[test] fn a_list_that_is_gone_damaged_or_not_readable_loses_nothing_of_either() {
+        let dir = crate::tmp::dir("unsent-kept"); let f = dir.join("u.json"); let bad = "[{\"text\":\"cut o";
+        let on = |f: &Path| Unsent::open(f.into()).items.into_iter().map(|i| i.text).collect::<Vec<_>>();
+        std::fs::write(&f, bad).unwrap(); let mut u = Unsent::open(f.clone()); u.push("t", "one", 1);
+        assert_eq!(on(&f), ["one"]); assert_eq!(std::fs::read_to_string(crate::keepfile::kept_as(&f)).unwrap(), bad);
+        std::fs::remove_file(&f).unwrap(); u.push("t", "two", 2); assert_eq!(on(&f), ["one", "two"], "no file says nothing about what was sent");
+        let there = std::fs::read(&f).unwrap(); let g = dir.join("g.json"); std::fs::create_dir(&g).unwrap();
+        let mut u = Unsent::open(g.clone()); u.push("t", "three", 3); assert!(g.is_dir()); assert_eq!(u.items.len(), 1);
+        std::fs::remove_dir(&g).unwrap(); std::fs::write(&g, there).unwrap(); u.push("t", "four", 4); assert_eq!(on(&g), ["one", "two", "three", "four"]);
     }
     #[test] fn a_message_with_files_waits_with_them_and_comes_back_with_them() {
         let dir = crate::tmp::dir("unsent-files"); let f = dir.join("u.json"); let mut u = Unsent::open(f.clone());
@@ -677,7 +758,15 @@ mod silent_tests {
                 };
                 let kept = |list: &std::path::Path| Unsent::open(list.into()).items.into_iter().map(|i| i.text).collect::<Vec<_>>();
                 a.receive(picture(&["/a.png"], Value::Null), cx);
+                // The PDF has finished uploading but the view has not listed it yet.
+                let pdf = || crate::screens::image_tokens::Batch {
+                    thread: "t1".into(), at: 0, draft: String::new(), going: Default::default(), lost: Default::default(),
+                    paths: std::sync::Arc::new(std::sync::Mutex::new(vec!["/file.pdf".into()])),
+                };
+                a.screens.attacher.batches.push(pdf());
                 press(a, "look", cx);
+                a.receive(Event::Data("attach-lost", json!("/file.pdf")), cx);
+                assert!(a.screens.attacher.batches.is_empty());
                 assert_eq!(kept(&list), ["look\n\n[attachment: /a.png]"], "words and picture are on the disk at the press"); // i18n-ok: test
                 assert_eq!(a.data["thread"]["attaching"], json!([]), "the picture went with it"); // i18n-ok: test
                 a.receive(picture(&["/a.png"], Value::Null), cx); // an answer from before the press still lists it
@@ -701,6 +790,20 @@ mod silent_tests {
                 let (mut asked, mut composed) = (0, 0);
                 while let Ok(c) = rx.try_recv() { match c { Command::Ask(m, ..) if m == "turn.start" => asked += 1, Command::Send(_) => composed += 1, _ => {} } }
                 assert_eq!((asked, composed), (1, 0), "one is on its way, and none waits for the hub to put it together"); // i18n-ok: test
+                a.status = "Connected".into();
+                a.receive(picture(&[], Value::Null), cx);
+                a.screens.attacher.batches.push(pdf());
+                let launch = "/spawn demo opus check";
+                a.input.update(cx, |i, cx| i.set(launch.into(), cx));
+                a.do_send(cx);
+                assert!(a.screens.projects.launching.is_none());
+                a.receive(Event::Picture(json!({"shown":{"thread":{"id":"t1","entries":[],
+                    "attaching":[{"path":"/file.pdf","image":false}]}}}), Default::default()), cx);
+                assert_eq!(a.input.read(cx).content.as_str(), launch);
+                a.do_send(cx);
+                assert!(a.screens.projects.launching.is_some());
+                assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|cmd| matches!(cmd,
+                    Command::Rpc(_, p, "composer-launch") if p.0["text"] == "/spawn demo opus check\n\n[attachment: /file.pdf]")));
             }).unwrap();
             println!("ALL SAID");
             cx.spawn(async move |cx| cx.update(|cx| cx.quit())).detach();

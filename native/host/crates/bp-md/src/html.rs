@@ -86,14 +86,25 @@ pub fn tokens(s: &str) -> Vec<Tok> {
         let nlen = rest[at..].find(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).unwrap_or(rest.len() - at);
         if nlen == 0 || !b[i + at].is_ascii_alphabetic() { text.push('<'); i += 1; continue }
         let name = rest[at..at + nlen].to_ascii_lowercase();
-        let (attrs, len, self_closed) = match attributes(&rest[at + nlen..]) { Some(x) => x, None => { text.push('<'); i += 1; continue } };
+        let (attrs, len, self_closed) = match attributes(&rest[at + nlen..]) {
+            Ok(x) => x,
+            Err(read) => {
+                // Keep malformed text and resume where the scan stopped. Retrying
+                // from the first '<' rescans an unterminated suffix for every tag.
+                let used = at + nlen + read;
+                text.push_str(&rest[..used]); i += used; continue
+            }
+        };
         i += at + nlen + len;
         flush(&mut text, &mut out);
         if hidden(&name) {
-            if !close && !self_closed {
+            if !close && !self_closed && name != "embed" {
                 // skip to its closing tag (or the end)
-                let want = format!("</{name}"); let lower = s[i..].to_ascii_lowercase();
-                i += match lower.find(&want) { Some(k) => k + s[i + k..].find('>').map_or(s.len() - i - k, |e| e + 1), None => s.len() - i };
+                let want = format!("</{name}");
+                let end = s[i..].match_indices("</").map(|(k, _)| k).find(|&k| {
+                    s.as_bytes()[i + k..].get(..want.len()).is_some_and(|b| b.eq_ignore_ascii_case(want.as_bytes()))
+                });
+                i += match end { Some(k) => k + s[i + k..].find('>').map_or(s.len() - i - k, |e| e + 1), None => s.len() - i };
             }
             continue;
         }
@@ -109,15 +120,15 @@ pub fn tokens(s: &str) -> Vec<Tok> {
 }
 
 /// The attributes after a tag's name, up to and including its `>`: (name lowercased, value unescaped), the bytes read, and whether it ends in `/>`.
-/// None when the tag never closes.
-fn attributes(s: &str) -> Option<(Vec<(String, String)>, usize, bool)> {
+/// On malformed input, return the bytes consumed up to the next unquoted '<' or EOF.
+fn attributes(s: &str) -> Result<(Vec<(String, String)>, usize, bool), usize> {
     let b = s.as_bytes(); let mut i = 0; let mut out = Vec::new();
     loop {
         while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b'/') { i += 1; }
-        if i >= b.len() { return None }
-        if b[i] == b'>' { return Some((out, i + 1, i > 0 && b[i - 1] == b'/')) }
+        if i >= b.len() || b[i] == b'<' { return Err(i) }
+        if b[i] == b'>' { return Ok((out, i + 1, i > 0 && b[i - 1] == b'/')) }
         let start = i;
-        while i < b.len() && !b[i].is_ascii_whitespace() && !matches!(b[i], b'=' | b'>' | b'/') { i += 1; }
+        while i < b.len() && !b[i].is_ascii_whitespace() && !matches!(b[i], b'=' | b'>' | b'/' | b'<') { i += 1; }
         let name = s[start..i].to_ascii_lowercase();
         while i < b.len() && b[i].is_ascii_whitespace() { i += 1; }
         let mut value = String::new();
@@ -125,9 +136,9 @@ fn attributes(s: &str) -> Option<(Vec<(String, String)>, usize, bool)> {
             i += 1; while i < b.len() && b[i].is_ascii_whitespace() { i += 1; }
             if i < b.len() && (b[i] == b'"' || b[i] == b'\'') {
                 let q = b[i]; let vs = i + 1; i = vs; while i < b.len() && b[i] != q { i += 1; }
-                if i >= b.len() { return None }
+                if i >= b.len() { return Err(i) }
                 value = unescape(&s[vs..i]); i += 1;
-            } else { let vs = i; while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'>' { i += 1; } value = unescape(&s[vs..i]); }
+            } else { let vs = i; while i < b.len() && !b[i].is_ascii_whitespace() && !matches!(b[i], b'>' | b'<') { i += 1; } value = unescape(&s[vs..i]); }
         }
         if !name.is_empty() { out.push((name, value)) }
     }
@@ -136,6 +147,17 @@ fn attributes(s: &str) -> Option<(Vec<(String, String)>, usize, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn void_embed_keeps_following_text() {
+        for embed in ["<embed src=x>", "<EMBED src='x'>", "<embed/>"] {
+            assert_eq!(tokens(&format!("{embed}after")), vec![Tok::Text("after".into())]);
+        }
+    }
+    #[test] fn unfinished_attributes_stop_at_the_next_tag() {
+        let broken = "<img src=".repeat(128);
+        assert_eq!(tokens(&format!("{broken}<br>")), vec![Tok::Text(broken), Tok::Void("br", vec![])]);
+        assert_eq!(tokens(r#"<img alt="a<b">"#), vec![Tok::Void("img", vec![("alt", "a<b".into())])]);
+        assert_eq!(tokens("a < b && x<y <b>ok</b>"), vec![Tok::Text("a < b && x<y ".into()), Tok::Open("strong", vec![]), Tok::Text("ok".into()), Tok::Close("strong")]);
+    }
     #[test] fn scripts_styles_and_their_contents_are_gone() {
         let t = tokens("a<script>alert(1)</script>b<style>p{}</style><iframe src=x></iframe>c<!-- hid -->d<SCRIPT >x</SCRIPT>e");
         let text: String = t.iter().map(|x| match x { Tok::Text(s) => s.as_str(), _ => "" }).collect();

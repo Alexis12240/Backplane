@@ -1,6 +1,6 @@
 # MCP servers
 
-Settings > MCP servers is one list of MCP servers that every agent Backplane runs gets: Claude, Codex, Antigravity, Grok, OpenCode. Adding a server to Codex or Claude Code on the desktop does not change Backplane. It keeps its own list, and Import brings theirs in. Backplane's own `backplane` server is always there. `pcbparts`, the parts search, is built in and can be turned off.
+Settings › Agents › MCP servers is one list of MCP servers that every agent Backplane runs gets: Claude, Codex, Antigravity, Grok, OpenCode. Adding a server to Codex or Claude Code on the desktop does not change Backplane. It keeps its own list, and Import brings theirs in. Backplane's own `backplane` server is always there. `pcbparts`, the parts search, is built in and can be turned off.
 
 The code is in `native/host/src/mcpx/`. The pages are drawn by `native/gpui/src/screens/cards.rs`, `mobile/ios/Backplane/DataMcp.swift` and `mobile/android/.../DataMcp.kt`.
 
@@ -53,6 +53,7 @@ Each agent process is started with the servers its thread gets (`svc::launch`, `
 - starts the server where the agent runs, on the agents' PATH;
 - passes JSON-RPC lines both ways;
 - takes the tools that are turned off out of `tools/list`, and answers a call to one with an error;
+- asks the hub before each tool call whether the server is still on and still this thread's (`backplane/mcp_may`): one turned off during a turn is not called again in it. A hub that does not answer within 5 seconds refuses nothing, and is not asked again for a minute;
 - reports each tool call (the card's "used … ago") and a server that dies (its error and the end of its stderr).
 
 So no secret is ever on a command line or in a file, and every provider gets the same tool filter.
@@ -62,7 +63,7 @@ So no secret is ever on a command line or in a file, and every provider gets the
 | Provider | Config | A secret header |
 |---|---|---|
 | Claude Code | `--mcp-config` JSON (`type` http/sse, `url`, `headers`), and `--disallowedTools mcp__<id>__<tool>` for turned-off tools | `headersHelper` runs `backplane-hub --mcp-headers <id> <url>`, which prints the headers |
-| Codex | `-c mcp_servers.<id>.url=…`, `http_headers`, `disabled_tools`, `startup_timeout_sec`. Backplane’s own server sets `tool_timeout_sec` to 86400 so long operations can finish within their hub deadlines. | `env_http_headers`: an env variable of the Codex process named `BACKPLANE_MCP_<ID>_<n>_TOKEN`, which Codex's shell policy keeps out of the commands it runs |
+| Codex | `-c mcp_servers.<id>.url=…`, `http_headers`, `disabled_tools`, `startup_timeout_sec`, and `tool_timeout_sec`: one hour for one call, local servers too, unless the person set a value for that server in Codex's `config.toml` (theirs is kept). Backplane’s own server sets `tool_timeout_sec` to 86400 so long operations can finish within their hub deadlines. | `env_http_headers`: an env variable of the Codex process named `BACKPLANE_MCP_<ID>_<n>_TOKEN`, which Codex's shell policy keeps out of the commands it runs |
 | Antigravity, Grok, OpenCode (ACP) | `mcpServers` in `session/new` / `load` / `resume` | `headers` on the agent's stdin |
 | Antigravity CLI (`agy`) | `~/.gemini/config/mcp_config.json` entries calling `backplane-hub --mcp-run <id>` (for stdio, HTTP and SSE servers), plus `pcbparts` as `serverUrl` | `--mcp-run <id>` resolves vault secrets via `backplane/mcp_spec` and passes remote headers to `curl` through a `0700` `-K` config file (never in `mcp_config.json` or `argv`) |
 
@@ -77,7 +78,7 @@ Muse, Pi and Oh My Pi still get Backplane's own server and none of the list.
 - The address carries the thread's key, and whoever has the key can call Backplane's tools as that thread. The variables an agent's process may hold it in are one list, `gen::KEY_VARS`: a person's own stdio server is started without them, and a test reads every provider's `env` against it.
 - Oh My Pi asks all its servers at the same time and registers them in one order (Backplane's own, pcbparts, the project's), each as soon as those before it are in.
 - The agy CLI always has the service's own address: its config file is shared by all threads and cannot hold a thread's key.
-- The card in Settings > MCP says when the service itself last answered the hub, or how it failed.
+- The card in Settings → Agents → MCP servers says when the service itself last answered the hub, or how it failed.
 
 **Changes apply from each thread's next turn, without a hub restart.** Codex and the ACP agents start a session per turn. A Claude process lives across turns, so the list's fingerprint is part of its agent key: when its servers change, it is started again at its next turn on the same session.
 
@@ -102,9 +103,14 @@ to keep a pending provider card alive.
 
 Stop and Delete cancel waiting operations. An agent's `ask_user` card is kept
 whole in the log (`wake` on its `AskOpened`), so it stays open over a hub restart,
-and its answer closes it and wakes the thread in one commit. Dismissing it is the
-empty answer: it closes the same way, and the agent is told to go on by its own
-judgment and not to ask again (never that anything was approved). A hub restart
+and its answer closes it and wakes the thread in one commit. Dismissing it (the ×
+in the card's corner, on every client) is the empty answer: it closes the same way,
+and the agent is told to go on by its own judgment and not to ask again (never that
+anything was approved). Every question says so to its agent: `ask_user` and Claude's
+own question tool in their result, an order's question, a Pi or Oh My Pi dialog
+(whose own answer is only "cancelled") and a dismissed `secret_request` in a note
+that wakes the thread. An approval, a settings proposal and a plan have no ×: they
+are answered by name. A hub restart
 interrupts all other waiting calls and records the unanswered requests. An agent
 that had ended its turn to wait for one is told once that nothing was done. Order cards with a saved file list
 retain their normal recovery behavior.
@@ -120,7 +126,7 @@ Opening a card shows its check, its last error with stderr, the scope chips, its
 
 **Test** (`health.rs`) starts the server as an agent would, sends `initialize`, then lists its tools, resources and prompts. It waits up to 90 s, because a first `npx` or `uvx` downloads the package.
 - A stdio server runs here.
-- A remote server is reached with curl. Its headers go in a 0600 config file, never on the command line. Streamable HTTP keeps the session id the server gives; SSE waits for the stream's `endpoint` event.
+- A remote server is reached with curl. Its headers go in a 0600 config file, never on the command line. Streamable HTTP keeps the session id the server gives; SSE waits for the stream's `endpoint` event. Each message is handed to the agent as it arrives, and a call ends with its own answer, even when the server leaves the stream open. A tool call may be silent for 24 hours (the limit the agents are given, so the agent gives up first). Any other request has 120 seconds in all, whatever the server sends meanwhile, and so has a call once the agent no longer waits for it. Connecting has 30 seconds. A request is sent again only after a 401.
 
 Reports, the last use and the last error are kept in `<home>/mcp/state.json`.
 
@@ -136,7 +142,7 @@ The `backplane` MCP server has these tools (`tools.rs`):
 
 They use the same list and the same per-provider config as Settings.
 
-**Confirm by default.** A server runs code on this machine. So adding one, turning one on, or changing what it runs opens an approval card in the thread (tool `mcp_server`), and the person accepts with one tap. Turning a server off, narrowing its scope, turning tools off and removing a server apply at once. Settings > MCP servers > Agents adding servers lets a project's agents skip the card (`mcp.agents.<project>` = `allow`). The agent's turn ends, and a message tells it the result. It gets the server from its next turn.
+**Confirm by default.** A server runs code on this machine. So adding one, turning one on, or changing what it runs opens an approval card in the thread (tool `mcp_server`), and the person accepts with one tap. Turning a server off, narrowing its scope, turning tools off and removing a server apply at once. Settings → Agents → Server changes → Add tool servers without asking lets a project's agents skip the card (`mcp.agents.<project>` = `allow`). The agent's turn ends, and a message tells it the result. It gets the server from its next turn.
 
 **Secrets.** A key in plain text is refused, with the fix in the error: `secret_request` a name, then pass `{"secret": "<name>"}` (with `"prefix": "Bearer "` for a header). A snippet that carries a real key is refused the same way. An import whose file has keys in it must be done by the person, because only their Import moves keys to the vault.
 

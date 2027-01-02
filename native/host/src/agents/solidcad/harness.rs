@@ -33,6 +33,11 @@ pub enum Class {
 /// Commands run through `execute` that only read (prefixes; everything else through `execute` or `batch` counts as an edit).
 const READ_COMMANDS: &[&str] = &["inspect.", "view.", "select.", "parameters.list", "parameters.users", "parameters.graph", "parameters.complete", "engine.describe", "engine.script_types", "document.list", "document.revision", "doc.recovery_list", "sketch.inspect", "render.status", "render.preflight", "measure."];
 
+// Only these commands use a top-level output_path for an optional JSON or CSV report.
+fn motion_report(id: &str) -> bool {
+    matches!(id, "motion.motor_check" | "motion.simulate" | "motion.load_case")
+}
+
 pub fn class(tool: &str, args: &Value) -> Class {
     match tool {
         "version" | "find_commands" | "list_commands" | "describe_command" | "inspect_design" | "measure" | "body_topology" | "skill_reference" | "check_parameters" => Class::Read,
@@ -44,8 +49,12 @@ pub fn class(tool: &str, args: &Value) -> Class {
         "run_script" => Class::Edit, // even a dry run temporarily changes the active design
         "execute" | "call_command" => { let c = args.get(if tool == "execute" { "command" } else { "id" }).and_then(Value::as_str).unwrap_or("");
             if matches!(c, "doc.open" | "doc.new" | "file.new" | "document.activate" | "doc.recover" | "file.revert_saved") { Class::Replace }
-            else if matches!(c, "file.save" | "file.save_as" | "file.export" | "file.save_mesh") { Class::Write }
-            else if matches!(c, "frame.profile_file.inspect" | "annotation.zone.check") || READ_COMMANDS.iter().any(|p| c.starts_with(p)) { Class::Read } else { Class::Edit } }
+            else if motion_report(c) && !args["params"]["output_path"].is_null() { Class::Write }
+            else if c == "file.export_parts" && args["params"]["dry_run"] == true { Class::Read }
+            else if matches!(c, "file.export_parts" | "file.save" | "file.save_as" | "file.export" | "file.save_mesh") { Class::Write }
+            else if matches!(c, "annotation.check.compare" | "annotation.datum_system.list" | "drawing.dimension.compare" |
+                "motion.motor_check" | "timeline.inspect_pick" | "tolerance.study.evaluate" | "tolerance.study.simulate" |
+                "canvas.check_dimensions" | "annotation.check.audit" | "annotation.graphics.read" | "measurement.list" | "frame.profile_file.inspect" | "annotation.zone.check") || READ_COMMANDS.iter().any(|p| c.starts_with(p)) { Class::Read } else { Class::Edit } }
         _ => Class::Edit, // batch, set_parameter, undo, redo, plugin tools: assume the design changes
     }
 }
@@ -56,7 +65,14 @@ pub fn command<'a>(tool: &'a str, args: &'a Value) -> &'a str {
 }
 /// Shows another tab and leaves the design that is open as it is, unsaved edits and all (SolidCraft gives every file its own tab).
 pub fn switches_tab(tool: &str, args: &Value) -> bool { matches!(command(tool, args), "open" | "doc.open" | "document.activate") }
-/// Starts an empty design: in the open one's place, dropping its unsaved edits, unless `new_tab` is true.
+/// Opens a file by its path.
+pub fn opens_file(tool: &str, args: &Value) -> bool { matches!(command(tool, args), "open" | "doc.open") }
+/// Changes which tab SolidCraft's window has in front, by itself or somewhere in a batch or a script.
+pub fn moves_window(tool: &str, args: &Value) -> bool {
+    let named = |a: &str| ["document.activate", "doc.open", "file.new"].iter().any(|c| a.contains(&format!("\"{c}\"")) || a.contains(&format!("'{c}'")) || a.contains(&format!("\\\"{c}\\\"")));
+    command(tool, args) == "document.activate" || (matches!(tool, "batch" | "run_script") && named(&args.to_string()))
+}
+/// In 0.78 the desktop keeps dirty tabs automatically. Older runtimes need explicit `new_tab`.
 pub fn starts_design(tool: &str, args: &Value) -> bool { matches!(command(tool, args), "new_design" | "file.new") }
 pub fn in_new_tab(tool: &str, mut args: Value) -> Value {
     if tool != "new_design" && !args["params"].is_object() { args["params"] = json!({}) }
@@ -81,7 +97,7 @@ pub fn about_program(tool: &str) -> bool { matches!(tool, "version" | "find_comm
 /// How long a call may take before it counts as stuck. Opening a large STEP assembly and meshing a fine export are the slow ones.
 pub fn budget(tool: &str, class: Class) -> Duration {
     Duration::from_secs(match (tool, class) {
-        ("open", _) | ("export", _) | ("finalize_part", _) | ("batch", _) => 600,
+        ("open", _) | ("export", _) | ("finalize_part", _) | ("batch", _) | ("execute" | "call_command", Class::Write) => 600,
         ("run_script", _) => 630, // timeout_ms can be 600000, then the server finishes the command and rolls back
         ("call_command", Class::Read) => 330, // render.status accepts wait_s up to 300
         ("pending", _) => 90, // it waits up to 60 s by itself
@@ -121,7 +137,13 @@ pub fn abs_path(root: &Path, p: &str) -> String {
 pub fn resolve_paths(root: &Path, tool: &str, args: &Value) -> Value {
     let mut a = args.clone();
     let fix = |o: &mut Map<String, Value>, k: &str| { if let Some(s) = o.get(k).and_then(Value::as_str) { let n = abs_path(root, s); o.insert(k.into(), Value::String(n)); } };
-    let fix_params = |p: &mut Map<String, Value>| {
+    let fix_params = |step: &mut Map<String, Value>| {
+        let id = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).unwrap_or("");
+        let parts = id == "file.export_parts";
+        let report = motion_report(id);
+        let Some(p) = step.get_mut("params").and_then(Value::as_object_mut) else { return };
+        if parts { fix(p, "folder") }
+        if report { fix(p, "output_path") }
         fix(p, "path");
         if let Some(profile) = p.get_mut("profile_file").and_then(Value::as_object_mut) { fix(profile, "path") }
     };
@@ -129,23 +151,27 @@ pub fn resolve_paths(root: &Path, tool: &str, args: &Value) -> Value {
     match tool {
         "open" | "save" | "export" | "finalize_part" | "screenshot" => fix(o, "path"),
         "compare_picture" => fix(o, "reference"),
-        "execute" | "call_command" => { if let Some(p) = o.get_mut("params").and_then(Value::as_object_mut) { fix_params(p) } }
-        "batch" => { fix(o, "path"); if let Some(steps) = o.get_mut("commands").and_then(Value::as_array_mut) { for s in steps { if let Some(p) = s.get_mut("params").and_then(Value::as_object_mut) { fix_params(p) } } } }
+        "execute" | "call_command" => { fix_params(o) }
+        "batch" => { fix(o, "path"); if let Some(steps) = o.get_mut("commands").and_then(Value::as_array_mut) { for s in steps { if let Some(step) = s.as_object_mut() { fix_params(step) } } } }
         _ => {}
     }
     a
 }
-/// The files a call writes inside the project (for the turn's snapshot), as absolute paths.
+/// The statically named outputs. The session also asks file.export_parts for its computed names.
 pub fn written_paths(tool: &str, args: &Value) -> Vec<String> {
     let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+    let output = |tool: &str, step: &Value| {
+        let field = if motion_report(command(tool, step)) { "output_path" } else { "path" };
+        s(&step["params"], field)
+    };
     match tool {
         "save" | "export" | "finalize_part" | "screenshot" => s(args, "path").into_iter().collect(),
-        "execute" | "call_command" if matches!(class(tool, args), Class::Write) => args.get("params").and_then(|p| s(p, "path")).into_iter().collect(),
+        "execute" | "call_command" if matches!(class(tool, args), Class::Write) => output(tool, args).into_iter().collect(),
         // a batch's steps that write: `save` and `export` as steps, and the file commands
         "batch" => args.get("commands").and_then(Value::as_array).map(|steps| steps.iter().filter(|st| {
             let c = st.get("command").and_then(Value::as_str).unwrap_or("");
             matches!(c, "save" | "export" | "screenshot") || matches!(class("execute", st), Class::Write) })
-            .filter_map(|st| st.get("params").and_then(|p| s(p, "path"))).collect()).unwrap_or_default(),
+            .filter_map(|st| output("execute", st)).collect()).unwrap_or_default(),
         _ => vec![],
     }
 }
@@ -282,6 +308,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn motion_outputs_are_guarded_in_direct_calls_and_batches() {
+        let root = Path::new("/project");
+        for id in ["motion.motor_check", "motion.simulate", "motion.load_case"] {
+            let params = json!({"output_path":"mech/result.csv"});
+            let step = json!({"command":id,"params":params});
+            for (tool, args) in [("call_command", json!({"id":id,"params":params})),
+                                 ("execute", step.clone()), ("batch", json!({"commands":[step]}))] {
+                let a = resolve_paths(root, tool, &args);
+                if tool != "batch" { assert_eq!(class(tool, &a), Class::Write); }
+                assert!(writes_files(tool, &a));
+                assert_eq!(written_paths(tool, &a), vec![abs_path(root, "mech/result.csv")]);
+            }
+        }
+        let check = json!({"id":"motion.motor_check","params":{"output_path":null}});
+        assert_eq!(class("call_command", &check), Class::Read);
+        assert!(!writes_files("call_command", &check));
+        assert!(written_paths("call_command", &check).is_empty());
+    }
+
+    #[test]
+    fn solidcraft_079_queries_do_not_checkpoint_or_autosave() {
+        for id in ["annotation.check.compare", "annotation.datum_system.list", "drawing.dimension.compare",
+            "inspect.section.curves", "motion.motor_check", "timeline.inspect_pick", "tolerance.study.evaluate", "tolerance.study.simulate"] {
+            assert_eq!(class("execute", &json!({"command":id})), Class::Read, "{id}");
+            assert_eq!(class("call_command", &json!({"id":id})), Class::Read, "{id}");
+        }
+        for id in ["browser.name_order", "route.guide"] {
+            assert_eq!(class("execute", &json!({"command":id})), Class::Edit, "{id}");
+        }
+    }
+    #[test]
     fn relative_paths_are_from_the_design_folder() {
         use crate::plat::tmp::sl;
         let root = Path::new("/home/user/proj");
@@ -301,6 +358,25 @@ mod tests {
     }
 
     #[test]
+    fn parts_export_uses_project_folders_and_preview_is_read_only() {
+        let root = Path::new("/project");
+        for (tool, args) in [
+            ("execute", json!({"command":"file.export_parts","params":{"folder":"parts"}})),
+            ("call_command", json!({"id":"file.export_parts","params":{"folder":"parts"}})),
+        ] {
+            let mut resolved = resolve_paths(root, tool, &args);
+            assert_eq!(resolved["params"]["folder"], abs_path(root, "parts"));
+            assert!(writes_files(tool, &resolved));
+            resolved["params"]["dry_run"] = json!(true);
+            assert_eq!(class(tool, &resolved), Class::Read);
+            assert!(!writes_files(tool, &resolved));
+        }
+        let batch = json!({"commands":[{"command":"file.export_parts","params":{"folder":"parts"}}]});
+        assert!(writes_files("batch", &batch));
+        assert_eq!(resolve_paths(root, "batch", &batch)["commands"][0]["params"]["folder"], abs_path(root, "parts"));
+    }
+
+    #[test]
     fn frame_profiles_resolve_from_the_project_and_inspections_are_reads() {
         let root = Path::new("/project");
         let step = json!({"id":"frame.member","params":{"profile_file":{"path":"rail.dxf"}}});
@@ -308,7 +384,7 @@ mod tests {
         let batch = resolve_paths(root, "batch", &json!({"commands":[step]}));
         assert_eq!(direct["params"]["profile_file"]["path"], abs_path(root, "rail.dxf"));
         assert_eq!(batch["commands"][0], direct);
-        for id in ["frame.profile_file.inspect", "annotation.zone.check"] {
+        for id in ["frame.profile_file.inspect", "annotation.zone.check", "annotation.check.audit", "annotation.graphics.read", "canvas.check_dimensions", "measurement.list", "inspect.undercuts", "inspect.value_at"] {
             assert_eq!(class("call_command", &json!({"id":id})), Class::Read);
         }
         assert_eq!(class("call_command", &json!({"id":"form.revolve"})), Class::Edit);

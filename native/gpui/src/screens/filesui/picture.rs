@@ -1,4 +1,4 @@
-//! Files images and rasterized PDF pages. Fit follows the space left by the
+//! Files images. Fit follows the space left by the
 //! wrapping toolbar and the metadata. Manual zoom is independent of that space.
 use super::{image_meta_line, viewer};
 use crate::{Backplane, i18n::trs, screens::images::{self, Geom, Images, Slot, Zoom}, theme};
@@ -144,7 +144,7 @@ impl View {
     pub(super) fn body(&self, cx: &Context<Backplane>, light: bool, images: &Images, key: &str, slot: Slot) -> AnyElement {
         let img = match slot {
             Slot::Ready(img) => img,
-            Slot::Loading => return column().p_3().text_color(theme::color(light, "dim")).child(trs("Loading…")).into_any_element(),
+            Slot::Loading | Slot::Pending => return column().p_3().text_color(theme::color(light, "dim")).child(trs("Loading…")).into_any_element(),
             Slot::Failed => return column().p_3().text_color(theme::color(light, "bad")).child(trs("Could not load the file")).into_any_element(),
         };
         let dims = images::dims(&img.bytes);

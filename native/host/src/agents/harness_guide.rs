@@ -82,13 +82,13 @@ fn format_cad_guide(sc: &str, fc: &str, sc_skill: Option<&str>, fc_skill: Option
     let alt_s = fmt_skill(alt_skill);
     let sc_line = match sc {
         "ok" => format!(
-            "SolidCraft: installed (primary). Mechanical enclosures and 3D CAD must use SolidCraft (`solidcraft_*` MCP tools, never shell `solidcraft-cli` runs or scripts behind SolidCraft's back while it is open) after reading the bundled `solidcraft-cad` skill{sc_s}. For TypeScript Code Mode use solidcraft_run_script (dry_run:true to preview). Edit the canonical `mech/<part>.sc` in place (never create revision-suffixed copies like `*_B.sc`, `*_C.sc`, `*_v2.sc` — git and `solidcraft_checkpoint` already preserve history; only create a separate file if explicitly asked for a variant/experiment), export `mech/<part>.step` via `solidcraft_export`, and show it with `viewer_show`. Never `pip install cadquery` or write ad-hoc OpenSCAD/CadQuery/trimesh scripts unless explicitly requested."
+            "SolidCraft: installed (primary). Mechanical enclosures and 3D CAD must use SolidCraft (`solidcraft_*` MCP tools, never shell `solidcraft-cli` runs or scripts behind SolidCraft's back while it is open) after reading the bundled `solidcraft-cad` skill{sc_s}. For TypeScript Code Mode use solidcraft_run_script (dry_run:true to preview). Edit the canonical `mech/<part>.sc` in place (never create revision-suffixed copies like `*_B.sc`, `*_C.sc`, `*_v2.sc` — git and `solidcraft_checkpoint` already preserve history; only create a separate file if explicitly asked for a variant/experiment), and export `mech/<part>.step` via `solidcraft_export`. `mech_tab` controls what the person's Mechanical tab lists and shows. Never `pip install cadquery` or write ad-hoc OpenSCAD/CadQuery/trimesh scripts unless explicitly requested."
         ),
-        "missing" => "SolidCraft: not installed ([Open Settings › CAD](backplane://settings/cad)).".into(),
+        "missing" => "SolidCraft: not installed ([Open Settings › Editors](backplane://settings/cad)).".into(),
         _ => "SolidCraft: unavailable on this host.".into(),
     };
     let fc_line = if fc.is_empty() {
-        "FreeCAD: not installed ([Open Settings › CAD](backplane://settings/cad)).".into()
+        "FreeCAD: not installed ([Open Settings › Editors](backplane://settings/cad)).".into()
     } else {
         format!("FreeCAD: console=`{fc}`, gui=`{}` (use only for existing `.FCStd` or FreeCAD scripts; read bundled `freecad` skill{fc_s}).", prompt::mech_gui(fc))
     };
@@ -97,7 +97,7 @@ fn format_cad_guide(sc: &str, fc: &str, sc_skill: Option<&str>, fc_skill: Option
 Altium: use `altium_write` (and `altium_status`/`altium_script` on Windows) for `.PrjPcb`/`.SchDoc`/`.PcbDoc`; read bundled `altium` skill{alt_s} first; never write binary Altium files directly.\n\
 For photoreal PCB studio renders and interactive 3D inspection read the bundled `sexcrandr` skill and use `sexcrandr_render` / `sexcrandr_open` (`sexcrandr_status` to probe). For camera shots, fly-overs or an assembly animation use `sexcrandr_shots`: it plays them live in a large window and saves the MP4.\n\
 For general 3D product shots read the bundled `blender-render` skill. Use `blender_runtime` and `blender_library`, then `blender_import`, `blender_material`, `blender_stage` and `blender_render` on exported geometry.\n\
-Visual verification: must inspect 3D/STEP/GLB/STL models with `viewer_render` (PNG inspection) and `viewer_show` (kind `mech`)."
+Visual verification: must inspect 3D/STEP/GLB/STL models with `viewer_render` (PNG inspection). `viewer_show` (kind `mech`) displays one to the person: `asked: true` only when they asked to see it. `mech_tab` keeps what their Mechanical tab lists."
     )
 }
 
@@ -106,9 +106,9 @@ pub async fn call(ag: &Arc<Agents>, thread: &str, args: &Value) -> (bool, Value)
     if !TOPICS.contains(&topic.as_str()) {
         return (false, json!({"error": format!("unknown topic '{topic}'; valid topics: {}", TOPICS.join(", "))}));
     }
-    let (cwd, ipc_on) = {
+    let (cwd, ipc_on, project, bot) = {
         let w = ag.world().await;
-        (w.cwd(thread), w.setting("kicad.ipc") != "off")
+        (w.cwd(thread), w.setting("kicad.ipc") != "off", w.threads.get(thread).map(|t| t.project.clone()).unwrap_or_default(), w.bot(thread).to_string())
     };
     let main = if cwd.is_empty() { String::new() } else { crate::files::kicad::canonical::main_of(&cwd) };
     let kistack = ag.host.kistack.as_deref().map(super::kistack::describe);
@@ -175,7 +175,7 @@ Mandatory KiCad Workflow:\n\
             )
         }
         "browser_tasks" => {
-            "Bot browser task skills (`task_list`, `task_get`, `task_save`, `task_delete`, `task_run`, `task_step`, `task_pause`, `task_end`):\n\
+            "Bot browser task skills, when listed for this turn (`task_list`, `task_get`, `task_save`, `task_run`, `task_step`, `task_pause`, `task_end`):\n\
 - Follow saved steps as a plan, preferring locators in order; if one fails, re-read with `preview_snapshot` and match by meaning.\n\
 - Log milestones with `task_step` and finish with `task_end`.\n\
 - Always call `task_pause` for login, CAPTCHA, 2FA, payment, secrets, risky actions (purchase, send, deletion, confirmation: `risky: true`), or repeated failures. Never complete a purchase, send, or deletion without explicit confirmation.".into()
@@ -194,7 +194,7 @@ Tools: `fab_profile`, `plan_get`, `plan_propose`, `plan_update`, `plan_approve`,
             let discovered = match crate::files::reach::apart(&dir, move || async move { super::skills::index(&env, &d) }).await { Ok(v) => v, Err(s) => return (false, json!({"error": s.to_string()})) };
             let lines: Vec<String> = discovered
                 .iter()
-                .filter(|s| s.enabled && s.model)
+                .filter(|s| s.enabled && s.model && super::skills::for_project(s, &project, &bot))
                 .map(|s| format!("- {}: {} (`{}`)", s.name, s.description.chars().take(120).collect::<String>().trim(), s.path))
                 .collect();
             if lines.is_empty() {
@@ -301,11 +301,11 @@ fn concise_description(name: &str, has_kicad_files: bool) -> Option<&'static str
         "kicad_select" => Some("Highlight/select parts, nets, or pins in the person's KiCad editor and Backplane viewers; reports `found` and `not_found`."),
         "altium_write" => Some("Create or update Altium `.PrjPcb`, `.PcbLib`, `.SchLib`, or `.SchDoc` files from a JSON spec (read `altium` skill first)."),
         "altium_script" => Some("Run a DelphiScript inside the person's running Altium Designer (Windows only). Call `Emit(S)` to print output (only `Emit(S)` lines are returned). Wrap edits in `PreProcess`/`PostProcess` and save documents so Backplane viewers update."),
-        "thread_launch" => Some("Launch a continuing subthread (optional provider/model/effort/speed, remote `machine`). Reports arrive automatically on turn end or ask (end turn instead of polling; `report: false` disables). Use `subthread: false` only when explicitly requested. Bots must pass `project`; call `model_list` for loose model names."),
+        "thread_launch" => Some("Launch a continuing subthread (optional provider/model/effort/speed, remote `machine`). Reports arrive automatically on turn end or ask (end turn instead of polling; `report: false` disables). Use `subthread: false` only when explicitly requested. A bot leaves `project` out for work of no project (travel, shopping, research, errands): the thread is then its own, listed under it, with the browser, web, shell and files. Call `model_list` for loose model names."),
         "delegate_task" => Some("Delegate one bounded task to a child thread (sees only `prompt`, no parent history; inherits Backplane skills so name a skill rather than pasting it). Result wakes this thread on completion; call `model_list` for loose model names."),
         "thread_update" => Some("Update a thread's title, report flag, provider/model/effort, account, pinned state, or parent. Sends no message and rejects provider/model/effort changes while a turn is running."),
         "viewer_render" => Some("Render a KiCad board, schematic, 3D board, or STEP/GLB/STL model to PNGs for your own visual inspection (sheet, layers, 3D views, crops). Use review_view for highlighted nets, footprints and callouts. Set review_view.sync_editor to show the focus in the live editor."),
-        "viewer_show" => Some("Show a file in the user's Backplane viewer panel (displays to the user and returns UI state, NOT image pixels — use `viewer_render` or pass `render: true` for PNG pixels). Follows `.kicad_pcb` (Board/3d), `.kicad_sch` (Schematic), and `.step`/`.stp`/`.glb` (Mech) live."),
+        "viewer_show" => Some("Show a file in the user's Backplane viewer panel (displays to the user and returns UI state, NOT image pixels — use `viewer_render` or pass `render: true` for PNG pixels). Follows `.kicad_pcb` (Board/3d), `.kicad_sch` (Schematic), and `.step`/`.stp`/`.glb` (Mech) live. Set `asked: true` only when the person asked to see it: else a model they are looking at stays, and the answer says `opened: false`."),
         "ask_user" => Some("Last resort, when truly blocked: an irreversible or destructive step, spending, sending or publishing, or a fact only the person knows where a wrong guess means major rework. Anything else: take the sensible default and state it. Shows a card in the thread (options, multi_select, free text) and wakes this thread with the answer, or with `dismissed`: then go on with your judgment (never approval) and do not ask again. End the turn while waiting."),
         "secret_run" => Some("Run a shell command with vault secrets injected via `env` or private temp `files` (prefer `files` over `$VAR` on a command line); secret values are masked from output."),
         "terminal_open" => Some("Open a visible interactive terminal in the person's chat so they can see and type into it (e.g. for a TUI, picker, or interactive prompt); returns terminal ID for `terminal_read`/`terminal_send`/`terminal_close`."),

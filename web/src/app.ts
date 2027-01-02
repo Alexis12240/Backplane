@@ -1,53 +1,66 @@
+import { resumed } from "./pair-resume";
+import { sidebarDesign, designFiles, type DesignFiles, type DesignPaths } from "./sidebar-design";
+import { PressOnce } from "./press-once";
+import { closeOutside } from "./backdrop";
 import type { Params, Plain, Sent } from "./methods";
-import { pathIcon } from "./dom";
-import { openEditor } from "./editor";
+import { isImeEvent, pathIcon, safeSlice, trapDialog } from "./dom";
+import { openEditor, opensProgram } from "./editor";
 import { SandboxBadge, type SandboxAct, type SandboxPage, type SandboxThread } from "./sandbox";
-import {connectKeys,matchesKey,refreshKeys,shortcut} from "./keybinds";
+import {connectKeys,isAltGr,matchesKey,refreshKeys,shortcut,shortcutKey} from "./keybinds";
 // Backplane Web UI main shell matching GPUI native-chat.png:
 // Unified top bar (breadcrumb, STATE dot+word, Pin/Settle with icons, command box, gear),
 // sidebar (This computer, ACTIVE/BOTS/ROOMS, bottom-left Connected status),
 // bottom-anchored chat timeline, tall composer + toolbar row, hub-driven right rail
 // with PR #1367 `has` reconciliation + `railGen` staleness guard, and Settings › Devices modal.
-import { AccountsPanel } from "./accounts";
-import { AddProjectDialog } from "./addproject";
+import { AlertCoordinator, alertClaimKey } from "./alert-coord";
+import { HeldReply } from "./held-reply";
+import { HiddenDefer } from "./hidden-defer";
+import type { AccountsPanel } from "./accounts";
+import { LazyAddProjectDialog } from "./addproject-lazy";
 import { DEV_PROFILE, devStart } from "./dev-profile";
 import { workspacePhase } from "./workspace";
 import { SnapshotCache } from "./snapshot-cache";
 import { parseIds, parseParas } from "./live-paras";
 import { FocusView } from "./focus";
-import { ChatView, type EntryItem, type ReviewBar, type UnansweredNotice } from "./chat";
+import { goToEntry as wayToEntry } from "./go-to-entry";
+import { PicturePending } from "./picture-state";
+import { ChatView, pushLinkTarget, type EntryItem, type ReviewBar, type UnansweredNotice } from "./chat";
 import type { MessageRef } from "./user-refs";
 import { ComposerView, holdsParts, tooMuch, type Completion, type MentionItem, type PendingAttachment, type SlashCommand } from "./composer";
 import { DraftStore } from "./drafts";
+import { DraftPictures } from "./draft-pictures";
+import { imageTokens } from "./image-tokens";
 import { AskWords } from "./ask-words";
 import { DESK_LOOK_BEAT_MS, DeskPresenceTracker } from "./desk-presence";
 import type { DeliveryView } from "./delivery-ladder";
 import { renderMemoryConflicts, type MemoryConflictCard } from "./memory-conflicts";
 import { renderSecondMachinePrompt, type SecondMachinePromptView } from "./second-machine";
-import { folderSilent, NOT_FOR_BROWSER, onLocaleChange, refusedLine, setLocale, t, trs } from "./i18n";
+import { ensureLocale, folderSilent, getLocale, NOT_FOR_BROWSER, onLocaleChange, refusedLine, setLocale, t, trs } from "./i18n";
 import { deleteError, deleteParams, postDeleteParams } from "./message-delete";
 import { isTransientSendError, WebOutbox } from "./outbox";
-import { claimLeft, newPage, SentOnce, withoutLeft } from "./sent-once";
+import { claimLeft, newPage, sameWords, SentOnce, withoutLeft } from "./sent-once";
+import { PostOnce } from "./post-once";
 import {
-  discard, Outgoing, sendAgain, sendMessage as dispatchSendMessage, takeBack,
+  discard, Outgoing, parts, sendAgain, sendMessage as dispatchSendMessage, takeBack, withFiles,
   type OutgoingMessage, type SendMessageContext, type SendVideoAttachment, type WirePicture,
 } from "./send-message";
 import { base64Of } from "./image-upload";
-import { browserLine, PictureUpload, PictureUploads } from "./picture-uploads";
+import { FileUploads } from "./file-uploads";
+import { browserLine, pictureKey, PictureUpload, PictureUploads } from "./picture-uploads";
 import { parseWork, WorkStrip, type Work } from "./work-strip";
 import { SubViewPane } from "./sub-view";
-import { draftWithEdit, parseQueue, queueActParams, queueEditText, QueueStrip } from "./queue-strip";
+import { draftWithEdit, parseQueue, queueActParams, pressQueue, QueueRefreshGate, QueueStrip, restoreQueueEdit } from "./queue-strip";
 import { signOut } from "./logout";
 import { RUN_IN_TERMINAL_EVENT, parseShareRoute } from "./md";
 import { BrowserReveal, browserOffered } from "./browser-reveal";
-import { MgmtStrip } from "./mgmt-lazy";
+import { LazyMgmtStrip } from "./mgmt-lazy";
 import { NotifySoundPlayer } from "./notify-sound";
 import { WebNotifier, type WebNotifyTarget } from "./web-notify";
-import { OnboardOverlay, renderOnboardTour } from "./onboard";
+import { LazyOnboardOverlay } from "./onboard-lazy";
 import { CommandPalette, type PaletteAction, type PaletteSearchResult } from "./palette";
 import { ProjectHomeView, type HomeThreadRow } from "./project-home";
 import { parseProjectHome, projectCrumbTarget, rawProjectId } from "./project-home-model";
-import { parseSwarmBoard, SwarmView } from "./swarm";
+import { LazySwarmView } from "./swarm-lazy";
 import { isLocalNoProviderError, parseNoProvider, type NoProviderNotice } from "./provider-notice";
 import { parseRingList } from "./ring-model";
 import { openUberbotDialog } from "./cat-picker";
@@ -55,21 +68,32 @@ import { SidebarSaver } from "./sidebar-save";
 import {
   buildProjectRailParams,
   frameAffectsRail,
+  stepAffectsRail,
   projectRailNeedsEnsure,
   RailView,
   railLayoutEntry,
   resolveRailTarget,
   type RailEntry,
+  isFilePage,
+  railShows,
 } from "./rail";
 import { needAfter, needPress } from "./swarm-need";
-import { SettingsModal, type SettingsRow } from "./settings";
+import type { SettingsRow } from "./settings";
+import { LazySettingsModal } from "./settings-lazy";
+import { assetUrl } from "./asset-url";
+import { beginEarlyOpen, EarlyPushBuffer, pickEarlyOpenThread, settleEarlyOpen, type EarlyThreadOpen } from "./reload-open";
+import { ParallelReview } from "./review-together";
+import {
+  MIRROR_PENDING_TTL_MS,
+  PermissionModeController,
+} from "./model-picker-model";
 import {
   parseLocalePref,
   parseThemePref,
   resolveTheme,
   type WebLocalePref,
   type WebThemePref,
-} from "./settings-model";
+} from "./prefs-model";
 import { ThreadContextDialog } from "./thread-context";
 import { clampWebViewerWidth, resolveWebViewerFullscreen } from "./viewers/viewer-tools";
 import {
@@ -95,25 +119,49 @@ import { loadMachinePick, machineChips, menuKeys, placeUnder, saveMachinePick } 
 import { VoiceController } from "./voice";
 import { CHANGE_EVENT as STREAMER_EVENT, Masker, StreamerDom, emptyIds, idsFromHub, isStreamerOn, mergeIds, setStreamer, type Ids } from "./streamer";
 import { HubClient, HubRpcError, type DataPush, type HelloFrame, type FleetInfo, type HomeInfo, type PresenceInfo } from "./ws";
-import { swarmOfRoomLink } from "./linkroom";
+import { roomHasNoPage, swarmOfRoomLink } from "./linkroom";
 import { ViewerPopoutHost, canPopOut, runPopoutWindow } from "./viewer-popout";
 import { overflowEdges } from "./overflow-edges";
 import { parsePopoutHash, popoutTabs, type PopoutSpec } from "./viewer-popout-model";
 import { isSolidCraftCad } from "./viewers/files-model";
-import { mountViewerPane } from "./viewers/viewer-lazy";
+import { PaneDestination } from "./viewers/host-pane-state";
+import { mountViewerPane, prefetchViewerPane, ViewerPrefetchGate } from "./viewers/viewer-lazy";
+import { outsideLink } from "./ref-links";
 import type { NetMap } from "./viewers/net-map";
 import type { HeatFilm } from "./viewers/heat-film";
 import type { PartPlace } from "./mgmt-model";
 
-// What the viewer pane's chunk takes from this one instead of a second copy (build.ts VIEWER_SHARED)
-export { folderSilent, onLocaleChange, refusedLine, t, trs } from "./i18n";
+// What the viewer pane and lazy chunks take from this one instead of a second copy (build.ts VIEWER_SHARED / SETTINGS_SHARED)
+export { addWords, folderSilent, getLocale, onLocaleChange, refusedLine, t, trs } from "./i18n";
+export { assetUrl } from "./asset-url";
+export { copyText } from "./copy-text";
 export { renderMarkdown } from "./md";
-export { editorButton, openEditor } from "./editor";
+export { editorButton, editorTarget, openEditor, opensProgram } from "./editor";
 export { mediaCopyButton } from "./media-copy";
-export { GLYPH_PATHS } from "./sidebar";
+export { fleetLineText, fleetMachineLines, formatAge, GLYPH_PATHS } from "./sidebar";
+export { ChatFeed } from "./chat-feed";
+export { preparePostImage } from "./image-upload";
+export { Pictures } from "./picture-again";
+export { showSmallPicture } from "./small-picture";
+export { ImageUrlCache } from "./snapshot-cache";
+export { pictureState } from "./picture-state";
+export { DeleteAsk, postDeletable, withoutEntry } from "./message-delete";
+export { compactModelLabel, matchesModelQuery, parsePickerResponse } from "./model-picker-model";
 export { mountMediaPlayer } from "./viewers/media-player";
 export { kicadIcon, kicadLabel } from "./viewers/kicad-icons";
+export { loadTerminalChunk } from "./viewers/viewer-lazy";
 export { canPopOut } from "./viewer-popout-model";
+export { makeIcon, isFilePage } from "./rail";
+export { keybindPage } from "./keybinds";
+export { machineToolsLine, machineToolsLines } from "./machines-tools";
+export { catPicker } from "./cat-picker";
+export { CHANGE_EVENT, isStreamerOn, setStreamer } from "./streamer";
+export { clampNotifyVolume } from "./notify-sound";
+export { formatArgValue } from "./bot-tasks";
+export { el, isAltGr, isImeEvent, isMac, shortcutKey, trapDialog } from "./dom";
+export { formatCloudProgress, isSafeAuthUrl, parseLocalePref, parseThemePref, resolveTheme } from "./prefs-model";
+export { makeProviderMarkSvg, makeToolLogo, providerBadge } from "./provider-mark";
+export { shieldIcon } from "./sandbox";
 
 export interface RailHas {
   board?: boolean;
@@ -141,10 +189,16 @@ export interface ViewerHostApi {
   hideClose?: boolean;
   /** The pane's page or file changed (the popped-out window reports it to the main one and titles itself). */
   onPageChange?: (kind: string, label: string, file: string, path: string) => void;
+  /** Surface a late refusal (e.g. a file operation that failed after switching threads). */
+  onError?: (msg: string) => void;
+  /** Puts lines into the thread's message (what a box in the viewer holds). */
+  insertDraft?: (text: string) => void;
+  /** Sends a picture of the view with words, as a message of the thread on show. */
+  sendPicture?: (text: string, png: Blob) => Promise<void>;
 }
 
 export type ViewerMountFn = (el: HTMLElement, api: ViewerHostApi) => {
-  open: (kind: string, threadId: string, target?: { path?: string; line?: number }) => void;
+  open: (kind: string, threadId: string, target?: { path?: string; line?: number; files?: DesignFiles }) => void;
   close: () => void;
   reconcileHas?: (has: RailHas) => void;
   refreshHeader?: () => void;
@@ -154,6 +208,8 @@ export type ViewerMountFn = (el: HTMLElement, api: ViewerHostApi) => {
   showNetMap?: (map: NetMap | null) => void;
   showHeatFilm?: (film: HeatFilm | null) => void;
   lookAt?: (part: PartPlace) => void;
+  /** The page it shows now: a file opened from the System page is on another one than the rail's. */
+  page?: () => string;
 };
 
 type SubId = number | string;
@@ -182,6 +238,7 @@ function ageText(ts: number): string {
 
 function hasForKind(has: RailHas | undefined, kind: string): boolean {
   if (!has) return true;
+  if (has.system === true && isFilePage(kind)) return true; // the System page opens its boards and assembly there
   if (kind === "board" || kind === "3d") return has.board !== false;
   if (kind === "schematic") return has.schematic !== false;
   if (kind === "split") return has.board !== false;
@@ -251,7 +308,7 @@ function mountApp(): void {
   const brand = document.createElement("div");
   brand.className = "bp-brand";
   const logo = document.createElement("img");
-  logo.src = "/assets/favicon.svg";
+  logo.src = assetUrl("favicon.svg");
   logo.alt = "Backplane";
   logo.className = "bp-logo";
   const brandName = document.createElement("span");
@@ -267,6 +324,8 @@ function mountApp(): void {
   projCrumb.disabled = true;
   let projCrumbTargetId = "";
   projCrumb.addEventListener("click", () => {
+    const bot = botCrumb(threads.find((x) => x.id === selectedThreadId));
+    if (bot && !projCrumbTargetId) { void openThread(bot.thread); return; }
     if (projCrumbTargetId) openProjectHome(projCrumbTargetId);
   });
   // another machine's thread: "ci-fleet · on cloud-hub", as the desktop's bar says it
@@ -345,14 +404,14 @@ function mountApp(): void {
 
   const pinBtn = document.createElement("button");
   pinBtn.type = "button";
-  pinBtn.className = "bp-btn-ghost bp-top-act";
+  pinBtn.className = "bp-btn-ghost bp-top-act bp-hide-phone";
   const pinLbl = document.createElement("span");
   pinLbl.textContent = t("menu.pin", "Pin");
   pinBtn.append(makeMiniIcon(["M12 17v5", "M9 3h6l1 7 3 3H5l3-3 1-7z"]), pinLbl);
 
   const settleBtn = document.createElement("button");
   settleBtn.type = "button";
-  settleBtn.className = "bp-btn-ghost bp-top-act";
+  settleBtn.className = "bp-btn-ghost bp-top-act bp-hide-phone";
   const settleLbl = document.createElement("span");
   settleLbl.textContent = t("menu.settle", "Settle");
   settleBtn.append(makeMiniIcon(["M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z", "M9 12l2 2 4-4"]), settleLbl);
@@ -456,6 +515,13 @@ function mountApp(): void {
 
   const centerEl = document.createElement("main");
   centerEl.className = "bp-center";
+  // narrow layout: the sidebar's foot, which says how the line stands, is in the closed drawer (renderConnStatus)
+  const lineGoneEl = document.createElement("div");
+  lineGoneEl.className = "bp-line-gone";
+  lineGoneEl.setAttribute("role", "status");
+  lineGoneEl.hidden = true;
+  let lineGoneTimer: number | undefined;
+  centerEl.append(lineGoneEl);
 
   const rightAreaEl = document.createElement("div");
   rightAreaEl.className = "bp-right-area bp-hidden";
@@ -486,7 +552,7 @@ function mountApp(): void {
   rightAreaEl.append(resizeHandleEl, rightTopEl);
 
   const railEl = document.createElement("nav");
-  railEl.className = "bp-rail";
+  railEl.className = "bp-rail bp-rail-wait"; // until the first thread names its buttons
   railEl.setAttribute("aria-label", "Viewer rail");
   railEl.setAttribute("data-testid", "viewer-rail");
 
@@ -496,8 +562,18 @@ function mountApp(): void {
   const hub = new HubClient();
   hub.words = (english) => english === NOT_FOR_BROWSER ? refusedLine() : folderSilent(english) ?? english;
   let sections: SidebarSection[] | null = null;
-  const notifySound = new NotifySoundPlayer();
+  const alertCoord = new AlertCoordinator();
+  const notifySound = new NotifySoundPlayer(alertCoord);
   notifySound.installUnlockListeners();
+  /** One notification of the browser's, from one of its tabs. The sound is settled apart (NotifySoundPlayer): another tab may be the one that can play. */
+  function popUp(f: Record<string, unknown>): void {
+    alertCoord.run(alertClaimKey(f), () => { webNotifier.onNotify(f); });
+  }
+  function clearPopUp(f: Record<string, unknown>): void {
+    if (f.all === true) alertCoord.cancelAll();
+    for (const k of [f.key, ...(Array.isArray(f.keys) ? f.keys : [])]) if (typeof k === "string") alertCoord.cancel(k);
+    webNotifier.onClearFrame(f);
+  }
   async function navigateNotifyTarget(target: WebNotifyTarget): Promise<void> {
     if (!target.account && !target.settings) {
       settings.close();
@@ -633,9 +709,31 @@ function mountApp(): void {
     return threads.find((x) => x.id === id)?.title?.trim() || "";
   }
   const projectHostThread = new Map<string, string>();
-  const hostPaneState = new Map<string, { primary: string; secondary: string }>();
+  // Each open pane shares its destination with its thread's saved state.
+  const hostPaneState = new Map<string, { primary: PaneDestination; secondary?: PaneDestination }>();
+  let primaryDestination: PaneDestination | undefined;
+  let secondaryDestination: PaneDestination | undefined;
   const draftStore = new DraftStore<PendingAttachment>();
   const askWords = new AskWords(draftStore);
+  const pictures = new DraftPictures(window.indexedDB);
+  const attachedTo = (thread: string) => thread === selectedThreadId ? composer.getAttachments() : draftStore.getAttachments(thread);
+  /** The pictures and files a draft had when the page was closed, if its text still has all their marks and nothing else is attached. */
+  async function bringPictures(thread: string): Promise<void> {
+    const kept = await pictures.read(thread);
+    if (!kept.length) return;
+    const here = thread === selectedThreadId, count = kept.filter((k) => k.key).length;
+    const marks = new Set(imageTokens(here ? composer.getDraft() : draftStore.get(thread), count).map(({ n }) => n));
+    if (marks.size === count && !attachedTo(thread).length) {
+      const list = kept.map(({ name, mime, blob, key }): PendingAttachment => ({
+        name, mime, key, bytes: blob.size, data: "", previewUrl: mime === "application/pdf" ? "" : URL.createObjectURL(blob),
+        ...(key ? { blob, ready: Promise.resolve() } : { file: new File([blob], name, { type: mime }) }),
+      }));
+      if (here) composer.setAttachments(list);
+      else draftStore.setAttachments(thread, list);
+      for (const a of list) sendUp(thread, a);
+    }
+    void pictures.keep(thread, attachedTo(thread));
+  }
   /** Words typed at a question that was closed without them go into the message field when it is empty. */
   function wordsBack(entries: readonly EntryItem[]): void {
     for (const { ask } of entries) {
@@ -665,6 +763,7 @@ function mountApp(): void {
     onNewThread: (projectId) => { void createThread(projectId); },
     onOpenThread: (id) => { void openThread(id); },
     onOpenViewer: (kind) => { void openRailAction(kind, false); },
+    onMove: project => addProject.open({ project }),
     onRetry: (projectId) => { void openProjectHome(projectId); },
   });
 
@@ -703,16 +802,17 @@ function mountApp(): void {
   }
 
   let selectedSwarmId = "";
-  const swarmView = new SwarmView(centerEl, {
-    onLoad: async (room, since) => {
-      const res = await hub.rpc("swarm.get", since ? { room, since } : { room });
-      const data = parseSwarmBoard(res);
-      if (selectedSwarmId === room) updateHeader();
-      return data;
-    },
+  const postOnce = new PostOnce();
+  const swarmView = new LazySwarmView(centerEl, {
+    onLoadRaw: (room, since) => hub.rpc("swarm.get", since ? { room, since } : { room }),
+    onLoaded: (room) => { if (selectedSwarmId === room) updateHeader(); },
+    getHubState: () => hub.getState(),
+    onHubState: (fn) => { hub.onState(fn); },
     onPost: async (room, text, attachments) => {
-      await hub.rpc("swarm.post", { room, text, attachments, clientId: makeClientId() });
+      await hub.rpc("swarm.post", { room, text, attachments, clientId: postOnce.start(room, text, attachments, makeClientId) });
+      postOnce.done(room);
     },
+    drafts: draftStore,
     canDeletePosts: () => hub.hasFeature("delete"),
     onDeletePost: async (room, id) => {
       try { await hub.rpc("room.post.delete", postDeleteParams(room, id)); }
@@ -734,6 +834,7 @@ function mountApp(): void {
       void refreshSections();
     },
     onOpenThread: (id) => { void openThread(id); },
+    onOpenLink: (href) => { void handleMessageLink(href); },
     onLoadImage: async (entryId, path) => {
       try {
         const params: Record<string, unknown> = { entry: entryId, path };
@@ -741,7 +842,7 @@ function mountApp(): void {
         const res = await hub.rpc<{ mime?: string; data?: string; blob?: string }>("message.image", params);
         if (res.blob && res.blob.startsWith("/blob/")) return { url: res.blob };
         if (res.mime && res.data) return { mime: res.mime, data: res.data };
-      } catch { /* ignore */ }
+      } catch (e) { if (e instanceof HubRpcError && e.pending) throw new PicturePending(); }
       return null;
     },
   });
@@ -792,10 +893,10 @@ function mountApp(): void {
   function saveHostPaneState(hostId?: string): void {
     const key = hostId || activeViewerThread();
     if (!key) return;
-    if (!activeRailKind && !secondaryRailKind) {
+    if (!primaryDestination) {
       hostPaneState.delete(key);
     } else {
-      hostPaneState.set(key, { primary: activeRailKind, secondary: secondaryRailKind });
+      hostPaneState.set(key, { primary: primaryDestination, secondary: secondaryDestination });
     }
     lookAtBrowser("");
   }
@@ -853,31 +954,31 @@ function mountApp(): void {
       return;
     }
     const saved = hostId ? hostPaneState.get(hostId) : undefined;
-    if (!saved || !saved.primary) {
+    if (!saved) {
       if (activeRailKind || secondaryRailKind) {
         closeSecondaryViewer(false);
         closeViewer(false, false);
       }
       return;
     }
-    openViewer(saved.primary, hostId, undefined, false);
-    if (saved.secondary && saved.secondary !== saved.primary) {
+    openDestination(saved.primary, hostId, false);
+    if (saved.secondary && saved.secondary.rail !== saved.primary.rail) {
       openSecondaryViewer(saved.secondary, hostId, false);
     } else if (secondaryRailKind) {
       closeSecondaryViewer(false);
     }
   }
 
-  function openProjectHome(projectId: string): boolean {
+  function openProjectHome(projectId: string, byPage = false): boolean {
     if (!projectId || !hub.hasFeature("projecthome")) return false;
     closeSwarm();
     voice.cancel();
-    composer.closeModelPicker();
+    if (!byPage) composer.closeModelPicker();
     homeProjectId = projectId;
     const gen = ++homeGen;
     const proj = projectOf(projectId);
     centerEl.classList.add("bp-home-open");
-    sidebarEl.classList.remove("bp-sidebar-open");
+    if (!byPage) sidebarEl.classList.remove("bp-sidebar-open");
     projectHome.show({ id: projectId, title: proj?.title ?? projectId });
     sidebar.setSelectedProject(projectId);
     updateHeader();
@@ -891,10 +992,28 @@ function mountApp(): void {
       })
       .catch((e) => {
         if (gen !== homeGen || homeProjectId !== projectId) return;
-        projectHome.setError(e instanceof Error && e.message ? e.message : t("web.home.error", "Could not load this project."));
+        projectHome.setError(e instanceof Error && e.message ? (e.message === "Project folder is unavailable." ? t("android.hub.err.project.unavailable", e.message) : e.message) : t("web.home.error", "Could not load this project."));
       });
     return true;
   }
+
+  const quickDesign = sidebarDesign({
+    current: () => homeProjectId || selectedSwarmId ? "" : selectedThreadId,
+    generation: () => threadGen,
+    visible: (id, kind) => {
+      const out = popout.state();
+      return out ? out.thread === id && out.kind === kind
+        : activeRailKind === kind && !viewerEl.classList.contains("bp-hidden");
+    },
+    focus: () => { if (popout.state()) popout.focus(); },
+    create: createThread,
+    select: (id, show) => openThread(id, false, null, show),
+    open: (kind, id, files) => {
+      if (popout.state()) popout.setContext(popoutContext(id));
+      else if (files) closeSecondaryViewer(false);
+      openViewer(kind, id, undefined, true, files);
+    },
+  });
 
   const sidebar = new SidebarView(sidebarEl, {
     onSelectThread: (id) => {
@@ -947,6 +1066,13 @@ function mountApp(): void {
       }
       sidebar.setData(projects, threads, bots, rooms);
     },
+    // the list holds plain rooms only (a swarm is a row of its own, `onSelectSwarm`), and the web has no page for one: the press says so, in the thread it leaves open
+    onSelectRoom: (room) => {
+      closeSwarm();
+      closeProjectHome();
+      sidebarEl.classList.remove("bp-sidebar-open");
+      composer.showError(roomHasNoPage(room.name));
+    },
     onDeleteRoom: async (room) => {
       await hub.rpc("room.delete", { room: room.id });
       const res = await hub.rpc<{ bots?: BotItem[]; rooms?: RoomItem[] }>("bots.list", {}).catch(() => null);
@@ -959,17 +1085,9 @@ function mountApp(): void {
       sidebar.setData(projects, threads, bots, rooms);
     },
     onQuickOpenViewer: (projectId, kind) => {
-      const existing = threads.find((th) => th.project === projectId && !th.archived && !th.swarm);
-      const go = async (): Promise<void> => {
-        if (existing) await openThread(existing.id);
-        else await createThread(projectId);
-        if (selectedThreadId) {
-          activeRailKind = kind;
-          rail.setActive(kind);
-          viewerController?.open(kind, selectedThreadId);
-        }
-      };
-      void go();
+      const existing = threads.find(th => th.project === projectId && !th.archived && !th.swarm && th.id === selectedThreadId)
+        ?? threads.find(th => th.project === projectId && !th.archived && !th.swarm);
+      void quickDesign(projectId, existing?.id, kind);
     },
     onThreadAct: (id, action) => { void runThreadAct(id, action); },
     onSnoozeRow: (value) => {
@@ -983,10 +1101,9 @@ function mountApp(): void {
       void refreshSections();
       void focusView.refresh();
     },
-    onToggleProjectFold: (projectKey) => {
-      void hub.rpc("sidebar.act", { action: "project-fold", value: projectKey })
-        .then(() => refreshSections())
-        .catch(() => {});
+    onToggleProjectFold: async (projectKey) => {
+      await hub.rpc("sidebar.act", { action: "project-fold", value: projectKey });
+      return refreshSections(true);
     },
     onFolderAct: (action, value) => {
       void hub.rpc("sidebar.act", { action, value })
@@ -994,6 +1111,7 @@ function mountApp(): void {
         .catch(() => {});
     },
     onSidebarAct: (action, value) => {
+      if (action === "picker-move") { addProject.open({ project: value }); return; }
       void hub.rpc("sidebar.act", { action, value })
         .then(() => refreshSections())
         .catch(() => {});
@@ -1076,8 +1194,14 @@ function mountApp(): void {
       else if (kind === "project") openProjectHome(rawProjectId(id));
       else if (kind === "bot") { const b = bots.find((x) => x.id === id); if (b) void openThread(b.thread); }
     },
-    onAckPush: (id, acked) => { void hub.rpc("push.ack", { id, acked }).catch(() => {}); },
-    onAckAllPush: (threadId) => { void hub.rpc("push.ack_all", { thread: threadId }).catch(() => {}); },
+    onAckPush: (id, acked) => hub.rpc("push.ack", { id, acked }).then(() => undefined).catch((e) => {
+      composer.showError(e instanceof Error && e.message ? e.message : "Could not update notification");
+      throw e;
+    }),
+    onAckAllPush: (threadId) => hub.rpc("push.ack_all", { thread: threadId }).then(() => undefined).catch((e) => {
+      composer.showError(e instanceof Error && e.message ? e.message : "Could not mark notifications read");
+      throw e;
+    }),
     onOpenAccounts: () => { openAccounts(); },
     onOpenBrowser: () => { if (selectedThreadId) openViewer("browser", selectedThreadId); },
     onAnswerAsk: (askId, answer) => {
@@ -1121,10 +1245,13 @@ function mountApp(): void {
         );
         if (res?.stale) {
           chat.showStaleApprovalBanner(res.label_key || "approval.stale");
+          return false;
         }
+        return true;
       } catch (e) {
         const msg = e instanceof Error ? e.message : "Could not save approval";
         composer.showError(msg);
+        return false;
       }
     },
     onOpenPermissions: () => {
@@ -1135,6 +1262,8 @@ function mountApp(): void {
       return p?.title ?? "";
     },
     onBotTaskAction: async (row, actionId) => {
+      const gen = threadGen;
+      const tid = selectedThreadId;
       try {
         const updated = await hub.rpc<import("./bot-tasks").TaskRowView>("bot.tasks.act", {
           realm: "realm" in row && typeof row.realm === "string" && row.realm ? row.realm : "personal",
@@ -1145,6 +1274,7 @@ function mountApp(): void {
         const list = await hub.rpc<{ tasks?: import("./bot-tasks").TaskRowView[] }>("bot.tasks.get", {
           bot_id: row.bot_id,
         });
+        if (gen !== threadGen || selectedThreadId !== tid) return;
         const tasks = list.tasks ?? (updated ? [updated] : []);
         chat.setBotTasks(tasks, preDispatchForTasks(tasks));
       } catch (e) {
@@ -1157,11 +1287,11 @@ function mountApp(): void {
       const gen = threadGen;
       void hub.rpc<{ review?: ReviewBar | null }>("thread.review", { thread: selectedThreadId, on: nextOn })
         .then((r) => { if (gen === threadGen) chat.setReview(r.review ?? null); })
-        .catch(() => {});
+        .catch(sayFailed(selectedThreadId));
     },
     onUnansweredAction: (action, value) => {
       if (!selectedThreadId) return;
-      void hub.rpc("thread.act", { thread: selectedThreadId, action, value }).catch(() => {});
+      void hub.rpc("thread.act", { thread: selectedThreadId, action, value }).catch(sayFailed(selectedThreadId));
     },
     // feature `delete`: the hub deletes and pushes `entry.removed` (the row goes then); a refusal is its sentence
     canDeleteEntries: () => hub.hasFeature("delete"),
@@ -1175,7 +1305,7 @@ function mountApp(): void {
     onReplyEntry: (entry) => {
       // feature `reply`: the hub keeps the desktop's <in_reply_to> block (docs/PHONE-DATA.md); an older hub: the first line quoted in the draft
       if (!hub.hasFeature("reply")) {
-        const firstLine = (entry.text || "").split("\n")[0]?.slice(0, 100) ?? "";
+        const firstLine = safeSlice((entry.text || "").split("\n")[0] ?? "", 100);
         if (firstLine) composer.prependDraft(`> ${firstLine}\n`);
         return;
       }
@@ -1184,8 +1314,14 @@ function mountApp(): void {
     },
     onRetryLocal: (cid) => {
       const m = outgoing.get(cid);
-      if (m) { void sendAgain(sending, m).then(() => flushOutbox()); return; }
+      if (m) {
+        outgoingGuards.set(m, permissionMode.captureSendGuard(m.thread));
+        void sendAgain(sending, m).then(() => flushOutbox());
+        return;
+      }
+      const queued = outbox.all().find((x) => x.clientId === cid);
       if (outbox.retry(cid)) {
+        if (queued) sendGuards.set(cid, permissionMode.captureSendGuard(queued.thread));
         syncOutboxBubbles(selectedThreadId);
         void flushOutbox();
       }
@@ -1224,7 +1360,7 @@ function mountApp(): void {
         const res = await hub.rpc<{ mime?: string; data?: string; blob?: string }>("message.image", params);
         if (res.blob && res.blob.startsWith("/blob/")) return { url: res.blob };
         if (res.mime && res.data) return { mime: res.mime, data: res.data };
-      } catch { /* ignore */ }
+      } catch (e) { if (e instanceof HubRpcError && e.pending) throw new PicturePending(); }
       return null;
     },
   });
@@ -1302,10 +1438,13 @@ function mountApp(): void {
     } catch { /* keep current cards */ }
   }
 
+  const queueGate = new QueueRefreshGate();
   async function refreshQueue(thread: string): Promise<void> {
     if (!thread || !hub.hasFeature("queue")) return;
+    const seq = queueGate.next(thread);
     try {
       const raw = await hub.rpc("thread.queue", { thread }) as { rows?: Array<{ msg?: string; delivery?: DeliveryView | null }> };
+      if (!queueGate.current(thread, seq)) return;
       const q = parseQueue(raw);
       if (thread === selectedThreadId) {
         queueStrip.set(thread, q);
@@ -1319,14 +1458,38 @@ function mountApp(): void {
   }
   const queueStrip = new QueueStrip(centerEl, async (thread, b) => {
     try {
-      const text = queueEditText(b, await hub.rpc("queue.act", queueActParams(thread, b)));
-      if (text && thread === selectedThreadId) composer.setDraft(draftWithEdit(composer.getDraft(), text));
+      const text = await pressQueue(b, () => hub.rpc("queue.act", queueActParams(thread, b)), isTransientSendError, async () => {
+        await new Promise((ok) => window.setTimeout(ok, 1_000)); // the page does not know yet that the line is gone
+        await online(new AbortController().signal);
+        return hub.rpc("thread.queue", { thread });
+      });
+      if (text) restoreQueueEdit(thread, text, selectedThreadId, composer, draftStore);
     } finally {
       await refreshQueue(thread);
     }
   });
 
   let voice: VoiceController;
+  const permissionMode = new PermissionModeController(typeof window !== "undefined" ? window.localStorage : null);
+  const sendGuards = new Map<string, number>();
+  const outgoingGuards = new WeakMap<OutgoingMessage, number>();
+  let mirrorRefreshTimer: number | null = null;
+  function clearMirrorRefreshTimer(): void {
+    if (mirrorRefreshTimer !== null) {
+      window.clearTimeout(mirrorRefreshTimer);
+      mirrorRefreshTimer = null;
+    }
+  }
+  function scheduleMirrorRefresh(tid: string): void {
+    clearMirrorRefreshTimer();
+    if (!permissionMode.hasPendingMirror(tid)) return;
+    mirrorRefreshTimer = window.setTimeout(() => {
+      mirrorRefreshTimer = null;
+      if (selectedThreadId === tid && composer.isModelPickerOpen()) {
+        composer.refreshModelPicker();
+      }
+    }, MIRROR_PENDING_TTL_MS + 50);
+  }
   const composer = new ComposerView(centerEl, {
     onSend: (text, attachments, videos) => {
       if (selectedThreadId) draftStore.clear(selectedThreadId);
@@ -1335,17 +1498,24 @@ function mountApp(): void {
     onPicture: (a, here) => {
       if (!here) { dropPicture(a); return; }
       const thread = selectedThreadId;
-      if (thread) void a.ready?.then(() => { if (!takenOut.has(a)) sendUp(thread, a); });
+      if (thread) void a.ready?.then(() => {
+        if (takenOut.has(a)) return;
+        sendUp(thread, a);
+        void pictures.keep(thread, attachedTo(thread));
+      });
     },
-    onRunCommand: (text) => {
+    onAttachments: (all) => { if (selectedThreadId) void pictures.keep(selectedThreadId, all); },
+    onRunCommand: (text, attachments, videos) => {
       if (selectedThreadId) draftStore.clear(selectedThreadId);
-      void runSlashCommand(text);
+      void runSlashCommand(text, attachments, videos);
     },
+    commandTakesFiles: (word) => word === "/spawn" && hub.hasFeature("spawnAttachments"),
     onDraftChange: (text) => {
       if (selectedThreadId) draftStore.set(selectedThreadId, text);
     },
+    filesStay: () => selectedThreadId.includes("~"),
     onInterrupt: () => {
-      if (selectedThreadId) void hub.rpc("turn.interrupt", { thread: selectedThreadId }).catch(() => {});
+      stopTurn(selectedThreadId);
     },
     onComplete: (text, caret) => hub.rpc<Completion>("composer.complete", {text, caret, thread: selectedThreadId}),
     onQueryMentions: async (q, kind, before) => {
@@ -1393,6 +1563,8 @@ function mountApp(): void {
       if (!selectedThreadId) return null;
       return hub.rpc("thread.picker", { thread: selectedThreadId });
     },
+    reconcilePickerSnapshot: (snap) =>
+      selectedThreadId ? permissionMode.reconcilePickerSnapshot(selectedThreadId, snap) : snap,
     onSelectModel: async (provider, model) => {
       if (!selectedThreadId) return;
       const gen = threadGen;
@@ -1435,6 +1607,34 @@ function mountApp(): void {
           composer.showError(e instanceof Error ? e.message : "Could not set effort");
         }
       }
+    },
+    onSelectPermission: async (runtime) => {
+      if (!selectedThreadId) return;
+      const gen = threadGen;
+      const tid = selectedThreadId;
+      const prevRuntime = threads.find((x) => x.id === tid)?.runtime;
+      await permissionMode.select<ThreadItem>({
+        threadId: tid,
+        runtime,
+        previousRuntime: prevRuntime,
+        rpc: (params) => hub.rpc<{ thread?: ThreadItem }>("thread.pick", params),
+        isCurrent: () => gen === threadGen && selectedThreadId === tid,
+        onApplied: (thread, applied) => {
+          if (thread) {
+            const idx = threads.findIndex((x) => x.id === thread.id);
+            if (idx >= 0) threads[idx] = thread;
+            else threads.unshift(thread);
+            sidebar.setData(projects, threads, bots, rooms);
+            chat.updateThreadMeta(thread);
+            updateHeader();
+          }
+          composer.syncPickerRuntime(applied);
+          scheduleMirrorRefresh(tid);
+        },
+        onError: (e) => {
+          composer.showError(e instanceof Error ? e.message : "Could not set permissions");
+        },
+      });
     },
     onToggleFavorite: async (provider, model, on) => {
       const res = await hub.rpc<{ favorites?: string[] }>("models.favorite", { provider, model, on });
@@ -1486,7 +1686,7 @@ function mountApp(): void {
     getThreadId: () => selectedThreadId,
     getDraft: () => composer.getDraft(),
     getCaret: () => composer.getCaret(),
-    setDraft: (text) => composer.setDraft(text),
+    setDraft: (text, caret) => composer.dictate(text, caret),
     setRecording: (active) => composer.setVoiceRecording(active),
     setLevel: (level) => composer.setVoiceLevel(level),
     showError: (msg) => composer.showError(msg),
@@ -1568,7 +1768,7 @@ function mountApp(): void {
     if (viewerWidthPx !== null && !viewerFullscreen) applyViewerWidth();
   });
 
-  const mgmt = new MgmtStrip(rightTopEl, rightAreaEl, {
+  const mgmt = new LazyMgmtStrip(rightTopEl, rightAreaEl, {
     hub,
     getThreadId: () => selectedThreadId,
     getThreadGen: () => threadGen,
@@ -1595,16 +1795,23 @@ function mountApp(): void {
       const draws = (kind: string): boolean => kind === "board" || kind === "split" || (sheet && kind === "schematic");
       if (!draws(activeRailKind) && !draws(secondaryRailKind)) openViewer("board");
     },
-    onInsertDraft: (text) => {
-      const body = text.trim();
-      if (!body) return;
-      const cur = composer.getDraft();
-      const prefix = !cur || cur.endsWith("\n\n") ? "" : cur.endsWith("\n") ? "\n" : "\n\n";
-      composer.setDraft(`${cur}${prefix}${body}\n\n`);
-      composer.focus();
-    },
+    onInsertDraft: (text) => { putInDraft(text); composer.focus(); },
     onOpenChange: () => syncRightArea(),
   });
+
+  function putInDraft(text: string): void {
+    const body = text.trim();
+    if (!body) return;
+    const cur = composer.getDraft();
+    const prefix = !cur || cur.endsWith("\n\n") ? "" : cur.endsWith("\n") ? "\n" : "\n\n";
+    composer.setDraft(`${cur}${prefix}${body}\n\n`);
+  }
+  /** A picture of a viewer with its words: a message like one the composer sends. */
+  async function sendViewPicture(text: string, png: Blob): Promise<void> {
+    if (!selectedThreadId || activeViewerThread() !== selectedThreadId) throw new Error(t("gpui.redline.error", "Could not send the markup"));
+    if (!hub.hasFeature("images")) throw new Error(t("gpui.redline.error", "Could not send the markup"));
+    await sendMessage(text, [{ name: "markup.png", mime: "image/png", bytes: png.size, data: "", previewUrl: URL.createObjectURL(png), key: pictureKey(), blob: png, ready: Promise.resolve() }]);
+  }
 
   function renameThread(th: ThreadItem): void {
     const next = window.prompt("Rename thread", th.title || "");
@@ -1629,12 +1836,13 @@ function mountApp(): void {
         openProjectHome(act.id);
         break;
       case "thread":
-        void openThread(act.id);
+        if (act.msg) void openThreadAt(act.id, act.msg);
+        else void openThread(act.id);
         break;
       case "rail":
         if (!selectedThreadId && act.id !== "terminal") break;
         if (act.id === "simulate") simulate();
-        else if (activeRailKind === act.id) closeViewer();
+        else if (railShows(viewerController, activeRailKind, act.id)) closeViewer();
         else openViewer(act.id);
         break;
       case "thread-act":
@@ -1742,8 +1950,16 @@ function mountApp(): void {
   new ResizeObserver(placeCreate).observe(sidebarEl);
   refreshCreate();
   window.addEventListener("bp-keybinds-changed", refreshCreate);
-  const addProject = new AddProjectDialog(root, {
+  const addProject = new LazyAddProjectDialog(root, {
     hub,
+    onMoved: (project, warning) => {
+      void refreshSections();
+      void focusView.refresh();
+      if (homeProjectId === project) {
+        openProjectHome(project, true);
+        projectHome.showWarning(warning);
+      } else if (warning) window.alert(warning);
+    },
     onProjectAdded: (project) => {
       // as a phone does after project.add (no starter thread from the hub): its first thread, opened
       void refreshSections();
@@ -1805,21 +2021,21 @@ function mountApp(): void {
         }
       }
       if (asSplit && activeRailKind) {
-        if (secondaryRailKind === id) closeSecondaryViewer(true);
-        else if (activeRailKind !== id) openSecondaryViewer(id, hostId, true);
+        if (railShows(secondaryViewerController, secondaryRailKind, id)) closeSecondaryViewer(true);
+        else if (activeRailKind !== id) openSecondaryViewer(new PaneDestination(id), hostId, true);
         return;
       }
-      if (activeRailKind === id) closeViewer(true, true);
+      if (railShows(viewerController, activeRailKind, id)) closeViewer(true, true);
       else openViewer(id, hostId, undefined, true);
       return;
     }
     if (!selectedThreadId) return;
     if (asSplit && activeRailKind) {
-      if (secondaryRailKind === id) closeSecondaryViewer(true);
-      else if (activeRailKind !== id) openSecondaryViewer(id, selectedThreadId, true);
+      if (railShows(secondaryViewerController, secondaryRailKind, id)) closeSecondaryViewer(true);
+      else if (activeRailKind !== id) openSecondaryViewer(new PaneDestination(id), selectedThreadId, true);
       return;
     }
-    if (activeRailKind === id) closeViewer(true, true);
+    if (railShows(viewerController, activeRailKind, id)) closeViewer(true, true);
     else openViewer(id, selectedThreadId, undefined, true);
   }
 
@@ -1834,7 +2050,7 @@ function mountApp(): void {
   let presenceInfo: PresenceInfo | null = null;
   let noProvider: NoProviderNotice | null = null;
   async function openMachineTerminal(link: string,name: string) {
-    const url = new URL("/assets/terminal.js", window.location.origin).href;
+    const url = assetUrl("terminal.js");
     const mod: typeof import("./viewers/terminal") = await import(url);
     mod.openMachineTerminal(hub,link,name);
   }
@@ -1849,7 +2065,7 @@ function mountApp(): void {
   });
 
   connectKeys((method,params)=>hub.rpc(method,{...params}));
-  const settings = new SettingsModal(root, {
+  const settings = new LazySettingsModal(root, {
     onGetCats: () => ({ bots, first: (bots.find((b) => b.thread === selectedThreadId) ?? bots.find((b) => b.uber))?.id ?? null }),
     onGetRig: async (look, color, mood) => (await hub.rpc<{ parts?: import("./cat-lounge").RigPart[] }>("cat.rig", { look, color, mood })).parts ?? [],
     onGetApprovalGrants: async () => {
@@ -1908,8 +2124,13 @@ function mountApp(): void {
     onSetLocalePref: (next) => {
       localePref = next;
       try {
-        if (next === "auto") localStorage.removeItem("bp.locale");
-        else localStorage.setItem("bp.locale", next);
+        if (next === "auto") {
+          localStorage.removeItem("bp.locale");
+          document.cookie = "bp_locale=; Path=/; SameSite=Lax; Max-Age=0";
+        } else {
+          localStorage.setItem("bp.locale", next);
+          document.cookie = `bp_locale=${next}; Path=/; SameSite=Lax; Max-Age=31536000`;
+        }
       } catch { /* ignore */ }
       applyEffectiveLocale();
     },
@@ -1952,14 +2173,39 @@ function mountApp(): void {
     onFleetUpdateStart: async (machines, providers, retryFailed) => hub.rpc("fleet.update.start", { ...(machines ? { machines } : {}), ...(providers ? { providers } : {}), ...(retryFailed ? { retryFailed: true } : {}) }),
     onFleetUpdateCancel: async () => hub.rpc("fleet.update.cancel", {}),
     onFleetUpdateSettings: async (patch) => hub.rpc("fleet.update.settings", patch),
-    onOpenChange: () => { sendDeskLook(); },
-    onLogout: () => signOut(() => {
+    onOpenChange: (open) => {
+      if (!open) composer.invalidateModelPicker();
+      sendDeskLook();
+    },
+    onLogout: () => signOut(async () => {
+      await pictures.forget(); // the computer may be somebody else's
       sidebarSaver.stop();
       try { clearSidebarCache(window.localStorage); } catch { /* ignore */ }
+      clearMirrorRefreshTimer();
+      sendGuards.clear();
+      permissionMode.clearRemembered();
       hub.disconnect();
       window.location.replace("/");
     }),
-  });
+  }, hub);
+  const viewerPrefetchGate = new ViewerPrefetchGate((run) => {
+    requestAnimationFrame(() => {
+      const ric = (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number }).requestIdleCallback;
+      if (ric) ric(run, { timeout: 2000 });
+      else window.setTimeout(run, 250);
+    });
+  }, () => prefetchViewerPane());
+  let prefetched = false;
+  function scheduleIdlePrefetch(): void {
+    if (prefetched) return;
+    prefetched = true;
+    const run = () => { settings.prefetch(); mgmt.prefetch(); swarmView.prefetch(); addProject.prefetch(); composer.prefetchUsage(); viewerPrefetchGate.markBasePrefetched(); };
+    requestAnimationFrame(() => {
+      const ric = (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number }).requestIdleCallback;
+      if (ric) ric(run, { timeout: 1500 });
+      else window.setTimeout(run, 200);
+    });
+  }
   const onboardResumeEl = document.createElement("button");
   onboardResumeEl.type = "button";
   onboardResumeEl.className = "bp-ob-resume-banner bp-hidden";
@@ -1968,11 +2214,19 @@ function mountApp(): void {
   sidebarEl.prepend(onboardResumeEl);
 
   let onboardAccountsPanel: AccountsPanel | null = null;
-  const onboard = new OnboardOverlay({
+  let onboardAccountsGen = 0;
+  let onboardAccountsOf = "";
+  /** the press that waits for the accounts chunk */
+  let onboardSignIn = false;
+  const onboard = new LazyOnboardOverlay({
     rpc: (method, params) => hub.rpc(method, params),
+    onOpen: () => { settings.prefetch(); },
     onClose: (land) => {
+      onboardAccountsGen++;
       onboardAccountsPanel?.dispose();
       onboardAccountsPanel = null;
+      onboardAccountsOf = "";
+      onboardSignIn = false;
       sendDeskLook();
       void loadLists().then(() => {
         if (!land) return;
@@ -1993,23 +2247,38 @@ function mountApp(): void {
         onboardResumeEl.classList.add("bp-hidden");
       }
     },
-    mountConnectPanel: (host) => {
+    mountConnectPanel: (host, provider, pressed) => {
+      // setup draws itself again after every check: the box, its sign-in and what is typed in it stay
+      if (onboardAccountsPanel && onboardAccountsOf === provider) {
+        host.replaceChildren(onboardAccountsPanel.root);
+        if (pressed) void onboardAccountsPanel.begin(provider);
+        return;
+      }
+      if (pressed) onboardSignIn = true;
+      if (onboardAccountsOf !== provider) { onboardAccountsOf = provider; onboardSignIn = !!pressed; }
+      const gen = ++onboardAccountsGen;
       onboardAccountsPanel?.dispose();
-      onboardAccountsPanel = new AccountsPanel({
-        page: () => hub.rpc("accounts.page", {}),
-        view: (profile) => hub.rpc("account.view", { profile }),
-        act: async (params) => {
-          const res = await hub.rpc("account.act", params);
-          if (onboard.isOpen()) void hub.rpc("onboard.check", {}).catch(() => {});
-          return res;
+      onboardAccountsPanel = null;
+      settings.mountAccountsPanel(
+        host,
+        {
+          page: () => hub.rpc("accounts.page", {}),
+          view: (profile) => hub.rpc("account.view", { profile }),
+          act: async (params) => {
+            const res = await hub.rpc("account.act", params);
+            onboard.recheck();
+            return res;
+          },
+          hubName: () => hostDisplayName,
         },
-        hubName: () => hostDisplayName,
-      });
-      host.append(onboardAccountsPanel.root);
-      void onboardAccountsPanel.load();
+        () => gen === onboardAccountsGen && onboard.isOpen(),
+        (panel) => {
+          onboardAccountsPanel = panel;
+          if (onboardSignIn) { onboardSignIn = false; void panel.begin(provider); }
+        },
+      );
     },
-  });
-  (window as unknown as Record<string, unknown>).__bpRenderOnboard = renderOnboardTour;
+  }, () => hub.getState() === "connected");
   const deskPresence = new DeskPresenceTracker();
 
   function activeViewedThread(): string {
@@ -2035,7 +2304,42 @@ function mountApp(): void {
     void hub.rpc("desk.look", { ...payload }).catch(() => {});
   }
 
-  document.addEventListener("visibilitychange", () => sendDeskLook());
+  const hiddenDefer = new HiddenDefer(() => typeof document !== "undefined" && document.hidden, {
+    onHiddenSections: () => { void refreshSections(); },
+  });
+  function refreshQueueOnPush(thread: string): void {
+    if (hiddenDefer.defer("queue")) return;
+    void refreshQueue(thread);
+  }
+  function refreshBots(): void {
+    void hub.rpc<{ bots?: BotItem[]; rooms?: RoomItem[] }>("bots.list", {}).then((res) => {
+      bots = res.bots ?? [];
+      rooms = res.rooms ?? [];
+      sidebar.setData(projects, threads, bots, rooms);
+    }).catch(() => undefined);
+  }
+  document.addEventListener("visibilitychange", () => {
+    sendDeskLook();
+    if (document.hidden) return;
+    const stale = hiddenDefer.flush();
+    for (const kind of stale) {
+      if (kind === "sections") {
+        notifySound.rebase();
+        void refreshSections();
+        focusView.refreshSoon();
+        if (m7LiveEl.childElementCount > 0 && Date.now() - m7AskedAt >= M7_AGAIN_MS) void refreshM7Live();
+      } else if (kind === "rail") {
+        const target = currentRailTarget();
+        if (target) void refreshRail(target, threadGen);
+      } else if (kind === "queue") {
+        if (selectedThreadId) void refreshQueue(selectedThreadId);
+      } else if (kind === "sandbox") {
+        if (selectedThreadId) sandboxBadge.soon(0);
+      } else if (kind === "bots") {
+        refreshBots();
+      }
+    }
+  });
   window.addEventListener("focus", () => sendDeskLook());
   window.addEventListener("blur", () => sendDeskLook());
   window.addEventListener("keydown", () => noteDeskInteraction(), { passive: true });
@@ -2050,6 +2354,14 @@ function mountApp(): void {
   }
   function openAccounts(): void {
     void settings.openToAccounts();
+  }
+  /** Stop. The agent goes on when that did not reach the hub, so it is said. */
+  function stopTurn(thread: string): void {
+    if (thread) void hub.rpc("turn.interrupt", { thread }).catch(sayFailed(thread));
+  }
+  /** What was pressed in `thread` did not get through: said while that thread is open. */
+  function sayFailed(thread: string): (e: unknown) => void {
+    return (e) => { if (thread === selectedThreadId) showSendError(e, "Not connected to hub"); };
   }
   function showSendError(err: unknown, fallback: string): void {
     const rawMsg = err instanceof Error ? err.message : fallback;
@@ -2132,6 +2444,15 @@ function mountApp(): void {
         },
       },
     ];
+    const me = bots.find((b) => b.thread === th.id && b.mode);
+    if (me) {
+      const mode = me.mode === "worker" ? "coordinator" : "worker";
+      items.unshift({
+        label: mode === "worker" ? t("bots.mode.do.chat", "Do long work in this chat") : t("bots.mode.do.own", "Do long work in its own threads"),
+        testId: "bot-mode",
+        run: () => { void hub.rpc("bot.mode", { bot: me.id, mode }).then(() => { me.mode = mode; }).catch(sayFailed(th.id)); },
+      });
+    }
     if (hub.hasFeature("threadContext")) items.unshift({ label: t("thread.context.title", "Context & Prompt"), run: () => threadContext.open(th.id) });
     const frag = document.createDocumentFragment();
     for (const it of items) {
@@ -2165,15 +2486,19 @@ function mountApp(): void {
     closeBtn.type = "button";
     closeBtn.className = "icon";
     closeBtn.textContent = "×";
-    closeBtn.addEventListener("click", () => backdrop.remove());
+    closeBtn.setAttribute("aria-label", t("common.close", "Close"));
+    let releaseTrap: (() => void) | null = null;
+    const closeModal = () => { releaseTrap?.(); releaseTrap = null; backdrop.remove(); };
+    closeBtn.addEventListener("click", closeModal);
     head.append(h2, closeBtn);
     const bodyEl = document.createElement("div");
     bodyEl.className = "bp-modal-body";
     bodyEl.textContent = "Loading…";
     modal.append(head, bodyEl);
     backdrop.appendChild(modal);
-    backdrop.addEventListener("click", (e) => { if (e.target === backdrop) backdrop.remove(); });
+    closeOutside(backdrop, closeModal);
     root?.appendChild(backdrop);
+    releaseTrap = trapDialog(modal, { onEscape: closeModal, label: h2.textContent || "" });
 
     try {
       const res = await hub.rpc<{ project?: string; projects?: Array<{ id: string; title?: string; name?: string }> }>("improvements.projects", {});
@@ -2195,7 +2520,7 @@ function mountApp(): void {
         btn.textContent = p.id === res.project ? "Active" : "Select";
         btn.addEventListener("click", () => {
           void hub.rpc("improvements.project", { project: p.id })
-            .then(() => backdrop.remove())
+            .then(closeModal)
             .catch(() => {});
         });
         row.append(info, btn);
@@ -2223,7 +2548,10 @@ function mountApp(): void {
     closeBtn.type = "button";
     closeBtn.className = "icon";
     closeBtn.textContent = "×";
-    closeBtn.addEventListener("click", () => backdrop.remove());
+    closeBtn.setAttribute("aria-label", t("common.close", "Close"));
+    let releaseTrap: (() => void) | null = null;
+    const closeModal = () => { releaseTrap?.(); releaseTrap = null; backdrop.remove(); };
+    closeBtn.addEventListener("click", closeModal);
     head.append(h2, closeBtn);
     const bodyEl = document.createElement("div");
     bodyEl.className = "bp-modal-body";
@@ -2254,7 +2582,7 @@ function mountApp(): void {
             updateHeader();
             void refreshSections();
       void focusView.refresh();
-            backdrop.remove();
+            closeModal();
           })
           .catch((e) => { err.textContent = e instanceof Error ? e.message : "Could not move the chat"; });
       });
@@ -2263,8 +2591,9 @@ function mountApp(): void {
     bodyEl.appendChild(err);
     modal.append(head, bodyEl);
     backdrop.appendChild(modal);
-    backdrop.addEventListener("click", (e) => { if (e.target === backdrop) backdrop.remove(); });
+    closeOutside(backdrop, closeModal);
     root?.appendChild(backdrop);
+    releaseTrap = trapDialog(modal, { onEscape: closeModal, label: h2.textContent || "" });
   }
 
   /** Move to machine…: move or continue a thread on another paired machine (`thread.move_machine`). */
@@ -2286,7 +2615,10 @@ function mountApp(): void {
     closeBtn.type = "button";
     closeBtn.className = "bp-modal-close";
     closeBtn.textContent = "×";
-    closeBtn.addEventListener("click", () => backdrop.remove());
+    closeBtn.setAttribute("aria-label", t("common.close", "Close"));
+    let releaseTrap: (() => void) | null = null;
+    const closeModal = () => { releaseTrap?.(); releaseTrap = null; backdrop.remove(); };
+    closeBtn.addEventListener("click", closeModal);
     head.append(h2, closeBtn);
 
     const bodyEl = document.createElement("div");
@@ -2323,7 +2655,7 @@ function mountApp(): void {
           queue_if_away: true,
         })
           .then((res) => {
-            backdrop.remove();
+            closeModal();
             void refreshSections();
       void focusView.refresh();
             if (res.state === "moved" && res.thread) {
@@ -2341,8 +2673,9 @@ function mountApp(): void {
     bodyEl.appendChild(err);
     modal.append(head, bodyEl);
     backdrop.appendChild(modal);
-    backdrop.addEventListener("click", (e) => { if (e.target === backdrop) backdrop.remove(); });
+    closeOutside(backdrop, closeModal);
     root?.appendChild(backdrop);
+    releaseTrap = trapDialog(modal, { onEscape: closeModal, label: h2.textContent || "" });
   }
 
   focusBtn.addEventListener("click", () => { void focusView.open(); });
@@ -2353,6 +2686,16 @@ function mountApp(): void {
     sidebarEl.classList.toggle("bp-sidebar-open");
     sidebarEl.classList.toggle("bp-sidebar-collapsed");
   });
+  // the dimmed chat beside an open drawer is the drawer's own ::after: a press there closes the drawer and reaches nothing under it
+  const onDim = (e: MouseEvent) => e.target === sidebarEl && e.clientX >= sidebarEl.getBoundingClientRect().right;
+  let dimPress = false;
+  sidebarEl.addEventListener("pointerdown", (e) => { dimPress = onDim(e); });
+  sidebarEl.addEventListener("click", (e) => { if (dimPress && onDim(e)) sidebarEl.classList.remove("bp-sidebar-open"); });
+
+  /** The bot whose own thread `th` is, when the bots are known. */
+  function botCrumb(th: ThreadItem | null | undefined): BotItem | undefined {
+    return th?.bot ? bots.find((b) => b.id === th.bot) : undefined;
+  }
 
   function updateHeader(): void {
     // a project's home or swarm board is on show: the bar names it and offers nothing of a thread
@@ -2374,10 +2717,16 @@ function mountApp(): void {
       projects,
       hasProjectHome: hub.hasFeature("projecthome"),
     });
-    projCrumb.textContent = chat ? t("chats.title", "Chats") : (proj?.title ?? "");
-    projCrumb.classList.toggle("bp-hidden", !proj && !chat);
-    projCrumb.classList.toggle("is-clickable", Boolean(projCrumbTargetId));
-    projCrumb.disabled = !projCrumbTargetId;
+    // a bot's own thread: the bot, by name, where a project would be; a press opens it
+    const owner = homeProjectId || selectedSwarmId ? undefined : botCrumb(th);
+    projCrumb.textContent = owner ? owner.name : chat ? t("chats.title", "Chats") : (proj?.title ?? "");
+    projCrumb.classList.toggle("bp-hidden", !proj && !chat && !owner);
+    projCrumb.classList.toggle("is-clickable", Boolean(projCrumbTargetId || owner));
+    // on a phone's width a project's name gives way; the bot a thread belongs to stays
+    for (const e of [projCrumb, sep2]) e.classList.toggle("bp-hide-phone", !owner);
+    // and a bot's chat keeps its menu, which has the bot's long-work mode
+    topActs.classList.toggle("bp-hide-phone", !bots.some((b) => b.mode && b.thread === th?.id));
+    projCrumb.disabled = !projCrumbTargetId && !owner;
     if (projCrumbTargetId) {
       const tip = t("web.home.open", "Open project home");
       projCrumb.title = tip;
@@ -2389,7 +2738,7 @@ function mountApp(): void {
     placeCrumb.textContent = th?.mark?.label ? `· ${th.mark.label}` : "";
     placeCrumb.title = th?.mark?.name ?? "";
     placeCrumb.classList.toggle("bp-hidden", !th?.mark?.label);
-    sep1.classList.toggle("bp-hidden", !proj && !chat);
+    sep1.classList.toggle("bp-hidden", !proj && !chat && !owner);
     sep2.classList.toggle("bp-hidden", !th && !selectedSwarmId);
     threadCrumb.textContent = selectedSwarmId
       ? (sw?.name || selectedSwarmId)
@@ -2439,6 +2788,7 @@ function mountApp(): void {
   function closeSecondaryViewer(persist = true): void {
     if (!secondaryRailKind) return;
     secondaryRailKind = "";
+    secondaryDestination = undefined;
     secondaryViewerEl.classList.add("bp-hidden");
     splitDividerEl.classList.add("bp-hidden");
     secondaryViewerController?.close();
@@ -2450,15 +2800,16 @@ function mountApp(): void {
   function closeViewer(notifyHub = true, persist = true): void {
     railGen++;
     if (secondaryRailKind) {
-      const promoted = secondaryRailKind;
+      const promoted = secondaryDestination ?? new PaneDestination(secondaryRailKind);
       const hostId = activeViewerThread();
       closeSecondaryViewer(false);
       if (hostId) {
-        openViewer(promoted, hostId, undefined, persist);
+        openDestination(promoted, hostId, persist);
         return;
       }
     }
     activeRailKind = "";
+    primaryDestination = undefined;
     viewerFullscreen = false;
     rail.setActive("", "");
     viewerEl.classList.add("bp-hidden");
@@ -2469,6 +2820,18 @@ function mountApp(): void {
     if (notifyHub && targetThread && hub.getState() === "connected") {
       void hub.rpc("viewer.watch", { thread: targetThread, kind: "" }).catch(() => {});
     }
+  }
+
+  /** A web or mail address an agent opened. A browser lets a page open one by itself only when the person allows its pop-ups; else the link shows at the foot of the page for half a minute. */
+  function openAgentLink(url: string): void {
+    if (!/^(https?:\/\/|mailto:)/i.test(url)) return;
+    document.querySelector(".bp-agent-link")?.remove();
+    const opened = window.open(url, "_blank");
+    if (opened) { opened.opener = null; return; }
+    const a = outsideLink(document.body, url, url);
+    a.classList.add("bp-agent-link");
+    a.addEventListener("click", () => a.remove());
+    setTimeout(() => a.remove(), 30_000);
   }
 
   function triggerRouteOpen(url: string, downloadName?: string): void {
@@ -2502,6 +2865,7 @@ function mountApp(): void {
       const res = await hub.rpc<{
         kind?: string;
         thread?: string;
+        msg?: string;
         project?: string;
         room?: string;
         swarm?: boolean;
@@ -2517,7 +2881,7 @@ function mountApp(): void {
       });
       switch (res.kind) {
         case "thread":
-          if (res.thread) void openThread(res.thread);
+          if (res.thread) void openThreadAt(res.thread, res.msg ?? "");
           break;
         case "project":
           if (res.project) openProjectHome(res.project);
@@ -2560,8 +2924,14 @@ function mountApp(): void {
     kind: string,
     overrideThreadId?: string,
     target?: { path?: string; line?: number },
-    persist = true
+    persist = true,
+    files?: DesignFiles,
   ): void {
+    openDestination(new PaneDestination(kind, target), overrideThreadId, persist, files);
+  }
+
+  function openDestination(destination: PaneDestination, overrideThreadId: string | undefined, persist: boolean, files?: DesignFiles): void {
+    const { rail: kind, target } = destination;
     const targetThread = overrideThreadId || activeViewerThread();
     if (!targetThread) return;
     if (popout.state()) {
@@ -2581,6 +2951,7 @@ function mountApp(): void {
       closeSecondaryViewer(false);
     }
     activeRailKind = kind;
+    primaryDestination = destination;
     rail.setActive(kind, secondaryRailKind);
     viewerEl.classList.remove("bp-hidden");
     syncRightArea();
@@ -2588,8 +2959,10 @@ function mountApp(): void {
     if (!viewerController) {
       viewerController = mountViewerPane(viewerEl, {
         hub,
+        onPageChange: (page, _label, _file, path) => primaryDestination?.navigate(page, path),
         getThreadId: () => activeViewerThread(),
         closeViewer: () => closeViewer(true, true),
+        onError: (msg) => composer.showError(msg),
         openLink: (href, project) => { void handleMessageLink(href, project); },
         setViewerFullscreen: (on) => {
           viewerFullscreen = resolveWebViewerFullscreen(viewerFullscreen, on, activeRailKind);
@@ -2605,17 +2978,20 @@ function mountApp(): void {
         },
         getHostThread: () => activeHostThreadInfo(),
         onOpenThread: (id) => { void openThread(id); },
+        insertDraft: putInDraft,
+        sendPicture: sendViewPicture,
         ...(popout.supported ? { popOut: (k: string, tg?: { path?: string }) => popOutViewer(k, tg, false) } : {}),
       });
     }
     // PR #1367 rule (3): direct destination open replaces active watch without a separate stop first.
     viewerController.showNetMap?.(netMap);
-    viewerController.open(kind, targetThread, target);
+    viewerController.open(destination.page, targetThread, files ? { ...destination.target, files } : destination.target);
     viewerController.refreshHeader?.();
     scheduleRailRefresh();
   }
 
-  function openSecondaryViewer(kind: string, overrideThreadId?: string, persist = true): void {
+  function openSecondaryViewer(destination: PaneDestination, overrideThreadId?: string, persist = true): void {
+    const kind = destination.rail;
     const targetThread = overrideThreadId || activeViewerThread();
     if (!targetThread || !activeRailKind || kind === activeRailKind) return;
     if (popout.state()) {
@@ -2624,6 +3000,7 @@ function mountApp(): void {
       return;
     }
     secondaryRailKind = kind;
+    secondaryDestination = destination;
     rail.setActive(activeRailKind, secondaryRailKind);
     secondaryViewerEl.classList.remove("bp-hidden");
     splitDividerEl.classList.remove("bp-hidden");
@@ -2632,16 +3009,20 @@ function mountApp(): void {
     if (!secondaryViewerController) {
       secondaryViewerController = mountViewerPane(secondaryViewerEl, {
         hub,
+        onPageChange: (page, _label, _file, path) => secondaryDestination?.navigate(page, path),
         getThreadId: () => activeViewerThread(),
         closeViewer: () => closeSecondaryViewer(true),
+        onError: (msg) => composer.showError(msg),
         openLink: (href, project) => { void handleMessageLink(href, project); },
         getHostThread: () => activeHostThreadInfo(),
         onOpenThread: (id) => { void openThread(id); },
+        insertDraft: putInDraft,
+        sendPicture: sendViewPicture,
         ...(popout.supported ? { popOut: (k: string, tg?: { path?: string }) => popOutViewer(k, tg, true) } : {}),
       });
     }
     secondaryViewerController.showNetMap?.(netMap);
-    secondaryViewerController.open(kind, targetThread);
+    secondaryViewerController.open(destination.page, targetThread, destination.target);
     secondaryViewerController.refreshHeader?.();
   }
 
@@ -2657,10 +3038,15 @@ function mountApp(): void {
   function scheduleRailRefresh(): void {
     const target = currentRailTarget();
     if (!target || !hub.hasFeature("rail")) return;
+    if (hiddenDefer.defer("rail")) {
+      if (railRefreshTimer) { window.clearTimeout(railRefreshTimer); railRefreshTimer = 0; }
+      return;
+    }
     if (railRefreshTimer) window.clearTimeout(railRefreshTimer);
     const gen = threadGen;
     railRefreshTimer = window.setTimeout(() => {
       railRefreshTimer = 0;
+      if (hiddenDefer.defer("rail")) return;
       const cur = currentRailTarget();
       if (cur === target && gen === threadGen) {
         void refreshRail(target, gen);
@@ -2787,6 +3173,12 @@ function mountApp(): void {
   }, () => threads.length + projects.length);
   window.addEventListener("pagehide", () => sidebarSaver.flush());
   document.addEventListener("visibilitychange", () => { if (document.hidden) sidebarSaver.flush(); });
+  // Files on their way, and a draft the browser's store had no room for, are in this page only: closed or loaded again, it takes them along. The file viewer asks for its own unsaved edits; the browser puts one question for all.
+  window.addEventListener("beforeunload", (e) => {
+    if (hub.restarting || hub.over || opensProgram() || !(outgoing.carries() || uploads.going() || draftStore.onlyHere() || pictures.onlyHere())) return;
+    e.preventDefault();
+    e.returnValue = "";
+  });
 
   function syncProjectsFromSections(list: SidebarSection[]): void {
     const out: ProjectItem[] = [];
@@ -2806,9 +3198,15 @@ function mountApp(): void {
   /** The machine whose work the sidebar shows ("" every one), as this browser last picked it. */
   let machinePick = loadMachinePick();
   let machineList: unknown = null;
+  let machineListSig = "";
   /** The switcher's chips as the hub sent them with the sections. A picked machine that is not linked any more is every machine again. */
   function setMachineList(raw: unknown): void {
     machineList = raw;
+    const sig = JSON.stringify(machineChips(raw).map((m) => [m.value, m.on, m.away]));
+    if (machineListSig && sig !== machineListSig) {
+      composer.invalidateModelPicker();
+    }
+    machineListSig = sig;
     sidebar.setMachines(raw);
     if (machinePick && !machineChips(raw).some((m) => m.on && m.value === machinePick)) { machinePick = ""; saveMachinePick(""); }
   }
@@ -2816,13 +3214,14 @@ function mountApp(): void {
   let sidebarFilterQuery = "";
   let sidebarFilterTimer: number | null = null;
 
-  async function refreshSections(): Promise<boolean> {
+  const heldSections = new HeldReply();
+  async function refreshSections(foldOnly = false): Promise<boolean> {
     if (!hub.hasFeature("sections")) return false;
     const gen = ++sectionsGen;
     try {
       const reqQuery = sidebarFilterQuery;
       const pick = machinePick;
-      const res = await hub.rpc<{ sections?: SidebarSection[]; tabs?: SideTab[]; machines?: unknown }>("sidebar.sections", {
+      const res = await hub.rpcHeld<{ sections?: SidebarSection[]; tabs?: SideTab[]; machines?: unknown }>(heldSections, "sidebar.sections", {
         open: Array.from(openSectionFolds),
         ...(reqQuery ? { query: reqQuery } : {}),
         ...(pick ? { machine: pick } : {}),
@@ -2837,6 +3236,7 @@ function mountApp(): void {
       sidebar.setData(projects, threads, bots, rooms, false);
       sidebar.setSections(list, bots, rooms, tabs, reqQuery);
       sidebarSaver.changed();
+      if (foldOnly) return true;
       updateHeader();
       if (homeProjectId) void loadHomeThreads(homeProjectId, homeGen);
       if (selectedSwarmId) void swarmView.refresh(true);
@@ -2848,9 +3248,14 @@ function mountApp(): void {
 
   function scheduleSectionsRefresh(): void {
     if (!hub.hasFeature("sections")) return;
+    if (hiddenDefer.defer("sections")) {
+      if (sectionsRefreshTimer !== null) { window.clearTimeout(sectionsRefreshTimer); sectionsRefreshTimer = null; }
+      return;
+    }
     if (sectionsRefreshTimer !== null) window.clearTimeout(sectionsRefreshTimer);
     sectionsRefreshTimer = window.setTimeout(() => {
       sectionsRefreshTimer = null;
+      if (hiddenDefer.defer("sections")) return;
       void refreshSections();
       focusView.refreshSoon();
       if (m7LiveEl.childElementCount > 0 && Date.now() - m7AskedAt >= M7_AGAIN_MS) void refreshM7Live();
@@ -2873,14 +3278,79 @@ function mountApp(): void {
 
   let connection = 0;
 
+  type ThreadOpenReply = {
+    sub?: SubId;
+    thread?: ThreadItem;
+    ids?: string[];
+    entries?: EntryItem[];
+    next?: string | null;
+    unanswered?: UnansweredNotice | null;
+    rail?: { rail?: RailEntry[]; items?: RailEntry[]; has?: RailHas } | RailEntry[];
+    work?: unknown;
+    h?: Record<string, string>;
+    paras?: unknown;
+  };
+
+  function haveForThread(threadId: string): Record<string, string> {
+    const have: Record<string, string> = {};
+    const cached = threadCache.get(threadId);
+    if (cached) {
+      for (const [k, v] of Object.entries(cached.hashes)) have[k] = v;
+      for (const e of cached.entries) {
+        if (e.h) have[e.id] = e.h;
+      }
+    }
+    return have;
+  }
+
+  const earlyPushes = new EarlyPushBuffer();
+
   async function loadLists(): Promise<void> {
     const epoch = connection;
     threadSubId = null;
+    earlyPushes.clear();
+
+    let savedLastThread = "";
+    try { savedLastThread = localStorage.getItem("bp.lastThread") || ""; } catch { /* ignore */ }
+    const earlyId = pickEarlyOpenThread({
+      hasOpen: hub.hasFeature("open"),
+      selectedThreadId,
+      homeProjectId,
+      selectedSwarmId,
+      urlHash: typeof window !== "undefined" ? window.location.hash : "",
+      urlSearch: typeof window !== "undefined" ? window.location.search : "",
+      savedLastThread,
+    });
+    const earlyOpen: EarlyThreadOpen<ThreadOpenReply> | null = earlyId
+      ? beginEarlyOpen(
+          earlyId,
+          hub.rpc<ThreadOpenReply>("thread.open", {
+            thread: earlyId,
+            limit: 40,
+            have: haveForThread(earlyId),
+            system: true,
+            ...askParas(),
+          }),
+          earlyPushes,
+        )
+      : null;
+    const discardEarly = () => {
+      settleEarlyOpen(earlyOpen, "", false, (sub) => {
+        void hub.rpc("unsubscribe", { sub }).catch(() => {});
+      }, earlyPushes);
+    };
+
+    const earlyReview: Promise<{ review?: ReviewBar | null }> | null =
+      earlyId && hub.hasFeature("reviewmode")
+        ? hub.rpc<{ review?: ReviewBar | null }>("thread.review", { thread: earlyId })
+        : null;
+    earlyReview?.catch(() => {});
 
     const botsPromise = hub.hasFeature("bots")
       ? hub.rpc<{ bots?: BotItem[]; rooms?: RoomItem[] }>("bots.list", {}).catch(() => null)
       : Promise.resolve(null);
 
+    try {
     if (hub.hasFeature("shell")) {
       const have: Record<string, string> = {};
       for (const [k, v] of Object.entries(shellHashes)) {
@@ -2944,7 +3414,7 @@ function mountApp(): void {
     } else if (hub.hasFeature("sections")) {
       const [bRes, secRes, tRes] = await Promise.all([
         botsPromise,
-        hub.rpc<{ sections?: SidebarSection[]; tabs?: SideTab[]; machines?: unknown }>("sidebar.sections", {
+        hub.rpcHeld<{ sections?: SidebarSection[]; tabs?: SideTab[]; machines?: unknown }>(heldSections, "sidebar.sections", {
           open: Array.from(openSectionFolds),
           ...(machinePick ? { machine: machinePick } : {}),
         }).catch(() => null),
@@ -2966,7 +3436,7 @@ function mountApp(): void {
           const folded = list.find((s) => s.kind === "projects" && s.fold && s.toggle && (s.count ?? 0) > 0);
           if (folded?.toggle && !openSectionFolds.has(folded.toggle)) {
             openSectionFolds.add(folded.toggle);
-            const reopened = await hub.rpc<{ sections?: SidebarSection[]; tabs?: SideTab[] }>("sidebar.sections", {
+            const reopened = await hub.rpcHeld<{ sections?: SidebarSection[]; tabs?: SideTab[] }>(heldSections, "sidebar.sections", {
               open: Array.from(openSectionFolds),
               ...(machinePick ? { machine: machinePick } : {}),
             }).catch(() => null);
@@ -3007,15 +3477,22 @@ function mountApp(): void {
       sidebarSaver.changed();
       await hub.rpc("subscribe", { topic: "lists" }).catch(() => {});
     }
+    } catch (err) {
+      discardEarly();
+      throw err;
+    }
 
-    if (connection !== epoch || hub.getState() !== "connected" || hub.restarting) return;
+    if (connection !== epoch || hub.getState() !== "connected" || hub.restarting) {
+      discardEarly();
+      return;
+    }
     workspaceLoaded = true;
+    scheduleIdlePrefetch();
     window.clearTimeout(workspaceTimer);
     renderConnStatus(hub.getState());
     let targetId = selectedThreadId;
     if (!targetId) {
-      let saved = "";
-      try { saved = localStorage.getItem("bp.lastThread") || ""; } catch { /* ignore */ }
+      const saved = savedLastThread;
       if (saved && ((sections && hasSectionThreadId(sections, saved)) || threads.some((x) => x.id === saved))) {
         targetId = saved;
       } else if (sections) {
@@ -3029,11 +3506,21 @@ function mountApp(): void {
       }
     }
 
-    if (targetId && ((sections && hasSectionThreadId(sections, targetId)) || threads.some((x) => x.id === targetId))) {
-      // a reconnect while a project's home is on show: the thread under it is opened again, the home stays
-      await openThread(targetId, homeProjectId !== "");
+    const canOpenTarget = Boolean(targetId && ((sections && hasSectionThreadId(sections, targetId)) || threads.some((x) => x.id === targetId)));
+    const preloadedOpen = settleEarlyOpen(
+      earlyOpen,
+      canOpenTarget ? targetId : "",
+      homeProjectId === "" && selectedSwarmId === "",
+      (sub) => { void hub.rpc("unsubscribe", { sub }).catch(() => {}); },
+      earlyPushes,
+    );
+
+    if (canOpenTarget) {
+      // a reconnect while a project's home or a swarm is on show: the thread under it is opened again, the page stays
+      await openThread(targetId, homeProjectId !== "" || selectedSwarmId !== "", preloadedOpen, undefined, preloadedOpen ? earlyReview : null, true);
     } else {
       selectedThreadId = ""; watchThreadBrowser(""); void sandboxBadge.refresh();
+      composer.setPickerContext("");
       workStrip.set("", null);
       subView.moved("");
       queueStrip.set("", null);
@@ -3043,8 +3530,12 @@ function mountApp(): void {
       updateHeader();
     }
     // still on show (nothing else was opened meanwhile): what it says is read again
-    if (homeProjectId) openProjectHome(homeProjectId);
-    if (selectedSwarmId) swarmView.open(selectedSwarmId);
+    if (homeProjectId) openProjectHome(homeProjectId, true);
+    if (selectedSwarmId) {
+      sidebar.setSelected(`@room:${selectedSwarmId}`);
+      swarmView.open(selectedSwarmId);
+      void refreshRail(`@room:${selectedSwarmId}`, threadGen);
+    }
   }
 
   function preDispatchForTasks(
@@ -3069,16 +3560,23 @@ function mountApp(): void {
   /** Finished paragraphs of a reply being written, from a hub that has them (live-paras.ts). */
   const askParas = () => (hub.hasFeature("paras") ? { paras: 1 } : {});
 
-  async function openThread(threadId: string, keepHome = false): Promise<void> {
-    if (!keepHome) closeProjectHome();
-    closeSwarm();
+  async function openThread(
+    threadId: string,
+    keepPage = false,
+    preloadedOpen: Promise<ThreadOpenReply> | null = null,
+    showDesign?: (files?: DesignFiles) => void,
+    preloadedReview: Promise<{ review?: ReviewBar | null }> | null = null,
+    byPage = false, // the page opens it (first load, reconnect), not the person: an open drawer and model picker stay
+  ): Promise<void> {
+    if (!keepPage) { closeProjectHome(); closeSwarm(); }
     const matchedBot = bots.find((b) => b.thread === threadId);
+    const taskGen = threadGen + 1;
     if (matchedBot) {
       void hub
         .rpc<{ tasks?: import("./bot-tasks").TaskRowView[] }>("bot.tasks.get", { bot_id: matchedBot.id })
         .then((res) => {
           const tasks = res.tasks ?? [];
-          if (selectedThreadId === threadId) chat.setBotTasks(tasks, preDispatchForTasks(tasks));
+          if (taskGen === threadGen && selectedThreadId === threadId) chat.setBotTasks(tasks, preDispatchForTasks(tasks));
         })
         .catch(() => {});
     } else {
@@ -3120,27 +3618,36 @@ function mountApp(): void {
     if (otherThread) void sandboxBadge.refresh();
     if (otherThread) {
       const next = draftStore.switchThread(prevThreadId, threadId, composer.getDraft(), composer.getAttachments());
-      composer.setDraft(next.text || askWords.recover(threadId), false, false);
-      composer.setAttachments(next.attachments);
+      const draft = next.text || askWords.recover(threadId);
+      if (gen === 1) composer.openFirst(threadId, draftStore, draft);
+      else {
+        composer.setDraft(draft, false, false);
+        composer.setAttachments(next.attachments);
+      }
       composer.dismissPopup();
       composer.resetSkillPills();
+      void bringPictures(threadId);
     }
-    composer.closeModelPicker();
+    if (!byPage) composer.closeModelPicker();
+    composer.setPickerContext(threadId);
     const cached = threadCache.get(threadId);
     olderCursor = cached?.olderCursor ?? null;
     olderInFlightCursor = null;
+    olderInFlight = null;
     seenOlderCursors.clear();
     try { localStorage.setItem("bp.lastThread", threadId); } catch { /* ignore */ }
     sidebar.setSelected(threadId);
-    sidebarEl.classList.remove("bp-sidebar-open");
+    if (!byPage) sidebarEl.classList.remove("bp-sidebar-open");
     updateHeader();
 
     let th = threads.find((x) => x.id === threadId) ?? null;
-    if (!keepHome && th?.project) {
+    if (!keepPage && th?.project) {
       projectHostThread.set(rawProjectId(th.project), threadId);
     }
-    if (!keepHome) {
-      restoreHostPaneState(threadId);
+    const files = showDesign ? designFiles(() => hub.rpc<DesignPaths>("viewer.files", { thread: threadId })) : undefined;
+    if (!keepPage) {
+      if (showDesign) showDesign(files);
+      else restoreHostPaneState(threadId);
     }
     watchThreadBrowser(threadId);
     workStrip.set(threadId, cached?.work ?? null);
@@ -3157,33 +3664,29 @@ function mountApp(): void {
     } else {
       chat.setLoading(th);
       railItems = [];
-      rail.setItems([]);
+      rail.setItems([], hub.hasFeature("rail"));
     }
     composer.setState(true, th?.state === "working");
 
+    const reviewReq = hub.hasFeature("reviewmode")
+      ? new ParallelReview<ReviewBar>(
+          preloadedReview ?? hub.rpc<{ review?: ReviewBar | null }>("thread.review", { thread: threadId }),
+          () => gen === threadGen,
+          (nextReview) => {
+            const cur = threadCache.get(threadId);
+            if (cur) cur.review = nextReview;
+            chat.setReview(nextReview);
+          },
+        )
+      : null;
+
     if (hub.hasFeature("open")) {
-      const have: Record<string, string> = {};
-      if (cached) {
-        for (const [k, v] of Object.entries(cached.hashes)) have[k] = v;
-        for (const e of cached.entries) {
-          if (e.h) have[e.id] = e.h;
-        }
-      }
-      let res: {
-        sub?: SubId;
-        thread?: ThreadItem;
-        ids?: string[];
-        entries?: EntryItem[];
-        next?: string | null;
-        unanswered?: UnansweredNotice | null;
-        rail?: { rail?: RailEntry[]; items?: RailEntry[]; has?: RailHas } | RailEntry[];
-        work?: unknown;
-        h?: Record<string, string>;
-        paras?: unknown;
-      };
+      const have = haveForThread(threadId);
+      let res: ThreadOpenReply;
       try {
-        res = await hub.rpc("thread.open", { thread: threadId, limit: 40, have, ...askParas() });
+        res = await (preloadedOpen ?? hub.rpc<ThreadOpenReply>("thread.open", { thread: threadId, limit: 40, have, system: true, ...askParas() }));
       } catch (e) {
+        if (preloadedOpen) earlyPushes.clear();
         if (gen === threadGen) {
           const msg = e instanceof Error && e.message ? e.message : "Could not load messages.";
           chat.setError(th, msg, () => { void openThread(threadId); });
@@ -3191,6 +3694,7 @@ function mountApp(): void {
         return;
       }
       if (gen !== threadGen) {
+        if (preloadedOpen) earlyPushes.clear();
         if (res.sub !== undefined && res.sub !== null) {
           void hub.rpc("unsubscribe", { sub: res.sub }).catch(() => {});
         }
@@ -3238,7 +3742,7 @@ function mountApp(): void {
       rail.setItems(nextRail);
       viewerController?.refreshHeader?.();
 
-      const review: ReviewBar | null = cached?.review ?? null;
+      const review: ReviewBar | null = reviewReq ? reviewReq.resolveForThread(cached?.review ?? null) : (cached?.review ?? null);
       const unanswered = "unanswered" in res ? (res.unanswered ?? null) : (cached?.unanswered ?? null);
       const hashes = res.h ?? cached?.hashes ?? {};
       // sent only when it differs from what this tab holds (its hash is among `hashes`)
@@ -3246,21 +3750,19 @@ function mountApp(): void {
       seenByHub(threadId, entries);
       threadCache.set(threadId, { entries, ids, olderCursor, review, unanswered, rail: nextRail, hashes, work });
       chat.setThread(th, [...entries, ...localBubbles(threadId, entries)], Boolean(olderCursor), review, unanswered);
+      viewerPrefetchGate.markFirstThreadDrawn();
       wordsBack(entries);
       chat.setParas(parseParas(res.paras));
       workStrip.set(threadId, work);
 
-      if (hub.hasFeature("reviewmode")) {
-        void hub.rpc<{ review?: ReviewBar | null }>("thread.review", { thread: threadId }).then((r) => {
-          if (gen !== threadGen) return;
-          const nextReview = r.review ?? null;
-          const cur = threadCache.get(threadId);
-          if (cur) cur.review = nextReview;
-          chat.setReview(nextReview);
-        }).catch(() => {});
+      if (preloadedOpen) {
+        for (const buffered of earlyPushes.take(threadId)) {
+          applyThreadPush(buffered.event, buffered.payload);
+        }
       }
-      void watchMgmtForThread(threadId, gen);
-      if (!keepHome) {
+
+      void watchMgmtForThread(threadId, gen, files);
+      if (!keepPage) {
         viewerController?.refreshHeader?.();
         secondaryViewerController?.refreshHeader?.();
       }
@@ -3299,7 +3801,7 @@ function mountApp(): void {
     composer.setPauseNotices(res.budget ?? null, res.quota ?? null);
     olderCursor = res.next ?? null;
 
-    const review: ReviewBar | null = cached?.review ?? null;
+    const review: ReviewBar | null = reviewReq ? reviewReq.resolveForThread(cached?.review ?? null) : (cached?.review ?? null);
     const entries = res.entries ?? [];
     seenByHub(threadId, entries);
     const unanswered = res.unanswered ?? null;
@@ -3313,17 +3815,8 @@ function mountApp(): void {
       hashes: cached?.hashes ?? {},
     });
     chat.setThread(th, [...entries, ...localBubbles(threadId, entries)], Boolean(olderCursor), review, unanswered);
+    viewerPrefetchGate.markFirstThreadDrawn();
     wordsBack(entries);
-
-    if (hub.hasFeature("reviewmode")) {
-      void hub.rpc<{ review?: ReviewBar | null }>("thread.review", { thread: threadId }).then((r) => {
-        if (gen !== threadGen) return;
-        const nextReview = r.review ?? null;
-        const cur = threadCache.get(threadId);
-        if (cur) cur.review = nextReview;
-        chat.setReview(nextReview);
-      }).catch(() => {});
-    }
 
     try {
       const sub = await hub.rpc<{ sub?: SubId; paras?: unknown }>("subscribe", { topic: "thread", thread: threadId, ...askParas() });
@@ -3339,15 +3832,15 @@ function mountApp(): void {
     } catch { /* ignore */ }
     if (gen !== threadGen) return;
 
-    if (!keepHome) void refreshRail(threadId, gen);
-    void watchMgmtForThread(threadId, gen);
-    if (!keepHome) {
+    if (!keepPage) void refreshRail(threadId, gen);
+    void watchMgmtForThread(threadId, gen, files);
+    if (!keepPage) {
       viewerController?.refreshHeader?.();
       secondaryViewerController?.refreshHeader?.();
     }
   }
 
-  async function watchMgmtForThread(threadId: string, gen: number): Promise<void> {
+  async function watchMgmtForThread(threadId: string, gen: number, shared?: DesignFiles): Promise<void> {
     if (!threadId || !hub.hasFeature("mgmt")) {
       if (gen === threadGen) mgmt.clear();
       return;
@@ -3356,7 +3849,7 @@ function mountApp(): void {
     let projectPath = th?.project ? (projects.find((p) => p.id === th.project)?.root ?? "") : "";
     if (!projectPath && hub.hasFeature("viewers")) {
       try {
-        const files = await hub.rpc<{ root?: string; pcb?: string; sch?: string }>("viewer.files", { thread: threadId });
+        const files = shared ? await shared() : await hub.rpc<DesignPaths>("viewer.files", { thread: threadId });
         if (gen !== threadGen) return;
         projectPath = files.pcb || files.sch || files.root || "";
       } catch { /* ignore */ }
@@ -3366,19 +3859,33 @@ function mountApp(): void {
     else mgmt.clear();
   }
 
-  /** Go to a message (a reply's quote or strip): older pages are read until it is loaded (at most 25), for this thread only. */
+  let goings = 0;
+  /** Go to a message of the thread on show (go-to-entry.ts); another one asked for, or another thread, ends it. */
   async function goToEntry(id: string): Promise<void> {
-    const gen = threadGen;
-    for (let i = 0; i < 25 && gen === threadGen; i++) {
-      if (chat.goTo(id)) return;
-      if (!olderCursor) return;
-      const before = olderCursor;
-      await loadOlderEntries();
-      if (olderCursor === before) return; // nothing more came
-    }
+    const gen = threadGen, going = ++goings;
+    await wayToEntry(id, {
+      wanted: () => gen === threadGen && going === goings,
+      show: (m) => chat.goTo(m),
+      cursor: () => olderCursor,
+      older: loadOlderEntries,
+      gone: () => composer.showError(t("android.message.gone", "That message is no longer in this thread.")),
+    });
+  }
+  /** Open a thread at one of its messages (a search result, a link to a message). */
+  async function openThreadAt(threadId: string, msg: string): Promise<void> {
+    const opened = openThread(threadId), gen = threadGen;
+    await opened;
+    if (msg && gen === threadGen && selectedThreadId === threadId) await goToEntry(msg);
   }
 
-  async function loadOlderEntries(): Promise<void> {
+  let olderInFlight: Promise<void> | null = null;
+  /** The next older page, one at a time: who asks while one is on its way waits for that one. */
+  function loadOlderEntries(until = ""): Promise<void> {
+    if (olderInFlight) return olderInFlight;
+    const read = readOlderEntries(until).finally(() => { if (olderInFlight === read) olderInFlight = null; });
+    return (olderInFlight = read);
+  }
+  async function readOlderEntries(until: string): Promise<void> {
     if (!selectedThreadId || !olderCursor) {
       chat.clearLoadingOlder();
       return;
@@ -3398,6 +3905,7 @@ function mountApp(): void {
         thread: threadId,
         limit: 40,
         before: cursor,
+        ...(until ? { until } : {}),
       });
       if (gen !== threadGen || selectedThreadId !== threadId) return;
       seenOlderCursors.add(cursor);
@@ -3415,14 +3923,18 @@ function mountApp(): void {
     }
   }
 
-  async function createThread(projectId: string): Promise<void> {
+  const newThreads = new PressOnce();
+  function createThread(projectId: string, select?: (id: string) => Promise<void>): Promise<void> { return newThreads.run(projectId, () => makeThread(projectId, select)); }
+  async function makeThread(projectId: string, select?: (id: string) => Promise<void>): Promise<void> {
     try {
-      const res = await hub.rpc<{ thread?: ThreadItem }>("thread.create", { project: projectId });
+      const createParams = await permissionMode.newThreadParams(projectId);
+      const res = await hub.rpc<{ thread?: ThreadItem }>("thread.create", createParams);
       if (res.thread) {
         threads = [res.thread, ...threads.filter((x) => x.id !== res.thread!.id)];
         sidebar.setData(projects, threads, bots, rooms);
         void refreshSections();
-      void focusView.refresh();
+        void focusView.refresh();
+        if (select) return await select(res.thread.id);
         await openThread(res.thread.id);
         composer.focus();
       }
@@ -3434,7 +3946,7 @@ function mountApp(): void {
   /** Reply on a message (feature `reply`): the message the composer's strip answers, for the selected thread only. */
   let replying: { id: string; text: string; role: "user" | "assistant" } | null = null;
   function replyLine(t0: string): string {
-    return (t0.split("\n").map((l) => l.trim()).find((l) => l.length > 0) ?? "").slice(0, 200);
+    return safeSlice(t0.split("\n").map((l) => l.trim()).find((l) => l.length > 0) ?? "", 200);
   }
   function startReply(r: { id: string; text: string; role: "user" | "assistant" } | null): void {
     replying = r;
@@ -3445,22 +3957,10 @@ function mountApp(): void {
     );
   }
 
-  async function uploadAttachedFile(threadId: string, file: File, shown?: string, signal?: AbortSignal): Promise<{ name: string; path: string }> {
-    const key = Math.random().toString(16).slice(2, 10);
+  async function uploadAttachedFile(threadId: string, file: File, shown?: string, signal?: AbortSignal, moved?: (bytes: number) => void): Promise<{ name: string; path: string }> {
     // the composer's chip name (an unnamed pasted file has one of its own, e.g. document-1.pdf): the hub's chip and its kind come from it
     const name = shown || file.name || "video.mp4";
-    const url = `/attach?thread=${encodeURIComponent(threadId)}&key=${encodeURIComponent(key)}&name=${encodeURIComponent(name)}`;
-    const resp = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/octet-stream" },
-      body: file,
-      signal,
-    });
-    const j = await resp.json().catch(() => ({})) as { attached?: string; text?: string };
-    if (!resp.ok || !j.attached) {
-      throw new Error(j.text || "Upload failed");
-    }
-    return { name, path: j.attached };
+    return { name, path: await files.send(threadId, file, name, signal, moved) };
   }
 
   const outbox = new WebOutbox(typeof window !== "undefined" ? window.localStorage : null);
@@ -3468,24 +3968,36 @@ function mountApp(): void {
   const sentOnce = new SentOnce(typeof window !== "undefined" ? window.localStorage : null, page);
   void claimLeft(sentOnce, page, navigator.locks, window.sessionStorage).then((left) => {
     for (const u of left) {
-      const here = u.thread === selectedThreadId;
-      const text = draftWithEdit(here ? composer.getDraft() : draftStore.get(u.thread), u.text);
-      draftStore.set(u.thread, text);
-      if (here) composer.setDraft(text, false, false);
-      // the thread may have been drawn already, with the message in it
-      seenByHub(u.thread, threadCache.get(u.thread)?.entries ?? []);
+      const apply = () => {
+        const here = u.thread === selectedThreadId;
+        const text = draftWithEdit(here ? composer.getDraft() : draftStore.get(u.thread), u.text);
+        draftStore.set(u.thread, text);
+        if (here) composer.setDraft(text, false, false);
+        // the thread may have been drawn already, with the message in it
+        seenByHub(u.thread, threadCache.get(u.thread)?.entries ?? []);
+      };
+      if (u.thread === selectedThreadId) composer.afterComposition(apply);
+      else apply();
     }
   }, () => { /* the words stay where they are, for the next page */ });
   const outgoing = new Outgoing();
   const pictureOf = new WeakMap<PictureUpload, PendingAttachment>();
   const takenOut = new WeakSet<PendingAttachment>();
-  const uploads = new PictureUploads(browserLine((fn) => hub.onState((state) => { if (state === "connected") fn(); })), (u) => {
+  const whenBack = (fn: () => void) => hub.onState((state) => { if (state === "connected") fn(); });
+  const uploads = new PictureUploads(browserLine(whenBack), (u) => {
     const a = pictureOf.get(u);
     if (!a) return;
     composer.showProgress(a);
     for (const m of outgoing.with(a)) noteOutgoing(m);
   });
-  hub.onState((state) => { if (state === "connected") uploads.lineIsNew(); });
+  const files = new FileUploads({
+    ...browserLine(whenBack, () => 0),
+    online,
+    asks: (signal) => fetch("/", { cache: "no-store", credentials: "same-origin", signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]) })
+      .then(async (r) => { await r.text(); return r.ok; }).catch(() => false),
+    key: pictureKey,
+  }, () => t("upload.network", "the upload did not reach the hub"));
+  hub.onState((state) => { if (state === "connected") { uploads.lineIsNew(); files.lineIsNew(); } });
 
   /** On its way to the hub, once; null for a hub that takes pictures inside the message only. */
   function sendUp(thread: string, a: PendingAttachment): PictureUpload | null {
@@ -3525,9 +4037,11 @@ function mountApp(): void {
   function noteOutgoing(m: OutgoingMessage): void {
     if (m.entry.localState !== "uploading") return;
     const ups = m.attachments.flatMap((a) => a.up ?? []);
-    const size = ups.reduce((n, u) => n + u.blob.size, 0), sent = ups.reduce((n, u) => n + u.sent, 0);
+    const size = ups.reduce((n, u) => n + u.blob.size, 0) + m.videos.reduce((n, v) => n + v.file.size, 0);
+    const sent = ups.reduce((n, u) => n + u.sent, 0) + (m.went ?? []).reduce((n, b) => n + b, 0);
+    if (sent < size) m.shown = Math.max(m.shown ?? 0, Math.floor(100 * sent / size));
     m.entry.localNote = !isOutboxOnline() ? t("send.waiting.line", "Waiting for the connection…")
-      : sent < size ? t("send.uploading", "Uploading… {pct}%", { pct: Math.floor(100 * sent / size) })
+      : sent < size ? t("send.uploading", "Uploading… {pct}%", { pct: m.shown ?? 0 })
       : t("native.thread.sending", "Sending…");
     if (m.thread === selectedThreadId) chat.setLocalNote(m.entry.id, m.entry.localNote);
   }
@@ -3536,14 +4050,18 @@ function mountApp(): void {
   async function tryAgain(signal: AbortSignal): Promise<boolean> {
     if (!hub.hasFeature("attachPictures")) return false;
     await new Promise((ok) => window.setTimeout(ok, 1_000));
-    if (!isOutboxOnline() && !signal.aborted) {
-      await new Promise<void>((ok) => {
-        const done = () => { off(); signal.removeEventListener("abort", done); ok(); };
-        const off = hub.onState(() => { if (isOutboxOnline()) window.setTimeout(done, 0); });
-        signal.addEventListener("abort", done);
-      });
-    }
+    await online(signal);
     return !signal.aborted;
+  }
+
+  /** Until the page has its connection, or `signal`. */
+  async function online(signal: AbortSignal): Promise<void> {
+    if (isOutboxOnline() || signal.aborted) return;
+    await new Promise<void>((ok) => {
+      const done = () => { off(); signal.removeEventListener("abort", done); ok(); };
+      const off = hub.onState(() => { if (isOutboxOnline()) window.setTimeout(done, 0); });
+      signal.addEventListener("abort", done);
+    });
   }
 
   /** The last pictures this page sent are shown from here and not brought back from the hub. */
@@ -3580,18 +4098,23 @@ function mountApp(): void {
       const here = threadId === selectedThreadId;
       if (outgoing.remove(s.clientId) && here) chat.removeEntry(`local-${s.clientId}`);
       if (here) composer.clearError();
-      if (here ? composer.holds(s.text, s.parts) : draftStore.get(threadId).trim() === s.text && holdsParts(draftStore.getAttachments(threadId), s.parts)) {
-        draftStore.clear(threadId);
-        if (!here) continue;
-        composer.setAttachments([]);
-        composer.setDraft("", false);
-        if (replying?.id === s.reply) startReply(null);
-        continue;
-      }
-      const rest = withoutLeft(here ? composer.getDraft() : draftStore.get(threadId), s);
-      if (rest === null) continue;
-      draftStore.set(threadId, rest);
-      if (here) composer.setDraft(rest, false);
+      const reconcileDraft = () => {
+        const nowHere = threadId === selectedThreadId;
+        if (nowHere ? composer.holds(s.text, s.parts) : sameWords(draftStore.get(threadId), s.text) && holdsParts(draftStore.getAttachments(threadId), s.parts)) {
+          draftStore.clear(threadId);
+          if (!nowHere) return;
+          composer.setAttachments([]);
+          composer.setDraft("", false);
+          if (replying?.id === s.reply) startReply(null);
+          return;
+        }
+        const rest = withoutLeft(nowHere ? composer.getDraft() : draftStore.get(threadId), s);
+        if (rest === null) return;
+        draftStore.set(threadId, rest);
+        if (nowHere) composer.setDraft(rest, false);
+      };
+      if (here) composer.afterComposition(reconcileDraft);
+      else reconcileDraft();
     }
   }
 
@@ -3615,6 +4138,13 @@ function mountApp(): void {
         outbox.markInFlight(it.clientId);
         syncOutboxBubbles(it.thread);
         try {
+          const guard = sendGuards.get(it.clientId) ?? 0;
+          await permissionMode.awaitPendingForThread(it.thread, guard);
+          if (!isOutboxOnline()) {
+            outbox.clearInFlight(it.clientId);
+            syncOutboxBubbles(it.thread);
+            break;
+          }
           const params: Record<string, unknown> = {
             thread: it.thread,
             text: it.text,
@@ -3622,6 +4152,7 @@ function mountApp(): void {
           };
           if (it.replyTo) params.replyTo = { id: it.replyTo.id, text: it.replyTo.text };
           const res = await hub.rpc<{ entry?: EntryItem }>("message.send", params);
+          sendGuards.delete(it.clientId);
           outbox.ack(it.clientId);
           void refreshQueue(it.thread);
           if (selectedThreadId === it.thread) {
@@ -3635,6 +4166,7 @@ function mountApp(): void {
             break;
           }
           const why = e instanceof Error && e.message ? e.message : "Failed to send message";
+          sendGuards.delete(it.clientId);
           outbox.fail(it.clientId, why);
           syncOutboxBubbles(it.thread);
         }
@@ -3655,24 +4187,37 @@ function mountApp(): void {
     outgoing,
     replyLine,
     queuePlainText: (item) => {
+      sendGuards.set(item.clientId, permissionMode.captureSendGuard(item.thread));
       outbox.push(item);
       syncOutboxBubbles(item.thread, true);
       void flushOutbox();
     },
     upsertEntry: (entry) => {
-      const m = entry.localState === "uploading" && entry.clientId ? outgoing.get(entry.clientId) : undefined;
-      if (m) { noteOutgoing(m); entry = { ...m.entry }; }
+      const m = entry.clientId ? outgoing.get(entry.clientId) : undefined;
+      if (m && !outgoingGuards.has(m)) {
+        outgoingGuards.set(m, permissionMode.captureSendGuard(m.thread));
+      }
+      if (entry.localState === "uploading" && m) { noteOutgoing(m); entry = { ...m.entry }; }
       chat.upsertEntry(entry);
     },
     removeEntry: (id) => chat.removeEntry(id),
     uploadAttachedFile,
+    progress: noteOutgoing,
     pictures: picturesFor,
     tryAgain,
     delivered: (m, entry) => {
       if (entry) keepPictures(m, entry);
       for (const a of m.attachments) if (a.previewUrl.startsWith("blob:")) URL.revokeObjectURL(a.previewUrl);
     },
-    rpc: (method, params) => hub.rpc(method, params),
+    rpc: async (method, params) => {
+      const tid = typeof params?.thread === "string" ? params.thread : "";
+      const cid = typeof params?.clientId === "string" ? params.clientId : "";
+      if (method === "message.send" && tid) {
+        const m = cid ? outgoing.get(cid) : undefined;
+        await permissionMode.awaitPendingForThread(tid, m ? (outgoingGuards.get(m) ?? 0) : undefined);
+      }
+      return hub.rpc(method, params);
+    },
     refreshQueue: (threadId) => { void refreshQueue(threadId); },
     composer,
     restoreElsewhere: (thread, text, attachments) => {
@@ -3690,23 +4235,38 @@ function mountApp(): void {
     void flushOutbox(); // words written after the pictures waited for them
   }
 
-  async function runSlashCommand(text: string): Promise<void> {
+  async function runSlashCommand(text: string, attachments: PendingAttachment[] = [], videos: SendVideoAttachment[] = []): Promise<void> {
     if (!selectedThreadId) return;
     const gen = threadGen;
     const threadId = selectedThreadId;
+    const sendGuard = permissionMode.captureSendGuard(threadId);
+    const held = parts({ attachments, videos });
     const refused = (error: unknown) => {
-      if (selectedThreadId === threadId) {
-        composer.restoreDraftIfEmpty(text);
-        showSendError(error, "Command refused");
-      } else if (!draftStore.get(threadId) && !draftStore.getAttachments(threadId).length) {
-        draftStore.set(threadId, text);
-      }
+      const here = selectedThreadId === threadId;
+      composer.restoreCommand(threadId, here, draftStore, text, held);
+      if (here) showSendError(error, "Command refused");
     };
     type CommandResult = { kind?: string; thread?: string; q?: string; a?: string; text?: string; repo?: string;
       error?: string; errorCode?: string; machine?: string; note?: string; unsent?: string };
     let res: CommandResult;
     try {
-      res = await hub.rpc<CommandResult>("composer.run", { thread: threadId, text });
+      if (held.length && !isOutboxOnline()) throw new Error(t("send.waiting.line", "Waiting for the connection…"));
+      const files: Array<{ path: string }> = [];
+      for (const v of videos) files.push(await uploadAttachedFile(threadId, v.file, v.name));
+      const params: { text: string } & Record<string, unknown> = { thread: threadId, text: withFiles(text, files) };
+      const m: OutgoingMessage = { thread: threadId, clientId: "", text, reply: null, attachments, videos, stop: new AbortController(), over: Promise.resolve(),
+        entry: { id: "", kind: "user", text, at: 0 } };
+      if (attachments.length) params.attachments = await picturesFor(m, false);
+      try {
+        await permissionMode.awaitPendingForThread(threadId, sendGuard);
+        res = await hub.rpc<CommandResult>("composer.run", params);
+      } catch (e) {
+        // the hub gave up pictures that waited too long, and has made nothing: once more, with them sent up again
+        if (!attachments.length || !(e instanceof HubRpcError) || e.code !== "attachment.gone") throw e;
+        params.attachments = await picturesFor(m, true);
+        await permissionMode.awaitPendingForThread(threadId, sendGuard);
+        res = await hub.rpc<CommandResult>("composer.run", params);
+      }
     } catch (e) {
       refused(e);
       return;
@@ -3715,12 +4275,18 @@ function mountApp(): void {
       refused(new HubRpcError(res.error, { code: res.errorCode, machine: res.machine }));
       return;
     }
-    if (res.thread && res.unsent && !draftStore.get(res.thread)) draftStore.set(res.thread, res.unsent);
+    if (res.thread && res.unsent !== undefined && !draftStore.get(res.thread) && !draftStore.getAttachments(res.thread).length) {
+      draftStore.set(res.thread, res.unsent);
+      for (const a of attachments) a.up = undefined; // it went up for the thread it came from
+      draftStore.setAttachments(res.thread, held);
+    } else {
+      for (const a of held) if (a.previewUrl.startsWith("blob:")) URL.revokeObjectURL(a.previewUrl);
+    }
     if (gen !== threadGen || selectedThreadId !== threadId) return;
     if (res.kind === "btw" && typeof res.a === "string") {
       chat.showBtw(res.q ?? "", res.a);
     } else if (res.kind === "edit" && typeof res.text === "string") {
-      composer.setDraft(res.text);
+      composer.applyIntentEdit(res.text);
     } else if (res.kind === "made" && res.thread) {
       // Navigation failure must never put a successful launch back into the source draft.
       try {
@@ -3772,6 +4338,15 @@ function mountApp(): void {
       : phase === "unavailable" ? t("gpui.the.hub.is.not.answering", "The hub is not answering") : "";
     sidebar.setWorkspaceStatus(phase === "starting" ? t("gpui.startup.workspace", "Loading projects and conversations…") : text);
     chat.setWorkspaceStatus(text);
+    if (phase === "disconnected" || phase === "restarting") {
+      lineGoneEl.textContent = text || t("web.popout.reconnecting", "Reconnecting to the hub…");
+      // most lines are back within three seconds
+      lineGoneTimer ??= window.setTimeout(() => { lineGoneEl.hidden = false; }, 3_000);
+    } else {
+      window.clearTimeout(lineGoneTimer);
+      lineGoneTimer = undefined;
+      lineGoneEl.hidden = true;
+    }
     if (state === "revoked") {
       sidebar.setConnStatus(text, "bp-bad");
     } else if (text) {
@@ -3812,6 +4387,7 @@ function mountApp(): void {
         hubLocale = hello.locale;
         applyEffectiveLocale();
       }
+      void ensureLocale(getLocale());
       if (hello.theme) applyHubTheme(hello.theme);
       if (typeof hello.notifySound === "boolean") notifySound.setEnabled(hello.notifySound);
       if (typeof hello.notifySoundVolume === "number") notifySound.setVolume(hello.notifySoundVolume);
@@ -3823,14 +4399,13 @@ function mountApp(): void {
         favoriteModels = hello.favoriteModels;
         composer.updateFavoriteModels(favoriteModels);
       }
+      composer.invalidateModelPicker();
       homeInfo = hello.home ?? null;
       presenceInfo = hello.presence ?? null;
       sidebar.setHome(homeInfo, presenceInfo);
       fleetInfo = hello.fleet ?? null;
       if (settings.isOpen()) void settings.refresh();
-      void refreshM7Live();
       applyNoProvider(parseNoProvider(hello.noProvider));
-      if (settings.isOpen()) void settings.refresh();
       if (hub.hasFeature("onboard")) void onboard.refresh();
       renderConnStatus(state);
       sendDeskLook(true);
@@ -3851,6 +4426,7 @@ function mountApp(): void {
           window.setTimeout(sync, 3000);
         });
       };
+      hiddenDefer.clear();
       sync();
       // a clone's pushes may have been missed while the socket was down
       addProject.reconcile();
@@ -3865,11 +4441,75 @@ function mountApp(): void {
         webNotifier.clearAll();
         sidebarSaver.stop();
         try { clearSidebarCache(window.localStorage); } catch { /* ignore */ }
+        clearMirrorRefreshTimer();
+        sendGuards.clear();
+        permissionMode.clearRemembered();
       }
-      voice.cancel();
+      voice.lineLost();
       renderConnStatus(state);
     }
   });
+
+  function applyThreadPush(ev: string, p: Record<string, unknown>): boolean {
+    if (earlyPushes.capture(ev, p)) return true;
+    switch (ev) {
+      case "entry": {
+        if (p.entry && typeof p.thread === "string") {
+          const entry = p.entry as EntryItem;
+          seenByHub(p.thread, [entry]);
+          if (p.thread === selectedThreadId) {
+            chat.upsertEntry(entry, parseIds(p.paras));
+            wordsBack([entry]);
+            if (!homeProjectId && !selectedSwarmId && stepAffectsRail(entry, railItems)) scheduleRailRefresh();
+            // a message of the person's (from here or another client) joins or leaves the queue
+            if (entry.kind === "user") refreshQueueOnPush(selectedThreadId);
+          }
+        }
+        return true;
+      }
+      case "paras": {
+        if (p.thread === selectedThreadId && p.sub === threadSubId) chat.applyParas(p);
+        return true;
+      }
+      case "queue": {
+        if (typeof p.thread === "string" && p.thread === selectedThreadId) refreshQueueOnPush(p.thread);
+        return true;
+      }
+      case "work": {
+        // the thread's background work as it is now (null: none left)
+        if (typeof p.thread === "string") {
+          const work = parseWork(p.subs);
+          const held = threadCache.get(p.thread);
+          if (held) { held.work = work; delete held.hashes["@work"]; }
+          if (p.thread === selectedThreadId) { workStrip.set(p.thread, work); subView.moved(p.thread); }
+        }
+        return true;
+      }
+      case "entry.removed": {
+        if (p.thread === selectedThreadId && typeof p.id === "string") chat.removeEntry(p.id);
+        return true;
+      }
+      case "turn": {
+        if (p.thread === selectedThreadId) {
+          const st = String(p.state ?? "idle");
+          composer.setState(true, st === "working");
+          if (st === "working") composer.setSuggestion(selectedThreadId, "", true); // (its row comes a moment later)
+          if (!hiddenDefer.defer("rail")) void refreshRail(selectedThreadId, threadGen);
+          refreshQueueOnPush(selectedThreadId);
+        }
+        scheduleSectionsRefresh();
+        return true;
+      }
+      case "unanswered": {
+        if (p.thread === selectedThreadId) {
+          chat.setUnanswered((p.unanswered as UnansweredNotice | null) ?? null);
+        }
+        return true;
+      }
+      default:
+        return false;
+    }
+  }
 
   hub.onFrame((frame) => {
     if (frame.t === "hub.restarting") {
@@ -3881,11 +4521,17 @@ function mountApp(): void {
     }
     if (frame.t === "notify") {
       notifySound.onNotifyFrame(frame);
-      webNotifier.onNotify(frame as Record<string, unknown>);
+      popUp(frame as Record<string, unknown>);
       return;
     }
     if (frame.t === "notify.clear") {
-      if (typeof frame.key === "string") webNotifier.onClear(frame.key);
+      clearPopUp(frame as Record<string, unknown>);
+      return;
+    }
+    if (frame.t === "link.open") { // an agent opened a link for the person (the hub's files/openlink.rs)
+      const url = typeof frame.url === "string" ? frame.url : "";
+      if (pushLinkTarget(url) === "hub") { if (url.startsWith("backplane://")) void handleMessageLink(url); }
+      else openAgentLink(url);
       return;
     }
     if (frame.t === "voice") {
@@ -3905,7 +4551,7 @@ function mountApp(): void {
         applyNoProvider(parseNoProvider(info["provider.notice"]));
       }
       if(info["keybinds.changed"]) refreshKeys();
-      if (Object.prototype.hasOwnProperty.call(info, "sandbox.caps")) sandboxBadge.soon();
+      if (Object.prototype.hasOwnProperty.call(info, "sandbox.caps") && !hiddenDefer.defer("sandbox")) sandboxBadge.soon();
       mgmt.handleInfo(info);
       const tabs = browserWatch ? info[`browser.tabs.${browserWatch.thread}`] : undefined;
       if (typeof tabs === "string" && browserWatch?.thread === selectedThreadId) {
@@ -3926,7 +4572,7 @@ function mountApp(): void {
     }
     if (frame.t !== "d") return;
     // a start, a stop or a settings change may have changed the thread's sandbox; many deltas make one question
-    if (selectedThreadId) sandboxBadge.soon(900);
+    if (selectedThreadId && !hiddenDefer.defer("sandbox")) sandboxBadge.soon(900);
     const p = frame as DataPush;
     if (p.k === "info") {
       settings.refreshMcpIfOpen();
@@ -3942,17 +4588,13 @@ function mountApp(): void {
     }
     if (p.k === "notify") {
       notifySound.onNotifyFrame(p);
-      webNotifier.onNotify(p as unknown as Record<string, unknown>);
+      popUp(p as unknown as Record<string, unknown>);
+      scheduleSectionsRefresh();
       return;
     }
     if (p.k === "clear" || p.k === "notify.clear") {
-      const keys = Array.isArray((p as Record<string, unknown>).keys) ? ((p as Record<string, unknown>).keys as unknown[]) : [];
-      for (const k of keys) {
-        if (typeof k === "string") webNotifier.onClear(k);
-      }
-      if (typeof (p as Record<string, unknown>).key === "string") {
-        webNotifier.onClear((p as Record<string, unknown>).key as string);
-      }
+      clearPopUp(p as unknown as Record<string, unknown>);
+      scheduleSectionsRefresh(); // the Unread head and its count follow the notifications too
       return;
     }
     if (p.k === "clone" || p.k === "clone.repos" || p.k === "clone.signin") {
@@ -3960,6 +4602,12 @@ function mountApp(): void {
       return;
     }
     switch (p.k) {
+      // the bots or the plain rooms moved: the Crew list is read again, and the projects' rows with their rooms
+      case "bots": {
+        if (!hiddenDefer.defer("bots")) refreshBots();
+        scheduleSectionsRefresh();
+        break;
+      }
       case "project": {
         const proj = p.project as ProjectItem | undefined;
         if (!proj) break;
@@ -3979,9 +4627,10 @@ function mountApp(): void {
         else threads.unshift(th);
         sidebar.setData(projects, threads, bots, rooms);
         if (th.id === selectedThreadId) {
-          chat.updateThreadMeta(th);
+          chat.updateThreadMeta(th, threadSubId !== null && p.sub === threadSubId);
           updateHeader();
           composer.setState(true, th.state === "working");
+          composer.syncPickerRuntime(permissionMode.reconcileRuntime(th.id, th.runtime));
         }
         scheduleSectionsRefresh();
         break;
@@ -3990,68 +4639,42 @@ function mountApp(): void {
         const id = String(p.id ?? "");
         threads = threads.filter((x) => x.id !== id);
         sidebar.setData(projects, threads, bots, rooms);
+        if (id && selectedThreadId === id) {
+          const hasDraft = Boolean(composer.getDraft().trim()) || composer.getAttachments().length > 0;
+          if (hasDraft) {
+            composer.showError(t("web.error.unknown_thread", "This thread is no longer available. Your draft is still here."));
+          } else {
+            selectedThreadId = ""; watchThreadBrowser(""); void sandboxBadge.refresh();
+            composer.setState(false, false);
+            composer.setDraft("", false, false);
+            composer.setAttachments([]);
+            chat.setThread(null, [], false, null, null);
+            queueStrip.set("", null);
+            workStrip.set("", null);
+            subView.close();
+            updateHeader();
+          }
+        }
         scheduleSectionsRefresh();
         break;
       }
-      case "entry": {
-        if (p.entry && typeof p.thread === "string") {
-          const entry = p.entry as EntryItem;
-          seenByHub(p.thread, [entry]);
-          if (p.thread === selectedThreadId) {
-            chat.upsertEntry(entry, parseIds(p.paras));
-            wordsBack([entry]);
-            // a message of the person's (from here or another client) joins or leaves the queue
-            if (entry.kind === "user") void refreshQueue(selectedThreadId);
-          }
-        }
-        break;
-      }
-      case "paras": {
-        if (p.thread === selectedThreadId && p.sub === threadSubId) chat.applyParas(p);
-        break;
-      }
-      case "queue": {
-        if (typeof p.thread === "string" && p.thread === selectedThreadId) void refreshQueue(p.thread);
-        break;
-      }
-      case "work": {
-        // the thread's background work as it is now (null: none left)
-        if (typeof p.thread === "string") {
-          const work = parseWork(p.subs);
-          const held = threadCache.get(p.thread);
-          if (held) { held.work = work; delete held.hashes["@work"]; }
-          if (p.thread === selectedThreadId) { workStrip.set(p.thread, work); subView.moved(p.thread); }
-        }
-        break;
-      }
-      case "entry.removed": {
-        if (p.thread === selectedThreadId && typeof p.id === "string") chat.removeEntry(p.id);
+      case "entry":
+      case "paras":
+      case "queue":
+      case "work":
+      case "entry.removed":
+      case "turn":
+      case "unanswered": {
+        applyThreadPush(p.k, p);
         break;
       }
       case "room.post.removed": {
         if (typeof p.room === "string" && typeof p.id === "string") swarmView.removePost(p.room, p.id);
         break;
       }
-      case "turn": {
-        if (p.thread === selectedThreadId) {
-          const st = String(p.state ?? "idle");
-          composer.setState(true, st === "working");
-          if (st === "working") composer.setSuggestion(selectedThreadId, "", true); // (its row comes a moment later)
-          void refreshRail(selectedThreadId, threadGen);
-          void refreshQueue(selectedThreadId);
-        }
-        scheduleSectionsRefresh();
-        break;
-      }
       case "btw": {
         if (p.thread === selectedThreadId) {
           chat.showBtw(String(p.q ?? ""), String(p.a ?? ""));
-        }
-        break;
-      }
-      case "unanswered": {
-        if (p.thread === selectedThreadId) {
-          chat.setUnanswered((p.unanswered as UnansweredNotice | null) ?? null);
         }
         break;
       }
@@ -4100,8 +4723,15 @@ function mountApp(): void {
   });
 
   window.addEventListener("keydown", (e) => {
-    const key = e.key.toLowerCase();
-    if(e.defaultPrevented||e.isComposing)return;
+    const key = shortcutKey(e);
+    if(e.defaultPrevented||isImeEvent(e)||isAltGr(e))return;
+    if (addProject.isOpen()) {
+      if (e.key === "Escape" || matchesKey(e, "close", "escape")) {
+        e.preventDefault();
+        addProject.escape();
+      }
+      return;
+    }
     if(!settings.isOpen()&&!palette.isOpen()&&!(e.target instanceof Element&&e.target.closest(".cm-editor,.xterm"))){
       if (matchesKey(e, "new-project", "secondary-alt-p")) {
         e.preventDefault();
@@ -4125,7 +4755,7 @@ function mountApp(): void {
       if(matchesKey(e,"models","")){e.preventDefault();composer.openModelPicker();return}
       if(matchesKey(e,"search","")){e.preventDefault();palette.open();return}
       if(matchesKey(e,"stop","")&&selectedThreadId){
-        e.preventDefault();void hub.rpc("turn.interrupt",{thread:selectedThreadId}).catch(()=>{});return
+        e.preventDefault();stopTurn(selectedThreadId);return
       }
       if(matchesKey(e,"settle","")&&selectedThreadId){
         e.preventDefault();void runThreadAct(selectedThreadId,threads.find(t=>t.id===selectedThreadId)?.settled?"unsettle":"settle");return
@@ -4147,11 +4777,11 @@ function mountApp(): void {
       e.preventDefault();
       void createThread(CHATS);
     } else if (e.key === "Escape" || matchesKey(e, "close", "escape")) {
-      const moving = document.querySelector('[data-testid="move-project-modal"]');
-      if (moving) { moving.remove(); return; }
+      const box = document.querySelector('[data-testid="move-project-modal"],[data-testid="move-machine-modal"],[data-testid="improvements-modal"]');
+      if (box) { box.remove(); return; }
+      if (!threadMenuPop.classList.contains("bp-hidden")) { threadMenuPop.classList.add("bp-hidden"); threadMenuBtn.focus(); return; }
       if (palette.isOpen()) palette.close();
       else if (composer.isModelPickerOpen()) composer.closeModelPicker();
-      else if (addProject.isOpen()) addProject.escape();
       else if (settings.isOpen()) settings.handleEscape();
       else if (chat.closePlanRevise()) { /* handled by plan revise drawer */ }
       else if (mgmt.isOpen()) mgmt.closePanel();
@@ -4234,6 +4864,9 @@ function mountApp(): void {
     void refreshStreamerIds();
   });
   window.addEventListener("storage", (e) => {
+    const id = selectedThreadId ?? "";
+    if (draftStore.follow(e, composer.busy() ? id : "").includes(id)) composer.setDraft(draftStore.get(id), false, false);
+    if (e.key === "bp.outbox.v1" && outbox.syncFromStorage()) syncOutboxBubbles(selectedThreadId);
     if (e.key === "bp.streamer") {
       applyStreamer();
       void refreshStreamerIds();
@@ -4397,6 +5030,7 @@ function mountPopoutApp(spec: PopoutSpec): void {
         hubLocale = hello.locale;
         applyEffectiveLocale();
       }
+      void ensureLocale(getLocale());
       if (hello.theme) applyHubTheme(hello.theme);
       void refreshRail();
     }
@@ -4413,7 +5047,7 @@ function mountPopoutApp(spec: PopoutSpec): void {
   });
 
   runPopoutWindow(spec, hub, (papi) => {
-    const mgmt = new MgmtStrip(mainRow, footEl, {
+    const mgmt = new LazyMgmtStrip(mainRow, footEl, {
       hub,
       getThreadId: () => curThread,
       getThreadGen: () => threadGen,
@@ -4429,6 +5063,8 @@ function mountPopoutApp(spec: PopoutSpec): void {
       onNeedBoard: (sheet) => { if (curKind !== "board" && curKind !== "split" && !(sheet && curKind === "schematic")) openPage("board"); },
       onOpenChange: (open) => mainRow.classList.toggle("bp-has-mgmt", open),
     });
+    // this window has no thread list to paint first: nothing else would ask for the strip's chunk here
+    mgmt.prefetch();
     const watchStrip = async (): Promise<void> => {
       if (!hub.hasFeature("mgmt")) return mgmt.clear();
       const gen = threadGen;
@@ -4522,6 +5158,7 @@ function mountPopoutApp(spec: PopoutSpec): void {
 }
 
 function boot(): void {
+  resumed(() => sessionStorage);
   const params = new URLSearchParams(window.location.search);
   if (params.get("mode") === "wasm" || window.location.hash === "#wasm") {
     window.location.replace("/wasm.html" + window.location.search);

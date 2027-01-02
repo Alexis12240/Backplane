@@ -38,7 +38,7 @@ describe("a net pressed in a panel", () => {
   });
 });
 
-describe("plot2d KiCad Blood extensions", () => {
+describe("plot2d Backplane-eCAD extensions", () => {
   test("applyLayerPreset computes front, back, copper, silk, and all masks", () => {
     const present = (1 << 5) | (1 << 12) | (1 << 16) | (1 << 22) | (1 << 23);
     expect(LAYER_PRESETS.map((p) => p.id)).toEqual([

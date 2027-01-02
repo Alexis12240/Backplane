@@ -86,7 +86,17 @@ enum Usage {
     /// The moment a finger at `t` reads: tokens are counts of whole steps, so the nearest step's (or the one still running).
     static func moment(_ g: UGroup, _ t: Double, now: Double) -> Double {
         guard g.tokens else { return t }
-        return (g.series.flatMap { $0.segs.flatMap { $0.pts.map(\.t) } } + [now]).min { abs($0 - t) < abs($1 - t) } ?? t
+        var best: Double = now
+        var bestDist: Double = abs(now - t)
+        for s in g.series {
+            for seg in s.segs {
+                for pt in seg.pts {
+                    let dist: Double = abs(pt.t - t)
+                    if dist < bestDist { bestDist = dist; best = pt.t }
+                }
+            }
+        }
+        return best
     }
 
     private static func zone(_ c: UChart, _ t: Double) -> Double { (c.tz.last { t >= $0.at } ?? c.tz.first)?.v ?? 0 }
@@ -130,5 +140,12 @@ enum Usage {
     static func more(_ g: UGroup, _ s: USeries, window: (String) -> String) -> String {
         let twin = s.main && g.series.filter { $0.main && $0.provider == s.provider && $0.who == s.who && $0.name == s.name }.count > 1
         return [s.who, !s.window.isEmpty && !g.tokens && (!s.main || twin) ? window(s.window) : ""].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+}
+
+enum UsageNotice {
+    // Without figures the main view already shows the read failure and Retry.
+    static func banner(hasFigures: Bool, read: String, action: String) -> String {
+        [action, hasFigures ? read : ""].filter { !$0.isEmpty }.joined(separator: "\n")
     }
 }

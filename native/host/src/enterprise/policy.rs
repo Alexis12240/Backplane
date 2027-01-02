@@ -1987,6 +1987,21 @@ impl PolicyState {
             }
             "files_delete" => self.check_capability(Capability::ToolsFilesDelete),
             "files_list" | "files_read" | "files_show" => Ok(()),
+            // a link opened for the person: a web address by the web rules, the rest is Backplane's own screens
+            "link_open" => match args["url"].as_str().map(str::trim).filter(|u| ["http:", "https:"].iter().any(|s| u.get(..s.len()).is_some_and(|h| h.eq_ignore_ascii_case(s)))) {
+                Some(url) => {
+                    self.check_web_url(url)?;
+                    // The browser and the policy must agree about the destination.
+                    crate::files::openlink::kind(url).map(|_| ()).map_err(|message| PolicyDenial {
+                        capability: Some(Capability::ToolsWebFetch),
+                        source: ResolutionSource::OrgHardDeny,
+                        seat_tier: self.resolved().map(|p| p.seat_tier),
+                        code: "enterprise_web_domain_blocked",
+                        message: message.into(),
+                    })
+                }
+                None => Ok(()),
+            },
             "file_share" => self.check_capability(Capability::CollabFilesShareExternal),
 
             // Browser / Preview
@@ -2030,7 +2045,7 @@ impl PolicyState {
             }
 
             // Hardware / KiCad / Altium / SolidCraft / Plan
-            "viewer_show" | "viewer_render" | "kicad_ipc_status" | "kicad_copper" | "kicad_heat" | "altium_status"
+            "viewer_show" | "viewer_render" | "mech_tab" | "kicad_ipc_status" | "kicad_copper" | "kicad_heat" | "altium_status"
             | "review_comments" | "plan_get" | "fab_profile" | "gerber_verify" => {
                 self.check_capability(Capability::BoardsRead)
             }
@@ -2301,6 +2316,7 @@ impl PolicyState {
                     | "push.test"
                     | "push.seen"
                     | "push.clear"
+                    | "push.mark_all_read"
                     | "desk.look"
                     | "tray.quit"
                     | "star.offer"
@@ -2537,8 +2553,8 @@ impl PolicyState {
             "mgmt.bom.alts" | "mgmt.life.part" => self.check_capability(Capability::PartsRead),
             "mgmt.bom.edit" => self.check_capability(Capability::PartsWrite),
             "review.release" => self.check_capability(Capability::PartsRelease),
-            "viewer.files" | "viewer.eda" | "viewer.watch" | "viewer.layers" | "viewer.probe" | "viewer.resync" | "viewer.info"
-            | "viewer.rail" | "kicad.watch" | "kicad.probe" | "kicad.resync" | "kicad.info" | "boards.list"
+            "viewer.files" | "viewer.eda" | "viewer.watch" | "viewer.layers" | "viewer.probe" | "viewer.resync" | "viewer.box_select" | "viewer.mech_select" | "viewer.info"
+            | "viewer.rail" | "kicad.watch" | "kicad.probe" | "kicad.resync" | "kicad.box_select" | "kicad.mech_select" | "kicad.info" | "boards.list"
             | "kicad.blood.scene" | "kicad.blood.review_focus" | "kicad.components" | "review.page" | "review.bom" | "review.checks"
             | "review.released" | "review.list" | "kicad.checks.list" | "kicad.checks.watch"
             | "plan.get" | "fab.profile" => self.check_capability(Capability::BoardsRead),
@@ -2826,20 +2842,28 @@ fn cache_path(home: &Path) -> PathBuf {
     home.join(CACHE_FILE)
 }
 
-fn write_cache(home: &Path, policy: &ResolvedPolicy) {
-    if crate::copy::on() {
-        return;
+// Serialize cache replacement and removal, never holding the policy reader lock over disk.
+static PENDING_CACHE: Mutex<BTreeMap<PathBuf, ResolvedPolicy>> = Mutex::new(BTreeMap::new());
+
+pub(super) fn retry_cache(home: &Path) {
+    let mut pending = PENDING_CACHE.lock().unwrap();
+    if pending.is_empty() { return }
+    let key = home_key(home);
+    if let Some(policy) = pending.get(&key) {
+        if write_cache(home, policy).is_ok() { pending.remove(&key); }
     }
-    let Ok(body) = serde_json::to_string_pretty(policy) else {
-        return;
-    };
-    let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(home);
+}
+
+fn write_cache(home: &Path, policy: &ResolvedPolicy) -> std::io::Result<()> {
+    if crate::copy::on() { return Ok(()) }
+    let body = serde_json::to_string_pretty(policy).map_err(std::io::Error::other)?;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(home)?;
     let tmp = home.join(format!(
         ".enterprise-policy-{}-{}.tmp",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::SeqCst)
     ));
-    let ok = std::fs::OpenOptions::new()
+    let result = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
@@ -2849,12 +2873,9 @@ fn write_cache(home: &Path, policy: &ResolvedPolicy) {
             f.write_all(b"\n")?;
             f.sync_all()
         })
-        .is_ok();
-    if ok {
-        let _ = std::fs::rename(&tmp, cache_path(home));
-    } else {
-        let _ = std::fs::remove_file(&tmp);
-    }
+        .and_then(|_| std::fs::rename(&tmp, cache_path(home)));
+    if result.is_err() { let _ = std::fs::remove_file(&tmp); }
+    result
 }
 
 fn remove_cache(home: &Path) {
@@ -2875,6 +2896,7 @@ pub struct PolicyTransition {
 /// updating the on-disk sanitized cache.
 pub fn set_active(home: &Path, mut policy: ResolvedPolicy) -> PolicyTransition {
     let key = home_key(home);
+    let mut pending = PENDING_CACHE.lock().unwrap();
     let mut g = store().write().unwrap();
     let prev = g.get(&key).and_then(|s| s.resolved());
     let dropped = prev.is_some_and(|b| privileges_dropped(&b.effective, &policy.effective));
@@ -2899,9 +2921,14 @@ pub fn set_active(home: &Path, mut policy: ResolvedPolicy) -> PolicyTransition {
         };
     }
     let policy_for_cache = policy.clone();
-    g.insert(key, PolicyState::Active(policy));
+    g.insert(key.clone(), PolicyState::Active(policy));
     drop(g);
-    write_cache(home, &policy_for_cache);
+    if let Err(e) = write_cache(home, &policy_for_cache) {
+        eprintln!("Enterprise policy is active but could not be saved ({e}). Will retry at the next sync.");
+        pending.insert(key, policy_for_cache);
+    } else {
+        pending.remove(&key);
+    }
     finish_initial_sync(home);
     PolicyTransition {
         privileges_dropped: dropped,
@@ -2913,6 +2940,8 @@ pub fn set_active(home: &Path, mut policy: ResolvedPolicy) -> PolicyTransition {
 /// Immediately fail closed on token revocation/expiry (`401`/`403`), purging any cached policy.
 pub fn set_revoked(home: &Path, reason: impl Into<String>) {
     let key = home_key(home);
+    let mut pending = PENDING_CACHE.lock().unwrap();
+    pending.remove(&key);
     remove_cache(home);
     store()
         .write()
@@ -2945,6 +2974,8 @@ pub fn set_unverified(home: &Path, reason: impl Into<String>) {
 /// Clear Enterprise policy state on sign-out (returns to `Unenrolled`).
 pub fn clear(home: &Path) {
     let key = home_key(home);
+    let mut pending = PENDING_CACHE.lock().unwrap();
+    pending.remove(&key);
     remove_cache(home);
     store().write().unwrap().remove(&key);
     finish_initial_sync(home);
@@ -2970,6 +3001,7 @@ pub fn state_for(home: &Path) -> PolicyState {
     match std::fs::read_to_string(&cp) {
         Ok(text) => match serde_json::from_str::<ResolvedPolicy>(&text) {
             Ok(p) => {
+                eprintln!("Using cached Enterprise policy from {} ms since the epoch. It may be older than the last policy applied, including any tighter restrictions, until sync succeeds.", p.synced_at_ms);
                 let st = PolicyState::Active(p);
                 store().write().unwrap().insert(key, st.clone());
                 st
@@ -2989,6 +3021,15 @@ pub fn state_for(home: &Path) -> PolicyState {
             reason: format!("could not read cached enterprise policy: {e}"),
         },
     }
+}
+
+/// For tests: `home` is signed in to a company whose policy allows everything but `deny`.
+#[cfg(test)]
+pub(crate) fn set_for_test(home: &Path, deny: &[Capability]) {
+    if !super::has_secrets_cached(home) { super::write_secrets(home, &serde_json::from_value(serde_json::json!({"url":"https://example.com","token":"t"})).unwrap()).unwrap(); }
+    let mut p = resolve_policy(None, None, 1000);
+    for c in &mut p.effective.capabilities { c.allowed = !deny.contains(&c.id); c.org_hard_denied = false; c.seat_tier_blocked = false; }
+    set_active(home, p);
 }
 
 /// Convenience wrappers against `state_for(home)`.
@@ -3338,6 +3379,12 @@ mod tests {
         assert!(st.check_web_url("https://pastebin.com/raw/1").is_err());
         assert!(st.check_web_url("https://reddit.com/r/rust").is_err());
 
+        let link = |url: &str| st.check_tool("link_open", &json!({"url":url}));
+        assert!(link("https://github.com/org/repo").is_ok());
+        assert!(link("backplane://thread/t1700000000-1").is_ok());
+        assert!(link("HTTPS://pastebin.com/raw/1").is_err());
+        assert!(link("https://github.com:invalid/").is_err());
+
         // Summary has zero boat branding.
         let summary = st.summary_json().to_string().to_ascii_lowercase();
         assert!(!summary.contains("boat"));
@@ -3489,6 +3536,35 @@ mod tests {
         assert!(st
             .check_permission_prompt("WebFetch", &json!({"url": "https://github.com/org/repo"}))
             .is_ok());
+    }
+
+    #[test]
+    fn failed_policy_save_retries_offline_and_never_restores_a_cleared_policy() {
+        let dir = crate::plat::tmp::dir("pol-retry");
+        let file = cache_path(&dir);
+        let old = dir.join("old");
+        set_active(&dir, resolve_policy(None, None, 1000));
+        std::fs::rename(&file, &old).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let mut tighter = resolve_policy(None, None, 2000);
+        tighter.effective.allowed_capabilities.clear();
+        set_active(&dir, tighter);
+        let current = store().read().unwrap().get(&home_key(&dir)).cloned().unwrap();
+        assert!(current.resolved().unwrap().effective.allowed_capabilities.is_empty());
+        retry_cache(&dir);
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(old, &file).unwrap();
+        retry_cache(&dir);
+        let disk: ResolvedPolicy = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(disk.synced_at_ms, 2000);
+        assert!(disk.effective.allowed_capabilities.is_empty());
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        set_active(&dir, resolve_policy(None, None, 3000));
+        clear(&dir);
+        std::fs::remove_dir(&file).unwrap();
+        retry_cache(&dir);
+        assert!(!file.exists());
     }
 
     #[tokio::test]

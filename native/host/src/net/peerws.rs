@@ -295,6 +295,14 @@ pub enum Frame {
     FarDelta(super::farprefetch::DeltaFrame),
 }
 
+fn unix_now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
+/// How long the last word to a removed machine may take before the connection closes without it.
+const LAST_WORD: Duration = Duration::from_secs(1);
+/// The last word: `link` was removed here. Signed as a request is, over words no request is made of.
+fn unlisted_word(secret: &str, link: &str, now: u64) -> Value { json!({"k":"unlisted","at":now,"sig":sign::header(secret, now, &format!("unlisted:{link}"))}) }
+fn said_unlisted(secret: &str, link: &str, now: u64, v: &Value) -> bool {
+    !secret.is_empty() && sign::check(secret, now, v["at"].as_u64().unwrap_or(0), &format!("unlisted:{link}"), v["sig"].as_str().unwrap_or(""))
+}
 /// One message as the messages that carry it.
 fn parts(b: Vec<u8>) -> Vec<Vec<u8>> {
     if b.len() <= WHOLE_MAX { return vec![b] }
@@ -1123,22 +1131,50 @@ async fn connect_outbound_with(
         .trim_start_matches('[')
         .trim_end_matches(']');
     let port = req.uri().port_u16().unwrap_or(if is_tls { 443 } else { 80 });
-    let tcp = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((host, port))).await??;
-    if settled(&hub.cfg.home, &link) { return Ok(()) }
-    // Once the other end has taken this one it has let go of the one in doubt, so this one is used also when the doubt is gone by then.
-    let beside = open(&hub.cfg.home, &link);
-    let _ = tcp.set_nodelay(true);
-    let life = Life::new();
-    let connector = if is_tls {
-        Connector::Rustls(tls_override.unwrap_or_else(default_tls_config))
-    } else {
-        Connector::Plain
+    let direct = async {
+        Ok::<_, anyhow::Error>(tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((host, port))).await??)
     };
-    let (ws, _) = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio_tungstenite::client_async_tls_with_config(req, Counted(tcp, life.clone()), Some(ws_config()), Some(connector)),
-    )
-    .await??;
+    let unlisted = std::sync::atomic::AtomicBool::new(false);
+    let handshake = |tcp| {
+        // One signed upgrade, even if both routes reach the same hub. Its
+        // replay check prevents a late second session replacing the winner.
+        let req = req.clone();
+        let (hub, link, tls_override, unlisted) = (&hub, &link, tls_override.clone(), &unlisted);
+        async move {
+            if settled(&hub.cfg.home, link) { return Ok(None) }
+            let beside = open(&hub.cfg.home, link);
+            let life = Life::new();
+            let connector = if is_tls {
+                Connector::Rustls(tls_override.unwrap_or_else(default_tls_config))
+            } else {
+                Connector::Plain
+            };
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio_tungstenite::client_async_tls_with_config(req, Counted(tcp, life.clone()), Some(ws_config()), Some(connector)),
+            ).await?;
+            // Keep the peer's removal notice even if the other route also fails.
+            if let Err(tokio_tungstenite::tungstenite::Error::Http(r)) = &result {
+                let body = r.body().as_deref().unwrap_or_default();
+                if r.status().as_u16() == 401 && String::from_utf8_lossy(body).trim() == super::peering::UNLISTED {
+                    unlisted.store(true, Ordering::Relaxed);
+                }
+            }
+            Ok(Some((result?.0, life, beside)))
+        }
+    };
+    let proxy = super::proxy::peer_proxy(host, is_tls);
+    let (ws, life, beside) = match super::proxy::dial(host, port, proxy, Duration::from_secs(20), direct, handshake).await {
+        Ok(Some(result)) => result,
+        Ok(None) => return Ok(()),
+        Err(e) => {
+            if unlisted.load(Ordering::Relaxed) {
+                hub.mirrors().set_unlisted(&link, true);
+                hub.mirrors().publish(&hub).await;
+            }
+            return Err(e);
+        }
+    };
     if !beside && open(&hub.cfg.home, &link) {
         return Ok(());
     }
@@ -1146,6 +1182,22 @@ async fn connect_outbound_with(
     Ok(())
 }
 
+/// Takes a session out of the list however it ends. Its own last lines do that too, but a task that is aborted, or breaks, never comes to them: its
+/// writer would hold the socket open, and both machines would show the other as connected for good and dial no new one.
+struct Listed { hub: Arc<Hub>, key: (PathBuf, String), handle: Arc<PeerHandle>, writer: Option<tokio::task::AbortHandle> }
+impl Drop for Listed {
+    fn drop(&mut self) {
+        if let Some(w) = &self.writer { w.abort() }
+        self.handle.life.end();
+        // (a lock another panic left behind is taken as it is: this may run while one unwinds)
+        let mut r = reg().lock().unwrap_or_else(|e| e.into_inner());
+        if !r.peers.get(&self.key).is_some_and(|p| Arc::ptr_eq(p, &self.handle)) { return }
+        r.peers.remove(&self.key);
+        drop(r);
+        let (hub, link) = (self.hub.clone(), self.key.1.clone());
+        if let Ok(rt) = tokio::runtime::Handle::try_current() { rt.spawn(async move { super::farview::peer_lost(&hub, &link).await; hub.far_peer_disconnected(&link); }); }
+    }
+}
 async fn run_session<S>(hub: Arc<Hub>, sync: Arc<FarSync>, link: String, ws: WebSocketStream<S>, life: Arc<Life>, ours: bool)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -1156,6 +1208,8 @@ where
     let pending_blob: Arc<Mutex<HashMap<u64, oneshot::Sender<(Value, Vec<u8>)>>>> = Default::default();
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let req_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_REQ));
+    // (kept for the last word: a removal deletes the file)
+    let secret = botnet::peer_secret(&hub.cfg.home, &link);
     let writer_shutdown = shutdown_tx.clone();
     let negotiated = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let handle = Arc::new(PeerHandle {
@@ -1200,9 +1254,11 @@ where
         }
         prev.is_some()
     };
+    let mut listed = Listed { hub: hub.clone(), key: key.clone(), handle: handle.clone(), writer: None };
     super::farslow::of(&hub.cfg.home, &link).fresh();
     if replaced { super::farview::moved(&hub, &link).await; }
     hub.mirrors().set_away(&link, false);
+    hub.mirrors().set_unlisted(&link, false);
     hub.mirrors().publish(&hub).await;
 
     // Scope negotiation and both dictionaries to this socket. A still-cached
@@ -1213,7 +1269,10 @@ where
     let (joins_tx, mut joins) = watch::channel(None::<bool>);
     let mut held = Vec::new();
     let alive = life.clone();
-    let writer = tokio::spawn(async move {
+    let (theirs, to) = (sync.clone(), link.clone());
+    let leave = Arc::new(tokio::sync::Notify::new());
+    let (left, shared) = (leave.clone(), secret.clone());
+    let mut writer = tokio::spawn(async move {
         let mut encoder = peerpack::History::default();
         let mut ready = Vec::with_capacity(peerpack::BATCH);
         let mut ping = tokio::time::interval(Duration::from_secs(super::quiet::PING));
@@ -1224,6 +1283,9 @@ where
                     if count == 0 { break }
                     let mut sent = 0;
                     while sent < count {
+                        // Every sender of the hub goes through here. Most of them do not ask whose connection this is, so it is asked here,
+                        // each time: nothing leaves for a machine that was removed, not even what was waiting already.
+                        if !theirs.mine(&to) { left.notify_one(); break }
                         let (b, n) = if outgoing.load(Ordering::Acquire) {
                             encoder.next(&mut ready[sent..])
                         } else {
@@ -1247,6 +1309,16 @@ where
                     }
                     ready.clear();
                 }
+                // The link is gone, and nothing else goes out. A machine that was removed is told so once, signed with the secret the two had;
+                // sync set off is not a removal.
+                _ = left.notified() => {
+                    if theirs.peering.table.with(|t| t.gone(&to)) {
+                        let b = encode_json(&unlisted_word(&shared, &to, unix_now()));
+                        let b = if outgoing.load(Ordering::Acquire) { encoder.next(&mut [b]).0 } else { b };
+                        let _ = tokio::time::timeout(LAST_WORD, async { if sink.send(Message::Binary(b)).await.is_ok() { let _ = sink.close().await; } }).await;
+                    }
+                    break
+                }
                 _ = async { tokio::select! { _ = ping.tick() => {} _ = alive.ping_wanted() => {} } } => {
                     if !matches!(tokio::time::timeout(WRITE_TIMEOUT, sink.send(Message::Ping(alive.ping()))).await, Ok(Ok(()))) { break }
                     alive.pinged();
@@ -1255,6 +1327,7 @@ where
         }
         let _ = writer_shutdown.send(true);
     });
+    listed.writer = Some(writer.abort_handle());
 
     // Apply incoming `TAG_FAR_DELTA` data batches in strict wire order so multi-page pipelined
     // streams never race on `tokio::spawn` and trigger spurious gap re-requests.
@@ -1269,10 +1342,17 @@ where
     };
 
     let mut last_rx = tokio::time::Instant::now();
+    let mut table = sync.peering.table.changes();
+    table.mark_changed(); // (it may have been removed since this connection was let in)
     loop {
         let msg = tokio::select! {
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() { break }
+                continue
+            }
+            // the machine was removed (or sync with it set off): the connection closes, for both ends
+            _ = table.changed() => {
+                if !sync.mine(&link) { break }
                 continue
             }
             _ = tokio::time::sleep_until(last_rx + IDLE_TIMEOUT) => {
@@ -1407,6 +1487,12 @@ where
                                         }
                                     }
                                 }
+                            }
+                            // that machine was removed there: shown here, and nothing is deleted
+                            "unlisted" if said_unlisted(&secret, &link, unix_now(), &v) => {
+                                hub.mirrors().set_unlisted(&link, true);
+                                hub.mirrors().publish(&hub).await;
+                                hub.bump_views();
                             }
                             "peer_draining" => {
                                 if sync.own(&link) {
@@ -1581,7 +1667,9 @@ where
         }
     }
 
-    writer.abort();
+    // the link itself is over: the writer has its last word to say, below, once nobody here waits on this connection any more
+    let over = !sync.mine(&link);
+    if over { leave.notify_one() } else { writer.abort() }
     drop(delta_tx);
     delta_worker.abort();
     // Only remove our own handle (a newer reconnect may have already replaced it).
@@ -1601,6 +1689,11 @@ where
     if removed_active {
         super::farview::peer_lost(&hub, &link).await;
         hub.far_peer_disconnected(&link);
+    }
+    if over {
+        // (read to the end, unheard: a socket closed on what was not read yet takes the last word back from the other end)
+        let _ = tokio::time::timeout(LAST_WORD, async { let _ = (&mut writer).await; while let Some(Ok(_)) = stream.next().await {} }).await;
+        writer.abort();
     }
 }
 
@@ -1955,6 +2048,140 @@ mod tests {
 
         conn.abort();
         srv.abort();
+    }
+
+    /// Two linked hubs with their connection open: (A, B, the link, and what must live as long as the test).
+    async fn joined(tag: &str) -> (crate::net::peering::tests::Node, crate::net::peering::tests::Node, String, Vec<tokio::task::JoinHandle<()>>) {
+        use crate::net::{farstore::FarStore, peering::tests::{know, link_by_code, node_extra}};
+        let (a, b) = (node_extra(&format!("{tag}-a"), false, false, None).await, node_extra(&format!("{tag}-b"), false, false, None).await);
+        know(&a, &b);
+        know(&b, &a);
+        let link = link_by_code(&a, &b).await;
+        let (sa, sb) = (FarSync::new(FarStore::open(&a.home).unwrap(), a.p.clone()), FarSync::new(FarStore::open(&b.home).unwrap(), b.p.clone()));
+        a.hub.set_far_router(Arc::new(crate::net::rpc::Router::with_copy(sa.clone(), false)));
+        b.hub.set_far_router(Arc::new(crate::net::rpc::Router::with_copy(sb.clone(), false)));
+        start(&a.hub, sa.clone());
+        start(&b.hub, sb.clone());
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        let (ha, hb, l2) = (a.hub.clone(), b.hub.clone(), link.clone());
+        let tasks = vec![
+            tokio::spawn(async move { while let Ok((s, _)) = l.accept().await { let h = ha.clone(); tokio::spawn(async move { let _ = crate::wire::serve(h, s).await; }); } }),
+            tokio::spawn(async move { let _ = connect_outbound(hb, sb, l2, url).await; }),
+        ];
+        assert!(until(|| connected(&a.home, &link) && connected(&b.home, &link)).await, "the two hold their connection");
+        (a, b, link, tasks)
+    }
+    async fn until(f: impl Fn() -> bool) -> bool {
+        for _ in 0..3000 { if f() { return true } tokio::time::sleep(Duration::from_millis(20)).await }
+        false
+    }
+    /// The next streamed text `at` is told of the other machine's thread t1, None when none comes in `wait`.
+    async fn heard(rx: &mut tokio::sync::broadcast::Receiver<Value>, thread: &str, wait: Duration) -> Option<String> {
+        tokio::time::timeout(wait, async {
+            loop { if let Ok(f) = rx.recv().await { if f["t"] == "delta" && f["thread"] == thread { return f["text"].as_str().unwrap_or("").to_string() } } }
+        }).await.ok()
+    }
+
+    /// Every road to a removal ends in this one line of the log (the Machines page, bots.unpeer, a deleted Cloud VM, a revoked invitation).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removed_machine_hears_nothing_more_and_the_connection_closes_at_both_ends() {
+        let long = Duration::from_secs(60);
+        for road in ["removed", "sync off"] {
+            let (a, b, link, tasks) = joined(&format!("peerws-gone-{}", road.len())).await;
+            let (far_a, mut at_b) = (far::id(&link, "t1"), b.hub.frames.subscribe());
+            a.hub.live_delta("t1", "before").await.unwrap();
+            assert_eq!(heard(&mut at_b, &far_a, long).await.as_deref(), Some("before"), "{road}: linked, B is told what A's agent writes");
+            // another link's removal and a new name of this one leave the connection alone
+            let session = reg().lock().unwrap().peers[&(a.home.to_path_buf(), link.clone())].clone();
+            a.hub.commit_many(&[json!({"$":"PeerSet","id":"another","name":"","url":"","revoked":true,"at":5}), json!({"$":"PeerSet","id":link,"name":"renamed","url":"","revoked":false,"at":5})]).await.unwrap();
+            a.hub.live_delta("t1", "still").await.unwrap();
+            assert_eq!(heard(&mut at_b, &far_a, long).await.as_deref(), Some("still"), "{road}");
+            assert!(Arc::ptr_eq(&session, &reg().lock().unwrap().peers[&(a.home.to_path_buf(), link.clone())]), "{road}: the same connection");
+
+            let e = if road == "removed" { json!({"$":"PeerSet","id":link,"name":"","url":"","revoked":true,"at":6}) } else { json!({"$":"SettingSet","key":crate::net::machines::sync_key("renamed"),"value":"off","at":6}) };
+            a.hub.commit(&e).await.unwrap();
+            // straight after the press, through the handle a sender may still hold
+            for n in 0..50 { a.hub.live_delta("t1", &format!("after {n}")).await.unwrap(); let _ = session.tx.try_send(encode_json(&json!({"k":"live","thread":"t1","text":"held"}))); }
+            assert_eq!(heard(&mut at_b, &far_a, Duration::from_secs(3)).await, None, "{road}: nothing of A reaches B any more");
+            assert!(until(|| !connected(&a.home, &link)).await, "{road}: A let go of it");
+            assert!(until(|| !connected(&b.home, &link)).await, "{road}: and so B's end closed");
+            for t in tasks { t.abort() }
+        }
+    }
+
+    /// The machine that was removed is told so on the open connection (no other road is left open here), shows it, and keeps everything it had.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removed_machine_is_told_and_deletes_nothing_by_itself() {
+        for road in ["removed", "sync off"] {
+            let (a, b, link, tasks) = joined(&format!("peerws-told-{}", road.len())).await;
+            tasks[0].abort(); // A takes no new connection: what B learns, it learns on this one
+            let said = || b.hub.mirrors().unlisted(&link);
+            assert!(!said(), "{road}: linked");
+            let secret = botnet::peer_secret(&b.home, &link);
+            let events = b.hub.store.len();
+            if road == "removed" {
+                a.hub.commit(&json!({"$":"PeerSet","id":link,"name":"","url":"","revoked":true,"at":6})).await.unwrap();
+                a.p.unpeered(&link); // (as the press does: the secret is deleted at once)
+            } else {
+                let name = a.p.table.with(|t| t.peer(&link).unwrap().name.clone());
+                a.hub.commit(&json!({"$":"SettingSet","key":crate::net::machines::sync_key(&name),"value":"off","at":6})).await.unwrap();
+            }
+            assert!(until(|| !connected(&b.home, &link)).await, "{road}: B's end closed");
+            assert_eq!(said(), road == "removed", "{road}: only a removal is told as one");
+            assert!(b.p.table.with(|t| !t.gone(&link)), "{road}: B still has the link");
+            assert!(!secret.is_empty() && botnet::peer_secret(&b.home, &link) == secret, "{road}: and its secret");
+            let new = b.hub.store.range(events, b.hub.store.len()).unwrap_or_default();
+            assert!(!new.iter().any(|l| l.contains("PeerSet") || l.contains("Deleted")), "{road}: B wrote nothing of it: {new:?}");
+            for t in tasks { t.abort() }
+        }
+    }
+    /// B was off when it was removed: it hears it when it dials again. The refusal comes from A as it runs, its own table and its own secrets.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_machine_removed_while_it_was_off_learns_it_when_it_dials() {
+        let (a, b, link, tasks) = joined("peerws-late").await;
+        tasks[1].abort();
+        assert!(until(|| !connected(&a.home, &link) && !connected(&b.home, &link)).await);
+        a.hub.commit(&json!({"$":"PeerSet","id":link,"name":"","url":"","revoked":true,"at":6})).await.unwrap();
+        a.p.unpeered(&link);
+        assert!(!b.hub.mirrors().unlisted(&link));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        let ha = a.hub.clone();
+        let served = tokio::spawn(async move { while let Ok((s, _)) = l.accept().await { let h = ha.clone(); tokio::spawn(async move { let _ = crate::wire::serve(h, s).await; }); } });
+        let sb = reg().lock().unwrap().syncs[&b.home.to_path_buf()].clone();
+        assert!(connect_outbound(b.hub.clone(), sb, link.clone(), url).await.is_err(), "A lets it in no more");
+        assert!(b.hub.mirrors().unlisted(&link), "and B says why");
+        assert!(b.p.table.with(|t| !t.gone(&link)) && !botnet::peer_secret(&b.home, &link).is_empty(), "nothing is deleted at B");
+        served.abort();
+        for t in tasks { t.abort() }
+    }
+    #[test]
+    fn only_the_two_that_share_the_secret_can_say_a_machine_was_removed_and_only_now() {
+        let (secret, now) = ("ab".repeat(32), 1_900_000_000);
+        let word = unlisted_word(&secret, "p1", now);
+        assert!(said_unlisted(&secret, "p1", now, &word));
+        assert!(!said_unlisted(&"cd".repeat(32), "p1", now, &word), "another secret");
+        assert!(!said_unlisted("", "p1", now, &unlisted_word("", "p1", now)), "no secret");
+        assert!(!said_unlisted(&secret, "p2", now, &word), "another link");
+        assert!(!said_unlisted(&secret, "p1", now + 3600, &word), "an old one, played again");
+        assert!(!said_unlisted(&secret, "p1", now, &json!({"k":"unlisted"})), "unsigned");
+    }
+    /// The other end reads nothing at all: the last word is given up after its second, not after a write's ten.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removal_does_not_wait_for_a_machine_that_reads_nothing() {
+        let (a, _b, link, tasks) = joined("peerws-stuck").await;
+        let sa = reg().lock().unwrap().syncs[&a.home.to_path_buf()].clone();
+        let (near, _far) = tokio::io::duplex(64); // (smaller than the first message: the writer stands in it)
+        let ws = WebSocketStream::from_raw_socket(near, tokio_tungstenite::tungstenite::protocol::Role::Server, Some(ws_config())).await;
+        let session = tokio::spawn(run_session(a.hub.clone(), sa, link.clone(), ws, Life::new(), false));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!session.is_finished(), "the connection stands");
+        let t0 = std::time::Instant::now();
+        a.hub.commit(&json!({"$":"PeerSet","id":link,"name":"","url":"","revoked":true,"at":6})).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(60), session).await.expect("it ends").unwrap();
+        assert!(t0.elapsed() < WRITE_TIMEOUT - Duration::from_secs(2), "took {:?}", t0.elapsed());
+        for t in tasks { t.abort() }
     }
 
     #[tokio::test(flavor = "multi_thread")]

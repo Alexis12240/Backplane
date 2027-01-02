@@ -12,6 +12,23 @@ fn sv(s: &str) -> S { s.chars().collect() }
 fn starts(s: &[char], p: &str) -> bool { let p: Vec<char> = p.chars().collect(); s.len() >= p.len() && s[..p.len()] == p[..] }
 
 pub fn is_web(s: &str) -> bool { s.starts_with("http://") || s.starts_with("https://") }
+/// An address the browser or the mail app opens: never a file.
+pub fn is_outside(s: &str) -> bool { is_web(s) || s.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("mailto:")) }
+/// A plain mail address: `person@example.com` (not `git@host:path`, `pkg@1.2.3` or `@scope/name`).
+fn is_mail(s: &str) -> bool {
+    let Some((who, host)) = s.split_once('@') else { return false };
+    let labels: Vec<&str> = host.split('.').collect();
+    !who.is_empty() && who.chars().all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c)) && !who.starts_with('.') && labels.len() > 1
+        && labels.iter().all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        && labels.last().is_some_and(|l| l.len() > 1 && l.chars().all(|c| c.is_ascii_alphabetic()))
+}
+/// `mailto:` one address, with a subject, a body, cc and bcc at most: no other header (an attachment) comes from a message.
+fn mail_href(u: &str) -> bool {
+    let Some(rest) = u.get(..7).filter(|p| p.eq_ignore_ascii_case("mailto:")).map(|_| &u[7..]) else { return false };
+    let (to, q) = rest.split_once('?').unwrap_or((rest, ""));
+    is_mail(to) && !u.contains(char::is_whitespace)
+        && q.split('&').filter(|p| !p.is_empty()).all(|p| matches!(p.split('=').next().unwrap_or("").to_ascii_lowercase().as_str(), "subject" | "body" | "cc" | "bcc"))
+}
 fn valid(s: &str) -> bool { is_web(s) && s != "http://" && s != "https://" }
 
 /// A single `http://` or `https://` address with a non-empty host and no whitespace or delimiter characters.
@@ -602,17 +619,38 @@ fn text_step(mut acc: S, out: &mut Vec<Piece>, c: char, t: &[char]) -> Scan {
 fn stops(c: char) -> bool { c.is_ascii_whitespace() || c == '\u{b}' || matches!(c, '<' | '>' | '"' | '`') }
 fn punct(c: char) -> bool { matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '\'' | ']') }
 
+/// The words of a pending picture's marker: `![pending: the release graphic](/abs/graphic.png)` says "the release graphic", `![pending](…)` the
+/// file's name. None for any other picture, and for an address that is not a file path.
+pub fn pending_label(label: &str, dest: &str) -> Option<String> {
+    let l = label.trim();
+    let head = l.get(..7).filter(|h| h.eq_ignore_ascii_case("pending"))?;
+    let rest = &l[head.len()..];
+    if !(rest.is_empty() || rest.starts_with(':')) { return None }
+    let (d, _) = unwrap_angle(dest);
+    if is_web(d) || refs::parse(d).is_some() { return None }
+    let words = rest.trim_start_matches(':').trim();
+    if !words.is_empty() { return Some(words.to_string()) }
+    let name = refs::unpct(d.rsplit(['/', '\\']).next().unwrap_or(d));
+    (!name.is_empty()).then_some(name)
+}
 fn piece(m: Option<Ref>, label: String, url: String) -> Piece { match m { Some(r) => Piece::Ref(label, refs::uri(&r), false), None => Piece::Link(label, url) } }
 
 /// Link.url_end: a bare address ended: trailing sentence punctuation (and a ) it did not open) goes back to the text
 fn url_end(acc: S, u: S, out: &mut Vec<Piece>) -> S {
     // walk from the end, cutting while the char trims
     let mut keep = u.len();
+    let mut excess = None;
     while keep > 0 {
         let c = u[keep - 1];
-        let pre = &u[..keep];
-        let cut = punct(c) || (c == ')' && pre.iter().filter(|&&x| x == ')').count() > pre.iter().filter(|&&x| x == '(').count());
-        if cut { keep -= 1 } else { break }
+        if c == ')' {
+            // Only closing parentheses and punctuation are removed from this suffix.
+            let n = excess.get_or_insert_with(|| u.iter().fold(0isize, |n, c| match c {
+                ')' => n + 1, '(' => n - 1, _ => n,
+            }));
+            if *n <= 0 { break }
+            *n -= 1;
+        } else if !punct(c) { break }
+        keep -= 1;
     }
     let url = st(&u[..keep]); let moved: S = u[keep..].to_vec();
     if valid(&url) || refs::parse(&url).is_some() {
@@ -627,6 +665,7 @@ fn href_ok(u: &str, acc: &[char]) -> bool {
     if refs::parse(u).is_some() { return !bang(acc) }
     if valid(u) { return true }
     if bang(acc) { return false }
+    if mail_href(u) { return true }
     if file_url_rest_ok(u, angled) || share_route(u).is_some() { return true }
     let t = target(u);
     if is_ref(&t, true) { return true }
@@ -639,8 +678,8 @@ fn href_ok(u: &str, acc: &[char]) -> bool {
         && no_bad_ws
 }
 
-fn lab_raw(acc: &[char], l: &[char]) -> S { let mut a = acc.to_vec(); a.push('['); a.extend_from_slice(l); a }
-fn href_raw(acc: &[char], l: &[char], u: &[char]) -> S { let mut a = lab_raw(acc, l); a.push(']'); a.push('('); a.extend_from_slice(u); a }
+fn lab_raw(mut a: S, l: &[char]) -> S { a.push('['); a.extend_from_slice(l); a }
+fn href_raw(acc: S, l: &[char], u: &[char]) -> S { let mut a = lab_raw(acc, l); a.push(']'); a.push('('); a.extend_from_slice(u); a }
 
 /// Link.go: the scan over the whole text
 fn scan(s: &[char]) -> Vec<Piece> {
@@ -655,12 +694,12 @@ fn scan(s: &[char]) -> Vec<Piece> {
             }
             Scan::Lab(acc, mut l) => {
                 if c == ']' { Scan::Mid(acc, l) }
-                else if c == '\n' || c == '[' { let a = lab_raw(&acc, &l); text_step(a, &mut out, c, t) }
+                else if c == '\n' || c == '[' { let a = lab_raw(acc, &l); text_step(a, &mut out, c, t) }
                 else { l.push(c); Scan::Lab(acc, l) }
             }
             Scan::Mid(acc, l) => {
                 if c == '(' { Scan::Href(acc, l, vec![], 0) }
-                else { let mut a = lab_raw(&acc, &l); a.push(']'); text_step(a, &mut out, c, t) }
+                else { let mut a = lab_raw(acc, &l); a.push(']'); text_step(a, &mut out, c, t) }
             }
             Scan::Href(acc, l, mut u, pd) => {
                 if c == ')' && pd == 0 {
@@ -672,24 +711,29 @@ fn scan(s: &[char]) -> Vec<Piece> {
                             text(&before, &mut out);
                             out.push(Piece::Img(st(&l), src));
                             Scan::Text(vec![])
+                        } else if let Some(said) = pending_label(&st(&l), &us) {
+                            // a picture still to be written (`![pending: words](/abs/path.png)`): its words, its card stands under the message
+                            let mut before = acc; before.pop();
+                            text(&before, &mut out);
+                            out.push(piece(None, said, target(&us))); Scan::Text(vec![])
                         } else if href_ok(&us, &acc) {
                             text(&acc, &mut out);
                             let label = if l.is_empty() { us.clone() } else { st(&l) };
                             let (clean_u, _) = unwrap_angle(&us);
                             out.push(piece(refs::parse(clean_u), label, target(&us))); Scan::Text(vec![])
-                        } else { let mut a = href_raw(&acc, &l, &u); a.push(')'); Scan::Text(a) }
+                        } else { let mut a = href_raw(acc, &l, &u); a.push(')'); Scan::Text(a) }
                     } else if href_ok(&us, &acc) {
                         text(&acc, &mut out);
                         let label = if l.is_empty() { us.clone() } else { st(&l) };
                         let (clean_u, _) = unwrap_angle(&us);
                         out.push(piece(refs::parse(clean_u), label, target(&us))); Scan::Text(vec![])
-                    } else { let mut a = href_raw(&acc, &l, &u); a.push(')'); Scan::Text(a) }
+                    } else { let mut a = href_raw(acc, &l, &u); a.push(')'); Scan::Text(a) }
                 } else if c == '(' {
                     u.push(c); Scan::Href(acc, l, u, pd + 1)
                 } else if c == ')' {
                     u.push(c); Scan::Href(acc, l, u, pd - 1)
                 } else if stops(c) && !(u.first() == Some(&'<') && !u.contains(&'>') && c == ' ') {
-                    let a = href_raw(&acc, &l, &u); text_step(a, &mut out, c, t)
+                    let a = href_raw(acc, &l, &u); text_step(a, &mut out, c, t)
                 } else { u.push(c); Scan::Href(acc, l, u, pd) }
             }
         };
@@ -698,9 +742,9 @@ fn scan(s: &[char]) -> Vec<Piece> {
     match sc {
         Scan::Text(acc) => text(&acc, &mut out),
         Scan::Url(acc, u) => { let a = url_end(acc, u, &mut out); text(&a, &mut out) }
-        Scan::Lab(acc, l) => text(&lab_raw(&acc, &l), &mut out),
-        Scan::Mid(acc, l) => { let mut a = lab_raw(&acc, &l); a.push(']'); text(&a, &mut out) }
-        Scan::Href(acc, l, u, _) => text(&href_raw(&acc, &l, &u), &mut out),
+        Scan::Lab(acc, l) => text(&lab_raw(acc, &l), &mut out),
+        Scan::Mid(acc, l) => { let mut a = lab_raw(acc, &l); a.push(']'); text(&a, &mut out) }
+        Scan::Href(acc, l, u, _) => text(&href_raw(acc, &l, &u), &mut out),
     }
     out
 }
@@ -796,6 +840,13 @@ fn bare_flush(b: &mut Bw) {
             b.txt = w[(l + core.len()).min(n)..].to_vec(); b.bang = false;
             return;
         }
+        if is_mail(&cs) && b.image == 0 {
+            let mut txt = std::mem::take(&mut b.txt); txt.extend_from_slice(&w[..l]);
+            text(&txt, &mut b.out);
+            b.out.push(Piece::Link(cs.clone(), format!("mailto:{cs}")));
+            b.txt = w[(l + core.len()).min(n)..].to_vec(); b.bang = false;
+            return;
+        }
         if is_path(&cs) || is_design(&cs) || file_url(&cs) {
             let mut txt = std::mem::take(&mut b.txt); txt.extend_from_slice(&w[..l]);
             text(&txt, &mut b.out);
@@ -809,7 +860,7 @@ fn bare_flush(b: &mut Bw) {
 }
 
 fn bare_text(s: &str) -> Vec<Piece> {
-    if !(s.contains('/') || s.contains('-') || s.split_whitespace().any(|w| is_design(w.trim_matches(|c: char| wrap(c) || after(c))))) { return vec![Piece::Text(s.to_string())] }
+    if !(s.contains('/') || s.contains('-') || s.contains('@') || s.contains('.') && s.split_whitespace().any(|w| w.contains('.') && is_design(w.trim_matches(|c: char| wrap(c) || after(c))))) { return vec![Piece::Text(s.to_string())] }
     let mut b = Bw { txt: vec![], word: vec![], out: vec![], image: 0, bang: false };
     for c in s.chars() {
         if c.is_ascii_whitespace() || c == '\u{b}' {
@@ -824,6 +875,10 @@ fn bare_text(s: &str) -> Vec<Piece> {
 
 /// Link.pieces: text as runs of plain text and links, in order
 pub fn pieces(s: &str) -> Vec<Piece> {
+    // scan leaves a single text run unless it can start a label or a URL.
+    // Bare paths, design names and IDs still go through their own recognizer.
+    if s.is_empty() { return vec![] }
+    if !s.contains('[') && !s.contains("://") { return bare_text(s) }
     let mut out = Vec::new();
     for p in scan(&sv(s)) { match p { Piece::Text(t) => out.extend(bare_text(&t)), o => out.push(o) } }
     out
@@ -833,6 +888,29 @@ pub fn pieces(s: &str) -> Vec<Piece> {
 mod tests {
     use super::*;
     fn t(s: &str) -> Vec<Piece> { pieces(s) }
+    #[test] fn plain_mail_addresses_are_links() {
+        let m = |s: &str| Piece::Link(s.into(), format!("mailto:{s}"));
+        assert_eq!(t("write (person@example.com), or"), vec![Piece::Text("write (".into()), m("person@example.com"), Piece::Text("), or".into())]);
+        assert_eq!(t("a.b+c@mail.example.org."), vec![m("a.b+c@mail.example.org"), Piece::Text(".".into())]);
+        for s in ["@ada look", "bun install left-pad@1.2.3", "git@example.com:o/r.git", "@types/node", "a@b", "x@@example.com"] { assert!(t(s).iter().all(|p| !matches!(p, Piece::Link(_, u) if u.starts_with("mailto:"))), "{s}: {:?}", t(s)); }
+        assert_eq!(t("[x](mailto:person@example.com?attach=/etc/passwd)").iter().filter(|p| matches!(p, Piece::Link(l, _) if l == "x")).count(), 0);
+        let mut n = crate::nodes_json(&crate::render("[mail](mailto:person@example.com?subject=Hi) and sam@example.com"));
+        filter_file_links(&mut n, &|_| false);
+        let s = serde_json::to_string(&n).unwrap();
+        assert!(s.contains(r#""href":"mailto:person@example.com?subject=Hi","file":false"#) && s.contains(r#""href":"mailto:sam@example.com","file":false"#), "{s}");
+    }
+    #[test] fn plain_runs_match_the_full_link_scan() {
+        for text in ["", "one é\n二", "x.pcb and main.kicad_sch", "t1234567890-1", "/a/b",
+                     "[label](https://example.org)", "https://example.org", "backplane://settings/cad",
+                     "main.kicad_pcb.", "a [broken", "see ~/a.txt", "![x](a.png)",
+                     "write person@example.com, or", "mailto:person@example.com", "<mailto:person@example.com>", "bun install left-pad@1.2.3"] {
+            let mut expected = Vec::new();
+            for piece in scan(&sv(text)) {
+                match piece { Piece::Text(t) => expected.extend(bare_text(&t)), other => expected.push(other) }
+            }
+            assert_eq!(pieces(text), expected, "{text}");
+        }
+    }
     #[test] fn design_files_named_alone_and_file_addresses_are_links() {
         assert_eq!(t("see main.kicad_sch now"), vec![Piece::Text("see ".into()), Piece::Link("main.kicad_sch".into(), "main.kicad_sch".into()), Piece::Text(" now".into())]);
         assert_eq!(t("(case.STEP)."), vec![Piece::Text("(".into()), Piece::Link("case.STEP".into(), "case.STEP".into()), Piece::Text(").".into())]);

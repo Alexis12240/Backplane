@@ -171,6 +171,7 @@ struct DataPlanFloorplannerView: View {
     @State private var dragPreview: (id: String, patch: PlanOptimisticPatch)? = nil
     @State private var undoStack: [PlanUndoEntry] = []
     @State private var errMsg = ""
+    @State private var lastNoteError = ""
 
     // Active drag / finger-lift HUD state
     enum DragKind {
@@ -182,10 +183,11 @@ struct DataPlanFloorplannerView: View {
     @State private var dragWorldCoord: [Double]? = nil
     @State private var dragScreenPt: CGPoint? = nil
 
+    @State private var panelMemo = PlanPanelMemo()
     private var rawPanel: PlanPanel? {
         let _ = client.mgmtRev
         guard let d = client.mgmtRaw("plan") else { return nil }
-        return PlanFloorplannerLogic.unwrapPanel(from: d)
+        return panelMemo.read(d)
     }
 
     private func canonicalPro(from base: PlanPanel) -> String {
@@ -325,11 +327,15 @@ struct DataPlanFloorplannerView: View {
                             }
                         },
                         onNote: { text in
-                            Task {
-                                do {
-                                    let sendBase = max(panel.revision, ackedRev)
-                                    _ = try await client.planUpdate(pro, ops: [["op": "note", "target": item.item.id, "text": text]], base: sendBase)
-                                } catch { errMsg = error.localizedDescription }
+                            let sendBase = max(panel.revision, ackedRev)
+                            do {
+                                _ = try await client.planUpdate(pro, ops: [["op": "note", "target": item.item.id, "text": text]], base: sendBase)
+                                errMsg = PlanNoteDraft.afterSuccess(pageError: errMsg, noteError: lastNoteError)
+                                lastNoteError = ""
+                            } catch {
+                                lastNoteError = error.localizedDescription
+                                errMsg = lastNoteError
+                                throw error
                             }
                         }
                     )
@@ -379,10 +385,10 @@ struct DataPlanFloorplannerView: View {
                 Spacer(minLength: 4)
                 HStack(spacing: 0) {
                     toggleChip(Tr.k("gpui.bots.recall.on"), active: panel.on) {
-                        Task { try? await client.planEnable(pro, on: true) }
+                        planAction { try await client.planEnable(pro, on: true) }
                     }
                     toggleChip(Tr.k("gpui.bots.recall.off"), active: !panel.on) {
-                        Task { try? await client.planEnable(pro, on: false) }
+                        planAction { try await client.planEnable(pro, on: false) }
                     }
                 }
             }
@@ -396,10 +402,16 @@ struct DataPlanFloorplannerView: View {
         }
     }
 
+    private func planAction(_ send: @escaping @MainActor () async throws -> Void) {
+        Task { @MainActor in
+            if let problem = await PlanFloorplannerLogic.actionFailure(send) { errMsg = problem }
+        }
+    }
+
     private func triggerPrimaryAction(_ action: String, blockerId: String, pro: String) {
         switch action {
         case "enable":
-            Task { try? await client.planEnable(pro, on: true) }
+            planAction { try await client.planEnable(pro, on: true) }
         case "generate", "use_seed":
             Task {
                 do { try await client.planSeed(pro, redo: false) }
@@ -411,11 +423,11 @@ struct DataPlanFloorplannerView: View {
                 catch { errMsg = error.localizedDescription }
             }
         case "stop":
-            Task { try? await client.planStop(pro) }
+            planAction { try await client.planStop(pro) }
         case "resume":
-            Task { try? await client.planResume(pro) }
+            planAction { try await client.planResume(pro) }
         case "verify":
-            Task { try? await client.planVerify(pro) }
+            planAction { try await client.planVerify(pro) }
         case "redo":
             Task {
                 do { try await client.planSeed(pro, redo: true) }
@@ -587,11 +599,11 @@ struct DataPlanFloorplannerView: View {
                             Spacer(minLength: 4)
                             if hasAwait {
                                 Button(Tr.k("gpui.mgmt.plan.layer")) {
-                                    Task { try? await client.planApprove(pro, layer: l.layer, ids: [], approve: true) }
+                                    planAction { try await client.planApprove(pro, layer: l.layer, ids: [], approve: true) }
                                 }
                                 .buttonStyle(DButton(compact: true))
                                 Button(Tr.k("gpui.mgmt.plan.reject")) {
-                                    Task { try? await client.planApprove(pro, layer: l.layer, ids: [], approve: false) }
+                                    planAction { try await client.planApprove(pro, layer: l.layer, ids: [], approve: false) }
                                 }
                                 .buttonStyle(DButton(compact: true))
                             }
@@ -636,11 +648,11 @@ struct DataPlanFloorplannerView: View {
                                 HStack(spacing: 6) {
                                     if it.state == "proposed" || it.state == "edited" {
                                         Button(Tr.k("android.hub.machines.approve")) {
-                                            Task { try? await client.planApprove(pro, layer: "", ids: [it.id], approve: true) }
+                                            planAction { try await client.planApprove(pro, layer: "", ids: [it.id], approve: true) }
                                         }
                                         .buttonStyle(DButton(compact: true))
                                         Button(Tr.k("gpui.mgmt.plan.reject")) {
-                                            Task { try? await client.planApprove(pro, layer: "", ids: [it.id], approve: false) }
+                                            planAction { try await client.planApprove(pro, layer: "", ids: [it.id], approve: false) }
                                         }
                                         .buttonStyle(DButton(compact: true))
                                     } else if it.state == "blocked" {
@@ -650,12 +662,12 @@ struct DataPlanFloorplannerView: View {
                                         .buttonStyle(DButton(compact: true))
                                     } else if it.state == "failed" {
                                         Button(Tr.k("tools.retry")) {
-                                            Task { try? await client.planApprove(pro, layer: "", ids: [it.id], approve: true) }
+                                            planAction { try await client.planApprove(pro, layer: "", ids: [it.id], approve: true) }
                                         }
                                         .buttonStyle(DButton(compact: true))
                                     } else if it.state == "rejected" {
                                         Button(Tr.k("android.hub.machines.approve")) {
-                                            Task { try? await client.planApprove(pro, layer: "", ids: [it.id], approve: true) }
+                                            planAction { try await client.planApprove(pro, layer: "", ids: [it.id], approve: true) }
                                         }
                                         .buttonStyle(DButton(compact: true))
                                     }
@@ -731,11 +743,11 @@ struct DataPlanFloorplannerView: View {
                 .accessibilityIdentifier("plan.fit")
                 if hasAwaiting {
                     Button(Tr.k("android.hub.machines.approve")) {
-                        Task { try? await client.planApprove(pro, layer: curLayer, ids: [], approve: true) }
+                        planAction { try await client.planApprove(pro, layer: curLayer, ids: [], approve: true) }
                     }
                     .buttonStyle(DButton(compact: true))
                     Button(Tr.k("gpui.mgmt.plan.reject")) {
-                        Task { try? await client.planApprove(pro, layer: curLayer, ids: [], approve: false) }
+                        planAction { try await client.planApprove(pro, layer: curLayer, ids: [], approve: false) }
                     }
                     .buttonStyle(DButton(compact: true))
                 }
@@ -1463,9 +1475,9 @@ private struct PlanItemInspectorSheet: View {
     let onApprove: (Bool) -> Void
     let onSteer: () -> Void
     let onCommit: (PlanOptimisticPatch) -> Void
-    let onNote: (String) -> Void
+    let onNote: @MainActor (String) async throws -> Void
 
-    @State private var noteText = ""
+    @State private var note = PlanNoteDraft()
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -1558,17 +1570,22 @@ private struct PlanItemInspectorSheet: View {
 
             DLine()
             HStack(spacing: 6) {
-                TextField(Tr.k("gpui.mgmt.plan.note.placeholder"), text: $noteText)
+                TextField(Tr.k("gpui.mgmt.plan.note.placeholder"), text: $note.text).disabled(note.busy)
                     .dmono(12).padding(.horizontal, 10).frame(height: 36).dbox()
                 Button(Tr.k("gpui.mgmt.plan.addnote")) {
-                    let t = noteText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !t.isEmpty else { return }
-                    noteText = ""
-                    onNote(t)
-                    dismiss()
+                    let t = note.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !note.busy, !t.isEmpty else { return }
+                    note.busy = true
+                    Task {
+                        do {
+                            try await onNote(t)
+                            if note.finish(error: nil) { dismiss() }
+                        } catch { _ = note.finish(error: error.localizedDescription) }
+                    }
                 }.buttonStyle(DButton(primary: true, compact: true))
-                    .disabled(noteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(note.busy || note.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
+            if !note.problem.isEmpty { Text(Tr.t(note.problem)).dmono(11).foregroundStyle(BackplaneDesign.bad) }
             Spacer(minLength: 0)
         }
         .padding(14)

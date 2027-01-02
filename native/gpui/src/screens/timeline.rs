@@ -42,6 +42,8 @@ pub struct Registry {
     pub drag_pos: Option<Point<Pixels>>,
     pub drag_scrolling: bool,
     export: Option<(Point<Pixels>, Link, DragOwner)>,
+    /// The link a plain press went down on: where, and the entry it is in. Its release opens it, whatever was redrawn under the pointer since.
+    pressed: Option<(Point<Pixels>, Link, String)>,
     /// The entry being drawn and how many blocks it has had so far: a block's identity is (entry id, index in entry).
     entry_id: String, idx: usize,
     /// The selection as the person made it, by identity; `sel` is that resolved to this frame's ordinals.
@@ -101,7 +103,7 @@ impl Default for Registry {
     fn default() -> Self {
         Self {
             blocks: Vec::new(), dragging: false, entry: 0, click_seq: 0,
-            drag_surface: None, asks_away: vec![], drag_mode: DragMode::Char, drag_origin: None, drag_pos: None, drag_scrolling: false, export: None,
+            drag_surface: None, asks_away: vec![], drag_mode: DragMode::Char, drag_origin: None, drag_pos: None, drag_scrolling: false, export: None, pressed: None,
             entry_id: String::new(), idx: 0, keyed: None, sel: Selection::default(), copies: Vec::new(), copy_seen: 0,
             hover: String::new(), tip: None, design: Default::default(), app: None, cell_row: None, cells: 0,
             seen: Default::default(), by_id: Default::default(),
@@ -372,7 +374,6 @@ impl Registry {
         self.dragging = true; self.drag_surface = Some(rows_only); self.drag_pos = Some(p);
         clicks >= 2 && direct
     }
-    pub fn link_at(&self, pos: Pos) -> Option<&Link> { self.blocks.get(pos.block)?.links.iter().find(|(r, _)| r.contains(&pos.off)).map(|(_, l)| l) }
     /// The chip drawn at `p` in the block of `pos` (a chip is one place to the selection, its start or its end, so its own box says whether the pointer is on it).
     pub fn chip_at(&self, pos: Pos, p: Point<Pixels>) -> Option<(Range<usize>, Bounds<Pixels>, &ChipPaint)> {
         let Some(BlockLayout::Flow(l)) = self.blocks.get(pos.block)?.layout.as_ref() else { return None };
@@ -381,7 +382,10 @@ impl Registry {
     /// The link at `pos`, or the one a chip at `p` stands for (a skill's pill opens its SKILL.md wherever on it the pointer is).
     pub fn link_under(&self, pos: Pos, p: Point<Pixels>) -> Option<&Link> {
         if let Some((range, _, _)) = self.chip_at(pos, p) { return self.blocks.get(pos.block)?.links.iter().find(|(r, _)| *r == range).map(|(_, l)| l) }
-        self.link_at(pos)
+        // by the boxes it is drawn in, as the hand over it is: a caret place is the nearest gap between letters, so it misses a link's last
+        // half letter and gives the empty space beside a link to it
+        let b = self.blocks.get(pos.block)?; let l = b.layout.as_ref()?;
+        b.links.iter().find(|(r, _)| link_boxes(l.range_rects(r)).any(|b| b.contains(&p))).map(|(_, l)| l)
     }
     pub fn copy_span_at(&self, pos: Pos) -> Option<(String, SharedString)> { self.blocks.get(pos.block)?.copy_spans.iter().find(|(r, _, _)| r.contains(&pos.off)).map(|(_, t, id)| (t.clone(), id.clone())) }
 }
@@ -398,7 +402,21 @@ pub struct SelText { spans: Vec<Span>, plain: SharedString, kind: Kind, light: b
     /// The code spans with a copy button (md::CopyAs): where they are in the text, what they copy, and their buttons while shown.
     chips: Vec<Chip>,
     /// The text ranges drawn on a shade (a code span, a key, a Settings link's button): painted under the selection, which is under the glyphs.
-    shaded: Vec<Range<usize>> }
+    shaded: Vec<Range<usize>>,
+    /// The named references (a thread, a project...): each a box on the accent's tint, as the pills of a person's message are.
+    pills: Vec<(Range<usize>, md::PillLook)> }
+/// The ranges of `spans` that are named references.
+fn pill_ranges(spans: &[Span]) -> Vec<(Range<usize>, md::PillLook)> {
+    let (mut out, mut at): (Vec<(Range<usize>, md::PillLook)>, usize) = (Vec::new(), 0);
+    for s in spans {
+        let r = at..at + s.text.len(); at = r.end;
+        if let Some(p) = s.style.pill.filter(|_| !s.text.is_empty()) {
+            // a name with emphasis inside is one box
+            match out.last_mut() { Some((l, q)) if l.end == r.start && *q == p => l.end = r.end, _ => out.push((r, p)) }
+        }
+    }
+    out
+}
 /// The ranges of `spans` drawn on a shade (`code`, `kbd`, a link into Settings or a plan, drawn as a button).
 pub fn shaded(spans: &[Span]) -> Vec<Range<usize>> {
     let mut out = Vec::new(); let mut at = 0usize;
@@ -417,6 +435,10 @@ pub fn line_rects(a: Point<Pixels>, b: Point<Pixels>, lh: Pixels, left: Pixels, 
     while y < b.y { out.push(Bounds::from_corners(point(left, y), point(right, y + lh))); y += lh; }
     out.push(Bounds::from_corners(point(left, b.y), point(b.x, b.y + lh)));
     out
+}
+/// Where a link drawn in `rects` is pressed: two pixels past its letters at each side, as a named reference's box is drawn.
+fn link_boxes(rects: Vec<Bounds<Pixels>>) -> impl Iterator<Item = Bounds<Pixels>> {
+    rects.into_iter().map(|b| Bounds::from_corners(point(b.left() - px(2.), b.top()), point(b.right() + px(2.), b.bottom())))
 }
 struct Chip { range: Range<usize>, text: SharedString, cmd: bool, is_link: bool, editor_path: Option<String>, id: SharedString, el: Option<AnyElement>, hot: Vec<Bounds<Pixels>>, shown: bool }
 
@@ -471,7 +493,8 @@ impl SelText {
         r.push_block(Info { text: plain_str, entry, id: id.clone(), idx, links, copy_spans, layout: None, more });
         drop(r);
         let shaded = if kind == Kind::Code { Vec::new() } else { shaded(&spans) };
-        Self { spans, plain, kind, light, reg: reg.clone(), id, idx, styled: None, tokens: Vec::new(), paint: Vec::new(), chips, shaded }
+        let pills = pill_ranges(&spans);
+        Self { spans, plain, kind, light, reg: reg.clone(), id, idx, styled: None, tokens: Vec::new(), paint: Vec::new(), chips, shaded, pills }
     }
     fn runs(&self, base: &TextStyle) -> Vec<TextRun> {
         let c = |n: &str| theme::color(self.light, n);
@@ -501,12 +524,12 @@ impl SelText {
             // a link into Settings (an agent's "Open Settings › CAD"): drawn as a button, a filled label with no underline
             let button = s.style.link.as_ref().is_some_and(|l| l.href.starts_with("backplane://settings/") || l.href.starts_with("backplane://plan/"));
             if button { font.weight = FontWeight::BOLD; }
-            let color: Hsla = if s.style.link.is_some() { c("accent").into() } else if self.kind == Kind::Plain { base.color } else if self.kind == Kind::Quote || s.style.small { c("dim").into() } else { c("text").into() };
+            let color: Hsla = if s.style.pill == Some(md::PillLook::Missing) { c("dim").into() } else if s.style.link.is_some() { c("accent").into() } else if self.kind == Kind::Plain { base.color } else if self.kind == Kind::Quote || s.style.small { c("dim").into() } else { c("text").into() };
             runs.push(TextRun {
                 len: s.text.len(), font, color: color.into(),
                 // a code span's shade is painted under the selection by `paint` (shaded), not by the text: a run's own background covered the highlight
                 background_color: None,
-                underline: (s.style.link.is_some() && !button).then(|| UnderlineStyle { color: Some(color.into()), thickness: px(1.), wavy: false }),
+                underline: (s.style.link.is_some() && !button && s.style.pill.is_none()).then(|| UnderlineStyle { color: Some(color.into()), thickness: px(1.), wavy: false }),
                 strikethrough: s.style.strike.then(|| StrikethroughStyle { color: Some(color.into()), thickness: px(1.) }),
             });
         }
@@ -534,18 +557,16 @@ impl Element for SelText {
         // the OS I-beam over selectable text, the hand over a link (the later request wins where they overlap)
         let mut out = vec![(window.insert_hitbox(bounds, HitboxBehavior::Normal), CursorStyle::IBeam)];
         let Some(styled) = self.styled.as_ref() else { return out };
-        let layout = styled.layout().clone(); let lh = layout.line_height();
+        let layout = styled.layout().clone();
         {
             let registry = self.reg.borrow();
             for (r, link) in registry.links(&self.id, self.idx) {
-                if let (Some(pa), Some(pb)) = (layout.position_for_index(r.start), layout.position_for_index(r.end)) {
-                    let rect = if pa.y == pb.y { Bounds::from_corners(pa, point(pb.x, pb.y + lh)) } else { Bounds::from_corners(point(bounds.left(), pa.y), point(bounds.right(), pb.y + lh)) };
-                    // (check mode: where each link is, for the e2e drivers that click one)
-                    if crate::art::rects_on() {
-                        /* i18n-ok: an e2e rect name */ crate::art::report(&format!("link:{}", link.href.replace(['"', '\\'], "")), if pa.y == pb.y { rect } else { Bounds::from_corners(pa, point(bounds.right(), pa.y + lh)) }, window.scale_factor());
-                    }
-                    out.push((window.insert_hitbox(rect, HitboxBehavior::Normal), CursorStyle::PointingHand));
+                let rects = layout.range_rects(r.clone());
+                // (check mode: where each link is, for the e2e drivers that click one)
+                if crate::art::rects_on() && let Some(first) = rects.first() {
+                    /* i18n-ok: an e2e rect name */ crate::art::report(&format!("link:{}", link.href.replace(['"', '\\'], "")), *first, window.scale_factor());
                 }
+                for rect in link_boxes(rects) { out.push((window.insert_hitbox(rect, HitboxBehavior::Normal), CursorStyle::PointingHand)); }
             }
         }
         if art::rects_on() && !self.id.is_empty() && self.kind != Kind::Plain {
@@ -649,6 +670,15 @@ impl Element for SelText {
             // row above a span that wrapped whole (a position on a wrap point is the end of the row before), and ran a wrapped span's shade to the edge
             for q in layout.range_rects(r.clone()) { window.paint_quad(fill(q, shade)); }
         }
+        let accent: Hsla = theme::color(self.light, "accent").into(); let faint: Hsla = theme::color(self.light, "faint").into();
+        for (r, look) in &self.pills {
+            let (bg, border, line) = match look { md::PillLook::Here => (accent.opacity(0.12), accent.opacity(0.45), BorderStyle::Solid), md::PillLook::Missing => (gpui::transparent_black(), faint, BorderStyle::Dashed) };
+            for q in layout.range_rects(r.clone()) {
+                // two pixels over the glyphs at each side (a space is wider), one off the line above and below
+                let q = Bounds::from_corners(point((q.left() - px(2.)).max(left), q.top() + px(1.)), point((q.right() + px(2.)).min(right), q.bottom() - px(1.)));
+                window.paint_quad(gpui::quad(q, Corners::default(), bg, Edges::all(px(1.)), border, line));
+            }
+        }
         // Feedback stays under the selection and glyphs, even when no icon fits.
         for ch in &self.chips {
             if ch.shown {
@@ -702,6 +732,10 @@ impl BlockLayout {
     }
     pub fn position_for_index(&self, index: usize) -> Option<Point<Pixels>> {
         match self { Self::Text(l) => l.position_for_index(index), Self::Flow(l) => l.position_for_index(index) }
+    }
+    /// The boxes the text of `r` is drawn in, one for each line it is on.
+    pub fn range_rects(&self, r: &Range<usize>) -> Vec<Bounds<Pixels>> {
+        match self { Self::Text(l) => l.range_rects(r.clone()), Self::Flow(l) => flow_range_rects(&l.lines, r, l.line_height) }
     }
 }
 
@@ -846,7 +880,8 @@ fn wrap_flow_lines(atoms: &[WrapAtom], wrap_w: Option<f32>) -> Vec<(Range<usize>
 enum RawPiece {
     Span { text: String, style: md::Style, range: Range<usize> },
     /// A reference word's pill: its sigil, the rest of the word as written, whether it is a `$word` that names no skill, its tip and what it opens.
-    Chip { mark: String, label: String, range: Range<usize>, missing: bool, tip: Rc<(String, String)>, open: Option<(String, String)> },
+    /// `named`: an address under its name, so what is drawn is not the text of `range`.
+    Chip { mark: String, label: String, named: bool, range: Range<usize>, missing: bool, tip: Rc<(String, String)>, open: Option<(String, String)> },
 }
 
 #[derive(Clone)]
@@ -902,13 +937,13 @@ fn span_run(style: &md::Style, base_font: &Font, light: bool) -> TextRun {
     if style.code { font = art::mono_font(); }
     let button = style.link.as_ref().is_some_and(|l| l.href.starts_with("backplane://settings/") || l.href.starts_with("backplane://plan/"));
     if button { font.weight = FontWeight::BOLD; }
-    let color = if style.link.is_some() { c("accent") } else if style.small { c("dim") } else { c("text") };
+    let color = if style.pill == Some(md::PillLook::Missing) { c("dim") } else if style.link.is_some() { c("accent") } else if style.small { c("dim") } else { c("text") };
     TextRun {
         len: 0,
         font,
         color: color.into(),
         background_color: None,
-        underline: (style.link.is_some() && !button).then(|| UnderlineStyle { color: Some(color.into()), thickness: px(1.), wavy: false }),
+        underline: (style.link.is_some() && !button && style.pill.is_none()).then(|| UnderlineStyle { color: Some(color.into()), thickness: px(1.), wavy: false }),
         strikethrough: style.strike.then(|| StrikethroughStyle { color: Some(color.into()), thickness: px(1.) }),
     }
 }
@@ -980,8 +1015,10 @@ fn split_hard_lines(segs: &[UserSeg]) -> Vec<HardLine> {
     for seg in segs {
         match seg {
             UserSeg::Pill(k) => {
-                let len = k.word.len(); let cut = k.word.chars().next().map_or(0, char::len_utf8);
-                cur.push(RawPiece::Chip { mark: k.word[..cut].to_string(), label: k.word[cut..].to_string(), range: byte_at..byte_at + len, missing: k.missing(), tip: Rc::new(k.tip()), open: k.opens() });
+                let len = k.word.len(); let named = !k.shown.is_empty(); let said = if named { &k.shown } else { &k.word };
+                // a name begins with its sigil (`%Project · Title`); one that has none is all label
+                let cut = if named && !said.starts_with(['%', '#', '@']) { 0 } else { said.chars().next().map_or(0, char::len_utf8) };
+                cur.push(RawPiece::Chip { mark: said[..cut].to_string(), label: said[cut..].to_string(), named, range: byte_at..byte_at + len, missing: k.missing(), tip: Rc::new(k.tip()), open: k.opens() });
                 byte_at += len;
             }
             UserSeg::Span(sp) => {
@@ -1100,6 +1137,7 @@ impl FlowText {
                 for piece in &hl.pieces {
                     match piece {
                         RawPiece::Span { text, .. } => line.push_str(text),
+                        RawPiece::Chip { range, named: true, .. } => line.extend(std::iter::repeat_n(' ', range.len())),
                         RawPiece::Chip { mark, label, .. } => { line.push_str(mark); line.push_str(label); }
                     }
                 }
@@ -1107,7 +1145,7 @@ impl FlowText {
             });
             for p in &hl.pieces {
                 match p {
-                    RawPiece::Chip { mark, label, range, missing, tip, open } => {
+                    RawPiece::Chip { mark, label, range, missing, tip, open, named } => {
                         // every kind the same: the sigil in the accent and the word on the accent's tint; a `$word` that names no skill is dim and dashed
                         let a: Hsla = c("accent").into();
                         let (mark_c, label_c, paint) = if *missing { (c("faint"), c("dim"), ChipPaint { bg: gpui::transparent_black(), border: c("faint").into(), dashed: true, tip: Some(tip.clone()), open: None }) }
@@ -1115,8 +1153,9 @@ impl FlowText {
                         let mut amp_font = base_font.clone();
                         amp_font.weight = FontWeight::BOLD;
                         let amp = window.text_system().shape_line(SharedString::from(mark.clone()), font_size, &[TextRun { len: mark.len(), font: amp_font, color: mark_c.into(), background_color: None, underline: None, strikethrough: None }], None);
-                        let masked_label = masked_line.as_ref().map_or(label.as_str(), |line|
-                            &line[range.start - hl.range.start + mark.len()..range.end - hl.range.start]);
+                        let own = if *named { crate::streamer::active().map(|m| m.same_width(label, false)) } else { None };
+                        let masked_label = if *named { own.as_deref().unwrap_or(label) } else { masked_line.as_ref().map_or(label.as_str(), |line|
+                            &line[range.start - hl.range.start + mark.len()..range.end - hl.range.start]) };
                         let chrome = pad_x * 2. + amp.width + gap;
                         let max_label_w = wrap_w.map_or(px(260. * sc), |w| (px(w) - chrome).max(px(0.)));
                         let lbl = shape_truncated_label(masked_label, max_label_w, &base_font, font_size, label_c, window);
@@ -1260,7 +1299,7 @@ impl Element for FlowText {
             if crate::art::rects_on() && let Some(first) = rects.first() {
                 /* i18n-ok: an e2e rect name */ crate::art::report(&format!("link:{}", link.href.replace(['"', '\\'], "")), *first, window.scale_factor());
             }
-            for rect in rects {
+            for rect in link_boxes(rects) {
                 out.push((window.insert_hitbox(rect, HitboxBehavior::Normal), CursorStyle::PointingHand));
             }
         }
@@ -1544,7 +1583,7 @@ pub fn block_el(cx: &mut Context<Backplane>, reg: &Reg, light: bool, b: &Block, 
 /// Bounded LRU (evicts oldest half instead of clear-all) so scrolling through 1,000+ entries never thrashes.
 #[derive(Default)]
 pub struct ParseCache {
-    items: Parsed<Block>,
+    items: Parsed<Block, (u64, Option<u64>)>,
     user_items: Parsed<UserSeg>,
     tick: u64,
 }
@@ -1557,7 +1596,7 @@ fn user_fingerprint(text: &str, pills: &[RefChip], allow_relative: bool) -> u64 
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut h);
-    for k in pills { k.word.hash(&mut h); k.kind.hash(&mut h); k.id.hash(&mut h); k.name.hash(&mut h); k.state.hash(&mut h); k.desc.hash(&mut h); k.path.hash(&mut h); }
+    for k in pills { k.word.hash(&mut h); k.kind.hash(&mut h); k.id.hash(&mut h); k.name.hash(&mut h); k.state.hash(&mut h); k.desc.hash(&mut h); k.path.hash(&mut h); k.shown.hash(&mut h); }
     allow_relative.hash(&mut h);
     h.finish()
 }
@@ -1610,8 +1649,27 @@ fn doc_key(nodes: &[Value]) -> u64 {
     h.finish()
 }
 
-type Parsed<T> = std::collections::HashMap<String, (u64, u64, Rc<Vec<T>>, usize)>;
-fn remember<T>(cache: &mut Parsed<T>, id: &str, f: u64, tick: u64, value: &Rc<Vec<T>>, cost: usize) {
+// The hub also marks missing names as pills. For unchanged source, only rows
+// that had a pill need to revisit the nodes when checking the cached parse.
+fn named_links_key(nodes: &[Value]) -> Option<u64> {
+    use std::hash::{DefaultHasher, Hasher};
+    fn visit(nodes: &[Value], key: &mut Option<DefaultHasher>, depth: usize) {
+        if depth > 64 { return; } // beyond the block and inline parsing limits
+        for n in nodes {
+            if n["pill"].is_string() {
+                hash_json_value(n, key.get_or_insert_with(DefaultHasher::new));
+            } else if let Some(kids) = n["kids"].as_array() {
+                visit(kids, key, depth + 1);
+            }
+        }
+    }
+    let mut key = None;
+    visit(nodes, &mut key, 0);
+    key.map(|h| h.finish())
+}
+
+type Parsed<T, K = u64> = std::collections::HashMap<String, (K, u64, Rc<Vec<T>>, usize)>;
+fn remember<T, K>(cache: &mut Parsed<T, K>, id: &str, f: K, tick: u64, value: &Rc<Vec<T>>, cost: usize) {
     cache.remove(id);
     let cost = cost + id.len() + 128;
     if cost > PARSE_BYTES { return; }
@@ -1642,7 +1700,7 @@ impl ParseCache {
         use std::hash::{Hash, Hasher};
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         (text, packed).hash(&mut hash);
-        let f = hash.finish();
+        let f = (hash.finish(), None);
         self.tick = self.tick.wrapping_add(1);
         if let Some((key, tick, blocks, _)) = self.items.get_mut(id) {
             if *key == f { *tick = self.tick; return Some(blocks.clone()); }
@@ -1665,9 +1723,13 @@ impl ParseCache {
         let f = fingerprint(text, nodes, extra);
         self.tick = self.tick.wrapping_add(1);
         let now = self.tick;
-        if let Some((g, t, b, _)) = self.items.get_mut(id) {
-            if *g == f { *t = now; return b.clone(); }
+        let hit = self.items.get_mut(id).filter(|((key, _), ..)| *key == f);
+        // Plain hits need only the existing fingerprint. Documents hash the whole tree already.
+        let names = if text.is_empty() || matches!(hit, Some(((_, None), ..))) { None } else { named_links_key(nodes) };
+        if let Some(((_, old), t, b, _)) = hit {
+            if *old == names { *t = now; return b.clone(); }
         }
+        let f = (f, names);
         let mut parsed = md::parse(nodes);
         post(&mut parsed);
         let b = Rc::new(parsed);
@@ -1684,7 +1746,7 @@ impl ParseCache {
         let segs = Rc::new(md::user_segments(text, pills, allow_relative));
         let cost = storage(&segs) + segs.iter().map(|seg| match seg {
             UserSeg::Span(v) => span_bytes(v),
-            UserSeg::Pill(p) => [&p.word, &p.kind, &p.id, &p.name, &p.state, &p.desc, &p.path]
+            UserSeg::Pill(p) => [&p.word, &p.kind, &p.id, &p.name, &p.state, &p.desc, &p.path, &p.shown]
                 .into_iter().map(String::capacity).sum::<usize>(),
         }).sum::<usize>();
         remember(&mut self.user_items, id, f, now, &segs, cost);
@@ -1896,6 +1958,7 @@ fn chat_img(cx: &mut Context<Backplane>, light: bool, img: &Img, key: &str, imgs
                     .with_fallback(move || div().child(name.clone()).into_any_element()))
                 .into_any_element()
         }
+        Slot::Pending => pending_card(light, &name),
         Slot::Loading => {
             let size = PictureBox::new(img, None, true);
             size.map_or_else(|| div().max_w_full().min_w_0().px_2().py_1(), PictureBox::frame)
@@ -1974,6 +2037,15 @@ pub fn shown_name(it: &Value) -> String {
     if !label.is_empty() { return label.to_string() }
     it["path"].as_str().unwrap_or("").rsplit('/').next().unwrap_or("").to_string()
 }
+/// A picture an agent said will come (docs/message-images.md): a calm box where it will be, drawn over by the picture itself once it is written.
+fn pending_card(light: bool, name: &str) -> AnyElement {
+    let c = |n: &str| theme::color(light, n);
+    div().w(px(260.)).max_w_full().h(px(96.)).flex().flex_col().items_center().justify_center().gap_1().px_3()
+        .border_1().border_dashed().border_color(c("line")).bg(c("raise")).text_size(crate::scale::tpx(12.))
+        .child(div().text_color(c("text")).child(crate::i18n::t("image.pending")))
+        .child(div().max_w_full().min_w_0().truncate().text_color(c("dim")).child(name.to_string()))
+        .into_any_element()
+}
 /// `numbered`: each picture shows its place (a message's attached pictures, when there are several).
 pub fn images_n(cx: &mut Context<Backplane>, light: bool, list: &Value, key: &str, target: Option<&super::attach::Target>, imgs: &super::images::Images, numbered: bool) -> Option<AnyElement> {
     let c = |n: &str| theme::color(light, n);
@@ -1997,7 +2069,8 @@ pub fn images_n(cx: &mut Context<Backplane>, light: bool, list: &Value, key: &st
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| { this.lightbox_open(open.clone(), window, cx); }))
                     .child(gpui::img(imgs.decoded(&key_in).map_or(ImageSource::Image(img), ImageSource::Render)).id(SharedString::from(format!("timg-{key}-{i}"))).size_full().object_fit(ObjectFit::Contain)).into_any_element() }
             Slot::Loading => div().px_2().py_1().border_1().border_color(c("line")).text_size(crate::scale::tpx(12.)).text_color(c("dim")).child(crate::i18n::tf("gpui.timeline.loading", &[("name", name.as_str().into())])).into_any_element(),
-            Slot::Failed => div().px_2().py_1().border_1().border_color(c("line")).text_size(crate::scale::tpx(12.)).text_color(c("bad")).child(crate::i18n::tf("gpui.timeline.could.not.load", &[("name", name.as_str().into())])).into_any_element(),
+            Slot::Pending => pending_card(light, &name),
+            Slot::Failed => div().px_2().py_1().border_1().border_color(c("line")).text_size(crate::scale::tpx(12.)).text_color(c("dim")).child(crate::i18n::tf("image.missing", &[("name", name.as_str().into())])).into_any_element(),
         };
         row = row.child(crate::ui::with_rect(div().id(SharedString::from(format!("img-{key}-{i}"))), || format!("img:{name}")).relative().max_w_full().child(el).when(numbered, |d| d.child(number_badge(light, i + 1))));
     }
@@ -2062,7 +2135,7 @@ pub fn attachments(cx: &mut Context<Backplane>, light: bool, list: &Value, key: 
 /// For a list that has drawn its rows, which ask for their pictures after the window looked whether a poll is needed: it starts when this
 /// frame is over, not with whatever draws the next one.
 pub fn poll_after_frame(this: &Entity<Backplane>, window: &mut Window, cx: &mut App) {
-    let needed = |b: &Backplane| !b.screens.img_poll && b.screens.images.loading();
+    let needed = |b: &Backplane| !b.screens.img_poll && b.screens.images.wanted();
     if !needed(this.read(cx)) { return }
     let this = this.clone();
     window.defer(cx, move |window, cx| this.update(cx, |b, cx| if needed(b) { b.screens.img_poll = true; poll(window, cx); }));
@@ -2070,22 +2143,26 @@ pub fn poll_after_frame(this: &Entity<Backplane>, window: &mut Window, cx: &mut 
 
 /// Repaint a few times a second while an image is still arriving, then stop (no standing repaint loop).
 pub fn poll(window: &mut Window, cx: &mut Context<Backplane>) {
-    let mut seen = None;
+    let mut seen = None; let mut wait = 150;
     cx.spawn_in(window, async move |weak, cx| loop {
-        cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
+        cx.background_executor().timer(std::time::Duration::from_millis(wait)).await;
         // redraw (every part of the window) only when a fetch finished since the last look, not every 150 ms while one is slow;
         // images the cache let go of leave GPUI's memory then too
         let Ok(more) = weak.update_in(cx, |this, window, cx| {
             // Check loading first: if the last worker finishes between the two reads, we must see its new count before stopping.
-            let more = this.screens.images.loading();
+            let loading = this.screens.images.loading();
+            // one still to be written is looked at twice a second, and the window drawn (which asks for it) only when its time has come
+            let (waits, due) = this.screens.images.waits();
+            let more = loading || waits;
             let done = this.screens.images.done();
             this.screens.images.looked();
             // the only place their textures go: never in a frame (a part GPUI reuses paints its pictures from the last one, and with a texture
             // gone the renderer panics), and every part is drawn again without them
-            if this.screens.images.release(window, cx) | (seen != Some(done)) { seen = Some(done); cx.notify(); }
-            if !more { this.screens.img_poll = false; } more
+            if this.screens.images.release(window, cx) | this.screens.files.pdf.release_textures(window, cx) | due | (seen != Some(done)) { seen = Some(done); cx.notify(); }
+            if !more { this.screens.img_poll = false; } (more, loading)
         }) else { return };
-        if !more { return; }
+        if !more.0 { return; }
+        wait = if more.1 { 150 } else { 500 };
     }).detach();
 }
 
@@ -2149,7 +2226,12 @@ impl Backplane {
         let picked = self.screens.reg.borrow_mut().press(e.position, pos, e.click_count, e.modifiers.shift, rows_only);
         let link = (e.button == MouseButton::Left && e.click_count == 1 && !e.modifiers.shift)
             .then(|| self.screens.reg.borrow().link_under(pos,e.position).cloned()).flatten();
-        self.screens.reg.borrow_mut().export = link.map(|link| (e.position, link, drag_owner(&self.data)));
+        {
+            let mut r = self.screens.reg.borrow_mut();
+            let entry = r.blocks.get(pos.block).map(|b| b.id.clone()).unwrap_or_default();
+            r.pressed = link.clone().map(|link| (e.position, link, entry));
+            r.export = link.map(|link| (e.position, link, drag_owner(&self.data)));
+        }
         if picked { self.timeline_selection_made(window, cx); }
         self.notify_sel(rows_only, cx);
     }
@@ -2160,7 +2242,7 @@ impl Backplane {
         let pos = self.scoped_pos(e.position, rows_only);
         // a skill's pill says what it is in a tip under it (its name, its description), so the strip that names a link's target stays away
         let tip = pos.and_then(|p| self.screens.reg.borrow().chip_at(p, e.position).and_then(|(_, rect, paint)| paint.tip.clone().map(|t| (rect, t))));
-        let under = if tip.is_some() { String::new() } else { pos.and_then(|p| self.screens.reg.borrow().link_at(p).map(|l| super::linkroute::target(&l.href))).unwrap_or_default() };
+        let under = if tip.is_some() { String::new() } else { pos.and_then(|p| self.screens.reg.borrow().link_under(p, e.position).map(|l| super::linkroute::target(&l.href))).unwrap_or_default() };
         let changed = { let r = self.screens.reg.borrow(); under != r.hover || tip.as_ref().map(|t| t.0) != r.tip.as_ref().map(|t| t.0) };
         if changed { { let mut r = self.screens.reg.borrow_mut(); r.hover = under; r.tip = tip; } self.notify_sel(rows_only, cx); }
     }
@@ -2243,18 +2325,19 @@ impl Backplane {
         self.notify_sel(rows_only, cx);
     }
     pub(crate) fn timeline_up(&mut self, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let (was, rows_only) = {
+        let (was, rows_only, pressed) = {
             let mut r = self.screens.reg.borrow_mut();
             r.export = None;
+            let pressed = r.pressed.take();
             let was = std::mem::replace(&mut r.dragging, false);
             let rows_only = r.drag_surface.take().unwrap_or(true);
             r.drag_pos = None; r.drag_scrolling = false; r.drag_origin = None;
-            (was, rows_only)
+            (was, rows_only, pressed)
         };
         if !was { return; }
-        // a click without a drag on a link opens it
+        // a click without a drag on a link opens it: the one that was pressed, though the pointer shook or a reply being written moved it since
         let (collapsed, pos) = { let r = self.screens.reg.borrow(); (r.sel.collapsed(), self.scoped_pos(e.position, rows_only)) };
-        let link = pos.filter(|_| collapsed).and_then(|p| self.screens.reg.borrow().link_under(p, e.position).cloned());
+        let link = pressed.filter(|(at, ..)| collapsed && (e.position.x - at.x).abs().max((e.position.y - at.y).abs()) < px(5.));
         // a pill that opens what it names: its bot, thread, project or room, as the card under the message did
         let opens = pos.filter(|_| collapsed && link.is_none()).and_then(|p| self.screens.reg.borrow().chip_at(p, e.position).and_then(|(_, _, paint)| paint.open.clone()));
         if let Some((kind, id)) = opens {
@@ -2263,10 +2346,9 @@ impl Backplane {
             cx.notify();
             return;
         }
-        if let Some(l) = link {
+        if let Some((_, l, entry)) = link {
             { let mut r = self.screens.reg.borrow_mut(); r.hover.clear(); r.tip = None; }
-            // the row the link was pressed in: its `files` decide (the same path may be a link in another row too)
-            let entry = pos.and_then(|p| self.screens.reg.borrow().blocks.get(p.block).map(|b| b.id.clone())).unwrap_or_default();
+            // `entry`: the row the link was pressed in, whose `files` decide (the same path may be a link in another row too)
             self.open_link_in(&l, &entry, cx);
         } else if collapsed && e.click_count == 1 {
             let (seq, span) = { let r = self.screens.reg.borrow(); (r.click_seq, pos.and_then(|p| r.copy_span_at(p))) };
@@ -2343,12 +2425,19 @@ impl Backplane {
         match kind {
             "bot" => self.go("bot", id, cx),
             "room" => self.go("room", id, cx),
+            "link" => { self.note.clear(); self.go("link-open", id, cx); }
             "project" => { self.open_project(id.rsplit('|').next().unwrap_or(&id).to_string(), cx); }
             _ => { self.select(id, window, cx); }
         }
     }
     /// Open a link of the timeline or a document: a file in the viewer, a web address in the browser, a document's `#anchor` scrolled to.
     pub(crate) fn open_link(&mut self, l: &Link, cx: &mut Context<Self>) { self.open_link_in(l, "", cx) }
+    /// A link an agent opened (the hub's `link.open`): only what the hub sends there, a web or mail address or a Backplane link, never a path.
+    pub(crate) fn agent_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        if !super::linkroute::agent_may(url) { return }
+        self.open_link(&Link { href: url.trim().to_string(), file: false }, cx);
+        cx.notify();
+    }
     /// `entry`: the thread row the link was pressed in ("" when unknown: the first row drawn with that link).
     pub(crate) fn open_link_in(&mut self, l: &Link, entry: &str, cx: &mut Context<Self>) {
         if let Some(id) = l.href.strip_prefix('#') { self.jump_to_anchor(id); cx.notify(); return; }
@@ -2493,12 +2582,16 @@ pub fn copy_claim(composer_focused: bool, root_focused: bool) -> Claim {
 pub struct WorkingPulse {
     pub started: std::time::Instant,
     pub light: bool,
+    /// what the hub says the agent does, when it is more than working ("Compacting")
+    pub word: String,
     ticking: bool,
 }
 impl WorkingPulse {
     pub fn new(started: std::time::Instant, light: bool) -> Self {
-        Self { started, light, ticking: false }
+        Self { started, light, word: "Working".into(), ticking: false } // i18n-ok: drawn through trs
     }
+    /// The word a row asks for: its own text, "Working" when it has none.
+    pub fn word_of(text: &str) -> &str { if text.trim().is_empty() { "Working" } else { text } } // i18n-ok: drawn through trs
 }
 impl Render for WorkingPulse {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2520,7 +2613,7 @@ impl Render for WorkingPulse {
             .child(div().size(px(5. + 7. * d)).opacity(0.45 + 0.55 * d).bg(c("accent")));
         div().flex().items_center().gap_2().text_color(c("dim")).child(square)
             // the dots count up and start over: "Working." "Working.." "Working..." (a fixed width so the line does not jitter)
-            .child(div().min_w(px(86.)).child(format!("{}{}", crate::i18n::trs("Working"), ".".repeat(dots))))
+            .child(div().min_w(px(86.)).child(format!("{}{}", crate::i18n::trs(&self.word), ".".repeat(dots))))
     }
 }
 
@@ -2529,7 +2622,6 @@ pub const RUNWAY: f32 = 1600.;
 /// ListState overdraw buffer (px above/below the viewport): tight enough that thread open doesn't synchronously lay out 3-4 screens of heavy rows,
 /// while still giving smooth wheel scrolling and matching the top-of-list history prefetch threshold.
 pub const LIST_OVERDRAW: f32 = 640.;
-/// `y`: how far the list is scrolled from the top of the rows measured (past `max` at its end, where it is `max`); `max` its range.
 
 #[cfg(test)]
 mod tests {
@@ -2598,6 +2690,13 @@ mod tests {
                 let _ = cx.update(|cx| cx.quit());
             }).detach();
         });
+    }
+
+    /// The Working row says the hub's word in the window's language; an older hub's row, or an empty one, says "Working".
+    #[test] fn the_working_row_says_the_hubs_word_in_each_language() {
+        for t in ["", " ", "Working"] { assert_eq!(WorkingPulse::word_of(t), "Working"); }
+        let word = WorkingPulse::word_of("Compacting");
+        for (lang, says) in [("en", "Compacting"), ("ja", "圧縮中"), ("es", "Compactando")] { crate::i18n::with_lang(lang, || assert_eq!(crate::i18n::trs(word), says)); }
     }
 
     #[test] fn a_selection_in_the_timeline_is_what_the_copy_chord_copies_wherever_the_keyboard_was() {
@@ -2738,6 +2837,31 @@ mod tests {
         assert_ne!(json_hash(&v("null")), json_hash(&v("false")));
         assert_ne!(json_hash(&v("true")), json_hash(&v("false")));
     }
+    #[test] fn named_links_reparse_on_rename_state_or_destination_only() {
+        let mut cache = ParseCache::default();
+        let mut parses = 0;
+        let mut draw = |name: &str, state: &str, target: &str| {
+            let nodes = [serde_json::json!({"tag":"p","kids":[{"tag":"strong","kids":[
+                {"tag":"a","pill":"thread","state":state,"ref":target,"kids":[{"text":name}]}
+            ]}]})];
+            cache.get_with("reply", "t1798640000-1", &nodes, 0, |_| parses += 1);
+            parses
+        };
+        let here = "backplane://thread/t1798640000-1";
+        assert_eq!(draw("Unknown thread", "missing", here), 1);
+        assert_eq!(draw("Unknown thread", "ok", here), 2);
+        assert_eq!(draw("Board", "ok", here), 3);
+        assert_eq!(draw("Board", "ok", here), 3);
+        assert_eq!(draw("Board", "ok", "backplane://thread/lab~t1798640000-1"), 4);
+
+        let mut plain_parses = 0;
+        for _ in 0..3 {
+            let nodes = [serde_json::json!({"tag":"p","kids":[{"text":"same"}]})];
+            cache.get_with("plain", "same", &nodes, 0, |_| plain_parses += 1);
+        }
+        assert_eq!(plain_parses, 1);
+    }
+
     #[test] fn the_doc_cache_reparses_only_when_the_nodes_or_language_change() {
         let mut c = ParseCache::default();
         let n: Vec<Value> = serde_json::from_str(r#"[{"tag":"p","kids":[{"text":"hi"}]}]"#).unwrap();
@@ -2943,8 +3067,13 @@ mod copy_tests {
     #[test]
     #[ignore = "run by a_row_not_drawn_copies_what_it_shows in a home of its own"]
     fn one_window() {
-        alone(|a, _, cx| {
-            a.data["thread"]["entries"] = json!(thread()); a.data["bot"] = Value::Null;
+        alone(|a, w, cx| {
+            // a question in a thread with no message yet is drawn in the timeline's own chain (it crashed: the registry was still borrowed)
+            a.data["bot"] = Value::Null; a.data["thread"] = json!({"id": "t", "entries": [], "asks": [{"id": "q", "kind": "input", "head": "The agent asks", "detail": "Which port?", "buttons": [], "skip": {"label": "Dismiss", "value": "q|"}}]});
+            drop(a.timeline_part(w, cx));
+            assert_eq!(a.screens.reg.borrow().texts().iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["The agent asks", "Which port?"]);
+            a.data["thread"] = json!({}); a.screens.reg.borrow_mut().begin_asks(&Default::default());
+            a.data["thread"]["entries"] = json!(thread());
             every_row(a, cx, "a thread");
             every_copy(a, cx, "a thread");
             // in one screen (what `press` does once it knows the letter): a double click takes the word, a triple one the line; a press and a shift
@@ -2983,6 +3112,61 @@ mod copy_tests {
                 every_row(a, cx, kind); every_copy(a, cx, kind);
             }
         });
+    }
+    /// A link opens wherever on its words it is pressed and nowhere else, and the one pressed opens though the text moved before the release.
+    #[test]
+    #[ignore = "run by a_link_opens_where_it_is_drawn in a home of its own"]
+    fn links_in_a_window() {
+        gpui::enable_headless_windows();
+        Application::headless().with_assets(art::Assets).run(move |cx| {
+            art::load_fonts(cx);
+            // an address no client opens: pressing it says so in the window's note, and nothing leaves the test
+            let link = |s: &str| json!({"tag": "a", "href": "x-test:1", "kids": [t(s)]});
+            let long = "a long name ".repeat(30);
+            let data = move |before: &str| json!({"thread": {"id": "t", "title": "Links", "entries": [
+                {"id": "m0", "kind": "assistant", "text": before, "blocks": [n("p", vec![t(before), link("WWWW"), t(" and words after it")])]},
+                {"id": "m1", "kind": "assistant", "text": "", "blocks": [n("p", vec![link("WWWW")])]},
+                {"id": "m2", "kind": "assistant", "text": "", "blocks": [n("p", vec![t("Read "), link(long.trim()), t(" now")])]}]}});
+            let first = data("See ");
+            let window = cx.open_window(WindowOptions { window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(900.), px(800.))))), ..Default::default() }, move |w, cx| cx.new(|cx| {
+                let mut a = crate::screens::text_bounds::test_app(w, cx, crate::tmp::dir("links").join("unused"));
+                (a.pair, a.usable, a.sidebar_open, a.selected) = (None, true, false, "t".into());
+                a.timeline.reset(3); a.data = first; a
+            })).unwrap();
+            let draw = |cx: &mut App| cx.update_window(window.into(), |_, w, cx| { w.refresh(); w.draw(cx).clear(); }).unwrap();
+            let boxes = |cx: &mut App, id: &str| window.update(cx, |a, _, _| {
+                let r = a.screens.reg.borrow(); let b = r.blocks.iter().find(|b| b.id == id && !b.links.is_empty()).unwrap();
+                b.layout.as_ref().unwrap().range_rects(&b.links[0].0)
+            }).unwrap();
+            let down = |cx: &mut App, at: Point<Pixels>| { cx.update_window(window.into(), |_, w, cx| w.dispatch_event(gpui::PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: at, click_count: 1, ..Default::default() }), cx)).unwrap(); };
+            let up = |cx: &mut App, at: Point<Pixels>| {
+                cx.update_window(window.into(), |_, w, cx| w.dispatch_event(gpui::PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: at, click_count: 1, ..Default::default() }), cx)).unwrap();
+                window.update(cx, |a, _, _| !std::mem::take(&mut a.note).is_empty()).unwrap()
+            };
+            draw(cx); draw(cx);
+            for id in ["m0", "m1", "m2"] {
+                let all = boxes(cx, id); assert_eq!(all.len() > 1, id == "m2", "{id}: {all:?}");
+                for b in &all {
+                    for x in [b.left() + px(1.), b.center().x, b.right() - px(1.)] { let at = point(x, b.center().y); down(cx, at); assert!(up(cx, at), "{id}: {at:?} is on the link {b:?}"); draw(cx); }
+                }
+                let (a, z) = (all[0], *all.last().unwrap());
+                for at in [point(a.left() - px(5.), a.center().y), point(z.right() + px(5.), z.center().y), point(a.left() + px(3.), a.top() - px(5.)), point(z.left() + px(3.), z.bottom() + px(5.))] {
+                    down(cx, at); assert!(!up(cx, at), "{id}: {at:?} is off the link {all:?}"); draw(cx);
+                }
+            }
+            // a reply being written pushes the link away between the press and the release
+            let at = boxes(cx, "m0")[0].center();
+            down(cx, at);
+            window.update(cx, |a, _, _| a.data = data("Some more words came in before it, see ")).unwrap(); draw(cx);
+            assert!(!boxes(cx, "m0")[0].contains(&at)); assert!(up(cx, at), "the link that was pressed");
+            println!("ALL SAID");
+            cx.spawn(async move |cx| cx.update(|cx| cx.quit())).detach(); // once the loop runs: before it, a quit is lost
+        });
+    }
+    #[test]
+    fn a_link_opens_where_it_is_drawn() {
+        let o = child("screens::timeline::copy_tests::links_in_a_window", &crate::tmp::dir("link-press").join("home")).output().unwrap();
+        assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).contains("ALL SAID"), "{}\n{}", o.status, String::from_utf8_lossy(&o.stderr));
     }
     #[test]
     fn a_row_not_drawn_copies_what_it_shows() {

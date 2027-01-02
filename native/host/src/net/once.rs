@@ -5,7 +5,7 @@
 //!
 //! The key is the link, the number and a hash of the body: a number that comes again after a restart or a clock set back never gets another
 //! request's answer. Reads run again and nothing of theirs is kept; what is not known to be a read counts as a change (`reads`). A first copy that
-//! ends without an answer (a panic, its task dropped) leaves nothing: the second one runs. Kept in memory only, so a restart of this hub between
+//! ends without an answer (a panic, its task dropped), or with "not ready" from a hub that still starts, leaves nothing: the second one runs. Kept in memory only, so a restart of this hub between
 //! the two copies still runs it twice.
 use crate::api::HttpReply;
 use serde_json::Value;
@@ -42,6 +42,7 @@ impl Once {
             }
         }
         let r = run.await;
+        if super::rpc::is_not_ready(&r) { return r } // (nothing was done: the same request, asked again, runs)
         *answer = Some(if r.body.len() > ANSWER { Again::Long } else { Again::Reply(r.status, r.ctype.clone(), r.body.clone()) });
         r
     }
@@ -71,7 +72,7 @@ pub(super) fn reads(m: &str, p: &Value) -> bool {
         // takes frames out of an outbox: a second one gets the next frames, as ever, and asks every 900 ms
         "viewer.pull" => true,
         // (`kicad.watch` says what a window looks at, the same however often)
-        "viewer.call" => matches!(p["m"].as_str().unwrap_or(""), "kicad.watch" | "kicad.watch.set" | "kicad.resync" | "kicad.info" | "kicad.warm" | "kicad.probe" | "history.steps" | "machine.term.read"),
+        "viewer.call" => matches!(p["m"].as_str().unwrap_or(""), "kicad.watch" | "kicad.watch.set" | "kicad.resync" | "kicad.box_select" | "kicad.mech_select" | "kicad.info" | "kicad.warm" | "kicad.probe" | "history.steps" | "machine.term.read"),
         "mcp.call" => matches!(p["tool"].as_str().unwrap_or(""), "machine_list" | "thread_list" | "thread_read" | "plane_read"),
         _ => false,
     }

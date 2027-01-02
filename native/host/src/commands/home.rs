@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-fn hash(b: &[u8]) -> String { hex::encode(Sha256::digest(b)) }
+pub(crate) fn hash(b: &[u8]) -> String { hex::encode(Sha256::digest(b)) }
 fn ms(t: std::time::SystemTime) -> f64 { t.duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64() * 1000.0).floor() }
 fn num(v: &Value, k: &str) -> u64 { match v.get(k) { Some(Value::Number(n)) => n.as_u64().or_else(|| n.as_f64().map(|f| f.max(0.0) as u64)).unwrap_or(0), Some(Value::String(s)) => s.parse().unwrap_or(0), _ => 0 } }
 fn st(v: &Value, k: &str) -> String { v.get(k).and_then(Value::as_str).unwrap_or("").to_string() }
@@ -119,7 +119,9 @@ fn read_files(root: &str, req: &Value) -> (Value, bool, PathBuf) {
         let prior = h.file(".backplane/intent.md"); let size = prior.as_ref().map_or(0, |f| f.size);
         let (offset, remove) = (num(req, "editor"), num(req, "removeBytes"));
         if offset > size || offset + remove > size { return fail("This edit no longer matches the saved section.") }
-        let old = prior.as_ref().and_then(|f| std::fs::read(&f.path).ok()).unwrap_or_default();
+        // there and not to be read: never taken for empty, or the edit would be all that is left of it
+        let old = match prior.as_ref().map_or(Ok(None), |f| crate::kept::read(&f.path)) { Ok(b) => b.unwrap_or_default(), Err(_) => return fail("Goal and notes could not be read. Your edit is retained.") };
+        if hash(&old) != st(req, "revision") { return fail("Goal and notes changed. Reload before saving; your edit is retained.") }
         let mut new = old[..offset as usize].to_vec(); new.extend_from_slice(st(req, "text").as_bytes()); new.extend_from_slice(&old[(offset + remove) as usize..]);
         let tmp = parent.join(format!(".intent-{:x}.tmp", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())));
         let wrote = (|| -> std::io::Result<()> { use std::io::Write; use crate::plat::fs::OpenOptionsExt; let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?; f.write_all(&new)?; f.sync_all()?; Ok(()) })();
@@ -134,6 +136,9 @@ fn read_files(root: &str, req: &Value) -> (Value, bool, PathBuf) {
     }
     let mut config = Map::new(); let mut invalid = false;
     if let Some(c) = h.file(".backplane.json") { match metadata(&c.path, &["project", "pcb", "schematic", "drc", "erc", "mech", "mechShow"], &[]) { Ok(m) => config = m, Err(_) => { invalid = true; issues.push("Project configuration could not be read.".into()) } } }
+    // (what the Mechanical tab lists goes over the project's own defaults: one shelf here and on the tab)
+    if let Value::Object(m) = crate::solidcraft::mechtab::over(&real.to_string_lossy(), Value::Object(config.clone())) { config = m }
+    let hidden: std::collections::HashSet<String> = config.get("mechHide").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
     let cfg = |k: &str| config.get(k).and_then(Value::as_str).map(str::to_string);
     let mut stem: Option<String> = cfg("project").map(|p| p.strip_suffix(".kicad_pro").unwrap_or(&p).to_string());
     let skip = [".git", ".backplane", "node_modules", "build", "dist", "mfg", "extra", "target", ".easyeda_cache"];
@@ -252,7 +257,7 @@ fn read_files(root: &str, req: &Value) -> (Value, bool, PathBuf) {
     let git = real.join(".git").exists();
     let revision = hash(serde_json::to_string(&art.iter().map(|a| json!([a["path"], a["mtime"], a["size"]])).collect::<Vec<_>>()).unwrap_or_default().as_bytes());
     let snapshot = json!({"project_home": project, "root": real.to_string_lossy(), "artifacts": art, "intentRevision": intent_rev,
-        "intentComplete": saved.as_ref().map_or(true, |s| s.3.is_none()), "revision": revision, "next": next, "after": after, "scanNext": scan_next, "issues": issues,
+        "intentComplete": saved.as_ref().map_or(true, |s| s.3.is_none()), "revision": revision, "next": next, "after": after, "scanNext": scan_next, "issues": issues, "mechTab": true, "mechHide": hidden,
         "readme": readme, "intentSaved": op == "intent", "intentOffset": editor, "intentNext": saved.as_ref().and_then(|s| s.3), "intentBytes": saved.as_ref().map_or(0, |s| s.2),
         "intent": saved.map_or("# Goal\n\n# Parts\n\n# Notes\n".to_string(), |s| s.1)});
     (snapshot, git, real)
@@ -305,6 +310,14 @@ mod tests {
         let (v, _, _) = read_files(d.to_str().unwrap(), &json!({"project":"p","op":"intent","revision":rev,"editor":8,"removeBytes":3,"text":"new"}));
         assert_eq!(std::fs::read_to_string(d.join(".backplane/intent.md")).unwrap(), "# Goal\n\nnew\n"); assert_eq!(v["intentSaved"], true);
         let (v, _, _) = read_files(d.to_str().unwrap(), &json!({"project":"p","op":"intent","revision":hash(b"# Goal\n\nnew\n"),"editor":999,"removeBytes":0,"text":"x"})); assert_eq!(v["error"], "This edit no longer matches the saved section.");
+    }
+    #[cfg(unix)] #[test] fn a_goal_that_cannot_be_read_is_not_written_over() {
+        use std::os::unix::fs::PermissionsExt; let d = proj("intent-shut"); std::fs::create_dir_all(d.join(".backplane")).unwrap(); let f = d.join(".backplane/intent.md");
+        std::fs::write(&f, "# Goal\n\nold\n").unwrap(); let mode = |m| std::fs::set_permissions(&f, std::fs::Permissions::from_mode(m)).unwrap(); mode(0);
+        if std::fs::read(&f).is_ok() { return } // root reads everything
+        // the page was shown while the file could not be read either: it holds the version of an empty file
+        let (v, _, _) = read_files(d.to_str().unwrap(), &json!({"project":"p","op":"intent","revision":hash(b""),"editor":0,"removeBytes":0,"text":"new"}));
+        mode(0o600); assert_eq!(v["error"], "Goal and notes could not be read. Your edit is retained."); assert_eq!(std::fs::read_to_string(&f).unwrap(), "# Goal\n\nold\n");
     }
     #[test] fn a_document_window_stays_inside_the_project_and_is_utf8() {
         let d = proj("doc"); std::fs::write(d.join("README.md"), "héllo").unwrap(); std::fs::write(d.join("bad.bin"), [0xff, 0xfe, 0xfd, 0xfc, 0xfb]).unwrap();

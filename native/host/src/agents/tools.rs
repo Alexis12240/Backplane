@@ -190,13 +190,474 @@ fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
     }
 }
 
+/// Visibility rule set for `thread_page_query`.
+enum PageVis {
+    Filter(crate::agents::mailroom::VisibilityFilter),
+    Ids(Vec<String>),
+    NoMailroom,
+}
+
+struct ThreadPageQueryResult {
+    total: usize,
+    hidden: usize,
+    rows: Vec<ListRow>,
+}
+
+/// Pure under-lock query for `thread_page_with_active`, using `Model` secondary indexes
+/// (`threads_by_project`, `active_turns`, `pending_threads`, `non_deleted_non_mail_project_count`,
+/// `non_deleted_mailcoord_project_threads`) to avoid O(|threads|) scans under `model.read()`.
+/// Returns `Err(private_check)` when `mailcoord-*` candidates need off-lock mailroom resolution.
+/// Count non-deleted visible project threads in O(1 + |deny_extra| + |deny_shared| + |allow_runs|)
+/// using `Model`'s precomputed non-mail project thread counts.
+fn count_visible_non_deleted_project_threads(
+    m: &crate::model::Model,
+    f: &crate::agents::mailroom::VisibilityFilter,
+    caller: &str,
+    proj_non_empty: Option<&str>,
+) -> usize {
+    let project_matches = |t: &crate::model::ThreadMeta| match proj_non_empty {
+        Some(p) => t.project == p,
+        None => !t.project.is_empty(),
+    };
+    let mut matched = match proj_non_empty {
+        Some(p) => m.project_non_deleted_non_mail_count.get(p).copied().unwrap_or(0),
+        None => m.non_deleted_non_mail_project_count,
+    };
+    for id in &f.deny_extra {
+        if f.allow_runs.contains(id) { continue }
+        if m.threads.get(id.as_str()).is_some_and(|t| !t.deleted && project_matches(t) && !crate::state::is_mail_run_id(id)) {
+            matched = matched.saturating_sub(1);
+        }
+    }
+    if let Some(ref shared) = f.deny_shared {
+        for id in shared.iter() {
+            if f.allow_runs.contains(id) || f.deny_extra.contains(id) { continue }
+            if m.threads.get(id.as_str()).is_some_and(|t| !t.deleted && project_matches(t) && !crate::state::is_mail_run_id(id)) {
+                matched = matched.saturating_sub(1);
+            }
+        }
+    }
+    if !caller.is_empty() {
+        for id in &f.allow_runs {
+            if m.threads.get(id.as_str()).is_some_and(|t| !t.deleted && project_matches(t) && crate::state::is_mail_run_id(id)) {
+                matched += 1;
+            }
+        }
+    }
+    matched
+}
+
+fn collect_private_mailcoord_checks(
+    m: &crate::model::Model,
+    f: &crate::agents::mailroom::VisibilityFilter,
+    caller: &str,
+    proj_non_empty: Option<&str>,
+) -> Vec<String> {
+    let mut private_check = Vec::new();
+    if !caller.is_empty() {
+        for id in &m.non_deleted_mailcoord_project_threads {
+            if let Some(p) = proj_non_empty {
+                if !m.threads.get(id.as_str()).is_some_and(|t| t.project == p) {
+                    continue;
+                }
+            }
+            if f.needs_private_check(id) {
+                private_check.push(id.clone());
+            }
+        }
+    }
+    private_check
+}
+
+/// Chunk size for bounded `model.read` scans during `thread_list` `query` / `turn` filtering.
+const THREAD_PAGE_SCAN_CHUNK: usize = 512;
+
+/// One bounded `<= THREAD_PAGE_SCAN_CHUNK`-entry step over `Model`'s descending-activity BTreeSet.
+/// Returns `Ok(Some(next_cursor))` while more entries remain, `Ok(None)` when exhausted, or `Err(private_check)`.
+#[allow(clippy::too_many_arguments)]
+fn thread_page_scan_chunk(
+    m: &crate::model::Model,
+    vis: &PageVis,
+    caller: &str,
+    proj_non_empty: Option<&str>,
+    turn: &str,
+    query: &str,
+    has_resting: bool,
+    active_ids: &std::collections::HashSet<String>,
+    offset: usize,
+    limit: usize,
+    cursor: Option<&(std::cmp::Reverse<u64>, String)>,
+    matched: &mut usize,
+    total: &mut usize,
+    rows: &mut Vec<ListRow>,
+) -> Result<Option<(std::cmp::Reverse<u64>, String)>, Vec<String>> {
+    use std::ops::Bound;
+    let is_first = cursor.is_none();
+    if is_first {
+        if let PageVis::Filter(f) = vis {
+            let mut private_check = Vec::new();
+            if !caller.is_empty() {
+                for id in &m.non_deleted_mailcoord_project_threads {
+                    let Some((k, t)) = m.threads.get_key_value(id.as_str()) else { continue };
+                    if t.deleted { continue }
+                    if let Some(p) = proj_non_empty {
+                        if t.project != p { continue }
+                    }
+                    if !(turn.is_empty() || turn == t.turn) { continue }
+                    if !(query.is_empty() || contains_ci(k, query) || contains_ci(&t.title, query)) { continue }
+                    if f.needs_private_check(k) {
+                        private_check.push(k.clone());
+                    }
+                }
+            }
+            if !private_check.is_empty() {
+                return Err(private_check);
+            }
+        }
+    }
+    let mut processed = 0usize;
+    let mut last_key: Option<(std::cmp::Reverse<u64>, String)> = None;
+    let mut visit = |entry: &(std::cmp::Reverse<u64>, String)| -> Result<bool, Vec<String>> {
+        processed += 1;
+        let id = entry.1.as_str();
+        if let Some((k, t)) = m.threads.get_key_value(id) {
+            let pass_base = !t.deleted
+                && proj_non_empty.map_or(!t.project.is_empty(), |p| t.project == p)
+                && (!caller.is_empty() || !crate::state::is_mail_run_id(k))
+                && (turn.is_empty() || turn == t.turn)
+                && (query.is_empty() || contains_ci(k, query) || contains_ci(&t.title, query));
+            if pass_base {
+                let visible = match vis {
+                    PageVis::Filter(f) => {
+                        if f.needs_private_check(k) {
+                            return Err(vec![k.clone()]);
+                        }
+                        f.is_visible(k)
+                    }
+                    PageVis::NoMailroom => !crate::state::is_mail_run_id(k),
+                    PageVis::Ids(_) => false,
+                };
+                if visible {
+                    *matched += 1;
+                    if !has_resting || t.turn == "running" || t.pending > 0 || active_ids.contains(k.as_str()) {
+                        if *total >= offset && rows.len() < limit {
+                            rows.push(ListRow::from_meta(k, t));
+                        }
+                        *total += 1;
+                    }
+                }
+            }
+        }
+        if processed >= THREAD_PAGE_SCAN_CHUNK {
+            last_key = Some(entry.clone());
+            return Ok(false);
+        }
+        Ok(true)
+    };
+    if let Some(p) = proj_non_empty {
+        if let Some(bucket) = m.threads_by_project.get(p) {
+            for entry in bucket.range_by_activity_after(cursor) {
+                if !visit(entry)? {
+                    break;
+                }
+            }
+        }
+    } else {
+        let iter = match cursor {
+            Some(c) => m.non_deleted_project_activity.range((Bound::Excluded(c.clone()), Bound::Unbounded)),
+            None => m.non_deleted_project_activity.range(..),
+        };
+        for entry in iter {
+            if !visit(entry)? {
+                break;
+            }
+        }
+    }
+    Ok(last_key)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn thread_page_query(
+    m: &crate::model::Model,
+    vis: &PageVis,
+    caller: &str,
+    project: Option<&str>,
+    turn: &str,
+    query: &str,
+    want_settled: bool,
+    has_resting: bool,
+    active_ids: &std::collections::HashSet<String>,
+    offset: usize,
+    limit: usize,
+) -> Result<ThreadPageQueryResult, Vec<String>> {
+    let matches_filter = |id: &str, t: &crate::model::ThreadMeta| {
+        !t.deleted
+            && project.map_or(!t.project.is_empty(), |p| t.project == p)
+            && (!caller.is_empty() || !crate::state::is_mail_run_id(id))
+            && (turn.is_empty() || turn == t.turn)
+            && (query.is_empty()
+                || contains_ci(id, query)
+                || contains_ci(&t.title, query))
+    };
+    let proj_non_empty = project.filter(|p| !p.is_empty());
+    let scoped_ok = project.is_none() || proj_non_empty.is_some();
+    let mut private_check: Vec<String> = Vec::new();
+    let (matched, mut hits): (usize, Vec<(&String, &crate::model::ThreadMeta)>) = match vis {
+        PageVis::Ids(ids) => {
+            let mut v: Vec<(&String, &crate::model::ThreadMeta)> = ids
+                .iter()
+                .filter_map(|id| m.threads.get_key_value(id).filter(|(k, t)| matches_filter(k, t)))
+                .collect();
+            let matched = v.len();
+            if has_resting {
+                v.retain(|(id, t)| t.turn == "running" || t.pending > 0 || active_ids.contains(id.as_str()));
+            }
+            (matched, v)
+        }
+        PageVis::Filter(f) => {
+            if scoped_ok && (turn == "running" || turn == "failed") {
+                let mut v = Vec::new();
+                for id in &m.active_turns {
+                    let Some((k, t)) = m.threads.get_key_value(id.as_str()) else { continue };
+                    if !matches_filter(k, t) { continue }
+                    if f.needs_private_check(k) {
+                        private_check.push(k.clone());
+                    } else if f.is_visible(k) {
+                        v.push((k, t));
+                    }
+                }
+                if !private_check.is_empty() { return Err(private_check) }
+                let matched = v.len();
+                if has_resting {
+                    v.retain(|(id, t)| t.turn == "running" || t.pending > 0 || active_ids.contains(id.as_str()));
+                }
+                (matched, v)
+            } else if scoped_ok && !has_resting && query.is_empty() && turn.is_empty() {
+                let pcheck = collect_private_mailcoord_checks(m, f, caller, proj_non_empty);
+                if !pcheck.is_empty() { return Err(pcheck) }
+                let total = count_visible_non_deleted_project_threads(m, f, caller, proj_non_empty);
+                let mut rows = Vec::with_capacity(limit.min(total.saturating_sub(offset)));
+                if limit > 0 && offset < total {
+                    let mut skipped = 0usize;
+                    let mut push_id = |id: &str| -> bool {
+                        if caller.is_empty() && crate::state::is_mail_run_id(id) {
+                            return false;
+                        }
+                        if !f.is_visible(id) {
+                            return false;
+                        }
+                        if skipped < offset {
+                            skipped += 1;
+                            return false;
+                        }
+                        if let Some((k, t)) = m.threads.get_key_value(id) {
+                            rows.push(ListRow::from_meta(k, t));
+                            if rows.len() >= limit {
+                                return true;
+                            }
+                        }
+                        false
+                    };
+                    if let Some(p) = proj_non_empty {
+                        if let Some(bucket) = m.threads_by_project.get(p) {
+                            for (_, id) in bucket.iter_by_activity() {
+                                if push_id(id.as_str()) { break }
+                            }
+                        }
+                    } else {
+                        for (_, id) in &m.non_deleted_project_activity {
+                            if push_id(id.as_str()) { break }
+                        }
+                    }
+                }
+                return Ok(ThreadPageQueryResult { total, hidden: 0, rows });
+            } else if scoped_ok && !want_settled && has_resting && query.is_empty() && turn.is_empty() {
+                let pcheck = collect_private_mailcoord_checks(m, f, caller, proj_non_empty);
+                if !pcheck.is_empty() { return Err(pcheck) }
+                let matched = count_visible_non_deleted_project_threads(m, f, caller, proj_non_empty);
+                let mut seen: crate::state::FastSet<&str> = Default::default();
+                let mut v = Vec::new();
+                for id_str in active_ids.iter().map(String::as_str)
+                    .chain(m.active_turns.iter().map(String::as_str))
+                    .chain(m.pending_threads.iter().map(String::as_str))
+                {
+                    if !seen.insert(id_str) { continue }
+                    if let Some((k, t)) = m.threads.get_key_value(id_str) {
+                        if matches_filter(k, t)
+                            && f.is_visible(k)
+                            && (t.turn == "running" || t.pending > 0 || active_ids.contains(k.as_str()))
+                        {
+                            v.push((k, t));
+                        }
+                    }
+                }
+                (matched, v)
+            } else if let Some(p) = proj_non_empty {
+                let mut v = Vec::new();
+                if let Some(bucket) = m.threads_by_project.get(p) {
+                    for id in bucket {
+                        let Some((k, t)) = m.threads.get_key_value(id.as_str()) else { continue };
+                        if !matches_filter(k, t) { continue }
+                        if f.needs_private_check(k) {
+                            private_check.push(k.clone());
+                        } else if f.is_visible(k) {
+                            v.push((k, t));
+                        }
+                    }
+                }
+                if !private_check.is_empty() { return Err(private_check) }
+                let matched = v.len();
+                if has_resting {
+                    v.retain(|(id, t)| t.turn == "running" || t.pending > 0 || active_ids.contains(id.as_str()));
+                }
+                (matched, v)
+            } else {
+                let mut v = Vec::new();
+                for (id, t) in &m.threads {
+                    if !matches_filter(id, t) { continue }
+                    if f.needs_private_check(id) {
+                        private_check.push(id.clone());
+                    } else if f.is_visible(id) {
+                        v.push((id, t));
+                    }
+                }
+                if !private_check.is_empty() { return Err(private_check) }
+                let matched = v.len();
+                if has_resting {
+                    v.retain(|(id, t)| t.turn == "running" || t.pending > 0 || active_ids.contains(id.as_str()));
+                }
+                (matched, v)
+            }
+        }
+        PageVis::NoMailroom => {
+            if scoped_ok && (turn == "running" || turn == "failed") {
+                let mut v: Vec<(&String, &crate::model::ThreadMeta)> = m.active_turns
+                    .iter()
+                    .filter_map(|id| m.threads.get_key_value(id.as_str()))
+                    .filter(|(k, t)| !crate::state::is_mail_run_id(k) && matches_filter(k, t))
+                    .collect();
+                let matched = v.len();
+                if has_resting {
+                    v.retain(|(id, t)| t.turn == "running" || t.pending > 0 || active_ids.contains(id.as_str()));
+                }
+                (matched, v)
+            } else if scoped_ok && !has_resting && query.is_empty() && turn.is_empty() {
+                let total = match proj_non_empty {
+                    Some(p) => m.project_non_deleted_non_mail_count.get(p).copied().unwrap_or(0),
+                    None => m.non_deleted_non_mail_project_count,
+                };
+                let mut rows = Vec::with_capacity(limit.min(total.saturating_sub(offset)));
+                if limit > 0 && offset < total {
+                    let mut skipped = 0usize;
+                    let mut push_id = |id: &str| -> bool {
+                        if crate::state::is_mail_run_id(id) {
+                            return false;
+                        }
+                        if skipped < offset {
+                            skipped += 1;
+                            return false;
+                        }
+                        if let Some((k, t)) = m.threads.get_key_value(id) {
+                            rows.push(ListRow::from_meta(k, t));
+                            if rows.len() >= limit {
+                                return true;
+                            }
+                        }
+                        false
+                    };
+                    if let Some(p) = proj_non_empty {
+                        if let Some(bucket) = m.threads_by_project.get(p) {
+                            for (_, id) in bucket.iter_by_activity() {
+                                if push_id(id.as_str()) { break }
+                            }
+                        }
+                    } else {
+                        for (_, id) in &m.non_deleted_project_activity {
+                            if push_id(id.as_str()) { break }
+                        }
+                    }
+                }
+                return Ok(ThreadPageQueryResult { total, hidden: 0, rows });
+            } else if scoped_ok && !want_settled && has_resting && query.is_empty() && turn.is_empty() {
+                let matched = match proj_non_empty {
+                    Some(p) => m.project_non_deleted_non_mail_count.get(p).copied().unwrap_or(0),
+                    None => m.non_deleted_non_mail_project_count,
+                };
+                let mut seen: crate::state::FastSet<&str> = Default::default();
+                let mut v = Vec::new();
+                for id_str in active_ids.iter().map(String::as_str)
+                    .chain(m.active_turns.iter().map(String::as_str))
+                    .chain(m.pending_threads.iter().map(String::as_str))
+                {
+                    if !seen.insert(id_str) { continue }
+                    if let Some((k, t)) = m.threads.get_key_value(id_str) {
+                        if !crate::state::is_mail_run_id(k)
+                            && matches_filter(k, t)
+                            && (t.turn == "running" || t.pending > 0 || active_ids.contains(k.as_str()))
+                        {
+                            v.push((k, t));
+                        }
+                    }
+                }
+                (matched, v)
+            } else if let Some(p) = proj_non_empty {
+                let mut v: Vec<(&String, &crate::model::ThreadMeta)> = m.threads_by_project
+                    .get(p)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|id| m.threads.get_key_value(id.as_str()))
+                    .filter(|(k, t)| !crate::state::is_mail_run_id(k) && matches_filter(k, t))
+                    .collect();
+                let matched = v.len();
+                if has_resting {
+                    v.retain(|(id, t)| t.turn == "running" || t.pending > 0 || active_ids.contains(id.as_str()));
+                }
+                (matched, v)
+            } else {
+                let mut v: Vec<(&String, &crate::model::ThreadMeta)> = m.threads
+                    .iter()
+                    .filter(|(id, t)| !crate::state::is_mail_run_id(id) && matches_filter(id, t))
+                    .collect();
+                let matched = v.len();
+                if has_resting {
+                    v.retain(|(id, t)| t.turn == "running" || t.pending > 0 || active_ids.contains(id.as_str()));
+                }
+                (matched, v)
+            }
+        }
+    };
+    let total = hits.len();
+    // Partition at both page boundaries. Only sort and clone the selected metadata.
+    let cmp = |a: &(&String, &crate::model::ThreadMeta), b: &(&String, &crate::model::ThreadMeta)| {
+        b.1.activity.cmp(&a.1.activity).then_with(|| a.0.cmp(b.0))
+    };
+    let start = offset.min(total);
+    if start > 0 && start < total {
+        hits.select_nth_unstable_by(start, cmp);
+    }
+    let window = &mut hits[start..];
+    if window.len() > limit {
+        window.select_nth_unstable_by(limit, cmp);
+    }
+    let end = window.len().min(limit);
+    let window = &mut window[..end];
+    window.sort_unstable_by(cmp);
+    Ok(ThreadPageQueryResult {
+        total,
+        hidden: matched.saturating_sub(total),
+        rows: window.iter().map(|(id, t)| ListRow::from_meta(id, t)).collect(),
+    })
+}
+
 impl Agents {
     pub fn seq_n(&self) -> u64 { self.seq() }
     pub fn gen_of(&self, thread: &str) -> Option<String> { self.gens.lock().unwrap().get(thread).cloned() }
     pub fn set_gen(&self, thread: &str, gen: &str) { self.gens.lock().unwrap().insert(thread.into(), gen.into()); }
+    /// `commit_events` for what somebody waits to hear of.
+    pub(super) async fn stored(&self, ev: Vec<Value>) -> Result<(), String> { self.hub.commit_many(&ev).await.map(|_| ()).map_err(|e| { self.stats.commit_errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed); eprintln!("agents: could not write {} events: {e:#}", ev.len()); super::NOT_STORED.to_string() }) }
     pub async fn commit_events(&self, ev: Vec<Value>) { if let Err(e) = self.hub.commit_many(&ev).await { self.stats.commit_errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed); eprintln!("agents: could not write {} events: {e:#}", ev.len()) } }
 
-    async fn same_project(&self, a: &str, b: &str) -> bool { if crate::net::far::is(a) { return true } /* a thread of another of the owner's machines (net/rpc.rs vouched for the link) */ if let Some(m) = self.mailroom() { if let Some(v) = m.reach(a, b).await { return v } } let w = self.world().await; match (w.threads.get(a), w.threads.get(b)) { (Some(x), Some(y)) => !y.deleted && x.project == y.project, _ => false } }
+    pub(crate) async fn same_project(&self, a: &str, b: &str) -> bool { if crate::net::far::is(a) { return true } /* a thread of another of the owner's machines (net/rpc.rs vouched for the link) */ if let Some(m) = self.mailroom() { if let Some(v) = m.reach(a, b).await { return v } } let w = self.world().await; match (w.threads.get(a), w.threads.get(b)) { (Some(x), Some(y)) => !y.deleted && x.project == y.project, _ => false } }
 
     /// Mcp.thread_json.w (without `parent`: the JS binary the fixtures come from does not write it).
     /// Snapshots all in-memory fields in ONE `agents.world` lock acquisition (zero DiskMap I/O under lock).
@@ -269,7 +730,7 @@ impl Agents {
             let active = if want_settled {
                 None
             } else {
-                Some(w.active_ids_for_page(proj.as_deref(), |id| thread.is_empty() && crate::state::is_mail_run_id(id)))
+                Some(w.active_ids_for_page(proj.as_deref()))
             };
             (proj, active)
         };
@@ -289,7 +750,7 @@ impl Agents {
         caller: &str,
         project: Option<&str>,
         args: &Value,
-        preloaded_active: Option<(bool, std::collections::HashSet<String>)>,
+        preloaded_active: Option<(bool, std::sync::Arc<std::collections::HashSet<String>>)>,
     ) -> (bool, Value) {
         let page = mcp::page::Page::new(args);
         let query = sv(args, "query").trim().to_lowercase();
@@ -305,108 +766,135 @@ impl Agents {
                     || contains_ci(&t.title, &query))
         };
         // Snapshot visibility rules before reading the model: never hold model.read across mailroom/world awaits.
-        enum Vis {
-            Filter(crate::agents::mailroom::VisibilityFilter),
-            Ids(Vec<String>),
-            NoMailroom,
-        }
         let room_opt = self.mailroom();
         let mut vis = if let Some(ref room) = room_opt {
             if let Some(f) = room.visibility_for(caller).await {
-                Vis::Filter(f)
+                PageVis::Filter(f)
             } else {
                 // Fallback for test doubles that only override `hidden`/`filter_visible`:
                 // apply scope + turn + query before cloning IDs.
                 let ids = {
                     let m = self.hub.model().await;
-                    m.threads
-                        .iter()
-                        .filter(|(id, t)| matches_filter(id, t))
-                        .map(|(id, _)| id.clone())
-                        .collect()
+                    if (project.is_none() || project.is_some_and(|p| !p.is_empty())) && (turn == "running" || turn == "failed") {
+                        m.active_turns
+                            .iter()
+                            .filter(|id| m.threads.get(id.as_str()).is_some_and(|t| matches_filter(id, t)))
+                            .cloned()
+                            .collect()
+                    } else if let Some(p) = project.filter(|p| !p.is_empty()) {
+                        m.threads_by_project
+                            .get(p)
+                            .into_iter()
+                            .flatten()
+                            .filter(|id| m.threads.get(id.as_str()).is_some_and(|t| matches_filter(id, t)))
+                            .cloned()
+                            .collect()
+                    } else {
+                        m.threads
+                            .iter()
+                            .filter(|(id, t)| matches_filter(id, t))
+                            .map(|(id, _)| id.clone())
+                            .collect()
+                    }
                 };
-                Vis::Ids(room.filter_visible(caller, ids).await)
+                PageVis::Ids(room.filter_visible(caller, ids).await)
             }
         } else {
-            Vis::NoMailroom
+            PageVis::NoMailroom
         };
         // Read before the model: the two locks are never held together.
         // Invert the snapshot when `settled` is false: collect only the small active/non-resting
         // project set (~hundreds) via `World::active_ids_for_page` instead of scanning 14k+ threads.
-        let (has_resting, active_ids): (bool, std::collections::HashSet<String>) = if want_settled {
+        let (has_resting, active_ids): (bool, std::sync::Arc<std::collections::HashSet<String>>) = if want_settled {
             (false, Default::default())
         } else if let Some(pre) = preloaded_active {
             pre
         } else {
             let w = self.world().await;
-            w.active_ids_for_page(project, |id| caller.is_empty() && crate::state::is_mail_run_id(id))
+            w.active_ids_for_page(project)
         };
+        let proj_non_empty = project.filter(|p| !p.is_empty());
+        let scoped_ok = project.is_none() || proj_non_empty.is_some();
+        let use_chunked_scan = scoped_ok
+            && !matches!(vis, PageVis::Ids(_))
+            && (!query.is_empty() || (!turn.is_empty() && turn != "running" && turn != "failed"));
         let (total, hidden, rows) = loop {
-            let mut private_check: Vec<String> = Vec::new();
-            let res = {
+            let res = if use_chunked_scan {
+                let mut cursor: Option<(std::cmp::Reverse<u64>, String)> = None;
+                let mut matched = 0usize;
+                let mut total = 0usize;
+                let mut rows = Vec::with_capacity(page.limit);
+                let mut chunk_err: Option<Vec<String>> = None;
+                loop {
+                    let step = {
+                        let m = self.hub.model().await;
+                        thread_page_scan_chunk(
+                            &m,
+                            &vis,
+                            caller,
+                            proj_non_empty,
+                            turn,
+                            &query,
+                            has_resting,
+                            &active_ids,
+                            page.offset,
+                            page.limit,
+                            cursor.as_ref(),
+                            &mut matched,
+                            &mut total,
+                            &mut rows,
+                        )
+                    };
+                    match step {
+                        Ok(Some(next)) => cursor = Some(next),
+                        Ok(None) => break,
+                        Err(pcheck) => {
+                            chunk_err = Some(pcheck);
+                            break;
+                        }
+                    }
+                }
+                match chunk_err {
+                    Some(pcheck) => Err(pcheck),
+                    None => Ok(ThreadPageQueryResult {
+                        total,
+                        hidden: matched.saturating_sub(total),
+                        rows,
+                    }),
+                }
+            } else {
                 let m = self.hub.model().await;
-                let mut hits: Vec<(&String, &crate::model::ThreadMeta)> = match &vis {
-                    Vis::Filter(f) => {
-                        let mut v = Vec::new();
-                        for (id, t) in &m.threads {
-                            if !matches_filter(id, t) {
-                                continue;
-                            }
-                            if f.needs_private_check(id) {
-                                private_check.push(id.clone());
-                            } else if f.is_visible(id) {
-                                v.push((id, t));
+                thread_page_query(
+                    &m,
+                    &vis,
+                    caller,
+                    project,
+                    turn,
+                    &query,
+                    want_settled,
+                    has_resting,
+                    &active_ids,
+                    page.offset,
+                    page.limit,
+                )
+            };
+            match res {
+                Ok(done) => break (done.total, done.hidden, done.rows),
+                Err(private_check) => {
+                    // Rare path: resolve only the handful of `mailcoord-*` private back-office candidates off `model.read`.
+                    if let (Some(room), PageVis::Filter(f)) = (&room_opt, &mut vis) {
+                        let kept: std::collections::HashSet<String> = room
+                            .filter_visible(caller, private_check.clone())
+                            .await
+                            .into_iter()
+                            .collect();
+                        for id in private_check {
+                            if kept.contains(&id) {
+                                f.allow_runs.insert(id);
+                            } else {
+                                f.deny_extra.insert(id);
                             }
                         }
-                        v
-                    }
-                    Vis::Ids(ids) => ids
-                        .iter()
-                        .filter_map(|id| m.threads.get(id).filter(|t| matches_filter(id, t)).map(|t| (id, t)))
-                        .collect(),
-                    Vis::NoMailroom => m
-                        .threads
-                        .iter()
-                        .filter(|(id, t)| !crate::state::is_mail_run_id(id) && matches_filter(id, t))
-                        .collect(),
-                };
-                if !private_check.is_empty() {
-                    None
-                } else {
-                    let matched = hits.len();
-                    if has_resting {
-                        hits.retain(|(id, t)| t.turn == "running" || t.pending > 0 || active_ids.contains(*id));
-                    }
-                    let total = hits.len();
-                    // Partition at both page boundaries. Only sort and clone the selected metadata.
-                    let cmp = |a: &(&String, &crate::model::ThreadMeta), b: &(&String, &crate::model::ThreadMeta)| {
-                        b.1.activity.cmp(&a.1.activity).then_with(|| a.0.cmp(b.0))
-                    };
-                    let start = page.offset.min(total);
-                    if start > 0 && start < total { hits.select_nth_unstable_by(start, cmp); }
-                    let window = &mut hits[start..];
-                    if window.len() > page.limit { window.select_nth_unstable_by(page.limit, cmp); }
-                    let end = window.len().min(page.limit);
-                    let window = &mut window[..end];
-                    window.sort_unstable_by(cmp);
-                    Some((total, matched - total, window.iter().map(|(id, t)| ListRow::from_meta(id, t)).collect()))
-                }
-            };
-            if let Some(done) = res {
-                break done;
-            }
-            // Rare path: resolve only the handful of `mailcoord-*` private back-office candidates off `model.read`.
-            if let (Some(room), Vis::Filter(f)) = (&room_opt, &mut vis) {
-                let kept: std::collections::HashSet<String> = room
-                    .filter_visible(caller, private_check.clone())
-                    .await
-                    .into_iter()
-                    .collect();
-                for id in private_check {
-                    if kept.contains(&id) {
-                        f.allow_runs.insert(id);
-                    } else {
-                        f.deny_extra.insert(id);
                     }
                 }
             }
@@ -609,6 +1097,26 @@ impl Agents {
         page.and_then(|p| p.rows.into_iter().filter(|r| r.kind == "msg" && r.role == "assistant" && r.thread == target).max_by_key(|r| r.seq)).map(|r| r.text).unwrap_or_default()
     }
 
+    /// Why a coordinator's chat does not run `tool` here, with the launch that does (bots/own.rs); None lets the call go on.
+    pub async fn coordinator_refusal(&self, thread: &str, tool: &str) -> Option<Value> {
+        let kind = crate::bots::own::heavy(tool)?;
+        if !self.world().await.coordinates(thread) { return None }
+        Some(crate::bots::own::refusal(tool, kind, &self.last_asked(thread).await))
+    }
+    /// A call to one of the person's own MCP servers from a coordinator's chat: a few look-ups a turn, then a thread does it.
+    pub async fn coordinator_lookup(&self, thread: &str, tool: &str) -> Option<String> {
+        let turn = { let w = self.world().await; if !w.coordinates(thread) { return None } w.threads.get(thread).map_or(0, |t| t.running_at) };
+        let n = { let mut m = self.lookups.lock().unwrap(); let e = m.entry(thread.to_string()).or_insert((turn, 0)); if e.0 != turn { *e = (turn, 0) } e.1 += 1; e.1 };
+        if n <= crate::bots::own::LOOKUPS { return None }
+        let r = crate::bots::own::refusal(tool, "research past a quick look", &self.last_asked(thread).await);
+        Some(format!("{} Call: {}", r["error"].as_str().unwrap_or(""), r["next"]))
+    }
+    /// The person's newest message in `thread`.
+    async fn last_asked(&self, thread: &str) -> String {
+        let page = self.hub.page(thread, 0, 64).await.ok();
+        page.and_then(|p| p.rows.into_iter().filter(|r| r.kind == "msg" && r.role == "user" && r.thread == thread).max_by_key(|r| r.seq)).map(|r| r.text).unwrap_or_default()
+    }
+
     /// Rules.refusal for a tool call by this thread: the rules that apply, the person's newest message in the thread. "" lets it through.
     pub async fn rule_refusal(self: &Arc<Self>, thread: &str, tool: &str) -> String {
         if tool.is_empty() { return String::new() }
@@ -627,14 +1135,13 @@ impl Agents {
         super::rules::refusal(&rules, tool, &last)
     }
 
-    /// Hub.answer: the person answers an ask. It closes once; a parked agent request gets its reply; a plan answered "implement" leaves plan mode and asks for the work.
+    /// Hub.answer: the person answers an ask. One the log does not take is no answer: the card stays open, nobody is given it, and the person is told. It closes once; a parked agent request gets its reply; a plan answered "implement" leaves plan mode and asks for the work.
     pub async fn answer(self: &Arc<Self>, ask: &str, answer: &str) -> Result<(), String> {
         let a = { let w = self.world().await; w.asks.get(ask).cloned() };
         let Some(a) = a else { return Ok(()) }; // ask_closes_once: an ask already closed (or never opened) changes nothing
         if a.kind == "approval" && !["accept", "session", "decline", "deny"].contains(&answer) && !(a.tool == crate::settings::proposal::TOOL && crate::settings::proposal::answer_ok(answer)) { return Err(format!("\"{answer}\" is not an answer to an approval: use accept, session or decline")) } // not silently a decline: the ask stays open
-        if a.kind == "browser" && a.tool == "task_pause" { if let Some(d) = crate::term::driver::get(&self.hub) { d.answered(ask, answer).await; } } // the paused task tool waits for this answer
         if crate::files::rv::checks_answer(&self.hub.cfg.home.to_string_lossy(), ask, answer) { // Checks.answer.k: a project's own checks ask closes with no "answer" activity
-            let pend = self.pending_ev(&a.thread, 0, ask, now_s()).await; self.commit_events(vec![json!({"$":"AskClosed","id":ask,"answer":answer,"at":now_s()}), pend]).await;
+            let pend = self.pending_ev(&a.thread, 0, ask, now_s()).await; self.stored(vec![json!({"$":"AskClosed","id":ask,"answer":answer,"at":now_s()}), pend]).await?;
             if let Some(p) = self.parked.lock().unwrap().remove(ask) { let _ = p.tx.send(answer.to_string()); }
             return Ok(())
         }
@@ -653,26 +1160,30 @@ impl Agents {
             return Ok(());
         }
         if a.tool == crate::skillx::tools::TOOL { return crate::skillx::tools::answer(self, ask, &th, &a.options, answer).await } // Settings > Skills: a scripted skill change, confirmed or not
-        if a.tool == crate::settings::proposal::TOOL { return { let open: Vec<(String, String)> = self.world().await.asks.iter().filter(|(_, k)| k.tool == crate::settings::proposal::TOOL).map(|(i, k)| (i.clone(), k.options.clone())).collect(); crate::settings::proposal::answer_ask(self, ask, &th, &a.options, answer, now, &open).await } } // settings lane: Settings.answer
+        if a.tool == crate::settings::proposal::TOOL { return crate::settings::proposal::answer_ask(self, ask, &th, &a.options, answer, now).await }
         if a.tool == crate::settings::order::PICK_TOOL { // the list of what would be ordered: a tap flips an item and the card is drawn again; anything else answers it
             use crate::settings::order as od;
             let ans = answer.trim();
             let off_now = { let w = self.world().await; w.setting(&od::pick_key(ask)).to_string() };
-            if let Some(i) = od::pick_toggle(ans) { self.commit_events(vec![json!({"$":"SettingSet","key":od::pick_key(ask),"value":od::pick_flip(&off_now, i),"at":now_s()})]).await; return Ok(()) }
-            if ans.is_empty() { // dismissed: nothing is ordered and nothing is said for the person
-                let pend = self.pending_ev(&th, 0, ask, now).await;
-                self.commit_events(vec![json!({"$":"AskClosed","id":ask,"answer":"","at":now}), json!({"$":"SettingSet","key":od::pick_key(ask),"value":"","at":now}), pend]).await;
-                return Ok(())
+            if let Some(i) = od::pick_toggle(ans) { return self.stored(vec![json!({"$":"SettingSet","key":od::pick_key(ask),"value":od::pick_flip(&off_now, i),"at":now_s()})]).await }
+            if ans.is_empty() { // dismissed: nothing is ordered and nothing is said for the person; the agent is told
+                let ev = vec![json!({"$":"AskClosed","id":ask,"answer":"","at":now}), json!({"$":"SettingSet","key":od::pick_key(ask),"value":"","at":now}), self.answer_ev(&th, &a, "", now)];
+                return self.put_away(ask, &th, ev, &a.detail).await
             }
             let items: Vec<&str> = a.options.split('\n').map(str::trim).filter(|l| !l.is_empty()).collect();
             let added = if ans == "go" { "" } else { ans };
             let text = od::pick_answer(&items, &od::pick_off(&off_now), added);
             let pend = self.pending_ev(&th, 0, ask, now).await;
-            self.commit_events(vec![json!({"$":"AskClosed","id":ask,"answer":text,"at":now}), json!({"$":"SettingSet","key":od::pick_key(ask),"value":"","at":now}), pend]).await;
+            self.stored(vec![json!({"$":"AskClosed","id":ask,"answer":text,"at":now}), json!({"$":"SettingSet","key":od::pick_key(ask),"value":"","at":now}), pend]).await?;
             return self.deliver(&th, &hub_id("m", now, self.seq()), &text, None, vec![]).await
         }
         if a.tool.starts_with("order_ask") { // Hub.answer.order: it parks nothing: the answer is the person's message, which starts (or queues) the agent's turn however long they took
-            let pend = self.pending_ev(&th, 0, ask, now).await; self.commit_events(vec![json!({"$":"AskClosed","id":ask,"answer":answer,"at":now}), pend]).await;
+            if answer.trim().is_empty() { // dismissed: no words of the person's, the agent is told to go on
+                let ev = vec![json!({"$":"AskClosed","id":ask,"answer":"","at":now}), self.answer_ev(&th, &a, "", now)];
+                return self.put_away(ask, &th, ev, &a.detail).await
+            }
+            let pend = self.pending_ev(&th, 0, ask, now).await; self.stored(vec![json!({"$":"AskClosed","id":ask,"answer":answer,"at":now}), pend]).await?;
+            if a.tool == crate::settings::order::STOCK_TOOL { return crate::settings::order::stock_answered(self, &th, &a.options, answer).await }
             return self.deliver(&th, &hub_id("m", now, self.seq()), crate::settings::order::answer_text(answer), None, vec![]).await
         }
         // Structured multi-select input asks (`ask_user`, `AskUserQuestion`, `ask_question`, `request_user_input`):
@@ -686,7 +1197,7 @@ impl Agents {
                     let sel_now = { let w = self.world().await; w.setting(&skey).to_string() };
                     if let Some(idx) = super::ask::sel_toggle(answer) {
                         if idx < spec.choices.len() {
-                            self.commit_events(vec![json!({"$":"SettingSet","key":skey,"value":super::ask::sel_flip(&sel_now, idx),"at":now})]).await;
+                            self.stored(vec![json!({"$":"SettingSet","key":skey,"value":super::ask::sel_flip(&sel_now, idx),"at":now})]).await?;
                         }
                         return Ok(());
                     }
@@ -721,6 +1232,8 @@ impl Agents {
             let w = self.world().await;
             (w.threads.get(&th).cloned(), !w.setting(&format!("plan.once.{th}")).is_empty(), !w.setting(&format!("plan.ask.once.{ask}")).is_empty())
         };
+        // Claude's own question gets the dismissal as its tool's result. Any other provider's dialog only knows "cancelled": its agent is told apart.
+        let bare_cancel = permit.is_some() && a.kind == "input" && answer.trim().is_empty() && t.as_ref().is_some_and(|t| t.provider != "claude");
         let mut ev = vec![json!({"$":"AskClosed","id":ask,"answer":answer,"at":now})];
         if clear_sel_key {
             ev.push(json!({"$":"SettingSet","key":super::ask::sel_key(ask),"value":"","at":now}));
@@ -749,9 +1262,9 @@ impl Agents {
             if !th.is_empty() { ev.push(json!({"$":"ActivityLogged","thread":th,"act":hub_id("k", now, self.seq()),"tone":"info","kind":"answer","summary":format!("Requested plan revision: {}", fb.chars().take(160).collect::<String>()),"at":now})) }
         } else if a.kind == "plan" {
             if !th.is_empty() { ev.push(json!({"$":"ActivityLogged","thread":th,"act":hub_id("k", now, self.seq()),"tone":"info","kind":"answer","summary":"Proposed plan dismissed","at":now})) }
-        } else if a.tool == "order_quote" && matches!(answer, "accept" | "session") { // settings/order.rs says it once the files went, or why they did not
+        } else if a.tool == "order_quote" && answer == "accept" { // settings/order.rs says it once the files went, or why they did not
         } else if !th.is_empty() && (a.kind == "input" || a.kind == "approval") {
-            ev.push(json!({"$":"ActivityLogged","thread":th,"act":hub_id("k", now, self.seq()),"tone":"info","kind":"answer","summary":mcp::ans_line(&a.kind, &a.tool, &a.detail, answer),"at":now}))
+            ev.push(self.answer_ev(&th, &a, answer, now))
         }
         if a.wake { // an agent's `ask_user`: the card closes and the thread wakes in one commit, or neither (Cmd::WakeRide). Dismissed too: it is told to go on
             let spec = match super::ask::parse_stored(&a.options) {
@@ -765,6 +1278,11 @@ impl Agents {
             self.actor(&th).send(super::Cmd::WakeRide { id: format!("answer-{ask}"), text, mode: super::RideMode::Defer, epoch: None, closes: Some((ask.to_string(), ev)), reply }).await.map_err(|_| "The agent stopped".to_string())?;
             return rx.await.unwrap_or_else(|_| Err("The agent stopped".into()))
         }
+        if bare_cancel {
+            self.put_away(ask, &th, ev, &a.detail).await?;
+            if let (Some(p), Some(_)) = (permit, self.driver_asks.lock().unwrap().remove(ask)) { p.send(super::Cmd::Answer { ask: ask.to_string(), answer: String::new() }); }
+            return Ok(())
+        }
         let pend = self.pending_ev(&th, 0, ask, now).await; ev.push(pend);
         if implement {
             self.deliver(&th, &hub_id("m", now, self.seq()), "Implement the proposed plan.", None, ev).await?;
@@ -777,10 +1295,15 @@ impl Agents {
             // from here on nothing is left half done, also when the app that pressed is gone before this ends. `answered` is the only thing that sends
             // the files: the person's own Send
             let (ag, ask, th, answer) = (self.clone(), ask.to_string(), th.clone(), answer.to_string());
-            let _ = tokio::spawn(async move { ag.commit_events(ev).await; crate::settings::order::answered(&ag, &ask, &th, &answer, q) }).await;
+            // An answer the log did not take sends nothing: the card is still open, and the question can be answered again
+            tokio::spawn(async move { match ag.stored(ev).await {
+                Ok(()) => { crate::settings::order::answered(&ag, &ask, &th, &answer, q); Ok(()) }
+                Err(e) => { crate::settings::order::unclaim(&ag, &ask, q); Err(e) }
+            } }).await.unwrap_or(Ok(()))?;
         } else {
-            self.commit_events(ev).await;
+            self.stored(ev).await?;
         }
+        if a.kind == "browser" && a.tool == "task_pause" { if let Some(d) = crate::term::driver::get(&self.hub) { d.answered(ask, answer).await; } } // the paused task tool waits for this answer
         if let Some(p) = self.parked.lock().unwrap().remove(ask) { let _ = p.tx.send(answer.to_string()); }
         if let Some(permit) = permit {
             if self.driver_asks.lock().unwrap().remove(ask).is_some() {
@@ -788,6 +1311,24 @@ impl Agents {
             }
         }
         Ok(())
+    }
+
+    /// The thread's line for an answered ask.
+    fn answer_ev(&self, th: &str, a: &super::world::Ask, answer: &str, now: u64) -> Value {
+        json!({"$":"ActivityLogged","thread":th,"act":hub_id("k", now, self.seq()),"tone":"info","kind":"answer","summary":mcp::ans_line(&a.kind, &a.tool, &a.detail, answer),"at":now})
+    }
+
+    /// A dismissed question whose agent has no result to read it from: `ev` closes the card, in one commit with the note that tells the agent to go on
+    /// alone (`ask::dismissed_note`; a turn that runs takes it when it can, an idle thread starts one). A thread no agent can be woken in (archived)
+    /// still has its card put away.
+    async fn put_away(self: &Arc<Self>, ask: &str, th: &str, ev: Vec<Value>, question: &str) -> Result<(), String> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let cmd = super::Cmd::WakeRide { id: format!("answer-{ask}"), text: super::ask::dismissed_note(question), mode: super::RideMode::Defer, epoch: None, closes: Some((ask.to_string(), ev.clone())), reply };
+        let told = match self.actor(th).send(cmd).await { Ok(()) => rx.await.unwrap_or_else(|_| Err(String::new())), Err(_) => Err(String::new()) };
+        if told.as_ref().is_err_and(|e| e == super::NOT_STORED) { return told }
+        if told.is_ok() || !self.world().await.asks.contains_key(ask) { return Ok(()) }
+        let mut ev = ev; ev.push(self.pending_ev(th, 0, ask, now_s()).await);
+        self.stored(ev).await
     }
 }
 
@@ -984,6 +1525,472 @@ mod threads_json_tests {
         let (ok2, all_body) = ag.tool_list("t-0000", &json!({"settled": true})).await;
         assert!(ok2, "tool_list settled failed: {all_body}");
         assert_eq!(all_body["total"].as_u64(), Some(1024));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn world_byte_bounded_chunk_catchup_large_events_parity_and_bench() {
+        let home = crate::plat::tmp::dir("agents-byte-chunk-catchup");
+        let hub = crate::hub::Hub::start(
+            crate::hub::Cfg {
+                home: home.to_path_buf(),
+                version: "0.1.0-dev".into(),
+                commit: "c".into(),
+                listen: "x".into(),
+                os: "linux".into(),
+                arch: "x64".into(),
+            },
+            Arc::new(crate::presenter::Canned { reply: json!({}) }),
+        )
+        .await
+        .unwrap();
+        let ag = Agents::start_with(hub.clone(), crate::agents::Cli::standin(&home)).await.unwrap();
+        // 64 large 100 KB MessagePosted events (6.4 MB total) — fits in ONE old 256-line chunk!
+        let big_text = "x".repeat(100 * 1024);
+        let mut evs = vec![
+            json!({"$":"ProjectCreated","id":"p1","title":"P1","root":"/work/p1","at":1}),
+            json!({"$":"ThreadCreated","id":"t1","project":"p1","title":"Big Thread","at":2}),
+        ];
+        for i in 0..64usize {
+            evs.push(json!({"$":"MessagePosted","thread":"t1","msg":format!("m{i:03}"),"role":"assistant","text":big_text,"at":10 + i as u64}));
+        }
+        hub.commit_many(&evs).await.unwrap();
+
+        let lines = hub.store.range(0, hub.store.len()).unwrap();
+        // Old behavior: one 256-line chunk folds all 6.4 MB under a single write-lock hold
+        let mut w_old = crate::agents::world::World::default();
+        let t_old = std::time::Instant::now();
+        w_old.apply_preloaded(&hub.store, 0, &lines);
+        let old_ms = t_old.elapsed().as_secs_f64() * 1000.0;
+
+        // New behavior: byte-bounded 64 KiB chunks (always at least 1 line)
+        let mut w_new = crate::agents::world::World::default();
+        let mut max_new_ms = 0.0f64;
+        let mut off = 0usize;
+        let mut chunks = 0usize;
+        while off < lines.len() {
+            let max_next = (off + 256).min(lines.len());
+            let mut next = off;
+            let mut bytes = 0usize;
+            while next < max_next {
+                let lb = lines[next].len();
+                if next > off && bytes + lb > 64 * 1024 { break; }
+                bytes += lb;
+                next += 1;
+            }
+            let t0 = std::time::Instant::now();
+            w_new.apply_preloaded(&hub.store, off, &lines[off..next]);
+            max_new_ms = max_new_ms.max(t0.elapsed().as_secs_f64() * 1000.0);
+            chunks += 1;
+            off = next;
+        }
+        assert!(chunks >= 64, "6.4 MB burst must split into per-event chunks, got {chunks}");
+        assert_eq!(w_new.seen(), w_old.seen());
+        assert_eq!(w_new.threads.get("t1").map(|t| &t.newest), w_old.threads.get("t1").map(|t| &t.newest));
+
+        // End-to-end `ag.world().await` catches up with exact parity
+        let w_live = ag.world().await;
+        assert_eq!(w_live.seen(), w_old.seen());
+        assert_eq!(w_live.threads.get("t1").map(|t| t.newest.as_str()), Some("m063"));
+        eprintln!(
+            "BENCH agents.world write-lock hold (64 x 100KB MessagePosted = 6.4MB): before(256-line)={old_ms:.3}ms -> after(64KB max chunk)={max_new_ms:.3}ms ({:.1}x lower max hold)",
+            old_ms / max_new_ms.max(0.001)
+        );
+    }
+
+    /// Brute-force reference implementation of `thread_page_query` scanning all `m.threads`.
+    #[allow(clippy::too_many_arguments)]
+    fn ref_thread_page_query(
+        m: &crate::model::Model,
+        vis: &PageVis,
+        caller: &str,
+        project: Option<&str>,
+        turn: &str,
+        query: &str,
+        has_resting: bool,
+        active_ids: &std::collections::HashSet<String>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<ThreadPageQueryResult, Vec<String>> {
+        let matches_filter = |id: &str, t: &crate::model::ThreadMeta| {
+            !t.deleted
+                && project.map_or(!t.project.is_empty(), |p| t.project == p)
+                && (!caller.is_empty() || !crate::state::is_mail_run_id(id))
+                && (turn.is_empty() || turn == t.turn)
+                && (query.is_empty()
+                    || contains_ci(id, query)
+                    || contains_ci(&t.title, query))
+        };
+        let mut private_check = Vec::new();
+        let mut hits: Vec<(&String, &crate::model::ThreadMeta)> = match vis {
+            PageVis::Filter(f) => {
+                let mut v = Vec::new();
+                for (id, t) in &m.threads {
+                    if !matches_filter(id, t) { continue }
+                    if f.needs_private_check(id) {
+                        private_check.push(id.clone());
+                    } else if f.is_visible(id) {
+                        v.push((id, t));
+                    }
+                }
+                v
+            }
+            PageVis::Ids(ids) => ids
+                .iter()
+                .filter_map(|id| m.threads.get_key_value(id).filter(|(k, t)| matches_filter(k, t)))
+                .collect(),
+            PageVis::NoMailroom => m
+                .threads
+                .iter()
+                .filter(|(id, t)| !crate::state::is_mail_run_id(id) && matches_filter(id, t))
+                .collect(),
+        };
+        if !private_check.is_empty() {
+            return Err(private_check);
+        }
+        let matched = hits.len();
+        if has_resting {
+            hits.retain(|(id, t)| t.turn == "running" || t.pending > 0 || active_ids.contains(id.as_str()));
+        }
+        let total = hits.len();
+        let cmp = |a: &(&String, &crate::model::ThreadMeta), b: &(&String, &crate::model::ThreadMeta)| {
+            b.1.activity.cmp(&a.1.activity).then_with(|| a.0.cmp(b.0))
+        };
+        hits.sort_unstable_by(cmp);
+        let start = offset.min(total);
+        let end = (start + limit).min(total);
+        Ok(ThreadPageQueryResult {
+            total,
+            hidden: matched.saturating_sub(total),
+            rows: hits[start..end].iter().map(|(id, t)| ListRow::from_meta(id, t)).collect(),
+        })
+    }
+
+    #[test]
+    fn thread_page_query_parity_across_all_modes_and_visibility() {
+        let mut m = crate::model::Model::default();
+        // Mix of normal threads across projects, empty-project, deleted, running, failed, pending,
+        // mail runs (run-* / run0*), mailcoord-* (allowed, denied, unresolved private_check).
+        let specs: Vec<(&str, &str, &str, &str, u64, u64, bool)> = vec![
+            ("t-a1", "p1", "Alpha one", "running", 0, 500, false),
+            ("t-a2", "p1", "Beta two", "completed", 2, 400, false),
+            ("t-a3", "p1", "Alpha resting", "completed", 0, 300, false),
+            ("t-a4", "p1", "Failed task", "failed", 0, 450, false),
+            ("t-del", "p1", "Deleted Alpha", "running", 1, 999, true),
+            ("t-b1", "p2", "Alpha p2", "completed", 0, 350, false),
+            ("t-b2", "p2", "Denied shared", "completed", 0, 340, false),
+            ("t-b3", "p2", "Denied extra", "running", 0, 330, false),
+            ("t-b4", "p2", "Denied both", "completed", 0, 320, false),
+            ("t-b5", "p2", "Allowed over deny", "completed", 0, 310, false),
+            ("t-empty", "", "No project", "running", 1, 600, false),
+            ("run-1", "p1", "Mail run allowed", "completed", 0, 410, false),
+            ("run-2", "p1", "Mail run hidden", "running", 0, 420, false),
+            ("run99", "p2", "Mail run2 allowed", "running", 0, 430, false),
+            ("mailcoord-allow", "p1", "Coord allowed", "completed", 0, 440, false),
+            ("mailcoord-deny", "p1", "Coord denied", "running", 0, 445, false),
+            ("mailcoord-check", "p2", "Coord needs check", "completed", 0, 446, false),
+            ("mailcoord-del", "p2", "Coord deleted", "completed", 0, 447, true),
+            ("mailcoord-noproj", "", "Coord noproj", "completed", 0, 448, false),
+        ];
+        for (id, proj, title, turn, pending, act, deleted) in specs {
+            m.threads.insert(id.into(), crate::model::ThreadMeta {
+                project: proj.into(),
+                title: title.into(),
+                turn: turn.into(),
+                pending,
+                activity: act,
+                deleted,
+                ..Default::default()
+            });
+        }
+        m.rebuild_secondary_indexes();
+        m.assert_secondary_indexes_consistent();
+
+        let mut active_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        active_ids.insert("t-b1".into());
+        active_ids.insert("run-1".into());
+        active_ids.insert("mailcoord-allow".into());
+        active_ids.insert("t-del".into());
+
+        let mut shared = std::collections::HashSet::new();
+        shared.insert("t-b2".into());
+        shared.insert("t-b4".into());
+        shared.insert("t-b5".into());
+        shared.insert("t-del".into());
+        shared.insert("t-empty".into());
+        shared.insert("nonexistent".into());
+        let shared = Arc::new(shared);
+
+        let make_filter = |resolve_check: bool| {
+            let mut f = crate::agents::mailroom::VisibilityFilter {
+                allow_runs: ["run-1", "run99", "mailcoord-allow", "t-b5", "t-del", "t-empty"]
+                    .into_iter().map(String::from).collect(),
+                deny_shared: Some(shared.clone()),
+                deny_extra: ["t-b3", "t-b4", "mailcoord-deny", "run-2", "t-del"]
+                    .into_iter().map(String::from).collect(),
+            };
+            if resolve_check {
+                f.deny_extra.insert("mailcoord-check".into());
+            }
+            f
+        };
+
+        let all_ids: Vec<String> = m.threads.keys().cloned().collect();
+        let vis_cases = vec![
+            ("filter_unresolved", PageVis::Filter(make_filter(false))),
+            ("filter_resolved", PageVis::Filter(make_filter(true))),
+            ("no_mailroom", PageVis::NoMailroom),
+            ("ids", PageVis::Ids(all_ids)),
+        ];
+
+        for (vname, vis) in &vis_cases {
+            for caller in ["", "caller-1"] {
+                for project in [None, Some("p1"), Some("p2"), Some("p_missing"), Some("")] {
+                    for turn in ["", "running", "failed", "completed"] {
+                        for query in ["", "alpha"] {
+                            for (want_settled, has_resting) in [(false, true), (false, false), (true, false)] {
+                                let got = thread_page_query(&m, vis, caller, project, turn, query, want_settled, has_resting, &active_ids, 0, 50);
+                                let exp = ref_thread_page_query(&m, vis, caller, project, turn, query, has_resting, &active_ids, 0, 50);
+                                match (got, exp) {
+                                    (Err(mut gp), Err(mut ep)) => {
+                                        gp.sort();
+                                        ep.sort();
+                                        assert_eq!(gp, ep, "private_check mismatch: vis={vname} caller={caller:?} project={project:?} turn={turn:?} query={query:?} settled={want_settled} resting={has_resting}");
+                                    }
+                                    (Ok(g), Ok(e)) => {
+                                        let g_rows: Vec<_> = g.rows.iter().map(|r| (&r.id, &r.project, &r.turn, r.activity, r.pending)).collect();
+                                        let e_rows: Vec<_> = e.rows.iter().map(|r| (&r.id, &r.project, &r.turn, r.activity, r.pending)).collect();
+                                        assert_eq!(
+                                            (g.total, g.hidden, g_rows),
+                                            (e.total, e.hidden, e_rows),
+                                            "result mismatch: vis={vname} caller={caller:?} project={project:?} turn={turn:?} query={query:?} settled={want_settled} resting={has_resting}"
+                                        );
+                                    }
+                                    (g, e) => panic!(
+                                        "Err/Ok mismatch: vis={vname} caller={caller:?} project={project:?} turn={turn:?} query={query:?} settled={want_settled} resting={has_resting}: got_err={} exp_err={}",
+                                        g.is_err(), e.is_err()
+                                    ),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Run with: `scripts/cargo-q test --release --offline perf_bench_thread_page_query_16k -- --ignored --nocapture`
+    #[test]
+    #[ignore = "perf microbenchmark; run with --ignored --nocapture"]
+    fn perf_bench_thread_page_query_16k() {
+        let mut m = crate::model::Model::default();
+        let n_threads = 16_265usize;
+        let n_projects = 117usize;
+        let big_proj = "p-000";
+        for i in 0..n_threads {
+            let id = format!("t-{i:05}");
+            let turn = if i < 6 { "running" } else if i < 10 { "failed" } else { "completed" };
+            let pending = if i == 12 || i == 13 { 1 } else { 0 };
+            // Realistic skewed distribution: 10,000 threads in `p-000` (Backplane), 6,265 across 116 other projects.
+            let proj = if i < 10_000 {
+                big_proj.to_string()
+            } else {
+                format!("p-{:03}", 1 + (i - 10_000) % (n_projects - 1))
+            };
+            m.threads.insert(id, crate::model::ThreadMeta {
+                project: proj,
+                title: format!("Thread #{i} hardware design review"),
+                turn: turn.into(),
+                pending,
+                activity: 1_700_000_000 - i as u64,
+                ..Default::default()
+            });
+        }
+        m.rebuild_secondary_indexes();
+        let active_ids: std::collections::HashSet<String> = (0..24).map(|i| format!("t-{i:05}")).collect();
+        let vis = PageVis::Filter(crate::agents::mailroom::VisibilityFilter::default());
+        let iters = 50;
+
+        let old_proj_scan = |project: &str, turn_filter: &str, has_resting: bool| -> usize {
+            let mut v = Vec::new();
+            if let Some(bucket) = m.threads_by_project.get(project) {
+                for id in bucket {
+                    if let Some((k, t)) = m.threads.get_key_value(id.as_str()) {
+                        if !t.deleted && t.project == project && (turn_filter.is_empty() || t.turn == turn_filter) {
+                            if let PageVis::Filter(ref f) = vis {
+                                if f.is_visible(k) { v.push((k, t)); }
+                            }
+                        }
+                    }
+                }
+            }
+            if has_resting {
+                v.retain(|(id, t)| t.turn == "running" || t.pending > 0 || active_ids.contains(id.as_str()));
+            }
+            v.len()
+        };
+
+        // Case 1: 10k-thread project active (`project = Some("p-000"), want_settled = false, has_resting = true`)
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(old_proj_scan(big_proj, "", true));
+        }
+        let c1_old = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(thread_page_query(&m, &vis, "caller", Some(big_proj), "", "", false, true, &active_ids, 0, 50).unwrap().total);
+        }
+        let c1_new = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        // Case 2: 10k-thread project running (`project = Some("p-000"), turn = "running"`)
+        let t2 = std::time::Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(old_proj_scan(big_proj, "running", false));
+        }
+        let c2_old = t2.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        let t3 = std::time::Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(thread_page_query(&m, &vis, "caller", Some(big_proj), "running", "", true, false, &active_ids, 0, 50).unwrap().total);
+        }
+        let c2_new = t3.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        // Case 3: cross-project active (`project = None, want_settled = false, has_resting = true`)
+        let t4 = std::time::Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(ref_thread_page_query(&m, &vis, "caller", None, "", "", true, &active_ids, 0, 50).unwrap().total);
+        }
+        let c3_old = t4.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        let t5 = std::time::Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(thread_page_query(&m, &vis, "caller", None, "", "", false, true, &active_ids, 0, 50).unwrap().total);
+        }
+        let c3_new = t5.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        // Case 4: cross-project settled=true (`project = None, want_settled = true, has_resting = false`)
+        let t6 = std::time::Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(ref_thread_page_query(&m, &vis, "caller", None, "", "", false, &active_ids, 0, 50).unwrap().total);
+        }
+        let c4_old = t6.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        let t7 = std::time::Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(thread_page_query(&m, &vis, "caller", None, "", "", true, false, &active_ids, 0, 50).unwrap().total);
+        }
+        let c4_new = t7.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        // Case 5: 10k-thread project settled=true (`project = Some("p-000"), want_settled = true, has_resting = false`)
+        let t8 = std::time::Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(ref_thread_page_query(&m, &vis, "caller", Some(big_proj), "", "", false, &active_ids, 0, 50).unwrap().total);
+        }
+        let c5_old = t8.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        let t9 = std::time::Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(thread_page_query(&m, &vis, "caller", Some(big_proj), "", "", true, false, &active_ids, 0, 50).unwrap().total);
+        }
+        let c5_new = t9.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        eprintln!(
+            "BENCH thread_page_query (16,265 threads, 10k in p-000):\n\
+             - Case 1 (project=Some(10k) active):   {c1_old:.3} ms -> {c1_new:.4} ms ({:.1}x faster)\n\
+             - Case 2 (project=Some(10k) running):  {c2_old:.3} ms -> {c2_new:.4} ms ({:.1}x faster)\n\
+             - Case 3 (project=None active):        {c3_old:.3} ms -> {c3_new:.4} ms ({:.1}x faster)\n\
+             - Case 4 (project=None settled=true):  {c4_old:.3} ms -> {c4_new:.4} ms ({:.1}x faster)\n\
+             - Case 5 (project=Some(10k) settled):  {c5_old:.3} ms -> {c5_new:.4} ms ({:.1}x faster)",
+            c1_old / c1_new.max(0.0001),
+            c2_old / c2_new.max(0.0001),
+            c3_old / c3_new.max(0.0001),
+            c4_old / c4_new.max(0.0001),
+            c5_old / c5_new.max(0.0001),
+        );
+    }
+
+    #[test]
+    fn thread_page_scan_chunk_matches_reference_across_all_filters_and_offsets() {
+        let mut m = crate::model::Model::default();
+        for i in 0..1200u64 {
+            let id = if i % 150 == 1 {
+                format!("mailcoord-c{i:04}")
+            } else if i % 150 == 2 {
+                format!("run-r{i:04}")
+            } else {
+                format!("t-{i:04}")
+            };
+            let proj = match i % 3 {
+                0 => "p1",
+                1 => "p2",
+                _ => "p3",
+            };
+            let turn = match i % 4 {
+                0 => "running",
+                1 => "completed",
+                2 => "failed",
+                _ => "idle",
+            };
+            m.threads.insert(id, crate::model::ThreadMeta {
+                project: proj.into(),
+                title: if i % 7 == 0 { format!("Alpha needle #{i}") } else { format!("Beta item #{i}") },
+                turn: turn.into(),
+                pending: if i % 50 == 0 { 1 } else { 0 },
+                // Intentional equal-activity ties every 5 threads
+                activity: 2_000_000 - (i / 5) * 10,
+                deleted: i % 200 == 199,
+                ..Default::default()
+            });
+        }
+        m.rebuild_secondary_indexes();
+        m.assert_secondary_indexes_consistent();
+
+        let active_ids: std::collections::HashSet<String> = (0..100).map(|i| format!("t-{i:04}")).collect();
+        let mut f = crate::agents::mailroom::VisibilityFilter::default();
+        f.deny_extra.insert("t-0007".into());
+        f.allow_runs.insert("mailcoord-c0001".into());
+        f.allow_runs.insert("mailcoord-c0151".into());
+        f.allow_runs.insert("mailcoord-c0301".into());
+        f.allow_runs.insert("mailcoord-c0451".into());
+        f.allow_runs.insert("mailcoord-c0601".into());
+        f.allow_runs.insert("mailcoord-c0751".into());
+        f.allow_runs.insert("mailcoord-c0901".into());
+        f.allow_runs.insert("mailcoord-c1051".into());
+        let vis_cases = [("filter", PageVis::Filter(f)), ("nomailroom", PageVis::NoMailroom)];
+        for (vname, vis) in &vis_cases {
+            for caller in ["", "caller"] {
+                for project in [None, Some("p1"), Some("p2")] {
+                    for turn in ["", "completed", "idle"] {
+                        for query in ["", "alpha"] {
+                            for has_resting in [false, true] {
+                                for offset in [0usize, 10, 45] {
+                                    let mut cursor = None;
+                                    let mut matched = 0usize;
+                                    let mut total = 0usize;
+                                    let mut rows = Vec::new();
+                                    let mut chunks = 0usize;
+                                    loop {
+                                        chunks += 1;
+                                        match thread_page_scan_chunk(
+                                            &m, vis, caller, project, turn, query,
+                                            has_resting, &active_ids, offset, 25,
+                                            cursor.as_ref(), &mut matched, &mut total, &mut rows,
+                                        ).unwrap() {
+                                            Some(next) => cursor = Some(next),
+                                            None => break,
+                                        }
+                                    }
+                                    assert!(chunks >= 1);
+                                    let exp = ref_thread_page_query(&m, vis, caller, project, turn, query, has_resting, &active_ids, offset, 25).unwrap();
+                                    let g_rows: Vec<_> = rows.iter().map(|r| (&r.id, &r.project, &r.turn, r.activity, r.pending)).collect();
+                                    let e_rows: Vec<_> = exp.rows.iter().map(|r| (&r.id, &r.project, &r.turn, r.activity, r.pending)).collect();
+                                    assert_eq!(
+                                        (total, matched.saturating_sub(total), g_rows),
+                                        (exp.total, exp.hidden, e_rows),
+                                        "chunked scan mismatch: vis={vname} caller={caller:?} project={project:?} turn={turn:?} query={query:?} resting={has_resting} offset={offset}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

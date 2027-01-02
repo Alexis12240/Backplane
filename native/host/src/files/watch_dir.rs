@@ -49,10 +49,10 @@ impl Kept {
     /// The listing's signature now, from the entries shown alone; None when the folder must be read again.
     fn look(&mut self, dir: &Path) -> Option<u64> {
         if self.dir != dir || stamp(dir) != Some(self.stamp) { return None }
-        for name in &self.shown.dirs { if !dir::stat(&dir.join(name)).ok()?.is_dir() { return None } }
+        for e in &self.shown.dirs { if !dir::stat(&e.at(dir)).ok()?.is_dir() { return None } }
         let mut grew = false;
-        for (name, size) in &mut self.shown.files {
-            let m = dir::stat(&dir.join(&*name)).ok()?;
+        for (e, size) in &mut self.shown.files {
+            let m = dir::stat(&e.at(dir)).ok()?;
             if !m.is_file() { return None }
             if m.len() != *size { *size = m.len(); grew = true; }
         }
@@ -256,6 +256,29 @@ mod tests {
         std::fs::write(dir.join("a"), "").unwrap(); assert_eq!((watch.poll(), watch.poll()), (1, 0));
     }
 
+    /// One name the listing has to write differently (a tab, a line break, a byte that is no text) does not make every round read the whole folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_with_an_unusual_name_is_kept_as_well() {
+        use std::os::unix::ffi::OsStrExt;
+        let watch = Watch { keeps_time: |_| true, ..steady() };
+        let dir = crate::plat::tmp::dir("files-watch-odd");
+        for n in ["a", "t\tab", "t\\tab", "n\nl"] { std::fs::write(dir.join(n), "").unwrap(); }
+        std::fs::create_dir(dir.join("d\tir")).unwrap();
+        let _ = std::fs::write(dir.join(std::ffi::OsStr::from_bytes(b"u\xff")), ""); // (a Mac's disk takes no such name)
+        wait_still(&dir);
+        watch.touch(dir.to_str().unwrap(), "", signature(&crate::files::dir::list(&dir, "").unwrap()));
+        assert_eq!(watch.poll(), 0); counts();
+        for _ in 0..3 { assert_eq!(watch.poll(), 0); }
+        assert_eq!(counts().1, 0, "the unchanged folder is not read again");
+        // two files shown with the same letters: each is looked at by its own name
+        for n in ["t\tab", "t\\tab"] {
+            std::fs::write(dir.join(n), "grown").unwrap();
+            assert_eq!((watch.poll(), watch.poll(), counts().1), (1, 0, 0), "{n:?}");
+        }
+        std::fs::remove_file(dir.join("n\nl")).unwrap(); assert_eq!((watch.poll(), watch.poll()), (1, 0));
+    }
+
     #[test]
     fn a_slow_look_rests_as_long_as_it_took() {
         let ms = Duration::from_millis;
@@ -285,8 +308,8 @@ mod tests {
         names.sort_by(|a, b| a.to_string_lossy().encode_utf16().cmp(b.to_string_lossy().encode_utf16()));
         let (mut dirs, mut files, mut nd, mut nf) = (String::new(), String::new(), 0, 0);
         for n in &names {
-            let Some(name) = n.to_str() else { continue };
-            if name.starts_with('.') || (name.starts_with('~') && name.ends_with(".lck")) || name.contains(['\n', '\t', '\r', '\\']) { continue }
+            let name = &dir::said(n).0;
+            if name.starts_with('.') || (name.starts_with('~') && name.ends_with(".lck")) { continue }
             let Ok(lm) = std::fs::symlink_metadata(dir.join(n)) else { continue };
             if lm.is_dir() { if nd < dir::MAX { dirs.push_str(&format!("d\t0\t{name}\n")); nd += 1 } }
             else if lm.is_file() && nf < dir::MAX { files.push_str(&format!("f\t{}\t{name}\n", lm.len())); nf += 1 }

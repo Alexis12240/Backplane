@@ -95,6 +95,9 @@ pub struct Session {
     pub fixed_budget: Option<Duration>,
     /// Hub handle for publishing live co-edit state (`editing` / `waiting_save`) to the embedded SolidCraft pane.
     pub hub: Option<Arc<crate::hub::Hub>>,
+    /// The design the agents work on headless while SolidCraft's window shows the person another one ("": not saved yet). A child
+    /// bridged to the window acts on the tab in front, so opening theirs there would take the person's view away.
+    apart: StdMutex<Option<String>>,
     /// Tests can model a headless session or an interactive pane.
     #[cfg(test)]
     pub interactive_gate: Option<bool>,
@@ -102,6 +105,10 @@ pub struct Session {
 
 /// The turn's snapshot of project files about to be written (`Agents::files_write_guard`): Err refuses the write.
 pub type Guard = dyn Fn(Vec<String>) -> crate::api::Fut<'static, Result<(), String>> + Send + Sync;
+
+fn apart_note(root: &Path) -> String {
+    format!("The person's window goes on showing {}. This design is worked on apart from it, so they do not see it yet. When they asked to see it, show it with mech_tab.", crate::solidcraft::embed::open_file_of(&root.to_string_lossy()))
+}
 
 /// Set when a changing call starts, cleared when it answers; left set when the caller is dropped mid-call.
 struct InFlight<'a> { slot: &'a StdMutex<Option<String>>, armed: bool }
@@ -154,7 +161,7 @@ fn fail(v: Value) -> (bool, Value) { (false, v) }
 fn noted(mut v: Value, notes: &[String]) -> Value { if !notes.is_empty() { v["earlier"] = json!(notes) } v }
 
 impl Session {
-    pub fn new(root: PathBuf, dir: PathBuf) -> Session { Session { root, dir, inner: Default::default(), interrupted: Default::default(), used: Default::default(), now: Default::default(), live: Default::default(), ask: (ASK, ASK_LOOK), env: vec![], fixed_budget: None, hub: None, #[cfg(test)] interactive_gate: None } }
+    pub fn new(root: PathBuf, dir: PathBuf) -> Session { Session { root, dir, inner: Default::default(), interrupted: Default::default(), used: Default::default(), now: Default::default(), live: Default::default(), apart: Default::default(), ask: (ASK, ASK_LOOK), env: vec![], fixed_budget: None, hub: None, #[cfg(test)] interactive_gate: None } }
     fn budget(&self, tool: &str, class: Class) -> Duration { self.fixed_budget.unwrap_or_else(|| h::budget(tool, class)) }
     fn can_prompt(&self) -> bool {
         #[cfg(test)]
@@ -194,7 +201,7 @@ impl Session {
         Ok((path, dirty))
     }
 
-    /// The tab this child acts on (the window may show another one) and its revision, which moves with every change of the
+    /// The tab this child acts on (the one in front, when it is bridged to a window) and its revision, which moves with every change of the
     /// design and never comes back. None: SolidCraft did not say.
     async fn bound(c: &Client) -> Option<(String, u64)> {
         let r = c.call("execute", &json!({"command":"document.revision","params":{}}), Duration::from_secs(5)).await.ok().filter(|r| !client::is_error(r))?;
@@ -403,7 +410,13 @@ impl Session {
     }
 
     fn index_path(&self) -> PathBuf { self.dir.join("checkpoints.json") }
-    pub fn checkpoints(&self) -> Vec<Checkpoint> { std::fs::read(self.index_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default() }
+    /// The checkpoints as shown and counted: none when their list cannot be read.
+    pub fn checkpoints(&self) -> Vec<Checkpoint> { self.read_checkpoints().unwrap_or_default() }
+    /// The checkpoints for whoever writes the list back or restores from it: a list that is there and cannot be read is an error, never an empty one.
+    fn read_checkpoints(&self) -> Result<Vec<Checkpoint>, String> {
+        let p = self.index_path(); let why = |e: String| format!("the list of checkpoints {} could not be read, so it is left as it is: {e}", p.display());
+        match crate::kept::read(&p).map_err(|e| why(e.to_string()))? { None => Ok(vec![]), Some(b) => serde_json::from_slice(&b).map_err(|e| why(e.to_string())) }
+    }
     fn ck_file(&self, id: u64) -> PathBuf { self.dir.join(format!("{id}.sc")) }
     fn put_index(&self, v: &[Checkpoint]) -> Result<(), String> {
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
@@ -414,22 +427,36 @@ impl Session {
     pub fn checkpoint_file(&self, file: &str, note: &str, force: bool) -> Result<Option<Checkpoint>, String> {
         if crate::copy::on() { return Ok(None) }
         let Ok(bytes) = std::fs::read(file) else { return Ok(None) };
-        let hash = sha(&bytes); let mut all = self.checkpoints();
+        let hash = sha(&bytes); let mut all = self.read_checkpoints()?;
         if !force && all.iter().rev().find(|c| c.file == file).map_or(false, |c| c.hash == hash) { return Ok(None) }
-        let id = all.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
-        std::fs::write(self.ck_file(id), &bytes).map_err(|e| format!("the checkpoint could not be written: {e}"))?;
+        let mut last = all.iter().map(|c| c.id).max().unwrap_or(0);
+        for entry in std::fs::read_dir(&self.dir).map_err(|e| e.to_string())? {
+            let name = entry.map_err(|e| e.to_string())?.file_name();
+            if let Some(n) = name.to_str().and_then(|s| s.strip_suffix(".sc")).and_then(|s| s.parse::<u64>().ok()) { last = last.max(n) }
+        }
+        let id = last.checked_add(1).ok_or("no checkpoint number available")?;
+        // A restored or missing index can be behind the files already here.
+        use std::io::Write;
+        let p = self.ck_file(id);
+        let mut out = std::fs::File::create_new(&p).map_err(|e| format!("the checkpoint could not be written: {e}"))?;
+        let written = out.write_all(&bytes);
+        drop(out);
+        if let Err(e) = written { let _ = std::fs::remove_file(&p); return Err(format!("the checkpoint could not be written: {e}")) }
         let ck = Checkpoint { id, at: now(), file: file.to_string(), note: note.chars().take(200).collect(), bytes: bytes.len() as u64, hash };
         all.push(ck.clone());
         let ids: Vec<u64> = all.iter().map(|c| c.id).collect();
-        for gone in h::prune(&ids) { let _ = std::fs::remove_file(self.ck_file(gone)); all.retain(|c| c.id != gone); }
-        self.put_index(&all)?;
+        let gone = h::prune(&ids);
+        all.retain(|c| !gone.contains(&c.id));
+        if let Err(e) = self.put_index(&all) { let _ = std::fs::remove_file(&p); return Err(e) }
+        for old in gone { let _ = std::fs::remove_file(self.ck_file(old)); }
         Ok(Some(ck))
     }
     /// Puts checkpoint `id` (the newest when None) back as its design file, keeping what is there now as a checkpoint of its own.
     fn restore_file(&self, id: Option<u64>) -> Result<(Checkpoint, Option<Checkpoint>), String> {
         if crate::copy::on() { return Err(crate::copy::HOME_ONLY.into()) }
-        let all = self.checkpoints();
+        let all = self.read_checkpoints()?;
         let ck = match id { Some(i) => all.iter().find(|c| c.id == i), None => all.last() }.cloned().ok_or_else(|| match id { Some(i) => format!("no checkpoint {i} (solidcraft_checkpoint {{action:\"list\"}} shows them)"), None => "there is no checkpoint yet".to_string() })?;
         let bytes = std::fs::read(self.ck_file(ck.id)).map_err(|e| format!("checkpoint {} is gone: {e}", ck.id))?;
         let kept = self.checkpoint_file(&ck.file, &format!("before restoring checkpoint {}", ck.id), false)?;
@@ -437,7 +464,33 @@ impl Session {
         Ok((ck, kept))
     }
 
-    fn want(&self, seam: &Seam) -> Mode { match (seam.control)(&self.root.to_string_lossy()) { Some((port, token)) => Mode::Bridged { port, token }, None => Mode::Headless } }
+    fn want(&self, seam: &Seam) -> Mode {
+        let root = self.root.to_string_lossy();
+        match (seam.control)(&root) { Some((port, token)) if !self.is_apart(&crate::solidcraft::embed::open_file_of(&root)) => Mode::Bridged { port, token }, _ => Mode::Headless }
+    }
+    /// Whether the agents' design is another one than `shown`. The window showing theirs brings them together again.
+    fn is_apart(&self, shown: &str) -> bool { self.apart.lock().unwrap().as_deref().is_some_and(|mine| mine.is_empty() || !crate::solidcraft::embed::same_path(mine, shown)) }
+    /// Whether the tools act on SolidCraft's window now.
+    pub fn in_window(&self, seam: &Seam) -> bool { matches!(self.want(seam), Mode::Bridged { .. }) }
+
+    /// What a call means for the person's view: Ok(true) when it opens a design other than the one on show, which is then done apart
+    /// from the window; Err for a call that could only be done by moving the window.
+    fn moves_view(&self, seam: &Seam, tool: &str, args: &Value) -> Result<Option<String>, Value> {
+        let root = self.root.to_string_lossy();
+        let shown = crate::solidcraft::embed::open_file_of(&root);
+        if shown.is_empty() || (seam.control)(&root).is_none() { return Ok(None) }
+        if h::starts_design(tool, args) { return Ok(Some(String::new())) }
+        if h::opens_file(tool, args) {
+            let path = args.get("path").or_else(|| args.pointer("/params/path")).and_then(Value::as_str).unwrap_or("");
+            if path.is_empty() { return Ok(None) }
+            if crate::solidcraft::embed::same_path(path, &shown) { *self.apart.lock().unwrap() = None; return Ok(None) }
+            return Ok(Some(path.to_string()))
+        }
+        if h::moves_window(tool, args) && !self.is_apart(&shown) {
+            return Err(json!({"error": format!("This would change the design the person has on show ({shown}), so nothing was done. Call {p}open {{path}} or {p}new_design first: with another design on show they work apart from the window. To show the person a design they asked for, call mech_tab.", p = h::PREFIX)}))
+        }
+        Ok(None)
+    }
 
     /// A live child in the mode this moment calls for. A new headless one reopens the design. Says what it did in `notes`.
     async fn ensure(&self, seam: &Seam, inner: &mut Inner, notes: &mut Vec<String>) -> Result<(), String> {
@@ -448,12 +501,13 @@ impl Session {
                 && Self::probe_inspect(c).await.is_none_or(|i| i["dirty"] != false)) { return Ok(()) }
         } }
         let had = inner.client.take();
-        let Some(program) = (seam.cli)() else { return Err("SolidCraft is not installed on this machine yet. Tell the person and offer this link on its own line: [Open Settings › CAD](backplane://settings/cad) (opening a CAD file in the viewer offers the same install). Nothing was done.".into()) };
+        let Some(program) = (seam.cli)() else { return Err(format!("{}. Tell the person and offer this link on its own line: [Open Settings › Editors](backplane://settings/cad) (opening a CAD file in the viewer offers the same install). Nothing was done.", crate::solidcraft::runtime::unusable().unwrap_or("SolidCraft is not installed on this machine yet".into()))) };
         let _ = std::fs::create_dir_all(&self.dir);
         let spawn = Spawn { program, mode: want.clone(), allow: vec![self.root.clone(), self.dir.clone()], env: self.env.clone() };
         let c = Client::start(&spawn, START).await?;
         if let Some(old) = had { if old.mode != want { notes.push(match &want {
             Mode::Bridged { .. } => "SolidCraft is now open on this project: these tools act on the design in its window, and the person sees each change.".to_string(),
+            Mode::Headless if self.apart.lock().unwrap().is_some() => apart_note(&self.root),
             Mode::Headless => "SolidCraft's window was closed: the session is headless again, on the design's last saved file.".to_string() }) } }
         let was = inner.closed.clone();
         if was.is_some() && want != Mode::Headless { notes.push("SolidCraft is now open on this project: these tools act on the design in its window, and the person sees each change.".into()); inner.closed = None }
@@ -531,6 +585,26 @@ impl Session {
             .await.ok().filter(|r| !client::is_error(r)).and_then(|r| client::first_json(&r))
     }
 
+    // The BOM and naming template determine the files. Ask the same runtime that will write
+    // them, so every STEP goes through the snapshot, review and inactive-tab guards.
+    async fn part_outputs(c: &Client, args: &Value) -> Result<Vec<String>, String> {
+        let mut params = args["params"].clone();
+        if !params.is_object() { return Err("file.export_parts requires params with a folder".into()) }
+        params["dry_run"] = json!(true);
+        let mut request = json!({"command":"file.export_parts","params":params});
+        if let Some(doc) = args.get("document") { request["document"] = doc.clone() }
+        let plan = c.call("execute", &request, PROBE)
+            .await.map_err(|e| client::say(&e))?;
+        if client::is_error(&plan) { return Err(client::first_text(&plan)) }
+        let plan = client::first_json(&plan).filter(|p| p["dry_run"] == true).ok_or("Missing SolidCraft export preview")?;
+        if plan["problems"].as_array().is_some_and(|a| !a.is_empty()) {
+            return Err(format!("Cannot export parts: {}", plan["problems"]));
+        }
+        let files = plan["files"].as_array().filter(|a| !a.is_empty()).ok_or("No parts to export")?;
+        files.iter().map(|f| f["path"].as_str().filter(|p| crate::plat::fs::is_abs(p))
+            .map(str::to_owned).ok_or_else(|| "Missing STEP path in SolidCraft export preview".into())).collect()
+    }
+
     async fn probe_measure(c: &Client) -> Option<Value> {
         c.call("measure", &json!({"summary":true}), PROBE)
             .await.ok().filter(|r| !client::is_error(r)).and_then(|r| client::first_json(&r))
@@ -606,13 +680,51 @@ impl Session {
     /// One try of `call_on`. `ask` set: the person has unsaved edits in the way, and nothing was done.
     #[allow(clippy::too_many_arguments)]
     async fn attempt(&self, seam: &Seam, tool: &str, args: &Value, guard: &Guard, pane_file: Option<&str>, answered: bool, notes: &mut Vec<String>, ask: &mut Option<Ask>) -> (bool, Value) {
+        let mut guard_ = self.inner.lock().await; let inner = &mut *guard_;
+        if pane_file.is_some() {
+            // the person's own script runs in their window; the agents' design apart from it is as it was afterwards
+            let Some(mine) = self.apart.lock().unwrap().take() else { return self.attempt_on(inner, seam, tool, args, guard, pane_file, answered, notes, ask).await };
+            let kept = (inner.client.take(), inner.design.take(), inner.source.take(), inner.on_disk.take(), inner.edits_since_look);
+            let out = self.attempt_on(inner, seam, tool, args, guard, pane_file, answered, notes, ask).await;
+            if let Some(c) = inner.client.take() { c.kill() }
+            *self.live.lock().unwrap() = kept.0.as_ref().map(Arc::downgrade).unwrap_or_default();
+            (inner.client, inner.design, inner.source, inner.on_disk, inner.edits_since_look) = kept;
+            *self.apart.lock().unwrap() = Some(mine);
+            return out
+        }
+        let was = self.apart.lock().unwrap().clone();
+        let goes = match self.moves_view(seam, tool, &h::resolve_paths(&self.root, tool, args)) { Ok(g) => g, Err(v) => return fail(v) };
+        let Some(to) = goes else {
+            let out = self.attempt_on(inner, seam, tool, args, guard, pane_file, answered, notes, ask).await;
+            // (Save As, or the first save of a new design)
+            if let Some(a) = self.apart.lock().unwrap().as_mut() { if let Some(d) = inner.design.as_ref().or(inner.source.as_ref()) { *a = d.clone() } }
+            return out
+        };
+        // leaving the window: its design stays there, and is not opened again here
+        let from = was.is_none().then(|| (inner.design.take(), inner.source.take(), inner.on_disk.take()));
+        *self.apart.lock().unwrap() = Some(to);
+        let out = self.attempt_on(inner, seam, tool, args, guard, pane_file, answered, notes, ask).await;
+        if !out.0 {
+            // nothing was opened: the tools are where they were
+            *self.apart.lock().unwrap() = was;
+            if let Some(f) = from { (inner.design, inner.source, inner.on_disk) = f }
+        } else if let Some(d) = inner.design.as_ref().or(inner.source.as_ref()) { *self.apart.lock().unwrap() = Some(d.clone()) }
+        out
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn attempt_on(&self, inner: &mut Inner, seam: &Seam, tool: &str, args: &Value, guard: &Guard, pane_file: Option<&str>, answered: bool, notes: &mut Vec<String>, ask: &mut Option<Ask>) -> (bool, Value) {
         if h::active_design_only(tool) && args.get("document").is_some() {
             return fail(json!({"error":"Use design to target a project file instead of document."}));
+        }
+        // Earlier batch steps can change the BOM, so the output list cannot be known up front.
+        if tool == "batch" && args["commands"].as_array().is_some_and(|steps| steps.iter().any(|s|
+            (s["command"] == "file.export_parts" || s["id"] == "file.export_parts") && s["params"]["dry_run"] != true)) {
+            return fail(json!({"error":"Send file.export_parts separately after the batch so Backplane can check each STEP path."}));
         }
         let preview = tool == "run_script" && args["dry_run"] == true;
         let mut args = h::resolve_paths(&self.root, tool, args); let class = h::class(tool, &args);
         if crate::copy::on() && h::writes_files(tool, &args) { return fail(json!({"error": crate::copy::HOME_ONLY})) }
-        let mut guard_ = self.inner.lock().await; let inner = &mut *guard_; let _busy = self.busy(inner, tool);
+        let _busy = self.busy(inner, tool);
         if class != Class::Replace && !h::about_program(tool) { if let Some(why) = self.vanished(seam, inner) { return fail(json!({"error": why})) } }
         if let Some(prev) = self.interrupted.lock().unwrap().take() { notes.push(format!("The earlier {}{prev} call was interrupted before it answered: it may or may not have been applied. Check the design ({}summary) before relying on it.", h::PREFIX, h::PREFIX)) }
         if let Err(e) = self.ensure(seam, inner, notes).await { return fail(json!({"error": e})) }
@@ -630,7 +742,7 @@ impl Session {
         // imports) are detected for Edit/Replace/Write/Save.
         let root_str_pre = self.root.to_string_lossy().into_owned();
         // A call that leaves the open design as it is needs nobody's leave: SolidCraft opens every file in a tab of its own. Only
-        // an empty design would replace it, unsaved edits and all, so over those it gets a new tab too.
+        // older runtimes can replace a dirty design with an empty one, so explicitly request a new tab there too.
         let mut keeps = is_bridged && h::switches_tab(tool, &args);
         if is_bridged && h::starts_design(tool, &args) {
             let clean = h::is_in_new_tab(tool, &args) || matches!(Self::probe_dirty_bridged(inner.client.as_ref().unwrap(), None, None).await, Ok((_, false)));
@@ -669,27 +781,49 @@ impl Session {
         }
         // the turn's snapshot of the project files this call writes (the design's own file, saved after an edit; a save's or export's target)
         let mut touched = h::written_paths(tool, &args);
+        let mut export_revision = None;
+        if class == Class::Write && h::command(tool, &args) == "file.export_parts" {
+            let c = inner.client.as_ref().unwrap();
+            if is_bridged {
+                let Some(rev) = Self::bound(c).await else { return fail(json!({"error":"Cannot verify the assembly revision"})) };
+                if args.get("document").is_some_and(|d| d.as_str() != Some(rev.0.as_str())) {
+                    return fail(json!({"error":"Use design to export parts from the active assembly."}));
+                }
+                args["document"] = json!(rev.0);
+                export_revision = Some(rev);
+            }
+            match Self::part_outputs(c, &args).await {
+                Ok(files) => touched.extend(files),
+                Err(why) => return fail(json!({"error":why})),
+            }
+        }
+        let sandboxed = inner.client.as_ref().is_some_and(|c| crate::solidcraft::flatpak::sandboxed(&c.program));
         for p in &touched {
+            if sandboxed && ![&self.root, &self.dir].iter().any(|d| crate::solidcraft::embed::path_under(p, &d.to_string_lossy())) {
+                return fail(json!({"error": format!("{}. Nothing was done.", crate::solidcraft::flatpak::unseen(p))}));
+            }
             if !std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()) {
                 if let Err(why) = crate::files::fm::check_win_under(&self.root, p) {
                     return fail(json!({"error": why}));
                 }
             }
         }
-        if changing && !preview { touched.extend(inner.design.clone()) }
-        let mut tab_targets = if keeps { vec![] } else { touched.clone() };
+        let mut project_files = touched.clone();
+        if changing && !preview { project_files.extend(inner.design.clone()) }
+        let mut tab_targets = if keeps { vec![] } else { project_files.clone() };
         if class == Class::Replace && !keeps {
             if let Some(p) = args.get("path").or_else(|| args.pointer("/params/path")).and_then(Value::as_str).filter(|s| !s.is_empty()) {
                 tab_targets.push(p.to_string());
             }
         }
-        if is_bridged && !tab_targets.is_empty() {
+        // (apart from the window too: the file may be open in a tab of it)
+        if (is_bridged || self.apart.lock().unwrap().is_some()) && !tab_targets.is_empty() {
             if let Err(blocked) = self.check_inactive_dirty_targets(&tab_targets, ours.as_deref()).await {
                 return fail(noted(blocked, notes));
             }
         }
-        touched.retain(|p| Path::new(p).starts_with(&self.root));
-        if !touched.is_empty() { if let Err(why) = guard(touched).await { return fail(json!({"error": why})) } }
+        project_files.retain(|p| Path::new(p).starts_with(&self.root));
+        if !project_files.is_empty() { if let Err(why) = guard(project_files).await { return fail(json!({"error": why})) } }
         let mut ck = None;
         if changing && !preview { if let Some(f) = inner.design.clone() { match self.checkpoint_file(&f, &format!("before {tool}"), false) { Ok(c) => ck = c, Err(e) => notes.push(e) } } }
         let mut coedit_clear = CoeditClear::new(self.hub.clone(), self.root.to_string_lossy().into_owned());
@@ -853,6 +987,10 @@ impl Session {
                 return fail(json!({"error":"The design changed on disk. Reload it before running Code Mode."}));
             }
         }
+        if export_revision.is_some() && Self::bound(inner.client.as_ref().unwrap()).await != export_revision {
+            flight.done();
+            return fail(json!({"error":"The assembly changed during the export preview. Retry on the intended design."}));
+        }
         let got = match reloaded_via_embed {
             Some(Ok(r)) => Ok(r),
             Some(Err(why)) => {
@@ -990,9 +1128,9 @@ impl Session {
                     if let Some(ref hub) = self.hub {
                         if crate::solidcraft::embed::is_live(&root_str) {
                             let pane_file = crate::solidcraft::embed::open_file_of(&root_str);
-                            for wp in h::written_paths(tool, &args) {
-                                if crate::solidcraft::is_cad(&wp) && crate::solidcraft::embed::same_path(&pane_file, &wp) {
-                                    let _ = crate::solidcraft::embed::refresh_if_changed(hub, &root_str, &wp).await;
+                            for wp in &touched {
+                                if crate::solidcraft::is_cad(wp) && crate::solidcraft::embed::same_path(&pane_file, wp) {
+                                    let _ = crate::solidcraft::embed::refresh_if_changed(hub, &root_str, wp).await;
                                 }
                             }
                         }
@@ -1010,6 +1148,7 @@ impl Session {
         }
         if let Some(c) = ck { bp.insert("checkpoint".into(), json!({"id": c.id, "of": c.file})); }
         if !notes.is_empty() { bp.insert("notes".into(), json!(notes)); }
+        if changing && !is_bridged && self.apart.lock().unwrap().is_some() { bp.insert("window".into(), json!({"shows": crate::solidcraft::embed::open_file_of(&root_str), "note": "the person sees that file, not this design; pass design to say which one a call is about"})); }
         if !bp.is_empty() { blocks.push(json!({"type":"text","text": json!({"backplane": Value::Object(bp)}).to_string()})); }
         (ok, json!({"$content": blocks}))
     }
@@ -1029,7 +1168,7 @@ impl Session {
         let action = a.get("action").and_then(Value::as_str).unwrap_or("list");
         let list = |s: &Session| json!(s.checkpoints().iter().rev().map(|c| json!({"id": c.id, "at": c.at, "file": c.file, "note": c.note, "bytes": c.bytes})).collect::<Vec<_>>());
         match action {
-            "list" => (true, json!({"checkpoints": list(self)})),
+            "list" => match self.read_checkpoints() { Ok(_) => (true, json!({"checkpoints": list(self)})), Err(e) => (false, json!({"error": e})) },
             "save" => {
                 let mut guard_ = self.inner.lock().await; let inner = &mut *guard_; let _busy = self.busy(inner, "checkpoint"); let mut notes = vec![];
                 if let Some(why) = self.vanished(seam, inner) { return fail(json!({"error": why})) }
@@ -1065,6 +1204,13 @@ impl Session {
             "restore" => {
                 let mut guard_ = self.inner.lock().await; let inner = &mut *guard_; let _busy = self.busy(inner, "checkpoint");
                 let mut notes = vec![];
+                // another file than the one on show is put back without the window turning to it
+                let all = self.checkpoints();
+                if let Some(t) = match a.get("id").and_then(Value::as_u64) { Some(i) => all.iter().find(|c| c.id == i), None => all.last() } {
+                    if let Ok(Some(to)) = self.moves_view(seam, "open", &json!({"path": t.file})) {
+                        if self.apart.lock().unwrap().replace(to).is_none() { inner.design = None; inner.source = None; inner.on_disk = None }
+                    }
+                }
                 if let Err(e) = self.ensure(seam, inner, &mut notes).await { return fail(json!({"error": e})) }
                 let is_bridged = inner.client.as_ref().is_some_and(|c| matches!(c.mode, Mode::Bridged { .. }));
                 let root_str_pre = self.root.to_string_lossy().into_owned();
@@ -1083,7 +1229,7 @@ impl Session {
                 // the file a restore overwrites is a project file like any other: check inactive dirty tabs + turn's snapshot first
                 let target = { let all = self.checkpoints(); match a.get("id").and_then(Value::as_u64) { Some(i) => all.iter().find(|c| c.id == i).cloned(), None => all.last().cloned() } };
                 if let Some(t) = &target {
-                    if is_bridged {
+                    if is_bridged || self.apart.lock().unwrap().is_some() {
                         if let Err(blocked) = self.check_inactive_dirty_targets(std::slice::from_ref(&t.file), ours.as_deref()).await {
                             return fail(noted(blocked, &notes));
                         }
@@ -1324,4 +1470,22 @@ impl ExternalGuard {
             if let Some(old) = self.inner.client.take() { old.kill(); }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn r120_a_checkpoint_without_its_index_survives_the_next_save() {
+    let d = crate::plat::tmp::dir("missing-index");
+    let s = Session::new(d.to_path_buf(), d.join("checkpoints"));
+    let f = d.join("design.sc"); let file = f.to_str().unwrap();
+    std::fs::write(&f, b"original").unwrap();
+    let ck = s.checkpoint_file(file, "", true).unwrap().unwrap();
+    std::fs::remove_file(s.index_path()).unwrap();
+    std::fs::write(&f, b"later").unwrap();
+    let next = s.checkpoint_file(file, "", true).unwrap().unwrap();
+    assert_eq!(next.id, ck.id + 1);
+    std::fs::write(&f, b"edited").unwrap();
+    s.restore_file(Some(next.id)).unwrap();
+    assert_eq!(std::fs::read(&f).unwrap(), b"later");
+    assert_eq!(std::fs::read(s.ck_file(ck.id)).unwrap(), b"original");
 }

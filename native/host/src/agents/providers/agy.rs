@@ -165,15 +165,6 @@ pub fn hint(msg: &str) -> String {
     if ["auth", "api key", "credential", "sign", "logged in", "no browser is available"].iter().any(|k| l.contains(k)) { format!("{msg} (Settings › Agents › Antigravity: add a key or sign in)") } else { msg.into() }
 }
 fn err_msg(o: &Value) -> String { o.get("error").and_then(|e| e.get("message")).and_then(Value::as_str).unwrap_or("antigravity failed").to_string() }
-/// Stop reasons where ACP ended without finishing: refusal (Antigravity maps QUOTA_EXHAUSTED to refusal), max_tokens, max_turn_requests.
-fn stop_reason_err(r: &Value) -> Option<&'static str> {
-    match gs(r, "stopReason") {
-        "refusal" => Some("Antigravity refused this request (quota exhausted or policy refusal)."),
-        "max_tokens" => Some("Antigravity stopped because its reply reached the output token limit."),
-        "max_turn_requests" => Some("Antigravity stopped because it reached its request limit for this turn."),
-        _ => None,
-    }
-}
 /// The setting by which the person opts in to the pinned agent signing in with their Google account ("yes"); off by default.
 pub const OAUTH_OPTIN: &str = "agy.oauth.optin";
 pub const OAUTH_REFUSED: &str = "Antigravity's pinned agent is set to sign in with a Google account, which Google's Antigravity terms forbid for other software and can get the account suspended. Use a Gemini API key or a Google Cloud project instead, or Google's own agy CLI (uninstall the pinned agent), or opt in knowingly with the setting agy.oauth.optin = yes";
@@ -201,10 +192,9 @@ fn finished_with(a: &mut Acp, r: &Value, cwd: &str) -> Vec<Value> {
     a.done = true; let mut v = a.flush_pending(cwd);
     for id in std::mem::take(&mut a.open_tools) { v.push(event("tool.done", json!({"id": id}))) }
     if !a.buf.is_empty() { v.push(event("item.completed", json!({"item":{"type":"agent_message","text":std::mem::take(&mut a.buf)}}))) }
-    if let Some(why) = stop_reason_err(r) { v.push(failed(why)); return v }
-    let mut end = event("turn.completed", json!({}));
-    if let Some(u) = super::acp::usage(r) { end["usage"] = u }
-    v.push(end); v
+    // This agent maps QUOTA_EXHAUSTED to refusal. The wording drives account fallback.
+    super::acp::prompt_end(&mut v, r, "Antigravity refused this request (quota exhausted or policy refusal).");
+    v
 }
 /// Acp.permit: full access allows at once: the first option whose kind starts with "allow", else the first option.
 pub fn permit_auto(id: &Value, params: &Value) -> String {
@@ -263,7 +253,11 @@ fn reply(a: &mut Acp, t: &AgyTurn, o: &Value) -> Out {
         (4, true) => out_send(vec![open(&t.acp)]),
         (2, true) => { let sid = res_sid(&t.acp.session); opened(fresh_at_open, a, t, &sid) }
         (2, false) => if fresh_at_open { fail(a, &hint(&err_msg(o)), &t.acp.cwd) } else { out_send(vec![new_rpc(7, &t.acp.cwd, t.acp.servers())]) },
-        (7, true) => { let sid = o.get("result").and_then(|r| r.get("sessionId")).and_then(Value::as_str).unwrap_or("").to_string(); opened(true, a, t, &sid) }
+        (7, true) => {
+            let mut out = opened(true, a, t, &res_sid(""));
+            out.emit.push(event("notice", json!({"message":"Antigravity could not resume its session. It started a new one without the earlier conversation. Your thread history is still here."})));
+            out
+        }
         (5, _) => moded(true, a, t),
         (15, _) => moded(false, a, t),
         (6, true) => say(true, a, t),
@@ -406,9 +400,9 @@ pub fn info_about(a: &Info) -> Value {
 // ---- The driver ----
 /// Agt.go: the runner script with the sign-in the settings name (agy.auth, agy.account, agy.gcp.project, agy.gcp.location), when Backplane's pinned
 /// agent is installed; otherwise the person's own `agy` CLI (agy_cli.rs), signed in as they are in a terminal. `prepare` decides.
-pub struct AgyDriver { turn: AgyTurn, st: Acp, cli: Option<std::path::PathBuf>, cs: super::agy_cli::St, bases: Vec<Base>, unset: Vec<&'static str>, need_ssh: bool }
+pub struct AgyDriver { turn: AgyTurn, st: Acp, cli: Option<std::path::PathBuf>, cs: super::agy_cli::St, bases: Vec<Base>, unset: Vec<&'static str>, need_ssh: bool, /** where agy keeps its conversations */ home: String, /** the person's own deny rules, read when a policy adds to them */ own_deny: Vec<String> }
 impl AgyDriver {
-    pub fn new() -> AgyDriver { AgyDriver { turn: AgyTurn::default(), st: Acp::default(), cli: None, cs: Default::default(), bases: vec![], unset: vec![], need_ssh: false } }
+    pub fn new() -> AgyDriver { AgyDriver { turn: AgyTurn::default(), st: Acp::default(), cli: None, cs: Default::default(), bases: vec![], unset: vec![], need_ssh: false, home: String::new(), own_deny: vec![] } }
     #[cfg(test)] pub fn with_cli(p: &str) -> AgyDriver { AgyDriver { cli: Some(p.into()), ..AgyDriver::new() } }
     /// Whether this turn runs the person's agy CLI.
     #[cfg(test)] pub fn on_cli(&self) -> bool { self.cli.is_some() }
@@ -426,6 +420,8 @@ impl Driver for AgyDriver {
         if standalone { if let Some(p) = super::agy_cli::find_for(std::path::Path::new(&a.home)) {
             let home = std::path::PathBuf::from(crate::plat::dirs::home_or_empty());
             if let super::agy_cli::Mcp::Skipped(why) = super::agy_cli::ensure_mcp(&super::agy_cli::mcp_config(&home), !a.pcbparts_url.is_empty(), &a.mcp.ids) { self.cs.note = format!("Backplane's tools are not available to Antigravity this turn: {why}.") }
+            self.home = if cfg!(test) { a.home.clone() } else { home.to_string_lossy().into_owned() };
+            if a.denied.any() { self.own_deny = super::agy_cli::own_deny(std::path::Path::new(&self.home))?; }
             self.bases = bases_cached(&bases_path(&a.home)); // the probe's folded list: model + effort -> agy's variant
             self.unset = super::agy_cli::storage_unset_here(&home); // the sign-in's store, as it is at this turn's start
             self.need_ssh = super::agy_cli::storage_need_ssh_here(&home);
@@ -437,7 +433,7 @@ impl Driver for AgyDriver {
         write_runner(&root(&a.home)).map_err(|e| e.to_string())
     }
     fn argv(&self, a: &TurnIn) -> Vec<String> {
-        if let Some(p) = &self.cli { let mut v = vec!["-c".to_string(), super::agy_cli::RUN.into(), crate::agents::kicadsel::sh_path(&p.to_string_lossy(), cfg!(windows))]; v.extend(super::agy_cli::args(a, &self.bases)); return v }
+        if let Some(p) = &self.cli { let mut v = vec!["-c".to_string(), super::agy_cli::RUN.into(), crate::agents::kicadsel::sh_path(&p.to_string_lossy(), cfg!(windows))]; v.extend(super::agy_cli::args(a, &self.bases)); v.extend(super::agy_cli::denied_args(&a.denied, &self.own_deny)); return v }
         let r = root(&a.home);
         args(&r, &format!("{}/secrets/api.env", a.home), a.setting("agy.auth"), a.setting("agy.account"), a.setting("agy.gcp.project"), a.setting("agy.gcp.location"))
     }
@@ -449,7 +445,7 @@ impl Driver for AgyDriver {
         e
     }
     fn start(&mut self, a: &TurnIn) -> Vec<String> {
-        if self.cli.is_some() { let note = std::mem::take(&mut self.cs.note); self.cs = super::agy_cli::St { session: a.session.clone(), step: -1, note, ..Default::default() }; return vec![super::agy_cli::input(a)] }
+        if self.cli.is_some() { let note = std::mem::take(&mut self.cs.note); self.cs = super::agy_cli::St { session: a.session.clone(), step: -1, note, live: super::agy_live::Live::new(&self.home), ..Default::default() }; return vec![super::agy_cli::input(a)] }
         self.turn = AgyTurn { acp: AcpTurn { cwd: a.cwd.clone(), mcp: a.mcp_url.clone(), prompt: a.prompt.clone(), text: a.text.clone(), session: a.session.clone(), ask: mode_runtime(&a.runtime) != 3, servers: a.mcp.acp.clone() },
             method: method(a.setting("agy.auth")).into(), mode: mode(&a.runtime).into(), model: a.model.clone() };
         self.st = Acp::default(); vec![init()]
@@ -472,9 +468,10 @@ impl Driver for AgyDriver {
     fn next_turn(&mut self, a: &TurnIn) -> Vec<String> {
         if self.cli.is_none() { return vec![] }
         let session = if !self.cs.session.is_empty() { self.cs.session.clone() } else { a.session.clone() };
-        self.cs = super::agy_cli::St { session, step: -1, ..Default::default() };
+        self.cs = super::agy_cli::St { session, step: -1, live: self.cs.live.next(), ..Default::default() };
         vec![super::agy_cli::input(a)]
     }
+    fn beat(&mut self, quiet: std::time::Duration) -> Vec<Value> { if self.cli.is_some() { super::agy_cli::beat(&mut self.cs, quiet) } else { vec![] } }
     /// Proto.install
     fn install_hint(&self) -> Option<String> { Some("Install Google's Antigravity CLI (agy) and sign in once by running it, or install it under Settings › Agents › Antigravity.".into()) }
     fn exit_why(&self, _code: i32) -> Option<String> {
@@ -527,9 +524,16 @@ mod tests {
         let o = feed(&mut a, &t, r#"{"id":16,"result":{}}"#); assert!(o.send[0].contains("\"text\":\"hello\"") && !o.send[0].contains("backplane_instructions"));
         let bad = feed(&mut a, &t, r#"{"id":16,"error":{"message":"no"}}"#); assert!(emits(&bad).contains("has no model gemini-x"));
         let mut b = Acp::default(); let o = feed(&mut b, &t, r#"{"id":2,"error":{"message":"session not found"}}"#); assert_eq!(id(&o.send[0]), 7, "a session the agent no longer has is opened afresh");
-        let o = feed(&mut b, &t, r#"{"id":7,"result":{"sessionId":"NEW"}}"#); assert_eq!(emits(&o), r#"{"type":"thread.started","thread_id":"NEW"}"#); assert_eq!(id(&o.send[0]), 5);
+        let o = feed(&mut b, &t, r#"{"id":7,"result":{"sessionId":"NEW"}}"#); assert_eq!(o.emit[0], json!({"type":"thread.started","thread_id":"NEW"}));
+        assert_eq!(o.emit[1]["type"], "notice");
+        assert!(emits(&o).contains("without the earlier conversation")); assert_eq!(id(&o.send[0]), 5);
         let mut c = Acp::default(); let o = feed(&mut c, &turn("", "", true), r#"{"id":2,"error":{"message":"missing API key"}}"#);
         assert_eq!(emits(&o), r#"{"type":"turn.failed","message":"missing API key (Settings › Agents › Antigravity: add a key or sign in)"}"#);
+    }
+    #[test] fn agent_cancellation_is_not_success() {
+        let mut a = Acp::default();
+        let out = feed(&mut a, &turn("", "", false), r#"{"id":3,"result":{"stopReason":"cancelled"}}"#);
+        assert_eq!(out.emit[0]["type"], "turn.failed");
     }
     #[test] fn permissions_ask_unless_full_access() {
         let req = r#"{"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{"sessionId":"S1","toolCall":{"kind":"execute","title":"rm"},"options":[{"optionId":"a1","kind":"allow_once"},{"optionId":"a2","kind":"allow_always"},{"optionId":"r1","kind":"reject_once"}]}}"#;

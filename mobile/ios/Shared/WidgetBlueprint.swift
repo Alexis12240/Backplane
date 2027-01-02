@@ -41,6 +41,11 @@ enum JSONValue: Codable, Hashable {
     static func parse<T: Encodable>(_ v: T) -> JSONValue { (try? JSONEncoder().encode(v)).flatMap { try? JSONDecoder().decode(JSONValue.self, from: $0) } ?? .null }
 }
 
+struct WidgetRequest {
+    let words: String
+    func remaining(_ current: String) -> String { words == current ? "" : current }
+}
+
 /// One stored widget.
 struct HubWidget: Codable, Hashable, Identifiable {
     var id = "", title = "", how = "", by = ""
@@ -59,6 +64,18 @@ struct HubWidget: Codable, Hashable, Identifiable {
 }
 
 enum WidgetSize: String, CaseIterable { case small, medium, large, rectangular, circular }
+
+struct WidgetEditDraft {
+    var text = ""
+    var error = ""
+    var busy = false
+
+    mutating func finish(_ refusal: String?) -> Bool {
+        busy = false
+        error = refusal ?? ""
+        return refusal == nil
+    }
+}
 
 /// What `{{path}}` reads: the widget's own data, and `glance` for the live picture.
 struct WidgetScope {

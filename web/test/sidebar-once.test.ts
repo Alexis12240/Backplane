@@ -6,6 +6,9 @@ type Listener = (ev: { preventDefault?: () => void; stopPropagation?: () => void
 
 class StubEl {
   tagName: string;
+  scrollTop = 0;
+  static height = 200;
+  get clientHeight(): number { return StubEl.height; }
   className = "";
   textContent = "";
   type = "";
@@ -145,9 +148,9 @@ function picture(el: StubEl): unknown {
     Object.entries(el.style).filter(([, v]) => typeof v === "string"), el.children.map(picture)];
 }
 
-function sidebar(): { host: StubEl; sb: InstanceType<typeof SidebarView>; draws: () => number } {
+function sidebar(onToggleProjectFold?: (key: string) => Promise<boolean>): { host: StubEl; sb: InstanceType<typeof SidebarView>; draws: () => number } {
   const host = new StubEl("div");
-  const sb = new SidebarView(host as unknown as HTMLElement, { onSelectThread: () => {}, onNewThread: () => {}, onSelectBot: () => {} });
+  const sb = new SidebarView(host as unknown as HTMLElement, { onToggleProjectFold, onSelectThread: () => {}, onNewThread: () => {}, onSelectBot: () => {} });
   const real = sb.render.bind(sb);
   let n = 0;
   sb.render = () => { n += 1; real(); };
@@ -177,6 +180,54 @@ const PUSHES: Array<[string, ReturnType<typeof state>]> = [
 ];
 
 describe("the sidebar draws once for a push", () => {
+  test("successive refreshes in one task retain the pane scroll offset", async () => {
+    const { host, sb } = sidebar();
+    const body = () => host.querySelector(".bp-pane-body")!;
+    sb.setSections(PUSHES[0][1].secs, [], []);
+    body().scrollTop = 925;
+    sb.render();
+    sb.render();
+    await Promise.resolve();
+    expect(body().scrollTop).toBe(925);
+  });
+
+  test("a hidden sidebar refresh does not overwrite a saved offset with zero", () => {
+    const { host, sb } = sidebar();
+    const body = () => host.querySelector(".bp-pane-body")!;
+    sb.setSections(PUSHES[0][1].secs, [], []);
+    body().scrollTop = 925;
+    body().dispatch("scroll");
+    const previous = globalThis.ResizeObserver;
+    let reveal: (() => void) | undefined;
+    try {
+      (globalThis as any).ResizeObserver = class {
+        constructor(private cb: ResizeObserverCallback) {}
+        observe(target: StubEl) {
+          reveal = () => this.cb([{ target } as any], this as any);
+        }
+        unobserve() {}
+        disconnect() {}
+      };
+      StubEl.height = 0;
+      body().scrollTop = 0;
+      sb.render();
+      expect(body().scrollTop).toBe(0);
+      StubEl.height = 200;
+      reveal?.();
+      expect(body().scrollTop).toBe(925);
+
+      // Opening a tab can redraw all the panes before the observer fires.
+      StubEl.height = 0;
+      sb.render();
+      StubEl.height = 200;
+      sb.render();
+      expect(body().scrollTop).toBe(925);
+    } finally {
+      StubEl.height = 200;
+      globalThis.ResizeObserver = previous;
+    }
+  });
+
   test("the same sidebar after each push as with the two draws, in half of them", () => {
     const before = sidebar();
     const after = sidebar();
@@ -209,6 +260,38 @@ describe("the sidebar draws once for a push", () => {
     sb.setExecutiveFocus(true, 3, () => {});
     sb.setExecutiveFocus(false, 3, () => {});
     expect(draws()).toBe(n + 3);
+  });
+});
+
+describe("a project's swarms and rooms", () => {
+  test("a failed section request leaves project rooms reachable in the fallback list", () => {
+    const { sb, host } = sidebar();
+    const rooms = [{ id: "r1", name: "Layout", project: "p1" }, { id: "r2", name: "Bots", project: "" }];
+    sb.setSections(null, [], rooms as never);
+    sb.setData([{ id: "p1", title: "Amp" }], [], [], rooms as never);
+    sb.setActiveTab("crew");
+    expect(host.find("crew-room-r2")).not.toBeNull();
+    expect(host.find("crew-room-r1")).not.toBeNull();
+
+    const row = { ...proj("p1", "Amp"), rooms: [{ id: "h|r1", name: "Layout", project: "Amp" }] };
+    sb.setSections([{ id: "projects", kind: "projects", title: "Projects", rows: [row] }] as unknown as Secs, [], rooms as never);
+    expect(host.find("crew-room-r1")).toBeNull();
+    expect(host.find("project-room-r1")).not.toBeNull();
+  });
+  test("they are in its tree and fold with it; a room of no one project is in Crew", () => {
+    const { sb, host } = sidebar();
+    const rooms = [{ id: "r1", name: "Layout", project: "p1" }, { id: "r2", name: "Bots", project: "" }];
+    const p = (folded: boolean) => ({ ...proj("p1", "Amp"), key: "p1", fold: "sidebar.fold.p1", folded, under: 2,
+      swarms: [{ id: "h|s1", title: "Router", kind: "swarm", state: "active", word: "running", working: 2 }], rooms: [{ id: "h|r1", name: "Layout", project: "Amp" }] });
+    const texts = (el: StubEl): string => el.textContent + el.children.map(texts).join(" ");
+    for (const folded of [false, true, false]) {
+      sb.setData([{ id: "p1", title: "Amp" }], [], [], rooms as unknown as Args[3]);
+      sb.setSections([{ id: "projects", kind: "projects", title: "Projects", rows: [p(folded)] }] as unknown as Secs, [], rooms as never, null, "");
+      expect(Boolean(host.find("project-room-r1"))).toBe(!folded);
+      expect(texts(host).includes("Router")).toBe(!folded);
+      expect(host.find("crew-room-r1")).toBeNull();
+      expect(host.find("crew-room-r2")).not.toBeNull();
+    }
   });
 });
 
@@ -309,7 +392,7 @@ describe("Executive Focus asks the hub", () => {
   function focus() {
     let asked = 0;
     const counts: number[] = [];
-    const hub = { rpc: async () => { asked += 1; return { enabled: true, soloCalendar: false, rhythm: "adaptive", pendingCount: asked }; } };
+    const hub = { rpcHeld: async () => { asked += 1; return { enabled: true, soloCalendar: false, rhythm: "adaptive", pendingCount: asked }; } };
     const view = new FocusView(hub as never, (s) => { counts.push(s.pendingCount); });
     return { view, counts, asked: () => asked };
   }
@@ -351,6 +434,46 @@ const thread = (id: string, extra: object = {}) => ({ id, title: id, project: "p
 const all = (el: StubEl): StubEl[] => [el, ...el.children.flatMap(all)];
 
 describe("what the hub sends draws only what it changes", () => {
+  test("a large project folds before the RPC answers and unfolds without rebuilding the list", async () => {
+    const keys: string[] = [];
+    let accept = true;
+    const { sb, host, draws } = sidebar(async (key) => { keys.push(key); return accept; });
+    const page = (prefix: string) => Array.from({ length: 60 }, (_, i) => row(prefix + i, "idle"));
+    const expanded = { ...proj("p1", "Amp", page("active")), nav: "desk/p1", fold: "project-fold",
+      swarms: [{ id: "s1", kind: "swarm", title: "Working", working: 1, members: 2 }], rooms: [{ id: "h|r1", name: "Layout", members: 2 }],
+      folded: false, under: 1561, done: page("settled"), doneCount: 1500, doneOpen: true, doneToggle: "proj-done:desk/p1" };
+    const closed = { ...proj("p1", "Amp"), nav: "desk/p1", fold: "project-fold", folded: true, under: 1561, swarms: [], rooms: [] };
+    const rest = Array.from({ length: 8 }, (_, i) => proj("other" + i, "Other", page("other" + i)));
+    const push = (p: typeof closed | typeof expanded) => sb.setSections(secs([], [], [p, ...rest]) as unknown as Secs, [], []);
+    push(expanded);
+    const chev = all(host).find((e) => e.attrs["data-testid"] === "project-fold-p1")!;
+    const group = chev.parentElement!.parentElement!;
+    const n = draws();
+    for (let i = 0; i < 3; i++) {
+      chev.click();
+      expect(chev.attrs["aria-expanded"]).toBe("false");
+      expect(group.classList.contains("bp-folded")).toBe(true);
+      push(closed);
+      chev.click();
+      expect(chev.attrs["aria-expanded"]).toBe("true");
+      expect(group.classList.contains("bp-folded")).toBe(false);
+      push(expanded);
+      expect(draws()).toBe(n);
+      expect(host.contains(group)).toBe(true);
+    }
+    expect(keys).toEqual(Array(6).fill("desk/p1"));
+    accept = false;
+    chev.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(chev.attrs["aria-expanded"]).toBe("true");
+    expect(group.classList.contains("bp-folded")).toBe(false);
+    accept = true;
+    chev.click();
+    push(closed);
+    push(expanded); // reopened on a second device
+    expect(all(host).find((e) => e.attrs["data-testid"] === "project-fold-p1")?.attrs["aria-expanded"]).toBe("true");
+  });
+
   test("a message of a running thread draws nothing, and the same list 150 ms later neither", () => {
     const { sb, host, draws } = sidebar();
     const push = (n: number) => {
@@ -415,7 +538,7 @@ describe("what the hub sends draws only what it changes", () => {
     const IDS = ["t1", "t2", "t3", "t4", "t5", "b1t"];
     const content = new Map<string, Record<string, unknown>>(IDS.map((id) => [id, row(id, "idle")]));
     const threads = new Map<string, Record<string, unknown>>(IDS.map((id) => [id, thread(id)]));
-    const shape = { needs: [] as string[], running: ["t1"], recent: ["t2"], open: true, p1: ["t1", "t2"], done: ["t3"], doneOpen: true, folder: ["t4"], folded: false, age: "3d", faded: false, swarm: { id: "s1", title: "swarm", kind: "swarm", working: 1, members: 3, need: null as unknown }, mark: null as unknown, wait: "due", tabs: null as unknown };
+    const shape = { needs: [] as string[], running: ["t1"], recent: ["t2"], open: true, p1: ["t1", "t2"], done: ["t3"], doneOpen: true, folder: ["t4"], folded: false, age: "3d", faded: false, swarm: { id: "s1", title: "swarm", kind: "swarm", working: 1, members: 3, need: null as unknown }, room: { id: "h|r1", name: "room", members: 2 }, mark: null as unknown, wait: "due", tabs: null as unknown };
     const bots = [{ id: "b1", name: "helper", thread: "b1t", mood: "", note: "" }];
     const rowsOf = (ids: string[]) => ids.map((id) => ({ ...content.get(id) }));
     const list = () => [
@@ -424,7 +547,7 @@ describe("what the hub sends draws only what it changes", () => {
       { id: "waiting", kind: "waiting", title: "Waiting", rows: [{ id: "p9", key: "p9", kind: "project", title: "Case", waitTag: "Fab", waitWhen: shape.wait }, { ...content.get("t5") }] },
       { id: "recent", kind: "threads", title: "Recent", fold: true, open: shape.open, toggle: "sec:recent", count: 5, rows: rowsOf(shape.recent) },
       { id: "active", kind: "projects", title: "Recent", rows: [
-        { ...proj("p1", "Amp", rowsOf(shape.p1)), key: "p1", mark: shape.mark, folded: shape.folded, age: shape.age, swarms: [{ ...shape.swarm }], done: rowsOf(shape.done), doneCount: shape.done.length, doneOpen: shape.doneOpen, doneToggle: "done:p1",
+        { ...proj("p1", "Amp", rowsOf(shape.p1)), key: "p1", mark: shape.mark, folded: shape.folded, age: shape.age, swarms: [{ ...shape.swarm }], rooms: [{ ...shape.room }], done: rowsOf(shape.done), doneCount: shape.done.length, doneOpen: shape.doneOpen, doneToggle: "done:p1",
           folders: [{ id: "f1", title: "Tests", project: "p1", open: true, count: 1, threads: rowsOf(shape.folder).map((r2) => ({ ...r2, faded: shape.faded })) }] }, proj("p2", "Radio")] },
     ] as unknown as Secs;
     const change = (o: Record<string, unknown>) => Object.assign(o, pick<object>({ ago: pick("now", "1m", "2m") }, { title: pick("a", "b b", "swarm x") }, { word: pick("idle", "needs", "failed", "working") }, { status: pick("active", "idle", "blocked") }, { state: pick("working", "needs", "done", "failed", "idle") }, { label: pick("Input", "Working", "") }, { detail: pick("", "runs", "asks") }, { unread: pick(true, false) }, { activity: rnd(1e6) }, { pinned: pick(true, false) }, { mark: pick(null, { short: "mini" }) }, { updatedAt: Date.now() / 1000 - pick(0, 200, 4000) }, { icon: pick("", "cpu") }, { off: pick(false, false, true) }, { waiting: pick(0, 1) }));
@@ -438,6 +561,7 @@ describe("what the hub sends draws only what it changes", () => {
       else if (kind < 11) threads.set(id, change({ ...threads.get(id)! }) as Record<string, unknown>);
       else if (kind === 11) { const l = pick(shape.needs, shape.running, shape.recent, shape.p1, shape.done, shape.folder), i = l.indexOf(id); if (i < 0) l.push(id); else l.splice(i, 1); }
       else if (kind === 12) Object.assign(shape, pick<object>({ open: !shape.open }, { doneOpen: !shape.doneOpen }, { folded: !shape.folded }, { age: pick("3d", "4d") }, { faded: !shape.faded }, { mark: pick(null, { short: "mini" }) }, { wait: pick("due", "in 3d") }));
+      else if (kind === 13 && rnd(3) === 0) Object.assign(shape.room, pick<object>({ name: pick("room", "lab") }, { members: rnd(4) }));
       else if (kind === 13) Object.assign(shape.swarm, pick<object>({ working: rnd(3) }, { state: pick("", "paused", "done") }, { title: pick("swarm", "other") }));
       else if (kind === 14) Object.assign(bots[0], pick<object>({ mood: pick("", "work", "wait", "sleep") }, { note: pick("", "busy") }));
       else if (kind === 15) { const sel = pick(...IDS, "", "t9"); both((sb) => sb.setSelected(sel)); }
@@ -453,4 +577,28 @@ describe("what the hub sends draws only what it changes", () => {
     expect(same).toBeGreaterThan(1000);
     expect(whole).toBeGreaterThan(300);
   }, 60000);
+});
+
+describe("a press in the sidebar never falls into nothing", () => {
+  test("a room's row hands its room over, and app.ts gives every press the sidebar calls without looking", async () => {
+    const host = new StubEl("div");
+    const pressed: string[] = [];
+    const sb = new SidebarView(host as unknown as HTMLElement, { onSelectThread: () => {}, onNewThread: () => {}, onSelectBot: () => {}, onSelectRoom: (r) => { pressed.push(r.name); } });
+    sb.setSections([], [], [{ id: "r1", name: "lab" }], null, "");
+    sb.render();
+    host.find("crew-room-r1")!.click();
+    expect(pressed).toEqual(["lab"]);
+
+    const read = (p: string) => Bun.file(new URL(p, import.meta.url)).text();
+    const [side, app] = [await read("../src/sidebar.ts"), await read("../src/app.ts")];
+    const called = new Set([...side.matchAll(/this\.cb\.(on\w+)\?\.\(/g)].map((m) => m[1]!));
+    // one the sidebar asks for elsewhere (`if (this.cb.onNewRoom)`) draws no control without it
+    const asked = (n: string) => new RegExp(`this\\.cb\\.${n}\\b(?!\\?\\.\\()`).test(side);
+    expect([...called].filter((n) => !asked(n) && !new RegExp(`^    ${n}[:(]`, "m").test(app))).toEqual([]);
+  });
+
+  test("a room without a page says so by its name", async () => {
+    const { roomHasNoPage } = await import("../src/linkroom");
+    expect(roomHasNoPage("lab")).toBe("The web app has no page for a room yet. Open #lab in the desktop app or on your phone.");
+  });
 });

@@ -33,7 +33,7 @@ async fn a_turn_started_the_moment_the_last_one_ends_is_not_inside_the_earlier_c
     }
     for _ in 0..100 { if crate::files::git::checkpoint_count(&wp, T1).await >= 3 { break } tokio::time::sleep(Duration::from_millis(100)).await }
     assert!(crate::files::git::checkpoint_count(&wp, T1).await >= 3, "checkpoints 0, 1 and 2 exist");
-    assert_eq!(crate::files::git::checkpoint_revert(&wp, T1, 1).await, "");
+    assert_eq!(crate::files::snapshot::plain(crate::files::git::checkpoint_revert(&wp, T1, 1).await), "");
     assert!(work.join("first.txt").exists(), "checkpoint 1 has what turn 1 wrote");
     assert!(!work.join("second.txt").exists(), "checkpoint 1 does not have what turn 2 wrote");
     ag.shutdown();
@@ -46,7 +46,7 @@ async fn a_turn_waiting_for_the_checkpoint_holds_back_nothing_else_and_starts_af
     let bin = dir("ckpt-hold-bin"); script(&bin, "claude", WRITER);
     let (hub, ag, _home, work) = start("ckpt-hold", |w| base_log(w, 2, ""), |_| Cli::standin(&bin)).await;
     let t2 = "t1700001001-1";
-    hub.register_rpc(Arc::new(crate::settings::set::SettingSet { agents: Some(ag.clone()) }));    // the settings handler of a real hub, which the agents' own tests do not register
+    hub.register_rpc(Arc::new(crate::settings::set::SettingSet));    // the settings handler of a real hub, which the agents' own tests do not register
     let held = ag.ends_of(T1); held.n.fetch_add(1, Relaxed);                                     // thread 1's earlier end capture is still running
     // The capture stays "running" until the test ends it below; a reply that waited for it would come only once the wait gives up, after HIST_JOB. So "answered at once" is: answered
     // within half of that while the capture is still held and the waiting turn has not started (not a wall-time bound, which a loaded machine stretches past a second).

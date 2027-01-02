@@ -46,11 +46,14 @@ static WIN_ICON_PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::syn
 fn win_icon_path() -> Option<std::path::PathBuf> {
     WIN_ICON_PATH
         .get_or_init(|| {
-            let dir = std::env::var_os("LOCALAPPDATA")
-                .filter(|v| !v.is_empty())
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir)
-                .join("Backplane");
+            #[cfg(test)]
+            let dir = crate::tmp::base().join("Backplane");
+            #[cfg(not(test))]
+            let dir = crate::plat::win_local_root().unwrap_or_else(|| {
+                let mut d = std::env::temp_dir();
+                d.push("Backplane");
+                d
+            });
             std::fs::create_dir_all(&dir).ok()?;
             let path = dir.join("toast-icon.png");
             let needs_write = std::fs::metadata(&path)
@@ -409,6 +412,13 @@ const WIN_CLEAR_PS: &str = concat!(
     "[Windows.UI.Notifications.ToastNotificationManager]::History.Remove($env:BP_NOTIFY_TAG,$env:BP_NOTIFY_GROUP,$env:BP_NOTIFY_AUMID)"
 );
 
+/// The same for every toast of ours (Mark all as read): one PowerShell, not one for each.
+const WIN_CLEAR_ALL_PS: &str = concat!(
+    "$ErrorActionPreference='SilentlyContinue';",
+    "[Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime]|Out-Null;",
+    "[Windows.UI.Notifications.ToastNotificationManager]::History.RemoveGroup($env:BP_NOTIFY_GROUP,$env:BP_NOTIFY_AUMID)"
+);
+
 const MACOS_SHOW_AS: &str = "on run argv\ndisplay notification (item -1 of argv) with title (item -2 of argv)\nend run"; // i18n-ok: a system name or script, never drawn
 
 fn sanitize_text(s: &str, max_chars: usize) -> String {
@@ -455,7 +465,7 @@ impl DeskState {
             interacted_at_ms: interacted,
             needs_send: false,
         };
-        Some((payload(thread, focused, interacted), next))
+        Some((payload(thread, focused, t_ms.saturating_sub(interacted)), next))
     }
 }
 
@@ -471,8 +481,8 @@ pub fn interaction_due(focused: bool, last_sent_ms: u64, now_ms: u64) -> bool {
     focused && now_ms >= last_sent_ms.saturating_add(INTERACT_THROTTLE_MS)
 }
 /// Build the `desk.look` RPC payload (backward-compatible with hubs that only read `thread` and `focused`).
-pub fn payload(thread: &str, focused: bool, interacted_at_ms: u64) -> Value {
-    json!({"thread": thread, "focused": focused, "interacted_at_ms": interacted_at_ms, "kind": "desktop"})
+pub fn payload(thread: &str, focused: bool, idle_ms: u64) -> Value {
+    json!({"thread": thread, "focused": focused, "idle_ms": idle_ms, "kind": "desktop"})
 }
 /// The thread actually on screen in this window: empty while a project home page, swarm room, settings, or setup covers it.
 pub fn viewed_thread(selected: &str, project_page: bool, swarm_over: bool, settings_open: bool, setup_open: bool) -> String {
@@ -493,7 +503,7 @@ pub fn note_interaction(tx: &tokio::sync::mpsc::Sender<Command>) {
     l.interacted_at_ms = t_ms;
     if !interaction_due(l.focused, l.last_sent_ms, t_ms) { return }
     let thread = l.thread.clone();
-    if tx.try_send(Command::Rpc("desk.look".into(), crate::screens::settings::Secret(payload(&thread, true, t_ms)), "desk")).is_ok() {
+    if tx.try_send(Command::Rpc("desk.look".into(), crate::screens::settings::Secret(payload(&thread, true, 0)), "desk")).is_ok() {
         l.last_sent_ms = t_ms;
     }
 }
@@ -504,12 +514,16 @@ pub fn heartbeat(tx: &tokio::sync::mpsc::Sender<Command>) {
     let mut l = LAST.lock().unwrap();
     if l.said.is_empty() || !l.focused || t_ms < l.last_sent_ms.saturating_add(BEAT_S * 1000) { return }
     let (thread, interacted) = (l.thread.clone(), l.interacted_at_ms);
-    if tx.try_send(Command::Rpc("desk.look".into(), crate::screens::settings::Secret(payload(&thread, true, interacted)), "desk")).is_ok() {
+    if tx.try_send(Command::Rpc("desk.look".into(), crate::screens::settings::Secret(payload(&thread, true, t_ms.saturating_sub(interacted))), "desk")).is_ok() {
         l.last_sent_ms = t_ms;
     }
 }
 
-fn now_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64) }
+// Only differences leave the window. Keep zero for "no interaction yet".
+fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    1 + START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
 
 /// Called while drawing.
 pub fn tick(this: &mut Backplane, window: &mut Window, _cx: &mut Context<Backplane>) {
@@ -794,9 +808,30 @@ pub fn close_spec_for(key: &str, id: &str, os: &str) -> Option<NotifySpec> {
     let over = std::env::var("BACKPLANE_GPUI_NOTIFY_CMD").ok();
     close_spec_for_with(key, id, os, over.as_deref())
 }
-/// `{"t":"notify.clear","key"}`: the need it told about was answered, so its notification goes.
+/// What withdraws every notification at once, where the system has that: Windows, by our group. Elsewhere they are closed one by one.
+fn close_all_spec(os: &str, override_cmd: Option<&str>) -> Option<NotifySpec> {
+    if os != "windows" || override_cmd.is_some_and(|p| !p.is_empty()) { return None }
+    let mut spec = close_spec_for_with("all", "all", os, None)?;
+    *spec.args.last_mut()? = WIN_CLEAR_ALL_PS.into();
+    Some(spec)
+}
+/// `{"t":"notify.clear","key"}`: the need it told about was answered, so its notification goes. With `all` (Mark all as read) every one shown goes.
 pub fn clear(f: &Value) {
-    let key = f["key"].as_str().unwrap_or("");
+    if f["all"] != true { return clear_key(f["key"].as_str().unwrap_or("")) }
+    let over = std::env::var("BACKPLANE_GPUI_NOTIFY_CMD").ok();
+    if let Some(spec) = close_all_spec(current_os(), over.as_deref()) {
+        SHOWN.lock().unwrap().clear();
+        eprintln!("GPUI_LOG {}", json!({"notify_clear": "*", "shown": true}));
+        let mut cmd = std::process::Command::new(spec.prog);
+        crate::launch::no_window(&mut cmd);
+        cmd.envs(spec.env).args(spec.args);
+        let _ = cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map(|c| { std::thread::spawn(move || wait_bounded(c, WIN_NOTIFY_TIMEOUT)); });
+        return;
+    }
+    for key in shown_keys() { clear_key(&key); }
+}
+fn shown_keys() -> Vec<String> { SHOWN.lock().unwrap().iter().map(|(k, _)| k.clone()).collect() }
+fn clear_key(key: &str) {
     let id = { let mut v = SHOWN.lock().unwrap(); let i = v.iter().position(|(k, _)| k == key); i.map(|i| v.remove(i).1) };
     eprintln!("GPUI_LOG {}", json!({"notify_clear": key, "shown": id.is_some()}));
     #[cfg(target_os = "macos")]
@@ -844,6 +879,14 @@ mod tests { use super::*;
         let f = json!({"title":"T","body":"B","thread":"t1"});
         assert!(!spec_for_with_linux_actions(&f, "linux", None, false).args.iter().any(|a| a == "--wait" || a.starts_with("--action")));
     }
+    #[test]
+    fn r128_idle_beats_keep_elapsed_time_across_hubs() {
+        let (_, desk) = DeskState::empty().eval("t", true, 1_800_000_000_000).unwrap();
+        let (p, _) = desk.eval("t", true, 1_800_000_180_000).unwrap();
+        assert_eq!(p["idle_ms"], 180_000);
+        assert!(p.get("interacted_at_ms").is_none());
+    }
+
     #[test] fn speaks_on_a_change_and_each_beat_only_while_focused() {
         let s = said("t1", true);
         /* i18n-ok: a name */ assert!(due("", 0, "t1", true, 10), "never spoke");
@@ -856,7 +899,7 @@ mod tests { use super::*;
         let p = payload("t1", true, 123_456);
         assert_eq!(p["thread"], "t1");
         assert_eq!(p["focused"], true);
-        assert_eq!(p["interacted_at_ms"], 123_456);
+        assert_eq!(p["idle_ms"], 123_456);
         assert_eq!(p["kind"], "desktop");
         assert_eq!(viewed_thread("p1|t1", false, false, false, false), "t1");
         assert_eq!(viewed_thread("p1|t1", true, false, false, false), "");
@@ -894,6 +937,17 @@ mod tests { use super::*;
         assert_eq!(c.env.iter().find(|(k, _)| k == "BP_NOTIFY_TAG").unwrap().1, tag);
         assert_eq!(c.env.iter().find(|(k, _)| k == "BP_NOTIFY_AUMID").unwrap().1, WIN_AUMID);
         assert!(close_spec_for_with("", "", "windows", None).is_none());
+    }
+    #[test] fn mark_all_as_read_withdraws_every_toast_with_one_command() {
+        let c = close_all_spec("windows", None).unwrap();
+        assert!(c.args.last().unwrap().contains("History.RemoveGroup"));
+        assert_eq!(c.env.iter().find(|(k, _)| k == "BP_NOTIFY_GROUP").unwrap().1, WIN_GROUP);
+        // elsewhere, and under the override, each one shown is closed by its key
+        assert!(close_all_spec("linux", None).is_none() && close_all_spec("macos", None).is_none());
+        assert!(close_all_spec("windows", Some("/tmp/fake-notify")).is_none());
+        remember_shown("all-a".into(), "1".into()); remember_shown("all-b".into(), "2".into());
+        let keys = shown_keys();
+        assert!(["all-a", "all-b"].iter().all(|k| keys.iter().any(|s| s == k)), "{keys:?}");
     }
     /* i18n-ok: test assertion */ #[test] fn macos_uses_osascript_argv_and_override_cmd_wins_everywhere() {
         let f = json!({"title":"T \"quoted\"","body":"Needs you: check"});

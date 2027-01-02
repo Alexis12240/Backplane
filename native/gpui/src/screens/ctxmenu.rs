@@ -10,10 +10,10 @@ use serde_json::Value;
 pub struct Item { pub label: String, pub action: String, pub value: String, pub confirm: bool, /** what an armed item says it does, the hub's words (a bot's Delete bot: what goes with it); "" for none */ pub note: String }
 #[derive(Clone, Debug)]
 pub struct Menu { pub at: Point<Pixels>, pub items: Vec<Item>, /// the item whose confirming click is awaited
-    pub armed: Option<usize>, /// the probe ids of its entries are `<probe>:<label>` ("ctx" unless the opener names its own, e.g. "run-on")
+    pub armed: Option<usize>, pub armed_at: Option<std::time::Instant>, /// the probe ids of its entries are `<probe>:<label>` ("ctx" unless the opener names its own, e.g. "run-on")
     pub probe: &'static str, /// the highlighted row: Up/Down/Home/End move it, the pointer over a row puts it there, Enter or Space takes it
     pub cur: Option<usize>, pub scroll: ScrollHandle }
-impl Menu { pub fn new(at: Point<Pixels>, items: Vec<Item>, probe: &'static str) -> Self { Menu { at, items, armed: None, probe, cur: None, scroll: ScrollHandle::new() } } }
+impl Menu { pub fn new(at: Point<Pixels>, items: Vec<Item>, probe: &'static str) -> Self { Menu { at, items, armed: None, armed_at: None, probe, cur: None, scroll: ScrollHandle::new() } } }
 
 /// A key that moves a menu's highlight.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -237,6 +237,7 @@ pub fn project_items_on(pid_raw: &str, new_on: &Value) -> Vec<Item> { let mut v 
 pub fn project_items_of(pid_raw: &str, project: &Value) -> Vec<Item> {
     let mut v = project_items_on(pid_raw, &project["newOn"]);
     let at = v.len().saturating_sub(1);
+    if super::projects::movable(pid_raw) { v.insert(at, item(&crate::i18n::trs("Change folder"), "picker-move", pid_raw, false)); }
     for (i, l) in project["linkWith"].as_array().into_iter().flatten().enumerate() { v.insert(at + i, item(&string(l, "label"), "proj-link", &string(l, "value"), false)); }
     v
 }
@@ -259,7 +260,12 @@ pub fn section_items(menu: &Value) -> Vec<Item> {
         if id == "open" { return item(&label, LOCAL_FILE_OPEN, &value, false) }
         Item { note: string(i, "note"), ..item(&label, &action, &value, i["confirm"] == true) }
     }
-    menu.as_array().into_iter().flatten().map(one).filter(|i| !i.label.is_empty() && (!i.action.is_empty())).collect()
+    let mut items: Vec<_> = menu.as_array().into_iter().flatten().map(one).filter(|i| !i.label.is_empty() && (!i.action.is_empty())).collect();
+    if let Some(at) = items.iter().position(|i| i.action == "proj-remove" && super::projects::movable(&i.value)) {
+        let id = items[at].value.clone();
+        items.insert(at, item(&crate::i18n::trs("Change folder"), "picker-move", &id, false));
+    }
+    items
 }
 /// The second menu an item of `LOCAL_SUB` holds.
 pub fn sub_items(value: &str) -> Vec<Item> {
@@ -408,7 +414,7 @@ impl Backplane {
         }
         // the person's pick on a runs-on line, kept here: a page's Send goes only to that machine (projects::page_send)
         let pick = m.items.get(i).filter(|it| it.action == "run-on").and_then(|it| it.value.split_once('|')).map(|(p, t)| (p.to_string(), t.to_string()));
-        if m.items.get(i).map_or(false, |it| it.action == "new-thread" || super::tools::makes_thread(&it.action)) { self.arm_new(); }
+        if m.items.get(i).map_or(false, |it| it.action == "new-thread" || super::tools::makes_thread(&it.action)) { self.arm_new(cx); }
         if let Some((p, to)) = pick { self.screens.projects.picked.insert(p, to); }
         let Some(m) = self.screens.ctx.as_mut() else { return };
         let step = press(m, i, &self.data);
@@ -427,8 +433,10 @@ pub fn press(m: &mut Menu, i: usize, data: &Value) -> Step {
     let send = Some(Command::Action(it.action.clone(), it.value.clone()));
     if it.confirm && m.armed != Some(i) {
         m.armed = Some(i);
+        m.armed_at = Some(std::time::Instant::now());
         return Step { send: if it.action == "row-delete" { send } else { None }, close: false };
     }
+    if it.confirm && m.armed_at.is_some_and(super::confirm::early) { return Step { send: None, close: false } }
     if it.action == "row-delete" && raw_id(&string(&data["deleting"], "id")) != raw_id(&it.value) { return Step { send, close: false } }
     Step { send, close: true }
 }
@@ -437,15 +445,24 @@ pub fn disarm(m: &Menu) -> Option<Command> {
     let it = m.items.get(m.armed?)?;
     (it.action == "row-delete").then(|| Command::Action("delete-no".into(), String::new()))
 }
+/// The note of a project's Remove while something of the project runs: its second click says that it stops the agents and commands.
+pub const RUNS: &str = "runs";
 /// What an armed item says (0.14's words).
 pub fn armed_label(it: &Item) -> String {
-    /* i18n-ok: menu labels, tested; drawn through trs in render */ match it.action.as_str() { "row-delete" => "Click again to delete".into(), "proj-remove" => "Click again to remove".into(), _ => format!("Click again to {}", it.label.to_lowercase()) }
+    /* i18n-ok: menu labels, tested; drawn through trs in render */ match it.action.as_str() { "row-delete" => "Click again to delete".into(), "proj-remove" => if it.note.is_empty() { "Click again to remove".into() } else { "Click again to remove it and stop its agents and their commands".into() }, _ => format!("Click again to {}", it.label.to_lowercase()) }
 }
 
 /// `armed_label` as drawn: the catalog's words for it, the item's own label translated inside.
 pub fn shown_armed_label(it: &Item) -> String {
-    if !it.note.is_empty() { return format!("{} {}", crate::i18n::trs(&it.note), crate::i18n::trs("Click again to delete")) }
+    if !it.note.is_empty() && it.action != "proj-remove" { return format!("{} {}", crate::i18n::trs(&it.note), crate::i18n::trs("Click again to delete")) }
     match it.action.as_str() { "row-delete" | "proj-remove" => crate::i18n::trs(&armed_label(it)), _ => crate::i18n::tf("gpui.ctx.click.again.to", &[("what", crate::i18n::trs(&it.label).to_lowercase().into())]) }
+}
+
+/// A thread's Delete with terminals open in it (this machine's: a linked one's are not known here): how many are closed with it.
+fn with_terms(it: &Item, data: &Value) -> Item {
+    let (mut it, n) = (it.clone(), data["deleting"]["terms"].as_u64().unwrap_or(0));
+    if it.action == "row-delete" && n > 0 && raw_id(&string(&data["deleting"], "id")) == raw_id(&it.value) { it.note = crate::i18n::tf("gpui.ctx.delete.terms", &[("n", n.into())]) }
+    it
 }
 
 /// Where a menu of `n` entries opens from a control: its left edge under the control, or above it when below there is not room for all of it
@@ -458,13 +475,13 @@ pub fn anchored(from: Bounds<Pixels>, window_h: Pixels, n: usize) -> Point<Pixel
 }
 
 /// The menu over everything, with a backdrop that closes it; never past the window's edge.
-pub fn render(cx: &mut Context<Backplane>, window: &Window, light: bool, l: &crate::local::Local, m: &Menu) -> AnyElement {
+pub fn render(cx: &mut Context<Backplane>, window: &Window, light: bool, l: &crate::local::Local, m: &Menu, data: &Value) -> AnyElement {
     let c = |n: &str| theme::color(light, n);
     let max_h = (window.viewport_size().height - px(8.)).max(px(64.));
     let mut list = div().id("ctx-menu-list").track_scroll(&m.scroll).min_w(px(190.)).max_h(max_h).overflow_y_scroll().flex().flex_col().py_1().border_1().border_color(c("line")).bg(c("panel")).text_size(crate::scale::tpx(12.)).occlude();
     for (i, it) in m.items.iter().enumerate() {
         let (armed, lit) = (m.armed == Some(i), m.cur == Some(i));
-        let label = if armed { shown_armed_label(it) } else if it.action == LOCAL_SUB { format!("{} \u{203a}", crate::i18n::trs(&it.label)) } else if it.action == LOCAL_QUOTE { crate::i18n::t("menu.quote") } else { crate::i18n::trs(&it.label) };
+        let label = if armed { shown_armed_label(&with_terms(it, data)) } else if it.action == LOCAL_SUB { format!("{} \u{203a}", crate::i18n::trs(&it.label)) } else if it.action == LOCAL_QUOTE { crate::i18n::t("menu.quote") } else { crate::i18n::trs(&it.label) };
         let danger = it.confirm;
         list = list.child(crate::ui::with_rect(div().id(SharedString::from(format!("ctx-{i}"))), { let (l, pr) = (it.label.clone(), m.probe); move || format!("{pr}:{l}") }).px_3().py_1().cursor_pointer().text_color(if armed || danger { c("bad") } else { c("text") })
             .when(armed, |d| d.font_weight(FontWeight::BOLD)).when(armed || lit, |d| d.bg(c("raise"))).child(label)
@@ -506,7 +523,10 @@ mod tests {
         let s1 = press(&mut m, del, &Value::Null);
         assert_eq!(sent(&s1.send), Some(("row-delete".into(), "http://h:1|t7".into())), "the first click arms the hub's confirm"); assert!(!s1.close && m.armed == Some(del));
         assert_eq!(armed_label(&m.items[del]), "Click again to delete");
+        // the terminals open in it are named, for this thread only
+        for (d, want) in [(r#"{"deleting":{"id":"http://h:1|t7","terms":2}}"#, "2 terminals in it are closed too. Click again to delete"), (r#"{"deleting":{"id":"http://h:1|t7","terms":1}}"#, "1 terminal in it is closed too. Click again to delete"), (r#"{"deleting":{"id":"http://h:1|t7","terms":0}}"#, "Click again to delete"), (r#"{"deleting":{"id":"http://h:1|t8","terms":2}}"#, "Click again to delete"), ("{}", "Click again to delete")] { assert_eq!(shown_armed_label(&with_terms(&m.items[del], &j(d))), want) }
         let armed = j(r#"{"deleting":{"id":"http://h:1|t7"}}"#);
+        m.armed_at = None;
         let s2 = press(&mut m, del, &armed); assert_eq!(sent(&s2.send), Some(("row-delete".into(), "http://h:1|t7".into()))); assert!(s2.close, "the second click deletes and shuts the menu");
         // the hub forgot the armed delete in between (a sidebar page): the click arms it again, the menu stays
         let mut m2 = Menu { armed: Some(del), ..Menu::new(Point::default(), thread_items(&t, "p1"), "ctx") };
@@ -515,7 +535,8 @@ mod tests {
         assert_eq!(sent(&disarm(&m2)), Some(("delete-no".into(), String::new()))); m2.armed = None; assert!(disarm(&m2).is_none());
         // a project's Remove asks in the menu, the hub hears only the second click
         let mut p = Menu::new(Point::default(), project_items_on("p1", &Value::Null), "ctx");
-        let s = press(&mut p, 5, &Value::Null); assert!(s.send.is_none() && !s.close); assert_eq!(armed_label(&p.items[5]), "Click again to remove"); assert!(disarm(&p).is_none());
+        let s = press(&mut p, 5, &Value::Null); assert!(s.send.is_none() && !s.close); assert_eq!(armed_label(&p.items[5]), "Click again to remove"); p.items[5].note = RUNS.into(); assert_eq!(shown_armed_label(&p.items[5]), "Click again to remove it and stop its agents and their commands"); assert!(disarm(&p).is_none());
+        p.armed_at = None;
         let s = press(&mut p, 5, &Value::Null); assert_eq!(sent(&s.send), Some(("proj-remove".into(), "p1".into()))); assert!(s.close);
         // any other item does what it says at once
         let mut m3 = Menu::new(Point::default(), thread_items(&t, "p1"), "ctx"); let s = press(&mut m3, 0, &Value::Null); assert!(s.close && sent(&s.send).unwrap().0 == "row-pin");
@@ -531,5 +552,21 @@ mod tests {
         assert_eq!(vals("a"), ["a|d", "a|e"]); assert_eq!(vals("d"), ["d|a", "d|b", "d|c", "d|e"]);
         assert!(parent_choices(&d, "p1", "zz").is_empty() && parent_choices(&d, "p9", "a").is_empty());
         let it = thread_items(&j(r#"{"id":"h|b","depth":1}"#), "p1"); let m = it.iter().find(|i| i.action == LOCAL_MOVE).unwrap(); assert_eq!(m.value, "b|p1");
+    }
+}
+
+#[core::prelude::v1::test]
+fn r154_double_click() {
+    let mut menu = Menu::new(Point::default(), project_items_on("p1", &Value::Null), "ctx");
+    let i = menu.items.iter().position(|v| v.action == "proj-remove").unwrap();
+    assert!(press(&mut menu, i, &Value::Null).send.is_none());
+    assert!(press(&mut menu, i, &Value::Null).send.is_none());
+}
+
+#[core::prelude::v1::test] fn r153_move_menu_keeps_its_local_project() {
+    for id in ["p7", "peer~p7", "scratch", "chats", ""] {
+        let items = project_items_of(id, &Value::Null);
+        let moves: Vec<_> = items.iter().filter(|i| i.action == "picker-move").map(|i| i.value.as_str()).collect();
+        assert_eq!(moves, if id == "p7" { vec![id] } else { vec![] });
     }
 }

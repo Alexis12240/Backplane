@@ -24,7 +24,7 @@ pub(super) enum Hold {
 #[derive(Default)]
 pub(super) struct Stream {
     pub image: Option<Arc<RenderImage>>,
-    pub(super) bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    pub(super) bounds: Arc<Mutex<Option<(Bounds<Pixels>, f32)>>>,
     /// The size it was told, in the screen's own pixels.
     pub(super) sized: Arc<Mutex<Option<(f32, f32)>>>,
     pub(super) drag: Option<(Action, Point<Pixels>)>,
@@ -127,7 +127,7 @@ impl ChildPane {
         }
     }
     fn movement(&self, op: Scroll, at: Point<Pixels>) {
-        let Some(b) = *self.stream.bounds.lock().unwrap() else {
+        let Some((b, _)) = *self.stream.bounds.lock().unwrap() else {
             return;
         };
         let h = f32::from(b.size.height).max(1.);
@@ -146,7 +146,7 @@ impl ChildPane {
 
     /// The renderer's command to come closer to what is at a point of the picture.
     pub(super) fn closer(&self, at: Point<Pixels>) -> Option<String> {
-        let b = (*self.stream.bounds.lock().unwrap())?;
+        let (b, _) = (*self.stream.bounds.lock().unwrap())?;
         let h = f32::from(b.size.height).max(1.);
         let x = (f32::from(at.x - b.origin.x) - f32::from(b.size.width) * 0.5) / h;
         let y = f32::from(at.y - b.origin.y) / h - 0.5;
@@ -155,14 +155,14 @@ impl ChildPane {
 
     /// A point of the picture from its middle, in its heights.
     fn within(&self, at: Point<Pixels>) -> Option<(f32, f32)> {
-        let b = (*self.stream.bounds.lock().unwrap())?;
+        let (b, _) = (*self.stream.bounds.lock().unwrap())?;
         let h = f32::from(b.size.height).max(1.);
         Some(((f32::from(at.x - b.origin.x) - f32::from(b.size.width) * 0.5) / h, f32::from(at.y - b.origin.y) / h - 0.5))
     }
 
     /// Asks for the part under a point of the picture: the answer is `picked REF`. With `menu`, one opens there with it.
     fn pick(&mut self, at: Point<Pixels>, menu: bool) {
-        let Some(b) = *self.stream.bounds.lock().unwrap() else {
+        let Some((b, _)) = *self.stream.bounds.lock().unwrap() else {
             return;
         };
         self.asked.push_back(menu.then_some(at));
@@ -179,20 +179,13 @@ impl ChildPane {
         canvas(
             move |b, w, _| {
                 let mut prior = bounds.lock().unwrap();
-                if prior.as_ref().map(|p| p.size) != Some(b.size) {
-                    let width = f32::from(b.size.width);
-                    let height = f32::from(b.size.height);
-                    if width > 1. && height > 1. {
-                        let scale = w.scale_factor().min(2560. / width).min(1600. / height);
-                        *sized.lock().unwrap() = Some((width * scale, height * scale));
-                        let _ = commands.send(format!(
-                            "size {:.0} {:.0}\n", // i18n-ok: renderer protocol
-                            width * scale,
-                            height * scale
-                        ));
-                    }
+                let scale = w.scale_factor();
+                if let Some(cmd) = picture::stream_size(*prior, b, scale) {
+                    let mut size = cmd.split_whitespace().skip(1).filter_map(|n| n.parse().ok());
+                    *sized.lock().unwrap() = size.next().zip(size.next());
+                    let _ = commands.send(cmd);
                 }
-                *prior = Some(b);
+                *prior = Some((b, scale));
             },
             |_, _, _, _| {},
         )

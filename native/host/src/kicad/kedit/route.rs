@@ -16,11 +16,11 @@ impl Run<'_> {
     /// Pay for one snapshot only if a footprint has an applicable routing rule.
     pub(super) async fn routing_footprints<'a>(
         &self,
-        fps: &'a [Value],
+        fps: &'a [(Value, Value)],
     ) -> Result<Vec<(&'a Value, kr::P)>, String> {
-        let mut placed: Vec<_> = fps.iter().map(|fp| (fp, kr::P(1., 1.))).collect();
+        let mut placed: Vec<_> = fps.iter().map(|(fp, _)| (fp, kr::P(1., 1.))).collect();
         let mut wanted = std::collections::HashMap::new();
-        for (index, fp) in fps.iter().enumerate() {
+        for (index, (fp, _)) in fps.iter().enumerate() {
             if !fp["definition"]["items"]
                 .as_array()
                 .into_iter()
@@ -138,32 +138,16 @@ impl Run<'_> {
                 json!({"header":self.header(&Value::Null),"item_ids":ids}),
             )
             .await?;
-        let deleted = response["deleted_items"]
-            .as_array()
-            .ok_or("missing route deletion results")?;
-        if deleted.len() != ids.len() {
-            return Err(format!(
-                "KiCad returned {} deletion results for {} route items",
-                deleted.len(),
-                ids.len()
-            ));
-        }
-        for d in deleted {
-            match d["status"].as_str().unwrap_or("missing delete status") {
-                "IDS_OK" => (),
-                "IDS_DEFERRED" => self.deferred += 1,
-                status => return Err(format!("route delete: {status} {}", d["id"]["value"])),
-            }
-        }
+        let (_, deferred) = batch::check_delete_response(&response, ids.len(), false)?;
+        self.deferred += deferred;
         Ok(())
     }
 }
 
-/// A request-level refusal can omit every item result. Never accept that as
-/// successful creation after a ripup, even if no item-level status failed.
+/// A request-level refusal can omit every item result. Require one answer per item before committing.
 pub(super) fn check_items(response: &Value, key: &str, count: usize) -> Result<(), String> {
     if let Some(status) = response["status"].as_str().filter(|s| *s != "IRS_OK") {
-        return Err(format!("route {key}: {status}"));
+        return Err(format!("KiCad {key}: {status}"));
     }
     if let Some(bad) = status_bad(response, key) {
         return Err(bad);
@@ -171,7 +155,7 @@ pub(super) fn check_items(response: &Value, key: &str, count: usize) -> Result<(
     let n = response[key].as_array().map_or(0, Vec::len);
     if n != count {
         return Err(format!(
-            "route {key}: expected {count} results, received {n}"
+            "KiCad {key}: expected {count} results, received {n}"
         ));
     }
     Ok(())
@@ -242,7 +226,7 @@ mod tests {
     #[test]
     fn refused_create_does_not_allow_ripup_to_commit() {
         assert!(check_items(
-            &json!({"status":"IRS_INVALID_DOCUMENT"}),
+            &json!({"status":"IRS_DOCUMENT_NOT_FOUND"}),
             "created_items",
             1
         )

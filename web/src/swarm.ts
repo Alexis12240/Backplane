@@ -1,3 +1,5 @@
+import { copyText } from "./copy-text";
+import { selectionText } from "./selection-text";
 import { ChatFeed } from "./chat-feed";
 // Swarm board view: full parity with GPUI desktop and mobile swarm rooms.
 // Uses the shared DOM-only markdown renderer (`md.ts`), incremental post DOM
@@ -9,12 +11,14 @@ import { ChatFeed } from "./chat-feed";
 // badge (`@Desk`) on its chip, its posts and its claims, a member here none;
 // `room.sync` is the strip under the bar (where the swarm runs; what is wrong
 // or was just put right); Add member offers the linked machines (`room.machines`).
-import { el } from "./dom";
+import { el, isImeEvent } from "./dom";
 import { preparePostImage, type PostImage } from "./image-upload";
 import { Pictures } from "./picture-again";
 import { showSmallPicture } from "./small-picture";
 import { ImageUrlCache } from "./snapshot-cache";
 import { t, trs } from "./i18n";
+import type { MessageLink } from "./ref-links";
+import { pictureState } from "./picture-state";
 import { DeleteAsk, postDeletable, withoutEntry } from "./message-delete";
 import { renderMarkdown } from "./md";
 import { formatAge } from "./sidebar";
@@ -89,6 +93,8 @@ export interface SwarmPost {
   mentions: string[];
   files: string[];
   images: string[];
+  /** What the hub calls the Backplane references of `text`. */
+  links: MessageLink[];
   guard: boolean;
   held: string;
   at: number;
@@ -117,9 +123,13 @@ export interface SwarmBoardData {
   claims: SwarmClaim[];
 }
 
+const draftKey = (room: string): string => `@room:${room}`;
+
 export interface SwarmViewCallbacks {
   onLoad: (roomId: string, since?: string) => Promise<SwarmBoardData>;
   onPost: (roomId: string, text: string, attachments: PostImage[]) => Promise<void>;
+  /** Where an unsent post is kept while its room is not on show. */
+  drafts?: { get(key: string): string; set(key: string, text: string): void; clear(key: string): void };
   /** feature `delete`: the confirmed Delete of a post (the hub's `room.post.delete`); it rejects when the hub refuses */
   onDeletePost?: (roomId: string, postId: string) => Promise<void>;
   canDeletePosts?: () => boolean;
@@ -129,6 +139,7 @@ export interface SwarmViewCallbacks {
   /** the agents and models a member may be (the hub's `thread.picker` for a member's thread), for Add member's choices */
   onLoadPicker?: (thread: string) => Promise<unknown>;
   onOpenThread: (threadId: string) => void;
+  onOpenLink?: (href: string) => void;
   onLoadImage: (entryId: string, path: string) => Promise<{ url?: string; mime?: string; data?: string } | null>;
 }
 
@@ -215,6 +226,7 @@ export function parseSwarmBoard(raw: unknown): SwarmBoardData {
           mentions: strList(p.mentions),
           files: strList(p.files),
           images: strList(p.images),
+          links: Array.isArray(p.links) ? p.links as MessageLink[] : [],
           guard: Boolean(p.guard),
           held: typeof p.held === "string" ? p.held : p.held === true ? "held" : "",
           at: normMs(p.at),
@@ -329,7 +341,8 @@ export function highlightSwarmMentions(root: HTMLElement, mentions: string[], me
 }
 
 function postSignature(p: SwarmPost, claimState: string, off: boolean): string {
-  return `${p.from}|${p.thread}|${p.color}|${p.held}|${p.guard ? 1 : 0}|${p.tags.join(",")}|${p.files.join(",")}|${p.images.join(",")}|${claimState}|${p.machine}|${off ? 1 : 0}|${p.pending ? p.pendingSay : ""}|${p.text}`;
+  const links = p.links.length ? JSON.stringify(p.links) : "";
+  return `${links}|${p.from}|${p.thread}|${p.color}|${p.held}|${p.guard ? 1 : 0}|${p.tags.join(",")}|${p.files.join(",")}|${p.images.join(",")}|${claimState}|${p.machine}|${off ? 1 : 0}|${p.pending ? p.pendingSay : ""}|${p.text}`;
 }
 
 export class SwarmView {
@@ -338,6 +351,9 @@ export class SwarmView {
   private syncEl: HTMLElement;
   private addEl: HTMLElement;
   private addOpen = false;
+  private addSubmitting = false;
+  private addGen = 0;
+  private addKey = "";
   /** Add member's form as filled so far: it is drawn again when its choices arrive or one is picked */
   private addForm = { provider: "", model: "", machine: "", role: "", modelQuery: "" };
   private addAgents: PickerProviderGroup[] | null = null;
@@ -356,6 +372,8 @@ export class SwarmView {
   private cb: SwarmViewCallbacks;
 
   private roomId = "";
+  /** The rooms with a post on its way. */
+  private readonly going = new Set<string>();
   private gen = 0;
   private board: SwarmBoardData | null = null;
   private readonly deleteAsk = new DeleteAsk();
@@ -372,7 +390,7 @@ export class SwarmView {
     this.renderBoard();
   }
   private postEls = new Map<string, { sig: string; el: HTMLElement }>();
-  private postPictures = new Pictures(new ImageUrlCache(), showSmallPicture);
+  private postPictures = new Pictures(new ImageUrlCache(), showSmallPicture, pictureState);
 
   private pollTimer: number | null = null;
   private loadingGen = -1;
@@ -403,15 +421,10 @@ export class SwarmView {
       if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
       const range = sel.getRangeAt(0);
       if (!this.feedEl.contains(range.commonAncestorContainer)) return;
-      const frag = range.cloneContents();
-      for (const btn of frag.querySelectorAll(".bp-swarm-copy, .bp-swarm-del, [data-bp-no-copy]")) btn.remove();
-      const posts = frag.querySelectorAll("[data-swarm-post-id]");
-      for (let i = 1; i < posts.length; i++) {
-        posts[i].before(document.createTextNode("\n"));
-      }
-      if (e.clipboardData) {
+      const said = selectionText(range);
+      if (said !== null && e.clipboardData) {
         e.preventDefault();
-        e.clipboardData.setData("text/plain", frag.textContent ?? "");
+        e.clipboardData.setData("text/plain", said);
       }
     });
 
@@ -426,7 +439,10 @@ export class SwarmView {
     this.postBtn.setAttribute("data-testid", "swarm-post-btn");
     this.postBtn.disabled = true;
 
-    this.inputEl.addEventListener("input", () => this.updatePostButton());
+    this.inputEl.addEventListener("input", () => {
+      this.cb.drafts?.set(draftKey(this.roomId), this.inputEl.value);
+      this.updatePostButton();
+    });
     const pick = document.createElement("input");
     pick.type = "file";
     pick.multiple = true;
@@ -444,7 +460,7 @@ export class SwarmView {
     attach.addEventListener("click", () => pick.click());
     this.inputEl.addEventListener("paste", e => {
       const files = Array.from(e.clipboardData?.files ?? []);
-      if (files.some(f => f.type.startsWith("image/"))) {
+      if (files.some(f => f.type.startsWith("image/")) || (files.length && !e.clipboardData?.getData("text/plain"))) {
         e.preventDefault();
         this.addPictures(files);
       }
@@ -456,6 +472,7 @@ export class SwarmView {
     });
     this.composerEl.append(this.strip, pick, attach);
     this.inputEl.addEventListener("keydown", (e) => {
+      if (isImeEvent(e)) return;
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
         void this.submit();
@@ -483,8 +500,13 @@ export class SwarmView {
     const changed = this.roomId !== roomId;
     this.roomId = roomId;
     const g = ++this.gen;
+    // Reopening invalidates the pending picker reply too. Ask again on the new connection.
+    if (!this.addAgents) { this.addAgentsFor = ""; this.addKey = ""; }
     if (changed) {
       this.resetComposer();
+      this.inputEl.value = this.cb.drafts?.get(draftKey(roomId)) ?? "";
+      this.posting = this.inputEl.disabled = this.going.has(roomId);
+      this.updatePostButton();
       this.board = null;
       this.postEls.clear();
       this.postPictures.clear();
@@ -493,6 +515,10 @@ export class SwarmView {
       this.membersEl.replaceChildren();
       this.syncEl.classList.add("bp-hidden");
       this.addOpen = false;
+      this.addSubmitting = false;
+      this.addGen++;
+      this.addKey = "";
+      this.addEl.replaceChildren();
       this.addEl.classList.add("bp-hidden");
       this.follow.reset();
     }
@@ -508,6 +534,9 @@ export class SwarmView {
   public hide(): void {
     this.follow.disconnect();
     this.gen++;
+    this.addGen++;
+    this.addSubmitting = false;
+    this.addKey = "";
     this.roomId = "";
     this.resetComposer();
     this.stopPoll();
@@ -537,21 +566,50 @@ export class SwarmView {
     }
   }
 
-  private startPoll(g: number): void {
-    this.stopPoll();
-    if (!this.roomId || (this.board && swarmEnded(this.board.room.state))) return;
+  private pollGen = -1;
+  private onVisibility = (): void => {
+    if (this.pollGen !== this.gen || !this.roomId || (this.board && swarmEnded(this.board.room.state))) {
+      this.stopPoll();
+      return;
+    }
+    if (typeof document !== "undefined" && document.hidden) {
+      this.clearPollTimer();
+    } else {
+      void this.refresh(true, this.pollGen);
+      this.armPollTimer(this.pollGen);
+    }
+  };
+
+  private armPollTimer(g: number): void {
+    this.clearPollTimer();
+    if (typeof document !== "undefined" && document.hidden) return;
     this.pollTimer = window.setInterval(() => {
       if (g !== this.gen || !this.roomId) { this.stopPoll(); return; }
       if (this.board && swarmEnded(this.board.room.state)) { this.stopPoll(); return; }
+      if (typeof document !== "undefined" && document.hidden) { this.clearPollTimer(); return; }
       void this.refresh(true, g);
     }, 2500);
   }
 
-  private stopPoll(): void {
+  private clearPollTimer(): void {
     if (this.pollTimer !== null) {
       window.clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
+  }
+
+  private startPoll(g: number): void {
+    this.stopPoll();
+    if (!this.roomId || (this.board && swarmEnded(this.board.room.state))) return;
+    this.pollGen = g;
+    if (typeof document !== "undefined") document.addEventListener?.("visibilitychange", this.onVisibility);
+    this.armPollTimer(g);
+  }
+
+  private stopPoll(): void {
+    this.clearPollTimer();
+    this.pollGen = -1;
+    if (typeof document !== "undefined") document.removeEventListener?.("visibilitychange", this.onVisibility);
   }
 
   private setError(msg: string): void {
@@ -612,21 +670,25 @@ export class SwarmView {
   }
 
   private async submit(): Promise<void> {
-    const text = this.inputEl.value.trim();
+    const text = this.inputEl.value.trim() && this.inputEl.value;
     this.updatePostButton();
     if (this.postBtn.disabled || !this.roomId) return;
     const id = this.roomId;
     const pictures = this.pictures;
     this.posting = this.inputEl.disabled = true;
     this.updatePostButton();
+    this.going.add(id);
     try {
       await this.cb.onPost(id, text, pictures.map(({ name, mime, data }) => ({ name, mime, data })));
-      if (pictures !== this.pictures) return;
+      this.going.delete(id);
+      if (this.cb.drafts?.get(draftKey(id)).trim() === text.trim()) this.cb.drafts.clear(draftKey(id));
+      if (this.roomId !== id) return;
       this.resetComposer();
       this.follow.end();
       await this.refresh(true, this.gen);
     } catch (e) {
-      if (pictures !== this.pictures) return;
+      this.going.delete(id);
+      if (this.roomId !== id) return;
       this.posting = this.inputEl.disabled = false;
       this.updatePostButton();
       this.setError(e instanceof Error ? e.message : "Failed to post.");
@@ -682,7 +744,10 @@ export class SwarmView {
       this.addOpen = false;
     }
     this.barEl.appendChild(acts);
-    this.renderAdd();
+    const wantAddKey = !this.addOpen
+      ? ""
+      : `${b.room.id}|${this.addAgentsFor === b.room.id ? (this.addAgents?.length ?? -1) : -2}|${JSON.stringify(b.room.places)}`;
+    if (wantAddKey !== this.addKey) this.renderAdd();
 
     // A swarm across machines: where it runs and how each machine answers, then what is wrong or was just put right (the hub's words)
     const sync = b.room.sync;
@@ -727,6 +792,7 @@ export class SwarmView {
           const rm = el("button", "bp-swarm-chip-rm", "×");
           rm.type = "button";
           rm.title = t("gpui.swarm.remove", "Remove");
+          rm.setAttribute("aria-label", rm.title);
           rm.addEventListener("click", (e) => {
             e.stopPropagation();
             void this.cb.onAct(b.room.id, "remove", m.thread).then(() => this.refresh(false, this.gen)).catch(() => {});
@@ -801,7 +867,8 @@ export class SwarmView {
     const b = this.board;
     this.addEl.classList.toggle("bp-hidden", !this.addOpen || !b);
     this.addEl.replaceChildren();
-    if (!this.addOpen || !b) return;
+    if (!this.addOpen || !b) { this.addKey = ""; return; }
+    this.addKey = `${b.room.id}|${this.addAgentsFor === b.room.id ? (this.addAgents?.length ?? -1) : -2}|${JSON.stringify(b.room.places)}`;
     const f = this.addForm;
     const like = b.members.find((m) => m.provider);
     if (!f.provider) { f.provider = like?.provider ?? "claude"; f.model = ""; }
@@ -890,15 +957,26 @@ export class SwarmView {
     cancel.addEventListener("click", () => { this.addOpen = false; this.addForm = { provider: "", model: "", machine: "", role: "", modelQuery: "" }; this.renderAdd(); });
     const go = el("button", "primary", trs("Add"));
     go.type = "button";
+    go.disabled = this.addSubmitting;
     go.setAttribute("data-testid", "swarm-add-go");
     go.addEventListener("click", () => {
+      if (this.addSubmitting) return;
+      const addGen = this.addGen;
+      const room = b.room.id;
+      this.addSubmitting = true;
       go.disabled = true;
-      void this.cb.onAdd?.(b.room.id, { provider: f.provider, model: f.model, role: role.value.trim(), machine: f.machine }).then(() => {
+      void this.cb.onAdd?.(room, { provider: f.provider, model: f.model, role: role.value.trim(), machine: f.machine }).then(() => {
+        if (addGen !== this.addGen || this.roomId !== room) return;
+        this.addSubmitting = false;
         this.addOpen = false;
         this.addForm = { provider: "", model: "", machine: "", role: "", modelQuery: "" };
         this.setError("");
         return this.refresh(false, this.gen);
       }).catch((e) => {
+        if (addGen !== this.addGen || this.roomId !== room) return;
+        this.addSubmitting = false;
+        const curGo = this.addEl.querySelector<HTMLButtonElement>('[data-testid="swarm-add-go"]');
+        if (curGo) curGo.disabled = false;
         go.disabled = false;
         this.setError(e instanceof Error ? e.message : "Could not add the member.");
       });
@@ -932,7 +1010,7 @@ export class SwarmView {
     copyBtn.type = "button";
     copyBtn.setAttribute("data-bp-no-copy", "1");
     copyBtn.addEventListener("click", () => {
-      navigator.clipboard?.writeText(p.text).then(() => {
+      copyText(p.text).then(() => {
         copyBtn.textContent = "✓";
         window.setTimeout(() => { copyBtn.textContent = t("common.copy", "Copy"); }, 1200);
       }).catch(() => {});
@@ -982,7 +1060,7 @@ export class SwarmView {
     }
 
     const body = el("div", "bp-swarm-post-body bp-msg-md");
-    body.appendChild(renderMarkdown(p.text, { allowRelativePaths: Boolean(this.board?.room?.project) }));
+    body.appendChild(renderMarkdown(p.text, { links: p.links, onOpenLink: this.cb.onOpenLink, allowRelativePaths: Boolean(this.board?.room?.project) }));
     highlightSwarmMentions(body, p.mentions, memberMap);
 
     let imgsEl: HTMLElement | null = null;

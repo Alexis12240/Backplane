@@ -8,6 +8,38 @@ func check(_ ok: Bool, _ name: String, _ got: Any) { if ok { passed += 1 } else 
 func frame(_ s: String) -> [String: Any] { (try! JSONSerialization.jsonObject(with: Data(s.utf8))) as! [String: Any] }
 func text(_ d: Data?) -> String { d.map { String(decoding: $0, as: UTF8.self) } ?? "nil" }
 
+let clipA = URL(fileURLWithPath: "/a.mov"), clipB = URL(fileURLWithPath: "/b.mov")
+var removedClips: [URL] = []
+do {
+    _ = try await BoxDraft.uploadVideos([clipA, clipB]) { clip in
+        if clip == clipB { throw CocoaError(.fileWriteOutOfSpace) }
+        return clip
+    } remove: { removedClips.append($0) }
+    check(false, "expected second upload to fail", "")
+} catch { check(removedClips.isEmpty, "failed batch keeps both movies", removedClips) }
+let retriedClips = await BoxDraft.uploadVideos([clipA], upload: { $0 }, remove: { removedClips.append($0) })
+check(retriedClips == [clipA] && removedClips == [clipA], "successful retry releases its movie", removedClips)
+
+var offlineQueue = Outbox()
+offlineQueue.push(thread: "a", text: "first", clientId: "one")
+check(offlineQueue.rows("a", going: ["one"]).isEmpty && offlineQueue.takeUnsent("one", thread: "a", going: ["one"]) == nil, "a stale press cannot edit a replay in flight", "")
+check(offlineQueue.takeUnsent("one", thread: "b", going: []) == nil, "cannot edit another thread", "")
+check(offlineQueue.takeUnsent("one", thread: "a", going: [])?.text == "first", "editable again after disconnect", "")
+
+// sendOlder owns A while the reconnect flush can still send B and C.
+var reconnect = Outbox()
+for id in ["A", "B", "C"] { reconnect.push(thread: id, text: "send " + id, clientId: id) }
+let inFlightTexts: Set<String> = ["A"]
+for id in ["B", "C"] {
+    let next = reconnect.next(behind: [], going: inFlightTexts)
+    check(next?.thread == id, "flush passes A to send " + id, next?.thread ?? "none")
+    if let next { reconnect.sent(next.clientId) }
+}
+check(reconnect.next(behind: [], going: inFlightTexts) == nil, "no duplicate submission of A", "")
+check(reconnect.next(behind: [])?.clientId == "A", "a later flush can retry A if sendOlder lost the line", "")
+reconnect.sent("A")
+check(reconnect.isEmpty, "sendOlder acknowledgement removes A", "")
+
 // the crash itself: a thread's work ended, the hub pushed subs: null
 let ended = frame(#"{"t":"d","k":"work","thread":"t1","subs":null}"#)
 check(WireJSON.decode(ended["subs"], as: DWork.self) == nil, "work ended: subs null is no work", "")
@@ -214,6 +246,44 @@ check(timed?.line() == DPresenceArg.vars(timed?.args ?? [])["at"].map { "Seen by
 let brokenConflict = WireJSON.decode(frame(#"{"key":"Stencil","label_key":"memory.conflict.prompt","args":[],"versions":[],"allowed_actions":[]}"#), as: DMemoryConflict.self)
 check(brokenConflict?.visible == false, "incomplete conflict is hidden", "")
 check(WireJSON.decode(frame(#"{"uid":"u","conflicts":[]}"#), as: DMemoryConflicts.self)?.conflicts.isEmpty == true, "resolve reply clears card", "")
+
+// Missing optional fields in sparse sidebar rows use the same defaults as null and the wrong type.
+struct SparseRow: Decodable {
+    let title: String, count: Int, open: Bool
+    enum Keys: CodingKey { case title, count, open }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        title = c.str(.title); count = c.int(.count); open = c.bool(.open)
+    }
+}
+for raw in ["{}", #"{"title":null,"count":null,"open":null}"#, #"{"title":[],"count":true,"open":"yes"}"#] {
+    let row = WireJSON.decode(frame(raw), as: SparseRow.self)
+    check(row?.title == "" && row?.count == 0 && row?.open == false, "sparse row defaults", raw)
+}
+let filled = WireJSON.decode(frame(#"{"title":"Board","count":4.5,"open":true}"#), as: SparseRow.self)
+check(filled?.title == "Board" && filled?.count == 4 && filled?.open == true, "filled row and fractional count", "")
+
+let launchedEntry = WireJSON.decode(frame(#"{"id":"say1","kind":"assistant","text":"On it","at":1700000000000,"launched":[{"threadId":"t1","title":"Fix rail","projectName":"Board","label":"%Board · Fix rail","url":"backplane://thread/t1"},{"threadId":"t1","title":"Dup"},{"threadId":"L1~t2","title":"Remote build","projectName":"Core","machine":"bench"},{"threadId":""}]}"#), as: DEntry.self)
+check(launchedEntry?.launched.count == 2, "entry decodes and deduplicates launched threads", String(describing: launchedEntry?.launched))
+check(launchedEntry?.launched.first?.displayLabel == "%Board · Fix rail", "launched pill keeps hub label", launchedEntry?.launched.first?.displayLabel ?? "")
+check(launchedEntry?.launched.first?.openUrl == "backplane://thread/t1", "launched pill keeps hub url", launchedEntry?.launched.first?.openUrl ?? "")
+check(launchedEntry?.launched.last?.displayLabel == "%Core · Remote build · ~bench", "launched pill formats fallback label with machine", launchedEntry?.launched.last?.displayLabel ?? "")
+check(launchedEntry?.launched.last?.openUrl == "backplane://thread/L1~t2", "launched pill falls back to backplane thread url", launchedEntry?.launched.last?.openUrl ?? "")
+
+// A new thread: what was not picked is not sent, and is then the hub's default, as on the desktop; the screen shows the level the hub says.
+check(DNewThreadChoice().sent.isEmpty, "nothing picked, nothing sent", "\(DNewThreadChoice().sent)")
+var picks = DNewThreadChoice(); picks.set("provider", "claude"); picks.set("runtime", "approval-required")
+check(picks.sent as? [String: String] == ["provider": "claude", "model": "", "runtime": "approval-required"], "a pick is sent, the default model too", "\(picks.sent)")
+let levels = WireJSON.decode(frame(#"{"chip":"claude / opus / auto","sections":[{"title":"Permissions","action":"runtime","choices":[{"label":"Approval required","value":"approval-required","on":false},{"label":"Full access","value":"full-access","on":true}]}]}"#), as: DPicker.self)
+check(levels?.approval == "Full access", "the approval level the hub says", levels?.approval ?? "")
+check(WireJSON.decode(frame(#"{"chip":"x","sections":[]}"#), as: DPicker.self)?.approval == "", "a hub that lists none", "")
+
+// A bot's own threads (docs/BOT-THREADS.md): its rows, the few that show, and what its folded line counts. A hub without them sends no `work`.
+let owner = WireJSON.decode(frame(#"{"id":"b1","name":"Bub","thread":"t1","work":{"rows":[{"id":"w1","title":"One"},{"id":"w2","title":"Two"},{"id":"w3","title":"Three"}],"few":2,"more":1,"key":"bot:b1","folded":true,"running":1,"needs":0,"failed":1}}"#), as: DBot.self)
+check(owner?.work?.rows.map(\.title) == ["One", "Two", "Three"] && owner?.work?.folded == true, "a bot's own rows decode", "")
+check(owner?.work?.shown(all: false).map(\.id) == ["w1", "w2"] && owner?.work?.shown(all: true).count == 3, "few rows show until more is pressed", "")
+check(owner?.work?.running == 1 && owner?.work?.needs == 0 && owner?.work?.failed == 1, "what a folded bot says", "")
+check(WireJSON.decode(frame(#"{"id":"b2","name":"Ada","thread":"t2"}"#), as: DBot.self).map { $0.work == nil } == true, "a bot with no threads of its own", "")
 
 print("wire-json: \(passed) passed, \(failed) failed")
 exit(failed == 0 ? 0 : 1)

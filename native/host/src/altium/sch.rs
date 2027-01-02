@@ -31,17 +31,18 @@ pub struct Part { pub refdes: String, pub value: String, pub footprint: String, 
 
 /// The sheet's records (index 0 is the sheet record) and the `Additional` stream's; None when the bytes are no schematic.
 struct Recs { main: Vec<Props>, more: Vec<Props> }
-fn text_records(b: &[u8]) -> Vec<Props> {
+fn text_records(records: Vec<SchRec>) -> Vec<Props> {
     // the first record is the header; a binary record keeps its place as an empty one, so indices stay right
-    sch_records(b).into_iter().skip(1).map(|r| match r { SchRec::Text(p) => p, SchRec::Bin(_) => Props::default() }).collect()
+    records.into_iter().skip(1).map(|r| match r { SchRec::Text(p) => p, SchRec::Bin(_) => Props::default() }).collect()
 }
-fn load(bytes: &[u8]) -> Option<Recs> {
+fn load(bytes: &[u8]) -> Option<Recs> { load_with(bytes, sch_records) }
+fn load_with(bytes: &[u8], mut parse: impl FnMut(&[u8]) -> Vec<SchRec>) -> Option<Recs> {
     let mut d = Doc::open(bytes.to_vec())?;
     let fh = d.stream("FileHeader")?;
-    let head = sch_records(&fh);
+    let head = parse(&fh);
     match head.first() { Some(SchRec::Text(p)) if p.get("HEADER").contains("Schematic") => {} _ => return None }
-    let mut main = text_records(&fh);
-    let mut more = d.stream("Additional").map(|b| text_records(&b)).unwrap_or_default();
+    let mut main = text_records(head);
+    let mut more = d.stream("Additional").map(|b| text_records(parse(&b))).unwrap_or_default();
     // the 8-bit strings in the sheet's code page (GBK from a Chinese Windows), decided over both streams
     let cp = super::code_page(main.iter().chain(more.iter()));
     super::recode(&mut main, cp);
@@ -220,9 +221,20 @@ impl Sheet {
     fn at(&self, pr: &Props, k: &str) -> Pt { self.pt(val(pr, &format!("{k}.X")), val(pr, &format!("{k}.Y"))) }
     fn loc(&self, pr: &Props) -> Pt { self.at(pr, "LOCATION") }
     fn pts(&self, pr: &Props) -> Vec<Pt> {
-        let n = pr.int("LOCATIONCOUNT").clamp(0, 100000);
+        // A missing axis defaults to zero. Don't invent a long tail of origin
+        // points for a truncated record (connectivity compares them pairwise).
+        let count = |key: &str, prefix: &str, offset: i64| {
+            let declared = pr.int(key).clamp(0, 100000);
+            if declared <= pr.0.len() as i64 { return declared }
+            let last = pr.0.keys().filter_map(|k| {
+                let k = k.strip_prefix(prefix)?.strip_prefix(['X', 'Y'])?;
+                k.trim_end_matches("_FRAC").parse::<u32>().ok()
+            }).max().unwrap_or(0);
+            declared.min(pr.0.len() as i64).min((i64::from(last) - offset).max(0))
+        };
+        let n = count("LOCATIONCOUNT", "", 0);
         let mut v: Vec<Pt> = (1..=n).map(|i| self.pt(val(pr, &format!("X{i}")), val(pr, &format!("Y{i}")))).collect();
-        let e = pr.int("EXTRALOCATIONCOUNT").clamp(0, 100000);
+        let e = count("EXTRALOCATIONCOUNT", "E", n);
         v.extend((n + 1..=n + e).map(|i| self.pt(val(pr, &format!("EX{i}")), val(pr, &format!("EY{i}")))));
         v
     }
@@ -264,7 +276,7 @@ impl Ctx {
         let modified = std::fs::metadata(path).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
         let (project, project_file, channels) = match super::prj::find_for(path) {
             Some(prj) => {
-                let text = std::fs::read(&prj).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+                let text = crate::plat::read_file(&prj).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
                 let chs = super::prj::placements(&prj, path);
                 (super::prj::parameters(&text), prj.rsplit(['/', '\\']).next().unwrap_or("").to_string(), if chs.len() > 1 { chs } else { vec![] })
             }
@@ -622,9 +634,13 @@ fn graphic(o: &mut Out, sh: &Sheet, r: &Props, key: &str, sig: u32, place: u32, 
         12 | 11 | 9 => {
             let rx = val(r, "RADIUS") * U;
             let ry = if rec(r) == 11 { val(r, "SECONDARYRADIUS") * U } else { rx };
-            let (a0, mut a1) = (r.num("STARTANGLE") as f32, r.num("ENDANGLE") as f32);
-            let full = (a1 - a0).abs() < 1e-3 || ((a1 - a0).abs() - 360.0).abs() < 1e-3;
-            if full { a1 = a0 + 360.0 } else { while a1 <= a0 { a1 += 360.0 } }
+            // Reduce before narrowing. At large magnitudes adding 360 to an f32 can make no progress.
+            let (start, end) = (r.num("STARTANGLE"), r.num("ENDANGLE"));
+            if !start.is_finite() || !end.is_finite() { return }
+            let (a0, a1) = ((start % 360.0) as f32, (end % 360.0) as f32);
+            let sweep = (a1 - a0).rem_euclid(360.0);
+            let full = sweep < 1e-3 || (360.0 - sweep) < 1e-3;
+            let a1 = if full { a0 + 360.0 } else { a0 + sweep };
             if full && rec(r) == 12 { o.push(key.to_string(), sig, ll, Prim::Circ { c, r: rx, w, fill: false }, info); return }
             let steps = (((a1 - a0) / 7.5).ceil() as usize).clamp(4, 96);
             // the angles are the ellipse's own; Y up on the sheet is Y down here
@@ -1130,6 +1146,29 @@ pub fn nets(bytes: &[u8]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test] fn arc_wraps_large_angles_in_one_turn() {
+        let draw = |start| {
+            let r = Props::parse(format!("|RECORD=12|RADIUS=10|STARTANGLE={start}|ENDANGLE=90").as_bytes());
+            let mut out = Out { items: vec![], keys: HashSet::new() };
+            graphic(&mut out, &Sheet::of(&r), &r, "arc", 1, 1, &Arc::from(""), None);
+            out.items.remove(0).prim
+        };
+        assert_eq!(draw(10_000_000_000i64), draw(10_000_000_000i64 % 360));
+        assert!(matches!(draw(350), Prim::Line { ps, .. } if ps.len() == 15));
+        assert!(matches!(draw(-10), Prim::Line { ps, .. } if ps.len() == 15));
+        let r = Props::parse(b"|RECORD=12|RADIUS=10|STARTANGLE=-359.9999999|ENDANGLE=359.9999999");
+        let mut out = Out { items: vec![], keys: HashSet::new() };
+        graphic(&mut out, &Sheet::of(&r), &r, "arc", 1, 1, &Arc::from(""), None);
+        assert!(matches!(out.items[0].prim, Prim::Circ { .. }));
+    }
+    #[test] fn wire_ignores_inflated_point_counts() {
+        let s = Sheet::of(&Props::default());
+        let p = Props::parse(b"|LOCATIONCOUNT=4294967295|X1=0|Y1=0|X2=50|Y2=0");
+        assert_eq!(s.pts(&p).len(), 2);
+        let p = Props::parse(b"|LOCATIONCOUNT=2|X1=1|Y2=2|EXTRALOCATIONCOUNT=1|EX3=9");
+        assert_eq!(s.pts(&p).len(), 3);
+    }
     use std::io::Write;
 
     /// A .SchDoc made of these records (each "|KEY=V|..."), after the header.
@@ -1172,6 +1211,19 @@ mod tests {
             "|RECORD=29|LOCATION.X=50|LOCATION.Y=480",                                                                                             // 19
         ])
     }
+    #[test] fn the_header_and_sheet_share_one_decode() {
+        let mut decoded = vec![];
+        let sheet = load_with(&sample(), |bytes| {
+            let records = sch_records(bytes);
+            decoded.push(records.len());
+            records
+        }).unwrap();
+        assert_eq!(decoded, [21]); // FileHeader includes the header and 20 records, no Additional stream
+        assert_eq!(sheet.main.len(), 20);
+        assert_eq!(sheet.main[5].get("TEXT"), "R1");
+        assert_eq!(sheet.main[5].get("OWNERINDEX"), "1");
+    }
+
     fn find<'a>(its: &'a [Item], key: &str) -> &'a Item { its.iter().find(|i| i.key == key).unwrap_or_else(|| panic!("no {key}")) }
 
     /// A sheet as Altium on a Chinese Windows writes it (issue #1380): a part whose description and comment are GBK with no

@@ -35,7 +35,7 @@ pub struct Local {
     pub theme: String, pub viewer_bg: String, pub viewer_bg_rgb: u32,
     /// The custom colour as the sliders hold it: hue (0 to 359), saturation and brightness (0 to 100). A grey keeps the hue it came from.
     pub viewer_bg_hsv: [u32; 3],
-    pub solid_renderer: String, pub text_pct: u32, pub font: String, pub sidebar_px: u32, pub viewer_px: u32, pub sidebar_open: bool,
+    pub solid_renderer: String, /** who draws a board on the 3D page: "sexyrendr", or "regular" once the person chose it (viewers/studio.rs) */ pub board_3d: String, pub text_pct: u32, pub font: String, pub sidebar_px: u32, pub viewer_px: u32, pub sidebar_open: bool,
     /// The card Auto found quicker for SexyRendr on this device ("dedicated" or "integrated"; "": not weighed, the fastest by its kind).
     pub studio_card: String,
     /// The Diff page in one column or two ("split"): this device's choice, kept across restarts ("": not chosen, the hub's).
@@ -59,9 +59,11 @@ pub struct Local {
     /// The viewer in a window of its own (screens/detach.rs): whether it was out when the app last closed (it opens out again), and where that
     /// window was (x, y, width, height in logical px, and 1 when maximized; empty: never placed), kept across docking and restarts.
     pub viewer_detached: bool, pub viewer_window: Vec<f32>,
+    /// Where the schematic's and the board's own windows were, by kind, in the same form.
+    pub editor_windows: std::collections::BTreeMap<String, Vec<f32>>,
 }
 impl Default for Local {
-    fn default() -> Self { Local { studio_card: String::new(), diff_mode: String::new(), mech_shelf: Default::default(), lang: "auto".into(), theme: "hub".into(), viewer_bg: "auto".into(), viewer_bg_rgb: VIEWER_BG_SWATCHES[0].1, viewer_bg_hsv: hsv_of(VIEWER_BG_SWATCHES[0].1, 0), solid_renderer: "auto".into(), text_pct: 100, font: FONTS[0].0.into(), sidebar_px: 264, viewer_px: 0, sidebar_open: true, editor: String::new(), notifications: true, default_view: "last".into(), favs: vec![], shortcuts: BTreeMap::new(), split_hide: String::new(), split_main: 0., split_side: 0., streamer: false, streamer_share: true, streamer_apps: false, kicad_update_later: String::new(), app_channel: String::new(), side_tab: String::new(), viewer_detached: false, viewer_window: Vec::new() } }
+    fn default() -> Self { Local { studio_card: String::new(), diff_mode: String::new(), mech_shelf: Default::default(), lang: "auto".into(), theme: "hub".into(), viewer_bg: "auto".into(), viewer_bg_rgb: VIEWER_BG_SWATCHES[0].1, viewer_bg_hsv: hsv_of(VIEWER_BG_SWATCHES[0].1, 0), solid_renderer: "auto".into(), board_3d: "sexyrendr".into(), text_pct: 100, font: FONTS[0].0.into(), sidebar_px: 264, viewer_px: 0, sidebar_open: true, editor: String::new(), notifications: true, default_view: "last".into(), favs: vec![], shortcuts: BTreeMap::new(), split_hide: String::new(), split_main: 0., split_side: 0., streamer: false, streamer_share: true, streamer_apps: false, kicad_update_later: String::new(), app_channel: String::new(), side_tab: String::new(), viewer_detached: false, viewer_window: Vec::new(), editor_windows: Default::default() } }
 }
 
 pub fn path() -> Option<PathBuf> {
@@ -87,10 +89,26 @@ fn step(v: u32, dir: i32, (lo, hi, by): (u32, u32, u32)) -> u32 { (if dir < 0 { 
 /// `v` at the nearest stop of a range (`lo` + a whole number of steps), within it.
 pub fn snap(v: u32, (lo, hi, by): (u32, u32, u32)) -> u32 { (lo + (v.clamp(lo, hi) - lo + by / 2) / by * by).min(hi) }
 
+type Fields = serde_json::Map<String, serde_json::Value>;
+fn fields(l: &Local) -> Fields { serde_json::to_value(l).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default() }
+/// The settings as this window last had them in step with each file: what differs from them now, it changed.
+fn known() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, Fields>> {
+    static KNOWN: std::sync::Mutex<BTreeMap<PathBuf, Fields>> = std::sync::Mutex::new(BTreeMap::new());
+    KNOWN.lock().unwrap_or_else(|e| e.into_inner())
+}
+/// The file's fields as they are; one that is no `Local` is as damaged here as it is for `read`.
+#[derive(Default)]
+struct File(Fields);
+impl<'de> Deserialize<'de> for File {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let f = Fields::deserialize(d)?; Local::deserialize(serde_json::Value::Object(f.clone())).map_err(serde::de::Error::custom)?; Ok(File(f))
+    }
+}
+
 impl Local {
     /// Read from `path`; a missing or damaged file is the defaults, and values out of range are brought into range.
     pub fn read(path: &std::path::Path) -> Local {
-        let mut l: Local = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut l: Local = crate::keepfile::read(path, u64::MAX);
         l.text_pct = l.text_pct.clamp(TEXT_PCT.0, TEXT_PCT.1); l.sidebar_px = l.sidebar_px.clamp(SIDEBAR_PX.0, SIDEBAR_PX.1);
         if l.viewer_px != 0 { l.viewer_px = l.viewer_px.clamp(VIEWER_PX.0, VIEWER_PX.1); }
         if !crate::i18n::CHOICES.iter().any(|(k, _)| *k == l.lang) { l.lang = "auto".into() }
@@ -100,6 +118,7 @@ impl Local {
         l.viewer_bg_rgb &= 0xff_ffff;
         if rgb_of(l.viewer_bg_hsv) != l.viewer_bg_rgb { l.viewer_bg_hsv = hsv_of(l.viewer_bg_rgb, l.viewer_bg_hsv[0] % 360); }
         if !SOLID_RENDERERS.iter().any(|(k, _)| *k == l.solid_renderer) { l.solid_renderer = "auto".into() }
+        if l.board_3d != "regular" { l.board_3d = "sexyrendr".into() }
         if !VIEWS.iter().any(|(k, _)| *k == l.default_view) { l.default_view = "last".into() }
         if l.font.is_empty() { l.font = FONTS[0].0.into() }
         for r in [&mut l.split_main, &mut l.split_side] { if !(r.is_finite() && *r > 0. && *r < 1.) { *r = 0. } }
@@ -108,15 +127,26 @@ impl Local {
         l
     }
     /// What the app starts with; the language, 3D renderer, and desktop notifications toggle in force are set from it here, once.
-    pub fn load() -> Local { let l = path().map(|p| Local::read(&p)).unwrap_or_default(); crate::i18n::set_choice(&l.lang); crate::viewers::solid::set_renderer_choice(&l.solid_renderer); #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))] crate::viewers::gpuuse::settled(&l.studio_card); crate::screens::desk::set_enabled(l.notifications); l }
-    /// Written beside and renamed; a failure is said once on stderr and changes nothing else.
-    pub fn save(&self) { self.try_save(); }
-    pub fn try_save(&self) -> bool { path().is_some_and(|p| self.save_to(&p)) }
+    pub fn load() -> Local { let l = path().map(|p| { let l = Local::read(&p); known().entry(p).or_insert_with(|| fields(&l)); l }).unwrap_or_default(); crate::i18n::set_choice(&l.lang); crate::viewers::solid::set_renderer_choice(&l.solid_renderer); #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))] crate::viewers::gpuuse::settled(&l.studio_card); crate::screens::desk::set_enabled(l.notifications); l }
+    /// Written soon, off the window's thread (screens/small_files.rs); a failure is said once on stderr and changes nothing else.
+    pub fn save(&self) { if let Some(p) = path() { self.save_soon(p); } }
+    fn save_soon(&self, p: PathBuf) { let l = self.clone(); crate::screens::small_files::soon(&p.clone(), move || l.save_to(&p)); }
+    /// In the file when it returns true: for what reads it there next.
+    pub fn try_save(&self) -> bool { path().is_some_and(|p| self.save_now(p)) }
+    fn save_now(&self, p: PathBuf) -> bool { let l = self.clone(); crate::screens::small_files::now(&p.clone(), move || l.save_to(&p)) }
+    /// Written beside and renamed: the fields this window changed, on what the file has now, so when two windows are open neither puts the other's back.
     pub fn save_to(&self, p: &std::path::Path) -> bool {
+        #[cfg(test)] crate::screens::small_files::count();
         let r = (|| -> std::io::Result<()> {
             if let Some(d) = p.parent() { std::fs::create_dir_all(d)?; }
-            let tmp = p.with_extension(format!("tmp{}", std::process::id()));
-            std::fs::write(&tmp, serde_json::to_vec_pretty(self).map_err(std::io::Error::from)?)?; std::fs::rename(&tmp, p)
+            let _lock = crate::keepfile::locked(p);
+            let (mine, File(mut all)) = (fields(self), crate::keepfile::read(p, u64::MAX));
+            if !crate::keepfile::may_write(p) { return Err(std::io::ErrorKind::PermissionDenied.into()) }
+            let mut known = known(); let had = known.get(p).filter(|_| !all.is_empty());
+            for (k, v) in &mine { if had.is_none_or(|h| h.get(k) != Some(v)) { all.insert(k.clone(), v.clone()); } }
+            let tmp = crate::keepfile::temp(p);
+            std::fs::write(&tmp, serde_json::to_vec_pretty(&all).map_err(std::io::Error::from)?)?; std::fs::rename(&tmp, p)?;
+            known.insert(p.into(), mine); Ok(())
         })();
         if let Err(e) = r { eprintln!("local settings not saved: {e}"); return false; }
         true
@@ -225,9 +255,36 @@ mod tests {
             assert_eq!(Local::read(&file), settings);
         }
     }
+    #[test] fn a_board_is_drawn_by_the_regular_3d_view_until_the_person_chooses() {
+        let dir = tempfile::tempdir().unwrap(); let file = dir.path().join("local.json");
+        assert_eq!(Local::default().board_3d, "sexyrendr"); assert_eq!(Local::read(&file).board_3d, "sexyrendr");
+        let l = Local { board_3d: "regular".into(), ..Default::default() }; assert!(l.save_to(&file)); assert_eq!(Local::read(&file).board_3d, "regular");
+        std::fs::write(&file, r#"{"board_3d":"other"}"#).unwrap(); assert_eq!(Local::read(&file).board_3d, "sexyrendr");
+    }
+    #[test] fn the_window_writes_no_file_itself_and_the_last_change_is_kept() {
+        use crate::screens::small_files::{flush, HERE};
+        let p = tmp("soon"); let mut l = Local::default();
+        for px in [200, 300, 400] { l.sidebar_px = px; l.save_soon(p.to_path_buf()); }
+        flush(); assert_eq!(Local::read(&p).sidebar_px, 400);
+        l.streamer = true; assert!(l.save_now(p.to_path_buf())); assert!(Local::read(&p).streamer, "there at once");
+        assert_eq!(HERE.with(|n| n.get()), 0);
+    }
     #[test] fn defaults_are_a_working_client_and_a_damaged_file_is_the_defaults() {
         let p = tmp("dmg"); std::fs::write(&p, b"{ not json").unwrap(); assert_eq!(Local::read(&p), Local::default());
         assert_eq!(Local::read(&tmp("none")), Local::default());
+    }
+    #[test] fn two_windows_keep_each_others_settings_and_a_damaged_file_is_kept() {
+        let d = crate::tmp::dir("local-two"); let p = d.join("local.json");
+        let mut a = Local::default(); a.sidebar_px = 300; assert!(a.save_to(&p));
+        // the other window (another process, so not in `known`) changes the theme and a shortcut; this one still has the old ones
+        let mut b = Local::read(&p); b.theme = "light".into(); b.shortcuts.insert("sidebar".into(), "alt-s".into()); std::fs::write(&p, serde_json::to_vec(&b).unwrap()).unwrap();
+        a.sidebar_px = 324; assert!(a.save_to(&p));
+        let now = Local::read(&p); assert_eq!((now.sidebar_px, now.theme.as_str(), now.key("sidebar").as_str()), (324, "light", "alt-s"));
+        a.theme = "dark".into(); assert!(a.save_to(&p)); assert_eq!(Local::read(&p).theme, "dark", "changed here, it is this window's");
+        for bad in ["{ not json", r#"{"text_pct":"big"}"#] {
+            std::fs::write(&p, bad).unwrap(); assert_eq!(Local::read(&p), Local::default());
+            assert!(a.save_to(&p)); assert_eq!(Local::read(&p), a, "all of it"); assert_eq!(std::fs::read_to_string(crate::keepfile::kept_as(&p)).unwrap(), bad);
+        }
     }
     #[test] fn a_change_survives_a_save_and_a_read_and_values_out_of_range_are_brought_in() {
         let p = tmp("rt");

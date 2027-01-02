@@ -641,10 +641,20 @@ struct KeptPieces<T> {
     mutating func take(_ fresh: [(String, T)], named: [String]) -> [String: T] {
         var found: [String: T] = [:]
         for h in named { found[h] = all[h] ?? offered[h] }
-        for (h, piece) in fresh {
-            if all[h] != nil { order.removeAll { $0 == h } }
-            all[h] = piece; order.append(h)
-            while order.count > most { all[order.removeFirst()] = nil }
+        guard !fresh.isEmpty else { return found }
+        // A full picture can refresh every hash. Move them to the back in one pass,
+        // keeping the last occurrence of each (both its value and its position).
+        var touched = Set<String>(), newest: [String] = []
+        for (h, piece) in fresh.reversed() where touched.insert(h).inserted {
+            all[h] = piece
+            newest.append(h)
+        }
+        order.removeAll { touched.contains($0) }
+        order.append(contentsOf: newest.reversed())
+        if order.count > most {
+            let excess = order.count - most
+            for h in order.prefix(excess) { all[h] = nil }
+            order.removeFirst(excess)
         }
         return found
     }
@@ -689,6 +699,7 @@ final class PlotStore {
     }
     func stop() -> Int {
         watching += 1; accept = []; parked = []; disk = nil; stopRecovery()
+        queue.async { [model] in model.clear() }
         return watching
     }
     func retry(_ key: String) {
@@ -700,6 +711,12 @@ final class PlotStore {
         if f.badReference {
             if recovering.insert(f.key).inserted { retry(f.key) }
         } else { recovering.remove(f.key) }
+    }
+    /// The 3D model's frame received last (on `queue`): a changed one comes as a patch of it.
+    @ObservationIgnored private let model = HeldModel()
+    /// A patch that did not fit it: the whole model is asked for, once; the one on show stays until it comes.
+    private func lost(_ key: String) {
+        if wanted(key) != false, recovering.insert(key).inserted { retry(key) }
     }
     private func stopRecovery() {
         watchWhole = nil; recovering.removeAll()
@@ -732,6 +749,7 @@ final class PlotStore {
         guard serial == watching else { return } // the answer for a viewer that was left: its plots are not this one's
         accept = Set(keys)
         let waiting = parked; parked = []
+        for key in Array(recovering) { retry(key) } // a patch lost before the answer
         for p in waiting where accept!.contains(p.key) {
             if let f = p.f { show(f) } else if let o = p.o { route(o) }
         }
@@ -824,7 +842,7 @@ final class PlotStore {
         generation += 1; watching += 1; stopRecovery(); disk = nil
         assets.reset()
         parts.reset()
-        held.clear()
+        held.clear(); queue.async { [model] in model.clear() }
         splitFrames = [:]
         splitOrder = []
         frame = nil
@@ -843,9 +861,14 @@ final class PlotStore {
         #else
         let drop = ""
         #endif
-        queue.async {
-            guard let o = Cbor.decode(d) as? [String: Any] else { return }
-            let key = o["key"] as? String ?? ""
+        queue.async { [model] in
+            guard let got = Cbor.decode(d) as? [String: Any] else { return }
+            let key = got["key"] as? String ?? ""
+            guard let whole = model.take(d, got) else {
+                DispatchQueue.main.async { MainActor.assumeIsolated { if gen == self.generation { self.lost(key) } } }
+                return
+            }
+            guard let o = whole.patched ? Cbor.decode(whole.frame) as? [String: Any] : got else { return }
             let fam = (o["fam"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? key
             // a 3D model: with its parts (2) or the board alone (3)
             let solid = key.hasPrefix("2|") || key.hasPrefix("3|") || key.hasPrefix("4|")
@@ -923,6 +946,7 @@ final class PlotStore {
     /// A model or a plot's absence, on the main thread: for the view on show, waiting for it, or dropped
     private func route(_ o: [String: Any]) {
         let key = o["key"] as? String ?? ""
+        if PlotStore.isModel(o) { recovering.remove(key) }
         switch wanted(key) { case .none: park(key, o, nil); return; case .some(false): return; default: break }
         let fam = (o["fam"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? key
         let solid = key.hasPrefix("2|") || key.hasPrefix("3|") || key.hasPrefix("4|")
@@ -1356,7 +1380,10 @@ func plotPick(_ chunks: [PlotChunk], _ q: SIMD2<Float>, _ tol: Float, _ face: [I
         for piece in c.pieces {
             let b = piece.box
             guard q.x >= b.x - tol, q.x <= b.z + tol, q.y >= b.y - tol, q.y <= b.w + tol else { continue }
-            let area = Int(min(max(b.z - b.x, 1) * max(b.w - b.y, 1) / 100, 4e9))
+            let w: Float = max(b.z - b.x, 1)
+            let h: Float = max(b.w - b.y, 1)
+            let scaled: Float = min(w * h / 100, 4e9)
+            let area = Int(scaled)
             guard area < bestArea, c.distance(piece, q.x, q.y) <= tol else { continue }
             bestArea = area
             best = (ci, piece.info)

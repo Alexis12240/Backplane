@@ -164,7 +164,7 @@ mod tests {
                 }
                 let reg = &app.screens.reg;
                 let th = &app.data["thread"];
-                let ask = asks::view(cx, reg, false, &Default::default(), &th["asks"], &app.screens.proposals, &Default::default(), None, false).unwrap();
+                let ask = asks::view(&app.screens.ask_keys, cx, reg, false, &Default::default(), &th["asks"], &app.screens.proposals, &Default::default(), None, false).unwrap();
                 let header = pane_header::pane_header(false,
                     pane_header::Identity::new("diff", &json!({"source":{"rel":th["diff"]["files"][0]["name"]}})),
                     viewer::diff_tools(cx, &th["diff"]),
@@ -172,7 +172,7 @@ mod tests {
                 let diff = viewer::diff_body(cx, reg, false, &th["diff"], Some(header));
                 let attachments = crate::screens::attach::chips(cx, false, &app.screens.attacher, &app.screens.images, th).unwrap();
                 let model = bar::fit(combo::chip(cx, false, th, self.width, ("",""), &Default::default(), false));
-                let error = crate::ui::error_notice(cx, false, &format!("Connection failed {}", th["asks"][0]["detail"]));
+                let error = crate::ui::error_notice(cx, false, &format!("Connection failed {}", th["asks"][0]["detail"]), None);
                 let notice = provider_notice::view(cx, false, &json!({"head":"No provider","text":th["asks"][0]["detail"],"button":"Accounts"}), false).unwrap();
                 let queue = crate::screens::queue::strip(cx, false, &json!({"queue":[{"msg":"queued","tag":"Queued","text":th["asks"][0]["detail"],
                     "buttons":[{"action":"q-resume","label":"Resume"},{"action":"q-edit","label":"Edit"},{"action":"q-remove","label":"Remove"}]}]}), &[]).unwrap();
@@ -336,4 +336,43 @@ mod tests {
             cx.spawn(async move |cx| cx.update(|cx| cx.quit())).detach();
         });
     }
+}
+
+/// Give each test its own GPUI application, process and empty home.
+#[cfg(test)]
+macro_rules! isolated_window {
+    ($name:ident, $body:expr) => {
+        #[core::prelude::v1::test]
+        fn $name() {
+            let home = crate::tmp::dir(stringify!($name));
+            let test = format!("{}::window", std::thread::current().name().unwrap());
+            let out = crate::screens::size_matrix::child(&test, &home).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        }
+        mod $name {
+            use super::*;
+            #[core::prelude::v1::test]
+            #[ignore = "launched in an isolated home"]
+            fn window() { crate::screens::text_bounds::run_window($body); }
+        }
+    };
+}
+#[cfg(test)]
+pub(crate) use isolated_window;
+
+#[cfg(test)]
+pub(crate) fn run_window(check: fn(&mut crate::Backplane, &mut gpui::Context<crate::Backplane>, &mut tokio::sync::mpsc::Receiver<crate::hub::Command>)) {
+    use gpui::prelude::*;
+    gpui::enable_headless_windows();
+    gpui::Application::headless().with_assets(crate::art::Assets).run(move |cx| {
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        let window = cx.open_window(Default::default(), |w, cx| cx.new(|cx| test_app(w, cx, home.join("token")))).unwrap();
+        window.update(cx, |a, _, cx| {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+            a.tx = tx;
+            check(a, cx, &mut rx);
+        }).unwrap();
+        cx.spawn(async move |cx| cx.update(|cx| cx.quit())).detach();
+    });
 }

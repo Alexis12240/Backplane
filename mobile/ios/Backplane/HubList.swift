@@ -21,6 +21,15 @@ enum HubList {
         return origin(s).map { String($0[$0.range(of: "://")!.upperBound...]) }
     }
 
+    /// Pairing changes the active hub unless the phone is still on its fallback.
+    /// Restore both stores before the new socket can flush any pending messages.
+    static func restoreAfterPairing(from old: String, to current: String, cache: () -> Void, outbox: () -> Void) {
+        guard old != current else { return }
+        cache()
+        outbox()
+    }
+
+
     /// A newly paired hub goes first; an older pairing with the same hub is replaced, every other hub is kept.
     static func adopt(_ links: [String], _ link: String, key: (String) -> String?) -> [String] { let k = key(link); return [link] + links.filter { key($0) != k } }
     /// A hub an offer added goes second: the one in use stays in use; an older pairing with it is replaced.
@@ -77,6 +86,12 @@ enum HubList {
     }
     /// How long the hub in use may not answer before the home is used instead.
     static let failoverAfter: Double = 20
+    /// A pending /hello only answers for this pair and this outage.
+    struct Probe: Equatable {
+        let main, home: String
+        let outage: Date?
+    }
+
     /// Whether to be on the home hub: main is the hub in use, home the remembered one ("" for none), down how long main has not answered.
     static func onHome(main: String, home: String, now onHome: Bool, down: Double, homeUp: Bool, mainUp: Bool) -> Bool {
         guard !home.isEmpty, home != main else { return false }

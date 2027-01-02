@@ -21,6 +21,16 @@ fn split_in(root: &Path, rel: &str, check_win: bool) -> Result<(PathBuf, String)
     let parent = fm::parent(rel);
     if parent.split('/').any(|p| p.starts_with('.')) { return Err("hidden folders are not touched".into()) }
     if check_win { fm::check_win_path(rel)?; }
+    // Win32 trims a final dot or space. Resolve these existing entries in
+    // the verbatim namespace, including the parent, keeping the root check.
+    #[cfg(windows)]
+    if !check_win && rel.split('/').any(|part| part.ends_with(['.', ' '])) {
+        let root = std::fs::canonicalize(root).map_err(|_| dir::UNAVAILABLE.to_string())?;
+        let folder = parent.split('/').filter(|v| !v.is_empty()).fold(root.clone(), |d, part| d.join(part));
+        let folder = std::fs::canonicalize(folder).map_err(|_| dir::UNAVAILABLE.to_string())?;
+        if !folder.starts_with(root) { return Err(dir::UNAVAILABLE.to_string()) }
+        return Ok((folder, name))
+    }
     let d = fm::contained(root, &parent).ok_or_else(|| dir::UNAVAILABLE.to_string())?;
     Ok((d, name))
 }
@@ -120,7 +130,7 @@ pub fn read_text(root: &Path, rel: &str, max: usize) -> Result<String, String> {
     let len = std::fs::symlink_metadata(&p).map_err(|_| "no such file".to_string())?.len();
     if len as usize > MAX_WRITE { return Err("too large to download here".into()) }
     let mut b = Vec::with_capacity((len as usize).min(max));
-    std::fs::File::open(&p).map_err(|e| e.to_string())?.take(max as u64).read_to_end(&mut b).map_err(|e| e.to_string())?;
+    crate::plat::open_file(&p).map_err(|e| e.to_string())?.take(max as u64).read_to_end(&mut b).map_err(|e| e.to_string())?;
     Ok(String::from_utf8_lossy(&b).into_owned())
 }
 
@@ -229,6 +239,27 @@ mod tests {
         for n in lens {
             let mut f = z.by_name(&format!("{n}.bin")).unwrap(); let mut got = vec![]; std::io::Read::read_to_end(&mut f, &mut got).unwrap(); // (reading to the end checks the entry's checksum)
             assert_eq!((f.crc32(), got.as_slice()), (plain(&bytes[..n]), &bytes[..n]), "{n} bytes");
+        }
+    }
+    #[test] fn delete_and_rename_leave_the_neighbour_alone() {
+        let d = tmp("exact-name");
+        // The verbatim path creates two distinct entries even on Windows.
+        let root = std::fs::canonicalize(&*d).unwrap();
+        std::fs::write(root.join("foo"), b"neighbour").unwrap();
+        for name in ["foo.", "foo "] {
+            std::fs::write(root.join(name), b"wanted").unwrap();
+            rename(&d, name, "moved").unwrap();
+            assert_eq!(std::fs::read(root.join("moved")).unwrap(), b"wanted");
+            std::fs::remove_file(root.join("moved")).unwrap();
+            std::fs::write(root.join(name), b"wanted").unwrap();
+            delete(&d, name).unwrap();
+            assert!(!root.join(name).exists());
+            assert!(delete(&d, name).is_err());
+            std::fs::create_dir(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join("child"), b"x").unwrap();
+            delete(&d, &format!("{name}/child")).unwrap();
+            std::fs::remove_dir(root.join(name)).unwrap();
+            assert_eq!(std::fs::read(root.join("foo")).unwrap(), b"neighbour");
         }
     }
     /// Windows and macOS find `case.txt` in a folder that holds `Case.txt`: it is the file being renamed, not another one.

@@ -56,6 +56,12 @@ pub fn structural(ty: &str) -> bool {
 
 /// The simulation runs agents started: "<project>|<run id>" -> the thread (kicad_call: StopSimulation is the starter's alone).
 fn sim_runs() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> { static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = std::sync::OnceLock::new(); M.get_or_init(Default::default) }
+fn edit_message(mut v: Value) -> Value {
+    let mut m = v.get_mut("message").map(Value::take).unwrap_or_default();
+    for k in ["not_saved", "format_upgrade", "kicad_load_changes"] { if v[k].is_string() { if !m.is_object() { m = json!({}) } m[k] = v[k].clone() } }
+    m
+}
+
 impl Agents {
     /// The thread works in the main checkout for design files.
     pub async fn on_main(&self, th: &str) -> bool { self.world().await.setting(&main_key(th)) == "on" }
@@ -139,10 +145,18 @@ impl Agents {
         let short = ty.rsplit('.').next().unwrap_or(""); let run_key = |id: &Value| format!("{}|{}", ipc::pro_of(&routed), id.as_str().map(String::from).unwrap_or_else(|| id.to_string()));
         if short == "StopSimulation" && sim_runs().lock().unwrap().get(&run_key(&msg["run_id"])).map(String::as_str) != Some(thread) {
             return Err("StopSimulation stops a run this thread started (its run_id, from RunSimulation): this one is not this thread's. The person stops any run in KiCad's Simulator".into()) }
+        // a library write this KiCad would save broken (every way an agent sends one comes through here)
+        let to = &routed;
+        crate::files::kicad::libguard::refused(|ty, msg| async move {
+            let v = if beside { ipc::kicad_ipc_beside(&self.hub, Some(thread), to, ty, msg).await? } else { ipc::kicad_ipc_in(&self.hub, Some(thread), to, ty, msg).await? };
+            Ok(edit_message(v))
+        }, ty, &msg).await?;
         let v = if beside { ipc::kicad_ipc_beside(&self.hub, Some(thread), &routed, ty, msg).await? } else { ipc::kicad_ipc_in(&self.hub, Some(thread), &routed, ty, msg).await? };
         if short == "RunSimulation" && !v["message"]["run_id"].is_null() { let mut m = sim_runs().lock().unwrap(); if m.len() > 512 { m.clear() } m.insert(run_key(&v["message"]["run_id"]), thread.to_string()); }
         // a saved document is committed straight to main
-        if ty.rsplit('.').next() == Some("SaveDocument") && v["not_saved"].is_null() { self.design_record_note(thread, "save", v["format_upgrade"].as_str().unwrap_or("")).await }
+        if ty.rsplit('.').next() == Some("SaveDocument") && v["not_saved"].is_null() {
+            crate::files::kicad::watch::notify_changed(&self.hub, &routed);
+            self.design_record_note(thread, "save", v["format_upgrade"].as_str().unwrap_or("")).await }
         Ok(v)
     }
     /// The MCP tool `kicad_ipc`: a short or misplaced command name is completed (`GetItems`, `kiapi.board.commands.CreateItems`), `$doc` and
@@ -191,6 +205,8 @@ impl Agents {
                 Ok(guard) => Some(guard), Err(e) => return fail(&e),
             }
         } else { None };
+        let _presence = super::mcp::activity::begin(&self.hub, thread, "kicad_ipc", a, path,
+            !short.starts_with("Get") && !short.starts_with("List")).await;
         let (ok, mut v) = self.tool_kicad_ipc_inner(thread, a, &ty).await;
         if !ok { return (ok, v) }
         // an agent's change in the person's open KiCad is saved by the hub when it lands (a commit, or an item write outside one), as
@@ -294,9 +310,7 @@ impl Agents {
                 }
                 let v = self.ag.kicad_call_on(self.thread, self.path, ty, msg, self.file.load(SeqCst)).await?;
                 if !v["person"].is_null() { *self.person.lock().unwrap() = v["person"].clone() }
-                let mut m = v["message"].clone();
-                for k in ["not_saved", "format_upgrade", "kicad_load_changes"] { if v[k].is_string() { if !m.is_object() { m = json!({}) } m[k] = v[k].clone() } }
-                Ok(m)
+                Ok(edit_message(v))
             }) }
             fn caps(&self) -> Vec<String> { self.caps.clone() }
             fn served(&self) -> Option<&'static str> { crate::files::kicad::ipc::SERVED.try_with(|s| s.borrow().last()).ok().flatten() }
@@ -378,6 +392,7 @@ impl Agents {
         } else { (requested.clone(), "/".to_string()) };
         let expanded;
         let a = if apply_plan {
+            let requested = requested.clone();
             let (root, a2, doc) = (crate::files::kicad::ipc::runtime(&self.hub).await.root, a.clone(), document.clone());
             match tokio::task::spawn_blocking(move || {
                 let libs = sch_tool::libs_for(&doc, &root);
@@ -437,13 +452,15 @@ impl Agents {
         }
         let a = &a_owned;
         // the new file (and its project file, in a folder that has none), written before KiCad is asked to open it
+        let _presence = super::mcp::activity::begin(&self.hub, thread, "kicad_edit", a, &requested,
+            creating || kedit::writes(&a["ops"])).await;
         let created: Vec<String> = if creating { match self.kicad_create(thread, path, &a["create"]).await { Ok(c) => c, Err(e) => return fail(&e) } } else { vec![] };
         let names = |c: &[String]| c.iter().map(|p| p.rsplit('/').next().unwrap_or(p).to_string()).collect::<Vec<_>>();
         if creating && no_ops {
             // new files alone: committed to main as a save is, and shown
             self.design_record_note(thread, "save", "").await;
             let mut v = json!({"created": created, "results": [], "next": "The files are new and empty: send the ops for this path without create."});
-            if a["show"].as_bool().unwrap_or(true) && self.viewer_show(thread, path, "", false, false).await.0 { v["shown"] = json!(true) }
+            if a["show"].as_bool().unwrap_or(true) && self.viewer_show(thread, path, "", false, false).await.1["shown"].is_string() { v["shown"] = json!(true) }
             return (true, v)
         }
         let rt = crate::files::kicad::ipc::runtime(&self.hub).await;
@@ -491,7 +508,7 @@ impl Agents {
                     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), crate::files::kicad::follow::pane(&self.hub, thread, path)).await;
                     self.hub.bump_views();
                 }
-                if crate::files::kicad::follow::tool_shows(v["saved"].as_str() == Some(path), in_pane, followed || a["show"].as_bool().unwrap_or(true)) { if self.viewer_show(thread, path, "", false, false).await.0 { v["shown"] = json!(true) } }
+                if crate::files::kicad::follow::tool_shows(v["saved"].as_str() == Some(path), in_pane, followed || a["show"].as_bool().unwrap_or(true)) { if self.viewer_show(thread, path, "", false, false).await.1["shown"].is_string() { v["shown"] = json!(true) } }
                 kedit::cap_response(&mut v, kedit::RESPONSE_MAX_CHARS, Some(&spill_dir));
                 (true, v)
             }
@@ -545,11 +562,12 @@ impl Agents {
         if a["check"].as_bool().unwrap_or(true) {
             for (k, doc) in [("erc", v["schematic"].as_str().map(str::to_string)), ("drc", v["board"].as_str().map(str::to_string))] {
                 let Some(doc) = doc else { continue };
+                if let Some(why) = crate::files::kicad::checkrun::refused(&self.hub, &doc).await { v[k] = json!(why); continue }
                 v[k] = match crate::files::kicad::checkrun::report_of(&self.hub, &doc).await { Some(r) => kimport::check_counts(&r), None => json!("not run (no kicad-cli, or it took longer than 90 s)") };
             }
         }
         let shown = v["schematic"].as_str().or(v["board"].as_str()).map(str::to_string);
-        if let Some(s) = shown { if a["show"].as_bool().unwrap_or(true) && self.viewer_show(thread, &s, "", false, false).await.0 { v["shown"] = json!(s) } }
+        if let Some(s) = shown { if a["show"].as_bool().unwrap_or(true) && self.viewer_show(thread, &s, "", false, false).await.1["shown"].is_string() { v["shown"] = json!(s) } }
         v["next"] = json!("Edit the imported board or schematic with kicad_edit {path, ops} (without import). The importer keeps the source's footprints and symbols in the project's own libraries beside them.");
         (true, v)
     }
@@ -583,7 +601,10 @@ impl Agents {
     /// that does not answer in 2 s leaves the last report, marked. Without it the viewer is told and nothing is waited for.
     /// `explicit`: the agent's own viewer_show (the MCP tool), the one call that may bring the embedded pane to the shown file's frame
     /// (issue 1355); a tool's own show after a save (kicad_edit, kicad_sim) never does.
-    pub async fn viewer_show(self: &Arc<Self>, thread: &str, path: &str, kind: &str, wait: bool, explicit: bool) -> (bool, Value) {
+    pub async fn viewer_show(self: &Arc<Self>, thread: &str, path: &str, kind: &str, wait: bool, explicit: bool) -> (bool, Value) { self.viewer_show_as(thread, path, kind, wait, explicit, false).await }
+    /// `asked`: the person asked to see it. Else the show is the agent's own, and gives way to a model on show (`viewer::show_waits`): the
+    /// answer then has `opened: false` and no `shown`.
+    pub async fn viewer_show_as(self: &Arc<Self>, thread: &str, path: &str, kind: &str, wait: bool, explicit: bool, asked: bool) -> (bool, Value) {
         let shown = kc::route(path);
         let cwd = self.world().await.cwd(thread); let roots = match crate::files::reach::design_root(&cwd).await { Ok(r) => [r, cwd], Err(s) => return fail(&s.to_string()) };
         if let Some(why) = crate::present::viewer::show_refusal(kind, &shown, &roots) { return fail(&why) }
@@ -602,15 +623,22 @@ impl Agents {
         }
         // the window holding the project's embedded KiCad shows another frame (the person's strip tab): its pane is brought to this one,
         // unless KiCad is busy, which the answer says (issue 1355; a kicad_edit's own push never comes here while the page holds KiCad)
-        let before = crate::files::kicad::watch::viewer_state(thread).0;
+        let (before, now) = crate::files::kicad::watch::viewer_state(thread);
+        if !asked && !(self.hub.clients().is_empty() && self.hub.far_machines().is_empty()) { if let Some(on) = crate::present::viewer::show_waits(kind, &shown, &roots[0], &now) {
+            return (true, json!({"opened": false, "available": shown, "on_screen": on,
+                "next": "The person is looking at something else, so their view was left as it is. The file is listed in the viewer. Tell them it is ready. Only when they asked to see it now, call again with asked: true."}))
+        } }
         let (frame, busy) = if explicit { crate::files::kicad::follow::bring_frame(thread, &shown).await } else { (None, String::new()) };
         // the push carries what is asked (kind and the whole source path) and a token the desktop answers with (`view-show`), so the hub applies nothing by guesswork
-        let mut push = crate::present::viewer::show_push(thread, kind, &shown);
+        let mut push = crate::present::viewer::show_push(thread, kind, &shown, asked);
         let token = push["token"].as_str().unwrap_or("").to_string();
         if let Some(f) = frame { push["frame"] = json!(f) }
+        // a window has a connection from before it opens its first page: with none at all nobody here got the push. The owner's windows on linked
+        // machines get it below and report back over the link (`viewer.state`), so a machine it goes to is waited for like a window here
+        let nobody = self.hub.clients().is_empty() && self.hub.far_machines().is_empty();
         self.hub.push_all(&push);
         // (the owner's windows on other machines show it too)
-        { let (hub, ann) = (self.hub.clone(), json!({"thread":thread,"path":shown.clone(),"kind":kind})); tokio::spawn(async move { hub.far_announce("viewer.show", &ann).await }); }
+        { let (hub, ann) = (self.hub.clone(), json!({"thread":thread,"path":shown.clone(),"kind":kind,"asked":asked})); tokio::spawn(async move { hub.far_announce("viewer.show", &ann).await }); }
         // a CAD file: what it is (assembly, sub-assembly, part, export, build output, broken), from the project's catalog (solidcraft/catalog.rs)
         let about = |r: String, p: String| async move { if crate::solidcraft::is_cad(&p) { tokio::task::spawn_blocking(move || crate::solidcraft::catalog::describe(&r, &p)).await.ok().flatten() } else { None } };
         let note = |mut v: Value, file: Option<Value>| {
@@ -643,7 +671,7 @@ impl Agents {
         for _ in 0..60 {
             // a refusal any session recorded is part of the answer whatever else was seen: the agent is told why
             if let Some(why) = crate::present::viewer::show_refusal_of(&token) { return (false, json!({"error": why, "shown": shown, "viewer": now.2, "settled": settled(&now)})) }
-            if settled(&now) { break }
+            if settled(&now) || (nobody && self.hub.clients().is_empty()) { break }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await; now = crate::files::kicad::watch::viewer_snapshot(thread);
         }
         if let Some(why) = crate::present::viewer::show_refusal_of(&token) { return (false, json!({"error": why, "shown": shown, "viewer": now.2, "settled": settled(&now)})) }
@@ -706,7 +734,7 @@ impl Agents {
         };
         if meta["review_view"].is_object() {
             let (shown, reply) = self.viewer_show(thread, &target, "", true, true).await;
-            if shown {
+            if shown && reply["shown"].is_string() {
                 crate::files::kicad::review_focus::sync(&self.hub, thread, &target, &args, &mut meta).await;
             } else { meta["editor_sync"] = reply; }
         }
@@ -716,7 +744,7 @@ impl Agents {
     pub async fn viewer_show_and_render(self: &Arc<Self>, thread: &str, a: &Value) -> (bool, Value) {
         let raw_path = a.get("path").and_then(Value::as_str).unwrap_or("");
         let raw_kind = a.get("kind").and_then(Value::as_str).unwrap_or("");
-        let (ok, show_val) = self.viewer_show(thread, raw_path, raw_kind, true, true).await;
+        let (ok, show_val) = self.viewer_show_as(thread, raw_path, raw_kind, true, true, a["asked"] == true).await;
         if !ok { return (false, show_val) }
         let Some(resolved) = self.routed_path(thread, raw_path.trim()).await else { return fail("path must be absolute") };
         let render_res = match self.resolve_render_target(thread, &resolved, a).await {
@@ -751,10 +779,12 @@ impl Agents {
     pub async fn doc_gate(&self, thread: &str, doc: &str) -> Result<(), String> {
         if crate::copy::on() || !kc::is_document(doc) { return Ok(()) }
         let pro = crate::files::kicad::ipc::known_pro(doc).await?;
-        if !pro.is_empty() && crate::files::kicad::embed::gui_route(&pro).is_some() {
-            if let Some(why) = crate::files::kicad::embed::file_edit_refused(&pro, doc) {
-                return Err(why);
-            }
+        if !pro.is_empty() {
+            let why = match crate::files::kicad::embed::gui_route(&pro) {
+                Some(_) => crate::files::kicad::embed::file_edit_refused(&pro, doc),
+                None => crate::files::kicad::embed::cannot_ask(&pro),
+            };
+            if let Some(why) = why { return Err(why) }
         }
         let name = kc::doc_lock(doc);
         match kc::write_blocked(&self.lock_get(&name).await, thread, &name, doc) { None => Ok(()), Some(why) => Err(why) }
@@ -812,7 +842,7 @@ impl Agents {
         // the documents of the project whose lock another thread holds
         let skip: Vec<String> = docs.into_iter().filter(|(_, l)| held.contains(l)).map(|(d, _)| d).collect();
         // #1188: the subject says what changed (kc::describe); the thread it came from is the body, never the subject
-        let body = design_body(th, &title, why, note);
+        let body = crate::files::others::design(&self.hub, th, &root, why, design_body(th, &title, why, note)).await;
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
         let me = self.clone();
         let th_s = th.to_string();
@@ -1023,6 +1053,17 @@ pub fn match_open_document(docs: &[Value], path: &str, kind: &str) -> Option<Val
 #[cfg(test)]
 mod match_doc_tests {
     use super::*;
+
+    #[test]
+    fn kicad_reply_keeps_edit_warnings_without_copying_items() {
+        let input = json!({"message":{"items":[1,2]},"person":"busy","kicad_load_changes":"models"});
+        let items = input["message"]["items"].as_array().unwrap().as_ptr();
+        let out = edit_message(input);
+        assert_eq!(out, json!({"items":[1,2],"kicad_load_changes":"models"}));
+        assert_eq!(out["items"].as_array().unwrap().as_ptr(), items);
+        assert_eq!(edit_message(json!({"not_saved":"why"})), json!({"not_saved":"why"}));
+        assert_eq!(edit_message(json!({})), Value::Null);
+    }
 
     #[test]
     fn two_pcbs_in_one_project_match_by_exact_filename() {

@@ -6,6 +6,16 @@ var failed = 0, passed = 0
 func check(_ ok: Bool, _ name: String, _ got: Any) { if ok { passed += 1 } else { failed += 1; print("FAIL \(name): got \(got)") } }
 func r(_ m: String, _ a: [String: String] = [:], _ tag: String = "en") -> String { Tr.render(TrParse.message(m), a, tag) }
 
+// the very first use, from eight threads at once: words by key and by their English
+do {
+    let lock = NSLock(); var wrong: [String] = []
+    DispatchQueue.concurrentPerform(iterations: 8) { i in
+        let a = Tr.table.nodes("files.changed", ["en", "ja"][i % 2]).map { Tr.render($0, ["n": "\(i + 2)"], "ja") } ?? "", b = Tr.translate("\(i + 2) files changed", to: "ja") ?? ""
+        if a != ["\(i + 2) files changed", "変更ファイル\(i + 2)件"][i % 2] || b != "変更ファイル\(i + 2)件" { lock.lock(); wrong.append(a + " " + b); lock.unlock() }
+    }
+    check(wrong.isEmpty, "eight threads at the first use", wrong)
+}
+
 // the ICU subset
 check(r("Plain") == "Plain", "plain", r("Plain"))
 check(r("\\sa\\nb\\\\c") == " a\nb\\c", "escapes", r("\\sa\\nb\\\\c"))
@@ -44,6 +54,22 @@ for (key, e) in Tr.table.byKey {
 }
 check(bad.isEmpty, "every message renders without a hole", bad.prefix(5))
 check(Tr.table.byKey.count > 1000, "the catalog loaded", Tr.table.byKey.count)
+
+// the templates looked at for a text are enough: the first of ALL of them that fits is the one found
+bad = []
+for (i, tpl) in Tr.messages.templates.enumerated() {
+    let text = tpl.parts.map { p -> String in switch p { case .lit(let s): s; case .cap(_, let num): num ? "42" : ["U3", "a new board"][i % 2] } }.joined()
+    let scalars = Array(text.unicodeScalars)
+    let first = Tr.messages.exact[text] ?? Tr.messages.templates.first { t in
+        guard t.anchor.isEmpty || text.contains(t.anchor) else { return false }
+        var caps = t.fixed
+        return Tr.fit(t.parts, 0, scalars, 0, &caps, joins: t.parts.contains { if case .lit(let s) = $0 { s.contains(" · ") } else { false } })
+    }?.key
+    if Tr.match(text)?.key != first { bad.append("\(text): \(Tr.match(text)?.key ?? "nil"), not \(first ?? "nil")") }
+}
+check(bad.isEmpty && Tr.messages.templates.count > 1000, "the first template that fits", bad.prefix(5))
+let order = Tr.messages.templates
+check(zip(order, order.dropFirst()).allSatisfy { $0.weight > $1.weight || ($0.weight == $1.weight && Tr.table.row($0.key)! <= Tr.table.row($1.key)!) }, "the most specific first, equal ones in the catalog's order", "")
 
 // English to Japanese
 Tr.lang = "en"
@@ -158,10 +184,37 @@ check(Tr.f("onboard.cloud.cost.summary", ["plan": "Small", "cpu": "2", "memory":
 
 // a moment that may be days away: the day and the time, in the phone's own form
 let moment = 1_796_655_840_000.0, utc = TimeZone(identifier: "UTC")!   // 2026-12-07 15:04 UTC
-let enWhen = Tr.dateTime(ms: moment, locale: us, timeZone: utc), jaWhen = Tr.dateTime(ms: moment, locale: jp, timeZone: utc), esWhen = Tr.dateTime(ms: moment, locale: es, timeZone: utc)
-check(enWhen.contains("Dec 7") && enWhen.contains("3:04") && enWhen.contains("PM"), "a day and a time in English", enWhen)
-check(jaWhen.contains("12月7日") && jaWhen.contains("15:04"), "a day and a time in Japanese", jaWhen)
-check(esWhen.contains("7 dic") && esWhen.contains("15:04"), "a day and a time in Spanish", esWhen)
+let now2026 = Date(timeIntervalSince1970: 1_796_655_840.0)
+let enWhen = Tr.dateTime(ms: moment, locale: us, timeZone: utc, now: now2026), jaWhen = Tr.dateTime(ms: moment, locale: jp, timeZone: utc, now: now2026), esWhen = Tr.dateTime(ms: moment, locale: es, timeZone: utc, now: now2026)
+check(enWhen.contains("Dec 7") && enWhen.contains("3:04") && enWhen.contains("PM") && !enWhen.contains("2026"), "a day and a time in English", enWhen)
+check(jaWhen.contains("12月7日") && jaWhen.contains("15:04") && !jaWhen.contains("2026"), "a day and a time in Japanese", jaWhen)
+check(esWhen.contains("7 dic") && esWhen.contains("15:04") && !esWhen.contains("2026"), "a day and a time in Spanish", esWhen)
+
+// Year seam: 31 Dec 2026 23:30 America/New_York == 1 Jan 2027 04:30 UTC (still 2026 in NY, already 2027 in UTC)
+let ny = TimeZone(identifier: "America/New_York")!
+let nowNy2026 = Date(timeIntervalSince1970: 1_798_777_800)
+let dec30_2026_ms = 1_798_657_500_000 // 2026-12-30 14:05 EST / 19:05 UTC
+let jan01_2027_ms = 1_798_781_400_000 // 2027-01-01 00:30 EST / 05:30 UTC
+check(dStampFormat(ms: dec30_2026_ms, lang: "en", timeZone: ny, now: nowNy2026) == "Wed 30 Dec 14:05", "same year in NY has no year", dStampFormat(ms: dec30_2026_ms, lang: "en", timeZone: ny, now: nowNy2026))
+check(dStampFormat(ms: jan01_2027_ms, lang: "en", timeZone: ny, now: nowNy2026) == "Fri 1 Jan 2027 00:30", "next year in NY includes year", dStampFormat(ms: jan01_2027_ms, lang: "en", timeZone: ny, now: nowNy2026))
+check(dStampFormat(ms: dec30_2026_ms, lang: "en", timeZone: utc, now: nowNy2026) == "Wed 30 Dec 2026 19:05", "same instant in UTC is 2027 so 2026 gets year", dStampFormat(ms: dec30_2026_ms, lang: "en", timeZone: utc, now: nowNy2026))
+check(dStampFormat(ms: jan01_2027_ms, lang: "en", timeZone: utc, now: nowNy2026) == "05:30", "same day in UTC is HH:mm", dStampFormat(ms: jan01_2027_ms, lang: "en", timeZone: utc, now: nowNy2026))
+check(dStampFormat(ms: jan01_2027_ms, lang: "ja", timeZone: ny, now: nowNy2026).hasPrefix("2027年1月1日("), "ja other year puts year first", dStampFormat(ms: jan01_2027_ms, lang: "ja", timeZone: ny, now: nowNy2026))
+check(dStampFormat(ms: jan01_2027_ms, lang: "es", timeZone: ny, now: nowNy2026).contains("2027 00:30"), "es other year includes year", dStampFormat(ms: jan01_2027_ms, lang: "es", timeZone: ny, now: nowNy2026))
+check(!Tr.dateTime(ms: Double(dec30_2026_ms), locale: us, timeZone: ny, now: nowNy2026).contains("2026"), "dateTime same year in NY omits year", Tr.dateTime(ms: Double(dec30_2026_ms), locale: us, timeZone: ny, now: nowNy2026))
+check(Tr.dateTime(ms: Double(jan01_2027_ms), locale: us, timeZone: ny, now: nowNy2026).contains("2027"), "dateTime other year in NY includes year", Tr.dateTime(ms: Double(jan01_2027_ms), locale: us, timeZone: ny, now: nowNy2026))
+check(Tr.dateTime(ms: Double(dec30_2026_ms), locale: us, timeZone: utc, now: nowNy2026).contains("2026"), "dateTime same instant in UTC includes 2026", Tr.dateTime(ms: Double(dec30_2026_ms), locale: us, timeZone: utc, now: nowNy2026))
+
+// Live locale (24-hour clock / region) and system time zone changes flush cached formatters and calendars
+check(StampFormatCache.cachedFormatterCount > 0 && StampFormatCache.cachedCalendarCount > 0, "formatters and calendars are cached after formatting", "\(StampFormatCache.cachedFormatterCount)/\(StampFormatCache.cachedCalendarCount)")
+NotificationCenter.default.post(name: NSLocale.currentLocaleDidChangeNotification, object: nil)
+check(StampFormatCache.cachedFormatterCount == 0 && StampFormatCache.cachedCalendarCount == 0, "currentLocaleDidChangeNotification clears cached formatters and calendars", "\(StampFormatCache.cachedFormatterCount)/\(StampFormatCache.cachedCalendarCount)")
+let afterLocaleReset = Tr.dateTime(ms: Double(jan01_2027_ms), locale: us, timeZone: ny, now: nowNy2026)
+check(afterLocaleReset.contains("2027") && StampFormatCache.cachedFormatterCount == 1, "formatting after locale change rebuilds cache", afterLocaleReset)
+NotificationCenter.default.post(name: .NSSystemTimeZoneDidChange, object: nil)
+check(StampFormatCache.cachedFormatterCount == 0 && StampFormatCache.cachedCalendarCount == 0, "NSSystemTimeZoneDidChange clears cached formatters and calendars", "\(StampFormatCache.cachedFormatterCount)/\(StampFormatCache.cachedCalendarCount)")
+let afterTzReset = dStampFormat(ms: jan01_2027_ms, lang: "en", timeZone: ny, now: nowNy2026)
+check(afterTzReset == "Fri 1 Jan 2027 00:30" && StampFormatCache.cachedFormatterCount == 1, "formatting after time zone change rebuilds cache", afterTzReset)
 
 // Settings, Machines: whether the bot may run builds and tools on a paired machine (the hub's English, the names filled in), and its buttons
 let toolsSaid: [(String, String, String)] = [

@@ -2,6 +2,7 @@
 //! one URL per thread and process generation (`/mcp/<thread>.<gen>?k=<HMAC>`), as src/core/mcp and server's
 //! Mcp.* do.
 //! tools/list is the JS hub's own definitions (fixtures/mcp-tools.json) for the tools implemented, plus the order tools, which depend on the thread (settings/order.rs).
+pub(crate) mod activity;
 mod gate;
 pub(crate) mod page;
 mod human;
@@ -159,13 +160,13 @@ pub fn perm_answers(input: &Value, answer: &str) -> Value {
 /// Perm.verdict.k
 pub fn perm_verdict(tool: &str, input: &Value, answer: &str) -> Value {
     if super::ask::is_question_tool(tool) { if answer.trim().is_empty() { perm_deny(super::ask::DISMISSED) } else { perm_allow(&perm_answers(input, answer)) } }
-    else if answer == "accept" || answer == "session" { perm_allow(input) } else { perm_deny("The user declined this tool call.") }
+    else if answer == "accept" || (answer == "session" && !super::world::never_auto_approve(tool)) { perm_allow(input) } else { perm_deny("The user declined this tool call.") }
 }
 /// Ans.line: what the person decided, kept in the thread.
 pub fn ans_line(kind: &str, tool: &str, q: &str, answer: &str) -> String {
     // the files' approval: one line, what was sent (its long list stays in the card that asked)
     if tool == "order_quote" { let first = q.lines().next().unwrap_or("").trim(); let what = first.strip_prefix("Send ").and_then(|r| r.split(" to Backplane").next()).unwrap_or(first);
-        return if matches!(answer, "accept" | "session") { format!("Sent for a quote: {what}") } else { format!("Not sent: {what}") } }
+        return if answer == "accept" { format!("Sent for a quote: {what}") } else { format!("Not sent: {what}") } }
     if kind == "input" { let first = q.lines().next().unwrap_or(q).chars().take(200).collect::<String>(); format!("{} → {}", first.trim(), if answer.trim().is_empty() { "dismissed" } else { answer.trim() }) }
     else { format!("{}: {tool} {}", match answer { "accept" => "Allowed", "session" => "Allowed for this session", _ => "Denied" }, q.chars().take(160).collect::<String>()) }
 }
@@ -269,16 +270,16 @@ pub struct Parked { pub thread: String, pub tx: oneshot::Sender<String> }
 const LISTED: Duration = Duration::from_secs(5);
 /// What a thread's tool list needs to know of the project's folder.
 #[derive(Clone, Default)]
-struct Folder { kicad: bool, altium: bool, /** a board or a schematic */ design: bool, mech: bool, greenfield: bool, intent: bool, circuit: bool }
+struct Folder { kicad: bool, altium: bool, /** a board or a schematic */ design: bool, mech: bool, greenfield: bool, intent: bool, /** plainly a code project (pick.rs) */ code: bool, circuit: bool }
 impl Folder {
     /// A folder that never answered: every tool a project may have is on the list, and says itself that the folder does not answer.
-    const UNSEEN: Folder = Folder { kicad: false, altium: false, design: false, mech: false, greenfield: true, intent: false, circuit: true };
+    const UNSEEN: Folder = Folder { kicad: false, altium: false, design: false, mech: false, greenfield: true, intent: false, code: false, circuit: true };
     /// Reads the folder: on a thread that may wait.
     fn look(cwd: &str) -> Folder {
         use super::prompt as p;
         let main = crate::files::kicad::canonical::main_of(cwd); let cad = p::read_cad(&main);
         let drawn = |c: &p::CadProjects| !c.canonical.pcb.is_empty() || !c.canonical.sch.is_empty();
-        Folder { kicad: cad.has_kicad(), altium: cad.has_altium(), design: drawn(&cad) || main != cwd && drawn(&p::read_cad(cwd)), mech: p::has_mech_files(&main), greenfield: p::is_greenfield_project(&main),
+        Folder { code: cad.code, kicad: cad.has_kicad(), altium: cad.has_altium(), design: drawn(&cad) || main != cwd && drawn(&p::read_cad(cwd)), mech: p::has_mech_files(&main), greenfield: p::is_greenfield_project(&main),
             intent: p::intent_md_has_hardware_intent(&main), circuit: crate::files::kicad::project::circuit_entry(std::path::Path::new(cwd)).is_some() }
     }
 }
@@ -531,9 +532,12 @@ impl Mcp {
     /// The initial provider payload. Discovery and authorization use the complete
     /// thread-specific catalog, including tools omitted from this projection.
     pub async fn list_tools(&self, ag: &Arc<Agents>, thread: &str) -> Vec<Value> {
-        let (tools, compact, kicad) = self.catalog(ag, thread, LISTED).await;
+        let (mut tools, compact, kicad) = self.catalog(ag, thread, LISTED).await;
+        // a coordinator's chat is not offered what it does not run (bots/own.rs); a call that comes all the same gets the launch instead (gate.rs)
+        let coordinates = ag.world().await.coordinates(thread);
+        if coordinates { tools.retain(|t| crate::bots::own::heavy(sv(t, "name")).is_none()); always_load(&mut tools, "thread_launch"); }
         if !compact { return tools }
-        let parts = match crate::mcpx::svc::get() { Some(m) => m.pcbparts().await, None => true };
+        let parts = match crate::mcpx::svc::get() { Some(m) => m.pcbparts().await, None => true } && !coordinates;
         super::discovery::initial(tools, kicad, parts)
     }
 
@@ -546,7 +550,7 @@ impl Mcp {
         }
         tools.extend(crate::settings::order::listed(ag, thread).await);
         for s in ag.tool_sets() { tools.extend(s.list(thread)) }
-        let (cwd, tier, is_bot, th_hw, th_title, compact, claude) = {
+        let (cwd, tier, is_bot, th_hw, th_title, compact, claude, kept, begun) = {
             let w = ag.world().await;
             let cwd = w.cwd(thread);
             let t = w.threads.get(thread);
@@ -554,9 +558,10 @@ impl Mcp {
                 .map(|t| (t.provider.clone(), t.model.clone(), t.hardware_intent, t.title.clone()))
                 .unwrap_or_default();
             let model = crate::settings::models::sanitize_model_now(&prov, &raw_model);
-            let tier = super::tier::ModelTier::classify(&prov, &model, &w.setting(super::tier::SETTING_TIER), &w.setting(super::tier::SETTING_FRONTIER_MODELS));
-            let is_bot = !w.bot(thread).is_empty();
-            (cwd, tier, is_bot, th_hw, th_title, super::discovery::compact(&prov), prov == "claude")
+            let kept = w.setting(&super::pick::key(thread)).to_string();
+            let tier = super::tier::ModelTier::classify(&prov, super::pick::Pick::read(&kept).runs(&prov, &model), &w.setting(super::tier::SETTING_TIER), &w.setting(super::tier::SETTING_FRONTIER_MODELS));
+            let is_bot = !w.bot(thread).is_empty() || w.place_bot(thread).is_some();
+            (cwd, tier, is_bot, th_hw, th_title, super::discovery::compact(&prov), prov == "claude", kept, t.is_some_and(|t| !t.session.is_empty()))
         };
         // the folder is never looked at here: this runs before every tool, and most of them need nothing of it
         let folder = if cwd.is_empty() { Folder::default() } else { let d = cwd.clone(); crate::files::reach::known("tools", &cwd, most, move || Folder::look(&d)).await.unwrap_or(Folder::UNSEEN) };
@@ -572,6 +577,10 @@ impl Mcp {
             let at = altium_tools_for(has_alt, has_ki, installed);
             (at, hd, has_ki, has_alt, has_mech, installed, greenfield, hw_intent)
         };
+        // what the thread's session began with (agents/pick.rs): in a plain code project the intent file loads no schema up front; every tool stays listed as it was
+        let own_words = th_hw || super::prompt::has_hardware_intent(&th_title);
+        let pick = super::pick::Pick::now(&kept, begun, || super::pick::Pick { code: folder.code, ..Default::default() });
+        let hw_intent = hw_intent || pick.hw; let mail = crate::state::is_mail_run_id(thread); let up_front = !mail && (!pick.code || own_words || has_ki || has_alt || has_mech);
         let hardware_active = has_ki || has_alt || has_mech || greenfield || hw_intent;
         let kicad_active = has_ki || (!has_alt && hardware_active);
         if folder.circuit {
@@ -583,14 +592,14 @@ impl Mcp {
             AltiumTools::None => tools.retain(|t| !sv(t, "name").starts_with("altium_")),
         }
         // a thread of a project with a board/schematic, or a greenfield/hardware-intent thread, gets `kicad_edit` and `viewer_render` eagerly
-        if has_design || greenfield || hw_intent { always_load(&mut tools, "kicad_edit"); always_load(&mut tools, "viewer_render"); }
+        if !mail && (has_design || greenfield || hw_intent && up_front) { always_load(&mut tools, "kicad_edit"); always_load(&mut tools, "viewer_render"); }
         if has_design {
-            // and `kicad_sim` (kicad/ksim.rs) where the KiCad runtime simulates
+            // and `kicad_sim` (kicad/ksim.rs) when the runtime validates the full SPICE deck
             if crate::files::kicad::ksim_tool::available(ag).await { tools.push(crate::files::kicad::ksim_tool::def()) }
             // and `kicad_copper` (kicad/copper.rs) and `kicad_heat` (kicad/heat.rs), which need only the saved board
             tools.extend([crate::files::kicad::copper::def(), crate::files::kicad::heat::def()]) }
         // SolidCraft's tools (agents/solidcad.rs): all of them where the project has something mechanical (or nothing yet), else the two entry tools
-        if let Some(cad) = super::solidcad::get() { cad.filter(thread, &mut tools, most).await }
+        if let Some(cad) = super::solidcad::get() { cad.filter(thread, &mut tools, most, up_front).await }
         tools.extend(super::blender::tools());
         tools.extend(super::sexcrandr::tools());
         // Frontier tier: progressive disclosure (`harness_guide`), omit dead CAD tools on pure software projects, keep full hardware tools on CAD/greenfield/hardware-intent threads
@@ -599,7 +608,7 @@ impl Mcp {
         if pilot::enabled(ag).await { tools.push(pilot::definition()); }
         if kicad_code::enabled(ag).await && tools.iter().any(|t| t["name"] == "kicad_edit") {
             tools.push(kicad_code::definition());
-            always_load(&mut tools, "kicad_code");
+            if !mail { always_load(&mut tools, "kicad_code"); }
         }
         if compact { super::discovery::add(&mut tools); }
         if !compact { kicad_code::compact(&mut tools); }
@@ -619,10 +628,14 @@ impl Mcp {
             // the stdio wrapper and Claude's headersHelper for the thread's own MCP servers (mcpx/run.rs): never listed as tools, answered only to this agent process
             m if m.starts_with("backplane/mcp_") => {
                 let Some(x) = crate::mcpx::svc::get() else { return Some(error(&id, -32000, "MCP is not running on this hub")) };
-                if !gen.is_empty() && ag.gen_of(thread).map_or(true, |g| g != gen) && m != "backplane/mcp_used" && m != "backplane/mcp_failed" { return Some(error(&id, -32000, "stale process: this agent process is no longer the thread's")) }
+                if !gen.is_empty() && ag.gen_of(thread).map_or(true, |g| g != gen) && m != "backplane/mcp_used" && m != "backplane/mcp_failed" && m != "backplane/mcp_may" { return Some(error(&id, -32000, "stale process: this agent process is no longer the thread's")) }
                 let sid = sv(&p, "id");
                 let r = match m { "backplane/mcp_spec" => x.spec(thread, sid).await, "backplane/mcp_headers" => x.headers(thread, sid, sv(&p, "url")).await,
                     "backplane/mcp_auth_refresh" => x.auth_for_call(thread, &p, !gen.is_empty()).await,
+                    "backplane/mcp_may" => match x.may(thread, sid, sv(&p, "tool")).await {
+                        v if v["no"].is_string() => Ok(v),
+                        v => Ok(ag.coordinator_lookup(thread, sv(&p, "tool")).await.map_or(v, |no| json!({"no": no}))),
+                    },
                     "backplane/mcp_used" => { x.used(sid, sv(&p, "tool"), p["ok"] != false, sv(&p, "error")); Ok(json!({})) }
                     "backplane/mcp_failed" => { x.failed(sid, sv(&p, "error"), sv(&p, "stderr")); Ok(json!({})) }
                     _ => Err("unknown method".to_string()) };
@@ -728,7 +741,7 @@ impl Mcp {
             "lock_acquire" => ag.tool_lock_acquire(thread, &a).await,
             "lock_release" => ag.tool_lock_release(thread, &a).await,
             "lock_cancel" => ag.tool_lock_cancel(thread, &a).await,
-            "lock_list" => ag.tool_lock_list(&a).await,
+            "lock_list" => ag.tool_lock_list(thread, &a).await,
             "thread_launch" => ag.tool_launch(thread, &a).await,
             "delegate_task" => ag.tool_delegate(thread, &a).await,
             "task_status" => ag.tool_task_status(thread, &a).await,
@@ -748,7 +761,9 @@ impl Mcp {
                 loop { tokio::select! { r = &mut run => break r, r = sock.read(&mut probe) => if matches!(r, Ok(0) | Err(_)) { return None } } } }
             "kicad_bring_back" => ag.tool_bring_back(thread, &a).await,
             // the person's KiCad (and Backplane's viewers) select what the agent names (kicad/xprobe.rs), as a reference clicked in the chat does
-            "kicad_select" => { let mut p = a.clone(); p["project"] = json!(crate::files::kicad::canonical::route(sv(&a, "path"))); match crate::files::kicad::xprobe::select(&ag.hub, &p).await { Ok(v) => (true, v), Err(e) => fail(&e) } }
+            "kicad_select" => {
+                let _presence = activity::begin(&ag.hub, thread, name, &a, sv(&a, "path"), false).await;
+                let mut p = a.clone(); p["project"] = json!(crate::files::kicad::canonical::route(sv(&a, "path"))); match crate::files::kicad::xprobe::select(&ag.hub, &p).await { Ok(v) => (true, v), Err(e) => fail(&e) } }
             // the person's running Altium Designer (Windows): a DelphiScript run in it (altium/live.rs)
             "altium_status" => match crate::files::altium::live::run(crate::files::altium::live::STATUS_SCRIPT, 30).await {
                 Ok(r) if r.ok => (true, json!({"running": true, "status": r.output})),
@@ -799,7 +814,7 @@ impl Mcp {
             "kicad_copper" => crate::files::kicad::powerpanel::tool(&ag.hub, &a).await,
             "kicad_heat" => crate::files::kicad::powerpanel::heat_tool(&ag.hub, &a).await,
             "kicad_export10" => crate::files::export10::mcp(&ag.hub, thread, &crate::files::kicad::canonical::route(sv(&a, "path")), a.get("force").and_then(Value::as_bool).unwrap_or(false)).await,
-            "settings_inspect" => crate::settings::proposal::tool_inspect(&ag.hub, &ag.host.models).await,
+            "settings_inspect" => crate::settings::proposal::tool_inspect(&ag.hub, &ag.host.models, &a).await,
             "settings_propose" => { let now = now_s(); let id = hub_id("settings", now, ag.seq_n()); crate::settings::proposal::tool_propose(ag, thread, &ag.host.models, &a, now, &id).await }
             "secret_request" => crate::settings::secret::tool_request(&ag.hub, thread, &a).await,
             "secret_list" => crate::settings::secret::tool_list(),
@@ -819,7 +834,7 @@ impl Mcp {
                 match r { Some(r) => r, None => read(json!({"id": a["id"], "waitMs": 0})).await }
             }
             n if crate::term::tools::NAMES.contains(&n) => crate::term::tools::call(&ag.hub, thread, n, &a).await.unwrap_or_else(|| fail("unknown tool")),
-            "viewer_show" => if a.get("render").and_then(Value::as_bool) == Some(true) { ag.viewer_show_and_render(thread, &a).await } else { ag.viewer_show(thread, sv(&a, "path"), sv(&a, "kind"), true, true).await },
+            "viewer_show" => if a.get("render").and_then(Value::as_bool) == Some(true) { ag.viewer_show_and_render(thread, &a).await } else { ag.viewer_show_as(thread, sv(&a, "path"), sv(&a, "kind"), true, true, a["asked"] == true).await },
             "tscircuit_export" => {
                 let root = ag.world().await.cwd(thread);
                 let path = std::path::Path::new(&root).join(sv(&a, "path"));
@@ -1119,6 +1134,15 @@ mod tests {
         assert!(r413.starts_with("HTTP/1.1 413"), "{r413}");
 
         ag.shutdown();
+    }
+
+    #[test]
+    fn never_auto_approve_session_answer_is_denied_in_verdict_and_ans_line() {
+        assert_eq!(perm_verdict("order_quote", &json!({}), "session")["behavior"], "deny");
+        assert_eq!(perm_verdict("order_quote", &json!({}), "accept")["behavior"], "allow");
+        assert_eq!(perm_verdict("gmail_send", &json!({}), "session")["behavior"], "deny");
+        assert_eq!(ans_line("approval", "order_quote", "Send mfg/out to Backplane", "session"), "Not sent: mfg/out");
+        assert_eq!(ans_line("approval", "order_quote", "Send mfg/out to Backplane", "accept"), "Sent for a quote: mfg/out");
     }
 }
 

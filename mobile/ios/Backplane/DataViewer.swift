@@ -86,11 +86,12 @@ extension DataClient {
     func watch(_ thread: String, kind: String, path: String = "", board: String = "", tree: String = "") async throws {
         var p: [String: Any] = ["thread": thread, "kind": kind]; if !path.isEmpty { p["path"] = path }; if !board.isEmpty { p["board"] = board }; if !tree.isEmpty { p["tree"] = tree }
         if kind == "schematic" || kind == "split" { p["sheets"] = true }
+        if !kind.isEmpty { p["patch"] = true } // a changed 3D model comes as a patch of the one held (BytePatch.swift)
         let slot = kind.hasPrefix("3d") ? [hubName, thread, kind, path].joined(separator: "|") : ""
         let begun = plots.begin(slot), serial = begun.serial
         if !begun.kept.isEmpty { p["kept"] = begun.kept }
         let pages = PlotStore.pages(kind: kind, project: threads.first { $0.id == thread }?.project ?? thread, path: path, board: board)
-        if PlotStore.shows2D(kind: kind, path: path) {
+        if !kind.isEmpty {
             let token = serial
             var full = p
             full["force"] = true
@@ -107,7 +108,7 @@ extension DataClient {
                     }
                 }
             }
-            if has("keptChunks") { p["keptChunks"] = plots.keptChunkHashes(pages) }
+            if has("keptChunks"), PlotStore.shows2D(kind: kind, path: path) { p["keptChunks"] = plots.keptChunkHashes(pages) }
         }
         do {
             let r: DWatch = try await call("viewer.watch", p)
@@ -185,11 +186,55 @@ private func plainViewer(open: String, source: String, picked: String, off: UInt
     var sheet = ""
     var instance = ""
     var drafts: [String: DesignDraft] = [:]
+    /// The agent's step the viewer was opened to see
+    var live: AgentActivity?
+}
+
+/// Everything inside reads the pane's own height as its vertical size class, not the window's (the keyboard does not count).
+private struct DShortPane: ViewModifier {
+    @Binding var short: Bool
+    let vertical: UserInterfaceSizeClass?
+    func body(content: Content) -> some View {
+        content
+            .environment(\.verticalSizeClass, vertical)
+            .background {
+                Color.clear
+                    .onGeometryChange(for: Bool.self) { $0.size.height > 0 && $0.size.height < 430 } action: { short = $0 }
+                    .ignoresSafeArea(.keyboard)
+            }
+    }
+}
+
+/// The viewer's bar. At the side it holds Back or Close and what the page on show adds; the title would bring a row at the top back, and the tabs say where one is.
+private struct ViewerBar: ViewModifier {
+    let title: String
+    let hidden: Bool
+    @Environment(\.barEdge) private var barEdge
+    @Environment(\.duoClose) private var close
+    func body(content: Content) -> some View {
+        if barEdge != nil {
+            content.navigationBarTitleDisplayMode(.inline).navigationBarBackButtonHidden(close != nil)
+                .toolbar { if let close { BarClose(act: close) } }
+        } else {
+            content.dataBar(title).toolbar(hidden ? .hidden : .visible, for: .navigationBar)
+        }
+    }
 }
 
 struct DataViewerView: View {
+    @Environment(\.duoClose) private var paneClose
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.duoDense) private var duoDense
+    @Environment(\.dynamicTypeSize) private var typeSize
+    /// One row for the title bar and the strip under it: beside a thread, and on a short screen. The large text sizes keep both.
+    private var oneBar: Bool { (paneClose != nil || duoDense) && !typeSize.isAccessibilitySize }
+    /// The system's bar stands at the side and takes no height: Back (or a pane's Close) and the page's actions are in it, not in rows of ours.
+    @Environment(\.barEdge) private var barEdge
     private let session: DesignSession?
-    @Environment(\.verticalSizeClass) private var verticalSize
+    @Environment(\.verticalSizeClass) private var windowVertical
+    /// The viewer's own height is short: a phone on its side, or the upper half of a half-folded one. The window's size class knows only the first.
+    @State private var short = false
+    private var verticalSize: UserInterfaceSizeClass? { short ? .compact : windowVertical }
     let client: DataClient
     let thread: DThread
     var openFile = ""
@@ -307,6 +352,16 @@ struct DataViewerView: View {
             }
         }
     }
+    /// To the page and file an agent works on.
+    private func goLive(_ step: AgentActivity) {
+        guard !step.tab.isEmpty else { return }
+        mgmtOpen = ""; pendingSheet = nil; focus = nil
+        if step.tab == "Schematic" { instance = "" }
+        target = step.path.isEmpty ? nil : (step.tab, step.path)
+        if let files, !step.path.isEmpty { selectBoard(for: step.path, in: files) }
+        tab = step.tab
+        railState = railState.onLocalSelect()
+    }
     init(client: DataClient, thread: DThread, openFile: String = "", line: Int = 0, tab openTab: String = "", session: DesignSession? = nil) {
         let scope = BoardPreference(hub: client.usingKey, project: thread.project, thread: thread.id)
         self.session = session
@@ -325,262 +380,71 @@ struct DataViewerView: View {
         let initial = !openFile.isEmpty ? "" : (openTab.isEmpty ? session?.tab ?? "" : openTab)
         if !initial.isEmpty && tabs.contains(initial) { _tab = State(initialValue: initial); _railState = State(initialValue: ViewerRailState(threadId: thread.id).onLocalSelect()) }
     }
-    /// The strip of pages. Apart from `body`, as the row below it is: in one piece they take the compiler too long on a slower Mac.
-    private func pages(_ strip: [DViewerRailTab], split splitToggle: DViewerSplitToggle, gerbers gerbersToggle: DViewerGerbersToggle) -> some View {
-        // the strip scrolls on a phone: the tab on show is brought into view (on open, on a change), and a fade at the end says there is more
-        HStack(spacing: 0) {
-            ScrollViewReader { proxy in
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 0) {
-                    ForEach(Array(strip.enumerated()), id: \.element.id) { idx, item in
-                        if idx > 0 && !item.group.isEmpty && !strip[idx - 1].group.isEmpty && item.group != strip[idx - 1].group {
-                            Rectangle()
-                                .fill(BackplaneDesign.line)
-                                .frame(width: 1, height: 18)
-                                .padding(.horizontal, 2)
-                        }
-                        let t = item.tab
-                        let active = ViewerRail.isTabLit(item, currentTab: tab, entries: railState.entries)
-                        let label = Tr.t(item.label.isEmpty ? t : item.label)
-                        Button {
-                            let out = railState.tap(item, currentTab: tab)
-                            railState = out.state
-                            if out.tabChanged {
-                                mgmtOpen = ""
-                                if ViewerRail.isSplitDesignTab(out.tab) { lastDesignTab = out.tab }
-                                target = nil
-                                tab = out.tab
-                                if out.stopWatch { client.stopWatching(thread.id) }
-                            }
-                        } label: {
-                            VStack(spacing: 0) {
-                                HStack(spacing: 5) {
-                                    Text(label).dui(15, weight: active ? .semibold : .regular)
-                                        .foregroundStyle(active ? BackplaneDesign.accent : item.disabled ? BackplaneDesign.faint : BackplaneDesign.dim)
-                                    if let badge = item.badge {
-                                        DViewerRailBadgeView(badge: badge)
-                                    }
-                                }
-                                .padding(.horizontal, 10)
-                                .frame(minWidth: 44, minHeight: 42)
-                                Rectangle()
-                                    .fill(active ? BackplaneDesign.accent : Color.clear)
-                                    .frame(height: 2)
-                            }
-                            .background(BackplaneDesign.panel)
-                        }
-                        .accessibilityIdentifier("data.vtab." + t)
-                        .accessibilityAddTraits(active ? [.isSelected] : [])
-                        .accessibilityValue(
-                            item.disabled
-                                ? (item.why.isEmpty ? Tr.t("Disabled") : Tr.t("Disabled") + ": " + Tr.t(item.why))
-                                : (item.badge.map { $0.isDot ? "" : $0.text } ?? "")
-                        )
-                        .accessibilityHint(item.disabled ? Tr.t(item.why) : "")
-                        .id(t)
-                    }
-                }
-            }
-            .onChange(of: tab, initial: true) { _, t in
-                if ViewerRail.isSplitDesignTab(t) { lastDesignTab = t }
-                withAnimation { proxy.scrollTo(t, anchor: .center) }
-            }
-            }
-            .overlay(alignment: .trailing) {
-                LinearGradient(colors: [BackplaneDesign.panel.opacity(0), BackplaneDesign.panel], startPoint: .leading, endPoint: .trailing).frame(width: 12).allowsHitTesting(false)
-            }
-            if gerbersToggle.visible {
-                Rectangle().fill(BackplaneDesign.line).frame(width: 1, height: 22)
-                Button {
-                    let out = railState.toggleGerbers(currentTab: tab)
-                    railState = out.state
-                    if out.tabChanged {
-                        target = nil
-                        tab = out.tab
-                    }
-                } label: {
-                    VStack(spacing: 0) {
-                        Text(Tr.t("Gerbers"))
-                            .dui(13, weight: gerbersToggle.active ? .semibold : .regular)
-                            .foregroundStyle(gerbersToggle.active ? BackplaneDesign.accent : BackplaneDesign.dim)
-                            .padding(.horizontal, 10)
-                            .frame(minHeight: 42)
-                        Rectangle()
-                            .fill(gerbersToggle.active ? BackplaneDesign.accent : Color.clear)
-                            .frame(height: 2)
-                    }
-                    .background(BackplaneDesign.panel)
-                }
-                .fixedSize(horizontal: true, vertical: false)
-                .accessibilityIdentifier("data.vtab.Gerbers")
-                .accessibilityAddTraits(gerbersToggle.active ? [.isSelected] : [])
-            }
-            if splitToggle.visible {
-                Rectangle().fill(BackplaneDesign.line).frame(width: 1, height: 22)
-                Button {
-                    let out = railState.toggleSplit(currentTab: tab, lastDesignTab: lastDesignTab)
-                    railState = out.state
-                    if out.tabChanged {
-                        target = nil
-                        tab = out.tab
-                    }
-                } label: {
-                    VStack(spacing: 0) {
-                        Image(systemName: "rectangle.split.2x1")
-                            .font(.system(size: 15, weight: splitToggle.active ? .semibold : .regular))
-                            .foregroundStyle(splitToggle.active ? BackplaneDesign.accent : BackplaneDesign.dim)
-                            .frame(width: 44, height: 42)
-                        Rectangle()
-                            .fill(splitToggle.active ? BackplaneDesign.accent : Color.clear)
-                            .frame(width: 44, height: 2)
-                    }
-                    .background(BackplaneDesign.panel)
-                }
-                .fixedSize(horizontal: true, vertical: false)
-                .accessibilityIdentifier("data.vtab.Split")
-                .accessibilityLabel(Tr.t("Split"))
-                .accessibilityAddTraits(splitToggle.active ? [.isSelected] : [])
-            }
-        }
-        .background(BackplaneDesign.panel)
-        .dChromeCap()
+    /// The board the Render button draws, on the tabs that show one.
+    private var renderPath: String? {
+        RenderBoard.path(tab: tab, explicit: target?.tab == "Board" ? target?.path : nil, selected: files?.board(boardPick)?.pcb, fallback: files?.pcb)
     }
-    @ViewBuilder private func cads(_ scope: BoardPreference) -> some View {
-        if let backends = files?.edaBackends, backends.count > 1, ["Board", "Schematic", "3D", "Split"].contains(tab) {
-            HStack(spacing: 6) {
-                Text(Tr.k("eda.backend")).dmono(11).foregroundStyle(BackplaneDesign.dim)
-                Spacer()
-                ForEach(backends, id: \.self) { b in
-                    let on = files?.cad == b
-                    Button {
-                        guard !on else { return }
-                        Task {
-                            if let updated = await client.setViewerEda(thread.id, backend: b) {
-                                guard scope == preference else { return }
-                                linkedBoard = ""
-                                sheetPick = ""
-                                target = nil
-                                accept(updated, scope: scope)
-                                railRefreshTick += 1
-                            }
-                        }
-                    } label: {
-                        Text(b == "kicad" ? Tr.t("KiCad") : b)
-                            .dmono(12)
-                            .foregroundStyle(on ? BackplaneDesign.onAccent : BackplaneDesign.text)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(on ? BackplaneDesign.accent : BackplaneDesign.raised, in: RoundedRectangle(cornerRadius: DRadius.pill))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("data.viewer.eda.\(b)")
-                    .accessibilityAddTraits(on ? [.isSelected] : [])
+    private func renderHeader(_ path: String, inBar: Bool) -> some View {
+        RenderHeader(client: client, thread: thread.id, pcb: path, supported: files?.sexcrandr == true, inBar: inBar)
+            .id(client.usingKey + "|" + thread.id + "|" + path)
+    }
+    /// Gerbers and Split, offered from the board's and the schematic's tab: at the strip's end, or among its tabs in the one bar.
+    @ViewBuilder private func boardTools(_ gerbersToggle: DViewerGerbersToggle, _ splitToggle: DViewerSplitToggle) -> some View {
+        if gerbersToggle.visible {
+            Rectangle().fill(BackplaneDesign.line).frame(width: 1, height: 22)
+            Button {
+                let out = railState.toggleGerbers(currentTab: tab)
+                railState = out.state
+                if out.tabChanged {
+                    target = nil
+                    tab = out.tab
                 }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(BackplaneDesign.panel)
-            DLine()
-        }
-    }
-    @ViewBuilder private func page(_ liveThread: DThread?, board: DBoardRow?, pcb pcbPath: String, sheet schPath: String, panels panelsOf: String) -> some View {
-        switch tab {
-        case "Board":
-            withPanels(of: panelsOf) {
-                DataPlotTab(client: client, thread: thread, kind: "board", panel: mgmtOpen, path: pcbPath, has: files == nil || !(files?.pcb ?? "").isEmpty || board != nil || target != nil, none: "No board in this project yet", file: pcbPath.isEmpty ? files?.pcb ?? "" : pcbPath, root: files?.root ?? "", focus: $focus, drafts: $drafts)
-                    .id("board|" + pcbPath)
-            }
-        case "Schematic":
-            withPanels(of: panelsOf) {
-                DataPlotTab(client: client, thread: thread, kind: "schematic", panel: mgmtOpen, path: schPath, has: files == nil || !(files?.sch ?? "").isEmpty || board != nil || target != nil, none: "No schematic in this project yet", tree: standaloneRoot.isEmpty ? (board?.sch ?? "") : standaloneRoot, openSheet: openSheet, sheets: sheets, sheetInstance: instance, awaitingSheet: pendingSheet, file: schPath.isEmpty ? files?.sch ?? "" : schPath, root: files?.root ?? "", focus: $focus, drafts: $drafts)
-                    .id("sch|" + schPath)
-            }
-        // unknown files (no hub yet) still open the 3D view: it shows the model it showed last
-        case "3D": DataPlotTab(client: client, thread: thread, kind: "3d", path: board?.pcb ?? "", has: files == nil || !(files?.pcb ?? "").isEmpty || board != nil, none: "No board in this project yet", focus: $focus, drafts: $drafts)
-        case "Gerbers": DataPlotTab(client: client, thread: thread, kind: "gerbers", path: "", has: true, none: "No Gerber files in this project yet", focus: $focus, drafts: $drafts)
-        case "Split": DataSplitTab(client: client, thread: thread, files: files, board: board, sheetPick: sheetPick, sheetInstance: instance, standaloneRoot: standaloneRoot, sheets: sheets, openSheet: openSheet)
-        case "Diff": DataDiffTab(client: client, thread: thread)
-        case "Review": DataReviewTab(client: client, thread: thread)
-        case "Mech": DataMechTab(client: client, thread: thread, open: target?.tab == "Mech" ? target!.path : nil)
-        case "System": DataSystemTab(systems: files?.systems) { rel in target = ("Board", rel); tab = "Board"; railState = railState.onLocalSelect() }
-        case "Files": DataFilesTab(
-            client: client,
-            thread: thread,
-            start: ["kicad_pcb", "kicad_sch", "pcbdoc", "schdoc"].contains(ext(openFile)) ? "" : openFile,
-            line: line,
-            refreshKey: "\(liveThread?.state ?? "")|\(liveThread?.updatedAt ?? 0)",
-            onListingChanged: { filesListingSig = $0 }
-        ) { target = $0; tab = $0.tab; railState = railState.onLocalSelect() }
-        case "Browser": DataBrowserTab(client: client, thread: thread)
-        case "": Color.clear
-        default: DataBrowserTab(client: client, thread: thread)
-        }
-    }
-    @ViewBuilder private func pickers(_ board: DBoardRow?, sheet schPath: String) -> some View {
-        let pickerLayout = verticalSize == .compact ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
-        if verticalSize != .compact || mgmtOpen.isEmpty {
-            pickerLayout {
-                if let on = board, ["Board", "Schematic", "3D", "Split"].contains(tab) {
-                    let bn = boardName(on.label)
-                    DataPickerHead(what: Tr.t("Board"), name: bn.0, sub: bn.1) { choosing = "boards" }.accessibilityIdentifier("data.viewer.boards")
+            } label: {
+            if oneBar { DuoEditorTab(tab: "Gerbers", label: Tr.t("Gerbers"), active: gerbersToggle.active).background(BackplaneDesign.panel) } else {
+                VStack(spacing: 0) {
+                    Text(Tr.t("Gerbers"))
+                        .dui(13, weight: gerbersToggle.active ? .semibold : .regular)
+                        .foregroundStyle(gerbersToggle.active ? BackplaneDesign.accent : BackplaneDesign.dim)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 42)
+                    Rectangle()
+                        .fill(gerbersToggle.active ? BackplaneDesign.accent : Color.clear)
+                        .frame(height: 2)
                 }
-                if (tab == "Schematic" || tab == "Split"), sheets.count > 1 {
-                    let root = files?.root ?? ""
-                    let on = DSheet.active(sheets, path: schPath, instanceId: instance, root: root) ?? sheets[0]
-                    let parent = DSheet.parent(sheets, of: on)
-                    DataPickerHead(
-                        what: Tr.t("Sheet"),
-                        name: on.name,
-                        sub: Tr.ios_viewer_sheets_n(n: sheets.count),
-                        upAction: parent.map { p in { openSheet(p.id) } },
-                        upLabel: parent?.name ?? ""
-                    ) { choosing = "sheets" }.accessibilityIdentifier("data.viewer.sheets")
+                .background(BackplaneDesign.panel)
+            }
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .accessibilityIdentifier("data.vtab.Gerbers")
+            .accessibilityAddTraits(gerbersToggle.active ? [.isSelected] : [])
+        }
+        if splitToggle.visible {
+            Rectangle().fill(BackplaneDesign.line).frame(width: 1, height: 22)
+            Button {
+                let out = railState.toggleSplit(currentTab: tab, lastDesignTab: lastDesignTab)
+                railState = out.state
+                if out.tabChanged {
+                    target = nil
+                    tab = out.tab
                 }
+            } label: {
+            if oneBar { DuoEditorTab(tab: "Split", label: Tr.t("Split"), active: splitToggle.active).background(BackplaneDesign.panel) } else {
+                VStack(spacing: 0) {
+                    Image(systemName: "rectangle.split.2x1")
+                        .font(.system(size: 15, weight: splitToggle.active ? .semibold : .regular))
+                        .foregroundStyle(splitToggle.active ? BackplaneDesign.accent : BackplaneDesign.dim)
+                        .frame(width: 44, height: 42)
+                    Rectangle()
+                        .fill(splitToggle.active ? BackplaneDesign.accent : Color.clear)
+                        .frame(width: 44, height: 2)
+                }
+                .background(BackplaneDesign.panel)
             }
-        }
-    }
-    private func whole(_ strip: [DViewerRailTab], split splitToggle: DViewerSplitToggle, gerbers gerbersToggle: DViewerGerbersToggle, of liveThread: DThread?, scope: BoardPreference) -> some View {
-        VStack(spacing: 0) {
-            pages(strip, split: splitToggle, gerbers: gerbersToggle)
-            if !railState.disabledWhy.isEmpty {
-                Text(Tr.t(railState.disabledWhy)).dmono(11).foregroundStyle(BackplaneDesign.dim).lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.vertical, 6)
-                    .background(BackplaneDesign.background).accessibilityIdentifier("data.vtab.why")
             }
-            DLine()
-            cads(scope)
-            let board = files?.board(boardPick)
-            let pcbPath = target?.tab == "Board" ? target!.path : (board?.pcb ?? "")
-            if let path = RenderBoard.path(tab: tab, explicit: target?.tab == "Board" ? target?.path : nil,
-                                           selected: board?.pcb, fallback: files?.pcb) {
-                RenderHeader(client: client, thread: thread.id, pcb: path, supported: files?.sexcrandr == true)
-                    .id(client.usingKey + "|" + thread.id + "|" + path)
-            }
-            let schPath = target?.tab == "Schematic" ? target!.path : (sheetPick.isEmpty ? (board?.sch ?? "") : sheetPick)
-            pickers(board, sheet: schPath)
-            let shownTarget = target?.tab == tab ? target?.path : nil
-            let panelsOf = PlanFloorplannerLogic.resolveMgmtProject(
-                targetPath: shownTarget,
-                selectedBoard: board.map { PlanBoardRef(value: $0.value, pcb: $0.pcb, sch: $0.sch, project: $0.project) },
-                boards: (files?.boards ?? []).map { PlanBoardRef(value: $0.value, pcb: $0.pcb, sch: $0.sch, project: $0.project) },
-                root: files?.root ?? ""
-            )
-            page(liveThread, board: board, pcb: pcbPath, sheet: schPath, panels: panelsOf)
-        }
-    }
-    /// What a picker opens: the boards or the sheets.
-    @ViewBuilder private func choices(_ scope: BoardPreference) -> some View {
-        if choosing == "boards", let on = files?.board(boardPick) {
-            DataPickerList(title: Tr.t("Boards"), search: (files?.boards.count ?? 0) > 6, rows: (files?.boards ?? []).map { b in let (n, f) = boardName(b.label); return DataPickerRow(id: b.value, name: n, sub: [f, b.isDefault ? Tr.t("Default board") : ""].filter { !$0.isEmpty }.joined(separator: " · "), on: b.value == on.value, depth: 0) }) { v in
-                defer { choosing = nil }
-                guard scope == loadedScope, scope == preference, let files, files.boards.contains(where: { $0.value == v }) else { return }
-                scope.pick(v, available: files.boards.map(\.value))
-                linkedBoard = ""; boardPick = v; target = nil; sheetPick = ""; instance = ""; standaloneRoot = ""
-            }
-        } else {
-            let cur = target?.tab == "Schematic" ? target!.path : (sheetPick.isEmpty ? (files?.board(boardPick)?.sch ?? "") : sheetPick)
-            let current = DSheet.active(sheets, path: cur, instanceId: instance, root: files?.root ?? "") ?? sheets.first
-            DataPickerList(title: Tr.t("Sheets"), search: sheets.count > 10, rows: sheets.enumerated().map { i, s in DataPickerRow(id: s.id, name: s.name, sub: (s.file as NSString).lastPathComponent, on: s.id == current?.id, depth: s.depth, path: DSheet.path(sheets, i)) }) { v in openSheet(v); choosing = nil }
+            .fixedSize(horizontal: true, vertical: false)
+            .accessibilityIdentifier("data.vtab.Split")
+            .accessibilityLabel(Tr.t("Split"))
+            .accessibilityAddTraits(splitToggle.active ? [.isSelected] : [])
         }
     }
     var body: some View {
@@ -591,125 +455,359 @@ struct DataViewerView: View {
         let liveThread = client.threads.first { $0.id == thread.id }
         let scope = preference
         let designStep = client.entries[thread.id]?.last(where: { $0.kind == "step" })?.id ?? ""
-        let filesKey: [String] = [client.usingKey, thread.project, thread.id, String(online), liveThread?.state ?? "", designStep, filesListingSig]
-        let strip = railState.strip(hasRail: hasRail, gerbersSupported: hasGerbers)
+        let filesKey = [client.usingKey, thread.project, thread.id, String(online), liveThread?.state ?? "", designStep, filesListingSig]
+        // Keep shell creation behind a deliberate tap. Never auto-select it on open or on a rail refresh.
+        let terminal = paneClose != nil && client.has("termChat") && liveThread != nil
+        let strip = railState.strip(hasRail: hasRail, gerbersSupported: hasGerbers) + (terminal ? [
+            DViewerRailTab(id: "terminal", tab: "Terminal", label: Tr.k("palette.terminal"), group: "tools", disabled: false, on: tab == "Terminal", why: "")
+        ] : [])
         let splitToggle = railState.splitToggle(hasRail: hasRail, currentTab: tab)
         let gerbersToggle = railState.gerbersToggle(hasRail: hasRail, gerbersSupported: hasGerbers, currentTab: tab)
-        let flags: [String] = [online, hasRail, hasProjectRail, hasGerbers].map { $0 ? "1" : "0" }
-        let updated: Int = liveThread?.state == "working" ? 0 : liveThread?.updatedAt ?? 0
-        let reach: String = ([thread.id] + flags + [liveThread?.state ?? "", String(updated)]).joined(separator: "|")
-        let boards: Int = files?.boards.count ?? 0
-        let seen: String = [files?.root ?? "", files?.pcb ?? "", files?.sch ?? "", String(boards)].joined(separator: "|")
-        let plots = client.plots
-        let plotted: String = [plots.frame?.key ?? "", plots.frame?.none ?? "", plots.mesh?.none ?? "", filesListingSig, String(railRefreshTick)].joined(separator: "|")
-        let railKey = [reach, seen, plotted].joined(separator: "|")
-        let loads = whole(strip, split: splitToggle, gerbers: gerbersToggle, of: liveThread, scope: scope)
-            .background(BackplaneDesign.background)
-            .dataBar(thread.title.isEmpty ? Tr.t("New thread") : thread.title)
-            .onChange(of: hasRail) { _, now in
-                railState = railState.onFeatureChanged(hasRail: now)
-            }
-            .task(id: filesKey) {
-                if let loadedScope, loadedScope != scope {
-                    files = nil; self.loadedScope = nil; linkedBoard = ""; boardPick = ""; target = nil
-                    sheetPick = ""; instance = ""; focus = nil
+        let railKey = [
+            thread.id,
+            online ? "1" : "0",
+            hasRail ? "1" : "0",
+            hasProjectRail ? "1" : "0",
+            hasGerbers ? "1" : "0",
+            liveThread?.state ?? "",
+            String(liveThread?.state == "working" ? 0 : (liveThread?.updatedAt ?? 0)),
+            files?.root ?? "",
+            files?.pcb ?? "",
+            files?.sch ?? "",
+            String(files?.boards.count ?? 0),
+            client.plots.frame?.key ?? "",
+            client.plots.frame?.none ?? "",
+            client.plots.mesh?.none ?? "",
+            filesListingSig,
+            String(railRefreshTick),
+        ].joined(separator: "|")
+        VStack(spacing: 0) {
+            // the strip scrolls on a phone: the tab on show is brought into view (on open, on a change), and a fade at the end says there is more
+            HStack(spacing: 0) {
+                if oneBar, paneClose == nil, barEdge == nil {
+                    Button { dismiss() } label: { DuoBarIcon(name: "chevron.left", color: BackplaneDesign.text) }
+                        .buttonStyle(.plain).accessibilityLabel(Tr.t("Back")).accessibilityIdentifier("data.back")
                 }
-                guard online else { return }
-                if files == nil {
-                    // a slow or dropped answer is asked again (three tries): without it the picker and the pages' files never came until the viewer was reopened
-                    for i in 0..<3 {
-                        let reply = await client.viewerFiles(thread.id)
-                        guard !Task.isCancelled else { return }
-                        if let reply { accept(reply, scope: scope); break }
-                        try? await Task.sleep(nanoseconds: UInt64(1_500_000_000 * (i + 1)))
-                        guard !Task.isCancelled else { return }
-                    }
-                } else if let updated = await client.viewerFiles(thread.id), !Task.isCancelled {
-                    accept(updated, scope: scope)
-                }
-                if !client.has("rail") && !(files?.pcb ?? "").isEmpty && tab == "Files" && openFile.isEmpty && railState.localSelectionSeq == 0 { tab = "Board" }
-                #if DEBUG || BP_MEASURE
-                // a check without hands: BACKPLANE_VTAB opens that tab (BACKPLANE_SELECT=viewer:<thread> opens the viewer)
-                if let t = ProcessInfo.processInfo.environment["BACKPLANE_VTAB"], tabs.contains(t) { tab = t; railState = railState.onLocalSelect() }
-                #endif
-            }
-            .task(id: railKey) {
-                if !hasRail {
-                    railState = railState.onFeatureChanged(hasRail: false)
-                    return
-                }
-                guard online else { return }
-                let (nextState, req) = railState.beginRequest(threadId: thread.id, hasRail: true)
-                railState = nextState
-                let got: DViewerRailReply?
-                switch ViewerRail.railTarget(threadId: thread.id, hasProjectRail: hasProjectRail) {
-                case .project(let pid):
-                    if let projReply = await client.viewerRailProject(pid, page: ViewerRail.idForTab(tab), diff: tab == "Diff") {
-                        got = projReply
-                    } else {
-                        got = await client.viewerRail(thread.id, page: ViewerRail.idForTab(tab), diff: tab == "Diff")
-                    }
-                case .thread(let tid):
-                    got = await client.viewerRail(tid, page: ViewerRail.idForTab(tab), diff: tab == "Diff")
-                }
-                if let got {
-                    let out = railState.onReply(
-                        req,
-                        entries: got.rail,
-                        has: got.has,
-                        hasRail: client.has("rail"),
-                        gerbersSupported: client.has("gerbers"),
-                        currentTab: tab,
-                        hasFileLink: !openFile.isEmpty
-                    )
-                    if out.refetch {
-                        railRefreshTick += 1
-                    } else if out.accepted {
-                        railState = out.state
-                        if out.stopWatch {
-                            client.stopWatching(thread.id)
+                ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 0) {
+                        ForEach(Array(strip.enumerated()), id: \.element.id) { idx, item in
+                            if idx > 0 && !item.group.isEmpty && !strip[idx - 1].group.isEmpty && item.group != strip[idx - 1].group {
+                                Rectangle()
+                                    .fill(BackplaneDesign.line)
+                                    .frame(width: 1, height: 18)
+                                    .padding(.horizontal, 2)
+                            }
+                            let t = item.tab
+                            let active = ViewerRail.isTabLit(item, currentTab: tab, entries: railState.entries)
+                            let label = Tr.t(item.label.isEmpty ? t : item.label)
+                            Button {
+                                let out = railState.tap(item, currentTab: tab)
+                                railState = out.state
+                                if out.tabChanged {
+                                    mgmtOpen = ""
+                                    if ViewerRail.isSplitDesignTab(out.tab) { lastDesignTab = out.tab }
+                                    target = nil
+                                    tab = out.tab
+                                    if out.stopWatch { client.stopWatching(thread.id) }
+                                }
+                            } label: {
+                                if oneBar { DuoEditorTab(tab: t, label: label, active: active, disabled: item.disabled, badge: item.badge).background(BackplaneDesign.panel) } else { VStack(spacing: 0) {
+                                    HStack(spacing: 5) {
+                                        Text(label).dui(15, weight: active ? .semibold : .regular)
+                                            .foregroundStyle(active ? BackplaneDesign.accent : item.disabled ? BackplaneDesign.faint : BackplaneDesign.dim)
+                                        if let badge = item.badge {
+                                            DViewerRailBadgeView(badge: badge)
+                                        }
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .frame(minWidth: 44, minHeight: 42)
+                                    Rectangle()
+                                        .fill(active ? BackplaneDesign.accent : Color.clear)
+                                        .frame(height: 2)
+                                }
+                                .background(BackplaneDesign.panel) }
+                            }
+                            .accessibilityIdentifier("data.vtab." + t)
+                            .accessibilityAddTraits(active ? [.isSelected] : [])
+                            .accessibilityValue(
+                                item.disabled
+                                    ? (item.why.isEmpty ? Tr.t("Disabled") : Tr.t("Disabled") + ": " + Tr.t(item.why))
+                                    : (item.badge.map { $0.isDot ? "" : $0.text } ?? "")
+                            )
+                            .accessibilityHint(item.disabled ? Tr.t(item.why) : "")
+                            .id(t)
                         }
-                        if out.tab != tab { target = nil }
-                        tab = out.tab
+                        if oneBar {
+                            boardTools(gerbersToggle, splitToggle)
+                            if let path = renderPath { renderHeader(path, inBar: true) }
+                        }
                     }
+                }
+                .onChange(of: tab, initial: true) { _, t in
+                    if ViewerRail.isSplitDesignTab(t) { lastDesignTab = t }
+                    withAnimation { proxy.scrollTo(t, anchor: .center) }
+                }
+                .clipped() // (a list runs on under a bar at the side: no tabs behind its buttons)
+                }
+                .overlay(alignment: .trailing) {
+                    LinearGradient(colors: [BackplaneDesign.panel.opacity(0), BackplaneDesign.panel], startPoint: .leading, endPoint: .trailing).frame(width: 12).allowsHitTesting(false)
+                }
+                if !oneBar { boardTools(gerbersToggle, splitToggle) }
+                if oneBar, client.streamer { StreamerBadge(compact: true) }
+                if oneBar, barEdge == nil, let paneClose {
+                    Rectangle().fill(BackplaneDesign.line).frame(width: 1, height: 22)
+                    Button(action: paneClose) { DuoBarIcon(name: "xmark", color: BackplaneDesign.text) }
+                        .buttonStyle(.plain).accessibilityLabel(Tr.k("duo.viewer.close")).accessibilityIdentifier("duo.pane.close")
+                }
+            }
+            .background(BackplaneDesign.panel)
+            .dChromeCap()
+            if !railState.disabledWhy.isEmpty {
+                Text(Tr.t(railState.disabledWhy)).dmono(11).foregroundStyle(BackplaneDesign.dim).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.vertical, 6)
+                    .background(BackplaneDesign.background).accessibilityIdentifier("data.vtab.why")
+            }
+            DLine()
+            if let backends = files?.edaBackends, backends.count > 1, ["Board", "Schematic", "3D", "Split"].contains(tab) {
+                HStack(spacing: 8) {
+                    Text(Tr.k("eda.backend")).dmono(11).foregroundStyle(BackplaneDesign.dim).fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 4)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(backends, id: \.self) { b in
+                                let on = files?.cad == b
+                                Button {
+                                    guard !on else { return }
+                                    Task {
+                                        if let updated = await client.setViewerEda(thread.id, backend: b) {
+                                            guard scope == preference else { return }
+                                            linkedBoard = ""
+                                            sheetPick = ""
+                                            target = nil
+                                            accept(updated, scope: scope)
+                                            railRefreshTick += 1
+                                        }
+                                    }
+                                } label: {
+                                    Text(b == "kicad" ? Tr.t("KiCad") : b)
+                                        .dmono(12, bold: on)
+                                        .foregroundStyle(on ? BackplaneDesign.onAccent : BackplaneDesign.text)
+                                        .padding(.horizontal, 12)
+                                        .frame(minWidth: 44, minHeight: 36)
+                                        .background(on ? BackplaneDesign.accent : BackplaneDesign.raised, in: RoundedRectangle(cornerRadius: DRadius.control))
+                                        .overlay(RoundedRectangle(cornerRadius: DRadius.control).stroke(on ? BackplaneDesign.accent : BackplaneDesign.line, lineWidth: 1))
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("data.viewer.eda.\(b)")
+                                .accessibilityAddTraits(on ? [.isSelected] : [])
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(BackplaneDesign.panel)
+                .dChromeCap()
+                DLine()
+            }
+            let board = files?.board(boardPick)
+            let pcbPath = target?.tab == "Board" ? target!.path : (board?.pcb ?? "")
+            if !oneBar, let path = renderPath { renderHeader(path, inBar: false) }
+            let schPath = target?.tab == "Schematic" ? target!.path : (sheetPick.isEmpty ? (board?.sch ?? "") : sheetPick)
+            let pickerLayout = verticalSize == .compact || oneBar ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+            if verticalSize != .compact || mgmtOpen.isEmpty {
+                pickerLayout {
+                    if let on = board, ["Board", "Schematic", "3D", "Split"].contains(tab) {
+                        let bn = boardName(on.label)
+                        DataPickerHead(what: Tr.t("Board"), name: bn.0, sub: bn.1, compact: oneBar) { choosing = "boards" }.accessibilityIdentifier("data.viewer.boards")
+                    }
+                    if (tab == "Schematic" || tab == "Split"), sheets.count > 1 {
+                        let root = files?.root ?? ""
+                        let on = DSheet.active(sheets, path: schPath, instanceId: instance, root: root) ?? sheets[0]
+                        let parent = DSheet.parent(sheets, of: on)
+                        DataPickerHead(
+                            what: Tr.t("Sheet"),
+                            name: on.name,
+                            sub: Tr.ios_viewer_sheets_n(n: sheets.count),
+                            compact: oneBar,
+                            upAction: parent.map { p in { openSheet(p.id) } },
+                            upLabel: parent?.name ?? ""
+                        ) { choosing = "sheets" }.accessibilityIdentifier("data.viewer.sheets")
+                    }
+                }
+            }
+            let shownTarget = target?.tab == tab ? target?.path : nil
+            let panelsOf = PlanFloorplannerLogic.resolveMgmtProject(
+                targetPath: shownTarget,
+                selectedBoard: board.map { PlanBoardRef(value: $0.value, pcb: $0.pcb, sch: $0.sch, project: $0.project) },
+                boards: (files?.boards ?? []).map { PlanBoardRef(value: $0.value, pcb: $0.pcb, sch: $0.sch, project: $0.project) },
+                root: files?.root ?? ""
+            )
+            Group {
+                switch tab {
+                case "Board":
+                    withPanels(of: panelsOf) {
+                        DataPlotTab(client: client, thread: thread, kind: "board", panel: mgmtOpen, path: pcbPath, has: files == nil || !(files?.pcb ?? "").isEmpty || board != nil || target != nil, none: "No board in this project yet", file: pcbPath.isEmpty ? files?.pcb ?? "" : pcbPath, root: files?.root ?? "", go: goLive, focus: $focus, drafts: $drafts)
+                            .id("board|" + pcbPath)
+                    }
+                case "Schematic":
+                    withPanels(of: panelsOf) {
+                        DataPlotTab(client: client, thread: thread, kind: "schematic", panel: mgmtOpen, path: schPath, has: files == nil || !(files?.sch ?? "").isEmpty || board != nil || target != nil, none: "No schematic in this project yet", tree: standaloneRoot.isEmpty ? (board?.sch ?? "") : standaloneRoot, openSheet: openSheet, sheets: sheets, sheetInstance: instance, awaitingSheet: pendingSheet, file: schPath.isEmpty ? files?.sch ?? "" : schPath, root: files?.root ?? "", go: goLive, focus: $focus, drafts: $drafts)
+                            .id("sch|" + schPath)
+                    }
+                // unknown files (no hub yet) still open the 3D view: it shows the model it showed last
+                case "3D": DataPlotTab(client: client, thread: thread, kind: "3d", path: board?.pcb ?? "", has: files == nil || !(files?.pcb ?? "").isEmpty || board != nil, none: "No board in this project yet", go: goLive, focus: $focus, drafts: $drafts)
+                case "Gerbers": DataPlotTab(client: client, thread: thread, kind: "gerbers", path: "", has: true, none: "No Gerber files in this project yet", focus: $focus, drafts: $drafts)
+                case "Split": DataSplitTab(client: client, thread: thread, files: files, board: board, sheetPick: sheetPick, sheetInstance: instance, standaloneRoot: standaloneRoot, sheets: sheets, openSheet: openSheet)
+                case "Terminal": DuoTerminal(client: client, thread: thread).id(thread.id)
+                case "Diff": DataDiffTab(client: client, thread: thread)
+                case "Review": DataReviewTab(client: client, thread: thread)
+                case "Mech": DataMechTab(client: client, thread: thread, open: target?.tab == "Mech" ? target!.path : nil, go: goLive, drafts: $drafts)
+                case "System": DataSystemTab(systems: files?.systems, openAssembly: { rel in target = ("Mech", rel); tab = "Mech"; railState = railState.onLocalSelect() }) { rel in target = ("Board", rel); tab = "Board"; railState = railState.onLocalSelect() }
+                case "Files": DataFilesTab(
+                    client: client,
+                    thread: thread,
+                    start: ["kicad_pcb", "kicad_sch", "pcbdoc", "schdoc"].contains(ext(openFile)) ? "" : openFile,
+                    line: line,
+                    refreshKey: "\(liveThread?.state ?? "")|\(liveThread?.updatedAt ?? 0)",
+                    onListingChanged: { filesListingSig = $0 }
+                ) { target = $0; tab = $0.tab; railState = railState.onLocalSelect() }
+                case "Browser": DataBrowserTab(client: client, thread: thread)
+                case "": Color.clear
+                default: DataBrowserTab(client: client, thread: thread)
+                }
+            }
+        }
+        .modifier(DShortPane(short: $short, vertical: verticalSize))
+        .onAppear {
+            if let step = session?.live { session?.live = nil; goLive(step) }
+            #if DEBUG
+            client.agentLive.act(thread: thread.id)
+            #endif
+        }
+        .background(BackplaneDesign.background)
+        // (beside its thread the title is already there)
+        .modifier(ViewerBar(title: paneClose != nil ? Tr.t("Viewer") : thread.title.isEmpty ? Tr.t("New thread") : thread.title, hidden: oneBar))
+        .onChange(of: hasRail) { _, now in
+            railState = railState.onFeatureChanged(hasRail: now)
+        }
+        .task(id: filesKey) {
+            if let loadedScope, loadedScope != scope {
+                files = nil; self.loadedScope = nil; linkedBoard = ""; boardPick = ""; target = nil
+                sheetPick = ""; instance = ""; focus = nil
+            }
+            guard online else { return }
+            if files == nil {
+                // a slow or dropped answer is asked again (three tries): without it the picker and the pages' files never came until the viewer was reopened
+                for i in 0..<3 {
+                    let reply = await client.viewerFiles(thread.id)
+                    guard !Task.isCancelled else { return }
+                    if let reply { accept(reply, scope: scope); break }
+                    try? await Task.sleep(nanoseconds: UInt64(1_500_000_000 * (i + 1)))
+                    guard !Task.isCancelled else { return }
+                }
+            } else if let updated = await client.viewerFiles(thread.id), !Task.isCancelled {
+                accept(updated, scope: scope)
+            }
+            if !client.has("rail") && !(files?.pcb ?? "").isEmpty && tab == "Files" && openFile.isEmpty && railState.localSelectionSeq == 0 { tab = "Board" }
+            #if DEBUG || BP_MEASURE
+            // a check without hands: BACKPLANE_VTAB opens that tab (BACKPLANE_SELECT=viewer:<thread> opens the viewer)
+            if let t = ProcessInfo.processInfo.environment["BACKPLANE_VTAB"], tabs.contains(t) { tab = t; railState = railState.onLocalSelect() }
+            #endif
+        }
+        .task(id: railKey) {
+            if !hasRail {
+                railState = railState.onFeatureChanged(hasRail: false)
+                return
+            }
+            guard online else { return }
+            let (nextState, req) = railState.beginRequest(threadId: thread.id, hasRail: true)
+            railState = nextState
+            let got: DViewerRailReply?
+            switch ViewerRail.railTarget(threadId: thread.id, hasProjectRail: hasProjectRail) {
+            case .project(let pid):
+                if let projReply = await client.viewerRailProject(pid, page: ViewerRail.idForTab(tab), diff: tab == "Diff") {
+                    got = projReply
                 } else {
-                    railState = railState.onFailure(req, hasRail: client.has("rail"))
+                    got = await client.viewerRail(thread.id, page: ViewerRail.idForTab(tab), diff: tab == "Diff")
                 }
+            case .thread(let tid):
+                got = await client.viewerRail(tid, page: ViewerRail.idForTab(tab), diff: tab == "Diff")
             }
-        loads
-            .onDisappear {
-                session?.scope = scope
-                session?.tab = tab
-                session?.board = boardPick
-                session?.sheet = sheetPick
-                session?.instance = instance
-                session?.drafts = drafts
-                client.stopWatching(thread.id)
-            }
-            .onChange(of: target?.path) { _, path in
-                // A file selected in Files must also drive the picker, 3D and BOM.
-                if let path, let files { selectBoard(for: path, in: files) }
-            }
-            .onChange(of: files?.boards) { _, _ in
-                if let path = target?.path, let files { selectBoard(for: path, in: files) }
-            }
-            .onChange(of: sheets) { _, rows in
-                if let path = pendingSheet, let match = DSheet.match(rows, path: path) {
-                    pendingSheet = nil
-                    sheetPick = match.file == rows.first?.file ? "" : match.file
-                    instance = match.id
+            if let got {
+                let out = railState.onReply(
+                    req,
+                    entries: got.rail,
+                    has: got.has,
+                    hasRail: client.has("rail"),
+                    gerbersSupported: client.has("gerbers"),
+                    currentTab: tab,
+                    hasFileLink: !openFile.isEmpty,
+                    openedTab: target?.tab ?? ""
+                )
+                if out.refetch {
+                    railRefreshTick += 1
+                } else if out.accepted {
+                    railState = out.state
+                    if out.stopWatch {
+                        client.stopWatching(thread.id)
+                    }
+                    if out.tab != tab { target = nil }
+                    tab = out.tab
                 }
+            } else {
+                railState = railState.onFailure(req, hasRail: client.has("rail"))
             }
-            .onChange(of: focus) { _, next in if next == nil { pendingSheet = nil } }
-            .onChange(of: boardPick) { _, _ in pendingSheet = nil; sheetPick = ""; instance = ""; standaloneRoot = ""; focus = nil; mgmtOpen = "" }
-            .onChange(of: tab) { _, _ in mgmtOpen = ""; if let f = focus, f.point != nil && tab != f.page { focus = nil } }
-            .sheet(isPresented: Binding(get: { choosing != nil }, set: { if !$0 { choosing = nil } })) { choices(scope) }
+        }
+        .onDisappear {
+            session?.scope = scope
+            session?.tab = tab
+            session?.board = boardPick
+            session?.sheet = sheetPick
+            session?.instance = instance
+            session?.drafts = drafts
+            client.stopWatching(thread.id)
+        }
+        .onChange(of: target?.path) { _, path in
+            // A file selected in Files must also drive the picker, 3D and BOM.
+            if let path, let files { selectBoard(for: path, in: files) }
+        }
+        .onChange(of: files?.boards) { _, _ in
+            if let path = target?.path, let files { selectBoard(for: path, in: files) }
+        }
+        .onChange(of: sheets) { _, rows in
+            if let path = pendingSheet, let match = DSheet.match(rows, path: path) {
+                pendingSheet = nil
+                sheetPick = match.file == rows.first?.file ? "" : match.file
+                instance = match.id
+            }
+        }
+        .onChange(of: focus) { _, next in if next == nil { pendingSheet = nil } }
+        .onChange(of: boardPick) { _, _ in pendingSheet = nil; sheetPick = ""; instance = ""; standaloneRoot = ""; focus = nil; mgmtOpen = "" }
+        .onChange(of: tab) { _, _ in mgmtOpen = ""; if let f = focus, f.point != nil && tab != f.page { focus = nil } }
+        .sheet(isPresented: Binding(get: { choosing != nil }, set: { if !$0 { choosing = nil } })) {
+            if choosing == "boards", let on = files?.board(boardPick) {
+                DataPickerList(title: Tr.t("Boards"), search: (files?.boards.count ?? 0) > 6, rows: (files?.boards ?? []).map { b in let (n, f) = boardName(b.label); return DataPickerRow(id: b.value, name: n, sub: [f, b.isDefault ? Tr.t("Default board") : ""].filter { !$0.isEmpty }.joined(separator: " · "), on: b.value == on.value, depth: 0) }) { v in
+                    defer { choosing = nil }
+                    guard scope == loadedScope, scope == preference, let files, files.boards.contains(where: { $0.value == v }) else { return }
+                    scope.pick(v, available: files.boards.map(\.value))
+                    linkedBoard = ""; boardPick = v; target = nil; sheetPick = ""; instance = ""; standaloneRoot = ""
+                }
+            } else {
+                let cur = target?.tab == "Schematic" ? target!.path : (sheetPick.isEmpty ? (files?.board(boardPick)?.sch ?? "") : sheetPick)
+                let current = DSheet.active(sheets, path: cur, instanceId: instance, root: files?.root ?? "") ?? sheets.first
+                DataPickerList(title: Tr.t("Sheets"), search: sheets.count > 10, rows: sheets.enumerated().map { i, s in DataPickerRow(id: s.id, name: s.name, sub: (s.file as NSString).lastPathComponent, on: s.id == current?.id, depth: s.depth, path: DSheet.path(sheets, i)) }) { v in openSheet(v); choosing = nil }
+            }
+        }
     }
 }
 
-/// The project's multi-board systems as a list: the schematic and the 3D assembly are drawn by the desktop app. A press opens a board.
+/// The project's multi-board systems as a list. A press opens a board, or the 3D assembly on the Mech tab.
 struct DataSystemTab: View {
     let systems: [DBoardSystem]?
+    let openAssembly: (String) -> Void
     let open: (String) -> Void
     var body: some View {
         if let systems {
@@ -719,7 +817,6 @@ struct DataSystemTab: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        Text(Tr.k("gpui.c.system.desktop")).dui(13).foregroundStyle(BackplaneDesign.dim).padding(.horizontal, 14).padding(.vertical, 10)
                         ForEach(Array(systems.enumerated()), id: \.offset) { i, s in
                             // One stack for a whole system: a board's row is known by its place, which is the same in each system, and the lazy
                             // stack must not see two rows with one id.
@@ -732,6 +829,13 @@ struct DataSystemTab: View {
                                     if s.boards.isEmpty && s.unread.isEmpty { Text(Tr.k("gpui.c.system.no.boards")).dui(13).foregroundStyle(BackplaneDesign.dim) }
                                 }
                                 .padding(.horizontal, 14).padding(.vertical, 10)
+                                if !s.asmRel.isEmpty {
+                                    Button { openAssembly(s.asmRel) } label: {
+                                        Text(Tr.k("gpui.c.system.assembly")).dui(14, weight: .semibold).foregroundStyle(BackplaneDesign.accent)
+                                            .padding(.horizontal, 14).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain).accessibilityIdentifier("data.system.\(i).assembly")
+                                }
                                 ForEach(Array(s.boards.enumerated()), id: \.offset) { _, b in row(b, system: i) }
                             }
                         }
@@ -817,6 +921,8 @@ struct DViewerRailBadgeView: View {
 /// The bar a picker shows on the page: what it is, the choice whole, a line under it, and Change.
 struct DataPickerHead: View {
     let what: String; let name: String; let sub: String
+    /// One line, two pickers to a row: the name and that it opens a list
+    var compact = false
     var upAction: (() -> Void)? = nil
     var upLabel: String = ""
     let press: () -> Void
@@ -835,17 +941,24 @@ struct DataPickerHead: View {
                 .accessibilityIdentifier("data.viewer.sheets.up")
             }
             Button(action: press) {
-                HStack(spacing: 10) {
-                    Text(what.uppercased()).dmono(10).foregroundStyle(BackplaneDesign.dim)
+                if compact {
+                    HStack(spacing: 6) {
+                        Text(name).dmono(12, bold: true).foregroundStyle(BackplaneDesign.text).lineLimit(1).truncationMode(.middle)
+                        Image(systemName: "chevron.up.chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(BackplaneDesign.accent)
+                        Spacer(minLength: 0)
+                    }.padding(.horizontal, 12).frame(minHeight: 44).contentShape(Rectangle())
+                        .accessibilityElement(children: .ignore).accessibilityLabel(streamed(what + ": " + name)).accessibilityValue(streamed(sub))
+                } else { HStack(spacing: 10) {
+                    Text(what.uppercased()).dmono(10).foregroundStyle(BackplaneDesign.dim).fixedSize(horizontal: true, vertical: false)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(name).dmono(13, bold: true).foregroundStyle(BackplaneDesign.text).lineLimit(2)
+                        Text(name).dmono(13, bold: true).foregroundStyle(BackplaneDesign.text).lineLimit(2).multilineTextAlignment(.leading)
                         if !sub.isEmpty { Text(sub).dmono(10).foregroundStyle(BackplaneDesign.dim).lineLimit(1).truncationMode(.head) }
-                    }
-                    Spacer(minLength: 0)
-                    Text(Tr.t("Change")).dmono(12, bold: true).foregroundStyle(BackplaneDesign.accent)
-                }.padding(.horizontal, 12).padding(.vertical, 8).frame(minHeight: 44).contentShape(Rectangle())
+                    }.layoutPriority(1)
+                    Spacer(minLength: 4)
+                    Text(Tr.t("Change")).dmono(12, bold: true).foregroundStyle(BackplaneDesign.accent).fixedSize(horizontal: true, vertical: false)
+                }.padding(.horizontal, 12).padding(.vertical, 8).frame(minHeight: 44).contentShape(Rectangle()) }
             }.buttonStyle(.plain)
-        }.overlay(alignment: .bottom) { DLine() }
+        }.background(BackplaneDesign.panel).overlay(alignment: .bottom) { DLine() }.dChromeCap()
     }
 }
 /// `path`: a sheet's parent path ("Power / Regulators"), shown in place of `sub` while a search lists the rows flat.
@@ -858,9 +971,23 @@ struct DataPickerList: View {
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         VStack(spacing: 0) {
-            HStack { Text(title.uppercased()).dmono(11).foregroundStyle(BackplaneDesign.dim); Spacer(); Button { dismiss() } label: { Text(Tr.t("Done")).dmono(13, bold: true).foregroundStyle(BackplaneDesign.accent) } }
-                .padding(.horizontal, 14).frame(height: 48)
-            if search { TextField(Tr.t("Search"), text: $q).dmono(13).textInputAutocapitalization(.never).autocorrectionDisabled().padding(10).background(BackplaneDesign.panel).padding(.horizontal, 14).padding(.bottom, 6) }
+            HStack {
+                Text(title.uppercased()).dmono(11).foregroundStyle(BackplaneDesign.dim)
+                Spacer()
+                Button { dismiss() } label: {
+                    Text(Tr.t("Done")).dmono(13, bold: true).foregroundStyle(BackplaneDesign.accent)
+                        .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                        .contentShape(Rectangle())
+                }.buttonStyle(.plain)
+            }
+            .padding(.horizontal, 14).frame(minHeight: 48)
+            if search {
+                TextField(Tr.t("Search"), text: $q)
+                    .dmono(13).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .padding(.horizontal, 12).frame(minHeight: 44)
+                    .dbox(fill: BackplaneDesign.panel)
+                    .padding(.horizontal, 14).padding(.bottom, 8)
+            }
             DLine()
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -926,6 +1053,8 @@ struct DataPlotTab: View {
     var awaitingSheet: String?
     var file = ""
     var root = ""
+    /// To an agent's step on another page or file
+    var go: (AgentActivity) -> Void = { _ in }
     @Binding var focus: DesignFocus?
     @Binding var drafts: [String: DesignDraft]
     @State private var pins: [ReviewPin] = []
@@ -948,7 +1077,21 @@ struct DataPlotTab: View {
     @State private var error = ""
     @State private var cameraController = PlotCameraController()
     @State private var mapLegend = CGSize.zero
+    @State private var watch = DesignWatch()
+    @Environment(DuoDeck.self) private var deck: DuoDeck?
+    @State private var mode = ViewerMode.move
+    @Environment(\.barEdge) private var barEdge
     private var three: Bool { kind == "3d" }
+    /// There is a thread to send marks to.
+    private var markable: Bool { comparing.isEmpty && !thread.id.hasPrefix("project-home-") && client.threads.contains { $0.id == thread.id } }
+    private var boxes: Bool { (kind == "board" || kind == "schematic") && comparing.isEmpty && client.boxSelects(thread) }
+    /// The file on show, from the project's folder
+    private var shownFile: String { relative.isEmpty ? (path.isEmpty ? file : path) : relative }
+    private func boxed(_ r: CGRect, _ frame: PlotFrame?) {
+        guard boxes, let frame, let canvas = cameraController.canvas else { return }
+        clearPick()
+        watch.box(r, on: canvas, frame: frame, kind: kind == "schematic" ? .schematic : .board, file: shownFile, layers: layers, client: client, thread: thread.id)
+    }
     var body: some View {
         let head = three ? "0|" : kind == "schematic" ? "1|" : "0|"
         let expected = PlotStore.keys(kind: kind, root: root, path: path)
@@ -958,23 +1101,18 @@ struct DataPlotTab: View {
             return plot
         }
         let mesh = three ? client.plots.mesh.flatMap { $0.key.hasPrefix("2|") ? $0 : nil } : nil
-        let draft = reviewing ? frame.flatMap { drafts[$0.key] } : nil
+        let markKey = !markable ? "" : three ? (mesh?.mesh == nil ? "" : mesh!.key) : (frame?.none.isEmpty == true ? frame!.key : "")
+        let draft = drafts[markKey]
+        let drawing = mode.tool != nil && draft != nil
         let parts = mesh.flatMap { client.plots.parts.parts($0.key) }
+        let live: LiveSteps = kind == "gerbers" || !comparing.isEmpty ? ([], []) : client.agentLive.steps(kind: three ? "board" : kind, file: three ? path : shownFile, root: root, thread: thread.id)
         let present = Set(frame?.chunks.map { $0.layer } ?? [])
         let bits = present.filter { $0 >= 0 && $0 < 32 }.reduce(UInt32(0)) { $0 | (1 << UInt32($1)) }
         let netMap = panel == "power" && !three && comparing.isEmpty ? frame.flatMap { client.power.map?.on($0.key) } : nil
         ZStack(alignment: .topLeading) {
             if let v = plainViewer(open: three ? "3d" : kind, source: kind + "|" + path, picked: picked, off: layers?.off ?? 0, dim: layers?.dim ?? 0, lift: layers?.lift ?? 255, light: scheme == .light) {
-                PlotCanvasView(frame: (frame?.none.isEmpty ?? true) ? frame : nil, mesh: mesh, parts: parts, scope: thread.id, viewer: v, cameraController: cameraController, pick: { p in
-                    // The canvas has already resolved overlapping pieces. A miss deselects.
-                    clearPick()
-                    guard let (at, idx) = p, let f = frame else { info = ""; picked = ""; return }
-                    picked = "\(at),\(idx)"
-                    Task { let t = await client.info(f.key, at: at, idx: idx); if client.plots.frame?.at == f.at && picked == "\(at),\(idx)" { info = t.isEmpty ? "piece \(at),\(idx)" : t } }
-                }, sheet: openSheet, onNote: { x, y in
-                    if reviewing { note = DesignNote(x: x, y: y) }
-                }, onPin: { note = DesignNote(parent: $0) }, pins: reviewing ? pins : [], draft: draft,
-                    highlights: hits, focusID: jump, focusPoint: point, childSheets: kind == "schematic" ? DSheet.children(sheets, of: path.isEmpty ? (sheets.first?.file ?? file) : path, instanceId: sheetInstance, root: root) : [], netMap: netMap, mapLegend: mapLegend)
+                surface(v, frame: frame, mesh: mesh, parts: parts, draft: draft, live: live, netMap: netMap)
+                .ignoresSafeArea(.keyboard)
                 .accessibilityIdentifier("data.viewer.surface")
                 .accessibilityValue([frame?.key, mesh?.mesh == nil ? nil : mesh?.key].compactMap { $0 }.joined(separator: "\n")) // what is on show, by the hub's keys (the switch tests read it)
             }
@@ -995,18 +1133,17 @@ struct DataPlotTab: View {
             }
             if let frame, frame.badReference { PlotRetry(plots: client.plots, frame: frame) }
             else if !say.isEmpty && three && mesh?.mesh != nil {
-                // a model on show stays; why it may be old is said above it
-                Text(Tr.t(say)).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary).padding(8).background(BackplaneDesign.panel.opacity(0.85)).padding(8).accessibilityIdentifier("data.viewer.note")
+                // a model on show stays; why it may be old is said over it
+                Text(Tr.t(say)).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary).padding(8).background(BackplaneDesign.panel.opacity(0.85)).padding(8)
+                    .padding(.top, 54) // under the orientation triad and the view controls
+                    .allowsHitTesting(false).accessibilityIdentifier("data.viewer.note")
             }
             else if !say.isEmpty { Text(Tr.t(say)).font(.system(.footnote, design: .monospaced)).foregroundStyle(.secondary).padding(24).frame(maxWidth: .infinity, maxHeight: .infinity) }
             else if three && (mesh?.mesh == nil || mesh?.decoding == true) { DLoading(text: Tr.t("Loading 3D model…")) }
             else if frame == nil && !three { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
-            if let draft {
-                DesignMarkupBar(client: client, thread: thread.id, camera: cameraController, layers: layers, draft: draft) {
-                    drafts[draft.key] = nil
-                }
-            } else if !three, let frame, !present.isEmpty {
-                controls(frame, bits: bits, present: present)
+            if !three, !present.isEmpty {
+                if barEdge == nil { controls() }
+                menus(bits: bits, present: present)
             }
             if kind == "schematic", let focus, focus.name == "ref", hits.isEmpty, !info.isEmpty,
                let other = sheets.first(where: { $0.refs.contains(focus.value) }), other.file != file {
@@ -1015,7 +1152,7 @@ struct DataPlotTab: View {
                         .padding(.horizontal, 12).frame(minHeight: 44).background(BackplaneDesign.panel)
                 }.padding(.top, 54)
             }
-            if !info.isEmpty && draft == nil && !menu && refs == nil && !Mgmt.beside.contains(panel) {
+            if !info.isEmpty && !drawing && draft?.writing == nil && !menu && refs == nil && !Mgmt.beside.contains(panel) {
                 let openTarget = kind == "schematic" ? DSheet.sheetTarget(info: info, sheets: sheets, currentFile: path.isEmpty ? (sheets.first?.file ?? file) : path, instanceId: sheetInstance, root: root) : nil
                 GeometryReader { geo in
                     DesignInspector(
@@ -1031,6 +1168,22 @@ struct DataPlotTab: View {
                 }
             }
         }
+        .overlay(alignment: .topLeading) {
+            if !drawing && !menu && refs == nil { DesignCorner(live: live, watch: watch, top: three ? 84 : barEdge == nil ? 62 : 8, go: go) }
+        }
+        .overlay(alignment: .bottom) { if boxes && !drawing && draft?.writing == nil { SelectionPrompt(client: client, thread: thread.id) } }
+        .modifier(ViewerModes(client: client, thread: thread.id, modes: has && (frame != nil || mesh != nil) ? ViewerMode.main(selects: markable, marks: !markKey.isEmpty) : [],
+                              mode: $mode, draft: draft, model: three, boxes: boxes, covered: menu || refs != nil || (!info.isEmpty && !drawing) || (boxes && !drawing && SelectionPrompt.shows(client, thread.id, deck)), actions: !three && !present.isEmpty ? actions : [], camera: cameraController, send: send, sent: {
+            drafts[markKey] = nil
+            mode = .move
+        }))
+        .onChange(of: markKey + "|" + mode.id, initial: true) {
+            if mode.tool != nil, !markKey.isEmpty, drafts[markKey] == nil { drafts[markKey] = DesignDraft(key: markKey) }
+            watch.boxing = mode == .select && boxes
+            if mode.tool != nil { menu = false; refs = nil; clearPick() }
+        }
+        .onAppear { cameraController.onUserCamera = { [watch] in watch.touched() } }
+        .task(id: DesignWatch.Key(live.here, at: three ? nil : frame?.at)) { await watch.resolve(live.here, frame: three ? nil : frame, client: client) }
         .sheet(isPresented: $searching) {
             DesignSearch { next in clearPick(); focus = next }
         }
@@ -1054,8 +1207,8 @@ struct DataPlotTab: View {
         }
         // a new map: the whole drawing in view
         .onChange(of: netMap.map(ObjectIdentifier.init)) { was, now in if was == nil, now != nil { cameraController.fit() } }
-        .task(id: ProbeRequest(at: frame?.at, focus: focus, drawing: draft != nil, awaiting: awaitingSheet)) {
-            guard let frame, !three, frame.none.isEmpty, draft == nil else { return }
+        .task(id: ProbeRequest(at: frame?.at, focus: focus, drawing: drawing, awaiting: awaitingSheet)) {
+            guard let frame, !three, frame.none.isEmpty, !drawing else { return }
             if focus == nil {
                 if jump != nil { hits = []; info = ""; jump = nil; point = nil }
                 return
@@ -1073,6 +1226,23 @@ struct DataPlotTab: View {
             do { try await client.watch(thread.id, kind: kind, path: path, tree: tree) } catch { self.error = error.localizedDescription }
         }
         .task(id: "\(kind)|\(path)|\(bits)") { if !three && bits != 0 { act("", "", bits) } }
+    }
+    /// The plot itself, out of `body` for the type checker's sake.
+    private func surface(_ v: Viewer, frame: PlotFrame?, mesh: MeshFrame?, parts: PartsFrame?, draft: DesignDraft?, live: LiveSteps, netMap: NetMap?) -> some View {
+        let drawn = (frame?.none.isEmpty ?? true) ? frame : nil
+        let kids: [DSheet] = kind == "schematic" ? DSheet.children(sheets, of: path.isEmpty ? (sheets.first?.file ?? file) : path, instanceId: sheetInstance, root: root) : []
+        return PlotCanvasView(frame: drawn, mesh: mesh, parts: parts, scope: thread.id, viewer: v, cameraController: cameraController, pick: { p in
+            // The canvas has already resolved overlapping pieces. A miss deselects.
+            clearPick()
+            guard let (at, idx) = p, let f = frame else { info = ""; picked = ""; return }
+            picked = "\(at),\(idx)"
+            Task { let t = await client.info(f.key, at: at, idx: idx); if client.plots.frame?.at == f.at && picked == "\(at),\(idx)" { info = t.isEmpty ? "piece \(at),\(idx)" : t } }
+        }, sheet: openSheet, onNote: { x, y in
+            if reviewing { note = DesignNote(x: x, y: y) }
+        }, onPin: { note = DesignNote(parent: $0) }, pins: reviewing ? pins : [], draft: draft, tool: mode.tool,
+            highlights: hits, focusID: jump, focusPoint: point, childSheets: kids, netMap: netMap, mapLegend: mapLegend,
+            boxing: mode == .select && boxes, onBox: { boxed($0, frame) }, boxKept: watch.kept(client, thread.id),
+            marks: live.here.isEmpty ? [] : watch.marks, follow: live.here.isEmpty ? nil : watch.follow)
     }
     private struct ProbeRequest: Equatable { var at: Date?; var focus: DesignFocus?; var drawing: Bool; var awaiting: String? }
 
@@ -1108,42 +1278,66 @@ struct DataPlotTab: View {
         } catch { if !Task.isCancelled { info = error.localizedDescription } }
     }
 
-    @ViewBuilder private func controls(_ frame: PlotFrame, bits: UInt32, present: Set<Int>) -> some View {
+    /// To the thread: the hub draws the marks of a board or a schematic on the design itself; of anything else the view goes as a picture.
+    private func send(_ draft: DesignDraft) async throws {
+        guard let canvas = cameraController.canvas else { return }
+        if reviewing && (kind == "board" || kind == "schematic") {
+            try await client.sendMarks(draft, on: canvas, to: thread.id, layers: layers, light: scheme == .light)
+        } else {
+            try client.sendPicture(draft, on: canvas, to: thread.id, view: three ? "3D view" : kind == "gerbers" ? "Gerber files" : kind, file: three ? path : shownFile)
+        }
+    }
+    private func search() { menu = false; refs = nil; searching = true }
+    private func comment() {
+        guard let c = cameraController.canvas else { return }
+        let m = c.viewport.mm(CGPoint(x: c.bounds.midX, y: c.bounds.midY))
+        note = DesignNote(x: Double(m[0]), y: Double(m[1]))
+    }
+    private func compare() {
+        menu = false
+        if !comparing.isEmpty { close() } else if refs != nil { refs = nil } else { Task { refs = await client.refs(thread.id) } }
+    }
+    /// The same as the row over the plot, for the bar at the side: the ones used most first, the system puts the last ones in its menu.
+    private var actions: [ViewerAction] {
+        var out = [ViewerAction(id: "design.fit", title: Tr.k("viewer.fit"), icon: "arrow.up.left.and.arrow.down.right") { cameraController.fit() }]
+        if let l = layers { out.append(ViewerAction(id: "data.viewer.layers", title: Tr.t(l.layerHead), icon: "square.3.layers.3d", on: l.layerMode > 0 || menu) { refs = nil; menu.toggle() }) }
+        guard kind != "gerbers" else { return out }
+        out.append(ViewerAction(id: "design.search", title: Tr.k("common.search"), icon: "magnifyingglass", act: search))
+        if reviewing { out.append(ViewerAction(id: "design.comment", title: Tr.k("native.review.comment"), icon: "bubble.left", act: comment)) }
+        out.append(ViewerAction(id: comparing.isEmpty ? "data.viewer.compare" : "data.viewer.compare.close", title: Tr.t(comparing.isEmpty ? "Compare" : "Close compare"), icon: "rectangle.on.rectangle", on: refs != nil || !comparing.isEmpty, act: compare))
+        return out
+    }
+    private func controls() -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 0) {
+            HStack(spacing: 4) {
                 if let l = layers {
                     chip(Tr.t(l.layerHead), id: "data.viewer.layers", on: l.layerMode > 0 || menu) { refs = nil; menu.toggle() }
                 }
-                Button { cameraController.fit() } label: { Image(systemName: "arrow.up.left.and.arrow.down.right").frame(width: 44, height: 44) }
+                Button { cameraController.fit() } label: { Image(systemName: "arrow.up.left.and.arrow.down.right").frame(width: 44, height: 44).contentShape(Rectangle()) }
                     .accessibilityLabel(Tr.k("viewer.fit")).accessibilityIdentifier("design.fit")
                 if kind != "gerbers" {
-                    Button { menu = false; refs = nil; searching = true } label: { Image(systemName: "magnifyingglass").frame(width: 44, height: 44) }
+                    Button(action: search) { Image(systemName: "magnifyingglass").frame(width: 44, height: 44).contentShape(Rectangle()) }
                         .accessibilityLabel(Tr.k("common.search")).accessibilityIdentifier("design.search")
                     if reviewing {
-                        Button { menu = false; refs = nil; clearPick(); drafts[frame.key] = DesignDraft(key: frame.key) } label: {
-                            Image(systemName: "pencil.and.scribble").frame(width: 44, height: 44)
-                        }.accessibilityLabel(Tr.k("gpui.redline.open")).accessibilityIdentifier("design.markup")
-                        Button {
-                            if let c = cameraController.canvas {
-                                let m = c.viewport.mm(CGPoint(x: c.bounds.midX, y: c.bounds.midY))
-                                note = DesignNote(x: Double(m[0]), y: Double(m[1]))
-                            }
-                        } label: { Image(systemName: "bubble.left").frame(width: 44, height: 44) }
+                        Button(action: comment) { Image(systemName: "bubble.left").frame(width: 44, height: 44).contentShape(Rectangle()) }
                             .accessibilityLabel(Tr.k("native.review.comment")).accessibilityIdentifier("design.comment")
                     }
-                    if comparing.isEmpty {
-                        chip(Tr.t("Compare"), id: "data.viewer.compare", on: refs != nil) { menu = false; if refs != nil { refs = nil } else { Task { refs = await client.refs(thread.id) } } }
-                    } else {
-                        chip(Tr.t("Close compare"), id: "data.viewer.compare.close", on: true) { close() }
-                    }
+                    chip(Tr.t(comparing.isEmpty ? "Compare" : "Close compare"), id: comparing.isEmpty ? "data.viewer.compare" : "data.viewer.compare.close", on: refs != nil || !comparing.isEmpty, compare)
                 }
-            }.background(BackplaneDesign.panel, in: RoundedRectangle(cornerRadius: DRadius.control))
-        }.fixedSize(horizontal: false, vertical: true).padding(6)
-        if menu, let layers { DataLayerMenu(layers: layers, present: present) { a, v in act(a, v, bits) }.padding(.top, 54).padding(.leading, 6) }
-        if let rows = refs { DataRefMenu(rows: rows) { c in refs = nil; open(c) }.padding(.top, 54).padding(.leading, 6) }
+            }
+            .padding(.horizontal, 4)
+            .background(BackplaneDesign.panel.opacity(0.94), in: RoundedRectangle(cornerRadius: DRadius.control))
+            .overlay(RoundedRectangle(cornerRadius: DRadius.control).stroke(BackplaneDesign.line, lineWidth: 1))
+        }.fixedSize(horizontal: false, vertical: true).padding(8).dChromeCap()
+    }
+    @ViewBuilder private func menus(bits: UInt32, present: Set<Int>) -> some View {
+        let top: CGFloat = barEdge == nil ? 58 : 8
+        if menu, let layers { DataLayerMenu(layers: layers, present: present) { a, v in act(a, v, bits) }.padding(.top, top).padding(.horizontal, 8) }
+        if let rows = refs { DataRefMenu(rows: rows) { c in refs = nil; open(c) }.padding(.top, top).padding(.horizontal, 8) }
     }
     private func chip(_ label: String, id: String, on: Bool, _ tap: @escaping () -> Void) -> some View {
-        Button(action: tap) { Text(label).dui(13, weight: .medium).foregroundStyle(on ? BackplaneDesign.accent : BackplaneDesign.text).padding(.horizontal, 12).frame(minHeight: 36).background(BackplaneDesign.raised, in: RoundedRectangle(cornerRadius: DRadius.control)).overlay(RoundedRectangle(cornerRadius: DRadius.control).stroke(on ? BackplaneDesign.accent : BackplaneDesign.line, lineWidth: 1)) }
+        Button(action: tap) { Text(label).dui(13, weight: .medium).foregroundStyle(on ? BackplaneDesign.accent : BackplaneDesign.text).padding(.horizontal, 12).frame(minHeight: 36).background(BackplaneDesign.raised, in: RoundedRectangle(cornerRadius: DRadius.control)).overlay(RoundedRectangle(cornerRadius: DRadius.control).stroke(on ? BackplaneDesign.accent : BackplaneDesign.line, lineWidth: 1)).contentShape(Rectangle()) }
+            .buttonStyle(.plain)
             .accessibilityIdentifier(id)
     }
     /// A press: the hub answers what it does; a comparison on show keeps its marks to the active layer.
@@ -1194,12 +1388,16 @@ struct DataLayerMenu: View {
                     }
                 }
                 if layers.layerReset {
-                    Button { act("reset", "") } label: { Text(Tr.t("Reset layers")).font(.system(.footnote, design: .monospaced)).foregroundStyle(BackplaneDesign.accent) }
-                        .accessibilityIdentifier("data.layer.reset")
+                    Button { act("reset", "") } label: {
+                        Text(Tr.t("Reset layers")).font(.system(.footnote, design: .monospaced)).foregroundStyle(BackplaneDesign.accent)
+                            .frame(minHeight: 44, alignment: .leading).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("data.layer.reset")
                 }
             }.padding(8)
         }
-        .frame(maxHeight: 420).fixedSize(horizontal: true, vertical: false).background(BackplaneDesign.panel, in: RoundedRectangle(cornerRadius: DRadius.card)).overlay(RoundedRectangle(cornerRadius: DRadius.card).stroke(.secondary.opacity(0.4))).accessibilityIdentifier("data.layer.menu")
+        .frame(maxWidth: 320, maxHeight: 420).background(BackplaneDesign.panel, in: RoundedRectangle(cornerRadius: DRadius.card)).overlay(RoundedRectangle(cornerRadius: DRadius.card).stroke(BackplaneDesign.line, lineWidth: 1)).accessibilityIdentifier("data.layer.menu")
     }
 }
 
@@ -1209,16 +1407,26 @@ struct DataRefMenu: View {
     let pick: (String) -> Void
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 8) {
-                if rows.isEmpty { Text(Tr.t("No versions to compare with")).font(.system(.footnote, design: .monospaced)).foregroundStyle(.secondary) }
+            VStack(alignment: .leading, spacing: 2) {
+                if rows.isEmpty { Text(Tr.t("No versions to compare with")).font(.system(.footnote, design: .monospaced)).foregroundStyle(.secondary).padding(8) }
                 ForEach(rows, id: \.self) { r in
                     Button { pick(r.commit) } label: {
-                        HStack(spacing: 8) { Text(Tr.t(r.kind)).foregroundStyle(.secondary); Text(r.label) }.font(.system(.footnote, design: .monospaced))
-                    }.accessibilityIdentifier("data.compare.\(r.commit)")
+                        HStack(spacing: 8) {
+                            Text(Tr.t(r.kind)).foregroundStyle(BackplaneDesign.dim).fixedSize(horizontal: true, vertical: false)
+                            Text(r.label).foregroundStyle(BackplaneDesign.text).lineLimit(1).truncationMode(.tail)
+                            Spacer(minLength: 0)
+                        }
+                        .font(.system(.footnote, design: .monospaced))
+                        .padding(.horizontal, 8)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("data.compare.\(r.commit)")
                 }
             }.padding(8)
         }
-        .frame(maxHeight: 420).fixedSize(horizontal: true, vertical: false).background(BackplaneDesign.panel, in: RoundedRectangle(cornerRadius: DRadius.card)).overlay(RoundedRectangle(cornerRadius: DRadius.card).stroke(.secondary.opacity(0.4))).accessibilityIdentifier("data.compare.menu")
+        .frame(maxWidth: 320, maxHeight: 420).background(BackplaneDesign.panel, in: RoundedRectangle(cornerRadius: DRadius.card)).overlay(RoundedRectangle(cornerRadius: DRadius.card).stroke(BackplaneDesign.line, lineWidth: 1)).accessibilityIdentifier("data.compare.menu")
     }
 }
 
@@ -1229,6 +1437,8 @@ struct DataMechTab: View {
     let client: DataClient
     let thread: DThread
     let open: String?
+    var go: (AgentActivity) -> Void = { _ in }
+    @Binding var drafts: [String: DesignDraft]
     @State private var parts: [String]?
     @State private var part: String?
     @State private var solidCraftTarget: DSolidCraftTarget?
@@ -1271,7 +1481,7 @@ struct DataMechTab: View {
                     }.background(BackplaneDesign.panel).dChromeCap()
                     DLine()
                     if let p = active {
-                        DataMechSolid(client: client, thread: thread, path: p)
+                        DataMechSolid(client: client, thread: thread, path: p, go: go, drafts: $drafts)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
@@ -1279,6 +1489,7 @@ struct DataMechTab: View {
         }
         .background(BackplaneDesign.view)
         .task { parts = await client.mech(thread.id); if let o = open { part = o } }
+        .onChange(of: open) { _, o in if let o { part = o } }
         .fullScreenCover(item: $solidCraftTarget) { t in
             DataSolidCraftWebSheet(client: client, thread: thread, path: t.id)
         }
@@ -1288,15 +1499,29 @@ struct DataMechSolid: View {
     let client: DataClient
     let thread: DThread
     let path: String
+    var go: (AgentActivity) -> Void = { _ in }
     @State private var error = ""
     @State private var cameraController = PlotCameraController()
+    @State private var watch = DesignWatch()
+    @Environment(DuoDeck.self) private var deck: DuoDeck?
+    @State private var mode = ViewerMode.move
+    @Binding var drafts: [String: DesignDraft]
     var body: some View {
         let mesh = client.plots.mesh.flatMap { $0.key.hasSuffix("/" + path) ? $0 : nil } // the part asked for, never the board's model of the 3D tab
         let bodies = mesh?.mesh?.bodies ?? []
+        let live = client.agentLive.steps(kind: "mech", file: path, root: "", thread: thread.id)
+        let boxes = client.boxSelects(thread) && mesh?.mesh != nil
+        let markKey = mesh?.mesh != nil && !thread.id.hasPrefix("project-home-") && client.threads.contains { $0.id == thread.id } ? mesh!.key : ""
+        let draft = drafts[markKey]
         ZStack {
             if let v = plainViewer(open: "mech", source: "mech|" + path, picked: "", off: 0, dim: 0, lift: 255) {
-                PlotCanvasView(frame: nil, mesh: mesh, scope: thread.id, viewer: v, cameraController: cameraController, pick: { _ in })
-                    .ignoresSafeArea(.container, edges: .bottom)
+                PlotCanvasView(frame: nil, mesh: mesh, scope: thread.id, viewer: v, cameraController: cameraController, pick: { _ in },
+                               draft: draft, tool: mode.tool, boxing: mode == .select && boxes, onBox: { r in
+                                   guard boxes, let mesh, let canvas = cameraController.canvas else { return }
+                                   watch.box(r, on: canvas, mesh: mesh, file: path, client: client, thread: thread.id)
+                               }, boxKept: watch.kept(client, thread.id),
+                               working: !live.here.isEmpty, follow: live.here.isEmpty ? nil : watch.follow)
+                    .ignoresSafeArea(.container, edges: .bottom).ignoresSafeArea(.keyboard)
                     .accessibilityIdentifier("data.mech.surface")
                     .accessibilityValue(mesh?.mesh == nil ? "" : mesh!.key) // what is drawn, by its key (the tests read it)
             }
@@ -1304,7 +1529,7 @@ struct DataMechSolid: View {
                 CADViewerHUD(
                     controller: cameraController,
                     bodies: bodies,
-                    suppressBottomBar: false,
+                    suppressBottomBar: SelectionPrompt.shows(client, thread.id, deck),
                     resetKey: path
                 )
             }
@@ -1312,6 +1537,18 @@ struct DataMechSolid: View {
             if !say.isEmpty { Text(Tr.t(say)).font(.system(.footnote, design: .monospaced)).foregroundStyle(.secondary).padding(24) }
             else if mesh?.mesh == nil || mesh?.decoding == true { DLoading(text: Tr.t("Loading 3D model…")) }
         }
+        .overlay(alignment: .topLeading) { DesignCorner(live: live, watch: watch, top: 84, go: go) }
+        .overlay(alignment: .bottom) { if boxes && mode.tool == nil && draft?.writing == nil { SelectionPrompt(client: client, thread: thread.id) } }
+        .modifier(ViewerModes(client: client, thread: thread.id, modes: ViewerMode.main(selects: boxes, marks: !markKey.isEmpty), mode: $mode, draft: draft, model: true, boxes: boxes, covered: boxes && mode.tool == nil && SelectionPrompt.shows(client, thread.id, deck), camera: cameraController, send: { d in
+            guard let canvas = cameraController.canvas else { return }
+            try client.sendPicture(d, on: canvas, to: thread.id, view: "model", file: path)
+        }, sent: { drafts[markKey] = nil; mode = .move }))
+        .onChange(of: markKey + "|" + mode.id, initial: true) {
+            if mode.tool != nil, !markKey.isEmpty, drafts[markKey] == nil { drafts[markKey] = DesignDraft(key: markKey) }
+            watch.boxing = mode == .select && boxes
+        }
+        .onAppear { cameraController.onUserCamera = { [watch] in watch.touched() } }
+        .task(id: DesignWatch.Key(live.here, at: nil)) { await watch.resolve(live.here, frame: nil, client: client) }
         .task(id: path + "|\(client.conn == .online)") { error = ""; do { try await client.watch(thread.id, kind: "3d", path: path) } catch { self.error = error.localizedDescription } }
     }
 }
@@ -1479,7 +1716,10 @@ private struct CADViewerHUD: View {
                         CADTriadView(triad: triad, activePreset: activePreset)
                         Spacer(minLength: 4)
                         VStack(alignment: .trailing, spacing: 6) {
-                            utilityBar
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                utilityBar
+                            }
+                            .fixedSize(horizontal: false, vertical: true)
                             if openPopover == .shading { shadingPopover }
                             if openPopover == .bodies && bodies.count > 1 { bodiesPopover }
                         }
@@ -1487,11 +1727,14 @@ private struct CADViewerHUD: View {
                     Spacer(minLength: 0)
                     // Bottom row: thumb-reachable view presets + Fit
                     if !suppressBottomBar {
-                        HStack {
-                            if isLandscape { Spacer(minLength: 0) }
-                            presetBar
-                            if !isLandscape { EmptyView() }
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack {
+                                if isLandscape { Spacer(minLength: 0) }
+                                presetBar
+                            }
+                            .frame(maxWidth: .infinity, alignment: isLandscape ? .trailing : .center)
                         }
+                        .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .padding(.top, 10)
@@ -1851,6 +2094,10 @@ private struct DataSolidCraftWebSheet: View {
     @State private var stageLabel = ""
     @State private var diagLog: [String] = []
     @State private var copied = false
+    @State private var boxing = false
+    @State private var reportNonce = 0
+    /// What a box or Attach selection could not do
+    @State private var boxNote = ""
 
     // The hub bridge stages the sibling STEP parts an XML assembly needs.
     private var bundledDir: URL? { ext(path) == "stpx" ? nil : SolidCraftLocalServer.bundleDirectory() }
@@ -1891,6 +2138,16 @@ private struct DataSolidCraftWebSheet: View {
                     .font(.system(.subheadline, design: .monospaced))
                     .lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 0)
+                if ready, client.boxSelects(thread) {
+                    Button { boxNote = ""; reportNonce += 1 } label: {
+                        Image(systemName: "text.badge.plus").font(.system(size: 16, weight: .medium)).foregroundStyle(BackplaneDesign.text).frame(width: 44, height: 44).contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityLabel(Tr.k("viewer.box.attach")).accessibilityIdentifier("data.solidcraft.attach")
+                    Button { boxNote = ""; boxing.toggle(); Haptics.impact(.light) } label: {
+                        Image(systemName: "rectangle.dashed").font(.system(size: 16, weight: .medium)).foregroundStyle(boxing ? BackplaneDesign.onAccent : BackplaneDesign.text)
+                            .frame(width: 36, height: 36).background(boxing ? BackplaneDesign.accent : Color.clear, in: RoundedRectangle(cornerRadius: DRadius.control))
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityLabel(Tr.k("viewer.box")).accessibilityAddTraits(boxing ? .isSelected : []).accessibilityIdentifier("data.solidcraft.box")
+                }
                 if showSave {
                     Button {
                         guard ready, !saving, status?.copy != true else { return }
@@ -2062,6 +2319,9 @@ private struct DataSolidCraftWebSheet: View {
                 source: source,
                 saveNonce: saveNonce,
                 reloadNonce: reloadNonce,
+                boxing: boxing && ready,
+                reportNonce: reportNonce,
+                onSelection: { message, picture in selected(message, picture) },
                 onStage: { stage, detail, done, total in
                     stageLabel = stageText(stage: stage, detail: detail, done: done, total: total, fname: fname)
                 },
@@ -2086,6 +2346,20 @@ private struct DataSolidCraftWebSheet: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .topLeading) {
+            if !boxNote.isEmpty {
+                Text(verbatim: boxNote).dui(12).foregroundStyle(BackplaneDesign.warn).padding(.horizontal, 10).padding(.vertical, 7)
+                    .background(BackplaneDesign.panel.opacity(0.94), in: RoundedRectangle(cornerRadius: DRadius.control)).padding(8).allowsHitTesting(false).accessibilityIdentifier("viewer.box.note")
+            }
+        }
+        .overlay(alignment: .bottom) { SelectionPrompt(client: client, thread: thread.id, always: true) }
+    }
+    /// What SolidCraft says is selected goes to the thread's composer, by SolidCraft's own names.
+    private func selected(_ message: [String: Any], _ picture: Data?) {
+        if let error = message["error"] as? String, !error.isEmpty { boxNote = error; return }
+        guard let s = DesignSelection.solidcraft(file: path, message: message) else { boxNote = Tr.k("viewer.box.none"); return }
+        boxNote = client.attachSelection(s, picture: picture, to: thread.id) ? "" : Tr.k("viewer.box.nopicture")
+        Haptics.success()
     }
 }
 
@@ -2094,10 +2368,27 @@ private enum SolidCraftWebSource {
     case remote(url: URL, token: String)
 }
 
+/// The web view in a view of ours: WebKit holds back every recognizer on or inside a web view until the page has had the touch, and SolidCraft's canvas
+/// takes them all. The marquee's is on this one, outside of it.
+private final class SolidCraftWebHolder: UIView {
+    let web: WKWebView
+    init(_ web: WKWebView) {
+        self.web = web
+        super.init(frame: .zero)
+        web.frame = bounds
+        web.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addSubview(web)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+}
+
 private struct SolidCraftWKWebView: UIViewRepresentable {
     let source: SolidCraftWebSource
     let saveNonce: Int
     let reloadNonce: Int
+    var boxing = false
+    var reportNonce = 0
+    var onSelection: ([String: Any], Data?) -> Void = { _, _ in }
     let onStage: (String, String, Int64, Int64) -> Void
     let onDiag: (String) -> Void
     let onReady: () -> Void
@@ -2106,7 +2397,7 @@ private struct SolidCraftWKWebView: UIViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
-    func makeUIView(context: Context) -> WKWebView {
+    func makeUIView(context: Context) -> SolidCraftWebHolder {
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = WKWebsiteDataStore(forIdentifier: SolidCraftWebPolicy.dataStoreID)
         cfg.allowsInlineMediaPlayback = true
@@ -2158,6 +2449,7 @@ private struct SolidCraftWKWebView: UIViewRepresentable {
         })();
         """
         ucc.addUserScript(WKUserScript(source: diagScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        ucc.addUserScript(WKUserScript(source: SolidCraftWebPolicy.selectionScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
         ucc.add(context.coordinator, name: "backplane")
         cfg.userContentController = ucc
         let view = WKWebView(frame: .zero, configuration: cfg)
@@ -2166,12 +2458,21 @@ private struct SolidCraftWKWebView: UIViewRepresentable {
         view.navigationDelegate = context.coordinator
         view.scrollView.isScrollEnabled = false
         view.scrollView.bounces = false
+        let holder = SolidCraftWebHolder(view)
+        context.coordinator.marquee(on: holder)
         context.coordinator.load(view: view, source: source)
-        return view
+        return holder
     }
 
-    func updateUIView(_ view: WKWebView, context: Context) {
+    func updateUIView(_ holder: SolidCraftWebHolder, context: Context) {
+        let view = holder.web
         context.coordinator.parent = self
+        context.coordinator.drag?.pan.isEnabled = boxing
+        if context.coordinator.lastReportNonce != reportNonce {
+            context.coordinator.lastReportNonce = reportNonce
+            context.coordinator.boxed = nil
+            view.evaluateJavaScript("void (window.__bpSelect && window.__bpSelect.report('tap'))", completionHandler: nil)
+        }
         if context.coordinator.lastSaveNonce != saveNonce {
             context.coordinator.lastSaveNonce = saveNonce
             if saveNonce > 0 {
@@ -2186,7 +2487,8 @@ private struct SolidCraftWKWebView: UIViewRepresentable {
         }
     }
 
-    static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
+    static func dismantleUIView(_ holder: SolidCraftWebHolder, coordinator: Coordinator) {
+        let view = holder.web
         coordinator.localServer?.stop()
         coordinator.localServer = nil
         let store = view.configuration.websiteDataStore.httpCookieStore
@@ -2206,6 +2508,50 @@ private struct SolidCraftWKWebView: UIViewRepresentable {
         var allowedBaseURL: URL?
         var localServer: SolidCraftLocalServer?
         private var loadSeq = 0
+        var lastReportNonce = 0
+        private(set) var drag: MarqueeDrag?
+        private let over = PlotOverlay()
+        /// The box the page was asked about last
+        var boxed: CGRect?
+
+        /// One finger draws a box over the page; the page's own script asks SolidCraft what is in it.
+        func marquee(on holder: SolidCraftWebHolder) {
+            let view = holder.web
+            over.frame = holder.bounds
+            over.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            holder.addSubview(over)
+            let d = MarqueeDrag(on: holder)
+            d.moved = { [weak self] r in self?.over.show(marquee: r, picked: nil, parts: nil, whole: nil) }
+            d.done = { [weak self, weak view] r in
+                self?.boxed = r
+                Haptics.impact(.light)
+                view?.evaluateJavaScript("void (window.__bpSelect && window.__bpSelect.box(\(Int(r.minX)), \(Int(r.minY)), \(Int(r.maxX)), \(Int(r.maxY))))", completionHandler: nil)
+            }
+            drag = d
+        }
+        private func selection(_ body: [String: Any], _ view: WKWebView?) {
+            let box = body["cause"] as? String == "box" ? boxed : nil
+            boxed = nil
+            guard let view, body["error"] == nil, !((body["items"] as? [Any]) ?? []).isEmpty else {
+                over.show(marquee: nil, picked: nil, parts: nil, whole: nil)
+                parent.onSelection(body, nil); return
+            }
+            let size = view.bounds.size, part = box.map { ModelView.crop($0, in: size) } ?? CGRect(origin: .zero, size: size)
+            view.takeSnapshot(with: nil) { [weak self] page, _ in
+                guard let self else { return }
+                var png: Data?
+                if let page, part.width > 0, part.height > 0 {
+                    let f = UIGraphicsImageRendererFormat(); f.scale = min(view.contentScaleFactor, 2); f.opaque = true
+                    png = UIGraphicsImageRenderer(size: part.size, format: f).image { c in
+                        c.cgContext.translateBy(x: -part.minX, y: -part.minY)
+                        page.draw(in: CGRect(origin: .zero, size: size))
+                        self.over.layer.render(in: c.cgContext)
+                    }.pngData()
+                }
+                self.over.show(marquee: nil, picked: nil, parts: nil, whole: nil)
+                self.parent.onSelection(body, png)
+            }
+        }
 
         init(parent: SolidCraftWKWebView) {
             self.parent = parent
@@ -2283,6 +2629,7 @@ private struct SolidCraftWKWebView: UIViewRepresentable {
                 switch type {
                 case "bp:solidcraft:ready": self.parent.onReady()
                 case "bp:solidcraft:saved": self.parent.onSaved()
+                case "bp:solidcraft:selection": self.selection(body, message.webView)
                 case "bp:solidcraft:error":
                     let msg = body["error"] as? String ?? Tr.t("This file could not be read.")
                     self.parent.onError(msg)
@@ -2452,24 +2799,29 @@ struct DataFilesTab: View {
     @State private var preview: String?
     @State private var started = false
     @State private var previewLine = 0
+    @Environment(\.duoDense) private var duoDense
+    @Environment(\.duoClose) private var paneClose
+    /// Beside a thread and on a short screen: no row that only names the project, and list rows of 44
+    private var compact: Bool { duoDense || paneClose != nil }
     private var rootLabel: String {
         if let p = client.projects.first(where: { $0.id == thread.project }), !p.title.isEmpty { return p.title }
         return thread.title.isEmpty ? Tr.t("Files") : thread.title
     }
     var body: some View {
         VStack(spacing: 0) {
-            if let p = preview { DataFilePreview(client: client, thread: thread, path: p, line: previewLine) { preview = nil; previewLine = 0 } }
+            if let p = preview { DataFilePreview(client: client, thread: thread, path: p, line: previewLine) { preview = nil; previewLine = 0 }.id(p) }
             else {
-                HStack(spacing: 8) {
+                if !compact || !dir.isEmpty { HStack(spacing: 4) {
                     if !dir.isEmpty {
                         Button { dir = dir.split(separator: "/").dropLast().joined(separator: "/") } label: {
-                            Image(systemName: "chevron.left").font(.system(size: 13, weight: .semibold)).foregroundStyle(BackplaneDesign.accent).frame(width: 32, height: 32)
+                            Image(systemName: "chevron.left").font(.system(size: 14, weight: .semibold)).foregroundStyle(BackplaneDesign.accent).frame(width: 44, height: 44).contentShape(Rectangle())
                         }.buttonStyle(.plain).accessibilityIdentifier("data.files.up")
                     }
                     Text(dir.isEmpty ? rootLabel : rootLabel + " / " + dir).dui(14, weight: .medium).foregroundStyle(BackplaneDesign.dim).lineLimit(1).truncationMode(.middle)
+                        .padding(.leading, dir.isEmpty ? 14 : 0)
                     Spacer()
-                }.padding(.horizontal, 14).frame(minHeight: 40).background(BackplaneDesign.panel).dChromeCap()
-                DLine()
+                }.padding(.trailing, 14).frame(minHeight: 44).background(BackplaneDesign.panel).dChromeCap()
+                DLine() }
                 if !err.isEmpty { Text(Tr.t(err)).foregroundStyle(BackplaneDesign.bad).dui(13).padding(12) }
                 if let l = list {
                     List(l.sorted { ($0.dir ? 0 : 1, $0.name.lowercased()) < ($1.dir ? 0 : 1, $1.name.lowercased()) }) { e in
@@ -2487,11 +2839,11 @@ struct DataFilesTab: View {
                         } label: {
                             HStack(spacing: 10) {
                                 Image(systemName: e.dir ? "folder" : "doc").font(.system(size: 15)).foregroundStyle(BackplaneDesign.dim).frame(width: 22)
-                                Text(e.name).dmono(16).foregroundStyle(BackplaneDesign.text).lineLimit(1).truncationMode(.middle)
+                                Text(e.name).dmono(compact ? 14 : 16).foregroundStyle(BackplaneDesign.text).lineLimit(1).truncationMode(.middle)
                                 Spacer(minLength: 8)
                                 if !e.dir { Text(sizeText(e.size)).dui(12).foregroundStyle(BackplaneDesign.faint) }
                             }
-                            .padding(.horizontal, 14).frame(minHeight: 48).contentShape(Rectangle())
+                            .padding(.horizontal, 14).frame(minHeight: compact ? 44 : 48).contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         if !e.dir { EditorMenu(client: client, thread: thread.id, path: full) }
@@ -2524,7 +2876,6 @@ struct DataFilesTab: View {
     }
 }
 
-struct DFileLoaded: Decodable { let text: String; let sha: String; let binary: Bool?; let truncated: Bool? }
 struct DFileSaved: Decodable { let sha: String?; let conflict: Bool? }
 
 /// A text file read, or edited and saved: Edit turns it into a text editor, "Unsaved" shows while it differs from what was loaded, Save
@@ -2534,34 +2885,44 @@ struct DataQuickEdit: View {
     let thread: DThread
     let path: String
     let initial: String
+    let previewHTML: Bool
     @State private var loaded: DFileLoaded?
     @State private var text = ""
     @State private var editing = false
     @State private var note = ""
+    @State private var saved = false
     @State private var conflict: String?
     @State private var busy = false
-    private var base: String { loaded?.text ?? initial }
-    private var dirty: Bool { text != base }
-    var body: some View {
+    private var dirty: Bool { loaded?.hasEdits(text) == true }
+    private var source: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Picker("", selection: $editing) { Text(Tr.t("Read")).tag(false); Text(Tr.t("Edit")).tag(true) }.pickerStyle(.segmented).frame(maxWidth: 160).accessibilityIdentifier("data.edit.mode")
+                Picker("", selection: $editing) { Text(Tr.t("Read")).tag(false); Text(Tr.t("Edit")).tag(true) }.pickerStyle(.segmented).frame(maxWidth: 160).disabled(loaded?.editable != true).accessibilityIdentifier("data.edit.mode")
                 Spacer()
                 if dirty { Text("● " + Tr.t("Unsaved")).dui(12).foregroundStyle(BackplaneDesign.warn).accessibilityIdentifier("data.edit.dirty") }
                 Button(Tr.t("Save")) { Task { await save(over: false) } }.buttonStyle(DButton(primary: true, compact: true))
-                    .disabled(!dirty || loaded == nil || loaded?.truncated == true || busy).accessibilityIdentifier("data.edit.save")
+                    .disabled(!dirty || loaded?.editable != true || busy).accessibilityIdentifier("data.edit.save")
             }.padding(.horizontal, 12).padding(.vertical, 6)
-            if conflict != nil {
+            if readFailed {
                 HStack {
-                    Text(Tr.t("The file changed on disk since it was opened")).dui(12).foregroundStyle(BackplaneDesign.bad)
-                    Spacer()
-                    Button(Tr.t("Reload")) { Task { loaded = await client.fileLoad(thread.id, path); if let l = loaded { text = l.text }; conflict = nil } }.buttonStyle(DButton(compact: true))
-                    Button(Tr.t("Overwrite")) { Task { await save(over: true) } }.buttonStyle(DButton(compact: true))
-                }.padding(.horizontal, 12).padding(.vertical, 6).background(BackplaneDesign.bad.opacity(0.12))
-            } else if !note.isEmpty { Text(note).dui(11).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12) }
+                    Text(Tr.t("This file could not be read.")).foregroundStyle(BackplaneDesign.bad)
+                    if conflict == nil { Button(Tr.t("Reload")) { Task { await reload() } }.disabled(busy) }
+                }
+            }
+            if conflict != nil {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(Tr.t("The file changed on disk since it was opened")).dui(12, weight: .medium).foregroundStyle(BackplaneDesign.bad).fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 8) {
+                        Button(Tr.t("Reload")) { Task { await reload() } }.buttonStyle(DButton(compact: true))
+                        Button(Tr.t("Overwrite")) { Task { await save(over: true) } }.buttonStyle(DButton(danger: true, compact: true))
+                        Spacer(minLength: 0)
+                    }
+                }.disabled(busy).padding(.horizontal, 12).padding(.vertical, 8).background(BackplaneDesign.bad.opacity(0.12))
+            } else if !note.isEmpty { Text(note).dui(11).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.bottom, 6) }
+            else if saved && !dirty { Text(Tr.t("Saved")).dui(11).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12) }
             Divider()
             if editing {
-                TextEditor(text: $text).font(.system(.footnote, design: .monospaced)).autocorrectionDisabled().textInputAutocapitalization(.never).padding(8).accessibilityIdentifier("data.edit.field")
+                TextEditor(text: $text).font(.system(.footnote, design: .monospaced)).autocorrectionDisabled().textInputAutocapitalization(.never).padding(8).disabled(reloading).accessibilityIdentifier("data.edit.field")
             } else {
                 ScrollView {
                     if ["md", "markdown"].contains((path as NSString).pathExtension.lowercased()) { DataMarkdown(text: text, thread: thread.id, basePath: path).padding(12) }
@@ -2569,15 +2930,41 @@ struct DataQuickEdit: View {
                 }.accessibilityIdentifier("data.preview.text")
             }
         }
-        .task(id: path) { text = initial; loaded = await client.fileLoad(thread.id, path); if let l = loaded, l.binary != true { text = l.text } }
+    }
+    var body: some View {
+        VStack(spacing: 0) {
+            if previewHTML {
+                DataHTMLReportView(html: DHTMLReportPreview.isolatedHTML(from: Data(text.utf8))).accessibilityIdentifier("data.preview.html")
+            } else { source }
+        }
+        .task(id: path) {
+            guard !dirty else { return }
+            if loaded == nil { text = initial }
+            await reload()
+        }
+    }
+    @State private var reloading = false
+    @State private var readFailed = false
+    private func reload() async {
+        guard !busy else { return }
+        busy = true; reloading = true; readFailed = false
+        defer { busy = false; reloading = false }
+        let reply = await client.fileLoad(thread.id, path)
+        guard !Task.isCancelled else { return }
+        readFailed = !DFileLoaded.apply(reply, preview: initial, loaded: &loaded, text: &text)
+        if !readFailed, reply?.editable == true { conflict = nil; note = ""; saved = false }
     }
     private func save(over: Bool) async {
-        guard let l = loaded else { return }
+        guard !busy, let l = loaded else { return }
+        let sent = FileSubmission(text: text)
+        note = ""; saved = false
         busy = true; defer { busy = false }
         do {
-            let r = try await client.fileSave(thread.id, path, text: text, base: over ? (conflict ?? "") : l.sha)
+            let r = try await client.fileSave(thread.id, path, text: sent.text, base: over ? (conflict ?? "") : l.sha)
             if r.conflict == true { conflict = r.sha ?? ""; return }
-            loaded = DFileLoaded(text: text, sha: r.sha ?? "", binary: false, truncated: false); conflict = nil; note = Tr.t("Saved")
+            loaded = DFileLoaded(text: sent.text, sha: r.sha ?? "", binary: false, truncated: false)
+            conflict = nil
+            saved = sent.isCurrent(text)
         } catch { note = error.localizedDescription }
     }
 }
@@ -2591,25 +2978,29 @@ struct DataFilePreview: View {
     @State private var data: Data?
     @State private var failed = false
     @State private var previewHTML = false
+    // A replacement can be binary or too large for editing. Keep the current editor's route.
+    @State private var editorPreview: Data?
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
+            HStack(spacing: 8) {
                 Button { close() } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.left").font(.system(size: 13, weight: .semibold))
+                    HStack(spacing: 6) {
+                        Image(systemName: "chevron.left").font(.system(size: 14, weight: .semibold))
                         Text(path.split(separator: "/").last.map(String.init) ?? path).dui(15, weight: .semibold).lineLimit(1).truncationMode(.middle)
                     }
                     .foregroundStyle(BackplaneDesign.text)
                     .frame(minHeight: 44).contentShape(Rectangle())
                 }.buttonStyle(.plain).accessibilityIdentifier("data.preview.back")
-                Spacer()
+                Spacer(minLength: 4)
                 EditorMenu(client: client, thread: thread.id, path: path, line: line)
-                if let d = data, line == 0, DHTMLReportPreview.isPreviewable(path: path, data: d) {
+                if let d = editorPreview ?? data, line == 0, DHTMLReportPreview.isPreviewable(path: path, data: d) {
                     Button(streamed(previewHTML ? Tr.t("Source") : Tr.t("Preview"))) { previewHTML.toggle() }
                         .buttonStyle(DButton(primary: !previewHTML, compact: true))
                         .accessibilityIdentifier("data.preview.html.toggle")
                 }
             }
+            .padding(.horizontal, 12)
+            .background(BackplaneDesign.panel)
             FlowRow {
                 // the file itself, to keep or open in another app (docs/file-links.md: the Files tab's Download, `/files/get`)
                 Button(Tr.t("Download")) { DDownloads.shared.project(thread: thread.id, path: path) }.buttonStyle(DButton(compact: true)).accessibilityIdentifier("data.preview.download")
@@ -2619,21 +3010,21 @@ struct DataFilePreview: View {
                 // the OS share sheet with the file itself (Open in / Share)
                 if let d = data { ShareLink(item: DSharedFile(name: path.split(separator: "/").last.map(String.init) ?? path, data: d), preview: SharePreview(path.split(separator: "/").last.map(String.init) ?? path)) { Text(Tr.t("Share")) }.buttonStyle(DButton(compact: true)).accessibilityIdentifier("data.preview.share") }
             }
-            .padding(.horizontal, 12).background(BackplaneDesign.panel)
+            .padding(.horizontal, 12).padding(.bottom, 8).background(BackplaneDesign.panel)
             Divider()
             if failed { Text(Tr.t("This file could not be read.")).foregroundStyle(BackplaneDesign.bad).padding(16) }
-            else if let d = data {
+            else if let d = editorPreview ?? data {
                 if imageExt.contains(ext(path)), let dec = DDecodedImage.decode(d) {
                     DPictureView(image: dec.image, animated: dec.animated, contentMode: .fit).padding(8).accessibilityIdentifier("data.preview.image")
                 }
-                else if ext(path) == "pdf" { DataPDFView(data: d).accessibilityIdentifier("data.preview.pdf") }
-                else if previewHTML, line == 0, DHTMLReportPreview.isPreviewable(path: path, data: d) {
+                else if ext(path) == "pdf" { DataPDFView(data: d).id(d).accessibilityIdentifier("data.preview.pdf") }
+                else if DHTMLReportPreview.separatePreview(path: path, data: d, line: line, requested: previewHTML) {
                     DataHTMLReportView(html: DHTMLReportPreview.isolatedHTML(from: d)).accessibilityIdentifier("data.preview.html")
                 }
                 else if d.count < 200_000, !d.contains(0) {
                     let t = String(decoding: d, as: UTF8.self)
                     if line > 0 { DataLinedText(text: t, line: line).accessibilityIdentifier("data.preview.text") }
-                    else { DataQuickEdit(client: client, thread: thread, path: path, initial: t) }
+                    else { DataQuickEdit(client: client, thread: thread, path: path, initial: t, previewHTML: previewHTML).id(path).onAppear { editorPreview = d } }
                 } else if line == 0, DHTMLReportPreview.isPreviewable(path: path, data: d) {
                     VStack(spacing: 12) {
                         Text(Tr.ios_preview_none(size: sizeText(d.count))).foregroundStyle(.secondary)
@@ -2645,7 +3036,13 @@ struct DataFilePreview: View {
             } else { ProgressView().padding(24) }
             Spacer(minLength: 0)
         }
-        .task(id: path) { data = nil; failed = false; previewHTML = false; data = await client.fileBytes(thread.id, path); failed = data == nil }
+        .task(id: path) {
+            // Keep the current preview mounted until the read succeeds.
+            failed = false
+            let bytes = await client.fileBytes(thread.id, path)
+            guard !Task.isCancelled else { return }
+            data = FileFetch.refreshed(data, with: bytes); failed = data == nil
+        }
     }
 }
 /// A file with its line numbers, scrolled to the line a link named and that line marked.
@@ -2729,6 +3126,10 @@ struct DataSplitTab: View {
     var sheets: [DSheet] = []
     var openSheet: (String) -> Void = { _ in }
     @Environment(\.colorScheme) private var scheme
+    @State private var onSch = DesignWatch()
+    @State private var onBoard = DesignWatch()
+    @State private var schCamera = PlotCameraController()
+    @State private var boardCamera = PlotCameraController()
     var body: some View {
         let root = files?.root ?? ""
         // a board picked in the viewer: its file and the schematic beside it are the panes' sources, keyed by their paths ("" the project's own)
@@ -2743,8 +3144,8 @@ struct DataSplitTab: View {
         let kids = DSheet.children(sheets, of: curSchFile, instanceId: sheetInstance, root: root)
         GeometryReader { geo in
             let panes = Group {
-                pane("Schematic", "sch", sch, nil, "schematic", (files?.sch ?? "").isEmpty && board == nil ? "No schematic in this project yet" : "", source: "split|sch|\(schPath)", childSheets: kids, onSheet: openSheet)
-                pane("Board", "brd", brd, nil, "board", (files?.pcb ?? "").isEmpty && board == nil ? "No board in this project yet" : "", source: "split|brd|\(bp)")
+                pane("Schematic", "sch", sch, nil, "schematic", (files?.sch ?? "").isEmpty && board == nil ? "No schematic in this project yet" : "", source: "split|sch|\(schPath)", childSheets: kids, onSheet: openSheet, watch: onSch, camera: schCamera, file: DesignFocus.relative(curSchFile, root: root))
+                pane("Board", "brd", brd, nil, "board", (files?.pcb ?? "").isEmpty && board == nil ? "No board in this project yet" : "", source: "split|brd|\(bp)", watch: onBoard, camera: boardCamera, file: DesignFocus.relative(bp.isEmpty ? files?.pcb ?? "" : bp, root: root))
                 pane("3D", "3d", brd, mdl, "3d", (files?.pcb ?? "").isEmpty && board == nil ? "No board in this project yet" : "", source: "split|3d|\(bp)")
             }
             if geo.size.width > geo.size.height { HStack(spacing: 0) { panes } } else { VStack(spacing: 0) { panes } }
@@ -2753,17 +3154,22 @@ struct DataSplitTab: View {
         .task(id: root + "|" + bp + "|" + schPath + "|" + watchTree + "|\(client.conn == .online)") { if !root.isEmpty { try? await client.watch(thread.id, kind: "split", path: sheetPick, board: bp, tree: watchTree) } }
         .accessibilityIdentifier("data.split")
     }
-    @ViewBuilder private func pane(_ label: String, _ id: String, _ frame: PlotFrame?, _ mesh: MeshFrame?, _ open: String, _ none: String, source: String, childSheets: [DSheet] = [], onSheet: @escaping (String) -> Void = { _ in }) -> some View {
+    @ViewBuilder private func pane(_ label: String, _ id: String, _ frame: PlotFrame?, _ mesh: MeshFrame?, _ open: String, _ none: String, source: String, childSheets: [DSheet] = [], onSheet: @escaping (String) -> Void = { _ in }, watch: DesignWatch? = nil, camera: PlotCameraController? = nil, file: String = "") -> some View {
+        let live: LiveSteps = watch == nil ? ([], []) : client.agentLive.steps(kind: open, file: file, root: files?.root ?? "", thread: thread.id)
         ZStack(alignment: .topLeading) {
             if let v = plainViewer(open: open, source: source, picked: "", off: 0, dim: 0, lift: 255, light: scheme == .light) {
-                PlotCanvasView(frame: (frame?.none.isEmpty ?? true) ? frame : nil, mesh: mesh, parts: mesh.flatMap { client.plots.parts.parts($0.key) }, scope: thread.id + "|split", viewer: v, pick: { _ in }, sheet: onSheet, childSheets: childSheets).accessibilityIdentifier("data.split." + id)
+                PlotCanvasView(frame: (frame?.none.isEmpty ?? true) ? frame : nil, mesh: mesh, parts: mesh.flatMap { client.plots.parts.parts($0.key) }, scope: thread.id + "|split", viewer: v, cameraController: camera, pick: { _ in }, sheet: onSheet, childSheets: childSheets,
+                               marks: live.here.isEmpty ? [] : watch?.marks ?? [], follow: live.here.isEmpty ? nil : watch?.follow).accessibilityIdentifier("data.split." + id)
             }
             Text(Tr.t(label).uppercased()).font(.system(.caption2, design: .monospaced)).foregroundStyle(.secondary).padding(6)
             let say = !none.isEmpty ? none : (frame?.none ?? "")
             if let frame, frame.badReference { PlotRetry(plots: client.plots, frame: frame) }
             else if !say.isEmpty { Text(Tr.t(say)).font(.system(.footnote, design: .monospaced)).foregroundStyle(.secondary).padding(12).frame(maxWidth: .infinity, maxHeight: .infinity) }
             else if frame == nil && (open != "3d" || mesh == nil) { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
+            if let watch { DesignCorner(live: (live.here, []), watch: watch, top: 28) }
         }
+        .onAppear { if let watch { camera?.onUserCamera = { watch.touched() } } }
+        .task(id: DesignWatch.Key(live.here, at: frame?.at)) { await watch?.resolve(live.here, frame: frame, client: client) }
         .overlay(Rectangle().stroke(.secondary.opacity(0.3)))
     }
 }
@@ -2834,13 +3240,20 @@ struct DataDiffTab: View {
     private var canAct: Bool { !(diff?.diff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) && (diff?.nogit.isEmpty ?? false) && !acting && !thread.id.contains("~") }
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Text(Tr.t("CHANGES")).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary); Spacer()
-                Button(Tr.t("Commit & push")) { asking = "commit_push" }.disabled(!canAct).accessibilityIdentifier("data.diff.commit")
-                Button(Tr.k("android.diff.pr")) { asking = "commit_push_pr" }.disabled(!canAct).accessibilityIdentifier("data.diff.pr")
-                Button(Tr.t("Refresh")) { n += 1 }.accessibilityIdentifier("data.diff.refresh")
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Text(Tr.t("CHANGES")).dmono(11).foregroundStyle(BackplaneDesign.faint)
+                    Spacer()
+                    Button(Tr.t("Refresh")) { n += 1 }.buttonStyle(DButton(compact: true)).accessibilityIdentifier("data.diff.refresh")
+                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        Button(Tr.t("Commit & push")) { asking = "commit_push" }.buttonStyle(DButton(primary: true, compact: true)).disabled(!canAct).accessibilityIdentifier("data.diff.commit")
+                        Button(Tr.k("android.diff.pr")) { asking = "commit_push_pr" }.buttonStyle(DButton(compact: true)).disabled(!canAct).accessibilityIdentifier("data.diff.pr")
+                    }
+                }
             }
-                .padding(8).background(BackplaneDesign.panel)
+            .padding(.horizontal, 12).padding(.vertical, 8).background(BackplaneDesign.panel).dChromeCap()
             if !said.isEmpty { Text(verbatim: streamed(said)).dmono(11).foregroundStyle(saidBad || said.split(separator: "\n").contains { $0.hasPrefix("error") } ? BackplaneDesign.bad : BackplaneDesign.dim).textSelection(.enabled).lineLimit(6)
                 .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.vertical, 4).background(BackplaneDesign.panel).accessibilityIdentifier("data.diff.said") }
             Divider()
@@ -2994,9 +3407,19 @@ struct DataReviewTab: View {
     @State private var page = "Checks"
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) { ForEach(["Checks", "BOM", "Comments", "Release"], id: \.self) { p in
-                Button(streamed(Tr.t(p))) { page = p }.buttonStyle(.bordered).tint(p == page ? BackplaneDesign.accent : .secondary).accessibilityIdentifier("data.review.page." + p) } ; Spacer() }
-                .padding(8).background(BackplaneDesign.panel)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(["Checks", "BOM", "Comments", "Release"], id: \.self) { p in
+                        Button(streamed(Tr.t(p))) { page = p }
+                            .buttonStyle(DButton(primary: p == page, compact: true))
+                            .accessibilityAddTraits(p == page ? .isSelected : [])
+                            .accessibilityIdentifier("data.review.page." + p)
+                    }
+                }
+                .padding(.horizontal, 12).padding(.vertical, 8)
+            }
+            .background(BackplaneDesign.panel)
+            .dChromeCap()
             Divider()
             switch page {
             case "BOM": DataReportPage(client: client, thread: thread, kind: "bom", ticks: false)
@@ -3019,7 +3442,7 @@ struct DataReportPage: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
-                Button(streamed(Tr.t(ticks ? "Run checks" : "Refresh"))) { run += 1 }.buttonStyle(.bordered).accessibilityIdentifier("data.review.run")
+                Button(streamed(Tr.t(ticks ? "Run checks" : "Refresh"))) { run += 1 }.buttonStyle(DButton(primary: true, compact: true)).accessibilityIdentifier("data.review.run")
                 if !err.isEmpty { Text(Tr.t(err)).foregroundStyle(BackplaneDesign.bad).font(.footnote) }
                 if let r = rep {
                     if !r.line.isEmpty { Text(Tr.t(r.line)).font(.system(.footnote, design: .monospaced).bold()).foregroundStyle(BackplaneDesign.accent) }
@@ -3028,8 +3451,13 @@ struct DataReportPage: View {
                     if !r.md.isEmpty { ScrollView(.horizontal) { Text(.init(r.md)).font(.system(.caption, design: .monospaced)) } }
                     if ticks { ForEach(Array(tasks.enumerated()), id: \.offset) { i, t in
                         Button { Task { if let n = await client.tick(thread.id, i) { tasks = n } } } label: {
-                            HStack { Image(systemName: t.done ? "checkmark.square.fill" : "square").foregroundStyle(t.done ? BackplaneDesign.accent : .secondary); Text(t.text).font(.system(.footnote, design: .monospaced)).foregroundStyle(.primary) } }
-                            .accessibilityIdentifier("data.review.task.\(i)") } }
+                            HStack(alignment: .top, spacing: 10) {
+                                Image(systemName: t.done ? "checkmark.square.fill" : "square").foregroundStyle(t.done ? BackplaneDesign.accent : BackplaneDesign.dim)
+                                Text(t.text).dmono(13).foregroundStyle(BackplaneDesign.text).multilineTextAlignment(.leading)
+                                Spacer(minLength: 0)
+                            }.frame(minHeight: 44).contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                        .accessibilityIdentifier("data.review.task.\(i)") } }
                 } else if err.isEmpty { ProgressView() }
             }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
         }

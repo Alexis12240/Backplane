@@ -7,7 +7,7 @@
 //!
 //! What lasts is in settings, so a step skipped on one client is skipped on all: `onboard.step` (the step reached), `onboard.skipped` and
 //! `onboard.seen` (comma lists of step ids), `onboard.done` ("1": finished or ended). A view keeps `@ob.step` (the step on screen), `@ob.closed`
-//! ("1": Finish later, until the next launch) and `@ob.open` ("1": asked for from Settings) in its drafts.
+//! ("1": Finish later, until the next launch), `@ob.open` ("1": asked for from Settings) and `@ob.leaving` (ended, its save under way) in its drafts.
 //!
 //! Every word a person reads is in this file, and follows the rules of the unslop skill
 //! (docs/onboarding.md says where it comes from).
@@ -147,12 +147,11 @@ impl<'a> Ask<'a> {
 
 // ---- the steps ----
 
-/// What setup offers beside its gate, behind "More options": anonymous usage, the data folder, Git where it is missing, tools installed
+/// What setup offers beside its gate, behind "More options": anonymous usage, the data folder, tools installed
 /// somewhere unusual, the 0.14 import, and the organization sign-in.
 fn setup_extras(f: &Facts, session: &Value, c: &Client, oc: &super::onboard_cloud::OrgConfigured) -> Vec<Value> {
     let mut rows = vec![];
     if oc.seat_tier != "bot_only" {
-        if let Some(g) = git_row(f) { rows.push(g); }
         if f.checked && draft(session, "@ob.kicadlocate") != "1" && s(f.info, "kicad.status") != "ok" && !kicad_installing(f.info) {
             rows.push(locate(f.st, session, "obkicad", "Locate KiCad", if f.os == "windows" { "kicad-cli.exe" } else { "kicad-cli" }, "kicad.path", "ob-kicad"));
         }
@@ -180,7 +179,7 @@ fn usage_row(f: &Facts) -> Value {
     row("Share anonymous usage", USAGE_NOTE, vec![btn("On", "ob-usage", "on", !off), btn("Off", "ob-usage", "off", off)])
 }
 /// What the telemetry step says is sent, concisely.
-pub const USAGE_NOTE: &str = "Anonymous usage counts only. Never conversations, code, or keys. Change in Settings → Privacy.";
+pub const USAGE_NOTE: &str = "Anonymous usage counts only. Never conversations, code, or keys. Change in Settings → About → Privacy.";
 
 // ---- the 0.14 import (import014/mod.rs does it; these are its words) ----
 
@@ -525,6 +524,8 @@ pub fn solidcraft_row(info: &Value) -> Value {
         // the command-line program alone: agents model and render; the pane needs the window program, where a download has one
         return row("SolidCraft", &format!("SolidCraft's command line{} at {cli}. Agents model with it.{}", v(s(&rt, "version")), if can { " Its window program, for the 3D pane, is not installed." } else { "" }), install("Install SolidCraft"))
     }
+    let problem = s(&rt["flatpak"], "problem");
+    if !problem.is_empty() { return warn(row("SolidCraft", &format!("{problem}."), install("Install SolidCraft"))) }
     if can { return row("SolidCraft", &format!("Not installed · {} MB", mb(offer["size"].as_u64().unwrap_or(0))), install("Install SolidCraft")) }
     row("SolidCraft", "Not found. No SolidCraft download is published for this computer.", vec![])
 }
@@ -640,7 +641,7 @@ fn git_tool_row(f: &Facts) -> (Value, bool) {
     if f.installs["git"]["state"] == "running" { if let Some(p) = f.installs["git"]["progress"].as_f64() { r["progress"] = json!(p); } }
     (r, false)
 }
-/// Git missing (the checks say so) under More options.
+/// Git missing (the checks say so): the first of the tools (onboarding_tools.rs), as no agent starts in a project without it.
 fn git_row(f: &Facts) -> Option<Value> {
     if !f.checked || f.checks["git"] == true || f.checks["git"].is_null() { return None }
     Some(git_tool_row(f).0)
@@ -693,15 +694,20 @@ Mechanical: model a two-part weatherproof case with a gasket groove, a window fo
 Finish with clean ERC and DRC, a fit check of the board, cell and panel in the case, and a short report of the results." },
 ];
 
-/// What the project step's boxes say: the name and the folder. The folder follows the name until the person types a folder.
+/// What the project step's boxes say: the name and the folder. The folder follows the name until the person types a folder; a folder typed
+/// with no name typed gives the project its own name.
 fn project_fields(session: &Value, user_home: &str) -> (String, String) {
     let typed = |k: &str| session["drafts"][k].as_str().map(str::to_string);
-    let name = typed("@f.obname").unwrap_or_else(|| "first-board".into());
+    let name = typed("@f.obname").or_else(|| own_name(draft(session, "@f.obproject"))).unwrap_or_else(|| "first-board".into());
     let folder = typed("@f.obproject").unwrap_or_else(|| {
         let base = first_board_shown(user_home); let slug = slug(&name);
         match base.strip_suffix("first-board") { Some(b) if !slug.is_empty() => format!("{b}{slug}"), _ => base }
     });
     (name, folder)
+}
+/// The last part of a folder's path ("" and a path with none, as `~` or a drive: none).
+fn own_name(path: &str) -> Option<String> {
+    path.trim().trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().filter(|n| !matches!(*n, "" | "~" | "." | "..") && !n.ends_with(':')).map(str::to_string)
 }
 /// A project's name as a folder name: what every system takes, spaces as dashes.
 fn slug(name: &str) -> String {
@@ -788,13 +794,17 @@ fn mark(st: &State, x: &Step) -> Mark {
 pub fn due(st: &State, session: &Value) -> bool {
     if draft(session, "@ob.closed") == "1" { return false }
     if draft(session, "@ob.open") == "1" { return true }
-    if set(st, "onboard.done") == "1" { return false }
+    if set(st, "onboard.done") == "1" || leaving(session) { return false }
     !set(st, "onboard.step").is_empty() || !st.projects.values().any(|p| !p.removed)
 }
 
+/// The press that ends setup closes it at once, while its saves are still under way (each waits for the disk). The draft is the id of the request that
+/// saves `onboard.done`; the view's actor lets go of it when that one is answered (session/actor.rs): saved, setup is done; not saved, setup is back.
+fn leaving(session: &Value) -> bool { !draft(session, "@ob.leaving").is_empty() }
+
 /// The sidebar's Finish setup row, while setup waits: closed for now, begun, not finished.
 pub fn resume(st: &State, session: &Value) -> Value {
-    if due(st, session) || set(st, "onboard.done") == "1" { return Value::Null }
+    if due(st, session) || set(st, "onboard.done") == "1" || leaving(session) { return Value::Null }
     if draft(session, "@ob.closed") != "1" && set(st, "onboard.step").is_empty() { return Value::Null }
     json!({"label": "Finish setup", "action": "ob-open", "value": "resume"})
 }
@@ -907,12 +917,18 @@ fn finish_setup(f: &Facts, session: &Value, ask: &mut Ask) -> Value {
     super::onboard_alwayson::next(f, session, ask);
     leave_setup(ask)
 }
-/// The home is marked set up, and what was typed in setup is let go.
-fn leave_setup(ask: &mut Ask) -> Value {
+/// Asks for the marks of a home that is set up; the id of the request that saves `onboard.done` (`leaving`).
+fn save_done(ask: &mut Ask) -> String {
     ask.send("telemetry.notice.act", json!({"action": "setup"}));
+    let id = ask.rid.to_string();
     ask.put("onboard.done", "1");
     ask.put("onboard.step", "");
-    json!({"drafts": {"@ob.step": "", "@ob.open": "", "@ob.closed": "", "@ob.project.err": "", "@ob.panel": "", "@f.obprompt": "", "@f.obname": "", "@f.obproject": "", "@ob.made": "",
+    id
+}
+/// The home is marked set up, and what was typed in setup is let go.
+fn leave_setup(ask: &mut Ask) -> Value {
+    let saving = save_done(ask);
+    json!({"drafts": {"@ob.step": "", "@ob.open": "", "@ob.closed": "", "@ob.leaving": saving, "@ob.project.err": "", "@ob.panel": "", "@f.obprompt": "", "@f.obname": "", "@f.obproject": "", "@ob.made": "",
         "@f.obubername": Value::Null, "@f.obubercustom": "", "@ob.uber.color": Value::Null, "@ob.uber.look": "", "@ob.uber.err": ""}})
 }
 /// The project step's Next: asks for the project and moves on. `walk` holds the page until the project is there. Err: what is wrong with the boxes.
@@ -954,10 +970,8 @@ pub fn act(st: &State, hub: &str, session: &Value, info: &Value, c: &Client, use
         json!({"drafts": {"@ob.step": id, "@ob.project.err": "", "@invite": Value::Null, "@ob.panel": ""}})
     };
     let end = |ask: &mut Ask| -> Value {
-        ask.send("telemetry.notice.act", json!({"action": "setup"}));
-        ask.put("onboard.done", "1");
-        ask.put("onboard.step", "");
-        json!({"drafts": {"@ob.step": "", "@ob.open": "", "@ob.closed": ""}})
+        let saving = save_done(ask);
+        json!({"drafts": {"@ob.step": "", "@ob.open": "", "@ob.closed": "", "@ob.leaving": saving}})
     };
     let after = |id: &str| steps.iter().position(|x| x.id == id).and_then(|n| steps.get(n + 1)).map_or("bots", |x| x.id);
     let mut patch = if let Some(p) = super::onboard_alwayson::act(&f, session, c, action, value, &mut ask) { p } else if let Some(p) = super::onboard_cloud::act(&f, session, action, value, &mut ask) { p } else { match action {
@@ -1060,7 +1074,8 @@ pub fn act(st: &State, hub: &str, session: &Value, info: &Value, c: &Client, use
             let x = EXAMPLES.iter().find(|x| x.id == value)?;
             let name = draft(session, "@f.obname").trim();
             let mut p = json!({"drafts": {"@f.obprompt": x.prompt, "@ob.project.err": ""}});
-            if name.is_empty() || name == "first-board" || EXAMPLES.iter().any(|e| e.name == name) { p["drafts"]["@f.obname"] = json!(x.name); }
+            let foldered = name.is_empty() && own_name(draft(session, "@f.obproject")).is_some();
+            if !foldered && (name.is_empty() || name == "first-board" || EXAMPLES.iter().any(|e| e.name == name)) { p["drafts"]["@f.obname"] = json!(x.name); }
             p
         }
         "ob-connect" => { if !matches!(value, "claude" | "codex") { return None } json!({"drafts": {"@ob.panel": value}}) }
@@ -1245,6 +1260,19 @@ mod tests {
         assert!(sent(&o, "project.new").is_empty(), "a home with a project goes on without another"); assert_eq!(setting_of(&o, "onboard.step").as_deref(), Some("bots"));
         assert_eq!(at(&cst(claude(), &[("onboard.skipped", "project")]), "bots", &i, &desk())["id"], "bots", "skipped");
     }
+    #[test] fn a_typed_folder_gives_the_project_its_own_name() {
+        let i = info("linux"); let s0 = cst(claude(), &[("onboard.step", "project")]);
+        let d = |folder: &str| json!({"@ob.step": "project", "@f.obproject": folder});
+        for (folder, name) in [("~/work/lamp", "lamp"), ("/srv/boards/Motor driver/", "Motor driver"), (r"C:\Users\ann\lamp", "lamp"), ("~", "first-board"), ("", "first-board"), (r"D:\", "first-board")] {
+            assert_eq!(at_with(&s0, d(folder), &i)["project"]["fields"][0]["value"], name, "{folder}");
+        }
+        let o = press(&s0, d("~/work/lamp"), "ob-next", "").unwrap();
+        assert_eq!(sent(&o, "project.new"), [json!({"path": "~/work/lamp", "orAdd": true, "title": "lamp"})]);
+        // a typed name stays, and an example leaves the folder's own name alone
+        let mut named = d("~/work/lamp"); named["@f.obname"] = json!("Desk lamp");
+        assert_eq!(sent(&press(&s0, named, "ob-next", "").unwrap(), "project.new")[0]["title"], "Desk lamp");
+        assert!(press(&s0, d("~/work/lamp"), "ob-example", "air").unwrap().patch["drafts"].get("@f.obname").is_none());
+    }
     #[test] fn an_example_fills_the_prompt_and_names_the_project_until_the_person_does() {
         let i = info("linux"); let s0 = cst(claude(), &[("onboard.step", "project")]);
         let p = at(&s0, "project", &i, &desk());
@@ -1317,6 +1345,25 @@ mod tests {
         assert_eq!(sent(&r, "onboard.check").len(), 1, "a rerun detects what is done again");
         assert_eq!(press(&fin, json!({"@ob.open": "1"}), "ob-skip", "").unwrap().patch["drafts"]["@ob.closed"], "1", "a home already set up can always close a rerun");
         assert_eq!(land(&cst(blank(), &[])), None, "no thread, nowhere to land");
+    }
+    /// Each press that ends setup closes it in its own answer; the row in the sidebar does not come up while the save is under way; without the mark (the
+    /// save was refused, or the hub started again before it) setup is there again.
+    #[test] fn a_press_that_ends_setup_closes_it_before_the_save_is_through() {
+        let s0 = with_project(cst(claude(), &[("onboard.step", "bots")]));
+        for (a, d) in [("ob-skip-bot", json!({"@ob.step": "bots"})), ("ob-next", json!({"@ob.step": "bots", "@f.obubername": "Cody"})), ("ob-end", json!({"@ob.step": "bots", "@ob.open": "1"}))] {
+            assert!(due(&s0, &sess(d.clone())), "{a}");
+            let o = press(&s0, d.clone(), a, "").unwrap(); assert!(ended(a, &o.patch), "{a}");
+            let mut after = d; for (k, v) in o.patch["drafts"].as_object().unwrap() { after[k] = v.clone(); }
+            assert!(!due(&s0, &sess(after.clone())) && resume(&s0, &sess(after.clone())).is_null(), "{a}: closed, and nothing in the sidebar");
+            let saves = o.cmds.iter().filter_map(|c| serde_json::from_str::<Value>(c["text"].as_str()?).ok()).find(|v| v["p"]["key"] == "onboard.done").unwrap();
+            assert_eq!(after["@ob.leaving"], saves["id"].to_string(), "{a}: it names the request that saves");
+            after.as_object_mut().unwrap().remove("@ob.leaving");
+            assert!(due(&s0, &sess(after.clone())), "{a}: not saved, setup is back");
+            let mut s1 = with_project(cst(claude(), &[("onboard.step", "bots")])); s1.settings.insert("onboard.done".into(), "1".into());
+            assert!(!due(&s1, &sess(after.clone())) && resume(&s1, &sess(after)).is_null(), "{a}: saved");
+        }
+        let o = press(&s0, json!({"@ob.leaving": "9"}), "ob-open", "start").unwrap(); let mut d = o.patch["drafts"].clone(); d["@ob.leaving"] = json!("9");
+        assert!(due(&s0, &sess(d)), "opened again from Settings meanwhile");
     }
     #[test] fn the_first_bots_cat_takes_a_colour_and_is_made_with_it() {
         let (s0, i) = (with_project(cst(claude(), &[])), info("linux")); let sep = '\u{1f}';

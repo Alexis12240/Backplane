@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { gzipSync } from "node:zlib";
 
 const WEB_DIR = import.meta.dir;
@@ -328,14 +328,16 @@ function collectI18nKeys(tsFiles: string[]): string[] {
     "memory.conflict.prompt",
     "memory.conflict.prompt.many",
     "memory.conflict.keep",
+    // the hub's words for a link it cannot find (src/ref-links.ts `linkWords`)
+    "ref.thread.unknown", "ref.thread.away", "ref.project.unknown", "ref.room.unknown", "ref.bot.unknown",
   ]);
   for (const k of Object.keys(parseMsg(join(I18N_DIR, "en.msg")))) {
-    if (k.startsWith("push.ui.") || k.startsWith("machines.setup.ui.") || k.startsWith("sexcrandr.") || k.startsWith("order.note.") || k.startsWith("kicad.said.") || /^gpui\.mgmt\.[a-z]+\.tab$/.test(k) || k === "gpui.simulate") keys.add(k); // (the hub names the management tabs, and the rail's Simulate)
+    if (k.startsWith("push.ui.") || k.startsWith("machines.setup.ui.") || k.startsWith("order.note.") || k.startsWith("kicad.said.") || /^gpui\.mgmt\.[a-z]+\.tab$/.test(k) || k === "gpui.simulate") keys.add(k); // (the hub names the management tabs, and the rail's Simulate)
   }
   return [...keys].sort();
 }
 
-function buildI18nBundle(keys: string[]) {
+function buildI18nBundle(keys: string[], bundleLangs: readonly string[] = ["en", "es", "ja"]) {
   const catalogs: Record<string, Record<string, string>> = {};
   for (const lang of ["en", "es", "ja"]) {
     const all = parseMsg(join(I18N_DIR, `${lang}.msg`));
@@ -349,8 +351,9 @@ function buildI18nBundle(keys: string[]) {
   const fingerprint = sha256(`export const CATALOGS: Record<string, Record<string, string>> = ${JSON.stringify(catalogs)};\n`);
   // Ship the key list only once. JSON null preserves missing translations
   // separately from empty strings, so the normal locale fallback still works.
-  const translations = Object.fromEntries(Object.entries(catalogs).map(([lang, messages]) =>
-    [lang, keys.map(key => messages[key])]));
+  const translations = Object.fromEntries(
+    bundleLangs.filter((l) => catalogs[l]).map((lang) => [lang, keys.map((key) => catalogs[lang][key] ?? null)]),
+  );
   const source = `
     const keys = ${JSON.stringify(keys)};
     export const CATALOGS: Record<string, Record<string, string>> = {};
@@ -362,7 +365,12 @@ function buildI18nBundle(keys: string[]) {
       CATALOGS[lang] = messages;
     }
   `;
-  return { source, fingerprint };
+  const sidecars: Record<string, string> = {};
+  for (const lang of ["es", "ja"]) {
+    const vals = keys.map((k) => catalogs[lang][k] ?? null);
+    sidecars[lang] = `(()=>{const k=${JSON.stringify(keys)},v=${JSON.stringify(vals)},m={};for(let i=0;i<v.length;i++)if(v[i]!==null)m[k[i]]=v[i];(globalThis.__bpI18n=globalThis.__bpI18n||{})[${JSON.stringify(lang)}]=m;})();\n`;
+  }
+  return { source, fingerprint, sidecars };
 }
 
 function extractBaseTokens(cssText: string): string {
@@ -396,22 +404,31 @@ function buildCss(): string {
   if (existsSync(respCss)) {
     parts.push(readFileSync(respCss, "utf8"));
   }
-  const filesCss = join(SRC_DIR, "viewers/files.css");
-  if (existsSync(filesCss)) {
-    parts.push(readFileSync(filesCss, "utf8"));
+  const mediaPlayerCss = join(SRC_DIR, "viewers/media-player.css");
+  if (existsSync(mediaPlayerCss)) {
+    parts.push(readFileSync(mediaPlayerCss, "utf8"));
   }
   const sandboxCss = join(SRC_DIR, "sandbox.css");
   if (existsSync(sandboxCss)) {
     parts.push(readFileSync(sandboxCss, "utf8"));
   }
-  const diffCss = join(SRC_DIR, "viewers/diff.css");
-  if (existsSync(diffCss)) {
-    parts.push(readFileSync(diffCss, "utf8"));
-  }
   const botTasksCss = join(SRC_DIR, "bot-tasks.css");
   if (existsSync(botTasksCss)) {
     parts.push(readFileSync(botTasksCss, "utf8"));
   }
+  return minifyCss(parts);
+}
+
+function buildViewerPaneCss(): string {
+  const parts: string[] = [];
+  for (const rel of ["viewers/files.css", "viewers/diff.css"]) {
+    const p = join(SRC_DIR, rel);
+    if (existsSync(p)) parts.push(readFileSync(p, "utf8"));
+  }
+  return minifyCss(parts);
+}
+
+function minifyCss(parts: string[]): string {
   return parts
     .join("\n")
     .replace(/\/\*[\s\S]*?\*\//g, "")
@@ -429,8 +446,21 @@ async function buildInto(outDir: string): Promise<void> {
 
   const tsFiles = walkFiles(SRC_DIR).filter((f) => f.endsWith(".ts"));
   // the pairing page is built apart with its own texts (below): the app does not carry them too
-  const i18nKeys = collectI18nKeys(tsFiles.filter((f) => f !== join(SRC_DIR, "pair.ts") && f !== join(SRC_DIR, "cat-lounge.ts")));
-  const { source: i18nSource, fingerprint: i18nSubsetSha256 } = buildI18nBundle(i18nKeys);
+  // and so is the render studio, which only the KiCad editor's chunk holds
+  const apart = new Set(["pair.ts", "cat-lounge.ts", "viewers/board3d.ts", "viewers/sexcrandr.ts", "viewers/studio-live.ts"].map((n) => join(SRC_DIR, n)));
+  // the board panels (mgmt-power.ts) and the maps in the viewer (viewers/board-maps.ts) bring the words that no other source says
+  const powerFiles = ["mgmt-power.ts", "viewers/heat-film.ts", "viewers/net-map.ts"].map((n) => join(SRC_DIR, n));
+  const mapFiles = ["viewers/board-maps.ts", "viewers/heat-film.ts", "viewers/net-map.ts"].map((n) => join(SRC_DIR, n));
+  const lazyFiles = new Set([...powerFiles, ...mapFiles]);
+  const i18nKeys = collectI18nKeys(tsFiles.filter((f) => !apart.has(f)));
+  const elsewhere = new Set(collectI18nKeys(tsFiles.filter((f) => !apart.has(f) && !lazyFiles.has(f))));
+  const ownWords = (files: string[]) => buildI18nBundle(literalI18nKeys(files).filter((k) => !elsewhere.has(k))).source;
+  const { fingerprint: i18nSubsetSha256 } = buildI18nBundle(i18nKeys);
+  // The viewer pane brings the words only it says (its browser, SolidCraft and mechanical views). Every other source must leave them alone.
+  const viewerWord = (k: string) => /^(web\.browser|solidcraft\.web|gpui\.mech)\./.test(k);
+  const early = literalI18nKeys(tsFiles.filter((f) => !f.startsWith(join(SRC_DIR, "viewers") + sep))).filter(viewerWord);
+  if (early.length) throw new Error(`the viewer pane's words are used before it is loaded: ${early.join(", ")}`);
+  const { source: i18nSource, sidecars: i18nSidecars } = buildI18nBundle(i18nKeys.filter((k) => elsewhere.has(k) && !viewerWord(k)), ["en"]);
 
   const i18nPlugin = (source: string): Bun.BunPlugin => ({
     name: "backplane-i18n",
@@ -463,14 +493,32 @@ async function buildInto(outDir: string): Promise<void> {
 
   // The viewer pane (viewers/viewer-lazy.ts) is a chunk of its own. These it takes from app.js, which is always loaded before it and exports what the pane
   // uses: no second copy is sent, and the language is one for both. (An ES module is run once: importing app.js again does nothing.)
-  const VIEWER_SHARED = new Set(["i18n", "md", "editor", "media-copy", "sidebar", "viewer-popout-model", "viewers/media-player", "viewers/kicad-icons"].map((n) => join(SRC_DIR, n)));
-  const viewerSharedPlugin: Bun.BunPlugin = {
-    name: "backplane-viewer-shared",
+  const VIEWER_SHARED = new Set(["asset-url", "copy-text", "dom", "i18n", "md", "rail", "editor", "media-copy", "sidebar", "viewer-popout-model", "viewers/media-player", "viewers/kicad-icons", "viewers/viewer-lazy"].map((n) => join(SRC_DIR, n)));
+  const SETTINGS_SHARED = new Set([
+    "i18n", "editor", "keybinds", "machines-tools", "streamer", "sidebar",
+    "notify-sound", "bot-tasks", "dom", "prefs-model", "provider-mark", "sandbox",
+  ].map((n) => join(SRC_DIR, n)));
+  const MGMT_SHARED = new Set(["i18n", "viewers/kicad-icons"].map((n) => join(SRC_DIR, n)));
+  const MGMT_POWER_SHARED = new Set(["i18n", "rail"].map((n) => join(SRC_DIR, n)));
+  const SWARM_SHARED = new Set([
+    "chat-feed", "dom", "image-upload", "picture-again", "small-picture", "snapshot-cache",
+    "i18n", "picture-state", "message-delete", "md", "sidebar", "model-picker-model",
+  ].map((n) => join(SRC_DIR, n)));
+  const ADDPROJECT_SHARED = new Set(["dom", "i18n"].map((n) => join(SRC_DIR, n)));
+  const ONBOARD_SHARED = new Set(["dom", "i18n", "cat-picker", "provider-mark", "prefs-model"].map((n) => join(SRC_DIR, n)));
+  const USAGE_SHARED = new Set(["i18n"].map((n) => join(SRC_DIR, n)));
+  const sharedPlugin = (name: string, set: Set<string>): Bun.BunPlugin => ({
+    name,
     setup(build) {
       build.onResolve({ filter: /^\.\.?\// }, ({ path, importer }) =>
-        VIEWER_SHARED.has(resolve(dirname(importer), path)) ? { path: "./app.js", external: true } : undefined);
+        set.has(resolve(dirname(importer), path)) ? { path: "./app.js", external: true } : undefined);
     },
-  };
+  });
+  const viewerSharedPlugin = sharedPlugin("backplane-viewer-shared", VIEWER_SHARED);
+  const settingsSharedPlugin = sharedPlugin("backplane-settings-shared", SETTINGS_SHARED);
+  const mgmtSharedPlugin = sharedPlugin("backplane-mgmt-shared", MGMT_SHARED);
+  const swarmSharedPlugin = sharedPlugin("backplane-swarm-shared", SWARM_SHARED);
+  const addProjectSharedPlugin = sharedPlugin("backplane-addproject-shared", ADDPROJECT_SHARED);
 
   // Keep vendored @xterm/xterm@5.5.0 verbatim on disk while replacing its 3 inline-style
   // DOM calls with CSP-safe Constructable Stylesheets (`adoptedStyleSheets`) + CSSOM `setProperty`.
@@ -493,6 +541,10 @@ async function buildInto(outDir: string): Promise<void> {
           [
             `_addStyle(e,t){e.setAttribute("style",\`\${e.getAttribute("style")||""}\${t};\`)`,
             `_addStyle(e,t){const i=t.indexOf(":");if(i>0)e.style.setProperty(t.slice(0,i).trim(),t.slice(i+1).trim())`,
+          ],
+          [
+            `this._screenDprMonitor=new a(this._window)`,
+            `this._screenDprMonitor=this.register(new a(this._window))`,
           ],
         ];
         for (const [from, to] of replacements) {
@@ -517,6 +569,8 @@ async function buildInto(outDir: string): Promise<void> {
   entrypoints.push(join(SRC_DIR, "viewers/trace3d.ts"));
   // the usage charts of Settings, Accounts: loaded when that page first opens
   entrypoints.push(join(SRC_DIR, "usage-chart.ts"));
+  // the favorites a long press on the composer's model shows: fetched once the page is idle
+  entrypoints.push(join(SRC_DIR, "favorite-models-menu.ts"));
 
   // Pairing runs before the app loads and uses only literal t() calls in pair.ts.
   // KiCad Web Editor, Solid3D, and Terminal load lazily; build them with only their own i18n subset.
@@ -527,15 +581,26 @@ async function buildInto(outDir: string): Promise<void> {
   const solid3dEntry = join(SRC_DIR, "viewers/solid3d.ts");
   const builds: Array<[readonly string[], string, Bun.BunPlugin[]?]> = [
     [entrypoints, i18nSource],
-    [[join(SRC_DIR, "viewers/viewer-pane.ts")], i18nSource, [viewerSharedPlugin]],
-    [[join(SRC_DIR, "mgmt.ts")], i18nSource, [viewerSharedPlugin]],
+    [[join(SRC_DIR, "viewers/viewer-pane.ts")], buildI18nBundle(i18nKeys.filter(viewerWord)).source, [viewerSharedPlugin]],
+    // a phone's modes and marks over the design viewers: loaded with the first of them that opens there
+    [[join(SRC_DIR, "viewers/mark-hand.ts")], i18nSource, [sharedPlugin("backplane-hand-shared", ADDPROJECT_SHARED)]],
+    [[join(SRC_DIR, "settings.ts")], i18nSource, [settingsSharedPlugin]],
+    [[join(SRC_DIR, "mgmt.ts")], i18nSource, [mgmtSharedPlugin]],
+    [powerFiles.slice(0, 1), ownWords(powerFiles), [sharedPlugin("backplane-mgmt-power-shared", MGMT_POWER_SHARED)]],
+    [mapFiles.slice(0, 1), ownWords(mapFiles), [sharedPlugin("backplane-board-maps-shared", USAGE_SHARED)]],
+    // the page of a system's boards: loaded when it is first opened
+    [[join(SRC_DIR, "viewers/system-pane.ts")], i18nSource, [sharedPlugin("backplane-system-shared", USAGE_SHARED)]],
+    [[join(SRC_DIR, "swarm.ts")], i18nSource, [swarmSharedPlugin]],
+    [[join(SRC_DIR, "addproject.ts")], i18nSource, [addProjectSharedPlugin]],
+    [[join(SRC_DIR, "onboard.ts")], i18nSource, [sharedPlugin("backplane-onboard-shared", ONBOARD_SHARED)]],
+    [[join(SRC_DIR, "usage-popover.ts")], i18nSource, [sharedPlugin("backplane-usage-shared", USAGE_SHARED)]],
     [[pair], buildI18nBundle(literalI18nKeys([pair])).source],
     // the cat lounge at the end of Settings, Agents: loaded by the first press on its paw, its words with it
     [[lounge], buildI18nBundle(literalI18nKeys([lounge])).source],
   ];
   // the browser app draws boards with the hub page's viewers: of the messages it takes only those they say
   if (existsSync(wasmEntry)) {
-    builds.push([[wasmEntry], buildI18nBundle(literalI18nKeys([wasmEntry, join(SRC_DIR, "viewers/plot2d.ts"), join(SRC_DIR, "viewers/net-map.ts"), solid3dEntry])).source]);
+    builds.push([[wasmEntry], buildI18nBundle(literalI18nKeys([wasmEntry, join(SRC_DIR, "viewers/plot2d.ts"), solid3dEntry])).source]);
   }
   if (existsSync(termEntry)) {
     builds.push([[termEntry], buildI18nBundle(literalI18nKeys([termEntry])).source]);
@@ -543,10 +608,15 @@ async function buildInto(outDir: string): Promise<void> {
   if (existsSync(kicadEditorEntry)) {
     const kicadEditorSources = [
       kicadEditorEntry,
+      join(SRC_DIR, "viewers/board3d.ts"),
       join(SRC_DIR, "viewers/sexcrandr.ts"),
       join(SRC_DIR, "viewers/studio-live.ts"),
     ].filter(existsSync);
-    builds.push([[kicadEditorEntry], buildI18nBundle(literalI18nKeys(kicadEditorSources)).source]);
+    // the studio asks for a phase's words, a camera's and a toggle's by their names
+    const studioKeys = Object.keys(parseMsg(join(I18N_DIR, "en.msg"))).filter((k) => /^(sexcrandr\.|viewer\.c\.view\.|gpui\.order\.spec\.mask$)/.test(k));
+    builds.push([[kicadEditorEntry], buildI18nBundle([...new Set([...literalI18nKeys(kicadEditorSources), ...studioKeys])].sort()).source,
+      // (the language is the app's, which the person may have set apart from the browser's)
+      [sharedPlugin("backplane-kicad-editor-shared", USAGE_SHARED)]]);
   }
   if (existsSync(solid3dEntry)) {
     builds.push([[solid3dEntry], buildI18nBundle(literalI18nKeys([solid3dEntry])).source]);
@@ -579,11 +649,13 @@ async function buildInto(outDir: string): Promise<void> {
       process.exit(1);
     }
   }
-  // a name the pane or the management strip imports and app.js does not export would stop the pane from loading in the browser
+  // a name a lazy chunk imports and app.js does not export would stop it from loading in the browser
   const given = new Set([...readFileSync(join(assetsDir, "app.js"), "utf8").matchAll(/export\s*\{([^}]*)\}/g)].flatMap((m) => m[1].split(",").map((x) => x.trim().split(/\s+as\s+/).pop())));
-  for (const chunk of ["viewer-pane.js", "mgmt.js"]) for (const m of readFileSync(join(assetsDir, chunk), "utf8").matchAll(/import\s*\{([^}]*)\}\s*from\s*"\.\/app\.js"/g)) {
-    const missing = m[1].split(",").map((x) => x.trim().split(/\s+as\s+/)[0]).filter((n) => !given.has(n));
-    if (missing.length) { console.error(`${chunk} imports from app.js what it does not export: ${missing.join(", ")}`); process.exit(1); }
+  for (const chunk of ["viewer-pane.js", "kicad-editor.js", "mark-hand.js", "settings.js", "mgmt.js", "mgmt-power.js", "board-maps.js", "system-pane.js", "swarm.js", "addproject.js", "onboard.js", "usage-popover.js"]) {
+    for (const m of readFileSync(join(assetsDir, chunk), "utf8").matchAll(/import\s*\{([^}]*)\}\s*from\s*"\.\/app\.js"/g)) {
+      const missing = m[1].split(",").map((x) => x.trim().split(/\s+as\s+/)[0]).filter((n) => !given.has(n));
+      if (missing.length) { console.error(`${chunk} imports from app.js what it does not export: ${missing.join(", ")}`); process.exit(1); }
+    }
   }
   for (const f of walkFiles(assetsDir)) {
     if (!f.endsWith(".js")) continue;
@@ -602,6 +674,10 @@ async function buildInto(outDir: string): Promise<void> {
   const wasmCoreBin = join(WEB_DIR, "vendor/bp-wasm-core/bp-wasm-core.wasm");
   if (existsSync(wasmCoreBin)) writeFileSync(join(assetsDir, "bp-wasm-core.wasm"), readFileSync(wasmCoreBin));
   writeFileSync(join(assetsDir, "style.css"), buildCss(), "utf8");
+  writeFileSync(join(assetsDir, "viewer-pane.css"), buildViewerPaneCss(), "utf8");
+  for (const [lang, code] of Object.entries(i18nSidecars)) {
+    writeFileSync(join(assetsDir, `i18n-${lang}.js`), code, "utf8");
+  }
   const xtermCss = join(WEB_DIR, "vendor/xterm/xterm.css");
   if (existsSync(xtermCss)) writeFileSync(join(assetsDir, "xterm.css"), readFileSync(xtermCss));
   for (const icon of ["favicon.svg", "favicon-light.svg"]) {

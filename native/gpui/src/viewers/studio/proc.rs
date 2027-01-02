@@ -45,7 +45,7 @@ impl Proc {
         let own = state.clone();
         // On Linux the child ends with the thread that started it (PR_SET_PDEATHSIG): this one stays for as long as it takes commands.
         std::thread::spawn(move || {
-            let made = cmd.spawn();
+            let made = crate::launch::spawn_helper(&mut cmd);
             let mut at = own.lock().unwrap();
             let mut child = match made {
                 Ok(child) => child,

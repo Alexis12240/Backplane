@@ -11,6 +11,9 @@ use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, Mutex}, time:
 use tokio::{io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader}, process::{Child, ChildStdin}, sync::{mpsc, oneshot}};
 
 pub const GENERIC: &str = "Account operation failed. Check its current status before retrying.";
+/// How many accounts can be added here, and what the next one is told.
+const MOST: usize = 12;
+pub const FULL: &str = "This computer already has 12 accounts, the most it can keep. Delete one you no longer use, then add this one.";
 /// Why an op was refused because something else runs on the account (#1108), instead of GENERIC.
 pub const SIGNING_IN: &str = "A sign-in is already in progress on this account. Finish or cancel it first.";
 pub const CHECKING: &str = "A verification is already running on this account. Try again in a moment.";
@@ -45,7 +48,10 @@ const SIGNIN_DEFAULT: &str = "Sign-in could not be verified. Retry or check the 
 const DIRECTORY_ERR: &str = "Claude must report its isolated account directory (Claude Code 2.1.268 or later)";
 
 fn fb_auth(s: &str) -> bool { super::fallback::auth_text(s) }
-fn last_of(inner: &Mutex<Inner>, key: &str) -> u64 { inner.lock().unwrap().refresh_at.get(key).copied().unwrap_or(0) }
+/// The latest of these looks, for how long ago it was. One that lies ahead was made before the clock was set back and says nothing: counted, it would put the next look off
+/// until the clock has caught up. (A minute ahead is no such thing: clocks are nudged.)
+fn latest(looks: &[u64], now: u64) -> u64 { looks.iter().copied().filter(|at| *at <= now + 60).max().unwrap_or(0) }
+fn last_of(inner: &Mutex<Inner>, key: &str) -> u64 { latest(&[inner.lock().unwrap().refresh_at.get(key).copied().unwrap_or(0)], now_s()) }
 fn now_s() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
 fn now_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64) }
 /// A name shown to the person: no control characters, at most 64, trimmed.
@@ -347,6 +353,9 @@ impl Tokens for MemTokens {
     fn del(&self, id: &str) { self.0.lock().unwrap().remove(id); }
     fn open(&self) -> bool { true }
 }
+/// How many accounts the five-minute check looks at at once, by the memory there is (MB): each look runs the provider's CLI, and four of them can take several hundred MB,
+/// which on a small computer a working agent may need. Not known: as on a small one.
+fn at_once(mb: Option<u64>) -> usize { if mb.is_some_and(|m| m >= 6 << 10) { 4 } else { 2 } }
 /// How long before a profile's allowance reading is marked `"stale"` in `Profile::public`.
 /// Kept above the 300s background refresh interval so an in-flight poll never races the
 /// staleness boundary and flickers `'ok' -> 'stale' -> 'ok'`.
@@ -451,6 +460,8 @@ pub struct Accounts { root: PathBuf, inner: Mutex<Inner>, resolve: Arc<dyn Fn(&s
     usage_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Single-flight gate for background `refresh()` passes so overlapping 1-second ticks never duplicate checks.
     refresh_lock: tokio::sync::Mutex<()>,
+    /// The five-minute checks write the list one after the other (`update_checked`).
+    writing: tokio::sync::Mutex<()>,
     /// Where sync accounts' tokens and gateway accounts' keys are kept (the vault; memory in a test).
     tokens: Mutex<Arc<dyn Tokens>>,
     /// A gateway account's models list request (claude_usage.rs `curl_gateway`); None in a unit test and a copy (the CLI's own list is all a test reads).
@@ -730,7 +741,7 @@ impl Accounts {
         let usage = real.then(|| (super::claude_usage::curl(), super::claude_usage::default_dir()));
         // a gateway is the person's own endpoint: its list is read on a test hub too (a stand-in rig's fake gateway), never in a unit test or on a copy
         let gateway = !cfg!(test) && std::env::var("BACKPLANE_COPY").map_or(true, |v| v != "1");
-        Accounts { root, inner: Mutex::new(inner), resolve, models_get: Mutex::new(real.then(super::claude_usage::curl_models)), usage: Mutex::new(usage), usage_locks: Mutex::new(HashMap::new()), refresh_lock: tokio::sync::Mutex::new(()), tokens: Mutex::new(Arc::new(VaultTokens)),
+        Accounts { root, inner: Mutex::new(inner), resolve, models_get: Mutex::new(real.then(super::claude_usage::curl_models)), usage: Mutex::new(usage), usage_locks: Mutex::new(HashMap::new()), refresh_lock: tokio::sync::Mutex::new(()), writing: tokio::sync::Mutex::new(()), tokens: Mutex::new(Arc::new(VaultTokens)),
             gateway_get: Mutex::new(gateway.then(super::claude_usage::curl_gateway)), rev_notify: Arc::new(tokio::sync::Notify::new()), check_limits: Mutex::new((CLI_LIMIT, SIGNED_IN_LIMIT)) }
     }
     /// The registry's folder (`<home>/providers/accounts-v1`).
@@ -789,6 +800,7 @@ impl Accounts {
     /// Applies a background `refresh()` check result to one profile: skips the synchronous `profiles.json` rewrite + `fsync`
     /// when none of the persisted registry fields changed, and offloads disk `fsync` to `spawn_blocking` when they did.
     async fn update_checked(&self, id: &str, np: Profile) -> Result<(), ()> {
+        let _one = self.writing.lock().await; // checks end side by side: each writes the list with what the one before it changed
         let needs_write = {
             let mut g = self.inner.lock().unwrap();
             let before = Self::registry_body(&g.profiles);
@@ -836,8 +848,9 @@ impl Accounts {
     /// Who the provider says is signed in to `p`'s store: one hash of its account id and its organisation (Claude), or of its user id and its account (Codex, where an account
     /// can be a team's). Both are what the provider gave the CLI at the sign-in, in the CLI's own files; they count only when those files name the login the last check
     /// verified (`fingerprint`). "" when the provider did not say both: an email alone proves nobody. Nothing of it is kept or shown but the hash.
-    fn who_of(&self, p: &Profile) -> String {
-        if !p.kind.is_empty() || p.fingerprint.is_empty() || (!p.store.is_empty() && !valid_id(&p.store)) { return String::new() }
+    fn who_of(&self, p: &Profile) -> String { self.store_identity(p, &p.fingerprint) }
+    fn store_identity(&self, p: &Profile, verified: &str) -> String {
+        if !p.kind.is_empty() || verified.is_empty() || (!p.store.is_empty() && !valid_id(&p.store)) { return String::new() }
         let mut dir = self.root.join(&p.id); if !p.store.is_empty() { dir.push(&p.store) }
         let read = |name: &str| -> Value {
             let f = dir.join(name);
@@ -848,13 +861,13 @@ impl Accounts {
         let (user, org) = if p.provider == "codex" {
             let auth = read("auth.json"); let claims = jwt_claims(auth["tokens"]["id_token"].as_str().unwrap_or("")); let ids = &claims["https://api.openai.com/auth"];
             let account = s(&ids["chatgpt_account_id"]);
-            if account != s(&auth["tokens"]["account_id"]) || fingerprint(&p.id, &json!([s(&claims["email"]), account])) != p.fingerprint { return String::new() }
+            if account != s(&auth["tokens"]["account_id"]) || fingerprint(&p.id, &json!([s(&claims["email"]), account])) != verified { return String::new() }
             (s(&ids["chatgpt_user_id"]), account)
         } else {
             let saved = read(".claude.json"); let a = &saved["oauthAccount"];
             let (email, user, org) = (s(&a["emailAddress"]), s(&a["accountUuid"]), s(&a["organizationUuid"]));
             // (`auth status` names the account's id in some versions of the CLI and not in others)
-            if ![user.as_str(), ""].iter().any(|u| fingerprint(&p.id, &json!([email, u, org])) == p.fingerprint) { return String::new() }
+            if ![user.as_str(), ""].iter().any(|u| fingerprint(&p.id, &json!([email, u, org])) == verified) { return String::new() }
             (user, org)
         };
         if user.is_empty() || org.is_empty() { return String::new() }
@@ -1113,7 +1126,7 @@ impl Accounts {
         let mut p = p.clone();
         let (identity, fp_identity, mut catalog, mut allowance); let mut limits_read = false; // the allowance is this check's own, not the one from before
         let mut fact = Fact::Unproven;
-        let last = |k: &str| self.inner.lock().unwrap().refresh_at.get(k).copied().unwrap_or(0).max(p.allowance.as_ref().and_then(|a| a["at"].as_u64()).unwrap_or(0));
+        let last = |k: &str| latest(&[self.inner.lock().unwrap().refresh_at.get(k).copied().unwrap_or(0), p.allowance.as_ref().and_then(|a| a["at"].as_u64()).unwrap_or(0)], now_s());
         if p.kind == GATEWAY {
             // no sign-in to ask about: the key is in the vault, and the gateway's models list (read-only, no credit spent) proves the gateway takes it. No usage
             // limits are read: a gateway bills per request, and has none of claude.ai's windows.
@@ -1216,16 +1229,35 @@ impl Accounts {
         }
         if !fp_identity.as_array().map_or(false, |a| a.iter().any(|x| x.as_str().map_or(false, |s| !s.is_empty()))) { return Err("Provider did not report a verifiable account identity".into()) }
         let digest = fingerprint(&p.id, &fp_identity);
-        let legacy_orgless = p.provider == "claude" && p.kind != SYNC
-            && !identity["org"].as_str().unwrap_or("").is_empty()
-            && p.fingerprint == fingerprint(&p.id, &json!([identity["email"], identity["account"], ""]));
-        // a sync account's identity is fixed when it is made: a new token (a renewal) is the same account, and threads on it stay on it;
-        // a Claude profile migrating from pre-#1657 (empty org) to its real orgId upgrades its fingerprint in place without retiring bindings
-        let other = !p.fingerprint.is_empty() && p.fingerprint != digest && !legacy_orgless;
+        // Claude status can omit the account UUID. Re-read the account and org even
+        // when the display fields are unchanged. Never use the previous store as
+        // evidence for the new login, or the new store as proof of an old epoch.
+        let claude = p.provider == "claude" && p.kind.is_empty();
+        let current = if claude {
+            let user = identity["account"].as_str().unwrap_or("");
+            let org = identity["org"].as_str().unwrap_or("");
+            if !user.is_empty() && !org.is_empty() {
+                fingerprint(&p.id, &json!([p.provider, user, org]))[..32].to_string()
+            } else {
+                self.store_identity(&p, &digest)
+            }
+        } else { String::new() };
+        // A partial read during a CLI rewrite cannot establish a new identity.
+        // Keep the last verified epoch and refuse the launch until a fresh check.
+        if claude && !new_login && !p.who.is_empty() && current.is_empty() {
+            return Err(Unverified::new(IDENTITY_CHANGED, How::Unreadable))
+        }
+        let other = if claude && !p.who.is_empty() {
+            p.who != current
+        } else {
+            !p.fingerprint.is_empty() && p.fingerprint != digest
+        };
+        // Sync token renewals retain the fixed identity. Explicit logins still
+        // retire the old session. sameEpochs carries proven bindings forward.
         // (signed in as somebody else, and their limits did not come: the last one's are not theirs)
         if p.kind != SYNC && (new_login || other) { p.next_epoch(); if !new_login { catalog = vec![]; allowance = None; } else if other && !limits_read && allowance == p.allowance { allowance = None } }
         p.fingerprint = digest; p.identity = identity; p.catalog = catalog; p.allowance = allowance; p.checked_at = now_s();
-        if p.who.is_empty() { p.who = self.who_of(&p) }
+        if claude { p.who = current } else if p.who.is_empty() { p.who = self.who_of(&p) }
         if fact == Fact::Proven { p.proven_at = now_s() }
         p.state = after(if new_login { "unchecked" } else { &p.state }, fact).into();
         if p.state == "expired" { if p.expired_at == 0 { p.expired_at = now_s() } p.message = EXPIRED_SHORT.into() } else { p.expired_at = 0; p.message.clear() }
@@ -1436,7 +1468,8 @@ impl Accounts {
             let identity = match &from { Some(f) => json!({"email":f.identity["email"],"plan":f.identity["plan"],"auth":"oauth_token"}), None if sync => json!({"email":label(r["email"].as_str().unwrap_or("")),"plan":"","auth":"oauth_token"}), None => json!({}) };
             let p = {
                 let mut g = self.inner.lock().unwrap();
-                if !matches!(provider, "claude" | "codex") || (sync && provider != "claude") || lab.is_empty() || g.profiles.len() >= 12 { return Err(None) }
+                if !matches!(provider, "claude" | "codex") || (sync && provider != "claude") || lab.is_empty() { return Err(None) }
+                if g.profiles.len() >= MOST { return Err(Some(FULL.into())) }
                 let p = Profile { id: new_id(), provider: provider.into(), label: lab, epoch: 1, state: "disconnected".into(), identity, kind: if sync { SYNC.into() } else { String::new() }, ..Profile::default() };
                 self.directory(&p).map_err(|_| None)?;
                 g.profiles.push(p.clone()); if self.save(&mut g).is_err() { g.profiles.pop(); return Err(None) } p
@@ -1523,9 +1556,12 @@ impl Accounts {
                 "remove" => {
                     if self.busy(&pid) { return turn_runs() }
                     let base = self.root.join(&pid); private_dir(&base).map_err(|_| ())?;
-                    self.mutate_save(|g| { g.profiles.retain(|x| x.id != pid); g.attempts.retain(|a| a.profile != pid); })?;
+                    // its sign-in goes first and the list after it: a hub that ends in between shows an account that is signed out, and can be removed again
+                    self.update(&pid, |slot| { slot.state = "disconnected".into(); slot.catalog = vec![]; slot.allowance = None; slot.made_at = 0; slot.expires_at = 0; slot.message = String::new(); })?;
                     if p.kind == SYNC || p.kind == GATEWAY { let t = self.tokens.lock().unwrap().clone(); t.del(&pid); }
-                    let _ = std::fs::remove_dir_all(&base); Ok(())
+                    let _ = std::fs::remove_dir_all(&base); if base.exists() { return Err(()) }
+                    #[cfg(test)] if p.label == "cut here" { return Err(()) }
+                    self.mutate_save(|g| { g.profiles.retain(|x| x.id != pid); g.attempts.retain(|a| a.profile != pid); })
                 }
                 _ => Err(()),
             }
@@ -1550,7 +1586,7 @@ impl Accounts {
         let lab = if lab.is_empty() { if gateway_host(&url) == "openrouter.ai" { "OpenRouter".to_string() } else { gateway_host(&url) } } else { lab };
         let p = {
             let mut g = self.inner.lock().unwrap();
-            if g.profiles.len() >= 12 { return Err(None) }
+            if g.profiles.len() >= MOST { return Err(Some(FULL.into())) }
             let p = Profile { id: new_id(), provider: provider.into(), label: lab, epoch: 1, state: "unchecked".into(), identity: gateway_identity(&url), kind: GATEWAY.into(), base_url: url, ..Profile::default() };
             self.directory(&p).map_err(|_| None)?;
             g.profiles.push(p.clone()); if self.save(&mut g).is_err() { g.profiles.pop(); return Err(None) } p
@@ -1866,11 +1902,12 @@ fn g_job_is(inner: &Mutex<Inner>, profile: &str, aid: &str) -> bool { inner.lock
 // ---- launching a turn under an account, and the background refresh ----
 /// How long a launch waits for a routine check of its profile to end: longer than a check can take (its CLI calls time out at 12 and 30 s).
 const CHECK_WAIT: Duration = Duration::from_secs(90);
+pub(crate) const IDENTITY_CHANGED: &str = "Account identity changed or could not be verified. Check the account and organization, then select this account again.";
+const NO: &str = "Reconnect and select this account before starting a turn";
 impl Accounts {
     /// Rechecks the selected identity before a new process (accounts.js `launchOne`): no model turn. The environment and the arguments to put before the
     /// provider's own, or why the turn must not start under this account.
     pub async fn launch_plan(self: &Arc<Self>, profile: &str, epoch: &str, cmd: &str) -> Result<LaunchPlan, String> {
-        const NO: &str = "Reconnect and select this account before starting a turn";
         // launches on one profile queue one behind another; any other request on it is refused while one is queued or running
         // a routine check on it (the 5-minute refresh, the status the picker asks for) is waited out, not a refusal: it ends in seconds, and the queued launch
         // below then keeps the next one off until this turn has its plan. A sign-in in progress is refused at once (it waits on the person), as is a missing profile.
@@ -1898,17 +1935,25 @@ impl Accounts {
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
         #[cfg(test)] drop(_waiting);
-        let _turn = lock.lock().await;
+        let turn = lock.lock_owned().await;
+        // on a task of its own: a Stop drops the start that waits here, and a check cut short could lose the sign-in its CLI is just renewing
+        let (me, profile, epoch, cmd) = (self.clone(), profile.to_string(), epoch.to_string(), cmd.to_string());
+        tokio::spawn(async move { let _held = (turn, _queued); me.checked_plan(&profile, &epoch, &cmd).await }).await.unwrap_or_else(|_| Err(NO.to_string()))
+    }
+    async fn checked_plan(self: &Arc<Self>, profile: &str, epoch: &str, cmd: &str) -> Result<LaunchPlan, String> {
         // the profile as it is now, after the launches ahead of this one: what they changed (identity, epoch, state) counts
         let p = self.profile(profile).map_err(|_| NO.to_string())?;
         if p.state == "expired" && p.epoch.to_string() == epoch && cmd == p.provider { return Err(EXPIRED.into()) }
-        if !matches!(p.state.as_str(), "connected" | "unchecked") || p.epoch.to_string() != epoch || cmd != p.provider { return Err(NO.into()) }
+        if p.state == "disconnected" { return Err(NO.into()) }
+        if p.epoch.to_string() != epoch || cmd != p.provider { return Err(IDENTITY_CHANGED.into()) }
+        if !matches!(p.state.as_str(), "connected" | "unchecked") { return Err(NO.into()) }
         let r = async {
-            let np = self.verify(&p, false).await.map_err(|_| NO.to_string())?;
+            let np = self.verify(&p, false).await.map_err(|e| if e == IDENTITY_CHANGED { e } else { NO.to_string() })?;
             // the verified identity is kept even when the turn is refused: the epoch it moved to is what the person must select again
             let np = { let mut kept = np.clone(); self.update(profile, |slot| { *slot = merge_checked(slot, np); kept = slot.clone(); }).map_err(|_| "Account storage failed".to_string())?; kept };
+            if np.epoch.to_string() != epoch { return Err(IDENTITY_CHANGED.into()) }
             if np.state == "expired" { return Err(EXPIRED.into()) }
-            if np.epoch.to_string() != epoch || np.state != "connected" { return Err("Account identity changed; select this account again".to_string()) }
+            if np.state != "connected" { return Err(NO.into()) }
             let program = (self.resolve)(cmd)?;
             let args: Vec<String> = if np.provider == "codex" { codex_pre(&np) }
                 else { claude_pre(Some(&np)).iter().map(|a| a.to_string()).collect() };
@@ -1932,46 +1977,54 @@ impl Accounts {
             // an expired login is checked too, busy or not (a process of it can do nothing): a sign-in made elsewhere, or a provider that recovered, brings it back
             let ids: Vec<String> = g.profiles.iter()
                 .filter(|p| (matches!(p.state.as_str(), "connected" | "unchecked") && g.busy.get(&p.id).copied().unwrap_or(0) == 0 || p.state == "expired") && !g.jobs.contains_key(&p.id))
-                .filter(|p| { let at = g.refresh_at.get(&p.id).copied().unwrap_or(0).max(p.allowance.as_ref().and_then(|a| a["at"].as_u64()).unwrap_or(0)); at == 0 || now.saturating_sub(at) >= 300 })
+                .filter(|p| { let at = latest(&[g.refresh_at.get(&p.id).copied().unwrap_or(0), p.allowance.as_ref().and_then(|a| a["at"].as_u64()).unwrap_or(0)], now); at == 0 || now.saturating_sub(at) >= 300 })
                 .map(|p| p.id.clone())
                 .collect();
             // a profile with a turn running is not verified again (its sign-in is in use), but its usage is a read-only request and is kept current
             let busy: Vec<String> = g.profiles.iter()
                 .filter(|p| p.provider == "claude" && p.kind != GATEWAY && p.state == "connected" && !g.jobs.contains_key(&p.id) && g.busy.get(&p.id).copied().unwrap_or(0) > 0)
-                .filter(|p| { let at = g.refresh_at.get(&format!("usage:{}", p.id)).copied().unwrap_or(0).max(p.allowance.as_ref().and_then(|a| a["at"].as_u64()).unwrap_or(0)); at == 0 || now.saturating_sub(at) >= 300 })
+                .filter(|p| { let at = latest(&[g.refresh_at.get(&format!("usage:{}", p.id)).copied().unwrap_or(0), p.allowance.as_ref().and_then(|a| a["at"].as_u64()).unwrap_or(0)], now); at == 0 || now.saturating_sub(at) >= 300 })
                 .map(|p| p.id.clone())
                 .collect();
             (ids, busy)
         };
-        for id in busy {
-            self.inner.lock().unwrap().refresh_at.insert(format!("usage:{id}"), now.max(now_s()));
-            let Ok(p) = self.profile(&id) else { continue };
-            let r = self.claude_usage(Some(&p)).await; let n = now_s();
-            // the read was refused as a dead login: said now, before the next turn of it finds out; stamp refresh_at from completion so the next tick waits the full 5 minutes
-            if matches!(&r, Err(reason) if fb_auth(reason)) {
-                self.inner.lock().unwrap().refresh_at.insert(id.clone(), now.max(n));
-                self.expire(&id, p.epoch);
-                continue
-            }
-            let _ = self.with_profile(&id, |slot, g| { match r {
-                Ok(u) => slot.allowance = Some(u.allowance(n, "")),
-                Err(reason) => if slot.allowance.as_ref().map_or(true, |a| a["state"] != "ok") { slot.allowance = Some(json!({"provider":"claude","state":"unavailable","at":0,"attempted_at":n,"source":"claude-cli-usage","reason":reason,"windows":[]})) },
-            } g.revision += 1; });
+        // side by side, a few at a time: one account that does not answer (up to a minute) does not hold the others' readings up until they count as old
+        use futures_util::StreamExt; let many = at_once(bp_kicad_core::mem::size_mb());
+        use futures_util::FutureExt;
+        // the CLIs' own logins are one of them, first in line: no more programs than `many` run at any moment
+        let mut jobs = vec![self.read_defaults(now.max(now_s())).boxed()];
+        jobs.extend(busy.into_iter().map(|id| self.read_busy(id, now).boxed())); jobs.extend(ids.into_iter().map(|id| self.check(id, now).boxed()));
+        futures_util::stream::iter(jobs).for_each_concurrent(many, |job| job).await;
+    }
+    /// The usage of an account with a turn running (`refresh`): read only, its sign-in is in use.
+    async fn read_busy(self: &Arc<Self>, id: String, now: u64) {
+        self.inner.lock().unwrap().refresh_at.insert(format!("usage:{id}"), now.max(now_s()));
+        let Ok(p) = self.profile(&id) else { return };
+        let r = self.claude_usage(Some(&p)).await; let n = now_s();
+        // the read was refused as a dead login: said now, before the next turn of it finds out; stamp refresh_at from completion so the next tick waits the full 5 minutes
+        if matches!(&r, Err(reason) if fb_auth(reason)) {
+            self.inner.lock().unwrap().refresh_at.insert(id.clone(), now.max(n));
+            self.expire(&id, p.epoch);
+            return
         }
-        for id in ids {
-            self.inner.lock().unwrap().refresh_at.insert(id.clone(), now.max(now_s()));
-            let dead = self.profile(&id).map_or(false, |p| p.state == "expired");
-            let Ok(_job) = self.hold(&id, "refresh", !dead) else { continue };
-            if let Ok(p) = self.profile(&id) { if let Ok(np) = self.verify(&p, false).await { let _ = self.update_checked(&id, np).await; } }
-        }
-        self.read_defaults(now.max(now_s())).await;
+        let _ = self.with_profile(&id, |slot, g| { match r {
+            Ok(u) => slot.allowance = Some(u.allowance(n, "")),
+            Err(reason) => if slot.allowance.as_ref().map_or(true, |a| a["state"] != "ok") { slot.allowance = Some(json!({"provider":"claude","state":"unavailable","at":0,"attempted_at":n,"source":"claude-cli-usage","reason":reason,"windows":[]})) },
+        } g.revision += 1; });
+    }
+    /// One account's five-minute check (`refresh`): its sign-in and its usage.
+    async fn check(self: &Arc<Self>, id: String, now: u64) {
+        self.inner.lock().unwrap().refresh_at.insert(id.clone(), now.max(now_s()));
+        let dead = self.profile(&id).map_or(false, |p| p.state == "expired");
+        let Ok(_job) = self.hold(&id, "refresh", !dead) else { return };
+        if let Ok(p) = self.profile(&id) { if let Ok(np) = self.verify(&p, false).await { let _ = self.update_checked(&id, np).await; } }
     }
     /// Who each provider's CLI login is (`default_login`), and the Claude login's usage (`default_allowance`), every five minutes: `claude auth status`, Codex's
     /// `account/read`, with no profile's store. A provider whose CLI is not here has none.
     pub async fn read_defaults(self: &Arc<Self>, now: u64) {
         let claim = |k: &str| {
             let mut g = self.inner.lock().unwrap();
-            let at = g.refresh_at.get(k).copied().unwrap_or(0);
+            let at = latest(&[g.refresh_at.get(k).copied().unwrap_or(0)], now);
             if at == 0 || now.saturating_sub(at) >= 300 {
                 g.refresh_at.insert(k.to_string(), now);
                 true
@@ -2259,6 +2312,14 @@ impl Accounts {
         for id in &m.removed { let base = self.root.join(id); if private_dir(&base).is_ok() { let _ = std::fs::remove_dir_all(&base); } }
         Ok(m.changed)
     }
+    /// How many sync accounts made here are signed in: the linked machines hold their tokens too.
+    pub fn shared(&self) -> usize { self.inner.lock().unwrap().profiles.iter().filter(|p| p.kind == SYNC && p.origin.is_empty() && !matches!(p.state.as_str(), "disconnected" | "connecting")).count() }
+    /// The sync accounts machine `origin` made, as this machine holds them: (id, name, whether a turn runs on it now).
+    pub fn shared_by(&self, origin: &str) -> Vec<(String, String, bool)> {
+        if origin.is_empty() { return vec![] }
+        let v: Vec<(String, String)> = self.inner.lock().unwrap().profiles.iter().filter(|p| p.kind == SYNC && p.origin == origin).map(|p| (p.id.clone(), p.label.clone())).collect();
+        v.into_iter().map(|(id, label)| { let on = self.busy(&id); (id, label, on) }).collect()
+    }
     /// The profile's kind and the machine it came from ("", "" when there is none).
     pub fn kind_of(&self, id: &str) -> (String, String) { self.inner.lock().unwrap().profiles.iter().find(|p| p.id == id).map(|p| (p.kind.clone(), p.origin.clone())).unwrap_or_default() }
 }
@@ -2544,8 +2605,9 @@ for l in sys.stdin:
         assert_eq!(a.request(&json!({"op":"rename","profile":id,"label":"Home"})).await["profiles"][0]["label"], "Home"); assert_eq!(a.request(&json!({"op":"rename","profile":id,"label":""})).await["error"], GENERIC);
         let b = mgr(&h, &sd); assert_eq!(prof(&b.snapshot(), &id)["state"], "unchecked", "after a restart a profile is unchecked until asked"); assert_eq!(prof(&b.snapshot(), &id)["label"], "Home");
         assert_eq!(b.request(&json!({"op":"remove","profile":id})).await["profiles"], json!([])); assert!(!root.join(&id).exists());
-        for _ in 0..12 { add(&b, "codex", "c").await; } assert_eq!(b.request(&json!({"op":"add","provider":"codex","label":"one more"})).await["error"], GENERIC, "at most 12");
-        std::fs::set_permissions(root.join("profiles.json"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        for _ in 0..12 { add(&b, "codex", "c").await; } assert_eq!(b.request(&json!({"op":"add","provider":"codex","label":"one more"})).await["error"], FULL, "at most 12");
+        #[cfg(unix)] std::fs::set_permissions(root.join("profiles.json"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        #[cfg(windows)] std::fs::write(root.join("profiles.json"), "{").unwrap(); // no Unix mode bits
         let c = mgr(&h, &sd); assert_eq!(c.snapshot()["error"], "The private account registry could not be verified."); assert_eq!(c.request(&json!({"op":"list"})).await["error"], GENERIC);
         let _ = std::fs::remove_dir_all(&h);
     }
@@ -2595,6 +2657,39 @@ for l in sys.stdin:
         let evs = super::super::accounts_hub::changes(&|k: &str| if k == key { d.to_string() } else { String::new() }, &a.snapshot(), 9);
         assert!(evs.iter().any(|e| e["key"] == "accounts.inventory"), "the new inventory is in the same write");
         evs.iter().find(|e| e["key"] == key.as_str()).map(|e| e["value"].as_str().unwrap().to_string())
+    }
+    #[tokio::test(flavor = "multi_thread")] async fn claude_refresh_checks_both_ids_even_when_status_omits_the_user() {
+        use super::super::accounts::binding_show;
+        let (h, sd) = dirs("identity-refresh");
+        let a = mgr(&h, &sd);
+        let id = add(&a, "claude", "Work").await;
+        let me = json!({"email":"a@example.com","user":"u1","org":"o1"});
+        signed_in_as(&a, &sd, &id, me.clone()).await;
+        let saved = binding_show(&id, 2);
+        let dir = a.directory(&a.profile(&id).unwrap()).unwrap();
+        let write = |file: &str, data: Value| std::fs::write(dir.join(file), data.to_string()).unwrap();
+        // Different CLI versions report or omit the UUID on refresh.
+        write("login.json", json!({"email":"a@example.com","accountUuid":"u1","orgId":"o1"}));
+        a.launch_plan(&id, "2", "claude").await.unwrap();
+        let a = mgr(&h, &sd);
+        write("login.json", json!({"email":"a@example.com","orgId":"o1"}));
+        a.launch_plan(&id, "2", "claude").await.unwrap();
+        assert_eq!(default_after(&a, "claude", &saved), None);
+        write(".claude.json", Value::Null);
+        assert_eq!(a.launch_plan(&id, "2", "claude").await.unwrap_err(), IDENTITY_CHANGED);
+        assert_eq!(a.profile(&id).unwrap().epoch, 2);
+        write(".claude.json", json!({"oauthAccount":{"emailAddress":"a@example.com","accountUuid":"u1","organizationUuid":"o1"}}));
+        a.launch_plan(&id, "2", "claude").await.unwrap();
+        write(".claude.json", json!({"oauthAccount":{"emailAddress":"a@example.com","accountUuid":"u2","organizationUuid":"o1"}}));
+        assert_eq!(a.launch_plan(&id, "2", "claude").await.unwrap_err(), IDENTITY_CHANGED);
+        assert_eq!(a.same_login_now(&id, 2), None);
+        assert_eq!(default_after(&a, "claude", &saved), None);
+        signed_in_as(&a, &sd, &id, me).await;
+        let again = mgr(&h, &sd);
+        assert_eq!(default_after(&again, "claude", &saved), Some(binding_show(&id, 4)));
+        assert_eq!(again.same_login_now(&id, 2), Some(4));
+        assert_eq!(again.same_login_now(&id, 3), None);
+        let _ = std::fs::remove_dir_all(&h);
     }
     #[tokio::test(flavor = "multi_thread")] async fn a_default_follows_a_new_sign_in_only_when_the_provider_names_the_same_login() {
         use super::super::accounts::binding_show;
@@ -3033,10 +3128,23 @@ for l in sys.stdin:
         for kind in ["claude", "codex"] {
             let (h, _sd, a, _mem, id) = slow("said", kind, PATIENCE, PATIENCE).await; connected(&a, &id, kind).await;
             let p = a.profile(&id).unwrap(); let login = a.directory(&p).unwrap().join(if kind == "codex" { "auth.json" } else { "login.json" });
-            // somebody else is signed in there now
-            let mut j: Value = serde_json::from_slice(&std::fs::read(&login).unwrap()).unwrap(); j["email"] = json!("other@example.com"); std::fs::write(&login, j.to_string()).unwrap();
+            let mut j: Value = serde_json::from_slice(&std::fs::read(&login).unwrap()).unwrap();
+            j["email"] = json!("other@example.com");
+            if kind == "claude" {
+                // The provider can change the address without changing either ID.
+                std::fs::write(&login, j.to_string()).unwrap();
+                let s = a.request(&json!({"op":"status","profile":id,"asked":true})).await;
+                let q = prof(&s, &id);
+                assert_eq!(q["identity"]["email"], "other@example.com");
+                assert_eq!(q["epoch"], p.epoch);
+                j["accountUuid"] = json!("another-user");
+            }
+            std::fs::write(&login, j.to_string()).unwrap();
             let s = a.request(&json!({"op":"status","profile":id,"asked":true})).await; let q = prof(&s, &id);
             assert_eq!((&q["state"], &q["identity"]["email"], &q["epoch"]), (&json!("connected"), &json!("other@example.com"), &json!(p.epoch + 1)), "{kind}: another identity");
+            if kind == "claude" {
+                assert_eq!(a.launch_plan(&id, &p.epoch.to_string(), kind).await.unwrap_err(), IDENTITY_CHANGED);
+            }
             // and now nobody is
             std::fs::remove_file(&login).unwrap();
             let s = a.request(&json!({"op":"status","profile":id,"asked":true})).await; let q = prof(&s, &id);
@@ -3119,6 +3227,14 @@ for l in sys.stdin:
         assert_eq!(a.request(&json!({"op":"remove","profile":id})).await["error"], GENERIC); assert!(a.snapshot()["profiles"].as_array().unwrap().iter().any(|p| p["id"] == id.as_str()), "a profile whose removal was not saved stays");
         assert!(h.join("providers/accounts-v1").join(&id).exists(), "and so does its directory");
         let _ = std::fs::remove_dir_all(&h);
+    }
+    #[tokio::test(flavor = "multi_thread")] async fn a_removal_cut_short_leaves_an_account_that_is_signed_out_and_can_be_removed() {
+        let (h, sd) = dirs("rmcut"); let a = mgr(&h, &sd); let id = add(&a, "claude", "cut here").await; let dir = h.join("providers/accounts-v1").join(&id); assert!(dir.exists());
+        a.update(&id, |p| p.state = "connected".into()).unwrap(); a.request(&json!({"op":"remove","profile":id})).await;
+        assert!(!dir.exists(), "its sign-in is gone"); assert_eq!(prof(&a.snapshot(), &id)["state"], "disconnected", "and it says so");
+        // the next start finds nobody signed in when it checks, and the same press ends it
+        let a = mgr(&h, &sd); assert_eq!(a.spawn_reverify_unchecked(), 1); until(&a, |s| prof(s, &id)["state"] == "disconnected").await; a.request(&json!({"op":"rename","profile":id,"label":"Work"})).await;
+        assert_eq!(a.request(&json!({"op":"remove","profile":id})).await["profiles"], json!([])); assert!(!dir.exists()); let _ = std::fs::remove_dir_all(&h);
     }
     #[tokio::test(flavor = "multi_thread")] async fn a_candidate_store_survives_a_cancel_until_the_child_has_exited() {
         let (h, sd) = dirs("cs"); let a = mgr(&h, &sd); let id = add(&a, "claude", "Work").await;
@@ -3285,6 +3401,50 @@ for l in sys.stdin:
         let n_calls = std::fs::read_to_string(&calls).unwrap_or_default().lines().count();
         assert_eq!(n_calls, 1, "single-flight must spawn CLI once despite 3 concurrent bg requests");
         let _ = std::fs::remove_dir_all(&h);
+    }
+
+    /// A `claude` that says who is signed in at once, or, for an account with a file `slow` in its folder, only when `<h>/go` is there.
+    #[cfg(unix)] fn slow_claude(h: &Path) -> Arc<Accounts> {
+        let prog = h.join("bin").join("claude");
+        crate::plat::tmp::exe(&prog, format!("#!/bin/sh\n[ \"$1\" = auth ] || exit 1\nn=0; while [ -e \"$CLAUDE_CONFIG_DIR/slow\" ] && [ ! -e '{}' ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done\nprintf '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"configDirectory\":\"%s\",\"email\":\"a@example.com\",\"orgId\":\"o\"}}\\n' \"$CLAUDE_CONFIG_DIR\"\n", h.join("go").display()));
+        let a = Arc::new(Accounts::open(h, Arc::new(move |p: &str| if p == "claude" { Ok(prog.clone()) } else { Err("not here".into()) })));
+        a.check_limits.lock().unwrap().0 = PATIENCE; a
+    }
+    #[test] fn a_small_computer_looks_at_two_accounts_at_once() {
+        for (mb, n) in [(None, 2), (Some(2_048), 2), (Some(6_143), 2), (Some(6_144), 4), (Some(32_000), 4)] { assert_eq!(at_once(mb), n, "{mb:?}") }
+    }
+    #[cfg(unix)] #[tokio::test(flavor = "multi_thread")] async fn an_account_that_does_not_answer_holds_no_other_accounts_check_up() {
+        let (h, _) = dirs("side-by-side"); let a = slow_claude(&h); let mut ids = vec![];
+        for i in 0..6 { ids.push(a.plant("claude", &format!("A{i}"), "a@example.com", Value::Null).await.0) }
+        a.mutate_save(|g| for p in &mut g.profiles { p.checked_at = 0 }).unwrap();
+        std::fs::write(a.directory(&a.profile(&ids[0]).unwrap()).unwrap().join("slow"), "").unwrap();
+        let a2 = a.clone(); let round = tokio::spawn(async move { a2.refresh().await });
+        let looked = |i: usize| prof(&a.snapshot(), &ids[i])["checkedAt"].as_u64().unwrap() > 0;
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while !(1..6).all(looked) && std::time::Instant::now() < end { tokio::time::sleep(Duration::from_millis(20)).await }
+        assert_eq!((0..6).map(looked).collect::<Vec<_>>(), [false, true, true, true, true, true], "the first has not answered yet");
+        std::fs::write(h.join("go"), "").unwrap(); round.await.unwrap(); assert!(looked(0));
+        let again = Accounts::open(&h, Arc::new(|_: &str| Err("not here".into()))); assert_eq!(again.inner.lock().unwrap().profiles.iter().filter(|p| !p.fingerprint.is_empty()).count(), 6, "the list on the disk has what every check found");
+    }
+
+    #[cfg(unix)] #[tokio::test(flavor = "multi_thread")] async fn a_clock_set_back_does_not_stop_the_five_minute_checks() {
+        let (h, _) = dirs("clock-back"); let a = slow_claude(&h); let (id, _) = a.plant("claude", "Work", "a@example.com", Value::Null).await;
+        let ahead = now_s() + 86_400; // the last look, by the clock as it stood a day ahead
+        { let mut g = a.inner.lock().unwrap(); for k in [id.clone(), format!("usage:{id}"), "default-claude".into()] { g.refresh_at.insert(k, ahead); }
+          let p = g.profiles.iter_mut().find(|p| p.id == id).unwrap(); p.checked_at = 0; p.allowance = Some(json!({"provider":"claude","state":"ok","at":ahead,"windows":[]})); }
+        a.refresh().await; assert!(prof(&a.snapshot(), &id)["checkedAt"].as_u64().unwrap() > 0, "looked at by the clock as it is now");
+        let looks = || { let g = a.inner.lock().unwrap(); [id.clone(), format!("usage:{id}"), "default-claude".into()].map(|k: String| g.refresh_at[&k]) };
+        let first = looks(); assert!(first.iter().all(|t| *t < ahead), "{first:?}");
+        tokio::time::sleep(Duration::from_millis(1100)).await; a.refresh().await; assert_eq!(looks(), first, "and not again before five minutes are over");
+    }
+
+    #[tokio::test(flavor = "multi_thread")] async fn an_account_too_many_is_told_why_it_is_not_added() {
+        let (h, sd) = dirs("full"); let a = mgr(&h, &sd);
+        for i in 0..12 { add(&a, if i % 2 == 0 { "claude" } else { "codex" }, &format!("A{i}")).await; }
+        for r in [json!({"op":"add","provider":"codex","label":"X"}), json!({"op":"add","provider":"claude","kind":"gateway","baseUrl":"https://x.example","key":"sk-0123456789"})] {
+            let s = a.request(&r).await; assert_eq!((s["error"].as_str().unwrap(), a.ids().len()), (FULL, 12));
+        }
+        let first = a.ids()[0].clone(); a.request(&json!({"op":"remove","profile":first})).await; add(&a, "claude", "X").await;
     }
 
     #[test] fn managed_account_stores_keep_at_least_one_year_of_history() {

@@ -4,6 +4,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlotUploadTest {
+    @Test fun plotFloatsKeepPaintOrderAndHandOffTheSameStorage() {
+        val pieces = listOf(floatArrayOf(-0f, 1f), floatArrayOf(), FloatArray(4097) { it.toFloat() })
+        val packed = PlotFloats(pieces.sumOf { it.size })
+        val old = Floats()
+        for (i in listOf(2, 1, 0)) {
+            packed.addAll(pieces[i])
+            old.addAll(pieces[i])
+            assertEquals(old.size, packed.size)
+        }
+        assertTrue(old.array().contentEquals(packed.array()))
+        assertSame(packed.array(), packed.array())
+        assertEquals(0, PlotFloats(0).array().size)
+    }
+
     @Test fun emptyAllocatesZeroAndUploadsNothing() {
         var allocBytes = -1
         var calls = 0
@@ -196,5 +210,15 @@ class PlotUploadTest {
         )
         assertEquals("1|/proj|empty.kicad_sch", loadedFam)
         assertFalse(waitingForFirstDraw(three = false, frame = emptyFrame, drawnFam = loadedFam))
+    }
+
+    @Test fun aDrawingThatIsNotThereCoversTheOneBefore() {
+        fun frame(none: String, bad: Boolean = false) = PlotFrame("1|/proj|a.kicad_sch", FloatArray(0), FloatArray(0), 0f, emptyList(), emptySet(), none, 1L, badReference = bad)
+        assertTrue(coversLastDrawing(three = false, frame = frame("The file is no longer in the folder: a.kicad_sch")))
+        assertFalse(coversLastDrawing(three = false, frame = frame("")))
+        assertFalse(coversLastDrawing(three = false, frame = null))
+        // Retry keeps the last good drawing under it; a 3D model has its own note
+        assertFalse(coversLastDrawing(three = false, frame = frame("bad", bad = true)))
+        assertFalse(coversLastDrawing(three = true, frame = frame("gone")))
     }
 }

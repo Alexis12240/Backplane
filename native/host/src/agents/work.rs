@@ -173,9 +173,15 @@ impl Agents {
         tokio::spawn(async move { me.run_work(th, id, cmd, cwd, dl, rx, guard).await });
     }
     async fn run_work(self: Arc<Self>, th: String, id: String, cmd: String, cwd: String, dl: u64, mut stop: watch::Receiver<bool>, guard: Option<std::fs::File>) {
-        let dir = job_dir(&self.hub.cfg.home, &id); let _ = std::fs::create_dir_all(&dir);
-        let outp = dir.join("out"); let _ = std::fs::write(dir.join("cmd"), &cmd);
-        let (so, se) = match std::fs::File::create(&outp).and_then(|f| f.try_clone().map(|g| (f, g))) { Ok(x) => x, Err(e) => { self.work_end(&th, &id, "gone", &format!("could not open the output file: {e}")).await; return } };
+        let dir = job_dir(&self.hub.cfg.home, &id); let outp = dir.join("out");
+        // on the blocking pool, like the two removals at the end: a busy disk takes seconds for a new file, and a hub worker would wait them out
+        let made = super::proc::file_work({ let (dir, outp, cmd) = (dir.clone(), outp.clone(), cmd.clone()); move || {
+            #[cfg(test)] super::proc::tests::note(&dir, "write");
+            let _ = std::fs::create_dir_all(&dir); let _ = std::fs::write(dir.join("cmd"), &cmd);
+            std::fs::File::create(&outp).and_then(|f| f.try_clone().map(|g| (f, g)))
+        } }).await;
+        let Ok(made) = made else { return }; // the hub is stopping: the row stays, and the next one tells how it ended
+        let (so, se) = match made { Ok(x) => x, Err(e) => { self.work_end(&th, &id, "gone", &format!("could not open the output file: {e}")).await; return } };
         // in a memory scope of its own (memscope.rs), the command in an inner sh: after a kill the outer one keeps the scope there until its watcher
         // has looked (a fast eater's sh ends with it, and the scope with them); else it says so in `clean` and ends (SCOPED_WORK_WRAPPER)
         let clean = dir.join("clean");
@@ -214,7 +220,11 @@ impl Agents {
         };
         if pid > 0 { crate::plat::proc::kill_group(pid, crate::plat::proc::KILL); } // anything the command left running in its group
         // nothing in its scope was killed: any word of a kill is another scope's. Else the watcher's last word lands before the end is told
-        let word = if std::fs::remove_file(&clean).is_ok() { None } else { tokio::time::sleep(Duration::from_millis(150)).await; killed.lock().unwrap_or_else(|e| e.into_inner()).take() };
+        let Ok(unharmed) = super::proc::file_work(move || {
+            #[cfg(test)] super::proc::tests::note(&clean, "remove");
+            std::fs::remove_file(&clean).is_ok()
+        }).await else { return };
+        let word = if unharmed { None } else { tokio::time::sleep(Duration::from_millis(150)).await; killed.lock().unwrap_or_else(|e| e.into_inner()).take() };
         let detail = match word { Some(w) => format!("{w}\n{}", tail(&outp)), None => tail(&outp) };
         self.work_end(&th, &id, &status, &detail).await;
     }
@@ -252,7 +262,12 @@ impl Agents {
     async fn work_told(self: &Arc<Self>, th: &str, id: &str, say: Option<String>) {
         if let Some(say) = say { if !self.work_say(th, &end_msg(id), say).await { return } }
         self.works.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
-        let _ = std::fs::remove_file(job_dir(&self.hub.cfg.home, id).join(EXIT));
+        let exit = job_dir(&self.hub.cfg.home, id).join(EXIT);
+        let gone = super::proc::file_work(move || {
+            #[cfg(test)] super::proc::tests::note(&exit, "remove");
+            let _ = std::fs::remove_file(&exit);
+        }).await;
+        if gone.is_err() { return } // (a hub that is stopping leaves both to the next)
         let _g = self.work_lock.lock().await; let rows = self.rows_of(th).await;
         if rows.iter().any(|l| bg::field(l, 0) == bg::clean(id)) { let _ = self.hub.commit_many(&[self.rows_event(th, &bg::drop(&rows, id))]).await; } // (a hub that is stopping leaves it to the next)
     }
@@ -336,7 +351,14 @@ impl Agents {
                             me.work_end(&th, &id, if stopping.is_some() { "gone" } else { &status }, &detail).await; return
                         }
                     }
-                } else if if kind == "pid" { target.parse::<i32>().map_or(true, |p| p <= 0 || !crate::plat::proc::exists(p as u32)) } else { has_token_since(&target, &id, &mut scanned) } {
+                } else if if kind == "pid" { target.parse::<i32>().map_or(true, |p| p <= 0 || !crate::plat::proc::exists(p as u32)) } else {
+                    let (file, token) = (target.clone(), id.clone());
+                    let Ok((found, next)) = super::proc::file_work(move || {
+                        (has_token_since(&file, &token, &mut scanned), scanned)
+                    }).await else { return };
+                    scanned = next;
+                    found
+                } {
                     me.work_end(&th, &id, if kind == "file" { "found" } else { "gone" }, "").await; return
                 }
                 if !noted && now_s() >= dl { noted = true; me.work_end(&th, &id, "timeout", &if kind == "run" { tail(&out) } else { String::new() }).await }
@@ -358,12 +380,11 @@ impl Agents {
             let rows = self.rows_of(thread).await; let l = rows.iter().find(|l| bg::field(l, 0) == bg::clean(&id)).cloned();
             match l {
                 Some(l) if locks::queued_row(&bg::doing(&l)) => { // never launched: its place in the queue goes with its row
-                    if let Some((name, lk)) = self.lock_of(&id).await { if lk.owner() == id { self.lock_free(&name, &id, &mut tells).await; } else { self.lock_leave(&name, &id).await; } }
-                    self.put_rows(thread, &bg::drop(&self.rows_of(thread).await, &id)).await;
-                    work_say = Some(text(&bg::work_title(&l), "cancelled", ""));
-                    (true, json!({"id":id,"state":"cancelled"}))
+                    let ev = vec![self.rows_event(thread, &bg::drop(&rows, &id))]; // one commit with its place: on a full disk both stay, and it is said
+                    let r = match self.lock_of(&id).await { Some((name, lk)) => self.lock_out(&name, lk, &id, ev, &mut tells).await, None => self.stored(ev).await.map_err(|_| locks::UNCHANGED.to_string()) };
+                    match r { Err(e) => fail(&e), Ok(()) => { work_say = Some(text(&bg::work_title(&l), "cancelled", "")); (true, json!({"id":id,"state":"cancelled"})) } }
                 }
-                Some(l) if !bg::ended(&l) => {
+                Some(l) if bg::alive(&l) => { // also one whose time is over: it still runs
                     self.put_rows(thread, &bg::set(&rows, &id, "cancelling")).await;
                     if let Some(c) = self.works.lock().unwrap_or_else(|e| e.into_inner()).get(&id) { let _ = c.stop.send(true); }
                     (true, json!({"id":id,"state":"cancelling"}))
@@ -404,7 +425,11 @@ impl Agents {
             if old && (k != "run" || matches!(seen, Seen::Gone | Seen::Other)) { late.push(id); continue } // (a pid or a file watched that long ago is somebody else's by now)
             if k == "run" && matches!(seen, Seen::Gone | Seen::Other) {
                 let (me, th) = (self.clone(), th.clone()); let (mut status, mut detail) = end_said(&self.hub.cfg.home, &id);
-                if cancel { status = "gone".into() } else if status == "gone" { detail = format!("it was not running when Backplane started again{}{detail}", if detail.is_empty() { "" } else { "\n" }) }
+                if cancel { status = "gone".into() } else if status == "gone" && doing == "launching" {
+                    // no process of it is on file. Its output file is made just before the start: without one it was never started
+                    if job_dir(&self.hub.cfg.home, &id).join("out").exists() { detail = format!("Backplane ended as this was being started: it may never have begun{}{detail}", if detail.is_empty() { "" } else { "\n" }) }
+                    else { status = "it was not started".into(); detail = "Backplane ended before it could start this. Run it again if it is still wanted.".into() }
+                } else if status == "gone" { detail = format!("it was not running when Backplane started again{}{detail}", if detail.is_empty() { "" } else { "\n" }) }
                 tokio::spawn(async move { me.work_end(&th, &id, &status, &detail).await }); continue // of its own: it may wait for the thread's turn to go on
             }
             self.spawn_poll(th.clone(), id, k, target(&l), if timed_out { 0 } else { deadline(&l) }, ident, cancel, old);
@@ -426,21 +451,105 @@ fn tail(p: &std::path::Path) -> String {
 /// How long a file must have been left alone before "same size, same time" is taken to mean "same bytes": a write in the same tick of a coarse clock
 /// (1 s on some filesystems, 2 s on FAT) as the last read would otherwise never be seen.
 const SCAN_SETTLED: Duration = Duration::from_secs(3);
-/// `has_token` for a watch that asks every second: a file with the size and time of the last read that did not find the token is not read again
-/// (a stat instead of up to 1 MiB read and searched each second for every file watch). `seen` is that last read, kept only once the file had settled.
-fn has_token_since(p: &str, token: &str, seen: &mut Option<(u64, std::time::SystemTime)>) -> bool {
+#[derive(Clone, Copy)]
+struct Scan {
+    id: (u64, u64),
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+// Scan a snapshot of the length, so even a faster writer cannot keep a poll
+// running forever. Revisit one marker at each boundary, including between polls.
+fn has_token_since(p: &str, token: &str, seen: &mut Option<Scan>) -> bool {
+    scan_marker(p, token, seen, |_| {})
+}
+
+fn scan_marker(p: &str, token: &str, seen: &mut Option<Scan>, mut read: impl FnMut(usize)) -> bool {
     use std::io::{Read, Seek, SeekFrom};
-    if seen.is_some() {
-        let Ok(m) = std::fs::metadata(p) else { *seen = None; return false };
-        if m.modified().ok().map(|t| (m.len(), t)) == *seen { return false }
+    let old = seen.take();
+    let Ok(mut f) = std::fs::File::open(p) else { return false };
+    let Ok(m) = f.metadata() else { return false };
+    if !m.is_file() { return false }
+    #[cfg(unix)]
+    let id = { use std::os::unix::fs::MetadataExt; (m.dev(), m.ino()) };
+    #[cfg(windows)]
+    // Windows can give a replacement log the old file's creation time.
+    // Without an identity we must start the scan afresh.
+    let (id, old) = match crate::plat::fs::handle_info(&f) {
+        Ok(i) if i.nFileIndexHigh != 0 || i.nFileIndexLow != 0 =>
+            ((i.dwVolumeSerialNumber as u64, (i.nFileIndexHigh as u64) << 32 | i.nFileIndexLow as u64), old),
+        _ => ((0, 0), None),
+    };
+    let now = Scan { id, len: m.len(), modified: m.modified().ok() };
+    // Bound discovery (including replacement and truncation). Appends resume
+    // from the previous end even when more than this limit has arrived.
+    let mut pos = now.len.saturating_sub(256 << 20);
+    if let Some(prev) = old.filter(|s| s.id == id) {
+        if prev.len == now.len && prev.modified.is_some() && prev.modified == now.modified {
+            *seen = Some(now);
+            return false
+        }
+        if prev.len == now.len { pos = now.len.saturating_sub(1 << 20); }
+        if prev.len < now.len { pos = prev.len.saturating_sub(token.len() as u64); }
     }
-    let Ok(mut f) = std::fs::File::open(p) else { *seen = None; return false }; let meta = f.metadata().ok();
-    let len = meta.as_ref().map_or(0, |m| m.len()); let at = meta.and_then(|m| m.modified().ok()).map(|t| (len, t));
-    if at.is_some() && at == *seen { return false }
-    let _ = f.seek(SeekFrom::Start(len.saturating_sub(1 << 20))); let mut b = Vec::with_capacity(len.min(1 << 20) as usize); let _ = f.take(1 << 20).read_to_end(&mut b);
-    let found = String::from_utf8_lossy(&b).contains(token);
-    *seen = at.filter(|(_, t)| !found && t.elapsed().map_or(false, |d| d >= SCAN_SETTLED));
-    found
+    if f.seek(SeekFrom::Start(pos)).is_err() { return false }
+    let mut buf = vec![0; 65536 + token.len()];
+    let mut carry = 0;
+    while pos < now.len {
+        let size = (now.len - pos).min(65536) as usize;
+        let end = carry + size;
+        if f.read_exact(&mut buf[carry..end]).is_err() { return false }
+        read(size);
+        if String::from_utf8_lossy(&buf[..end]).contains(token) { return true }
+        carry = token.len().min(end);
+        buf.copy_within(end - carry..end, 0);
+        pos += size as u64;
+    }
+    // On coarse clocks a fresh same-size rewrite can still have the same timestamp.
+    let settled = now.modified.is_some_and(|t| t.elapsed().is_ok_and(|d| d >= SCAN_SETTLED));
+    *seen = Some(Scan { modified: now.modified.filter(|_| settled), ..now });
+    false
+}
+
+#[test]
+fn r96_file_marker_before_the_tail_and_across_writes() {
+    use std::io::Write;
+    let dir = crate::plat::tmp::dir("watch-marker");
+    let file = dir.join("log");
+    let mut seen = None;
+    let mut found = || has_token_since(file.to_str().unwrap(), "marker", &mut seen);
+    std::fs::write(&file, format!("{}marker{}", "x".repeat(65534), "x".repeat(1<<20))).unwrap();
+    assert!(found());
+    std::fs::write(&file, "mar").unwrap();
+    assert!(!found());
+    std::fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(b"ker").unwrap();
+    assert!(found());
+    std::fs::write(&file, "x".repeat(500)).unwrap();
+    assert!(!found());
+    std::fs::write(&file, "marker").unwrap();
+    assert!(found());
+    std::fs::write(&file, "x".repeat(500)).unwrap();
+    assert!(!found());
+    std::fs::rename(&file,dir.join("previous")).unwrap();
+    std::fs::write(&file, format!("marker{}", "x".repeat(700))).unwrap();
+    assert!(found());
+
+    let big = dir.join("sparse");
+    let f = std::fs::File::create(&big).unwrap();
+    f.set_len(300 << 20).unwrap();
+    let mut seen = None;
+    for expected in [256 << 20, 1 << 20, 1 << 20] {
+        let mut bytes = 0;
+        assert!(!scan_marker(big.to_str().unwrap(), "marker", &mut seen, |n| bytes += n));
+        assert_eq!(bytes, expected);
+        // Force the next same-size check even on a slow test machine.
+        seen.as_mut().unwrap().modified = None;
+    }
+    let mut bytes = 0;
+    std::fs::OpenOptions::new().append(true).open(&big).unwrap().write_all(b"marker").unwrap();
+    assert!(scan_marker(big.to_str().unwrap(), "marker", &mut seen, |n| bytes += n));
+    assert_eq!(bytes, 12); // appended marker and one marker of overlap
+
 }
 
 #[cfg(test)] #[test] fn ps_says_the_start_as_before_and_a_zombie_is_no_process() {

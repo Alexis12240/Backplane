@@ -22,16 +22,11 @@ pub enum Plan {
 
 pub use crate::md::links::design_kind;
 
-/// The path a link names, absolute: `file://` and `%XX` taken off, a `:12`/`#L12` dropped, `~/` this home, a relative path from `base` (the
-/// thread's folder). None when it is no path or a relative one has no base.
-/// A `file://` address's path (what follows `file://`): `%XX` decoded, `localhost` taken off; on Windows `/C:/x` (from `file:///C:/x`) is `C:/x`.
-pub fn url_path(r: &str) -> String {
-    let p = crate::md::refs::unpct(r.strip_prefix("localhost").unwrap_or(r));
-    let b = p.as_bytes();
-    if cfg!(windows) && b.len() >= 3 && (b[0] == b'/' || b[0] == b'\\') && b[1].is_ascii_alphabetic() && b[2] == b':' { p[1..].to_string() } else { p }
-}
+pub(crate) use super::spelling::*;
 /// On Windows "\\" read as "/" (a path compared or split by "/"; one byte for one, so lengths and offsets stay); elsewhere unchanged.
 fn fwd(s: &str) -> std::borrow::Cow<'_, str> { if cfg!(windows) && s.contains('\\') { s.replace('\\', "/").into() } else { s.into() } }
+/// The path a link names, absolute: `file://` and `%XX` taken off, a `:12`/`#L12` dropped, `~/` this home, a relative path from `base` (the
+/// thread's folder). None when it is no path or a relative one has no base.
 pub fn absolute(href: &str, base: &str, home: &str) -> Option<String> {
     let h = href.trim();
     let h = if h.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("file://")) {
@@ -43,12 +38,14 @@ pub fn absolute(href: &str, base: &str, home: &str) -> Option<String> {
         };
         let before_query = before_frag.split('?').next().unwrap_or(before_frag);
         let decoded = url_path(before_query);
+        if decoded.is_empty() { return None }
         match frag { Some(f) => format!("{decoded}#{f}"), None => decoded }
     } else { h.to_string() };
     // Windows: "C:\\x\\y" and "C:/x/y" are one path, kept with "/" and its drive first ("C:/x/y", not "/C:/x/y")
     let (h, base, home) = (fwd(&h).into_owned(), fwd(base), fwd(home)); let (base, home) = (base.as_ref(), home.as_ref());
-    if h.is_empty() || h.contains(['\0', '\n']) || h.contains("://") { return None }
+    if h.is_empty() || !local_spelling(&h) || h.contains("://") { return None }
     let (p, _) = crate::data::link::split_line(&h);
+    if p.is_empty() || (cfg!(windows) && (p[if drive_path(p) { 2 } else { 0 }..].contains(':') || crate::files::fm::check_win_path(p).is_err())) { return None }
     let p = p.to_string();
     let abs = if let Some(r) = p.strip_prefix("~/") { if home.is_empty() { return None } format!("{}/{r}", home.trim_end_matches('/')) }
         else if crate::plat::fs::is_abs(&p) { p }
@@ -85,7 +82,7 @@ pub fn owner<'a>(st: &'a State, path: &str) -> Option<(&'a str, String)> {
 pub fn root_of(st: &State, sel: &str) -> String {
     if st.bot_threads_has(sel) || st.runs.contains_key(sel) { return String::new() }
     let Some(t) = st.threads.get(sel) else { return String::new() };
-    if t.deleted || t.project.is_empty() || t.project == crate::sidebar::CHATS || t.project == crate::sidebar::SCRATCH {
+    if t.deleted || t.project.is_empty() || t.project == crate::sidebar::CHATS || crate::bots::own::owned(&t.project) || t.project == crate::sidebar::SCRATCH {
         return String::new();
     }
     let Some(p) = st.projects.get(&t.project).filter(|p| !p.removed && !p.root.is_empty()) else {
@@ -156,9 +153,33 @@ fn scoped_plan(st: &State, sel: &str, kind: &'static str, path: String, owned: b
 
 pub use crate::md::links::{find_named, rel_exists_in_roots};
 
+/// The desktop presenter has only a mirror. Translate an absolute path
+/// lexically against that mirror, without probing this computer. The owner
+/// validates containment again when serving the relative file.
+pub(super) fn peer_relative(root: &str, href: &str) -> Option<String> {
+    let windows = drive_path(root);
+    let url = href.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("file://"));
+    let input = if url { url_path_on(href[7..].split(['?', '#']).next()?, windows) }
+        else { crate::data::link::split_line(href).0.to_string() };
+    if root.is_empty() || !local_spelling_on(&input, windows) || input.starts_with("~/") { return None }
+    let normalize = |s: &str| if windows { s.replace('\\', "/") } else { s.to_string() };
+    let input = normalize(&input);
+    let root = normalize(root);
+    let root = root.trim_end_matches('/');
+    let rel = if drive_path(&input) || input.starts_with('/') {
+        let prefix = input.get(..root.len())?;
+        if prefix != root && !(windows && prefix.eq_ignore_ascii_case(root)) { return None }
+        input[root.len()..].strip_prefix('/')?
+    } else { input.strip_prefix("./").unwrap_or(&input) };
+    if !crate::files::fm::files_safe(rel) || rel.contains(':') || rel.split('/').any(|s| s.is_empty() || s == "." || s == "..")
+        || (windows && crate::files::fm::check_win_path(rel).is_err()) { return None }
+    Some(rel.to_string())
+}
+
 /// A `backplane://file/<project or thread id>/<path…>` link as a path: from that project's (or thread's) folder.
 pub fn file_ref(st: &State, rest: &[String]) -> Option<String> {
     let (scope, path) = rest.split_first()?;
+    if path.is_empty() || path.iter().any(|s| s.is_empty() || s == "." || s == ".." || s.contains(['/', '\\', '\0'])) { return None }
     let root = st.projects.get(scope).filter(|p| !p.removed).map(|p| p.root.clone()).or_else(|| Some(root_of(st, scope)).filter(|r| !r.is_empty()))?;
     Some(format!("{}/{}", root.trim_end_matches('/'), path.join("/")))
 }

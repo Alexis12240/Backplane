@@ -42,6 +42,8 @@ async fn until_held<F: std::future::Future<Output = Value>>(woke: &tokio::sync::
 /// A timed-out job that holds a lock: the row stays, watched, until the command really ends.
 pub const TIMED_OUT: &str = "watching (timed out, still running)";
 
+/// What the log did not take has not happened.
+pub(super) const UNCHANGED: &str = "Backplane could not save it, so nothing has changed (the disk may be full)";
 fn change(name: &str, l: &Lock, at: u64) -> Value { json!({"$":"LockChanged","name":name,"lock":l.json(),"at":at}) }
 /// Who holds a flock on this file, from /proc/locks: {"pid","cmd","since"}. Elsewhere (no /proc), or with the holder out of sight, nobody is named.
 fn who_holds(path: &std::path::Path, now: u64) -> Option<Value> {
@@ -61,6 +63,8 @@ pub type Renewed = std::sync::Mutex<std::collections::HashMap<String, (String, u
 /// A lock notice queued under `work_lock` and delivered via `flush_lock_tells` after `work_lock` is released.
 pub(super) struct LockTell { pub thread: String, pub name: String, pub say: String }
 
+/// A swarm's claim of a file (bots/swarm.rs `lock_for`): its name is a hash, which nobody looks for in a list.
+fn file_claim(n: &str) -> bool { n.strip_prefix("file-").is_some_and(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit())) }
 impl Agents {
     async fn world_setting(&self, k: &str) -> String {
         let st = { self.world().await.st.clone() };
@@ -139,13 +143,14 @@ impl Agents {
     pub async fn tool_lock_release(self: &Arc<Self>, thread: &str, a: &Value) -> (bool, Value) {
         if crate::copy::on() { return fail(COPY_LINE) }
         let mut tells = vec![];
-        let released = { let _g = self.work_lock.lock().await; self.lock_free(s(a, "name"), thread, &mut tells).await };
+        let name = s(a, "name"); let r = { let _g = self.work_lock.lock().await; let l = self.lock_get(name).await; if l.owner() == thread { self.lock_out(name, l, thread, vec![], &mut tells).await.map(|_| true) } else { Ok(false) } };
         self.flush_lock_tells(tells).await;
-        (true, json!({"released":released}))
+        match r { Ok(released) => (true, json!({"released":released})), Err(e) => fail(&e) }
     }
     pub async fn tool_lock_cancel(self: &Arc<Self>, thread: &str, a: &Value) -> (bool, Value) {
         if crate::copy::on() { return fail(COPY_LINE) }
-        let _g = self.work_lock.lock().await; (true, json!({"cancelled":self.lock_leave(s(a, "name"), thread).await}))
+        let _g = self.work_lock.lock().await; let name = s(a, "name"); let l = self.lock_get(name).await; if l.position(thread) == 0 { return (true, json!({"cancelled":false})) }
+        match self.lock_out(name, l, thread, vec![], &mut vec![]).await { Ok(()) => (true, json!({"cancelled":true})), Err(e) => fail(&e) }
     }
     // ---- a swarm member on a linked machine (bots/xswarm.rs): its claim's locks are taken here, on the swarm's home, the one arbiter for every machine ----
     /// `id` (`<link>~<thread>`) takes `name` or queues for it, as a thread of this hub would: {held, position, holder}. A repeat keeps its place.
@@ -187,14 +192,23 @@ impl Agents {
     }
     /// Who has `name` now: (holder, granted, the queue), for a claim's state on the board.
     pub async fn lock_parties(&self, name: &str) -> (String, bool, Vec<String>) { let l = self.lock_get(name).await; (l.owner().to_string(), l.ready, l.waiters.iter().map(|p| p.id.clone()).collect()) }
-    pub async fn tool_lock_list(&self, args: &Value) -> (bool, Value) {
+    /// What the caller holds or waits for comes first, then its project's, then the rest, each by name: a cut page loses the locks that matter least to it.
+    pub async fn tool_lock_list(&self, thread: &str, args: &Value) -> (bool, Value) {
         let page = super::mcp::page::Page::new(args);
         let name = s(args, "name");
         if !name.is_empty() && !name_ok(name) { return fail(&bad_name(name)) }
         let query = s(args, "query").trim().to_ascii_lowercase();
-        let (st, active_names): (crate::ckpt::DiskMap, Vec<String>) = {
+        // The locks in use, each with how near it is to the caller.
+        let (st, active): (crate::ckpt::DiskMap, std::collections::HashMap<String, u8>) = {
             let w = self.world().await;
-            (w.st.clone(), w.active_lock_names().map(str::to_owned).collect())
+            let home = w.threads.get(thread).map_or("", |t| t.project.as_str());
+            let at_home = |t: &str| !home.is_empty() && w.threads.get(t).is_some_and(|t| t.project == home);
+            let near = |n: &str| {
+                let l = Lock::read(w.st.get(&format!("lock.{n}")).as_deref().unwrap_or(""));
+                let any = |f: &dyn Fn(&Party) -> bool| l.holder.iter().chain(&l.waiters).any(f);
+                if any(&|p| p.id == thread || p.thread == thread) { 0 } else if any(&|p| at_home(&p.thread)) { 1 } else { 2 }
+            };
+            (w.st.clone(), w.active_lock_names().map(|n| (n.to_owned(), near(n))).collect())
         };
         let mut names = if !name.is_empty() {
             // An exact lookup includes an idle lock without scanning the history.
@@ -203,19 +217,19 @@ impl Agents {
             let raw_names = st.get("locks.names");
             bg::lines(raw_names.as_deref().unwrap_or("")).into_iter().filter(|n| n.to_ascii_lowercase().contains(&query)).collect()
         } else {
-            active_names.clone()
+            active.keys().cloned().collect()
         };
         names.sort_unstable();
-        if !query.is_empty() {
-            // The matches in use first, so free ones never push them off the page.
-            let live: std::collections::HashSet<&str> = active_names.iter().map(String::as_str).collect();
-            names.sort_by_key(|n| !live.contains(n.as_str()));
-        }
+        // The free ones last, so they never push one in use off the page.
+        // Of the same nearness, a lock with a name of its own goes before a swarm's claim of a file.
+        names.sort_by_key(|n| { let near = active.get(n).copied().unwrap_or(u8::MAX); (near, near > 0 && file_claim(n)) });
         let total = names.len();
         let records = names.into_iter().skip(page.offset).take(page.limit).map(|n| {
             let raw = st.get(&format!("lock.{n}")).map(|s| s.into_owned()).unwrap_or_default();
             (n, raw)
         }).collect::<Vec<_>>();
+        // One post claims many files: the holder is told whole once, then by the row that has it.
+        let mut told = std::collections::HashMap::<String, String>::new();
         let rows = records.into_iter().map(|(n, raw)| {
             let mut lock = Lock::read(&raw);
             let count = lock.waiters.len();
@@ -234,6 +248,12 @@ impl Agents {
                 }
             }
             let mut row = lock.json();
+            if lock.holder.is_some() {
+                match told.entry(row["holder"].to_string()) {
+                    std::collections::hash_map::Entry::Occupied(e) => row["holder"] = json!({"sameAs":e.get()}),
+                    std::collections::hash_map::Entry::Vacant(e) => { e.insert(n.clone()); }
+                }
+            }
             row["name"] = json!(n);
             if shortened { row["notesTruncated"] = json!(true); }
             if next < count {
@@ -323,6 +343,12 @@ impl Agents {
     pub(super) async fn lock_leave(self: &Arc<Self>, name: &str, id: &str) -> bool {
         let mut l = self.lock_get(name).await; if !l.cancel(id) { return false }
         self.commit_events(vec![change(name, &l, now_s())]).await; self.lock_words(name, &l).await; true
+    }
+    /// `id` gives the lock back or leaves its queue, with `ev` in the same commit, as somebody asked and is told: not stored, nothing has changed. Under `work_lock`.
+    pub(super) async fn lock_out(self: &Arc<Self>, name: &str, mut l: Lock, id: &str, mut ev: Vec<Value>, tells: &mut Vec<LockTell>) -> Result<(), String> {
+        let held = l.owner() == id; if held { l.release(id); } else { l.cancel(id); }
+        ev.push(change(name, &l, now_s())); self.stored(ev).await.map_err(|_| UNCHANGED.to_string())?;
+        if held { self.guard_drop(name, id); self.lock_grant(name, tells).await } else { self.lock_words(name, &l).await } Ok(())
     }
     /// A queued job's row says where it stands (Locks.wait).
     async fn lock_words(&self, name: &str, l: &Lock) {

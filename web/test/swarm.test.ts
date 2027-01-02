@@ -103,6 +103,88 @@ describe("Swarm web model and view parity", () => {
       expect(host.querySelectorAll(".bp-swarm-picture").length).toBe(0);
     } finally { view.hide(); Object.assign(globalThis, { FileReader: reader }); }
   });
+  test("an unsent post is there again when its room is, also when it could not be posted meanwhile; a posted one is not", async () => {
+    const { DraftStore } = await import("../src/drafts");
+    const host = document.createElement("div"), drafts = new DraftStore(null), tick = () => new Promise((r) => setTimeout(r, 5));
+    let end: { ok: () => void; fail: (e: Error) => void } | null = null;
+    const posted: string[] = [];
+    const view = new SwarmView(host, {
+      onLoad: async (room) => parseSwarmBoard({ ...SAMPLE_BOARD, room: { ...SAMPLE_BOARD.room, id: room } }),
+      onPost: (room, text) => { posted.push(`${room}: ${text}`); return new Promise<void>((ok, fail) => { end = { ok, fail }; }); },
+      drafts, onAct: async () => {}, onOpenThread: () => {},
+    });
+    const box = host.querySelector('[data-testid="swarm-input"]') as HTMLTextAreaElement, button = host.querySelector('[data-testid="swarm-post-btn"]') as HTMLButtonElement;
+    const type = (text: string) => { box.value = text; box.dispatchEvent(new Event("input")); };
+    const errors = () => host.textContent!.includes("no space left");
+    view.open("r1"); await tick();
+    type("half a post");
+    view.hide(); view.open("r2"); await tick();
+    expect(box.value).toBe("");
+    type("for the other room");
+    view.open("r1"); await tick();
+    expect([box.value, button.disabled]).toEqual(["half a post", false]);
+    // refused while another room is on show: the words are not lost
+    button.dispatchEvent(new Event("click"));
+    view.open("r2"); await tick();
+    end!.fail(new Error("no space left")); await tick();
+    expect([box.value, box.disabled, errors()]).toEqual(["for the other room", false, false]);
+    view.open("r1"); await tick();
+    expect([box.value, box.disabled]).toEqual(["half a post", false]);
+    // back while it is on its way: not twice, and gone once it is posted
+    button.dispatchEvent(new Event("click"));
+    view.hide(); view.open("r1"); await tick();
+    expect([box.value, box.disabled, button.disabled]).toEqual(["half a post", true, true]);
+    end!.ok(); await tick();
+    expect([box.value, box.disabled]).toEqual(["", false]);
+    view.open("r2"); view.open("r1"); await tick();
+    expect(box.value).toBe("");
+    expect([...drafts.keys()]).toEqual(["@room:r2"]);
+    expect(posted).toEqual(["r1: half a post", "r1: half a post"]);
+    view.hide();
+  });
+  test("reopening a swarm refreshes the destination of a post even with the same label", async () => {
+    const host = document.createElement("div"), opened: string[] = [];
+    const ref = "backplane://thread/t1798640000-1";
+    let target = ref;
+    const view = new SwarmView(host, {
+      onLoad: async () => parseSwarmBoard({ ...SAMPLE_BOARD, posts: [
+        { id: "post", from: "you", text: ref, links: [{ ref, text: "Review", kind: "thread", open: target }] },
+      ] }),
+      onPost: async () => {}, onAct: async () => {}, onOpenThread: () => {},
+      onOpenLink: href => opened.push(href),
+    });
+    try {
+      for (target of [ref, "backplane://thread/lab~t1798640000-1"]) {
+        view.open("r1");
+        await new Promise(r => setTimeout(r, 5));
+        host.querySelector(".bp-link-pill")!.dispatchEvent(new Event("click"));
+      }
+      expect(opened).toEqual([ref, target]);
+    } finally { view.hide(); }
+  });
+  test("reopening a swarm retries an interrupted Add member picker and keeps the role", async () => {
+    const host = document.createElement("div"), tick = () => new Promise(r => setTimeout(r, 5));
+    let asks = 0;
+    const view = new SwarmView(host, {
+      onLoad: async () => parseSwarmBoard(SAMPLE_BOARD),
+      onPost: async () => {}, onAct: async () => {}, onOpenThread: () => {}, onAdd: async () => {},
+      onLoadPicker: async () => {
+        if (++asks === 1) throw new Error("offline");
+        return { sections: [{ action: "provider", choices: [{ value: "codex", label: "Codex" }] }] };
+      },
+    });
+    try {
+      view.open("r1"); await tick();
+      host.querySelector('[data-testid="swarm-add-open"]')!.dispatchEvent(new Event("click"));
+      const role = host.querySelector<HTMLInputElement>(".bp-swarm-add-role")!;
+      role.value = "Reviewer"; role.dispatchEvent(new Event("input"));
+      await tick();
+      view.open("r1"); await tick();
+      expect(asks).toBe(2);
+      expect(host.querySelector('[data-testid="swarm-add-provider-codex"]')).toBeTruthy();
+      expect(host.querySelector<HTMLInputElement>(".bp-swarm-add-role")!.value).toBe("Reviewer");
+    } finally { view.hide(); }
+  });
   test("a room picture whose ask failed is asked for again on the next connection", async () => {
     const asked: string[] = [];
     const view = new SwarmView(document.createElement("div"), {
@@ -164,6 +246,95 @@ describe("Swarm web model and view parity", () => {
     await view.refresh(true);
     expect(host.querySelector('[data-testid="swarm-post-p1"]')).toBe(p1Stable);
     expect(host.querySelector('[data-testid="swarm-post-p5"]')).toBeDefined();
+    view.hide();
+  });
+
+  test("Add member form survives board poll refreshes and ignores late onAdd replies after room switch", async () => {
+    const host = document.createElement("div");
+    let resolveAdd!: () => void;
+    let addCalls = 0;
+    const view = new SwarmView(host, {
+      onLoad: async (room) => parseSwarmBoard({ ...SAMPLE_BOARD, room: { ...SAMPLE_BOARD.room, id: room } }),
+      onPost: async () => {},
+      onAct: async () => {},
+      onAdd: async () => { addCalls++; await new Promise<void>((r) => { resolveAdd = r; }); },
+      onOpenThread: () => {},
+    });
+    view.open("r1");
+    await new Promise((r) => setTimeout(r, 10));
+
+    (host.querySelector('[data-testid="swarm-add-open"]') as HTMLElement).dispatchEvent(new Event("click"));
+    const roleBefore = host.querySelector('[data-testid="swarm-add-role"]') as HTMLInputElement;
+    roleBefore.value = "reviewer";
+    roleBefore.dispatchEvent(new Event("input"));
+
+    // Board poll refresh must NOT destroy and recreate the Add member input DOM node
+    await view.refresh(true);
+    const roleAfter = host.querySelector('[data-testid="swarm-add-role"]') as HTMLInputElement;
+    expect(roleAfter).toBe(roleBefore);
+    expect(roleAfter.value).toBe("reviewer");
+
+    // Click Add -> button stays disabled across a poll refresh (no double-add)
+    const goBtn = host.querySelector('[data-testid="swarm-add-go"]') as HTMLButtonElement;
+    goBtn.dispatchEvent(new Event("click"));
+    expect(goBtn.disabled).toBe(true);
+    await view.refresh(true);
+    expect((host.querySelector('[data-testid="swarm-add-go"]') as HTMLButtonElement).disabled).toBe(true);
+    (host.querySelector('[data-testid="swarm-add-go"]') as HTMLButtonElement).dispatchEvent(new Event("click"));
+    expect(addCalls).toBe(1);
+
+    // Switch to r2 and open Add member there; when r1's onAdd resolves late, r2's form stays open
+    view.open("r2");
+    await new Promise((r) => setTimeout(r, 10));
+    (host.querySelector('[data-testid="swarm-add-open"]') as HTMLElement).dispatchEvent(new Event("click"));
+    expect(host.querySelector('[data-testid="swarm-add-role"]')).toBeDefined();
+    resolveAdd();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(host.querySelector('[data-testid="swarm-add-role"]')).toBeDefined();
+    view.hide();
+  });
+
+  test("same-room open() during in-flight onAdd still handles refusal and acceptance", async () => {
+    const host = document.createElement("div");
+    let resolveAdd!: () => void;
+    let rejectAdd!: (err: Error) => void;
+    const view = new SwarmView(host, {
+      onLoad: async (room) => parseSwarmBoard({ ...SAMPLE_BOARD, room: { ...SAMPLE_BOARD.room, id: room } }),
+      onPost: async () => {},
+      onAct: async () => {},
+      onAdd: () => new Promise<void>((res, rej) => { resolveAdd = res; rejectAdd = rej; }),
+      onOpenThread: () => {},
+    });
+    view.open("r1");
+    await new Promise((r) => setTimeout(r, 10));
+
+    (host.querySelector('[data-testid="swarm-add-open"]') as HTMLElement).dispatchEvent(new Event("click"));
+    const role = host.querySelector('[data-testid="swarm-add-role"]') as HTMLInputElement;
+    role.value = "auditor";
+    role.dispatchEvent(new Event("input"));
+
+    // Start Add, then simulate reconnect calling open() with the SAME room -> gen advances
+    const go = host.querySelector('[data-testid="swarm-add-go"]') as HTMLButtonElement;
+    go.dispatchEvent(new Event("click"));
+    expect(go.disabled).toBe(true);
+    view.open("r1");
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Refused -> button becomes usable again and typed words are preserved
+    rejectAdd(new Error("line dropped"));
+    await new Promise((r) => setTimeout(r, 10));
+    const goAfterRefuse = host.querySelector('[data-testid="swarm-add-go"]') as HTMLButtonElement;
+    expect(goAfterRefuse.disabled).toBe(false);
+    expect((host.querySelector('[data-testid="swarm-add-role"]') as HTMLInputElement).value).toBe("auditor");
+
+    // Retry, reconnect again (same room), then accepted -> form closes
+    goAfterRefuse.dispatchEvent(new Event("click"));
+    expect(goAfterRefuse.disabled).toBe(true);
+    view.open("r1");
+    await new Promise((r) => setTimeout(r, 10));
+    resolveAdd();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(host.querySelector('[data-testid="swarm-add-role"]')).toBeNull();
     view.hide();
   });
 });

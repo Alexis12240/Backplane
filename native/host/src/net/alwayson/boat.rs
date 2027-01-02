@@ -21,6 +21,15 @@ fn base(k: &str, d: &str) -> String { std::env::var(k).ok().map(|s| s.trim().tri
 #[derive(Debug, Clone, Default)]
 pub struct Resp { pub code: String, pub body: Vec<u8>, pub err: String }
 impl Resp {
+    fn still_exists(&self) -> Result<bool, String> {
+        if self.code == "404" { return Ok(false) }
+        if !self.ok() { return Err(self.why()) }
+        match self.json()["sandbox"]["state"].as_str() {
+            Some("deleted" | "deleting") => Ok(false),
+            Some(state) if !state.is_empty() => Ok(true),
+            _ => Err("The hosting provider did not say whether the Cloud VM still exists. Try again.".into()),
+        }
+    }
     pub fn ok(&self) -> bool { self.code.starts_with('2') }
     pub fn json(&self) -> Value { serde_json::from_slice(&self.body).unwrap_or(Value::Null) }
     /// Boat's own message for a failed call (`message`, `error.message`, `code`), or what curl said.
@@ -119,11 +128,16 @@ impl Boat {
     }
     /// `POST /sandboxes`: no auto-stop (`ttlSeconds: null`), none of the account's stored logins (`noEnv`), labelled so it can be found again.
     /// The Idempotency-Key makes a retry after a lost answer return the same Boat rather than a second one that bills.
-    pub async fn create(&self, size: &str, name: &str, idem: &str) -> Result<Value, String> {
-        let mut c = Call::new("POST", self.url("/sandboxes"), &self.key).secs(90).json(&create_body(size, name));
+    pub async fn create(&self, size: &str, name: &str, idem: &str) -> Resp {
+        let mut body = create_body(size, name);
+        body["labels"]["bp_request"] = json!(idem);
+        let mut c = Call::new("POST", self.url("/sandboxes"), &self.key).secs(90).json(&body);
         if !idem.is_empty() { c.headers.push(format!("Idempotency-Key: {idem}")) }
-        let r = send(&self.home, c).await;
-        if r.ok() { Ok(r.json()["sandbox"].clone()) } else { Err(r.why()) }
+        send(&self.home, c).await
+    }
+    pub async fn existing(&self, id: &str) -> Result<bool, String> {
+        let r = send(&self.home, Call::new("GET", self.url(&format!("/sandboxes/{id}")), &self.key)).await;
+        r.still_exists()
     }
     pub async fn sandbox(&self, id: &str) -> Result<Value, String> { Ok(self.get(&format!("/sandboxes/{id}")).await?["sandbox"].clone()) }
     /// `DELETE /sandboxes/{id}`: Boat asks for the id again in `X-Ascii-Confirm-Delete` (a mismatch is refused with 409).
@@ -256,4 +270,13 @@ mod tests {
         let b = create_body("small", "bp-always-on");
         assert_eq!(b["ttlSeconds"], Value::Null); assert_eq!(b["noEnv"], true); assert_eq!(b["type"], "small"); assert_eq!(b["labels"]["backplane"], "alwayson");
     }
+}
+
+#[test]
+fn only_a_missing_vm_can_be_replaced() {
+    let check = |code: &str, body: &str| Resp { code: code.into(), body: body.as_bytes().to_vec(), ..Default::default() }.still_exists();
+    for code in ["000", "403", "503", "200"] { assert!(check(code, "bad response").is_err()) }
+    assert_eq!(check("404", ""), Ok(false));
+    assert_eq!(check("200", r#"{"sandbox":{"state":"deleted"}}"#), Ok(false));
+    assert_eq!(check("200", r#"{"sandbox":{"state":"running"}}"#), Ok(true));
 }

@@ -41,7 +41,8 @@ struct DAccountRoute: Hashable { var id: String; var start = false }
 struct DataAccountsView: View {
     @Bindable var client: DataClient
     @State private var page: DAccountsPage?
-    @State private var failure = ""
+    @State private var errors = AccountErrors()
+    private var failure: String { errors.message }
     @State private var adding: DAccProvider?
     @State private var name = ""
     @State private var opened: DAccountRoute?
@@ -55,7 +56,7 @@ struct DataAccountsView: View {
     }
 
     private func load() async {
-        do { page = try await client.call("accounts.page"); failure = "" } catch { failure = error.localizedDescription }
+        do { page = try await client.call("accounts.page"); errors.read = "" } catch { errors.read = error.localizedDescription }
     }
     @ViewBuilder private func addGroup(_ providers: [DAccProvider]) -> some View {
         let addable = providers.filter { !$0.add.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -93,7 +94,7 @@ struct DataAccountsView: View {
                         Text(Tr.t("Usage unavailable")).dui(13, weight: .medium).foregroundStyle(BackplaneDesign.dim)
                         Spacer(minLength: 4)
                         Image(systemName: showUsageError ? "chevron.up" : "chevron.down").font(.system(size: 11)).foregroundStyle(BackplaneDesign.faint)
-                    }.frame(minHeight: 36).contentShape(Rectangle())
+                    }.frame(minHeight: 44).contentShape(Rectangle())
                 }.buttonStyle(.plain)
                 if showUsageError {
                     Text(Tr.t(text)).dui(12).foregroundStyle(BackplaneDesign.bad).fixedSize(horizontal: false, vertical: true)
@@ -105,6 +106,7 @@ struct DataAccountsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 if page != nil { UsageChartCard(usage: usage) }
+                if page != nil, !failure.isEmpty { Text(Tr.t(failure)).dui(14).foregroundStyle(BackplaneDesign.bad) }
                 if let p = page, let people = p.people {
                     ForEach(people) { person($0) }
                     let googleAccounts = p.providers.filter { $0.provider == "google" && !$0.accounts.isEmpty }
@@ -165,7 +167,8 @@ struct DataAccountsView: View {
             let r: DAccReply = try await client.call("account.act", p)
             if port != nil { GoogleLoop.shared.profile = r.account.id }
             opened = DAccountRoute(id: r.account.id)
-        } catch { GoogleLoop.shared.stop(); failure = error.localizedDescription }
+            errors.action = ""
+        } catch { GoogleLoop.shared.stop(); errors.action = error.localizedDescription }
         await load()
     }
     /// A person's card: the email, then each login (what it is, used for new threads, its state or hold, its bars); a login with an account page opens it.
@@ -205,14 +208,14 @@ struct DataAccountsView: View {
                     HStack(spacing: 4) {
                         Text(Tr.t("Usage unavailable")).dui(12).foregroundStyle(BackplaneDesign.faint)
                         Image(systemName: errOpen ? "chevron.up" : "chevron.down").font(.system(size: 10)).foregroundStyle(BackplaneDesign.faint)
-                    }
+                    }.frame(minHeight: 36).contentShape(Rectangle())
                 }.buttonStyle(.plain)
                 if errOpen { Text(l.note).dmono(12).foregroundStyle(BackplaneDesign.dim).fixedSize(horizontal: false, vertical: true) }
             } else if !l.note.isEmpty {
                 Text(Tr.t(l.note)).dui(12).foregroundStyle(BackplaneDesign.faint)
             }
             if !l.also.isEmpty { Text(Tr.ios_acct_also(names: l.also.joined(separator: ", "))).dui(12).foregroundStyle(BackplaneDesign.faint) }
-        }.contentShape(Rectangle())
+        }.padding(.vertical, 4).frame(minHeight: chevron ? 44 : 0, alignment: .leading).contentShape(Rectangle())
     }
     /// A limit window: its line in the usage charts, or a bar filled to its share when the hub draws none.
     private func bar(_ b: DAccBar, _ hist: String?) -> some View {
@@ -234,7 +237,7 @@ struct DataAccountsView: View {
                 }
                 Spacer(minLength: 6)
                 if rawErr.isEmpty && !longLine && !lineText.isEmpty {
-                    Text(lineText).dui(13).foregroundStyle(dTone(a.tone)).lineLimit(1)
+                    Text(lineText).dui(13).foregroundStyle(dTone(a.tone)).lineLimit(1).fixedSize()
                 }
                 if chevron { Image(systemName: "chevron.right").font(.system(size: 11)).foregroundStyle(BackplaneDesign.faint) }
             }
@@ -248,7 +251,7 @@ struct DataAccountsView: View {
                     HStack(spacing: 4) {
                         Text(Tr.t("Usage unavailable")).dui(13).foregroundStyle(BackplaneDesign.faint)
                         Image(systemName: errOpen ? "chevron.up" : "chevron.down").font(.system(size: 10)).foregroundStyle(BackplaneDesign.faint)
-                    }
+                    }.frame(minHeight: 36).contentShape(Rectangle())
                 }.buttonStyle(.plain)
             }
             if let bars = a.bars, !bars.isEmpty { ForEach(bars, id: \.self) { bar($0, a.hist) }.padding(.top, 2) }
@@ -267,26 +270,31 @@ struct DataAccountView: View {
     @Environment(\.openURL) private var openURL
     @Environment(\.dismiss) private var dismiss
     @State private var a: DAccount?
-    @State private var failure = ""
+    @State private var errors = AccountErrors()
+    private var failure: String { errors.message }
     @State private var code = ""
     @State private var confirmRemove = false
     @State private var started = false
 
     private func load() async {
-        do { let r: DAccReply = try await client.call("account.view", ["profile": route.id]); a = r.account; failure = "" } catch { failure = error.localizedDescription }
+        do {
+            let r: DAccReply = try await client.call("account.view", ["profile": route.id])
+            errors.refreshed(from: a?.state, url: a?.signin?.url, to: r.account.state, url: r.account.signin?.url)
+            a = r.account
+        } catch { errors.read = error.localizedDescription }
     }
     private func act(_ action: String, _ extra: [String: Any] = [:]) async {
         var p: [String: Any] = ["profile": route.id, "action": action]; for (k, v) in extra { p[k] = v }
         if action == "remove" {
-            do { let _: DAccountsPage = try await client.call("account.act", p); GoogleLoop.shared.stop(); dismiss() } catch { failure = error.localizedDescription }
+            do { let _: DAccountsPage = try await client.call("account.act", p); GoogleLoop.shared.stop(); dismiss() } catch { errors.action = error.localizedDescription }
             return
         }
         let port = action == "signin" && GoogleLoopLogic.wants(route.id, loopback: a?.loopback == true) ? await GoogleLoop.shared.listen() : nil
         if let port { p["redirect"] = GoogleLoopLogic.redirect(port) }
         do {
-            let r: DAccReply = try await client.call("account.act", p); a = r.account; failure = ""; if action == "code" { code = "" }
+            let r: DAccReply = try await client.call("account.act", p); a = r.account; errors = AccountErrors(); if action == "code" { code = "" }
             if port != nil { GoogleLoop.shared.profile = r.account.id.isEmpty ? route.id : r.account.id }
-        } catch { if port != nil { GoogleLoop.shared.stop() }; failure = error.localizedDescription; await load() }
+        } catch { if port != nil { GoogleLoop.shared.stop() }; errors.action = error.localizedDescription; await load() }
     }
     var body: some View {
         ScrollView {
@@ -304,7 +312,9 @@ struct DataAccountView: View {
                     if let s = a.signin { DLine(); signin(s) }
                     DLine()
                     ForEach(a.actions, id: \.self) { b in
-                        Button(streamed(Tr.t(b.label))) { if b.action == "remove" { confirmRemove = true } else { Task { await act(b.action) } } }
+                        Button { if b.action == "remove" { confirmRemove = true } else { Task { await act(b.action) } } } label: {
+                            Text(streamed(Tr.t(b.label))).frame(maxWidth: .infinity)
+                        }
                             .buttonStyle(DButton(primary: b.action == "signin" && a.state == "expired", danger: b.danger)).accessibilityIdentifier("account.act." + b.action)
                     }
                     if !failure.isEmpty { Text(Tr.t(failure)).dmono(12).foregroundStyle(BackplaneDesign.bad).accessibilityIdentifier("account.error") }
@@ -324,8 +334,12 @@ struct DataAccountView: View {
         .onAppear {
             GoogleLoop.shared.onCatch = { who, address in
                 Task {
-                    let r: DAccReply? = try? await client.call("account.act", ["profile": who, "provider": "google", "action": "code", "code": address])
-                    if let id = r?.account.id, id.hasPrefix("google:"), id != route.id { moved(id) } else { await load() }
+                    do {
+                        let r: DAccReply = try await client.call("account.act", ["profile": who, "provider": "google", "action": "code", "code": address])
+                        errors.action = ""
+                        if r.account.id.hasPrefix("google:"), r.account.id != route.id { moved(r.account.id); return }
+                    } catch { errors.action = error.localizedDescription }
+                    await load()
                 }
             }
         }
@@ -340,20 +354,20 @@ struct DataAccountView: View {
     @ViewBuilder private func signin(_ s: DSignIn) -> some View {
         Text(Tr.t(s.text)).dmono(13).foregroundStyle(s.done ? BackplaneDesign.ok : BackplaneDesign.text).fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("account.signin.text")
         if !s.url.isEmpty, let u = URL(string: s.url) {
-            HStack(spacing: 6) {
+            McpFlow(spacing: 8, align: .leading) {
                 // a device code goes to the clipboard with the press that opens the provider's page, ready to paste there
                 Button(streamed(Tr.t(s.code.isEmpty ? "Open sign-in page" : "Open & copy code"))) { if !s.code.isEmpty { UIPasteboard.general.string = s.code }; openURL(u) }.buttonStyle(DButton(primary: true)).accessibilityIdentifier("account.signin.open")
-                DCopyButton(text: s.url, label: Tr.t("Copy link")).dbox()
+                DCopyButton(text: s.url, label: Tr.t("Copy link")).frame(minHeight: 44).dbox()
             }
         }
         if !s.code.isEmpty {
             StreamerCover(code: true) { Text(verbatim: s.code).font(.system(size: 28, weight: .bold, design: .monospaced)).foregroundStyle(BackplaneDesign.text).textSelection(.enabled).accessibilityIdentifier("account.signin.code") }
-            DCopyButton(text: s.code, label: Tr.t("Copy code")).dbox()
+            DCopyButton(text: s.code, label: Tr.t("Copy code")).frame(minHeight: 44).dbox()
         }
         if s.paste {
             TextField(Tr.t("Paste the code here"), text: $code).dmono(13).textInputAutocapitalization(.never).autocorrectionDisabled()
-                .padding(.horizontal, 10).frame(height: 40).dbox().accessibilityIdentifier("account.signin.field")
-            HStack(spacing: 6) {
+                .padding(.horizontal, 10).frame(minHeight: 44).dbox().accessibilityIdentifier("account.signin.field")
+            McpFlow(spacing: 8, align: .leading) {
                 Button(Tr.t("Paste")) { code = UIPasteboard.general.string ?? code }.buttonStyle(DButton())
                 Button(Tr.t("Send code")) { Task { await act("code", ["code": code.trimmingCharacters(in: .whitespacesAndNewlines)]) } }
                     .buttonStyle(DButton(primary: true)).disabled(code.trimmingCharacters(in: .whitespaces).isEmpty).accessibilityIdentifier("account.signin.send")

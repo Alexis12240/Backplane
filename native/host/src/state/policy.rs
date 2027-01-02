@@ -18,7 +18,7 @@ use std::sync::{RwLock, RwLockWriteGuard};
 /// seen counts...). A policy that starts reading another family adds its prefix here.
 const KEEP: &[&str] = &["settle.", "autosettle.", "launch.", "launched.", "thread.parent.", "bg.", "watch.", "order.wait.", "order.state.", "wake.", "wakes.", "lock.", "locks.",
     "secret.ask.", "liveness.", "star.nudge.", "restart.retry", "provider.resume.", "thread.config.hold.", "watchdog.", "alert.", "summary.", "notify.", "push.webhook", "told.", "project.dormant.",
-    "order.enabled", "order.estimates", "focus.", "account.default.", "account.thread.", "account.chosen.", "account.limit.", "fallback.outage.", "peer.own.", "allowance.", "sidebar.pin.", "sidebar.visit.", "sidebar.fold.", "sidebar.folder.", "sidebar.keys.moved.", "sidebar.archived.", "sidebar.wait.", "sidebar.swept", "sidebar.group.", "sidebar.hide.", "sidebar.pagehost.", "sidebar.looked.", "sidebar.cut.", "sidebar.swarm.", "auth.wait.", "carry.wait.", "room.need.", "room.member.", "accounts.inventory", "fork.", "usage.", "effort.", "speed.", "buy."]; // fork.<id>: the source thread id, a thread screen's "back" button; the action dispatcher's facts (Fab.at / Fab.want, Accounts.named): tiny values, one account key per thread
+    "order.enabled", "order.estimates", "focus.", "account.default.", "account.thread.", "account.chosen.", "account.limit.", "fallback.outage.", "peer.own.", "allowance.", "sidebar.pin.", "sidebar.visit.", "sidebar.fold.", "sidebar.folder.", "sidebar.keys.moved.", "sidebar.archived.", "sidebar.wait.", "sidebar.swept", "sidebar.group.", "sidebar.hide.", "sidebar.pagehost.", "sidebar.looked.", "sidebar.unread.", "sidebar.cut.", "sidebar.swarm.", "auth.wait.", "carry.wait.", "room.need.", "room.member.", "accounts.inventory", "fork.", "usage.", "effort.", "speed.", "buy."]; // fork.<id>: the source thread id, a thread screen's "back" button; the action dispatcher's facts (Fab.at / Fab.want, Accounts.named): tiny values, one account key per thread
 // A thread screen must see its refusal gate's configuration even in the lean copy. Exact global keys keep their values;
 // per-thread keys keep only presence, never the possibly large body. stopped./failed. remain outside this allowlist.
 const GATE_EXACT: &[&str] = &["files.max.mb", "person.tz", "person.tz.device", "tz.machine", "think", "agent.thinking", "permissions.default"];
@@ -40,7 +40,7 @@ pub fn lean_keeps(k: &str) -> bool {
     // Settings, Machines says whether the bot may run builds and tools on each paired machine (net/machinespage.rs `tools_allowed`): the
     // person's answers and the gate. Without them the desktop said "allowed" whatever the answer, and offered no Allow.
     if k.starts_with("bot.tools.") { return true }
-    if ["ui.theme", "sidebar.view", "sidebar.groups", "sidebar.attention", "sidebar.tabs", "sidebar.pane.shut", "sidebar.pane.size", "mail.on", "uber.bot", "order.enabled", "order.estimates", "import.v014.ack", "enterprise.policy", "enterprise.seat_tier"].contains(&k)
+    if ["ui.theme", "privacy.streamer", "sidebar.view", "sidebar.groups", "sidebar.attention", "sidebar.tabs", "sidebar.pane.shut", "sidebar.pane.size", "mail.on", "uber.bot", "order.enabled", "order.estimates", "import.v014.ack", "enterprise.policy", "enterprise.seat_tier"].contains(&k)
         || ["thread.tree.", "project.icon.", "project.color.", "project.pick.", "project.link.", "buy.", "order.quote.", "order.specs.", "order.pick.", "plan.once.", "review.ro.", "mail.private.owner.", "mail.push.", "account.thread."].iter().any(|p| k.starts_with(p)) { return true }
     // the Context panel's readings (present/tokstats.rs): one short string a thread, and the epoch that names the thread totals' key; a provider's day (`.dv.`, Settings › Accounts)
     if ["tok.epoch", "tok.recount"].contains(&k) || ["turn.last.", "turn.speed.", "turn.models.", "turn.live.", "turn.tier.", "suggest."].iter().any(|p| k.starts_with(p)) || (k.starts_with("tok.") && [".t.", ".td.", ".tr.", ".tm.", ".bl.", ".bm.", ".dv."].iter().any(|p| k.starts_with(&format!("tok{p}")) || k.contains(p))) { return true }
@@ -48,6 +48,8 @@ pub fn lean_keeps(k: &str) -> bool {
     if ["web.enabled", "settle.idle.minutes", "settle.personal.minutes", "settle.done", "restart.continue", "thread.env", "agent.provider", "agent.model", "models.favorites", "telemetry.share", "telemetry.usage.asked", "telemetry.asked", "telemetry.usage.generation", "telemetry.choice.revision", "telemetry.reset", "telemetry.notice", "onboard.usage", "update.channel", "update.silent.app", "update.silent.providers", "update.silent.peers", "text.provider", "text.model", "kicad.path", "freecad.path", "solidcraft.path", "kicad.ipc", "kicad.engine", "labs.kicad_code", "eda.backend", "tscircuit.path", "viewer.board3d", "viewer.mech", "plan.routing", "fallback.chain", "fallback.on", "fallback.add.provider", "fallback.add.model", "recall.bots", "browser.start"].contains(&k) || ["push.webhook.", "notify.", "tz.rule.", "eda.project."].iter().any(|p| k.starts_with(p)) { return true }
     // Settings, Voice (voice/page.rs, drawn by present/settings.rs from this copy): the engine, the model and the microphone, and the dictionary's
     // entries and learned fixes (a short line each, a removed one is gone, `blank_gone`). Without them every choice there looked unchosen (matrix S09).
+    // a move whose answer is out (net/threadmove.rs), one short line a thread: its menu offers to cancel it
+    if k.starts_with("thread.moving.") { return true }
     if k.starts_with("mouse.") { return true }
     if ["voice.engine", "voice.model", "voice.device"].contains(&k) || k.starts_with("voice.e.") || k.starts_with("voice.l.") { return true }
     // The page's other switches and choices (voice/always.rs, eot.rs, cmds.rs): a word, a number or a line the person typed. Each by its name, never `voice.` as a whole: a key or a record
@@ -74,6 +76,9 @@ pub fn lean_keeps(k: &str) -> bool {
     // Settings, Agents, Sandbox (present/settings.rs `sandbox`) and a thread's shield before its agent starts (present/thread.rs): the profile, the
     // network switch and the folder lists, global and per project (a word, or at most 32 short lines each). Without them the page showed Off whatever was set.
     if k.starts_with("sandbox.") { return true }
+    // pcbparts, Code Mode, and whether a project's agents add tool servers and scripted skills without asking: a word each. The card of a settings
+    // proposal compares them with what it was made against (settings/registry.rs `now`): dropped here, it would say they had changed
+    if k == "mcp.pcbparts" || k == "harness.code_run" || k.starts_with("mcp.agents.") || k.starts_with("skills.agents.") { return true }
     // setup (present/onboard.rs): the step reached, the skipped and seen lists, done, and the last checks of this machine (a few KB, replaced each time)
     if k.starts_with("onboard.") || k == "freecad.path" { return true }
     // setup's "Where your uberbot lives" (present/onboard_alwayson.rs): the choice made and the other machine picked, a word and a short
@@ -134,6 +139,7 @@ pub fn lean_keeps_prefix_full(prefix: &str) -> bool {
         "project.dormant.",
         "buy.",
         "fork.",
+        "launched.",
         "usage.",
         "effort.",
         "speed.",
@@ -161,7 +167,7 @@ struct TickMemo { state_id: u64, tick_rev: u64, next_due_s: u64 }
 #[derive(Clone, Copy)]
 struct ToldMemo { state_id: u64, told_rev: u64, next_due_s: u64 }
 #[derive(Default)]
-struct TickMemos { tick: Option<TickMemo>, told: Option<ToldMemo> }
+struct TickMemos { auto: Option<TickMemo>, told: Option<ToldMemo> }
 
 /// What `Core::derive` makes of a batch, in log order (see there)
 pub struct Derived { pub end: Vec<Value>, pub after: Vec<Value> }
@@ -169,7 +175,26 @@ pub struct Core { pub st: State, tick_memo: std::sync::Mutex<TickMemos> }
 impl Core {
     pub fn new() -> Core { let mut st = State::new(); st.lean = true; Core { st, tick_memo: std::sync::Mutex::new(TickMemos::default()) } }
     pub fn from_state(st: State) -> Core { Core { st, tick_memo: std::sync::Mutex::new(TickMemos::default()) } }
-    pub fn fold_line(&mut self, l: &str) { self.st.apply_line(l); }
+    /// The log's line `at` (from 0). `State::seq` is the log's count, so a line that is no event, or a quarantined one, counts as well: a message is found
+    /// again by it (session/resend.rs). Every fold of a log comes through here, whole or from a checkpoint on, and they all give the same.
+    pub fn fold_line(&mut self, at: usize, l: &str) { self.st.seq = at as u64; self.st.apply_line(l); self.st.seq = at as u64 + 1; }
+    /// The next line of a log that is made up in a test.
+    #[cfg(test)] pub fn fold_next(&mut self, l: &str) { self.fold_line(self.st.seq as usize, l) }
+    /// The open settings proposals a batch makes out of date, closed in that same batch with their threads' counts (settings/proposal.rs `invalidate`): here,
+    /// where every write passes, so no writer of a setting can leave one open against a value that is gone. Judged against the state before the batch.
+    fn stale_proposals(&self, core: &[Value], now: u64) -> Vec<Value> {
+        use crate::settings::proposal as p;
+        let open: Vec<(&str, &str)> = self.st.ask_data.iter().filter(|a| a.3 == p::TOOL).map(|a| (a.0.as_str(), a.5.as_str())).collect();
+        if open.is_empty() { return vec![] }
+        let root = |id: &str| self.st.projects.get(id).filter(|p| !p.removed).map(|p| p.root.clone());
+        let mut out = p::invalidate(core, &open, &root, now);
+        if out.is_empty() { return out }
+        // the threads' other asks, less what this batch closes itself, plus what it opens
+        let asks: Vec<(String, String)> = self.st.ask_data.iter().map(|a| (a.0.clone(), a.1.clone())).filter(|(id, _)| !core.iter().any(|e| e["$"] == "AskClosed" && e["id"] == id.as_str()))
+            .chain(core.iter().filter(|e| e["$"] == "AskOpened").map(|e| (super::json::gstr(e, "id", "").to_string(), super::json::gstr(e, "thread", "").to_string()))).collect();
+        let pending = p::pending_after(&asks, &out, now);
+        out.extend(pending); out
+    }
     /// Shared derivation body operating on borrowed `(core, marks)` slices without cloning `core`, `end`, `marks`, or `live`.
     fn derive_parts(&mut self, events: &[Value], core: &[Value], marks: &[Value]) -> (Vec<Value>, Vec<Value>, Vec<(String, String)>) {
         let now = events.iter().map(|e| gnat(e, "at", 0)).max().unwrap_or(0);
@@ -182,8 +207,10 @@ impl Core {
         let seq = seq_before + core.len() as u64; // Alert.seq(post): the changes applied after the step's own, a failed end's mark not among them
         let pre_running: Vec<(String, bool)> = ended.iter().map(|t| (t.clone(), turnend::was_running(&self.st, t))).collect();
         let pre_due: Vec<(String, bool)> = ended.iter().map(|t| (t.clone(), turnend::sum_due(&self.st, t, now))).collect();
+        let stale = self.stale_proposals(core, now);
         let mut meta = vec![];
-        for e in core {
+        for (i, e) in core.iter().enumerate() {
+            self.st.seq = seq_before + i as u64; // its own line: what the changes before it add stands after the whole step in the log
             let mut m = autosettle::metadata(&self.st, e); // against the state before each change (Auto.messages.metadata)
             m.extend(crate::state::visible::meta(&self.st, e)); // a turn that starts ends a restart's cut mark (the sidebar's "Cut by a restart")
             self.st.apply(e);
@@ -196,8 +223,8 @@ impl Core {
         let list_len = core.len() + end.len() + marks.len() + live.len();
         let asks = turnend::alert_asks_iter(&self.st, seq_before + list_len as u64, core.iter().chain(&end).chain(marks).chain(&live));
         let told = turnend::told_marks_iter(&ctx, core.iter().chain(&end).chain(marks).chain(&live).chain(&asks));
-        for x in asks.iter().chain(&told).chain(&quiet).chain(&reopen) { self.st.apply(x); }
-        let after = live.into_iter().chain(asks).chain(told).chain(quiet).chain(meta).chain(reopen).collect();
+        for x in asks.iter().chain(&told).chain(&quiet).chain(&reopen).chain(&stale) { self.st.apply(x); }
+        let after = live.into_iter().chain(asks).chain(told).chain(quiet).chain(meta).chain(reopen).chain(stale).collect();
         // Sum.out: a thread whose end stamped its summary clock is asked for, over the state after the whole step
         let sum_asks = summary::asked(&end).into_iter().map(|id| { let input = summary::thread_input_of(&self.st, &id); (id, input) }).collect();
         (end, after, sum_asks)
@@ -229,40 +256,51 @@ impl Core {
     }
     pub fn tick(&self, now_s: u64) -> Vec<Value> {
         let (sid, tick_rev, told_rev) = (self.st.state_id.0, self.st.tick_rev, self.st.told_rev);
-        let mut told_memo_due: Option<u64> = None;
+        let (mut auto_hit, mut told_hit) = (false, false);
         if let Ok(g) = self.tick_memo.lock() {
-            if let Some(m) = g.tick {
+            if let Some(m) = g.auto {
                 if m.state_id == sid && m.tick_rev == tick_rev && now_s < m.next_due_s {
-                    return vec![];
+                    auto_hit = true;
                 }
             }
             if let Some(tm) = g.told {
                 if tm.state_id == sid && tm.told_rev == told_rev && now_s < tm.next_due_s {
-                    told_memo_due = Some(tm.next_due_s);
+                    told_hit = true;
                 }
             }
         }
-        let (mut v, mut next_due) = autosettle::tick_with_due(&self.st, now_s);
-        let (told_ev, told_due) = match told_memo_due {
-            Some(due) => (vec![], due),
-            None => {
-                let (ev, due) = turnend::told_prune_with_due(&self.st, now_s);
-                if ev.is_empty() {
-                    if let Ok(mut g) = self.tick_memo.lock() {
-                        g.told = Some(ToldMemo { state_id: sid, told_rev, next_due_s: due });
-                    }
+        if auto_hit && told_hit {
+            return vec![];
+        }
+        let (auto_ev, input_ev) = if auto_hit {
+            (Vec::new(), Vec::new())
+        } else {
+            let (ae, auto_due) = autosettle::tick_with_due(&self.st, now_s);
+            let ie = turnend::input_prune(&self.st, now_s);
+            if ae.is_empty() && ie.is_empty() {
+                if let Ok(mut g) = self.tick_memo.lock() {
+                    g.auto = Some(TickMemo { state_id: sid, tick_rev, next_due_s: auto_due });
                 }
-                (ev, due)
             }
+            (ae, ie)
         };
-        v.extend(told_ev);
-        next_due = next_due.min(told_due);
-        v.extend(turnend::input_prune(&self.st, now_s));
-        if v.is_empty() {
-            if let Ok(mut g) = self.tick_memo.lock() {
-                g.tick = Some(TickMemo { state_id: sid, tick_rev, next_due_s: next_due });
+        let told_ev = if told_hit {
+            Vec::new()
+        } else {
+            let (te, told_due) = turnend::told_prune_with_due(&self.st, now_s);
+            if te.is_empty() {
+                if let Ok(mut g) = self.tick_memo.lock() {
+                    g.told = Some(ToldMemo { state_id: sid, told_rev, next_due_s: told_due });
+                }
             }
+            te
+        };
+        if auto_ev.is_empty() && told_ev.is_empty() && input_ev.is_empty() {
+            return Vec::new();
         }
+        let mut v = auto_ev;
+        v.extend(told_ev);
+        v.extend(input_ev);
         v
     }
 }
@@ -452,6 +490,7 @@ impl Policy {
         let mut inv_line = false;
         for evs in commits.iter_mut() {
             if evs.is_empty() { continue }
+            g.core.st.seq = seq.saturating_sub(1); // the log's count, whatever joined the state ahead of its line (`read_now`, `summary_done`): a message is found again by it
             if let Some(buf) = g.booting.as_mut() {
                 buf.push((seq, evs.clone()));
                 turnend::strip_marks(evs);
@@ -477,7 +516,7 @@ impl Policy {
         let mut g = self.lock();
         if g.booting.is_some() { return (vec![], None) }
         let (ev, next) = if kind == "project" { (summary::project_done(now_s, id, text), None) } else { summary::thread_done(&g.core.st, now_s, id, text) };
-        for e in &ev { g.core.st.apply(e); }
+        let at = g.core.st.seq; for e in &ev { g.core.st.apply(e); } g.core.st.seq = at; // (they are in no line yet)
         self.sync_revs(&g.core.st);
         (ev, next.map(|n| (n.project, n.input)))
     }
@@ -497,11 +536,11 @@ impl Policy {
     /// The lock is taken per 100 events, so a client's batch waits behind one slice, not the chunk. Answers the longest it held the lock (ms).
     pub fn fold_quiet(&self, first_seq: u64, events: Vec<Value>) -> u64 {
         { let mut g = self.lock(); if let Some(buf) = g.booting.as_mut() { buf.push((first_seq, events)); return 0 } }
-        let mut most = 0;
+        let (mut most, mut line) = (0, first_seq);
         for slice in events.chunks(100) {
             let t = std::time::Instant::now(); let mut g = self.lock();
             if let Some(buf) = g.booting.as_mut() { buf.push((first_seq, slice.to_vec())); continue } // (a refold began meanwhile: it replays these)
-            for e in slice { g.core.st.apply(e); }
+            for e in slice { g.core.st.seq = line.saturating_sub(1); g.core.st.apply(e); line += 1; }
             self.sync_revs(&g.core.st);
             self.bump_line_gen();
             drop(g); most = most.max(t.elapsed().as_millis() as u64);
@@ -529,6 +568,7 @@ impl Policy {
         let mut derived = vec![];
         for (seq, evs) in held {
             if evs.is_empty() || seq + evs.len() as u64 - 1 <= len { continue } // already inside the folded log
+            g.core.st.seq = seq.saturating_sub(1);
             let d = g.core.derive(&evs);
             derived.extend(d.end); derived.extend(d.after); // the batch itself is already in the log, and so are its marks
         }
@@ -608,7 +648,7 @@ impl Policy {
         if g.booting.is_some() { return false }
         let v = Self::marks(&g.core.st, thread, now_s);
         if v.is_empty() { return false }
-        for e in &v { g.core.st.apply(e); }
+        let at = g.core.st.seq; for e in &v { g.core.st.apply(e); } g.core.st.seq = at; // (they are in no line yet)
         self.sync_revs(&g.core.st);
         send(v); true
     }
@@ -621,7 +661,21 @@ mod tests {
     fn msg(th: &str, id: &str, role: &str, at: u64) -> Value { json!({"$":"MessagePosted","thread":th,"msg":id,"role":role,"text":"hello","at":at}) }
     const P: &str = r#"{"$":"ProjectCreated","id":"p","title":"p","root":"/r","at":1}"#;
     const T: &str = r#"{"$":"ThreadCreated","id":"t1","project":"p","title":"T","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":1}"#;
-    fn booted() -> Policy { let p = Policy::new(); let mut c = Core::new(); c.fold_line(P); c.fold_line(T); assert!(p.finish_boot(c, 2, 1000).iter().all(|e| e["key"] == "autosettle.version")); p }
+    /// The state's count is the log's: lines that are no event count, last or in between, and a fold that goes on from a saved one gives what one fold of all gives.
+    #[test] fn a_line_that_is_no_event_counts_in_every_fold() {
+        let said = msg("t1", "u1", "user", 10).to_string();
+        let log = ["not json", P, T, r#"{"$":"NobodyKnowsThis","at":3}"#, "", said.as_str(), "not json"];
+        let fold = |mut c: Core, from: usize| { for (i, l) in log.iter().enumerate().skip(from) { c.fold_line(i, l) } c };
+        let whole = fold(Core::new(), 0); let sum = &whole.st.ext.sum["t1"];
+        assert_eq!((whole.st.seq, sum.person_id.as_str(), sum.last_person_seq), (7, "u1", 6));
+        for cut in 1..log.len() {
+            let mut c = Core::new(); for (i, l) in log[..cut].iter().enumerate() { c.fold_line(i, l) }
+            assert_eq!(c.st.seq, cut as u64);
+            let mut saved: crate::state::State = serde_json::from_value(serde_json::to_value(&c.st).unwrap()).unwrap(); saved.rebuild_pebble_index(); // (as `load_state` does)
+            assert_eq!(serde_json::to_value(&fold(Core::from_state(saved), cut).st).unwrap(), serde_json::to_value(&whole.st).unwrap(), "cut at {cut}");
+        }
+    }
+    fn booted() -> Policy { let p = Policy::new(); let mut c = Core::new(); c.fold_next(P); c.fold_next(T); assert!(p.finish_boot(c, 2, 1000).iter().all(|e| e["key"] == "autosettle.version")); p }
     fn keys(evs: &[Value]) -> Vec<String> { evs.iter().filter_map(|e| e["key"].as_str().map(String::from)).collect() }
     fn unread(p: &Policy) -> bool { p.with_state(|st| st.pebble.is_autosettle_unread("t1")).unwrap() }
     /// Two opens with a new answer between them, and the writer takes everything in only afterwards: the thread stays read.
@@ -654,7 +708,7 @@ mod tests {
         let mut sent = vec![]; assert!(p.read_now("t1", 11, |v| sent = v)); assert!(!unread(&p));
         p.before_commit(5, sent); assert!(p.commit_failed(5));
         assert!(!p.read_now("t1", 12, |_| panic!("the state is being folded")), "nothing is marked meanwhile, as before");
-        let mut c = Core::new(); c.fold_line(P); c.fold_line(T); c.fold_line(&msg("t1", "a", "assistant", 10).to_string());
+        let mut c = Core::new(); c.fold_next(P); c.fold_next(T); c.fold_next(&msg("t1", "a", "assistant", 10).to_string());
         p.finish_boot(c, 3, 13); assert!(unread(&p)); assert!(p.read_now("t1", 14, |_| ())); assert!(!unread(&p));
     }
 
@@ -666,7 +720,7 @@ mod tests {
         for k in ["room.need.r1", "room.member.r1.thread:t1", "sidebar.swarm.settled.r1"] { assert!(lean_keeps(k), "{k}: a swarm's Needs you row and settle mark (present/swarm_need.rs, sidebar.rs)"); }
         assert!(lean_keeps("models.favorites"), "the thread view and data/1 picker read favorite models from it");
         for k in ["bot.tools.p1", "bot.tools.gate.v1"] { assert!(lean_keeps(k), "{k}: Settings, Machines draws the bot's tools row from it"); }
-        assert!(lean_keeps("plan.routing"), "Settings › CAD draws the Plan before routing switch from it");
+        assert!(lean_keeps("plan.routing"), "Settings › Editors draws the Plan before routing switch from it");
         assert!(lean_keeps("halt.t1.oom5-1"), "the thread view draws a halt card from it");
         assert!(lean_keeps("review.ro.t1"), "the thread view draws the review bar from it (#1305)");
         assert!(lean_keeps("limits.budgets"), "limits.budgets: master budgets/limits toggle");
@@ -724,7 +778,7 @@ mod tests {
         assert_eq!(p.before_commit(2, vec![msg("t1", "inside", "assistant", 5)]).len(), 1, "returned as it came while booting");
         assert_eq!(p.before_commit(3, vec![msg("t1", "a1", "assistant", 10)]).len(), 1);
         assert!(p.tick(100).is_empty() && p.read("t1", 100).is_empty(), "nothing is decided while booting");
-        let mut c = Core::new(); c.fold_line(P); c.fold_line(T);
+        let mut c = Core::new(); c.fold_next(P); c.fold_next(T);
         let derived = p.finish_boot(c, 2, 1000);
         assert_eq!(keys(&derived).into_iter().filter(|k| k != "autosettle.version").collect::<Vec<_>>(), vec!["liveness.t1".to_string(), "autosettle.quiet.t1".to_string(), "autosettle.output.t1".to_string()], "only the batch past line 2 derives");
         let again = p.before_commit(4, vec![msg("t1", "a2", "assistant", 45)]); // (a message a precision past the first: its liveness record moves again)
@@ -736,7 +790,7 @@ mod tests {
         assert!(p.commit_failed(3), "the copy holds marks the log lacks: fold again");
         assert_eq!(p.before_commit(3, vec![msg("t1", "a2", "assistant", 12)]).len(), 1, "buffered while resyncing");
         assert!(!p.commit_failed(3), "a failed batch seen while resyncing just leaves the buffer");
-        let mut c = Core::new(); c.fold_line(P); c.fold_line(T);
+        let mut c = Core::new(); c.fold_next(P); c.fold_next(T);
         assert!(p.finish_boot(c, 2, 1000).iter().all(|e| e["key"] == "autosettle.version"), "the failed batch is gone from the buffer");
     }
     #[test] fn a_failed_batch_with_several_buffered_commits_forgets_all_of_them() {
@@ -744,7 +798,7 @@ mod tests {
         let p = Policy::new();
         for (s, id) in [(2u64, "w"), (3, "x"), (4, "y"), (5, "z")] { let _ = p.before_commit(s, vec![msg("t1", id, "assistant", 10 + s)]); }
         assert!(!p.commit_failed(3), "still booting: just forget");
-        let mut c = Core::new(); c.fold_line(P); c.fold_line(T);
+        let mut c = Core::new(); c.fold_next(P); c.fold_next(T);
         let derived = p.finish_boot(c, 1, 1000);
         let outs: Vec<&str> = derived.iter().filter(|e| e["key"].as_str() == Some("autosettle.output.t1")).map(|e| e["value"].as_str().unwrap()).collect();
         assert_eq!(outs, vec!["w"], "only the commit before the failed base is replayed; x, y, z were never written");
@@ -752,7 +806,7 @@ mod tests {
     #[test] fn a_turns_end_writes_the_clock_the_alert_and_the_told_mark_before_the_quiet_marks() {
         let p = Policy::new(); let mut c = Core::new();
         for l in [P, T, r#"{"$":"MessagePosted","thread":"t1","msg":"mu1","role":"user","text":"do it","at":5}"#,
-                  r#"{"$":"MessagePosted","thread":"t1","msg":"ma1","role":"assistant","text":"Done.\nmore","at":6}"#, r#"{"$":"TurnChanged","thread":"t1","state":"running","at":7}"#] { c.fold_line(l); }
+                  r#"{"$":"MessagePosted","thread":"t1","msg":"ma1","role":"assistant","text":"Done.\nmore","at":6}"#, r#"{"$":"TurnChanged","thread":"t1","state":"running","at":7}"#] { c.fold_next(l); }
         assert!(p.finish_boot(c, 5, 1000).iter().all(|e| e["key"] == "autosettle.version"));
         let end = json!({"$":"TurnChanged","thread":"t1","state":"completed","_end":true,"at":100});
         let out = p.before_commit(6, vec![end, json!({"$":"UsageSet","thread":"t1","used":1,"window":2,"at":100})]);
@@ -769,7 +823,7 @@ mod tests {
     fn ended_world() -> Policy {
         let p = Policy::new(); let mut c = Core::new();
         for l in [P, T, r#"{"$":"MessagePosted","thread":"t1","msg":"mu1","role":"user","text":"do it","at":5}"#,
-                  r#"{"$":"MessagePosted","thread":"t1","msg":"ma1","role":"assistant","text":"Done.","at":6}"#, r#"{"$":"TurnChanged","thread":"t1","state":"running","at":7}"#] { c.fold_line(l); }
+                  r#"{"$":"MessagePosted","thread":"t1","msg":"ma1","role":"assistant","text":"Done.","at":6}"#, r#"{"$":"TurnChanged","thread":"t1","state":"running","at":7}"#] { c.fold_next(l); }
         assert!(p.finish_boot(c, 5, 1000).iter().all(|e| e["key"] == "autosettle.version")); p
     }
     #[test] fn a_failed_end_has_order_stamp_and_told_index_and_loses_its_marker() {
@@ -804,8 +858,8 @@ mod tests {
         assert!(p.line("t1", 100, &text_line).is_empty(), "returns empty while booting");
 
         let mut c = Core::new();
-        c.fold_line(P);
-        c.fold_line(T);
+        c.fold_next(P);
+        c.fold_next(T);
         c.st.apply(&json!({"$":"TurnChanged","thread":"t1","state":"running","at":50}));
         let _ = p.finish_boot(c, 3, 100);
         assert!(p.booted(), "AtomicBool booted must be true after finish_boot");
@@ -887,8 +941,8 @@ mod tests {
         assert_ne!(p.line_gen.load(Ordering::Acquire), g_ref);
         assert!(p.line_why("t1", 200, "agent tool or stream output").is_empty());
         let mut c2 = Core::new();
-        c2.fold_line(P);
-        c2.fold_line(T);
+        c2.fold_next(P);
+        c2.fold_next(T);
         let _ = p.finish_boot(c2, 2, 200);
         assert!(p.booted());
         let g_cf = p.line_gen.load(Ordering::Acquire);

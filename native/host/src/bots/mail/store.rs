@@ -1,12 +1,13 @@
 //! The mail journal: one file per conversation, `<home>/mail/<pct(conversation)>.jsonl`, a body per line.
-//! An append first looks at the end of the file: an incomplete last line (a crash mid-write) is cut off, a complete last line must be a valid body, and only then
+//! An append first looks at the end of the file: a torn body is cut off, a missing final newline is supplied, a terminated last line must be a valid body, and only then
 //! the new body is added and fsynced (`sync_data`, plus parent directory fsync on creation) before returning so a durable receipt is never emitted for an un-fsynced body.
 //! Files are opened without following links: the directory must be a real
 //! directory, the file a regular file, and a file written to has exactly one link (a link at `<home>/mail/x.jsonl` would send mail text somewhere else).
 //! A failed commit after an append leaves a body whose retry appends it again; recovery and the box (by id) make that harmless.
 //! Errors say what kind of failure it was, never which conversation: a conversation id is an address.
 use super::{body_line, body_parse, pct, Body, Conv, Hdr};
-use std::{fs::OpenOptions, io::{Read, Seek, SeekFrom, Write}, path::{Path, PathBuf}}; use crate::plat::fs::{MetadataExt, OpenOptionsExt};
+use std::{fs::OpenOptions, io::{Read, Seek, SeekFrom, Write}, path::{Path, PathBuf}}; use crate::plat::fs::OpenOptionsExt;
+#[cfg(unix)] use crate::plat::fs::MetadataExt;
 
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum StoreError { Io, Link, NotRegular, Hardlink, Malformed }
@@ -33,11 +34,30 @@ fn dir(home: &Path) -> Result<PathBuf, StoreError> {
 }
 /// open a journal without following a link; a regular file, and for a write exactly one link
 pub fn open(p: &Path, write: bool) -> Result<std::fs::File, StoreError> {
-    let mut o = OpenOptions::new(); o.read(true).custom_flags(crate::plat::fs::O_NOFOLLOW | crate::plat::fs::O_NONBLOCK);
+    let mut o = OpenOptions::new(); o.read(true);
     if write { o.append(true).create(true).mode(0o600); }
-    let f = o.open(p).map_err(|e| match e.raw_os_error() { Some(crate::plat::errno::ELOOP) => StoreError::Link, Some(crate::plat::errno::EISDIR) => StoreError::NotRegular, _ => StoreError::Io })?;
+    checked_open(p, &mut o, write)
+}
+
+fn checked_open(p: &Path, o: &mut OpenOptions, write: bool) -> Result<std::fs::File, StoreError> {
+    #[cfg(windows)]
+    {
+        // Opening a directory for append fails before we can inspect its handle.
+        if std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()) { return Err(StoreError::NotRegular) }
+    }
+    #[cfg(windows)]
+    let file = crate::plat::fs::open_no_link(p, o);
+    #[cfg(unix)]
+    let file = o.custom_flags(crate::plat::fs::O_NOFOLLOW | crate::plat::fs::O_NONBLOCK).open(p);
+    let f = file.map_err(|e| match e.raw_os_error() { Some(crate::plat::errno::ELOOP) => StoreError::Link, Some(crate::plat::errno::EISDIR) => StoreError::NotRegular, _ => StoreError::Io })?;
     let m = f.metadata().map_err(|_| StoreError::Io)?;
+    #[cfg(windows)]
+    {
+        let info = crate::plat::fs::handle_info(&f).map_err(|_| StoreError::Io)?;
+        if write && info.nNumberOfLinks != 1 { return Err(StoreError::Hardlink) }
+    }
     if !m.is_file() { return Err(StoreError::NotRegular) }
+    #[cfg(unix)]
     if write && m.nlink() != 1 { return Err(StoreError::Hardlink) }
     Ok(f)
 }
@@ -57,20 +77,13 @@ fn tail(f: &mut std::fs::File, size: u64) -> std::io::Result<(Vec<u8>, u64, u64)
 #[cfg(windows)]
 fn truncate_for_repair(p: &Path, cut: u64) -> Result<(), StoreError> {
     let mut o = OpenOptions::new();
-    o.read(true).write(true).custom_flags(crate::plat::fs::O_NOFOLLOW | crate::plat::fs::O_NONBLOCK);
-    let f = o.open(p).map_err(|e| match e.raw_os_error() {
-        Some(crate::plat::errno::ELOOP) => StoreError::Link,
-        Some(crate::plat::errno::EISDIR) => StoreError::NotRegular,
-        _ => StoreError::Io,
-    })?;
-    let m = f.metadata().map_err(|_| StoreError::Io)?;
-    if !m.is_file() { return Err(StoreError::NotRegular) }
-    if m.nlink() != 1 { return Err(StoreError::Hardlink) }
+    o.read(true).write(true);
+    let f = checked_open(p, &mut o, true)?;
     f.set_len(cut).map_err(|_| StoreError::Io)?;
     f.sync_data().map_err(|_| StoreError::Io)?;
     Ok(())
 }
-/// Append a body to its conversation's file. Ok(true): an incomplete last line was cut off first.
+/// Append a body to its conversation's file. Ok(true): the end of the journal needed repair.
 pub fn append(home: &Path, b: &Body) -> Result<bool, StoreError> {
     let d = dir(home)?; let p = d.join(format!("{}.jsonl", pct(&b.conv.id)));
     let mut f = open(&p, true)?;
@@ -82,7 +95,10 @@ pub fn append(home: &Path, b: &Body) -> Result<bool, StoreError> {
             let end = (cut - off) as usize; let body = &buf[..end.saturating_sub(1)]; let start = body.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
             if body_parse(&String::from_utf8_lossy(&body[start..])).is_none() { return Err(StoreError::Malformed) }
         }
-        if repaired {
+        // Recovery accepts a complete body even when the write missed just the newline.
+        if repaired && std::str::from_utf8(&buf[(cut - off) as usize..]).ok().and_then(body_parse).is_some() {
+            f.write_all(b"\n").map_err(|_| StoreError::Io)?;
+        } else if repaired {
             #[cfg(windows)]
             {
                 drop(f);
@@ -142,11 +158,11 @@ pub fn page(path: &Path, before: &str, n: usize) -> Result<Option<(Vec<Body>, bo
 #[derive(Debug, PartialEq)]
 pub enum PageError { Cursor, Store(StoreError) }
 
-/// The bodies of the named mail ids in a journal, by id, in one streaming pass that stops once all are found (MailStore.exact for a page)
+/// One pass to the last requested id. As for a single ticket and recovery, the first body wins on retry.
 pub fn exact(path: &Path, ids: &std::collections::HashSet<String>) -> std::collections::HashMap<String, Body> {
     let mut out = std::collections::HashMap::new();
     let Ok(f) = open(path, false) else { return out };
-    for l in text_lines(f) { if let Some(b) = body_parse(&l) { if ids.contains(&b.mail.id) { out.insert(b.mail.id.clone(), b); if out.len() == ids.len() { break } } } }
+    for l in text_lines(f) { if let Some(b) = body_parse(&l) { if ids.contains(&b.mail.id) { out.entry(b.mail.id.clone()).or_insert(b); if out.len() == ids.len() { break } } } }
     out
 }
 
@@ -199,6 +215,18 @@ mod tests {
         let got2 = read(&p);
         assert_eq!(got2.len(), 2);
         assert_eq!(got2[1].mail.id, "m-2");
+
+        // A restart indexes a complete last record without its delimiter. Keep its body too.
+        let mut body3 = body.clone();
+        body3.mail.id = "m-3".into();
+        let mut f = OpenOptions::new().append(true).open(&p).unwrap();
+        f.write_all(body_line(&body3).trim_end().as_bytes()).unwrap();
+        drop(f);
+        assert_eq!(headers(&p).last().unwrap().1.id, "m-3");
+        body3.mail.id = "m-4".into();
+        assert_eq!(append(&dir, &body3), Ok(true));
+        let all = read(&p);
+        assert_eq!(all.iter().map(|b| b.mail.id.as_str()).collect::<Vec<_>>(), ["m-1", "m-2", "m-3", "m-4"]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -22,6 +22,7 @@ pub struct Accounts {
     pub focus: Option<FocusHandle>,
     /// The profile whose Delete was pressed once (the second press deletes).
     pub armed: String,
+    pub armed_at: Option<std::time::Instant>,
     /// The last refusal or hint, said where the person is looking.
     pub notice: String,
     /// What a bulk move did (not a refusal: said in the plain colour).
@@ -80,6 +81,14 @@ pub fn state_word(snap: &Value, id: &str, state: &str) -> (String, &'static str)
 pub fn wants_poll(snap: &Value) -> bool {
     snap["attempts"].as_array().map_or(false, |a| a.iter().any(is_live))
         || profiles(snap).iter().any(|p| matches!(p["state"].as_str(), Some("connecting" | "unchecked")))
+}
+/// Whether the page asks again now: something waits, and it is on show (`page`: Accounts or Usage in Settings; setup; `menu`: the model menu's
+/// accounts) or its e-mails are being masked (`masked`: an account that signs in now has one more to hide).
+/// `waits`: a sign-in or a check is under way (`wants_poll`, `google::busy`).
+fn polls(waits: bool, page: bool, tour: &Value, menu: bool, masked: bool) -> bool { waits && (page || tour.is_object() || menu || masked) }
+pub(super) fn polls_now(this: &Backplane, waits: bool) -> bool {
+    let s = &this.screens;
+    polls(waits, super::usage_chart::showing(this), &this.data["tour"], s.acct.menu || s.picker_open, s.streamer.why.is_some())
 }
 /// The identity line of a profile: "Claude · a@b.com · max".
 pub fn identity(p: &Value) -> String {
@@ -325,13 +334,14 @@ pub fn moved_text(v: &Value) -> String {
     // Japanese sentences follow one another with no space
     parts.join(if is_ja() { "" } else { " " })
 }
-fn poll(this: &mut Backplane, cx: &mut Context<Backplane>) {
-    if !wants_poll(&this.screens.acct.snap) || this.screens.acct.polling { return }
+/// Asks again every 2 s while `polls`. Called with each picture too, so it goes on by itself when the page comes back.
+pub(super) fn poll(this: &mut Backplane, cx: &mut Context<Backplane>) {
+    if this.screens.acct.polling || !polls_now(this, wants_poll(&this.screens.acct.snap)) { return }
     this.screens.acct.polling = true;
     cx.spawn(async move |me, cx| {
         loop {
             cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
-            let go = me.update(cx, |this, cx| { let on = wants_poll(&this.screens.acct.snap); if on { list(this) } else { this.screens.acct.polling = false } cx.notify(); on });
+            let go = me.update(cx, |this, cx| { let on = polls_now(this, wants_poll(&this.screens.acct.snap)); if on { list(this); cx.notify() } else { this.screens.acct.polling = false } on });
             if !matches!(go, Ok(true)) { break }
         }
     }).detach();
@@ -529,6 +539,7 @@ fn controls(cx: &mut Context<Backplane>, light: bool, st: &Accounts, p: &Value, 
     let epoch = p["epoch"].as_u64().unwrap_or(0);
     let mut row = div().flex().items_center().gap_2().mt_3().flex_wrap();
     let armed = st.armed == id;
+    let logout = super::confirm::label(cx, &format!("logout:{id}"), trs("Sign out"));
     let mut btn = |label: &str, key: &str, primary: bool, danger: bool, on: Box<dyn Fn(&mut Backplane, &mut Context<Backplane>)>| { row = std::mem::replace(&mut row, div()).child(button(cx, light, format!("acct-{key}-{i}"), label, primary, danger, on)); };
     let live = !attempts_of(&st.snap, &id).is_empty() || state == "connecting";
     let pid = id.clone();
@@ -544,7 +555,7 @@ fn controls(cx: &mut Context<Backplane>, light: bool, st: &Accounts, p: &Value, 
             /* i18n-ok: drawn through tr */ { let (prov, pid2) = (string(p, "provider"), pid.clone()); btn(&trs("Move all threads here"), "moveall", false, false, Box::new(move |this, _| { this.screens.acct.notice.clear(); this.screens.acct.info.clear(); if this.tx.try_send(Command::Rpc("accounts.move_all".into(), Secret(json!({"provider": prov, "profile": pid2, "epoch": epoch, "default": true})), "acct-moveall")).is_err() { this.screens.acct.notice = "The hub is not reachable. Try again.".into(); } })); }
             if is_sync(p) { btn(&trs("Renew the sync token"), "renew", false, false, Box::new({ let pid = pid.clone(); move |this, _| ask(this, json!({"op": "login", "profile": pid})) })); }
             else if p["provider"] == "claude" { btn(&trs("Make a sync token"), "synctoken", false, false, Box::new({ let pid = pid.clone(); move |this, _| ask(this, json!({"op": "synctoken", "profile": pid})) })); }
-            btn(&trs("Sign out"), "logout", false, false, Box::new({ let pid = pid.clone(); move |this, _| ask(this, json!({"op": "disconnect", "profile": pid})) }));
+            btn(&logout, "logout", false, false, Box::new({ let pid = pid.clone(); move |this, cx| if super::confirm::accept(cx, format!("logout:{pid}")) { ask(this, json!({"op": "disconnect", "profile": pid})) } }));
         } else if is_sync(p) && state != "unchecked" {
             btn(&if state == "expired" { trs("Renew the sync token") } else { trs("Make the sync token") }, "login", true, false, Box::new({ let pid = pid.clone(); move |this, _| ask(this, json!({"op": "login", "profile": pid})) }));
         } else {
@@ -554,10 +565,10 @@ fn controls(cx: &mut Context<Backplane>, light: bool, st: &Accounts, p: &Value, 
     }
     // Delete is always there: it is the way out of a sign-in that is stuck (the hub ends the attempt first)
     if armed {
-        btn(&trs("Confirm delete"), "remove", false, true, Box::new({ let pid = pid.clone(); move |this, _| { this.screens.acct.armed.clear(); ask(this, json!({"op": "remove", "profile": pid})) } }));
+        btn(&trs("Confirm delete"), "remove", false, true, Box::new({ let pid = pid.clone(); move |this, _| { if this.screens.acct.armed_at.is_some_and(super::confirm::early) { return } this.screens.acct.armed.clear(); ask(this, json!({"op": "remove", "profile": pid})) } }));
         btn(&trs("Keep"), "keep", false, false, Box::new(|this, _| this.screens.acct.armed.clear()));
     } else {
-        btn(&trs("Delete"), "delete", false, true, Box::new({ let pid = pid.clone(); move |this, _| this.screens.acct.armed = pid.clone() }));
+        btn(&trs("Delete"), "delete", false, true, Box::new({ let pid = pid.clone(); move |this, _| { this.screens.acct.armed_at = Some(std::time::Instant::now()); this.screens.acct.armed = pid.clone(); } }));
     }
     let mut out = vec![];
     if !default && stale_default(&st.snap, p) {
@@ -601,9 +612,9 @@ fn default_card(cx: &mut Context<Backplane>, light: bool, st: &Accounts, provide
     for t in &twins {
         let pid = string(t, "id");
         row = row.child(if st.armed == pid {
-            div().flex().gap_2().child(button(cx, light, format!("acct-twin-rm-{pid}"), &format!("{} {}", trs("Confirm delete"), string(t, "label")), false, true, { let pid = pid.clone(); move |this, _| { this.screens.acct.armed.clear(); ask(this, json!({"op": "remove", "profile": pid})) } }))
+            div().flex().gap_2().child(button(cx, light, format!("acct-twin-rm-{pid}"), &format!("{} {}", trs("Confirm delete"), string(t, "label")), false, true, { let pid = pid.clone(); move |this, _| { if this.screens.acct.armed_at.is_some_and(super::confirm::early) { return } this.screens.acct.armed.clear(); ask(this, json!({"op": "remove", "profile": pid})) } }))
                 .child(button(cx, light, format!("acct-twin-keep-{pid}"), &trs("Keep"), false, false, |this, _| this.screens.acct.armed.clear())).into_any_element()
-        } else { button(cx, light, format!("acct-twin-del-{pid}"), &format!("{} {}", trs("Delete"), string(t, "label")), false, true, { let pid = pid.clone(); move |this, _| this.screens.acct.armed = pid.clone() }) });
+        } else { button(cx, light, format!("acct-twin-del-{pid}"), &format!("{} {}", trs("Delete"), string(t, "label")), false, true, { let pid = pid.clone(); move |this, _| { this.screens.acct.armed_at = Some(std::time::Instant::now()); this.screens.acct.armed = pid.clone(); } }) });
     }
     row.into_any_element()
 }
@@ -900,6 +911,16 @@ mod tests {
 
     use super::*;
     use core::prelude::v1::test; // gpui exports its own `test`
+    #[test] fn a_waiting_sign_in_is_asked_about_only_while_it_is_on_show() {
+        let (waits, none) = (wants_poll(&json!({"profiles": [{"id": "w", "state": "unchecked"}]})), Value::Null);
+        assert!(waits && super::super::google::busy(&json!({"signin": {"busy": true}})));
+        assert!(!polls(waits, false, &none, false, false), "Settings shut: no request, no repaint");
+        assert!(polls(waits, true, &none, false, false), "Accounts");
+        assert!(polls(waits, false, &json!({"id": "setup"}), false, false), "setup");
+        assert!(polls(waits, false, &none, true, false), "the model menu");
+        assert!(polls(waits, false, &none, false, true), "a new e-mail to mask");
+        assert!(!polls(wants_poll(&json!({"profiles": [{"id": "w", "state": "connected"}]})), true, &none, true, true), "nothing waits");
+    }
     fn snap() -> Value {
         json!({"profiles":[{"id":"w","provider":"claude","label":"Work","epoch":3,"state":"connected","identity":{"email":"a@b.com","plan":"max"},"allowance":{"windows":[{"scope":"five_hour","used_percent":62.0},{"scope":"seven_day","used_percent":20.0}]}},
             {"id":"d","provider":"claude","label":"Old","epoch":1,"state":"disconnected","identity":{}}],

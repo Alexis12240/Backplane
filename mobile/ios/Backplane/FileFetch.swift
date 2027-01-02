@@ -1,5 +1,11 @@
 import Foundation
 
+/// The hub returns a SHA for the bytes submitted, even if the editor has moved on.
+struct FileSubmission {
+    let text: String
+    func isCurrent(_ editor: String) -> Bool { editor == text }
+}
+
 // Files of the hub's machine on the phone (docs/file-links.md; the Android app's FileFetch.kt is the same rules): which tapped link is a file the hub
 // serves, the address it is fetched from, and how a download that stopped goes on. Pure, Foundation only, so mobile/ios/Tests/FileFetchTests.swift runs it.
 
@@ -19,7 +25,19 @@ struct DFileLink: Codable, Equatable {
     }
 }
 
+struct DownloadSource {
+    let hub: String
+    func accepts(_ key: String) -> Bool { !hub.isEmpty && key == hub }
+    func key(_ route: String, _ query: [URLQueryItem]) -> String {
+        var components = URLComponents()
+        components.queryItems = query
+        return "\(hub.utf8.count):" + hub + route + "?" + (components.percentEncodedQuery ?? "")
+    }
+}
+
 enum FileFetch {
+    static func refreshed(_ current: Data?, with reply: Data?) -> Data? { reply ?? current }
+
     // what the hub's share_route writes: the token, then the name with everything but [A-Za-z0-9._~-] percent-encoded (never `\`, `?`, `#`, `..`)
     private static let share = try! NSRegularExpression(pattern: "^/s/[0-9A-Fa-f]{48}/(?:[A-Za-z0-9._~-]|%[0-9A-Fa-f]{2})+$")
     private static let lineTail = try! NSRegularExpression(pattern: "(?::\\d{1,6}){1,2}$|#L\\d{1,6}(?:-L?\\d{1,6})?$")
@@ -140,6 +158,11 @@ enum DHTMLReportPreview {
         return e == "html" || e == "htm"
     }
 
+    // Editable HTML owns its preview so toggling modes keeps the source draft alive.
+    static func separatePreview(path: String, data: Data, line: Int, requested: Bool) -> Bool {
+        requested && line == 0 && data.count >= 200_000 && isPreviewable(path: path, data: data)
+    }
+
     static func isPreviewable(path: String, data: Data) -> Bool {
         isHTMLPath(path) && !data.isEmpty && data.count <= maxBytes && !data.contains(0)
     }
@@ -162,4 +185,18 @@ enum DHTMLReportPreview {
         guard let url else { return true }
         return url.absoluteString.lowercased() == "about:blank"
     }
+}
+
+struct DFileLoaded: Decodable { let text: String; let sha: String; let binary: Bool?; let truncated: Bool?
+    func hasEdits(_ buffer: String) -> Bool { editable && buffer != text }
+
+    static func apply(_ reply: Self?, preview: String, loaded: inout Self?, text: inout String) -> Bool {
+        guard let file = reply else { return false }
+        guard loaded == nil || file.editable else { return true }
+        loaded = file
+        text = file.display(preview)
+        return true
+    }
+    func display(_ preview: String) -> String { editable ? text : preview }
+    var editable: Bool { !sha.isEmpty && binary != true && truncated != true }
 }

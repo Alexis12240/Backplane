@@ -14,6 +14,19 @@ impl RpcHandler for Rec {
         Box::pin(async move { self.1.lock().unwrap().push((m.to_string(), p.clone())); vec![json!({"t":"reply","id":id,"ok":true,"result":{"thread":p["thread"]}, "thread": p["thread"]})] })
     }
 }
+/// What the other machine's answer says of the link: only its one sentence for a removed link counts, and any other answer takes it back.
+#[tokio::test] async fn only_the_refusal_of_a_removed_link_says_so() {
+    let (b, _) = side("rpc-unlisted", false, false).await;
+    let after = |code: u16, body: &str| { let (h, r) = (b.hub.clone(), botnet::Resp { code, body: body.to_string() }); async move { told(&h, "p1", r).await; h.mirrors().unlisted("p1") } };
+    let gone = crate::net::peering::UNLISTED;
+    // a clock that is off, a signature that is not right, an older version, a machine that shares nothing: none of them is a removal
+    for (code, body) in [(401, "bad or stale signature"), (401, "already seen"), (401, "unknown sender"), (403, gone), (403, "threads are shared with the owner's own machines"), (500, gone), (404, ""), (0, "")] {
+        assert!(!after(code, body).await, "{code} {body}");
+    }
+    assert!(after(401, gone).await);
+    assert!(after(0, "").await && after(503, "").await, "no answer changes nothing");
+    assert!(!after(200, "{}").await, "it answers as before: taken back");
+}
 const ALL: &[&str] = &["thread.rename", "thread.delete", "project.remove", "fs.list", "turn.start", "setting.set"];
 /// A hub with a FarSync, its /far/rpc served (after `hang`, a peer that never answers in time), and a router installed.
 async fn side(tag: &str, with_feed: bool, hang: bool) -> (Node, Arc<FarSync>) { side_with(tag, with_feed, hang, false).await }
@@ -31,6 +44,39 @@ async fn side_with(tag: &str, with_feed: bool, hang: bool, copy: bool) -> (Node,
     *slot.lock().unwrap() = Some(fs.clone());
     (n, fs)
 }
+#[cfg(unix)]
+#[tokio::test]
+async fn short_write_never_answers_queued_for_an_unsaved_message() {
+    use crate::store::short_write;
+    if !short_write::child() { return }
+    let (a, _) = side("queue-source", false, false).await;
+    let (b, sync) = side("queue-here", false, false).await;
+    let l = link(&a, &b, true).await;
+    let file = b.home.join("far-sends.json");
+    let out = Outbox::open(Some(file.clone()));
+    let router = Router::with_outbox(sync, false, out.clone());
+    router.working.store(true, Relaxed); // inspect the held list before delivery
+    let params = |id| json!({"thread":format!("{l}~t"),"msg":id,"text":"keep this"});
+    let ask = async |p: &Value| { router.hold(&b.hub, &json!(1), "turn.start", p).await.unwrap() };
+    assert_eq!(ask(&params("first")).await["ok"], true);
+    let before = std::fs::read(&file).unwrap();
+    let cap = short_write::limit(32);
+    let reply = ask(&params("later")).await;
+    drop(cap);
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(!reply["error"].as_str().unwrap().is_empty());
+    assert_eq!(out.items().len(), 1);
+    assert_eq!(ask(&params("later")).await["ok"], true);
+    assert_eq!(ask(&params("later")).await["ok"], true);
+    assert_eq!(Outbox::open(Some(file.clone())).items().len(), 2);
+    let cap = short_write::limit(32);
+    let removed = out.remove(&format!("{l}~t"), "first");
+    drop(cap);
+    assert!(removed.is_err());
+    assert_eq!(out.items(), Outbox::open(Some(file)).items());
+}
+
 async fn link(a: &Node, b: &Node, own: bool) -> String {
     know(a, b); know(b, a);
     let id = link_by_code(b, a).await; assert_eq!(live_ids(b), vec![id.clone()]);
@@ -251,6 +297,12 @@ impl crate::api::FarMcp for Srv {
     let th = format!("{l}~t");
     let call = |id: u64, text: &str, msg: &str| { let (rb, hub, th) = (rb.clone(), b.hub.clone(), th.clone()); let p = json!({"thread": th, "text": text, "msg": msg}); async move { rb.call(&hub, 1, &json!(id), "turn.start", &p).await } };
     let r = call(1, "one", "m1").await; assert_eq!((r[0]["ok"].as_bool(), r[0]["result"]["held"].as_bool()), (Some(true), Some(true)), "answered at once: {r:?}");
+    // with a picture it was answered "queued" too, and arrived without it: no client may lose one that way
+    for p in [json!({"thread": th, "text": "see", "msg": "m9", "attachments": [{"id": "a1", "name": "a.png"}]}), json!({"thread": th, "text": "see", "agentText": "see\n[image: /x/a.png]", "attachments": [{"id": "a1"}]})] {
+        let r = rb.call(&b.hub, 1, &json!(9), "turn.start", &p).await; assert_eq!((r[0]["ok"].as_bool(), r[0]["error"].as_str()), (Some(false), Some("Images go to threads on this machine only.")), "{r:?}");
+        let r = rb.ask(&b.hub, 1, &json!(9), "turn.start", &p).await.unwrap(); assert_eq!(r["ok"], false, "{r}");
+    }
+    assert_eq!(out.items().len(), 1, "nothing of it is held: {:?}", out.items());
     call(2, "two", "m2").await;
     // the phones' path (data/1 asks and waits): held the same way, answered at once
     let r = rb.ask(&b.hub, 1, &json!(3), "turn.start", &json!({"thread": th, "text": "three", "msg": "m3"})).await.expect("a thread elsewhere is the router's");
@@ -288,7 +340,7 @@ impl crate::api::FarMcp for Srv {
     let (b, fb) = side("rfm-b", false, false).await;
     let out = Outbox::open(None); let rb = Arc::new(Router::with_outbox(fb.clone(), false, out.clone()));
     let l = link(&a, &b, true).await; rb.work(&b.hub);
-    out.hold_m(&format!("{l}~t"), &l, "mcp.call", "fs1", json!({"tool":"thread_send","from":"t9","args":{"threadId":"t","text":"look again","_msg":"fs1"}}), farsend::now_ms());
+    out.hold_m(&format!("{l}~t"), &l, "mcp.call", "fs1", json!({"tool":"thread_send","from":"t9","args":{"threadId":"t","text":"look again","_msg":"fs1"}}), farsend::now_ms()).unwrap();
     for _ in 0..60 { if out.items().first().map_or(false, |h| h.state == "away") { break } tokio::time::sleep(std::time::Duration::from_millis(50)).await; }
     assert_eq!(out.rows(&format!("{l}~t"), farsend::now_ms())[0]["tag"], "Unsent"); assert!(mcp.0.lock().unwrap().is_empty());
     down.store(false, std::sync::atomic::Ordering::SeqCst); let back = std::time::Instant::now();
@@ -313,7 +365,7 @@ impl crate::api::FarMcp for Srv {
         let rec = Rec::new(ALL); a.hub.register_rpc(rec.clone());
         let (b, fb) = side(&format!("rfc-b-{copy}"), false, false).await;
         let l = link(&a, &b, true).await;
-        let out = Outbox::open(None); out.hold(&format!("{l}~t"), &l, json!({"thread":"t","text":"go on","msg":"fc1"}), farsend::now_ms());
+        let out = Outbox::open(None); out.hold(&format!("{l}~t"), &l, json!({"thread":"t","text":"go on","msg":"fc1"}), farsend::now_ms()).unwrap();
         let rb = Arc::new(Router::with_outbox(fb.clone(), copy, out.clone())); rb.work(&b.hub);
         for _ in 0..80 { if !copy && out.items().is_empty() { break } tokio::time::sleep(std::time::Duration::from_millis(50)).await }
         if copy { assert!(rec.seen().is_empty(), "a copy posts no held message: {:?}", rec.seen()); assert_eq!(out.items().len(), 1, "it stays held") }
@@ -559,6 +611,47 @@ impl RpcHandler for Slow {
     let g = bodies.lock().unwrap(); assert_eq!(g.len(), 2, "{g:?}");
     assert!(g[0]["n"].as_str().is_some_and(|n| !n.is_empty())); assert_eq!(g[0], g[1]);
 }
+/// The owner is killed after it made the thread and before its answer left, and is asked again once it is back: one thread, twenty times of twenty.
+#[tokio::test(flavor = "multi_thread")] async fn far_a_new_thread_is_made_once_though_its_owner_was_killed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (a, _fa) = side("once-a", true, false).await; let (b, _fb) = side("once-b", false, false).await; let l = link(&a, &b, true).await;
+    let dir = crate::plat::tmp::dir("rpc-made-once"); let root = dir.to_path_buf();
+    const SEED: &str = concat!(r#"{"$":"ProjectCreated","id":"p1","title":"p","root":"/work/p","at":1}"#, "\n", r#"{"$":"ThreadCreated","id":"t1","project":"p1","title":"One","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":2}"#, "\n");
+    // the owner of one request, started on what the log holds: its answer
+    async fn owner(home: &std::path::Path, log: &str, body: &Value) -> Value {
+        std::fs::create_dir_all(home).unwrap(); std::fs::write(home.join("events.jsonl"), log).unwrap(); std::fs::write(home.join("token"), "tok").unwrap();
+        let h = Hub::start(crate::hub::Cfg { home: home.into(), version: "1".into(), commit: "c".into(), listen: "x".into(), os: "linux".into(), arch: "x64".into() }, Arc::new(crate::presenter::Canned { reply: json!({}) })).await.unwrap();
+        crate::commands::start(h.clone()); let (mut c, _) = h.connect(true); h.request(&mut c, body).await.remove(0)
+    }
+    let door = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(); let at = format!("http://127.0.0.1:{}", door.local_addr().unwrap().port()); let homes = root.clone();
+    tokio::spawn(async move { loop {
+        let Ok((mut s, _)) = door.accept().await else { return }; let homes = homes.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![]; let mut chunk = [0u8; 4096];
+            let v = loop {
+                if let Some(v) = buf.windows(4).position(|w| w == b"\r\n\r\n").and_then(|i| serde_json::from_slice::<Value>(&buf[i + 4..]).ok()) { break v }
+                match s.read(&mut chunk).await { Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]), _ => return }
+            };
+            if v["m"] != "thread.create" { return }
+            let (first, second) = (homes.join(format!("{}-1", v["p"]["title"].as_str().unwrap())), homes.join(format!("{}-2", v["p"]["title"].as_str().unwrap())));
+            if !first.exists() { assert_eq!(owner(&first, SEED, &v).await["ok"], true); return } // (made, and it dies: no answer)
+            let r = owner(&second, &std::fs::read_to_string(first.join("events.jsonl")).unwrap(), &v).await.to_string();
+            let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{r}", r.len()).as_bytes()).await;
+        });
+    } });
+    let name = b.p.table.with(|p| p.peer(&l).unwrap().name.clone());
+    b.p.routes.machines(json!({"self":{"name":"b","url":url(&b),"domain":""},"peers":[{"name":name,"url":at,"version":"1","named":true}]}), vec![]);
+    b.hub.commit(&json!({"$":"PeerSet","id":l,"name":name,"url":at,"revoked":false,"at":9})).await.unwrap(); settle().await;
+    let (b, l, root) = (&b, &l, &root);
+    let made = futures_util::future::join_all((0..20u64).map(|i| async move {
+        let mut p = json!({"project": format!("{l}~p1"), "title": format!("N{i}"), "env": "local"}); if i % 2 == 1 { p["parent"] = json!(format!("{l}~t1")) }
+        let r = ask(b, 100 + i, "thread.create", p).await; assert_eq!(r["ok"], true, "{r}");
+        let log = std::fs::read_to_string(root.join(format!("N{i}-2/events.jsonl"))).unwrap();
+        let ids: Vec<String> = log.lines().filter_map(|x| serde_json::from_str::<Value>(x).ok()).filter(|e| e["$"] == "ThreadCreated" && e["id"] != "t1").map(|e| format!("{l}~{}", e["id"].as_str().unwrap())).collect();
+        assert!(ids.contains(&r["thread"].as_str().unwrap().to_string()), "the answer names it: {r} {ids:?}"); ids.len()
+    })).await;
+    assert_eq!(made, vec![1; 20], "threads made for each request");
+}
 /// The asker `b` with a socket to the owner through a line that can go silent (`dead`): what is written into it stays there, also that one end hung up,
 /// and comes when the line is good again. The owner's address for plain HTTP stays good; it takes sockets at `owner`.
 struct Line { a: Node, b: Node, fb: Arc<FarSync>, l: String, slow: Arc<Slow>, dead: Arc<std::sync::atomic::AtomicBool>, owner: String }
@@ -699,6 +792,37 @@ async fn a_terminal_over_a_hole(tag: &str, fate: Fate) {
 /// On main the program was ended with the socket, also when a new one stood half a second later.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)] async fn far_a_kept_terminal_lives_through_a_cut() { a_terminal_over_a_hole("dc", Fate::Cut).await }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)] async fn far_a_kept_terminal_that_is_over_is_said_to_be_closed() { a_terminal_over_a_hole("de", Fate::Over).await }
+/// A phone and the web page send each key as a request of its own. On main each got a task of its own as well, and a quick "echo" was typed there as "ecoh".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)] async fn far_keys_from_a_phone_or_the_web_are_typed_in_the_order_they_came() {
+    use futures_util::{SinkExt, StreamExt}; use tokio_tungstenite::tungstenite::Message;
+    let Line { a, b, l, dead, .. } = through_a_line("do2", true).await; crate::term::start(a.hub.clone());
+    let (near, far) = tokio::io::duplex(1 << 20);
+    let (h, token) = (b.hub.clone(), std::fs::read_to_string(b.home.join("token")).unwrap().trim().to_string());
+    tokio::spawn(async move { crate::data::socket_with(h, far, true, crate::data::Principal::Native(token), "x".into()).await });
+    let (mut tx, mut rx) = tokio_tungstenite::client_async("ws://x/ws?data=1&enc=json", near).await.unwrap().0.split();
+    let got: Arc<Mutex<Vec<Value>>> = Default::default(); let keep = got.clone();
+    tokio::spawn(async move { while let Some(Ok(m)) = rx.next().await { if let Message::Text(t) = m { keep.lock().unwrap().push(serde_json::from_str(&t).unwrap()) } } });
+    let mut say = async |id: u64, m: &str, p: Value| tx.send(Message::Text(json!({"id": id, "m": m, "p": p}).to_string().into())).await.unwrap();
+    let reply = async |id: u64| { for _ in 0..800 {
+        if let Some(v) = got.lock().unwrap().iter().find(|v| v["t"] == "reply" && v["id"] == json!(id)) { return v.clone() }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await
+    } panic!("no answer to {id}") };
+    let shows = async |what: &str| { use base64::Engine; for _ in 0..400 {
+        let text: Vec<u8> = got.lock().unwrap().iter().filter(|v| v["k"] == "term").flat_map(|v| base64::engine::general_purpose::STANDARD.decode(v["b"].as_str().unwrap_or("")).unwrap()).collect();
+        if String::from_utf8_lossy(&text).contains(what) { return true } tokio::time::sleep(std::time::Duration::from_millis(25)).await
+    } false };
+    say(1, "machine.term.new", json!({"on": l, "cols": 200, "rows": 24})).await; let r = reply(1).await;
+    let key = r["result"]["key"].as_str().unwrap_or_else(|| panic!("{r}")).to_string();
+    say(2, "term.watch", json!({"key": key})).await; let r = reply(2).await; assert_eq!(r["ok"], true, "{r}");
+    say(3, "term.write", json!({"key": key, "text": format!("{COUNTS}\n")})).await; assert!(shows("ready").await);
+    // the answers to the first keys come late: the line is silent for a moment
+    let line: String = ('a'..='z').cycle().take(120).collect(); dead.store(true, Relaxed);
+    for (i, c) in line.chars().chain(['\n']).enumerate() { say(10 + i as u64, "term.write", json!({"key": key, "text": c.to_string()})).await }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await; dead.store(false, Relaxed);
+    for i in 0..=line.len() as u64 { let r = reply(10 + i).await; assert_eq!((r["ok"].clone(), r["result"]["sent"].clone()), (json!(true), json!(1)), "{r}"); }
+    assert!(shows(&format!("got 1 {line}")).await, "each letter in its place");
+    say(4, "term.stop", json!({"key": key})).await; reply(4).await;
+}
 /// A phone goes to the background and comes back at once on a new connection: on main its program on the other machine had ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)] async fn far_a_kept_terminal_waits_for_a_phone_that_was_in_the_background() {
     let Line { a, b, l, .. } = through_a_line("dk", true).await; crate::term::start(a.hub.clone());
@@ -748,4 +872,98 @@ async fn a_terminal_over_a_hole(tag: &str, fate: Fate) {
         assert_eq!(r["ok"], true, "must run locally instead of far refusal: {r}");
     }
     assert_eq!(rec.seen().len(), 2, "both tilde-path requests reached local handler");
+}
+
+#[tokio::test]
+async fn viewer_pull_stops_after_five_bad_replies_in_a_row() {
+    use std::time::{Duration, Instant};
+    let calls = Arc::new(AtomicU64::new(0));
+    let seen = calls.clone();
+    let extra: Extra = Arc::new(move |_, req| {
+        let seen = seen.clone();
+        Box::pin(async move {
+            if req.route() != "/far/rpc" || !String::from_utf8_lossy(&req.body).contains("viewer.pull") { return None }
+            let body = match seen.fetch_add(1, Relaxed) {
+                0 | 2 | 5 => "<html>Sign in</html>",
+                1 => r#"{"frames":[],"gone":false}"#, // a real empty reply resets the count
+                3 | 6 => "{}",
+                4 => r#"{"frames":false}"#,
+                _ => r#"{"frames":[],"gone":true}"#, // bound the old loop too
+            };
+            Some(HttpReply::text("200 OK", body))
+        })
+    });
+    let a = node_extra("pull-bad", false, false, Some(extra)).await;
+    let (b, sync) = side("pull-here", false, false).await;
+    let id = link(&a, &b, true).await;
+    let client = b.hub.fresh_client();
+    let _out = b.hub.attach(client);
+    let router = Router::with_copy(sync.clone(), false);
+    router.watching.lock().unwrap().insert(client, (id.clone(), "root".into()));
+    router.pulling.lock().unwrap().insert(client);
+    tokio::time::pause(); // advance the retry sleeps without waiting ten real seconds
+    let start = Instant::now();
+    pull_loop(sync, b.hub.clone(), router.watching.clone(), router.pulling.clone(), client, id);
+    while router.pulling.lock().unwrap().contains(&client) {
+        assert!(start.elapsed() < Duration::from_secs(30), "viewer still polling");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    assert_eq!(calls.load(Relaxed), 7, "one failure, one valid reply, then five failures");
+}
+// ---- a hub that still starts (net/startgate.rs) ----
+/// The machine is linked before its agents and bots are there. A message, a list nobody answers yet and a request about the uberbot's home that come then
+/// run once, when the start is over; while it goes on they are told "not ready", which leaves nothing behind and which the sender's outbox tries again.
+/// What a part that is there already answers, and a thread's move, do not wait.
+#[tokio::test] async fn a_machine_that_still_starts_does_what_it_is_asked_when_its_start_is_over() {
+    let (early, rec) = (Rec::new(&["thread.rename"]), Rec::new(&["turn.start", "fs.list"]));
+    let (a, fa) = side("gate-owner", true, false).await; a.hub.register_rpc(early.clone());
+    let (b, _) = side("gate-asks", false, false).await; let l = link(&b, &a, true).await;
+    let turn = |msg: &str| json!({"n": format!("n-{msg}"), "id": 0, "m": "turn.start", "p": {"thread": "t", "msg": msg, "text": "hello"}}).to_string();
+    let send = async |body: String| serve_authenticated(false, &fa, &a.hub, &l, body.as_bytes()).await;
+    let home = json!({"n": "h1", "id": 0, "m": "home.state", "p": {}}).to_string(); let ping = json!({"n": "h2", "id": 0, "m": "home.ping", "p": {}}).to_string();
+    let start = a.hub.start_gate.close();
+    let read = json!({"n": "r1", "id": 0, "m": "fs.list", "p": {"thread": "t"}}).to_string();
+    let rename = json!({"n": "r2", "id": 0, "m": "thread.rename", "p": {"thread": "t", "id": "t", "title": "x"}}).to_string();
+    let mv = json!({"n": "r3", "id": 0, "m": "home.thread_pull", "p": {}}).to_string();
+    let n0 = a.hub.store.len(); let t0 = std::time::Instant::now();
+    assert_eq!((send(rename).await.status, early.seen().len()), ("200 OK", 1), "a part that is there answers");
+    assert_eq!((send(ping).await.status, send(mv).await.status), ("200 OK", "200 OK"), "and whether it is there, and a move");
+    assert!(t0.elapsed() < std::time::Duration::from_secs(8), "none of them waited");
+    let (t, h, l1) = tokio::join!(send(turn("m1")), send(home.clone()), send(read.clone()));
+    assert!([&t, &h, &l1].iter().all(|r| is_not_ready(r)), "{} {} {}", t.status, h.status, l1.status); assert!(unavailable(503) && a.hub.store.len() == n0, "nothing was kept of the message");
+    // the same request again, under the same number, while the start comes to its end
+    let (t, h, l1, _) = tokio::join!(send(turn("m1")), send(home), send(read), async { tokio::time::sleep(std::time::Duration::from_millis(300)).await; a.hub.register_rpc(rec.clone()); assert_eq!(rec.seen().len(), 0); drop(start) });
+    assert_eq!((t.status, h.status, l1.status), ("200 OK", "200 OK", "200 OK")); assert_eq!(rec.seen().iter().filter(|(m, _)| m == "turn.start").count(), 1, "once");
+    assert_eq!(send(turn("m1")).await.status, "200 OK"); assert_eq!(rec.seen().iter().filter(|(m, _)| m == "turn.start").count(), 1, "and never twice");
+}
+
+/// A hub that ends has closed its agents. A person's message from another machine is then "not ready" and stays with its sender, whether it comes after that
+/// or was under way; only that case changes: a thread that is busy or full says so as before, and so does an ending hub of anything that is no message.
+#[tokio::test] async fn a_machine_that_ends_leaves_a_message_with_its_sender() {
+    struct Says(Mutex<&'static str>, std::sync::atomic::AtomicUsize);
+    impl RpcHandler for Says {
+        fn methods(&self) -> &'static [&'static str] { &["turn.start", "thread.rename"] }
+        fn call<'a>(&'a self, h: &'a Arc<Hub>, _w: &'a Caller, id: &'a Value, _m: &'a str, _p: &'a Value) -> Fut<'a, Vec<Value>> { Box::pin(async move {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst); let e = *self.0.lock().unwrap(); if e == "ends" { h.start_gate.end(); return vec![json!({"t":"reply","id":id,"ok":false,"error":crate::agents::UNSURE})] }
+            vec![json!({"t":"reply","id":id,"ok":false,"error":e})] }) }
+    }
+    let says = Arc::new(Says(Mutex::new(""), Default::default())); let ran = || says.1.load(std::sync::atomic::Ordering::SeqCst);
+    let (a, fa) = side("end-owner", true, false).await; a.hub.register_rpc(says.clone());
+    let (b, _) = side("end-asks", false, false).await; let l = link(&b, &a, true).await;
+    let send = async |n: &str, m: &str| serve_authenticated(false, &fa, &a.hub, &l, json!({"n": n, "id": 0, "m": m, "p": {"thread": "t", "id": "t", "title": "x", "msg": n, "text": "hello"}}).to_string().as_bytes()).await;
+    let held = || farsend::Held { msg: "m".into(), thread: "t".into(), link: l.clone(), p: json!({}), since: 0, next: 0, tries: 0, state: String::new(), why: String::new(), fail_code: String::new(), m: "turn.start".into() };
+    let after = |r: &HttpReply| farsend::outcome(&held(), r.status[..3].parse().unwrap(), &String::from_utf8_lossy(&r.body), 1000).unwrap();
+    // it goes on: every refusal is the owner's answer, as before
+    for (n, why) in [("b1", crate::agents::NO_ACTOR), ("b2", crate::agents::UNSURE), ("b3", "too many messages are waiting for this thread")] {
+        *says.0.lock().unwrap() = why; let r = send(n, "turn.start").await; let h = after(&r);
+        assert_eq!((r.status, h.state.as_str(), h.why.as_str()), ("200 OK", "refused", why));
+    }
+    // it ends while the message is with its agent
+    *says.0.lock().unwrap() = "ends"; let r = send("e1", "turn.start").await; assert!(is_not_ready(&r), "{}", r.status);
+    let h = after(&r); assert_eq!((h.state.as_str(), h.next), ("away", 1000 + farsend::backoff_ms(1)), "the sender keeps it and tries again");
+    // and what comes after that: no agent is asked
+    *says.0.lock().unwrap() = crate::agents::NO_ACTOR; let n = ran();
+    for n in ["e2", "e1"] { assert!(is_not_ready(&send(n, "turn.start").await), "{n}"); }
+    assert_eq!(ran(), n);
+    assert_eq!(send("e4", "thread.rename").await.status, "200 OK", "anything else is answered as before");
 }

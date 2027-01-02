@@ -24,7 +24,7 @@ async fn hub(name: &str) -> crate::hub::TestHub {
 }
 /// the request, then the log lines it appended (the `at` stamp blanked) and the reply
 async fn ask(h: &Arc<Hub>, m: &str, p: Value) -> (Vec<Value>, Value) {
-    let n0 = h.store.len(); let (mut c, _) = h.connect(true);
+    let n0 = h.store.len(); let (mut c, _) = h.connect(true); ASKED.with(|a| *a.borrow_mut() = Some(h.clone()));
     let out = h.request(&mut c, &json!({"id":7,"m":m,"p":p})).await;
     let ev = h.store.range(n0, h.store.len()).unwrap().iter().map(|l| { let mut v: Value = serde_json::from_str(l).unwrap(); if v.get("at").is_some() { v["at"] = json!(0) } v })
         .collect();
@@ -45,6 +45,9 @@ fn ok() -> Value { json!({"t":"reply","id":7,"ok":true}) }
         json!({"$":"PendingChanged","thread":"t1","count":1,"at":0})], "Pend.fix: the plan ask stays open");
     let (e, _) = ask(&h, "thread.delete", json!({"thread":"t2"})).await;
     assert_eq!(e, vec![json!({"$":"ThreadDeleted","id":"t2","at":0}), json!({"$":"WorkSet","thread":"t2","kind":"watch","rows":"","at":0})]);
+    // a command still at work keeps its row: the agents module ends it, and a hub that ends before that finds it by the row
+    mk(&h, "t9").await; h.commit(&json!({"$":"WorkSet","thread":"t9","kind":"watch","rows":"w1\twatching","at":1})).await.unwrap();
+    let (e, _) = ask(&h, "thread.delete", json!({"thread":"t9"})).await; assert_eq!(e, vec![json!({"$":"ThreadDeleted","id":"t9","at":0})]);
 }
 // Hub.thread_parent: same project, alive, no cycle
 #[tokio::test] async fn reparent_checks_the_ancestry() {
@@ -69,6 +72,11 @@ fn ok() -> Value { json!({"t":"reply","id":7,"ok":true}) }
     let key = "0123456789abcdef0123456789abcdef";
     let (_, r) = ask(&h, "thread.create", json!({"project":"p1","creationKey":key})).await; assert_eq!(r["thread"], format!("improvement-{key}"));
     let (e, r) = ask(&h, "thread.create", json!({"project":"p1","creationKey":key})).await; assert!(e.is_empty()); assert_eq!(r["thread"], format!("improvement-{key}"));
+    // a subthread asked for twice by its name (a linked machine's second try) is one; without a name (an older machine's) each is its own
+    let p = json!({"project":"p1","parent":"t1","clientKey":key}); let (e, r) = ask(&h, "thread.create", p.clone()).await;
+    assert!(e[0]["id"] == format!("tp-{key}") && e.iter().any(|v| v["$"] == "ThreadParentSet" && v["parent"] == "t1"), "{e:?}");
+    let (e, again) = ask(&h, "thread.create", p).await; assert!(e.is_empty()); assert_eq!((&again["thread"], &again["again"]), (&r["thread"], &json!(true)));
+    let (e, r) = ask(&h, "thread.create", json!({"project":"p1","parent":"ghost","clientKey":"f".repeat(32)})).await; assert!(e.is_empty()); assert_eq!(r["ok"], false);
     let (_, r) = ask(&h, "thread.create", json!({"project":"p1","creationKey":"short"})).await; assert_eq!(r["error"], "Choose an existing project and retry this request.");
 }
 
@@ -199,10 +207,22 @@ impl super::seam::Seam for Rec {
     fn interrupt<'a>(&'a self, th: &'a str) -> crate::api::Fut<'a, ()> { Box::pin(async move {
         self.0.lock().unwrap().push(("interrupt", th.into(), String::new()));
         let hub = interrupt_hubs().lock().unwrap().get(th).cloned(); if let Some(h) = hub { let _ = h.commit(&json!({"$":"TurnChanged","thread":th,"state":"interrupted","at":10})).await; } }) }
-    fn start_queued<'a>(&'a self, th: &'a str, text: &'a str) -> crate::api::Fut<'a, ()> { Box::pin(async move { self.0.lock().unwrap().push(("start_queued", th.into(), text.into())) }) }
-    fn steer<'a>(&'a self, th: &'a str, text: &'a str) -> crate::api::Fut<'a, ()> { Box::pin(async move { self.0.lock().unwrap().push(("steer", th.into(), text.into())) }) }
-    fn start_one<'a>(&'a self, th: &'a str, text: &'a str) -> crate::api::Fut<'a, ()> { Box::pin(async move { self.0.lock().unwrap().push(("start_one", th.into(), text.into())) }) }
+    fn start_queued<'a>(&'a self, th: &'a str, text: &'a str) -> crate::api::Fut<'a, Result<(), String>> { Box::pin(async move { self.0.lock().unwrap().push(("start_queued", th.into(), text.into())); refusal(th) }) }
+    fn steer<'a>(&'a self, th: &'a str, text: &'a str, with: Vec<Value>) -> crate::api::Fut<'a, Result<(), String>> { self.one("steer", th, text, with) }
+    fn start_one<'a>(&'a self, th: &'a str, text: &'a str, with: Vec<Value>) -> crate::api::Fut<'a, Result<(), String>> { self.one("start_one", th, text, with) }
 }
+impl Rec {
+    // agents' contract: `with` is logged when the agent takes the words, so not when it refuses; when it stops, nobody knows
+    fn one<'a>(&'a self, call: &'static str, th: &'a str, text: &'a str, with: Vec<Value>) -> crate::api::Fut<'a, Result<(), String>> {
+        let h = ASKED.with(|a| a.borrow().clone());
+        Box::pin(async move { self.0.lock().unwrap().push((call, th.into(), text.into())); let r = refusal(th);
+            if r.as_ref().map_or_else(|e| e == crate::agents::UNSURE, |_| true) { h.unwrap().commit_many(&with).await.unwrap(); } r }) }
+}
+thread_local! { /** the hub of this test's last `ask` */ static ASKED: std::cell::RefCell<Option<Arc<Hub>>> = const { std::cell::RefCell::new(None) }; }
+/// What the agent says to words for this thread, when it does not take them.
+fn refusals() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> { static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = std::sync::OnceLock::new(); M.get_or_init(Default::default) }
+fn refusal(th: &str) -> Result<(), String> { refusals().lock().unwrap().get(th).cloned().map_or(Ok(()), Err) }
+fn refuse(th: &str, why: &str) { refusals().lock().unwrap().insert(th.into(), why.into()); }
 fn interrupt_hubs() -> &'static std::sync::Mutex<std::collections::HashMap<String, Arc<Hub>>> { static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Arc<Hub>>>> = std::sync::OnceLock::new(); M.get_or_init(Default::default) }
 fn rec() -> &'static Arc<Rec> { static R: std::sync::OnceLock<Arc<Rec>> = std::sync::OnceLock::new(); R.get_or_init(|| { let r = Arc::new(Rec(Default::default())); super::seam::inject(Some(r.clone())); r }) }
 fn calls(th: &str) -> Vec<(&'static str, String)> { rec().0.lock().unwrap().iter().filter(|c| c.1 == th).map(|c| (c.0, c.2.clone())).collect() }
@@ -224,6 +244,24 @@ async fn settled(h: &Arc<Hub>, n0: usize, want: usize) -> Vec<Value> {
     assert_eq!(ev[0]["$"], "ActivityLogged"); assert_eq!(ev[0]["summary"], "working in the project folder: not a git repository"); assert_eq!(ev[0]["kind"], "git"); assert_eq!(ev[0]["tone"], "info");
     assert_eq!(ev[1]["$"], "WorktreeSkipped"); assert_eq!(ev[1]["id"], "tc");
     assert!(!repo.join(".backplane").exists(), "no worktree was made"); assert!(!repo.join(".git/info/exclude").to_str().map_or(false, |p| std::fs::read_to_string(p).unwrap_or_default().contains(".backplane")));
+}
+// A project removed while a thread's worktree is still being made: the worktree is recorded, the waiting message stays where it is. The end of the making is
+// held by the fold it reads (a slow checkout would need a filter, and the hub runs none of a repository's own)
+#[tokio::test] async fn a_worktree_that_is_ready_after_its_project_was_removed_starts_nothing() {
+    for removed in [false, true] {
+        let h = hub(&format!("wtgone{removed}")).await; let repo = git_repo("wtgone-repo"); let th = format!("tg{removed}");
+        h.commit(&json!({"$":"ProjectCreated","id":"pr","title":"r","root":repo.to_str().unwrap(),"at":9})).await.unwrap();
+        h.commit(&json!({"$":"ThreadCreated","id":th,"project":"pr","title":"x","env":"worktree","branch":"","worktree":"","provider":"claude","model":"","at":9})).await.unwrap();
+        h.commit(&json!({"$":"TurnQueued","thread":th,"msg":"m1","text":"the first message","at":9})).await.unwrap(); rec();
+        let fold = Arc::new(tokio::sync::Mutex::new(super::fold::Fold::default())); let n0 = h.store.len(); let held = fold.clone().lock_owned().await;
+        super::worktree::spawn_with(false, h.clone(), fold, th.clone(), repo.to_str().unwrap().into(), "auto".into(), String::new(), "claude".into(), String::new(), Default::default());
+        let made = || std::fs::read_dir(repo.join(".backplane/worktrees")).into_iter().flatten().flatten().any(|e| e.path().join("f").exists());
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60); while !made() { assert!(std::time::Instant::now() < end, "the worktree is made"); tokio::time::sleep(std::time::Duration::from_millis(20)).await }
+        if removed { h.commit(&json!({"$":"ProjectRemoved","id":"pr","at":10})).await.unwrap(); }
+        drop(held); let ev = settled(&h, n0, 2 + removed as usize).await; assert!(ev.iter().any(|e| e["$"] == "WorktreeSet"), "{ev:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(calls(&th), if removed { vec![] } else { vec![("start_queued", "the first message".to_string())] }, "removed {removed}");
+    }
 }
 // Hub.job.ready: the report lands, the waiting messages start through the agents seam, and a stale report (another provider now) does not start them
 #[tokio::test] async fn a_made_worktree_is_recorded_and_the_waiting_messages_start() {
@@ -249,6 +287,46 @@ async fn settled(h: &Arc<Hub>, n0: usize, want: usize) -> Vec<Value> {
 
 async fn mk(h: &Arc<Hub>, th: &str) { h.commit(&json!({"$":"ThreadCreated","id":th,"project":"p1","title":"x","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":9})).await.unwrap(); }
 async fn queue(h: &Arc<Hub>, th: &str, msg: &str, text: &str) { h.commit(&json!({"$":"TurnQueued","thread":th,"msg":msg,"text":text,"at":9})).await.unwrap(); }
+/// Remove, Edit (which removes it), a move and Steer of a message that is not in the queue any more: refused in the same words, and nothing is logged.
+#[tokio::test] async fn a_message_that_left_the_queue_is_not_removed_moved_or_sent_again() {
+    let h = hub("notwaiting").await; let no = json!({"t":"reply","id":7,"ok":false,"error":"That message is no longer waiting in the queue."});
+    let (e, r) = ask(&h, "queue.edit", json!({"thread":"t1","msg":"q2","text":"other"})).await; assert_eq!((e.len(), r), (1, ok()));
+    let (e, r) = ask(&h, "queue.move", json!({"thread":"t1","msg":"q2","to":0})).await; assert_eq!((e.len(), r), (1, ok()));
+    let (e, r) = ask(&h, "queue.remove", json!({"thread":"t1","msg":"q2"})).await; assert_eq!((e, r), (vec![json!({"$":"QueueRemoved","thread":"t1","msg":"q2","at":0})], ok()));
+    h.commit(&json!({"$":"QueueTaken","thread":"t1","at":9})).await.unwrap(); // the turn that took what was left
+    for m in ["q1", "q2"] { for (what, p) in [("queue.remove", json!({"thread":"t1","msg":m})), ("queue.edit", json!({"thread":"t1","msg":m,"text":"x"})), ("queue.move", json!({"thread":"t1","msg":m,"to":0})), ("queue.steer", json!({"thread":"t1","msg":m}))] {
+        assert_eq!(ask(&h, what, p).await, (vec![], no.clone()), "{what} {m}");
+    } }
+}
+/// A message sent from the queue that the agent does not take: the answer is the agent's reason and the message waits again, same id, same place. When the agent
+/// stopped with it in its hands nobody knows: the answer says so and nothing is put back. Resume the same way, with the hold it cleared.
+#[tokio::test] async fn what_the_agent_does_not_take_from_the_queue_waits_there_again() {
+    let h = hub("refused").await; let rows = |th: &str| { let mut f = super::fold::Fold::default(); f.sync(&h.store).unwrap(); (f.queue(th).to_vec(), f.setting(&format!("thread.config.hold.{th}")).to_string()) };
+    let three = |a: &str, b: &str, c: &str| [a, b, c].map(|m| (m.to_string(), format!("text {m}"))).to_vec();
+    for (th, running, msg, call) in [("rf1", false, "b", "start_one"), ("rf2", true, "a", "steer"), ("rf3", false, "c", "start_one")] {
+        mk(&h, th).await; for m in ["a", "b", "c"] { queue(&h, th, m, &format!("text {m}")).await }
+        if running { h.commit(&json!({"$":"TurnChanged","thread":th,"state":"running","at":9})).await.unwrap(); }
+        refuse(th, "the thread's turn is running");
+        let (e, r) = ask(&h, "queue.steer", json!({"thread":th,"msg":msg})).await;
+        assert_eq!(r, json!({"t":"reply","id":7,"ok":false,"error":"the thread's turn is running"}), "{th}");
+        assert_eq!(rows(th).0, three("a", "b", "c"), "{th}: {e:?}"); assert_eq!(calls(th), vec![(call, format!("text {msg}"))], "asked once");
+        assert!(e.is_empty(), "it never left the queue: {e:?}");
+        // the agent takes it now: gone from the queue, given once more and no more
+        refusals().lock().unwrap().remove(th); let (_, r) = ask(&h, "queue.steer", json!({"thread":th,"msg":msg})).await; assert_eq!(r, ok());
+        assert_eq!(calls(th).len(), 2); assert!(!rows(th).0.iter().any(|x| x.0 == msg));
+    }
+    // nobody knows whether it has it: not put back, and said
+    mk(&h, "rf4").await; queue(&h, "rf4", "a", "text a").await; refuse("rf4", crate::agents::UNSURE);
+    let (e, r) = ask(&h, "queue.steer", json!({"thread":"rf4","msg":"a"})).await; assert_eq!((r["ok"].as_bool(), e.len()), (Some(false), 1), "{e:?}");
+    assert!(r["error"].as_str().unwrap().contains("may or may not have it"), "{r}"); assert!(rows("rf4").0.is_empty());
+    // Resume: the queue was never touched, and the hold is there again; not when nobody knows, and none is made where none was
+    for (th, held, why, after) in [("rf5", true, "too many requests are waiting for this thread", "on"), ("rf6", true, crate::agents::UNSURE, ""), ("rf7", false, "too many requests are waiting for this thread", "")] {
+        mk(&h, th).await; for m in ["a", "b", "c"] { queue(&h, th, m, &format!("text {m}")).await }
+        if held { h.commit(&json!({"$":"SettingSet","key":format!("thread.config.hold.{th}"),"value":"on","at":9})).await.unwrap(); } refuse(th, why);
+        let (e, r) = ask(&h, "queue.resume", json!({"thread":th})).await; assert_eq!(r["ok"], false, "{r}"); assert_eq!(rows(th), (three("a", "b", "c"), after.to_string()), "{th}: {e:?}");
+        if why == crate::agents::UNSURE { assert!(r["error"].as_str().unwrap().contains("may or may not have them"), "{r}") } else { assert_eq!(r["error"], why) }
+    }
+}
 // Retire.archive / Switch.go: AgentStop every time (an idle process too), a running turn interrupted first
 #[tokio::test] async fn archive_delete_and_a_provider_switch_stop_the_agent_process() {
     let h = hub("stops").await;
@@ -447,7 +525,7 @@ async fn ask_on(h: &Arc<Hub>, c: &mut crate::hub::Conn, m: &str, p: Value) -> (V
 async fn onboarding_star_selects_the_login_for_new_threads_and_rejects_stale_picks() {
     use crate::settings::{accounts, accounts_hub, set};
     let h = hub("onboard-star").await;
-    h.register_rpc(Arc::new(set::SettingSet { agents: None }));
+    h.register_rpc(Arc::new(set::SettingSet));
     h.register_rpc(Arc::new(accounts::AccountsDefault));
     let (mut c, _) = h.connect(true);
     let inventory = json!({"profiles":[
@@ -470,4 +548,140 @@ async fn onboarding_star_selects_the_login_for_new_threads_and_rejects_stale_pic
     assert_eq!(events[0]["provider"], "codex");
     assert_eq!(events[1]["key"], accounts::binding_key(reply["thread"].as_str().unwrap(), "codex"));
     assert_eq!(events[1]["value"], accounts::binding_show("work", 3));
+}
+
+/// Agents of which one does not stop until it is let go.
+struct Slow { asked: tokio::sync::Notify, go: tokio::sync::Notify }
+impl super::seam::Seam for Slow {
+    fn stop<'a>(&'a self, _: &'a str) -> crate::api::Fut<'a, ()> { Box::pin(async move { self.asked.notify_one(); self.go.notified().await }) }
+    fn interrupt<'a>(&'a self, _: &'a str) -> crate::api::Fut<'a, ()> { Box::pin(async {}) }
+    fn start_queued<'a>(&'a self, _: &'a str, _: &'a str) -> crate::api::Fut<'a, Result<(), String>> { Box::pin(async { Ok(()) }) }
+    fn steer<'a>(&'a self, _: &'a str, _: &'a str, _: Vec<Value>) -> crate::api::Fut<'a, Result<(), String>> { Box::pin(async { Ok(()) }) }
+    fn start_one<'a>(&'a self, _: &'a str, _: &'a str, _: Vec<Value>) -> crate::api::Fut<'a, Result<(), String>> { Box::pin(async { Ok(()) }) }
+}
+#[tokio::test] async fn an_agent_slow_to_stop_holds_up_its_own_thread_only() {
+    use crate::api::{Caller, RpcHandler}; const LONG: std::time::Duration = std::time::Duration::from_secs(20);
+    let h = hub("slowstop").await; for p in ["p2", "p3"] { h.commit(&json!({"$":"ProjectCreated","id":p,"title":p,"root":format!("/work/{p}"),"at":6})).await.unwrap(); }
+    h.commit(&json!({"$":"ThreadCreated","id":"c1","project":"chats","title":"x","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":6})).await.unwrap();
+    let slow = Arc::new(Slow { asked: Default::default(), go: Default::default() });
+    let c = Arc::new(super::Commands { fold: Arc::new(tokio::sync::Mutex::new(Default::default())), seam: Some(slow.clone()), turns: Default::default(), giving: Default::default() });
+    let run = |m: &'static str, p: Value| { let (c, hub) = (c.clone(), h.hub.clone()); tokio::spawn(async move { c.call(&hub, &Caller { gen: String::new(), client: 0 }, &json!(1), m, &p).await[0].clone() }) };
+    // its project goes while the agent stops: the move sees it
+    let first = run("thread.move_project", json!({"thread":"c1","project":"p2"})); slow.asked.notified().await;
+    let r = tokio::time::timeout(LONG, run("project.remove", json!({"project":"p2"}))).await.expect("another command does not wait").unwrap(); assert_eq!(r["ok"], true, "{r}");
+    slow.go.notify_one(); let r = first.await.unwrap(); assert_eq!(r["ok"], false, "{r}");
+    // a thread is made meanwhile, and the same thread's own request comes after
+    let first = run("thread.move_project", json!({"thread":"c1","project":"p3"})); slow.asked.notified().await;
+    let own = run("thread.rename", json!({"thread":"c1","title":"Later"}));
+    for t in ["a", "b"] { let r = tokio::time::timeout(LONG, run("thread.create", json!({"project":"p1","title":t}))).await.expect("nor does this one").unwrap(); assert_eq!(r["ok"], true, "{r}") }
+    assert!(!own.is_finished()); slow.go.notify_one(); assert_eq!(first.await.unwrap()["ok"], true); assert_eq!(own.await.unwrap()["ok"], true);
+    let log: Vec<Value> = h.store.range(0, h.store.len()).unwrap().iter().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let at = |f: &dyn Fn(&Value) -> bool| log.iter().position(|v| f(v)).unwrap();
+    let moved = at(&|v| v["summary"] == "Moved to p3"); assert!(moved < at(&|v| v["$"] == "ThreadRenamed" && v["title"] == "Later"), "the thread's own requests keep their order");
+    // each request its own numbers: the move's is past those given while it waited
+    let n = |s: &Value| s.as_str().unwrap().rsplit('-').next().unwrap().parse::<u64>().unwrap(); let made: Vec<u64> = log.iter().filter(|v| v["$"] == "ThreadCreated" && ["a", "b"].contains(&v["title"].as_str().unwrap())).map(|v| n(&v["id"])).collect();
+    assert_eq!(made.len(), 2); assert!(made.iter().all(|m| n(&log[moved]["act"]) > *m), "{made:?} {}", log[moved]);
+}
+
+/// To-dos added within one second are told apart: a move or a delete is of one of them.
+#[tokio::test] async fn todos_added_in_one_second_have_ids_of_their_own() {
+    let h = hub("todoids").await; let mut ids = std::collections::HashSet::new();
+    for i in 0..6 { let (e, r) = ask(&h, "todos.edit", json!({"thread":"t1","op":"add","text":format!("item {i}")})).await; assert_eq!(r, ok());
+        let d: Value = serde_json::from_str(e[0]["data"].as_str().unwrap()).unwrap(); ids.insert(d["id"].as_str().unwrap().to_string()); }
+    assert_eq!(ids.len(), 6, "{ids:?}");
+}
+
+// A mode tightened while a turn runs: the thread says when it applies. Loosened, unchanged, or with no turn running: no word
+#[tokio::test] async fn a_mode_tightened_during_a_turn_says_when_it_applies() {
+    let h = hub("tighter").await; mk(&h, "md1").await;
+    let said = |e: &[Value]| e.iter().filter(|x| x["$"] == "ActivityLogged" && x["kind"] == "mode").map(|x| (x["thread"].as_str().unwrap().to_string(), x["summary"].as_str().unwrap().to_string())).collect::<Vec<_>>();
+    let set = |r: &str| json!({"thread":"md1","runtime":r}); let one = vec![("md1".to_string(), "Applies from the next turn. Stop this turn to apply it now.".to_string())];
+    let (e, r) = ask(&h, "thread.modes", set("approval-required")).await; assert_eq!(r, ok()); assert!(said(&e).is_empty(), "no turn runs: {e:?}"); ask(&h, "thread.modes", set("full-access")).await;
+    h.commit(&json!({"$":"TurnChanged","thread":"md1","state":"running","at":9})).await.unwrap();
+    for (to, says) in [("auto", true), ("auto", false), ("auto-accept-edits", true), ("approval-required", true), ("auto-accept-edits", false), ("full-access", false), ("approval-required", true)] {
+        let (e, r) = ask(&h, "thread.modes", set(to)).await; assert_eq!(r, ok()); assert_eq!(e[0]["runtime"], to); assert_eq!(said(&e), if says { one.clone() } else { vec![] }, "{to}: {e:?}");
+    }
+    let (e, _) = ask(&h, "thread.modes", json!({"thread":"md1","interaction":"plan"})).await; assert_eq!(said(&e), one, "plan mode changes nothing");
+    let (e, _) = ask(&h, "thread.modes", json!({"thread":"md1","interaction":"default"})).await; assert!(said(&e).is_empty());
+    let (e, _) = ask(&h, "thread.modes", json!({"thread":"md1","model":"sonnet"})).await; assert!(said(&e).is_empty(), "another model is no mode");
+}
+
+#[tokio::test]
+async fn r152_move_refuses_missing_target_without_changing_the_project() {
+    let h = hub("move-missing").await;
+    let d = crate::plat::tmp::dir("move-empty");
+    let (events, reply) = ask(&h, "project.move", json!({"project":"p1","path":d.join("missing")})).await;
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply["error"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(!events.iter().any(|e| e["$"] == "ProjectCreated" || e["$"] == "WorktreeSet"));
+}
+
+#[tokio::test]
+async fn r152_move_repairs_a_link_and_names_only_the_unrepaired_thread() {
+    let h = hub("move-links").await;
+    let d = crate::plat::tmp::dir("move-links");
+    let old = d.join("before");
+    let new = d.join("after");
+    std::fs::create_dir(&old).unwrap();
+    let git = |root: &std::path::Path, args: &[&str]| {
+        let r = std::process::Command::new("git").current_dir(root)
+            .args(["-c","user.name=Test","-c","user.email=test@example.com","-c","commit.gpgsign=false"]).args(args).output().unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    };
+    git(&old, &["init","-q"]);
+    git(&old, &["commit","--allow-empty","-qm","first"]);
+    git(&old, &["worktree","add","--detach",".backplane/worktrees/w2"]);
+    let shown = |p: &std::path::Path| p.to_string_lossy().replace('\\',"/");
+    h.commit_many(&[
+        json!({"$":"ProjectCreated","id":"p1","title":"P","root":shown(&old),"at":5}),
+        json!({"$":"WorktreeSet","id":"t2","branch":"","worktree":shown(&old.join(".backplane/worktrees/w2")),"at":6}),
+        json!({"$":"WorktreeSet","id":"t1","branch":"","worktree":shown(&old.join(".backplane/worktrees/lost")),"at":7}),
+    ]).await.unwrap();
+    std::fs::rename(&old,&new).unwrap();
+    let (_, reply) = ask(&h,"project.move",json!({"project":"p1","path":shown(&new)})).await;
+    assert_eq!(reply["ok"],true,"{reply}");
+    assert_eq!(reply["result"]["unrepaired"],json!(["t1"]),"{reply}");
+    git(&new.join(".backplane/worktrees/w2"), &["rev-parse","--verify","HEAD"]);
+    let calls = crate::files::git::started(&shown(&new));
+    assert_eq!(calls.iter().filter(|a| a.iter().any(|x| x=="repair")).count(), 1);
+    std::fs::rename(&new,&old).unwrap();
+    let (_, back) = ask(&h,"project.move",json!({"project":"p1","path":shown(&old)})).await;
+    assert_eq!(back["ok"],true,"{back}");
+    assert_eq!(back["result"]["unrepaired"],json!(["t1"]),"{back}");
+    git(&old.join(".backplane/worktrees/w2"), &["rev-parse","--verify","HEAD"]);
+    std::fs::remove_dir_all(old.join(".git/worktrees/w2")).unwrap();
+    let from = h.store.len();
+    for _ in 0..2 { crate::files::history_guard::check(&h, "t2", None).await.unwrap(); }
+    assert_eq!(h.store.range(from, usize::MAX).unwrap().iter().filter(|l| l.contains("worktree link for")).count(), 1);
+}
+
+#[tokio::test]
+async fn r152_move_without_history_requires_the_same_choice_again() {
+    let h = hub("move-confirm").await;
+    let a = crate::plat::tmp::dir("move-a");
+    let b = crate::plat::tmp::dir("move-b");
+    h.commit(&crate::files::history_guard::setting("git.history.p1", &"1".repeat(40))).await.unwrap();
+    for d in [&a,&b,&a] {
+        let (ev, reply) = ask(&h,"project.move",json!({"project":"p1","path":d.path()})).await;
+        assert_eq!(reply["ok"],false,"{reply}");
+        assert!(reply["error"].as_str().unwrap().contains("five minutes"));
+        assert!(ev.is_empty());
+    }
+    let (_, reply) = ask(&h,"project.move",json!({"project":"p1","path":a.path()})).await;
+    assert_eq!(reply["ok"],true,"{reply}");
+    assert!(h.setting("git.history.p1").await.unwrap_or_default().is_empty());
+}
+
+#[tokio::test]
+async fn r153_running_turn_keeps_its_folder() {
+    let h = hub("moving-running").await;
+    let dir = crate::plat::tmp::dir("other-root");
+    let p = json!({"project":"p1","path":dir.path()});
+    h.commit(&json!({"$":"TurnChanged","thread":"t2","state":"running","at":6})).await.unwrap();
+    let (events, reply) = ask(&h, "project.move", p.clone()).await;
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply["error"].as_str().unwrap().contains("turn"));
+    assert!(events.is_empty());
+    h.commit(&json!({"$":"TurnChanged","thread":"t2","state":"completed","at":7})).await.unwrap();
+    assert_eq!(ask(&h, "project.move", p).await.1["ok"], true);
 }

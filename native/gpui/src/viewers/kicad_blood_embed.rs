@@ -1,4 +1,4 @@
-//! Native zero-wxWidgets KiCad Blood+GPUI embedded viewer adapter for Backplane (`--features kicad-blood`).
+//! Native zero-wxWidgets Backplane-eCAD+GPUI embedded viewer adapter for Backplane (`--features kicad-blood`).
 //!
 //! Replaces `kicad_pane.rs`'s X11/Win32/macOS wxWidgets window-reparenting and XShape hole-cutting
 //! with a direct GPUI `Entity<KicadBloodPane>` drawn inside Backplane's own scene graph and wired
@@ -9,7 +9,7 @@ use kicad_blood_gpui::{
     editors::{
         gerbview::GerbView,
         keymap::Command,
-        pane::{KicadBloodPane, Options, comment::CommentKey, graphics::GraphicsNotice},
+        pane::{KicadBloodPane, Options, comment::CommentKey, graphics::GraphicsNotice, tabs::Leaves},
     },
     theme::{Theme, ThemePreset},
     ui::EditorMode,
@@ -157,31 +157,20 @@ fn canonical_project(project: &Path) -> PathBuf {
 }
 
 #[cfg(unix)]
+#[path = "../../../ecad_socket.rs"]
+mod ecad_socket;
+
+#[cfg(unix)]
 fn socket(project: &Path) -> Option<PathBuf> {
-    use std::os::unix::{
-        ffi::OsStrExt,
-        fs::{DirBuilderExt, FileTypeExt, MetadataExt},
-        net::UnixStream,
+    use std::os::unix::{ffi::OsStrExt, fs::FileTypeExt, net::UnixStream};
+    let dir = match ecad_socket::folder(true) {
+        Ok(dir) => dir?,
+        // The hub finds the same, and keeps agents from the files.
+        Err(why) => {
+            eprintln!("GPUI_LOG {}", serde_json::json!({"kicad_blood": "no socket", "why": why}));
+            return None;
+        }
     };
-    let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
-    if !runtime.is_absolute() {
-        return None;
-    }
-    let dir = runtime.join("backplane-blood");
-    let private = |path: &Path| {
-        path.symlink_metadata().is_ok_and(|m| {
-            m.is_dir() && m.mode() & 0o077 == 0 &&
-            // SAFETY: geteuid has no arguments or preconditions.
-            m.uid() == unsafe { libc::geteuid() }
-        })
-    };
-    if !private(&runtime) {
-        return None;
-    }
-    let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
-    if !private(&dir) {
-        return None;
-    }
     let hash = project_hash(project.as_os_str().as_bytes());
     let path = dir.join(format!("{hash:016x}.sock"));
     // The bridge removes stale sockets on startup. Never replace another
@@ -386,7 +375,33 @@ pub(super) fn acquire(
     } else {
         window.blur();
     }
-    let view = cx.new(|cx| {
+    let view = cx.new(|cx| KicadBloodEmbedView::new(pane, project.clone(), kind, false, cx));
+    cx.default_global::<Editors>()
+        .0
+        .insert(project, view.clone());
+    view
+}
+
+/// The schematic or the board of this editor in `window`, one of its own. Both share the documents.
+pub(super) fn part(main: &Entity<KicadBloodEmbedView>, kind: &str, window: &mut Window, cx: &mut gpui::App) -> Result<Entity<KicadBloodEmbedView>, String> {
+    let (pane, project, light) = { let v = main.read(cx); (v.pane.clone(), v.project.clone(), v.light) };
+    let pane = pane.update(cx, |p, cx| p.open_apart(document(&project, kind), window, cx))?;
+    Ok(cx.new(|cx| KicadBloodEmbedView::new(pane, project, kind, light, cx)))
+}
+/// The editor of a `part` back in `main`, which `home` draws.
+pub(super) fn take_back(main: &Entity<KicadBloodEmbedView>, part: &Entity<KicadBloodEmbedView>, kind: &str, home: gpui::AnyWindowHandle, cx: &mut gpui::App) {
+    let to = main.update(cx, |v, cx| {
+        v.current = kind.into();
+        if !v.opened.contains(&v.current) { v.opened.push(v.current.clone()); }
+        cx.notify();
+        v.pane.clone()
+    });
+    let from = part.read(cx).pane.clone();
+    let _ = home.update(cx, |_, window, cx| KicadBloodPane::dock(&to, &from, window, cx));
+}
+
+impl KicadBloodEmbedView {
+    fn new(pane: Entity<KicadBloodPane>, project: PathBuf, kind: &str, light: bool, cx: &mut Context<Self>) -> Self {
         cx.subscribe(&pane, |_, _, key: &CommentKey, cx| cx.emit(Told::Comment(frame_of(&key.document))))
             .detach();
         // Told once, with the first frame.
@@ -395,21 +410,18 @@ pub(super) fn acquire(
             cx.emit(Told::Notice);
         })
         .detach();
+        cx.subscribe(&pane, |_, _, _: &Leaves, cx| cx.emit(Told::Leaves)).detach();
         KicadBloodEmbedView {
             pane,
-            project: project.clone(),
+            project,
             current: kind.into(),
             opened: vec![kind.into()],
             gerbers: None,
             unread: Vec::new(),
-            light: false,
+            light,
             notice: None,
         }
-    });
-    cx.default_global::<Editors>()
-        .0
-        .insert(project, view.clone());
-    view
+    }
 }
 
 /// What the editor tells the pane that shows it.
@@ -418,6 +430,8 @@ pub(super) enum Told {
     Comment(&'static str),
     /// `notice` is new.
     Notice,
+    /// Nothing is left in it to show: a `part` goes back.
+    Leaves,
 }
 impl gpui::EventEmitter<Told> for KicadBloodEmbedView {}
 

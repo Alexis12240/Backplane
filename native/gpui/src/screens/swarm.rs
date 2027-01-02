@@ -66,18 +66,10 @@ pub fn add_value(add: &Value, role: &str) -> String { format!("add|{}|{}|{}", st
 
 // ---- the sidebar ----
 
-/// Whether a swarm row should show under a project row in the sidebar:
-/// settled or finished swarms never show; under a collapsed project (`folded`),
-/// only actively working/monitoring (unpaused) or attention-needing swarms show.
+/// Whether a swarm row should show under a project row in the sidebar: it folds with its project as the threads do (the project's own row keeps
+/// the count of what runs, or that something asks), and settled or finished swarms never show.
 pub fn visible_under_project(r: &Value, folded: bool) -> bool {
-    if r["settled"] == true { return false }
-    let state = string(r, "state");
-    if matches!(state.as_str(), "done" | "stopped") { return false }
-    if !folded { return true }
-    let working = r["working"].as_u64().unwrap_or(0);
-    let monitoring = r["monitoring"] == true;
-    let needs = r["need"].is_object() || matches!(r["word"].as_str(), Some("needs"));
-    ((working > 0 || monitoring) && state != "paused") || needs
+    !folded && r["settled"] != true && !matches!(r["state"].as_str(), Some("done" | "stopped"))
 }
 
 /// Context-menu items for a swarm row (hub-provided `menu` when present, else Pause/Resume + Stop swarm).
@@ -102,10 +94,10 @@ pub fn side_rows(cx: &mut Context<Backplane>, light: bool, project: &Value, open
     render_side_rows(cx, light, arr(project, "swarms"), open_room, ctl)
 }
 
-/// A project's swarm rows under its sidebar entry, applying collapsed-project visibility rules.
-pub fn project_side_rows(cx: &mut Context<Backplane>, light: bool, project: &Value, open_room: &str, ctl: &mut Vec<CtlEntry>) -> Vec<AnyElement> {
+/// The swarms a project's sidebar entry lists (`visible_under_project`): one row each, `side_rows`.
+pub fn under_project(project: &Value) -> impl Iterator<Item = &Value> {
     let folded = project["folded"] == true;
-    render_side_rows(cx, light, arr(project, "swarms").filter(|r| visible_under_project(r, folded)), open_room, ctl)
+    arr(project, "swarms").filter(move |r| visible_under_project(r, folded))
 }
 
 fn render_side_rows<'a>(cx: &mut Context<Backplane>, light: bool, rows: impl Iterator<Item = &'a Value>, open_room: &str, ctl: &mut Vec<CtlEntry>) -> Vec<AnyElement> {
@@ -650,7 +642,7 @@ impl Backplane {
                 d.child(crate::ui::link_address(light, &hover_text, self.screens.swarm_list.viewport_bounds().size.width))
             });
 
-        if !self.screens.img_poll && self.screens.images.loading() {
+        if !self.screens.img_poll && self.screens.images.wanted() {
             self.screens.img_poll = true;
             super::timeline::poll(window, cx);
         }
@@ -876,6 +868,13 @@ pub fn controls(data: &Value) -> Vec<(String, String, Ctl)> {
 #[cfg(test)]
 mod tests {
     use super::*; use core::prelude::v1::test;
+    #[test] fn a_folded_project_hides_every_swarm() {
+        let working = json!({"state": "active", "word": "running", "working": 5});
+        let needs = json!({"state": "active", "word": "needs", "need": {"line": "Paused"}});
+        assert!(!visible_under_project(&working, true) && !visible_under_project(&needs, true));
+        assert!(visible_under_project(&working, false) && visible_under_project(&needs, false));
+        assert!(!visible_under_project(&json!({"state": "done"}), false));
+    }
     use serde_json::json;
     #[test] fn post_sigs_and_diff_range_compute_minimal_splice() {
         let mut claims = HashMap::new();

@@ -76,7 +76,7 @@ struct OnboardingView: View {
     @State private var orgSlug = ""
     @State private var token = ""
     @State private var tokenShown = false
-    @State private var lastProvider = "google"
+    @State private var lastProvider: EnterpriseLogic.BrowserProvider = .google
 
     // Cancellable in-flight auth task + generation guard so Cancel/Back can never be overwritten
     @State private var authTask: Task<Void, Never>? = nil
@@ -220,7 +220,8 @@ struct OnboardingView: View {
                             .dui(14, weight: .medium)
                     }
                     .foregroundStyle(BackplaneDesign.dim)
-                    .padding(.vertical, 6)
+                    .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("onboard.back")
@@ -380,7 +381,7 @@ struct OnboardingView: View {
             Button(action: action) {
                 Text(cta)
                     .dui(15, weight: .semibold)
-                    .frame(maxWidth: .infinity, minHeight: 42)
+                    .frame(maxWidth: .infinity, minHeight: 44)
                     .foregroundStyle(BackplaneDesign.text)
                     .dbox(BackplaneDesign.line, fill: BackplaneDesign.raised, radius: DRadius.control)
             }
@@ -439,7 +440,7 @@ struct OnboardingView: View {
                 .dui(14)
                 .foregroundStyle(BackplaneDesign.dim)
                 .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 10) {
+            McpFlow(spacing: 10, align: .leading) {
                 Button(Tr.k("onboard.enterprise.waiting.open")) {
                     startBrowserSignIn(provider: lastProvider)
                 }
@@ -519,14 +520,14 @@ struct OnboardingView: View {
 
             if orgTrimmed.isEmpty {
                 Button(Tr.k("onboard.enterprise.google")) {
-                    startBrowserSignIn(provider: "google")
+                    startBrowserSignIn(provider: .google)
                 }
                 .buttonStyle(PairActionStyle())
                 .disabled(urlTrimmed.isEmpty)
                 .accessibilityIdentifier("enterprise.signin.google")
 
                 Button {
-                    startBrowserSignIn(provider: "github")
+                    startBrowserSignIn(provider: .github)
                 } label: {
                     Text(Tr.k("onboard.enterprise.github"))
                         .dui(15, weight: .semibold)
@@ -539,19 +540,21 @@ struct OnboardingView: View {
                 .accessibilityIdentifier("enterprise.signin.github")
             } else {
                 Button(Tr.k("onboard.enterprise.browser")) {
-                    startBrowserSignIn(provider: "")
+                    startBrowserSignIn(provider: .organization)
                 }
                 .buttonStyle(PairActionStyle())
                 .disabled(urlTrimmed.isEmpty)
                 .accessibilityIdentifier("enterprise.signin.sso")
             }
 
-            HStack(spacing: 16) {
+            McpFlow(spacing: 16, align: .leading) {
                 Button(streamed(Tr.k(tokenShown ? "onboard.enterprise.token.hide" : "onboard.enterprise.token.toggle"))) {
                     tokenShown.toggle()
                 }
                 .dui(13, weight: .medium)
                 .foregroundStyle(BackplaneDesign.dim)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("enterprise.token.toggle")
 
@@ -560,10 +563,11 @@ struct OnboardingView: View {
                 }
                 .dui(13, weight: .medium)
                 .foregroundStyle(BackplaneDesign.dim)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("enterprise.server.toggle")
             }
-            .padding(.top, 2)
 
             if serverShown {
                 VStack(alignment: .leading, spacing: 6) {
@@ -618,15 +622,15 @@ struct OnboardingView: View {
         authTask = nil
     }
 
-    private func startBrowserSignIn(provider: String) {
+    private func startBrowserSignIn(provider: EnterpriseLogic.BrowserProvider) {
         cancelInFlightAuth()
         let gen = authGen
-        lastProvider = provider.isEmpty ? "google" : provider
+        lastProvider = provider
         state = OnboardingLogic.reduce(state, .enterpriseWaiting)
         let targetURL = serverURL
         let targetOrg = orgSlug
         authTask = Task {
-            let err = await ep.signInWithBrowser(urlString: targetURL, org: targetOrg, provider: provider)
+            let err = await ep.signInWithBrowser(urlString: targetURL, org: targetOrg, provider: provider.rawValue)
             guard gen == authGen, !Task.isCancelled else { return }
             await finishEnterpriseAuth(err, serverURL: targetURL, gen: gen)
         }
@@ -729,9 +733,10 @@ struct OnboardingView: View {
                     }
                     .dui(13, weight: .semibold)
                     .foregroundStyle(BackplaneDesign.accent)
-                    .padding(.horizontal, 10)
-                    .frame(minHeight: 34)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 38)
                     .background(BackplaneDesign.raised, in: RoundedRectangle(cornerRadius: DRadius.control))
+                    .fixedSize()
                     .accessibilityIdentifier("pair.paste")
                 }
                 .padding(.leading, 12)
@@ -763,6 +768,8 @@ struct OnboardingView: View {
                     }
                     .dui(14, weight: .medium)
                     .foregroundStyle(BackplaneDesign.dim)
+                    .frame(minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("pair.shortcode.toggle")
 
@@ -978,6 +985,8 @@ struct OnboardingView: View {
                 }
                 .dui(13, weight: .medium)
                 .foregroundStyle(BackplaneDesign.dim)
+                .frame(minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("onboard.switch.local")
 
@@ -993,10 +1002,11 @@ struct OnboardingView: View {
                 }
                 .dui(13, weight: .medium)
                 .foregroundStyle(BackplaneDesign.dim)
+                .frame(minHeight: 44, alignment: .trailing)
+                .contentShape(Rectangle())
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("onboard.enterprise.signout")
             }
-            .padding(.top, 4)
         }
     }
 
@@ -1024,7 +1034,8 @@ struct OnboardingView: View {
                     }
                 }
             }
-            Spacer()
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            .layoutPriority(1)
             if isPrimaryTarget {
                 Image(systemName: "checkmark.circle.fill")
                     .font(.system(size: 16))
@@ -1034,6 +1045,7 @@ struct OnboardingView: View {
                     client.connectCloud(h.id)
                 }
                 .buttonStyle(DButton())
+                .fixedSize()
                 .accessibilityIdentifier("enterprise.hub.connect.\(h.id)")
             } else if ep.waking.contains(h.id) || status == .starting {
                 ProgressView()
@@ -1042,6 +1054,7 @@ struct OnboardingView: View {
                     Task { await ep.wake(h.id) }
                 }
                 .buttonStyle(DButton())
+                .fixedSize()
                 .accessibilityIdentifier("enterprise.hub.wake.\(h.id)")
             }
         }

@@ -1,5 +1,4 @@
-//! server/plot's `Pv.child` and `Pv.child.tree`, with core/hist's comparison and core/hier's sheets, in Rust: what a viewer's
-//! source path names (a live file, a file in a commit, a comparison of two versions) read to a plot, and a schematic's sheet tree.
+//! Read a live file, a file in a commit or a comparison of two versions into a plot, and read schematic sheet trees.
 use super::board::{Item, Prim};
 use super::fl;
 use super::plotgen::{self, Read};
@@ -34,7 +33,7 @@ fn git_obj(p: &str) -> String {
 pub fn version(path: &str) -> Vec<u8> { version_env(path, &[]) }
 /// The same, with the hub's git settings. A commit word starting with "-" reads as nothing: to `git show` it is an option (--output writes a file).
 pub fn version_env(path: &str, env: &[(&str, &str)]) -> Vec<u8> {
-    if kind_of(path) != 1 { return std::fs::read(path).unwrap_or_default() }
+    if kind_of(path) != 1 { return crate::plat::read_file(path).unwrap_or_default() }
     let obj = git_obj(path);
     if obj.starts_with('-') { return vec![] }
     let o = crate::proc::std_cmd(crate::proc::Kind::Local, "git").arg(format!("--git-dir={}", at(path, '\t', 1))).arg("show").arg(obj).current_dir("/").envs(env.iter().copied())
@@ -115,7 +114,7 @@ pub(super) fn drawing(path: &str, root: Option<&Path>) -> Settings {
         let p = project.unwrap_or_else(|| Path::new(&sheet).with_extension("kicad_pro"));
         version(&format!("{}{}", &path[..path.len()-sheet.len()], p.display()))
     } else {
-        project.and_then(|p| std::fs::read(p).ok()).unwrap_or_default()
+        project.and_then(|p| crate::plat::read_file(p).ok()).unwrap_or_default()
     };
     Settings::from_project(&raw)
 }
@@ -128,7 +127,7 @@ fn side(kind: u32, path: &str, root: Option<&Path>) -> Option<Vec<Item>> {
     Some(if kind == 0 || kind == plotgen::NETCOLOR { plotgen::board_items(&fs) } else { plotgen::sch_items_with(&fs, drawing(path, root)) })
 }
 fn u32_read(s: &str) -> u32 { if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) { 0 } else { s.parse().unwrap_or(0) } }
-/// Pv.child.plot: a source path as a plot (kind 0 board, 1 schematic)
+/// A source path as a plot (kind 0 board, 1 schematic)
 pub fn read(kind: u32, path: &str) -> Read { read_in(kind, path, None) }
 
 /// The same, confining Gerber reads and companion-board lookups to `root` when known.
@@ -211,9 +210,17 @@ fn clean_path(p: &str) -> String {
     }
     format!("{prefix}{}", stack.join("/"))
 }
+/// Normalized comparison key for schematic sheet paths across platforms (`/` vs `\` and `.`/`..`).
+pub fn sheet_key(p: &str) -> String {
+    if kind_of(p) != 0 { return p.to_string() }
+    clean_path(p)
+}
 fn resolve(parent: &str, f: &str) -> String {
     let raw = if is_abs_any(f) { f.to_string() } else { format!("{}{f}", dir(parent)) };
-    clean_path(&raw)
+    let file = clean_path(&raw);
+    // Match project::abs for native Windows roots. The BOM and review
+    // walkers use the path as the key for sheets already visited.
+    if cfg!(windows) && parent.contains('\\') && !parent.contains('/') { file.replace('/', "\\") } else { file }
 }
 fn sheet_forms<'b>(fs: &'b Option<Vec<&'b [u8]>>) -> impl Iterator<Item = &'b [u8]> + 'b { fs.iter().flatten().copied().filter(|f| head(f) == b"sheet") }
 pub fn kids(file: &str, b: &[u8]) -> Kids {
@@ -223,24 +230,25 @@ pub fn kids(file: &str, b: &[u8]) -> Kids {
         // the project's top sheet also leads to its other top-level sheets (a flat design's sheets: no sheet symbol places them)
         if kind_of(file) == 0 {
             let rs = super::altium_hook::roots_for(file);
-            if rs.first().map_or(false, |r| r.eq_ignore_ascii_case(file)) {
+            if rs.first().map_or(false, |r| sheet_key(r).eq_ignore_ascii_case(&sheet_key(file))) {
                 for r in &rs[1..] { sheets.push((r.rsplit(['/', '\\']).next().unwrap_or(r).trim_end_matches(".SchDoc").trim_end_matches(".schdoc").to_string(), r.clone())) }
             }
         }
         return Kids { file: file.to_string(), sheets }
     }
-    let fs = forms(b);
-    let sheets = sheet_forms(&fs).map(|f| { let x = parse(f); (sheet_prop(&x, "Sheetname", "Sheet name").to_string(), resolve(file, sheet_prop(&x, "Sheetfile", "Sheet file"))) }).collect();
+    sheet_kids(file, &forms(b))
+}
+fn sheet_kids(file: &str, fs: &Option<Vec<&[u8]>>) -> Kids {
+    let sheets = sheet_forms(fs).map(|f| { let x = parse(f); (sheet_prop(&x, "Sheetname", "Sheet name").to_string(), resolve(file, sheet_prop(&x, "Sheetfile", "Sheet file"))) }).collect();
     Kids { file: file.to_string(), sheets }
 }
-fn boxes_line(key: &str, b: &[u8]) -> String {
+fn boxes_line(key: &str, b: &[u8], fs: &Option<Vec<&[u8]>>) -> String {
     let mut v = vec![key.to_string()];
     if super::altium_hook::is_cfb(b) {
         for (x0, y0, x1, y1) in super::altium_hook::sheet_boxes(b) { v.push(format!("{} {} {} {}", fl::show(x0), fl::show(y0), fl::show(x1), fl::show(y1))) }
         return v.join("\t")
     }
-    let fs = forms(b);
-    for f in sheet_forms(&fs) {
+    for f in sheet_forms(fs) {
         let x = parse(f);
         let (a, s) = (x.get("at"), x.get("size"));
         v.push(format!("{} {} {} {}", fl::show(a.f(0)), fl::show(a.f(1)), fl::show(a.f(0) + s.f(0)), fl::show(a.f(1) + s.f(1))));
@@ -248,10 +256,9 @@ fn boxes_line(key: &str, b: &[u8]) -> String {
     v.join("\t")
 }
 fn page_of(p: &Sx) -> String { format!("{}={}", p.arg(0), p.attr("page")) }
-fn uids_line(key: &str, b: &[u8]) -> String {
-    let fs = forms(b);
+fn uids_line(key: &str, fs: &Option<Vec<&[u8]>>) -> String {
     let mut v = vec![key.to_string()];
-    for f in sheet_forms(&fs) {
+    for f in sheet_forms(fs) {
         let x = parse(f);
         let mut e = vec![x.attr("uuid").to_string()];
         for pr in x.get("instances").all("project") { e.extend(pr.all("path").map(page_of)) }
@@ -260,8 +267,8 @@ fn uids_line(key: &str, b: &[u8]) -> String {
     v.join("\t")
 }
 /// Hier.top: the root file's own uuid and its sheet_instances pages
-fn top(b: &[u8]) -> String {
-    let Some(fs) = forms(b) else { return String::new() };
+fn top(fs: &Option<Vec<&[u8]>>) -> String {
+    let Some(fs) = fs else { return String::new() };
     let first = |n: &[u8]| fs.iter().copied().find(|f| head(f) == n);
     let mut v = vec![first(b"uuid").map(|f| parse(f).arg(0).to_string()).unwrap_or_default()];
     if let Some(f) = first(b"sheet_instances") { let x = parse(f); v.extend(x.all("path").map(page_of)) }
@@ -299,9 +306,10 @@ fn rows(tab: &[Kids], root: &str) -> Vec<Row> {
     let mut out = vec![];
     while let Some(t) = st.pop() {
         if out.len() == 4096 { break }
-        let lp = t.above.contains(&t.f);
+        let tk = sheet_key(&t.f);
+        let lp = t.above.iter().any(|a| sheet_key(a) == tk);
         if !lp {
-            if let Some(k) = tab.iter().rev().find(|k| k.file == t.f) {
+            if let Some(k) = tab.iter().rev().find(|k| sheet_key(&k.file) == tk) {
                 let mut above = t.above.clone(); above.push(t.f.clone());
                 for (n, f) in k.sheets.iter().rev() { st.push(Td { d: t.d + 1, n: n.clone(), f: f.clone(), above: above.clone() }) }
             }
@@ -310,10 +318,10 @@ fn rows(tab: &[Kids], root: &str) -> Vec<Row> {
     }
     out
 }
-/// `--plot-tree`'s answer
+/// A schematic sheet tree
 #[derive(Debug, PartialEq, Default)]
 pub struct Tree { pub rows: String, pub boxes: String, pub ids: String, pub top: String, pub refs: String }
-/// Pv.child.tree: the files the root reaches, read one by one (a sheet that includes an ancestor is listed but never read twice, at most 64 files), and the rows from the root, pre-order
+/// The files the root reaches, read one by one (a sheet that includes an ancestor is listed but never read twice, at most 64 files), and the rows from the root, pre-order
 #[allow(dead_code)]
 pub fn tree(root: &str) -> Tree { tree_in(root, "") }
 
@@ -331,27 +339,34 @@ pub fn tree_in(root: &str, project_root: &str) -> Tree {
     };
     let mut tab: Vec<Kids> = vec![]; // newest last
     let mut todo: Vec<String> = vec![root_norm.clone()];
-    let mut bytes: Vec<Vec<u8>> = vec![];
+    let mut meta = Vec::new();
+    let mut root_page = String::new();
     for _ in 0..64 {
         if todo.is_empty() { break }
         let p = todo.remove(0);
         if !allowed(&p) { continue }
         let b = version(&p);
-        let k = kids(&p, &b);
+        // Cut each file once, then retain just the tree fields, not every sheet's bytes.
+        let fs = forms(&b);
+        if tab.is_empty() { root_page = top(&fs) }
+        let k = if super::altium_hook::is_cfb(&b) { kids(&p, &b) } else { sheet_kids(&p, &fs) };
+        let key = family(&p);
+        meta.push([boxes_line(&key, &b, &fs), uids_line(&key, &fs), refs_line(&key, &b)]);
         let ss: Vec<String> = k.sheets.iter().map(|s| s.1.clone()).collect();
-        tab.push(k); bytes.push(b);
+        tab.push(k);
         for f in ss {
             if !allowed(&f) { continue }
-            if !tab.iter().any(|k| k.file == f) && !todo.contains(&f) { todo.push(f) }
+            let fk = sheet_key(&f);
+            if !tab.iter().any(|k| sheet_key(&k.file) == fk) && !todo.iter().any(|t| sheet_key(t) == fk) { todo.push(f) }
         }
     }
-    let lines = |g: &dyn Fn(&str, &[u8]) -> String| -> String {
+    let lines = |column: usize| -> String {
         let mut o = String::new();
-        for (k, b) in tab.iter().zip(&bytes).rev() { o.push_str(&g(&family(&k.file), b)); o.push('\n') } // Tree.boxes walks the table newest first
+        for fields in meta.iter().rev() { o.push_str(&fields[column]); o.push('\n') } // Tree.boxes walks the table newest first
         trim_end(&o).to_string()
     };
     let rows: Vec<String> = rows(&tab, &root_norm).iter().map(|r| format!("{}\t{}\t{}\t{}", r.depth, if r.lp { "1" } else { "0" }, r.name, family(&r.file))).collect();
-    Tree { rows: rows.join("\n"), boxes: lines(&boxes_line), ids: lines(&uids_line), top: top(bytes.first().map(|b| &b[..]).unwrap_or(&[])), refs: lines(&refs_line) }
+    Tree { rows: rows.join("\n"), boxes: lines(0), ids: lines(1), top: root_page, refs: lines(2) }
 }
 #[allow(dead_code)] // used by bp-plot via tree_json
 fn quote(s: &str, o: &mut String) {
@@ -365,7 +380,7 @@ fn quote(s: &str, o: &mut String) {
     }
     o.push('"');
 }
-/// what `--plot-tree` prints, for comparing with it
+/// JSON output for bp-plot --tree
 #[allow(dead_code)] // used by bp-plot
 pub fn tree_json(t: &Tree) -> String {
     let mut o = String::from("{");
@@ -391,6 +406,16 @@ mod tests {
         let diff = mark(vec![a], vec![b]);
         assert_eq!(diff.iter().map(|i| (i.layer, i.ink)).collect::<Vec<_>>(), [(REMOVED, 0), (CHANGED, 0)]);
     }
+    #[test] fn shared_sheet_cut_keeps_page_and_instance_ids_separate() {
+        let b = br#"(kicad_sch (uuid root) (sheet_instances (path "/" (page "1")))
+            (sheet (uuid child) (instances (project "P" (path "/root" (page "2"))))))"#;
+        let fs = forms(b);
+        assert_eq!(top(&fs), "root|/=1");
+        assert_eq!(uids_line("s", &fs), "s\tchild|/root=2");
+        let cut = forms(&b[..b.len()-1]);
+        assert_eq!(top(&cut), "");
+        assert_eq!(uids_line("s", &cut), "s");
+    }
     // law hier_loop_listed_once: a sheet that includes an ancestor is listed once, marked, and never expanded
     #[test] fn hier_loop_listed_once() {
         let k = |f: &str, n: &str, g: &str| Kids { file: f.into(), sheets: vec![(n.into(), g.into())] };
@@ -405,6 +430,10 @@ mod tests {
         assert_eq!(resolve("/proj/main.kicad_sch", r"C:\other\io.kicad_sch"), "C:/other/io.kicad_sch");
         assert_eq!(clean_path(r"C:\proj\sub\..\shared\power.kicad_sch"), "C:/proj/shared/power.kicad_sch");
         assert_eq!(clean_path(r"\\server\share\a\..\..\b.kicad_sch"), "//server/share/b.kicad_sch");
+        assert_eq!(sheet_key(r"C:\Proj\a.kicad_sch"), sheet_key("C:/Proj/sub/../a.kicad_sch"));
+        assert_eq!(sheet_key(r"\\Server\Share\a.kicad_sch"), sheet_key("//Server/Share/a.kicad_sch"));
+        assert_eq!(sheet_key("/proj/sub/../a.kicad_sch"), "/proj/a.kicad_sch");
+        assert_ne!(sheet_key("C:/Proj/Power.kicad_sch"), sheet_key("C:/Proj/power.kicad_sch"));
     }
     #[test] fn tree_in_enforces_project_containment_and_reads_nested_sheets() {
         let outer = crate::plat::tmp::dir("plotread-bounded");

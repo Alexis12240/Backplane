@@ -98,3 +98,30 @@ fn use_rollback_and_an_update_from_an_unproven_build_still_set_the_checkpoints_a
     build(&r.t, r.port, "c", "ok"); fs::write(r.home.join("guard/good"), "").unwrap(); // `a` is no longer known to start here
     r.ask("update", "c"); r.proven("c"); assert_eq!(r.found().last().unwrap(), "c found none+none");
 }
+/// CURRENT names the build whose app opens, and a running window moves to it: after a way back it is the build gone back to, not the one left.
+#[test]
+fn after_a_way_back_the_app_is_the_build_the_hub_runs() {
+    let r = rig("current", "ok"); let now = || fs::read_to_string(r.t.join("builds/CURRENT")).unwrap_or_default().trim().to_string();
+    let named = |b: &str| { let end = Instant::now() + Duration::from_secs(5); while now() != b && Instant::now() < end { std::thread::sleep(Duration::from_millis(30)); } now() };
+    r.ask("update", "b"); r.proven("b"); assert_eq!(named("b"), "b", "a proven update");
+    r.ask("rollback", ""); r.proven("a"); assert_eq!(named("a"), "a", "rolled back by hand");
+    r.ask("use", "b"); r.proven("b"); assert_eq!(named("b"), "b", "`hub use`");
+}
+
+#[test]
+fn a_proven_update_retries_current_without_restarting() {
+    let r = rig("retry-current", "ok");
+    let current = r.t.join("builds/CURRENT");
+    fs::create_dir(&current).unwrap();
+    r.ask("update", "b");
+    r.proven("b");
+    let pid = r.status()["hubPid"].clone();
+    let warnings = || fs::read_to_string(r.t.join("guard.log")).unwrap().matches("Will retry").count();
+    assert_eq!(warnings(), 1);
+    std::thread::sleep(Duration::from_millis(1500)); // leave it blocked through another probe
+    fs::remove_dir(&current).unwrap();
+    r.until("CURRENT names b", |_| fs::read_to_string(&current).is_ok_and(|s| s.trim() == "b"));
+    assert_eq!(warnings(), 1);
+    assert_eq!(r.status()["hubPid"], pid);
+    assert_eq!(r.found(), ["a found none+none", "b found a+a"]);
+}

@@ -1,5 +1,7 @@
+import { copyText } from "./copy-text";
+import { selectionText } from "./selection-text";
 import { ChatFeed } from "./chat-feed";
-import { pathIcon } from "./dom";
+import { isImeEvent, pathIcon } from "./dom";
 import { mediaCopyButton } from "./media-copy";
 import { originalPicture, showSmallPicture } from "./small-picture";
 import { editorButton } from "./editor";
@@ -10,6 +12,9 @@ import { editorButton } from "./editor";
 import { Pictures } from "./picture-again";
 import { ImageUrlCache } from "./snapshot-cache";
 import { getLocale, t, trs } from "./i18n";
+import { assetUrl } from "./asset-url";
+import { learnLinks, linkedText, type MessageLink } from "./ref-links";
+import { pictureState } from "./picture-state";
 import { renderMarkdown, type MarkdownFileLink } from "./md";
 import { LiveParas, type ParaRow, type ParasPush } from "./live-paras";
 import { parseProposal, ProposalCards } from "./proposal-card";
@@ -149,6 +154,8 @@ export interface EntryHandoff {
   git_status?: string;
   patch_path?: string;
 }
+import { dedupeLaunchedThreads, type LaunchedThread } from "./launched";
+export { dedupeLaunchedThreads, launchedThreadLabel, type LaunchedThread } from "./launched";
 export interface EntryItem {
   id: string;
   h?: string;
@@ -172,18 +179,23 @@ export interface EntryItem {
   tool?: EntryTool;
   ask?: EntryAsk;
   push?: EntryPush;
+  launched?: LaunchedThread[];
   replyTo?: { id: string; quote: string };
   refs?: MessageRef[];
+  /** What `message.image` is asked with for a message of a linked machine. */
+  imageEntry?: string;
+  /** What the hub calls the Backplane references of `text` (docs/links.md). */
+  links?: MessageLink[];
   images?: string[];
   attachments?: EntryAttachment[];
   attached?: EntryAttachedFile[];
   files?: MarkdownFileLink[];
-  /** Inline terminal card fields (`kind === "term"`). */
-  key?: string;
-  title?: string;
-  cols?: number;
-  rows?: number;
-  state?: string;
+  /** `kind === "term"`: the terminal card, as docs/PHONE-DATA.md has it. */
+  term?: { key: string; title?: string; cols?: number; rows?: number };
+}
+/** Not for a thread of another machine: this hub has no screen of its cards, and the row with the title stays. */
+function hasTermCard(e: EntryItem): e is EntryItem & Required<Pick<EntryItem, "term">> {
+  return e.kind === "term" && !!e.term?.key && !e.term.key.includes("~");
 }
 export interface ReviewBar { on?: boolean; text?: string; button?: string; }
 export interface UnansweredNotice {
@@ -211,7 +223,7 @@ export interface ChatCallbacks {
   /** feature `delete`: the confirmed Delete of a message (the hub's `message.delete`); absent or false from `canDeleteEntries`: no trash is drawn */
   onDeleteEntry?: (entry: EntryItem) => void;
   /** Time-boxed / project-scoped approval decision (`approval.cards.act`). */
-  onDecideApproval?: (params: ApprovalDecideParams) => void | Promise<void>;
+  onDecideApproval?: (params: ApprovalDecideParams) => void | boolean | Promise<void | boolean>;
   /** Open Settings › Permissions from a resolved approval grant banner (`Change`). */
   onOpenPermissions?: () => void;
   /** Resolve a project's display name from its id so raw project ids never appear in UI controls. */
@@ -226,8 +238,8 @@ export interface ChatCallbacks {
   /** A pill's Open: goes to a thread, project, bot or room by its id (`canOpenRef` says whether this page can). */
   canOpenRef?: (kind: string, id: string) => boolean;
   onOpenRef?: (kind: string, id: string) => void;
-  onAckPush?: (id: string, acked: boolean) => void;
-  onAckAllPush?: (threadId: string) => void;
+  onAckPush?: (id: string, acked: boolean) => void | Promise<void>;
+  onAckAllPush?: (threadId: string) => void | Promise<void>;
   onLoadImage: (entryId: string, path: string) => Promise<{ url?: string; mime?: string; data?: string } | null>;
   /** Hub client for live inline terminal cards (`kind === "term"`). */
   hub?: import("./ws").HubClient;
@@ -249,10 +261,10 @@ function toMs(ts: number): number {
   return ts < 10_000_000_000 ? ts * 1000 : ts;
 }
 
-function formatTime24(ms: number): string {
+export function formatTime24(ms: number): string {
   if (!ms) return "";
   const d = new Date(toMs(ms));
-  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
 export const FOLD_DETAIL_MAX = 4000;
@@ -358,11 +370,22 @@ function formatDuration(deltaMs: number): string {
   return s > 0 ? `${m}m ${s}s` : `${m}m`;
 }
 
-function renderUserBody(text: string, refs: MessageRef[] | undefined, opts: SkillPillOptions): DocumentFragment {
+// A quiet thread need not have finished. The hub distinguishes waiting, failure and completion.
+function noticeOf(thread: ThreadItem): string {
+  return thread.state === "asking" ? "asking" : thread.status === "finished" && thread.state === "idle" ? "finished" : "";
+}
+
+function machineOf(thread: ThreadItem | null): string {
+  const id = thread?.id ?? "";
+  const i = id.indexOf("~");
+  return i < 0 ? "" : id.slice(0, i);
+}
+
+function renderUserBody(machine: string, text: string, refs: MessageRef[] | undefined, links: MessageLink[] | undefined, openLink: ((href: string) => void) | undefined, opts: SkillPillOptions): DocumentFragment {
   const frag = document.createDocumentFragment();
   for (const seg of splitUserRefs(text, refs)) {
     // a reference word (`@bot >thread %project #room &model ~machine $skill`): a pill in its place (its card says what it is and opens it)
-    frag.appendChild(seg.kind === "text" ? document.createTextNode(seg.text) : makeRefPill(seg.word, seg.ref, opts));
+    frag.appendChild(seg.kind === "text" ? linkedText(seg.text, links, openLink, machine) : makeRefPill(seg.word, seg.ref, opts));
   }
   return frag;
 }
@@ -381,22 +404,9 @@ function attachTimelineCopyHandler(scrollEl: HTMLElement): void {
     if (singleWord) {
       textOut = singleWord;
     } else {
-      const frag = range.cloneContents();
-      const chips = frag.querySelectorAll(".bp-ref-chip[data-ref-word]");
-      const noCopy = frag.querySelectorAll("[data-bp-no-copy]");
-      if (chips.length === 0 && noCopy.length === 0) return;
-      for (const el of noCopy) {
-        el.remove();
-      }
-      for (const chip of chips) {
-        const raw = chip.getAttribute("data-ref-word") || chip.textContent || "";
-        chip.replaceWith(document.createTextNode(raw));
-      }
-      const entries = frag.querySelectorAll(".bp-entry");
-      for (let i = 1; i < entries.length; i++) {
-        entries[i].before(document.createTextNode("\n"));
-      }
-      textOut = frag.textContent ?? "";
+      const said = selectionText(range);
+      if (said === null) return;
+      textOut = said;
     }
     if (e.clipboardData) {
       e.preventDefault();
@@ -619,12 +629,17 @@ export class ChatView {
   private scrollEl: HTMLElement;
   private listEl: HTMLElement;
   private taskHost: HTMLElement;
+  private taskRows: TaskRowView[] = [];
+  private taskPreDispatch: PreDispatchView | null = null;
+  private busyTaskActionId: string | null = null;
   private grantNoticeHost: HTMLElement;
-  private live = new LiveParas((text) => renderMarkdown(text, { onEditor: this.cb.onEditor, onOpenLink: this.cb.onOpenLink, allowRelativePaths: this.allowsRelativePaths() }));
+  private live = new LiveParas((text) => renderMarkdown(text, { linkMachine: machineOf(this.thread), onEditor: this.cb.onEditor, onOpenLink: this.cb.onOpenLink, allowRelativePaths: this.allowsRelativePaths() }));
   private grantNotice: { threadId: string; text: string; stale?: boolean } | null = null;
   private topSpacerEl: HTMLElement;
   private bottomSpacerEl: HTMLElement;
   private olderStatusEl: HTMLElement;
+  private notice = document.createElement("div");
+  private lastNotice: string | null = null;
   private feed: ChatFeed;
   private cb: ChatCallbacks;
   private thread: ThreadItem | null = null;
@@ -637,6 +652,7 @@ export class ChatView {
   private foldRevision = 0;
   private rowHeights = new Map<string, number>();
   private rowCache = new Map<string, CachedRow>();
+  private askSelected = new Map<string, Set<string>>();
   private lastWindow: VirtualWindow = { start: 0, end: -1, topPx: 0, bottomPx: 0, totalPx: 0 };
   private scrollRafId = 0;
   // Coordinates in scroll content space survive native momentum between frames.
@@ -653,7 +669,7 @@ export class ChatView {
   private unanswered: UnansweredNotice | null = null;
   private noProvider: NoProviderNotice | null = null;
   private btwNote: { q: string; a: string } | null = null;
-  private pictures = new Pictures(new ImageUrlCache(), showSmallPicture);
+  private pictures = new Pictures(new ImageUrlCache(), showSmallPicture, pictureState);
 
   private openFolds = new Set<string>();
   private planExpanded = new Set<string>();
@@ -745,7 +761,10 @@ export class ChatView {
     this.grantNoticeHost.className = "bp-chat-grant-notice";
     attachTimelineCopyHandler(this.scrollEl);
     this.scrollEl.append(this.olderStatusEl, this.listEl, this.live.el, this.taskHost, this.grantNoticeHost);
-    container.append(this.bannerEl, this.pushBannerEl, this.scrollEl, this.feed.bar);
+    this.notice.setAttribute("role", "status");
+    this.notice.setAttribute("aria-live", "polite");
+    this.notice.style.cssText = "position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)";
+    container.append(this.notice, this.bannerEl, this.pushBannerEl, this.scrollEl, this.feed.bar);
   }
 
   private renderGrantNotice(): void {
@@ -801,15 +820,37 @@ export class ChatView {
 
   /** Render remote bot task rows + optional pre-dispatch sentence inside the conversation timeline. */
   setBotTasks(rows: TaskRowView[], preDispatch?: PreDispatchView | null): void {
+    this.taskRows = rows;
+    this.taskPreDispatch = preDispatch ?? null;
+    this.renderBotTasks();
+  }
+
+  private renderBotTasks(): void {
     this.taskHost.innerHTML = "";
-    if (rows.length === 0 && !preDispatch) return;
+    if (this.taskRows.length === 0 && !this.taskPreDispatch) return;
     this.taskHost.appendChild(
       renderTaskList(
-        rows,
+        this.taskRows,
         {
-          onAction: (row, actionId) => this.cb.onBotTaskAction?.(row, actionId),
+          busyActionId: this.busyTaskActionId,
+          onAction: async (row, actionId) => {
+            if (this.busyTaskActionId === row.action_id) return;
+            const tid = this.thread?.id ?? "";
+            this.busyTaskActionId = row.action_id;
+            this.renderBotTasks();
+            try {
+              await this.cb.onBotTaskAction?.(row, actionId);
+            } catch {
+              // caller handles/displays errors
+            } finally {
+              if (this.busyTaskActionId === row.action_id) {
+                this.busyTaskActionId = null;
+                if ((this.thread?.id ?? "") === tid) this.renderBotTasks();
+              }
+            }
+          },
         },
-        preDispatch,
+        this.taskPreDispatch,
       ),
     );
   }
@@ -1072,6 +1113,7 @@ export class ChatView {
 
   public setLoading(thread: ThreadItem | null): void {
     this.live.set([]);
+    this.resetNotice(null);
     this.thread = thread;
     this.entries = [];
     this.hasMore = false;
@@ -1095,6 +1137,7 @@ export class ChatView {
 
   public setError(thread: ThreadItem | null, message: string, onRetry: () => void): void {
     this.live.set([]);
+    this.resetNotice(null);
     this.thread = thread;
     this.entries = [];
     this.hasMore = false;
@@ -1129,20 +1172,19 @@ export class ChatView {
 
   /** A new connection to the hub is up: pictures that failed are asked for again. */
   public connected(): void {
+    this.resetNotice(null);
     this.pictures.connected();
   }
 
   public refreshLocale(): void {
-    const savedScroll = this.scrollEl.scrollTop;
     this.feed.localize();
     this.renderOlderStatus();
     this.renderBanners();
     for (const c of this.rowCache.values()) c.dispose?.();
     this.rowCache.clear();
     if (this.thread && this.entries.length > 0) {
-      this.renderEntries(false);
+      this.renderEntries(this.feed.pinned);
     }
-    this.scrollEl.scrollTop = savedScroll;
   }
 
   public setThread(
@@ -1152,6 +1194,7 @@ export class ChatView {
     review: ReviewBar | null,
     unanswered: UnansweredNotice | null,
   ): void {
+    this.resetNotice(thread);
     const switching = (this.thread?.id ?? "") !== (thread?.id ?? "");
     if (switching && this.grantNotice && this.grantNotice.threadId !== (thread?.id ?? "")) {
       this.grantNotice = null;
@@ -1164,6 +1207,7 @@ export class ChatView {
       this.openFolds.clear();
       this.planExpanded.clear();
       this.planRevisingId = "";
+      this.busyTaskActionId = null;
     }
     const opened = switching || this.entries.length === 0;
     this.thread = thread;
@@ -1181,8 +1225,22 @@ export class ChatView {
     this.renderEntries(this.feed.pinned);
   }
 
-  public updateThreadMeta(thread: ThreadItem): void {
+  // Opening or reconnecting sets a baseline. Only the open subscription speaks, never list copies or paragraphs.
+  private resetNotice(thread: ThreadItem | null): void {
+    this.lastNotice = thread ? noticeOf(thread) : null;
+    this.notice.textContent = "";
+  }
+
+  public updateThreadMeta(thread: ThreadItem, fromOpenThread = false): void {
     if (!this.thread || this.thread.id !== thread.id) return;
+    if (fromOpenThread && this.lastNotice !== null) {
+      const next = noticeOf(thread);
+      if (next !== this.lastNotice) {
+        this.lastNotice = next;
+        this.notice.textContent = next === "asking" ? t("ask.input", "The agent asks")
+          : next === "finished" ? t("notify.finished", "Finished") : "";
+      }
+    }
     this.thread = thread;
   }
 
@@ -1201,10 +1259,9 @@ export class ChatView {
     if (this.browserOffered === on) return;
     this.browserOffered = on;
     // by a class: a card drawn anew would lose an answer being written in it
+    const anchor = this.feed.pinned ? null : this.captureViewportAnchor();
     this.listEl.classList.toggle("bp-browser-offered", on);
-    const top = this.scrollEl.scrollTop;
-    this.renderEntries(false);
-    this.scrollEl.scrollTop = top;
+    this.reconcileWindow(this.feed.pinned, -1, anchor ?? undefined);
   }
 
   public setNoProvider(noProvider: NoProviderNotice | null): void {
@@ -1222,11 +1279,12 @@ export class ChatView {
     this.loadingOlder = false;
     this.olderSlowVisible = false;
     this.olderError = "";
+    const follow = this.feed.pinned && this.isNearBottom();
     const prevScrollHeight = this.scrollEl.scrollHeight;
     const prevScrollTop = this.scrollEl.scrollTop;
     const prevRowCount = this.displayRows.length;
     const prevFirstKey = this.displayRows[0]?.key ?? "";
-    const anchor = this.captureViewportAnchor();
+    const anchor = follow ? null : this.captureViewportAnchor();
     const add = older.filter((e) => !isHiddenEntry(e) && !this.entryIndices.has(e.id));
     this.entries = [...add, ...this.entries];
     this.hasMore = hasMore;
@@ -1260,8 +1318,11 @@ export class ChatView {
     // Choose the new window before writing scrollTop. A browser would clamp
     // a large prepend against the old, shorter scrollHeight.
     const target = this.scrollEl.clientHeight > 0 ? prevScrollTop + addedPx : undefined;
-    this.reconcileWindow(false, anchorIdx, anchor ?? undefined, target);
-    if (target === undefined) {
+    // Latest may have been pressed while this page was in flight. Mount the tail
+    // and follow its real end instead of adding an estimated prefix to the old end.
+    if (follow) this.reconcileWindow(true);
+    else this.reconcileWindow(false, anchorIdx, anchor ?? undefined, target);
+    if (!follow && target === undefined) {
       const delta = this.scrollEl.scrollHeight - prevScrollHeight;
       if (delta > 0) this.scrollEl.scrollTop = prevScrollTop + delta;
     }
@@ -1371,6 +1432,7 @@ export class ChatView {
     );
     if (idx < 0) return false;
 
+    this.feed.resume();
     const targetRow = this.displayRows[idx];
     let el = this.scrollEl.querySelector<HTMLElement>(`[data-entry-id="${CSS.escape(entryId)}"]`)
       ?? this.scrollEl.querySelector<HTMLElement>(`[data-entry-id="${CSS.escape(targetRow.key)}"]`);
@@ -1395,6 +1457,7 @@ export class ChatView {
 
   /** Scroll to a pending approval/ask card (or bottom of thread when askId is empty or not found). */
   public scrollToAsk(askId?: string): boolean {
+    this.feed.resume();
     if (askId) {
       if (this.goTo(`ask:${askId}`)) return true;
       const card = this.scrollEl.querySelector<HTMLElement>(`[data-testid="ask-${CSS.escape(askId)}"]`);
@@ -1424,7 +1487,7 @@ export class ChatView {
     }
   }
 
-  private isNearBottom(): boolean { return this.feed.near(); }
+  private isNearBottom(): boolean { return this.feed.following(); }
   private scrollToBottom(): void { this.feed.end(); }
 
   private renderBanners(): void {
@@ -1518,6 +1581,7 @@ export class ChatView {
       close.type = "button";
       close.className = "icon";
       close.textContent = "×";
+      close.setAttribute("aria-label", t("common.close", "Close"));
       close.addEventListener("click", () => { this.btwNote = null; this.renderBanners(); });
       box.append(body, close);
       frag.appendChild(box);
@@ -1528,7 +1592,7 @@ export class ChatView {
   /** The message whose Delete was pressed once (message-delete.ts): Delete and Cancel show in its slot. */
   private readonly deleteAsk = new DeleteAsk();
 
-  /** Delete under a message: a trash shown while the pointer is on the row (always laid out, so nothing moves), then Delete / Cancel in place. */
+  /** Delete under a message: shown on keyboard focus or hover (always laid out, so nothing moves), then Delete / Cancel in place. */
   private makeDeleteSlot(entry: EntryItem): HTMLElement | null {
     if (!this.cb.onDeleteEntry || this.cb.canDeleteEntries?.() === false || !entryDeletable(entry)) return null;
     if (this.deleteAsk.slot(entry.id) === "confirm") {
@@ -1563,9 +1627,10 @@ export class ChatView {
     btn.setAttribute("aria-label", label);
     btn.setAttribute("data-testid", `entry-delete-${entry.id}`);
     btn.append(makeTinyIcon(["M3 6h18", "M8 6V4h8v2", "M19 6l-1 14H6L5 6", "M10 11v6", "M14 11v6"]));
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", (e) => {
       this.deleteAsk.press(entry.id);
       this.renderEntries(false);
+      if (!e.detail) this.scrollEl.querySelector<HTMLButtonElement>(".bp-entry-del-ask button:last-child")?.focus();
     });
     return btn;
   }
@@ -1585,7 +1650,7 @@ export class ChatView {
       copySpan,
     );
     copyBtn.addEventListener("click", () => {
-      navigator.clipboard?.writeText(entry.text || "").then(() => {
+      copyText(entry.text || "").then(() => {
         copySpan.textContent = "✓";
         window.setTimeout(() => { copySpan.textContent = copyLbl; }, 1000);
       }).catch(() => {});
@@ -1659,7 +1724,7 @@ export class ChatView {
             ? t("web.chat.finished.dur", "Finished {time} · {dur}", { time: ts, dur })
             : t("web.chat.finished", "Finished {time}", { time: ts }))
         : "";
-      timeEl.textContent = finished;
+      timeEl.textContent = entry.kind === "note" ? ts : finished;
       foot.append(timeEl, copyBtn, ...(replyable ? [replyBtn] : []), ...(delEl ? [delEl] : []));
     }
     return foot;
@@ -1715,7 +1780,7 @@ export class ChatView {
       }
 
       this.displayCount++;
-      if (entry.kind === "term" && entry.key) {
+      if (hasTermCard(entry)) {
         rows.push({ kind: "entry", key: entry.id, entry });
         continue;
       }
@@ -1796,11 +1861,13 @@ export class ChatView {
       e.at,
       row.prevUserAt ?? 0,
       e.images?.length ?? 0,
+      e.links ? JSON.stringify(e.links) : "",
       e.attachments?.length ?? 0,
       e.attached?.length ?? 0,
       e.files?.length ?? 0,
       e.refs?.length ?? 0,
       e.replyTo?.id ?? "",
+      e.launched?.map((l) => `${l.threadId}:${l.label ?? l.title}`).join(",") ?? "",
       e.push ? `push:${JSON.stringify(e.push.items.map(i => i.project))}:${e.push.acked ? 1 : 0}:${this.expandedPush.has(e.id) ? 1 : 0}:${this.expandedPush.has(`acked:${e.id}`) ? 1 : 0}:${Array.from(this.expandedPush).filter((k) => k.startsWith(`${e.id}:`)).length}` : "",
       delState,
       canDel,
@@ -2124,7 +2191,9 @@ export class ChatView {
         }
       }
     }
-    if (scrollToBottom && !savedRevise) this.scrollToBottom();
+    // Restoring editor focus with preventScroll leaves a pinned reader at
+    // the old pixel offset when history or the editor changes height.
+    if (scrollToBottom && (!savedRevise || this.feed.pinned)) this.scrollToBottom();
     const observed = new Set(this.mountedBounds.map(row => row.el));
     this.mountedBounds = [];
     if (this.rowObserver && vh > 0) {
@@ -2147,17 +2216,18 @@ export class ChatView {
       + (localState === "queued" ? " is-queued" : "");
     row.setAttribute("data-entry-id", entry.id);
 
-    if (entry.kind === "term" && entry.key && this.cb.hub) {
+    if (hasTermCard(entry) && this.cb.hub) {
+      const info = entry.term;
       const slot = document.createElement("div");
       slot.className = "bp-inline-term-slot";
       slot.setAttribute("data-testid", `term-slot-${entry.id}`);
-      slot.textContent = `Loading terminal ${entry.title || entry.key}…`;
+      slot.textContent = `Loading terminal ${info.title || info.key}…`;
       row.appendChild(slot);
 
       let disposed = false;
       let handle: { destroy(): void } | null = null;
       const hub = this.cb.hub;
-      const termUrl = "/assets/terminal.js";
+      const termUrl = assetUrl("terminal.js");
       void import(/* @vite-ignore */ termUrl).then(
         (mod: {
           mountInlineTerminalCard?: (
@@ -2168,11 +2238,10 @@ export class ChatView {
           if (disposed || !mod?.mountInlineTerminalCard) return;
           handle = mod.mountInlineTerminalCard(slot, {
             id: entry.id,
-            key: entry.key!,
-            title: entry.title || entry.label || entry.key!,
-            cols: entry.cols,
-            rows: entry.rows,
-            state: entry.state,
+            key: info.key,
+            title: info.title || info.key,
+            cols: info.cols,
+            rows: info.rows,
             hub,
             initialLight: document.documentElement.dataset.theme === "light",
             onPopOut: (k, title) => this.cb.onOpenSideTerminal?.(k, title),
@@ -2317,12 +2386,14 @@ export class ChatView {
         dismiss.type = "button";
         dismiss.className = "bp-ask-dismiss";
         dismiss.setAttribute("data-testid", `ask-dismiss-${ask.id}`);
-        dismiss.textContent = trs("Dismiss");
+        dismiss.textContent = "×";
+        dismiss.title = t("approval.dismiss", "Dismiss");
+        dismiss.setAttribute("aria-label", dismiss.title);
         dismiss.addEventListener("click", () => this.cb.onAnswerAsk(ask.id, ""));
         top.appendChild(dismiss);
         // Escape inside the card dismisses it too, but never throws typed words away: with some, it only gives the keyboard back
         card.addEventListener("keydown", (e) => {
-          if (e.key !== "Escape" || e.isComposing) return;
+          if (e.key !== "Escape" || isImeEvent(e)) return;
           e.preventDefault();
           e.stopPropagation();
           const typed = card.querySelector<HTMLInputElement>(".bp-ask-other input")?.value.trim();
@@ -2345,7 +2416,11 @@ export class ChatView {
         const hasOptions = Boolean(ask.options && ask.options.length > 0);
         const isMulti = Boolean(ask.multi && hasOptions);
         const showOther = !hasOptions || ask.allowOther === true;
-        const selected = new Set<string>();
+        let selected = this.askSelected.get(ask.id);
+        if (!selected) {
+          selected = new Set<string>();
+          if (isMulti) this.askSelected.set(ask.id, selected);
+        }
         let otherInput: HTMLInputElement | null = null;
         let longerMenu: HTMLElement | null = null;
 
@@ -2382,13 +2457,29 @@ export class ChatView {
             menu.style.background = "var(--view, #0d1016)";
             menu.style.marginTop = "6px";
 
-            const applyChoice = (
+            let deciding = false;
+            const menuButtons: HTMLButtonElement[] = [];
+            const applyChoice = async (
               params: ApprovalDecideParams,
               noticeText: string,
             ) => {
-              this.grantNotice = { threadId: this.thread?.id || "", text: noticeText };
-              this.renderGrantNotice();
-              void this.cb.onDecideApproval?.(params);
+              if (deciding) return;
+              deciding = true;
+              const threadId = this.thread?.id || "";
+              for (const b of menuButtons) b.disabled = true;
+              try {
+                const ok = await this.cb.onDecideApproval?.(params);
+                if (ok !== false && this.thread?.id === threadId) {
+                  this.grantNotice = { threadId, text: noticeText };
+                  this.renderGrantNotice();
+                } else if (ok === false) {
+                  deciding = false;
+                  for (const b of menuButtons) b.disabled = false;
+                }
+              } catch {
+                deciding = false;
+                for (const b of menuButtons) b.disabled = false;
+              }
             };
 
             const nowMs = Date.now();
@@ -2402,12 +2493,13 @@ export class ChatView {
               item.style.border = "0";
               item.style.borderBottom = "1px solid var(--line, #2a2f3a)";
               item.textContent = longerPresetLabel(tool, hours, untilMs);
-              item.addEventListener("click", () =>
-                applyChoice(
+              item.addEventListener("click", () => {
+                void applyChoice(
                   { id: ask.id, scope: "until_time", until_ms: untilMs, deny: false },
                   resolvedGrantNotice(tool, "until_time", hours, untilMs),
-                ),
-              );
+                );
+              });
+              menuButtons.push(item);
               menu.appendChild(item);
             }
             if (projectName) {
@@ -2418,12 +2510,13 @@ export class ChatView {
               projItem.style.textAlign = "left";
               projItem.style.border = "0";
               projItem.textContent = longerProjectLabel(tool, projectName);
-              projItem.addEventListener("click", () =>
-                applyChoice(
+              projItem.addEventListener("click", () => {
+                void applyChoice(
                   { id: ask.id, scope: "this_project", deny: false },
                   resolvedGrantNotice(tool, "this_project", undefined, undefined, projectName),
-                ),
-              );
+                );
+              });
+              menuButtons.push(projItem);
               menu.appendChild(projItem);
             }
 
@@ -2455,7 +2548,8 @@ export class ChatView {
             btn.className = "bp-ask-opt-btn";
             const lbl = document.createElement("span");
             lbl.className = "bp-ask-opt-label";
-            lbl.textContent = isMulti ? `○ ${opt.label}` : opt.label;
+            const isOn = isMulti && selected.has(opt.id);
+            lbl.textContent = isMulti ? `${isOn ? "✓" : "○"} ${opt.label}` : opt.label;
             btn.appendChild(lbl);
             if (opt.primary) {
               btn.classList.add("primary");
@@ -2467,7 +2561,8 @@ export class ChatView {
               btn.appendChild(desc);
             }
             if (isMulti) {
-              btn.setAttribute("aria-pressed", "false");
+              if (isOn) btn.classList.add("selected");
+              btn.setAttribute("aria-pressed", isOn ? "true" : "false");
               btn.addEventListener("click", () => {
                 if (selected.has(opt.id)) {
                   selected.delete(opt.id);
@@ -2519,6 +2614,7 @@ export class ChatView {
             inp.value = this.cb.askWords?.get(ask.id) ?? "";
             inp.addEventListener("input", () => this.cb.askWords?.set(ask.id, inp.value));
             inp.addEventListener("keydown", (e) => {
+              if (isImeEvent(e)) return;
               if (e.key === "Enter") {
                 e.preventDefault();
                 if (isMulti) submitMulti();
@@ -2540,6 +2636,7 @@ export class ChatView {
           card.appendChild(otherRow);
         }
       } else {
+        this.askSelected.delete(ask.id);
         const ans = document.createElement("div");
         ans.className = "bp-ask-answered" + (ask.kind !== "approval" && !(ask.answered ?? "").trim() ? " is-dismissed" : "");
         ans.textContent = formatAnsweredAsk(ask);
@@ -2569,7 +2666,7 @@ export class ChatView {
       rq.setAttribute("data-testid", "entry-reply-quote");
       const go = () => { if (this.cb.onGoToEntry) this.cb.onGoToEntry(to); else this.goTo(to); };
       rq.addEventListener("click", go);
-      rq.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); go(); } });
+      rq.addEventListener("keydown", (e) => { if (!isImeEvent(e) && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); go(); } });
       row.appendChild(rq);
     }
 
@@ -2588,14 +2685,16 @@ export class ChatView {
     if (hasBody) {
       const body = document.createElement("div");
       body.className = "bp-entry-body";
+      const machine = machineOf(this.thread);
+      learnLinks(machine, entry.links);
       if (entry.kind === "user") {
-        body.appendChild(renderUserBody(entry.text || "", entry.refs, {
+        body.appendChild(renderUserBody(machine, (entry.text || "").trimEnd(), entry.refs, entry.links, this.cb.onOpenLink, {
           onOpen: this.cb.onOpenLink ? (path) => this.cb.onOpenLink?.(path) : undefined,
           canOpenRef: this.cb.canOpenRef,
           onOpenRef: this.cb.onOpenRef,
         }));
       } else {
-        body.appendChild(renderMarkdown(entry.kind === "note" && entry.tone === "warn" ? trs(entry.text || "") : entry.text || "", { onEditor: this.cb.onEditor, onOpenLink: this.cb.onOpenLink, files: entry.files, allowRelativePaths: this.allowsRelativePaths() }));
+        body.appendChild(renderMarkdown(entry.kind === "note" && entry.tone === "warn" ? trs(entry.text || "") : entry.text || "", { onEditor: this.cb.onEditor, onOpenLink: this.cb.onOpenLink, files: entry.files, links: entry.links, linkMachine: machine, allowRelativePaths: this.allowsRelativePaths() }));
       }
       row.appendChild(body);
     }
@@ -2686,7 +2785,7 @@ export class ChatView {
         img.alt = p;
         if (openPath) this.makeImageOpenable(img, p, openPath);
         this.pictures.show(img, `${entry.id}|${p}`, async () => {
-          const res = await this.cb.onLoadImage(entry.id, p);
+          const res = await this.cb.onLoadImage(entry.imageEntry ?? entry.id, p);
           return res?.url ?? (res?.mime && res.data ? `data:${res.mime};base64,${res.data}` : "");
         });
         const frame = document.createElement("div");
@@ -2695,6 +2794,34 @@ export class ChatView {
         imgs.appendChild(frame);
       }
       row.appendChild(imgs);
+    }
+
+    const launched = dedupeLaunchedThreads(entry.launched);
+    if (launched.length > 0) {
+      const wrap = document.createElement("div");
+      wrap.className = "bp-launched-row" + (entry.kind === "user" ? " is-user" : "");
+      wrap.setAttribute("data-testid", "entry-launched-row");
+      for (const item of launched) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "bp-push-pill bp-launched-pill";
+        btn.setAttribute("data-testid", "entry-launched-pill");
+        btn.setAttribute("data-thread-id", item.threadId);
+        btn.title = item.label;
+        const branch = makeTinyIcon(["M6 3v12", "M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6z", "M6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6z", "M18 9a9 9 0 0 1-9 9"]);
+        branch.classList.add("bp-launched-branch");
+        const word = document.createElement("span");
+        word.className = "bp-push-link-word";
+        word.textContent = item.label;
+        const arrow = makeTinyIcon(["M7 17 17 7", "M7 7h10v10"]);
+        btn.append(branch, word, arrow);
+        btn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          this.cb.onOpenLink?.(item.url);
+        });
+        wrap.appendChild(btn);
+      }
+      row.appendChild(wrap);
     }
 
     row.appendChild(this.makeEntryActions(entry, entry.kind === "user", prevUserAt));
@@ -2708,7 +2835,7 @@ export class ChatView {
     img.setAttribute("role", "button");
     img.title = t("viewer.open.in.viewer", "Open in the viewer");
     img.addEventListener("click", () => open(path));
-    img.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(path); } });
+    img.addEventListener("keydown", (e) => { if (!isImeEvent(e) && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); open(path); } });
   }
 
   private renderFoldRun({ run, firstId, summary }: Extract<DisplayRow, { kind: "fold" }>, existing?: HTMLElement): HTMLElement {
@@ -2872,20 +2999,20 @@ export class ChatView {
       const copyBtn = document.createElement("button");
       copyBtn.type = "button";
       copyBtn.className = "bp-plan-head-btn";
-      const copyText = t("common.copy", "Copy");
+      const copyWord = t("common.copy", "Copy");
       const copyLbl = document.createElement("span");
-      copyLbl.textContent = copyText;
+      copyLbl.textContent = copyWord;
       copyBtn.append(
         makeTinyIcon(["M9 9h11v11H9z", "M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"]),
         copyLbl,
       );
       copyBtn.addEventListener("click", () => {
-        navigator.clipboard?.writeText(ask.question).then(() => {
+        copyText(ask.question).then(() => {
           copyBtn.classList.add("copied");
           copyLbl.textContent = t("web.clone.copied", "Copied");
           window.setTimeout(() => {
             copyBtn.classList.remove("copied");
-            copyLbl.textContent = copyText;
+            copyLbl.textContent = copyWord;
           }, 1200);
         }).catch(() => {});
       });
@@ -3005,6 +3132,7 @@ export class ChatView {
         };
 
         drawer.addEventListener("keydown", (e) => {
+          if (isImeEvent(e)) return;
           if (e.key === "Escape") {
             e.preventDefault();
             e.stopPropagation();
@@ -3016,6 +3144,7 @@ export class ChatView {
           sendBtn.disabled = inp.value.trim().length === 0;
         });
         inp.addEventListener("keydown", (e) => {
+          if (isImeEvent(e)) return;
           if (e.key === "Enter" && !e.shiftKey) {
             e.preventDefault();
             submitRevision();
@@ -3089,11 +3218,25 @@ export class ChatView {
     ackAll.setAttribute("data-testid", "push-ack-all");
     ackAll.textContent = t("push.card.markallread", "Mark all read");
     ackAll.addEventListener("click", () => {
+      const tid = this.thread?.id ?? "";
+      const changed: string[] = [];
       for (const e of this.entries) {
-        if (e.push) e.push.acked = true;
+        if (e.push && !e.push.acked) {
+          e.push.acked = true;
+          changed.push(e.id);
+        }
       }
-      if (this.thread) this.cb.onAckAllPush?.(this.thread.id);
       this.renderEntries(false);
+      if (!tid) return;
+      Promise.resolve(this.cb.onAckAllPush?.(tid)).catch(() => {
+        if (this.thread?.id !== tid) return;
+        let any = false;
+        for (const id of changed) {
+          const cur = this.entries.find((x) => x.id === id)?.push;
+          if (cur && cur.acked) { cur.acked = false; any = true; }
+        }
+        if (any) this.renderEntries(false);
+      });
     });
     row.append(jump, ackAll);
     this.pushBannerEl.replaceChildren(row);
@@ -3129,7 +3272,7 @@ export class ChatView {
       this.renderEntries(false);
     };
     const md = (text: string): DocumentFragment =>
-      renderMarkdown(text, { onEditor: this.cb.onEditor, onOpenLink: this.cb.onOpenLink, files: entry.files, allowRelativePaths: false });
+      renderMarkdown(text, { onEditor: this.cb.onEditor, onOpenLink: this.cb.onOpenLink, files: entry.files, links: entry.links, linkMachine: machineOf(this.thread), allowRelativePaths: false });
     /** A field's Markdown, or its plain words from a hub that sends none. */
     const rich = (cls: string, mdText: string | undefined, plain: string | undefined): HTMLElement => {
       const box = el("div", cls);
@@ -3180,7 +3323,7 @@ export class ChatView {
       rcpt.tabIndex = 0;
       const open = () => { this.expandedPush.add(ackKey); this.renderEntries(false); };
       rcpt.addEventListener("click", open);
-      rcpt.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); } });
+      rcpt.addEventListener("keydown", (e) => { if (!isImeEvent(e) && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); open(); } });
       const ok = el("span", "bp-push-receipt-ok");
       ok.appendChild(makeTinyIcon(["M20 6 9 17l-5-5"]));
       rcpt.append(
@@ -3203,11 +3346,21 @@ export class ChatView {
       else { btn.title = t("push.card.markread", "Mark read"); btn.setAttribute("aria-label", btn.title); btn.appendChild(makeTinyIcon(["M20 6 9 17l-5-5"])); }
       btn.addEventListener("click", (ev) => {
         ev.stopPropagation();
+        const prev = acked;
         const next = !acked;
+        const tid = this.thread?.id ?? "";
+        const wasExpanded = this.expandedPush.has(ackKey);
         push.acked = next;
         if (next) this.expandedPush.delete(ackKey);
-        this.cb.onAckPush?.(entry.id, next);
         this.renderEntries(false);
+        Promise.resolve(this.cb.onAckPush?.(entry.id, next)).catch(() => {
+          if (this.thread?.id !== tid) return;
+          const cur = this.entries.find((x) => x.id === entry.id)?.push;
+          if (!cur || cur.acked !== next) return;
+          cur.acked = prev;
+          if (wasExpanded) this.expandedPush.add(ackKey);
+          this.renderEntries(false);
+        });
       });
       return btn;
     };
@@ -3221,7 +3374,7 @@ export class ChatView {
       copyBtn.append(makeTinyIcon(["M9 9h11v11H9z", "M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"]), copySpan);
       copyBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
-        navigator.clipboard?.writeText(entry.text || "").then(() => {
+        copyText(entry.text || "").then(() => {
           copySpan.textContent = "✓";
           window.setTimeout(() => { copySpan.textContent = copyLbl; }, 1000);
         }).catch(() => {});
@@ -3324,7 +3477,7 @@ export class ChatView {
           if ((ev.target as HTMLElement).closest("a, button") || (window.getSelection()?.toString() ?? "") !== "") return;
           toggle(rowKey);
         });
-        row.addEventListener("keydown", (e) => { if (e.target === row && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); toggle(rowKey); } });
+        row.addEventListener("keydown", (e) => { if (!isImeEvent(e) && e.target === row && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); toggle(rowKey); } });
       }
       const top = el("div", "bp-push-row-top");
       top.append(kind(item.tone, item.badge || "UPDATE", !acked), ...projectLabel(item));

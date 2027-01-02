@@ -38,9 +38,55 @@ export function queueEditText(b: QueueButton, reply: unknown): string {
   return reply && typeof reply === "object" ? str((reply as Record<string, unknown>).text) : "";
 }
 
+/** Press a row's button; the text an Edit gives back. An Edit whose answer was lost with the line (`cut`) may have taken the message out: when the
+ *  line is back (`again` reads the queue) and it does not wait there any more, its words are those the button held. */
+export async function pressQueue(b: QueueButton, press: () => Promise<unknown>, cut: (e: unknown) => boolean, again: () => Promise<unknown>): Promise<string> {
+  try {
+    return queueEditText(b, await press());
+  } catch (e) {
+    const [msg, text] = b.value.split(/\x1f([^]*)/);
+    if (!cut(e) || !queueEditText(b, { text }) || parseQueue(await again())?.rows.some((r) => r.msg === msg)) throw e;
+    return text;
+  }
+}
+
 /** A draft with an edited message put back: after what is being typed, as the desktop does (session/composer.rs q-edit). */
 export function draftWithEdit(draft: string, text: string): string {
   return draft.trim() ? `${draft}\n\n${text}` : text;
+}
+
+/** Put an edited queued message's text back into its thread's draft: into the composer if that thread is still on screen,
+ *  else into `draftStore` so switching threads while `queue.act` is in flight never drops the message. */
+export function restoreQueueEdit(
+  thread: string,
+  text: string,
+  selectedThreadId: string,
+  composer: { getDraft(): string; setDraft(text: string): void },
+  draftStore: { get(thread: string): string; set(thread: string, text: string): void },
+): void {
+  if (!text || !thread) return;
+  if (thread === selectedThreadId) {
+    const next = draftWithEdit(composer.getDraft(), text);
+    composer.setDraft(next);
+    draftStore.set(thread, next);
+  } else {
+    draftStore.set(thread, draftWithEdit(draftStore.get(thread), text));
+  }
+}
+
+/** Per-thread sequence gate so an older `thread.queue` reply never replaces a newer one. */
+export class QueueRefreshGate {
+  private seq = new Map<string, number>();
+
+  next(thread: string): number {
+    const n = (this.seq.get(thread) ?? 0) + 1;
+    this.seq.set(thread, n);
+    return n;
+  }
+
+  current(thread: string, token: number): boolean {
+    return this.seq.get(thread) === token;
+  }
 }
 
 export class QueueStrip {

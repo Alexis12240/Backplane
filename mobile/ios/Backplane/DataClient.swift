@@ -94,13 +94,24 @@ final class DataClient {
     private(set) var hasAttemptedConnect = false
     // the hub's restarts (feature `restarting`, HubRestart): what the connection strip shows, kept current by one timer
     private(set) var restartLine: HubRestart.Line = .usual
+    @ObservationIgnored private var favorites: [String: [DFavorite]] = [:]   // the starred models as last listed, by whose models they are (modelsPlace)
     @ObservationIgnored private var restarting: HubRestart.Note?   // the last hub.restarting since the last hello
     @ObservationIgnored private var hubBack: HubRestart.Note?      // hello.hubBack, as this connection joined
     @ObservationIgnored private var backShown = ""                  // the hubBack `at` already shown: once each
     @ObservationIgnored private var restartTimer: Task<Void, Never>?
     private(set) var needsRepair = false { didSet { if needsRepair { logPair("screen", "re-pair") } } }
     private(set) var failure = ""
-    private(set) var projects: [DProject] = []
+    private(set) var projects: [DProject] = [] { didSet { refreshProjectLinks() } }
+    private(set) var projectLinks = DProjectLinks()
+    @ObservationIgnored private var projectTitles: [String: String] = [:]
+    private func refreshProjectLinks() {
+        // projects.list is paged. The sidebar may already know projects outside its first page.
+        var titles = Dictionary(sectionProjectRefs.map { ($0.id, $0.title) }, uniquingKeysWith: { first, _ in first })
+        for p in projects { titles[p.id] = p.title }
+        guard titles != projectTitles else { return }
+        projectTitles = titles
+        projectLinks = DProjectLinks(titles.map { ($0.key, $0.value) })
+    }
     private(set) var threads: [DThread] = []
     private(set) var entries: [String: [DEntry]] = [:]
     // the open thread's reply as far as it is written (LiveParas.swift): never in `entries`, so never saved or found; the voice reads its own (HandsFree)
@@ -208,6 +219,9 @@ final class DataClient {
     private(set) var outbox = Outbox()
     /// Texts of the outbox whose first send is on its way: client ids.
     private var going: Set<String> = []
+    // New sends must still queue behind replaying texts. The flush and row buttons skip them.
+    private var replaying: Set<String> = []
+    private var inFlightTexts: Set<String> { going.union(replaying) }
     /// a thread's last refusal or failed press in the strip, in the hub's words
     private(set) var queueError: [String: String] = [:]
     /// text put back into a thread's draft from outside the composer (Edit, a refusal): the open composer reads `drafts` again when `rev` moves
@@ -221,6 +235,10 @@ final class DataClient {
     var suggestAway = SuggestAway()
     var pendingImages: [String: [Data]] = [:] { didSet { for t in Set(oldValue.keys).union(pendingImages.keys) where oldValue[t] != pendingImages[t] { picturesOfDraft(t) } } }
     var pendingFiles: [String: [DAttachedFile]] = [:]
+    /// What was boxed in the viewer, waiting with a thread's next message (BoxSelect.swift); its picture waits in `pendingImages`
+    var pendingSelections: [String: [DesignSelection]] = [:]
+    /// What agents do to the designs right now (AgentLive.swift)
+    let agentLive = AgentLive()
     @ObservationIgnored private var uploadTasks: [String: [(UUID, Task<Void, Never>)]] = [:]
     // Project management panels (BOM, Checks, Lifecycle, Plan, Fab) watched via mgmt.watch & info pushes
     private(set) var mgmt: [String: Data] = [:]
@@ -305,6 +323,10 @@ final class DataClient {
     private(set) var connection = 0
     @ObservationIgnored private var nextId = 1
     @ObservationIgnored private var calls: [Int: CheckedContinuation<Data, Error>] = [:]
+    /// The calls whose result is wanted in the hub's own bytes, not written again (`callRaw(asSent:)`)
+    @ObservationIgnored private var asSent: Set<Int> = []
+    @ObservationIgnored private let heldSections = HeldReply()
+    @ObservationIgnored private let heldSwarms = HeldReply()
     @ObservationIgnored private var backoff = 0.25
     @ObservationIgnored private var reconnectTask: Task<Void, Never>?
     @ObservationIgnored private var watchdog: Task<Void, Never>?
@@ -335,7 +357,7 @@ final class DataClient {
             links = []
             pairingUnavailable = true
         }
-        #if DEBUG || BP_MEASURE
+        #if DEBUG || BP_MEASURE || targetEnvironment(simulator)
         if let l = ProcessInfo.processInfo.environment["BACKPLANE_LINK"] { links = l.split(separator: " ").map(String.init); pairingUnavailable = false; if ProcessInfo.processInfo.environment["BACKPLANE_LINK_KEEP"] == "1" { PairingStore.save(links) } }
         #endif
         restoreStreamerNames()
@@ -494,11 +516,11 @@ final class DataClient {
         guard Pairing.key(link) != nil else { pairingError = "Enter the hub's address or pairing link."; return }
         explicitlyUnpaired = false
         pairingUnavailable = false
-        let changed = Pairing.key(links.first ?? "") != Pairing.key(link)
+        let previous = usingKey
         links = HubList.adopt(links, link, key: Pairing.key)
         PairingStore.save(links)
         needsRepair = false; adding = false; uberAfterPair = true
-        if changed { reset(); loadCache() }
+        HubList.restoreAfterPairing(from: previous, to: usingKey, cache: { reset(); loadCache() }, outbox: loadOutbox)
         connect()
     }
     // MARK: Cloud Hubs (EnterprisePush.swift): a Cloud Hub is a hub like any other, reached at its address on the person's Enterprise server
@@ -543,6 +565,7 @@ final class DataClient {
     func forgetHub(_ key: String) {
         let current = Pairing.key(link ?? "") == key
         uploads.forget(key); sentPhotos.forget(key)
+        for b in BoxDraft.of(key, roomPostings.keys) { roomPostings[b] = nil }
         for b in BoxDraft.of(key, drafts.keys) { putDraft(b, "") }
         try? FileManager.default.removeItem(at: Self.outboxURL(key))
         try? FileManager.default.removeItem(at: Self.cacheURL(for: key))
@@ -555,6 +578,8 @@ final class DataClient {
         if link != nil { connect() } else { conn = .offline }
     }
     private func reset() {
+        for tid in Array(photoBatches.keys) { expirePhotos(tid) }
+        photoBatches.removeAll()
         saveTask?.cancel(); shellTask?.cancel(); shellTask = nil
         if let hub = shellOwed { snapshotStore.saveShellAsync(shellSnapshot(hub)) } // another hub is next: what was held of this one goes to disk now
         shellOwed = nil; shellHold = ShellHold(); placeSaved = nil
@@ -637,7 +662,7 @@ final class DataClient {
         openingThread = nil
         inflater = nil
         for (_, k) in calls { k.resume(throwing: DError(code: "OFFLINE", message: "Offline")) }
-        calls = [:]
+        calls = [:]; asSent = []
         listSub = 0; threadSub = 0
         live.clear()
         mgmtAsked = ""
@@ -868,10 +893,13 @@ final class DataClient {
         guard !onHome, !probing, let home = homeLink, let main = links.first, let since = downSince else { return }
         let down = Date().timeIntervalSince(since)
         guard HubList.onHome(main: Pairing.key(main) ?? "", home: homeKey, now: false, down: down, homeUp: true, mainUp: false) else { return }
+        let probe = HubList.Probe(main: main, home: home, outage: since)
         probing = true
         Task {
             defer { probing = false }
             let up = await Self.answers(home)
+            guard let current = links.first, let fallback = homeLink,
+                  probe == HubList.Probe(main: current, home: fallback, outage: downSince) else { return }
             guard !onHome, HubList.onHome(main: Pairing.key(main) ?? "", home: homeKey, now: false, down: down, homeUp: up, mainUp: false) else { return }
             logPair("home", homeKey)
             close(); onHome = true; reset(); loadCache(); loadOutbox(); connect()
@@ -880,6 +908,7 @@ final class DataClient {
                     try? await Task.sleep(for: .seconds(10))
                     guard let self, self.onHome, let m = self.links.first else { return }
                     let back = await Self.answers(m)
+                    guard !Task.isCancelled, self.onHome, self.links.first == m, self.homeLink == home else { return }
                     if !HubList.onHome(main: Pairing.key(m) ?? "", home: self.homeKey, now: true, down: 0, homeUp: true, mainUp: back) {
                         self.logPair("back", Pairing.key(m) ?? "")
                         self.close(); self.leaveHome(); self.reset(); self.loadCache(); self.loadOutbox(); self.connect(); return
@@ -917,11 +946,12 @@ final class DataClient {
             commands = ((o["commands"] as? [[String: Any]]) ?? []).map { Word(word: $0["word"] as? String ?? "", label: $0["label"] as? String ?? "", desc: $0["desc"] as? String ?? "") }
             restarting = nil
             if let b = HubRestart.back(o["hubBack"]), b.at != backShown { backShown = b.at; hubBack = HubRestart.Note(text: b.text, heard: Date()) } else { hubBack = nil }
-            needsRepair = false; conn = .online; pieceTask?.cancel(); uploads.wake(); failure = ""; backoff = 0.25; plots.reset(); voice.connected()
+            needsRepair = false; conn = .online; pieceTask?.cancel(); uploads.wake(); failure = ""; backoff = 0.25; plots.reset(); agentLive.clear(); voice.connected()
             heardStreamer(o["streamer"] as? Bool)
             if !onHome { downSince = nil }
             Task { await self.synchronise(g) }
             heardOffer(o["hubOffer"] as? String ?? "")
+            heardFavorites(o["favoriteModels"])
             noProvider = DNoProvider.of(o["noProvider"])
             if let s = o["notifySound"] as? Bool { notifySoundEnabled = s }
             if let v = o["notifySoundVolume"] as? Int { notifySoundVolume = max(0, min(100, v)) }
@@ -929,8 +959,9 @@ final class DataClient {
             needsSoundTracker.reset()
         case "reply":
             guard let id = o["id"] as? Int ?? (o["id"] as? Double).map(Int.init), let k = calls.removeValue(forKey: id) else { return }
+            let raw = asSent.contains(id) ? BytePatch.objectResult(data, id: id, reply: o) : nil
             if o["ok"] as? Bool == true {
-                k.resume(returning: o["result"].flatMap { $0 is NSNull ? nil : WireJSON.data($0) } ?? Data("{}".utf8))
+                k.resume(returning: raw ?? o["result"].flatMap { $0 is NSNull ? nil : WireJSON.data($0) } ?? Data("{}".utf8))
             } else if let e = o["error"] as? [String: Any] {
                 k.resume(throwing: DError(code: e["code"] as? String ?? "ERROR", message: e["message"] as? String ?? ""))
             } else { k.resume(throwing: DError(code: o["errorCode"] as? String ?? "ERROR", message: o["error"] as? String ?? "The hub refused")) }
@@ -975,24 +1006,34 @@ final class DataClient {
         mgmtRev += 1
     }
 
-    private func callRaw(_ m: String, _ p: [String: Any] = [:], wait: Double = 25) async throws -> Data {
+    private func callRaw(_ m: String, _ p: [String: Any] = [:], wait: Double? = nil, asSent sent: Bool = false) async throws -> Data {
         guard conn != .offline, let task else { throw DError(code: "OFFLINE", message: "Offline") }
         let id = nextId; nextId += 1
         guard let msg = WireJSON.data(["id": id, "m": m, "p": p]) else { throw DError(code: "BAD_PARAMS", message: "Not JSON: \(m)") }
+        let page = p["page"] as? String ?? ""
+        if sent { asSent.insert(id) }
+        defer { asSent.remove(id) }
         return try await withCheckedThrowingContinuation { k in
             calls[id] = k
             task.send(.string(String(decoding: msg, as: UTF8.self))) { [weak self] e in
                 if let e { Task { @MainActor in self?.calls.removeValue(forKey: id)?.resume(throwing: e) } }
             }
             Task { [weak self] in
-                try? await Task.sleep(for: .seconds(wait))
+                try? await Task.sleep(for: .seconds(wait ?? ConnectLifecycle.callWait(m, page: page)))
                 self?.calls.removeValue(forKey: id)?.resume(throwing: DError(code: "TIMEOUT", message: "The hub did not answer"))
             }
         }
     }
 
     func call<T: Decodable>(_ m: String, _ p: [String: Any] = [:], as: T.Type = T.self) async throws -> T {
-        let data = try await callRaw(m, p)
+        // The two bundled reads can carry hundreds of rows. Decode the hub's result
+        // directly instead of serialising the parsed object back to JSON first.
+        let data = try await callRaw(m, p, asSent: m == "thread.open" || m == "shell.sync")
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+    /// `call` for an answer read again and again: the hub may send what changed in the one `held` has.
+    private func callHeld<T: Decodable>(_ held: HeldReply, _ m: String, _ p: [String: Any], as: T.Type = T.self) async throws -> T {
+        let data = try await held.read { have in try await callRaw(m, p.merging(["have": have]) { $1 }, asSent: true) }
         return try JSONDecoder().decode(T.self, from: data)
     }
 
@@ -1133,7 +1174,7 @@ final class DataClient {
     }
     func refresh() async { guard conn == .online else { return }; let g = gen; _ = try? await loadProjects(g); _ = try? await loadThreads(g); await loadLocks(); await loadHistory(); await loadSwarms(); await loadSections() }
     // MARK: The sidebar's sections (feature sections, docs/ALWAYS-ON.md section 8): Needs you, Pinned, Active, the groups, Quiet, as the hub presents them
-    private(set) var sections: [DSection] = []
+    private(set) var sections: [DSection] = [] { didSet { refreshProjectLinks() } }
     private(set) var groupsTo: [DGroupTo] = []
     private(set) var sideTabs: [DSideTab] = []
     private var streamerChoices = (try? JSONDecoder().decode([String: StreamerChoice].self,
@@ -1221,7 +1262,8 @@ final class DataClient {
     private(set) var sectionsOpen = Set(UserDefaults.standard.stringArray(forKey: "data.sections.open") ?? [])
     func loadSections() async {
         let asked = machine
-        guard has("sections"), let r: DSections = try? await call("sidebar.sections", machineQ(["open": Array(sectionsOpen)])),
+        guard has("sections"),
+              let r: DSections = try? await callHeld(heldSections, "sidebar.sections", machineQ(["open": Array(sectionsOpen)])),
               asked == machine else { return } // (another machine was picked meanwhile: its own read is on the way)
         takeChips(r.machines)
         var changed = false
@@ -1240,7 +1282,11 @@ final class DataClient {
     private func why(_ e: Error) -> String { conn == .online ? e.localizedDescription : Tr.t("Not connected to the hub.") }
     /// `sidebarAct` for a press in a row's menu, on its buttons or by a swipe: a refusal is shown.
     func rowAct(_ action: String, _ value: String) async {
-        do { let _: DEmpty = try await call("sidebar.act", ["action": action, "value": value]) }
+        let source = hubKey
+        do {
+            let _: DEmpty = try await call("sidebar.act", ["action": action, "value": value])
+            if action == "mark-all-read" && source == hubKey { await syncPush() }
+        }
         catch { refused(error) }
         await loadSections()
     }
@@ -1251,8 +1297,9 @@ final class DataClient {
     func visitProject(_ key: String) async { guard has("sections"), !key.isEmpty else { return }; _ = try? await call("sidebar.act", ["action": "project-page", "value": key]) as DEmpty }
     /// A section row's menu item for a thread of this hub (the hub's `menu`: pin, unpin, settle, unsettle, archive): `thread.act`, then the sections as the hub has them now.
     func sectionThreadAct(_ id: String, _ action: String) async { await threadAct(id, action); await loadSections() }
-    func projectPage(_ key: String, done: Bool, older: Bool = false) async -> DProjectPage? {
-        guard has("sections"), let r: DSections = try? await call("sidebar.sections", ["open": Array(sectionsOpen) + (older ? ["page-older"] : []), "page": key, "pageDone": done]) else { return nil }
+    func projectPage(_ key: String, done: Bool, older: Bool = false) async throws -> DProjectPage? {
+        guard has("sections") else { return nil }
+        let r: DSections = try await call("sidebar.sections", ["open": Array(sectionsOpen) + (older ? ["page-older"] : []), "page": key, "pageDone": done])
         return r.page
     }
     private var sectionsDue = false
@@ -1377,7 +1424,7 @@ final class DataClient {
         var q: [String: Any] = ["limit": 200]; if split { q["settled"] = false }
         let r: DThreadsPage = try await call("threads.list", machineQ(q)); guard g == gen else { return }; takeChips(r.machines)
         flushLists()
-        threads = r.threads.sorted { $0.updatedAt > $1.updatedAt } + (split ? threads.filter { old in old.settled && !r.threads.contains(where: { $0.id == old.id }) } : [])
+        threads = r.threads.sorted { $0.updatedAt > $1.updatedAt } + (split ? ThreadGroups.retained(threads, live: r.threads) : [])
         listsLoaded = true; scheduleSave()
         if split { for p in settledOpen { await loadSettled(p, g: g) } }
         await parentsOf(g)
@@ -1604,8 +1651,16 @@ final class DataClient {
     }
     // the thread's screen is up: how long since the touch (or the open call), and whether it had a saved copy to show
     func shown(_ id: String, hadCopy: Bool) {
-        #if DEBUG || BP_MEASURE
+        #if DEBUG || BP_MEASURE || targetEnvironment(simulator)
         let t0 = touched.removeValue(forKey: id) ?? DispatchTime.now().uptimeNanoseconds
+        #if targetEnvironment(simulator)
+        if ProcessInfo.processInfo.environment["BP_STACK_CHECK"] == "1", hadCopy,
+           let saved = entries[id], saved.contains(where: { $0.tool != nil }),
+           saved.contains(where: { !$0.attachments.isEmpty }),
+           saved.contains(where: { $0.text.contains("```swift") && !$0.links.isEmpty }) {
+            NSLog("BP stack rich thread")
+        }
+        #endif
         NSLog("Backplane open cached=%@ ms=%.1f", String(hadCopy), Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6)
         #endif
     }
@@ -1678,7 +1733,7 @@ final class DataClient {
         olderRequests[id] = token
         Task {
             defer { if olderRequests[id] == token { olderRequests[id] = nil } }
-            let raw = try? await callRaw("thread.entries", ["thread": id, "limit": 40, "before": cursor])
+            let raw = try? await callRaw("thread.entries", ["thread": id, "limit": 40, "before": cursor], asSent: true)
             guard olderRequests[id] == token, older[id] == cursor else { return }
             guard let raw else { olderFailed.insert(id); return }
             let page = await Task.detached(priority: .userInitiated) { () -> DEntriesPage? in
@@ -1721,6 +1776,7 @@ final class DataClient {
         guard let k = o["k"] as? String else { return }
         if k == "btw", let th = o["thread"] as? String, let q = o["q"] as? String, btw[th]?.q == q { btw[th] = Btw(q: q, a: o["a"] as? String ?? ""); return }
         if k == "term" { terms.push(o); return }
+        if k == "viewer.agent_activity" { agentLive.receive(o); return }
         if k == "clone" { if let j = WireJSON.decode(o["clone"], as: DCloneJob.self), !j.id.isEmpty { cloneJobs[j.id] = j }; return }
         if k == "clone.repos" { cloneReposGen += 1; return }
         if k == "clone.signin" { if let s = WireJSON.decode(o["signin"], as: DCloneSignin.self) { cloneSignin = s }; return }
@@ -1791,14 +1847,22 @@ final class DataClient {
             }
         case "swarm":
             if let r = o["room"] as? String { swarmMoved[r, default: 0] += 1; swarmsMoved() }
+        case "favorites":
+            heardFavorites(o["favorites"])
         case "notifySound":
             if let s = o["notifySound"] as? Bool { notifySoundEnabled = s }
             if let v = o["notifySoundVolume"] as? Int { notifySoundVolume = max(0, min(100, v)) }
             else if let v = o["notifySoundVolume"] as? Double { notifySoundVolume = max(0, min(100, Int(v.rounded()))) }
         case "notify":
-            notified(o)
+            notified(o); sectionsMoved()
         case "clear":
-            Task { await self.cleared(o["keys"] as? [String] ?? [], badge: o["badge"] as? Int) }
+            let all = o["all"] as? Bool ?? false, source = hubKey
+            // After Mark all as read, ask this same hub for any alerts that still count.
+            Task {
+                await self.cleared(o["keys"] as? [String] ?? [], badge: o["badge"] as? Int, hub: source)
+                if all && self.hubKey == source { await self.syncPush() }
+            }
+            sectionsMoved()
         case "turn":
             flushText()
             if let tid = o["thread"] as? String, let s = o["state"] as? String, let i = threads.firstIndex(where: { $0.id == tid }) {
@@ -1898,9 +1962,10 @@ final class DataClient {
     /// `voice`: dictated (what the hub tells the agent of it, voice/mark.rs). The message's client id.
     /// `reply`: the message this one answers (the composer's strip, feature `reply`); the strip is dropped once it is sent.
     /// `files`: uploaded already (attachFile); each goes as an `[attachment: <path>]` line under the words (DAttachedFile.join).
+    /// `selections`: what was boxed in the viewer; each goes as lines under the words (DesignSelection.join), its picture among `images`.
     /// `refs`: what the composer knows of the text's reference words, so the message shows its pills before the hub's entry (which carries its own) is here.
-    @discardableResult func send(_ tid: String, _ text: String, images: [Data] = [], voice: [String: Any]? = nil, reply: DReplyRef? = nil, files: [DAttachedFile] = [], refs: [DWordRef] = []) -> String {
-        let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    @discardableResult func send(_ tid: String, _ text: String, images: [Data] = [], voice: [String: Any]? = nil, reply: DReplyRef? = nil, files: [DAttachedFile] = [], selections: [DesignSelection] = [], refs: [DWordRef] = []) -> String {
+        let words = DesignSelection.join(text.trimmingCharacters(in: .whitespacesAndNewlines), selections)
         let text = DAttachedFile.join(words, files)
         guard !text.isEmpty || !images.isEmpty else { return "" }
         markLocalAction("send"); SurfaceCenter.shared.voice.cut(usingKey, thread: tid)
@@ -1935,10 +2000,16 @@ final class DataClient {
     func dropReply(_ tid: String) { replying[tid] = nil }
     func hasActiveUploads(_ tid: String) -> Bool { !(uploadTasks[tid] ?? []).isEmpty }
     func hasPendingAttachments(_ tid: String) -> Bool {
-        !(pendingImages[tid] ?? []).isEmpty || !(pendingFiles[tid] ?? []).isEmpty || hasActiveUploads(tid)
+        !(pendingImages[tid] ?? []).isEmpty || !(pendingFiles[tid] ?? []).isEmpty || !(pendingSelections[tid] ?? []).isEmpty || hasActiveUploads(tid)
     }
-    func trackUpload(_ tid: String, _ operation: @escaping @MainActor () async -> Void) {
-        let token = UUID()
+    var photoBatches: [String: PhotoBatch] = [:]
+    func expirePhotos(_ tid: String) {
+        guard let batch = photoBatches[tid], batch.busy else { return }
+        photoBatches[tid]?.expire()
+        for (ticket, task) in uploadTasks[tid] ?? [] where batch.jobs.contains(ticket) { task.cancel() }
+        uploadTasks[tid]?.removeAll { batch.jobs.contains($0.0) }
+    }
+    func trackUpload(_ tid: String, token: UUID = UUID(), _ operation: @escaping @MainActor () async -> Void) {
         let task = Task { @MainActor [weak self] in
             defer {
                 self?.uploadTasks[tid]?.removeAll { $0.0 == token }
@@ -1958,6 +2029,14 @@ final class DataClient {
         pendingImages[tid] = nil; uploads.giveBack(up ?? [])
         let files = pendingFiles.removeValue(forKey: tid) ?? []
         return (imgs, files)
+    }
+    /// These went with a command: what was attached since stays.
+    func dropPending(_ tid: String, images: [Data], files: [DAttachedFile]) {
+        var left = pendingImages[tid] ?? []
+        for d in images { if let i = left.firstIndex(of: d) { left.remove(at: i) } }
+        if !images.isEmpty { pendingImages[tid] = left.isEmpty ? nil : left }
+        let kept = (pendingFiles[tid] ?? []).filter { !files.contains($0) }
+        if !files.isEmpty { pendingFiles[tid] = kept.isEmpty ? nil : kept }
     }
     func restorePendingAttachments(_ tid: String, images: [Data], files: [DAttachedFile]) {
         if !images.isEmpty {
@@ -2090,7 +2169,7 @@ final class DataClient {
             while true {
                 guard at(hub) else { if !wait || !links.contains(where: { Pairing.key($0) == hub }) { return }; try? await Task.sleep(for: .seconds(1)); continue }
                 guard let it = outbox.items.first(where: { $0.clientId == id }) else { break }
-                if going.contains(id) { try? await Task.sleep(for: .milliseconds(50)); continue } // on its way by itself
+                if inFlightTexts.contains(id) { try? await Task.sleep(for: .milliseconds(50)); continue } // on its way by itself
                 if await sendKept(it, hub) { break }
                 if at(hub) { guard let s = again.next() else { break }; try? await Task.sleep(for: .seconds(s)) }
             }
@@ -2119,7 +2198,7 @@ final class DataClient {
             var p: [String: Any] = ["thread": tid, "text": text, "clientId": cid]
             if let voice { p["voice"] = voice }
             if let reply { p["replyTo"] = reply }
-            if let keys { p["attachments"] = keys.map { ["key": $0.key, "name": $0.name, "mime": $0.mime, "bytes": $0.bytes.count] as [String: Any] } }
+            if let keys { p["attachments"] = Self.keysParam(keys) }
             else if !images.isEmpty { p["attachments"] = Self.attachmentsParam(images) }
             let r: DEntryReply = try await call("message.send", p)
             if !images.isEmpty { sentPhotos.drop(cid) } else { going.remove(cid); if hubKey == hub, outbox.remove(cid) != nil { saveOutbox() } }
@@ -2173,7 +2252,7 @@ final class DataClient {
 
     // MARK: the strip over the composer (feature queue) and this phone's outbox
     /// What the strip shows: the hub's rows while connected (they are stale otherwise), then this phone's unsent ones.
-    func queueRows(_ tid: String) -> [DQueueRow] { (conn == .online ? queues[tid] ?? [] : []) + outbox.rows(tid, going: going) }
+    func queueRows(_ tid: String) -> [DQueueRow] { (conn == .online ? queues[tid] ?? [] : []) + outbox.rows(tid, going: inFlightTexts) }
     func loadQueue(_ tid: String) async {
         guard has("queue"), let r: DQueueReply = try? await call("thread.queue", ["thread": tid]) else { return }
         queues[tid] = r.rows.isEmpty ? nil : r.rows
@@ -2182,8 +2261,8 @@ final class DataClient {
     func queueAct(_ tid: String, _ b: DQueueButton) async {
         queueError[tid] = nil
         switch b.action {
-        case Outbox.edit: if let it = outbox.remove(b.value) { saveOutbox(); backToDraft(tid, it.text) }
-        case Outbox.remove: outbox.remove(b.value); saveOutbox()
+        case Outbox.edit: if let it = outbox.takeUnsent(b.value, thread: tid, going: inFlightTexts) { saveOutbox(); backToDraft(tid, it.text) }
+        case Outbox.remove: if outbox.takeUnsent(b.value, thread: tid, going: inFlightTexts) != nil { saveOutbox() }
         default:
             do {
                 let r: DQueueActReply = try await call("queue.act", ["thread": tid, "action": b.action, "value": b.value])
@@ -2202,10 +2281,12 @@ final class DataClient {
     private func flushOutbox(_ g: Int) async {
         guard !flushing else { return }
         flushing = true; defer { flushing = false }
-        while g == gen, conn == .online, let it = outbox.next(behind: lanes.busy, going: going) { if await !sendKept(it, hubKey) { return } }
+        while g == gen, conn == .online, let it = outbox.next(behind: lanes.busy, going: inFlightTexts) { if await !sendKept(it, hubKey) { return } }
     }
     /// One of the outbox to the hub. False: no answer, it stays.
     private func sendKept(_ it: Outbox.Item, _ hub: String) async -> Bool {
+        guard replaying.insert(it.clientId).inserted else { return false }
+        defer { replaying.remove(it.clientId) }
         if entries[it.thread]?.contains(where: { $0.id == it.clientId }) == true { outbox.sent(it.clientId); saveOutbox(); return true } // the hub has it
         do {
             let r: DEntryReply = try await call("message.send", it.request)
@@ -2262,12 +2343,14 @@ final class DataClient {
         return d
     }
     /// An image a reply names (feature replyImages): the hub's snapshot of it (`message.image`), so it reads the same over the relay as on the tailnet.
-    func replyImage(entry: String, path: String) async -> Data? {
+    /// Throws DPicturePending while the picture's file is not finished: not a failure, ask again (docs/message-images.md).
+    func replyImage(entry: String, path: String) async throws -> Data? {
         let key = "mi:" + entry + "\n" + path
         if let d = Self.attachmentCache.object(forKey: key as NSString) { return d as Data }
-        var params: [String: Any] = ["entry": entry, "path": path]
-        if has("blobs") { params["metaOnly"] = true }
-        guard let r: DAttachmentData = try? await call("message.image", params) else { return nil }
+        let r: DAttachmentData
+        do { r = try await call("message.image", ReplyImages.request(entry: entry, path: path, blobs: has("blobs"))) }
+        catch let e as DError where e.message == "image pending" { throw DPicturePending() }
+        catch { return nil }
         let fetched: Data?
         if !r.blob.isEmpty { fetched = await blobBytes(r.blob) } else { fetched = nil }
         guard let d = fetched ?? (r.data.isEmpty ? nil : Data(base64Encoded: r.data)) else { return nil }
@@ -2369,8 +2452,8 @@ final class DataClient {
     /// `images`: the pictures of the first message (New thread's Attach and Draw), sent with it as a reply's are (`attachments`).
     func createThread(project: String, text: String, choice: DNewThreadChoice = DNewThreadChoice(), images: [Data] = [], box: String = "") async throws -> DThread {
         let (id, samePics) = box.isEmpty ? (UUID().uuidString, true) : BoxDraft.start(box, pics: images.map(\.count), get: { drafts[$0] }, put: { putDraft($0, $1) }, fresh: { UUID().uuidString })
-        var p: [String: Any] = ["project": project, "clientId": id, "permission": "ask"]
-        for (k, v) in choice.params where (v as? String)?.isEmpty == false { p[k] = v }
+        var p: [String: Any] = ["project": project, "clientId": id]
+        for (k, v) in choice.sent { p[k] = v }
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines); if !t.isEmpty { p["text"] = t }
         if !images.isEmpty { p["attachments"] = Self.attachmentsParam(images) }
         if !box.isEmpty { starting.insert(box) }; defer { starting.remove(box) }
@@ -2467,12 +2550,36 @@ final class DataClient {
         }
     }
     /// Runs it; throws the hub's plain words when it cannot. `kind` says what became of it.
-    func runCommand(_ tid: String, _ text: String) async throws -> CommandResult {
+    func runCommand(_ tid: String, _ text: String, images: [Data] = [], files: [DAttachedFile] = []) async throws -> CommandResult {
         // `exists`: this app offers Add existing on a folder /project found not empty (the answer's kind "exists")
-        let r: CommandResult = try await call("composer.run", ["thread": tid, "text": text, "exists": true])
+        let p: [String: Any] = ["thread": tid, "text": DAttachedFile.join(text, files), "exists": true]
+        let r: CommandResult = images.isEmpty ? try await call("composer.run", p) : try await runWithPictures(tid, p, images)
         if r.kind == "btw" { btw[tid] = Btw(q: r.q ?? "", a: (r.a?.isEmpty == false ? r.a! : "Thinking…")) }
         return r
     }
+    /// Delete also closes the terminals open in the thread (feature `deleteTerms`); an older computer leaves them running.
+    var deleteClosesTerms: Bool { has("deleteTerms") }
+    /// Whether this command takes what is attached along: `/spawn`, on a hub that knows it.
+    func takesFiles(_ draft: String) -> Bool { commandOf(draft)?.word == "/spawn" && has("spawnAttachments") }
+    /// The draft's pictures by the keys they went up under, else inside the request. Refused, they are the draft's again.
+    private func runWithPictures(_ tid: String, _ params: [String: Any], _ images: [Data]) async throws -> CommandResult {
+        let up = conn == .online ? takeUploads(tid, images) : nil
+        var p = params, again = false
+        while true {
+            for u in up ?? [] { await u.settled() }
+            let keyed = up.flatMap { us in us.allSatisfy { $0.state == .there } ? us : nil }
+            if let keyed { p["attachments"] = Self.keysParam(keyed) } else { p["attachments"] = Self.attachmentsParam(images) }
+            do {
+                let r: CommandResult = try await call("composer.run", p)
+                if let up { uploads.release(up) }
+                return r
+            } catch {
+                guard !again, let keyed, (error as? DError)?.code == "attachment.gone" else { uploads.giveBack(up ?? []); throw error }
+                again = true; keyed.forEach(uploads.again)
+            }
+        }
+    }
+    private static func keysParam(_ keys: [PictureUpload]) -> [[String: Any]] { keys.map { ["key": $0.key, "name": $0.name, "mime": $0.mime, "bytes": $0.bytes.count] } }
     func closeBtw(_ tid: String) { btw[tid] = nil }
     func saveSecret(_ tid: String, name: String, value: String, purpose: String) async throws {
         let _: DEmpty = try await call("secret.set", ["name": name, "value": value, "purpose": purpose, "thread": tid])
@@ -2486,14 +2593,16 @@ final class DataClient {
 
     // MARK: data/1 additions (features actions, search, models, mentions, bots, notify; the hub's native/host/src/data/ext.rs)
     func has(_ f: String) -> Bool { features.contains(f) }
-    func threadAct(_ id: String, _ action: String, title: String = "") async {
+    func threadAct(_ id: String, _ action: String, title: String = "", deleted: (() -> Void)? = nil) async {
+        var accepted = false
         var p: [String: Any] = ["thread": id, "action": action]; if !title.isEmpty { p["title"] = title }
         do {
             let r: DThreadOpt = try await call("thread.act", p)
             flushLists()
-            if action == "delete" { forgetThread(id) }
+            if action == "delete" { forgetThread(id); accepted = true }
             else if let t = r.thread { upsert(t) }
         } catch { refused(error) }
+        if ConnectLifecycle.dismissDeleted(id, open: open, accepted: accepted) { deleted?() }
     }
     /// Fork thread (feature `fork`): the hub makes a thread that starts from this one's conversation; its id, to open it.
     func forkThread(_ id: String) async -> String? {
@@ -2520,8 +2629,8 @@ final class DataClient {
     func buyOf(_ thread: String) async -> DBuy? { guard has("buy") else { return nil }; return (try? await call("thread.buy", ["thread": thread], as: DBuyReply.self))?.buy }
     /// Buy it on a project's page: the hub's button for the project, naming the thread it buys from (`thread.buy {project}`); nil when there is nothing to buy.
     /// A project's goal and notes as written (`.backplane/intent.md`, feature `projecthome`'s `project.home`); "" when there are none.
-    func projectIntent(_ project: String) async -> String {
-        guard has("projecthome"), let r = try? await call("project.home", ["project": project], as: DProjectHome.self) else { return "" }
+    func projectIntent(_ project: String) async throws -> String {
+        let r: DProjectHome = try await call("project.home", ["project": project])
         return r.intent
     }
     /// A project's board files (paths from its root, the project's own first; `project.home`), as the desktop's project page lists them.
@@ -2549,6 +2658,34 @@ final class DataClient {
         let r: DThreadOpt = try await call("thread.pick", ["thread": id, "action": action, "value": value])
         if let t = r.thread { upsert(t) }
     }
+    /// A model and its agent in one request: the same agent takes the model for its next turn, another one is a switch between turns (the hub refuses it
+    /// while a turn runs, and its words are the error). Effort and account stay the hub's to settle, as with the full picker's presses.
+    func switchModel(_ id: String, provider: String, model: String) async throws {
+        let r: DThreadOpt = try await call("thread.model", ["thread": id, "provider": provider, "model": model])
+        if let t = r.thread { upsert(t) }
+    }
+    // MARK: favorite models
+    /// Whose models a thread runs on: this hub's, or the linked machine's it lives on (`<link>~<id>`).
+    private func modelsPlace(_ id: String) -> String { usingKey + "|" + (id.contains("~") ? String(id.prefix { $0 != "~" }) : "") }
+    /// The favorites for a thread as last listed, the model it is on now marked; nil before the hub has listed any.
+    func favoriteRows(_ id: String) -> [FavoriteRow]? {
+        guard let f = favorites[modelsPlace(id)] else { return nil }
+        let t = threads.first { $0.id == id }
+        return FavoriteRow.list(f, provider: t?.provider ?? "", model: t?.model ?? "")
+    }
+    func loadFavorites(_ id: String) async throws {
+        let place = modelsPlace(id)
+        favorites[place] = try await picker(thread: id).favorites ?? []
+    }
+    /// Starred or not, on every machine and client (`models.favorites`).
+    func star(provider: String, model: String, on: Bool) async throws {
+        let _: DEmpty = try await call("models.favorite", ["provider": provider, "model": model, "on": on])
+    }
+    /// The stars changed, here or on another client: a list with others is asked for again at the next hold.
+    private func heardFavorites(_ keys: Any?) {
+        guard let keys = keys as? [String] else { return }
+        favorites = favorites.filter { $0.value.map(\.key) == keys }
+    }
     func setPlanMode(_ id: String, target: DPlanMode.Target) async throws {
         let cur = threads.first(where: { $0.id == id })?.planMode
         switch target {
@@ -2573,6 +2710,41 @@ final class DataClient {
         }
     }
     #if DEBUG
+    #if targetEnvironment(simulator)
+    @ObservationIgnored weak var gatePosition: DPrependPosition?
+    var gateInterrupted = false
+    private(set) var gateReads = 0
+
+    func previewGate(_ scene: String) {
+        previewWideThread()
+        if scene == "scroll" {
+            entries["preview"] = (1...60).map {
+                DEntry(id: "row-\($0)", kind: "assistant", text: "Message \($0) with enough detail for a second line on a phone.", at: $0)
+            }
+        }
+        guard scene == "room" else { return }
+        projects = [try! JSONDecoder().decode(DProject.self, from: Data(#"{"id":"p1","title":"Orchid"}"#.utf8))]
+        features.insert("replyImages")
+        let size = CGSize(width: 120, height: 64)
+        let png = UIGraphicsImageRenderer(size: size).pngData { context in
+            UIColor.red.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+        }
+        Self.attachmentCache.setObject(png as NSData, forKey: "mi:post1\n/chart.png" as NSString)
+        conn = .online
+    }
+    #endif
+
+    func previewWideThread() {
+        features = ["voice", "picker"]
+        let memory = try? JSONDecoder().decode(DMemory.self, from: Data(#"{"line":"Memory on · view 40/48 KB","status":"1 message behind","state":"behind"}"#.utf8))
+        threads = [DThread(id: "preview", title: "Preview", state: "working", memory: memory)]
+        let wide = String(repeating: "abcdef", count: 45)
+        var entry = DEntry(id: "reply", kind: "assistant", text: "[Release \(wide)](https://example.org)\n\n```\n\(wide)\n```\n\n- Inline `\(wide)`", at: 1)
+        entry.launched = [DLaunchedThread(threadId: "linked", title: String(repeating: "Release and pin software ", count: 4))]
+        entries["preview"] = [entry]
+    }
+
     static func previewPlan(_ raw: Data) -> DataClient {
         let c = DataClient.shared
         c.mgmtDigest = "preview"
@@ -2694,11 +2866,9 @@ final class DataClient {
     /// bot's chat (the thread `bots.list` names for it) or a room.
     func openRef(_ r: DWordRef) {
         guard r.opens else { return }
-        switch r.kind {
-        case "thread": linkTarget = DLinkTarget(kind: .thread, id: r.id)
-        case "project": linkTarget = DLinkTarget(kind: .project, id: r.id)
-        case "room": linkTarget = DLinkTarget(kind: .room, id: r.id, name: r.label)
-        default:
+        if let target = DLinkTarget.reference(kind: r.kind, id: r.id, name: r.label) {
+            linkTarget = target
+        } else {
             Task {
                 if !bots.contains(where: { $0.id == r.id && !$0.thread.isEmpty }) { await loadBots() }
                 if let b = bots.first(where: { $0.id == r.id }), !b.thread.isEmpty { linkTarget = DLinkTarget(kind: .thread, id: b.thread) } else { say("This thread, bot or room is not on this hub: it was deleted, or it is on another machine.") }
@@ -2718,6 +2888,8 @@ final class DataClient {
             // the chat is re-pointed once its row is in: until then it would draw a thread with no name (Nov 11: "Thread" for two seconds)
             if threads.contains(where: { $0.id == to }) { pushThread = to } else { let g = gen; Task { try? await self.loadThreads(g); self.pushThread = to } } } }
     }
+    /// Who does its long work (`bot.mode`), and the list is read again.
+    func botMode(_ bot: String, own: Bool) async { _ = try? await call("bot.mode", ["bot": bot, "mode": own ? "coordinator" : "worker"]) as DEmpty; await loadBots() }
     /// Delete bot (`bot.delete`; the row asked first): the hub stops its chat, and the list is read again.
     func botDelete(_ bot: String) async { _ = try? await call("bot.delete", ["bot": bot]) as DEmpty; await loadBots() }
     /// Delete room (`room.delete`; the row asked first), and the list is read again.
@@ -2725,6 +2897,15 @@ final class DataClient {
     // A failed read during reconnect tells us nothing about whether the room is empty,
     // whereas an explicit `ROOM_DELETED` reply confirms the room was deleted.
     func roomPosts(_ room: String) async -> RoomRefresh.Outcome<DPost> {
+        #if DEBUG && targetEnvironment(simulator)
+        // Supply only the transport result. Foreground refresh, retention and rendering run normally.
+        if room == "preview-room", ProcessInfo.processInfo.environment["BP_GATE_SCENE"] == "room" {
+            gateReads += 1
+            if gateReads > 1 { return .transientFailure }
+            let post = #"{"id":"post1","from":"bot","text":"Saved reply\n\n/chart.png\n\n%Orchid","images":["/chart.png"]}"#
+            return .posts([try! JSONDecoder().decode(DPost.self, from: Data(post.utf8))])
+        }
+        #endif
         do {
             return .posts(try await call("room.posts", ["room": room, "limit": 60], as: DPosts.self).posts)
         } catch let e as DError where RoomRefresh.isRoomDeleted(code: e.code) {
@@ -2733,15 +2914,24 @@ final class DataClient {
             return .transientFailure
         }
     }
-    func roomPost(_ room: String, _ text: String, images: [Data] = [], swarm: Bool = false) async throws {
-        var params: [String: Any] = ["room": room, "text": text, "clientId": UUID().uuidString]
-        if !images.isEmpty { params["attachments"] = Self.attachmentsParam(images) }
+    /// The rooms' composers (RoomPosting), by their draft key: a post on its way goes on when its room is left.
+    @ObservationIgnored private var roomPostings: [String: RoomPosting] = [:]
+    func roomPosting(_ room: String) -> RoomPosting {
+        let key = box("room/" + room)
+        if let kept = roomPostings[key] { return kept }
+        let made = RoomPosting(box: key, get: { drafts[$0] }, put: { [weak self] in self?.putDraft($0, $1) })
+        roomPostings[key] = made
+        return made
+    }
+    func roomPost(_ room: String, _ post: RoomPosting.Post, swarm: Bool = false) async throws {
+        var params: [String: Any] = ["room": room, "text": post.text, "clientId": post.id]
+        if !post.images.isEmpty { params["attachments"] = Self.attachmentsParam(post.images) }
         _ = try await call(swarm ? "swarm.post" : "room.post", params, as: DEmpty.self)
         if !swarm { roomPostsMoved += 1 }
     }
 
     // MARK: swarms (feature swarm, docs/SWARM.md Client data)
-    func loadSwarms() async { guard has("swarm"), let r: DSwarmList = try? await call("swarm.list", ["project": ""]) else { return }; if swarmPlaces != r.machines { swarmPlaces = r.machines }; if swarms != r.swarms { swarms = r.swarms; scheduleSave() } }
+    func loadSwarms() async { guard has("swarm"), let r: DSwarmList = try? await callHeld(heldSwarms, "swarm.list", ["project": ""]) else { return }; if swarmPlaces != r.machines { swarmPlaces = r.machines }; if swarms != r.swarms { swarms = r.swarms; scheduleSave() } }
     @ObservationIgnored private var swarmsDue = false
     /// a board, state or member turn changed: the list's rows again, once for a burst
     private func swarmsMoved() { guard !swarmsDue else { return }; swarmsDue = true; Task { try? await Task.sleep(nanoseconds: 400_000_000); swarmsDue = false; await loadSwarms() } }
@@ -2749,8 +2939,8 @@ final class DataClient {
         var p: [String: Any] = ["room": room]; if !since.isEmpty { p["since"] = since }
         return try await call("swarm.get", p)
     }
-    func swarmPost(_ room: String, _ text: String, images: [Data] = []) async throws {
-        try await roomPost(room, text, images: images, swarm: true)
+    func swarmPost(_ room: String, _ post: RoomPosting.Post) async throws {
+        try await roomPost(room, post, swarm: true)
     }
     func swarmAct(_ room: String, _ action: String, _ extra: [String: Any] = [:]) async throws {
         _ = try await call("swarm.act", extra.merging(["room": room, "action": action]) { _, b in b }, as: DEmpty.self)
@@ -2767,7 +2957,11 @@ final class DataClient {
         let r: DSwarmCreated = try await call("swarm.create", p)
         await loadSwarms(); return r.room
     }
-    func modelsList() async -> [String: [DModelRow]] { guard has("models"), let r: DModelsList = try? await call("models.list") else { return [:] }; return r.models }
+    func modelsList() async throws -> [String: [DModelRow]] {
+        guard has("models") else { return [:] }
+        let r: DModelsList = try await call("models.list")
+        return r.models
+    }
 
     // MARK: alerts: only what the hub's gate lets through reaches here (native/host/src/push): an APNs push, or the same on the socket for a phone with no token
     private func notified(_ o: [String: Any]) {
@@ -2797,7 +2991,7 @@ final class DataClient {
             "key": key,
             "link": o["link"] as? String ?? "",
             "url": o["url"] as? String ?? "",
-            "hub": o["hub"] as? String ?? "",
+            "hub": hubKey,
         ]
         if let sub = (o["subKey"] as? String) ?? (o["sub"] as? String), !sub.isEmpty { info["sub"] = sub }
         if let room = o["room"] as? String, !room.isEmpty { info["room"] = room }
@@ -2820,25 +3014,28 @@ final class DataClient {
         return s("kind") == "needs_you" ? "THREAD_REPLY" : "THREAD_DONE"
     }
     /// A clear from the hub: what was dealt with leaves this phone, by its key, by its request, or by its thread.
-    func cleared(_ keys: [String], badge: Int?, ask: String = "", thread: String = "") async {
+    /// A silent Mark all as read can also clear keys that didn't fit in the payload.
+    func cleared(_ keys: [String], badge: Int?, ask: String = "", thread: String = "", all: Bool = false, hub: String) async {
+        let alerts = HubAlerts(hub: hub, links: links)
         SurfaceCenter.shared.toastGone(thread: thread)
         await SurfaceCenter.shared.load()
-        let c = UNUserNotificationCenter.current()
+        let c = UNUserNotificationCenter.current(), named = Set(keys)
         if let badge { try? await c.setBadgeCount(badge) }
-        let gone = await c.deliveredNotifications().filter { n in
-            let i = n.request.content.userInfo
-            return keys.contains(i["key"] as? String ?? "") || (!ask.isEmpty && i["ask"] as? String == ask) || (!thread.isEmpty && i["thread"] as? String == thread && (i["ask"] as? String ?? "").isEmpty)
+        let gone = await c.deliveredNotifications().filter {
+            alerts.clears($0.request.content.userInfo, keys: named, ask: ask, thread: thread, all: all)
         }.map(\.request.identifier)
         if !gone.isEmpty { c.removeDeliveredNotifications(withIdentifiers: gone) }
     }
     private struct PushState: Decodable { var keys: [String]; var badge: Int; var quiet: String; var urgent: Bool }
     /// What is waiting, on connect and on coming to the front: the badge, and whatever was dealt with while this phone slept leaves it.
     func syncPush() async {
-        guard has("push"), let s = try? await call("push.state", as: PushState.self) else { return }
+        let alerts = HubAlerts(hub: hubKey, links: links)
+        guard has("push"), let s = try? await call("push.state", as: PushState.self), alerts.hub == hubKey else { return }
         quiet = s.quiet; quietUrgent = s.urgent
         let c = UNUserNotificationCenter.current()
         try? await c.setBadgeCount(s.badge)
-        let stale = await c.deliveredNotifications().filter { !s.keys.contains($0.request.content.userInfo["key"] as? String ?? "") }.map(\.request.identifier)
+        let kept = Set(s.keys)
+        let stale = await c.deliveredNotifications().filter { alerts.stale($0.request.content.userInfo, keeping: kept) }.map(\.request.identifier)
         if !stale.isEmpty { c.removeDeliveredNotifications(withIdentifiers: stale) }
     }
     /// Alerts not decided yet: DataAlertsBanner says why and offers them; the system's question comes only from its Allow alerts. Not now hides it for a week (alertsLater, alertsDue).

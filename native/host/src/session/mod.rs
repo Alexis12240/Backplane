@@ -12,7 +12,7 @@ pub mod search;
 pub mod slash_args;
 pub mod msgdel;
 pub mod index;
-#[allow(dead_code)] pub mod composer;
+#[allow(dead_code)] pub mod composer; pub mod resend;
 #[allow(dead_code)] pub mod dispatch;
 #[allow(dead_code)] pub mod patch;
 #[allow(dead_code)] pub mod select;
@@ -22,7 +22,7 @@ pub mod pages;
 pub mod event_type;
 pub use event_type::event_type;
 #[cfg(test)] pub use actor::{take_reads, ViewActor};
-pub use actor::{target_thread, begin_watch, finish_watch, forget, is_job, record_answer, record_read, record_read_bound, record_reply, record_reply_bound, record_reply_bound_m, replied, replied_late};
+pub use actor::{target_thread, begin_watch, finish_watch, forget, is_job, record_answer, record_answer_m, record_read, record_read_bound, record_reply, record_reply_bound, record_reply_bound_m, replied, replied_late};
 /// Registers this lane's handlers: `thread.search`, `thread.find`, `composer.popup` (sub-ms sigil/slash completion), and message delete, and starts their index (index.rs).
 pub fn start(hub: &Arc<Hub>) {
     index::start(&hub.store);
@@ -48,16 +48,39 @@ impl crate::api::RpcHandler for ComposerPopup {
             let caret = slash::clamp_caret(&draft, raw_caret);
             let seq = p["seq"].as_u64().unwrap_or(0);
             let mut position = crate::data::positional::popup(hub, &thread, &draft, caret).await.unwrap_or(Value::Null);
-            let skills = if position.is_object() && position["mentions"] != true { position["items"].take() } else { crate::statehost::policies().and_then(|pol| {
-                pol.with_state(|st| {
-                    let claude = st.threads.get(&thread).is_none_or(|t| t.provider == "claude");
-                    if slash::typing_at(&draft, caret) {
-                        composer::slash_rows_at(claude, &draft, caret)
-                    } else {
-                        Value::Array(composer::mention::rows_at(st, &thread, &draft, caret))
+            let skills = if position.is_object() && position["mentions"] != true {
+                position["items"].take()
+            } else if !slash::typing_at(&draft, caret) && composer::mention::skill_token_at(&draft, caret).is_some() {
+                let tok = composer::mention::skill_token_at(&draft, caret).unwrap();
+                let facts = crate::statehost::policies().and_then(|pol| {
+                    pol.with_state(|st| composer::mention::skill_facts(st, &thread))
+                });
+                match facts {
+                    Some(facts) => {
+                        let idx = if crate::agents::skills::popup_index_cached(&facts.0) {
+                            crate::agents::skills::popup_index(&facts.0)
+                        } else {
+                            let cwd = facts.0.clone();
+                            tokio::task::spawn_blocking(move || crate::agents::skills::popup_index(&cwd))
+                                .await
+                                .unwrap_or_else(|_| Arc::new(vec![]))
+                        };
+                        Value::Array(composer::mention::skill_rows_from_index(&idx, &facts, tok))
                     }
-                })
-            }).unwrap_or_else(|| Value::Array(vec![])) };
+                    None => Value::Array(vec![]),
+                }
+            } else {
+                crate::statehost::policies().and_then(|pol| {
+                    pol.with_state(|st| {
+                        let claude = st.threads.get(&thread).is_none_or(|t| t.provider == "claude");
+                        if slash::typing_at(&draft, caret) {
+                            composer::slash_rows_at(claude, &draft, caret)
+                        } else {
+                            Value::Array(composer::mention::rows_at(st, &thread, &draft, caret))
+                        }
+                    })
+                }).unwrap_or_else(|| Value::Array(vec![]))
+            };
             vec![json!({"t":"reply","id":id,"ok":true,"result":{"thread":thread,"draft":draft,"caret":caret,"seq":seq,"skills":skills,"position":position}})]
         })
     }
@@ -70,6 +93,10 @@ pub const CONTROL_ID_FLOOR: u64 = 1 << 47;   // Wire.control.id: view request id
 /// that a client offering the body it last drew of this target (not just its newest) still finds it.
 pub const SENT_KEEP: usize = 16;
 const COLD_BODY_BYTES: usize = 1 << 20;
+/// The newest bodies stay whatever they show: requests on their way may still name them.
+const SENT_IN_FLIGHT: usize = 4;
+/// Other places whose last body stays: a window holds four pictures (gpui delta.rs BASES), one of them the open one.
+const SENT_OTHERS: usize = 3;
 
 use crate::hub::{Picture, SentBody, SentPicture};
 
@@ -169,6 +196,7 @@ struct Frozen {
     window: Option<Arc<Value>>,
     thread_parts: Option<crate::present::thread::DeferredThreadParts>,
     enrich: Option<Arc<EnrichPayload>>,
+    room_posts: Option<crate::bots::DeferredRoomPosts>,
 }
 
 type Freeze = std::sync::LazyLock<Option<Frozen>, Box<dyn FnOnce() -> Option<Frozen> + Send>>;
@@ -239,6 +267,7 @@ impl SentPicture {
             window: self.window,
             thread_parts: self.thread_parts,
             enrich: self.enrich,
+            room_posts: self.room_posts,
         })
     }
 
@@ -257,6 +286,7 @@ impl SentPicture {
             window: old.window.clone(),
             thread_parts: old.thread_parts.clone(),
             enrich: old.enrich.clone(),
+            room_posts: old.room_posts.clone(),
         })
     }
 }
@@ -273,6 +303,7 @@ fn demote(old: Box<SentPicture>) -> Option<Picture> {
         + old.viewer_mech.as_ref().map_or(0, |m| cached_arc_frame_bytes(m.id, &m.value))
         + old.project_page.as_ref().map_or(0, |pp| cached_arc_frame_bytes(pp.base_id, &pp.base) + pp.est_bytes())
         + old.usage.as_ref().map_or(0, |(id, u)| cached_arc_frame_bytes(*id, u))
+        + old.room_posts.as_ref().map_or(0, |rp| cached_arc_frame_bytes(rp.id, &rp.posts))
         + old.window.as_ref().map_or(0, |w| cached_arc_frame_bytes(Arc::as_ptr(w) as u64, w))
         + old.thread_parts.as_ref().and_then(|tp| tp.keys.as_ref()).map_or(0, |tk| cached_arc_map_frame_bytes(tk.id, &tk.map))
         + old.enrich.as_ref().map_or(0, |e| e.est_bytes());
@@ -306,6 +337,40 @@ fn demote(old: Box<SentPicture>) -> Option<Picture> {
     Some(Picture::Previous(Box::new(Archive { bytes, frozen })))
 }
 
+/// Parts of `shown` that are only there on some pages. A difference can change a key but not add or remove one, so without
+/// them every step between a page that has one and a page that has not was the whole picture.
+const SOME_PAGES: [&str; 10] = ["projectPage", "search", "folders", "usage", "tokChip", "memory", "newSwarm", "tour", "setup", "migrate"];
+
+/// The same keys in the same order on every page: a part that is not there is null, which the window reads like a missing one.
+fn even_keys(shown: &mut Map<String, Value>) {
+    for k in SOME_PAGES {
+        let v = shown.shift_remove(k).unwrap_or(Value::Null);
+        shown.insert(k.into(), v);
+    }
+}
+
+fn target_key(target: &Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (target["kind"].as_str().unwrap_or(""), target["id"].as_str().unwrap_or("")).hash(&mut h);
+    h.finish()
+}
+
+/// Which body goes when there are too many: the oldest one a window has no more use for (a newer body shows the same
+/// place, or it is not one of the last places), else the oldest. So a busy thread's small updates do not push out the
+/// one picture that makes the way back to another thread cheap.
+fn spare_sent(sent: &[SentBody]) -> usize {
+    let mut places = vec![sent[0].target];
+    let mut spare = sent.len() - 1;
+    let mut found = false;
+    for (i, s) in sent.iter().enumerate().skip(1) {
+        let last_of_place = !places.contains(&s.target);
+        if last_of_place { places.push(s.target); }
+        if i >= SENT_IN_FLIGHT && !(last_of_place && places.len() <= SENT_OTHERS + 1) { spare = i; found = true; }
+    }
+    if found { spare } else { sent.len() - 1 }
+}
+
 fn keep_sent(sent: &mut Vec<SentBody>, newest: SentBody, offered: &str) {
     use crate::present::screen::drop_off_thread;
     if let Some(i) = sent.iter().position(|s| s.token == newest.token) {
@@ -314,23 +379,26 @@ fn keep_sent(sent: &mut Vec<SentBody>, newest: SentBody, offered: &str) {
     let alternating = sent.iter().skip(1).any(|s| s.token == offered);
     sent.insert(0, newest);
     let warm = if alternating && matches!(sent.get(1).map(|s| &s.picture), Some(Picture::Current(_))) { 2 } else { 1 };
-    let mut bytes = 0;
     let mut i = warm;
-    while i < sent.len().min(SENT_KEEP) {
+    while i < sent.len() {
         if matches!(sent[i].picture, Picture::Current(_)) {
-            let SentBody { token, picture: Picture::Current(old) } = sent.remove(i) else { unreachable!() };
-            let Some(picture) = demote(old) else { break };
-            sent.insert(i, SentBody { token, picture });
+            let SentBody { token, target, picture: Picture::Current(old) } = sent.remove(i) else { unreachable!() };
+            let Some(picture) = demote(old) else { continue };
+            sent.insert(i, SentBody { token, target, picture });
         }
-        bytes += match &sent[i].picture {
-            Picture::Previous(data) => data.bytes,
-            Picture::Shell(_, charge) => *charge,
-            Picture::Current(_) => unreachable!(),
-        };
-        if bytes > COLD_BODY_BYTES { break; }
         i += 1;
     }
-    if i < sent.len() { drop_off_thread(sent.split_off(i)); }
+    let charge = |s: &SentBody| match &s.picture {
+        Picture::Previous(data) => data.bytes,
+        Picture::Shell(_, charge) => *charge,
+        Picture::Current(_) => 0,
+    };
+    let mut bytes: usize = sent.iter().skip(warm).map(charge).sum();
+    while sent.len() > warm && (sent.len() > SENT_KEEP || bytes > COLD_BODY_BYTES) {
+        let gone = sent.remove(spare_sent(sent).max(warm));
+        bytes -= charge(&gone);
+        drop_off_thread(gone);
+    }
     crate::present::screen::trim_when_idle();
 }
 
@@ -341,8 +409,8 @@ fn compact_bases_round_trip_and_hold_eight_targets() {
     let mut sent = Vec::new();
     for i in 1..=16 {
         let picture = SentPicture { body: body.clone(), snap: None, snap_bots_in_body: false,
-            inv_id: 0, picker_agents: None, thread_entries: None, viewer_mech: None, project_page: None, usage: None, window: None, thread_parts: None, enrich: None };
-        keep_sent(&mut sent, SentBody { token: i.to_string(), picture: Picture::Current(Box::new(picture)) }, "");
+            inv_id: 0, picker_agents: None, thread_entries: None, viewer_mech: None, project_page: None, usage: None, window: None, thread_parts: None, enrich: None, room_posts: None };
+        keep_sent(&mut sent, SentBody { token: i.to_string(), target: 0, picture: Picture::Current(Box::new(picture)) }, "");
     }
     assert_eq!(sent.len(), SENT_KEEP);
     for item in sent.iter().skip(1) {
@@ -361,7 +429,7 @@ fn evicted_delta_token_recovers_a_complete_picture() {
     let reply = |c: &mut Conn, rev, token: &str, text: &str| {
         let p = json!({"requestRevision":rev, "viewDelta":{"version":1,"token":token}});
         let result = json!({"remoteReady":true,"shown":{"text":text},"window":{"older":"cursor"}});
-        Hub::delta_reply(c, &p, result, None, false, 0, None, None, None, None, None, None, None, None)
+        Hub::delta_reply(c, &p, result, None, false, 0, None, None, None, None, None, None, None, None, None)
     };
     let large = "x".repeat(COLD_BODY_BYTES);
     assert_eq!(reply(&mut conn, 1, "", &large)["shown"]["text"], large);
@@ -371,6 +439,75 @@ fn evicted_delta_token_recovers_a_complete_picture() {
     assert_eq!(full["shown"]["text"], "full");
     assert_eq!(full["window"]["older"], "cursor");
     assert_eq!(full["viewDelta"]["token"], "3");
+}
+
+#[test]
+fn the_way_back_to_a_thread_is_small_after_many_updates_elsewhere() {
+    let mut conn = Conn {
+        local_view_socket: false, sent: Vec::new(), client: 0, gen: "1".into(),
+        view_id: String::new(), target: Value::Null, cbor: true, lastrev: 0,
+    };
+    // Each place has 90 KB of its own, so about eleven bodies fit in the 1 MB.
+    let reply = |c: &mut Conn, rev: u64, token: &str, id: &str, note: &str| {
+        c.target = json!({"kind":"thread","id":id});
+        let p = json!({"requestRevision":rev, "viewDelta":{"version":1,"token":token}});
+        let result = json!({"remoteReady":true,"shown":{"text":id.repeat(45_000),"note":note},"window":{"older":"cursor"}});
+        Hub::delta_reply(c, &p, result, None, false, 0, None, None, None, None, None, None, None, None, None)
+    };
+    reply(&mut conn, 1, "", "ta", "first");
+    let mut rev = 2;
+    reply(&mut conn, rev, "1", "tb", "0");
+    for n in 1..=100 {
+        let r = reply(&mut conn, rev + 1, &rev.to_string(), "tb", &n.to_string());
+        assert_eq!(r["viewDelta"]["base"], rev.to_string());
+        rev += 1;
+        assert!(conn.sent.len() <= SENT_KEEP);
+    }
+    // Requests that were on their way when the last answers went out still find their body.
+    assert!(conn.sent.len() >= 8 && conn.sent.iter().take(8).enumerate().all(|(i, s)| s.token == (rev - i as u64).to_string()));
+    let back = reply(&mut conn, rev + 1, "1", "ta", "second");
+    assert_eq!(back["viewDelta"]["base"], "1", "the hub still holds the picture the window offers");
+    assert_eq!(back["viewDelta"]["ops"], json!([["s", ["shown", "note"], "second"]]));
+    let bytes: usize = conn.sent.iter().map(|s| match &s.picture { Picture::Previous(d) => d.bytes, Picture::Shell(_, c) => *c, Picture::Current(_) => 0 }).sum();
+    assert!(bytes <= COLD_BODY_BYTES);
+}
+
+#[test]
+fn a_step_to_a_page_with_other_parts_is_a_difference() {
+    let mut conn = Conn {
+        local_view_socket: false, sent: Vec::new(), client: 0, gen: "1".into(),
+        view_id: String::new(), target: Value::Null, cbor: true, lastrev: 0,
+    };
+    let reply = |c: &mut Conn, rev: u64, token: &str, shown: Value, usage: Option<Value>| {
+        let p = json!({"requestRevision":rev, "viewDelta":{"version":1,"token":token}});
+        let result = json!({"remoteReady":true,"shown":shown,"window":{"older":"cursor"}});
+        Hub::delta_reply(c, &p, result, None, false, 0, None, None, None, None, usage.map(|u| (rev, Arc::new(u))), None, None, None, None)
+    };
+    let rows = "r".repeat(100_000);
+    let whole = reply(&mut conn, 1, "", json!({"rows":rows,"fleet":null}), None);
+    assert_eq!(whole["shown"]["rows"], rows);
+    assert!(whole["shown"]["usage"].is_null() && whole["shown"]["projectPage"].is_null());
+    // to a thread (its usage comes beside the body), to a project's page, and back to a page with neither
+    let thread = reply(&mut conn, 2, "1", json!({"rows":rows,"fleet":null,"usage":null,"tokChip":"2k"}), Some(json!({"ctx":7})));
+    assert_eq!(thread["viewDelta"]["base"], "1");
+    assert_eq!(thread["viewDelta"]["ops"], json!([["s", ["shown", "usage"], {"ctx":7}], ["s", ["shown", "tokChip"], "2k"]]));
+    let page = reply(&mut conn, 3, "2", json!({"rows":rows,"projectPage":{"key":"p"},"fleet":null,"usage":null,"tokChip":"2k"}), Some(json!({"ctx":7})));
+    assert_eq!(page["viewDelta"]["ops"], json!([["s", ["shown", "projectPage"], {"key":"p"}]]));
+    let plain = reply(&mut conn, 4, "3", json!({"rows":rows,"fleet":null}), None);
+    assert_eq!(plain["viewDelta"]["ops"], json!([["s", ["shown", "projectPage"], null], ["s", ["shown", "usage"], null], ["s", ["shown", "tokChip"], null]]));
+}
+
+#[test]
+fn only_the_last_places_keep_their_picture() {
+    let body = |i: u64, target: u64| SentBody { token: i.to_string(), target, picture: Picture::Current(Box::new(SentPicture {
+        body: json!({"shown":{"i":i}}), snap: None, snap_bots_in_body: false, inv_id: 0, picker_agents: None, thread_entries: None,
+        viewer_mech: None, project_page: None, usage: None, window: None, thread_parts: None, enrich: None, room_posts: None })) };
+    let mut sent = Vec::new();
+    for i in 1..=6 { keep_sent(&mut sent, body(i, i), ""); }
+    for i in 7..=60 { keep_sent(&mut sent, body(i, 6), ""); }
+    assert_eq!(sent.len(), SENT_KEEP);
+    let others: Vec<u64> = sent.iter().map(|s| s.target).filter(|t| *t != 6).collect();
+    assert_eq!(others, [5, 4, 3]);
 }
 
 #[test]
@@ -409,6 +546,7 @@ fn deferred_enrich_delta_reply_and_freeze_thaw_round_trip() {
         make_res("v0", &e2),
         None, false, 0, None, None, None, None, None, None, None,
         Some(Arc::clone(&e2)),
+        None,
     );
     assert_eq!(full["shown"]["home"], e2.home);
     assert_eq!(full["shown"]["presence"], e2.presence);
@@ -424,6 +562,7 @@ fn deferred_enrich_delta_reply_and_freeze_thaw_round_trip() {
         make_res("v1", &e1),
         None, false, 0, None, None, None, None, None, None, None,
         Some(Arc::clone(&e1)),
+        None,
     );
     assert_eq!(r1["shown"]["home"], e1.home);
     assert_eq!(r1["shown"]["presence"], e1.presence);
@@ -436,6 +575,7 @@ fn deferred_enrich_delta_reply_and_freeze_thaw_round_trip() {
         make_res("v2", &e1),
         None, false, 0, None, None, None, None, None, None, None,
         Some(Arc::clone(&e1)),
+        None,
     );
     assert_eq!(r2["viewDelta"]["base"], "1");
     assert_eq!(r2["viewDelta"]["ops"], json!([["s", ["shown", "text"], "v2"]]));
@@ -445,7 +585,7 @@ fn deferred_enrich_delta_reply_and_freeze_thaw_round_trip() {
         body: json!({"shown": {"text": "v2", "home": null, "presence": null, "fleet": null}}),
         snap: None, snap_bots_in_body: false, inv_id: 0, picker_agents: None,
         thread_entries: None, viewer_mech: None, project_page: None, usage: None,
-        window: None, thread_parts: None, enrich: Some(Arc::clone(&e1)),
+        window: None, thread_parts: None, enrich: Some(Arc::clone(&e1)), room_posts: None,
     };
     let frozen = pic.freeze().expect("freeze");
     let archive = Archive {
@@ -462,6 +602,7 @@ fn deferred_enrich_delta_reply_and_freeze_thaw_round_trip() {
         make_res("v2", &e2),
         None, false, 0, None, None, None, None, None, None, None,
         Some(Arc::clone(&e2)),
+        None,
     );
     assert_eq!(r3["viewDelta"]["base"], "2");
     let ops_str = serde_json::to_string(&r3["viewDelta"]["ops"]).unwrap();
@@ -498,6 +639,87 @@ fn frame_bytes_and_weight_matches_two_pass_and_is_faster() {
     }
     let one_pass_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
     eprintln!("BENCH demote.measure: two_pass={two_pass_us:.1}us one_pass={one_pass_us:.1}us speedup={:.2}x", two_pass_us / one_pass_us.max(0.001));
+}
+
+#[test]
+fn sub_log_cache_lru_promotes_hits_and_retains_32_rows() {
+    let cache = SubLogCache::default(); // its own: other tests put entries into SUB_LOG_CACHE meanwhile
+    let tmp = crate::plat::tmp::dir("sublog-lru-unique");
+    let store = tmp.to_path_buf();
+    // Insert 80 threads (> old cap 64)
+    for i in 0..80usize {
+        let th = format!("lru-th-{i:03}");
+        let val = Arc::new(json!({"host": "h", "calls": {"i": i}}));
+        let rows = Arc::new(vec![(i as u32 + 1, None)]);
+        sub_log_cache_put(&cache, store.clone(), th, i + 1, val, rows);
+        // Touch thread 0 before it falls past the 32-entry rows retention window so true LRU keeps it hot
+        if i == 25 || i == 50 || i == 75 {
+            assert!(sub_log_cache_get(&cache, &store, "lru-th-000", 1).is_some());
+        }
+    }
+    // Thread 0 must still be present in the 256-entry LRU AND still retain its rows!
+    assert!(sub_log_cache_get(&cache, &store, "lru-th-000", 1).is_some(), "LRU-promoted thread must survive >64 inserts");
+    assert!(sub_log_cache_prev_rows(&cache, &store, "lru-th-000").is_some(), "LRU-promoted thread must retain rows");
+    // Most recent 32 threads must retain rows; oldest threads must have dropped rows to bound RAM.
+    let mut retained = 0usize;
+    for i in 0..80usize {
+        if sub_log_cache_prev_rows(&cache, &store, &format!("lru-th-{i:03}")).is_some() {
+            retained += 1;
+        }
+    }
+    assert_eq!(retained, SUB_LOG_ROWS_RETAIN, "must retain rows for exactly SUB_LOG_ROWS_RETAIN threads");
+}
+
+#[tokio::test]
+async fn window_for_bot_chat_batches_older_page_in_single_get_many() {
+    use crate::{hub::Cfg, presenter::Canned};
+    let home = crate::plat::tmp::dir("window-for-bot-batch");
+    let hub = Hub::start(
+        Cfg { home: home.to_path_buf(), version: "0.17.4-dev".into(), commit: "c".into(), listen: "127.0.0.1:0".into(), os: "linux".into(), arch: "x64".into() },
+        Arc::new(Canned { reply: json!({}) }),
+    ).await.unwrap();
+    let now = 1_750_000_000u64;
+    let mut evs = vec![
+        json!({"$":"ThreadCreated","id":"bot-th","project":"","title":"Bot Chat","env":"local","branch":"","worktree":"","provider":"claude","model":"opus","at":now}),
+    ];
+    for i in 0..64u64 {
+        evs.push(json!({"$":"MessagePosted","thread":"bot-th","msg":format!("m{i:03}"),"role":if i % 2 == 0 { "user" } else { "assistant" },"text":format!("msg {i}"),"at":now + i}));
+    }
+    // Also seed 600 subagent log entries to benchmark cold vs LRU-cached `sub_log_for`
+    let sub_key = crate::agents::bg::log("bot-th");
+    for i in 0..600u64 {
+        evs.push(json!({"$":"ActivityLogged","thread":sub_key,"act":format!("a{i:04}"),"tone":"info","kind":"Read","summary":format!("file_{i}.rs"),"role":"call-1","at":now + i}));
+    }
+    hub.commit_many(&evs).await.unwrap();
+
+    // Measure `get_many_calls` delta on a cold `window_for` (must batch page + older_p into <=1 call)
+    let before_calls = hub.store.get_many_calls();
+    let req = json!({"target": {"kind": "thread", "id": "bot-th"}});
+    let out = hub.window_for(&req, 0, Some("bot-th")).await.expect("window_for");
+    let after_calls = hub.store.get_many_calls();
+    // Cold `window_for` overlaps `hydrate_sub_log` concurrently (1 get_many for page+older_p, 1 for cold sub_log)
+    assert!(after_calls - before_calls <= 2, "window_for + cold sub_log must make <=2 store.get_many calls, got {}", after_calls - before_calls);
+    assert!(!out.bb);
+
+    // Warm `sub_log_for` LRU hit must make 0 store.get_many calls
+    let t_cold = std::time::Instant::now();
+    let snap = { hub.model().await.tail_ents_snap(&sub_key, crate::present::panels::SUB_WINDOW) };
+    let _ = hub.hydrate_sub_log("bot-th-cold".into(), 600, snap).await;
+    let cold_us = t_cold.elapsed().as_secs_f64() * 1e6;
+
+    let calls_before_warm = hub.store.get_many_calls();
+    let iters = 200usize;
+    let t_warm = std::time::Instant::now();
+    for _ in 0..iters {
+        std::hint::black_box(hub.sub_log_for("bot-th").await);
+    }
+    let warm_us = t_warm.elapsed().as_secs_f64() * 1e6 / iters as f64;
+    assert_eq!(hub.store.get_many_calls(), calls_before_warm, "warm sub_log_for LRU hit must make 0 store.get_many calls");
+    eprintln!(
+        "BENCH Target #2 sub_log_for (600 entries, {iters} iters): cold={cold_us:.1}us lru_hit={warm_us:.1}us speedup={:.1}x",
+        cold_us / warm_us.max(0.01)
+    );
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 fn empty_window() -> Value { json!({"contextMessages":[],"messageIds":[],"historyUnits":[],"partial":[],"ids":[],"anchor":{"id":"","offset":0},"older":"","olderNext":"","hasMore":false,"remaining":0,"newer":0,"total":0}) }
@@ -941,7 +1163,7 @@ fn design_desktop(local: bool, client: &Value, id: u64) -> Option<u64> {
 
 const HUB_OWNED_KEYS: &[&str] = &[
     "designDesktop", "window", "page", "reads", "local", "wants", "botPage", "roomPage",
-    "subLog", "subView", "liveText", "liveParas", "incoming", "memory", "noOverlay",
+    "subLog", "subView", "liveText", "liveParas", "incoming", "compacting", "memory", "noOverlay",
 ];
 
 #[cfg(test)]
@@ -993,44 +1215,69 @@ struct SubLogCacheEntry {
     /// the newly-appended `delta` entries from disk with zero String clones on reused rows.
     rows: Option<Arc<Vec<SubLogCachedRow>>>,
 }
-const SUB_LOG_ROWS_RETAIN: usize = 8;
-static SUB_LOG_CACHE: std::sync::Mutex<Vec<SubLogCacheEntry>> = std::sync::Mutex::new(Vec::new());
+const SUB_LOG_CACHE_CAP: usize = 256;
+const SUB_LOG_ROWS_RETAIN: usize = 32;
+type SubLogCache = std::sync::Mutex<Vec<SubLogCacheEntry>>;
+static SUB_LOG_CACHE: SubLogCache = SubLogCache::new(Vec::new());
 static SUB_LOG_HOST: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
 
-fn sub_log_cache_get(store_path: &std::path::Path, thread: &str, count: usize) -> Option<Arc<Value>> {
-    let g = SUB_LOG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    g.iter()
-        .find(|e| e.count == count && e.thread == thread && e.store_path.as_path() == store_path)
-        .map(|e| Arc::clone(&e.value))
+fn sub_log_cache_trim_rows(g: &mut [SubLogCacheEntry]) {
+    let drop_before = g.len().saturating_sub(SUB_LOG_ROWS_RETAIN);
+    for e in &mut g[..drop_before] {
+        e.rows = None;
+    }
 }
 
-fn sub_log_cache_prev_rows(store_path: &std::path::Path, thread: &str) -> Option<Arc<Vec<SubLogCachedRow>>> {
-    let g = SUB_LOG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    g.iter()
-        .find(|e| e.thread == thread && e.store_path.as_path() == store_path)
-        .and_then(|e| e.rows.as_ref().map(Arc::clone))
+fn sub_log_cache_get(cache: &SubLogCache, store_path: &std::path::Path, thread: &str, count: usize) -> Option<Arc<Value>> {
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let pos = g
+        .iter()
+        .position(|e| e.count == count && e.thread == thread && e.store_path.as_path() == store_path)?;
+    // Promote hit to MRU (back of Vec) so active threads are never evicted by FIFO churn.
+    let last = g.len() - 1;
+    if pos != last {
+        let entry = g.remove(pos);
+        g.push(entry);
+        sub_log_cache_trim_rows(&mut g);
+    }
+    Some(Arc::clone(&g.last().unwrap().value))
+}
+
+fn sub_log_cache_prev_rows(cache: &SubLogCache, store_path: &std::path::Path, thread: &str) -> Option<Arc<Vec<SubLogCachedRow>>> {
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let pos = g
+        .iter()
+        .position(|e| e.thread == thread && e.store_path.as_path() == store_path)?;
+    let rows = g[pos].rows.as_ref().map(Arc::clone);
+    if rows.is_some() {
+        let last = g.len() - 1;
+        if pos != last {
+            let entry = g.remove(pos);
+            g.push(entry);
+            sub_log_cache_trim_rows(&mut g);
+        }
+    }
+    rows
 }
 
 fn sub_log_cache_put(
+    cache: &SubLogCache,
     store_path: std::path::PathBuf,
     thread: String,
     count: usize,
     value: Arc<Value>,
     rows: Arc<Vec<SubLogCachedRow>>,
 ) {
-    let mut g = SUB_LOG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(pos) = g.iter().position(|e| e.thread == thread && e.store_path == store_path) {
         g.remove(pos);
     }
-    if g.len() >= 64 {
+    if g.len() >= SUB_LOG_CACHE_CAP {
         g.remove(0);
     }
     g.push(SubLogCacheEntry { store_path, thread, count, value, rows: Some(rows) });
-    // Keep hydrated raw rows only for the newest `SUB_LOG_ROWS_RETAIN` threads to bound RAM.
-    let drop_before = g.len().saturating_sub(SUB_LOG_ROWS_RETAIN);
-    for e in &mut g[..drop_before] {
-        e.rows = None;
-    }
+    // Keep hydrated raw rows only for the newest `SUB_LOG_ROWS_RETAIN` MRU threads to bound RAM.
+    sub_log_cache_trim_rows(&mut g);
 }
 
 /// Slice `s` into UTF-8 chunks of at most `max_chars` Unicode scalar values without allocating a `Vec<char>`.
@@ -1138,9 +1385,13 @@ impl Hub {
         if let (Some(_), Some(pg), Some(o)) = (&bot, bot_page, params.as_object_mut()) {
             o.insert("botPage".into(), pg);
         }
+        let mut presented_room_posts: Option<crate::bots::DeferredRoomPosts> = None;
         if let (("room", id), Some(o)) = ((p["target"]["kind"].as_str().unwrap_or(""), p["target"]["id"].as_str().unwrap_or("")), params.as_object_mut()) {
             let me = self.arc();
-            if let Some(pg) = { prof!("view.room_page"); Box::pin(crate::bots::room_page(&me, id, now_ms() / 1000)).await } { o.insert("roomPage".into(), pg); }
+            if let Some((pg, rp)) = { prof!("view.room_page"); Box::pin(crate::bots::room_page_deferred(&me, id, now_ms() / 1000)).await } {
+                o.insert("roomPage".into(), pg);
+                presented_room_posts = rp;
+            }
         }
         let before = actor::page(c.client, &view_id, m, p["action"].as_str().unwrap_or(""), &p["target"], if m == "view.page" { page_before(p) } else { 0 });
         // the conversation the target shows: a thread's own, a bot's chat thread (a bot view without its window stays on "Updating conversation...")
@@ -1198,6 +1449,8 @@ impl Hub {
         // the person's messages the hub took and the thread's agent has not logged yet, on the newest page only (present/thread.rs)
         if let (Some(th), true, 0) = (shown.as_deref(), has_page, before) { let inc = self.incoming(th); if !inc.is_empty() { if let Some(o) = params.as_object_mut() {
             o.insert("incoming".into(), Value::Array(inc.into_iter().map(|(id, text, at)| json!({"id": id, "text": text, "at": at})).collect())); } } }
+        // its agent compacts the conversation: the Working row's word
+        if let (Some(th), true, Some(o)) = (shown.as_deref(), has_page, params.as_object_mut()) { if self.is_compacting(th) { o.insert("compacting".into(), json!(true)); } }
         if let (true, Some(o)) = (has_page && !paras.is_empty(), params.as_object_mut()) { o.insert("liveParas".into(), paras.iter().map(|(id, text)| json!({"id": id, "text": text})).collect()); }
         // the thread's subagent log, for the Subagents panel's rows and their drill-down (present/panels.rs `subs_at`)
         let has_sub_log = sub_log_ready.is_some();
@@ -1312,7 +1565,7 @@ impl Hub {
         } else {
             None
         };
-        let result = originals.run(|| Self::delta_reply(c, p, result, presented_snap, snap_bots_in_body, inv_id, presented_picker_agents, presented_thread_entries, presented_viewer_mech, presented_project_page, presented_usage, presented_window, presented_thread_parts, presented_enrich));
+        let result = originals.run(|| Self::delta_reply(c, p, result, presented_snap, snap_bots_in_body, inv_id, presented_picker_agents, presented_thread_entries, presented_viewer_mech, presented_project_page, presented_usage, presented_window, presented_thread_parts, presented_enrich, presented_room_posts));
         let mut answer_map = Map::with_capacity(4);
         answer_map.insert("t".into(), Value::String("reply".into()));
         answer_map.insert("id".into(), id.clone());
@@ -1541,7 +1794,7 @@ impl Hub {
             let m = self.model().await;
             let n = m.count(&key);
             if n == 0 { return Value::Null }
-            match sub_log_cache_get(self.store.path(), thread, n) {
+            match sub_log_cache_get(&SUB_LOG_CACHE, self.store.path(), thread, n) {
                 Some(v) => (n, Some(v), None),
                 None => (n, None, Some(m.tail_ents_snap(&key, crate::present::panels::SUB_WINDOW))),
             }
@@ -1558,7 +1811,7 @@ impl Hub {
     async fn hydrate_sub_log(&self, thread: String, n: usize, snap: crate::model::TailEntsSnap) -> Arc<Value> {
         prof!("view.sub_log");
         let store = self.store.clone();
-        let prev_rows = sub_log_cache_prev_rows(self.store.path(), &thread);
+        let prev_rows = sub_log_cache_prev_rows(&SUB_LOG_CACHE, self.store.path(), &thread);
         let (v, next_rows) = tokio::task::spawn_blocking(prof_carry!(move || {
             let ents = snap.resolve();
             let cached_rows: Vec<SubLogCachedRow> = if let Some(prev) = prev_rows {
@@ -1632,7 +1885,7 @@ impl Hub {
         })).await.unwrap_or_else(|_| (Value::Null, Arc::new(Vec::new())));
         let host = SUB_LOG_HOST.get_or_init(|| async { crate::net::botnet::name().await }).await;
         let full = Arc::new(json!({"host": host, "calls": v}));
-        sub_log_cache_put(self.store.path().to_path_buf(), thread, n, Arc::clone(&full), next_rows);
+        sub_log_cache_put(&SUB_LOG_CACHE, self.store.path().to_path_buf(), thread, n, Arc::clone(&full), next_rows);
         full
     }
 
@@ -1649,15 +1902,17 @@ impl Hub {
 
     /// Whether the newest input older than `page` started a backend turn (`thread::input_backend`): a page that begins inside such a turn hides its replies too.
     pub(crate) async fn backend_before(&self, far: Option<&std::sync::Arc<dyn crate::api::FarView>>, thread: &str, page: &crate::model::Page) -> bool {
-        let Some(oldest) = page.rows.iter().map(|r| r.ord).min() else { return false };
-        let older = match far {
-            Some(f) => f.page(thread, oldest, 32).map(|p| p.rows),
-            None => self.page(thread, oldest, 32).await.ok().map(|p| p.rows),
+        let Some(from) = page.rows.iter().min_by_key(|r| r.ord).map(|r| crate::model::Ent { seq: r.seq as u32, ord: r.ord as u32 }) else { return false };
+        let turn = match far {
+            Some(f) => crate::present::thread::turn_of(&crate::present::thread::back_to_input(thread, from, |e| f.page(thread, e.ord as u64, 32).map(|p| p.rows).unwrap_or_default())),
+            None => crate::data::bot_turn_before(self, thread, (from.seq as usize).saturating_sub(1)).await,
         };
-        let mut rows = older.unwrap_or_default();
-        rows.retain(|r| r.thread == thread);
-        rows.sort_by(|a, b| b.seq.cmp(&a.seq));
-        crate::present::thread::last_input_backend(&rows)
+        crate::present::thread::backend_at(turn, thread, &page.rows)
+    }
+    /// The page a desktop is given before `before`, and whether it begins in a backend turn
+    #[cfg(test)]
+    pub(crate) async fn bot_page(&self, thread: &str, before: u64) -> Option<(Arc<Value>, bool)> {
+        self.window_for(&json!({"target":{"kind":"thread","id":thread}}), before, Some(thread)).await.map(|w| (w.page_source.load(), w.bb))
     }
     async fn window_for(&self, p: &Value, before: u64, thread: Option<&str>) -> Option<WindowForOut> {
         let t = p.get("target")?;
@@ -1796,7 +2051,7 @@ impl Hub {
             let sub_n = m.count(&sub_key);
             let sub_raw = if sub_n == 0 {
                 None
-            } else if let Some(cached) = sub_log_cache_get(self.store.path(), thread, sub_n) {
+            } else if let Some(cached) = sub_log_cache_get(&SUB_LOG_CACHE, self.store.path(), thread, sub_n) {
                 Some(Err(cached))
             } else {
                 Some(Ok((thread.to_string(), sub_n, m.tail_ents_snap(&sub_key, crate::present::panels::SUB_WINDOW))))
@@ -1869,32 +2124,55 @@ impl Hub {
         }
         let (ents_snap, ctx_plan) = ents_snap_opt?;
         // Resolve disk slices + hydrate page/context + compute window off the tokio async worker thread.
+        // Overlap cold `sub_log` hydration concurrently with window hydration so `rpc.view.open` does not
+        // serialize two blocking `store.get_many` reads back-to-back.
         let store = self.store.clone();
         let thread_owned = thread.to_string();
         let epoch_owned = self.epoch.clone();
         let mut req_map = Map::with_capacity(3);
         req_map.insert("target".into(), t.clone());
         if let Some(a) = p.get("anchor") { req_map.insert("anchor".into(), a.clone()); }
-        let blocking = tokio::task::spawn_blocking(prof_carry!(move || {
+        let (hub, rt) = (self.arc(), tokio::runtime::Handle::current());
+        let win_fut = tokio::task::spawn_blocking(prof_carry!(move || {
             let (resolved, picks) = ents_snap.pick(32);
+            let oldest = picks.picks.iter().min_by_key(|e| e.ord).copied();
             let older_p = if bot {
-                picks.picks.iter().min_by_key(|e| e.ord).copied().map(|oldest| resolved.page_picks_before_ent(oldest, 32))
+                oldest.map(|oldest| resolved.page_picks_before_ent(oldest, 32))
             } else {
                 None
             };
-            let page = crate::model::Model::hydrate_page(&store, picks).ok()?;
-            let bb = if bot {
-                match older_p {
-                    Some(op) => {
-                        let mut rows = crate::model::Model::hydrate_page(&store, op).ok().map(|p| p.rows).unwrap_or_default();
-                        rows.retain(|r| r.thread == thread_owned);
-                        rows.sort_by(|a, b| b.seq.cmp(&a.seq));
-                        crate::present::thread::last_input_backend(&rows)
-                    }
-                    None => false,
+            // Hydrate both the page and (for bot chats) the older lookbehind slice in a single
+            // batched `hydrate_rows` / `store.get_many` call instead of two separate disk reads.
+            let (page, bb) = match older_p {
+                Some(op) if !op.picks.is_empty() => {
+                    let main_len = picks.picks.len();
+                    let mut combined = Vec::with_capacity(main_len + op.picks.len());
+                    combined.extend_from_slice(&picks.picks);
+                    combined.extend_from_slice(&op.picks);
+                    let mut all_rows = crate::model::hydrate_rows(&store, &combined, true).ok()?;
+                    let mut older_rows = all_rows.split_off(main_len);
+                    let page = crate::model::Page {
+                        display: picks.display,
+                        ids: picks.ids,
+                        below: picks.below,
+                        above: picks.above,
+                        rows: all_rows,
+                    };
+                    older_rows.retain(|r| r.thread == thread_owned);
+                    older_rows.sort_by(|a, b| b.seq.cmp(&a.seq));
+                    let bb = match oldest.filter(|_| !crate::present::thread::names_turn(&older_rows)) {
+                        // the turn began above these: as far back as it takes (this thread is one that may block)
+                        Some(from) => rt.block_on(crate::data::bot_turn_before(&hub, &thread_owned, (from.seq as usize).saturating_sub(1))),
+                        None => crate::present::thread::turn_of(&older_rows),
+                    };
+                    let bb = crate::present::thread::backend_at(bb, &thread_owned, &page.rows);
+                    (page, bb)
                 }
-            } else {
-                false
+                _ => {
+                    let page = crate::model::Model::hydrate_page(&store, picks).ok()?;
+                    let bb = bot && crate::present::thread::backend_at(crate::present::thread::turn_of(&[]), &thread_owned, &page.rows); // the thread begins here
+                    (page, bb)
+                }
             };
             req_map.insert("backendBefore".into(), json!(bb));
             let req = Value::Object(req_map);
@@ -1936,9 +2214,15 @@ impl Hub {
             } else {
                 Some(Err((page, bb, req, FallbackCtx::Ready(ctx))))
             }
-        }))
-        .await
-        .ok()??;
+        }));
+        let (blocking_res, sub_snap) = match sub_snap {
+            Some(SubLogSnap::Hydrate { thread, count, snap }) => {
+                let (b, hydrated) = tokio::join!(win_fut, self.hydrate_sub_log(thread, count, snap));
+                (b, Some(SubLogSnap::Ready(hydrated)))
+            }
+            other => (win_fut.await, other),
+        };
+        let blocking = blocking_res.ok()??;
         let (w, pj, bb, fp_bb, rows_fp) = match blocking {
             Ok(done) => done,
             Err((page, bb, req, fallback_ctx)) => {
@@ -2030,7 +2314,7 @@ impl Hub {
 
     /// Vd.output: a client that offered {viewDelta:{version:1, token}} holds the body sent under that token; it gets
     /// the ops from it ({"viewDelta":{version, base, token, ops}}) in place of the body's fields, else the whole body
-    /// with a token to name it. Up to sixteen complete bodies are kept.
+    /// with a token to name it. Up to sixteen complete bodies are kept, the last one of the places just left among them.
     fn delta_reply(
         c: &mut Conn,
         p: &Value,
@@ -2046,6 +2330,7 @@ impl Hub {
         window: Option<std::sync::Arc<Value>>,
         thread_parts: Option<crate::present::thread::DeferredThreadParts>,
         enrich: Option<std::sync::Arc<EnrichPayload>>,
+        room_posts: Option<crate::bots::DeferredRoomPosts>,
     ) -> Value {
         prof!("view.delta");
         let offered = p["viewDelta"]["version"] == json!(1);
@@ -2081,6 +2366,9 @@ impl Hub {
                 if let Some(en) = enrich.as_ref() {
                     en.hydrate_in_place(sm);
                 }
+                if let Some(rp) = room_posts.as_ref() {
+                    rp.hydrate_shown_in_place(sm);
+                }
             }
             return result;
         }
@@ -2092,6 +2380,7 @@ impl Hub {
                 if let Some(v) = obj.remove(k) { body.insert(k.into(), v); }
             }
         }
+        if let Some(Value::Object(shown)) = body.get_mut("shown") { even_keys(shown); }
         let body = Value::Object(body);
         let draft = p["session"]["drafts"][p["session"]["sel"].as_str().unwrap_or("")].as_str().unwrap_or("");
         let mut decoded = None;
@@ -2130,6 +2419,8 @@ impl Hub {
                 new_thread_parts: thread_parts.as_ref(),
                 old_enrich: old_s.enrich.as_deref(),
                 new_enrich: enrich.as_deref(),
+                old_room_posts: old_s.room_posts.as_ref(),
+                new_room_posts: room_posts.as_ref(),
             };
             crate::delta::diff_with_snaps(&old_s.body, &body, &ctx)
         }) {
@@ -2140,7 +2431,7 @@ impl Hub {
             }
             None if crate::delta::draft_is_long(draft) => {
                 let hydrated;
-                let whole_src = if snap.is_some() || picker_agents.is_some() || thread_entries.is_some() || viewer_mech.is_some() || project_page.is_some() || usage.is_some() || window.is_some() || thread_parts.is_some() || enrich.is_some() {
+                let whole_src = if snap.is_some() || picker_agents.is_some() || thread_entries.is_some() || viewer_mech.is_some() || project_page.is_some() || usage.is_some() || window.is_some() || thread_parts.is_some() || enrich.is_some() || room_posts.is_some() {
                     let mut b = body.clone();
                     if let (Some(w), Some(bo)) = (window.as_deref(), b.as_object_mut()) {
                         if bo.contains_key("window") {
@@ -2171,6 +2462,9 @@ impl Hub {
                         }
                         if let Some(en) = enrich.as_ref() {
                             en.hydrate_in_place(sm);
+                        }
+                        if let Some(rp) = room_posts.as_ref() {
+                            rp.hydrate_shown_in_place(sm);
                         }
                     }
                     hydrated = b;
@@ -2215,6 +2509,9 @@ impl Hub {
                         if let Some(en) = enrich.as_ref() {
                             en.hydrate_in_place(sm);
                         }
+                        if let Some(rp) = room_posts.as_ref() {
+                            rp.hydrate_shown_in_place(sm);
+                        }
                     }
                     meta.insert("base".into(), json!("")); meta.insert("token".into(), json!(token));
                     o.insert("viewDelta".into(), Value::Object(meta));
@@ -2222,8 +2519,9 @@ impl Hub {
                 result
             }
         };
-        keep_sent(&mut c.sent, SentBody { token, picture: Picture::Current(Box::new(SentPicture {
-            body, snap, snap_bots_in_body, inv_id, picker_agents, thread_entries, viewer_mech, project_page, usage, window, thread_parts, enrich
+        let target = target_key(&c.target);
+        keep_sent(&mut c.sent, SentBody { token, target, picture: Picture::Current(Box::new(SentPicture {
+            body, snap, snap_bots_in_body, inv_id, picker_agents, thread_entries, viewer_mech, project_page, usage, window, thread_parts, enrich, room_posts
         })) }, base);
         out
     }

@@ -31,16 +31,6 @@ pub fn mcp_run_sh(id: &str) -> String {
 }
 /// The `mcpServers` entry for a user-configured MCP server bridged via `--mcp-run <id>`.
 pub fn mcp_run_entry(id: &str) -> Value { json!({"command": "sh", "args": ["-c", mcp_run_sh(id)]}) }
-/// Whether an `mcpServers` entry is a Backplane-managed `--mcp-run` wrapper entry (safe to update or remove).
-pub fn is_managed_run_entry(v: &Value) -> bool {
-    v.get("command").and_then(Value::as_str) == Some("sh")
-        && v.get("args").and_then(Value::as_array).is_some_and(|a| {
-            a.len() == 2
-                && a[0].as_str() == Some("-c")
-                && a[1].as_str().is_some_and(|s| s.contains("BACKPLANE_MCP_URL") && s.contains("--mcp-run"))
-        })
-}
-
 /// How agy is started: `sh -c RUN agy ARGS...` (the hub resolves `sh`; agy is the person's own binary, run as it is). The variables named in
 /// `BACKPLANE_AGY_UNSET` ([`storage_unset`]) and any stale `CHROME_CRASHPAD_PIPE_NAME` are taken out of its environment first.
 pub const RUN: &str = "for v in $BACKPLANE_AGY_UNSET; do unset \"$v\"; done; unset BACKPLANE_AGY_UNSET CHROME_CRASHPAD_PIPE_NAME; exec \"$0\" \"$@\"";
@@ -173,10 +163,20 @@ pub enum Mcp { Had, Wrote, Skipped(String) }
 pub fn ensure_mcp(path: &Path, pcbparts: bool, extra_ids: &[String]) -> Mcp {
     static MCP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = MCP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Resolve once so the replacement sits beside the actual file, even for relative links.
+    let target;
+    let linked = path.is_symlink();
+    let path = if linked {
+        target = match path.canonicalize() {
+            Ok(p) => p,
+            Err(e) => return Mcp::Skipped(format!("cannot resolve {}: {e}", path.display())),
+        };
+        target.as_path()
+    } else { path };
     let mut o: Value = match std::fs::read_to_string(path) {
         Ok(t) if t.trim().is_empty() => json!({}),
         Ok(t) => match serde_json::from_str::<Value>(&t) { Ok(v) if v.is_object() => v, _ => return Mcp::Skipped(format!("{} is not plain JSON, so Backplane left it alone", path.display())) },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) if !linked && e.kind() == std::io::ErrorKind::NotFound => json!({}),
         Err(e) => return Mcp::Skipped(format!("cannot read {}: {e}", path.display())),
     };
     if !o.get("mcpServers").map_or(true, Value::is_object) { return Mcp::Skipped(format!("{} has an mcpServers that is not an object", path.display())) }
@@ -185,12 +185,12 @@ pub fn ensure_mcp(path: &Path, pcbparts: bool, extra_ids: &[String]) -> Mcp {
     let ours = mcp_entry();
     let parts = servers.get(PCBPARTS_NAME).cloned();
     match servers.get(MCP_NAME) {
-        Some(v) if *v != ours && !v.to_string().contains("BACKPLANE_MCP_URL") => return Mcp::Skipped(format!("{} already has a server named {MCP_NAME} of its own", path.display())),
+        Some(v) if v["command"] != ours["command"] || v["args"] != ours["args"] => return Mcp::Skipped(format!("{} already has a server named {MCP_NAME} of its own", path.display())),
         _ => {}
     }
     let before = servers.clone();
     let m = servers.as_object_mut().unwrap();
-    if m.get(MCP_NAME) != Some(&ours) { m.insert(MCP_NAME.into(), ours); }
+    m.entry(MCP_NAME).or_insert(ours);
     match (&parts, pcbparts) { (None, true) => { m.insert(PCBPARTS_NAME.into(), pcbparts_entry()); } (Some(v), false) if *v == pcbparts_entry() => { m.remove(PCBPARTS_NAME); } _ => {} }
     let mut wanted: Vec<&str> = Vec::new();
     for id in extra_ids {
@@ -198,23 +198,33 @@ pub fn ensure_mcp(path: &Path, pcbparts: bool, extra_ids: &[String]) -> Mcp {
         if id.is_empty() || id == MCP_NAME || id == PCBPARTS_NAME || wanted.contains(&id) { continue }
         wanted.push(id);
     }
-    m.retain(|k, v| k == MCP_NAME || k == PCBPARTS_NAME || !is_managed_run_entry(v) || wanted.contains(&k.as_str()));
+    // The CLI shares this file with its owner. A changed command or even one
+    // extra field makes it theirs. Only retire our exact wrapper for this ID.
+    m.retain(|k, v| k == MCP_NAME || k == PCBPARTS_NAME || wanted.contains(&k.as_str()) || *v != mcp_run_entry(k));
     for id in wanted {
-        let want = mcp_run_entry(id);
-        match m.get(id) {
-            None => { m.insert(id.to_string(), want); }
-            Some(v) if is_managed_run_entry(v) && *v != want => { m.insert(id.to_string(), want); }
-            Some(_) => {}
-        }
+        m.entry(id).or_insert_with(|| mcp_run_entry(id));
     }
     if had_servers && *servers == before { return Mcp::Had }
     let text = serde_json::to_string_pretty(&o).unwrap_or_default() + "\n";
     let dir = path.parent().unwrap_or(Path::new("."));
     let r = (|| -> std::io::Result<()> {
+        let permissions = if linked {
+            let permissions = path.metadata()?.permissions();
+            if permissions.readonly() { return Err(std::io::ErrorKind::PermissionDenied.into()) }
+            std::fs::OpenOptions::new().write(true).open(path)?;
+            Some(permissions)
+        } else { None };
         std::fs::create_dir_all(dir)?;
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let tmp = dir.join(format!(".mcp_config.json.bp.{}.{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-        std::fs::write(&tmp, &text)?; crate::plat::fs::rename(&tmp, path)
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let written = permissions.map_or(Ok(()), |mode| file.set_permissions(mode))
+            .and_then(|_| file.write_all(text.as_bytes()));
+        drop(file);
+        let result = written.and_then(|_| crate::plat::fs::rename(&tmp, path));
+        if result.is_err() { let _ = std::fs::remove_file(&tmp); }
+        result
     })();
     match r { Ok(()) => Mcp::Wrote, Err(e) => Mcp::Skipped(format!("cannot write {}: {e}", path.display())) }
 }
@@ -246,6 +256,28 @@ pub fn resolve(model: &str, effort: &str, bases: &[super::agy::Base]) -> (Option
         None => (Some(model.to_string()), if own.is_some() { None } else { eff }),
     }
 }
+/// The person's own `permissions.deny` in agy's settings.json: a list given with `--settings` takes the place of theirs, so theirs goes along in it.
+/// Their other rules (allow, the shared config's, a project's) stay as they are. A file that cannot be read stops the start: their rules would be lost.
+pub fn own_deny(home: &Path) -> Result<Vec<String>, String> {
+    let p = home.join(".gemini/antigravity-cli/settings.json");
+    let bad = |why: String| format!("your organization's policy adds rules to Antigravity's, and {} cannot be read to keep yours: {why}", p.display());
+    let t = match std::fs::read_to_string(&p) { Ok(t) => t, Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]), Err(e) => return Err(bad(e.to_string())) };
+    let t = t.trim_start_matches('\u{feff}').trim(); if t.is_empty() { return Ok(vec![]) }
+    let v: Value = serde_json::from_str(t).map_err(|e| bad(e.to_string()))?;
+    match &v["permissions"]["deny"] {
+        Value::Null => Ok(vec![]),
+        Value::Array(xs) => xs.iter().map(|x| x.as_str().map(str::to_string).ok_or_else(|| bad("a rule is not text".into()))).collect(),
+        _ => Err(bad("permissions.deny is not a list".into())),
+    }
+}
+/// What a company's policy takes away, for this process only. agy holds a deny rule in every mode, also with `--dangerously-skip-permissions`.
+/// It has none for its web search (`search_web`): that one is not enforced here (docs/providers.md).
+pub fn denied_args(d: &super::Denied, own: &[String]) -> Vec<String> {
+    let ours: Vec<String> = [(d.shell, "command(*)"), (d.write, "write_file(*)"), (d.fetch, "read_url(*)")].iter().filter(|(no, _)| *no).map(|(_, r)| r.to_string()).collect();
+    if ours.is_empty() { return vec![] }
+    let mut deny = own.to_vec(); for r in ours { if !deny.contains(&r) { deny.push(r) } }
+    vec!["--settings".into(), json!({"permissions":{"deny":deny}}).to_string()]
+}
 /// The command line after `agy`.
 pub fn args(a: &TurnIn, bases: &[super::agy::Base]) -> Vec<String> {
     let mut v: Vec<String> = ["--print=", "--input-format", "stream-json", "--output-format", "stream-json"].iter().map(|s| s.to_string()).collect();
@@ -268,13 +300,15 @@ fn gs<'a>(v: &'a Value, k: &str) -> &'a str { v.get(k).and_then(Value::as_str).u
 fn n(v: &Value, k: &str) -> u64 { v.get(k).and_then(Value::as_u64).unwrap_or(0) }
 fn ev(ty: &str, kvs: Value) -> Value { let mut m = serde_json::Map::new(); m.insert("type".into(), json!(ty)); if let Value::Object(o) = kvs { m.extend(o) } Value::Object(m) }
 
+/// The parameters a tool step's line can show.
+pub const LINE_KEYS: &[&str] = &["CommandLine", "command", "cmd", "AbsolutePath", "TargetFile", "DirectoryPath", "SearchPath", "Query", "Url", "Pattern", "ServerName"];
 /// A tool step's one line: the tool and what it was given (its command, path or query), as the activity row shows it.
 pub fn tool_line(info: &Value, name: &str) -> String {
     let p = info.get("parameters").unwrap_or(&Value::Null);
     if super::acp::is_shell_name(name) {
         if let Some(c) = super::acp::extract_command(p, true) { return c }
     }
-    let first = ["CommandLine", "command", "cmd", "AbsolutePath", "TargetFile", "DirectoryPath", "SearchPath", "Query", "Url", "Pattern", "ServerName"].iter().map(|k| gs(p, k)).find(|s| !s.is_empty());
+    let first = LINE_KEYS.iter().map(|k| gs(p, k)).find(|s| !s.is_empty());
     let mcp = { let (s, t) = (gs(p, "ServerName"), gs(p, "ToolName")); if t.is_empty() { String::new() } else if s.is_empty() { t.to_string() } else { format!("{s}.{t}") } };
     match (name, first) {
         (_, _) if !mcp.is_empty() => format!("{name} {mcp}"),
@@ -308,7 +342,11 @@ pub fn denied_note(xs: &[Value]) -> String {
 
 /// One turn's state: the conversation, the reply text of the step being written, whether the model has answered in this turn, any still-open tool calls, and whether the turn has ended.
 #[derive(Debug, Default)]
-pub struct St { pub session: String, /** the model init says runs the turn, its level taken off ("gemini-3.8-flash") */ pub model: String, pub step: i64, pub buf: String, pub done: bool, pub note: String, pub last_err: String, pub reached_model: bool, pub emitted_text: bool, pub open_tools: Vec<String> }
+pub struct St { pub session: String, /** the model init says runs the turn, its level taken off ("gemini-3.8-flash") */ pub model: String, pub step: i64, pub buf: String, pub done: bool, pub note: String, pub last_err: String, pub reached_model: bool, pub emitted_text: bool, pub open_tools: Vec<String>, /** the steps stdout holds back */ pub live: super::agy_live::Live }
+fn tool_id(s: &St, idx: i64) -> String { format!("agy-{}-{idx}", if s.session.is_empty() { "s" } else { &s.session }) }
+fn tool_row(id: &str, info: &Value, name: &str) -> Value { ev("item.completed", json!({"item":{"type":"command_execution","id":id,"command":tool_line(info, name)}})) }
+/// The rows of the steps agy holds back (agy_live.rs), as `line` makes them.
+pub fn beat(s: &mut St, quiet: std::time::Duration) -> Vec<Value> { s.live.beat(&s.session, !s.open_tools.is_empty(), quiet).iter().map(|x| tool_row(&tool_id(s, x.idx), &x.info, &x.name)).collect() }
 
 /// One stdout line from agy, as Codex shapes.
 pub fn line(s: &mut St, o: &Value) -> Vec<Value> {
@@ -324,20 +362,25 @@ pub fn line(s: &mut St, o: &Value) -> Vec<Value> {
         "step_update" => {
             let u = o.get("step_update").unwrap_or(&Value::Null); let idx = u.get("step_index").and_then(Value::as_i64).unwrap_or(-1);
             let (state, ty) = (gs(u, "state"), gs(u, "step_type"));
+            let own = { let c = gs(u, "conversation_id"); c.is_empty() || c == s.session }; if own { s.live.top = s.live.top.max(idx) }
             match ty {
                 "agent_response" => {
                     s.reached_model = true;
                     if idx != s.step { flush(s, &mut out); s.step = idx }
-                    let t = gs(u, "text_delta"); if !t.is_empty() { s.emitted_text = true; s.buf.push_str(t); out.push(ev("item.delta", json!({"text": t}))) }
+                    let t = gs(u, "text_delta"); if !t.is_empty() { s.buf.push_str(t); out.push(ev("item.delta", json!({"text": t}))) }
                     if state == "DONE" { flush(s, &mut out) }
                 }
                 "tool" => {
                     s.reached_model = true;
                     flush(s, &mut out);
-                    let id = format!("agy-{}-{idx}", if s.session.is_empty() { "s" } else { &s.session });
+                    let id = tool_id(s, idx);
                     let info = u.get("tool_info").unwrap_or(&Value::Null); let name = { let x = gs(u, "tool_name"); if x.is_empty() { gs(info, "name") } else { x } };
                     match state {
-                        "ACTIVE" => { if !s.open_tools.contains(&id) { s.open_tools.push(id.clone()) } out.push(ev("item.completed", json!({"item":{"type":"command_execution","id":id,"command":tool_line(info, name)}}))) }
+                        "ACTIVE" if idx < 0 || !s.open_tools.contains(&id) => {
+                            if !s.open_tools.contains(&id) { s.open_tools.push(id.clone()) }
+                            // shown from agy's own file already: open from now on (toolwait.rs), and no second row
+                            out.push(if own && s.live.shown.contains(&idx) { ev("item.completed", json!({"item":{"type":"step_shown","id":id}})) } else { tool_row(&id, info, name) })
+                        }
                         "DONE" | "ERROR" | "FAILED" | "CANCELED" | "CANCELLED" => { s.open_tools.retain(|x| x != &id); out.push(ev("tool.done", json!({"id": id}))) }
                         _ => {}
                     }
@@ -374,7 +417,7 @@ pub fn line(s: &mut St, o: &Value) -> Vec<Value> {
     }
     out
 }
-fn flush(s: &mut St, out: &mut Vec<Value>) { if !s.buf.trim().is_empty() { out.push(ev("item.completed", json!({"item":{"type":"agent_message","text":std::mem::take(&mut s.buf)}}))) } s.buf.clear() }
+fn flush(s: &mut St, out: &mut Vec<Value>) { if !s.buf.trim().is_empty() { s.emitted_text = true; out.push(ev("item.completed", json!({"item":{"type":"agent_message","text":std::mem::take(&mut s.buf)}}))) } s.buf.clear() }
 
 #[cfg(test)]
 mod tests {
@@ -389,6 +432,15 @@ mod tests {
         let v = args(&TurnIn { session: "C1".into(), runtime: "approval-required".into(), model: "default".into(), effort: "auto".into(), ..Default::default() }, &[]);
         assert_eq!(v[5..], ["--conversation", "C1"], "supervised adds no flag, the default model and an effort agy does not take are left out");
         assert_eq!(mode_args("auto-accept-edits"), ["--mode", "accept-edits"]); assert_eq!(mode_args("auto"), ["--mode", "auto"]); assert_eq!(mode_args(""), ["--dangerously-skip-permissions"]);
+    }
+    #[test] fn repeated_active_steps_log_one_tool() {
+        let mut s = St::default();
+        let mut v = json!({"event":"step_update","step_update":{"step_index":2,"step_type":"tool","state":"ACTIVE","tool_name":"read"}});
+        assert_eq!(line(&mut s, &v)[0]["item"]["type"], "command_execution");
+        assert!(line(&mut s, &v).is_empty());
+        v["step_update"]["state"] = json!("DONE");
+        assert_eq!(line(&mut s, &v)[0]["type"], "tool.done");
+        assert!(s.open_tools.is_empty());
     }
     // test/fixtures/antigravity/cli-turn.jsonl: a real agy 1.4.2 turn (a command, then the reply)
     #[test] fn a_real_turn() {
@@ -408,6 +460,16 @@ mod tests {
         assert!(!got.iter().any(|l| l.contains("thread.started")), "the thread's own conversation is kept");
         assert!(got[0].contains("not allowed to: RunCommand") && got[0].contains("\"notice\"")); assert!(got[1].contains("turn.completed"));
     }
+    #[test] fn whitespace_does_not_hide_the_final_answer() {
+        for (delta, expected) in [("  \n", "answer"), ("live", "live")] {
+            let mut s = St::default();
+            line(&mut s, &json!({"event":"step_update","step_update":{"step_type":"agent_response","text_delta":delta}}));
+            let rows = line(&mut s, &json!({"event":"result","result":{"status":"SUCCESS","response":"answer"}}));
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0]["item"]["text"], expected);
+            assert_eq!(rows[1]["type"], "turn.completed");
+        }
+    }
     #[test] fn quota_is_said_never_retried() {
         let mut s = St::default(); let got = feed(&mut s, r#"{"event":"result","result":{"status":"ERROR","error":"429 RESOURCE_EXHAUSTED"}}"#);
         assert_eq!(got.len(), 1); assert!(got[0].contains("turn.failed") && got[0].contains("does not retry or move to another account"));
@@ -416,13 +478,72 @@ mod tests {
         let d = super::super::muse::e2e::dir("agy-cli-mcp"); let p = mcp_config(&d);
         assert_eq!(ensure_mcp(&p, false, &[]), Mcp::Wrote); let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap(); assert_eq!(v["mcpServers"]["backplane"], mcp_entry());
         assert_eq!(ensure_mcp(&p, false, &[]), Mcp::Had); assert!(v["mcpServers"].get("pcbparts").is_none());
-        std::fs::write(&p, r#"{"other":1,"mcpServers":{"aws":{"command":"uvx"},"backplane":{"command":"sh","args":["-c","old BACKPLANE_MCP_URL"]}}}"#).unwrap();
+        std::fs::write(&p, r#"{"other":1,"mcpServers":{"aws":{"command":"uvx"}}}"#).unwrap();
         assert_eq!(ensure_mcp(&p, false, &[]), Mcp::Wrote); let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         assert_eq!(v["other"], 1); assert_eq!(v["mcpServers"]["aws"]["command"], "uvx"); assert_eq!(v["mcpServers"]["backplane"], mcp_entry());
         let keys: Vec<&String> = v["mcpServers"].as_object().unwrap().keys().collect(); assert_eq!(keys, ["aws", "backplane"], "the person's order is kept");
         std::fs::write(&p, r#"{"mcpServers":{"backplane":{"url":"https://mine"}}}"#).unwrap(); assert!(matches!(ensure_mcp(&p, true, &[]), Mcp::Skipped(w) if w.contains("of its own")));
         std::fs::write(&p, "{ // a comment\n}").unwrap(); assert!(matches!(ensure_mcp(&p, true, &[]), Mcp::Skipped(w) if w.contains("not plain JSON"))); assert_eq!(std::fs::read_to_string(&p).unwrap(), "{ // a comment\n}");
     }
+    #[test] fn r143_disabled_server_keeps_a_persons_changes() {
+        let d = super::super::muse::e2e::dir("agy-custom");
+        let p = mcp_config(&d);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let mut mine = mcp_run_entry("mine");
+        mine["env"] = json!({"MODE":"local"});
+        let custom = json!({"command":"sh","args":["-c","echo BACKPLANE_MCP_URL --mcp-run"]});
+        let v = json!({"mcpServers":{"backplane":mcp_entry(),"mine":mine,"other":custom,"gone":mcp_run_entry("gone")}});
+        std::fs::write(&p, v.to_string()).unwrap();
+        assert_eq!(ensure_mcp(&p, false, &[]), Mcp::Wrote);
+        let got: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert!(got["mcpServers"].get("gone").is_none());
+        assert_eq!(got["mcpServers"]["mine"], mine);
+        assert_eq!(got["mcpServers"]["other"], custom);
+        assert_eq!(ensure_mcp(&p, false, &["mine".into()]), Mcp::Had);
+    }
+
+    #[test] fn r143_custom_bridge_stays_intact() {
+        let d = super::super::muse::e2e::dir("agy-bridge");
+        let p = mcp_config(&d);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, r#"{"mcpServers":{"backplane":{"command":"sh","args":["-c","old BACKPLANE_MCP_URL"]}}}"#).unwrap();
+        assert!(matches!(ensure_mcp(&p, false, &[]), Mcp::Skipped(_)));
+        let mut mine = mcp_entry();
+        mine["env"] = json!({"MODE":"local"});
+        let before = json!({"mcpServers":{"backplane":mine}}).to_string();
+        std::fs::write(&p, &before).unwrap();
+        assert_eq!(ensure_mcp(&p, false, &[]), Mcp::Had);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[test] fn r143_keep_the_link_to_shared_settings() {
+        let d = super::super::muse::e2e::dir("agy-linked");
+        let p = mcp_config(&d);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let shared = d.join("shared.json");
+        use std::os::unix::fs::PermissionsExt;
+        std::os::unix::fs::symlink("../../shared.json", &p).unwrap();
+        assert!(matches!(ensure_mcp(&p, false, &[]), Mcp::Skipped(_)));
+        assert!(!shared.exists());
+        std::fs::write(&shared, r#"{"other":42}"#).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(matches!(ensure_mcp(&p, false, &[]), Mcp::Skipped(_)));
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(ensure_mcp(&p, false, &[]), Mcp::Wrote);
+        assert_eq!(std::fs::read_link(&p).unwrap(), Path::new("../../shared.json"));
+        assert_eq!(std::fs::metadata(&shared).unwrap().permissions().mode() & 0o777, 0o640);
+        let got: Value = serde_json::from_slice(&std::fs::read(&shared).unwrap()).unwrap();
+        assert_eq!(got, json!({"other":42,"mcpServers":{"backplane":mcp_entry()}}));
+    }
+
+    #[test] fn r143_released_commands() {
+        // If either text changes, add its old form to the recognised former forms first.
+        // Otherwise every installed entry will look like the person's own.
+        assert_eq!(MCP_SH, r#"[ -n "$BACKPLANE_MCP_URL" ] && [ -x "$BACKPLANE_HUB_EXE" ] && exec "$BACKPLANE_HUB_EXE" --mcp-stdio; exit 0"#);
+        assert_eq!(mcp_run_sh("tools"), r#"[ -n "$BACKPLANE_MCP_URL" ] && [ -x "$BACKPLANE_HUB_EXE" ] && exec "$BACKPLANE_HUB_EXE" --mcp-run 'tools'; exit 0"#);
+    }
+
     #[test] fn user_configured_servers_are_wired_scoped_and_cleaned_up() {
         use crate::mcpx::model::{Kv, List, Server};
         let d = super::super::muse::e2e::dir("agy-cli-user-mcp");

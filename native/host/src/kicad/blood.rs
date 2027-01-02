@@ -8,9 +8,12 @@ use std::{
     sync::Arc,
 };
 
-fn runtime_dirs() -> Option<Vec<PathBuf>> {
-    let root = std::env::var_os("BACKPLANE_KICAD_BLOOD").map(PathBuf::from);
-    let exe = std::env::current_exe().ok()?.parent()?.to_owned();
+fn runtime_dirs_from(
+    ecad: Option<std::ffi::OsString>,
+    legacy: Option<std::ffi::OsString>,
+    exe: PathBuf,
+) -> Vec<PathBuf> {
+    let root = ecad.or(legacy).map(PathBuf::from);
     let mut dirs = vec![exe.join("kicad-blood"), exe];
     if let Some(root) = root.filter(|r| r.is_absolute()) {
         dirs.splice(
@@ -18,7 +21,16 @@ fn runtime_dirs() -> Option<Vec<PathBuf>> {
             [root.join("build"), root.join("bin"), root.join("lib"), root],
         );
     }
-    Some(dirs)
+    dirs
+}
+
+fn runtime_dirs() -> Option<Vec<PathBuf>> {
+    let exe = std::env::current_exe().ok()?.parent()?.to_owned();
+    Some(runtime_dirs_from(
+        std::env::var_os("BACKPLANE_ECAD"),
+        std::env::var_os("BACKPLANE_KICAD_BLOOD"),
+        exe,
+    ))
 }
 
 /// The program as this system names it (`blood-kicad-cli.exe` on Windows).
@@ -82,33 +94,139 @@ fn executable_in(name: &str, managed: &[PathBuf]) -> Option<PathBuf> {
     dirs.into_iter().map(|d| d.join(&name)).find(|p| p.is_file())
 }
 
+/// User-installed standalone Backplane-eCAD directories (`~/.local/lib/backplane-ecad`, `~/.local/bin`).
+fn standalone_runtime_dirs() -> Vec<PathBuf> {
+    #[cfg(unix)]
+    {
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()) else {
+            return vec![];
+        };
+        vec![home.join(".local/lib/backplane-ecad"), home.join(".local/bin")]
+    }
+    #[cfg(not(unix))]
+    {
+        vec![]
+    }
+}
+
+fn is_runnable_file(path: &Path) -> bool {
+    path.metadata().is_ok_and(|m| m.is_file() && crate::plat::fs::runnable(&m))
+}
+
+/// Locate an installed standalone Backplane-eCAD editor binary (`backplane-ecad` or `kicad-blood`).
+/// Checks `BACKPLANE_ECAD_BIN` (or `BACKPLANE_ECAD` if it names an executable), beside `cli`,
+/// Backplane runtime dirs, `~/.local/bin` / `~/.local/lib/backplane-ecad`, and `PATH`.
+pub(super) fn standalone_editor(cli: &str) -> Option<PathBuf> {
+    let override_bin = std::env::var_os("BACKPLANE_ECAD_BIN")
+        .or_else(|| std::env::var_os("BACKPLANE_ECAD"))
+        .map(PathBuf::from);
+    standalone_editor_in(
+        override_bin,
+        cli,
+        runtime_dirs().unwrap_or_default(),
+        standalone_runtime_dirs(),
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .filter(|p| p.is_absolute())
+            .collect(),
+    )
+}
+
+fn standalone_editor_in(
+    override_bin: Option<PathBuf>,
+    cli: &str,
+    runtime: Vec<PathBuf>,
+    standalone: Vec<PathBuf>,
+    path_dirs: Vec<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(p) = override_bin.filter(|p| p.is_absolute() && is_runnable_file(p)) {
+        return Some(p);
+    }
+    let mut dirs = Vec::new();
+    if let Some(parent) = Path::new(cli).parent().filter(|p| !p.as_os_str().is_empty()) {
+        dirs.push(parent.to_path_buf());
+        if let Some(grand) = parent.parent() {
+            dirs.push(grand.join("bin"));
+        }
+    }
+    dirs.extend(runtime);
+    dirs.extend(standalone);
+    dirs.extend(path_dirs);
+    for name in [exe("backplane-ecad"), exe("kicad-blood")] {
+        if let Some(found) = dirs.iter().map(|d| d.join(&name)).find(|p| is_runnable_file(p)) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 pub(super) const VERSION: &str = "10.99.0-bp.17.4+blood";
 
 #[cfg(unix)]
-pub(super) fn desktop_socket(project: &str) -> Option<String> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    if std::env::var("BACKPLANE_KICAD_ENGINE").as_deref() == Ok("legacy") {
-        return None;
-    }
-    let dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join("backplane-blood");
-    if !dir.is_absolute() {
-        return None;
-    }
-    let stat = dir.symlink_metadata().ok()?;
-    if !stat.is_dir() || stat.mode() & 0o077 != 0 || stat.uid() != unsafe { libc::geteuid() } {
-        return None;
-    }
-    let sock = dir.join(format!("{:016x}.sock", project_hash(&super::canonical::name_of(project)))); // (its last known name: this never waits for the project's drive)
-    let meta = sock.symlink_metadata().ok()?;
-    if !meta.file_type().is_socket() || meta.uid() != stat.uid() || (settled(&meta) && left_behind(&sock)) {
-        return None;
-    }
-    Some(sock.to_str()?.into())
+#[path = "../../../ecad_socket.rs"]
+mod ecad_socket;
+
+/// The Desktop's editor of a project, as far as its socket says.
+#[cfg(unix)]
+#[derive(Debug, PartialEq)]
+enum Editor {
+    Here(String),
+    Closed,
+    /// One may be open, with unsaved edits, and cannot be asked.
+    Unknown(String),
 }
+#[cfg(unix)]
+fn editor_in(folder: Result<Option<PathBuf>, String>, project: &str) -> Editor {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let dir = match folder {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return Editor::Closed,
+        Err(why) => return Editor::Unknown(why),
+    };
+    let sock = dir.join(format!("{:016x}.sock", project_hash(&super::canonical::name_of(project)))); // (its last known name: this never waits for the project's drive)
+    let meta = match sock.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Editor::Closed,
+        Err(e) => return Editor::Unknown(format!("{}: {e}", sock.display())),
+    };
+    // The Desktop does not listen where something else is.
+    if !meta.file_type().is_socket() || meta.uid() != unsafe { libc::geteuid() } {
+        return Editor::Unknown(format!("{} is not this user's socket. Delete it, then open the editor again", sock.display()));
+    }
+    if settled(&meta) && left_behind(&sock) {
+        return Editor::Closed;
+    }
+    sock.to_str().map_or(Editor::Closed, |s| Editor::Here(s.into()))
+}
+#[cfg(unix)]
+fn editor(project: &str) -> Editor {
+    if std::env::var("BACKPLANE_KICAD_ENGINE").as_deref() == Ok("legacy") {
+        return Editor::Closed;
+    }
+    editor_in(ecad_socket::folder(false), project)
+}
+#[cfg(unix)]
+pub(super) fn desktop_socket(project: &str) -> Option<String> {
+    match editor(project) { Editor::Here(sock) => Some(sock), _ => None }
+}
+/// Where the Desktop's editor of a project listens. None where there is no folder for it.
+#[cfg(all(test, unix))]
+pub(super) fn socket_for_test(project: &str) -> Option<PathBuf> {
+    Some(ecad_socket::folder(true).ok()??.join(format!("{:016x}.sock", project_hash(&super::canonical::name_of(project)))))
+}
+/// Why an agent may not write `project`'s files now: whether the Desktop's editor has unsaved edits of them cannot be found out.
+#[cfg(unix)]
+pub(super) fn cannot_ask(project: &str) -> Option<String> {
+    match editor(project) {
+        Editor::Unknown(why) => Some(format!("Nothing was changed. Backplane cannot reach the Backplane-eCAD editor on this computer, so it cannot tell whether the person has unsaved edits in this project, and writing the file could lose them. The reason: {why}. Tell the person")),
+        _ => None,
+    }
+}
+#[cfg(windows)]
+pub(super) fn cannot_ask(_: &str) -> Option<String> { None }
 /// The editors here that tell events, by their request socket. Whose they are, and whether to trust them, `desktop_socket` says.
 #[cfg(unix)]
 pub(super) fn events_sockets() -> Vec<String> {
-    let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("backplane-blood")).filter(|d| d.is_absolute()) else { return vec![] };
+    let Ok(Some(dir)) = ecad_socket::folder(false) else { return vec![] };
     let Ok(all) = std::fs::read_dir(&dir) else { return vec![] };
     all.flatten()
         .filter_map(|e| Some(dir.join(e.file_name().to_str()?.strip_suffix(".events").filter(|n| n.ends_with(".sock"))?).to_str()?.to_owned()))
@@ -166,6 +284,23 @@ fn left_behind(sock: &std::path::Path) -> bool {
 }
 #[cfg(all(test, unix))]
 #[test]
+fn an_editor_that_cannot_be_asked_is_not_a_closed_one() {
+    let dir = crate::plat::tmp::short_dir("blood-ask");
+    let (dir, pro) = (PathBuf::from(&*dir), "/p/blood-ask/a.kicad_pro");
+    let look = || editor_in(Ok(Some(dir.clone())), pro);
+    assert_eq!(editor_in(Ok(None), pro), Editor::Closed);
+    assert_eq!(look(), Editor::Closed);
+    let sock = dir.join(format!("{:016x}.sock", project_hash(&super::canonical::name_of(pro))));
+    std::fs::write(&sock, "").unwrap();
+    assert!(matches!(look(), Editor::Unknown(_)), "the Desktop does not listen there");
+    std::fs::remove_file(&sock).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    assert_eq!(look(), Editor::Here(sock.to_str().unwrap().into()));
+    drop(listener);
+    assert_eq!(editor_in(Err("no folder".into()), pro), Editor::Unknown("no folder".into()));
+}
+#[cfg(all(test, unix))]
+#[test]
 fn a_socket_left_by_a_closed_desktop_is_not_an_open_editor() {
     let dir = crate::plat::tmp::short_dir("blood-left");
     let sock = std::path::Path::new(&dir).join("a.sock");
@@ -218,7 +353,7 @@ fn project_hash(canonical: &str) -> u64 {
 }
 
 const CLI: &str = "blood-kicad-cli";
-const SERVER: &str = "kicad-blood-ipc";
+pub(super) const SERVER: &str = "kicad-blood-ipc";
 /// Where the server reads KiCad's schema: it looks beside itself only on Linux.
 pub(super) const SCHEMA_ENV: &str = "KICAD_API_DESCRIPTOR";
 
@@ -244,7 +379,19 @@ pub(super) fn remember_schema(root: &str) {
     }
 }
 pub(super) fn schema() -> String {
-    SCHEMA.get().cloned().unwrap_or_default()
+    if let Some(s) = SCHEMA.get() {
+        return s.clone();
+    }
+    for dir in runtime_dirs().unwrap_or_default().into_iter().chain(standalone_runtime_dirs()) {
+        remember_schema(&dir.to_string_lossy());
+        if let Some(parent) = dir.parent() {
+            remember_schema(&parent.to_string_lossy());
+        }
+        if let Some(s) = SCHEMA.get() {
+            return s.clone();
+        }
+    }
+    String::new()
 }
 
 pub(super) async fn runtime() -> Option<ipc::Env> {
@@ -708,6 +855,21 @@ fn sheets_at(tops: &Value, at: &[Value]) -> Vec<Value> {
     out
 }
 
+/// Closing the root loses all sheets. Its own modified flag covers only one file.
+pub(super) async fn schematics_clean(pro: &str) -> bool {
+    let Some(sock) = ipc::ready_socket(pro).await else { return false };
+    let Ok(list) = v2::call(&sock, "", "ListDocuments", json!({})).await else { return false };
+    let Some(docs) = list["documents"].as_array() else { return false };
+    let mut found = false;
+    for d in docs {
+        let Some(file) = d["path"].as_str().or_else(|| d["doc_id"].as_str()) else { return false };
+        if !file.ends_with(".kicad_sch") { continue }
+        if d["modified"] != false { return false }
+        found = true;
+    }
+    found
+}
+
 /// Whether a save of the root has work to do in one of its sheets.
 pub(super) async fn sheets_unsaved(sock: &str) -> bool {
     open_schematics(sock)
@@ -943,12 +1105,19 @@ pub(super) async fn rpc(hub: &Arc<Hub>, method: &str, p: &Value) -> Result<Value
     if crate::copy::on() {
         return Err("Edits are unavailable in a copy".into());
     }
+    if let Some(why) = super::embed::cannot_ask(&pro) {
+        return Err(why);
+    }
     if method == "kicad.blood.takeover" {
         return v2::takeover(&socket.ok_or("No active Blood server")?, path, p).await;
     }
     let ops = p["ops"]
         .as_array()
         .ok_or("Expected KiCad edit operations")?;
+    // before anything here reaches the project's server, which is the package's own: its edits, undo and redo, save and check
+    if board {
+        if let Some(why) = super::checkrun::refused(hub, path).await { return Err(why) }
+    }
     if let [op] = ops.as_slice() {
         if op["check"] == true {
             // Prefer the open document including unsaved edits. A CLI check
@@ -1189,8 +1358,11 @@ mod scene {
     fn load() -> Result<Api, String> {
         // Match Desktop's explicit override, including its error on an
         // invalid path. Never dlopen a library from an executable PATH entry.
-        let file = if let Some(path) = std::env::var_os("KICAD_BLOOD_LIB") {
-            std::fs::canonicalize(&path).map_err(|e| format!("KICAD_BLOOD_LIB {path:?}: {e}"))?
+        let file = if let Some((var, path)) = std::env::var_os("BACKPLANE_ECAD_LIB")
+            .map(|p| ("BACKPLANE_ECAD_LIB", p))
+            .or_else(|| std::env::var_os("KICAD_BLOOD_LIB").map(|p| ("KICAD_BLOOD_LIB", p)))
+        {
+            std::fs::canonicalize(&path).map_err(|e| format!("{var} {path:?}: {e}"))?
         } else {
             // kicad_blood.dll, libkicad_blood.dylib or libkicad_blood.so, as the Desktop loads it.
             let name = format!(
@@ -1208,7 +1380,7 @@ mod scene {
             dirs.into_iter()
                 .map(|dir| dir.join(&name))
                 .find(|p| p.is_file())
-                .ok_or("Install the KiCad Blood library or set KICAD_BLOOD_LIB or BACKPLANE_KICAD_BLOOD")?
+                .ok_or("Install the Backplane-eCAD library or set BACKPLANE_ECAD_LIB or BACKPLANE_ECAD")?
         };
         // SAFETY: only the installed or host-configured library is loaded. All
         // signatures and repr(C) layouts correspond to kicad_blood.h ABI 1.
@@ -1224,7 +1396,7 @@ mod scene {
                 }};
             }
             if sym!("kb_abi_version", unsafe extern "C" fn() -> u32)() != 1 {
-                return Err("Unsupported KiCad Blood ABI".into());
+                return Err("Unsupported Backplane-eCAD ABI".into());
             }
             Ok(Api {
                 open: sym!(
@@ -1977,4 +2149,89 @@ fn managed_bin_dirs_orders_newest_first_and_skips_hidden() {
     }
     let got = managed_bin_dirs(&[t.path().to_path_buf()]);
     assert_eq!(got, vec![t.join("10.99.0-bp.18.0/bin"), t.join("10.99.0-bp.17.4/bin")]);
+}
+
+#[test]
+fn runtime_dirs_prefers_ecad_and_falls_back_to_legacy() {
+    let base = if cfg!(windows) { PathBuf::from(r"C:\opt") } else { PathBuf::from("/opt") };
+    let exe = base.join("backplane").join("bin");
+    let ecad = base.join("ecad");
+    let legacy = base.join("kicad-blood");
+    let both = runtime_dirs_from(Some(ecad.as_os_str().to_os_string()), Some(legacy.as_os_str().to_os_string()), exe.clone());
+    assert_eq!(both[0], ecad.join("build"));
+    assert_eq!(both[3], ecad);
+    let fallback = runtime_dirs_from(None, Some(legacy.as_os_str().to_os_string()), exe.clone());
+    assert_eq!(fallback[0], legacy.join("build"));
+    assert_eq!(fallback[3], legacy);
+    let none = runtime_dirs_from(None, None, exe.clone());
+    assert_eq!(none, vec![exe.join("kicad-blood"), exe]);
+}
+
+#[cfg(unix)]
+#[test]
+fn standalone_editor_prefers_override_then_sibling_then_standalone_dir() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = crate::plat::tmp::dir("blood-standalone-ed");
+    let make_exec = |p: &Path| {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let cli = t.join("rt/bin/blood-kicad-cli");
+    make_exec(&cli);
+    let sibling = t.join("rt/bin/backplane-ecad");
+    let local_bin = t.join("local-bin/backplane-ecad");
+    let override_bin = t.join("custom/ecad");
+    make_exec(&local_bin);
+    make_exec(&override_bin);
+
+    // Override wins when absolute and runnable
+    assert_eq!(
+        standalone_editor_in(
+            Some(override_bin.clone()),
+            cli.to_str().unwrap(),
+            vec![],
+            vec![local_bin.parent().unwrap().to_path_buf()],
+            vec![],
+        ),
+        Some(override_bin)
+    );
+    // Standalone ~/.local/bin dir found when no override or sibling exists
+    assert_eq!(
+        standalone_editor_in(
+            None,
+            cli.to_str().unwrap(),
+            vec![],
+            vec![local_bin.parent().unwrap().to_path_buf()],
+            vec![],
+        ),
+        Some(local_bin.clone())
+    );
+    // Sibling beside blood-kicad-cli wins over ~/.local/bin
+    make_exec(&sibling);
+    assert_eq!(
+        standalone_editor_in(
+            None,
+            cli.to_str().unwrap(),
+            vec![],
+            vec![local_bin.parent().unwrap().to_path_buf()],
+            vec![],
+        ),
+        Some(sibling)
+    );
+    // Non-executable file is ignored
+    let nonexec = t.join("nonexec/backplane-ecad");
+    std::fs::create_dir_all(nonexec.parent().unwrap()).unwrap();
+    std::fs::write(&nonexec, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&nonexec, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        standalone_editor_in(
+            Some(nonexec),
+            "/nonexistent/blood-kicad-cli",
+            vec![],
+            vec![],
+            vec![],
+        ),
+        None
+    );
 }

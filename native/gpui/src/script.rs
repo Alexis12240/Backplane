@@ -569,7 +569,7 @@ impl Backplane {
             Goal::Changed(epoch) => self.ui_epoch != *epoch,
             Goal::Reconnected => self.reconnected,
             Goal::Home => self.data["projectHome"].is_object() || self.project_page.is_some(),
-            Goal::Popup => !self.popup_rows(cx).is_empty(), // the hub's rows (fast composer.popup or thread.skills), nothing local
+            Goal::Popup => !self.popup_waits(cx) && !self.popup_rows(cx).is_empty(), // the hub's rows (fast composer.popup or thread.skills), nothing local
             Goal::Typed(text) => self.input.read(cx).content.as_ref() == text,
             Goal::Sent(before) => self.user_entries() > *before,
             Goal::Sleep => false,
@@ -762,19 +762,14 @@ impl Backplane {
                 if !self.screens.home_list_key.is_empty() { let l = &self.screens.home_list; let top = l.logical_scroll_top(); self.m("home_scroll", json!({"item": top.item_ix, "px": f32::from(top.offset_in_item), "items": l.item_count()})); l.scroll_by(px(n)); self.ui_epoch += 1; cx.notify(); return; }
                 if self.project_page.is_some() || self.data["projectHome"].is_object() { let h = &self.screens.home_scroll; self.m("home_scroll", json!({"y": f32::from(h.offset().y), "max": f32::from(h.max_offset().height)})); let o = h.offset(); h.set_offset(point(o.x, (o.y - px(n)).min(px(0.)).max(-h.max_offset().height))); self.ui_epoch += 1; cx.notify(); return; }
                 if crate::screens::swarm::over_thread(&self.data) && self.data["bot"]["swarm"].is_object() {
-                    let at_end = self.screens.swarm_list.logical_scroll_top().item_ix >= self.screens.swarm_list.item_count();
-                    self.screens.swarm_list.scroll_by(px(n) - if at_end { self.screens.swarm_list.viewport_bounds().size.height } else { px(0.) });
+                    self.screens.swarm_list.scroll_by(px(n));
                     self.ui_epoch += 1; self.screens.parts.notify(Backplane::swarm_part, cx); cx.notify(); return;
                 }
                 if matches!(self.data["bot"]["kind"].as_str(), Some("room" | "remote")) {
-                    let list = &self.screens.room_list;
-                    let at_end = list.logical_scroll_top().item_ix >= list.item_count();
-                    list.scroll_by(px(n) - if at_end { list.viewport_bounds().size.height } else { px(0.) });
+                    self.screens.room_list.scroll_by(px(n));
                     self.ui_epoch += 1; cx.notify(); return;
                 }
-                // at the end the list's own top is past its last row, a screen below where the wheel starts from
-                let at_end = self.timeline.logical_scroll_top().item_ix >= self.timeline.item_count();
-                self.timeline.scroll_by(px(n) - if at_end { self.timeline.viewport_bounds().size.height } else { px(0.) }); self.ui_epoch += 1; cx.notify();
+                self.timeline.scroll_by(px(n)); self.ui_epoch += 1; cx.notify();
             }
             Step::NetSleep(secs) => {
                 let wait_s = if secs.is_finite() { secs.clamp(0.0, 3600.0) as u64 } else { 0 };
@@ -846,14 +841,18 @@ impl Backplane {
                     }).detach();
                 } else {
                     /* i18n-ok: scripted e2e input and its metrics, not drawn */ let mut r = match self.screens.kicad.clone() { Some(p) => p.read(cx).report(), None => json!({"ok": false, "error": "not editing"}) };
+                    r["window"] = json!(crate::screens::detach::main_top());
+                    r["parts"] = json!(self.screens.kicad_parts.iter().map(|p| { let mut v = p.pane.read(cx).report(); v["part"] = json!(p.kind); v["window"] = json!(p.top); v }).collect::<Vec<_>>());
                     if let Some(tg) = tag { r["tag"] = json!(tg); }
                     self.m("kicad", r);
                     self.pump(cx);
                 }
             }
-            Step::SolidCraft(cmd) => { // {"solidcraft":{"report":true}} | {"wait_ready":25000} | {"open":"..."} | {"action":"..."}
+            Step::SolidCraft(cmd) => { // {"solidcraft":{"report":true}} | {"wait_ready":25000,"wait_file":"..."} | {"open":"..."} | {"action":"..."}
                 let tag = cmd["tag"].as_str().map(String::from);
                 if let Some(ms) = cmd["wait_ready"].as_u64() {
+                    // A painted window can be ready while the requested doc.open is still in flight.
+                    let wait_file = cmd["wait_file"].as_str().map(String::from);
                     let min_lit = cmd["min_painted"].as_u64().unwrap_or(10);
                     let t0 = Instant::now();
                     cx.spawn(async move |this, cx| {
@@ -872,7 +871,8 @@ impl Backplane {
                                     && r["child"]["painted"].as_u64().unwrap_or(0) >= min_lit;
                                 let ready = r["state"].as_str() == Some("ready"); // i18n-ok: wire state enum
                                 let failed = matches!(r["state"].as_str(), Some("failed" | "stopped")); // i18n-ok: wire state enum
-                                if (ready && child_ok) || failed || t0.elapsed().as_millis() as u64 >= ms {
+                                let file_ok = wait_file.as_deref().is_none_or(|file| r["hub_file"].as_str() == Some(file));
+                                if (ready && child_ok && file_ok) || failed || t0.elapsed().as_millis() as u64 >= ms {
                                     r["wait_ms"] = json!(t0.elapsed().as_millis() as u64);
                                     if let Some(tg) = &tag { r["tag"] = json!(tg); }
                                     t.m("solidcraft", r);
@@ -1299,6 +1299,10 @@ impl Backplane {
             /* i18n-ok: scripted e2e input and its metrics, not drawn */ Ctl::KicadAct(a) => { match a.as_str() {
                 "popin" => { let h = self.screens.kicad_window; self.kicad_popin(cx); if let Some(h) = h { let _ = h.update(cx, |_, w, _| w.remove_window()); } }
                 "full" | "screen" | "popout" | "checks" => self.kicad_strip_act(a, cx),
+                a if a.starts_with("part:") || a.starts_with("unpart:") || a.starts_with("part-close:") => {
+                    let (what, kind) = a.split_once(':').unwrap_or_default();
+                    if let Some(kind) = crate::viewers::kicad_parts::part_kind(kind) { match what { "part" => self.kicad_part_out(kind, cx), "unpart" => self.kicad_part_in(kind, cx), _ => self.kicad_part_wm_close(kind, cx) } }
+                }
                 "retry" => { if let Some(p) = self.screens.kicad.clone() { p.update(cx, |p, cx| { p.reattach(); cx.notify(); }); } }
                 "simulation" => self.open_simulation(cx),
                 "gerbview" => { let files: Vec<String> = self.data["thread"]["viewer"]["gerberFiles"].as_array().map(|a| a.iter().filter_map(|f| f.as_str().map(str::to_string)).collect()).unwrap_or_default(); self.open_in_gerbview(files, cx) }
@@ -1317,7 +1321,7 @@ impl Backplane {
                 }
                 /* i18n-ok: scripted e2e metric, not drawn */ self.ui_epoch += 1; format!("solidcraft {a}")
             }
-            /* i18n-ok: scripted e2e input and its metrics, not drawn */ Ctl::Node(a, p) => { if a == "open-thread" { self.select_id(p.clone(), cx); return format!("view.action {a}"); } if a == "run-on" { if let Some((pj, to)) = p.split_once('|') { self.screens.projects.picked.insert(pj.to_string(), to.to_string()); } } if a == "flag" && p == "settings" { self.open_settings(cx); return format!("view.action {a}"); } if a == "proj-add" || a == "proj-new" || a == "new-thread" || crate::screens::tools::makes_thread(&a) { self.arm_new(); } self.go(&a, p.clone(), cx); format!("view.action {a}") }
+            /* i18n-ok: scripted e2e input and its metrics, not drawn */ Ctl::Node(a, p) => { if a == "open-thread" { self.select_id(p.clone(), cx); return format!("view.action {a}"); } if a == "run-on" { if let Some((pj, to)) = p.split_once('|') { self.screens.projects.picked.insert(pj.to_string(), to.to_string()); } } if a == "flag" && p == "settings" { self.open_settings(cx); return format!("view.action {a}"); } if a == "proj-add" || a == "proj-new" || a == "new-thread" || crate::screens::tools::makes_thread(&a) { self.arm_new(cx); } self.go(&a, p.clone(), cx); format!("view.action {a}") }
         }
     }
     /// A step that only waits `ms`, then the next one runs.

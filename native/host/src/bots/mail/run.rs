@@ -212,12 +212,19 @@ impl Bots {
                 preloaded.insert(k.to_string(), input.settings.get(k).map(|v| v.into_owned()));
             }
         };
-        for k in ["mail.on", "text.provider", "text.model", "uber.bot", "notify.all", "update.probation"] {
+        for k in ["mail.on", "text.provider", "text.model", "uber.bot", "notify.all", "notify.needs", "notify.settled", "update.probation"] {
             preload_from_disk(k);
+        }
+        if !th.is_empty() {
+            preload_from_disk(&format!("effort.{th}"));
+            for p in ["claude", "codex", "grok", "opencode", "muse", "antigravity", "pi", "omp"] {
+                preload_from_disk(&format!("account.thread.{th}.{p}"));
+            }
         }
         for bot in input.bot_names.keys() {
             preload_from_disk(&format!("run.provider.{bot}"));
             preload_from_disk(&format!("run.model.{bot}"));
+            preload_from_disk(&format!("told.mail-runs-{bot}"));
         }
         if !uber_bot.is_empty() {
             let ub = &uber_bot;
@@ -236,8 +243,15 @@ impl Bots {
             preload_from_disk(&format!("run.forwarded.{rt}"));
             preload_from_disk(&super::done::lane_key(rt));
             preload_from_disk(&super::done::handed_key(rt));
+            preload_from_disk(&super::escalate::note_key(rt));
+            preload_from_disk(&super::escalate::said_key(rt));
             if rt.starts_with("mailcoord-") {
                 preload_from_disk(&format!("mail.private.owner.{rt}"));
+                let inp_k = format!("mail.private.input.{rt}");
+                if let Some(linp) = input.settings.get(&inp_k).filter(|v| !v.is_empty()) {
+                    preload_from_disk(&Ctx::triage_key(bot, &linp));
+                }
+                preload_from_disk(&inp_k);
             }
             if !mail.is_empty() {
                 preload_from_disk(&super::escalate::disposition_key(rt, mail));
@@ -249,10 +263,69 @@ impl Bots {
                 preload_from_disk(&format!("mail.private.owner.{th_id}"));
             }
         }
+        for th_id in report {
+            preload_from_disk(&format!("autosettle.read.{th_id}"));
+            preload_from_disk(&format!("triage.end.last.{th_id}"));
+        }
         for k in preload_keys {
             preload_from_disk(k);
         }
         drop(preload_from_disk);
+        // Preload per-item keys referenced by existing done/pending/tell batches off-lock so
+        // `done_enqueue`/`done_record`/`done_flush`/`tell_flush` never hit `DiskMap::get` under `bots.world`.
+        if !uber_bot.is_empty() {
+            let ub = uber_bot.clone();
+            let mut item_keys: Vec<String> = Vec::new();
+            let collect_batch_item_keys = |raw: &str, out: &mut Vec<String>| {
+                if raw.len() <= 2 { return }
+                let Ok(serde_json::Value::Array(arr)) = serde_json::from_str::<serde_json::Value>(raw) else { return };
+                for i in &arr {
+                    let th = i["thread"].as_str().filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            let s = super::gate::card_thread(i);
+                            (!s.is_empty()).then_some(s)
+                        })
+                        .unwrap_or("");
+                    if !th.is_empty() {
+                        out.push(super::done::told_at_key(&ub, th));
+                        out.push(super::done::fallback_at_key(&ub, th));
+                        out.push(super::done::end_key(&ub, th));
+                        out.push(super::escalate::private_told_key(&ub, &format!("thread:{th}")));
+                    }
+                    if let Some(inp) = i["input"].as_str().filter(|s| !s.is_empty()) {
+                        out.push(super::done::item_key(inp));
+                        out.push(super::escalate::private_told_key(&ub, &format!("done-fallback:{inp}")));
+                    }
+                    if let Some(lane) = i["lane"].as_str().filter(|s| !s.is_empty()) {
+                        out.push(super::done::lane_key(lane));
+                        out.push(super::done::handed_key(lane));
+                        out.push(super::escalate::said_key(lane));
+                        out.push(super::escalate::note_key(lane));
+                        let inp_k = format!("mail.private.input.{lane}");
+                        if let Some(linp) = input.settings.get(&inp_k).filter(|v| !v.is_empty()) {
+                            out.push(Ctx::triage_key(&ub, &linp));
+                        }
+                        out.push(inp_k);
+                    }
+                    if let Some(r) = i["ref"].as_str().filter(|s| !s.is_empty()) {
+                        out.push(super::escalate::private_told_key(&ub, r));
+                    }
+                    if let Some(k) = i["key"].as_str().filter(|s| !s.is_empty()) {
+                        out.push(super::escalate::private_told_key(&ub, k));
+                    }
+                }
+            };
+            for bk in [super::done::batch_key(&ub), super::done::pending_key(&ub), super::gate::batch_key(&ub)] {
+                if let Some(Some(raw)) = preloaded.get(&bk) {
+                    collect_batch_item_keys(raw, &mut item_keys);
+                }
+            }
+            for k in &item_keys {
+                if !set.contains_key(k.as_str()) && !preloaded.contains_key(k.as_str()) {
+                    preloaded.insert(k.clone(), input.settings.get(k).map(|v| v.into_owned()));
+                }
+            }
+        }
         let mut queue_heads: Vec<String> = Vec::new();
         for k in preload_keys {
             if k.starts_with("triage.queue.") {
@@ -261,6 +334,11 @@ impl Bots {
                         if let Ok(serde_json::Value::Array(arr)) = serde_json::from_str::<serde_json::Value>(raw) {
                             if let Some(head) = arr.first().and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()) {
                                 queue_heads.push(format!("owner.mail.id.{head}"));
+                                if let Ok(parts) = serde_json::from_str::<Vec<String>>(&k[13..]) {
+                                    if let Ok([bot, _conv]) = <[String; 2]>::try_from(parts) {
+                                        queue_heads.push(Ctx::triage_key(&bot, head));
+                                    }
+                                }
                             }
                         }
                     }
@@ -493,7 +571,6 @@ impl Bots {
     pub(crate) async fn decide(self: &Arc<Self>, report: &[String], f: impl FnOnce(&mut Ctx) -> Step) -> Vec<RouteOut> { self.decide_with(report, |c| ((), f(c))).await.1 }
     /// the same, for a decision that also answers its caller (a tool)
     pub(crate) async fn decide_with<T>(self: &Arc<Self>, report: &[String], f: impl FnOnce(&mut Ctx) -> (T, Step)) -> (T, Vec<RouteOut>) { self.decide_acc(report, true, f).await }
-    pub(crate) async fn decide_with_extra<T>(self: &Arc<Self>, report: &[String], extra: &[String], f: impl FnOnce(&mut Ctx) -> (T, Step)) -> (T, Vec<RouteOut>) { self.decide_acc_at_extra(report, extra, true, now_s(), f).await }
     /// `accounts`: Accounts.created binds what the step creates; a step's own after-work (Run.after) comes past it in , and a back office it makes has only its explicit binding
     async fn decide_acc<T>(self: &Arc<Self>, report: &[String], accounts: bool, f: impl FnOnce(&mut Ctx) -> (T, Step)) -> (T, Vec<RouteOut>) {
         self.decide_acc_at_extra(report, &[], accounts, now_s(), f).await
@@ -505,6 +582,11 @@ impl Bots {
         self.decide_acc_at_extra_preload(report, extra, &[], accounts, now, triage_queues, f).await
     }
     pub(super) async fn decide_acc_at_extra_preload<T>(self: &Arc<Self>, report: &[String], extra: &[String], preload_keys: &[String], accounts: bool, now: u64, triage_queues: Option<Vec<(String, String)>>, f: impl FnOnce(&mut Ctx) -> (T, Step)) -> (T, Vec<RouteOut>) {
+        let (t, outs) = self.decide_recorded(report, extra, preload_keys, accounts, now, triage_queues, f).await;
+        (t, outs.unwrap_or_default())
+    }
+    /// None distinguishes a failed commit from a successful action with no further deliveries.
+    pub(super) async fn decide_recorded<T>(self: &Arc<Self>, report: &[String], extra: &[String], preload_keys: &[String], accounts: bool, now: u64, triage_queues: Option<Vec<(String, String)>>, f: impl FnOnce(&mut Ctx) -> (T, Step)) -> (T, Option<Vec<RouteOut>>) {
         let _tx = self.tx_lock().await;
         let input = { let w = self.world_read().await; FactsInput::from_world(&w) };
         let mut facts = self.facts_from_extra_preload(input, report, extra, preload_keys, now).await;
@@ -517,7 +599,7 @@ impl Bots {
             (t, st, ctx.take_deferred_briefs())
         };
         let cs = if accounts { self.accounts_created(st.cs).await } else { st.cs }; // Accounts.created: a run's thread starts on the default account
-        if !cs.is_empty() && self.hub.commit_many(&cs).await.is_err() { eprintln!("mail: routing could not be committed"); return (t, vec![]) }
+        if !cs.is_empty() && self.hub.commit_many(&cs).await.is_err() { eprintln!("mail: routing could not be committed"); return (t, None) }
         drop(_tx);
         // Render deferred `run_brief`s (BM25 over memories + preferences + formatting) completely OFF `bots.world` and `tx_lock`.
         if !deferred_briefs.is_empty() {
@@ -536,7 +618,7 @@ impl Bots {
                 }
             }
         }
-        (t, st.outs)
+        (t, Some(st.outs))
     }
     /// The minute tick: an owner's queue with nothing live or held starts its next input (one the run cap kept waiting, Ctx::run_capped).
     /// Pre-checks `triage.queue.*` via a cheap `DiskMap` Arc clone outside `bots.world`, skipping `decide()` / `facts_from()` completely when idle.
@@ -588,7 +670,9 @@ impl Bots {
             preload_keys.push(Ctx::queue_key(bot, &body.mail.conv));
             preload_keys.push(Ctx::triage_key(bot, &body.mail.id));
             preload_keys.push(Ctx::triage_key(bot, &format!("queue-missing:{}", body.mail.conv)));
+            preload_keys.push(Ctx::triage_key(bot, &format!("delivery-failed:{}", body.mail.id)));
             preload_keys.push(format!("told.mail-runs-{bot}"));
+            preload_keys.push(format!("told.mail-person-{bot}-{}", body.mail.conv));
             preload_keys.push(super::done::batch_key(bot));
             preload_keys.push(super::done::due_key(bot));
             preload_keys.push(super::done::pending_key(bot));
@@ -620,7 +704,16 @@ impl Bots {
         self.arm_done_timer().await;
     }
     /// Run.queue.start for RunNext
-    pub async fn run_next(self: &Arc<Self>, bot: String, conv: String) { let outs = self.decide(&[], |c| c.queue_start(&bot, &conv)).await; self.perform(outs).await }
+    pub async fn run_next(self: &Arc<Self>, bot: String, conv: String) {
+        let preload_keys = vec![
+            Ctx::hold_key(&bot, &conv),
+            Ctx::queue_key(&bot, &conv),
+            Ctx::triage_key(&bot, &format!("queue-missing:{conv}")),
+            format!("told.mail-person-{bot}-{conv}"),
+        ];
+        let outs = self.decide_acc_at_extra_preload(&[], &[], &preload_keys, true, now_s(), None, |c| ((), c.queue_start(&bot, &conv))).await.1;
+        self.perform(outs).await
+    }
     pub(crate) fn perform(self: &Arc<Self>, outs: Vec<RouteOut>) -> crate::api::Fut<'_, ()> { Box::pin(async move {
         for o in outs {
             match o {
@@ -679,11 +772,13 @@ impl Bots {
                         preload_keys.push(Ctx::triage_key(&r.bot, &r.mail));
                         preload_keys.push(Ctx::queue_key(&r.bot, &r.conv));
                         preload_keys.push(Ctx::hold_key(&r.bot, &r.conv));
+                        preload_keys.push(format!("told.mail-person-{}-{}", r.bot, r.conv));
                     }
                 }
                 StepEnd::Ask { .. } | StepEnd::RoomReply { .. } => {}
             }
         }
+        let over: Vec<String> = steps.iter().filter_map(|s| match s { StepEnd::Turn { thread, state, .. } if state != "running" => Some(thread.clone()), _ => None }).collect();
         let ended: Vec<String> = steps.iter().filter_map(|s| match s { StepEnd::Turn { thread, state, .. } if (state == "completed" || state == "failed") && ephemeral(thread) => Some(thread.clone()), _ => None }).collect();
         let answers: Vec<(String, String, usize)> = steps.iter().filter_map(|s| match s { StepEnd::RoomReply { thread, room, line } => Some((thread.clone(), room.clone(), *line)), _ => None }).collect();
         let (_, outs) = self.decide_acc_at_extra_preload(&report, &[], &preload_keys, false, now_s(), None, |c| {
@@ -706,6 +801,7 @@ impl Bots {
             ((), st)
         }).await;
         self.perform(outs).await;
+        if !over.is_empty() { self.close_run_questions(Some(&over)).await }
         self.arm_done_timer().await;
         // Room.answer: the person asked in a room and the bot answered only in its own chat, where they do not look: its reply is posted in the room as the bot's own room_post
         let answers = if answers.is_empty() || self.hub.setting("room.answer").await.map_or(false, |v| v == "off") { vec![] } else { answers }; // the setting `room.answer` = off leaves replies where the bot wrote them
@@ -754,10 +850,36 @@ impl Bots {
         }
         panic!("the mailroom never settled: {} job(s) in flight, followed to line {} of {}", self.quiet.busy.load(SeqCst), self.quiet.after.load(SeqCst), self.hub.store.len())
     }
+    /// The questions of triage runs that are over are closed, unanswered: nobody waits for them (the run's input went to the private lane as the run asked, or
+    /// at its end) and the run is in no list the person sees. `only`: these threads; None: all, at a start. A private lane's question, a worker's, an approval and a
+    /// question of a turn that still runs stay as they are.
+    async fn close_run_questions(&self, only: Option<&[String]>) {
+        if crate::copy::on() { return }
+        let _tx = self.tx_lock().await; let now = now_s();
+        let (mut over, mut left): (Vec<(String, String)>, std::collections::HashMap<String, usize>) = (vec![], Default::default());
+        {
+            let w = self.world_read().await;
+            for (id, (th, kind, _)) in w.asks.iter().filter(|(_, a)| a.2 && only.map_or(true, |o| o.contains(&a.0))) {
+                if th.starts_with("mailcoord-") || w.mail.run_of(th).is_none() { continue }
+                if kind != "approval" && w.ask_text.get(id).is_some_and(|t| crate::agents::ask::is_question_tool(&t.0)) { over.push((id.clone(), th.clone())) } else { *left.entry(th.clone()).or_default() += 1 }
+            }
+        }
+        if over.is_empty() { return }
+        { let m = self.hub.model().await; over.retain(|(_, th)| m.threads.get(th).is_some_and(|t| t.turn != "running")) }
+        over.sort(); let mut evs: Vec<serde_json::Value> = vec![];
+        for (id, _) in &over {
+            evs.push(json!({"$":"AskClosed","id":id,"answer":"","at":now}));
+            let sel = crate::agents::ask::sel_key(id); if self.hub.setting(&sel).await.is_some_and(|v| !v.is_empty()) { evs.push(json!({"$":"SettingSet","key":sel,"value":"","at":now})) }
+        }
+        let mut ths: Vec<&String> = over.iter().map(|o| &o.1).collect(); ths.sort(); ths.dedup();
+        for th in ths { evs.push(json!({"$":"PendingChanged","thread":th,"count":left.get(th).copied().unwrap_or(0),"at":now})) }
+        if !evs.is_empty() { if let Err(e) = self.hub.commit_many(&evs).await { eprintln!("mail: the questions of finished runs could not be closed: {e:#}") } }
+    }
     /// Run.recover, at a start: `cut` are the threads the restart interrupted. A run among them is told as cut off; a bound run whose end no step answered (a crash between the turn's end and
     /// its answer: answering again changes nothing once answered) is answered now; with the carry on a queue with nothing live goes on (Run.queue.recover).
     pub async fn run_recover(self: &Arc<Self>, cut: &[String]) {
         if crate::copy::on() || crate::guard::safe() { return }
+        self.close_run_questions(None).await;
         // Snapshot only the O(1) `DiskMap` Arc and live bot table under `bots.world` (zero DiskMap preads,
         // zero cloning of historical dead runs under lock).
         let (settings, live_bot_threads) = {
@@ -1078,6 +1200,194 @@ mod perf_tests {
         let (ub, is_owner) = resolve_uber_off_lock(&w.settings, &live_bot_threads);
         assert_eq!(ub, w.uber_bot());
         assert_eq!(is_owner, w.triage_owner(&ub));
+    }
+
+    #[tokio::test]
+    async fn route_body_done_tick_and_arm_timer_zero_diskmap_fallbacks() {
+        let home = crate::plat::tmp::dir("route-zero-fallbacks");
+        let hub = Hub::start(
+            Cfg { home: home.to_path_buf(), version: "0.15.3".into(), commit: "c".into(), listen: "127.0.0.1:0".into(), os: "linux".into(), arch: "x64".into() },
+            Arc::new(crate::presenter::Canned { reply: json!({}) }),
+        ).await.unwrap();
+        let hub = TestHub::new(hub, home);
+        let now = 1_750_000_000u64;
+        let th_work = "t-worker-42";
+        let batch_json = json!([{"thread": th_work, "input": "m-prev", "lane": "mailcoord-bub-prev", "at": now - 10}]).to_string();
+        let pend_json = json!([{"thread": th_work, "input": "m-pend", "lane": "mailcoord-bub-pend", "due_at": now - 1}]).to_string();
+        hub.commit_many(&[
+            json!({"$":"ThreadCreated","id":"tb","project":"","title":"Bub","env":"local","branch":"","worktree":"","provider":"claude","model":"opus","at":now}),
+            json!({"$":"ThreadCreated","id":th_work,"project":"","title":"Worker","env":"local","branch":"","worktree":"","provider":"claude","model":"opus","at":now}),
+            json!({"$":"BotSet","id":"bub","name":"Bub","thread":"tb","at":now}),
+            json!({"$":"SettingSet","key":"uber.bot","value":"bub","at":now}),
+            json!({"$":"SettingSet","key":"mail.on","value":"on","at":now}),
+            json!({"$":"SettingSet","key":super::super::done::batch_key("bub"),"value":batch_json,"at":now}),
+            json!({"$":"SettingSet","key":super::super::done::due_key("bub"),"value":(now - 1).to_string(),"at":now}),
+            json!({"$":"SettingSet","key":super::super::done::pending_key("bub"),"value":pend_json,"at":now}),
+        ]).await.unwrap();
+        let bots = Bots::start_with((*hub).clone(), Arc::new(NoopInbox)).await;
+
+        let mid = format!("triage-end:{th_work}:{now}-1");
+        let body = Body {
+            conv: super::super::Conv {
+                id: format!("triage:end:{th_work}"),
+                subject: "Worker done".into(),
+                kind: "triage".into(),
+                parts: vec![format!("thread:{th_work}"), "bot:bub".into()],
+                project: String::new(),
+                tags: vec![],
+                made: now,
+                last: now,
+                n: 1,
+            },
+            mail: super::super::Hdr {
+                id: mid.clone(),
+                conv: format!("triage:end:{th_work}"),
+                from: format!("thread:{th_work}"),
+                to: "bot:bub".into(),
+                kind: "note".into(),
+                r#ref: String::new(),
+                want: "fyi".into(),
+                head: "done".into(),
+                size: 16,
+                at: now,
+            },
+            text: "Finished fixing PR #42".into(),
+        };
+
+        let fallbacks = super::super::route::CTX_FALLBACK_COUNT.scope(std::cell::Cell::new(0), async {
+            bots.route_body(body).await;
+            bots.done_tick_at(now).await;
+            bots.arm_done_timer().await;
+            super::super::route::CTX_FALLBACK_COUNT.with(|c| c.get())
+        }).await;
+        assert_eq!(
+            fallbacks,
+            0,
+            "route_body + done_tick_at + arm_done_timer must have 0 Ctx::setting DiskMap fallbacks under bots.world"
+        );
+    }
+
+    #[tokio::test]
+    async fn route_body_and_run_next_zero_diskmap_fallbacks_all_paths() {
+        let dir = crate::plat::tmp::dir("route-body-run-next-zero-fb");
+        let hub = Hub::start(
+            Cfg {
+                home: dir.to_path_buf(),
+                version: "0.17.4".into(),
+                commit: "c".into(),
+                listen: "127.0.0.1:0".into(),
+                os: "linux".into(),
+                arch: "x64".into(),
+            },
+            Arc::new(crate::presenter::Canned { reply: json!({}) }),
+        )
+        .await
+        .unwrap();
+        let hub = TestHub::new(hub, dir);
+        let now = 1_750_000_000u64;
+        hub.commit_many(&[
+            json!({"$":"ProjectCreated","id":"p1","title":"P1","root":"/tmp/p1","at":1}),
+            json!({"$":"ThreadCreated","id":"tb","project":"p1","title":"Bub","provider":"claude","model":"opus","at":2}),
+            json!({"$":"ThreadCreated","id":"td","project":"p1","title":"Dev","provider":"claude","model":"sonnet","at":3}),
+            json!({"$":"BotSet","id":"bub","name":"Bub","thread":"tb","at":4}),
+            json!({"$":"BotSet","id":"dev","name":"Dev","thread":"td","at":5}),
+            json!({"$":"SettingSet","key":"uber.bot","value":"bub","at":6}),
+            json!({"$":"SettingSet","key":"mail.on","value":"on","at":7}),
+            json!({"$":"SettingSet","key":"owner.mail.id.m-spawn","value":"owner:k1","at":8}),
+            json!({"$":"SettingSet","key":"owner.mail.id.m-queued","value":"owner:k2","at":9}),
+            json!({"$":"SettingSet","key":Ctx::queue_key("bub", "c-queue"),"value":"[\"m-queued\"]","at":10}),
+            json!({"$":"MailConv","id":"c-queue","subject":"Queued","kind":"dm","parts":["bot:bub","person"],"project":"p1","at":10}),
+            json!({"$":"MailFiled","id":"m-queued","conv":"c-queue","from":"person","to":"bot:bub","kind":"note","ref":"","want":"act","head":"queued","size":10,"at":10}),
+        ])
+        .await
+        .unwrap();
+        let bots = Bots::start_with((*hub).clone(), Arc::new(NoopInbox)).await;
+
+        let spawn_body = super::super::Body {
+            conv: super::super::Conv { id: "c-spawn".into(), subject: "Spawn".into(), kind: "dm".into(), parts: vec!["bot:bub".into(), "person".into()], project: "p1".into(), ..Default::default() },
+            mail: super::super::Hdr { id: "m-spawn".into(), conv: "c-spawn".into(), from: "person".into(), to: "bot:bub".into(), kind: "note".into(), want: "act".into(), head: "hi".into(), size: 5, at: now, ..Default::default() },
+            text: "Please handle this".into(),
+        };
+        let room_body = super::super::Body {
+            conv: super::super::Conv { id: "room:r1".into(), subject: "Room".into(), kind: "room".into(), parts: vec!["bot:bub".into(), "bot:dev".into(), "person".into()], project: "p1".into(), ..Default::default() },
+            mail: super::super::Hdr { id: "m-room".into(), conv: "room:r1".into(), from: "person".into(), to: "room:r1".into(), kind: "room".into(), want: "fyi".into(), head: "room".into(), size: 12, at: now + 1, ..Default::default() },
+            text: "@Dev please check this".into(),
+        };
+
+        let fallbacks = super::super::route::CTX_FALLBACK_COUNT.scope(std::cell::Cell::new(0), async {
+            // 1. route_body -> spawn_new + owner_claim
+            bots.route_body(spawn_body).await;
+            // 2. route_body -> room: with multiple bots (uber + non-uber)
+            bots.route_body(room_body).await;
+            // 3. run_next -> queue_start + owner_claim
+            bots.run_next("bub".into(), "c-queue".into()).await;
+            super::super::route::CTX_FALLBACK_COUNT.with(|c| c.get())
+        }).await;
+        assert_eq!(
+            fallbacks,
+            0,
+            "route_body (spawn_new+owner_claim, room:) and run_next (queue_start+owner_claim) must have 0 DiskMap fallbacks under bots.world"
+        );
+    }
+
+    #[test]
+    fn bench_mail_routed_lock_hold_off_diskmap_117k_settings() {
+        use std::time::Instant;
+        let dir = crate::plat::tmp::dir("bench-mail-routed-lock");
+        let mut w = World::default();
+        w.apply("BotSet", &json!({"id":"bub","name":"Bub","thread":"tb","at":1}));
+        w.apply("BotSet", &json!({"id":"dev","name":"Dev","thread":"td","at":1}));
+        w.apply("SettingSet", &json!({"key":"uber.bot","value":"bub","at":1}));
+        w.apply("SettingSet", &json!({"key":"mail.on","value":"on","at":1}));
+        w.apply("RunSet", &json!({"thread":"mailcoord-bub-1","bot":"bub","conv":"c1","mail":"m1","at":100}));
+        let mut dm = crate::ckpt::DiskMap::default();
+        dm.insert("uber.bot".into(), "bub".into());
+        dm.insert("mail.on".into(), "on".into());
+        dm.insert("mail.private.owner.mailcoord-bub-1".into(), "bub".into());
+        for i in 0..115_000u32 {
+            dm.insert(format!("z.pad.{i:06}"), format!("v{i}"));
+        }
+        let dm_path = dir.join("settings.bin");
+        dm.compact_to(&dm_path).unwrap();
+        w.settings = dm;
+
+        let iters = 200usize;
+        // BEFORE: done_tick_at + arm_done_timer + funnel reading w.uber_bot() / w.private_is() / w.chat_is() / w.setting("mail.on") under bots.world
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let ub1 = w.uber_bot();
+            let ub2 = w.uber_bot();
+            let lp: Vec<String> = w.mail.live_runs()
+                .filter(|r| r.bot == ub2 && w.private_is(&r.thread))
+                .map(|r| r.thread.clone())
+                .collect();
+            let is_chat = w.chat_is("td");
+            let mail_on = w.setting("mail.on", "off") == "on";
+            std::hint::black_box((ub1, lp, is_chat, mail_on));
+        }
+        let before_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        // AFTER: only pure in-memory snapshot + O(1) DiskMap Arc clone under bots.world
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            let bots: std::collections::HashMap<String, String> = w.bots.values()
+                .filter(|b| !b.deleted)
+                .map(|b| (b.id.clone(), b.thread.clone()))
+                .collect();
+            let live_mc: Vec<(String, String)> = w.mail.live_runs()
+                .filter(|r| r.thread.starts_with("mailcoord-"))
+                .map(|r| (r.bot.clone(), r.thread.clone()))
+                .collect();
+            let settings = w.settings.clone();
+            std::hint::black_box((bots, live_mc, settings));
+        }
+        let after_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        eprintln!(
+            "BENCH mail_routed bots.world hold (115k DiskMap settings): before={before_us:.1} us, after={after_us:.2} us ({:.1}x faster)",
+            before_us / after_us.max(0.01)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

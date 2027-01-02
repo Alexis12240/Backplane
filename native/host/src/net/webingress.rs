@@ -56,7 +56,7 @@ mod tests {
     }
     #[test]
     fn terminal_lazy_assets_require_paired_session() {
-        for path in ["/assets/terminal.js", "/assets/xterm.css", "/assets/editor.js", "/assets/kicad-editor.js", "/assets/solid3d.js", "/assets/trace3d.js", "/assets/usage-chart.js", "/assets/cat-lounge.js", "/assets/viewer-pane.js", "/assets/mgmt.js"] {
+        for path in ["/assets/terminal.js", "/assets/xterm.css", "/assets/editor.js", "/assets/kicad-editor.js", "/assets/solid3d.js", "/assets/trace3d.js", "/assets/mgmt-power.js", "/assets/board-maps.js", "/assets/system-pane.js", "/assets/usage-chart.js", "/assets/cat-lounge.js", "/assets/viewer-pane.js", "/assets/viewer-pane.css", "/assets/mark-hand.js", "/assets/settings.js", "/assets/mgmt.js", "/assets/swarm.js", "/assets/addproject.js", "/assets/favorite-models-menu.js", "/assets/onboard.js", "/assets/usage-popover.js", "/assets/i18n-es.js", "/assets/i18n-ja.js"] {
             assert!(static_asset(path, false).is_none(), "{path} must require pairing");
             assert!(static_asset(path, true).is_some(), "{path} must be served when paired");
         }
@@ -69,8 +69,50 @@ mod tests {
             // wasm.js belongs to wasm.html, which the hub does not serve
             if (name.ends_with(".js") && name != "wasm.js") || name.ends_with(".svg") {
                 assert!(static_asset(&format!("/assets/{name}"), true).is_some(), "/assets/{name} is built but not served");
+                let ver = static_asset(&format!("/assets/~{BUNDLE_HASH}/{name}"), true);
+                assert!(ver.as_ref().is_some_and(|a| a.immutable), "/assets/~{BUNDLE_HASH}/{name} must be served immutable");
             }
         }
+    }
+
+    /// A page load without the session cookie (another site's link, a page WebKit restored) gets the pairing page; that page's own
+    /// request carries the cookie and is told the browser is paired. Not so without the cookie, for another login, or once revoked.
+    #[tokio::test]
+    async fn the_pairing_page_learns_that_its_browser_is_paired() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = crate::plat::tmp::dir("webingress-resume");
+        std::fs::write(dir.join("token"), "tok").unwrap();
+        std::fs::write(dir.join("events.jsonl"), "{\"$\":\"SettingSet\",\"key\":\"web.enabled\",\"value\":\"1\",\"at\":1}\n").unwrap();
+        let cfg = crate::hub::Cfg { home: dir.to_path_buf(), version: "0.16.4".into(), commit: "test".into(), listen: "127.0.0.1:0".into(), os: "linux".into(), arch: "x64".into() };
+        let hub = crate::hub::Hub::start(cfg, std::sync::Arc::new(crate::presenter::Canned { reply: serde_json::json!({}) })).await.unwrap();
+        let (reg, _routes) = crate::net::start::open(&hub.cfg.home, "127.0.0.1", 0).unwrap();
+        let (asked, poll) = reg.browser_request("person@example.com", "Test Browser").unwrap();
+        assert!(reg.browser_decide(asked["id"].as_str().unwrap(), true));
+        let session = reg.browser_wait("person@example.com", &poll).await.unwrap().unwrap();
+        let cookie = format!("Cookie: __Host-bp_web={session}\r\n");
+        let get = |path: &str, login: &str, extra: &str| {
+            let (hub, raw) = (hub.clone(), format!("GET {path} HTTP/1.1\r\nHost: desktop.example.test\r\nTailscale-User-Login: {login}\r\n{extra}\r\n"));
+            async move {
+                let (mut client, server) = tokio::io::duplex(256 * 1024);
+                let served = tokio::spawn(async move { serve(hub, server, "desktop.example.test").await });
+                client.write_all(raw.as_bytes()).await.unwrap();
+                let mut reply = String::new();
+                client.read_to_string(&mut reply).await.unwrap();
+                served.await.unwrap().unwrap();
+                assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+                reply.split_once("\r\n\r\n").unwrap().1.to_owned()
+            }
+        };
+        let info = |login: &'static str, extra: String| { let reply = get("/auth/web/info", login, &extra); async move { serde_json::from_str::<serde_json::Value>(&reply.await).unwrap() } };
+        assert!(get("/", "person@example.com", "").await.contains("id=\"pair-root\""));
+        let known = info("person@example.com", cookie.clone()).await;
+        assert_eq!(known, serde_json::json!({"address":"https://desktop.example.test", "paired":true}));
+        assert!(!get("/", "person@example.com", &cookie).await.contains("id=\"pair-root\""));
+        assert_eq!(info("person@example.com", String::new()).await["paired"], false);
+        assert_eq!(info("second@example.com", cookie.clone()).await["paired"], false);
+        let id = reg.list()["devices"].as_array().unwrap().iter().find(|d| d["kind"] == "browser").unwrap()["id"].as_str().unwrap().to_owned();
+        assert_eq!(reg.revoke(&id)["ok"], true);
+        assert_eq!(info("person@example.com", cookie).await["paired"], false);
     }
 
     /// Through the real request path: what a browser downloads on a first and a repeat load, after an update, and when it is not paired.
@@ -107,7 +149,7 @@ mod tests {
         const BROWSER: &str = "Accept-Encoding: gzip, deflate, br, zstd\r\n";
 
         let (mut first, mut again) = (0, 0);
-        for path in ["/", "/assets/style.css", "/assets/app.js", "/assets/favicon.svg", "/assets/terminal.js", "/assets/editor.js", "/assets/viewer-pane.js", "/assets/mgmt.js", "/assets/mesh-worker.js", "/assets/xterm.css", "/assets/pair.js", "/assets/notify.mp3"] {
+        for path in ["/", "/assets/style.css", "/assets/app.js", "/assets/favicon.svg", "/assets/terminal.js", "/assets/editor.js", "/assets/viewer-pane.js", "/assets/viewer-pane.css", "/assets/mark-hand.js", "/assets/settings.js", "/assets/mgmt.js", "/assets/swarm.js", "/assets/addproject.js", "/assets/favorite-models-menu.js", "/assets/onboard.js", "/assets/usage-popover.js", "/assets/i18n-es.js", "/assets/i18n-ja.js", "/assets/mesh-worker.js", "/assets/xterm.css", "/assets/pair.js", "/assets/notify.mp3"] {
             let plain = static_asset(path, true).unwrap().plain;
             let (head, body) = get("GET", path, format!("{cookie}{BROWSER}")).await;
             assert!(head.starts_with("HTTP/1.1 200 "), "{path}: {head}");
@@ -162,16 +204,80 @@ mod tests {
             // HEAD was never served here
             assert!(get("HEAD", path, format!("{cookie}If-None-Match: {etag}\r\n")).await.0.starts_with("HTTP/1.1 401 "));
         }
-        assert!(first < 900_000, "every file once: {first} bytes");
+        assert!(first < 950_000, "every file once: {first} bytes"); // compressed, all of them: each has its own limit in web_dist_tests
         assert!(again < 1_000, "every file again: {again} bytes");
+
+        // versioned asset folder `/assets/~<hash>/<name>`: current hash is immutable, old hash is no-cache, garbage is 404, unpaired is 401
+        let prefix = format!("/assets/~{BUNDLE_HASH}/");
+        let (root_head, root_body) = get("GET", "/", format!("{cookie}{BROWSER}")).await;
+        let root_html = String::from_utf8(root_body).unwrap();
+        assert!(root_head.contains("Cache-Control: private, no-store\r\n") && field(&root_head, "ETag").is_none());
+        for f in ["app.js", "style.css", "favicon.svg"] {
+            assert!(root_html.contains(&format!("{prefix}{f}")), "index.html must reference {prefix}{f}: {root_html}");
+        }
+        let ver_app = format!("{prefix}app.js");
+        let (vh, vb) = get("GET", &ver_app, format!("{cookie}{BROWSER}")).await;
+        assert!(vh.starts_with("HTTP/1.1 200 ") && vh.contains("Cache-Control: private, max-age=31536000, immutable\r\n") && vh.contains("Vary: Accept-Encoding\r\n"), "{vh}");
+        let v_etag = field(&vh, "ETag").unwrap();
+        assert!(!vb.is_empty());
+        let (vh304, vb304) = get("GET", &ver_app, format!("{cookie}{BROWSER}If-None-Match: {v_etag}\r\n")).await;
+        assert!(vh304.starts_with("HTTP/1.1 304 ") && vb304.is_empty() && vh304.contains("Cache-Control: private, max-age=31536000, immutable\r\n") && field(&vh304, "ETag").as_ref() == Some(&v_etag), "{vh304}");
+        for line in &security { assert!(vh304.contains(line), "versioned 304 lost {line}"); }
+
+        // old hash: serves current file with private, no-cache (not immutable)
+        let old_hash = if BUNDLE_HASH == "0000000000000000" { "1111111111111111" } else { "0000000000000000" };
+        let old_app = format!("/assets/~{old_hash}/app.js");
+        let (oh, ob) = get("GET", &old_app, format!("{cookie}{BROWSER}")).await;
+        assert!(oh.starts_with("HTTP/1.1 200 ") && oh.contains("Cache-Control: private, no-cache\r\n") && !oh.contains("immutable") && ob == vb, "{oh}");
+        let (oh304, ob304) = get("GET", &old_app, format!("{cookie}{BROWSER}If-None-Match: {v_etag}\r\n")).await;
+        assert!(oh304.starts_with("HTTP/1.1 304 ") && ob304.is_empty() && oh304.contains("Cache-Control: private, no-cache\r\n"), "{oh304}");
+
+        // open page over an update: old-hash i18n-ja.js and viewer-pane.css still resolve with no-cache
+        for name in ["i18n-ja.js", "viewer-pane.css"] {
+            let (h, b) = get("GET", &format!("/assets/~{old_hash}/{name}"), format!("{cookie}{BROWSER}")).await;
+            assert!(h.starts_with("HTTP/1.1 200 ") && h.contains("Cache-Control: private, no-cache\r\n") && !h.contains("immutable") && !b.is_empty(), "{name}: {h}");
+        }
+
+        // English index.html has no sidecar i18n script; Spanish browser (Accept-Language or bp_locale cookie) gets i18n-es.js before app.js
+        assert!(!root_html.contains("i18n-es.js") && !root_html.contains("i18n-ja.js"), "English page must not inject i18n sidecar: {root_html}");
+        let (_, es_body) = get("GET", "/", format!("{cookie}{BROWSER}Accept-Language: es-ES,es;q=0.9\r\n")).await;
+        let es_html = String::from_utf8(es_body).unwrap();
+        let es_pos = es_html.find(&format!("<script src=\"{prefix}i18n-es.js\"></script>")).expect("Spanish Accept-Language must inject i18n-es.js");
+        let app_pos = es_html.find(&format!("<script type=\"module\" src=\"{prefix}app.js\"></script>")).expect("app.js tag");
+        assert!(es_pos < app_pos, "i18n-es.js must appear before app.js");
+        // the hub's own setting goes before the browser's language, and this browser's choice before both
+        hub.commit(&serde_json::json!({"$":"SettingSet","key":"ui.lang","value":"en","at":2})).await.unwrap();
+        let (_, en_body) = get("GET", "/", format!("{cookie}{BROWSER}Accept-Language: es-ES,es;q=0.9\r\n")).await;
+        assert!(!String::from_utf8(en_body).unwrap().contains("i18n-es.js"));
+        let (_, es_c_body) = get("GET", "/", format!("{}; bp_locale=es\r\n{BROWSER}", cookie.trim_end())).await;
+        assert!(String::from_utf8(es_c_body).unwrap().contains(&format!("{prefix}i18n-es.js")));
+
+        // garbage under /assets/~...: 404 when paired
+        for bad in ["/assets/~/app.js", "/assets/~nothex/app.js", "/assets/~deadbeef/a/app.js", "/assets/~deadbeef/nope.js", &format!("/assets/~{BUNDLE_HASH}/../app.js")] {
+            let (bh, _) = get("GET", bad, format!("{cookie}{BROWSER}")).await;
+            assert!(bh.starts_with("HTTP/1.1 404 "), "{bad} must be 404: {bh}");
+        }
+
+        // unpaired on versioned app.js (current or old hash): 401 no-store, no ETag
+        for p in [&ver_app, &old_app] {
+            for extra in ["", &format!("If-None-Match: {v_etag}\r\n")] {
+                let (uh, _) = get("GET", p, format!("{BROWSER}{extra}")).await;
+                assert!(uh.starts_with("HTTP/1.1 401 ") && uh.contains("Cache-Control: private, no-store\r\n") && field(&uh, "ETag").is_none(), "{p}: {uh}");
+            }
+        }
 
         // unpaired, then reloaded: the pairing page, and the app's files are refused though the browser holds their tags
         let device = reg.list()["devices"].as_array().unwrap().iter().find(|d| d["kind"] == "browser").unwrap()["id"].as_str().unwrap().to_owned();
         assert_eq!(reg.revoke(&device)["ok"], true);
         let (head, body) = get("GET", "/", format!("{cookie}{BROWSER}")).await;
         assert!(head.starts_with("HTTP/1.1 200 ") && head.contains("Cache-Control: private, no-store\r\n") && body == static_asset("/", false).unwrap().plain, "{head}");
+        let pair_html = String::from_utf8(body).unwrap();
+        for f in ["pair.js", "style.css", "favicon.svg"] {
+            assert!(pair_html.contains(&format!("{prefix}{f}")), "pair.html must reference {prefix}{f}: {pair_html}");
+        }
         let tag = static_asset("/assets/app.js", true).unwrap().etag.unwrap();
         assert!(get("GET", "/assets/app.js", format!("{cookie}If-None-Match: {tag}\r\n")).await.0.starts_with("HTTP/1.1 401 "));
+        assert!(get("GET", &ver_app, format!("{cookie}If-None-Match: {v_etag}\r\n")).await.0.starts_with("HTTP/1.1 401 "));
     }
 
     #[test]
@@ -295,6 +401,49 @@ mod tests {
     // the file routes on the browser ingress (files/share.rs): a paired browser only, a share's token alone is not enough, nothing stored,
     // a revoked browser refused on its next request (a conditional or ranged one too), and only project files, never the far copies or extra roots
     #[tokio::test]
+    async fn web_access_turned_off_ends_an_upload_and_a_download_under_way() {
+        use crate::{hub::{Cfg, Hub}, presenter};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let top = crate::plat::tmp::canonical("ingress-off"); let (home, proj) = (top.join("home"), top.join("proj"));
+        std::fs::create_dir_all(&proj).unwrap(); std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("token"), "roottoken").unwrap();
+        let log = [serde_json::json!({"$":"ProjectCreated","id":"p1","title":"p","root":proj,"at":1}),
+            serde_json::json!({"$":"ThreadCreated","id":"t1","project":"p1","title":"x","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":2}),
+            serde_json::json!({"$":"SettingSet","key":"web.enabled","value":"1","at":3})].map(|e| e.to_string()).join("\n") + "\n";
+        std::fs::write(home.join("events.jsonl"), log).unwrap();
+        const SIZE: usize = 4 << 20;
+        std::fs::write(proj.join("big.bin"), vec![7u8; SIZE]).unwrap();
+        let cfg = Cfg { home: home.clone(), version: "0".into(), commit: "c".into(), listen: "127.0.0.1:1".into(), os: "linux".into(), arch: "x64".into() };
+        let hub = Hub::start(cfg, std::sync::Arc::new(presenter::Canned { reply: serde_json::json!({"remoteReady":false,"cmds":[],"session":{}}) })).await.unwrap();
+        let (reg, _routes) = crate::net::start::open(&home, "127.0.0.1", 1).unwrap();
+        let (login, authority) = ("person@example.com", "web.example.ts.net:8443");
+        let (req, pair) = reg.browser_request(login, "Browser").unwrap();
+        assert!(reg.browser_decide(req["id"].as_str().unwrap(), true));
+        let cookie = reg.browser_wait(login, &pair).await.unwrap().unwrap();
+        let open = |head: String| { let (hub, cookie) = (hub.clone(), cookie.clone()); async move {
+            let (mut a, b) = tokio::io::duplex(1 << 16);
+            let t = tokio::spawn(async move { let _ = serve(hub, b, authority).await; });
+            a.write_all(format!("{head} HTTP/1.1\r\nHost: {authority}\r\nOrigin: https://{authority}\r\nTailscale-User-Login: {login}\r\nCookie: __Host-bp_web={cookie}\r\n").as_bytes()).await.unwrap();
+            (a, t) } };
+        let (mut down, down_end) = open("GET /files/get?thread=t1&path=big.bin".into()).await;
+        down.write_all(b"\r\n").await.unwrap();
+        let mut first = [0u8; 12]; down.read_exact(&mut first).await.unwrap(); assert_eq!(&first, b"HTTP/1.1 200");
+        let (mut up, up_end) = open("POST /attach?thread=t1&key=k1&name=a.bin".into()).await;
+        up.write_all(format!("Content-Length: {}\r\n\r\n", 100_000).as_bytes()).await.unwrap(); up.write_all(&[1u8; 40_000]).await.unwrap();
+        let stored = || std::fs::read_dir(crate::files::attach::dir(&home, "t1")).map_or(0, |d| d.count());
+        for _ in 0..200 { if stored() == 1 { break } tokio::time::sleep(Duration::from_millis(20)).await } assert_eq!(stored(), 1, "the upload is under way");
+        hub.commit(&serde_json::json!({"$":"SettingSet","key":"web.enabled","value":"0","at":4})).await.unwrap();
+        // both end by themselves: the one waits for the browser to read, the other for it to send
+        tokio::time::timeout(Duration::from_secs(5), async { down_end.await.unwrap(); up_end.await.unwrap() }).await.expect("a request under way went on after web access was turned off");
+        let mut rest = vec![]; let _ = down.read_to_end(&mut rest).await; assert!(rest.len() < SIZE / 2, "the rest of the file was not sent: {}", rest.len());
+        let mut said = vec![]; let _ = up.read_to_end(&mut said).await; assert!(!String::from_utf8_lossy(&said).contains("200 OK")); assert_eq!(stored(), 0, "nothing of the upload is kept");
+        // and a new request finds nothing
+        let (mut new, _t) = open("GET /files/get?thread=t1&path=big.bin".into()).await; new.write_all(b"\r\n").await.unwrap();
+        let mut out = vec![]; new.read_to_end(&mut out).await.unwrap(); assert!(out.starts_with(b"HTTP/1.1 404"), "{}", String::from_utf8_lossy(&out));
+    }
+
+    #[tokio::test]
     async fn file_routes_answer_a_paired_browser_only() {
         use crate::{hub::{Cfg, Hub}, presenter};
         let top = crate::plat::tmp::canonical("ingress-files"); let (home, proj) = (top.join("home"), top.join("proj"));
@@ -349,6 +498,17 @@ mod tests {
         let (h, _) = ask(link.clone(), c.clone()).await; assert!(h.starts_with("HTTP/1.1 200") && h.contains("no-store"), "{h}");
         std::fs::write(proj.join(".env"), b"K=1").unwrap();
         assert!(ask("/files/get?thread=project-home-p1&path=.env".into(), c.clone()).await.0.starts_with("HTTP/1.1 403"), "the Files tab's download keeps the secret rule");
+        // taken back: the next part of a download is refused as well
+        let part = format!("{c}Range: bytes=2-3\r\n");
+        let (h, b) = ask(link.clone(), part.clone()).await; assert!(h.starts_with("HTTP/1.1 206") && b == b"b\n", "{h}");
+        crate::files::share::sweep(&hub, made["id"].as_str()).await.unwrap();
+        let (h, b) = ask(link.clone(), part.clone()).await; assert!(h.starts_with("HTTP/1.1 404") && String::from_utf8_lossy(&b).contains("this link has ended"), "{h}");
+        // run out: the same, before any sweep
+        let short = crate::files::share::create(&hub, "t1", &serde_json::json!({"path": proj.join("mfg/bom.csv").to_string_lossy()})).await.unwrap();
+        let short_link = short["link"].as_str().unwrap().to_string();
+        assert!(ask(short_link.clone(), part.clone()).await.0.starts_with("HTTP/1.1 206"));
+        crate::files::share::end_for_test(&home, short["id"].as_str().unwrap());
+        let (h, b) = ask(short_link, part).await; assert!(h.starts_with("HTTP/1.1 404") && String::from_utf8_lossy(&b).contains("this link has ended"), "{h}");
         // a share a native client may open, of a file the browser may not reach: the browser gets the intersection
         let far = crate::files::share::create(&hub, "t1", &serde_json::json!({"path": home.join("far-files/L/x.zip").to_string_lossy()})).await.unwrap();
         assert!(ask(far["link"].as_str().unwrap().to_string(), c.clone()).await.0.starts_with("HTTP/1.1 403"), "a share opens to a browser only within the browser's roots");
@@ -1011,9 +1171,8 @@ async fn pair_response(hub: &crate::hub::Hub, req: &Req, login: &str) -> Vec<u8>
                 return json_response("401 Unauthorized", json!({"state":"unpaired"}), "");
             };
             let result = registry.revoke(&device);
+            hub.close_clients(&crate::net::routes::revoked("revoke", &result).0);
             if result["ok"] == true {
-                let clients = result["clients"].as_array().into_iter().flatten().filter_map(|id| id.as_u64()).collect::<Vec<_>>();
-                hub.close_clients(&clients);
                 return json_response("200 OK", json!({"state":"revoked"}), &cookie_header("__Host-bp_web", "", 0));
             }
             "storage_unavailable"
@@ -1098,6 +1257,47 @@ impl<R: tokio::io::AsyncRead + Unpin, F: Fn() + Unpin> tokio::io::AsyncRead for 
     }
 }
 
+/// A browser's connection that ends when web access is turned off while a request on it is under way: an upload, a download, a picture still being fetched.
+/// The live page (`/ws`) asks before every frame itself, and pairing answers in its own words: `free` leaves those alone.
+#[derive(Default)]
+struct Access { off: std::sync::atomic::AtomicBool, free: std::sync::atomic::AtomicBool }
+impl Access {
+    fn gone(&self) -> Option<std::io::Error> {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.off.load(Relaxed) && !self.free.load(Relaxed)).then(|| std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "web access was turned off"))
+    }
+}
+struct WhileOn<S>(S, std::sync::Arc<Access>);
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for WhileOn<S> {
+    fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        if let Some(e) = self.1.gone() { return std::task::Poll::Ready(Err(e)) }
+        std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WhileOn<S> {
+    fn poll_write(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        if let Some(e) = self.1.gone() { return std::task::Poll::Ready(Err(e)) }
+        std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> { std::pin::Pin::new(&mut self.0).poll_flush(cx) }
+    fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> { std::pin::Pin::new(&mut self.0).poll_shutdown(cx) }
+}
+/// Every road of the browser's listener: the request, and beside it the switch. A request that began with web access off is answered as ever (404).
+async fn serve_request<S>(hub: std::sync::Arc<crate::hub::Hub>, stream: S, authority: &str, mode: ProxyMode) -> anyhow::Result<()>
+where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {
+    let access = std::sync::Arc::new(Access::default());
+    let mut changes = hub.subscribe();
+    let switched = async {
+        if hub.setting("web.enabled").await.as_deref() != Some("1") { return std::future::pending::<()>().await }
+        while !matches!(changes.recv().await, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+            if hub.setting("web.enabled").await.as_deref() != Some("1") { access.off.store(true, std::sync::atomic::Ordering::Relaxed); break }
+        }
+        // the request is polled again in this same wake: its next read or write ends it
+        std::future::pending::<()>().await
+    };
+    tokio::select! { biased; _ = switched => Ok(()), r = Box::pin(answer_request(hub.clone(), WhileOn(stream, access.clone()), authority, mode, &access)) => r }
+}
+
 async fn read_exact_body<R>(
     reader: &mut R,
     mut body: Vec<u8>,
@@ -1148,7 +1348,7 @@ fn normalize_unix_authority(req: &mut Req, authority: &str) -> bool {
     normalize_proxy_authority(req, authority, ProxyMode::Unix)
 }
 
-async fn serve_request<S>(hub: std::sync::Arc<crate::hub::Hub>, stream: S, authority: &str, mode: ProxyMode)
+async fn answer_request<S>(hub: std::sync::Arc<crate::hub::Hub>, stream: S, authority: &str, mode: ProxyMode, access: &Access)
     -> anyhow::Result<()>
 where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1176,6 +1376,7 @@ where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {
     let login = single_header(&req, "tailscale-user-login").unwrap_or("").to_owned();
     let ingress = BrowserIngress { authority, verified_login: &login };
     let upgrade = req.route() == "/ws";
+    access.free.store(upgrade || req.route().starts_with("/auth/web/"), std::sync::atomic::Ordering::Relaxed);
     let media_route = is_media_route(req.route());
     let is_head = req.method == "HEAD";
     let route_json = |status: &str, body: serde_json::Value| {
@@ -1219,7 +1420,11 @@ where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {
     })) {
         route_json("400 Bad Request", json!({"state":"invalid_request"}))
     } else if req.method == "GET" && req.target == "/auth/web/info" {
-        json_response("200 OK", json!({"address":format!("https://{authority}")}), "")
+        // `paired`: the pairing page asks from its own origin, where the browser does send the SameSite=Strict session cookie it left out
+        // of the page load (a link from another site, a page WebKit restored): web/src/pair-resume.ts
+        let paired = crate::net::start::registry(&hub.cfg.home)
+            .and_then(|r| crate::auth::browser_device(&r, &req, &login)).is_some();
+        json_response("200 OK", json!({"address":format!("https://{authority}"), "paired":paired}), "")
     } else if upgrade && req.method == "GET" && is_browser_ws_target(&req.target) {
         let registry = crate::net::start::registry(&hub.cfg.home);
         if let Some(device_id) = registry.and_then(|r| crate::auth::browser_device(&r, &req, &login)) {
@@ -1291,7 +1496,7 @@ where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {
             let lim = hub.setting(crate::files::attach::KEY).await.unwrap_or_default();
             let cap = crate::files::attach::max_bytes(&lim).min(crate::api::STREAM_MAX);
             if !known {
-                asset_json_response("404 Not Found", crate::files::attach::failed_plain(&thread, "No folder for this thread or project: unknown, deleted, removed or unavailable"))
+                asset_json_response("404 Not Found", crate::files::attach::failed_plain(&thread, crate::files::attach::no_folder(&thread)))
             } else if len > cap {
                 asset_json_response("413 Payload Too Large", crate::files::attach::failure(&thread, "upload.cap", &(cap / 1048576).to_string()))
             } else if (bytes.len() - end) as u64 > len {
@@ -1309,6 +1514,15 @@ where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {
         let paired = crate::net::start::registry(&hub.cfg.home)
             .and_then(|r| crate::auth::browser_device(&r, &req, &login)).is_some();
         match static_asset(&req.target, paired) {
+            Some(asset) if paired && req.target == "/" => {
+                let hub_lang = hub.setting("ui.lang").await.unwrap_or_default();
+                if let Some(lang) = page_locale(&req, &hub_lang) {
+                    let body = inject_i18n_script(asset.plain, lang);
+                    crate::wire::response_for("200 OK", asset.mime, SECURITY_HEADERS, body.as_bytes())
+                } else {
+                    asset.reply(&req)
+                }
+            }
             Some(asset) => asset.reply(&req),
             None if !paired => json_response("401 Unauthorized", json!({"state":"unpaired"}), ""),
             None => json_response("404 Not Found", json!({}), ""),
@@ -1422,6 +1636,9 @@ fn is_protected_asset(path: &str) -> bool {
             })
 }
 
+/// Single content hash across all embedded web assets (build.rs `web_assets`).
+const BUNDLE_HASH: &str = include_str!(concat!(env!("OUT_DIR"), "/web/bundle.hash"));
+
 /// One of the client's own files. They hold nothing of the person's, so a browser may keep them.
 struct Asset {
     mime: &'static str,
@@ -1429,16 +1646,19 @@ struct Asset {
     gz: Option<&'static [u8]>,
     /// Of the plain content. None: never kept (`/`, which is another page once the browser is unpaired).
     etag: Option<&'static str>,
+    /// True only for `/assets/~<BUNDLE_HASH>/<name>` from embedded build outputs (never disk dev-profile).
+    immutable: bool,
 }
 
 impl Asset {
-    /// Only for a caller that passed `static_asset`'s pairing check: a 304 confirms a tag. `no-cache` makes the browser ask again on every
-    /// load, so the first load after a hub update gets the new files.
+    /// Only for a caller that passed `static_asset`'s pairing check: a 304 confirms a tag. `immutable` is set only when
+    /// the request named the current bundle hash folder; plain `/assets/<name>` and old hashes stay `no-cache`.
     fn reply(&self, req: &Req) -> Vec<u8> {
         let Some(etag) = self.etag else {
             return crate::wire::response_for("200 OK", self.mime, SECURITY_HEADERS, self.plain);
         };
-        let headers = SECURITY_HEADERS.replacen("private, no-store", "private, no-cache", 1)
+        let cc = if self.immutable { "private, max-age=31536000, immutable" } else { "private, no-cache" };
+        let headers = SECURITY_HEADERS.replacen("private, no-store", cc, 1)
             + &format!("ETag: {etag}\r\nVary: Accept-Encoding\r\n");
         let opaque = |tag: &str| tag.trim().trim_start_matches("W/").to_owned();
         if req.header("if-none-match").split(',').any(|tag| opaque(tag) == opaque(etag)) {
@@ -1451,15 +1671,75 @@ impl Asset {
     }
 }
 
+fn norm_non_en_locale(raw: &str) -> Option<&'static str> {
+    let low = raw.trim().to_ascii_lowercase();
+    if low.starts_with("ja") { Some("ja") }
+    else if low.starts_with("es") { Some("es") }
+    else { None }
+}
+
+/// Resolve non-English catalog to inject into index.html: browser `bp_locale` cookie -> hub `ui.lang` -> `Accept-Language`.
+/// Returns `None` for English so English pages take the untouched `asset.reply(&req)` path.
+fn page_locale(req: &crate::auth::Req, hub_lang: &str) -> Option<&'static str> {
+    for part in req.header("cookie").split(';') {
+        if let Some((k, v)) = part.trim().split_once('=') {
+            if k.trim() == "bp_locale" {
+                let low = v.trim().to_ascii_lowercase();
+                if low.starts_with("en") { return None; }
+                if let Some(l) = norm_non_en_locale(&low) { return Some(l); }
+            }
+        }
+    }
+    if !hub_lang.is_empty() {
+        let low = hub_lang.trim().to_ascii_lowercase();
+        if low.starts_with("en") { return None; }
+        if let Some(l) = norm_non_en_locale(&low) { return Some(l); }
+    }
+    for part in req.header("accept-language").split(',') {
+        let tag = part.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        if tag.starts_with("en") { return None; }
+        if let Some(l) = norm_non_en_locale(&tag) { return Some(l); }
+    }
+    None
+}
+
+/// Inject versioned `<script src="/assets/~<hash>/i18n-<lang>.js"></script>` immediately before `app.js`.
+fn inject_i18n_script(plain: &[u8], lang: &str) -> String {
+    let html = String::from_utf8_lossy(plain);
+    let app_tag = format!("<script type=\"module\" src=\"/assets/~{BUNDLE_HASH}/app.js\"></script>");
+    let i18n_tag = format!("<script src=\"/assets/~{BUNDLE_HASH}/i18n-{lang}.js\"></script>\n  {app_tag}");
+    html.replacen(&app_tag, &i18n_tag, 1)
+}
+
+/// Parse `/` or `/assets/<name>` or `/assets/~<hex>/<name>` into `(canonical_path, is_current_bundle_hash)`.
+fn parse_asset_path(path: &str) -> Option<(std::borrow::Cow<'_, str>, bool)> {
+    if path == "/" {
+        return Some((std::borrow::Cow::Borrowed("/"), false));
+    }
+    if let Some(rest) = path.strip_prefix("/assets/~") {
+        let (h, name) = rest.split_once('/')?;
+        if h.is_empty() || !h.bytes().all(|b| b.is_ascii_hexdigit()) || name.is_empty() || name.contains('/') {
+            return None;
+        }
+        return Some((std::borrow::Cow::Owned(format!("/assets/{name}")), h == BUNDLE_HASH));
+    }
+    if path.starts_with("/assets/") {
+        return Some((std::borrow::Cow::Borrowed(path), false));
+    }
+    None
+}
+
 fn static_asset(path: &str, paired: bool) -> Option<Asset> {
-    let out = static_asset_built(path, paired);
+    let (canonical, immutable) = parse_asset_path(path)?;
+    let out = static_asset_built(&canonical, paired, immutable);
     // a dev-profile hub serves the web client's dev-profile bundle (web/dist-dev-profile/, `bun web/build.ts --dev-profile`) when there is one
-    prof_only! { if let Some(built) = &out { if let Some(dev) = crate::devprof::web_asset(path) {
-        return Some(Asset { mime: built.mime, plain: &dev.plain, gz: built.gz.map(|_| &dev.gz[..]), etag: Some(&dev.etag) })
+    // always non-immutable so disk edits are never pinned behind an embedded bundle hash
+    prof_only! { if let Some(built) = &out { if let Some(dev) = crate::devprof::web_asset(&canonical) {
+        return Some(Asset { mime: built.mime, plain: &dev.plain, gz: built.gz.map(|_| &dev.gz[..]), etag: Some(&dev.etag), immutable: false })
     } } }
     out
 }
-fn static_asset_built(path: &str, paired: bool) -> Option<Asset> {
+fn static_asset_built(path: &str, paired: bool, immutable: bool) -> Option<Asset> {
     macro_rules! plain {
         ($path:literal) => { include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/dist/", $path)) }
     }
@@ -1469,11 +1749,11 @@ fn static_asset_built(path: &str, paired: bool) -> Option<Asset> {
     }
     macro_rules! asset {
         ($mime:literal, $path:literal) => {
-            Some(Asset { mime: $mime, plain: plain!($path), gz: Some(include_bytes!(concat!(env!("OUT_DIR"), "/web/", $path, ".gz"))), etag: etag!($path) })
+            Some(Asset { mime: $mime, plain: plain!($path), gz: Some(include_bytes!(concat!(env!("OUT_DIR"), "/web/", $path, ".gz"))), etag: etag!($path), immutable })
         }
     }
     macro_rules! page {
-        ($path:literal) => { Some(Asset { mime: "text/html; charset=utf-8", plain: plain!($path), gz: None, etag: None }) }
+        ($path:literal) => { Some(Asset { mime: "text/html; charset=utf-8", plain: include_bytes!(concat!(env!("OUT_DIR"), "/web/", $path)), gz: None, etag: None, immutable: false }) }
     }
     match path {
         "/" if paired => page!("index.html"),
@@ -1489,12 +1769,35 @@ fn static_asset_built(path: &str, paired: bool) -> Option<Asset> {
         "/assets/solid3d.js" if paired => asset!("application/javascript", "assets/solid3d.js"),
         // the 3D view's traced picture, loaded when a board is first left still
         "/assets/trace3d.js" if paired => asset!("application/javascript", "assets/trace3d.js"),
+        // the 3D models and Power panels, a board's maps, and a system's page: each loaded when it is first opened
+        "/assets/mgmt-power.js" if paired => asset!("application/javascript", "assets/mgmt-power.js"),
+        "/assets/board-maps.js" if paired => asset!("application/javascript", "assets/board-maps.js"),
+        "/assets/system-pane.js" if paired => asset!("application/javascript", "assets/system-pane.js"),
         // the usage charts of Settings, Accounts, loaded when that page first opens
         "/assets/usage-chart.js" if paired => asset!("application/javascript", "assets/usage-chart.js"),
         "/assets/cat-lounge.js" if paired => asset!("application/javascript", "assets/cat-lounge.js"),
         // the viewer pane (board, schematic, 3D, Files, Diff, Review, Browser), loaded when one first opens
         "/assets/viewer-pane.js" if paired => asset!("application/javascript", "assets/viewer-pane.js"),
+        "/assets/viewer-pane.css" if paired => asset!("text/css", "assets/viewer-pane.css"),
+        // A phone's modes and marks over the design viewers, loaded with the first of them that opens there
+        "/assets/mark-hand.js" if paired => asset!("application/javascript", "assets/mark-hand.js"),
+        // Settings modal and its sub-pages, prefetched on idle or loaded on first press
+        "/assets/settings.js" if paired => asset!("application/javascript", "assets/settings.js"),
+        // Management strip and Plan floorplanner canvas, prefetched on idle or loaded when needed
         "/assets/mgmt.js" if paired => asset!("application/javascript", "assets/mgmt.js"),
+        // Swarm board view, prefetched on idle or loaded when a swarm room is opened
+        "/assets/swarm.js" if paired => asset!("application/javascript", "assets/swarm.js"),
+        // Add project dialog (Open folder / Clone from git), prefetched on idle or loaded on first press
+        "/assets/addproject.js" if paired => asset!("application/javascript", "assets/addproject.js"),
+        // The favorites a long press on the composer's model shows, prefetched on idle
+        "/assets/favorite-models-menu.js" if paired => asset!("application/javascript", "assets/favorite-models-menu.js"),
+        // Setup's pages, loaded when the hub has a setup to show or to continue
+        "/assets/onboard.js" if paired => asset!("application/javascript", "assets/onboard.js"),
+        // The message box's usage panel, prefetched on idle or loaded on first press
+        "/assets/usage-popover.js" if paired => asset!("application/javascript", "assets/usage-popover.js"),
+        // Non-English catalogs injected into index.html in parallel with app.js
+        "/assets/i18n-es.js" if paired => asset!("application/javascript", "assets/i18n-es.js"),
+        "/assets/i18n-ja.js" if paired => asset!("application/javascript", "assets/i18n-ja.js"),
         "/assets/xterm.css" if paired => asset!("text/css", "assets/xterm.css"),
         "/assets/style.css" => asset!("text/css", "assets/style.css"),
         "/assets/favicon.svg" => asset!("image/svg+xml", "assets/favicon.svg"),
@@ -1505,7 +1808,7 @@ fn static_asset_built(path: &str, paired: bool) -> Option<Asset> {
         "/assets/tool-tscircuit.svg" if paired => asset!("image/svg+xml", "assets/tool-tscircuit.svg"),
         "/assets/tool-solidcraft.svg" if paired => asset!("image/svg+xml", "assets/tool-solidcraft.svg"),
         "/assets/tool-freecad.svg" if paired => asset!("image/svg+xml", "assets/tool-freecad.svg"),
-        "/assets/notify.mp3" => Some(Asset { mime: "audio/mpeg", plain: plain!("assets/notify.mp3"), gz: None, etag: etag!("assets/notify.mp3") }),
+        "/assets/notify.mp3" => Some(Asset { mime: "audio/mpeg", plain: plain!("assets/notify.mp3"), gz: None, etag: etag!("assets/notify.mp3"), immutable }),
         _ => None,
     }
 }

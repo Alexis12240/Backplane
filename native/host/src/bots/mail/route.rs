@@ -148,11 +148,16 @@ fn text_fits(p: &str, m: &str) -> bool { family(m).is_empty() || family(m) == p 
 fn text_norm(p: &str) -> &'static str { match p { "codex" => "codex", "grok" => "grok", "muse" => "muse", _ => "claude" } }
 fn text_light(p: &str) -> &'static str { match p { "codex" => "gpt-6-luna", "grok" => "grok-4.7-build-fast", "muse" => "muse-spark-1.3", _ => "haiku" } }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static CTX_FALLBACK_COUNT: std::cell::Cell<usize>;
+}
+
 impl<'a> Ctx<'a> {
     pub fn new(w: &'a World, f: &'a Facts, now: u64, seq: u64) -> Ctx<'a> {
         Ctx { w, f, now, seq, set: HashMap::new(), over: Over::default(), defer_brief: false, deferred_briefs: Vec::new() }
     }
-    /// Like `new`, but defers expensive `run_brief` BM25/formatting off `bots.world` into `take_deferred_briefs()`.
+        /// Like `new`, but defers expensive `run_brief` BM25/formatting off `bots.world` into `take_deferred_briefs()`.
     pub fn new_deferred(w: &'a World, f: &'a Facts, now: u64, seq: u64) -> Ctx<'a> {
         Ctx { w, f, now, seq, set: HashMap::new(), over: Over::default(), defer_brief: true, deferred_briefs: Vec::new() }
     }
@@ -173,6 +178,8 @@ impl<'a> Ctx<'a> {
     pub fn setting(&self, k: &str, d: &str) -> String {
         if let Some(v) = self.set.get(k).or_else(|| self.f.set.get(k)) { return v.clone() }
         if let Some(opt) = self.f.preloaded.get(k) { return opt.clone().unwrap_or_else(|| d.to_string()) }
+        #[cfg(test)]
+        let _ = CTX_FALLBACK_COUNT.try_with(|c| c.set(c.get() + 1));
         self.w.setting(k, d)
     }
     pub fn run_of(&self, th: &str) -> Option<Run> { self.over.runs.get(th).cloned().or_else(|| self.w.mail.run_of(th).cloned()) }
@@ -375,7 +382,7 @@ impl<'a> Ctx<'a> {
     fn route_part(&mut self, body: &Body, part: &str, words: &str) -> Step {
         let Some((k, bot)) = of_addr(part).filter(|(k, _)| k == "bot") else { return Step::none() };
         let _ = k;
-        let act = self.runs_on(&bot) && body.mail.from != format!("bot:{bot}") && (self.triage_owner(&bot) || body.mail.want == "act" || words.contains(&format!("@{}", self.bot_name(&bot))));
+        let act = self.runs_on(&bot) && body.mail.from != format!("bot:{bot}") && (self.triage_owner(&bot) || body.mail.want == "act" || crate::bots::gate::mentions_name(words, &self.bot_name(&bot)));
         self.route_bot_want(act, body, &bot)
     }
     /// Mail.route_bot (the mailroom on, mail to a bot)
@@ -476,8 +483,16 @@ impl<'a> Ctx<'a> {
             json!({"$":"ModesSet","id":th,"runtime":"approval-required","interaction":"default","model":model,"at":self.now}),
             json!({"$":"RunSet","thread":th,"bot":bot,"conv":conv,"mail":id,"at":self.now}),
             json!({"$":"SettingSet","key":format!("run.pending.{th}"),"value":"on","at":self.now})];
-        if owner { cs.extend(self.owner_claim(&id)); cs.push(json!({"$":"SettingSet","key":format!("run.bound.{th}"),"value":id,"at":self.now})) }
+        if owner {
+            cs.extend(self.owner_claim(&id));
+            cs.push(json!({"$":"SettingSet","key":format!("run.bound.{th}"),"value":id,"at":self.now}));
+        }
         self.replay(&cs);
+        if owner {
+            // Brand-new thread `th` has no prior disposition on disk; seed `self.set` so
+            // `capture_brief` -> `disposition_help` -> `fresh_input` does zero DiskMap reads under `bots.world`.
+            self.set.entry(super::escalate::disposition_key(th, &id)).or_default();
+        }
         let alarm = self.run_alarm(bot, conv); cs.extend(alarm.clone()); self.replay(&alarm);
         let head = if self.defer_brief {
             self.deferred_briefs.push(self.capture_brief(th, bot, conv));
@@ -533,12 +548,12 @@ impl<'a> Ctx<'a> {
         mail: Hdr { id: "p".into(), conv: "room:r".into(), from: "person".into(), to: "room:r".into(), kind: "room".into(), want: "fyi".into(), ..Default::default() },
         text: String::new(),
     };
-    for post in [text, reply, forwarded, format!("{label} ask @Sol!"), crate::bots::reply::wrap("m", "@Sol", label)] {
+    for post in [text, reply, forwarded, "見て@Solさん".to_string(), "@Kai-2 ask @Sol_2 then @Sol!".to_string(), format!("{label} ask @Sol!"), crate::bots::reply::wrap("m", "@Sol", label)] {
         body.text = post;
         let step = c.route(&body);
         assert!(matches!(step.outs.as_slice(), [RouteOut::Deliver { thread, text: delivered, .. }] if thread == "live-s" && delivered.ends_with(&body.text)), "{step:?}");
     }
-    for post in [label.to_string(), format!("{label} ask @sol!")] {
+    for post in [label.to_string(), format!("{label} ask @sol!"), "@Kai2 @Solé x@Kai.test".to_string()] {
         body.text = post;
         assert!(c.route(&body).outs.is_empty());
     }
@@ -583,9 +598,10 @@ impl<'a> Ctx<'a> {
         }
         board_from_settings(&self.w.settings, bot)
     }
-    /// Run.asks + Run.state: open asks, then the running and failed threads
+    /// Run.asks + Run.state: open asks, then the running and failed threads. An ask of the mailroom's own (a triage run, a private lane) is no source's:
+    /// quoted here, one run's failed question went into every later brief.
     fn live_state(&self) -> String {
-        let mut asks: Vec<_> = self.w.ask_text.iter().filter(|(id, _)| self.w.asks.get(*id).map_or(false, |a| a.2)).collect(); asks.sort_by(|a, b| a.0.cmp(b.0));
+        let mut asks: Vec<_> = self.w.ask_text.iter().filter(|(id, _)| self.w.asks.get(*id).map_or(false, |a| a.2 && !crate::state::is_mail_run_id(&a.0) && self.w.mail.run_of(&a.0).is_none())).collect(); asks.sort_by(|a, b| a.0.cmp(b.0));
         let mut s: String = asks.iter().map(|(id, (tool, detail))| format!("{} needs you: {} {}\n", self.w.asks[*id].0, tool, take_chars(detail, 160))).collect();
         if let Some(ts) = &self.f.running_or_failed {
             for (id, turn, title) in ts { s += &format!("{id} {turn}: {title}\n") }

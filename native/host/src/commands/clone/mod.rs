@@ -98,6 +98,10 @@ pub fn default_parent(home: &str) -> String {
 /// added as it is), or anything else there (`Busy`: refused, with the words).
 #[derive(Debug, PartialEq)]
 pub enum Dest { Free, Empty, Same, Busy(String) }
+/// The address a folder was cloned from, as it stands in its settings (one on this machine has no host to be known by).
+fn remote_of(dir: &Path) -> String {
+    crate::proc::std_cmd(crate::proc::Kind::Local, crate::settings::tools_install::git_program()).current_dir(dir).args(["config", "--get", "remote.origin.url"]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
+}
 pub fn dest_state(dest: &Path, origin: &str, home: &str) -> Dest {
     let shown = tilde(&dest.to_string_lossy(), home);
     match std::fs::symlink_metadata(dest) {
@@ -105,7 +109,7 @@ pub fn dest_state(dest: &Path, origin: &str, home: &str) -> Dest {
         Ok(m) if m.is_dir() => {
             let empty = std::fs::read_dir(dest).map(|mut r| r.next().is_none()).unwrap_or(false);
             if empty { Dest::Empty }
-            else if !origin.is_empty() && dest.join(".git").exists() && crate::mirror::origin_of_root(&dest.to_string_lossy()) == origin { Dest::Same }
+            else if !origin.is_empty() && dest.join(".git").exists() && (crate::mirror::origin_of_root(&dest.to_string_lossy()) == origin || origin.starts_with("file://") && remote_of(dest) == origin) { Dest::Same }
             else { Dest::Busy(format!("{shown} already exists and isn't empty. Pick another folder or name.")) }
         }
         Ok(_) => Dest::Busy(format!("{shown} is a file. Pick another folder or name.")),
@@ -291,7 +295,7 @@ fn start_in(hub: &Arc<Hub>, s: Start) -> Result<Value, String> {
     }
     if let Some(p) = dest.parent() { let p = p.to_string_lossy().into_owned(); *LAST_PARENT.lock().unwrap() = p.clone(); let h = hub.clone(); tokio::spawn(async move { let _ = h.commit(&json!({"$":"SettingSet","key":"clone.parent","value":p,"at":crate::hub::now_ms() / 1000})).await; }); }
     let (h, id2) = (hub.clone(), id.clone());
-    tokio::spawn(async move { run(h, id2, r, dest, st == Dest::Same, s).await });
+    tokio::spawn(async move { let same = st == Dest::Same; run(h.clone(), id2.clone(), r, dest, same, s).await; if !same { stage_set(&h, &id2, "").await } });
     tell(&id, true);
     Ok(job_json(&id).unwrap_or(Value::Null))
 }
@@ -314,6 +318,23 @@ pub fn retry(hub: &Arc<Hub>, id: &str) -> Result<Value, String> {
 
 fn fail(id: &str, why: String, auth: bool) { update(id, |j| { j.state = State::Failed; j.error = why; j.auth = auth; j.ended = crate::hub::now_ms(); j.pct = None; }); tell(id, true); }
 
+/// The folder a clone is being made in, written down before it is made and blanked when the clone is over: what a hub that ends in between leaves is
+/// removed at its next start, that folder and nothing else.
+fn stage_key(id: &str) -> String { format!("clone.stage.{id}") }
+fn stage_name(id: &str) -> String { format!(".bp-clone-{id}") }
+async fn stage_set(hub: &Arc<Hub>, id: &str, path: &str) { let _ = hub.commit(&json!({"$":"SettingSet","key":stage_key(id),"value":path,"at":crate::hub::now_ms() / 1000})).await; }
+/// At start: the folders of clones the last run did not end. Only one written down there, under the name such a clone gives it, and a folder itself (no link).
+pub(super) async fn stages_left(hub: &Arc<Hub>) {
+    if crate::copy::on() { return }
+    for (k, path) in hub.settings_with_prefix("clone.stage.").await {
+        let Some(id) = k.strip_prefix("clone.stage.").filter(|id| id_ok(id) && !path.is_empty()) else { continue };
+        if job(id).is_some_and(|j| j.state == State::Running) { continue }
+        let p = PathBuf::from(&path); let own = p.is_absolute() && p.file_name().is_some_and(|n| n.to_string_lossy() == stage_name(id));
+        let gone = tokio::task::spawn_blocking(move || match std::fs::symlink_metadata(&p) { Ok(m) if own && m.is_dir() => std::fs::remove_dir_all(&p).is_ok(), Ok(_) => !own, Err(e) => e.kind() == std::io::ErrorKind::NotFound }).await.unwrap_or(false);
+        if gone { stage_set(hub, id, "").await } // (else it is tried again at the next start: a disk that is not there now)
+    }
+}
+
 const ADDING: &str = "Adding the project";
 fn cancelled(id: &str) { update(id, |j| { j.state = State::Cancelled; j.ended = crate::hub::now_ms(); j.pct = None; j.phase = "Cancelled".into(); }); tell(id, true); }
 
@@ -324,7 +345,7 @@ async fn run(hub: Arc<Hub>, id: String, r: Repo, dest: PathBuf, same: bool, s: S
     if !same {
         let Some(parent) = dest.parent().map(Path::to_path_buf) else { return fail(&id, "That folder has no parent.".into(), false) };
         if let Err(e) = std::fs::create_dir_all(&parent) { return fail(&id, format!("Couldn't make {}: {e}", tilde(&parent.to_string_lossy(), &home())), false) }
-        let stage = parent.join(format!(".bp-clone-{id}"));
+        let stage = parent.join(stage_name(&id)); stage_set(&hub, &id, &stage.to_string_lossy()).await;
         let mut last = (String::new(), false);
         let mut done = None; // the address it came from, and the next one
         for (n, url) in r.urls.iter().enumerate() {
@@ -415,6 +436,10 @@ fn git_cmd(url: &str) -> tokio::process::Command {
     #[cfg(test)] if let Some(s) = TEST_SSH.lock().unwrap().as_ref() { c.env("GIT_SSH_COMMAND", s); }
     if std::env::var_os("SSH_AUTH_SOCK").is_none() { if let Some(sock) = agent_socket() { c.env("SSH_AUTH_SOCK", sock); } }
     if let Some(helper) = gh::credential_helper(url) { c.arg("-c").arg(helper); }
+    // The test servers deliberately refuse requests. Even noninteractive Git Credential Manager
+    // records a provider in the user's global config on a 401, invalidating other tests' caches.
+    // The command setting also reaches every git that submodule update starts.
+    #[cfg(test)] c.args(["-c", "credential.helper="]);
     c
 }
 /// An SSH agent this hub was started without (a hub started by a service manager has no SSH_AUTH_SOCK): the desktop's usual sockets.
@@ -518,7 +543,7 @@ pub fn explain(tail: &str, repo: &str, host: &str) -> (String, bool) {
 }
 
 fn uses_lfs(dest: &Path) -> bool {
-    std::fs::read_to_string(dest.join(".gitattributes")).map_or(false, |t| t.contains("filter=lfs")) || dest.join(".lfsconfig").is_file()
+    crate::plat::read_text(dest.join(".gitattributes")).map_or(false, |t| t.contains("filter=lfs")) || dest.join(".lfsconfig").is_file()
 }
 async fn lfs_installed() -> bool {
     let mut c = crate::proc::tokio_cmd(crate::proc::Kind::Local, crate::settings::tools_install::git_program());
@@ -559,7 +584,7 @@ pub fn design(root: &Path, name: &str) -> Vec<String> {
 async fn add(hub: &Arc<Hub>, dest: &Path, thread: bool, text: &str) -> Result<(String, String, String), String> {
     let path = dest.to_string_lossy().into_owned();
     let mut c = crate::hub::Conn { local_view_socket: false, sent: vec![], client: 0, gen: String::new(), view_id: String::new(), target: Value::Null, cbor: false, lastrev: 0 };
-    let r = hub.request_here(&mut c, &json!({"id": 0, "m": "project.add", "p": {"path": path, "starter": thread}})).await.into_iter().find(|v| v["t"] == "reply").unwrap_or(Value::Null);
+    let r = hub.request_here(&mut c, &json!({"id": 0, "m": "project.add", "p": {"path": path, "starter": thread, "_first": if thread { json!({"pre": "cl-", "text": text, "person": true}) } else { Value::Null }}})).await.into_iter().find(|v| v["t"] == "reply").unwrap_or(Value::Null);
     let want = crate::plat::fs::canonicalize(&path).map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|_| path.clone());
     let th = r["thread"].as_str().unwrap_or("").to_string();
     let find_in = |g: &crate::model::Model, th: &str| -> Option<String> {
@@ -596,10 +621,10 @@ async fn add(hub: &Arc<Hub>, dest: &Path, thread: bool, text: &str) -> Result<(S
     }
     let mut note = String::new();
     if !th.is_empty() && !text.trim().is_empty() {
-        let msg = format!("cl-{}", th.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect::<String>());
+        let msg = crate::agents::first::first_id("cl-", &th);
         let who = crate::api::Caller { gen: String::new(), client: 0 };
         let r = match hub.rpc_for("turn.start") { Some(h) => h.call(hub, &who, &json!(0), "turn.start", &json!({"thread": th, "text": text.trim(), "msg": msg})).await.into_iter().next().unwrap_or(Value::Null), None => json!({"ok": false, "error": "no agent module is running"}) };
-        if r["ok"] != true { note = format!("The first message didn't go: {}", r["error"].as_str().unwrap_or("send it again")); }
+        if r["ok"] != true { crate::agents::first::drop_words(hub, &th, &msg).await; note = format!("The first message didn't go: {}", r["error"].as_str().unwrap_or("send it again")); }
     }
     Ok((project, th, note))
 }
@@ -661,5 +686,5 @@ pub fn install(hub: &Arc<Hub>) {
     let _ = HUB.set(Arc::downgrade(hub));
     hub.register_rpc(Arc::new(CloneRpc));
     let h = hub.clone();
-    tokio::spawn(async move { if let Some(p) = h.setting("clone.parent").await { let mut g = LAST_PARENT.lock().unwrap(); if g.is_empty() { *g = p; } } });
+    tokio::spawn(async move { stages_left(&h).await; if let Some(p) = h.setting("clone.parent").await { let mut g = LAST_PARENT.lock().unwrap(); if g.is_empty() { *g = p; } } });
 }

@@ -30,6 +30,18 @@ unverified, needs a real iOS build). `mobile/ios/build.sh` has three modes:
   holds one its provisioning profile does not. `DRY_RUN=1` does all of this,
   exports to `build/export` and uploads nothing.
 
+Every archive, including a forced upload, runs `scripts/mobile/ios-ship-gate.sh`
+from the same source tree before signing. Run that script on a Mac to test
+without archiving. A merge needs only its quick part (`docs/ci.md`). It requires Xcode with iPhone 17 Pro,
+iPhone Duo and iPad Pro 13-inch (M4) simulators and the software keyboard.
+It runs the SwiftUI policy, catalog and unit tests, checks both Debug and
+optimized Release launches with a 640 KB stack ceiling, and drives the Debug
+app with XCUITest. The large tablet provides a canvas for the three exact
+Duo frames. Their top edge stays fixed as the keyboard covers the bottom.
+Both phones also run at their native size. Missing devices,
+missing results and skipped tests fail the gate. The uploaded device archive
+uses the same staged sources, compiled separately for the device SDK.
+
 From a Linux checkout, with the macOS build host (`MAC_HOST` / `~/.config/bp-ci/runners.env`) reachable through
 `build/gpui/mac-ssh`:
 
@@ -51,11 +63,11 @@ From a Linux checkout, with the macOS build host (`MAC_HOST` / `~/.config/bp-ci/
   and minute, and always above every build Apple already holds.
 - `scripts/ios-testflight-auto.sh`: TestFlight by itself. `main-build.sh`
   starts it for every new tip of `origin/main`; when the tip differs from the
-  last uploaded commit under `mobile/ios` or `i18n`, it waits until main has
-  stood still for 10 minutes (one upload per burst of merges, one upload at a
-  time), uploads that tip with `ios-archive.sh upload` under `mac-heavy`, and
-  asks App Store Connect until Apple has processed the build. `status` shows
-  the commit and build uploaded last, `now` uploads main's tip at once,
+  last uploaded commit under `mobile/ios` or `i18n`, it uploads that tip at
+  once with `ios-archive.sh upload` under `mac-heavy`, and asks App Store
+  Connect until Apple has processed the build. One upload runs at a time;
+  merges that land meanwhile go up together in the next one. `status` shows
+  the commit and build uploaded last, `now` uploads main's tip, changed or not,
   `TESTFLIGHT_AUTO=0` in the builder's environment turns it off. Its log is
   `~/.backplane-gpui-dev/testflight.log`.
 
@@ -116,7 +128,7 @@ To turn it on:
 Pair against a hub on the tailnet with a few threads, then check. Everything
 below is unverified, needs a real iOS build:
 
-- [ ] A fresh install pairs (scan the QR in Settings → Devices, a
+- [ ] A fresh install pairs (scan the QR in Settings → Machines, a
       `backplane://pair` link from the Camera app, or a pasted link).
 - [ ] Kill the app and open it: still paired.
 - [ ] Notifications arrive when a turn ends, and tapping one opens that thread.
@@ -124,6 +136,6 @@ below is unverified, needs a real iOS build:
 - [ ] Keyboard: the composer stays above it; rotate to landscape and back.
 - [ ] Attach a photo and a file from the composer.
 - [ ] Several hubs: pair a second one and switch between them.
-- [ ] Revoke this phone in Settings → Devices on the computer: the app asks
+- [ ] Revoke this phone in Settings → Machines on the computer: the app asks
       for a new invitation.
 - [ ] Dark and light appearance.

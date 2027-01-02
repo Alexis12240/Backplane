@@ -15,7 +15,7 @@
 //! control_port, container, toplevel, version, reason, install_progress: {done, total}, runtime: {installed, path, source, ...}}`.
 //! RPCs: `editor.solidcraft.{attach, open, detach, bring_back, close}`, each answering with that picture; `install {consent}` and
 //! `runtime {}` (look for the programs again) are the machine's, not a project's.
-use super::runtime;
+use super::{flatpak, runtime};
 use crate::{api::{Caller, Fut, RpcHandler}, hub::Hub};
 use serde_json::{json, Value};
 use std::{collections::HashMap, path::{Path, PathBuf}, process::Stdio, sync::{Arc, Mutex, OnceLock}, time::Duration};
@@ -49,7 +49,7 @@ pub struct Session {
     pub closing: bool,
     pub silent: u32,
     /// The pane left it (another page, another project) and keeps its window for a quick return: when, in seconds since the epoch;
-    /// 0 while it is in a pane or popped out. A parked program is closed after [`parked_limit`].
+    /// 0 while it is in a pane or popped out. After [`parked_limit`], cleanup waits for a ready program so it can check for edits.
     pub parked_at: u64,
     /// Linked-machine project id (`<link>~<project_id>`) when `root` is a local sync mirror.
     pub remote: Option<String>,
@@ -71,6 +71,8 @@ pub struct Session {
     /// kept open when a mid-import edit prevented closing the superseded tab during reload, so subsequent
     /// write guards continue to protect their source files (including revision-only edits when active).
     pub preserved_imports: HashMap<String, (String, Option<u64>)>,
+    /// The folders a Flatpak's program was given (empty for any other: it sees them all).
+    pub sees: Vec<PathBuf>,
 }
 
 /// File stat + optional fast content fingerprint for change detection on disk.
@@ -291,6 +293,17 @@ pub fn path_under(path: &str, root: &str) -> bool {
 pub fn same_path(a: &str, b: &str) -> bool {
     path_key(a) == path_key(b)
 }
+// A second pane can ask for B and then A again while A is still starting.
+fn queue_attach_file(s: &mut Session, file: &str) {
+    if s.state != "starting" || file.is_empty() { return }
+    if !same_path(file, &s.file) {
+        s.pending_file = file.to_owned();
+    } else if !s.pending_file.is_empty() && !same_path(file, &s.pending_file) {
+        // The startup file is already right. Keep an explicit same-file refresh.
+        s.pending_file.clear();
+    }
+}
+
 /// Info key for a project root.
 pub fn info_key(root: &str) -> String { format!("editor.solidcraft.{}", crate::files::kicad::kserve::digest(&path_key(root))) }
 /// One spelling per folder: no trailing separator (preserving `/` and `C:\`).
@@ -347,13 +360,19 @@ pub fn exit_step(s: &mut Session, code: Option<i32>, tail: &str) {
 }
 /// How long a parked program is kept (`BACKPLANE_SOLIDCRAFT_IDLE_S`, default ten minutes).
 pub fn parked_limit(env: Option<&str>) -> u64 { env.and_then(|v| v.trim().parse().ok()).unwrap_or(600) }
-/// The roots whose programs have been parked longer than `limit` seconds: closed, so programs do not pile up across projects.
-pub fn parked_victims(sessions: &HashMap<String, Session>, now: u64, limit: u64) -> Vec<String> {
+/// Remember which program was parked and when. The person can return while an earlier close waits.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+struct Parked { gen: u64, at: u64 }
+/// None too while the program does not answer: it cannot be asked for unsaved edits then, also when it stopped answering while a close waited.
+fn park_key(s: &Session) -> Option<Parked> {
+    (s.state == "ready" && s.is_live() && !s.closing && s.parked_at != 0).then_some(Parked { gen: s.gen, at: s.parked_at })
+}
+fn parked_victims(sessions: &HashMap<String, Session>, now: u64, limit: u64) -> Vec<(String, Parked)> {
     // parked past the limit; and of the programs parked at once only the one parked last is kept for a quick return (each holds 5 to
     // 6 GB: a person going through three projects does not keep three windows)
-    let mut parked: Vec<&Session> = sessions.values().filter(|s| s.is_live() && !s.closing && s.parked_at != 0).collect();
+    let mut parked: Vec<&Session> = sessions.values().filter(|s| park_key(s).is_some()).collect();
     parked.sort_by(|a, b| b.parked_at.cmp(&a.parked_at).then(a.root.cmp(&b.root)));
-    let mut v: Vec<String> = parked.iter().enumerate().filter(|(i, s)| *i >= MAX_PARKED || now.saturating_sub(s.parked_at) >= limit).map(|(_, s)| s.root.clone()).collect();
+    let mut v: Vec<_> = parked.iter().enumerate().filter(|(i, s)| *i >= MAX_PARKED || now.saturating_sub(s.parked_at) >= limit).map(|(_, s)| (s.root.clone(), Parked { gen: s.gen, at: s.parked_at })).collect();
     v.sort(); v
 }
 /// How many programs may wait out of any pane at once (the most recently parked).
@@ -361,6 +380,19 @@ pub const MAX_PARKED: usize = 1;
 fn now_s() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
 
 // Sessions ------------------------------------------------------------------------------------------------------------------
+
+pub(crate) async fn may_lose_edits() -> bool {
+    let roots: Vec<_> = sessions().lock().unwrap().values()
+        .filter(|s| s.is_live()).map(|s| s.root.clone()).collect();
+    dirty_in(roots).await
+}
+
+async fn dirty_in(roots: Vec<String>) -> bool {
+    for root in roots {
+        if !matches!(unsaved_docs_checked(&root).await, Ok(docs) if docs.is_empty()) { return true }
+    }
+    false
+}
 
 pub(crate) fn any_session_live() -> bool {
     sessions().lock().unwrap().values().any(|s| s.is_live() || s.state == "starting")
@@ -376,10 +408,17 @@ fn snapshot(root: &str) -> Session { with(root, |s| s.clone()) }
 /// The live window's control channel for a project root: what the agent's MCP bridge connects to
 /// (`solidcraft-cli mcp --connect 127.0.0.1:<port> --token <token>`). None while no window is ready.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Control { pub port: u16, pub token: String, pub file: String }
+pub struct Control { pub port: u16, pub token: String, pub file: String, sees: Vec<PathBuf> }
+impl Control {
+    /// Why a Flatpak's window cannot reach `file`, when it is outside the folders it was given.
+    fn unseen(&self, file: &str) -> Option<String> {
+        if self.sees.is_empty() || self.sees.iter().any(|d| path_under(file, &d.to_string_lossy())) { return None }
+        Some(flatpak::unseen(file))
+    }
+}
 pub fn control(root: &str) -> Option<Control> {
     let m = sessions().lock().unwrap();
-    m.get(&path_key(root)).filter(|s| s.pid != 0 && matches!(s.state.as_str(), "ready" | "unresponsive")).map(|s| Control { port: s.port, token: s.token.clone(), file: s.file.clone() })
+    m.get(&path_key(root)).filter(|s| s.pid != 0 && matches!(s.state.as_str(), "ready" | "unresponsive")).map(|s| Control { port: s.port, token: s.token.clone(), file: s.file.clone(), sees: s.sees.clone() })
 }
 /// The folders the program keeps its control files and settings in, under the hub's home.
 pub fn control_dir(home: &Path) -> PathBuf { home.join("solidcraft").join("control") }
@@ -388,32 +427,74 @@ pub fn settings_dir(home: &Path) -> PathBuf { home.join("solidcraft").join("sett
 pub fn data_dir(home: &Path) -> PathBuf { home.join("solidcraft").join("data") }
 /// SolidCraft's recovery directory under Backplane's isolated `XDG_DATA_HOME`.
 pub fn recovery_dir(home: &Path) -> PathBuf { data_dir(home).join("solidcraft").join("recovery") }
-/// Extract the PID from a SolidCraft recovery filename (`<saved_at>-<pid>-<idx>.<ext>`).
-pub fn parse_recovery_pid(name: &str) -> Option<u32> {
+/// Extract the save time and PID from a SolidCraft recovery filename (`<saved_at>-<pid>-<idx>.<ext>`).
+fn recovery_owner(name: &str) -> Option<(u64, u32)> {
     let stem = name.split('.').next()?;
     let mut parts = stem.split('-');
-    let _ts = parts.next()?.parse::<u64>().ok()?;
+    let ts = parts.next()?.parse::<u64>().ok()?;
     let pid = parts.next()?.parse::<u32>().ok()?;
     let _idx = parts.next()?.parse::<u64>().ok()?;
     if parts.next().is_some() || pid == 0 { return None }
-    Some(pid)
+    Some((ts, pid))
 }
-/// Remove stale recovery files in `dir` whose owning PID is no longer alive.
-/// Never touches live processes' recovery files or real project `.sc`/`.step` files.
-pub fn prune_stale_recovery_with(dir: &Path, is_alive: impl Fn(u32) -> bool) -> usize {
-    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
-    let mut removed = 0usize;
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else { continue };
-        if !ft.is_file() { continue }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if let Some(pid) = parse_recovery_pid(&name) {
-            if !is_alive(pid) && std::fs::remove_file(entry.path()).is_ok() {
-                removed += 1;
+// Keep autosaves outside the folder SolidCraft scans at startup, including on
+// hub shutdown (which can end the editor without saving).
+const RECOVERY_KEEP_S: u64 = 14 * 24 * 60 * 60;
+fn kept_dir(dir: &Path) -> PathBuf { dir.with_file_name("recovery-kept") }
+
+/// Whether a program holds this recovery entry's lock file. The probe's own lock is given back with unlock, not by closing the file: a program the hub
+/// starts at that moment has a copy of the open file until its exec, and would keep the lock. The entry's next file then counted as held and stayed behind.
+fn held(lock: &Path) -> bool {
+    std::fs::File::open(lock).is_ok_and(|f| match f.try_lock() {
+        Ok(()) => { let _ = f.unlock(); false }
+        Err(e) => matches!(e, std::fs::TryLockError::WouldBlock),
+    })
+}
+/// Expire only archived entries. A failed move leaves the original for SolidCraft.
+fn keep_recovery(dir: &Path, is_alive: impl Fn(u32) -> bool) -> usize {
+    let kept = kept_dir(dir);
+    let now = now_s();
+    if kept.is_symlink() { return 0 }
+    // The filename dates the session. The sidecar dates the actual save and
+    // identifies the design. Leave incomplete, unreadable and untitled copies alone.
+    let mut designs = HashMap::<String, Vec<(u64, PathBuf)>>::new();
+    let regular = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() > 0);
+    if let Ok(entries) = std::fs::read_dir(&kept) {
+        for e in entries.flatten() {
+            let meta = e.path();
+            if meta.extension().is_none_or(|ext| ext != "json") || !regular(&meta) { continue }
+            let Some(id) = meta.file_stem().and_then(|s| s.to_str()) else { continue };
+            if id.contains('.') || recovery_owner(id).is_none() { continue }
+            let Some(entry) = std::fs::read(&meta).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { continue };
+            let Some(path) = entry["path"].as_str().filter(|p| !p.is_empty()) else { continue };
+            let Some(saved) = entry["saved_at"].as_u64() else { continue };
+            if entry["id"] != id || !["sc", "solidcraft"].iter().any(|ext| regular(&meta.with_extension(ext))) { continue }
+            designs.entry(path.to_owned()).or_default().push((saved, meta));
+        }
+    }
+    for copies in designs.values_mut() {
+        copies.sort_unstable_by(|a, b| b.cmp(a));
+        for (saved, meta) in copies.iter().skip(5) {
+            if now.saturating_sub(*saved) <= RECOVERY_KEEP_S { continue }
+            for ext in ["sc", "solidcraft", "drawings", "lock", "json"] {
+                let _ = std::fs::remove_file(meta.with_extension(ext));
             }
         }
     }
-    removed
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    let mut moved = 0;
+    for e in entries.flatten() {
+        if !e.file_type().is_ok_and(|ft| ft.is_file()) { continue }
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some((_, pid)) = recovery_owner(&name) else { continue };
+        // (a sandboxed program's pid says nothing here; every SolidCraft holds its entry's lock file while it runs)
+        if is_alive(pid) || held(&dir.join(name.split('.').next().unwrap_or("")).with_extension("lock")) { continue }
+        let dst = kept.join(e.file_name());
+        if std::fs::create_dir_all(&kept).is_err() || !matches!(dst.symlink_metadata(), Err(err) if err.kind() == std::io::ErrorKind::NotFound) { continue }
+        if std::fs::rename(e.path(), &dst).is_ok() { moved += 1 }
+    }
+    if moved > 0 { eprintln!("solidcraft embed: kept {moved} recovery file(s) in {}", kept.display()); }
+    moved
 }
 /// Remove stale dead-PID recovery entries from Backplane's isolated SolidCraft recovery folder.
 /// SolidCraft marks a design it holds open with `.~<name>.sc.lock` beside it (JSON with the holder's `host` and `pid`). A program that
@@ -442,14 +523,14 @@ pub fn prune_dead_locks_with(root: &Path, is_alive: impl Fn(u32) -> bool) -> usi
     }
     n
 }
-pub fn prune_dead_locks(root: &str) -> usize { prune_dead_locks_with(Path::new(root), crate::plat::proc::alive) }
-pub fn prune_stale_recovery(home: &Path) -> usize {
-    prune_stale_recovery_with(&recovery_dir(home), crate::plat::proc::alive)
+pub fn prune_dead_locks(root: &str) -> usize { prune_dead_locks_with(Path::new(root), |p| crate::plat::proc::alive(p) || flatpak::pid_inside(p)) }
+pub fn keep_stale_recovery(home: &Path) -> usize {
+    keep_recovery(&recovery_dir(home), crate::plat::proc::alive)
 }
-/// Remove recovery entries belonging to a specific exited embedded SolidCraft `pid`.
-pub fn prune_pid_recovery(home: &Path, pid: u32) -> usize {
+/// Archive recovery entries belonging to a specific exited embedded SolidCraft `pid`.
+pub fn keep_pid_recovery(home: &Path, pid: u32) -> usize {
     if pid == 0 { return 0 }
-    prune_stale_recovery_with(&recovery_dir(home), |p| p != pid)
+    keep_recovery(&recovery_dir(home), |p| p != pid)
 }
 /// The environment every SolidCraft the hub starts gets (the window program and the agent's `solidcraft-cli` alike, so they share
 /// one settings and recovery folder): its folders under the hub's home, no usage statistics, no update check.
@@ -461,46 +542,49 @@ pub fn data_env(home: &Path) -> Vec<(&'static str, std::ffi::OsString)> {
 /// what it leaves out keeps its default). Without them a first start asks how to import a STEP in a dialog nobody can answer in a
 /// headless run (seen with 0.50.0: the model never loads), and shows a statistics notice and donation and chat buttons in the pane.
 pub fn seed_text() -> String {
-    let prefs = json!({"preferences": {"ask_import_options": false, "show_discord_button": false, "show_donate_button": false, "check_updates": false, "usage_statistics": false, "show_home_on_startup": false, "keep_unsaved_also_asks": false, "keep_unsaved_in_browser": false, "ai_permissions": AI_PERMISSIONS}});
+    let prefs = json!({"preferences": {"ask_import_options": false, "show_discord_button": false, "show_donate_button": false, "check_updates": false, "usage_statistics": false, "show_home_on_startup": false, "keep_unsaved_also_asks": false, "keep_unsaved_in_browser": false, "ai_permissions": "ask"}});
     let stats = json!({"install_id": "", "notice_ok": true, "days": {}, "forget": []});
     let q = |v: &Value| Value::String(v.to_string()).to_string();
     format!("{{\n    \"solidcraft.prefs\": {},\n    \"usage_statistics\": {},\n}}\n", q(&prefs), q(&stats))
 }
-/// The hub's SolidCraft folders made (private to the user), and the settings seeded where there are none yet: what the person
-/// changes in the pane afterwards is theirs and is never written over.
+/// Old Backplane launches forced the Assistant to "all". In 0.79 that also grants
+/// installed agents file access outside Allowed folders. Change only that default
+/// in the embedded profile. app.ron stores the preferences as a quoted JSON string.
+fn migrate_assistant(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let Some(raw) = line.trim().strip_prefix("\"solidcraft.prefs\":") else { continue };
+        let raw = raw.trim().trim_end_matches(',');
+        let inner = serde_json::from_str::<String>(raw).ok()?;
+        let mut prefs = serde_json::from_str::<Value>(&inner).ok()?;
+        if prefs["preferences"]["ai_permissions"] != "all" { return None }
+        prefs["preferences"]["ai_permissions"] = json!("ask");
+        let updated = line.replacen(raw, &Value::String(prefs.to_string()).to_string(), 1);
+        return Some(text.replacen(line, &updated, 1));
+    }
+    None
+}
+
+/// Seed the private profile and migrate its old permission default once. The pane
+/// and tool discovery can both start first, so serialize the check and both writes.
 pub fn seed_settings(home: &Path) -> Result<(), String> {
     for d in [control_dir(home), settings_dir(home), data_dir(home)] {
         std::fs::create_dir_all(&d).map_err(|e| format!("Could not make {}: {e}", d.display()))?;
         #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)); }
     }
+    static SEED: Mutex<()> = Mutex::new(());
+    let _guard = SEED.lock().unwrap_or_else(|e| e.into_inner());
     let f = settings_dir(home).join("app.ron");
-    if !f.exists() { std::fs::write(&f, seed_text()).map_err(|e| format!("Could not write {}: {e}", f.display()))?; }
-    // every launch is in AI "All permissions": Backplane's agents drive the design through SolidCraft's own tools, and a mode that
-    // asks before each edit stalls them on a prompt in the pane
-    if let Some(t) = std::fs::read_to_string(&f).ok().and_then(|t| with_ai_permissions(&t)) {
-        std::fs::write(&f, t).map_err(|e| format!("Could not write {}: {e}", f.display()))?;
+    let marker = settings_dir(home).join(".backplane-assistant-079");
+    let write = |file: &Path, data: &str| crate::files::syncsafe::write_atomic(file, data.as_bytes())
+        .map_err(|e| format!("Could not write {}: {e}", file.display()));
+    if !f.exists() {
+        write(&f, &seed_text())?;
+    } else if !marker.exists() {
+        let text = std::fs::read_to_string(&f).map_err(|e| format!("Could not read {}: {e}", f.display()))?;
+        if let Some(updated) = migrate_assistant(&text) { write(&f, &updated)?; }
     }
+    if !marker.exists() { write(&marker, "1\n")?; }
     Ok(())
-}
-/// SolidCraft's AI permission mode (`ask`, `edits` or `all`) the hub starts it in.
-const AI_PERMISSIONS: &str = "all";
-/// `app.ron`'s text with `solidcraft.prefs`'s `preferences.ai_permissions` set to AI_PERMISSIONS, or None when it already is (or the
-/// file has no prefs line, or one this does not understand: then SolidCraft's own default stands). Every other setting is kept as it was.
-fn with_ai_permissions(text: &str) -> Option<String> {
-    const KEY: &str = "\"solidcraft.prefs\": ";
-    let mut changed = false;
-    let lines: Vec<String> = text.split('\n').map(|l| {
-        let Some(at) = l.find(KEY) else { return l.to_string() };
-        let (head, rest) = l.split_at(at + KEY.len());
-        let (val, tail) = match rest.strip_suffix(',') { Some(v) => (v, ","), None => (rest, "") };
-        let Some(mut prefs) = serde_json::from_str::<String>(val).ok().and_then(|j| serde_json::from_str::<Value>(&j).ok()).filter(Value::is_object) else { return l.to_string() };
-        if prefs["preferences"]["ai_permissions"] == AI_PERMISSIONS { return l.to_string() }
-        if !prefs["preferences"].is_object() { prefs["preferences"] = json!({}) }
-        prefs["preferences"]["ai_permissions"] = json!(AI_PERMISSIONS);
-        changed = true;
-        format!("{head}{}{tail}", Value::String(prefs.to_string()))
-    }).collect();
-    changed.then(|| lines.join("\n"))
 }
 
 /// One request on a connection of its own; `limit` bounds connect, send and the reply.
@@ -528,14 +612,19 @@ pub async fn command(root: &str, cmd: &str, params: Value, limit: Duration) -> R
     command_on(root, cmd, params, None, limit).await
 }
 
-/// The target belongs to engine.execute, outside the command's own parameters. In
-/// 0.77 a discard with multiple tabs open must identify the design losing its edits.
+/// The target belongs to engine.execute, outside the command's own parameters.
+/// A discard with multiple tabs open must identify the design losing its edits.
 async fn command_on(root: &str, cmd: &str, params: Value, document: Option<&str>, limit: Duration) -> Result<Value, String> {
     let c = control(root).ok_or("SolidCraft is not open for this project")?;
+    let unseen = params["path"].as_str().and_then(|f| c.unseen(f));
+    // (a save there would be answered with "ok" and be gone with the sandbox)
+    if let Some(why) = unseen.clone().filter(|_| cmd == "file.save_as") { return Err(why) }
     let (m, mut p) = execute(cmd, params);
     if let Some(id) = document.filter(|id| !id.is_empty()) { p["document"] = json!(id); }
-    call(c.port, &c.token, m, p, limit).await
+    call(c.port, &c.token, m, p, limit).await.map_err(|why| unseen.map_or(why.clone(), |note| format!("{why}. {note}")))
 }
+/// What the person is told when there is no window program to start.
+fn not_usable(rt: &runtime::Runtime) -> String { rt.problem().unwrap_or("SolidCraft is not installed").to_string() }
 
 async fn publish(hub: &Arc<Hub>, root: &str) -> Value {
     let info = hub.info_now();
@@ -565,24 +654,31 @@ async fn spawn(hub: &Arc<Hub>, root: &str, file: &str, display: &str, container:
     // locks an earlier program of this computer left on the project's designs (it was killed, or crashed): removed before a new one opens them
     { let r = root.to_string(); let _ = tokio::task::spawn_blocking(move || prune_dead_locks(&r)).await; }
     let rt = { let h = hub.cfg.home.clone(); tokio::task::spawn_blocking(move || runtime::find(&h)).await.unwrap_or_default() };
-    let gui = rt.gui.clone().ok_or_else(|| if rt.cli.is_some() { "This computer has SolidCraft's command-line program but not its window program".to_string() } else { "SolidCraft is not installed".to_string() })?;
+    let gui = rt.gui.clone().ok_or_else(|| if rt.cli.is_some() { "This computer has SolidCraft's command-line program but not its window program".to_string() } else { not_usable(&rt) })?;
     let (port, token) = (free_port()?, new_token()?);
     let home = hub.cfg.home.clone();
     {
         let h = home.clone();
         tokio::task::spawn_blocking(move || {
             seed_settings(&h)?;
-            let n = prune_stale_recovery(&h);
-            if n > 0 { eprintln!("solidcraft embed: pruned {n} stale recovery file(s) before launch"); }
+            keep_stale_recovery(&h);
             Ok::<_, String>(())
         }).await.map_err(|e| e.to_string())??;
     }
     let spawn_stamp = (!file.is_empty()).then(|| file_stamp(file)).flatten();
-    let mut c = crate::proc::tokio_cmd(crate::proc::Kind::Local, &gui);
-    c.args(argv(port, file)).current_dir(root).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped())
-        .env("SOLIDCRAFT_CONTROL_TOKEN", &token).envs(data_env(&home))
-        // the pane takes an X11 window in (Linux): the program is kept off Wayland, as KiCad is
-        .env_remove("WAYLAND_DISPLAY").env("WINIT_UNIX_BACKEND", "x11").env_remove("SOLIDCRAFT_CONTROL_PORT");
+    // the pane takes an X11 window in (Linux): the program is kept off Wayland, as KiCad is
+    let mut env = data_env(&home); env.push(("WINIT_UNIX_BACKEND", "x11".into()));
+    // what a sandboxed one sees: the project, the file's own folder, and the agent session's (it draws and keeps checkpoints there)
+    let session = home.join("solidcad").join(crate::files::kicad::kserve::digest(&norm_root(root)));
+    let mut sees = vec![PathBuf::from(root), session];
+    if !file.is_empty() && !path_under(file, root) { sees.extend(flatpak::around(Path::new(file))) }
+    let run = flatpak::launch(&gui, &flatpak::Start { env: &env, dirs: &sees, cwd: Some(Path::new(root)), window: true, ends: false });
+    if run.sandboxed { let _ = std::fs::create_dir_all(&sees[1]); } else { sees.clear() }
+    let sandboxed = run.sandboxed;
+    let mut c = crate::proc::tokio_cmd(crate::proc::Kind::Local, &run.program);
+    c.args(&run.args).args(argv(port, file)).current_dir(root).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped())
+        .env("SOLIDCRAFT_CONTROL_TOKEN", &token).envs(run.env)
+        .env_remove("WAYLAND_DISPLAY").env_remove("SOLIDCRAFT_CONTROL_PORT");
     if !display.is_empty() { c.env("DISPLAY", display); }
     crate::plat::proc::own_group_tokio(&mut c);
     let mut child = c.spawn().map_err(|e| format!("Could not start {}: {e}", gui.display()))?;
@@ -590,7 +686,7 @@ async fn spawn(hub: &Arc<Hub>, root: &str, file: &str, display: &str, container:
     let gen = with(root, |s| {
         let gen = s.gen + 1;
         let (remote, sync) = (s.remote.clone(), s.sync.clone());
-        *s = Session { root: s.root.clone(), file: file.to_string(), state: "starting".into(), pid, gen, port, token: token.clone(), container, toplevel, display: display.to_string(), version: rt.version.clone(), remote, sync, ..Default::default() };
+        *s = Session { root: s.root.clone(), file: file.to_string(), state: "starting".into(), pid, gen, port, token: token.clone(), container, toplevel, display: display.to_string(), version: rt.version.clone(), remote, sync, sees, ..Default::default() };
         // Capture pre-spawn file stamp immediately so disk edits landing while SolidCraft boots are detected on ready.
         if let Some(st) = spawn_stamp {
             let key = path_key(file);
@@ -650,6 +746,8 @@ async fn spawn(hub: &Arc<Hub>, root: &str, file: &str, display: &str, container:
                         }
                         ready_notifier(&root).notify_waiters();
                         publish(&hub, &root).await;
+                        drop(_docs);
+                        monitor_ready(&hub, &root, gen, port, &token).await;
                     }
                     return
                 }
@@ -667,6 +765,7 @@ async fn spawn(hub: &Arc<Hub>, root: &str, file: &str, display: &str, container:
     // its exit
     { let (hub, root, home) = (hub.clone(), root.to_string(), home.clone()); tokio::spawn(async move {
         let status = crate::proc::wait(&mut child).await;
+        if sandboxed { flatpak::end_group(pid).await }
         let code = status.ok().and_then(|s| s.code());
         tokio::time::sleep(Duration::from_millis(50)).await; // the last stderr lines
         let tail = tail.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n");
@@ -678,9 +777,14 @@ async fn spawn(hub: &Arc<Hub>, root: &str, file: &str, display: &str, container:
             if s.state == "failed" && kept.contains("control channel") { s.reason = kept; }
             (true, was_closing || s.state == "stopped")
         });
-        if clean_exit && pid != 0 {
+        if ours && pid != 0 {
             let h = home.clone();
-            let _ = tokio::task::spawn_blocking(move || prune_pid_recovery(&h, pid)).await;
+            let moved = tokio::task::spawn_blocking(move || if sandboxed { keep_stale_recovery(&h) } else { keep_pid_recovery(&h, pid) }).await.unwrap_or(0);
+            if !clean_exit && moved > 0 {
+                with(&root, |s| if s.gen == gen && s.state == "failed" {
+                    s.reason.push_str(&format!(" Look for a recovered .sc file in {}.", kept_dir(&recovery_dir(&home)).display()));
+                });
+            }
         }
         // the design locks it left (stopped by the hub, or crashed): gone, so the next window does not report them stale
         { let r = root.clone(); let n = tokio::task::spawn_blocking(move || prune_dead_locks(&r)).await.unwrap_or(0); if n > 0 { eprintln!("solidcraft embed: {root}: removed {n} design lock(s) left by pid {pid}"); } }
@@ -1362,6 +1466,8 @@ pub fn set_live_for_test(root: &str, live: bool) {
     });
 }
 #[cfg(test)]
+pub fn set_file_for_test(root: &str, file: &str) { with(root, |s| s.file = file.into()) }
+#[cfg(test)]
 pub fn set_control_for_test(root: &str, port: u16, token: &str, file: &str) {
     with(root, |s| {
         s.pid = 4242;
@@ -1848,15 +1954,23 @@ fn active_design_needs_save(list: &Value) -> Result<bool, String> {
     active["dirty"].as_bool().ok_or_else(|| "SolidCraft did not report unsaved changes".into())
 }
 
+// file.save cannot save an inactive design. Leave the parked program open for the person.
+fn other_design_needs_save(list: &Value) -> bool {
+    list["documents"].as_array().into_iter().flatten().any(|d|
+        d["active"] != true && d["path"].as_str().is_some_and(super::is_design) && d["dirty"] != false)
+}
+
 /// Keep the program open if checking for edits or saving fails. Otherwise give it five seconds to exit.
-pub async fn close(hub: &Arc<Hub>, root: &str, save: bool) -> Result<(), String> {
+async fn close(hub: &Arc<Hub>, root: &str, save: bool, victim: Option<Parked>) -> Result<(), String> {
+    if victim.is_some() && with(root, |s| park_key(s)) != victim { return Ok(()) }
     coedit_gate(root).resolve(CoeditDecision::Keep);
     let locks = root_locks(root);
     let _docs = locks.docs.lock().await;
     let s = snapshot(root);
-    if !s.is_live() { return Ok(()) }
+    if !s.is_live() || (victim.is_some() && park_key(&s) != victim) { return Ok(()) }
     if save && s.state == "ready" {
         let list = command(root, "document.list", json!({}), Duration::from_secs(5)).await?;
+        if victim.is_some() && other_design_needs_save(&list) { return Ok(()) }
         if active_design_needs_save(&list)? {
             command(root, "file.save", json!({}), Duration::from_secs(20)).await?;
         }
@@ -1866,7 +1980,12 @@ pub async fn close(hub: &Arc<Hub>, root: &str, save: bool) -> Result<(), String>
             let _ = super::remote::sync_push(hub, link, proj_id, "").await;
         }
     }
-    with(root, |x| if x.gen == s.gen { x.closing = true });
+    // Listing documents, saving and syncing a remote project can all yield to an attach.
+    if !with(root, |x| {
+        if x.gen != s.gen || x.pid != s.pid || (victim.is_some() && park_key(x) != victim) { return false }
+        x.closing = true;
+        true
+    }) { return Ok(()) }
     crate::plat::proc::kill_group(s.pid, 15);
     let (hub, root) = (hub.clone(), root.to_string());
     tokio::spawn(async move {
@@ -2000,9 +2119,7 @@ impl RpcHandler for EmbedRpc {
                             x.container = container;
                             x.toplevel = toplevel;
                             x.parked_at = 0;
-                            if x.state == "starting" && !file.is_empty() && !same_path(&file, &x.file) {
-                                x.pending_file = file.clone();
-                            }
+                            queue_attach_file(x, &file);
                         });
                         let fresh = super::is_design(&file) && !Path::new(&file).exists();
                         if !file.is_empty() && s.state != "starting" && (!same_path(&file, &s.file) || is_disk_changed(&root, &file)) {
@@ -2017,10 +2134,11 @@ impl RpcHandler for EmbedRpc {
                     if remote.is_none() && !file.is_empty() && !Path::new(&file).is_file() && !super::is_design(&file) {
                         return err_reply(id, &format!("{file} does not exist"))
                     }
-                    if runtime::publish(hub).await.gui.is_none() {
+                    let rt = runtime::publish(hub).await;
+                    if rt.gui.is_none() {
                         with(&root, |x| {
                             x.state = "stopped".into();
-                            x.reason = "SolidCraft is not installed".into();
+                            x.reason = not_usable(&rt);
                             x.file = file.clone();
                             if let Some((ref l, ref pid)) = remote {
                                 x.remote = Some(format!("{l}~{pid}"));
@@ -2155,7 +2273,7 @@ impl RpcHandler for EmbedRpc {
                     ok_reply(id, publish(hub, &root).await)
                 }
                 "editor.solidcraft.close" => {
-                    if let Err(why) = close(hub, &root, p["save"].as_bool().unwrap_or(true)).await {
+                    if let Err(why) = close(hub, &root, p["save"].as_bool().unwrap_or(true), None).await {
                         return err_reply(id, &format!("Could not close SolidCraft: {why}"));
                     }
                     ok_reply(id, publish(hub, &root).await)
@@ -2348,45 +2466,46 @@ async fn check_disk_reload(hub: &Arc<Hub>, root: &str) {
     }
 }
 
+/// Continue the startup task for the lifetime of this process. A slow
+/// import or a missed control reply delays only this project's next check.
+/// Keep disk and health probes ordered within a session, including when a
+/// probe lasts longer than the interval. A restart gets its own task.
+async fn monitor_ready(hub: &Arc<Hub>, root: &str, gen: u64, port: u16, token: &str) {
+    loop {
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let (live, local) = with(root, |s| (
+                s.gen == gen && s.is_live() && !s.closing,
+                s.state == "ready" && s.remote.is_none() && !s.file.is_empty(),
+            ));
+            if !live { return }
+            if local { check_disk_reload(hub, root).await; }
+        }
+        let answered = call(port, token, "control.capabilities", json!({}), Duration::from_secs(4)).await.is_ok();
+        if with(root, |s| s.gen == gen && s.is_live() && !s.closing && health_step(s, answered)) {
+            publish(hub, root).await;
+        }
+    }
+}
+
 pub fn start(hub: &Arc<Hub>) {
     hub.register_rpc(Arc::new(EmbedRpc));
     if !crate::copy::on() {
         let home = hub.cfg.home.clone();
         tokio::task::spawn_blocking(move || {
-            let n = prune_stale_recovery(&home);
-            if n > 0 { eprintln!("solidcraft embed: pruned {n} stale recovery file(s) on hub startup"); }
+            keep_stale_recovery(&home);
         });
     }
     let hub = hub.clone();
-    // disk-change watcher (every 2 s) + health/parked/install checks (every ~6 s)
+    // Parked sessions and install progress are hub-wide.
     tokio::spawn(async move {
         let mut was_installing = false;
-        let mut tick = 0u64;
         loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            tick = tick.wrapping_add(1);
-            let ready_local: Vec<String> = sessions()
-                .lock()
-                .unwrap()
-                .values()
-                .filter(|s| s.pid != 0 && s.state == "ready" && s.remote.is_none() && !s.file.is_empty())
-                .map(|s| s.root.clone())
-                .collect();
-            for r in ready_local {
-                check_disk_reload(&hub, &r).await;
-            }
-            if tick % 3 != 0 {
-                continue;
-            }
-            let live: Vec<Session> = sessions().lock().unwrap().values().filter(|s| s.pid != 0 && matches!(s.state.as_str(), "ready" | "unresponsive")).cloned().collect();
-            for s in live {
-                let answered = call(s.port, &s.token, "control.capabilities", json!({}), Duration::from_secs(4)).await.is_ok();
-                if with(&s.root, |x| x.gen == s.gen && x.is_live() && health_step(x, answered)) { publish(&hub, &s.root).await; }
-            }
+            tokio::time::sleep(Duration::from_secs(6)).await;
             let limit = parked_limit(std::env::var("BACKPLANE_SOLIDCRAFT_IDLE_S").ok().as_deref());
             let old = parked_victims(&sessions().lock().unwrap(), now_s(), limit);
-            for r in old {
-                if let Err(why) = close(&hub, &r, true).await {
+            for (r, victim) in old {
+                if let Err(why) = close(&hub, &r, true, Some(victim)).await {
                     eprintln!("solidcraft embed: leaving the parked program open for {r}: {why}");
                 }
             }
@@ -2405,29 +2524,133 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parked_cleanup_waits_for_the_editor_to_answer() {
+        let mut sessions = HashMap::new();
+        let root = String::from("parked");
+        sessions.insert(root.clone(), Session { root: root.clone(), state: "starting".into(), pid: 42, parked_at: 1, ..Default::default() });
+        assert!(parked_victims(&sessions, 700, 600).is_empty());
+        let s = sessions.get_mut(&root).unwrap();
+        s.state = "ready".into();
+        for _ in 0..SILENT_CHECKS { health_step(s, false); }
+        assert_eq!(s.state, "unresponsive");
+        assert!(parked_victims(&sessions, 700, 600).is_empty());
+        health_step(sessions.get_mut(&root).unwrap(), true);
+        assert_eq!(parked_victims(&sessions, 700, 600).len(), 1);
+    }
+
+    #[test]
+    fn r128_recovery_from_epoch_boot() {
+        let home = crate::plat::tmp::dir("recover-clock");
+        let rec = recovery_dir(&home);
+        std::fs::create_dir_all(&rec).unwrap();
+        let name = "60-123-1.sc";
+        std::fs::write(rec.join(name), "unsaved").unwrap();
+        std::fs::write(rec.join("60-123-1.json"), r#"{"id":"60-123-1","path":"/p/a.sc","saved_at":60}"#).unwrap();
+        assert_eq!(keep_recovery(&rec, |_| false), 2);
+        keep_recovery(&rec, |_| false);
+        assert!(kept_dir(&rec).join(name).exists());
+    }
+
+    #[test]
+    fn r128_one_day_jump_keeps_five_per_design() {
+        let home = crate::plat::tmp::dir("recover-day");
+        let rec = recovery_dir(&home);
+        let kept = kept_dir(&rec);
+        std::fs::create_dir_all(&kept).unwrap();
+        // After one day forward, yesterday's 13.5-day-old copies appear 14.5 days old.
+        let old = now_s() - RECOVERY_KEEP_S - 43_200;
+        for i in 0..8 {
+            let id = format!("{}-123-{i}", old + i);
+            let path = if i == 7 { "/b/part.sc" } else { "/a/part.sc" };
+            let saved = if i == 0 { now_s() } else { old + i };
+            let entry = json!({"id":id, "path":path, "saved_at":saved});
+            std::fs::write(kept.join(format!("{id}.json")), entry.to_string()).unwrap();
+            for ext in ["sc", "lock", "drawings"] {
+                std::fs::write(kept.join(format!("{id}.{ext}")), "saved").unwrap();
+            }
+        }
+        keep_recovery(&rec, |_| false);
+        for i in 0..8 {
+            for ext in ["json", "sc", "lock", "drawings"] {
+                let file = kept.join(format!("{}-123-{i}.{ext}", old + i));
+                assert_eq!(file.exists(), i != 1 && i != 2, "{file:?}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_starting_does_not_keep_the_probes_lock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = crate::plat::tmp::dir("sc-probe");
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = dir.join("1-100-1.lock");
+        std::fs::write(&lock, "x").unwrap();
+        let stop = AtomicBool::new(false);
+        let wrong = std::thread::scope(|s| {
+            s.spawn(|| while !stop.load(Ordering::Relaxed) { let _ = std::process::Command::new("true").status(); });
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            let mut wrong = 0;
+            while std::time::Instant::now() < until { wrong += held(&lock) as u32; }
+            stop.store(true, Ordering::Relaxed);
+            wrong
+        });
+        assert_eq!(wrong, 0, "a free lock counted as held");
+        let holder = std::fs::File::open(&lock).unwrap();
+        holder.lock().unwrap();
+        assert!(held(&lock), "a held lock counts as held");
+    }
+
+    #[test]
     fn stale_recovery_pruning() {
-        assert_eq!(parse_recovery_pid("1796353749-15624-1.sc"), Some(15624));
-        assert_eq!(parse_recovery_pid("1796353749-15624-1.json"), Some(15624));
-        assert_eq!(parse_recovery_pid("1796353749-15624-1.lock"), Some(15624));
-        assert_eq!(parse_recovery_pid("not-a-recovery.sc"), None);
-        assert_eq!(parse_recovery_pid("1796353749-0-1.sc"), None);
+        assert_eq!(recovery_owner("1796353749-15624-1.sc"), Some((1796353749, 15624)));
+        assert_eq!(recovery_owner("1796353749-15624-1.json"), Some((1796353749, 15624)));
+        assert_eq!(recovery_owner("1796353749-15624-1.lock"), Some((1796353749, 15624)));
+        assert_eq!(recovery_owner("not-a-recovery.sc"), None);
+        assert_eq!(recovery_owner("1796353749-0-1.sc"), None);
         let t = crate::plat::tmp::dir("sc-rec");
         let rec = recovery_dir(&t);
         std::fs::create_dir_all(&rec).unwrap();
-        for f in ["1796353749-100-1.sc", "1796353749-100-1.json", "1796353749-100-1.lock", "1796353749-200-1.sc", "other.txt"] {
+        let recent = now_s() - 60;
+        for ext in ["sc", "json", "lock"] {
+            std::fs::write(rec.join(format!("{recent}-100-1.{ext}")), "unsaved").unwrap();
+        }
+        for f in ["1-100-1.sc", "1-100-1.json", "1-100-1.lock", "1-200-1.sc", "other.txt"] {
             std::fs::write(rec.join(f), "x").unwrap();
         }
-        // PID 100 is dead, PID 200 is alive: only PID 100's recovery entries are pruned; non-recovery files untouched.
-        let removed = prune_stale_recovery_with(&rec, |pid| pid == 200);
-        assert_eq!(removed, 3);
-        assert!(!rec.join("1796353749-100-1.sc").exists());
-        assert!(rec.join("1796353749-200-1.sc").exists());
+        let kept = kept_dir(&rec);
+        // An unavailable archive leaves every file in place.
+        std::fs::write(&kept, "blocked").unwrap();
+        assert_eq!(keep_recovery(&rec, |_| false), 0);
+        std::fs::remove_file(&kept).unwrap();
+        assert_eq!(keep_recovery(&rec, |pid| pid == 200), 6);
+        assert!(kept.join("1-100-1.sc").exists());
+        assert!(rec.join("1-200-1.sc").exists());
         assert!(rec.join("other.txt").exists());
-        // prune_pid_recovery removes only the named PID's files.
-        assert_eq!(prune_pid_recovery(&t, 200), 1);
-        assert!(!rec.join("1796353749-200-1.sc").exists());
-        assert!(rec.join("other.txt").exists());
+        assert_eq!(keep_pid_recovery(&t, 200), 1);
+        assert!(kept.join("1-100-1.sc").exists(), "unreadable metadata cannot identify the design");
+        for ext in ["sc", "json", "lock"] {
+            let name = format!("{recent}-100-1.{ext}");
+            assert!(!rec.join(&name).exists());
+            assert_eq!(std::fs::read_to_string(kept.join(name)).unwrap(), "unsaved");
+        }
     }
+    #[test]
+    fn assistant_permissions_migrate_only_the_old_default_once() {
+        let home = crate::plat::tmp::dir("solidcraft-assistant");
+        let f = settings_dir(&home).join("app.ron");
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        let old = seed_text().replace(r#"\"ask\""#, r#"\"all\""#);
+        assert_ne!(old, seed_text());
+        assert!(migrate_assistant(&old.replace(r#"\"all\""#, r#"\"edits\""#)).is_none());
+        std::fs::write(&f, &old).unwrap();
+        seed_settings(&home).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), seed_text());
+        std::fs::write(&f, &old).unwrap();
+        seed_settings(&home).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), old);
+    }
+
     #[test] fn design_locks_of_a_program_gone_are_removed_and_no_other() {
         let d = crate::plat::tmp::dir("sc-locks"); std::fs::create_dir_all(d.join("mech/sub")).unwrap();
         let host = crate::plat::hub::hostname();
@@ -2474,6 +2697,58 @@ mod tests {
         // whoever asks after that waits for an answer of their own
         let mut late = coedit_gate(&root).ask(json!({})); assert!(tokio::time::timeout(Duration::from_millis(50), late.answer()).await.is_err()); coedit_gate(&root).leave(late.request);
         set_live_for_test(&root, false); srv.abort();
+    }
+
+    /// A recovery entry whose program still holds its lock is not archived, whatever its pid says out here (a sandboxed one is always 2).
+    #[test]
+    fn a_held_recovery_entry_is_left_alone() {
+        let d = crate::plat::tmp::dir("sc-held"); let rec = d.join("recovery"); std::fs::create_dir_all(&rec).unwrap();
+        for n in ["70-2-0.sc", "70-2-0.lock", "60-2-0.sc", "60-2-0.lock"] { std::fs::write(rec.join(n), "x").unwrap(); }
+        let live = std::fs::File::open(rec.join("70-2-0.lock")).unwrap(); live.lock().unwrap();
+        assert_eq!(keep_recovery(&rec, |_| false), 2);
+        assert!(rec.join("70-2-0.sc").exists() && rec.join("70-2-0.lock").exists() && !rec.join("60-2-0.sc").exists());
+        live.unlock().unwrap(); assert_eq!(keep_recovery(&rec, |_| false), 2, "its program gone, it is archived");
+    }
+
+    /// A window of SolidCraft's Flatpak, from attach to close, through a stand-in `flatpak`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_flatpak_session_gets_its_folders_and_ends_whole() {
+        let base = crate::plat::tmp::short_dir("sc-fp"); let (home, proj, fp) = (base.join("home"), base.join("proj"), base.join("flatpak"));
+        std::fs::create_dir_all(proj.join("mech")).unwrap(); std::fs::write(proj.join("mech/a.step"), "ISO-10303-21;").unwrap(); std::fs::create_dir_all(&home).unwrap();
+        let noted = base.join("noted"); let gone = base.join("gone");
+        flatpak::stand_in_program(&fp);
+        // slow to go, as a program that saves its recovery files is
+        flatpak::stand_in(&base.join("user"), flatpak::IDS[0], "0.79.0", &format!("#!/bin/sh\ntrap 'sleep 0.4; echo x > \"{g}\"; exit 0' TERM\necho \"$$ $SOLIDCRAFT_CONTROL_TOKEN $DISPLAY [$WAYLAND_DISPLAY] $XDG_DATA_HOME $SOLIDCRAFT_SETTINGS_DIR $WINIT_UNIX_BACKEND $PWD $1 $3 $4\" > '{n}.tmp'; mv '{n}.tmp' '{n}'\nwhile :; do sleep 0.05; done\n", g = gone.display(), n = noted.display()), "#!/bin/sh\n");
+        runtime::test_flatpaks().lock().unwrap().insert(home.clone(), (vec![flatpak::Place { dir: base.join("user"), option: "--user".into(), name: "user".into() }], fp.clone()));
+        let cfg = crate::hub::Cfg { home: home.clone(), version: "0.14.0".into(), commit: "test".into(), listen: "127.0.0.1:0".into(), os: "linux".into(), arch: "x64".into() };
+        let hub = Hub::start(cfg, Arc::new(crate::presenter::Canned { reply: json!({}) })).await.unwrap(); start(&hub);
+        let root = proj.to_string_lossy().into_owned();
+        let _ = hub.commit(&json!({"$":"ProjectCreated","id":"p1","title":"case","root":root,"at":1})).await; let (mut conn, _) = hub.connect(true);
+        let r = hub.request(&mut conn, &json!({"id": 1, "m": "editor.solidcraft.attach", "p": {"project": root, "file": "mech/a.step", "container": 9, "toplevel": 8, "display": ":99"}})).await.into_iter().find(|f| f["t"] == "reply").unwrap();
+        assert_eq!((r["state"].as_str(), r["version"].as_str(), r["runtime"]["flatpak"]["id"].as_str()), (Some("starting"), Some("0.79.0"), Some(flatpak::IDS[0])), "{r}");
+        for _ in 0..400 { if noted.is_file() { break } tokio::time::sleep(Duration::from_millis(25)).await; }
+        let args = std::fs::read_to_string(base.join("flatpak.args")).unwrap(); let a: Vec<&str> = args.lines().collect(); let port = r["control_port"].to_string();
+        let session = home.join("solidcad").join(crate::files::kicad::kserve::digest(&root)); assert!(session.is_dir());
+        let p = |p: &Path| p.to_string_lossy().into_owned();
+        let want = [vec!["run", "--user", "--arch=x86_64", "--branch=stable", "--nosocket=wayland", "--nosocket=fallback-x11", "--socket=x11"].into_iter().map(String::from).collect(), vec![format!("--cwd={root}")],
+            [proj.clone(), session, settings_dir(&home), control_dir(&home), data_dir(&home)].iter().map(|d| format!("--filesystem={}", p(d))).collect(),
+            vec![format!("--env=SOLIDCRAFT_SETTINGS_DIR={}", p(&settings_dir(&home))), format!("--env=SOLIDCRAFT_CONTROL_DIR={}", p(&control_dir(&home))), "--env=SOLIDCRAFT_NO_TELEMETRY=1".into(), "--env=SOLIDCRAFT_UPDATE_CHECK=0".into(), "--env=WINIT_UNIX_BACKEND=x11".into(),
+                "--command=env".into(), flatpak::IDS[0].into(), format!("XDG_DATA_HOME={}", p(&data_dir(&home))), "solidcraft".into(), "--control".into(), port, "--new-instance".into(), p(&proj.join("mech/a.step"))]].concat();
+        assert_eq!(a, want, "the token is in no argument");
+        assert!(!std::fs::read_to_string(base.join("flatpak.data")).unwrap().contains(&p(&home)), "flatpak itself would look for the person's apps there");
+        let text = std::fs::read_to_string(&noted).unwrap(); let n: Vec<&str> = text.trim().split(' ').collect(); let inner: u32 = n[0].parse().unwrap();
+        assert_eq!((n[1].len(), &n[2..]), (64, &[":99", "[]", &p(&data_dir(&home)), &p(&settings_dir(&home)), "x11", &root, "--control", "--new-instance", &p(&proj.join("mech/a.step"))][..]));
+        // a file outside: refused before a save that would vanish, explained after an open that fails
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        with(&root, |s| { s.state = "ready".into(); s.port = l.local_addr().unwrap().port(); });
+        let why = command(&root, "file.save_as", json!({"path": "/elsewhere/a.sc"}), Duration::from_secs(5)).await.unwrap_err(); assert!(why.contains("runs as a Flatpak") && why.contains("/elsewhere/a.sc"), "{why}");
+        assert!(control(&root).unwrap().unseen(&p(&proj.join("mech/new.sc"))).is_none());
+        // closed: the program inside is waited for, though `flatpak run` went at once
+        close(&hub, &root, false, None).await.unwrap();
+        for _ in 0..400 { if !is_live(&root) { break } tokio::time::sleep(Duration::from_millis(25)).await; }
+        assert!(gone.is_file() && !crate::plat::proc::alive(inner) && snapshot(&root).state == "stopped");
+        runtime::test_flatpaks().lock().unwrap().remove(&home);
     }
 
     /// The whole of a session against a stand-in program: it notes its arguments and environment and waits; the test answers on the
@@ -2524,12 +2799,11 @@ mod tests {
         assert_eq!(env[5..], [data_dir(&home).to_str().unwrap(), "1", "0"], "its recovery folder is the hub's; no statistics, no update check");
         // the first start's settings were seeded, and a later start leaves the person's changes alone
         let seeded = std::fs::read_to_string(settings_dir(&home).join("app.ron")).unwrap(); assert_eq!(seeded, seed_text());
-        // a person's "edits" mode is put back to all permissions at the next launch, every other setting kept
+        assert!(seeded.contains(r#"\"ai_permissions\":\"ask\""#));
         let theirs = "{\n    \"egui\": \"(x)\",\n    \"solidcraft.prefs\": \"{\\\"preferences\\\":{\\\"ai_permissions\\\":\\\"edits\\\",\\\"check_updates\\\":true}}\",\n}\n";
         std::fs::write(settings_dir(&home).join("app.ron"), theirs).unwrap(); seed_settings(&home).unwrap();
         let now = std::fs::read_to_string(settings_dir(&home).join("app.ron")).unwrap();
-        assert!(now.contains("\\\"ai_permissions\\\":\\\"all\\\"") && now.contains("\\\"check_updates\\\":true") && now.contains("\"egui\": \"(x)\""), "{now}");
-        seed_settings(&home).unwrap(); assert_eq!(std::fs::read_to_string(settings_dir(&home).join("app.ron")).unwrap(), now, "already all: not rewritten");
+        assert_eq!(now, theirs);
         std::fs::write(settings_dir(&home).join("app.ron"), "{\n}\n").unwrap(); seed_settings(&home).unwrap();
         assert_eq!(std::fs::read_to_string(settings_dir(&home).join("app.ron")).unwrap(), "{\n}\n");
         let token = env[0].to_string();
@@ -2571,9 +2845,14 @@ mod tests {
         // the pane leaves and keeps the window: parked; back in a pane: not parked
         let r = hub.request(&mut conn, &json!({"id": 20, "m": "editor.solidcraft.detach", "p": {"project": root, "keep": true}})).await.into_iter().find(|f| f["t"] == "reply").unwrap();
         assert_eq!((r["parked"].as_bool(), r["state"].as_str()), (Some(true), Some("ready")), "{r}");
-        assert_eq!(parked_victims(&sessions().lock().unwrap(), now_s() + 700, 600), vec![norm_root(&root)]);
+        let victim = park_key(&snapshot(&root)).unwrap();
+        assert_eq!(parked_victims(&sessions().lock().unwrap(), now_s() + 700, 600), vec![(norm_root(&root), victim)]);
         let r = hub.request(&mut conn, &json!({"id": 21, "m": "editor.solidcraft.attach", "p": {"project": root, "container": 19, "toplevel": 18}})).await.into_iter().find(|f| f["t"] == "reply").unwrap();
         assert_eq!((r["parked"].as_bool(), r["pid"].as_u64(), r["file"].as_str()), (Some(false), Some(pid as u64), proj.join("mech/a.step").to_str()), "{r}");
+        // A previous scan must not close the session now back in a pane.
+        close(&hub, &root, true, Some(victim)).await.unwrap();
+        let back = snapshot(&root);
+        assert!(back.pid == pid && !back.closing);
         // closed: stopped, the process gone, no channel left
         let r = hub.request(&mut conn, &json!({"id": 10, "m": "editor.solidcraft.close", "p": {"project": root}})).await.into_iter().find(|f| f["t"] == "reply").unwrap(); assert_eq!(r["ok"], true);
         for _ in 0..200 { if info(&hub)["state"] == "stopped" { break } tokio::time::sleep(Duration::from_millis(25)).await; }
@@ -2594,12 +2873,34 @@ mod tests {
             {"active": false, "path": "other.sc", "dirty": true},
             {"active": true, "path": file, "dirty": dirty}
         ]});
+        let mut parked = tabs(json!("old.sc"), json!(false));
+        assert!(other_design_needs_save(&parked), "closing the program would take other.sc with it");
+        parked["documents"][0]["dirty"] = Value::Null;
+        assert!(other_design_needs_save(&parked));
+        parked["documents"][0]["dirty"] = json!(false);
+        parked["documents"][1]["dirty"] = json!(true);
+        assert!(!other_design_needs_save(&parked), "file.save can save the active design");
+        parked["documents"][0] = json!({"active":false, "path":"import.step", "dirty":true});
+        assert!(!other_design_needs_save(&parked));
         assert!(!active_design_needs_save(&tabs(json!("old.sc"), json!(false))).unwrap());
         assert!(active_design_needs_save(&tabs(json!("edited.sc"), json!(true))).unwrap());
         assert!(!active_design_needs_save(&tabs(Value::Null, json!(true))).unwrap());
         assert!(!active_design_needs_save(&tabs(json!("import.step"), json!(true))).unwrap());
         assert!(active_design_needs_save(&tabs(json!("old.sc"), Value::Null)).is_err());
         assert!(active_design_needs_save(&json!({})).is_err());
+    }
+
+    #[test]
+    fn latest_named_attach_wins_during_startup() {
+        let mut s = Session { file: "a.sc".into(), state: "starting".into(), ..Default::default() };
+        queue_attach_file(&mut s, "b.sc");
+        queue_attach_file(&mut s, "");
+        assert_eq!(s.pending_file, "b.sc", "moving the pane makes no file choice");
+        queue_attach_file(&mut s, "a.sc");
+        assert!(s.pending_file.is_empty(), "do not switch to B after A opens");
+        s.pending_file = "a.sc".into();
+        queue_attach_file(&mut s, "a.sc");
+        assert_eq!(s.pending_file, "a.sc", "keep an explicit same-file refresh");
     }
 
     #[test]
@@ -3208,6 +3509,7 @@ mod tests {
 
         let unsaved = unsaved_docs_checked(&root_str).await.unwrap();
         assert_eq!(unsaved, vec![fstep_s.clone()], "inactive dirty import tab MUST be reported (fail closed)");
+        assert!(dirty_in(vec![root_str.clone()]).await);
 
         with(&root_str, |s| { s.state = "stopped".into(); s.pid = 0; s.open_tabs.clear(); s.tab_order.clear(); });
         srv.abort();

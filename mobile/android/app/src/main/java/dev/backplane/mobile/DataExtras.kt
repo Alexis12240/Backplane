@@ -15,6 +15,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
@@ -22,6 +23,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -134,7 +136,7 @@ fun ThreadMenus(t: DThread, shown: Boolean, close: () -> Unit, deleted: () -> Un
         opened?.let { o -> { DataClient.backToOriginal(t.id) { o(t.forkOf) }; Unit } }), close)
     if (contextOpen) ThreadContextSheet(t.id) { contextOpen = false }
     if (renaming) TextPrompt(Msg.android_thread_rename, t.title, Msg.menu_rename, { renaming = false }) { DataClient.threadAct(t.id, "rename", it) }
-    if (deleting) ActionSheet(Msg.android_thread_delete_ask(t.title), listOf("Delete thread" to { DataClient.threadAct(t.id, "delete"); deleted() }, "Keep it" to {}), { deleting = false })
+    if (deleting) ActionSheet(Msg.android_thread_delete_ask(t.title) + if (DataClient.deleteClosesTerms()) " " + Msg.thread_delete_terms else "", listOf("Delete thread" to { DataClient.threadAct(t.id, "delete"); deleted() }, "Keep it" to {}), { deleting = false })
 }
 
 /** A project's icon as the hub names it (present/badge.rs ICONS, the desktop's icons.json), as a Material glyph; any other name is the folder, so a mark is never blank. */
@@ -283,6 +285,7 @@ fun PickerSheet(thread: String?, choice: DNewThreadChoice, choose: (DNewThreadCh
                     else { val n = choice.set(s.action, c.value); choose(n); load(n) }
                 }
             }
+            val activeProvider = picker?.sections?.firstOrNull { it.action == "provider" }?.choices?.firstOrNull { it.on }?.value ?: ""
             picker?.sections?.forEach { s ->
                 val visibleChoices = if (s.action == "model") ModelFilter.filterChoices(s.choices, query) else s.choices
                 DMono(Tr.t(s.title).uppercase(), dfaint, 11, Modifier.padding(start = 14.dp, top = 14.dp, bottom = 4.dp))
@@ -293,14 +296,20 @@ fun PickerSheet(thread: String?, choice: DNewThreadChoice, choose: (DNewThreadCh
                 }
                 visibleChoices.forEach { c ->
                     val displayLabel = if (s.action == "effort") effortChoiceLabel(c, hasExplicitAuto) else Tr.t(c.label)
+                    // a model's star: the hub's own favorites, the ones the desktop shows and a hold on the composer's model lists
+                    val pv = if (s.action == "model" && c.value.isNotEmpty()) activeProvider else ""
+                    val starred = picker?.favorites?.takeIf { pv.isNotEmpty() }?.any { it.provider == pv && it.model == c.value }
                     Row(Modifier.fillMaxWidth().background(if (c.on) dcs.surfaceContainerHigh else Color.Transparent).clickable(enabled = c.ok) { press(s, c) }.heightIn(min = 44.dp).padding(horizontal = 14.dp, vertical = 6.dp).testTag("pick.${s.action}.${c.value}"), verticalAlignment = Alignment.CenterVertically) {
                         DMono(if (c.on) "✓" else "", dcs.primary, 13, Modifier.width(24.dp))
                         if (s.action == "provider") { ProviderMark(c.value, 16.dp); Spacer(Modifier.width(8.dp)) }
-                        Column {
+                        Column(Modifier.weight(1f)) {
                             Text(streamed(displayLabel), color = if (c.ok) dcs.onSurface else dfaint, fontFamily = BpMono, fontSize = 13.sp)
                             if (!c.ok && c.why.isNotEmpty()) DMono(Tr.t(c.why), dfaint, 11)
                             if (c.ok && c.note.isNotEmpty()) DMono(Tr.t(c.note), dfaint, 11)
                             if (c.cost.isNotEmpty()) DMono(Tr.t(c.cost), dfaint, 11)
+                        }
+                        if (starred != null) IconButton({ scope.launch { try { DataClient.star(pv, c.value, !starred); load(choice) } catch (e: Exception) { err = e.message ?: "" } } }, Modifier.size(44.dp).testTag("star.$pv/${c.value}")) {
+                            Icon(if (starred) Icons.Default.Star else Icons.Default.StarBorder, if (starred) Msg.gpui_picker_favorite_remove else Msg.gpui_picker_favorite_add, tint = if (starred) dcs.primary else dfaint, modifier = Modifier.size(18.dp))
                         }
                     }
                 }
@@ -363,7 +372,7 @@ internal fun mentionToken(field: TextFieldValue): MentionToken? {
         if (sigil.isWhitespace()) break
         if (sigil !in "@>%#&~$") continue
         if (start > 0 && !text[start - 1].isWhitespace() && text[start - 1] !in "([{\"'`,;") continue
-        fun valid(c: Char) = c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c in "_-" ||
+        fun valid(c: Char) = c.isLetterOrDigit() || c in "_-" ||
             (sigil == '~' && c == '.') || (sigil == '&' && c in "/.:+[]") || (sigil == '$' && c == ':')
         val query = text.substring(start + 1, caret)
         if (query.length > 64 || !query.all(::valid)) return null
@@ -456,7 +465,7 @@ private fun RoomBody(room: DataClient.Room, back: () -> Unit, chatTerm: ChatTerm
                 if (SwarmUi.isRoomPostMine(p.from)) {
                     Column(Modifier.fillMaxWidth().padding(start = 32.dp, end = 12.dp, top = 6.dp, bottom = 6.dp).testTag("room.post.row"), horizontalAlignment = Alignment.End) {
                         Column(Modifier.clip(dShapeCard).then(press).background(dcs.surfaceContainerHigh).border(BorderStroke(1.dp, dcs.outlineVariant), dShapeCard).padding(horizontal = 10.dp, vertical = 8.dp)) {
-                            if (p.text.isNotBlank()) MdText(p.text, copy = CopyLookup.of(p.copy, DataClient.has("copy")), allowRelativePaths = false, fillWidth = false)
+                            if (p.text.isNotBlank()) MdText(p.text, links = p.links, images = p.images, copy = CopyLookup.of(p.copy, DataClient.has("copy")), allowRelativePaths = false, fillWidth = false)
                             p.images.forEach { PicByReply(p.id, it, 240) }
                         }
                         Row(Modifier.padding(top = 3.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -470,7 +479,7 @@ private fun RoomBody(room: DataClient.Room, back: () -> Unit, chatTerm: ChatTerm
                             DMono(p.from, dcs.primary, 11, bold = true)
                             if (p.at > 0L) { Spacer(Modifier.weight(1f)); DMono(dAgo(swarmMs(p.at)), dfaint, 10) }
                         }
-                        if (p.text.isNotBlank()) MdText(p.text, copy = CopyLookup.of(p.copy, DataClient.has("copy")), allowRelativePaths = false)
+                        if (p.text.isNotBlank()) MdText(p.text, links = p.links, images = p.images, copy = CopyLookup.of(p.copy, DataClient.has("copy")), allowRelativePaths = false)
                         p.images.forEach { PicByReply(p.id, it, 240) }
                     }
                 }
@@ -558,9 +567,8 @@ fun FindInThread(tid: String, close: () -> Unit, go: (String) -> Unit) {
 /** What waits for the agent (the desktop's queue strip over the composer): each message's first line and the buttons the hub gives it (Steer sends it into the running turn now,
  *  Edit takes it back into the draft, Remove drops it). */
 @Composable
-fun QueueStrip(tid: String, rows: List<QRow>, recipient: String?, edit: (String) -> Unit) {
-    val scope = rememberCoroutineScope()
-    var err by remember { mutableStateOf("") }
+fun QueueStrip(tid: String, rows: List<QRow>, recipient: String?) {
+    val err = DataClient.queueError[tid] ?: ""
     Column(Modifier.fillMaxWidth().background(dcs.surfaceContainerHigh).padding(horizontal = 12.dp, vertical = 6.dp).testTag("thread.queue"), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         rows.forEach { r ->
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -574,10 +582,7 @@ fun QueueStrip(tid: String, rows: List<QRow>, recipient: String?, edit: (String)
                 r.buttons.filter { it.action != "q-up" }.forEach { b ->
                     // q-* the hub's queue, o-* its far outbox, u-* this phone's own outbox (Outbox.kt; never sent to the hub)
                     DMono(r.buttonLabel(b), if (b.action == "q-steer") dcs.primary else if (b.action.endsWith("-remove")) dcs.error else dcs.onSurfaceVariant, 12,
-                        Modifier.clip(dShape).border(BorderStroke(1.dp, dcs.outlineVariant), dShape).clickable { scope.launch { try {
-                            val t = if (Outbox.isOwn(b.action)) DataClient.outboxAct(b) else DataClient.queueAct(tid, b)
-                            if (b.action.endsWith("-edit") && t.isNotEmpty()) edit(t); err = ""
-                        } catch (e: Exception) { err = e.message ?: "" } } }
+                        Modifier.clip(dShape).border(BorderStroke(1.dp, dcs.outlineVariant), dShape).clickable { DataClient.queuePress(tid, b) }
                             .padding(horizontal = 10.dp, vertical = 5.dp).testTag("queue.${b.action}"), bold = b.action == "q-steer")
                 }
             }

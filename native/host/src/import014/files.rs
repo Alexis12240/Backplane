@@ -27,6 +27,64 @@ pub fn copy_counted(old: &Path, home: &Path, bots: &[(String, String)], hooks: &
     HEARS.with(|h| *h.borrow_mut() = None); r
 }
 
+/// A stopped copy must not leave a final name that the next import skips.
+/// Link the finished file into place without replacing a file created during the copy.
+fn stage_copy(dst: &Path, copy: impl FnOnce(&Path) -> std::io::Result<u64>) -> std::io::Result<bool> {
+    let tmp = dst.with_file_name(format!(".bp-import-{}", crate::settings::accounts_io::new_id()));
+    std::fs::File::create_new(&tmp)?;
+    let result = copy(&tmp).and_then(|_| publish_copy(&tmp, dst, std::fs::hard_link(&tmp, dst)));
+    let _ = std::fs::remove_file(tmp);
+    result
+}
+
+fn publish_copy(tmp: &Path, dst: &Path, linked: std::io::Result<()>) -> std::io::Result<bool> {
+    match linked {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        // exFAT and some network drives cannot make hard links.
+        Err(_) => match std::fs::symlink_metadata(dst) {
+            Ok(_) => Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::plat::fs::rename(tmp, dst).map(|_| true),
+            Err(e) => Err(e),
+        },
+    }
+}
+
+#[test]
+fn a_disk_without_links_can_import_without_replacing_an_existing_file() {
+    let d = crate::plat::tmp::dir("import-no-links");
+    let (tmp, dst) = (d.join("tmp"), d.join("photo"));
+    let publish = || publish_copy(&tmp, &dst, Err(std::io::ErrorKind::Unsupported.into())).unwrap();
+    std::fs::write(&tmp, "first").unwrap();
+    assert!(publish());
+    assert!(!tmp.exists());
+    std::fs::write(&tmp, "second").unwrap();
+    assert!(!publish());
+    assert_eq!(std::fs::read_to_string(dst).unwrap(), "first");
+}
+
+#[test]
+fn a_partial_attachment_can_be_retried_and_a_newer_copy_wins() {
+    let dir = crate::plat::tmp::dir("import-attachment");
+    let dst = dir.join("photo");
+    assert!(stage_copy(&dst, |tmp| {
+        std::fs::write(tmp, "part")?;
+        Err(std::io::Error::other("interrupted"))
+    }).is_err());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    let src = dir.join("old");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("photo"), "complete").unwrap();
+    assert_eq!(copy_tree(&src, &dir, &[]).unwrap(), 1);
+    assert_eq!(std::fs::read_to_string(&dst).unwrap(), "complete");
+    std::fs::remove_file(&dst).unwrap();
+    assert!(!stage_copy(&dst, |tmp| {
+        std::fs::write(&dst, "new")?;
+        std::fs::copy(src.join("photo"), tmp)
+    }).unwrap());
+    assert_eq!(std::fs::read_to_string(&dst).unwrap(), "new");
+}
+
 /// Copies `src` into `dst`: folders and files (links are skipped), never over a file that is there. `skip` names files left out. Returns files copied.
 pub fn copy_tree(src: &Path, dst: &Path, skip: &[&str]) -> std::io::Result<usize> {
     let mut n = 0; std::fs::create_dir_all(dst)?;
@@ -35,7 +93,7 @@ pub fn copy_tree(src: &Path, dst: &Path, skip: &[&str]) -> std::io::Result<usize
         if ty.is_symlink() || skip.iter().any(|k| name.to_str() == Some(*k)) { continue }
         if ty.is_dir() { n += copy_tree(&s, &d, skip)?; continue }
         if d.exists() { continue }
-        std::fs::copy(&s, &d)?; n += 1; copied_one();
+        if stage_copy(&d, |tmp| std::fs::copy(&s, tmp))? { n += 1; copied_one(); }
     }
     Ok(n)
 }
@@ -67,9 +125,18 @@ pub fn copy(old: &Path, home: &Path, bots: &[(String, String)], hooks: &[String]
         moved.push((s.to_string_lossy().into_owned(), d.to_string_lossy().into_owned()));
     }
     // account profiles: their folders (stores, session history), then the registry entries for `adopt_accounts`
-    let reg = old.join("providers/accounts-v1");
-    let list: Vec<Value> = std::fs::read_to_string(reg.join("profiles.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v["profiles"].as_array().cloned()).unwrap_or_default();
-    let dest = home.join("providers/accounts-v1");
+    let reg = old.join("providers").join("accounts-v1");
+    let index = reg.join("profiles.json");
+    let list = match std::fs::read(&index) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(e) => Err(e.to_string()),
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).map_err(|e| e.to_string())
+            .and_then(|v| v["profiles"].as_array().cloned().ok_or_else(|| "Missing account list".to_string())),
+    }.unwrap_or_else(|why| {
+        r.notes.push(json!({"k":"copy-failed","path":index.to_string_lossy(),"why":why}));
+        vec![]
+    });
+    let dest = home.join("providers").join("accounts-v1");
     for p in list {
         let id = p["id"].as_str().unwrap_or("").to_string();
         // a profile here already (an earlier import without keys) still gets its missing files when keys come now: its login
@@ -84,12 +151,34 @@ pub fn copy(old: &Path, home: &Path, bots: &[(String, String)], hooks: &[String]
     }
     if secrets {
         let sd = home.join("secrets");
-        let key = old.join("secrets/openai.key");
-        if key.is_file() && !sd.join("openai.key").exists() { if private_copy(&key, &sd.join("openai.key")) { r.copied += 1 } }
-        for h in hooks { for f in [h.clone(), format!("{h}.token")] { let s = old.join("secrets/hooks").join(&f); if s.is_file() && !sd.join("hooks").join(&f).exists() && private_copy(&s, &sd.join("hooks").join(&f)) { r.copied += 1 } } }
+        let mut bring = |rel: &Path| {
+            let src = old.join("secrets").join(rel);
+            let dst = sd.join(rel);
+            if !src.is_file() || dst.exists() { return }
+            if private_copy(&src, &dst) { r.copied += 1; }
+            else { r.notes.push(json!({"k":"copy-failed","path":src.to_string_lossy(),"why":"Could not copy the file to the new home"})); }
+        };
+        bring(Path::new("openai.key"));
+        for h in hooks {
+            for f in [h.clone(), format!("{h}.token")] { bring(&Path::new("hooks").join(f)); }
+        }
     }
     r
 }
+#[test]
+fn a_failed_private_copy_is_in_the_import_notes() {
+    let old = crate::plat::tmp::dir("import-private-old");
+    let home = crate::plat::tmp::dir("import-private-new");
+    std::fs::create_dir_all(old.join("secrets/hooks")).unwrap();
+    std::fs::write(old.join("secrets/openai.key"), "fixture").unwrap();
+    std::fs::write(old.join("secrets/hooks/h.token"), "fixture").unwrap();
+    std::fs::write(home.join("secrets"), "blocks the folder").unwrap();
+    let result = copy(&old, &home, &[], &["h".into()], true, &[]);
+    assert_eq!(result.notes.len(), 2);
+    assert!(result.notes.iter().all(|n| n["k"] == "copy-failed"));
+    assert_eq!(result.copied, 0);
+}
+
 /// 0.14's quotes and orders (`orders/q_*.json`, the same records this hub keeps) of the threads that came across, so their Buy now links and
 /// their progress (paid, placed, shipped) go on here; never over a record that is here. Private as the hub keeps them: 0600 in a 0700 folder.
 pub fn copy_orders(old: &Path, home: &Path, threads: &std::collections::HashSet<String>) -> usize {
@@ -151,4 +240,20 @@ pub fn adopt_vault(old: &Path) -> Keys {
         Err(why) => k.note = Some(json!({"k":"vault-failed","why":why})),
     }
     k
+}
+
+#[test]
+fn a_broken_account_list_is_reported_but_an_absent_one_is_optional() {
+    let old = crate::plat::tmp::dir("old-account-list");
+    let home = crate::plat::tmp::dir("new-account-list");
+    let import = || copy(&old, &home, &[], &[], false, &[]);
+    assert!(import().notes.is_empty());
+    let index = old.join("providers").join("accounts-v1").join("profiles.json"); // joined as the import does: on Windows that is a backslash
+    std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+    for broken in [r#"{"profiles":["#, "{}"] {
+        std::fs::write(&index, broken).unwrap();
+        let result = import();
+        assert_eq!(result.notes[0]["k"], "copy-failed");
+        assert_eq!(result.notes[0]["path"], json!(index.to_string_lossy()));
+    }
 }

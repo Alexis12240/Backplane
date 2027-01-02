@@ -1,7 +1,7 @@
 //! Windows: a release unpacked from its zip installs itself where the guard can look after it (updates, restarts, rollback), when the person says so.
 //! The layout is install.sh's: `<prefix>/builds/<tag>/` (the whole release), `<prefix>/CURRENT` (the tag), `<prefix>/backplane.exe` (the guard,
 //! which with no arguments opens CURRENT's app: the Start-menu shortcut points at it, so it survives updates). `<prefix>` is
-//! `%LOCALAPPDATA%\Backplane`. Uninstalling is docs/install.md's.
+//! `BACKPLANE_PREFIX` when set to a Windows absolute path, else `%LOCALAPPDATA%\Backplane`. Uninstalling is docs/install.md's.
 #[cfg(any(windows, test))]
 use std::path::{Path, PathBuf};
 
@@ -25,26 +25,110 @@ pub fn install_arg(args: &[String]) -> Option<Option<PathBuf>> {
 /// The tag of this build's folder: `v` and the release version (the updater names its builds the same way).
 /* i18n-ok: file and env names */ pub fn tag() -> String { format!("v{}", crate::build_version::VERSION) }
 
+/// Canonicalize `p` or, when it does not exist yet, its nearest existing ancestor plus the remaining components.
+#[cfg(any(windows, test))]
+fn resolve_for_compare(p: &Path) -> PathBuf {
+    if let Ok(c) = bp_plat::plat::fs::canonicalize(p) { return c }
+    let mut tail = Vec::new();
+    let mut cur = p;
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else { break };
+        cur = parent;
+        if let Ok(mut c) = bp_plat::plat::fs::canonicalize(cur) {
+            for seg in tail.into_iter().rev() { c.push(seg); }
+            return c;
+        }
+    }
+    p.to_path_buf()
+}
+
+/// Normalize a path string for Windows-aware equality/prefix comparison (unify separators, trim trailing slashes except drive roots, lowercase on Windows).
+#[cfg(any(windows, test))]
+fn norm_cmp(p: &Path, case_insensitive: bool) -> String {
+    let raw = p.to_string_lossy();
+    let mut s = raw.replace('/', "\\");
+    let trimmed = s.trim_end_matches('\\');
+    s = if trimmed.len() == 2 && trimmed.as_bytes()[0].is_ascii_alphabetic() && trimmed.as_bytes()[1] == b':' {
+        format!("{trimmed}\\")
+    } else if trimmed.is_empty() && raw.starts_with(['/', '\\']) {
+        "\\".into()
+    } else {
+        trimmed.to_string()
+    };
+    if case_insensitive { s.to_ascii_lowercase() } else { s }
+}
+
+/// Whether `a` and `b` name the same directory (case-insensitive and separator-insensitive on Windows).
+#[cfg(any(windows, test))]
+fn path_eq(a: &Path, b: &Path, windows: bool) -> bool {
+    norm_cmp(&resolve_for_compare(a), windows) == norm_cmp(&resolve_for_compare(b), windows)
+}
+
+/// Whether `candidate` is equal to or inside `root` (prevents recursive self-copy when installing into the extracted release folder).
+#[cfg(any(windows, test))]
+fn path_same_or_inside(candidate: &Path, root: &Path, windows: bool) -> bool {
+    let c = norm_cmp(&resolve_for_compare(candidate), windows);
+    let r = norm_cmp(&resolve_for_compare(root), windows);
+    if c == r { return true }
+    if r.ends_with('\\') { return c.starts_with(&r) }
+    c.starts_with(&format!("{r}\\"))
+}
+
 /// Lays the release in `src` out under `prefix` and answers the installed client. The build is copied beside `builds/<tag>` and renamed into
 /// place (whole or not at all); an existing `builds/<tag>` is kept. The guard is replaced by rename (Windows lets a running program be renamed,
 /// not overwritten). CURRENT is written only when there is none: a later version on an installed machine moves through the guard
 /// (`backplane hub update`), which checks it and can go back.
 #[cfg(any(windows, test))]
 pub fn install(src: &Path, prefix: &Path, tag: &str) -> std::io::Result<PathBuf> {
-    let builds = prefix.join("builds"); std::fs::create_dir_all(&builds)?;
+    let builds = prefix.join("builds");
     let dest = builds.join(tag);
+    let tmp = builds.join(format!(".install-{}-{}", tag, std::process::id()));
+    if path_same_or_inside(prefix, src, cfg!(windows))
+        || path_same_or_inside(&builds, src, cfg!(windows))
+        || path_same_or_inside(&dest, src, cfg!(windows))
+        || path_same_or_inside(&tmp, src, cfg!(windows))
+        || path_same_or_inside(src, &dest, cfg!(windows))
+        || path_same_or_inside(src, &tmp, cfg!(windows))
+    {
+        /* i18n-ok: install error */ return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "install folder cannot overlap the extracted release folder"));
+    }
+    std::fs::create_dir_all(&builds)?;
     if !dest.join("backplane-gpui.exe").is_file() {
-        let tmp = builds.join(format!(".install-{}-{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
-        copy_tree(src, &tmp)?;
-        let _ = std::fs::remove_dir_all(&dest);
-        std::fs::rename(&tmp, &dest)?;
+        // Another attempt gets another PID. Return the space now, especially on a full disk.
+        if let Err(e) = copy_tree(src, &tmp).and_then(|()| {
+            let _ = std::fs::remove_dir_all(&dest);
+            std::fs::rename(&tmp, &dest)
+        }) {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(e);
+        }
     }
     let guard = prefix.join("backplane.exe");
     let fresh = prefix.join(format!(".backplane-{}.exe", std::process::id()));
-    std::fs::copy(dest.join("backplane.exe"), &fresh)?;
-    if guard.exists() { let old = prefix.join("backplane.exe.old"); let _ = std::fs::remove_file(&old); std::fs::rename(&guard, &old)?; }
-    std::fs::rename(&fresh, &guard)?;
+    if let Err(e) = std::fs::copy(dest.join("backplane.exe"), &fresh) {
+        let _ = std::fs::remove_file(&fresh);
+        return Err(e);
+    }
+    let _ = std::fs::remove_file(prefix.join("backplane.exe.old"));
+    // A previous install may still be running from backplane.exe.old. Use the
+    // same disposable names as guard refresh, which collects them later.
+    let old = prefix.join(format!(".backplane-{}.exe.old", std::process::id()));
+    let replacing = guard.exists();
+    if replacing {
+        let _ = std::fs::remove_file(&old);
+        if let Err(e) = std::fs::rename(&guard, &old) {
+            let _ = std::fs::remove_file(&fresh);
+            return Err(e);
+        }
+    }
+    if let Err(e) = std::fs::rename(&fresh, &guard) {
+        if replacing { let _ = std::fs::rename(&old, &guard); }
+        let _ = std::fs::remove_file(&fresh);
+        return Err(e);
+    }
+    if replacing { let _ = std::fs::remove_file(&old); }
     /* i18n-ok: file and env names */ let current = prefix.join("CURRENT");
     if !current.is_file() { let t = prefix.join(".CURRENT.tmp"); std::fs::write(&t, format!("{tag}\n"))?; std::fs::rename(&t, &current)?; }
     // where no guard runs (the app uses a hub on another machine), nothing would move CURRENT: the app's next launch tries a newer build put
@@ -67,18 +151,54 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// `backplane-gpui.exe --install [DIR]`: lay this unpacked release out in DIR (default `%LOCALAPPDATA%\Backplane`, which also gets the
-/// Start-menu entry) with no question, print the installed client's path and end: 0 done, 2 not an unpacked release, 1 the copy failed.
+/// Default Windows install prefix: `BACKPLANE_PREFIX` when set to a Windows absolute path, else `%LOCALAPPDATA%\Backplane`.
+#[cfg(any(windows, test))]
+pub fn default_prefix_in(env: bp_plat::plat::dirs::Env) -> Option<PathBuf> {
+    crate::plat::win_prefix_in(env)
+}
+#[cfg(windows)]
+fn default_prefix() -> Option<PathBuf> {
+    default_prefix_in(&bp_plat::plat::dirs::process_env)
+}
+
+/// Validate and normalize an explicit Windows `--install DIR` argument using the same rules as `BACKPLANE_PREFIX`.
+#[cfg(any(windows, test))]
+pub fn clean_install_dir(raw: &Path) -> Result<PathBuf, String> {
+    let s = raw.to_string_lossy();
+    bp_plat::plat::dirs::clean_win_dir(&s)
+        .map(PathBuf::from)
+        /* i18n-ok: CLI error before window opens */ .ok_or_else(|| format!("--install: invalid Windows directory path: {}", s.trim()))
+}
+
+/// Whether `--install [DIR]` should update the Start-menu entry: when no explicit DIR was given (using `BACKPLANE_PREFIX` or
+/// `%LOCALAPPDATA%\Backplane`), or when the explicit DIR matches the default `%LOCALAPPDATA%\Backplane` install.
+#[cfg(any(windows, test))]
+pub fn should_create_shortcut(explicit_dir: Option<&Path>, prefix: &Path, local_default: Option<&Path>) -> bool {
+    explicit_dir.is_none() || local_default.is_some_and(|d| path_eq(d, prefix, true))
+}
+
+/// `backplane-gpui.exe --install [DIR]`: lay this unpacked release out in DIR (default `BACKPLANE_PREFIX` or `%LOCALAPPDATA%\Backplane`,
+/// which also gets the Start-menu entry) with no question, print the installed client's path and end: 0 done, 2 not an unpacked release, 1 the copy failed.
 /// Then `DIR\backplane.exe hub run --home H --port N --builds DIR -- --foreground` starts the guard for a home, as the client would.
 #[cfg(windows)]
 pub fn headless(dir: Option<PathBuf>) -> i32 {
     let Ok(me) = std::env::current_exe() else { return 1 };
     let Some(src) = me.parent() else { return 1 };
     if !RELEASE_FILES.iter().all(|f| src.join(f).is_file()) { eprintln!("--install: {} is not an unpacked release (it needs {})", src.display(), RELEASE_FILES.join(", ")); return 2 }
-    let default = std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Backplane"));
-    let Some(prefix) = dir.or_else(|| default.clone()) else { eprintln!("--install: no folder given and no LOCALAPPDATA"); return 2 };
+    let clean_dir = match dir.as_deref().map(clean_install_dir) {
+        Some(Ok(p)) => Some(p),
+        Some(Err(why)) => { eprintln!("{why}"); return 2 }
+        None => None,
+    };
+    let default = default_prefix();
+    let local_default = std::env::var_os("LOCALAPPDATA").filter(|p| !p.is_empty()).map(|p| PathBuf::from(p).join("Backplane"));
+    let Some(prefix) = clean_dir.clone().or(default) else { eprintln!("--install: no folder given, no BACKPLANE_PREFIX and no LOCALAPPDATA"); return 2 };
     match install(src, &prefix, &tag()) {
-        Ok(app) => { if Some(&prefix) == default.as_ref() { shortcut(&prefix) } println!("{}", app.display()); 0 }
+        Ok(app) => {
+            if should_create_shortcut(clean_dir.as_deref(), &prefix, local_default.as_deref()) { shortcut(&prefix) }
+            println!("{}", app.display());
+            0
+        }
         Err(e) => { eprintln!("--install: {e}"); 1 }
     }
 }
@@ -102,8 +222,8 @@ pub(crate) fn prepare_upgrade_trial(prefix: &Path, tag: &str) -> Option<(String,
 pub fn maybe_install(pending: bool) -> bool {
     let Ok(me) = std::env::current_exe() else { return false };
     let Some(dir) = me.parent() else { return false };
-    let Some(prefix) = std::env::var_os("LOCALAPPDATA").filter(|p| !p.is_empty()).map(|p| PathBuf::from(p).join("Backplane")) else { return false };
-    let under = dir.starts_with(prefix.join("builds"));
+    let Some(prefix) = default_prefix() else { return false };
+    let under = path_same_or_inside(dir, &prefix.join("builds"), true);
     let guarded = crate::launch::guarded_install(&me).is_some();
     if !offer(pending, guarded, std::env::var_os("BACKPLANE_HUB_BIN").is_some(), under, |f| dir.join(f).is_file()) { return false }
     if !ask(&prefix) { return false }
@@ -276,7 +396,22 @@ pub fn heal_installed_guard_and_shortcut() {
 mod tests {
     use super::*;
     fn tmp(n: &str) -> crate::tmp::TempDir { crate::tmp::dir(&format!("inst-{n}")) }
+    /// Tries until it works, 10 s at most: a program another test starts just then has a copy of every open file until it runs, and with it a lock dropped here.
+    fn soon<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+        for _ in 0..1000 { if let Some(x) = f() { return x } std::thread::sleep(std::time::Duration::from_millis(10)); }
+        panic!("not within 10 s: {what}")
+    }
 
+    #[test] fn a_failed_copy_gives_back_its_staging_folder() {
+        let (src, pre) = (tmp("missing-source"), tmp("failed-copy"));
+        std::fs::create_dir_all(pre.join("builds/v1")).unwrap();
+        std::fs::write(pre.join("CURRENT"), "v1").unwrap();
+        let e = install(&src.join("gone"), &pre, "v2").unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(std::fs::read_dir(pre.join("builds")).unwrap().count(), 1);
+        assert!(pre.join("builds/v1").is_dir());
+        assert_eq!(std::fs::read_to_string(pre.join("CURRENT")).unwrap(), "v1");
+    }
     #[test] fn the_install_is_install_sh_s_layout_and_keeps_what_is_there() {
         let (src, pre) = (tmp("src"), tmp("pre"));
         for f in ["backplane-gpui.exe", "backplane-hub.exe", "backplane.exe", "COMMIT"] { std::fs::write(src.join(f), f).unwrap(); }
@@ -288,6 +423,8 @@ mod tests {
         assert_eq!(std::fs::read_to_string(pre.join("builds/v0.15.0/licenses/rust/hub.txt")).unwrap(), "notices", "the notices come with the build (Settings > About names them)");
         assert_eq!(std::fs::read_to_string(pre.join("backplane.exe")).unwrap(), "backplane.exe");
         assert_eq!(std::fs::read_to_string(pre.join("CURRENT")).unwrap(), "v0.15.0\n");
+        // An earlier guard still occupies the fixed backup name.
+        std::fs::create_dir(pre.join("backplane.exe.old")).unwrap();
         // a second release: its build is added, the guard replaced, CURRENT left to the guard to move
         std::fs::write(src.join("backplane.exe"), "guard 2").unwrap();
         install(&src, &pre, "v0.15.1").unwrap();
@@ -315,8 +452,7 @@ mod tests {
         drop(lock);
 
         // Without a guard, manual install writes manual next; while another window holds clients.lock, prepare_upgrade_trial defers
-        install(&src, &pre, "v0.16.0").unwrap();
-        assert_eq!(crate::appkeep::next(&pre), "v0.16.0");
+        soon("the install without a guard names the next version", || { install(&src, &pre, "v0.16.0").unwrap(); (crate::appkeep::next(&pre) == "v0.16.0").then_some(()) });
         assert!(crate::appkeep::is_manual_next(&pre, "v0.16.0"));
         let shared = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(pre.join("clients.lock")).unwrap();
         shared.lock_shared().unwrap();
@@ -324,10 +460,54 @@ mod tests {
         drop(shared);
 
         // With no competing window or guard, prepares a tracked trial and promotes cleanly
-        let (nonce, held_lock) = prepare_upgrade_trial(&pre, "v0.16.0").unwrap();
+        let (nonce, held_lock) = soon("a trial once no window holds the lock", || prepare_upgrade_trial(&pre, "v0.16.0"));
         drop(held_lock);
         assert_eq!(crate::appkeep::opened(&pre, "v0.16.0", Some(&nonce)), Some("v0.16.0".into()));
         assert_eq!(crate::appkeep::current(&pre), "v0.16.0");
     }
 
+    #[test] fn default_prefix_and_shortcut_honor_backplane_prefix() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| {
+            pairs.iter().find(|p| p.0 == k).map(|p| p.1.to_string()).filter(|v| !v.is_empty())
+        };
+        assert_eq!(default_prefix_in(&env(&[("LOCALAPPDATA", r"C:\Users\Ann\AppData\Local")])), Some(PathBuf::from(r"C:\Users\Ann\AppData\Local\Backplane")));
+        assert_eq!(default_prefix_in(&env(&[("LOCALAPPDATA", r"C:\Users\Ann\AppData\Local"), ("BACKPLANE_PREFIX", r"D:\Backplane\")])), Some(PathBuf::from(r"D:\Backplane")));
+        assert_eq!(default_prefix_in(&env(&[("LOCALAPPDATA", r"C:\Users\Ann\AppData\Local"), ("BACKPLANE_PREFIX", "/d/Backplane")])), Some(PathBuf::from(r"C:\Users\Ann\AppData\Local\Backplane")));
+
+        let local_default = Path::new(r"C:\Users\Ann\AppData\Local\Backplane");
+        assert!(should_create_shortcut(None, Path::new(r"D:\Backplane"), Some(local_default)), "headless --install without DIR honors BACKPLANE_PREFIX and creates shortcut");
+        assert!(!should_create_shortcut(Some(Path::new(r"D:\Backplane")), Path::new(r"D:\Backplane"), Some(local_default)), "explicit --install DIR skips Start-menu shortcut");
+        assert!(should_create_shortcut(Some(local_default), local_default, Some(local_default)), "explicit default LOCALAPPDATA\\Backplane keeps shortcut behavior");
+        assert!(should_create_shortcut(Some(Path::new(r"c:\users\ann\appdata\local\backplane\")), Path::new(r"c:\users\ann\appdata\local\backplane"), Some(local_default)), "case/slash differences on Windows still match default");
+
+        // Explicit --install DIR validation mirrors BACKPLANE_PREFIX
+        assert_eq!(clean_install_dir(Path::new(r"  D:\Backplane\  ")).unwrap(), PathBuf::from(r"D:\Backplane"));
+        assert_eq!(clean_install_dir(Path::new(r"\\nas\share\bp\")).unwrap(), PathBuf::from(r"\\nas\share\bp"));
+        for bad in ["relative\\dir", "D:rel", "/d/Backplane", r"\\server", "   "] {
+            assert!(clean_install_dir(Path::new(bad)).is_err(), "must reject --install {bad}");
+        }
+
+        // Installing into, beneath, or as the parent of builds/ over the extracted release folder is refused before creating builds/
+        let src = tmp("self-nest");
+        for f in ["backplane-gpui.exe", "backplane-hub.exe", "backplane.exe", "COMMIT"] { std::fs::write(src.join(f), f).unwrap(); }
+        let e1 = install(&src, &src, "v0.15.0").unwrap_err();
+        assert_eq!(e1.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!src.join("builds").exists(), "must not create builds/ inside src");
+        let e2 = install(&src, &src.join("nested"), "v0.15.0").unwrap_err();
+        assert_eq!(e2.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!src.join("nested").exists(), "must not create nested prefix inside src");
+        let builds_src = src.join("builds");
+        std::fs::create_dir_all(&builds_src).unwrap();
+        for f in ["backplane-gpui.exe", "backplane-hub.exe", "backplane.exe", "COMMIT"] { std::fs::write(builds_src.join(f), f).unwrap(); }
+        let e3 = install(&builds_src, &src, "v0.15.0").unwrap_err();
+        assert_eq!(e3.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!builds_src.join("v0.15.0").exists(), "must not copy src=prefix/builds into prefix/builds/<tag>");
+        let unpacked_inside_dest = src.join("builds/v0.15.0/unpacked");
+        std::fs::create_dir_all(&unpacked_inside_dest).unwrap();
+        for f in ["backplane-gpui.exe", "backplane-hub.exe", "backplane.exe", "COMMIT"] { std::fs::write(unpacked_inside_dest.join(f), f).unwrap(); }
+        let e4 = install(&unpacked_inside_dest, &src, "v0.15.0").unwrap_err();
+        assert_eq!(e4.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(unpacked_inside_dest.join("backplane-gpui.exe").is_file(), "must not delete src inside dest");
+        let _ = std::fs::remove_dir_all(&src);
+    }
 }

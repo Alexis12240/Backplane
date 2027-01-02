@@ -12,6 +12,35 @@ func check(_ cond: Bool, _ name: String, _ got: Any = "") {
     }
 }
 
+var photos = PhotoBatch()
+let press = PhotoBatch.Press(hub: "home", thread: "A", draft: "/spawn test")
+func readyToSend() -> Bool { press.ready(photos, hub: "home", thread: "A", text: "/spawn test") }
+let slow = photos.begin()
+check(!readyToSend(), "a delayed picture holds Send")
+let fast = photos.begin()
+check(photos.finish(fast, complete: true) && !readyToSend(), "second finished first")
+check(photos.finish(slow, complete: true) && readyToSend(), "both photos ready for spawn")
+check(!press.ready(photos, hub: "home", thread: "B", text: press.draft), "changed thread")
+check(!press.ready(photos, hub: "away", thread: "A", text: press.draft), "changed hub")
+check(!press.ready(photos, hub: "home", thread: "A", text: "new"), "changed draft")
+let broken = photos.begin(), other = photos.begin()
+check(photos.finish(broken, complete: false) && !readyToSend(), "one photo failed")
+check(photos.finish(other, complete: true) && !photos.busy && !readyToSend(), "last success cannot send a partial batch")
+let expired = photos.begin()
+photos.expire()
+check(!photos.busy && !readyToSend() && !photos.finish(expired, complete: true), "timeout releases Send and drops late result")
+
+check(ConnectLifecycle.ownsDraft("/intent", visible: "/intent", saved: "/intent"), "unchanged command")
+check(!ConnectLifecycle.ownsDraft("/intent", visible: "next", saved: "/intent"), "new visible draft")
+check(!ConnectLifecycle.ownsDraft("/intent", visible: "/intent", saved: "next"), "edited in reopened thread")
+check(!ConnectLifecycle.ownsDraft("/intent", visible: "/intent", saved: nil), "already cleared")
+var folderRead = FolderRead()
+let homeRead = folderRead.begin()
+folderRead.edited = true
+check(folderRead.accepts(homeRead) && !folderRead.fillsPath(homeRead), "show the home listing but keep the typed path")
+let folderA = folderRead.begin(), folderB = folderRead.begin()
+check(!folderRead.accepts(folderA) && folderRead.fillsPath(folderB), "last folder tap fills the list and untouched field")
+
 // 1. Cold launch race: scenePhase -> .active 100ms after init connect() must NOT kill the in-flight handshake.
 let coldActive = ConnectLifecycle.foregroundAction(
     hasLink: true, explicitlyUnpaired: false, conn: "connecting", needsRepair: false,
@@ -120,6 +149,9 @@ check(
 )
 
 // 10. Delayed closeThread(old) must not clobber newly opened thread's subscription.
+check(!ConnectLifecycle.dismissDeleted("t1", open: "t1", accepted: false), "refused delete stays")
+check(!ConnectLifecycle.dismissDeleted("t1", open: "t2", accepted: true), "late delete leaves newer thread")
+check(ConnectLifecycle.dismissDeleted("t1", open: "t1", accepted: true), "confirmed deletion closes its thread")
 check(ConnectLifecycle.shouldCloseActiveThread(closingId: "t1", currentOpenId: "t1") == true, "closing active thread allowed")
 check(ConnectLifecycle.shouldCloseActiveThread(closingId: "t1", currentOpenId: "t2") == false, "closing older thread does not kill t2")
 check(ConnectLifecycle.shouldCloseActiveThread(closingId: "t1", currentOpenId: nil) == false, "closing when none open is no-op")
@@ -140,6 +172,14 @@ check(ConnectLifecycle.foregroundAction(
     hasLink: true, explicitlyUnpaired: false, conn: "online", needsRepair: false,
     hasTask: true, hasSyncedLists: true, secondsSinceConnectStart: 30.0, secondsSinceHeard: 25.0, dictating: true
 ) == .ping, "a dictation's silent socket is asked first")
+
+check(!ConnectLifecycle.acceptsSearch("a", current: "ab", cancelled: false), "different query")
+check(!ConnectLifecycle.acceptsSearch("a", current: "a", cancelled: true), "old search after returning to a")
+check(ConnectLifecycle.acceptsSearch("a", current: "a", cancelled: false), "latest result")
+check(ConnectLifecycle.callWait("review.page", page: "checks") == 180, "the checks may take three minutes", ConnectLifecycle.callWait("review.page", page: "checks"))
+for (m, page) in [("review.page", "bom"), ("review.page", "release"), ("review.tick", ""), ("thread.open", ""), ("viewer.watch", "checks")] {
+    check(ConnectLifecycle.callWait(m, page: page) == 25, "\(m) \(page) keeps its limit", ConnectLifecycle.callWait(m, page: page))
+}
 
 print("ConnectLifecycleTests: \(passed) passed, \(failed) failed")
 exit(failed == 0 ? 0 : 1)

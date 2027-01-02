@@ -7,16 +7,48 @@ private func check(_ cond: Bool, _ msg: String) {
     }
 }
 
+var accountErrors = AccountErrors(action: "wrong attempt", read: "offline")
+accountErrors.refreshed(from: "connecting", url: "one", to: "connecting", url: "one")
+check(accountErrors.message == "wrong attempt", "account poll preserves a refusal")
+accountErrors.refreshed(from: "connecting", url: "one", to: "connected", url: "one")
+check(accountErrors.message.isEmpty, "finished sign-in clears the refusal")
+accountErrors.action = "old attempt"
+accountErrors.refreshed(from: "connecting", url: "one", to: "connecting", url: "two")
+check(accountErrors.message.isEmpty, "new sign-in address clears the refusal")
+accountErrors.action = ""
+check(accountErrors.message.isEmpty, "successful retry clears the refusal")
+
+check(ImprovementSend.canClear("idea", visible: "idea", stored: "idea"), "acknowledged idea")
+check(!ImprovementSend.canClear("idea", visible: "next", stored: "idea"), "new edit")
+check(!ImprovementSend.canClear("idea", visible: "idea", stored: "next"), "new edit after reopening")
+for enabled in [true, false] {
+    let snapshot = Data(#"{"enabled":\#(enabled),"soloCalendar":true,"rhythm":"manual","pendingCount":3}"#.utf8)
+    let settings = try JSONDecoder().decode(FocusPreferences.self, from: snapshot)
+    check(settings == FocusPreferences(enabled: enabled, soloCalendar: true, rhythm: "manual"), "focus.setting.set answers with the saved preferences")
+}
+
+var botName = BotNameField()
+botName.receive("old")
+botName.text = "next"
+botName.receive("saved")
+check(botName.text == "next", "late rename preserves newer typing")
+botName.text = ""
+botName.receive("changed")
+check(botName.text.isEmpty, "intentional deletion survives refresh")
+botName.text = "changed"
+botName.receive("new")
+check(botName.text == "new", "clean field follows external rename")
+
 // 1. Missing or running offer yields no action (older hubs & in-progress downloads).
 check(bloodAction(nil) == nil, "nil offer should yield nil")
 let running = BloodOffer(
-    label: "KiCad Blood (Experimental)",
+    label: "Backplane-eCAD (Experimental)",
     note: "Downloading…",
     active: false,
     running: true,
     buttons: [BloodButton(label: "Install", action: "kicad-blood-ask", value: "")],
     confirmation: BloodConfirm(
-        note: "Downloads experimental KiCad Blood 10.99.0-bp.18.0…",
+        note: "Downloads experimental Backplane-eCAD 10.99.0-bp.18.0…",
         buttons: [BloodButton(label: "Install", action: "kicad-blood-install", value: "10.99.0-bp.18.0")]
     )
 )
@@ -24,13 +56,13 @@ check(bloodAction(running) == nil, "running offer should yield nil")
 
 // 2. Ask-install requires an explicit confirmation button with a non-empty version.
 let ask = BloodOffer(
-    label: "KiCad Blood (Experimental)",
+    label: "Backplane-eCAD (Experimental)",
     note: "An experimental version…",
     active: false,
     running: false,
     buttons: [BloodButton(label: "Install", action: "kicad-blood-ask", value: "")],
     confirmation: BloodConfirm(
-        note: "Downloads experimental KiCad Blood 10.99.0-bp.18.0…",
+        note: "Downloads experimental Backplane-eCAD 10.99.0-bp.18.0…",
         buttons: [BloodButton(label: "Install", action: "kicad-blood-install", value: "10.99.0-bp.18.0")]
     )
 )
@@ -38,7 +70,7 @@ check(
     bloodAction(ask) == .install(
         label: "Install",
         version: "10.99.0-bp.18.0",
-        confirmNote: "Downloads experimental KiCad Blood 10.99.0-bp.18.0…",
+        confirmNote: "Downloads experimental Backplane-eCAD 10.99.0-bp.18.0…",
         confirmLabel: "Install"
     ),
     "ask offer should resolve to .install"
@@ -53,8 +85,8 @@ check(bloodAction(askNoVersion) == nil, "empty confirm version should yield nil"
 
 // 3. Switch back and switch forward via setting action.
 let goBack = BloodOffer(
-    label: "KiCad Blood (Experimental)",
-    note: "Using experimental KiCad Blood 10.99.0-bp.18.0.",
+    label: "Backplane-eCAD (Experimental)",
+    note: "Using experimental Backplane-eCAD 10.99.0-bp.18.0.",
     active: true,
     running: false,
     buttons: [BloodButton(label: "Go back to 10.99.0-bp.17.3", action: "setting", value: "kicad.engine=legacy")],
@@ -67,17 +99,17 @@ check(
 
 let useBlood = BloodOffer(
     label: goBack.label, note: goBack.note, active: false, running: false,
-    buttons: [BloodButton(label: "Use KiCad Blood", action: "setting", value: "kicad.engine=auto")],
+    buttons: [BloodButton(label: "Use Backplane-eCAD", action: "setting", value: "kicad.engine=auto")],
     confirmation: nil
 )
 check(
-    bloodAction(useBlood) == .engine(label: "Use KiCad Blood", engine: "auto"),
+    bloodAction(useBlood) == .engine(label: "Use Backplane-eCAD", engine: "auto"),
     "useBlood should resolve to .engine(auto)"
 )
 
-// 4. Settings search finds KiCad Blood under Labs when editors capability is present.
+// 4. Settings search finds Backplane-eCAD under Labs when editors capability is present.
 let entries = SettingsCatalog.searchEntries(for: SettingsCapabilities(editors: true))
-let hits = SettingsCatalog.search("KiCad Blood", in: entries)
+let hits = SettingsCatalog.search("Backplane-eCAD", in: entries)
 check(hits.first?.entry.rowId == "kicad-blood", "search should rank kicad-blood first")
 check(hits.first?.entry.section == .labs, "kicad-blood should live in .labs")
 
@@ -105,7 +137,7 @@ check(
 check(
     reconcileBloodOffer(previous: goBack, incoming: useBlood, pending: .switchToLegacy, elapsedMs: 1_200)
         == BloodRowState(shown: useBlood, keepPolling: false, settled: true, nextDelayMs: 0),
-    "switch settles on Use KiCad Blood"
+    "switch settles on Use Backplane-eCAD"
 )
 check(
     reconcileBloodOffer(previous: goBack, incoming: running, pending: .install, elapsedMs: 90_000)
@@ -154,6 +186,8 @@ check(
 )
 
 // Notifications: the hub's rows without a control of the phone's own, and none that has one (no doubles)
+check(NotifyRows.refusal("unregistered", from: "a", current: "a") == "unregistered", "device refusal is shown")
+check(NotifyRows.refusal("", from: "a", current: "a") == nil && NotifyRows.refusal("late", from: "a", current: "b") == nil, "success and another hub trigger no alert")
 for (action, value) in [("notify-quiet", "on"), ("notify-quiet", "save"), ("setting", "notify.sound=on"), ("setting", "notify.quiet.urgent=off")] { check(NotifyRows.other(action, value), "drawn: " + action + " " + value) }
 for (action, value) in [("setting", "notify.needs=on"), ("setting", "notify.reminders=off"), ("notify-mute", "ab=on"), ("notify-sound-test", ""), ("setting", "notify.desk.timeout.s=120")] { check(!NotifyRows.other(action, value), "not twice: " + action + " " + value) }
 
@@ -195,12 +229,21 @@ check(
 check(
     reconcileBloodOffer(previous: switching, incoming: useBlood, pending: .none, elapsedMs: 800)
         == BloodRowState(shown: useBlood, keepPolling: false, settled: true, nextDelayMs: 0),
-    "mid-switch settles when Use KiCad Blood arrives"
+    "mid-switch settles when Use Backplane-eCAD arrives"
 )
 check(
     reconcileBloodOffer(previous: nil, incoming: activeNoButtons, pending: .none, elapsedMs: 0)
         == BloodRowState(shown: activeNoButtons, keepPolling: false, settled: true, nextDelayMs: 0),
     "active buttonless row should not poll"
 )
+
+check(SandboxDraft.afterAdd("first", current: "second") == "second", "next folder survives Add")
+check(SandboxDraft.afterAdd("first ", current: "first ") == nil, "unchanged folder clears")
+check(SandboxDraft.afterAdd(nil, current: "second") == "second", "typing into a blank field survives")
+
+check(DeviceOwner.matches("a", rows: "a", current: "a"), "own controls")
+check(!DeviceOwner.matches("a", rows: "a", current: "b"), "old press before new rows arrive")
+check(!DeviceOwner.matches("a", rows: "b", current: "b"), "old press after new rows arrive")
+check(!DeviceOwner.matches("", rows: "", current: ""), "no hub owns no controls")
 
 print("SettingsModelTests: all passed")

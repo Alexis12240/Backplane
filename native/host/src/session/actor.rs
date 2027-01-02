@@ -119,13 +119,13 @@ impl ViewActor {
         if first {
             let mut d = safe;
             for (k, t) in sheets { d.insert(k, json!(t)); }
-            for k in [format!("@intent.edit:{th}"), format!("@intent.draft:{th}")] { if let Some(t) = cd.get(&k).and_then(|v| within(v, 131072)) { d.insert(k, json!(t)); } }
+            for k in [format!("@intent.edit:{th}"), format!("@intent.draft:{th}"), format!("@intent.base:{th}")] { if let Some(t) = cd.get(&k).and_then(|v| within(v, 131072)) { d.insert(k, json!(t)); } }
             let mut i = Map::new();
             for (k, v) in ci { if pref(k) || *k == format!("panel:{th}") { i.insert(k.clone(), v.clone()); } }
             for (k, v) in seed_info(ci) { i.insert(k, v); }
             // the viewer the person had open (#1225): a new connection (a reconnect to the same hub) is a fresh actor, and without the record
             // of what was on show its first picture says no viewer is open, which closes it. The page's own record is taken, bounded.
-            if thread_ok { for (k, n) in [(format!("@view:{th}"), 32), (format!("@view.file:{th}"), 4096), (format!("@files.dir:{th}"), 4096), (format!("@mech.part:{th}"), 4096), ("@view.at".to_string(), 4096),
+            if thread_ok { for (k, n) in [(format!("@view:{th}"), 32), (format!("@view.file:{th}"), 4096), (format!("@files.dir:{th}"), 4096), (format!("@mech.part:{th}"), 4096), (format!("@mech.auto:{th}"), 4096), ("@view.at".to_string(), 4096),
                 // the tiles, with what the focused one shows (its board, sheet or Gerber set), and that the project's remembered layout had its turn in this window
                 (format!("@view.board:{th}"), 4096), (format!("@view.sheet:{th}"), 4096), (format!("@view.gerbers:{th}"), 32), (format!("@view.mem:{th}"), 32)] {
                 if let Some(t) = cd.get(&k).and_then(|v| within(v, n)).filter(|t| !t.is_empty()) { d.insert(k, json!(t)); }
@@ -138,6 +138,8 @@ impl ViewActor {
             drafts = d; info = i;
         } else {
             let mut d = self.held_drafts.clone();
+            // setup was ended and its save is answered, whatever the answer: what is saved says the rest (present/onboard.rs `leaving`)
+            if d.get("@ob.leaving").and_then(Value::as_str).is_some_and(|id| !id.parse().is_ok_and(|id| self.sent.contains(&id))) { d.remove("@ob.leaving"); }
             let mut i = self.held_info.clone();
             i.retain(|k, _| !k.starts_with("drive.") && k != "local.hub.view");   // Actor.info.current, Actor.refresh's Map.del
             if !same {
@@ -416,6 +418,12 @@ pub fn record_reply_bound_m(client: u64, kind: &str, method: &str, reply: &Value
     a.record_reply_bound(kind, reply, view, target);
     if let Some(last) = a.reads.last_mut() { last.1["method"] = json!(method); }
 }
+/// `record_answer` that also names the method the reply answers, as `record_reply_bound_m` does.
+pub fn record_answer_m(client: u64, kind: &str, method: &str, reply: &Value) {
+    let mut m = ACTORS.lock().unwrap(); let a = m.entry(client).or_default();
+    a.record_answer(kind, reply);
+    if let Some(last) = a.reads.last_mut() { last.1["method"] = json!(method); }
+}
 pub fn record_answer(client: u64, kind: &str, reply: &Value) { ACTORS.lock().unwrap().entry(client).or_default().record_answer(kind, reply); }
 pub fn record_reply(client: u64, kind: &str, reply: &Value) { ACTORS.lock().unwrap().entry(client).or_default().record_reply(kind, reply); }
 /// The reads recorded since the last V request, for `reads` in the next one.
@@ -503,6 +511,20 @@ mod tests {
         for bad in [tiles(crate::present::layout::MAX_TILES + 1), "{}".into(), "not json".into(), two.replace("\"focus\":\"t1\"", "\"focus\":\"t9\""), two.replacen("\"source\":\"\"", "\"source\":\"../x\"", 1), format!("{two}{}", " ".repeat(65536))] {
             let d = taken(&bad); assert!(d.get("@view.layout:t1").is_none(), "{bad:.80}"); assert_eq!(d["@view:t1"], "board", "one page is left");
         }
+    }
+
+    /// Setup ended: the mark stays with the view while its save is under way, wherever the person goes meanwhile, and is gone with the answer. A new connection
+    /// (the hub or the window started again) never takes it from the page.
+    #[test] fn setups_mark_of_a_save_under_way_goes_with_its_answer() {
+        let c = 9_000_771; let mut pol = json!({"session": pol("t1", &[("@ob.leaving", "7")]), "cmds": [{"type": "send", "text": "{\"id\":7,\"m\":\"setting.set\"}"}]});
+        apply_in_place(c, "v1", &req("thread", "t1"), &mut pol);
+        assert_eq!(input(c, "v1", &req("thread", "t1"))["drafts"]["@ob.leaving"], "7");
+        assert_eq!(input(c, "v2", &req("bot", "b1"))["drafts"]["@ob.leaving"], "7", "another page meanwhile");
+        replied(c, 6); assert_eq!(input(c, "v1", &req("thread", "t1"))["drafts"]["@ob.leaving"], "7", "another request's answer");
+        replied(c, 7); assert!(!has(&input(c, "v1", &req("thread", "t1")), "@ob.leaving"));
+        let mut page = req("thread", "t1"); page["session"]["drafts"]["@ob.leaving"] = json!("7");
+        assert!(!has(&ViewActor::default().input("v1", &page), "@ob.leaving"));
+        forget(c);
     }
 
     #[test] fn the_policys_local_memory_stays_with_the_view_and_never_reaches_the_client() {

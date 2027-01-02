@@ -15,10 +15,17 @@ pub const H: f32 = 132.;
 /// A comment never goes without its names and screenshot.
 const WAIT_CAPTURE_MS: u64 = 8000;
 
+const THUMB: (f32, f32) = (96., 72.);
+
+fn preview_size((w, h): (u32, u32)) -> (f32, f32) {
+    super::images::fit(w, h, THUMB.0, THUMB.1)
+}
+
 pub struct KComment {
     pub project: String, pub frame: &'static str, pub thread: String, pub input: Entity<Composer>,
     /// the capture (null until it comes), why it could not be made, and whether Enter is waiting on it (`ask`: which request a timeout belongs to)
     pub cap: Value, pub err: String, pub post_on_capture: bool, pub ask: u32,
+    pub posting: Option<(u64, String)>,
     pub opened: Instant, painted: Arc<AtomicBool>,
     /// The window that focused the field. A native pane event has no GPUI
     /// window, so the pane's host takes focus on its first frame.
@@ -71,7 +78,7 @@ impl Win {
     /// `on`: the frame it is about, when that is known better than from the pane's tab.
     pub fn kcomment_open_on(&mut self, on: Option<&'static str>, window: Option<&mut Window>, cx: &mut Context<Self>) -> bool {
         if self.screens.kcomment.is_some() { return true }
-        let Some(p) = self.screens.kicad.clone() else { eprintln!("GPUI_LOG {}", json!({"kcomment": "no-pane"})); return false };
+        let Some(p) = on.and_then(|k| self.kicad_pane_of(k)).map(|(p, _)| p).or_else(|| self.screens.kicad.clone()) else { eprintln!("GPUI_LOG {}", json!({"kcomment": "no-pane"})); return false };
         let Some((project, frame)) = p.read(cx).comment_target() else { eprintln!("GPUI_LOG {}", json!({"kcomment": "no-editor"})); return false };
         let frame = on.unwrap_or(frame);
         let thread = self.data["thread"]["id"].as_str().unwrap_or("").rsplit('|').next().unwrap_or("").to_string();
@@ -82,7 +89,7 @@ impl Win {
         p.update(cx, |p, cx| { p.hold_keys(true); cx.notify(); });
         let _ = self.tx.try_send(Command::Rpc("editor.kicad.capture".into(), Secret(json!({"project": project, "frame": frame})), "kicad"));
         eprintln!("GPUI_LOG {}", json!({"kcomment": "open", "frame": frame, "at_ms": epoch_ms() as u64}));
-        self.screens.kcomment = Some(KComment { project, frame, thread, input, cap: Value::Null, err: String::new(), post_on_capture: false, ask: 0, opened: Instant::now(), painted: Arc::default(), focused_in: focused_in.into() });
+        self.screens.kcomment = Some(KComment { project, frame, thread, input, cap: Value::Null, err: String::new(), post_on_capture: false, ask: 0, posting: None, opened: Instant::now(), painted: Arc::default(), focused_in: focused_in.into() });
         cx.notify();
         eprintln!("GPUI_LOG {}", json!({"kcomment": "opened", "at_ms": epoch_ms() as u64}));
         true
@@ -91,6 +98,13 @@ impl Win {
     pub fn kcomment_reply(&mut self, method: &str, reply: Value, cx: &mut Context<Self>) {
         let why = if reply["ok"] == true { String::new() } else { crate::hub::rpc_error(&reply) };
         if method == "kicad.comment.post" {
+            if let Some(k) = self.screens.kcomment.as_mut() {
+                if let Some((_, sent)) = k.posting.take() {
+                    if reply["ok"] == true && k.input.read(cx).content.as_ref() == sent {
+                        return self.kcomment_close(cx)
+                    }
+                }
+            }
             if !why.is_empty() { self.note = crate::i18n::tf("gpui.kcomment.not.posted", &[("why", trs(&why).into())]); }
             return cx.notify()
         }
@@ -102,9 +116,10 @@ impl Win {
         if k.post_on_capture && !k.cap.is_null() { self.kcomment_post(cx) }
         cx.notify();
     }
-    /// Enter: posted into the thread, the window shut, the keyboard back to KiCad. Before the capture is in, it waits for it (a moment at most).
+    /// Enter: after the hub takes these words the window shuts, the keyboard back to KiCad. Before the capture is in, it waits for it (a moment at most).
     pub fn kcomment_post(&mut self, cx: &mut Context<Self>) {
         let Some(k) = self.screens.kcomment.as_mut() else { return };
+        if k.posting.is_some() { return }
         let note = k.input.read(cx).content.to_string();
         if k.cap.is_null() {
             if k.post_on_capture { return } // already waiting: the capture posts it
@@ -125,13 +140,17 @@ impl Win {
         let Some(p) = post_params(&k.cap, &note, &k.thread) else { return };
         if k.thread.is_empty() { self.note = trs("A comment from KiCad needs an open thread."); return cx.notify() }
         eprintln!("GPUI_LOG {}", json!({"kcomment": "post", "ms": ms(k.opened), "note_chars": note.chars().count(), "references": p["names"]["references"], "image": p["image"]}));
-        let _ = self.tx.try_send(Command::Rpc("kicad.comment.post".into(), Secret(p), "kicad"));
-        self.kcomment_close(cx);
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x6b63 << 48);
+        let tag = NEXT.fetch_add(1, Ordering::Relaxed);
+        if self.tx.try_send(Command::Ask("kicad.comment.post".into(), p, tag)).is_ok() {
+            k.posting = Some((tag, note));
+        } else { self.note = trs("The hub is not reachable. Try again."); }
+        cx.notify();
     }
     /// Shut (Esc, or after a post): the keyboard back to the editor.
     pub fn kcomment_close(&mut self, cx: &mut Context<Self>) {
-        if self.screens.kcomment.take().is_none() { return }
-        if let Some(p) = self.screens.kicad.clone() { p.update(cx, |p, cx| p.give_keys(cx)); }
+        let Some(k) = self.screens.kcomment.take() else { return };
+        if let Some((p, _)) = self.kicad_pane_of(k.frame) { p.update(cx, |p, cx| p.give_keys(cx)); }
         eprintln!("GPUI_LOG {}", json!({"kcomment": "closed"}));
         cx.notify();
     }
@@ -145,8 +164,9 @@ pub fn view(w: &Win, cx: &mut Context<Win>, light: bool, window: &mut Window) ->
     // Only one window can register the field's input handler. A shortcut in
     // GPUI stays where it was pressed. A chord from KiCad follows its pane,
     // including when the viewer or the editor has a window of its own.
-    let editor = w.screens.kicad_window.or(w.screens.detach.window).unwrap_or(w.script_window);
-    let owner = k.focused_in.get().filter(|h| *h == w.script_window || Some(*h) == w.screens.detach.window || Some(*h) == w.screens.kicad_window).unwrap_or(editor);
+    let at = w.kicad_pane_of(k.frame);
+    let editor = at.as_ref().map_or_else(|| w.kicad_home(), |(_, window)| *window);
+    let owner = k.focused_in.get().filter(|h| *h == w.script_window || Some(*h) == w.screens.detach.window || Some(*h) == w.screens.kicad_window || w.screens.kicad_parts.iter().any(|p| p.window == *h)).unwrap_or(editor);
     if window.window_handle() != owner { return None }
     let focus = k.input.focus_handle(cx);
     if k.focused_in.replace(Some(owner)) != Some(owner) {
@@ -155,7 +175,7 @@ pub fn view(w: &Win, cx: &mut Context<Win>, light: bool, window: &mut Window) ->
     }
     let win = window.viewport_size();
     let c = |n: &str| theme::color(light, n);
-    let pane = w.screens.kicad.as_ref().filter(|_| owner == editor).and_then(|p| p.read(cx).at_px).map(|b| (f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height)));
+    let pane = at.as_ref().map(|(p, _)| p).filter(|_| owner == editor).and_then(|p| p.read(cx).at_px).map(|b| (f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height)));
     let (x, y) = place(pane, (f32::from(win.width), f32::from(win.height)));
     let (line, tone) = match names_line(&k.cap, 8) {
         Some(l) => (l, "text"),
@@ -167,8 +187,13 @@ pub fn view(w: &Win, cx: &mut Context<Win>, light: bool, window: &mut Window) ->
     let img = k.cap["image"].as_str().filter(|s| !s.is_empty()).map(|p| format!("/img?path={}", super::attach::enc(p)));
     // the picture's box is there from the first frame (a quiet empty square until the capture's screenshot comes), so nothing moves when it does
     let pic = img.and_then(|u| match w.screens.images.get(w.screens.attacher.target.as_ref(), &u) { super::images::Slot::Ready(im) => Some(im), _ => None });
-    let thumb = div().w(px(96.)).h(px(72.)).flex_none().overflow_hidden().bg(c("raise"))
-        .children(pic.map(|im| gpui::img(ImageSource::Image(im)).w(px(96.)).h(px(72.)).object_fit(ObjectFit::Contain)));
+    // GPUI applies the image aspect ratio during layout, before ObjectFit. A portrait
+    // laid out at the full box width would put the bottom of the selection outside it.
+    let thumb = div().w(px(THUMB.0)).h(px(THUMB.1)).flex_none().flex().items_center().justify_center().overflow_hidden().bg(c("raise"))
+        .children(pic.map(|im| {
+            let (width, height) = super::images::dims(&im.bytes).map(preview_size).unwrap_or(THUMB);
+            gpui::img(ImageSource::Image(im)).flex_none().w(px(width)).h(px(height)).object_fit(ObjectFit::Contain)
+        }));
     let (opened, painted) = (k.opened, k.painted.clone());
     let card = div().id("kcomment").key_context("KComment").absolute().left(px(x)).top(px(y)).w(px(W)).flex().flex_col().gap_2().p_3()
         .bg(c("panel")).border_1().border_color(c("accent")).text_color(c("text")).text_size(crate::scale::tpx(13.)).occlude()
@@ -188,6 +213,11 @@ pub fn view(w: &Win, cx: &mut Context<Win>, light: bool, window: &mut Window) ->
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+    #[test] fn the_preview_fits_both_ends_of_the_selection() {
+        assert_eq!(preview_size((400, 800)), (36., 72.));
+        assert_eq!(preview_size((800, 400)), (96., 48.));
+        assert_eq!(preview_size((800, 800)), (72., 72.));
+    }
     #[test] fn enter_posts_the_capture_with_the_note_never_the_note_alone() {
         let cap = json!({"project": "/p/a.kicad_pro", "frame": "FK_PCB", "names": {"references": ["U3"]}, "image": "/h/kicad-comments/a-c1.png", "note": ""});
         let p = post_params(&cap, " move it ", "t1").unwrap();
@@ -197,3 +227,26 @@ mod tests {
         assert!(post_params(&json!({"names": {}}), "", "t1").is_none(), "nothing to say");
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+crate::screens::text_bounds::isolated_window!(r154_comment, |a, cx, rx| {
+    let input = cx.new(|cx| Composer::with_context(cx, "AskInput"));
+    input.update(cx, |i,cx| i.set("mine".into(),cx));
+    a.screens.kcomment = Some(KComment {
+        project: "p".into(), frame: "board", thread: "t1".into(), input,
+        cap: json!({}), err: String::new(), post_on_capture: false, ask: 0, posting: None,
+        opened: Instant::now(), painted: Arc::default(), focused_in: None.into(),
+    });
+    a.kcomment_post(cx);
+    assert!(rx.try_recv().is_ok());
+    a.kcomment_reply("kicad.comment.post", json!({"ok":false,"error":"busy"}), cx);
+    assert_eq!(a.screens.kcomment.as_ref().unwrap().input.read(cx).content.as_ref(), "mine");
+    a.kcomment_post(cx);
+    let field = a.screens.kcomment.as_ref().unwrap().input.clone();
+    field.update(cx, |i,cx| i.set("later".into(),cx));
+    a.kcomment_reply("kicad.comment.post", json!({"ok":true}), cx);
+    assert_eq!(a.screens.kcomment.as_ref().unwrap().input.read(cx).content.as_ref(), "later");
+    a.kcomment_post(cx);
+    a.kcomment_reply("kicad.comment.post", json!({"ok":true}), cx);
+    assert!(a.screens.kcomment.is_none());
+});

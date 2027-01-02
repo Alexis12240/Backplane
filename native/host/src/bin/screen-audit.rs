@@ -40,7 +40,7 @@ mod commands { pub mod clone { pub fn parse_address(_: &str) -> Option<()> { Non
 #[path="../session/select.rs"] #[allow(dead_code)] pub mod select;
 #[path="../session/pages.rs"] #[allow(dead_code)] pub mod pages;
 mod session {
-    pub use crate::{composer, patch, pages};
+    pub use crate::{composer, patch, pages, select};
 }
 #[path="../present/tokstats.rs"] #[allow(dead_code)] pub mod tokstats;
 #[path="../present/tz.rs"] #[allow(dead_code)] mod tz;
@@ -54,12 +54,33 @@ mod settings { pub mod order { pub use crate::order_view::*; } pub mod models {
     pub fn info_value() -> std::sync::Arc<serde_json::Value> { std::sync::Arc::new(serde_json::Value::Null) }
     pub use crate::model_compat::sanitize_model;
 }
+    // the name of the goal an edit began from (settings/fab.rs): the audit saves none, the text stands for itself
+    pub mod fab { pub fn intent_base(intent: &str) -> String { intent.trim().into() } }
     // the dialog's picture of a settings proposal (settings/proposal.rs) needs the hub: the audit draws the plain card
-    pub mod proposal { pub const TOOL: &str = "settings_proposal"; pub fn card_of(_: &str, _: &str, _: &dyn Fn(&str) -> Option<String>) -> Option<serde_json::Value> { None } }
+    pub mod proposal { pub const TOOL: &str = "settings_proposal"; pub fn card_of(_: &str, _: &str, _: &dyn Fn(&str) -> Option<String>) -> Option<serde_json::Value> { None }
+        pub fn invalidate(_: &[serde_json::Value], _: &[(&str, &str)], _: &dyn Fn(&str) -> Option<String>, _: u64) -> Vec<serde_json::Value> { vec![] }
+        pub fn pending_after(_: &[(String, String)], _: &[serde_json::Value], _: u64) -> Vec<serde_json::Value> { vec![] } }
+    pub mod registry { pub fn now(_: &str, _: &dyn Fn(&str) -> Option<String>, _: &dyn Fn(&str) -> Option<String>) -> Option<String> { None } }
 }
 #[path="../present/suggest.rs"] #[allow(dead_code)] mod suggest;
 #[path="../present/thread.rs"] #[allow(dead_code)] pub mod thread;
+#[path="../present/spelling.rs"] #[allow(dead_code)] mod spelling;
+/// Threads, projects and rooms are named from the running hub and its mirrors (present/reflabel.rs): the audit has neither, so a reference stays as written.
+#[allow(dead_code)] mod reflabel {
+    use crate::{md::refs::Ref, state::State};
+    use serde_json::Value;
+    #[derive(Clone, Debug, PartialEq, Eq)] pub struct Label;
+    pub struct Names<'a> { pub local: &'a State, pub far: &'a [(String, &'a State)], pub here: &'a str }
+    impl Names<'_> { pub fn label(&self, _: &Ref, _: &str) -> Option<Label> { None } }
+    pub fn here() -> String { String::new() }
+    pub fn here_gen() -> u64 { 0 }
+    pub fn may(_: &str) -> bool { false }
+    pub fn apply(_: &mut [Value], _: &mut dyn FnMut(&Ref) -> Option<Label>) {}
+    pub fn links_with(_: &str, _: &mut dyn FnMut(&Ref) -> Option<Label>) -> Vec<Value> { vec![] }
+    #[cfg(test)] pub fn as_recorded(_: &mut Value) {}
+}
 #[path="../present/badge.rs"] #[allow(dead_code)] mod badge;
+#[path="../present/launched.rs"] #[allow(dead_code)] pub mod launched;
 #[path="../present/mailpush.rs"] #[allow(dead_code)] mod mailpush;
 #[path="../present/pushtext.rs"] #[allow(dead_code)] mod pushtext;
 #[path="../present/window.rs"] #[allow(dead_code)] mod window;
@@ -73,6 +94,14 @@ mod settings { pub mod order { pub use crate::order_view::*; } pub mod models {
 #[path = "../solidcraft/catalog.rs"] #[allow(dead_code)] pub mod sc_catalog;
 mod solidcraft {
     pub use crate::sc_catalog as catalog;
+    /// The audit's projects have no list of their own for the Mechanical tab.
+    pub mod mechtab {
+        use serde_json::Value;
+        pub fn generation() -> u64 { 0 }
+        pub fn over(_: &str, config: Value) -> Value { config }
+        pub fn extras(_: &str, _: impl Fn(&str) -> bool) -> Vec<String> { vec![] }
+        pub fn keeps(_: &str, _: &str) -> bool { true }
+    }
     fn ends(p: &str, exts: &[&str]) -> bool { let l = p.to_ascii_lowercase(); exts.iter().any(|e| l.len() > e.len() && l.ends_with(e)) }
     pub fn is_cad(p: &str) -> bool { crate::files::fm::is_cad(p) }
     pub fn is_design(p: &str) -> bool { ends(p, &[".sc", ".solidcraft"]) }
@@ -85,7 +114,7 @@ mod identity_context {
     pub fn browser(_: &Value, _: &str) -> (String, String) { Default::default() }
     pub fn far_exists(_: &str, _: &str) -> Option<bool> { None }
 }
-mod present { pub use crate::{keys, ready, swarm_need, tokstats}; #[cfg(any(all(target_os = "linux", target_env = "gnu"), test))] pub use crate::thread; }
+mod present { pub use crate::{keys, launched, ready, swarm_need, tokstats}; pub(crate) use crate::spelling; #[cfg(any(all(target_os = "linux", target_env = "gnu"), test))] pub use crate::thread; }
 // the issue links' repository (present/thread.rs): the audit reads no project's git config, so it links nothing
 mod mirror { pub fn origin_of_root(_: &str) -> String { String::new() } }
 /// kicad/follow.rs keeps the hub to redraw the views after a follow; the audit has none.

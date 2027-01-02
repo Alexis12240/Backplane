@@ -1,5 +1,23 @@
 import Foundation
 
+struct TermListLoad {
+    private var request = 0
+    private(set) var problem = ""
+    private(set) var loaded = false
+
+    mutating func begin() -> Int {
+        request += 1
+        problem = ""
+        return request
+    }
+    mutating func finish(_ id: Int, error: String = "") -> Bool {
+        guard id == request else { return false }
+        problem = error
+        loaded = error.isEmpty
+        return loaded
+    }
+}
+
 // A terminal's output as the hub streams it (docs/PHONE-DATA.md, Terminals; native/host/src/term/stream.rs): each run `g` counts the bytes it printed, `o`, and every
 // live frame says where its bytes start. This is the offset rule (`merge`, the same cases as stream.rs's tests) and what a phone does with one push (`apply`).
 // Pure: no socket, no screen.
@@ -7,6 +25,21 @@ enum TermMerge: Equatable {
     case skip            // it holds all of it already
     case take(Int)       // feed the frame's bytes from this index on; it then holds up to `o + len`
     case gap             // bytes between are missing: ask `term.read {from: held}`
+}
+
+struct TermStop {
+    private(set) var busy = false
+    private(set) var problem = ""
+    mutating func begin() -> Bool {
+        guard !busy else { return false }
+        busy = true
+        problem = ""
+        return true
+    }
+    mutating func finish(_ error: String = "") {
+        busy = false
+        problem = error
+    }
 }
 
 /// What the phone holds of a terminal: run `g` up to offset `o`.

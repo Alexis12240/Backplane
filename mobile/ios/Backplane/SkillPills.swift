@@ -261,14 +261,14 @@ struct MentionToken {
     }
 
     private static func valid(_ c: Character, for sigil: Character) -> Bool {
-        (c.isASCII && (c.isLetter || c.isNumber)) || "_-".contains(c)
+        c.isLetter || c.isNumber || "_-".contains(c)
             || (sigil == "~" && c == ".") || (sigil == "&" && "/.:+[]".contains(c)) || (sigil == "$" && c == ":")
     }
 }
 
 /// A hub-selected edit in the same UTF-16 coordinates as the composer's selection.
 struct CommandMenu: Decodable {
-    struct Item: Decodable { let label, desc, insert: String }
+    struct Item: Decodable, Equatable { let label, desc, insert: String }
     let start, end: Int
     let hint: String
     let showError, mentions: Bool?

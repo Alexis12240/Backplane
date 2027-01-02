@@ -40,6 +40,7 @@ pub const MAX_LINES: f32 = 12.0;
 /// `*` for every byte of every character, so a byte offset in the secret is the same offset in what is shown.
 pub fn mask(s: &str) -> String { let mut o = String::with_capacity(s.len()); for ch in s.chars() { if ch == '\n' { o.push('\n'); } else { for _ in 0..ch.len_utf8() { o.push('*'); } } } o }
 
+#[derive(Clone)]
 pub enum ComposerEvent {
     RemoveImages(Vec<usize>),
     /// A clipboard image (encoded bytes and extension).
@@ -178,6 +179,7 @@ fn owns_keyboard(active: bool, focused: bool, native_keys: bool) -> bool {
 pub struct Composer {
     pub native_keys: bool,
     focus: FocusHandle,
+    ask_groups: Vec<FocusHandle>,
     ed: Editor,
     pub content: SharedString,
     /// Set by the window each frame: the suggestion popup is showing, so Up/Down/Tab drive it.
@@ -237,7 +239,7 @@ impl Composer {
     /* i18n-ok: key contexts */ pub fn new(cx: &mut Context<Self>) -> Self { Self::with_context(cx, "Composer") }
     /// A composer with its own key context: "Composer" sends on Enter (main.rs), "AskInput" emits Submit.
     pub fn with_context(cx: &mut Context<Self>, ctx: &'static str) -> Self {
-        /* i18n-ok: the hint, drawn through trs by shown_placeholder */ Self { native_keys: false, blink: Default::default(), light: false, masked: false, max_lines: MAX_LINES, ctx, focus: cx.focus_handle().tab_stop(tabs_between_fields(ctx)), ed: Editor::default(), content: "".into(), popup_open: false, pills: Default::default(), placeholder: "Ask anything: @bot, >thread, ~machine, %project, #room, &model, $skill, /btw".into(),
+        /* i18n-ok: the hint, drawn through trs by shown_placeholder */ Self { native_keys: false, blink: Default::default(), light: false, masked: false, max_lines: MAX_LINES, ctx, ask_groups: vec![], focus: cx.focus_handle().tab_stop(tabs_between_fields(ctx)), ed: Editor::default(), content: "".into(), popup_open: false, pills: Default::default(), placeholder: "Ask anything: @bot, >thread, ~machine, %project, #room, &model, $skill, /btw".into(),
             ghost: None, rows: Default::default(), measured: Default::default(), bounds: None, line_height: px(20.), scroll_y: px(0.), scroll_x: px(0.), total_h: px(0.), painted_w: None, followed: None, selecting: false, elsewhere: false, recalled: None,
             code: ctx == "CodeInput", syntax: Chips::default(), marks: vec![], gutter: 0. }
     }
@@ -251,6 +253,8 @@ impl Composer {
     }
 
     pub fn set(&mut self, text: String, cx: &mut Context<Self>) { self.ed.set(&text); self.pills.live = None; self.sync(cx); }
+    /// `set` for a draft the hub gives back at a time of its own: a word the input method is composing is kept after it.
+    pub fn set_while_composing(&mut self, text: &str, cx: &mut Context<Self>) { self.ed.set_while_composing(text); self.pills.live = None; self.sync(cx); }
     /// The draft's reference words as the hub knows them (word, a `$word` that names no skill): the box draws each as a pill. True when that changed what is drawn.
     pub fn set_skills(&mut self, known: Vec<(String, bool)>, cx: &mut Context<Self>) -> bool { if self.pills.known == known { return false } self.pills.known = known; cx.notify(); true }
     /// The draft's pills as the text is shaped with them: its sigil in the accent and the rest of the word in `text`, the colour around it; a `$word`
@@ -268,10 +272,7 @@ impl Composer {
     pub fn reveal_caret(&mut self, cx: &mut Context<Self>) { self.followed = None; cx.notify(); }
     /// Replace the draft text and place the caret at UTF-8 byte offset `caret` (clamped to a char boundary).
     pub fn set_with_caret(&mut self, text: String, caret: usize, cx: &mut Context<Self>) {
-        self.ed.set(&text); self.pills.live = None;
-        let mut c = caret.min(self.ed.text().len());
-        while c > 0 && !self.ed.text().is_char_boundary(c) { c -= 1; }
-        self.ed.place(c, false);
+        self.ed.pick(&text, caret); self.pills.live = None;
         self.sync(cx);
     }
     pub fn dictate(&mut self, range: std::ops::Range<usize>, with: &str, caret: usize, cx: &mut Context<Self>) { self.ed.dictate(range, with, caret); self.pills.live = None; self.sync(cx); }
@@ -386,7 +387,22 @@ impl Composer {
     fn down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) { if self.popup_open { cx.emit(ComposerEvent::PopupMove(1)); } else if self.recalling() && recalled_at(self.ed.text(), self.recalled.as_ref()).is_some() { cx.emit(ComposerEvent::Recall(1)); } else { self.vertical(1, false, cx); } }
     /// Up and Down bring back sent messages: the main message box only, while it is empty or shows a recalled message as it was brought back.
     /* i18n-ok: a key context */ fn recalling(&self) -> bool { self.ctx == "Composer" && untouched(self.ed.text(), self.recalled.as_ref()) }
-    fn tab(&mut self, _: &Tab, window: &mut Window, cx: &mut Context<Self>) { if self.code { return self.edit(cx, |e| e.insert("    ")); } if self.popup_open { cx.emit(ComposerEvent::PopupPick); } else if !self.take_ghost(cx) && tabs_between_fields(self.ctx) { window.focus_next(); } }
+    pub(super) fn set_ask_groups(&mut self, groups: Vec<FocusHandle>) {
+        // Even if the cards are the only tab stops, either end returns to the message.
+        self.focus = self.focus.clone().tab_stop(!groups.is_empty());
+        self.ask_groups = groups;
+    }
+    fn tab(&mut self, _: &Tab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.code { return self.edit(cx, |e| e.insert("    ")); }
+        if self.popup_open { return cx.emit(ComposerEvent::PopupPick); }
+        if self.take_ghost(cx) { return }
+        if tabs_between_fields(self.ctx) { window.focus_next(); }
+        else if let Some(first) = self.ask_groups.first() {
+            first.focus(window);
+            window.focus_next();
+            if !self.ask_groups.iter().any(|h| h.contains_focused(window, cx)) { self.focus.focus(window); }
+        }
+    }
     fn back_tab(&mut self, _: &BackTab, window: &mut Window, _: &mut Context<Self>) { if !self.popup_open && tabs_between_fields(self.ctx) { window.focus_prev(); } }
     fn sel_up(&mut self, _: &SelUp, _: &mut Window, cx: &mut Context<Self>) { self.vertical(-1, true, cx); }
     fn sel_down(&mut self, _: &SelDown, _: &mut Window, cx: &mut Context<Self>) { self.vertical(1, true, cx); }
@@ -1090,6 +1106,12 @@ mod tests {
             key("ctrl-z", cx); assert_eq!(text(cx), "", "taken back out"); assert!(ed.read(cx).ghost_shown().is_some());
             ed.update(cx, |c, cx| c.set("x".into(), cx));
             key("tab", cx); assert_eq!(text(cx), "x");
+            // letters as the window gives them go back word by word
+            for k in ["space", "o", "n", "e", "space", "t", "w", "o"] { key(k, cx); } assert_eq!(text(cx), "x one two");
+            key("ctrl-z", cx); assert_eq!(text(cx), "x one "); key("ctrl-z", cx); assert_eq!(text(cx), "x "); key("ctrl-shift-z", cx); assert_eq!(text(cx), "x one ");
+            // a picked row of the list over the box is one step, and what was typed before it comes back too
+            ed.update(cx, |c, cx| c.set_with_caret("x one >beta ".into(), 12, cx)); assert_eq!(ed.read(cx).editor().head(), 12);
+            key("ctrl-z", cx); assert_eq!(text(cx), "x one "); key("ctrl-z", cx); assert_eq!(text(cx), "x ");
             let events = events.clone();
             cx.spawn(async move |cx| cx.update(move |cx| { assert!(!events.borrow().contains(&"submit"), "Tab sent it"); cx.quit() })).detach();
         });

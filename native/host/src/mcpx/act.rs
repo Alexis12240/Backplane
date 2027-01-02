@@ -14,7 +14,6 @@ fn cleared(view: &str) -> Map<String, Value> {
 /// A press: the page state to merge, or why it was refused.
 pub async fn act(m: &Arc<Mcpx>, action: &str, value: &str, ui: &Ui<'_>) -> Result<Map<String, Value>, String> {
     if let Some(p) = page::step(ui, action, value) { return Ok(p) }
-    let info: Value = m.info().await;
     let r = match action {
         "mcp-add" => {
             let f = page::form_servers(ui, &m.list().ids()).map_err(|e| if e.is_empty() { "Paste a config snippet or a command".to_string() } else { e })?;
@@ -28,7 +27,7 @@ pub async fn act(m: &Arc<Mcpx>, action: &str, value: &str, ui: &Ui<'_>) -> Resul
         }
         "mcp-gallery" => { let s = m.gallery_server(value, &ui_s(ui, "mgarg"))?; let ids = m.add(vec![s], &[], "person").await?; Ok(cleared(&format!("open:{}", ids[0]))) }
         "mcp-toggle" => { m.change(|l| { let s = l.servers.iter_mut().find(|s| s.id == value).ok_or("no such server")?; s.enabled = !s.enabled; Ok(()) }).await?; Ok(Map::new()) }
-        "mcp-test" => { m.test_bg(value); Ok(Map::new()) }
+        "mcp-test" => { m.request_check(value)?; Ok(Map::new()) }
         "mcp-remove" => {
             // `m.change` centrally deletes vaulted OAuth tokens, clears in-memory OAuth state, and triggers revocation.
             let gone = m.change(|l| { let i = l.servers.iter().position(|s| s.id == value).ok_or("no such server")?; Ok(l.servers.remove(i)) }).await?;
@@ -69,7 +68,7 @@ pub async fn act(m: &Arc<Mcpx>, action: &str, value: &str, ui: &Ui<'_>) -> Resul
             Ok(Map::new())
         }
         "mcp-pcbparts" => { set(&m.hub, svc::PCBPARTS_KEY, if value == "off" { "off" } else { "on" }).await?; m.publish().await; Ok(Map::new()) }
-        "mcp-allow" => { let (p, v) = value.split_once('=').ok_or("project=allow|ask")?; if !info["projects"].as_array().into_iter().flatten().any(|x| x[0] == p) { return Err("no such project".into()) }
+        "mcp-allow" => { let (p, v) = value.split_once('=').ok_or("project=allow|ask")?; if !m.info().await["projects"].as_array().into_iter().flatten().any(|x| x[0] == p) { return Err("no such project".into()) }
             set(&m.hub, &svc::allow_key(p), if v == "allow" { "allow" } else { "" }).await?; m.publish().await; Ok(Map::new()) }
         "mcp-scan" => { m.scan_imports().await; m.publish().await; Ok(Map::new()) }
         "mcp-import" => {
@@ -141,6 +140,7 @@ impl RpcHandler for PageRpc {
                     match m.start_oauth(&value, mode).await {
                         Ok((_aid, url)) => { open_url = url; if !from_desktop { m.set_notice("") } }
                         Err(e) => {
+                            let e = crate::settings::mask::mask(&e);
                             if from_desktop { m.set_notice(&e); m.publish().await; }
                             return vec![json!({"t":"reply","id":id,"ok":false,"error":e})]
                         }
@@ -148,7 +148,11 @@ impl RpcHandler for PageRpc {
                 } else {
                     match act(&m, &action, &value, &Ui { get: &get }).await {
                         Ok(patch) => { for (k, v) in patch { if v.is_null() { cleared.push(k.clone()); ui_state.remove(&k); } else { ui_state.insert(k, v); } } if !from_desktop { m.set_notice("") } }
-                        Err(e) => { if from_desktop { m.set_notice(&e); m.publish().await; } return vec![json!({"t":"reply","id":id,"ok":false,"error":e})] }
+                        Err(e) => {
+                            let e = crate::settings::mask::mask(&e);
+                            if from_desktop { m.set_notice(&e); m.publish().await; }
+                            return vec![json!({"t":"reply","id":id,"ok":false,"error":e})]
+                        }
                     }
                     if action == "mcp-view" && value == "import" { m.scan_imports().await; }
                 }

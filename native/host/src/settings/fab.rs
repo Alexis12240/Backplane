@@ -61,7 +61,7 @@ fn scs_validation(path: &str, o: &Value, root: Option<&Path>) -> String {
             let (Some(want), Some(f)) = (s["dfm"][key].as_str(), file.as_str()) else { continue };
             let rel = dir.join(f);
             if rel.is_absolute() || rel.components().any(|c| matches!(c, std::path::Component::ParentDir)) { v.push(format!("{path}: {f} is outside the project")); continue }
-            match std::fs::read(root.join(&rel)) {
+            match crate::plat::read_file(root.join(&rel)) {
                 Ok(b) => { use sha2::Digest; if hex::encode(sha2::Sha256::digest(&b)) != want { v.push(format!("{path}: {f} changed since its SendCutSend check: run the sendcutsend skill's fab again")) } }
                 Err(_) => v.push(format!("{path}: {f} is missing")),
             }
@@ -93,7 +93,7 @@ pub fn parts_in(files: &[(String, String)], root: Option<&Path>) -> Vec<Value> {
 /// The finish KiCad says for a fab file's board: its `source` board's stackup (from the fab file's folder), else the project's board's.
 pub fn board_finish(cwd: &Path, part: &Value, project_pcb: &str) -> Option<&'static str> {
     let path = part["path"].as_str().unwrap_or("");
-    let fab: Value = std::fs::read_to_string(cwd.join(path)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    let fab: Value = crate::plat::read_text(cwd.join(path)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
     let src = fab["source"].as_str().filter(|s| s.ends_with(".kicad_pcb") && crate::settings::order::safe(s));
     let dir = Path::new(path).parent().map(Path::to_path_buf).unwrap_or_default();
     src.and_then(|s| crate::fab::finish::of_pcb(&cwd.join(&dir).join(s))).or_else(|| (!project_pcb.is_empty()).then(|| crate::fab::finish::of_pcb(Path::new(project_pcb))).flatten())
@@ -333,8 +333,8 @@ pub async fn look(hub: &Arc<Hub>, thread: &str) -> Value {
 pub fn look_in(home: &Path, cwd: Option<&Path>, thread: &str, est_on: bool, server: &str, buy: &[String]) -> Value {
     prof!("fab.look_in");
     let Some(cwd) = cwd else { return card(thread, "", &[], 0, &Value::Null, est_on, &[], "", "") };
-    let intent = std::fs::read_to_string(cwd.join(".backplane/intent.md")).unwrap_or_default();
-    let files: Vec<(String, String)> = find_fab(cwd).into_iter().map(|p| { let t = std::fs::read_to_string(cwd.join(&p)).unwrap_or_default(); (p, t) }).collect();
+    let intent = crate::plat::read_text(cwd.join(".backplane/intent.md")).unwrap_or_default();
+    let files: Vec<(String, String)> = find_fab(cwd).into_iter().map(|p| { let t = crate::plat::read_text(cwd.join(&p)).unwrap_or_default(); (p, t) }).collect();
     let ps = parts_in(&files, Some(cwd));
     // the boards are read where `boards.list` reads them (files/misc.rs): a hardware project's main checkout, never the thread's code worktree,
     // which holds none. Both answers set the same `fab.boards` info, so a card read in the worktree emptied the viewer's Boards menu each time
@@ -623,7 +623,7 @@ fn read_set(home: &Path, cwd: &Path) -> Vec<PathBuf> {
     v.push(cwd.join(".backplane/intent.md")); v.push(droot.join(".backplane.json"));
     for f in find_fab(cwd) {
         let p = cwd.join(&f);
-        if let Some(s) = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|o| o.get("sendcutsend").map(|s| (o["source"].clone(), s["flat"].clone()))) {
+        if let Some(s) = crate::plat::read_text(&p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|o| o.get("sendcutsend").map(|s| (o["source"].clone(), s["flat"].clone()))) {
             let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
             for x in [s.0, s.1].iter().filter_map(Value::as_str) { v.push(dir.join(x)) }
         }
@@ -670,6 +670,21 @@ fn look_kept_racy(home: &Path, cwd: Option<&Path>, thread: &str, est_on: bool, s
     (card, false)
 }
 
+/// Which goal an edit began from, as `fab.intent`'s `base` names it.
+pub fn intent_base(intent: &str) -> String { crate::commands::home::hash(intent.trim().as_bytes()) }
+const INTENT_CHANGED: &str = "The goal was changed while you were editing it, so your text was not saved. It is still in the box. Save again to replace the goal with it, or look at .backplane/intent.md first.";
+/// Writes the goal and notes of the project in `cwd`. A file that is there and cannot be read (no right to, or not UTF-8) looked like no goal to the person, so it is not
+/// written over: the error is what they are told. Nor is one that is no longer the goal the edit began from (`base`; "": the client named none): the error then also
+/// has the present goal's base, and a save that names that one goes through.
+fn write_intent(cwd: &Path, text: &str, base: &str) -> Result<(), (&'static str, Option<String>)> {
+    let d = cwd.join(".backplane"); let f = d.join("intent.md");
+    let Ok(now) = crate::kept::text(&f) else { return Err(("The goal was not saved: the file .backplane/intent.md already there cannot be read. Check that you may open it and that it is saved as UTF-8 text, then save again.", None)) };
+    let now = now.unwrap_or_default(); let is = intent_base(&now);
+    if !base.is_empty() && base != is && now.trim() != text { return Err((INTENT_CHANGED, Some(is))) }
+    let w = || -> std::io::Result<()> { std::fs::create_dir_all(&d)?; crate::kept::replace_text(&f, &format!("{text}\n"), Some(0o644)) };
+    w().map_err(|_| ("the intent could not be written", None))
+}
+
 /// The answer to `fab.look` / `fab.intent` (the hub calls this for `fab.look` itself, to keep the read for the view's policy, and the handler below for `fab.intent`).
 pub async fn reply(hub: &Arc<Hub>, id: &Value, method: &str, p: &Value) -> Value {
     let thread = p.get("thread").and_then(Value::as_str).unwrap_or("");
@@ -686,9 +701,10 @@ pub async fn reply(hub: &Arc<Hub>, id: &Value, method: &str, p: &Value) -> Value
         let Some(cwd) = crate::files::root_of(hub, thread).await else { return json!({"t":"reply","id":id,"ok":false,"error":"This thread has no project folder to keep an intent in."}) };
         {
             let text = p.get("text").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let base = p.get("base").and_then(Value::as_str).unwrap_or("").to_string();
             let c2 = cwd.clone();
-            let w = tokio::task::spawn_blocking(move || -> std::io::Result<()> { let d = c2.join(".backplane"); std::fs::create_dir_all(&d)?; let f = d.join("intent.md"); std::fs::write(&f, format!("{text}\n"))?; std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)) }).await;
-            if !matches!(w, Ok(Ok(()))) { return json!({"t":"reply","id":id,"ok":false,"error":"the intent could not be written"}) }
+            let w = tokio::task::spawn_blocking(move || write_intent(&c2, &text, &base)).await.unwrap_or(Err(("the intent could not be written", None)));
+            if let Err((e, now)) = w { return json!({"t":"reply","id":id,"ok":false,"error":e,"result":{"thread":thread,"base":now}}) }
         }
     }
     json!({"t":"reply","id":id,"ok":true,"result":look(hub, thread).await})
@@ -706,6 +722,11 @@ impl RpcHandler for FabRpc {
 mod tests {
     use super::*;
     fn tmp(n: &str) -> crate::plat::tmp::TempDir { crate::plat::tmp::dir(&format!("fab-{n}")) }
+    #[cfg(unix)] #[test] fn a_fab_file_that_is_a_pipe_holds_up_no_card() {
+        let (d, home) = (tmp("pipe"), tmp("pipe-home")); assert!(std::process::Command::new("mkfifo").arg(d.join("x.fab.json")).status().unwrap().success());
+        let (tx, rx) = std::sync::mpsc::channel(); let (at, h) = (d.to_path_buf(), home.to_path_buf()); std::thread::spawn(move || { let _ = tx.send(look_kept(&h, Some(&at), "t", false, "", &[])); });
+        rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the card never came");
+    }
     #[test] fn an_estimate_must_price_every_part_or_the_label_says_incomplete() {
         let ps = parts(&[("a.fab.json".into(), r#"{"name":"Main","kind":"pcb","features":{}}"#.into()), ("b.fab.json".into(), r#"{"name":"Cover","kind":"3dp","features":{}}"#.into())]);
         let full = json!({"label":"from $12","parts":[{"name":"Main","kind":"pcb","from":8,"problems":[]},{"name":"Cover","kind":"3dp","from":4,"problems":[]}]});
@@ -715,6 +736,51 @@ mod tests {
         let prob = json!({"parts":[{"name":"Main","kind":"pcb","from":null,"problems":["too big","odd"]},{"name":"Cover","kind":"3dp","from":4,"problems":[]}]});
         assert_eq!(note(&ps, &prob, true), "No estimate for Main (a.fab.json): too big; odd");
         assert_eq!(note(&ps, &json!({"error":"x"}), true), "", "a failed estimate says its error, not a part problem"); assert_eq!(note(&ps, &Value::Null, false), "");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn short_write_preserves_the_goal_and_its_edit_base() {
+        use crate::store::short_write;
+        if !short_write::child() { return }
+        let d = tmp("intent-full");
+        let f = d.join(".backplane/intent.md");
+        write_intent(&d, "old goal", "").unwrap();
+        let base = intent_base("old goal");
+        let cap = short_write::limit(4);
+        assert!(write_intent(&d, "the new goal", &base).is_err());
+        drop(cap);
+        assert_eq!(std::fs::read(&f).unwrap(), b"old goal\n");
+        write_intent(&d, "the new goal", &base).unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"the new goal\n");
+    }
+
+    #[test] fn a_goal_file_that_cannot_be_read_is_not_written_over() {
+        let d = tmp("intent-unread"); let f = d.join(".backplane/intent.md");
+        write_intent(&d, "# Goal\na lamp", "").unwrap(); assert_eq!(std::fs::read(&f).unwrap(), b"# Goal\na lamp\n", "no file yet: made");
+        write_intent(&d, "# Goal\na fan", "").unwrap(); assert_eq!(std::fs::read(&f).unwrap(), b"# Goal\na fan\n");
+        // as an editor saves it in Latin-1
+        let latin = b"# Goal\nein Verst\xe4rker\n"; std::fs::write(&f, latin).unwrap();
+        assert!(write_intent(&d, "# Goal\nx", "").unwrap_err().0.contains(".backplane/intent.md")); assert_eq!(std::fs::read(&f).unwrap(), latin);
+        #[cfg(unix)] {
+            // may be written, not read
+            std::fs::write(&f, "# Goal\nmine\n").unwrap(); std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o200)).unwrap();
+            if std::fs::read(&f).is_err() { // (root reads everything)
+                assert!(write_intent(&d, "# Goal\nx", "").is_err()); std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap(); assert_eq!(std::fs::read(&f).unwrap(), b"# Goal\nmine\n");
+            }
+        }
+    }
+    #[test] fn a_goal_changed_since_the_edit_began_is_written_over_only_by_a_second_save() {
+        let d = tmp("intent-changed"); let f = d.join(".backplane/intent.md"); let on_disk = || std::fs::read_to_string(&f).unwrap();
+        write_intent(&d, "# Goal\na lamp", &intent_base("")).unwrap(); let base = intent_base("# Goal\na lamp");
+        write_intent(&d, "# Goal\na red lamp", &base).unwrap(); assert_eq!(on_disk(), "# Goal\na red lamp\n", "nobody else wrote");
+        write_intent(&d, "# Goal\na red lamp", &base).unwrap(); // sent twice: it is what is there
+        std::fs::write(&f, "# Goal\na lamp\n# Parts\na shade\n").unwrap();
+        let (why, now) = write_intent(&d, "# Goal\na blue lamp", &base).unwrap_err(); assert_eq!(why, INTENT_CHANGED); assert!(on_disk().contains("a shade"));
+        // changed once more before the second save: told once more
+        std::fs::write(&f, "# Goal\na lamp\n# Parts\na shade, a bulb\n").unwrap();
+        let (_, now) = write_intent(&d, "# Goal\na blue lamp", &now.unwrap()).unwrap_err(); assert!(on_disk().contains("a bulb"));
+        write_intent(&d, "# Goal\na blue lamp", &now.unwrap()).unwrap(); assert_eq!(on_disk(), "# Goal\na blue lamp\n");
+        std::fs::write(&f, "# Goal\nanother\n").unwrap(); write_intent(&d, "# Goal\nx", "").unwrap(); assert_eq!(on_disk(), "# Goal\nx\n", "a client that names no base saves as before");
     }
     static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
     #[test] fn only_https_or_loopback_order_servers_are_accepted() {

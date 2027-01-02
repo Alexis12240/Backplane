@@ -2,11 +2,12 @@
 // the thread's agent one at a time or as a review. Drawn from the hub's page (`viewer.review`, diff-model.ts); every
 // action is a request the hub decides (`viewer.hunk`, `review.code`). All text goes in as textContent.
 import type { ViewerHostApi } from "../app";
+import { isImeEvent } from "../dom";
 import { renderMarkdown } from "../md";
 import { editorButton, openEditor } from "../editor";
 import {
-  actLabel, commentAnchor, effectiveMode, foldContext, headerParts, hunkOf, hunkStops, lineTarget, splitRows, statusBadge, unplaced,
-  type DiffComment, type DiffFile, type DiffRow, type ReviewPage,
+  actLabel, commentAnchor, effectiveMode, foldContext, headerParts, hunkOf, hunkStops, lineTarget, relocateAnchor, snapshotAnchor, splitRows, statusBadge, unplaced,
+  type AnchorSnapshot, type DiffComment, type DiffFile, type DiffRow, type ReviewPage,
 } from "./diff-model";
 
 export interface PaneHandle { destroy(): void }
@@ -39,7 +40,7 @@ function ago(at: number): string {
 }
 
 interface Selection { file: string; a: number; b: number }
-interface Composer { file: string; a: number; b: number; text: string; reply?: string; edit?: string }
+interface Composer { file: string; a: number; b: number; text: string; reply?: string; edit?: string; anchor?: AnchorSnapshot; gone?: boolean }
 
 export function mountDiffPane(stage: HTMLElement, api: ViewerHostApi, threadId: string): PaneHandle {
   let alive = true;
@@ -49,6 +50,7 @@ export function mountDiffPane(stage: HTMLElement, api: ViewerHostApi, threadId: 
   let modePref = readMode();
   let width = stage.clientWidth || 1200;
   let loading = false;
+  let submitting = false;
   let sel: Selection | null = null;
   let composer: Composer | null = null;
   let confirm: string | null = null;   // "<file>\n<hunk>\n<lines>" of the Discard that waits for its Yes
@@ -57,6 +59,27 @@ export function mountDiffPane(stage: HTMLElement, api: ViewerHostApi, threadId: 
   const shut = new Set<string>();       // files folded away
   const opened = new Set<string>();     // context stretches opened: "<file>:<from>"
   const shown = new Set<string>();      // resolved comments opened
+  // Per-render DOM indices so j/k focus and line-drag selection update in O(|delta|) without DOM walks.
+  const rowEls = new Map<string, Map<number, HTMLElement[]>>();
+  const splitAnchors = new Map<string, Map<number, { after: HTMLElement; side: "is-left" | "is-right" }>>();
+  const hunkEls = new Map<number, HTMLElement>();
+  let pickedRange: { file: string; lo: number; hi: number } | null = null;
+  let selbarEl: HTMLElement | null = null;
+
+  function indexRow(file: string, ri: number, ...nodes: HTMLElement[]): void {
+    if (ri < 0) return;
+    let byRow = rowEls.get(file);
+    if (!byRow) { byRow = new Map(); rowEls.set(file, byRow); }
+    const list = byRow.get(ri);
+    if (list) list.push(...nodes);
+    else byRow.set(ri, nodes);
+  }
+  function indexSplitAnchor(file: string, ri: number, after: HTMLElement, side: "is-left" | "is-right"): void {
+    if (ri < 0) return;
+    let byRow = splitAnchors.get(file);
+    if (!byRow) { byRow = new Map(); splitAnchors.set(file, byRow); }
+    byRow.set(ri, { after, side });
+  }
 
   const root = el("div", "bp-pane bp-diff-pane");
   root.setAttribute("data-testid", "pane-diff");
@@ -80,45 +103,76 @@ export function mountDiffPane(stage: HTMLElement, api: ViewerHostApi, threadId: 
     toastTimer = window.setTimeout(() => { toast.hidden = true; }, undo ? 12000 : 4000);
   }
 
+  function syncComposerAfterReload(): void {
+    if (!composer || composer.edit || composer.reply || !composer.anchor) return;
+    const f = page?.files.find((x) => x.name === composer!.file);
+    const found = f ? relocateAnchor(f.lines, composer.anchor) : null;
+    if (found) {
+      composer.a = found.a;
+      composer.b = found.b;
+      composer.anchor = { ...composer.anchor, l0: found.l0, l1: found.l1 };
+      composer.gone = false;
+      sel = { file: composer.file, a: found.a, b: found.b };
+    } else {
+      composer.gone = true;
+      sel = null;
+      say("Those lines are no longer in the diff.", "error");
+    }
+  }
+
   // ---- requests ----
+  let loadGen = 0;
   async function load(quiet = false): Promise<void> {
+    const gen = ++loadGen;
     if (!quiet) { loading = true; renderBar(); }
     try {
       const res = await api.hub.rpc<{ review?: ReviewPage; nogit?: string }>("viewer.review", { thread: threadId, scope, context });
-      if (!alive) return;
+      if (!alive || gen !== loadGen) return;
       page = res?.review ?? null;
       if (page) { scope = page.scope; context = page.context; }
     } catch (err) {
-      if (!alive) return;
+      if (!alive || gen !== loadGen) return;
       page = null;
       body.replaceChildren(el("div", "bp-pane-empty", err instanceof Error ? err.message : String(err)));
       loading = false; renderBar();
       return;
     }
     loading = false;
+    syncComposerAfterReload();
     render();
   }
   async function hunk(action: string, file: string, id: string, lines?: number[]): Promise<void> {
+    const reqScope = scope;
+    const reqContext = context;
     confirm = null;
     try {
-      const res = await api.hub.rpc<{ review?: ReviewPage; text?: string }>("viewer.hunk", { thread: threadId, scope, context, action, file, hunk: id, ...(lines && lines.length ? { lines } : {}) });
+      const res = await api.hub.rpc<{ review?: ReviewPage; text?: string }>("viewer.hunk", { thread: threadId, scope: reqScope, context: reqContext, action, file, hunk: id, ...(lines && lines.length ? { lines } : {}) });
       if (!alive) return;
-      if (res?.review) page = res.review;
       sel = null;
-      render();
-      say(res?.text ?? "Done", "note", action === "discard" && !!page?.undo);
+      const sameView = scope === reqScope && context === reqContext;
+      if (res?.review && sameView) {
+        loadGen++;
+        loading = false;
+        page = res.review;
+        syncComposerAfterReload();
+        render();
+      } else {
+        render();
+        if (!sameView) void load(true);
+      }
+      say(res?.text ?? "Done", "note", action === "discard" && !!res?.review?.undo);
     } catch (err) {
       if (!alive) return;
       say(err instanceof Error ? err.message : String(err), "error");
       void load(true);
     }
   }
-  async function code(params: Record<string, unknown>, done: string): Promise<boolean> {
+  async function code(params: Record<string, unknown>, done: string, refresh = true): Promise<boolean> {
     try {
       await api.hub.rpc("review.code", { thread: threadId, scope, context, ...params });
       if (!alive) return false;
       if (done) say(done);
-      await load(true);
+      if (refresh) await load(true);
       return true;
     } catch (err) {
       if (alive) say(err instanceof Error ? err.message : String(err), "error");
@@ -127,18 +181,35 @@ export function mountDiffPane(stage: HTMLElement, api: ViewerHostApi, threadId: 
   }
   async function submit(send: boolean): Promise<void> {
     const c = composer;
-    if (!c || !c.text.trim() || !page) return;
-    const text = c.text.trim();
+    if (submitting || !c || !c.text.trim() || !page) return;
+    const text = c.text;
+    submitting = true;
+    render();
     let ok = false;
-    if (c.edit) ok = await code({ op: "edit", id: c.edit, text }, "Comment edited");
-    else if (c.reply) ok = await code({ op: "add", parent: c.reply, text }, "Reply added");
-    else {
-      const f = page.files.find((x) => x.name === c.file);
-      const at = f ? commentAnchor(f.lines, c.a, c.b) : null;
-      if (!at) { say("Those lines are no longer in the diff.", "error"); return; }
-      ok = await code({ op: "add", file: c.file, side: at.side, l0: at.l0, l1: at.l1, text, send }, send ? "Comment sent to the agent" : "Added to your review");
+    try {
+      if (c.edit) ok = await code({ op: "edit", id: c.edit, text }, "Comment edited", false);
+      else if (c.reply) ok = await code({ op: "add", parent: c.reply, text }, "Reply added", false);
+      else {
+        const f = page.files.find((x) => x.name === c.file);
+        const at = f ? (c.anchor ? relocateAnchor(f.lines, c.anchor) : commentAnchor(f.lines, c.a, c.b)) : null;
+        if (!at) {
+          c.gone = true;
+          say("Those lines are no longer in the diff.", "error");
+          return;
+        }
+        ok = await code({ op: "add", file: c.file, side: at.side, l0: at.l0, l1: at.l1, text, send }, send ? "Comment sent to the agent" : "Added to your review", false);
+      }
+      if (ok && alive) {
+        submitting = false;
+        composer = null;
+        sel = null;
+        render();
+        await load(true);
+      }
+    } finally {
+      submitting = false;
+      if (alive && !ok) render();
     }
-    if (ok) { composer = null; sel = null; render(); }
   }
 
   // ---- the bar ----
@@ -213,14 +284,20 @@ export function mountDiffPane(stage: HTMLElement, api: ViewerHostApi, threadId: 
     g.dataset.file = f.name;
     return g;
   }
+  function openNewComposer(f: DiffFile, a: number, b: number): void {
+    sel = { file: f.name, a, b };
+    composer = { file: f.name, a, b, text: "", anchor: snapshotAnchor(f.lines, a, b) ?? undefined };
+    render();
+  }
   function plus(f: DiffFile, ri: number): HTMLElement {
-    const b = btn("+", "bp-diff-plus", "Comment on this line (drag the line numbers for a range)", () => { sel = { file: f.name, a: ri, b: ri }; composer = { file: f.name, a: ri, b: ri, text: "" }; render(); });
+    const b = btn("+", "bp-diff-plus", "Comment on this line (drag the line numbers for a range)", () => openNewComposer(f, ri, ri));
     b.setAttribute("aria-label", "Comment on this line");
     return b;
   }
   function unifiedRow(f: DiffFile, r: DiffRow, ri: number): HTMLElement {
     const row = el("div", `bp-dr${rowClass(r)}${picked(f, ri) ? " is-picked" : ""}${r.s ? " is-staged" : ""}`);
     row.dataset.ri = String(ri);
+    indexRow(f.name, ri, row);
     if (r.k === 3) { row.append(el("span", "bp-diff-no"), el("span", "bp-diff-no"), el("span", "bp-diff-sign"), el("span", "bp-diff-code", r.t)); return row; }
     row.append(gutter(f, ri, r.o, "is-old"), gutter(f, ri, r.n, "is-new"), el("span", "bp-diff-sign", r.k === 1 ? "+" : r.k === 2 ? "−" : ""), codeCell(r, "bp-diff-code"), plus(f, ri));
     return row;
@@ -232,6 +309,7 @@ export function mountDiffPane(stage: HTMLElement, api: ViewerHostApi, threadId: 
     const c = codeCell(r, `bp-diff-code${tone}${side === "r" ? " is-right" : ""}${picked(f, ri) ? " is-picked" : ""}${r.s ? " is-staged" : ""}`);
     c.dataset.ri = String(ri);
     if (r.k !== 0 || side === "r") c.append(plus(f, ri));
+    indexRow(f.name, ri, no, c);
     return [no, c];
   }
 
@@ -285,6 +363,7 @@ export function mountDiffPane(stage: HTMLElement, api: ViewerHostApi, threadId: 
     ta.addEventListener("input", () => { c.text = ta.value; primary.disabled = !ta.value.trim(); if (now) now.disabled = primary.disabled; });
     ta.addEventListener("keydown", (e) => {
       e.stopPropagation();
+      if (isImeEvent(e)) return;
       if (e.key === "Escape") { composer = null; render(); root.focus(); }
       else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); void submit(e.shiftKey && !c.reply && !c.edit); }
     });
@@ -294,10 +373,12 @@ export function mountDiffPane(stage: HTMLElement, api: ViewerHostApi, threadId: 
     const cancel = btn("Cancel", "bp-v-btn", "", () => { composer = null; render(); });
     const now = plain ? btn("Send now", "bp-v-btn", "Send this one comment to the agent at once", () => void submit(true)) : null;
     const primary = btn(c.edit ? "Save" : c.reply ? "Reply" : (page?.held ?? 0) > 0 ? "Add to review" : "Start a review", "bp-v-btn is-primary", plain ? "Keep it with your other comments and send them together" : "", () => void submit(false));
-    primary.disabled = !c.text.trim();
+    cancel.disabled = submitting;
+    primary.disabled = submitting || !c.text.trim();
     if (now) { now.disabled = primary.disabled; now.setAttribute("data-testid", "diff-send-now"); }
     primary.setAttribute("data-testid", "diff-add-review");
     row.append(cancel); if (now) row.append(now); row.append(primary);
+    if (c.gone) box.append(el("div", "bp-diff-note", "Those lines are no longer in the diff. Your text is kept below."));
     box.append(ta, row);
     queueMicrotask(() => { if (ta.isConnected && document.activeElement !== ta) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); } });
     return box;
@@ -308,7 +389,7 @@ export function mountDiffPane(stage: HTMLElement, api: ViewerHostApi, threadId: 
     for (const id of r.c ?? []) { const c = page?.comments.find((x) => x.id === id); if (c) items.push(commentCard(c, false)); }
     const last = sel && sel.file === f.name ? Math.max(sel.a, sel.b) : -1;
     if (last === ri && sel) {
-      if (composer && !composer.reply && !composer.edit && composer.file === f.name) items.push(composerBox());
+      if (composer && !composer.gone && !composer.reply && !composer.edit && composer.file === f.name) items.push(composerBox());
       else if (!composer) items.push(selectionBar(f));
     }
     if (items.length === 0) return null;
@@ -323,7 +404,7 @@ export function mountDiffPane(stage: HTMLElement, api: ViewerHostApi, threadId: 
     const at = commentAnchor(f.lines, s.a, s.b);
     const n = Math.abs(s.a - s.b) + 1;
     barEl.append(el("span", "bp-dc-place", at ? `${f.name}:${at.l0 === at.l1 ? at.l1 : `${at.l0}-${at.l1}`}${at.side === "old" ? " (old)" : ""}` : `${n} rows`));
-    if (at) barEl.append(btn("Comment", "bp-v-btn is-primary", "Comment on these lines (c)", () => { composer = { file: f.name, a: s.a, b: s.b, text: "" }; render(); }));
+    if (at) barEl.append(btn("Comment", "bp-v-btn is-primary", "Comment on these lines (c)", () => openNewComposer(f, s.a, s.b)));
     const t = lineTarget(f.lines, s.a, s.b);
     if (t) for (const a of t.acts) {
       const key = `${f.name}\n${t.hunk}\n${t.lines.join(",")}`;
@@ -336,6 +417,7 @@ export function mountDiffPane(stage: HTMLElement, api: ViewerHostApi, threadId: 
       }
     }
     barEl.append(btn("✕", "bp-diff-link", "Clear the selection (esc)", () => { sel = null; confirm = null; render(); }));
+    selbarEl = barEl;
     return barEl;
   }
 
@@ -344,6 +426,7 @@ export function mountDiffPane(stage: HTMLElement, api: ViewerHostApi, threadId: 
     const h = el("div", `bp-dh${stop === focus ? " is-focus" : ""}`);
     h.setAttribute("data-testid", "diff-hunk");
     h.dataset.stop = String(stop);
+    if (stop >= 0) hunkEls.set(stop, h);
     const parts = headerParts(r.t);
     h.append(el("span", "bp-dh-range", parts.range), el("span", "bp-dh-ctx", parts.context));
     if (r.st === "all") h.append(el("span", "bp-diff-chip is-staged", "Staged"));
@@ -365,6 +448,7 @@ export function mountDiffPane(stage: HTMLElement, api: ViewerHostApi, threadId: 
   function fileBlock(f: DiffFile, fi: number, stops: [number, number][], mode: "split" | "unified"): HTMLElement {
     const block = el("section", `bp-diff-file${shut.has(f.name) ? " is-shut" : ""}`);
     block.setAttribute("data-testid", "diff-file");
+    block.dataset.file = f.name;
     const head = el("header", "bp-diff-file-head");
     const badge = statusBadge(f.status);
     const tog = btn(shut.has(f.name) ? "▸" : "▾", "bp-diff-tog", shut.has(f.name) ? "Show this file" : "Hide this file", () => { if (shut.has(f.name)) shut.delete(f.name); else shut.add(f.name); render(); });
@@ -407,12 +491,18 @@ export function mountDiffPane(stage: HTMLElement, api: ViewerHostApi, threadId: 
     const rows = el("div", `bp-diff-rows is-${mode}`);
     const folds = foldContext(f.lines).filter((x) => !opened.has(`${f.name}:${x.from}`));
     const foldAt = new Map<number, number>(folds.map((x) => [x.from, x.to]));
-    const hidden = (ri: number) => folds.some((x) => ri >= x.from && ri <= x.to);
+    let fk = 0;
+    const hidden = (ri: number) => {
+      while (fk < folds.length && folds[fk].to < ri) fk++;
+      return fk < folds.length && ri >= folds[fk].from;
+    };
     const foldRow = (from: number, to: number) => {
       const b = btn(`⋯ ${to - from + 1} unchanged lines`, "bp-diff-fold", "Show these lines", () => { opened.add(`${f.name}:${from}`); render(); });
       return b;
     };
-    const stopOf = (ri: number) => stops.findIndex(([a, b]) => a === fi && b === ri);
+    const stopByRow = new Map<number, number>();
+    for (let si = 0; si < stops.length; si++) if (stops[si][0] === fi) stopByRow.set(stops[si][1], si);
+    const stopOf = (ri: number) => stopByRow.get(ri) ?? -1;
     if (mode === "unified") {
       f.lines.forEach((r, ri) => {
         if (foldAt.has(ri)) rows.append(foldRow(ri, foldAt.get(ri) as number));
@@ -432,7 +522,12 @@ export function mountDiffPane(stage: HTMLElement, api: ViewerHostApi, threadId: 
           else rows.append(el("div", "bp-diff-wide is-meta", s.full.t));
           continue;
         }
-        rows.append(...splitSide(f, s.left, s.li, "l"), ...splitSide(f, s.right, s.ri, "r"));
+        const leftEls = splitSide(f, s.left, s.li, "l");
+        const rightEls = splitSide(f, s.right, s.ri, "r");
+        rows.append(...leftEls, ...rightEls);
+        const afterEl = rightEls[rightEls.length - 1];
+        if (s.left && s.li !== s.ri) indexSplitAnchor(f.name, s.li, afterEl, "is-left");
+        if (s.right) indexSplitAnchor(f.name, s.ri, afterEl, "is-right");
         // a comment sits under the column it was written on (context is one row on both sides: its comments are on new lines)
         const l = s.left && s.li !== s.ri ? under(f, s.left, s.li) : null, r = s.right ? under(f, s.right, s.ri) : null;
         if (l) { l.classList.add("is-left"); rows.append(l); }
@@ -447,6 +542,11 @@ export function mountDiffPane(stage: HTMLElement, api: ViewerHostApi, threadId: 
   function render(): void {
     renderBar();
     if (!page) return;
+    rowEls.clear();
+    splitAnchors.clear();
+    hunkEls.clear();
+    selbarEl = null;
+    pickedRange = sel ? { file: sel.file, lo: Math.min(sel.a, sel.b), hi: Math.max(sel.a, sel.b) } : null;
     const top = body.scrollTop;
     const mode = effectiveMode(modePref, width);
     const frag = document.createDocumentFragment();
@@ -463,6 +563,11 @@ export function mountDiffPane(stage: HTMLElement, api: ViewerHostApi, threadId: 
     const stops = hunkStops(page.files);
     if (focus >= stops.length) focus = stops.length - 1;
     page.files.forEach((f, fi) => frag.append(fileBlock(f, fi, stops, mode)));
+    if (composer?.gone) {
+      const wrap = el("div", "bp-diff-under is-stale");
+      wrap.append(composerBox());
+      frag.prepend(wrap);
+    }
     if (page.more) frag.append(el("div", "bp-diff-note", `${page.more} more changed files are not shown here.`));
     body.replaceChildren(frag);
     body.scrollTop = top;
@@ -474,14 +579,85 @@ export function mountDiffPane(stage: HTMLElement, api: ViewerHostApi, threadId: 
     if (!g || g.dataset.ri === undefined || !g.dataset.file) return null;
     return { file: g.dataset.file, ri: Number(g.dataset.ri) };
   }
+  function setPicked(byRow: Map<number, HTMLElement[]> | undefined, from: number, to: number, on: boolean): void {
+    if (!byRow || from > to) return;
+    for (let ri = from; ri <= to; ri++) {
+      const nodes = byRow.get(ri);
+      if (!nodes) continue;
+      for (const node of nodes) {
+        if (on) node.classList.add("is-picked");
+        else node.classList.remove("is-picked");
+      }
+    }
+  }
+  function syncPicked(fileName: string, lo: number, hi: number): boolean {
+    const byRow = rowEls.get(fileName);
+    if (!byRow) return false;
+    const isSplit = effectiveMode(modePref, width) === "split";
+    const unifiedAnchor = !isSplit ? byRow.get(hi)?.[0] : undefined;
+    const splitAnchor = isSplit ? splitAnchors.get(fileName)?.get(hi) : undefined;
+    if (!composer && page && (isSplit ? !splitAnchor : !unifiedAnchor)) return false;
+
+    const prev = pickedRange;
+    if (!prev) {
+      setPicked(byRow, lo, hi, true);
+    } else if (prev.file !== fileName) {
+      setPicked(rowEls.get(prev.file), prev.lo, prev.hi, false);
+      setPicked(byRow, lo, hi, true);
+    } else {
+      setPicked(byRow, prev.lo, Math.min(prev.hi, lo - 1), false);
+      setPicked(byRow, Math.max(prev.lo, hi + 1), prev.hi, false);
+      setPicked(byRow, lo, Math.min(hi, prev.lo - 1), true);
+      setPicked(byRow, Math.max(lo, prev.hi + 1), hi, true);
+    }
+    pickedRange = { file: fileName, lo, hi };
+
+    if (selbarEl) {
+      const wrap = selbarEl.parentElement;
+      selbarEl.remove();
+      if (wrap?.classList.contains("bp-diff-under") && wrap.childElementCount === 0) wrap.remove();
+      selbarEl = null;
+    }
+    if (!composer && page) {
+      const f = page.files.find((x) => x.name === fileName);
+      if (f) {
+        if (!isSplit && unifiedAnchor) {
+          const next = unifiedAnchor.nextElementSibling as HTMLElement | null;
+          if (next?.classList.contains("bp-diff-under")) next.append(selectionBar(f));
+          else {
+            const wrap = el("div", "bp-diff-under");
+            wrap.append(selectionBar(f));
+            unifiedAnchor.after(wrap);
+          }
+        } else if (isSplit && splitAnchor) {
+          let prevEl = splitAnchor.after;
+          let next = prevEl.nextElementSibling as HTMLElement | null;
+          if (splitAnchor.side === "is-right" && next?.classList.contains("bp-diff-under") && next.classList.contains("is-left")) {
+            prevEl = next;
+            next = next.nextElementSibling as HTMLElement | null;
+          }
+          if (next?.classList.contains("bp-diff-under") && next.classList.contains(splitAnchor.side)) {
+            next.append(selectionBar(f));
+          } else {
+            const wrap = el("div", "bp-diff-under");
+            wrap.classList.add(splitAnchor.side);
+            wrap.append(selectionBar(f));
+            prevEl.after(wrap);
+          }
+        }
+      }
+    }
+    return true;
+  }
   body.addEventListener("mousedown", (e) => {
     const g = gutterOf(e.target);
     if (!g || e.button !== 0 || g.ri < 0) return;
     e.preventDefault();
+    const hadModal = composer !== null || confirm !== null;
     if (e.shiftKey && sel && sel.file === g.file) sel = { file: g.file, a: sel.a, b: g.ri };
     else sel = { file: g.file, a: g.ri, b: g.ri };
     composer = null; confirm = null; dragging = true;
-    render();
+    if (hadModal || !syncPicked(sel.file, Math.min(sel.a, sel.b), Math.max(sel.a, sel.b))) render();
   });
   body.addEventListener("mouseover", (e) => {
     if (!dragging || !sel) return;
@@ -491,7 +667,7 @@ export function mountDiffPane(stage: HTMLElement, api: ViewerHostApi, threadId: 
     const f = page?.files.find((x) => x.name === sel!.file);
     if (!f || f.lines[g.ri]?.k === 4 || hunkOf(f.lines, g.ri) !== hunkOf(f.lines, sel.a)) return;
     sel = { ...sel, b: g.ri };
-    render();
+    if (!syncPicked(sel.file, Math.min(sel.a, sel.b), Math.max(sel.a, sel.b))) render();
   });
   const endDrag = () => { dragging = false; };
   window.addEventListener("mouseup", endDrag);
@@ -501,11 +677,17 @@ export function mountDiffPane(stage: HTMLElement, api: ViewerHostApi, threadId: 
     if (!page) return;
     const stops = hunkStops(page.files);
     if (stops.length === 0) return;
+    const prevFocus = focus;
     focus = Math.max(0, Math.min(stops.length - 1, focus + d));
     const [fi] = stops[focus];
-    shut.delete(page.files[fi].name);
-    render();
-    body.querySelector<HTMLElement>(`.bp-dh[data-stop="${focus}"]`)?.scrollIntoView({ block: "center" });
+    if (shut.has(page.files[fi].name)) {
+      shut.delete(page.files[fi].name);
+      render();
+    } else if (focus !== prevFocus) {
+      hunkEls.get(prevFocus)?.classList.remove("is-focus");
+      hunkEls.get(focus)?.classList.add("is-focus");
+    }
+    hunkEls.get(focus)?.scrollIntoView({ block: "center" });
   }
   function focused(): { f: DiffFile; r: DiffRow; ri: number } | null {
     if (!page || focus < 0) return null;
@@ -515,7 +697,7 @@ export function mountDiffPane(stage: HTMLElement, api: ViewerHostApi, threadId: 
     return { f, r: f.lines[stop[1]], ri: stop[1] };
   }
   root.addEventListener("keydown", (e) => {
-    if (e.metaKey || e.ctrlKey || e.altKey || (e.target as HTMLElement).closest("textarea, select, input")) return;
+    if (isImeEvent(e) || e.metaKey || e.ctrlKey || e.altKey || (e.target as HTMLElement).closest("textarea, select, input")) return;
     const at = focused();
     switch (e.key) {
       case "j": case "ArrowDown": if (e.key === "j" || e.shiftKey) { step(1); e.preventDefault(); } break;
@@ -526,11 +708,15 @@ export function mountDiffPane(stage: HTMLElement, api: ViewerHostApi, threadId: 
       case "u": if (at?.r.a?.includes("unstage")) void hunk("unstage", at.f.name, at.r.h ?? ""); break;
       case "x": if (at?.r.a?.includes("discard")) { confirm = `${at.f.name}\n${at.r.h ?? ""}\n`; render(); } break;
       case "c": {
-        if (sel) { composer = { file: sel.file, a: sel.a, b: sel.b, text: "" }; render(); e.preventDefault(); break; }
+        if (sel) {
+          const f = page?.files.find((x) => x.name === sel!.file);
+          if (f) openNewComposer(f, sel.a, sel.b);
+          e.preventDefault(); break;
+        }
         if (!at) break;
         // the hunk's first changed line
         const first = at.f.lines.findIndex((r, i) => i > at.ri && (r.k === 1 || r.k === 2));
-        if (first > 0) { sel = { file: at.f.name, a: first, b: first }; composer = { file: at.f.name, a: first, b: first, text: "" }; render(); e.preventDefault(); }
+        if (first > 0) { openNewComposer(at.f, first, first); e.preventDefault(); }
         break;
       }
       case "Enter": if (e.shiftKey && page && page.held > 0) void code({ op: "send" }, "Review sent to the agent"); break;

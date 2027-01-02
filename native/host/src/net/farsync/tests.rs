@@ -177,12 +177,53 @@ fn side(hub: &Arc<Hub>, own: &crate::state::State) -> Vec<Value> {
     assert_eq!(side(&b.hub, &own).len(), 1);
     assert!(gone_links(&fs.store, &b.p).is_empty(), "a live link's mirror is kept");
     use crate::api::{Caller, RpcHandler};
+    // the first press only asks, and Cancel leaves everything as it was
+    for (action, asked) in [("machine-remove-ask", link.as_str()), ("machine-remove-cancel", ""), ("machine-remove-ask", link.as_str())] {
+        let r = crate::net::peerrpc::PeerRpc(b.p.clone()).call(&b.hub, &Caller { gen: String::new(), client: 1 }, &json!(1), "machines.page.act", &json!({"action": action, "value": link})).await.remove(0);
+        assert_eq!(r["ok"], true, "{r}"); settle().await;
+        assert_eq!(b.hub.info_now()["machine.remove.ask"].as_str().unwrap_or(""), asked, "{action}");
+        assert!(b.p.table.with(|t| !t.gone(&link)) && side(&b.hub, &own).len() == 1, "{action} removes nothing");
+    }
     let r = crate::net::peerrpc::PeerRpc(b.p.clone()).call(&b.hub, &Caller { gen: String::new(), client: 1 }, &json!(1), "machines.page.act", &json!({"action": "machine-remove", "value": link})).await.remove(0);
+    assert!(b.hub.info_now()["machine.remove.ask"].is_null(), "and the question is over");
     assert_eq!(r["ok"], true, "{r}"); settle().await;
     assert!(side(&b.hub, &own).is_empty(), "its rows are gone");
     assert!(hub_mirror_gone(&b.hub, &link), "the display mirror forgot it");
     assert!(!fs.store.links().contains(&link) && !b.home.join(format!("far/{link}.jsonl")).exists(), "and its files");
     assert!(!FarStore::open(&b.home).unwrap().links().contains(&link), "it does not come back after a restart");
+}
+/// What waited for a removed machine: the person's text is kept under its thread's title, and the threads here that sent something there or were to move hear it.
+#[tokio::test] async fn far_what_waited_for_a_removed_machine_comes_back() {
+    use crate::net::farsend::{unlinked, Outbox};
+    let a = node("fa7", false).await; let (b, fs) = mirror("fb7").await;
+    let link = linked(&a, &b).await;
+    b.hub.set_far(fs.store.clone());
+    fs.store.take(&link, "e", 0, 0, &[]).unwrap();
+    fs.take(&b.hub, &link, "e", 0, 1, vec![thread_item(1, "t")]).await.unwrap(); settle().await;
+    let far = format!("{link}~t"); let title = b.hub.mirrors().title(&link, &far); assert!(!title.is_empty());
+    for t in ["here", "mover"] { b.hub.commit(&json!({"$":"ThreadCreated","id":t,"project":"","title":t,"env":"","branch":"","worktree":"","provider":"claude","model":"","at":1})).await.unwrap(); }
+    let out = Outbox::open(None);
+    out.hold(&far, &link, json!({"thread":"t","text":"please look","msg":"m1"}), 1).unwrap();
+    out.hold_m(&far, &link, "mcp.call", "a1", json!({"tool":"thread_send","from":"here","args":{"text":"hi"}}), 1).unwrap();
+    out.hold_m("mover", &link, "home.thread_adopt", "mv1", json!({"thread":"mover"}), 1).unwrap();
+    // another one is on its way at that moment: it comes back when that is over, with its thread's title, although the thread is gone by then
+    out.hold("L2~x", "L2", json!({"thread":"x","text":"other","msg":"o1"}), 1).unwrap();
+    let late = Outbox::open(None); late.hold(&far, &link, json!({"thread":"t","text":"on its way","msg":"m2"}), 1).unwrap();
+    let trips = late.take_due(5); assert_eq!(trips.len(), 1);
+    unlinked(&b.hub, &late, &link, "box").await;
+    assert_eq!((late.items().len(), late.returned().len()), (1, 0), "not touched while it is sent");
+    let from = b.hub.store.len();
+    unlinked(&b.hub, &out, &link, "box").await;
+    assert_eq!(out.items().len(), 1, "another machine's stays"); let _ = out.remove("L2~x", "o1");
+    b.hub.mirrors().forget(&link); drop(trips);
+    for _ in 0..500 { if late.items().is_empty() { break } tokio::time::sleep(std::time::Duration::from_millis(20)).await }
+    let r = late.returned(); assert_eq!(r.iter().map(|x| (x.title.as_str(), x.text.as_str())).collect::<Vec<_>>(), [(title.as_str(), "on its way")]);
+    assert!(out.items().is_empty(), "nothing waits for it any more");
+    let r = out.returned(); assert_eq!((r.len(), r[0].title.as_str(), r[0].text.as_str(), r[0].name.as_str()), (1, title.as_str(), "please look", "box"));
+    let said: Vec<Value> = b.hub.store.range(from, b.hub.store.len()).unwrap().iter().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let of = |t: &str| said.iter().filter(|e| e["$"] == "ActivityLogged" && e["thread"] == t).map(|e| e["summary"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>();
+    assert_eq!(of("here"), ["What was sent to box did not go: it is no longer linked."]);
+    assert_eq!(of("mover"), ["The move to box was cancelled: it is no longer linked. This thread stays here."]);
 }
 fn hub_mirror_gone(hub: &Arc<Hub>, link: &str) -> bool { hub.mirrors().counts().iter().all(|(l, _, _)| l != link) }
 /// A mirror on disk of a link the log revoked (an invite revoked, the machine unlinked elsewhere) is found to drop, once the table is read.
@@ -263,4 +304,71 @@ async fn with_a_mirror(tag: &str, link: &str) -> (Arc<Hub>, Arc<FarSync>, crate:
         loop { let _ = told.recv().await; if hub.mirrors().state_gen() > before { break } } // (told after the exchange, not only before it)
     }).await.expect("the views are told");
     replay.await.unwrap();
+}
+
+// ---- what is stored is shown, wherever the one who waits for a batch is cut ----
+/// The titles of the link's threads the views have, and whether the store holds more than that.
+fn shown(hub: &Arc<Hub>, link: &str) -> Vec<String> {
+    let mut v: Vec<String> = hub.mirrors().with_link(link, |s| s.threads.values().filter(|t| !t.deleted).map(|t| t.title.clone()).collect()).unwrap_or_default(); v.sort(); v
+}
+/// Polls `f` until it has waited `waits` times and drops it there. Whether it came to its end before.
+async fn cut_at<T>(waits: usize, f: impl std::future::Future<Output = T>) -> bool {
+    let (mut f, mut n) = (Box::pin(f), 0);
+    std::future::poll_fn(move |cx| { if f.as_mut().poll(cx).is_ready() { return std::task::Poll::Ready(true) } n += 1; if n == waits { std::task::Poll::Ready(false) } else { std::task::Poll::Pending } }).await
+}
+/// A connection that ends cuts the one who waits for its batch, at any of its waits: the threads that are on the disk are in the views too, with
+/// nothing more from that machine. For an ordinary batch, and for one of another history (which starts the mirror over).
+#[tokio::test] async fn far_a_batch_whose_connection_ends_at_any_wait_is_shown_as_it_is_stored() {
+    for (tag, epoch) in [("cutsame", "e"), ("cutother", "new")] {
+        let link = format!("L{tag}"); let mut waits = 1;
+        loop {
+            let (hub, fs, _h, _b) = with_a_mirror(&format!("{tag}{waits}"), &link).await;
+            let (since, items) = if epoch == "e" { (2, vec![thread_item(3, "u"), titled(4, "u", "late")]) } else { (0, vec![thread_item(1, "t"), titled(2, "t", "first"), thread_item(3, "u"), titled(4, "u", "late")]) };
+            let done = cut_at(waits, fs.take(&hub, &link, epoch, since, 4, items)).await;
+            // (the bound is only for the failing case: what was cut goes on by itself or never)
+            for _ in 0..200 { if fs.store.head(&link) == 4 && shown(&hub, &link) == ["first", "late"] { break } tokio::time::sleep(std::time::Duration::from_millis(25)).await }
+            assert_eq!((fs.store.head(&link), shown(&hub, &link)), (4, vec!["first".to_string(), "late".into()]), "{tag}: cut at wait {waits}: stored to 4, shown");
+            if done { break }
+            waits += 1; assert!(waits < 100);
+        }
+        assert!(waits > 1, "{tag}: it was cut at least once");
+    }
+}
+/// The batch of a new connection waits for the old one's, which goes on after its connection ended while it had not even begun.
+#[tokio::test] async fn far_the_next_connections_batch_comes_after_the_cut_one() {
+    let (hub, fs, _h, _b) = with_a_mirror("cutnext", "Lcutnext").await;
+    let gate = hub.mirror_gate().await;
+    assert!(!cut_at(1, fs.take(&hub, "Lcutnext", "e", 2, 3, vec![titled(3, "t", "second")])).await);
+    for _ in 0..20 { tokio::task::yield_now().await } // (it stands at the gate)
+    let next = { let (hub, fs) = (hub.clone(), fs.clone()); tokio::spawn(async move { fs.take(&hub, "Lcutnext", "e", 3, 4, vec![titled(4, "t", "third")]).await.unwrap() }) };
+    for _ in 0..20 { tokio::task::yield_now().await }
+    drop(gate);
+    assert!(!next.await.unwrap(), "no gap: the cut batch was taken before it");
+    assert_eq!((fs.store.head("Lcutnext"), shown(&hub, "Lcutnext")), (4, vec!["third".to_string()]));
+}
+/// More on the disk than in the views, by whatever way: the next batch shows all of it, also an empty one (what a link that comes up asks for and gets).
+/// Then batches are folded one by one again.
+#[tokio::test] async fn far_what_is_on_the_disk_and_not_shown_is_shown_when_the_link_comes_up() {
+    let (hub, _spy, order, h) = spy_hub("behind", false).await; let b = node("nbehind", false).await;
+    let store = FarStore::open(&h).unwrap(); hub.set_mirror_feed(Arc::new(Refeed(store.clone())));
+    let fs = FarSync::new(store.clone(), b.p.clone());
+    fs.take(&hub, "Lb", "e", 0, 2, vec![thread_item(1, "t"), titled(2, "t", "first")]).await.unwrap(); assert!(!store.behind("Lb"));
+    store.take("Lb", "e", 2, 4, &[thread_item(3, "u"), titled(4, "u", "late")]).unwrap();
+    assert!(store.behind("Lb") && shown(&hub, "Lb") == ["first"]);
+    let mut told = hub.changed.subscribe();
+    assert!(!fs.take(&hub, "Lb", "e", 4, 4, vec![]).await.unwrap());
+    assert_eq!(shown(&hub, "Lb"), ["first", "late"]); assert!(!store.behind("Lb")); assert!(told.try_recv().is_ok(), "the views draw again");
+    order.lock().unwrap().clear();
+    fs.take(&hub, "Lb", "e", 4, 5, vec![titled(5, "u", "later")]).await.unwrap();
+    assert_eq!(*order.lock().unwrap(), ["changes:1"], "only the new event"); assert_eq!(shown(&hub, "Lb"), ["first", "later"]);
+}
+/// A batch that stood at the gate while its machine was removed does not make the mirror again.
+#[tokio::test] async fn far_a_batch_of_a_machine_removed_meanwhile_is_not_taken() {
+    let a = node("fgone1", false).await; let (b, fs) = mirror("fgone2").await; let link = linked(&a, &b).await;
+    let gate = b.hub.mirror_gate().await;
+    let late = { let (hub, fs, l) = (b.hub.clone(), fs.clone(), link.clone()); tokio::spawn(async move { fs.take(&hub, &l, "e", 0, 1, vec![thread_item(1, "t")]).await }) };
+    for _ in 0..20 { tokio::task::yield_now().await }
+    b.hub.commit(&crate::net::start::unpeer_event(&link, 9)).await.unwrap(); settle().await;
+    drop(gate);
+    assert!(late.await.unwrap().is_err()); assert!(fs.store.links().is_empty() && shown(&b.hub, &link).is_empty());
 }

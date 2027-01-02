@@ -71,3 +71,29 @@ fn open(thread: &str, pid: &str, action: &'static str, value: &str) -> Plan { Pl
     assert_eq!(plan(&s, "tl", link.to_str().unwrap(), "", &|f| f == pcb.to_str().unwrap()),
         open("tl", "pl", "fm-open", &format!("{folder}/板.kicad_pcb")));
 }
+
+#[test]
+fn file_urls_are_local_to_the_owner() {
+    let resolve = |s| absolute(s, "/project", "/home/user");
+    assert_eq!(resolve("file://LOCALHOST/a%20b.rs#L7-L12").as_deref(), Some("/a b.rs"));
+    for s in ["file://server/a", "file://localhost.evil/a", "file:////server/a",
+              "file:///%5Cserver/a", "file:///%0Da", "file:///%00a", "file://remote/a#L3"] {
+        assert_eq!(resolve(s), None, "{s}");
+    }
+    for s in ["file:///C:/a%20b.rs#L7-L12", r"C:\a b.rs:7", "C:/a b.rs"] {
+        assert_eq!(resolve(s).as_deref(), cfg!(windows).then_some("C:/a b.rs"), "{s}");
+    }
+}
+
+#[test]
+fn remote_links_use_the_owners_separators_and_folder_boundary() {
+    let root = r"C:\Work\Board";
+    for s in [r"c:\work\board\out\a.png", "file:///C:/Work/Board/out/a.png#L2", "out/a.png"] {
+        assert_eq!(peer_relative(root, s).as_deref(), Some("out/a.png"), "{s}");
+    }
+    for s in ["file:///C:/Work/Board/%2e%2e/x", "C:/Work/Board2/x", "../x", "file://server/x", "out/NUL.txt"] {
+        assert_eq!(peer_relative(root, s), None, "{s}");
+    }
+    assert_eq!(peer_relative("/Users/user/P", "/Users/user/p/a.png"), None);
+    assert_eq!(peer_relative("/Users/user/P", "/Users/user/P/a.png").as_deref(), Some("a.png"));
+}

@@ -156,6 +156,74 @@ describe("ChatView virtualization, keyed reuse, and lazy images", () => {
     return { chat, container, scrollEl, listEl, getLoadOlderCalls: () => loadOlderCalls };
   }
 
+  const named = (host: string, bare = "t1798640000-101") => ({
+    ref: "backplane://thread/" + bare, text: "Review", kind: "thread", open: "backplane://thread/" + host + "~" + bare,
+  });
+  for (const [first, second, bare] of [["lab", "desk", "t1798640000-102"], ["desk", "lab", "t1798640000-103"]]) {
+    test(`a live paragraph on ${second} never borrows a link from ${first}`, () => {
+      const { chat, listEl, scrollEl } = mountChat();
+      const opened: string[] = [];
+      (chat as any).cb.onOpenLink = (href: string) => opened.push(href);
+      const teach = (host: string) => {
+        const link = named(host, bare);
+        chat.setThread({ id: host + "~t1" } as any, [{ id: "reply", kind: "assistant", at: 1, text: bare, links: [link] }], false, null, null);
+        expect(listEl.querySelector(".bp-link-pill").getAttribute("data-bp-link")).toBe(link.open);
+      };
+      const draft = (host: string) => {
+        chat.setThread({ id: host + "~t2" } as any, [], false, null, null);
+        chat.setParas([{ id: "p1", text: bare }]);
+        return scrollEl.querySelector(".bp-live-paras").querySelector(".bp-link-pill");
+      };
+      teach(first);
+      chat.setThread({ id: second + "~t1" } as any, [{ id: "m", kind: "user", at: 1, text: bare }], false, null, null);
+      expect(listEl.querySelector(".bp-link-pill").getAttribute("data-bp-link")).toBeNull();
+      const unknown = draft(second);
+      expect(unknown.textContent).toBe("thread");
+      expect(unknown.getAttribute("data-bp-link")).toBeNull();
+      expect(unknown.tagName).toBe("SPAN");
+      teach(second);
+      for (const host of [first, second]) {
+        const live = draft(host);
+        expect(live.textContent).toBe("Review");
+        live.dispatchEvent({ type: "click", preventDefault() {} });
+        expect(opened.pop()).toBe(named(host, bare).open);
+      }
+    });
+  }
+
+  test("the same label can change destination or become missing", () => {
+    const { chat, listEl } = mountChat();
+    const draw = (host: string, state = "ok") => {
+      chat.setThread({ id: "t1" } as any, [{ id: "m", kind: "assistant", at: 1, text: named(host).ref + "#m2",
+        links: [{ ...named(host), state }] }], false, null, null);
+      return listEl.querySelector(".bp-link-pill");
+    };
+    expect(draw("lab").getAttribute("data-bp-link")).toBe(named("lab").open + "#m2");
+    expect(draw("desk").getAttribute("data-bp-link")).toBe(named("desk").open + "#m2");
+    expect(draw("desk", "missing").classList.contains("is-missing")).toBe(true);
+  });
+
+  test("the 65th name and a local draft remember the local answer even after a remote one", () => {
+    const { chat, listEl, scrollEl } = mountChat();
+    const bare = "t1798640000-104";
+    const local = named("lab", bare); // a local message can name a destination on another machine
+    for (const [id, answer] of [["t1", local], ["desk~t1", named("desk", bare)]] as const) {
+      chat.setThread({ id } as any, [{ id: "a", kind: "assistant", at: 1, text: bare, links: [answer] }], false, null, null);
+    }
+    const ids = Array.from({ length: 64 }, (_, i) => "t1798640000-" + i);
+    const links = ids.map(id => ({ ref: "backplane://thread/" + id, text: "Other", kind: "thread" }));
+    chat.setThread({ id: "t2" } as any, [
+      { id: "b", kind: "assistant", at: 2, text: [...ids, bare].join(" "), links },
+    ], false, null, null);
+    const pills = listEl.querySelectorAll(".bp-link-pill");
+    expect(pills.length).toBe(65);
+    expect(pills[64].getAttribute("data-bp-link")).toBe(local.open);
+    chat.setParas([{ id: "p1", text: local.ref + "#m3" }]);
+    const live = scrollEl.querySelector(".bp-live-paras").querySelector(".bp-link-pill");
+    expect(live.textContent).toBe(local.text);
+    expect(live.getAttribute("data-bp-link")).toBe(local.open + "#m3");
+  });
+
   const thought = (id: string, text = "Checking **status**"): EntryItem =>
     ({ id, kind: "note", label: "thinking", tone: "thinking", folds: true, text, at: 1 });
   const call = (id: string): EntryItem => ({ id, kind: "tool", tool: { name: "Bash" }, text: "pwd", at: 2 });
@@ -175,6 +243,19 @@ describe("ChatView virtualization, keyed reuse, and lazy images", () => {
       expect(chat.getVirtualStats().totalRows).toBe(3);
       expect(listEl.querySelectorAll(".bp-tool-fold-head").length).toBe(2);
       if (boundary.kind === "ask") expect(listEl.querySelector(".bp-ask-card")).not.toBeNull();
+    }
+  });
+
+  test("a failure or reconnect notice is never stamped Finished", () => {
+    for (const tone of ["error", "info"]) {
+      const { chat, listEl } = mountChat();
+      const at = 1798756753000;
+      chat.setThread({ id: "t1" } as any, [{ id: "n", kind: "note", tone, text: "connection closed", at }], false, null, null);
+      const stamp = listEl.querySelector(".bp-entry-time").textContent;
+      expect(stamp).toContain(":");
+      expect(stamp).not.toContain("Finished");
+      chat.setThread({ id: "t2" } as any, [{ id: "a", kind: "assistant", text: "done", at }], false, null, null);
+      expect(listEl.querySelector(".bp-entry-time").textContent).toContain("Finished");
     }
   });
 
@@ -342,6 +423,112 @@ describe("ChatView virtualization, keyed reuse, and lazy images", () => {
     expect(scrollEl.scrollTop).toBe(scrollEl.scrollHeight);
     expect(latestBtn.classList.contains("bp-hidden")).toBe(true);
     expect(latestBtn.classList.contains("bp-unread")).toBe(false);
+  });
+
+  function pinToEnd(el: HTMLElement) {
+    // Model the browser's clamping, including writes after a change of height.
+    let top = el.scrollHeight - el.clientHeight;
+    Object.defineProperty(el, "scrollTop", {
+      get: () => top,
+      set: (y: number) => { top = Math.max(0, Math.min(y, el.scrollHeight - el.clientHeight)); },
+    });
+    el.dispatchEvent(new Event("scroll"));
+  }
+
+  test("one Latest click during momentum cancels scrolling and follows until new input", () => {
+    for (const input of ["wheel", "touch"]) {
+      const { chat, container, scrollEl } = mountChat();
+      chat.setThread({ id: "t1" } as any, makeEntries(100), false, null, null);
+      pinToEnd(scrollEl);
+      const button = container.childNodes.find((e: any) => e.className.includes("bp-to-latest-bar")).childNodes[0];
+      const bottom = () => scrollEl.scrollHeight - scrollEl.clientHeight;
+      scrollEl.scrollTo = ({ top, behavior }: ScrollToOptions) => {
+        expect(behavior).toBe("instant");
+        scrollEl.scrollTop = top;
+      };
+      const tick = () => {
+        if (input === "wheel") scrollEl.dispatchEvent({ type: "wheel", deltaY: -120 });
+        scrollEl.scrollTop -= 200;
+        scrollEl.dispatchEvent({ type: "scroll" });
+      };
+      tick();
+      expect(button.classList.contains("bp-hidden")).toBe(false);
+      const pointer = { isPrimary: true, button: 0, pointerId: 42 };
+      button.setPointerCapture = (id: number) => expect(id).toBe(42);
+      button.dispatchEvent({ type: "pointerdown", ...pointer });
+      expect(scrollEl.scrollTop).toBe(bottom());
+      expect(button.classList.contains("bp-hidden")).toBe(false);
+      button.dispatchEvent({ type: "pointerup", ...pointer });
+      // Chromium can suppress the click that stopped a fling.
+      if (input === "wheel") button.dispatchEvent({ type: "click" });
+      expect(button.classList.contains("bp-hidden")).toBe(true);
+      tick();
+      tick();
+      expect(scrollEl.scrollTop).toBe(bottom());
+      expect(button.classList.contains("bp-hidden")).toBe(true);
+      Object.defineProperty(scrollEl, "scrollHeight", { value: scrollEl.scrollHeight + 200 });
+      chat.upsertEntry({ id: "extra", kind: "assistant", text: "Reply", at: 1 });
+      expect(scrollEl.scrollTop).toBe(bottom());
+      scrollEl.dispatchEvent({ type: "pointerdown" });
+      tick();
+      expect(scrollEl.scrollTop).toBe(bottom() - 200);
+      expect(button.classList.contains("bp-hidden")).toBe(false);
+    }
+  });
+
+  test("a refresh that changes row heights keeps a pinned thread at the end", () => {
+    const { chat, scrollEl } = mountChat();
+    chat.setThread({ id: "t1" } as any, makeEntries(30), false, null, null);
+    pinToEnd(scrollEl);
+    Object.defineProperty(scrollEl, "scrollHeight", { value: 4600 });
+    chat.refreshLocale();
+    expect(scrollEl.scrollTop).toBe(scrollEl.scrollHeight - scrollEl.clientHeight);
+  });
+
+  test("a history page arriving after Latest follows the measured end", () => {
+    const { chat, scrollEl } = mountChat();
+    chat.setThread({ id: "t1" } as any, makeEntries(30), true, null, null);
+    pinToEnd(scrollEl);
+    chat.prependEntries(makeEntries(80, "older"), false);
+    expect(scrollEl.scrollTop).toBe(scrollEl.scrollHeight - scrollEl.clientHeight);
+  });
+
+  test("a focused plan editor does not lose Latest on prepend", () => {
+    const { chat, listEl, scrollEl } = mountChat();
+    chat.setThread({ id: "t1" } as any, makeEntries(30), true, null, null);
+    pinToEnd(scrollEl);
+    const input = document.createElement("textarea");
+    input.className = "bp-plan-revise-input";
+    listEl.lastElementChild.appendChild(input);
+    const previous = globalThis.HTMLTextAreaElement;
+    try {
+      (globalThis as any).HTMLTextAreaElement = input.constructor;
+      (document as any).activeElement = input;
+      (chat as any).planRevisingId = "draft";
+      chat.prependEntries(makeEntries(80, "older"), false);
+      expect(scrollEl.scrollTop).toBe(scrollEl.scrollHeight - scrollEl.clientHeight);
+    } finally {
+      (document as any).activeElement = null;
+      globalThis.HTMLTextAreaElement = previous;
+    }
+  });
+
+  test("showing a browser button above the viewport keeps the visible message anchored", () => {
+    const { chat, listEl, scrollEl } = mountChat();
+    chat.setThread({ id: "t1" } as any, makeEntries(30), false, null, null);
+    scrollEl.scrollTop = 500;
+    scrollEl.dispatchEvent({ type: "scroll" });
+    scrollEl.getBoundingClientRect = () => ({ top: 0, bottom: 800, height: 800 });
+    for (const el of listEl.children) {
+      const id = el.getAttribute("data-entry-id");
+      if (!id) continue;
+      el.getBoundingClientRect = () => {
+        const top = Number(id.slice(2)) * 100 - scrollEl.scrollTop + (listEl.classList.contains("bp-browser-offered") ? 32 : 0);
+        return { top, bottom: top + 100, height: 100 };
+      };
+    }
+    chat.setBrowserOffered(true);
+    expect(scrollEl.scrollTop).toBe(532);
   });
 
   test("0-px anchor preservation across variable-height prepends and 2,000-row scroll perf", () => {

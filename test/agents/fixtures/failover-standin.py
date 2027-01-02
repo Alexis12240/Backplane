@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # A stand-in `claude` and `codex` for the account failover tests. No model runs. It answers the sign-in checks of a named account from that account's own store, and for each turn
-# records in @DIR@/turns.jsonl who ran it (the email of the store it was started with), the session it was asked to resume, and the whole prompt it got.
+# records in @DIR@/turns.jsonl who ran it (the email of the store it was started with), the session it was asked to resume, the whole prompt it got, and the model and effort it was started with.
 # @DIR@/mode.<who> says how the turns of that login end:
 #   ok (or no file)   an answer
 #   limit:<reset>     streams a little, then a rejected rate_limit_event, then an error result, then its lifecycle completes (Claude Code 2.1.286+)
@@ -30,7 +30,7 @@ def mode():
     try: return open(os.path.join(D, "mode." + who)).read().strip()
     except OSError: return "ok"
 def say(o): print(json.dumps(o), flush=True)
-def record(session, text): open(os.path.join(D, "turns.jsonl"), "a").write(json.dumps({"who": who, "cli": me, "home": home, "resume": session, "text": text}) + "\n")
+def record(session, text): open(os.path.join(D, "turns.jsonl"), "a").write(json.dumps({"who": who, "cli": me, "home": home, "resume": session, "text": text, **{k: a[a.index("--" + k) + 1] for k in ("model", "effort") if "--" + k in a}}) + "\n")
 def sessions():
     d = os.path.join(home or os.path.join(D, "default-" + me), "sessions"); os.makedirs(d, exist_ok=True); return d
 
@@ -107,8 +107,9 @@ if me == "claude":
         if code != "CODE#STATE9": print("That code wasn't accepted.", flush=True); sys.exit(1)
         try: email = open(os.path.join(D, "login.email")).read().strip()
         except OSError: email = "w@x.com"
-        json.dump({"email": email, "subscriptionType": "max", "accountUuid": email, "orgUuid": "o1"}, open(login, "w"))
-        json.dump({"oauthAccount": {"accountUuid": email, "emailAddress": email, "organizationUuid": "o1"}}, open(os.path.join(home, ".claude.json"), "w")); print("Login successful.", flush=True); sys.exit(0)
+        org = "o2" if os.path.exists(os.path.join(D, "other-org")) else "o1"
+        json.dump({"email": email, "subscriptionType": "max", "accountUuid": email, "orgUuid": org}, open(login, "w"))
+        json.dump({"oauthAccount": {"accountUuid": email, "emailAddress": email, "organizationUuid": org}}, open(os.path.join(home, ".claude.json"), "w")); print("Login successful.", flush=True); sys.exit(0)
     resume = a[a.index("--resume") + 1] if "--resume" in a else ""
     sid = resume
     if resume and not os.path.exists(os.path.join(sessions(), resume)):
@@ -154,5 +155,6 @@ say({"type": "thread.started", "thread_id": tid})
 m = mode()
 if m.startswith("limit"): say({"type": "turn.failed", "error": {"message": "You've hit your usage limit. Try again later.", "resets_at": int(m.split(":")[1]) if ":" in m else 0}}); sys.exit(1)
 if m == "auth": say({"type": "turn.failed", "error": {"message": "Your access token could not be refreshed. Please run /login", "code": "token_expired"}}); sys.exit(1)
+if m.startswith("slow:"): time.sleep(float(m.split(":")[1]))
 say({"type": "item.completed", "item": {"id": "it1", "type": "agent_message", "text": "answered by " + who}})
 say({"type": "turn.completed", "usage": {"input_tokens": 1, "cached_input_tokens": 0, "output_tokens": 1}})

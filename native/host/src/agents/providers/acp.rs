@@ -97,11 +97,13 @@ pub fn fail_in(a: &mut Acp, msg: &str, cwd: &str) -> Out {
 }
 
 /// Acp.finished: any pending tool calls, the reply, then the turn's end.
-pub fn finished_in(a: &mut Acp, cwd: &str) -> Vec<Value> {
+#[cfg(test)]
+pub fn finished_in(a: &mut Acp, cwd: &str) -> Vec<Value> { finished_with_in(a, &Value::Null, cwd) }
+pub fn finished_with_in(a: &mut Acp, r: &Value, cwd: &str) -> Vec<Value> {
     a.done = true;
     let mut v = a.flush_pending(cwd);
     if !a.buf.is_empty() { v.push(event("item.completed", json!({"item":{"type":"agent_message","text":a.buf}}))) }
-    v.push(event("turn.completed", json!({}))); v
+    prompt_end(&mut v, r, "The agent refused this request."); v
 }
 /// Acp.usage: what a prompt's answer says the turn used (ACP's `usage`, or grok's under `_meta`, with the model that ran it), this turn's own
 /// (`turn: true`) in Codex's shape; None when it says nothing. Input counts what was read from the cache (grok: 23334 in, 1664 of them cached).
@@ -114,12 +116,25 @@ pub fn usage(r: &Value) -> Option<Value> {
     Some(json!({"input_tokens":g(&["inputTokens"]).unwrap_or(0),"cached_input_tokens":g(&["cachedReadTokens"]).unwrap_or(0),"cache_write_input_tokens":g(&["cachedWriteTokens", "cacheCreationTokens"]).unwrap_or(0),
         "output_tokens":out,"reasoning_output_tokens":g(&["thoughtTokens", "reasoningTokens"]).unwrap_or(0),"turn":true,"model":model}))
 }
-/// Acp.finished with the prompt's answer: its usage rides on turn.completed (2026-11-15: grok and opencode threads recorded none).
+/// Acp.finished with the prompt's answer: its usage rides on the terminal event (2026-11-15: grok and opencode threads recorded none).
 pub fn finished_with(a: &mut Acp, r: &Value) -> Vec<Value> { finished_with_in(a, r, "") }
-pub fn finished_with_in(a: &mut Acp, r: &Value, cwd: &str) -> Vec<Value> {
-    let mut v = finished_in(a, cwd);
-    if let (Some(u), Some(end)) = (usage(r), v.last_mut()) { end["usage"] = u }
-    v
+pub(super) fn prompt_end(v: &mut Vec<Value>, r: &Value, refusal: &str) {
+    let mut end = match s(r, "stopReason") {
+        "refusal" => failed(refusal),
+        "cancelled" => failed("The agent cancelled this turn."),
+        reason => {
+            // A failed end can retry the original request after a transport warning.
+            let notice = match reason {
+                "max_turn_requests" => Some("The agent reached its request limit for this turn."),
+                "max_tokens" => Some("The reply reached the model's output limit."),
+                _ => None,
+            };
+            if let Some(msg) = notice { v.push(event("notice", json!({"message":msg}))) }
+            event("turn.completed", json!({}))
+        }
+    };
+    if let Some(u) = usage(r) { end["usage"] = u }
+    v.push(end)
 }
 /// Acp.set_model: ACP's session/set_model (id 5).
 pub fn set_model(sid: &str, model: &str) -> String { rpc(5, "session/set_model", json!({"sessionId":sid,"modelId":model})) }
@@ -583,6 +598,7 @@ pub fn update_opts(a: &mut Acp, u: &Value, cwd: &str, wait_for_update: bool) -> 
             // opencode speaks its step preambles ("Let me check…") as one chunk each, and its own UI draws each on a line of
             // its own; run together they read as one wall ("…with it.Let me verify…"). A chunk that opens a new sentence right
             // where the last one closed (closed punctuation, no space, an upper-case opener) is broken onto its own paragraph.
+            let start = a.buf.len();
             if !t.is_empty() && !a.buf.is_empty() {
                 let (last, first) = (a.buf.chars().last(), t.chars().next());
                 if let (Some('.' | '!' | '?'), Some(c)) = (last, first) {
@@ -590,7 +606,7 @@ pub fn update_opts(a: &mut Acp, u: &Value, cwd: &str, wait_for_update: bool) -> 
                 }
             }
             a.buf.push_str(t);
-            vec![event("item.delta", json!({"text":t}))]
+            vec![event("item.delta", json!({"text":&a.buf[start..]}))]
         }
         "tool_call" => step_tool(&mut a.seen, &mut a.finished_tools, &mut a.pending_tools, &mut a.perm_hints, u, cwd, false, wait_for_update).0,
         "plan" => vec![event("item.updated", json!({"item":{"type":"todo_list","items":plan(u.get("entries").unwrap_or(&Value::Null))}}))],
@@ -700,6 +716,19 @@ mod tests {
     fn method(l: &str) -> String { serde_json::from_str::<Value>(l).ok().map(|v| s(&v, "method").to_string()).unwrap_or_default() }
     const BODY: &str = r#"{"jsonrpc":"2.0","id":"p9","method":"session/request_permission","params":{"toolCall":{"toolCallId":"c1","title":"List files","kind":"execute","rawInput":{"command":"ls -la"}},"options":[{"optionId":"no","kind":"reject_once"},{"optionId":"always","kind":"allow_always"},{"optionId":"yes","kind":"allow_once"}]}}"#;
 
+    #[test] fn prompt_stops_keep_the_reply_and_distinguish_limits() {
+        for reason in ["refusal", "cancelled", "max_turn_requests", "max_tokens"] {
+            let mut a = Acp::new();
+            a.buf = "part of the reply".into();
+            let out = line(&mut a, &t(""), &json!({"id":3,"result":{"stopReason":reason}}));
+            assert_eq!(out.shapes[0]["item"]["text"], "part of the reply");
+            if reason.starts_with("max_") {
+                assert_eq!(out.shapes[1]["type"], "notice");
+                assert_eq!(out.shapes[2]["type"], "turn.completed");
+            } else { assert_eq!(out.shapes[1]["type"], "turn.failed") }
+            assert!(a.done);
+        }
+    }
     #[test] fn a_scripted_exchange_line_by_line() { // test/acp_test
         let tt = t(""); let mut a = Acp::new();
         assert_eq!(method(&init()), "initialize");
@@ -711,6 +740,16 @@ mod tests {
         assert_eq!(outs(&ln(&mut a, &tt, &u("Hi "))), r#"{"type":"item.delta","text":"Hi "}"#); ln(&mut a, &tt, &u("there"));
         let o5 = ln(&mut a, &tt, r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#);
         assert_eq!(outs(&o5), r#"{"type":"item.completed","item":{"type":"agent_message","text":"Hi there"}} | {"type":"turn.completed"}"#); assert!(a.done);
+    }
+    #[test] fn streamed_paragraphs_match_the_saved_message() {
+        let mut a = Acp::new();
+        let mut live = String::new();
+        for chunk in ["Café.", "Next", " step.", " Done."] {
+            let rows = update(&mut a, &json!({"sessionUpdate":"agent_message_chunk","content":{"text":chunk}}));
+            live.push_str(s(&rows[0], "text"));
+        }
+        assert_eq!(live, "Café.\n\nNext step. Done.");
+        assert_eq!(finished_in(&mut a, "")[0]["item"]["text"], live);
     }
     #[test] fn resume_loads_and_replay_is_ignored() {
         let mut a = Acp::new(); let old = t("OLD");
@@ -873,7 +912,7 @@ mod e2e {
         Value::Object(o).to_string()
     }
     fn core(ev: &[Value]) -> Vec<Value> {
-        let policy = ["liveness.", "autosettle.", "alert.", "told.", "summary.at.", "star.nudge", "ride.given.", "machine.id", "accounts.", "allowance.", "tz."];
+        let policy = ["liveness.", "autosettle.", "alert.", "told.", "summary.at.", "star.nudge", "ride.given.", "prompt.pick.", "machine.id", "accounts.", "allowance.", "tz."];
         ev.iter().filter(|e| { let key = e["key"].as_str().unwrap_or(""); !policy.iter().any(|p| key.starts_with(p)) && !crate::agents::snapguard::is_guard_event(e) && (e.to_string().contains(TH) || key.starts_with("stopped.") || key.starts_with("failed.")) }).cloned().collect()
     }
     /// The stand-in's lines, normalised as the recorded ones are: the folder, the MCP address and the runtime prompt replaced; a pid in a session id.

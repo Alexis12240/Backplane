@@ -1,10 +1,11 @@
 import {Redline, type PostMarkup} from "./redline";
+import type { MarkHand } from "./mark-hand";
 // Canvas2D renderer for Backplane 2D plots: Board, Schematic, Gerbers, and Gerber Compare.
 // Mirrors native/gpui/src/screens/plotview.rs — hub decides chunk order, colors, and layer masks;
 // this renderer is a pure camera + hit-tester with zero idle repaint loops.
 
 import type { Plot2DFrame, PlotChunk } from "./cbor";
-import { mapOn, mapLayers, paintNetMap, type NetMap } from "./net-map";
+import type { NetMap } from "./net-map";
 import { aeCanvasBgCss, aeChunkColor, aeProbeDimCss } from "./ae-theme";
 import { pickSheetHit, shouldEnterSheetOnClick, type SheetHit } from "./sheets-model";
 
@@ -318,6 +319,8 @@ export interface PickHit {
 export interface Plot2DCallbacks {
   onMarkup?: PostMarkup;
   markupKey?: () => string;
+  /** On a phone: the modes and marks by thumb, in place of the desktop's markup bar. */
+  hand?: ((plot: Plot2DViewer) => MarkHand) | null;
   onPick?: (hit: PickHit | null) => void;
   onSheet?: (id: string) => void;
   onUserMove?: () => void;
@@ -366,15 +369,25 @@ export function cameraOn(b: Box, whole: Box, now: Camera, w: number, h: number):
 
 export class Plot2DViewer {
   private markup?:Redline;
+  hand?: MarkHand;
+  /** The camera as viewer.redline takes it. */
+  camera() {
+    return {
+      key: this.cbs.markupKey?.() ?? this.frame?.key ?? "", size: [this.canvas.clientWidth, this.canvas.clientHeight] as [number, number],
+      scale: this.scale * 1000, center: [this.cx / 1000, this.cy / 1000] as [number, number], light: this.lightTheme, ...this.masks,
+      off: this.masks.off >>> 0, dim: this.masks.dim >>> 0,
+    };
+  }
   dockMarkup(toolbar?: HTMLElement) { this.markup?.dock(toolbar); }
-  private canvas: HTMLCanvasElement;
+  canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
   private layerCanvas: HTMLCanvasElement;
   private layerCtx: CanvasRenderingContext2D;
-  private frame: Plot2DFrame | null = null;
+  frame: Plot2DFrame | null = null;
   private masks: LayerMasks = { off: 0, dim: 0, lift: NO_LIFT };
   private highlights = new Set<string>();
   private netMap: NetMap | null = null;
+  private maps: Pick<typeof import("./net-map"), "mapLayers" | "mapOn" | "paintNetMap"> | null = null;
   private lightTheme = false;
   private sheetHits: SheetHit[] = [];
   private downKey = "";
@@ -398,14 +411,14 @@ export class Plot2DViewer {
   private toolDragging = false;
 
   // Camera: world (µm) -> screen CSS px: sx = (wx - cx) * scale + w/2
-  private cx = 0;
-  private cy = 0;
-  private scale = 1e-4;
+  cx = 0;
+  cy = 0;
+  scale = 1e-4;
   private fitScale = 1e-4;
   private fittedKey = "";
   private fitW = 0;
   private fitH = 0;
-  private userMoved = false;
+  userMoved = false;
   private dirty = false;
   private rafId = 0;
 
@@ -435,11 +448,8 @@ export class Plot2DViewer {
     if (!lctx) throw new Error("Offscreen Canvas2D unavailable");
     this.layerCtx = lctx;
 
-    if(cbs.onMarkup)this.markup=new Redline(this.canvas,()=>({
-      key:cbs.markupKey?.()??this.frame?.key??"",size:[this.canvas.clientWidth,this.canvas.clientHeight],
-      scale:this.scale*1000,center:[this.cx/1000,this.cy/1000],light:this.lightTheme,...this.masks,
-      off:this.masks.off>>>0,dim:this.masks.dim>>>0
-    }),()=>this.scheduleDraw(),cbs.onMarkup);
+    if (cbs.hand) this.hand = cbs.hand(this);
+    else if (cbs.onMarkup) this.markup = new Redline(this.canvas, () => this.camera(), () => this.scheduleDraw(), cbs.onMarkup);
     this.resizeObs = new ResizeObserver(() => this.scheduleDraw());
     this.resizeObs.observe(this.canvas);
 
@@ -471,6 +481,7 @@ export class Plot2DViewer {
     } else {
       this.scheduleDraw();
     }
+    this.hand?.shown();
   }
 
   setLayers(masks: LayerMasks): void {
@@ -498,8 +509,9 @@ export class Plot2DViewer {
     }
   }
 
-  /** A net's map over the board, or none. It is paint only: the camera and what is lit stay as they are. */
-  setNetMap(map: NetMap | null): void {
+  /** A net's map over the board, or none, and the code that paints it. It is paint only: the camera and what is lit stay as they are. */
+  setNetMap(map: NetMap | null, maps: NonNullable<Plot2DViewer["maps"]>): void {
+    this.maps = maps;
     if (this.netMap === map) return;
     this.netMap = map;
     this.scheduleDraw();
@@ -507,10 +519,11 @@ export class Plot2DViewer {
 
   /** What of the map the plot on show has. */
   netMapShown(): NetMap | null {
-    return this.frame ? mapOn(this.netMap, this.frame.key) : null;
+    return this.frame && this.maps ? this.maps.mapOn(this.netMap, this.frame.key) : null;
   }
 
   setToolMode(mode: PlotToolMode): void {
+    this.hand?.toolTaken(mode);
     if (this.toolMode !== mode) {
       this.toolMode = mode;
       this.toolDragging = false;
@@ -713,7 +726,7 @@ export class Plot2DViewer {
     this.scheduleDraw();
   }
 
-  private scheduleDraw(): void {
+  scheduleDraw(): void {
     if (this.dirty) return;
     this.dirty = true;
     this.rafId = requestAnimationFrame(() => {
@@ -721,10 +734,11 @@ export class Plot2DViewer {
       this.rafId = 0;
       this.draw();
       this.markup?.paint(this.ctx);
+      this.hand?.paint();
     });
   }
 
-  private draw(): void {
+  draw(): void {
     const rect = this.canvas.getBoundingClientRect();
     const w = Math.max(1, Math.round(rect.width));
     const h = Math.max(1, Math.round(rect.height));
@@ -868,15 +882,15 @@ export class Plot2DViewer {
 
     // Cross-probe highlight pass (matches GPUI plotview.rs PROBE_DIM + lit_paths):
     // dim the rest of the plot towards the canvas ground, then redraw lit pieces at full strength + edge outline.
-    const netMap = mapOn(this.netMap, frame.key);
-    if (netMap) {
+    const netMap = this.netMapShown();
+    if (netMap && this.maps) {
       ctx.fillStyle = aeProbeDimCss(this.lightTheme, frame.key);
       ctx.globalAlpha = netMap.sheet ? 0.6 : 1; // (a schematic is there to be read under its numbers)
       ctx.fillRect(0, 0, w, h);
       ctx.globalAlpha = 1;
-      const layers = mapLayers(netMap, (l) => layerHidden(this.masks, l), lift);
+      const layers = this.maps.mapLayers(netMap, (l) => layerHidden(this.masks, l), lift);
       const alpha = (l: number): number => (opacities && l in opacities ? Math.max(0, Math.min(1, opacities[l])) : 1) * (l < 32 && ((dim >>> l) & 1) === 1 ? LAYER_DIM : 1);
-      paintNetMap(ctx, netMap, layers, alpha, { cx, cy, scale, halfW, halfH, dpr }, this.lightTheme);
+      this.maps.paintNetMap(ctx, netMap, layers, alpha, { cx, cy, scale, halfW, halfH, dpr }, this.lightTheme);
     } else if (this.highlights.size > 0) {
       ctx.fillStyle = aeProbeDimCss(this.lightTheme, frame.key);
       ctx.fillRect(0, 0, w, h);
@@ -889,7 +903,7 @@ export class Plot2DViewer {
       }
     }
 
-    // Live KiCad Blood EDA overlays (drawn in world mm -> screen px, zero idle loops)
+    // Live Backplane-eCAD EDA overlays (drawn in world mm -> screen px, zero idle loops)
     if (this.ratsnestVisible && this.ratsnest.length > 0) {
       this.drawRatsnest(ctx, cx, cy, scale, halfW, halfH, w, h);
     }
@@ -1644,9 +1658,10 @@ export class Plot2DViewer {
     if(this.markup?.event(ev))return;
     this.canvas.setPointerCapture(ev.pointerId);
     this.pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    if (this.hand?.down(ev, this.pointers.size)) { this.downKey = this.frame?.key ?? ""; return; }
 
     // In interactive tool modes, left-button drives the active EDA tool; middle/right button pans.
-    if (!this.markup?.drawing && this.toolMode !== "pan" && ev.button === 0 && this.pointers.size === 1) {
+    if (!this.markup?.drawing && this.toolMode !== "pan" && !this.hand && ev.button === 0 && this.pointers.size === 1) {
       this.toolDragging = true;
       this.toolDownPos = { x: ev.clientX, y: ev.clientY, key: this.frame?.key ?? "" };
       this.dragStart = null;
@@ -1674,6 +1689,7 @@ export class Plot2DViewer {
 
   private onPointerMove = (ev: PointerEvent): void => {
     if(this.markup?.event(ev))return;
+    if (this.hand?.move(ev)) { this.pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY }); return; }
     const rect = this.canvas.getBoundingClientRect();
     const sx = ev.clientX - rect.left;
     const sy = ev.clientY - rect.top;
@@ -1745,6 +1761,12 @@ export class Plot2DViewer {
 
   private onPointerUp = (ev: PointerEvent): void => {
     if(this.markup?.event(ev))return;
+    const own = this.hand?.up(ev);
+    if (own) {
+      this.pointers.delete(ev.pointerId);
+      if (own === "tap" && this.downKey === (this.frame?.key ?? "")) this.cbs.onPick?.(this.hitTest(...this.hand!.at(ev)));
+      return;
+    }
     if (this.toolDragging) {
       const down = this.toolDownPos;
       this.toolDownPos = null;
@@ -1794,6 +1816,8 @@ export class Plot2DViewer {
       const rect = this.canvas.getBoundingClientRect();
       const sx = ev.clientX - rect.left;
       const sy = ev.clientY - rect.top;
+      if (this.hand?.tapped([sx, sy])) return;
+      if (this.hand?.editsWith(this.toolMode)) { this.emitToolPointer("down", ev); this.emitToolPointer("up", ev); return; }
       if (this.cbs.onViolationClick) {
         const vHit = this.hitTestViolation(sx, sy);
         if (vHit) {
@@ -1845,7 +1869,7 @@ export class Plot2DViewer {
   };
 
   private onDblClick = (ev: MouseEvent): void => {
-    if (this.markup?.drawing) return;
+    if (this.markup?.drawing || (this.hand && this.hand.mode !== "move")) return;
     if (this.toolMode !== "pan" && this.toolMode !== "select") return;
     const now = performance.now();
     if (this.navigatingFrom && now - this.navigatingFrom.at < 600) return;
@@ -1877,6 +1901,7 @@ export class Plot2DViewer {
     this.layerCanvas.width = 0;
     this.layerCanvas.height = 0;
     this.markup?.destroy();
+    this.hand?.destroy();
     this.canvas.remove();
   }
 }
