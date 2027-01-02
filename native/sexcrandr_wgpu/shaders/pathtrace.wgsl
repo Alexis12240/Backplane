@@ -611,18 +611,19 @@ fn lampCap(l : Lamp, p : vec3<f32>) -> f32 {
 }
 
 // How much of a lamp's light comes to a surface, about: what lampNEE chooses among them by.
-fn lampShare(l : Lamp, s : Surface) -> f32 {
-    let q = l.body.xyz - s.pos;
+fn lampShare(l : Lamp, p : vec3<f32>, N : vec3<f32>) -> f32 {
+    let q = l.body.xyz - p;
     let d2 = max(dot(q, q), l.body.w * l.body.w);
     let w = q * inverseSqrt(max(dot(q, q), 1e-12));
-    return dot(lampIntensity(l, -w), vec3<f32>(0.2126, 0.7152, 0.0722)) / d2 * max(0.02, dot(s.N, w) + l.body.w * inverseSqrt(d2));
+    return dot(lampIntensity(l, -w), vec3<f32>(0.2126, 0.7152, 0.0722)) / d2 * max(0.02, dot(N, w) + l.body.w * inverseSqrt(d2));
 }
 
 // How likely lampNEE looks one way, for a steradian, where that way meets the lamp `met`.
-fn lampPdf(s : Surface, met : u32) -> f32 {
+fn lampPdf(p : vec3<f32>, N : vec3<f32>, met : u32) -> f32 {
     var all = 0.0;
-    for (var i = 0u; i < min(lamps.count, MOST_LAMPS); i++) { all += lampShare(lamps.lamp[i], s); }
-    return lampShare(lamps.lamp[met], s) / max(all, 1e-20) / (2.0 * PI * lampCap(lamps.lamp[met], s.pos));
+    let many = min(lamps.count, MOST_LAMPS);
+    for (var i = 0u; i < many; i++) { all += lampShare(lamps.lamp[i], p, N); }
+    return lampShare(lamps.lamp[met], p, N) / max(all, 1e-20) / (2.0 * PI * lampCap(lamps.lamp[met], p));
 }
 
 // Light straight from one of the board's own lamps, the likelier the more of it comes here.
@@ -633,8 +634,9 @@ fn lampNEE(s : Surface, V : vec3<f32>, pick : f32, u : vec2<f32>, through : vec3
     var share = 0.0;
     var k = 0u;
     var left = pick;
-    for (var i = 0u; i < min(lamps.count, MOST_LAMPS); i++) {
-        let more = lampShare(lamps.lamp[i], s);
+    let many = min(lamps.count, MOST_LAMPS);
+    for (var i = 0u; i < many; i++) {
+        let more = lampShare(lamps.lamp[i], s.pos, s.N);
         if (more <= 0.0) { continue; }
         all += more;
         let chance = more / all;
@@ -778,14 +780,29 @@ fn buildHitSurface(hit : HitInfo, rayOrig : vec3<f32>, rayDir : vec3<f32>) -> Su
 const IOR : f32 = 1.5; // glass (N-BK7 1.517) and the epoxy of a lens, near enough for both
 
 struct Passage {
-    surface : bool, // false: it left for the lights and the room, along dir
-    s       : Surface,
-    orig    : vec3<f32>,
-    dir     : vec3<f32>,
+    ends    : u32, // what it came to, of the three below
+    hit     : HitInfo, // of a surface
+    orig    : vec3<f32>, // where it was last, and for a skin where that is
+    dir     : vec3<f32>, // for a skin the way out of it
     weight  : vec3<f32>,
     turned  : bool, // no lamp was sampled for this direction
     glow    : vec3<f32>, // the light of the lamps whose bodies it went through
     met     : i32, // the first of those, if nothing had turned the way before it: lampNEE looks for that one's light as well; or -1
+};
+const GOES_ON : u32 = 0u;
+const OPEN    : u32 = 1u; // it left for the lights and the room, along dir
+const SURFACE : u32 = 2u;
+const SKIN    : u32 = 3u; // of a clouded body, from within
+
+// One on its way.
+struct Travel {
+    way       : Passage,
+    medium    : f32,
+    color     : vec3<f32>,
+    scattered : bool,
+    inLamp    : i32,
+    step      : i32,
+    floor     : bool,
 };
 
 var<private> walkSeed : u32;
@@ -823,363 +840,372 @@ fn mattSkin(p : vec3<f32>, N : vec3<f32>) -> Surface {
 fn lampRound(p : vec3<f32>) -> i32 {
     var best = -1;
     var near = 1.0;
-    for (var i = 0u; i < min(lamps.count, MOST_LAMPS); i++) {
+    let many = min(lamps.count, MOST_LAMPS);
+    for (var i = 0u; i < many; i++) {
         let d = distance(p, lamps.lamp[i].body.xyz) / (lamps.lamp[i].reach.x * 1.02);
         if (d < near) { near = d; best = i32(i); }
     }
     return best;
 }
 
-// Follow a ray through clear bodies, and inside the one it starts in when medium > 0, to the next opaque surface, the
+// To follow a ray through clear bodies, and inside the one it starts in when medium > 0, to the next opaque surface, the
 // point where scattered light comes out, or the open.
-fn travel(orig0 : vec3<f32>, dir0 : vec3<f32>, medium0 : f32, color0 : vec3<f32>, includeFloor : bool) -> Passage {
-    var out : Passage;
-    out.weight = vec3<f32>(1.0);
-    out.turned = medium0 > 0.0;
-    out.met = -1;
-    var orig = orig0;
-    var dir = dir0;
-    var medium = medium0;
-    var color = color0;
-    var scattered = false;
-    var inLamp = -1;
-    if (medium >= 2.0) { inLamp = lampRound(orig); }
-    for (var i = 0; i < 24; i++) {
-        let hit = traceScene(orig, dir, select(0.000004, 0.00001, i == 0 && medium == 0.0), 100.0, includeFloor && medium == 0.0, false);
-        if (inLamp >= 0 && medium >= 2.0) {
-            let l = lamps.lamp[inLamp];
-            let far = select(0.0, hit.t, hit.hit);
-            // Looking along one way again costs little beside finding the next.
-            let begin = walkRandom();
-            var seen = vec3<f32>(0.0);
-            for (var k = 0; k < 4; k++) { seen += lampHaze(l, orig, dir, far, (f32(k) + begin) * 0.25) * 0.25; }
-            if (out.met < 0 && !out.turned) { out.met = inLamp; }
-            if (!scattered) { seen += lampChip(l, orig, dir, far); }
-            out.glow += out.weight * seen;
-        }
-        if (medium > 0.0) {
-            let see = medium >= 2.0;
-            let free = -log(max(1e-6, 1.0 - walkRandom())) * (medium - select(1.0, 2.0, see)) * 0.001;
-            let way = min(free, select(0.0, hit.t, hit.hit));
-            // A clear body's own colour is the one 4 mm of it leaves.
-            if (see) { out.weight *= pow(max(color, vec3<f32>(0.004)), vec3<f32>(way / 0.004)); }
-            if (hit.hit && free < hit.t) {
-                // The grains that cloud a clear resin, silica, chalk or titania, take no light: the dye did, on the way to them.
-                if (!see) {
-                    // Single scattering albedo for a wanted diffuse one: Chiang, Kutz and Burley, SIGGRAPH 2016.
-                    let c = clamp(color, vec3<f32>(0.0), vec3<f32>(0.98));
-                    out.weight *= vec3<f32>(1.0) - exp(c * (vec3<f32>(-5.09406) + c * (vec3<f32>(2.61188) - 4.31805 * c)));
-                }
-                if (max(out.weight.r, max(out.weight.g, out.weight.b)) < 0.004) { break; }
-                orig += dir * free;
-                var z = 1.0 - 2.0 * walkRandom();
-                if (see) { // mostly onward in a clear resin
-                    let q = (1.0 - ONWARD * ONWARD) / (1.0 + ONWARD * z);
-                    z = clamp((1.0 + ONWARD * ONWARD - q * q) / (2.0 * ONWARD), -1.0, 1.0);
-                }
-                let phi = 6.28318530718 * walkRandom();
-                let r = sqrt(max(0.0, 1.0 - z * z));
-                if (see && inLamp >= 0) {
-                    // What a way then meets of the chip's light is as one over the sine of its angle with the chip. A fifth of them are
-                    // drawn as that is, evenly by the angle, the rest as the resin scatters, and each is weighed by the two (Veach 1997).
-                    let chip = normalize(lamps.lamp[inLamp].chip.xyz - orig);
-                    let before = dir;
-                    if (walkRandom() < 0.2) {
-                        let a = PI * walkRandom();
-                        let on = buildONB(chip);
-                        dir = normalize(on[0] * (sin(a) * cos(phi)) + on[1] * (sin(a) * sin(phi)) + chip * cos(a));
-                    } else {
-                        let on = buildONB(dir);
-                        dir = normalize(on[0] * (r * cos(phi)) + on[1] * (r * sin(phi)) + dir * z);
-                    }
-                    let c = dot(dir, chip);
-                    let goes = goesOn(dot(before, dir));
-                    out.weight *= goes / (0.8 * goes + 0.1 / (PI * PI * sqrt(max(1e-8, 1.0 - c * c))));
-                }
-                else if (see) { let on = buildONB(dir); dir = normalize(on[0] * (r * cos(phi)) + on[1] * (r * sin(phi)) + dir * z); }
-                else { dir = vec3<f32>(r * cos(phi), z, r * sin(phi)); }
-                scattered = true;
-                continue;
-            }
-        }
-        if (!hit.hit && medium > 0.0 && medium < 2.0) {
-            // Out by a rounded edge, or a gap in the skin: it comes out here all the same.
-            out.surface = true;
-            out.dir = dir;
-            out.s = mattSkin(orig, dir);
-            return out;
-        }
-        if (!hit.hit) { // the open
-            out.orig = orig;
-            out.dir = dir;
-            return out;
-        }
-        if (hit.isFloor || dot(hit.cut, hit.cut) > 0.5) {
-            out.surface = true;
-            out.dir = dir;
-            out.s = buildHitSurface(hit, orig, dir);
-            return out;
-        }
-        let tri = readTriangle(hit.triIdx);
-        let mat = bvhMats[tri.matIdx];
-        let clouds = select(mat.medium, 0.0, fieldOn()); // light does not go into a body that wears a simulation's colour
-        let N = normalize(tri.n0 * (1.0 - hit.u - hit.v) + tri.n1 * hit.u + tri.n2 * hit.v);
-        let leaving = dot(cross(tri.e1, tri.e2), dir) * sign(dot(cross(tri.e1, tri.e2), N)) > 0.0;
-        let p = orig + dir * hit.t;
-        if (medium > 0.0 && medium < 2.0 && !leaving && clouds == medium) {
-            // At a rounded edge the ray can start just outside its own skin: go in.
-            orig = p + dir * 0.000003;
-            continue;
-        }
-        if (medium > 0.0 && medium < 2.0 && leaving && clouds > 1.0) {
-            out.surface = true;
-            out.dir = dir;
-            out.s = mattSkin(p, N);
-            return out;
-        }
-        if (clouds < 2.0) {
-            out.surface = true;
-            out.dir = dir;
-            out.s = buildHitSurface(hit, orig, dir);
-            return out;
-        }
-        let n = select(N, -N, leaving);
-        let eta = select(1.0 / IOR, IOR, leaving);
-        let cosIn = clamp(-dot(dir, n), 0.001, 1.0);
-        if (walkRandom() < fresnelDielectric(cosIn, eta)) {
-            dir = reflect(dir, n);
-            out.turned = true;
-            orig = p + n * 0.000005;
-        } else if (scattered && leaving) {
-            // What the skin lets out has lost its way: it goes to all sides, and the lights are looked for from there.
-            out.surface = true;
-            out.dir = dir;
-            out.s = mattSkin(p, N);
-            return out;
-        } else {
-            dir = normalize(refract(dir, n, eta));
-            orig = p - n * 0.000005;
-            medium = select(clouds, 0.0, leaving);
-            color = mat.baseColor.rgb;
-            if (medium >= 2.0) { inLamp = lampRound(orig); }
-        }
-    }
-    out.surface = false;
-    out.orig = orig;
-    out.dir = dir;
-    out.weight = vec3<f32>(0.0);
-    return out;
+fn setOut(orig : vec3<f32>, dir : vec3<f32>, medium : f32, color : vec3<f32>, includeFloor : bool) -> Travel {
+    var t : Travel;
+    t.way.orig = orig;
+    t.way.dir = dir;
+    t.way.weight = vec3<f32>(1.0);
+    t.way.turned = medium > 0.0;
+    t.way.met = -1;
+    t.medium = medium;
+    t.color = color;
+    t.floor = includeFloor;
+    t.inLamp = -1;
+    if (medium >= 2.0) { t.inLamp = lampRound(orig); }
+    return t;
 }
 
-// The light that comes back from what a pixel shows, by one way through the scene.
-// `straight`: how much of the light that falls straight on `first` this look brings. One look at it is enough for all that go on inside.
-fn seenFrom(first : Surface, toEye : vec3<f32>, clear : f32, pixel : u32, sample : u32, straight : f32) -> vec3<f32> {
-    var surf = first;
-    var V = toEye;
-    var medium = clear;
-    walkSeed = mixBits(pixel * 0x9e3779b9u + 0x1b873593u) ^ mixBits(sample + 0x51ed270bu);
-    let body = surf.albedo;
-    if (medium > 0.0) { surf.albedo = vec3<f32>(0.0); } // its colour is what comes back out of it, below
-    var radiance = vec3<f32>(0.0);
-    var throughput = vec3<f32>(1.0);
-    let maxBounces = i32(round(uPt.studio.w));
-    let isHdri = uPt.lightParams.w > 0.5;
+// It took too long, or too little is left of it.
+fn lose(t : ptr<function, Travel>) {
+    (*t).way.ends = OPEN;
+    (*t).way.weight = vec3<f32>(0.0);
+}
 
-    for (var bounce = 0; bounce < maxBounces; bounce = bounce + 1) {
-        let dim = u32(bounce) * 8u;
-        radiance += throughput * lampColour(surf.albedo) * (surf.glow * LAMP_LIGHT);
-        // 1. Direct Lighting (NEE) via real BVH shadow rays
-        let falls = throughput * select(1.0, straight, bounce == 0);
-        if (falls.x + falls.y + falls.z == 0.0) {
-        } else if (!isHdri) {
-            if (bounce == 0) {
-                // Stratify the first vertex by emitter.
-                var direct0 = vec3<f32>(0.0);
-                for (var li = 0; li < 4; li = li + 1) {
-                    let uvLight = sequence2D(pixel, u32(li), sample);
-                    direct0 += evalSoftboxNEE(surf, V, li, uvLight.x, uvLight.y, 1.0, vec3<f32>(1.0));
-                }
-                // Subtle thin-wall warm-ivory dielectric SSS wrap on pale plastic connectors
-                if (surf.role == 3) {
-                    let baseLuma = dot(surf.albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
-                    let pale = (1.0 - surf.metal) * smoothstep(0.24, 0.50, baseLuma);
-                    if (pale > 0.01) {
-                        let nv0 = clamp(dot(surf.N, V), 0.0, 1.0);
-                        let thinRim = pow(1.0 - nv0, 2.2) * (1.0 - abs(surf.N.y));
-                        direct0 += surf.albedo * pale * vec3<f32>(0.06, 0.05, 0.038) * (0.35 + thinRim);
-                    }
-                }
-                radiance += falls * direct0;
-            } else {
-                // On secondary bounces, pick 1 of 4 softboxes uniformly (pdf * 0.25)
-                let li = i32(sequence1D(pixel, dim, sample) * 4.0);
-                let uvLight = sequence2D(pixel, dim + 1u, sample);
-                let dBounce = evalSoftboxNEE(surf, V, li, uvLight.x, uvLight.y, 0.25, throughput * 4.0) * 4.0;
-                // Gentle indirect firefly clamp (matches Cycles sample_clamp_indirect = 8.0)
-                let contrib = throughput * dBounce;
-                let lum = dot(contrib, vec3<f32>(0.2126, 0.7152, 0.0722));
-                let scale = select(1.0, 8.0 / lum, lum > 8.0);
-                radiance += contrib * scale;
+// To the next thing on its way.
+fn stepOn(t : ptr<function, Travel>) {
+    if ((*t).step == MOST_STEPS) { lose(t); return; }
+    let orig = (*t).way.orig;
+    let dir = (*t).way.dir;
+    let medium = (*t).medium;
+    let first = (*t).step == 0;
+    (*t).step++;
+    let hit = traceScene(orig, dir, select(0.000004, 0.00001, first && medium == 0.0), 100.0, (*t).floor && medium == 0.0, false);
+    if ((*t).inLamp >= 0 && medium >= 2.0) {
+        let l = lamps.lamp[(*t).inLamp];
+        let far = select(0.0, hit.t, hit.hit);
+        // Looking along one way again costs little beside finding the next.
+        let begin = walkRandom();
+        var seen = vec3<f32>(0.0);
+        for (var k = 0; k < 4; k++) { seen += lampHaze(l, orig, dir, far, (f32(k) + begin) * 0.25) * 0.25; }
+        if ((*t).way.met < 0 && !(*t).way.turned) { (*t).way.met = (*t).inLamp; }
+        if (!(*t).scattered) { seen += lampChip(l, orig, dir, far); }
+        (*t).way.glow += (*t).way.weight * seen;
+    }
+    if (medium > 0.0) {
+        let see = medium >= 2.0;
+        let free = -log(max(1e-6, 1.0 - walkRandom())) * (medium - select(1.0, 2.0, see)) * 0.001;
+        let way = min(free, select(0.0, hit.t, hit.hit));
+        // A clear body's own colour is the one 4 mm of it leaves.
+        if (see) { (*t).way.weight *= pow(max((*t).color, vec3<f32>(0.004)), vec3<f32>(way / 0.004)); }
+        if (hit.hit && free < hit.t) {
+            // The grains that cloud a clear resin, silica, chalk or titania, take no light: the dye did, on the way to them.
+            if (!see) {
+                // Single scattering albedo for a wanted diffuse one: Chiang, Kutz and Burley, SIGGRAPH 2016.
+                let c = clamp((*t).color, vec3<f32>(0.0), vec3<f32>(0.98));
+                (*t).way.weight *= vec3<f32>(1.0) - exp(c * (vec3<f32>(-5.09406) + c * (vec3<f32>(2.61188) - 4.31805 * c)));
             }
-        } else {
-            let contrib = falls * evalRoomNEE(surf, V, sequence2D(pixel, dim + 1u, sample));
-            let lum = dot(contrib, vec3<f32>(0.2126, 0.7152, 0.0722));
-            radiance += contrib * select(1.0, 8.0 / lum, bounce > 0 && lum > 8.0);
-        }
-
-        // and from the board's own lamps. What is seen of them at once, or in one mirror, is as bright as it is: the glare round a lamp is made of it.
-        let pick = vec3<f32>(walkRandom(), walkRandom(), walkRandom());
-        var ownLight = vec3<f32>(0.0);
-        if (falls.x + falls.y + falls.z > 0.0) { ownLight = falls * lampNEE(surf, V, pick.x, pick.yz, throughput); }
-        radiance += ownLight * select(1.0, min(1.0, 8.0 / max(dot(ownLight, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-6)), bounce > 0);
-
-        // 2. Importance-sample next BSDF bounce direction
-        let nv = max(1e-4, dot(surf.N, V));
-        var nextDir : vec3<f32>;
-        var rayOrig = surf.pos + surf.N * 0.00002;
-        var pdf = 1e12;
-        var enters = 0.0;
-        var lamp = vec3<f32>(1.0);
-        if (medium > 0.0) {
-            // Most of the light goes in, but where the skin is a mirror. Its highlight keeps a fifth of the samples at least.
-            let mirrors = fresnelDielectric(nv, 1.0 / IOR);
-            let skin = clamp(mirrors, 0.2, 0.9);
-            enters = medium;
-            medium = 0.0;
-            if (walkRandom() >= skin) {
-                throughput *= (1.0 - mirrors) / (1.0 - skin);
-                if (enters >= 2.0) {
-                    nextDir = normalize(refract(-V, surf.N, 1.0 / IOR));
+            if (max((*t).way.weight.r, max((*t).way.weight.g, (*t).way.weight.b)) < 0.004) { lose(t); return; }
+            let here = orig + dir * free;
+            (*t).way.orig = here;
+            var on = dir;
+            var z = 1.0 - 2.0 * walkRandom();
+            if (see) { // mostly onward in a clear resin
+                let q = (1.0 - ONWARD * ONWARD) / (1.0 + ONWARD * z);
+                z = clamp((1.0 + ONWARD * ONWARD - q * q) / (2.0 * ONWARD), -1.0, 1.0);
+            }
+            let phi = 6.28318530718 * walkRandom();
+            let r = sqrt(max(0.0, 1.0 - z * z));
+            if (see && (*t).inLamp >= 0) {
+                // What a way then meets of the chip's light is as one over the sine of its angle with the chip. A fifth of them are
+                // drawn as that is, evenly by the angle, the rest as the resin scatters, and each is weighed by the two (Veach 1997).
+                let chip = normalize(lamps.lamp[(*t).inLamp].chip.xyz - here);
+                if (walkRandom() < 0.2) {
+                    let a = PI * walkRandom();
+                    on = normalize(buildONB(chip) * vec3<f32>(sin(a) * cos(phi), sin(a) * sin(phi), cos(a)));
                 } else {
-                    let d = sampleCosineHemisphere(walkRandom(), walkRandom());
-                    nextDir = -normalize(surf.T * d.x + surf.B * d.y + surf.N * d.z);
+                    on = normalize(buildONB(dir) * vec3<f32>(r * cos(phi), r * sin(phi), z));
                 }
-                rayOrig = surf.pos - surf.N * 0.000005;
-            } else {
-                throughput /= skin;
-                enters = 0.0;
+                let c = dot(on, chip);
+                let goes = goesOn(dot(dir, on));
+                (*t).way.weight *= goes / (0.8 * goes + 0.1 / (PI * PI * sqrt(max(1e-8, 1.0 - c * c))));
             }
-        }
-        if (enters == 0.0) {
-        let wLobes = computeLobeWeights(surf, nv);
-        let rLobe = sequence1D(pixel, dim + 4u, sample);
-        let xi = sequence2D(pixel, dim + 5u, sample);
-        let u1 = xi.x;
-        let u2 = xi.y;
-
-        if (rLobe < wLobes.x) {
-            let dLoc = sampleCosineHemisphere(u1, u2);
-            nextDir = normalize(surf.T * dLoc.x + surf.B * dLoc.y + surf.N * dLoc.z);
-        } else if (rLobe < wLobes.x + wLobes.y) {
-            var roughT = max(0.045, surf.rough);
-            var roughB = roughT;
-            if (abs(surf.aniso) > 0.01) {
-                let aspect = sqrt(1.0 - 0.9 * clamp(surf.aniso, -0.9, 0.9));
-                roughT = clamp(roughT / sqrt(aspect), 0.035, 0.98);
-                roughB = clamp(roughB * sqrt(aspect), 0.035, 0.98);
-            }
-            let vLoc = vec3<f32>(dot(V, surf.T), dot(V, surf.B), nv);
-            let hLoc = sampleGGX_VNDF(vLoc, roughT * roughT, roughB * roughB, u1, u2);
-            let H = normalize(surf.T * hLoc.x + surf.B * hLoc.y + surf.N * hLoc.z);
-            nextDir = reflect(-V, H);
-        } else {
-            let cOnb = buildONB(surf.coatN);
-            let cnv = max(1e-4, dot(surf.coatN, V));
-            let vLoc = vec3<f32>(dot(V, cOnb[0]), dot(V, cOnb[1]), cnv);
-            let ca = max(0.035, surf.coatRough) * max(0.035, surf.coatRough);
-            let hLoc = sampleGGX_VNDF(vLoc, ca, ca, u1, u2);
-            let H = normalize(cOnb[0] * hLoc.x + cOnb[1] * hLoc.y + surf.coatN * hLoc.z);
-            nextDir = reflect(-V, H);
-        }
-
-        if (dot(nextDir, surf.N) <= 1e-5) { break; }
-
-        let bsdf = evalBsdf(surf, V, nextDir);
-        if (bsdf.pdf <= 1e-7) { break; }
-
-        let stepWeight = bsdf.f / bsdf.pdf;
-        lamp = bsdf.lamp / max(bsdf.f, vec3<f32>(1e-9));
-        // Clamp extreme VNDF grazing weight spikes
-        let wLum = max(stepWeight.r, max(stepWeight.g, stepWeight.b));
-        let wScale = select(1.0, 6.0 / wLum, wLum > 6.0);
-        throughput *= stepWeight * wScale;
-        pdf = bsdf.pdf;
-        }
-
-        // 3. Trace bounce ray through GPU SAH BVH2 (+ floor plane)
-        let next = travel(rayOrig, nextDir, enters, body, surf.role != 5);
-        if (any(next.glow > vec3<f32>(0.0))) {
-            var own = throughput * next.glow;
-            // All the light of a lamp that is met so is shared with lampNEE, though its lens is not quite the sphere that one looks at.
-            if (next.met >= 0) { own *= powerHeuristic(pdf, lampPdf(surf, u32(next.met))); }
-            radiance += own * select(1.0, min(1.0, 8.0 / max(dot(own, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-6)), bounce > 0);
-        }
-        throughput *= next.weight;
-        if (!next.surface) {
-            // Ray escaped to studio softboxes / dark room / 360 HDRI!
-            let selection = select(0.25, 1.0, bounce == 0);
-            var envContrib = throughput * environment(next.orig, next.dir, select(pdf, 1e12, next.turned), selection, lamp);
-            if (bounce >= 1) {
-                let cLum = dot(envContrib, vec3<f32>(0.2126, 0.7152, 0.0722));
-                if (cLum > 8.0) { envContrib *= 8.0 / cLum; }
-            }
-            radiance += envContrib;
-            break;
-        }
-
-        // Russian roulette after bounce 1
-        if (bounce >= 1) {
-            let pSurv = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.08, 0.95);
-            if (sequence1D(pixel, dim + 6u, sample) > pSurv) { break; }
-            throughput /= pSurv;
-        }
-
-        surf = next.s;
-        V = select(-next.dir, surf.N, dot(surf.N, next.dir) > 0.0); // scattered light comes from within
-
-    }
-    // Not a number, or more than a picture of halves holds.
-    if (any(radiance != radiance)) { return vec3<f32>(0.0); }
-    return clamp(radiance, vec3<f32>(0.0), vec3<f32>(60000.0));
-}
-
-// ======================== Main Compute Path Tracer Entry ========================
-@compute @workgroup_size(8, 8, 1)
-fn cs_main(@builtin(global_invocation_id) gid : vec3<u32>) { tracePoint(gid); }
-
-fn tracePoint(gid : vec3<u32>) {
-    let W = u32(uPt.screenInfo.x);
-    let H = u32(uPt.screenInfo.y);
-    if (gid.x >= W || gid.y >= H) { return; }
-
-    let px = vec2<i32>(i32(gid.x), i32(gid.y));
-    let uv = (vec2<f32>(f32(gid.x), f32(gid.y)) + vec2<f32>(0.5)) / uPt.screenInfo.xy;
-    let depth = textureLoad(tDepth, px, 0);
-
-    // Background / skybox pixel
-    if (depth >= 0.99999) {
-        if (uPt.bgParams.w > 0.5) {
-            textureStore(outHdr, px, vec4<f32>(0.0, 0.0, 0.0, 0.0));
-            textureStore(outAlbedo, px, vec4<f32>(0.0));
-            textureStore(outNormal, px, vec4<f32>(0.0, 0.0, 1.0, 0.0));
+            else if (see) { on = normalize(buildONB(dir) * vec3<f32>(r * cos(phi), r * sin(phi), z)); }
+            else { on = vec3<f32>(r * cos(phi), z, r * sin(phi)); }
+            (*t).way.dir = on;
+            (*t).scattered = true;
             return;
         }
-        let farP = reconstructWorldPos(uv, 0.999);
-        let rayDir = normalize(farP - uPt.cameraPos.xyz);
-        var bg : vec3<f32>;
-        if (uPt.lightParams.w > 0.5) {
-            bg = sampleHdriEnv(rayDir);
-        } else {
-            let grad = clamp(rayDir.y * 0.5 + 0.5, 0.0, 1.0);
-            bg = uPt.bgParams.rgb * mix(0.65, 1.15, grad);
-        }
-        textureStore(outHdr, px, vec4<f32>(bg, 1.0));
-        textureStore(outAlbedo, px, vec4<f32>(clamp(bg, vec3<f32>(0), vec3<f32>(1)), 1.0));
-        textureStore(outNormal, px, vec4<f32>(0.0, 0.0, 1.0, 0.0));
+    }
+    if (!hit.hit && medium > 0.0 && medium < 2.0) {
+        // Out by a rounded edge, or a gap in the skin: it comes out here all the same.
+        (*t).way.ends = SKIN;
         return;
     }
+    if (!hit.hit) { // the open
+        (*t).way.ends = OPEN;
+        return;
+    }
+    if (hit.isFloor || dot(hit.cut, hit.cut) > 0.5) {
+        (*t).way.ends = SURFACE;
+        (*t).way.hit = hit;
+        return;
+    }
+    let tri = readTriangle(hit.triIdx);
+    let mat = bvhMats[tri.matIdx];
+    let clouds = select(mat.medium, 0.0, fieldOn()); // light does not go into a body that wears a simulation's colour
+    let N = normalize(tri.n0 * (1.0 - hit.u - hit.v) + tri.n1 * hit.u + tri.n2 * hit.v);
+    let leaving = dot(cross(tri.e1, tri.e2), dir) * sign(dot(cross(tri.e1, tri.e2), N)) > 0.0;
+    let p = orig + dir * hit.t;
+    if (medium > 0.0 && medium < 2.0 && !leaving && clouds == medium) {
+        // At a rounded edge the ray can start just outside its own skin: go in.
+        (*t).way.orig = p + dir * 0.000003;
+        return;
+    }
+    if (medium > 0.0 && medium < 2.0 && leaving && clouds > 1.0) {
+        (*t).way.ends = SKIN;
+        (*t).way.orig = p;
+        (*t).way.dir = N;
+        return;
+    }
+    if (clouds < 2.0) {
+        (*t).way.ends = SURFACE;
+        (*t).way.hit = hit;
+        return;
+    }
+    let n = select(N, -N, leaving);
+    let eta = select(1.0 / IOR, IOR, leaving);
+    let cosIn = clamp(-dot(dir, n), 0.001, 1.0);
+    if (walkRandom() < fresnelDielectric(cosIn, eta)) {
+        (*t).way.dir = reflect(dir, n);
+        (*t).way.turned = true;
+        (*t).way.orig = p + n * 0.000005;
+    } else if ((*t).scattered && leaving) {
+        // What the skin lets out has lost its way: it goes to all sides, and the lights are looked for from there.
+        (*t).way.ends = SKIN;
+        (*t).way.orig = p;
+        (*t).way.dir = N;
+        return;
+    } else {
+        (*t).way.dir = normalize(refract(dir, n, eta));
+        let within = p - n * 0.000005;
+        (*t).way.orig = within;
+        (*t).medium = select(clouds, 0.0, leaving);
+        (*t).color = mat.baseColor.rgb;
+        if (!leaving) { (*t).inLamp = lampRound(within); } // clouds is 2 or more
+    }
+}
+const MOST_STEPS : i32 = 24;
 
-    // Load Primary Hit from Stage 1's Full-Detail Procedural G-Buffer!
+fn travel(orig : vec3<f32>, dir : vec3<f32>, medium : f32, color : vec3<f32>, includeFloor : bool) -> Passage {
+    var t = setOut(orig, dir, medium, color, includeFloor);
+    // A count of its own: llvmpipe falls over where no pixel of a group is left.
+    for (var i = 0; i <= MOST_STEPS && t.way.ends == GOES_ON; i++) { stepOn(&t); }
+    return t.way;
+}
+
+// The surface that a way came to.
+fn arrived(at : Passage) -> Surface {
+    if (at.ends == SKIN) { return mattSkin(at.orig, at.dir); }
+    return buildHitSurface(at.hit, at.orig, at.dir);
+}
+
+const BRIGHTEST : f32 = 8.0; // of what comes by more than one bounce, or its grain is never gone (as Cycles' sample_clamp_indirect)
+fn tamed(light : vec3<f32>, bounce : i32) -> vec3<f32> {
+    let lum = dot(light, vec3<f32>(0.2126, 0.7152, 0.0722));
+    return light * select(1.0, BRIGHTEST / lum, bounce > 0 && lum > BRIGHTEST);
+}
+
+// The light of the board's own lamps on a surface. What is seen of them at once, or in one mirror, is as bright as it is: the glare round a lamp is made of it.
+fn lampsOn(s : Surface, V : vec3<f32>, bounce : i32, through : vec3<f32>, straight : f32) -> vec3<f32> {
+    let pick = vec3<f32>(walkRandom(), walkRandom(), walkRandom());
+    var light = vec3<f32>(0.0);
+    if (straight * (through.x + through.y + through.z) > 0.0) { light = through * straight * lampNEE(s, V, pick.x, pick.yz, through); }
+    return tamed(light, bounce);
+}
+
+// The light that falls straight on what a pixel shows, and its own. Each of the studio's lights is looked for.
+fn firstLight(s : Surface, V : vec3<f32>, pixel : u32, sample : u32, straight : f32) -> vec3<f32> {
+    var light = vec3<f32>(0.0);
+    if (straight == 0.0) {
+    } else if (uPt.lightParams.w > 0.5) {
+        light = evalRoomNEE(s, V, sequence2D(pixel, 1u, sample));
+    } else {
+        for (var li = 0; li < 4; li = li + 1) {
+            let uvLight = sequence2D(pixel, u32(li), sample);
+            light += evalSoftboxNEE(s, V, li, uvLight.x, uvLight.y, 1.0, vec3<f32>(1.0));
+        }
+        // Subtle thin-wall warm-ivory dielectric SSS wrap on pale plastic connectors
+        if (s.role == 3) {
+            let baseLuma = dot(s.albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
+            let pale = (1.0 - s.metal) * smoothstep(0.24, 0.50, baseLuma);
+            if (pale > 0.01) {
+                let nv0 = clamp(dot(s.N, V), 0.0, 1.0);
+                let thinRim = pow(1.0 - nv0, 2.2) * (1.0 - abs(s.N.y));
+                light += s.albedo * pale * vec3<f32>(0.06, 0.05, 0.038) * (0.35 + thinRim);
+            }
+        }
+    }
+    return lampColour(s.albedo) * (s.glow * LAMP_LIGHT) + light * straight + lampsOn(s, V, 0, vec3<f32>(1.0), straight);
+}
+
+// The same on what the light comes by after that, of which `through` gets to the eye: one of the studio's lights, at random.
+fn laterLight(s : Surface, V : vec3<f32>, bounce : i32, through : vec3<f32>, pixel : u32, sample : u32) -> vec3<f32> {
+    let dim = u32(bounce) * 8u;
+    var light = through * lampColour(s.albedo) * (s.glow * LAMP_LIGHT);
+    if (through.x + through.y + through.z > 0.0) {
+        let u = sequence2D(pixel, dim + 1u, sample);
+        if (uPt.lightParams.w > 0.5) { light += tamed(through * evalRoomNEE(s, V, u), bounce); }
+        else { light += tamed(through * evalSoftboxNEE(s, V, i32(sequence1D(pixel, dim, sample) * 4.0), u.x, u.y, 0.25, through * 4.0) * 4.0, bounce); }
+    }
+    return light + lampsOn(s, V, bounce, through, 1.0);
+}
+
+// Where the light that a surface sends on is looked for next.
+struct Onward {
+    goes   : bool,
+    orig   : vec3<f32>,
+    dir    : vec3<f32>,
+    weight : vec3<f32>,
+    pdf    : f32,
+    enters : f32,       // what it goes into there, as Surface's medium
+    lamp   : vec3<f32>, // of this light, what one of the studio's gives by LAMP_GLARE
+};
+
+fn onward(surf : Surface, V : vec3<f32>, medium : f32, bounce : i32, pixel : u32, sample : u32) -> Onward {
+    var o : Onward;
+    let dim = u32(bounce) * 8u;
+    let nv = max(1e-4, dot(surf.N, V));
+    o.goes = true;
+    o.orig = surf.pos + surf.N * 0.00002;
+    o.weight = vec3<f32>(1.0);
+    o.pdf = 1e12;
+    o.lamp = vec3<f32>(1.0);
+    if (medium > 0.0) {
+        // Most of the light goes in, but where the skin is a mirror. Its highlight keeps a fifth of the samples at least.
+        let mirrors = fresnelDielectric(nv, 1.0 / IOR);
+        let skin = clamp(mirrors, 0.2, 0.9);
+        if (walkRandom() >= skin) {
+            o.weight = vec3<f32>((1.0 - mirrors) / (1.0 - skin));
+            if (medium >= 2.0) {
+                o.dir = normalize(refract(-V, surf.N, 1.0 / IOR));
+            } else {
+                let d = sampleCosineHemisphere(walkRandom(), walkRandom());
+                o.dir = -normalize(surf.T * d.x + surf.B * d.y + surf.N * d.z);
+            }
+            o.orig = surf.pos - surf.N * 0.000005;
+            o.enters = medium;
+            return o;
+        }
+        o.weight = vec3<f32>(1.0 / skin);
+    }
+    let wLobes = computeLobeWeights(surf, nv);
+    let rLobe = sequence1D(pixel, dim + 4u, sample);
+    let xi = sequence2D(pixel, dim + 5u, sample);
+    if (rLobe < wLobes.x) {
+        let dLoc = sampleCosineHemisphere(xi.x, xi.y);
+        o.dir = normalize(surf.T * dLoc.x + surf.B * dLoc.y + surf.N * dLoc.z);
+    } else {
+        // the surface's own gloss, or its coat's
+        let coat = rLobe >= wLobes.x + wLobes.y;
+        var on = mat3x3<f32>(surf.T, surf.B, surf.N);
+        var ax = max(0.045, surf.rough);
+        var ay = ax;
+        if (coat) {
+            on = buildONB(surf.coatN);
+            ax = max(0.035, surf.coatRough);
+            ay = ax;
+        } else if (abs(surf.aniso) > 0.01) {
+            let aspect = sqrt(1.0 - 0.9 * clamp(surf.aniso, -0.9, 0.9));
+            ax = clamp(ax / sqrt(aspect), 0.035, 0.98);
+            ay = clamp(ay * sqrt(aspect), 0.035, 0.98);
+        }
+        let vLoc = vec3<f32>(dot(V, on[0]), dot(V, on[1]), max(1e-4, dot(on[2], V)));
+        o.dir = reflect(-V, normalize(on * sampleGGX_VNDF(vLoc, ax * ax, ay * ay, xi.x, xi.y)));
+    }
+    o.goes = false;
+    if (dot(o.dir, surf.N) <= 1e-5) { return o; }
+    let bsdf = evalBsdf(surf, V, o.dir);
+    if (bsdf.pdf <= 1e-7) { return o; }
+    o.goes = true;
+    let stepWeight = bsdf.f / bsdf.pdf;
+    o.lamp = bsdf.lamp / max(bsdf.f, vec3<f32>(1e-9));
+    // Clamp extreme VNDF grazing weight spikes
+    let wLum = max(stepWeight.r, max(stepWeight.g, stepWeight.b));
+    o.weight *= stepWeight * select(1.0, 6.0 / wLum, wLum > 6.0);
+    o.pdf = bsdf.pdf;
+    return o;
+}
+
+// The light of the lamps whose bodies a way went through, from `p` on. All the light of one that is met so is shared with lampNEE, though its
+// lens is not quite the sphere that one looks at.
+fn glowMet(way : Passage, p : vec3<f32>, N : vec3<f32>, pdf : f32, through : vec3<f32>, bounce : i32) -> vec3<f32> {
+    if (all(way.glow <= vec3<f32>(0.0))) { return vec3<f32>(0.0); }
+    var own = through * way.glow;
+    if (way.met >= 0) { own *= powerHeuristic(pdf, lampPdf(p, N, u32(way.met))); }
+    return tamed(own, bounce);
+}
+
+// The light of the studio's lights, its dark room or a photographed one, where a way comes out to it.
+fn openLight(orig : vec3<f32>, dir : vec3<f32>, pdf : f32, lamp : vec3<f32>, through : vec3<f32>, bounce : i32) -> vec3<f32> {
+    return tamed(through * environment(orig, dir, pdf, select(0.25, 1.0, bounce == 0), lamp), bounce);
+}
+
+// How many a way that came to another surface stands for, 0 if it goes no further: Russian roulette, after the first.
+fn standsFor(through : vec3<f32>, bounce : i32, pixel : u32, sample : u32) -> f32 {
+    if (bounce == 0) { return 1.0; }
+    let chance = clamp(max(through.r, max(through.g, through.b)), 0.08, 0.95);
+    return select(1.0 / chance, 0.0, sequence1D(pixel, u32(bounce) * 8u + 6u, sample) > chance);
+}
+
+// Not a number, or more than a picture of halves holds.
+fn sound(light : vec3<f32>) -> vec3<f32> {
+    if (any(light != light)) { return vec3<f32>(0.0); }
+    return clamp(light, vec3<f32>(0.0), vec3<f32>(60000.0));
+}
+
+fn walkSeedOf(pixel : u32, sample : u32) -> u32 { return mixBits(pixel * 0x9e3779b9u + 0x1b873593u) ^ mixBits(sample + 0x51ed270bu); }
+
+// The light that comes back from what a pixel shows, by one way through the scene. waves.wgsl goes the same ways, a step of them all at a time.
+// `straight`: how much of the light that falls straight on `first` this look brings. One look at it is enough for all that go on inside.
+fn seenFrom(first : Shown, pixel : u32, sample : u32, straight : f32) -> vec3<f32> {
+    var surf = first.surf;
+    var V = first.V;
+    walkSeed = walkSeedOf(pixel, sample);
+    var radiance = firstLight(surf, V, pixel, sample, straight);
+    var through = vec3<f32>(1.0);
+    let bounces = i32(round(uPt.studio.w));
+    for (var bounce = 0; bounce < bounces; bounce = bounce + 1) {
+        if (bounce > 0) { radiance += laterLight(surf, V, bounce, through, pixel, sample); }
+        let o = onward(surf, V, select(0.0, first.medium, bounce == 0), bounce, pixel, sample);
+        if (!o.goes) { break; }
+        through *= o.weight;
+        let next = travel(o.orig, o.dir, o.enters, first.body, surf.role != 5);
+        radiance += glowMet(next, surf.pos, surf.N, o.pdf, through, bounce);
+        through *= next.weight;
+        if (next.ends == OPEN) {
+            radiance += openLight(next.orig, next.dir, select(o.pdf, 1e12, next.turned), o.lamp, through, bounce);
+            break;
+        }
+        let many = standsFor(through, bounce, pixel, sample);
+        if (many == 0.0) { break; }
+        through *= many;
+        surf = arrived(next);
+        V = select(-next.dir, surf.N, dot(surf.N, next.dir) > 0.0); // scattered light comes from within
+    }
+    return sound(radiance);
+}
+
+// ======================== What a pixel shows ========================
+struct Shown {
+    surf   : Surface,
+    V      : vec3<f32>,
+    medium : f32,       // of the body behind it, as BvhMat's
+    body   : vec3<f32>, // the colour of that
+};
+
+// From Stage 1's full-detail procedural G-buffer.
+fn shownAt(px : vec2<i32>, depth : f32) -> Shown {
+    let uv = (vec2<f32>(px) + vec2<f32>(0.5)) / uPt.screenInfo.xy;
     let rt0 = textureLoad(tRT0, px, 0);
     let rt1 = textureLoad(tRT1, px, 0);
     let rt2 = textureLoad(tRT2, px, 0);
@@ -1219,9 +1245,35 @@ fn tracePoint(gid : vec3<u32>) {
 
     var V = normalize(uPt.cameraPos.xyz - surf.pos);
     if (dot(surf.N, V) < 0.0) { surf.N = -surf.N; surf.coatN = -surf.coatN; }
+    return Shown(surf, V, medium, rt0.rgb);
+}
 
-    // First-hit guides retain mapped normals, the actual conductor colour
-    // and dielectric F0. They use exactly the same AA and lens samples as beauty.
+// What a pixel where there is nothing shows.
+fn backdrop(px : vec2<i32>) {
+    if (uPt.bgParams.w > 0.5) {
+        textureStore(outHdr, px, vec4<f32>(0.0, 0.0, 0.0, 0.0));
+        textureStore(outAlbedo, px, vec4<f32>(0.0));
+        textureStore(outNormal, px, vec4<f32>(0.0, 0.0, 1.0, 0.0));
+        return;
+    }
+    let uv = (vec2<f32>(px) + vec2<f32>(0.5)) / uPt.screenInfo.xy;
+    let farP = reconstructWorldPos(uv, 0.999);
+    let rayDir = normalize(farP - uPt.cameraPos.xyz);
+    var bg : vec3<f32>;
+    if (uPt.lightParams.w > 0.5) {
+        bg = sampleHdriEnv(rayDir);
+    } else {
+        let grad = clamp(rayDir.y * 0.5 + 0.5, 0.0, 1.0);
+        bg = uPt.bgParams.rgb * mix(0.65, 1.15, grad);
+    }
+    textureStore(outHdr, px, vec4<f32>(bg, 1.0));
+    textureStore(outAlbedo, px, vec4<f32>(clamp(bg, vec3<f32>(0), vec3<f32>(1)), 1.0));
+    textureStore(outNormal, px, vec4<f32>(0.0, 0.0, 1.0, 0.0));
+}
+
+// First-hit guides retain mapped normals, the actual conductor colour
+// and dielectric F0. They use exactly the same AA and lens samples as beauty.
+fn guide(px : vec2<i32>, surf : Surface) {
     let f0 = 0.16 * surf.reflectance * surf.reflectance;
     let dielectric = surf.albedo * (1.0 - f0) + f0;
     let aovAlb = mix(dielectric, surf.albedo, surf.metal);
@@ -1229,14 +1281,36 @@ fn tracePoint(gid : vec3<u32>) {
     let aovN = normalize(mix(surf.N, surf.coatN, surf.clearCoat));
     textureStore(outAlbedo, px, vec4<f32>(clamp(aovAlb * (1.0 - coat) + coat, vec3<f32>(0), vec3<f32>(1)), 1.0));
     textureStore(outNormal, px, vec4<f32>(aovN, 0.0));
+}
 
+// The samples of a pixel: what is inside a clear body comes to the eye by a way that nothing says to the denoiser, so there a film's few are more.
+fn looksAt(medium : f32) -> u32 { return select(1u, max(1u, u32(uPt.studio.z)), medium >= 2.0); }
+
+// Its colour is what comes back out of a body that light goes into.
+fn skinOf(shown : Shown) -> Shown {
+    var s = shown;
+    if (s.medium > 0.0) { s.surf.albedo = vec3<f32>(0.0); }
+    return s;
+}
+
+// ======================== Main Compute Path Tracer Entry ========================
+@compute @workgroup_size(8, 8, 1)
+fn cs_main(@builtin(global_invocation_id) gid : vec3<u32>) { tracePoint(gid); }
+
+fn tracePoint(gid : vec3<u32>) {
+    let W = u32(uPt.screenInfo.x);
+    if (gid.x >= W || gid.y >= u32(uPt.screenInfo.y)) { return; }
+    let px = vec2<i32>(gid.xy);
+    let depth = textureLoad(tDepth, px, 0);
+    if (depth >= 0.99999) { backdrop(px); return; }
+    let shown = shownAt(px, depth);
+    guide(px, shown.surf);
+    let first = skinOf(shown);
     let pixel = gid.x + gid.y * W;
     let sample = u32(uPt.screenInfo.z) - 1u;
-    // What is inside a clear body comes to the eye by a way that nothing says to the denoiser, so there a film's few samples are more.
-    let looks = select(1u, max(1u, u32(uPt.studio.z)), medium >= 2.0);
+    let looks = looksAt(first.medium);
     var radiance = vec3<f32>(0.0);
-    for (var i = 0u; i < looks; i++) { radiance += seenFrom(surf, V, medium, pixel, sample * looks + i, select(0.0, f32(looks), i == 0u)) / f32(looks); }
-
+    for (var i = 0u; i < looks; i++) { radiance += seenFrom(first, pixel, sample * looks + i, select(0.0, f32(looks), i == 0u)) / f32(looks); }
     textureStore(outHdr, px, vec4<f32>(radiance, 1.0));
 }
 
@@ -1273,7 +1347,8 @@ fn plainLight(s : Surface, V : vec3<f32>) -> vec3<f32> {
         given += vec3<f32>(0.055);
         spec += studioDome(R);
     }
-    for (var i = 0u; i < min(lamps.count, 32u); i++) {
+    let many = min(lamps.count, 32u);
+    for (var i = 0u; i < many; i++) {
         let l = lamps.lamp[i];
         let q = l.body.xyz - s.pos;
         let d2 = max(dot(q, q), l.body.w * l.body.w);

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <chrono>
 #include <iostream>
+#include <map>
+#include <string>
 
 namespace sexcrandr::wgpu_app {
 
@@ -75,6 +77,31 @@ void DeferredRenderer::sayLimits(const WgpuContext& ctx) {
         for (size_t i = 0; i < seen.size(); i += 4) rays += seen[i];
     }
     say("each", rays / points, "rays/point");
+    say("whole", own, "ms"); // all in one shader, as the picture was traced before waves.wgsl
+    if (mWaves.ready()) { // and by steps: each of those that go by one name, waited for by itself
+        const WGPUBindGroup given[3] = {mPtBG0, mPtBG1, mHeat.mapGroup(ctx)};
+        const auto all = [&](WGPUCommandEncoder& enc, const std::function<void(const char*)>& after) {
+            mWaves.trace(ctx, enc, given, mWidth, mHeight, mLooks, mBounces, after);
+        };
+        say("waves", took([&](WGPUCommandEncoder enc) { all(enc, {}); }), "ms");
+        std::map<std::string, double> parts;
+        took([&](WGPUCommandEncoder& enc) {
+            parts.clear();
+            auto began = std::chrono::steady_clock::now();
+            all(enc, [&](const char* name) {
+                WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, nullptr);
+                wgpuQueueSubmit(ctx.queue, 1, &cb);
+                wgpuCommandBufferRelease(cb);
+                wgpuCommandEncoderRelease(enc);
+                wgpuDevicePoll(ctx.device, true, nullptr);
+                const auto now = std::chrono::steady_clock::now();
+                parts[name] += std::chrono::duration<double, std::milli>(now - began).count();
+                began = now;
+                enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
+            });
+        });
+        for (const auto& [name, ms] : parts) say(("wave_" + name).c_str(), ms, "ms");
+    }
     say("traced", rays / own * 1e-3, "Mrays/s");
     say("sums", points * 128.0 * 8.0 * 4.0 * 2.0 / pass("sums") * 1e-9, "TFLOPS");
     wgpuShaderModuleRelease(module);

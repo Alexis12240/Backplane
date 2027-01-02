@@ -647,7 +647,8 @@ void DeferredRenderer::createTracePipeline(const WgpuContext& ctx) {
         };
         // Each keeps the driver on one core for long: side by side.
         auto clear = std::async(std::launch::async, [&] { givesWay(ctx); return one("clear_pipe", "cs_clear"); });
-        mPtPipe = one("pathtrace_pipe", "cs_main");
+        if (Waves::able(ctx)) mWaves.create(ctx, shadersDir, bgls, [&] { givesWay(ctx); });
+        else mPtPipe = one("pathtrace_pipe", "cs_main");
         mClearPipe = clear.get();
         wgpuShaderModuleRelease(mod);
         wgpuPipelineLayoutRelease(pl);
@@ -656,7 +657,7 @@ void DeferredRenderer::createTracePipeline(const WgpuContext& ctx) {
 
 // The largest shader: compiled out of the way, or the view would stop at its first rest.
 void DeferredRenderer::prefetchTrace(const WgpuContext& ctx) {
-    if (!mTracing.valid() && !mPtPipe)
+    if (!mTracing.valid() && !traces())
         mTracing = std::async(std::launch::async, [this, &ctx] { givesWay(ctx); createTracePipeline(ctx); });
 }
 
@@ -1040,7 +1041,7 @@ void DeferredRenderer::ensureBvhForFlip(const WgpuContext& ctx, bool flipBack, b
         mTracing.get();
         sayStep("tracing shaders");
     }
-    if (!mPtPipe) createTracePipeline(ctx);
+    if (!traces()) createTracePipeline(ctx);
     mBvhFlipState = want;
     const bool begun = mPending.valid() && mPendingFlip == want && mPendingPosed == mPosed;
     mBvhPosed = mPosed;
@@ -1263,7 +1264,7 @@ void DeferredRenderer::rebuildPathTraceBindGroups(const WgpuContext& ctx) {
 #endif
     if (mPtBG0) { wgpuBindGroupRelease(mPtBG0); mPtBG0 = nullptr; }
     if (mPtBG1) { wgpuBindGroupRelease(mPtBG1); mPtBG1 = nullptr; }
-    if (!mPtPipe || !mPtBGL0 || !mPtBGL1 || !mBvhNodeBuf || !mBvhTriBuf || !mBvhMatBuf ||
+    if (!traces() || !mPtBGL0 || !mPtBGL1 || !mBvhNodeBuf || !mBvhTriBuf || !mBvhMatBuf ||
         !mGBufDepth.view || !mHdrCurrent.view) {
         return;
     }
@@ -1757,7 +1758,7 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
 
     mHidden = (rs.showBoard ? 0u : 7u) | (rs.showComponents ? 0u : 8u) | (rs.showSolder ? 0u : 16u);
     // Upload Stage 2 Path Tracer UBO when ray tracing or path tracing is active
-    const bool useRayTracing = (rs.pathtrace || rs.rtIndirect) && mPtPipe && mPtBG0 && mPtBG1;
+    const bool useRayTracing = (rs.pathtrace || rs.rtIndirect) && traces() && mPtBG0 && mPtBG1;
     // The part of the picture that has clear bodies in it, in groups of 8 x 8.
     uint32_t clearAt[4]{};
     if (clear) {
@@ -2004,7 +2005,12 @@ void DeferredRenderer::renderSample(const WgpuContext& ctx, const CameraState& c
         enc = wgpuDeviceCreateCommandEncoder(ctx.device, nullptr);
     }
 #endif
-    if (!byHand && (useRayTracing || clear)) {
+    if (!byHand && useRayTracing && !clear && mWaves.ready()) {
+        const WGPUBindGroup groups[3] = {mPtBG0, mPtBG1, mHeat.mapGroup(ctx)};
+        mLooks = uint32_t(ptu.studio[2]);
+        mBounces = uint32_t(ptu.studio[3]);
+        mWaves.trace(ctx, enc, groups, mWidth, mHeight, mLooks, mBounces);
+    } else if (!byHand && (useRayTracing || clear)) {
         WGPUComputePassEncoder cpass = wgpuCommandEncoderBeginComputePass(enc, nullptr);
         wgpuComputePassEncoderSetPipeline(cpass, clear ? mClearPipe : mPtPipe);
         wgpuComputePassEncoderSetBindGroup(cpass, 0, mPtBG0, 0, nullptr);
@@ -2536,7 +2542,7 @@ bool DeferredRenderer::renderTraced(const WgpuContext& ctx, const CameraState& c
     rs.pathtrace = rs.useOidn = rs.onward = true;
     rs.realtime = rs.rtIndirect = false;
     ensureBvhForFlip(ctx, rs.flipBack);
-    if (!mPtPipe || !mPtBG0 || !mPtBG1) return false;
+    if (!traces() || !mPtBG0 || !mPtBG1) return false;
     if (alone) { mPastTraced.forget(); forgetFinish(); }
     makeClean(ctx);
     resetAccumulation();
@@ -2591,7 +2597,7 @@ bool DeferredRenderer::renderStill(const WgpuContext& ctx, const CameraState& ca
     capture.waits = true;
     if (rs.pathtrace || rs.rtIndirect) {
         ensureBvhForFlip(ctx, rs.flipBack);
-        if (!mPtPipe || !mPtBG0 || !mPtBG1) {
+        if (!traces() || !mPtBG0 || !mPtBG1) {
             std::cerr << "[sexcrandr_wgpu] Ray tracing resources unavailable\n";
             return false;
         }
@@ -2697,6 +2703,7 @@ void DeferredRenderer::shutdown() {
     mPastLarger.release();
     mPastTraced.release();
     mBetween.release();
+    mWaves.release();
     mPastShown.release();
     mClean.release();
     mAbove.release();
