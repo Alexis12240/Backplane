@@ -791,7 +791,7 @@ async fn request(hub: &Arc<Hub>, method: &str, p: &Value) -> Result<Value, Strin
         };
         let (home, q) = (hub.cfg.home.clone(), pro.clone());
         reach::blocking(move || write(&home, &q, |all| all["against"] = version)).await?;
-        publish(hub, &pro).await;
+        answered(hub, &pro).await;
         return Ok(json!({}))
     }
     let (of, name) = named(Of::Nets).or_else(|| named(Of::Parts)).or_else(|| named(Of::Cases)).ok_or("net, ref or case is missing")?;
@@ -809,7 +809,7 @@ async fn request(hub: &Arc<Hub>, method: &str, p: &Value) -> Result<Value, Strin
     }
     let (home, q) = (hub.cfg.home.clone(), pro.clone());
     tokio::task::spawn_blocking(move || change(&home, &q, of, |mut asks| { asks.retain(|a| a[of.name()] != name.as_str()); asks })).await.map_err(|e| e.to_string())??;
-    publish(hub, &pro).await;
+    answered(hub, &pro).await;
     Ok(json!({}))
 }
 pub struct PowerRpc;
