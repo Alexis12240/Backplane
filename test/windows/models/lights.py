@@ -131,7 +131,8 @@ def heat():
         "ambient_c": 25, "high": 200, "at": list(range(n)), "x0": 102, "y0": 100, "pitch": 1.0, "nx": nx, "ny": ny, "scale": scale,
         "colors": ["#2c1156", "#641a80", "#a1307e", "#de4968", "#fb8861", "#fec287", "#fcfdbf"],
         "faces": cells([c * w for w in warm for _ in "fb" for c in near]), "bodies": {"D5": body}, "events": []}))
-    return ("--heat", str(shots / "heat.json"), "--heat-rate", "10", "--no-smoke")
+    # The window leaves --heat out as it plays shots.
+    return ("--headless", "--heat", str(shots / "heat.json"), "--heat-rate", "10", "--no-smoke")
 
 
 dll, off = app / "dxcompiler.dll", app / "off.dll"
